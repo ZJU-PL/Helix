@@ -400,6 +400,8 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         return evaluate(substitute_term(th_, fn->definition(), sub));
     }
 
+    if (fn->is_model_value()) return app;
+
     if (name == smtlib::TRUE_SYM) return th_.true_term();
     if (name == smtlib::FALSE_SYM) return th_.false_term();
     if (name == smtlib::NOT) return evaluate(ps[0]) == th_.true_term() ? th_.false_term() : th_.true_term();
@@ -479,8 +481,10 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         for (size_t i = 1; i < ps.size(); ++i) {
             Rational d = evaluate(ps[i])->as_const()->rational();
             if (d.is_zero()) {
-                if (linar_.has_var(app)) return th_.constant(linar_.get_model_value(app), app->sort());
-                if (CCTerm* ct = cc_.get_cc_term(app)) return get_class_value(ct->rep());
+                Term* aux = clausifier_.find_arith_aux(app);
+                Term* lookup = aux ? aux : app;
+                if (linar_.has_var(lookup)) return th_.constant(linar_.get_model_value(lookup), app->sort());
+                if (CCTerm* ct = cc_.get_cc_term(lookup)) return get_class_value(ct->rep());
                 return th_.constant(Rational::zero(), app->sort());
             }
             acc = acc.div(d);
@@ -492,8 +496,10 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         for (size_t i = 1; i < ps.size(); ++i) {
             BigInt d = evaluate(ps[i])->as_const()->rational().numerator();
             if (d.is_zero()) {
-                if (linar_.has_var(app)) return th_.constant(linar_.get_model_value(app), th_.int_sort());
-                if (CCTerm* ct = cc_.get_cc_term(app)) return get_class_value(ct->rep());
+                Term* aux = clausifier_.find_arith_aux(app);
+                Term* lookup = aux ? aux : app;
+                if (linar_.has_var(lookup)) return th_.constant(linar_.get_model_value(lookup), th_.int_sort());
+                if (CCTerm* ct = cc_.get_cc_term(lookup)) return get_class_value(ct->rep());
                 return th_.numeral(0, th_.int_sort());
             }
             acc = BigInt::smt_div(acc, d);
@@ -504,8 +510,10 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         BigInt a = evaluate(ps[0])->as_const()->rational().numerator();
         BigInt b = evaluate(ps[1])->as_const()->rational().numerator();
         if (b.is_zero()) {
-            if (linar_.has_var(app)) return th_.constant(linar_.get_model_value(app), th_.int_sort());
-            if (CCTerm* ct = cc_.get_cc_term(app)) return get_class_value(ct->rep());
+            Term* aux = clausifier_.find_arith_aux(app);
+            Term* lookup = aux ? aux : app;
+            if (linar_.has_var(lookup)) return th_.constant(linar_.get_model_value(lookup), th_.int_sort());
+            if (CCTerm* ct = cc_.get_cc_term(lookup)) return get_class_value(ct->rep());
             return th_.numeral(0, th_.int_sort());
         }
         return th_.numeral(BigInt::smt_mod(a, b), th_.int_sort());

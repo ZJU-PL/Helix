@@ -56,9 +56,14 @@ public:
 
     // Lookup literal for a term if already encoded (useful for get-assignment / model)
     Literal find_literal(Term* t) const;
+    Term* find_arith_aux(Term* t) const {
+        auto it = arith_aux_map_.find(t);
+        return it == arith_aux_map_.end() ? nullptr : it->second;
+    }
     const std::unordered_map<Term*, Literal, TermPtrHash, TermPtrEq>& lit_cache() const noexcept {
         return lit_cache_;
     }
+    uint64_t gate_cache_hits() const noexcept { return gate_cache_hits_; }
 
 private:
     Term* lower_match(Term* t);
@@ -91,6 +96,31 @@ private:
     // Emit Tseitin definition clauses for proxy
     void define_proxy(Literal p, Term* f, bool need_pos, bool need_neg, const SourceAnnotation* source);
 
+    enum class GateOp : uint8_t { AND = 0, XOR2 = 1, ITE = 2 };
+    struct GateKey {
+        GateOp op = GateOp::AND;
+        std::vector<uintptr_t> lits;
+        bool operator==(const GateKey& o) const noexcept { return op == o.op && lits == o.lits; }
+    };
+    struct GateKeyHash {
+        size_t operator()(const GateKey& k) const noexcept {
+            size_t h = static_cast<size_t>(k.op) * 0x9e3779b97f4a7c15ULL;
+            for (uintptr_t v : k.lits) {
+                h ^= static_cast<size_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            }
+            return h;
+        }
+    };
+    struct GateEntry {
+        Literal lit;
+        uint8_t flags = 0; // bit 0 = pos def emitted, bit 1 = neg def emitted
+    };
+    bool try_encode_cached_gate(Term* f, bool need_pos, bool need_neg,
+                                const SourceAnnotation* source, Literal& out_lit);
+    Literal lookup_or_emit_gate(Term* orig, GateOp op, std::vector<Literal> norm_lits,
+                                bool flip, bool need_pos, bool need_neg,
+                                const SourceAnnotation* source);
+
     DPLLEngine& engine_;
     Theory& th_;
     CClosure& cc_;
@@ -121,6 +151,11 @@ private:
     std::unordered_map<Term*, uint8_t, TermPtrHash, TermPtrEq> def_flags_; // bit 0=pos def emitted, bit 1=neg def emitted
     std::vector<std::pair<Term*, uint8_t>> def_flags_undo_;
     std::vector<size_t> def_flags_marks_;
+
+    std::unordered_map<GateKey, GateEntry, GateKeyHash> gate_cache_;
+    std::vector<std::pair<GateKey, uint8_t>> gate_cache_undo_; // old_flags = 0xFF => newly inserted
+    std::vector<size_t> gate_cache_marks_;
+    uint64_t gate_cache_hits_ = 0;
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> ite_proxy_map_;
     std::vector<Term*> ite_proxy_order_;
     std::vector<size_t> ite_proxy_marks_;

@@ -296,11 +296,86 @@ static void test_core_preproc() {
     ++g_passed;
 }
 
+static void test_clausifier_gate_cache() {
+    using namespace helix;
+    SilentLogger log;
+    Theory th(Logics::value_of("QF_UF"));
+    DPLLEngine eng(th, log);
+    CClosure cc(eng);
+    ArrayTheory arr(cc);
+    DataTypeTheory dt(cc);
+    LinArSolve linar(eng, &cc);
+    Clausifier cl(eng, cc, arr, dt, linar);
+
+    Sort* b = th.bool_sort();
+    Term* a = th.term(th.declare_fun("a", {}, b));
+    Term* x = th.term(th.declare_fun("x", {}, b));
+    Term* c = th.term(th.declare_fun("c", {}, b));
+
+    Literal l_and1 = cl.to_literal(th.mk_and(a, x));
+    Literal l_and2 = cl.to_literal(th.mk_and(x, a));
+    Literal l_or_dm = cl.to_literal(th.mk_or(th.mk_not(a), th.mk_not(x)));
+    Literal l_imp_dm = cl.to_literal(th.mk_implies(a, th.mk_not(x)));
+    CHECK(l_and1 == l_and2);
+    CHECK(l_and1 == l_or_dm.negate());
+    CHECK(l_and1 == l_imp_dm.negate());
+    CHECK(cl.gate_cache_hits() >= 3);
+
+    Literal l_xor1 = cl.to_literal(th.mk_xor(a, x));
+    Literal l_xor2 = cl.to_literal(th.mk_xor(x, a));
+    Literal l_xor3 = cl.to_literal(th.mk_xor(th.mk_not(a), th.mk_not(x)));
+    CHECK(l_xor1 == l_xor2);
+    CHECK(l_xor1 == l_xor3);
+
+    // Self-branch ITE simplification: (ite c a (not c)) == (or (not c) a)
+    Literal l_ite_sc = cl.to_literal(th.mk_ite(c, a, th.mk_not(c)));
+    Literal l_or_sc = cl.to_literal(th.mk_or(th.mk_not(c), a));
+    CHECK(l_ite_sc == l_or_sc);
+
+    // Push/pop restores gate cache cleanly and stays sound
+    cl.push();
+    eng.push();
+    Literal l_pop_and = cl.to_literal(th.mk_and(a, c));
+    CHECK(!l_pop_and.is_null());
+    cl.pop();
+    eng.pop(1);
+    Literal l_after_pop = cl.to_literal(th.mk_and(c, a));
+    CHECK(!l_after_pop.is_null());
+
+    // End-to-end SMT-LIB check for ITE self-branch identity: (ite c a (not c)) != (or (not c) a) is UNSAT
+    const std::string ite_id = R"(
+        (set-logic QF_UF)
+        (declare-const c Bool)
+        (declare-const a Bool)
+        (assert (distinct (ite c a (not c)) (or (not c) a)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(ite_id)) == "unsat");
+
+    // End-to-end: proof mode disables GateCache cleanly
+    {
+        DPLLEngine peng(th, log);
+        peng.set_produce_proofs(true);
+        CClosure pcc(peng);
+        ArrayTheory parr(pcc);
+        DataTypeTheory pdt(pcc);
+        LinArSolve plinar(peng, &pcc);
+        Clausifier pcl(peng, pcc, parr, pdt, plinar);
+        (void)pcl.to_literal(th.mk_and(a, x));
+        (void)pcl.to_literal(th.mk_and(x, a));
+        CHECK(pcl.gate_cache_hits() == 0);
+    }
+
+    std::cout << "[PASS] test_clausifier_gate_cache\n";
+    ++g_passed;
+}
+
 int main() {
     test_truth_table3();
     test_dpll_binary_watches_and_pop();
     test_dpll_partial_restart_and_used_times();
     test_core_preproc();
+    test_clausifier_gate_cache();
     std::cout << "All " << g_passed << " dpll/preproc tests passed!\n";
     return 0;
 }

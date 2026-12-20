@@ -427,6 +427,10 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
             }
             arith_aux_map_[cur] = out;
             arith_aux_order_.push_back(cur);
+            if (t != cur && t != out && !arith_aux_map_.count(t)) {
+                arith_aux_map_[t] = out;
+                arith_aux_order_.push_back(t);
+            }
             return out;
         }
         if (name == smtlib::MUL && nps.size() >= 2) {
@@ -530,6 +534,10 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
                         Term* b_eq_0 = th_.mk_eq(b_r, zero);
                         Term* bq = lift_term_ites_and_aux(th_.term(th_.get_function(smtlib::MUL, r2), b_r, div_cur), source);
                         assert_pos(th_.mk_or(b_eq_0, th_.mk_eq(bq, a_r)), source);
+                    }
+                    if (t != div_cur && !arith_aux_map_.count(t)) {
+                        arith_aux_map_[t] = div_cur;
+                        arith_aux_order_.push_back(t);
                     }
                     return div_cur;
                 }
@@ -1071,6 +1079,12 @@ Literal Clausifier::get_literal(Term* f, bool need_pos, bool need_neg, const Sou
     if (name == smtlib::NOT && ps.size() == 1) {
         return get_literal(ps[0], need_neg, need_pos, source).negate();
     }
+    if (!engine_.is_proof_generation_enabled() && !engine_.is_unsat_core_enabled()) {
+        Literal cached_gate;
+        if (try_encode_cached_gate(f, need_pos, need_neg, source, cached_gate)) {
+            return cached_gate;
+        }
+    }
     if (name == smtlib::AND || name == smtlib::OR || name == smtlib::IMPLIES ||
         name == smtlib::XOR || name == smtlib::ITE ||
         (name == smtlib::EQUALS && ps.size() > 2) ||
@@ -1380,9 +1394,253 @@ Literal Clausifier::to_literal(Term* formula, const SourceAnnotation* source) {
     return get_literal(p, true, true, source);
 }
 
+Literal Clausifier::lookup_or_emit_gate(Term* orig, GateOp op, std::vector<Literal> norm_lits,
+                                        bool flip, bool need_pos, bool need_neg,
+                                        const SourceAnnotation* source) {
+    GateKey key;
+    key.op = op;
+    key.lits.reserve(norm_lits.size());
+    for (Literal l : norm_lits) key.lits.push_back(l.raw());
+
+    bool eff_pos = flip ? need_neg : need_pos;
+    bool eff_neg = flip ? need_pos : need_neg;
+
+    auto it = gate_cache_.find(key);
+    if (it != gate_cache_.end()) {
+        ++gate_cache_hits_;
+        Literal p = it->second.lit;
+        uint8_t old_f = it->second.flags;
+        bool do_pos = eff_pos && ((old_f & 1u) == 0);
+        bool do_neg = eff_neg && ((old_f & 2u) == 0);
+        if (do_pos || do_neg) {
+            gate_cache_undo_.emplace_back(key, old_f);
+            if (do_pos) it->second.flags |= 1u;
+            if (do_neg) it->second.flags |= 2u;
+            if (op == GateOp::AND) {
+                if (do_pos) {
+                    for (Literal sl : norm_lits) add_clause({p.negate(), sl}, source, orig);
+                }
+                if (do_neg) {
+                    std::vector<Literal> cl{p};
+                    for (Literal sl : norm_lits) cl.push_back(sl.negate());
+                    add_clause(std::move(cl), source, orig);
+                }
+            } else if (op == GateOp::XOR2) {
+                Literal a = norm_lits[0];
+                Literal b = norm_lits[1];
+                if (do_pos) {
+                    add_clause({p.negate(), a.negate(), b.negate()}, source, orig);
+                    add_clause({p.negate(), a, b}, source, orig);
+                }
+                if (do_neg) {
+                    add_clause({p, a.negate(), b}, source, orig);
+                    add_clause({p, a, b.negate()}, source, orig);
+                }
+            } else { // GateOp::ITE
+                Literal c = norm_lits[0];
+                Literal t = norm_lits[1];
+                Literal e = norm_lits[2];
+                if (do_pos) {
+                    add_clause({p.negate(), c.negate(), t}, source, orig);
+                    add_clause({p.negate(), c, e}, source, orig);
+                }
+                if (do_neg) {
+                    add_clause({p, c.negate(), t.negate()}, source, orig);
+                    add_clause({p, c, e.negate()}, source, orig);
+                }
+            }
+        }
+        Literal res = flip ? p.negate() : p;
+        if (lit_cache_.find(orig) == lit_cache_.end()) {
+            lit_cache_[orig] = res;
+            lit_cache_order_.push_back(orig);
+        }
+        return res;
+    }
+
+    BooleanVarAtom* v = engine_.create_bool_var(orig);
+    Literal p = v->get_pos_lit();
+    uint8_t new_f = static_cast<uint8_t>((eff_pos ? 1u : 0u) | (eff_neg ? 2u : 0u));
+    gate_cache_.emplace(key, GateEntry{p, new_f});
+    gate_cache_undo_.emplace_back(std::move(key), static_cast<uint8_t>(0xFFu));
+
+    if (op == GateOp::AND) {
+        if (eff_pos) {
+            for (Literal sl : norm_lits) add_clause({p.negate(), sl}, source, orig);
+        }
+        if (eff_neg) {
+            std::vector<Literal> cl{p};
+            for (Literal sl : norm_lits) cl.push_back(sl.negate());
+            add_clause(std::move(cl), source, orig);
+        }
+    } else if (op == GateOp::XOR2) {
+        Literal a = norm_lits[0];
+        Literal b = norm_lits[1];
+        if (eff_pos) {
+            add_clause({p.negate(), a.negate(), b.negate()}, source, orig);
+            add_clause({p.negate(), a, b}, source, orig);
+        }
+        if (eff_neg) {
+            add_clause({p, a.negate(), b}, source, orig);
+            add_clause({p, a, b.negate()}, source, orig);
+        }
+    } else { // GateOp::ITE
+        Literal c = norm_lits[0];
+        Literal t = norm_lits[1];
+        Literal e = norm_lits[2];
+        if (eff_pos) {
+            add_clause({p.negate(), c.negate(), t}, source, orig);
+            add_clause({p.negate(), c, e}, source, orig);
+        }
+        if (eff_neg) {
+            add_clause({p, c.negate(), t.negate()}, source, orig);
+            add_clause({p, c, e.negate()}, source, orig);
+        }
+    }
+
+    Literal res = flip ? p.negate() : p;
+    if (lit_cache_.find(orig) == lit_cache_.end()) {
+        lit_cache_[orig] = res;
+        lit_cache_order_.push_back(orig);
+    }
+    return res;
+}
+
+bool Clausifier::try_encode_cached_gate(Term* f, bool need_pos, bool need_neg,
+                                        const SourceAnnotation* source, Literal& out_lit) {
+    if (!f->is_application()) return false;
+    auto* app = f->as_app();
+    std::string_view name = app->function()->name();
+    auto ps = app->parameters();
+
+    auto is_cc_bool = [](Term* t) noexcept {
+        return t->is_application() &&
+               (t->as_app()->function()->name() == smtlib::SELECT ||
+                t->as_app()->function()->is_uninterpreted());
+    };
+
+    auto canon_and = [&](std::vector<Literal> lits, bool flip) -> Literal {
+        std::sort(lits.begin(), lits.end());
+        std::vector<Literal> uniq;
+        uniq.reserve(lits.size());
+        for (Literal l : lits) {
+            if (l == false_lit_) return flip ? true_lit_ : false_lit_;
+            if (l == true_lit_) continue;
+            if (!uniq.empty() && uniq.back() == l) continue;
+            if (!uniq.empty() && uniq.back() == l.negate()) return flip ? true_lit_ : false_lit_;
+            uniq.push_back(l);
+        }
+        if (uniq.empty()) return flip ? false_lit_ : true_lit_;
+        if (uniq.size() == 1) return flip ? uniq[0].negate() : uniq[0];
+        return lookup_or_emit_gate(f, GateOp::AND, std::move(uniq), flip, need_pos, need_neg, source);
+    };
+
+    auto canon_xor2 = [&](Literal a, Literal b, bool flip) -> Literal {
+        bool neg_flip = false;
+        if (a.is_negated()) { a = a.negate(); neg_flip = !neg_flip; }
+        if (b.is_negated()) { b = b.negate(); neg_flip = !neg_flip; }
+        bool eff_flip = flip ^ neg_flip;
+        if (a == b) return eff_flip ? true_lit_ : false_lit_;
+        if (a == true_lit_) return eff_flip ? b : b.negate();
+        if (b == true_lit_) return eff_flip ? a : a.negate();
+        if (a == false_lit_) return eff_flip ? b.negate() : b;
+        if (b == false_lit_) return eff_flip ? a.negate() : a;
+        if (b < a) std::swap(a, b);
+        return lookup_or_emit_gate(f, GateOp::XOR2, {a, b}, eff_flip, need_pos, need_neg, source);
+    };
+
+    if (name == smtlib::AND && !ps.empty()) {
+        std::vector<Literal> lits;
+        lits.reserve(ps.size());
+        for (Term* sub : ps) lits.push_back(get_literal(sub, need_pos, need_neg, source));
+        out_lit = canon_and(std::move(lits), false);
+        if (lit_cache_.find(f) == lit_cache_.end()) {
+            lit_cache_[f] = out_lit;
+            lit_cache_order_.push_back(f);
+        }
+        return true;
+    }
+    if (name == smtlib::OR && !ps.empty()) {
+        std::vector<Literal> lits;
+        lits.reserve(ps.size());
+        for (Term* sub : ps) lits.push_back(get_literal(sub, need_pos, need_neg, source).negate());
+        out_lit = canon_and(std::move(lits), true);
+        if (lit_cache_.find(f) == lit_cache_.end()) {
+            lit_cache_[f] = out_lit;
+            lit_cache_order_.push_back(f);
+        }
+        return true;
+    }
+    if (name == smtlib::IMPLIES && ps.size() >= 2) {
+        std::vector<Literal> lits;
+        lits.reserve(ps.size());
+        for (size_t i = 0; i + 1 < ps.size(); ++i) {
+            lits.push_back(get_literal(ps[i], need_neg, need_pos, source));
+        }
+        lits.push_back(get_literal(ps.back(), need_pos, need_neg, source).negate());
+        out_lit = canon_and(std::move(lits), true);
+        if (lit_cache_.find(f) == lit_cache_.end()) {
+            lit_cache_[f] = out_lit;
+            lit_cache_order_.push_back(f);
+        }
+        return true;
+    }
+    if (name == smtlib::XOR && ps.size() == 2) {
+        Literal a = get_literal(ps[0], true, true, source);
+        Literal b = get_literal(ps[1], true, true, source);
+        out_lit = canon_xor2(a, b, false);
+        if (lit_cache_.find(f) == lit_cache_.end()) {
+            lit_cache_[f] = out_lit;
+            lit_cache_order_.push_back(f);
+        }
+        return true;
+    }
+    if (name == smtlib::EQUALS && ps.size() == 2 && ps[0]->sort()->is_bool_sort() &&
+        !is_cc_bool(ps[0]) && !is_cc_bool(ps[1])) {
+        Literal a = get_literal(ps[0], true, true, source);
+        Literal b = get_literal(ps[1], true, true, source);
+        out_lit = canon_xor2(a, b, true);
+        if (lit_cache_.find(f) == lit_cache_.end()) {
+            lit_cache_[f] = out_lit;
+            lit_cache_order_.push_back(f);
+        }
+        return true;
+    }
+    if (name == smtlib::ITE && ps.size() == 3) {
+        Literal c = get_literal(ps[0], true, true, source);
+        Literal t = get_literal(ps[1], need_pos, need_neg, source);
+        Literal e = get_literal(ps[2], need_pos, need_neg, source);
+        if (c == true_lit_) out_lit = t;
+        else if (c == false_lit_) out_lit = e;
+        else if (t == e) out_lit = t;
+        else if (t == true_lit_) out_lit = canon_and({c.negate(), e.negate()}, true);
+        else if (e == false_lit_) out_lit = canon_and({c, t}, false);
+        else if (t == false_lit_) out_lit = canon_and({c.negate(), e}, false);
+        else if (e == true_lit_) out_lit = canon_and({c, t.negate()}, true);
+        else if (t == e.negate()) out_lit = canon_xor2(c, e, false);
+        else if (c == t) out_lit = canon_and({c.negate(), e.negate()}, true);
+        else if (c == t.negate()) out_lit = canon_and({c.negate(), e}, false);
+        else if (c == e) out_lit = canon_and({c, t}, false);
+        else if (c == e.negate()) out_lit = canon_and({c, t.negate()}, true);
+        else {
+            bool flip = false;
+            if (c.is_negated()) { c = c.negate(); std::swap(t, e); }
+            if (t.is_negated()) { t = t.negate(); e = e.negate(); flip = true; }
+            out_lit = lookup_or_emit_gate(f, GateOp::ITE, {c, t, e}, flip, need_pos, need_neg, source);
+        }
+        if (lit_cache_.find(f) == lit_cache_.end()) {
+            lit_cache_[f] = out_lit;
+            lit_cache_order_.push_back(f);
+        }
+        return true;
+    }
+    return false;
+}
+
 void Clausifier::push() {
     lit_cache_marks_.push_back(lit_cache_order_.size());
     def_flags_marks_.push_back(def_flags_undo_.size());
+    gate_cache_marks_.push_back(gate_cache_undo_.size());
     ite_proxy_marks_.push_back(ite_proxy_order_.size());
     arith_aux_marks_.push_back(arith_aux_order_.size());
     div_marks_.push_back(div_order_.size());
@@ -1391,6 +1649,16 @@ void Clausifier::push() {
 
 void Clausifier::pop() {
     bv2int_.pop();
+    size_t gcm = gate_cache_marks_.back(); gate_cache_marks_.pop_back();
+    while (gate_cache_undo_.size() > gcm) {
+        auto [k, old_f] = std::move(gate_cache_undo_.back());
+        gate_cache_undo_.pop_back();
+        if (old_f == 0xFFu) {
+            gate_cache_.erase(k);
+        } else if (auto it = gate_cache_.find(k); it != gate_cache_.end()) {
+            it->second.flags = old_f;
+        }
+    }
     size_t dfm = def_flags_marks_.back(); def_flags_marks_.pop_back();
     while (def_flags_undo_.size() > dfm) {
         auto [t, old_f] = def_flags_undo_.back();
@@ -1434,6 +1702,10 @@ void Clausifier::reset() {
     def_flags_.clear();
     def_flags_undo_.clear();
     def_flags_marks_.clear();
+    gate_cache_.clear();
+    gate_cache_undo_.clear();
+    gate_cache_marks_.clear();
+    gate_cache_hits_ = 0;
     ite_proxy_map_.clear();
     ite_proxy_order_.clear();
     ite_proxy_marks_.clear();

@@ -270,6 +270,7 @@ void BvTheory::reset() {
     subst_map_.clear();
     subst_undo_.clear();
     subst_marks_.clear();
+    bv_merge_.clear();
     unsat_core_names_.clear();
     unsat_assumptions_.clear();
     bool_cache_.clear();
@@ -331,6 +332,7 @@ int32_t BvTheory::get_level_act(uint32_t level) {
 void BvTheory::push() {
     synced_marks_.push_back(synced_assertions_.size());
     subst_marks_.push_back(subst_undo_.size());
+    bv_merge_.push();
     ++cur_level_;
     if (sat_ && cur_level_ >= level_acts_.size()) {
         level_acts_.resize(cur_level_ + 1, 0);
@@ -368,6 +370,7 @@ void BvTheory::pop(uint32_t levels) {
             }
             rewriter_.clear_cache();
         }
+        bv_merge_.pop();
         --cur_level_;
     }
     unsat_core_names_.clear();
@@ -704,6 +707,8 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
     uint32_t w = t->sort()->bitvec_width();
     if (t->is_constant()) return bb_->bv_const(t->as_const()->rational().numerator(), w);
     if (env.empty()) {
+        Term* rep = bv_merge_.find(t);
+        if (rep && rep != t) return encode_bv(rep, env);
         if (auto it = bv_cache_.find(t); it != bv_cache_.end()) return it->second;
     }
     if (t->is_variable()) {
@@ -1216,6 +1221,16 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                 new_rewritten[k] = rw;
                 Term *var = nullptr, *rhs = nullptr;
                 if (rewriter_.extract_substitution_candidate(rw, subst_map_, var, rhs)) {
+                    // Prefer keeping an already bit-blasted BV symbol as the representative (rhs)
+                    // so fresh aliases share its existing AIG wires instead of flipping direction.
+                    if (bv_cache_.count(var) && !bv_cache_.count(rhs) &&
+                        rhs->sort()->is_bitvec_sort() && rhs->is_application() &&
+                        rhs->as_app()->function()->num_params() == 0 &&
+                        rhs->as_app()->function()->is_uninterpreted() &&
+                        !rhs->as_app()->function()->is_defined() &&
+                        !subst_map_.count(rhs)) {
+                        std::swap(var, rhs);
+                    }
                     auto [it, ins] = cand_idx_of.emplace(var, cands.size());
                     if (ins) {
                         cands.push_back({var, rhs, k});
@@ -1374,6 +1389,73 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                 }
                 model_sls_vals_.clear();
                 sls_active_ = false;
+            }
+        }
+    }
+
+    // Backtrackable MergeTable for top-level BV variable equalities (= x y):
+    // shares AIG bit vectors directly without re-running rewrites or allocating fresh wires.
+    // Guarded at deeper levels to pure BV so UF/Array lemmas cannot leak across pop().
+    const bool allow_bv_merge = !track_cores && single_level_batch &&
+                                (cur_level_ == 0 ||
+                                 (!th_.logic().is_uf() && !th_.logic().is_array() &&
+                                  th_.logic().name() != "ALL"));
+    if (allow_bv_merge) {
+        auto is_bv_sym = [](Term* t) noexcept {
+            if (!t || !t->is_application() || !t->sort()->is_bitvec_sort()) return false;
+            auto* fn = t->as_app()->function();
+            return fn->num_params() == 0 && fn->is_uninterpreted() && !fn->is_defined();
+        };
+        auto follow_subst = [&](Term* t) -> Term* {
+            int guard = 0;
+            while (guard++ < 64) {
+                auto it = subst_map_.find(t);
+                if (it == subst_map_.end()) break;
+                t = it->second;
+            }
+            return t;
+        };
+        for (size_t k = 0; k < new_rewritten.size(); ++k) {
+            if (skip_assert[k]) continue;
+            Term* rw = new_rewritten[k];
+            while (rw && rw->is_annotated()) rw = rw->as_annot()->subterm();
+            if (!rw || !rw->is_application()) continue;
+            auto* app = rw->as_app();
+            if (app->function()->name() != smtlib::EQUALS || app->num_params() != 2) continue;
+            Term* a = app->param(0);
+            Term* b = app->param(1);
+            if (!is_bv_sym(a) || !is_bv_sym(b) || a == b) continue;
+            Term* fa = follow_subst(a);
+            Term* fb = follow_subst(b);
+            if (!is_bv_sym(fa) || !is_bv_sym(fb)) continue;
+            // Only reuse an existing subst_map_ alias (e.g. y -> x where subst_map_ didn't elide
+            // the assertion) or merge fresh pairs; never create a cycle against subst_map_.
+            Term* ra = bv_merge_.find(fa);
+            Term* rb = bv_merge_.find(fb);
+            bool a_enc = bv_cache_.count(ra) > 0;
+            bool b_enc = bv_cache_.count(rb) > 0;
+            if (ra == rb) {
+                // Direct alias already resolved by subst_map_: share AIG wires directly!
+                Term* sub_target = (fa == fb) ? fa : nullptr;
+                Term* sub_src = (a != sub_target && b == sub_target) ? a :
+                                (b != sub_target && a == sub_target) ? b : nullptr;
+                if (sub_src && sub_target && bv_cache_.count(sub_src) == 0) {
+                    if (bv_merge_.merge(sub_target, sub_src, true)) {
+                        declared_consts_.insert(a);
+                        declared_consts_.insert(b);
+                    }
+                }
+                continue;
+            }
+            if (a_enc && b_enc) continue;
+            bool merged = b_enc ? bv_merge_.merge(rb, ra, true)
+                                : bv_merge_.merge(ra, rb, a_enc);
+            if (merged) {
+                declared_consts_.insert(a);
+                declared_consts_.insert(b);
+                if (cur_level_ == 0 && assertion_marks.empty() && !is_subst_def[k]) {
+                    skip_assert[k] = true;
+                }
             }
         }
     }
@@ -1545,6 +1627,8 @@ Term* BvTheory::eval_term_rec(Term* t, const LetEnv& env) {
             if (auto it = model_sls_vals_.find(t); it != model_sls_vals_.end()) return it->second;
         }
         if (auto it = bool_cache_.find(t); it != bool_cache_.end()) return enc_->value(it->second) ? th_.true_term() : th_.false_term();
+        Term* rep = bv_merge_.find(t);
+        if (rep && rep != t) return eval_term_rec(rep, env);
         if (auto it = bv_cache_.find(t); it != bv_cache_.end()) return mk_bv_const(bb_->eval_bits(it->second, *enc_), t->sort()->bitvec_width());
         if (auto it = model_opaque_vals_.find(t); it != model_opaque_vals_.end()) return it->second;
     }

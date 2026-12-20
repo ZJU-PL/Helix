@@ -174,10 +174,108 @@ static void test_ground_term_rl_ordering() {
     ++g_passed;
 }
 
+static void test_ematch_priority_scheduler() {
+    using namespace helix;
+    helix_test::SilentLogger log;
+    Theory th(Logics::value_of("QF_UF"));
+    DPLLEngine eng(th, log);
+    CClosure cc(eng);
+
+    Sort* u = th.get_sort(th.declare_sort("U", 0)->name());
+    Sort* u2[2] = {u, u};
+    Sort* u1[1] = {u};
+    FunctionSymbol* f = th.declare_fun("f", u2, u);
+    FunctionSymbol* g = th.declare_fun("g", u2, u);
+    FunctionSymbol* h = th.declare_fun("h", u2, u);
+    FunctionSymbol* k = th.declare_fun("k", u1, u);
+    Term* a = th.term(th.declare_fun("a", {}, u));
+    Term* b = th.term(th.declare_fun("b", {}, u));
+    Term* c = th.term(th.declare_fun("c", {}, u));
+    Term* d = th.term(th.declare_fun("d", {}, u));
+
+    // Populate CClosure: h(c, a), g(b, c), f(d, b), plus repeated k(b)
+    Term* ga = th.term(h, c, a);
+    Term* gb = th.term(g, b, c);
+    Term* gc = th.term(f, d, b);
+    Term* kb = th.term(k, b);
+    Term* fkk = th.term(f, kb, kb);
+    CCTerm* ca = cc.create_base_term(a);
+    CCTerm* cb = cc.create_base_term(b);
+    CCTerm* c_c = cc.create_base_term(c);
+    CCTerm* cd = cc.create_base_term(d);
+    cc.create_app_term(ga, h, {c_c, ca});
+    cc.create_app_term(gb, g, {cb, c_c});
+    cc.create_app_term(gc, f, {cd, cb});
+    CCTerm* ckb = cc.create_app_term(kb, k, {cb});
+    cc.create_app_term(fkk, f, {ckb, ckb});
+
+    // Multi-pattern {f(x, y), g(y, z), h(z, a)}:
+    // Dynamic 4-bucket scheduler MUST start from ground `a` in h(z, a) -> REVERSE h -> REVERSE g -> REVERSE f,
+    // emitting ZERO global FIND instructions!
+    TermVariable* vx = th.create_term_variable("x", u);
+    TermVariable* vy = th.create_term_variable("y", u);
+    TermVariable* vz = th.create_term_variable("z", u);
+    Term* pf = th.term(f, vx, vy);
+    Term* pg = th.term(g, vy, vz);
+    Term* ph = th.term(h, vz, a);
+
+    EMatchingProgram prog = EMatchingEngine::compile(cc, {vx, vy, vz}, {pf, pg, ph});
+    CHECK(prog.valid);
+    size_t find_cnt = 0;
+    size_t rev_cnt = 0;
+    for (const auto& ins : prog.code) {
+        if (ins.op == EMInstr::Op::FIND) ++find_cnt;
+        if (ins.op == EMInstr::Op::REVERSE) ++rev_cnt;
+    }
+    CHECK(find_cnt == 0);
+    CHECK(rev_cnt == 3);
+
+    std::vector<EMatchResult> res;
+    EMatchingEngine::execute(cc, prog, nullptr, nullptr, 1, 16, res);
+    CHECK(res.size() == 1);
+    CHECK(res[0].subst[vx] == d);
+    CHECK(res[0].subst[vy] == b);
+    CHECK(res[0].subst[vz] == c);
+
+    // Repeated nested subpattern f(k(y), k(y)) must emit COMPARE and match f(k(b), k(b)).
+    Term* pky = th.term(k, vy);
+    Term* pfkk = th.term(f, pky, pky);
+    EMatchingProgram prog2 = EMatchingEngine::compile(cc, {vy}, {pfkk});
+    CHECK(prog2.valid);
+    bool has_cmp = false;
+    for (const auto& ins : prog2.code) {
+        if (ins.op == EMInstr::Op::COMPARE) has_cmp = true;
+    }
+    CHECK(has_cmp);
+    res.clear();
+    EMatchingEngine::execute(cc, prog2, nullptr, nullptr, 1, 16, res);
+    CHECK(res.size() == 1);
+    CHECK(res[0].subst[vy] == b);
+
+    // End-to-end multi-pattern quantified UNSAT with proofs enabled (verifies proof gen stays intact!)
+    const std::string q_proof = R"(
+        (set-logic UFLIA)
+        (set-option :produce-proofs true)
+        (declare-fun P (Int Int) Bool)
+        (declare-fun Q (Int Int) Bool)
+        (declare-fun R (Int) Bool)
+        (assert (forall ((x Int) (y Int)) (! (=> (and (P x y) (Q y 0)) (R x)) :pattern ((P x y) (Q y 0)))))
+        (assert (P 7 3))
+        (assert (Q 3 0))
+        (assert (not (R 7)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(q_proof)) == "unsat");
+
+    std::cout << "[PASS] test_ematch_priority_scheduler\n";
+    ++g_passed;
+}
+
 int main() {
     test_stratified_arrays();
     test_quant_rl_learner();
     test_ground_term_rl_ordering();
+    test_ematch_priority_scheduler();
     std::cout << "All " << g_passed << " arrays/quant tests passed!\n";
     return 0;
 }

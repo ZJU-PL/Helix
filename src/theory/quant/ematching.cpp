@@ -24,6 +24,32 @@ bool has_nonvar_or_seen(Term* t,
     return !t->is_variable() && t->is_application();
 }
 
+struct RepTupleHash {
+    size_t operator()(const std::vector<CCTerm*>& v) const noexcept {
+        size_t h = v.size() * 0x9e3779b97f4a7c15ULL;
+        for (CCTerm* t : v) {
+            uint64_t id = t ? static_cast<uint64_t>(t->id()) : 0ULL;
+            h ^= static_cast<size_t>(id) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        }
+        return h;
+    }
+};
+
+struct FuncArityKey {
+    FunctionSymbol* fn = nullptr;
+    uint32_t arity = 0;
+    bool operator==(const FuncArityKey& o) const noexcept {
+        return fn == o.fn && arity == o.arity;
+    }
+};
+
+struct FuncArityHash {
+    size_t operator()(const FuncArityKey& k) const noexcept {
+        size_t h = std::hash<FunctionSymbol*>{}(k.fn);
+        return h ^ (static_cast<size_t>(k.arity) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+    }
+};
+
 } // namespace
 
 EMatchingProgram EMatchingEngine::compile(CClosure& cc,
@@ -37,6 +63,21 @@ EMatchingProgram EMatchingEngine::compile(CClosure& cc,
     std::unordered_map<Term*, uint32_t, TermPtrHash, TermPtrEq> term_reg;
     std::vector<CCTerm*> ground_init;
     uint32_t next_reg = 0;
+    bool func_counts_ready = false;
+    std::unordered_map<FuncArityKey, size_t, FuncArityHash> func_counts;
+
+    auto get_func_count = [&](FunctionSymbol* fn, uint32_t arity) -> size_t {
+        if (!func_counts_ready) {
+            func_counts_ready = true;
+            for (CCTerm* t : cc.all_terms()) {
+                if (!t->is_app()) continue;
+                CCAppTerm* app = t->as_app();
+                func_counts[{app->func(), static_cast<uint32_t>(app->num_args())}]++;
+            }
+        }
+        auto it = func_counts.find({fn, arity});
+        return it == func_counts.end() ? 0 : it->second;
+    };
 
     auto alloc_reg = [&]() -> uint32_t {
         ground_init.push_back(nullptr);
@@ -53,16 +94,114 @@ EMatchingProgram EMatchingEngine::compile(CClosure& cc,
         return r;
     };
 
-    // Recursively compile a pattern term `pat`:
-    //   - If `parent_reg != UINT32_MAX`, `pat` is already loaded in `parent_reg`.
-    //   - Otherwise emit REVERSE (if an arg is already bound/ground) or FIND.
-    std::function<bool(Term*, uint32_t)> compile_pat = [&](Term* pat, uint32_t known_reg) -> bool {
-        if (!pat) return false;
+    // Choose the best REVERSE start argument among seen terms and ground terms already in CClosure.
+    auto pick_reverse_arg = [&](ApplicationTerm* app, int& out_arg, size_t& out_cost) {
+        out_arg = -1;
+        out_cost = SIZE_MAX;
+        uint32_t arity = static_cast<uint32_t>(app->num_params());
+        for (uint32_t i = 0; i < arity; ++i) {
+            Term* a = app->param(i);
+            if (a->is_annotated()) a = a->as_annot()->subterm();
+            if (is_ground_wrt(a, qvars)) {
+                CCTerm* ct = cc.get_cc_term(a);
+                if (!ct) continue;
+                size_t cost = ct->rep()->parents.size();
+                if (cost < out_cost) {
+                    out_cost = cost;
+                    out_arg = static_cast<int>(i);
+                }
+            } else if (term_reg.count(a)) {
+                // Bound variables have unknown runtime parent count; prefer over huge ground hubs
+                // (cost threshold 1024) while preferring earlier index on ties.
+                constexpr size_t kBoundVarCost = 1024;
+                if (kBoundVarCost < out_cost) {
+                    out_cost = kBoundVarCost;
+                    out_arg = static_cast<int>(i);
+                }
+            }
+        }
+    };
+
+    struct WorkItem {
+        Term* pat = nullptr;
+        uint32_t known_reg = UINT32_MAX;
+    };
+
+    std::vector<WorkItem> worklist;
+    worklist.reserve(patterns.size() * 2);
+    for (Term* pat : patterns) {
+        if (!pat) return prog;
+        if (pat->is_annotated()) pat = pat->as_annot()->subterm();
+        worklist.push_back({pat, UINT32_MAX});
+    }
+
+    // 4-bucket priority scheduling (re-evaluated dynamically as bindings grow):
+    //   0: COMPARE / ground / variable / already-bound term (O(1), zero branching)
+    //   1: CHECK   / MATCH_CLASS when known_reg is already loaded (local class scan)
+    //   2: FILTER  / REVERSE when at least one argument is ground or already bound (parent lookup)
+    //   3: OTHERS  / FIND global function scan (ordered by smallest current CCAppTerm count)
+    auto classify_item = [&](const WorkItem& wi, int& out_bucket, size_t& out_score) {
+        Term* pat = wi.pat;
+        if (is_ground_wrt(pat, qvars) || pat->is_variable() || term_reg.count(pat)) {
+            out_bucket = 0;
+            out_score = 0;
+            return;
+        }
+        if (!pat->is_application()) {
+            out_bucket = 3;
+            out_score = SIZE_MAX;
+            return;
+        }
+        auto* app = pat->as_app();
+        uint32_t arity = static_cast<uint32_t>(app->num_params());
+        if (wi.known_reg != UINT32_MAX) {
+            out_bucket = 1;
+            size_t unbound = 0;
+            for (uint32_t i = 0; i < arity; ++i) {
+                Term* a = app->param(i);
+                if (a->is_annotated()) a = a->as_annot()->subterm();
+                if (!term_reg.count(a) && !is_ground_wrt(a, qvars)) ++unbound;
+            }
+            out_score = unbound;
+            return;
+        }
+        int rev_arg = -1;
+        size_t rev_cost = SIZE_MAX;
+        pick_reverse_arg(app, rev_arg, rev_cost);
+        if (rev_arg >= 0) {
+            out_bucket = 2;
+            out_score = rev_cost;
+            return;
+        }
+        out_bucket = 3;
+        out_score = get_func_count(app->function(), arity);
+    };
+
+    while (!worklist.empty()) {
+        size_t best_idx = 0;
+        int best_bucket = 4;
+        size_t best_score = SIZE_MAX;
+        for (size_t i = 0; i < worklist.size(); ++i) {
+            int b = 4;
+            size_t sc = SIZE_MAX;
+            classify_item(worklist[i], b, sc);
+            if (b < best_bucket || (b == best_bucket && sc < best_score)) {
+                best_bucket = b;
+                best_score = sc;
+                best_idx = i;
+                if (best_bucket == 0) break;
+            }
+        }
+        WorkItem wi = worklist[best_idx];
+        worklist.erase(worklist.begin() + static_cast<ptrdiff_t>(best_idx));
+
+        Term* pat = wi.pat;
+        uint32_t known_reg = wi.known_reg;
         if (pat->is_annotated()) pat = pat->as_annot()->subterm();
 
         if (is_ground_wrt(pat, qvars)) {
             uint32_t gr = get_ground_reg(pat);
-            if (gr == UINT32_MAX) return false;
+            if (gr == UINT32_MAX) return prog;
             if (known_reg != UINT32_MAX && known_reg != gr) {
                 EMInstr cmp;
                 cmp.op = EMInstr::Op::COMPARE;
@@ -70,13 +209,13 @@ EMatchingProgram EMatchingEngine::compile(CClosure& cc,
                 cmp.cmp_reg = gr;
                 prog.code.push_back(cmp);
             }
-            return true;
+            continue;
         }
 
         if (pat->is_variable()) {
             auto it = term_reg.find(pat);
             if (it == term_reg.end()) {
-                if (known_reg == UINT32_MAX) return false; // cannot FIND a bare variable
+                if (known_reg == UINT32_MAX) return prog; // cannot FIND a bare variable
                 term_reg[pat] = known_reg;
             } else if (known_reg != UINT32_MAX && known_reg != it->second) {
                 EMInstr cmp;
@@ -85,14 +224,14 @@ EMatchingProgram EMatchingEngine::compile(CClosure& cc,
                 cmp.cmp_reg = it->second;
                 prog.code.push_back(cmp);
             }
-            return true;
+            continue;
         }
 
-        if (!pat->is_application()) return false;
+        if (!pat->is_application()) return prog;
         auto* app = pat->as_app();
         FunctionSymbol* fn = app->function();
         uint32_t arity = static_cast<uint32_t>(app->num_params());
-        if (arity == 0) return false;
+        if (arity == 0) return prog;
 
         uint32_t app_reg = UINT32_MAX;
         int start_arg = -1;
@@ -106,12 +245,11 @@ EMatchingProgram EMatchingEngine::compile(CClosure& cc,
                     cmp.cmp_reg = it->second;
                     prog.code.push_back(cmp);
                 }
-                return true;
+                continue;
             }
             app_reg = it->second;
         } else if (known_reg != UINT32_MAX) {
-            // TRUE E-matching: `known_reg` may hold ANY member of the equivalence class (e.g. `s` where `s = g(b)`).
-            // Iterate all members matching (fn, arity) via MATCH_CLASS!
+            // TRUE E-matching: `known_reg` may hold ANY member of the equivalence class.
             app_reg = alloc_reg();
             term_reg[pat] = app_reg;
             EMInstr mc;
@@ -122,73 +260,68 @@ EMatchingProgram EMatchingEngine::compile(CClosure& cc,
             mc.out_reg = app_reg;
             prog.code.push_back(mc);
         } else {
-                // Choose best startArg for REVERSE parent-lookup (PatternCompiler.java heuristic):
-                //   1) already-seen term, 2) ground term already in CClosure, 3) non-var nested subterm
-                for (uint32_t i = 0; i < arity; ++i) {
-                    Term* a = app->param(i);
-                    if (term_reg.count(a)) { start_arg = static_cast<int>(i); break; }
-                }
-                if (start_arg < 0) {
-                    for (uint32_t i = 0; i < arity; ++i) {
-                        Term* a = app->param(i);
-                        if (is_ground_wrt(a, qvars) && cc.get_cc_term(a) != nullptr) {
-                            start_arg = static_cast<int>(i);
-                            break;
-                        }
-                    }
-                }
-                app_reg = alloc_reg();
-                term_reg[pat] = app_reg;
-                if (start_arg >= 0) {
-                    Term* sa = app->param(static_cast<size_t>(start_arg));
-                    uint32_t src_r = term_reg.count(sa) ? term_reg[sa] : get_ground_reg(sa);
-                    if (src_r == UINT32_MAX) {
-                        EMInstr fi;
-                        fi.op = EMInstr::Op::FIND;
-                        fi.fn = fn;
-                        fi.arity = arity;
-                        fi.out_reg = app_reg;
-                        prog.code.push_back(fi);
-                        start_arg = -1;
-                    } else {
-                        EMInstr ri;
-                        ri.op = EMInstr::Op::REVERSE;
-                        ri.fn = fn;
-                        ri.arity = arity;
-                        ri.arg_pos = static_cast<uint32_t>(start_arg);
-                        ri.src_reg = src_r;
-                        ri.out_reg = app_reg;
-                        prog.code.push_back(ri);
-                    }
-                } else {
+            size_t rev_cost = SIZE_MAX;
+            pick_reverse_arg(app, start_arg, rev_cost);
+            (void)rev_cost;
+            app_reg = alloc_reg();
+            term_reg[pat] = app_reg;
+            if (start_arg >= 0) {
+                Term* sa = app->param(static_cast<size_t>(start_arg));
+                if (sa->is_annotated()) sa = sa->as_annot()->subterm();
+                uint32_t src_r = term_reg.count(sa) ? term_reg[sa] : get_ground_reg(sa);
+                if (src_r == UINT32_MAX) {
                     EMInstr fi;
                     fi.op = EMInstr::Op::FIND;
                     fi.fn = fn;
                     fi.arity = arity;
                     fi.out_reg = app_reg;
                     prog.code.push_back(fi);
+                    start_arg = -1;
+                } else {
+                    EMInstr ri;
+                    ri.op = EMInstr::Op::REVERSE;
+                    ri.fn = fn;
+                    ri.arity = arity;
+                    ri.arg_pos = static_cast<uint32_t>(start_arg);
+                    ri.src_reg = src_r;
+                    ri.out_reg = app_reg;
+                    prog.code.push_back(ri);
                 }
+            } else {
+                EMInstr fi;
+                fi.op = EMInstr::Op::FIND;
+                fi.fn = fn;
+                fi.arity = arity;
+                fi.out_reg = app_reg;
+                prog.code.push_back(fi);
+            }
         }
 
-        // Order remaining arguments: unseen vars -> ground/seen -> nested non-var subterms
+        // Order remaining arguments: unseen vars -> ground/seen -> nested non-var subterms.
         std::vector<uint32_t> arg_order;
         arg_order.reserve(arity);
         std::vector<bool> used(arity, false);
         if (start_arg >= 0) used[static_cast<size_t>(start_arg)] = true;
         for (uint32_t i = 0; i < arity; ++i) {
-            if (!used[i] && app->param(i)->is_variable() && !term_reg.count(app->param(i))) {
+            Term* a = app->param(i);
+            if (a->is_annotated()) a = a->as_annot()->subterm();
+            if (!used[i] && a->is_variable() && !term_reg.count(a)) {
                 arg_order.push_back(i);
                 used[i] = true;
             }
         }
         for (uint32_t i = 0; i < arity; ++i) {
-            if (!used[i] && (term_reg.count(app->param(i)) || is_ground_wrt(app->param(i), qvars))) {
+            Term* a = app->param(i);
+            if (a->is_annotated()) a = a->as_annot()->subterm();
+            if (!used[i] && (term_reg.count(a) || is_ground_wrt(a, qvars))) {
                 arg_order.push_back(i);
                 used[i] = true;
             }
         }
         for (uint32_t i = 0; i < arity; ++i) {
-            if (!used[i] && has_nonvar_or_seen(app->param(i), qvars, term_reg)) {
+            Term* a = app->param(i);
+            if (a->is_annotated()) a = a->as_annot()->subterm();
+            if (!used[i] && has_nonvar_or_seen(a, qvars, term_reg)) {
                 arg_order.push_back(i);
                 used[i] = true;
             }
@@ -197,14 +330,14 @@ EMatchingProgram EMatchingEngine::compile(CClosure& cc,
             if (!used[i]) arg_order.push_back(i);
         }
 
-        // Defer recursive nested patterns until cheap vars/comparisons have been emitted
-        std::vector<std::pair<Term*, uint32_t>> nested;
+        // Emit cheap GET_ARG / COMPARE immediately; feed nested subpatterns back into the
+        // shared 4-bucket worklist so tighter constraints across sibling patterns run first.
         for (uint32_t ai : arg_order) {
             Term* arg_t = app->param(ai);
             if (arg_t->is_annotated()) arg_t = arg_t->as_annot()->subterm();
             if (is_ground_wrt(arg_t, qvars)) {
                 uint32_t gr = get_ground_reg(arg_t);
-                if (gr == UINT32_MAX) return false;
+                if (gr == UINT32_MAX) return prog;
                 uint32_t tr = alloc_reg();
                 EMInstr ga;
                 ga.op = EMInstr::Op::GET_ARG;
@@ -250,17 +383,9 @@ EMatchingProgram EMatchingEngine::compile(CClosure& cc,
                 ga.arg_pos = ai;
                 ga.out_reg = tr;
                 prog.code.push_back(ga);
-                nested.emplace_back(arg_t, tr);
+                worklist.push_back({arg_t, tr});
             }
         }
-        for (auto [nt, nr] : nested) {
-            if (!compile_pat(nt, nr)) return false;
-        }
-        return true;
-    };
-
-    for (Term* pat : patterns) {
-        if (!compile_pat(pat, UINT32_MAX)) return prog;
     }
 
     prog.var_regs.reserve(vars.size());
@@ -289,40 +414,50 @@ void EMatchingEngine::execute(CClosure& cc,
                               UintLearner* term_learner) {
     if (!prog.valid || max_results == 0) return;
 
-    // Pre-index CCAppTerm* by FunctionSymbol* once per execution for fast FIND instructions
-    bool needs_find = false;
+    // Pre-index CCAppTerm* by (FunctionSymbol*, arity) once per execution for FIND instructions.
+    std::unordered_map<FuncArityKey, std::vector<CCAppTerm*>, FuncArityHash> by_func;
     for (const auto& ins : prog.code) {
-        if (ins.op == EMInstr::Op::FIND) { needs_find = true; break; }
+        if (ins.op == EMInstr::Op::FIND) {
+            by_func.try_emplace({ins.fn, ins.arity});
+        }
     }
-    std::unordered_map<FunctionSymbol*, std::vector<CCAppTerm*>> by_func;
-    if (needs_find) {
+    if (!by_func.empty()) {
         for (CCTerm* t : cc.all_terms()) {
             if (!t->is_app()) continue;
             CCAppTerm* app = t->as_app();
-            by_func[app->func()].push_back(app);
+            auto it = by_func.find({app->func(), static_cast<uint32_t>(app->num_args())});
+            if (it != by_func.end()) it->second.push_back(app);
         }
     }
 
     std::vector<CCTerm*> regs = prog.init_regs;
     std::vector<CCTerm*> rep_key(prog.vars.size(), nullptr);
-    std::unordered_set<uint64_t> local_seen;
+    std::unordered_set<std::vector<CCTerm*>, RepTupleHash> local_seen;
     std::vector<uint32_t> cur_term_ids;
+    std::vector<uint32_t> order_buf;
+    std::vector<std::pair<uint32_t, CCAppTerm*>> app_map_buf;
 
-    // Reorder a candidate CCAppTerm* vector by term_learner Q-values (epsilon-greedy) when active.
+    // Reorder a candidate CCAppTerm* vector by term_learner Q-values (epsilon-greedy) without
+    // allocating a hash map per instruction.
     auto order_apps = [&](std::vector<CCAppTerm*>& apps) {
         if (!term_learner || apps.size() <= 1) return;
-        std::vector<uint32_t> order;
-        order.reserve(apps.size());
-        std::unordered_map<uint32_t, CCAppTerm*> id_to_app;
-        id_to_app.reserve(apps.size() * 2);
+        order_buf.clear();
+        order_buf.reserve(apps.size());
+        app_map_buf.clear();
+        app_map_buf.reserve(apps.size());
         for (CCAppTerm* app : apps) {
             uint32_t id = app->id();
-            order.push_back(id);
-            id_to_app.emplace(id, app);
+            order_buf.push_back(id);
+            app_map_buf.emplace_back(id, app);
         }
-        term_learner->order_candidates(order);
-        for (size_t i = 0; i < order.size(); ++i) {
-            apps[i] = id_to_app[order[i]];
+        std::sort(app_map_buf.begin(), app_map_buf.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        term_learner->order_candidates(order_buf);
+        for (size_t i = 0; i < order_buf.size(); ++i) {
+            uint32_t id = order_buf[i];
+            auto it = std::lower_bound(app_map_buf.begin(), app_map_buf.end(), id,
+                                       [](const auto& p, uint32_t key) { return p.first < key; });
+            apps[i] = it->second;
         }
     };
 
@@ -331,13 +466,12 @@ void EMatchingEngine::execute(CClosure& cc,
         const EMInstr& ins = prog.code[pc];
         switch (ins.op) {
             case EMInstr::Op::FIND: {
-                auto it = by_func.find(ins.fn);
+                auto it = by_func.find({ins.fn, ins.arity});
                 if (it == by_func.end()) return;
                 if (term_learner && it->second.size() > 1) {
                     order_apps(it->second);
                 }
                 for (CCAppTerm* app : it->second) {
-                    if (app->num_args() != ins.arity) continue;
                     regs[ins.out_reg] = app;
                     if (term_learner) cur_term_ids.push_back(app->id());
                     run(pc + 1);
@@ -350,13 +484,24 @@ void EMatchingEngine::execute(CClosure& cc,
                 CCTerm* src = regs[ins.src_reg];
                 if (!src) return;
                 CCTerm* srep = src->rep();
-                std::unordered_set<CCAppTerm*> visited_p;
                 std::vector<CCAppTerm*> cands;
-                for (CCAppTerm* p : srep->parents) {
-                    if (!visited_p.insert(p).second) continue;
-                    if (p->func() != ins.fn || p->num_args() != ins.arity) continue;
-                    if (ins.arg_pos >= p->num_args() || p->arg(ins.arg_pos)->rep() != srep) continue;
-                    cands.push_back(p);
+                const auto& parents = srep->parents;
+                if (parents.size() <= 16) {
+                    for (CCAppTerm* p : parents) {
+                        if (p->func() != ins.fn || p->num_args() != ins.arity) continue;
+                        if (ins.arg_pos >= p->num_args() || p->arg(ins.arg_pos)->rep() != srep) continue;
+                        if (std::find(cands.begin(), cands.end(), p) == cands.end()) {
+                            cands.push_back(p);
+                        }
+                    }
+                } else {
+                    for (CCAppTerm* p : parents) {
+                        if (p->func() != ins.fn || p->num_args() != ins.arity) continue;
+                        if (ins.arg_pos >= p->num_args() || p->arg(ins.arg_pos)->rep() != srep) continue;
+                        cands.push_back(p);
+                    }
+                    std::sort(cands.begin(), cands.end());
+                    cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
                 }
                 order_apps(cands);
                 for (CCAppTerm* p : cands) {
@@ -404,18 +549,15 @@ void EMatchingEngine::execute(CClosure& cc,
                 return;
             }
             case EMInstr::Op::YIELD: {
-                uint64_t h = 0;
                 for (size_t i = 0; i < prog.var_regs.size(); ++i) {
                     CCTerm* r = regs[prog.var_regs[i]];
                     if (!r) return;
-                    CCTerm* rp = r->rep();
-                    rep_key[i] = rp;
-                    h ^= static_cast<uint64_t>(rp->id()) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                    rep_key[i] = r->rep();
                 }
                 if (seen_dawg && seen_root && seen_dawg->get_value(seen_root, rep_key) == skip_val) {
                     return;
                 }
-                if (!local_seen.insert(h).second) return;
+                if (!local_seen.insert(rep_key).second) return;
                 EMatchResult er;
                 er.rep_tuple = rep_key;
                 if (term_learner) er.matched_term_ids = cur_term_ids;

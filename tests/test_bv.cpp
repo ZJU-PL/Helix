@@ -438,9 +438,92 @@ static void test_bv_four_phases() {
     std::cout << "[PASS] test_bv_four_phases\n";
 }
 
+void test_bv_merge_table() {
+    using namespace helix::bv;
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) { std::cerr << "FAIL: " << msg << "\n"; std::exit(1); }
+    };
+    struct LocalSilentLog : LogProxy {
+        void log(int, const std::string&) override {}
+    } silent;
+    constexpr const char* kBackend = "auto";
+
+    // Unit test MergeTable union-find + push/pop
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Term* x = th.term(th.declare_fun("mx", {}, bv8));
+        Term* y = th.term(th.declare_fun("my", {}, bv8));
+        Term* z = th.term(th.declare_fun("mz", {}, bv8));
+        MergeTable mt;
+        chk(mt.merge(x, y, true), "merge x y");
+        chk(mt.find(y) == x, "find y == x");
+        chk(mt.are_merged(x, y), "are_merged x y");
+        mt.push();
+        chk(mt.merge(y, z, true), "merge y z");
+        chk(mt.find(z) == x, "find z == x");
+        chk(mt.merge_count() == 2, "merge_count == 2");
+        mt.pop();
+        chk(mt.find(y) == x, "find y after pop");
+        chk(mt.find(z) == z, "find z after pop");
+        chk(!mt.are_merged(x, z), "not merged x z after pop");
+        chk(mt.merge_count() == 1, "merge_count == 1 after pop");
+        mt.clear();
+        chk(mt.empty(), "mt empty after clear");
+    }
+
+    // End-to-end incremental QF_BV solve verifying MergeTable sharing & pop isolation
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Sort* s2[2] = {bv8, bv8};
+        Term* x = th.term(th.declare_fun("x", {}, bv8));
+        Term* y = th.term(th.declare_fun("y", {}, bv8));
+        Term* c3 = th.bitvec_const(BigInt(3), 8);
+        Term* c5 = th.bitvec_const(BigInt(5), 8);
+        Term* cf = th.bitvec_const(BigInt(15), 8);
+
+        BvTheory bvt(th, silent);
+        std::vector<Term*> asserts;
+        std::vector<size_t> marks;
+        std::vector<std::string> names;
+
+        // Level 0: x > 3 (pass a per-call assumption so level 0 runs the bit-blaster and populates bv_cache_[x])
+        Term* x_gt_2 = th.term(th.get_function(smtlib::BVUGT, s2), x, th.bitvec_const(BigInt(2), 8));
+        asserts.push_back(th.term(th.get_function(smtlib::BVUGT, s2), x, c3));
+        chk(bvt.solve(asserts, marks, names, std::vector<Term*>{x_gt_2}, kBackend, false, false) == BvResult::SAT, "lvl0 sat");
+
+        // Level 1: (= x y) and y < 5 => merges fresh y -> encoded x, forces x = y = 4
+        bvt.push();
+        marks.push_back(asserts.size());
+        asserts.push_back(th.mk_eq(x, y));
+        asserts.push_back(th.term(th.get_function(smtlib::BVULT, s2), y, c5));
+        chk(bvt.solve(asserts, marks, names, {}, kBackend, false, false) == BvResult::SAT, "lvl1 sat");
+        chk(bvt.merge_table_count() >= 1, "merge_table_count >= 1");
+        chk(bvt.evaluate(x) == bvt.evaluate(y), "eval x == eval y");
+        chk(bvt.evaluate(x)->as_const()->as_bigint() == BigInt(4), "eval x == 4");
+
+        // Still level 1: assuming (distinct x y) must be UNSAT
+        Term* neq_xy = th.mk_not(th.mk_eq(x, y));
+        chk(bvt.solve(asserts, marks, names, std::vector<Term*>{neq_xy}, kBackend, false, false) == BvResult::UNSAT,
+            "lvl1 distinct x y unsat");
+
+        // Pop level 1: y must be completely unmerged from x!
+        bvt.pop(1);
+        asserts.resize(marks.back());
+        marks.pop_back();
+        asserts.push_back(neq_xy);
+        asserts.push_back(th.mk_eq(y, cf));
+        chk(bvt.solve(asserts, marks, names, {}, kBackend, false, false) == BvResult::SAT, "post-pop sat");
+        chk(bvt.evaluate(y)->as_const()->as_bigint() == BigInt(15), "post-pop y == 15");
+        chk(bvt.evaluate(x)->as_const()->as_bigint() != BigInt(15), "post-pop x != 15");
+    }
+    std::cout << "[PASS] test_bv_merge_table\n";
+}
 
 int main() {
     test_bv_four_phases();
+    test_bv_merge_table();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

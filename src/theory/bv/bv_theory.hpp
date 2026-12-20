@@ -10,6 +10,7 @@
 #include "theory/bv/bv_fun_solver.hpp"
 #include "theory/bv/bv_rewriter.hpp"
 #include "theory/bv/bv_val_key.hpp"
+#include "theory/bv/merge_table.hpp"
 #include "util/logger.hpp"
 #include "util/timeout.hpp"
 
@@ -85,6 +86,7 @@ public:
     const std::unordered_set<Term*, TermPtrHash, TermPtrEq>& declared_consts() const noexcept { return declared_consts_; }
     const std::unordered_map<FunctionSymbol*, std::vector<std::pair<std::vector<Term*>, Term*>>>& model_uf_tables() const noexcept { return model_uf_tables_; }
     Term* default_value_for(Sort* s) { return default_value(s); }
+    size_t merge_table_count() const noexcept { return bv_merge_.merge_count(); }
 
 private:
     struct LitClauseHash {
@@ -163,6 +165,7 @@ private:
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> subst_map_;
     std::vector<Term*> subst_undo_;
     std::vector<size_t> subst_marks_;
+    MergeTable bv_merge_;
     std::vector<std::string> unsat_core_names_;
     std::vector<Term*> unsat_assumptions_;
 
