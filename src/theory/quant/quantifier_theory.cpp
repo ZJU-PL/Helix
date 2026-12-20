@@ -1366,7 +1366,10 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
             }
         }
         Term* def_v = nullptr;
-        if (rs->is_int_sort() || rs->is_real_sort()) {
+        if (rs->is_int_sort()) {
+            max_num = max_num.ceil().add(Rational::one());
+            def_v = th_.numeral(max_num.numerator(), rs);
+        } else if (rs->is_real_sort()) {
             max_num = max_num.add(Rational::one());
             def_v = th_.constant(max_num, rs);
         } else if (rs->is_bool_sort()) {

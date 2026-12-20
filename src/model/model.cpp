@@ -718,13 +718,50 @@ void ModelBuilder::build() {
     fresh_real_ctr_ = 0;
 
     // 1a. Seed constrained numeric classes first so they reserve their values in used_*_vals_
+    std::unordered_map<FunctionSymbol*, Term*> forced_to_real_consts;
+    auto sync_to_real_members = [&](CCTerm* rep, Term* val) {
+        if (!rep || !val || !rep->sort()->real_sort()->is_real_sort() || !val->is_constant()) return;
+        Rational r = val->as_const()->rational();
+        if (!r.is_integral()) return;
+        Term* iv = th_.numeral(r.numerator(), th_.int_sort());
+        for (CCTerm* m : rep->members) {
+            Term* ft = m->flat_term();
+            if (!ft || !ft->is_application()) continue;
+            auto* app = ft->as_app();
+            if (app->function()->name() != smtlib::TO_REAL || app->num_params() != 1) continue;
+            Term* arg = app->param(0);
+            if (!arg->sort()->real_sort()->is_int_sort()) continue;
+            if (CCTerm* ac = cc_.get_cc_term(arg)) {
+                if (!class_vals_.count(ac->rep())) {
+                    class_vals_[ac->rep()] = iv;
+                    used_int_vals_.insert(r);
+                }
+            } else if (arg->is_application() && arg->as_app()->num_params() == 0 &&
+                       arg->as_app()->function()->is_uninterpreted()) {
+                forced_to_real_consts[arg->as_app()->function()] = iv;
+                used_int_vals_.insert(r);
+            }
+        }
+    };
+    auto has_to_real_member = [](CCTerm* rep) -> bool {
+        for (CCTerm* m : rep->members) {
+            Term* ft = m->flat_term();
+            if (ft && ft->is_application() &&
+                ft->as_app()->function()->name() == smtlib::TO_REAL &&
+                ft->as_app()->num_params() == 1) {
+                return true;
+            }
+        }
+        return false;
+    };
     for (CCTerm* rep : cc_.representatives()) {
         Sort* rs = rep->sort()->real_sort();
         if (!rs->is_numeric_sort()) continue;
         for (CCTerm* m : rep->members) {
             if (m->flat_term()->is_constant() ||
                 (m->flat_term()->is_application() && SMTAffineTerm::from_term(m->flat_term()).is_constant())) {
-                get_class_value(rep);
+                Term* v = get_class_value(rep);
+                sync_to_real_members(rep, v);
                 break;
             }
             if (m->shared_la) {
@@ -732,14 +769,31 @@ void ModelBuilder::build() {
                 if (!lv->bounds.empty() || !lv->equalities.empty() || lv->is_basic ||
                     !lv->col_rows.empty() || lv->lower.is_finite() || lv->upper.is_finite() ||
                     nl_terms_.count(m->flat_term()) > 0) {
-                    get_class_value(rep);
+                    Term* v = get_class_value(rep);
+                    sync_to_real_members(rep, v);
                     break;
                 }
             } else if (linar_.has_var(m->flat_term())) {
-                get_class_value(rep);
+                Term* v = get_class_value(rep);
+                sync_to_real_members(rep, v);
                 break;
             }
         }
+    }
+    // 1a-bis. Seed unconstrained Real classes containing (to_real x) before fresh Int classes
+    // so x and (to_real x) receive the exact same unused integral value (e.g. store A (to_real x) v).
+    for (CCTerm* rep : cc_.representatives()) {
+        Sort* rs = rep->sort()->real_sort();
+        if (!rs->is_real_sort() || class_vals_.count(rep) || !has_to_real_member(rep)) continue;
+        Rational r = Rational::value_of(fresh_real_ctr_++, 1);
+        while (used_real_vals_.count(r) || used_int_vals_.count(r)) {
+            r = Rational::value_of(fresh_real_ctr_++, 1);
+        }
+        used_real_vals_.insert(r);
+        used_int_vals_.insert(r);
+        Term* v = normalize_constant(th_, th_.constant(r, rs));
+        class_vals_[rep] = v;
+        sync_to_real_members(rep, v);
     }
     // 1b. Seed booleans, remaining unconstrained numeric classes, and uninterpreted equivalence classes
     for (CCTerm* rep : cc_.representatives()) {
@@ -780,6 +834,8 @@ void ModelBuilder::build() {
             CCTerm* ct = cc_.get_cc_term(th_.term(fn));
             if (ct) {
                 fun_defaults_[fn] = get_class_value(ct->rep());
+            } else if (auto fit = forced_to_real_consts.find(fn); fit != forced_to_real_consts.end()) {
+                fun_defaults_[fn] = fit->second;
             } else if (fn->return_sort()->is_numeric_sort()) {
                 Term* ft = th_.term(fn);
                 fun_defaults_[fn] = linar_.has_var(ft)

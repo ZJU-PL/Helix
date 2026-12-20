@@ -316,6 +316,45 @@ static void test_model_array_disambiguation_and_checked_eval() {
     )";
     CHECK(trim(run_smt2(quant_inside_store)) == "sat");
 
+    // Regression 3 (Iter 13 CHK_QF_AUFLIRA): unconstrained (to_real x) in array index must agree
+    // with x (both 0-ary constants absent from CClosure and UF apps present in CClosure).
+    const std::string to_real_const_idx = R"(
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (set-logic QF_AUFLIRA)
+        (declare-fun A () (Array Real Real))
+        (declare-fun i14 () Int)
+        (assert (= (store A (to_real i14) 5.0) A))
+        (assert (= (select A 0.0) 1.0))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(to_real_const_idx)) == "sat");
+
+    const std::string to_real_uf_idx = R"(
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (set-logic QF_AUFLIRA)
+        (declare-fun A () (Array Real Real))
+        (declare-fun f (Int) Int)
+        (assert (= (store A (to_real (f 0)) 5.0) A))
+        (assert (= (select A 0.0) 1.0))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(to_real_uf_idx)) == "sat");
+
+    // Regression 4 (Iter 13 ERR_UFLIRA): try_mbqi() default value for Int-sorted UF must be
+    // integral even when max_num was bumped by a non-integral Real term.
+    const std::string mbqi_mixed_num = R"(
+        (set-logic UFLIRA)
+        (declare-fun f (Int) Int)
+        (assert (is_int 1446.6803))
+        (assert (forall ((x Int)) (> (f x) 0)))
+        (assert (= (f 1) 2))
+        (check-sat)
+    )";
+    std::string r4 = trim(run_smt2(mbqi_mixed_num));
+    CHECK(r4.find("(error") == std::string::npos);
+
     std::cout << "[PASS] test_model_array_disambiguation_and_checked_eval\n";
     ++g_passed;
 }
