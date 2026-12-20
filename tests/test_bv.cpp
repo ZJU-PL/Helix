@@ -741,6 +741,45 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(bvt.check_assertions(asserts, err), err.c_str());
     }
 
+    // 7. Closed symbols inside `let` bodies must still hit global caches/model maps during evaluation and encoding
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level >= 3 || msg.find("ERROR") != std::string::npos || msg.find("failed") != std::string::npos) {
+                    errs += msg + "\n";
+                }
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-const b1 Bool)
+            (declare-const x16 (_ BitVec 16))
+            (declare-const x32 (_ BitVec 32))
+            (declare-const x128 (_ BitVec 128))
+            (assert (let ((lb b1)) b1))
+            (assert (bvnego (let ((lv6 (let ((lv7 x128)) x16))) lv6)))
+            (assert (let ((lb15 (bvule (_ bv15 5) (_ bv16 5)))) (= x32 (_ bv1758694821 32))))
+            (assert (let ((s (_ bv1 8))) (let ((s (bvadd s (_ bv1 8)))) (= s (_ bv2 8)))))
+            (check-sat)
+            (push 1)
+            (assert (let ((lb false)) (not b1)))
+            (check-sat)
+            (pop 1)
+        )";
+        parser.parse_string(smt);
+        std::string res = out.str();
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(res.find("sat\n") != std::string::npos, "let closed-symbol sat");
+        chk(res.find("unsat\n") != std::string::npos, "let closed-symbol unsat");
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 

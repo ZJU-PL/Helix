@@ -559,7 +559,8 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
     while (t->is_annotated()) t = t->as_annot()->subterm();
     if (t == th_.true_term()) return AIG_TRUE;
     if (t == th_.false_term()) return AIG_FALSE;
-    if (env.empty()) {
+    const bool closed = env.empty() || t->free_vars().empty();
+    if (closed) {
         if (auto it = bool_cache_.find(t); it != bool_cache_.end()) return it->second;
     }
     if (t->is_variable()) {
@@ -576,7 +577,7 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
     }
     if (!t->is_application()) {
         AigLit v = aig_->mk_var();
-        if (env.empty()) bool_cache_[t] = v;
+        if (closed) bool_cache_[t] = v;
         return v;
     }
 
@@ -709,7 +710,8 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
     while (t->is_annotated()) t = t->as_annot()->subterm();
     uint32_t w = t->sort()->bitvec_width();
     if (t->is_constant()) return bb_->bv_const(t->as_const()->rational().numerator(), w);
-    if (env.empty()) {
+    const bool closed = env.empty() || t->free_vars().empty();
+    if (closed) {
         Term* rep = bv_merge_.find(t);
         if (rep && rep != t) return encode_bv(rep, env);
         if (auto it = bv_cache_.find(t); it != bv_cache_.end()) return it->second;
@@ -728,7 +730,7 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
     }
     if (!t->is_application()) {
         Bits v = bb_->bv_var(w);
-        if (env.empty()) bv_cache_[t] = v;
+        if (closed) bv_cache_[t] = v;
         return v;
     }
 
@@ -1812,7 +1814,7 @@ Term* BvTheory::eval_term_rec(Term* t, const LetEnv& env) {
         for (size_t i = 0; i < lt->variables().size(); ++i) nenv[lt->variables()[i]] = eval_term_rec(lt->values()[i], env);
         return eval_term_rec(lt->subterm(), nenv);
     }
-    if (env.empty()) {
+    if (env.empty() || t->free_vars().empty()) {
         if (auto sit = subst_map_.find(t); sit != subst_map_.end()) {
             Term* cur = sit->second;
             int guard = 0;
