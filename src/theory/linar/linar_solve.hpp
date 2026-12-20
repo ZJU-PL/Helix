@@ -1,0 +1,347 @@
+#pragma once
+
+#include "convert/smt_affine_term.hpp"
+#include "dpll/dpll_engine.hpp"
+#include "dpll/i_theory.hpp"
+#include "theory/cclosure/cc_term.hpp"
+#include "theory/linar/lin_var.hpp"
+#include "theory/linar/nonlinear_solve.hpp"
+#include "util/linked_hash_map.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace smtinterpol {
+
+class CClosure;
+class BoundConstraint;
+class LAEquality;
+
+// Farkas proof annotation for linear arithmetic lemmas (used by proofs & LAInterpolator).
+class LAAnnotation : public IAnnotation {
+public:
+    struct Entry {
+        Literal lit;
+        Rational coeff; // positive Farkas multiplier proving sum(coeff * lit) is false
+    };
+
+    explicit LAAnnotation(std::string_view rule = "LA") : rule_(rule) {}
+    void add(Literal lit, Rational coeff) { entries_.push_back({lit, std::move(coeff)}); }
+    const std::vector<Entry>& entries() const noexcept { return entries_; }
+    const std::string& rule() const noexcept { return rule_; }
+    bool is_la() const noexcept override { return true; }
+    std::string to_string() const override { return rule_; }
+
+private:
+    std::string rule_;
+    std::vector<Entry> entries_;
+};
+
+// A linear variable (either a base SMT term or a slack variable representing a linear combination).
+struct LinVar {
+    uint32_t id = 0;
+    bool is_int = false;
+    bool is_slack = false;
+    bool is_basic = false;
+    int32_t basic_row = -1; // index in rows_ if is_basic
+    Term* term = nullptr;   // nullptr for unnamed slack
+    std::vector<std::pair<uint32_t, Rational>> def; // for slack: var_id -> coeff
+
+    // Current assignment in Simplex model (r + eps*delta)
+    ExactInfinitesimalNumber value;
+
+    // Active bounds
+    InfinitesimalNumber lower = InfinitesimalNumber::negative_infinity();
+    InfinitesimalNumber upper = InfinitesimalNumber::positive_infinity();
+    Literal lower_reason;
+    Literal upper_reason;
+    bool lower_is_strict = false;
+    bool upper_is_strict = false;
+
+    // Bound atoms defined over this variable (sorted/listed for bound propagation)
+    std::vector<BoundConstraint*> bounds;
+    std::vector<LAEquality*> equalities;
+
+    // Column occurrence set: indices of basic rows containing this non-basic var
+    std::vector<uint32_t> col_rows;
+
+    // Shared CC term if Nelson-Oppen shared
+    CCTerm* cc_term = nullptr;
+};
+
+// Represents (var <= bound).
+// For Real: positive lit => var <= bound; negative lit => var >= bound + eps (i.e. var > bound).
+// For Int:  bound is integer; positive lit => var <= bound; negative lit => var >= bound + 1.
+class BoundConstraint : public DPLLAtom {
+public:
+    BoundConstraint(LinVar* var, InfinitesimalNumber bound, uint32_t stack_level, Term* smt_term) noexcept
+        : DPLLAtom(AtomKind::BoundConstraint, stack_level,
+                   static_cast<int32_t>(var->id * 0x9e3779b1u ^ bound.real().hash_code())),
+          var_(var), bound_(std::move(bound)), smt_term_(smt_term) {}
+
+    LinVar* var() const noexcept { return var_; }
+    const InfinitesimalNumber& bound() const noexcept { return bound_; }
+    InfinitesimalNumber neg_lower_bound() const {
+        if (var_->is_int) {
+            return InfinitesimalNumber(bound_.real().add(Rational::one()), 0);
+        }
+        return InfinitesimalNumber(bound_.real(), bound_.eps() + 1);
+    }
+    Term* get_smt_formula(Theory&) override { return smt_term_; }
+    Term* smt_term() const noexcept { return smt_term_; }
+    std::string to_string() const override;
+
+private:
+    LinVar* var_;
+    InfinitesimalNumber bound_;
+    Term* smt_term_;
+};
+
+// Represents (var = value).
+class LAEquality : public DPLLAtom {
+public:
+    LAEquality(LinVar* var, Rational value, uint32_t stack_level, Term* smt_term) noexcept
+        : DPLLAtom(AtomKind::LAEquality, stack_level,
+                   static_cast<int32_t>(var->id * 0x85ebca6bu ^ value.hash_code())),
+          var_(var), value_(std::move(value)), smt_term_(smt_term) {}
+
+    LinVar* var() const noexcept { return var_; }
+    const Rational& value() const noexcept { return value_; }
+    Term* get_smt_formula(Theory&) override { return smt_term_; }
+    Term* smt_term() const noexcept { return smt_term_; }
+    std::string to_string() const override;
+
+    // Companion bounds: var <= value, var >= value
+    BoundConstraint* le_bound = nullptr;
+    BoundConstraint* ge_bound = nullptr; // negated => var >= value (i.e. neg of var <= value - 1 or value - eps)
+    CCEquality* cc_eq = nullptr;
+
+private:
+    LinVar* var_;
+    Rational value_;
+    Term* smt_term_;
+};
+
+// Full Dutertre-de Moura Simplex solver for QF_LIA / QF_LRA / QF_LIRA / IDL / RDL
+// with exact infinitesimal numbers, Farkas conflict explanations, integer branch-and-bound
+// + GCD checks, and Nelson-Oppen equality sharing with CClosure.
+class LinArSolve : public ITheory {
+public:
+    explicit LinArSolve(DPLLEngine& engine, CClosure* cc = nullptr);
+    ~LinArSolve() override;
+
+    void set_cclosure(CClosure* cc) noexcept { cc_ = cc; }
+
+    // Build / retrieve variables and constraints from normalized SMTAffineTerm
+    LinVar* get_or_create_base_var(Term* t);
+    LinVar* get_or_create_affine_var(const SMTAffineTerm& aff, bool is_int, Rational& out_offset, Rational& out_scale);
+    LinVar* find_existing_affine_var(const SMTAffineTerm& aff, Rational& out_offset, Rational& out_scale) const;
+    BoundConstraint* create_bound(const SMTAffineTerm& lhs_minus_rhs, bool is_strict, bool is_int, Term* smt_term);
+    Literal create_bound_lit(const SMTAffineTerm& lhs_minus_rhs, bool is_strict, bool is_int, Term* smt_term);
+    LAEquality* create_equality(const SMTAffineTerm& lhs_minus_rhs, bool is_int, Term* smt_term);
+
+    // Nonlinear arithmetic registration (Incremental Linearization)
+    void register_nl_mul(Term* prod, const std::vector<Term*>& factors) { nl_.register_mul(prod, factors); }
+    void register_nl_divmod(Term* a, Term* b, Term* div_t, Term* mod_t) { nl_.register_divmod(a, b, div_t, mod_t); }
+    void register_nl_divide(Term* a, Term* b, Term* q_t) { nl_.register_divide(a, b, q_t); }
+    bool nl_all_satisfied() const noexcept { return nl_.all_satisfied(); }
+    bool nl_has_constraints() const noexcept { return nl_.has_constraints(); }
+
+    // Register shared numeric term between CClosure and LinArSolve
+    void add_shared_term(CCTerm* cc_term, const SMTAffineTerm& aff);
+
+    // Direct model lookup after SAT (returns exact finite Rational by picking safe small delta > 0)
+    Rational get_model_value(Term* t);
+    Rational get_var_value(LinVar* v);
+    bool has_var(Term* t) const;
+    const std::vector<LinVar*>& vars() const noexcept { return vars_; }
+
+    // ITheory interface
+    Clause* start_check() override;
+    void end_check() override;
+    Clause* set_literal(Literal lit) override;
+    void backtrack_literal(Literal lit) override;
+    Clause* checkpoint() override;
+    Clause* final_check() override;
+    Literal get_propagated_literal() override;
+    Clause* get_unit_clause(Literal lit) override;
+    Literal get_suggestion() override;
+    int check_completeness() override {
+        return (nl_.has_constraints() && !nl_.all_satisfied())
+            ? DPLLEngine::INCOMPLETE_THEORY
+            : DPLLEngine::COMPLETE;
+    }
+    void increased_decide_level(int level) override;
+    void decreased_decide_level(int level) override;
+    void backtrack_start() override;
+    Clause* backtrack_complete() override;
+    void backtrack_all() override;
+    void remove_atom(DPLLAtom* atom) override;
+    void push() override;
+    void pop() override;
+    std::string name() const override { return "LinArSolve"; }
+
+    // Stats
+    uint64_t num_pivots() const noexcept { return num_pivots_; }
+    uint64_t num_cuts() const noexcept { return num_cuts_; }
+
+private:
+    struct TableauRow {
+        uint32_t basic_var = 0;
+        LinkedHashMap<uint32_t, Rational> coeffs; // nonbasic var_id -> coeff (nonzero)
+    };
+
+    struct BoundUndo {
+        uint32_t var_id;
+        bool is_lower;
+        InfinitesimalNumber old_bound;
+        Literal old_reason;
+        bool old_strict;
+    };
+
+    struct LiteralMark {
+        size_t bound_undo_pos;
+    };
+
+    // Core Simplex operations
+    LinVar* create_var_internal(bool is_int, bool is_slack, Term* term);
+    LinVar* find_or_create_slack(const std::vector<std::pair<uint32_t, Rational>>& norm_def, bool is_int);
+    Clause* assert_lower(LinVar* v, const InfinitesimalNumber& bound, Literal reason, bool strict);
+    Clause* assert_upper(LinVar* v, const InfinitesimalNumber& bound, Literal reason, bool strict);
+    void update_nonbasic_value(LinVar* v, const ExactInfinitesimalNumber& new_val);
+    void pivot(uint32_t row_idx, uint32_t entering_var);
+    Clause* try_soi_step(bool& out_pivoted);
+    Clause* solve_simplex();
+    Clause* make_row_conflict(const TableauRow& row, bool violated_lower);
+    void propagate_bounds_for_var(LinVar* v);
+    void compute_model_delta();
+
+    // Integer & equality handling
+    Clause* check_integer_gcd(LinVar* v);
+    bool generate_hnf_cut();
+    Clause* check_integer_feasibility();
+    Clause* check_disequalities();
+    void mutate_shared_collisions(const std::vector<size_t>& active);
+    Clause* check_nelson_oppen();
+    Clause* make_gomory_or_branch_cut(LinVar* basic_v, const TableauRow& row);
+
+    // Helper: create a bound constraint directly on an existing LinVar
+    BoundConstraint* get_or_create_var_bound(LinVar* v, const InfinitesimalNumber& b);
+    LAEquality* get_or_create_var_eq(LinVar* v, const Rational& val);
+
+    void add_col_entry(uint32_t var_id, uint32_t row_idx);
+    void remove_col_entry(uint32_t var_id, uint32_t row_idx);
+
+    DPLLEngine& engine_;
+    CClosure* cc_ = nullptr;
+
+    std::vector<std::unique_ptr<LinVar>> owned_vars_;
+    std::vector<std::unique_ptr<BoundConstraint>> owned_bounds_;
+    std::vector<std::unique_ptr<LAEquality>> owned_eqs_;
+    std::vector<LinVar*> vars_;
+    std::vector<BoundConstraint*> all_bounds_;
+    std::vector<LAEquality*> all_eqs_;
+    std::vector<TableauRow> rows_;
+
+    struct BoundKey {
+        uint32_t vid;
+        InfinitesimalNumber b;
+        bool operator==(const BoundKey& o) const noexcept {
+            return vid == o.vid && b.eps() == o.b.eps() && b.real() == o.b.real();
+        }
+    };
+    struct BoundKeyHash {
+        size_t operator()(const BoundKey& k) const noexcept {
+            uint64_t h = hash_utils::hash_jenkins(k.vid, static_cast<uint32_t>(k.b.eps() + 16));
+            return hash_utils::hash_jenkins(static_cast<uint32_t>(h), k.b.real().hash_code());
+        }
+    };
+    struct EqKey {
+        uint32_t vid;
+        Rational val;
+        bool operator==(const EqKey& o) const noexcept {
+            return vid == o.vid && val == o.val;
+        }
+    };
+    struct EqKeyHash {
+        size_t operator()(const EqKey& k) const noexcept {
+            return hash_utils::hash_jenkins(k.vid, k.val.hash_code());
+        }
+    };
+    struct SlackKey {
+        std::vector<std::pair<uint32_t, Rational>> def;
+        bool operator==(const SlackKey& o) const noexcept {
+            return def == o.def;
+        }
+    };
+    struct SlackKeyHash {
+        size_t operator()(const SlackKey& k) const noexcept {
+            uint32_t h = 0x811c9dc5u;
+            for (const auto& [vid, coeff] : k.def) {
+                h = hash_utils::hash_jenkins(h, vid);
+                h = hash_utils::hash_jenkins(h, coeff.hash_code());
+            }
+            return h;
+        }
+    };
+
+    std::unordered_map<Term*, LinVar*, TermPtrHash, TermPtrEq> base_var_map_;
+    std::unordered_map<SlackKey, LinVar*, SlackKeyHash> slack_map_;
+    std::unordered_map<BoundKey, BoundConstraint*, BoundKeyHash> bound_map_;
+    std::unordered_map<EqKey, LAEquality*, EqKeyHash> eq_map_;
+
+    // Shared terms (cc_term, var, offset)
+    struct SharedEntry {
+        CCTerm* cc_term;
+        LinVar* var;
+        Rational offset;
+        bool is_def_affine = false;
+        mutable bool aff_ready = false;
+        mutable SMTAffineTerm cached_aff;
+    };
+    std::vector<SharedEntry> shared_entries_;
+    std::unordered_set<uint32_t> shared_cc_ids_;
+    std::unordered_set<uint64_t> no_split_seen_;
+    std::unordered_set<uint32_t> diseq_split_seen_;
+    std::vector<Literal> active_diseqs_;
+    std::vector<size_t> literal_diseq_marks_;
+
+    // Undo trail
+    std::vector<BoundUndo> bound_undo_;
+    std::vector<LiteralMark> literal_marks_;
+
+    // Pending propagations
+    struct PendingProp {
+        Literal lit;
+        std::vector<Literal> reasons;
+        const IAnnotation* annot;
+    };
+    std::vector<PendingProp> prop_queue_;
+    size_t prop_head_ = 0;
+    std::unordered_map<Literal, std::pair<std::vector<Literal>, const IAnnotation*>, LiteralHash> prop_reasons_;
+
+    // Model extraction epsilon
+    Rational model_delta_ = Rational::value_of(1, 1);
+    bool model_delta_valid_ = false;
+    bool simplex_dirty_ = false;
+    Literal suggested_lit_;
+
+    // Push/pop marks
+    std::vector<size_t> var_marks_;
+    std::vector<size_t> row_marks_;
+    std::vector<size_t> bound_marks_;
+    std::vector<size_t> eq_marks_;
+    std::vector<size_t> shared_marks_;
+
+    // Stats & Bland threshold
+    uint64_t num_pivots_ = 0;
+    uint64_t num_cuts_ = 0;
+
+    // Nonlinear arithmetic refinement solver (NIA / NRA)
+    NonlinearSolve nl_;
+};
+
+} // namespace smtinterpol

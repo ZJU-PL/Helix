@@ -1,0 +1,170 @@
+#pragma once
+
+namespace smtinterpol::smtlib {
+
+inline constexpr const char* BOOL = "Bool";
+inline constexpr const char* NOT = "not";
+inline constexpr const char* AND = "and";
+inline constexpr const char* OR = "or";
+inline constexpr const char* IMPLIES = "=>";
+inline constexpr const char* EQUALS = "=";
+inline constexpr const char* DISTINCT = "distinct";
+inline constexpr const char* XOR = "xor";
+inline constexpr const char* ITE = "ite";
+inline constexpr const char* TRUE_SYM = "true";
+inline constexpr const char* FALSE_SYM = "false";
+inline constexpr const char* FUNC = "->";
+
+// Arithmetic
+inline constexpr const char* INT = "Int";
+inline constexpr const char* REAL = "Real";
+inline constexpr const char* PLUS = "+";
+inline constexpr const char* MINUS = "-";
+inline constexpr const char* MUL = "*";
+inline constexpr const char* DIVIDE = "/";
+inline constexpr const char* DIV = "div";
+inline constexpr const char* MOD = "mod";
+inline constexpr const char* DIVISIBLE = "divisible";
+inline constexpr const char* ABS = "abs";
+inline constexpr const char* GT = ">";
+inline constexpr const char* GEQ = ">=";
+inline constexpr const char* LT = "<";
+inline constexpr const char* LEQ = "<=";
+inline constexpr const char* TO_REAL = "to_real";
+inline constexpr const char* TO_INT = "to_int";
+inline constexpr const char* IS_INT = "is_int";
+
+// Arrays
+inline constexpr const char* ARRAY = "Array";
+inline constexpr const char* STORE = "store";
+inline constexpr const char* SELECT = "select";
+inline constexpr const char* CONST_SYM = "const";
+inline constexpr const char* ARRAYOF = ".arrayof";
+inline constexpr const char* DIFF = "@diff";
+
+// Datatypes
+inline constexpr const char* IS = "is";
+
+// Bitvector
+inline constexpr const char* BITVEC = "BitVec";
+inline constexpr const char* CONCAT = "concat";
+inline constexpr const char* EXTRACT = "extract";
+inline constexpr const char* BVNOT = "bvnot";
+inline constexpr const char* BVAND = "bvand";
+inline constexpr const char* BVOR = "bvor";
+inline constexpr const char* BVNEG = "bvneg";
+inline constexpr const char* BVADD = "bvadd";
+inline constexpr const char* BVMUL = "bvmul";
+inline constexpr const char* BVUDIV = "bvudiv";
+inline constexpr const char* BVUREM = "bvurem";
+inline constexpr const char* BVSHL = "bvshl";
+inline constexpr const char* BVLSHR = "bvlshr";
+inline constexpr const char* BVNAND = "bvnand";
+inline constexpr const char* BVNOR = "bvnor";
+inline constexpr const char* BVXOR = "bvxor";
+inline constexpr const char* BVXNOR = "bvxnor";
+inline constexpr const char* BVCOMP = "bvcomp";
+inline constexpr const char* BVSUB = "bvsub";
+inline constexpr const char* BVSDIV = "bvsdiv";
+inline constexpr const char* BVSREM = "bvsrem";
+inline constexpr const char* BVSMOD = "bvsmod";
+inline constexpr const char* BVASHR = "bvashr";
+inline constexpr const char* REPEAT = "repeat";
+inline constexpr const char* ZERO_EXTEND = "zero_extend";
+inline constexpr const char* SIGN_EXTEND = "sign_extend";
+inline constexpr const char* ROTATE_LEFT = "rotate_left";
+inline constexpr const char* ROTATE_RIGHT = "rotate_right";
+inline constexpr const char* BVULT = "bvult";
+inline constexpr const char* BVULE = "bvule";
+inline constexpr const char* BVUGT = "bvugt";
+inline constexpr const char* BVUGE = "bvuge";
+inline constexpr const char* BVSLT = "bvslt";
+inline constexpr const char* BVSLE = "bvsle";
+inline constexpr const char* BVSGT = "bvsgt";
+inline constexpr const char* BVSGE = "bvsge";
+inline constexpr const char* UBV_TO_INT = "ubv_to_int";
+inline constexpr const char* SBV_TO_INT = "sbv_to_int";
+inline constexpr const char* INT_TO_BV = "int_to_bv";
+inline constexpr const char* NAT2BV = "nat2bv";
+inline constexpr const char* BV2NAT = "bv2nat";
+inline constexpr const char* INTAND = "&";
+inline constexpr const char* INTPOW2 = "pow2";
+inline constexpr const char* INTLOG2 = "log2";
+inline constexpr const char* BVNEGO = "bvnego";
+inline constexpr const char* BVUADDO = "bvuaddo";
+inline constexpr const char* BVSADDO = "bvsaddo";
+inline constexpr const char* BVUMULO = "bvumulo";
+inline constexpr const char* BVSMULO = "bvsmulo";
+inline constexpr const char* BVUSUBO = "bvusubo";
+inline constexpr const char* BVSSUBO = "bvssubo";
+inline constexpr const char* BVSDIVO = "bvsdivo";
+
+// Attributes
+inline constexpr const char* NAMED = ":named";
+inline constexpr const char* PATTERN = ":pattern";
+
+// Command responses
+inline constexpr const char* ERROR = "error";
+inline constexpr const char* UNSUPPORTED = "unsupported";
+inline constexpr const char* SUCCESS = "success";
+inline constexpr const char* SAT = "sat";
+inline constexpr const char* UNKNOWN = "unknown";
+inline constexpr const char* UNSAT = "unsat";
+
+// Info keys
+inline constexpr const char* SMT_LIB_VERSION = ":smt-lib-version";
+inline constexpr const char* ERROR_BEHAVIOR = ":error-behavior";
+inline constexpr const char* CONTINUED_EXECUTION = "continued-execution";
+inline constexpr const char* IMMEDIATE_EXIT = "immediate-exit";
+inline constexpr const char* NAME = ":name";
+inline constexpr const char* VERSION = ":version";
+inline constexpr const char* AUTHORS = ":authors";
+inline constexpr const char* STATUS = ":status";
+inline constexpr const char* ALL_STATISTICS = ":all-statistics";
+inline constexpr const char* REASON_UNKNOWN = ":reason-unknown";
+inline constexpr const char* ASSERTION_STACK_LEVELS = ":assertion-stack-levels";
+
+// Option keys
+inline constexpr const char* DIAGNOSTIC_OUTPUT_CHANNEL = ":diagnostic-output-channel";
+inline constexpr const char* GLOBAL_DECLARATIONS = ":global-declarations";
+inline constexpr const char* INTERACTIVE_MODE = ":interactive-mode";
+inline constexpr const char* PRINT_SUCCESS = ":print-success";
+inline constexpr const char* PRODUCE_ASSERTIONS = ":produce-assertions";
+inline constexpr const char* PRODUCE_ASSIGNMENTS = ":produce-assignments";
+inline constexpr const char* PRODUCE_MODELS = ":produce-models";
+inline constexpr const char* PRODUCE_PROOFS = ":produce-proofs";
+inline constexpr const char* PRODUCE_UNSAT_ASSUMPTIONS = ":produce-unsat-assumptions";
+inline constexpr const char* PRODUCE_UNSAT_CORES = ":produce-unsat-cores";
+inline constexpr const char* RANDOM_SEED = ":random-seed";
+inline constexpr const char* REGULAR_OUTPUT_CHANNEL = ":regular-output-channel";
+inline constexpr const char* REPRODUCIBLE_RESOURCE_LIMIT = ":reproducible-resource-limit";
+inline constexpr const char* VERBOSITY = ":verbosity";
+inline constexpr const char* STDOUT = "stdout";
+inline constexpr const char* STDERR = "stderr";
+
+// SMTInterpol-specific options
+inline constexpr const char* PRINT_TERMS_CSE = ":print-terms-cse";
+inline constexpr const char* CONTINUE_ON_ERROR = ":continue-on-error";
+inline constexpr const char* TIMEOUT = ":timeout";
+inline constexpr const char* PRODUCE_INTERPOLANTS = ":produce-interpolants";
+inline constexpr const char* MODELS_PARTIAL = ":models-partial";
+inline constexpr const char* PROOF_TRANSFORMATION = ":proof-transformation";
+inline constexpr const char* MODEL_CHECK_MODE = ":model-check-mode";
+inline constexpr const char* PROOF_CHECK_MODE = ":proof-check-mode";
+inline constexpr const char* PROOF_LEVEL = ":proof-level";
+inline constexpr const char* INTERPOLANT_CHECK_MODE = ":interpolant-check-mode";
+inline constexpr const char* UNSAT_CORE_CHECK_MODE = ":unsat-core-check-mode";
+inline constexpr const char* UNSAT_ASSUMPTIONS_CHECK_MODE = ":unsat-assumptions-check-mode";
+inline constexpr const char* SIMPLIFY_INTERPOLANTS = ":simplify-interpolants";
+inline constexpr const char* CHECK_TYPE = ":check-type";
+inline constexpr const char* SIMPLIFY_CHECK_TYPE = ":simplify-check-type";
+inline constexpr const char* EPR = ":epr";
+inline constexpr const char* INSTANTIATION_METHOD = ":instantiation-method";
+inline constexpr const char* UNKNOWN_TERM_DAWGS = ":unknown-term-dawgs";
+inline constexpr const char* PROPAGATE_UNKNOWN_TERMS = ":propagate-unknown-terms";
+inline constexpr const char* PROPAGATE_UNKNOWN_AUX = ":propagate-unknown-aux";
+inline constexpr const char* SIMPLIFY_REPEATEDLY = ":simplify-repeatedly";
+inline constexpr const char* OFFSET_EQUALITIES = ":offset-equalities";
+inline constexpr const char* STRICT_LOGIC_CHECK = ":strict-logic-check";
+
+} // namespace smtinterpol::smtlib

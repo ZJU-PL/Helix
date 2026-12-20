@@ -1,0 +1,132 @@
+#pragma once
+
+#include "convert/clausifier.hpp"
+#include "dpll/dpll_engine.hpp"
+#include "logic/script.hpp"
+#include "model/model.hpp"
+#include "option/option_map.hpp"
+#include "theory/bv/bv_quant.hpp"
+#include "theory/bv/bv_theory.hpp"
+#include "theory/cclosure/array_theory.hpp"
+#include "theory/cclosure/cclosure.hpp"
+#include "theory/cclosure/datatype_theory.hpp"
+#include "theory/linar/linar_solve.hpp"
+#include "theory/quant/quantifier_theory.hpp"
+#include "util/timeout.hpp"
+
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace smtinterpol {
+
+class SMTInterpol : public Script {
+public:
+    explicit SMTInterpol(OptionMap& options);
+    ~SMTInterpol() override;
+
+    SMTInterpol(const SMTInterpol&) = delete;
+    SMTInterpol& operator=(const SMTInterpol&) = delete;
+
+    Theory& theory() override { return theory_; }
+    void set_logic(const std::string& logic) override;
+    void set_option(std::string_view opt, const OptionValue& value) override;
+    OptionValue get_option(std::string_view opt) const override;
+    void set_info(std::string_view info, const std::string& value) override;
+    std::string get_info(std::string_view info) const override;
+
+    void declare_sort(std::string_view sort, uint32_t arity) override;
+    void define_sort(std::string_view sort, std::span<Sort* const> params, Sort* def) override;
+    void declare_datatypes(const std::vector<Theory::RawDatatypeDecl>& decls) override;
+    void declare_fun(std::string_view fun, std::span<Sort* const> param_sorts, Sort* result_sort) override;
+    void define_fun(std::string_view fun, std::span<TermVariable* const> params,
+                    Sort* result_sort, Term* definition) override;
+
+    void push(uint32_t levels = 1) override;
+    void pop(uint32_t levels = 1) override;
+    LBool assert_term(Term* term) override;
+    LBool check_sat() override;
+    LBool check_sat_assuming(std::span<Term* const> assumptions) override;
+    std::vector<Term*> get_assertions() const override;
+    Term* get_proof() override;
+    std::vector<Term*> get_unsat_core() override;
+    std::vector<Term*> get_unsat_assumptions() override;
+    std::vector<GetValueResult> get_value(std::span<Term* const> terms) override;
+    std::vector<std::pair<std::string, bool>> get_assignment() override;
+    std::string get_model_string() override;
+    std::vector<Term*> get_interpolants(std::span<Term* const> partition,
+                                        std::span<const int> start_of_subtree) override;
+    Term* simplify(Term* term) override;
+    std::vector<std::vector<Term*>> check_all_sat(std::span<Term* const> predicates) override;
+    std::vector<std::vector<Term*>> find_implied_equality(std::span<Term* const> x,
+                                                          std::span<Term* const> y) override;
+    void reset() override;
+    void reset_assertions() override;
+    void register_named_term(std::string_view name, Term* term) override;
+    Term* lookup_named_term(std::string_view name) const override;
+    void register_pattern(Term* quant, const std::vector<std::vector<Term*>>& patterns) override;
+
+    ReasonUnknown reason_unknown() const override { return reason_unknown_; }
+    std::string all_statistics() const override;
+    uint32_t stack_level() const override { return stack_level_; }
+
+private:
+    void init_engine();
+    void ensure_logic();
+    void extract_named_annotations(Term* t, std::string& out_name);
+    void ensure_model_built();
+    bool can_use_fast_bv() const;
+    void replay_bv_deferred_to_clausifier();
+    void clone_declarations_to(SMTInterpol& checker);
+    bool verify_interpolants(std::span<Term* const> partition,
+                             std::span<const int> start_of_subtree,
+                             std::span<Term* const> unpartitioned,
+                             const std::vector<Term*>& itps,
+                             std::string& out_error);
+    LBool check_sat_internal(bool has_assumptions, std::span<Term* const> assumptions);
+    Term* simplify_term_rec(Term* t);
+
+    OptionMap& options_;
+    Theory theory_;
+    TimeoutHandler timeout_;
+    ResourceLimit res_limit_;
+
+    std::unique_ptr<DPLLEngine> engine_;
+    std::unique_ptr<CClosure> cc_;
+    std::unique_ptr<ArrayTheory> arr_;
+    std::unique_ptr<DataTypeTheory> dt_;
+    std::unique_ptr<LinArSolve> linar_;
+    std::unique_ptr<Clausifier> clausifier_;
+    std::unique_ptr<QuantifierTheory> quant_;
+    std::unique_ptr<bv::BvTheory> bv_theory_;
+    std::unique_ptr<bv::BvQuantSolver> bv_quant_;
+    std::unique_ptr<ModelBuilder> model_;
+
+    bool bv_deferred_ = false;
+    bool bv_model_active_ = false;
+    bool bv_quant_model_active_ = false;
+    bool bv_quant_unsat_core_active_ = false;
+    bool bv_quant_unsat_assump_active_ = false;
+    bool bv_unsat_core_active_ = false;
+    bool bv_unsat_assump_active_ = false;
+    bool model_valid_ = false;
+    LBool last_result_ = LBool::UNKNOWN;
+    ReasonUnknown reason_unknown_ = ReasonUnknown::NONE;
+    uint32_t stack_level_ = 0;
+
+    std::unordered_map<std::string, std::string> info_map_;
+    std::vector<Term*> assertions_;
+    std::vector<std::string> assertion_names_;
+    std::vector<size_t> assertion_marks_;
+    std::vector<std::pair<std::string, Term*>> named_assertions_;
+    std::vector<size_t> named_assertion_marks_;
+    std::unordered_map<std::string, Term*> named_terms_;
+    std::vector<std::string> named_term_order_;
+    std::vector<size_t> named_term_marks_;
+    std::unordered_map<Term*, std::vector<std::vector<Term*>>> pattern_map_;
+    std::vector<Term*> last_assumptions_;
+    std::unordered_map<Literal, Term*, LiteralHash> assump_lit_to_term_;
+};
+
+} // namespace smtinterpol

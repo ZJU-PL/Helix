@@ -1,0 +1,161 @@
+#pragma once
+
+#include "dpll/dpll_engine.hpp"
+#include "dpll/i_theory.hpp"
+#include "theory/cclosure/cclosure.hpp"
+#include "theory/linar/linar_solve.hpp"
+#include "theory/quant/dawg.hpp"
+#include "theory/quant/ematching.hpp"
+
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace smtinterpol {
+
+class Clausifier;
+
+// Quantifier instantiation theory using E-matching over CClosure equivalence classes
+// with explicit :pattern support, automatic trigger synthesis, and bounded instantiation rounds.
+class QuantifierTheory : public ITheory {
+public:
+    QuantifierTheory(DPLLEngine& engine, CClosure& cc, LinArSolve& linar, Clausifier& clausifier);
+
+    void register_quantified(Literal guard_lit, QuantifiedFormula* q, bool positive,
+                             const std::vector<std::vector<Term*>>& user_patterns,
+                             const SourceAnnotation* source);
+
+    static constexpr uint8_t INST_AUF_CONFLICT = 0;
+    static constexpr uint8_t INST_EMATCHING_CONFLICT = 1;
+    static constexpr uint8_t INST_EMATCHING_EAGER = 2;
+    static constexpr uint8_t INST_EMATCHING_LAZY = 3;
+
+    void set_max_rounds(uint32_t r) noexcept { max_rounds_ = r; }
+    void set_unknown_term_dawgs(bool v) noexcept { unknown_term_dawgs_ = v; }
+    void set_propagate_unknown_terms(bool v) noexcept { propagate_unknown_terms_ = v; }
+    void set_propagate_unknown_aux(bool v) noexcept { propagate_unknown_aux_ = v; }
+    void set_instantiation_method(uint8_t m) noexcept { inst_method_ = m; }
+    uint8_t instantiation_method() const noexcept { return inst_method_; }
+
+    // 4-valued DAWG instantiation lattice (matching Java's QuantifierTheory options)
+    static constexpr uint8_t DAWG_SKIP = 0;
+    static constexpr uint8_t DAWG_EMITTED = 1;
+    static constexpr uint8_t DAWG_UNKNOWN_TERM = 2;
+    static constexpr uint8_t DAWG_CONFLICT = 3;
+
+    // Structured event-driven CC trigger descriptors
+    // (modeled after SignatureTrigger, CompareTrigger, CongruenceTrigger, DTReverseTrigger).
+    struct CCTrigger {
+        enum class Kind : uint8_t { SIGNATURE, COMPARE, CONGRUENCE, DT_REVERSE };
+        Kind kind;
+        FunctionSymbol* func = nullptr;
+        size_t qidx = 0;
+    };
+    size_t num_triggers() const noexcept { return triggers_.size(); }
+
+    // ITheory interface
+    Clause* set_literal(Literal) override { return nullptr; }
+    void backtrack_literal(Literal) override { mbqi_verified_ = false; mbqi_rounds_ = 0; }
+    Clause* checkpoint() override;
+    Clause* final_check() override;
+    Literal get_propagated_literal() override { return Literal(); }
+    Clause* get_unit_clause(Literal) override { return nullptr; }
+    Literal get_suggestion() override { return Literal(); }
+    int check_completeness() override;
+    void push() override;
+    void pop() override;
+    void backtrack_all() override;
+    std::string name() const override { return "QuantifierTheory"; }
+
+    bool has_active_quantifiers() const noexcept;
+    bool is_mbqi_verified() const noexcept { return mbqi_verified_; }
+
+private:
+    // Quantified linear bound constraint: `c * var + rest <= 0` (or `< 0`)
+    // modeled after SMTInterpol's QuantBoundConstraint.java.
+    struct QuantBoundConstraint {
+        TermVariable* var = nullptr;
+        SMTAffineTerm aff;
+        bool strict = false;
+        bool is_int = false;
+        bool is_lower = false; // true: var >= bound; false: var <= bound
+        Term* bound_term = nullptr;
+    };
+
+    // Quantified equality / auxiliary equality descriptors (QuantEquality.java / QuantAuxEquality.java)
+    struct QuantEquality {
+        Term* lhs = nullptr;
+        Term* rhs = nullptr;
+        bool positive = true; // true: (= lhs rhs) clause literal, false: (not (= lhs rhs))
+        bool is_aux = false;  // true: involves arithmetic/select/store/DT aux wrapper
+    };
+
+    struct QuantEntry {
+        Literal guard_lit;
+        QuantifiedFormula* formula;
+        bool positive;
+        Term* body; // normalized body (negated if !positive)
+        std::vector<TermVariable*> vars;
+        std::vector<std::vector<Term*>> patterns;
+        std::vector<QuantBoundConstraint> bound_constraints;
+        std::vector<QuantEquality> quant_equalities;
+        const SourceAnnotation* source;
+        uint32_t inst_count = 0;
+        const Dawg<CCTerm*, uint8_t>::Node* emitted_dawg = nullptr;
+        uint64_t dawg_epoch = UINT64_MAX;
+        bool evaluated_once = false;
+        bool unknown_dawg_pending = false;
+    };
+
+    void extract_bound_constraints(QuantEntry& qe);
+    void extract_quant_equalities(QuantEntry& qe);
+    void index_trigger_watchers(size_t qidx, bool register_in_net = true);
+    void mark_func_dirty(FunctionSymbol* fn);
+
+    int eval_ground_status(Term* term);
+    void synthesize_patterns(QuantEntry& qe);
+    bool match_pattern(Term* pat, CCTerm* ground,
+                       const std::unordered_set<TermVariable*>& qvars,
+                       std::unordered_map<TermVariable*, Term*>& subst);
+    void match_multi_pattern(const QuantEntry& qe, size_t pat_idx,
+                             const std::vector<Term*>& pats,
+                             const std::unordered_set<TermVariable*>& qvars,
+                             std::unordered_map<TermVariable*, Term*>& subst,
+                             std::vector<std::unordered_map<TermVariable*, Term*>>& results,
+                             size_t max_results);
+    bool instantiate_entry(size_t qidx);
+    bool try_mbqi(bool& out_added_inst);
+
+    DPLLEngine& engine_;
+    Theory& th_;
+    CClosure& cc_;
+    LinArSolve& linar_;
+    Clausifier& clausifier_;
+
+    std::vector<QuantEntry> quants_;
+    std::vector<size_t> quant_marks_;
+    std::vector<CCTrigger> triggers_;
+    std::unordered_map<FunctionSymbol*, std::vector<size_t>> func_trigger_indices_;
+    std::unordered_map<FunctionSymbol*, std::vector<size_t>> trigger_watchers_;
+    std::unordered_set<size_t> compare_trigger_quants_;
+    std::unordered_set<size_t> multi_pattern_quants_;
+    std::unordered_set<uint64_t> dyn_rev_seen_;
+    std::unordered_set<size_t> dirty_quants_;
+    size_t last_fc_trail_size_ = 0;
+    size_t last_fc_atoms_size_ = 0;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> inst_seen_;
+    Dawg<CCTerm*, uint8_t> dawg_;
+    uint32_t rounds_ = 0;
+    uint32_t max_rounds_ = 12;
+    uint32_t max_inst_per_quant_ = 128;
+    bool unknown_term_dawgs_ = true;
+    bool propagate_unknown_terms_ = false;
+    bool propagate_unknown_aux_ = false;
+    uint8_t inst_method_ = INST_EMATCHING_CONFLICT;
+    bool hit_incomplete_ = false;
+    bool mbqi_verified_ = false;
+    uint32_t mbqi_rounds_ = 0;
+    uint32_t mbqi_cegar_total_ = 0;
+};
+
+} // namespace smtinterpol

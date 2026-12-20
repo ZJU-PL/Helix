@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Release (built-in SAT)
+            preset: release-builtin
+          - name: Debug ASan/UBSan (built-in SAT)
+            preset: asan
+            extra_flags: -DHELIX_USE_CADICAL=OFF
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libgmp-dev pkg-config
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }} ${{ matrix.extra_flags }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} --parallel
+
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }}

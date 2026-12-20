@@ -1,0 +1,206 @@
+#pragma once
+
+#include "logic/bigint.hpp"
+#include "logic/term.hpp"
+#include "logic/theory.hpp"
+#include "sat/sat_solver.hpp"
+#include "theory/bv/aig.hpp"
+#include "theory/bv/bitblaster.hpp"
+#include "theory/bv/bv_array_solver.hpp"
+#include "theory/bv/bv_fun_solver.hpp"
+#include "theory/bv/bv_rewriter.hpp"
+#include "theory/bv/bv_val_key.hpp"
+#include "util/logger.hpp"
+#include "util/timeout.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace smtinterpol::bv {
+
+enum class BvResult : uint8_t {
+    UNSAT = 0,
+    UNKNOWN = 1,
+    SAT = 2,
+    UNSUPPORTED = 3, // fall back to bv_to_int + DPLLEngine
+};
+
+// Standalone incremental bit-blasting BV + UF + Array theory solver (inspired by Bitwuzla).
+// Supports:
+//   - Pluggable SAT backend ("builtin" DPLLEngine CDCL or optional "cadical")
+//   - BV/Core/Array algebraic rewriting + scoped variable substitution
+//   - Hash-consed AIG with 1-level local simplification + XOR/ITE Tseitin encoding
+//   - Incremental Level Mode (reuses AIG, Tseitin clauses, theory lemmas, and learnt clauses across push/pop)
+//   - Native IPASIR unsat cores & unsat assumptions
+//   - O(w log w) barrel shifters for bvshl / bvlshr / bvashr
+//   - Exact restoring binary division & SMT-LIB 2 signed div/rem/mod
+//   - Indexed lazy CEGAR refinement for UF congruence, uninterpreted sorts, and Array read-over-write/extensionality
+class BvTheory {
+public:
+    BvTheory(Theory& th, LogProxy& logger, TerminationRequest* term_req = nullptr);
+    ~BvTheory();
+
+    // Check if all terms fit cleanly inside QF_BV / QF_ABV / QF_UFBV / QF_AUFBV.
+    static bool can_handle(const Theory& th,
+                           std::span<Term* const> assertions,
+                           std::span<Term* const> assumptions);
+
+    // Incremental assertion stack notifications (must mirror SMTInterpol's push/pop).
+    void push();
+    void pop(uint32_t levels = 1);
+
+    // Incremental solve over the active assertions + per-call assumptions.
+    // `assertion_names` (optional) maps assertion index -> :named label for unsat cores.
+    BvResult solve(std::span<Term* const> assertions,
+                   std::span<const size_t> assertion_marks,
+                   std::span<const std::string> assertion_names,
+                   std::span<Term* const> assumptions,
+                   std::string_view backend,
+                   bool track_cores,
+                   bool track_assumptions);
+
+    // Convenience overload preserving simple call sites.
+    BvResult solve(std::span<Term* const> assertions,
+                   std::span<Term* const> assumptions,
+                   std::string_view backend);
+
+    void reset();
+
+    // Query unsat core names / unsat assumptions after UNSAT
+    const std::vector<std::string>& unsat_core_names() const noexcept { return unsat_core_names_; }
+    const std::vector<Term*>& unsat_assumptions() const noexcept { return unsat_assumptions_; }
+
+    // Model queries after SAT
+    Term* evaluate(Term* term);
+    std::string format_model(std::span<Term* const> assertions);
+    bool check_assertions(std::span<Term* const> assertions, std::string& out_error);
+    std::string_view active_backend() const noexcept { return sat_ ? sat_->name() : ""; }
+    const std::unordered_set<Term*, TermPtrHash, TermPtrEq>& declared_consts() const noexcept { return declared_consts_; }
+    const std::unordered_map<FunctionSymbol*, std::vector<std::pair<std::vector<Term*>, Term*>>>& model_uf_tables() const noexcept { return model_uf_tables_; }
+    Term* default_value_for(Sort* s) { return default_value(s); }
+
+private:
+    struct LitClauseHash {
+        size_t operator()(const std::vector<AigLit>& c) const noexcept {
+            size_t h = c.size() * 0x9e3779b97f4a7c15ULL;
+            for (AigLit l : c) {
+                h ^= static_cast<size_t>(l) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            }
+            return h;
+        }
+    };
+    struct IteOpaqueEntry {
+        Term* ite_term;
+        AigLit cond;
+        Term* then_term;
+        Term* else_term;
+    };
+    struct SyncedAssertion {
+        Term* orig = nullptr;
+        uint32_t level = 0;
+        int32_t core_act = 0; // non-zero when track_cores is enabled
+        std::string name;
+    };
+
+    using LetEnv = std::unordered_map<TermVariable*, Term*>;
+
+    void ensure_initialized(std::string_view backend, bool track_cores);
+    int32_t get_level_act(uint32_t level);
+    void check_timeout() {
+        if (term_req_ && (++work_steps_ & 4095u) == 0 && term_req_->is_termination_requested()) {
+            throw BvTimeout{};
+        }
+    }
+
+    // AIG construction (recursive with memoization on closed terms)
+    AigLit encode_bool(Term* t, const LetEnv& env);
+    Bits encode_bv(Term* t, const LetEnv& env);
+    Term* canonicalize_opaque(Term* t, const LetEnv& env);
+    AigLit mk_term_eq(Term* a, Term* b, const LetEnv& env);
+    AigLit mk_opaque_eq(Term* a, Term* b);
+    AigLit mk_term_eq_encoded(Term* a, Term* b);
+    AigLit mk_term_neq_encoded(Term* a, Term* b);
+    void register_uf_app(Term* t, FunctionSymbol* fn);
+    void register_select(Term* sel_t, Term* arr_t, Term* idx_t);
+    Term* get_or_create_select_term(Term* arr_t, Term* idx_t);
+    void register_opaque_term(Term* t);
+
+    // Lazy CEGAR refinement over the current SAT model (indexed by UF representative!)
+    bool refine_model();
+    void build_model_tables();
+
+    // Model evaluation helpers
+    Term* eval_term_rec(Term* t, const LetEnv& env);
+    Term* eval_uf(FunctionSymbol* fn, const std::vector<Term*>& args);
+    Term* eval_array_select(Term* arr_val, Term* idx_val);
+    Term* mk_bv_const(const BigInt& val, uint32_t width) const;
+    Term* default_value(Sort* s);
+
+    Theory& th_;
+    LogProxy& logger_;
+    TerminationRequest* term_req_;
+
+    std::unique_ptr<SatSolver> sat_;
+    std::string backend_name_;
+    bool core_mode_ = false;
+    std::unique_ptr<AigMgr> aig_;
+    std::unique_ptr<BitBlaster> bb_;
+    std::unique_ptr<AigCnfEncoder> enc_;
+    BvRewriter rewriter_;
+
+    // Incremental assertion stack state
+    uint32_t cur_level_ = 0;
+    std::vector<int32_t> level_acts_; // level -> SAT activation literal (0 = disabled/unallocated)
+    std::vector<SyncedAssertion> synced_assertions_;
+    std::vector<size_t> synced_marks_;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> subst_map_;
+    std::vector<Term*> subst_undo_;
+    std::vector<size_t> subst_marks_;
+    std::vector<std::string> unsat_core_names_;
+    std::vector<Term*> unsat_assumptions_;
+
+    // Caches (for closed terms, i.e., env.empty())
+    std::unordered_map<Term*, AigLit, TermPtrHash, TermPtrEq> bool_cache_;
+    std::unordered_map<Term*, Bits, TermPtrHash, TermPtrEq> bv_cache_;
+    std::unordered_map<TermPairKey, std::pair<Bits, Bits>, TermPairHash> udiv_rem_cache_;
+    struct SignedDivCacheEntry {
+        AigLit sa;
+        AigLit sb;
+        Bits uq;
+        Bits ur;
+    };
+    std::unordered_map<TermPairKey, SignedDivCacheEntry, TermPairHash> sdiv_rem_cache_;
+    std::unordered_map<TermPairKey, AigLit, TermPairHash> opaque_eq_cache_;
+    std::vector<TermPairKey> opaque_eq_list_;
+
+    // Tracked UF / Array / Opaque terms (delegated to standalone BvFunSolver & BvArraySolver)
+    BvFunSolver fun_solver_;
+    BvArraySolver array_solver_;
+    std::vector<IteOpaqueEntry> ite_opaque_apps_;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> ite_opaque_seen_;
+    std::vector<Term*> opaque_terms_;
+    std::unordered_map<Term*, uint32_t, TermPtrHash, TermPtrEq> opaque_id_;
+    std::unordered_set<std::vector<AigLit>, LitClauseHash> emitted_lemmas_;
+    std::unordered_map<Term*, BvValKey, TermPtrHash, TermPtrEq> round_val_cache_;
+    uint32_t fresh_ctr_ = 0;
+    uint64_t work_steps_ = 0;
+
+    // Built model data (populated on SAT)
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> model_opaque_vals_;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> model_sls_vals_;
+    bool sls_active_ = false;
+    std::unordered_map<FunctionSymbol*, std::vector<std::pair<std::vector<Term*>, Term*>>> model_uf_tables_;
+    std::unordered_map<Term*, std::vector<std::pair<Term*, Term*>>, TermPtrHash, TermPtrEq> model_arr_entries_;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> model_arr_defaults_;
+    uint32_t model_u_ctr_ = 0;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> declared_consts_;
+};
+
+} // namespace smtinterpol::bv

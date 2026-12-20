@@ -1,0 +1,17 @@
+# Build directories
+build/
+build-*/
+CMakeUserPresets.json
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+.clangd/
+compile_commands.json
+
+# Python / fuzz artifacts
+__pycache__/
+*.pyc
+fuzz_100k_bugs/
+*.log

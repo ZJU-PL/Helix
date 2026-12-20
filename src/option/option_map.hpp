@@ -1,0 +1,175 @@
+#pragma once
+
+#include "logic/exceptions.hpp"
+#include "logic/logics.hpp"
+#include "logic/term.hpp"
+#include "logic/theory.hpp"
+#include "util/logger.hpp"
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <variant>
+#include <vector>
+
+namespace smtinterpol {
+
+enum class LBool : uint8_t {
+    UNSAT = 0,
+    UNKNOWN = 1,
+    SAT = 2,
+};
+
+inline const char* lbool_to_string(LBool r) noexcept {
+    switch (r) {
+        case LBool::SAT: return "sat";
+        case LBool::UNSAT: return "unsat";
+        case LBool::UNKNOWN: return "unknown";
+    }
+    return "unknown";
+}
+
+enum class ProofMode : uint8_t {
+    NONE = 0,
+    CLAUSES = 1,
+    FULL = 2,
+    LOWLEVEL = 3,
+};
+
+enum class CheckType : uint8_t {
+    FULL = 0,
+    PROPAGATION = 1,
+    QUICK = 2,
+};
+
+enum class AvailableTransformations : uint8_t {
+    NONE = 0,
+    LU = 1,
+    RPI = 2,
+    RPI_LU = 3,
+    LU_RPI = 4,
+    RPILU = 5,
+    LURPI = 6,
+};
+
+enum class InstantiationMethod : uint8_t {
+    AUF_CONFLICT = 0,
+    E_MATCHING_CONFLICT = 1,
+    E_MATCHING_EAGER = 2,
+    E_MATCHING_LAZY = 3,
+};
+
+enum class ReasonUnknown : uint8_t {
+    NONE = 0,
+    MEMOUT = 1,
+    TIMEOUT = 2,
+    INCOMPLETE = 3,
+    CANCELLED = 4,
+    CRASHED = 5,
+    RESOURCE_OUT = 6,
+};
+
+using OptionValue = std::variant<bool, int64_t, double, std::string>;
+
+class OptionMap {
+public:
+    explicit OptionMap(LogProxy& logger, bool frontend_active = true);
+
+    void set(std::string_view key, const OptionValue& value);
+    void set_from_string(std::string_view key, std::string_view raw_val);
+    OptionValue get(std::string_view key) const;
+    bool has_option(std::string_view key) const;
+    void started() { started_ = true; }
+    bool is_started() const noexcept { return started_; }
+    void reset();
+
+    // Cached fast getters matching SolverOptions & FrontEndOptions
+    bool print_success() const noexcept { return print_success_; }
+    bool print_terms_cse() const noexcept { return print_terms_cse_; }
+    bool continue_on_error() const noexcept { return continue_on_error_; }
+    std::string regular_output_channel() const { return regular_out_; }
+    bool global_declarations() const noexcept { return global_declarations_; }
+    bool produce_assertions() const noexcept { return produce_assertions_; }
+    bool produce_models() const noexcept { return produce_models_; }
+    bool produce_assignments() const noexcept { return produce_assignments_; }
+    bool produce_proofs() const noexcept { return produce_proofs_; }
+    bool produce_interpolants() const noexcept { return produce_interpolants_; }
+    bool produce_unsat_cores() const noexcept { return produce_unsat_cores_; }
+    bool produce_unsat_assumptions() const noexcept { return produce_unsat_assumptions_; }
+    bool models_partial() const noexcept { return models_partial_; }
+    bool model_check_mode() const noexcept { return model_check_mode_; }
+    bool proof_check_mode() const noexcept { return proof_check_mode_; }
+    bool interpolant_check_mode() const noexcept { return interpolant_check_mode_; }
+    bool unsat_core_check_mode() const noexcept { return unsat_core_check_mode_; }
+    bool unsat_assumptions_check_mode() const noexcept { return unsat_assumptions_check_mode_; }
+    bool simplify_interpolants() const noexcept { return simplify_interpolants_; }
+    bool simplify_repeatedly() const noexcept { return simplify_repeatedly_; }
+    bool offset_equalities() const noexcept { return offset_equalities_; }
+    bool strict_logic_check() const noexcept { return strict_logic_check_; }
+    bool epr_mode() const noexcept { return epr_mode_; }
+    bool unknown_term_dawgs() const noexcept { return unknown_term_dawgs_; }
+    bool propagate_unknown_terms() const noexcept { return propagate_unknown_terms_; }
+    bool propagate_unknown_aux() const noexcept { return propagate_unknown_aux_; }
+    int64_t timeout_ms() const noexcept { return timeout_ms_; }
+    int64_t resource_limit() const noexcept { return resource_limit_; }
+    int64_t random_seed() const noexcept { return random_seed_; }
+    int verbosity() const noexcept { return verbosity_; }
+    CheckType check_type() const noexcept { return check_type_; }
+    CheckType simplify_check_type() const noexcept { return simplify_check_type_; }
+    ProofMode proof_level() const noexcept { return proof_level_; }
+    ProofMode effective_proof_mode() const noexcept;
+    AvailableTransformations proof_transformation() const noexcept { return proof_trans_; }
+    InstantiationMethod instantiation_method() const noexcept { return inst_method_; }
+    const std::string& sat_solver() const noexcept { return sat_solver_; }
+
+    LogProxy& logger() noexcept { return logger_; }
+
+private:
+    void init_defaults();
+    static bool parse_bool(std::string_view s);
+
+    LogProxy& logger_;
+    [[maybe_unused]] bool frontend_active_;
+    bool started_ = false;
+
+    bool print_success_ = true;
+    bool print_terms_cse_ = true;
+    bool continue_on_error_ = true;
+    std::string regular_out_ = "stdout";
+    std::string diag_out_ = "stderr";
+    bool global_declarations_ = false;
+    bool produce_assertions_ = false;
+    bool produce_models_ = false;
+    bool produce_assignments_ = false;
+    bool produce_proofs_ = false;
+    bool produce_interpolants_ = false;
+    bool produce_unsat_cores_ = false;
+    bool produce_unsat_assumptions_ = false;
+    bool models_partial_ = false;
+    bool model_check_mode_ = false;
+    bool proof_check_mode_ = false;
+    bool interpolant_check_mode_ = false;
+    bool unsat_core_check_mode_ = false;
+    bool unsat_assumptions_check_mode_ = false;
+    bool simplify_interpolants_ = false;
+    bool simplify_repeatedly_ = true;
+    bool offset_equalities_ = true;
+    bool strict_logic_check_ = true;
+    bool epr_mode_ = false;
+    bool unknown_term_dawgs_ = true;
+    bool propagate_unknown_terms_ = false;
+    bool propagate_unknown_aux_ = false;
+    int64_t timeout_ms_ = 0;
+    int64_t resource_limit_ = 0;
+    int64_t random_seed_ = 11350294LL;
+    int verbosity_ = LogProxy::LOGLEVEL_INFO;
+    CheckType check_type_ = CheckType::FULL;
+    CheckType simplify_check_type_ = CheckType::QUICK;
+    ProofMode proof_level_ = ProofMode::NONE;
+    AvailableTransformations proof_trans_ = AvailableTransformations::NONE;
+    InstantiationMethod inst_method_ = InstantiationMethod::E_MATCHING_CONFLICT;
+    std::string sat_solver_ = "builtin";
+};
+
+} // namespace smtinterpol

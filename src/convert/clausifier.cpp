@@ -1,0 +1,1383 @@
+#include "convert/clausifier.hpp"
+#include "logic/smtlib_constants.hpp"
+#include "logic/term_utils.hpp"
+#include "theory/quant/quantifier_theory.hpp"
+
+#include <algorithm>
+
+namespace smtinterpol {
+
+Clausifier::Clausifier(DPLLEngine& engine, CClosure& cc, ArrayTheory& arr,
+                       DataTypeTheory& dt, LinArSolve& linar)
+    : engine_(engine), th_(engine.smt_theory()), cc_(cc), arr_(arr),
+      dt_(dt), linar_(linar), bv2int_(engine.smt_theory()) {
+    true_atom_ = engine_.create_bool_var(th_.true_term());
+    true_lit_ = true_atom_->get_pos_lit();
+    false_lit_ = true_atom_->get_neg_lit();
+    engine_.add_formula_clause({true_lit_}, engine_.own_annotation<TautologyAnnotation>("true"));
+}
+
+Literal Clausifier::make_bool_const(bool val) {
+    return val ? true_lit_ : false_lit_;
+}
+
+Literal Clausifier::find_literal(Term* t) const {
+    if (t == th_.true_term()) return true_lit_;
+    if (t == th_.false_term()) return false_lit_;
+    auto it = lit_cache_.find(t);
+    return it == lit_cache_.end() ? Literal() : it->second;
+}
+
+void Clausifier::add_clause(std::vector<Literal> lits, const SourceAnnotation* source, Term* orig) {
+    // Strip false_lit_, skip if true_lit_ present
+    std::vector<Literal> filtered;
+    filtered.reserve(lits.size());
+    for (Literal l : lits) {
+        if (l == true_lit_) return;
+        if (l == false_lit_) continue;
+        filtered.push_back(l);
+    }
+    engine_.add_formula_clause(std::move(filtered), source, source, orig);
+}
+
+bool Clausifier::is_pure_arith_app(const Term* t) const noexcept {
+    if (t->is_constant()) return t->sort()->is_numeric_sort();
+    if (!t->is_application()) return false;
+    std::string_view fn = t->as_app()->function()->name();
+    if (fn == smtlib::PLUS || fn == smtlib::MINUS || fn == smtlib::TO_REAL) return true;
+    if (fn == smtlib::MUL) {
+        // Linear iff at most one non-constant argument
+        int non_const = 0;
+        for (Term* p : t->as_app()->parameters()) {
+            if (!SMTAffineTerm::from_term(p).is_constant()) ++non_const;
+        }
+        return non_const <= 1;
+    }
+    if (fn == smtlib::DIVIDE) {
+        for (size_t i = 1; i < t->as_app()->num_params(); ++i) {
+            if (!SMTAffineTerm::from_term(t->as_app()->param(i)).is_constant()) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+Term* Clausifier::lower_match(Term* root) {
+    return transform_term(th_, root, [&](Term* t) -> Term* {
+        if (!t->is_match()) return t;
+        auto* mt = t->as_match();
+        Term* d = mt->data_term();
+        Sort* ds = d->sort()->real_sort();
+        auto cases = mt->cases();
+        // Build nested ite from back to front
+        auto make_ctor_subst = [&](const MatchTerm::Case& c) {
+            std::unordered_map<TermVariable*, Term*> sub;
+            if (!c.constructor) {
+                if (!c.vars.empty()) sub[c.vars[0]] = d;
+                return sub;
+            }
+            const DataTypeConstructor* found = nullptr;
+            for (const auto& dc : ds->symbol()->dt_constructors()) {
+                if (dc.name == c.constructor->name()) { found = &dc; break; }
+            }
+            if (found) {
+                for (size_t k = 0; k < c.vars.size() && k < found->selectors.size(); ++k) {
+                    Sort* ss = found->selector_sorts[k]->map_sort(ds->args())->real_sort();
+                    Sort* p1[1] = {ds};
+                    FunctionSymbol* sf = th_.get_function_with_result(found->selectors[k], {}, ss, p1);
+                    sub[c.vars[k]] = th_.term(sf, d);
+                }
+            }
+            return sub;
+        };
+        Term* acc = substitute_term(th_, cases.back().body, make_ctor_subst(cases.back()));
+        for (size_t i = cases.size() - 1; i > 0; --i) {
+            const auto& c = cases[i - 1];
+            if (!c.constructor) {
+                acc = substitute_term(th_, c.body, make_ctor_subst(c));
+                continue;
+            }
+            Term* body = substitute_term(th_, c.body, make_ctor_subst(c));
+            std::string_view idx[1] = {c.constructor->name()};
+            Sort* p1[1] = {ds};
+            FunctionSymbol* tf = th_.get_function_with_result(smtlib::IS, idx, th_.bool_sort(), p1);
+            Term* cond = th_.term(tf, d);
+            acc = th_.mk_ite(cond, body, acc);
+        }
+        return acc;
+    });
+}
+
+Term* Clausifier::preprocess(Term* t) {
+    t = expand_definitions(th_, t);
+    t = formula_unlet(t);
+    t = strip_annotations(t);
+    if (term_contains_datatype(t)) {
+        t = lower_match(t);
+    }
+    if (th_.logic().is_bit_vector()) {
+        bv2int_.clear_axioms();
+        // Top-down BV lowering so BvToIntUtils always sees original BitVec sorts!
+        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> memo;
+        std::function<Term*(Term*)> lower_td = [&](Term* cur) -> Term* {
+            if (auto it = memo.find(cur); it != memo.end()) return it->second;
+            Term* res = cur;
+            if (BvToIntUtils::sort_has_bv(cur->sort())) {
+                res = bv2int_.lower_term(cur);
+            } else if (cur->is_application()) {
+                auto* app = cur->as_app();
+                std::string_view fn = app->function()->name();
+                auto ps = app->parameters();
+                bool has_bv_arg = false;
+                for (Term* p : ps) {
+                    if (BvToIntUtils::sort_has_bv(p->sort())) { has_bv_arg = true; break; }
+                }
+                if (has_bv_arg) {
+                    res = bv2int_.lower_term(cur);
+                } else if (fn == smtlib::AND || fn == smtlib::OR || fn == smtlib::NOT ||
+                           fn == smtlib::IMPLIES || fn == smtlib::XOR || fn == smtlib::ITE ||
+                           fn == smtlib::EQUALS || fn == smtlib::DISTINCT ||
+                           fn == smtlib::LEQ || fn == smtlib::LT || fn == smtlib::GEQ || fn == smtlib::GT ||
+                           fn == smtlib::PLUS || fn == smtlib::MINUS || fn == smtlib::MUL ||
+                           fn == smtlib::DIV || fn == smtlib::MOD || fn == smtlib::SELECT || fn == smtlib::STORE) {
+                    std::vector<Term*> nps;
+                    nps.reserve(ps.size());
+                    bool changed = false;
+                    for (Term* p : ps) {
+                        Term* np = lower_td(p);
+                        if (np != p) changed = true;
+                        nps.push_back(np);
+                    }
+                    if (changed) res = th_.term(app->function(), nps);
+                }
+            } else if (cur->is_quantified()) {
+                // Do not run BvToIntUtils inside quantified formulas: BvToIntUtils creates
+                // global @bvbit constants and free-variable range axioms, which are unsound
+                // for bound BV variables. Keep quantified BV subformulas unlowered and mark
+                // non-quantifier incompleteness so MBQI cannot certify a bogus SAT result.
+                auto* q = cur->as_quant();
+                bool has_bv = false;
+                for (TermVariable* v : q->variables()) {
+                    if (BvToIntUtils::sort_has_bv(v->sort())) { has_bv = true; break; }
+                }
+                if (!has_bv) {
+                    std::unordered_set<Term*> vis;
+                    std::vector<Term*> st{q->subformula()};
+                    while (!st.empty() && !has_bv) {
+                        Term* x = st.back(); st.pop_back();
+                        if (!x || !vis.insert(x).second) continue;
+                        if (BvToIntUtils::sort_has_bv(x->sort())) { has_bv = true; break; }
+                        if (x->is_application()) for (Term* p : x->as_app()->parameters()) st.push_back(p);
+                        else if (x->is_quantified()) st.push_back(x->as_quant()->subformula());
+                        else if (x->is_let()) {
+                            st.push_back(x->as_let()->subterm());
+                            for (Term* v : x->as_let()->values()) st.push_back(v);
+                        } else if (x->is_annotated()) st.push_back(x->as_annot()->subterm());
+                    }
+                }
+                if (has_bv) {
+                    saw_incomplete_ = true;
+                    saw_nonquant_incomplete_ = true;
+                    res = cur;
+                } else {
+                    Term* nb = lower_td(q->subformula());
+                    if (nb != q->subformula()) res = th_.quantified_formula(q->quantifier(), q->variables(), nb);
+                }
+            }
+            memo[cur] = res;
+            return res;
+        };
+        t = lower_td(t);
+    }
+    return t;
+}
+
+Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source) {
+    if (t->is_constant() || t->is_variable()) return t;
+    if (t->is_quantified()) return t;
+    if (!t->is_application()) return t;
+
+    auto* app = t->as_app();
+    FunctionSymbol* fn = app->function();
+    std::string_view name = fn->name();
+
+    // Non-boolean term ITE: introduce fresh proxy variable p with c => p=then, !c => p=else
+    if (name == smtlib::ITE && !t->sort()->is_bool_sort()) {
+        if (auto it = ite_proxy_map_.find(t); it != ite_proxy_map_.end()) {
+            return it->second;
+        }
+        std::string pname = "@ite." + std::to_string(ite_ctr_++);
+        FunctionSymbol* pfun = th_.get_or_create_fresh_aux_fun(pname, {}, t->sort());
+        Term* p = th_.term(pfun);
+        ite_proxy_map_[t] = p;
+        ite_proxy_order_.push_back(t);
+
+        Literal c_lit = get_literal(app->param(0), true, true, source);
+        Term* then_t = lift_term_ites_and_aux(app->param(1), source);
+        Term* else_t = lift_term_ites_and_aux(app->param(2), source);
+        Literal eq_t = encode_eq(p, then_t, source);
+        Literal eq_e = encode_eq(p, else_t, source);
+        add_clause({c_lit.negate(), eq_t}, source, t);
+        add_clause({c_lit, eq_e}, source, t);
+        return p;
+    }
+
+    // Recurse on children first for non-boolean applications (fast iterative path for deep unary chains like f^10000(x)!)
+    if (!t->sort()->is_bool_sort()) {
+        if (app->num_params() == 1 && name != smtlib::ABS && name != smtlib::TO_INT) {
+            std::vector<ApplicationTerm*> chain;
+            Term* cur = t;
+            while (cur->is_application() && !cur->sort()->is_bool_sort()) {
+                auto* ca = cur->as_app();
+                std::string_view cn = ca->function()->name();
+                if (ca->num_params() != 1 || cn == smtlib::ITE || cn == smtlib::ABS || cn == smtlib::TO_INT) break;
+                chain.push_back(ca);
+                cur = ca->param(0);
+            }
+            if (chain.size() >= 8) {
+                Term* lifted = lift_term_ites_and_aux(cur, source);
+                bool ch = (lifted != cur);
+                for (size_t i = chain.size(); i > 0; --i) {
+                    ApplicationTerm* ca = chain[i - 1];
+                    if (ch) lifted = th_.term(ca->function(), lifted);
+                    else lifted = ca;
+                }
+                return lifted;
+            }
+        }
+        std::vector<Term*> nps;
+        nps.reserve(app->num_params());
+        bool changed = false;
+        for (Term* p : app->parameters()) {
+            Term* np = lift_term_ites_and_aux(p, source);
+            if (np != p) changed = true;
+            nps.push_back(np);
+        }
+        Term* cur = changed ? th_.term(fn, nps) : t;
+
+        // Normalize special integer/real operators via defining axioms
+        if (name == smtlib::ABS && nps.size() == 1) {
+            if (auto it = arith_aux_map_.find(cur); it != arith_aux_map_.end()) return it->second;
+            Term* a = nps[0];
+            if (a->is_constant()) {
+                return th_.constant(a->as_const()->rational().abs(), a->sort());
+            }
+            Term* zero = th_.numeral(0, a->sort());
+            Sort* s2[2] = {a->sort(), a->sort()};
+            Term* ge0 = th_.term(th_.get_function(smtlib::GEQ, s2), a, zero);
+            Term* neg_a = th_.term(th_.get_function(smtlib::MINUS, std::array<Sort*, 1>{a->sort()}), a);
+            Term* ite = th_.mk_ite(ge0, a, neg_a);
+            Term* res = lift_term_ites_and_aux(ite, source);
+            arith_aux_map_[cur] = res;
+            arith_aux_order_.push_back(cur);
+            return res;
+        }
+        if (name == smtlib::TO_INT && nps.size() == 1) {
+            if (auto it = arith_aux_map_.find(cur); it != arith_aux_map_.end()) return it->second;
+            Term* r = nps[0];
+            if (r->is_constant()) {
+                return th_.numeral(r->as_const()->rational().floor().numerator(), th_.int_sort());
+            }
+            FunctionSymbol* qfun = th_.get_or_create_fresh_aux_fun("@to_int", {}, th_.int_sort());
+            Term* q = th_.term(qfun);
+            arith_aux_map_[cur] = q;
+            arith_aux_order_.push_back(cur);
+            Term* qr = th_.promote_to_real(q);
+            Sort* r2[2] = {th_.real_sort(), th_.real_sort()};
+            // qr <= r < qr + 1
+            Term* c1 = th_.term(th_.get_function(smtlib::LEQ, r2), qr, r);
+            Term* qr1 = th_.term(th_.get_function(smtlib::PLUS, r2), qr, th_.constant(Rational::one(), th_.real_sort()));
+            Term* c2 = th_.term(th_.get_function(smtlib::LT, r2), r, qr1);
+            assert_pos(c1, source);
+            assert_pos(c2, source);
+            return q;
+        }
+        if ((name == smtlib::DIV || name == smtlib::MOD) && nps.size() >= 2) {
+            if (auto it = arith_aux_map_.find(cur); it != arith_aux_map_.end()) return it->second;
+            Term* a = nps[0];
+            Term* b = nps[1];
+            // Support chained left-assoc div
+            for (size_t i = 2; i < nps.size(); ++i) {
+                a = lift_term_ites_and_aux(th_.term(fn, a, b), source);
+                b = nps[i];
+            }
+            SMTAffineTerm ba = SMTAffineTerm::from_term(b);
+            SMTAffineTerm aa = SMTAffineTerm::from_term(a);
+            if (aa.is_constant() && ba.is_constant() && !ba.constant().is_zero()) {
+                BigInt ai = aa.constant().numerator();
+                BigInt bi = ba.constant().numerator();
+                BigInt val = (name == smtlib::DIV) ? BigInt::smt_div(ai, bi) : BigInt::smt_mod(ai, bi);
+                return th_.numeral(val, th_.int_sort());
+            }
+            if (ba.is_constant() && !ba.constant().is_zero()) {
+                BigInt bi = ba.constant().numerator();
+                BigInt abs_b = bi.abs();
+                FunctionSymbol* qfun = th_.get_or_create_fresh_aux_fun("@div", {}, th_.int_sort());
+                Term* q = th_.term(qfun);
+                Term* div_key = th_.term(th_.get_function(smtlib::DIV, std::array<Sort*, 2>{th_.int_sort(), th_.int_sort()}), a, b);
+                if (auto qit = arith_aux_map_.find(div_key); qit != arith_aux_map_.end()) {
+                    q = qit->second;
+                } else {
+                    arith_aux_map_[div_key] = q;
+                    arith_aux_order_.push_back(div_key);
+                    // a - b*q >= 0  and  a - b*q < |b|
+                    Sort* i2[2] = {th_.int_sort(), th_.int_sort()};
+                    Term* bq = th_.term(th_.get_function(smtlib::MUL, i2), b, q);
+                    Term* rem = th_.term(th_.get_function(smtlib::MINUS, i2), a, bq);
+                    assert_pos(th_.term(th_.get_function(smtlib::GEQ, i2), rem, th_.numeral(0, th_.int_sort())), source);
+                    assert_pos(th_.term(th_.get_function(smtlib::LT, i2), rem, th_.numeral(abs_b, th_.int_sort())), source);
+                }
+                if (name == smtlib::DIV) return q;
+                Sort* i2[2] = {th_.int_sort(), th_.int_sort()};
+                Term* bq = th_.term(th_.get_function(smtlib::MUL, i2), b, q);
+                Term* rem = th_.term(th_.get_function(smtlib::MINUS, i2), a, bq);
+                arith_aux_map_[cur] = rem;
+                arith_aux_order_.push_back(cur);
+                return rem;
+            }
+            // Non-constant divisor -> nonlinear arithmetic (emit exact Euclidean div/mod axioms & register with NonlinearSolve)
+            if (ba.is_constant() && ba.constant().is_zero()) {
+                return cur;
+            }
+            Sort* int_s = th_.int_sort();
+            Sort* i2[2] = {int_s, int_s};
+            Term* a_can = aa.to_term(th_, int_s);
+            Term* b_can = ba.to_term(th_, int_s);
+            Term* div_term = th_.term(th_.get_function(smtlib::DIV, i2), a_can, b_can);
+            Term* mod_term = th_.term(th_.get_function(smtlib::MOD, i2), a_can, b_can);
+            linar_.register_nl_divmod(a_can, b_can, div_term, name == smtlib::MOD ? mod_term : nullptr);
+            Term* out = (name == smtlib::DIV) ? div_term : mod_term;
+            if (!arith_aux_map_.count(div_term)) {
+                arith_aux_map_[div_term] = div_term;
+                arith_aux_order_.push_back(div_term);
+                Term* zero = th_.numeral(0, int_s);
+                Term* b_eq_0 = th_.mk_eq(b_can, zero);
+                Term* b_le_0 = th_.term(th_.get_function(smtlib::LEQ, i2), b_can, zero);
+                Term* b_ge_0 = th_.term(th_.get_function(smtlib::GEQ, i2), b_can, zero);
+                Term* bq = lift_term_ites_and_aux(th_.term(th_.get_function(smtlib::MUL, i2), b_can, div_term), source);
+                // div-low: b = 0 \/ b * (div a b) <= a
+                assert_pos(th_.mk_or(b_eq_0, th_.term(th_.get_function(smtlib::LEQ, i2), bq, a_can)), source);
+                // div-high (b > 0): b = 0 \/ b <= 0 \/ a < b * (div a b) + b
+                Term* bq_plus_b = th_.term(th_.get_function(smtlib::PLUS, i2), bq, b_can);
+                assert_pos(th_.mk_or(std::array<Term*, 3>{b_eq_0, b_le_0, th_.term(th_.get_function(smtlib::LT, i2), a_can, bq_plus_b)}), source);
+                // div-high (b < 0): b = 0 \/ b >= 0 \/ a < b * (div a b) - b
+                Term* bq_minus_b = th_.term(th_.get_function(smtlib::MINUS, i2), bq, b_can);
+                assert_pos(th_.mk_or(std::array<Term*, 3>{b_eq_0, b_ge_0, th_.term(th_.get_function(smtlib::LT, i2), a_can, bq_minus_b)}), source);
+            }
+            if (name == smtlib::MOD && !arith_aux_map_.count(mod_term)) {
+                arith_aux_map_[mod_term] = mod_term;
+                arith_aux_order_.push_back(mod_term);
+                Term* zero = th_.numeral(0, int_s);
+                Term* b_eq_0 = th_.mk_eq(b_can, zero);
+                Term* bq = lift_term_ites_and_aux(th_.term(th_.get_function(smtlib::MUL, i2), b_can, div_term), source);
+                Term* sum = th_.term(th_.get_function(smtlib::PLUS, i2), bq, mod_term);
+                // mod-def: b = 0 \/ a = b * (div a b) + (mod a b)
+                assert_pos(th_.mk_or(b_eq_0, th_.mk_eq(a_can, sum)), source);
+            }
+            arith_aux_map_[cur] = out;
+            arith_aux_order_.push_back(cur);
+            return out;
+        }
+        if (name == smtlib::MUL && nps.size() >= 2) {
+            int non_const = 0;
+            for (Term* p : nps) {
+                if (!SMTAffineTerm::from_term(p).is_constant()) ++non_const;
+            }
+            if (non_const >= 2) {
+                // Expand polynomial multiplication (bounded) & sort monomial factors canonically (poly*)
+                Sort* s = cur->sort()->real_sort();
+                Sort* s2[2] = {s, s};
+                FunctionSymbol* mul_f = th_.get_function(smtlib::MUL, s2);
+                auto to_monos = [&](Term* term) -> std::vector<std::pair<Rational, std::vector<Term*>>> {
+                    SMTAffineTerm aff = SMTAffineTerm::from_term(term);
+                    std::vector<std::pair<Rational, std::vector<Term*>>> out;
+                    if (!aff.constant().is_zero()) out.push_back({aff.constant(), {}});
+                    for (const auto& e : aff.summands()) {
+                        std::vector<Term*> facs;
+                        std::vector<Term*> st{e.key};
+                        while (!st.empty()) {
+                            Term* x = st.back(); st.pop_back();
+                            if (x->is_application() && x->as_app()->function()->name() == smtlib::MUL) {
+                                for (Term* xp : x->as_app()->parameters()) st.push_back(xp);
+                            } else if (x->is_application() && x->as_app()->function()->name() == smtlib::TO_REAL && x->as_app()->num_params() == 1) {
+                                st.push_back(x->as_app()->param(0));
+                            } else if (x->is_constant()) {
+                                // Handled below if needed
+                                facs.push_back(x);
+                            } else {
+                                facs.push_back(x);
+                            }
+                        }
+                        out.push_back({e.value, std::move(facs)});
+                    }
+                    return out;
+                };
+                std::vector<std::pair<Rational, std::vector<Term*>>> acc{{Rational::one(), {}}};
+                bool ok = true;
+                for (Term* p : nps) {
+                    auto pm = to_monos(p);
+                    if (acc.size() * pm.size() > 32) { ok = false; break; }
+                    std::vector<std::pair<Rational, std::vector<Term*>>> next;
+                    for (const auto& [c1, f1] : acc) {
+                        for (const auto& [c2, f2] : pm) {
+                            Rational nc = c1.mul(c2);
+                            std::vector<Term*> nf;
+                            nf.reserve(f1.size() + f2.size());
+                            for (Term* x : f1) {
+                                if (x->is_constant()) nc = nc.mul(x->as_const()->rational());
+                                else nf.push_back(x);
+                            }
+                            for (Term* x : f2) {
+                                if (x->is_constant()) nc = nc.mul(x->as_const()->rational());
+                                else nf.push_back(x);
+                            }
+                            if (nc.is_zero()) continue;
+                            std::sort(nf.begin(), nf.end(), [](Term* a, Term* b) {
+                                return a->id() < b->id();
+                            });
+                            next.push_back({std::move(nc), std::move(nf)});
+                        }
+                    }
+                    acc = std::move(next);
+                }
+                if (ok) {
+                    SMTAffineTerm res;
+                    for (const auto& [c, facs] : acc) {
+                        if (facs.empty()) {
+                            res.add(c);
+                        } else if (facs.size() == 1) {
+                            res.add(c, facs[0]);
+                        } else {
+                            Term* m = th_.term(mul_f, facs);
+                            linar_.register_nl_mul(m, facs);
+                            res.add(c, m);
+                        }
+                    }
+                    return res.to_term(th_, s);
+                }
+                saw_incomplete_ = true;
+                saw_nonquant_incomplete_ = true;
+            }
+        }
+        if (name == smtlib::DIVIDE && nps.size() >= 2) {
+            bool non_const_den = false;
+            for (size_t i = 1; i < nps.size(); ++i) {
+                if (!SMTAffineTerm::from_term(nps[i]).is_constant()) non_const_den = true;
+            }
+            if (non_const_den) {
+                if (nps.size() == 2) {
+                    Sort* rs = th_.real_sort();
+                    Sort* r2[2] = {rs, rs};
+                    Term* a_r = nps[0]->sort()->is_int_sort() ? th_.promote_to_real(nps[0]) : nps[0];
+                    Term* b_r = nps[1]->sort()->is_int_sort() ? th_.promote_to_real(nps[1]) : nps[1];
+                    Term* div_cur = (a_r != nps[0] || b_r != nps[1]) ? th_.term(fn, a_r, b_r) : cur;
+                    linar_.register_nl_divide(a_r, b_r, div_cur);
+                    if (!arith_aux_map_.count(div_cur)) {
+                        arith_aux_map_[div_cur] = div_cur;
+                        arith_aux_order_.push_back(div_cur);
+                        Term* zero = th_.constant(Rational::zero(), rs);
+                        Term* b_eq_0 = th_.mk_eq(b_r, zero);
+                        Term* bq = lift_term_ites_and_aux(th_.term(th_.get_function(smtlib::MUL, r2), b_r, div_cur), source);
+                        assert_pos(th_.mk_or(b_eq_0, th_.mk_eq(bq, a_r)), source);
+                    }
+                    return div_cur;
+                }
+                saw_incomplete_ = true;
+                saw_nonquant_incomplete_ = true;
+            }
+        }
+        return cur;
+    }
+    return t;
+}
+
+CCTerm* Clausifier::create_cc_term(Term* t, const SourceAnnotation* source) {
+    t = lift_term_ites_and_aux(t, source);
+    if (CCTerm* existing = cc_.get_cc_term(t)) return existing;
+    if (t == th_.true_term()) return cc_.true_cc();
+    if (t == th_.false_term()) return cc_.false_cc();
+
+    if (t->is_quantified()) {
+        CCTerm* c = cc_.create_base_term(t);
+        Literal flit = get_literal(t, true, true, source);
+        CCEquality* eq_t = cc_.create_equality(c, cc_.true_cc());
+        CCEquality* eq_f = cc_.create_equality(c, cc_.false_cc());
+        if (eq_t) {
+            add_clause({flit.negate(), eq_t->get_pos_lit()}, source, t);
+        }
+        if (eq_f) {
+            add_clause({flit, eq_f->get_pos_lit()}, source, t);
+        }
+        return c;
+    }
+
+    if (t->is_constant()) {
+        CCTerm* c = cc_.create_base_term(t);
+        if (t->sort()->is_numeric_sort()) {
+            linar_.add_shared_term(c, SMTAffineTerm::from_term(t));
+        }
+        return c;
+    }
+    if (t->is_application()) {
+        auto* app = t->as_app();
+        FunctionSymbol* fn = app->function();
+        std::string_view name = fn->name();
+
+        // Boolean formulas used as arguments to uninterpreted functions / arrays / datatypes
+        if (t->sort()->is_bool_sort() && !fn->is_uninterpreted() &&
+            name != smtlib::IS && name != smtlib::SELECT && !fn->is_constructor() && !fn->is_selector()) {
+            CCTerm* c = cc_.create_base_term(t);
+            Literal flit = get_literal(t, true, true, source);
+            CCEquality* eq_t = cc_.create_equality(c, cc_.true_cc());
+            CCEquality* eq_f = cc_.create_equality(c, cc_.false_cc());
+            if (eq_t) {
+                add_clause({flit.negate(), eq_t->get_pos_lit()}, source, t);
+            }
+            if (eq_f) {
+                add_clause({flit, eq_f->get_pos_lit()}, source, t);
+            }
+            return c;
+        }
+
+        // Pure arithmetic expression appearing inside EUF/Array/DT -> treat as base term & share with LinAr!
+        if (t->sort()->is_numeric_sort() && is_pure_arith_app(t)) {
+            CCTerm* c = cc_.create_base_term(t);
+            SMTAffineTerm aff = SMTAffineTerm::from_term(t);
+            register_arith_shared_terms(aff, source);
+            linar_.add_shared_term(c, aff);
+            return c;
+        }
+
+        // Zero-arg constant/symbol
+        if (app->num_params() == 0) {
+            if (fn->is_constructor()) {
+                // 0-ary constructor must be created as CCAppTerm (never CCBaseTerm)!
+                CCAppTerm* ca = cc_.create_app_term(t, fn, {});
+                dt_.register_constructor(ca);
+                return ca;
+            }
+            CCTerm* c = cc_.create_base_term(t);
+            if (t->sort()->is_bool_sort()) {
+                CCEquality* eq_t = cc_.create_equality(c, cc_.true_cc());
+                CCEquality* eq_f = cc_.create_equality(c, cc_.false_cc());
+                if (eq_t && eq_f) {
+                    add_clause({eq_t->get_pos_lit(), eq_f->get_pos_lit()}, source, t);
+                }
+            }
+            if (t->sort()->is_numeric_sort()) {
+                linar_.add_shared_term(c, SMTAffineTerm::from_term(t));
+            }
+            if (t->sort()->is_array_sort()) {
+                arr_.register_array_term(c);
+            }
+            if (t->sort()->is_datatype_sort()) {
+                dt_.register_dt_term(c);
+            }
+            return c;
+        }
+
+        // Compound application: recurse on args
+        std::vector<CCTerm*> arg_ccs;
+        arg_ccs.reserve(app->num_params());
+        for (Term* p : app->parameters()) {
+            arg_ccs.push_back(create_cc_term(p, source));
+        }
+        CCAppTerm* c = cc_.create_app_term(t, fn, std::move(arg_ccs));
+
+        if (name == smtlib::SELECT) arr_.register_select(c);
+        else if (name == smtlib::STORE) arr_.register_store(c);
+        else if (name == smtlib::DIFF && app->num_params() == 2) arr_.register_diff(c);
+        else if (name == smtlib::CONST_SYM && t->sort()->is_array_sort()) arr_.register_const(c);
+        else if (fn->is_constructor()) dt_.register_constructor(c);
+        else if (fn->is_selector()) dt_.register_selector(c);
+        else if (fn->is_tester() && !fn->indices().empty()) dt_.register_tester(c, fn->indices()[0]);
+
+        if (t->sort()->is_bool_sort()) {
+            CCEquality* eq_t = cc_.create_equality(c, cc_.true_cc());
+            CCEquality* eq_f = cc_.create_equality(c, cc_.false_cc());
+            if (eq_t && eq_f) {
+                add_clause({eq_t->get_pos_lit(), eq_f->get_pos_lit()}, source, t);
+            }
+        }
+        if (t->sort()->is_array_sort()) arr_.register_array_term(c);
+        if (t->sort()->is_datatype_sort()) dt_.register_dt_term(c);
+        if (t->sort()->is_numeric_sort()) {
+            linar_.add_shared_term(c, SMTAffineTerm(t));
+        }
+        return c;
+    }
+
+    CCTerm* c = cc_.create_base_term(t);
+    if (t->sort()->is_numeric_sort()) {
+        linar_.add_shared_term(c, SMTAffineTerm(t));
+    }
+    return c;
+}
+
+void Clausifier::register_arith_shared_terms(const SMTAffineTerm& aff, const SourceAnnotation* source) {
+    for (const auto& e : aff.summands()) {
+        Term* t = e.key;
+        if (t->is_application() && (!is_pure_arith_app(t))) {
+            CCTerm* c = create_cc_term(t, source);
+            linar_.add_shared_term(c, SMTAffineTerm(t));
+        }
+    }
+}
+
+Literal Clausifier::encode_eq(Term* a, Term* b, const SourceAnnotation* source) {
+    if (a == b) return true_lit_;
+    a = lift_term_ites_and_aux(a, source);
+    b = lift_term_ites_and_aux(b, source);
+    if (a == b) return true_lit_;
+
+    Sort* s = a->sort()->real_sort();
+    // Bool equality handled by caller as iff (or proxy here); bridge CC terms (e.g. select on Bool arrays!)
+    if (s->is_bool_sort()) {
+        Literal la = get_literal(a, true, true, source);
+        Literal lb = get_literal(b, true, true, source);
+        Term* eq_t = th_.mk_eq(a, b);
+        Literal p = get_or_create_proxy(eq_t);
+        add_clause({p.negate(), la.negate(), lb}, source, eq_t);
+        add_clause({p.negate(), la, lb.negate()}, source, eq_t);
+        add_clause({p, la, lb}, source, eq_t);
+        add_clause({p, la.negate(), lb.negate()}, source, eq_t);
+        // If either side is a select/uninterpreted bool app, also bridge to CCEquality
+        bool a_cc = a->is_application() && (a->as_app()->function()->name() == smtlib::SELECT || a->as_app()->function()->is_uninterpreted());
+        bool b_cc = b->is_application() && (b->as_app()->function()->name() == smtlib::SELECT || b->as_app()->function()->is_uninterpreted());
+        if (a_cc || b_cc) {
+            CCTerm* ca = create_cc_term(a, source);
+            CCTerm* cb = create_cc_term(b, source);
+            CCEquality* ceq = cc_.create_equality(ca, cb, eq_t);
+            if (ceq) {
+                add_clause({p.negate(), ceq->get_pos_lit()}, source, eq_t);
+                add_clause({p, ceq->get_neg_lit()}, source, eq_t);
+            }
+        }
+        return p;
+    }
+
+    // Numeric equality (Int / Real)
+    if (s->is_numeric_sort()) {
+        SMTAffineTerm diff = SMTAffineTerm::from_term(a);
+        diff.add(Rational::mone(), SMTAffineTerm::from_term(b));
+        if (diff.is_constant()) {
+            return make_bool_const(diff.constant().is_zero());
+        }
+        bool is_int = s->is_int_sort();
+        // Check if equation is of the form x = const where x is Int and const is non-integral
+        if (is_int) {
+            SMTAffineTerm norm = diff;
+            Rational g = norm.gcd_coeffs();
+            if (!g.is_zero() && norm.is_integral() && !norm.constant().div(g).is_integral()) {
+                return false_lit_;
+            }
+        }
+        register_arith_shared_terms(diff, source);
+        Term* eq_t = th_.mk_eq(a, b);
+        LAEquality* leq = linar_.create_equality(diff, is_int, eq_t);
+        if (!leq) return true_lit_;
+
+        // If either side contains EUF/array/dt terms or is already in CC, also bridge to CCEquality!
+        bool need_cc = (a->is_application() && !is_pure_arith_app(a)) ||
+                       (b->is_application() && !is_pure_arith_app(b)) ||
+                       cc_.get_cc_term(a) != nullptr || cc_.get_cc_term(b) != nullptr;
+        if (need_cc) {
+            CCTerm* ca = create_cc_term(a, source);
+            CCTerm* cb = create_cc_term(b, source);
+            CCEquality* ceq = cc_.create_equality(ca, cb, eq_t);
+            if (ceq) {
+                auto* ann = engine_.own_annotation<TautologyAnnotation>("EQ");
+                engine_.add_formula_clause({ceq->get_neg_lit(), leq->get_pos_lit()}, ann);
+                engine_.add_formula_clause({ceq->get_pos_lit(), leq->get_neg_lit()}, ann);
+                return ceq->get_pos_lit();
+            }
+        }
+        return leq->get_pos_lit();
+    }
+
+    // EUF / Array / Datatype equality
+    CCTerm* ca = create_cc_term(a, source);
+    CCTerm* cb = create_cc_term(b, source);
+    if (ca == cb) return true_lit_;
+    Term* eq_t = th_.mk_eq(a, b);
+    CCEquality* ceq = cc_.create_equality(ca, cb, eq_t);
+    return ceq ? ceq->get_pos_lit() : true_lit_;
+}
+
+Literal Clausifier::encode_ineq(std::string_view cmp, Term* a, Term* b, const SourceAnnotation* source) {
+    a = lift_term_ites_and_aux(a, source);
+    b = lift_term_ites_and_aux(b, source);
+    SMTAffineTerm diff;
+    bool strict = false;
+    if (cmp == smtlib::LEQ) {
+        diff = SMTAffineTerm::from_term(a);
+        diff.add(Rational::mone(), SMTAffineTerm::from_term(b));
+        strict = false;
+    } else if (cmp == smtlib::LT) {
+        diff = SMTAffineTerm::from_term(a);
+        diff.add(Rational::mone(), SMTAffineTerm::from_term(b));
+        strict = true;
+    } else if (cmp == smtlib::GEQ) {
+        diff = SMTAffineTerm::from_term(b);
+        diff.add(Rational::mone(), SMTAffineTerm::from_term(a));
+        strict = false;
+    } else if (cmp == smtlib::GT) {
+        diff = SMTAffineTerm::from_term(b);
+        diff.add(Rational::mone(), SMTAffineTerm::from_term(a));
+        strict = true;
+    }
+    if (diff.is_constant()) {
+        int s = diff.constant().signum();
+        return make_bool_const(strict ? (s < 0) : (s <= 0));
+    }
+    bool is_int = a->sort()->is_int_sort() && b->sort()->is_int_sort();
+    register_arith_shared_terms(diff, source);
+    Sort* s = is_int ? th_.int_sort() : th_.real_sort();
+    Sort* s2[2] = {s, s};
+    Term* orig = th_.term(th_.get_function(cmp, s2), a, b);
+    Literal lit = linar_.create_bound_lit(diff, strict, is_int, orig);
+    return lit.is_null() ? true_lit_ : lit;
+}
+
+Literal Clausifier::encode_divisible(const std::string& k_str, Term* a, const SourceAnnotation* source) {
+    a = lift_term_ites_and_aux(a, source);
+    BigInt k(k_str);
+    if (k.is_zero()) {
+        return encode_eq(a, th_.numeral(0, th_.int_sort()), source);
+    }
+    if (k.is_one()) return true_lit_;
+    // (exists ((q Int)) (= a (* k q))) -> use a = k * (a div k)
+    Sort* i2[2] = {th_.int_sort(), th_.int_sort()};
+    Term* k_term = th_.numeral(k, th_.int_sort());
+    Term* mod_t = th_.term(th_.get_function(smtlib::MOD, i2), a, k_term);
+    Literal lit = encode_eq(mod_t, th_.numeral(0, th_.int_sort()), source);
+
+    // Emit sound number-theoretic divisibility axioms among atoms sharing `a`:
+    //   k1 | a => k2 | a          when k2 | k1
+    //   k1 | a && k2 | a => k3 | a when lcm(k1, k2) == k3
+    auto& prev = div_atoms_[a];
+    BigInt ak = k.abs();
+    auto* div_ann = engine_.own_annotation<TautologyAnnotation>("divisibleLCM");
+    for (size_t i = 0; i < prev.size(); ++i) {
+        const auto& [k1, l1] = prev[i];
+        if (k1 == ak) continue;
+        BigInt lcm1 = BigInt::lcm(k1, ak);
+        if (lcm1 == k1) {
+            engine_.add_formula_clause({l1.negate(), lit}, div_ann);
+        } else if (lcm1 == ak) {
+            engine_.add_formula_clause({lit.negate(), l1}, div_ann);
+        } else {
+            for (size_t j = 0; j < prev.size(); ++j) {
+                if (prev[j].first == lcm1) {
+                    engine_.add_formula_clause({l1.negate(), lit.negate(), prev[j].second}, div_ann);
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < prev.size(); ++i) {
+        for (size_t j = i + 1; j < prev.size(); ++j) {
+            if (BigInt::lcm(prev[i].first, prev[j].first) == ak) {
+                engine_.add_formula_clause({prev[i].second.negate(), prev[j].second.negate(), lit}, div_ann);
+            }
+        }
+    }
+    prev.emplace_back(ak, lit);
+    div_order_.push_back({a, ak, lit});
+    return lit;
+}
+
+Literal Clausifier::encode_is_tester(Term* app_t, const SourceAnnotation* source) {
+    CCTerm* c = create_cc_term(app_t, source);
+    CCEquality* eq = cc_.create_equality(c, cc_.true_cc());
+    return eq ? eq->get_pos_lit() : true_lit_;
+}
+
+Literal Clausifier::encode_predicate_app(Term* app_t, const SourceAnnotation* source) {
+    CCTerm* c = create_cc_term(app_t, source);
+    CCEquality* eq = cc_.create_equality(c, cc_.true_cc(), app_t);
+    return eq ? eq->get_pos_lit() : true_lit_;
+}
+
+Literal Clausifier::get_or_create_proxy(Term* f) {
+    if (auto it = lit_cache_.find(f); it != lit_cache_.end()) return it->second;
+    BooleanVarAtom* v = engine_.create_bool_var(f);
+    Literal lit = v->get_pos_lit();
+    lit_cache_[f] = lit;
+    lit_cache_order_.push_back(f);
+    return lit;
+}
+
+Term* Clausifier::skolemize(QuantifiedFormula* q, bool positive, const SourceAnnotation* /*source*/) {
+    // Exists in positive position or Forall in negative position => Skolem constants!
+    std::unordered_map<TermVariable*, Term*> subst;
+    for (TermVariable* v : q->variables()) {
+        std::string sname = "@skolem." + std::to_string(skolem_ctr_++);
+        FunctionSymbol* sk = th_.get_or_create_fresh_aux_fun(sname, {}, v->sort());
+        subst[v] = th_.term(sk);
+    }
+    Term* body = substitute_term(th_, q->subformula(), subst);
+    return positive ? body : th_.mk_not(body);
+}
+
+void Clausifier::define_proxy(Literal p, Term* f, bool need_pos, bool need_neg,
+                              const SourceAnnotation* source) {
+    uint8_t& flags = def_flags_[f];
+    bool do_pos = need_pos && ((flags & 1u) == 0);
+    bool do_neg = need_neg && ((flags & 2u) == 0);
+    if (!do_pos && !do_neg) return;
+    def_flags_undo_.emplace_back(f, flags);
+    if (do_pos) flags |= 1u;
+    if (do_neg) flags |= 2u;
+
+    auto* app = f->as_app();
+    std::string_view name = app->function()->name();
+    auto ps = app->parameters();
+
+    if (name == smtlib::AND) {
+        std::vector<Literal> sub_lits;
+        for (Term* sub : ps) sub_lits.push_back(get_literal(sub, do_pos, do_neg, source));
+        if (do_pos) {
+            for (Literal sl : sub_lits) add_clause({p.negate(), sl}, source, f);
+        }
+        if (do_neg) {
+            std::vector<Literal> cl{p};
+            for (Literal sl : sub_lits) cl.push_back(sl.negate());
+            add_clause(std::move(cl), source, f);
+        }
+    } else if (name == smtlib::OR) {
+        std::vector<Literal> sub_lits;
+        for (Term* sub : ps) sub_lits.push_back(get_literal(sub, do_pos, do_neg, source));
+        if (do_pos) {
+            std::vector<Literal> cl{p.negate()};
+            for (Literal sl : sub_lits) cl.push_back(sl);
+            add_clause(std::move(cl), source, f);
+        }
+        if (do_neg) {
+            for (Literal sl : sub_lits) add_clause({p, sl.negate()}, source, f);
+        }
+    } else if (name == smtlib::IMPLIES) {
+        // Right-associative: (=> a1 a2 ... an) = (or (not a1) ... (not a_{n-1}) an)
+        std::vector<Literal> sub_lits;
+        for (size_t i = 0; i + 1 < ps.size(); ++i) {
+            sub_lits.push_back(get_literal(ps[i], do_neg, do_pos, source).negate());
+        }
+        sub_lits.push_back(get_literal(ps.back(), do_pos, do_neg, source));
+        if (do_pos) {
+            std::vector<Literal> cl{p.negate()};
+            for (Literal sl : sub_lits) cl.push_back(sl);
+            add_clause(std::move(cl), source, f);
+        }
+        if (do_neg) {
+            for (Literal sl : sub_lits) add_clause({p, sl.negate()}, source, f);
+        }
+    } else if (name == smtlib::XOR) {
+        Literal acc = get_literal(ps[0], true, true, source);
+        Term* acc_term = ps[0];
+        for (size_t i = 1; i < ps.size(); ++i) {
+            Literal b = get_literal(ps[i], true, true, source);
+            bool is_last = (i + 1 == ps.size());
+            Term* next_term = is_last ? f : th_.mk_xor(acc_term, ps[i]);
+            Literal cur = is_last ? p : get_or_create_proxy(next_term);
+            bool emit_pos = is_last ? do_pos : true;
+            bool emit_neg = is_last ? do_neg : true;
+            if (!is_last) {
+                uint8_t& cf = def_flags_[next_term];
+                emit_pos = (cf & 1u) == 0;
+                emit_neg = (cf & 2u) == 0;
+                if (emit_pos || emit_neg) {
+                    def_flags_undo_.emplace_back(next_term, cf);
+                    cf |= 3u;
+                }
+            }
+            if (emit_pos) {
+                add_clause({cur.negate(), acc.negate(), b.negate()}, source, f);
+                add_clause({cur.negate(), acc, b}, source, f);
+            }
+            if (emit_neg) {
+                add_clause({cur, acc.negate(), b}, source, f);
+                add_clause({cur, acc, b.negate()}, source, f);
+            }
+            acc = cur;
+            acc_term = next_term;
+        }
+    } else if (name == smtlib::ITE && ps.size() == 3) {
+        Literal c = get_literal(ps[0], true, true, source);
+        Literal t = get_literal(ps[1], do_pos, do_neg, source);
+        Literal e = get_literal(ps[2], do_pos, do_neg, source);
+        if (do_pos) {
+            add_clause({p.negate(), c.negate(), t}, source, f);
+            add_clause({p.negate(), c, e}, source, f);
+        }
+        if (do_neg) {
+            add_clause({p, c.negate(), t.negate()}, source, f);
+            add_clause({p, c, e.negate()}, source, f);
+        }
+    } else if (name == smtlib::EQUALS && ps.size() >= 2) {
+        std::vector<Literal> eq_lits;
+        for (size_t i = 0; i + 1 < ps.size(); ++i) {
+            eq_lits.push_back(encode_eq(ps[i], ps[i + 1], source));
+        }
+        if (do_pos) {
+            for (Literal el : eq_lits) add_clause({p.negate(), el}, source, f);
+        }
+        if (do_neg) {
+            std::vector<Literal> cl{p};
+            for (Literal el : eq_lits) cl.push_back(el.negate());
+            add_clause(std::move(cl), source, f);
+        }
+    } else if (name == smtlib::DISTINCT && ps.size() >= 2) {
+        std::vector<Literal> neq_lits;
+        for (size_t i = 0; i < ps.size(); ++i) {
+            for (size_t j = i + 1; j < ps.size(); ++j) {
+                neq_lits.push_back(encode_eq(ps[i], ps[j], source).negate());
+            }
+        }
+        if (do_pos) {
+            for (Literal nl : neq_lits) add_clause({p.negate(), nl}, source, f);
+        }
+        if (do_neg) {
+            std::vector<Literal> cl{p};
+            for (Literal nl : neq_lits) cl.push_back(nl.negate());
+            add_clause(std::move(cl), source, f);
+        }
+    } else if ((name == smtlib::LEQ || name == smtlib::LT || name == smtlib::GEQ || name == smtlib::GT) && ps.size() > 2) {
+        std::vector<Literal> cmp_lits;
+        for (size_t i = 0; i + 1 < ps.size(); ++i) {
+            cmp_lits.push_back(encode_ineq(name, ps[i], ps[i + 1], source));
+        }
+        if (do_pos) {
+            for (Literal cl : cmp_lits) add_clause({p.negate(), cl}, source, f);
+        }
+        if (do_neg) {
+            std::vector<Literal> cl{p};
+            for (Literal c : cmp_lits) cl.push_back(c.negate());
+            add_clause(std::move(cl), source, f);
+        }
+    }
+}
+
+Literal Clausifier::get_literal(Term* f, bool need_pos, bool need_neg, const SourceAnnotation* source) {
+    if (f == th_.true_term()) return true_lit_;
+    if (f == th_.false_term()) return false_lit_;
+
+    if (f->is_quantified()) {
+        auto* q = f->as_quant();
+        // Drop vacuous quantifiers (no bound variable appears free in body; SMT-LIB sorts are nonempty)
+        auto fvs = q->subformula()->free_vars();
+        std::vector<TermVariable*> used;
+        for (TermVariable* bv : q->variables()) {
+            for (TermVariable* fv : fvs) {
+                if (bv == fv) { used.push_back(bv); break; }
+            }
+        }
+        if (used.empty()) {
+            return get_literal(q->subformula(), need_pos, need_neg, source);
+        }
+        saw_incomplete_ = true; // mark unless quantifier theory solves completely
+        if (th_.logic().is_bit_vector()) saw_nonquant_incomplete_ = true;
+        Literal p = get_or_create_proxy(f);
+        if (lit_cache_.find(f) == lit_cache_.end()) {
+            lit_cache_[f] = p;
+            lit_cache_order_.push_back(f);
+        }
+        uint8_t& flags = def_flags_[f];
+        bool do_pos = need_pos && !(flags & 1u);
+        bool do_neg = need_neg && !(flags & 2u);
+        if (do_pos || do_neg) {
+            def_flags_undo_.emplace_back(f, flags);
+            if (do_pos) flags |= 1u;
+            if (do_neg) flags |= 2u;
+        }
+        if (quant_) {
+            std::vector<std::vector<Term*>> pats;
+            if (pattern_map_) {
+                if (auto pit = pattern_map_->find(f); pit != pattern_map_->end()) pats = pit->second;
+            }
+            if (do_pos && q->is_forall()) {
+                quant_->register_quantified(p, q, true, pats, source);
+            } else if (do_pos && q->is_exists()) {
+                Term* sk = skolemize(q, true, source);
+                add_clause({p.negate(), get_literal(sk, true, false, source)}, source, f);
+            }
+            if (do_neg && q->is_exists()) {
+                quant_->register_quantified(p.negate(), q, false, pats, source);
+            } else if (do_neg && q->is_forall()) {
+                Term* sk = skolemize(q, false, source);
+                add_clause({p, get_literal(sk, true, false, source)}, source, f);
+            }
+        }
+        return p;
+    }
+
+    if (!f->is_application()) {
+        return encode_predicate_app(f, source);
+    }
+
+    auto* app = f->as_app();
+    std::string_view name = app->function()->name();
+    auto ps = app->parameters();
+
+    if (name == smtlib::NOT && ps.size() == 1) {
+        return get_literal(ps[0], need_neg, need_pos, source).negate();
+    }
+    if (name == smtlib::AND || name == smtlib::OR || name == smtlib::IMPLIES ||
+        name == smtlib::XOR || name == smtlib::ITE ||
+        (name == smtlib::EQUALS && ps.size() > 2) ||
+        (name == smtlib::DISTINCT && ps.size() >= 2) ||
+        ((name == smtlib::LEQ || name == smtlib::LT || name == smtlib::GEQ || name == smtlib::GT) && ps.size() > 2)) {
+        Literal p = get_or_create_proxy(f);
+        define_proxy(p, f, need_pos, need_neg, source);
+        return p;
+    }
+    if (name == smtlib::EQUALS && ps.size() == 2) {
+        if (ps[0]->sort()->is_bool_sort()) {
+            Literal p = get_or_create_proxy(f);
+            define_proxy(p, f, need_pos, need_neg, source);
+            return p;
+        }
+        Literal lit = encode_eq(ps[0], ps[1], source);
+        lit_cache_[f] = lit;
+        lit_cache_order_.push_back(f);
+        return lit;
+    }
+    if ((name == smtlib::LEQ || name == smtlib::LT || name == smtlib::GEQ || name == smtlib::GT) && ps.size() == 2) {
+        Literal lit = encode_ineq(name, ps[0], ps[1], source);
+        lit_cache_[f] = lit;
+        lit_cache_order_.push_back(f);
+        return lit;
+    }
+    if (name == smtlib::IS_INT && ps.size() == 1) {
+        Term* ti = th_.term(th_.get_to_int_fun(), ps[0]);
+        Term* eq = th_.mk_eq(ps[0], th_.promote_to_real(ti));
+        return get_literal(eq, need_pos, need_neg, source);
+    }
+    if (name == smtlib::DIVISIBLE && ps.size() == 1 && !app->function()->indices().empty()) {
+        Literal lit = encode_divisible(std::string(app->function()->indices()[0]), ps[0], source);
+        lit_cache_[f] = lit;
+        lit_cache_order_.push_back(f);
+        return lit;
+    }
+    if (name == smtlib::IS && app->function()->is_tester()) {
+        Literal lit = encode_is_tester(f, source);
+        lit_cache_[f] = lit;
+        lit_cache_order_.push_back(f);
+        return lit;
+    }
+    // Uninterpreted boolean predicate / constant / array-of-bool select
+    if (auto it = lit_cache_.find(f); it != lit_cache_.end()) return it->second;
+    Literal lit = encode_predicate_app(f, source);
+    lit_cache_[f] = lit;
+    lit_cache_order_.push_back(f);
+    return lit;
+}
+
+void Clausifier::assert_pos(Term* f, const SourceAnnotation* source) {
+    if (f == th_.true_term()) return;
+    if (f == th_.false_term()) {
+        add_clause({}, source, f);
+        return;
+    }
+    if (f->is_quantified()) {
+        auto* q = f->as_quant();
+        auto fvs = q->subformula()->free_vars();
+        bool any_used = false;
+        for (TermVariable* bv : q->variables()) {
+            for (TermVariable* fv : fvs) {
+                if (bv == fv) { any_used = true; break; }
+            }
+            if (any_used) break;
+        }
+        if (!any_used) {
+            assert_pos(q->subformula(), source);
+            return;
+        }
+        if (q->is_exists()) {
+            assert_pos(skolemize(q, true, source), source);
+            return;
+        }
+        saw_incomplete_ = true;
+        if (th_.logic().is_bit_vector()) saw_nonquant_incomplete_ = true;
+        if (quant_) {
+            std::vector<std::vector<Term*>> pats;
+            if (pattern_map_) {
+                if (auto pit = pattern_map_->find(f); pit != pattern_map_->end()) pats = pit->second;
+            }
+            quant_->register_quantified(true_lit_, q, true, pats, source);
+        }
+        return;
+    }
+    if (f->is_application()) {
+        auto* app = f->as_app();
+        std::string_view name = app->function()->name();
+        auto ps = app->parameters();
+        if (name == smtlib::NOT && ps.size() == 1) {
+            assert_neg(ps[0], source);
+            return;
+        }
+        if (name == smtlib::AND) {
+            for (Term* sub : ps) assert_pos(sub, source);
+            return;
+        }
+        if (name == smtlib::OR) {
+            std::vector<Literal> cl;
+            cl.reserve(ps.size());
+            for (Term* sub : ps) cl.push_back(get_literal(sub, true, false, source));
+            add_clause(std::move(cl), source, f);
+            return;
+        }
+        if (name == smtlib::IMPLIES) {
+            std::vector<Literal> cl;
+            cl.reserve(ps.size());
+            for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                cl.push_back(get_literal(ps[i], false, true, source).negate());
+            }
+            cl.push_back(get_literal(ps.back(), true, false, source));
+            add_clause(std::move(cl), source, f);
+            return;
+        }
+        if (name == smtlib::EQUALS && ps.size() >= 2 && ps[0]->sort()->is_bool_sort()) {
+            for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                Literal la = get_literal(ps[i], true, true, source);
+                Literal lb = get_literal(ps[i + 1], true, true, source);
+                add_clause({la.negate(), lb}, source, f);
+                add_clause({la, lb.negate()}, source, f);
+                bool a_cc = ps[i]->is_application() && (ps[i]->as_app()->function()->name() == smtlib::SELECT || ps[i]->as_app()->function()->is_uninterpreted());
+                bool b_cc = ps[i + 1]->is_application() && (ps[i + 1]->as_app()->function()->name() == smtlib::SELECT || ps[i + 1]->as_app()->function()->is_uninterpreted());
+                if (a_cc || b_cc) {
+                    CCTerm* ca = create_cc_term(ps[i], source);
+                    CCTerm* cb = create_cc_term(ps[i + 1], source);
+                    CCEquality* ceq = cc_.create_equality(ca, cb, th_.mk_eq(ps[i], ps[i + 1]));
+                    if (ceq) add_clause({ceq->get_pos_lit()}, source, f);
+                }
+            }
+            return;
+        }
+        if (name == smtlib::EQUALS && ps.size() > 2) {
+            for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                add_clause({encode_eq(ps[i], ps[i + 1], source)}, source, f);
+            }
+            return;
+        }
+        if (name == smtlib::DISTINCT && ps.size() >= 2) {
+            for (size_t i = 0; i < ps.size(); ++i) {
+                for (size_t j = i + 1; j < ps.size(); ++j) {
+                    add_clause({encode_eq(ps[i], ps[j], source).negate()}, source, f);
+                }
+            }
+            return;
+        }
+        if ((name == smtlib::LEQ || name == smtlib::LT || name == smtlib::GEQ || name == smtlib::GT) && ps.size() > 2) {
+            for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                add_clause({encode_ineq(name, ps[i], ps[i + 1], source)}, source, f);
+            }
+            return;
+        }
+        if (name == smtlib::ITE && ps.size() == 3) {
+            Literal c = get_literal(ps[0], true, true, source);
+            Literal t = get_literal(ps[1], true, false, source);
+            Literal e = get_literal(ps[2], true, false, source);
+            add_clause({c.negate(), t}, source, f);
+            add_clause({c, e}, source, f);
+            return;
+        }
+        if (name == smtlib::XOR && ps.size() == 2) {
+            Literal la = get_literal(ps[0], true, true, source);
+            Literal lb = get_literal(ps[1], true, true, source);
+            add_clause({la.negate(), lb.negate()}, source, f);
+            add_clause({la, lb}, source, f);
+            return;
+        }
+    }
+    Literal lit = get_literal(f, true, false, source);
+    add_clause({lit}, source, f);
+}
+
+void Clausifier::assert_neg(Term* f, const SourceAnnotation* source) {
+    if (f == th_.false_term()) return;
+    if (f == th_.true_term()) {
+        add_clause({}, source, f);
+        return;
+    }
+    if (f->is_quantified()) {
+        auto* q = f->as_quant();
+        auto fvs = q->subformula()->free_vars();
+        bool any_used = false;
+        for (TermVariable* bv : q->variables()) {
+            for (TermVariable* fv : fvs) {
+                if (bv == fv) { any_used = true; break; }
+            }
+            if (any_used) break;
+        }
+        if (!any_used) {
+            assert_neg(q->subformula(), source);
+            return;
+        }
+        if (q->is_forall()) {
+            assert_pos(skolemize(q, false, source), source);
+            return;
+        }
+        saw_incomplete_ = true;
+        if (th_.logic().is_bit_vector()) saw_nonquant_incomplete_ = true;
+        if (quant_) {
+            std::vector<std::vector<Term*>> pats;
+            if (pattern_map_) {
+                if (auto pit = pattern_map_->find(f); pit != pattern_map_->end()) pats = pit->second;
+            }
+            quant_->register_quantified(true_lit_, q, false, pats, source);
+        }
+        return;
+    }
+    if (f->is_application()) {
+        auto* app = f->as_app();
+        std::string_view name = app->function()->name();
+        auto ps = app->parameters();
+        if (name == smtlib::NOT && ps.size() == 1) {
+            assert_pos(ps[0], source);
+            return;
+        }
+        if (name == smtlib::OR) {
+            for (Term* sub : ps) assert_neg(sub, source);
+            return;
+        }
+        if (name == smtlib::AND) {
+            std::vector<Literal> cl;
+            cl.reserve(ps.size());
+            for (Term* sub : ps) cl.push_back(get_literal(sub, false, true, source).negate());
+            add_clause(std::move(cl), source, f);
+            return;
+        }
+        if (name == smtlib::IMPLIES) {
+            for (size_t i = 0; i + 1 < ps.size(); ++i) assert_pos(ps[i], source);
+            assert_neg(ps.back(), source);
+            return;
+        }
+        if (name == smtlib::EQUALS && ps.size() == 2 && ps[0]->sort()->is_bool_sort()) {
+            Literal la = get_literal(ps[0], true, true, source);
+            Literal lb = get_literal(ps[1], true, true, source);
+            add_clause({la.negate(), lb.negate()}, source, f);
+            add_clause({la, lb}, source, f);
+            bool a_cc = ps[0]->is_application() && (ps[0]->as_app()->function()->name() == smtlib::SELECT || ps[0]->as_app()->function()->is_uninterpreted());
+            bool b_cc = ps[1]->is_application() && (ps[1]->as_app()->function()->name() == smtlib::SELECT || ps[1]->as_app()->function()->is_uninterpreted());
+            if (a_cc || b_cc) {
+                CCTerm* ca = create_cc_term(ps[0], source);
+                CCTerm* cb = create_cc_term(ps[1], source);
+                CCEquality* ceq = cc_.create_equality(ca, cb, th_.mk_eq(ps[0], ps[1]));
+                if (ceq) add_clause({ceq->get_neg_lit()}, source, f);
+            }
+            return;
+        }
+        if (name == smtlib::ITE && ps.size() == 3) {
+            Literal c = get_literal(ps[0], true, true, source);
+            Literal t = get_literal(ps[1], false, true, source);
+            Literal e = get_literal(ps[2], false, true, source);
+            add_clause({c.negate(), t.negate()}, source, f);
+            add_clause({c, e.negate()}, source, f);
+            return;
+        }
+    }
+    Literal lit = get_literal(f, false, true, source);
+    add_clause({lit.negate()}, source, f);
+}
+
+void Clausifier::add_formula(Term* formula, const SourceAnnotation* source) {
+    Term* p = preprocess(formula);
+    // Assert any BV-to-Int range axioms produced during lowering
+    if (th_.logic().is_bit_vector()) {
+        if (bv2int_.saw_incomplete()) { saw_incomplete_ = true; saw_nonquant_incomplete_ = true; }
+        for (const auto& meta : bv2int_.bv_array_meta()) {
+            arr_.set_bv_array_info(meta.lifted_arr, meta.idx_bw, meta.elem_bw);
+        }
+        auto axioms = bv2int_.range_axioms();
+        bv2int_.clear_axioms();
+        for (Term* ax : axioms) {
+            assert_pos(ax, source);
+        }
+    }
+    assert_pos(p, source);
+}
+
+Literal Clausifier::to_literal(Term* formula, const SourceAnnotation* source) {
+    Term* p = preprocess(formula);
+    if (th_.logic().is_bit_vector()) {
+        if (bv2int_.saw_incomplete()) { saw_incomplete_ = true; saw_nonquant_incomplete_ = true; }
+        for (const auto& meta : bv2int_.bv_array_meta()) {
+            arr_.set_bv_array_info(meta.lifted_arr, meta.idx_bw, meta.elem_bw);
+        }
+        auto axioms = bv2int_.range_axioms();
+        bv2int_.clear_axioms();
+        for (Term* ax : axioms) assert_pos(ax, source);
+    }
+    return get_literal(p, true, true, source);
+}
+
+void Clausifier::push() {
+    lit_cache_marks_.push_back(lit_cache_order_.size());
+    def_flags_marks_.push_back(def_flags_undo_.size());
+    ite_proxy_marks_.push_back(ite_proxy_order_.size());
+    arith_aux_marks_.push_back(arith_aux_order_.size());
+    div_marks_.push_back(div_order_.size());
+    bv2int_.push();
+}
+
+void Clausifier::pop() {
+    bv2int_.pop();
+    size_t dfm = def_flags_marks_.back(); def_flags_marks_.pop_back();
+    while (def_flags_undo_.size() > dfm) {
+        auto [t, old_f] = def_flags_undo_.back();
+        def_flags_undo_.pop_back();
+        if (old_f == 0) def_flags_.erase(t);
+        else def_flags_[t] = old_f;
+    }
+    size_t lm = lit_cache_marks_.back(); lit_cache_marks_.pop_back();
+    while (lit_cache_order_.size() > lm) {
+        Term* t = lit_cache_order_.back();
+        lit_cache_order_.pop_back();
+        lit_cache_.erase(t);
+        def_flags_.erase(t);
+    }
+    size_t im = ite_proxy_marks_.back(); ite_proxy_marks_.pop_back();
+    while (ite_proxy_order_.size() > im) {
+        ite_proxy_map_.erase(ite_proxy_order_.back());
+        ite_proxy_order_.pop_back();
+    }
+    size_t am = arith_aux_marks_.back(); arith_aux_marks_.pop_back();
+    while (arith_aux_order_.size() > am) {
+        arith_aux_map_.erase(arith_aux_order_.back());
+        arith_aux_order_.pop_back();
+    }
+    size_t dm = div_marks_.back(); div_marks_.pop_back();
+    while (div_order_.size() > dm) {
+        Term* t = div_order_.back().term;
+        div_order_.pop_back();
+        auto it = div_atoms_.find(t);
+        if (it != div_atoms_.end() && !it->second.empty()) {
+            it->second.pop_back();
+            if (it->second.empty()) div_atoms_.erase(it);
+        }
+    }
+}
+
+void Clausifier::reset() {
+    lit_cache_.clear();
+    lit_cache_order_.clear();
+    lit_cache_marks_.clear();
+    def_flags_.clear();
+    def_flags_undo_.clear();
+    def_flags_marks_.clear();
+    ite_proxy_map_.clear();
+    ite_proxy_order_.clear();
+    ite_proxy_marks_.clear();
+    arith_aux_map_.clear();
+    arith_aux_order_.clear();
+    arith_aux_marks_.clear();
+    div_atoms_.clear();
+    div_order_.clear();
+    div_marks_.clear();
+    quant_registered_.clear();
+    bv2int_.reset();
+    saw_incomplete_ = false;
+    saw_nonquant_incomplete_ = false;
+    skolem_ctr_ = ite_ctr_ = aux_ctr_ = 0;
+}
+
+} // namespace smtinterpol

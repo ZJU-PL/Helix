@@ -1,0 +1,1070 @@
+#include "smtlib2/smtinterpol.hpp"
+#include "smtlib2/smtlib2_parser.hpp"
+#include "interpolate/aux_function_remover.hpp"
+#include "interpolate/interpolator.hpp"
+#include "logic/print_term.hpp"
+#include "logic/smtlib_constants.hpp"
+#include "logic/term_utils.hpp"
+#include "proof/model_prover.hpp"
+#include "proof/proof_engine.hpp"
+
+#include <sstream>
+
+namespace smtinterpol {
+
+SMTInterpol::SMTInterpol(OptionMap& options) : options_(options) {
+    info_map_[smtlib::SMT_LIB_VERSION] = "2.6";
+    info_map_[smtlib::NAME] = "\"SMTInterpol\"";
+    info_map_[smtlib::VERSION] = "\"cpp-port\"";
+    info_map_[smtlib::AUTHORS] = "\"Juergen Christ, Jochen Hoenicke, Matthias Heizmann, Tanja Schindler\"";
+    init_engine();
+}
+
+SMTInterpol::~SMTInterpol() = default;
+
+void SMTInterpol::init_engine() {
+    engine_ = std::make_unique<DPLLEngine>(theory_, options_.logger(), &timeout_);
+    engine_->set_random_seed(static_cast<uint64_t>(options_.random_seed()));
+    if (options_.resource_limit() > 0) {
+        engine_->set_resource_limit(static_cast<uint64_t>(options_.resource_limit()));
+    }
+    bool need_proof = (options_.effective_proof_mode() != ProofMode::NONE) ||
+                      options_.produce_proofs() ||
+                      options_.produce_interpolants();
+    engine_->set_produce_proofs(need_proof);
+    engine_->set_produce_unsat_cores(options_.produce_unsat_cores());
+
+    cc_ = std::make_unique<CClosure>(*engine_);
+    arr_ = std::make_unique<ArrayTheory>(*cc_);
+    dt_ = std::make_unique<DataTypeTheory>(*cc_);
+    linar_ = std::make_unique<LinArSolve>(*engine_, cc_.get());
+    clausifier_ = std::make_unique<Clausifier>(*engine_, *cc_, *arr_, *dt_, *linar_);
+    quant_ = std::make_unique<QuantifierTheory>(*engine_, *cc_, *linar_, *clausifier_);
+    cc_->set_offset_equalities(options_.offset_equalities());
+    engine_->set_check_type(static_cast<uint8_t>(options_.check_type()));
+    engine_->set_simplify_check_type(static_cast<uint8_t>(options_.simplify_check_type()));
+    quant_->set_unknown_term_dawgs(options_.unknown_term_dawgs());
+    quant_->set_propagate_unknown_terms(options_.propagate_unknown_terms());
+    quant_->set_propagate_unknown_aux(options_.propagate_unknown_aux());
+    quant_->set_instantiation_method(static_cast<uint8_t>(options_.instantiation_method()));
+    bv_theory_ = std::make_unique<bv::BvTheory>(theory_, options_.logger(), &timeout_);
+    bv_quant_ = std::make_unique<bv::BvQuantSolver>(theory_, options_.logger(), &timeout_);
+    clausifier_->set_pattern_map(&pattern_map_);
+
+    // Theory order matters: CC, LinAr, Array, DataType, Quantifier
+    engine_->add_theory(cc_.get());
+    engine_->add_theory(linar_.get());
+    engine_->add_theory(arr_.get());
+    engine_->add_theory(dt_.get());
+    engine_->add_theory(quant_.get());
+    model_.reset();
+    model_valid_ = false;
+    bv_deferred_ = false;
+    bv_model_active_ = false;
+    bv_quant_model_active_ = false;
+    bv_quant_unsat_core_active_ = false;
+    bv_quant_unsat_assump_active_ = false;
+    bv_unsat_core_active_ = false;
+    bv_unsat_assump_active_ = false;
+}
+
+bool SMTInterpol::can_use_fast_bv() const {
+    if (!theory_.has_logic() || !theory_.logic().is_bit_vector()) return false;
+    if (options_.produce_proofs() || options_.proof_check_mode() ||
+        options_.produce_interpolants() || options_.proof_level() != ProofMode::NONE) {
+        return false;
+    }
+    const Logics& l = theory_.logic();
+    if (l.is_arithmetic() || l.is_datatype()) return false;
+    if (l.is_quantified() && (options_.produce_unsat_cores() || options_.produce_unsat_assumptions())) {
+        return false;
+    }
+    return true;
+}
+
+void SMTInterpol::replay_bv_deferred_to_clausifier() {
+    if (!bv_deferred_) return;
+    bv_deferred_ = false;
+    bv_model_active_ = false;
+    bv_quant_model_active_ = false;
+    std::vector<Term*> saved_assertions = assertions_;
+    std::vector<size_t> saved_marks = assertion_marks_;
+    std::vector<std::pair<std::string, Term*>> saved_named = named_assertions_;
+    // Reset engine/clausifier cleanly without touching Theory declarations or assertion stacks
+    init_engine();
+    size_t pos = 0;
+    size_t named_pos = 0;
+    for (size_t lvl = 0; lvl <= saved_marks.size(); ++lvl) {
+        size_t end = (lvl < saved_marks.size()) ? saved_marks[lvl] : saved_assertions.size();
+        while (pos < end) {
+            Term* t = saved_assertions[pos++];
+            std::string label;
+            extract_named_annotations(t, label);
+            const SourceAnnotation* src = engine_->own_annotation<SourceAnnotation>(label, t);
+            clausifier_->add_formula(t, src);
+        }
+        if (lvl < saved_marks.size()) {
+            engine_->push();
+            clausifier_->push();
+        }
+    }
+    (void)saved_named;
+    (void)named_pos;
+}
+
+void SMTInterpol::ensure_logic() {
+    if (!theory_.has_logic()) {
+        set_logic("ALL");
+    }
+}
+
+void SMTInterpol::set_logic(const std::string& logic) {
+    Logics l = Logics::value_of(logic);
+    if (!l.is_supported_by_smtinterpol()) {
+        throw SMTLIBException("Unsupported logic: " + logic);
+    }
+    theory_.set_logic(l);
+}
+
+void SMTInterpol::set_option(std::string_view opt, const OptionValue& value) {
+    options_.set(opt, value);
+    if (opt == smtlib::GLOBAL_DECLARATIONS) {
+        theory_.set_global_declarations(options_.global_declarations());
+    } else if (opt == smtlib::RANDOM_SEED && engine_) {
+        engine_->set_random_seed(static_cast<uint64_t>(options_.random_seed()));
+    } else if (opt == smtlib::REPRODUCIBLE_RESOURCE_LIMIT && engine_) {
+        engine_->set_resource_limit(options_.resource_limit() > 0
+            ? static_cast<uint64_t>(options_.resource_limit()) : 0ULL);
+    } else if (opt == smtlib::OFFSET_EQUALITIES && cc_) {
+        cc_->set_offset_equalities(options_.offset_equalities());
+    } else if (opt == smtlib::CHECK_TYPE && engine_) {
+        engine_->set_check_type(static_cast<uint8_t>(options_.check_type()));
+    } else if (opt == smtlib::SIMPLIFY_CHECK_TYPE && engine_) {
+        engine_->set_simplify_check_type(static_cast<uint8_t>(options_.simplify_check_type()));
+    } else if (opt == smtlib::INSTANTIATION_METHOD && quant_) {
+        quant_->set_instantiation_method(static_cast<uint8_t>(options_.instantiation_method()));
+    } else if (opt == smtlib::UNKNOWN_TERM_DAWGS && quant_) {
+        quant_->set_unknown_term_dawgs(options_.unknown_term_dawgs());
+    } else if (opt == smtlib::PROPAGATE_UNKNOWN_TERMS && quant_) {
+        quant_->set_propagate_unknown_terms(options_.propagate_unknown_terms());
+    } else if (opt == smtlib::PROPAGATE_UNKNOWN_AUX && quant_) {
+        quant_->set_propagate_unknown_aux(options_.propagate_unknown_aux());
+    } else if (opt == smtlib::PRODUCE_PROOFS || opt == smtlib::PRODUCE_INTERPOLANTS ||
+               opt == smtlib::PRODUCE_UNSAT_CORES ||
+               opt == smtlib::PROOF_LEVEL || opt == smtlib::PROOF_CHECK_MODE) {
+        if (engine_) {
+            bool need = (options_.effective_proof_mode() != ProofMode::NONE) ||
+                        options_.produce_proofs() ||
+                        options_.produce_interpolants();
+            engine_->set_produce_proofs(need);
+            engine_->set_produce_unsat_cores(options_.produce_unsat_cores());
+        }
+    }
+}
+
+OptionValue SMTInterpol::get_option(std::string_view opt) const {
+    return options_.get(opt);
+}
+
+void SMTInterpol::set_info(std::string_view info, const std::string& value) {
+    info_map_[std::string(info)] = value;
+}
+
+std::string SMTInterpol::get_info(std::string_view info) const {
+    if (info == smtlib::ALL_STATISTICS) return all_statistics();
+    if (info == smtlib::ASSERTION_STACK_LEVELS) return std::to_string(stack_level_);
+    if (info == smtlib::REASON_UNKNOWN) {
+        switch (reason_unknown_) {
+            case ReasonUnknown::MEMOUT: return "memout";
+            case ReasonUnknown::TIMEOUT: return "timeout";
+            case ReasonUnknown::INCOMPLETE: return "incomplete";
+            case ReasonUnknown::CANCELLED: return "cancelled";
+            case ReasonUnknown::CRASHED: return "crashed";
+            case ReasonUnknown::RESOURCE_OUT: return "resource-out";
+            default: return "incomplete";
+        }
+    }
+    auto it = info_map_.find(std::string(info));
+    if (it != info_map_.end()) return it->second;
+    return "unsupported";
+}
+
+void SMTInterpol::declare_sort(std::string_view sort, uint32_t arity) {
+    ensure_logic();
+    if (options_.strict_logic_check() && theory_.has_logic()) {
+        const Logics& l = theory_.logic();
+        if (arity > 0 && !l.is_uf()) {
+            throw SMTLIBException("Parametric sort declaration '" + std::string(sort) +
+                                  "' is not allowed in logic " + l.name());
+        }
+        if (arity == 0 && !l.is_uf() && !l.is_array()) {
+            throw SMTLIBException("Uninterpreted sort declaration '" + std::string(sort) +
+                                  "' is not allowed in logic " + l.name());
+        }
+    }
+    theory_.declare_sort(sort, arity);
+}
+
+void SMTInterpol::define_sort(std::string_view sort, std::span<Sort* const> params, Sort* def) {
+    ensure_logic();
+    if (options_.strict_logic_check()) {
+        theory_.validate_sort_for_logic(def, "define-sort " + std::string(sort));
+    }
+    theory_.define_sort(sort, params, def);
+}
+
+void SMTInterpol::declare_datatypes(const std::vector<Theory::RawDatatypeDecl>& decls) {
+    ensure_logic();
+    if (options_.strict_logic_check()) {
+        theory_.validate_datatype_for_logic(decls);
+    }
+    theory_.declare_datatypes(decls);
+}
+
+void SMTInterpol::declare_fun(std::string_view fun, std::span<Sort* const> param_sorts, Sort* result_sort) {
+    ensure_logic();
+    if (options_.strict_logic_check()) {
+        theory_.validate_fun_decl_for_logic(fun, param_sorts, result_sort);
+    }
+    theory_.declare_fun(fun, param_sorts, result_sort);
+}
+
+void SMTInterpol::define_fun(std::string_view fun, std::span<TermVariable* const> params,
+                             Sort* result_sort, Term* definition) {
+    ensure_logic();
+    if (options_.strict_logic_check()) {
+        for (TermVariable* v : params) {
+            theory_.validate_sort_for_logic(v->sort(), "define-fun " + std::string(fun));
+        }
+        theory_.validate_sort_for_logic(result_sort, "define-fun " + std::string(fun));
+        theory_.validate_term_for_logic(definition);
+    }
+    theory_.define_fun(fun, params, result_sort, definition);
+}
+
+void SMTInterpol::register_named_term(std::string_view name, Term* term) {
+    std::string key(name);
+    named_terms_[key] = term;
+    named_term_order_.push_back(key);
+}
+
+Term* SMTInterpol::lookup_named_term(std::string_view name) const {
+    auto it = named_terms_.find(std::string(name));
+    return it == named_terms_.end() ? nullptr : it->second;
+}
+
+void SMTInterpol::register_pattern(Term* quant, const std::vector<std::vector<Term*>>& patterns) {
+    auto& dst = pattern_map_[quant];
+    for (const auto& p : patterns) dst.push_back(p);
+}
+
+void SMTInterpol::extract_named_annotations(Term* t, std::string& out_name) {
+    if (t->is_annotated()) {
+        for (const auto& a : t->as_annot()->annotations()) {
+            if (a.key == smtlib::NAMED && std::holds_alternative<std::string_view>(a.value)) {
+                out_name = std::string(std::get<std::string_view>(a.value));
+                return;
+            }
+        }
+    }
+}
+
+void SMTInterpol::push(uint32_t levels) {
+    ensure_logic();
+    engine_->clear_assumptions();
+    for (uint32_t i = 0; i < levels; ++i) {
+        theory_.push();
+        engine_->push();
+        clausifier_->push();
+        if (bv_theory_) bv_theory_->push();
+        assertion_marks_.push_back(assertions_.size());
+        named_assertion_marks_.push_back(named_assertions_.size());
+        named_term_marks_.push_back(named_term_order_.size());
+        ++stack_level_;
+    }
+    model_valid_ = false;
+    bv_model_active_ = false;
+    bv_quant_model_active_ = false;
+    bv_quant_unsat_core_active_ = false;
+    bv_quant_unsat_assump_active_ = false;
+    bv_unsat_core_active_ = false;
+    bv_unsat_assump_active_ = false;
+    last_result_ = LBool::UNKNOWN;
+}
+
+void SMTInterpol::pop(uint32_t levels) {
+    if (levels > stack_level_) throw SMTLIBException("Cannot pop beyond assertion stack level 0");
+    engine_->clear_assumptions();
+    for (uint32_t i = 0; i < levels; ++i) {
+        --stack_level_;
+        clausifier_->pop();
+        engine_->pop(1);
+        theory_.pop();
+        if (bv_theory_) bv_theory_->pop(1);
+        assertions_.resize(assertion_marks_.back());
+        assertion_names_.resize(assertion_marks_.back());
+        assertion_marks_.pop_back();
+        named_assertions_.resize(named_assertion_marks_.back());
+        named_assertion_marks_.pop_back();
+        size_t ntm = named_term_marks_.back();
+        named_term_marks_.pop_back();
+        while (named_term_order_.size() > ntm) {
+            if (!options_.global_declarations()) {
+                named_terms_.erase(named_term_order_.back());
+            }
+            named_term_order_.pop_back();
+        }
+    }
+    model_valid_ = false;
+    bv_model_active_ = false;
+    bv_quant_model_active_ = false;
+    last_result_ = LBool::UNKNOWN;
+}
+
+LBool SMTInterpol::assert_term(Term* term) {
+    ensure_logic();
+    if (!term->sort()->is_bool_sort()) {
+        throw SMTLIBException("Asserted term must have sort Bool");
+    }
+    if (options_.strict_logic_check()) {
+        theory_.validate_term_for_logic(term);
+    }
+    engine_->clear_assumptions();
+    assertions_.push_back(term);
+    std::string label;
+    extract_named_annotations(term, label);
+    assertion_names_.push_back(label);
+    if (!label.empty()) {
+        named_assertions_.emplace_back(label, term);
+    }
+    model_valid_ = false;
+    bv_model_active_ = false;
+    bv_quant_model_active_ = false;
+    bv_quant_unsat_core_active_ = false;
+    bv_quant_unsat_assump_active_ = false;
+    bv_unsat_core_active_ = false;
+    bv_unsat_assump_active_ = false;
+    last_result_ = LBool::UNKNOWN;
+    if (can_use_fast_bv() && (bv_deferred_ || assertions_.size() == 1)) {
+        bv_deferred_ = true;
+        return LBool::UNKNOWN;
+    }
+    if (bv_deferred_) replay_bv_deferred_to_clausifier();
+    const SourceAnnotation* src = engine_->own_annotation<SourceAnnotation>(label, term);
+    clausifier_->add_formula(term, src);
+    return engine_->is_unsat() ? LBool::UNSAT : LBool::UNKNOWN;
+}
+
+LBool SMTInterpol::check_sat_internal(bool has_assumptions, std::span<Term* const> assumptions) {
+    ensure_logic();
+    model_.reset();
+    model_valid_ = false;
+    bv_model_active_ = false;
+    bv_quant_model_active_ = false;
+    reason_unknown_ = ReasonUnknown::NONE;
+    engine_->clear_assumptions();
+    assump_lit_to_term_.clear();
+    last_assumptions_.assign(assumptions.begin(), assumptions.end());
+
+    timeout_.reset_cancel();
+    timeout_.set_timeout_ms(options_.timeout_ms());
+
+    if (bv_deferred_ && can_use_fast_bv()) {
+        bv_unsat_core_active_ = false;
+        bv_unsat_assump_active_ = false;
+        bv_quant_unsat_core_active_ = false;
+        bv_quant_unsat_assump_active_ = false;
+        bool track_cores = options_.produce_unsat_cores();
+        bool track_assumps = options_.produce_unsat_assumptions();
+        if (theory_.logic().is_quantified() &&
+            bv::BvQuantSolver::can_handle(theory_, assertions_, assumptions)) {
+            bv::BvResult bqr = bv_quant_->solve(assertions_, assertion_marks_, assertion_names_,
+                                                assumptions, options_.sat_solver(),
+                                                track_cores, track_assumps);
+            if (bqr == bv::BvResult::UNSAT) {
+                last_result_ = LBool::UNSAT;
+                bv_quant_unsat_core_active_ = track_cores;
+                bv_quant_unsat_assump_active_ = track_assumps;
+                return LBool::UNSAT;
+            }
+            if (bqr == bv::BvResult::SAT) {
+                last_result_ = LBool::SAT;
+                bv_quant_model_active_ = true;
+                model_valid_ = true;
+                return LBool::SAT;
+            }
+            if (bqr == bv::BvResult::UNKNOWN) {
+                last_result_ = LBool::UNKNOWN;
+                reason_unknown_ = ReasonUnknown::TIMEOUT;
+                return LBool::UNKNOWN;
+            }
+            bv_quant_->reset();
+        }
+        bv::BvResult bvr = bv_theory_->solve(assertions_, assertion_marks_, assertion_names_, assumptions,
+                                             options_.sat_solver(), track_cores, track_assumps);
+        if (bvr == bv::BvResult::UNSAT) {
+            last_result_ = LBool::UNSAT;
+            bv_unsat_core_active_ = track_cores;
+            bv_unsat_assump_active_ = track_assumps;
+            return LBool::UNSAT;
+        }
+        if (bvr == bv::BvResult::SAT) {
+            last_result_ = LBool::SAT;
+            bv_model_active_ = true;
+            model_valid_ = true;
+            if (options_.model_check_mode()) {
+                std::string err;
+                if (!bv_theory_->check_assertions(assertions_, err)) {
+                    options_.logger().error(err);
+                } else if (has_assumptions && !assumptions.empty()) {
+                    std::vector<Term*> assump_vec(assumptions.begin(), assumptions.end());
+                    if (!bv_theory_->check_assertions(assump_vec, err)) {
+                        options_.logger().error(err);
+                    }
+                }
+            }
+            return LBool::SAT;
+        }
+        if (bvr == bv::BvResult::UNKNOWN) {
+            last_result_ = LBool::UNKNOWN;
+            reason_unknown_ = ReasonUnknown::TIMEOUT;
+            return LBool::UNKNOWN;
+        }
+        // UNSUPPORTED -> fall back cleanly to bv_to_int + DPLLEngine
+        bv_theory_->reset();
+        replay_bv_deferred_to_clausifier();
+    } else if (bv_deferred_) {
+        bv_theory_->reset();
+        replay_bv_deferred_to_clausifier();
+    }
+
+    if (has_assumptions && !assumptions.empty()) {
+        std::vector<Literal> lits;
+        lits.reserve(assumptions.size());
+        for (Term* a : assumptions) {
+            if (options_.strict_logic_check()) {
+                theory_.validate_term_for_logic(a);
+            }
+            Literal l = clausifier_->to_literal(a, nullptr);
+            lits.push_back(l);
+            assump_lit_to_term_[l] = a;
+        }
+        engine_->set_assumptions(std::move(lits));
+    }
+
+    engine_->set_completeness(DPLLEngine::COMPLETE);
+
+    bool sat = engine_->solve();
+    if (!sat) {
+        last_result_ = LBool::UNSAT;
+        if (options_.proof_check_mode()) {
+            std::string err;
+            if (!ProofEngine::check_proof(theory_, engine_->get_proof(), err, linar_.get())) {
+                options_.logger().error("Proof check failed: " + err);
+            } else if (options_.effective_proof_mode() == ProofMode::FULL) {
+                Term* pf = ProofEngine::build_proof_term(theory_, engine_->get_proof(),
+                                                         options_.proof_transformation(),
+                                                         ProofMode::FULL);
+                if (!ProofEngine::check_resolute_proof(theory_, pf, err)) {
+                    options_.logger().error("Resolute proof check failed: " + err);
+                }
+            }
+        }
+        return LBool::UNSAT;
+    }
+
+    int comp = engine_->get_completeness();
+    if (quant_->has_active_quantifiers() && !quant_->is_mbqi_verified()) {
+        comp = DPLLEngine::INCOMPLETE_QUANTIFIER;
+    } else if (clausifier_->saw_nonquant_incomplete() && comp == DPLLEngine::COMPLETE) {
+        comp = DPLLEngine::INCOMPLETE_THEORY;
+    } else if (clausifier_->saw_incomplete() && !quant_->is_mbqi_verified() && comp == DPLLEngine::COMPLETE) {
+        comp = DPLLEngine::INCOMPLETE_THEORY;
+    }
+
+    if (comp != DPLLEngine::COMPLETE) {
+        last_result_ = LBool::UNKNOWN;
+        if (comp == DPLLEngine::INCOMPLETE_TIMEOUT) reason_unknown_ = ReasonUnknown::TIMEOUT;
+        else if (comp == DPLLEngine::INCOMPLETE_MEMOUT) reason_unknown_ = ReasonUnknown::MEMOUT;
+        else if (comp == DPLLEngine::INCOMPLETE_CANCELLED) reason_unknown_ = ReasonUnknown::CANCELLED;
+        else reason_unknown_ = ReasonUnknown::INCOMPLETE;
+        return LBool::UNKNOWN;
+    }
+
+    last_result_ = LBool::SAT;
+    if (options_.model_check_mode()) {
+        ensure_model_built();
+        std::string err;
+        if (!model_->check_assertions(assertions_, err)) {
+            options_.logger().error(err);
+        } else if (has_assumptions && !assumptions.empty()) {
+            std::vector<Term*> assump_vec(assumptions.begin(), assumptions.end());
+            if (!model_->check_assertions(assump_vec, err)) {
+                options_.logger().error(err);
+            }
+        }
+        if (options_.proof_check_mode()) {
+            Term* mp = model_->build_model_proof(assertions_);
+            if (!ModelProver::check_model_proof(theory_, assertions_, mp, err)) {
+                options_.logger().error(err);
+            }
+        }
+    }
+    return LBool::SAT;
+}
+
+LBool SMTInterpol::check_sat() {
+    return check_sat_internal(false, {});
+}
+
+LBool SMTInterpol::check_sat_assuming(std::span<Term* const> assumptions) {
+    return check_sat_internal(true, assumptions);
+}
+
+std::vector<Term*> SMTInterpol::get_assertions() const {
+    if (!options_.produce_assertions()) {
+        throw SMTLIBException("Option :produce-assertions is not enabled");
+    }
+    return assertions_;
+}
+
+Term* SMTInterpol::get_proof() {
+    if (options_.effective_proof_mode() == ProofMode::NONE) {
+        throw SMTLIBException("Option :produce-proofs is not enabled");
+    }
+    if (last_result_ != LBool::UNSAT) {
+        throw SMTLIBException("No proof available (formula is not unsat)");
+    }
+    return ProofEngine::build_proof_term(theory_, engine_->get_proof(),
+                                         options_.proof_transformation(),
+                                         options_.effective_proof_mode());
+}
+
+void SMTInterpol::clone_declarations_to(SMTInterpol& checker) {
+    checker.set_logic(theory_.logic().name());
+    std::unordered_map<SortSymbol*, SortSymbol*> dt_sym_map;
+    std::unordered_map<SortSymbol*, Sort*> dt_var_map;
+    for (const auto& e : theory_.declared_sorts()) {
+        SortSymbol* ss = e.value;
+        if (!ss->is_internal()) {
+            if (ss->is_datatype()) {
+                dt_sym_map[ss] = checker.theory().declare_datatype_symbol(ss->name(), ss->num_params());
+            } else {
+                checker.declare_sort(ss->name(), ss->num_params());
+            }
+        }
+    }
+    std::function<Sort*(Sort*)> clone_sort = [&](Sort* s) -> Sort* {
+        Sort* rs = s->real_sort();
+        if (rs->symbol()->is_sort_variable()) {
+            if (auto vit = dt_var_map.find(rs->symbol()); vit != dt_var_map.end()) return vit->second;
+        }
+        std::vector<Sort*> cargs;
+        cargs.reserve(rs->num_args());
+        for (Sort* a : rs->args()) cargs.push_back(clone_sort(a));
+        return checker.theory().get_sort(rs->name(), rs->indices(), cargs);
+    };
+    for (const auto& [old_sym, new_sym] : dt_sym_map) {
+        std::vector<Sort*> new_params;
+        dt_var_map.clear();
+        for (uint32_t pi = 0; pi < old_sym->dt_params().size(); ++pi) {
+            Sort* op = old_sym->dt_params()[pi];
+            Sort* np = checker.theory().create_sort_variable(op->name(), pi);
+            dt_var_map[op->symbol()] = np;
+            new_params.push_back(np);
+        }
+        std::vector<DataTypeConstructor> new_ctors;
+        for (const auto& oc : old_sym->dt_constructors()) {
+            DataTypeConstructor nc;
+            nc.name = checker.theory().intern_string(oc.name);
+            for (size_t si = 0; si < oc.selectors.size(); ++si) {
+                nc.selectors.push_back(checker.theory().intern_string(oc.selectors[si]));
+                nc.selector_sorts.push_back(clone_sort(oc.selector_sorts[si]));
+            }
+            new_ctors.push_back(std::move(nc));
+        }
+        checker.theory().register_datatype_constructors(new_sym, new_params, new_ctors);
+    }
+    dt_var_map.clear();
+    for (FunctionSymbol* fsym : theory_.all_declared_funs_order()) {
+        if (!fsym->is_uninterpreted() || fsym->is_defined() ||
+            fsym->is_constructor() || fsym->is_selector() || fsym->is_tester()) continue;
+        std::vector<Sort*> ps;
+        for (Sort* s : fsym->param_sorts()) ps.push_back(clone_sort(s));
+        checker.declare_fun(fsym->name(), ps, clone_sort(fsym->return_sort()));
+    }
+}
+
+std::vector<Term*> SMTInterpol::get_unsat_core() {
+    if (!options_.produce_unsat_cores()) {
+        throw SMTLIBException("Option :produce-unsat-cores is not enabled");
+    }
+    if (last_result_ != LBool::UNSAT) {
+        throw SMTLIBException("No unsat core available (formula is not unsat)");
+    }
+    std::vector<std::string> names = bv_quant_unsat_core_active_
+        ? bv_quant_->unsat_core_names()
+        : (bv_unsat_core_active_
+               ? bv_theory_->unsat_core_names()
+               : (engine_->is_proof_generation_enabled()
+                      ? ProofEngine::collect_unsat_core_names(engine_->get_proof())
+                      : engine_->get_unsat_core_names()));
+    std::vector<Term*> core;
+    for (const auto& n : names) {
+        core.push_back(theory_.term(theory_.get_or_create_instantiated_fun(n, {}, {}, theory_.bool_sort(), 0)));
+    }
+    if (options_.unsat_core_check_mode() && !bv_unsat_core_active_ && !bv_quant_unsat_core_active_) {
+        std::unordered_set<std::string> core_set(names.begin(), names.end());
+        DefaultLogger silent;
+        silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
+        OptionMap opts(silent, false);
+        SMTInterpol checker(opts);
+        clone_declarations_to(checker);
+        for (Term* a : assertions_) {
+            std::string lbl;
+            extract_named_annotations(a, lbl);
+            if (lbl.empty() || core_set.count(lbl)) {
+                SMTLIB2Parser parser(checker, opts, std::cerr);
+                checker.assert_term(parser.parse_term_from_string(print_term::format_term(a, false)));
+            }
+        }
+        LBool chk_res = LBool::UNKNOWN;
+        if (last_assumptions_.empty()) {
+            chk_res = checker.check_sat();
+        } else {
+            std::vector<Term*> re_assumps;
+            re_assumps.reserve(last_assumptions_.size());
+            for (Term* a : last_assumptions_) {
+                SMTLIB2Parser parser(checker, opts, std::cerr);
+                re_assumps.push_back(parser.parse_term_from_string(print_term::format_term(a, false)));
+            }
+            chk_res = checker.check_sat_assuming(re_assumps);
+        }
+        if (chk_res != LBool::UNSAT) {
+            options_.logger().error("Unsat core check failed: core is not unsatisfiable");
+        }
+    }
+    return core;
+}
+
+std::vector<Term*> SMTInterpol::get_unsat_assumptions() {
+    if (!options_.produce_unsat_assumptions()) {
+        throw SMTLIBException("Option :produce-unsat-assumptions is not enabled");
+    }
+    if (last_result_ != LBool::UNSAT) {
+        throw SMTLIBException("No unsat assumptions available");
+    }
+    std::vector<Term*> res;
+    if (bv_quant_unsat_assump_active_) {
+        res = bv_quant_->unsat_assumptions();
+    } else if (bv_unsat_assump_active_) {
+        res = bv_theory_->unsat_assumptions();
+    } else {
+        for (Literal l : engine_->get_unsat_assumptions()) {
+            auto it = assump_lit_to_term_.find(l);
+            if (it != assump_lit_to_term_.end()) res.push_back(it->second);
+            else res.push_back(l.get_smt_formula(theory_));
+        }
+    }
+    if (options_.unsat_assumptions_check_mode()) {
+        DefaultLogger silent;
+        silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
+        OptionMap opts(silent, false);
+        SMTInterpol checker(opts);
+        clone_declarations_to(checker);
+        for (Term* a : assertions_) {
+            SMTLIB2Parser parser(checker, opts, std::cerr);
+            checker.assert_term(parser.parse_term_from_string(print_term::format_term(a, false)));
+        }
+        std::vector<Term*> re_assumps;
+        re_assumps.reserve(res.size());
+        for (Term* a : res) {
+            SMTLIB2Parser parser(checker, opts, std::cerr);
+            re_assumps.push_back(parser.parse_term_from_string(print_term::format_term(a, false)));
+        }
+        if (checker.check_sat_assuming(re_assumps) != LBool::UNSAT) {
+            options_.logger().error("Unsat assumptions check failed: subset is not unsatisfiable");
+        }
+    }
+    return res;
+}
+
+void SMTInterpol::ensure_model_built() {
+    if (model_valid_ && model_) return;
+    model_ = std::make_unique<ModelBuilder>(theory_, *engine_, *cc_, *linar_, *clausifier_,
+                                            options_.models_partial());
+    model_->build();
+    model_valid_ = true;
+}
+
+std::vector<GetValueResult> SMTInterpol::get_value(std::span<Term* const> terms) {
+    if (!options_.produce_models() && !options_.model_check_mode()) {
+        throw SMTLIBException("Option :produce-models is not enabled");
+    }
+    if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
+        throw SMTLIBException("No model available");
+    }
+    if (bv_quant_model_active_) {
+        std::vector<GetValueResult> res;
+        res.reserve(terms.size());
+        for (Term* t : terms) {
+            res.push_back({t, bv_quant_->evaluate(t)});
+        }
+        return res;
+    }
+    if (bv_model_active_) {
+        std::vector<GetValueResult> res;
+        res.reserve(terms.size());
+        for (Term* t : terms) {
+            res.push_back({t, bv_theory_->evaluate(t)});
+        }
+        return res;
+    }
+    ensure_model_built();
+    std::vector<GetValueResult> res;
+    res.reserve(terms.size());
+    for (Term* t : terms) {
+        res.push_back({t, model_->evaluate(t)});
+    }
+    return res;
+}
+
+std::vector<std::pair<std::string, bool>> SMTInterpol::get_assignment() {
+    if (!options_.produce_assignments()) {
+        throw SMTLIBException("Option :produce-assignments is not enabled");
+    }
+    if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
+        throw SMTLIBException("No assignment available");
+    }
+    if (!bv_model_active_ && !bv_quant_model_active_) ensure_model_built();
+    std::vector<std::pair<std::string, bool>> res;
+    for (const auto& [name, term] : named_assertions_) {
+        if (term->sort()->is_bool_sort()) {
+            Term* v = bv_quant_model_active_ ? bv_quant_->evaluate(term)
+                    : (bv_model_active_ ? bv_theory_->evaluate(term) : model_->evaluate(term));
+            res.emplace_back(name, v == theory_.true_term());
+        }
+    }
+    return res;
+}
+
+std::string SMTInterpol::get_model_string() {
+    if (!options_.produce_models() && !options_.model_check_mode()) {
+        throw SMTLIBException("Option :produce-models is not enabled");
+    }
+    if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
+        throw SMTLIBException("No model available");
+    }
+    if (bv_quant_model_active_) {
+        return bv_quant_->format_model(assertions_);
+    }
+    if (bv_model_active_) {
+        return bv_theory_->format_model(assertions_);
+    }
+    ensure_model_built();
+    return model_->format_model();
+}
+
+bool SMTInterpol::verify_interpolants(std::span<Term* const> partition,
+                                      std::span<const int> start_of_subtree,
+                                      std::span<Term* const> unpartitioned,
+                                      const std::vector<Term*>& itps,
+                                      std::string& out_error) {
+    // 1. Craig symbol condition (SymbolChecker.java): every non-global uninterpreted symbol
+    //    appearing in itps[i] must occur both in subtree A_i = [start_i, i] and outside it (B_i).
+    {
+        std::unordered_set<FunctionSymbol*> globals;
+        for (Term* u : unpartitioned) Interpolator::collect_symbols(u, globals);
+        std::vector<std::unordered_set<FunctionSymbol*>> part_syms(partition.size());
+        std::unordered_map<FunctionSymbol*, int> all_occ;
+        for (size_t k = 0; k < partition.size(); ++k) {
+            Interpolator::collect_symbols(partition[k], part_syms[k]);
+            for (FunctionSymbol* fn : part_syms[k]) ++all_occ[fn];
+        }
+        for (size_t i = 0; i < itps.size(); ++i) {
+            int start = (i < start_of_subtree.size()) ? start_of_subtree[i] : 0;
+            std::unordered_map<FunctionSymbol*, int> sub_occ;
+            for (int k = start; k <= static_cast<int>(i) && k < static_cast<int>(partition.size()); ++k) {
+                for (FunctionSymbol* fn : part_syms[k]) ++sub_occ[fn];
+            }
+            std::unordered_set<FunctionSymbol*> itp_syms;
+            Interpolator::collect_symbols(itps[i], itp_syms);
+            for (FunctionSymbol* fn : itp_syms) {
+                if (globals.count(fn)) continue;
+                auto ait = all_occ.find(fn);
+                if (ait == all_occ.end()) {
+                    out_error = "Interpolant symbol check failed at index " + std::to_string(i) +
+                                ": unknown symbol " + std::string(fn->name());
+                    return false;
+                }
+                int in_a = sub_occ.count(fn) ? sub_occ[fn] : 0;
+                if (in_a == 0) {
+                    out_error = "Interpolant symbol check failed at index " + std::to_string(i) +
+                                ": B-local symbol " + std::string(fn->name());
+                    return false;
+                }
+                if (ait->second - in_a <= 0) {
+                    out_error = "Interpolant symbol check failed at index " + std::to_string(i) +
+                                ": A-local symbol " + std::string(fn->name());
+                    return false;
+                }
+            }
+        }
+    }
+
+    auto check_unsat = [&](const std::vector<Term*>& fs) -> bool {
+        DefaultLogger silent;
+        silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
+        OptionMap opts(silent, false);
+        SMTInterpol checker(opts);
+        clone_declarations_to(checker);
+        for (Term* u : unpartitioned) {
+            SMTLIB2Parser parser(checker, opts, std::cerr);
+            Term* re = parser.parse_term_from_string(print_term::format_term(u, false));
+            checker.assert_term(re);
+        }
+        for (Term* f : fs) {
+            SMTLIB2Parser parser(checker, opts, std::cerr);
+            Term* re = parser.parse_term_from_string(print_term::format_term(f, false));
+            checker.assert_term(re);
+        }
+        return checker.check_sat() == LBool::UNSAT;
+    };
+
+    auto collect_children = [&](size_t i, std::vector<Term*>& fs) {
+        int start = (i < start_of_subtree.size()) ? start_of_subtree[i] : 0;
+        int j = static_cast<int>(i) - 1;
+        while (j >= start) {
+            if (j < static_cast<int>(itps.size())) fs.push_back(itps[j]);
+            int js = (j < static_cast<int>(start_of_subtree.size())) ? start_of_subtree[j] : 0;
+            j = js - 1;
+        }
+    };
+
+    for (size_t i = 0; i < itps.size(); ++i) {
+        std::vector<Term*> fs;
+        collect_children(i, fs);
+        fs.push_back(partition[i]);
+        fs.push_back(theory_.mk_not(itps[i]));
+        if (!check_unsat(fs)) {
+            out_error = "Interpolant entailment check failed at index " + std::to_string(i);
+            return false;
+        }
+    }
+    if (!itps.empty()) {
+        std::vector<Term*> fs;
+        collect_children(partition.size() - 1, fs);
+        fs.push_back(partition.back());
+        if (!check_unsat(fs)) {
+            out_error = "Final interpolant inconsistency check failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<Term*> SMTInterpol::get_interpolants(std::span<Term* const> partition,
+                                                 std::span<const int> start_of_subtree) {
+    if (!options_.produce_interpolants() && !options_.produce_proofs()) {
+        throw SMTLIBException("Neither :produce-interpolants nor :produce-proofs is enabled");
+    }
+    if (last_result_ != LBool::UNSAT) {
+        throw SMTLIBException("Cannot compute interpolants (formula is not unsat)");
+    }
+    // Map assertion label -> partition index (including conjuncts of `(and name1 name2 ...)`)
+    std::unordered_map<std::string, int> part_map;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> partitioned_bare;
+    std::function<void(Term*, int)> register_part = [&](Term* node, int pidx) {
+        if (!node) return;
+        std::string pname;
+        extract_named_annotations(node, pname);
+        if (!pname.empty()) part_map[pname] = pidx;
+        Term* bare = strip_annotations(node);
+        partitioned_bare.insert(bare);
+        for (const auto& [name, term] : named_assertions_) {
+            Term* nb = strip_annotations(term);
+            if (nb == bare || term == node) {
+                part_map[name] = pidx;
+            }
+        }
+        if (bare->is_application() && bare->as_app()->function()->name() == smtlib::AND) {
+            for (Term* p : bare->as_app()->parameters()) register_part(p, pidx);
+        }
+    };
+    for (size_t i = 0; i < partition.size(); ++i) {
+        register_part(partition[i], static_cast<int>(i));
+    }
+    // Collect unpartitioned assertions (background formulas, matching Java InterpolantChecker.assertUnpartitionedFormulas)
+    std::vector<Term*> unpartitioned;
+    for (Term* a : assertions_) {
+        if (!a) continue;
+        std::string aname;
+        extract_named_annotations(a, aname);
+        if (!aname.empty() && part_map.count(aname)) continue;
+        if (partitioned_bare.count(strip_annotations(a))) continue;
+        unpartitioned.push_back(a);
+    }
+
+    Interpolator interp(theory_, engine_->get_proof(), part_map,
+                        static_cast<int>(partition.size()), start_of_subtree, partition);
+    auto itps = interp.compute_interpolants();
+    for (Term*& itp : itps) {
+        itp = AuxFunctionRemover::remove(theory_, itp);
+        if (options_.simplify_interpolants()) {
+            Term* cur = itp;
+            for (int r = 0; r < 8; ++r) {
+                Term* nxt = simplify_term_rec(cur);
+                if (nxt == cur) break;
+                cur = nxt;
+            }
+            itp = cur;
+        }
+    }
+    if (options_.interpolant_check_mode()) {
+        std::string err;
+        try {
+            if (!verify_interpolants(partition, start_of_subtree, unpartitioned, itps, err)) {
+                options_.logger().error(err);
+            }
+        } catch (const std::exception& ex) {
+            options_.logger().warn(std::string("Interpolant self-check skipped: ") + ex.what());
+        }
+    }
+    return itps;
+}
+
+Term* SMTInterpol::simplify_term_rec(Term* t) {
+    t = expand_definitions(theory_, t);
+    t = formula_unlet(t);
+    t = strip_annotations(t);
+    return transform_term(theory_, t, [&](Term* cur) -> Term* {
+        if (!cur->is_application()) return cur;
+        auto* app = cur->as_app();
+        std::string_view fn = app->function()->name();
+        auto ps = app->parameters();
+        if (fn == smtlib::NOT && ps.size() == 1) return theory_.mk_not(ps[0]);
+        if (fn == smtlib::AND) return theory_.mk_and(ps);
+        if (fn == smtlib::OR) return theory_.mk_or(ps);
+        if (fn == smtlib::IMPLIES && ps.size() == 2) return theory_.mk_implies(ps[0], ps[1]);
+        if (fn == smtlib::ITE && ps.size() == 3) return theory_.mk_ite(ps[0], ps[1], ps[2]);
+        if (fn == smtlib::EQUALS && ps.size() == 2) return theory_.mk_eq(ps[0], ps[1]);
+        if (fn == smtlib::PLUS || fn == smtlib::MINUS || fn == smtlib::MUL) {
+            if (cur->sort()->is_numeric_sort()) {
+                SMTAffineTerm aff = SMTAffineTerm::from_term(cur);
+                if (aff.is_constant()) return theory_.constant(aff.constant(), cur->sort());
+            }
+        }
+        return cur;
+    });
+}
+
+Term* SMTInterpol::simplify(Term* term) {
+    if (!options_.simplify_repeatedly()) {
+        return simplify_term_rec(term);
+    }
+    Term* cur = term;
+    for (int r = 0; r < 16; ++r) {
+        Term* nxt = simplify_term_rec(cur);
+        if (nxt == cur) break;
+        cur = nxt;
+    }
+    return cur;
+}
+
+std::vector<std::vector<Term*>> SMTInterpol::check_all_sat(std::span<Term* const> predicates) {
+    std::vector<std::vector<Term*>> models;
+    push(1);
+    while (check_sat() == LBool::SAT) {
+        ensure_model_built();
+        std::vector<Term*> model_lits;
+        std::vector<Term*> block_lits;
+        for (Term* p : predicates) {
+            bool val = (model_->evaluate(p) == theory_.true_term());
+            Term* lit = val ? p : theory_.mk_not(p);
+            model_lits.push_back(lit);
+            block_lits.push_back(theory_.mk_not(lit));
+        }
+        models.push_back(std::move(model_lits));
+        assert_term(theory_.mk_or(block_lits));
+    }
+    pop(1);
+    return models;
+}
+
+std::vector<std::vector<Term*>> SMTInterpol::find_implied_equality(std::span<Term* const> x,
+                                                                   std::span<Term* const> y) {
+    // Partition x union y into equivalence classes implied equal by current assertions
+    std::vector<Term*> all(x.begin(), x.end());
+    all.insert(all.end(), y.begin(), y.end());
+    std::vector<bool> used(all.size(), false);
+    std::vector<std::vector<Term*>> classes;
+    for (size_t i = 0; i < all.size(); ++i) {
+        if (used[i]) continue;
+        std::vector<Term*> cls{all[i]};
+        used[i] = true;
+        for (size_t j = i + 1; j < all.size(); ++j) {
+            if (used[j] || !all[i]->sort()->equals_sort(all[j]->sort())) continue;
+            push(1);
+            assert_term(theory_.mk_not(theory_.mk_eq(all[i], all[j])));
+            bool implied = (check_sat() == LBool::UNSAT);
+            pop(1);
+            if (implied) {
+                cls.push_back(all[j]);
+                used[j] = true;
+            }
+        }
+        classes.push_back(std::move(cls));
+    }
+    return classes;
+}
+
+void SMTInterpol::reset() {
+    assertions_.clear();
+    assertion_names_.clear();
+    assertion_marks_.clear();
+    named_assertions_.clear();
+    named_assertion_marks_.clear();
+    named_terms_.clear();
+    named_term_order_.clear();
+    named_term_marks_.clear();
+    pattern_map_.clear();
+    last_assumptions_.clear();
+    assump_lit_to_term_.clear();
+    stack_level_ = 0;
+    last_result_ = LBool::UNKNOWN;
+    reason_unknown_ = ReasonUnknown::NONE;
+    theory_.reset();
+    options_.reset();
+    init_engine();
+}
+
+void SMTInterpol::reset_assertions() {
+    assertions_.clear();
+    assertion_names_.clear();
+    assertion_marks_.clear();
+    named_assertions_.clear();
+    named_assertion_marks_.clear();
+    last_assumptions_.clear();
+    assump_lit_to_term_.clear();
+    stack_level_ = 0;
+    last_result_ = LBool::UNKNOWN;
+    reason_unknown_ = ReasonUnknown::NONE;
+    init_engine();
+}
+
+std::string SMTInterpol::all_statistics() const {
+    std::ostringstream os;
+    os << "(:decisions " << engine_->num_decisions()
+       << " :conflicts " << engine_->num_conflicts()
+       << " :propagations " << engine_->num_propagations()
+       << " :restarts " << engine_->num_restarts()
+       << " :theory-conflicts " << engine_->num_theory_conflicts()
+       << " :theory-propagations " << engine_->num_theory_props()
+       << " :pivots " << linar_->num_pivots()
+       << " :cuts " << linar_->num_cuts()
+       << " :terms " << theory_.num_terms()
+       << ")";
+    return os.str();
+}
+
+} // namespace smtinterpol

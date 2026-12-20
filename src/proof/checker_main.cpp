@@ -1,0 +1,117 @@
+#include "logic/term.hpp"
+#include "option/option_map.hpp"
+#include "proof/proof_engine.hpp"
+#include "smtlib2/smtinterpol.hpp"
+#include "smtlib2/smtlib2_parser.hpp"
+#include "util/logger.hpp"
+
+#include <iostream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+// Lightweight structural checker for legacy SMTInterpol proof trees (`@res`, `@lemma`, `@asserted`).
+bool check_legacy_proof_tree(smtinterpol::Term* root, size_t& out_nodes, size_t& out_res,
+                             size_t& out_lemmas, size_t& out_asserted, std::string& out_error) {
+    out_nodes = out_res = out_lemmas = out_asserted = 0;
+    if (!root) {
+        out_error = "null legacy proof root";
+        return false;
+    }
+    std::unordered_set<smtinterpol::Term*, smtinterpol::TermPtrHash, smtinterpol::TermPtrEq> vis;
+    std::vector<smtinterpol::Term*> st{root};
+    while (!st.empty()) {
+        smtinterpol::Term* n = st.back(); st.pop_back();
+        while (n && n->is_annotated()) n = n->as_annot()->subterm();
+        if (!n || !vis.insert(n).second) continue;
+        ++out_nodes;
+        if (!n->is_application()) continue;
+        auto* app = n->as_app();
+        std::string_view fn = app->function()->name();
+        if (fn == "@res") {
+            if (app->num_params() != 3) {
+                out_error = "@res node must have 3 arguments (pivot, p1, p2)";
+                return false;
+            }
+            ++out_res;
+            st.push_back(app->param(1));
+            st.push_back(app->param(2));
+        } else if (fn == "@lemma") {
+            ++out_lemmas;
+        } else if (fn == "@asserted") {
+            ++out_asserted;
+        }
+    }
+    if (out_nodes == 0) {
+        out_error = "empty legacy proof tree";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    bool resolute_mode = false;
+    bool legacy_mode = false;
+    bool strict_no_oracle = false;
+    const char* input_path = nullptr;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg(argv[i]);
+        if (arg == "--resolute") resolute_mode = true;
+        else if (arg == "--legacy") legacy_mode = true;
+        else if (arg == "--no-oracle") strict_no_oracle = true;
+        else input_path = argv[i];
+    }
+    if (!input_path) {
+        std::cerr << "USAGE: smtinterpol_proofcheck [--resolute] [--legacy] [--no-oracle] <input.smt2>\n";
+        return 1;
+    }
+    smtinterpol::DefaultLogger logger;
+    smtinterpol::OptionMap options(logger, true);
+    options.set(":print-success", false);
+    options.set(":produce-proofs", true);
+    options.set(":proof-check-mode", true);
+    if (resolute_mode) {
+        options.set(":proof-level", std::string("FULL"));
+    }
+    smtinterpol::SMTInterpol solver(options);
+    smtinterpol::SMTLIB2Parser parser(solver, options, std::cout);
+    int rc = parser.parse_file(input_path);
+    if (rc == 0 && (resolute_mode || legacy_mode)) {
+        smtinterpol::Term* pf = nullptr;
+        try {
+            pf = solver.get_proof();
+        } catch (const smtinterpol::SMTLIBException&) {
+            pf = nullptr;
+        }
+        if (pf && resolute_mode) {
+            std::string err;
+            smtinterpol::ResoluteStats stats;
+            if (!smtinterpol::ProofEngine::check_resolute_proof(
+                    solver.theory(), pf, err, &stats, !strict_no_oracle)) {
+                std::cerr << "(error \"Resolute check failed: " << err << "\")\n";
+                return 2;
+            }
+            std::cout << "; resolute-ok nodes=" << stats.total_nodes
+                      << " assume=" << stats.assume_steps
+                      << " res=" << stats.res_steps
+                      << " axioms=" << stats.verified_axioms
+                      << " oracle=" << stats.oracle_steps << "\n";
+        } else if (pf && legacy_mode) {
+            std::string err;
+            size_t nodes = 0, res = 0, lemmas = 0, asserted = 0;
+            if (!check_legacy_proof_tree(pf, nodes, res, lemmas, asserted, err)) {
+                std::cerr << "(error \"Legacy proof check failed: " << err << "\")\n";
+                return 2;
+            }
+            std::cout << "; legacy-ok nodes=" << nodes
+                      << " res=" << res
+                      << " lemmas=" << lemmas
+                      << " asserted=" << asserted << "\n";
+        }
+    }
+    return rc;
+}

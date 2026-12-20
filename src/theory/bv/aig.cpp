@@ -1,0 +1,361 @@
+#include "theory/bv/aig.hpp"
+
+#include <cassert>
+#include <utility>
+
+namespace smtinterpol::bv {
+
+AigLit AigMgr::mk_var() {
+    nodes_.push_back({AIG_NULL, AIG_NULL});
+    return static_cast<AigLit>(nodes_.size() + 1);
+}
+
+void AigMgr::rehash_unique_table(size_t new_cap) {
+    std::vector<AigLit> nb(new_cap, 0);
+    const size_t mask = new_cap - 1;
+    for (AigLit id : unique_buckets_) {
+        if (id == 0) continue;
+        const Node& nd = nodes_[static_cast<size_t>(id - 2)];
+        size_t pos = hash_pair(nd.left, nd.right) & mask;
+        while (nb[pos] != 0) pos = (pos + 1) & mask;
+        nb[pos] = id;
+    }
+    unique_buckets_.swap(nb);
+}
+
+AigLit AigMgr::mk_and(AigLit a, AigLit b) {
+    assert(a != AIG_NULL && b != AIG_NULL);
+    if (a == AIG_FALSE || b == AIG_FALSE) return AIG_FALSE;
+    if (a == AIG_TRUE) return b;
+    if (b == AIG_TRUE) return a;
+    if (a == b) return a;
+    if (a == aig_not(b)) return AIG_FALSE;
+
+    // 1-level local simplification (contraposition / absorption)
+    if (!aig_is_neg(a)) {
+        const Node& na = node(a);
+        if (!na.is_input()) {
+            if (b == na.left || b == na.right) return a;
+            if (b == aig_not(na.left) || b == aig_not(na.right)) return AIG_FALSE;
+        }
+    }
+    if (!aig_is_neg(b)) {
+        const Node& nb = node(b);
+        if (!nb.is_input()) {
+            if (a == nb.left || a == nb.right) return b;
+            if (a == aig_not(nb.left) || a == aig_not(nb.right)) return AIG_FALSE;
+        }
+    }
+    if (!aig_is_neg(a) && !aig_is_neg(b)) {
+        const Node& na = node(a);
+        const Node& nb = node(b);
+        if (!na.is_input() && !nb.is_input()) {
+            if (na.left == aig_not(nb.left) || na.left == aig_not(nb.right) ||
+                na.right == aig_not(nb.left) || na.right == aig_not(nb.right)) {
+                return AIG_FALSE;
+            }
+        }
+    }
+
+    if (a > b) std::swap(a, b);
+    if (unique_buckets_.empty()) {
+        unique_buckets_.assign(1024, 0);
+    } else if ((unique_count_ + 1) * 10 >= unique_buckets_.size() * 6) {
+        rehash_unique_table(unique_buckets_.size() * 2);
+    }
+    const size_t mask = unique_buckets_.size() - 1;
+    size_t pos = hash_pair(a, b) & mask;
+    while (true) {
+        AigLit cur = unique_buckets_[pos];
+        if (cur == 0) break;
+        const Node& nd = nodes_[static_cast<size_t>(cur - 2)];
+        if (nd.left == a && nd.right == b) return cur;
+        pos = (pos + 1) & mask;
+    }
+    nodes_.push_back({a, b});
+    AigLit id = static_cast<AigLit>(nodes_.size() + 1);
+    unique_buckets_[pos] = id;
+    ++unique_count_;
+    return id;
+}
+
+AigLit AigMgr::mk_xor(AigLit a, AigLit b) {
+    if (a == AIG_FALSE) return b;
+    if (b == AIG_FALSE) return a;
+    if (a == AIG_TRUE) return aig_not(b);
+    if (b == AIG_TRUE) return aig_not(a);
+    if (a == b) return AIG_FALSE;
+    if (a == aig_not(b)) return AIG_TRUE;
+    // Canonical form matching AigCnfEncoder::match_xor:
+    //   xor(a, b) = ~(and(a, b)) & ~(and(~a, ~b))
+    return mk_and(aig_not(mk_and(a, b)), aig_not(mk_and(aig_not(a), aig_not(b))));
+}
+
+AigLit AigMgr::mk_ite(AigLit c, AigLit t, AigLit e) {
+    if (c == AIG_TRUE) return t;
+    if (c == AIG_FALSE) return e;
+    if (t == e) return t;
+    if (t == AIG_TRUE) return mk_or(c, e);
+    if (t == AIG_FALSE) return mk_and(aig_not(c), e);
+    if (e == AIG_TRUE) return mk_or(aig_not(c), t);
+    if (e == AIG_FALSE) return mk_and(c, t);
+    if (c == t) return mk_or(c, e);
+    if (c == aig_not(t)) return mk_and(aig_not(c), e);
+    if (c == e) return mk_and(c, t);
+    if (c == aig_not(e)) return mk_or(aig_not(c), t);
+    // Canonical form matching AigCnfEncoder::match_ite:
+    //   ite(c, t, e) = ~(and(c, ~t)) & ~(and(~c, ~e))
+    return mk_and(aig_not(mk_and(c, aig_not(t))), aig_not(mk_and(aig_not(c), aig_not(e))));
+}
+
+void AigMgr::reset() {
+    nodes_.clear();
+    unique_buckets_.clear();
+    unique_count_ = 0;
+}
+
+// ---------------------------------------------------------------------------
+// AigCnfEncoder
+// ---------------------------------------------------------------------------
+
+AigCnfEncoder::AigCnfEncoder(const AigMgr& mgr, SatSolver& sat)
+    : mgr_(mgr), sat_(sat) {}
+
+int32_t AigCnfEncoder::true_sat_lit() {
+    if (true_lit_ == 0) {
+        true_lit_ = sat_.new_var();
+        sat_.add_clause({true_lit_});
+    }
+    return true_lit_;
+}
+
+int32_t AigCnfEncoder::get_or_alloc_sat_var(AigLit pos_id) {
+    size_t idx = static_cast<size_t>(pos_id - 2);
+    if (idx >= aig_to_sat_.size()) aig_to_sat_.resize(idx + 1, 0);
+    if (aig_to_sat_[idx] == 0) {
+        aig_to_sat_[idx] = sat_.new_var();
+    }
+    return aig_to_sat_[idx];
+}
+
+bool AigCnfEncoder::match_xor(AigLit pos_id, AigLit& out_x, AigLit& out_y) const {
+    const auto& n = mgr_.node(pos_id);
+    if (n.is_input() || !aig_is_neg(n.left) || !aig_is_neg(n.right)) return false;
+    const auto& l = mgr_.node(n.left);
+    const auto& r = mgr_.node(n.right);
+    if (l.is_input() || r.is_input()) return false;
+    // Pattern: ~(x & y) & ~(~x & ~y)  or  ~(~x & y) & ~(x & ~y)
+    if ((l.left == aig_not(r.left) && l.right == aig_not(r.right)) ||
+        (l.left == aig_not(r.right) && l.right == aig_not(r.left))) {
+        out_x = l.left;
+        out_y = l.right;
+        return true;
+    }
+    return false;
+}
+
+bool AigCnfEncoder::match_ite(AigLit pos_id, AigLit& out_c, AigLit& out_t, AigLit& out_e) const {
+    const auto& n = mgr_.node(pos_id);
+    if (n.is_input() || !aig_is_neg(n.left) || !aig_is_neg(n.right)) return false;
+    const auto& l = mgr_.node(n.left);
+    const auto& r = mgr_.node(n.right);
+    if (l.is_input() || r.is_input()) return false;
+    // Pattern: ~(c & ~t) & ~(~c & ~e)
+    auto try_match = [&](AigLit c, AigLit nt, AigLit nc, AigLit ne) -> bool {
+        if (c == aig_not(nc)) {
+            out_c = c;
+            out_t = aig_not(nt);
+            out_e = aig_not(ne);
+            return true;
+        }
+        return false;
+    };
+    return try_match(l.left, l.right, r.left, r.right) ||
+           try_match(l.left, l.right, r.right, r.left) ||
+           try_match(l.right, l.left, r.left, r.right) ||
+           try_match(l.right, l.left, r.right, r.left);
+}
+
+int32_t AigCnfEncoder::encode(AigLit root) {
+    assert(root != AIG_NULL);
+    if (root == AIG_TRUE) return true_sat_lit();
+    if (root == AIG_FALSE) return -true_sat_lit();
+
+    AigLit root_pos = aig_var(root);
+    auto is_encoded = [&](AigLit p) -> bool {
+        size_t idx = static_cast<size_t>(p - 2);
+        return idx < aig_to_sat_.size() && aig_to_sat_[idx] != 0;
+    };
+
+    if (!is_encoded(root_pos)) {
+        struct Frame { AigLit pos; bool post; };
+        std::vector<Frame> st;
+        st.push_back({root_pos, false});
+        uint64_t steps = 0;
+        while (!st.empty()) {
+            if (term_req_ && (++steps & 4095u) == 0 && term_req_->is_termination_requested()) {
+                throw BvTimeout{};
+            }
+            auto [p, post] = st.back();
+            st.pop_back();
+            if (is_encoded(p)) continue;
+            const auto& n = mgr_.node(p);
+            if (n.is_input()) {
+                get_or_alloc_sat_var(p);
+                continue;
+            }
+            AigLit x, y, c, t, e;
+            if (!post) {
+                st.push_back({p, true});
+                if (match_xor(p, x, y)) {
+                    if (!aig_is_const(x) && !is_encoded(aig_var(x))) st.push_back({aig_var(x), false});
+                    if (!aig_is_const(y) && !is_encoded(aig_var(y))) st.push_back({aig_var(y), false});
+                } else if (match_ite(p, c, t, e)) {
+                    if (!aig_is_const(c) && !is_encoded(aig_var(c))) st.push_back({aig_var(c), false});
+                    if (!aig_is_const(t) && !is_encoded(aig_var(t))) st.push_back({aig_var(t), false});
+                    if (!aig_is_const(e) && !is_encoded(aig_var(e))) st.push_back({aig_var(e), false});
+                } else {
+                    if (!aig_is_const(n.left) && !is_encoded(aig_var(n.left))) st.push_back({aig_var(n.left), false});
+                    if (!aig_is_const(n.right) && !is_encoded(aig_var(n.right))) st.push_back({aig_var(n.right), false});
+                }
+            } else {
+                auto lit_of = [&](AigLit a) -> int32_t {
+                    if (a == AIG_TRUE) return true_sat_lit();
+                    if (a == AIG_FALSE) return -true_sat_lit();
+                    int32_t v = aig_to_sat_[static_cast<size_t>(aig_var(a) - 2)];
+                    return aig_is_neg(a) ? -v : v;
+                };
+                int32_t sv = get_or_alloc_sat_var(p);
+                if (match_xor(p, x, y)) {
+                    int32_t sx = lit_of(x);
+                    int32_t sy = lit_of(y);
+                    // sv <-> (sx xor sy):
+                    sat_.add_clause({-sv, -sx, -sy});
+                    sat_.add_clause({-sv, sx, sy});
+                    sat_.add_clause({sv, -sx, sy});
+                    sat_.add_clause({sv, sx, -sy});
+                } else if (match_ite(p, c, t, e)) {
+                    int32_t sc = lit_of(c);
+                    int32_t st_l = lit_of(t);
+                    int32_t se = lit_of(e);
+                    // sv <-> ite(sc, st_l, se):
+                    sat_.add_clause({-sc, -sv, st_l});
+                    sat_.add_clause({-sc, sv, -st_l});
+                    sat_.add_clause({sc, -sv, se});
+                    sat_.add_clause({sc, sv, -se});
+                    // Redundant consensus clauses boost BCP propagation on muxes/barrel shifters!
+                    sat_.add_clause({-sv, st_l, se});
+                    sat_.add_clause({sv, -st_l, -se});
+                } else {
+                    int32_t sl = lit_of(n.left);
+                    int32_t sr = lit_of(n.right);
+                    // sv <-> (sl & sr)
+                    sat_.add_clause({-sv, sl});
+                    sat_.add_clause({-sv, sr});
+                    sat_.add_clause({sv, -sl, -sr});
+                }
+            }
+        }
+    }
+
+    int32_t v = aig_to_sat_[static_cast<size_t>(root_pos - 2)];
+    return aig_is_neg(root) ? -v : v;
+}
+
+void AigCnfEncoder::assert_aig(AigLit a, int32_t guard_sat_lit) {
+    if (a == AIG_TRUE) return;
+    if (a == AIG_FALSE) {
+        if (guard_sat_lit != 0) sat_.add_clause({-guard_sat_lit});
+        else sat_.add_clause({});
+        return;
+    }
+    int32_t s = encode(a);
+    if (guard_sat_lit != 0) sat_.add_clause({-guard_sat_lit, s});
+    else sat_.add_clause({s});
+}
+
+void AigCnfEncoder::assert_or(const std::vector<AigLit>& lits, int32_t guard_sat_lit) {
+    std::vector<int32_t> cl;
+    cl.reserve(lits.size() + (guard_sat_lit != 0 ? 1 : 0));
+    if (guard_sat_lit != 0) cl.push_back(-guard_sat_lit);
+    for (AigLit a : lits) {
+        if (a == AIG_TRUE) return;
+        if (a == AIG_FALSE) continue;
+        cl.push_back(encode(a));
+    }
+    sat_.add_clause(cl);
+}
+
+int32_t AigCnfEncoder::value3(AigLit a) const {
+    if (a == AIG_TRUE) return 1;
+    if (a == AIG_FALSE) return -1;
+    size_t idx = static_cast<size_t>(aig_var(a) - 2);
+    if (idx >= aig_to_sat_.size() || aig_to_sat_[idx] == 0) return 0;
+    int32_t sv = aig_to_sat_[idx];
+    int32_t val = sat_.value(sv);
+    if (val == 0) return 0;
+    bool b = (val > 0);
+    return (aig_is_neg(a) ? !b : b) ? 1 : -1;
+}
+
+void AigCnfEncoder::clear_model_cache() const {
+    model_cache_.clear();
+}
+
+bool AigCnfEncoder::value(AigLit a) const {
+    if (a == AIG_TRUE) return true;
+    if (a == AIG_FALSE) return false;
+    const AigLit root_pos = aig_var(a);
+    const size_t root_idx = static_cast<size_t>(root_pos - 2);
+    if (root_idx >= model_cache_.size()) {
+        model_cache_.resize(mgr_.num_nodes(), 0);
+    }
+    if (model_cache_[root_idx] == 0) {
+        std::vector<std::pair<AigLit, bool>> st;
+        st.emplace_back(root_pos, false);
+        while (!st.empty()) {
+            auto [p, post] = st.back();
+            st.pop_back();
+            size_t idx = static_cast<size_t>(p - 2);
+            if (idx >= model_cache_.size()) model_cache_.resize(mgr_.num_nodes(), 0);
+            if (model_cache_[idx] != 0) continue;
+            const auto& n = mgr_.node(p);
+            if (n.is_input()) {
+                bool b = false;
+                if (idx < aig_to_sat_.size() && aig_to_sat_[idx] != 0) {
+                    b = (sat_.value(aig_to_sat_[idx]) > 0);
+                }
+                model_cache_[idx] = b ? 1 : -1;
+                continue;
+            }
+            if (!post) {
+                st.emplace_back(p, true);
+                if (!aig_is_const(n.left) && model_cache_[static_cast<size_t>(aig_var(n.left) - 2)] == 0) {
+                    st.emplace_back(aig_var(n.left), false);
+                }
+                if (!aig_is_const(n.right) && model_cache_[static_cast<size_t>(aig_var(n.right) - 2)] == 0) {
+                    st.emplace_back(aig_var(n.right), false);
+                }
+            } else {
+                auto lit_val = [&](AigLit x) -> bool {
+                    if (x == AIG_TRUE) return true;
+                    if (x == AIG_FALSE) return false;
+                    int8_t v = model_cache_[static_cast<size_t>(aig_var(x) - 2)];
+                    bool b = (v > 0);
+                    return aig_is_neg(x) ? !b : b;
+                };
+                model_cache_[idx] = (lit_val(n.left) && lit_val(n.right)) ? 1 : -1;
+            }
+        }
+    }
+    bool b = (model_cache_[root_idx] > 0);
+    return aig_is_neg(a) ? !b : b;
+}
+
+void AigCnfEncoder::reset() {
+    aig_to_sat_.clear();
+    model_cache_.clear();
+    true_lit_ = 0;
+}
+
+} // namespace smtinterpol::bv

@@ -1,0 +1,325 @@
+#include "option/option_map.hpp"
+#include "logic/smtlib_constants.hpp"
+
+#include <algorithm>
+#include <cctype>
+
+namespace smtinterpol {
+
+namespace {
+
+std::string to_lower_copy(std::string_view sv) {
+    std::string r(sv);
+    for (char& c : r) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return r;
+}
+
+std::string to_upper_copy(std::string_view sv) {
+    std::string r(sv);
+    for (char& c : r) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return r;
+}
+
+} // namespace
+
+OptionMap::OptionMap(LogProxy& logger, bool frontend_active)
+    : logger_(logger), frontend_active_(frontend_active) {
+    init_defaults();
+}
+
+void OptionMap::init_defaults() {
+    print_success_ = true;
+    print_terms_cse_ = true;
+    continue_on_error_ = true;
+    regular_out_ = "stdout";
+    diag_out_ = "stderr";
+    global_declarations_ = false;
+    produce_assertions_ = false;
+    produce_models_ = false;
+    produce_assignments_ = false;
+    produce_proofs_ = false;
+    produce_interpolants_ = false;
+    produce_unsat_cores_ = false;
+    produce_unsat_assumptions_ = false;
+    models_partial_ = false;
+    model_check_mode_ = false;
+    proof_check_mode_ = false;
+    interpolant_check_mode_ = false;
+    unsat_core_check_mode_ = false;
+    unsat_assumptions_check_mode_ = false;
+    simplify_interpolants_ = false;
+    simplify_repeatedly_ = true;
+    offset_equalities_ = true;
+    strict_logic_check_ = true;
+    epr_mode_ = false;
+    unknown_term_dawgs_ = true;
+    propagate_unknown_terms_ = false;
+    propagate_unknown_aux_ = false;
+    timeout_ms_ = 0;
+    resource_limit_ = 0;
+    random_seed_ = 11350294LL;
+    verbosity_ = LogProxy::LOGLEVEL_INFO;
+    sat_solver_ = "builtin";
+    logger_.set_loglevel(verbosity_);
+    check_type_ = CheckType::FULL;
+    simplify_check_type_ = CheckType::QUICK;
+    proof_level_ = ProofMode::NONE;
+    proof_trans_ = AvailableTransformations::NONE;
+    inst_method_ = InstantiationMethod::E_MATCHING_CONFLICT;
+}
+
+void OptionMap::reset() {
+    started_ = false;
+    init_defaults();
+}
+
+bool OptionMap::parse_bool(std::string_view s) {
+    std::string l = to_lower_copy(s);
+    if (l == "true" || l == "1") return true;
+    if (l == "false" || l == "0") return false;
+    throw SMTLIBException("Invalid boolean option value: " + std::string(s));
+}
+
+ProofMode OptionMap::effective_proof_mode() const noexcept {
+    if (proof_level_ != ProofMode::NONE) return proof_level_;
+    if (produce_proofs_ || proof_check_mode_) return ProofMode::LOWLEVEL;
+    if (produce_interpolants_) return ProofMode::CLAUSES;
+    return ProofMode::NONE;
+}
+
+bool OptionMap::has_option(std::string_view key) const {
+    return key == smtlib::VERBOSITY ||
+           key == smtlib::TIMEOUT ||
+           key == smtlib::REPRODUCIBLE_RESOURCE_LIMIT ||
+           key == smtlib::RANDOM_SEED ||
+           key == smtlib::PRODUCE_ASSERTIONS ||
+           key == smtlib::INTERACTIVE_MODE ||
+           key == smtlib::PRODUCE_MODELS ||
+           key == smtlib::MODELS_PARTIAL ||
+           key == smtlib::MODEL_CHECK_MODE ||
+           key == smtlib::PRODUCE_ASSIGNMENTS ||
+           key == smtlib::PRODUCE_PROOFS ||
+           key == smtlib::PROOF_TRANSFORMATION ||
+           key == smtlib::PROOF_CHECK_MODE ||
+           key == smtlib::PROOF_LEVEL ||
+           key == smtlib::PRODUCE_INTERPOLANTS ||
+           key == smtlib::INTERPOLANT_CHECK_MODE ||
+           key == smtlib::SIMPLIFY_INTERPOLANTS ||
+           key == smtlib::PRODUCE_UNSAT_CORES ||
+           key == smtlib::UNSAT_CORE_CHECK_MODE ||
+           key == smtlib::PRODUCE_UNSAT_ASSUMPTIONS ||
+           key == smtlib::UNSAT_ASSUMPTIONS_CHECK_MODE ||
+           key == smtlib::CHECK_TYPE ||
+           key == smtlib::EPR ||
+           key == smtlib::INSTANTIATION_METHOD ||
+           key == smtlib::UNKNOWN_TERM_DAWGS ||
+           key == smtlib::PROPAGATE_UNKNOWN_TERMS ||
+           key == smtlib::PROPAGATE_UNKNOWN_AUX ||
+           key == smtlib::OFFSET_EQUALITIES ||
+           key == smtlib::STRICT_LOGIC_CHECK ||
+           key == smtlib::SIMPLIFY_CHECK_TYPE ||
+           key == smtlib::SIMPLIFY_REPEATEDLY ||
+           key == smtlib::GLOBAL_DECLARATIONS ||
+           key == smtlib::PRINT_SUCCESS ||
+           key == smtlib::REGULAR_OUTPUT_CHANNEL ||
+           key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL ||
+           key == smtlib::PRINT_TERMS_CSE ||
+           key == smtlib::CONTINUE_ON_ERROR ||
+           key == ":sat-solver";
+}
+
+void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
+    if (key == smtlib::VERBOSITY || key == smtlib::TIMEOUT ||
+        key == smtlib::REPRODUCIBLE_RESOURCE_LIMIT || key == smtlib::RANDOM_SEED) {
+        set(key, static_cast<int64_t>(std::stoll(std::string(raw))));
+    } else if (key == smtlib::REGULAR_OUTPUT_CHANNEL || key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL ||
+               key == smtlib::PROOF_TRANSFORMATION || key == smtlib::PROOF_LEVEL ||
+               key == smtlib::CHECK_TYPE || key == smtlib::SIMPLIFY_CHECK_TYPE ||
+               key == smtlib::INSTANTIATION_METHOD || key == ":sat-solver") {
+        set(key, std::string(raw));
+    } else if (has_option(key)) {
+        set(key, parse_bool(raw));
+    } else {
+        throw UnsupportedOperationException("Unknown option " + std::string(key));
+    }
+}
+
+void OptionMap::set(std::string_view key, const OptionValue& val) {
+    auto as_bool = [&]() {
+        if (std::holds_alternative<bool>(val)) return std::get<bool>(val);
+        if (std::holds_alternative<std::string>(val)) return parse_bool(std::get<std::string>(val));
+        throw SMTLIBException("Expected boolean for option " + std::string(key));
+    };
+    auto as_i64 = [&]() {
+        if (std::holds_alternative<int64_t>(val)) return std::get<int64_t>(val);
+        if (std::holds_alternative<std::string>(val)) return static_cast<int64_t>(std::stoll(std::get<std::string>(val)));
+        throw SMTLIBException("Expected integer for option " + std::string(key));
+    };
+    auto as_str = [&]() {
+        if (std::holds_alternative<std::string>(val)) return std::get<std::string>(val);
+        if (std::holds_alternative<bool>(val)) return std::string(std::get<bool>(val) ? "true" : "false");
+        if (std::holds_alternative<int64_t>(val)) return std::to_string(std::get<int64_t>(val));
+        return std::to_string(std::get<double>(val));
+    };
+
+    if (key == smtlib::PRINT_SUCCESS) { print_success_ = as_bool(); return; }
+    if (key == smtlib::PRINT_TERMS_CSE) { print_terms_cse_ = as_bool(); return; }
+    if (key == smtlib::CONTINUE_ON_ERROR) { continue_on_error_ = as_bool(); return; }
+    if (key == smtlib::REGULAR_OUTPUT_CHANNEL) { regular_out_ = as_str(); return; }
+    if (key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL) {
+        diag_out_ = as_str();
+        if (logger_.can_change_destination()) logger_.change_destination(diag_out_);
+        return;
+    }
+    if (key == smtlib::VERBOSITY) {
+        verbosity_ = static_cast<int>(as_i64());
+        logger_.set_loglevel(verbosity_);
+        return;
+    }
+    if (key == smtlib::TIMEOUT) { timeout_ms_ = as_i64(); return; }
+    if (key == smtlib::REPRODUCIBLE_RESOURCE_LIMIT) { resource_limit_ = as_i64(); return; }
+    if (key == smtlib::RANDOM_SEED) { random_seed_ = as_i64(); return; }
+    if (key == smtlib::PRODUCE_ASSERTIONS || key == smtlib::INTERACTIVE_MODE) { produce_assertions_ = as_bool(); return; }
+    if (key == smtlib::PRODUCE_MODELS) { produce_models_ = as_bool(); return; }
+    if (key == smtlib::MODELS_PARTIAL) { models_partial_ = as_bool(); return; }
+    if (key == smtlib::MODEL_CHECK_MODE) { model_check_mode_ = as_bool(); return; }
+    if (key == smtlib::PRODUCE_ASSIGNMENTS) { produce_assignments_ = as_bool(); return; }
+    if (key == smtlib::PRODUCE_PROOFS) { produce_proofs_ = as_bool(); return; }
+    if (key == smtlib::PROOF_CHECK_MODE) { proof_check_mode_ = as_bool(); return; }
+    if (key == smtlib::PRODUCE_INTERPOLANTS) { produce_interpolants_ = as_bool(); return; }
+    if (key == smtlib::INTERPOLANT_CHECK_MODE) { interpolant_check_mode_ = as_bool(); return; }
+    if (key == smtlib::SIMPLIFY_INTERPOLANTS) { simplify_interpolants_ = as_bool(); return; }
+    if (key == smtlib::PRODUCE_UNSAT_CORES) { produce_unsat_cores_ = as_bool(); return; }
+    if (key == smtlib::UNSAT_CORE_CHECK_MODE) { unsat_core_check_mode_ = as_bool(); return; }
+    if (key == smtlib::PRODUCE_UNSAT_ASSUMPTIONS) { produce_unsat_assumptions_ = as_bool(); return; }
+    if (key == smtlib::UNSAT_ASSUMPTIONS_CHECK_MODE) { unsat_assumptions_check_mode_ = as_bool(); return; }
+    if (key == smtlib::EPR) { epr_mode_ = as_bool(); return; }
+    if (key == smtlib::UNKNOWN_TERM_DAWGS) { unknown_term_dawgs_ = as_bool(); return; }
+    if (key == smtlib::PROPAGATE_UNKNOWN_TERMS) { propagate_unknown_terms_ = as_bool(); return; }
+    if (key == smtlib::PROPAGATE_UNKNOWN_AUX) { propagate_unknown_aux_ = as_bool(); return; }
+    if (key == smtlib::OFFSET_EQUALITIES) { offset_equalities_ = as_bool(); return; }
+    if (key == smtlib::STRICT_LOGIC_CHECK) { strict_logic_check_ = as_bool(); return; }
+    if (key == smtlib::SIMPLIFY_REPEATEDLY) { simplify_repeatedly_ = as_bool(); return; }
+    if (key == smtlib::GLOBAL_DECLARATIONS) { global_declarations_ = as_bool(); return; }
+
+    if (key == smtlib::CHECK_TYPE || key == smtlib::SIMPLIFY_CHECK_TYPE) {
+        std::string u = to_upper_copy(as_str());
+        CheckType ct;
+        if (u == "FULL") ct = CheckType::FULL;
+        else if (u == "PROPAGATION") ct = CheckType::PROPAGATION;
+        else if (u == "QUICK") ct = CheckType::QUICK;
+        else throw SMTLIBException("Invalid check type: " + u);
+        if (key == smtlib::CHECK_TYPE) check_type_ = ct;
+        else simplify_check_type_ = ct;
+        return;
+    }
+    if (key == smtlib::PROOF_LEVEL) {
+        std::string u = to_upper_copy(as_str());
+        if (u == "NONE") proof_level_ = ProofMode::NONE;
+        else if (u == "CLAUSES") proof_level_ = ProofMode::CLAUSES;
+        else if (u == "FULL") proof_level_ = ProofMode::FULL;
+        else if (u == "LOWLEVEL") proof_level_ = ProofMode::LOWLEVEL;
+        else throw SMTLIBException("Invalid proof level: " + u);
+        return;
+    }
+    if (key == smtlib::PROOF_TRANSFORMATION) {
+        std::string u = to_upper_copy(as_str());
+        if (u == "NONE") proof_trans_ = AvailableTransformations::NONE;
+        else if (u == "LU") proof_trans_ = AvailableTransformations::LU;
+        else if (u == "RPI") proof_trans_ = AvailableTransformations::RPI;
+        else if (u == "RPI_LU" || u == "RPILU") proof_trans_ = AvailableTransformations::RPI_LU;
+        else if (u == "LU_RPI" || u == "LURPI") proof_trans_ = AvailableTransformations::LU_RPI;
+        else throw SMTLIBException("Invalid proof transformation: " + u);
+        return;
+    }
+    if (key == smtlib::INSTANTIATION_METHOD) {
+        std::string u = to_upper_copy(as_str());
+        if (u == "AUF_CONFLICT") inst_method_ = InstantiationMethod::AUF_CONFLICT;
+        else if (u == "E_MATCHING_CONFLICT") inst_method_ = InstantiationMethod::E_MATCHING_CONFLICT;
+        else if (u == "E_MATCHING_EAGER") inst_method_ = InstantiationMethod::E_MATCHING_EAGER;
+        else if (u == "E_MATCHING_LAZY") inst_method_ = InstantiationMethod::E_MATCHING_LAZY;
+        else throw SMTLIBException("Invalid instantiation method: " + u);
+        return;
+    }
+    if (key == ":sat-solver") {
+        std::string l = to_lower_copy(as_str());
+        if (l != "builtin" && l != "cadical" && l != "auto" && l != "dpll") {
+            throw SMTLIBException("Invalid sat-solver backend: " + l);
+        }
+        sat_solver_ = (l == "dpll") ? "builtin" : l;
+        return;
+    }
+
+    throw UnsupportedOperationException("Unknown option " + std::string(key));
+}
+
+OptionValue OptionMap::get(std::string_view key) const {
+    if (key == smtlib::PRINT_SUCCESS) return print_success_;
+    if (key == smtlib::PRINT_TERMS_CSE) return print_terms_cse_;
+    if (key == smtlib::CONTINUE_ON_ERROR) return continue_on_error_;
+    if (key == smtlib::REGULAR_OUTPUT_CHANNEL) return regular_out_;
+    if (key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL) return diag_out_;
+    if (key == smtlib::VERBOSITY) return static_cast<int64_t>(verbosity_);
+    if (key == smtlib::TIMEOUT) return timeout_ms_;
+    if (key == smtlib::REPRODUCIBLE_RESOURCE_LIMIT) return resource_limit_;
+    if (key == smtlib::RANDOM_SEED) return random_seed_;
+    if (key == smtlib::PRODUCE_ASSERTIONS || key == smtlib::INTERACTIVE_MODE) return produce_assertions_;
+    if (key == smtlib::PRODUCE_MODELS) return produce_models_;
+    if (key == smtlib::MODELS_PARTIAL) return models_partial_;
+    if (key == smtlib::MODEL_CHECK_MODE) return model_check_mode_;
+    if (key == smtlib::PRODUCE_ASSIGNMENTS) return produce_assignments_;
+    if (key == smtlib::PRODUCE_PROOFS) return produce_proofs_;
+    if (key == smtlib::PROOF_CHECK_MODE) return proof_check_mode_;
+    if (key == smtlib::PRODUCE_INTERPOLANTS) return produce_interpolants_;
+    if (key == smtlib::INTERPOLANT_CHECK_MODE) return interpolant_check_mode_;
+    if (key == smtlib::SIMPLIFY_INTERPOLANTS) return simplify_interpolants_;
+    if (key == smtlib::PRODUCE_UNSAT_CORES) return produce_unsat_cores_;
+    if (key == smtlib::UNSAT_CORE_CHECK_MODE) return unsat_core_check_mode_;
+    if (key == smtlib::PRODUCE_UNSAT_ASSUMPTIONS) return produce_unsat_assumptions_;
+    if (key == smtlib::UNSAT_ASSUMPTIONS_CHECK_MODE) return unsat_assumptions_check_mode_;
+    if (key == smtlib::EPR) return epr_mode_;
+    if (key == smtlib::UNKNOWN_TERM_DAWGS) return unknown_term_dawgs_;
+    if (key == smtlib::PROPAGATE_UNKNOWN_TERMS) return propagate_unknown_terms_;
+    if (key == smtlib::PROPAGATE_UNKNOWN_AUX) return propagate_unknown_aux_;
+    if (key == smtlib::OFFSET_EQUALITIES) return offset_equalities_;
+    if (key == smtlib::STRICT_LOGIC_CHECK) return strict_logic_check_;
+    if (key == smtlib::SIMPLIFY_REPEATEDLY) return simplify_repeatedly_;
+    if (key == smtlib::GLOBAL_DECLARATIONS) return global_declarations_;
+    if (key == smtlib::CHECK_TYPE) {
+        return std::string(check_type_ == CheckType::FULL ? "FULL" : (check_type_ == CheckType::PROPAGATION ? "PROPAGATION" : "QUICK"));
+    }
+    if (key == smtlib::SIMPLIFY_CHECK_TYPE) {
+        return std::string(simplify_check_type_ == CheckType::FULL ? "FULL" : (simplify_check_type_ == CheckType::PROPAGATION ? "PROPAGATION" : "QUICK"));
+    }
+    if (key == smtlib::PROOF_LEVEL) {
+        switch (proof_level_) {
+            case ProofMode::NONE: return std::string("NONE");
+            case ProofMode::CLAUSES: return std::string("CLAUSES");
+            case ProofMode::FULL: return std::string("FULL");
+            case ProofMode::LOWLEVEL: return std::string("LOWLEVEL");
+        }
+    }
+    if (key == smtlib::PROOF_TRANSFORMATION) {
+        switch (proof_trans_) {
+            case AvailableTransformations::NONE: return std::string("NONE");
+            case AvailableTransformations::LU: return std::string("LU");
+            case AvailableTransformations::RPI: return std::string("RPI");
+            case AvailableTransformations::RPI_LU: return std::string("RPI_LU");
+            case AvailableTransformations::LU_RPI: return std::string("LU_RPI");
+            case AvailableTransformations::RPILU: return std::string("RPILU");
+            case AvailableTransformations::LURPI: return std::string("LURPI");
+        }
+    }
+    if (key == smtlib::INSTANTIATION_METHOD) {
+        switch (inst_method_) {
+            case InstantiationMethod::AUF_CONFLICT: return std::string("AUF_CONFLICT");
+            case InstantiationMethod::E_MATCHING_CONFLICT: return std::string("E_MATCHING_CONFLICT");
+            case InstantiationMethod::E_MATCHING_EAGER: return std::string("E_MATCHING_EAGER");
+            case InstantiationMethod::E_MATCHING_LAZY: return std::string("E_MATCHING_LAZY");
+        }
+    }
+    if (key == ":sat-solver") return sat_solver_;
+    throw UnsupportedOperationException("Unknown option " + std::string(key));
+}
+
+} // namespace smtinterpol

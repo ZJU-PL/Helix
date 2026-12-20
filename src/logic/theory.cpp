@@ -1,0 +1,2073 @@
+#include "logic/theory.hpp"
+#include "logic/exceptions.hpp"
+#include "logic/print_term.hpp"
+#include "logic/smtlib_constants.hpp"
+#include "logic/term_utils.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <unordered_set>
+
+namespace smtinterpol {
+
+namespace {
+
+uint32_t hash_sorts(uint32_t init, std::span<Sort* const> sorts) {
+    uint32_t h = init;
+    for (Sort* s : sorts) {
+        h = hash_utils::hash_jenkins(h, s->hash_code());
+    }
+    return h;
+}
+
+uint32_t hash_indices(uint32_t init, std::span<const std::string_view> idx) {
+    uint32_t h = init;
+    for (std::string_view s : idx) {
+        h = hash_utils::hash_jenkins(h, hash_utils::hash_string(s));
+    }
+    return h;
+}
+
+uint32_t hash_terms(uint32_t init, std::span<Term* const> terms) {
+    uint32_t h = init;
+    for (Term* t : terms) {
+        h = hash_utils::hash_jenkins(h, t->hash_code());
+    }
+    return h;
+}
+
+bool is_arith_poly_name(std::string_view name) {
+    return name == smtlib::PLUS || name == smtlib::MINUS || name == smtlib::MUL ||
+           name == smtlib::DIVIDE || name == smtlib::LEQ || name == smtlib::LT ||
+           name == smtlib::GEQ || name == smtlib::GT;
+}
+
+bool is_bv_cmp_name(std::string_view name) {
+    return name == smtlib::BVULT || name == smtlib::BVULE || name == smtlib::BVUGT ||
+           name == smtlib::BVUGE || name == smtlib::BVSLT || name == smtlib::BVSLE ||
+           name == smtlib::BVSGT || name == smtlib::BVSGE;
+}
+
+bool is_bv_bin_name(std::string_view name) {
+    return name == smtlib::BVAND || name == smtlib::BVOR || name == smtlib::BVXOR ||
+           name == smtlib::BVNAND || name == smtlib::BVNOR || name == smtlib::BVXNOR ||
+           name == smtlib::BVADD || name == smtlib::BVSUB || name == smtlib::BVMUL ||
+           name == smtlib::BVUDIV || name == smtlib::BVUREM || name == smtlib::BVSDIV ||
+           name == smtlib::BVSREM || name == smtlib::BVSMOD || name == smtlib::BVSHL ||
+           name == smtlib::BVLSHR || name == smtlib::BVASHR;
+}
+
+bool is_bv_overflow_bin(std::string_view name) {
+    return name == smtlib::BVUADDO || name == smtlib::BVSADDO ||
+           name == smtlib::BVUMULO || name == smtlib::BVSMULO ||
+           name == smtlib::BVUSUBO || name == smtlib::BVSSUBO ||
+           name == smtlib::BVSDIVO;
+}
+
+bool is_bv_unary_name(std::string_view name) {
+    return name == smtlib::BVNOT || name == smtlib::BVNEG;
+}
+
+} // namespace
+
+Theory::Theory() {
+    init_base_symbols();
+}
+
+Theory::Theory(const Logics& logic) {
+    init_base_symbols();
+    set_logic(logic);
+}
+
+Theory::~Theory() = default;
+
+std::string_view Theory::intern_string(std::string_view sv) {
+    auto it = interned_strings_.find(sv);
+    if (it != interned_strings_.end()) return it->second;
+    std::string_view copy = arena_.copy_string(sv);
+    interned_strings_.emplace(copy, copy);
+    return copy;
+}
+
+TermVariable** Theory::alloc_var_array(std::span<TermVariable* const> vars) {
+    if (vars.empty()) return nullptr;
+    TermVariable** arr = arena_.allocate_array<TermVariable*>(vars.size());
+    std::copy(vars.begin(), vars.end(), arr);
+    return arr;
+}
+
+Term** Theory::alloc_term_array(std::span<Term* const> terms) {
+    if (terms.empty()) return nullptr;
+    Term** arr = arena_.allocate_array<Term*>(terms.size());
+    std::copy(terms.begin(), terms.end(), arr);
+    return arr;
+}
+
+Sort** Theory::alloc_sort_array(std::span<Sort* const> sorts) {
+    if (sorts.empty()) return nullptr;
+    Sort** arr = arena_.allocate_array<Sort*>(sorts.size());
+    std::copy(sorts.begin(), sorts.end(), arr);
+    return arr;
+}
+
+std::string_view* Theory::alloc_string_array(std::span<const std::string_view> strs) {
+    if (strs.empty()) return nullptr;
+    std::string_view* arr = arena_.allocate_array<std::string_view>(strs.size());
+    for (size_t i = 0; i < strs.size(); ++i) {
+        arr[i] = intern_string(strs[i]);
+    }
+    return arr;
+}
+
+void Theory::init_base_symbols() {
+    SortSymbol* bool_sym = declare_internal_sort(smtlib::BOOL, 0, SortSymbol::FLAG_INTERNAL);
+    bool_sym->set_cardinality(2);
+    bool_sort_ = get_sort(bool_sym, {}, {});
+
+    FunctionSymbol* true_fun = declare_internal_function(smtlib::TRUE_SYM, {}, bool_sort_, FunctionSymbol::INTERNAL);
+    FunctionSymbol* false_fun = declare_internal_function(smtlib::FALSE_SYM, {}, bool_sort_, FunctionSymbol::INTERNAL);
+    true_term_ = term(true_fun);
+    false_term_ = term(false_fun);
+
+    Sort* b1[1] = {bool_sort_};
+    Sort* b2[2] = {bool_sort_, bool_sort_};
+    not_fun_ = declare_internal_function(smtlib::NOT, b1, bool_sort_, FunctionSymbol::INTERNAL);
+    and_fun_ = declare_internal_function(smtlib::AND, b2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+    or_fun_  = declare_internal_function(smtlib::OR,  b2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+    implies_fun_ = declare_internal_function(smtlib::IMPLIES, b2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::RIGHTASSOC);
+    xor_fun_ = declare_internal_function(smtlib::XOR, b2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+
+    // Register string sort placeholder only if requested later
+    string_sort_ = nullptr;
+}
+
+void Theory::set_logic(const Logics& logic) {
+    logic_ = logic;
+    has_logic_ = true;
+    init_logic_symbols();
+}
+
+void Theory::init_logic_symbols() {
+    if (logic_.is_has_integers() || logic_.is_bit_vector()) {
+        if (!int_sort_) {
+            SortSymbol* int_sym = declare_internal_sort(smtlib::INT, 0,
+                SortSymbol::FLAG_INTERNAL | SortSymbol::FLAG_NUMERIC | SortSymbol::FLAG_INFINITE);
+            int_sort_ = get_sort(int_sym, {}, {});
+        }
+        Sort* i1[1] = {int_sort_};
+        Sort* i2[2] = {int_sort_, int_sort_};
+        declare_internal_function(smtlib::PLUS,   i2, int_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::MINUS,  i1, int_sort_, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::MINUS,  i2, int_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::MUL,    i2, int_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::DIV,    i2, int_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::MOD,    i2, int_sort_, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::ABS,    i1, int_sort_, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::LEQ,    i2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
+        declare_internal_function(smtlib::LT,     i2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
+        declare_internal_function(smtlib::GEQ,    i2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
+        declare_internal_function(smtlib::GT,     i2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
+    }
+
+    if (logic_.is_has_reals()) {
+        if (!real_sort_) {
+            SortSymbol* real_sym = declare_internal_sort(smtlib::REAL, 0,
+                SortSymbol::FLAG_INTERNAL | SortSymbol::FLAG_NUMERIC | SortSymbol::FLAG_INFINITE);
+            real_sort_ = get_sort(real_sym, {}, {});
+        }
+        Sort* r1[1] = {real_sort_};
+        Sort* r2[2] = {real_sort_, real_sort_};
+        declare_internal_function(smtlib::PLUS,   r2, real_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::MINUS,  r1, real_sort_, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::MINUS,  r2, real_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::MUL,    r2, real_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::DIVIDE, r2, real_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::LEQ,    r2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
+        declare_internal_function(smtlib::LT,     r2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
+        declare_internal_function(smtlib::GEQ,    r2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
+        declare_internal_function(smtlib::GT,     r2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
+    }
+
+    if (logic_.is_ira()) {
+        Sort* i1[1] = {int_sort_};
+        Sort* r1[1] = {real_sort_};
+        to_real_fun_ = declare_internal_function(smtlib::TO_REAL, i1, real_sort_, FunctionSymbol::INTERNAL);
+        to_int_fun_  = declare_internal_function(smtlib::TO_INT,  r1, int_sort_,  FunctionSymbol::INTERNAL);
+        is_int_fun_  = declare_internal_function(smtlib::IS_INT,  r1, bool_sort_, FunctionSymbol::INTERNAL);
+    }
+
+    if (logic_.is_array()) {
+        if (!array_sym_) {
+            array_sym_ = declare_internal_sort(smtlib::ARRAY, 2, SortSymbol::FLAG_INTERNAL);
+        }
+    }
+
+    if (logic_.is_bit_vector()) {
+        if (!bitvec_sym_) {
+            bitvec_sym_ = declare_internal_sort(smtlib::BITVEC, 0, SortSymbol::FLAG_INTERNAL);
+        }
+        Sort* i1[1] = {int_sort_};
+        Sort* i2[2] = {int_sort_, int_sort_};
+        declare_internal_function(smtlib::INTAND, i2, int_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::INTPOW2, i1, int_sort_, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::INTLOG2, i1, int_sort_, FunctionSymbol::INTERNAL);
+    }
+}
+
+void Theory::push() {
+    declared_sorts_.begin_scope();
+    declared_funs_.begin_scope();
+    dt_ctors_.begin_scope();
+    dt_sels_.begin_scope();
+    declared_fun_order_marks_.push_back(declared_fun_order_.size());
+}
+
+void Theory::pop() {
+    if (global_declarations_) {
+        // Keep symbols declared; just pop empty frame markers if any
+        if (declared_sorts_.scope_depth() > 0) declared_sorts_.end_scope();
+        if (declared_funs_.scope_depth() > 0) declared_funs_.end_scope();
+        if (dt_ctors_.scope_depth() > 0) dt_ctors_.end_scope();
+        if (dt_sels_.scope_depth() > 0) dt_sels_.end_scope();
+        if (!declared_fun_order_marks_.empty()) declared_fun_order_marks_.pop_back();
+        return;
+    }
+    declared_sorts_.end_scope();
+    declared_funs_.end_scope();
+    dt_ctors_.end_scope();
+    dt_sels_.end_scope();
+    if (!declared_fun_order_marks_.empty()) {
+        size_t mark = declared_fun_order_marks_.back();
+        declared_fun_order_marks_.pop_back();
+        declared_fun_order_.resize(mark);
+    }
+}
+
+void Theory::reset() {
+    arena_.reset(true);
+    const_pool_.clear();
+    annot_pool_.clear();
+    annot_vec_pool_.clear();
+    match_pool_.clear();
+    match_case_pool_.clear();
+    sort_sym_pool_.clear();
+    owned_strings_.clear();
+    interned_strings_.clear();
+    declared_sorts_.clear();
+    declared_funs_.clear();
+    dt_ctors_.clear();
+    dt_sels_.clear();
+    declared_fun_order_.clear();
+    declared_fun_order_marks_.clear();
+    fun_factories_.clear();
+    sort_cache_.clear();
+    fun_cache_.clear();
+    term_cache_.clear();
+    tv_cache_.clear();
+    let_cache_.clear();
+    model_value_cache_.clear();
+    sort_var_cache_.clear();
+    all_funs_.clear();
+    all_sorts_.clear();
+
+    next_sort_sym_id_ = next_sort_id_ = next_fun_id_ = next_term_id_ = 0;
+    next_fresh_var_id_ = next_fresh_fun_id_ = 0;
+    has_logic_ = false;
+    bool_sort_ = int_sort_ = real_sort_ = string_sort_ = nullptr;
+    array_sym_ = bitvec_sym_ = nullptr;
+    true_term_ = false_term_ = nullptr;
+    and_fun_ = or_fun_ = not_fun_ = implies_fun_ = xor_fun_ = nullptr;
+    to_real_fun_ = to_int_fun_ = is_int_fun_ = nullptr;
+    init_base_symbols();
+}
+
+SortSymbol* Theory::lookup_sort_symbol(std::string_view name) const {
+    auto* p = declared_sorts_.find_ptr(name);
+    return p ? *p : nullptr;
+}
+
+SortSymbol* Theory::declare_internal_sort(std::string_view name, uint32_t arity, uint32_t flags) {
+    if (auto* existing = lookup_sort_symbol(name)) {
+        return existing;
+    }
+    std::string_view iname = intern_string(name);
+    uint32_t h = hash_utils::hash_string(iname);
+    sort_sym_pool_.emplace_back(this, next_sort_sym_id_++, iname, arity, nullptr, flags, h);
+    SortSymbol* sym = &sort_sym_pool_.back();
+    declared_sorts_.put(iname, sym);
+    return sym;
+}
+
+SortSymbol* Theory::declare_sort(std::string_view name, uint32_t arity) {
+    if (lookup_sort_symbol(name) != nullptr) {
+        throw SMTLIBException("Sort " + std::string(name) + " already declared");
+    }
+    std::string_view iname = intern_string(name);
+    uint32_t h = hash_utils::hash_string(iname);
+    sort_sym_pool_.emplace_back(this, next_sort_sym_id_++, iname, arity, nullptr, SortSymbol::FLAG_INFINITE, h);
+    SortSymbol* sym = &sort_sym_pool_.back();
+    declared_sorts_.put(iname, sym);
+    return sym;
+}
+
+void Theory::define_sort(std::string_view name, std::span<Sort* const> params, Sort* def) {
+    if (lookup_sort_symbol(name) != nullptr) {
+        throw SMTLIBException("Sort " + std::string(name) + " already declared");
+    }
+    std::string_view iname = intern_string(name);
+    uint32_t h = hash_utils::hash_string(iname);
+    sort_sym_pool_.emplace_back(this, next_sort_sym_id_++, iname, static_cast<uint32_t>(params.size()), def, 0, h);
+    SortSymbol* sym = &sort_sym_pool_.back();
+    declared_sorts_.put(iname, sym);
+}
+
+Sort* Theory::create_sort_variable(std::string_view name, uint32_t pos) {
+    std::string key = std::string(name) + "#" + std::to_string(pos);
+    std::string_view ikey = intern_string(key);
+    auto it = sort_var_cache_.find(ikey);
+    if (it != sort_var_cache_.end()) return it->second;
+    std::string_view iname = intern_string(name);
+    uint32_t h = hash_utils::hash_jenkins(hash_utils::hash_string(iname), pos);
+    sort_sym_pool_.emplace_back(this, next_sort_sym_id_++, iname, 0, nullptr, SortSymbol::FLAG_SORT_VAR, h);
+    SortSymbol* sym = &sort_sym_pool_.back();
+    sym->set_sort_var_pos(pos);
+    Sort* s = make_sort_internal(sym, {}, {});
+    sort_var_cache_.emplace(ikey, s);
+    return s;
+}
+
+Sort* Theory::compute_real_sort(Sort* s) {
+    if (!s->symbol()->is_defined()) {
+        // Also normalize child args
+        if (s->num_args() == 0) return s;
+        bool changed = false;
+        std::vector<Sort*> real_args(s->num_args());
+        for (uint32_t i = 0; i < s->num_args(); ++i) {
+            real_args[i] = s->args()[i]->real_sort();
+            if (real_args[i] != s->args()[i]) changed = true;
+        }
+        if (!changed) return s;
+        return make_sort_internal(s->symbol(), s->indices(), real_args);
+    }
+    Sort* def = s->symbol()->definition();
+    Sort* mapped = def->map_sort(s->args());
+    return mapped->real_sort();
+}
+
+Sort* Theory::make_sort_internal(SortSymbol* sym, std::span<const std::string_view> indices,
+                                 std::span<Sort* const> args) {
+    uint32_t h = hash_sorts(sym->hash_code(), args);
+    h = hash_indices(h, indices);
+    auto& bucket = sort_cache_[h];
+    for (Sort* s : bucket) {
+        if (s->symbol() == sym && s->num_indices() == indices.size() && s->num_args() == args.size()) {
+            bool eq = true;
+            for (size_t i = 0; i < indices.size(); ++i) {
+                if (s->indices()[i] != indices[i]) { eq = false; break; }
+            }
+            if (eq) {
+                for (size_t i = 0; i < args.size(); ++i) {
+                    if (s->args()[i] != args[i]) { eq = false; break; }
+                }
+            }
+            if (eq) return s;
+        }
+    }
+    std::string_view* idx_arr = alloc_string_array(indices);
+    Sort** arg_arr = alloc_sort_array(args);
+    Sort* s = arena_.create<Sort>(sym, next_sort_id_++,
+                                  std::span<const std::string_view>(idx_arr, indices.size()),
+                                  std::span<Sort* const>(arg_arr, args.size()), h);
+    bucket.push_back(s);
+    all_sorts_.push_back(s);
+    if (sym->is_defined() || (!args.empty())) {
+        Sort* rs = compute_real_sort(s);
+        s->set_real_sort(rs);
+    }
+    return s;
+}
+
+Sort* Theory::get_sort(SortSymbol* sym, std::span<const std::string_view> indices,
+                       std::span<Sort* const> args) {
+    if (!sym->is_sort_variable() && args.size() != sym->num_params()) {
+        throw SMTLIBException("Wrong number of sort arguments for sort " + std::string(sym->name()));
+    }
+    return make_sort_internal(sym, indices, args);
+}
+
+Sort* Theory::get_sort(std::string_view name, std::span<Sort* const> args) {
+    return get_sort(name, {}, args);
+}
+
+Sort* Theory::get_sort(std::string_view name, std::span<const std::string_view> indices,
+                       std::span<Sort* const> args) {
+    SortSymbol* sym = lookup_sort_symbol(name);
+    if (!sym) {
+        throw SMTLIBException("Sort " + std::string(name) + " not declared");
+    }
+    return get_sort(sym, indices, args);
+}
+
+Sort* Theory::get_array_sort(Sort* index_sort, Sort* elem_sort) {
+    if (!array_sym_) {
+        array_sym_ = declare_internal_sort(smtlib::ARRAY, 2, SortSymbol::FLAG_INTERNAL);
+    }
+    Sort* args[2] = {index_sort->real_sort(), elem_sort->real_sort()};
+    return make_sort_internal(array_sym_, {}, args);
+}
+
+Sort* Theory::get_bitvec_sort(uint32_t width) {
+    if (!bitvec_sym_) {
+        bitvec_sym_ = declare_internal_sort(smtlib::BITVEC, 0, SortSymbol::FLAG_INTERNAL);
+    }
+    std::string ws = std::to_string(width);
+    std::string_view idx[1] = {ws};
+    return make_sort_internal(bitvec_sym_, idx, {});
+}
+
+SortSymbol* Theory::declare_datatype_symbol(std::string_view name, uint32_t arity) {
+    if (lookup_sort_symbol(name) != nullptr) {
+        throw SMTLIBException("Sort " + std::string(name) + " already declared");
+    }
+    std::string_view iname = intern_string(name);
+    uint32_t h = hash_utils::hash_string(iname);
+    sort_sym_pool_.emplace_back(this, next_sort_sym_id_++, iname, arity, nullptr, SortSymbol::FLAG_DATATYPE, h);
+    SortSymbol* sym = &sort_sym_pool_.back();
+    declared_sorts_.put(iname, sym);
+    return sym;
+}
+
+void Theory::register_datatype_constructors(SortSymbol* dt_sym,
+                                            std::vector<Sort*> params,
+                                            std::vector<DataTypeConstructor> ctors) {
+    dt_sym->set_datatype_info(std::move(params), std::move(ctors));
+    // Register all constructors & selectors (monomorphic and parametric) for lookup/unification.
+    auto& ctor_vec = dt_sym->dt_constructors_mut();
+    for (size_t ci = 0; ci < ctor_vec.size(); ++ci) {
+        auto& c = ctor_vec[ci];
+        dt_ctors_.put(c.name, DTCtorRef{dt_sym, ci});
+        for (size_t si = 0; si < c.selectors.size(); ++si) {
+            dt_sels_.put(c.selectors[si], DTSelRef{dt_sym, ci, si});
+        }
+    }
+    // Actual constructor/selector/tester FunctionSymbols for parametric DTs are instantiated on demand per ground sort;
+    // monomorphic ones are eagerly created and registered in declared_funs_.
+    if (dt_sym->num_params() == 0) {
+        Sort* dt_sort = get_sort(dt_sym, {}, {});
+        for (auto& c : ctor_vec) {
+            std::vector<Sort*> sel_sorts;
+            sel_sorts.reserve(c.selector_sorts.size());
+            for (Sort* ss : c.selector_sorts) sel_sorts.push_back(ss->real_sort());
+            c.ctor_sym = make_fun_symbol(c.name, {}, sel_sorts, dt_sort, {}, nullptr, FunctionSymbol::CONSTRUCTOR);
+            declared_funs_.put(c.ctor_sym->name(), c.ctor_sym);
+            declared_fun_order_.push_back(c.ctor_sym);
+            c.sel_syms.clear();
+            for (size_t i = 0; i < c.selectors.size(); ++i) {
+                Sort* p1[1] = {dt_sort};
+                FunctionSymbol* fs = make_fun_symbol(c.selectors[i], {}, p1, sel_sorts[i], {}, nullptr, FunctionSymbol::SELECTOR);
+                declared_funs_.put(fs->name(), fs);
+                declared_fun_order_.push_back(fs);
+                c.sel_syms.push_back(fs);
+            }
+            std::string_view idx[1] = {c.name};
+            Sort* p1[1] = {dt_sort};
+            c.tester_sym = make_fun_symbol(smtlib::IS, idx, p1, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL | FunctionSymbol::TESTER);
+        }
+    }
+}
+
+FunctionSymbol* Theory::instantiate_dt_constructor(SortSymbol* dt_sym, size_t ctor_idx,
+                                                   std::span<Sort* const> dt_args) {
+    const auto& c = dt_sym->dt_constructors()[ctor_idx];
+    if (dt_sym->num_params() == 0 && c.ctor_sym) return c.ctor_sym;
+    Sort* dt_sort = get_sort(dt_sym, {}, dt_args)->real_sort();
+    std::vector<Sort*> sel_sorts;
+    sel_sorts.reserve(c.selector_sorts.size());
+    for (Sort* ss : c.selector_sorts) {
+        sel_sorts.push_back(ss->map_sort(dt_args)->real_sort());
+    }
+    return make_fun_symbol(c.name, {}, sel_sorts, dt_sort, {}, nullptr, FunctionSymbol::CONSTRUCTOR);
+}
+
+FunctionSymbol* Theory::instantiate_dt_selector(SortSymbol* dt_sym, size_t ctor_idx, size_t sel_idx,
+                                                std::span<Sort* const> dt_args) {
+    const auto& c = dt_sym->dt_constructors()[ctor_idx];
+    if (dt_sym->num_params() == 0 && sel_idx < c.sel_syms.size() && c.sel_syms[sel_idx]) {
+        return c.sel_syms[sel_idx];
+    }
+    Sort* dt_sort = get_sort(dt_sym, {}, dt_args)->real_sort();
+    Sort* sr = c.selector_sorts[sel_idx]->map_sort(dt_args)->real_sort();
+    Sort* p1[1] = {dt_sort};
+    return make_fun_symbol(c.selectors[sel_idx], {}, p1, sr, {}, nullptr, FunctionSymbol::SELECTOR);
+}
+
+FunctionSymbol* Theory::instantiate_dt_tester(SortSymbol* dt_sym, std::string_view ctor_name,
+                                              Sort* dt_sort) {
+    Sort* rs = dt_sort->real_sort();
+    if (dt_sym->num_params() == 0) {
+        for (const auto& c : dt_sym->dt_constructors()) {
+            if (c.name == ctor_name && c.tester_sym) return c.tester_sym;
+        }
+    }
+    std::string_view idx[1] = {ctor_name};
+    Sort* p1[1] = {rs};
+    return make_fun_symbol(smtlib::IS, idx, p1, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL | FunctionSymbol::TESTER);
+}
+
+void Theory::declare_datatypes(const std::vector<RawDatatypeDecl>& decls) {
+    std::vector<SortSymbol*> syms;
+    for (const auto& d : decls) {
+        syms.push_back(declare_datatype_symbol(d.name, static_cast<uint32_t>(d.sort_params.size())));
+    }
+    for (size_t i = 0; i < decls.size(); ++i) {
+        std::vector<DataTypeConstructor> ctors;
+        for (const auto& rc : decls[i].ctors) {
+            DataTypeConstructor c;
+            c.name = intern_string(rc.name);
+            for (const auto& s : rc.selectors) c.selectors.push_back(intern_string(s));
+            c.selector_sorts = rc.selector_sorts;
+            ctors.push_back(std::move(c));
+        }
+        register_datatype_constructors(syms[i], decls[i].sort_params, std::move(ctors));
+    }
+}
+
+FunctionSymbol* Theory::make_fun_symbol(std::string_view name,
+                                        std::span<const std::string_view> indices,
+                                        std::span<Sort* const> param_sorts,
+                                        Sort* ret_sort,
+                                        std::span<TermVariable* const> def_vars,
+                                        Term* def,
+                                        uint32_t flags) {
+    std::string_view iname = intern_string(name);
+    uint32_t h = hash_sorts(hash_utils::hash_string(iname), param_sorts);
+    h = hash_indices(h, indices);
+    if (ret_sort) h = hash_utils::hash_jenkins(h, ret_sort->hash_code());
+
+    auto& bucket = fun_cache_[h];
+    for (FunctionSymbol* f : bucket) {
+        if (f->matches_signature(iname, indices, param_sorts, ret_sort)) {
+            if (!def && !f->is_defined()) return f;
+            if (def && f->definition() == def) return f;
+            if (!f->is_intern()) return f;
+            if (f->is_intern() && (flags & FunctionSymbol::INTERNAL) != 0) return f;
+        }
+    }
+
+    std::string_view* idx_arr = alloc_string_array(indices);
+    Sort** ps_arr = alloc_sort_array(param_sorts);
+    TermVariable** dv_arr = alloc_var_array(def_vars);
+    FunctionSymbol* fs = arena_.create<FunctionSymbol>(
+        next_fun_id_++, iname,
+        std::span<const std::string_view>(idx_arr, indices.size()),
+        std::span<Sort* const>(ps_arr, param_sorts.size()),
+        ret_sort,
+        std::span<TermVariable* const>(dv_arr, def_vars.size()),
+        def, flags, h);
+    bucket.push_back(fs);
+    all_funs_.push_back(fs);
+    return fs;
+}
+
+FunctionSymbol* Theory::declare_internal_function(std::string_view name,
+                                                  std::span<Sort* const> param_sorts,
+                                                  Sort* return_sort, uint32_t flags) {
+    return declare_internal_function(name, {}, param_sorts, return_sort, flags);
+}
+
+FunctionSymbol* Theory::declare_internal_function(std::string_view name,
+                                                  std::span<const std::string_view> indices,
+                                                  std::span<Sort* const> param_sorts,
+                                                  Sort* return_sort, uint32_t flags) {
+    std::vector<Sort*> real_ps(param_sorts.size());
+    for (size_t i = 0; i < param_sorts.size(); ++i) real_ps[i] = param_sorts[i]->real_sort();
+    Sort* real_ret = return_sort ? return_sort->real_sort() : nullptr;
+    return make_fun_symbol(name, indices, real_ps, real_ret, {}, nullptr, flags | FunctionSymbol::INTERNAL);
+}
+
+FunctionSymbol* Theory::declare_fun(std::string_view name, std::span<Sort* const> param_sorts, Sort* return_sort) {
+    if (declared_funs_.contains(name)) {
+        throw SMTLIBException("Function " + std::string(name) + " already declared");
+    }
+    std::vector<Sort*> real_ps(param_sorts.size());
+    for (size_t i = 0; i < param_sorts.size(); ++i) real_ps[i] = param_sorts[i]->real_sort();
+    FunctionSymbol* fs = make_fun_symbol(name, {}, real_ps, return_sort->real_sort(), {}, nullptr, 0);
+    declared_funs_.put(fs->name(), fs);
+    declared_fun_order_.push_back(fs);
+    return fs;
+}
+
+FunctionSymbol* Theory::define_fun(std::string_view name, std::span<TermVariable* const> params,
+                                   Sort* return_sort, Term* definition) {
+    if (declared_funs_.contains(name)) {
+        throw SMTLIBException("Function " + std::string(name) + " already declared");
+    }
+    Sort* real_ret = return_sort->real_sort();
+    if (!definition->sort()->equals_sort(real_ret)) {
+        if (is_ira() && real_ret->is_real_sort() && definition->sort()->is_int_sort()) {
+            definition = promote_to_real(definition);
+        } else {
+            throw SMTLIBException("Definition sort mismatch in define-fun " + std::string(name));
+        }
+    }
+    std::vector<Sort*> ps;
+    ps.reserve(params.size());
+    for (TermVariable* v : params) ps.push_back(v->sort()->real_sort());
+    FunctionSymbol* fs = make_fun_symbol(name, {}, ps, real_ret, params, definition, 0);
+    declared_funs_.put(fs->name(), fs);
+    declared_fun_order_.push_back(fs);
+    has_defined_funs_ = true;
+    return fs;
+}
+
+FunctionSymbol* Theory::lookup_declared_fun(std::string_view name) const {
+    auto* p = declared_funs_.find_ptr(name);
+    return p ? *p : nullptr;
+}
+
+void Theory::register_fun_factory(std::string_view name, FunFactoryFn fn) {
+    fun_factories_[intern_string(name)] = std::move(fn);
+}
+
+bool Theory::is_model_value_name(std::string_view name) const noexcept {
+    if (name.size() < 2 || name[0] != '@') return false;
+    for (size_t i = 1; i < name.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(name[i]))) return false;
+    }
+    return true;
+}
+
+FunctionSymbol* Theory::get_or_create_model_value(std::string_view name, Sort* sort) {
+    Sort* rs = sort->real_sort();
+    std::string key = std::string(name) + ":" + std::to_string(rs->id());
+    std::string_view ikey = intern_string(key);
+    auto it = model_value_cache_.find(ikey);
+    if (it != model_value_cache_.end()) return it->second;
+    FunctionSymbol* fs = make_fun_symbol(name, {}, {}, rs, {}, nullptr,
+                                         FunctionSymbol::INTERNAL | FunctionSymbol::MODELVALUE | FunctionSymbol::RETURNOVERLOAD);
+    model_value_cache_.emplace(ikey, fs);
+    return fs;
+}
+
+FunctionSymbol* Theory::get_or_create_fresh_aux_fun(std::string_view prefix,
+                                                    std::span<Sort* const> param_sorts,
+                                                    Sort* ret_sort,
+                                                    uint32_t flags) {
+    std::string name = std::string(prefix) + "." + std::to_string(next_fresh_fun_id_++);
+    std::vector<Sort*> real_ps(param_sorts.size());
+    for (size_t i = 0; i < param_sorts.size(); ++i) real_ps[i] = param_sorts[i]->real_sort();
+    return make_fun_symbol(name, {}, real_ps, ret_sort->real_sort(), {}, nullptr, flags);
+}
+
+FunctionSymbol* Theory::get_or_create_instantiated_fun(std::string_view name,
+                                                       std::span<const std::string_view> indices,
+                                                       std::span<Sort* const> param_sorts,
+                                                       Sort* ret_sort,
+                                                       uint32_t flags) {
+    std::vector<Sort*> real_ps(param_sorts.size());
+    for (size_t i = 0; i < param_sorts.size(); ++i) real_ps[i] = param_sorts[i]->real_sort();
+    return make_fun_symbol(name, indices, real_ps, ret_sort->real_sort(), {}, nullptr, flags);
+}
+
+FunctionSymbol* Theory::get_equals_fun(Sort* s) {
+    Sort* rs = s->real_sort();
+    Sort* p2[2] = {rs, rs};
+    return make_fun_symbol(smtlib::EQUALS, {}, p2, bool_sort_, {}, nullptr,
+                           FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
+}
+
+FunctionSymbol* Theory::get_distinct_fun(Sort* s) {
+    Sort* rs = s->real_sort();
+    Sort* p2[2] = {rs, rs};
+    return make_fun_symbol(smtlib::DISTINCT, {}, p2, bool_sort_, {}, nullptr,
+                           FunctionSymbol::INTERNAL | FunctionSymbol::PAIRWISE);
+}
+
+FunctionSymbol* Theory::get_ite_fun(Sort* s) {
+    Sort* rs = s->real_sort();
+    Sort* p3[3] = {bool_sort_, rs, rs};
+    return make_fun_symbol(smtlib::ITE, {}, p3, rs, {}, nullptr, FunctionSymbol::INTERNAL);
+}
+
+FunctionSymbol* Theory::get_select_fun(Sort* array_sort) {
+    Sort* rs = array_sort->real_sort();
+    Sort* p2[2] = {rs, rs->args()[0]};
+    return make_fun_symbol(smtlib::SELECT, {}, p2, rs->args()[1], {}, nullptr, FunctionSymbol::INTERNAL);
+}
+
+FunctionSymbol* Theory::get_store_fun(Sort* array_sort) {
+    Sort* rs = array_sort->real_sort();
+    Sort* p3[3] = {rs, rs->args()[0], rs->args()[1]};
+    return make_fun_symbol(smtlib::STORE, {}, p3, rs, {}, nullptr, FunctionSymbol::INTERNAL);
+}
+
+FunctionSymbol* Theory::get_const_array_fun(Sort* array_sort) {
+    Sort* rs = array_sort->real_sort();
+    Sort* p1[1] = {rs->args()[1]};
+    return make_fun_symbol(smtlib::CONST_SYM, {}, p1, rs, {}, nullptr,
+                           FunctionSymbol::INTERNAL | FunctionSymbol::RETURNOVERLOAD);
+}
+
+FunctionSymbol* Theory::get_diff_fun(Sort* array_sort) {
+    Sort* rs = array_sort->real_sort();
+    Sort* p2[2] = {rs, rs};
+    return make_fun_symbol(smtlib::DIFF, {}, p2, rs->args()[0], {}, nullptr, FunctionSymbol::INTERNAL);
+}
+
+FunctionSymbol* Theory::get_intern_eq_fun(Sort* s) {
+    Sort* rs = s->real_sort();
+    Sort* p2[2] = {rs, rs};
+    return make_fun_symbol("@eq", {}, p2, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+}
+
+FunctionSymbol* Theory::get_to_real_fun() {
+    if (!to_real_fun_) {
+        if (!int_sort_ || !real_sort_) {
+            throw SMTLIBException("Operator 'to_real' is not allowed in logic " + logic_.name());
+        }
+        Sort* i1[1] = {int_sort_};
+        to_real_fun_ = declare_internal_function(smtlib::TO_REAL, i1, real_sort_, FunctionSymbol::INTERNAL);
+    }
+    return to_real_fun_;
+}
+
+FunctionSymbol* Theory::get_to_int_fun() {
+    if (!to_int_fun_) {
+        if (!int_sort_ || !real_sort_) {
+            throw SMTLIBException("Operator 'to_int' is not allowed in logic " + logic_.name());
+        }
+        Sort* r1[1] = {real_sort_};
+        to_int_fun_ = declare_internal_function(smtlib::TO_INT, r1, int_sort_, FunctionSymbol::INTERNAL);
+    }
+    return to_int_fun_;
+}
+
+FunctionSymbol* Theory::get_is_int_fun() {
+    if (!is_int_fun_) {
+        if (!int_sort_ || !real_sort_) {
+            throw SMTLIBException("Operator 'is_int' is not allowed in logic " + logic_.name());
+        }
+        Sort* r1[1] = {real_sort_};
+        is_int_fun_ = declare_internal_function(smtlib::IS_INT, r1, bool_sort_, FunctionSymbol::INTERNAL);
+    }
+    return is_int_fun_;
+}
+
+Term* Theory::promote_to_real(Term* t) {
+    if (t->sort()->is_real_sort()) return t;
+    if (t->is_constant() && t->sort()->is_int_sort()) {
+        return constant(t->as_const()->rational(), real_sort_);
+    }
+    if (t->is_application() && t->as_app()->function()->name() == smtlib::MINUS &&
+        t->as_app()->num_params() == 1 && t->as_app()->param(0)->is_constant() &&
+        t->as_app()->param(0)->sort()->is_int_sort()) {
+        return constant(t->as_app()->param(0)->as_const()->rational().negate(), real_sort_);
+    }
+    return term(get_to_real_fun(), t);
+}
+
+FunctionSymbol* Theory::resolve_function(std::string_view name,
+                                         std::span<const std::string_view> indices,
+                                         Sort* ret_sort,
+                                         std::span<Sort* const> param_sorts) {
+    // 1. Custom registered factory
+    if (auto it = fun_factories_.find(name); it != fun_factories_.end()) {
+        if (FunctionSymbol* fs = it->second(*this, name, indices, param_sorts, ret_sort)) {
+            return fs;
+        }
+    }
+
+    // 2. Model value (@digits)
+    if (indices.empty() && param_sorts.empty() && ret_sort && is_model_value_name(name)) {
+        return get_or_create_model_value(name, ret_sort);
+    }
+
+    // 3. Indexed builtins
+    if (!indices.empty()) {
+        if (name == smtlib::DIVISIBLE && indices.size() == 1 && param_sorts.size() == 1 && param_sorts[0]->is_int_sort()) {
+            return make_fun_symbol(name, indices, param_sorts, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (name == smtlib::IS && indices.size() == 1 && param_sorts.size() == 1 && param_sorts[0]->is_datatype_sort()) {
+            return make_fun_symbol(name, indices, param_sorts, bool_sort_, {}, nullptr,
+                                   FunctionSymbol::INTERNAL | FunctionSymbol::TESTER);
+        }
+        if (name == smtlib::EXTRACT && indices.size() == 2 && param_sorts.size() == 1 && param_sorts[0]->is_bitvec_sort()) {
+            uint32_t hi = static_cast<uint32_t>(std::stoul(std::string(indices[0])));
+            uint32_t lo = static_cast<uint32_t>(std::stoul(std::string(indices[1])));
+            if (hi < lo || hi >= param_sorts[0]->bitvec_width()) {
+                throw SMTLIBException("Invalid extract indices");
+            }
+            return make_fun_symbol(name, indices, param_sorts, get_bitvec_sort(hi - lo + 1), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if ((name == smtlib::ZERO_EXTEND || name == smtlib::SIGN_EXTEND) && indices.size() == 1 && param_sorts.size() == 1 && param_sorts[0]->is_bitvec_sort()) {
+            uint32_t k = static_cast<uint32_t>(std::stoul(std::string(indices[0])));
+            return make_fun_symbol(name, indices, param_sorts, get_bitvec_sort(param_sorts[0]->bitvec_width() + k), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (name == smtlib::REPEAT && indices.size() == 1 && param_sorts.size() == 1 && param_sorts[0]->is_bitvec_sort()) {
+            uint32_t k = static_cast<uint32_t>(std::stoul(std::string(indices[0])));
+            return make_fun_symbol(name, indices, param_sorts, get_bitvec_sort(param_sorts[0]->bitvec_width() * k), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if ((name == smtlib::ROTATE_LEFT || name == smtlib::ROTATE_RIGHT) && indices.size() == 1 && param_sorts.size() == 1 && param_sorts[0]->is_bitvec_sort()) {
+            return make_fun_symbol(name, indices, param_sorts, param_sorts[0], {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if ((name == smtlib::INT_TO_BV || name == smtlib::NAT2BV) && indices.size() == 1 && param_sorts.size() == 1 && param_sorts[0]->is_int_sort()) {
+            uint32_t w = static_cast<uint32_t>(std::stoul(std::string(indices[0])));
+            return make_fun_symbol(name, indices, param_sorts, get_bitvec_sort(w), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (name.size() >= 3 && name.substr(0, 2) == "bv" && indices.size() == 1 && param_sorts.empty()) {
+            // (_ bvN width)
+            uint32_t w = static_cast<uint32_t>(std::stoul(std::string(indices[0])));
+            return make_fun_symbol(name, indices, {}, get_bitvec_sort(w), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if ((name == smtlib::DIFF || name == "@diff") && param_sorts.size() == 2) {
+            return get_diff_fun(param_sorts[0]);
+        }
+        // Check parametric datatype constructor / selector
+        if (ret_sort && ret_sort->is_datatype_sort()) {
+            // handled below if needed
+        }
+    }
+
+    // 4. Core boolean operators
+    if (indices.empty()) {
+        if (name == smtlib::TRUE_SYM && param_sorts.empty()) return true_term_->function();
+        if (name == smtlib::FALSE_SYM && param_sorts.empty()) return false_term_->function();
+        if (name == smtlib::NOT && param_sorts.size() == 1 && param_sorts[0]->is_bool_sort()) return not_fun_;
+        if (name == smtlib::AND) return and_fun_;
+        if (name == smtlib::OR) return or_fun_;
+        if (name == smtlib::IMPLIES) return implies_fun_;
+        if (name == smtlib::XOR) return xor_fun_;
+        if (name == smtlib::EQUALS && param_sorts.size() >= 2) {
+            Sort* s = param_sorts[0]->real_sort();
+            for (Sort* ps : param_sorts) {
+                if (!ps->equals_sort(s)) {
+                    if (is_ira() && s->is_numeric_sort() && ps->is_numeric_sort()) {
+                        s = real_sort_;
+                    } else {
+                        throw SMTLIBException("Sort mismatch in '='");
+                    }
+                }
+            }
+            return get_equals_fun(s);
+        }
+        if (name == smtlib::DISTINCT && param_sorts.size() >= 2) {
+            Sort* s = param_sorts[0]->real_sort();
+            for (Sort* ps : param_sorts) {
+                if (!ps->equals_sort(s)) {
+                    if (is_ira() && s->is_numeric_sort() && ps->is_numeric_sort()) {
+                        s = real_sort_;
+                    } else {
+                        throw SMTLIBException("Sort mismatch in 'distinct'");
+                    }
+                }
+            }
+            return get_distinct_fun(s);
+        }
+        if (name == smtlib::ITE && param_sorts.size() == 3) {
+            if (!param_sorts[0]->is_bool_sort()) throw SMTLIBException("Condition of ite must be Bool");
+            Sort* s = param_sorts[1]->real_sort();
+            if (!param_sorts[2]->equals_sort(s)) {
+                if (is_ira() && s->is_numeric_sort() && param_sorts[2]->is_numeric_sort()) {
+                    s = real_sort_;
+                } else {
+                    throw SMTLIBException("Branch sort mismatch in 'ite'");
+                }
+            }
+            return get_ite_fun(s);
+        }
+
+        // 5. Arithmetic
+        if (is_arith_poly_name(name) && !param_sorts.empty()) {
+            bool has_real = false;
+            bool all_int = true;
+            for (Sort* ps : param_sorts) {
+                if (!ps->is_numeric_sort()) {
+                    all_int = false;
+                    break;
+                }
+                if (ps->is_real_sort()) has_real = true;
+                if (!ps->is_int_sort()) all_int = false;
+            }
+            if (has_real || all_int) {
+                if (name == smtlib::DIVIDE) {
+                    if (!real_sort_) throw SMTLIBException("Real division requires Real sort");
+                    Sort* r2[2] = {real_sort_, real_sort_};
+                    return make_fun_symbol(smtlib::DIVIDE, {}, r2, real_sort_, {}, nullptr,
+                                           FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+                }
+                Sort* arith_s = has_real ? real_sort_ : int_sort_;
+                if (name == smtlib::MINUS && param_sorts.size() == 1) {
+                    Sort* a1[1] = {arith_s};
+                    return make_fun_symbol(name, {}, a1, arith_s, {}, nullptr, FunctionSymbol::INTERNAL);
+                }
+                if (name == smtlib::PLUS || name == smtlib::MINUS || name == smtlib::MUL) {
+                    Sort* a2[2] = {arith_s, arith_s};
+                    return make_fun_symbol(name, {}, a2, arith_s, {}, nullptr,
+                                           FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+                }
+                Sort* a2[2] = {arith_s, arith_s};
+                return make_fun_symbol(name, {}, a2, bool_sort_, {}, nullptr,
+                                       FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
+            }
+        }
+        if (name == smtlib::DIV && param_sorts.size() >= 2 && int_sort_) {
+            Sort* i2[2] = {int_sort_, int_sort_};
+            return make_fun_symbol(smtlib::DIV, {}, i2, int_sort_, {}, nullptr,
+                                   FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        }
+        if (name == smtlib::MOD && param_sorts.size() == 2 && int_sort_) {
+            Sort* i2[2] = {int_sort_, int_sort_};
+            return make_fun_symbol(smtlib::MOD, {}, i2, int_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (name == smtlib::ABS && param_sorts.size() == 1 && int_sort_) {
+            Sort* i1[1] = {int_sort_};
+            return make_fun_symbol(smtlib::ABS, {}, i1, int_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (name == smtlib::TO_REAL && param_sorts.size() == 1) return get_to_real_fun();
+        if (name == smtlib::TO_INT && param_sorts.size() == 1) return get_to_int_fun();
+        if (name == smtlib::IS_INT && param_sorts.size() == 1) return get_is_int_fun();
+
+        // 6. Arrays
+        if (name == smtlib::SELECT && param_sorts.size() == 2 && param_sorts[0]->is_array_sort()) {
+            return get_select_fun(param_sorts[0]);
+        }
+        if (name == smtlib::STORE && param_sorts.size() == 3 && param_sorts[0]->is_array_sort()) {
+            return get_store_fun(param_sorts[0]);
+        }
+        if (name == smtlib::CONST_SYM && param_sorts.size() == 1 && ret_sort && ret_sort->is_array_sort()) {
+            return get_const_array_fun(ret_sort);
+        }
+        if (name == smtlib::DIFF && param_sorts.size() == 2 && param_sorts[0]->is_array_sort()) {
+            return get_diff_fun(param_sorts[0]);
+        }
+
+        // 7. BitVectors
+        if (name == smtlib::CONCAT && param_sorts.size() == 2 && param_sorts[0]->is_bitvec_sort() && param_sorts[1]->is_bitvec_sort()) {
+            uint32_t w = param_sorts[0]->bitvec_width() + param_sorts[1]->bitvec_width();
+            return make_fun_symbol(name, {}, param_sorts, get_bitvec_sort(w), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (is_bv_unary_name(name) && param_sorts.size() == 1 && param_sorts[0]->is_bitvec_sort()) {
+            return make_fun_symbol(name, {}, param_sorts, param_sorts[0], {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (is_bv_bin_name(name) && param_sorts.size() >= 2 && param_sorts[0]->is_bitvec_sort()) {
+            uint32_t flags = FunctionSymbol::INTERNAL;
+            if (name == smtlib::BVAND || name == smtlib::BVOR || name == smtlib::BVXOR ||
+                name == smtlib::BVADD || name == smtlib::BVMUL) {
+                flags |= FunctionSymbol::LEFTASSOC;
+            }
+            Sort* bv = param_sorts[0]->real_sort();
+            Sort* p2[2] = {bv, bv};
+            return make_fun_symbol(name, {}, p2, bv, {}, nullptr, flags);
+        }
+        if (is_bv_cmp_name(name) && param_sorts.size() == 2 && param_sorts[0]->is_bitvec_sort()) {
+            return make_fun_symbol(name, {}, param_sorts, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (name == smtlib::BVCOMP && param_sorts.size() == 2 && param_sorts[0]->is_bitvec_sort()) {
+            return make_fun_symbol(name, {}, param_sorts, get_bitvec_sort(1), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (name == smtlib::BVNEGO && param_sorts.size() == 1 && param_sorts[0]->is_bitvec_sort()) {
+            return make_fun_symbol(name, {}, param_sorts, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (is_bv_overflow_bin(name) && param_sorts.size() == 2 && param_sorts[0]->is_bitvec_sort()) {
+            return make_fun_symbol(name, {}, param_sorts, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if ((name == smtlib::BV2NAT || name == smtlib::UBV_TO_INT || name == smtlib::SBV_TO_INT) &&
+            param_sorts.size() == 1 && param_sorts[0]->is_bitvec_sort()) {
+            if (!int_sort_) {
+                SortSymbol* int_sym = declare_internal_sort(smtlib::INT, 0,
+                    SortSymbol::FLAG_INTERNAL | SortSymbol::FLAG_NUMERIC | SortSymbol::FLAG_INFINITE);
+                int_sort_ = get_sort(int_sym, {}, {});
+            }
+            return make_fun_symbol(name, {}, param_sorts, int_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (name == smtlib::INTAND && param_sorts.size() >= 2 && param_sorts[0]->is_int_sort()) {
+            Sort* i2[2] = {int_sort_, int_sort_};
+            return make_fun_symbol(name, {}, i2, int_sort_, {}, nullptr, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        }
+        if ((name == smtlib::INTPOW2 || name == smtlib::INTLOG2) && param_sorts.size() == 1 && param_sorts[0]->is_int_sort()) {
+            return make_fun_symbol(name, {}, param_sorts, int_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+
+        // 8. User-declared function symbols
+        if (FunctionSymbol* fs = lookup_declared_fun(name)) {
+            if (fs->num_params() == param_sorts.size() &&
+                (!ret_sort || fs->return_sort()->equals_sort(ret_sort))) {
+                return fs;
+            }
+        }
+
+        // 9. Parametric datatype constructor (with or without explicit (as ... (List Int)))
+        if (ret_sort && ret_sort->is_datatype_sort()) {
+            Sort* rs = ret_sort->real_sort();
+            SortSymbol* dsym = rs->symbol();
+            const auto& ctors = dsym->dt_constructors();
+            for (size_t ci = 0; ci < ctors.size(); ++ci) {
+                if (ctors[ci].name == name && ctors[ci].selector_sorts.size() == param_sorts.size()) {
+                    return instantiate_dt_constructor(dsym, ci, rs->args());
+                }
+            }
+        }
+        // 10. Parametric datatype selector (explicitly typed by its datatype argument sort)
+        if (param_sorts.size() == 1 && param_sorts[0]->is_datatype_sort()) {
+            Sort* rs = param_sorts[0]->real_sort();
+            SortSymbol* dsym = rs->symbol();
+            const auto& ctors = dsym->dt_constructors();
+            for (size_t ci = 0; ci < ctors.size(); ++ci) {
+                for (size_t si = 0; si < ctors[ci].selectors.size(); ++si) {
+                    if (ctors[ci].selectors[si] == name) {
+                        return instantiate_dt_selector(dsym, ci, si, rs->args());
+                    }
+                }
+            }
+        }
+        // 10b. Parametric datatype constructor resolved by unifying argument sorts
+        if (const DTCtorRef* cref = dt_ctors_.find_ptr(name)) {
+            SortSymbol* dsym = cref->dt_sym;
+            const auto& c = dsym->dt_constructors()[cref->ctor_idx];
+            if (c.selector_sorts.size() == param_sorts.size()) {
+                std::vector<Sort*> bindings(dsym->num_params(), nullptr);
+                bool ok = true;
+                if (ret_sort && ret_sort->is_datatype_sort() && ret_sort->real_sort()->symbol() == dsym) {
+                    auto rargs = ret_sort->real_sort()->args();
+                    for (size_t i = 0; i < rargs.size() && i < bindings.size(); ++i) bindings[i] = rargs[i]->real_sort();
+                }
+                std::function<bool(Sort*, Sort*)> unify = [&](Sort* pat, Sort* actual) -> bool {
+                    Sort* rs_act = actual->real_sort();
+                    if (pat->symbol()->is_sort_variable()) {
+                        uint32_t pos = pat->symbol()->sort_var_pos();
+                        if (pos >= bindings.size()) return false;
+                        if (!bindings[pos]) {
+                            bindings[pos] = rs_act;
+                            return true;
+                        }
+                        return bindings[pos]->equals_sort(rs_act);
+                    }
+                    Sort* rs_pat = pat->real_sort();
+                    if (rs_pat->symbol() != rs_act->symbol() ||
+                        rs_pat->num_indices() != rs_act->num_indices() ||
+                        rs_pat->num_args() != rs_act->num_args()) {
+                        return false;
+                    }
+                    for (uint32_t i = 0; i < rs_pat->num_indices(); ++i) {
+                        if (rs_pat->indices()[i] != rs_act->indices()[i]) return false;
+                    }
+                    for (uint32_t i = 0; i < rs_pat->num_args(); ++i) {
+                        if (!unify(rs_pat->args()[i], rs_act->args()[i])) return false;
+                    }
+                    return true;
+                };
+                for (size_t i = 0; i < param_sorts.size(); ++i) {
+                    if (!unify(c.selector_sorts[i], param_sorts[i])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                for (Sort* b : bindings) {
+                    if (!b) { ok = false; break; }
+                }
+                if (ok) {
+                    return instantiate_dt_constructor(dsym, cref->ctor_idx, bindings);
+                }
+            }
+        }
+    }
+
+    // 11. User-declared datatype constructor/selector by exact return sort even if overridden name
+    if (FunctionSymbol* fs = lookup_declared_fun(name)) {
+        return fs;
+    }
+
+    throw SMTLIBException("Unknown function symbol: " + std::string(name));
+}
+
+FunctionSymbol* Theory::get_function(std::string_view name, std::span<Sort* const> param_sorts) {
+    return resolve_function(name, {}, nullptr, param_sorts);
+}
+
+FunctionSymbol* Theory::get_function_with_result(std::string_view name,
+                                                 std::span<const std::string_view> indices,
+                                                 Sort* result_sort,
+                                                 std::span<Sort* const> param_sorts) {
+    return resolve_function(name, indices, result_sort, param_sorts);
+}
+
+ApplicationTerm* Theory::term(FunctionSymbol* fun, std::span<Term* const> params) {
+    uint32_t h = hash_terms(fun->hash_code(), params);
+    auto& bucket = term_cache_[h];
+    for (Term* t : bucket) {
+        if (t->is_application()) {
+            auto* app = t->as_app();
+            if (app->function() == fun && app->num_params() == params.size()) {
+                bool eq = true;
+                for (size_t i = 0; i < params.size(); ++i) {
+                    if (app->param(i) != params[i]) { eq = false; break; }
+                }
+                if (eq) return app;
+            }
+        }
+    }
+    Term** arr = alloc_term_array(params);
+    auto* app = arena_.create<ApplicationTerm>(next_term_id_++, fun, std::span<Term* const>(arr, params.size()), h);
+    bucket.push_back(app);
+    return app;
+}
+
+ApplicationTerm* Theory::term(FunctionSymbol* fun, Term* a) {
+    Term* p[1] = {a};
+    return term(fun, p);
+}
+ApplicationTerm* Theory::term(FunctionSymbol* fun, Term* a, Term* b) {
+    Term* p[2] = {a, b};
+    return term(fun, p);
+}
+ApplicationTerm* Theory::term(FunctionSymbol* fun, Term* a, Term* b, Term* c) {
+    Term* p[3] = {a, b, c};
+    return term(fun, p);
+}
+
+Term* Theory::term(std::string_view name, std::span<Term* const> params) {
+    return term(name, {}, nullptr, params);
+}
+
+Term* Theory::term(std::string_view name, std::span<const std::string_view> indices,
+                   Sort* return_sort, std::span<Term* const> params) {
+    // Handle indexed bitvector literal (_ bvN width)
+    if (indices.size() == 1 && params.empty() && name.size() >= 3 && name.substr(0, 2) == "bv") {
+        bool all_digits = true;
+        for (size_t i = 2; i < name.size(); ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(name[i]))) { all_digits = false; break; }
+        }
+        if (all_digits) {
+            uint32_t w = static_cast<uint32_t>(std::stoul(std::string(indices[0])));
+            BigInt val(name.substr(2));
+            return bitvec_const(val, w);
+        }
+    }
+
+    std::vector<Sort*> ps;
+    ps.reserve(params.size());
+    for (Term* p : params) ps.push_back(p->sort()->real_sort());
+
+    FunctionSymbol* fs = resolve_function(name, indices, return_sort, ps);
+
+    // Promote mixed Int/Real operands if needed (in IRA)
+    if (params.empty()) {
+        return term(fs);
+    }
+
+    std::vector<Term*> args(params.begin(), params.end());
+    if (fs->is_intern()) {
+        if (name == smtlib::EQUALS || name == smtlib::DISTINCT) {
+            Sort* target = fs->param_sorts()[0];
+            if (is_ira() && target->is_real_sort()) {
+                for (Term*& a : args) {
+                    if (a->sort()->is_int_sort()) a = promote_to_real(a);
+                }
+            }
+        } else if (name == smtlib::ITE && args.size() == 3) {
+            Sort* target = fs->return_sort();
+            if (is_ira() && target->is_real_sort()) {
+                if (args[1]->sort()->is_int_sort()) args[1] = promote_to_real(args[1]);
+                if (args[2]->sort()->is_int_sort()) args[2] = promote_to_real(args[2]);
+            }
+        } else if (is_arith_poly_name(name)) {
+            Sort* target = fs->param_sorts()[0];
+            if (target->is_real_sort()) {
+                for (Term*& a : args) {
+                    if (a->sort()->is_int_sort()) a = promote_to_real(a);
+                }
+            }
+        }
+    } else if (is_ira()) {
+        // User-declared/defined function taking Real parameter given Int argument
+        for (size_t i = 0; i < args.size() && i < fs->num_params(); ++i) {
+            if (fs->param_sorts()[i]->is_real_sort() && args[i]->sort()->is_int_sort()) {
+                args[i] = promote_to_real(args[i]);
+            }
+        }
+    }
+
+    // Check parameter sort compatibility for non-associative / non-chainable / binary symbols
+    if (fs->is_left_assoc() && args.size() > 2) {
+        return term(fs, args);
+    }
+    if (fs->is_right_assoc() && args.size() > 2) {
+        return term(fs, args);
+    }
+    if ((fs->is_chainable() || fs->is_pairwise()) && args.size() >= 2) {
+        return term(fs, args);
+    }
+    if (args.size() != fs->num_params()) {
+        throw SMTLIBException("Wrong number of arguments for function " + std::string(name) +
+                              ": expected " + std::to_string(fs->num_params()) +
+                              ", got " + std::to_string(args.size()));
+    }
+    return term(fs, args);
+}
+
+// Logical builders
+Term* Theory::mk_not(Term* a) {
+    if (a == true_term_) return false_term_;
+    if (a == false_term_) return true_term_;
+    if (a->is_application() && a->as_app()->function() == not_fun_) {
+        return a->as_app()->param(0);
+    }
+    return term(not_fun_, a);
+}
+
+Term* Theory::mk_and(std::span<Term* const> args) {
+    std::vector<Term*> flat;
+    flat.reserve(args.size());
+    for (Term* a : args) {
+        if (a == false_term_) return false_term_;
+        if (a == true_term_) continue;
+        if (a->is_application() && a->as_app()->function() == and_fun_) {
+            for (Term* sub : a->as_app()->parameters()) flat.push_back(sub);
+        } else {
+            flat.push_back(a);
+        }
+    }
+    if (flat.empty()) return true_term_;
+    if (flat.size() == 1) return flat[0];
+    return term(and_fun_, flat);
+}
+
+Term* Theory::mk_and(Term* a, Term* b) {
+    Term* p[2] = {a, b};
+    return mk_and(p);
+}
+
+Term* Theory::mk_or(std::span<Term* const> args) {
+    std::vector<Term*> flat;
+    flat.reserve(args.size());
+    for (Term* a : args) {
+        if (a == true_term_) return true_term_;
+        if (a == false_term_) continue;
+        if (a->is_application() && a->as_app()->function() == or_fun_) {
+            for (Term* sub : a->as_app()->parameters()) flat.push_back(sub);
+        } else {
+            flat.push_back(a);
+        }
+    }
+    if (flat.empty()) return false_term_;
+    if (flat.size() == 1) return flat[0];
+    return term(or_fun_, flat);
+}
+
+Term* Theory::mk_or(Term* a, Term* b) {
+    Term* p[2] = {a, b};
+    return mk_or(p);
+}
+
+Term* Theory::mk_implies(std::span<Term* const> args) {
+    if (args.empty()) return true_term_;
+    if (args.size() == 1) return args[0];
+    return term(implies_fun_, args);
+}
+
+Term* Theory::mk_implies(Term* a, Term* b) {
+    if (a == false_term_ || b == true_term_) return true_term_;
+    if (a == true_term_) return b;
+    if (b == false_term_) return mk_not(a);
+    return term(implies_fun_, a, b);
+}
+
+Term* Theory::mk_xor(std::span<Term* const> args) {
+    if (args.size() == 1) return args[0];
+    return term(xor_fun_, args);
+}
+
+Term* Theory::mk_xor(Term* a, Term* b) {
+    if (a == b) return false_term_;
+    if (a == false_term_) return b;
+    if (b == false_term_) return a;
+    if (a == true_term_) return mk_not(b);
+    if (b == true_term_) return mk_not(a);
+    return term(xor_fun_, a, b);
+}
+
+Term* Theory::mk_eq(Term* a, Term* b) {
+    if (a == b) return true_term_;
+    Sort* s = a->sort()->real_sort();
+    if (!b->sort()->equals_sort(s)) {
+        if (is_ira() && s->is_numeric_sort() && b->sort()->is_numeric_sort()) {
+            a = promote_to_real(a);
+            b = promote_to_real(b);
+            s = real_sort_;
+        }
+    }
+    return term(get_equals_fun(s), a, b);
+}
+
+Term* Theory::mk_distinct(std::span<Term* const> args) {
+    if (args.size() < 2) return true_term_;
+    Sort* s = args[0]->sort()->real_sort();
+    return term(get_distinct_fun(s), args);
+}
+
+Term* Theory::mk_ite(Term* cond, Term* t, Term* e) {
+    if (cond == true_term_) return t;
+    if (cond == false_term_) return e;
+    if (t == e) return t;
+    Sort* s = t->sort()->real_sort();
+    if (!e->sort()->equals_sort(s) && is_ira() && s->is_numeric_sort() && e->sort()->is_numeric_sort()) {
+        t = promote_to_real(t);
+        e = promote_to_real(e);
+        s = real_sort_;
+    }
+    return term(get_ite_fun(s), cond, t, e);
+}
+
+// Constants
+ConstantTerm* Theory::numeral(const BigInt& val, Sort* sort) {
+    Sort* s = sort ? sort->real_sort() : (int_sort_ ? int_sort_ : real_sort_);
+    if (!s) throw SMTLIBException("No numeric sort declared");
+    Rational r = Rational::value_of(val);
+    uint32_t h = hash_utils::hash_jenkins_pair(r.hash_code(), s->hash_code() ^ 0x1111u);
+    auto& bucket = term_cache_[h];
+    for (Term* t : bucket) {
+        if (t->is_constant()) {
+            auto* c = t->as_const();
+            if (c->const_kind() == ConstantKind::Numeral && c->sort() == s && c->rational() == r) {
+                return c;
+            }
+        }
+    }
+    std::string_view raw = intern_string(val.to_string());
+    const_pool_.emplace_back(next_term_id_++, ConstantKind::Numeral, std::move(r), raw, s, h);
+    ConstantTerm* c = &const_pool_.back();
+    bucket.push_back(c);
+    return c;
+}
+
+ConstantTerm* Theory::numeral(int64_t val, Sort* sort) {
+    Sort* s = sort ? sort->real_sort() : (int_sort_ ? int_sort_ : real_sort_);
+    if (!s) throw SMTLIBException("No numeric sort declared");
+    Rational r = Rational::value_of(val, 1);
+    uint32_t h = hash_utils::hash_jenkins_pair(r.hash_code(), s->hash_code() ^ 0x1111u);
+    auto& bucket = term_cache_[h];
+    for (Term* t : bucket) {
+        if (t->is_constant()) {
+            auto* c = t->as_const();
+            if (c->const_kind() == ConstantKind::Numeral && c->sort() == s && c->rational() == r) {
+                return c;
+            }
+        }
+    }
+    std::string_view raw = intern_string(std::to_string(val));
+    const_pool_.emplace_back(next_term_id_++, ConstantKind::Numeral, std::move(r), raw, s, h);
+    ConstantTerm* c = &const_pool_.back();
+    bucket.push_back(c);
+    return c;
+}
+
+ConstantTerm* Theory::numeral(std::string_view val, Sort* sort) {
+    return numeral(BigInt(val), sort);
+}
+
+ConstantTerm* Theory::decimal(std::string_view val) {
+    if (!real_sort_) throw SMTLIBException("Real sort not declared");
+    Rational r = Rational::from_decimal_string(val);
+    std::string_view raw = intern_string(val);
+    uint32_t h = hash_utils::hash_jenkins_pair(r.hash_code(), real_sort_->hash_code() ^ 0x2222u);
+    auto& bucket = term_cache_[h];
+    for (Term* t : bucket) {
+        if (t->is_constant()) {
+            auto* c = t->as_const();
+            if (c->const_kind() == ConstantKind::Decimal && c->sort() == real_sort_ &&
+                c->rational() == r && c->raw_string() == raw) {
+                return c;
+            }
+        }
+    }
+    const_pool_.emplace_back(next_term_id_++, ConstantKind::Decimal, std::move(r), raw, real_sort_, h);
+    ConstantTerm* c = &const_pool_.back();
+    bucket.push_back(c);
+    return c;
+}
+
+ConstantTerm* Theory::constant(const Rational& val, Sort* sort) {
+    if (!val.is_rational()) {
+        throw SMTLIBException("Cannot create constant term from infinite/NaN rational");
+    }
+    Sort* s = sort->real_sort();
+    if (!s->is_numeric_sort()) {
+        throw SMTLIBException("Rational constant requires numeric sort");
+    }
+    if (s->is_int_sort() && !val.is_integral()) {
+        throw SMTLIBException("Non-integral rational cannot have sort Int");
+    }
+    uint32_t h = hash_utils::hash_jenkins_pair(val.hash_code(), s->hash_code() ^ 0x3333u);
+    auto& bucket = term_cache_[h];
+    for (Term* t : bucket) {
+        if (t->is_constant()) {
+            auto* c = t->as_const();
+            if (c->const_kind() == ConstantKind::RationalVal && c->sort() == s && c->rational() == val) {
+                return c;
+            }
+        }
+    }
+    const_pool_.emplace_back(next_term_id_++, ConstantKind::RationalVal, val, std::string_view{}, s, h);
+    ConstantTerm* c = &const_pool_.back();
+    bucket.push_back(c);
+    return c;
+}
+
+ConstantTerm* Theory::bitvec_const(const BigInt& val, uint32_t width) {
+    Sort* s = get_bitvec_sort(width);
+    BigInt mod = BigInt::pow2(width);
+    BigInt norm = BigInt::smt_mod(val, mod);
+    Rational r = Rational::value_of(norm);
+    uint32_t h = hash_utils::hash_jenkins_pair(r.hash_code(), s->hash_code() ^ 0x4444u);
+    auto& bucket = term_cache_[h];
+    for (Term* t : bucket) {
+        if (t->is_constant()) {
+            auto* c = t->as_const();
+            if (c->const_kind() == ConstantKind::BitVec && c->sort() == s && c->rational() == r) {
+                return c;
+            }
+        }
+    }
+    std::string_view raw = intern_string(norm.to_string());
+    const_pool_.emplace_back(next_term_id_++, ConstantKind::BitVec, std::move(r), raw, s, h);
+    ConstantTerm* c = &const_pool_.back();
+    bucket.push_back(c);
+    return c;
+}
+
+ConstantTerm* Theory::binary(std::string_view bin_str) {
+    std::string_view bits = bin_str;
+    if (bits.starts_with("#b") || bits.starts_with("#B")) bits.remove_prefix(2);
+    uint32_t width = static_cast<uint32_t>(bits.size());
+    BigInt val(bits, 2);
+    return bitvec_const(val, width);
+}
+
+ConstantTerm* Theory::hexadecimal(std::string_view hex_str) {
+    std::string_view hex = hex_str;
+    if (hex.starts_with("#x") || hex.starts_with("#X")) hex.remove_prefix(2);
+    uint32_t width = static_cast<uint32_t>(hex.size()) * 4u;
+    BigInt val(hex, 16);
+    return bitvec_const(val, width);
+}
+
+ConstantTerm* Theory::string_lit(std::string_view content) {
+    if (!string_sort_) {
+        SortSymbol* ssym = declare_internal_sort("String", 0, SortSymbol::FLAG_INTERNAL | SortSymbol::FLAG_INFINITE);
+        string_sort_ = get_sort(ssym, {}, {});
+    }
+    std::string_view raw = intern_string(content);
+    uint32_t h = hash_utils::hash_jenkins_pair(hash_utils::hash_string(raw), string_sort_->hash_code() ^ 0x5555u);
+    auto& bucket = term_cache_[h];
+    for (Term* t : bucket) {
+        if (t->is_constant()) {
+            auto* c = t->as_const();
+            if (c->const_kind() == ConstantKind::String && c->raw_string() == raw) {
+                return c;
+            }
+        }
+    }
+    const_pool_.emplace_back(next_term_id_++, ConstantKind::String, Rational::zero(), raw, string_sort_, h);
+    ConstantTerm* c = &const_pool_.back();
+    bucket.push_back(c);
+    return c;
+}
+
+TermVariable* Theory::create_term_variable(std::string_view name, Sort* sort) {
+    std::string_view iname = intern_string(name);
+    Sort* rs = sort->real_sort();
+    uint32_t h = hash_utils::hash_jenkins_pair(hash_utils::hash_string(iname), rs->hash_code() ^ 0x6666u);
+    auto& bucket = tv_cache_[h];
+    for (TermVariable* tv : bucket) {
+        if (tv->name() == iname && tv->sort() == rs) return tv;
+    }
+    auto* tv = arena_.create<TermVariable>(next_term_id_++, iname, rs, h);
+    bucket.push_back(tv);
+    return tv;
+}
+
+TermVariable* Theory::create_fresh_term_variable(std::string_view prefix, Sort* sort) {
+    std::string name = std::string(prefix) + "." + std::to_string(next_fresh_var_id_++);
+    return create_term_variable(name, sort);
+}
+
+LetTerm* Theory::let(std::span<TermVariable* const> vars, std::span<Term* const> values, Term* body) {
+    if (vars.size() != values.size()) throw SMTLIBException("let vars/values size mismatch");
+    uint32_t h = hash_terms(hash_utils::hash_jenkins(body->hash_code(), 0x7777u), values);
+    for (TermVariable* v : vars) h = hash_utils::hash_jenkins(h, v->hash_code());
+    auto& bucket = let_cache_[h];
+    for (LetTerm* lt : bucket) {
+        if (lt->subterm() == body && lt->variables().size() == vars.size()) {
+            bool eq = true;
+            for (size_t i = 0; i < vars.size(); ++i) {
+                if (lt->variables()[i] != vars[i] || lt->values()[i] != values[i]) { eq = false; break; }
+            }
+            if (eq) return lt;
+        }
+    }
+    TermVariable** varr = alloc_var_array(vars);
+    Term** tarr = alloc_term_array(values);
+    auto* lt = arena_.create<LetTerm>(next_term_id_++,
+                                      std::span<TermVariable* const>(varr, vars.size()),
+                                      std::span<Term* const>(tarr, values.size()),
+                                      body, h);
+    bucket.push_back(lt);
+    return lt;
+}
+
+QuantifiedFormula* Theory::quantified_formula(int quant, std::span<TermVariable* const> vars, Term* body) {
+    if (!body->sort()->is_bool_sort()) throw SMTLIBException("Quantifier body must have sort Bool");
+    uint32_t h = hash_utils::hash_jenkins_pair(static_cast<uint32_t>(quant), body->hash_code() ^ 0x8888u);
+    for (TermVariable* v : vars) h = hash_utils::hash_jenkins(h, v->hash_code());
+    auto& bucket = term_cache_[h];
+    for (Term* t : bucket) {
+        if (t->is_quantified()) {
+            auto* q = t->as_quant();
+            if (q->quantifier() == quant && q->subformula() == body && q->variables().size() == vars.size()) {
+                bool eq = true;
+                for (size_t i = 0; i < vars.size(); ++i) {
+                    if (q->variables()[i] != vars[i]) { eq = false; break; }
+                }
+                if (eq) return q;
+            }
+        }
+    }
+    TermVariable** varr = alloc_var_array(vars);
+    auto* q = arena_.create<QuantifiedFormula>(next_term_id_++, quant,
+                                               std::span<TermVariable* const>(varr, vars.size()),
+                                               body, bool_sort_, h);
+    bucket.push_back(q);
+    return q;
+}
+
+QuantifiedFormula* Theory::forall(std::span<TermVariable* const> vars, Term* body) {
+    return quantified_formula(QuantifiedFormula::FORALL, vars, body);
+}
+
+QuantifiedFormula* Theory::exists(std::span<TermVariable* const> vars, Term* body) {
+    return quantified_formula(QuantifiedFormula::EXISTS, vars, body);
+}
+
+AnnotatedTerm* Theory::annotated_term(std::span<const Annotation> annots, Term* subterm) {
+    uint32_t h = hash_utils::hash_jenkins_pair(subterm->hash_code(), 0x9999u);
+    std::vector<Annotation> copy(annots.begin(), annots.end());
+    for (auto& a : copy) {
+        a.key = intern_string(a.key);
+        h = hash_utils::hash_jenkins(h, hash_utils::hash_string(a.key));
+    }
+    annot_vec_pool_.push_back(std::move(copy));
+    const auto& stored = annot_vec_pool_.back();
+    annot_pool_.emplace_back(next_term_id_++, std::span<const Annotation>(stored.data(), stored.size()), subterm, h);
+    return &annot_pool_.back();
+}
+
+LambdaTerm* Theory::lambda(std::span<TermVariable* const> vars, Term* body) {
+    // Build array/function sort if 1 arg (basic support)
+    Sort* s = body->sort();
+    if (vars.size() == 1) {
+        s = get_array_sort(vars[0]->sort(), body->sort());
+    }
+    uint32_t h = hash_utils::hash_jenkins_pair(body->hash_code(), 0xaaaau);
+    for (TermVariable* v : vars) h = hash_utils::hash_jenkins(h, v->hash_code());
+    TermVariable** varr = alloc_var_array(vars);
+    return arena_.create<LambdaTerm>(next_term_id_++, std::span<TermVariable* const>(varr, vars.size()), body, s, h);
+}
+
+MatchTerm* Theory::match(Term* data_term, std::span<const MatchTerm::Case> cases) {
+    if (cases.empty()) throw SMTLIBException("match requires at least one case");
+    Sort* s = cases[0].body->sort();
+    uint32_t h = hash_utils::hash_jenkins_pair(data_term->hash_code(), 0xbbbbu);
+    std::vector<MatchTerm::Case> copy(cases.begin(), cases.end());
+    for (const auto& c : copy) {
+        h = hash_utils::hash_jenkins(h, c.body->hash_code());
+    }
+    match_case_pool_.push_back(std::move(copy));
+    const auto& stored = match_case_pool_.back();
+    match_pool_.emplace_back(next_term_id_++, data_term, std::span<const MatchTerm::Case>(stored.data(), stored.size()), s, h);
+    return &match_pool_.back();
+}
+
+bool Theory::is_neg_constant(const Term* t) noexcept {
+    if (t->is_constant()) return t->as_const()->rational().is_negative();
+    if (t->is_application() && t->as_app()->function()->name() == smtlib::MINUS &&
+        t->as_app()->num_params() == 1 && t->as_app()->param(0)->is_constant()) {
+        return true;
+    }
+    return false;
+}
+
+void Theory::declare_proof_symbols() {
+    // Registered dynamically by proof rules / proof checker
+}
+
+namespace {
+
+bool is_numeric_constant_term(const Term* t) {
+    if (!t) return false;
+    while (t->is_annotated()) t = t->as_annot()->subterm();
+    if (t->is_constant()) return t->sort()->is_numeric_sort();
+    if (t->is_application()) {
+        const ApplicationTerm* a = t->as_app();
+        std::string_view n = a->function()->name();
+        if (n == smtlib::MINUS && a->num_params() == 1) {
+            return is_numeric_constant_term(a->param(0));
+        }
+        if ((n == smtlib::PLUS || n == smtlib::MINUS || n == smtlib::MUL || n == smtlib::DIVIDE) &&
+            a->num_params() >= 2) {
+            for (Term* p : a->parameters()) {
+                if (!is_numeric_constant_term(p)) return false;
+            }
+            return true;
+        }
+        if (n == smtlib::TO_REAL && a->num_params() == 1) {
+            return is_numeric_constant_term(a->param(0));
+        }
+    }
+    return false;
+}
+
+bool eval_numeric_constant_term(const Term* t, Rational& out) {
+    if (!t) return false;
+    while (t->is_annotated()) t = t->as_annot()->subterm();
+    if (t->is_constant() && t->sort()->is_numeric_sort()) {
+        out = t->as_const()->rational();
+        return true;
+    }
+    if (t->is_application()) {
+        const ApplicationTerm* a = t->as_app();
+        std::string_view n = a->function()->name();
+        if (n == smtlib::MINUS && a->num_params() == 1) {
+            Rational v;
+            if (!eval_numeric_constant_term(a->param(0), v)) return false;
+            out = -v;
+            return true;
+        }
+        if (n == smtlib::PLUS && a->num_params() >= 2) {
+            Rational acc = Rational::zero();
+            for (Term* p : a->parameters()) {
+                Rational v;
+                if (!eval_numeric_constant_term(p, v)) return false;
+                acc = acc.add(v);
+            }
+            out = acc;
+            return true;
+        }
+        if (n == smtlib::MINUS && a->num_params() >= 2) {
+            Rational acc;
+            if (!eval_numeric_constant_term(a->param(0), acc)) return false;
+            for (uint32_t i = 1; i < a->num_params(); ++i) {
+                Rational v;
+                if (!eval_numeric_constant_term(a->param(i), v)) return false;
+                acc = acc.sub(v);
+            }
+            out = acc;
+            return true;
+        }
+        if (n == smtlib::MUL && a->num_params() >= 2) {
+            Rational acc = Rational::one();
+            for (Term* p : a->parameters()) {
+                Rational v;
+                if (!eval_numeric_constant_term(p, v)) return false;
+                acc = acc.mul(v);
+            }
+            out = acc;
+            return true;
+        }
+        if (n == smtlib::DIVIDE && a->num_params() == 2) {
+            Rational l, r;
+            if (!eval_numeric_constant_term(a->param(0), l) ||
+                !eval_numeric_constant_term(a->param(1), r) || r.is_zero()) return false;
+            out = l / r;
+            return true;
+        }
+        if (n == smtlib::TO_REAL && a->num_params() == 1) {
+            return eval_numeric_constant_term(a->param(0), out);
+        }
+    }
+    return false;
+}
+
+bool collect_dl_linear(const Term* t, const Rational& scale,
+                       std::unordered_map<const Term*, Rational>& coeffs, bool& saw_unsupported) {
+    if (!t) return false;
+    while (t->is_annotated()) t = t->as_annot()->subterm();
+    if (t->is_constant()) return true;
+    if (t->is_application()) {
+        const ApplicationTerm* a = t->as_app();
+        std::string_view n = a->function()->name();
+        if (a->function()->is_intern()) {
+            if (n == smtlib::PLUS) {
+                for (Term* p : a->parameters()) {
+                    if (!collect_dl_linear(p, scale, coeffs, saw_unsupported)) return false;
+                }
+                return true;
+            }
+            if (n == smtlib::MINUS) {
+                if (a->num_params() == 1) {
+                    return collect_dl_linear(a->param(0), -scale, coeffs, saw_unsupported);
+                }
+                if (a->num_params() >= 2) {
+                    if (!collect_dl_linear(a->param(0), scale, coeffs, saw_unsupported)) return false;
+                    for (uint32_t i = 1; i < a->num_params(); ++i) {
+                        if (!collect_dl_linear(a->param(i), -scale, coeffs, saw_unsupported)) return false;
+                    }
+                    return true;
+                }
+            }
+            if (n == smtlib::MUL) {
+                Rational c = Rational::one();
+                const Term* nonconst = nullptr;
+                for (Term* p : a->parameters()) {
+                    Rational v;
+                    if (eval_numeric_constant_term(p, v)) {
+                        c = c.mul(v);
+                    } else if (!nonconst) {
+                        nonconst = p;
+                    } else {
+                        saw_unsupported = true;
+                        return false;
+                    }
+                }
+                if (!nonconst) return true;
+                return collect_dl_linear(nonconst, scale * c, coeffs, saw_unsupported);
+            }
+            if (n == smtlib::TO_REAL && a->num_params() == 1) {
+                return collect_dl_linear(a->param(0), scale, coeffs, saw_unsupported);
+            }
+            if (n == smtlib::ITE || n == smtlib::DIV || n == smtlib::MOD ||
+                n == smtlib::ABS || n == smtlib::DIVIDE) {
+                Rational v;
+                if (eval_numeric_constant_term(t, v)) return true;
+                if (n == smtlib::ITE) {
+                    // Atomic ITE term in DL comparison
+                    coeffs[t] = coeffs[t].add(scale);
+                    return true;
+                }
+                saw_unsupported = true;
+                return false;
+            }
+        }
+    }
+    coeffs[t] = coeffs[t].add(scale);
+    return true;
+}
+
+void check_dl_atom(const Term* lhs, const Term* rhs, std::string_view logic_name, std::string_view op) {
+    std::unordered_map<const Term*, Rational> coeffs;
+    bool unsupported = false;
+    if (!collect_dl_linear(lhs, Rational::one(), coeffs, unsupported) ||
+        !collect_dl_linear(rhs, -Rational::one(), coeffs, unsupported)) {
+        throw SMTLIBException("Expression in '" + std::string(op) + "' violates difference logic " +
+                              std::string(logic_name));
+    }
+    int pos_cnt = 0, neg_cnt = 0;
+    for (const auto& [t, c] : coeffs) {
+        if (c.is_zero()) continue;
+        if (c == Rational::one()) ++pos_cnt;
+        else if (c == -Rational::one()) ++neg_cnt;
+        else {
+            throw SMTLIBException("Non-unit coefficient in '" + std::string(op) +
+                                  "' violates difference logic " + std::string(logic_name));
+        }
+    }
+    if (pos_cnt > 1 || neg_cnt > 1) {
+        throw SMTLIBException("Constraint in '" + std::string(op) +
+                              "' is not of difference-logic form (x - y op c) in logic " +
+                              std::string(logic_name));
+    }
+}
+
+void validate_sort_impl(const Logics& l, Sort* s, std::string_view context,
+                        const std::unordered_set<std::string_view>* allowed_dt_names,
+                        const std::unordered_set<const Sort*>* allowed_sort_vars,
+                        std::unordered_set<const Sort*>& seen) {
+    if (!s) return;
+    if (allowed_sort_vars && allowed_sort_vars->count(s)) return;
+    if (s->symbol()->is_sort_variable()) return;
+    s = s->real_sort();
+    if (!seen.insert(s).second) return;
+
+    std::string_view sname = s->name();
+    if (sname == "String" || sname == "RegLan" || sname == "FloatingPoint" || sname == "RoundingMode") {
+        throw SMTLIBException("Unsupported sort '" + s->to_string() + "' in " + std::string(context) +
+                              " (logic " + l.name() + ")");
+    }
+    if (allowed_dt_names && allowed_dt_names->count(sname)) {
+        for (Sort* a : s->args()) {
+            validate_sort_impl(l, a, context, allowed_dt_names, allowed_sort_vars, seen);
+        }
+        return;
+    }
+
+    if (s->is_bool_sort() && s->symbol()->is_internal()) return;
+    if (s->is_int_sort() && s->symbol()->is_internal()) {
+        if (!l.is_has_integers()) {
+            throw SMTLIBException("Sort 'Int' is not allowed in logic " + l.name() +
+                                  " (" + std::string(context) + ")");
+        }
+        return;
+    }
+    if (s->is_real_sort() && s->symbol()->is_internal()) {
+        if (!l.is_has_reals()) {
+            throw SMTLIBException("Sort 'Real' is not allowed in logic " + l.name() +
+                                  " (" + std::string(context) + ")");
+        }
+        return;
+    }
+    if (s->is_array_sort()) {
+        if (!l.is_array()) {
+            throw SMTLIBException("Array sort '" + s->to_string() + "' is not allowed in logic " + l.name() +
+                                  " (" + std::string(context) + ")");
+        }
+        for (Sort* a : s->args()) {
+            validate_sort_impl(l, a, context, allowed_dt_names, allowed_sort_vars, seen);
+        }
+        return;
+    }
+    if (s->is_bitvec_sort()) {
+        if (!l.is_bit_vector()) {
+            throw SMTLIBException("BitVec sort '" + s->to_string() + "' is not allowed in logic " + l.name() +
+                                  " (" + std::string(context) + ")");
+        }
+        return;
+    }
+    if (s->is_datatype_sort()) {
+        if (!l.is_datatype()) {
+            throw SMTLIBException("Datatype sort '" + s->to_string() + "' is not allowed in logic " + l.name() +
+                                  " (" + std::string(context) + ")");
+        }
+        for (Sort* a : s->args()) {
+            validate_sort_impl(l, a, context, allowed_dt_names, allowed_sort_vars, seen);
+        }
+        return;
+    }
+    // Uninterpreted / parametric sort
+    if (s->num_args() > 0 && !l.is_uf()) {
+        throw SMTLIBException("Parametric sort '" + s->to_string() + "' is not allowed in logic " + l.name() +
+                              " (" + std::string(context) + ")");
+    }
+    if (s->num_args() == 0 && !l.is_uf() && !l.is_array()) {
+        throw SMTLIBException("Uninterpreted sort '" + s->to_string() + "' is not allowed in logic " + l.name() +
+                              " (" + std::string(context) + ")");
+    }
+    for (Sort* a : s->args()) {
+        validate_sort_impl(l, a, context, allowed_dt_names, allowed_sort_vars, seen);
+    }
+}
+
+} // namespace
+
+void Theory::validate_sort_for_logic(Sort* s, std::string_view context) const {
+    if (!has_logic_ || !s) return;
+    std::unordered_set<const Sort*> seen;
+    validate_sort_impl(logic_, s, context, nullptr, nullptr, seen);
+}
+
+void Theory::validate_fun_decl_for_logic(std::string_view name, std::span<Sort* const> param_sorts,
+                                         Sort* return_sort) const {
+    if (!has_logic_) return;
+    std::string ctx = "declare-fun " + std::string(name);
+    for (Sort* ps : param_sorts) {
+        validate_sort_for_logic(ps, ctx);
+    }
+    validate_sort_for_logic(return_sort, ctx);
+    if (!param_sorts.empty() && !logic_.is_uf()) {
+        throw SMTLIBException("Uninterpreted function '" + std::string(name) +
+                              "' of arity " + std::to_string(param_sorts.size()) +
+                              " is not allowed in logic " + logic_.name());
+    }
+}
+
+void Theory::validate_datatype_for_logic(const std::vector<RawDatatypeDecl>& decls) const {
+    if (!has_logic_) return;
+    if (!logic_.is_datatype()) {
+        throw SMTLIBException("Datatype declarations are not allowed in logic " + logic_.name());
+    }
+    std::unordered_set<std::string_view> dt_names;
+    for (const auto& d : decls) dt_names.insert(d.name);
+    for (const auto& d : decls) {
+        std::unordered_set<const Sort*> params(d.sort_params.begin(), d.sort_params.end());
+        std::unordered_set<const Sort*> seen;
+        std::string ctx = "declare-datatypes " + d.name;
+        for (const auto& c : d.ctors) {
+            for (Sort* ss : c.selector_sorts) {
+                validate_sort_impl(logic_, ss, ctx, &dt_names, &params, seen);
+            }
+        }
+    }
+}
+
+void Theory::validate_term_for_logic(Term* root) const {
+    if (!has_logic_ || !root) return;
+    const Logics& l = logic_;
+    std::unordered_set<const Term*> visited;
+    std::unordered_set<const Sort*> seen_sorts;
+    std::vector<const Term*> stack;
+    stack.push_back(root);
+
+    bool is_pure_dl = l.is_difference_logic() && !l.is_nonlinear_arithmetic() &&
+                      (l.features() & Logics::LA) == 0;
+
+    while (!stack.empty()) {
+        const Term* t = stack.back();
+        stack.pop_back();
+        if (!t || !visited.insert(t).second) continue;
+
+        validate_sort_impl(l, t->sort(), "term", nullptr, nullptr, seen_sorts);
+
+        if (t->is_annotated()) {
+            stack.push_back(t->as_annot()->subterm());
+            continue;
+        }
+        if (t->is_quantified()) {
+            if (!l.is_quantified()) {
+                throw SMTLIBException("Quantifiers are not allowed in quantifier-free logic " + l.name());
+            }
+            const QuantifiedFormula* q = t->as_quant();
+            for (TermVariable* v : q->variables()) {
+                validate_sort_impl(l, v->sort(), "quantifier binder", nullptr, nullptr, seen_sorts);
+            }
+            stack.push_back(q->subformula());
+            continue;
+        }
+        if (t->is_let()) {
+            const LetTerm* lt = t->as_let();
+            for (TermVariable* v : lt->variables()) {
+                validate_sort_impl(l, v->sort(), "let binder", nullptr, nullptr, seen_sorts);
+            }
+            for (Term* val : lt->values()) stack.push_back(val);
+            stack.push_back(lt->subterm());
+            continue;
+        }
+        if (t->is_lambda()) {
+            const LambdaTerm* lm = t->as_lambda();
+            for (TermVariable* v : lm->variables()) {
+                validate_sort_impl(l, v->sort(), "lambda binder", nullptr, nullptr, seen_sorts);
+            }
+            stack.push_back(lm->subterm());
+            continue;
+        }
+        if (t->is_match()) {
+            if (!l.is_datatype()) {
+                throw SMTLIBException("match expression is not allowed in logic " + l.name());
+            }
+            const MatchTerm* mt = t->as_match();
+            stack.push_back(mt->data_term());
+            for (const auto& c : mt->cases()) {
+                for (TermVariable* v : c.vars) {
+                    validate_sort_impl(l, v->sort(), "match pattern", nullptr, nullptr, seen_sorts);
+                }
+                stack.push_back(c.body);
+            }
+            continue;
+        }
+        if (!t->is_application()) continue;
+
+        const ApplicationTerm* app = t->as_app();
+        FunctionSymbol* fs = app->function();
+        std::string_view fname = fs->name();
+        auto params = app->parameters();
+
+        if (fs->is_constructor() || fs->is_selector() || fs->is_tester()) {
+            if (!l.is_datatype()) {
+                throw SMTLIBException("Datatype symbol '" + std::string(fname) +
+                                      "' is not allowed in logic " + l.name());
+            }
+        } else if (fs->is_uninterpreted() && !fs->is_defined() && !fs->is_model_value() &&
+                   fs->num_params() > 0 && !l.is_uf()) {
+            throw SMTLIBException("Uninterpreted function '" + std::string(fname) +
+                                  "' is not allowed in logic " + l.name());
+        } else if (fs->is_intern()) {
+            if (fname == smtlib::SELECT || fname == smtlib::STORE ||
+                fname == smtlib::CONST_SYM || fname == smtlib::DIFF) {
+                if (!l.is_array()) {
+                    throw SMTLIBException("Array operator '" + std::string(fname) +
+                                          "' is not allowed in logic " + l.name());
+                }
+            } else if (fname == smtlib::TO_REAL || fname == smtlib::TO_INT || fname == smtlib::IS_INT) {
+                if (!l.is_ira()) {
+                    throw SMTLIBException("Mixed Int/Real operator '" + std::string(fname) +
+                                          "' is not allowed in logic " + l.name());
+                }
+            } else if (fname == smtlib::DIV || fname == smtlib::MOD ||
+                       fname == smtlib::ABS || fname == smtlib::DIVISIBLE) {
+                if (!l.is_has_integers()) {
+                    throw SMTLIBException("Integer operator '" + std::string(fname) +
+                                          "' is not allowed in logic " + l.name());
+                }
+                if (!l.is_nonlinear_arithmetic() && (fname == smtlib::DIV || fname == smtlib::MOD)) {
+                    for (uint32_t i = 1; i < params.size(); ++i) {
+                        if (!is_numeric_constant_term(params[i])) {
+                            throw SMTLIBException("Nonlinear '" + std::string(fname) +
+                                                  "' is not allowed in logic " + l.name());
+                        }
+                    }
+                }
+                if (is_pure_dl && (fname == smtlib::DIV || fname == smtlib::MOD ||
+                                   fname == smtlib::ABS || fname == smtlib::DIVISIBLE)) {
+                    throw SMTLIBException("Operator '" + std::string(fname) +
+                                          "' is not allowed in difference logic " + l.name());
+                }
+            } else if (fname == smtlib::DIVIDE) {
+                if (!l.is_has_reals()) {
+                    throw SMTLIBException("Real division '/' is not allowed in logic " + l.name());
+                }
+                if (!l.is_nonlinear_arithmetic()) {
+                    for (uint32_t i = 1; i < params.size(); ++i) {
+                        if (!is_numeric_constant_term(params[i])) {
+                            throw SMTLIBException("Nonlinear division '/' is not allowed in logic " + l.name());
+                        }
+                    }
+                }
+            } else if (fname == smtlib::MUL) {
+                if (!l.is_arithmetic()) {
+                    throw SMTLIBException("Arithmetic operator '*' is not allowed in logic " + l.name());
+                }
+                if (!l.is_nonlinear_arithmetic()) {
+                    int nonconst = 0;
+                    for (Term* p : params) {
+                        if (!is_numeric_constant_term(p)) {
+                            ++nonconst;
+                            if (nonconst >= 2) {
+                                throw SMTLIBException("Nonlinear multiplication is not allowed in logic " + l.name());
+                            }
+                        }
+                    }
+                }
+            } else if (is_arith_poly_name(fname)) {
+                if (!l.is_arithmetic()) {
+                    throw SMTLIBException("Arithmetic operator '" + std::string(fname) +
+                                          "' is not allowed in logic " + l.name());
+                }
+                if (is_pure_dl && (fname == smtlib::LEQ || fname == smtlib::LT ||
+                                   fname == smtlib::GEQ || fname == smtlib::GT)) {
+                    for (uint32_t i = 0; i + 1 < params.size(); ++i) {
+                        check_dl_atom(params[i], params[i + 1], l.name(), fname);
+                    }
+                }
+            } else if (is_pure_dl && (fname == smtlib::EQUALS || fname == smtlib::DISTINCT) &&
+                       params.size() >= 2 && params[0]->sort()->is_numeric_sort()) {
+                for (uint32_t i = 0; i + 1 < params.size(); ++i) {
+                    check_dl_atom(params[i], params[i + 1], l.name(), fname);
+                }
+            } else if (is_bv_cmp_name(fname) || is_bv_bin_name(fname) ||
+                       is_bv_unary_name(fname) || is_bv_overflow_bin(fname) ||
+                       fname == smtlib::CONCAT || fname == smtlib::EXTRACT ||
+                       fname == smtlib::REPEAT || fname == smtlib::ZERO_EXTEND ||
+                       fname == smtlib::SIGN_EXTEND || fname == smtlib::ROTATE_LEFT ||
+                       fname == smtlib::ROTATE_RIGHT || fname == smtlib::BVCOMP ||
+                       fname == smtlib::BVNEGO || fname == smtlib::UBV_TO_INT ||
+                       fname == smtlib::SBV_TO_INT || fname == smtlib::INT_TO_BV ||
+                       fname == smtlib::NAT2BV || fname == smtlib::BV2NAT) {
+                if (!l.is_bit_vector()) {
+                    throw SMTLIBException("BitVec operator '" + std::string(fname) +
+                                          "' is not allowed in logic " + l.name());
+                }
+            }
+        }
+
+        for (Term* p : params) stack.push_back(p);
+    }
+}
+
+} // namespace smtinterpol

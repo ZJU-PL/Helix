@@ -1,0 +1,544 @@
+#include "theory/bv/bitblaster.hpp"
+
+#include <algorithm>
+#include <cassert>
+
+namespace smtinterpol::bv {
+
+Bits BitBlaster::bv_const(const BigInt& val, uint32_t width) const {
+    Bits res(width, AIG_FALSE);
+    BigInt u = val;
+    if (u.signum() < 0) {
+        u = u + BigInt::pow2(width);
+    }
+    for (uint32_t i = 0; i < width; ++i) {
+        if (mpz_tstbit(u.raw(), i)) res[i] = AIG_TRUE;
+    }
+    return res;
+}
+
+Bits BitBlaster::bv_var(uint32_t width) {
+    Bits res;
+    res.reserve(width);
+    for (uint32_t i = 0; i < width; ++i) res.push_back(mgr_.mk_var());
+    return res;
+}
+
+BigInt BitBlaster::eval_bits(const Bits& bits, const AigCnfEncoder& enc) const {
+    BigInt val(0);
+    for (uint32_t i = 0; i < bits.size(); ++i) {
+        if (enc.value(bits[i])) {
+            mpz_setbit(val.raw(), i);
+        }
+    }
+    return val;
+}
+
+FastBv BitBlaster::eval_fast_bv(const Bits& bits, const AigCnfEncoder& enc) const {
+    uint32_t w = static_cast<uint32_t>(bits.size());
+    if (w <= 64) {
+        uint64_t val = 0;
+        for (uint32_t i = 0; i < w; ++i) {
+            if (enc.value(bits[i])) val |= (uint64_t(1) << i);
+        }
+        return FastBv::from_u64(val, w);
+    }
+    return FastBv::from_bigint(eval_bits(bits, enc), w);
+}
+
+Bits BitBlaster::bv_not(const Bits& a) {
+    Bits res;
+    res.reserve(a.size());
+    for (AigLit x : a) res.push_back(mgr_.mk_not(x));
+    return res;
+}
+
+Bits BitBlaster::bv_and(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    Bits res;
+    res.reserve(a.size());
+    for (size_t i = 0; i < a.size(); ++i) res.push_back(mgr_.mk_and(a[i], b[i]));
+    return res;
+}
+
+Bits BitBlaster::bv_or(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    Bits res;
+    res.reserve(a.size());
+    for (size_t i = 0; i < a.size(); ++i) res.push_back(mgr_.mk_or(a[i], b[i]));
+    return res;
+}
+
+Bits BitBlaster::bv_xor(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    Bits res;
+    res.reserve(a.size());
+    for (size_t i = 0; i < a.size(); ++i) res.push_back(mgr_.mk_xor(a[i], b[i]));
+    return res;
+}
+
+Bits BitBlaster::bv_nand(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    Bits res;
+    res.reserve(a.size());
+    for (size_t i = 0; i < a.size(); ++i) res.push_back(mgr_.mk_not(mgr_.mk_and(a[i], b[i])));
+    return res;
+}
+
+Bits BitBlaster::bv_nor(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    Bits res;
+    res.reserve(a.size());
+    for (size_t i = 0; i < a.size(); ++i) res.push_back(mgr_.mk_not(mgr_.mk_or(a[i], b[i])));
+    return res;
+}
+
+Bits BitBlaster::bv_xnor(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    Bits res;
+    res.reserve(a.size());
+    for (size_t i = 0; i < a.size(); ++i) res.push_back(mgr_.mk_iff(a[i], b[i]));
+    return res;
+}
+
+Bits BitBlaster::bv_comp(const Bits& a, const Bits& b) {
+    return {bv_eq(a, b)};
+}
+
+AigLit BitBlaster::full_adder_sum(AigLit a, AigLit b, AigLit cin) {
+    return mgr_.mk_xor(mgr_.mk_xor(a, b), cin);
+}
+
+AigLit BitBlaster::full_adder_carry(AigLit a, AigLit b, AigLit cin) {
+    // Majority(a, b, cin) = (a & b) | (cin & (a ^ b)) — shares (a ^ b) with sum!
+    return mgr_.mk_or(mgr_.mk_and(a, b), mgr_.mk_and(cin, mgr_.mk_xor(a, b)));
+}
+
+Bits BitBlaster::bv_add(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    size_t w = a.size();
+    Bits res(w, AIG_FALSE);
+    AigLit carry = AIG_FALSE;
+    for (size_t i = 0; i < w; ++i) {
+        AigLit s = full_adder_sum(a[i], b[i], carry);
+        if (i + 1 < w) carry = full_adder_carry(a[i], b[i], carry);
+        res[i] = s;
+    }
+    return res;
+}
+
+Bits BitBlaster::bv_neg(const Bits& a) {
+    // Two's complement: (~a) + 1
+    size_t w = a.size();
+    Bits res(w, AIG_FALSE);
+    AigLit carry = AIG_TRUE;
+    for (size_t i = 0; i < w; ++i) {
+        AigLit na = mgr_.mk_not(a[i]);
+        res[i] = mgr_.mk_xor(na, carry);
+        if (i + 1 < w) carry = mgr_.mk_and(na, carry);
+    }
+    return res;
+}
+
+Bits BitBlaster::bv_sub(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    size_t w = a.size();
+    Bits res(w, AIG_FALSE);
+    AigLit carry = AIG_TRUE;
+    for (size_t i = 0; i < w; ++i) {
+        AigLit nb = mgr_.mk_not(b[i]);
+        res[i] = full_adder_sum(a[i], nb, carry);
+        if (i + 1 < w) carry = full_adder_carry(a[i], nb, carry);
+    }
+    return res;
+}
+
+Bits BitBlaster::bv_mul(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    size_t w = a.size();
+    if (w == 0) return {};
+    // Canonicalize operand order so bvmul(x, y) and bvmul(y, x) share identical AIG nodes!
+    const Bits* pa = &a;
+    const Bits* pb = &b;
+    if (a > b) std::swap(pa, pb);
+    const Bits& lhs = *pa;
+    const Bits& rhs = *pb;
+    Bits res(w, AIG_FALSE);
+    for (size_t i = 0; i < w; ++i) {
+        if (rhs[i] == AIG_FALSE) continue;
+        // Shift lhs left by i (only lower w - i bits contribute to mod 2^w)
+        AigLit carry = AIG_FALSE;
+        for (size_t j = 0; j + i < w; ++j) {
+            AigLit pp = mgr_.mk_and(lhs[j], rhs[i]);
+            if (pp == AIG_FALSE && carry == AIG_FALSE) continue;
+            AigLit s = full_adder_sum(res[i + j], pp, carry);
+            if (i + j + 1 < w) carry = full_adder_carry(res[i + j], pp, carry);
+            res[i + j] = s;
+        }
+    }
+    return res;
+}
+
+AigLit BitBlaster::bv_eq(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    AigLit eq = AIG_TRUE;
+    for (size_t i = 0; i < a.size(); ++i) {
+        eq = mgr_.mk_and(eq, mgr_.mk_iff(a[i], b[i]));
+        if (eq == AIG_FALSE) return AIG_FALSE;
+    }
+    return eq;
+}
+
+AigLit BitBlaster::bv_ult(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    // Unsigned a < b <=> borrow out of (a - b) == 1 (i.e. carry out of a + ~b + 1 == 0)
+    AigLit carry = AIG_TRUE;
+    for (size_t i = 0; i < a.size(); ++i) {
+        carry = full_adder_carry(a[i], mgr_.mk_not(b[i]), carry);
+    }
+    return mgr_.mk_not(carry);
+}
+
+AigLit BitBlaster::bv_ule(const Bits& a, const Bits& b) {
+    return mgr_.mk_not(bv_ult(b, a));
+}
+
+AigLit BitBlaster::bv_slt(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size() && !a.empty());
+    size_t msb = a.size() - 1;
+    AigLit sa = a[msb], sb = b[msb];
+    // If signs differ: a < b iff sa=1 and sb=0; else unsigned compare on all bits
+    AigLit diff_sign = mgr_.mk_and(sa, mgr_.mk_not(sb));
+    AigLit same_sign = mgr_.mk_and(mgr_.mk_iff(sa, sb), bv_ult(a, b));
+    return mgr_.mk_or(diff_sign, same_sign);
+}
+
+AigLit BitBlaster::bv_sle(const Bits& a, const Bits& b) {
+    return mgr_.mk_not(bv_slt(b, a));
+}
+
+Bits BitBlaster::bv_shl(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    size_t w = a.size();
+    if (w <= 1) {
+        if (w == 0) return {};
+        return {mgr_.mk_and(a[0], mgr_.mk_not(b[0]))};
+    }
+    // Check overflow: any shift bit at index >= log2_ceil(w) sets result to 0
+    size_t logw = 0;
+    while ((size_t{1} << logw) < w) ++logw;
+    AigLit overflow = AIG_FALSE;
+    for (size_t i = logw; i < w; ++i) {
+        overflow = mgr_.mk_or(overflow, b[i]);
+    }
+    // O(w log w) barrel shifter stages
+    Bits cur = a;
+    for (size_t s = 0; s < logw; ++s) {
+        size_t shift = size_t{1} << s;
+        AigLit bit = b[s];
+        if (bit == AIG_FALSE) continue;
+        Bits next(w, AIG_FALSE);
+        for (size_t i = 0; i < w; ++i) {
+            AigLit shifted = (i >= shift) ? cur[i - shift] : AIG_FALSE;
+            next[i] = mgr_.mk_ite(bit, shifted, cur[i]);
+        }
+        cur = std::move(next);
+    }
+    if (overflow != AIG_FALSE) {
+        AigLit not_ov = mgr_.mk_not(overflow);
+        for (size_t i = 0; i < w; ++i) cur[i] = mgr_.mk_and(cur[i], not_ov);
+    }
+    return cur;
+}
+
+Bits BitBlaster::bv_shift_right_impl(const Bits& a, const Bits& b, AigLit fill_bit) {
+    assert(a.size() == b.size());
+    size_t w = a.size();
+    if (w <= 1) {
+        if (w == 0) return {};
+        return {mgr_.mk_ite(b[0], fill_bit, a[0])};
+    }
+    size_t logw = 0;
+    while ((size_t{1} << logw) < w) ++logw;
+    AigLit overflow = AIG_FALSE;
+    for (size_t i = logw; i < w; ++i) {
+        overflow = mgr_.mk_or(overflow, b[i]);
+    }
+    Bits cur = a;
+    for (size_t s = 0; s < logw; ++s) {
+        size_t shift = size_t{1} << s;
+        AigLit bit = b[s];
+        if (bit == AIG_FALSE) continue;
+        Bits next(w, fill_bit);
+        for (size_t i = 0; i < w; ++i) {
+            AigLit shifted = (i + shift < w) ? cur[i + shift] : fill_bit;
+            next[i] = mgr_.mk_ite(bit, shifted, cur[i]);
+        }
+        cur = std::move(next);
+    }
+    if (overflow != AIG_FALSE) {
+        for (size_t i = 0; i < w; ++i) cur[i] = mgr_.mk_ite(overflow, fill_bit, cur[i]);
+    }
+    return cur;
+}
+
+Bits BitBlaster::bv_lshr(const Bits& a, const Bits& b) {
+    return bv_shift_right_impl(a, b, AIG_FALSE);
+}
+
+Bits BitBlaster::bv_ashr(const Bits& a, const Bits& b) {
+    assert(!a.empty());
+    return bv_shift_right_impl(a, b, a.back());
+}
+
+void BitBlaster::bv_udiv_urem(const Bits& a, const Bits& b, Bits& q, Bits& r) {
+    assert(a.size() == b.size());
+    size_t w = a.size();
+    if (w == 0) { q.clear(); r.clear(); return; }
+
+    // Restoring binary long division (MSB to LSB):
+    // Naturally produces q = all-1s and r = a when b == 0!
+    // Check: when b = 0, every trial subtraction (rem - 0) has borrow=0 (ge=1),
+    // so q[i] = 1 for all i and rem stays equal to a. Exact SMT-LIB 2 semantics!
+    q.assign(w, AIG_FALSE);
+    Bits rem(w, AIG_FALSE);
+    for (int32_t i = static_cast<int32_t>(w) - 1; i >= 0; --i) {
+        // Shift rem left by 1 and bring down a[i]
+        for (size_t j = w - 1; j >= 1; --j) rem[j] = rem[j - 1];
+        rem[0] = a[i];
+
+        // Compute diff = rem - b with carry-out (ge = carry_out = (rem >= b))
+        Bits diff(w, AIG_FALSE);
+        AigLit carry = AIG_TRUE;
+        for (size_t j = 0; j < w; ++j) {
+            AigLit nb = mgr_.mk_not(b[j]);
+            diff[j] = full_adder_sum(rem[j], nb, carry);
+            carry = full_adder_carry(rem[j], nb, carry);
+        }
+        q[i] = carry;
+        for (size_t j = 0; j < w; ++j) {
+            rem[j] = mgr_.mk_ite(carry, diff[j], rem[j]);
+        }
+    }
+    r = std::move(rem);
+}
+
+Bits BitBlaster::bv_udiv(const Bits& a, const Bits& b) {
+    Bits q, r;
+    bv_udiv_urem(a, b, q, r);
+    return q;
+}
+
+Bits BitBlaster::bv_urem(const Bits& a, const Bits& b) {
+    Bits q, r;
+    bv_udiv_urem(a, b, q, r);
+    return r;
+}
+
+Bits BitBlaster::bv_sdiv(const Bits& a, const Bits& b) {
+    // SMT-LIB 2 exact definition:
+    //   msb_s = a[w-1], msb_t = b[w-1]
+    //   abs_a = msb_s ? -a : a, abs_b = msb_t ? -b : b
+    //   u = bvudiv(abs_a, abs_b)
+    //   res = (msb_s == msb_t) ? u : -u
+    // Check edge cases:
+    //   b = 0, a >= 0: abs_a=a, abs_b=0, u=all1, msb_s=0, msb_t=0 => all1 (-1). Exact!
+    //   b = 0, a < 0:  abs_a=-a, abs_b=0, u=all1, msb_s=1, msb_t=0 => -all1 = 1. Exact!
+    //   a = INT_MIN, b = -1: abs_a=INT_MIN, abs_b=1, u=INT_MIN, msb_s=msb_t=1 => INT_MIN. Exact!
+    AigLit sa = a.back();
+    AigLit sb = b.back();
+    Bits abs_a = bv_ite(sa, bv_neg(a), a);
+    Bits abs_b = bv_ite(sb, bv_neg(b), b);
+    Bits u = bv_udiv(abs_a, abs_b);
+    return bv_ite(mgr_.mk_iff(sa, sb), u, bv_neg(u));
+}
+
+Bits BitBlaster::bv_srem(const Bits& a, const Bits& b) {
+    // SMT-LIB 2 exact definition:
+    //   u = bvurem(|a|, |b|)
+    //   res = (a < 0) ? -u : u
+    // Check b = 0: |a| rem 0 = |a|; if a < 0 => -|a| = a; else => |a| = a. Exact!
+    AigLit sa = a.back();
+    AigLit sb = b.back();
+    Bits abs_a = bv_ite(sa, bv_neg(a), a);
+    Bits abs_b = bv_ite(sb, bv_neg(b), b);
+    Bits u = bv_urem(abs_a, abs_b);
+    return bv_ite(sa, bv_neg(u), u);
+}
+
+Bits BitBlaster::bv_smod(const Bits& a, const Bits& b) {
+    // SMT-LIB 2 exact definition:
+    //   abs_s = msb_s ? -s : s, abs_t = msb_t ? -t : t
+    //   u = bvurem(abs_s, abs_t)
+    //   if u == 0: 0
+    //   elif !msb_s && !msb_t: u
+    //   elif  msb_s && !msb_t: bvadd(bvneg(u), t)
+    //   elif !msb_s &&  msb_t: bvadd(u, t)
+    //   else:                  bvneg(u)
+    // Check b = 0: u = |s|.
+    //   s = 0 => 0; s > 0 => s; s < 0 => -(-s) = s. Exact!
+    AigLit sa = a.back();
+    AigLit sb = b.back();
+    Bits abs_a = bv_ite(sa, bv_neg(a), a);
+    Bits abs_b = bv_ite(sb, bv_neg(b), b);
+    Bits u = bv_urem(abs_a, abs_b);
+    Bits zero(a.size(), AIG_FALSE);
+    AigLit u_eq_0 = bv_eq(u, zero);
+    Bits neg_u = bv_neg(u);
+    Bits c_nn = u;
+    Bits c_pn = bv_add(neg_u, b);
+    Bits c_np = bv_add(u, b);
+    Bits c_pp = neg_u;
+    Bits r_neg_b = bv_ite(sa, c_pp, c_np);
+    Bits r_pos_b = bv_ite(sa, c_pn, c_nn);
+    return bv_ite(u_eq_0, zero, bv_ite(sb, r_neg_b, r_pos_b));
+}
+
+Bits BitBlaster::bv_concat(const Bits& hi, const Bits& lo) const {
+    // LSB-first: lo comes first, then hi!
+    Bits res;
+    res.reserve(lo.size() + hi.size());
+    res.insert(res.end(), lo.begin(), lo.end());
+    res.insert(res.end(), hi.begin(), hi.end());
+    return res;
+}
+
+Bits BitBlaster::bv_extract(const Bits& a, uint32_t hi, uint32_t lo) const {
+    assert(lo <= hi && hi < a.size());
+    return Bits(a.begin() + lo, a.begin() + hi + 1);
+}
+
+Bits BitBlaster::bv_zero_extend(const Bits& a, uint32_t n) const {
+    Bits res = a;
+    res.resize(a.size() + n, AIG_FALSE);
+    return res;
+}
+
+Bits BitBlaster::bv_sign_extend(const Bits& a, uint32_t n) const {
+    assert(!a.empty());
+    Bits res = a;
+    res.resize(a.size() + n, a.back());
+    return res;
+}
+
+Bits BitBlaster::bv_repeat(const Bits& a, uint32_t n) const {
+    Bits res;
+    res.reserve(a.size() * n);
+    for (uint32_t i = 0; i < n; ++i) res.insert(res.end(), a.begin(), a.end());
+    return res;
+}
+
+Bits BitBlaster::bv_rotate_left(const Bits& a, uint32_t n) const {
+    if (a.empty()) return {};
+    size_t w = a.size();
+    size_t k = n % w;
+    Bits res(w);
+    for (size_t i = 0; i < w; ++i) res[(i + k) % w] = a[i];
+    return res;
+}
+
+Bits BitBlaster::bv_rotate_right(const Bits& a, uint32_t n) const {
+    if (a.empty()) return {};
+    size_t w = a.size();
+    size_t k = n % w;
+    Bits res(w);
+    for (size_t i = 0; i < w; ++i) res[i] = a[(i + k) % w];
+    return res;
+}
+
+Bits BitBlaster::bv_ite(AigLit c, const Bits& t, const Bits& e) {
+    assert(t.size() == e.size());
+    if (c == AIG_TRUE) return t;
+    if (c == AIG_FALSE) return e;
+    Bits res;
+    res.reserve(t.size());
+    for (size_t i = 0; i < t.size(); ++i) res.push_back(mgr_.mk_ite(c, t[i], e[i]));
+    return res;
+}
+
+AigLit BitBlaster::bv_nego(const Bits& a) {
+    assert(!a.empty());
+    // INT_MIN: MSB=1 and all lower bits=0
+    AigLit ov = a.back();
+    for (size_t i = 0; i + 1 < a.size(); ++i) {
+        ov = mgr_.mk_and(ov, mgr_.mk_not(a[i]));
+        if (ov == AIG_FALSE) return AIG_FALSE;
+    }
+    return ov;
+}
+
+AigLit BitBlaster::bv_uaddo(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    AigLit carry = AIG_FALSE;
+    for (size_t i = 0; i < a.size(); ++i) {
+        carry = full_adder_carry(a[i], b[i], carry);
+    }
+    return carry;
+}
+
+AigLit BitBlaster::bv_saddo(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size() && !a.empty());
+    AigLit sa = a.back(), sb = b.back();
+    AigLit sr = bv_add(a, b).back();
+    return mgr_.mk_and(mgr_.mk_iff(sa, sb), mgr_.mk_xor(sa, sr));
+}
+
+AigLit BitBlaster::bv_ssubo(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size() && !a.empty());
+    AigLit sa = a.back(), sb = b.back();
+    AigLit sr = bv_sub(a, b).back();
+    return mgr_.mk_and(mgr_.mk_xor(sa, sb), mgr_.mk_xor(sa, sr));
+}
+
+AigLit BitBlaster::bv_umulo(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    size_t w = a.size();
+    if (w <= 1) return AIG_FALSE;
+    // Exact check via 2w-bit unsigned multiplication: overflow iff any upper bit [w .. 2w-1] is 1.
+    // Fast path: partial products whose weight i+j >= w immediately trigger overflow.
+    AigLit ov = AIG_FALSE;
+    Bits res(w, AIG_FALSE);
+    for (size_t i = 0; i < w; ++i) {
+        if (b[i] == AIG_FALSE) continue;
+        AigLit carry = AIG_FALSE;
+        for (size_t j = 0; j < w; ++j) {
+            AigLit pp = mgr_.mk_and(a[j], b[i]);
+            if (i + j >= w) {
+                ov = mgr_.mk_or(ov, pp);
+                continue;
+            }
+            if (pp == AIG_FALSE && carry == AIG_FALSE) continue;
+            AigLit s = full_adder_sum(res[i + j], pp, carry);
+            carry = full_adder_carry(res[i + j], pp, carry);
+            res[i + j] = s;
+        }
+        ov = mgr_.mk_or(ov, carry);
+        if (ov == AIG_TRUE) return AIG_TRUE;
+    }
+    return ov;
+}
+
+AigLit BitBlaster::bv_smulo(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size() && !a.empty());
+    uint32_t w = static_cast<uint32_t>(a.size());
+    Bits p = bv_mul(bv_sign_extend(a, w), bv_sign_extend(b, w));
+    AigLit sign = p[w - 1];
+    AigLit ov = AIG_FALSE;
+    for (size_t i = w; i < p.size(); ++i) {
+        ov = mgr_.mk_or(ov, mgr_.mk_xor(p[i], sign));
+        if (ov == AIG_TRUE) return AIG_TRUE;
+    }
+    return ov;
+}
+
+AigLit BitBlaster::bv_sdivo(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size() && !a.empty());
+    AigLit b_all1 = AIG_TRUE;
+    for (size_t i = 0; i < b.size(); ++i) {
+        b_all1 = mgr_.mk_and(b_all1, b[i]);
+        if (b_all1 == AIG_FALSE) return AIG_FALSE;
+    }
+    return mgr_.mk_and(bv_nego(a), b_all1);
+}
+
+} // namespace smtinterpol::bv

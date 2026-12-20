@@ -1,0 +1,29 @@
+Helix Notice and Attribution
+============================
+
+Helix is distributed under the GNU Lesser General Public License v3.0
+(see LICENSE, COPYING, and COPYING.LESSER).
+
+Upstream Projects and Acknowledgements
+--------------------------------------
+
+1. SMTInterpol (LGPL-3.0)
+   https://github.com/ultimate-pa/smtinterpol
+   Helix originated as a modern C++20 port and independent evolution of
+   SMTInterpol's core CDCL(T) architecture, theory solvers, Craig
+   interpolation algorithms, and Resolute proof system.
+
+2. Bitwuzla (MIT)
+   https://github.com/bitwuzla/bitwuzla
+   Helix's standalone bit-vector stack (AIG CNF encoding, BV/Core
+   rewriting, preprocessing, BV invertibility rules, local search,
+   quantifier preprocessing, and modular UF/Array refinement) draws
+   architectural and algorithmic inspiration from Bitwuzla.
+
+3. CaDiCaL (MIT, optional external dependency)
+   https://github.com/arminbiere/cadical
+   Optionally linked via its C IPASIR/ccadical API when installed.
+
+4. GMP (LGPL-3.0 / GPL-2.0)
+   https://gmplib.org/
+   Used for exact arbitrary-precision integer and rational arithmetic.

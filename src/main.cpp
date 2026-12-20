@@ -1,0 +1,119 @@
+#include "dimacs/dimacs_parser.hpp"
+#include "logic/smtlib_constants.hpp"
+#include "option/option_map.hpp"
+#include "smtlib2/smtinterpol.hpp"
+#include "smtlib2/smtlib2_parser.hpp"
+#include "util/logger.hpp"
+
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace smtinterpol;
+
+static void usage() {
+    std::cerr
+        << "USAGE: helix [OPTION]... [INPUTFILE]\n"
+        << "If no INPUTFILE is given, stdin is used.\n"
+        << "  -no-success          Don't print success messages.\n"
+        << "  -o <opt>=<value>     Set option :opt to value. The default value is true.\n"
+        << "  -q                   Only print error messages.\n"
+        << "  -w                   Don't print statistics and models.\n"
+        << "  -v                   Print debugging messages.\n"
+        << "  -trace               Print trace messages.\n"
+        << "  -t <num>             Set the timeout per check-sat call to <num> milliseconds.\n"
+        << "  -l <num>             Set the reproducible resource limit per check-sat call to <num>.\n"
+        << "  -r <num>             Use a different random seed.\n"
+        << "  -smt2                Parse input as SMTLIB 2 script.\n"
+        << "  -d                   Parse input as DIMACS benchmark.\n"
+        << "  -ddfriendly          Exit with error code indicating problems.\n"
+        << "  -version             Print version and exit.\n";
+}
+
+int main(int argc, char** argv) {
+    DefaultLogger logger;
+    OptionMap options(logger, true);
+
+    enum class Mode { SMT2, DIMACS };
+    Mode mode = Mode::SMT2;
+    std::vector<std::pair<std::string, std::string>> pending_opts;
+    bool ddfriendly = false;
+
+    int i = 1;
+    while (i < argc && argv[i][0] == '-') {
+        std::string arg = argv[i];
+        if (arg == "--") {
+            ++i;
+            break;
+        } else if (arg == "-no-success") {
+            pending_opts.emplace_back(smtlib::PRINT_SUCCESS, "false");
+        } else if (arg == "-v") {
+            pending_opts.emplace_back(smtlib::VERBOSITY, std::to_string(LogProxy::LOGLEVEL_DEBUG));
+        } else if (arg == "-w") {
+            pending_opts.emplace_back(smtlib::VERBOSITY, std::to_string(LogProxy::LOGLEVEL_WARN));
+        } else if (arg == "-q") {
+            pending_opts.emplace_back(smtlib::VERBOSITY, std::to_string(LogProxy::LOGLEVEL_ERROR));
+        } else if (arg == "-trace") {
+            pending_opts.emplace_back(smtlib::VERBOSITY, std::to_string(LogProxy::LOGLEVEL_TRACE));
+        } else if (arg == "-t" && i + 1 < argc) {
+            pending_opts.emplace_back(smtlib::TIMEOUT, argv[++i]);
+        } else if (arg == "-l" && i + 1 < argc) {
+            pending_opts.emplace_back(smtlib::REPRODUCIBLE_RESOURCE_LIMIT, argv[++i]);
+        } else if (arg == "-r" && i + 1 < argc) {
+            pending_opts.emplace_back(smtlib::RANDOM_SEED, argv[++i]);
+        } else if (arg == "-o" && i + 1 < argc) {
+            std::string opt = argv[++i];
+            size_t eq = opt.find('=');
+            if (eq == std::string::npos) {
+                pending_opts.emplace_back(":" + opt, "true");
+            } else {
+                pending_opts.emplace_back(":" + opt.substr(0, eq), opt.substr(eq + 1));
+            }
+        } else if (arg == "-smt2") {
+            mode = Mode::SMT2;
+        } else if (arg == "-d") {
+            mode = Mode::DIMACS;
+        } else if (arg == "-ddfriendly") {
+            ddfriendly = true;
+        } else if (arg == "-version") {
+            std::cerr << "Helix 0.1.0\n";
+            return 0;
+        } else {
+            usage();
+            return 1;
+        }
+        ++i;
+    }
+
+    std::string filename;
+    if (i < argc) {
+        filename = argv[i++];
+    }
+    if (i != argc) {
+        usage();
+        return 1;
+    }
+
+    SMTInterpol solver(options);
+    try {
+        for (const auto& [k, v] : pending_opts) {
+            options.set_from_string(k, v);
+            solver.set_option(k, options.get(k));
+        }
+    } catch (const std::exception& ex) {
+        std::cerr << ex.what() << "\n";
+        return 1;
+    }
+    options.started();
+
+    (void)ddfriendly;
+    if (mode == Mode::DIMACS) {
+        DIMACSParser parser(solver, options, std::cout);
+        return filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
+    }
+
+    SMTLIB2Parser parser(solver, options, std::cout);
+    return filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
+}
