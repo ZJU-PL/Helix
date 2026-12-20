@@ -1373,13 +1373,17 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
         // Pull flattened conjuncts AND backbone unit literals out of `new_rewritten` so
         // `synced_assertions_` stays strictly 1-to-1 aligned with user `assertions[0..n-1]`.
         if (new_rewritten.size() > orig_batch_n) {
+            std::vector<bool> imp_is_subst;
+            imp_is_subst.reserve(new_rewritten.size() - orig_batch_n);
             for (size_t k = orig_batch_n; k < new_rewritten.size(); ++k) {
                 if (k < skip_assert.size() && skip_assert[k]) continue;
                 Term* imp = new_rewritten[k];
-                if (k >= is_subst_def.size() || !is_subst_def[k]) {
+                bool already_def = (k < is_subst_def.size() && is_subst_def[k]);
+                if (!already_def) {
                     imp = rewriter_.rewrite(imp, subst_map_, term_req_);
                 }
                 preproc_implied.push_back(imp);
+                imp_is_subst.push_back(already_def);
             }
             new_rewritten.resize(orig_batch_n);
             skip_assert.resize(orig_batch_n);
@@ -1393,6 +1397,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                 std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> cand_idx_of;
                 for (size_t k = 0; k < preproc_implied.size(); ++k) {
                     if (should_cancel()) return BvResult::UNKNOWN;
+                    if (imp_is_subst[k]) continue;
                     Term*& imp = preproc_implied[k];
                     if (pass > 0) imp = rewriter_.rewrite(imp, subst_map_, term_req_);
                     if (imp == th_.false_term()) return BvResult::UNSAT;
@@ -1413,6 +1418,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                     subst_map_.emplace(cands[ci].var, cands[ci].rhs);
                     subst_undo_.push_back(cands[ci].var);
                     declared_consts_.insert(cands[ci].var);
+                    imp_is_subst[cands[ci].idx] = true;
                     ch = true;
                 }
                 if (!ch) break;
@@ -1431,9 +1437,11 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     }
 
     // Verified Bitwuzla-style propagation local search for pure QF_BV fresh level-0 solves:
-    // Only returns SAT after independently verifying every original assertion via eval_term_rec()!
+    // Only returns SAT when no prior push/pop left stale AIG/opaque caches, and only after
+    // independently verifying every original assertion via eval_term_rec()!
     if (!track_cores && !track_assumptions && cur_level_ == 0 && assertion_marks.empty() &&
-        start_idx == 0 && assumptions.empty() && !new_rewritten.empty()) {
+        start_idx == 0 && assumptions.empty() && !new_rewritten.empty() &&
+        bool_cache_.empty() && bv_cache_.empty() && opaque_id_.empty()) {
         std::vector<Term*> sls_asserts;
         sls_asserts.reserve(new_rewritten.size() + preproc_implied.size());
         bool has_false = false;
@@ -1827,18 +1835,19 @@ Term* BvTheory::eval_term_rec(Term* t, const LetEnv& env) {
         }
         if (sls_active_) {
             if (auto it = model_sls_vals_.find(t); it != model_sls_vals_.end()) return it->second;
-        }
-        if (auto it = bool_cache_.find(t); it != bool_cache_.end()) return enc_->value(it->second) ? th_.true_term() : th_.false_term();
-        Term* rep = bv_merge_.find(t);
-        if (rep && rep != t) return eval_term_rec(rep, env);
-        if (auto it = bv_cache_.find(t); it != bv_cache_.end()) return mk_bv_const(bb_->eval_bits(it->second, *enc_), t->sort()->bitvec_width());
-        // Always evaluate compound `store` and `const` arrays structurally from their children
-        // rather than reading a partial select-only entry from model_opaque_vals_.
-        bool is_compound_arr = t->is_application() &&
-                               (t->as_app()->function()->name() == smtlib::STORE ||
-                                t->as_app()->function()->name() == smtlib::CONST_SYM);
-        if (!is_compound_arr) {
-            if (auto it = model_opaque_vals_.find(t); it != model_opaque_vals_.end()) return it->second;
+        } else {
+            if (auto it = bool_cache_.find(t); it != bool_cache_.end()) return enc_->value(it->second) ? th_.true_term() : th_.false_term();
+            Term* rep = bv_merge_.find(t);
+            if (rep && rep != t) return eval_term_rec(rep, env);
+            if (auto it = bv_cache_.find(t); it != bv_cache_.end()) return mk_bv_const(bb_->eval_bits(it->second, *enc_), t->sort()->bitvec_width());
+            // Always evaluate compound `store` and `const` arrays structurally from their children
+            // rather than reading a partial select-only entry from model_opaque_vals_.
+            bool is_compound_arr = t->is_application() &&
+                                   (t->as_app()->function()->name() == smtlib::STORE ||
+                                    t->as_app()->function()->name() == smtlib::CONST_SYM);
+            if (!is_compound_arr) {
+                if (auto it = model_opaque_vals_.find(t); it != model_opaque_vals_.end()) return it->second;
+            }
         }
     }
     if (!t->is_application()) return default_value(t->sort());

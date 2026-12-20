@@ -851,6 +851,56 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         }
     }
 
+    // 10. Local search & preproc_implied must not leak stale AIG caches across push/pop
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-fun v0 () Bool)
+            (declare-fun w0 () Bool)
+            (declare-fun x () (_ BitVec 4))
+            (push 1)
+            (assert (not v0))
+            (check-sat)
+            (pop 1)
+            (assert v0)
+            (check-sat)
+            (assert (not (not (xor v0 (not v0)))))
+            (check-sat)
+            (reset-assertions)
+            (push 1)
+            (assert (not v0))
+            (check-sat)
+            (pop 1)
+            (assert (and v0 w0))
+            (check-sat)
+            (assert (not (not (xor v0 (not v0)))))
+            (check-sat)
+            (reset-assertions)
+            (push 1)
+            (assert (= x #x0))
+            (check-sat)
+            (pop 1)
+            (assert (= x #x1))
+            (check-sat)
+            (assert (= (bvadd x #x0) #x1))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 
