@@ -247,6 +247,36 @@ static void test_nl_shared_terms_in_nelson_oppen() {
     )";
     CHECK(trim(run_smt2(alias_plus_zero_sat)) == "sat");
 
+    // Regression (Iter 54 CHK_QF_ANRA): div-by-zero model lookup must apply core_preproc
+    // elim_defs_ (e.g. r4 -> r1 or r1 -> 0.0) before querying clausifier_.find_arith_aux().
+    const std::string div0_elim_chain = R"(
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (set-logic QF_NRA)
+        (declare-fun r1 () Real)
+        (declare-fun r2 () Real)
+        (declare-fun r4 () Real)
+        (declare-fun r8 () Real)
+        (assert (= r1 r4))
+        (assert (< (- r2) (* 78839182.0 r4)))
+        (assert (> r2 r1 r8 (- r2) (/ r1 (* 78839182.0 r4))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(div0_elim_chain)) == "sat");
+
+    const std::string div0_elim_const = R"(
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (set-logic QF_NRA)
+        (declare-fun r1 () Real)
+        (declare-fun r4 () Real)
+        (assert (= r1 0.0))
+        (assert (= r4 0.0))
+        (assert (= (/ r1 r4) (- 2.0)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(div0_elim_const)) == "sat");
+
     std::cout << "[PASS] test_nl_shared_terms_in_nelson_oppen\n";
     ++g_passed;
 }

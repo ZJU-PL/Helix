@@ -54,6 +54,7 @@ private:
     Term* eval_app(ApplicationTerm* app);
     Term* eval_uf(FunctionSymbol* fn, const std::vector<Term*>& arg_vals);
     Term* eval_checked(Term* term, bool& verifiable);
+    Term* lookup_div_zero_value(ApplicationTerm* app, Sort* rs);
 
     Theory& th_;
     DPLLEngine& engine_;
@@ -78,6 +79,7 @@ private:
     std::unordered_map<FunctionSymbol*, std::vector<FunEntry>> fun_tables_;
     std::unordered_map<FunctionSymbol*, Term*> fun_defaults_;
     std::vector<std::pair<Term*, Term*>> elim_defs_;
+    std::unordered_map<Term*, Term*> elim_map_;
 };
 
 } // namespace helix

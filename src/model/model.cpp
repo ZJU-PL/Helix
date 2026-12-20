@@ -859,11 +859,60 @@ void ModelBuilder::build() {
     }
 
     // 6. Recover constants eliminated by level-0 preprocessing (core_subst).
+    elim_map_.clear();
     for (const auto& [var, rhs] : elim_defs_) {
+        if (var && rhs) elim_map_[var] = rhs;
         if (var && var->is_application() && var->as_app()->num_params() == 0) {
             fun_defaults_[var->as_app()->function()] = evaluate(rhs);
         }
     }
+}
+
+Term* ModelBuilder::lookup_div_zero_value(ApplicationTerm* app, Sort* rs) {
+    auto try_lookup = [&](Term* t) -> Term* {
+        if (!t) return nullptr;
+        Term* aux = clausifier_.find_arith_aux(t);
+        Term* lookup = aux ? aux : t;
+        if (linar_.has_var(lookup)) return th_.constant(linar_.get_model_value(lookup), rs);
+        if (CCTerm* ct = cc_.get_cc_term(lookup)) return get_class_value(ct->rep());
+        return nullptr;
+    };
+    if (Term* v = try_lookup(app)) return v;
+    if (!elim_map_.empty()) {
+        std::function<Term*(Term*, int)> apply_elim = [&](Term* t, int depth) -> Term* {
+            if (!t || depth <= 0) return t;
+            while (t->is_annotated()) t = t->as_annot()->subterm();
+            if (auto it = elim_map_.find(t); it != elim_map_.end() && it->second != t) {
+                return apply_elim(it->second, depth - 1);
+            }
+            if (!t->is_application()) return t;
+            auto* a = t->as_app();
+            std::vector<Term*> nps;
+            nps.reserve(a->num_params());
+            bool ch = false;
+            for (Term* p : a->parameters()) {
+                Term* np = apply_elim(p, depth - 1);
+                if (np != p) ch = true;
+                nps.push_back(np);
+            }
+            return ch ? th_.term(a->function(), nps) : t;
+        };
+        Term* rewritten = apply_elim(app, 16);
+        if (rewritten != app) {
+            if (Term* v = try_lookup(rewritten)) return v;
+            if (rewritten->is_application() && rewritten->as_app()->num_params() == 2) {
+                auto* ra = rewritten->as_app();
+                Term* p0 = ra->param(0);
+                Term* p1 = ra->param(1);
+                Term* n0 = SMTAffineTerm::from_term(p0).to_term(th_, p0->sort());
+                Term* n1 = SMTAffineTerm::from_term(p1).to_term(th_, p1->sort());
+                if (n0 != p0 || n1 != p1) {
+                    if (Term* v = try_lookup(th_.term(ra->function(), n0, n1))) return v;
+                }
+            }
+        }
+    }
+    return rs->is_int_sort() ? th_.numeral(0, rs) : th_.constant(Rational::zero(), rs);
 }
 
 Term* ModelBuilder::eval_uf(FunctionSymbol* fn, const std::vector<Term*>& arg_vals) {
@@ -973,13 +1022,7 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         Rational acc = evaluate(ps[0])->as_const()->rational();
         for (size_t i = 1; i < ps.size(); ++i) {
             Rational d = evaluate(ps[i])->as_const()->rational();
-            if (d.is_zero()) {
-                Term* aux = clausifier_.find_arith_aux(app);
-                Term* lookup = aux ? aux : app;
-                if (linar_.has_var(lookup)) return th_.constant(linar_.get_model_value(lookup), app->sort());
-                if (CCTerm* ct = cc_.get_cc_term(lookup)) return get_class_value(ct->rep());
-                return th_.constant(Rational::zero(), app->sort());
-            }
+            if (d.is_zero()) return lookup_div_zero_value(app, app->sort());
             acc = acc.div(d);
         }
         return th_.constant(acc, app->sort());
@@ -988,13 +1031,7 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         BigInt acc = evaluate(ps[0])->as_const()->rational().numerator();
         for (size_t i = 1; i < ps.size(); ++i) {
             BigInt d = evaluate(ps[i])->as_const()->rational().numerator();
-            if (d.is_zero()) {
-                Term* aux = clausifier_.find_arith_aux(app);
-                Term* lookup = aux ? aux : app;
-                if (linar_.has_var(lookup)) return th_.constant(linar_.get_model_value(lookup), th_.int_sort());
-                if (CCTerm* ct = cc_.get_cc_term(lookup)) return get_class_value(ct->rep());
-                return th_.numeral(0, th_.int_sort());
-            }
+            if (d.is_zero()) return lookup_div_zero_value(app, th_.int_sort());
             acc = BigInt::smt_div(acc, d);
         }
         return th_.numeral(acc, th_.int_sort());
@@ -1002,13 +1039,7 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
     if (name == smtlib::MOD) {
         BigInt a = evaluate(ps[0])->as_const()->rational().numerator();
         BigInt b = evaluate(ps[1])->as_const()->rational().numerator();
-        if (b.is_zero()) {
-            Term* aux = clausifier_.find_arith_aux(app);
-            Term* lookup = aux ? aux : app;
-            if (linar_.has_var(lookup)) return th_.constant(linar_.get_model_value(lookup), th_.int_sort());
-            if (CCTerm* ct = cc_.get_cc_term(lookup)) return get_class_value(ct->rep());
-            return th_.numeral(0, th_.int_sort());
-        }
+        if (b.is_zero()) return lookup_div_zero_value(app, th_.int_sort());
         return th_.numeral(BigInt::smt_mod(a, b), th_.int_sort());
     }
     if (name == smtlib::ABS) {
