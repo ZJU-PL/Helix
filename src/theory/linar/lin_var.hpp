@@ -116,13 +116,14 @@ public:
 
     void add_mul(const Rational& coeff, const ExactInfinitesimalNumber& o) {
         if (coeff.is_zero()) return;
-        real_ = real_.add(coeff.mul(o.real_));
-        eps_ = eps_.add(coeff.mul(o.eps_));
+        if (!o.real_.is_zero()) real_.add_mul_inplace(coeff, o.real_);
+        if (!o.eps_.is_zero()) eps_.add_mul_inplace(coeff, o.eps_);
     }
 
     int compare_to(const InfinitesimalNumber& b) const noexcept {
         int c = real_.compare_to(b.real());
         if (c != 0) return c;
+        if (b.eps() == 0) return eps_.signum();
         return eps_.compare_to(Rational::value_of(b.eps(), 1));
     }
 
@@ -130,12 +131,6 @@ public:
         int c = real_.compare_to(o.real_);
         if (c != 0) return c;
         return eps_.compare_to(o.eps_);
-    }
-
-    Rational diff_real_div_eps(const InfinitesimalNumber& target) const {
-        // Compute (target - this) expressed as (real_diff, eps_diff)
-        // Only used for computing positive delta upper bound for model extraction!
-        return Rational::zero();
     }
 
     ExactInfinitesimalNumber sub(const ExactInfinitesimalNumber& o) const {

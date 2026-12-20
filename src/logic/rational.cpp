@@ -2,9 +2,12 @@
 #include "logic/exceptions.hpp"
 #include "util/hash_utils.hpp"
 
+#include <bit>
 #include <cstdlib>
 #include <limits>
 #include <numeric>
+#include <utility>
+#include <vector>
 
 namespace helix {
 
@@ -14,6 +17,7 @@ using i128 = __int128_t;
 using u128 = __uint128_t;
 
 inline constexpr int64_t kMaxInline = std::numeric_limits<int64_t>::max();
+inline constexpr int64_t kMinInt64 = std::numeric_limits<int64_t>::min();
 
 inline bool fits_inline(i128 v) noexcept {
     return v >= -static_cast<i128>(kMaxInline) && v <= static_cast<i128>(kMaxInline);
@@ -23,22 +27,18 @@ inline u128 abs_i128(i128 v) noexcept {
     return v < 0 ? static_cast<u128>(-v) : static_cast<u128>(v);
 }
 
-inline u128 gcd_u128(u128 a, u128 b) noexcept {
-    while (b != 0) {
-        u128 t = a % b;
-        a = b;
-        b = t;
-    }
-    return a;
-}
-
-inline uint64_t gcd_u64(uint64_t a, uint64_t b) noexcept {
-    while (b != 0) {
-        uint64_t t = a % b;
-        a = b;
-        b = t;
-    }
-    return a;
+// Stein's binary GCD (avoids slow 64-bit division/modulo instructions).
+inline uint64_t gcd_u64(uint64_t u, uint64_t v) noexcept {
+    if (u == 0) return v;
+    if (v == 0) return u;
+    unsigned shift = static_cast<unsigned>(std::countr_zero(u | v));
+    u >>= std::countr_zero(u);
+    do {
+        v >>= std::countr_zero(v);
+        if (u > v) std::swap(u, v);
+        v -= u;
+    } while (v != 0);
+    return u << shift;
 }
 
 inline BigInt i128_to_bigint(i128 v) {
@@ -48,6 +48,29 @@ inline BigInt i128_to_bigint(i128 v) {
     r = r << 64;
     r += BigInt(static_cast<uint64_t>(u));
     return neg ? -r : r;
+}
+
+// Single-threaded freelist pool for BigRat to avoid heap churn on >63-bit overflows
+// and reuse GMP limb allocations cleanly (freed at exit for zero leaks under LSan).
+constexpr size_t kBigRatPoolMax = 1024;
+bool g_big_rat_pool_alive = false;
+
+struct BigRatPool {
+    std::vector<Rational::BigRat*> free_list;
+    BigRatPool() {
+        free_list.reserve(256);
+        g_big_rat_pool_alive = true;
+    }
+    ~BigRatPool() {
+        g_big_rat_pool_alive = false;
+        for (Rational::BigRat* p : free_list) delete p;
+        free_list.clear();
+    }
+};
+
+BigRatPool& big_rat_pool() noexcept {
+    static BigRatPool pool;
+    return pool;
 }
 
 } // namespace
@@ -81,12 +104,36 @@ const Rational& Rational::nan() noexcept {
     return v;
 }
 
+Rational::BigRat* Rational::alloc_big(BigInt n, BigInt d) {
+    BigRatPool& pool = big_rat_pool();
+    if (g_big_rat_pool_alive && !pool.free_list.empty()) {
+        BigRat* p = pool.free_list.back();
+        pool.free_list.pop_back();
+        mpz_swap(p->num.raw(), n.raw());
+        mpz_swap(p->den.raw(), d.raw());
+        p->refcount = 1;
+        return p;
+    }
+    return new BigRat(std::move(n), std::move(d));
+}
+
+void Rational::free_big(BigRat* p) noexcept {
+    if (g_big_rat_pool_alive) {
+        BigRatPool& pool = big_rat_pool();
+        if (pool.free_list.size() < kBigRatPoolMax) {
+            pool.free_list.push_back(p);
+            return;
+        }
+    }
+    delete p;
+}
+
 Rational Rational::make_big(BigInt n, BigInt d) {
     // Assumes normalized: d > 0, gcd(|n|, d) == 1
     if (n.fits_i64_abs_safe() && d.fits_i64_abs_safe()) {
         return Rational(n.to_i64(), d.to_i64(), RawTag{});
     }
-    auto* p = new BigRat(std::move(n), std::move(d));
+    BigRat* p = alloc_big(std::move(n), std::move(d));
     return Rational(static_cast<int64_t>(reinterpret_cast<uintptr_t>(p)), -1, RawTag{});
 }
 
@@ -139,7 +186,17 @@ Rational Rational::value_of(const BigInt& num) {
     if (num.fits_i64_abs_safe()) {
         return Rational(num.to_i64(), 1, RawTag{});
     }
-    auto* p = new BigRat(num, BigInt(static_cast<int64_t>(1)));
+    BigRatPool& pool = big_rat_pool();
+    BigRat* p = nullptr;
+    if (g_big_rat_pool_alive && !pool.free_list.empty()) {
+        p = pool.free_list.back();
+        pool.free_list.pop_back();
+        mpz_set(p->num.raw(), num.raw());
+        mpz_set_ui(p->den.raw(), 1);
+        p->refcount = 1;
+    } else {
+        p = new BigRat(num, BigInt::one());
+    }
     return Rational(static_cast<int64_t>(reinterpret_cast<uintptr_t>(p)), -1, RawTag{});
 }
 
@@ -212,12 +269,37 @@ Rational Rational::add(const Rational& o) const {
     if (den_ > 0 && o.den_ > 0) {
         if (num_ == 0) return o;
         if (o.num_ == 0) return *this;
+        if (den_ == 1 && o.den_ == 1) {
+            int64_t s;
+            if (!__builtin_add_overflow(num_, o.num_, &s) && s != kMinInt64) {
+                return Rational(s, 1, RawTag{});
+            }
+            return value_of(i128_to_bigint(static_cast<i128>(num_) + static_cast<i128>(o.num_)));
+        }
         if (den_ == o.den_) {
             i128 n = static_cast<i128>(num_) + static_cast<i128>(o.num_);
-            if (fits_inline(n)) {
-                return value_of(static_cast<int64_t>(n), den_);
+            if (n == 0) return zero();
+            uint64_t g = gcd_u64(static_cast<uint64_t>(abs_i128(n) % static_cast<u128>(den_)),
+                                 static_cast<uint64_t>(den_));
+            if (g > 1) {
+                n /= static_cast<i128>(g);
+                int64_t d = den_ / static_cast<int64_t>(g);
+                if (fits_inline(n)) return Rational(static_cast<int64_t>(n), d, RawTag{});
+                return make_big(i128_to_bigint(n), BigInt(d));
             }
-            return value_of(i128_to_bigint(n), BigInt(den_));
+            if (fits_inline(n)) return Rational(static_cast<int64_t>(n), den_, RawTag{});
+            return make_big(i128_to_bigint(n), BigInt(den_));
+        }
+        if (den_ == 1) {
+            // gcd(num_ * o.den_ + o.num_, o.den_) == gcd(o.num_, o.den_) == 1
+            i128 new_n = static_cast<i128>(num_) * o.den_ + static_cast<i128>(o.num_);
+            if (fits_inline(new_n)) return Rational(static_cast<int64_t>(new_n), o.den_, RawTag{});
+            return make_big(i128_to_bigint(new_n), BigInt(o.den_));
+        }
+        if (o.den_ == 1) {
+            i128 new_n = static_cast<i128>(o.num_) * den_ + static_cast<i128>(num_);
+            if (fits_inline(new_n)) return Rational(static_cast<int64_t>(new_n), den_, RawTag{});
+            return make_big(i128_to_bigint(new_n), BigInt(den_));
         }
         uint64_t g = gcd_u64(static_cast<uint64_t>(den_), static_cast<uint64_t>(o.den_));
         int64_t td = den_ / static_cast<int64_t>(g);
@@ -225,15 +307,18 @@ Rational Rational::add(const Rational& o) const {
         i128 new_n = static_cast<i128>(num_) * od + static_cast<i128>(o.num_) * td;
         i128 new_d = static_cast<i128>(den_) * od;
         if (new_n == 0) return zero();
-        u128 g2 = gcd_u128(abs_i128(new_n), static_cast<u128>(new_d));
-        if (g2 > 1) {
-            new_n /= static_cast<i128>(g2);
-            new_d /= static_cast<i128>(g2);
+        if (g > 1) {
+            // Every prime factor of gcd(new_n, new_d) divides g.
+            uint64_t g2 = gcd_u64(static_cast<uint64_t>(abs_i128(new_n) % g), g);
+            if (g2 > 1) {
+                new_n /= static_cast<i128>(g2);
+                new_d /= static_cast<i128>(g2);
+            }
         }
         if (fits_inline(new_n) && fits_inline(new_d)) {
             return Rational(static_cast<int64_t>(new_n), static_cast<int64_t>(new_d), RawTag{});
         }
-        return value_of(i128_to_bigint(new_n), i128_to_bigint(new_d));
+        return make_big(i128_to_bigint(new_n), i128_to_bigint(new_d));
     }
     // Special values (inf/nan)
     if (is_zero()) return o;
@@ -251,6 +336,8 @@ Rational Rational::add(const Rational& o) const {
     if (td == od) {
         return value_of(tn + on, td);
     }
+    if (td.is_one()) return make_big(tn * od + on, std::move(od));
+    if (od.is_one()) return make_big(on * td + tn, std::move(td));
     BigInt g = BigInt::gcd(td, od);
     BigInt tdg = td / g;
     BigInt odg = od / g;
@@ -258,6 +345,13 @@ Rational Rational::add(const Rational& o) const {
 }
 
 Rational Rational::sub(const Rational& o) const {
+    if (den_ == 1 && o.den_ == 1) {
+        int64_t s;
+        if (!__builtin_sub_overflow(num_, o.num_, &s) && s != kMinInt64) {
+            return Rational(s, 1, RawTag{});
+        }
+        return value_of(i128_to_bigint(static_cast<i128>(num_) - static_cast<i128>(o.num_)));
+    }
     if (o.is_zero()) return *this;
     return add(o.negate());
 }
@@ -265,15 +359,26 @@ Rational Rational::sub(const Rational& o) const {
 Rational Rational::mul(const Rational& o) const {
     if (den_ > 0 && o.den_ > 0) {
         if (num_ == 0 || o.num_ == 0) return zero();
+        if (den_ == 1 && o.den_ == 1) {
+            int64_t p;
+            if (!__builtin_mul_overflow(num_, o.num_, &p) && p != kMinInt64) {
+                return Rational(p, 1, RawTag{});
+            }
+            return value_of(i128_to_bigint(static_cast<i128>(num_) * static_cast<i128>(o.num_)));
+        }
         if (den_ == 1 && num_ == 1) return o;
         if (o.den_ == 1 && o.num_ == 1) return *this;
-        if (den_ == 1 && num_ == -1) return o.negate();
-        if (o.den_ == 1 && o.num_ == -1) return negate();
-        // Cross-cancel before multiplying to stay inline longer!
-        uint64_t g1 = gcd_u64(static_cast<uint64_t>(num_ < 0 ? -num_ : num_), static_cast<uint64_t>(o.den_));
-        uint64_t g2 = gcd_u64(static_cast<uint64_t>(o.num_ < 0 ? -o.num_ : o.num_), static_cast<uint64_t>(den_));
-        i128 n = static_cast<i128>(num_ / static_cast<int64_t>(g1)) * (o.num_ / static_cast<int64_t>(g2));
-        i128 d = static_cast<i128>(den_ / static_cast<int64_t>(g2)) * (o.den_ / static_cast<int64_t>(g1));
+        if (den_ == 1 && num_ == -1) return Rational(-o.num_, o.den_, RawTag{});
+        if (o.den_ == 1 && o.num_ == -1) return Rational(-num_, den_, RawTag{});
+        // Cross-cancel before multiplying (skip gcd when denominator is 1).
+        uint64_t g1 = (o.den_ == 1) ? 1u
+            : gcd_u64(static_cast<uint64_t>(num_ < 0 ? -num_ : num_), static_cast<uint64_t>(o.den_));
+        uint64_t g2 = (den_ == 1) ? 1u
+            : gcd_u64(static_cast<uint64_t>(o.num_ < 0 ? -o.num_ : o.num_), static_cast<uint64_t>(den_));
+        i128 n = static_cast<i128>(g1 == 1 ? num_ : num_ / static_cast<int64_t>(g1)) *
+                 (g2 == 1 ? o.num_ : o.num_ / static_cast<int64_t>(g2));
+        i128 d = static_cast<i128>(g2 == 1 ? den_ : den_ / static_cast<int64_t>(g2)) *
+                 (g1 == 1 ? o.den_ : o.den_ / static_cast<int64_t>(g1));
         if (fits_inline(n) && fits_inline(d)) {
             return Rational(static_cast<int64_t>(n), static_cast<int64_t>(d), RawTag{});
         }
@@ -289,6 +394,89 @@ Rational Rational::mul(const Rational& o) const {
     if (is_mone()) return o.negate();
     if (o.is_mone()) return negate();
     return value_of(numerator() * o.numerator(), denominator() * o.denominator());
+}
+
+Rational& Rational::add_mul_inplace(const Rational& a, const Rational& b) {
+    if (a.is_zero() || b.is_zero()) return *this;
+    if (den_ == 1 && a.den_ == 1 && b.den_ == 1) {
+        // |num_|, |a.num_|, |b.num_| <= INT64_MAX => |num_ + a*b| < 2^126 + 2^63 < INT128_MAX
+        i128 v = static_cast<i128>(num_) + static_cast<i128>(a.num_) * static_cast<i128>(b.num_);
+        if (fits_inline(v)) {
+            num_ = static_cast<int64_t>(v);
+            return *this;
+        }
+        *this = value_of(i128_to_bigint(v));
+        return *this;
+    }
+    if (den_ > 0 && a.den_ > 0 && b.den_ > 0) {
+        if (num_ == 0) {
+            *this = a.mul(b);
+            return *this;
+        }
+        uint64_t g1 = (b.den_ == 1) ? 1u
+            : gcd_u64(static_cast<uint64_t>(a.num_ < 0 ? -a.num_ : a.num_), static_cast<uint64_t>(b.den_));
+        uint64_t g2 = (a.den_ == 1) ? 1u
+            : gcd_u64(static_cast<uint64_t>(b.num_ < 0 ? -b.num_ : b.num_), static_cast<uint64_t>(a.den_));
+        i128 pn = static_cast<i128>(g1 == 1 ? a.num_ : a.num_ / static_cast<int64_t>(g1)) *
+                  (g2 == 1 ? b.num_ : b.num_ / static_cast<int64_t>(g2));
+        i128 pd = static_cast<i128>(g2 == 1 ? a.den_ : a.den_ / static_cast<int64_t>(g2)) *
+                  (g1 == 1 ? b.den_ : b.den_ / static_cast<int64_t>(g1));
+        if (fits_inline(pn) && fits_inline(pd)) {
+            int64_t pns = static_cast<int64_t>(pn);
+            int64_t pds = static_cast<int64_t>(pd);
+            if (den_ == pds) {
+                i128 n = static_cast<i128>(num_) + static_cast<i128>(pns);
+                if (n == 0) { num_ = 0; den_ = 1; return *this; }
+                if (den_ == 1) {
+                    if (fits_inline(n)) { num_ = static_cast<int64_t>(n); return *this; }
+                    *this = value_of(i128_to_bigint(n));
+                    return *this;
+                }
+                uint64_t g = gcd_u64(static_cast<uint64_t>(abs_i128(n) % static_cast<u128>(den_)),
+                                     static_cast<uint64_t>(den_));
+                if (g > 1) { n /= static_cast<i128>(g); den_ /= static_cast<int64_t>(g); }
+                if (fits_inline(n)) { num_ = static_cast<int64_t>(n); return *this; }
+                *this = make_big(i128_to_bigint(n), BigInt(den_));
+                return *this;
+            }
+            if (den_ == 1) {
+                i128 new_n = static_cast<i128>(num_) * pds + static_cast<i128>(pns);
+                if (fits_inline(new_n)) { num_ = static_cast<int64_t>(new_n); den_ = pds; return *this; }
+                *this = make_big(i128_to_bigint(new_n), BigInt(pds));
+                return *this;
+            }
+            if (pds == 1) {
+                i128 new_n = static_cast<i128>(pns) * den_ + static_cast<i128>(num_);
+                if (fits_inline(new_n)) { num_ = static_cast<int64_t>(new_n); return *this; }
+                *this = make_big(i128_to_bigint(new_n), BigInt(den_));
+                return *this;
+            }
+            uint64_t g = gcd_u64(static_cast<uint64_t>(den_), static_cast<uint64_t>(pds));
+            int64_t td = den_ / static_cast<int64_t>(g);
+            int64_t od = pds / static_cast<int64_t>(g);
+            i128 new_n = static_cast<i128>(num_) * od + static_cast<i128>(pns) * td;
+            i128 new_d = static_cast<i128>(den_) * od;
+            if (new_n == 0) { num_ = 0; den_ = 1; return *this; }
+            if (g > 1) {
+                uint64_t g2 = gcd_u64(static_cast<uint64_t>(abs_i128(new_n) % g), g);
+                if (g2 > 1) {
+                    new_n /= static_cast<i128>(g2);
+                    new_d /= static_cast<i128>(g2);
+                }
+            }
+            if (fits_inline(new_n) && fits_inline(new_d)) {
+                num_ = static_cast<int64_t>(new_n);
+                den_ = static_cast<int64_t>(new_d);
+                return *this;
+            }
+            *this = make_big(i128_to_bigint(new_n), i128_to_bigint(new_d));
+            return *this;
+        }
+        *this = add(make_big(i128_to_bigint(pn), i128_to_bigint(pd)));
+        return *this;
+    }
+    *this = add(a.mul(b));
+    return *this;
 }
 
 Rational Rational::mul(const BigInt& o) const {
@@ -320,11 +508,15 @@ Rational Rational::div(const Rational& o) const {
             on = -on;
             od = -od;
         }
-        // multiply by od / on (cross-canceling)
-        uint64_t g1 = gcd_u64(static_cast<uint64_t>(num_ < 0 ? -num_ : num_), static_cast<uint64_t>(on));
-        uint64_t g2 = gcd_u64(static_cast<uint64_t>(od < 0 ? -od : od), static_cast<uint64_t>(den_));
-        i128 n = static_cast<i128>(num_ / static_cast<int64_t>(g1)) * (od / static_cast<int64_t>(g2));
-        i128 d = static_cast<i128>(den_ / static_cast<int64_t>(g2)) * (on / static_cast<int64_t>(g1));
+        // multiply by od / on (cross-canceling; skip gcd when denominator is 1)
+        uint64_t g1 = (on == 1) ? 1u
+            : gcd_u64(static_cast<uint64_t>(num_ < 0 ? -num_ : num_), static_cast<uint64_t>(on));
+        uint64_t g2 = (den_ == 1) ? 1u
+            : gcd_u64(static_cast<uint64_t>(od < 0 ? -od : od), static_cast<uint64_t>(den_));
+        i128 n = static_cast<i128>(g1 == 1 ? num_ : num_ / static_cast<int64_t>(g1)) *
+                 (g2 == 1 ? od : od / static_cast<int64_t>(g2));
+        i128 d = static_cast<i128>(g2 == 1 ? den_ : den_ / static_cast<int64_t>(g2)) *
+                 (g1 == 1 ? on : on / static_cast<int64_t>(g1));
         if (fits_inline(n) && fits_inline(d)) {
             return Rational(static_cast<int64_t>(n), static_cast<int64_t>(d), RawTag{});
         }
@@ -416,11 +608,14 @@ Rational Rational::gcd(const Rational& o) const {
     if (o.is_zero()) return abs();
     if (den_ == 0 || o.den_ == 0) return nan();
     if (den_ > 0 && o.den_ > 0) {
-        uint64_t gd = gcd_u64(static_cast<uint64_t>(den_), static_cast<uint64_t>(o.den_));
-        i128 d = static_cast<i128>(den_ / static_cast<int64_t>(gd)) * o.den_;
         uint64_t an = static_cast<uint64_t>(num_ < 0 ? -num_ : num_);
         uint64_t ao = static_cast<uint64_t>(o.num_ < 0 ? -o.num_ : o.num_);
         uint64_t gn = gcd_u64(an, ao);
+        if (den_ == 1 && o.den_ == 1) {
+            return Rational(static_cast<int64_t>(gn), 1, RawTag{});
+        }
+        uint64_t gd = gcd_u64(static_cast<uint64_t>(den_), static_cast<uint64_t>(o.den_));
+        i128 d = static_cast<i128>(den_ / static_cast<int64_t>(gd)) * o.den_;
         if (fits_inline(d)) {
             return value_of(static_cast<int64_t>(gn), static_cast<int64_t>(d));
         }

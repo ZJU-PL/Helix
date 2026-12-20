@@ -3,10 +3,8 @@
 #include "theory/cclosure/cclosure.hpp"
 
 #include <algorithm>
-#include <map>
 #include <cassert>
 #include <cmath>
-#include <map>
 
 namespace helix {
 
@@ -17,7 +15,75 @@ inline uint64_t unordered_pair_key(uint32_t a, uint32_t b) noexcept {
     return (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b);
 }
 
+inline void insert_sorted_bound(LinVar* v, BoundConstraint* bc) {
+    auto it = std::lower_bound(v->bounds.begin(), v->bounds.end(), bc->bound(),
+        [](const BoundConstraint* a, const InfinitesimalNumber& b) { return a->bound() < b; });
+    v->bounds.insert(it, bc);
+    if (v->lower.is_finite() || v->upper.is_finite()) v->bounds_dirty = true;
+}
+
+inline void insert_sorted_eq(LinVar* v, LAEquality* eq) {
+    auto it = std::lower_bound(v->equalities.begin(), v->equalities.end(), eq->value(),
+        [](const LAEquality* a, const Rational& val) { return a->value() < val; });
+    v->equalities.insert(it, eq);
+    if (v->lower.is_finite() || v->upper.is_finite()) v->eqs_dirty = true;
+}
+
 } // namespace
+
+uint32_t LinArSolve::next_work_gen() {
+    const size_t n = vars_.size();
+    if (work_vals_.size() < n) {
+        work_vals_.resize(n);
+        work_gen_.resize(n, 0);
+    }
+    if (++work_cur_gen_ == 0) {
+        std::fill(work_gen_.begin(), work_gen_.end(), 0);
+        work_cur_gen_ = 1;
+    }
+    work_ids_.clear();
+    return work_cur_gen_;
+}
+
+uint32_t LinArSolve::next_soi_gen() {
+    const size_t n = vars_.size();
+    if (soi_grad_vals_.size() < n) {
+        soi_grad_vals_.resize(n);
+        soi_grad_gen_.resize(n, 0);
+    }
+    if (++soi_cur_gen_ == 0) {
+        std::fill(soi_grad_gen_.begin(), soi_grad_gen_.end(), 0);
+        soi_cur_gen_ = 1;
+    }
+    soi_oobs_.clear();
+    soi_grad_ids_.clear();
+    return soi_cur_gen_;
+}
+
+uint32_t LinArSolve::next_lit_stamp() {
+    if (++seen_lit_gen_ == 0 || seen_lit_gen_ >= (1u << 30)) {
+        std::fill(seen_lit_stamp_.begin(), seen_lit_stamp_.end(), 0);
+        seen_lit_gen_ = 1;
+    }
+    return seen_lit_gen_;
+}
+
+bool LinArSolve::mark_seen_lit(Literal lit, uint32_t gen) {
+    int32_t aidx = lit.get_atom()->index_in_engine;
+    assert(aidx >= 0);
+    size_t idx = static_cast<size_t>(aidx);
+    if (idx >= seen_lit_stamp_.size()) seen_lit_stamp_.resize(idx + 1, 0);
+    uint32_t bit = lit.is_negated() ? 2u : 1u;
+    uint32_t base = gen << 2;
+    uint32_t cur = seen_lit_stamp_[idx];
+    if ((cur & ~3u) != base) {
+        seen_lit_stamp_[idx] = base | bit;
+        return true;
+    }
+    if ((cur & bit) != 0) return false;
+    seen_lit_stamp_[idx] = cur | bit;
+    return true;
+}
 
 std::string BoundConstraint::to_string() const {
     return "(v" + std::to_string(var_->id) + " <= " + bound_.to_string() + ")";
@@ -95,40 +161,52 @@ LinVar* LinArSolve::find_or_create_slack(const std::vector<std::pair<uint32_t, R
 
     TableauRow row;
     row.basic_var = s->id;
-    ExactInfinitesimalNumber val(Rational::zero(), Rational::zero());
+    const uint32_t gen = next_work_gen();
+    auto accum = [&](uint32_t vid, const Rational& c) {
+        if (work_gen_[vid] != gen) {
+            work_gen_[vid] = gen;
+            work_ids_.push_back(vid);
+            work_vals_[vid] = c;
+        } else {
+            work_vals_[vid] = work_vals_[vid].add(c);
+        }
+    };
     for (const auto& [vid, coeff] : norm_def) {
         LinVar* x = vars_[vid];
         if (!x->is_basic) {
-            if (Rational* cur = row.coeffs.find_ptr(vid)) {
-                Rational sum = cur->add(coeff);
-                if (sum.is_zero()) row.coeffs.erase(vid);
-                else *cur = sum;
-            } else {
-                row.coeffs.put(vid, coeff);
-            }
+            accum(vid, coeff);
         } else {
             // Substitute basic variable's row so invariant holds!
             const TableauRow& xrow = rows_[x->basic_row];
-            for (const auto& e : xrow.coeffs) {
-                Rational prod = coeff.mul(e.value);
-                if (Rational* cur = row.coeffs.find_ptr(e.key)) {
-                    Rational sum = cur->add(prod);
-                    if (sum.is_zero()) row.coeffs.erase(e.key);
-                    else *cur = sum;
+            for (size_t k = 0; k < xrow.idx.size(); ++k) {
+                uint32_t xvid = xrow.idx[k];
+                if (work_gen_[xvid] != gen) {
+                    work_gen_[xvid] = gen;
+                    work_ids_.push_back(xvid);
+                    work_vals_[xvid] = coeff.mul(xrow.coeff[k]);
                 } else {
-                    row.coeffs.put(e.key, prod);
+                    work_vals_[xvid].add_mul_inplace(coeff, xrow.coeff[k]);
                 }
             }
         }
     }
-    for (const auto& e : row.coeffs) {
-        val.add_mul(e.value, vars_[e.key]->value);
+    std::sort(work_ids_.begin(), work_ids_.end());
+    row.idx.reserve(work_ids_.size());
+    row.coeff.reserve(work_ids_.size());
+    ExactInfinitesimalNumber val(Rational::zero(), Rational::zero());
+    for (uint32_t vid : work_ids_) {
+        if (!work_vals_[vid].is_zero()) {
+            val.add_mul(work_vals_[vid], vars_[vid]->value);
+            row.idx.push_back(vid);
+            row.coeff.push_back(std::move(work_vals_[vid]));
+        }
+        work_vals_[vid] = Rational::zero();
     }
     s->value = val;
-    rows_.push_back(std::move(row));
-    for (const auto& e : rows_[row_idx].coeffs) {
-        add_col_entry(e.key, row_idx);
+    for (uint32_t vid : row.idx) {
+        add_col_entry(vid, row_idx);
     }
+    rows_.push_back(std::move(row));
     slack_map_.emplace(std::move(key), s);
     return s;
 }
@@ -225,7 +303,7 @@ BoundConstraint* LinArSolve::get_or_create_var_bound(LinVar* v, const Infinitesi
     owned_bounds_.push_back(std::move(bc));
     all_bounds_.push_back(raw);
     bound_map_.emplace(key, raw);
-    v->bounds.push_back(raw);
+    insert_sorted_bound(v, raw);
     engine_.add_atom(raw);
     return raw;
 }
@@ -303,7 +381,7 @@ LAEquality* LinArSolve::get_or_create_var_eq(LinVar* v, const Rational& val) {
     owned_eqs_.push_back(std::move(eq));
     all_eqs_.push_back(raw);
     eq_map_.emplace(key, raw);
-    v->equalities.push_back(raw);
+    insert_sorted_eq(v, raw);
     engine_.add_atom(raw);
     return raw;
 }
@@ -322,7 +400,7 @@ LAEquality* LinArSolve::create_equality(const SMTAffineTerm& lhs_minus_rhs, bool
     owned_eqs_.push_back(std::move(eq));
     all_eqs_.push_back(raw);
     eq_map_.emplace(key, raw);
-    v->equalities.push_back(raw);
+    insert_sorted_eq(v, raw);
     engine_.add_atom(raw);
     return raw;
 }
@@ -364,9 +442,10 @@ void LinArSolve::update_nonbasic_value(LinVar* v, const ExactInfinitesimalNumber
     ExactInfinitesimalNumber diff = new_val.sub(v->value);
     if (diff.real().is_zero() && diff.eps().is_zero()) return;
     v->value = new_val;
+    const uint32_t vid = v->id;
     for (uint32_t ridx : v->col_rows) {
         TableauRow& row = rows_[ridx];
-        const Rational* coeff = row.coeffs.find_ptr(v->id);
+        const Rational* coeff = row.find_ptr(vid);
         if (coeff) {
             vars_[row.basic_var]->value.add_mul(*coeff, diff);
         }
@@ -378,30 +457,41 @@ void LinArSolve::pivot(uint32_t row_idx, uint32_t entering_id) {
     ++num_pivots_;
     TableauRow& row = rows_[row_idx];
     uint32_t leaving_id = row.basic_var;
-    const Rational* a_e_ptr = row.coeffs.find_ptr(entering_id);
-    assert(a_e_ptr && !a_e_ptr->is_zero());
-    Rational a_e = *a_e_ptr;
+    size_t epos = row.find_pos(entering_id);
+    assert(epos < row.idx.size() && !row.coeff[epos].is_zero());
+    Rational a_e = row.coeff[epos];
     Rational inv_a_e = a_e.inverse();
     Rational neg_inv = inv_a_e.negate();
 
-    // Update column occurrences for the old row
-    for (const auto& e : row.coeffs) {
-        remove_col_entry(e.key, row_idx);
-    }
-
     // Build new row: entering = inv_a_e * leaving + sum_{j != entering} (-a_j / a_e) * j
-    LinkedHashMap<uint32_t, Rational> new_coeffs;
-    new_coeffs.reserve(row.coeffs.size() + 1);
-    new_coeffs.put(leaving_id, inv_a_e);
-    for (const auto& e : row.coeffs) {
-        if (e.key == entering_id) continue;
-        new_coeffs.put(e.key, e.value.mul(neg_inv));
+    // Keep strictly sorted order using reusable scratch buffers (zero heap allocation after warmup).
+    pivot_idx_buf_.clear();
+    pivot_coeff_buf_.clear();
+    pivot_idx_buf_.reserve(row.idx.size());
+    pivot_coeff_buf_.reserve(row.idx.size());
+    bool inserted_leaving = false;
+    for (size_t i = 0; i < row.idx.size(); ++i) {
+        uint32_t vid = row.idx[i];
+        if (!inserted_leaving && vid > leaving_id) {
+            pivot_idx_buf_.push_back(leaving_id);
+            pivot_coeff_buf_.push_back(inv_a_e);
+            inserted_leaving = true;
+        }
+        if (i == epos) continue;
+        pivot_idx_buf_.push_back(vid);
+        pivot_coeff_buf_.push_back(row.coeff[i].mul(neg_inv));
+    }
+    if (!inserted_leaving) {
+        pivot_idx_buf_.push_back(leaving_id);
+        pivot_coeff_buf_.push_back(std::move(inv_a_e));
     }
     row.basic_var = entering_id;
-    row.coeffs = std::move(new_coeffs);
-    for (const auto& e : row.coeffs) {
-        add_col_entry(e.key, row_idx);
-    }
+    row.idx.swap(pivot_idx_buf_);
+    row.coeff.swap(pivot_coeff_buf_);
+
+    // Only entering_id leaves and leaving_id enters row_idx; all other entries stay in row_idx.
+    remove_col_entry(entering_id, row_idx);
+    add_col_entry(leaving_id, row_idx);
 
     // Update basic/non-basic flags
     vars_[leaving_id]->is_basic = false;
@@ -409,32 +499,67 @@ void LinArSolve::pivot(uint32_t row_idx, uint32_t entering_id) {
     vars_[entering_id]->is_basic = true;
     vars_[entering_id]->basic_row = static_cast<int32_t>(row_idx);
 
-    // Substitute entering_id in all other rows containing entering_id
-    std::vector<uint32_t> other_rows = vars_[entering_id]->col_rows;
-    for (uint32_t oridx : other_rows) {
+    // Swap out entering_id's remaining column occurrences (no copy; leaves col_rows empty).
+    pivot_other_rows_.clear();
+    pivot_other_rows_.swap(vars_[entering_id]->col_rows);
+    const auto& r_idx = row.idx;
+    const auto& r_coeff = row.coeff;
+    const size_t r_len = r_idx.size();
+
+    for (uint32_t oridx : pivot_other_rows_) {
         if (oridx == row_idx) continue;
         TableauRow& orow = rows_[oridx];
-        auto factor_opt = orow.coeffs.remove(entering_id);
-        if (!factor_opt.has_value()) continue;
-        Rational factor = *factor_opt;
-        remove_col_entry(entering_id, oridx);
+        size_t opos = orow.find_pos(entering_id);
+        if (opos >= orow.idx.size()) continue;
+        Rational factor = orow.coeff[opos];
 
-        for (const auto& e : row.coeffs) {
-            Rational prod = factor.mul(e.value);
-            if (Rational* cur = orow.coeffs.find_ptr(e.key)) {
-                Rational sum = cur->add(prod);
-                if (sum.is_zero()) {
-                    orow.coeffs.erase(e.key);
-                    remove_col_entry(e.key, oridx);
+        // Sorted two-pointer merge: orow := (orow \ {entering_id}) + factor * row
+        pivot_idx_buf_.clear();
+        pivot_coeff_buf_.clear();
+        const size_t o_len = orow.idx.size();
+        size_t i = 0, j = 0;
+        while (i < o_len && j < r_len) {
+            if (i == opos) { ++i; continue; }
+            uint32_t ov = orow.idx[i];
+            uint32_t rv = r_idx[j];
+            if (ov == rv) {
+                orow.coeff[i].add_mul_inplace(factor, r_coeff[j]);
+                if (!orow.coeff[i].is_zero()) {
+                    pivot_idx_buf_.push_back(ov);
+                    pivot_coeff_buf_.push_back(std::move(orow.coeff[i]));
                 } else {
-                    *cur = sum;
+                    remove_col_entry(ov, oridx);
                 }
+                ++i; ++j;
+            } else if (ov < rv) {
+                pivot_idx_buf_.push_back(ov);
+                pivot_coeff_buf_.push_back(std::move(orow.coeff[i]));
+                ++i;
             } else {
-                orow.coeffs.put(e.key, prod);
-                add_col_entry(e.key, oridx);
+                pivot_idx_buf_.push_back(rv);
+                pivot_coeff_buf_.push_back(factor.mul(r_coeff[j]));
+                add_col_entry(rv, oridx);
+                ++j;
             }
         }
+        while (i < o_len) {
+            if (i != opos) {
+                pivot_idx_buf_.push_back(orow.idx[i]);
+                pivot_coeff_buf_.push_back(std::move(orow.coeff[i]));
+            }
+            ++i;
+        }
+        while (j < r_len) {
+            uint32_t rv = r_idx[j];
+            pivot_idx_buf_.push_back(rv);
+            pivot_coeff_buf_.push_back(factor.mul(r_coeff[j]));
+            add_col_entry(rv, oridx);
+            ++j;
+        }
+        orow.idx.swap(pivot_idx_buf_);
+        orow.coeff.swap(pivot_coeff_buf_);
     }
+    assert(vars_[entering_id]->col_rows.empty());
 }
 
 Clause* LinArSolve::make_row_conflict(const TableauRow& row, bool violated_lower) {
@@ -445,27 +570,30 @@ Clause* LinArSolve::make_row_conflict(const TableauRow& row, bool violated_lower
     LinVar* b = vars_[row.basic_var];
     auto* ann = engine_.own_annotation<LAAnnotation>("Farkas");
     std::vector<Literal> lits;
-    std::unordered_set<Literal, LiteralHash> seen;
+    lits.reserve(row.idx.size() + 1);
+    const uint32_t gen = next_lit_stamp();
     auto add_reason = [&](Literal r, const Rational& coeff) {
         if (r.is_null()) return;
         ann->add(r, coeff);
         Literal neg = r.negate();
-        if (seen.insert(neg).second) lits.push_back(neg);
+        if (mark_seen_lit(neg, gen)) lits.push_back(neg);
     };
 
     if (violated_lower) {
         add_reason(b->lower_reason, Rational::one());
-        for (const auto& e : row.coeffs) {
-            LinVar* x = vars_[e.key];
-            if (e.value.is_negative()) add_reason(x->lower_reason, e.value.abs());
-            else add_reason(x->upper_reason, e.value);
+        for (size_t k = 0; k < row.idx.size(); ++k) {
+            LinVar* x = vars_[row.idx[k]];
+            const Rational& c = row.coeff[k];
+            if (c.is_negative()) add_reason(x->lower_reason, c.abs());
+            else add_reason(x->upper_reason, c);
         }
     } else {
         add_reason(b->upper_reason, Rational::one());
-        for (const auto& e : row.coeffs) {
-            LinVar* x = vars_[e.key];
-            if (e.value.is_negative()) add_reason(x->upper_reason, e.value.abs());
-            else add_reason(x->lower_reason, e.value);
+        for (size_t k = 0; k < row.idx.size(); ++k) {
+            LinVar* x = vars_[row.idx[k]];
+            const Rational& c = row.coeff[k];
+            if (c.is_negative()) add_reason(x->upper_reason, c.abs());
+            else add_reason(x->lower_reason, c);
         }
     }
     return engine_.make_theory_clause(std::move(lits), ann);
@@ -474,57 +602,51 @@ Clause* LinArSolve::make_row_conflict(const TableauRow& row, bool violated_lower
 Clause* LinArSolve::try_soi_step(bool& out_pivoted) {
     out_pivoted = false;
     // Sum-of-Infeasibilities (SOI, KBD2013 / SOIPivoter.java) pivot step:
-    //  1. Immediately report single-row conflicts if every non-basic sits at its blocking bound.
-    //  2. Accumulate gradient across all out-of-bounds basic rows and pick steepest move.
-    //  3. On zero-freedom plateaus, fall back to a deterministic Bland limiter (smallest vid/row).
-    // Use dense gradient accumulation over variable IDs (no RB-tree allocations).
-    struct OobRow { uint32_t ridx; bool lower; };
-    std::vector<OobRow> oobs;
-    const size_t nvars = vars_.size();
-    std::vector<Rational> grad_vals(nvars);
-    std::vector<uint8_t> grad_seen(nvars, 0);
-    std::vector<uint32_t> grad_ids;
+    // Reuse dense gradient buffer across calls (zero per-iteration heap allocation).
+    const uint32_t gen = next_soi_gen();
     for (uint32_t ri = 0; ri < static_cast<uint32_t>(rows_.size()); ++ri) {
-        LinVar* b = vars_[rows_[ri].basic_var];
+        const TableauRow& r = rows_[ri];
+        LinVar* b = vars_[r.basic_var];
         bool is_lo = b->lower.is_finite() && b->value.compare_to(b->lower) < 0;
         bool is_hi = !is_lo && b->upper.is_finite() && b->value.compare_to(b->upper) > 0;
         if (!is_lo && !is_hi) continue;
         bool row_conflict = true;
-        for (const auto& e : rows_[ri].coeffs) {
-            LinVar* x = vars_[e.key];
+        for (size_t k = 0; k < r.idx.size(); ++k) {
+            uint32_t vid = r.idx[k];
+            const Rational& c = r.coeff[k];
+            LinVar* x = vars_[vid];
             bool can_enter = false;
             if (is_lo) {
-                can_enter = e.value.is_negative()
+                can_enter = c.is_negative()
                     ? (!x->lower.is_finite() || x->value.compare_to(x->lower) > 0)
                     : (!x->upper.is_finite() || x->value.compare_to(x->upper) < 0);
             } else {
-                can_enter = e.value.is_negative()
+                can_enter = c.is_negative()
                     ? (!x->upper.is_finite() || x->value.compare_to(x->upper) < 0)
                     : (!x->lower.is_finite() || x->value.compare_to(x->lower) > 0);
             }
             if (can_enter) row_conflict = false;
-            Rational contrib = is_lo ? e.value.negate() : e.value;
-            if (!grad_seen[e.key]) {
-                grad_seen[e.key] = 1;
-                grad_ids.push_back(e.key);
-                grad_vals[e.key] = std::move(contrib);
+            if (soi_grad_gen_[vid] != gen) {
+                soi_grad_gen_[vid] = gen;
+                soi_grad_ids_.push_back(vid);
+                soi_grad_vals_[vid] = is_lo ? c.negate() : c;
             } else {
-                grad_vals[e.key] = grad_vals[e.key].add(contrib);
+                soi_grad_vals_[vid] = is_lo ? soi_grad_vals_[vid].sub(c) : soi_grad_vals_[vid].add(c);
             }
         }
         if (row_conflict) {
-            return make_row_conflict(rows_[ri], is_lo);
+            return make_row_conflict(r, is_lo);
         }
-        oobs.push_back({ri, is_lo});
+        soi_oobs_.push_back({ri, is_lo});
     }
-    if (oobs.size() < 2) return nullptr;
-    std::sort(grad_ids.begin(), grad_ids.end());
+    if (soi_oobs_.size() < 2) return nullptr;
+    std::sort(soi_grad_ids_.begin(), soi_grad_ids_.end());
 
     uint32_t best_col = UINT32_MAX;
     bool best_inc = false;
     Rational best_abs = Rational::zero();
-    for (uint32_t vid : grad_ids) {
-        const Rational& grad = grad_vals[vid];
+    for (uint32_t vid : soi_grad_ids_) {
+        const Rational& grad = soi_grad_vals_[vid];
         if (grad.is_zero()) continue;
         LinVar* x = vars_[vid];
         bool inc = grad.is_negative(); // gradient < 0 => increasing x reduces SOI
@@ -532,7 +654,8 @@ Clause* LinArSolve::try_soi_step(bool& out_pivoted) {
                             : (!x->lower.is_finite() || x->value.compare_to(x->lower) > 0);
         if (!can_move) continue;
         Rational gabs = grad.abs();
-        if (best_col == UINT32_MAX || gabs > best_abs) {
+        if (best_col == UINT32_MAX || gabs > best_abs ||
+            (gabs == best_abs && x->col_rows.size() < vars_[best_col]->col_rows.size())) {
             best_col = vid;
             best_inc = inc;
             best_abs = gabs;
@@ -540,8 +663,8 @@ Clause* LinArSolve::try_soi_step(bool& out_pivoted) {
     }
     if (best_col == UINT32_MAX) {
         // Zero-freedom plateau: pick first movable column (deterministic Bland limiter)
-        for (uint32_t vid : grad_ids) {
-            const Rational& grad = grad_vals[vid];
+        for (uint32_t vid : soi_grad_ids_) {
+            const Rational& grad = soi_grad_vals_[vid];
             if (grad.is_zero()) continue;
             LinVar* x = vars_[vid];
             bool inc = grad.is_negative();
@@ -557,8 +680,8 @@ Clause* LinArSolve::try_soi_step(bool& out_pivoted) {
     uint32_t best_ridx = UINT32_MAX;
     ExactInfinitesimalNumber best_step;
     ExactInfinitesimalNumber best_target;
-    for (const auto& ob : oobs) {
-        const Rational* cp = rows_[ob.ridx].coeffs.find_ptr(best_col);
+    for (const auto& ob : soi_oobs_) {
+        const Rational* cp = rows_[ob.ridx].find_ptr(best_col);
         if (!cp || cp->is_zero()) continue;
         bool moves_right = (cp->signum() > 0) == best_inc;
         if (moves_right != ob.lower) continue;
@@ -636,19 +759,21 @@ Clause* LinArSolve::solve_simplex() {
         TableauRow& row = rows_[viol->basic_row];
         // Find suitable non-basic entering variable
         uint32_t entering = UINT32_MAX;
-        for (const auto& e : row.coeffs) {
-            LinVar* x = vars_[e.key];
+        for (size_t k = 0; k < row.idx.size(); ++k) {
+            uint32_t vid = row.idx[k];
+            const Rational& c = row.coeff[k];
+            LinVar* x = vars_[vid];
             bool can_enter = false;
             if (viol_lower) {
                 // Need to increase viol: if coeff > 0, can increase x; if coeff < 0, can decrease x
-                if (e.value.is_negative()) {
+                if (c.is_negative()) {
                     can_enter = !x->lower.is_finite() || x->value.compare_to(x->lower) > 0;
                 } else {
                     can_enter = !x->upper.is_finite() || x->value.compare_to(x->upper) < 0;
                 }
             } else {
                 // Need to decrease viol: if coeff > 0, can decrease x; if coeff < 0, can increase x
-                if (e.value.is_negative()) {
+                if (c.is_negative()) {
                     can_enter = !x->upper.is_finite() || x->value.compare_to(x->upper) < 0;
                 } else {
                     can_enter = !x->lower.is_finite() || x->value.compare_to(x->lower) > 0;
@@ -656,10 +781,14 @@ Clause* LinArSolve::solve_simplex() {
             }
             if (can_enter) {
                 if (use_bland) {
-                    if (entering == UINT32_MAX || e.key < entering) entering = e.key;
+                    if (entering == UINT32_MAX || vid < entering) entering = vid;
                 } else {
-                    entering = e.key;
-                    break;
+                    // Minimum fill-in heuristic: prefer non-basic variable appearing in fewest rows.
+                    if (entering == UINT32_MAX ||
+                        x->col_rows.size() < vars_[entering]->col_rows.size()) {
+                        entering = vid;
+                        if (x->col_rows.size() <= 1) break;
+                    }
                 }
             }
         }
@@ -668,20 +797,13 @@ Clause* LinArSolve::solve_simplex() {
             return make_row_conflict(row, viol_lower);
         }
 
-        // Compute target value for viol (exact bound)
+        // Compute target value for viol (exact bound) and pivot
         InfinitesimalNumber target_b = viol_lower ? viol->lower : viol->upper;
         ExactInfinitesimalNumber target_exact(target_b.real(), Rational::value_of(target_b.eps(), 1));
-        ExactInfinitesimalNumber b_diff = target_exact.sub(viol->value);
-        const Rational& a_e = *row.coeffs.find_ptr(entering);
-        ExactInfinitesimalNumber e_delta = b_diff.mul(a_e.inverse());
-        ExactInfinitesimalNumber new_e_val = vars_[entering]->value.add(e_delta);
-
-        // Perform pivot & update values
         uint32_t ridx = static_cast<uint32_t>(viol->basic_row);
         pivot(ridx, entering);
         // After pivot, old basic (viol) is now non-basic; update it to target_exact
         update_nonbasic_value(viol, target_exact);
-        (void)new_e_val;
     }
 }
 
@@ -698,7 +820,8 @@ Clause* LinArSolve::assert_lower(LinVar* v, const InfinitesimalNumber& bound, Li
         return engine_.make_theory_clause(std::move(lits), ann);
     }
     if (!v->lower.is_finite() || nb > v->lower) {
-        bound_undo_.push_back({v->id, true, v->lower, v->lower_reason, v->lower_is_strict});
+        InfinitesimalNumber old_lower = v->lower;
+        bound_undo_.push_back({v->id, true, old_lower, v->lower_reason, v->lower_is_strict});
         v->lower = nb;
         v->lower_reason = reason;
         v->lower_is_strict = strict;
@@ -707,7 +830,7 @@ Clause* LinArSolve::assert_lower(LinVar* v, const InfinitesimalNumber& bound, Li
             update_nonbasic_value(v, nv);
         }
         simplex_dirty_ = true;
-        propagate_bounds_for_var(v);
+        propagate_bounds_for_var(v, true, old_lower);
     }
     return nullptr;
 }
@@ -725,7 +848,8 @@ Clause* LinArSolve::assert_upper(LinVar* v, const InfinitesimalNumber& bound, Li
         return engine_.make_theory_clause(std::move(lits), ann);
     }
     if (!v->upper.is_finite() || nb < v->upper) {
-        bound_undo_.push_back({v->id, false, v->upper, v->upper_reason, v->upper_is_strict});
+        InfinitesimalNumber old_upper = v->upper;
+        bound_undo_.push_back({v->id, false, old_upper, v->upper_reason, v->upper_is_strict});
         v->upper = nb;
         v->upper_reason = reason;
         v->upper_is_strict = strict;
@@ -734,49 +858,188 @@ Clause* LinArSolve::assert_upper(LinVar* v, const InfinitesimalNumber& bound, Li
             update_nonbasic_value(v, nv);
         }
         simplex_dirty_ = true;
-        propagate_bounds_for_var(v);
+        propagate_bounds_for_var(v, false, old_upper);
     }
     return nullptr;
 }
 
-void LinArSolve::propagate_bounds_for_var(LinVar* v) {
-    // Cheap direct bound propagation:
-    //   if v <= upper and bc.bound >= upper => bc is TRUE
-    //   if v >= lower and bc.bound < lower  => bc is FALSE
-    for (BoundConstraint* bc : v->bounds) {
-        if (!bc->is_undecided()) continue;
-        if (v->upper.is_finite() && v->upper <= bc->bound()) {
-            std::vector<Literal> rs;
-            if (!v->upper_reason.is_null()) rs.push_back(v->upper_reason);
-            prop_queue_.push_back({bc->get_pos_lit(), std::move(rs),
-                engine_.own_annotation<LAAnnotation>("BoundProp")});
-        } else if (v->lower.is_finite() && v->lower > bc->bound()) {
-            std::vector<Literal> rs;
-            if (!v->lower_reason.is_null()) rs.push_back(v->lower_reason);
-            prop_queue_.push_back({bc->get_neg_lit(), std::move(rs),
-                engine_.own_annotation<LAAnnotation>("BoundProp")});
+void LinArSolve::propagate_bounds_for_var(LinVar* v, bool is_lower, const InfinitesimalNumber& old_bound) {
+    // v->bounds is sorted ascending by bound():
+    //   lower tightened old_bound -> v->lower: bc.bound < v->lower => bc is FALSE
+    //   upper tightened old_bound -> v->upper: bc.bound >= v->upper => bc is TRUE
+    if (!v->bounds.empty()) {
+        auto cmp_bc = [](const BoundConstraint* bc, const InfinitesimalNumber& b) {
+            return bc->bound() < b;
+        };
+        if (is_lower) {
+            auto begin = (!old_bound.is_finite() || v->bounds_dirty)
+                ? v->bounds.begin()
+                : std::lower_bound(v->bounds.begin(), v->bounds.end(), old_bound, cmp_bc);
+            auto end = std::lower_bound(begin, v->bounds.end(), v->lower, cmp_bc);
+            for (auto it = begin; it != end; ++it) {
+                BoundConstraint* bc = *it;
+                if (!bc->is_undecided()) continue;
+                std::vector<Literal> rs;
+                if (!v->lower_reason.is_null()) rs.push_back(v->lower_reason);
+                prop_queue_.push_back({bc->get_neg_lit(), std::move(rs),
+                    engine_.own_annotation<LAAnnotation>("BoundProp")});
+            }
+        } else {
+            auto begin = std::lower_bound(v->bounds.begin(), v->bounds.end(), v->upper, cmp_bc);
+            auto end = (!old_bound.is_finite() || v->bounds_dirty)
+                ? v->bounds.end()
+                : std::lower_bound(begin, v->bounds.end(), old_bound, cmp_bc);
+            for (auto it = begin; it != end; ++it) {
+                BoundConstraint* bc = *it;
+                if (!bc->is_undecided()) continue;
+                std::vector<Literal> rs;
+                if (!v->upper_reason.is_null()) rs.push_back(v->upper_reason);
+                prop_queue_.push_back({bc->get_pos_lit(), std::move(rs),
+                    engine_.own_annotation<LAAnnotation>("BoundProp")});
+            }
         }
     }
-    // Equalities: if lower == upper == val => eq is TRUE; if val < lower or val > upper => eq is FALSE
-    for (LAEquality* eq : v->equalities) {
-        if (!eq->is_undecided()) continue;
-        InfinitesimalNumber ev(eq->value(), 0);
-        if (v->lower.is_finite() && v->upper.is_finite() && v->lower == ev && v->upper == ev) {
-            std::vector<Literal> rs;
-            if (!v->lower_reason.is_null()) rs.push_back(v->lower_reason);
-            if (!v->upper_reason.is_null() && v->upper_reason != v->lower_reason) rs.push_back(v->upper_reason);
-            prop_queue_.push_back({eq->get_pos_lit(), std::move(rs),
-                engine_.own_annotation<LAAnnotation>("EqProp")});
-        } else if (v->lower.is_finite() && ev < v->lower) {
-            std::vector<Literal> rs;
-            if (!v->lower_reason.is_null()) rs.push_back(v->lower_reason);
-            prop_queue_.push_back({eq->get_neg_lit(), std::move(rs),
-                engine_.own_annotation<LAAnnotation>("EqProp")});
-        } else if (v->upper.is_finite() && ev > v->upper) {
-            std::vector<Literal> rs;
-            if (!v->upper_reason.is_null()) rs.push_back(v->upper_reason);
-            prop_queue_.push_back({eq->get_neg_lit(), std::move(rs),
-                engine_.own_annotation<LAAnnotation>("EqProp")});
+    // v->equalities is sorted ascending by value():
+    //   if lower == upper == val (exact) => eq is TRUE
+    //   if val < lower or val > upper   => eq is FALSE
+    if (!v->equalities.empty()) {
+        auto cmp_eq_inf = [](const LAEquality* eq, const InfinitesimalNumber& b) {
+            return InfinitesimalNumber(eq->value(), 0) < b;
+        };
+        if (is_lower) {
+            auto begin = (!old_bound.is_finite() || v->eqs_dirty)
+                ? v->equalities.begin()
+                : std::lower_bound(v->equalities.begin(), v->equalities.end(), old_bound, cmp_eq_inf);
+            auto end = std::lower_bound(begin, v->equalities.end(), v->lower, cmp_eq_inf);
+            for (auto it = begin; it != end; ++it) {
+                LAEquality* eq = *it;
+                if (!eq->is_undecided()) continue;
+                std::vector<Literal> rs;
+                if (!v->lower_reason.is_null()) rs.push_back(v->lower_reason);
+                prop_queue_.push_back({eq->get_neg_lit(), std::move(rs),
+                    engine_.own_annotation<LAAnnotation>("EqProp")});
+            }
+        } else {
+            auto cmp_inf_eq = [](const InfinitesimalNumber& b, const LAEquality* eq) {
+                return b < InfinitesimalNumber(eq->value(), 0);
+            };
+            auto begin = std::upper_bound(v->equalities.begin(), v->equalities.end(), v->upper, cmp_inf_eq);
+            auto end = (!old_bound.is_finite() || v->eqs_dirty)
+                ? v->equalities.end()
+                : std::upper_bound(begin, v->equalities.end(), old_bound, cmp_inf_eq);
+            for (auto it = begin; it != end; ++it) {
+                LAEquality* eq = *it;
+                if (!eq->is_undecided()) continue;
+                std::vector<Literal> rs;
+                if (!v->upper_reason.is_null()) rs.push_back(v->upper_reason);
+                prop_queue_.push_back({eq->get_neg_lit(), std::move(rs),
+                    engine_.own_annotation<LAAnnotation>("EqProp")});
+            }
+        }
+        if (v->lower.is_finite() && v->upper.is_finite() && v->lower == v->upper && v->lower.eps() == 0) {
+            auto it = std::lower_bound(v->equalities.begin(), v->equalities.end(), v->lower.real(),
+                [](const LAEquality* eq, const Rational& val) { return eq->value() < val; });
+            if (it != v->equalities.end() && (*it)->value() == v->lower.real() && (*it)->is_undecided()) {
+                std::vector<Literal> rs;
+                if (!v->lower_reason.is_null()) rs.push_back(v->lower_reason);
+                if (!v->upper_reason.is_null() && v->upper_reason != v->lower_reason) rs.push_back(v->upper_reason);
+                prop_queue_.push_back({(*it)->get_pos_lit(), std::move(rs),
+                    engine_.own_annotation<LAAnnotation>("EqProp")});
+            }
+        }
+    }
+    propagate_row_bounds_for_var(v);
+}
+
+void LinArSolve::propagate_row_bounds_for_var(LinVar* v) {
+    // Cheap row-level implied bound propagation with exact positive Farkas annotations.
+    // Only fires on small rows whose contributing reasons are BoundConstraints so proofs
+    // and Craig interpolants remain strictly valid without extra overhead.
+    if (v->col_rows.size() > 32 || prop_queue_.size() >= 256) return;
+    int emitted = 0;
+    for (uint32_t ridx : v->col_rows) {
+        if (emitted >= 8 || prop_queue_.size() >= 256) return;
+        const TableauRow& row = rows_[ridx];
+        LinVar* b = vars_[row.basic_var];
+        if (b->bounds.empty() || row.idx.size() > 8 || row.idx.empty()) continue;
+
+        bool can_lo = true, can_hi = true;
+        Rational imp_lo_r = Rational::zero();
+        int64_t imp_lo_e = 0;
+        Rational imp_hi_r = Rational::zero();
+        int64_t imp_hi_e = 0;
+        for (size_t k = 0; k < row.idx.size(); ++k) {
+            LinVar* x = vars_[row.idx[k]];
+            const Rational& c = row.coeff[k];
+            bool neg = c.is_negative();
+            if (can_lo) {
+                const InfinitesimalNumber& xb = neg ? x->upper : x->lower;
+                Literal xr = neg ? x->upper_reason : x->lower_reason;
+                if (!xb.is_finite() || xr.is_null() || xr.get_atom()->kind() != AtomKind::BoundConstraint) {
+                    can_lo = false;
+                } else {
+                    imp_lo_r.add_mul_inplace(c, xb.real());
+                    if (xb.eps() != 0) imp_lo_e += (neg ? -xb.eps() : xb.eps());
+                }
+            }
+            if (can_hi) {
+                const InfinitesimalNumber& xb = neg ? x->lower : x->upper;
+                Literal xr = neg ? x->lower_reason : x->upper_reason;
+                if (!xb.is_finite() || xr.is_null() || xr.get_atom()->kind() != AtomKind::BoundConstraint) {
+                    can_hi = false;
+                } else {
+                    imp_hi_r.add_mul_inplace(c, xb.real());
+                    if (xb.eps() != 0) imp_hi_e += (neg ? -xb.eps() : xb.eps());
+                }
+            }
+            if (!can_lo && !can_hi) break;
+        }
+        auto cmp_bc = [](const BoundConstraint* bc, const InfinitesimalNumber& bnd) {
+            return bc->bound() < bnd;
+        };
+        if (can_lo) {
+            InfinitesimalNumber imp_lo(imp_lo_r, imp_lo_e > 0 ? 1 : (imp_lo_e < 0 ? -1 : 0));
+            if (b->is_int) imp_lo = imp_lo.ceil();
+            auto end = std::lower_bound(b->bounds.begin(), b->bounds.end(), imp_lo, cmp_bc);
+            for (auto it = b->bounds.begin(); it != end && emitted < 8; ++it) {
+                BoundConstraint* bc = *it;
+                if (!bc->is_undecided()) continue;
+                auto* ann = engine_.own_annotation<LAAnnotation>("RowProp");
+                std::vector<Literal> rs;
+                rs.reserve(row.idx.size());
+                ann->add(bc->get_pos_lit(), Rational::one());
+                for (size_t k = 0; k < row.idx.size(); ++k) {
+                    LinVar* x = vars_[row.idx[k]];
+                    const Rational& c = row.coeff[k];
+                    Literal xr = c.is_negative() ? x->upper_reason : x->lower_reason;
+                    rs.push_back(xr);
+                    ann->add(xr, c.abs());
+                }
+                prop_queue_.push_back({bc->get_neg_lit(), std::move(rs), ann});
+                ++emitted;
+            }
+        }
+        if (can_hi && emitted < 8) {
+            InfinitesimalNumber imp_hi(imp_hi_r, imp_hi_e > 0 ? 1 : (imp_hi_e < 0 ? -1 : 0));
+            if (b->is_int) imp_hi = imp_hi.floor();
+            auto begin = std::lower_bound(b->bounds.begin(), b->bounds.end(), imp_hi, cmp_bc);
+            for (auto it = begin; it != b->bounds.end() && emitted < 8; ++it) {
+                BoundConstraint* bc = *it;
+                if (!bc->is_undecided()) continue;
+                auto* ann = engine_.own_annotation<LAAnnotation>("RowProp");
+                std::vector<Literal> rs;
+                rs.reserve(row.idx.size());
+                ann->add(bc->get_neg_lit(), Rational::one());
+                for (size_t k = 0; k < row.idx.size(); ++k) {
+                    LinVar* x = vars_[row.idx[k]];
+                    const Rational& c = row.coeff[k];
+                    Literal xr = c.is_negative() ? x->lower_reason : x->upper_reason;
+                    rs.push_back(xr);
+                    ann->add(xr, c.abs());
+                }
+                prop_queue_.push_back({bc->get_pos_lit(), std::move(rs), ann});
+                ++emitted;
+            }
         }
     }
 }
@@ -874,9 +1137,11 @@ void LinArSolve::backtrack_all() {
     literal_marks_.clear();
     active_diseqs_.clear();
     literal_diseq_marks_.clear();
-    // Reset all values to 0 safely
+    // Reset all values and dirty flags safely
     for (LinVar* v : vars_) {
         v->value = ExactInfinitesimalNumber(Rational::zero(), Rational::zero());
+        v->bounds_dirty = false;
+        v->eqs_dirty = false;
     }
     simplex_dirty_ = false;
     model_delta_valid_ = false;
@@ -901,12 +1166,14 @@ Clause* LinArSolve::get_unit_clause(Literal lit) {
     auto [reasons, annot] = std::move(it->second);
     prop_reasons_.erase(it);
     std::vector<Literal> lits;
+    lits.reserve(reasons.size() + 1);
     lits.push_back(lit);
-    std::unordered_set<Literal, LiteralHash> seen{lit};
+    const uint32_t gen = next_lit_stamp();
+    mark_seen_lit(lit, gen);
     for (Literal r : reasons) {
         if (!r.is_null()) {
             Literal neg = r.negate();
-            if (seen.insert(neg).second) lits.push_back(neg);
+            if (mark_seen_lit(neg, gen)) lits.push_back(neg);
         }
     }
     return engine_.make_theory_clause(std::move(lits), annot);
@@ -943,8 +1210,8 @@ Clause* LinArSolve::check_disequalities() {
             if (v->is_int && !eq->value().is_integral()) {
                 continue;
             }
-            // Otherwise emit trichotomy split: (v = val) | (v < val) | (v > val)
-            if (diseq_split_seen_.insert(eq->index_in_engine).second || true) {
+            // Otherwise emit trichotomy split once: (v = val) | (v < val) | (v > val)
+            if (diseq_split_seen_.find(eq->index_in_engine) == diseq_split_seen_.end()) {
                 InfinitesimalNumber lt_bound = v->is_int
                     ? InfinitesimalNumber(eq->value().sub(Rational::one()), 0)
                     : InfinitesimalNumber(eq->value(), -1);
@@ -953,6 +1220,7 @@ Clause* LinArSolve::check_disequalities() {
                 BoundConstraint* le_bc = get_or_create_var_bound(v, le_bound);
                 // (v = val) | (v < val) | (v > val)
                 if (engine_.is_undecided(lt_bc->get_pos_lit()) || engine_.is_undecided(le_bc->get_neg_lit())) {
+                    diseq_split_seen_.insert(eq->index_in_engine);
                     auto* ann = engine_.own_annotation<LAAnnotation>("Trichotomy");
                     Clause* cls = engine_.add_formula_clause(
                         {eq->get_pos_lit(), lt_bc->get_pos_lit(), le_bc->get_neg_lit()}, ann);
@@ -972,13 +1240,14 @@ Clause* LinArSolve::check_integer_gcd(LinVar* v) {
     // (Simplified check for fixed integral rows.)
     Rational const_term = v->lower.real();
     Rational g = Rational::zero();
-    for (const auto& e : row.coeffs) {
-        LinVar* x = vars_[e.key];
+    for (size_t k = 0; k < row.idx.size(); ++k) {
+        LinVar* x = vars_[row.idx[k]];
+        const Rational& c = row.coeff[k];
         if (!x->is_int) return nullptr;
         if (x->lower.is_finite() && x->lower == x->upper && x->lower.is_integral()) {
-            const_term = const_term.sub(e.value.mul(x->lower.real()));
+            const_term = const_term.sub(c.mul(x->lower.real()));
         } else {
-            g = g.gcd(e.value);
+            g = g.gcd(c);
         }
     }
     if (!g.is_zero() && !const_term.div(g).is_integral()) {
@@ -999,13 +1268,15 @@ Clause* LinArSolve::make_gomory_or_branch_cut(LinVar* basic_v, const TableauRow&
 
     SMTAffineTerm cut_lhs;
     std::vector<Literal> reasons;
-    std::unordered_set<Literal, LiteralHash> seen_r;
+    reasons.reserve(row.idx.size());
+    const uint32_t gen = next_lit_stamp();
     auto add_r = [&](Literal r) {
-        if (!r.is_null() && seen_r.insert(r).second) reasons.push_back(r);
+        if (!r.is_null() && mark_seen_lit(r, gen)) reasons.push_back(r);
     };
 
-    for (const auto& e : row.coeffs) {
-        LinVar* x = vars_[e.key];
+    for (size_t k = 0; k < row.idx.size(); ++k) {
+        LinVar* x = vars_[row.idx[k]];
+        const Rational& rc = row.coeff[k];
         ExactInfinitesimalNumber xl = x->lower.is_finite()
             ? ExactInfinitesimalNumber(x->lower.real(), Rational::value_of(x->lower.eps(), 1))
             : ExactInfinitesimalNumber();
@@ -1020,7 +1291,7 @@ Clause* LinArSolve::make_gomory_or_branch_cut(LinVar* basic_v, const TableauRow&
 
         // s_j = (x_j - l_j) >= 0 (d_j = +a_j), or s_j = (u_j - x_j) >= 0 (d_j = -a_j)
         Rational bnd = at_lower ? x->lower.real() : x->upper.real();
-        Rational d = at_lower ? e.value : e.value.negate();
+        Rational d = at_lower ? rc : rc.negate();
         Rational neg_d = d.negate();
         Rational coeff;
         if (x->is_int) {
@@ -1101,20 +1372,19 @@ Clause* LinArSolve::make_gomory_or_branch_cut(LinVar* basic_v, const TableauRow&
 
 bool LinArSolve::generate_hnf_cut() {
     // Port of SMTInterpol's CutCreator ("Cuts from Proofs" unimodular Hermite Normal Form)
-    // Generates a single unimodular cut/branch literal (sum c_i x_i <= floor(val))
-    // which solves tightrhombus and cut-lemmas in milliseconds.
+    // upgraded with connected-component decomposition (Union-Find), flat vectors (no std::map),
+    // binary search, and reusable merge buffers.
     struct SparseCol {
         std::vector<uint32_t> idx; // sorted LinVar ids (current non-basics)
         std::vector<BigInt> coeff;
         void negate() {
             for (auto& c : coeff) c = -c;
         }
-        bool add_mul(const SparseCol& o, const BigInt& factor, size_t max_bits) {
+        bool add_mul(const SparseCol& o, const BigInt& factor, size_t max_bits,
+                     std::vector<uint32_t>& ni, std::vector<BigInt>& nc) {
             if (factor.is_zero()) return true;
-            std::vector<uint32_t> ni;
-            std::vector<BigInt> nc;
-            ni.reserve(idx.size() + o.idx.size());
-            nc.reserve(idx.size() + o.idx.size());
+            ni.clear();
+            nc.clear();
             size_t i = 0, j = 0;
             while (i < idx.size() && j < o.idx.size()) {
                 if (idx[i] == o.idx[j]) {
@@ -1149,8 +1419,8 @@ bool LinArSolve::generate_hnf_cut() {
                 }
                 ++j;
             }
-            idx = std::move(ni);
-            coeff = std::move(nc);
+            idx.swap(ni);
+            coeff.swap(nc);
             return true;
         }
     };
@@ -1165,13 +1435,12 @@ bool LinArSolve::generate_hnf_cut() {
         void negate() {
             for (auto& c : coeff) c = -c;
         }
-        bool add_mul(const URow& o, const BigInt& factor, size_t max_bits) {
+        bool add_mul(const URow& o, const BigInt& factor, size_t max_bits,
+                     std::vector<uint32_t>& ni, std::vector<BigInt>& nc) {
             if (!is_int || factor.is_zero()) return true;
             if (!o.is_int) return false;
-            std::vector<uint32_t> ni;
-            std::vector<BigInt> nc;
-            ni.reserve(idx.size() + o.idx.size());
-            nc.reserve(idx.size() + o.idx.size());
+            ni.clear();
+            nc.clear();
             size_t i = 0, j = 0;
             while (i < idx.size() && j < o.idx.size()) {
                 if (idx[i] == o.idx[j]) {
@@ -1207,8 +1476,8 @@ bool LinArSolve::generate_hnf_cut() {
                 ++j;
             }
             if (ni.empty()) return false;
-            idx = std::move(ni);
-            coeff = std::move(nc);
+            idx.swap(ni);
+            coeff.swap(nc);
             return true;
         }
     };
@@ -1217,10 +1486,45 @@ bool LinArSolve::generate_hnf_cut() {
         return ExactInfinitesimalNumber(b.real(), Rational::value_of(b.eps(), 1));
     };
 
-    // Build A (columns = initial non-basic vars, rows = current non-basic vars)
-    std::map<uint32_t, std::vector<std::pair<uint32_t, BigInt>>> colmap;
-    std::vector<uint8_t> row_tight(vars_.size(), 0);
-    std::vector<uint8_t> row_fixed(vars_.size(), 0);
+    const size_t nvars = vars_.size();
+    std::vector<uint32_t> orig_to_col(nvars, UINT32_MAX);
+    std::vector<uint32_t> col_orig_vid;
+    std::vector<std::vector<std::pair<uint32_t, BigInt>>> col_entries;
+    std::vector<uint32_t> uf_parent;
+    std::vector<uint8_t> col_non_int;
+    std::vector<uint8_t> col_skipped;
+    std::vector<uint8_t> row_tight(nvars, 0);
+    std::vector<uint8_t> row_fixed(nvars, 0);
+
+    auto uf_find = [&](uint32_t x) -> uint32_t {
+        uint32_t r = x;
+        while (uf_parent[r] != r) r = uf_parent[r];
+        while (uf_parent[x] != r) { uint32_t p = uf_parent[x]; uf_parent[x] = r; x = p; }
+        return r;
+    };
+    auto uf_union = [&](uint32_t a, uint32_t b) {
+        uint32_t ra = uf_find(a), rb = uf_find(b);
+        if (ra == rb) return;
+        if (ra > rb) std::swap(ra, rb);
+        uf_parent[rb] = ra;
+        col_non_int[ra] |= col_non_int[rb];
+        col_skipped[ra] |= col_skipped[rb];
+    };
+    auto get_col = [&](uint32_t orig_vid) -> uint32_t {
+        uint32_t c = orig_to_col[orig_vid];
+        if (c != UINT32_MAX) return c;
+        c = static_cast<uint32_t>(col_orig_vid.size());
+        orig_to_col[orig_vid] = c;
+        col_orig_vid.push_back(orig_vid);
+        col_entries.emplace_back();
+        uf_parent.push_back(c);
+        const LinVar* ov = vars_[orig_vid];
+        uint8_t ni = (ov->is_int && (!ov->value.real().is_integral() || !ov->value.eps().is_zero())) ? 1 : 0;
+        col_non_int.push_back(ni);
+        col_skipped.push_back(0);
+        return c;
+    };
+
     for (LinVar* lv : vars_) {
         if (lv->is_basic) continue;
         bool has_l = lv->lower.is_finite();
@@ -1230,91 +1534,151 @@ bool LinArSolve::generate_hnf_cut() {
         bool negated = has_l && lv->value.compare_to(exact_from_inf(lv->lower)) <= 0;
         row_tight[lv->id] = (at_l || at_u) ? 1 : 0;
         row_fixed[lv->id] = (has_l && has_u && lv->lower == lv->upper) ? 1 : 0;
+        bool lv_non_int = lv->is_int && (!lv->value.real().is_integral() || !lv->value.eps().is_zero());
         if (lv->is_slack) {
+            if (lv->def.empty()) continue;
+            uint32_t first_col = UINT32_MAX;
             BigInt lcm = BigInt::one();
+            bool lcm_too_big = false;
             for (const auto& [vid, r] : lv->def) {
-                lcm = BigInt::lcm(lcm, r.denominator());
-                if (lcm.bit_length() > 512) return false;
+                uint32_t cidx = get_col(vid);
+                if (first_col == UINT32_MAX) first_col = cidx;
+                else uf_union(first_col, cidx);
+                if (!lcm_too_big) {
+                    lcm = BigInt::lcm(lcm, r.denominator());
+                    if (lcm.bit_length() > 512) lcm_too_big = true;
+                }
             }
+            uint32_t root = uf_find(first_col);
+            if (lv_non_int) col_non_int[root] = 1;
+            if (lcm_too_big) { col_skipped[root] = 1; continue; }
             for (const auto& [vid, r] : lv->def) {
                 BigInt c = r.numerator() * (lcm / r.denominator());
                 if (negated) c = -c;
-                if (!c.is_zero()) colmap[vid].emplace_back(lv->id, std::move(c));
+                if (!c.is_zero()) col_entries[orig_to_col[vid]].emplace_back(lv->id, std::move(c));
             }
         } else {
-            colmap[lv->id].emplace_back(lv->id, negated ? BigInt::mone() : BigInt::one());
+            uint32_t cidx = get_col(lv->id);
+            if (lv_non_int) col_non_int[uf_find(cidx)] = 1;
+            col_entries[cidx].emplace_back(lv->id, negated ? BigInt::mone() : BigInt::one());
         }
     }
-    size_t m = colmap.size();
-    if (m == 0) return false;
+    const size_t total_cols = col_orig_vid.size();
+    if (total_cols == 0) return false;
 
-    std::vector<SparseCol> cols(m);
-    std::vector<URow> urows(m);
-    size_t ci = 0;
-    for (auto& [orig_vid, entries] : colmap) {
-        std::sort(entries.begin(), entries.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
-        cols[ci].idx.reserve(entries.size());
-        cols[ci].coeff.reserve(entries.size());
-        for (auto& [rid, c] : entries) {
-            cols[ci].idx.push_back(rid);
-            cols[ci].coeff.push_back(std::move(c));
-        }
-        LinVar* ov = vars_[orig_vid];
-        urows[ci].is_int = ov->is_int;
-        if (ov->is_int) {
-            urows[ci].idx.push_back(orig_vid);
-            urows[ci].coeff.push_back(BigInt::one());
-        }
-        ++ci;
+    // Partition columns into connected components; only run HNF on components with non-integral vars.
+    std::vector<std::vector<uint32_t>> comp_map(total_cols);
+    for (uint32_t c = 0; c < total_cols; ++c) {
+        uint32_t r = uf_find(c);
+        if (!col_non_int[r] || col_skipped[r]) continue;
+        comp_map[r].push_back(c);
     }
 
     constexpr size_t MAX_BITS = 1024;
-    auto mul_a_row = [&](uint32_t r, const BigInt& factor) -> bool {
-        if (factor.is_one()) return true;
-        for (size_t k = 0; k < m; ++k) {
-            for (size_t j = 0; j < cols[k].idx.size(); ++j) {
-                if (cols[k].idx[j] == r) {
+    std::vector<uint32_t> tmp_idx;
+    std::vector<BigInt> tmp_coeff;
+    bool has_best = false;
+    URow best_ur;
+    size_t best_len = SIZE_MAX;
+    size_t best_bits = SIZE_MAX;
+
+    auto run_component = [&](std::vector<uint32_t>& comp_cols) {
+        std::sort(comp_cols.begin(), comp_cols.end(),
+                  [&](uint32_t a, uint32_t b) { return col_orig_vid[a] < col_orig_vid[b]; });
+        const size_t m = comp_cols.size();
+        if (m == 0) return;
+
+        std::vector<SparseCol> cols(m);
+        std::vector<URow> urows(m);
+        for (size_t ci = 0; ci < m; ++ci) {
+            uint32_t gc = comp_cols[ci];
+            auto& entries = col_entries[gc];
+            std::sort(entries.begin(), entries.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            cols[ci].idx.reserve(entries.size());
+            cols[ci].coeff.reserve(entries.size());
+            for (auto& [rid, c] : entries) {
+                cols[ci].idx.push_back(rid);
+                cols[ci].coeff.push_back(std::move(c));
+            }
+            uint32_t orig_vid = col_orig_vid[gc];
+            LinVar* ov = vars_[orig_vid];
+            urows[ci].is_int = ov->is_int;
+            if (ov->is_int) {
+                urows[ci].idx.push_back(orig_vid);
+                urows[ci].coeff.push_back(BigInt::one());
+            }
+        }
+
+        auto mul_a_row = [&](uint32_t r, const BigInt& factor) -> bool {
+            if (factor.is_one()) return true;
+            for (size_t k = 0; k < m; ++k) {
+                auto it = std::lower_bound(cols[k].idx.begin(), cols[k].idx.end(), r);
+                if (it != cols[k].idx.end() && *it == r) {
+                    size_t j = static_cast<size_t>(it - cols[k].idx.begin());
                     BigInt v = cols[k].coeff[j] * factor;
                     if (v.bit_length() > MAX_BITS) return false;
                     cols[k].coeff[j] = std::move(v);
-                    break;
                 }
-                if (cols[k].idx[j] > r) break;
             }
-        }
-        return true;
-    };
+            return true;
+        };
 
-    for (size_t nr = 0; nr < m; ++nr) {
-        if (cols[nr].idx.empty()) return false;
-        uint32_t row = cols[nr].idx[0];
-        for (size_t i = nr + 1; i < m; ++i) {
-            if (cols[i].idx.empty()) return false;
-            if (cols[i].idx[0] < row) row = cols[i].idx[0];
-        }
-        bool is_tight = row_tight[row] != 0;
-        bool is_fixed = row_fixed[row] != 0;
+        for (size_t nr = 0; nr < m; ++nr) {
+            if (cols[nr].idx.empty()) return;
+            uint32_t row = cols[nr].idx[0];
+            for (size_t i = nr + 1; i < m; ++i) {
+                if (cols[i].idx.empty()) return;
+                if (cols[i].idx[0] < row) row = cols[i].idx[0];
+            }
+            bool is_tight = row_tight[row] != 0;
+            bool is_fixed = row_fixed[row] != 0;
 
-        size_t end = m;
-        while (end > nr + 1) {
-            while (end > nr && cols[end - 1].idx[0] != row) --end;
-            if (end <= nr + 1) break;
-            for (size_t i = nr; i < end; ++i) {
+            size_t end = m;
+            while (end > nr + 1) {
                 while (end > nr && cols[end - 1].idx[0] != row) --end;
-                if (i >= end) break;
-                if (cols[i].idx[0] != row) {
-                    --end;
-                    std::swap(cols[i], cols[end]);
-                    std::swap(urows[i], urows[end]);
-                    while (end > i && cols[end - 1].idx[0] != row) --end;
+                if (end <= nr + 1) break;
+                for (size_t i = nr; i < end; ++i) {
+                    while (end > nr && cols[end - 1].idx[0] != row) --end;
                     if (i >= end) break;
-                }
-                if (urows[nr].is_int) {
-                    if (!urows[i].is_int || cols[i].coeff[0].abs() < cols[nr].coeff[0].abs()) {
-                        std::swap(cols[i], cols[nr]);
-                        std::swap(urows[i], urows[nr]);
+                    if (cols[i].idx[0] != row) {
+                        --end;
+                        std::swap(cols[i], cols[end]);
+                        std::swap(urows[i], urows[end]);
+                        while (end > i && cols[end - 1].idx[0] != row) --end;
+                        if (i >= end) break;
                     }
+                    if (urows[nr].is_int) {
+                        if (!urows[i].is_int || cols[i].coeff[0].abs() < cols[nr].coeff[0].abs()) {
+                            std::swap(cols[i], cols[nr]);
+                            std::swap(urows[i], urows[nr]);
+                        }
+                    }
+                }
+                if (cols[nr].coeff[0].is_negative()) {
+                    cols[nr].negate();
+                    urows[nr].negate();
+                }
+                BigInt coeff_nr = cols[nr].coeff[0];
+                if (!urows[nr].is_int && !coeff_nr.is_one()) {
+                    for (size_t j = 0; j < cols[nr].idx.size(); ++j) {
+                        BigInt g = BigInt::gcd(cols[nr].coeff[j], coeff_nr);
+                        BigInt fac = coeff_nr / g;
+                        if (!mul_a_row(cols[nr].idx[j], fac)) return;
+                        cols[nr].coeff[j] = cols[nr].coeff[j] / coeff_nr;
+                    }
+                    coeff_nr = BigInt::one();
+                }
+                if (end <= nr + 1) break;
+                BigInt coeff_nr2 = coeff_nr >> 1;
+                for (size_t i = nr + 1; i < end; ++i) {
+                    if (cols[i].idx.empty() || cols[i].idx[0] != row) continue;
+                    BigInt ci_val = cols[i].coeff[0];
+                    ci_val = ci_val.is_negative() ? (ci_val - coeff_nr2) : (ci_val + coeff_nr2);
+                    BigInt div = ci_val / coeff_nr;
+                    if (!cols[i].add_mul(cols[nr], -div, MAX_BITS, tmp_idx, tmp_coeff)) return;
+                    if (!urows[nr].add_mul(urows[i], div, MAX_BITS, tmp_idx, tmp_coeff)) return;
+                    if (cols[i].idx.empty()) return;
                 }
             }
             if (cols[nr].coeff[0].is_negative()) {
@@ -1322,139 +1686,116 @@ bool LinArSolve::generate_hnf_cut() {
                 urows[nr].negate();
             }
             BigInt coeff_nr = cols[nr].coeff[0];
-            if (!urows[nr].is_int && !coeff_nr.is_one()) {
-                for (size_t j = 0; j < cols[nr].idx.size(); ++j) {
-                    BigInt g = BigInt::gcd(cols[nr].coeff[j], coeff_nr);
-                    BigInt fac = coeff_nr / g;
-                    if (!mul_a_row(cols[nr].idx[j], fac)) return false;
-                    cols[nr].coeff[j] = cols[nr].coeff[j] / coeff_nr;
-                }
-                coeff_nr = BigInt::one();
-            }
-            if (end <= nr + 1) break;
-            BigInt coeff_nr2 = coeff_nr >> 1;
-            for (size_t i = nr + 1; i < end; ++i) {
-                if (cols[i].idx.empty() || cols[i].idx[0] != row) continue;
-                BigInt ci_val = cols[i].coeff[0];
-                ci_val = ci_val.is_negative() ? (ci_val - coeff_nr2) : (ci_val + coeff_nr2);
-                BigInt div = ci_val / coeff_nr;
-                if (!cols[i].add_mul(cols[nr], -div, MAX_BITS)) return false;
-                if (!urows[nr].add_mul(urows[i], div, MAX_BITS)) return false;
-                if (cols[i].idx.empty()) return false;
-            }
-        }
-        if (cols[nr].coeff[0].is_negative()) {
-            cols[nr].negate();
-            urows[nr].negate();
-        }
-        BigInt coeff_nr = cols[nr].coeff[0];
-        if (coeff_nr.is_one()) {
-            for (size_t i = 0; i < nr; ++i) {
-                size_t j = 0;
-                while (j < cols[i].idx.size() && cols[i].idx[j] < row) ++j;
-                if (j == cols[i].idx.size() || cols[i].idx[j] != row) continue;
-                if (!urows[i].is_int && urows[nr].is_int) {
-                    is_fixed = is_fixed && urows[i].fixed;
-                    is_tight = is_tight && (cols[i].coeff[j].signum() > 0 ? urows[i].fixed : urows[i].tight);
-                    continue;
-                }
-                BigInt div = cols[i].coeff[j];
-                if (!cols[i].add_mul(cols[nr], -div, MAX_BITS)) return false;
-                if (!urows[nr].add_mul(urows[i], div, MAX_BITS)) return false;
-            }
-        } else {
-            BigInt limit_half = coeff_nr >> 1;
-            BigInt limit_small = coeff_nr >> 5;
-            for (size_t i = 0; i < nr; ++i) {
-                size_t j = 0;
-                while (j < cols[i].idx.size() && cols[i].idx[j] < row) ++j;
-                if (j == cols[i].idx.size() || cols[i].idx[j] != row) continue;
-                if (!urows[i].is_int && urows[nr].is_int) {
-                    is_fixed = is_fixed && urows[i].fixed;
-                    is_tight = is_tight && (cols[i].coeff[j].signum() > 0 ? urows[i].fixed : urows[i].tight);
-                    continue;
-                }
-                BigInt ci_val = cols[i].coeff[j];
-                BigInt quo = ci_val / coeff_nr;
-                BigInt rem = ci_val - quo * coeff_nr;
-                if (!rem.is_zero()) {
-                    int adjust = 0;
-                    is_fixed = is_fixed && urows[i].fixed;
-                    if (rem.is_negative()) {
-                        rem += coeff_nr;
-                        adjust = -1;
+            if (coeff_nr.is_one()) {
+                for (size_t i = 0; i < nr; ++i) {
+                    auto it = std::lower_bound(cols[i].idx.begin(), cols[i].idx.end(), row);
+                    if (it == cols[i].idx.end() || *it != row) continue;
+                    size_t j = static_cast<size_t>(it - cols[i].idx.begin());
+                    if (!urows[i].is_int && urows[nr].is_int) {
+                        is_fixed = is_fixed && urows[i].fixed;
+                        is_tight = is_tight && (cols[i].coeff[j].signum() > 0 ? urows[i].fixed : urows[i].tight);
+                        continue;
                     }
-                    const BigInt& limit = (urows[i].fixed || !is_tight || !urows[i].tight)
-                        ? limit_half : limit_small;
-                    if (rem >= limit) {
-                        rem -= coeff_nr;
-                        ++adjust;
+                    BigInt div = cols[i].coeff[j];
+                    if (!cols[i].add_mul(cols[nr], -div, MAX_BITS, tmp_idx, tmp_coeff)) return;
+                    if (!urows[nr].add_mul(urows[i], div, MAX_BITS, tmp_idx, tmp_coeff)) return;
+                }
+            } else {
+                BigInt limit_half = coeff_nr >> 1;
+                BigInt limit_small = coeff_nr >> 5;
+                for (size_t i = 0; i < nr; ++i) {
+                    auto it = std::lower_bound(cols[i].idx.begin(), cols[i].idx.end(), row);
+                    if (it == cols[i].idx.end() || *it != row) continue;
+                    size_t j = static_cast<size_t>(it - cols[i].idx.begin());
+                    if (!urows[i].is_int && urows[nr].is_int) {
+                        is_fixed = is_fixed && urows[i].fixed;
+                        is_tight = is_tight && (cols[i].coeff[j].signum() > 0 ? urows[i].fixed : urows[i].tight);
+                        continue;
                     }
-                    if (adjust != 0) quo += BigInt(adjust);
-                    if (!urows[i].tight) is_tight = false;
-                    else if (rem.signum() > 0) is_tight = is_tight && urows[i].fixed;
+                    BigInt ci_val = cols[i].coeff[j];
+                    BigInt quo = ci_val / coeff_nr;
+                    BigInt rem = ci_val - quo * coeff_nr;
+                    if (!rem.is_zero()) {
+                        int adjust = 0;
+                        is_fixed = is_fixed && urows[i].fixed;
+                        if (rem.is_negative()) {
+                            rem += coeff_nr;
+                            adjust = -1;
+                        }
+                        const BigInt& limit = (urows[i].fixed || !is_tight || !urows[i].tight)
+                            ? limit_half : limit_small;
+                        if (rem >= limit) {
+                            rem -= coeff_nr;
+                            ++adjust;
+                        }
+                        if (adjust != 0) quo += BigInt(adjust);
+                        if (!urows[i].tight) is_tight = false;
+                        else if (rem.signum() > 0) is_tight = is_tight && urows[i].fixed;
+                    }
+                    if (!quo.is_zero()) {
+                        if (!cols[i].add_mul(cols[nr], -quo, MAX_BITS, tmp_idx, tmp_coeff)) return;
+                        if (!urows[nr].add_mul(urows[i], quo, MAX_BITS, tmp_idx, tmp_coeff)) return;
+                    }
                 }
-                if (!quo.is_zero()) {
-                    if (!cols[i].add_mul(cols[nr], -quo, MAX_BITS)) return false;
-                    if (!urows[nr].add_mul(urows[i], quo, MAX_BITS)) return false;
+            }
+            urows[nr].fixed = is_fixed;
+            urows[nr].tight = is_tight;
+            if (urows[nr].is_int) {
+                Rational cv = Rational::zero();
+                Rational ep = Rational::zero();
+                for (size_t j = 0; j < urows[nr].idx.size(); ++j) {
+                    Rational c = Rational::value_of(urows[nr].coeff[j]);
+                    const auto& vv = vars_[urows[nr].idx[j]]->value;
+                    if (!vv.real().is_zero()) cv.add_mul_inplace(c, vv.real());
+                    if (!vv.eps().is_zero()) ep.add_mul_inplace(c, vv.eps());
+                }
+                urows[nr].curval = std::move(cv);
+                urows[nr].eps = std::move(ep);
+            }
+        }
+
+        // Compute badness (already integral or depends on an earlier non-bad row)
+        std::vector<uint8_t> is_bad(m, 0);
+        for (size_t i = 0; i < m; ++i) {
+            if (!urows[i].is_int || (urows[i].curval.is_integral() && urows[i].eps.is_zero())) {
+                is_bad[i] = 1;
+            } else {
+                size_t k = i + 1;
+                for (size_t j = 1; j < cols[i].idx.size(); ++j) {
+                    while (k < m && !cols[k].idx.empty() && cols[k].idx[0] < cols[i].idx[j]) ++k;
+                    if (k < m && !cols[k].idx.empty() && cols[k].idx[0] == cols[i].idx[j]) {
+                        is_bad[k] = 1;
+                    }
                 }
             }
         }
-        urows[nr].fixed = is_fixed;
-        urows[nr].tight = is_tight;
-        if (urows[nr].is_int) {
-            Rational cv = Rational::zero();
-            Rational ep = Rational::zero();
-            for (size_t j = 0; j < urows[nr].idx.size(); ++j) {
-                Rational c = Rational::value_of(urows[nr].coeff[j], BigInt::one());
-                const auto& vv = vars_[urows[nr].idx[j]]->value;
-                cv = cv.add(c.mul(vv.real()));
-                ep = ep.add(c.mul(vv.eps()));
-            }
-            urows[nr].curval = std::move(cv);
-            urows[nr].eps = std::move(ep);
+
+        for (size_t i = 0; i < m; ++i) {
+            if (is_bad[i]) continue;
+            if (has_best && !urows[i].tight && best_ur.tight) continue;
+            size_t len = urows[i].coeff.size();
+            if (has_best && best_ur.tight == urows[i].tight && len > best_len) continue;
+            size_t max_b = 0;
+            for (const auto& c : urows[i].coeff) max_b = std::max(max_b, c.bit_length());
+            if (has_best && best_ur.tight == urows[i].tight && len == best_len && max_b >= best_bits) continue;
+            has_best = true;
+            best_ur = std::move(urows[i]);
+            best_len = len;
+            best_bits = max_b;
         }
-    }
+    };
 
-    // Compute badness (already integral or depends on an earlier non-bad row)
-    std::vector<uint8_t> is_bad(m, 0);
-    for (size_t i = 0; i < m; ++i) {
-        if (!urows[i].is_int || (urows[i].curval.is_integral() && urows[i].eps.is_zero())) {
-            is_bad[i] = 1;
-        } else {
-            size_t k = i + 1;
-            for (size_t j = 1; j < cols[i].idx.size(); ++j) {
-                while (k < m && !cols[k].idx.empty() && cols[k].idx[0] < cols[i].idx[j]) ++k;
-                if (k < m && !cols[k].idx.empty() && cols[k].idx[0] == cols[i].idx[j]) {
-                    is_bad[k] = 1;
-                }
-            }
-        }
+    for (auto& comp : comp_map) {
+        if (!comp.empty()) run_component(comp);
     }
+    if (!has_best) return false;
 
-    int best = -1;
-    size_t best_len = SIZE_MAX;
-    size_t best_bits = SIZE_MAX;
-    for (size_t i = 0; i < m; ++i) {
-        if (is_bad[i]) continue;
-        if (best >= 0 && !urows[i].tight && urows[best].tight) continue;
-        size_t len = urows[i].coeff.size();
-        if (best >= 0 && urows[best].tight == urows[i].tight && len > best_len) continue;
-        size_t max_b = 0;
-        for (const auto& c : urows[i].coeff) max_b = std::max(max_b, c.bit_length());
-        if (best >= 0 && urows[best].tight == urows[i].tight && len == best_len && max_b >= best_bits) continue;
-        best = static_cast<int>(i);
-        best_len = len;
-        best_bits = max_b;
-    }
-    if (best < 0) return false;
-
-    const URow& ur = urows[best];
+    const URow& ur = best_ur;
     SMTAffineTerm cut_lhs;
     for (size_t j = 0; j < ur.idx.size(); ++j) {
         LinVar* ov = vars_[ur.idx[j]];
         if (!ov->term) return false;
-        cut_lhs.add(Rational::value_of(ur.coeff[j], BigInt::one()), ov->term);
+        cut_lhs.add(Rational::value_of(ur.coeff[j]), ov->term);
     }
     InfinitesimalNumber fl = InfinitesimalNumber(ur.curval, ur.eps.signum()).floor();
     cut_lhs.add(fl.real().negate());
@@ -1508,8 +1849,12 @@ Clause* LinArSolve::check_integer_feasibility() {
             }
         }
     }
-    // 2. Fall back to branch-and-bound on non-integral vars (base vars first!)
+    // 2. Fall back to most-fractional branch-and-bound on non-integral vars (base vars first!)
     for (int pass = 0; pass < 2; ++pass) {
+        LinVar* chosen = nullptr;
+        Rational chosen_val = Rational::zero();
+        double chosen_score = -1.0;
+        bool chosen_bounded = false;
         for (LinVar* v : vars_) {
             if (!v->is_int) continue;
             if ((pass == 0) == v->is_slack) continue;
@@ -1518,42 +1863,56 @@ Clause* LinArSolve::check_integer_feasibility() {
                 if (v->is_basic) {
                     if (Clause* gc = check_integer_gcd(v)) return gc;
                 }
-                Rational fl = val.floor();
-                BoundConstraint* bc = get_or_create_var_bound(v, InfinitesimalNumber(fl, 0));
-                if (engine_.is_undecided(bc->get_pos_lit())) {
-                    ++num_cuts_;
-                    auto* ann = engine_.own_annotation<LAAnnotation>("BranchCut");
-                    engine_.add_formula_clause({bc->get_pos_lit(), bc->get_neg_lit()}, ann);
-                    return nullptr;
+                double f = val.frac().to_double();
+                double score = std::min(f, 1.0 - f); // highest at 0.5
+                bool bounded = v->lower.is_finite() && v->upper.is_finite();
+                bool better = !chosen ||
+                    (score > chosen_score + 1e-12) ||
+                    (std::abs(score - chosen_score) <= 1e-12 && bounded && !chosen_bounded) ||
+                    (std::abs(score - chosen_score) <= 1e-12 && bounded == chosen_bounded &&
+                     v->col_rows.size() < chosen->col_rows.size());
+                if (better) {
+                    chosen = v;
+                    chosen_val = std::move(val);
+                    chosen_score = score;
+                    chosen_bounded = bounded;
                 }
-                // Force re-sync if already decided but value wasn't updated
-                simplex_dirty_ = true;
-                if (Clause* c = solve_simplex()) return c;
-                model_delta_valid_ = false;
-                compute_model_delta();
-                Rational v2 = get_var_value(v);
-                if (!v2.is_integral()) {
-                    // Split directly around v2
-                    Rational fl2 = v2.floor();
-                    BoundConstraint* bc2 = get_or_create_var_bound(v, InfinitesimalNumber(fl2, 0));
-                    if (engine_.is_undecided(bc2->get_pos_lit())) {
-                        ++num_cuts_;
-                        auto* ann = engine_.own_annotation<LAAnnotation>("BranchCut");
-                        engine_.add_formula_clause({bc2->get_pos_lit(), bc2->get_neg_lit()}, ann);
-                        return nullptr;
-                    }
-                    // Assert the violated side explicitly as a conflict explanation
-                    InfinitesimalNumber lb = v->lower;
-                    InfinitesimalNumber ub = v->upper;
-                    if (v->is_basic && ((lb.is_finite() && v->value.compare_to(lb) < 0) ||
-                                        (ub.is_finite() && v->value.compare_to(ub) > 0))) {
-                        return make_row_conflict(rows_[v->basic_row], v->value.compare_to(lb) < 0);
-                    }
-                    // Emit bound-consistency lemma (NEVER return a non-conflict lemma from final_check!)
+            }
+        }
+        if (chosen) {
+            LinVar* v = chosen;
+            Rational fl = chosen_val.floor();
+            BoundConstraint* bc = get_or_create_var_bound(v, InfinitesimalNumber(fl, 0));
+            if (engine_.is_undecided(bc->get_pos_lit())) {
+                ++num_cuts_;
+                auto* ann = engine_.own_annotation<LAAnnotation>("BranchCut");
+                engine_.add_formula_clause({bc->get_pos_lit(), bc->get_neg_lit()}, ann);
+                return nullptr;
+            }
+            // Force re-sync if already decided but value wasn't updated
+            simplex_dirty_ = true;
+            if (Clause* c = solve_simplex()) return c;
+            model_delta_valid_ = false;
+            compute_model_delta();
+            Rational v2 = get_var_value(v);
+            if (!v2.is_integral()) {
+                Rational fl2 = v2.floor();
+                BoundConstraint* bc2 = get_or_create_var_bound(v, InfinitesimalNumber(fl2, 0));
+                if (engine_.is_undecided(bc2->get_pos_lit())) {
+                    ++num_cuts_;
                     auto* ann = engine_.own_annotation<LAAnnotation>("BranchCut");
                     engine_.add_formula_clause({bc2->get_pos_lit(), bc2->get_neg_lit()}, ann);
                     return nullptr;
                 }
+                InfinitesimalNumber lb = v->lower;
+                InfinitesimalNumber ub = v->upper;
+                if (v->is_basic && ((lb.is_finite() && v->value.compare_to(lb) < 0) ||
+                                    (ub.is_finite() && v->value.compare_to(ub) > 0))) {
+                    return make_row_conflict(rows_[v->basic_row], v->value.compare_to(lb) < 0);
+                }
+                auto* ann = engine_.own_annotation<LAAnnotation>("BranchCut");
+                engine_.add_formula_clause({bc2->get_pos_lit(), bc2->get_neg_lit()}, ann);
+                return nullptr;
             }
         }
     }
@@ -1618,7 +1977,7 @@ void LinArSolve::mutate_shared_collisions(const std::vector<size_t>& active) {
         bool any_int = v->is_int;
         BigInt step_den = BigInt::one();
         for (uint32_t ridx : v->col_rows) {
-            const Rational* cp = rows_[ridx].coeffs.find_ptr(v->id);
+            const Rational* cp = rows_[ridx].find_ptr(v->id);
             if (!cp || cp->is_zero()) continue;
             LinVar* b = vars_[rows_[ridx].basic_var];
             if (!b->value.eps().is_zero() ||
@@ -2092,13 +2451,30 @@ void LinArSolve::pop() {
         v->basic_row = static_cast<int32_t>(ridx);
         TableauRow row;
         row.basic_var = v->id;
+        row.idx.reserve(v->def.size());
+        row.coeff.reserve(v->def.size());
         for (const auto& [vid, coeff] : v->def) {
-            row.coeffs.put(vid, coeff);
+            row.idx.push_back(vid);
+            row.coeff.push_back(coeff);
+        }
+        // Keep strictly sorted invariant
+        for (size_t i = 1; i < row.idx.size(); ++i) {
+            if (row.idx[i] < row.idx[i - 1]) {
+                std::vector<size_t> ord(row.idx.size());
+                for (size_t k = 0; k < ord.size(); ++k) ord[k] = k;
+                std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return row.idx[a] < row.idx[b]; });
+                std::vector<uint32_t> si(row.idx.size());
+                std::vector<Rational> sc(row.coeff.size());
+                for (size_t k = 0; k < ord.size(); ++k) { si[k] = row.idx[ord[k]]; sc[k] = std::move(row.coeff[ord[k]]); }
+                row.idx.swap(si);
+                row.coeff.swap(sc);
+                break;
+            }
+        }
+        for (uint32_t vid : row.idx) {
+            add_col_entry(vid, ridx);
         }
         rows_.push_back(std::move(row));
-        for (const auto& e : rows_[ridx].coeffs) {
-            add_col_entry(e.key, ridx);
-        }
     }
     no_split_seen_.clear();
     diseq_split_seen_.clear();

@@ -6,8 +6,8 @@
 #include "theory/cclosure/cc_term.hpp"
 #include "theory/linar/lin_var.hpp"
 #include "theory/linar/nonlinear_solve.hpp"
-#include "util/linked_hash_map.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -61,9 +61,11 @@ struct LinVar {
     bool lower_is_strict = false;
     bool upper_is_strict = false;
 
-    // Bound atoms defined over this variable (sorted/listed for bound propagation)
+    // Bound atoms defined over this variable (sorted ascending by bound/value for propagation)
     std::vector<BoundConstraint*> bounds;
     std::vector<LAEquality*> equalities;
+    bool bounds_dirty = false; // true if a bound was added while lower/upper was finite
+    bool eqs_dirty = false;    // true if an equality was added while lower/upper was finite
 
     // Column occurrence set: indices of basic rows containing this non-basic var
     std::vector<uint32_t> col_rows;
@@ -191,7 +193,20 @@ public:
 private:
     struct TableauRow {
         uint32_t basic_var = 0;
-        LinkedHashMap<uint32_t, Rational> coeffs; // nonbasic var_id -> coeff (nonzero)
+        std::vector<uint32_t> idx;   // strictly sorted nonbasic var_ids
+        std::vector<Rational> coeff; // parallel nonzero coefficients
+
+        size_t size() const noexcept { return idx.size(); }
+        bool empty() const noexcept { return idx.empty(); }
+        size_t find_pos(uint32_t vid) const noexcept {
+            auto it = std::lower_bound(idx.begin(), idx.end(), vid);
+            return (it != idx.end() && *it == vid)
+                ? static_cast<size_t>(it - idx.begin()) : idx.size();
+        }
+        const Rational* find_ptr(uint32_t vid) const noexcept {
+            size_t p = find_pos(vid);
+            return p < idx.size() ? &coeff[p] : nullptr;
+        }
     };
 
     struct BoundUndo {
@@ -216,8 +231,13 @@ private:
     Clause* try_soi_step(bool& out_pivoted);
     Clause* solve_simplex();
     Clause* make_row_conflict(const TableauRow& row, bool violated_lower);
-    void propagate_bounds_for_var(LinVar* v);
+    void propagate_bounds_for_var(LinVar* v, bool is_lower, const InfinitesimalNumber& old_bound);
+    void propagate_row_bounds_for_var(LinVar* v);
     void compute_model_delta();
+    uint32_t next_work_gen();
+    uint32_t next_soi_gen();
+    uint32_t next_lit_stamp();
+    bool mark_seen_lit(Literal lit, uint32_t gen);
 
     // Integer & equality handling
     Clause* check_integer_gcd(LinVar* v);
@@ -339,6 +359,23 @@ private:
     // Stats & Bland threshold
     uint64_t num_pivots_ = 0;
     uint64_t num_cuts_ = 0;
+
+    // Reusable scratch buffers (avoid per-pivot / per-SOI / per-clause heap churn)
+    std::vector<uint32_t> pivot_idx_buf_;
+    std::vector<Rational> pivot_coeff_buf_;
+    std::vector<uint32_t> pivot_other_rows_;
+    std::vector<Rational> work_vals_;
+    std::vector<uint32_t> work_gen_;
+    std::vector<uint32_t> work_ids_;
+    uint32_t work_cur_gen_ = 0;
+    struct OobRow { uint32_t ridx; bool lower; };
+    std::vector<OobRow> soi_oobs_;
+    std::vector<Rational> soi_grad_vals_;
+    std::vector<uint32_t> soi_grad_gen_;
+    std::vector<uint32_t> soi_grad_ids_;
+    uint32_t soi_cur_gen_ = 0;
+    std::vector<uint32_t> seen_lit_stamp_;
+    uint32_t seen_lit_gen_ = 0;
 
     // Nonlinear arithmetic refinement solver (NIA / NRA)
     NonlinearSolve nl_;

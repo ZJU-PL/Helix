@@ -1,7 +1,6 @@
 #pragma once
 
 #include "logic/bigint.hpp"
-#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -95,6 +94,7 @@ public:
     Rational sub(const Rational& o) const;
     Rational mul(const Rational& o) const;
     Rational mul(const BigInt& o) const;
+    Rational& add_mul_inplace(const Rational& a, const Rational& b);
     Rational div(const Rational& o) const;
     Rational negate() const;
     Rational inverse() const;
@@ -133,10 +133,12 @@ private:
     void release() noexcept {
         BigRat* p = big_ptr();
         if (--p->refcount == 0) {
-            delete p;
+            free_big(p);
         }
     }
 
+    static BigRat* alloc_big(BigInt n, BigInt d);
+    static void free_big(BigRat* p) noexcept;
     static Rational make_big(BigInt n, BigInt d);
 
     int64_t num_;
