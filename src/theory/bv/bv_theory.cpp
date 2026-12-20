@@ -1231,6 +1231,11 @@ void BvTheory::build_model_tables() {
         }
         auto tit = arr_terms_by_depth.find(d);
         if (tit == arr_terms_by_depth.end()) continue;
+        // First build initial array term per equivalence class `r` at depth d.
+        std::unordered_map<uint32_t, Sort*> cls_sort;
+        std::unordered_map<uint32_t, Term*> cls_val;
+        std::vector<uint32_t> cls_order;
+        std::unordered_set<uint32_t> cls_seen;
         for (uint32_t i : tit->second) {
             Term* t = opaque_terms_[i];
             uint32_t r = uf_find(i);
@@ -1242,8 +1247,11 @@ void BvTheory::build_model_tables() {
             if (ent_it != arr_cls_entries.end()) {
                 model_arr_entries_[t] = ent_it->second;
             }
+            if (!cls_seen.insert(r).second) continue;
+            cls_order.push_back(r);
+            cls_sort[r] = rs;
             if (auto ex_it = rep_exact.find(r); ex_it != rep_exact.end()) {
-                model_opaque_vals_[t] = ex_it->second;
+                cls_val[r] = ex_it->second;
                 continue;
             }
             Term* arr_v = th_.term(th_.get_const_array_fun(rs), def);
@@ -1269,7 +1277,144 @@ void BvTheory::build_model_tables() {
                     }
                 }
             }
-            model_opaque_vals_[t] = arr_v;
+            cls_val[r] = arr_v;
+        }
+
+        // Disambiguate colliding non-exact array equivalence classes of the same sort
+        // so distinct opaque classes passed to UFs/outer arrays do not collapse onto
+        // default `(const 0)`. Exact (const-rooted) classes are fixed first; each
+        // non-exact store-connected component is bumped together at a fresh index `k`
+        // outside all selects/stores in that component, preserving every array equation.
+        auto make_nth_val = [&](auto& self, Sort* s, uint64_t idx) -> Term* {
+            Sort* rs = s->real_sort();
+            if (rs->is_bool_sort()) {
+                return idx == 0 ? th_.false_term() : (idx == 1 ? th_.true_term() : nullptr);
+            }
+            if (rs->is_bitvec_sort()) {
+                uint32_t w = rs->bitvec_width();
+                if (w < 63 && idx >= (1ULL << w)) return nullptr;
+                return mk_bv_const(BigInt(idx), w);
+            }
+            if (rs->is_array_sort()) {
+                Term* ev = self(self, rs->args()[1], idx);
+                return ev ? th_.term(th_.get_const_array_fun(rs), ev) : nullptr;
+            }
+            return nullptr;
+        };
+        std::unordered_map<Sort*, std::vector<Term*>> used_vals_by_sort;
+        std::unordered_map<Sort*, std::unordered_set<Term*, TermPtrHash, TermPtrEq>> used_ptr_by_sort;
+        auto collides_with_used = [&](Sort* rs, Term* cand) -> bool {
+            if (used_ptr_by_sort[rs].count(cand)) return true;
+            const auto& uv = used_vals_by_sort[rs];
+            if (uv.size() <= 64) {
+                for (Term* prev : uv) {
+                    if (values_equal_ext(prev, cand)) return true;
+                }
+            }
+            return false;
+        };
+        auto record_used = [&](Sort* rs, Term* v) {
+            if (used_ptr_by_sort[rs].insert(v).second) {
+                used_vals_by_sort[rs].push_back(v);
+            }
+        };
+        for (uint32_t r : cls_order) {
+            if (rep_exact.count(r)) {
+                record_used(cls_sort[r], cls_val[r]);
+            }
+        }
+        std::unordered_map<uint32_t, uint32_t> comp_parent;
+        for (uint32_t r : cls_order) {
+            if (!rep_exact.count(r)) comp_parent[r] = r;
+        }
+        auto comp_find = [&](uint32_t x) {
+            while (comp_parent[x] != x) { comp_parent[x] = comp_parent[comp_parent[x]]; x = comp_parent[x]; }
+            return x;
+        };
+        std::vector<std::pair<uint32_t, Term*>> comp_store_idxs;
+        if (auto st_it = stores_by_depth.find(d); st_it != stores_by_depth.end()) {
+            for (size_t ti : st_it->second) {
+                const auto& st = array_solver_.stores()[ti];
+                auto bid = opaque_id_.find(st.base_term);
+                auto sid = opaque_id_.find(st.store_term);
+                if (bid == opaque_id_.end() || sid == opaque_id_.end()) continue;
+                uint32_t rb = uf_find(bid->second);
+                uint32_t rs_id = uf_find(sid->second);
+                if (comp_parent.count(rb) && comp_parent.count(rs_id)) {
+                    uint32_t cb = comp_find(rb);
+                    uint32_t cs = comp_find(rs_id);
+                    if (cb != cs) comp_parent[cb] = cs;
+                    comp_store_idxs.emplace_back(rb, eval_term_rec(st.idx_term, empty));
+                }
+            }
+        }
+        std::unordered_map<uint32_t, std::vector<uint32_t>> comps;
+        std::vector<uint32_t> comp_order;
+        for (uint32_t r : cls_order) {
+            if (rep_exact.count(r)) continue;
+            uint32_t cid = comp_find(r);
+            if (!comps.count(cid)) comp_order.push_back(cid);
+            comps[cid].push_back(r);
+        }
+        std::unordered_map<uint32_t, std::vector<Term*>> store_idxs_by_comp;
+        for (const auto& [rb, iv] : comp_store_idxs) {
+            store_idxs_by_comp[comp_find(rb)].push_back(iv);
+        }
+        for (uint32_t cid : comp_order) {
+            const auto& members = comps[cid];
+            if (members.empty()) continue;
+            Sort* rs = cls_sort[members[0]];
+            bool any_collide = false;
+            for (uint32_t r : members) {
+                if (collides_with_used(rs, cls_val[r])) { any_collide = true; break; }
+            }
+            if (any_collide && used_vals_by_sort[rs].size() < 256) {
+                std::vector<Term*> blocked;
+                for (uint32_t r : members) {
+                    if (auto ent_it = arr_cls_entries.find(r); ent_it != arr_cls_entries.end()) {
+                        for (const auto& [iv, _] : ent_it->second) blocked.push_back(iv);
+                    }
+                }
+                if (auto sit = store_idxs_by_comp.find(cid); sit != store_idxs_by_comp.end()) {
+                    for (Term* iv : sit->second) blocked.push_back(iv);
+                }
+                auto is_blocked = [&](Term* k) {
+                    for (Term* b : blocked) {
+                        if (values_equal_ext(b, k)) return true;
+                    }
+                    return false;
+                };
+                Sort* idx_s = rs->args()[0]->real_sort();
+                Sort* elem_s = rs->args()[1]->real_sort();
+                FunctionSymbol* sto_f = th_.get_store_fun(rs);
+                bool bumped = false;
+                for (uint64_t k_i = 0; k_i < 128 && !bumped; ++k_i) {
+                    Term* k = make_nth_val(make_nth_val, idx_s, k_i);
+                    if (!k) break;
+                    if (is_blocked(k)) continue;
+                    for (uint64_t v_i = 0; v_i < 16 && !bumped; ++v_i) {
+                        Term* va = make_nth_val(make_nth_val, elem_s, v_i);
+                        if (!va) break;
+                        bool ok = true;
+                        for (uint32_t r : members) {
+                            if (values_equal_ext(eval_array_select(cls_val[r], k), va)) { ok = false; break; }
+                            Term* cand = th_.term(sto_f, std::array<Term*, 3>{cls_val[r], k, va});
+                            if (collides_with_used(rs, cand)) { ok = false; break; }
+                        }
+                        if (!ok) continue;
+                        for (uint32_t r : members) {
+                            cls_val[r] = th_.term(sto_f, std::array<Term*, 3>{cls_val[r], k, va});
+                        }
+                        bumped = true;
+                    }
+                }
+            }
+            for (uint32_t r : members) {
+                record_used(rs, cls_val[r]);
+            }
+        }
+        for (uint32_t i : tit->second) {
+            model_opaque_vals_[opaque_terms_[i]] = cls_val[uf_find(i)];
         }
     }
     fun_solver_.build_model_tables(

@@ -965,6 +965,38 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(out.str().find("sat\n") != std::string::npos, "backward const-store sat");
     }
 
+    // 13. Disambiguate colliding non-exact array classes passed to Boolean UF
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_AUFBV)
+            (declare-const b1 Bool)
+            (declare-const a8 (Array (_ BitVec 12) (_ BitVec 2)))
+            (declare-const a9 (Array (_ BitVec 12) (_ BitVec 2)))
+            (declare-const a10 (Array (_ BitVec 12) (_ BitVec 2)))
+            (declare-fun f11 ((Array (_ BitVec 12) (_ BitVec 2)) Bool Bool) Bool)
+            (assert (f11 a10 (xor false b1) true))
+            (assert (xor (f11 a9 false (f11 a8 b1 b1)) true (f11 a9 b1 b1)))
+            (assert b1)
+            (check-sat)
+            (get-model)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("sat\n") != std::string::npos, "array UF disambiguation sat");
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 
