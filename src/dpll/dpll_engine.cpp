@@ -1093,6 +1093,7 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
     // Recursive learnt-clause literal minimization (Sörensson–Biere) when proof DAG is disabled.
     if (!produce_proofs_ && learnt.size() > 2 && max_level > base_level_) {
         std::vector<uint32_t> extra_core_ids;
+        std::vector<DPLLAtom*> extra_l0_atoms;
         std::unordered_map<DPLLAtom*, int> min_state; // 1 = redundant, -1 = kept
         std::function<bool(DPLLAtom*)> is_redundant = [&](DPLLAtom* atom) -> bool {
             if (auto it = min_state.find(atom); it != min_state.end()) return it->second > 0;
@@ -1103,16 +1104,26 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
             }
             // Cycle guard (explanations are DAG-ordered by trail, so mark tentatively redundant)
             min_state[atom] = 1;
+            std::vector<DPLLAtom*> local_l0;
             for (Literal rl : reason->literals()) {
                 DPLLAtom* ra = rl.get_atom();
-                if (ra == atom || ra->decide_level == 0) continue;
+                if (ra == atom) continue;
+                if (ra->decide_level == 0) {
+                    if (produce_unsat_cores_ && ra->explanation && ra->mark != m) {
+                        local_l0.push_back(ra);
+                    }
+                    continue;
+                }
                 if (ra->mark == m) continue;
                 if (!is_redundant(ra)) {
                     min_state[atom] = -1;
                     return false;
                 }
             }
-            if (produce_unsat_cores_) merge_core_ids(extra_core_ids, reason->core_ids);
+            if (produce_unsat_cores_) {
+                merge_core_ids(extra_core_ids, reason->core_ids);
+                extra_l0_atoms.insert(extra_l0_atoms.end(), local_l0.begin(), local_l0.end());
+            }
             return true;
         };
         size_t write = 1;
@@ -1120,23 +1131,51 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
             DPLLAtom* la = learnt[i].get_atom();
             bool drop = false;
             if (la->explanation && la->decide_level > 0) {
+                std::vector<DPLLAtom*> local_l0;
                 // Only drop if every other literal in la's reason is already in learnt/level0/redundant
                 drop = true;
                 for (Literal rl : la->explanation->literals()) {
                     DPLLAtom* ra = rl.get_atom();
-                    if (ra == la || ra->decide_level == 0) continue;
+                    if (ra == la) continue;
+                    if (ra->decide_level == 0) {
+                        if (produce_unsat_cores_ && ra->explanation && ra->mark != m) {
+                            local_l0.push_back(ra);
+                        }
+                        continue;
+                    }
                     if (ra->mark == m) continue;
                     if (!is_redundant(ra)) { drop = false; break; }
                 }
                 if (drop && produce_unsat_cores_) {
                     merge_core_ids(extra_core_ids, la->explanation->core_ids);
+                    extra_l0_atoms.insert(extra_l0_atoms.end(), local_l0.begin(), local_l0.end());
                 }
             }
             if (!drop) learnt[write++] = learnt[i];
         }
         if (write < learnt.size()) {
             learnt.resize(write);
-            if (produce_unsat_cores_) merge_core_ids(core_acc, extra_core_ids);
+            if (produce_unsat_cores_) {
+                merge_core_ids(core_acc, extra_core_ids);
+                if (!extra_l0_atoms.empty()) {
+                    uint32_t m_l0 = ++mark_ctr_;
+                    for (DPLLAtom* la0 : extra_l0_atoms) {
+                        if (la0->explanation) la0->mark = m_l0;
+                    }
+                    for (size_t i = trail_.size(); i > 0; --i) {
+                        DPLLAtom* a = trail_[i - 1].get_atom();
+                        if (a->mark == m_l0 && a->decide_level == 0 && a->explanation) {
+                            merge_core_ids(core_acc, a->explanation->core_ids);
+                            for (Literal rl : a->explanation->literals()) {
+                                DPLLAtom* ra = rl.get_atom();
+                                if (ra != a && ra->mark != m_l0 && ra->decide_level == 0 && ra->explanation) {
+                                    ra->mark = m_l0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
