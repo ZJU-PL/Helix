@@ -465,8 +465,12 @@ Clause* CClosure::do_merge(const PendingMerge& pm) {
 
 void CClosure::ensure_eq_watches() {
     if (!eq_watches_dirty_) return;
-    eq_watches_.clear();
-    eq_watches_.reserve(eq_atoms_.size() * 2 + 1);
+    if (eq_watches_.size() > eq_atoms_.size() * 4 + 64) {
+        eq_watches_.clear();
+        eq_watches_.reserve(eq_atoms_.size() * 2 + 1);
+    } else {
+        for (auto& [_, vec] : eq_watches_) vec.clear();
+    }
     for (CCEquality* eq : eq_atoms_) {
         uint32_t rl = eq->lhs()->rep()->id();
         uint32_t rr = eq->rhs()->rep()->id();
@@ -479,9 +483,9 @@ void CClosure::ensure_eq_watches() {
 void CClosure::check_equality_propagations(CCTerm* old_rep, CCTerm* new_rep) {
     ensure_eq_watches();
     auto it = eq_watches_.find(old_rep->id());
-    if (it == eq_watches_.end()) return;
+    if (it == eq_watches_.end() || it->second.empty()) return;
     std::vector<CCEquality*> moved = std::move(it->second);
-    eq_watches_.erase(it);
+    it->second.clear();
     auto& dest = eq_watches_[new_rep->id()];
     for (CCEquality* eq : moved) {
         if (eq->lhs()->rep() == eq->rhs()->rep()) {

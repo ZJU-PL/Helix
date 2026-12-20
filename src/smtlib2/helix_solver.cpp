@@ -99,9 +99,8 @@ bool HelixSolver::can_use_fast_bv() const {
         return true;
     }
     if (l.is_arithmetic() || l.is_datatype()) return false;
-    if (l.is_quantified() && (options_.produce_unsat_cores() || options_.produce_unsat_assumptions())) {
-        return false;
-    }
+    // Defer quantified BV logics with unsat-core/assumption tracking until check_sat_internal()
+    // inspects whether any quantifier actually appears in assertions (saw_quant).
     return true;
 }
 
@@ -145,6 +144,10 @@ void HelixSolver::replay_bv_deferred_to_clausifier() {
     bv_deferred_ = false;
     bv_model_active_ = false;
     bv_quant_model_active_ = false;
+    bv_unsat_core_active_ = false;
+    bv_unsat_assump_active_ = false;
+    bv_quant_unsat_core_active_ = false;
+    bv_quant_unsat_assump_active_ = false;
     std::vector<Term*> saved_assertions = assertions_;
     std::vector<size_t> saved_marks = assertion_marks_;
     std::vector<std::pair<std::string, Term*>> saved_named = named_assertions_;

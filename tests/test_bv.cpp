@@ -16,6 +16,8 @@
 #include "proof/model_prover.hpp"
 #include "proof/proof_simplifier.hpp"
 #include "proof/resolute_rules.hpp"
+#include "smtlib2/helix_solver.hpp"
+#include "smtlib2/smtlib2_parser.hpp"
 #include "theory/bv/bv_inverter.hpp"
 #include "theory/bv/bv_preproc.hpp"
 #include "theory/bv/bv_rewriter.hpp"
@@ -521,9 +523,175 @@ void test_bv_merge_table() {
     std::cout << "[PASS] test_bv_merge_table\n";
 }
 
+void test_bv_array_model_and_lshr_regressions() {
+    using namespace helix::bv;
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) { std::cerr << "FAIL: " << msg << "\n"; std::exit(1); }
+    };
+    struct LocalSilentLog : LogProxy {
+        void log(int, const std::string&) override {}
+    } silent;
+
+    // 1. bvlshr(x, x) -> 0 and bvsmod(repeat(x), bvlshr(repeat(x), repeat(x))) -> repeat(x)
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        Sort* bv55 = th.get_bitvec_sort(55);
+        Sort* bv275 = th.get_bitvec_sort(275);
+        Sort* s2[2] = {bv275, bv275};
+        Term* x = th.term(th.declare_fun("x", {}, bv55));
+        std::string_view rep5[1] = {"5"};
+        Term* rx = th.term(smtlib::REPEAT, rep5, nullptr, std::array<Term*, 1>{x});
+        Term* sh = th.term(th.get_function(smtlib::BVLSHR, s2), rx, rx);
+        Term* sm = th.term(th.get_function(smtlib::BVSMOD, s2), rx, sh);
+        BvRewriter rw(th);
+        chk(rw.rewrite(sh, {}) == th.bitvec_const(BigInt(0), 275), "bvlshr(x, x) -> 0");
+        chk(rw.rewrite(sm, {}) == rx, "bvsmod(x, bvlshr(x, x)) -> x");
+    }
+
+    // 2. Extensional array equality + compound store structural evaluation (no stale opaque override)
+    {
+        Theory th(Logics::value_of("QF_ABV"));
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Sort* arr_s = th.get_array_sort(bv8, th.bool_sort());
+        Term* a = th.term(th.declare_fun("a", {}, arr_s));
+        Term* i = th.term(th.declare_fun("i", {}, bv8));
+        Term* j = th.term(th.declare_fun("j", {}, bv8));
+        Term* sto_inner = th.term(th.get_store_fun(arr_s), a, th.bitvec_const(BigInt(0), 8), th.true_term());
+        Term* sto_outer = th.term(th.get_store_fun(arr_s), sto_inner, i, th.true_term());
+        Term* rd = th.term(th.get_select_fun(arr_s), sto_outer, th.bitvec_const(BigInt(0), 8));
+        Term* eq_store_self = th.mk_eq(
+            th.term(th.get_store_fun(arr_s), a, j, th.false_term()),
+            a);
+
+        BvTheory bvt(th, silent);
+        std::vector<Term*> asserts = {
+            th.mk_eq(i, th.bitvec_const(BigInt(5), 8)),
+            rd,
+            eq_store_self,
+        };
+        chk(bvt.solve(asserts, {}, "auto") == BvResult::SAT, "nested store sat");
+        std::string err;
+        chk(bvt.check_assertions(asserts, err), err.c_str());
+        chk(bvt.evaluate(sto_inner) != th.term(th.get_const_array_fun(arr_s), th.false_term()),
+            "inner store preserves index 0 -> true");
+        chk(bvt.evaluate(rd) == th.true_term(), "outer select at 0 is true");
+    }
+
+    std::cout << "[PASS] test_bv_array_model_and_lshr_regressions\n";
+}
+
+void test_bv_ashr_core_routing_and_const_regressions() {
+    using namespace helix::bv;
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) { std::cerr << "FAIL: " << msg << "\n"; std::exit(1); }
+    };
+
+    // 1. bvashr(x, x) -> x for w=1, repeat(w, msb(x)) for w>1, and folded constant values
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        BvRewriter rw(th);
+        Sort* bv1 = th.get_bitvec_sort(1);
+        Sort* bv1s[2] = {bv1, bv1};
+        Term* b1 = th.term(th.declare_fun("b1", {}, bv1));
+        chk(rw.rewrite(th.term(th.get_function(smtlib::BVASHR, bv1s), b1, b1), {}) == b1,
+            "bvashr(b1, b1) -> b1");
+
+        Sort* bv4 = th.get_bitvec_sort(4);
+        Sort* bv4s[2] = {bv4, bv4};
+        Term* c0 = th.bitvec_const(BigInt(0), 4);
+        Term* c3 = th.bitvec_const(BigInt(3), 4);
+        Term* c8 = th.bitvec_const(BigInt(8), 4);
+        Term* c15 = th.bitvec_const(BigInt(15), 4);
+        chk(rw.rewrite(th.term(th.get_function(smtlib::BVASHR, bv4s), c0, c0), {}) == c0, "bvashr 0 0");
+        chk(rw.rewrite(th.term(th.get_function(smtlib::BVASHR, bv4s), c3, c3), {}) == c0, "bvashr 3 3");
+        chk(rw.rewrite(th.term(th.get_function(smtlib::BVASHR, bv4s), c8, c8), {}) == c15, "bvashr 8 8");
+        chk(rw.rewrite(th.term(th.get_function(smtlib::BVASHR, bv4s), c15, c15), {}) == c15, "bvashr 15 15");
+
+        Sort* bv64 = th.get_bitvec_sort(64);
+        Sort* bv64s[2] = {bv64, bv64};
+        Term* x = th.term(th.declare_fun("x", {}, bv64));
+        Term* sh = th.term(th.get_function(smtlib::BVASHR, bv64s), x, x);
+        Term* rsh = rw.rewrite(sh, {});
+        std::string_view ex63[2] = {"63", "63"};
+        Term* msb = th.term(smtlib::EXTRACT, ex63, nullptr, std::array<Term*, 1>{x});
+        std::string_view rep64[1] = {"64"};
+        Term* expected = th.term(smtlib::REPEAT, rep64, nullptr, std::array<Term*, 1>{msb});
+        chk(rsh == expected, "bvashr(x64, x64) -> repeat(64, extract[63:63](x64))");
+    }
+
+    // 2. Theory::bitvec_const uses Euclidean mod 2^w via mpz_fdiv_r_2exp
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        chk(th.bitvec_const(BigInt(0), 8)->as_const()->as_bigint() == BigInt(0), "bvconst 0");
+        chk(th.bitvec_const(BigInt(255), 8)->as_const()->as_bigint() == BigInt(255), "bvconst 255");
+        chk(th.bitvec_const(BigInt(256), 8)->as_const()->as_bigint() == BigInt(0), "bvconst 256");
+        chk(th.bitvec_const(BigInt(-1), 8)->as_const()->as_bigint() == BigInt(255), "bvconst -1");
+        chk(th.bitvec_const(BigInt(-256), 8)->as_const()->as_bigint() == BigInt(0), "bvconst -256");
+        chk(th.bitvec_const(BigInt(-257), 8)->as_const()->as_bigint() == BigInt(255), "bvconst -257");
+        chk(th.bitvec_const(BigInt(-1), 128)->as_const()->as_bigint() == BigInt::pow2(128) - BigInt(1),
+            "bvconst 128-bit -1");
+    }
+
+    // 3. Quantified BV logic with :produce-unsat-cores routes QF assertions through BvTheory
+    //    and replays cleanly to DPLLEngine if a quantified assertion is later pushed.
+    {
+        struct LocalSilentLog : LogProxy {
+            void log(int, const std::string&) override {}
+        } silent;
+        OptionMap opts(silent);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :produce-unsat-cores true)
+            (set-logic AUFBV)
+            (declare-fun x () (_ BitVec 50))
+            (declare-fun a () (Array (_ BitVec 50) (_ BitVec 50)))
+            (push 1)
+            (assert (! (= (bvand (bvxnor x x) x (bvsmod x x)) x (bvxnor x x)) :named c_bv))
+            (assert (! (= (select a x) x) :named c_noise))
+            (check-sat)
+            (get-unsat-core)
+            (pop 1)
+            (push 1)
+            (assert (! (forall ((q (_ BitVec 4))) (= q q)) :named c_q_true))
+            (assert (! (distinct x x) :named c_false))
+            (check-sat)
+            (get-unsat-core)
+            (pop 1)
+        )";
+        parser.parse_string(smt);
+        std::string res = out.str();
+        chk(res.find("unsat\n(c_bv)") != std::string::npos, "AUFBV core QF unsat core == (c_bv)");
+        chk(res.find("unsat\n(c_false)") != std::string::npos, "AUFBV core quant replay core == (c_false)");
+    }
+
+    // 4. Uninterpreted-sort default_value must be canonical across repeated evaluations
+    {
+        Theory th(Logics::value_of("QF_AUFBV"));
+        Sort* s0 = th.declare_sort("S0", 0);
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Sort* arr_s = th.get_array_sort(bv8, s0);
+        Term* a = th.term(th.declare_fun("a", {}, arr_s));
+        Term* x = th.term(th.declare_fun("x", {}, bv8));
+        Term* eq_chain = th.mk_eq(std::array<Term*, 3>{a, a, a});
+        Term* bv_ok = th.mk_eq(x, th.bitvec_const(BigInt(7), 8));
+        BvTheory bvt(th, silent);
+        std::vector<Term*> asserts = {eq_chain, bv_ok};
+        chk(bvt.solve(asserts, {}, "auto") == BvResult::SAT, "S0 array reflexivity sat");
+        std::string err;
+        chk(bvt.check_assertions(asserts, err), err.c_str());
+        chk(bvt.default_value_for(s0) == bvt.default_value_for(s0), "canonical default_value(S0)");
+    }
+
+    std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
+}
+
 int main() {
     test_bv_four_phases();
     test_bv_merge_table();
+    test_bv_array_model_and_lshr_regressions();
+    test_bv_ashr_core_routing_and_const_regressions();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

@@ -1753,15 +1753,28 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                 }
             }
             for (auto& [_, ts] : val_to_gterms) {
-                std::sort(ts.begin(), ts.end(), [&](Term* a, Term* b) {
-                    uint32_t ca = sel_count_[a], cb = sel_count_[b];
-                    if (ca != cb) return ca < cb;
-                    bool ask = skolem_set_.count(a) > 0, bsk = skolem_set_.count(b) > 0;
-                    if (ask != bsk) return ask; // prefer direct Skolem constants (@bqsk_*)!
-                    bool ac = a->is_constant(), bc = b->is_constant();
-                    if (ac != bc) return !ac; // prefer non-constant user ground terms!
-                    return a->id() < b->id();
+                if (ts.size() <= 1) continue;
+                struct SortItem {
+                    uint32_t sel;
+                    bool not_skolem;
+                    bool is_const;
+                    uint64_t id;
+                    Term* t;
+                };
+                std::vector<SortItem> items;
+                items.reserve(ts.size());
+                for (Term* t : ts) {
+                    auto it = sel_count_.find(t);
+                    uint32_t cnt = (it != sel_count_.end()) ? it->second : 0u;
+                    items.push_back({cnt, skolem_set_.count(t) == 0, t->is_constant(), t->id(), t});
+                }
+                std::sort(items.begin(), items.end(), [](const SortItem& a, const SortItem& b) {
+                    if (a.sel != b.sel) return a.sel < b.sel;
+                    if (a.not_skolem != b.not_skolem) return a.not_skolem < b.not_skolem;
+                    if (a.is_const != b.is_const) return a.is_const < b.is_const;
+                    return a.id < b.id;
                 });
+                for (size_t i = 0; i < ts.size(); ++i) ts[i] = items[i].t;
             }
 
             bool added_lemma = false;

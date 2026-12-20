@@ -1525,8 +1525,8 @@ ConstantTerm* Theory::constant(const Rational& val, Sort* sort) {
 
 ConstantTerm* Theory::bitvec_const(const BigInt& val, uint32_t width) {
     Sort* s = get_bitvec_sort(width);
-    BigInt mod = BigInt::pow2(width);
-    BigInt norm = BigInt::smt_mod(val, mod);
+    BigInt norm;
+    mpz_fdiv_r_2exp(norm.raw(), val.raw(), static_cast<mp_bitcnt_t>(width));
     Rational r = Rational::value_of(norm);
     uint32_t h = hash_utils::hash_jenkins_pair(r.hash_code(), s->hash_code() ^ 0x4444u);
     auto& bucket = term_cache_[h];

@@ -1795,6 +1795,8 @@ Term* BvRewriter::rewrite_app(
         }
         if (name == smtlib::BVLSHR && ps.size() == 2) {
             if (is_bv_zero(ps[0]) || is_bv_zero(ps[1])) return ps[0];
+            // For all w >= 1 and 0 <= x < 2^w, x < 2^x so floor(x / 2^x) == 0.
+            if (ps[0] == ps[1]) return th_.bitvec_const(BigInt(0), w);
             if (ps[1]->is_constant()) {
                 BigInt sh = bv_val(ps[1]);
                 if (sh >= BigInt(w)) return th_.bitvec_const(BigInt(0), w);
@@ -1811,6 +1813,19 @@ Term* BvRewriter::rewrite_app(
         }
         if (name == smtlib::BVASHR && ps.size() == 2) {
             if (is_bv_zero(ps[0]) || is_bv_all1(ps[0]) || is_bv_zero(ps[1])) return ps[0];
+            if (ps[0] == ps[1]) {
+                if (w == 1) return ps[0];
+                if (ps[0]->is_constant()) {
+                    bool neg = bv_val(ps[0]) >= cached_pow2(w - 1);
+                    return th_.bitvec_const(neg ? all1 : BigInt(0), w);
+                }
+                // For all w >= 1: x >= 0 => x < 2^x (result 0); x < 0 => unsigned(x) >= 2^(w-1) >= w (result all1).
+                Term* msb = rewrite_extract(nullptr, ps[0], w - 1, w - 1);
+                std::string rep_s = std::to_string(w);
+                std::array<std::string_view, 1> svs{rep_s};
+                std::array<Sort*, 1> s1{msb->sort()};
+                return th_.term(th_.get_function_with_result(smtlib::REPEAT, svs, nullptr, s1), msb);
+            }
             if (ps[0]->is_constant() && ps[1]->is_constant()) {
                 BigInt a = bv_val(ps[0]), b = bv_val(ps[1]);
                 bool neg = a >= cached_pow2(w - 1);

@@ -37,7 +37,9 @@ uint32_t parse_index_u32(std::string_view s) {
 
 BigInt mask_bv(const BigInt& v, uint32_t w) {
     if (w == 0) return BigInt(0);
-    return BigInt::smt_mod(v, BigInt::pow2(w));
+    BigInt r;
+    mpz_fdiv_r_2exp(r.raw(), v.raw(), static_cast<mp_bitcnt_t>(w));
+    return r;
 }
 
 BigInt to_signed_bv(const BigInt& u, uint32_t w) {
@@ -294,6 +296,7 @@ void BvTheory::reset() {
     model_uf_tables_.clear();
     model_arr_entries_.clear();
     model_arr_defaults_.clear();
+    model_sort_defaults_.clear();
     model_u_ctr_ = 0;
     declared_consts_.clear();
 }
@@ -1059,6 +1062,7 @@ void BvTheory::build_model_tables() {
     model_uf_tables_.clear();
     model_arr_entries_.clear();
     model_arr_defaults_.clear();
+    model_sort_defaults_.clear();
     model_u_ctr_ = 0;
 
     size_t n_op = opaque_terms_.size();
@@ -1566,7 +1570,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
 }
 
 Term* BvTheory::mk_bv_const(const BigInt& val, uint32_t width) const {
-    return th_.bitvec_const(mask_bv(val, width), width);
+    return th_.bitvec_const(val, width);
 }
 
 Term* BvTheory::default_value(Sort* s) {
@@ -1574,8 +1578,11 @@ Term* BvTheory::default_value(Sort* s) {
     if (rs->is_bool_sort()) return th_.false_term();
     if (rs->is_bitvec_sort()) return th_.bitvec_const(BigInt(0), rs->bitvec_width());
     if (rs->is_array_sort()) return th_.term(th_.get_const_array_fun(rs), default_value(rs->args()[1]));
+    if (auto it = model_sort_defaults_.find(rs); it != model_sort_defaults_.end()) return it->second;
     FunctionSymbol* uf = th_.get_or_create_fresh_aux_fun("@bvdef_" + std::to_string(model_u_ctr_++), {}, rs);
-    return th_.term(uf);
+    Term* def = th_.term(uf);
+    model_sort_defaults_[rs] = def;
+    return def;
 }
 
 Term* BvTheory::eval_uf(FunctionSymbol* fn, const std::vector<Term*>& args) {
@@ -1585,12 +1592,137 @@ Term* BvTheory::eval_uf(FunctionSymbol* fn, const std::vector<Term*>& args) {
     return default_value(fn->return_sort());
 }
 
+namespace {
+
+void unwrap_array_val(Term* arr, Term*& out_base, std::vector<std::pair<Term*, Term*>>& out_entries) {
+    out_entries.clear();
+    std::vector<std::pair<Term*, Term*>> rev;
+    Term* cur = arr;
+    while (cur && cur->is_application()) {
+        auto* app = cur->as_app();
+        if (app->function()->name() == smtlib::STORE && app->num_params() == 3) {
+            rev.emplace_back(app->param(1), app->param(2));
+            cur = app->param(0);
+        } else {
+            break;
+        }
+    }
+    out_base = cur;
+    // Replay oldest-to-newest so latest store at an index wins.
+    for (size_t i = rev.size(); i > 0; --i) {
+        Term* idx = rev[i - 1].first;
+        Term* val = rev[i - 1].second;
+        bool updated = false;
+        for (auto& e : out_entries) {
+            if (e.first == idx) { e.second = val; updated = true; break; }
+        }
+        if (!updated) out_entries.emplace_back(idx, val);
+    }
+}
+
+bool values_equal_ext(Term* a, Term* b) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    Sort* sa = a->sort()->real_sort();
+    Sort* sb = b->sort()->real_sort();
+    if (!sa->is_array_sort() || !sb->is_array_sort() || !sa->equals_sort(sb)) return false;
+
+    Term* ba = nullptr;
+    Term* bb = nullptr;
+    std::vector<std::pair<Term*, Term*>> ea, eb;
+    unwrap_array_val(a, ba, ea);
+    unwrap_array_val(b, bb, eb);
+
+    auto is_const_arr = [](Term* t, Term*& def_out) -> bool {
+        if (t && t->is_application() && t->as_app()->function()->name() == smtlib::CONST_SYM &&
+            t->as_app()->num_params() == 1) {
+            def_out = t->as_app()->param(0);
+            return true;
+        }
+        return false;
+    };
+    Term* da = nullptr;
+    Term* db = nullptr;
+    bool ca = is_const_arr(ba, da);
+    bool cb = is_const_arr(bb, db);
+    if (ca && cb) {
+        if (!values_equal_ext(da, db)) return false;
+    } else if (ba != bb) {
+        return false;
+    }
+
+    auto find_entry = [](const std::vector<std::pair<Term*, Term*>>& es, Term* idx) -> Term* {
+        for (const auto& [k, v] : es) {
+            if (values_equal_ext(k, idx)) return v;
+        }
+        return nullptr;
+    };
+
+    for (const auto& [k, va] : ea) {
+        Term* vb = find_entry(eb, k);
+        if (vb) {
+            if (!values_equal_ext(va, vb)) return false;
+        } else if (cb) {
+            if (!values_equal_ext(va, db)) return false;
+        } else {
+            return false;
+        }
+    }
+    for (const auto& [k, vb] : eb) {
+        if (find_entry(ea, k)) continue;
+        if (ca) {
+            if (!values_equal_ext(vb, da)) return false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+Term* canonicalize_array_store(Theory& th, FunctionSymbol* sto_f, Term* base_val, Term* idx_val, Term* val_val) {
+    Term* base = nullptr;
+    std::vector<std::pair<Term*, Term*>> entries;
+    unwrap_array_val(base_val, base, entries);
+    bool updated = false;
+    for (auto& e : entries) {
+        if (values_equal_ext(e.first, idx_val)) {
+            e.second = val_val;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) entries.emplace_back(idx_val, val_val);
+
+    Term* def_val = nullptr;
+    bool is_const = base && base->is_application() &&
+                    base->as_app()->function()->name() == smtlib::CONST_SYM &&
+                    base->as_app()->num_params() == 1;
+    if (is_const) def_val = base->as_app()->param(0);
+
+    std::vector<std::pair<Term*, Term*>> kept;
+    kept.reserve(entries.size());
+    for (const auto& e : entries) {
+        if (is_const && values_equal_ext(e.second, def_val)) continue;
+        kept.push_back(e);
+    }
+    std::sort(kept.begin(), kept.end(), [](const auto& a, const auto& b) {
+        return a.first->id() < b.first->id();
+    });
+    Term* res = base;
+    for (const auto& [k, v] : kept) {
+        res = th.term(sto_f, std::array<Term*, 3>{res, k, v});
+    }
+    return res;
+}
+
+} // namespace
+
 Term* BvTheory::eval_array_select(Term* arr_val, Term* idx_val) {
     while (arr_val->is_application()) {
         auto* app = arr_val->as_app();
         std::string_view fn = app->function()->name();
         if (fn == smtlib::STORE && app->num_params() == 3) {
-            if (app->param(1) == idx_val) return app->param(2);
+            if (values_equal_ext(app->param(1), idx_val)) return app->param(2);
             arr_val = app->param(0);
         } else if (fn == smtlib::CONST_SYM && app->num_params() == 1) {
             return app->param(0);
@@ -1630,7 +1762,14 @@ Term* BvTheory::eval_term_rec(Term* t, const LetEnv& env) {
         Term* rep = bv_merge_.find(t);
         if (rep && rep != t) return eval_term_rec(rep, env);
         if (auto it = bv_cache_.find(t); it != bv_cache_.end()) return mk_bv_const(bb_->eval_bits(it->second, *enc_), t->sort()->bitvec_width());
-        if (auto it = model_opaque_vals_.find(t); it != model_opaque_vals_.end()) return it->second;
+        // Always evaluate compound `store` and `const` arrays structurally from their children
+        // rather than reading a partial select-only entry from model_opaque_vals_.
+        bool is_compound_arr = t->is_application() &&
+                               (t->as_app()->function()->name() == smtlib::STORE ||
+                                t->as_app()->function()->name() == smtlib::CONST_SYM);
+        if (!is_compound_arr) {
+            if (auto it = model_opaque_vals_.find(t); it != model_opaque_vals_.end()) return it->second;
+        }
     }
     if (!t->is_application()) return default_value(t->sort());
     auto* app = t->as_app();
@@ -1656,17 +1795,20 @@ Term* BvTheory::eval_term_rec(Term* t, const LetEnv& env) {
     }
     if (name == smtlib::EQUALS && ps.size() >= 2) {
         Term* first = eval_term_rec(ps[0], env);
-        for (size_t i = 1; i < ps.size(); ++i) { Term* nxt = eval_term_rec(ps[i], env); if (first != nxt) return th_.false_term(); first = nxt; }
+        for (size_t i = 1; i < ps.size(); ++i) { Term* nxt = eval_term_rec(ps[i], env); if (!values_equal_ext(first, nxt)) return th_.false_term(); first = nxt; }
         return th_.true_term();
     }
     if (name == smtlib::DISTINCT && ps.size() >= 2) {
         std::vector<Term*> vals;
         for (Term* p : ps) vals.push_back(eval_term_rec(p, env));
-        for (size_t i = 0; i < vals.size(); ++i) for (size_t j = i + 1; j < vals.size(); ++j) if (vals[i] == vals[j]) return th_.false_term();
+        for (size_t i = 0; i < vals.size(); ++i) for (size_t j = i + 1; j < vals.size(); ++j) if (values_equal_ext(vals[i], vals[j])) return th_.false_term();
         return th_.true_term();
     }
     if (name == smtlib::SELECT && ps.size() == 2) return eval_array_select(eval_term_rec(ps[0], env), eval_term_rec(ps[1], env));
-    if (name == smtlib::STORE && ps.size() == 3) return th_.term(fn, std::array<Term*, 3>{eval_term_rec(ps[0], env), eval_term_rec(ps[1], env), eval_term_rec(ps[2], env)});
+    if (name == smtlib::STORE && ps.size() == 3) {
+        return canonicalize_array_store(th_, fn, eval_term_rec(ps[0], env),
+                                        eval_term_rec(ps[1], env), eval_term_rec(ps[2], env));
+    }
     if (name == smtlib::CONST_SYM && ps.size() == 1) return th_.term(fn, eval_term_rec(ps[0], env));
     if (t->sort()->is_bitvec_sort()) {
         uint32_t w = t->sort()->bitvec_width();
