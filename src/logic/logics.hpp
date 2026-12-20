@@ -21,6 +21,7 @@ public:
         FP = (1u << 9),
         DT = (1u << 10),
         S  = (1u << 11),
+        FF = (1u << 12),
     };
 
     Logics() = default;
@@ -43,6 +44,7 @@ public:
     bool is_floating_point() const noexcept { return (features_ & FP) != 0; }
     bool is_datatype() const noexcept { return (features_ & DT) != 0; }
     bool is_string() const noexcept { return (features_ & S) != 0; }
+    bool is_finite_field() const noexcept { return (features_ & FF) != 0; }
     bool is_arithmetic() const noexcept { return (features_ & (IA | RA)) != 0; }
     bool is_ira() const noexcept { return (features_ & (IA | RA)) == (IA | RA); }
 

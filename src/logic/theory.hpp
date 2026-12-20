@@ -56,6 +56,7 @@ public:
                    std::span<Sort* const> args);
     Sort* get_array_sort(Sort* index_sort, Sort* elem_sort);
     Sort* get_bitvec_sort(uint32_t width);
+    Sort* get_finite_field_sort(const BigInt& order);
     Sort* create_sort_variable(std::string_view name, uint32_t pos);
     SortSymbol* lookup_sort_symbol(std::string_view name) const;
 
@@ -174,6 +175,7 @@ public:
     ConstantTerm* hexadecimal(std::string_view hex_str); // e.g. "#x0a"
     ConstantTerm* string_lit(std::string_view content);
     ConstantTerm* bitvec_const(const BigInt& val, uint32_t width);
+    ConstantTerm* ff_const(const BigInt& val, const BigInt& order);
 
     // Variables, binders, annotations
     TermVariable* create_term_variable(std::string_view name, Sort* sort);
@@ -262,6 +264,7 @@ private:
     Sort* string_sort_ = nullptr;
     SortSymbol* array_sym_ = nullptr;
     SortSymbol* bitvec_sym_ = nullptr;
+    SortSymbol* finite_field_sym_ = nullptr;
 
     ApplicationTerm* true_term_ = nullptr;
     ApplicationTerm* false_term_ = nullptr;

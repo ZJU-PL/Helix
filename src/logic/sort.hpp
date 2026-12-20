@@ -9,6 +9,7 @@
 namespace helix {
 
 class Theory;
+class BigInt;
 class Sort;
 class SortSymbol;
 class FunctionSymbol;
@@ -108,10 +109,12 @@ public:
     bool is_bool_sort() const noexcept { return real_sort()->name() == "Bool"; }
     bool is_array_sort() const noexcept { return real_sort()->name() == "Array" && real_sort()->num_args_ == 2; }
     bool is_bitvec_sort() const noexcept { return real_sort()->name() == "BitVec" && real_sort()->num_indices_ == 1; }
+    bool is_finite_field_sort() const noexcept { return real_sort()->name() == "FiniteField" && real_sort()->num_indices_ == 1; }
     bool is_datatype_sort() const noexcept { return real_sort()->sym_->is_datatype(); }
     bool is_parametric() const noexcept;
 
     uint32_t bitvec_width() const noexcept;
+    BigInt ff_order() const;
 
     bool equals_sort(const Sort* other) const noexcept {
         return other && (this == other || real_sort() == other->real_sort());

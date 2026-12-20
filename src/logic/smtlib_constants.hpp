@@ -99,6 +99,14 @@ inline constexpr const char* BVUSUBO = "bvusubo";
 inline constexpr const char* BVSSUBO = "bvssubo";
 inline constexpr const char* BVSDIVO = "bvsdivo";
 
+// Finite fields
+inline constexpr const char* FINITE_FIELD = "FiniteField";
+inline constexpr const char* FF_ADD = "ff.add";
+inline constexpr const char* FF_MUL = "ff.mul";
+inline constexpr const char* FF_NEG = "ff.neg";
+inline constexpr const char* FF_SUB = "ff.sub";
+inline constexpr const char* FF_BITSUM = "ff.bitsum";
+
 // Attributes
 inline constexpr const char* NAMED = ":named";
 inline constexpr const char* PATTERN = ":pattern";

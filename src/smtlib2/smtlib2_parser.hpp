@@ -27,7 +27,7 @@ public:
 
 private:
     enum class TokKind : uint8_t {
-        Eof, LParen, RParen, Symbol, Keyword, Numeral, Decimal, Hex, Binary, String
+        Eof, LParen, RParen, Symbol, Keyword, Numeral, Decimal, Hex, Binary, FiniteField, String
     };
 
     struct Token {

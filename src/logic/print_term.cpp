@@ -94,6 +94,10 @@ std::string format_constant(const ConstantTerm* c) {
             uint32_t w = c->sort()->bitvec_width();
             return "(_ bv" + c->rational().numerator().to_string() + " " + std::to_string(w) + ")";
         }
+        case ConstantKind::FiniteField: {
+            return "(_ ff" + c->rational().numerator().to_string() + " " +
+                   std::string(c->sort()->real_sort()->indices()[0]) + ")";
+        }
         case ConstantKind::String: {
             return quote_string(c->raw_string());
         }

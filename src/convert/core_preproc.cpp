@@ -1056,6 +1056,7 @@ bool apply_symmetry_breaking(Theory& th, std::vector<Term*>& assertions) {
             const Sort* rs = l->sort()->real_sort();
             bool is_uninterp_sort = !rs->is_bool_sort() && !rs->is_numeric_sort() &&
                                     !rs->is_array_sort() && !rs->is_bitvec_sort() &&
+                                    !rs->is_finite_field_sort() &&
                                     !rs->is_datatype_sort() && !rs->is_internal();
             if (!is_uninterp_sort) { ok = false; break; }
             if (!is_uninterp_const(l) && !is_uninterp_const(r)) { ok = false; break; }

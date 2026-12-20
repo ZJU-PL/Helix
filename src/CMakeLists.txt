@@ -51,6 +51,9 @@ add_library(helix_core STATIC
     theory/linar/nonlinear_solve.cpp
     # theory/difflogic
     theory/difflogic/diff_logic_theory.cpp
+    # theory/ff
+    theory/ff/ff_poly.cpp
+    theory/ff/ff_solver.cpp
     # theory/quant
     theory/quant/ematching.cpp
     theory/quant/quantifier_theory.cpp

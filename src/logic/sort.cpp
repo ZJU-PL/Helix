@@ -1,4 +1,5 @@
 #include "logic/sort.hpp"
+#include "logic/bigint.hpp"
 #include "logic/print_term.hpp"
 #include "logic/theory.hpp"
 #include "logic/exceptions.hpp"
@@ -22,6 +23,12 @@ uint32_t Sort::bitvec_width() const noexcept {
         w = w * 10 + static_cast<uint32_t>(c - '0');
     }
     return w;
+}
+
+BigInt Sort::ff_order() const {
+    const Sort* rs = real_sort();
+    if (!rs->is_finite_field_sort()) return BigInt::zero();
+    return BigInt(rs->indices_[0]);
 }
 
 std::string Sort::indexed_name() const {

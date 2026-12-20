@@ -11,6 +11,7 @@
 #include "theory/cclosure/cclosure.hpp"
 #include "theory/cclosure/datatype_theory.hpp"
 #include "theory/difflogic/diff_logic_theory.hpp"
+#include "theory/ff/ff_solver.hpp"
 #include "exists_forall/ef_solver.hpp"
 #include "theory/linar/linar_solve.hpp"
 #include "theory/quant/quantifier_theory.hpp"
@@ -106,15 +107,18 @@ private:
     std::unique_ptr<bv::BvTheory> bv_theory_;
     std::unique_ptr<bv::BvQuantSolver> bv_quant_;
     std::unique_ptr<dl::DiffLogicSolver> dl_solver_;
+    std::unique_ptr<ff::FfSolver> ff_solver_;
     std::unique_ptr<ef::EfSolver> ef_solver_;
     std::unique_ptr<ModelBuilder> model_;
 
     bool bv_deferred_ = false;
+    bool ff_deferred_ = false;
     bool core_deferred_ = false;
     bool core_preproc_applied_ = false;
     std::vector<std::pair<Term*, Term*>> core_elim_defs_;
     bool bv_model_active_ = false;
     bool dl_model_active_ = false;
+    bool ff_model_active_ = false;
     bool ef_model_active_ = false;
     bool bv_quant_model_active_ = false;
     bool bv_quant_unsat_core_active_ = false;

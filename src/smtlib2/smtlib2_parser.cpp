@@ -172,6 +172,25 @@ SMTLIB2Parser::Token SMTLIB2Parser::Lexer::read_token() {
             tok.text = std::string(src_.substr(start, pos_ - start));
             return tok;
         }
+        if (n == 'f' || n == 'F') {
+            size_t start = pos_;
+            pos_ += 2;
+            if (pos_ < src_.size() && src_[pos_] == '-') ++pos_;
+            size_t val_start = pos_;
+            while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
+            if (pos_ == val_start || pos_ >= src_.size() || (src_[pos_] != 'm' && src_[pos_] != 'M')) {
+                throw SMTLIBException("Malformed finite field literal at line " + std::to_string(tok.line));
+            }
+            ++pos_;
+            size_t mod_start = pos_;
+            while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
+            if (pos_ == mod_start) {
+                throw SMTLIBException("Malformed finite field literal modulus at line " + std::to_string(tok.line));
+            }
+            tok.kind = TokKind::FiniteField;
+            tok.text = std::string(src_.substr(start, pos_ - start));
+            return tok;
+        }
     }
 
     // Numeral / Decimal
@@ -1355,6 +1374,15 @@ Term* SMTLIB2Parser::parse_term(Lexer& lex) {
         else if (t.kind == TokKind::Decimal) { lex.next(); leaf = th.decimal(t.text); }
         else if (t.kind == TokKind::Hex) { lex.next(); leaf = th.hexadecimal(t.text); }
         else if (t.kind == TokKind::Binary) { lex.next(); leaf = th.binary(t.text); }
+        else if (t.kind == TokKind::FiniteField) {
+            lex.next();
+            std::string_view sv = t.text;
+            sv.remove_prefix(2); // "#f"
+            size_t mpos = sv.find_first_of("mM");
+            BigInt val(sv.substr(0, mpos));
+            BigInt p(sv.substr(mpos + 1));
+            leaf = th.ff_const(val, p);
+        }
         else if (t.kind == TokKind::String) { lex.next(); leaf = th.string_lit(t.text); }
         else if (t.kind == TokKind::Symbol) {
             lex.next();

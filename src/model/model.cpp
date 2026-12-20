@@ -20,6 +20,7 @@ Term* ModelBuilder::get_default_value(Sort* sort) {
     if (rs->is_int_sort()) return th_.numeral(0, rs);
     if (rs->is_real_sort()) return th_.constant(Rational::zero(), rs);
     if (rs->is_bitvec_sort()) return th_.bitvec_const(BigInt(0), rs->bitvec_width());
+    if (rs->is_finite_field_sort()) return th_.ff_const(BigInt(0), rs->ff_order());
     if (rs->is_array_sort()) {
         Term* elem = get_default_value(rs->args()[1]);
         FunctionSymbol* cf = th_.get_const_array_fun(rs);

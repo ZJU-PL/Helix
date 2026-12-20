@@ -68,6 +68,26 @@ bool is_bv_unary_name(std::string_view name) {
     return name == smtlib::BVNOT || name == smtlib::BVNEG;
 }
 
+bool is_decimal_digits(std::string_view s) noexcept {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (!std::isdigit(c)) return false;
+    }
+    return true;
+}
+
+BigInt parse_and_validate_ff_order(std::string_view s) {
+    if (!is_decimal_digits(s)) {
+        throw SMTLIBException("FiniteField order must be a positive decimal prime numeral, got '" +
+                              std::string(s) + "'");
+    }
+    BigInt p(s);
+    if (p < BigInt(2) || mpz_probab_prime_p(p.raw(), 25) == 0) {
+        throw SMTLIBException("FiniteField order must be prime, got '" + p.to_string() + "'");
+    }
+    return p;
+}
+
 } // namespace
 
 Theory::Theory() {
@@ -213,6 +233,12 @@ void Theory::init_logic_symbols() {
         declare_internal_function(smtlib::INTPOW2, i1, int_sort_, FunctionSymbol::INTERNAL);
         declare_internal_function(smtlib::INTLOG2, i1, int_sort_, FunctionSymbol::INTERNAL);
     }
+
+    if (logic_.is_finite_field()) {
+        if (!finite_field_sym_) {
+            finite_field_sym_ = declare_internal_sort(smtlib::FINITE_FIELD, 0, SortSymbol::FLAG_INTERNAL);
+        }
+    }
 }
 
 void Theory::push() {
@@ -275,7 +301,7 @@ void Theory::reset() {
     next_fresh_var_id_ = next_fresh_fun_id_ = 0;
     has_logic_ = false;
     bool_sort_ = int_sort_ = real_sort_ = string_sort_ = nullptr;
-    array_sym_ = bitvec_sym_ = nullptr;
+    array_sym_ = bitvec_sym_ = finite_field_sym_ = nullptr;
     true_term_ = false_term_ = nullptr;
     and_fun_ = or_fun_ = not_fun_ = implies_fun_ = xor_fun_ = nullptr;
     to_real_fun_ = to_int_fun_ = is_int_fun_ = nullptr;
@@ -393,6 +419,12 @@ Sort* Theory::get_sort(SortSymbol* sym, std::span<const std::string_view> indice
     if (!sym->is_sort_variable() && args.size() != sym->num_params()) {
         throw SMTLIBException("Wrong number of sort arguments for sort " + std::string(sym->name()));
     }
+    if (finite_field_sym_ && sym == finite_field_sym_) {
+        if (indices.size() != 1 || !args.empty()) {
+            throw SMTLIBException("FiniteField sort expects exactly one prime index");
+        }
+        return get_finite_field_sort(parse_and_validate_ff_order(indices[0]));
+    }
     return make_sort_internal(sym, indices, args);
 }
 
@@ -424,6 +456,18 @@ Sort* Theory::get_bitvec_sort(uint32_t width) {
     std::string ws = std::to_string(width);
     std::string_view idx[1] = {ws};
     return make_sort_internal(bitvec_sym_, idx, {});
+}
+
+Sort* Theory::get_finite_field_sort(const BigInt& order) {
+    if (order < BigInt(2) || mpz_probab_prime_p(order.raw(), 25) == 0) {
+        throw SMTLIBException("FiniteField order must be prime, got '" + order.to_string() + "'");
+    }
+    if (!finite_field_sym_) {
+        finite_field_sym_ = declare_internal_sort(smtlib::FINITE_FIELD, 0, SortSymbol::FLAG_INTERNAL);
+    }
+    std::string ps = order.to_string();
+    std::string_view idx[1] = {ps};
+    return make_sort_internal(finite_field_sym_, idx, {});
 }
 
 SortSymbol* Theory::declare_datatype_symbol(std::string_view name, uint32_t arity) {
@@ -820,6 +864,12 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
             uint32_t w = static_cast<uint32_t>(std::stoul(std::string(indices[0])));
             return make_fun_symbol(name, indices, {}, get_bitvec_sort(w), {}, nullptr, FunctionSymbol::INTERNAL);
         }
+        if (name.size() >= 3 && name.substr(0, 2) == "ff" && is_decimal_digits(name.substr(2)) &&
+            indices.size() == 1 && param_sorts.empty()) {
+            // (_ ffK prime)
+            BigInt p = parse_and_validate_ff_order(indices[0]);
+            return make_fun_symbol(name, indices, {}, get_finite_field_sort(p), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
         if ((name == smtlib::DIFF || name == "@diff") && param_sorts.size() == 2) {
             return get_diff_fun(param_sorts[0]);
         }
@@ -995,6 +1045,34 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
             return make_fun_symbol(name, {}, param_sorts, int_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
         }
 
+        // 7b. Finite Fields
+        if (name == smtlib::FF_NEG && param_sorts.size() == 1 && param_sorts[0]->is_finite_field_sort()) {
+            Sort* ff = param_sorts[0]->real_sort();
+            Sort* p1[1] = {ff};
+            return make_fun_symbol(name, {}, p1, ff, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if ((name == smtlib::FF_ADD || name == smtlib::FF_MUL || name == smtlib::FF_SUB) &&
+            param_sorts.size() >= 2 && param_sorts[0]->is_finite_field_sort()) {
+            Sort* ff = param_sorts[0]->real_sort();
+            for (Sort* ps : param_sorts) {
+                if (!ps->equals_sort(ff)) {
+                    throw SMTLIBException("Sort mismatch in '" + std::string(name) + "'");
+                }
+            }
+            Sort* p2[2] = {ff, ff};
+            return make_fun_symbol(name, {}, p2, ff, {}, nullptr,
+                                   FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        }
+        if (name == smtlib::FF_BITSUM && !param_sorts.empty() && param_sorts[0]->is_finite_field_sort()) {
+            Sort* ff = param_sorts[0]->real_sort();
+            for (Sort* ps : param_sorts) {
+                if (!ps->equals_sort(ff)) {
+                    throw SMTLIBException("Sort mismatch in '" + std::string(name) + "'");
+                }
+            }
+            return make_fun_symbol(name, {}, param_sorts, ff, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+
         // 8. User-declared function symbols
         if (FunctionSymbol* fs = lookup_declared_fun(name)) {
             if (fs->num_params() == param_sorts.size() &&
@@ -1149,6 +1227,13 @@ Term* Theory::term(std::string_view name, std::span<const std::string_view> indi
             BigInt val(name.substr(2));
             return bitvec_const(val, w);
         }
+    }
+    // Handle indexed finite field literal (_ ffK prime)
+    if (indices.size() == 1 && params.empty() && name.size() >= 3 && name.substr(0, 2) == "ff" &&
+        is_decimal_digits(name.substr(2))) {
+        BigInt p = parse_and_validate_ff_order(indices[0]);
+        BigInt val(name.substr(2));
+        return ff_const(val, p);
     }
 
     // Support variadic (3+ argument) concat by left-folding into nested binary concat
@@ -1455,6 +1540,27 @@ ConstantTerm* Theory::bitvec_const(const BigInt& val, uint32_t width) {
     }
     std::string_view raw = intern_string(norm.to_string());
     const_pool_.emplace_back(next_term_id_++, ConstantKind::BitVec, std::move(r), raw, s, h);
+    ConstantTerm* c = &const_pool_.back();
+    bucket.push_back(c);
+    return c;
+}
+
+ConstantTerm* Theory::ff_const(const BigInt& val, const BigInt& order) {
+    Sort* s = get_finite_field_sort(order);
+    BigInt norm = BigInt::smt_mod(val, order);
+    Rational r = Rational::value_of(norm);
+    uint32_t h = hash_utils::hash_jenkins_pair(r.hash_code(), s->hash_code() ^ 0x6666u);
+    auto& bucket = term_cache_[h];
+    for (Term* t : bucket) {
+        if (t->is_constant()) {
+            auto* c = t->as_const();
+            if (c->const_kind() == ConstantKind::FiniteField && c->sort() == s && c->rational() == r) {
+                return c;
+            }
+        }
+    }
+    std::string_view raw = intern_string(norm.to_string());
+    const_pool_.emplace_back(next_term_id_++, ConstantKind::FiniteField, std::move(r), raw, s, h);
     ConstantTerm* c = &const_pool_.back();
     bucket.push_back(c);
     return c;
@@ -1852,6 +1958,13 @@ void validate_sort_impl(const Logics& l, Sort* s, std::string_view context,
     if (s->is_bitvec_sort()) {
         if (!l.is_bit_vector()) {
             throw SMTLIBException("BitVec sort '" + s->to_string() + "' is not allowed in logic " + l.name() +
+                                  " (" + std::string(context) + ")");
+        }
+        return;
+    }
+    if (s->is_finite_field_sort()) {
+        if (!l.is_finite_field()) {
+            throw SMTLIBException("FiniteField sort '" + s->to_string() + "' is not allowed in logic " + l.name() +
                                   " (" + std::string(context) + ")");
         }
         return;

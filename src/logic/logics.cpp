@@ -8,11 +8,11 @@ Logics Logics::core_logic() {
 }
 
 Logics Logics::all_logic() {
-    return Logics("ALL", QU | NA | IA | RA | BV | UF | AX | FP | DT | S);
+    return Logics("ALL", QU | NA | IA | RA | BV | UF | AX | FP | DT | S | FF);
 }
 
 Logics Logics::horn_logic() {
-    return Logics("HORN", QU | NA | IA | RA | BV | UF | AX | FP | DT | S);
+    return Logics("HORN", QU | NA | IA | RA | BV | UF | AX | FP | DT | S | FF);
 }
 
 Logics Logics::value_of(std::string_view logic) {
@@ -30,6 +30,10 @@ Logics Logics::value_of(std::string_view logic) {
 
     if (s == "AX") {
         f |= AX;
+        return Logics(std::string(logic), f);
+    }
+    if (s == "FF") {
+        f |= FF;
         return Logics(std::string(logic), f);
     }
 
@@ -56,6 +60,10 @@ Logics Logics::value_of(std::string_view logic) {
     if (s.starts_with("S")) {
         f |= S;
         s.remove_prefix(1);
+    }
+    if (s.starts_with("FF")) {
+        f |= FF;
+        s.remove_prefix(2);
     }
 
     if (!s.empty()) {
