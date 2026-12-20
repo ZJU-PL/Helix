@@ -1141,6 +1141,14 @@ void BvTheory::build_model_tables() {
     std::unordered_map<uint32_t, Term*> rep_exact;
     std::unordered_map<uint32_t, std::vector<std::pair<Term*, Term*>>> arr_cls_entries;
     for (uint32_t d = 1; d <= max_arr_depth; ++d) {
+        if (auto sit = selects_by_depth.find(d); sit != selects_by_depth.end()) {
+            for (size_t si : sit->second) {
+                const auto& se = array_solver_.selects()[si];
+                uint32_t r = uf_find(opaque_id_.at(se.arr_term));
+                arr_cls_entries[r].emplace_back(eval_term_rec(se.idx_term, empty),
+                                                eval_term_rec(se.sel_term, empty));
+            }
+        }
         std::vector<uint32_t> exact_q;
         if (auto cit = consts_by_depth.find(d); cit != consts_by_depth.end()) {
             for (size_t ci : cit->second) {
@@ -1157,49 +1165,68 @@ void BvTheory::build_model_tables() {
                 }
             }
         }
-        // Propagate exact array values from const classes through store edges (O(N) BFS)
-        // so classes containing e.g. `(store (const 1) 1 16)` retain their true default value
-        // instead of falling back to `default_value(es)` with sampled select overrides.
+        // Propagate exact array values from const classes bidirectionally across store edges
+        // (O(N) BFS):
+        //   - forward (base -> store): preserves const default for store-over-const chains
+        //   - backward (store -> base): preserves const default for `(= (const d) (store a i v))`
+        //     while honoring any sampled select on `a` at overwritten index `i`.
         if (!exact_q.empty()) {
             if (auto st_it = stores_by_depth.find(d); st_it != stores_by_depth.end()) {
                 std::unordered_map<uint32_t, std::vector<size_t>> stores_by_base_rep;
+                std::unordered_map<uint32_t, std::vector<size_t>> stores_by_store_rep;
                 for (size_t ti : st_it->second) {
                     const auto& st = array_solver_.stores()[ti];
                     auto bid = opaque_id_.find(st.base_term);
-                    if (bid == opaque_id_.end()) continue;
+                    auto sid = opaque_id_.find(st.store_term);
+                    if (bid == opaque_id_.end() || sid == opaque_id_.end()) continue;
                     stores_by_base_rep[uf_find(bid->second)].push_back(ti);
+                    stores_by_store_rep[uf_find(sid->second)].push_back(ti);
                 }
                 for (size_t qi = 0; qi < exact_q.size(); ++qi) {
-                    uint32_t r_b = exact_q[qi];
-                    auto out_it = stores_by_base_rep.find(r_b);
-                    if (out_it == stores_by_base_rep.end()) continue;
-                    Term* base_v = rep_exact.at(r_b);
-                    Term* base_def = rep_def.at(r_b);
-                    for (size_t ti : out_it->second) {
-                        const auto& st = array_solver_.stores()[ti];
-                        auto sid = opaque_id_.find(st.store_term);
-                        if (sid == opaque_id_.end()) continue;
-                        uint32_t r_s = uf_find(sid->second);
-                        if (rep_exact.count(r_s)) continue;
-                        Term* iv = eval_term_rec(st.idx_term, empty);
-                        Term* ev = eval_term_rec(st.val_term, empty);
-                        Sort* rs = st.store_term->sort()->real_sort();
-                        Term* next_v = values_equal_ext(eval_array_select(base_v, iv), ev)
-                            ? base_v
-                            : th_.term(th_.get_store_fun(rs), std::array<Term*, 3>{base_v, iv, ev});
-                        rep_exact.emplace(r_s, next_v);
-                        rep_def.emplace(r_s, base_def);
-                        exact_q.push_back(r_s);
+                    uint32_t r_cur = exact_q[qi];
+                    Term* cur_v = rep_exact.at(r_cur);
+                    Term* cur_def = rep_def.at(r_cur);
+                    if (auto out_it = stores_by_base_rep.find(r_cur); out_it != stores_by_base_rep.end()) {
+                        for (size_t ti : out_it->second) {
+                            const auto& st = array_solver_.stores()[ti];
+                            uint32_t r_s = uf_find(opaque_id_.at(st.store_term));
+                            if (rep_exact.count(r_s)) continue;
+                            Term* iv = eval_term_rec(st.idx_term, empty);
+                            Term* ev = eval_term_rec(st.val_term, empty);
+                            Sort* rs = st.store_term->sort()->real_sort();
+                            Term* next_v = values_equal_ext(eval_array_select(cur_v, iv), ev)
+                                ? cur_v
+                                : th_.term(th_.get_store_fun(rs), std::array<Term*, 3>{cur_v, iv, ev});
+                            rep_exact.emplace(r_s, next_v);
+                            rep_def.emplace(r_s, cur_def);
+                            exact_q.push_back(r_s);
+                        }
+                    }
+                    if (auto in_it = stores_by_store_rep.find(r_cur); in_it != stores_by_store_rep.end()) {
+                        for (size_t ti : in_it->second) {
+                            const auto& st = array_solver_.stores()[ti];
+                            uint32_t r_b = uf_find(opaque_id_.at(st.base_term));
+                            if (rep_exact.count(r_b)) continue;
+                            Term* iv = eval_term_rec(st.idx_term, empty);
+                            Term* next_v = cur_v;
+                            if (auto ent_it = arr_cls_entries.find(r_b); ent_it != arr_cls_entries.end()) {
+                                Sort* rs = st.base_term->sort()->real_sort();
+                                for (const auto& [jv, fv] : ent_it->second) {
+                                    if (values_equal_ext(jv, iv)) {
+                                        if (!values_equal_ext(eval_array_select(next_v, iv), fv)) {
+                                            next_v = th_.term(th_.get_store_fun(rs),
+                                                              std::array<Term*, 3>{next_v, iv, fv});
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            rep_exact.emplace(r_b, next_v);
+                            rep_def.emplace(r_b, cur_def);
+                            exact_q.push_back(r_b);
+                        }
                     }
                 }
-            }
-        }
-        if (auto sit = selects_by_depth.find(d); sit != selects_by_depth.end()) {
-            for (size_t si : sit->second) {
-                const auto& se = array_solver_.selects()[si];
-                uint32_t r = uf_find(opaque_id_.at(se.arr_term));
-                arr_cls_entries[r].emplace_back(eval_term_rec(se.idx_term, empty),
-                                                eval_term_rec(se.sel_term, empty));
             }
         }
         auto tit = arr_terms_by_depth.find(d);

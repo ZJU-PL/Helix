@@ -934,6 +934,37 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(out.str().find("sat\n") != std::string::npos, "store-over-const nested sat");
     }
 
+    // 12. Backward propagation across `(= (const d) (store a i d))` (including `distinct a (const d)`)
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_ABV)
+            (declare-const b2 Bool)
+            (declare-const a7 (Array (_ BitVec 4) Bool))
+            (assert b2)
+            (assert (= ((as const (Array (_ BitVec 4) Bool)) b2) (store a7 #b1111 b2)))
+            (check-sat)
+            (push 1)
+            (assert (distinct a7 ((as const (Array (_ BitVec 4) Bool)) b2)))
+            (check-sat)
+            (pop 1)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("sat\n") != std::string::npos, "backward const-store sat");
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 
