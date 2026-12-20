@@ -4,7 +4,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 InterpolantPurifier::InterpolantPurifier(Theory& th) : th_(th) {}
 
@@ -68,4 +68,4 @@ Term* InterpolantPurifier::purify(Term* interpolant, const IsSymbolSharedFn& is_
     return go(interpolant);
 }
 
-} // namespace smtinterpol
+} // namespace helix

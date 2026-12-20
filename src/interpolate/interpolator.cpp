@@ -13,7 +13,7 @@
 #include <algorithm>
 #include <unordered_set>
 
-namespace smtinterpol {
+namespace helix {
 
 void Interpolator::collect_symbols(const Term* root, std::unordered_set<FunctionSymbol*>& out) {
     if (!root) return;
@@ -3380,4 +3380,4 @@ std::vector<Term*> Interpolator::compute_interpolants() {
     return res;
 }
 
-} // namespace smtinterpol
+} // namespace helix

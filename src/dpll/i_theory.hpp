@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class ITheory {
 public:
@@ -36,4 +36,4 @@ public:
     virtual std::string name() const { return "theory"; }
 };
 
-} // namespace smtinterpol
+} // namespace helix

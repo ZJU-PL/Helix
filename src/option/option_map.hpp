@@ -13,7 +13,7 @@
 #include <variant>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 enum class LBool : uint8_t {
     UNSAT = 0,
@@ -172,4 +172,4 @@ private:
     std::string sat_solver_ = "builtin";
 };
 
-} // namespace smtinterpol
+} // namespace helix

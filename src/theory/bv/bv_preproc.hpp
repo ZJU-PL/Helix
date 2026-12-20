@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 // Bitwuzla-inspired preprocessing passes executed before bit-blasting on level-0
 // non-core assertion batches (embedded_constraints + propositional skeleton_preproc).
@@ -34,4 +34,4 @@ public:
                                        TerminationRequest* term_req = nullptr);
 };
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

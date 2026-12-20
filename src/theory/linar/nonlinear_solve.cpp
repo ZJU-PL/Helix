@@ -10,7 +10,7 @@
 #include <sstream>
 #include <unordered_map>
 
-namespace smtinterpol {
+namespace helix {
 
 namespace {
 
@@ -2273,4 +2273,4 @@ void NonlinearSolve::reset() {
     clear_round_state();
 }
 
-} // namespace smtinterpol
+} // namespace helix

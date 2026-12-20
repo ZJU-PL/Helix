@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <string>
 
-namespace smtinterpol {
+namespace helix {
 
 // Represents a number r + eps * delta where delta is a positive infinitesimal.
 // Used for exact handling of strict inequalities (<, >) in Simplex!
@@ -168,4 +168,4 @@ private:
     Rational eps_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

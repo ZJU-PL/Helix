@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Hash-consed Directed Acyclic Word Graph (DAWG) modeled on SMTInterpol's Dawg.java
 // (used for conflict-driven quantifier instantiation filtering over equivalence-class tuples).
@@ -183,4 +183,4 @@ private:
     std::unordered_map<Value, const Node*> finals_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

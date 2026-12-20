@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cassert>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 Bits BitBlaster::bv_const(const BigInt& val, uint32_t width) const {
     Bits res(width, AIG_FALSE);
@@ -541,4 +541,4 @@ AigLit BitBlaster::bv_sdivo(const Bits& a, const Bits& b) {
     return mgr_.mk_and(bv_nego(a), b_all1);
 }
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

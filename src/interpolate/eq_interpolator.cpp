@@ -3,7 +3,7 @@
 #include "interpolate/interpolant_purifier.hpp"
 #include "logic/smtlib_constants.hpp"
 
-namespace smtinterpol {
+namespace helix {
 
 Term* EQInterpolator::project_mixed_eq(Theory& th,
                                        Term* lhs,
@@ -53,4 +53,4 @@ Term* EQInterpolator::purify_formula(Theory& th,
     return purifier.purify(formula, is_shared);
 }
 
-} // namespace smtinterpol
+} // namespace helix

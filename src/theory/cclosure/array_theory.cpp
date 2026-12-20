@@ -7,7 +7,7 @@
 #include <map>
 #include <optional>
 
-namespace smtinterpol {
+namespace helix {
 
 namespace {
 
@@ -808,4 +808,4 @@ void ArrayTheory::pop() {
     last_fc_epoch_ = UINT64_MAX;
 }
 
-} // namespace smtinterpol
+} // namespace helix

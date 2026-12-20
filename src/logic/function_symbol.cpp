@@ -1,7 +1,7 @@
 #include "logic/function_symbol.hpp"
 #include "logic/print_term.hpp"
 
-namespace smtinterpol {
+namespace helix {
 
 std::string FunctionSymbol::indexed_name() const {
     std::string quoted = print_term::quote_identifier(name_);
@@ -35,4 +35,4 @@ bool FunctionSymbol::matches_signature(std::string_view name,
     return true;
 }
 
-} // namespace smtinterpol
+} // namespace helix

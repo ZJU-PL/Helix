@@ -5,7 +5,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Compact CSE let-ification (prevents exponential print blow-up).
 // Uses true post-order DFS so every binding only references earlier bindings.
@@ -109,4 +109,4 @@ Term* formula_let(Term* root) {
     return cur;
 }
 
-} // namespace smtinterpol
+} // namespace helix

@@ -2,7 +2,7 @@
 #include "logic/bigint.hpp"
 #include "logic/smtlib_constants.hpp"
 
-namespace smtinterpol {
+namespace helix {
 
 BvToIntUtils::BvToIntUtils(Theory& theory) : th_(theory), int_sort_(nullptr) {}
 
@@ -940,4 +940,4 @@ Term* BvToIntUtils::lower_term(Term* t) {
     return t;
 }
 
-} // namespace smtinterpol
+} // namespace helix

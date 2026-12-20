@@ -15,7 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class Theory {
 public:
@@ -308,4 +308,4 @@ private:
     std::vector<Sort*> all_sorts_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

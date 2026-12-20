@@ -11,7 +11,7 @@
 #include <random>
 #include <string>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 // Zero-heap-allocation inline bit-vector value for width <= 64 (inspired by Bitwuzla's BitVector),
 // transparently falling back to GMP BigInt only for width > 64.
@@ -415,4 +415,4 @@ private:
     std::unique_ptr<BigInt> big_;
 };
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

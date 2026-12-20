@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 // LSB-first bit-vector representation over AIG literals.
 // bits[0] is the least significant bit; bits[w - 1] is the most significant (sign) bit.
@@ -90,4 +90,4 @@ private:
     AigMgr& mgr_;
 };
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

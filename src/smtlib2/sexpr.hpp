@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Lightweight S-expression tree for parsing SMT-LIB attributes, info, and proofs.
 struct SExpr {
@@ -35,4 +35,4 @@ struct SExpr {
     }
 };
 
-} // namespace smtinterpol
+} // namespace helix

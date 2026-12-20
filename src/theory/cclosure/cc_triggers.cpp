@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <cassert>
 
-namespace smtinterpol {
+namespace helix {
 
 CCTriggerNetwork::CCTriggerNetwork(CClosure& cc) : cc_(cc) {}
 
@@ -575,4 +575,4 @@ void CCTriggerNetwork::clear() {
     scope_marks_.clear();
 }
 
-} // namespace smtinterpol
+} // namespace helix

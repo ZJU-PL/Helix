@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <functional>
 
-namespace smtinterpol {
+namespace helix {
 
 // Farkas-sum proof-level linear arithmetic Craig interpolator
 // (modeled after SMTInterpol's LAInterpolator.java).
@@ -27,4 +27,4 @@ public:
                                    bool& out_mixed);
 };
 
-} // namespace smtinterpol
+} // namespace helix

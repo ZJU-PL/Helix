@@ -10,7 +10,7 @@
 #include <fstream>
 #include <sstream>
 
-namespace smtinterpol {
+namespace helix {
 
 namespace {
 
@@ -1619,4 +1619,4 @@ std::string SMTLIB2Parser::parse_attr_value_string(Lexer& lex) {
     return parse_sexpr(lex).to_string();
 }
 
-} // namespace smtinterpol
+} // namespace helix

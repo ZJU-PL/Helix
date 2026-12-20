@@ -7,7 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Register-based E-matching bytecode engine modeled on SMTInterpol's
 // PatternCompiler.java + EMatching.java + ICode (FindCode, ReverseCode,
@@ -64,4 +64,4 @@ public:
                         std::vector<EMatchResult>& out_results);
 };
 
-} // namespace smtinterpol
+} // namespace helix

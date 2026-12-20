@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace smtinterpol {
+namespace helix {
 
 namespace {
 
@@ -2135,4 +2135,4 @@ bool ResoluteChecker::check(Theory& th,
     return true;
 }
 
-} // namespace smtinterpol
+} // namespace helix

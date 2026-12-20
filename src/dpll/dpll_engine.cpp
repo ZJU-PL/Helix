@@ -7,7 +7,7 @@
 #include <functional>
 #include <unordered_set>
 
-namespace smtinterpol {
+namespace helix {
 
 std::string DPLLAtom::to_string() const {
     return "atom#" + std::to_string(index_in_engine);
@@ -1585,4 +1585,4 @@ bool DPLLEngine::solve() {
     }
 }
 
-} // namespace smtinterpol
+} // namespace helix

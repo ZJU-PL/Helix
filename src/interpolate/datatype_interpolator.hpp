@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <functional>
 
-namespace smtinterpol {
+namespace helix {
 
 // Proof-level Craig interpolator for algebraic DataType lemmas
 // (modeled after SMTInterpol's DatatypeInterpolator.java and DatatypeCycleInterpolator.java).
@@ -30,4 +30,4 @@ public:
                                    bool& out_mixed);
 };
 
-} // namespace smtinterpol
+} // namespace helix

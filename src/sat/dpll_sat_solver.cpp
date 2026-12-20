@@ -3,7 +3,7 @@
 #include <cassert>
 #include <cstdlib>
 
-namespace smtinterpol {
+namespace helix {
 
 DpllSatSolver::DpllSatSolver(Theory& smt_theory, LogProxy& logger, TerminationRequest* term_req)
     : engine_(std::make_unique<DPLLEngine>(smt_theory, logger, term_req)) {
@@ -98,4 +98,4 @@ void DpllSatSolver::set_terminate(void* state, int (*cb)(void* state)) {
     engine_->set_termination_request(cb_term_.get());
 }
 
-} // namespace smtinterpol
+} // namespace helix

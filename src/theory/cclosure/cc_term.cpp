@@ -1,7 +1,7 @@
 #include "theory/cclosure/cc_term.hpp"
 #include "util/hash_utils.hpp"
 
-namespace smtinterpol {
+namespace helix {
 
 uint32_t CCAppTerm::sig_hash() const noexcept {
     uint32_t h = hash_utils::hash_jenkins(0, func_->hash_code());
@@ -24,4 +24,4 @@ std::string CCEquality::to_string() const {
            rhs_->flat_term()->to_string_direct() + ")";
 }
 
-} // namespace smtinterpol
+} // namespace helix

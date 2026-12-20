@@ -5,7 +5,7 @@
 
 #include <algorithm>
 
-namespace smtinterpol {
+namespace helix {
 
 Clausifier::Clausifier(DPLLEngine& engine, CClosure& cc, ArrayTheory& arr,
                        DataTypeTheory& dt, LinArSolve& linar)
@@ -1380,4 +1380,4 @@ void Clausifier::reset() {
     skolem_ctr_ = ite_ctr_ = aux_ctr_ = 0;
 }
 
-} // namespace smtinterpol
+} // namespace helix

@@ -12,7 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class QuantifierTheory;
 
@@ -135,4 +135,4 @@ private:
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> quant_registered_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

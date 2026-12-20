@@ -8,7 +8,7 @@
 #include <cmath>
 #include <map>
 
-namespace smtinterpol {
+namespace helix {
 
 namespace {
 
@@ -2105,4 +2105,4 @@ void LinArSolve::pop() {
     nl_.pop();
 }
 
-} // namespace smtinterpol
+} // namespace helix

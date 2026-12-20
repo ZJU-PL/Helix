@@ -7,7 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 struct BvTimeout {};
 
@@ -128,4 +128,4 @@ private:
     int32_t guard_lit_ = 0;
 };
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

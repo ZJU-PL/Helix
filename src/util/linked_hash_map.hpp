@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Insertion-order-preserving hash map with O(1) lookup, insert, erase, and dense
 // iteration (cache-friendly alternative to Java's LinkedHashMap).
@@ -451,4 +451,4 @@ private:
     std::vector<size_t> marks_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

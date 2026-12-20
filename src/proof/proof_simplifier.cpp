@@ -5,7 +5,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 namespace {
 
@@ -349,4 +349,4 @@ Term* ProofSimplifier::simplify(Theory& th, Term* proof_term, ProofSimplifyStats
     return result;
 }
 
-} // namespace smtinterpol
+} // namespace helix

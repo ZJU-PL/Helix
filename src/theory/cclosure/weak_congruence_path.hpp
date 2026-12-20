@@ -4,7 +4,7 @@
 
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Weak-equivalence path builder modeled after SMTInterpol's WeakCongruencePath.java
 // (Christ-Hoenicke-Nutz / Hoenicke-Schindler, IJCAR 2015/2018).
@@ -64,4 +64,4 @@ private:
     uint32_t uf_find(uint32_t x) const;
 };
 
-} // namespace smtinterpol
+} // namespace helix

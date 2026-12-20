@@ -3,7 +3,7 @@
 
 #include <unordered_map>
 
-namespace smtinterpol {
+namespace helix {
 
 Term* AuxFunctionRemover::remove(Theory& th, Term* term) {
     if (!term) return nullptr;
@@ -24,4 +24,4 @@ Term* AuxFunctionRemover::remove(Theory& th, Term* term) {
     });
 }
 
-} // namespace smtinterpol
+} // namespace helix

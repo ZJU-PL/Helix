@@ -9,7 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class LinArSolve;
 
@@ -109,4 +109,4 @@ private:
     static constexpr int MAX_LEMMAS_PER_CALL = 32;
 };
 
-} // namespace smtinterpol
+} // namespace helix

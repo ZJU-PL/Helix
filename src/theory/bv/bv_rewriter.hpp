@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 // Bitwuzla-inspired BV/Core/Array algebraic rewriter + scoped variable substitution.
 // All rewrites are strictly semantics-preserving under SMT-LIB 2 (including div/rem/mod by 0
@@ -47,4 +47,4 @@ private:
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> cache_;
 };
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

@@ -2,8 +2,8 @@
 
 #include "logic/term.hpp"
 
-namespace smtinterpol {
+namespace helix {
 
 Term* formula_let(Term* term);
 
-} // namespace smtinterpol
+} // namespace helix

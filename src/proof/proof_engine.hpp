@@ -11,7 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class LinArSolve;
 
@@ -43,4 +43,4 @@ private:
     static Term* clause_to_term(Theory& theory, const std::vector<Literal>& lits);
 };
 
-} // namespace smtinterpol
+} // namespace helix

@@ -4,7 +4,7 @@
 #include <cassert>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Max-heap ordered by DPLLAtom::activity (matching SMTInterpol's AtomQueue).
 class AtomQueue {
@@ -106,4 +106,4 @@ private:
     std::vector<DPLLAtom*> heap_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

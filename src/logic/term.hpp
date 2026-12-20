@@ -12,7 +12,7 @@
 #include <variant>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class TermVariable;
 class ApplicationTerm;
@@ -290,4 +290,4 @@ struct TermPtrEq {
     }
 };
 
-} // namespace smtinterpol
+} // namespace helix

@@ -8,7 +8,7 @@
 #include <cctype>
 #include <unordered_set>
 
-namespace smtinterpol {
+namespace helix {
 
 namespace {
 
@@ -2070,4 +2070,4 @@ void Theory::validate_term_for_logic(Term* root) const {
     }
 }
 
-} // namespace smtinterpol
+} // namespace helix

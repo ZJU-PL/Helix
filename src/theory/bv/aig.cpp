@@ -3,7 +3,7 @@
 #include <cassert>
 #include <utility>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 AigLit AigMgr::mk_var() {
     nodes_.push_back({AIG_NULL, AIG_NULL});
@@ -358,4 +358,4 @@ void AigCnfEncoder::reset() {
     true_lit_ = 0;
 }
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

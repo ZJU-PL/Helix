@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 enum class BvResult : uint8_t {
     UNSAT = 0,
@@ -203,4 +203,4 @@ private:
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> declared_consts_;
 };
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

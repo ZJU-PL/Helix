@@ -14,7 +14,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class CClosure;
 class BoundConstraint;
@@ -344,4 +344,4 @@ private:
     NonlinearSolve nl_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

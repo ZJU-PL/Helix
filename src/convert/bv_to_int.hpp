@@ -7,7 +7,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Translates SMT-LIB FixedSizeBitVectors operations into Int arithmetic
 // (matching SMTInterpol's BvToIntUtils.java strategy).
@@ -75,4 +75,4 @@ private:
     std::vector<size_t> bits_emitted_marks_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

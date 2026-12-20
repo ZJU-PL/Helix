@@ -3,7 +3,7 @@
 #include <chrono>
 #include <cstdint>
 
-namespace smtinterpol {
+namespace helix {
 
 class TerminationRequest {
 public:
@@ -63,4 +63,4 @@ private:
     int64_t count_ = 0;
 };
 
-} // namespace smtinterpol
+} // namespace helix

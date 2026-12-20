@@ -3,7 +3,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace smtinterpol {
+namespace helix {
 
 class SMTLIBException : public std::runtime_error {
 public:
@@ -20,4 +20,4 @@ public:
     explicit InternalError(const std::string& msg) : std::runtime_error(msg) {}
 };
 
-} // namespace smtinterpol
+} // namespace helix

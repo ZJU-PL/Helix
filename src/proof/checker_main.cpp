@@ -1,7 +1,7 @@
 #include "logic/term.hpp"
 #include "option/option_map.hpp"
 #include "proof/proof_engine.hpp"
-#include "smtlib2/smtinterpol.hpp"
+#include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "util/logger.hpp"
 
@@ -13,17 +13,17 @@
 namespace {
 
 // Lightweight structural checker for legacy SMTInterpol proof trees (`@res`, `@lemma`, `@asserted`).
-bool check_legacy_proof_tree(smtinterpol::Term* root, size_t& out_nodes, size_t& out_res,
+bool check_legacy_proof_tree(helix::Term* root, size_t& out_nodes, size_t& out_res,
                              size_t& out_lemmas, size_t& out_asserted, std::string& out_error) {
     out_nodes = out_res = out_lemmas = out_asserted = 0;
     if (!root) {
         out_error = "null legacy proof root";
         return false;
     }
-    std::unordered_set<smtinterpol::Term*, smtinterpol::TermPtrHash, smtinterpol::TermPtrEq> vis;
-    std::vector<smtinterpol::Term*> st{root};
+    std::unordered_set<helix::Term*, helix::TermPtrHash, helix::TermPtrEq> vis;
+    std::vector<helix::Term*> st{root};
     while (!st.empty()) {
-        smtinterpol::Term* n = st.back(); st.pop_back();
+        helix::Term* n = st.back(); st.pop_back();
         while (n && n->is_annotated()) n = n->as_annot()->subterm();
         if (!n || !vis.insert(n).second) continue;
         ++out_nodes;
@@ -66,31 +66,31 @@ int main(int argc, char** argv) {
         else input_path = argv[i];
     }
     if (!input_path) {
-        std::cerr << "USAGE: smtinterpol_proofcheck [--resolute] [--legacy] [--no-oracle] <input.smt2>\n";
+        std::cerr << "USAGE: helix_proofcheck [--resolute] [--legacy] [--no-oracle] <input.smt2>\n";
         return 1;
     }
-    smtinterpol::DefaultLogger logger;
-    smtinterpol::OptionMap options(logger, true);
+    helix::DefaultLogger logger;
+    helix::OptionMap options(logger, true);
     options.set(":print-success", false);
     options.set(":produce-proofs", true);
     options.set(":proof-check-mode", true);
     if (resolute_mode) {
         options.set(":proof-level", std::string("FULL"));
     }
-    smtinterpol::SMTInterpol solver(options);
-    smtinterpol::SMTLIB2Parser parser(solver, options, std::cout);
+    helix::HelixSolver solver(options);
+    helix::SMTLIB2Parser parser(solver, options, std::cout);
     int rc = parser.parse_file(input_path);
     if (rc == 0 && (resolute_mode || legacy_mode)) {
-        smtinterpol::Term* pf = nullptr;
+        helix::Term* pf = nullptr;
         try {
             pf = solver.get_proof();
-        } catch (const smtinterpol::SMTLIBException&) {
+        } catch (const helix::SMTLIBException&) {
             pf = nullptr;
         }
         if (pf && resolute_mode) {
             std::string err;
-            smtinterpol::ResoluteStats stats;
-            if (!smtinterpol::ProofEngine::check_resolute_proof(
+            helix::ResoluteStats stats;
+            if (!helix::ProofEngine::check_resolute_proof(
                     solver.theory(), pf, err, &stats, !strict_no_oracle)) {
                 std::cerr << "(error \"Resolute check failed: " << err << "\")\n";
                 return 2;

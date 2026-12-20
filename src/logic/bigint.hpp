@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 
-namespace smtinterpol {
+namespace helix {
 
 // Arbitrary-precision integer backed by GMP mpz_t.
 class BigInt {
@@ -101,4 +101,4 @@ private:
     mpz_t val_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

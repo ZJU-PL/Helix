@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Compact proof-producing term simplifier modeled after SMTInterpol's ModelProver.java.
 // Simplifies boolean, ITE, let, and linear arithmetic terms while constructing a Resolute
@@ -29,4 +29,4 @@ public:
                                   std::string& out_error);
 };
 
-} // namespace smtinterpol
+} // namespace helix

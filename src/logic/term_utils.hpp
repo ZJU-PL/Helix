@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Computes and caches free variables on Terms (non-recursive).
 void compute_free_vars(const Term* term);
@@ -53,4 +53,4 @@ Term* util_and(Theory& theory, std::span<Term* const> args);
 Term* util_or(Theory& theory, std::span<Term* const> args);
 Term* util_implies(Theory& theory, Term* a, Term* b);
 
-} // namespace smtinterpol
+} // namespace helix

@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class Clause;
 class DPLLAtom;
@@ -311,4 +311,4 @@ private:
     const ProofNode* proof_ = nullptr;
 };
 
-} // namespace smtinterpol
+} // namespace helix

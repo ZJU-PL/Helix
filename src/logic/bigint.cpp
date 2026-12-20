@@ -6,7 +6,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace smtinterpol {
+namespace helix {
 
 BigInt::BigInt(int64_t v) {
     mpz_init(val_);
@@ -170,4 +170,4 @@ const BigInt& BigInt::mone() {
     return m;
 }
 
-} // namespace smtinterpol
+} // namespace helix

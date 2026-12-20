@@ -4,14 +4,14 @@
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
-#include "smtlib2/smtinterpol.hpp"
+#include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "util/logger.hpp"
 
 #include <algorithm>
 #include <functional>
 
-namespace smtinterpol {
+namespace helix {
 
 QuantifierTheory::QuantifierTheory(DPLLEngine& engine, CClosure& cc,
                                    LinArSolve& linar, Clausifier& clausifier)
@@ -1423,7 +1423,7 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
         opts.set(":timeout", int64_t(200));
         opts.set(":produce-models", true);
         opts.set(":strict-logic-check", false);
-        SMTInterpol checker(opts);
+        HelixSolver checker(opts);
         std::string sub_logic = "QF_";
         if (!needed_u_sorts.empty()) sub_logic += "UF";
         if (need_int && need_real) sub_logic += need_nl ? "NIRA" : "LIRA";
@@ -1640,4 +1640,4 @@ void QuantifierTheory::pop() {
     hit_incomplete_ = !quants_.empty();
 }
 
-} // namespace smtinterpol
+} // namespace helix

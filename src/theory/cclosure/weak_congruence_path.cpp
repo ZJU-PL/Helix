@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace smtinterpol {
+namespace helix {
 
 WeakCongruencePath::WeakCongruencePath(CClosure& cc, const std::vector<CCAppTerm*>& stores)
     : cc_(cc) {
@@ -164,4 +164,4 @@ WeakCongruencePath::PathResult WeakCongruencePath::find_weak_path(CCTerm* start,
     return bfs_path(start, dest, idx);
 }
 
-} // namespace smtinterpol
+} // namespace helix

@@ -1,7 +1,7 @@
 #include "dimacs/dimacs_parser.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "option/option_map.hpp"
-#include "smtlib2/smtinterpol.hpp"
+#include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "util/logger.hpp"
 
@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-using namespace smtinterpol;
+using namespace helix;
 
 static void usage() {
     std::cerr
@@ -96,7 +96,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    SMTInterpol solver(options);
+    HelixSolver solver(options);
     try {
         for (const auto& [k, v] : pending_opts) {
             options.set_from_string(k, v);

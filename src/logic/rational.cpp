@@ -6,7 +6,7 @@
 #include <limits>
 #include <numeric>
 
-namespace smtinterpol {
+namespace helix {
 
 namespace {
 
@@ -495,4 +495,4 @@ double Rational::to_double() const noexcept {
     return mpz_get_d(p->num.raw()) / mpz_get_d(p->den.raw());
 }
 
-} // namespace smtinterpol
+} // namespace helix

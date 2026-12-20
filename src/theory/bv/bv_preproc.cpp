@@ -6,7 +6,7 @@
 
 #include <unordered_map>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 namespace {
 
@@ -321,4 +321,4 @@ bool BvPreproc::apply_skeleton_preproc(Theory& th,
     return false;
 }
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

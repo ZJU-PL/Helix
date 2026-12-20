@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class CCTerm;
 class CCAppTerm;
@@ -174,4 +174,4 @@ private:
     std::vector<WeakPathSegment> paths_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

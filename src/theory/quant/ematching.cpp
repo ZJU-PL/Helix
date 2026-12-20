@@ -4,7 +4,7 @@
 #include <functional>
 #include <unordered_set>
 
-namespace smtinterpol {
+namespace helix {
 
 namespace {
 
@@ -391,4 +391,4 @@ void EMatchingEngine::execute(CClosure& cc,
     run(0);
 }
 
-} // namespace smtinterpol
+} // namespace helix

@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <cctype>
 
-namespace smtinterpol {
+namespace helix {
 
 namespace {
 
@@ -322,4 +322,4 @@ OptionValue OptionMap::get(std::string_view key) const {
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
 
-} // namespace smtinterpol
+} // namespace helix

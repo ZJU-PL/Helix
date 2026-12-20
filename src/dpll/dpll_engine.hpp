@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class DPLLEngine {
 public:
@@ -238,4 +238,4 @@ private:
     uint64_t num_theory_props_ = 0;
 };
 
-} // namespace smtinterpol
+} // namespace helix

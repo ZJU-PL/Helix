@@ -11,7 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class Clausifier;
 
@@ -158,4 +158,4 @@ private:
     uint32_t mbqi_cegar_total_ = 0;
 };
 
-} // namespace smtinterpol
+} // namespace helix

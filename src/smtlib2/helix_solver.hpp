@@ -19,15 +19,15 @@
 #include <unordered_map>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
-class SMTInterpol : public Script {
+class HelixSolver : public Script {
 public:
-    explicit SMTInterpol(OptionMap& options);
-    ~SMTInterpol() override;
+    explicit HelixSolver(OptionMap& options);
+    ~HelixSolver() override;
 
-    SMTInterpol(const SMTInterpol&) = delete;
-    SMTInterpol& operator=(const SMTInterpol&) = delete;
+    HelixSolver(const HelixSolver&) = delete;
+    HelixSolver& operator=(const HelixSolver&) = delete;
 
     Theory& theory() override { return theory_; }
     void set_logic(const std::string& logic) override;
@@ -78,7 +78,7 @@ private:
     void ensure_model_built();
     bool can_use_fast_bv() const;
     void replay_bv_deferred_to_clausifier();
-    void clone_declarations_to(SMTInterpol& checker);
+    void clone_declarations_to(HelixSolver& checker);
     bool verify_interpolants(std::span<Term* const> partition,
                              std::span<const int> start_of_subtree,
                              std::span<Term* const> unpartitioned,
@@ -129,4 +129,4 @@ private:
     std::unordered_map<Literal, Term*, LiteralHash> assump_lit_to_term_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

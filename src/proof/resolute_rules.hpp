@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class LinArSolve;
 
@@ -141,4 +141,4 @@ public:
                       bool allow_oracle = true);
 };
 
-} // namespace smtinterpol
+} // namespace helix

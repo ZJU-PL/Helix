@@ -7,10 +7,10 @@
 #include <cctype>
 #include <string>
 
-namespace smtinterpol {
+namespace helix {
 
 bool has_cadical_backend() noexcept {
-#ifdef SMTINTERPOL_HAS_CADICAL
+#ifdef HELIX_HAS_CADICAL
     return true;
 #else
     return false;
@@ -25,14 +25,14 @@ std::unique_ptr<SatSolver> make_sat_solver(std::string_view kind,
     for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
     if (k == "auto") {
-#ifdef SMTINTERPOL_HAS_CADICAL
+#ifdef HELIX_HAS_CADICAL
         k = "cadical";
 #else
         k = "builtin";
 #endif
     }
     if (k == "cadical") {
-#ifdef SMTINTERPOL_HAS_CADICAL
+#ifdef HELIX_HAS_CADICAL
         return std::make_unique<CadicalSolver>();
 #else
         throw SMTLIBException("SAT backend 'cadical' is not enabled in this build");
@@ -44,4 +44,4 @@ std::unique_ptr<SatSolver> make_sat_solver(std::string_view kind,
     throw SMTLIBException("Unknown SAT solver backend: " + std::string(kind));
 }
 
-} // namespace smtinterpol
+} // namespace helix

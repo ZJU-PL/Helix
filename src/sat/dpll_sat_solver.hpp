@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Built-in zero-dependency CDCL SAT backend wrapping a dedicated DPLLEngine (no theories attached).
 class DpllSatSolver final : public SatSolver {
@@ -43,4 +43,4 @@ private:
     bool solved_once_ = false;
 };
 
-} // namespace smtinterpol
+} // namespace helix

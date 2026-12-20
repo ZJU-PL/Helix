@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Algebraic Datatype theory (built on CClosure):
 // injectivity, constructor distinctness, selector axioms, testers, exhaustiveness, and acyclicity.
@@ -71,4 +71,4 @@ private:
     std::vector<size_t> tester_marks_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

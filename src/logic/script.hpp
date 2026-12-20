@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class ModelBase;
 
@@ -73,4 +73,4 @@ public:
     virtual uint32_t stack_level() const { return 0; }
 };
 
-} // namespace smtinterpol
+} // namespace helix

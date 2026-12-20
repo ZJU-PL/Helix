@@ -1,6 +1,6 @@
 #pragma once
 
-namespace smtinterpol::smtlib {
+namespace helix::smtlib {
 
 inline constexpr const char* BOOL = "Bool";
 inline constexpr const char* NOT = "not";
@@ -167,4 +167,4 @@ inline constexpr const char* SIMPLIFY_REPEATEDLY = ":simplify-repeatedly";
 inline constexpr const char* OFFSET_EQUALITIES = ":offset-equalities";
 inline constexpr const char* STRICT_LOGIC_CHECK = ":strict-logic-check";
 
-} // namespace smtinterpol::smtlib
+} // namespace helix::smtlib

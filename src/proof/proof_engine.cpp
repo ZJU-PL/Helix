@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace smtinterpol {
+namespace helix {
 
 namespace {
 
@@ -966,4 +966,4 @@ bool ProofEngine::check_resolute_proof(Theory& th, Term* proof_term, std::string
     return ResoluteChecker::check(th, proof_term, out_error, out_stats, allow_oracle);
 }
 
-} // namespace smtinterpol
+} // namespace helix

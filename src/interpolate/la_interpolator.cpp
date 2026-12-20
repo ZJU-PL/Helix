@@ -4,7 +4,7 @@
 #include "proof/proof_engine.hpp"
 #include "theory/linar/linar_solve.hpp"
 
-namespace smtinterpol {
+namespace helix {
 
 Term* LAInterpolator::interpolate_lemma(Theory& th,
                                         const Clause* cls,
@@ -114,4 +114,4 @@ Term* LAInterpolator::interpolate_lemma(Theory& th,
     return th.term(th.get_function(strict_a ? smtlib::LT : smtlib::LEQ, s2), lhs, zero);
 }
 
-} // namespace smtinterpol
+} // namespace helix

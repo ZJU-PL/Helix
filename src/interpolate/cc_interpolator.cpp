@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 Term* CCInterpolator::interpolate_lemma(Theory& th,
                                         const Clause* cls,
@@ -264,4 +264,4 @@ Term* CCInterpolator::interpolate_lemma(Theory& th,
     return th.mk_and(summary);
 }
 
-} // namespace smtinterpol
+} // namespace helix

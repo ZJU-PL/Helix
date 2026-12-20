@@ -4,7 +4,7 @@
 #include <string>
 #include <string_view>
 
-namespace smtinterpol {
+namespace helix {
 
 class Logics {
 public:
@@ -46,7 +46,7 @@ public:
     bool is_arithmetic() const noexcept { return (features_ & (IA | RA)) != 0; }
     bool is_ira() const noexcept { return (features_ & (IA | RA)) == (IA | RA); }
 
-    bool is_supported_by_smtinterpol() const noexcept;
+    bool is_supported_by_helix() const noexcept;
 
     bool operator==(const Logics& o) const noexcept { return name_ == o.name_; }
     bool operator!=(const Logics& o) const noexcept { return name_ != o.name_; }
@@ -60,4 +60,4 @@ private:
     uint32_t features_ = 0;
 };
 
-} // namespace smtinterpol
+} // namespace helix

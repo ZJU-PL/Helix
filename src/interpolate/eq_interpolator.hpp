@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <functional>
 
-namespace smtinterpol {
+namespace helix {
 
 class InterpolantPurifier;
 
@@ -35,4 +35,4 @@ public:
                                 const IsSymbolSharedFn& is_shared);
 };
 
-} // namespace smtinterpol
+} // namespace helix

@@ -7,7 +7,7 @@
 #include <string>
 #include <string_view>
 
-namespace smtinterpol {
+namespace helix {
 
 // 16-byte exact Rational number with inline 63-bit fast path (no heap allocation!)
 // and refcounted GMP mpz_t fallback for arbitrarily large values.
@@ -149,4 +149,4 @@ struct RationalHash {
     }
 };
 
-} // namespace smtinterpol
+} // namespace helix

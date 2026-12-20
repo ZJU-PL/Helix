@@ -1,11 +1,11 @@
 #include "sat/cadical_solver.hpp"
 
-#ifdef SMTINTERPOL_HAS_CADICAL
+#ifdef HELIX_HAS_CADICAL
 
 #include <cassert>
 #include <cstdlib>
 
-namespace smtinterpol {
+namespace helix {
 
 CadicalSolver::CadicalSolver() : solver_(ccadical_init()) {
     ccadical_set_option(solver_, "quiet", 1);
@@ -75,6 +75,6 @@ void CadicalSolver::set_terminate(void* state, int (*cb)(void* state)) {
     ccadical_set_terminate(solver_, state, cb);
 }
 
-} // namespace smtinterpol
+} // namespace helix
 
 #endif

@@ -6,7 +6,7 @@
 #include <iostream>
 #include <string>
 
-namespace smtinterpol {
+namespace helix {
 
 // DIMACS CNF frontend matching SMTInterpol's -d flag.
 class DIMACSParser {
@@ -21,4 +21,4 @@ private:
     std::ostream& out_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

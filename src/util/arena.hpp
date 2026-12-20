@@ -11,7 +11,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // High-speed chunked bump allocator (faster than JVM TLAB for immutable Terms,
 // Sorts, FunctionSymbols, Clauses, and interned strings).
@@ -139,4 +139,4 @@ private:
     size_t total_allocated_ = 0;
 };
 
-} // namespace smtinterpol
+} // namespace helix

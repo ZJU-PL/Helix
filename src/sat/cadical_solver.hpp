@@ -2,15 +2,15 @@
 
 #include "sat/sat_solver.hpp"
 
-#ifdef SMTINTERPOL_HAS_CADICAL
+#ifdef HELIX_HAS_CADICAL
 #include <ccadical.h>
 #endif
 
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
-#ifdef SMTINTERPOL_HAS_CADICAL
+#ifdef HELIX_HAS_CADICAL
 // CaDiCaL backend via IPASIR/ccadical C API.
 class CadicalSolver final : public SatSolver {
 public:
@@ -39,4 +39,4 @@ private:
 };
 #endif
 
-} // namespace smtinterpol
+} // namespace helix

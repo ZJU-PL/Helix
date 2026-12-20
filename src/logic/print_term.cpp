@@ -5,7 +5,7 @@
 #include <cctype>
 #include <vector>
 
-namespace smtinterpol::print_term {
+namespace helix::print_term {
 
 namespace {
 
@@ -283,4 +283,4 @@ std::string format_term(const Term* term, bool use_let) {
     return s;
 }
 
-} // namespace smtinterpol::print_term
+} // namespace helix::print_term

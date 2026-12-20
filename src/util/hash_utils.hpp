@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <string_view>
 
-namespace smtinterpol {
+namespace helix {
 
 // Exact port of HashUtils (Jenkins lookup3 & Hsieh SuperFastHash)
 // plus fast 32/64-bit hash helpers for C++ containers.
@@ -151,4 +151,4 @@ struct TransparentStringHash {
     }
 };
 
-} // namespace smtinterpol
+} // namespace helix

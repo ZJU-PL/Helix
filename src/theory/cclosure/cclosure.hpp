@@ -11,7 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class ArrayTheory;
 class CCTriggerNetwork;
@@ -251,4 +251,4 @@ private:
     std::unique_ptr<CCTriggerNetwork> trigger_net_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

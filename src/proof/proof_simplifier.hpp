@@ -5,7 +5,7 @@
 
 #include <cstddef>
 
-namespace smtinterpol {
+namespace helix {
 
 struct ProofSimplifyStats {
     size_t nodes_before = 0;
@@ -23,4 +23,4 @@ public:
     static Term* simplify(Theory& th, Term* proof_term, ProofSimplifyStats* out_stats = nullptr);
 };
 
-} // namespace smtinterpol
+} // namespace helix

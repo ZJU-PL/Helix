@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <unordered_set>
 
-namespace smtinterpol {
+namespace helix {
 
 std::span<TermVariable* const> Term::free_vars() const {
     if (!free_vars_computed_) {
@@ -747,4 +747,4 @@ Term* util_and(Theory& theory, std::span<Term* const> args) { return theory.mk_a
 Term* util_or(Theory& theory, std::span<Term* const> args) { return theory.mk_or(args); }
 Term* util_implies(Theory& theory, Term* a, Term* b) { return theory.mk_implies(a, b); }
 
-} // namespace smtinterpol
+} // namespace helix

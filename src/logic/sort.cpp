@@ -3,7 +3,7 @@
 #include "logic/theory.hpp"
 #include "logic/exceptions.hpp"
 
-namespace smtinterpol {
+namespace helix {
 
 bool Sort::is_parametric() const noexcept {
     if (sym_->is_sort_variable()) return true;
@@ -68,4 +68,4 @@ Sort* Sort::map_sort(std::span<Sort* const> sort_args) const {
     return theory()->get_sort(sym_, indices(), mapped);
 }
 
-} // namespace smtinterpol
+} // namespace helix

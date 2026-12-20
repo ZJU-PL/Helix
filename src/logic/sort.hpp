@@ -6,7 +6,7 @@
 #include <string_view>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class Theory;
 class Sort;
@@ -133,4 +133,4 @@ private:
     uint32_t hash_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

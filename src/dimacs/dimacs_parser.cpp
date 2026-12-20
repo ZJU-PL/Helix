@@ -4,7 +4,7 @@
 #include <sstream>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 DIMACSParser::DIMACSParser(Script& script, OptionMap& options, std::ostream& out)
     : script_(script), options_(options), out_(out) {}
@@ -89,4 +89,4 @@ int DIMACSParser::parse_stream(std::istream& in) {
     return 0;
 }
 
-} // namespace smtinterpol
+} // namespace helix

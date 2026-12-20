@@ -6,7 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 RewriteProofResult ModelProver::simplify_with_proof(Theory& th, Term* term) {
     if (!term) return {nullptr, nullptr};
@@ -150,4 +150,4 @@ bool ModelProver::check_model_proof(Theory& th,
     return true;
 }
 
-} // namespace smtinterpol
+} // namespace helix

@@ -6,7 +6,7 @@
 #include <string_view>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Minimal IPASIR-style pluggable SAT solver interface (inspired by Bitwuzla's SatSolver).
 // Literals are signed non-zero 32-bit integers (variable v >= 1, negation -v).
@@ -66,4 +66,4 @@ public:
     virtual std::string_view name() const noexcept = 0;
 };
 
-} // namespace smtinterpol
+} // namespace helix

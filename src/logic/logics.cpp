@@ -1,7 +1,7 @@
 #include "logic/logics.hpp"
 #include "logic/exceptions.hpp"
 
-namespace smtinterpol {
+namespace helix {
 
 Logics Logics::core_logic() {
     return Logics("CORE", 0);
@@ -76,10 +76,10 @@ Logics Logics::value_of(std::string_view logic) {
     return Logics(std::string(logic), f);
 }
 
-bool Logics::is_supported_by_smtinterpol() const noexcept {
+bool Logics::is_supported_by_helix() const noexcept {
     // SMTInterpol supports QF_ and quantified combinations of UF, AX, DT, BV (via int), LA/DL/IA/RA (and partial NIA/HORN/ALL)
     if (name_ == "ALL" || name_ == "HORN" || name_ == "CORE") return true;
     return !is_floating_point() && !is_string();
 }
 
-} // namespace smtinterpol
+} // namespace helix

@@ -9,7 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class CClosure;
 
@@ -237,4 +237,4 @@ private:
     Stats stats_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

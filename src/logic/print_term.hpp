@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 
-namespace smtinterpol::print_term {
+namespace helix::print_term {
 
 bool is_simple_symbol(std::string_view name) noexcept;
 std::string quote_identifier(std::string_view name);
@@ -16,4 +16,4 @@ void append(std::ostream& os, const Term* term);
 std::string format_term(const Term* term, bool use_let = true);
 std::string format_constant(const ConstantTerm* c);
 
-} // namespace smtinterpol::print_term
+} // namespace helix::print_term

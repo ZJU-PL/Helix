@@ -7,7 +7,7 @@
 #include <span>
 #include <unordered_map>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 // Verified propagation-based local search solver for pure QF_BV (inspired by Bitwuzla's
 // BvPropSolver / SLS engine). Only ever proposes candidate SAT models; callers MUST
@@ -27,4 +27,4 @@ public:
                           uint32_t max_ms = 80);
 };
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

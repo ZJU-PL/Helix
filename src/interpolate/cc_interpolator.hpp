@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <functional>
 
-namespace smtinterpol {
+namespace helix {
 
 // Proof-level congruence closure Craig interpolator
 // (modeled after SMTInterpol's CCInterpolator.java).
@@ -29,4 +29,4 @@ public:
                                    bool& out_mixed);
 };
 
-} // namespace smtinterpol
+} // namespace helix

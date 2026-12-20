@@ -6,7 +6,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 namespace {
 
@@ -830,4 +830,4 @@ Term* ArrayInterpolator::interpolate_lemma(Theory& th,
     return nullptr;
 }
 
-} // namespace smtinterpol
+} // namespace helix

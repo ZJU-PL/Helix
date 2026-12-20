@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 // Standalone UF congruence solver (modeled on Bitwuzla's src/solver/fun/fun_solver.{h,cpp}).
 // Uses zero-string-allocation BvValKey argument tables and delegates deduplicated congruence
@@ -35,4 +35,4 @@ private:
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> uf_seen_;
 };
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

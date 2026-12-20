@@ -9,7 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Quantifier-free Array theory with extensionality and const-arrays (built on CClosure).
 class ArrayTheory : public ITheory {
@@ -91,4 +91,4 @@ private:
     size_t last_fc_diseqs_ = 0;
 };
 
-} // namespace smtinterpol
+} // namespace helix

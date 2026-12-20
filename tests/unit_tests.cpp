@@ -33,7 +33,7 @@
 #include <iostream>
 #include <vector>
 
-using namespace smtinterpol;
+using namespace helix;
 
 static void test_rational() {
     auto r1 = Rational::value_of(2, 4);
@@ -900,7 +900,7 @@ static void test_cc_trigger_network() {
 }
 
 static void test_bv_four_phases() {
-    using namespace smtinterpol::bv;
+    using namespace helix::bv;
     auto chk = [](bool cond, const char* msg) {
         if (!cond) {
             std::cerr << "FAIL test_bv_four_phases: " << msg << "\n";
@@ -926,7 +926,7 @@ static void test_bv_four_phases() {
     };
     DefaultLogger silent;
     silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
-#ifdef SMTINTERPOL_HAS_CADICAL
+#ifdef HELIX_HAS_CADICAL
     constexpr std::string_view kBvBackend = "cadical";
 #else
     constexpr std::string_view kBvBackend = "builtin";
@@ -1015,7 +1015,7 @@ static void test_bv_four_phases() {
         chk(BvPreproc::apply_embedded_constraints(*th, emb, skip), "embedded_constraints");
         chk(rw.rewrite(emb[1], {}) == eq5, "embedded_constraints rewrite");
 
-#ifdef SMTINTERPOL_HAS_CADICAL
+#ifdef HELIX_HAS_CADICAL
         Term* eq7 = th->mk_eq(x, th->bitvec_const(BigInt(7), 8));
         std::vector<Term*> skel{th->mk_or(eq5, eq7), th->mk_not(eq7)};
         std::vector<bool> skskip{false, false};

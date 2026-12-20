@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 namespace {
 
@@ -736,4 +736,4 @@ bool BvSls::try_solve(Theory& th,
     return false;
 }
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

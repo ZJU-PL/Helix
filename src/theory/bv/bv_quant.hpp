@@ -16,7 +16,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 // Bitwuzla-inspired quantified BV/UFBV/ABV/AUFBV solver using:
 //   - Quantifier preprocessing: BvRewriter on bodies, negation pushdown, connected-component
@@ -124,4 +124,4 @@ private:
     uint32_t depth_ = 0;
 };
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

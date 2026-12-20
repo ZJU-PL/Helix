@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 // Port of Bitwuzla's src/solver/bv/bv_inverter.{h,cpp} (Tables 3-7 exact invertibility
 // conditions + under-determined extract/concat/ite inverses for quantifier instantiation).
@@ -85,4 +85,4 @@ private:
     bool bail_ = false;
 };
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class SMTLIB2Parser {
 public:
@@ -110,4 +110,4 @@ private:
     std::unordered_map<std::string, std::string> sort_macros_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

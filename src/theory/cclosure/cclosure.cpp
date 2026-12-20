@@ -9,7 +9,7 @@
 #include <algorithm>
 #include <cassert>
 
-namespace smtinterpol {
+namespace helix {
 
 namespace {
 
@@ -790,4 +790,4 @@ void CClosure::pop() {
     parents_dirty_ = true;
 }
 
-} // namespace smtinterpol
+} // namespace helix

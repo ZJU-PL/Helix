@@ -6,7 +6,7 @@
 
 #include <functional>
 
-namespace smtinterpol {
+namespace helix {
 
 class CCAnnotation;
 
@@ -43,4 +43,4 @@ public:
     static Term* build_indexed_weak_eq(Theory& th, Term* a, Term* b, const std::vector<Term*>& ab_indices);
 };
 
-} // namespace smtinterpol
+} // namespace helix

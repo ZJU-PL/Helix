@@ -3,7 +3,7 @@
 
 #include <algorithm>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 void BvArraySolver::clear() {
     select_apps_.clear();
@@ -274,4 +274,4 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
     }
 }
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

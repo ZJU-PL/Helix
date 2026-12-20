@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 SMTAffineTerm::SMTAffineTerm(Term* t) {
     *this = from_term(t);
@@ -241,4 +241,4 @@ bool SMTAffineTerm::operator==(const SMTAffineTerm& o) const {
     return true;
 }
 
-} // namespace smtinterpol
+} // namespace helix

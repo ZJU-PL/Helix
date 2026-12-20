@@ -1,4 +1,4 @@
-#include "smtlib2/smtinterpol.hpp"
+#include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "interpolate/aux_function_remover.hpp"
 #include "interpolate/interpolator.hpp"
@@ -10,19 +10,19 @@
 
 #include <sstream>
 
-namespace smtinterpol {
+namespace helix {
 
-SMTInterpol::SMTInterpol(OptionMap& options) : options_(options) {
+HelixSolver::HelixSolver(OptionMap& options) : options_(options) {
     info_map_[smtlib::SMT_LIB_VERSION] = "2.6";
-    info_map_[smtlib::NAME] = "\"SMTInterpol\"";
+    info_map_[smtlib::NAME] = "\"Helix\"";
     info_map_[smtlib::VERSION] = "\"cpp-port\"";
     info_map_[smtlib::AUTHORS] = "\"Juergen Christ, Jochen Hoenicke, Matthias Heizmann, Tanja Schindler\"";
     init_engine();
 }
 
-SMTInterpol::~SMTInterpol() = default;
+HelixSolver::~HelixSolver() = default;
 
-void SMTInterpol::init_engine() {
+void HelixSolver::init_engine() {
     engine_ = std::make_unique<DPLLEngine>(theory_, options_.logger(), &timeout_);
     engine_->set_random_seed(static_cast<uint64_t>(options_.random_seed()));
     if (options_.resource_limit() > 0) {
@@ -68,7 +68,7 @@ void SMTInterpol::init_engine() {
     bv_unsat_assump_active_ = false;
 }
 
-bool SMTInterpol::can_use_fast_bv() const {
+bool HelixSolver::can_use_fast_bv() const {
     if (!theory_.has_logic() || !theory_.logic().is_bit_vector()) return false;
     if (options_.produce_proofs() || options_.proof_check_mode() ||
         options_.produce_interpolants() || options_.proof_level() != ProofMode::NONE) {
@@ -82,7 +82,7 @@ bool SMTInterpol::can_use_fast_bv() const {
     return true;
 }
 
-void SMTInterpol::replay_bv_deferred_to_clausifier() {
+void HelixSolver::replay_bv_deferred_to_clausifier() {
     if (!bv_deferred_) return;
     bv_deferred_ = false;
     bv_model_active_ = false;
@@ -112,21 +112,21 @@ void SMTInterpol::replay_bv_deferred_to_clausifier() {
     (void)named_pos;
 }
 
-void SMTInterpol::ensure_logic() {
+void HelixSolver::ensure_logic() {
     if (!theory_.has_logic()) {
         set_logic("ALL");
     }
 }
 
-void SMTInterpol::set_logic(const std::string& logic) {
+void HelixSolver::set_logic(const std::string& logic) {
     Logics l = Logics::value_of(logic);
-    if (!l.is_supported_by_smtinterpol()) {
+    if (!l.is_supported_by_helix()) {
         throw SMTLIBException("Unsupported logic: " + logic);
     }
     theory_.set_logic(l);
 }
 
-void SMTInterpol::set_option(std::string_view opt, const OptionValue& value) {
+void HelixSolver::set_option(std::string_view opt, const OptionValue& value) {
     options_.set(opt, value);
     if (opt == smtlib::GLOBAL_DECLARATIONS) {
         theory_.set_global_declarations(options_.global_declarations());
@@ -162,15 +162,15 @@ void SMTInterpol::set_option(std::string_view opt, const OptionValue& value) {
     }
 }
 
-OptionValue SMTInterpol::get_option(std::string_view opt) const {
+OptionValue HelixSolver::get_option(std::string_view opt) const {
     return options_.get(opt);
 }
 
-void SMTInterpol::set_info(std::string_view info, const std::string& value) {
+void HelixSolver::set_info(std::string_view info, const std::string& value) {
     info_map_[std::string(info)] = value;
 }
 
-std::string SMTInterpol::get_info(std::string_view info) const {
+std::string HelixSolver::get_info(std::string_view info) const {
     if (info == smtlib::ALL_STATISTICS) return all_statistics();
     if (info == smtlib::ASSERTION_STACK_LEVELS) return std::to_string(stack_level_);
     if (info == smtlib::REASON_UNKNOWN) {
@@ -189,7 +189,7 @@ std::string SMTInterpol::get_info(std::string_view info) const {
     return "unsupported";
 }
 
-void SMTInterpol::declare_sort(std::string_view sort, uint32_t arity) {
+void HelixSolver::declare_sort(std::string_view sort, uint32_t arity) {
     ensure_logic();
     if (options_.strict_logic_check() && theory_.has_logic()) {
         const Logics& l = theory_.logic();
@@ -205,7 +205,7 @@ void SMTInterpol::declare_sort(std::string_view sort, uint32_t arity) {
     theory_.declare_sort(sort, arity);
 }
 
-void SMTInterpol::define_sort(std::string_view sort, std::span<Sort* const> params, Sort* def) {
+void HelixSolver::define_sort(std::string_view sort, std::span<Sort* const> params, Sort* def) {
     ensure_logic();
     if (options_.strict_logic_check()) {
         theory_.validate_sort_for_logic(def, "define-sort " + std::string(sort));
@@ -213,7 +213,7 @@ void SMTInterpol::define_sort(std::string_view sort, std::span<Sort* const> para
     theory_.define_sort(sort, params, def);
 }
 
-void SMTInterpol::declare_datatypes(const std::vector<Theory::RawDatatypeDecl>& decls) {
+void HelixSolver::declare_datatypes(const std::vector<Theory::RawDatatypeDecl>& decls) {
     ensure_logic();
     if (options_.strict_logic_check()) {
         theory_.validate_datatype_for_logic(decls);
@@ -221,7 +221,7 @@ void SMTInterpol::declare_datatypes(const std::vector<Theory::RawDatatypeDecl>& 
     theory_.declare_datatypes(decls);
 }
 
-void SMTInterpol::declare_fun(std::string_view fun, std::span<Sort* const> param_sorts, Sort* result_sort) {
+void HelixSolver::declare_fun(std::string_view fun, std::span<Sort* const> param_sorts, Sort* result_sort) {
     ensure_logic();
     if (options_.strict_logic_check()) {
         theory_.validate_fun_decl_for_logic(fun, param_sorts, result_sort);
@@ -229,7 +229,7 @@ void SMTInterpol::declare_fun(std::string_view fun, std::span<Sort* const> param
     theory_.declare_fun(fun, param_sorts, result_sort);
 }
 
-void SMTInterpol::define_fun(std::string_view fun, std::span<TermVariable* const> params,
+void HelixSolver::define_fun(std::string_view fun, std::span<TermVariable* const> params,
                              Sort* result_sort, Term* definition) {
     ensure_logic();
     if (options_.strict_logic_check()) {
@@ -242,23 +242,23 @@ void SMTInterpol::define_fun(std::string_view fun, std::span<TermVariable* const
     theory_.define_fun(fun, params, result_sort, definition);
 }
 
-void SMTInterpol::register_named_term(std::string_view name, Term* term) {
+void HelixSolver::register_named_term(std::string_view name, Term* term) {
     std::string key(name);
     named_terms_[key] = term;
     named_term_order_.push_back(key);
 }
 
-Term* SMTInterpol::lookup_named_term(std::string_view name) const {
+Term* HelixSolver::lookup_named_term(std::string_view name) const {
     auto it = named_terms_.find(std::string(name));
     return it == named_terms_.end() ? nullptr : it->second;
 }
 
-void SMTInterpol::register_pattern(Term* quant, const std::vector<std::vector<Term*>>& patterns) {
+void HelixSolver::register_pattern(Term* quant, const std::vector<std::vector<Term*>>& patterns) {
     auto& dst = pattern_map_[quant];
     for (const auto& p : patterns) dst.push_back(p);
 }
 
-void SMTInterpol::extract_named_annotations(Term* t, std::string& out_name) {
+void HelixSolver::extract_named_annotations(Term* t, std::string& out_name) {
     if (t->is_annotated()) {
         for (const auto& a : t->as_annot()->annotations()) {
             if (a.key == smtlib::NAMED && std::holds_alternative<std::string_view>(a.value)) {
@@ -269,7 +269,7 @@ void SMTInterpol::extract_named_annotations(Term* t, std::string& out_name) {
     }
 }
 
-void SMTInterpol::push(uint32_t levels) {
+void HelixSolver::push(uint32_t levels) {
     ensure_logic();
     engine_->clear_assumptions();
     for (uint32_t i = 0; i < levels; ++i) {
@@ -292,7 +292,7 @@ void SMTInterpol::push(uint32_t levels) {
     last_result_ = LBool::UNKNOWN;
 }
 
-void SMTInterpol::pop(uint32_t levels) {
+void HelixSolver::pop(uint32_t levels) {
     if (levels > stack_level_) throw SMTLIBException("Cannot pop beyond assertion stack level 0");
     engine_->clear_assumptions();
     for (uint32_t i = 0; i < levels; ++i) {
@@ -321,7 +321,7 @@ void SMTInterpol::pop(uint32_t levels) {
     last_result_ = LBool::UNKNOWN;
 }
 
-LBool SMTInterpol::assert_term(Term* term) {
+LBool HelixSolver::assert_term(Term* term) {
     ensure_logic();
     if (!term->sort()->is_bool_sort()) {
         throw SMTLIBException("Asserted term must have sort Bool");
@@ -355,7 +355,7 @@ LBool SMTInterpol::assert_term(Term* term) {
     return engine_->is_unsat() ? LBool::UNSAT : LBool::UNKNOWN;
 }
 
-LBool SMTInterpol::check_sat_internal(bool has_assumptions, std::span<Term* const> assumptions) {
+LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* const> assumptions) {
     ensure_logic();
     model_.reset();
     model_valid_ = false;
@@ -513,22 +513,22 @@ LBool SMTInterpol::check_sat_internal(bool has_assumptions, std::span<Term* cons
     return LBool::SAT;
 }
 
-LBool SMTInterpol::check_sat() {
+LBool HelixSolver::check_sat() {
     return check_sat_internal(false, {});
 }
 
-LBool SMTInterpol::check_sat_assuming(std::span<Term* const> assumptions) {
+LBool HelixSolver::check_sat_assuming(std::span<Term* const> assumptions) {
     return check_sat_internal(true, assumptions);
 }
 
-std::vector<Term*> SMTInterpol::get_assertions() const {
+std::vector<Term*> HelixSolver::get_assertions() const {
     if (!options_.produce_assertions()) {
         throw SMTLIBException("Option :produce-assertions is not enabled");
     }
     return assertions_;
 }
 
-Term* SMTInterpol::get_proof() {
+Term* HelixSolver::get_proof() {
     if (options_.effective_proof_mode() == ProofMode::NONE) {
         throw SMTLIBException("Option :produce-proofs is not enabled");
     }
@@ -540,7 +540,7 @@ Term* SMTInterpol::get_proof() {
                                          options_.effective_proof_mode());
 }
 
-void SMTInterpol::clone_declarations_to(SMTInterpol& checker) {
+void HelixSolver::clone_declarations_to(HelixSolver& checker) {
     checker.set_logic(theory_.logic().name());
     std::unordered_map<SortSymbol*, SortSymbol*> dt_sym_map;
     std::unordered_map<SortSymbol*, Sort*> dt_var_map;
@@ -595,7 +595,7 @@ void SMTInterpol::clone_declarations_to(SMTInterpol& checker) {
     }
 }
 
-std::vector<Term*> SMTInterpol::get_unsat_core() {
+std::vector<Term*> HelixSolver::get_unsat_core() {
     if (!options_.produce_unsat_cores()) {
         throw SMTLIBException("Option :produce-unsat-cores is not enabled");
     }
@@ -618,7 +618,7 @@ std::vector<Term*> SMTInterpol::get_unsat_core() {
         DefaultLogger silent;
         silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
         OptionMap opts(silent, false);
-        SMTInterpol checker(opts);
+        HelixSolver checker(opts);
         clone_declarations_to(checker);
         for (Term* a : assertions_) {
             std::string lbl;
@@ -647,7 +647,7 @@ std::vector<Term*> SMTInterpol::get_unsat_core() {
     return core;
 }
 
-std::vector<Term*> SMTInterpol::get_unsat_assumptions() {
+std::vector<Term*> HelixSolver::get_unsat_assumptions() {
     if (!options_.produce_unsat_assumptions()) {
         throw SMTLIBException("Option :produce-unsat-assumptions is not enabled");
     }
@@ -670,7 +670,7 @@ std::vector<Term*> SMTInterpol::get_unsat_assumptions() {
         DefaultLogger silent;
         silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
         OptionMap opts(silent, false);
-        SMTInterpol checker(opts);
+        HelixSolver checker(opts);
         clone_declarations_to(checker);
         for (Term* a : assertions_) {
             SMTLIB2Parser parser(checker, opts, std::cerr);
@@ -689,7 +689,7 @@ std::vector<Term*> SMTInterpol::get_unsat_assumptions() {
     return res;
 }
 
-void SMTInterpol::ensure_model_built() {
+void HelixSolver::ensure_model_built() {
     if (model_valid_ && model_) return;
     model_ = std::make_unique<ModelBuilder>(theory_, *engine_, *cc_, *linar_, *clausifier_,
                                             options_.models_partial());
@@ -697,7 +697,7 @@ void SMTInterpol::ensure_model_built() {
     model_valid_ = true;
 }
 
-std::vector<GetValueResult> SMTInterpol::get_value(std::span<Term* const> terms) {
+std::vector<GetValueResult> HelixSolver::get_value(std::span<Term* const> terms) {
     if (!options_.produce_models() && !options_.model_check_mode()) {
         throw SMTLIBException("Option :produce-models is not enabled");
     }
@@ -729,7 +729,7 @@ std::vector<GetValueResult> SMTInterpol::get_value(std::span<Term* const> terms)
     return res;
 }
 
-std::vector<std::pair<std::string, bool>> SMTInterpol::get_assignment() {
+std::vector<std::pair<std::string, bool>> HelixSolver::get_assignment() {
     if (!options_.produce_assignments()) {
         throw SMTLIBException("Option :produce-assignments is not enabled");
     }
@@ -748,7 +748,7 @@ std::vector<std::pair<std::string, bool>> SMTInterpol::get_assignment() {
     return res;
 }
 
-std::string SMTInterpol::get_model_string() {
+std::string HelixSolver::get_model_string() {
     if (!options_.produce_models() && !options_.model_check_mode()) {
         throw SMTLIBException("Option :produce-models is not enabled");
     }
@@ -765,7 +765,7 @@ std::string SMTInterpol::get_model_string() {
     return model_->format_model();
 }
 
-bool SMTInterpol::verify_interpolants(std::span<Term* const> partition,
+bool HelixSolver::verify_interpolants(std::span<Term* const> partition,
                                       std::span<const int> start_of_subtree,
                                       std::span<Term* const> unpartitioned,
                                       const std::vector<Term*>& itps,
@@ -816,7 +816,7 @@ bool SMTInterpol::verify_interpolants(std::span<Term* const> partition,
         DefaultLogger silent;
         silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
         OptionMap opts(silent, false);
-        SMTInterpol checker(opts);
+        HelixSolver checker(opts);
         clone_declarations_to(checker);
         for (Term* u : unpartitioned) {
             SMTLIB2Parser parser(checker, opts, std::cerr);
@@ -863,7 +863,7 @@ bool SMTInterpol::verify_interpolants(std::span<Term* const> partition,
     return true;
 }
 
-std::vector<Term*> SMTInterpol::get_interpolants(std::span<Term* const> partition,
+std::vector<Term*> HelixSolver::get_interpolants(std::span<Term* const> partition,
                                                  std::span<const int> start_of_subtree) {
     if (!options_.produce_interpolants() && !options_.produce_proofs()) {
         throw SMTLIBException("Neither :produce-interpolants nor :produce-proofs is enabled");
@@ -933,7 +933,7 @@ std::vector<Term*> SMTInterpol::get_interpolants(std::span<Term* const> partitio
     return itps;
 }
 
-Term* SMTInterpol::simplify_term_rec(Term* t) {
+Term* HelixSolver::simplify_term_rec(Term* t) {
     t = expand_definitions(theory_, t);
     t = formula_unlet(t);
     t = strip_annotations(t);
@@ -958,7 +958,7 @@ Term* SMTInterpol::simplify_term_rec(Term* t) {
     });
 }
 
-Term* SMTInterpol::simplify(Term* term) {
+Term* HelixSolver::simplify(Term* term) {
     if (!options_.simplify_repeatedly()) {
         return simplify_term_rec(term);
     }
@@ -971,7 +971,7 @@ Term* SMTInterpol::simplify(Term* term) {
     return cur;
 }
 
-std::vector<std::vector<Term*>> SMTInterpol::check_all_sat(std::span<Term* const> predicates) {
+std::vector<std::vector<Term*>> HelixSolver::check_all_sat(std::span<Term* const> predicates) {
     std::vector<std::vector<Term*>> models;
     push(1);
     while (check_sat() == LBool::SAT) {
@@ -991,7 +991,7 @@ std::vector<std::vector<Term*>> SMTInterpol::check_all_sat(std::span<Term* const
     return models;
 }
 
-std::vector<std::vector<Term*>> SMTInterpol::find_implied_equality(std::span<Term* const> x,
+std::vector<std::vector<Term*>> HelixSolver::find_implied_equality(std::span<Term* const> x,
                                                                    std::span<Term* const> y) {
     // Partition x union y into equivalence classes implied equal by current assertions
     std::vector<Term*> all(x.begin(), x.end());
@@ -1018,7 +1018,7 @@ std::vector<std::vector<Term*>> SMTInterpol::find_implied_equality(std::span<Ter
     return classes;
 }
 
-void SMTInterpol::reset() {
+void HelixSolver::reset() {
     assertions_.clear();
     assertion_names_.clear();
     assertion_marks_.clear();
@@ -1038,7 +1038,7 @@ void SMTInterpol::reset() {
     init_engine();
 }
 
-void SMTInterpol::reset_assertions() {
+void HelixSolver::reset_assertions() {
     assertions_.clear();
     assertion_names_.clear();
     assertion_marks_.clear();
@@ -1052,7 +1052,7 @@ void SMTInterpol::reset_assertions() {
     init_engine();
 }
 
-std::string SMTInterpol::all_statistics() const {
+std::string HelixSolver::all_statistics() const {
     std::ostringstream os;
     os << "(:decisions " << engine_->num_decisions()
        << " :conflicts " << engine_->num_conflicts()
@@ -1067,4 +1067,4 @@ std::string SMTInterpol::all_statistics() const {
     return os.str();
 }
 
-} // namespace smtinterpol
+} // namespace helix

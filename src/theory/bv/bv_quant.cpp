@@ -9,7 +9,7 @@
 #include <array>
 #include <functional>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 namespace {
 
@@ -1637,4 +1637,4 @@ std::string BvQuantSolver::format_model(std::span<Term* const> assertions) {
     return out;
 }
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

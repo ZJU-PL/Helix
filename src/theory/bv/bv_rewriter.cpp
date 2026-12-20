@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <string>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 namespace {
 
@@ -1757,4 +1757,4 @@ Term* BvRewriter::rewrite_app(
     return ps.empty() ? static_cast<Term*>(app) : th_.term(fn, ps);
 }
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

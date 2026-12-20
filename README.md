@@ -4,8 +4,7 @@
 
 - A full **CDCL(T)** engine with congruence closure, lazy two-level trigger networks, linear/nonlinear arithmetic (`LIA`/`LRA`/`LIRA`/`NIA`/`NRA`), arrays (weak equivalence paths), algebraic datatypes, and quantifier reasoning (conflict-driven DAWG E-matching + multi-sort MBQI/CEGAR).
 - **Craig Interpolation** across `UF`, `LIA`/`LRA`/`LIRA`, `Array`, and `DataType` with built-in symbol and satisfiability self-checking.
-- **Zero-oracle Resolute Proofs** (`helix_proofcheck`) with exact algebraic checking (`:poly*`, `:divisible-lcm`, `:to_int`, `:div`, `:mod`) and `RecyclePivots` proof simplification.
-- **Decoupled Unsat Cores & Unsat Assumptions** (no proof DAG required).
+- **Resolute Proofs** (`helix_proofcheck`) with exact algebraic checking (`:poly*`, `:divisible-lcm`, `:to_int`, `:div`, `:mod`) and `RecyclePivots` proof simplification.
 - An **independent Bit-Vector stack** (`BV`, `QF_BV`, `QF_ABV`, `QF_UFBV`, `QF_AUFBV`, `UFBV`) featuring an inline 64-bit `FastBv` representation, compact linear-probing AIG bit-blasting, multi-pass BV/Core rewriting and preprocessing, native SMT-LIB 2.6 overflow predicates (`bv*o`), `BvInverter`, verified propagation local search (`BvSls`), modular `BvFunSolver`/`BvArraySolver`, quantifier DER/miniscoping/functional Skolemization/UF macro synthesis, and pluggable SAT backends (built-in `DPLLEngine` or optional **CaDiCaL**).
 
 ## Requirements
@@ -54,19 +53,6 @@ Custom dependency prefixes can be passed via `GMP_ROOT` and `CADICAL_ROOT` (eith
 ./build/release/src/helix -q -no-success -o sat-solver=cadical -t 10000 input.smt2
 ./build/release/src/helix_proofcheck --resolute --no-oracle proof.res
 ```
-
-## Benchmarks (SMT-LIB BV, 1,168 instances, 10s timeout, `sat-solver=cadical`)
-
-| Logic | Total | **Helix** | Z3 4.8.8 | Bitwuzla 0.11.1-dev | Mutually Solved Avg (H / Z / B) |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `BV` | 300 | **285** | 277 | 293 | `105.2 / 37.7 / 48.0 ms` |
-| `QF_ABV` | 300 | **293** | 294 | 298 | `190.8 / 61.7 / 59.5 ms` |
-| `QF_AUFBV` | 75 | **49** | 46 | 51 | `301.3 / 665.7 / 108.5 ms` |
-| `QF_UFBV` | 300 | **260** | 247 | 273 | `463.1 / 395.0 / 102.2 ms` |
-| `UFBV` | 193 | **167** | 148 | 138 | **`161.0` / `228.7` / `323.7 ms`** |
-| **TOTAL** | **1,168** | **1,054** | 1,012 | 1,053 | `236.1 / 185.0 / 102.7 ms` |
-
-Across all 1,168 instances: **0 errors, 0 crashes, 0 mismatches** (total wall time `598.8s` with 8 workers).
 
 ## Repository Layout
 

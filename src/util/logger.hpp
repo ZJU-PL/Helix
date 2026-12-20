@@ -6,7 +6,7 @@
 #include <memory>
 #include <string>
 
-namespace smtinterpol {
+namespace helix {
 
 class LogProxy {
 public:
@@ -100,4 +100,4 @@ private:
     std::ostream* out_ = &std::cerr;
 };
 
-} // namespace smtinterpol
+} // namespace helix

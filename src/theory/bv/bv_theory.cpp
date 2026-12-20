@@ -11,7 +11,7 @@
 #include <functional>
 #include <sstream>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 namespace {
 
@@ -1599,4 +1599,4 @@ std::string BvTheory::format_model(std::span<Term* const>) {
     return os.str();
 }
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

@@ -1,6 +1,6 @@
 #include "theory/bv/bv_fun_solver.hpp"
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 void BvFunSolver::clear() {
     uf_apps_.clear();
@@ -63,4 +63,4 @@ void BvFunSolver::build_model_tables(
     }
 }
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 // Standalone Array theory solver (modeled on Bitwuzla's src/solver/array/array_solver.{h,cpp}).
 // Uses representative-indexed maps, zero-string-allocation BvValKey indexing, store-chain
@@ -55,4 +55,4 @@ private:
     std::unordered_set<TermPairKey, TermPairHash> ext_witness_done_;
 };
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

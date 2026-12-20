@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 
-namespace smtinterpol {
+namespace helix {
 
 class Term;
 class TermVariable;
@@ -99,4 +99,4 @@ private:
     uint32_t hash_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

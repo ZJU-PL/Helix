@@ -63,7 +63,7 @@ add_library(helix_core STATIC
     interpolate/interpolator.cpp
     # smtlib2 & solver
     smtlib2/smtlib2_parser.cpp
-    smtlib2/smtinterpol.cpp
+    smtlib2/helix_solver.cpp
     # dimacs
     dimacs/dimacs_parser.cpp
 )
@@ -84,7 +84,7 @@ target_link_libraries(helix_core
 )
 
 if(HELIX_HAS_CADICAL)
-    target_compile_definitions(helix_core PUBLIC SMTINTERPOL_HAS_CADICAL)
+    target_compile_definitions(helix_core PUBLIC HELIX_HAS_CADICAL)
     target_link_libraries(helix_core PUBLIC CaDiCaL::CaDiCaL)
 endif()
 

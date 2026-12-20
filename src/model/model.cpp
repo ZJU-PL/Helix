@@ -7,7 +7,7 @@
 #include <sstream>
 #include <unordered_set>
 
-namespace smtinterpol {
+namespace helix {
 
 ModelBuilder::ModelBuilder(Theory& theory, DPLLEngine& engine, CClosure& cc,
                            LinArSolve& linar, Clausifier& clausifier, bool partial)
@@ -745,4 +745,4 @@ Term* ModelBuilder::build_model_proof(const std::vector<Term*>& assertions) {
     return res.eq_proof;
 }
 
-} // namespace smtinterpol
+} // namespace helix

@@ -6,7 +6,7 @@
 #include <functional>
 #include <unordered_map>
 
-namespace smtinterpol {
+namespace helix {
 
 // Replaces every occurrence of a non-AB-shared subterm in an interpolant with a
 // deterministic fresh purification variable (modeled after InterpolantPurifier.java).
@@ -29,4 +29,4 @@ private:
     std::unordered_map<Term*, TermVariable*, TermPtrHash, TermPtrEq> term_to_var_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

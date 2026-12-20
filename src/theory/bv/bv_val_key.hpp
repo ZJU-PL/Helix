@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 struct TermPairKey {
     Term* a;
@@ -107,4 +107,4 @@ struct BvRefinementCtx {
     std::function<void()> mark_added;
 };
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

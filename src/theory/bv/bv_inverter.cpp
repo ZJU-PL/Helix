@@ -9,7 +9,7 @@
 #include <cassert>
 #include <unordered_set>
 
-namespace smtinterpol::bv {
+namespace helix::bv {
 
 namespace {
 
@@ -1053,4 +1053,4 @@ Term* BvInverter::ic_bv_sext(std::string_view predicate, Term* node, Term* t, si
     return th_.mk_or(th_.mk_eq(ex, mk_zero(n + 1)), th_.mk_eq(ex, mk_ones(n + 1)));
 }
 
-} // namespace smtinterpol::bv
+} // namespace helix::bv

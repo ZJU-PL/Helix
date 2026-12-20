@@ -12,7 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Builds satisfying models from DPLLEngine + CClosure + LinArSolve + Arrays + Datatypes
 // and provides exact recursive term evaluation (for get-value, get-model, model-check-mode).
@@ -69,4 +69,4 @@ private:
     std::unordered_map<FunctionSymbol*, Term*> fun_defaults_;
 };
 
-} // namespace smtinterpol
+} // namespace helix

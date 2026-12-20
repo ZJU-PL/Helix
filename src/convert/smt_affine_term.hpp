@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 // Exact linear affine combination: sum_i (c_i * t_i) + constant_
 // Preserves insertion order of summands for determinism.
@@ -56,4 +56,4 @@ private:
     Rational constant_ = Rational::zero();
 };
 
-} // namespace smtinterpol
+} // namespace helix

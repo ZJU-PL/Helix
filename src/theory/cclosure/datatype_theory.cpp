@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <map>
 
-namespace smtinterpol {
+namespace helix {
 
 namespace {
 
@@ -379,4 +379,4 @@ void DataTypeTheory::pop() {
     exhaust_seen_.clear();
 }
 
-} // namespace smtinterpol
+} // namespace helix

@@ -9,7 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace smtinterpol {
+namespace helix {
 
 class CCAnnotation;
 
@@ -61,4 +61,4 @@ private:
     std::unordered_map<const Term*, std::unordered_set<FunctionSymbol*>> clause_sym_cache_;
 };
 
-} // namespace smtinterpol
+} // namespace helix
