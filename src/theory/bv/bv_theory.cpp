@@ -1428,6 +1428,124 @@ void BvTheory::build_model_tables() {
         model_uf_tables_);
 }
 
+bool BvTheory::resolve_model_collisions() {
+    bool added = false;
+    auto emit_perm = [&](const std::vector<AigLit>& lits) {
+        std::vector<AigLit> canon;
+        canon.reserve(lits.size());
+        for (AigLit l : lits) {
+            if (l == AIG_TRUE) return;
+            if (l == AIG_FALSE) continue;
+            if (enc_->value3(l) == 1) return;
+            canon.push_back(l);
+        }
+        std::sort(canon.begin(), canon.end());
+        canon.erase(std::unique(canon.begin(), canon.end()), canon.end());
+        for (size_t i = 0; i + 1 < canon.size(); ++i) {
+            if (aig_->mk_not(canon[i]) == canon[i + 1]) return;
+        }
+        if (!emitted_lemmas_.insert(canon).second) return;
+        enc_->assert_or(canon, 0);
+        added = true;
+    };
+
+    LetEnv empty;
+    auto eval_res = [&](Term* t) -> Term* {
+        Sort* rs = t->sort()->real_sort();
+        if (rs->is_bool_sort()) return enc_->value(encode_bool(t, empty)) ? th_.true_term() : th_.false_term();
+        if (rs->is_bitvec_sort()) return mk_bv_const(bb_->eval_fast_bv(encode_bv(t, empty), *enc_).to_bigint(), rs->bitvec_width());
+        auto it = model_opaque_vals_.find(t);
+        return (it != model_opaque_vals_.end()) ? it->second : eval_term_rec(t, empty);
+    };
+
+    // 1. Check UF model tables for any colliding rows with disagreeing outputs.
+    //    This closes the completeness gap for UF arguments that are distinct opaque
+    //    classes (e.g. commuting stores or finite-domain arrays) without explicit `=`.
+    for (const auto& [fn, apps] : fun_solver_.uf_apps()) {
+        if (apps.size() < 2) continue;
+        auto tbl_it = model_uf_tables_.find(fn);
+        if (tbl_it == model_uf_tables_.end() || tbl_it->second.size() != apps.size()) continue;
+        const auto& tbl = tbl_it->second;
+        const size_t n = apps.size();
+        auto handle_pair = [&](size_t i, size_t j) {
+            const auto& [av1, rv1] = tbl[i];
+            const auto& [av2, rv2] = tbl[j];
+            if (values_equal_ext(rv1, rv2)) return;
+            if (av1.size() != av2.size()) return;
+            for (size_t k = 0; k < av1.size(); ++k) {
+                if (!values_equal_ext(av1[k], av2[k])) return;
+            }
+            auto p1 = apps[i]->as_app()->parameters();
+            auto p2 = apps[j]->as_app()->parameters();
+            std::vector<AigLit> cl;
+            cl.reserve(p1.size() + 1);
+            for (size_t k = 0; k < p1.size(); ++k) {
+                if (p1[k] != p2[k]) cl.push_back(mk_term_neq_encoded(p1[k], p2[k]));
+            }
+            cl.push_back(mk_term_eq_encoded(apps[i], apps[j]));
+            emit_perm(cl);
+        };
+        if (n <= 64) {
+            for (size_t i = 0; i < n; ++i) {
+                for (size_t j = i + 1; j < n; ++j) handle_pair(i, j);
+            }
+        } else {
+            struct TermVecHash {
+                size_t operator()(const std::vector<Term*>& v) const noexcept {
+                    size_t h = v.size();
+                    for (Term* t : v) h ^= std::hash<const Term*>{}(t) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                    return h;
+                }
+            };
+            std::unordered_map<std::vector<Term*>, size_t, TermVecHash> first_idx;
+            first_idx.reserve(n * 2 + 1);
+            for (size_t i = 0; i < n; ++i) {
+                auto [it, ins] = first_idx.emplace(tbl[i].first, i);
+                if (!ins) handle_pair(it->second, i);
+            }
+        }
+    }
+
+    // 2. Check selects indexed by arrays (when an outer array's index sort is an array sort)
+    //    for extensional collisions with disagreeing selected values.
+    const auto& sels = array_solver_.selects();
+    if (sels.size() >= 2) {
+        std::unordered_map<Sort*, std::vector<size_t>> sels_by_sort;
+        for (size_t si = 0; si < sels.size(); ++si) {
+            Sort* ars = sels[si].arr_term->sort()->real_sort();
+            if (!ars->args()[0]->real_sort()->is_array_sort()) continue;
+            sels_by_sort[ars].push_back(si);
+        }
+        for (const auto& [ars, idxs] : sels_by_sort) {
+            (void)ars;
+            const size_t n = idxs.size();
+            if (n < 2 || n > 128) continue;
+            std::vector<Term*> arr_v(n), idx_v(n), sel_v(n);
+            for (size_t i = 0; i < n; ++i) {
+                const auto& se = sels[idxs[i]];
+                arr_v[i] = eval_res(se.arr_term);
+                idx_v[i] = eval_res(se.idx_term);
+                sel_v[i] = eval_res(se.sel_term);
+            }
+            for (size_t i = 0; i < n; ++i) {
+                for (size_t j = i + 1; j < n; ++j) {
+                    if (values_equal_ext(sel_v[i], sel_v[j])) continue;
+                    if (!values_equal_ext(arr_v[i], arr_v[j])) continue;
+                    if (!values_equal_ext(idx_v[i], idx_v[j])) continue;
+                    const auto& s1 = sels[idxs[i]];
+                    const auto& s2 = sels[idxs[j]];
+                    std::vector<AigLit> cl;
+                    if (s1.arr_term != s2.arr_term) cl.push_back(mk_term_neq_encoded(s1.arr_term, s2.arr_term));
+                    if (s1.idx_term != s2.idx_term) cl.push_back(mk_term_neq_encoded(s1.idx_term, s2.idx_term));
+                    cl.push_back(mk_term_eq_encoded(s1.sel_term, s2.sel_term));
+                    emit_perm(cl);
+                }
+            }
+        }
+    }
+    return added;
+}
+
 BvResult BvTheory::solve(std::span<Term* const> assertions,
                          std::span<Term* const> assumptions,
                          std::string_view backend) {
@@ -1867,6 +1985,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
         enc_->clear_model_cache();
         if (!refine_model()) {
             build_model_tables();
+            if (resolve_model_collisions()) continue;
             return BvResult::SAT;
         }
     }

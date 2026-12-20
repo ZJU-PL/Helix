@@ -20,6 +20,7 @@ public:
 
     void clear();
     void register_app(Term* t, FunctionSymbol* fn);
+    const std::unordered_map<FunctionSymbol*, std::vector<Term*>>& uf_apps() const noexcept { return uf_apps_; }
 
     // Check all registered UF applications for congruence violations against current SAT assignment.
     void check(BvRefinementCtx& ctx);

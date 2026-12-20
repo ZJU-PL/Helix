@@ -370,6 +370,25 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                 ctx.emit(cl);
             }
         }
+
+        // 4b. Redundant-store axiom: base[idx] == val => (store base idx val) == base.
+        // Needed when (store base idx val) and base are never compared directly via `=`,
+        // e.g. when both are passed to a UF or used as indices of an outer array.
+        for (const auto& st : store_apps_) {
+            if (ctx.opaque_equal(st.store_term, st.base_term)) continue;
+            uint32_t rb = ctx.opaque_rep(st.base_term);
+            SelKey key{rb, ctx.val_key(st.idx_term)};
+            auto it = rep_sel.find(key);
+            if (it == rep_sel.end()) continue;
+            const SelectEntry rse = select_apps_[it->second];
+            if (!ctx.term_equal_now(rse.sel_term, st.val_term)) continue;
+            std::vector<AigLit> cl;
+            ctx.explain_opaque_eq(rse.arr_term, st.base_term, cl);
+            ctx.add_neq_reason(rse.idx_term, st.idx_term, cl);
+            ctx.add_neq_reason(rse.sel_term, st.val_term, cl);
+            cl.push_back(ctx.mk_term_eq_encoded(st.store_term, st.base_term));
+            ctx.emit(cl);
+        }
     }
 
     // 5. Indexed Array extensionality for active disequalities a != b (indexed loop avoids UAF!)

@@ -137,6 +137,7 @@ private:
     // Lazy CEGAR refinement over the current SAT model (indexed by UF representative!)
     bool refine_model();
     void build_model_tables();
+    bool resolve_model_collisions();
 
     // Model evaluation helpers
     Term* eval_term_rec(Term* t, const LetEnv& env);

@@ -997,6 +997,68 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(out.str().find("sat\n") != std::string::npos, "array UF disambiguation sat");
     }
 
+    // 14. Array extensional congruence inside UF args and array-indexed selects
+    {
+        auto run_smt = [&chk](const char* smt) {
+            struct CaptureErrLog : LogProxy {
+                std::string errs;
+                void log(int level, const std::string& msg) override {
+                    if (level <= 1) errs += msg + "\n";
+                }
+            } log;
+            OptionMap opts(log);
+            std::ostringstream out;
+            HelixSolver solver(opts);
+            SMTLIB2Parser parser(solver, opts, out);
+            parser.parse_string(smt);
+            chk(log.errs.empty(), log.errs.c_str());
+            return out.str();
+        };
+        // Redundant store passed to UF
+        chk(run_smt(R"(
+            (set-logic QF_AUFBV)
+            (declare-const x (_ BitVec 33))
+            (declare-const a (Array (_ BitVec 33) Bool))
+            (declare-fun f ((Array (_ BitVec 33) Bool)) (_ BitVec 33))
+            (assert (select a x))
+            (assert (= (f a) x))
+            (assert (bvult x (f (store a x true))))
+            (check-sat)
+        )").find("unsat\n") != std::string::npos, "redundant store UF unsat");
+        // Commuting stores passed to UF
+        chk(run_smt(R"(
+            (set-logic QF_AUFBV)
+            (declare-const a (Array (_ BitVec 4) (_ BitVec 4)))
+            (declare-fun f ((Array (_ BitVec 4) (_ BitVec 4))) Bool)
+            (assert (f (store (store a #x0 #x1) #x1 #x2)))
+            (assert (not (f (store (store a #x1 #x2) #x0 #x1))))
+            (check-sat)
+        )").find("unsat\n") != std::string::npos, "commuting stores UF unsat");
+        // Redundant store used as index of an outer array
+        chk(run_smt(R"(
+            (set-logic QF_ABV)
+            (declare-const x (_ BitVec 8))
+            (declare-const a (Array (_ BitVec 8) Bool))
+            (declare-const outer (Array (Array (_ BitVec 8) Bool) Bool))
+            (assert (select a x))
+            (assert (select outer a))
+            (assert (not (select outer (store a x true))))
+            (check-sat)
+        )").find("unsat\n") != std::string::npos, "redundant store array-index unsat");
+        // 1-bit domain arrays extensionally equal by reads passed to UF
+        chk(run_smt(R"(
+            (set-logic QF_AUFBV)
+            (declare-const a (Array (_ BitVec 1) Bool))
+            (declare-const b (Array (_ BitVec 1) Bool))
+            (declare-fun f ((Array (_ BitVec 1) Bool)) Bool)
+            (assert (= (select a #b0) (select b #b0)))
+            (assert (= (select a #b1) (select b #b1)))
+            (assert (f a))
+            (assert (not (f b)))
+            (check-sat)
+        )").find("unsat\n") != std::string::npos, "1-bit extensional UF unsat");
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 
