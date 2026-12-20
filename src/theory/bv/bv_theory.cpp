@@ -2058,16 +2058,16 @@ std::string BvTheory::format_model(std::span<Term* const>) {
     };
     std::ostringstream os;
     os << "(\n";
-    for (Term* c : declared_consts_) {
-        if (!c->is_application()) continue;
-        FunctionSymbol* fn = c->as_app()->function();
-        if (fn->num_params() != 0) continue;
-        Term* val = evaluate(c);
-        os << "  (define-fun " << quote_sym(fn->name()) << " () " << fn->return_sort()->to_string()
-           << " " << val->to_string() << ")\n";
-    }
-    for (const auto& [fn, tbl] : model_uf_tables_) {
-        if (fn->num_params() == 0) continue;
+    std::unordered_set<FunctionSymbol*> emitted_funs;
+    auto emit_fun = [&](FunctionSymbol* fn) {
+        if (!fn || !emitted_funs.insert(fn).second) return;
+        if (fn->num_params() == 0) {
+            Term* c = th_.term(fn);
+            Term* val = evaluate(c);
+            os << "  (define-fun " << quote_sym(fn->name()) << " () " << fn->return_sort()->to_string()
+               << " " << val->to_string() << ")\n";
+            return;
+        }
         os << "  (define-fun " << quote_sym(fn->name()) << " (";
         for (size_t i = 0; i < fn->num_params(); ++i) {
             if (i > 0) os << " ";
@@ -2076,16 +2076,36 @@ std::string BvTheory::format_model(std::span<Term* const>) {
         os << ") " << fn->return_sort()->to_string() << "\n    ";
         Term* def = default_value(fn->return_sort());
         size_t closes = 0;
-        for (const auto& [args, rv] : tbl) {
-            if (rv == def) continue;
-            os << "(ite (and";
-            for (size_t i = 0; i < args.size(); ++i) os << " (= x!" << i << " " << args[i]->to_string() << ")";
-            os << ") " << rv->to_string() << " ";
-            ++closes;
+        if (auto it = model_uf_tables_.find(fn); it != model_uf_tables_.end()) {
+            for (const auto& [args, rv] : it->second) {
+                if (rv == def) continue;
+                os << "(ite (and";
+                for (size_t i = 0; i < args.size(); ++i) os << " (= x!" << i << " " << args[i]->to_string() << ")";
+                os << ") " << rv->to_string() << " ";
+                ++closes;
+            }
         }
         os << def->to_string();
         for (size_t i = 0; i < closes; ++i) os << ")";
         os << ")\n";
+    };
+    // Emit every user-declared uninterpreted symbol first so variables/UFs referenced
+    // only inside substituted or elided assertions (e.g. level-0 `(= a b)` or
+    // `(= (const x) a)`) are never omitted from `(get-model)`.
+    for (FunctionSymbol* fn : th_.all_declared_funs_order()) {
+        if (!fn->is_uninterpreted() || fn->is_defined() || fn->is_constructor() || fn->is_selector()) continue;
+        emit_fun(fn);
+    }
+    for (Term* c : declared_consts_) {
+        if (!c->is_application()) continue;
+        FunctionSymbol* fn = c->as_app()->function();
+        if (fn->num_params() != 0) continue;
+        emit_fun(fn);
+    }
+    for (const auto& [fn, tbl] : model_uf_tables_) {
+        (void)tbl;
+        if (fn->num_params() == 0) continue;
+        emit_fun(fn);
     }
     os << ")";
     return os.str();

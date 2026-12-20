@@ -813,6 +813,44 @@ void test_bv_ashr_core_routing_and_const_regressions() {
             "bvsmulo(x2, #b01) folds to false");
     }
 
+    // 9. get-model must include symbols referenced only inside elided substitution RHSes
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_AUFBV)
+            (declare-const a (_ BitVec 24))
+            (declare-const b (_ BitVec 24))
+            (declare-const x (_ BitVec 1))
+            (declare-const y (_ BitVec 1))
+            (declare-const arr (Array (_ BitVec 32) (_ BitVec 1)))
+            (declare-fun f ((_ BitVec 1)) (_ BitVec 1))
+            (assert (= a b))
+            (assert (= ((as const (Array (_ BitVec 32) (_ BitVec 1))) x) arr))
+            (assert (= y (f x)))
+            (check-sat)
+            (get-model)
+        )";
+        parser.parse_string(smt);
+        std::string res = out.str();
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(res.find("sat\n") != std::string::npos, "elided subst get-model sat");
+        for (const char* name : {"(define-fun a ", "(define-fun b ", "(define-fun x ",
+                                 "(define-fun y ", "(define-fun arr ", "(define-fun f "}) {
+            chk(res.find(name) != std::string::npos, name);
+        }
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 
