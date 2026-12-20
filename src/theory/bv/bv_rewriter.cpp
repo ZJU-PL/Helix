@@ -2063,9 +2063,15 @@ Term* BvRewriter::rewrite_app(
         (is_bv_zero(ps[1]) || ps[0] == ps[1])) {
         return th_.false_term();
     }
-    if ((name == smtlib::BVUMULO || name == smtlib::BVSMULO) && ps.size() == 2 &&
+    if (name == smtlib::BVUMULO && ps.size() == 2 &&
         (is_bv_zero(ps[0]) || is_bv_zero(ps[1]) || is_bv_one(ps[0]) || is_bv_one(ps[1]))) {
         return th_.false_term();
+    }
+    if (name == smtlib::BVSMULO && ps.size() == 2) {
+        if (is_bv_zero(ps[0]) || is_bv_zero(ps[1])) return th_.false_term();
+        // On 1-bit signed BV, #b1 represents -1, and (-1)*(-1) = +1 overflows [-1, 0].
+        uint32_t pw = ps[0]->sort()->bitvec_width();
+        if (pw >= 2 && (is_bv_one(ps[0]) || is_bv_one(ps[1]))) return th_.false_term();
     }
     if (name == smtlib::BVSDIVO && ps.size() == 2 && is_bv_zero(ps[1])) {
         return th_.false_term();

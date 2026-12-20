@@ -780,6 +780,39 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(res.find("unsat\n") != std::string::npos, "let closed-symbol unsat");
     }
 
+    // 8. 1-bit signed bvsmulo: #b1 is -1, so (-1) * (-1) overflows [-1, 0]
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        BvRewriter rw(th);
+        Sort* bv1 = th.get_bitvec_sort(1);
+        Sort* s1[2] = {bv1, bv1};
+        Term* x1 = th.term(th.declare_fun("x1", {}, bv1));
+        Term* b1 = th.bitvec_const(BigInt(1), 1);
+        Term* b0 = th.bitvec_const(BigInt(0), 1);
+        Term* sm1 = th.term(th.get_function(smtlib::BVSMULO, s1), x1, b1);
+        chk(rw.rewrite(sm1, {}) != th.false_term(), "bvsmulo(x1, #b1) must not fold to false");
+        chk(rw.rewrite(th.term(th.get_function(smtlib::BVSMULO, s1), b1, b1), {}) == th.true_term(),
+            "bvsmulo(#b1, #b1) == true");
+        chk(rw.rewrite(th.term(th.get_function(smtlib::BVSMULO, s1), b1, b0), {}) == th.false_term(),
+            "bvsmulo(#b1, #b0) == false");
+        struct LocalSilentLog : LogProxy {
+            void log(int, const std::string&) override {}
+        } silent;
+        BvTheory bvt(th, silent);
+        std::vector<Term*> asserts = {sm1};
+        chk(bvt.solve(asserts, {}, "builtin") == BvResult::SAT, "bvsmulo(x1, #b1) sat");
+        chk(bvt.evaluate(x1) == b1, "bvsmulo(x1, #b1) forces x1 == #b1");
+        std::string err;
+        chk(bvt.check_assertions(asserts, err), err.c_str());
+
+        Sort* bv2 = th.get_bitvec_sort(2);
+        Sort* s2[2] = {bv2, bv2};
+        Term* x2 = th.term(th.declare_fun("x2", {}, bv2));
+        chk(rw.rewrite(th.term(th.get_function(smtlib::BVSMULO, s2), x2, th.bitvec_const(BigInt(1), 2)), {}) ==
+                th.false_term(),
+            "bvsmulo(x2, #b01) folds to false");
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 
