@@ -2603,13 +2603,20 @@ Clause* LinArSolve::check_nelson_oppen() {
         }
     }
 
-    // Only shared entries actually referenced by LinAr constraints/rows/offsets need value-sharing splits!
-    // Unconstrained EUF-only terms (e.g. f^10000(x) in QF_UFLIA) can inherit any value from their CC class.
-    auto is_la_active = [](const SharedEntry& e) -> bool {
+    // Only shared entries actually referenced by LinAr constraints/rows/offsets or nonlinear
+    // constraints need value-sharing splits! Unconstrained EUF-only terms (e.g. f^10000(x) in
+    // QF_UFLIA) can inherit any value from their CC class, whereas an otherwise-unbounded NL
+    // term (e.g. (* x x) inside store(A, k, (* x x))) must still participate in Nelson-Oppen.
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> nl_terms;
+    if (nl_.has_constraints()) nl_.collect_nl_terms(nl_terms);
+    auto is_la_active = [&](const SharedEntry& e) -> bool {
         if (!e.var) return true; // numeric constant
         const LinVar* v = e.var;
         return !v->bounds.empty() || !v->equalities.empty() || v->is_basic || !v->col_rows.empty() ||
-               v->lower.is_finite() || v->upper.is_finite();
+               v->lower.is_finite() || v->upper.is_finite() ||
+               (!nl_terms.empty() &&
+                (nl_terms.count(e.cc_term->flat_term()) > 0 ||
+                 (v->term && nl_terms.count(v->term) > 0)));
     };
     std::vector<size_t> active;
     active.reserve(shared_entries_.size());

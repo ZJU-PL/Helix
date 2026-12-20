@@ -174,11 +174,55 @@ static void test_diff_logic_and_transitive_prop() {
     ++g_passed;
 }
 
+static void test_nl_shared_terms_in_nelson_oppen() {
+    // Regression (Iter 6 CHK_QF_AUFNIA): nonlinear terms only equated via CClosure/Arrays
+    // (e.g. inside store(A, K, (* x x))) had no LA bounds/rows yet, so check_nelson_oppen()
+    // skipped them and returned sat on unsat formulas like (select (store A K (* x x)) K) = 2.
+    const std::string store_mul_unsat = R"(
+        (set-logic QF_AUFNIA)
+        (declare-fun A () (Array Int Int))
+        (declare-fun K () Int)
+        (declare-fun x () Int)
+        (assert (= (store A K (* x x)) A))
+        (assert (= (select A K) 2))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(store_mul_unsat)) == "unsat");
+
+    const std::string select_store_mul_unsat = R"(
+        (set-logic QF_AUFNIA)
+        (declare-fun A () (Array Int Int))
+        (declare-fun K () Int)
+        (declare-fun x () Int)
+        (assert (= (select (store A K (* x x)) K) 2))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(select_store_mul_unsat)) == "unsat");
+
+    const std::string store_mul_abs_sat = R"(
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (set-logic QF_AUFNIA)
+        (declare-fun A () (Array (Array Bool Bool) Int))
+        (declare-fun K () (Array Bool Bool))
+        (declare-fun i2 () Int)
+        (declare-fun i3 () Int)
+        (assert (= (store A K (* i3 i3)) A (store A K (abs i2)) A))
+        (check-sat)
+    )";
+    std::string r3 = trim(run_smt2(store_mul_abs_sat));
+    CHECK(r3 == "sat" || r3 == "unknown");
+
+    std::cout << "[PASS] test_nl_shared_terms_in_nelson_oppen\n";
+    ++g_passed;
+}
+
 int main() {
     test_integrality_constraints();
     test_offset_equalities();
     test_diophantine_solver();
     test_diff_logic_and_transitive_prop();
+    test_nl_shared_terms_in_nelson_oppen();
     std::cout << "All " << g_passed << " arith/difflogic tests passed!\n";
     return 0;
 }
