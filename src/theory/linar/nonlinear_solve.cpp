@@ -1727,7 +1727,9 @@ bool NonlinearSolve::check_hyperbolic_factoring(int& budget, Clause*& out_confli
     if (prod_by_vid.empty()) return false;
 
     bool added = false;
-    for (const LinVar* sv : linar_.vars()) {
+    const size_t nvars = linar_.vars().size();
+    for (size_t vi = 0; vi < nvars; ++vi) {
+        const LinVar* sv = linar_.vars()[vi];
         if (!sv->is_int || !sv->is_slack) continue;
         if (!sv->lower.is_finite() || !sv->upper.is_finite()) continue;
         if (sv->lower != sv->upper || sv->lower_is_strict || sv->upper_is_strict) continue;
@@ -1898,7 +1900,9 @@ bool NonlinearSolve::check_univariate_sturm(int& budget, Clause*& out_conflict) 
     }
 
     bool added = false;
-    for (const LinVar* v : linar_.vars()) {
+    const size_t nvars = linar_.vars().size();
+    for (size_t vi = 0; vi < nvars; ++vi) {
+        const LinVar* v = linar_.vars()[vi];
         uint32_t base = UINT32_MAX;
         Poly P;
         if (!v->is_slack) {

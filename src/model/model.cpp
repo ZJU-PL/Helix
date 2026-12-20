@@ -272,7 +272,9 @@ void ModelBuilder::build() {
     used_real_vals_.clear();
     nl_terms_.clear();
     linar_.collect_nl_terms(nl_terms_);
-    fresh_val_ctr_ = 0;
+    // Reserve @0 for get_default_value() of uninterpreted sorts so distinct CC classes
+    // never collide with default element values in arrays (e.g. store(B, i, x) collapsing to B).
+    fresh_val_ctr_ = 1;
     fresh_int_ctr_ = 0;
     fresh_real_ctr_ = 0;
 

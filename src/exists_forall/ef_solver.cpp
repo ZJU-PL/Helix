@@ -263,18 +263,46 @@ Term* eval_with_map(Theory& th,
     return t->sort()->is_bool_sort() ? static_cast<Term*>(th.false_term()) : static_cast<Term*>(th.constant(Rational::zero(), t->sort()));
 }
 
+Sort* map_sort_to(Sort* s, Theory& dst) {
+    if (!s) return nullptr;
+    Sort* rs = s->real_sort();
+    if (rs->is_bitvec_sort()) return dst.get_bitvec_sort(rs->bitvec_width());
+    if (rs->is_finite_field_sort()) return dst.get_finite_field_sort(rs->ff_order());
+    if (rs->is_array_sort()) {
+        Sort* idx = map_sort_to(rs->args()[0], dst);
+        Sort* elem = map_sort_to(rs->args()[1], dst);
+        return (idx && elem) ? dst.get_array_sort(idx, elem) : nullptr;
+    }
+    if (!dst.lookup_sort_symbol(rs->name())) return nullptr;
+    if (rs->args().empty()) return dst.get_sort(rs->name());
+    std::vector<Sort*> mapped;
+    mapped.reserve(rs->args().size());
+    for (Sort* a : rs->args()) {
+        Sort* ma = map_sort_to(a, dst);
+        if (!ma) return nullptr;
+        mapped.push_back(ma);
+    }
+    return dst.get_sort(rs->name(), mapped);
+}
+
+void copy_declared_sorts(const Theory& src_th, HelixSolver& dst) {
+    for (const auto& entry : src_th.declared_sorts()) {
+        const auto& sname = entry.key;
+        SortSymbol* sym = entry.value;
+        if (!sym->is_internal() && !sym->is_datatype() && !sym->is_defined()) {
+            if (!dst.theory().lookup_sort_symbol(sname)) {
+                dst.declare_sort(sname, sym->num_params());
+            }
+        }
+    }
+}
+
 void populate_sub_solver(const Theory& src_th,
                          HelixSolver& dst,
                          const std::vector<std::pair<std::string, Sort*>>& extra_decls,
                          const std::string& logic_name) {
     dst.set_logic(logic_name);
-    for (const auto& entry : src_th.declared_sorts()) {
-        const auto& sname = entry.key;
-        SortSymbol* sym = entry.value;
-        if (!sym->is_internal() && !sym->is_datatype() && !sym->is_defined()) {
-            dst.declare_sort(sname, sym->num_params());
-        }
-    }
+    copy_declared_sorts(src_th, dst);
     for (FunctionSymbol* fn : src_th.all_declared_funs_order()) {
         if (!fn->is_uninterpreted() || fn->is_defined() || fn->is_intern() ||
             fn->is_constructor() || fn->is_selector() || fn->is_model_value()) {
@@ -282,23 +310,19 @@ void populate_sub_solver(const Theory& src_th,
         }
         std::vector<Sort*> ps;
         ps.reserve(fn->num_params());
+        bool ok = true;
         for (Sort* s : fn->param_sorts()) {
-            ps.push_back(s->is_bitvec_sort()
-                ? dst.theory().get_bitvec_sort(s->bitvec_width())
-                : dst.theory().get_sort(s->name()));
+            Sort* ds = map_sort_to(s, dst.theory());
+            if (!ds) { ok = false; break; }
+            ps.push_back(ds);
         }
-        Sort* rs = fn->return_sort();
-        Sort* dst_rs = rs->is_bitvec_sort()
-            ? dst.theory().get_bitvec_sort(rs->bitvec_width())
-            : dst.theory().get_sort(rs->name());
-        if (dst_rs) {
+        Sort* dst_rs = ok ? map_sort_to(fn->return_sort(), dst.theory()) : nullptr;
+        if (ok && dst_rs) {
             dst.declare_fun(fn->name(), ps, dst_rs);
         }
     }
     for (const auto& [name, s] : extra_decls) {
-        Sort* dst_s = s->is_bitvec_sort()
-            ? dst.theory().get_bitvec_sort(s->bitvec_width())
-            : dst.theory().get_sort(s->name());
+        Sort* dst_s = map_sort_to(s, dst.theory());
         if (dst_s) dst.declare_fun(name, {}, dst_s);
     }
 }
@@ -312,14 +336,12 @@ Term* parse_term_into(HelixSolver& dst, OptionMap& opts, Term* src_term) {
 
 Term* parse_str_into(Theory& th, OptionMap& opts, const std::string& txt) {
     HelixSolver tmp(opts);
-    // Use existing logic and declarations from th
+    // Use existing logic, declared sorts, and nullary declarations from th
     if (th.has_logic()) tmp.set_logic(th.logic().name());
+    copy_declared_sorts(th, tmp);
     for (FunctionSymbol* fn : th.all_declared_funs_order()) {
         if (fn->is_uninterpreted() && !fn->is_defined() && fn->num_params() == 0 && !fn->is_model_value()) {
-            Sort* s = fn->return_sort();
-            Sort* ds = s->is_bitvec_sort()
-                ? tmp.theory().get_bitvec_sort(s->bitvec_width())
-                : tmp.theory().get_sort(s->name());
+            Sort* ds = map_sort_to(fn->return_sort(), tmp.theory());
             if (ds) tmp.declare_fun(fn->name(), {}, ds);
         }
     }
