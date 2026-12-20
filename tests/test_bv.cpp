@@ -1059,6 +1059,39 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         )").find("unsat\n") != std::string::npos, "1-bit extensional UF unsat");
     }
 
+    // 15. Opaque ITE with AIG-constant condition must not leave orphan entry in opaque_terms_
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_ABV)
+            (declare-sort U0 0)
+            (declare-const u1 U0)
+            (declare-const u2 U0)
+            (declare-const x9 (_ BitVec 9))
+            (declare-const a9 (Array (_ BitVec 9) U0))
+            (declare-const a11 (Array (_ BitVec 32) Bool))
+            (declare-const a12 (Array (_ BitVec 32) Bool))
+            (assert (= (ite (bvsgt x9 #b011111111) (select a9 x9) u2)
+                       (ite (distinct a11 a12) u1 (ite true u2 u1))))
+            (check-sat)
+            (get-value ((ite (bvsgt x9 #b011111111) (select a9 x9) u2) u2))
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("sat\n") != std::string::npos, "opaque constant-cond ITE sat");
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 

@@ -475,7 +475,7 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         register_opaque_term(can);
         return can;
     }
-    register_opaque_term(can);
+    if (name != smtlib::ITE) register_opaque_term(can);
 
     auto resolve_arg = [&](Term* p) -> Term* {
         if (is_opaque_sort(p->sort())) return canonicalize_opaque(p, env);
@@ -505,6 +505,7 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         if (c == AIG_TRUE) return t1;
         if (c == AIG_FALSE) return t2;
         if (t1 == t2) return t1;
+        register_opaque_term(can);
         if (ite_opaque_seen_.insert(can).second) {
             ite_opaque_apps_.push_back({can, c, t1, t2});
         }
@@ -2188,12 +2189,13 @@ Term* BvTheory::eval_term_rec(Term* t, const LetEnv& env) {
             Term* rep = bv_merge_.find(t);
             if (rep && rep != t) return eval_term_rec(rep, env);
             if (auto it = bv_cache_.find(t); it != bv_cache_.end()) return mk_bv_const(bb_->eval_bits(it->second, *enc_), t->sort()->bitvec_width());
-            // Always evaluate compound `store` and `const` arrays structurally from their children
-            // rather than reading a partial select-only entry from model_opaque_vals_.
-            bool is_compound_arr = t->is_application() &&
-                                   (t->as_app()->function()->name() == smtlib::STORE ||
-                                    t->as_app()->function()->name() == smtlib::CONST_SYM);
-            if (!is_compound_arr) {
+            // Always evaluate compound `store`, `const`, and `ite` terms structurally from
+            // their children rather than reading a partial/stale entry from model_opaque_vals_.
+            bool is_structural = t->is_application() &&
+                                 (t->as_app()->function()->name() == smtlib::STORE ||
+                                  t->as_app()->function()->name() == smtlib::CONST_SYM ||
+                                  t->as_app()->function()->name() == smtlib::ITE);
+            if (!is_structural) {
                 if (auto it = model_opaque_vals_.find(t); it != model_opaque_vals_.end()) return it->second;
             }
         }
