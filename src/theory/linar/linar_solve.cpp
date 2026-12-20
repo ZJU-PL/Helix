@@ -1164,6 +1164,7 @@ Clause* LinArSolve::set_literal(Literal lit) {
             if (Clause* c = assert_upper(eq->var(), b, lit, false)) return c;
         } else {
             active_diseqs_.push_back(lit);
+            model_delta_valid_ = false;
         }
     }
     return nullptr;
@@ -2778,6 +2779,15 @@ void LinArSolve::compute_model_delta() {
                 if (cand < delta) delta = cand;
             }
         }
+    }
+    for (Literal dlit : active_diseqs_) {
+        LAEquality* eq = static_cast<LAEquality*>(dlit.get_atom());
+        LinVar* v = eq->var();
+        if (v->value.eps().is_zero()) continue;
+        Rational dr = eq->value().sub(v->value.real());
+        if (dr.is_zero()) continue;
+        Rational cand = dr.div(v->value.eps());
+        if (cand.signum() > 0 && cand < delta) delta = cand;
     }
     model_delta_ = delta.div(Rational::two());
     model_delta_valid_ = true;
