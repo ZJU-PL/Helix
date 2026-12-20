@@ -395,6 +395,56 @@ static void test_dpll_unsat_core_minimization() {
     ++g_passed;
 }
 
+static void test_bool_eq_cc_lifted_proof() {
+    struct CaptureLogger : public helix::LogProxy {
+        std::vector<std::string> errors;
+        void log(int level, const std::string& msg) override {
+            if (level <= helix::LogProxy::LOGLEVEL_ERROR) errors.push_back(msg);
+        }
+    };
+    auto check_proof_clean = [](const std::string& smt) {
+        CaptureLogger log;
+        helix::OptionMap options(log, false);
+        options.set(":print-success", false);
+        options.set(":produce-proofs", true);
+        options.set(":proof-check-mode", true);
+        helix::HelixSolver solver(options);
+        std::ostringstream out;
+        helix::SMTLIB2Parser parser(solver, options, out);
+        parser.parse_string(smt);
+        CHECK(trim(out.str()) == "unsat");
+        CHECK(log.errors.empty());
+    };
+
+    // Regression (Iter 76 CHK_ABV_noinc_seed300076001558): assert_neg Bool equality
+    // with a select-over-store whose index contains a lifted mod/@div aux term.
+    check_proof_clean(R"(
+        (set-logic ABV)
+        (declare-const a (Array (_ BitVec 8) Bool))
+        (declare-const x (_ BitVec 8))
+        (declare-const b Bool)
+        (declare-const c Bool)
+        (assert (= b c))
+        (assert (not (= (select (store a (bvmul x x) b) (bvmul x x)) c)))
+        (check-sat)
+    )");
+
+    // Symmetric assert_pos + assert_neg Bool equality with lifted (mod x 5).
+    check_proof_clean(R"(
+        (set-logic QF_AUFLIA)
+        (declare-const a (Array Int Bool))
+        (declare-const x Int)
+        (declare-const b Bool)
+        (declare-const c Bool)
+        (assert (= (select (store a (mod x 5) b) (mod x 5)) c))
+        (assert (not (= b c)))
+        (check-sat)
+    )");
+
+    std::cout << "[PASS] test_bool_eq_cc_lifted_proof\n";
+    ++g_passed;
+}
+
 int main() {
     test_truth_table3();
     test_dpll_binary_watches_and_pop();
@@ -402,6 +452,7 @@ int main() {
     test_core_preproc();
     test_clausifier_gate_cache();
     test_dpll_unsat_core_minimization();
+    test_bool_eq_cc_lifted_proof();
     std::cout << "All " << g_passed << " dpll/preproc tests passed!\n";
     return 0;
 }

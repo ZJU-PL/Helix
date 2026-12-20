@@ -635,33 +635,45 @@ CCTerm* Clausifier::create_cc_term(Term* t, const SourceAnnotation* source) {
             return c;
         }
 
-        // Compound application: recurse on args
+        // Compound application: recurse on args and keep flat_term consistent
+        // with lifted arg terms (Bool-sorted select/predicate/tester apps are
+        // not rewritten by lift_term_ites_and_aux).
         std::vector<CCTerm*> arg_ccs;
         arg_ccs.reserve(app->num_params());
+        std::vector<Term*> arg_terms;
+        arg_terms.reserve(app->num_params());
+        bool args_changed = false;
         for (Term* p : app->parameters()) {
-            arg_ccs.push_back(create_cc_term(p, source));
+            CCTerm* ac = create_cc_term(p, source);
+            arg_ccs.push_back(ac);
+            arg_terms.push_back(ac->flat_term());
+            if (ac->flat_term() != p) args_changed = true;
         }
-        CCAppTerm* c = cc_.create_app_term(t, fn, std::move(arg_ccs));
+        Term* flat = args_changed ? th_.term(fn, arg_terms) : t;
+        if (args_changed) {
+            if (CCTerm* existing = cc_.get_cc_term(flat)) return existing;
+        }
+        CCAppTerm* c = cc_.create_app_term(flat, fn, std::move(arg_ccs));
 
         if (name == smtlib::SELECT) arr_.register_select(c);
         else if (name == smtlib::STORE) arr_.register_store(c);
         else if (name == smtlib::DIFF && app->num_params() == 2) arr_.register_diff(c);
-        else if (name == smtlib::CONST_SYM && t->sort()->is_array_sort()) arr_.register_const(c);
+        else if (name == smtlib::CONST_SYM && flat->sort()->is_array_sort()) arr_.register_const(c);
         else if (fn->is_constructor()) dt_.register_constructor(c);
         else if (fn->is_selector()) dt_.register_selector(c);
         else if (fn->is_tester() && !fn->indices().empty()) dt_.register_tester(c, fn->indices()[0]);
 
-        if (t->sort()->is_bool_sort()) {
+        if (flat->sort()->is_bool_sort()) {
             CCEquality* eq_t = cc_.create_equality(c, cc_.true_cc());
             CCEquality* eq_f = cc_.create_equality(c, cc_.false_cc());
             if (eq_t && eq_f) {
-                add_clause({eq_t->get_pos_lit(), eq_f->get_pos_lit()}, source, t);
+                add_clause({eq_t->get_pos_lit(), eq_f->get_pos_lit()}, source, flat);
             }
         }
-        if (t->sort()->is_array_sort()) arr_.register_array_term(c);
-        if (t->sort()->is_datatype_sort()) dt_.register_dt_term(c);
-        if (t->sort()->is_numeric_sort()) {
-            linar_.add_shared_term(c, SMTAffineTerm(t));
+        if (flat->sort()->is_array_sort()) arr_.register_array_term(c);
+        if (flat->sort()->is_datatype_sort()) dt_.register_dt_term(c);
+        if (flat->sort()->is_numeric_sort()) {
+            linar_.add_shared_term(c, SMTAffineTerm(flat));
         }
         return c;
     }
@@ -706,7 +718,7 @@ Literal Clausifier::encode_eq(Term* a, Term* b, const SourceAnnotation* source) 
         if (a_cc || b_cc) {
             CCTerm* ca = create_cc_term(a, source);
             CCTerm* cb = create_cc_term(b, source);
-            CCEquality* ceq = cc_.create_equality(ca, cb, eq_t);
+            CCEquality* ceq = cc_.create_equality(ca, cb, th_.mk_eq(ca->flat_term(), cb->flat_term()));
             if (ceq) {
                 add_clause({p.negate(), ceq->get_pos_lit()}, source, eq_t);
                 add_clause({p, ceq->get_neg_lit()}, source, eq_t);
@@ -743,7 +755,7 @@ Literal Clausifier::encode_eq(Term* a, Term* b, const SourceAnnotation* source) 
         if (need_cc) {
             CCTerm* ca = create_cc_term(a, source);
             CCTerm* cb = create_cc_term(b, source);
-            CCEquality* ceq = cc_.create_equality(ca, cb, eq_t);
+            CCEquality* ceq = cc_.create_equality(ca, cb, th_.mk_eq(ca->flat_term(), cb->flat_term()));
             if (ceq) {
                 auto* ann = engine_.own_annotation<TautologyAnnotation>("EQ");
                 engine_.add_formula_clause({ceq->get_neg_lit(), leq->get_pos_lit()}, ann);
@@ -758,7 +770,7 @@ Literal Clausifier::encode_eq(Term* a, Term* b, const SourceAnnotation* source) 
     CCTerm* ca = create_cc_term(a, source);
     CCTerm* cb = create_cc_term(b, source);
     if (ca == cb) return true_lit_;
-    Term* eq_t = th_.mk_eq(a, b);
+    Term* eq_t = th_.mk_eq(ca->flat_term(), cb->flat_term());
     CCEquality* ceq = cc_.create_equality(ca, cb, eq_t);
     return ceq ? ceq->get_pos_lit() : true_lit_;
 }
@@ -853,7 +865,7 @@ Literal Clausifier::encode_is_tester(Term* app_t, const SourceAnnotation* source
 
 Literal Clausifier::encode_predicate_app(Term* app_t, const SourceAnnotation* source) {
     CCTerm* c = create_cc_term(app_t, source);
-    CCEquality* eq = cc_.create_equality(c, cc_.true_cc(), app_t);
+    CCEquality* eq = cc_.create_equality(c, cc_.true_cc(), c->flat_term());
     return eq ? eq->get_pos_lit() : true_lit_;
 }
 
@@ -1230,7 +1242,7 @@ void Clausifier::assert_pos(Term* f, const SourceAnnotation* source) {
                 if (a_cc || b_cc) {
                     CCTerm* ca = create_cc_term(ps[i], source);
                     CCTerm* cb = create_cc_term(ps[i + 1], source);
-                    CCEquality* ceq = cc_.create_equality(ca, cb, th_.mk_eq(ps[i], ps[i + 1]));
+                    CCEquality* ceq = cc_.create_equality(ca, cb, th_.mk_eq(ca->flat_term(), cb->flat_term()));
                     if (ceq) add_clause({ceq->get_pos_lit()}, source, f);
                 }
             }
@@ -1345,7 +1357,7 @@ void Clausifier::assert_neg(Term* f, const SourceAnnotation* source) {
             if (a_cc || b_cc) {
                 CCTerm* ca = create_cc_term(ps[0], source);
                 CCTerm* cb = create_cc_term(ps[1], source);
-                CCEquality* ceq = cc_.create_equality(ca, cb, th_.mk_eq(ps[0], ps[1]));
+                CCEquality* ceq = cc_.create_equality(ca, cb, th_.mk_eq(ca->flat_term(), cb->flat_term()));
                 if (ceq) add_clause({ceq->get_neg_lit()}, source, f);
             }
             return;
