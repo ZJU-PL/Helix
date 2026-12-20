@@ -202,6 +202,7 @@ private:
     std::unordered_map<FunctionSymbol*, std::vector<std::pair<std::vector<Term*>, Term*>>> model_uf_tables_;
     std::unordered_map<Term*, std::vector<std::pair<Term*, Term*>>, TermPtrHash, TermPtrEq> model_arr_entries_;
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> model_arr_defaults_;
+    std::unordered_map<Sort*, Term*> model_sort_defaults_;
     uint32_t model_u_ctr_ = 0;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> declared_consts_;
 };
