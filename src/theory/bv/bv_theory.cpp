@@ -46,6 +46,156 @@ BigInt to_signed_bv(const BigInt& u, uint32_t w) {
     return (u >= half) ? (u - BigInt::pow2(w)) : u;
 }
 
+using SubstMap = std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>;
+
+struct BatchSubstCand {
+    Term* var;
+    Term* rhs;
+    size_t idx;
+};
+
+// Iterative O(V + E) Tarjan SCC filter: returns indices of candidates whose variable
+// is NOT part of any cycle in `term_edges ∪ existing_subst ∪ cand_subst`.
+// Note: assumes `existing_subst` is already acyclic (maintained inductively).
+std::vector<bool> filter_acyclic_substs(
+    const Theory& th,
+    const std::vector<BatchSubstCand>& cands,
+    const SubstMap& existing_subst) {
+    std::vector<bool> keep(cands.size(), false);
+    if (cands.empty()) return keep;
+
+    SubstMap cand_map;
+    cand_map.reserve(cands.size() * 2);
+    for (const auto& c : cands) cand_map.emplace(c.var, c.rhs);
+
+    auto is_const_lit = [&](Term* t) noexcept {
+        return !t || t == th.true_term() || t == th.false_term() || t->is_constant();
+    };
+
+    std::unordered_map<Term*, uint32_t, TermPtrHash, TermPtrEq> node_id;
+    node_id.reserve(cands.size() * 4);
+    std::vector<Term*> id_term;
+    std::vector<uint32_t> disc;
+    std::vector<uint32_t> low;
+    std::vector<uint8_t> on_stack;
+    std::vector<uint8_t> in_cycle;
+    std::vector<uint32_t> tarjan_st;
+    uint32_t timer = 1;
+
+    auto get_id = [&](Term* t) -> uint32_t {
+        auto [it, ins] = node_id.emplace(t, static_cast<uint32_t>(id_term.size()));
+        if (ins) {
+            id_term.push_back(t);
+            disc.push_back(0);
+            low.push_back(0);
+            on_stack.push_back(0);
+            in_cycle.push_back(0);
+        }
+        return it->second;
+    };
+
+    struct Frame {
+        uint32_t u;
+        size_t child_i;
+        uint32_t pending_child; // UINT32_MAX if none
+        Term* let_sub;
+        size_t n_children;
+        uint8_t kind; // 0=subst, 1=annot, 2=let, 3=app, 4=leaf
+    };
+    std::vector<Frame> call_st;
+
+    auto make_frame = [&](uint32_t u) -> Frame {
+        Term* t = id_term[u];
+        Frame f{u, 0, UINT32_MAX, nullptr, 0, 4};
+        if (is_const_lit(t)) return f;
+        if (auto sit = existing_subst.find(t); sit != existing_subst.end()) {
+            f.kind = 0; f.let_sub = sit->second; f.n_children = 1; return f;
+        }
+        if (auto cit = cand_map.find(t); cit != cand_map.end()) {
+            f.kind = 0; f.let_sub = cit->second; f.n_children = 1; return f;
+        }
+        if (t->is_annotated()) {
+            f.kind = 1; f.let_sub = t->as_annot()->subterm(); f.n_children = 1; return f;
+        }
+        if (t->is_let()) {
+            f.kind = 2; f.let_sub = t->as_let()->subterm();
+            f.n_children = 1 + t->as_let()->values().size();
+            return f;
+        }
+        if (t->is_application()) {
+            f.kind = 3; f.n_children = t->as_app()->num_params(); return f;
+        }
+        return f;
+    };
+
+    auto child_at = [&](const Frame& f, size_t i) -> Term* {
+        if (f.kind == 0 || f.kind == 1) return f.let_sub;
+        if (f.kind == 2) return i == 0 ? f.let_sub : id_term[f.u]->as_let()->values()[i - 1];
+        if (f.kind == 3) return id_term[f.u]->as_app()->param(i);
+        return nullptr;
+    };
+
+    for (const auto& c : cands) {
+        if (is_const_lit(c.rhs)) continue;
+        uint32_t root = get_id(c.var);
+        if (disc[root] != 0) continue;
+        disc[root] = low[root] = timer++;
+        tarjan_st.push_back(root);
+        on_stack[root] = 1;
+        call_st.push_back(make_frame(root));
+
+        while (!call_st.empty()) {
+            Frame& f = call_st.back();
+            if (f.pending_child != UINT32_MAX) {
+                if (low[f.pending_child] < low[f.u]) low[f.u] = low[f.pending_child];
+                f.pending_child = UINT32_MAX;
+            }
+            if (f.child_i < f.n_children) {
+                Term* ct = child_at(f, f.child_i++);
+                if (is_const_lit(ct)) continue;
+                uint32_t v = get_id(ct);
+                if (disc[v] == 0) {
+                    f.pending_child = v;
+                    disc[v] = low[v] = timer++;
+                    tarjan_st.push_back(v);
+                    on_stack[v] = 1;
+                    call_st.push_back(make_frame(v));
+                } else if (on_stack[v] && disc[v] < low[f.u]) {
+                    low[f.u] = disc[v];
+                }
+            } else {
+                uint32_t u = f.u;
+                call_st.pop_back();
+                if (low[u] == disc[u]) {
+                    uint32_t first = tarjan_st.back();
+                    tarjan_st.pop_back();
+                    on_stack[first] = 0;
+                    if (first != u) {
+                        in_cycle[first] = 1;
+                        while (true) {
+                            uint32_t w = tarjan_st.back();
+                            tarjan_st.pop_back();
+                            on_stack[w] = 0;
+                            in_cycle[w] = 1;
+                            if (w == u) break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < cands.size(); ++i) {
+        if (is_const_lit(cands[i].rhs)) {
+            keep[i] = (cands[i].var != cands[i].rhs);
+        } else {
+            auto it = node_id.find(cands[i].var);
+            keep[i] = (it != node_id.end()) && !in_cycle[it->second];
+        }
+    }
+    return keep;
+}
+
 } // namespace
 
 BvTheory::BvTheory(Theory& th, LogProxy& logger, TerminationRequest* term_req)
@@ -1049,38 +1199,66 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     std::vector<bool> is_subst_def(new_rewritten.size(), false);
     bool single_level_batch = assertion_marks.empty() || start_idx >= assertion_marks.back();
     if (!track_cores && single_level_batch && !new_rewritten.empty()) {
-        bool changed = true;
-        int pass = 0;
-        while (changed && pass++ < 4) {
-            changed = false;
+        bool pass_changed = false;
+        auto is_lit_term = [&](Term* t) noexcept {
+            return t == th_.true_term() || t == th_.false_term() || t->is_constant();
+        };
+        for (int pass = 0; pass < 4; ++pass) {
+            const bool need_rewrite = (pass > 0);
+            std::vector<BatchSubstCand> cands;
+            std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> cand_idx_of;
             for (size_t k = 0; k < new_rewritten.size(); ++k) {
                 if (should_cancel()) return BvResult::UNKNOWN;
                 if (skip_assert[k] || is_subst_def[k]) continue;
-                Term* rw = rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_);
+                Term* rw = need_rewrite
+                    ? rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_)
+                    : new_rewritten[k];
                 new_rewritten[k] = rw;
                 Term *var = nullptr, *rhs = nullptr;
-                if (rewriter_.extract_substitution(rw, subst_map_, var, rhs)) {
-                    // Only elide the equality assertion itself at pure level 0 (no active push frames)
-                    // when `var` has never been encoded yet!
-                    bool can_elide = (cur_level_ == 0) && assertion_marks.empty() &&
-                                     !bool_cache_.count(var) &&
-                                     !bv_cache_.count(var) &&
-                                     !opaque_id_.count(var);
-                    subst_map_.emplace(var, rhs);
-                    subst_undo_.push_back(var);
-                    declared_consts_.insert(var);
-                    rewriter_.clear_cache();
-                    if (can_elide) skip_assert[k] = true;
-                    else is_subst_def[k] = true;
-                    changed = true;
+                if (rewriter_.extract_substitution_candidate(rw, subst_map_, var, rhs)) {
+                    auto [it, ins] = cand_idx_of.emplace(var, cands.size());
+                    if (ins) {
+                        cands.push_back({var, rhs, k});
+                    } else if (is_lit_term(rhs) && !is_lit_term(cands[it->second].rhs)) {
+                        cands[it->second] = {var, rhs, k};
+                    }
                 }
             }
+            auto keep = filter_acyclic_substs(th_, cands, subst_map_);
+            bool this_changed = false;
+            for (size_t ci = 0; ci < cands.size(); ++ci) {
+                if (!keep[ci]) continue;
+                Term* var = cands[ci].var;
+                Term* rhs = cands[ci].rhs;
+                size_t k = cands[ci].idx;
+                // Only elide the equality assertion itself at pure level 0 (no active push frames)
+                // when `var` has never been encoded yet!
+                bool can_elide = (cur_level_ == 0) && assertion_marks.empty() &&
+                                 !bool_cache_.count(var) &&
+                                 !bv_cache_.count(var) &&
+                                 !opaque_id_.count(var);
+                subst_map_.emplace(var, rhs);
+                subst_undo_.push_back(var);
+                declared_consts_.insert(var);
+                if (can_elide) skip_assert[k] = true;
+                else is_subst_def[k] = true;
+                this_changed = true;
+            }
+            if (this_changed) {
+                rewriter_.clear_cache();
+                pass_changed = true;
+            } else {
+                pass_changed = false;
+                break;
+            }
         }
-        // Final rewrite pass with complete subst_map_ (skip defining equalities so they aren't rewritten to true)
-        for (size_t k = 0; k < new_rewritten.size(); ++k) {
-            if (should_cancel()) return BvResult::UNKNOWN;
-            if (!skip_assert[k] && !is_subst_def[k]) {
-                new_rewritten[k] = rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_);
+        // Final rewrite pass only if the last pass extracted new substitutions.
+        if (pass_changed) {
+            for (size_t k = 0; k < new_rewritten.size(); ++k) {
+                if (should_cancel()) return BvResult::UNKNOWN;
+                if (!skip_assert[k] && !is_subst_def[k]) {
+                    new_rewritten[k] = rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_);
+                }
             }
         }
     }
@@ -1117,25 +1295,42 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
             new_rewritten.resize(orig_batch_n);
             skip_assert.resize(orig_batch_n);
             is_subst_def.resize(orig_batch_n);
-            bool ch = true;
-            int pass = 0;
-            while (ch && pass++ < 2) {
-                ch = false;
-                for (Term*& imp : preproc_implied) {
+            bool any_imp_subst = false;
+            auto is_lit_term = [&](Term* t) noexcept {
+                return t == th_.true_term() || t == th_.false_term() || t->is_constant();
+            };
+            for (int pass = 0; pass < 2; ++pass) {
+                std::vector<BatchSubstCand> cands;
+                std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> cand_idx_of;
+                for (size_t k = 0; k < preproc_implied.size(); ++k) {
                     if (should_cancel()) return BvResult::UNKNOWN;
-                    imp = rewriter_.rewrite(imp, subst_map_, term_req_);
+                    Term*& imp = preproc_implied[k];
+                    if (pass > 0) imp = rewriter_.rewrite(imp, subst_map_, term_req_);
                     if (imp == th_.false_term()) return BvResult::UNSAT;
                     Term *var = nullptr, *rhs = nullptr;
-                    if (rewriter_.extract_substitution(imp, subst_map_, var, rhs)) {
-                        subst_map_.emplace(var, rhs);
-                        subst_undo_.push_back(var);
-                        declared_consts_.insert(var);
-                        rewriter_.clear_cache();
-                        ch = true;
+                    if (rewriter_.extract_substitution_candidate(imp, subst_map_, var, rhs)) {
+                        auto [it, ins] = cand_idx_of.emplace(var, cands.size());
+                        if (ins) {
+                            cands.push_back({var, rhs, k});
+                        } else if (is_lit_term(rhs) && !is_lit_term(cands[it->second].rhs)) {
+                            cands[it->second] = {var, rhs, k};
+                        }
                     }
                 }
+                auto keep = filter_acyclic_substs(th_, cands, subst_map_);
+                bool ch = false;
+                for (size_t ci = 0; ci < cands.size(); ++ci) {
+                    if (!keep[ci]) continue;
+                    subst_map_.emplace(cands[ci].var, cands[ci].rhs);
+                    subst_undo_.push_back(cands[ci].var);
+                    declared_consts_.insert(cands[ci].var);
+                    ch = true;
+                }
+                if (!ch) break;
+                rewriter_.clear_cache();
+                any_imp_subst = true;
             }
-            if (ch) {
+            if (any_imp_subst) {
                 for (size_t k = 0; k < new_rewritten.size(); ++k) {
                     if (should_cancel()) return BvResult::UNKNOWN;
                     if (!skip_assert[k] && !is_subst_def[k]) {

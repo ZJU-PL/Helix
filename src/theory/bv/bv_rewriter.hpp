@@ -29,22 +29,70 @@ public:
                               const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& cur_subst,
                               Term*& out_var, Term*& out_rhs) const;
 
+    // Extract a substitution candidate (x -> rhs) without occurs check (for O(V+E) batch cycle filtering).
+    bool extract_substitution_candidate(
+        Term* assertion,
+        const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& cur_subst,
+        Term*& out_var, Term*& out_rhs) const;
+
     // Check if `var` occurs freely anywhere inside `t`.
     static bool occurs_in(Term* var, Term* t);
 
-    void clear_cache() { cache_.clear(); }
+    // Check if `var` is reachable from `t` through term structure and `cur_subst` edges.
+    static bool occurs_in_with_subst(
+        Term* var, Term* t,
+        const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& cur_subst);
+
+    void clear_cache() {
+        cache_.clear();
+        extract_cache_.clear();
+    }
 
 private:
+    struct ExtractKey {
+        Term* arg;
+        uint64_t hi_lo;
+        bool operator==(const ExtractKey& o) const noexcept {
+            return arg == o.arg && hi_lo == o.hi_lo;
+        }
+    };
+    struct ExtractKeyHash {
+        size_t operator()(const ExtractKey& k) const noexcept {
+            size_t h1 = std::hash<Term*>{}(k.arg);
+            size_t h2 = std::hash<uint64_t>{}(k.hi_lo);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+        }
+    };
+    struct ExtractFnKey {
+        Sort* sort;
+        uint64_t hi_lo;
+        bool operator==(const ExtractFnKey& o) const noexcept {
+            return sort == o.sort && hi_lo == o.hi_lo;
+        }
+    };
+    struct ExtractFnKeyHash {
+        size_t operator()(const ExtractFnKey& k) const noexcept {
+            size_t h1 = std::hash<Sort*>{}(k.sort);
+            size_t h2 = std::hash<uint64_t>{}(k.hi_lo);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+        }
+    };
+
+    FunctionSymbol* get_extract_fn(Sort* arg_sort, uint32_t hi, uint32_t lo);
     Term* rewrite_rec(Term* t,
                       const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& subst,
                       const std::unordered_map<TermVariable*, Term*>& let_env);
     Term* rewrite_app(ApplicationTerm* app,
                       std::vector<Term*>& ps,
                       const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& subst);
-    Term* rewrite_extract(FunctionSymbol* fn, Term* arg, uint32_t hi, uint32_t lo);
+    Term* rewrite_extract(FunctionSymbol* fn, Term* arg, uint32_t hi, uint32_t lo, uint32_t depth = 0);
 
     Theory& th_;
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> cache_;
+    std::unordered_map<ExtractKey, Term*, ExtractKeyHash> extract_cache_;
+    std::unordered_map<ExtractFnKey, FunctionSymbol*, ExtractFnKeyHash> extract_fn_cache_;
+    TerminationRequest* cur_term_req_ = nullptr;
+    uint64_t extract_steps_ = 0;
 };
 
 } // namespace helix::bv

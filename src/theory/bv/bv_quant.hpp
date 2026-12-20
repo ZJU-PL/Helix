@@ -89,6 +89,13 @@ private:
     bool try_finite_expand(size_t qi_idx);
     Term* project_ic_bounds(Term* pred, TermVariable* var, BvInverter& inv,
                             const std::unordered_map<TermVariable*, Term*>& var_vals);
+    bool emit_skolem_const_lemmas(size_t qi_idx,
+                                  const QuantInfo& qi,
+                                  const std::unordered_map<TermVariable*, Term*>& sym_vals);
+    bool emit_joint_pattern_lemmas(size_t qi_idx,
+                                   const QuantInfo& qi,
+                                   const std::unordered_map<TermVariable*, Term*>& sym_vals,
+                                   struct GroundPatternIndex& pat_idx);
     bool emit_inverter_lemmas(size_t qi_idx, Term* body,
                               const std::vector<TermVariable*>& vars,
                               const std::unordered_map<TermVariable*, Term*>& ce_vals,
@@ -106,9 +113,13 @@ private:
     std::vector<QuantInfo> quants_;
     std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> quant_to_idx_;
     std::vector<Term*> lemmas_;
+    std::vector<Term*> source_lemmas_; // initial assertions + Skolem lemmas (no inst feedback)
     std::vector<std::string> lemma_names_;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> emitted_lemmas_;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> user_consts_;
+    std::vector<Term*> skolem_consts_;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> skolem_set_;
+    std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> skolem_def_syms_;
     std::vector<std::string> unsat_core_names_;
     std::vector<Term*> unsat_assumptions_;
 
@@ -119,6 +130,8 @@ private:
     std::unordered_set<uint32_t> boundary_widths_done_;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> inv_tried_quants_;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> bvnot_tried_quants_;
+    std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> skolem_tried_count_;
+    std::unordered_map<Term*, std::pair<uint32_t, size_t>, TermPtrHash, TermPtrEq> pat_tried_;
     std::unordered_map<Sort*, std::vector<TermVariable*>> alpha_var_pool_;
     uint32_t fresh_ctr_ = 0;
     uint32_t depth_ = 0;

@@ -11,7 +11,115 @@
 
 namespace helix::bv {
 
+struct GroundPatternIndex {
+    std::unordered_map<FunctionSymbol*, std::vector<Term*>> by_fn;
+    std::unordered_map<Term*, std::unordered_set<Term*, TermPtrHash, TermPtrEq>, TermPtrHash, TermPtrEq> eq_linked_syms;
+    size_t total_terms = 0;
+    bool built = false;
+};
+
 namespace {
+
+bool is_comm_bv_binop(std::string_view fn) noexcept {
+    return fn == smtlib::BVADD || fn == smtlib::BVMUL ||
+           fn == smtlib::BVAND || fn == smtlib::BVOR || fn == smtlib::BVXOR ||
+           fn == smtlib::BVNAND || fn == smtlib::BVNOR || fn == smtlib::BVXNOR;
+}
+
+bool is_data_term(const Term* t) noexcept {
+    if (!t || !t->is_application()) return false;
+    if (t->as_app()->num_params() == 0) return false;
+    Sort* rs = t->sort() ? t->sort()->real_sort() : nullptr;
+    return rs && !rs->is_bool_sort();
+}
+
+void collect_user_syms(Term* root, std::unordered_set<Term*, TermPtrHash, TermPtrEq>& out, size_t limit = 64) {
+    if (!root || out.size() >= limit) return;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
+    std::vector<Term*> st{root};
+    while (!st.empty() && out.size() < limit) {
+        Term* t = st.back(); st.pop_back();
+        if (!t || !vis.insert(t).second) continue;
+        if (t->is_quantified()) continue;
+        if (t->is_annotated()) { st.push_back(t->as_annot()->subterm()); continue; }
+        if (!t->is_application()) continue;
+        auto* a = t->as_app();
+        if (a->num_params() == 0 && a->function()->is_uninterpreted()) {
+            std::string_view nm = a->function()->name();
+            if (nm.rfind("@bq", 0) != 0 && nm.rfind("@bv", 0) != 0) {
+                out.insert(t);
+            }
+            continue;
+        }
+        for (Term* p : a->parameters()) st.push_back(p);
+    }
+}
+
+bool has_disallowed_aux_const(Term* root) {
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
+    std::vector<Term*> st{root};
+    while (!st.empty()) {
+        Term* t = st.back(); st.pop_back();
+        if (!t || !vis.insert(t).second) continue;
+        if (!t->free_vars().empty()) return true;
+        if (!t->is_application()) continue;
+        auto* a = t->as_app();
+        if (a->num_params() == 0 && a->function()->is_uninterpreted()) {
+            std::string_view nm = a->function()->name();
+            if (nm.rfind("@bqsk_", 0) != 0 && (nm.rfind("@bq", 0) == 0 || nm.rfind("@bv", 0) == 0)) {
+                return true;
+            }
+        } else {
+            for (Term* p : a->parameters()) st.push_back(p);
+        }
+    }
+    return false;
+}
+
+bool match_pattern_rec(Term* pat, Term* gnd,
+                       const std::unordered_set<TermVariable*>& bvars,
+                       std::unordered_map<TermVariable*, Term*>& binding,
+                       int depth, int& budget) {
+    if (depth > 12 || --budget <= 0 || !pat || !gnd) return false;
+    if (pat->sort() != gnd->sort()) return false;
+    if (pat->is_variable()) {
+        TermVariable* tv = pat->as_var();
+        if (bvars.count(tv)) {
+            if (has_disallowed_aux_const(gnd)) return false;
+            auto it = binding.find(tv);
+            if (it != binding.end()) return it->second == gnd;
+            binding.emplace(tv, gnd);
+            return true;
+        }
+        return pat == gnd;
+    }
+    if (pat->is_constant() || gnd->is_constant()) return pat == gnd;
+    if (!pat->is_application() || !gnd->is_application()) return pat == gnd;
+    auto* pa = pat->as_app();
+    auto* ga = gnd->as_app();
+    if (pa->function() != ga->function() || pa->num_params() != ga->num_params()) return false;
+    size_t n = pa->num_params();
+    if (n == 0) return pat == gnd;
+    auto saved = binding;
+    bool ok = true;
+    for (size_t i = 0; i < n; ++i) {
+        if (!match_pattern_rec(pa->param(i), ga->param(i), bvars, binding, depth + 1, budget)) {
+            ok = false;
+            break;
+        }
+    }
+    if (ok) return true;
+    binding = std::move(saved);
+    if (n == 2 && is_comm_bv_binop(pa->function()->name())) {
+        saved = binding;
+        if (match_pattern_rec(pa->param(0), ga->param(1), bvars, binding, depth + 1, budget) &&
+            match_pattern_rec(pa->param(1), ga->param(0), bvars, binding, depth + 1, budget)) {
+            return true;
+        }
+        binding = std::move(saved);
+    }
+    return false;
+}
 
 bool is_bv_or_bool(const Sort* s) noexcept {
     if (!s) return false;
@@ -168,9 +276,13 @@ void BvQuantSolver::reset() {
     quants_.clear();
     quant_to_idx_.clear();
     lemmas_.clear();
+    source_lemmas_.clear();
     lemma_names_.clear();
     emitted_lemmas_.clear();
     user_consts_.clear();
+    skolem_consts_.clear();
+    skolem_set_.clear();
+    skolem_def_syms_.clear();
     unsat_core_names_.clear();
     unsat_assumptions_.clear();
     ground_terms_.clear();
@@ -179,6 +291,8 @@ void BvQuantSolver::reset() {
     boundary_widths_done_.clear();
     inv_tried_quants_.clear();
     bvnot_tried_quants_.clear();
+    skolem_tried_count_.clear();
+    pat_tried_.clear();
     alpha_var_pool_.clear();
     fresh_ctr_ = 0;
 }
@@ -1150,6 +1264,266 @@ Term* BvQuantSolver::project_ic_bounds(Term* pred, TermVariable* var, BvInverter
     return res;
 }
 
+bool BvQuantSolver::emit_skolem_const_lemmas(
+    size_t qi_idx,
+    const QuantInfo& qi,
+    const std::unordered_map<TermVariable*, Term*>& sym_vals) {
+    if (skolem_consts_.empty()) return false;
+    size_t& tried_cnt = skolem_tried_count_[qi.proxy];
+    if (tried_cnt >= skolem_consts_.size()) return false;
+    tried_cnt = skolem_consts_.size();
+
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> body_syms;
+    collect_user_syms(qi.body, body_syms);
+
+    struct RankedSk {
+        Term* term;
+        int overlap;
+        size_t idx;
+    };
+    bool any_added = false;
+    int emitted = 0;
+    std::unordered_map<TermVariable*, Term*> sm = sym_vals;
+
+    for (TermVariable* tv : qi.vars) {
+        if (emitted >= 8) break;
+        Sort* rs = tv->sort()->real_sort();
+        std::vector<RankedSk> cands;
+        for (size_t i = 0; i < skolem_consts_.size(); ++i) {
+            Term* sk = skolem_consts_[i];
+            if (sk->sort()->real_sort() != rs) continue;
+            int ov = 0;
+            if (auto dit = skolem_def_syms_.find(sk); dit != skolem_def_syms_.end()) {
+                for (Term* ds : dit->second) {
+                    if (body_syms.count(ds)) ++ov;
+                }
+            }
+            cands.push_back({sk, ov, i});
+        }
+        if (cands.empty()) continue;
+        std::sort(cands.begin(), cands.end(), [](const RankedSk& a, const RankedSk& b) {
+            if (a.overlap != b.overlap) return a.overlap > b.overlap;
+            return a.idx > b.idx;
+        });
+        for (size_t ci = 0; ci < cands.size() && ci < 4 && emitted < 8; ++ci) {
+            sm[tv] = cands[ci].term;
+            if (emit_inst_lemma(qi_idx, sm)) {
+                any_added = true;
+                ++emitted;
+            }
+        }
+        sm[tv] = sym_vals.at(tv);
+    }
+    return any_added;
+}
+
+static void ensure_ground_pattern_index(const std::vector<Term*>& source_lemmas,
+                                        GroundPatternIndex& idx) {
+    if (idx.built) return;
+    idx.built = true;
+    constexpr size_t kMaxSourceLemmas = 512;
+    constexpr size_t kMaxTotalTerms = 1024;
+    constexpr size_t kMaxPerFn = 32;
+
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> indexed;
+    std::vector<Term*> st;
+    for (size_t i = 0; i < source_lemmas.size() && i < kMaxSourceLemmas; ++i) {
+        if (source_lemmas[i]) st.push_back(source_lemmas[i]);
+    }
+    while (!st.empty()) {
+        Term* t = st.back(); st.pop_back();
+        if (!t || !vis.insert(t).second) continue;
+        if (t->is_quantified()) continue;
+        if (t->is_annotated()) { st.push_back(t->as_annot()->subterm()); continue; }
+        if (!t->is_application()) continue;
+        auto* a = t->as_app();
+        std::string_view fn = a->function()->name();
+        if (fn == smtlib::EQUALS && a->num_params() == 2) {
+            Term* lhs = a->param(0);
+            Term* rhs = a->param(1);
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> lsyms, rsyms;
+            collect_user_syms(lhs, lsyms, 16);
+            collect_user_syms(rhs, rsyms, 16);
+            if (!rsyms.empty() && is_data_term(lhs)) {
+                idx.eq_linked_syms[lhs].insert(rsyms.begin(), rsyms.end());
+            }
+            if (!lsyms.empty() && is_data_term(rhs)) {
+                idx.eq_linked_syms[rhs].insert(lsyms.begin(), lsyms.end());
+            }
+        }
+        if (is_data_term(t) && t->free_vars().empty() &&
+            idx.total_terms < kMaxTotalTerms && !has_disallowed_aux_const(t)) {
+            if (term_dag_size(t, 32) <= 32) {
+                auto& bucket = idx.by_fn[a->function()];
+                if (bucket.size() < kMaxPerFn && indexed.insert(t).second) {
+                    bucket.push_back(t);
+                    ++idx.total_terms;
+                }
+            }
+        }
+        for (Term* p : a->parameters()) st.push_back(p);
+    }
+}
+
+bool BvQuantSolver::emit_joint_pattern_lemmas(
+    size_t qi_idx,
+    const QuantInfo& qi,
+    const std::unordered_map<TermVariable*, Term*>& sym_vals,
+    GroundPatternIndex& pat_idx) {
+    if (qi.vars.empty() || qi.vars.size() > 8) return false;
+    auto& [runs, last_sk] = pat_tried_[qi.proxy];
+    if (runs >= 2 || (runs > 0 && skolem_consts_.size() <= last_sk)) return false;
+    ++runs;
+    last_sk = skolem_consts_.size();
+
+    ensure_ground_pattern_index(source_lemmas_, pat_idx);
+    if (pat_idx.by_fn.empty()) return false;
+
+    std::unordered_set<TermVariable*> bvars(qi.vars.begin(), qi.vars.end());
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> body_syms;
+    collect_user_syms(qi.body, body_syms);
+
+    std::vector<std::pair<Term*, size_t>> pats;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_p;
+    std::vector<Term*> st{qi.body};
+    while (!st.empty() && pats.size() < 64) {
+        Term* t = st.back(); st.pop_back();
+        if (!t || !seen_p.insert(t).second) continue;
+        if (t->is_quantified()) continue;
+        if (t->is_annotated()) { st.push_back(t->as_annot()->subterm()); continue; }
+        if (!t->is_application()) continue;
+        auto* a = t->as_app();
+        if (is_data_term(t) && pat_idx.by_fn.count(a->function()) &&
+            !collect_target_vars(t, bvars).empty()) {
+            size_t sz = term_dag_size(t, 25);
+            if (sz <= 24) pats.emplace_back(t, sz);
+        }
+        for (Term* p : a->parameters()) st.push_back(p);
+    }
+    if (pats.empty()) return false;
+    std::sort(pats.begin(), pats.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first->id() < b.first->id();
+    });
+
+    struct PartialBind {
+        std::vector<std::pair<TermVariable*, Term*>> binds;
+        int score = 0;
+        bool has_eq_link = false;
+    };
+    auto canonical_eq = [](const PartialBind& x, const PartialBind& y) {
+        return x.binds == y.binds;
+    };
+
+    std::vector<PartialBind> partials;
+    for (const auto& [pat, _] : pats) {
+        auto bit = pat_idx.by_fn.find(pat->as_app()->function());
+        if (bit == pat_idx.by_fn.end()) continue;
+        for (Term* gnd : bit->second) {
+            std::unordered_map<TermVariable*, Term*> bmap;
+            int budget = 128;
+            if (!match_pattern_rec(pat, gnd, bvars, bmap, 0, budget) || bmap.empty()) continue;
+            PartialBind pb;
+            pb.binds.reserve(bmap.size());
+            bool has_sk = false;
+            for (TermVariable* v : qi.vars) {
+                auto it = bmap.find(v);
+                if (it != bmap.end()) {
+                    pb.binds.emplace_back(v, it->second);
+                    if (skolem_set_.count(it->second)) has_sk = true;
+                }
+            }
+            if (auto eit = pat_idx.eq_linked_syms.find(gnd); eit != pat_idx.eq_linked_syms.end()) {
+                for (Term* bs : body_syms) {
+                    if (eit->second.count(bs)) { pb.has_eq_link = true; break; }
+                }
+            }
+            pb.score = (pb.has_eq_link ? 100 : 0) +
+                       static_cast<int>(pb.binds.size()) * 10 +
+                       (has_sk ? 2 : 0);
+            bool dup = false;
+            for (auto& ex : partials) {
+                if (canonical_eq(ex, pb)) {
+                    if (pb.score > ex.score) { ex.score = pb.score; ex.has_eq_link = pb.has_eq_link; }
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) partials.push_back(std::move(pb));
+            if (partials.size() >= 64) break;
+        }
+        if (partials.size() >= 64) break;
+    }
+    if (partials.empty()) return false;
+
+    std::sort(partials.begin(), partials.end(), [](const PartialBind& a, const PartialBind& b) {
+        if (a.score != b.score) return a.score > b.score;
+        return a.binds.size() > b.binds.size();
+    });
+    if (partials.size() > 16) partials.resize(16);
+
+    bool any_added = false;
+    int emitted = 0;
+    size_t seeds = std::min<size_t>(partials.size(), 6);
+    for (size_t si = 0; si < seeds && emitted < 8; ++si) {
+        std::unordered_map<TermVariable*, Term*> merged;
+        for (const auto& [v, t] : partials[si].binds) merged[v] = t;
+        for (size_t j = 0; j < partials.size() && merged.size() < qi.vars.size(); ++j) {
+            if (j == si) continue;
+            bool compat = true;
+            bool adds_new = false;
+            for (const auto& [v, t] : partials[j].binds) {
+                auto it = merged.find(v);
+                if (it != merged.end()) {
+                    if (it->second != t) { compat = false; break; }
+                } else {
+                    adds_new = true;
+                }
+            }
+            if (compat && adds_new) {
+                for (const auto& [v, t] : partials[j].binds) merged.emplace(v, t);
+            }
+        }
+        // Only emit if it covers >= 2 vars or binds to a Skolem / equality-linked term
+        bool has_sk = false;
+        for (const auto& [_, t] : merged) if (skolem_set_.count(t)) { has_sk = true; break; }
+        if (merged.size() < 2 && !has_sk && !partials[si].has_eq_link) continue;
+
+        std::unordered_map<TermVariable*, Term*> sm_zero;
+        std::unordered_map<TermVariable*, Term*> sm_sym;
+        bool differs = false;
+        for (TermVariable* v : qi.vars) {
+            auto it = merged.find(v);
+            if (it != merged.end()) {
+                sm_zero[v] = it->second;
+                sm_sym[v] = it->second;
+            } else if (v->sort()->is_bitvec_sort()) {
+                Term* z = bv_const_of(th_, BigInt(0), v->sort()->bitvec_width());
+                sm_zero[v] = z;
+                Term* sv = sym_vals.at(v);
+                sm_sym[v] = sv;
+                if (sv != z) differs = true;
+            } else {
+                Term* sv = sym_vals.at(v);
+                sm_zero[v] = sv;
+                sm_sym[v] = sv;
+            }
+        }
+        if (emit_inst_lemma(qi_idx, sm_zero)) {
+            any_added = true;
+            ++emitted;
+        }
+        if (differs && emitted < 8) {
+            if (emit_inst_lemma(qi_idx, sm_sym)) {
+                any_added = true;
+                ++emitted;
+            }
+        }
+    }
+    return any_added;
+}
+
 bool BvQuantSolver::emit_inverter_lemmas(size_t qi_idx, Term* body,
                                          const std::vector<TermVariable*>& vars,
                                          const std::unordered_map<TermVariable*, Term*>& ce_vals,
@@ -1287,6 +1661,7 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
             if (!nm.empty() || emitted_lemmas_.insert(norm).second) {
                 emitted_lemmas_.insert(norm);
                 lemmas_.push_back(norm);
+                source_lemmas_.push_back(norm);
                 lemma_names_.push_back(std::move(nm));
             }
         }
@@ -1334,19 +1709,30 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                     if (quants_[i].skolemized) continue;
                     quants_[i].skolemized = true;
                     std::unordered_map<TermVariable*, Term*> sm;
+                    std::vector<Term*> created_sk;
+                    created_sk.reserve(quants_[i].vars.size());
                     for (TermVariable* v : quants_[i].vars) {
                         FunctionSymbol* sf = th_.get_or_create_fresh_aux_fun(
                             "@bqsk_" + std::to_string(fresh_ctr_++), {}, v->sort());
-                        sm[v] = th_.term(sf);
+                        Term* skt = th_.term(sf);
+                        sm[v] = skt;
+                        created_sk.push_back(skt);
+                        skolem_consts_.push_back(skt);
+                        skolem_set_.insert(skt);
                     }
                     Term* sk_proxy = quants_[i].proxy;
                     Term* inst = substitute_term(th_, quants_[i].body, sm);
                     Term* abs_inst = normalize_and_abstract(inst, /*allow_func_skolem=*/false);
+                    std::unordered_set<Term*, TermPtrHash, TermPtrEq> dsyms;
+                    collect_user_syms(abs_inst, dsyms, 32);
+                    std::vector<Term*> dvec(dsyms.begin(), dsyms.end());
+                    for (Term* skt : created_sk) skolem_def_syms_[skt] = dvec;
                     // Wait: (not (forall X B)) => exists X (not B); after Skolemization of X,
                     // any nested positive `forall` inside `(not B)` stays clean under `not`.
                     Term* sk_lem = th_.mk_implies(th_.mk_not(sk_proxy), th_.mk_not(abs_inst));
                     if (emitted_lemmas_.insert(sk_lem).second) {
                         lemmas_.push_back(sk_lem);
+                        source_lemmas_.push_back(sk_lem);
                         lemma_names_.emplace_back();
                         emitted_skolem = true;
                     }
@@ -1370,6 +1756,8 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                 std::sort(ts.begin(), ts.end(), [&](Term* a, Term* b) {
                     uint32_t ca = sel_count_[a], cb = sel_count_[b];
                     if (ca != cb) return ca < cb;
+                    bool ask = skolem_set_.count(a) > 0, bsk = skolem_set_.count(b) > 0;
+                    if (ask != bsk) return ask; // prefer direct Skolem constants (@bqsk_*)!
                     bool ac = a->is_constant(), bc = b->is_constant();
                     if (ac != bc) return !ac; // prefer non-constant user ground terms!
                     return a->id() < b->id();
@@ -1379,6 +1767,7 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
             bool added_lemma = false;
             bool mbqi_complete = true;
             size_t num_satisfied = 0;
+            GroundPatternIndex pat_idx;
 
             for (size_t qi_idx : active_foralls) {
                 if (term_req_ && term_req_->is_termination_requested()) return BvResult::UNKNOWN;
@@ -1526,8 +1915,22 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                     }
                 }
 
-                // 1) Bitwuzla symbolic value matching (non-constant user terms preferred!)
+                // 1) Bitwuzla symbolic value matching (non-constant user/Skolem terms preferred!)
                 bool this_added = emit_inst_lemma(qi_idx, sym_vals);
+
+                // 1b) Direct Skolem constant instantiation (@bqsk_*) before derived terms (bvnot/inverter)
+                if (!qi.has_nested_quant && round >= 1 && !skolem_consts_.empty()) {
+                    if (emit_skolem_const_lemmas(qi_idx, qi, sym_vals)) {
+                        this_added = true;
+                    }
+                }
+
+                // 1c) Joint structural pattern matching (e.g., F(b)/F(a) against ma = F(@bqsk_a), delta := 0)
+                if (!qi.has_nested_quant && round >= 1) {
+                    if (emit_joint_pattern_lemmas(qi_idx, qi, sym_vals, pat_idx)) {
+                        this_added = true;
+                    }
+                }
 
                 // 2) Bitwuzla BvInverter (Tables 3-7 + underdet + quant_ic_bounds + acyclic inv_deps)
                 if (!qi.has_nested_quant && round >= 1 && round <= 12) {
@@ -1537,7 +1940,7 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                 }
 
                 // 2b) Direct & bitwise-complement matching for masked undef refinement (Alive2):
-                //     for each BV var, try both `gt` and `(bvnot gt)` for free ground constants in qi.body.
+                //     emit all direct free ground constants FIRST, then derived `(bvnot gt)` terms.
                 if (!qi.has_nested_quant && round >= 1 && bvnot_tried_quants_.insert(qi.proxy).second) {
                     std::unordered_map<uint32_t, std::vector<Term*>> body_bv_consts;
                     std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_t;
@@ -1562,7 +1965,25 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                     if (has_bitwise && !body_bv_consts.empty()) {
                         std::unordered_map<TermVariable*, Term*> nsm = sym_vals;
                         int emitted_n = 0;
+                        // Pass 1: direct ground constants first
                         for (TermVariable* tv : qi.vars) {
+                            if (emitted_n >= 8) break;
+                            if (!tv->sort()->is_bitvec_sort()) continue;
+                            uint32_t tw = tv->sort()->bitvec_width();
+                            auto bit = body_bv_consts.find(tw);
+                            if (bit == body_bv_consts.end()) continue;
+                            for (size_t gi = 0; gi < bit->second.size() && emitted_n < 8; ++gi) {
+                                nsm[tv] = bit->second[gi];
+                                if (emit_inst_lemma(qi_idx, nsm)) {
+                                    this_added = true;
+                                    ++emitted_n;
+                                }
+                            }
+                            nsm[tv] = sym_vals.at(tv);
+                        }
+                        // Pass 2: derived (bvnot gt) terms
+                        for (TermVariable* tv : qi.vars) {
+                            if (emitted_n >= 8) break;
                             if (!tv->sort()->is_bitvec_sort()) continue;
                             uint32_t tw = tv->sort()->bitvec_width();
                             auto bit = body_bv_consts.find(tw);
@@ -1570,17 +1991,10 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                             Sort* s1[1] = {tv->sort()};
                             FunctionSymbol* notf = th_.get_function(smtlib::BVNOT, s1);
                             for (size_t gi = 0; gi < bit->second.size() && emitted_n < 8; ++gi) {
-                                nsm[tv] = bit->second[gi];
+                                nsm[tv] = th_.term(notf, bit->second[gi]);
                                 if (emit_inst_lemma(qi_idx, nsm)) {
                                     this_added = true;
                                     ++emitted_n;
-                                }
-                                if (emitted_n < 8) {
-                                    nsm[tv] = th_.term(notf, bit->second[gi]);
-                                    if (emit_inst_lemma(qi_idx, nsm)) {
-                                        this_added = true;
-                                        ++emitted_n;
-                                    }
                                 }
                             }
                             nsm[tv] = sym_vals.at(tv);
