@@ -39,6 +39,7 @@ public:
 
     size_t num_selects() const noexcept { return select_apps_.size(); }
     const std::vector<SelectEntry>& selects() const noexcept { return select_apps_; }
+    const std::vector<StoreEntry>& stores() const noexcept { return store_apps_; }
     const std::vector<ConstEntry>& consts() const noexcept { return const_apps_; }
 
     // Check const-array, select-over-store (with chain jump), store-class equality,

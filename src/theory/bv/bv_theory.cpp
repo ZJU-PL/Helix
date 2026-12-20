@@ -1110,6 +1110,12 @@ void BvTheory::build_model_tables() {
         if (d > max_arr_depth) max_arr_depth = d;
         consts_by_depth[d].push_back(ci);
     }
+    std::unordered_map<uint32_t, std::vector<size_t>> stores_by_depth;
+    for (size_t ti = 0; ti < array_solver_.stores().size(); ++ti) {
+        uint32_t d = sort_arr_depth(sort_arr_depth, array_solver_.stores()[ti].store_term->sort());
+        if (d > max_arr_depth) max_arr_depth = d;
+        stores_by_depth[d].push_back(ti);
+    }
     std::unordered_map<uint32_t, std::vector<size_t>> selects_by_depth;
     for (size_t si = 0; si < array_solver_.selects().size(); ++si) {
         uint32_t d = sort_arr_depth(sort_arr_depth, array_solver_.selects()[si].arr_term->sort());
@@ -1132,13 +1138,60 @@ void BvTheory::build_model_tables() {
 
     // Depths 1..max_arr_depth: build array models strictly bottom-up
     std::unordered_map<uint32_t, Term*> rep_def;
+    std::unordered_map<uint32_t, Term*> rep_exact;
     std::unordered_map<uint32_t, std::vector<std::pair<Term*, Term*>>> arr_cls_entries;
     for (uint32_t d = 1; d <= max_arr_depth; ++d) {
+        std::vector<uint32_t> exact_q;
         if (auto cit = consts_by_depth.find(d); cit != consts_by_depth.end()) {
             for (size_t ci : cit->second) {
                 const auto& ce = array_solver_.consts()[ci];
-                uint32_t r = uf_find(opaque_id_.at(ce.const_term));
-                rep_def[r] = eval_term_rec(ce.val_term, empty);
+                auto id_it = opaque_id_.find(ce.const_term);
+                if (id_it == opaque_id_.end()) continue;
+                uint32_t r = uf_find(id_it->second);
+                Term* dv = eval_term_rec(ce.val_term, empty);
+                rep_def[r] = dv;
+                Sort* rs = ce.const_term->sort()->real_sort();
+                Term* c_arr = th_.term(th_.get_const_array_fun(rs), dv);
+                if (rep_exact.emplace(r, c_arr).second) {
+                    exact_q.push_back(r);
+                }
+            }
+        }
+        // Propagate exact array values from const classes through store edges (O(N) BFS)
+        // so classes containing e.g. `(store (const 1) 1 16)` retain their true default value
+        // instead of falling back to `default_value(es)` with sampled select overrides.
+        if (!exact_q.empty()) {
+            if (auto st_it = stores_by_depth.find(d); st_it != stores_by_depth.end()) {
+                std::unordered_map<uint32_t, std::vector<size_t>> stores_by_base_rep;
+                for (size_t ti : st_it->second) {
+                    const auto& st = array_solver_.stores()[ti];
+                    auto bid = opaque_id_.find(st.base_term);
+                    if (bid == opaque_id_.end()) continue;
+                    stores_by_base_rep[uf_find(bid->second)].push_back(ti);
+                }
+                for (size_t qi = 0; qi < exact_q.size(); ++qi) {
+                    uint32_t r_b = exact_q[qi];
+                    auto out_it = stores_by_base_rep.find(r_b);
+                    if (out_it == stores_by_base_rep.end()) continue;
+                    Term* base_v = rep_exact.at(r_b);
+                    Term* base_def = rep_def.at(r_b);
+                    for (size_t ti : out_it->second) {
+                        const auto& st = array_solver_.stores()[ti];
+                        auto sid = opaque_id_.find(st.store_term);
+                        if (sid == opaque_id_.end()) continue;
+                        uint32_t r_s = uf_find(sid->second);
+                        if (rep_exact.count(r_s)) continue;
+                        Term* iv = eval_term_rec(st.idx_term, empty);
+                        Term* ev = eval_term_rec(st.val_term, empty);
+                        Sort* rs = st.store_term->sort()->real_sort();
+                        Term* next_v = values_equal_ext(eval_array_select(base_v, iv), ev)
+                            ? base_v
+                            : th_.term(th_.get_store_fun(rs), std::array<Term*, 3>{base_v, iv, ev});
+                        rep_exact.emplace(r_s, next_v);
+                        rep_def.emplace(r_s, base_def);
+                        exact_q.push_back(r_s);
+                    }
+                }
             }
         }
         if (auto sit = selects_by_depth.find(d); sit != selects_by_depth.end()) {
@@ -1161,6 +1214,10 @@ void BvTheory::build_model_tables() {
             auto ent_it = arr_cls_entries.find(r);
             if (ent_it != arr_cls_entries.end()) {
                 model_arr_entries_[t] = ent_it->second;
+            }
+            if (auto ex_it = rep_exact.find(r); ex_it != rep_exact.end()) {
+                model_opaque_vals_[t] = ex_it->second;
+                continue;
             }
             Term* arr_v = th_.term(th_.get_const_array_fun(rs), def);
             FunctionSymbol* sto_f = th_.get_store_fun(rs);

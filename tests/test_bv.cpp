@@ -901,6 +901,39 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(log.errs.empty(), log.errs.c_str());
     }
 
+    // 11. Nested store-over-const inside outer array self-store retains inner const default
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_AUFBV)
+            (declare-const b1 Bool)
+            (declare-const x5 (_ BitVec 5))
+            (declare-const x6 (_ BitVec 6))
+            (declare-const a7 (Array (_ BitVec 6) (Array (_ BitVec 6) (_ BitVec 5))))
+            (assert (= (store a7 (ite b1 (_ bv46 6) x6)
+                              (store ((as const (Array (_ BitVec 6) (_ BitVec 5))) #b00001) #b000001 x5))
+                       a7))
+            (assert b1)
+            (assert (= x5 (_ bv16 5)))
+            (check-sat)
+            (get-model)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("sat\n") != std::string::npos, "store-over-const nested sat");
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 
