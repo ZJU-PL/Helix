@@ -512,6 +512,7 @@ Term* DiffLogicSolver::evaluate(Term* t) {
             SMTAffineTerm aff = SMTAffineTerm::from_term(t);
             Rational acc = aff.constant();
             for (const auto& se : aff.summands()) {
+                if (se.key == t) return th_.constant(Rational::zero(), t->sort());
                 Term* v = evaluate(se.key);
                 if (!v || !v->is_constant()) return th_.constant(Rational::zero(), t->sort());
                 acc = acc.add(se.value.mul(v->as_const()->rational()));
@@ -736,15 +737,18 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions, bool is_int) 
     };
 
     auto encode = [&](auto&& self, Term* t) -> Literal {
+        if (!t) return Literal();
         if (t == th_.true_term()) return true_lit;
         if (t == th_.false_term()) return false_lit;
+        if (t->is_annotated()) return self(self, t->as_annot()->subterm());
         if (auto it = lit_cache.find(t); it != lit_cache.end()) return it->second;
         if (t->is_application()) {
             auto* app = t->as_app();
             std::string_view nm = app->function()->name();
             auto ps = app->parameters();
             if (nm == smtlib::NOT && ps.size() == 1) {
-                return self(self, ps[0]).negate();
+                Literal sub = self(self, ps[0]);
+                return sub.is_null() ? Literal() : sub.negate();
             }
             if (app->function()->is_uninterpreted() && ps.empty()) {
                 Literal l = eng.create_bool_var(t)->get_pos_lit();
@@ -752,11 +756,18 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions, bool is_int) 
                 return l;
             }
             if (nm == smtlib::AND) {
+                if (ps.empty()) return true_lit;
+                std::vector<Literal> cls;
+                cls.reserve(ps.size());
+                for (Term* c : ps) {
+                    Literal cl = self(self, c);
+                    if (cl.is_null()) return Literal();
+                    cls.push_back(cl);
+                }
                 Literal p = eng.create_bool_var(t)->get_pos_lit();
                 lit_cache[t] = p;
                 std::vector<Literal> big{p};
-                for (Term* c : ps) {
-                    Literal cl = self(self, c);
+                for (Literal cl : cls) {
                     eng.add_formula_clause({p.negate(), cl});
                     big.push_back(cl.negate());
                 }
@@ -764,11 +775,18 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions, bool is_int) 
                 return p;
             }
             if (nm == smtlib::OR) {
+                if (ps.empty()) return false_lit;
+                std::vector<Literal> cls;
+                cls.reserve(ps.size());
+                for (Term* c : ps) {
+                    Literal cl = self(self, c);
+                    if (cl.is_null()) return Literal();
+                    cls.push_back(cl);
+                }
                 Literal p = eng.create_bool_var(t)->get_pos_lit();
                 lit_cache[t] = p;
                 std::vector<Literal> big{p.negate()};
-                for (Term* c : ps) {
-                    Literal cl = self(self, c);
+                for (Literal cl : cls) {
                     eng.add_formula_clause({p, cl.negate()});
                     big.push_back(cl);
                 }
@@ -776,26 +794,33 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions, bool is_int) 
                 return p;
             }
             if (nm == smtlib::IMPLIES && ps.size() >= 2) {
+                std::vector<Literal> lits;
+                lits.reserve(ps.size());
+                for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                    Literal al = self(self, ps[i]);
+                    if (al.is_null()) return Literal();
+                    lits.push_back(al.negate());
+                }
+                Literal cl = self(self, ps.back());
+                if (cl.is_null()) return Literal();
+                lits.push_back(cl);
                 Literal p = eng.create_bool_var(t)->get_pos_lit();
                 lit_cache[t] = p;
                 std::vector<Literal> big{p.negate()};
-                for (size_t i = 0; i + 1 < ps.size(); ++i) {
-                    Literal al = self(self, ps[i]).negate();
-                    eng.add_formula_clause({p, al.negate()});
-                    big.push_back(al);
+                for (Literal l : lits) {
+                    eng.add_formula_clause({p, l.negate()});
+                    big.push_back(l);
                 }
-                Literal cl = self(self, ps.back());
-                eng.add_formula_clause({p, cl.negate()});
-                big.push_back(cl);
                 eng.add_formula_clause(std::move(big));
                 return p;
             }
             if (nm == smtlib::ITE && ps.size() == 3) {
-                Literal p = eng.create_bool_var(t)->get_pos_lit();
-                lit_cache[t] = p;
                 Literal c = self(self, ps[0]);
                 Literal tl = self(self, ps[1]);
                 Literal el = self(self, ps[2]);
+                if (c.is_null() || tl.is_null() || el.is_null()) return Literal();
+                Literal p = eng.create_bool_var(t)->get_pos_lit();
+                lit_cache[t] = p;
                 eng.add_formula_clause({p.negate(), c.negate(), tl});
                 eng.add_formula_clause({p.negate(), c, el});
                 eng.add_formula_clause({p, c.negate(), tl.negate()});
@@ -803,9 +828,16 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions, bool is_int) 
                 return p;
             }
             if (nm == smtlib::XOR && ps.size() >= 2) {
-                Literal acc = self(self, ps[0]);
-                for (size_t i = 1; i < ps.size(); ++i) {
-                    Literal b = self(self, ps[i]);
+                std::vector<Literal> lits;
+                lits.reserve(ps.size());
+                for (Term* c : ps) {
+                    Literal l = self(self, c);
+                    if (l.is_null()) return Literal();
+                    lits.push_back(l);
+                }
+                Literal acc = lits[0];
+                for (size_t i = 1; i < lits.size(); ++i) {
+                    Literal b = lits[i];
                     Literal p = eng.create_bool_var(nullptr)->get_pos_lit();
                     eng.add_formula_clause({p.negate(), acc.negate(), b.negate()});
                     eng.add_formula_clause({p.negate(), acc, b});
@@ -817,28 +849,40 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions, bool is_int) 
                 return acc;
             }
             if (nm == smtlib::EQUALS && ps.size() >= 2 && ps[0]->sort()->is_bool_sort()) {
+                std::vector<Literal> lits;
+                lits.reserve(ps.size());
+                for (Term* c : ps) {
+                    Literal l = self(self, c);
+                    if (l.is_null()) return Literal();
+                    lits.push_back(l);
+                }
                 Literal p = eng.create_bool_var(t)->get_pos_lit();
                 lit_cache[t] = p;
                 std::vector<Literal> big{p};
-                for (size_t i = 0; i + 1 < ps.size(); ++i) {
-                    Literal a = self(self, ps[i]);
-                    Literal b = self(self, ps[i + 1]);
-                    Literal e = (ps.size() == 2) ? p : eng.create_bool_var(nullptr)->get_pos_lit();
+                for (size_t i = 0; i + 1 < lits.size(); ++i) {
+                    Literal a = lits[i];
+                    Literal b = lits[i + 1];
+                    Literal e = (lits.size() == 2) ? p : eng.create_bool_var(nullptr)->get_pos_lit();
                     eng.add_formula_clause({e.negate(), a.negate(), b});
                     eng.add_formula_clause({e.negate(), a, b.negate()});
                     eng.add_formula_clause({e, a.negate(), b.negate()});
                     eng.add_formula_clause({e, a, b});
-                    if (ps.size() > 2) {
+                    if (lits.size() > 2) {
                         eng.add_formula_clause({p.negate(), e});
                         big.push_back(e.negate());
                     }
                 }
-                if (ps.size() > 2) eng.add_formula_clause(std::move(big));
+                if (lits.size() > 2) eng.add_formula_clause(std::move(big));
                 return p;
             }
-            if (nm == smtlib::DISTINCT && ps.size() == 2 && ps[0]->sort()->is_bool_sort()) {
+            if (nm == smtlib::DISTINCT && ps.size() >= 2 && ps[0]->sort()->is_bool_sort()) {
+                if (ps.size() >= 3) {
+                    // Pigeonhole over Bool {false, true}
+                    return false_lit;
+                }
                 Literal a = self(self, ps[0]);
                 Literal b = self(self, ps[1]);
+                if (a.is_null() || b.is_null()) return Literal();
                 Literal p = eng.create_bool_var(t)->get_pos_lit();
                 lit_cache[t] = p;
                 eng.add_formula_clause({p.negate(), a.negate(), b.negate()});
@@ -848,50 +892,68 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions, bool is_int) 
                 return p;
             }
             if ((nm == smtlib::LEQ || nm == smtlib::LT || nm == smtlib::GEQ ||
-                 nm == smtlib::GT || nm == smtlib::EQUALS) && ps.size() == 2 &&
+                 nm == smtlib::GT || nm == smtlib::EQUALS) && ps.size() >= 2 &&
                 ps[0]->sort()->is_numeric_sort()) {
-                std::vector<DlEdgeSpec> sp;
-                bool ta = false, un = false;
-                parse_dl_atom(ps[0], ps[1], nm, is_int, var_ids, id_to_var, sp, ta, un);
-                if (ta) return true_lit;
-                if (un) return false_lit;
-                if (sp.size() == 1) {
-                    Literal l = mk_edge_lit(sp[0]);
-                    lit_cache[t] = l;
-                    return l;
+                std::vector<Literal> conj;
+                for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                    std::vector<DlEdgeSpec> sp;
+                    bool ta = false, un = false;
+                    if (!parse_dl_atom(ps[i], ps[i + 1], nm, is_int, var_ids, id_to_var, sp, ta, un)) {
+                        return Literal();
+                    }
+                    if (un) return false_lit;
+                    if (ta) continue;
+                    for (const auto& es : sp) conj.push_back(mk_edge_lit(es));
                 }
-                Literal l0 = mk_edge_lit(sp[0]);
-                Literal l1 = mk_edge_lit(sp[1]);
-                Literal p = eng.create_bool_var(t)->get_pos_lit();
-                lit_cache[t] = p;
-                eng.add_formula_clause({p.negate(), l0});
-                eng.add_formula_clause({p.negate(), l1});
-                eng.add_formula_clause({p, l0.negate(), l1.negate()});
-                return p;
-            }
-            if (nm == smtlib::DISTINCT && ps.size() >= 2 && ps[0]->sort()->is_numeric_sort()) {
+                if (conj.empty()) return true_lit;
+                if (conj.size() == 1) {
+                    lit_cache[t] = conj[0];
+                    return conj[0];
+                }
                 Literal p = eng.create_bool_var(t)->get_pos_lit();
                 lit_cache[t] = p;
                 std::vector<Literal> big{p};
+                for (Literal l : conj) {
+                    eng.add_formula_clause({p.negate(), l});
+                    big.push_back(l.negate());
+                }
+                eng.add_formula_clause(std::move(big));
+                return p;
+            }
+            if (nm == smtlib::DISTINCT && ps.size() >= 2 && ps[0]->sort()->is_numeric_sort()) {
+                std::vector<std::vector<DlEdgeSpec>> pairs;
+                bool always_false = false;
                 for (size_t i = 0; i < ps.size(); ++i) {
                     for (size_t j = i + 1; j < ps.size(); ++j) {
                         std::vector<DlEdgeSpec> sp;
                         bool ta = false, un = false;
-                        parse_dl_atom(ps[i], ps[j], smtlib::EQUALS, is_int, var_ids, id_to_var, sp, ta, un);
+                        if (!parse_dl_atom(ps[i], ps[j], smtlib::EQUALS, is_int, var_ids, id_to_var, sp, ta, un)) {
+                            return Literal();
+                        }
                         if (ta) {
-                            eng.add_formula_clause({p.negate()});
-                            return p;
+                            always_false = true;
+                            break;
                         }
                         if (un) continue;
-                        Literal l0 = mk_edge_lit(sp[0]);
-                        Literal l1 = mk_edge_lit(sp[1]);
-                        Literal d = eng.create_bool_var(nullptr)->get_pos_lit();
-                        eng.add_formula_clause({d.negate(), l0.negate(), l1.negate()});
-                        eng.add_formula_clause({d, l0});
-                        eng.add_formula_clause({d, l1});
-                        eng.add_formula_clause({p.negate(), d});
-                        big.push_back(d.negate());
+                        if (sp.size() != 2) return Literal();
+                        pairs.push_back(std::move(sp));
                     }
+                    if (always_false) break;
+                }
+                if (always_false) return false_lit;
+                if (pairs.empty()) return true_lit;
+                Literal p = eng.create_bool_var(t)->get_pos_lit();
+                lit_cache[t] = p;
+                std::vector<Literal> big{p};
+                for (const auto& sp : pairs) {
+                    Literal l0 = mk_edge_lit(sp[0]);
+                    Literal l1 = mk_edge_lit(sp[1]);
+                    Literal d = eng.create_bool_var(nullptr)->get_pos_lit();
+                    eng.add_formula_clause({d.negate(), l0.negate(), l1.negate()});
+                    eng.add_formula_clause({d, l0});
+                    eng.add_formula_clause({d, l1});
+                    eng.add_formula_clause({p.negate(), d});
+                    big.push_back(d.negate());
                 }
                 eng.add_formula_clause(std::move(big));
                 return p;
