@@ -1,3 +1,6 @@
+.codex
+.claude
+.cache
 # Build directories
 build/
 build-*/

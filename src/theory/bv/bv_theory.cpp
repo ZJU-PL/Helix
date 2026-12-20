@@ -887,6 +887,7 @@ bool BvTheory::refine_model() {
             std::string(prefix) + std::to_string(fresh_ctr_++), {}, s);
         return th_.term(df);
     };
+    ctx.mk_bv_const = [this](const BigInt& v, uint32_t w) { return mk_bv_const(v, w); };
     ctx.eval_term = [this](Term* t) { LetEnv empty; return eval_term_rec(t, empty); };
     ctx.mark_added = [&]() { added = true; };
 

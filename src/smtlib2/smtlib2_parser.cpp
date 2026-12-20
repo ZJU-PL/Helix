@@ -632,6 +632,13 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 expect(lex, TokKind::RParen, "')'");
                 script_.declare_fun(name, {}, ret);
                 print_success();
+            } else if (c == "define-const") {
+                std::string name = expect_symbol(lex, "constant name");
+                Sort* ret = parse_sort(lex, {});
+                Term* body = parse_term(lex);
+                expect(lex, TokKind::RParen, "')'");
+                script_.define_fun(name, {}, ret, body);
+                print_success();
             } else if (c == "define-fun") {
                 std::string name = expect_symbol(lex, "function name");
                 auto vars = parse_sorted_var_list(lex);
@@ -1043,6 +1050,9 @@ Sort* SMTLIB2Parser::resolve_sort_app(const std::string& name,
         auto it = sort_params.find(name);
         if (it != sort_params.end()) return it->second;
     }
+    if (!script_.theory().has_logic()) {
+        script_.set_logic("ALL");
+    }
     std::vector<std::string_view> idx_sv(indices.begin(), indices.end());
     return script_.theory().get_sort(name, idx_sv, args);
 }
@@ -1190,6 +1200,66 @@ Term* SMTLIB2Parser::parse_term(Lexer& lex) {
         return false;
     };
 
+    auto build_parsed_app = [&](std::string_view fname,
+                                std::span<const std::string_view> idx_sv,
+                                Sort* as_sort,
+                                std::span<Term* const> args) -> Term* {
+        if (idx_sv.empty() && !as_sort && !th.lookup_declared_fun(fname)) {
+            if (args.size() == 1 && args[0]->sort()->is_bitvec_sort()) {
+                Term* x = args[0];
+                uint32_t w = x->sort()->bitvec_width();
+                if (fname == "bvredor") {
+                    if (w == 1) return x;
+                    return th.mk_ite(th.mk_eq(x, th.bitvec_const(BigInt(0), w)),
+                                     th.bitvec_const(BigInt(0), 1), th.bitvec_const(BigInt(1), 1));
+                }
+                if (fname == "bvredand") {
+                    if (w == 1) return x;
+                    return th.mk_ite(th.mk_eq(x, th.bitvec_const(BigInt::pow2(w) - BigInt(1), w)),
+                                     th.bitvec_const(BigInt(1), 1), th.bitvec_const(BigInt(0), 1));
+                }
+                if (fname == "bvredxor") {
+                    if (w == 1) return x;
+                    std::string s0 = "0";
+                    std::string_view idx0[2] = {s0, s0};
+                    Term* xa[1] = {x};
+                    Term* acc = th.term("extract", idx0, nullptr, xa);
+                    for (uint32_t bi = 1; bi < w; ++bi) {
+                        std::string si = std::to_string(bi);
+                        std::string_view idxi[2] = {si, si};
+                        Term* b = th.term("extract", idxi, nullptr, xa);
+                        Term* pair[2] = {acc, b};
+                        acc = th.term("bvxor", {}, nullptr, pair);
+                    }
+                    return acc;
+                }
+                if (fname == "bvinc" || fname == "bvdec") {
+                    Term* pair[2] = {x, th.bitvec_const(BigInt(1), w)};
+                    return th.term(fname == "bvinc" ? "bvadd" : "bvsub", {}, nullptr, pair);
+                }
+            } else if (args.size() == 2 && args[0]->sort()->is_bitvec_sort() &&
+                       args[1]->sort()->is_bitvec_sort() &&
+                       (fname == "bvrol" || fname == "bvror")) {
+                Term* x = args[0];
+                Term* y = args[1];
+                uint32_t w = x->sort()->bitvec_width();
+                if (w == 1) return x;
+                Term* wc = th.bitvec_const(BigInt(w), w);
+                Term* yp[2] = {y, wc};
+                Term* sh = th.term("bvurem", {}, nullptr, yp);
+                Term* sp[2] = {wc, sh};
+                Term* rsh = th.term("bvsub", {}, nullptr, sp);
+                Term* p1[2] = {x, sh};
+                Term* p2[2] = {x, rsh};
+                Term* l = th.term(fname == "bvrol" ? "bvshl" : "bvlshr", {}, nullptr, p1);
+                Term* r = th.term(fname == "bvrol" ? "bvlshr" : "bvshl", {}, nullptr, p2);
+                Term* op[2] = {l, r};
+                return th.term("bvor", {}, nullptr, op);
+            }
+        }
+        return th.term(fname, idx_sv, as_sort, args);
+    };
+
     auto finish_term = [&](Term* t) -> Term* {
         while (!stack.empty()) {
             Frame& f = stack.back();
@@ -1200,7 +1270,7 @@ Term* SMTLIB2Parser::parse_term(Lexer& lex) {
                 Frame done = std::move(f);
                 stack.pop_back();
                 std::vector<std::string_view> idx_sv(done.indices.begin(), done.indices.end());
-                t = th.term(done.fname, idx_sv, done.as_sort, done.args);
+                t = build_parsed_app(done.fname, idx_sv, done.as_sort, done.args);
             } else if (f.kind == Frame::Kind::LetVal) {
                 expect(lex, TokKind::RParen, "')'");
                 f.vars.push_back(th.create_term_variable(f.cur_var_name, t->sort()));
@@ -1582,6 +1652,39 @@ Term* SMTLIB2Parser::parse_term_list_head(Lexer& lex) {
     }
     expect(lex, TokKind::RParen, "')'");
     std::vector<std::string_view> idx_sv(indices.begin(), indices.end());
+    if (idx_sv.empty() && !as_sort && !th.lookup_declared_fun(fname)) {
+        if (args.size() == 1 && args[0]->sort()->is_bitvec_sort() &&
+            (fname == "bvredor" || fname == "bvredand" || fname == "bvredxor" ||
+             fname == "bvinc" || fname == "bvdec")) {
+            Term* x = args[0];
+            uint32_t w = x->sort()->bitvec_width();
+            if (fname == "bvredor") {
+                return w == 1 ? x : th.mk_ite(th.mk_eq(x, th.bitvec_const(BigInt(0), w)),
+                                              th.bitvec_const(BigInt(0), 1), th.bitvec_const(BigInt(1), 1));
+            }
+            if (fname == "bvredand") {
+                return w == 1 ? x : th.mk_ite(th.mk_eq(x, th.bitvec_const(BigInt::pow2(w) - BigInt(1), w)),
+                                              th.bitvec_const(BigInt(1), 1), th.bitvec_const(BigInt(0), 1));
+            }
+            if (fname == "bvredxor") {
+                if (w == 1) return x;
+                std::string s0 = "0";
+                std::string_view idx0[2] = {s0, s0};
+                Term* xa[1] = {x};
+                Term* acc = th.term("extract", idx0, nullptr, xa);
+                for (uint32_t bi = 1; bi < w; ++bi) {
+                    std::string si = std::to_string(bi);
+                    std::string_view idxi[2] = {si, si};
+                    Term* b = th.term("extract", idxi, nullptr, xa);
+                    Term* pair[2] = {acc, b};
+                    acc = th.term("bvxor", {}, nullptr, pair);
+                }
+                return acc;
+            }
+            Term* pair[2] = {x, th.bitvec_const(BigInt(1), w)};
+            return th.term(fname == "bvinc" ? "bvadd" : "bvsub", {}, nullptr, pair);
+        }
+    }
     return th.term(fname, idx_sv, as_sort, args);
 }
 

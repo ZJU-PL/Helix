@@ -103,6 +103,7 @@ struct BvRefinementCtx {
     std::function<bool(AigLit)> sat_value;
     std::function<const std::vector<Term*>&()> opaque_terms;
     std::function<Term*(Sort*, std::string_view)> fresh_witness;
+    std::function<Term*(const BigInt&, uint32_t)> mk_bv_const;
     std::function<Term*(Term*)> eval_term;
     std::function<void()> mark_added;
 };

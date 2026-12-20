@@ -142,14 +142,81 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
         }
     }
 
-    // 3. Store-class equality consistency (handles array equalities with zero user `select`s)
-    if (!store_by_rep.empty()) {
+    // 3. Store-class equality consistency (handles array equalities with zero user `select`s,
+    //    store-chain-over-const Pigeonhole lemmas, inner unshadowed store indices, and upward
+    //    read-over-write propagation across active store equivalence classes).
+    if (!store_by_rep.empty() || const_apps_.size() >= 2) {
         std::unordered_map<uint32_t, size_t> rep_member_count;
         for (Term* ot : ctx.opaque_terms()) {
             if (ot->sort()->is_array_sort()) {
                 ++rep_member_count[ctx.opaque_rep(ot)];
             }
         }
+        std::unordered_map<uint32_t, std::unordered_set<BvValKey, BvValKeyHash>> sel_rep_keys;
+        for (const auto& [ar, sis] : sel_by_rep) {
+            auto& ks = sel_rep_keys[ar];
+            ks.reserve(sis.size() * 2 + 1);
+            for (size_t si : sis) ks.insert(ctx.val_key(select_apps_[si].idx_term));
+        }
+
+        auto trace_const_chain = [&](Term* start, std::vector<Term*>& out_idxs) -> Term* {
+            Term* cur = start;
+            for (int hops = 0; hops < 256; ++hops) {
+                if (cur->is_application() && cur->as_app()->function()->name() == smtlib::CONST_SYM &&
+                    cur->as_app()->num_params() == 1) {
+                    return cur->as_app()->param(0);
+                }
+                auto smit = store_idx_map.find(cur);
+                if (smit == store_idx_map.end()) return nullptr;
+                out_idxs.push_back(store_apps_[smit->second].idx_term);
+                cur = store_apps_[smit->second].base_term;
+            }
+            return nullptr;
+        };
+
+        auto emit_const_chain_pair = [&](Term* t1, Term* d1, const std::vector<Term*>& idxs1,
+                                         Term* t2, Term* d2, const std::vector<Term*>& idxs2) {
+            if (!t1->sort()->equals_sort(t2->sort())) return;
+            if (ctx.term_equal_now(d1, d2)) return;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> uniq;
+            uniq.reserve((idxs1.size() + idxs2.size()) * 2 + 1);
+            for (Term* ix : idxs1) uniq.insert(ix);
+            for (Term* ix : idxs2) uniq.insert(ix);
+            Sort* idx_s = t1->sort()->real_sort()->args()[0]->real_sort();
+            bool has_free_idx = !idx_s->is_bitvec_sort() || idx_s->bitvec_width() >= 63 ||
+                                uniq.size() < (1ULL << idx_s->bitvec_width());
+            if (has_free_idx) {
+                std::vector<AigLit> cl;
+                ctx.explain_opaque_eq(t1, t2, cl);
+                cl.push_back(ctx.mk_term_eq_encoded(d1, d2));
+                ctx.emit(cl);
+            } else if (idx_s->bitvec_width() <= 6 && ctx.mk_bv_const) {
+                uint32_t w = idx_s->bitvec_width();
+                uint64_t dom = 1ULL << w;
+                size_t prev_sel = select_apps_.size();
+                for (uint64_t k = 0; k < dom; ++k) {
+                    Term* kc = ctx.mk_bv_const(BigInt(k), w);
+                    (void)ctx.get_or_create_select_term(t1, kc);
+                    (void)ctx.get_or_create_select_term(t2, kc);
+                }
+                if (select_apps_.size() > prev_sel) ctx.mark_added();
+            }
+        };
+
+        // 3a. Direct const-vs-const equalities in the same class
+        for (const auto& [ar, cis] : const_by_rep) {
+            if (cis.size() < 2) continue;
+            std::vector<Term*> empty_idxs;
+            for (size_t a_i = 0; a_i < cis.size(); ++a_i) {
+                const ConstEntry c1 = const_apps_[cis[a_i]];
+                for (size_t b_i = a_i + 1; b_i < cis.size(); ++b_i) {
+                    const ConstEntry c2 = const_apps_[cis[b_i]];
+                    emit_const_chain_pair(c1.const_term, c1.val_term, empty_idxs,
+                                          c2.const_term, c2.val_term, empty_idxs);
+                }
+            }
+        }
+
         for (const auto& [ar, stis] : store_by_rep) {
             ctx.check_timeout();
             if (rep_member_count[ar] < 2) continue;
@@ -168,6 +235,28 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                     }
                 }
             }
+            // 3b. Store-chain-over-const Pigeonhole consistency (vs consts and vs other store chains)
+            if (!const_apps_.empty()) {
+                struct ConstChain { Term* arr; Term* def_val; std::vector<Term*> idxs; };
+                std::vector<ConstChain> chains;
+                if (auto cit = const_by_rep.find(ar); cit != const_by_rep.end()) {
+                    for (size_t ci : cit->second) {
+                        chains.push_back({const_apps_[ci].const_term, const_apps_[ci].val_term, {}});
+                    }
+                }
+                for (size_t ti : stis) {
+                    std::vector<Term*> idxs;
+                    if (Term* dv = trace_const_chain(store_apps_[ti].store_term, idxs)) {
+                        chains.push_back({store_apps_[ti].store_term, dv, std::move(idxs)});
+                    }
+                }
+                for (size_t a_i = 0; a_i < chains.size(); ++a_i) {
+                    for (size_t b_i = a_i + 1; b_i < chains.size(); ++b_i) {
+                        emit_const_chain_pair(chains[a_i].arr, chains[a_i].def_val, chains[a_i].idxs,
+                                              chains[b_i].arr, chains[b_i].def_val, chains[b_i].idxs);
+                    }
+                }
+            }
             for (size_t a_i = 0; a_i < stis.size(); ++a_i) {
                 const StoreEntry st1 = store_apps_[stis[a_i]];
                 for (size_t b_i = a_i + 1; b_i < stis.size(); ++b_i) {
@@ -183,6 +272,7 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                     }
                 }
             }
+            auto& ar_keys = sel_rep_keys[ar];
             for (size_t ti : stis) {
                 const StoreEntry st = store_apps_[ti];
                 if (ctx.opaque_equal(st.store_term, st.base_term)) {
@@ -199,6 +289,45 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                     size_t prev_sel = select_apps_.size();
                     (void)ctx.get_or_create_select_term(st.store_term, st.idx_term);
                     if (select_apps_.size() > prev_sel) ctx.mark_added();
+                }
+                if (select_apps_.size() >= 20000) continue;
+                // 3c. Propagate unshadowed inner store indices AND upward selects from base chains
+                std::unordered_set<BvValKey, BvValKeyHash> shadowed;
+                shadowed.insert(ctx.val_key(st.idx_term));
+                std::vector<Term*> skipped_idxs;
+                skipped_idxs.push_back(st.idx_term);
+                Term* cur = st.base_term;
+                for (int hops = 0; hops < 64 && select_apps_.size() < 20000; ++hops) {
+                    if (auto bsit = sel_by_rep.find(ctx.opaque_rep(cur)); bsit != sel_by_rep.end()) {
+                        for (size_t si : bsit->second) {
+                            const SelectEntry se = select_apps_[si];
+                            if (!se.arr_term->sort()->equals_sort(st.store_term->sort())) continue;
+                            const BvValKey& jk = ctx.val_key(se.idx_term);
+                            if (shadowed.count(jk)) continue;
+                            if (!ar_keys.insert(jk).second) continue;
+                            size_t prev_sel = select_apps_.size();
+                            Term* s_up = ctx.get_or_create_select_term(st.store_term, se.idx_term);
+                            if (select_apps_.size() > prev_sel) ctx.mark_added();
+                            if (!ctx.term_equal_now(s_up, se.sel_term)) {
+                                std::vector<AigLit> cl;
+                                ctx.explain_opaque_eq(cur, se.arr_term, cl);
+                                for (Term* sk : skipped_idxs) cl.push_back(ctx.mk_term_eq_encoded(se.idx_term, sk));
+                                cl.push_back(ctx.mk_term_eq_encoded(s_up, se.sel_term));
+                                ctx.emit(cl);
+                            }
+                        }
+                    }
+                    auto smit = store_idx_map.find(cur);
+                    if (smit == store_idx_map.end()) break;
+                    const StoreEntry st2 = store_apps_[smit->second];
+                    const BvValKey& ik = ctx.val_key(st2.idx_term);
+                    if (shadowed.insert(ik).second && ar_keys.insert(ik).second) {
+                        size_t prev_sel = select_apps_.size();
+                        (void)ctx.get_or_create_select_term(st.store_term, st2.idx_term);
+                        if (select_apps_.size() > prev_sel) ctx.mark_added();
+                    }
+                    skipped_idxs.push_back(st2.idx_term);
+                    cur = st2.base_term;
                 }
             }
         }

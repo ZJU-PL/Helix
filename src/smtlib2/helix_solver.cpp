@@ -75,6 +75,13 @@ bool HelixSolver::can_use_fast_bv() const {
         return false;
     }
     const Logics& l = theory_.logic();
+    if (l.name() == "ALL") {
+        // Defer ALL-logic scripts until check-sat inspects whether assertions are pure BV/ABV/UFBV.
+        if (options_.produce_unsat_cores() || options_.produce_unsat_assumptions()) {
+            return false;
+        }
+        return true;
+    }
     if (l.is_arithmetic() || l.is_datatype()) return false;
     if (l.is_quantified() && (options_.produce_unsat_cores() || options_.produce_unsat_assumptions())) {
         return false;
@@ -369,7 +376,70 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     timeout_.reset_cancel();
     timeout_.set_timeout_ms(options_.timeout_ms());
 
-    if (bv_deferred_ && can_use_fast_bv()) {
+    auto all_logic_is_pure_bv = [&]() -> bool {
+        if (theory_.logic().name() != "ALL") return true;
+        if (assertions_.empty() && (!has_assumptions || assumptions.empty())) return false;
+        bool saw_bv = false;
+        bool saw_quant = false;
+        bool bad = false;
+        std::unordered_set<const Sort*> visited_sorts;
+        auto check_sort = [&](auto&& self, const Sort* s) -> void {
+            if (!s || bad) return;
+            const Sort* rs = s->real_sort();
+            if (!visited_sorts.insert(rs).second) return;
+            if (rs->is_bitvec_sort()) { saw_bv = true; return; }
+            if (rs->is_int_sort() || rs->is_real_sort() || rs->is_datatype_sort()) {
+                bad = true;
+                return;
+            }
+            for (const Sort* arg : rs->args()) self(self, arg);
+        };
+        std::unordered_set<const Term*> visited;
+        std::vector<const Term*> stk;
+        for (Term* t : assertions_) stk.push_back(t);
+        if (has_assumptions) for (Term* t : assumptions) stk.push_back(t);
+        while (!stk.empty() && !bad) {
+            const Term* t = stk.back();
+            stk.pop_back();
+            if (!t || !visited.insert(t).second) continue;
+            check_sort(check_sort, t->sort());
+            if (bad) break;
+            if (t->is_annotated()) {
+                stk.push_back(t->as_annot()->subterm());
+            } else if (t->is_let()) {
+                for (Term* v : t->as_let()->values()) stk.push_back(v);
+                stk.push_back(t->as_let()->subterm());
+            } else if (t->is_quantified()) {
+                saw_quant = true;
+                for (TermVariable* tv : t->as_quant()->variables()) check_sort(check_sort, tv->sort());
+                stk.push_back(t->as_quant()->subformula());
+            } else if (t->is_application()) {
+                const auto* app = t->as_app();
+                const FunctionSymbol* fn = app->function();
+                std::string_view nm = fn->name();
+                if (nm == smtlib::BV2NAT || nm == smtlib::UBV_TO_INT ||
+                    nm == smtlib::SBV_TO_INT || nm == smtlib::NAT2BV ||
+                    nm == "int2bv" || nm == "int_to_bv") {
+                    bad = true;
+                    break;
+                }
+                check_sort(check_sort, fn->return_sort());
+                for (const Sort* ps : fn->param_sorts()) check_sort(check_sort, ps);
+                if (fn->is_defined() && fn->definition()) stk.push_back(fn->definition());
+                for (Term* p : app->parameters()) stk.push_back(p);
+            } else if (t->is_match()) {
+                bad = true;
+                break;
+            }
+        }
+        if (bad || !saw_bv) return false;
+        if (saw_quant && (options_.produce_unsat_cores() || options_.produce_unsat_assumptions())) {
+            return false;
+        }
+        return true;
+    };
+
+    if (bv_deferred_ && can_use_fast_bv() && all_logic_is_pure_bv()) {
         bv_unsat_core_active_ = false;
         bv_unsat_assump_active_ = false;
         bv_quant_unsat_core_active_ = false;
