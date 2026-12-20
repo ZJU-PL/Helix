@@ -169,7 +169,7 @@ private:
     ProofMode proof_level_ = ProofMode::NONE;
     AvailableTransformations proof_trans_ = AvailableTransformations::NONE;
     InstantiationMethod inst_method_ = InstantiationMethod::E_MATCHING_CONFLICT;
-    std::string sat_solver_ = "builtin";
+    std::string sat_solver_ = "auto";
 };
 
 } // namespace helix

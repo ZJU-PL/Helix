@@ -59,7 +59,7 @@ void OptionMap::init_defaults() {
     resource_limit_ = 0;
     random_seed_ = 11350294LL;
     verbosity_ = LogProxy::LOGLEVEL_INFO;
-    sat_solver_ = "builtin";
+    sat_solver_ = "auto";
     logger_.set_loglevel(verbosity_);
     check_type_ = CheckType::FULL;
     simplify_check_type_ = CheckType::QUICK;
