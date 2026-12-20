@@ -6,6 +6,7 @@
 #include "theory/linar/linar_solve.hpp"
 #include "theory/quant/dawg.hpp"
 #include "theory/quant/ematching.hpp"
+#include "util/uint_learner.hpp"
 
 #include <unordered_map>
 #include <unordered_set>
@@ -36,6 +37,10 @@ public:
     void set_propagate_unknown_aux(bool v) noexcept { propagate_unknown_aux_ = v; }
     void set_instantiation_method(uint8_t m) noexcept { inst_method_ = m; }
     uint8_t instantiation_method() const noexcept { return inst_method_; }
+    void set_rl_order(bool enabled) noexcept { rl_order_ = enabled; }
+    bool rl_order() const noexcept { return rl_order_; }
+    const UintLearner& cnstr_learner() const noexcept { return cnstr_learner_; }
+    const UintLearner& term_learner() const noexcept { return term_learner_; }
 
     // 4-valued DAWG instantiation lattice (matching Java's QuantifierTheory options)
     static constexpr uint8_t DAWG_SKIP = 0;
@@ -62,6 +67,15 @@ public:
     Clause* get_unit_clause(Literal) override { return nullptr; }
     Literal get_suggestion() override { return Literal(); }
     int check_completeness() override;
+    void increased_decide_level(int level) override { last_decide_level_ = level; }
+    void decreased_decide_level(int level) override {
+        if (rl_order_ && level < last_decide_level_) {
+            double r = static_cast<double>(last_decide_level_ - level) * 15.0;
+            cnstr_learner_.add_reward(r);
+            term_learner_.add_reward(r);
+        }
+        last_decide_level_ = level;
+    }
     void push() override;
     void pop() override;
     void backtrack_all() override;
@@ -156,6 +170,10 @@ private:
     bool mbqi_verified_ = false;
     uint32_t mbqi_rounds_ = 0;
     uint32_t mbqi_cegar_total_ = 0;
+    bool rl_order_ = false;
+    UintLearner cnstr_learner_;
+    UintLearner term_learner_{0x13579bdfu};
+    int32_t last_decide_level_ = 0;
 };
 
 } // namespace helix

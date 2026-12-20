@@ -2,6 +2,7 @@
 
 #include "theory/cclosure/cclosure.hpp"
 #include "theory/quant/dawg.hpp"
+#include "util/uint_learner.hpp"
 
 #include <cstdint>
 #include <unordered_map>
@@ -41,6 +42,7 @@ struct EMatchingProgram {
 
 struct EMatchResult {
     std::vector<CCTerm*> rep_tuple;            // representative tuple corresponding to vars
+    std::vector<uint32_t> matched_term_ids;    // ground CCAppTerm IDs matched (populated when term_learner != nullptr)
     std::unordered_map<TermVariable*, Term*> subst;
 };
 
@@ -55,13 +57,16 @@ public:
     // Execute a compiled bytecode program against current CClosure equivalence classes.
     // If `seen_dawg` and `seen_root` are non-null, tuples whose value in the DAWG equals
     // `skip_val` are pruned immediately before entering `out_results`.
+    // If `term_learner` is non-null, candidate ground application terms in FIND/REVERSE/MATCH_CLASS
+    // are prioritized using the learner's epsilon-greedy Q-value ordering.
     static void execute(CClosure& cc,
                         const EMatchingProgram& prog,
                         const Dawg<CCTerm*, uint8_t>* seen_dawg,
                         const Dawg<CCTerm*, uint8_t>::Node* seen_root,
                         uint8_t skip_val,
                         size_t max_results,
-                        std::vector<EMatchResult>& out_results);
+                        std::vector<EMatchResult>& out_results,
+                        UintLearner* term_learner = nullptr);
 };
 
 } // namespace helix

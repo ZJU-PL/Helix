@@ -98,7 +98,12 @@ Clause* DPLLEngine::make_temp_clause(std::vector<Literal> lits, const ProofNode*
 }
 
 void DPLLEngine::attach_clause(Clause* cls) {
-    if (cls->size() >= 2) {
+    if (cls->size() == 2) {
+        Literal l0 = (*cls)[0];
+        Literal l1 = (*cls)[1];
+        l0.get_atom()->bin_watchers_for_false_lit(l0).push_back({l1, cls});
+        l1.get_atom()->bin_watchers_for_false_lit(l1).push_back({l0, cls});
+    } else if (cls->size() > 2) {
         cls->watcher0().get_atom()->watchers_for_false_lit(cls->watcher0()).push_back(cls);
         cls->watcher1().get_atom()->watchers_for_false_lit(cls->watcher1()).push_back(cls);
     }
@@ -106,7 +111,19 @@ void DPLLEngine::attach_clause(Clause* cls) {
 
 void DPLLEngine::detach_clause(Clause* cls) {
     cls->set_deleted(true);
-    if (cls->size() >= 2) {
+    if (cls->size() == 2) {
+        auto remove_bin = [cls](std::vector<DPLLAtom::BinWatch>& w) {
+            for (size_t i = 0; i < w.size(); ++i) {
+                if (w[i].cls == cls) {
+                    w[i] = w.back();
+                    w.pop_back();
+                    return;
+                }
+            }
+        };
+        remove_bin((*cls)[0].get_atom()->bin_watchers_for_false_lit((*cls)[0]));
+        remove_bin((*cls)[1].get_atom()->bin_watchers_for_false_lit((*cls)[1]));
+    } else if (cls->size() > 2) {
         auto remove_from = [cls](std::vector<Clause*>& w) {
             for (size_t i = 0; i < w.size(); ++i) {
                 if (w[i] == cls) {
@@ -498,6 +515,8 @@ void DPLLEngine::pop(uint32_t levels) {
             DPLLAtom* a = atoms_.back();
             atoms_.pop_back();
             atom_queue_.remove(a);
+            a->pos_bin_watchers.clear();
+            a->neg_bin_watchers.clear();
             a->pos_watchers.clear();
             a->neg_watchers.clear();
             for (ITheory* th : theories_) th->remove_atom(a);
@@ -615,6 +634,16 @@ void DPLLEngine::backtrack_all() {
 }
 
 Clause* DPLLEngine::propagate_unit_watches(Literal false_lit) {
+    // Fast path: flat binary clause lists (no swapping or compaction)
+    const auto& bin_watchers = false_lit.get_atom()->bin_watchers_for_false_lit(false_lit);
+    for (const auto& bw : bin_watchers) {
+        if (is_true(bw.other)) continue;
+        if (is_false(bw.other)) return bw.cls;
+        if (!set_literal_internal(bw.other, bw.cls)) {
+            return conflict_clause_ ? conflict_clause_ : bw.cls;
+        }
+    }
+
     std::vector<Clause*>& watchers = false_lit.get_atom()->watchers_for_false_lit(false_lit);
     size_t i = 0;
     size_t j = 0;
@@ -923,6 +952,9 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
     while (true) {
         if (current) {
             bump_clause_activity(current);
+            if (current->is_learnt() && current->used_times < 3) {
+                ++current->used_times;
+            }
             for (Literal l : current->literals()) {
                 DPLLAtom* a = l.get_atom();
                 if (!pivot.is_null() && a == pivot.get_atom()) continue;
@@ -1178,6 +1210,9 @@ void DPLLEngine::reduce_learnts() {
         if (c->is_deleted()) continue;
         if (c->size() <= 2 || c->lbd <= 2 || c->is_kept() || c->stack_level() < stack_level_) {
             keep.push_back(c);
+        } else if (c->used_times > 0) {
+            --c->used_times;
+            keep.push_back(c);
         } else {
             candidates.push_back(c);
         }
@@ -1198,6 +1233,37 @@ void DPLLEngine::reduce_learnts() {
     }
     learnts_ = std::move(keep);
     max_learnts_ = static_cast<uint64_t>(std::max<size_t>(2000, learnts_.size() * 3 / 2));
+}
+
+void DPLLEngine::partial_restart() {
+    // Partial restart: retain the decision prefix whose decision
+    // atoms still outrank the highest-activity undecided variable in atom_queue_.
+    if (decide_level_ <= base_level_) return;
+    DPLLAtom* top = nullptr;
+    while (!atom_queue_.empty()) {
+        DPLLAtom* cand = atom_queue_.peek();
+        if (cand->index_in_engine >= 0 && cand->is_undecided()) {
+            top = cand;
+            break;
+        }
+        atom_queue_.pop();
+    }
+    if (!top) {
+        backtrack_to(base_level_);
+        return;
+    }
+    const double ax = top->activity;
+    for (int lv = base_level_ + 1; lv <= decide_level_; ++lv) {
+        const size_t pos = level_limits_[static_cast<size_t>(lv - 1)];
+        const DPLLAtom* dec_atom = trail_[pos].get_atom();
+        if (dec_atom->activity < ax) {
+            if (lv - 1 > base_level_) ++num_partial_restarts_;
+            backtrack_to(lv - 1);
+            return;
+        }
+    }
+    // All active decision levels outrank top undecided variable: keep prefix.
+    ++num_partial_restarts_;
 }
 
 uint32_t DPLLEngine::luby(uint32_t i) noexcept {
@@ -1492,7 +1558,11 @@ bool DPLLEngine::solve() {
                 ++num_restarts_;
                 ++restart_idx_;
                 next_restart_ = num_conflicts_ + static_cast<uint64_t>(luby(restart_idx_)) * RESTART_FACTOR;
-                backtrack_to(base_level_);
+                if (partial_restarts_) {
+                    partial_restart();
+                } else {
+                    backtrack_to(base_level_);
+                }
                 for (ITheory* th : theories_) th->restart(static_cast<int>(num_restarts_));
                 reduce_learnts();
             }

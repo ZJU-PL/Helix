@@ -12,6 +12,7 @@ add_library(helix_core STATIC
     # option
     option/option_map.cpp
     # dpll
+    dpll/bool_gate.cpp
     dpll/dpll_engine.cpp
     # sat backends
     sat/dpll_sat_solver.cpp
@@ -20,6 +21,8 @@ add_library(helix_core STATIC
     # convert
     convert/smt_affine_term.cpp
     convert/bv_to_int.cpp
+    convert/ite_flattener.cpp
+    convert/core_preproc.cpp
     convert/clausifier.cpp
     # theory/bv (AIG bit-blaster, BV/Core rewriter, inverter, SLS, UF/Array solvers, BV quantifiers)
     theory/bv/aig.cpp
@@ -37,16 +40,25 @@ add_library(helix_core STATIC
     theory/cclosure/cc_triggers.cpp
     theory/cclosure/cclosure.cpp
     theory/cclosure/weak_congruence_path.cpp
+    theory/cclosure/fun_stratification.cpp
     theory/cclosure/array_theory.cpp
     theory/cclosure/datatype_theory.cpp
     # theory/linar
+    theory/linar/integrality_constraints.cpp
+    theory/linar/offset_equalities.cpp
+    theory/linar/diophantine_systems.cpp
     theory/linar/linar_solve.cpp
     theory/linar/nonlinear_solve.cpp
+    # theory/difflogic
+    theory/difflogic/diff_logic_theory.cpp
     # theory/quant
     theory/quant/ematching.cpp
     theory/quant/quantifier_theory.cpp
     # model
+    model/mbp/mbp.cpp
     model/model.cpp
+    # exists_forall
+    exists_forall/ef_solver.cpp
     # proof
     proof/resolute_rules.cpp
     proof/proof_simplifier.cpp

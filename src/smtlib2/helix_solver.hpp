@@ -10,6 +10,8 @@
 #include "theory/cclosure/array_theory.hpp"
 #include "theory/cclosure/cclosure.hpp"
 #include "theory/cclosure/datatype_theory.hpp"
+#include "theory/difflogic/diff_logic_theory.hpp"
+#include "exists_forall/ef_solver.hpp"
 #include "theory/linar/linar_solve.hpp"
 #include "theory/quant/quantifier_theory.hpp"
 #include "util/timeout.hpp"
@@ -77,7 +79,9 @@ private:
     void extract_named_annotations(Term* t, std::string& out_name);
     void ensure_model_built();
     bool can_use_fast_bv() const;
+    bool can_use_core_preproc() const;
     void replay_bv_deferred_to_clausifier();
+    void flush_core_deferred(bool apply_preproc);
     void clone_declarations_to(HelixSolver& checker);
     bool verify_interpolants(std::span<Term* const> partition,
                              std::span<const int> start_of_subtree,
@@ -101,10 +105,17 @@ private:
     std::unique_ptr<QuantifierTheory> quant_;
     std::unique_ptr<bv::BvTheory> bv_theory_;
     std::unique_ptr<bv::BvQuantSolver> bv_quant_;
+    std::unique_ptr<dl::DiffLogicSolver> dl_solver_;
+    std::unique_ptr<ef::EfSolver> ef_solver_;
     std::unique_ptr<ModelBuilder> model_;
 
     bool bv_deferred_ = false;
+    bool core_deferred_ = false;
+    bool core_preproc_applied_ = false;
+    std::vector<std::pair<Term*, Term*>> core_elim_defs_;
     bool bv_model_active_ = false;
+    bool dl_model_active_ = false;
+    bool ef_model_active_ = false;
     bool bv_quant_model_active_ = false;
     bool bv_quant_unsat_core_active_ = false;
     bool bv_quant_unsat_assump_active_ = false;

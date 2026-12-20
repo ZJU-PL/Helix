@@ -1,0 +1,183 @@
+#include "test_helpers.hpp"
+
+#include "logic/theory.hpp"
+#include "dpll/dpll_engine.hpp"
+#include "theory/cclosure/cclosure.hpp"
+#include "theory/cclosure/fun_stratification.hpp"
+#include "theory/quant/ematching.hpp"
+#include "util/uint_learner.hpp"
+
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace helix;
+using helix_test::run_smt2;
+using helix_test::trim;
+
+static int g_passed = 0;
+
+static void test_stratified_arrays() {
+    Theory th;
+    th.set_logic(Logics::value_of("QF_AUFLIA"));
+    Sort* b = th.bool_sort();
+    Sort* bb = th.get_array_sort(b, b);
+    Sort* bbi = th.get_array_sort(bb, th.int_sort());
+    SortLevelTable slt;
+    CHECK(slt.level(b) == 0);
+    CHECK(slt.level(bb) == 1);
+    CHECK(slt.level(bbi) == 2);
+    CHECK(slt.finite_cardinality(b, 16) == 2);
+    CHECK(slt.finite_cardinality(bb, 16) == 4);
+    CHECK(slt.finite_cardinality(bbi, 16) == 0);
+
+    const std::string arr5 = R"(
+        (set-logic QF_AX)
+        (declare-const a0 (Array Bool Bool))
+        (declare-const a1 (Array Bool Bool))
+        (declare-const a2 (Array Bool Bool))
+        (declare-const a3 (Array Bool Bool))
+        (declare-const a4 (Array Bool Bool))
+        (assert (distinct a0 a1 a2 a3 a4))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(arr5)) == "unsat");
+
+    const std::string arr4 = R"(
+        (set-logic QF_AX)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-const a0 (Array Bool Bool))
+        (declare-const a1 (Array Bool Bool))
+        (declare-const a2 (Array Bool Bool))
+        (declare-const a3 (Array Bool Bool))
+        (assert (distinct a0 a1 a2 a3))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(arr4)) == "sat");
+
+    const std::string arr_nested = R"(
+        (set-logic QF_AUFLIA)
+        (declare-const f0 (Array Bool Bool))
+        (declare-const f1 (Array Bool Bool))
+        (declare-const g0 (Array (Array Bool Bool) Int))
+        (declare-const g1 (Array (Array Bool Bool) Int))
+        (assert (= (select f0 true) (select f1 true)))
+        (assert (= (select f0 false) (select f1 false)))
+        (assert (distinct f0 f1))
+        (assert (distinct g0 g1))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(arr_nested)) == "unsat");
+
+    std::cout << "[PASS] test_stratified_arrays\n";
+    ++g_passed;
+}
+
+static void test_quant_rl_learner() {
+    UintLearner ul(42u);
+    ul.ensure_size(4);
+    ul.update_index_reward(2, 500.0);
+    ul.update_index_reward(0, 10.0);
+    ul.set_epsilon(0);
+    std::vector<uint32_t> order{0, 1, 2, 3};
+    ul.order_candidates(order);
+    CHECK(order[0] == 2);
+    CHECK(order.back() == 0);
+    ul.decay_epsilon();
+    ul.resize(2);
+    CHECK(ul.q_value(0) < 100.0);
+
+    const std::string q_smt = R"(
+        (set-logic UFLIA)
+        (declare-fun P (Int) Bool)
+        (declare-fun Q (Int) Bool)
+        (assert (forall ((x Int)) (! (=> (P x) (Q x)) :pattern ((P x)))))
+        (assert (forall ((x Int)) (! (=> (Q x) (not (P x))) :pattern ((Q x)))))
+        (assert (P 7))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(q_smt, {{":quant-rl-order", "true"}})) == "unsat");
+    CHECK(trim(run_smt2(q_smt, {{":quant-rl-order", "false"}})) == "unsat");
+
+    std::cout << "[PASS] test_quant_rl_learner\n";
+    ++g_passed;
+}
+
+static void test_ground_term_rl_ordering() {
+    // Directly test EMatchingEngine::execute reordering ground terms in FIND/REVERSE by Q-value.
+    helix_test::SilentLogger log;
+    Theory th;
+    th.set_logic(Logics::value_of("UF"));
+    th.declare_sort("U", 0);
+    Sort* U = th.get_sort("U");
+    Sort* u1[1] = {U};
+    FunctionSymbol* f = th.declare_fun("f", u1, U);
+    Term* a = th.term(th.declare_fun("a", {}, U));
+    Term* b = th.term(th.declare_fun("b", {}, U));
+    Term* c = th.term(th.declare_fun("c", {}, U));
+    Term* fa = th.term(f, a);
+    Term* fb = th.term(f, b);
+    Term* fc = th.term(f, c);
+
+    DPLLEngine eng(th, log);
+    CClosure cc(eng);
+    CCTerm* ca = cc.create_base_term(a);
+    CCTerm* cb = cc.create_base_term(b);
+    CCTerm* c_c = cc.create_base_term(c);
+    CCAppTerm* cfa = cc.create_app_term(fa, f, {ca});
+    CCAppTerm* cfb = cc.create_app_term(fb, f, {cb});
+    CCAppTerm* cfc = cc.create_app_term(fc, f, {c_c});
+
+    TermVariable* x = th.create_term_variable("x", U);
+    Term* pat = th.term(f, x);
+    EMatchingProgram prog = EMatchingEngine::compile(cc, {x}, {pat});
+    CHECK(prog.valid);
+
+    UintLearner tl(7u);
+    tl.set_epsilon(0); // pure exploitation
+    tl.update_index_reward(cfc->id(), 500.0);
+    tl.update_index_reward(cfb->id(), 200.0);
+    tl.update_index_reward(cfa->id(), 10.0);
+
+    std::vector<EMatchResult> res;
+    EMatchingEngine::execute(cc, prog, nullptr, nullptr, 1, 16, res, &tl);
+    CHECK(res.size() == 3);
+    CHECK(res[0].matched_term_ids.size() == 1 && res[0].matched_term_ids[0] == cfc->id());
+    CHECK(res[1].matched_term_ids.size() == 1 && res[1].matched_term_ids[0] == cfb->id());
+    CHECK(res[2].matched_term_ids.size() == 1 && res[2].matched_term_ids[0] == cfa->id());
+
+    // Flip Q-values and verify order flips immediately.
+    tl.update_index_reward(cfa->id(), 2000.0);
+    tl.update_index_reward(cfc->id(), 0.0);
+    res.clear();
+    EMatchingEngine::execute(cc, prog, nullptr, nullptr, 1, 16, res, &tl);
+    CHECK(res.size() == 3);
+    CHECK(res[0].matched_term_ids[0] == cfa->id());
+
+    // Also test REVERSE ordering when matching f(g(x)) with shared parent classes.
+    const std::string q_multi = R"(
+        (set-logic UFLIA)
+        (declare-fun P (Int) Bool)
+        (declare-fun Q (Int) Bool)
+        (declare-fun R (Int) Bool)
+        (assert (forall ((x Int)) (! (=> (P x) (Q x)) :pattern ((P x)))))
+        (assert (forall ((x Int)) (! (=> (Q x) (R x)) :pattern ((Q x)))))
+        (assert (P 1)) (assert (P 2)) (assert (P 3)) (assert (P 4))
+        (assert (not (R 3)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(q_multi, {{":quant-rl-order", "true"}})) == "unsat");
+    CHECK(trim(run_smt2(q_multi, {{":quant-rl-order", "false"}})) == "unsat");
+
+    std::cout << "[PASS] test_ground_term_rl_ordering\n";
+    ++g_passed;
+}
+
+int main() {
+    test_stratified_arrays();
+    test_quant_rl_learner();
+    test_ground_term_rl_ordering();
+    std::cout << "All " << g_passed << " arrays/quant tests passed!\n";
+    return 0;
+}

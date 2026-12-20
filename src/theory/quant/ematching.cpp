@@ -285,7 +285,8 @@ void EMatchingEngine::execute(CClosure& cc,
                               const Dawg<CCTerm*, uint8_t>::Node* seen_root,
                               uint8_t skip_val,
                               size_t max_results,
-                              std::vector<EMatchResult>& out_results) {
+                              std::vector<EMatchResult>& out_results,
+                              UintLearner* term_learner) {
     if (!prog.valid || max_results == 0) return;
 
     // Pre-index CCAppTerm* by FunctionSymbol* once per execution for fast FIND instructions
@@ -305,6 +306,25 @@ void EMatchingEngine::execute(CClosure& cc,
     std::vector<CCTerm*> regs = prog.init_regs;
     std::vector<CCTerm*> rep_key(prog.vars.size(), nullptr);
     std::unordered_set<uint64_t> local_seen;
+    std::vector<uint32_t> cur_term_ids;
+
+    // Reorder a candidate CCAppTerm* vector by term_learner Q-values (epsilon-greedy) when active.
+    auto order_apps = [&](std::vector<CCAppTerm*>& apps) {
+        if (!term_learner || apps.size() <= 1) return;
+        std::vector<uint32_t> order;
+        order.reserve(apps.size());
+        std::unordered_map<uint32_t, CCAppTerm*> id_to_app;
+        id_to_app.reserve(apps.size() * 2);
+        for (CCAppTerm* app : apps) {
+            uint32_t id = app->id();
+            order.push_back(id);
+            id_to_app.emplace(id, app);
+        }
+        term_learner->order_candidates(order);
+        for (size_t i = 0; i < order.size(); ++i) {
+            apps[i] = id_to_app[order[i]];
+        }
+    };
 
     std::function<void(size_t)> run = [&](size_t pc) {
         if (out_results.size() >= max_results || pc >= prog.code.size()) return;
@@ -313,10 +333,15 @@ void EMatchingEngine::execute(CClosure& cc,
             case EMInstr::Op::FIND: {
                 auto it = by_func.find(ins.fn);
                 if (it == by_func.end()) return;
+                if (term_learner && it->second.size() > 1) {
+                    order_apps(it->second);
+                }
                 for (CCAppTerm* app : it->second) {
                     if (app->num_args() != ins.arity) continue;
                     regs[ins.out_reg] = app;
+                    if (term_learner) cur_term_ids.push_back(app->id());
                     run(pc + 1);
+                    if (term_learner) cur_term_ids.pop_back();
                     if (out_results.size() >= max_results) return;
                 }
                 return;
@@ -326,12 +351,19 @@ void EMatchingEngine::execute(CClosure& cc,
                 if (!src) return;
                 CCTerm* srep = src->rep();
                 std::unordered_set<CCAppTerm*> visited_p;
+                std::vector<CCAppTerm*> cands;
                 for (CCAppTerm* p : srep->parents) {
                     if (!visited_p.insert(p).second) continue;
                     if (p->func() != ins.fn || p->num_args() != ins.arity) continue;
                     if (ins.arg_pos >= p->num_args() || p->arg(ins.arg_pos)->rep() != srep) continue;
+                    cands.push_back(p);
+                }
+                order_apps(cands);
+                for (CCAppTerm* p : cands) {
                     regs[ins.out_reg] = p;
+                    if (term_learner) cur_term_ids.push_back(p->id());
                     run(pc + 1);
+                    if (term_learner) cur_term_ids.pop_back();
                     if (out_results.size() >= max_results) return;
                 }
                 return;
@@ -340,12 +372,19 @@ void EMatchingEngine::execute(CClosure& cc,
                 CCTerm* src = regs[ins.src_reg];
                 if (!src) return;
                 CCTerm* srep = src->rep();
+                std::vector<CCAppTerm*> cands;
                 for (CCTerm* m : srep->members) {
                     if (!m->is_app()) continue;
                     CCAppTerm* app = m->as_app();
                     if (app->func() != ins.fn || app->num_args() != ins.arity) continue;
+                    cands.push_back(app);
+                }
+                order_apps(cands);
+                for (CCAppTerm* app : cands) {
                     regs[ins.out_reg] = app;
+                    if (term_learner) cur_term_ids.push_back(app->id());
                     run(pc + 1);
+                    if (term_learner) cur_term_ids.pop_back();
                     if (out_results.size() >= max_results) return;
                 }
                 return;
@@ -379,6 +418,7 @@ void EMatchingEngine::execute(CClosure& cc,
                 if (!local_seen.insert(h).second) return;
                 EMatchResult er;
                 er.rep_tuple = rep_key;
+                if (term_learner) er.matched_term_ids = cur_term_ids;
                 for (size_t i = 0; i < prog.vars.size(); ++i) {
                     er.subst[prog.vars[i]] = regs[prog.var_regs[i]]->flat_term();
                 }

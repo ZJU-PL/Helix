@@ -123,6 +123,18 @@ public:
     InstantiationMethod instantiation_method() const noexcept { return inst_method_; }
     const std::string& sat_solver() const noexcept { return sat_solver_; }
 
+    // Solver heuristic & preprocessing feature flags
+    bool partial_restarts() const noexcept { return partial_restarts_; }
+    bool core_preproc() const noexcept { return core_preproc_; }
+    bool ite_flattening() const noexcept { return ite_flattening_; }
+    bool symmetry_breaking() const noexcept { return symmetry_breaking_; }
+    bool la_transitive_prop() const noexcept { return la_transitive_prop_; }
+    bool la_diophantine() const noexcept { return la_diophantine_; }
+    bool diff_logic_fast() const noexcept { return diff_logic_fast_; }
+    bool quant_rl_order() const noexcept { return quant_rl_order_; }
+    const std::string& ef_solver() const noexcept { return ef_solver_; }
+    const std::string& ef_gen_mode() const noexcept { return ef_gen_mode_; }
+
     LogProxy& logger() noexcept { return logger_; }
 
 private:
@@ -170,6 +182,16 @@ private:
     AvailableTransformations proof_trans_ = AvailableTransformations::NONE;
     InstantiationMethod inst_method_ = InstantiationMethod::E_MATCHING_CONFLICT;
     std::string sat_solver_ = "auto";
+    bool partial_restarts_ = true;
+    bool core_preproc_ = true;
+    bool ite_flattening_ = true;
+    bool symmetry_breaking_ = true;
+    bool la_transitive_prop_ = false;
+    bool la_diophantine_ = true;
+    bool diff_logic_fast_ = true;
+    bool quant_rl_order_ = false;
+    std::string ef_solver_ = "auto";
+    std::string ef_gen_mode_ = "auto";
 };
 
 } // namespace helix

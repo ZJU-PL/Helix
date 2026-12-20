@@ -3,6 +3,7 @@
 #include "dpll/dpll_engine.hpp"
 #include "dpll/i_theory.hpp"
 #include "theory/cclosure/cclosure.hpp"
+#include "theory/cclosure/fun_stratification.hpp"
 
 #include <map>
 #include <unordered_map>
@@ -78,6 +79,8 @@ private:
     std::vector<size_t> const_marks_;
     std::vector<size_t> diff_marks_;
     std::vector<size_t> array_marks_;
+    SortLevelTable sort_levels_;
+    std::unordered_set<uint64_t> pigeonhole_seen_;
 
     uint64_t last_cp_epoch_ = UINT64_MAX;
     size_t last_cp_selects_ = 0;

@@ -414,7 +414,16 @@ void LinArSolve::add_shared_term(CCTerm* cc_term, const SMTAffineTerm& aff) {
     if (v && scale.is_one() && offset.is_zero()) {
         cc_term->shared_la = reinterpret_cast<LASharedTerm*>(v);
         v->cc_term = cc_term;
+        uint32_t stag = static_cast<uint32_t>(shared_entries_.size());
         shared_entries_.push_back({cc_term, v, Rational::zero(), false, false, {}});
+        if (!v->is_slack) {
+            offset_eq_.register_poly(stag, {{v->id + 1, Rational::one()}}, Rational::zero());
+        } else {
+            std::vector<std::pair<uint32_t, Rational>> pts;
+            pts.reserve(v->def.size());
+            for (const auto& [vid, c] : v->def) pts.emplace_back(vid + 1, c);
+            offset_eq_.register_poly(stag, pts, Rational::zero());
+        }
     } else if (v) {
         // Introduce direct base var representing cc_term and equate it to aff
         LinVar* direct = get_or_create_base_var(cc_term->flat_term());
@@ -832,6 +841,9 @@ Clause* LinArSolve::assert_lower(LinVar* v, const InfinitesimalNumber& bound, Li
         }
         simplex_dirty_ = true;
         propagate_bounds_for_var(v, true, old_lower);
+        if (v->upper.is_finite() && nb == v->upper && nb.eps() == 0) {
+            notify_offset_eq_tight(v, nb.real(), reason);
+        }
     }
     return nullptr;
 }
@@ -860,6 +872,9 @@ Clause* LinArSolve::assert_upper(LinVar* v, const InfinitesimalNumber& bound, Li
         }
         simplex_dirty_ = true;
         propagate_bounds_for_var(v, false, old_upper);
+        if (v->lower.is_finite() && nb == v->lower && nb.eps() == 0) {
+            notify_offset_eq_tight(v, nb.real(), reason);
+        }
     }
     return nullptr;
 }
@@ -1043,6 +1058,79 @@ void LinArSolve::propagate_row_bounds_for_var(LinVar* v) {
             }
         }
     }
+
+    // Optional 1-hop transitive row propagation
+    // (propagates derived bounds through rows sharing variables with queued BoundConstraints).
+    if (transitive_prop_ && !engine_.is_proof_generation_enabled() && emitted > 0 && prop_queue_.size() < 256) {
+        size_t q_snap = prop_queue_.size();
+        for (size_t qi = prop_head_; qi < q_snap && prop_queue_.size() < 256; ++qi) {
+            const PendingProp& pp = prop_queue_[qi];
+            if (pp.lit.is_null() || pp.lit.get_atom()->kind() != AtomKind::BoundConstraint) continue;
+            auto* bc0 = static_cast<BoundConstraint*>(pp.lit.get_atom());
+            LinVar* dv = bc0->var();
+            bool d_is_upper = pp.lit.is_positive();
+            InfinitesimalNumber d_bnd = d_is_upper ? bc0->bound() : bc0->neg_lower_bound();
+            if (dv->col_rows.size() > 16) continue;
+            for (uint32_t ridx2 : dv->col_rows) {
+                if (prop_queue_.size() >= 256) break;
+                const TableauRow& r2 = rows_[ridx2];
+                LinVar* b2 = vars_[r2.basic_var];
+                if (b2->bounds.empty() || r2.idx.size() > 6) continue;
+                bool ok_lo = true, ok_hi = true;
+                Rational lo_r = Rational::zero(), hi_r = Rational::zero();
+                int64_t lo_e = 0, hi_e = 0;
+                std::vector<Literal> lo_rs, hi_rs;
+                for (size_t k = 0; k < r2.idx.size(); ++k) {
+                    LinVar* x = vars_[r2.idx[k]];
+                    const Rational& c = r2.coeff[k];
+                    bool neg = c.is_negative();
+                    auto pick = [&](bool want_ub, InfinitesimalNumber& out_b, bool& ok,
+                                    Rational& acc_r, int64_t& acc_e, std::vector<Literal>& acc_rs) {
+                        if (!ok) return;
+                        if (x == dv && want_ub == d_is_upper) {
+                            const InfinitesimalNumber& cur_b = want_ub ? x->upper : x->lower;
+                            bool strictly_better = !cur_b.is_finite() || (want_ub ? d_bnd < cur_b : d_bnd > cur_b);
+                            if (strictly_better) {
+                                acc_r.add_mul_inplace(c, d_bnd.real());
+                                if (d_bnd.eps() != 0) acc_e += (neg ? -d_bnd.eps() : d_bnd.eps());
+                                for (Literal rl : pp.reasons) acc_rs.push_back(rl);
+                                return;
+                            }
+                        }
+                        const InfinitesimalNumber& xb = want_ub ? x->upper : x->lower;
+                        Literal xr = want_ub ? x->upper_reason : x->lower_reason;
+                        if (!xb.is_finite() || xr.is_null()) { ok = false; return; }
+                        acc_r.add_mul_inplace(c, xb.real());
+                        if (xb.eps() != 0) acc_e += (neg ? -xb.eps() : xb.eps());
+                        acc_rs.push_back(xr);
+                    };
+                    pick(neg, const_cast<InfinitesimalNumber&>(x->lower), ok_lo, lo_r, lo_e, lo_rs);
+                    pick(!neg, const_cast<InfinitesimalNumber&>(x->upper), ok_hi, hi_r, hi_e, hi_rs);
+                }
+                auto cmp_bc = [](const BoundConstraint* bc, const InfinitesimalNumber& bnd) {
+                    return bc->bound() < bnd;
+                };
+                if (ok_lo) {
+                    InfinitesimalNumber ilo(lo_r, lo_e > 0 ? 1 : (lo_e < 0 ? -1 : 0));
+                    if (b2->is_int) ilo = ilo.ceil();
+                    auto end = std::lower_bound(b2->bounds.begin(), b2->bounds.end(), ilo, cmp_bc);
+                    for (auto it = b2->bounds.begin(); it != end && prop_queue_.size() < 256; ++it) {
+                        if (!(*it)->is_undecided()) continue;
+                        prop_queue_.push_back({(*it)->get_neg_lit(), lo_rs, nullptr});
+                    }
+                }
+                if (ok_hi) {
+                    InfinitesimalNumber ihi(hi_r, hi_e > 0 ? 1 : (hi_e < 0 ? -1 : 0));
+                    if (b2->is_int) ihi = ihi.floor();
+                    auto begin = std::lower_bound(b2->bounds.begin(), b2->bounds.end(), ihi, cmp_bc);
+                    for (auto it = begin; it != b2->bounds.end() && prop_queue_.size() < 256; ++it) {
+                        if (!(*it)->is_undecided()) continue;
+                        prop_queue_.push_back({(*it)->get_pos_lit(), hi_rs, nullptr});
+                    }
+                }
+            }
+        }
+    }
 }
 
 Clause* LinArSolve::start_check() {
@@ -1054,7 +1142,8 @@ Clause* LinArSolve::start_check() {
 void LinArSolve::end_check() {}
 
 Clause* LinArSolve::set_literal(Literal lit) {
-    literal_marks_.push_back({bound_undo_.size()});
+    literal_marks_.push_back({bound_undo_.size(), offset_eq_.mark()});
+    offset_reason_marks_.push_back(offset_reason_lits_.size());
     literal_diseq_marks_.push_back(active_diseqs_.size());
 
     DPLLAtom* atom = lit.get_atom();
@@ -1083,7 +1172,13 @@ Clause* LinArSolve::set_literal(Literal lit) {
 void LinArSolve::backtrack_literal(Literal) {
     if (literal_marks_.empty()) return;
     size_t mark = literal_marks_.back().bound_undo_pos;
+    size_t omark = literal_marks_.back().offset_mark;
     literal_marks_.pop_back();
+    offset_eq_.backtrack_to(omark);
+    if (!offset_reason_marks_.empty()) {
+        offset_reason_lits_.resize(offset_reason_marks_.back());
+        offset_reason_marks_.pop_back();
+    }
     if (!literal_diseq_marks_.empty()) {
         active_diseqs_.resize(literal_diseq_marks_.back());
         literal_diseq_marks_.pop_back();
@@ -1136,6 +1231,9 @@ void LinArSolve::backtrack_all() {
         }
     }
     literal_marks_.clear();
+    offset_eq_.backtrack_to(0);
+    offset_reason_lits_.clear();
+    offset_reason_marks_.clear();
     active_diseqs_.clear();
     literal_diseq_marks_.clear();
     // Reset all values and dirty flags safely
@@ -1236,25 +1334,239 @@ Clause* LinArSolve::check_disequalities() {
 Clause* LinArSolve::check_integer_gcd(LinVar* v) {
     if (!v->is_basic || !v->is_int) return nullptr;
     TableauRow& row = rows_[v->basic_row];
-    if (v->lower != v->upper || !v->lower.is_finite() || !v->lower.is_integral()) return nullptr;
-    // If all non-basic variables are integral and coefficients have GCD g not dividing residual, unsat!
-    // (Simplified check for fixed integral rows.)
-    Rational const_term = v->lower.real();
-    Rational g = Rational::zero();
+    // Generalized integrality GCD test:
+    // supports both fixed and non-fixed integer rows and mixed fixed Real/Int variables!
+    IntegralityConstraint ic;
+    bool v_fixed = v->lower.is_finite() && v->lower == v->upper && v->lower.eps() == 0;
+    if (v_fixed) {
+        ic.add_constant(v->lower.real().negate());
+    } else {
+        // Basic variable must be integral with coefficient -1 (already integral, absorbed by Z).
+        // Non-fixed row: sum c_j * x_j in Z.
+    }
     for (size_t k = 0; k < row.idx.size(); ++k) {
         LinVar* x = vars_[row.idx[k]];
         const Rational& c = row.coeff[k];
-        if (!x->is_int) return nullptr;
-        if (x->lower.is_finite() && x->lower == x->upper && x->lower.is_integral()) {
-            const_term = const_term.sub(c.mul(x->lower.real()));
+        bool x_fixed = x->lower.is_finite() && x->lower == x->upper && x->lower.eps() == 0;
+        if (x_fixed) {
+            ic.add_fixed(x->id, c, x->lower.real(), x->is_int);
         } else {
-            g = g.gcd(c);
+            if (!x->is_int) return nullptr;
+            ic.add_nonfixed(x->id, c);
         }
     }
-    if (!g.is_zero() && !const_term.div(g).is_integral()) {
-        return make_row_conflict(row, false);
+    std::vector<uint32_t> expl_vars;
+    if (!ic.is_feasible(expl_vars)) {
+        std::vector<Literal> lits;
+        const uint32_t gen = next_lit_stamp();
+        auto push_r = [&](Literal r) {
+            if (!r.is_null() && mark_seen_lit(r, gen)) lits.push_back(r.negate());
+        };
+        if (v_fixed) {
+            push_r(v->lower_reason);
+            push_r(v->upper_reason);
+        }
+        for (uint32_t ev : expl_vars) {
+            LinVar* fv = vars_[ev];
+            push_r(fv->lower_reason);
+            push_r(fv->upper_reason);
+        }
+        auto* ann = engine_.own_annotation<LAAnnotation>("GCD");
+        return engine_.make_theory_clause(std::move(lits), ann);
     }
     return nullptr;
+}
+
+bool LinArSolve::try_period_phase_tighten() {
+    if (engine_.is_proof_generation_enabled()) return false;
+    bool tightened = false;
+    for (LinVar* v : vars_) {
+        if (!v->is_basic || !v->is_int) continue;
+        Rational val = get_var_value(v);
+        if (val.is_integral()) continue;
+        const TableauRow& row = rows_[v->basic_row];
+        IntegralityConstraint ic;
+        bool all_ok = true;
+        for (size_t k = 0; k < row.idx.size(); ++k) {
+            LinVar* x = vars_[row.idx[k]];
+            const Rational& c = row.coeff[k];
+            bool x_fixed = x->lower.is_finite() && x->lower == x->upper && x->lower.eps() == 0;
+            if (x_fixed) {
+                ic.add_fixed(x->id, c, x->lower.real(), x->is_int);
+            } else {
+                if (!x->is_int) { all_ok = false; break; }
+                ic.add_nonfixed(x->id, c);
+            }
+        }
+        if (!all_ok || ic.num_nonfixed() == 0) continue;
+        std::vector<uint32_t> feas_expl;
+        if (!ic.is_feasible(feas_expl)) continue;
+        for (size_t i = 0; i < ic.num_nonfixed(); ++i) {
+            Rational period, phase;
+            std::vector<uint32_t> expl_vars;
+            if (!ic.period_and_phase(i, period, phase, expl_vars)) continue;
+            LinVar* x = vars_[ic.nonfixed(i).var_id];
+            if (!x->lower.is_finite() && !x->upper.is_finite()) continue;
+            // Tighten x's lower/upper bounds to the nearest integer congruent to phase (mod period).
+            if (x->lower.is_finite() && x->lower.eps() == 0 && !expl_vars.empty()) {
+                Rational lo = x->lower.real();
+                Rational rem = lo.sub(phase).div(period);
+                Rational k = rem.ceil();
+                Rational next_lo = k.mul(period).add(phase);
+                if (next_lo > lo) {
+                    BoundConstraint* bc = get_or_create_var_bound(x, InfinitesimalNumber(next_lo.sub(Rational::one()), 0));
+                    if (bc && engine_.is_undecided(bc->get_neg_lit())) {
+                        std::vector<Literal> lits{bc->get_neg_lit()};
+                        if (!x->lower_reason.is_null()) lits.push_back(x->lower_reason.negate());
+                        for (uint32_t ev : expl_vars) {
+                            LinVar* fv = vars_[ev];
+                            if (!fv->lower_reason.is_null()) lits.push_back(fv->lower_reason.negate());
+                            if (!fv->upper_reason.is_null() && fv->upper_reason != fv->lower_reason) {
+                                lits.push_back(fv->upper_reason.negate());
+                            }
+                        }
+                        auto* ann = engine_.own_annotation<LAAnnotation>("PeriodPhase");
+                        engine_.add_formula_clause(std::move(lits), ann);
+                        tightened = true;
+                        if (engine_.has_conflict()) return true;
+                    }
+                }
+            }
+            if (x->upper.is_finite() && x->upper.eps() == 0 && !expl_vars.empty()) {
+                Rational hi = x->upper.real();
+                Rational rem = hi.sub(phase).div(period);
+                Rational k = rem.floor();
+                Rational next_hi = k.mul(period).add(phase);
+                if (next_hi < hi) {
+                    BoundConstraint* bc = get_or_create_var_bound(x, InfinitesimalNumber(next_hi, 0));
+                    if (bc && engine_.is_undecided(bc->get_pos_lit())) {
+                        std::vector<Literal> lits{bc->get_pos_lit()};
+                        if (!x->upper_reason.is_null()) lits.push_back(x->upper_reason.negate());
+                        for (uint32_t ev : expl_vars) {
+                            LinVar* fv = vars_[ev];
+                            if (!fv->lower_reason.is_null()) lits.push_back(fv->lower_reason.negate());
+                            if (!fv->upper_reason.is_null() && fv->upper_reason != fv->lower_reason) {
+                                lits.push_back(fv->upper_reason.negate());
+                            }
+                        }
+                        auto* ann = engine_.own_annotation<LAAnnotation>("PeriodPhase");
+                        engine_.add_formula_clause(std::move(lits), ann);
+                        tightened = true;
+                        if (engine_.has_conflict()) return true;
+                    }
+                }
+            }
+        }
+    }
+    return tightened;
+}
+
+Clause* LinArSolve::check_diophantine_system() {
+    if (!diophantine_enabled_ || engine_.is_proof_generation_enabled()) return nullptr;
+    DiophantineSolver ds;
+    std::vector<uint32_t> eq_rows;
+    for (uint32_t ridx = 0; ridx < rows_.size(); ++ridx) {
+        const TableauRow& row = rows_[ridx];
+        LinVar* bv = vars_[row.basic_var];
+        if (!bv->is_int || !bv->lower.is_finite() || bv->lower != bv->upper || bv->lower.eps() != 0) continue;
+        bool all_int = true;
+        BigInt lcm_den(1);
+        for (size_t k = 0; k < row.idx.size(); ++k) {
+            LinVar* x = vars_[row.idx[k]];
+            if (!x->is_int) { all_int = false; break; }
+            lcm_den = BigInt::lcm(lcm_den, row.coeff[k].denominator());
+        }
+        if (!all_int) continue;
+        lcm_den = BigInt::lcm(lcm_den, bv->lower.real().denominator());
+        std::vector<std::pair<uint32_t, BigInt>> terms;
+        BigInt const_t = -(bv->lower.real().numerator() * (lcm_den / bv->lower.real().denominator()));
+        for (size_t k = 0; k < row.idx.size(); ++k) {
+            LinVar* x = vars_[row.idx[k]];
+            BigInt scale = lcm_den / row.coeff[k].denominator();
+            BigInt c = row.coeff[k].numerator() * scale;
+            bool x_fixed = x->lower.is_finite() && x->lower == x->upper && x->lower.eps() == 0 && x->lower.is_integral();
+            if (x_fixed) {
+                const_t += c * x->lower.real().numerator();
+            } else {
+                terms.emplace_back(x->id, std::move(c));
+            }
+        }
+        ds.add_equation(ridx, terms, const_t);
+        eq_rows.push_back(ridx);
+    }
+    if (eq_rows.size() < 2) return nullptr;
+    if (ds.solve() != DiophantineSolver::Status::UNSAT) return nullptr;
+
+    // Collect exact negated fixed-variable reasons from every contributing row.
+    std::vector<Literal> lits;
+    const uint32_t gen = next_lit_stamp();
+    auto push_r = [&](Literal r) {
+        if (!r.is_null() && mark_seen_lit(r, gen)) lits.push_back(r.negate());
+    };
+    for (uint32_t ridx : ds.unsat_rows()) {
+        const TableauRow& row = rows_[ridx];
+        LinVar* bv = vars_[row.basic_var];
+        push_r(bv->lower_reason);
+        push_r(bv->upper_reason);
+        for (uint32_t vid : row.idx) {
+            LinVar* x = vars_[vid];
+            if (x->lower.is_finite() && x->lower == x->upper && x->lower.eps() == 0) {
+                push_r(x->lower_reason);
+                push_r(x->upper_reason);
+            }
+        }
+    }
+    auto* ann = engine_.own_annotation<LAAnnotation>("Diophantine");
+    return engine_.make_theory_clause(std::move(lits), ann);
+}
+
+void LinArSolve::notify_offset_eq_tight(LinVar* v, const Rational& val, Literal reason) {
+    if (!cc_ || engine_.is_proof_generation_enabled()) return;
+    std::vector<OffsetEqualityTable::ImpliedEq> implied;
+    uint32_t tag = static_cast<uint32_t>(offset_reason_lits_.size() / 2);
+    Literal r1 = v->lower_reason.is_null() ? reason : v->lower_reason;
+    Literal r2 = v->upper_reason.is_null() ? reason : v->upper_reason;
+    offset_reason_lits_.push_back(r1);
+    offset_reason_lits_.push_back(r2);
+
+    bool merged = false;
+    if (!v->is_slack) {
+        merged = offset_eq_.assert_offset_eq(v->id + 1, OffsetEqualityTable::kZeroVar, val, tag, implied);
+    } else if (v->def.size() == 2) {
+        const auto& [v0, c0] = v->def[0];
+        const auto& [v1, c1] = v->def[1];
+        if (c0.is_one() && c1 == Rational::mone()) {
+            merged = offset_eq_.assert_offset_eq(v0 + 1, v1 + 1, val, tag, implied);
+        } else if (c0 == Rational::mone() && c1.is_one()) {
+            merged = offset_eq_.assert_offset_eq(v1 + 1, v0 + 1, val, tag, implied);
+        }
+    }
+    if (!merged) {
+        offset_reason_lits_.pop_back();
+        offset_reason_lits_.pop_back();
+        return;
+    }
+    for (const auto& eq : implied) {
+        if (eq.term1_tag >= shared_entries_.size() || eq.term2_tag >= shared_entries_.size()) continue;
+        CCTerm* t1 = shared_entries_[eq.term1_tag].cc_term;
+        CCTerm* t2 = shared_entries_[eq.term2_tag].cc_term;
+        if (!t1 || !t2 || t1->rep() == t2->rep() || !t1->sort()->equals_sort(t2->sort())) continue;
+        CCEquality* ceq = cc_->create_equality(t1, t2);
+        if (!ceq || !ceq->is_undecided()) continue;
+        std::vector<Literal> reasons;
+        const uint32_t gen = next_lit_stamp();
+        for (uint32_t eidx : eq.edge_indices) {
+            uint32_t rtag = offset_eq_.edge(eidx).reason_tag;
+            if (static_cast<size_t>(rtag) * 2 + 1 < offset_reason_lits_.size()) {
+                Literal la = offset_reason_lits_[static_cast<size_t>(rtag) * 2];
+                Literal lb = offset_reason_lits_[static_cast<size_t>(rtag) * 2 + 1];
+                if (!la.is_null() && mark_seen_lit(la, gen)) reasons.push_back(la);
+                if (!lb.is_null() && mark_seen_lit(lb, gen)) reasons.push_back(lb);
+            }
+        }
+        cc_->enqueue_propagation(ceq->get_pos_lit(), std::move(reasons),
+                                 engine_.own_annotation<TautologyAnnotation>("EQ"));
+    }
 }
 
 Clause* LinArSolve::make_gomory_or_branch_cut(LinVar* basic_v, const TableauRow& row) {
@@ -1831,6 +2143,12 @@ Clause* LinArSolve::check_integer_feasibility() {
         }
     }
     if (!has_non_int) return nullptr;
+
+    // 0a. Rosser linear Diophantine system check for coupled fixed integer equations
+    if (Clause* dc = check_diophantine_system()) return dc;
+
+    // 0b. Period/phase residue-class bound tightening
+    if (try_period_phase_tighten()) return nullptr;
 
     // 1. Cuts from Proofs (unimodular HNF cuts - kills tightrhombus & cut-lemmas!)
     if (num_cuts_ < 4000 && generate_hnf_cut()) {
@@ -2519,11 +2837,13 @@ void LinArSolve::push() {
     bound_marks_.push_back(all_bounds_.size());
     eq_marks_.push_back(all_eqs_.size());
     shared_marks_.push_back(shared_entries_.size());
+    offset_eq_.push();
     nl_.push();
 }
 
 void LinArSolve::pop() {
     backtrack_all();
+    offset_eq_.pop();
     size_t sm = shared_marks_.back(); shared_marks_.pop_back();
     while (shared_entries_.size() > sm) {
         shared_cc_ids_.erase(shared_entries_.back().cc_term->id());

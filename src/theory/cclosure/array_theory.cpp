@@ -435,7 +435,65 @@ Clause* ArrayTheory::check_extensionality() {
             }
         }
     }
+    // Finite-domain stratified pigeonhole check:
+    // Process small finite array/function sorts in ascending flevel order; if strictly more
+    // than |S| distinct representatives of sort S exist, at least two must be equal.
+    if (!arrays_.empty()) {
+        std::unordered_map<const Sort*, std::vector<CCTerm*>> reps_by_sort;
+        std::unordered_set<uint32_t> seen_rep_ids;
+        for (CCTerm* a : arrays_) {
+            CCTerm* r = a->rep();
+            Sort* rs = r->sort()->real_sort();
+            if (!rs->is_array_sort()) continue;
+            uint64_t card = sort_levels_.finite_cardinality(rs, 16);
+            if (card == 0) continue;
+            if (seen_rep_ids.insert(r->id()).second) {
+                reps_by_sort[rs].push_back(a);
+            }
+        }
+        if (!reps_by_sort.empty()) {
+            std::vector<std::pair<uint32_t, const Sort*>> strata;
+            strata.reserve(reps_by_sort.size());
+            for (const auto& [s, _] : reps_by_sort) strata.emplace_back(sort_levels_.level(s), s);
+            std::sort(strata.begin(), strata.end(), [](const auto& x, const auto& y) {
+                if (x.first != y.first) return x.first < y.first;
+                return x.second < y.second;
+            });
+            for (const auto& [lv, s] : strata) {
+                (void)lv;
+                uint64_t card = sort_levels_.finite_cardinality(s, 16);
+                auto& rvec = reps_by_sort[s];
+                if (rvec.size() <= card) continue;
+                // Take the first (card + 1) distinct representatives and emit pigeonhole disjunction.
+                const size_t k = static_cast<size_t>(card) + 1;
+                std::vector<uint32_t> ids;
+                ids.reserve(k);
+                for (size_t i = 0; i < k; ++i) ids.push_back(rvec[i]->id());
+                std::sort(ids.begin(), ids.end());
+                uint64_t pkey = 0xcbf29ce484222325ULL;
+                for (uint32_t id : ids) { pkey ^= id; pkey *= 0x100000001b3ULL; }
+                if (!pigeonhole_seen_.insert(pkey).second) continue;
+                std::vector<Literal> lits;
+                lits.reserve(k * (k - 1) / 2);
+                for (size_t i = 0; i < k; ++i) {
+                    for (size_t j = i + 1; j < k; ++j) {
+                        CCEquality* eq = get_or_create_eq(rvec[i], rvec[j]);
+                        if (eq) lits.push_back(eq->get_pos_lit());
+                    }
+                }
+                auto* ann = engine_.own_annotation<CCAnnotation>(CCAnnotation::Kind::Array, "extFiniteCard");
+                Clause* cls = engine_.add_formula_clause(std::move(lits), ann);
+                last_fc_epoch_ = UINT64_MAX;
+                if (cls && (cls->empty() || engine_.has_conflict())) return cls;
+                return nullptr; // settle lower stratum before proceeding to higher strata
+            }
+        }
+    }
     if (cand_pairs.empty()) return nullptr;
+    // Sort candidate disequal array pairs strictly by ascending stratification level flevel(S).
+    std::stable_sort(cand_pairs.begin(), cand_pairs.end(), [this](const auto& x, const auto& y) {
+        return sort_levels_.level(x.first->sort()) < sort_levels_.level(y.first->sort());
+    });
     // Pre-index select terms by array rep for O(1) already-witnessed check
     get_selects_by_rep();
     // Pre-index direct 1-store edges between array reps
@@ -533,6 +591,25 @@ Clause* ArrayTheory::check_extensionality() {
                         }
                     }
                 }
+            }
+            // Bool-indexed array extensionality: enumerate {true, false} instead of minting @diff.
+            if (a->sort()->real_sort()->args()[0]->is_bool_sort()) {
+                ext_seen_.insert(key);
+                std::vector<Literal> lits;
+                CCEquality* ab_eq = get_or_create_eq(a, b);
+                if (ab_eq) lits.push_back(ab_eq->get_pos_lit());
+                for (CCTerm* kcc : {cc_.true_cc(), cc_.false_cc()}) {
+                    CCTerm* sa = get_or_create_select(a, kcc);
+                    CCTerm* sb = get_or_create_select(b, kcc);
+                    CCEquality* s_eq = get_or_create_eq(sa, sb);
+                    if (s_eq) lits.push_back(s_eq->get_neg_lit());
+                }
+                auto* ann = engine_.own_annotation<CCAnnotation>(
+                    CCAnnotation::Kind::Array, "extFiniteBool",
+                    std::vector<Term*>{a->flat_term(), b->flat_term()});
+                Clause* cls = engine_.add_formula_clause(std::move(lits), ann);
+                if (cls && (cls->empty() || engine_.has_conflict())) { last_fc_epoch_ = UINT64_MAX; return cls; }
+                continue;
             }
             // Finite BitVec-indexed array extensionality: enumerate domain elements for small widths (<= 4)!
             auto info_a = bv_arr_info_.find(a->flat_term());
@@ -803,6 +880,7 @@ void ArrayTheory::pop() {
     row_seen_.clear();
     roc_seen_.clear();
     ext_seen_.clear();
+    pigeonhole_seen_.clear();
     last_cp_epoch_ = UINT64_MAX;
     last_sbr_epoch_ = UINT64_MAX;
     last_fc_epoch_ = UINT64_MAX;

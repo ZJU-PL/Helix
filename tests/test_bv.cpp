@@ -1,0 +1,446 @@
+#include "interpolate/array_interpolator.hpp"
+#include "interpolate/aux_function_remover.hpp"
+#include "interpolate/datatype_interpolator.hpp"
+#include "interpolate/eq_interpolator.hpp"
+#include "interpolate/interpolant_purifier.hpp"
+#include "logic/bigint.hpp"
+#include "logic/formula_let.hpp"
+#include "logic/logics.hpp"
+#include "logic/print_term.hpp"
+#include "logic/rational.hpp"
+#include "logic/smtlib_constants.hpp"
+#include "logic/term_utils.hpp"
+#include "logic/theory.hpp"
+#include "model/model.hpp"
+#include "option/option_map.hpp"
+#include "proof/model_prover.hpp"
+#include "proof/proof_simplifier.hpp"
+#include "proof/resolute_rules.hpp"
+#include "theory/bv/bv_inverter.hpp"
+#include "theory/bv/bv_preproc.hpp"
+#include "theory/bv/bv_rewriter.hpp"
+#include "theory/bv/bv_sls.hpp"
+#include "theory/bv/bv_theory.hpp"
+#include "theory/bv/bv_quant.hpp"
+#include "theory/cclosure/cc_triggers.hpp"
+#include "theory/cclosure/cclosure.hpp"
+#include "theory/quant/dawg.hpp"
+#include "theory/quant/ematching.hpp"
+#include "util/linked_hash_map.hpp"
+#include "util/logger.hpp"
+
+#include <cassert>
+#include <iostream>
+#include <vector>
+
+using namespace helix;
+
+
+static void test_bv_four_phases() {
+    using namespace helix::bv;
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "FAIL test_bv_four_phases: " << msg << "\n";
+            std::abort();
+        }
+    };
+    auto replace_const = [](Theory& th, Term* root, Term* from, Term* to) -> Term* {
+        std::function<Term*(Term*)> go = [&](Term* t) -> Term* {
+            if (t == from) return to;
+            if (!t || !t->is_application()) return t;
+            auto* app = t->as_app();
+            std::vector<Term*> nps;
+            bool ch = false;
+            nps.reserve(app->num_params());
+            for (Term* p : app->parameters()) {
+                Term* np = go(p);
+                if (np != p) ch = true;
+                nps.push_back(np);
+            }
+            return ch ? th.term(app->function(), nps) : t;
+        };
+        return go(root);
+    };
+    DefaultLogger silent;
+    silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
+#ifdef HELIX_HAS_CADICAL
+    constexpr std::string_view kBvBackend = "cadical";
+#else
+    constexpr std::string_view kBvBackend = "builtin";
+#endif
+    auto mk_th = [&](std::string_view logic_name) {
+        return std::make_unique<Theory>(Logics::value_of(logic_name));
+    };
+
+    // 1. All 8 SMT-LIB 2.6 bv*o overflow predicates (incl. w=1 edge cases & constant folding)
+    {
+        auto th = mk_th("QF_BV");
+        BvRewriter rw(*th);
+        BvTheory bvt(*th, silent);
+        const char* bin_ops[] = {
+            smtlib::BVUADDO, smtlib::BVSADDO, smtlib::BVUSUBO, smtlib::BVSSUBO,
+            smtlib::BVUMULO, smtlib::BVSMULO, smtlib::BVSDIVO,
+        };
+        for (uint32_t w : {1u, 4u}) {
+            Sort* bs = th->get_bitvec_sort(w);
+            Sort* s1[1] = {bs};
+            Sort* s2[2] = {bs, bs};
+            Term* x = th->term(th->declare_fun("x_" + std::to_string(w), {}, bs));
+            Term* y = th->term(th->declare_fun("y_" + std::to_string(w), {}, bs));
+            Term* min_s = th->bitvec_const(BigInt::pow2(w - 1), w);
+            Term* zero = th->bitvec_const(BigInt(0), w);
+            chk(rw.rewrite(th->term(th->get_function(smtlib::BVNEGO, s1), min_s), {}) == th->true_term(), "bvnego min_s");
+            chk(rw.rewrite(th->term(th->get_function(smtlib::BVNEGO, s1), zero), {}) == th->false_term(), "bvnego zero");
+            Term* a_c = th->bitvec_const(BigInt(w == 1 ? 1 : 7), w);
+            Term* b_c = th->bitvec_const(BigInt(w == 1 ? 1 : 15), w);
+            Term* nego_eq = th->mk_not(th->mk_eq(
+                th->term(th->get_function(smtlib::BVNEGO, s1), x),
+                rw.rewrite(th->term(th->get_function(smtlib::BVNEGO, s1), a_c), {})));
+            chk(bvt.solve(std::vector<Term*>{th->mk_eq(x, a_c), nego_eq}, {}, kBvBackend) == BvResult::UNSAT, "bvnego sym");
+            bvt.reset();
+            for (const char* op : bin_ops) {
+                Term* folded = rw.rewrite(th->term(th->get_function(op, s2), a_c, b_c), {});
+                Term* sym = th->term(th->get_function(op, s2), x, y);
+                std::vector<Term*> as{th->mk_eq(x, a_c), th->mk_eq(y, b_c), th->mk_not(th->mk_eq(sym, folded))};
+                chk(bvt.solve(as, {}, kBvBackend) == BvResult::UNSAT, op);
+                bvt.reset();
+            }
+        }
+    }
+
+    // 2. BvRewriter normalize rules + BvAnd soundness + BvPreproc embedded & skeleton
+    {
+        auto th = mk_th("QF_BV");
+        BvRewriter rw(*th);
+        Sort* bv8 = th->get_bitvec_sort(8);
+        Sort* bv4 = th->get_bitvec_sort(4);
+        Sort* s2_8[2] = {bv8, bv8};
+        Sort* sc[2] = {bv4, bv4};
+        Term* x = th->term(th->declare_fun("x", {}, bv8));
+        Term* y = th->term(th->declare_fun("y", {}, bv8));
+        Term* z = th->term(th->declare_fun("z", {}, bv8));
+        Term* w = th->term(th->declare_fun("w", {}, bv8));
+        Term* a4 = th->term(th->declare_fun("a4", {}, bv4));
+        Term* b4 = th->term(th->declare_fun("b4", {}, bv4));
+        Term* z4 = th->bitvec_const(BigInt(0), 4);
+        Term* c0a = th->term(th->get_function(smtlib::CONCAT, sc), z4, a4);
+        Term* cb0 = th->term(th->get_function(smtlib::CONCAT, sc), b4, z4);
+        Term* cba = th->term(th->get_function(smtlib::CONCAT, sc), b4, a4);
+        chk(rw.rewrite(th->term(th->get_function(smtlib::BVOR, s2_8), c0a, cb0), {}) == cba, "NORM_BV_OR_CONCAT");
+        chk(rw.rewrite(th->term(th->get_function(smtlib::BVXOR, s2_8), c0a, cb0), {}) == cba, "NORM_BV_XOR_CONCAT");
+        chk(rw.rewrite(th->term(th->get_function(smtlib::BVADD, s2_8), c0a, cb0), {}) == cba, "NORM_BV_ADD_CONCAT");
+        Term* and_res = rw.rewrite(th->term(th->get_function(smtlib::BVAND, s2_8), c0a, cb0), {});
+        chk(and_res != cba, "BVAND must not use NORM_BV_OR_CONCAT");
+        {
+            BvTheory chk_t(*th, silent);
+            chk(chk_t.solve(std::vector<Term*>{th->mk_not(th->mk_eq(and_res, th->bitvec_const(BigInt(0), 8)))}, {}, kBvBackend) == BvResult::UNSAT, "BVAND == 0");
+        }
+        Term* mul_eq = th->mk_eq(th->term(th->get_function(smtlib::BVMUL, s2_8), x, th->bitvec_const(BigInt(3), 8)),
+                                 th->bitvec_const(BigInt(9), 8));
+        chk(rw.rewrite(mul_eq, {}) == th->mk_eq(x, th->bitvec_const(BigInt(3), 8)), "EQUAL_CONST_BV_MUL");
+        FunctionSymbol* addf = th->get_function(smtlib::BVADD, s2_8);
+        Term* add_eq = th->mk_eq(th->term(addf, th->term(addf, x, y), z),
+                                 th->term(addf, th->term(addf, y, w), z));
+        chk(rw.rewrite(add_eq, {}) == th->mk_eq(x, w), "multi-term BVADD cancel");
+
+        Term* p = th->term(th->declare_fun("p", {}, th->bool_sort()));
+        Term* q = th->term(th->declare_fun("q", {}, th->bool_sort()));
+        Term* d = th->mk_or(p, q);
+        Term* eq5 = th->mk_eq(x, th->bitvec_const(BigInt(5), 8));
+        std::vector<Term*> emb{d, th->mk_implies(d, eq5)};
+        std::vector<bool> skip{false, false};
+        chk(BvPreproc::apply_embedded_constraints(*th, emb, skip), "embedded_constraints");
+        chk(rw.rewrite(emb[1], {}) == eq5, "embedded_constraints rewrite");
+
+#ifdef HELIX_HAS_CADICAL
+        Term* eq7 = th->mk_eq(x, th->bitvec_const(BigInt(7), 8));
+        std::vector<Term*> skel{th->mk_or(eq5, eq7), th->mk_not(eq7)};
+        std::vector<bool> skskip{false, false};
+        chk(!BvPreproc::apply_skeleton_preproc(*th, skel, skskip, "cadical"), "skeleton backbone sat");
+        bool found_eq5 = false;
+        for (Term* t : skel) if (t == eq5) found_eq5 = true;
+        chk(found_eq5, "skeleton backbone eq5");
+
+        std::vector<Term*> skel_u{th->mk_or(p, q), th->mk_or(p, th->mk_not(q)), th->mk_not(p)};
+        std::vector<bool> uskip{false, false, false};
+        chk(BvPreproc::apply_skeleton_preproc(*th, skel_u, uskip, "cadical"), "skeleton unsat");
+#endif
+    }
+
+    // 3. Exhaustive Bitwuzla BvInverter Tables 3-7 soundness proof via CaDiCaL:
+    //    For every (op, idx_x, predicate), verify `IC(s, t) => exists x. P(x, s, t)` is a TAUTOLOGY!
+    {
+        auto th = mk_th("QF_BV");
+        uint32_t fctr = 0;
+        BvInverter inv(*th, fctr, /*underdet=*/true);
+        BvTheory bvt(*th, silent);
+        Sort* bv3 = th->get_bitvec_sort(3);
+        Sort* bv2 = th->get_bitvec_sort(2);
+        Sort* bv4 = th->get_bitvec_sort(4);
+        Sort* s2_3[2] = {bv3, bv3};
+        Sort* s2_2[2] = {bv2, bv2};
+        Term* x3 = th->term(th->declare_fun("x3", {}, bv3));
+        Term* s3 = th->term(th->declare_fun("s3", {}, bv3));
+        Term* t3 = th->term(th->declare_fun("t3", {}, bv3));
+        Term* x2 = th->term(th->declare_fun("x2", {}, bv2));
+        Term* s2v = th->term(th->declare_fun("s2v", {}, bv2));
+        Term* t4 = th->term(th->declare_fun("t4", {}, bv4));
+        Term* xb = th->term(th->declare_fun("xb", {}, th->bool_sort()));
+        Term* sb = th->term(th->declare_fun("sb", {}, th->bool_sort()));
+        Term* tb = th->term(th->declare_fun("tb", {}, th->bool_sort()));
+        Term* cb = th->term(th->declare_fun("cb", {}, th->bool_sort()));
+
+        auto mk_pred = [&](std::string_view p, Term* a, Term* b) -> Term* {
+            if (p == smtlib::EQUALS) return th->mk_eq(a, b);
+            if (p == smtlib::DISTINCT) return th->mk_distinct(std::array<Term*, 2>{a, b});
+            Sort* ps[2] = {a->sort(), b->sort()};
+            return th->term(th->get_function(p, ps), a, b);
+        };
+        const char* bv_preds[] = {
+            smtlib::EQUALS, smtlib::DISTINCT,
+            smtlib::BVULT, smtlib::BVULE, smtlib::BVUGT, smtlib::BVUGE,
+            smtlib::BVSLT, smtlib::BVSLE, smtlib::BVSGT, smtlib::BVSGE,
+        };
+        auto check_ic_sound = [&](std::string_view op_name, std::string_view pred,
+                                  Term* node, Term* x_var, Term* t_var, size_t idx_x,
+                                  uint32_t x_dom, bool x_is_bool) {
+            Term* ic = inv.ic_for_pred(pred, node, t_var, idx_x);
+            if (!ic) {
+                std::cerr << "BvInverter returned null IC for " << op_name << " pred=" << pred << " idx=" << idx_x << "\n";
+                std::abort();
+            }
+            std::vector<Term*> negs;
+            negs.push_back(ic);
+            for (uint32_t v = 0; v < x_dom; ++v) {
+                Term* vc = x_is_bool ? static_cast<Term*>(v ? th->true_term() : th->false_term())
+                                     : static_cast<Term*>(th->bitvec_const(BigInt(v), x_var->sort()->bitvec_width()));
+                Term* nx = replace_const(*th, node, x_var, vc);
+                negs.push_back(th->mk_not(mk_pred(pred, nx, t_var)));
+            }
+            bvt.reset();
+            BvResult r = bvt.solve(negs, {}, kBvBackend);
+            if (r != BvResult::UNSAT) {
+                std::cerr << "BvInverter IC UNSOUND for " << op_name << " pred=" << pred << " idx=" << idx_x
+                          << " ic=" << ic->to_string() << "\n";
+                std::abort();
+            }
+        };
+
+        for (const char* p : {smtlib::EQUALS, smtlib::DISTINCT}) {
+            for (size_t idx : {0u, 1u}) {
+                Term* a = (idx == 0) ? xb : sb;
+                Term* b = (idx == 0) ? sb : xb;
+                check_ic_sound("and", p, th->mk_and(a, b), xb, tb, idx, 2, true);
+                check_ic_sound("or",  p, th->mk_or(a, b),  xb, tb, idx, 2, true);
+            }
+        }
+        const char* bv_bin_ops[] = {
+            smtlib::BVAND, smtlib::BVOR, smtlib::BVMUL,
+            smtlib::BVUDIV, smtlib::BVUREM, smtlib::BVLSHR, smtlib::BVASHR, smtlib::BVSHL,
+        };
+        for (const char* op : bv_bin_ops) {
+            FunctionSymbol* f = th->get_function(op, s2_3);
+            for (size_t idx : {0u, 1u}) {
+                Term* node = (idx == 0) ? th->term(f, x3, s3) : th->term(f, s3, x3);
+                for (const char* p : bv_preds) {
+                    check_ic_sound(op, p, node, x3, t3, idx, 8, false);
+                }
+            }
+        }
+        for (const char* p : bv_preds) {
+            check_ic_sound("ite0", p, th->mk_ite(xb, s3, t3), xb, t3, 0, 2, true);
+            check_ic_sound("ite1", p, th->mk_ite(cb, x3, s3), x3, t3, 1, 8, false);
+            check_ic_sound("ite2", p, th->mk_ite(cb, s3, x3), x3, t3, 2, 8, false);
+        }
+        FunctionSymbol* cf = th->get_function(smtlib::CONCAT, s2_2);
+        std::string two = "2";
+        std::array<std::string_view, 1> sv2{two};
+        std::array<Sort*, 1> s1_2{bv2};
+        FunctionSymbol* sef = th->get_function_with_result(smtlib::SIGN_EXTEND, sv2, nullptr, s1_2);
+        for (const char* p : bv_preds) {
+            check_ic_sound("concat0", p, th->term(cf, x2, s2v), x2, t4, 0, 4, false);
+            check_ic_sound("concat1", p, th->term(cf, s2v, x2), x2, t4, 1, 4, false);
+            check_ic_sound("sext",    p, th->term(sef, x2),     x2, t4, 0, 4, false);
+        }
+        Term* x4 = th->term(th->declare_fun("x4", {}, bv4));
+        Term* ex_f = th->term(
+            th->get_function_with_result(smtlib::EXTRACT, std::array<std::string_view, 2>{"3", "1"}, nullptr,
+                                         std::array<Sort*, 1>{bv4}),
+            x4);
+        auto [inv_ex, conds_ex] = inv.invert(th->mk_eq(ex_f, th->bitvec_const(BigInt(5), 3)), x4);
+        chk(inv_ex != nullptr && conds_ex.empty(), "underdet extract invert");
+        bvt.reset();
+        chk(bvt.solve(std::vector<Term*>{th->mk_not(th->mk_eq(
+                          replace_const(*th, ex_f, x4, inv_ex), th->bitvec_const(BigInt(5), 3)))},
+                      {}, kBvBackend) == BvResult::UNSAT, "underdet extract sound");
+    }
+
+    // 4. BvQuantSolver: small-BV finite expansion, Array, uninterpreted sort U, unsat cores & assumptions
+    {
+        auto th = mk_th("AUFBV");
+        BvQuantSolver qs(*th, silent);
+        Sort* bv2 = th->get_bitvec_sort(2);
+        Sort* bv4 = th->get_bitvec_sort(4);
+        Sort* arr_s = th->get_array_sort(bv4, bv4);
+        Sort* u_s = th->get_sort(th->declare_sort("U", 0), {}, {});
+        Term* a = th->term(th->declare_fun("a", {}, arr_s));
+        Term* u1 = th->term(th->declare_fun("u1", {}, u_s));
+        Term* u2 = th->term(th->declare_fun("u2", {}, u_s));
+        Sort* uf_ps[2] = {u_s, bv4};
+        FunctionSymbol* fu = th->declare_fun("fu", uf_ps, bv4);
+        TermVariable* xv = th->create_term_variable("x", bv4);
+        Term* q_u = th->quantified_formula(QuantifiedFormula::FORALL, std::array<TermVariable*, 1>{xv},
+                                           th->mk_eq(th->term(fu, u1, xv), xv));
+        std::vector<Term*> as_u{
+            th->mk_distinct(std::array<Term*, 2>{u1, u2}),
+            q_u,
+            th->mk_eq(th->term(fu, u2, th->bitvec_const(BigInt(1), 4)), th->bitvec_const(BigInt(2), 4)),
+        };
+        chk(BvQuantSolver::can_handle(*th, as_u, {}), "BvQuantSolver can_handle U");
+        chk(qs.solve(as_u, {}, kBvBackend) == BvResult::SAT, "BvQuantSolver U SAT");
+        Term* q_a = th->quantified_formula(QuantifiedFormula::FORALL, std::array<TermVariable*, 1>{xv},
+                                           th->mk_eq(th->term(th->get_select_fun(arr_s), a, xv),
+                                                     th->bitvec_const(BigInt(0), 4)));
+        Term* bad_sel = th->mk_eq(th->term(th->get_select_fun(arr_s), a, th->bitvec_const(BigInt(3), 4)),
+                                  th->bitvec_const(BigInt(1), 4));
+        Term* filler = th->mk_eq(u1, u1);
+        std::vector<Term*> as_c{q_a, bad_sel, filler};
+        std::vector<std::string> nms{"qa", "bs", "fl"};
+        chk(qs.solve(as_c, {}, nms, {}, kBvBackend, true, false) == BvResult::UNSAT, "BvQuantSolver core UNSAT");
+        auto core = qs.unsat_core_names();
+        bool has_qa = false, has_bs = false, has_fl = false;
+        for (const auto& s : core) {
+            if (s == "qa") has_qa = true;
+            if (s == "bs") has_bs = true;
+            if (s == "fl") has_fl = true;
+        }
+        chk(has_qa && has_bs && !has_fl, "BvQuantSolver minimal core");
+        TermVariable* yv = th->create_term_variable("y", bv2);
+        Term* q_sm = th->quantified_formula(QuantifiedFormula::FORALL, std::array<TermVariable*, 1>{yv},
+                                            th->mk_eq(yv, th->bitvec_const(BigInt(0), 2)));
+        chk(qs.solve(std::vector<Term*>{q_sm}, {}, kBvBackend) == BvResult::UNSAT, "small-BV expansion");
+        Term* a_ok = th->mk_eq(u1, u2);
+        chk(qs.solve(std::vector<Term*>{q_a}, {}, {}, std::vector<Term*>{bad_sel, a_ok},
+                     kBvBackend, false, true) == BvResult::UNSAT, "BvQuantSolver assump UNSAT");
+        auto ua = qs.unsat_assumptions();
+        chk(ua.size() == 1 && ua[0] == bad_sel, "BvQuantSolver exact assump");
+    }
+
+    // 5. Verified BvSls local search on non-trivial pure QF_BV
+    {
+        auto th = mk_th("QF_BV");
+        Sort* bv16 = th->get_bitvec_sort(16);
+        Sort* s2[2] = {bv16, bv16};
+        Term* x = th->term(th->declare_fun("sx", {}, bv16));
+        Term* y = th->term(th->declare_fun("sy", {}, bv16));
+        Term* eq1 = th->mk_eq(th->term(th->get_function(smtlib::BVMUL, s2), x, th->bitvec_const(BigInt(5), 16)),
+                              th->bitvec_const(BigInt(0x1235), 16));
+        Term* eq2 = th->mk_eq(th->term(th->get_function(smtlib::BVADD, s2), x, y),
+                              th->bitvec_const(BigInt(0x4321), 16));
+        Term* lt = th->term(th->get_function(smtlib::BVULT, s2), y, th->bitvec_const(BigInt(0xf000), 16));
+        std::vector<Term*> sls_as{eq1, eq2, lt};
+        BvSls::ModelMap mdl;
+        chk(BvSls::try_solve(*th, sls_as, mdl), "BvSls try_solve");
+        chk(mdl.count(x) && mdl.count(y), "BvSls model keys");
+        BvTheory ver(*th, silent);
+        chk(ver.solve(std::vector<Term*>{eq1, eq2, lt, th->mk_eq(x, mdl[x]), th->mk_eq(y, mdl[y])},
+                      {}, kBvBackend) == BvResult::SAT, "BvSls model verified");
+    }
+
+    // 6. Array store-class equality consistency with zero user selects + nested array extensionality
+    {
+        auto th = mk_th("QF_ABV");
+        Sort* bv4 = th->get_bitvec_sort(4);
+        Sort* arr = th->get_array_sort(bv4, bv4);
+        Sort* narr = th->get_array_sort(bv4, arr);
+        Term* a = th->term(th->declare_fun("sa", {}, arr));
+        Term* idx = th->term(th->declare_fun("sidx", {}, bv4));
+        FunctionSymbol* stf = th->get_store_fun(arr);
+        Term* s1 = th->term(stf, std::array<Term*, 3>{a, idx, th->bitvec_const(BigInt(3), 4)});
+        Term* s2 = th->term(stf, std::array<Term*, 3>{a, idx, th->bitvec_const(BigInt(7), 4)});
+        BvTheory bvt(*th, silent);
+        chk(bvt.solve(std::vector<Term*>{th->mk_eq(s1, s2)}, {}, kBvBackend) == BvResult::UNSAT, "store eq diff val");
+        bvt.reset();
+        Term* na1 = th->term(th->declare_fun("na1", {}, narr));
+        Term* na2 = th->term(th->declare_fun("na2", {}, narr));
+        chk(bvt.solve(std::vector<Term*>{th->mk_distinct(std::array<Term*, 2>{na1, na2})}, {}, "builtin") == BvResult::SAT, "nested arr ext");
+    }
+
+    // 7. FastBv (w=1,8,32,64,128), DER/miniscoping/functional Skolemization, flatten_and, De Morgan
+    {
+        // FastBv inline + BigInt fallback exact checks
+        for (uint32_t w : {1u, 8u, 32u, 64u, 128u}) {
+            FastBv a = FastBv::from_u64(w == 1 ? 1 : 0xdeadbeefULL, w);
+            FastBv b = FastBv::from_u64(w == 1 ? 1 : 0x13579bdfULL, w);
+            FastBv inv;
+            chk(b.try_modinv(inv) && b.bv_mul(inv) == FastBv::one(w), "FastBv modinv");
+            chk(a.bv_add(b).bv_sub(b) == a, "FastBv add/sub");
+            chk(a.bv_xor(b).bv_xor(b) == a, "FastBv xor");
+            chk(a.bv_rol(3).bv_ror(3) == a, "FastBv rol/ror");
+            if (w == 64) {
+                chk(FastBv::min_signed(64).bv_nego(), "FastBv nego 64");
+                chk(FastBv::min_signed(64).bv_sdivo(FastBv::ones(64)), "FastBv sdivo 64");
+                chk(FastBv::ones(64).bv_uaddo(FastBv::one(64)), "FastBv uaddo 64");
+                chk(FastBv::max_signed(64).bv_saddo(FastBv::one(64)), "FastBv saddo 64");
+                chk(FastBv::zero(64).bv_usubo(FastBv::one(64)), "FastBv usubo 64");
+                chk(FastBv::min_signed(64).bv_ssubo(FastBv::one(64)), "FastBv ssubo 64");
+                chk(FastBv::min_signed(64).bv_umulo(FastBv::from_u64(2, 64)), "FastBv umulo 64");
+                chk(FastBv::min_signed(64).bv_smulo(FastBv::ones(64)), "FastBv smulo 64");
+            }
+        }
+        auto th = mk_th("BV");
+        BvRewriter rw(*th);
+        Sort* bv8 = th->get_bitvec_sort(8);
+        Sort* s1[1] = {bv8};
+        Sort* s2[2] = {bv8, bv8};
+        Term* x = th->term(th->declare_fun("dx", {}, bv8));
+        Term* y = th->term(th->declare_fun("dy", {}, bv8));
+        // De Morgan bvnot(bvor(bvnot(x), y)) -> bvand(x, bvnot(y))
+        FunctionSymbol* notf = th->get_function(smtlib::BVNOT, s1);
+        Term* dm = rw.rewrite(th->term(notf, th->term(th->get_function(smtlib::BVOR, s2), th->term(notf, x), y)), {});
+        chk(dm->is_application() && dm->as_app()->function()->name() == smtlib::BVAND, "De Morgan bvnot/bvor");
+        // flatten_and + subst
+        BvTheory bvt(*th, silent);
+        Term* fa = th->mk_and(th->mk_eq(x, th->bitvec_const(BigInt(5), 8)),
+                              th->term(th->get_function(smtlib::BVUGT, s2), x, th->bitvec_const(BigInt(10), 8)));
+        chk(bvt.solve(std::vector<Term*>{fa}, {}, kBvBackend) == BvResult::UNSAT, "flatten_and unsat");
+        // Quantifier preprocessing: generalized DER, OR miniscoping, functional Skolemization
+        BvQuantSolver qs(*th, silent);
+        TermVariable* vx = th->create_term_variable("qx", bv8);
+        TermVariable* vy = th->create_term_variable("qy", bv8);
+        // (forall qx. (=> (= (bvadd qx 5) 16) (bvugt qx 0))) -> (bvugt 11 0) -> true!
+        Term* q_der = th->quantified_formula(
+            QuantifiedFormula::FORALL, std::array<TermVariable*, 1>{vx},
+            th->mk_implies(
+                th->mk_eq(th->term(th->get_function(smtlib::BVADD, s2), vx, th->bitvec_const(BigInt(5), 8)),
+                          th->bitvec_const(BigInt(16), 8)),
+                th->term(th->get_function(smtlib::BVUGT, s2), vx, th->bitvec_const(BigInt(0), 8))));
+        chk(qs.preprocess_for_test(q_der) == th->true_term(), "Quant DER + inverse elim");
+        // (forall qx qy. (or (= qx y) (= qy x))) -> splits into independent 1-var foralls!
+        Term* q_ms = th->quantified_formula(
+            QuantifiedFormula::FORALL, std::array<TermVariable*, 2>{vx, vy},
+            th->mk_or(th->mk_eq(vx, y), th->mk_eq(vy, x)));
+        Term* ms_res = qs.preprocess_for_test(q_ms);
+        chk(ms_res->is_application() && ms_res->as_app()->function()->name() == smtlib::OR &&
+            ms_res->as_app()->param(0)->is_quantified() && ms_res->as_app()->param(1)->is_quantified(),
+            "Quant OR miniscoping");
+        // Functional Skolemization: (forall qx. (exists qy. (= qy (bvadd qx 1)))) -> no nested quant!
+        Term* q_sk = th->quantified_formula(
+            QuantifiedFormula::FORALL, std::array<TermVariable*, 1>{vx},
+            th->quantified_formula(
+                QuantifiedFormula::EXISTS, std::array<TermVariable*, 1>{vy},
+                th->mk_eq(vy, th->term(th->get_function(smtlib::BVADD, s2), vx, th->bitvec_const(BigInt(1), 8)))));
+        Term* sk_res = qs.preprocess_for_test(q_sk);
+        chk(sk_res->is_quantified() && !sk_res->as_quant()->subformula()->is_quantified(),
+            "Functional Skolemization");
+        chk(qs.solve(std::vector<Term*>{q_sk}, {}, kBvBackend) == BvResult::SAT, "Functional Skolem SAT");
+    }
+    std::cout << "[PASS] test_bv_four_phases\n";
+}
+
+
+int main() {
+    test_bv_four_phases();
+    std::cout << "All bv tests passed!\n";
+    return 0;
+}

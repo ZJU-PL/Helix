@@ -1,4 +1,6 @@
 #include "convert/clausifier.hpp"
+#include "convert/core_preproc.hpp"
+#include "convert/ite_flattener.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "theory/quant/quantifier_theory.hpp"
@@ -212,6 +214,30 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
         ite_proxy_map_[t] = p;
         ite_proxy_order_.push_back(t);
 
+        // Flatten nested non-Boolean ITE trees directly into
+        // branch clauses (pruning dead branches and skipping shared inner ITE nodes).
+        if (ite_flattening_ && !engine_.is_proof_generation_enabled()) {
+            std::vector<IteBranch> branches;
+            if (flatten_nested_ite(th_, t, shared_terms_, branches, 32) && branches.size() >= 2) {
+                for (const auto& br : branches) {
+                    std::vector<Literal> cl;
+                    cl.reserve(br.conds.size() + 1);
+                    bool taut = false;
+                    for (const auto& [cond, req] : br.conds) {
+                        Literal clit = get_literal(cond, true, true, source);
+                        Literal guard = req ? clit.negate() : clit;
+                        if (guard == true_lit_) { taut = true; break; }
+                        if (guard != false_lit_) cl.push_back(guard);
+                    }
+                    if (taut) continue;
+                    Term* leaf_lifted = lift_term_ites_and_aux(br.leaf, source);
+                    cl.push_back(encode_eq(p, leaf_lifted, source));
+                    add_clause(std::move(cl), source, t);
+                }
+                return p;
+            }
+        }
+
         Literal c_lit = get_literal(app->param(0), true, true, source);
         Term* then_t = lift_term_ites_and_aux(app->param(1), source);
         Term* else_t = lift_term_ites_and_aux(app->param(2), source);
@@ -326,24 +352,35 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
             if (ba.is_constant() && !ba.constant().is_zero()) {
                 BigInt bi = ba.constant().numerator();
                 BigInt abs_b = bi.abs();
-                FunctionSymbol* qfun = th_.get_or_create_fresh_aux_fun("@div", {}, th_.int_sort());
-                Term* q = th_.term(qfun);
-                Term* div_key = th_.term(th_.get_function(smtlib::DIV, std::array<Sort*, 2>{th_.int_sort(), th_.int_sort()}), a, b);
+                // Canonicalize negative divisors: Euclidean division satisfies
+                // div(a, -b) = -div(a, |b|) and mod(a, -b) = mod(a, |b|).
+                Sort* i2[2] = {th_.int_sort(), th_.int_sort()};
+                Term* abs_b_term = th_.numeral(abs_b, th_.int_sort());
+                Term* div_key = th_.term(th_.get_function(smtlib::DIV, i2), a, abs_b_term);
+                Term* q = nullptr;
                 if (auto qit = arith_aux_map_.find(div_key); qit != arith_aux_map_.end()) {
                     q = qit->second;
                 } else {
+                    FunctionSymbol* qfun = th_.get_or_create_fresh_aux_fun("@div", {}, th_.int_sort());
+                    q = th_.term(qfun);
                     arith_aux_map_[div_key] = q;
                     arith_aux_order_.push_back(div_key);
-                    // a - b*q >= 0  and  a - b*q < |b|
-                    Sort* i2[2] = {th_.int_sort(), th_.int_sort()};
-                    Term* bq = th_.term(th_.get_function(smtlib::MUL, i2), b, q);
+                    // a - |b|*q >= 0  and  a - |b|*q < |b|
+                    Term* bq = th_.term(th_.get_function(smtlib::MUL, i2), abs_b_term, q);
                     Term* rem = th_.term(th_.get_function(smtlib::MINUS, i2), a, bq);
                     assert_pos(th_.term(th_.get_function(smtlib::GEQ, i2), rem, th_.numeral(0, th_.int_sort())), source);
-                    assert_pos(th_.term(th_.get_function(smtlib::LT, i2), rem, th_.numeral(abs_b, th_.int_sort())), source);
+                    assert_pos(th_.term(th_.get_function(smtlib::LT, i2), rem, abs_b_term), source);
                 }
-                if (name == smtlib::DIV) return q;
-                Sort* i2[2] = {th_.int_sort(), th_.int_sort()};
-                Term* bq = th_.term(th_.get_function(smtlib::MUL, i2), b, q);
+                if (name == smtlib::DIV) {
+                    if (bi.is_negative()) {
+                        Term* neg_q = th_.term(th_.get_function(smtlib::MINUS, std::array<Sort*, 1>{th_.int_sort()}), q);
+                        arith_aux_map_[cur] = neg_q;
+                        arith_aux_order_.push_back(cur);
+                        return neg_q;
+                    }
+                    return q;
+                }
+                Term* bq = th_.term(th_.get_function(smtlib::MUL, i2), abs_b_term, q);
                 Term* rem = th_.term(th_.get_function(smtlib::MINUS, i2), a, bq);
                 arith_aux_map_[cur] = rem;
                 arith_aux_order_.push_back(cur);
@@ -1145,6 +1182,13 @@ void Clausifier::assert_pos(Term* f, const SourceAnnotation* source) {
             return;
         }
         if (name == smtlib::OR) {
+            if (!engine_.is_proof_generation_enabled()) {
+                Term* factored = factor_common_conjuncts(th_, f);
+                if (factored != f) {
+                    assert_pos(factored, source);
+                    return;
+                }
+            }
             std::vector<Literal> cl;
             cl.reserve(ps.size());
             for (Term* sub : ps) cl.push_back(get_literal(sub, true, false, source));

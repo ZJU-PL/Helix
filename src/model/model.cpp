@@ -361,6 +361,13 @@ void ModelBuilder::build() {
             }
         }
     }
+
+    // 6. Recover constants eliminated by level-0 preprocessing (core_subst).
+    for (const auto& [var, rhs] : elim_defs_) {
+        if (var && var->is_application() && var->as_app()->num_params() == 0) {
+            fun_defaults_[var->as_app()->function()] = evaluate(rhs);
+        }
+    }
 }
 
 Term* ModelBuilder::eval_uf(FunctionSymbol* fn, const std::vector<Term*>& arg_vals) {

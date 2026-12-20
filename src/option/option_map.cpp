@@ -60,6 +60,16 @@ void OptionMap::init_defaults() {
     random_seed_ = 11350294LL;
     verbosity_ = LogProxy::LOGLEVEL_INFO;
     sat_solver_ = "auto";
+    partial_restarts_ = true;
+    core_preproc_ = true;
+    ite_flattening_ = true;
+    symmetry_breaking_ = true;
+    la_transitive_prop_ = false;
+    la_diophantine_ = true;
+    diff_logic_fast_ = true;
+    quant_rl_order_ = false;
+    ef_solver_ = "auto";
+    ef_gen_mode_ = "auto";
     logger_.set_loglevel(verbosity_);
     check_type_ = CheckType::FULL;
     simplify_check_type_ = CheckType::QUICK;
@@ -125,7 +135,17 @@ bool OptionMap::has_option(std::string_view key) const {
            key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL ||
            key == smtlib::PRINT_TERMS_CSE ||
            key == smtlib::CONTINUE_ON_ERROR ||
-           key == ":sat-solver";
+           key == ":sat-solver" ||
+           key == ":partial-restarts" ||
+           key == ":core-preproc" ||
+           key == ":ite-flattening" ||
+           key == ":symmetry-breaking" ||
+           key == ":la-transitive-prop" ||
+           key == ":la-diophantine" ||
+           key == ":diff-logic-fast" ||
+           key == ":quant-rl-order" ||
+           key == ":ef-solver" ||
+           key == ":ef-gen-mode";
 }
 
 void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
@@ -135,7 +155,8 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
     } else if (key == smtlib::REGULAR_OUTPUT_CHANNEL || key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL ||
                key == smtlib::PROOF_TRANSFORMATION || key == smtlib::PROOF_LEVEL ||
                key == smtlib::CHECK_TYPE || key == smtlib::SIMPLIFY_CHECK_TYPE ||
-               key == smtlib::INSTANTIATION_METHOD || key == ":sat-solver") {
+               key == smtlib::INSTANTIATION_METHOD || key == ":sat-solver" ||
+               key == ":ef-solver" || key == ":ef-gen-mode") {
         set(key, std::string(raw));
     } else if (has_option(key)) {
         set(key, parse_bool(raw));
@@ -249,6 +270,30 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
         sat_solver_ = (l == "dpll") ? "builtin" : l;
         return;
     }
+    if (key == ":partial-restarts") { partial_restarts_ = as_bool(); return; }
+    if (key == ":core-preproc") { core_preproc_ = as_bool(); return; }
+    if (key == ":ite-flattening") { ite_flattening_ = as_bool(); return; }
+    if (key == ":symmetry-breaking") { symmetry_breaking_ = as_bool(); return; }
+    if (key == ":la-transitive-prop") { la_transitive_prop_ = as_bool(); return; }
+    if (key == ":la-diophantine") { la_diophantine_ = as_bool(); return; }
+    if (key == ":diff-logic-fast") { diff_logic_fast_ = as_bool(); return; }
+    if (key == ":quant-rl-order") { quant_rl_order_ = as_bool(); return; }
+    if (key == ":ef-solver") {
+        std::string l = to_lower_copy(as_str());
+        if (l != "auto" && l != "on" && l != "off") {
+            throw SMTLIBException("Invalid ef-solver mode: " + l);
+        }
+        ef_solver_ = l;
+        return;
+    }
+    if (key == ":ef-gen-mode") {
+        std::string l = to_lower_copy(as_str());
+        if (l != "auto" && l != "subst" && l != "proj" && l != "proj-wide") {
+            throw SMTLIBException("Invalid ef-gen-mode: " + l);
+        }
+        ef_gen_mode_ = l;
+        return;
+    }
 
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
@@ -319,6 +364,16 @@ OptionValue OptionMap::get(std::string_view key) const {
         }
     }
     if (key == ":sat-solver") return sat_solver_;
+    if (key == ":partial-restarts") return partial_restarts_;
+    if (key == ":core-preproc") return core_preproc_;
+    if (key == ":ite-flattening") return ite_flattening_;
+    if (key == ":symmetry-breaking") return symmetry_breaking_;
+    if (key == ":la-transitive-prop") return la_transitive_prop_;
+    if (key == ":la-diophantine") return la_diophantine_;
+    if (key == ":diff-logic-fast") return diff_logic_fast_;
+    if (key == ":quant-rl-order") return quant_rl_order_;
+    if (key == ":ef-solver") return ef_solver_;
+    if (key == ":ef-gen-mode") return ef_gen_mode_;
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
 

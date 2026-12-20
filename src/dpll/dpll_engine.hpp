@@ -52,6 +52,8 @@ public:
     uint8_t check_type() const noexcept { return check_type_; }
     void set_simplify_check_type(uint8_t ct) noexcept { simplify_check_type_ = ct; }
     uint8_t simplify_check_type() const noexcept { return simplify_check_type_; }
+    void set_partial_restarts(bool enabled) noexcept { partial_restarts_ = enabled; }
+    bool partial_restarts() const noexcept { return partial_restarts_; }
     std::vector<std::string> get_unsat_core_names() const;
     void set_random_seed(uint64_t seed) { rng_.seed(seed); }
     void set_resource_limit(uint64_t limit) noexcept { resource_limit_ = limit; }
@@ -129,6 +131,7 @@ public:
     uint64_t num_conflicts() const noexcept { return num_conflicts_; }
     uint64_t num_propagations() const noexcept { return num_propagations_; }
     uint64_t num_restarts() const noexcept { return num_restarts_; }
+    uint64_t num_partial_restarts() const noexcept { return num_partial_restarts_; }
     uint64_t num_theory_conflicts() const noexcept { return num_theory_conflicts_; }
     uint64_t num_theory_props() const noexcept { return num_theory_props_; }
     uint64_t num_learnt_clauses() const noexcept { return learnts_.size(); }
@@ -155,6 +158,7 @@ private:
     void attach_clause(Clause* cls);
     void detach_clause(Clause* cls);
     void reduce_learnts();
+    void partial_restart();
     void handle_unsat_clause(Clause* cls);
     bool apply_assumptions();
     Literal pick_branch_literal();
@@ -223,6 +227,7 @@ private:
     std::mt19937_64 rng_{11350294ULL};
 
     // Restarts & GC
+    bool partial_restarts_ = true;
     uint32_t restart_idx_ = 1;
     uint64_t next_restart_ = RESTART_FACTOR;
     uint64_t max_learnts_ = 2000;
@@ -234,6 +239,7 @@ private:
     uint64_t num_conflicts_ = 0;
     uint64_t num_propagations_ = 0;
     uint64_t num_restarts_ = 0;
+    uint64_t num_partial_restarts_ = 0;
     uint64_t num_theory_conflicts_ = 0;
     uint64_t num_theory_props_ = 0;
 };

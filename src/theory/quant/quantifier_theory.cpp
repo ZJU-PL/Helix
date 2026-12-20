@@ -570,6 +570,7 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
     struct ScoredMatch {
         int score; // -1 conflict, 0 unknown, +1 satisfied
         std::vector<CCTerm*> rep_tuple;
+        std::vector<uint32_t> matched_term_ids;
         std::unordered_map<TermVariable*, Term*> subst;
     };
     std::vector<ScoredMatch> scored;
@@ -580,7 +581,8 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
         EMatchingProgram prog = EMatchingEngine::compile(cc_, vars_copy, mp);
         std::vector<EMatchResult> em_matches;
         if (prog.valid) {
-            EMatchingEngine::execute(cc_, prog, &dawg_, quants_[qidx].emitted_dawg, 1, 64, em_matches);
+            EMatchingEngine::execute(cc_, prog, &dawg_, quants_[qidx].emitted_dawg, 1, 64,
+                                     em_matches, rl_order_ ? &term_learner_ : nullptr);
         } else {
             // Fallback recursive matcher for bare-variable or non-compiled triggers
             std::unordered_map<TermVariable*, Term*> subst;
@@ -601,11 +603,19 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
             Term* inst = substitute_term(th_, body, er.subst);
             if (inst_seen_.count(inst) || !cand_inst_seen.insert(inst).second) continue;
             if (inst_method_ == INST_EMATCHING_LAZY) {
-                scored.push_back({0, std::move(er.rep_tuple), std::move(er.subst)});
+                scored.push_back({0, std::move(er.rep_tuple), std::move(er.matched_term_ids), std::move(er.subst)});
                 continue;
             }
             int sc = eval_ground_status(inst);
-            if (sc > 0) { had_satisfied_match = true; continue; } // already satisfied under current assignment
+            if (sc > 0) {
+                had_satisfied_match = true;
+                if (rl_order_) {
+                    for (uint32_t tid : er.matched_term_ids) {
+                        term_learner_.update_index_reward(tid, 25.0);
+                    }
+                }
+                continue; // already satisfied under current assignment
+            }
             if (inst_method_ == INST_AUF_CONFLICT && sc == 0) {
                 // In AUF_CONFLICT mode, keep array/UF-trigger matches and still allow fallback if none conflict
                 bool has_auf = false;
@@ -619,7 +629,7 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
                 }
                 if (!has_auf) continue;
             }
-            scored.push_back({sc, std::move(er.rep_tuple), std::move(er.subst)});
+            scored.push_back({sc, std::move(er.rep_tuple), std::move(er.matched_term_ids), std::move(er.subst)});
         }
     }
 
@@ -653,6 +663,13 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
         Term* guarded = th_.mk_implies(guard_lit.get_smt_formula(th_), inst);
         ++quants_[qidx].inst_count;
         added_any = true;
+        if (rl_order_) {
+            double r = (sm.score < 0) ? 200.0 : 100.0;
+            for (uint32_t tid : sm.matched_term_ids) {
+                term_learner_.record_used(tid);
+                term_learner_.update_index_reward(tid, r);
+            }
+        }
         clausifier_.add_formula(guarded, source);
     }
 
@@ -1560,6 +1577,8 @@ Clause* QuantifierTheory::final_check() {
     size_t n = quants_.size();
     uint64_t cur_epoch = cc_.merge_epoch();
     bool global_changed = (trail_before != last_fc_trail_size_ || atoms_before != last_fc_atoms_size_);
+    std::vector<uint32_t> order;
+    order.reserve(n);
     for (size_t i = 0; i < n; ++i) {
         bool has_bc = !quants_[i].bound_constraints.empty();
         bool has_unk = quants_[i].unknown_dawg_pending;
@@ -1568,10 +1587,40 @@ Clause* QuantifierTheory::final_check() {
             !is_dirty && !((has_bc || has_unk) && global_changed)) {
             continue;
         }
+        order.push_back(static_cast<uint32_t>(i));
+    }
+    if (rl_order_ && order.size() > 1) {
+        cnstr_learner_.ensure_size(n);
+        cnstr_learner_.order_candidates(order);
+    }
+    if (rl_order_) {
+        cnstr_learner_.commit_round();
+        cnstr_learner_.decay_epsilon();
+        cnstr_learner_.reset_round();
+        term_learner_.commit_round();
+        term_learner_.decay_epsilon();
+        term_learner_.reset_round();
+    }
+    for (uint32_t idx : order) {
+        size_t i = idx;
         dirty_quants_.erase(i);
         quants_[i].unknown_dawg_pending = false;
         quants_[i].evaluated_once = true;
-        if (instantiate_entry(i)) any = true;
+        size_t tb = engine_.trail().size();
+        bool inst_did = instantiate_entry(i);
+        if (inst_did) {
+            any = true;
+            if (rl_order_) {
+                cnstr_learner_.record_used(idx);
+                if (engine_.has_conflict()) {
+                    cnstr_learner_.update_index_reward(idx, 200.0);
+                } else if (engine_.trail().size() > tb) {
+                    cnstr_learner_.update_index_reward(idx, 120.0);
+                } else {
+                    cnstr_learner_.update_index_reward(idx, 50.0);
+                }
+            }
+        }
     }
     last_fc_trail_size_ = engine_.trail().size();
     last_fc_atoms_size_ = engine_.all_atoms().size();
@@ -1601,6 +1650,14 @@ int QuantifierTheory::check_completeness() {
 }
 
 void QuantifierTheory::backtrack_all() {
+    if (rl_order_ && last_decide_level_ > 0) {
+        double r = static_cast<double>(last_decide_level_) * 10.0;
+        cnstr_learner_.add_reward(r);
+        cnstr_learner_.commit_round();
+        term_learner_.add_reward(r);
+        term_learner_.commit_round();
+    }
+    last_decide_level_ = 0;
     mbqi_verified_ = false;
     mbqi_rounds_ = 0;
     for (size_t i = 0; i < quants_.size(); ++i) dirty_quants_.insert(i);
@@ -1615,6 +1672,8 @@ void QuantifierTheory::push() {
 void QuantifierTheory::pop() {
     quants_.resize(quant_marks_.back());
     quant_marks_.pop_back();
+    cnstr_learner_.resize(quants_.size());
+    term_learner_.resize(cc_.all_terms().size());
     trigger_watchers_.clear();
     func_trigger_indices_.clear();
     triggers_.clear();

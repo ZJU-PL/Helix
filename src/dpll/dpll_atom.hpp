@@ -105,10 +105,21 @@ public:
     uint32_t mark = 0;                 // scratch mark for conflict analysis / proofs
     uint32_t dedup_mark = 0;           // dedicated mark for clause deduplication
 
+    // Flat binary watch entry (avoids swap/compaction overhead of general 2WL)
+    struct BinWatch {
+        Literal other;
+        Clause* cls;
+    };
+    std::vector<BinWatch> pos_bin_watchers;
+    std::vector<BinWatch> neg_bin_watchers;
+
     // Watch lists stored flat on atom for cache locality!
     std::vector<Clause*> pos_watchers;
     std::vector<Clause*> neg_watchers;
 
+    std::vector<BinWatch>& bin_watchers_for_false_lit(Literal false_lit) noexcept {
+        return false_lit.is_negated() ? neg_bin_watchers : pos_bin_watchers;
+    }
     std::vector<Clause*>& watchers_for_false_lit(Literal false_lit) noexcept {
         return false_lit.is_negated() ? neg_watchers : pos_watchers;
     }

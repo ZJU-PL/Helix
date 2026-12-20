@@ -19,6 +19,7 @@ public:
 
     bool empty() const noexcept { return heap_.empty(); }
     size_t size() const noexcept { return heap_.size(); }
+    DPLLAtom* peek() const noexcept { return heap_.empty() ? nullptr : heap_[0]; }
 
     DPLLAtom* pop() {
         if (heap_.empty()) return nullptr;

@@ -1,4 +1,5 @@
 #include "smtlib2/helix_solver.hpp"
+#include "convert/core_preproc.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "interpolate/aux_function_remover.hpp"
 #include "interpolate/interpolator.hpp"
@@ -38,18 +39,25 @@ void HelixSolver::init_engine() {
     arr_ = std::make_unique<ArrayTheory>(*cc_);
     dt_ = std::make_unique<DataTypeTheory>(*cc_);
     linar_ = std::make_unique<LinArSolve>(*engine_, cc_.get());
+    linar_->set_diophantine_enabled(options_.la_diophantine());
+    linar_->set_transitive_prop(options_.la_transitive_prop());
     clausifier_ = std::make_unique<Clausifier>(*engine_, *cc_, *arr_, *dt_, *linar_);
     quant_ = std::make_unique<QuantifierTheory>(*engine_, *cc_, *linar_, *clausifier_);
     cc_->set_offset_equalities(options_.offset_equalities());
     engine_->set_check_type(static_cast<uint8_t>(options_.check_type()));
     engine_->set_simplify_check_type(static_cast<uint8_t>(options_.simplify_check_type()));
+    engine_->set_partial_restarts(options_.partial_restarts());
     quant_->set_unknown_term_dawgs(options_.unknown_term_dawgs());
     quant_->set_propagate_unknown_terms(options_.propagate_unknown_terms());
     quant_->set_propagate_unknown_aux(options_.propagate_unknown_aux());
     quant_->set_instantiation_method(static_cast<uint8_t>(options_.instantiation_method()));
+    quant_->set_rl_order(options_.quant_rl_order());
     bv_theory_ = std::make_unique<bv::BvTheory>(theory_, options_.logger(), &timeout_);
     bv_quant_ = std::make_unique<bv::BvQuantSolver>(theory_, options_.logger(), &timeout_);
+    dl_solver_ = std::make_unique<dl::DiffLogicSolver>(theory_, options_.logger(), &timeout_);
+    ef_solver_ = std::make_unique<ef::EfSolver>(theory_, options_.logger(), &timeout_);
     clausifier_->set_pattern_map(&pattern_map_);
+    clausifier_->set_ite_flattening(options_.ite_flattening());
 
     // Theory order matters: CC, LinAr, Array, DataType, Quantifier
     engine_->add_theory(cc_.get());
@@ -60,7 +68,12 @@ void HelixSolver::init_engine() {
     model_.reset();
     model_valid_ = false;
     bv_deferred_ = false;
+    core_deferred_ = false;
+    core_preproc_applied_ = false;
+    core_elim_defs_.clear();
     bv_model_active_ = false;
+    dl_model_active_ = false;
+    ef_model_active_ = false;
     bv_quant_model_active_ = false;
     bv_quant_unsat_core_active_ = false;
     bv_quant_unsat_assump_active_ = false;
@@ -87,6 +100,41 @@ bool HelixSolver::can_use_fast_bv() const {
         return false;
     }
     return true;
+}
+
+bool HelixSolver::can_use_core_preproc() const {
+    if (!options_.core_preproc()) return false;
+    if (options_.produce_proofs() || options_.proof_check_mode() ||
+        options_.produce_interpolants() || options_.produce_unsat_cores() ||
+        options_.produce_unsat_assumptions() ||
+        options_.effective_proof_mode() != ProofMode::NONE) {
+        return false;
+    }
+    return true;
+}
+
+void HelixSolver::flush_core_deferred(bool apply_preproc) {
+    if (!core_deferred_) return;
+    core_deferred_ = false;
+    std::vector<Term*> work = assertions_;
+    std::vector<std::string> names = assertion_names_;
+    core_elim_defs_.clear();
+    core_preproc_applied_ = false;
+    SharedTermMap shared_map;
+    if (apply_preproc && can_use_core_preproc() && !work.empty()) {
+        run_core_preproc(theory_, work, core_elim_defs_, options_.symmetry_breaking());
+        core_preproc_applied_ = !core_elim_defs_.empty() || work.size() != assertions_.size();
+        // If core_preproc transformed assertions, update names vector safely (no cores in this mode).
+        names.assign(work.size(), "");
+        shared_map.add_terms(work);
+        clausifier_->set_shared_terms(&shared_map.shared_set());
+    }
+    for (size_t i = 0; i < work.size(); ++i) {
+        const std::string& lbl = (i < names.size()) ? names[i] : std::string{};
+        const SourceAnnotation* src = engine_->own_annotation<SourceAnnotation>(lbl, work[i]);
+        clausifier_->add_formula(work[i], src);
+    }
+    clausifier_->set_shared_terms(nullptr);
 }
 
 void HelixSolver::replay_bv_deferred_to_clausifier() {
@@ -148,6 +196,16 @@ void HelixSolver::set_option(std::string_view opt, const OptionValue& value) {
         engine_->set_check_type(static_cast<uint8_t>(options_.check_type()));
     } else if (opt == smtlib::SIMPLIFY_CHECK_TYPE && engine_) {
         engine_->set_simplify_check_type(static_cast<uint8_t>(options_.simplify_check_type()));
+    } else if (opt == ":partial-restarts" && engine_) {
+        engine_->set_partial_restarts(options_.partial_restarts());
+    } else if (opt == ":ite-flattening" && clausifier_) {
+        clausifier_->set_ite_flattening(options_.ite_flattening());
+    } else if (opt == ":la-diophantine" && linar_) {
+        linar_->set_diophantine_enabled(options_.la_diophantine());
+    } else if (opt == ":la-transitive-prop" && linar_) {
+        linar_->set_transitive_prop(options_.la_transitive_prop());
+    } else if (opt == ":quant-rl-order" && quant_) {
+        quant_->set_rl_order(options_.quant_rl_order());
     } else if (opt == smtlib::INSTANTIATION_METHOD && quant_) {
         quant_->set_instantiation_method(static_cast<uint8_t>(options_.instantiation_method()));
     } else if (opt == smtlib::UNKNOWN_TERM_DAWGS && quant_) {
@@ -279,6 +337,22 @@ void HelixSolver::extract_named_annotations(Term* t, std::string& out_name) {
 void HelixSolver::push(uint32_t levels) {
     ensure_logic();
     engine_->clear_assumptions();
+    if (core_deferred_) {
+        flush_core_deferred(false);
+    } else if (core_preproc_applied_) {
+        // Re-sync original assertions cleanly before entering an incremental scope.
+        auto saved_a = assertions_;
+        auto saved_n = assertion_names_;
+        auto saved_na = named_assertions_;
+        init_engine();
+        assertions_ = std::move(saved_a);
+        assertion_names_ = std::move(saved_n);
+        named_assertions_ = std::move(saved_na);
+        for (size_t i = 0; i < assertions_.size(); ++i) {
+            const SourceAnnotation* src = engine_->own_annotation<SourceAnnotation>(assertion_names_[i], assertions_[i]);
+            clausifier_->add_formula(assertions_[i], src);
+        }
+    }
     for (uint32_t i = 0; i < levels; ++i) {
         theory_.push();
         engine_->push();
@@ -291,6 +365,8 @@ void HelixSolver::push(uint32_t levels) {
     }
     model_valid_ = false;
     bv_model_active_ = false;
+    dl_model_active_ = false;
+    ef_model_active_ = false;
     bv_quant_model_active_ = false;
     bv_quant_unsat_core_active_ = false;
     bv_quant_unsat_assump_active_ = false;
@@ -324,6 +400,8 @@ void HelixSolver::pop(uint32_t levels) {
     }
     model_valid_ = false;
     bv_model_active_ = false;
+    dl_model_active_ = false;
+    ef_model_active_ = false;
     bv_quant_model_active_ = false;
     last_result_ = LBool::UNKNOWN;
 }
@@ -346,17 +424,37 @@ LBool HelixSolver::assert_term(Term* term) {
     }
     model_valid_ = false;
     bv_model_active_ = false;
+    dl_model_active_ = false;
+    ef_model_active_ = false;
     bv_quant_model_active_ = false;
     bv_quant_unsat_core_active_ = false;
     bv_quant_unsat_assump_active_ = false;
     bv_unsat_core_active_ = false;
     bv_unsat_assump_active_ = false;
     last_result_ = LBool::UNKNOWN;
+    if (core_preproc_applied_) {
+        auto saved_a = assertions_;
+        auto saved_n = assertion_names_;
+        auto saved_na = named_assertions_;
+        init_engine();
+        assertions_ = std::move(saved_a);
+        assertion_names_ = std::move(saved_n);
+        named_assertions_ = std::move(saved_na);
+        for (size_t i = 0; i + 1 < assertions_.size(); ++i) {
+            const SourceAnnotation* src = engine_->own_annotation<SourceAnnotation>(assertion_names_[i], assertions_[i]);
+            clausifier_->add_formula(assertions_[i], src);
+        }
+    }
     if (can_use_fast_bv() && (bv_deferred_ || assertions_.size() == 1)) {
         bv_deferred_ = true;
         return LBool::UNKNOWN;
     }
     if (bv_deferred_) replay_bv_deferred_to_clausifier();
+    if (stack_level_ == 0 && can_use_core_preproc() && (core_deferred_ || assertions_.size() == 1)) {
+        core_deferred_ = true;
+        return LBool::UNKNOWN;
+    }
+    if (core_deferred_) flush_core_deferred(false);
     const SourceAnnotation* src = engine_->own_annotation<SourceAnnotation>(label, term);
     clausifier_->add_formula(term, src);
     return engine_->is_unsat() ? LBool::UNSAT : LBool::UNKNOWN;
@@ -367,6 +465,8 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     model_.reset();
     model_valid_ = false;
     bv_model_active_ = false;
+    dl_model_active_ = false;
+    ef_model_active_ = false;
     bv_quant_model_active_ = false;
     reason_unknown_ = ReasonUnknown::NONE;
     engine_->clear_assumptions();
@@ -507,6 +607,81 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     } else if (bv_deferred_) {
         bv_theory_->reset();
         replay_bv_deferred_to_clausifier();
+    }
+
+    // Fast path: incremental Floyd-Warshall for pure QF_IDL / QF_RDL (non-proof/non-core/level-0).
+    if (options_.diff_logic_fast() && dl_solver_ && dl::DiffLogicSolver::can_handle(theory_) &&
+        stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
+        !options_.produce_proofs() && !options_.proof_check_mode() &&
+        !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
+        !options_.produce_unsat_assumptions() &&
+        options_.effective_proof_mode() == ProofMode::NONE) {
+        bool is_int_dl = (theory_.logic().name() == "QF_IDL");
+        dl::DlResult dlr = dl_solver_->solve(assertions_, is_int_dl);
+        if (dlr == dl::DlResult::UNSAT) {
+            last_result_ = LBool::UNSAT;
+            return LBool::UNSAT;
+        }
+        if (dlr == dl::DlResult::SAT) {
+            last_result_ = LBool::SAT;
+            dl_model_active_ = true;
+            model_valid_ = true;
+            if (options_.model_check_mode()) {
+                std::string err;
+                if (!dl_solver_->check_assertions(assertions_, err)) {
+                    options_.logger().error(err);
+                }
+            }
+            return LBool::SAT;
+        }
+        if (dlr == dl::DlResult::UNKNOWN) {
+            last_result_ = LBool::UNKNOWN;
+            reason_unknown_ = ReasonUnknown::TIMEOUT;
+            return LBool::UNKNOWN;
+        }
+        dl_solver_->reset();
+    }
+
+    // Tier 2 fast path: Exists-Forall CEGAR solver with MBP generalization (non-proof/non-core/level-0).
+    if (options_.ef_solver() != "off" && ef_solver_ && ef::EfSolver::can_handle(theory_) &&
+        stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
+        !options_.produce_proofs() && !options_.proof_check_mode() &&
+        !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
+        !options_.produce_unsat_assumptions() &&
+        options_.effective_proof_mode() == ProofMode::NONE) {
+        ef::EfResult efr = ef_solver_->solve(assertions_, options_.ef_gen_mode());
+        if (efr == ef::EfResult::UNSAT) {
+            last_result_ = LBool::UNSAT;
+            return LBool::UNSAT;
+        }
+        if (efr == ef::EfResult::SAT) {
+            last_result_ = LBool::SAT;
+            ef_model_active_ = true;
+            model_valid_ = true;
+            return LBool::SAT;
+        }
+        if (efr == ef::EfResult::UNKNOWN && options_.ef_solver() == "on") {
+            last_result_ = LBool::UNKNOWN;
+            reason_unknown_ = ReasonUnknown::INCOMPLETE;
+            return LBool::UNKNOWN;
+        }
+        ef_solver_->reset();
+    }
+
+    if (core_deferred_) {
+        flush_core_deferred(!has_assumptions || assumptions.empty());
+    } else if (core_preproc_applied_ && has_assumptions && !assumptions.empty()) {
+        auto saved_a = assertions_;
+        auto saved_n = assertion_names_;
+        auto saved_na = named_assertions_;
+        init_engine();
+        assertions_ = std::move(saved_a);
+        assertion_names_ = std::move(saved_n);
+        named_assertions_ = std::move(saved_na);
+        for (size_t i = 0; i < assertions_.size(); ++i) {
+            const SourceAnnotation* src = engine_->own_annotation<SourceAnnotation>(assertion_names_[i], assertions_[i]);
+            clausifier_->add_formula(assertions_[i], src);
+        }
     }
 
     if (has_assumptions && !assumptions.empty()) {
@@ -764,6 +939,9 @@ void HelixSolver::ensure_model_built() {
     if (model_valid_ && model_) return;
     model_ = std::make_unique<ModelBuilder>(theory_, *engine_, *cc_, *linar_, *clausifier_,
                                             options_.models_partial());
+    if (!core_elim_defs_.empty()) {
+        model_->set_elim_defs(core_elim_defs_);
+    }
     model_->build();
     model_valid_ = true;
 }
@@ -780,6 +958,22 @@ std::vector<GetValueResult> HelixSolver::get_value(std::span<Term* const> terms)
         res.reserve(terms.size());
         for (Term* t : terms) {
             res.push_back({t, bv_quant_->evaluate(t)});
+        }
+        return res;
+    }
+    if (ef_model_active_) {
+        std::vector<GetValueResult> res;
+        res.reserve(terms.size());
+        for (Term* t : terms) {
+            res.push_back({t, ef_solver_->evaluate(t)});
+        }
+        return res;
+    }
+    if (dl_model_active_) {
+        std::vector<GetValueResult> res;
+        res.reserve(terms.size());
+        for (Term* t : terms) {
+            res.push_back({t, dl_solver_->evaluate(t)});
         }
         return res;
     }
@@ -807,12 +1001,13 @@ std::vector<std::pair<std::string, bool>> HelixSolver::get_assignment() {
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
         throw SMTLIBException("No assignment available");
     }
-    if (!bv_model_active_ && !bv_quant_model_active_) ensure_model_built();
+    if (!bv_model_active_ && !bv_quant_model_active_ && !dl_model_active_) ensure_model_built();
     std::vector<std::pair<std::string, bool>> res;
     for (const auto& [name, term] : named_assertions_) {
         if (term->sort()->is_bool_sort()) {
             Term* v = bv_quant_model_active_ ? bv_quant_->evaluate(term)
-                    : (bv_model_active_ ? bv_theory_->evaluate(term) : model_->evaluate(term));
+                    : (dl_model_active_ ? dl_solver_->evaluate(term)
+                    : (bv_model_active_ ? bv_theory_->evaluate(term) : model_->evaluate(term)));
             res.emplace_back(name, v == theory_.true_term());
         }
     }
@@ -828,6 +1023,24 @@ std::string HelixSolver::get_model_string() {
     }
     if (bv_quant_model_active_) {
         return bv_quant_->format_model(assertions_);
+    }
+    if (ef_model_active_) {
+        return ef_solver_->format_model();
+    }
+    if (dl_model_active_) {
+        std::ostringstream os;
+        os << "(\n";
+        for (FunctionSymbol* fn : theory_.all_declared_funs_order()) {
+            if (!fn->is_uninterpreted() || fn->is_defined() || fn->num_params() != 0) continue;
+            Term* ft = theory_.term(fn);
+            Term* val = dl_solver_->evaluate(ft);
+            if (val) {
+                os << "  (define-fun " << fn->name() << " () " << fn->return_sort()->to_string()
+                   << " " << val->to_string() << ")\n";
+            }
+        }
+        os << ")";
+        return os.str();
     }
     if (bv_model_active_) {
         return bv_theory_->format_model(assertions_);

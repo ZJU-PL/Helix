@@ -4,8 +4,11 @@
 #include "dpll/dpll_engine.hpp"
 #include "dpll/i_theory.hpp"
 #include "theory/cclosure/cc_term.hpp"
+#include "theory/linar/diophantine_systems.hpp"
+#include "theory/linar/integrality_constraints.hpp"
 #include "theory/linar/lin_var.hpp"
 #include "theory/linar/nonlinear_solve.hpp"
+#include "theory/linar/offset_equalities.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -136,6 +139,8 @@ public:
     ~LinArSolve() override;
 
     void set_cclosure(CClosure* cc) noexcept { cc_ = cc; }
+    void set_diophantine_enabled(bool e) noexcept { diophantine_enabled_ = e; }
+    void set_transitive_prop(bool e) noexcept { transitive_prop_ = e; }
 
     // Build / retrieve variables and constraints from normalized SMTAffineTerm
     LinVar* get_or_create_base_var(Term* t);
@@ -220,6 +225,7 @@ private:
 
     struct LiteralMark {
         size_t bound_undo_pos;
+        size_t offset_mark;
     };
 
     // Core Simplex operations
@@ -242,6 +248,9 @@ private:
 
     // Integer & equality handling
     Clause* check_integer_gcd(LinVar* v);
+    bool try_period_phase_tighten();
+    Clause* check_diophantine_system();
+    void notify_offset_eq_tight(LinVar* v, const Rational& val, Literal reason);
     bool generate_hnf_cut();
     Clause* check_integer_feasibility();
     Clause* check_disequalities();
@@ -380,6 +389,14 @@ private:
 
     // Nonlinear arithmetic refinement solver (NIA / NRA)
     NonlinearSolve nl_;
+
+    // Extended simplex solvers & propagation flags
+    bool diophantine_enabled_ = true;
+    bool transitive_prop_ = false;
+    OffsetEqualityTable offset_eq_;
+    std::vector<Literal> offset_reason_lits_;
+    std::vector<size_t> offset_reason_marks_;
+    std::vector<size_t> offset_undo_marks_;
 };
 
 } // namespace helix

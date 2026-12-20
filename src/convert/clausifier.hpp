@@ -27,6 +27,10 @@ public:
     void set_pattern_map(const std::unordered_map<Term*, std::vector<std::vector<Term*>>>* pm) noexcept {
         pattern_map_ = pm;
     }
+    void set_ite_flattening(bool enabled) noexcept { ite_flattening_ = enabled; }
+    void set_shared_terms(const std::unordered_set<Term*, TermPtrHash, TermPtrEq>* shared) noexcept {
+        shared_terms_ = shared;
+    }
 
     // Assert a closed SMT-LIB formula with optional SourceAnnotation (for unsat core / interpolation)
     void add_formula(Term* formula, const SourceAnnotation* source = nullptr);
@@ -103,6 +107,8 @@ private:
 
     bool saw_incomplete_ = false;
     bool saw_nonquant_incomplete_ = false;
+    bool ite_flattening_ = true;
+    const std::unordered_set<Term*, TermPtrHash, TermPtrEq>* shared_terms_ = nullptr;
     uint32_t skolem_ctr_ = 0;
     uint32_t ite_ctr_ = 0;
     uint32_t aux_ctr_ = 0;

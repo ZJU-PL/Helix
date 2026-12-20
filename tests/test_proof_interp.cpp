@@ -1,0 +1,506 @@
+#include "interpolate/array_interpolator.hpp"
+#include "interpolate/aux_function_remover.hpp"
+#include "interpolate/datatype_interpolator.hpp"
+#include "interpolate/eq_interpolator.hpp"
+#include "interpolate/interpolant_purifier.hpp"
+#include "logic/bigint.hpp"
+#include "logic/formula_let.hpp"
+#include "logic/logics.hpp"
+#include "logic/print_term.hpp"
+#include "logic/rational.hpp"
+#include "logic/smtlib_constants.hpp"
+#include "logic/term_utils.hpp"
+#include "logic/theory.hpp"
+#include "model/model.hpp"
+#include "option/option_map.hpp"
+#include "proof/model_prover.hpp"
+#include "proof/proof_simplifier.hpp"
+#include "proof/resolute_rules.hpp"
+#include "theory/bv/bv_inverter.hpp"
+#include "theory/bv/bv_preproc.hpp"
+#include "theory/bv/bv_rewriter.hpp"
+#include "theory/bv/bv_sls.hpp"
+#include "theory/bv/bv_theory.hpp"
+#include "theory/bv/bv_quant.hpp"
+#include "theory/cclosure/cc_triggers.hpp"
+#include "theory/cclosure/cclosure.hpp"
+#include "theory/quant/dawg.hpp"
+#include "theory/quant/ematching.hpp"
+#include "util/linked_hash_map.hpp"
+#include "util/logger.hpp"
+
+#include <cassert>
+#include <iostream>
+#include <vector>
+
+using namespace helix;
+
+
+static void test_resolute_and_array_interpolator() {
+    Theory th(Logics::value_of("QF_ALIA"));
+    Sort* bs = th.bool_sort();
+    Sort* is = th.int_sort();
+    Sort* ars = th.get_array_sort(is, is);
+    Sort* p1[1] = {bs};
+    Sort* p3[3] = {bs, bs, bs};
+    FunctionSymbol* assume_f = th.get_or_create_instantiated_fun("assume", {}, p1, bs, FunctionSymbol::INTERNAL);
+    FunctionSymbol* axiom_f  = th.get_or_create_instantiated_fun("axiom",  {}, p1, bs, FunctionSymbol::INTERNAL);
+    FunctionSymbol* oracle_f = th.get_or_create_instantiated_fun("oracle", {}, p1, bs, FunctionSymbol::INTERNAL);
+    FunctionSymbol* res_f    = th.get_or_create_instantiated_fun("res",    {}, p3, bs, FunctionSymbol::INTERNAL);
+
+    Term* x = th.term(th.declare_fun("x", {}, is));
+    Term* a = th.term(th.declare_fun("a", {}, ars));
+    Term* b = th.term(th.declare_fun("b", {}, ars));
+    Term* p = th.term(th.declare_fun("p", {}, bs));
+    Term* q = th.term(th.declare_fun("q", {}, bs));
+
+    // Check weak-equivalence formula structure
+    Term* weq = ArrayInterpolator::build_weak_eq_formula(th, a, b, 2);
+    assert(weq && weq->to_string_direct().find("@diff") != std::string::npos);
+    assert(weq->to_string_direct().find("store") != std::string::npos);
+
+    // Check Resolute rule table coverage
+    assert(all_resolute_rule_names().size() >= 60);
+    assert(is_known_resolute_rule(":farkas"));
+    assert(is_known_resolute_rule(":selectstore1"));
+    assert(is_known_resolute_rule(":selectstore2"));
+    assert(is_known_resolute_rule(":extdiff"));
+    assert(is_known_resolute_rule(":dt-exhaust"));
+    assert(is_known_resolute_rule(":int2ubv2int"));
+    assert(!is_known_resolute_rule(":not-a-real-rule"));
+
+    std::string err;
+    ResoluteStats stats;
+
+    // Valid proof: (res p (assume p) (assume (not p)))
+    Term* good = th.term(res_f, p, th.term(assume_f, p), th.term(assume_f, th.mk_not(p)));
+    assert(ResoluteChecker::check(th, good, err, &stats, false));
+    assert(stats.res_steps == 1 && stats.assume_steps == 2 && stats.oracle_steps == 0);
+
+    // Tampered 1: wrong pivot q not complementary in premises
+    Term* bad_piv = th.term(res_f, q, th.term(assume_f, p), th.term(assume_f, th.mk_not(p)));
+    assert(!ResoluteChecker::check(th, bad_piv, err));
+
+    // Tampered 2: non-empty root clause
+    assert(!ResoluteChecker::check(th, th.term(assume_f, p), err));
+
+    // Tampered 3: invalid :farkas (x <= 0 and x >= 0 is SAT!)
+    Term* le0 = th.term("<=", std::vector<Term*>{x, th.numeral(0)});
+    Term* ge0 = th.term(">=", std::vector<Term*>{x, th.numeral(0)});
+    Annotation farkas_ann{":farkas", std::string_view("1,1")};
+    Term* bad_farkas = th.term(axiom_f, th.annotated_term({&farkas_ann, 1}, th.mk_or(th.mk_not(le0), th.mk_not(ge0))));
+    assert(!ResoluteChecker::check(th, bad_farkas, err));
+
+    // Tampered 4: invalid :refl (= x 0)
+    Annotation refl_ann{":refl", std::monostate{}};
+    Term* bad_refl = th.term(axiom_f, th.annotated_term({&refl_ann, 1}, th.mk_eq(x, th.numeral(0))));
+    assert(!ResoluteChecker::check(th, bad_refl, err));
+
+    // Tampered 5: unknown rule name
+    Annotation unk_ann{":bogus-rule", std::monostate{}};
+    Term* bad_rule = th.term(axiom_f, th.annotated_term({&unk_ann, 1}, th.true_term()));
+    assert(!ResoluteChecker::check(th, bad_rule, err));
+
+    // Tampered 6: :oracle rejected under allow_oracle=false
+    Annotation ora_ann{":oracle", std::monostate{}};
+    Term* ora = th.term(oracle_f, th.annotated_term({&ora_ann, 1}, th.false_term()));
+    assert(!ResoluteChecker::check(th, ora, err, &stats, false));
+    assert(ResoluteChecker::check(th, ora, err, &stats, true));
+
+    // Tampered 7: :selectstore1 missing select equality
+    Annotation s1_ann{":selectstore1", std::monostate{}};
+    Term* bad_s1 = th.term(axiom_f, th.annotated_term({&s1_ann, 1}, th.mk_eq(a, b)));
+    assert(!ResoluteChecker::check(th, bad_s1, err));
+
+    // Tampered 8..13: semantic checks for Core, Arithmetic, and weak-eq Array axioms
+    Annotation andp_ann{":and+", std::monostate{}};
+    assert(!ResoluteChecker::check(th, th.term(axiom_f, th.annotated_term({&andp_ann, 1}, p)), err));
+
+    Annotation orm_ann{":or-", std::monostate{}};
+    assert(!ResoluteChecker::check(th, th.term(axiom_f, th.annotated_term({&orm_ann, 1}, p)), err));
+
+    Annotation ite1_ann{":ite1", std::monostate{}};
+    assert(!ResoluteChecker::check(th, th.term(axiom_f, th.annotated_term({&ite1_ann, 1}, th.mk_eq(a, b))), err));
+
+    Annotation tri_ann{":trichotomy", std::monostate{}};
+    assert(!ResoluteChecker::check(th, th.term(axiom_f, th.annotated_term({&tri_ann, 1}, p)), err));
+
+    Annotation tint_ann{":total-int", std::monostate{}};
+    // Invalid total-int: x <= 0 and 2 <= x leaves gap at x = 1 (SAT!)
+    Term* le_0 = th.term("<=", std::vector<Term*>{x, th.numeral(0)});
+    Term* le_2x = th.term("<=", std::vector<Term*>{th.numeral(2), x});
+    (void)le_0;
+    (void)le_2x;
+    assert(!ResoluteChecker::check(th, th.term(axiom_f, th.annotated_term({&tint_ann, 1}, th.mk_or(le_0, le_2x))), err));
+
+    Annotation row_ann{":read-over-weakeq", std::monostate{}};
+    Term* sa = th.term(th.get_select_fun(ars), a, x);
+    Term* sb = th.term(th.get_select_fun(ars), b, x);
+    // Tampered: a and b have NO weak-x path in clause!
+    assert(!ResoluteChecker::check(th, th.term(axiom_f, th.annotated_term({&row_ann, 1}, th.mk_eq(sa, sb))), err));
+    // Valid weak-eq axiom: (= a (store b k v)) and (= x k) guard
+    Term* k = th.term(th.declare_fun("k", {}, is));
+    Term* v = th.term(th.declare_fun("v", {}, is));
+    Term* st_b = th.term(th.get_store_fun(ars), b, k, v);
+    Term* valid_row = th.term(th.or_fun(), std::vector<Term*>{
+        th.mk_eq(sa, sb), th.mk_not(th.mk_eq(a, st_b)), th.mk_eq(x, k)
+    });
+    assert(is_known_resolute_rule(":read-over-weakeq"));
+    assert(is_known_resolute_rule(":read-const-weakeq"));
+    assert(is_known_resolute_rule(":weakeq-ext"));
+    assert(is_known_resolute_rule(":const-weakeq"));
+    {
+        Term* row_ax = th.term(axiom_f, th.annotated_term({&row_ann, 1}, valid_row));
+        Term* r1 = th.term(res_f, th.mk_eq(sa, sb), row_ax, th.term(assume_f, th.mk_not(th.mk_eq(sa, sb))));
+        Term* r2 = th.term(res_f, th.mk_eq(a, st_b), r1, th.term(assume_f, th.mk_eq(a, st_b)));
+        Term* r3 = th.term(res_f, th.mk_eq(x, k), r2, th.term(assume_f, th.mk_not(th.mk_eq(x, k))));
+        bool ok_row = ResoluteChecker::check(th, r3, err, &stats, false);
+        if (!ok_row) { std::cerr << "row check err: " << err << "\n"; std::abort(); }
+    }
+
+    // Check ProofSimplifier eliminates dead resolution & CSE-merges duplicate subproofs
+    {
+        Term* ap = th.term(assume_f, p);
+        Term* anp = th.term(assume_f, th.mk_not(p));
+        Term* dead = th.term(res_f, q, good, th.term(assume_f, q));
+        ProofSimplifyStats pss;
+        Term* simp = ProofSimplifier::simplify(th, dead, &pss);
+        if (pss.eliminated_res < 1 || !ResoluteChecker::check(th, simp, err, &stats, false)) {
+            std::cerr << "ProofSimplifier failed: " << err << "\n";
+            std::abort();
+        }
+        (void)ap; (void)anp;
+    }
+
+    // Check DataType strict semantic verification (:dt-exhaust, :dt-test+, :dt-test-, :dt-project, :dt-acyclic)
+    {
+        Theory dt_th(Logics::value_of("QF_DT"));
+        Sort* dbs = dt_th.bool_sort();
+        Sort* dp1[1] = {dbs};
+        FunctionSymbol* dt_ax = dt_th.get_or_create_instantiated_fun("axiom", {}, dp1, dbs, FunctionSymbol::INTERNAL);
+        SortSymbol* list_sym = dt_th.declare_datatype_symbol("MyList", 0);
+        Sort* list_s = dt_th.get_sort(list_sym, {}, {});
+        DataTypeConstructor c_nil;
+        c_nil.name = dt_th.intern_string("mnil");
+        DataTypeConstructor c_cons;
+        c_cons.name = dt_th.intern_string("mcons");
+        c_cons.selectors = {dt_th.intern_string("mhd"), dt_th.intern_string("mtl")};
+        c_cons.selector_sorts = {dbs, list_s};
+        dt_th.register_datatype_constructors(list_sym, {}, {c_nil, c_cons});
+        FunctionSymbol* nil_f = dt_th.instantiate_dt_constructor(list_sym, 0, {});
+        FunctionSymbol* cons_f = dt_th.instantiate_dt_constructor(list_sym, 1, {});
+        FunctionSymbol* hd_f = dt_th.instantiate_dt_selector(list_sym, 1, 0, {});
+        FunctionSymbol* is_nil_f = dt_th.instantiate_dt_tester(list_sym, "mnil", list_s);
+        FunctionSymbol* is_cons_f = dt_th.instantiate_dt_tester(list_sym, "mcons", list_s);
+        Term* lst = dt_th.term(dt_th.declare_fun("l", {}, list_s));
+        Term* t_nil = dt_th.term(is_nil_f, lst);
+        Annotation exh_ann{":dt-exhaust", std::monostate{}};
+        // Missing mcons tester => MUST fail!
+        if (ResoluteChecker::check(dt_th, dt_th.term(dt_ax, dt_th.annotated_term({&exh_ann, 1}, t_nil)), err)) {
+            std::cerr << "Expected incomplete :dt-exhaust to fail!\n";
+            std::abort();
+        }
+        Annotation tp_ann{":dt-test+", std::monostate{}};
+        Term* nil_t = dt_th.term(nil_f);
+        Term* wrong_test = dt_th.term(is_cons_f, nil_t);
+        if (ResoluteChecker::check(dt_th, dt_th.term(dt_ax, dt_th.annotated_term({&tp_ann, 1}, wrong_test)), err)) {
+            std::cerr << "Expected mismatched :dt-test+ to fail!\n";
+            std::abort();
+        }
+        Annotation proj_ann{":dt-project", std::monostate{}};
+        Term* cons_t = dt_th.term(cons_f, dt_th.true_term(), nil_t);
+        Term* bad_proj = dt_th.mk_eq(dt_th.term(hd_f, cons_t), dt_th.false_term());
+        if (ResoluteChecker::check(dt_th, dt_th.term(dt_ax, dt_th.annotated_term({&proj_ann, 1}, bad_proj)), err)) {
+            std::cerr << "Expected mismatched :dt-project to fail!\n";
+            std::abort();
+        }
+    }
+
+    (void)weq; (void)bad_piv; (void)bad_farkas; (void)bad_refl; (void)bad_rule; (void)ora; (void)bad_s1;
+    std::cout << "[PASS] test_resolute_and_array_interpolator\n";
+}
+
+static void test_dt_interp_aux_purify_and_divlcm() {
+    // 1. AuxFunctionRemover expands internal @AUX* function symbols
+    Theory th(Logics::value_of("QF_LIA"));
+    Sort* is = th.int_sort();
+    Sort* bs = th.bool_sort();
+    Term* x = th.term(th.declare_fun("x", {}, is));
+    TermVariable* xv = th.create_term_variable("xv", is);
+    Sort* p1[1] = {is};
+    Term* aux_body = th.term("+", std::vector<Term*>{xv, th.numeral(1)});
+    TermVariable* vars[1] = {xv};
+    FunctionSymbol* aux_fn = th.get_or_create_instantiated_fun("@AUX_inc", {}, p1, is, FunctionSymbol::INTERNAL);
+    aux_fn->set_definition(vars, aux_body);
+    Term* aux_app = th.term(aux_fn, x);
+    Term* expanded = AuxFunctionRemover::remove(th, aux_app);
+    if (!expanded || expanded != th.term("+", std::vector<Term*>{x, th.numeral(1)})) {
+        std::cerr << "AuxFunctionRemover failed\n"; std::abort();
+    }
+
+    // 2. InterpolantPurifier replaces non-shared symbols and preserves shared symbols
+    Theory uf_th(Logics::value_of("QF_UF"));
+    Sort* us = uf_th.get_sort(uf_th.declare_sort("U", 0), {}, {});
+    FunctionSymbol* sh = uf_th.declare_fun("sh", {}, us);
+    FunctionSymbol* loc = uf_th.declare_fun("loc", {}, us);
+    Term* eq_t = uf_th.mk_eq(uf_th.term(sh), uf_th.term(loc));
+    InterpolantPurifier purifier(uf_th);
+    Term* pur = purifier.purify(eq_t, [&](FunctionSymbol* fn) { return fn == sh; });
+    if (!pur || purifier.purification_map().size() != 1 ||
+        pur->to_string_direct().find("loc") != std::string::npos ||
+        pur->to_string_direct().find("sh") == std::string::npos) {
+        std::cerr << "InterpolantPurifier failed\n"; std::abort();
+    }
+
+    // 3. DatatypeInterpolator handles mixed :dt-exhaust
+    {
+        Theory dt_th(Logics::value_of("QF_DT"));
+        Sort* dbs = dt_th.bool_sort();
+        SortSymbol* bsym = dt_th.declare_datatype_symbol("Flag", 0);
+        Sort* fs = dt_th.get_sort(bsym, {}, {});
+        DataTypeConstructor c1; c1.name = dt_th.intern_string("F1");
+        DataTypeConstructor c2; c2.name = dt_th.intern_string("F2");
+        dt_th.register_datatype_constructors(bsym, {}, {c1, c2});
+        FunctionSymbol* is1 = dt_th.instantiate_dt_tester(bsym, "F1", fs);
+        FunctionSymbol* is2 = dt_th.instantiate_dt_tester(bsym, "F2", fs);
+        Term* u = dt_th.term(dt_th.declare_fun("u", {}, fs));
+        Term* t1 = dt_th.term(is1, u);
+        Term* t2 = dt_th.term(is2, u);
+        DefaultLogger log;
+        DPLLEngine eng(dt_th, log);
+        auto* a1 = eng.create_bool_var(t1);
+        auto* a2 = eng.create_bool_var(t2);
+        Literal l1 = a1->get_pos_lit();
+        Literal l2 = a2->get_pos_lit();
+        Clause cls({l1, l2}, 0);
+        CCAnnotation ann(CCAnnotation::Kind::DataType, "dtExhaust");
+        bool mixed = false;
+        Term* itp = DatatypeInterpolator::interpolate_lemma(
+            dt_th, &cls, &ann,
+            [&](const Term*) { return DatatypeInterpolator::Color::AB; },
+            [&](Literal l) { return l == l1 ? DatatypeInterpolator::Color::A : DatatypeInterpolator::Color::B; },
+            mixed);
+        if (!itp || itp != t2 || mixed) {
+            std::cerr << "DatatypeInterpolator dtExhaust failed\n"; std::abort();
+        }
+        (void)dbs;
+    }
+
+    // 4. Resolute :divisible-lcm accepts valid lcm(2,3)=6 and rejects tampered lcm(2,3)=5
+    {
+        Sort* bp1[1] = {bs};
+        Sort* bp3[3] = {bs, bs, bs};
+        FunctionSymbol* ax_f = th.get_or_create_instantiated_fun("axiom", {}, bp1, bs, FunctionSymbol::INTERNAL);
+        FunctionSymbol* as_f = th.get_or_create_instantiated_fun("assume", {}, bp1, bs, FunctionSymbol::INTERNAL);
+        FunctionSymbol* rs_f = th.get_or_create_instantiated_fun("res", {}, bp3, bs, FunctionSymbol::INTERNAL);
+        auto mk_div_eq = [&](int64_t k, const char* qn) {
+            Term* q = th.term(th.declare_fun(qn, {}, is));
+            return th.mk_eq(th.term("-", std::vector<Term*>{x, th.term("*", std::vector<Term*>{th.numeral(k), q})}), th.numeral(0));
+        };
+        Term* d2 = mk_div_eq(2, "q2");
+        Term* d3 = mk_div_eq(3, "q3");
+        Term* d6 = mk_div_eq(6, "q6");
+        Term* d5 = mk_div_eq(5, "q5");
+        Annotation dann{":divisible-lcm", std::monostate{}};
+        std::string err;
+        ResoluteStats stats;
+        Term* good_ax = th.term(ax_f, th.annotated_term({&dann, 1}, th.term(th.or_fun(), std::vector<Term*>{th.mk_not(d2), th.mk_not(d3), d6})));
+        Term* r1 = th.term(rs_f, d2, good_ax, th.term(as_f, d2));
+        Term* r2 = th.term(rs_f, d3, r1, th.term(as_f, d3));
+        Term* r3 = th.term(rs_f, d6, r2, th.term(as_f, th.mk_not(d6)));
+        if (!ResoluteChecker::check(th, r3, err, &stats, false) || stats.oracle_steps != 0) {
+            std::cerr << "Valid :divisible-lcm failed: " << err << "\n"; std::abort();
+        }
+        Term* bad_ax = th.term(ax_f, th.annotated_term({&dann, 1}, th.term(th.or_fun(), std::vector<Term*>{th.mk_not(d2), th.mk_not(d3), d5})));
+        Term* b1 = th.term(rs_f, d2, bad_ax, th.term(as_f, d2));
+        Term* b2 = th.term(rs_f, d3, b1, th.term(as_f, d3));
+        Term* b3 = th.term(rs_f, d5, b2, th.term(as_f, th.mk_not(d5)));
+        if (ResoluteChecker::check(th, b3, err, &stats, false)) {
+            std::cerr << "Expected tampered :divisible-lcm to fail!\n"; std::abort();
+        }
+    }
+    std::cout << "[PASS] test_dt_interp_aux_purify_and_divlcm\n";
+}
+
+
+static void test_model_prover_affine_cc_and_poly_mul() {
+    // 1. ModelProver simplifies ITE & polynomial terms with proof term
+    Theory th(Logics::value_of("QF_LIA"));
+    Sort* is = th.int_sort();
+    Sort* bs = th.bool_sort();
+    Term* x = th.term(th.declare_fun("x", {}, is));
+    Term* y = th.term(th.declare_fun("y", {}, is));
+    Term* ite_t = th.mk_ite(th.true_term(), x, y);
+    auto r_ite = ModelProver::simplify_with_proof(th, ite_t);
+    if (r_ite.simplified != x || !r_ite.eq_proof) {
+        std::cerr << "ModelProver ITE failed\n"; std::abort();
+    }
+    Term* p_t = th.term("+", std::vector<Term*>{x, th.numeral(0)});
+    auto r_p = ModelProver::simplify_with_proof(th, p_t);
+    if (r_p.simplified != x || !r_p.eq_proof) {
+        std::cerr << "ModelProver poly+ failed\n"; std::abort();
+    }
+
+    // 2. CClosure::are_affine_equal tracks x and (+ x 3) with exact offset 3
+    DefaultLogger log;
+    DPLLEngine eng(th, log);
+    CClosure cc(eng);
+    cc.set_offset_equalities(true);
+    CCTerm* cx = cc.create_base_term(x);
+    Term* xp3 = th.term("+", std::vector<Term*>{x, th.numeral(3)});
+    FunctionSymbol* plus_f = xp3->as_app()->function();
+    CCTerm* c3 = cc.create_base_term(th.numeral(3));
+    CCTerm* cxp3 = cc.create_app_term(xp3, plus_f, {cx, c3});
+    Rational diff;
+    if (!cc.are_affine_equal(cxp3, cx, diff) || diff != Rational::value_of(3, 1)) {
+        std::cerr << "CClosure::are_affine_equal failed\n"; std::abort();
+    }
+
+    // 3. Strict Resolute :poly* rejects wrong polynomial identity and accepts correct identity
+    Theory nia(Logics::value_of("QF_NIA"));
+    Sort* nis = nia.int_sort();
+    Sort* nbs = nia.bool_sort();
+    Sort* p1[1] = {nbs};
+    Sort* p3[3] = {nbs, nbs, nbs};
+    FunctionSymbol* ax_f = nia.get_or_create_instantiated_fun("axiom", {}, p1, nbs, FunctionSymbol::INTERNAL);
+    FunctionSymbol* as_f = nia.get_or_create_instantiated_fun("assume", {}, p1, nbs, FunctionSymbol::INTERNAL);
+    FunctionSymbol* rs_f = nia.get_or_create_instantiated_fun("res", {}, p3, nbs, FunctionSymbol::INTERNAL);
+    Term* a = nia.term(nia.declare_fun("a", {}, nis));
+    Term* lhs = nia.term("*", std::vector<Term*>{nia.term("+", std::vector<Term*>{a, nia.numeral(1)}),
+                                                 nia.term("+", std::vector<Term*>{a, nia.numeral(2)})});
+    Term* rhs_ok = nia.term("+", std::vector<Term*>{nia.term("*", std::vector<Term*>{a, a}),
+                                                     nia.term("*", std::vector<Term*>{nia.numeral(3), a}),
+                                                     nia.numeral(2)});
+    Term* rhs_bad = nia.term("+", std::vector<Term*>{nia.term("*", std::vector<Term*>{a, a}),
+                                                      nia.term("*", std::vector<Term*>{nia.numeral(4), a}),
+                                                      nia.numeral(2)});
+    Annotation pm_ann{":poly*", std::monostate{}};
+    Term* eq_ok = nia.mk_eq(lhs, rhs_ok);
+    Term* eq_bad = nia.mk_eq(lhs, rhs_bad);
+    std::string err;
+    ResoluteStats stats;
+    Term* pf_ok = nia.term(rs_f, eq_ok, nia.term(ax_f, nia.annotated_term({&pm_ann, 1}, eq_ok)),
+                           nia.term(as_f, nia.mk_not(eq_ok)));
+    Term* pf_bad = nia.term(rs_f, eq_bad, nia.term(ax_f, nia.annotated_term({&pm_ann, 1}, eq_bad)),
+                            nia.term(as_f, nia.mk_not(eq_bad)));
+    if (!ResoluteChecker::check(nia, pf_ok, err, &stats, false)) {
+        std::cerr << "Valid :poly* failed: " << err << "\n"; std::abort();
+    }
+    if (ResoluteChecker::check(nia, pf_bad, err, &stats, false)) {
+        std::cerr << "Expected invalid :poly* to fail!\n"; std::abort();
+    }
+    (void)bs;
+    std::cout << "[PASS] test_model_prover_affine_cc_and_poly_mul\n";
+}
+
+static void test_recycle_pivots_and_resolute_exact() {
+    // 1. RecyclePivots collapses redundant inner resolution on pivot p:
+    //    res(p, res(p, {p}, {~p, q}), {~p}) -> res(p, {p}, {~p})
+    Theory th(Logics::value_of("QF_LIRA"));
+    Sort* bs = th.bool_sort();
+    Sort* is = th.int_sort();
+    Sort* rs = th.real_sort();
+    Sort* p1[1] = {bs};
+    Sort* p3[3] = {bs, bs, bs};
+    FunctionSymbol* ax_f = th.get_or_create_instantiated_fun("axiom", {}, p1, bs, FunctionSymbol::INTERNAL);
+    FunctionSymbol* as_f = th.get_or_create_instantiated_fun("assume", {}, p1, bs, FunctionSymbol::INTERNAL);
+    FunctionSymbol* rs_f = th.get_or_create_instantiated_fun("res", {}, p3, bs, FunctionSymbol::INTERNAL);
+    Term* p = th.term(th.declare_fun("p", {}, bs));
+    Term* q = th.term(th.declare_fun("q", {}, bs));
+    Term* c1 = th.term(as_f, p);
+    Term* c2 = th.term(as_f, th.mk_or(th.mk_not(p), q));
+    Term* cb = th.term(as_f, th.mk_not(p));
+    Term* inner = th.term(rs_f, p, c1, c2);
+    Term* root = th.term(rs_f, p, inner, cb);
+    ProofSimplifyStats ps;
+    Term* simp = ProofSimplifier::simplify(th, root, &ps);
+    if (!simp || ps.eliminated_res == 0 || ps.nodes_after >= ps.nodes_before) {
+        std::cerr << "RecyclePivots failed to eliminate redundant resolution\n";
+        std::abort();
+    }
+
+    // 2. Exact MinimalProofChecker-level reductions for :to_int-low/high, :div-low/high, :mod-def
+    Term* xr = th.term(th.declare_fun("xr", {}, rs));
+    Term* xi = th.term(th.declare_fun("xi", {}, is));
+    Term* ti = th.term("to_int", std::vector<Term*>{xr});
+    Term* tr_ti = th.term("to_real", std::vector<Term*>{ti});
+    Term* three = th.numeral(3, is);
+    Term* q3 = th.term("div", std::vector<Term*>{xi, three});
+    Term* m3 = th.term("mod", std::vector<Term*>{xi, three});
+    Term* three_q3 = th.term("*", std::vector<Term*>{three, q3});
+    auto check_ax = [&](const char* rule, Term* clause_t, bool expect_ok) {
+        Annotation ann{rule, std::monostate{}};
+        Term* pf = th.term(rs_f, clause_t, th.term(ax_f, th.annotated_term({&ann, 1}, clause_t)),
+                           th.term(as_f, th.mk_not(clause_t)));
+        std::string err;
+        ResoluteStats st;
+        bool ok = ResoluteChecker::check(th, pf, err, &st, false);
+        if (ok != expect_ok) {
+            std::cerr << "Rule " << rule << " expected " << expect_ok << " got " << ok << " err=" << err << "\n";
+            std::abort();
+        }
+    };
+    check_ax(":to_int-high", th.term("<=", std::vector<Term*>{tr_ti, xr}), true);
+    check_ax(":to_int-high", th.term("<", std::vector<Term*>{tr_ti, xr}), false);
+    check_ax(":to_int-low", th.term("<", std::vector<Term*>{th.term("-", std::vector<Term*>{xr, th.numeral(1, rs)}), tr_ti}), true);
+    check_ax(":to_int-low", th.term("<", std::vector<Term*>{th.term("-", std::vector<Term*>{xr, th.numeral(2, rs)}), tr_ti}), false);
+    check_ax(":div-low", th.term("<=", std::vector<Term*>{three_q3, xi}), true);
+    check_ax(":div-low", th.term("<=", std::vector<Term*>{th.term("+", std::vector<Term*>{three_q3, th.numeral(1, is)}), xi}), false);
+    check_ax(":div-high", th.term("<", std::vector<Term*>{xi, th.term("+", std::vector<Term*>{three_q3, three})}), true);
+    check_ax(":div-high", th.term("<", std::vector<Term*>{xi, th.term("+", std::vector<Term*>{three_q3, th.numeral(4, is)})}), false);
+    check_ax(":mod-def", th.mk_eq(xi, th.term("+", std::vector<Term*>{three_q3, m3})), true);
+    check_ax(":mod-def", th.mk_eq(xi, th.term("+", std::vector<Term*>{three_q3, m3, th.numeral(1, is)})), false);
+    std::cout << "[PASS] test_recycle_pivots_and_resolute_exact\n";
+}
+
+static void test_decoupled_unsat_core() {
+    DefaultLogger logger;
+    logger.set_loglevel(LogProxy::LOGLEVEL_OFF);
+    OptionMap opts(logger, false);
+    opts.set(":produce-unsat-cores", std::string("true"));
+    opts.set(":produce-unsat-assumptions", std::string("true"));
+    if (opts.effective_proof_mode() != ProofMode::NONE) {
+        std::cerr << "unsat-core/assumptions should not force proof mode!\n";
+        std::abort();
+    }
+
+    Theory th(Logics::value_of("QF_UF"));
+    DPLLEngine eng(th, logger);
+    eng.set_produce_proofs(false);
+    eng.set_produce_unsat_cores(true);
+    BooleanVarAtom* p = eng.create_bool_var();
+    BooleanVarAtom* q = eng.create_bool_var();
+    BooleanVarAtom* r = eng.create_bool_var();
+    const SourceAnnotation* s1 = eng.own_annotation<SourceAnnotation>("a1", th.true_term());
+    const SourceAnnotation* s2 = eng.own_annotation<SourceAnnotation>("a2", th.true_term());
+    const SourceAnnotation* s3 = eng.own_annotation<SourceAnnotation>("a3", th.true_term());
+    eng.add_formula_clause({Literal(p, false)}, nullptr, s1);
+    eng.add_formula_clause({Literal(p, true), Literal(q, false)}, nullptr, s2);
+    eng.add_formula_clause({Literal(q, true)}, nullptr, s2);
+    eng.add_formula_clause({Literal(r, false)}, nullptr, s3);
+    if (eng.solve()) {
+        std::cerr << "Expected UNSAT in test_decoupled_unsat_core\n";
+        std::abort();
+    }
+    if (eng.get_proof() && eng.get_proof()->proof() != nullptr) {
+        std::cerr << "Proof DAG should NOT be allocated when produce_proofs_==false!\n";
+        std::abort();
+    }
+    auto core = eng.get_unsat_core_names();
+    if (core.size() != 2 || core[0] != "a1" || core[1] != "a2") {
+        std::cerr << "Unexpected decoupled core size=" << core.size() << "\n";
+        std::abort();
+    }
+    std::cout << "[PASS] test_decoupled_unsat_core\n";
+}
+
+
+int main() {
+    test_resolute_and_array_interpolator();
+    test_dt_interp_aux_purify_and_divlcm();
+    test_model_prover_affine_cc_and_poly_mul();
+    test_recycle_pivots_and_resolute_exact();
+    test_decoupled_unsat_core();
+    std::cout << "All proof/interp tests passed!\n";
+    return 0;
+}

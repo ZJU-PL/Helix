@@ -24,6 +24,9 @@ public:
     // Assign concrete representative values to every equivalence class in CClosure.
     void build();
 
+    // Register variables eliminated by level-0 preprocessing so evaluate()/format_model() recover them.
+    void set_elim_defs(const std::vector<std::pair<Term*, Term*>>& defs) { elim_defs_ = defs; }
+
     // Evaluate an arbitrary ground SMT-LIB term in the built model.
     Term* evaluate(Term* term);
 
@@ -69,6 +72,7 @@ private:
     };
     std::unordered_map<FunctionSymbol*, std::vector<FunEntry>> fun_tables_;
     std::unordered_map<FunctionSymbol*, Term*> fun_defaults_;
+    std::vector<std::pair<Term*, Term*>> elim_defs_;
 };
 
 } // namespace helix

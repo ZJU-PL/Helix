@@ -1,0 +1,184 @@
+#include "test_helpers.hpp"
+
+#include "theory/difflogic/diff_logic_theory.hpp"
+#include "theory/linar/diophantine_systems.hpp"
+#include "theory/linar/integrality_constraints.hpp"
+#include "theory/linar/offset_equalities.hpp"
+
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace helix;
+using helix_test::run_smt2;
+using helix_test::trim;
+
+static int g_passed = 0;
+
+static void test_integrality_constraints() {
+    IntegralityConstraint ic;
+    ic.add_nonfixed(1, Rational::value_of(1, 2));
+    ic.add_nonfixed(2, Rational::value_of(1, 3));
+    ic.add_fixed(3, Rational::value_of(1, 6), Rational::value_of(1, 1), true);
+    std::vector<uint32_t> expl;
+    CHECK(ic.is_feasible(expl));
+    Rational P, Q;
+    CHECK(ic.period_and_phase(0, P, Q, expl));
+    CHECK(P == Rational::value_of(2, 1) && Q == Rational::value_of(1, 1));
+    CHECK(ic.period_and_phase(1, P, Q, expl));
+    CHECK(P == Rational::value_of(3, 1) && Q == Rational::value_of(1, 1));
+
+    IntegralityConstraint ic_bad;
+    ic_bad.add_nonfixed(1, Rational::value_of(1, 2));
+    ic_bad.add_fixed(2, Rational::value_of(1, 3), Rational::value_of(1, 2), false);
+    CHECK(!ic_bad.is_feasible(expl));
+    CHECK(expl.size() == 1 && expl[0] == 2);
+
+    IntegralityConstraint ic3;
+    ic3.add_nonfixed(1, Rational::value_of(1, 6));
+    ic3.add_nonfixed(2, Rational::value_of(1, 4));
+    CHECK(ic3.is_feasible(expl));
+    CHECK(ic3.period_and_phase(0, P, Q, expl));
+    CHECK(P == Rational::value_of(3, 1) && Q == Rational::value_of(0, 1));
+
+    std::cout << "[PASS] test_integrality_constraints\n";
+    ++g_passed;
+}
+
+static void test_offset_equalities() {
+    OffsetEqualityTable tbl;
+    tbl.register_poly(10, {{1, Rational::one()}, {2, Rational::value_of(2, 1)}}, Rational::value_of(1, 1));
+    tbl.register_poly(20, {{3, Rational::one()}, {2, Rational::value_of(2, 1)}}, Rational::value_of(2, 1));
+    size_t m0 = tbl.mark();
+    std::vector<OffsetEqualityTable::ImpliedEq> eqs;
+    CHECK(tbl.assert_offset_eq(1, 3, Rational::value_of(1, 1), 77, eqs));
+    CHECK(eqs.size() == 1);
+    CHECK((eqs[0].term1_tag == 10 && eqs[0].term2_tag == 20) ||
+          (eqs[0].term1_tag == 20 && eqs[0].term2_tag == 10));
+    CHECK(!eqs[0].edge_indices.empty());
+    CHECK(tbl.edge(eqs[0].edge_indices[0]).reason_tag == 77);
+    tbl.backtrack_to(m0);
+    std::vector<uint32_t> path;
+    CHECK(!tbl.explain_same_class(1, 3, path));
+    eqs.clear();
+    CHECK(tbl.assert_offset_eq(1, 3, Rational::value_of(1, 1), 88, eqs));
+    CHECK(eqs.size() == 1);
+
+    std::cout << "[PASS] test_offset_equalities\n";
+    ++g_passed;
+}
+
+static void test_diophantine_solver() {
+    DiophantineSolver ds;
+    ds.add_equation(0, {{1, BigInt(2)}, {2, BigInt(3)}}, BigInt(-1));
+    ds.add_equation(1, {{1, BigInt(4)}, {2, BigInt(6)}}, BigInt(-3));
+    CHECK(ds.solve() == DiophantineSolver::Status::UNSAT);
+    CHECK(!ds.unsat_rows().empty());
+
+    ds.clear();
+    ds.add_equation(0, {{1, BigInt(2)}, {2, BigInt(3)}}, BigInt(-5));
+    ds.add_equation(1, {{1, BigInt(1)}, {2, BigInt(-1)}}, BigInt(0));
+    CHECK(ds.solve() == DiophantineSolver::Status::SAT);
+
+    ds.clear();
+    ds.add_equation(5, {{1, BigInt(2)}, {2, BigInt(4)}, {3, BigInt(6)}}, BigInt(-1));
+    CHECK(ds.solve() == DiophantineSolver::Status::UNSAT);
+    CHECK(ds.unsat_rows().size() == 1 && ds.unsat_rows()[0] == 5);
+
+    const std::string dio_unsat = R"(
+        (set-logic QF_LIA)
+        (declare-const x Int) (declare-const y Int) (declare-const z Int)
+        (assert (= (+ (* 2 x) (* 4 y)) 1))
+        (assert (= (+ x y z) 10))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(dio_unsat, {{":la-diophantine", "true"}})) == "unsat");
+    CHECK(trim(run_smt2(dio_unsat, {{":la-diophantine", "false"}})) == "unsat");
+
+    std::cout << "[PASS] test_diophantine_solver\n";
+    ++g_passed;
+}
+
+static void test_diff_logic_and_transitive_prop() {
+    const std::string idl_sat = R"(
+        (set-logic QF_IDL)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-const a Int) (declare-const b Int) (declare-const c Int)
+        (assert (<= (- a b) 3))
+        (assert (<= (- b c) 2))
+        (assert (< (- c a) 0))
+        (assert (distinct a b c))
+        (check-sat)
+        (get-value (a b c))
+    )";
+    std::string r_fw = run_smt2(idl_sat, {{":diff-logic-fast", "true"}});
+    std::string r_la = run_smt2(idl_sat, {{":diff-logic-fast", "false"}});
+    CHECK(r_fw.find("sat") != std::string::npos && r_fw.find("error") == std::string::npos);
+    CHECK(r_la.find("sat") != std::string::npos && r_la.find("error") == std::string::npos);
+
+    const std::string idl_unsat = R"(
+        (set-logic QF_IDL)
+        (declare-const x Int) (declare-const y Int) (declare-const z Int)
+        (assert (< x y)) (assert (< y z)) (assert (<= z x))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(idl_unsat, {{":diff-logic-fast", "true"}})) == "unsat");
+    CHECK(trim(run_smt2(idl_unsat, {{":diff-logic-fast", "false"}})) == "unsat");
+
+    const std::string rdl_sat = R"(
+        (set-logic QF_RDL)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-const x Real) (declare-const y Real) (declare-const z Real)
+        (assert (< (- x y) 1.0))
+        (assert (< (- y z) 0.5))
+        (assert (> (- x z) 1.25))
+        (check-sat)
+        (get-value (x y z))
+    )";
+    std::string rr_fw = run_smt2(rdl_sat, {{":diff-logic-fast", "true"}});
+    CHECK(rr_fw.find("sat") != std::string::npos && rr_fw.find("error") == std::string::npos);
+
+    const std::string rdl_unsat = R"(
+        (set-logic QF_RDL)
+        (declare-const x Real) (declare-const y Real)
+        (assert (<= (- x y) 1.0))
+        (assert (< (- y x) (- 1.0)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(rdl_unsat, {{":diff-logic-fast", "true"}})) == "unsat");
+
+    const std::string tp_smt = R"(
+        (set-logic QF_LIA)
+        (declare-const x Int) (declare-const y Int) (declare-const z Int)
+        (assert (<= 0 x)) (assert (<= x 5))
+        (assert (= y (+ x 1))) (assert (= z (+ y 2)))
+        (assert (or (> z 8) (< z 3)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(tp_smt, {{":la-transitive-prop", "true"}})) == "unsat");
+    CHECK(trim(run_smt2(tp_smt, {{":la-transitive-prop", "false"}})) == "unsat");
+
+    const std::string big_idl = R"(
+        (set-logic QF_IDL)
+        (declare-const x Int) (declare-const y Int)
+        (assert (<= (- x y) 9223372036854775807))
+        (assert (<= (- y x) 9223372036854775807))
+        (assert (< x y))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(big_idl, {{":diff-logic-fast", "true"}})) == "sat");
+
+    std::cout << "[PASS] test_diff_logic_and_transitive_prop\n";
+    ++g_passed;
+}
+
+int main() {
+    test_integrality_constraints();
+    test_offset_equalities();
+    test_diophantine_solver();
+    test_diff_logic_and_transitive_prop();
+    std::cout << "All " << g_passed << " arith/difflogic tests passed!\n";
+    return 0;
+}
