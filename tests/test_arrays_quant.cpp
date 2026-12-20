@@ -380,6 +380,26 @@ static void test_model_array_disambiguation_and_checked_eval() {
     )";
     CHECK(trim(run_smt2(nested_store_idx_sat)) == "sat");
 
+    // Regression 6 (Iter 46 ERR_UFNIA): @qwitness_<sort> created for empty uninterpreted sorts
+    // must carry UNINTERPRETEDINTERNAL so try_mbqi() collects and substitutes it before calling
+    // the sub-solver parser.
+    const std::string qwitness_mbqi = R"(
+        (set-logic UFNIA)
+        (declare-sort S0 0)
+        (declare-fun v3 () Bool)
+        (declare-fun v5 () Bool)
+        (declare-fun i1 () Int)
+        (declare-fun i4 () Int)
+        (declare-fun i5 () Int)
+        (assert v5)
+        (assert (not v3))
+        (assert (=> (=> v5 (exists ((q20 S0)) (forall ((q21 Int)) (exists ((q22 S0)) (forall ((q23 S0))
+            (or (=> (distinct q22 q20 q23 q20) (>= i1 691)) v3 (= i5 i4))))))) (= i5 i4)))
+        (check-sat)
+    )";
+    std::string r6 = trim(run_smt2(qwitness_mbqi));
+    CHECK(r6.find("(error") == std::string::npos);
+
     std::cout << "[PASS] test_model_array_disambiguation_and_checked_eval\n";
     ++g_passed;
 }

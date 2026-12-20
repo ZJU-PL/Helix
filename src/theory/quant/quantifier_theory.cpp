@@ -796,7 +796,8 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
                     // Every SMT-LIB 2 sort is non-empty: reuse a single fresh witness constant per sort (quanttest005).
                     std::string wname = "@qwitness_" + v->sort()->to_string();
                     FunctionSymbol* wfn = th_.get_or_create_instantiated_fun(
-                        wname, {}, {}, v->sort(), FunctionSymbol::INTERNAL);
+                        wname, {}, {}, v->sort(),
+                        FunctionSymbol::INTERNAL | FunctionSymbol::UNINTERPRETEDINTERNAL);
                     pick = th_.term(wfn);
                     clausifier_.create_cc_term(pick, source);
                 }
