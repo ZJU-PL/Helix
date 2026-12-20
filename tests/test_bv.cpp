@@ -668,13 +668,17 @@ void test_bv_ashr_core_routing_and_const_regressions() {
 
     // 4. Uninterpreted-sort default_value must be canonical across repeated evaluations
     {
+        struct LocalSilentLog : LogProxy {
+            void log(int, const std::string&) override {}
+        } silent;
         Theory th(Logics::value_of("QF_AUFBV"));
-        Sort* s0 = th.declare_sort("S0", 0);
+        Sort* s0 = th.get_sort(th.declare_sort("S0", 0), {}, {});
         Sort* bv8 = th.get_bitvec_sort(8);
         Sort* arr_s = th.get_array_sort(bv8, s0);
         Term* a = th.term(th.declare_fun("a", {}, arr_s));
         Term* x = th.term(th.declare_fun("x", {}, bv8));
-        Term* eq_chain = th.mk_eq(std::array<Term*, 3>{a, a, a});
+        Sort* s3[3] = {arr_s, arr_s, arr_s};
+        Term* eq_chain = th.term(th.get_function(smtlib::EQUALS, s3), std::array<Term*, 3>{a, a, a});
         Term* bv_ok = th.mk_eq(x, th.bitvec_const(BigInt(7), 8));
         BvTheory bvt(th, silent);
         std::vector<Term*> asserts = {eq_chain, bv_ok};
