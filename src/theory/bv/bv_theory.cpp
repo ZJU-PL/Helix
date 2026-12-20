@@ -1552,8 +1552,8 @@ bool BvTheory::resolve_model_collisions() {
             std::vector<Term*> arr_v(n), idx_v(n), sel_v(n);
             for (size_t i = 0; i < n; ++i) {
                 const auto& se = sels[idxs[i]];
-                arr_v[i] = eval_res(se.arr_term);
-                idx_v[i] = eval_res(se.idx_term);
+                arr_v[i] = eval_term_rec(se.arr_term, empty);
+                idx_v[i] = eval_term_rec(se.idx_term, empty);
                 sel_v[i] = eval_res(se.sel_term);
             }
             for (size_t i = 0; i < n; ++i) {

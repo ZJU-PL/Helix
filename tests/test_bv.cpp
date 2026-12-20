@@ -1126,6 +1126,46 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(out.str().find("sat\n") != std::string::npos, "canonicalized opaque UF/select args sat");
     }
 
+    // 17. Array-indexed-by-array collision detection evaluates store/const/ite structurally
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :sat-solver builtin)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_AUFBV)
+            (declare-const b1 Bool)
+            (declare-const b2 Bool)
+            (declare-const x2_3 (_ BitVec 2))
+            (declare-const x2_4 (_ BitVec 2))
+            (declare-const x4_5 (_ BitVec 4))
+            (declare-const x1_7 (_ BitVec 1))
+            (declare-const x1_8 (_ BitVec 1))
+            (declare-const a9 (Array (_ BitVec 2) (Array (_ BitVec 4) Bool)))
+            (declare-const a10 (Array (_ BitVec 2) (Array (_ BitVec 4) Bool)))
+            (declare-const a11 (Array (Array (_ BitVec 2) (Array (_ BitVec 4) Bool)) (_ BitVec 1)))
+            (declare-fun f16 ((_ BitVec 2)) (_ BitVec 1))
+            (assert (distinct (store (store a11 a10 x1_7) a10 x1_8) (store (store a11 a9 x1_8) a10 x1_7)))
+            (assert b2)
+            (assert (bvslt (f16 ((_ extract 2 1) x4_5))
+                           (select a11 (store (store a9 x2_3 ((as const (Array (_ BitVec 4) Bool)) b2))
+                                              x2_4 ((as const (Array (_ BitVec 4) Bool)) b1)))))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("sat\n") != std::string::npos, "array-indexed store collision sat");
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 
