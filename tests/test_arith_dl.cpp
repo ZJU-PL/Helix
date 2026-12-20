@@ -213,6 +213,40 @@ static void test_nl_shared_terms_in_nelson_oppen() {
     std::string r3 = trim(run_smt2(store_mul_abs_sat));
     CHECK(r3 == "sat" || r3 == "unknown");
 
+    // Regression (Iter 33 CHK_QF_AUFLRA): multiple CC terms aliasing the same unconstrained
+    // LinVar (e.g. r1 and (- (- r1)) or (+ r1 0.0)) must still be merged by check_nelson_oppen().
+    const std::string alias_neg_neg_unsat = R"(
+        (set-logic QF_AUFLRA)
+        (declare-fun A () (Array Real Bool))
+        (declare-fun r1 () Real)
+        (assert (select A r1))
+        (assert (not (select A (- (- r1)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(alias_neg_neg_unsat)) == "unsat");
+
+    const std::string alias_neg_neg_sat = R"(
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (set-logic QF_AUFLRA)
+        (declare-fun A () (Array Real Bool))
+        (declare-fun r1 () Real)
+        (assert (select A (- (- r1))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(alias_neg_neg_sat)) == "sat");
+
+    const std::string alias_plus_zero_sat = R"(
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (set-logic QF_AUFLRA)
+        (declare-fun A () (Array Real Bool))
+        (declare-fun r1 () Real)
+        (assert (select A (+ r1 0.0)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(alias_plus_zero_sat)) == "sat");
+
     std::cout << "[PASS] test_nl_shared_terms_in_nelson_oppen\n";
     ++g_passed;
 }
