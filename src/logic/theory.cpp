@@ -1144,6 +1144,24 @@ Term* Theory::term(std::string_view name, std::span<const std::string_view> indi
         }
     }
 
+    // Support variadic (3+ argument) concat by left-folding into nested binary concat
+    // (matches Z3 / Bitwuzla / CVC5 and stays compatible with all downstream BV passes).
+    if (name == smtlib::CONCAT && indices.empty() && !return_sort && params.size() > 2 &&
+        !lookup_declared_fun(name)) {
+        bool all_bv = true;
+        for (Term* p : params) {
+            if (!p->sort()->real_sort()->is_bitvec_sort()) { all_bv = false; break; }
+        }
+        if (all_bv) {
+            Term* acc = params[0];
+            for (size_t i = 1; i < params.size(); ++i) {
+                Sort* s2[2] = {acc->sort()->real_sort(), params[i]->sort()->real_sort()};
+                acc = term(get_function(smtlib::CONCAT, s2), acc, params[i]);
+            }
+            return acc;
+        }
+    }
+
     std::vector<Sort*> ps;
     ps.reserve(params.size());
     for (Term* p : params) ps.push_back(p->sort()->real_sort());

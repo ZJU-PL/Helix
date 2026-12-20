@@ -439,7 +439,8 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         return true;
     };
 
-    if (bv_deferred_ && can_use_fast_bv() && all_logic_is_pure_bv()) {
+    if ((bv_deferred_ || (assertions_.empty() && has_assumptions && !assumptions.empty())) &&
+        can_use_fast_bv() && all_logic_is_pure_bv()) {
         bv_unsat_core_active_ = false;
         bv_unsat_assump_active_ = false;
         bv_quant_unsat_core_active_ = false;

@@ -6,11 +6,183 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <map>
+#include <optional>
 #include <string>
 
 namespace helix::bv {
 
 namespace {
+
+// Exact bounded polynomial ring equality check over Z / 2^w Z for {bvadd, bvsub, bvneg, bvmul}.
+// Returns  1 if a == b identically mod 2^w,
+//         -1 if a - b is a nonzero constant mod 2^w (provably distinct),
+//          0 otherwise (unknown / budget exceeded).
+bool is_bv_ring_op(Term* t) noexcept {
+    if (!t || !t->is_application()) return false;
+    std::string_view n = t->as_app()->function()->name();
+    return n == smtlib::BVADD || n == smtlib::BVSUB || n == smtlib::BVNEG ||
+           n == smtlib::BVMUL;
+}
+
+bool is_bv_ring_expandable(Term* t) noexcept {
+    if (!t || !t->is_application()) return false;
+    std::string_view n = t->as_app()->function()->name();
+    return n == smtlib::BVADD || n == smtlib::BVSUB || n == smtlib::BVNEG ||
+           n == smtlib::BVMUL || n == smtlib::BVSHL || n == smtlib::CONCAT;
+}
+
+int check_bv_ring_eq(Term* a, Term* b, uint32_t w) {
+    if (w == 0 || w > 512) return 0;
+    if (!is_bv_ring_op(a) && !is_bv_ring_op(b)) return 0;
+    BigInt mod = BigInt::pow2(w);
+    auto mask = [&](const BigInt& v) {
+        BigInt r;
+        mpz_fdiv_r_2exp(r.raw(), v.raw(), static_cast<mp_bitcnt_t>(w));
+        return r;
+    };
+    using Monomial = std::vector<uint32_t>;
+    using Poly = std::map<Monomial, BigInt>;
+    constexpr size_t kMaxMonomials = 64;
+    constexpr size_t kMaxMulPairs = 256;
+    constexpr size_t kMaxDegree = 12;
+    constexpr uint32_t kMaxDepth = 16;
+
+    auto add_term = [&](Poly& dst, const Monomial& m, const BigInt& c) -> bool {
+        BigInt mc = mask(c);
+        if (mc.is_zero()) return true;
+        auto it = dst.find(m);
+        if (it == dst.end()) {
+            if (dst.size() >= kMaxMonomials) return false;
+            dst.emplace(m, std::move(mc));
+        } else {
+            BigInt s = mask(it->second + mc);
+            if (s.is_zero()) dst.erase(it);
+            else it->second = std::move(s);
+        }
+        return true;
+    };
+
+    auto poly_mul = [&](const Poly& x, const Poly& y) -> std::optional<Poly> {
+        if (x.empty() || y.empty()) return Poly{};
+        if (x.size() * y.size() > kMaxMulPairs) return std::nullopt;
+        Poly out;
+        Monomial prod;
+        for (const auto& [mx, cx] : x) {
+            for (const auto& [my, cy] : y) {
+                if (mx.size() + my.size() > kMaxDegree) return std::nullopt;
+                prod.clear();
+                prod.reserve(mx.size() + my.size());
+                std::merge(mx.begin(), mx.end(), my.begin(), my.end(), std::back_inserter(prod));
+                if (!add_term(out, prod, cx * cy)) return std::nullopt;
+            }
+        }
+        return out;
+    };
+
+    std::unordered_map<Term*, Poly, TermPtrHash, TermPtrEq> memo;
+    size_t budget = 128;
+    auto expand = [&](auto&& self, Term* t, uint32_t depth) -> std::optional<Poly> {
+        if (depth > kMaxDepth || budget == 0) return std::nullopt;
+        --budget;
+        if (auto it = memo.find(t); it != memo.end()) return it->second;
+        Poly res;
+        if (t->is_constant()) {
+            BigInt c = mask(t->as_const()->rational().numerator());
+            if (!c.is_zero()) res.emplace(Monomial{}, std::move(c));
+        } else if (is_bv_ring_expandable(t)) {
+            auto* app = t->as_app();
+            std::string_view n = app->function()->name();
+            if (n == smtlib::BVNEG && app->num_params() == 1) {
+                auto sub = self(self, app->param(0), depth + 1);
+                if (!sub) return std::nullopt;
+                for (const auto& [m, c] : *sub) {
+                    res.emplace(m, mask(mod - c));
+                }
+            } else if (n == smtlib::BVADD && app->num_params() >= 1) {
+                for (Term* p : app->parameters()) {
+                    auto sub = self(self, p, depth + 1);
+                    if (!sub) return std::nullopt;
+                    for (const auto& [m, c] : *sub) {
+                        if (!add_term(res, m, c)) return std::nullopt;
+                    }
+                }
+            } else if (n == smtlib::BVSUB && app->num_params() == 2) {
+                auto p0 = self(self, app->param(0), depth + 1);
+                if (!p0) return std::nullopt;
+                res = std::move(*p0);
+                auto p1 = self(self, app->param(1), depth + 1);
+                if (!p1) return std::nullopt;
+                for (const auto& [m, c] : *p1) {
+                    if (!add_term(res, m, mod - c)) return std::nullopt;
+                }
+            } else if (n == smtlib::BVMUL && app->num_params() >= 1) {
+                auto p0 = self(self, app->param(0), depth + 1);
+                if (!p0) return std::nullopt;
+                res = std::move(*p0);
+                for (size_t i = 1; i < app->num_params(); ++i) {
+                    auto pi = self(self, app->param(i), depth + 1);
+                    if (!pi) return std::nullopt;
+                    auto pr = poly_mul(res, *pi);
+                    if (!pr) return std::nullopt;
+                    res = std::move(*pr);
+                }
+            } else if (n == smtlib::CONCAT && app->num_params() == 2 &&
+                       app->param(1)->is_constant() &&
+                       app->param(1)->as_const()->rational().numerator().is_zero() &&
+                       app->param(0)->is_application() &&
+                       app->param(0)->as_app()->function()->name() == smtlib::EXTRACT &&
+                       app->param(0)->as_app()->num_params() == 1) {
+                // (concat ((_ extract w-k-1 0) x) (_ bv0 k)) == 2^k * x (mod 2^w)
+                auto* ex = app->param(0)->as_app();
+                uint32_t k = app->param(1)->sort()->bitvec_width();
+                uint32_t ehi = static_cast<uint32_t>(std::stoul(std::string(ex->function()->indices()[0])));
+                uint32_t elo = static_cast<uint32_t>(std::stoul(std::string(ex->function()->indices()[1])));
+                Term* inner = ex->param(0);
+                if (elo == 0 && ehi + 1 + k == w && inner->sort()->bitvec_width() == w) {
+                    auto sub = self(self, inner, depth + 1);
+                    if (!sub) return std::nullopt;
+                    BigInt scale = BigInt::pow2(k);
+                    for (const auto& [m, c] : *sub) {
+                        if (!add_term(res, m, c * scale)) return std::nullopt;
+                    }
+                } else {
+                    res.emplace(Monomial{t->id()}, BigInt(1));
+                }
+            } else if (n == smtlib::BVSHL && app->num_params() == 2 && app->param(1)->is_constant()) {
+                BigInt sh = app->param(1)->as_const()->rational().numerator();
+                if (sh >= BigInt(w)) {
+                    // 0 polynomial
+                } else {
+                    auto sub = self(self, app->param(0), depth + 1);
+                    if (!sub) return std::nullopt;
+                    BigInt scale = BigInt::pow2(static_cast<uint32_t>(sh.to_u64()));
+                    for (const auto& [m, c] : *sub) {
+                        if (!add_term(res, m, c * scale)) return std::nullopt;
+                    }
+                }
+            } else {
+                res.emplace(Monomial{t->id()}, BigInt(1));
+            }
+        } else {
+            res.emplace(Monomial{t->id()}, BigInt(1));
+        }
+        memo.emplace(t, res);
+        return res;
+    };
+
+    auto pa = expand(expand, a, 0);
+    if (!pa) return 0;
+    auto pb = expand(expand, b, 0);
+    if (!pb) return 0;
+    Poly diff = std::move(*pa);
+    for (const auto& [m, c] : *pb) {
+        if (!add_term(diff, m, mod - c)) return 0;
+    }
+    if (diff.empty()) return 1;
+    if (diff.size() == 1 && diff.begin()->first.empty()) return -1;
+    return 0;
+}
 
 uint32_t idx_u32(std::string_view s) {
     return static_cast<uint32_t>(std::stoul(std::string(s)));
@@ -634,6 +806,9 @@ Term* BvRewriter::rewrite_app(
         if (are_bv_provably_distinct(a, b)) return th_.false_term();
         if (a->sort()->is_bitvec_sort()) {
             uint32_t w = a->sort()->bitvec_width();
+            int rc = check_bv_ring_eq(a, b, w);
+            if (rc > 0) return th_.true_term();
+            if (rc < 0) return th_.false_term();
             BigInt mod = BigInt::pow2(w);
             BigInt all1 = mod - BigInt(1);
             auto bvv = [](Term* x) { return x->as_const()->rational().numerator(); };
@@ -879,6 +1054,11 @@ Term* BvRewriter::rewrite_app(
         Term* a = ps[0]; Term* b = ps[1];
         if (a == b) return th_.false_term();
         if (are_bv_provably_distinct(a, b)) return th_.true_term();
+        if (a->sort()->is_bitvec_sort()) {
+            int rc = check_bv_ring_eq(a, b, a->sort()->bitvec_width());
+            if (rc > 0) return th_.false_term();
+            if (rc < 0) return th_.true_term();
+        }
         if (a->id() > b->id()) std::swap(a, b);
         return th_.mk_not(th_.mk_eq(a, b));
     }
@@ -1728,10 +1908,25 @@ Term* BvRewriter::rewrite_app(
         return th_.term(fn, a, b);
     }
 
-    // ----- SMT-LIB 2.6 overflow predicates (constant folding) -----
+    // ----- SMT-LIB 2.6 overflow predicates (identities & constant folding) -----
     if (name == smtlib::BVNEGO && ps.size() == 1 && ps[0]->is_constant()) {
         uint32_t pw = ps[0]->sort()->bitvec_width();
         return (ps[0]->as_const()->rational().numerator() == BigInt::pow2(pw - 1)) ? th_.true_term() : th_.false_term();
+    }
+    if ((name == smtlib::BVUADDO || name == smtlib::BVSADDO) && ps.size() == 2 &&
+        (is_bv_zero(ps[0]) || is_bv_zero(ps[1]))) {
+        return th_.false_term();
+    }
+    if ((name == smtlib::BVUSUBO || name == smtlib::BVSSUBO) && ps.size() == 2 &&
+        (is_bv_zero(ps[1]) || ps[0] == ps[1])) {
+        return th_.false_term();
+    }
+    if ((name == smtlib::BVUMULO || name == smtlib::BVSMULO) && ps.size() == 2 &&
+        (is_bv_zero(ps[0]) || is_bv_zero(ps[1]) || is_bv_one(ps[0]) || is_bv_one(ps[1]))) {
+        return th_.false_term();
+    }
+    if (name == smtlib::BVSDIVO && ps.size() == 2 && is_bv_zero(ps[1])) {
+        return th_.false_term();
     }
     if ((name == smtlib::BVUADDO || name == smtlib::BVSADDO || name == smtlib::BVUSUBO ||
          name == smtlib::BVSSUBO || name == smtlib::BVUMULO || name == smtlib::BVSMULO ||
