@@ -271,11 +271,61 @@ static void test_ematch_priority_scheduler() {
     ++g_passed;
 }
 
+static void test_model_array_disambiguation_and_checked_eval() {
+    // Regression 1 (Iter 5 CHK_QF_ALIA): distinct array index classes (B0 vs @diff(A0, A1))
+    // must not both collapse to (const false) and overwrite select(A0, B0) in A0's model table.
+    const std::string arr_idx_collision = R"(
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (set-logic QF_ALIA)
+        (declare-fun i2 () Int)
+        (declare-fun A0 () (Array (Array Int Bool) Int))
+        (declare-fun A1 () (Array (Array Int Bool) Int))
+        (declare-fun B0 () (Array Int Bool))
+        (assert (< (select A0 B0) (abs i2)))
+        (assert (distinct A0 A1))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(arr_idx_collision)) == "sat");
+
+    // Regression 2 (Iter 5 CHK_ALIA): eval_checked() must propagate verifiable=false through
+    // store/select/unhandled applications containing non-Bool quantifiers rather than falling back
+    // to evaluate() and substituting false for the quantifier.
+    const std::string quant_inside_store = R"(
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (set-logic ALIA)
+        (declare-fun v0 () Bool)
+        (declare-fun v1 () Bool)
+        (declare-fun v2 () Bool)
+        (declare-fun v6 () Bool)
+        (declare-fun i0 () Int)
+        (declare-fun i3 () Int)
+        (declare-fun a1 () (Array Int Bool))
+        (declare-fun a2 () (Array Int (Array Int Bool)))
+        (assert (= a2 (store a2 i0 (store a1 (- (abs i3) (abs 8) (- 92 i0 i3 92))
+            (= v2 (not (exists ((q0 Int) (q1 Bool) (q2 Bool) (q3 Int) (q4 Bool) (q5 Int) (q6 Int))
+                (=> (distinct v1 q2 q1 q2 q4 v6 v0 q4) (> i3 q6)))) (<= i0 i0) v1 v1)))))
+        (assert v1)
+        (assert v2)
+        (assert (= i0 (- 184)))
+        (assert (= i3 92))
+        (assert (= a1 (store ((as const (Array Int Bool)) false) 1 true)))
+        (assert (= a2 (store ((as const (Array Int (Array Int Bool))) ((as const (Array Int Bool)) false)) (- 184) a1)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(quant_inside_store)) == "sat");
+
+    std::cout << "[PASS] test_model_array_disambiguation_and_checked_eval\n";
+    ++g_passed;
+}
+
 int main() {
     test_stratified_arrays();
     test_quant_rl_learner();
     test_ground_term_rl_ordering();
     test_ematch_priority_scheduler();
+    test_model_array_disambiguation_and_checked_eval();
     std::cout << "All " << g_passed << " arrays/quant tests passed!\n";
     return 0;
 }

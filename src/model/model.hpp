@@ -47,6 +47,10 @@ private:
     Term* get_default_value(Sort* sort);
     Term* build_dt_value(CCTerm* rep, std::unordered_set<CCTerm*>& visiting);
     Term* build_array_value(CCTerm* rep);
+    void build_arrays_bottom_up();
+    Term* canonical_store(Term* base, Term* idx, Term* val);
+    Term* pick_fresh_value(Sort* sort, const std::unordered_set<Term*>& forbidden);
+    Term* pick_distinct_value(Sort* sort, Term* avoid);
     Term* eval_app(ApplicationTerm* app);
     Term* eval_uf(FunctionSymbol* fn, const std::vector<Term*>& arg_vals);
     Term* eval_checked(Term* term, bool& verifiable);
@@ -63,6 +67,7 @@ private:
     int64_t fresh_real_ctr_ = 0;
     std::unordered_set<Rational, RationalHash> used_int_vals_;
     std::unordered_set<Rational, RationalHash> used_real_vals_;
+    std::unordered_map<Sort*, std::unordered_set<Term*>> used_arr_vals_by_sort_;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> nl_terms_;
     std::unordered_map<CCTerm*, Term*> class_vals_;
     // Function table: fun_sym -> vector of (arg_vals, ret_val)
