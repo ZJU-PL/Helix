@@ -475,8 +475,6 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         register_opaque_term(can);
         return can;
     }
-    if (name != smtlib::ITE) register_opaque_term(can);
-
     auto resolve_arg = [&](Term* p) -> Term* {
         if (is_opaque_sort(p->sort())) return canonicalize_opaque(p, env);
         if (p->sort()->is_bitvec_sort()) (void)encode_bv(p, env);
@@ -515,43 +513,49 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         Term* base = canonicalize_opaque(app->param(0), env);
         Term* idx = resolve_arg(app->param(1));
         Term* val = resolve_arg(app->param(2));
-        if (!env.empty()) {
+        if (base != app->param(0) || idx != app->param(1) || val != app->param(2)) {
             can = th_.term(fn, std::array<Term*, 3>{base, idx, val});
-            register_opaque_term(can);
         }
+        register_opaque_term(can);
         array_solver_.register_store(can, base, idx, val);
         return can;
     }
     if (name == smtlib::CONST_SYM && app->num_params() == 1 && can->sort()->is_array_sort()) {
         Term* val = resolve_arg(app->param(0));
-        if (!env.empty()) {
+        if (val != app->param(0)) {
             can = th_.term(fn, val);
-            register_opaque_term(can);
         }
+        register_opaque_term(can);
         array_solver_.register_const(can, val);
         return can;
     }
     if (name == smtlib::SELECT && app->num_params() == 2) {
         Term* arr = canonicalize_opaque(app->param(0), env);
         Term* idx = resolve_arg(app->param(1));
-        if (!env.empty()) {
+        if (arr != app->param(0) || idx != app->param(1)) {
             can = th_.term(fn, arr, idx);
-            register_opaque_term(can);
         }
+        register_opaque_term(can);
         register_select(can, arr, idx);
         return can;
     }
     if (fn->is_uninterpreted()) {
         std::vector<Term*> cargs;
         cargs.reserve(app->num_params());
-        for (Term* p : app->parameters()) cargs.push_back(resolve_arg(p));
-        if (!env.empty()) {
-            can = th_.term(fn, cargs);
-            register_opaque_term(can);
+        bool ch = false;
+        for (Term* p : app->parameters()) {
+            Term* np = resolve_arg(p);
+            if (np != p) ch = true;
+            cargs.push_back(np);
         }
+        if (ch) {
+            can = th_.term(fn, cargs);
+        }
+        register_opaque_term(can);
         register_uf_app(can, fn);
         return can;
     }
+    register_opaque_term(can);
     return can;
 }
 
@@ -674,28 +678,40 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
             else (void)encode_bool(idx, env);
             idx = sub_if_env(idx);
         }
-        Term* can = env.empty() ? t : th_.term(fn, arr, idx);
-        if (auto it = bool_cache_.find(can); it != bool_cache_.end()) return it->second;
+        Term* can = (arr != ps[0] || idx != ps[1]) ? th_.term(fn, arr, idx) : t;
+        if (auto it = bool_cache_.find(can); it != bool_cache_.end()) {
+            if (env.empty() && can != t) bool_cache_[t] = it->second;
+            return it->second;
+        }
         res = aig_->mk_var();
         bool_cache_[can] = res;
+        if (env.empty() && can != t) bool_cache_[t] = res;
         register_select(can, arr, idx);
         return res;
     } else if (fn->is_uninterpreted()) {
         if (ps.empty()) declared_consts_.insert(t);
         std::vector<Term*> cargs;
         cargs.reserve(ps.size());
+        bool ch = false;
         for (Term* p : ps) {
-            if (is_opaque_sort(p->sort())) cargs.push_back(canonicalize_opaque(p, env));
+            Term* np;
+            if (is_opaque_sort(p->sort())) np = canonicalize_opaque(p, env);
             else {
                 if (p->sort()->is_bitvec_sort()) (void)encode_bv(p, env);
                 else (void)encode_bool(p, env);
-                cargs.push_back(sub_if_env(p));
+                np = sub_if_env(p);
             }
+            if (np != p) ch = true;
+            cargs.push_back(np);
         }
-        Term* can = env.empty() ? t : th_.term(fn, cargs);
-        if (auto it = bool_cache_.find(can); it != bool_cache_.end()) return it->second;
+        Term* can = ch ? th_.term(fn, cargs) : t;
+        if (auto it = bool_cache_.find(can); it != bool_cache_.end()) {
+            if (env.empty() && can != t) bool_cache_[t] = it->second;
+            return it->second;
+        }
         res = aig_->mk_var();
         bool_cache_[can] = res;
+        if (env.empty() && can != t) bool_cache_[t] = res;
         if (!cargs.empty()) register_uf_app(can, fn);
         return res;
     } else {
@@ -841,28 +857,40 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
             else (void)encode_bool(idx, env);
             idx = sub_if_env(idx);
         }
-        Term* can = env.empty() ? t : th_.term(fn, arr, idx);
-        if (auto it = bv_cache_.find(can); it != bv_cache_.end()) return it->second;
+        Term* can = (arr != ps[0] || idx != ps[1]) ? th_.term(fn, arr, idx) : t;
+        if (auto it = bv_cache_.find(can); it != bv_cache_.end()) {
+            if (env.empty() && can != t) bv_cache_[t] = it->second;
+            return it->second;
+        }
         res = bb_->bv_var(w);
         bv_cache_[can] = res;
+        if (env.empty() && can != t) bv_cache_[t] = res;
         register_select(can, arr, idx);
         return res;
     } else if (fn->is_uninterpreted()) {
         if (ps.empty()) declared_consts_.insert(t);
         std::vector<Term*> cargs;
         cargs.reserve(ps.size());
+        bool ch = false;
         for (Term* p : ps) {
-            if (is_opaque_sort(p->sort())) cargs.push_back(canonicalize_opaque(p, env));
+            Term* np;
+            if (is_opaque_sort(p->sort())) np = canonicalize_opaque(p, env);
             else {
                 if (p->sort()->is_bitvec_sort()) (void)encode_bv(p, env);
                 else (void)encode_bool(p, env);
-                cargs.push_back(sub_if_env(p));
+                np = sub_if_env(p);
             }
+            if (np != p) ch = true;
+            cargs.push_back(np);
         }
-        Term* can = env.empty() ? t : th_.term(fn, cargs);
-        if (auto it = bv_cache_.find(can); it != bv_cache_.end()) return it->second;
+        Term* can = ch ? th_.term(fn, cargs) : t;
+        if (auto it = bv_cache_.find(can); it != bv_cache_.end()) {
+            if (env.empty() && can != t) bv_cache_[t] = it->second;
+            return it->second;
+        }
         res = bb_->bv_var(w);
         bv_cache_[can] = res;
+        if (env.empty() && can != t) bv_cache_[t] = res;
         if (!cargs.empty()) register_uf_app(can, fn);
         return res;
     } else {

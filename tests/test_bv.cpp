@@ -1092,6 +1092,40 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(out.str().find("sat\n") != std::string::npos, "opaque constant-cond ITE sat");
     }
 
+    // 16. UF/select args simplified by canonicalize_opaque() must rebuild `can` even when env is empty
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_AUFBV)
+            (declare-const x9 (_ BitVec 9))
+            (declare-const y9 (_ BitVec 9))
+            (declare-const a7 (Array (_ BitVec 9) Bool))
+            (declare-const a8 (Array (_ BitVec 9) Bool))
+            (declare-const a9 (Array (_ BitVec 9) Bool))
+            (declare-fun f11 ((_ BitVec 9) (Array (_ BitVec 9) Bool) (_ BitVec 9)) Bool)
+            (declare-fun fbv ((Array (_ BitVec 9) Bool)) (_ BitVec 9))
+            (assert (f11 x9 a7 y9))
+            (assert (f11 (bvsrem y9 (bvshl x9 y9)) (ite (bvslt y9 #b100000000) a9 a8) #b111111111))
+            (assert (= (fbv (ite (bvslt x9 #b100000000) a9 a8)) (fbv a7)))
+            (assert (select (ite (bvslt x9 #b100000000) a9 a8) x9))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("sat\n") != std::string::npos, "canonicalized opaque UF/select args sat");
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 
