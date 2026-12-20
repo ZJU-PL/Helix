@@ -1054,6 +1054,8 @@ bool BvTheory::refine_model() {
     return added;
 }
 
+namespace { bool values_equal_ext(Term* a, Term* b); }
+
 void BvTheory::build_model_tables() {
     LetEnv empty;
     model_opaque_vals_.clear();
@@ -1080,15 +1082,44 @@ void BvTheory::build_model_tables() {
             if (ra != rb) parent[ra] = rb;
         }
     }
-    std::unordered_map<uint32_t, Term*> rep_def;
-    for (const auto& ce : array_solver_.consts()) {
-        uint32_t r = uf_find(opaque_id_.at(ce.const_term));
-        rep_def[r] = eval_term_rec(ce.val_term, empty);
+    // Group opaque array terms, consts, and selects by array nesting depth so inner arrays
+    // (and non-array opaque values at depth 0) are fully built in model_opaque_vals_ before
+    // any outer array's default value, index, or selected value is evaluated.
+    auto sort_arr_depth = [](auto& self, Sort* s) -> uint32_t {
+        Sort* rs = s->real_sort();
+        if (!rs->is_array_sort()) return 0;
+        uint32_t di = self(self, rs->args()[0]);
+        uint32_t de = self(self, rs->args()[1]);
+        return 1u + (di > de ? di : de);
+    };
+    uint32_t max_arr_depth = 0;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> arr_terms_by_depth;
+    for (uint32_t i = 0; i < n_op; ++i) {
+        Term* t = opaque_terms_[i];
+        Sort* rs = t->sort()->real_sort();
+        if (!rs->is_array_sort()) continue;
+        uint32_t d = sort_arr_depth(sort_arr_depth, rs);
+        if (d > max_arr_depth) max_arr_depth = d;
+        arr_terms_by_depth[d].push_back(i);
     }
+    std::unordered_map<uint32_t, std::vector<size_t>> consts_by_depth;
+    for (size_t ci = 0; ci < array_solver_.consts().size(); ++ci) {
+        uint32_t d = sort_arr_depth(sort_arr_depth, array_solver_.consts()[ci].const_term->sort());
+        if (d > max_arr_depth) max_arr_depth = d;
+        consts_by_depth[d].push_back(ci);
+    }
+    std::unordered_map<uint32_t, std::vector<size_t>> selects_by_depth;
+    for (size_t si = 0; si < array_solver_.selects().size(); ++si) {
+        uint32_t d = sort_arr_depth(sort_arr_depth, array_solver_.selects()[si].arr_term->sort());
+        if (d > max_arr_depth) max_arr_depth = d;
+        selects_by_depth[d].push_back(si);
+    }
+
+    // Depth 0: non-array opaque equivalence classes
     std::unordered_map<uint32_t, Term*> rep_u;
     for (uint32_t i = 0; i < n_op; ++i) {
         Term* t = opaque_terms_[i];
-        if (t->sort()->is_array_sort()) continue;
+        if (t->sort()->real_sort()->is_array_sort()) continue;
         uint32_t r = uf_find(i);
         if (!rep_u.count(r)) {
             FunctionSymbol* uf = th_.get_or_create_fresh_aux_fun("@bvval_" + std::to_string(model_u_ctr_++), {}, t->sort());
@@ -1096,27 +1127,64 @@ void BvTheory::build_model_tables() {
         }
         model_opaque_vals_[t] = rep_u[r];
     }
+
+    // Depths 1..max_arr_depth: build array models strictly bottom-up
+    std::unordered_map<uint32_t, Term*> rep_def;
     std::unordered_map<uint32_t, std::vector<std::pair<Term*, Term*>>> arr_cls_entries;
-    for (const auto& se : array_solver_.selects()) {
-        uint32_t r = uf_find(opaque_id_.at(se.arr_term));
-        arr_cls_entries[r].emplace_back(eval_term_rec(se.idx_term, empty), eval_term_rec(se.sel_term, empty));
-    }
-    for (uint32_t i = 0; i < n_op; ++i) {
-        Term* t = opaque_terms_[i];
-        if (!t->sort()->is_array_sort()) continue;
-        uint32_t r = uf_find(i);
-        Sort* es = t->sort()->real_sort()->args()[1];
-        Term* def = rep_def.count(r) ? rep_def[r] : default_value(es);
-        model_arr_defaults_[t] = def;
-        model_arr_entries_[t] = arr_cls_entries[r];
-        Term* arr_v = th_.term(th_.get_const_array_fun(t->sort()->real_sort()), def);
-        FunctionSymbol* sto_f = th_.get_store_fun(t->sort()->real_sort());
-        std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_idx;
-        for (const auto& [iv, ev] : arr_cls_entries[r]) {
-            if (ev == def || !seen_idx.insert(iv).second) continue;
-            arr_v = th_.term(sto_f, std::array<Term*, 3>{arr_v, iv, ev});
+    for (uint32_t d = 1; d <= max_arr_depth; ++d) {
+        if (auto cit = consts_by_depth.find(d); cit != consts_by_depth.end()) {
+            for (size_t ci : cit->second) {
+                const auto& ce = array_solver_.consts()[ci];
+                uint32_t r = uf_find(opaque_id_.at(ce.const_term));
+                rep_def[r] = eval_term_rec(ce.val_term, empty);
+            }
         }
-        model_opaque_vals_[t] = arr_v;
+        if (auto sit = selects_by_depth.find(d); sit != selects_by_depth.end()) {
+            for (size_t si : sit->second) {
+                const auto& se = array_solver_.selects()[si];
+                uint32_t r = uf_find(opaque_id_.at(se.arr_term));
+                arr_cls_entries[r].emplace_back(eval_term_rec(se.idx_term, empty),
+                                                eval_term_rec(se.sel_term, empty));
+            }
+        }
+        auto tit = arr_terms_by_depth.find(d);
+        if (tit == arr_terms_by_depth.end()) continue;
+        for (uint32_t i : tit->second) {
+            Term* t = opaque_terms_[i];
+            uint32_t r = uf_find(i);
+            Sort* rs = t->sort()->real_sort();
+            Sort* es = rs->args()[1];
+            Term* def = rep_def.count(r) ? rep_def[r] : default_value(es);
+            model_arr_defaults_[t] = def;
+            auto ent_it = arr_cls_entries.find(r);
+            if (ent_it != arr_cls_entries.end()) {
+                model_arr_entries_[t] = ent_it->second;
+            }
+            Term* arr_v = th_.term(th_.get_const_array_fun(rs), def);
+            FunctionSymbol* sto_f = th_.get_store_fun(rs);
+            if (ent_it != arr_cls_entries.end()) {
+                if (!rs->args()[0]->real_sort()->is_array_sort()) {
+                    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_idx;
+                    for (const auto& [iv, ev] : ent_it->second) {
+                        if (values_equal_ext(ev, def) || !seen_idx.insert(iv).second) continue;
+                        arr_v = th_.term(sto_f, std::array<Term*, 3>{arr_v, iv, ev});
+                    }
+                } else {
+                    std::vector<Term*> seen_idx;
+                    for (const auto& [iv, ev] : ent_it->second) {
+                        if (values_equal_ext(ev, def)) continue;
+                        bool dup = false;
+                        for (Term* prev : seen_idx) {
+                            if (values_equal_ext(prev, iv)) { dup = true; break; }
+                        }
+                        if (dup) continue;
+                        seen_idx.push_back(iv);
+                        arr_v = th_.term(sto_f, std::array<Term*, 3>{arr_v, iv, ev});
+                    }
+                }
+            }
+            model_opaque_vals_[t] = arr_v;
+        }
     }
     fun_solver_.build_model_tables(
         [&](Term* p) { return eval_term_rec(p, empty); },

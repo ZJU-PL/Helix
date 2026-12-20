@@ -688,6 +688,37 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(bvt.default_value_for(s0) == bvt.default_value_for(s0), "canonical default_value(S0)");
     }
 
+    // 5. Nested array-of-array model tables must be built bottom-up by sort depth
+    {
+        struct LocalSilentLog : LogProxy {
+            void log(int, const std::string&) override {}
+        } silent;
+        Theory th(Logics::value_of("QF_AUFBV"));
+        Sort* s1 = th.get_sort(th.declare_sort("S1", 0), {}, {});
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Sort* inner_s = th.get_array_sort(bv8, s1);
+        Sort* outer_s = th.get_array_sort(bv8, inner_s);
+        Term* a = th.term(th.declare_fun("a", {}, outer_s));
+        Term* b = th.term(th.declare_fun("b", {}, inner_s));
+        Term* c = th.term(th.declare_fun("c", {}, inner_s));
+        Term* i = th.term(th.declare_fun("i", {}, bv8));
+        Term* j = th.term(th.declare_fun("j", {}, bv8));
+        Term* s_b = th.term(th.get_store_fun(outer_s), a, i, b);
+        Term* b_j_c = th.term(th.get_store_fun(inner_s), b, j, th.term(th.get_select_fun(inner_s), c, j));
+        Term* s_bjc = th.term(th.get_store_fun(outer_s), s_b, i, b_j_c);
+        Term* c_ne_b = th.mk_not(th.mk_eq(th.term(th.get_select_fun(inner_s), c, j),
+                                          th.term(th.get_select_fun(inner_s), c, i)));
+        BvTheory bvt(th, silent);
+        std::vector<Term*> asserts = {
+            th.mk_eq(s_b, s_bjc),
+            c_ne_b,
+            th.mk_not(th.mk_eq(i, j)),
+        };
+        chk(bvt.solve(asserts, {}, "auto") == BvResult::SAT, "nested array-of-array sat");
+        std::string err;
+        chk(bvt.check_assertions(asserts, err), err.c_str());
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 
