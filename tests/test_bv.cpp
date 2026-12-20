@@ -1166,6 +1166,44 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(out.str().find("sat\n") != std::string::npos, "array-indexed store collision sat");
     }
 
+    // 18. Do not elide substitution assertion after prior push/pop cached AIG literals
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_UFBV)
+            (declare-fun v0 () Bool)
+            (declare-fun v1 () Bool)
+            (declare-fun v2 () Bool)
+            (declare-fun x () (_ BitVec 4))
+            (push 1)
+            (assert (not v2))
+            (check-sat)
+            (pop 1)
+            (assert (= (not v0) v2))
+            (assert (=> (= (not v0) v2) (not v0)))
+            (check-sat)
+            (assert (=> (distinct v1 v2) v2))
+            (push 1)
+            (assert v1)
+            (check-sat)
+            (pop 1)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("sat\n") != std::string::npos, "post-pop subst elision sat");
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 

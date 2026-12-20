@@ -1696,12 +1696,15 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                 Term* var = cands[ci].var;
                 Term* rhs = cands[ci].rhs;
                 size_t k = cands[ci].idx;
-                // Only elide the equality assertion itself at pure level 0 (no active push frames)
-                // when `var` has never been encoded yet!
+                // Only elide the equality assertion itself at pure level 0 on a fresh solve
+                // with no previously cached AIG/opaque literals; otherwise an earlier
+                // is_subst_def assertion in the same batch could encode `var` while this
+                // defining assertion was skipped.
                 bool can_elide = (cur_level_ == 0) && assertion_marks.empty() &&
-                                 !bool_cache_.count(var) &&
-                                 !bv_cache_.count(var) &&
-                                 !opaque_id_.count(var);
+                                 start_idx == 0 &&
+                                 bool_cache_.empty() &&
+                                 bv_cache_.empty() &&
+                                 opaque_id_.empty();
                 subst_map_.emplace(var, rhs);
                 subst_undo_.push_back(var);
                 declared_consts_.insert(var);
