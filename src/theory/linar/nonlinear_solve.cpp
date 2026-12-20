@@ -2260,6 +2260,33 @@ void NonlinearSolve::clear_round_state() {
     all_satisfied_ = true;
 }
 
+void NonlinearSolve::collect_nl_terms(std::unordered_set<Term*, TermPtrHash, TermPtrEq>& out) const {
+    auto add_term = [&](Term* t) {
+        if (!t) return;
+        out.insert(t);
+        SMTAffineTerm aff = SMTAffineTerm::from_term(t);
+        for (const auto& e : aff.summands()) {
+            out.insert(e.key);
+        }
+    };
+    for (const auto& p : products_) {
+        add_term(p.prod);
+        add_term(p.x);
+        add_term(p.y);
+    }
+    for (const auto& dm : divmods_) {
+        add_term(dm.a);
+        add_term(dm.b);
+        add_term(dm.div_t);
+        add_term(dm.mod_t);
+    }
+    for (const auto& dv : divides_) {
+        add_term(dv.a);
+        add_term(dv.b);
+        add_term(dv.q_t);
+    }
+}
+
 void NonlinearSolve::reset() {
     products_.clear();
     divmods_.clear();

@@ -234,8 +234,9 @@ LinVar* LinArSolve::get_or_create_affine_var(const SMTAffineTerm& aff, bool is_i
     Rational inv = g.inverse();
     for (auto& [vid, c] : def) c = c.mul(inv);
     out_scale = g;
-    // A linear combination of all-int variables with integer normalized coeffs is integral!
-    bool slack_is_int = is_int && all_vars_int;
+    // A linear combination of all-int variables with integer normalized coeffs is integral,
+    // even when extracted from a Real-sorted comparison (e.g., QF_LIRA to_real(i) < to_real(j) + 1.0).
+    bool slack_is_int = all_vars_int;
     if (slack_is_int) {
         for (const auto& [vid, c] : def) {
             if (!c.is_integral()) { slack_is_int = false; break; }
@@ -1924,35 +1925,75 @@ void LinArSolve::mutate_shared_collisions(const std::vector<size_t>& active) {
     // Perturb non-basic variables involved in shared-term value collisions so unrelated
     // unconstrained terms do not all sit at 0 and flood Pass 2b with spurious MBTC splits.
     if (active.size() < 2) return;
-    struct RatHash {
-        size_t operator()(const Rational& r) const noexcept { return r.hash_code(); }
+    struct SortRatKey {
+        uint8_t is_int;
+        Rational val;
+        bool operator==(const SortRatKey& o) const noexcept {
+            return is_int == o.is_int && val == o.val;
+        }
     };
-    std::unordered_map<Rational, CCTerm*, RatHash> first_rep;
-    std::unordered_map<Rational, uint32_t, RatHash> val_counts;
-    first_rep.reserve(active.size());
-    val_counts.reserve(active.size());
-    std::vector<uint8_t> is_colliding(vars_.size(), 0);
-    std::vector<uint8_t> is_shared_var(vars_.size(), 0);
+    struct SortRatHash {
+        size_t operator()(const SortRatKey& k) const noexcept {
+            return k.val.hash_code() ^ (static_cast<size_t>(k.is_int) * 0x9e3779b97f4a7c15ULL);
+        }
+    };
+    struct SortRatRepKey {
+        uint8_t is_int;
+        Rational val;
+        uint32_t rep;
+        bool operator==(const SortRatRepKey& o) const noexcept {
+            return is_int == o.is_int && rep == o.rep && val == o.val;
+        }
+    };
+    struct SortRatRepHash {
+        size_t operator()(const SortRatRepKey& k) const noexcept {
+            size_t h = k.val.hash_code();
+            h ^= (static_cast<size_t>(k.rep) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+            h ^= static_cast<size_t>(k.is_int) * 0x517cc1b727220a95ULL;
+            return h;
+        }
+    };
+    // Group active entries by (is_int_sort, value) and distinct CC representative ID so
+    // cross-sort pairs (e.g. @to_int.0 vs (to_real @to_int.0)) and same-CC-rep aliases
+    // never trigger spurious collisions.
+    std::unordered_map<SortRatKey, uint32_t, SortRatHash> distinct_reps;
+    std::unordered_map<SortRatRepKey, uint32_t, SortRatRepHash> rep_counts;
+    distinct_reps.reserve(active.size());
+    rep_counts.reserve(active.size());
     bool any_collision = false;
     for (size_t idx : active) {
         const auto& e = shared_entries_[idx];
+        uint8_t is_int = e.cc_term->sort()->is_int_sort() ? 1 : 0;
         Rational val = e.var ? get_var_value(e.var) : e.offset;
-        ++val_counts[val];
-        if (e.var) is_shared_var[e.var->id] = 1;
-        auto [it, inserted] = first_rep.emplace(val, e.cc_term->rep());
-        if (!inserted && it->second != e.cc_term->rep()) {
-            any_collision = true;
-            if (e.var) is_colliding[e.var->id] = 1;
+        uint32_t rep = e.cc_term->rep()->id();
+        uint32_t& rc = rep_counts[{is_int, val, rep}];
+        if (rc++ == 0) {
+            uint32_t& dr = distinct_reps[{is_int, val}];
+            if (++dr >= 2) any_collision = true;
         }
     }
     if (!any_collision) return;
-    // Mark all entries sitting on colliding values (not just the 2nd+ entry)
+
+    std::vector<uint8_t> is_colliding(vars_.size(), 0);
+    std::vector<std::vector<size_t>> var_to_active(vars_.size());
     for (size_t idx : active) {
         const auto& e = shared_entries_[idx];
         if (!e.var) continue;
+        var_to_active[e.var->id].push_back(idx);
+        uint8_t is_int = e.cc_term->sort()->is_int_sort() ? 1 : 0;
         Rational val = get_var_value(e.var);
-        if (val_counts[val] >= 2) is_colliding[e.var->id] = 1;
+        auto it = distinct_reps.find({is_int, val});
+        if (it != distinct_reps.end() && it->second >= 2) is_colliding[e.var->id] = 1;
     }
+
+    struct DeltaRep {
+        uint8_t is_int;
+        Rational val;
+        uint32_t rep;
+        int32_t delta;
+    };
+    std::vector<DeltaRep> deltas;
+    std::vector<DeltaRep> best_deltas;
 
     size_t tried = 0;
     constexpr size_t kMaxVars = 1024;
@@ -2032,15 +2073,63 @@ void LinArSolve::mutate_shared_collisions(const std::vector<size_t>& active) {
             if (has_lo && d < lo_d) return false;
             if (has_hi && d > hi_d) return false;
             for (const Rational& f : forbid) if (d == f) return false;
-            int score = 0;
+            deltas.clear();
             for (const auto& [w, c] : aff) {
-                if (!is_shared_var[w->id]) continue;
-                Rational old_v = w->value.real();
-                Rational new_v = old_v.add(c.mul(d));
-                int old_c = val_counts.count(old_v) ? static_cast<int>(val_counts[old_v]) : 0;
-                int new_c = val_counts.count(new_v) ? static_cast<int>(val_counts[new_v]) : 0;
-                if (old_c >= 2) --score;
-                if (new_c >= 1) ++score;
+                const auto& acts = var_to_active[w->id];
+                if (acts.empty()) continue;
+                Rational shift = c.mul(d);
+                Rational w_old = w->value.real();
+                for (size_t idx : acts) {
+                    const auto& e = shared_entries_[idx];
+                    uint8_t is_int = e.cc_term->sort()->is_int_sort() ? 1 : 0;
+                    uint32_t rep = e.cc_term->rep()->id();
+                    Rational old_v = w_old.add(e.offset);
+                    Rational new_v = old_v.add(shift);
+                    deltas.push_back({is_int, std::move(old_v), rep, -1});
+                    deltas.push_back({is_int, std::move(new_v), rep, 1});
+                }
+            }
+            if (deltas.empty()) return false;
+            std::sort(deltas.begin(), deltas.end(), [](const DeltaRep& a, const DeltaRep& b) {
+                if (a.is_int != b.is_int) return a.is_int < b.is_int;
+                int cmp = a.val.compare_to(b.val);
+                if (cmp != 0) return cmp < 0;
+                return a.rep < b.rep;
+            });
+            // Merge duplicate (is_int, val, rep) entries in-place
+            size_t m = 0;
+            for (size_t i = 0; i < deltas.size(); ++i) {
+                if (m > 0 && deltas[m - 1].is_int == deltas[i].is_int &&
+                    deltas[m - 1].rep == deltas[i].rep && deltas[m - 1].val == deltas[i].val) {
+                    deltas[m - 1].delta += deltas[i].delta;
+                } else {
+                    if (m != i) deltas[m] = std::move(deltas[i]);
+                    ++m;
+                }
+            }
+            deltas.resize(m);
+            // Compute exact change in sum max(0, distinct_reps(is_int, val) - 1)
+            int score = 0;
+            for (size_t i = 0; i < m; ) {
+                size_t j = i + 1;
+                while (j < m && deltas[j].is_int == deltas[i].is_int && deltas[j].val == deltas[i].val) ++j;
+                SortRatKey bk{deltas[i].is_int, deltas[i].val};
+                auto dit = distinct_reps.find(bk);
+                int old_dist = (dit != distinct_reps.end()) ? static_cast<int>(dit->second) : 0;
+                int new_dist = old_dist;
+                for (size_t k = i; k < j; ++k) {
+                    if (deltas[k].delta == 0) continue;
+                    SortRatRepKey rk{deltas[k].is_int, deltas[k].val, deltas[k].rep};
+                    auto rit = rep_counts.find(rk);
+                    int old_c = (rit != rep_counts.end()) ? static_cast<int>(rit->second) : 0;
+                    int new_c = old_c + deltas[k].delta;
+                    if (old_c == 0 && new_c > 0) ++new_dist;
+                    else if (old_c > 0 && new_c == 0) --new_dist;
+                }
+                int old_ex = (old_dist > 1) ? (old_dist - 1) : 0;
+                int new_ex = (new_dist > 1) ? (new_dist - 1) : 0;
+                score += (new_ex - old_ex);
+                i = j;
             }
             out_delta_score = score;
             return score < 0;
@@ -2057,6 +2146,7 @@ void LinArSolve::mutate_shared_collisions(const std::vector<size_t>& active) {
                 if (is_valid_delta(d, sc) && sc < best_score) {
                     best_score = sc;
                     chosen = d;
+                    best_deltas = deltas;
                     found = true;
                     break;
                 }
@@ -2066,21 +2156,46 @@ void LinArSolve::mutate_shared_collisions(const std::vector<size_t>& active) {
         if (!found && !any_int && has_lo && has_hi) {
             Rational mid = lo_d.add(hi_d).div(Rational::two());
             int sc = 0;
-            if (is_valid_delta(mid, sc)) { chosen = mid; found = true; }
+            if (is_valid_delta(mid, sc)) {
+                chosen = mid;
+                best_deltas = deltas;
+                found = true;
+            }
         }
         if (!found) continue;
 
-        for (const auto& [w, c] : aff) {
-            if (!is_shared_var[w->id]) continue;
-            auto it = val_counts.find(w->value.real());
-            if (it != val_counts.end() && it->second > 0) --it->second;
-        }
         update_nonbasic_value(v, ExactInfinitesimalNumber(v->value.real().add(chosen), Rational::zero()));
+        for (const DeltaRep& dr : best_deltas) {
+            if (dr.delta == 0) continue;
+            SortRatRepKey rk{dr.is_int, dr.val, dr.rep};
+            uint32_t& rc = rep_counts[rk];
+            bool was_zero = (rc == 0);
+            rc = static_cast<uint32_t>(static_cast<int32_t>(rc) + dr.delta);
+            bool is_zero = (rc == 0);
+            if (is_zero) rep_counts.erase(rk);
+            SortRatKey bk{dr.is_int, dr.val};
+            if (was_zero && !is_zero) {
+                ++distinct_reps[bk];
+            } else if (!was_zero && is_zero) {
+                auto dit = distinct_reps.find(bk);
+                if (dit != distinct_reps.end()) {
+                    if (dit->second <= 1) distinct_reps.erase(dit);
+                    else --dit->second;
+                }
+            }
+        }
         for (const auto& [w, c] : aff) {
-            if (!is_shared_var[w->id]) continue;
-            uint32_t& cnt = val_counts[w->value.real()];
-            ++cnt;
-            is_colliding[w->id] = (cnt >= 2) ? 1 : 0;
+            const auto& acts = var_to_active[w->id];
+            if (acts.empty()) continue;
+            bool coll = false;
+            Rational w_val = w->value.real();
+            for (size_t idx : acts) {
+                const auto& e = shared_entries_[idx];
+                uint8_t is_int = e.cc_term->sort()->is_int_sort() ? 1 : 0;
+                auto dit = distinct_reps.find({is_int, w_val.add(e.offset)});
+                if (dit != distinct_reps.end() && dit->second >= 2) { coll = true; break; }
+            }
+            is_colliding[w->id] = coll ? 1 : 0;
         }
     }
 }
@@ -2317,7 +2432,9 @@ Clause* LinArSolve::check_nelson_oppen() {
 Clause* LinArSolve::final_check() {
     if (Clause* c = solve_simplex()) return c;
     if (Clause* c = check_disequalities()) return c;
+    size_t prev_cuts = num_cuts_;
     if (Clause* c = check_integer_feasibility()) return c;
+    if (num_cuts_ != prev_cuts || !suggested_lit_.is_null()) return nullptr;
     if (Clause* c = check_nelson_oppen()) return c;
     if (Clause* c = nl_.check_and_refine()) return c;
     return nullptr;

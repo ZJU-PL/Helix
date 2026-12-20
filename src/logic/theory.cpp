@@ -182,6 +182,7 @@ void Theory::init_logic_symbols() {
         declare_internal_function(smtlib::MINUS,  r2, real_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
         declare_internal_function(smtlib::MUL,    r2, real_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
         declare_internal_function(smtlib::DIVIDE, r2, real_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::ABS,    r1, real_sort_, FunctionSymbol::INTERNAL);
         declare_internal_function(smtlib::LEQ,    r2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
         declare_internal_function(smtlib::LT,     r2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
         declare_internal_function(smtlib::GEQ,    r2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
@@ -919,9 +920,15 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
             Sort* i2[2] = {int_sort_, int_sort_};
             return make_fun_symbol(smtlib::MOD, {}, i2, int_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
         }
-        if (name == smtlib::ABS && param_sorts.size() == 1 && int_sort_) {
-            Sort* i1[1] = {int_sort_};
-            return make_fun_symbol(smtlib::ABS, {}, i1, int_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+        if (name == smtlib::ABS && param_sorts.size() == 1) {
+            if (param_sorts[0] && param_sorts[0]->real_sort()->is_real_sort() && real_sort_) {
+                Sort* r1[1] = {real_sort_};
+                return make_fun_symbol(smtlib::ABS, {}, r1, real_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            if (int_sort_) {
+                Sort* i1[1] = {int_sort_};
+                return make_fun_symbol(smtlib::ABS, {}, i1, int_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+            }
         }
         if (name == smtlib::TO_REAL && param_sorts.size() == 1) return get_to_real_fun();
         if (name == smtlib::TO_INT && param_sorts.size() == 1) return get_to_int_fun();
@@ -2007,8 +2014,17 @@ void Theory::validate_term_for_logic(Term* root) const {
                     throw SMTLIBException("Mixed Int/Real operator '" + std::string(fname) +
                                           "' is not allowed in logic " + l.name());
                 }
+            } else if (fname == smtlib::ABS) {
+                bool arg_real = !params.empty() && params[0]->sort()->real_sort()->is_real_sort();
+                if (arg_real ? !l.is_has_reals() : !l.is_has_integers()) {
+                    throw SMTLIBException(std::string(arg_real ? "Real" : "Integer") +
+                                          " operator 'abs' is not allowed in logic " + l.name());
+                }
+                if (is_pure_dl) {
+                    throw SMTLIBException("Operator 'abs' is not allowed in difference logic " + l.name());
+                }
             } else if (fname == smtlib::DIV || fname == smtlib::MOD ||
-                       fname == smtlib::ABS || fname == smtlib::DIVISIBLE) {
+                       fname == smtlib::DIVISIBLE) {
                 if (!l.is_has_integers()) {
                     throw SMTLIBException("Integer operator '" + std::string(fname) +
                                           "' is not allowed in logic " + l.name());
@@ -2021,8 +2037,7 @@ void Theory::validate_term_for_logic(Term* root) const {
                         }
                     }
                 }
-                if (is_pure_dl && (fname == smtlib::DIV || fname == smtlib::MOD ||
-                                   fname == smtlib::ABS || fname == smtlib::DIVISIBLE)) {
+                if (is_pure_dl) {
                     throw SMTLIBException("Operator '" + std::string(fname) +
                                           "' is not allowed in difference logic " + l.name());
                 }

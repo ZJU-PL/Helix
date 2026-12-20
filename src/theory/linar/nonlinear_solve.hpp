@@ -31,6 +31,7 @@ public:
         return !products_.empty() || !divmods_.empty() || !divides_.empty();
     }
     bool all_satisfied() const noexcept { return all_satisfied_; }
+    void collect_nl_terms(std::unordered_set<Term*, TermPtrHash, TermPtrEq>& out) const;
 
     // Called from LinArSolve::final_check() after Simplex + diseq + Int + Nelson-Oppen succeed.
     // Returns a conflict clause if an immediate contradiction is derived, or nullptr otherwise.

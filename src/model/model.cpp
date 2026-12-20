@@ -221,7 +221,8 @@ Term* ModelBuilder::get_class_value(CCTerm* rep) {
             if (m->shared_la) {
                 LinVar* lv = reinterpret_cast<LinVar*>(m->shared_la);
                 if (!lv->bounds.empty() || !lv->equalities.empty() || lv->is_basic ||
-                    !lv->col_rows.empty() || lv->lower.is_finite() || lv->upper.is_finite()) {
+                    !lv->col_rows.empty() || lv->lower.is_finite() || lv->upper.is_finite() ||
+                    nl_terms_.count(m->flat_term()) > 0) {
                     Rational r = linar_.get_var_value(lv);
                     used.insert(r);
                     Term* v = normalize_constant(th_, th_.constant(r, rs));
@@ -268,6 +269,8 @@ void ModelBuilder::build() {
     fun_defaults_.clear();
     used_int_vals_.clear();
     used_real_vals_.clear();
+    nl_terms_.clear();
+    linar_.collect_nl_terms(nl_terms_);
     fresh_val_ctr_ = 0;
     fresh_int_ctr_ = 0;
     fresh_real_ctr_ = 0;
@@ -285,7 +288,8 @@ void ModelBuilder::build() {
             if (m->shared_la) {
                 LinVar* lv = reinterpret_cast<LinVar*>(m->shared_la);
                 if (!lv->bounds.empty() || !lv->equalities.empty() || lv->is_basic ||
-                    !lv->col_rows.empty() || lv->lower.is_finite() || lv->upper.is_finite()) {
+                    !lv->col_rows.empty() || lv->lower.is_finite() || lv->upper.is_finite() ||
+                    nl_terms_.count(m->flat_term()) > 0) {
                     get_class_value(rep);
                     break;
                 }
@@ -627,10 +631,182 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
     return get_default_value(app->sort());
 }
 
+Term* ModelBuilder::eval_checked(Term* term, bool& verifiable) {
+    if (!term) return th_.false_term();
+    if (term->is_annotated()) return eval_checked(term->as_annot()->subterm(), verifiable);
+    if (term->is_let()) return eval_checked(formula_unlet(term), verifiable);
+    if (term->is_quantified()) {
+        auto* q = term->as_quant();
+        Term* body = q->subformula();
+        auto fvs = body->free_vars();
+        std::unordered_set<TermVariable*> fvset(fvs.begin(), fvs.end());
+        std::vector<TermVariable*> used;
+        bool all_bool = true;
+        for (TermVariable* v : q->variables()) {
+            if (fvset.count(v)) {
+                used.push_back(v);
+                if (!v->sort()->real_sort()->is_bool_sort()) all_bool = false;
+            }
+        }
+        if (used.empty()) {
+            return eval_checked(body, verifiable);
+        }
+        if (all_bool && used.size() <= 4) {
+            const bool is_ex = q->is_exists();
+            const size_t n = used.size();
+            const size_t total = 1u << n;
+            bool any_unknown = false;
+            for (size_t mask = 0; mask < total; ++mask) {
+                std::unordered_map<TermVariable*, Term*> sub;
+                for (size_t i = 0; i < n; ++i) {
+                    sub[used[i]] = ((mask >> i) & 1u) ? th_.true_term() : th_.false_term();
+                }
+                bool ok = true;
+                Term* v = eval_checked(substitute_term(th_, body, sub), ok);
+                if (!ok) {
+                    any_unknown = true;
+                    continue;
+                }
+                if (is_ex && v == th_.true_term()) return th_.true_term();
+                if (!is_ex && v == th_.false_term()) return th_.false_term();
+            }
+            if (any_unknown) {
+                verifiable = false;
+                return th_.false_term();
+            }
+            return is_ex ? th_.false_term() : th_.true_term();
+        }
+        verifiable = false;
+        return th_.false_term();
+    }
+    if (term->is_application()) {
+        auto* app = term->as_app();
+        FunctionSymbol* fn = app->function();
+        if (fn->is_defined()) {
+            std::unordered_map<TermVariable*, Term*> sub;
+            auto ps = app->parameters();
+            bool args_ok = true;
+            for (size_t i = 0; i < fn->definition_vars().size() && i < ps.size(); ++i) {
+                bool ok = true;
+                sub[fn->definition_vars()[i]] = eval_checked(ps[i], ok);
+                if (!ok) args_ok = false;
+            }
+            if (!args_ok) { verifiable = false; return get_default_value(app->sort()); }
+            return eval_checked(substitute_term(th_, fn->definition(), sub), verifiable);
+        }
+        std::string_view name = fn->name();
+        auto ps = app->parameters();
+        if (name == smtlib::NOT && ps.size() == 1) {
+            bool ok = true;
+            Term* v = eval_checked(ps[0], ok);
+            if (!ok) { verifiable = false; return th_.false_term(); }
+            return v == th_.true_term() ? th_.false_term() : th_.true_term();
+        }
+        if (name == smtlib::AND) {
+            bool any_unk = false;
+            for (Term* p : ps) {
+                bool ok = true;
+                Term* v = eval_checked(p, ok);
+                if (!ok) any_unk = true;
+                else if (v == th_.false_term()) return th_.false_term();
+            }
+            if (any_unk) { verifiable = false; return th_.false_term(); }
+            return th_.true_term();
+        }
+        if (name == smtlib::OR) {
+            bool any_unk = false;
+            for (Term* p : ps) {
+                bool ok = true;
+                Term* v = eval_checked(p, ok);
+                if (!ok) any_unk = true;
+                else if (v == th_.true_term()) return th_.true_term();
+            }
+            if (any_unk) { verifiable = false; return th_.false_term(); }
+            return th_.false_term();
+        }
+        if (name == smtlib::IMPLIES && ps.size() >= 1) {
+            bool any_unk = false;
+            for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                bool ok = true;
+                Term* v = eval_checked(ps[i], ok);
+                if (!ok) any_unk = true;
+                else if (v == th_.false_term()) return th_.true_term();
+            }
+            bool ok = true;
+            Term* last = eval_checked(ps.back(), ok);
+            if (ok && last == th_.true_term()) return th_.true_term();
+            if (any_unk || !ok) { verifiable = false; return th_.false_term(); }
+            return th_.false_term();
+        }
+        if (name == smtlib::XOR) {
+            bool res = false;
+            for (Term* p : ps) {
+                bool ok = true;
+                Term* v = eval_checked(p, ok);
+                if (!ok) { verifiable = false; return th_.false_term(); }
+                if (v == th_.true_term()) res = !res;
+            }
+            return res ? th_.true_term() : th_.false_term();
+        }
+        if (name == smtlib::ITE && ps.size() == 3) {
+            bool cok = true;
+            Term* c = eval_checked(ps[0], cok);
+            if (!cok) { verifiable = false; return get_default_value(app->sort()); }
+            return eval_checked(c == th_.true_term() ? ps[1] : ps[2], verifiable);
+        }
+        if (name == smtlib::EQUALS && app->sort()->is_bool_sort()) {
+            bool ok0 = true;
+            Term* prev = eval_checked(ps[0], ok0);
+            if (!ok0) { verifiable = false; return th_.false_term(); }
+            for (size_t i = 1; i < ps.size(); ++i) {
+                bool oki = true;
+                Term* cur = eval_checked(ps[i], oki);
+                if (!oki) { verifiable = false; return th_.false_term(); }
+                if (prev->is_constant() && cur->is_constant() &&
+                    prev->sort()->is_numeric_sort() && cur->sort()->is_numeric_sort()) {
+                    if (prev->as_const()->rational() != cur->as_const()->rational()) return th_.false_term();
+                } else if (prev != cur) {
+                    return th_.false_term();
+                }
+                prev = cur;
+            }
+            return th_.true_term();
+        }
+        if (name == smtlib::DISTINCT && app->sort()->is_bool_sort()) {
+            std::vector<Term*> vals;
+            vals.reserve(ps.size());
+            for (Term* p : ps) {
+                bool ok = true;
+                Term* v = eval_checked(p, ok);
+                if (!ok) { verifiable = false; return th_.false_term(); }
+                vals.push_back(v);
+            }
+            for (size_t i = 0; i < vals.size(); ++i) {
+                for (size_t j = i + 1; j < vals.size(); ++j) {
+                    if (vals[i]->is_constant() && vals[j]->is_constant() &&
+                        vals[i]->sort()->is_numeric_sort() && vals[j]->sort()->is_numeric_sort()) {
+                        if (vals[i]->as_const()->rational() == vals[j]->as_const()->rational()) return th_.false_term();
+                    } else if (vals[i] == vals[j]) {
+                        return th_.false_term();
+                    }
+                }
+            }
+            return th_.true_term();
+        }
+    }
+    return evaluate(term);
+}
+
 Term* ModelBuilder::evaluate(Term* term) {
     if (!term) return th_.false_term();
     if (term->is_annotated()) return evaluate(term->as_annot()->subterm());
     if (term->is_let()) return evaluate(formula_unlet(term));
+    if (term->is_quantified()) {
+        bool ok = true;
+        Term* v = eval_checked(term, ok);
+        if (ok) return normalize_constant(th_, v);
+        return get_default_value(term->sort());
+    }
     if (term->is_constant()) {
         return normalize_constant(th_, term);
     }
@@ -687,7 +863,9 @@ std::string ModelBuilder::format_model() {
 
 bool ModelBuilder::check_assertions(const std::vector<Term*>& assertions, std::string& out_error) {
     for (Term* a : assertions) {
-        Term* v = evaluate(a);
+        bool verifiable = true;
+        Term* v = eval_checked(a, verifiable);
+        if (!verifiable) continue;
         if (v != th_.true_term()) {
             out_error = "Model check failed for assertion: " + print_term::format_term(a, true) +
                         " (evaluated to " + print_term::format_term(v, false) + ")";

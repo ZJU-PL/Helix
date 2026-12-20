@@ -46,6 +46,7 @@ private:
     Term* build_array_value(CCTerm* rep);
     Term* eval_app(ApplicationTerm* app);
     Term* eval_uf(FunctionSymbol* fn, const std::vector<Term*>& arg_vals);
+    Term* eval_checked(Term* term, bool& verifiable);
 
     Theory& th_;
     DPLLEngine& engine_;
@@ -59,6 +60,7 @@ private:
     int64_t fresh_real_ctr_ = 0;
     std::unordered_set<Rational, RationalHash> used_int_vals_;
     std::unordered_set<Rational, RationalHash> used_real_vals_;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> nl_terms_;
     std::unordered_map<CCTerm*, Term*> class_vals_;
     // Function table: fun_sym -> vector of (arg_vals, ret_val)
     struct FunEntry {

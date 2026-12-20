@@ -151,6 +151,7 @@ public:
     void register_nl_divide(Term* a, Term* b, Term* q_t) { nl_.register_divide(a, b, q_t); }
     bool nl_all_satisfied() const noexcept { return nl_.all_satisfied(); }
     bool nl_has_constraints() const noexcept { return nl_.has_constraints(); }
+    void collect_nl_terms(std::unordered_set<Term*, TermPtrHash, TermPtrEq>& out) const { nl_.collect_nl_terms(out); }
 
     // Register shared numeric term between CClosure and LinArSolve
     void add_shared_term(CCTerm* cc_term, const SMTAffineTerm& aff);

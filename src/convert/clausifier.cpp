@@ -262,7 +262,7 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
             if (a->is_constant()) {
                 return th_.constant(a->as_const()->rational().abs(), a->sort());
             }
-            Term* zero = th_.numeral(0, a->sort());
+            Term* zero = th_.constant(Rational::zero(), a->sort());
             Sort* s2[2] = {a->sort(), a->sort()};
             Term* ge0 = th_.term(th_.get_function(smtlib::GEQ, s2), a, zero);
             Term* neg_a = th_.term(th_.get_function(smtlib::MINUS, std::array<Sort*, 1>{a->sort()}), a);
@@ -277,6 +277,20 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
             Term* r = nps[0];
             if (r->is_constant()) {
                 return th_.numeral(r->as_const()->rational().floor().numerator(), th_.int_sort());
+            }
+            if (r->is_application() && r->as_app()->function()->name() == smtlib::TO_REAL &&
+                r->as_app()->num_params() == 1 && r->as_app()->param(0)->sort()->is_int_sort()) {
+                return r->as_app()->param(0);
+            }
+            SMTAffineTerm ra = SMTAffineTerm::from_term(r);
+            if (ra.is_integral()) {
+                bool all_int_vars = true;
+                for (const auto& e : ra.summands()) {
+                    if (!e.key->sort()->is_int_sort()) { all_int_vars = false; break; }
+                }
+                if (all_int_vars) {
+                    return ra.to_term(th_, th_.int_sort());
+                }
             }
             FunctionSymbol* qfun = th_.get_or_create_fresh_aux_fun("@to_int", {}, th_.int_sort());
             Term* q = th_.term(qfun);
@@ -1047,8 +1061,20 @@ Literal Clausifier::get_literal(Term* f, bool need_pos, bool need_neg, const Sou
         return lit;
     }
     if (name == smtlib::IS_INT && ps.size() == 1) {
-        Term* ti = th_.term(th_.get_to_int_fun(), ps[0]);
-        Term* eq = th_.mk_eq(ps[0], th_.promote_to_real(ti));
+        Term* arg = lift_term_ites_and_aux(ps[0], source);
+        SMTAffineTerm ra = SMTAffineTerm::from_term(arg);
+        if (ra.is_constant()) {
+            return make_bool_const(ra.constant().is_integral());
+        }
+        if (ra.is_integral()) {
+            bool all_int_vars = true;
+            for (const auto& e : ra.summands()) {
+                if (!e.key->sort()->is_int_sort()) { all_int_vars = false; break; }
+            }
+            if (all_int_vars) return true_lit_;
+        }
+        Term* ti = th_.term(th_.get_to_int_fun(), arg);
+        Term* eq = th_.mk_eq(arg, th_.promote_to_real(ti));
         return get_literal(eq, need_pos, need_neg, source);
     }
     if (name == smtlib::DIVISIBLE && ps.size() == 1 && !app->function()->indices().empty()) {
