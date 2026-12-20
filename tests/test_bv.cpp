@@ -719,6 +719,28 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(bvt.check_assertions(asserts, err), err.c_str());
     }
 
+    // 6. Array variable equated to a single store(base, idx, val) must materialize idx -> val in its model
+    {
+        struct LocalSilentLog : LogProxy {
+            void log(int, const std::string&) override {}
+        } silent;
+        Theory th(Logics::value_of("QF_ABV"));
+        Sort* bv29 = th.get_bitvec_sort(29);
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Sort* arr_s = th.get_array_sort(bv29, bv8);
+        Term* a0 = th.term(th.declare_fun("a0", {}, arr_s));
+        Term* a2 = th.term(th.declare_fun("a2", {}, arr_s));
+        Term* idx = th.term(th.declare_fun("idx", {}, bv29));
+        Term* sto = th.term(th.get_store_fun(arr_s), a0, idx, th.bitvec_const(BigInt(0x66), 8));
+        Sort* s4[4] = {arr_s, arr_s, arr_s, arr_s};
+        Term* eq4 = th.term(th.get_function(smtlib::EQUALS, s4), std::array<Term*, 4>{a2, sto, a2, a2});
+        BvTheory bvt(th, silent);
+        std::vector<Term*> asserts = {eq4};
+        chk(bvt.solve(asserts, {}, "auto") == BvResult::SAT, "var == single store sat");
+        std::string err;
+        chk(bvt.check_assertions(asserts, err), err.c_str());
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 

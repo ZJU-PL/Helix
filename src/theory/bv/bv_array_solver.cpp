@@ -285,10 +285,13 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                         cl.push_back(ctx.mk_term_eq_encoded(bsel, st.val_term));
                         ctx.emit(cl);
                     }
-                } else if (stis.size() >= 2) {
+                } else {
                     size_t prev_sel = select_apps_.size();
-                    (void)ctx.get_or_create_select_term(st.store_term, st.idx_term);
+                    Term* ssel = ctx.get_or_create_select_term(st.store_term, st.idx_term);
                     if (select_apps_.size() > prev_sel) ctx.mark_added();
+                    if (!ctx.term_equal_now(ssel, st.val_term)) {
+                        ctx.emit({ctx.mk_term_eq_encoded(ssel, st.val_term)});
+                    }
                 }
                 if (select_apps_.size() >= 20000) continue;
                 // 3c. Propagate unshadowed inner store indices AND upward selects from base chains
