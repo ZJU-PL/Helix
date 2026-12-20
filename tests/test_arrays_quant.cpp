@@ -355,6 +355,31 @@ static void test_model_array_disambiguation_and_checked_eval() {
     std::string r4 = trim(run_smt2(mbqi_mixed_num));
     CHECK(r4.find("(error") == std::string::npos);
 
+    // Regression 5 (Iter 30 CHK_AUFLIA): array-indexed arrays B and store(B, k, v) in the same
+    // store component must have extensionality enforced even without an explicit disequality.
+    const std::string nested_store_idx_unsat = R"(
+        (set-logic QF_ALIA)
+        (declare-fun A () (Array (Array Int Bool) Int))
+        (declare-fun B () (Array Int Bool))
+        (assert (= (select A B) 2698))
+        (assert (= A (store A (store B 825 false) (- 93))))
+        (assert (= (select B 825) false))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(nested_store_idx_unsat)) == "unsat");
+
+    const std::string nested_store_idx_sat = R"(
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (set-logic QF_ALIA)
+        (declare-fun A () (Array (Array Int Bool) Int))
+        (declare-fun B () (Array Int Bool))
+        (assert (= (select A B) 2698))
+        (assert (= A (store A (store B 825 false) (- 93))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(nested_store_idx_sat)) == "sat");
+
     std::cout << "[PASS] test_model_array_disambiguation_and_checked_eval\n";
     ++g_passed;
 }

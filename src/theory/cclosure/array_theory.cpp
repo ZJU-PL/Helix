@@ -391,9 +391,12 @@ Clause* ArrayTheory::check_extensionality() {
         }
     }
     if (!stores_.empty()) {
-        // Only inspect implicit UF congruence disequalities when an array term actually has a UF parent.
+        // Inspect implicit congruence disequalities when an array term has a UF parent,
+        // and also enforce extensionality for pairs in the same store component that are
+        // both used as array indices (e.g. select(A, B) vs store(A, store(B, k, v), w)).
         std::vector<std::pair<uint32_t, CCTerm*>> comp_members;
         std::vector<uint8_t> has_uf_parent(n_cc, 2); // 0=no, 1=yes, 2=unknown
+        std::vector<uint8_t> has_arr_idx(n_cc, 2);   // 0=no, 1=yes, 2=unknown
         auto rep_has_uf = [&](CCTerm* r) -> bool {
             uint32_t rid = r->id();
             if (rid < has_uf_parent.size() && has_uf_parent[rid] != 2) return has_uf_parent[rid] != 0;
@@ -404,12 +407,24 @@ Clause* ArrayTheory::check_extensionality() {
             if (rid < has_uf_parent.size()) has_uf_parent[rid] = found ? 1 : 0;
             return found;
         };
+        auto rep_has_array_idx = [&](CCTerm* r) -> bool {
+            uint32_t rid = r->id();
+            if (rid < has_arr_idx.size() && has_arr_idx[rid] != 2) return has_arr_idx[rid] != 0;
+            bool found = r->class_has_array_idx;
+            if (!found) {
+                for (CCTerm* m : r->members) {
+                    if (m->class_has_array_idx) { found = true; break; }
+                }
+            }
+            if (rid < has_arr_idx.size()) has_arr_idx[rid] = found ? 1 : 0;
+            return found;
+        };
         comp_members.reserve(arrays_.size());
         for (CCTerm* a : arrays_) {
             CCTerm* ar = a->rep();
             uint32_t arid = ar->id();
             if (arid >= in_comp.size() || !in_comp[arid]) continue;
-            if (!rep_has_uf(ar)) continue;
+            if (!rep_has_uf(ar) && !rep_has_array_idx(ar)) continue;
             comp_members.emplace_back(comp_find(arid), a);
         }
         if (comp_members.size() >= 2) {
@@ -425,7 +440,8 @@ Clause* ArrayTheory::check_extensionality() {
                             CCTerm* aj = comp_members[j].second;
                             if (ai->rep() != aj->rep() &&
                                 ai->sort()->equals_sort(aj->sort()) &&
-                                implicitly_disequal(ai, aj)) {
+                                ((rep_has_array_idx(ai->rep()) && rep_has_array_idx(aj->rep())) ||
+                                 implicitly_disequal(ai, aj))) {
                                 push_cand(ai, aj);
                             }
                         }
