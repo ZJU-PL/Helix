@@ -4,7 +4,9 @@
 #include "logic/theory.hpp"
 #include "util/timeout.hpp"
 
+#include <cstdint>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -12,31 +14,71 @@ namespace helix::bv {
 
 class BvRewriter;
 
-// Bitwuzla/cvc5-inspired preprocessing passes executed before bit-blasting on level-0
-// non-core assertion batches (intro_pow2 + embedded_constraints + propositional skeleton_preproc).
+enum class PreprocResult : uint8_t {
+    NO_CHANGE = 0,
+    CHANGED = 1,
+    UNSAT = 2,
+};
+
+// Word-level and Boolean preprocessing passes executed before bit-blasting on level-0
+// non-core assertion batches.
 class BvPreproc {
 public:
-    // Pass 0 (cvc5 bv-intro-pow2):
+    using SubstMap = std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>;
+    using TermSet = std::unordered_set<Term*, TermPtrHash, TermPtrEq>;
+
+    // Pass 0 (intro_pow2):
     // In strictly positive top-level conjunctions, rewrite `(= (bvand a b) 0)` when
     // `a - b == 1` (or `b - a == 1`) mod 2^w (w >= 2) into `(= x (bvshl 1 sk))` with a
-    // fresh internal bit-vector variable `sk` (exact equisatisfiability, preserving models
-    // on all user variables since `bvshl 1 w == 0`).
+    // fresh internal bit-vector variable `sk`.
     static bool apply_intro_pow2(Theory& th,
                                  BvRewriter& rewriter,
                                  std::vector<Term*>& assertions,
                                  const std::vector<bool>& skip_assert,
+                                 const std::vector<bool>* is_subst_def = nullptr,
                                  TerminationRequest* term_req = nullptr);
 
-    // Pass 1 (Bitwuzla embedded_constraints):
+    // Beta-reduce any `(select (lambda ((x S)) body) idx)` array lambda applications.
+    static bool apply_elim_lambda(Theory& th,
+                                  std::vector<Term*>& assertions,
+                                  const std::vector<bool>& skip_assert,
+                                  const std::vector<bool>* is_subst_def = nullptr,
+                                  TerminationRequest* term_req = nullptr);
+
+    // Opt-in (`:pp-elim-bvudiv`, default false): replace ground `bvudiv`/`bvurem` with
+    // fresh quotient/remainder variables constrained by exact unsigned division axioms.
+    static bool apply_elim_udiv(Theory& th,
+                                std::vector<Term*>& assertions,
+                                const std::vector<bool>& skip_assert,
+                                const std::vector<bool>* is_subst_def = nullptr,
+                                TerminationRequest* term_req = nullptr);
+
+    // Concat & slice variable substitution:
+    //   - `(= (concat v1 ... vk) rhs)` with distinct unsubstituted 0-arity BV vars
+    //   - `(= (concat const v) const)` / `(= (concat v const) const)`
+    //   - `(= (zero_extend k v) const)` / `(= (sign_extend k v) const)`
+    //   - Full disjoint slice reconstruction `(= ((_ extract hi lo) v) rhs)` covering [0, w-1]
+    static PreprocResult apply_concat_slice_subst(Theory& th,
+                                                  BvRewriter& rewriter,
+                                                  std::vector<Term*>& assertions,
+                                                  const std::vector<bool>& skip_assert,
+                                                  const std::vector<bool>& is_subst_def,
+                                                  SubstMap& subst_map,
+                                                  std::vector<Term*>& subst_undo,
+                                                  TermSet& declared_consts,
+                                                  TerminationRequest* term_req = nullptr);
+
+    // Pass 1 (embedded_constraints):
     // For every top-level asserted non-constant formula `a` (or `(not a)`),
     // substitute `a -> true` (or `a -> false`) inside all other assertions
-    // (skipping `a` itself and avoiding self-cycles). Returns true if any change occurred.
+    // (skipping `a` itself and avoiding self-cycles).
     static bool apply_embedded_constraints(Theory& th,
                                            std::vector<Term*>& assertions,
                                            const std::vector<bool>& skip_assert,
+                                           const std::vector<bool>* is_subst_def = nullptr,
                                            TerminationRequest* term_req = nullptr);
 
-    // Pass 2 (Bitwuzla skeleton_preproc):
+    // Pass 2 (skeleton_preproc):
     // Builds a propositional skeleton AIG (treating BV/UF/Array atoms as Boolean leaves),
     // runs CaDiCaL simplify(), and harvests fixed unit literals back as implied assertions.
     // Returns true if the propositional skeleton alone proved UNSAT.
@@ -44,6 +86,8 @@ public:
                                        std::vector<Term*>& assertions,
                                        const std::vector<bool>& skip_assert,
                                        std::string_view backend,
+                                       const std::vector<bool>* is_subst_def = nullptr,
+                                       TermSet* out_seen_backbone = nullptr,
                                        TerminationRequest* term_req = nullptr);
 };
 

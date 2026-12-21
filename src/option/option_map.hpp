@@ -134,6 +134,7 @@ public:
     bool diff_logic_fast() const noexcept { return diff_logic_fast_; }
     bool quant_rl_order() const noexcept { return quant_rl_order_; }
     bool quant_enum_inst() const noexcept { return quant_enum_inst_; }
+    bool pp_elim_bvudiv() const noexcept { return pp_elim_bvudiv_; }
     const std::string& ef_solver() const noexcept { return ef_solver_; }
     const std::string& ef_gen_mode() const noexcept { return ef_gen_mode_; }
 
@@ -194,6 +195,7 @@ private:
     bool diff_logic_fast_ = true;
     bool quant_rl_order_ = false;
     bool quant_enum_inst_ = false;
+    bool pp_elim_bvudiv_ = false;
     std::string ef_solver_ = "auto";
     std::string ef_gen_mode_ = "auto";
 };

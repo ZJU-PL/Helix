@@ -87,6 +87,8 @@ public:
     const std::unordered_map<FunctionSymbol*, std::vector<std::pair<std::vector<Term*>, Term*>>>& model_uf_tables() const noexcept { return model_uf_tables_; }
     Term* default_value_for(Sort* s) { return default_value(s); }
     size_t merge_table_count() const noexcept { return bv_merge_.merge_count(); }
+    void set_elim_bvudiv(bool v) noexcept { elim_bvudiv_ = v; }
+    bool elim_bvudiv() const noexcept { return elim_bvudiv_; }
 
 private:
     struct LitClauseHash {
@@ -273,6 +275,7 @@ private:
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> model_opaque_vals_;
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> model_sls_vals_;
     bool sls_active_ = false;
+    bool elim_bvudiv_ = false;
     std::unordered_map<FunctionSymbol*, std::vector<std::pair<std::vector<Term*>, Term*>>> model_uf_tables_;
     std::unordered_map<Term*, std::vector<std::pair<Term*, Term*>>, TermPtrHash, TermPtrEq> model_arr_entries_;
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> model_arr_defaults_;

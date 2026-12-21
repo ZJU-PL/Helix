@@ -2404,6 +2404,208 @@ static void test_bv_linear_array_solver() {
     std::cout << "[PASS] test_bv_linear_array_solver\n";
 }
 
+static void test_bv_step2_preproc_and_gauss() {
+    auto run_smt = [](const char* smt, std::string& errs) -> std::string {
+        struct CaptureErrLog : LogProxy {
+            std::string& e;
+            explicit CaptureErrLog(std::string& err_ref) : e(err_ref) {}
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) e += msg + "\n";
+            }
+        } log(errs);
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        return out.str();
+    };
+    auto chk = [](bool ok, const char* msg) {
+        if (!ok) {
+            std::cerr << "[FAIL] test_bv_step2_preproc_and_gauss: " << msg << "\n";
+            std::exit(1);
+        }
+    };
+
+    // 1. Multi-equation mod-2^w Gaussian elimination (unique SAT solution + model check)
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-const x (_ BitVec 8))
+            (declare-const y (_ BitVec 8))
+            (declare-const z (_ BitVec 8))
+            (assert (= (bvadd x (bvmul (_ bv2 8) y)) (_ bv11 8)))
+            (assert (= (bvadd (bvmul (_ bv3 8) y) z) (_ bv20 8)))
+            (assert (= (bvadd x z) (_ bv15 8)))
+            (check-sat)
+            (get-model)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out.find("sat\n") == 0, ("gauss sat got: " + out).c_str());
+    }
+    // 2. 2-adic parity contradiction: 2x + 4y = 1 (mod 2^8) -> UNSAT
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-logic QF_BV)
+            (declare-const x (_ BitVec 8))
+            (declare-const y (_ BitVec 8))
+            (assert (= (bvadd (bvmul (_ bv2 8) x) (bvmul (_ bv4 8) y)) (_ bv1 8)))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "unsat\n", ("parity unsat got: " + out).c_str());
+    }
+    // 3. Concat / slice substitution & overlapping constant slice conflict
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-const x (_ BitVec 8))
+            (declare-const y (_ BitVec 8))
+            (declare-const z (_ BitVec 16))
+            (assert (= (concat x y) #xabcd))
+            (assert (= ((_ extract 15 8) z) x))
+            (assert (= ((_ extract 7 0) z) y))
+            (assert (= z #xabcd))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "sat\n", ("concat/slice sat got: " + out).c_str());
+
+        errs.clear();
+        out = run_smt(R"(
+            (set-logic QF_BV)
+            (declare-const w (_ BitVec 16))
+            (assert (= ((_ extract 11 4) w) #xab))
+            (assert (= ((_ extract 7 0) w) #xcd))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "unsat\n", ("slice overlap conflict got: " + out).c_str());
+
+        errs.clear();
+        out = run_smt(R"(
+            (set-logic QF_BV)
+            (declare-const b (_ BitVec 8))
+            (assert (= ((_ zero_extend 8) b) #x0102))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "unsat\n", ("zext upper bits unsat got: " + out).c_str());
+    }
+    // 4. norm_diseq on 1-bit BV + additive cancellation on wider BV disequality
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-logic QF_BV)
+            (declare-const a (_ BitVec 1))
+            (declare-const b (_ BitVec 1))
+            (declare-const x (_ BitVec 16))
+            (declare-const y (_ BitVec 16))
+            (assert (distinct a b))
+            (assert (= a #b0))
+            (assert (= b #b0))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "unsat\n", ("norm_diseq 1-bit got: " + out).c_str());
+
+        errs.clear();
+        out = run_smt(R"(
+            (set-logic QF_BV)
+            (declare-const x (_ BitVec 16))
+            (declare-const y (_ BitVec 16))
+            (assert (distinct (bvadd x y) (bvadd y x)))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "unsat\n", ("norm_diseq cancel got: " + out).c_str());
+    }
+    // 5. normalize_bv_mul (square grouping + constant fold) & normalize_bv_and (complement)
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-logic QF_BV)
+            (declare-const x (_ BitVec 8))
+            (declare-const y (_ BitVec 8))
+            (assert (distinct (bvmul (bvmul x (_ bv3 8)) (bvmul (_ bv5 8) x))
+                              (bvmul (bvmul x x) (_ bv15 8))))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "unsat\n", ("normalize_bv_mul got: " + out).c_str());
+
+        errs.clear();
+        out = run_smt(R"(
+            (set-logic QF_BV)
+            (declare-const x (_ BitVec 8))
+            (declare-const y (_ BitVec 8))
+            (assert (distinct (bvand (bvand x y) (bvnot x)) #x00))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "unsat\n", ("normalize_bv_and got: " + out).c_str());
+    }
+    // 6. Opt-in :pp-elim-bvudiv (including division-by-zero semantics)
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-option :pp-elim-bvudiv true)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-const a (_ BitVec 8))
+            (declare-const b (_ BitVec 8))
+            (assert (= a (_ bv17 8)))
+            (assert (= b (_ bv5 8)))
+            (assert (= (bvudiv a b) (_ bv3 8)))
+            (assert (= (bvurem a b) (_ bv2 8)))
+            (check-sat)
+            (push 1)
+            (assert (= (bvudiv a (_ bv0 8)) (_ bv255 8)))
+            (assert (= (bvurem a (_ bv0 8)) a))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (distinct (bvudiv a (_ bv0 8)) (_ bv255 8)))
+            (check-sat)
+            (pop 1)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "sat\nsat\nunsat\n", ("elim_bvudiv got: " + out).c_str());
+    }
+    // 7. Direct unit tests for BvNormalize & BvPreproc::apply_elim_lambda
+    {
+        Theory th(Logics::value_of("QF_ABV"));
+        std::string_view idx8[1] = {"8"};
+        Sort* bv8 = th.get_sort("BitVec", idx8, {});
+        Term* x = th.term(th.declare_fun("x", {}, bv8));
+        Term* k5 = th.bitvec_const(BigInt(5), 8);
+        Sort* s2[2] = {bv8, bv8};
+        Term* body = th.term(th.get_function(smtlib::BVADD, s2), x, k5);
+        TermVariable* iv = th.create_term_variable("i", bv8);
+        Term* lam = th.lambda(std::span<TermVariable* const>(&iv, 1),
+                              th.term(th.get_function(smtlib::BVADD, s2), iv, k5));
+        Sort* sel_s[2] = {lam->sort(), bv8};
+        Term* sel = th.term(th.get_function(smtlib::SELECT, sel_s), lam, x);
+        std::vector<Term*> as{th.mk_eq(sel, body)};
+        std::vector<bool> skip(1, false);
+        chk(bv::BvPreproc::apply_elim_lambda(th, as, skip), "elim_lambda changed");
+        chk(as[0]->is_application() && as[0]->as_app()->function()->name() == smtlib::EQUALS &&
+            as[0]->as_app()->param(0) == body && as[0]->as_app()->param(1) == body,
+            "elim_lambda beta reduced");
+    }
+
+    std::cout << "[PASS] test_bv_step2_preproc_and_gauss\n";
+}
+
 int main() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -2415,6 +2617,7 @@ int main() {
     test_bv_phase3_abstraction_lemmas();
     test_bv_phase4_qe_and_arrays();
     test_bv_linear_array_solver();
+    test_bv_step2_preproc_and_gauss();
     std::cout << "All bv tests passed!\n";
     return 0;
 }
