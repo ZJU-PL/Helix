@@ -123,8 +123,8 @@ Clause* DataTypeTheory::check_constructors() {
             if (c1->rep() != c2->rep()) continue;
             uint64_t key = unordered_pair_key(c1->id(), c2->id());
             if (c1->func() != c2->func()) {
-                // Distinct constructors cannot be equal!
-                if (!dist_seen_.insert(key).second) continue;
+                // Distinct constructors cannot be equal! Always report the conflict on the
+                // current branch (never suppress across backtracks).
                 std::vector<Literal> reasons;
                 cc_.explain_eq(c1, c2, reasons);
                 auto* ann = engine_.own_annotation<CCAnnotation>(
@@ -133,19 +133,24 @@ Clause* DataTypeTheory::check_constructors() {
                 return cc_.make_conflict_from_reasons(reasons, ann);
             } else {
                 // Same constructor: injectivity! c1(x) == c2(y) => x_k == y_k
-                if (!inj_seen_.insert(key).second) continue;
+                if (inj_seen_.count(key)) continue;
+                bool any_diff = false;
                 for (size_t k = 0; k < c1->num_args(); ++k) {
-                    if (c1->arg(k)->rep() != c2->arg(k)->rep()) {
-                        CCEquality* ceq = get_or_create_eq(c1, c2);
-                        CCEquality* aeq = get_or_create_eq(c1->arg(k), c2->arg(k));
-                        std::vector<Literal> lits;
-                        if (ceq) lits.push_back(ceq->get_neg_lit());
-                        if (aeq) lits.push_back(aeq->get_pos_lit());
-                        auto* ann = engine_.own_annotation<CCAnnotation>(
-                            CCAnnotation::Kind::DataType, "dtInject",
-                            std::vector<Term*>{c1->flat_term(), c2->flat_term()});
-                        engine_.add_formula_clause(std::move(lits), ann);
-                    }
+                    if (c1->arg(k)->rep() != c2->arg(k)->rep()) { any_diff = true; break; }
+                }
+                if (!any_diff) continue;
+                inj_seen_.insert(key);
+                for (size_t k = 0; k < c1->num_args(); ++k) {
+                    CCEquality* ceq = get_or_create_eq(c1, c2);
+                    CCEquality* aeq = get_or_create_eq(c1->arg(k), c2->arg(k));
+                    if (!aeq) continue;
+                    std::vector<Literal> lits;
+                    if (ceq) lits.push_back(ceq->get_neg_lit());
+                    lits.push_back(aeq->get_pos_lit());
+                    auto* ann = engine_.own_annotation<CCAnnotation>(
+                        CCAnnotation::Kind::DataType, "dtInject",
+                        std::vector<Term*>{c1->flat_term(), c2->flat_term()});
+                    engine_.add_formula_clause(std::move(lits), ann);
                 }
             }
         }
@@ -166,13 +171,14 @@ Clause* DataTypeTheory::check_selectors() {
             if (!ctor->sort()->equals_sort(arg->sort())) continue;
             if (ctor->rep() != arg->rep()) continue;
             uint64_t key = pair_key(sel->id(), ctor->id());
-            if (!sel_axiom_seen_.insert(key).second) continue;
+            if (sel_axiom_seen_.count(key)) continue;
             // Find matching selector index in ctor
             for (const auto& dc : dsym->dt_constructors()) {
                 if (dc.name != ctor->func()->name()) continue;
                 for (size_t k = 0; k < dc.selectors.size(); ++k) {
                     if (dc.selectors[k] == sel_name) {
                         if (sel->rep() != ctor->arg(k)->rep()) {
+                            sel_axiom_seen_.insert(key);
                             std::vector<Literal> lits;
                             CCEquality* ceq = get_or_create_eq(arg, ctor);
                             if (ceq) lits.push_back(ceq->get_neg_lit());
@@ -204,10 +210,11 @@ Clause* DataTypeTheory::check_testers() {
             if (!ctor->sort()->equals_sort(t_arg->sort())) continue;
             if (ctor->rep() != t_arg->rep()) continue;
             uint64_t key = pair_key(t_app->id(), ctor->id());
-            if (!test_axiom_seen_.insert(key).second) continue;
+            if (test_axiom_seen_.count(key)) continue;
             bool match = (ctor->func()->name() == t_cname);
             CCTerm* target = match ? cc_.true_cc() : cc_.false_cc();
             if (t_app->rep() != target->rep()) {
+                test_axiom_seen_.insert(key);
                 std::vector<Literal> lits;
                 CCEquality* ceq = get_or_create_eq(t_arg, ctor);
                 if (ceq) lits.push_back(ceq->get_neg_lit());
