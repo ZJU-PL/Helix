@@ -33,6 +33,8 @@ Upstream Projects and Acknowledgements
      https://github.com/bitwuzla/bitwuzla
    - cvc5 regression tests (`cvc5__*`, Modified BSD-3-Clause License, see tests/regress/LICENSE.cvc5)
      https://github.com/cvc5/cvc5
+   - OpenSMT regression tests (`opensmt__*`, MIT License, see tests/regress/LICENSE.opensmt)
+     https://github.com/usi-verification-and-security/opensmt
    Selected SMT-LIB 2 cases have been adapted for cross-solver compatibility
    (stripping solver-specific options/query commands and normalizing status
    expectations).

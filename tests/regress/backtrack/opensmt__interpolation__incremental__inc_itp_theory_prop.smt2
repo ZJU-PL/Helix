@@ -1,0 +1,7 @@
+(set-logic QF_LRA)
+(declare-fun x () Real)
+(push 1)
+(assert (! (>= x 0) :named A))
+(push 1)
+(assert (! (<= x (- 10)) :named B))
+(check-sat)

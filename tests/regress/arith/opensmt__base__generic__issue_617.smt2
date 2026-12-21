@@ -1,0 +1,6 @@
+(set-option :produce-models true)
+(set-logic QF_LIA)
+(declare-const x Int)
+(define-fun f () Bool (= x 1))
+(assert (= x 1))
+(check-sat)

@@ -1,0 +1,7 @@
+(set-option :produce-models true)
+(set-logic QF_UF)
+(declare-fun b () Bool)
+(declare-fun c () Bool)
+(assert (= b c ))
+(assert (not b))
+(check-sat)

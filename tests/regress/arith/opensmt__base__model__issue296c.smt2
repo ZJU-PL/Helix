@@ -1,0 +1,5 @@
+(set-option :produce-models true)
+(set-logic QF_LRA)
+(declare-fun a () Real)
+(assert (= a (- 1)))
+(check-sat)

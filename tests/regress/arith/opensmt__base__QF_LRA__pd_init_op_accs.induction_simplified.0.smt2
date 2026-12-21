@@ -1,0 +1,10 @@
+(set-logic QF_LRA)
+(declare-fun v12 () Real)
+(declare-fun v13 () Real)
+(declare-fun x_37 () Bool)
+(assert
+(and (>= v13 0)
+     (or (= v12 0) (= v12 2) (= v12 3))
+     (or (not (= v13 0)) (not (= v12 0)))
+     (= 0.0 (ite x_37 v13 2))))
+(check-sat)

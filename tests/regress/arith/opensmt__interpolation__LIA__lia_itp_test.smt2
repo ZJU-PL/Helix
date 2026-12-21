@@ -1,0 +1,7 @@
+(set-logic QF_LIA)
+(declare-fun x () Int)
+(declare-fun y () Int)
+(declare-fun z () Int)
+(assert (! (<= (+ (* 4 x) (* 2 y)) 3) :named A))
+(assert (! (>= (+ (* 8 x) (* 4 y)) 5) :named B))
+(check-sat)
