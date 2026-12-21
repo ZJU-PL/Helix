@@ -1075,7 +1075,7 @@ Term* ProofSimplifier::elaborate_array_weakeq_lemma(Theory& th,
                                                     FunctionSymbol* res_fn) {
     if (!cc_ann || lits.empty() || lits.size() > 512) return nullptr;
     const std::string& rule = cc_ann->rule();
-    if (rule != "readOverWeakEQ" && rule != "readConstWeakEQ") return nullptr;
+    if (rule != "readOverWeakEQ" && rule != "readConstWeakEQ" && rule != "weakeqExt") return nullptr;
     std::vector<Term*> clause_lits;
     clause_lits.reserve(lits.size());
     std::vector<std::pair<Term*, Term*>> pos_eqs;
@@ -1285,6 +1285,174 @@ Term* ProofSimplifier::elaborate_array_weakeq_lemma(Theory& th,
         }
         return {true, prove_trans_chain(rb, chain_terms, step_pfs)};
     };
+
+    if (rule == "weakeqExt") {
+        if (cc_ann->paths().empty()) return nullptr;
+        const auto& seg = cc_ann->paths()[0];
+        if (seg.terms.size() < 2 || seg.terms.size() != seg.store_idxs.size() + 1) return nullptr;
+        for (auto [ga, gb] : pos_eqs) {
+            if (!ga->sort()->real_sort()->is_array_sort()) continue;
+            bool rev = false;
+            if (unwrap_annot(seg.terms.front()) == ga && unwrap_annot(seg.terms.back()) == gb) {
+                rev = false;
+            } else if (unwrap_annot(seg.terms.front()) == gb && unwrap_annot(seg.terms.back()) == ga) {
+                rev = true;
+            } else {
+                continue;
+            }
+            const size_t m_cnt = seg.store_idxs.size();
+            auto term_at = [&](size_t idx) -> Term* {
+                return unwrap_annot(rev ? seg.terms[m_cnt - idx] : seg.terms[idx]);
+            };
+            auto idx_at = [&](size_t idx) -> Term* {
+                Term* k = seg.store_idxs[rev ? (m_cnt - 1 - idx) : idx];
+                return k ? unwrap_annot(k) : nullptr;
+            };
+            FunctionSymbol* diff_fn = th.get_diff_fun(ga->sort());
+            if (!diff_fn) continue;
+            Term* diff_t = th.term(diff_fn, ga, gb);
+            Term* sel_ga_d = th.term(th.get_select_fun(ga->sort()), ga, diff_t);
+            Term* sel_gb_d = th.term(th.get_select_fun(gb->sort()), gb, diff_t);
+            Term* eq_sel_d = mk_raw_eq(th, sel_ga_d, sel_gb_d);
+
+            // Build main select chain along `seg` at index `diff_t`, keeping `(= k diff_t)` open
+            // for every store index `k` along the path.
+            std::vector<Term*> chain_terms;
+            std::vector<Term*> step_pfs;
+            std::vector<Term*> open_ks;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_k;
+            chain_terms.reserve(m_cnt + 1);
+            step_pfs.reserve(m_cnt);
+            chain_terms.push_back(sel_ga_d);
+            bool ok_main = true;
+            for (size_t m = 0; m < m_cnt; ++m) {
+                Term* u = term_at(m);
+                Term* v = term_at(m + 1);
+                Term* sv = th.term(th.get_select_fun(v->sort()), v, diff_t);
+                if (!idx_at(m)) {
+                    auto [ok, pf] = prove_strong_select_edge(u, v, diff_t);
+                    if (!ok) { ok_main = false; break; }
+                    chain_terms.push_back(sv);
+                    step_pfs.push_back(pf);
+                } else {
+                    Term *base = nullptr, *sk = nullptr, *sval = nullptr;
+                    bool fwd = false;
+                    if (is_store_term(u, base, sk, sval) && base == v) fwd = true;
+                    else if (is_store_term(v, base, sk, sval) && base == u) fwd = false;
+                    else { ok_main = false; break; }
+                    Term* sto_t = fwd ? u : v;
+                    Term* sel_sto = th.term(th.get_select_fun(sto_t->sort()), sto_t, diff_t);
+                    Term* sel_base = th.term(th.get_select_fun(base->sort()), base, diff_t);
+                    Term* eq_sk_d = mk_raw_eq(th, sk, diff_t);
+                    Term* eq_sels = mk_raw_eq(th, sel_sto, sel_base);
+                    Term* ss2 = rb.mk_ax(ResoluteRule::SELECTSTORE2, {eq_sk_d, eq_sels});
+                    if (!fwd) ss2 = rb.flip_eq_proof(ss2, sel_sto, sel_base);
+                    if (seen_k.insert(sk).second) open_ks.push_back(sk);
+                    chain_terms.push_back(sv);
+                    step_pfs.push_back(ss2);
+                }
+            }
+            if (!ok_main || open_ks.empty()) continue;
+            Term* main_pf = prove_trans_chain(rb, chain_terms, step_pfs);
+            if (!main_pf) continue;
+
+            // Eliminate each open `(= k diff_t)` using the matching negated select equality in clause.
+            bool ok_all_k = true;
+            for (Term* k : open_ks) {
+                Term* eq_k_d = mk_raw_eq(th, k, diff_t);
+                Term* sel_ga_k = th.term(th.get_select_fun(ga->sort()), ga, k);
+                Term* sel_gb_k = th.term(th.get_select_fun(gb->sort()), gb, k);
+                // Check if `(not (= (select a1 i1) (select a2 i2)))` matches `(ga, k) ~ (gb, k)`.
+                bool eliminated = false;
+                Term* rga = lcc.find(ga);
+                Term* rgb = lcc.find(gb);
+                Term* rk = lcc.find(k);
+                for (Term* lt : clause_lits) {
+                    bool neg = false;
+                    Term* atom = strip_neg(lt, neg);
+                    Term *lhs = nullptr, *rhs = nullptr;
+                    if (!neg || !is_eq_pair(atom, lhs, rhs)) continue;
+                    Term *la = nullptr, *li = nullptr, *ra = nullptr, *ri = nullptr;
+                    if (!is_select_term(lhs, la, li) || !is_select_term(rhs, ra, ri)) continue;
+                    bool d1 = (lcc.find(la) == rga && lcc.find(ra) == rgb &&
+                               lcc.find(li) == rk && lcc.find(ri) == rk);
+                    bool d2 = (lcc.find(la) == rgb && lcc.find(ra) == rga &&
+                               lcc.find(li) == rk && lcc.find(ri) == rk);
+                    if (!d1 && !d2) continue;
+                    Term* a1 = d1 ? la : ra;
+                    Term* i1 = d1 ? li : ri;
+                    Term* a2 = d1 ? ra : la;
+                    Term* i2 = d1 ? ri : li;
+                    // Build `(= sel_ga_d sel_gb_d)` from open `(= k diff_t)` and open `(= lhs rhs)`.
+                    std::vector<Term*> sub_chain;
+                    std::vector<Term*> sub_pfs;
+                    sub_chain.push_back(sel_ga_d);
+                    // Step 1: `(select ga diff) = (select ga k)` via `:cong` + `:refl(ga)` + `:symm(k, diff)`.
+                    {
+                        Term* eq_aa = mk_raw_eq(th, ga, ga);
+                        Term* eq_dk = mk_raw_eq(th, diff_t, k);
+                        Term* cg = rb.mk_ax(ResoluteRule::CONG,
+                                            {mk_raw_not(th, eq_aa), mk_raw_not(th, eq_dk),
+                                             mk_raw_eq(th, sel_ga_d, sel_ga_k)});
+                        Term* c1 = rb.mk_res(eq_aa, lcc.cached_refl(ga), cg);
+                        Term* c2 = rb.mk_res(eq_dk, rb.mk_symm(k, diff_t), c1);
+                        sub_chain.push_back(sel_ga_k);
+                        sub_pfs.push_back(c2);
+                    }
+                    // Step 2: `(select ga k) = (select a1 k) = (select a1 i1)` if needed.
+                    if (ga != a1) {
+                        auto [ok1, pf1] = prove_strong_select_edge(ga, a1, k);
+                        if (!ok1) continue;
+                        sub_chain.push_back(th.term(th.get_select_fun(a1->sort()), a1, k));
+                        sub_pfs.push_back(pf1);
+                    }
+                    if (k != i1) {
+                        auto [ok1, pf1] = prove_select_idx_cong(a1, k, i1);
+                        if (!ok1) continue;
+                        sub_chain.push_back(th.term(th.get_select_fun(a1->sort()), a1, i1));
+                        sub_pfs.push_back(pf1);
+                    }
+                    // Step 3: open `(= (select a1 i1) (select a2 i2))` (oriented as `d1` or flipped via `:symm`).
+                    sub_chain.push_back(th.term(th.get_select_fun(a2->sort()), a2, i2));
+                    sub_pfs.push_back(d1 ? nullptr : rb.mk_symm(lhs, rhs));
+                    // Step 4: `(select a2 i2) = (select a2 k) = (select gb k)` if needed.
+                    if (i2 != k) {
+                        auto [ok2, pf2] = prove_select_idx_cong(a2, i2, k);
+                        if (!ok2) continue;
+                        sub_chain.push_back(th.term(th.get_select_fun(a2->sort()), a2, k));
+                        sub_pfs.push_back(pf2);
+                    }
+                    if (a2 != gb) {
+                        auto [ok2, pf2] = prove_strong_select_edge(a2, gb, k);
+                        if (!ok2) continue;
+                        sub_chain.push_back(sel_gb_k);
+                        sub_pfs.push_back(pf2);
+                    }
+                    // Step 5: `(select gb k) = (select gb diff)` via `:cong` + `:refl(gb)` + open `(= k diff)`.
+                    {
+                        Term* eq_bb = mk_raw_eq(th, gb, gb);
+                        Term* cg = rb.mk_ax(ResoluteRule::CONG,
+                                            {mk_raw_not(th, eq_bb), mk_raw_not(th, eq_k_d),
+                                             mk_raw_eq(th, sel_gb_k, sel_gb_d)});
+                        Term* c1 = rb.mk_res(eq_bb, lcc.cached_refl(gb), cg);
+                        sub_chain.push_back(sel_gb_d);
+                        sub_pfs.push_back(c1);
+                    }
+                    Term* sub_pf = prove_trans_chain(rb, sub_chain, sub_pfs);
+                    if (!sub_pf) continue;
+                    main_pf = rb.mk_res(eq_k_d, main_pf, sub_pf);
+                    eliminated = true;
+                    break;
+                }
+                if (!eliminated) { ok_all_k = false; break; }
+            }
+            if (!ok_all_k) continue;
+            Term* ext_ax = rb.mk_ax(ResoluteRule::EXTDIFF, {mk_raw_eq(th, ga, gb), mk_raw_not(th, eq_sel_d)});
+            Term* fin = rb.mk_res(eq_sel_d, main_pf, ext_ax);
+            if (fin && lcc.verify_subclause(fin)) return fin;
+        }
+        return nullptr;
+    }
 
     if (rule == "readOverWeakEQ") {
         for (auto [ga, gb] : pos_eqs) {

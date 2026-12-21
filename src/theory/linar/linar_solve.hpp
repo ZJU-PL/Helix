@@ -117,6 +117,10 @@ public:
     const Rational& value() const noexcept { return value_; }
     Term* get_smt_formula(Theory&) override { return smt_term_; }
     Term* smt_term() const noexcept { return smt_term_; }
+    // Scale factor relating normalized SMT `(lhs - rhs)` (with `lhs->id() <= rhs->id()`)
+    // to `(var - value)`: `norm_smt_diff = smt_scale * (var - value)`. Zero if unknown.
+    void set_smt_scale(Rational s) noexcept { smt_scale_ = std::move(s); }
+    const Rational& smt_scale() const noexcept { return smt_scale_; }
     std::string to_string() const override;
 
     // Companion bounds: var <= value, var >= value
@@ -128,6 +132,7 @@ private:
     LinVar* var_;
     Rational value_;
     Term* smt_term_;
+    Rational smt_scale_ = Rational::zero();
 };
 
 // Full Dutertre-de Moura Simplex solver for QF_LIA / QF_LRA / QF_LIRA / IDL / RDL

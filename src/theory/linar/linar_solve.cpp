@@ -1,5 +1,6 @@
 #include "theory/linar/linar_solve.hpp"
 #include "logic/smtlib_constants.hpp"
+#include "proof/resolute_rules.hpp"
 #include "theory/cclosure/cclosure.hpp"
 
 #include <algorithm>
@@ -388,6 +389,12 @@ LAEquality* LinArSolve::get_or_create_var_eq(LinVar* v, const Rational& val) {
         f = th.mk_eq(lhs, rhs);
     }
     auto eq = std::make_unique<LAEquality>(v, val, engine_.stack_level(), f);
+    if (f && f->is_application() && f->as_app()->function()->name() == smtlib::EQUALS &&
+        f->as_app()->num_params() == 2) {
+        Term* a0 = f->as_app()->param(0);
+        Term* a1 = f->as_app()->param(1);
+        eq->set_smt_scale(a1->id() < a0->id() ? Rational::mone() : Rational::one());
+    }
     LAEquality* raw = eq.get();
     owned_eqs_.push_back(std::move(eq));
     all_eqs_.push_back(raw);
@@ -407,6 +414,35 @@ LAEquality* LinArSolve::create_equality(const SMTAffineTerm& lhs_minus_rhs, bool
         return it->second;
     }
     auto eq = std::make_unique<LAEquality>(v, val, engine_.stack_level(), smt_term);
+    // Compute exact `smt_scale` such that canonical `norm_lhs - norm_rhs = smt_scale * (v - val)`.
+    if (smt_term && smt_term->is_application() && smt_term->as_app()->function()->name() == smtlib::EQUALS &&
+        smt_term->as_app()->num_params() == 2 && !scale.is_zero() && !lhs_minus_rhs.summands().empty()) {
+        Term* a0 = smt_term->as_app()->param(0);
+        Term* a1 = smt_term->as_app()->param(1);
+        Term* n0 = (a1->id() < a0->id()) ? a1 : a0;
+        Term* n1 = (a1->id() < a0->id()) ? a0 : a1;
+        SMTAffineTerm smt_d = SMTAffineTerm::from_term(n0);
+        smt_d.add(Rational::mone(), SMTAffineTerm::from_term(n1));
+        auto e0 = *lhs_minus_rhs.summands().begin();
+        if (auto* sv = smt_d.summands().find_ptr(e0.key);
+            sv && !sv->is_zero() && !e0.value.is_zero() &&
+            smt_d.summands().size() == lhs_minus_rhs.summands().size()) {
+            Rational rel = sv->div(e0.value);
+            bool proportional = (smt_d.constant() == rel.mul(lhs_minus_rhs.constant()));
+            if (proportional) {
+                for (const auto& se : lhs_minus_rhs.summands()) {
+                    auto* tv = smt_d.summands().find_ptr(se.key);
+                    if (!tv || *tv != rel.mul(se.value)) {
+                        proportional = false;
+                        break;
+                    }
+                }
+            }
+            if (proportional) {
+                eq->set_smt_scale(rel.mul(scale));
+            }
+        }
+    }
     LAEquality* raw = eq.get();
     owned_eqs_.push_back(std::move(eq));
     all_eqs_.push_back(raw);
@@ -1395,7 +1431,166 @@ Clause* LinArSolve::check_integer_gcd(LinVar* v) {
             push_r(fv->lower_reason);
             push_r(fv->upper_reason);
         }
-        auto* ann = engine_.own_annotation<LAAnnotation>("GCD");
+        // Build root-level Resolute proof decomposing the GCD infeasibility into
+        // :total-int (E <= q \/ q+1 <= E) + two exact rational :farkas proofs.
+        const IAnnotation* ann = nullptr;
+        if (engine_.is_proof_generation_enabled() && !lits.empty()) {
+            auto rat_gcd = [](const Rational& x, const Rational& y) -> Rational {
+                if (x.is_zero()) return y.abs();
+                if (y.is_zero()) return x.abs();
+                return Rational::value_of(BigInt::gcd(x.numerator().abs(), y.numerator().abs()),
+                                          BigInt::lcm(x.denominator(), y.denominator()));
+            };
+            auto add_var_to_aff = [&](SMTAffineTerm& aff, LinVar* lv, const Rational& coeff) -> bool {
+                if (coeff.is_zero()) return true;
+                if (lv->term) {
+                    if (!lv->is_int) return false;
+                    aff.add(coeff, lv->term);
+                    return true;
+                }
+                if (lv->def.empty()) return false;
+                for (const auto& [vid, dc] : lv->def) {
+                    LinVar* dv = vars_[vid];
+                    if (!dv->term || !dv->is_int) return false;
+                    aff.add(coeff.mul(dc), dv->term);
+                }
+                return true;
+            };
+            // Gather row equation: sum (coeff_i * var_i) = 0 (with +1 for v and -c_k for x_k).
+            struct RowTerm { LinVar* lv; Rational coeff; bool fixed; };
+            std::vector<RowTerm> rterms;
+            rterms.reserve(row.idx.size() + 1);
+            rterms.push_back({v, Rational::one(), v_fixed});
+            for (size_t k = 0; k < row.idx.size(); ++k) {
+                LinVar* x = vars_[row.idx[k]];
+                const Rational& c = row.coeff[k];
+                if (c.is_zero()) continue;
+                bool xf = x->lower.is_finite() && x->lower == x->upper && x->lower.eps() == 0;
+                rterms.push_back({x, c.negate(), xf});
+            }
+            // Compute exact rational GCD over all non-fixed terms in row.
+            Rational g = Rational::zero();
+            for (const auto& rt : rterms) {
+                if (!rt.fixed) g = rat_gcd(g, rt.coeff);
+            }
+            if (g.signum() > 0) {
+                SMTAffineTerm e_aff;
+                std::vector<RowTerm> fixed_part;
+                bool ok = true;
+                for (const auto& rt : rterms) {
+                    Rational q_coeff = rt.coeff.div(g);
+                    if (!rt.fixed) {
+                        if (!rt.lv->is_int || !q_coeff.is_integral()) { ok = false; break; }
+                        if (!add_var_to_aff(e_aff, rt.lv, q_coeff)) { ok = false; break; }
+                    } else if (rt.lv->is_int && q_coeff.is_integral() && add_var_to_aff(e_aff, rt.lv, q_coeff)) {
+                        // Absorbed into integer lattice expression E.
+                    } else {
+                        fixed_part.push_back(rt);
+                    }
+                }
+                if (ok && !e_aff.is_constant()) {
+                    for (const auto& se : e_aff.summands()) {
+                        if (!se.value.is_integral() || !se.key->sort()->is_int_sort()) { ok = false; break; }
+                    }
+                } else {
+                    ok = false;
+                }
+                // Check RHS: G * E_aff + sum(coeff_F * x_F) = 0  =>  E_aff = -sum(coeff_F * val_F) / G.
+                Rational rhs = e_aff.constant().negate();
+                if (ok) {
+                    for (const auto& fx : fixed_part) {
+                        if (fx.lv->lower_reason.is_null() && fx.lv->upper_reason.is_null()) { ok = false; break; }
+                        rhs = rhs.sub(fx.coeff.mul(fx.lv->lower.real()).div(g));
+                    }
+                    // Shift E_aff so constant term is 0.
+                    e_aff.add(e_aff.constant().negate());
+                    if (rhs.is_integral()) ok = false;
+                }
+                if (ok) {
+                    // Build complete literal set (all reasons in fixed_part must appear in clause).
+                    std::unordered_set<Literal, LiteralHash> lset(lits.begin(), lits.end());
+                    for (const auto& fx : fixed_part) {
+                        if (!fx.lv->lower_reason.is_null()) {
+                            Literal nr = fx.lv->lower_reason.negate();
+                            if (lset.insert(nr).second) lits.push_back(nr);
+                        }
+                        if (!fx.lv->upper_reason.is_null()) {
+                            Literal nr = fx.lv->upper_reason.negate();
+                            if (lset.insert(nr).second) lits.push_back(nr);
+                        }
+                    }
+                    Theory& th = engine_.smt_theory();
+                    Sort* int_s = th.int_sort();
+                    Sort* bs = th.bool_sort();
+                    Sort* s2[2] = {int_s, int_s};
+                    FunctionSymbol* le_fn = th.get_function(smtlib::LEQ, s2);
+                    if (le_fn) {
+                        Rational q = rhs.floor();
+                        Rational q1 = q.add(Rational::one());
+                        Term* e_term = e_aff.to_term(th, int_s);
+                        Term* t_lo = th.term(le_fn, e_term, th.constant(q, int_s));
+                        Term* t_hi = th.term(le_fn, th.constant(q1, int_s), e_term);
+                        Sort* p1[1] = {bs};
+                        Sort* p3[3] = {bs, bs, bs};
+                        FunctionSymbol* b_ax = th.get_or_create_instantiated_fun("axiom", {}, p1, bs, FunctionSymbol::INTERNAL);
+                        FunctionSymbol* b_res = th.get_or_create_instantiated_fun("res", {}, p3, bs, FunctionSymbol::INTERNAL);
+                        auto mk_ax = [&](ResoluteRule rule, const std::vector<Term*>& alits, std::string_view param = {}) -> Term* {
+                            Term* ct = (alits.size() == 1) ? alits[0] : th.term(th.or_fun(), alits);
+                            std::vector<Annotation> anns;
+                            Annotation a;
+                            a.key = th.intern_string(resolute_rule_name(rule));
+                            if (!param.empty()) a.value = th.intern_string(param);
+                            else a.value = std::monostate{};
+                            anns.push_back(a);
+                            return th.term(b_ax, th.annotated_term(anns, ct));
+                        };
+                        auto mk_farkas_leaf = [&](Term* bound_t, bool upper_e) -> Term* {
+                            std::unordered_map<Literal, Rational, LiteralHash> cmap;
+                            std::vector<Literal> order_lits;
+                            for (const auto& fx : fixed_part) {
+                                bool pos_c = fx.coeff.signum() > 0;
+                                // upper_e (E <= q): need coeff_F * (x_F - val_F) <= 0 => pos uses upper, neg uses lower.
+                                // lower_e (E >= q+1): need coeff_F * (val_F - x_F) <= 0 => pos uses lower, neg uses upper.
+                                bool use_lo = upper_e ? !pos_c : pos_c;
+                                Literal r = use_lo ? fx.lv->lower_reason : fx.lv->upper_reason;
+                                if (r.is_null()) return nullptr;
+                                Rational sc = la_signed_coeff(r, fx.coeff.abs(), use_lo);
+                                // Align LAEquality multiplier sign and magnitude with ResoluteChecker's canonical `lhs - rhs`.
+                                if (r.get_atom() && r.get_atom()->kind() == AtomKind::LAEquality) {
+                                    auto* eq = static_cast<LAEquality*>(r.get_atom());
+                                    if (eq->smt_scale().is_zero()) return nullptr;
+                                    sc = sc.div(eq->smt_scale());
+                                }
+                                auto [it, ins] = cmap.emplace(r, sc);
+                                if (ins) order_lits.push_back(r);
+                                else it->second = it->second.add(sc);
+                            }
+                            std::vector<Term*> flits;
+                            flits.reserve(order_lits.size() + 1);
+                            std::string param = g.to_string();
+                            flits.push_back(th.term(th.not_fun(), bound_t));
+                            for (Literal r : order_lits) {
+                                const Rational& sc = cmap[r];
+                                if (sc.is_zero()) continue;
+                                flits.push_back(r.negate().get_smt_formula(th));
+                                param.push_back(',');
+                                param += sc.to_string();
+                            }
+                            return mk_ax(ResoluteRule::FARKAS, flits, param);
+                        };
+                        Term* f1 = mk_farkas_leaf(t_lo, true);
+                        Term* f2 = mk_farkas_leaf(t_hi, false);
+                        if (f1 && f2) {
+                            Term* tot = mk_ax(ResoluteRule::TOTAL_INT, {t_lo, t_hi});
+                            Term* r1 = th.term(b_res, t_lo, tot, f1);
+                            Term* r2 = th.term(b_res, t_hi, r1, f2);
+                            ann = engine_.own_annotation<ResoluteProofAnnotation>(r2);
+                        }
+                    }
+                }
+            }
+        }
+        if (!ann) ann = engine_.own_annotation<LAAnnotation>("GCD");
         return engine_.make_theory_clause(std::move(lits), ann);
     }
     return nullptr;

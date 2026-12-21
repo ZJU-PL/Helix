@@ -1792,6 +1792,21 @@ bool verify_axiom(Theory& th, ResoluteRule rule, const std::string& param,
             if (!verify_arith_axiom(rule, lits, out_error)) return false;
             return ok();
         case ResoluteRule::SELECTSTORE1:
+            if (lits.size() == 1) {
+                bool neg = false; Term* atom = strip_neg(lits[0], neg);
+                Term *a = nullptr, *b = nullptr;
+                if (!neg && is_eq_pair(atom, a, b)) {
+                    auto match_ss1 = [](Term* sel, Term* val) -> bool {
+                        Term *arr = nullptr, *idx = nullptr;
+                        if (!is_select_term(sel, arr, idx)) return false;
+                        Term *base = nullptr, *si = nullptr, *sv = nullptr;
+                        return is_store_term(arr, base, si, sv) && si == idx && sv == val;
+                    };
+                    if (match_ss1(a, b) || match_ss1(b, a)) return ok();
+                }
+                out_error = ":selectstore1 unit clause does not match (= (select (store a i v) i) v)";
+                return false;
+            }
             for (Term* l : lits) {
                 bool neg = false; Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
@@ -1803,6 +1818,26 @@ bool verify_axiom(Theory& th, ResoluteRule rule, const std::string& param,
             out_error = ":selectstore1 missing positive select equality";
             return false;
         case ResoluteRule::SELECTSTORE2:
+            if (lits.size() == 2) {
+                auto match_ss2 = [](Term* eq_idx, Term* eq_row) -> bool {
+                    bool ni = false, nr = false;
+                    Term* ai = strip_neg(eq_idx, ni);
+                    Term* ar = strip_neg(eq_row, nr);
+                    Term *ia = nullptr, *ib = nullptr, *ra = nullptr, *rb = nullptr;
+                    if (ni || nr || !is_eq_pair(ai, ia, ib) || !is_eq_pair(ar, ra, rb)) return false;
+                    auto mr = [&](Term* s_sto, Term* s_base) -> bool {
+                        Term *sto = nullptr, *j1 = nullptr, *b_arr = nullptr, *j2 = nullptr;
+                        if (!is_select_term(s_sto, sto, j1) || !is_select_term(s_base, b_arr, j2)) return false;
+                        Term *sb = nullptr, *si = nullptr, *sv = nullptr;
+                        if (j1 != j2 || !is_store_term(sto, sb, si, sv) || sb != b_arr) return false;
+                        return (ia == si && ib == j1) || (ia == j1 && ib == si);
+                    };
+                    return mr(ra, rb) || mr(rb, ra);
+                };
+                if (match_ss2(lits[0], lits[1]) || match_ss2(lits[1], lits[0])) return ok();
+                out_error = ":selectstore2 2-literal clause does not match (= i j) \\/ (= (select (store a i v) j) (select a j))";
+                return false;
+            }
             for (Term* l : lits) {
                 bool neg = false; Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
@@ -1814,6 +1849,43 @@ bool verify_axiom(Theory& th, ResoluteRule rule, const std::string& param,
             out_error = ":selectstore2 missing positive select-select equality";
             return false;
         case ResoluteRule::EXTDIFF:
+            if (lits.size() == 2) {
+                auto match_ext = [](Term* eq_ab, Term* neq_sel) -> bool {
+                    bool np = false, nn = false;
+                    Term* ap = strip_neg(eq_ab, np);
+                    Term* an = strip_neg(neq_sel, nn);
+                    Term *a = nullptr, *b = nullptr, *s0 = nullptr, *s1 = nullptr;
+                    if (np || !nn || !is_eq_pair(ap, a, b) || !a->sort()->real_sort()->is_array_sort()) return false;
+                    if (!is_eq_pair(an, s0, s1)) return false;
+                    auto is_diff_of = [&](Term* d) -> bool {
+                        d = unwrap_annot(d);
+                        if (!d || !d->is_application() || d->as_app()->function()->name() != smtlib::DIFF ||
+                            d->as_app()->num_params() != 2) return false;
+                        Term* d0 = unwrap_annot(d->as_app()->param(0));
+                        Term* d1 = unwrap_annot(d->as_app()->param(1));
+                        return (d0 == a && d1 == b) || (d0 == b && d1 == a);
+                    };
+                    Term *a0 = nullptr, *i0 = nullptr, *a1 = nullptr, *i1 = nullptr;
+                    if (is_select_term(s0, a0, i0) && is_select_term(s1, a1, i1) &&
+                        i0 == i1 && is_diff_of(i0) && ((a0 == a && a1 == b) || (a0 == b && a1 == a))) {
+                        return true;
+                    }
+                    // Also allow exact 1-store extensionality: (= base (store base k v)) \/ (not (= (select base k) v)).
+                    auto match_es1 = [&](Term* base, Term* sto) -> bool {
+                        Term *sb = nullptr, *sk = nullptr, *sv = nullptr;
+                        if (!is_store_term(sto, sb, sk, sv) || sb != base) return false;
+                        auto chk = [&](Term* sl, Term* vl) -> bool {
+                            Term *sa = nullptr, *si = nullptr;
+                            return is_select_term(sl, sa, si) && sa == base && si == sk && vl == sv;
+                        };
+                        return chk(s0, s1) || chk(s1, s0);
+                    };
+                    return match_es1(a, b) || match_es1(b, a);
+                };
+                if (match_ext(lits[0], lits[1]) || match_ext(lits[1], lits[0])) return ok();
+                out_error = ":extdiff 2-literal clause does not match extDiff or extStore1 axiom";
+                return false;
+            }
             for (Term* l : lits) {
                 bool neg = false; Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
@@ -1822,6 +1894,19 @@ bool verify_axiom(Theory& th, ResoluteRule rule, const std::string& param,
             out_error = ":extdiff missing positive array equality";
             return false;
         case ResoluteRule::CONST:
+            if (lits.size() == 1) {
+                bool neg = false; Term* atom = strip_neg(lits[0], neg);
+                Term *a = nullptr, *b = nullptr;
+                if (!neg && is_eq_pair(atom, a, b)) {
+                    auto match_c = [](Term* sel, Term* val) -> bool {
+                        Term *arr = nullptr, *idx = nullptr, *cv = nullptr;
+                        return is_select_term(sel, arr, idx) && is_const_arr_term(arr, cv) && cv == val;
+                    };
+                    if (match_c(a, b) || match_c(b, a)) return ok();
+                }
+                out_error = ":const unit clause does not match (= (select (const v) i) v)";
+                return false;
+            }
             for (Term* l : lits) {
                 bool neg = false; Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
@@ -2069,27 +2154,29 @@ std::string build_farkas_coeff_string(Theory& th, const std::vector<Literal>& li
     std::unordered_map<Literal, Rational, LiteralHash> cmap;
     for (const auto& e : la->entries()) {
         Rational c = e.coeff;
-        // Align LAEquality multiplier sign with the SMT literal's (lhs - rhs) orientation!
+        // Align LAEquality multiplier sign/scale with normalized SMT `(lhs - rhs)` orientation!
         if (e.lit.get_atom() && e.lit.get_atom()->kind() == AtomKind::LAEquality) {
             auto* eq = static_cast<LAEquality*>(e.lit.get_atom());
-            Term *lhs = nullptr, *rhs = nullptr;
-            if (is_eq_pair(eq->smt_term(), lhs, rhs)) {
-                SMTAffineTerm smt_diff = SMTAffineTerm::from_term(lhs);
-                smt_diff.add(Rational::mone(), SMTAffineTerm::from_term(rhs));
-                // Check sign relative to eq->var() if non-slack
-                if (eq->var() && !eq->var()->is_slack && eq->var()->term) {
-                    auto it = smt_diff.summands().find_ptr(eq->var()->term);
-                    if (!it || it->is_zero()) return {};
-                    c = c.div(*it);
-                } else {
-                    // Slack LAEquality: omit explicit vector if orientation cannot be confirmed cheaply
-                    return {};
+            if (!eq->smt_scale().is_zero()) {
+                c = c.div(eq->smt_scale());
+            } else {
+                Term *lhs = nullptr, *rhs = nullptr;
+                if (is_eq_pair(eq->smt_term(), lhs, rhs)) {
+                    SMTAffineTerm smt_diff = SMTAffineTerm::from_term(lhs);
+                    smt_diff.add(Rational::mone(), SMTAffineTerm::from_term(rhs));
+                    if (eq->var() && !eq->var()->is_slack && eq->var()->term) {
+                        auto it = smt_diff.summands().find_ptr(eq->var()->term);
+                        if (!it || it->is_zero()) return {};
+                        c = c.div(*it);
+                    } else {
+                        return {};
+                    }
+                    if (rhs->id() < lhs->id()) c = c.negate();
                 }
-                // Match norm_lit_term's (= lhs rhs) canonical flip (b->id() < a->id())
-                if (rhs->id() < lhs->id()) c = c.negate();
             }
         }
-        cmap[e.lit.negate()] = c;
+        auto [it, ins] = cmap.emplace(e.lit.negate(), c);
+        if (!ins) it->second = it->second.add(c);
     }
     std::string out;
     for (size_t i = 0; i < lits.size(); ++i) {

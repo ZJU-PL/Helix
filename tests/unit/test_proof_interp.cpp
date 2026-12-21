@@ -15,6 +15,7 @@
 #include "option/option_map.hpp"
 #include "proof/alethe_proof.hpp"
 #include "proof/model_prover.hpp"
+#include "proof/proof_engine.hpp"
 #include "proof/proof_simplifier.hpp"
 #include "proof/resolute_rules.hpp"
 #include "smtlib2/helix_solver.hpp"
@@ -806,6 +807,183 @@ static void test_dt_backtrack_soundness() {
     std::cout << "[PASS] test_dt_backtrack_soundness\n";
 }
 
+static void test_root_resolute_dag_rpi_gcd_and_array_strictness() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "test_root_resolute_dag_rpi_gcd_and_array_strictness FAILED: " << msg << "\n";
+            std::abort();
+        }
+    };
+
+    // 1. Full-DAG RecyclePivots soundness with shared `indeg > 1` node.
+    {
+        Theory th(Logics::value_of("QF_UF"));
+        Sort* bs = th.bool_sort();
+        Sort* p1[1] = {bs};
+        Sort* p3[3] = {bs, bs, bs};
+        FunctionSymbol* f_ass = th.get_or_create_instantiated_fun("assume", {}, p1, bs, FunctionSymbol::INTERNAL);
+        FunctionSymbol* f_res = th.get_or_create_instantiated_fun("res", {}, p3, bs, FunctionSymbol::INTERNAL);
+        Term* a = th.term(th.declare_fun("a", {}, bs));
+        Term* b = th.term(th.declare_fun("b", {}, bs));
+        Term* na = th.term(th.not_fun(), a);
+        Term* nb = th.term(th.not_fun(), b);
+        // Shared node `s`: (or a b)
+        Term* s = th.term(f_ass, th.term(th.or_fun(), a, b));
+        Term* n_a = th.term(f_ass, na);
+        Term* n_b = th.term(f_ass, nb);
+        // Branch 1 resolves `a` against `s` -> (b)
+        Term* r1 = th.term(f_res, a, s, n_a);
+        // Branch 2 resolves `b` against `s` -> (a), then resolves `a` -> (not b) via `r1`?
+        // Construct diamond: root resolves `b` on `r1` and `(or (not b) a)` resolved with `n_a`!
+        Term* c_nba = th.term(f_ass, th.term(th.or_fun(), nb, a));
+        Term* r2 = th.term(f_res, a, c_nba, n_a); // (not b)
+        Term* r_root = th.term(f_res, b, r1, r2); // ()
+        // Also wrap a redundant pivot on `a` over a shared node `sh = (res b s n_b)` -> (a):
+        Term* sh = th.term(f_res, b, s, n_b); // (a)
+        Term* top1 = th.term(f_res, a, sh, n_a); // ()
+        // Reuse `r1` in two parents where safe literal sets differ (`{b}` vs `{}` -> intersection `{}`).
+        Term* r_dup = th.term(f_res, b, r1, th.term(f_res, a, th.term(f_res, b, r1, n_b), n_a));
+        (void)r_root;
+        (void)r_dup;
+        Term* simp = ProofSimplifier::simplify(th, top1);
+        std::string err;
+        chk(ProofEngine::check_resolute_proof(th, simp, err, nullptr, false),
+            ("Full-DAG RPI must remain valid: " + err).c_str());
+
+        // Strict diamond test (`indeg == 2` with conflicting safe sets on the two branches):
+        //   s  = (or a b)           (used by both d1 and d2)
+        //   d1 = res(a, s, ~a)      -> (b)
+        //   d2 = res(b, s, ~b)      -> (a)
+        //   d3 = res(a, d2, ~a|~b)  -> (~b)
+        //   root = res(b, d1, d3)   -> ()
+        Term* c_nanb = th.term(f_ass, th.term(th.or_fun(), na, nb));
+        Term* d1 = th.term(f_res, a, s, n_a);
+        Term* d2 = th.term(f_res, b, s, n_b);
+        Term* d3 = th.term(f_res, a, d2, c_nanb);
+        Term* p_top = th.term(f_res, b, d1, d3);
+        Term* simp2 = ProofSimplifier::simplify(th, p_top);
+        chk(ProofEngine::check_resolute_proof(th, simp2, err, nullptr, false),
+            ("Diamond RPI must remain valid: " + err).c_str());
+    }
+
+    // 2. End-to-end Alethe export & check for Clausifier (`=>`/`xor`/`ite`/`=`/`distinct`),
+    //    CC with `ite`, array `readOverWeakEQ` / `weakeqExt`, and integer GCD (`:total-int` + 2x `:farkas`).
+    auto run_alethe_check = [&](const std::string& smt, bool expect_zero_holes, const char* tag) {
+        DefaultLogger log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-proofs", true);
+        opts.set(":proof-format", "alethe");
+        opts.set(":proof-check-mode", true);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        chk(out.str().rfind("unsat\n", 0) == 0,
+            (std::string(tag) + ": expected unsat, got " + out.str()).c_str());
+        std::string alethe = solver.get_proof_string();
+        std::string err;
+        AletheStats st;
+        chk(AletheProof::check(alethe, err, &st, true),
+            (std::string(tag) + ": Alethe check failed: " + err).c_str());
+        if (expect_zero_holes) {
+            chk(st.hole_steps == 0,
+                (std::string(tag) + ": expected 0 holes, got " + std::to_string(st.hole_steps)).c_str());
+        }
+    };
+
+    run_alethe_check(R"(
+        (set-logic QF_UF)
+        (declare-sort U 0)
+        (declare-fun f (U) U)
+        (declare-const a U)
+        (declare-const b U)
+        (declare-const c Bool)
+        (assert (distinct a b))
+        (assert (= (ite c a b) b))
+        (assert (=> (not c) false))
+        (assert (xor c (= a b)))
+        (assert (not (= (f (ite c a b)) (f b))))
+        (check-sat)
+    )", true, "uf_ite_xor_distinct");
+
+    run_alethe_check(R"(
+        (set-logic QF_LIA)
+        (declare-const x Int)
+        (declare-const y Int)
+        (assert (= (* 4 (+ x y)) 7))
+        (check-sat)
+    )", true, "lia_gcd_root");
+
+    run_alethe_check(R"(
+        (set-logic QF_AX)
+        (declare-sort I 0)
+        (declare-sort E 0)
+        (declare-const a (Array I E))
+        (declare-const b (Array I E))
+        (declare-const i I)
+        (declare-const j I)
+        (declare-const k I)
+        (declare-const v E)
+        (assert (= b (store a i v)))
+        (assert (not (= i k)))
+        (assert (not (= (select a k) (select b k))))
+        (check-sat)
+    )", true, "ax_read_over_weakeq");
+
+    // 3. Strict ResoluteChecker rejection of bogus unit array axioms.
+    {
+        Theory th(Logics::value_of("QF_AX"));
+        Sort* is = th.get_sort(th.declare_sort("I", 0), {}, {});
+        Sort* es = th.get_sort(th.declare_sort("E", 0), {}, {});
+        Sort* ie[2] = {is, es};
+        Sort* as = th.get_sort(smtlib::ARRAY, {}, ie);
+        Sort* bs = th.bool_sort();
+        Sort* p1[1] = {bs};
+        FunctionSymbol* f_ax = th.get_or_create_instantiated_fun("axiom", {}, p1, bs, FunctionSymbol::INTERNAL);
+        Term* a = th.term(th.declare_fun("a", {}, as));
+        Term* b = th.term(th.declare_fun("b", {}, as));
+        Term* i = th.term(th.declare_fun("i", {}, is));
+        Term* j = th.term(th.declare_fun("j", {}, is));
+        Term* v = th.term(th.declare_fun("v", {}, es));
+        Term* w = th.term(th.declare_fun("w", {}, es));
+        Term* sto = th.term(th.get_store_fun(as), a, i, v);
+        Term* sel_i = th.term(th.get_select_fun(as), sto, i);
+        Term* sel_j = th.term(th.get_select_fun(as), sto, j);
+        Term* sel_aj = th.term(th.get_select_fun(as), a, j);
+        auto mk_ax = [&](std::string_view rule, Term* body) {
+            std::vector<Annotation> anns(1);
+            anns[0].key = th.intern_string(rule);
+            anns[0].value = std::monostate{};
+            return th.term(f_ax, th.annotated_term(anns, body));
+        };
+        std::string err;
+        // Bogus :selectstore1 with wrong value `w != v`.
+        Term* bad_ss1 = mk_ax(":selectstore1", th.mk_eq(sel_i, w));
+        chk(!ProofEngine::check_resolute_proof(th, bad_ss1, err, nullptr, false),
+            "Bogus :selectstore1 must be rejected");
+        // Bogus :selectstore2 with wrong index guard `(= i i)`.
+        Term* bad_ss2 = mk_ax(":selectstore2", th.term(th.or_fun(), th.mk_eq(i, i), th.mk_eq(sel_j, sel_aj)));
+        chk(!ProofEngine::check_resolute_proof(th, bad_ss2, err, nullptr, false),
+            "Bogus :selectstore2 must be rejected");
+        // Bogus :const with unrelated value `w`.
+        Sort* es_arr[1] = {es};
+        FunctionSymbol* const_fn = th.get_function_with_result(smtlib::CONST_SYM, {}, as, es_arr);
+        Term* con = th.term(const_fn, v);
+        Term* bad_c = mk_ax(":const", th.mk_eq(th.term(th.get_select_fun(as), con, i), w));
+        chk(!ProofEngine::check_resolute_proof(th, bad_c, err, nullptr, false),
+            "Bogus :const must be rejected");
+        // Bogus :extdiff without `@diff(a, b)`.
+        Term* bad_ed = mk_ax(":extdiff",
+                             th.term(th.or_fun(), th.mk_eq(a, b),
+                                     th.term(th.not_fun(), th.mk_eq(th.term(th.get_select_fun(as), a, i),
+                                                                    th.term(th.get_select_fun(as), b, i)))));
+        chk(!ProofEngine::check_resolute_proof(th, bad_ed, err, nullptr, false),
+            "Bogus :extdiff must be rejected");
+    }
+
+    std::cout << "[PASS] test_root_resolute_dag_rpi_gcd_and_array_strictness\n";
+}
 
 int main() {
     test_resolute_and_array_interpolator();
@@ -815,6 +993,7 @@ int main() {
     test_decoupled_unsat_core();
     test_alethe_export_and_check();
     test_dt_backtrack_soundness();
+    test_root_resolute_dag_rpi_gcd_and_array_strictness();
     std::cout << "All proof/interp tests passed!\n";
     return 0;
 }

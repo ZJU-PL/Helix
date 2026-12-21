@@ -933,7 +933,7 @@ Term* ProofEngine::build_proof_term(Theory& th, const Clause* unsat_clause,
         if (!n || memo.count(n)) continue;
         if (n->is_leaf) {
             if (resolute) {
-                if (n->leaf_kind == LeafNode::RESOLUTE_PROOF && n->annot && n->annot->is_resolute_proof()) {
+                if (n->annot && n->annot->is_resolute_proof()) {
                     memo[n] = static_cast<const ResoluteProofAnnotation*>(n->annot)->proof_term();
                     continue;
                 }
