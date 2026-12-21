@@ -61,7 +61,7 @@ CMakeLists.txt       Root Modern CMake configuration & package export
 CMakePresets.json    release / release-builtin / debug / asan presets
 cmake/               FindGMP, FindCaDiCaL, CompilerWarnings, HelixConfig
 src/                 Core library (Helix::core), CLI (helix), proof checker
-tests/               Unit tests (helix_tests)
+tests/               Unit tests (unit/) and SMT-LIB 2 regressions (regress/)
 docs/                Architecture notes
 ```
 

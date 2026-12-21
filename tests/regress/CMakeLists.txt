@@ -1,0 +1,40 @@
+add_executable(helix_run_regress run_regress.cpp)
+target_compile_features(helix_run_regress PRIVATE cxx_std_20)
+target_link_libraries(helix_run_regress PRIVATE Helix::warnings Helix::sanitizers)
+
+file(GLOB_RECURSE _helix_regress_files
+    CONFIGURE_DEPENDS
+    RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+    "*.smt2"
+)
+list(SORT _helix_regress_files)
+
+set(_helix_regress_extra_opts "")
+set(_helix_regress_ctest_timeout 30)
+if(HELIX_ENABLE_ASAN)
+    set(_helix_regress_extra_opts "-t" "60000")
+    set(_helix_regress_ctest_timeout 90)
+endif()
+
+foreach(_rel IN LISTS _helix_regress_files)
+    string(REGEX REPLACE "\\.smt2$" "" _stem "${_rel}")
+    string(REPLACE "/" "." _dotted "${_stem}")
+    set(_test_name "helix.regress.${_dotted}")
+
+    get_filename_component(_dir "${_rel}" DIRECTORY)
+    if(_dir STREQUAL "")
+        set(_labels "regress")
+    else()
+        string(REPLACE "/" "." _dir_label "${_dir}")
+        set(_labels "regress;regress.${_dir_label}")
+    endif()
+
+    add_test(
+        NAME "${_test_name}"
+        COMMAND helix_run_regress "$<TARGET_FILE:helix>" "${CMAKE_CURRENT_SOURCE_DIR}/${_rel}" ${_helix_regress_extra_opts}
+    )
+    set_tests_properties("${_test_name}" PROPERTIES
+        LABELS "${_labels}"
+        TIMEOUT ${_helix_regress_ctest_timeout}
+    )
+endforeach()
