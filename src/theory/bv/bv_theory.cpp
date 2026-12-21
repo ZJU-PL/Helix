@@ -2430,13 +2430,38 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     // Scoped variable substitution (disabled when track_cores is true or when a single new batch spans multiple levels!)
     std::vector<bool> skip_assert(new_rewritten.size(), false);
     std::vector<bool> is_subst_def(new_rewritten.size(), false);
+    auto reflatten_and_at = [&](size_t k) {
+        if (!allow_global_preproc || skip_assert[k] || is_subst_def[k]) return;
+        Term* t = new_rewritten[k];
+        while (t && t->is_annotated()) t = t->as_annot()->subterm();
+        if (!t || !t->is_application() || t->as_app()->function()->name() != smtlib::AND ||
+            t->as_app()->num_params() < 1) return;
+        new_rewritten[k] = th_.true_term();
+        skip_assert[k] = true;
+        std::vector<Term*> st{t};
+        while (!st.empty()) {
+            Term* cur = st.back();
+            st.pop_back();
+            while (cur && cur->is_annotated()) cur = cur->as_annot()->subterm();
+            if (!cur || cur == th_.true_term()) continue;
+            if (cur->is_application() && cur->as_app()->function()->name() == smtlib::AND &&
+                cur->as_app()->num_params() >= 1) {
+                auto ps = cur->as_app()->parameters();
+                for (size_t pi = ps.size(); pi > 0; --pi) st.push_back(ps[pi - 1]);
+            } else {
+                new_rewritten.push_back(cur);
+                skip_assert.push_back(false);
+                is_subst_def.push_back(false);
+            }
+        }
+    };
     bool single_level_batch = assertion_marks.empty() || start_idx >= assertion_marks.back();
     if (!track_cores && single_level_batch && !new_rewritten.empty()) {
         bool pass_changed = false;
         auto is_lit_term = [&](Term* t) noexcept {
             return t == th_.true_term() || t == th_.false_term() || t->is_constant();
         };
-        for (int pass = 0; pass < 4; ++pass) {
+        for (int pass = 0; pass < 12; ++pass) {
             const bool need_rewrite = (pass > 0);
             std::vector<BatchSubstCand> cands;
             std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> cand_idx_of;
@@ -2447,6 +2472,9 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                     ? rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_)
                     : new_rewritten[k];
                 new_rewritten[k] = rw;
+                reflatten_and_at(k);
+                if (skip_assert[k]) continue;
+                rw = new_rewritten[k];
                 Term *var = nullptr, *rhs = nullptr;
                 if (rewriter_.extract_substitution_candidate(rw, subst_map_, var, rhs)) {
                     // Prefer keeping an already bit-blasted BV symbol as the representative (rhs)

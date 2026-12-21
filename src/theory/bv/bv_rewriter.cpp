@@ -283,6 +283,222 @@ bool is_bv_not_of(const Term* a, const Term* b) {
     return false;
 }
 
+bool is_low_bits_mask(const BigInt& v, uint32_t w, uint32_t& out_k) {
+    if (v.signum() <= 0 || v >= cached_all1(w)) return false;
+    BigInt vp1 = v + BigInt(1);
+    if ((vp1 & v).is_zero()) {
+        out_k = static_cast<uint32_t>(mpz_sizeinbase(v.raw(), 2));
+        return out_k >= 1 && out_k < w;
+    }
+    return false;
+}
+
+struct DisjointSlice {
+    uint32_t lo;
+    uint32_t hi;
+    Term* val;
+};
+
+// Appends all non-zero bit-slices of `t` placed at bit offset `offset` into `out`.
+// Returns false if `t` cannot be decomposed into exact non-zero slices within budget/depth.
+bool collect_nonzero_slices(Term* t,
+                            uint32_t offset,
+                            std::vector<DisjointSlice>& out,
+                            int depth,
+                            int& budget) {
+    if (!t || depth > 12 || budget <= 0 || !t->sort()->is_bitvec_sort()) return false;
+    --budget;
+    uint32_t w = t->sort()->bitvec_width();
+    if (w == 0) return false;
+    if (t->is_constant()) {
+        BigInt v = bv_mask(t->as_const()->rational().numerator(), w);
+        if (v.is_zero()) return true;
+        uint32_t lo = static_cast<uint32_t>(mpz_scan1(v.raw(), 0));
+        uint32_t hi = static_cast<uint32_t>(mpz_sizeinbase(v.raw(), 2) - 1);
+        out.push_back({offset + lo, offset + hi, t});
+        return true;
+    }
+    if (t->is_application()) {
+        auto* app = t->as_app();
+        std::string_view fn = app->function()->name();
+        if (fn == smtlib::ZERO_EXTEND && app->num_params() == 1) {
+            return collect_nonzero_slices(app->param(0), offset, out, depth + 1, budget);
+        }
+        if (fn == smtlib::CONCAT && app->num_params() == 2) {
+            std::vector<Term*> parts;
+            std::vector<Term*> st{t};
+            while (!st.empty()) {
+                Term* x = st.back();
+                st.pop_back();
+                if (x->is_application() && x->as_app()->function()->name() == smtlib::CONCAT &&
+                    x->as_app()->num_params() == 2) {
+                    st.push_back(x->as_app()->param(1));
+                    st.push_back(x->as_app()->param(0));
+                } else {
+                    parts.push_back(x);
+                }
+            }
+            uint32_t pos = w;
+            for (Term* p : parts) {
+                uint32_t pw = p->sort()->bitvec_width();
+                pos -= pw;
+                if (is_bv_zero(p)) continue;
+                if (!collect_nonzero_slices(p, offset + pos, out, depth + 1, budget)) return false;
+            }
+            return true;
+        }
+    }
+    if (depth == 0) return false;
+    out.push_back({offset, offset + w - 1, t});
+    return true;
+}
+
+Term* try_merge_disjoint_concat(Theory& th, const std::vector<Term*>& flat, uint32_t w) {
+    if (flat.size() < 2) return nullptr;
+    std::vector<DisjointSlice> slices;
+    slices.reserve(flat.size() * 2);
+    int budget = 64;
+    for (Term* t : flat) {
+        if (!collect_nonzero_slices(t, 0, slices, 0, budget)) return nullptr;
+    }
+    if (slices.empty()) return th.bitvec_const(BigInt(0), w);
+    for (auto& s : slices) {
+        if (s.val->is_constant()) {
+            uint32_t sw = s.hi - s.lo + 1;
+            if (s.val->sort()->bitvec_width() != sw) {
+                BigInt cv = bv_mask(s.val->as_const()->rational().numerator(), s.val->sort()->bitvec_width());
+                uint32_t base_lo = static_cast<uint32_t>(mpz_scan1(cv.raw(), 0));
+                s.val = th.bitvec_const(BigInt::smt_div(cv, cached_pow2(base_lo)), sw);
+            }
+        }
+    }
+    std::sort(slices.begin(), slices.end(), [](const DisjointSlice& a, const DisjointSlice& b) {
+        return a.lo < b.lo;
+    });
+    for (size_t i = 0; i + 1 < slices.size(); ++i) {
+        if (slices[i].hi >= slices[i + 1].lo) return nullptr;
+    }
+    std::vector<Term*> parts; // LSB to MSB
+    auto push_part = [&](Term* p) {
+        if (!parts.empty() && parts.back()->is_constant() && p->is_constant()) {
+            uint32_t lw = parts.back()->sort()->bitvec_width();
+            uint32_t hw = p->sort()->bitvec_width();
+            BigInt lv = bv_mask(parts.back()->as_const()->rational().numerator(), lw);
+            BigInt hv = bv_mask(p->as_const()->rational().numerator(), hw);
+            parts.back() = th.bitvec_const(hv * cached_pow2(lw) + lv, lw + hw);
+        } else {
+            parts.push_back(p);
+        }
+    };
+    uint32_t pos = 0;
+    for (const auto& s : slices) {
+        if (s.lo > pos) {
+            push_part(th.bitvec_const(BigInt(0), s.lo - pos));
+        }
+        push_part(s.val);
+        pos = s.hi + 1;
+    }
+    if (pos < w) {
+        push_part(th.bitvec_const(BigInt(0), w - pos));
+    }
+    Term* acc = parts[0];
+    for (size_t i = 1; i < parts.size(); ++i) {
+        Sort* sc[2] = {parts[i]->sort(), acc->sort()};
+        acc = th.term(th.get_function(smtlib::CONCAT, sc), parts[i], acc);
+    }
+    return acc;
+}
+
+// Conservative sound unsigned interval [lo, hi] for a BV term (0 <= lo <= val <= hi < 2^w).
+void bv_unsigned_interval(Term* t, uint32_t w, BigInt& lo, BigInt& hi, int depth, int& budget) {
+    if (!t || depth > 12 || budget <= 0 || w == 0 || !t->sort()->is_bitvec_sort()) {
+        lo = BigInt(0);
+        hi = cached_all1(w);
+        return;
+    }
+    --budget;
+    if (t->is_constant()) {
+        lo = hi = bv_mask(t->as_const()->rational().numerator(), w);
+        return;
+    }
+    if (t->is_application()) {
+        auto* app = t->as_app();
+        std::string_view fn = app->function()->name();
+        if (fn == smtlib::ZERO_EXTEND && app->num_params() == 1) {
+            uint32_t iw = app->param(0)->sort()->bitvec_width();
+            bv_unsigned_interval(app->param(0), iw, lo, hi, depth + 1, budget);
+            return;
+        }
+        if (fn == smtlib::CONCAT && app->num_params() == 2) {
+            uint32_t lw = app->param(0)->sort()->bitvec_width();
+            uint32_t rw = app->param(1)->sort()->bitvec_width();
+            BigInt ll, lh, rl, rh;
+            bv_unsigned_interval(app->param(0), lw, ll, lh, depth + 1, budget);
+            bv_unsigned_interval(app->param(1), rw, rl, rh, depth + 1, budget);
+            lo = ll * cached_pow2(rw) + rl;
+            hi = lh * cached_pow2(rw) + rh;
+            return;
+        }
+        if (fn == smtlib::BVLSHR && app->num_params() == 2 && app->param(1)->is_constant()) {
+            BigInt sh = bv_mask(app->param(1)->as_const()->rational().numerator(), w);
+            if (sh >= BigInt(w)) {
+                lo = hi = BigInt(0);
+                return;
+            }
+            uint32_t k = static_cast<uint32_t>(sh.to_u64());
+            BigInt al, ah;
+            bv_unsigned_interval(app->param(0), w, al, ah, depth + 1, budget);
+            lo = BigInt::smt_div(al, cached_pow2(k));
+            hi = BigInt::smt_div(ah, cached_pow2(k));
+            return;
+        }
+        if (fn == smtlib::BVAND && app->num_params() == 2) {
+            BigInt al, ah, bl, bh;
+            bv_unsigned_interval(app->param(0), w, al, ah, depth + 1, budget);
+            bv_unsigned_interval(app->param(1), w, bl, bh, depth + 1, budget);
+            lo = BigInt(0);
+            hi = (ah < bh) ? ah : bh;
+            return;
+        }
+        if (fn == smtlib::BVADD && app->num_params() == 2) {
+            BigInt al, ah, bl, bh;
+            bv_unsigned_interval(app->param(0), w, al, ah, depth + 1, budget);
+            bv_unsigned_interval(app->param(1), w, bl, bh, depth + 1, budget);
+            BigInt sum_hi = ah + bh;
+            if (sum_hi < cached_pow2(w)) {
+                lo = al + bl;
+                hi = sum_hi;
+                return;
+            }
+        }
+        if (fn == smtlib::ITE && app->num_params() == 3) {
+            BigInt tl, th_, el, eh;
+            bv_unsigned_interval(app->param(1), w, tl, th_, depth + 1, budget);
+            bv_unsigned_interval(app->param(2), w, el, eh, depth + 1, budget);
+            lo = (tl < el) ? tl : el;
+            hi = (th_ > eh) ? th_ : eh;
+            return;
+        }
+    }
+    lo = BigInt(0);
+    hi = cached_all1(w);
+}
+
+Term* strip_leading_zero_ext(Term* t, uint32_t& out_iw) {
+    if (!t || !t->is_application()) return nullptr;
+    auto* app = t->as_app();
+    std::string_view fn = app->function()->name();
+    if (fn == smtlib::ZERO_EXTEND && app->num_params() == 1) {
+        out_iw = app->param(0)->sort()->bitvec_width();
+        return app->param(0);
+    }
+    if (fn == smtlib::CONCAT && app->num_params() == 2 && is_bv_zero(app->param(0))) {
+        out_iw = app->param(1)->sort()->bitvec_width();
+        return app->param(1);
+    }
+    return nullptr;
+}
+
 bool is_bool_not_of(const Term* a, const Term* b) {
     if (a->is_application() && a->as_app()->function()->name() == smtlib::NOT &&
         a->as_app()->num_params() == 1 && a->as_app()->param(0) == b) return true;
@@ -962,15 +1178,18 @@ Term* BvRewriter::rewrite_app(
             // Normalize constant on rhs
             if (a->is_constant() && !b->is_constant()) std::swap(a, b);
             if (b->is_constant()) {
-                BigInt vc = bvv(b);
-                if (a->is_application()) {
-                    auto* aa = a->as_app();
+                auto simplify_eq_const = [&](auto&& self, Term* lhs, Term* rhs_c, int depth) -> Term* {
+                    if (lhs == rhs_c) return th_.true_term();
+                    if (lhs->is_constant()) return th_.false_term();
+                    if (depth > 24 || !lhs->is_application()) return th_.mk_eq(lhs, rhs_c);
+                    BigInt vc = bvv(rhs_c);
+                    auto* aa = lhs->as_app();
                     std::string_view an = aa->function()->name();
                     if (an == smtlib::BVNOT && aa->num_params() == 1) {
-                        return th_.mk_eq(aa->param(0), th_.bitvec_const(all1 - vc, w));
+                        return self(self, aa->param(0), th_.bitvec_const(all1 - vc, w), depth + 1);
                     }
                     if (an == smtlib::BVNEG && aa->num_params() == 1) {
-                        return th_.mk_eq(aa->param(0), th_.bitvec_const(bv_mask(mod - vc, w), w));
+                        return self(self, aa->param(0), th_.bitvec_const(bv_mask(mod - vc, w), w), depth + 1);
                     }
                     if (an == smtlib::BVCOMP && aa->num_params() == 2 && w == 1) {
                         return vc.is_zero() ? th_.mk_not(th_.mk_eq(aa->param(0), aa->param(1)))
@@ -978,13 +1197,13 @@ Term* BvRewriter::rewrite_app(
                     }
                     if (an == smtlib::BVADD && aa->num_params() == 2) {
                         if (aa->param(1)->is_constant()) {
-                            return th_.mk_eq(aa->param(0), th_.bitvec_const(bv_mask(vc - bvv(aa->param(1)), w), w));
+                            return self(self, aa->param(0), th_.bitvec_const(bv_mask(vc - bvv(aa->param(1)), w), w), depth + 1);
                         }
                         if (aa->param(0)->is_constant()) {
-                            return th_.mk_eq(aa->param(1), th_.bitvec_const(bv_mask(vc - bvv(aa->param(0)), w), w));
+                            return self(self, aa->param(1), th_.bitvec_const(bv_mask(vc - bvv(aa->param(0)), w), w), depth + 1);
                         }
                     }
-                    // Bitwuzla EQUAL_CONST_BV_MUL: (= (* a C) Y) -> (= a Y * C^{-1} mod 2^w) for odd C!
+                    // EQUAL_CONST_BV_MUL: (= (* a C) Y) -> (= a Y * C^{-1} mod 2^w) for odd C!
                     if (an == smtlib::BVMUL && aa->num_params() == 2) {
                         auto try_mul_inv = [&](Term* var_t, Term* c_t) -> Term* {
                             if (!c_t->is_constant()) return nullptr;
@@ -992,7 +1211,7 @@ Term* BvRewriter::rewrite_app(
                             if (!mpz_odd_p(c.raw())) return nullptr;
                             BigInt inv;
                             if (!mpz_invert(inv.raw(), c.raw(), mod.raw())) return nullptr;
-                            return th_.mk_eq(var_t, th_.bitvec_const(bv_mask(vc * inv, w), w));
+                            return self(self, var_t, th_.bitvec_const(bv_mask(vc * inv, w), w), depth + 1);
                         };
                         if (Term* r = try_mul_inv(aa->param(0), aa->param(1))) return r;
                         if (Term* r = try_mul_inv(aa->param(1), aa->param(0))) return r;
@@ -1002,34 +1221,85 @@ Term* BvRewriter::rewrite_app(
                             return th_.mk_eq(aa->param(0), aa->param(1));
                         }
                         if (aa->param(1)->is_constant()) {
-                            return th_.mk_eq(aa->param(0), th_.bitvec_const(bv_mask(vc + bvv(aa->param(1)), w), w));
+                            return self(self, aa->param(0), th_.bitvec_const(bv_mask(vc + bvv(aa->param(1)), w), w), depth + 1);
                         }
                         if (aa->param(0)->is_constant()) {
-                            return th_.mk_eq(aa->param(1), th_.bitvec_const(bv_mask(bvv(aa->param(0)) - vc, w), w));
+                            return self(self, aa->param(1), th_.bitvec_const(bv_mask(bvv(aa->param(0)) - vc, w), w), depth + 1);
                         }
                     }
                     if (an == smtlib::BVXOR && aa->num_params() == 2) {
                         if (aa->param(1)->is_constant()) {
-                            return th_.mk_eq(aa->param(0), th_.bitvec_const(vc ^ bvv(aa->param(1)), w));
+                            return self(self, aa->param(0), th_.bitvec_const(vc ^ bvv(aa->param(1)), w), depth + 1);
                         }
                         if (aa->param(0)->is_constant()) {
-                            return th_.mk_eq(aa->param(1), th_.bitvec_const(vc ^ bvv(aa->param(0)), w));
+                            return self(self, aa->param(1), th_.bitvec_const(vc ^ bvv(aa->param(0)), w), depth + 1);
                         }
                     }
-                    if (an == smtlib::BVAND && aa->num_params() == 2) {
+                    if (an == smtlib::BVAND && aa->num_params() >= 2) {
                         if (vc == all1) {
-                            return th_.mk_and(th_.mk_eq(aa->param(0), b), th_.mk_eq(aa->param(1), b));
+                            std::vector<Term*> conjs;
+                            std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_c;
+                            std::vector<Term*> st{lhs};
+                            while (!st.empty()) {
+                                Term* cur = st.back(); st.pop_back();
+                                if (cur->is_application() && cur->as_app()->function()->name() == smtlib::BVAND &&
+                                    cur->as_app()->num_params() >= 2) {
+                                    auto cps = cur->as_app()->parameters();
+                                    for (size_t ci = cps.size(); ci > 0; --ci) st.push_back(cps[ci - 1]);
+                                } else if (seen_c.insert(cur).second) {
+                                    Term* eq_c = self(self, cur, rhs_c, depth + 1);
+                                    if (eq_c == th_.false_term()) return th_.false_term();
+                                    if (eq_c != th_.true_term()) conjs.push_back(eq_c);
+                                }
+                            }
+                            if (conjs.empty()) return th_.true_term();
+                            return conjs.size() == 1 ? conjs[0] : th_.mk_and(conjs);
                         }
-                        if (aa->param(1)->is_constant() && !(vc & (all1 - bvv(aa->param(1)))).is_zero()) {
-                            return th_.false_term();
+                        if (aa->num_params() == 2) {
+                            if (aa->param(1)->is_constant() && !(vc & (all1 - bvv(aa->param(1)))).is_zero()) {
+                                return th_.false_term();
+                            }
+                            if (aa->param(0)->is_constant() && !(vc & (all1 - bvv(aa->param(0)))).is_zero()) {
+                                return th_.false_term();
+                            }
+                            uint32_t lk = 0;
+                            if (vc.is_zero() && aa->param(1)->is_constant() &&
+                                is_low_bits_mask(bvv(aa->param(1)), w, lk)) {
+                                return th_.mk_eq(mk_ext(aa->param(0), lk - 1, 0), th_.bitvec_const(BigInt(0), lk));
+                            }
+                            if (vc.is_zero() && aa->param(0)->is_constant() &&
+                                is_low_bits_mask(bvv(aa->param(0)), w, lk)) {
+                                return th_.mk_eq(mk_ext(aa->param(1), lk - 1, 0), th_.bitvec_const(BigInt(0), lk));
+                            }
                         }
                     }
-                    if (an == smtlib::BVOR && aa->num_params() == 2) {
+                    if (an == smtlib::BVOR && aa->num_params() >= 2) {
                         if (vc.is_zero()) {
-                            return th_.mk_and(th_.mk_eq(aa->param(0), b), th_.mk_eq(aa->param(1), b));
+                            std::vector<Term*> conjs;
+                            std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_c;
+                            std::vector<Term*> st{lhs};
+                            while (!st.empty()) {
+                                Term* cur = st.back(); st.pop_back();
+                                if (cur->is_application() && cur->as_app()->function()->name() == smtlib::BVOR &&
+                                    cur->as_app()->num_params() >= 2) {
+                                    auto cps = cur->as_app()->parameters();
+                                    for (size_t ci = cps.size(); ci > 0; --ci) st.push_back(cps[ci - 1]);
+                                } else if (seen_c.insert(cur).second) {
+                                    Term* eq_c = self(self, cur, rhs_c, depth + 1);
+                                    if (eq_c == th_.false_term()) return th_.false_term();
+                                    if (eq_c != th_.true_term()) conjs.push_back(eq_c);
+                                }
+                            }
+                            if (conjs.empty()) return th_.true_term();
+                            return conjs.size() == 1 ? conjs[0] : th_.mk_and(conjs);
                         }
-                        if (aa->param(1)->is_constant() && (vc & bvv(aa->param(1))) != bvv(aa->param(1))) {
-                            return th_.false_term();
+                        if (aa->num_params() == 2) {
+                            if (aa->param(1)->is_constant() && (vc & bvv(aa->param(1))) != bvv(aa->param(1))) {
+                                return th_.false_term();
+                            }
+                            if (aa->param(0)->is_constant() && (vc & bvv(aa->param(0))) != bvv(aa->param(0))) {
+                                return th_.false_term();
+                            }
                         }
                     }
                     if (an == smtlib::ZERO_EXTEND && aa->num_params() == 1) {
@@ -1045,23 +1315,26 @@ Term* BvRewriter::rewrite_app(
                         return th_.mk_eq(aa->param(0), th_.bitvec_const(bv_mask(vc, iw), iw));
                     }
                     if (an == smtlib::CONCAT && aa->num_params() == 2) {
-                        Term* lhs = aa->param(0);
-                        Term* rhs = aa->param(1);
-                        uint32_t lw = lhs->sort()->bitvec_width();
-                        uint32_t rw = rhs->sort()->bitvec_width();
+                        Term* clhs = aa->param(0);
+                        Term* crhs = aa->param(1);
+                        uint32_t lw = clhs->sort()->bitvec_width();
+                        uint32_t rw = crhs->sort()->bitvec_width();
                         Term* hi_c = th_.bitvec_const(BigInt::smt_div(vc, cached_pow2(rw)), lw);
                         Term* lo_c = th_.bitvec_const(bv_mask(vc, rw), rw);
-                        return th_.mk_and(th_.mk_eq(lhs, hi_c), th_.mk_eq(rhs, lo_c));
+                        return th_.mk_and(th_.mk_eq(clhs, hi_c), th_.mk_eq(crhs, lo_c));
                     }
                     if (an == smtlib::ITE && aa->num_params() == 3 &&
                         aa->param(1)->is_constant() && aa->param(2)->is_constant()) {
-                        bool t_eq = (aa->param(1) == b);
-                        bool e_eq = (aa->param(2) == b);
+                        bool t_eq = (aa->param(1) == rhs_c);
+                        bool e_eq = (aa->param(2) == rhs_c);
                         if (t_eq && !e_eq) return aa->param(0);
                         if (!t_eq && e_eq) return th_.mk_not(aa->param(0));
                         if (!t_eq && !e_eq) return th_.false_term();
+                        return th_.true_term();
                     }
-                }
+                    return th_.mk_eq(lhs, rhs_c);
+                };
+                return simplify_eq_const(simplify_eq_const, a, b, 0);
             } else {
                 // Non-constant equality rules from Bitwuzla rewrites_core.cpp
                 auto try_add_cancel = [&](Term* x, Term* y) -> Term* {
@@ -1323,7 +1596,7 @@ Term* BvRewriter::rewrite_app(
             std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
             size_t expanded = 0;
             bool simplified = false;
-            constexpr size_t MAX_FLAT = 8;
+            constexpr size_t MAX_FLAT = 16;
             for (Term* p : ps) {
                 std::vector<Term*> st{p};
                 while (!st.empty()) {
@@ -1380,7 +1653,7 @@ Term* BvRewriter::rewrite_app(
             std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
             size_t expanded = 0;
             bool simplified = false;
-            constexpr size_t MAX_FLAT = 8;
+            constexpr size_t MAX_FLAT = 16;
             for (Term* p : ps) {
                 std::vector<Term*> st{p};
                 while (!st.empty()) {
@@ -1417,29 +1690,16 @@ Term* BvRewriter::rewrite_app(
                 if (absorbs(flat[1], flat[0])) return flat[1];
             }
             if (flat.empty()) return th_.bitvec_const(cmask, w);
+            // Generalized n-ary disjoint-interval BVOR -> zero-gate concat (subsumes NORM_BV_OR_CONCAT!)
+            if (cmask.is_zero() && flat.size() >= 2) {
+                if (Term* merged = try_merge_disjoint_concat(th_, flat, w)) {
+                    return merged;
+                }
+            }
             if (!simplified && expanded > 0 && ps.size() == 2 && flat.size() > 2) {
                 Term* a0 = ps[0]; Term* a1 = ps[1];
                 if (a0->id() > a1->id()) std::swap(a0, a1);
                 return th_.term(fn, a0, a1);
-            }
-            // Bitwuzla NORM_BV_OR_CONCAT: (bvor (concat 0 a) (concat b 0)) -> (concat b a)
-            if (flat.size() == 2 && cmask.is_zero() &&
-                flat[0]->is_application() && flat[1]->is_application() &&
-                flat[0]->as_app()->function()->name() == smtlib::CONCAT &&
-                flat[1]->as_app()->function()->name() == smtlib::CONCAT &&
-                flat[0]->as_app()->num_params() == 2 && flat[1]->as_app()->num_params() == 2) {
-                auto* c0 = flat[0]->as_app();
-                auto* c1 = flat[1]->as_app();
-                if (c0->param(0)->sort()->bitvec_width() == c1->param(0)->sort()->bitvec_width()) {
-                    if (is_bv_zero(c0->param(0)) && is_bv_zero(c1->param(1))) {
-                        Sort* sc[2] = {c1->param(0)->sort(), c0->param(1)->sort()};
-                        return th_.term(th_.get_function(smtlib::CONCAT, sc), c1->param(0), c0->param(1));
-                    }
-                    if (is_bv_zero(c0->param(1)) && is_bv_zero(c1->param(0))) {
-                        Sort* sc[2] = {c0->param(0)->sort(), c1->param(1)->sort()};
-                        return th_.term(th_.get_function(smtlib::CONCAT, sc), c0->param(0), c1->param(1));
-                    }
-                }
             }
             std::sort(flat.begin(), flat.end(), [](Term* a, Term* b) { return a->id() < b->id(); });
             if (!cmask.is_zero()) flat.push_back(th_.bitvec_const(cmask, w));
@@ -1456,7 +1716,7 @@ Term* BvRewriter::rewrite_app(
             std::vector<Term*> order;
             size_t expanded = 0;
             bool simplified = false;
-            constexpr size_t MAX_FLAT = 8;
+            constexpr size_t MAX_FLAT = 16;
             for (Term* p : ps) {
                 std::vector<Term*> st{p};
                 while (!st.empty()) {
@@ -1530,7 +1790,7 @@ Term* BvRewriter::rewrite_app(
             size_t expanded = 0;
             bool simplified = false;
             size_t const_hits = 0;
-            constexpr size_t MAX_FLAT = 8;
+            constexpr size_t MAX_FLAT = 16;
             auto add_coeff_tracked = [&](Term* t, const BigInt& c) {
                 if (coeffs.count(t)) simplified = true;
                 add_coeff(t, c);
@@ -1557,6 +1817,12 @@ Term* BvRewriter::rewrite_app(
                         if (xn == smtlib::BVNEG && xa->num_params() == 1) {
                             ++expanded;
                             st.emplace_back(xa->param(0), bv_mask(mod - mult, w));
+                            continue;
+                        }
+                        if (xn == smtlib::BVSUB && xa->num_params() == 2) {
+                            ++expanded;
+                            st.emplace_back(xa->param(0), mult);
+                            st.emplace_back(xa->param(1), bv_mask(mod - mult, w));
                             continue;
                         }
                         if (xn == smtlib::BVMUL && xa->num_params() == 2) {
@@ -1635,6 +1901,11 @@ Term* BvRewriter::rewrite_app(
                         Sort* sc[2] = {c0->param(0)->sort(), c1->param(1)->sort()};
                         return th_.term(th_.get_function(smtlib::CONCAT, sc), c0->param(0), c1->param(1));
                     }
+                }
+            }
+            if (csum.is_zero() && flat.size() >= 2) {
+                if (Term* merged = try_merge_disjoint_concat(th_, flat, w)) {
+                    return merged;
                 }
             }
             if (w == 1 && flat.size() == 2) {
@@ -1994,6 +2265,67 @@ Term* BvRewriter::rewrite_app(
                 else r = sa >= sb;
             }
             return r ? th_.true_term() : th_.false_term();
+        }
+        // Conservative unsigned interval folding + leading-zero narrowing + wrap-around identities.
+        {
+            uint32_t pw = a->sort()->bitvec_width();
+            if (name == smtlib::BVULT || name == smtlib::BVULE ||
+                name == smtlib::BVUGT || name == smtlib::BVUGE) {
+                BigInt al, ah, bl, bh;
+                int budget_a = 64, budget_b = 64;
+                bv_unsigned_interval(a, pw, al, ah, 0, budget_a);
+                bv_unsigned_interval(b, pw, bl, bh, 0, budget_b);
+                if (name == smtlib::BVULT) {
+                    if (ah < bl) return th_.true_term();
+                    if (al >= bh) return th_.false_term();
+                } else if (name == smtlib::BVULE) {
+                    if (ah <= bl) return th_.true_term();
+                    if (al > bh) return th_.false_term();
+                } else if (name == smtlib::BVUGT) {
+                    if (al > bh) return th_.true_term();
+                    if (ah <= bl) return th_.false_term();
+                } else {
+                    if (al >= bh) return th_.true_term();
+                    if (ah < bl) return th_.false_term();
+                }
+                auto try_strip_cmp_const = [&](Term* x, Term* c_t, std::string_view cmp_op) -> Term* {
+                    if (!c_t->is_constant()) return nullptr;
+                    uint32_t iw = 0;
+                    Term* inner = strip_leading_zero_ext(x, iw);
+                    if (!inner || iw == 0 || iw >= pw) return nullptr;
+                    BigInt vc = bv_mask(c_t->as_const()->rational().numerator(), pw);
+                    if (vc >= cached_pow2(iw)) {
+                        bool is_lt_or_le = (cmp_op == smtlib::BVULT || cmp_op == smtlib::BVULE);
+                        return is_lt_or_le ? th_.true_term() : th_.false_term();
+                    }
+                    Sort* s2[2] = {inner->sort(), inner->sort()};
+                    return th_.term(th_.get_function(cmp_op, s2), inner, th_.bitvec_const(vc, iw));
+                };
+                if (Term* r = try_strip_cmp_const(a, b, name)) return r;
+                std::string_view flipped = (name == smtlib::BVULT) ? smtlib::BVUGT :
+                                           (name == smtlib::BVULE) ? smtlib::BVUGE :
+                                           (name == smtlib::BVUGT) ? smtlib::BVULT : smtlib::BVULE;
+                if (Term* r = try_strip_cmp_const(b, a, flipped)) return r;
+                auto try_add_self_cmp = [&](Term* x, Term* add_t, bool x_on_lhs) -> Term* {
+                    if (!add_t->is_application() || add_t->as_app()->function()->name() != smtlib::BVADD ||
+                        add_t->as_app()->num_params() != 2) return nullptr;
+                    auto* aa = add_t->as_app();
+                    Term* c_t = nullptr;
+                    if (aa->param(0) == x && aa->param(1)->is_constant()) c_t = aa->param(1);
+                    else if (aa->param(1) == x && aa->param(0)->is_constant()) c_t = aa->param(0);
+                    else return nullptr;
+                    BigInt cv = bv_mask(c_t->as_const()->rational().numerator(), pw);
+                    if (cv.is_zero()) return nullptr;
+                    BigInt thresh = cached_pow2(pw) - cv;
+                    Sort* s2[2] = {x->sort(), x->sort()};
+                    bool lt_side = (x_on_lhs && (name == smtlib::BVULT || name == smtlib::BVULE)) ||
+                                   (!x_on_lhs && (name == smtlib::BVUGT || name == smtlib::BVUGE));
+                    return th_.term(th_.get_function(lt_side ? smtlib::BVULT : smtlib::BVUGE, s2),
+                                    x, th_.bitvec_const(thresh, pw));
+                };
+                if (Term* r = try_add_self_cmp(a, b, true)) return r;
+                if (Term* r = try_add_self_cmp(b, a, false)) return r;
+            }
         }
         // Bitwuzla BV_ULT_CONCAT / BV_SLT_CONCAT / ZERO_EXTEND / SIGN_EXTEND prefix/suffix stripping!
         if (a->is_application() && b->is_application()) {

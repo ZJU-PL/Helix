@@ -1637,12 +1637,173 @@ static void test_bv_intro_pow2() {
     std::cout << "[PASS] test_bv_intro_pow2\n";
 }
 
+static void test_bv_phase1_rewrites() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) { std::cerr << "FAIL [bv_phase1_rewrites]: " << msg << "\n"; std::abort(); }
+    };
+    DefaultLogger silent;
+    silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
+#ifdef HELIX_HAS_CADICAL
+    constexpr std::string_view kBvBackend = "cadical";
+#else
+    constexpr std::string_view kBvBackend = "builtin";
+#endif
+
+    Theory th(Logics::value_of("QF_BV"));
+    bv::BvRewriter rw(th);
+    Sort* bv32 = th.get_bitvec_sort(32);
+    Sort* bv8 = th.get_bitvec_sort(8);
+    Sort* bv4 = th.get_bitvec_sort(4);
+    Sort* bv1 = th.get_bitvec_sort(1);
+    Sort* s32_2[2] = {bv32, bv32};
+    Sort* s8_2[2] = {bv8, bv8};
+    Sort* s4_2[2] = {bv4, bv4};
+    auto mk_zext = [&](uint32_t k, Term* t) -> Term* {
+        std::string ks = std::to_string(k);
+        std::array<std::string_view, 1> sv{ks};
+        std::array<Sort*, 1> s1{t->sort()};
+        return th.term(th.get_function_with_result(smtlib::ZERO_EXTEND, sv, nullptr, s1), t);
+    };
+    auto mk_ext = [&](Term* t, uint32_t hi, uint32_t lo) -> Term* {
+        std::string sh = std::to_string(hi), sl = std::to_string(lo);
+        std::array<std::string_view, 2> sv{sh, sl};
+        std::array<Sort*, 1> s1{t->sort()};
+        return th.term(th.get_function_with_result(smtlib::EXTRACT, sv, nullptr, s1), t);
+    };
+    auto mk_cat = [&](Term* hi, Term* lo) -> Term* {
+        Sort* sc[2] = {hi->sort(), lo->sort()};
+        return th.term(th.get_function(smtlib::CONCAT, sc), hi, lo);
+    };
+
+    Term* b0 = th.term(th.declare_fun("b0", {}, bv8));
+    Term* b1 = th.term(th.declare_fun("b1", {}, bv8));
+    Term* b2 = th.term(th.declare_fun("b2", {}, bv8));
+    Term* b3 = th.term(th.declare_fun("b3", {}, bv8));
+    Term* x8 = th.term(th.declare_fun("x8", {}, bv8));
+    Term* y8 = th.term(th.declare_fun("y8", {}, bv8));
+    Term* z8 = th.term(th.declare_fun("z8", {}, bv8));
+    Term* x32 = th.term(th.declare_fun("x32", {}, bv32));
+    Term* y32 = th.term(th.declare_fun("y32", {}, bv32));
+    Term* z32 = th.term(th.declare_fun("z32", {}, bv32));
+    Term* x4 = th.term(th.declare_fun("x4", {}, bv4));
+    Term* cbool = th.term(th.declare_fun("cbool", {}, th.bool_sort()));
+
+    // 1. N-ary disjoint-interval BVOR / BVADD -> zero-gate concat (4-byte little-endian load)
+    FunctionSymbol* or32 = th.get_function(smtlib::BVOR, s32_2);
+    FunctionSymbol* add32 = th.get_function(smtlib::BVADD, s32_2);
+    FunctionSymbol* shl32 = th.get_function(smtlib::BVSHL, s32_2);
+    Term* s0 = mk_zext(24, b0);
+    Term* s1 = th.term(shl32, mk_zext(24, b1), th.bitvec_const(BigInt(8), 32));
+    Term* s2 = th.term(shl32, mk_zext(24, b2), th.bitvec_const(BigInt(16), 32));
+    Term* s3 = th.term(shl32, mk_zext(24, b3), th.bitvec_const(BigInt(24), 32));
+    Term* want_cat = mk_cat(b3, mk_cat(b2, mk_cat(b1, b0)));
+    Term* or4 = th.term(or32, th.term(or32, s0, s1), th.term(or32, s2, s3));
+    Term* add4 = th.term(add32, th.term(add32, s0, s1), th.term(add32, s2, s3));
+    chk(rw.rewrite(or4, {}) == want_cat, "n-ary disjoint BVOR -> concat");
+    chk(rw.rewrite(add4, {}) == want_cat, "n-ary disjoint BVADD -> concat");
+    // Overlapping slices must NOT merge into concat.
+    Term* ov_s1 = th.term(shl32, mk_zext(24, b1), th.bitvec_const(BigInt(4), 32));
+    Term* ov_res = rw.rewrite(th.term(or32, s0, ov_s1), {});
+    chk(ov_res->is_application() && ov_res->as_app()->function()->name() != smtlib::CONCAT,
+        "overlapping BVOR must not merge to concat");
+
+    // 2. Recursive (= (bvand ...) all1) and (= (bvor ...) 0), symmetric const checks, low-bits mask, ite const
+    FunctionSymbol* and8 = th.get_function(smtlib::BVAND, s8_2);
+    FunctionSymbol* or8 = th.get_function(smtlib::BVOR, s8_2);
+    Term* all1_8 = th.bitvec_const(BigInt(255), 8);
+    Term* zero_8 = th.bitvec_const(BigInt(0), 8);
+    Term* nested_and_eq = th.mk_eq(th.term(and8, th.term(and8, x8, y8), th.term(and8, y8, z8)), all1_8);
+    Term* rw_and_eq = rw.rewrite(nested_and_eq, {});
+    chk(rw_and_eq->is_application() && rw_and_eq->as_app()->function()->name() == smtlib::AND &&
+            rw_and_eq->as_app()->num_params() == 3,
+        "recursive (= (bvand ...) all1) flattened and deduped");
+    Term* nested_or_eq = th.mk_eq(th.term(or8, th.term(or8, x8, y8), z8), zero_8);
+    Term* rw_or_eq = rw.rewrite(nested_or_eq, {});
+    chk(rw_or_eq->is_application() && rw_or_eq->as_app()->function()->name() == smtlib::AND &&
+            rw_or_eq->as_app()->num_params() == 3,
+        "recursive (= (bvor ...) 0) flattened");
+    chk(rw.rewrite(th.mk_eq(th.term(and8, th.bitvec_const(BigInt(0x0f), 8), x8), th.bitvec_const(BigInt(0x10), 8)), {})
+            == th.false_term(), "symmetric bvand param(0) const contradiction");
+    chk(rw.rewrite(th.mk_eq(th.term(or8, th.bitvec_const(BigInt(0x10), 8), x8), zero_8), {})
+            == th.false_term(), "symmetric bvor param(0) const contradiction");
+    Term* low_mask_eq = rw.rewrite(th.mk_eq(th.term(and8, x8, th.bitvec_const(BigInt(0x07), 8)), zero_8), {});
+    chk(low_mask_eq == th.mk_eq(mk_ext(x8, 2, 0), th.bitvec_const(BigInt(0), 3)),
+        "low-bits mask narrowing (= (bvand x 7) 0)");
+    Term* nonlow_mask_eq = rw.rewrite(th.mk_eq(th.term(and8, x8, th.bitvec_const(BigInt(0x05), 8)), zero_8), {});
+    chk(nonlow_mask_eq->as_app()->param(0)->as_app()->function()->name() == smtlib::BVAND,
+        "non-low-bits mask must not narrow");
+    Term* ite_same = th.mk_eq(th.mk_ite(cbool, th.bitvec_const(BigInt(1), 1), th.bitvec_const(BigInt(1), 1)),
+                              th.bitvec_const(BigInt(1), 1));
+    chk(rw.rewrite(ite_same, {}) == th.true_term(), "(= (ite c 1 1) 1) -> true");
+
+    // 3. Conservative unsigned interval folding + leading-zero narrowing
+    Term* zx8 = mk_zext(24, x8);
+    chk(rw.rewrite(th.term(th.get_function(smtlib::BVULT, s32_2), zx8, th.bitvec_const(BigInt(300), 32)), {})
+            == th.true_term(), "bvult zero_extend < 300 -> true");
+    chk(rw.rewrite(th.term(th.get_function(smtlib::BVUGE, s32_2), zx8, th.bitvec_const(BigInt(300), 32)), {})
+            == th.false_term(), "bvuge zero_extend >= 300 -> false");
+    chk(rw.rewrite(th.term(th.get_function(smtlib::BVULT, s32_2), zx8, th.bitvec_const(BigInt(10), 32)), {})
+            == th.term(th.get_function(smtlib::BVULT, s8_2), x8, th.bitvec_const(BigInt(10), 8)),
+        "bvult zero_extend < 10 narrowed to 8-bit");
+    Term* lshr_zx = th.term(th.get_function(smtlib::BVLSHR, s32_2), zx8, th.bitvec_const(BigInt(8), 32));
+    chk(rw.rewrite(th.term(th.get_function(smtlib::BVULT, s32_2), lshr_zx, th.bitvec_const(BigInt(1), 32)), {})
+            == th.true_term(), "bvult (lshr (zext x8) 8) 1 -> true");
+
+    // 4. Exhaustive 4-bit soundness check for wrap-around self-add comparisons
+    {
+        bv::BvTheory chk_t(th, silent);
+        FunctionSymbol* add4f = th.get_function(smtlib::BVADD, s4_2);
+        const char* cmps[] = {smtlib::BVULT, smtlib::BVULE, smtlib::BVUGT, smtlib::BVUGE};
+        for (uint32_t c : {1u, 3u, 8u, 15u}) {
+            Term* ct = th.bitvec_const(BigInt(c), 4);
+            Term* xp = th.term(add4f, x4, ct);
+            for (const char* cmp : cmps) {
+                FunctionSymbol* cf = th.get_function(cmp, s4_2);
+                for (int swap = 0; swap < 2; ++swap) {
+                    Term* orig = swap ? th.term(cf, xp, x4) : th.term(cf, x4, xp);
+                    Term* simp = rw.rewrite(orig, {});
+                    chk_t.reset();
+                    chk(chk_t.solve(std::vector<Term*>{th.mk_distinct(std::array<Term*, 2>{orig, simp})},
+                                    {}, kBvBackend) == bv::BvResult::UNSAT,
+                        "wrap-around self-add cmp soundness");
+                }
+            }
+        }
+    }
+
+    // 5. BVSUB expansion inside BVADD (QF_ABV/scrambled362704 pattern)
+    FunctionSymbol* sub32 = th.get_function(smtlib::BVSUB, s32_2);
+    Term* four32 = th.bitvec_const(BigInt(4), 32);
+    chk(rw.rewrite(th.term(add32, four32, th.term(sub32, x32, four32)), {}) == x32,
+        "(bvadd 4 (bvsub x 4)) -> x");
+    chk(rw.rewrite(th.term(add32, y32, th.term(sub32, x32, y32)), {}) == x32,
+        "(bvadd y (bvsub x y)) -> x");
+    Term* unsimp = rw.rewrite(th.term(add32, y32, th.term(sub32, x32, z32)), {});
+    chk(unsimp->is_application() && unsimp->as_app()->function()->name() == smtlib::BVADD &&
+            (unsimp->as_app()->param(0)->as_app()->function()->name() == smtlib::BVSUB ||
+             unsimp->as_app()->param(1)->as_app()->function()->name() == smtlib::BVSUB),
+        "non-cancelling (bvadd y (bvsub x z)) keeps BVSUB DAG node");
+
+    // 6. Top-level AND re-flattening triggers chained substitution inside BvTheory
+    {
+        bv::BvTheory bvt(th, silent);
+        Term* eq_and = th.mk_eq(th.term(and8, x8, y8), all1_8);
+        Term* bad = th.mk_distinct(std::array<Term*, 2>{x8, y8});
+        chk(bvt.solve(std::vector<Term*>{eq_and, bad}, {}, kBvBackend) == bv::BvResult::UNSAT,
+            "reflatten (= (bvand x y) all1) -> subst -> UNSAT");
+        (void)bv1;
+    }
+
+    std::cout << "[PASS] test_bv_phase1_rewrites\n";
+}
+
 int main() {
     test_bv_four_phases();
     test_bv_merge_table();
     test_bv_array_model_and_lshr_regressions();
     test_bv_ashr_core_routing_and_const_regressions();
     test_bv_intro_pow2();
+    test_bv_phase1_rewrites();
     std::cout << "All bv tests passed!\n";
     return 0;
 }
