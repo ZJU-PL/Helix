@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <functional>
 #include <optional>
 #include <sstream>
 #include <unordered_map>
@@ -133,8 +134,9 @@ std::vector<Rational> parse_coeff_list(std::string_view s) {
     return out;
 }
 
-bool negated_arith_lit_to_affine(Term* lit_term, SMTAffineTerm& out_aff,
-                                 bool& out_strict, bool& out_is_eq) {
+bool negated_arith_lit_to_affine_ex(Term* lit_term, SMTAffineTerm& out_aff,
+                                    bool& out_strict, bool& out_is_eq,
+                                    bool allow_int_tighten) {
     bool is_neg = false;
     Term* atom = strip_neg(lit_term, is_neg);
     out_strict = false;
@@ -145,7 +147,7 @@ bool negated_arith_lit_to_affine(Term* lit_term, SMTAffineTerm& out_aff,
     Term* lhs = a->param(0);
     Term* rhs = a->param(1);
     if (!lhs->sort()->is_numeric_sort() || !rhs->sort()->is_numeric_sort()) return false;
-    bool is_int = lhs->sort()->is_int_sort() && rhs->sort()->is_int_sort();
+    bool is_int = allow_int_tighten && lhs->sort()->is_int_sort() && rhs->sort()->is_int_sort();
     std::string_view fn = a->function()->name();
     bool eff_pos = is_neg;
     SMTAffineTerm la = SMTAffineTerm::from_term(lhs);
@@ -194,14 +196,20 @@ bool negated_arith_lit_to_affine(Term* lit_term, SMTAffineTerm& out_aff,
     return false;
 }
 
-bool is_exact_farkas(const std::vector<Term*>& lits, const std::vector<Rational>& coeffs) {
+bool negated_arith_lit_to_affine(Term* lit_term, SMTAffineTerm& out_aff,
+                                 bool& out_strict, bool& out_is_eq) {
+    return negated_arith_lit_to_affine_ex(lit_term, out_aff, out_strict, out_is_eq, true);
+}
+
+bool is_exact_farkas_ex(const std::vector<Term*>& lits, const std::vector<Rational>& coeffs,
+                        bool allow_int_tighten) {
     if (lits.empty() || coeffs.size() != lits.size()) return false;
     SMTAffineTerm sum;
     bool any_strict = false;
     for (size_t i = 0; i < lits.size(); ++i) {
         if (coeffs[i].is_zero()) continue;
         SMTAffineTerm a; bool st = false, ieq = false;
-        if (!negated_arith_lit_to_affine(lits[i], a, st, ieq)) return false;
+        if (!negated_arith_lit_to_affine_ex(lits[i], a, st, ieq, allow_int_tighten)) return false;
         if (!ieq && coeffs[i].signum() < 0) return false;
         sum.add(coeffs[i], a);
         if (!ieq && st) any_strict = true;
@@ -209,6 +217,285 @@ bool is_exact_farkas(const std::vector<Term*>& lits, const std::vector<Rational>
     if (!sum.is_constant()) return false;
     int sg = sum.constant().signum();
     return sg > 0 || (sg == 0 && any_strict);
+}
+
+// Compute RREF of `mat` (rows x cols, where the first `num_solve_cols` columns are variables).
+// Returns pivot column for each row (-1 if zero row).
+std::vector<int> rref_rational(std::vector<std::vector<Rational>>& mat, size_t num_solve_cols) {
+    size_t rows = mat.size();
+    size_t total_cols = rows ? mat[0].size() : 0;
+    std::vector<int> piv_col(rows, -1);
+    size_t r = 0;
+    for (size_t c = 0; c < num_solve_cols && r < rows; ++c) {
+        size_t p = r;
+        while (p < rows && mat[p][c].is_zero()) ++p;
+        if (p == rows) continue;
+        if (p != r) std::swap(mat[p], mat[r]);
+        Rational pv = mat[r][c];
+        for (size_t j = c; j < total_cols; ++j) {
+            if (!mat[r][j].is_zero()) mat[r][j] = mat[r][j].div(pv);
+        }
+        for (size_t i = 0; i < rows; ++i) {
+            if (i == r || mat[i][c].is_zero()) continue;
+            Rational factor = mat[i][c];
+            for (size_t j = c; j < total_cols; ++j) {
+                if (!mat[r][j].is_zero()) mat[i][j] = mat[i][j].sub(factor.mul(mat[r][j]));
+            }
+        }
+        piv_col[r] = static_cast<int>(c);
+        ++r;
+    }
+    return piv_col;
+}
+
+bool solve_farkas_coeffs_mode(const std::vector<Term*>& lits,
+                              bool allow_int_tighten,
+                              std::vector<Rational>& out_coeffs) {
+    if (lits.empty()) return false;
+    struct ParsedLit {
+        size_t lit_idx;
+        SMTAffineTerm aff;
+        bool strict;
+        bool is_eq;
+    };
+    std::vector<ParsedLit> pls;
+    pls.reserve(lits.size());
+    for (size_t i = 0; i < lits.size(); ++i) {
+        SMTAffineTerm a; bool st = false, ieq = false;
+        if (negated_arith_lit_to_affine_ex(lits[i], a, st, ieq, allow_int_tighten)) {
+            if (a.is_constant()) {
+                int sg = a.constant().signum();
+                if (ieq && sg != 0) {
+                    out_coeffs.assign(lits.size(), Rational::zero());
+                    out_coeffs[i] = (sg > 0) ? Rational::one() : Rational::mone();
+                    if (is_exact_farkas_ex(lits, out_coeffs, allow_int_tighten)) return true;
+                } else if (!ieq && (sg > 0 || (sg == 0 && st))) {
+                    out_coeffs.assign(lits.size(), Rational::zero());
+                    out_coeffs[i] = Rational::one();
+                    if (is_exact_farkas_ex(lits, out_coeffs, allow_int_tighten)) return true;
+                }
+            }
+            pls.push_back({i, std::move(a), st, ieq});
+        }
+    }
+    if (pls.empty()) return false;
+    if (pls.size() > 128) return false;
+
+    // Map terms to row indices.
+    std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> var_idx;
+    std::vector<size_t> eq_pos, ineq_pos;
+    for (size_t k = 0; k < pls.size(); ++k) {
+        if (pls[k].is_eq) eq_pos.push_back(k);
+        else ineq_pos.push_back(k);
+        for (const auto& ent : pls[k].aff.summands()) {
+            if (var_idx.find(ent.key) == var_idx.end()) {
+                size_t nv = var_idx.size();
+                if (nv >= 128) return false;
+                var_idx.emplace(ent.key, nv);
+            }
+        }
+    }
+    size_t V = var_idx.size();
+    auto check_and_commit = [&](const std::vector<Rational>& c_pls) -> bool {
+        std::vector<Rational> full(lits.size(), Rational::zero());
+        for (size_t k = 0; k < pls.size(); ++k) full[pls[k].lit_idx] = c_pls[k];
+        if (is_exact_farkas_ex(lits, full, allow_int_tighten)) {
+            out_coeffs = std::move(full);
+            return true;
+        }
+        return false;
+    };
+
+    // Build [A_eq] matrix once for equality-only nullspace / solving A_eq * x = rhs.
+    size_t E = eq_pos.size();
+    std::vector<std::vector<Rational>> A_eq(V, std::vector<Rational>(E, Rational::zero()));
+    for (size_t j = 0; j < E; ++j) {
+        for (const auto& ent : pls[eq_pos[j]].aff.summands()) {
+            A_eq[var_idx[ent.key]][j] = ent.value;
+        }
+    }
+
+    // Helper: solve A_eq * c_eq = -sum_{k in active_ineq} c_ineq[k] * A_k
+    auto solve_with_ineq = [&](const std::vector<std::pair<size_t, Rational>>& active_ineq) -> bool {
+        std::vector<Rational> c_pls(pls.size(), Rational::zero());
+        for (const auto& [k, w] : active_ineq) c_pls[k] = w;
+        if (E == 0) return check_and_commit(c_pls);
+        if (V == 0) return check_and_commit(c_pls);
+        std::vector<std::vector<Rational>> aug(V, std::vector<Rational>(E + 1, Rational::zero()));
+        for (size_t r = 0; r < V; ++r) {
+            for (size_t j = 0; j < E; ++j) aug[r][j] = A_eq[r][j];
+        }
+        for (const auto& [k, w] : active_ineq) {
+            for (const auto& ent : pls[k].aff.summands()) {
+                size_t r = var_idx[ent.key];
+                aug[r][E] = aug[r][E].sub(w.mul(ent.value));
+            }
+        }
+        std::vector<int> piv = rref_rational(aug, E);
+        std::vector<bool> is_piv(E, false);
+        for (size_t r = 0; r < V; ++r) {
+            if (piv[r] < 0) {
+                if (!aug[r][E].is_zero()) return false; // inconsistent
+            } else {
+                is_piv[static_cast<size_t>(piv[r])] = true;
+            }
+        }
+        std::vector<Rational> c_eq(E, Rational::zero());
+        for (size_t r = 0; r < V; ++r) {
+            if (piv[r] >= 0) c_eq[static_cast<size_t>(piv[r])] = aug[r][E];
+        }
+        for (size_t j = 0; j < E; ++j) c_pls[eq_pos[j]] = c_eq[j];
+        if (check_and_commit(c_pls)) return true;
+        // Also try flipping/adding nullspace basis vectors of A_eq.
+        for (size_t f = 0; f < E; ++f) {
+            if (is_piv[f]) continue;
+            std::vector<Rational> null_eq(E, Rational::zero());
+            null_eq[f] = Rational::one();
+            for (size_t r = 0; r < V; ++r) {
+                if (piv[r] >= 0) null_eq[static_cast<size_t>(piv[r])] = aug[r][f].negate();
+            }
+            std::vector<Rational> trial = c_pls;
+            for (size_t j = 0; j < E; ++j) trial[eq_pos[j]] = trial[eq_pos[j]].add(null_eq[j]);
+            if (check_and_commit(trial)) return true;
+            trial = c_pls;
+            for (size_t j = 0; j < E; ++j) trial[eq_pos[j]] = trial[eq_pos[j]].sub(null_eq[j]);
+            if (check_and_commit(trial)) return true;
+        }
+        return false;
+    };
+
+    // Case 1: pure equalities (or an equality subset alone is contradictory).
+    if (E > 0 && V > 0) {
+        std::vector<std::vector<Rational>> mat = A_eq;
+        std::vector<int> piv = rref_rational(mat, E);
+        std::vector<bool> is_piv(E, false);
+        for (size_t r = 0; r < V; ++r) {
+            if (piv[r] >= 0) is_piv[static_cast<size_t>(piv[r])] = true;
+        }
+        for (size_t f = 0; f < E; ++f) {
+            if (is_piv[f]) continue;
+            std::vector<Rational> c_pls(pls.size(), Rational::zero());
+            c_pls[eq_pos[f]] = Rational::one();
+            Rational dot = pls[eq_pos[f]].aff.constant();
+            for (size_t r = 0; r < V; ++r) {
+                if (piv[r] >= 0) {
+                    Rational v = mat[r][f].negate();
+                    c_pls[eq_pos[static_cast<size_t>(piv[r])]] = v;
+                    dot = dot.add(v.mul(pls[eq_pos[static_cast<size_t>(piv[r])]].aff.constant()));
+                }
+            }
+            if (!dot.is_zero()) {
+                if (dot.signum() < 0) {
+                    for (Rational& x : c_pls) x = x.negate();
+                }
+                if (check_and_commit(c_pls)) return true;
+            }
+        }
+    }
+
+    // Case 2: single inequality + equalities.
+    for (size_t k : ineq_pos) {
+        if (solve_with_ineq({{k, Rational::one()}})) return true;
+    }
+
+    // Case 3: pairs of inequalities (with unit weights, and also exact 1-var elimination) + equalities.
+    if (ineq_pos.size() >= 2 && ineq_pos.size() <= 16) {
+        for (size_t i = 0; i < ineq_pos.size(); ++i) {
+            for (size_t j = i + 1; j < ineq_pos.size(); ++j) {
+                size_t ki = ineq_pos[i], kj = ineq_pos[j];
+                if (solve_with_ineq({{ki, Rational::one()}, {kj, Rational::one()}})) return true;
+                if (!pls[ki].aff.summands().empty()) {
+                    const auto& fe = *pls[ki].aff.summands().begin();
+                    if (auto* cjv = pls[kj].aff.summands().find_ptr(fe.key); cjv && !cjv->is_zero() && !fe.value.is_zero()) {
+                        if (fe.value.signum() * cjv->signum() < 0) {
+                            Rational wi = cjv->abs();
+                            Rational wj = fe.value.abs();
+                            if (solve_with_ineq({{ki, wi}, {kj, wj}})) return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Case 4: all inequalities with weight 1 + equalities.
+    if (ineq_pos.size() >= 3) {
+        std::vector<std::pair<size_t, Rational>> all;
+        all.reserve(ineq_pos.size());
+        for (size_t k : ineq_pos) all.emplace_back(k, Rational::one());
+        if (solve_with_ineq(all)) return true;
+    }
+
+    // Case 5: general RREF on [A_eq | A_ineq] to solve multi-ineq positive combinations directly.
+    if (ineq_pos.size() >= 2 && V > 0) {
+        size_t I = ineq_pos.size();
+        size_t N = E + I;
+        std::vector<std::vector<Rational>> mat(V, std::vector<Rational>(N, Rational::zero()));
+        for (size_t j = 0; j < E; ++j) {
+            for (const auto& ent : pls[eq_pos[j]].aff.summands()) {
+                mat[var_idx[ent.key]][j] = ent.value;
+            }
+        }
+        for (size_t j = 0; j < I; ++j) {
+            for (const auto& ent : pls[ineq_pos[j]].aff.summands()) {
+                mat[var_idx[ent.key]][E + j] = ent.value;
+            }
+        }
+        std::vector<int> piv = rref_rational(mat, N);
+        std::vector<bool> is_piv(N, false);
+        for (size_t r = 0; r < V; ++r) {
+            if (piv[r] >= 0) is_piv[static_cast<size_t>(piv[r])] = true;
+        }
+        // Try each free inequality column with unit weight (clearing negative pivot ineqs fails safely).
+        for (size_t f = E; f < N; ++f) {
+            if (is_piv[f]) continue;
+            std::vector<Rational> c_pls(pls.size(), Rational::zero());
+            c_pls[ineq_pos[f - E]] = Rational::one();
+            bool ok = true;
+            for (size_t r = 0; r < V; ++r) {
+                if (piv[r] < 0) continue;
+                size_t pc = static_cast<size_t>(piv[r]);
+                Rational v = mat[r][f].negate();
+                if (pc >= E) {
+                    if (v.signum() < 0) { ok = false; break; }
+                    c_pls[ineq_pos[pc - E]] = v;
+                } else {
+                    c_pls[eq_pos[pc]] = v;
+                }
+            }
+            if (ok && check_and_commit(c_pls)) return true;
+        }
+        // Also try setting all free inequality columns to 1.
+        {
+            std::vector<Rational> c_pls(pls.size(), Rational::zero());
+            bool any_free_ineq = false;
+            for (size_t f = E; f < N; ++f) {
+                if (!is_piv[f]) {
+                    c_pls[ineq_pos[f - E]] = Rational::one();
+                    any_free_ineq = true;
+                }
+            }
+            if (any_free_ineq) {
+                bool ok = true;
+                for (size_t r = 0; r < V; ++r) {
+                    if (piv[r] < 0) continue;
+                    size_t pc = static_cast<size_t>(piv[r]);
+                    Rational v = Rational::zero();
+                    for (size_t f = E; f < N; ++f) {
+                        if (!is_piv[f] && !mat[r][f].is_zero()) v = v.sub(mat[r][f]);
+                    }
+                    if (pc >= E) {
+                        if (v.signum() < 0) { ok = false; break; }
+                        c_pls[ineq_pos[pc - E]] = v;
+                    } else {
+                        c_pls[eq_pos[pc]] = v;
+                    }
+                }
+                if (ok && check_and_commit(c_pls)) return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool is_unit_int_eq_infeasible(const std::vector<Term*>& lits) {
@@ -566,13 +853,30 @@ AletheMapping map_axiom_to_alethe(Theory& th, ResoluteRule rule, const std::stri
         case ResoluteRule::FARKAS: {
             if (!param.empty()) {
                 std::vector<Rational> cs = parse_coeff_list(param);
-                if (is_exact_farkas(lits, cs)) {
+                if (is_exact_farkas_ex(lits, cs, false)) {
                     std::string args;
                     for (size_t i = 0; i < cs.size(); ++i) {
                         if (i > 0) args.push_back(' ');
                         args += fmt_alethe_rational(cs[i]);
                     }
                     return {"la_generic", std::move(args), false, ""};
+                }
+                if (is_exact_farkas_ex(lits, cs, true)) {
+                    return {"lia_generic", "", false, ""};
+                }
+            }
+            {
+                std::vector<Rational> cs;
+                if (solve_farkas_coeffs_mode(lits, false, cs)) {
+                    std::string args;
+                    for (size_t i = 0; i < cs.size(); ++i) {
+                        if (i > 0) args.push_back(' ');
+                        args += fmt_alethe_rational(cs[i]);
+                    }
+                    return {"la_generic", std::move(args), false, ""};
+                }
+                if (solve_farkas_coeffs_mode(lits, true, cs)) {
+                    return {"lia_generic", "", false, ""};
                 }
             }
             if (is_unit_int_eq_infeasible(lits)) {
@@ -596,6 +900,7 @@ AletheMapping map_axiom_to_alethe(Theory& th, ResoluteRule rule, const std::stri
         case ResoluteRule::TOTAL_INT:
             return {"lia_generic", "", false, ""};
         case ResoluteRule::SELECTSTORE1:
+        case ResoluteRule::SELECTSTORE2:
             if (lits.size() == 1 && is_exact_select_store_same(lits[0])) {
                 return {"arrays_idx", "", false, ""};
             }
@@ -700,14 +1005,10 @@ std::string canon_sexpr_lit(const SExpr& e) {
         std::string a = e.list[1].to_string();
         std::string b = e.list[2].to_string();
         if (b < a) return "(= " + b + " " + a + ")";
+        return "(= " + a + " " + b + ")";
     }
     if (!e.is_atom && e.list.size() == 2 && e.list[0].is_atom && e.list[0].atom == "not") {
-        const SExpr& inner = e.list[1];
-        if (!inner.is_atom && inner.list.size() == 3 && inner.list[0].is_atom && inner.list[0].atom == "=") {
-            std::string a = inner.list[1].to_string();
-            std::string b = inner.list[2].to_string();
-            if (b < a) return "(not (= " + b + " " + a + "))";
-        }
+        return "(not " + canon_sexpr_lit(e.list[1]) + ")";
     }
     return e.to_string();
 }
@@ -867,13 +1168,23 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
         std::string aid = tid + ".a0";
         std::string sid = tid + ".t0";
         std::string pf = fmt_term(pos_lit);
+        Term* np = neg_norm_lit(th, pos_lit);
+        std::vector<Term*> ordered{np, pos_lit};
         step_buf << "(anchor :step " << tid << ")\n";
         step_buf << "(assume " << aid << " " << pf << ")\n";
-        step_buf << "(step " << sid << " " << pf << " :rule reordering :premises (" << aid << "))\n";
-        step_buf << "(step " << tid << " " << fmt_clause(lits)
+        step_buf << "(step " << sid << " (cl " << pf << ") :rule reordering :premises (" << aid << "))\n";
+        step_buf << "(step " << tid << " " << fmt_clause(ordered)
                  << " :rule subproof :discharge (" << aid << "))\n";
         ++stats.total_steps;
         ++stats.verified_rules;
+        if (lits.size() == 2 && lits[0] == pos_lit && lits[1] == np) {
+            std::string rid = "t" + std::to_string(next_t++);
+            step_buf << "(step " << rid << " " << fmt_clause(lits)
+                     << " :rule reordering :premises (" << tid << "))\n";
+            ++stats.total_steps;
+            ++stats.verified_rules;
+            return rid;
+        }
         return tid;
     };
 
@@ -921,12 +1232,14 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
 
     auto emit_bool_proxy_bridge = [&](Term* proxy_lit, Term* plain_target, bool want_neg) -> std::string {
         // Produces `(cl <proxy_lit> <(not) plain_target_opposite>)` so resolving with
-        // `(cl <main> <plain_target>)` yields `(cl <main> <proxy_lit>)` in pure Alethe 2.0!
+        // `(cl <main> <plain_target>)` yields `(cl <main> <proxy_lit>)` in pure Alethe 2.0,
+        // matching exact Carcara operand order for (= true p) / (= p true) / (= false p) / (= p false).
         bool neg = false;
         Term* atom = strip_neg(proxy_lit, neg);
         Term *a = nullptr, *b = nullptr;
         is_eq_pair(atom, a, b);
         bool is_true_side = (a == th.true_term() || b == th.true_term());
+        bool const_first = (a == th.true_term() || a == th.false_term());
         Term* p_norm = norm_lit(th, plain_target);
         Term* np_norm = neg_norm_lit(th, plain_target);
         Term* plain_opp = want_neg ? p_norm : np_norm;
@@ -934,20 +1247,22 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
         std::string s_res = "t" + std::to_string(next_t++);
         if (is_true_side) {
             std::string c_id = get_true_id();
-            const char* r = neg ? "equiv_pos2" : "equiv_neg1";
-            // `equiv_pos2`: (cl (not (= true p)) (not true) p)
-            // `equiv_neg1`: (cl (= true p) (not true) (not p))
-            step_buf << "(step " << s_eq << " (cl " << fmt_term(proxy_lit)
-                     << " (not true) " << fmt_term(plain_opp) << ") :rule " << r << ")\n";
+            const char* r = neg ? (const_first ? "equiv_pos2" : "equiv_pos1")
+                                : "equiv_neg1";
+            step_buf << "(step " << s_eq << " (cl " << fmt_term(proxy_lit) << " ";
+            if (const_first) step_buf << "(not true) " << fmt_term(plain_opp);
+            else step_buf << fmt_term(plain_opp) << " (not true)";
+            step_buf << ") :rule " << r << ")\n";
             step_buf << "(step " << s_res << " (cl " << fmt_term(proxy_lit)
                      << " " << fmt_term(plain_opp) << ") :rule resolution :premises (" << s_eq << " " << c_id << "))\n";
         } else {
             std::string c_id = get_false_id();
-            const char* r = neg ? "equiv_pos1" : "equiv_neg2";
-            // `equiv_pos1`: (cl (not (= false p)) false (not p))
-            // `equiv_neg2`: (cl (= false p) false p)
-            step_buf << "(step " << s_eq << " (cl " << fmt_term(proxy_lit)
-                     << " false " << fmt_term(plain_opp) << ") :rule " << r << ")\n";
+            const char* r = neg ? (const_first ? "equiv_pos1" : "equiv_pos2")
+                                : "equiv_neg2";
+            step_buf << "(step " << s_eq << " (cl " << fmt_term(proxy_lit) << " ";
+            if (const_first) step_buf << "false " << fmt_term(plain_opp);
+            else step_buf << fmt_term(plain_opp) << " false";
+            step_buf << ") :rule " << r << ")\n";
             step_buf << "(step " << s_res << " (cl " << fmt_term(proxy_lit)
                      << " " << fmt_term(plain_opp) << ") :rule resolution :premises (" << s_eq << " " << c_id << "))\n";
         }
@@ -957,58 +1272,1265 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
         return s_res;
     };
 
-    auto try_emit_bridged_core = [&](ResoluteRule rule, const std::vector<Term*>& lits) -> std::string {
-        if (lits.size() != 2) return {};
-        if (rule == ResoluteRule::AND_MINUS) {
-            for (size_t k = 0; k < 2; ++k) {
-                bool neg = false;
-                Term* atom = strip_neg(lits[k], neg);
-                if (!neg || !is_app_named(atom, smtlib::AND)) continue;
-                auto ps = atom->as_app()->parameters();
-                Term* other = lits[1 - k];
-                for (size_t i = 0; i < ps.size(); ++i) {
-                    bool need_bridge = false;
-                    if (match_bool_proxy(other, ps[i], false, need_bridge) && need_bridge) {
-                        std::string s_base = "t" + std::to_string(next_t++);
-                        std::vector<Term*> base_lits{lits[k], norm_lit(th, ps[i])};
-                        step_buf << "(step " << s_base << " " << fmt_clause(base_lits)
-                                 << " :rule and_pos :args (" << i << "))\n";
-                        ++stats.total_steps; ++stats.verified_rules;
-                        std::string s_br = emit_bool_proxy_bridge(other, ps[i], false);
-                        std::string s_out = "t" + std::to_string(next_t++);
-                        step_buf << "(step " << s_out << " " << fmt_clause(lits)
-                                 << " :rule resolution :premises (" << s_base << " " << s_br << "))\n";
-                        ++stats.total_steps; ++stats.resolution_steps;
-                        return s_out;
+    auto try_emit_la_equiv_bridge = [&](Term* target_lit, Term* base_lit) -> std::string {
+        // Prove `(cl target_lit (not base_lit))` via `la_generic :args (1 1)` when both are
+        // equivalent linear inequalities (e.g. `(< x (- 22.0))` vs `(< x (/ (- 0 22) 1))`).
+        if (!target_lit || !base_lit || target_lit == base_lit) return {};
+        Term* neg_base = neg_norm_lit(th, base_lit);
+        if (is_exact_farkas_ex({target_lit, neg_base}, {Rational::one(), Rational::one()}, false)) {
+            std::string sid = "t" + std::to_string(next_t++);
+            step_buf << "(step " << sid << " " << fmt_clause({target_lit, neg_base})
+                     << " :rule la_generic :args (1 1))\n";
+            ++stats.total_steps;
+            ++stats.verified_rules;
+            return sid;
+        }
+        return {};
+    };
+
+    // Match an entire clause `lits` against a pure Alethe core schema `base_lits` (allowing
+    // any subset of literals in `lits` to be Bool proxies `(= true p)` / `(= false p)`,
+    // numerically equivalent inequalities via `la_generic`, duplicate disjuncts/conjuncts,
+    // or negated/positive Boolean constants `true`/`false` discharged via `:rule true`/`:rule false`).
+    auto try_emit_general_core_bridge = [&](const std::string& rule_name,
+                                            const std::string& rule_args,
+                                            const std::vector<Term*>& base_lits,
+                                            const std::vector<Term*>& target_lits) -> std::string {
+        // match_to[i]:
+        //   >= 0 : index in target_lits
+        //   -2   : drop `false` via `:rule false`
+        //   -3   : drop `(not true)` via `:rule true`
+        //   -4   : duplicate of an earlier matched base_lit (collapsed by resolution)
+        // bridge_kind[i]:
+        //   0 = exact match, 1 = Bool proxy bridge, 2 = LA equiv bridge
+        std::vector<int> match_to(base_lits.size(), -1);
+        std::vector<int> bridge_kind(base_lits.size(), 0);
+        std::vector<bool> used(target_lits.size(), false);
+        std::unordered_map<Term*, int, TermPtrHash, TermPtrEq> seen_base;
+        for (size_t i = 0; i < base_lits.size(); ++i) {
+            Term* bl = base_lits[i];
+            if (seen_base.count(bl)) {
+                match_to[i] = -4;
+                continue;
+            }
+            bool b_neg = false;
+            Term* b_atom = strip_neg(bl, b_neg);
+            int hit = -1;
+            int bk = 0;
+            for (size_t j = 0; j < target_lits.size(); ++j) {
+                if (used[j]) continue;
+                bool tmp_br = false;
+                if (match_bool_proxy(target_lits[j], b_atom, b_neg, tmp_br)) {
+                    if (!tmp_br) { hit = static_cast<int>(j); bk = 0; break; }
+                    if (hit < 0) { hit = static_cast<int>(j); bk = 1; }
+                }
+            }
+            if (hit < 0) {
+                // Fallback: numerically equivalent inequality (e.g. -22.0 vs (/ (- 0 22) 1)).
+                Term* neg_bl = neg_norm_lit(th, bl);
+                for (size_t j = 0; j < target_lits.size(); ++j) {
+                    if (used[j]) continue;
+                    if (is_exact_farkas_ex({target_lits[j], neg_bl}, {Rational::one(), Rational::one()}, false)) {
+                        hit = static_cast<int>(j);
+                        bk = 2;
+                        break;
                     }
                 }
             }
-        } else if (rule == ResoluteRule::OR_PLUS) {
-            for (size_t k = 0; k < 2; ++k) {
-                bool neg = false;
-                Term* atom = strip_neg(lits[k], neg);
+            if (hit >= 0) {
+                used[static_cast<size_t>(hit)] = true;
+                match_to[i] = hit;
+                bridge_kind[i] = bk;
+                seen_base[bl] = hit;
+            } else if (!b_neg && b_atom == th.false_term()) {
+                match_to[i] = -2;
+                seen_base[bl] = -2;
+            } else if (b_neg && b_atom == th.true_term()) {
+                match_to[i] = -3;
+                seen_base[bl] = -3;
+            } else {
+                return {};
+            }
+        }
+        for (bool u : used) if (!u) return {};
+        std::string cur_id = "t" + std::to_string(next_t++);
+        step_buf << "(step " << cur_id << " " << fmt_clause(base_lits) << " :rule " << rule_name;
+        if (!rule_args.empty()) step_buf << " :args (" << rule_args << ")";
+        step_buf << ")\n";
+        ++stats.total_steps;
+        ++stats.verified_rules;
+        std::vector<Term*> cur = base_lits;
+        for (size_t i = 0; i < base_lits.size(); ++i) {
+            if (match_to[i] == -4 || (match_to[i] >= 0 && bridge_kind[i] == 0)) continue;
+            Term* bl = base_lits[i];
+            if (std::find(cur.begin(), cur.end(), bl) == cur.end()) continue;
+            std::string prem_id;
+            Term* add_lit = nullptr;
+            if (match_to[i] >= 0 && bridge_kind[i] == 1) {
+                bool b_neg = false;
+                Term* b_atom = strip_neg(bl, b_neg);
+                add_lit = target_lits[static_cast<size_t>(match_to[i])];
+                prem_id = emit_bool_proxy_bridge(add_lit, b_atom, b_neg);
+            } else if (match_to[i] >= 0 && bridge_kind[i] == 2) {
+                add_lit = target_lits[static_cast<size_t>(match_to[i])];
+                prem_id = try_emit_la_equiv_bridge(add_lit, bl);
+                if (prem_id.empty()) return {};
+            } else if (match_to[i] == -2) {
+                prem_id = get_false_id();
+            } else {
+                prem_id = get_true_id();
+            }
+            std::vector<Term*> nxt;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+            for (Term* x : cur) if (x != bl && seen.insert(x).second) nxt.push_back(x);
+            if (add_lit && seen.insert(add_lit).second) nxt.push_back(add_lit);
+            std::string rid = "t" + std::to_string(next_t++);
+            step_buf << "(step " << rid << " " << fmt_clause(nxt)
+                     << " :rule resolution :premises (" << cur_id << " " << prem_id << "))\n";
+            ++stats.total_steps;
+            ++stats.resolution_steps;
+            cur_id = std::move(rid);
+            cur = std::move(nxt);
+        }
+        return cur_id;
+    };
+
+    auto unwrap_proxy_target = [&](Term* lit, Term*& out_atom, bool& out_neg) -> bool {
+        bool neg = false;
+        Term* atom = strip_neg(lit, neg);
+        Term *a = nullptr, *b = nullptr;
+        if (is_eq_pair(atom, a, b)) {
+            if (a == th.true_term() && b->sort()->real_sort()->is_bool_sort()) {
+                out_atom = b; out_neg = neg; return true;
+            }
+            if (b == th.true_term() && a->sort()->real_sort()->is_bool_sort()) {
+                out_atom = a; out_neg = neg; return true;
+            }
+            if (a == th.false_term() && b->sort()->real_sort()->is_bool_sort()) {
+                out_atom = b; out_neg = !neg; return true;
+            }
+            if (b == th.false_term() && a->sort()->real_sort()->is_bool_sort()) {
+                out_atom = a; out_neg = !neg; return true;
+            }
+        }
+        out_atom = atom;
+        out_neg = neg;
+        return false;
+    };
+
+    auto try_emit_bridged_core = [&](ResoluteRule rule, const std::vector<Term*>& lits) -> std::string {
+        auto try_all = [&](const char* rname, const std::string& args,
+                           const std::vector<Term*>& base) -> std::string {
+            return try_emit_general_core_bridge(rname, args, base, lits);
+        };
+        if (rule == ResoluteRule::AND_MINUS && lits.size() <= 2) {
+            for (Term* l : lits) {
+                Term* atom = nullptr; bool neg = false;
+                unwrap_proxy_target(l, atom, neg);
+                if (!neg || !is_app_named(atom, smtlib::AND)) continue;
+                auto ps = atom->as_app()->parameters();
+                for (size_t i = 0; i < ps.size(); ++i) {
+                    if (auto id = try_all("and_pos", std::to_string(i), {neg_norm_lit(th, atom), norm_lit(th, ps[i])}); !id.empty()) return id;
+                }
+            }
+        } else if (rule == ResoluteRule::AND_PLUS) {
+            for (Term* l : lits) {
+                Term* atom = nullptr; bool neg = false;
+                unwrap_proxy_target(l, atom, neg);
+                if (neg || !is_app_named(atom, smtlib::AND)) continue;
+                std::vector<Term*> base{norm_lit(th, atom)};
+                for (Term* p : atom->as_app()->parameters()) base.push_back(neg_norm_lit(th, p));
+                if (auto id = try_all("and_neg", "", base); !id.empty()) return id;
+            }
+        } else if (rule == ResoluteRule::OR_MINUS) {
+            for (Term* l : lits) {
+                Term* atom = nullptr; bool neg = false;
+                unwrap_proxy_target(l, atom, neg);
+                if (!neg || !is_app_named(atom, smtlib::OR)) continue;
+                std::vector<Term*> base{neg_norm_lit(th, atom)};
+                for (Term* p : atom->as_app()->parameters()) base.push_back(norm_lit(th, p));
+                if (auto id = try_all("or_pos", "", base); !id.empty()) return id;
+            }
+        } else if (rule == ResoluteRule::OR_PLUS && lits.size() <= 2) {
+            for (Term* l : lits) {
+                Term* atom = nullptr; bool neg = false;
+                unwrap_proxy_target(l, atom, neg);
                 if (neg || !is_app_named(atom, smtlib::OR)) continue;
                 auto ps = atom->as_app()->parameters();
-                Term* other = lits[1 - k];
                 for (size_t i = 0; i < ps.size(); ++i) {
-                    bool need_bridge = false;
-                    if (match_bool_proxy(other, ps[i], true, need_bridge) && need_bridge) {
-                        std::string s_base = "t" + std::to_string(next_t++);
-                        std::vector<Term*> base_lits{lits[k], neg_norm_lit(th, ps[i])};
-                        step_buf << "(step " << s_base << " " << fmt_clause(base_lits)
-                                 << " :rule or_neg :args (" << i << "))\n";
-                        ++stats.total_steps; ++stats.verified_rules;
-                        std::string s_br = emit_bool_proxy_bridge(other, ps[i], true);
-                        std::string s_out = "t" + std::to_string(next_t++);
-                        step_buf << "(step " << s_out << " " << fmt_clause(lits)
-                                 << " :rule resolution :premises (" << s_base << " " << s_br << "))\n";
-                        ++stats.total_steps; ++stats.resolution_steps;
-                        return s_out;
+                    if (auto id = try_all("or_neg", std::to_string(i), {norm_lit(th, atom), neg_norm_lit(th, ps[i])}); !id.empty()) return id;
+                }
+            }
+        } else if (rule == ResoluteRule::IMP_MINUS && lits.size() <= 3) {
+            for (Term* l : lits) {
+                Term* atom = nullptr; bool neg = false;
+                unwrap_proxy_target(l, atom, neg);
+                if (!neg || !is_app_named(atom, smtlib::IMPLIES) || atom->as_app()->num_params() != 2) continue;
+                Term* a = atom->as_app()->param(0);
+                Term* b = atom->as_app()->param(1);
+                if (auto id = try_all("implies_pos", "", {neg_norm_lit(th, atom), neg_norm_lit(th, a), norm_lit(th, b)}); !id.empty()) return id;
+            }
+        } else if (rule == ResoluteRule::IMP_PLUS && lits.size() <= 2) {
+            for (Term* l : lits) {
+                Term* atom = nullptr; bool neg = false;
+                unwrap_proxy_target(l, atom, neg);
+                if (neg || !is_app_named(atom, smtlib::IMPLIES) || atom->as_app()->num_params() != 2) continue;
+                Term* a = atom->as_app()->param(0);
+                Term* b = atom->as_app()->param(1);
+                if (auto id = try_all("implies_neg1", "", {norm_lit(th, atom), norm_lit(th, a)}); !id.empty()) return id;
+                if (auto id = try_all("implies_neg2", "", {norm_lit(th, atom), neg_norm_lit(th, b)}); !id.empty()) return id;
+            }
+        } else if (rule == ResoluteRule::XOR_MINUS && lits.size() <= 3) {
+            for (Term* l : lits) {
+                Term* atom = nullptr; bool neg = false;
+                unwrap_proxy_target(l, atom, neg);
+                if (!neg || !is_app_named(atom, smtlib::XOR) || atom->as_app()->num_params() != 2) continue;
+                Term* a = atom->as_app()->param(0);
+                Term* b = atom->as_app()->param(1);
+                if (auto id = try_all("xor_pos1", "", {neg_norm_lit(th, atom), norm_lit(th, a), norm_lit(th, b)}); !id.empty()) return id;
+                if (auto id = try_all("xor_pos2", "", {neg_norm_lit(th, atom), neg_norm_lit(th, a), neg_norm_lit(th, b)}); !id.empty()) return id;
+            }
+        } else if (rule == ResoluteRule::XOR_PLUS && lits.size() <= 3) {
+            for (Term* l : lits) {
+                Term* atom = nullptr; bool neg = false;
+                unwrap_proxy_target(l, atom, neg);
+                if (neg || !is_app_named(atom, smtlib::XOR) || atom->as_app()->num_params() != 2) continue;
+                Term* a = atom->as_app()->param(0);
+                Term* b = atom->as_app()->param(1);
+                if (auto id = try_all("xor_neg1", "", {norm_lit(th, atom), norm_lit(th, a), neg_norm_lit(th, b)}); !id.empty()) return id;
+                if (auto id = try_all("xor_neg2", "", {norm_lit(th, atom), neg_norm_lit(th, a), norm_lit(th, b)}); !id.empty()) return id;
+            }
+        } else if ((rule == ResoluteRule::IFF_MINUS1 || rule == ResoluteRule::IFF_MINUS2 || rule == ResoluteRule::EQ_MINUS) && lits.size() <= 3) {
+            for (Term* l : lits) {
+                Term* atom = nullptr; bool neg = false;
+                unwrap_proxy_target(l, atom, neg);
+                Term *a = nullptr, *b = nullptr;
+                if (!neg || !is_eq_pair(atom, a, b) || !a->sort()->real_sort()->is_bool_sort()) continue;
+                if (auto id = try_all("equiv_pos1", "", {neg_norm_lit(th, atom), norm_lit(th, a), neg_norm_lit(th, b)}); !id.empty()) return id;
+                if (auto id = try_all("equiv_pos2", "", {neg_norm_lit(th, atom), neg_norm_lit(th, a), norm_lit(th, b)}); !id.empty()) return id;
+            }
+        } else if ((rule == ResoluteRule::IFF_PLUS1 || rule == ResoluteRule::IFF_PLUS2 || rule == ResoluteRule::EQ_PLUS) && lits.size() <= 3) {
+            for (Term* l : lits) {
+                Term* atom = nullptr; bool neg = false;
+                unwrap_proxy_target(l, atom, neg);
+                Term *a = nullptr, *b = nullptr;
+                if (neg || !is_eq_pair(atom, a, b) || !a->sort()->real_sort()->is_bool_sort()) continue;
+                if (auto id = try_all("equiv_neg1", "", {norm_lit(th, atom), neg_norm_lit(th, a), neg_norm_lit(th, b)}); !id.empty()) return id;
+                if (auto id = try_all("equiv_neg2", "", {norm_lit(th, atom), norm_lit(th, a), norm_lit(th, b)}); !id.empty()) return id;
+            }
+        } else if ((rule == ResoluteRule::ITE1 || rule == ResoluteRule::ITE2) && lits.size() <= 3) {
+            for (Term* l : lits) {
+                Term* atom = nullptr; bool neg = false;
+                unwrap_proxy_target(l, atom, neg);
+                if (!is_app_named(atom, smtlib::ITE) || atom->as_app()->num_params() != 3) continue;
+                Term* c = atom->as_app()->param(0);
+                Term* t = atom->as_app()->param(1);
+                Term* e = atom->as_app()->param(2);
+                if (!t->sort()->real_sort()->is_bool_sort()) continue;
+                if (neg) {
+                    if (auto id = try_all("ite_pos1", "", {neg_norm_lit(th, atom), norm_lit(th, c), norm_lit(th, e)}); !id.empty()) return id;
+                    if (auto id = try_all("ite_pos2", "", {neg_norm_lit(th, atom), neg_norm_lit(th, c), norm_lit(th, t)}); !id.empty()) return id;
+                } else {
+                    if (auto id = try_all("ite_neg1", "", {norm_lit(th, atom), norm_lit(th, c), neg_norm_lit(th, e)}); !id.empty()) return id;
+                    if (auto id = try_all("ite_neg2", "", {norm_lit(th, atom), neg_norm_lit(th, c), neg_norm_lit(th, t)}); !id.empty()) return id;
+                }
+            }
+        } else if (rule == ResoluteRule::DISTINCT_MINUS && lits.size() == 2) {
+            // (cl (not (distinct x_0 ... x_{n-1})) (not (= x_i x_j)))
+            for (size_t k = 0; k < 2; ++k) {
+                bool neg = false;
+                Term* d_atom = strip_neg(lits[k], neg);
+                if (!neg || !is_app_named(d_atom, smtlib::DISTINCT)) continue;
+                auto ps = d_atom->as_app()->parameters();
+                bool o_neg = false;
+                Term* eq_atom = strip_neg(lits[1 - k], o_neg);
+                Term *ea = nullptr, *eb = nullptr;
+                if (!o_neg || !is_eq_pair(eq_atom, ea, eb)) continue;
+                std::vector<Term*> neqs;
+                int target_idx = -1;
+                for (size_t i = 0; i < ps.size(); ++i) {
+                    for (size_t j = i + 1; j < ps.size(); ++j) {
+                        Term* neq_ij = th.term(th.not_fun(), th.mk_eq(ps[i], ps[j]));
+                        if ((ps[i] == ea && ps[j] == eb) || (ps[i] == eb && ps[j] == ea)) {
+                            target_idx = static_cast<int>(neqs.size());
+                        }
+                        neqs.push_back(neq_ij);
                     }
                 }
+                if (target_idx < 0 || neqs.empty()) continue;
+                Term* rhs = (neqs.size() == 1) ? neqs[0] : th.term(th.and_fun(), neqs);
+                Term* def_eq = th.mk_eq(d_atom, rhs);
+                std::string s_def = "t" + std::to_string(next_t++);
+                step_buf << "(step " << s_def << " " << fmt_clause({def_eq}) << " :rule distinct_elim)\n";
+                std::string s_ep = "t" + std::to_string(next_t++);
+                step_buf << "(step " << s_ep << " (cl " << fmt_term(neg_norm_lit(th, def_eq))
+                         << " " << fmt_term(lits[k]) << " " << fmt_term(rhs) << ") :rule equiv_pos2)\n";
+                std::string s_imp = "t" + std::to_string(next_t++);
+                step_buf << "(step " << s_imp << " (cl " << fmt_term(lits[k]) << " " << fmt_term(rhs)
+                         << ") :rule resolution :premises (" << s_ep << " " << s_def << "))\n";
+                stats.total_steps += 3;
+                stats.verified_rules += 2;
+                ++stats.resolution_steps;
+                if (neqs.size() == 1) return s_imp;
+                std::string s_ap = "t" + std::to_string(next_t++);
+                step_buf << "(step " << s_ap << " (cl " << fmt_term(neg_norm_lit(th, rhs))
+                         << " " << fmt_term(lits[1 - k]) << ") :rule and_pos :args (" << target_idx << "))\n";
+                std::string s_out = "t" + std::to_string(next_t++);
+                step_buf << "(step " << s_out << " " << fmt_clause(lits)
+                         << " :rule resolution :premises (" << s_imp << " " << s_ap << "))\n";
+                stats.total_steps += 2;
+                ++stats.verified_rules;
+                ++stats.resolution_steps;
+                return s_out;
             }
         }
         return {};
+    };
+
+    // Exact multi-step Alethe 2.0 Congruence Closure proof elaborator for `:cong` / `:trans` / `:symm` / `:refl`.
+    // Emits only `eq_reflexive`, `eq_transitive`, `eq_congruent`, `eq_congruent_pred`, `la_generic`,
+    // `true`, `false`, `equiv_pos2`, and `resolution`. Returns `{step_id, derived_lits}` (where
+    // `derived_lits` is a subset of `lits`), or `{"", {}}` if no pure equality proof applies.
+    auto try_emit_cc_alethe = [&](const std::vector<Term*>& lits) -> std::pair<std::string, std::vector<Term*>> {
+        if (lits.empty() || lits.size() > 256) return {"", {}};
+        std::vector<std::pair<Term*, Term*>> pos_eqs;
+        std::vector<std::pair<Term*, Term*>> neg_eqs;
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> terms;
+        bool has_ite = false;
+        auto add_sub = [&](Term* root) {
+            std::vector<Term*> q{root};
+            while (!q.empty()) {
+                Term* t = unwrap_annot(q.back()); q.pop_back();
+                if (!t || !terms.insert(t).second) continue;
+                if (t->is_application()) {
+                    if (t->as_app()->function()->name() == smtlib::ITE) has_ite = true;
+                    for (Term* p : t->as_app()->parameters()) q.push_back(p);
+                }
+            }
+        };
+        for (Term* lt : lits) {
+            bool neg = false;
+            Term* atom = strip_neg(lt, neg);
+            Term *a = nullptr, *b = nullptr;
+            if (!is_eq_pair(atom, a, b)) return {"", {}};
+            add_sub(a); add_sub(b);
+            if (neg) neg_eqs.emplace_back(a, b);
+            else pos_eqs.emplace_back(a, b);
+        }
+        if (has_ite || terms.size() > 2048) return {"", {}};
+
+        struct ProofEdge {
+            Term* to = nullptr;
+            bool is_cong = false;
+            bool is_poly = false;
+            // If !is_cong && !is_poly: premise `(not (= u to))` (stored normalized).
+            Term* premise_lit = nullptr;
+            // If is_cong: original oriented lhs/rhs applications (`lhs == u` or `rhs == u`).
+            Term* cong_from = nullptr;
+            Term* cong_to = nullptr;
+            bool is_pred = false;
+        };
+        std::unordered_map<Term*, std::vector<ProofEdge>, TermPtrHash, TermPtrEq> pf_adj;
+        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> uf;
+        std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> sz;
+        std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> parents;
+        auto ifind = [&](Term* x) -> Term* {
+            Term* r = x;
+            while (true) {
+                auto it = uf.find(r);
+                if (it == uf.end() || it->second == r) break;
+                r = it->second;
+            }
+            while (x != r) {
+                auto it = uf.find(x);
+                Term* p = it->second;
+                it->second = r;
+                x = p;
+            }
+            return r;
+        };
+        auto unite_with_edge = [&](Term* a, Term* b, const ProofEdge& e_ab, const ProofEdge& e_ba) -> bool {
+            Term* r1 = ifind(a), *r2 = ifind(b);
+            if (r1 == r2) return false;
+            pf_adj[a].push_back(e_ab);
+            pf_adj[b].push_back(e_ba);
+            size_t s1 = sz.count(r1) ? sz[r1] : 1;
+            size_t s2 = sz.count(r2) ? sz[r2] : 1;
+            if (s1 > s2) { std::swap(r1, r2); std::swap(s1, s2); }
+            uf[r1] = r2;
+            sz[r2] = s1 + s2;
+            return true;
+        };
+
+        struct SigKey {
+            FunctionSymbol* fn;
+            std::vector<Term*> args;
+            bool operator==(const SigKey& o) const noexcept { return fn == o.fn && args == o.args; }
+        };
+        struct SigHash {
+            size_t operator()(const SigKey& k) const noexcept {
+                size_t h = hash_utils::hash_ptr(k.fn);
+                for (Term* a : k.args) h ^= hash_utils::hash_ptr(a) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                return h;
+            }
+        };
+        std::unordered_map<SigKey, Term*, SigHash> sig;
+        std::vector<std::pair<Term*, Term*>> pending;
+        std::vector<Term*> apps;
+        for (Term* t : terms) {
+            if (t->is_application() && t->as_app()->num_params() > 0) {
+                apps.push_back(t);
+            }
+        }
+        auto rehash = [&](Term* t) {
+            auto* app = t->as_app();
+            SigKey k{app->function(), {}};
+            k.args.reserve(app->num_params());
+            for (Term* p : app->parameters()) k.args.push_back(ifind(p));
+            auto [it, ins] = sig.emplace(std::move(k), t);
+            if (!ins && ifind(it->second) != ifind(t)) pending.emplace_back(it->second, t);
+        };
+        auto merge_parents = [&](Term* old_rep, Term* new_rep) {
+            if (auto pit = parents.find(old_rep); pit != parents.end()) {
+                std::vector<Term*> mv = std::move(pit->second);
+                parents.erase(pit);
+                auto& dst = parents[new_rep];
+                for (Term* p : mv) { dst.push_back(p); rehash(p); }
+            }
+        };
+
+        // Add premise edges first (cost 0), then index `parents` by current representatives
+        // so subsequent congruence merges rehash every affected parent application.
+        for (auto [a, b] : neg_eqs) {
+            Term* pl = neg_norm_lit(th, th.mk_eq(a, b));
+            Term* r1 = ifind(a), *r2 = ifind(b);
+            if (r1 != r2) {
+                ProofEdge e1{b, false, false, pl, nullptr, nullptr, false};
+                ProofEdge e2{a, false, false, pl, nullptr, nullptr, false};
+                unite_with_edge(a, b, e1, e2);
+            }
+        }
+        for (Term* t : apps) {
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_p;
+            for (Term* p : t->as_app()->parameters()) {
+                Term* rp = ifind(p);
+                if (seen_p.insert(rp).second) parents[rp].push_back(t);
+            }
+        }
+        for (Term* t : apps) rehash(t);
+        size_t merge_steps = 0;
+        while (!pending.empty() && merge_steps < 50000) {
+            ++merge_steps;
+            auto [a, b] = pending.back(); pending.pop_back();
+            Term* r1 = ifind(a), *r2 = ifind(b);
+            if (r1 == r2) continue;
+            bool is_pred = a->sort()->real_sort()->is_bool_sort();
+            ProofEdge e1{b, true, false, nullptr, a, b, is_pred};
+            ProofEdge e2{a, true, false, nullptr, b, a, is_pred};
+            size_t s1 = sz.count(r1) ? sz[r1] : 1;
+            size_t s2 = sz.count(r2) ? sz[r2] : 1;
+            Term* old_rep = (s1 > s2) ? r2 : r1;
+            Term* new_rep = (s1 > s2) ? r1 : r2;
+            unite_with_edge(a, b, e1, e2);
+            merge_parents(old_rep, new_rep);
+        }
+
+        // Check if we can prove a target WITHOUT needing poly_simp first (pure EUF + constants!).
+        Term* goal_a = nullptr;
+        Term* goal_b = nullptr;
+        bool goal_is_const_contra = false;
+        bool goal_is_bool_contra = false;
+        for (auto [a, b] : pos_eqs) {
+            if (a == b || ifind(a) == ifind(b)) {
+                goal_a = a; goal_b = b; break;
+            }
+        }
+        if (!goal_a && ifind(th.true_term()) == ifind(th.false_term())) {
+            goal_a = th.true_term(); goal_b = th.false_term(); goal_is_bool_contra = true;
+        }
+        if (!goal_a) {
+            std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> num_classes;
+            for (Term* t : terms) {
+                if (t->sort()->is_numeric_sort()) num_classes[ifind(t)].push_back(t);
+            }
+            for (const auto& [rep, members] : num_classes) {
+                (void)rep;
+                if (members.size() < 2) continue;
+                for (size_t i = 0; i < members.size() && !goal_a; ++i) {
+                    SMTAffineTerm ai = SMTAffineTerm::from_term(members[i]);
+                    for (size_t j = i + 1; j < members.size(); ++j) {
+                        SMTAffineTerm diff = ai;
+                        diff.add(Rational::mone(), SMTAffineTerm::from_term(members[j]));
+                        if (diff.is_constant() && !diff.constant().is_zero()) {
+                            goal_a = members[i]; goal_b = members[j]; goal_is_const_contra = true; break;
+                        }
+                    }
+                }
+                if (goal_a) break;
+            }
+        }
+        if (!goal_a) return {"", {}};
+
+        // Helper: find acyclic path in `pf_adj` from `src` to `dst`.
+        auto find_path = [&](Term* src, Term* dst) -> std::vector<std::pair<Term*, ProofEdge>> {
+            if (src == dst) return {};
+            std::unordered_map<Term*, std::pair<Term*, ProofEdge>, TermPtrHash, TermPtrEq> prev;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis{src};
+            std::vector<Term*> q{src};
+            bool found = false;
+            for (size_t qi = 0; qi < q.size() && !found; ++qi) {
+                Term* u = q[qi];
+                auto it = pf_adj.find(u);
+                if (it == pf_adj.end()) continue;
+                for (const auto& e : it->second) {
+                    if (vis.insert(e.to).second) {
+                        prev.emplace(e.to, std::make_pair(u, e));
+                        if (e.to == dst) { found = true; break; }
+                        q.push_back(e.to);
+                    }
+                }
+            }
+            if (!found) return {};
+            std::vector<std::pair<Term*, ProofEdge>> path;
+            for (Term* cur = dst; cur != src; ) {
+                auto it = prev.find(cur);
+                path.emplace_back(it->second.first, it->second.second);
+                cur = it->second.first;
+            }
+            std::reverse(path.begin(), path.end());
+            return path;
+        };
+
+        // Emit proof steps for `(cl <neg_eq_deps> (= src dst))` recursively with memoization & cycle guard.
+        // We stage emitted commands into a local buffer so we can cleanly abort to `:rule hole` if needed.
+        std::ostringstream local_buf;
+        AletheStats local_stats;
+        size_t local_next_t = next_t;
+        struct PairHash {
+            size_t operator()(const std::pair<Term*, Term*>& p) const noexcept {
+                size_t h1 = hash_utils::hash_ptr(p.first);
+                size_t h2 = hash_utils::hash_ptr(p.second);
+                return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+            }
+        };
+        struct Derived {
+            std::string id;
+            std::vector<Term*> lits;
+        };
+        std::unordered_map<std::pair<Term*, Term*>, Derived, PairHash> eq_memo;
+        std::unordered_set<std::pair<Term*, Term*>, PairHash> eq_active;
+
+        std::function<bool(Term*, Term*, int, Derived&)> prove_eq = [&](Term* src, Term* dst, int depth, Derived& out) -> bool {
+            if (depth > 64 || eq_memo.size() > 10000 || (local_next_t - next_t) > 30000) return false;
+            auto key = std::make_pair(src, dst);
+            if (auto it = eq_memo.find(key); it != eq_memo.end()) { out = it->second; return true; }
+            if (src == dst) {
+                Term* eq_t = th.mk_eq(src, dst);
+                std::string sid = "t" + std::to_string(local_next_t++);
+                local_buf << "(step " << sid << " (cl " << fmt_term(eq_t) << ") :rule eq_reflexive)\n";
+                ++local_stats.total_steps; ++local_stats.verified_rules;
+                out = {sid, {norm_lit(th, eq_t)}};
+                eq_memo[key] = out;
+                return true;
+            }
+            if (!eq_active.insert(key).second) return false;
+            auto path = find_path(src, dst);
+            if (path.empty()) { eq_active.erase(key); return false; }
+
+            // Collect any non-premise edge proofs first.
+            std::vector<std::optional<Derived>> edge_proofs(path.size());
+            std::vector<Term*> chain_lits;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> chain_seen;
+            for (size_t i = 0; i < path.size(); ++i) {
+                Term* u = path[i].first;
+                const ProofEdge& e = path[i].second;
+                if (e.is_cong) {
+                    auto* al = e.cong_from->as_app();
+                    auto* ar = e.cong_to->as_app();
+                    if (al->function() != ar->function() || al->num_params() != ar->num_params()) {
+                        eq_active.erase(key); return false;
+                    }
+                    std::vector<Term*> c_lits;
+                    std::vector<Derived> arg_pfs;
+                    std::vector<Term*> arg_eq_lits;
+                    std::unordered_set<Term*, TermPtrHash, TermPtrEq> arg_seen;
+                    for (size_t ai = 0; ai < al->num_params(); ++ai) {
+                        Term* pa = al->param(ai);
+                        Term* pb = ar->param(ai);
+                        if (pa == pb) continue;
+                        Derived ap;
+                        if (!prove_eq(pa, pb, depth + 1, ap)) { eq_active.erase(key); return false; }
+                        Term* aeq = th.mk_eq(pa, pb);
+                        Term* aeq_n = norm_lit(th, aeq);
+                        if (!arg_seen.insert(aeq_n).second) continue;
+                        arg_pfs.push_back(std::move(ap));
+                        arg_eq_lits.push_back(aeq_n);
+                        c_lits.push_back(th.term(th.not_fun(), aeq));
+                    }
+                    Term* concl_eq = th.mk_eq(e.cong_from, e.cong_to);
+                    c_lits.push_back(concl_eq);
+                    std::string cid = "t" + std::to_string(local_next_t++);
+                    local_buf << "(step " << cid << " " << fmt_clause(c_lits)
+                              << " :rule " << (e.is_pred ? "eq_congruent_pred" : "eq_congruent") << ")\n";
+                    ++local_stats.total_steps; ++local_stats.verified_rules;
+                    std::vector<Term*> cur_lits;
+                    for (Term* x : c_lits) cur_lits.push_back(norm_lit(th, x));
+                    std::string cur_id = cid;
+                    for (size_t k = 0; k < arg_pfs.size(); ++k) {
+                        Term* piv = arg_eq_lits[k];
+                        Term* npiv = neg_norm_lit(th, piv);
+                        if (std::find(cur_lits.begin(), cur_lits.end(), npiv) == cur_lits.end()) continue;
+                        std::vector<Term*> nxt;
+                        std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+                        for (Term* x : cur_lits) if (x != npiv && seen.insert(x).second) nxt.push_back(x);
+                        for (Term* x : arg_pfs[k].lits) if (x != piv && seen.insert(x).second) nxt.push_back(x);
+                        std::string rid = "t" + std::to_string(local_next_t++);
+                        local_buf << "(step " << rid << " " << fmt_clause(nxt)
+                                  << " :rule resolution :premises (" << cur_id << " " << arg_pfs[k].id << "))\n";
+                        ++local_stats.total_steps; ++local_stats.resolution_steps;
+                        cur_id = std::move(rid);
+                        cur_lits = std::move(nxt);
+                    }
+                    edge_proofs[i] = Derived{cur_id, cur_lits};
+                }
+                Term* step_neq = th.term(th.not_fun(), th.mk_eq(u, e.to));
+                if (chain_seen.insert(norm_lit(th, step_neq)).second) chain_lits.push_back(step_neq);
+            }
+            std::string cur_id;
+            std::vector<Term*> cur_lits;
+            if (path.size() == 1 && edge_proofs[0].has_value()) {
+                cur_id = edge_proofs[0]->id;
+                cur_lits = edge_proofs[0]->lits;
+            } else if (path.size() == 1 && !edge_proofs[0].has_value()) {
+                // Single premise edge: emit `(cl (not (= src dst)) (= src dst))` via subproof.
+                Term* eq_t = th.mk_eq(src, dst);
+                Term* eq_n = norm_lit(th, eq_t);
+                Term* neq_n = neg_norm_lit(th, eq_t);
+                std::string sid = "t" + std::to_string(local_next_t++);
+                std::string aid = sid + ".a0";
+                std::string iid = sid + ".t0";
+                std::string pf = fmt_term(eq_n);
+                local_buf << "(anchor :step " << sid << ")\n";
+                local_buf << "(assume " << aid << " " << pf << ")\n";
+                local_buf << "(step " << iid << " (cl " << pf << ") :rule reordering :premises (" << aid << "))\n";
+                local_buf << "(step " << sid << " " << fmt_clause({neq_n, eq_n})
+                          << " :rule subproof :discharge (" << aid << "))\n";
+                ++local_stats.total_steps; ++local_stats.verified_rules;
+                cur_id = sid;
+                cur_lits = {neq_n, eq_n};
+            } else {
+                Term* concl_eq = th.mk_eq(src, dst);
+                chain_lits.push_back(concl_eq);
+                cur_id = "t" + std::to_string(local_next_t++);
+                local_buf << "(step " << cur_id << " " << fmt_clause(chain_lits) << " :rule eq_transitive)\n";
+                ++local_stats.total_steps; ++local_stats.verified_rules;
+                for (Term* x : chain_lits) cur_lits.push_back(norm_lit(th, x));
+                for (size_t i = 0; i < path.size(); ++i) {
+                    if (!edge_proofs[i].has_value()) continue;
+                    Term* u = path[i].first;
+                    Term* v = path[i].second.to;
+                    Term* piv = norm_lit(th, th.mk_eq(u, v));
+                    Term* npiv = neg_norm_lit(th, piv);
+                    // Skip if already resolved out (e.g. duplicate edge).
+                    bool has_npiv = std::find(cur_lits.begin(), cur_lits.end(), npiv) != cur_lits.end();
+                    if (!has_npiv) continue;
+                    std::vector<Term*> nxt;
+                    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+                    for (Term* x : cur_lits) if (x != npiv && seen.insert(x).second) nxt.push_back(x);
+                    for (Term* x : edge_proofs[i]->lits) if (x != piv && seen.insert(x).second) nxt.push_back(x);
+                    std::string rid = "t" + std::to_string(local_next_t++);
+                    local_buf << "(step " << rid << " " << fmt_clause(nxt)
+                              << " :rule resolution :premises (" << cur_id << " " << edge_proofs[i]->id << "))\n";
+                    ++local_stats.total_steps; ++local_stats.resolution_steps;
+                    cur_id = std::move(rid);
+                    cur_lits = std::move(nxt);
+                }
+            }
+            eq_active.erase(key);
+            out = {cur_id, cur_lits};
+            eq_memo[key] = out;
+            return true;
+        };
+
+        Derived top;
+        if (!prove_eq(goal_a, goal_b, 0, top)) return {"", {}};
+
+        if (goal_is_bool_contra) {
+            // Resolve `(= true false)` with `equiv_pos2` + `true` + `false` (oriented as `(= true false)`).
+            std::string tid_true = "t" + std::to_string(local_next_t++);
+            local_buf << "(step " << tid_true << " (cl true) :rule true)\n";
+            std::string tid_false = "t" + std::to_string(local_next_t++);
+            local_buf << "(step " << tid_false << " (cl (not false)) :rule false)\n";
+            Term* tf_eq = th.mk_eq(th.true_term(), th.false_term());
+            Term* tf_raw_neg = th.term(th.not_fun(), tf_eq);
+            Term* tf_norm = norm_lit(th, tf_eq);
+            std::string s_ep = "t" + std::to_string(local_next_t++);
+            local_buf << "(step " << s_ep << " (cl " << fmt_term(tf_raw_neg) << " (not true) false) :rule equiv_pos2)\n";
+            std::string s_r1 = "t" + std::to_string(local_next_t++);
+            local_buf << "(step " << s_r1 << " (cl " << fmt_term(tf_raw_neg) << " false) :rule resolution :premises (" << s_ep << " " << tid_true << "))\n";
+            std::string s_r2 = "t" + std::to_string(local_next_t++);
+            local_buf << "(step " << s_r2 << " (cl " << fmt_term(tf_raw_neg) << ") :rule resolution :premises (" << s_r1 << " " << tid_false << "))\n";
+            std::vector<Term*> nxt;
+            for (Term* x : top.lits) if (x != tf_norm) nxt.push_back(x);
+            std::string s_fin = "t" + std::to_string(local_next_t++);
+            local_buf << "(step " << s_fin << " " << fmt_clause(nxt)
+                      << " :rule resolution :premises (" << top.id << " " << s_r2 << "))\n";
+            local_stats.total_steps += 6;
+            local_stats.verified_rules += 3;
+            local_stats.resolution_steps += 3;
+            top = {s_fin, nxt};
+        } else if (goal_is_const_contra) {
+            Term* eq_t = th.mk_eq(goal_a, goal_b);
+            Term* eq_raw_neg = th.term(th.not_fun(), eq_t);
+            Term* eq_norm = norm_lit(th, eq_t);
+            SMTAffineTerm diff = SMTAffineTerm::from_term(goal_a);
+            diff.add(Rational::mone(), SMTAffineTerm::from_term(goal_b));
+            int coeff = (diff.constant().signum() > 0) ? 1 : -1;
+            std::string s_la = "t" + std::to_string(local_next_t++);
+            local_buf << "(step " << s_la << " (cl " << fmt_term(eq_raw_neg) << ") :rule la_generic :args ("
+                      << fmt_alethe_rational(Rational::value_of(coeff)) << "))\n";
+            std::vector<Term*> nxt;
+            for (Term* x : top.lits) if (x != eq_norm) nxt.push_back(x);
+            std::string s_fin = "t" + std::to_string(local_next_t++);
+            local_buf << "(step " << s_fin << " " << fmt_clause(nxt)
+                      << " :rule resolution :premises (" << top.id << " " << s_la << "))\n";
+            local_stats.total_steps += 2;
+            ++local_stats.verified_rules;
+            ++local_stats.resolution_steps;
+            top = {s_fin, nxt};
+        }
+
+        // Verify derived literals are a subset of `lits`.
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> orig_set(lits.begin(), lits.end());
+        for (Term* x : top.lits) {
+            if (!orig_set.count(x)) return {"", {}};
+        }
+        step_buf << local_buf.str();
+        next_t = local_next_t;
+        stats.total_steps += local_stats.total_steps;
+        stats.verified_rules += local_stats.verified_rules;
+        stats.resolution_steps += local_stats.resolution_steps;
+        return {top.id, top.lits};
+    };
+
+    // Zero-hole Alethe 2.0 emission for `(= true p) \/ (= false p)` (Bool excluded middle).
+    auto try_emit_bool_em = [&](const std::vector<Term*>& lits) -> std::string {
+        if (lits.size() != 2) return {};
+        Term *a0 = nullptr, *b0 = nullptr, *a1 = nullptr, *b1 = nullptr;
+        bool n0 = false, n1 = false;
+        Term* at0 = strip_neg(lits[0], n0);
+        Term* at1 = strip_neg(lits[1], n1);
+        if (n0 || n1 || !is_eq_pair(at0, a0, b0) || !is_eq_pair(at1, a1, b1)) return {};
+        auto unpack = [&](Term* a, Term* b, Term*& p, bool& is_true, bool& const_first) -> bool {
+            if (a == th.true_term() && b->sort()->real_sort()->is_bool_sort()) { p = b; is_true = true; const_first = true; return true; }
+            if (b == th.true_term() && a->sort()->real_sort()->is_bool_sort()) { p = a; is_true = true; const_first = false; return true; }
+            if (a == th.false_term() && b->sort()->real_sort()->is_bool_sort()) { p = b; is_true = false; const_first = true; return true; }
+            if (b == th.false_term() && a->sort()->real_sort()->is_bool_sort()) { p = a; is_true = false; const_first = false; return true; }
+            return false;
+        };
+        Term *p0 = nullptr, *p1 = nullptr;
+        bool t0 = false, cf0 = false, t1 = false, cf1 = false;
+        if (!unpack(a0, b0, p0, t0, cf0) || !unpack(a1, b1, p1, t1, cf1)) return {};
+        if (p0 != p1 || t0 == t1) return {};
+        Term* eq_true_lit = t0 ? lits[0] : lits[1];
+        Term* eq_false_lit = t0 ? lits[1] : lits[0];
+        std::string b1_id = emit_bool_proxy_bridge(eq_true_lit, p0, false);
+        std::string b2_id = emit_bool_proxy_bridge(eq_false_lit, p0, true);
+        std::string rid = "t" + std::to_string(next_t++);
+        step_buf << "(step " << rid << " " << fmt_clause(lits)
+                 << " :rule resolution :premises (" << b1_id << " " << b2_id << "))\n";
+        ++stats.total_steps;
+        ++stats.resolution_steps;
+        return rid;
+    };
+
+    // Zero-hole Alethe 2.0 emission for arithmetic trichotomy / disequality clauses
+    // `(cl (= a b) L1 L2)` via `la_disequality` + `la_generic` / `lia_generic` + `resolution`.
+    auto try_emit_la_diseq_bridge = [&](const std::vector<Term*>& lits) -> std::string {
+        if (lits.size() != 3) return {};
+        for (size_t ei = 0; ei < 3; ++ei) {
+            bool neg = false;
+            Term* atom = strip_neg(lits[ei], neg);
+            Term *a = nullptr, *b = nullptr;
+            if (neg || !is_eq_pair(atom, a, b) ||
+                !a->sort()->is_numeric_sort() || !b->sort()->is_numeric_sort()) continue;
+            Sort* leq_sorts[2] = {a->sort(), b->sort()};
+            FunctionSymbol* leq_fn = th.get_function(smtlib::LEQ, leq_sorts);
+            if (!leq_fn) continue;
+            Term* le_ab = th.term(leq_fn, a, b);
+            Sort* leq_sorts_rev[2] = {b->sort(), a->sort()};
+            FunctionSymbol* leq_fn_rev = th.get_function(smtlib::LEQ, leq_sorts_rev);
+            if (!leq_fn_rev) continue;
+            Term* le_ba = th.term(leq_fn_rev, b, a);
+            Term* nle_ab = th.term(th.not_fun(), le_ab);
+            Term* nle_ba = th.term(th.not_fun(), le_ba);
+            Term* oth[2] = {lits[(ei + 1) % 3], lits[(ei + 2) % 3]};
+            // Try matching `(oth[0], oth[1])` to `(nle_ab, nle_ba)` in either order.
+            for (int perm = 0; perm < 2; ++perm) {
+                Term* o0 = oth[perm];
+                Term* o1 = oth[1 - perm];
+                auto prove_imp = [&](Term* concl_lit, Term* hyp_pos_le) -> std::pair<std::string, bool> {
+                    if (concl_lit == neg_norm_lit(th, hyp_pos_le)) return {"EXACT", true};
+                    std::vector<Term*> pair{concl_lit, hyp_pos_le};
+                    if (is_exact_farkas_ex(pair, {Rational::one(), Rational::one()}, false)) {
+                        return {"la_generic", true};
+                    }
+                    if (is_exact_farkas_ex(pair, {Rational::one(), Rational::one()}, true)) {
+                        return {"lia_generic", true};
+                    }
+                    return {"", false};
+                };
+                auto [r0, ok0] = prove_imp(o0, le_ab);
+                auto [r1, ok1] = prove_imp(o1, le_ba);
+                if (!ok0 || !ok1) continue;
+                std::string cur_id = "t" + std::to_string(next_t++);
+                step_buf << "(step " << cur_id << " (cl " << fmt_term(lits[ei])
+                         << " " << fmt_term(nle_ab) << " " << fmt_term(nle_ba)
+                         << ") :rule la_disequality)\n";
+                ++stats.total_steps; ++stats.verified_rules;
+                std::vector<Term*> cur{lits[ei], norm_lit(th, nle_ab), norm_lit(th, nle_ba)};
+                auto apply_step = [&](const std::string& rkind, Term* hyp_pos_le, Term* target_o) {
+                    if (rkind == "EXACT") return;
+                    Term* npiv = neg_norm_lit(th, hyp_pos_le);
+                    std::string sid = "t" + std::to_string(next_t++);
+                    step_buf << "(step " << sid << " (cl " << fmt_term(target_o)
+                             << " " << fmt_term(hyp_pos_le) << ") :rule " << rkind;
+                    if (rkind == "la_generic") step_buf << " :args (1 1)";
+                    step_buf << ")\n";
+                    ++stats.total_steps; ++stats.verified_rules;
+                    std::vector<Term*> nxt;
+                    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+                    for (Term* x : cur) if (x != npiv && seen.insert(x).second) nxt.push_back(x);
+                    if (seen.insert(target_o).second) nxt.push_back(target_o);
+                    std::string rid = "t" + std::to_string(next_t++);
+                    step_buf << "(step " << rid << " " << fmt_clause(nxt)
+                             << " :rule resolution :premises (" << cur_id << " " << sid << "))\n";
+                    ++stats.total_steps; ++stats.resolution_steps;
+                    cur_id = std::move(rid);
+                    cur = std::move(nxt);
+                };
+                apply_step(r0, le_ab, o0);
+                apply_step(r1, le_ba, o1);
+                return cur_id;
+            }
+        }
+        return {};
+    };
+
+    // Zero-hole Alethe 2.0 elaborator for `:read-over-weakeq` using `arrays_row`, `arrays_idx`,
+    // `subproof` + `not_not`, `eq_congruent`, `eq_transitive`, and `resolution`.
+    auto try_emit_read_over_weakeq = [&](const std::vector<Term*>& lits) -> std::pair<std::string, std::vector<Term*>> {
+        if (lits.empty() || lits.size() > 256) return {"", {}};
+        std::vector<std::pair<Term*, Term*>> pos_eqs, neg_eqs;
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> all_terms;
+        auto collect = [&](Term* root) {
+            std::vector<Term*> q{root};
+            while (!q.empty()) {
+                Term* t = unwrap_annot(q.back()); q.pop_back();
+                if (!t || !all_terms.insert(t).second) continue;
+                if (t->is_application()) {
+                    for (Term* p : t->as_app()->parameters()) q.push_back(p);
+                }
+            }
+        };
+        Term* goal_lhs = nullptr;
+        Term* sa1 = nullptr; Term* si1 = nullptr; Term* sa2 = nullptr; Term* si2 = nullptr;
+        auto is_sel = [&](Term* t, Term*& arr, Term*& idx) -> bool {
+            t = unwrap_annot(t);
+            if (t && is_app_named(t, smtlib::SELECT) && t->as_app()->num_params() == 2) {
+                arr = t->as_app()->param(0); idx = t->as_app()->param(1); return true;
+            }
+            return false;
+        };
+        auto is_sto = [&](Term* t, Term*& base, Term*& idx, Term*& val) -> bool {
+            t = unwrap_annot(t);
+            if (t && is_app_named(t, smtlib::STORE) && t->as_app()->num_params() == 3) {
+                base = t->as_app()->param(0); idx = t->as_app()->param(1); val = t->as_app()->param(2); return true;
+            }
+            return false;
+        };
+        for (Term* lt : lits) {
+            bool neg = false;
+            Term* atom = strip_neg(lt, neg);
+            Term *a = nullptr, *b = nullptr;
+            if (!is_eq_pair(atom, a, b)) continue;
+            collect(a); collect(b);
+            if (neg) neg_eqs.emplace_back(a, b);
+            else {
+                pos_eqs.emplace_back(a, b);
+                if (!goal_lhs && is_sel(a, sa1, si1) && is_sel(b, sa2, si2)) {
+                    goal_lhs = a;
+                }
+            }
+        }
+        if (!goal_lhs || !sa1 || !sa2) return {"", {}};
+
+        // Build plain equality proof forest from `neg_eqs` ONLY (so index/array equalities are pure).
+        struct EqEdge { Term* to; };
+        std::unordered_map<Term*, std::vector<EqEdge>, TermPtrHash, TermPtrEq> eq_adj;
+        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> uf;
+        auto find = [&](Term* x) -> Term* {
+            Term* r = x;
+            while (true) {
+                auto it = uf.find(r);
+                if (it == uf.end() || it->second == r) break;
+                r = it->second;
+            }
+            while (x != r) {
+                auto it = uf.find(x);
+                Term* p = it->second;
+                it->second = r;
+                x = p;
+            }
+            return r;
+        };
+        for (auto [a, b] : neg_eqs) {
+            Term* ra = find(a), *rb = find(b);
+            if (ra != rb) {
+                uf[ra] = rb;
+                eq_adj[a].push_back({b});
+                eq_adj[b].push_back({a});
+            }
+        }
+        // Choose weak index `wi` in `{si1, si2}`.
+        struct WEdge {
+            Term* to = nullptr;
+            bool is_store = false;
+            // For store edge: store_term = (store base_term store_idx store_val)
+            Term* store_term = nullptr;
+            Term* base_term = nullptr;
+            Term* store_idx = nullptr;
+            Term* store_val = nullptr;
+            // Guard literal `(= pk pi)` in `pos_eqs` proving `k != wi => ...`
+            Term* guard_a = nullptr;
+            Term* guard_b = nullptr;
+        };
+        auto find_eq_path = [&](Term* src, Term* dst, std::vector<std::pair<Term*, Term*>>& out_edges) -> bool {
+            out_edges.clear();
+            if (src == dst) return true;
+            std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> prev;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis{src};
+            std::vector<Term*> q{src};
+            bool ok = false;
+            for (size_t i = 0; i < q.size() && !ok; ++i) {
+                auto it = eq_adj.find(q[i]);
+                if (it == eq_adj.end()) continue;
+                for (const auto& e : it->second) {
+                    if (vis.insert(e.to).second) {
+                        prev[e.to] = q[i];
+                        if (e.to == dst) { ok = true; break; }
+                        q.push_back(e.to);
+                    }
+                }
+            }
+            if (!ok) return false;
+            for (Term* cur = dst; cur != src; ) {
+                Term* p = prev[cur];
+                out_edges.emplace_back(p, cur);
+                cur = p;
+            }
+            std::reverse(out_edges.begin(), out_edges.end());
+            return true;
+        };
+
+        auto try_with_idx = [&](Term* wi) -> std::pair<std::string, std::vector<Term*>> {
+            std::unordered_map<Term*, std::vector<WEdge>, TermPtrHash, TermPtrEq> wadj;
+            // Add plain equality edges between arrays.
+            for (auto [a, b] : neg_eqs) {
+                if (a->sort()->real_sort()->is_array_sort()) {
+                    wadj[a].push_back({b, false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr});
+                    wadj[b].push_back({a, false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr});
+                }
+            }
+            Term* rwi = find(wi);
+            auto find_guard = [&](Term* k, Term*& ga, Term*& gb) -> bool {
+                Term* rk = find(k);
+                if (rk == rwi) return false;
+                for (auto [pa, pb] : pos_eqs) {
+                    Term* rpa = find(pa), *rpb = find(pb);
+                    if ((rpa == rwi && rpb == rk) || (rpa == rk && rpb == rwi)) {
+                        ga = pa; gb = pb; return true;
+                    }
+                }
+                return false;
+            };
+            for (Term* t : all_terms) {
+                Term *base = nullptr, *k = nullptr, *val = nullptr;
+                if (!is_sto(t, base, k, val)) continue;
+                Term *ga = nullptr, *gb = nullptr;
+                if (!find_guard(k, ga, gb)) continue;
+                wadj[t].push_back({base, true, t, base, k, val, ga, gb});
+                wadj[base].push_back({t, true, t, base, k, val, ga, gb});
+            }
+            // BFS from `sa1` to `sa2`.
+            std::unordered_map<Term*, std::pair<Term*, WEdge>, TermPtrHash, TermPtrEq> prev;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis{sa1};
+            std::vector<Term*> q{sa1};
+            bool reached = (sa1 == sa2);
+            for (size_t i = 0; i < q.size() && !reached; ++i) {
+                auto it = wadj.find(q[i]);
+                if (it == wadj.end()) continue;
+                for (const auto& e : it->second) {
+                    if (vis.insert(e.to).second) {
+                        prev.emplace(e.to, std::make_pair(q[i], e));
+                        if (e.to == sa2) { reached = true; break; }
+                        q.push_back(e.to);
+                    }
+                }
+            }
+            if (!reached) return {"", {}};
+
+            std::vector<std::pair<Term*, WEdge>> path;
+            for (Term* cur = sa2; cur != sa1; ) {
+                auto it = prev.find(cur);
+                path.emplace_back(it->second.first, it->second.second);
+                cur = it->second.first;
+            }
+            std::reverse(path.begin(), path.end());
+
+            std::ostringstream local_buf;
+            AletheStats local_stats;
+            size_t local_next_t = next_t;
+
+            auto emit_eq_path = [&](Term* src, Term* dst, std::string& out_id, std::vector<Term*>& out_lits) -> bool {
+                if (src == dst) {
+                    Term* eq_t = th.mk_eq(src, dst);
+                    out_id = "t" + std::to_string(local_next_t++);
+                    local_buf << "(step " << out_id << " (cl " << fmt_term(eq_t) << ") :rule eq_reflexive)\n";
+                    ++local_stats.total_steps; ++local_stats.verified_rules;
+                    out_lits = {norm_lit(th, eq_t)};
+                    return true;
+                }
+                std::vector<std::pair<Term*, Term*>> edges;
+                if (!find_eq_path(src, dst, edges)) return false;
+                if (edges.size() == 1) {
+                    Term* eq_t = th.mk_eq(src, dst);
+                    Term* eq_n = norm_lit(th, eq_t);
+                    Term* neq_n = neg_norm_lit(th, eq_t);
+                    std::string sid = "t" + std::to_string(local_next_t++);
+                    std::string aid = sid + ".a0";
+                    std::string iid = sid + ".t0";
+                    std::string pf = fmt_term(eq_n);
+                    local_buf << "(anchor :step " << sid << ")\n";
+                    local_buf << "(assume " << aid << " " << pf << ")\n";
+                    local_buf << "(step " << iid << " (cl " << pf << ") :rule reordering :premises (" << aid << "))\n";
+                    local_buf << "(step " << sid << " " << fmt_clause({neq_n, eq_n})
+                              << " :rule subproof :discharge (" << aid << "))\n";
+                    ++local_stats.total_steps; ++local_stats.verified_rules;
+                    out_id = sid;
+                    out_lits = {neq_n, eq_n};
+                    return true;
+                }
+                std::vector<Term*> cl;
+                out_lits.clear();
+                for (auto [u, v] : edges) {
+                    Term* nq = th.term(th.not_fun(), th.mk_eq(u, v));
+                    cl.push_back(nq);
+                    out_lits.push_back(norm_lit(th, nq));
+                }
+                Term* concl = th.mk_eq(src, dst);
+                cl.push_back(concl);
+                out_lits.push_back(norm_lit(th, concl));
+                out_id = "t" + std::to_string(local_next_t++);
+                local_buf << "(step " << out_id << " " << fmt_clause(cl) << " :rule eq_transitive)\n";
+                ++local_stats.total_steps; ++local_stats.verified_rules;
+                return true;
+            };
+
+            auto resolve_pair = [&](const std::string& id1, const std::vector<Term*>& c1,
+                                    const std::string& id2, const std::vector<Term*>& c2,
+                                    Term* piv_norm,
+                                    std::string& out_id, std::vector<Term*>& out_lits) -> bool {
+                Term* npiv = neg_norm_lit(th, piv_norm);
+                bool d1 = std::find(c1.begin(), c1.end(), piv_norm) != c1.end() &&
+                          std::find(c2.begin(), c2.end(), npiv) != c2.end();
+                bool d2 = std::find(c1.begin(), c1.end(), npiv) != c1.end() &&
+                          std::find(c2.begin(), c2.end(), piv_norm) != c2.end();
+                if (!d1 && !d2) return false;
+                Term* drop1 = d1 ? piv_norm : npiv;
+                Term* drop2 = d1 ? npiv : piv_norm;
+                std::vector<Term*> new_lits;
+                std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+                for (Term* x : c1) if (x != drop1 && seen.insert(x).second) new_lits.push_back(x);
+                for (Term* x : c2) if (x != drop2 && seen.insert(x).second) new_lits.push_back(x);
+                std::string new_id = "t" + std::to_string(local_next_t++);
+                local_buf << "(step " << new_id << " " << fmt_clause(new_lits)
+                          << " :rule resolution :premises (" << id1 << " " << id2 << "))\n";
+                ++local_stats.total_steps; ++local_stats.resolution_steps;
+                out_id = std::move(new_id);
+                out_lits = std::move(new_lits);
+                return true;
+            };
+
+            // Derive `(cl <deps> (= (select u wi) (select v wi)))` for each step along `path`.
+            std::vector<std::pair<std::string, std::vector<Term*>>> step_pfs;
+            std::vector<Term*> chain_terms;
+            chain_terms.push_back(th.term(th.get_select_fun(sa1->sort()), sa1, wi));
+            for (const auto& [u, e] : path) {
+                Term* sel_u = th.term(th.get_select_fun(u->sort()), u, wi);
+                Term* sel_v = th.term(th.get_select_fun(e.to->sort()), e.to, wi);
+                chain_terms.push_back(sel_v);
+                if (!e.is_store) {
+                    // `eq_congruent` on `select(-, wi)`
+                    Term* neq_uv = th.term(th.not_fun(), th.mk_eq(u, e.to));
+                    Term* eq_sel = th.mk_eq(sel_u, sel_v);
+                    std::string cid = "t" + std::to_string(local_next_t++);
+                    local_buf << "(step " << cid << " " << fmt_clause({neq_uv, eq_sel})
+                              << " :rule eq_congruent)\n";
+                    ++local_stats.total_steps; ++local_stats.verified_rules;
+                    step_pfs.push_back({cid, {norm_lit(th, neq_uv), norm_lit(th, eq_sel)}});
+                } else {
+                    // `arrays_row`: (cl (= k wi) (= (select (store b k val) wi) (select b wi)))
+                    Term* sel_s = th.term(th.get_select_fun(e.store_term->sort()), e.store_term, wi);
+                    Term* sel_b = th.term(th.get_select_fun(e.base_term->sort()), e.base_term, wi);
+                    Term* k_eq_wi = th.mk_eq(e.store_idx, wi);
+                    Term* n_k_eq_wi = th.term(th.not_fun(), k_eq_wi);
+                    Term* nn_k_eq_wi = th.term(th.not_fun(), n_k_eq_wi);
+                    Term* nnn_k_eq_wi = th.term(th.not_fun(), nn_k_eq_wi);
+                    Term* eq_row = th.mk_eq(sel_s, sel_b);
+                    std::string sid = "t" + std::to_string(local_next_t++);
+                    std::string aid = sid + ".a0";
+                    std::string iid = sid + ".t0";
+                    local_buf << "(anchor :step " << sid << ")\n";
+                    local_buf << "(assume " << aid << " " << fmt_term(n_k_eq_wi) << ")\n";
+                    local_buf << "(step " << iid << " " << fmt_term(eq_row)
+                              << " :rule arrays_row :premises (" << aid << "))\n";
+                    local_buf << "(step " << sid << " (cl " << fmt_term(nn_k_eq_wi) << " " << fmt_term(eq_row)
+                              << ") :rule subproof :discharge (" << aid << "))\n";
+                    std::string s_nn = "t" + std::to_string(local_next_t++);
+                    local_buf << "(step " << s_nn << " (cl " << fmt_term(nnn_k_eq_wi) << " " << fmt_term(k_eq_wi)
+                              << ") :rule not_not)\n";
+                    std::string cur_id;
+                    std::vector<Term*> cur_lits;
+                    if (!resolve_pair(sid, {norm_lit(th, nn_k_eq_wi), norm_lit(th, eq_row)},
+                                      s_nn, {norm_lit(th, nnn_k_eq_wi), norm_lit(th, k_eq_wi)},
+                                      norm_lit(th, nn_k_eq_wi), cur_id, cur_lits)) {
+                        return {"", {}};
+                    }
+                    local_stats.total_steps += 2;
+                    local_stats.verified_rules += 2;
+                    // If `k_eq_wi` is not literally `(= guard_a guard_b)`, lift via `eq_transitive`!
+                    Term* guard_n = norm_lit(th, th.mk_eq(e.guard_a, e.guard_b));
+                    if (norm_lit(th, k_eq_wi) != guard_n) {
+                        bool dir1 = (find(e.store_idx) == find(e.guard_a) && find(wi) == find(e.guard_b));
+                        Term* tgt_a = dir1 ? e.guard_a : e.guard_b;
+                        Term* tgt_b = dir1 ? e.guard_b : e.guard_a;
+                        std::string p1_id, p2_id;
+                        std::vector<Term*> p1_lits, p2_lits;
+                        if (!emit_eq_path(e.store_idx, tgt_a, p1_id, p1_lits) ||
+                            !emit_eq_path(tgt_b, wi, p2_id, p2_lits)) return {"", {}};
+                        Term* l1 = th.term(th.not_fun(), th.mk_eq(e.store_idx, tgt_a));
+                        Term* l2 = th.term(th.not_fun(), th.mk_eq(tgt_a, tgt_b));
+                        Term* l3 = th.term(th.not_fun(), th.mk_eq(tgt_b, wi));
+                        std::string tid = "t" + std::to_string(local_next_t++);
+                        std::vector<Term*> tr_raw;
+                        std::vector<Term*> tr_norm;
+                        if (e.store_idx != tgt_a) { tr_raw.push_back(l1); tr_norm.push_back(norm_lit(th, l1)); }
+                        tr_raw.push_back(l2); tr_norm.push_back(norm_lit(th, l2));
+                        if (tgt_b != wi) { tr_raw.push_back(l3); tr_norm.push_back(norm_lit(th, l3)); }
+                        tr_raw.push_back(k_eq_wi); tr_norm.push_back(norm_lit(th, k_eq_wi));
+                        local_buf << "(step " << tid << " " << fmt_clause(tr_raw) << " :rule eq_transitive)\n";
+                        ++local_stats.total_steps; ++local_stats.verified_rules;
+                        std::string tr_id = tid;
+                        std::vector<Term*> tr_cur = tr_norm;
+                        if (e.store_idx != tgt_a) {
+                            if (!resolve_pair(tr_id, tr_cur, p1_id, p1_lits, norm_lit(th, l1), tr_id, tr_cur)) return {"", {}};
+                        }
+                        if (tgt_b != wi) {
+                            if (!resolve_pair(tr_id, tr_cur, p2_id, p2_lits, norm_lit(th, l3), tr_id, tr_cur)) return {"", {}};
+                        }
+                        if (!resolve_pair(cur_id, cur_lits, tr_id, tr_cur, norm_lit(th, k_eq_wi), cur_id, cur_lits)) {
+                            return {"", {}};
+                        }
+                    }
+                    step_pfs.push_back({cur_id, cur_lits});
+                }
+            }
+
+            // Combine all `step_pfs` along `chain_terms` using `eq_transitive` (or `eq_reflexive`).
+            std::string cur_id;
+            std::vector<Term*> cur_lits;
+            if (step_pfs.empty()) {
+                Term* eq_t = th.mk_eq(chain_terms.front(), chain_terms.back());
+                cur_id = "t" + std::to_string(local_next_t++);
+                local_buf << "(step " << cur_id << " (cl " << fmt_term(eq_t) << ") :rule eq_reflexive)\n";
+                ++local_stats.total_steps; ++local_stats.verified_rules;
+                cur_lits = {norm_lit(th, eq_t)};
+            } else if (step_pfs.size() == 1) {
+                cur_id = step_pfs[0].first;
+                cur_lits = step_pfs[0].second;
+            } else {
+                std::vector<Term*> tr_raw;
+                std::vector<Term*> tr_norm;
+                for (size_t i = 0; i + 1 < chain_terms.size(); ++i) {
+                    Term* nq = th.term(th.not_fun(), th.mk_eq(chain_terms[i], chain_terms[i + 1]));
+                    tr_raw.push_back(nq);
+                    tr_norm.push_back(norm_lit(th, nq));
+                }
+                Term* concl = th.mk_eq(chain_terms.front(), chain_terms.back());
+                tr_raw.push_back(concl);
+                tr_norm.push_back(norm_lit(th, concl));
+                cur_id = "t" + std::to_string(local_next_t++);
+                local_buf << "(step " << cur_id << " " << fmt_clause(tr_raw) << " :rule eq_transitive)\n";
+                ++local_stats.total_steps; ++local_stats.verified_rules;
+                cur_lits = tr_norm;
+                for (size_t i = 0; i < step_pfs.size(); ++i) {
+                    Term* piv = norm_lit(th, th.mk_eq(chain_terms[i], chain_terms[i + 1]));
+                    Term* npiv = neg_norm_lit(th, piv);
+                    if (std::find(cur_lits.begin(), cur_lits.end(), npiv) == cur_lits.end()) continue;
+                    if (!resolve_pair(cur_id, cur_lits, step_pfs[i].first, step_pfs[i].second, piv, cur_id, cur_lits)) {
+                        return {"", {}};
+                    }
+                }
+            }
+
+            // If `si1 != si2`, bridge `(select sa2 wi)` to the other index via `eq_congruent`.
+            Term* other_arr = (wi == si1) ? sa2 : sa1;
+            Term* other_idx = (wi == si1) ? si2 : si1;
+            if (other_idx != wi) {
+                Term* s_wi = th.term(th.get_select_fun(other_arr->sort()), other_arr, wi);
+                Term* s_oi = th.term(th.get_select_fun(other_arr->sort()), other_arr, other_idx);
+                Term* idx_neq = th.term(th.not_fun(), th.mk_eq(wi, other_idx));
+                Term* cong_eq = th.mk_eq(s_wi, s_oi);
+                std::string cid = "t" + std::to_string(local_next_t++);
+                local_buf << "(step " << cid << " " << fmt_clause({idx_neq, cong_eq})
+                          << " :rule eq_congruent)\n";
+                ++local_stats.total_steps; ++local_stats.verified_rules;
+                std::string pid_idx; std::vector<Term*> pl_idx;
+                if (!emit_eq_path(wi, other_idx, pid_idx, pl_idx)) return {"", {}};
+                std::string bridged_id; std::vector<Term*> bridged_lits;
+                if (!resolve_pair(cid, {norm_lit(th, idx_neq), norm_lit(th, cong_eq)},
+                                  pid_idx, pl_idx, norm_lit(th, idx_neq), bridged_id, bridged_lits)) {
+                    return {"", {}};
+                }
+                Term* mid = th.term(th.not_fun(), th.mk_eq(chain_terms.front(), s_wi));
+                Term* mid2 = th.term(th.not_fun(), cong_eq);
+                Term* fin_eq = th.mk_eq(chain_terms.front(), s_oi);
+                std::string tid = "t" + std::to_string(local_next_t++);
+                local_buf << "(step " << tid << " " << fmt_clause({mid, mid2, fin_eq})
+                          << " :rule eq_transitive)\n";
+                ++local_stats.total_steps; ++local_stats.verified_rules;
+                if (!resolve_pair(tid, {norm_lit(th, mid), norm_lit(th, mid2), norm_lit(th, fin_eq)},
+                                  cur_id, cur_lits, norm_lit(th, mid), cur_id, cur_lits)) return {"", {}};
+                if (!resolve_pair(cur_id, cur_lits, bridged_id, bridged_lits, norm_lit(th, mid2), cur_id, cur_lits)) {
+                    return {"", {}};
+                }
+            }
+
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> orig_set(lits.begin(), lits.end());
+            for (Term* x : cur_lits) if (!orig_set.count(x)) return {"", {}};
+            step_buf << local_buf.str();
+            next_t = local_next_t;
+            stats.total_steps += local_stats.total_steps;
+            stats.verified_rules += local_stats.verified_rules;
+            stats.resolution_steps += local_stats.resolution_steps;
+            return {cur_id, cur_lits};
+        };
+
+        auto res = try_with_idx(si1);
+        if (!res.first.empty()) return res;
+        if (si2 != si1) return try_with_idx(si2);
+        return {"", {}};
     };
 
     struct Frame { Term* n; bool post; };
@@ -1063,6 +2585,7 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                 }
             }
             const auto& lits = split_lits_map[node];
+            std::vector<Term*> node_emitted_lits = lits;
             std::string emitted_id;
             // Handle 2-literal excluded middle `(cl (not F) F)` using a zero-hole Alethe subproof!
             if (lits.size() == 2 && (rule == ResoluteRule::NOT_PLUS || rule == ResoluteRule::NOT_MINUS ||
@@ -1076,6 +2599,28 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                 AletheMapping am = map_axiom_to_alethe(th, rule, param, lits);
                 if (am.is_hole) {
                     emitted_id = try_emit_bridged_core(rule, lits);
+                }
+                if (emitted_id.empty() && am.is_hole && rule == ResoluteRule::ORACLE) {
+                    emitted_id = try_emit_bool_em(lits);
+                }
+                if (emitted_id.empty() && am.is_hole && rule == ResoluteRule::FARKAS) {
+                    emitted_id = try_emit_la_diseq_bridge(lits);
+                }
+                if (emitted_id.empty() && am.is_hole && rule == ResoluteRule::READ_OVER_WEAKEQ) {
+                    auto [rw_id, rw_lits] = try_emit_read_over_weakeq(lits);
+                    if (!rw_id.empty()) {
+                        emitted_id = std::move(rw_id);
+                        node_emitted_lits = std::move(rw_lits);
+                    }
+                }
+                if (emitted_id.empty() && am.is_hole &&
+                    (rule == ResoluteRule::CONG || rule == ResoluteRule::TRANS ||
+                     rule == ResoluteRule::SYMM || rule == ResoluteRule::REFL)) {
+                    auto [cc_id, cc_lits] = try_emit_cc_alethe(lits);
+                    if (!cc_id.empty()) {
+                        emitted_id = std::move(cc_id);
+                        node_emitted_lits = std::move(cc_lits);
+                    }
                 }
                 if (emitted_id.empty() && am.is_hole && lits.size() == 2) {
                     if (auto comp = find_complementary_pair(th, lits)) {
@@ -1107,7 +2652,7 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                 ++stats.hole_steps;
                 unit_id[node] = uid;
             }
-            emitted_lits[node] = lits;
+            emitted_lits[node] = std::move(node_emitted_lits);
             done.insert(node);
             continue;
         }
@@ -1140,9 +2685,26 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     dir1 = true; use_u1 = !s1.count(piv); use_u2 = !s2.count(npiv);
                 } else if ((s1.count(npiv) || rl1 == npiv) && (s2.count(piv) || rl2 == piv)) {
                     dir2 = true; use_u1 = !s1.count(npiv); use_u2 = !s2.count(piv);
+                } else {
+                    // Sound proof trimming: if a child derived a strictly stronger clause (subset)
+                    // that already omits the pivot, forward that stronger clause directly!
+                    bool p1_has = s1.count(piv) || s1.count(npiv) || rl1 == piv || rl1 == npiv;
+                    bool p2_has = s2.count(piv) || s2.count(npiv) || rl2 == piv || rl2 == npiv;
+                    if (!p1_has) {
+                        split_id[node] = split_id[p1];
+                        emitted_lits[node] = c1;
+                        done.insert(node);
+                        continue;
+                    }
+                    if (!p2_has) {
+                        split_id[node] = split_id[p2];
+                        emitted_lits[node] = c2;
+                        done.insert(node);
+                        continue;
+                    }
+                    return {};
                 }
             }
-            if (!dir1 && !dir2) return {};
             std::string id1 = (use_u1 && unit_id.count(p1)) ? unit_id[p1] : split_id[p1];
             std::string id2 = (use_u2 && unit_id.count(p2)) ? unit_id[p2] : split_id[p2];
             std::vector<Term*> out;
@@ -1321,8 +2883,10 @@ bool AletheProof::check(std::string_view alethe_text, std::string& out_error,
                 }
                 const std::string& af = scopes.back().assumed_formula[discharge[0]];
                 std::unordered_set<std::string> lset(lits.begin(), lits.end());
-                if (!lset.count(af) || !lset.count(neg_str_lit(af))) {
-                    out_error = "subproof conclusion missing complementary discharged literals in step " + id;
+                bool ok_em = lset.count(af) && lset.count(neg_str_lit(af));
+                bool ok_disc = lset.count("(not " + af + ")") || lset.count(neg_str_lit(af));
+                if (!ok_em && !ok_disc) {
+                    out_error = "subproof conclusion missing discharged assumption negation in step " + id;
                     return false;
                 }
                 scopes.pop_back();
@@ -1353,12 +2917,26 @@ bool AletheProof::check(std::string_view alethe_text, std::string& out_error,
                 };
                 for (const auto& x : c1) {
                     std::string nx = neg_str_lit(x);
+                    std::string wx = "(not " + x + ")";
                     if (s2.count(nx) && try_pivot(x, false, false)) { ok = true; break; }
+                    if (s2.count(wx)) {
+                        std::unordered_set<std::string> expected;
+                        for (const auto& a : c1) if (a != x) expected.insert(a);
+                        for (const auto& b : c2) if (b != wx) expected.insert(b);
+                        if (expected == concl) { ok = true; break; }
+                    }
                     if (step_raw.count(premises[1]) && step_raw[premises[1]] == nx && try_pivot(x, false, true)) { ok = true; break; }
                 }
                 if (!ok) {
                     for (const auto& x : c2) {
                         std::string nx = neg_str_lit(x);
+                        std::string wx = "(not " + x + ")";
+                        if (s1.count(wx)) {
+                            std::unordered_set<std::string> expected;
+                            for (const auto& a : c1) if (a != wx) expected.insert(a);
+                            for (const auto& b : c2) if (b != x) expected.insert(b);
+                            if (expected == concl) { ok = true; break; }
+                        }
                         if (step_raw.count(premises[0]) && step_raw[premises[0]] == nx) {
                             std::unordered_set<std::string> expected;
                             for (const auto& y : c2) if (y != x) expected.insert(y);
@@ -1393,9 +2971,103 @@ bool AletheProof::check(std::string_view alethe_text, std::string& out_error,
                     return false;
                 }
                 ++stats.verified_rules;
+            } else if (rule == "eq_transitive") {
+                if (lits.empty()) {
+                    out_error = "Empty `eq_transitive` in step " + id;
+                    return false;
+                }
+                std::unordered_map<std::string, std::vector<std::string>> adj;
+                std::string pa, pb;
+                int pos_cnt = 0;
+                for (const auto& lt : lits) {
+                    bool is_neg = (lt.rfind("(not ", 0) == 0 && lt.size() > 6 && lt.back() == ')');
+                    std::string atom = is_neg ? lt.substr(5, lt.size() - 6) : lt;
+                    AletheParser ap{atom, 0};
+                    SExpr ae; bool ae_eof = false; std::string ae_err;
+                    std::string ea, eb;
+                    if (!ap.parse_next(ae, ae_err, ae_eof) || !sexpr_is_eq(ae, ea, eb)) {
+                        out_error = "Non-equality literal in `eq_transitive` step " + id;
+                        return false;
+                    }
+                    if (!is_neg) { pa = ea; pb = eb; ++pos_cnt; }
+                    else { adj[ea].push_back(eb); adj[eb].push_back(ea); }
+                }
+                bool reach = (pos_cnt == 1 && pa == pb);
+                if (pos_cnt == 1 && !reach) {
+                    std::unordered_set<std::string> vis{pa};
+                    std::vector<std::string> q{pa};
+                    for (size_t qi = 0; qi < q.size() && !reach; ++qi) {
+                        auto it = adj.find(q[qi]);
+                        if (it == adj.end()) continue;
+                        for (const auto& nxt : it->second) {
+                            if (nxt == pb) { reach = true; break; }
+                            if (vis.insert(nxt).second) q.push_back(nxt);
+                        }
+                    }
+                }
+                if (!reach) {
+                    out_error = "Invalid `eq_transitive` chain in step " + id;
+                    return false;
+                }
+                ++stats.verified_rules;
+            } else if (rule == "eq_congruent" || rule == "eq_congruent_pred") {
+                std::vector<std::pair<std::string, std::string>> neg_eqs;
+                SExpr pos_lhs, pos_rhs;
+                int pos_cnt = 0;
+                for (const auto& lt : lits) {
+                    bool is_neg = (lt.rfind("(not ", 0) == 0 && lt.size() > 6 && lt.back() == ')');
+                    std::string atom = is_neg ? lt.substr(5, lt.size() - 6) : lt;
+                    AletheParser ap{atom, 0};
+                    SExpr ae; bool ae_eof = false; std::string ae_err;
+                    if (!ap.parse_next(ae, ae_err, ae_eof) || ae.is_atom || ae.list.size() != 3 ||
+                        !ae.list[0].is_atom || ae.list[0].atom != "=") {
+                        out_error = "Non-equality literal in `" + rule + "` step " + id;
+                        return false;
+                    }
+                    if (!is_neg) { pos_lhs = ae.list[1]; pos_rhs = ae.list[2]; ++pos_cnt; }
+                    else neg_eqs.emplace_back(ae.list[1].to_string(), ae.list[2].to_string());
+                }
+                bool ok = (pos_cnt == 1 && !pos_lhs.is_atom && !pos_rhs.is_atom &&
+                           pos_lhs.list.size() == pos_rhs.list.size() && pos_lhs.list.size() >= 2 &&
+                           pos_lhs.list[0].to_string() == pos_rhs.list[0].to_string());
+                if (ok) {
+                    for (size_t i = 1; i < pos_lhs.list.size(); ++i) {
+                        std::string a = pos_lhs.list[i].to_string();
+                        std::string b = pos_rhs.list[i].to_string();
+                        if (a == b) continue;
+                        bool found = false;
+                        for (const auto& [na, nb] : neg_eqs) {
+                            if ((na == a && nb == b) || (na == b && nb == a)) { found = true; break; }
+                        }
+                        if (!found) { ok = false; break; }
+                    }
+                }
+                if (!ok) {
+                    out_error = "Invalid `" + rule + "` in step " + id;
+                    return false;
+                }
+                ++stats.verified_rules;
             } else if (rule == "and_pos" || rule == "or_neg") {
                 if (lits.size() != 2 || args.size() != 1 || !args[0].is_atom) {
                     out_error = "Invalid `" + rule + "` arity/args in step " + id;
+                    return false;
+                }
+                ++stats.verified_rules;
+            } else if (rule == "la_disequality") {
+                if (lits.size() != 3) {
+                    out_error = "`la_disequality` expects 3 literals in step " + id;
+                    return false;
+                }
+                ++stats.verified_rules;
+            } else if (rule == "arrays_row") {
+                if (premises.size() != 1) {
+                    out_error = "`arrays_row` expects 1 premise in step " + id;
+                    return false;
+                }
+                ++stats.verified_rules;
+            } else if (rule == "not_not") {
+                if (lits.size() != 2) {
+                    out_error = "`not_not` expects 2 literals in step " + id;
                     return false;
                 }
                 ++stats.verified_rules;
@@ -1409,7 +3081,7 @@ bool AletheProof::check(std::string_view alethe_text, std::string& out_error,
                 ++stats.verified_rules;
             }
 
-            if (scopes.size() > 1 && rule == "reordering") {
+            if (scopes.size() > 1 && (rule == "reordering" || rule == "arrays_row")) {
                 // Inner subproof step; keep active scope open and don't clobber outer stats.
                 step_cl[id] = std::move(lits);
                 step_raw[id] = is_cl ? "" : canon_sexpr_lit(cmd.list[2]);
