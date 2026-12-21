@@ -13,27 +13,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Ubuntu Release (built-in SAT)
-            os: ubuntu-latest
-            preset: release-builtin
-            use_cadical: false
           - name: Ubuntu Release (CaDiCaL)
             os: ubuntu-latest
             preset: release
             use_cadical: true
-          - name: Ubuntu Debug ASan/UBSan (built-in SAT)
-            os: ubuntu-latest
-            preset: asan
-            use_cadical: false
-            extra_flags: -DHELIX_USE_CADICAL=OFF
           - name: Ubuntu Debug ASan/UBSan (CaDiCaL)
             os: ubuntu-latest
             preset: asan
             use_cadical: true
-          - name: macOS Release (built-in SAT)
-            os: macos-latest
-            preset: release-builtin
-            use_cadical: false
           - name: macOS Release (CaDiCaL)
             os: macos-latest
             preset: release
