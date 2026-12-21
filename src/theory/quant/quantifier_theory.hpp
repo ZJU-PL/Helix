@@ -39,6 +39,9 @@ public:
     uint8_t instantiation_method() const noexcept { return inst_method_; }
     void set_rl_order(bool enabled) noexcept { rl_order_ = enabled; }
     bool rl_order() const noexcept { return rl_order_; }
+    void set_enum_inst(bool enabled) noexcept { enum_inst_ = enabled; }
+    bool enum_inst() const noexcept { return enum_inst_; }
+    void set_enum_inst_limit(uint32_t limit) noexcept { enum_inst_limit_ = limit; }
     const UintLearner& cnstr_learner() const noexcept { return cnstr_learner_; }
     const UintLearner& term_learner() const noexcept { return term_learner_; }
 
@@ -141,6 +144,7 @@ private:
                              std::vector<std::unordered_map<TermVariable*, Term*>>& results,
                              size_t max_results);
     bool instantiate_entry(size_t qidx);
+    bool try_enum_inst();
     bool try_mbqi(bool& out_added_inst);
 
     DPLLEngine& engine_;
@@ -182,6 +186,9 @@ private:
     uint32_t mbqi_rounds_ = 0;
     uint32_t mbqi_cegar_total_ = 0;
     bool rl_order_ = false;
+    bool enum_inst_ = false;
+    uint32_t enum_inst_rounds_ = 0;
+    uint32_t enum_inst_limit_ = 8;
     UintLearner cnstr_learner_;
     UintLearner term_learner_{0x13579bdfu};
     int32_t last_decide_level_ = 0;

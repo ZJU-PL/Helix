@@ -1487,11 +1487,116 @@ void test_bv_ashr_core_routing_and_const_regressions() {
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 
+static void test_bv_intro_pow2() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) { std::cerr << "FAIL [bv_intro_pow2]: " << msg << "\n"; std::abort(); }
+    };
+    struct ErrLog : LogProxy {
+        std::string errs;
+        void log(int level, const std::string& msg) override {
+            if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
+        }
+    };
+
+    // 1. Direct BvPreproc::apply_intro_pow2 checks
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        bv::BvRewriter rw(th);
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Sort* bv1 = th.get_bitvec_sort(1);
+        Sort* s8[2] = {bv8, bv8};
+        Sort* s1[2] = {bv1, bv1};
+        Term* x = th.term(th.declare_fun("x", {}, bv8));
+        Term* b = th.term(th.declare_fun("b", {}, bv1));
+        Term* z8 = th.bitvec_const(BigInt(0), 8);
+        Term* o8 = th.bitvec_const(BigInt(1), 8);
+        Term* m1_8 = th.bitvec_const(BigInt(255), 8);
+        Term* z1 = th.bitvec_const(BigInt(0), 1);
+        Term* o1 = th.bitvec_const(BigInt(1), 1);
+
+        Term* eq1 = th.mk_eq(th.term(th.get_function(smtlib::BVAND, s8), x,
+                                     th.term(th.get_function(smtlib::BVSUB, s8), x, o8)), z8);
+        Term* eq2 = th.mk_eq(z8, th.term(th.get_function(smtlib::BVAND, s8),
+                                         th.term(th.get_function(smtlib::BVADD, s8), x, m1_8), x));
+        Term* neg = th.mk_not(eq1);
+        Term* w1 = th.mk_eq(th.term(th.get_function(smtlib::BVAND, s1), b,
+                                    th.term(th.get_function(smtlib::BVSUB, s1), b, o1)), z1);
+
+        std::vector<Term*> as1{eq1};
+        chk(bv::BvPreproc::apply_intro_pow2(th, rw, as1, {}), "expected eq1 rewritten");
+        chk(as1[0]->is_application() && as1[0]->as_app()->function()->name() == smtlib::EQUALS, "eq1 result not =");
+        chk(as1[0]->as_app()->param(0) == x, "eq1 lhs should be x");
+        chk(as1[0]->as_app()->param(1)->as_app()->function()->name() == smtlib::BVSHL, "eq1 rhs should be bvshl");
+
+        std::vector<Term*> as2{eq2};
+        chk(bv::BvPreproc::apply_intro_pow2(th, rw, as2, {}), "expected eq2 rewritten");
+        chk(as2[0]->as_app()->param(0) == x &&
+            as2[0]->as_app()->param(1)->as_app()->function()->name() == smtlib::BVSHL,
+            "eq2 symmetric bvadd -1 form failed");
+
+        std::vector<Term*> as_neg{neg};
+        chk(!bv::BvPreproc::apply_intro_pow2(th, rw, as_neg, {}), "negated eq1 must NOT be rewritten");
+        chk(as_neg[0] == neg, "negated eq1 changed");
+
+        std::vector<Term*> as_w1{w1};
+        chk(!bv::BvPreproc::apply_intro_pow2(th, rw, as_w1, {}), "1-bit BV must NOT be rewritten");
+    }
+
+    // 2. Exhaustive 4-bit equivalence check + no @bvpow2 leakage in get-model
+    for (int k = 0; k < 16; ++k) {
+        ErrLog log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-models", true);
+        opts.set(":model-check-mode", true);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = "(set-logic QF_BV)(declare-const x (_ BitVec 4))"
+                          "(assert (= (bvand x (bvsub x (_ bv1 4))) (_ bv0 4)))"
+                          "(assert (= x (_ bv" + std::to_string(k) + " 4)))"
+                          "(check-sat)(get-model)";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        bool expect_sat = (k == 0) || ((k & (k - 1)) == 0);
+        if (expect_sat) {
+            chk(out.str().rfind("sat\n", 0) == 0, "4-bit pow2 expected sat");
+            chk(out.str().find("@bvpow2") == std::string::npos, "get-model leaked @bvpow2");
+        } else {
+            chk(out.str().rfind("unsat\n", 0) == 0, "4-bit pow2 expected unsat");
+        }
+    }
+
+    // 3. 64-bit UNSAT check via pow2 encoding
+    {
+        ErrLog log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-logic QF_BV)
+            (declare-const x (_ BitVec 64))
+            (assert (= (bvand x (bvsub x (_ bv1 64))) (_ bv0 64)))
+            (assert (bvugt x (_ bv0 64)))
+            (assert (bvult x (_ bv32 64)))
+            (assert (distinct x (_ bv1 64) (_ bv2 64) (_ bv4 64) (_ bv8 64) (_ bv16 64)))
+            (check-sat)
+        )");
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str() == "unsat\n", ("64-bit pow2 got: " + out.str()).c_str());
+    }
+
+    std::cout << "[PASS] test_bv_intro_pow2\n";
+}
+
 int main() {
     test_bv_four_phases();
     test_bv_merge_table();
     test_bv_array_model_and_lshr_regressions();
     test_bv_ashr_core_routing_and_const_regressions();
+    test_bv_intro_pow2();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

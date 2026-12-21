@@ -2435,11 +2435,15 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
         }
     }
 
-    // Bitwuzla-inspired multi-pass preprocessing on fresh level-0 non-core solves:
+    // Bitwuzla/cvc5-inspired multi-pass preprocessing on fresh level-0 non-core solves:
+    //   0) bv_intro_pow2 (rewrite `a & b = 0` with `a - b = ±1` into `x = 1 << sk`)
     //   1) embedded_constraints (substitute top-level asserted formulas across Boolean/ITE/=/distinct contexts)
     //   2) skeleton_preproc (CaDiCaL simplify() on propositional skeleton + backbone unit propagation)
     std::vector<Term*> preproc_implied;
     if (allow_global_preproc) {
+        if (!new_rewritten.empty()) {
+            BvPreproc::apply_intro_pow2(th_, rewriter_, new_rewritten, skip_assert, term_req_);
+        }
         if (new_rewritten.size() >= 2) {
             if (BvPreproc::apply_embedded_constraints(th_, new_rewritten, skip_assert, term_req_)) {
                 for (size_t k = 0; k < new_rewritten.size(); ++k) {

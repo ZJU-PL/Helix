@@ -907,6 +907,192 @@ bool QuantifierTheory::has_active_quantifiers() const noexcept {
     return false;
 }
 
+bool QuantifierTheory::try_enum_inst() {
+    std::vector<size_t> active_indices;
+    for (size_t i = 0; i < quants_.size(); ++i) {
+        if (engine_.is_true(quants_[i].guard_lit) &&
+            quants_[i].inst_count < max_inst_per_quant_ &&
+            !quants_[i].vars.empty() &&
+            quants_[i].body != th_.true_term()) {
+            active_indices.push_back(i);
+        }
+    }
+    if (active_indices.empty()) return false;
+
+    // Memoized bounded AST size so smaller ground terms are enumerated first.
+    std::unordered_map<const Term*, uint32_t> size_cache;
+    auto term_size = [&](Term* root) -> uint32_t {
+        if (!root) return UINT32_MAX;
+        if (auto it = size_cache.find(root); it != size_cache.end()) return it->second;
+        struct Frame { const Term* t; bool post; };
+        std::vector<Frame> st{{root, false}};
+        std::unordered_set<const Term*> visiting;
+        while (!st.empty()) {
+            Frame fr = st.back();
+            st.pop_back();
+            const Term* t = fr.t;
+            while (t && t->is_annotated()) t = t->as_annot()->subterm();
+            if (!t || size_cache.count(t)) continue;
+            if (!fr.post) {
+                if (!t->is_application() || t->as_app()->num_params() == 0) {
+                    size_cache[t] = 1;
+                    continue;
+                }
+                if (size_cache.size() > 4096) {
+                    size_cache[t] = 64;
+                    continue;
+                }
+                if (!visiting.insert(t).second) {
+                    continue;
+                }
+                st.push_back({t, true});
+                for (Term* p : t->as_app()->parameters()) st.push_back({p, false});
+            } else {
+                uint32_t s = 1;
+                for (Term* p : t->as_app()->parameters()) {
+                    const Term* sp = p;
+                    while (sp && sp->is_annotated()) sp = sp->as_annot()->subterm();
+                    auto it = size_cache.find(sp);
+                    uint32_t cs = (it != size_cache.end()) ? it->second : 1;
+                    s = (s + cs > 1024) ? 1024 : (s + cs);
+                }
+                size_cache[t] = s;
+            }
+        }
+        const Term* sr = root;
+        while (sr && sr->is_annotated()) sr = sr->as_annot()->subterm();
+        auto it = size_cache.find(sr);
+        return (it != size_cache.end()) ? it->second : 1;
+    };
+
+    // For each CC equivalence class, pick its smallest non-internal representative member.
+    struct RepChoice {
+        Term* term = nullptr;
+        uint32_t size = UINT32_MAX;
+        bool is_internal = false;
+    };
+    std::unordered_map<CCTerm*, RepChoice> best_per_rep;
+    for (CCTerm* t : cc_.all_terms()) {
+        if (!t || !t->flat_term() || t->flat_term()->is_quantified()) continue;
+        Term* ft = t->flat_term();
+        bool is_int = ft->is_application() &&
+                      ft->as_app()->function()->name().rfind("@", 0) == 0;
+        uint32_t sz = term_size(ft);
+        CCTerm* rep = t->rep();
+        auto [it, ins] = best_per_rep.emplace(rep, RepChoice{ft, sz, is_int});
+        if (!ins) {
+            bool better = (!is_int && it->second.is_internal) ||
+                          (is_int == it->second.is_internal &&
+                           (sz < it->second.size ||
+                            (sz == it->second.size && ft->id() < it->second.term->id())));
+            if (better) it->second = RepChoice{ft, sz, is_int};
+        }
+    }
+
+    auto collect_cands_for_sort = [&](Sort* s) -> std::vector<Term*> {
+        std::vector<RepChoice> user_rc;
+        std::vector<RepChoice> internal_rc;
+        for (const auto& [rep, rc] : best_per_rep) {
+            (void)rep;
+            if (!rc.term->sort()->equals_sort(s)) continue;
+            if (rc.is_internal) internal_rc.push_back(rc);
+            else user_rc.push_back(rc);
+        }
+        auto& chosen = !user_rc.empty() ? user_rc : internal_rc;
+        std::sort(chosen.begin(), chosen.end(), [](const RepChoice& a, const RepChoice& b) {
+            if (a.size != b.size) return a.size < b.size;
+            return a.term->id() < b.term->id();
+        });
+        std::vector<Term*> out;
+        out.reserve(std::min<size_t>(chosen.size(), 32));
+        for (const auto& rc : chosen) {
+            out.push_back(rc.term);
+            if (out.size() >= 32) break;
+        }
+        if (out.empty()) {
+            Term* pick = nullptr;
+            if (s->is_int_sort()) pick = th_.numeral(0, s);
+            else if (s->is_real_sort()) pick = th_.constant(Rational::zero(), s);
+            else if (s->is_bool_sort()) pick = th_.false_term();
+            else if (!s->is_array_sort() && !s->is_numeric_sort()) {
+                std::string wname = "@qwitness_" + s->to_string();
+                FunctionSymbol* wfn = th_.get_or_create_instantiated_fun(
+                    wname, {}, {}, s,
+                    FunctionSymbol::INTERNAL | FunctionSymbol::UNINTERPRETEDINTERNAL);
+                pick = th_.term(wfn);
+                clausifier_.create_cc_term(pick, nullptr);
+            }
+            if (pick) out.push_back(pick);
+        }
+        return out;
+    };
+
+    bool added_any = false;
+    for (size_t qidx : active_indices) {
+        if (quants_[qidx].inst_count >= max_inst_per_quant_) continue;
+        // Copy fields before clausifier_.add_formula() may append nested quantifiers.
+        const Literal guard_lit = quants_[qidx].guard_lit;
+        Term* const body = quants_[qidx].body;
+        const auto vars_copy = quants_[qidx].vars;
+        const SourceAnnotation* const source = quants_[qidx].source;
+
+        std::vector<std::vector<Term*>> cands(vars_copy.size());
+        size_t max_sum = 0;
+        bool ok = true;
+        for (size_t vi = 0; vi < vars_copy.size(); ++vi) {
+            cands[vi] = collect_cands_for_sort(vars_copy[vi]->sort());
+            if (cands[vi].empty()) { ok = false; break; }
+            max_sum += cands[vi].size() - 1;
+        }
+        if (!ok) continue;
+
+        // Enumerate index tuples in increasing sum order (cvc5 enumInstSum style).
+        constexpr size_t kMaxAttemptsPerQuant = 256;
+        size_t attempts = 0;
+        bool emitted_for_q = false;
+        std::vector<size_t> idx(vars_copy.size(), 0);
+        auto dfs_sum = [&](auto& self, size_t vi, size_t rem) -> void {
+            if (emitted_for_q || attempts >= kMaxAttemptsPerQuant ||
+                quants_[qidx].inst_count >= max_inst_per_quant_) {
+                return;
+            }
+            if (vi + 1 == vars_copy.size()) {
+                if (rem >= cands[vi].size()) return;
+                idx[vi] = rem;
+                ++attempts;
+                std::unordered_map<TermVariable*, Term*> subst;
+                for (size_t k = 0; k < vars_copy.size(); ++k) {
+                    subst[vars_copy[k]] = cands[k][idx[k]];
+                }
+                Term* inst = substitute_term(th_, body, subst);
+                if (inst_seen_.count(inst)) return;
+                if (eval_ground_status(inst) > 0) return;
+                if (!propagate_unknown_aux_ && inst->is_application() &&
+                    inst->as_app()->function()->name().rfind("@AUX", 0) == 0) {
+                    return;
+                }
+                if (!inst_seen_.insert(inst).second) return;
+                Term* guarded = th_.mk_implies(guard_lit.get_smt_formula(th_), inst);
+                ++quants_[qidx].inst_count;
+                added_any = true;
+                emitted_for_q = true;
+                clausifier_.add_formula(guarded, source);
+                return;
+            }
+            size_t lim = std::min(rem, cands[vi].size() - 1);
+            for (size_t c = 0; c <= lim; ++c) {
+                idx[vi] = c;
+                self(self, vi + 1, rem - c);
+                if (emitted_for_q || attempts >= kMaxAttemptsPerQuant) return;
+            }
+        };
+        for (size_t sum = 0; sum <= max_sum && !emitted_for_q && attempts < kMaxAttemptsPerQuant; ++sum) {
+            dfs_sum(dfs_sum, 0, sum);
+        }
+    }
+    return added_any;
+}
+
 bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
     out_added_inst = false;
     std::vector<size_t> active_indices;
@@ -1653,23 +1839,32 @@ Clause* QuantifierTheory::final_check() {
     if (any && engine_changed) {
         ++rounds_;
         invalidate_mbqi();
-    } else if (!mbqi_verified_ && mbqi_rounds_ < 6) {
-        ++mbqi_rounds_;
+    } else {
         bool cegar_added = false;
-        bool ok = try_mbqi(cegar_added);
-        if (ok) {
-            bool still_pending = linar_.has_pending_suggestion() ||
-                                 linar_.has_non_integral_int_var() ||
-                                 (linar_.nl_has_constraints() && !linar_.nl_all_satisfied());
-            if (!still_pending) {
-                mbqi_verified_ = true;
-                mbqi_verified_trail_ = engine_.trail().size();
-                mbqi_verified_atoms_ = engine_.all_atoms().size();
-                mbqi_verified_epoch_ = cc_.merge_epoch();
+        if (!mbqi_verified_ && mbqi_rounds_ < 6) {
+            ++mbqi_rounds_;
+            bool ok = try_mbqi(cegar_added);
+            if (ok) {
+                bool still_pending = linar_.has_pending_suggestion() ||
+                                     linar_.has_non_integral_int_var() ||
+                                     (linar_.nl_has_constraints() && !linar_.nl_all_satisfied());
+                if (!still_pending) {
+                    mbqi_verified_ = true;
+                    mbqi_verified_trail_ = engine_.trail().size();
+                    mbqi_verified_atoms_ = engine_.all_atoms().size();
+                    mbqi_verified_epoch_ = cc_.merge_epoch();
+                }
+            } else if (cegar_added) {
+                invalidate_mbqi();
+                ++rounds_;
             }
-        } else if (cegar_added) {
-            invalidate_mbqi();
-            ++rounds_;
+        }
+        if (!mbqi_verified_ && !cegar_added && enum_inst_ && enum_inst_rounds_ < enum_inst_limit_) {
+            if (try_enum_inst()) {
+                ++enum_inst_rounds_;
+                ++rounds_;
+                invalidate_mbqi();
+            }
         }
     }
     return nullptr;
@@ -1731,6 +1926,7 @@ void QuantifierTheory::pop() {
     last_fc_trail_size_ = 0;
     last_fc_atoms_size_ = 0;
     rounds_ = 0;
+    enum_inst_rounds_ = 0;
     invalidate_mbqi();
     mbqi_cegar_total_ = 0;
     hit_incomplete_ = !quants_.empty();

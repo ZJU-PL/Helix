@@ -2,6 +2,7 @@
 #include "logic/smtlib_constants.hpp"
 #include "sat/sat_solver_factory.hpp"
 #include "theory/bv/aig.hpp"
+#include "theory/bv/bv_rewriter.hpp"
 #include "util/logger.hpp"
 
 #include <unordered_map>
@@ -18,7 +19,108 @@ bool is_bool_skeleton_op(std::string_view name, size_t nparams) noexcept {
     return false;
 }
 
+bool is_bv_zero(const Term* t) noexcept {
+    return t && t->is_constant() && t->sort()->is_bitvec_sort() &&
+           t->as_const()->as_bigint().is_zero();
+}
+
 } // namespace
+
+bool BvPreproc::apply_intro_pow2(Theory& th,
+                                 BvRewriter& rewriter,
+                                 std::vector<Term*>& assertions,
+                                 const std::vector<bool>& skip_assert,
+                                 TerminationRequest* term_req) {
+    if (assertions.empty()) return false;
+
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> cache;
+    uint64_t steps = 0;
+    bool any_changed = false;
+
+    auto rewrite_eq = [&](Term* node) -> Term* {
+        auto* app = node->as_app();
+        if (app->num_params() != 2) return node;
+        Term* lhs = app->param(0);
+        Term* rhs = app->param(1);
+        while (lhs && lhs->is_annotated()) lhs = lhs->as_annot()->subterm();
+        while (rhs && rhs->is_annotated()) rhs = rhs->as_annot()->subterm();
+        if (!lhs || !rhs) return node;
+        Sort* rs = lhs->sort()->real_sort();
+        if (!rs->is_bitvec_sort()) return node;
+        uint32_t w = rs->bitvec_width();
+        if (w < 2) return node;
+
+        Term* bv_and = nullptr;
+        if (is_bv_zero(lhs)) bv_and = rhs;
+        else if (is_bv_zero(rhs)) bv_and = lhs;
+        else return node;
+
+        if (!bv_and->is_application()) return node;
+        auto* aand = bv_and->as_app();
+        if (aand->function()->name() != smtlib::BVAND || aand->num_params() != 2) return node;
+        Term* a = aand->param(0);
+        Term* b = aand->param(1);
+        if (a == b) return node;
+
+        Sort* s2[2] = {rs, rs};
+        FunctionSymbol* bvadd_f = th.get_function(smtlib::BVADD, s2);
+        BigInt one(1);
+        Term* one_t = th.bitvec_const(one, w);
+        Term* x = nullptr;
+        if (rewriter.rewrite(th.mk_eq(a, th.term(bvadd_f, b, one_t)), {}, term_req) == th.true_term()) {
+            x = a;
+        } else if (rewriter.rewrite(th.mk_eq(b, th.term(bvadd_f, a, one_t)), {}, term_req) == th.true_term()) {
+            x = b;
+        } else {
+            return node;
+        }
+
+        FunctionSymbol* bvshl_f = th.get_function(smtlib::BVSHL, s2);
+        Term* sk = th.term(th.get_or_create_fresh_aux_fun("@bvpow2", {}, rs));
+        Term* sh = th.term(bvshl_f, one_t, sk);
+        return th.mk_eq(x, sh);
+    };
+
+    auto pow2_rec = [&](auto& self, Term* node) -> Term* {
+        if (term_req && (++steps & 4095u) == 0 && term_req->is_termination_requested()) {
+            throw BvTimeout{};
+        }
+        while (node && node->is_annotated()) node = node->as_annot()->subterm();
+        if (!node || !node->is_application()) return node;
+        if (auto it = cache.find(node); it != cache.end()) return it->second;
+
+        Term* res = node;
+        auto* app = node->as_app();
+        std::string_view fn = app->function()->name();
+        if (fn == smtlib::AND && app->num_params() >= 1) {
+            bool ch = false;
+            std::vector<Term*> children;
+            children.reserve(app->num_params());
+            for (Term* c : app->parameters()) {
+                Term* nc = self(self, c);
+                if (nc != c) ch = true;
+                children.push_back(nc);
+            }
+            if (ch) res = th.mk_and(children);
+        } else if (fn == smtlib::EQUALS && app->num_params() == 2) {
+            res = rewrite_eq(node);
+        }
+        cache.emplace(node, res);
+        return res;
+    };
+
+    for (size_t i = 0; i < assertions.size(); ++i) {
+        if (i < skip_assert.size() && skip_assert[i]) continue;
+        Term* cur = assertions[i];
+        if (!cur || cur == th.true_term() || cur == th.false_term()) continue;
+        Term* nxt = pow2_rec(pow2_rec, cur);
+        if (nxt != cur) {
+            assertions[i] = nxt;
+            any_changed = true;
+        }
+    }
+    return any_changed;
+}
 
 bool BvPreproc::apply_embedded_constraints(Theory& th,
                                            std::vector<Term*>& assertions,

@@ -6,6 +6,8 @@ build/
 build-*/
 CMakeUserPresets.json
 
+*.plist
+
 # Editor / OS
 .DS_Store
 .vscode/

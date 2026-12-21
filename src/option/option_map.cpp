@@ -68,6 +68,7 @@ void OptionMap::init_defaults() {
     la_diophantine_ = true;
     diff_logic_fast_ = true;
     quant_rl_order_ = false;
+    quant_enum_inst_ = false;
     ef_solver_ = "auto";
     ef_gen_mode_ = "auto";
     logger_.set_loglevel(verbosity_);
@@ -144,6 +145,7 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":la-diophantine" ||
            key == ":diff-logic-fast" ||
            key == ":quant-rl-order" ||
+           key == ":quant-enum-inst" ||
            key == ":ef-solver" ||
            key == ":ef-gen-mode";
 }
@@ -278,6 +280,7 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     if (key == ":la-diophantine") { la_diophantine_ = as_bool(); return; }
     if (key == ":diff-logic-fast") { diff_logic_fast_ = as_bool(); return; }
     if (key == ":quant-rl-order") { quant_rl_order_ = as_bool(); return; }
+    if (key == ":quant-enum-inst") { quant_enum_inst_ = as_bool(); return; }
     if (key == ":ef-solver") {
         std::string l = to_lower_copy(as_str());
         if (l != "auto" && l != "on" && l != "off") {
@@ -372,6 +375,7 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":la-diophantine") return la_diophantine_;
     if (key == ":diff-logic-fast") return diff_logic_fast_;
     if (key == ":quant-rl-order") return quant_rl_order_;
+    if (key == ":quant-enum-inst") return quant_enum_inst_;
     if (key == ":ef-solver") return ef_solver_;
     if (key == ":ef-gen-mode") return ef_gen_mode_;
     throw UnsupportedOperationException("Unknown option " + std::string(key));

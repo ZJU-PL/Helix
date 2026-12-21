@@ -52,6 +52,7 @@ void HelixSolver::init_engine() {
     quant_->set_propagate_unknown_aux(options_.propagate_unknown_aux());
     quant_->set_instantiation_method(static_cast<uint8_t>(options_.instantiation_method()));
     quant_->set_rl_order(options_.quant_rl_order());
+    quant_->set_enum_inst(options_.quant_enum_inst());
     bv_theory_ = std::make_unique<bv::BvTheory>(theory_, options_.logger(), &timeout_);
     bv_quant_ = std::make_unique<bv::BvQuantSolver>(theory_, options_.logger(), &timeout_);
     dl_solver_ = std::make_unique<dl::DiffLogicSolver>(theory_, options_.logger(), &timeout_);
@@ -209,6 +210,8 @@ void HelixSolver::set_option(std::string_view opt, const OptionValue& value) {
         linar_->set_transitive_prop(options_.la_transitive_prop());
     } else if (opt == ":quant-rl-order" && quant_) {
         quant_->set_rl_order(options_.quant_rl_order());
+    } else if (opt == ":quant-enum-inst" && quant_) {
+        quant_->set_enum_inst(options_.quant_enum_inst());
     } else if (opt == smtlib::INSTANTIATION_METHOD && quant_) {
         quant_->set_instantiation_method(static_cast<uint8_t>(options_.instantiation_method()));
     } else if (opt == smtlib::UNKNOWN_TERM_DAWGS && quant_) {

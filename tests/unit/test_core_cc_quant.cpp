@@ -13,6 +13,8 @@
 #include "logic/theory.hpp"
 #include "model/model.hpp"
 #include "option/option_map.hpp"
+#include "smtlib2/helix_solver.hpp"
+#include "smtlib2/smtlib2_parser.hpp"
 #include "proof/model_prover.hpp"
 #include "proof/proof_simplifier.hpp"
 #include "proof/resolute_rules.hpp"
@@ -454,6 +456,101 @@ static void test_cc_trigger_network() {
     std::cout << "[PASS] test_cc_trigger_network\n";
 }
 
+static void test_quant_enum_inst() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) { std::cerr << "FAIL [quant_enum_inst]: " << msg << "\n"; std::abort(); }
+    };
+    struct ErrLog : LogProxy {
+        std::string errs;
+        void log(int level, const std::string& msg) override {
+            if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
+        }
+    };
+    auto run = [&chk](const std::string& smt, bool enum_on) {
+        ErrLog log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":quant-enum-inst", enum_on);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        chk(std::get<bool>(solver.get_option(":quant-enum-inst")) == enum_on, "option roundtrip mismatch");
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        if (!log.errs.empty()) {
+            std::cerr << "Errors: " << log.errs << "\n";
+            std::abort();
+        }
+        return out.str();
+    };
+
+    // Default option value is false
+    {
+        ErrLog log;
+        OptionMap opts(log, false);
+        chk(!opts.quant_enum_inst(), ":quant-enum-inst default should be false");
+        opts.set_from_string(":quant-enum-inst", "true");
+        chk(opts.quant_enum_inst(), ":quant-enum-inst set true failed");
+    }
+
+    // 1. Triggerless 2-variable arithmetic+UF refutation with multiple ground terms:
+    // enum-inst sorts ground reps by size and enumerates in increasing index-sum order.
+    {
+        std::string smt = R"(
+            (set-logic UFLIA)
+            (declare-const a Int)
+            (declare-const b Int)
+            (declare-const c Int)
+            (declare-fun g (Int) Int)
+            (assert (= a 2))
+            (assert (= b 3))
+            (assert (= c (g (g (g (g a))))))
+            (assert (forall ((x Int) (y Int))
+                (or (< x 0) (< y 0) (not (= (+ x y) 5)))))
+            (check-sat)
+        )";
+        std::string r_on = run(smt, true);
+        chk(r_on == "unsat\n", ("enum-inst=true expected unsat, got: " + r_on).c_str());
+        std::string r_off = run(smt, false);
+        chk(r_off != "sat\n", ("enum-inst=false must be sound, got: " + r_off).c_str());
+    }
+
+    // 2. Satisfiable quantified formula stays sound (never unsat) with enum-inst=true
+    {
+        std::string smt = R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-const a U)
+            (declare-const b U)
+            (declare-fun P (U) Bool)
+            (assert (P a))
+            (assert (forall ((x U)) (or (P x) (= x b))))
+            (check-sat)
+        )";
+        std::string r_on = run(smt, true);
+        chk(r_on != "unsat\n", ("SAT UF formula must not be unsat, got: " + r_on).c_str());
+    }
+
+    // 3. SMT-LIB set-option toggling works cleanly mid-script
+    {
+        ErrLog log;
+        OptionMap opts(log, false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-option :print-success false)
+            (set-option :quant-enum-inst false)
+            (get-option :quant-enum-inst)
+            (set-option :quant-enum-inst true)
+            (get-option :quant-enum-inst)
+        )");
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str() == "false\ntrue\n", ("get-option got: " + out.str()).c_str());
+    }
+
+    std::cout << "[PASS] test_quant_enum_inst\n";
+}
+
 
 int main() {
     test_rational();
@@ -462,6 +559,7 @@ int main() {
     test_dawg_and_ematching();
     test_five_module_upgrades();
     test_cc_trigger_network();
+    test_quant_enum_inst();
     std::cout << "All core/cc/quant tests passed!\n";
     return 0;
 }

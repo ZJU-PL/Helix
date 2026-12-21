@@ -10,10 +10,23 @@
 
 namespace helix::bv {
 
-// Bitwuzla-inspired preprocessing passes executed before bit-blasting on level-0
-// non-core assertion batches (embedded_constraints + propositional skeleton_preproc).
+class BvRewriter;
+
+// Bitwuzla/cvc5-inspired preprocessing passes executed before bit-blasting on level-0
+// non-core assertion batches (intro_pow2 + embedded_constraints + propositional skeleton_preproc).
 class BvPreproc {
 public:
+    // Pass 0 (cvc5 bv-intro-pow2):
+    // In strictly positive top-level conjunctions, rewrite `(= (bvand a b) 0)` when
+    // `a - b == 1` (or `b - a == 1`) mod 2^w (w >= 2) into `(= x (bvshl 1 sk))` with a
+    // fresh internal bit-vector variable `sk` (exact equisatisfiability, preserving models
+    // on all user variables since `bvshl 1 w == 0`).
+    static bool apply_intro_pow2(Theory& th,
+                                 BvRewriter& rewriter,
+                                 std::vector<Term*>& assertions,
+                                 const std::vector<bool>& skip_assert,
+                                 TerminationRequest* term_req = nullptr);
+
     // Pass 1 (Bitwuzla embedded_constraints):
     // For every top-level asserted non-constant formula `a` (or `(not a)`),
     // substitute `a -> true` (or `a -> false`) inside all other assertions
