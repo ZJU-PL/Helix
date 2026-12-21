@@ -582,6 +582,13 @@ void LinArSolve::pivot(uint32_t row_idx, uint32_t entering_id) {
     assert(vars_[entering_id]->col_rows.empty());
 }
 
+static inline Rational la_signed_coeff(Literal r, const Rational& mag, bool is_lower) noexcept {
+    if (is_lower && !r.is_null() && r.get_atom() && r.get_atom()->kind() == AtomKind::LAEquality) {
+        return mag.negate();
+    }
+    return mag;
+}
+
 Clause* LinArSolve::make_row_conflict(const TableauRow& row, bool violated_lower) {
     // If basic variable b violated its lower bound: b < lower_b, so b >= lower_b is infeasible.
     // Since b - sum(a_j * x_j) = 0, negate for upper:
@@ -592,28 +599,28 @@ Clause* LinArSolve::make_row_conflict(const TableauRow& row, bool violated_lower
     std::vector<Literal> lits;
     lits.reserve(row.idx.size() + 1);
     const uint32_t gen = next_lit_stamp();
-    auto add_reason = [&](Literal r, const Rational& coeff) {
+    auto add_reason = [&](Literal r, const Rational& coeff, bool is_lower) {
         if (r.is_null()) return;
-        ann->add(r, coeff);
+        ann->add(r, la_signed_coeff(r, coeff, is_lower));
         Literal neg = r.negate();
         if (mark_seen_lit(neg, gen)) lits.push_back(neg);
     };
 
     if (violated_lower) {
-        add_reason(b->lower_reason, Rational::one());
+        add_reason(b->lower_reason, Rational::one(), true);
         for (size_t k = 0; k < row.idx.size(); ++k) {
             LinVar* x = vars_[row.idx[k]];
             const Rational& c = row.coeff[k];
-            if (c.is_negative()) add_reason(x->lower_reason, c.abs());
-            else add_reason(x->upper_reason, c);
+            if (c.is_negative()) add_reason(x->lower_reason, c.abs(), true);
+            else add_reason(x->upper_reason, c, false);
         }
     } else {
-        add_reason(b->upper_reason, Rational::one());
+        add_reason(b->upper_reason, Rational::one(), false);
         for (size_t k = 0; k < row.idx.size(); ++k) {
             LinVar* x = vars_[row.idx[k]];
             const Rational& c = row.coeff[k];
-            if (c.is_negative()) add_reason(x->upper_reason, c.abs());
-            else add_reason(x->lower_reason, c);
+            if (c.is_negative()) add_reason(x->upper_reason, c.abs(), false);
+            else add_reason(x->lower_reason, c, true);
         }
     }
     return engine_.make_theory_clause(std::move(lits), ann);
@@ -832,9 +839,12 @@ Clause* LinArSolve::assert_lower(LinVar* v, const InfinitesimalNumber& bound, Li
     if (v->upper.is_finite() && nb > v->upper) {
         auto* ann = engine_.own_annotation<LAAnnotation>("Bounds");
         std::vector<Literal> lits;
-        if (!reason.is_null()) { ann->add(reason, Rational::one()); lits.push_back(reason.negate()); }
+        if (!reason.is_null()) {
+            ann->add(reason, la_signed_coeff(reason, Rational::one(), true));
+            lits.push_back(reason.negate());
+        }
         if (!v->upper_reason.is_null() && v->upper_reason != reason) {
-            ann->add(v->upper_reason, Rational::one());
+            ann->add(v->upper_reason, la_signed_coeff(v->upper_reason, Rational::one(), false));
             lits.push_back(v->upper_reason.negate());
         }
         return engine_.make_theory_clause(std::move(lits), ann);
@@ -863,9 +873,12 @@ Clause* LinArSolve::assert_upper(LinVar* v, const InfinitesimalNumber& bound, Li
     if (v->lower.is_finite() && nb < v->lower) {
         auto* ann = engine_.own_annotation<LAAnnotation>("Bounds");
         std::vector<Literal> lits;
-        if (!reason.is_null()) { ann->add(reason, Rational::one()); lits.push_back(reason.negate()); }
+        if (!reason.is_null()) {
+            ann->add(reason, la_signed_coeff(reason, Rational::one(), false));
+            lits.push_back(reason.negate());
+        }
         if (!v->lower_reason.is_null() && v->lower_reason != reason) {
-            ann->add(v->lower_reason, Rational::one());
+            ann->add(v->lower_reason, la_signed_coeff(v->lower_reason, Rational::one(), true));
             lits.push_back(v->lower_reason.negate());
         }
         return engine_.make_theory_clause(std::move(lits), ann);
@@ -1039,7 +1052,7 @@ void LinArSolve::propagate_row_bounds_for_var(LinVar* v) {
                     const Rational& c = row.coeff[k];
                     Literal xr = c.is_negative() ? x->upper_reason : x->lower_reason;
                     rs.push_back(xr);
-                    ann->add(xr, c.abs());
+                    ann->add(xr, la_signed_coeff(xr, c.abs(), !c.is_negative()));
                 }
                 prop_queue_.push_back({bc->get_neg_lit(), std::move(rs), ann});
                 ++emitted;
@@ -1061,7 +1074,7 @@ void LinArSolve::propagate_row_bounds_for_var(LinVar* v) {
                     const Rational& c = row.coeff[k];
                     Literal xr = c.is_negative() ? x->lower_reason : x->upper_reason;
                     rs.push_back(xr);
-                    ann->add(xr, c.abs());
+                    ann->add(xr, la_signed_coeff(xr, c.abs(), c.is_negative()));
                 }
                 prop_queue_.push_back({bc->get_pos_lit(), std::move(rs), ann});
                 ++emitted;
@@ -1306,11 +1319,11 @@ Clause* LinArSolve::check_disequalities() {
                 std::vector<Literal> lits{dlit.negate()};
                 ann->add(dlit, Rational::one());
                 if (!v->lower_reason.is_null() && v->lower_reason != dlit.negate()) {
-                    ann->add(v->lower_reason, Rational::one());
+                    ann->add(v->lower_reason, la_signed_coeff(v->lower_reason, Rational::one(), true));
                     lits.push_back(v->lower_reason.negate());
                 }
                 if (!v->upper_reason.is_null() && v->upper_reason != v->lower_reason && v->upper_reason != dlit.negate()) {
-                    ann->add(v->upper_reason, Rational::one());
+                    ann->add(v->upper_reason, la_signed_coeff(v->upper_reason, Rational::one(), false));
                     lits.push_back(v->upper_reason.negate());
                 }
                 return engine_.make_theory_clause(std::move(lits), ann);

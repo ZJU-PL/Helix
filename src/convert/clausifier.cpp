@@ -42,6 +42,23 @@ void Clausifier::add_clause(std::vector<Literal> lits, const SourceAnnotation* s
     engine_.add_formula_clause(std::move(filtered), source, source, orig);
 }
 
+void Clausifier::add_taut_clause(std::vector<Literal> lits, const SourceAnnotation* source,
+                                 Term* orig, std::string_view rule) {
+    if (source) {
+        add_clause(std::move(lits), source, orig);
+        return;
+    }
+    std::vector<Literal> filtered;
+    filtered.reserve(lits.size());
+    for (Literal l : lits) {
+        if (l == true_lit_) return;
+        if (l == false_lit_) continue;
+        filtered.push_back(l);
+    }
+    auto* ann = engine_.own_annotation<TautologyAnnotation>(rule);
+    engine_.add_formula_clause(std::move(filtered), ann, nullptr, orig);
+}
+
 bool Clausifier::is_pure_arith_app(const Term* t) const noexcept {
     if (t->is_constant()) return t->sort()->is_numeric_sort();
     if (!t->is_application()) return false;
@@ -738,10 +755,10 @@ Literal Clausifier::encode_eq(Term* a, Term* b, const SourceAnnotation* source) 
         Literal lb = get_literal(b, true, true, source);
         Term* eq_t = th_.mk_eq(a, b);
         Literal p = get_or_create_proxy(eq_t);
-        add_clause({p.negate(), la.negate(), lb}, source, eq_t);
-        add_clause({p.negate(), la, lb.negate()}, source, eq_t);
-        add_clause({p, la, lb}, source, eq_t);
-        add_clause({p, la.negate(), lb.negate()}, source, eq_t);
+        add_taut_clause({p.negate(), la.negate(), lb}, source, eq_t, "=-1");
+        add_taut_clause({p.negate(), la, lb.negate()}, source, eq_t, "=-2");
+        add_taut_clause({p, la, lb}, source, eq_t, "=+1");
+        add_taut_clause({p, la.negate(), lb.negate()}, source, eq_t, "=+2");
         // If either side is a select/uninterpreted bool app, also bridge to CCEquality
         bool a_cc = a->is_application() && (a->as_app()->function()->name() == smtlib::SELECT || a->as_app()->function()->is_uninterpreted());
         bool b_cc = b->is_application() && (b->as_app()->function()->name() == smtlib::SELECT || b->as_app()->function()->is_uninterpreted());
@@ -938,12 +955,12 @@ void Clausifier::define_proxy(Literal p, Term* f, bool need_pos, bool need_neg,
         std::vector<Literal> sub_lits;
         for (Term* sub : ps) sub_lits.push_back(get_literal(sub, do_pos, do_neg, source));
         if (do_pos) {
-            for (Literal sl : sub_lits) add_clause({p.negate(), sl}, source, f);
+            for (Literal sl : sub_lits) add_taut_clause({p.negate(), sl}, source, f, "and-");
         }
         if (do_neg) {
             std::vector<Literal> cl{p};
             for (Literal sl : sub_lits) cl.push_back(sl.negate());
-            add_clause(std::move(cl), source, f);
+            add_taut_clause(std::move(cl), source, f, "and+");
         }
     } else if (name == smtlib::OR) {
         std::vector<Literal> sub_lits;
@@ -951,10 +968,10 @@ void Clausifier::define_proxy(Literal p, Term* f, bool need_pos, bool need_neg,
         if (do_pos) {
             std::vector<Literal> cl{p.negate()};
             for (Literal sl : sub_lits) cl.push_back(sl);
-            add_clause(std::move(cl), source, f);
+            add_taut_clause(std::move(cl), source, f, "or-");
         }
         if (do_neg) {
-            for (Literal sl : sub_lits) add_clause({p, sl.negate()}, source, f);
+            for (Literal sl : sub_lits) add_taut_clause({p, sl.negate()}, source, f, "or+");
         }
     } else if (name == smtlib::IMPLIES) {
         // Right-associative: (=> a1 a2 ... an) = (or (not a1) ... (not a_{n-1}) an)
@@ -966,10 +983,10 @@ void Clausifier::define_proxy(Literal p, Term* f, bool need_pos, bool need_neg,
         if (do_pos) {
             std::vector<Literal> cl{p.negate()};
             for (Literal sl : sub_lits) cl.push_back(sl);
-            add_clause(std::move(cl), source, f);
+            add_taut_clause(std::move(cl), source, f, "=>-");
         }
         if (do_neg) {
-            for (Literal sl : sub_lits) add_clause({p, sl.negate()}, source, f);
+            for (Literal sl : sub_lits) add_taut_clause({p, sl.negate()}, source, f, "=>+");
         }
     } else if (name == smtlib::XOR) {
         Literal acc = get_literal(ps[0], true, true, source);
@@ -991,12 +1008,12 @@ void Clausifier::define_proxy(Literal p, Term* f, bool need_pos, bool need_neg,
                 }
             }
             if (emit_pos) {
-                add_clause({cur.negate(), acc.negate(), b.negate()}, source, f);
-                add_clause({cur.negate(), acc, b}, source, f);
+                add_taut_clause({cur.negate(), acc.negate(), b.negate()}, source, f, "xor-");
+                add_taut_clause({cur.negate(), acc, b}, source, f, "xor-");
             }
             if (emit_neg) {
-                add_clause({cur, acc.negate(), b}, source, f);
-                add_clause({cur, acc, b.negate()}, source, f);
+                add_taut_clause({cur, acc.negate(), b}, source, f, "xor+");
+                add_taut_clause({cur, acc, b.negate()}, source, f, "xor+");
             }
             acc = cur;
             acc_term = next_term;
@@ -1006,12 +1023,12 @@ void Clausifier::define_proxy(Literal p, Term* f, bool need_pos, bool need_neg,
         Literal t = get_literal(ps[1], do_pos, do_neg, source);
         Literal e = get_literal(ps[2], do_pos, do_neg, source);
         if (do_pos) {
-            add_clause({p.negate(), c.negate(), t}, source, f);
-            add_clause({p.negate(), c, e}, source, f);
+            add_taut_clause({p.negate(), c.negate(), t}, source, f, "ite1");
+            add_taut_clause({p.negate(), c, e}, source, f, "ite2");
         }
         if (do_neg) {
-            add_clause({p, c.negate(), t.negate()}, source, f);
-            add_clause({p, c, e.negate()}, source, f);
+            add_taut_clause({p, c.negate(), t.negate()}, source, f, "ite1");
+            add_taut_clause({p, c, e.negate()}, source, f, "ite2");
         }
     } else if (name == smtlib::EQUALS && ps.size() >= 2) {
         std::vector<Literal> eq_lits;
@@ -1019,12 +1036,12 @@ void Clausifier::define_proxy(Literal p, Term* f, bool need_pos, bool need_neg,
             eq_lits.push_back(encode_eq(ps[i], ps[i + 1], source));
         }
         if (do_pos) {
-            for (Literal el : eq_lits) add_clause({p.negate(), el}, source, f);
+            for (Literal el : eq_lits) add_taut_clause({p.negate(), el}, source, f, "=-");
         }
         if (do_neg) {
             std::vector<Literal> cl{p};
             for (Literal el : eq_lits) cl.push_back(el.negate());
-            add_clause(std::move(cl), source, f);
+            add_taut_clause(std::move(cl), source, f, "=+");
         }
     } else if (name == smtlib::DISTINCT && ps.size() >= 2) {
         std::vector<Literal> neq_lits;
@@ -1034,12 +1051,12 @@ void Clausifier::define_proxy(Literal p, Term* f, bool need_pos, bool need_neg,
             }
         }
         if (do_pos) {
-            for (Literal nl : neq_lits) add_clause({p.negate(), nl}, source, f);
+            for (Literal nl : neq_lits) add_taut_clause({p.negate(), nl}, source, f, "distinct-");
         }
         if (do_neg) {
             std::vector<Literal> cl{p};
             for (Literal nl : neq_lits) cl.push_back(nl.negate());
-            add_clause(std::move(cl), source, f);
+            add_taut_clause(std::move(cl), source, f, "distinct+");
         }
     } else if ((name == smtlib::LEQ || name == smtlib::LT || name == smtlib::GEQ || name == smtlib::GT) && ps.size() > 2) {
         std::vector<Literal> cmp_lits;

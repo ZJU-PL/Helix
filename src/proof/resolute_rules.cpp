@@ -350,6 +350,51 @@ bool check_local_cc(Theory& th, const std::vector<Term*>& clause_lits) {
         }
     }
     if (ifind(th.true_term()) == ifind(th.false_term())) return true;
+    // Unite syntactically distinct numeric terms that share the exact same SMTAffineTerm
+    // (e.g. (+ x x) and (* 2 x) in hash_uns_* congruence axioms), keyed structurally by Term*.
+    {
+        struct AffKey {
+            Rational constant;
+            std::vector<std::pair<Term*, Rational>> terms;
+            bool operator==(const AffKey& o) const noexcept {
+                return constant == o.constant && terms == o.terms;
+            }
+        };
+        struct AffKeyHash {
+            size_t operator()(const AffKey& k) const noexcept {
+                size_t h = std::hash<std::string>{}(k.constant.to_string());
+                for (const auto& [t, c] : k.terms) {
+                    size_t ht = hash_utils::hash_ptr(t);
+                    size_t hc = std::hash<std::string>{}(c.to_string());
+                    h ^= ht + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                    h ^= hc + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                }
+                return h;
+            }
+        };
+        std::unordered_map<AffKey, Term*, AffKeyHash> aff_rep;
+        for (Term* t : terms) {
+            if (!t->sort()->is_numeric_sort()) continue;
+            SMTAffineTerm aff = SMTAffineTerm::from_term(t);
+            AffKey key;
+            key.constant = aff.constant();
+            key.terms.reserve(aff.summands().size());
+            for (const auto& ent : aff.summands()) {
+                key.terms.emplace_back(ent.key, ent.value);
+            }
+            std::sort(key.terms.begin(), key.terms.end(),
+                      [](const auto& a, const auto& b) { return a.first->id() < b.first->id(); });
+            auto [it, ins] = aff_rep.emplace(std::move(key), t);
+            if (!ins) {
+                Term* r1 = ifind(it->second);
+                Term* r2 = ifind(t);
+                if (r1 != r2) {
+                    uf[r1] = r2;
+                    sz[r2] = (sz.count(r1) ? sz[r1] : 1) + (sz.count(r2) ? sz[r2] : 1);
+                }
+            }
+        }
+    }
     // Detect trivial arithmetic disequality contradiction inside any CC equivalence class (e.g. x = x + 1).
     std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> num_classes;
     for (Term* t : terms) {
@@ -380,6 +425,23 @@ bool check_local_cc(Theory& th, const std::vector<Term*>& clause_lits) {
                 if (dp == dn) return true;
                 SMTAffineTerm neg_dn = dn; neg_dn.negate();
                 if (dp == neg_dn) return true;
+                if (dp.summands().size() == dn.summands().size() && !dp.summands().empty()) {
+                    const auto& fe = *dp.summands().begin();
+                    auto b_it = dn.summands().find_ptr(fe.key);
+                    if (b_it && !b_it->is_zero() && !fe.value.is_zero()) {
+                        Rational k = fe.value.div(*b_it);
+                        if (!k.is_zero()) {
+                            bool all_match = (dp.constant() == k.mul(dn.constant()));
+                            if (all_match) {
+                                for (const auto& ent : dp.summands()) {
+                                    auto bp = dn.summands().find_ptr(ent.key);
+                                    if (!bp || ent.value != k.mul(*bp)) { all_match = false; break; }
+                                }
+                            }
+                            if (all_match) return true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -426,21 +488,57 @@ bool verify_farkas_clause(Theory& th, const std::vector<Term*>& lits,
     }
     if (coeff_str.empty()) {
         // Without explicit multipliers, verify simple pairwise/unit arithmetic contradiction
-        if (lits.size() <= 2) {
-            SMTAffineTerm sum;
-            bool any_strict = false;
-            bool all_ok = true;
-            for (Term* lt : lits) {
-                SMTAffineTerm a; bool st = false, ieq = false;
-                if (!negated_arith_lit_to_affine(lt, a, st, ieq)) { all_ok = false; break; }
-                sum.add(Rational::one(), a);
-                any_strict |= st;
-            }
-            if (all_ok && sum.is_constant()) {
-                int sg = sum.constant().signum();
-                if (sg > 0 || (sg == 0 && any_strict)) return true;
-                out_error = ":farkas sum without coefficients is not contradictory: " + sum.constant().to_string();
+        if (lits.size() == 1) {
+            SMTAffineTerm a; bool st = false, ieq = false;
+            if (negated_arith_lit_to_affine(lits[0], a, st, ieq) && a.is_constant()) {
+                int sg = a.constant().signum();
+                if (sg > 0 || (sg == 0 && !ieq && st)) return true;
+                out_error = ":farkas sum without coefficients is not contradictory: " + a.constant().to_string();
                 return false;
+            }
+        } else if (lits.size() == 2) {
+            SMTAffineTerm a0, a1;
+            bool st0 = false, ieq0 = false, st1 = false, ieq1 = false;
+            if (negated_arith_lit_to_affine(lits[0], a0, st0, ieq0) &&
+                negated_arith_lit_to_affine(lits[1], a1, st1, ieq1)) {
+                auto is_contra = [](const Rational& c0, const Rational& c1,
+                                    const SMTAffineTerm& x0, bool s0, bool e0,
+                                    const SMTAffineTerm& x1, bool s1, bool e1) -> bool {
+                    if (!e0 && c0.signum() < 0) return false;
+                    if (!e1 && c1.signum() < 0) return false;
+                    SMTAffineTerm s;
+                    s.add(c0, x0);
+                    s.add(c1, x1);
+                    if (!s.is_constant()) return false;
+                    int sg = s.constant().signum();
+                    bool strict = (!e0 && s0 && c0.signum() > 0) || (!e1 && s1 && c1.signum() > 0);
+                    return sg > 0 || (sg == 0 && strict);
+                };
+                if (is_contra(Rational::one(), Rational::zero(), a0, st0, ieq0, a1, st1, ieq1) ||
+                    is_contra(Rational::zero(), Rational::one(), a0, st0, ieq0, a1, st1, ieq1) ||
+                    is_contra(Rational::one(), Rational::one(), a0, st0, ieq0, a1, st1, ieq1) ||
+                    is_contra(Rational::mone(), Rational::one(), a0, st0, ieq0, a1, st1, ieq1) ||
+                    is_contra(Rational::one(), Rational::mone(), a0, st0, ieq0, a1, st1, ieq1) ||
+                    is_contra(Rational::mone(), Rational::mone(), a0, st0, ieq0, a1, st1, ieq1)) {
+                    return true;
+                }
+                if (!a0.summands().empty() && !a1.summands().empty()) {
+                    const auto& fe = *a0.summands().begin();
+                    if (auto* c1v = a1.summands().find_ptr(fe.key); c1v && !c1v->is_zero() && !fe.value.is_zero()) {
+                        Rational m0 = c1v->abs();
+                        Rational m1 = fe.value.mul(m0).div(*c1v).negate();
+                        if (is_contra(m0, m1, a0, st0, ieq0, a1, st1, ieq1) ||
+                            is_contra(m0.negate(), m1.negate(), a0, st0, ieq0, a1, st1, ieq1)) {
+                            return true;
+                        }
+                    }
+                }
+                SMTAffineTerm sum = a0;
+                sum.add(Rational::one(), a1);
+                if (sum.is_constant()) {
+                    out_error = ":farkas sum without coefficients is not contradictory: " + sum.constant().to_string();
+                    return false;
+                }
             }
         }
         return true; // allow symbolic/slack LA lemma emitted without explicit flattened coeffs
@@ -464,6 +562,38 @@ bool verify_farkas_clause(Theory& th, const std::vector<Term*>& lits,
         if (!ieq && st) any_strict = true;
     }
     if (!sum.is_constant()) {
+        // Handle 1-literal integer GCD / non-integral equality infeasibility
+        // (e.g. j = 2.5, (1/3)*x = 1/2, 256*@div.0 = 1) emitted with an LAAnnotation.
+        if (lits.size() == 1) {
+            SMTAffineTerm a; bool st = false, ieq = false;
+            if (negated_arith_lit_to_affine(lits[0], a, st, ieq) && ieq && !a.summands().empty()) {
+                auto is_int_valued = [](Term* t) -> bool {
+                    t = unwrap_annot(t);
+                    if (!t) return false;
+                    if (t->sort()->real_sort()->is_int_sort()) return true;
+                    return t->is_application() && t->as_app()->function()->name() == smtlib::TO_REAL &&
+                           t->as_app()->num_params() == 1 &&
+                           t->as_app()->param(0)->sort()->real_sort()->is_int_sort();
+                };
+                bool all_int = true;
+                BigInt lcm_den(1);
+                for (const auto& ent : a.summands()) {
+                    if (!is_int_valued(ent.key)) { all_int = false; break; }
+                    lcm_den = BigInt::lcm(lcm_den, ent.value.denominator().abs());
+                }
+                if (all_int && !lcm_den.is_zero()) {
+                    BigInt g(0);
+                    for (const auto& ent : a.summands()) {
+                        BigInt mi = ent.value.mul(Rational::value_of(lcm_den)).numerator().abs();
+                        g = g.is_zero() ? mi : BigInt::gcd(g, mi);
+                    }
+                    if (!g.is_zero()) {
+                        Rational scaled_rhs = a.constant().negate().mul(Rational::value_of(lcm_den)).div(Rational::value_of(g));
+                        if (!scaled_rhs.is_integral()) return true;
+                    }
+                }
+            }
+        }
         out_error = ":farkas linear combination did not cancel all variables";
         return false;
     }
@@ -563,6 +693,73 @@ bool check_local_weak_eq_reach(const std::vector<Term*>& lits,
     collect_terms(dest_arr);
     if (weak_idx) collect_terms(weak_idx);
 
+    // Run O(n log n) hash-table congruence closure on store/select applications over assumed equalities
+    // (e.g. store(b, 0, 0) == store(b, y, y) when 0 = y).
+    {
+        struct AppSig {
+            FunctionSymbol* fn;
+            std::vector<Term*> args;
+            bool operator==(const AppSig& o) const noexcept { return fn == o.fn && args == o.args; }
+        };
+        struct AppSigHash {
+            size_t operator()(const AppSig& k) const noexcept {
+                size_t h = hash_utils::hash_ptr(k.fn);
+                for (Term* a : k.args) h ^= hash_utils::hash_ptr(a) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                return h;
+            }
+        };
+        std::vector<Term*> apps;
+        std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> parents;
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> app_seen;
+        for (Term* t : all_terms) {
+            if (t->is_application() && t->as_app()->num_params() > 0 &&
+                (t->as_app()->function()->name() == smtlib::STORE ||
+                 t->as_app()->function()->name() == smtlib::SELECT)) {
+                apps.push_back(t);
+                app_seen.clear();
+                for (Term* p : t->as_app()->parameters()) {
+                    Term* rp = find(p);
+                    if (app_seen.insert(rp).second) parents[rp].push_back(t);
+                }
+            }
+        }
+        std::unordered_map<AppSig, Term*, AppSigHash> sig;
+        std::vector<std::pair<Term*, Term*>> pending;
+        auto rehash = [&](Term* t) {
+            auto* app = t->as_app();
+            AppSig k{app->function(), {}};
+            k.args.reserve(app->num_params());
+            for (Term* p : app->parameters()) k.args.push_back(find(p));
+            auto [it, ins] = sig.emplace(std::move(k), t);
+            if (!ins && find(it->second) != find(t)) pending.emplace_back(it->second, t);
+        };
+        for (Term* t : apps) rehash(t);
+        size_t steps = 0;
+        while (!pending.empty() && steps < 100000) {
+            ++steps;
+            auto [a, b] = pending.back();
+            pending.pop_back();
+            Term* ra = find(a);
+            Term* rb = find(b);
+            if (ra == rb) continue;
+            auto it_a = parents.find(ra);
+            auto it_b = parents.find(rb);
+            size_t sa = (it_a != parents.end()) ? it_a->second.size() : 0;
+            size_t sb = (it_b != parents.end()) ? it_b->second.size() : 0;
+            if (sa > sb) { std::swap(ra, rb); std::swap(it_a, it_b); }
+            uf[ra] = rb;
+            if (it_a != parents.end()) {
+                std::vector<Term*> mv = std::move(it_a->second);
+                parents.erase(it_a);
+                auto& dst = parents[rb];
+                for (Term* p : mv) {
+                    dst.push_back(p);
+                    rehash(p);
+                }
+            }
+        }
+    }
+
     if (find(start_arr) == find(dest_arr)) return true;
 
     // Collect store edges (store_rep <-> base_rep) guarded by weak_idx == k in pos_eqs (if weak_idx != nullptr)
@@ -643,8 +840,23 @@ bool verify_core_axiom(Theory& th, ResoluteRule rule, const std::vector<Term*>& 
     switch (rule) {
         case ResoluteRule::NOT_PLUS:
         case ResoluteRule::NOT_MINUS:
-            // Must contain at least one negation or complementary pair / tautology
+            // Must contain at least one negation or complementary pair / Bool excluded middle (`x = true | x = false`)
             if (any_lit([&](Term* l) { bool n = false; strip_neg(l, n); return n; })) return true;
+            if (rule == ResoluteRule::NOT_PLUS) {
+                std::unordered_set<Term*, TermPtrHash, TermPtrEq> eq_true, eq_false;
+                for (Term* l : lits) {
+                    bool neg = false; Term* atom = strip_neg(l, neg);
+                    Term *a = nullptr, *b = nullptr;
+                    if (neg || !is_eq_pair(atom, a, b)) continue;
+                    if (a == th.true_term() && b->sort()->real_sort()->is_bool_sort()) eq_true.insert(b);
+                    else if (b == th.true_term() && a->sort()->real_sort()->is_bool_sort()) eq_true.insert(a);
+                    else if (a == th.false_term() && b->sort()->real_sort()->is_bool_sort()) eq_false.insert(b);
+                    else if (b == th.false_term() && a->sort()->real_sort()->is_bool_sort()) eq_false.insert(a);
+                }
+                for (Term* t : eq_true) {
+                    if (eq_false.count(t)) return true;
+                }
+            }
             out_error = std::string(resolute_rule_name(rule)) + " missing negated literal";
             return false;
         case ResoluteRule::AND_PLUS:
@@ -1867,7 +2079,8 @@ std::string build_farkas_coeff_string(Theory& th, const std::vector<Literal>& li
                 // Check sign relative to eq->var() if non-slack
                 if (eq->var() && !eq->var()->is_slack && eq->var()->term) {
                     auto it = smt_diff.summands().find_ptr(eq->var()->term);
-                    if (it && it->signum() < 0) c = c.negate();
+                    if (!it || it->is_zero()) return {};
+                    c = c.div(*it);
                 } else {
                     // Slack LAEquality: omit explicit vector if orientation cannot be confirmed cheaply
                     return {};
@@ -1960,6 +2173,10 @@ Term* build_resolute_leaf_term(Theory& th,
         if (rn == "EQ") {
             if (check_tautology_clause(th, extract_clause_lits(th, ct))) rule = ResoluteRule::NOT_PLUS;
             else rule = ResoluteRule::CONG;
+        } else if (rn == "true") {
+            rule = ResoluteRule::TRUE_PLUS;
+        } else if (rn == "excludedMiddle") {
+            rule = ResoluteRule::NOT_PLUS;
         } else if (rn == "divisibleLCM") {
             rule = ResoluteRule::DIVISIBLE_LCM;
         } else if (!parse_resolute_rule(rn, rule) && !parse_resolute_rule(":" + rn, rule)) {
@@ -1998,6 +2215,7 @@ bool ResoluteChecker::check(Theory& th,
     if (out_stats) *out_stats = ResoluteStats{};
 
     std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> memo;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> leaf_raw;
     std::unordered_set<std::string> meta_fun_defs;
     auto unwrap_meta = [&](Term* t, bool record_defs) -> Term* {
         // Unwrap annotations (including :define-fun / :refine-fun / :declare-fun)
@@ -2042,6 +2260,7 @@ bool ResoluteChecker::check(Theory& th,
                 return false;
             }
             if (out_stats) { ++out_stats->total_nodes; ++out_stats->assume_steps; }
+            leaf_raw[node] = norm_lit_term(th, app->param(0));
             memo[node] = extract_clause_lits(th, app->param(0));
             continue;
         }
@@ -2070,6 +2289,7 @@ bool ResoluteChecker::check(Theory& th,
                 out_error = "`axiom` node missing Resolute rule annotation";
                 return false;
             }
+            leaf_raw[node] = norm_lit_term(th, arg);
             std::vector<Term*> lits = extract_clause_lits(th, arg);
             if (!verify_axiom(th, rule, param, lits, out_error, out_stats, allow_oracle)) {
                 return false;
@@ -2098,8 +2318,20 @@ bool ResoluteChecker::check(Theory& th,
             const auto& c2 = memo[p2];
             std::unordered_set<Term*, TermPtrHash, TermPtrEq> s1(c1.begin(), c1.end());
             std::unordered_set<Term*, TermPtrHash, TermPtrEq> s2(c2.begin(), c2.end());
+            auto rl1_it = leaf_raw.find(p1);
+            auto rl2_it = leaf_raw.find(p2);
+            Term* rl1 = (rl1_it != leaf_raw.end()) ? rl1_it->second : nullptr;
+            Term* rl2 = (rl2_it != leaf_raw.end()) ? rl2_it->second : nullptr;
             bool dir1 = s1.count(piv) && s2.count(npiv);
             bool dir2 = s1.count(npiv) && s2.count(piv);
+            bool use_u1 = false, use_u2 = false;
+            if (!dir1 && !dir2) {
+                if ((s1.count(piv) || rl1 == piv) && (s2.count(npiv) || rl2 == npiv)) {
+                    dir1 = true; use_u1 = !s1.count(piv); use_u2 = !s2.count(npiv);
+                } else if ((s1.count(npiv) || rl1 == npiv) && (s2.count(piv) || rl2 == piv)) {
+                    dir2 = true; use_u1 = !s1.count(npiv); use_u2 = !s2.count(piv);
+                }
+            }
             if (!dir1 && !dir2) {
                 out_error = "Resolute `res` step pivot not complementary across premises";
                 return false;
@@ -2107,8 +2339,12 @@ bool ResoluteChecker::check(Theory& th,
             std::unordered_set<Term*, TermPtrHash, TermPtrEq> out;
             Term* drop1 = dir1 ? piv : npiv;
             Term* drop2 = dir1 ? npiv : piv;
-            for (Term* l : c1) if (l != drop1) out.insert(l);
-            for (Term* l : c2) if (l != drop2) out.insert(l);
+            if (!use_u1) {
+                for (Term* l : c1) if (l != drop1) out.insert(l);
+            }
+            if (!use_u2) {
+                for (Term* l : c2) if (l != drop2) out.insert(l);
+            }
             memo[node].assign(out.begin(), out.end());
             continue;
         }
@@ -2119,6 +2355,7 @@ bool ResoluteChecker::check(Theory& th,
                 return false;
             }
             if (out_stats) ++out_stats->total_nodes;
+            leaf_raw[node] = norm_lit_term(th, app->param(0));
             memo[node] = extract_clause_lits(th, app->param(0));
             continue;
         }

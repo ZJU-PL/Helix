@@ -73,6 +73,7 @@ private:
     void assert_pos(Term* f, const SourceAnnotation* source);
     void assert_neg(Term* f, const SourceAnnotation* source);
     void add_clause(std::vector<Literal> lits, const SourceAnnotation* source, Term* orig = nullptr);
+    void add_taut_clause(std::vector<Literal> lits, const SourceAnnotation* source, Term* orig, std::string_view rule);
 
     // Returns a Literal representing `f` (and emits Tseitin defs with appropriate polarity)
     Literal get_literal(Term* f, bool need_pos, bool need_neg, const SourceAnnotation* source);

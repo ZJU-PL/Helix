@@ -104,6 +104,7 @@ struct ResKeyHash {
 struct SimpInfo {
     Term* node = nullptr;
     LitSet lits;
+    Term* raw_leaf = nullptr; // unsplit normalized leaf formula (handles unit `(or ...)` clauses)
 };
 
 } // namespace
@@ -140,7 +141,8 @@ Term* ProofSimplifier::simplify(Theory& th, Term* proof_term, ProofSimplifyStats
                     cse_leaf[node] = node;
                 }
                 LitSet ls = (app->num_params() == 1) ? extract_lits(th, app->param(0)) : LitSet{};
-                memo[node] = {canon, std::move(ls)};
+                Term* rl = (app->num_params() == 1) ? norm_lit(th, app->param(0)) : nullptr;
+                memo[node] = {canon, std::move(ls), rl};
                 continue;
             }
             Term* p1 = app->param(1);
@@ -159,20 +161,32 @@ Term* ProofSimplifier::simplify(Theory& th, Term* proof_term, ProofSimplifyStats
             bool p1_neg = i1.lits.count(npiv) > 0;
             bool p2_pos = i2.lits.count(piv) > 0;
             bool p2_neg = i2.lits.count(npiv) > 0;
+            bool p1_unit_pos = !p1_pos && i1.raw_leaf == piv;
+            bool p1_unit_neg = !p1_neg && i1.raw_leaf == npiv;
+            bool p2_unit_pos = !p2_pos && i2.raw_leaf == piv;
+            bool p2_unit_neg = !p2_neg && i2.raw_leaf == npiv;
+            bool use_p1_unit = false, use_p2_unit = false;
             bool dir1 = p1_pos && p2_neg;
             bool dir2 = p1_neg && p2_pos;
             if (!dir1 && !dir2) {
+                if ((p1_pos || p1_unit_pos) && (p2_neg || p2_unit_neg)) {
+                    dir1 = true; use_p1_unit = p1_unit_pos; use_p2_unit = p2_unit_neg;
+                } else if ((p1_neg || p1_unit_neg) && (p2_pos || p2_unit_pos)) {
+                    dir2 = true; use_p1_unit = p1_unit_neg; use_p2_unit = p2_unit_pos;
+                }
+            }
+            if (!dir1 && !dir2) {
                 ++st_local.eliminated_res;
-                if (!p1_pos && !p1_neg) memo[node] = i1;
+                if (!p1_pos && !p1_neg && !p1_unit_pos && !p1_unit_neg) memo[node] = i1;
                 else memo[node] = i2;
                 continue;
             }
-            if (i1.lits.empty()) {
+            if (i1.lits.empty() && !use_p1_unit) {
                 ++st_local.eliminated_res;
                 memo[node] = i1;
                 continue;
             }
-            if (i2.lits.empty()) {
+            if (i2.lits.empty() && !use_p2_unit) {
                 ++st_local.eliminated_res;
                 memo[node] = i2;
                 continue;
@@ -181,8 +195,12 @@ Term* ProofSimplifier::simplify(Theory& th, Term* proof_term, ProofSimplifyStats
             Term* drop1 = dir1 ? piv : npiv;
             Term* drop2 = dir1 ? npiv : piv;
             out.reserve(i1.lits.size() + i2.lits.size());
-            for (Term* l : i1.lits) if (l != drop1) out.insert(l);
-            for (Term* l : i2.lits) if (l != drop2) out.insert(l);
+            if (!use_p1_unit) {
+                for (Term* l : i1.lits) if (l != drop1) out.insert(l);
+            }
+            if (!use_p2_unit) {
+                for (Term* l : i2.lits) if (l != drop2) out.insert(l);
+            }
             Term* s1 = i1.node;
             Term* s2 = i2.node;
             Term* canon_piv = app->param(0);
@@ -190,12 +208,12 @@ Term* ProofSimplifier::simplify(Theory& th, Term* proof_term, ProofSimplifyStats
             auto cit = cse_res.find(key);
             if (cit != cse_res.end()) {
                 ++st_local.merged_cse;
-                memo[node] = {cit->second, std::move(out)};
+                memo[node] = {cit->second, std::move(out), nullptr};
                 continue;
             }
             Term* rebuilt = (s1 == p1 && s2 == p2) ? node : th.term(app->function(), canon_piv, s1, s2);
             cse_res[key] = rebuilt;
-            memo[node] = {rebuilt, std::move(out)};
+            memo[node] = {rebuilt, std::move(out), nullptr};
         }
         return memo.count(root) ? memo[root].node : root;
     };
