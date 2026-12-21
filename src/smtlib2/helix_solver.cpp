@@ -19,10 +19,64 @@ HelixSolver::HelixSolver(OptionMap& options) : options_(options) {
     info_map_[smtlib::NAME] = "\"Helix\"";
     info_map_[smtlib::VERSION] = "\"cpp-port\"";
     info_map_[smtlib::AUTHORS] = "\"Juergen Christ, Jochen Hoenicke, Matthias Heizmann, Tanja Schindler\"";
+    init_stats();
     init_engine();
 }
 
 HelixSolver::~HelixSolver() = default;
+
+void HelixSolver::init_stats() {
+    sid_.check_sat_calls = stats_.new_counter("check_sat_calls", "total check-sat(-assuming) calls");
+    sid_.sat_results = stats_.new_counter("sat_results", "sat answers returned");
+    sid_.unsat_results = stats_.new_counter("unsat_results", "unsat answers returned");
+    sid_.unknown_results = stats_.new_counter("unknown_results", "unknown answers returned");
+    sid_.core_preproc_runs = stats_.new_counter("core_preproc_runs", "level-0 core preprocessing invocations");
+    sid_.core_preproc_factored_disj = stats_.new_counter("core_preproc_factored_disj", "factored disjunctions");
+    sid_.core_preproc_tidied_quants = stats_.new_counter("core_preproc_tidied_quants", "tidied quantifier batches");
+    sid_.core_preproc_elim_vars = stats_.new_counter("core_preproc_elim_vars", "eliminated variables");
+    sid_.core_preproc_cond_defs = stats_.new_counter("core_preproc_cond_defs", "conditional linear definitions");
+    sid_.core_preproc_learned_eqs = stats_.new_counter("core_preproc_learned_eqs", "implied equalities learned");
+    sid_.core_preproc_sym_clauses = stats_.new_counter("core_preproc_sym_clauses", "symmetry-breaking clauses");
+
+    sid_.time_total = stats_.new_timer("time_total", "total check-sat wall time", TimerMode::WALL);
+    sid_.cpu_time = stats_.new_timer("cpu_time", "total check-sat CPU time", TimerMode::CPU_SELF);
+    sid_.time_bv_quant = stats_.new_timer("time_bv_quant", "quantified BV solver", TimerMode::WALL);
+    sid_.time_bv = stats_.new_timer("time_bv", "BV bit-blast/SLS solver", TimerMode::WALL);
+    sid_.time_dl = stats_.new_timer("time_dl", "difference-logic fast path", TimerMode::WALL);
+    sid_.time_ef = stats_.new_timer("time_ef", "exists-forall CEGAR solver", TimerMode::WALL);
+    sid_.time_nia_bv = stats_.new_timer("time_nia_bv", "QF_NIA BV under-approx", TimerMode::WALL);
+    sid_.time_core_preproc = stats_.new_timer("time_core_preproc", "core preprocessing", TimerMode::WALL);
+    sid_.time_clausify = stats_.new_timer("time_clausify", "clausification", TimerMode::WALL);
+    sid_.time_solve = stats_.new_timer("time_solve", "CDCL(T) search", TimerMode::WALL);
+    sid_.time_proof_check = stats_.new_timer("time_proof_check", "internal proof checking", TimerMode::WALL);
+    sid_.time_model_check = stats_.new_timer("time_model_check", "internal model checking", TimerMode::WALL);
+
+    sid_.st_init = stats_.new_state("init");
+    sid_.st_bv_quant = stats_.new_state("bv_quant");
+    sid_.st_bv = stats_.new_state("bv");
+    sid_.st_dl = stats_.new_state("diff_logic");
+    sid_.st_ef = stats_.new_state("ef");
+    sid_.st_nia_bv = stats_.new_state("nia_bv");
+    sid_.st_core_preproc = stats_.new_state("core_preproc");
+    sid_.st_clausify = stats_.new_state("clausify");
+    sid_.st_cdcl_t = stats_.new_state("cdcl_t");
+    sid_.st_proof_check = stats_.new_state("proof_check");
+    sid_.st_model_check = stats_.new_state("model_check");
+    sid_.st_done = stats_.new_state("done");
+    stats_.enter_state(sid_.st_init);
+}
+
+ReasonUnknown HelixSolver::unknown_reason_from_timeout() const noexcept {
+    return timeout_.is_cancelled() ? ReasonUnknown::CANCELLED : ReasonUnknown::TIMEOUT;
+}
+
+LBool HelixSolver::record_check_sat_result(LBool r) {
+    if (r == LBool::SAT) stats_.inc(sid_.sat_results);
+    else if (r == LBool::UNSAT) stats_.inc(sid_.unsat_results);
+    else stats_.inc(sid_.unknown_results);
+    stats_.enter_state(sid_.st_done);
+    return r;
+}
 
 void HelixSolver::init_engine() {
     engine_ = std::make_unique<DPLLEngine>(theory_, options_.logger(), &timeout_);
@@ -123,17 +177,30 @@ void HelixSolver::flush_core_deferred(bool apply_preproc) {
     core_preproc_applied_ = false;
     SharedTermMap shared_map;
     if (apply_preproc && can_use_core_preproc() && !work.empty()) {
-        run_core_preproc(theory_, work, core_elim_defs_, options_.symmetry_breaking());
+        auto st = stats_.scope_state(sid_.st_core_preproc);
+        auto tm = stats_.scope_timer(sid_.time_core_preproc);
+        CorePreprocStats pst = run_core_preproc(theory_, work, core_elim_defs_, options_.symmetry_breaking());
+        stats_.inc(sid_.core_preproc_runs);
+        stats_.inc(sid_.core_preproc_factored_disj, static_cast<int64_t>(pst.factored_disj));
+        stats_.inc(sid_.core_preproc_tidied_quants, static_cast<int64_t>(pst.tidied_quants));
+        stats_.inc(sid_.core_preproc_elim_vars, static_cast<int64_t>(pst.eliminated_vars));
+        stats_.inc(sid_.core_preproc_cond_defs, static_cast<int64_t>(pst.cond_defs));
+        stats_.inc(sid_.core_preproc_learned_eqs, static_cast<int64_t>(pst.learned_eqs));
+        stats_.inc(sid_.core_preproc_sym_clauses, static_cast<int64_t>(pst.sym_clauses));
         core_preproc_applied_ = !core_elim_defs_.empty() || work.size() != assertions_.size();
         // If core_preproc transformed assertions, update names vector safely (no cores in this mode).
         names.assign(work.size(), "");
         shared_map.add_terms(work);
         clausifier_->set_shared_terms(&shared_map.shared_set());
     }
-    for (size_t i = 0; i < work.size(); ++i) {
-        const std::string& lbl = (i < names.size()) ? names[i] : std::string{};
-        const SourceAnnotation* src = engine_->own_annotation<SourceAnnotation>(lbl, work[i]);
-        clausifier_->add_formula(work[i], src);
+    {
+        auto st = stats_.scope_state(sid_.st_clausify);
+        auto tm = stats_.scope_timer(sid_.time_clausify);
+        for (size_t i = 0; i < work.size(); ++i) {
+            const std::string& lbl = (i < names.size()) ? names[i] : std::string{};
+            const SourceAnnotation* src = engine_->own_annotation<SourceAnnotation>(lbl, work[i]);
+            clausifier_->add_formula(work[i], src);
+        }
     }
     clausifier_->set_shared_terms(nullptr);
 }
@@ -573,9 +640,14 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         bool track_assumps = options_.produce_unsat_assumptions();
         if (theory_.logic().is_quantified() &&
             bv::BvQuantSolver::can_handle(theory_, assertions_, assumptions)) {
-            bv::BvResult bqr = bv_quant_->solve(assertions_, assertion_marks_, assertion_names_,
-                                                assumptions, options_.sat_solver(),
-                                                track_cores, track_assumps);
+            bv::BvResult bqr;
+            {
+                auto st = stats_.scope_state(sid_.st_bv_quant);
+                auto tm = stats_.scope_timer(sid_.time_bv_quant);
+                bqr = bv_quant_->solve(assertions_, assertion_marks_, assertion_names_,
+                                       assumptions, options_.sat_solver(),
+                                       track_cores, track_assumps);
+            }
             if (bqr == bv::BvResult::UNSAT) {
                 last_result_ = LBool::UNSAT;
                 bv_quant_unsat_core_active_ = track_cores;
@@ -586,19 +658,35 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
                 last_result_ = LBool::SAT;
                 bv_quant_model_active_ = true;
                 model_valid_ = true;
+                if (options_.model_check_mode()) {
+                    std::string err;
+                    if (!bv_quant_->check_assertions(assertions_, err)) {
+                        options_.logger().error(err);
+                    } else if (has_assumptions && !assumptions.empty()) {
+                        std::vector<Term*> assump_vec(assumptions.begin(), assumptions.end());
+                        if (!bv_quant_->check_assertions(assump_vec, err)) {
+                            options_.logger().error(err);
+                        }
+                    }
+                }
                 return LBool::SAT;
             }
             if (bqr == bv::BvResult::UNKNOWN) {
                 last_result_ = LBool::UNKNOWN;
-                reason_unknown_ = ReasonUnknown::TIMEOUT;
+                reason_unknown_ = unknown_reason_from_timeout();
                 return LBool::UNKNOWN;
             }
             bv_quant_->reset();
         }
         bv_theory_->set_elim_bvudiv(options_.pp_elim_bvudiv());
         bv_theory_->set_sat_profile(options_.sat_profile());
-        bv::BvResult bvr = bv_theory_->solve(assertions_, assertion_marks_, assertion_names_, assumptions,
-                                             options_.sat_solver(), track_cores, track_assumps);
+        bv::BvResult bvr;
+        {
+            auto st = stats_.scope_state(sid_.st_bv);
+            auto tm = stats_.scope_timer(sid_.time_bv);
+            bvr = bv_theory_->solve(assertions_, assertion_marks_, assertion_names_, assumptions,
+                                    options_.sat_solver(), track_cores, track_assumps);
+        }
         if (bvr == bv::BvResult::UNSAT) {
             last_result_ = LBool::UNSAT;
             bv_unsat_core_active_ = track_cores;
@@ -610,6 +698,8 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             bv_model_active_ = true;
             model_valid_ = true;
             if (options_.model_check_mode()) {
+                auto st = stats_.scope_state(sid_.st_model_check);
+                auto tm = stats_.scope_timer(sid_.time_model_check);
                 std::string err;
                 if (!bv_theory_->check_assertions(assertions_, err)) {
                     options_.logger().error(err);
@@ -624,7 +714,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         }
         if (bvr == bv::BvResult::UNKNOWN) {
             last_result_ = LBool::UNKNOWN;
-            reason_unknown_ = ReasonUnknown::TIMEOUT;
+            reason_unknown_ = unknown_reason_from_timeout();
             return LBool::UNKNOWN;
         }
         // UNSUPPORTED -> fall back cleanly to bv_to_int + DPLLEngine
@@ -680,7 +770,12 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         !options_.produce_unsat_assumptions() &&
         options_.effective_proof_mode() == ProofMode::NONE) {
         bool is_int_dl = (theory_.logic().name() == "QF_IDL");
-        dl::DlResult dlr = dl_solver_->solve(assertions_, is_int_dl);
+        dl::DlResult dlr;
+        {
+            auto st = stats_.scope_state(sid_.st_dl);
+            auto tm = stats_.scope_timer(sid_.time_dl);
+            dlr = dl_solver_->solve(assertions_, is_int_dl);
+        }
         if (dlr == dl::DlResult::UNSAT) {
             last_result_ = LBool::UNSAT;
             return LBool::UNSAT;
@@ -690,6 +785,8 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             dl_model_active_ = true;
             model_valid_ = true;
             if (options_.model_check_mode()) {
+                auto st = stats_.scope_state(sid_.st_model_check);
+                auto tm = stats_.scope_timer(sid_.time_model_check);
                 std::string err;
                 if (!dl_solver_->check_assertions(assertions_, err)) {
                     options_.logger().error(err);
@@ -699,7 +796,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         }
         if (dlr == dl::DlResult::UNKNOWN) {
             last_result_ = LBool::UNKNOWN;
-            reason_unknown_ = ReasonUnknown::TIMEOUT;
+            reason_unknown_ = unknown_reason_from_timeout();
             return LBool::UNKNOWN;
         }
         dl_solver_->reset();
@@ -712,7 +809,12 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
         !options_.produce_unsat_assumptions() &&
         options_.effective_proof_mode() == ProofMode::NONE) {
-        ef::EfResult efr = ef_solver_->solve(assertions_, options_.ef_gen_mode());
+        ef::EfResult efr;
+        {
+            auto st = stats_.scope_state(sid_.st_ef);
+            auto tm = stats_.scope_timer(sid_.time_ef);
+            efr = ef_solver_->solve(assertions_, options_.ef_gen_mode());
+        }
         if (efr == ef::EfResult::UNSAT) {
             last_result_ = LBool::UNSAT;
             return LBool::UNSAT;
@@ -722,6 +824,8 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             ef_model_active_ = true;
             model_valid_ = true;
             if (options_.model_check_mode()) {
+                auto st = stats_.scope_state(sid_.st_model_check);
+                auto tm = stats_.scope_timer(sid_.time_model_check);
                 std::string err;
                 if (!ef_solver_->check_assertions(assertions_, err)) {
                     options_.logger().error(err);
@@ -731,7 +835,9 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         }
         if (efr == ef::EfResult::UNKNOWN && options_.ef_solver() == "on") {
             last_result_ = LBool::UNKNOWN;
-            reason_unknown_ = ReasonUnknown::INCOMPLETE;
+            reason_unknown_ = timeout_.is_cancelled() ? ReasonUnknown::CANCELLED
+                              : (timeout_.is_termination_requested() ? ReasonUnknown::TIMEOUT
+                                                                     : ReasonUnknown::INCOMPLETE);
             return LBool::UNKNOWN;
         }
         ef_solver_->reset();
@@ -749,11 +855,19 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         if (options_.timeout_ms() > 0) {
             budget_ms = std::min<int64_t>(budget_ms, std::max<int64_t>(1, options_.timeout_ms() / 4));
         }
-        if (nia_bv_solver_->solve(assertions_, options_.sat_solver(), budget_ms) == nia::NiaBvResult::SAT) {
+        nia::NiaBvResult nr;
+        {
+            auto st = stats_.scope_state(sid_.st_nia_bv);
+            auto tm = stats_.scope_timer(sid_.time_nia_bv);
+            nr = nia_bv_solver_->solve(assertions_, options_.sat_solver(), budget_ms);
+        }
+        if (nr == nia::NiaBvResult::SAT) {
             last_result_ = LBool::SAT;
             nia_bv_model_active_ = true;
             model_valid_ = true;
             if (options_.model_check_mode()) {
+                auto st = stats_.scope_state(sid_.st_model_check);
+                auto tm = stats_.scope_timer(sid_.time_model_check);
                 std::string err;
                 if (!nia_bv_solver_->check_assertions(assertions_, err)) {
                     options_.logger().error(err);
@@ -796,10 +910,17 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 
     engine_->set_completeness(DPLLEngine::COMPLETE);
 
-    bool sat = engine_->solve();
+    bool sat;
+    {
+        auto st = stats_.scope_state(sid_.st_cdcl_t);
+        auto tm = stats_.scope_timer(sid_.time_solve);
+        sat = engine_->solve();
+    }
     if (!sat) {
         last_result_ = LBool::UNSAT;
         if (options_.proof_check_mode()) {
+            auto st = stats_.scope_state(sid_.st_proof_check);
+            auto tm = stats_.scope_timer(sid_.time_proof_check);
             std::string err;
             if (!ProofEngine::check_proof(theory_, engine_->get_proof(), err, linar_.get())) {
                 options_.logger().error("Proof check failed: " + err);
@@ -837,6 +958,8 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 
     last_result_ = LBool::SAT;
     if (options_.model_check_mode()) {
+        auto st = stats_.scope_state(sid_.st_model_check);
+        auto tm = stats_.scope_timer(sid_.time_model_check);
         ensure_model_built();
         std::string err;
         if (!model_->check_assertions(assertions_, err)) {
@@ -858,25 +981,31 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 }
 
 LBool HelixSolver::check_sat() {
+    stats_.inc(sid_.check_sat_calls);
+    auto wt = stats_.scope_timer(sid_.time_total);
+    auto ct = stats_.scope_timer(sid_.cpu_time);
     LBool r = check_sat_internal(false, {});
     if (r == LBool::SAT && assertion_error_level_ >= 0) {
         last_result_ = LBool::UNKNOWN;
         reason_unknown_ = ReasonUnknown::INCOMPLETE;
         model_valid_ = false;
-        return LBool::UNKNOWN;
+        return record_check_sat_result(LBool::UNKNOWN);
     }
-    return r;
+    return record_check_sat_result(r);
 }
 
 LBool HelixSolver::check_sat_assuming(std::span<Term* const> assumptions) {
+    stats_.inc(sid_.check_sat_calls);
+    auto wt = stats_.scope_timer(sid_.time_total);
+    auto ct = stats_.scope_timer(sid_.cpu_time);
     LBool r = check_sat_internal(true, assumptions);
     if (r == LBool::SAT && assertion_error_level_ >= 0) {
         last_result_ = LBool::UNKNOWN;
         reason_unknown_ = ReasonUnknown::INCOMPLETE;
         model_valid_ = false;
-        return LBool::UNKNOWN;
+        return record_check_sat_result(LBool::UNKNOWN);
     }
-    return r;
+    return record_check_sat_result(r);
 }
 
 std::vector<Term*> HelixSolver::get_assertions() const {
@@ -1476,6 +1605,8 @@ void HelixSolver::reset() {
     reason_unknown_ = ReasonUnknown::NONE;
     theory_.reset();
     options_.reset();
+    stats_.reset_values();
+    stats_.enter_state(sid_.st_init);
     init_engine();
 }
 
@@ -1504,8 +1635,36 @@ std::string HelixSolver::all_statistics() const {
        << " :theory-propagations " << engine_->num_theory_props()
        << " :pivots " << linar_->num_pivots()
        << " :cuts " << linar_->num_cuts()
-       << " :terms " << theory_.num_terms()
-       << ")";
+       << " :terms " << theory_.num_terms();
+    std::string extra = stats_.format_smtlib_fields();
+    if (!extra.empty()) os << ' ' << extra;
+    os << ")";
+    return os.str();
+}
+
+std::string HelixSolver::statistics_report() const {
+    std::ostringstream os;
+    os << stats_.format_report("Helix Statistics");
+    os << "Engine:\n"
+       << "  decisions            : " << engine_->num_decisions() << "\n"
+       << "  conflicts            : " << engine_->num_conflicts() << "\n"
+       << "  propagations         : " << engine_->num_propagations() << "\n"
+       << "  restarts             : " << engine_->num_restarts() << "\n"
+       << "  theory_conflicts     : " << engine_->num_theory_conflicts() << "\n"
+       << "  theory_propagations  : " << engine_->num_theory_props() << "\n"
+       << "  pivots               : " << linar_->num_pivots() << "\n"
+       << "  cuts                 : " << linar_->num_cuts() << "\n"
+       << "  terms                : " << theory_.num_terms() << "\n";
+    return os.str();
+}
+
+std::string HelixSolver::format_statistics_short() const {
+    std::ostringstream os;
+    os << "decisions=" << engine_->num_decisions()
+       << " conflicts=" << engine_->num_conflicts()
+       << " props=" << engine_->num_propagations()
+       << " terms=" << theory_.num_terms()
+       << ' ' << stats_.format_short();
     return os.str();
 }
 

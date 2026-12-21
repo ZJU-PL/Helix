@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 
 namespace helix {
@@ -9,6 +11,7 @@ class TerminationRequest {
 public:
     virtual ~TerminationRequest() = default;
     virtual bool is_termination_requested() const = 0;
+    virtual bool is_cancelled() const noexcept { return false; }
 };
 
 class TimeoutHandler : public TerminationRequest {
@@ -25,11 +28,26 @@ public:
     }
 
     void clear_timeout() noexcept { has_timeout_ = false; }
-    void request_cancel() noexcept { cancelled_ = true; }
-    void reset_cancel() noexcept { cancelled_ = false; }
+    void request_cancel() noexcept { cancelled_.store(true, std::memory_order_relaxed); }
+    void reset_cancel() noexcept { cancelled_.store(false, std::memory_order_relaxed); }
+
+    void set_external_flags(const volatile std::sig_atomic_t* cancel_flag,
+                            const volatile std::sig_atomic_t* timeout_flag) noexcept {
+        external_cancel_ = cancel_flag;
+        external_timeout_ = timeout_flag;
+    }
+
+    bool is_cancelled() const noexcept override {
+        if (cancelled_.load(std::memory_order_relaxed)) return true;
+        return external_cancel_ && *external_cancel_ != 0;
+    }
+
+    bool is_external_timeout() const noexcept {
+        return external_timeout_ && *external_timeout_ != 0;
+    }
 
     bool is_termination_requested() const override {
-        if (cancelled_) return true;
+        if (is_cancelled() || is_external_timeout()) return true;
         if (has_timeout_ && std::chrono::steady_clock::now() >= deadline_) {
             return true;
         }
@@ -38,7 +56,9 @@ public:
 
 private:
     bool has_timeout_ = false;
-    bool cancelled_ = false;
+    std::atomic<bool> cancelled_{false};
+    const volatile std::sig_atomic_t* external_cancel_ = nullptr;
+    const volatile std::sig_atomic_t* external_timeout_ = nullptr;
     std::chrono::steady_clock::time_point deadline_{};
 };
 

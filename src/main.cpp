@@ -4,6 +4,7 @@
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "util/logger.hpp"
+#include "util/signal_handler.hpp"
 
 #include <cstring>
 #include <iostream>
@@ -30,6 +31,7 @@ static void usage() {
         << "  -d                   Parse input as DIMACS benchmark.\n"
         << "  -ddfriendly          Exit with error code indicating problems.\n"
         << "  --check-models       Enable internal model construction and assertion checking.\n"
+        << "  --stats              Print statistics and phase timings to stderr on exit.\n"
         << "  -version             Print version and exit.\n";
 }
 
@@ -41,6 +43,7 @@ int main(int argc, char** argv) {
     Mode mode = Mode::SMT2;
     std::vector<std::pair<std::string, std::string>> pending_opts;
     bool ddfriendly = false;
+    bool print_stats = false;
 
     int i = 1;
     while (i < argc && argv[i][0] == '-') {
@@ -81,6 +84,8 @@ int main(int argc, char** argv) {
         } else if (arg == "--check-models") {
             pending_opts.emplace_back(smtlib::PRODUCE_MODELS, "true");
             pending_opts.emplace_back(smtlib::MODEL_CHECK_MODE, "true");
+        } else if (arg == "--stats" || arg == "-stats") {
+            print_stats = true;
         } else if (arg == "-version") {
             std::cerr << "Helix 0.1.0\n";
             return 0;
@@ -100,7 +105,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    SignalGuard signal_guard;
     HelixSolver solver(options);
+    solver.attach_signal_flags(SignalHandler::cancel_flag(), SignalHandler::timeout_flag());
     try {
         for (const auto& [k, v] : pending_opts) {
             options.set_from_string(k, v);
@@ -113,11 +120,21 @@ int main(int argc, char** argv) {
     options.started();
 
     (void)ddfriendly;
+    int rc = 0;
     if (mode == Mode::DIMACS) {
         DIMACSParser parser(solver, options, std::cout);
-        return filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
+        rc = filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
+    } else {
+        SMTLIB2Parser parser(solver, options, std::cout);
+        rc = filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
     }
-
-    SMTLIB2Parser parser(solver, options, std::cout);
-    return filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
+    if (print_stats) {
+        std::cerr << solver.statistics_report();
+        std::cerr.flush();
+    }
+    int sig = SignalHandler::received_signal();
+    if (sig != 0) {
+        return SignalHandler::canonical_exit_code(sig);
+    }
+    return rc;
 }

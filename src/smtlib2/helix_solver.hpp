@@ -16,8 +16,10 @@
 #include "theory/linar/linar_solve.hpp"
 #include "theory/linar/nia_bv_approx.hpp"
 #include "theory/quant/quantifier_theory.hpp"
+#include "util/statistics.hpp"
 #include "util/timeout.hpp"
 
+#include <csignal>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -75,9 +77,61 @@ public:
 
     ReasonUnknown reason_unknown() const override { return reason_unknown_; }
     std::string all_statistics() const override;
+    std::string statistics_report() const;
+    std::string format_statistics_short() const;
+    const StatsRegistry& stats() const noexcept { return stats_; }
+    void attach_signal_flags(const volatile std::sig_atomic_t* cancel_flag,
+                             const volatile std::sig_atomic_t* timeout_flag) noexcept {
+        timeout_.set_external_flags(cancel_flag, timeout_flag);
+    }
+    void request_cancel() noexcept { timeout_.request_cancel(); }
     uint32_t stack_level() const override { return stack_level_; }
 
 private:
+    struct SolverStatIds {
+        // Counters
+        uint32_t check_sat_calls = StatsRegistry::INVALID_ID;
+        uint32_t sat_results = StatsRegistry::INVALID_ID;
+        uint32_t unsat_results = StatsRegistry::INVALID_ID;
+        uint32_t unknown_results = StatsRegistry::INVALID_ID;
+        uint32_t core_preproc_runs = StatsRegistry::INVALID_ID;
+        uint32_t core_preproc_factored_disj = StatsRegistry::INVALID_ID;
+        uint32_t core_preproc_tidied_quants = StatsRegistry::INVALID_ID;
+        uint32_t core_preproc_elim_vars = StatsRegistry::INVALID_ID;
+        uint32_t core_preproc_cond_defs = StatsRegistry::INVALID_ID;
+        uint32_t core_preproc_learned_eqs = StatsRegistry::INVALID_ID;
+        uint32_t core_preproc_sym_clauses = StatsRegistry::INVALID_ID;
+        // Timers
+        uint32_t time_total = StatsRegistry::INVALID_ID;
+        uint32_t cpu_time = StatsRegistry::INVALID_ID;
+        uint32_t time_bv_quant = StatsRegistry::INVALID_ID;
+        uint32_t time_bv = StatsRegistry::INVALID_ID;
+        uint32_t time_dl = StatsRegistry::INVALID_ID;
+        uint32_t time_ef = StatsRegistry::INVALID_ID;
+        uint32_t time_nia_bv = StatsRegistry::INVALID_ID;
+        uint32_t time_core_preproc = StatsRegistry::INVALID_ID;
+        uint32_t time_clausify = StatsRegistry::INVALID_ID;
+        uint32_t time_solve = StatsRegistry::INVALID_ID;
+        uint32_t time_proof_check = StatsRegistry::INVALID_ID;
+        uint32_t time_model_check = StatsRegistry::INVALID_ID;
+        // States
+        uint32_t st_init = StatsRegistry::INVALID_ID;
+        uint32_t st_bv_quant = StatsRegistry::INVALID_ID;
+        uint32_t st_bv = StatsRegistry::INVALID_ID;
+        uint32_t st_dl = StatsRegistry::INVALID_ID;
+        uint32_t st_ef = StatsRegistry::INVALID_ID;
+        uint32_t st_nia_bv = StatsRegistry::INVALID_ID;
+        uint32_t st_core_preproc = StatsRegistry::INVALID_ID;
+        uint32_t st_clausify = StatsRegistry::INVALID_ID;
+        uint32_t st_cdcl_t = StatsRegistry::INVALID_ID;
+        uint32_t st_proof_check = StatsRegistry::INVALID_ID;
+        uint32_t st_model_check = StatsRegistry::INVALID_ID;
+        uint32_t st_done = StatsRegistry::INVALID_ID;
+    };
+
+    void init_stats();
+    ReasonUnknown unknown_reason_from_timeout() const noexcept;
+    LBool record_check_sat_result(LBool r);
     void init_engine();
     void ensure_logic();
     void extract_named_annotations(Term* t, std::string& out_name);
@@ -99,6 +153,8 @@ private:
     Theory theory_;
     TimeoutHandler timeout_;
     ResourceLimit res_limit_;
+    StatsRegistry stats_;
+    SolverStatIds sid_;
 
     std::unique_ptr<DPLLEngine> engine_;
     std::unique_ptr<CClosure> cc_;

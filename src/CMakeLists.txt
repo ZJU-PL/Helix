@@ -79,6 +79,9 @@ add_library(helix_core STATIC
     interpolate/eq_interpolator.cpp
     interpolate/cc_interpolator.cpp
     interpolate/interpolator.cpp
+    # util
+    util/signal_handler.cpp
+    util/statistics.cpp
     # smtlib2 & solver
     smtlib2/smtlib2_parser.cpp
     smtlib2/helix_solver.cpp

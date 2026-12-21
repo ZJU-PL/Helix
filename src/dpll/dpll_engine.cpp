@@ -1553,7 +1553,8 @@ bool DPLLEngine::solve() {
     while (true) {
         ++resource_used_;
         if (is_termination_requested()) {
-            completeness_ = INCOMPLETE_TIMEOUT;
+            bool cancelled = stop_requested_ || (term_req_ && term_req_->is_cancelled());
+            completeness_ = cancelled ? INCOMPLETE_CANCELLED : INCOMPLETE_TIMEOUT;
             for (ITheory* th : theories_) th->end_check();
             return true;
         }

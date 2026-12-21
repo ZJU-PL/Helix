@@ -16,3 +16,4 @@ add_helix_unit_test(helix_test_arith_dl      helix.arith_dl      test_arith_dl.c
 add_helix_unit_test(helix_test_arrays_quant  helix.arrays_quant  test_arrays_quant.cpp)
 add_helix_unit_test(helix_test_mbp_ef        helix.mbp_ef        test_mbp_ef.cpp)
 add_helix_unit_test(helix_test_parser        helix.parser        test_parser.cpp)
+add_helix_unit_test(helix_test_infra         helix.infra         test_infra.cpp)
