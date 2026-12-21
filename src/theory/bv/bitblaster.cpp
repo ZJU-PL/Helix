@@ -185,6 +185,30 @@ Bits BitBlaster::bv_mul(const Bits& a, const Bits& b) {
     return res;
 }
 
+Bits BitBlaster::bv_mul_square(const Bits& a) {
+    // Exploit a^2 = sum_{2i<w} 2^{2i} a_i + sum_{i<j, i+j+1<w} 2^{i+j+1} (a_i & a_j) mod 2^w.
+    size_t w = a.size();
+    if (w == 0) return {};
+    Bits res(w, AIG_FALSE);
+    for (size_t i = 0; 2 * i < w; ++i) {
+        res[2 * i] = a[i];
+    }
+    for (size_t i = 0; i < w; ++i) {
+        if (a[i] == AIG_FALSE) continue;
+        AigLit carry = AIG_FALSE;
+        for (size_t j = i + 1; i + j + 1 < w; ++j) {
+            size_t pos = i + j + 1;
+            AigLit pp = mgr_.mk_and(a[i], a[j]);
+            if (pp == AIG_FALSE && carry == AIG_FALSE) continue;
+            AigLit x = mgr_.mk_xor(res[pos], pp);
+            AigLit s = mgr_.mk_xor(x, carry);
+            if (pos + 1 < w) carry = mgr_.mk_ite(x, carry, res[pos]);
+            res[pos] = s;
+        }
+    }
+    return res;
+}
+
 AigLit BitBlaster::bv_eq(const Bits& a, const Bits& b) {
     assert(a.size() == b.size());
     AigLit eq = AIG_TRUE;

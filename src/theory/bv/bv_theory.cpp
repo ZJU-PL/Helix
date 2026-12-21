@@ -2,6 +2,7 @@
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "sat/sat_solver_factory.hpp"
+#include "theory/bv/bv_abstraction_lemmas.hpp"
 #include "theory/bv/bv_normalize.hpp"
 #include "theory/bv/bv_preproc.hpp"
 #include "theory/bv/bv_sls.hpp"
@@ -1431,7 +1432,7 @@ Bits BvTheory::encode_lazy_bv_op(LazyBvOp op, uint32_t w, Bits a_bits, Bits b_bi
     uint32_t ow = (op == LazyBvOp::UMULO || op == LazyBvOp::SMULO) ? 1u : w;
     Bits out_bits = bb_->bv_var(ow);
     size_t idx = lazy_bv_ops_.size();
-    lazy_bv_ops_.push_back({op, w, std::move(a_bits), std::move(b_bits), out_bits, 0, 0, false});
+    lazy_bv_ops_.push_back({op, w, std::move(a_bits), std::move(b_bits), out_bits, 0, 0, 0, false});
     lazy_bv_op_map_.emplace(std::move(key), idx);
     return out_bits;
 }
@@ -1439,6 +1440,7 @@ Bits BvTheory::encode_lazy_bv_op(LazyBvOp op, uint32_t w, Bits a_bits, Bits b_bi
 Bits BvTheory::blast_lazy_bv_op(const LazyBvOpEntry& e) {
     check_timeout();
     if (e.op == LazyBvOp::MUL) {
+        if (e.a_bits == e.b_bits) return bb_->bv_mul_square(e.a_bits);
         return bb_->bv_mul(e.a_bits, e.b_bits);
     }
     if (e.op == LazyBvOp::UMULO) {
@@ -1560,7 +1562,7 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
     // Pass 1: cheap algebraic / bit-level / boundary lemmas (no multipliers or dividers!)
     // Factor multi-bit bit-length/ctz guards into one AIG literal and emit all violated bits
     // in a single round so wide ops never stall on 1-bit-per-round refinement.
-    constexpr uint8_t kMaxCheapRounds = 6;
+    constexpr uint8_t kMaxCheapRounds = 12;
     for (const auto& v : violated) {
         auto& e = lazy_bv_ops_[v.idx];
         if (e.cheap_rounds >= kMaxCheapRounds) continue;
@@ -1832,8 +1834,38 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
     }
     if (added) return true;
 
+    // Pass 1b: verified word-level abstraction lemmas (MUL3_IC, MUL5..MUL19, UDIV6..36, UREM7..15)
+    // Checked arithmetically first so satisfied lemmas allocate zero AIG nodes.
+    for (const auto& v : violated) {
+        auto& e = lazy_bv_ops_[v.idx];
+        if (e.width < 3) continue;
+        if (e.op == LazyBvOp::MUL) {
+            emit_violated_mul_lemmas(*aig_, *bb_, e.width, e.a_bits, e.b_bits, e.out_bits,
+                                     v.va, v.vb, v.vo, e.word_lemma_mask, [&](const std::vector<AigLit>& cl) {
+                                         bool r = emit(cl);
+                                         if (r) added = true;
+                                         return r;
+                                     });
+        } else if (e.op == LazyBvOp::UDIV) {
+            emit_violated_udiv_lemmas(*aig_, *bb_, e.width, e.a_bits, e.b_bits, e.out_bits,
+                                      v.va, v.vb, v.vo, e.word_lemma_mask, [&](const std::vector<AigLit>& cl) {
+                                          bool r = emit(cl);
+                                          if (r) added = true;
+                                          return r;
+                                      });
+        } else if (e.op == LazyBvOp::UREM) {
+            emit_violated_urem_lemmas(*aig_, *bb_, e.width, e.a_bits, e.b_bits, e.out_bits,
+                                      v.va, v.vb, v.vo, e.word_lemma_mask, [&](const std::vector<AigLit>& cl) {
+                                          bool r = emit(cl);
+                                          if (r) added = true;
+                                          return r;
+                                      });
+        }
+    }
+    if (added) return true;
+
     // Pass 2: bounded model-driven point instantiation lemmas
-    constexpr uint8_t kMaxValInst = 4;
+    constexpr uint8_t kMaxValInst = 8;
     for (const auto& v : violated) {
         auto& e = lazy_bv_ops_[v.idx];
         if (e.val_inst_cnt >= kMaxValInst) continue;

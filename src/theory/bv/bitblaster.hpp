@@ -39,6 +39,7 @@ public:
     Bits bv_add(const Bits& a, const Bits& b);
     Bits bv_sub(const Bits& a, const Bits& b);
     Bits bv_mul(const Bits& a, const Bits& b);
+    Bits bv_mul_square(const Bits& a);
     void bv_udiv_urem(const Bits& a, const Bits& b, Bits& q, Bits& r);
     Bits bv_udiv(const Bits& a, const Bits& b);
     Bits bv_urem(const Bits& a, const Bits& b);

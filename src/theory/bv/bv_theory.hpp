@@ -229,6 +229,7 @@ private:
         Bits a_bits;
         Bits b_bits;
         Bits out_bits;
+        uint64_t word_lemma_mask = 0;
         uint8_t cheap_rounds = 0;
         uint8_t val_inst_cnt = 0;
         bool blasted = false;

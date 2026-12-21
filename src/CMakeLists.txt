@@ -29,6 +29,7 @@ add_library(helix_core STATIC
     theory/bv/bitblaster.cpp
     theory/bv/bv_rewriter.cpp
     theory/bv/bv_normalize.cpp
+    theory/bv/bv_abstraction_lemmas.cpp
     theory/bv/bv_preproc.cpp
     theory/bv/bv_inverter.cpp
     theory/bv/bv_fun_solver.cpp

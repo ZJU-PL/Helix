@@ -16,8 +16,10 @@
 #include "proof/model_prover.hpp"
 #include "proof/proof_simplifier.hpp"
 #include "proof/resolute_rules.hpp"
+#include "sat/sat_solver_factory.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
+#include "theory/bv/bv_abstraction_lemmas.hpp"
 #include "theory/bv/bv_inverter.hpp"
 #include "theory/bv/bv_normalize.hpp"
 #include "theory/bv/bv_preproc.hpp"
@@ -2001,6 +2003,131 @@ static void test_bv_phase2_normalize_and_subst() {
     std::cout << "[PASS] test_bv_phase2_normalize_and_subst\n";
 }
 
+static void test_bv_phase3_abstraction_lemmas() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) { std::cerr << "FAIL [bv_phase3]: " << msg << "\n"; std::abort(); }
+    };
+    // 1. Exhaustive soundness check of ALL MUL/UDIV/UREM word-level lemmas for w = 3, 4, 5
+    //    On every valid triple (va, vb, exact_op(va, vb)), ZERO lemmas may trigger as violated!
+    for (uint32_t w : {3u, 4u, 5u}) {
+        bv::AigMgr aig;
+        bv::BitBlaster bb(aig);
+        uint64_t dom = uint64_t(1) << w;
+        uint64_t mask_w = dom - 1;
+        auto noop_emit = [&](const std::vector<bv::AigLit>&) {
+            chk(false, "sound word-level lemma falsely triggered on exact triple!");
+            return true;
+        };
+        for (uint64_t a = 0; a < dom; ++a) {
+            bv::Bits ab = bb.bv_const(BigInt(a), w);
+            // Exhaustive bv_mul_square check
+            bv::Bits sq = bb.bv_mul_square(ab);
+            uint64_t sq_val = 0;
+            for (uint32_t bi = 0; bi < w; ++bi) {
+                chk(bv::aig_is_const(sq[bi]), "bv_mul_square const fold");
+                if (sq[bi] == bv::AIG_TRUE) sq_val |= (uint64_t(1) << bi);
+            }
+            chk(sq_val == ((a * a) & mask_w), "bv_mul_square exact value");
+
+            for (uint64_t b = 0; b < dom; ++b) {
+                bv::Bits bb_bits = bb.bv_const(BigInt(b), w);
+                uint64_t mul_t = (a * b) & mask_w;
+                uint64_t udiv_t = (b == 0) ? mask_w : (a / b);
+                uint64_t urem_t = (b == 0) ? a : (a % b);
+                uint64_t lm = 0;
+                chk(!bv::emit_violated_mul_lemmas(aig, bb, w, ab, bb_bits, bb.bv_const(BigInt(mul_t), w),
+                                                   BigInt(a), BigInt(b), BigInt(mul_t), lm, noop_emit),
+                    "MUL lemma sound");
+                lm = 0;
+                chk(!bv::emit_violated_udiv_lemmas(aig, bb, w, ab, bb_bits, bb.bv_const(BigInt(udiv_t), w),
+                                                    BigInt(a), BigInt(b), BigInt(udiv_t), lm, noop_emit),
+                    "UDIV lemma sound");
+                lm = 0;
+                chk(!bv::emit_violated_urem_lemmas(aig, bb, w, ab, bb_bits, bb.bv_const(BigInt(urem_t), w),
+                                                    BigInt(a), BigInt(b), BigInt(urem_t), lm, noop_emit),
+                    "UREM lemma sound");
+            }
+        }
+    }
+
+    // 2. Verify bv_mul_square symbolically via CaDiCaL for w = 1..6
+#ifdef HELIX_HAS_CADICAL
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        DefaultLogger silent;
+        silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
+        for (uint32_t w : {1u, 2u, 3u, 4u, 5u, 6u}) {
+            bv::AigMgr aig;
+            bv::BitBlaster bb(aig);
+            auto sat = make_sat_solver("cadical", th, silent);
+            bv::AigCnfEncoder enc(aig, *sat);
+            bv::Bits x = bb.bv_var(w);
+            enc.assert_aig(aig.mk_not(bb.bv_eq(bb.bv_mul_square(x), bb.bv_mul(x, x))), 0);
+            chk(sat->solve() == SatSolver::UNSAT, "symbolic bv_mul_square == bv_mul(x, x)");
+        }
+    }
+#endif
+
+    // 3. Verify wide lazy op lemma actually fires on a violated triple (w = 64)
+    {
+        bv::AigMgr aig;
+        bv::BitBlaster bb(aig);
+        bv::Bits x = bb.bv_var(64), s = bb.bv_var(64), t = bb.bv_var(64);
+        uint64_t lm = 0;
+        size_t fired = 0;
+        bool ok = bv::emit_violated_mul_lemmas(
+            aig, bb, 64, x, s, t, BigInt(2), BigInt(4), BigInt(3), lm,
+            [&](const std::vector<bv::AigLit>&) { ++fired; return true; });
+        chk(ok && fired >= 1 && lm != 0, "wide MUL word lemma fired on bogus triple");
+        // Second call with same mask must not re-emit the same lemma.
+        fired = 0;
+        bv::emit_violated_mul_lemmas(
+            aig, bb, 64, x, s, t, BigInt(2), BigInt(4), BigInt(3), lm,
+            [&](const std::vector<bv::AigLit>&) { ++fired; return true; });
+        chk(fired == 0, "emitted_mask deduplicates word lemmas");
+    }
+
+    // 4. End-to-end wide 128-bit squaring & division check
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-models", true);
+        opts.set(":model-check-mode", true);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-logic QF_BV)
+            (declare-const x (_ BitVec 128))
+            (declare-const y (_ BitVec 128))
+            (push 1)
+            (assert (= (bvand (bvmul x x) (_ bv1 128)) (_ bv1 128)))
+            (assert (= (bvand x (_ bv1 128)) (_ bv0 128)))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (= y (bvudiv x (_ bv3 128))))
+            (assert (bvugt y x))
+            (check-sat)
+            (pop 1)
+            (assert (= x (_ bv11 128)))
+            (assert (= y (bvmul x x)))
+            (check-sat)
+            (get-model)
+        )");
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().rfind("unsat\nunsat\nsat\n", 0) == 0, "wide 128-bit sq/udiv end-to-end");
+    }
+
+    std::cout << "[PASS] test_bv_phase3_abstraction_lemmas\n";
+}
+
 int main() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -2009,6 +2136,7 @@ int main() {
     test_bv_intro_pow2();
     test_bv_phase1_rewrites();
     test_bv_phase2_normalize_and_subst();
+    test_bv_phase3_abstraction_lemmas();
     std::cout << "All bv tests passed!\n";
     return 0;
 }
