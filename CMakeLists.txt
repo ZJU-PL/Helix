@@ -57,7 +57,7 @@ add_library(helix_sanitizers INTERFACE)
 add_library(Helix::sanitizers ALIAS helix_sanitizers)
 if(HELIX_ENABLE_ASAN)
     target_compile_options(helix_sanitizers INTERFACE
-        $<BUILD_INTERFACE:-fsanitize=address,undefined;-fno-omit-frame-pointer;-g>
+        $<BUILD_INTERFACE:-fsanitize=address,undefined;-fno-omit-frame-pointer;-g;$<$<CONFIG:Debug>:-O2>>
     )
     target_link_options(helix_sanitizers INTERFACE
         $<BUILD_INTERFACE:-fsanitize=address,undefined>
