@@ -76,15 +76,50 @@ SMTLIB2Parser::Token SMTLIB2Parser::Lexer::next() {
 }
 
 void SMTLIB2Parser::Lexer::skip_to_sync() {
-    if (paren_depth_ == 0) {
-        Token t = peek();
-        if (t.kind == TokKind::Eof || t.kind == TokKind::LParen) return;
-        next(); // consume stray non-'(' token at top level to avoid infinite loop
+    if (paren_depth_ == 0 && has_peek_ && (peek_tok_.kind == TokKind::Eof || peek_tok_.kind == TokKind::LParen)) {
         return;
     }
-    while (paren_depth_ > 0) {
-        Token t = next();
-        if (t.kind == TokKind::Eof) break;
+    has_peek_ = false;
+    while (paren_depth_ > 0 && pos_ < src_.size()) {
+        char c = src_[pos_++];
+        if (c == '\n') ++line_;
+        else if (c == ';') {
+            while (pos_ < src_.size() && src_[pos_] != '\n') ++pos_;
+        } else if (c == '"') {
+            while (pos_ < src_.size()) {
+                char sc = src_[pos_++];
+                if (sc == '\n') ++line_;
+                else if (sc == '"') {
+                    if (pos_ < src_.size() && src_[pos_] == '"') ++pos_;
+                    else break;
+                }
+            }
+        } else if (c == '|') {
+            while (pos_ < src_.size()) {
+                char qc = src_[pos_++];
+                if (qc == '\n') ++line_;
+                else if (qc == '|') break;
+            }
+        } else if (c == '(') {
+            ++paren_depth_;
+        } else if (c == ')') {
+            --paren_depth_;
+        }
+    }
+    if (paren_depth_ == 0) {
+        while (pos_ < src_.size()) {
+            char c = src_[pos_];
+            if (std::isspace(static_cast<unsigned char>(c))) {
+                if (c == '\n') ++line_;
+                ++pos_;
+            } else if (c == ';') {
+                while (pos_ < src_.size() && src_[pos_] != '\n') ++pos_;
+            } else if (c == '(') {
+                break;
+            } else {
+                ++pos_;
+            }
+        }
     }
 }
 
@@ -407,9 +442,9 @@ Term* SMTLIB2Parser::parse_term_from_string(const std::string& content) {
 
 void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
     while (!exited_) {
-        Token t = lex.peek();
-        if (t.kind == TokKind::Eof) break;
         try {
+            Token t = lex.peek();
+            if (t.kind == TokKind::Eof) break;
             if (t.kind != TokKind::LParen) {
                 lex.next(); // consume unexpected token so continue-on-error always makes progress
                 throw SMTLIBException("Expected '(' to start command at line " + std::to_string(t.line));

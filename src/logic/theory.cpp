@@ -1236,6 +1236,57 @@ Term* Theory::term(std::string_view name, std::span<const std::string_view> indi
         return ff_const(val, p);
     }
 
+    // Handle datatype field update: ((_ update sel) dt new_val)
+    // Desugars to (ite ((_ is c) dt) (c (sel_0 dt) ... new_val ... (sel_{m-1} dt)) dt)
+    if (name == "update" && indices.size() == 1 && params.size() == 2 && !lookup_declared_fun(name)) {
+        Sort* ds = params[0]->sort()->real_sort();
+        if (ds->is_datatype_sort() && (!return_sort || ds->equals_sort(return_sort->real_sort()))) {
+            SortSymbol* dsym = ds->symbol();
+            std::string_view sel_name = indices[0];
+            const auto& ctors = dsym->dt_constructors();
+            for (size_t ci = 0; ci < ctors.size(); ++ci) {
+                const auto& c = ctors[ci];
+                for (size_t si = 0; si < c.selectors.size(); ++si) {
+                    if (c.selectors[si] == sel_name) {
+                        FunctionSymbol* cf = instantiate_dt_constructor(dsym, ci, ds->args());
+                        Sort* expected_val_s = cf->param_sorts()[si]->real_sort();
+                        Term* new_val = params[1];
+                        if (is_ira() && expected_val_s->is_real_sort() && new_val->sort()->is_int_sort()) {
+                            new_val = promote_to_real(new_val);
+                        }
+                        if (!new_val->sort()->real_sort()->equals_sort(expected_val_s)) {
+                            throw SMTLIBException("Sort mismatch in '(_ update " + std::string(sel_name) + ")'");
+                        }
+                        std::vector<Term*> cargs;
+                        cargs.reserve(c.selectors.size());
+                        for (size_t k = 0; k < c.selectors.size(); ++k) {
+                            if (k == si) {
+                                cargs.push_back(new_val);
+                            } else {
+                                FunctionSymbol* sf = instantiate_dt_selector(dsym, ci, k, ds->args());
+                                cargs.push_back(term(sf, params[0]));
+                            }
+                        }
+                        Term* rebuilt = term(cf, cargs);
+                        if (ctors.size() == 1) {
+                            return rebuilt;
+                        }
+                        FunctionSymbol* tf = instantiate_dt_tester(dsym, c.name, ds);
+                        return mk_ite(term(tf, params[0]), rebuilt, params[0]);
+                    }
+                }
+            }
+            throw SMTLIBException("Unknown selector in '(_ update " + std::string(sel_name) + ")'");
+        }
+    }
+
+    // Accept unary (and x) / (or x) as identity for Bool arguments.
+    if ((name == smtlib::AND || name == smtlib::OR) && indices.empty() && !return_sort &&
+        params.size() == 1 && params[0]->sort()->real_sort()->is_bool_sort() &&
+        !lookup_declared_fun(name)) {
+        return params[0];
+    }
+
     // Support variadic (3+ argument) concat by left-folding into nested binary concat
     // (matches Z3 / Bitwuzla / CVC5 and stays compatible with all downstream BV passes).
     if (name == smtlib::CONCAT && indices.empty() && !return_sort && params.size() > 2 &&

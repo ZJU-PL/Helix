@@ -844,6 +844,46 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
     else if (name == smtlib::ROTATE_LEFT && ps.size() == 1) res = bb_->bv_rotate_left(encode_bv(ps[0], env), parse_index_u32(fn->indices()[0]));
     else if (name == smtlib::ROTATE_RIGHT && ps.size() == 1) res = bb_->bv_rotate_right(encode_bv(ps[0], env), parse_index_u32(fn->indices()[0]));
     else if (name == smtlib::ITE && ps.size() == 3) {
+        if (env.empty() && ps[2]->is_application() &&
+            ps[2]->as_app()->function()->name() == smtlib::ITE &&
+            ps[2]->as_app()->num_params() == 3) {
+            struct Frame { Term* node; AigLit c; Bits thn; };
+            std::vector<Frame> chain;
+            Term* cur = t;
+            Bits tail;
+            bool hit = false;
+            while (cur->is_application() &&
+                   cur->as_app()->function()->name() == smtlib::ITE &&
+                   cur->as_app()->num_params() == 3) {
+                if (auto it = bv_cache_.find(cur); it != bv_cache_.end()) {
+                    tail = it->second;
+                    hit = true;
+                    break;
+                }
+                auto cps = cur->as_app()->parameters();
+                AigLit c = encode_bool(cps[0], env);
+                if (c == AIG_TRUE) {
+                    tail = encode_bv(cps[1], env);
+                    bv_cache_[cur] = tail;
+                    hit = true;
+                    break;
+                }
+                if (c == AIG_FALSE) {
+                    chain.push_back({cur, AIG_FALSE, {}});
+                    cur = cps[2];
+                } else {
+                    chain.push_back({cur, c, encode_bv(cps[1], env)});
+                    cur = cps[2];
+                }
+            }
+            if (!hit) tail = encode_bv(cur, env);
+            for (size_t i = chain.size(); i > 0; --i) {
+                const auto& f = chain[i - 1];
+                if (f.c != AIG_FALSE) tail = bb_->bv_ite(f.c, f.thn, tail);
+                bv_cache_[f.node] = tail;
+            }
+            return tail;
+        }
         AigLit c = encode_bool(ps[0], env);
         if (c == AIG_TRUE) res = encode_bv(ps[1], env);
         else if (c == AIG_FALSE) res = encode_bv(ps[2], env);
