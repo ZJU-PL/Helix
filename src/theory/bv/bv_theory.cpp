@@ -2426,7 +2426,7 @@ bool BvTheory::resolve_model_collisions() {
             if (n < 2 || n > 128) continue;
             std::vector<Term*> arr_v(n), idx_v(n), elem_v(n);
             for (size_t i = 0; i < n; ++i) {
-                arr_v[i] = eval_term_rec(accs[i].arr, empty);
+                arr_v[i] = eval_res(accs[i].arr);
                 idx_v[i] = eval_term_rec(accs[i].idx, empty);
                 elem_v[i] = eval_res(accs[i].elem);
             }

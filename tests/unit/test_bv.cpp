@@ -1214,6 +1214,41 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(out.str().find("sat\n") != std::string::npos, "post-pop subst elision sat");
     }
 
+    // 18b. Array-indexed store collision across equal compound store terms
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :sat-solver builtin)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_AUFBV)
+            (declare-const b1 Bool)
+            (declare-const x2_3 (_ BitVec 2))
+            (declare-const x8_4 (_ BitVec 8))
+            (declare-const x8_5 (_ BitVec 8))
+            (declare-const a6 (Array (_ BitVec 8) (_ BitVec 8)))
+            (declare-const a8 (Array (_ BitVec 8) (_ BitVec 8)))
+            (declare-const a10 (Array (Array (_ BitVec 8) (_ BitVec 8)) (_ BitVec 2)))
+            (declare-const a11 (Array (Array (_ BitVec 8) (_ BitVec 8)) (_ BitVec 2)))
+            (assert (= b1 (bvsgt (bvsrem #x00 x8_4) (select a8 x8_5)) (bvugt x8_4 x8_4)))
+            (assert (= (store (store a10 a6 (_ bv0 2)) a6 #b01)
+                       (store (store (store a11 a8 x2_3) a8 x2_3) (store a6 x8_4 x8_4) x2_3)))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("sat\n") != std::string::npos, "equal compound store array-index collision sat");
+    }
+
     // 19. Nested quantified-array scalarization with cross-var index dependency (ABV)
     {
         struct CaptureErrLog : LogProxy {
