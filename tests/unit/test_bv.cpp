@@ -1906,6 +1906,21 @@ static void test_bv_phase2_normalize_and_subst() {
     chk(cat3_eq->is_application() && cat3_eq->as_app()->function()->name() == smtlib::AND &&
             cat3_eq->as_app()->num_params() == 3,
         "recursive (= (concat (concat x y) z) const) flattens to 3 equalities");
+    // Width-shadow regression: (= (concat 0[3] (concat (bvnot b1) (bvnot b1))) 0[5]) must keep width 1!
+    {
+        Sort* bv1 = th.get_bitvec_sort(1);
+        Sort* s1_1[1] = {bv1};
+        Term* b1 = th.term(th.declare_fun("p2_b1", {}, bv1));
+        Term* nb1 = th.term(th.get_function(smtlib::BVNOT, s1_1), b1);
+        Term* w_eq = rw.rewrite(th.mk_eq(mk_cat(th.bitvec_const(BigInt(0), 3), mk_cat(nb1, nb1)),
+                                         th.bitvec_const(BigInt(0), 5)), {});
+        chk(w_eq == th.mk_eq(b1, th.bitvec_const(BigInt(1), 1)),
+            "recursive CONCAT simplify_eq_const must use inner sort width");
+    }
+    // Negated power-of-2 BVMUL: (* x -4) -> (bvneg (concat (extract 5 0 x) #b00))
+    chk(rw.rewrite(th.term(mul8, x, th.bitvec_const(BigInt(252), 8)), {}) ==
+            th.term(neg8, mk_cat(mk_ext(x, 5, 0), th.bitvec_const(BigInt(0), 2))),
+        "BVMUL neg-pow2 -> bvneg(concat(extract, 0))");
 
     // 4. Linear BV equality substitution (odd coeff via modinv, even coeff rejected, self-ref rejected)
     {

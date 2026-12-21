@@ -1448,8 +1448,6 @@ Term* BvRewriter::rewrite_app(
             int rc = check_bv_ring_eq(a, b, w);
             if (rc > 0) return th_.true_term();
             if (rc < 0) return th_.false_term();
-            const BigInt& mod = cached_pow2(w);
-            const BigInt& all1 = cached_all1(w);
             auto bvv = [](Term* x) { return x->as_const()->rational().numerator(); };
             auto mk_ext = [&](Term* x, uint32_t ehi, uint32_t elo) -> Term* {
                 return rewrite_extract(nullptr, x, ehi, elo);
@@ -1461,6 +1459,9 @@ Term* BvRewriter::rewrite_app(
                     if (lhs == rhs_c) return th_.true_term();
                     if (lhs->is_constant()) return th_.false_term();
                     if (depth > 24 || !lhs->is_application()) return th_.mk_eq(lhs, rhs_c);
+                    uint32_t w = lhs->sort()->bitvec_width();
+                    const BigInt& mod = cached_pow2(w);
+                    const BigInt& all1 = cached_all1(w);
                     BigInt vc = bvv(rhs_c);
                     auto* aa = lhs->as_app();
                     std::string_view an = aa->function()->name();
@@ -1606,6 +1607,7 @@ Term* BvRewriter::rewrite_app(
                         if (el == th_.false_term()) return th_.false_term();
                         if (eh == th_.true_term()) return el;
                         if (el == th_.true_term()) return eh;
+                        if (eh == el) return eh;
                         return th_.mk_and(eh, el);
                     }
                     if (an == smtlib::ITE && aa->num_params() == 3 &&
@@ -2456,7 +2458,7 @@ Term* BvRewriter::rewrite_app(
                 Sort* s1[1] = {rs};
                 return th_.term(th_.get_function(smtlib::BVNEG, s1), acc);
             }
-            // Power-of-2 multiplication -> zero-gate concat(extract, 0) (unlocks disjoint concat merge!)
+            // Power-of-2 and negated power-of-2 multiplication -> zero-gate concat(extract, 0)
             Term* ct = th_.bitvec_const(cprod, w);
             uint32_t k = 0;
             if (is_bv_pow2(ct, k) && k >= 1 && k < w) {
@@ -2464,6 +2466,15 @@ Term* BvRewriter::rewrite_app(
                 Term* z = th_.bitvec_const(BigInt(0), k);
                 Sort* sc[2] = {lo->sort(), z->sort()};
                 return th_.term(th_.get_function(smtlib::CONCAT, sc), lo, z);
+            }
+            Term* nct = th_.bitvec_const(bv_mask(mod - cprod, w), w);
+            if (is_bv_pow2(nct, k) && k >= 1 && k < w) {
+                Term* lo = rewrite_extract(nullptr, acc, w - k - 1, 0);
+                Term* z = th_.bitvec_const(BigInt(0), k);
+                Sort* sc[2] = {lo->sort(), z->sort()};
+                Sort* s1[1] = {rs};
+                return th_.term(th_.get_function(smtlib::BVNEG, s1),
+                                th_.term(th_.get_function(smtlib::CONCAT, sc), lo, z));
             }
             return th_.term(bf, acc, ct);
         }
