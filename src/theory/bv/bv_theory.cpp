@@ -1920,7 +1920,10 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
     return true;
 }
 
-namespace { bool values_equal_ext(Term* a, Term* b); }
+namespace {
+bool values_equal_ext(Term* a, Term* b);
+Term* canonicalize_array_store(Theory& th, FunctionSymbol* sto_f, Term* base_val, Term* idx_val, Term* val_val);
+}
 
 void BvTheory::build_model_tables() {
     LetEnv empty;
@@ -2090,7 +2093,7 @@ void BvTheory::build_model_tables() {
                             Sort* rs = st.store_term->sort()->real_sort();
                             Term* next_v = values_equal_ext(eval_array_select(cur_v, iv), ev)
                                 ? cur_v
-                                : th_.term(th_.get_store_fun(rs), std::array<Term*, 3>{cur_v, iv, ev});
+                                : canonicalize_array_store(th_, th_.get_store_fun(rs), cur_v, iv, ev);
                             rep_exact.emplace(r_s, next_v);
                             rep_def.emplace(r_s, cur_def);
                             exact_q.push_back(r_s);
@@ -2108,8 +2111,7 @@ void BvTheory::build_model_tables() {
                                 for (const auto& [jv, fv] : ent_it->second) {
                                     if (values_equal_ext(jv, iv)) {
                                         if (!values_equal_ext(eval_array_select(next_v, iv), fv)) {
-                                            next_v = th_.term(th_.get_store_fun(rs),
-                                                              std::array<Term*, 3>{next_v, iv, fv});
+                                            next_v = canonicalize_array_store(th_, th_.get_store_fun(rs), next_v, iv, fv);
                                         }
                                         break;
                                     }
@@ -2151,24 +2153,29 @@ void BvTheory::build_model_tables() {
             Term* arr_v = th_.term(th_.get_const_array_fun(rs), def);
             FunctionSymbol* sto_f = th_.get_store_fun(rs);
             if (ent_it != arr_cls_entries.end()) {
+                std::vector<std::pair<Term*, Term*>> kept;
                 if (!rs->args()[0]->real_sort()->is_array_sort()) {
                     std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_idx;
                     for (const auto& [iv, ev] : ent_it->second) {
                         if (values_equal_ext(ev, def) || !seen_idx.insert(iv).second) continue;
-                        arr_v = th_.term(sto_f, std::array<Term*, 3>{arr_v, iv, ev});
+                        kept.emplace_back(iv, ev);
                     }
                 } else {
-                    std::vector<Term*> seen_idx;
                     for (const auto& [iv, ev] : ent_it->second) {
                         if (values_equal_ext(ev, def)) continue;
                         bool dup = false;
-                        for (Term* prev : seen_idx) {
+                        for (const auto& [prev, _] : kept) {
                             if (values_equal_ext(prev, iv)) { dup = true; break; }
                         }
                         if (dup) continue;
-                        seen_idx.push_back(iv);
-                        arr_v = th_.term(sto_f, std::array<Term*, 3>{arr_v, iv, ev});
+                        kept.emplace_back(iv, ev);
                     }
+                }
+                std::sort(kept.begin(), kept.end(), [](const auto& a, const auto& b) {
+                    return a.first->id() < b.first->id();
+                });
+                for (const auto& [k, v] : kept) {
+                    arr_v = th_.term(sto_f, std::array<Term*, 3>{arr_v, k, v});
                 }
             }
             cls_val[r] = arr_v;
@@ -3268,7 +3275,14 @@ Term* BvTheory::default_value(Sort* s) {
 
 Term* BvTheory::eval_uf(FunctionSymbol* fn, const std::vector<Term*>& args) {
     if (auto it = model_uf_tables_.find(fn); it != model_uf_tables_.end()) {
-        for (const auto& [targs, rv] : it->second) if (targs == args) return rv;
+        for (const auto& [targs, rv] : it->second) {
+            if (targs.size() != args.size()) continue;
+            bool match = true;
+            for (size_t i = 0; i < args.size(); ++i) {
+                if (!values_equal_ext(targs[i], args[i])) { match = false; break; }
+            }
+            if (match) return rv;
+        }
     }
     return default_value(fn->return_sort());
 }

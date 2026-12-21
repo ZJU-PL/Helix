@@ -1249,6 +1249,48 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(out.str().find("sat\n") != std::string::npos, "equal compound store array-index collision sat");
     }
 
+    // 18c. Canonical array store order and extensional UF table lookup
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :sat-solver builtin)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_AUFBV)
+            (declare-const b1 Bool)
+            (declare-const b2 Bool)
+            (declare-const b3 Bool)
+            (declare-const x1_4 (_ BitVec 1))
+            (declare-const x2_5 (_ BitVec 2))
+            (declare-const a6 (Array (_ BitVec 2) (_ BitVec 2)))
+            (declare-const a7 (Array (_ BitVec 2) (_ BitVec 2)))
+            (declare-const a8 (Array (_ BitVec 2) (_ BitVec 2)))
+            (declare-const a9 (Array (_ BitVec 2) Bool))
+            (declare-const a10 (Array (_ BitVec 2) Bool))
+            (declare-const a11 (Array (_ BitVec 2) Bool))
+            (declare-fun f13 ((Array (_ BitVec 2) (_ BitVec 2)) Bool (Array (_ BitVec 2) Bool)) Bool)
+            (assert (f13 a6 (distinct (store (store a10 #b11 true) (_ bv2 2) b1) (store (store a9 #b11 b2) x2_5 b3)) (store a9 #b00 (select a9 #b00))))
+            (assert (not (bvugt (_ bv1 1) x1_4)))
+            (assert (distinct (bvxnor (ite b2 x2_5 x2_5) (select a7 x2_5)) (bvmul x2_5 x2_5)))
+            (assert (f13 (store a8 x2_5 (select a8 x2_5)) b3 a10))
+            (assert (f13 (store a8 #b11 x2_5) (not b2) (store (store a11 x2_5 b1) (_ bv1 2) b2)))
+            (assert b1)
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("sat\n") != std::string::npos, "canonical array store UF lookup sat");
+    }
+
     // 19. Nested quantified-array scalarization with cross-var index dependency (ABV)
     {
         struct CaptureErrLog : LogProxy {
