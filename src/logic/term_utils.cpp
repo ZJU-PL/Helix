@@ -201,7 +201,39 @@ Term* subst_impl(Theory& theory, Term* root,
     };
     std::vector<Work> st;
     std::vector<Term*> result_stack;
-    std::vector<std::vector<Term*>> let_vals_stack;
+    std::vector<std::vector<TermVariable*>> binder_vars_stack;
+    auto push_binder_scope = [&](std::span<TermVariable* const> bvars, Term* body) {
+        std::unordered_set<TermVariable*> shadowed(bvars.begin(), bvars.end());
+        std::unordered_set<TermVariable*> forbidden;
+        for (TermVariable* fv : body->free_vars()) {
+            if (shadowed.count(fv)) continue;
+            Term* repl = lookup_var(fv);
+            if (repl != fv) {
+                for (TermVariable* rfv : repl->free_vars()) {
+                    forbidden.insert(rfv);
+                }
+            }
+        }
+        std::unordered_map<TermVariable*, Term*> inner;
+        std::vector<TermVariable*> new_vars;
+        bool renamed = false;
+        new_vars.reserve(bvars.size());
+        for (TermVariable* v : bvars) {
+            if (forbidden.count(v)) {
+                TermVariable* fv = theory.create_fresh_term_variable(v->name(), v->sort());
+                inner[v] = fv;
+                new_vars.push_back(fv);
+                renamed = true;
+            } else {
+                inner[v] = v;
+                new_vars.push_back(v);
+            }
+        }
+        scopes.push_back(std::move(inner));
+        memo_stack.emplace_back();
+        if (renamed) binder_vars_stack.push_back(std::move(new_vars));
+        else binder_vars_stack.emplace_back();
+    };
 
     st.push_back({root, Work::Enter, 0});
     while (!st.empty()) {
@@ -257,20 +289,14 @@ Term* subst_impl(Theory& theory, Term* root,
                     }
                     case TermKind::Quantified: {
                         auto* q = t->as_quant();
-                        std::unordered_map<TermVariable*, Term*> inner;
-                        for (TermVariable* v : q->variables()) inner[v] = v; // shadow outer
-                        scopes.push_back(std::move(inner));
-                        memo_stack.emplace_back();
+                        push_binder_scope(q->variables(), q->subformula());
                         st.push_back({t, Work::ExitBinder, 0});
                         st.push_back({q->subformula(), Work::Enter, 0});
                         break;
                     }
                     case TermKind::Lambda: {
                         auto* lm = t->as_lambda();
-                        std::unordered_map<TermVariable*, Term*> inner;
-                        for (TermVariable* v : lm->variables()) inner[v] = v;
-                        scopes.push_back(std::move(inner));
-                        memo_stack.emplace_back();
+                        push_binder_scope(lm->variables(), lm->subterm());
                         st.push_back({t, Work::ExitBinder, 0});
                         st.push_back({lm->subterm(), Work::Enter, 0});
                         break;
@@ -337,16 +363,20 @@ Term* subst_impl(Theory& theory, Term* root,
                 result_stack.pop_back();
                 scopes.pop_back();
                 memo_stack.pop_back();
+                std::vector<TermVariable*> renamed_vars = std::move(binder_vars_stack.back());
+                binder_vars_stack.pop_back();
                 Term* res = t;
                 if (t->is_quantified()) {
                     auto* q = t->as_quant();
-                    if (new_body != q->subformula()) {
-                        res = theory.quantified_formula(q->quantifier(), q->variables(), new_body);
+                    if (new_body != q->subformula() || !renamed_vars.empty()) {
+                        auto vars = renamed_vars.empty() ? q->variables() : std::span<TermVariable* const>(renamed_vars);
+                        res = theory.quantified_formula(q->quantifier(), vars, new_body);
                     }
                 } else if (t->is_lambda()) {
                     auto* lm = t->as_lambda();
-                    if (new_body != lm->subterm()) {
-                        res = theory.lambda(lm->variables(), new_body);
+                    if (new_body != lm->subterm() || !renamed_vars.empty()) {
+                        auto vars = renamed_vars.empty() ? lm->variables() : std::span<TermVariable* const>(renamed_vars);
+                        res = theory.lambda(vars, new_body);
                     }
                 }
                 memo_stack.back()[t] = res;

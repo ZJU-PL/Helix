@@ -57,7 +57,8 @@ bool Clausifier::is_pure_arith_app(const Term* t) const noexcept {
     }
     if (fn == smtlib::DIVIDE) {
         for (size_t i = 1; i < t->as_app()->num_params(); ++i) {
-            if (!SMTAffineTerm::from_term(t->as_app()->param(i)).is_constant()) return false;
+            SMTAffineTerm d = SMTAffineTerm::from_term(t->as_app()->param(i));
+            if (!d.is_constant() || d.constant().is_zero()) return false;
         }
         return true;
     }
@@ -141,7 +142,8 @@ Term* Clausifier::preprocess(Term* t) {
                            fn == smtlib::EQUALS || fn == smtlib::DISTINCT ||
                            fn == smtlib::LEQ || fn == smtlib::LT || fn == smtlib::GEQ || fn == smtlib::GT ||
                            fn == smtlib::PLUS || fn == smtlib::MINUS || fn == smtlib::MUL ||
-                           fn == smtlib::DIV || fn == smtlib::MOD || fn == smtlib::SELECT || fn == smtlib::STORE) {
+                           fn == smtlib::DIV || fn == smtlib::MOD || fn == smtlib::SELECT || fn == smtlib::STORE ||
+                           app->function()->is_uninterpreted()) {
                     std::vector<Term*> nps;
                     nps.reserve(ps.size());
                     bool changed = false;
@@ -388,7 +390,7 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
             }
             // Non-constant divisor -> nonlinear arithmetic (emit exact Euclidean div/mod axioms & register with NonlinearSolve)
             if (ba.is_constant() && ba.constant().is_zero()) {
-                return cur;
+                return (nps.size() > 2) ? th_.term(fn, a, b) : cur;
             }
             Sort* int_s = th_.int_sort();
             Sort* i2[2] = {int_s, int_s};

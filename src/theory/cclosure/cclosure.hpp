@@ -37,6 +37,7 @@ public:
     LinArSolve* linar() const noexcept { return linar_; }
     void set_array_theory(ArrayTheory* arr) noexcept { array_th_ = arr; }
     void set_datatype_theory(DataTypeTheory* dt) noexcept { dt_th_ = dt; }
+    DataTypeTheory* datatype_theory() const noexcept { return dt_th_; }
 
     // Term & equality construction
     CCTerm* get_cc_term(Term* t) const;

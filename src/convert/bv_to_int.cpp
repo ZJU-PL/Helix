@@ -766,7 +766,7 @@ Term* BvToIntUtils::to_uint(Term* bv) {
             res = th_.term(th_.get_select_fun(la->sort()), la, li);
             ensure_range(res, w);
         } else if (app->function()->is_uninterpreted() && app->num_params() > 0) {
-            // Uninterpreted function over BV arguments: lift to Int-domain mirror UF so
+            // Uninterpreted function over BV/BV-array arguments: lift to Int-domain mirror UF so
             // congruence closure sees equalities like (bvadd 1 255) == 0 inside (f ...)!
             std::vector<Sort*> int_ps;
             std::vector<Term*> int_args;
@@ -776,6 +776,9 @@ Term* BvToIntUtils::to_uint(Term* bv) {
                 if (p->sort()->is_bitvec_sort()) {
                     int_ps.push_back(int_sort_);
                     int_args.push_back(to_uint(p));
+                } else if (sort_has_bv(p->sort())) {
+                    int_ps.push_back(lift_sort(p->sort()));
+                    int_args.push_back(lift_array(p));
                 } else {
                     int_ps.push_back(p->sort());
                     int_args.push_back(lower_term(p));
@@ -912,12 +915,45 @@ Term* BvToIntUtils::lower_term(Term* t) {
     }
     // Recurse into Boolean/equality/arithmetic/select/store connectives so nested BV subterms
     // inside `(store arr k (xor ... (select arr k)))` etc. are lowered consistently!
+    if (app->function()->is_uninterpreted() && app->num_params() > 0) {
+        bool has_bv_arg = false;
+        for (Term* p : ps) {
+            if (sort_has_bv(p->sort())) { has_bv_arg = true; break; }
+        }
+        if (has_bv_arg) {
+            std::vector<Sort*> int_ps;
+            std::vector<Term*> int_args;
+            int_ps.reserve(ps.size());
+            int_args.reserve(ps.size());
+            for (Term* p : ps) {
+                if (p->sort()->is_bitvec_sort()) {
+                    int_ps.push_back(int_sort_);
+                    int_args.push_back(to_uint(p));
+                } else if (sort_has_bv(p->sort())) {
+                    int_ps.push_back(lift_sort(p->sort()));
+                    int_args.push_back(lift_array(p));
+                } else {
+                    int_ps.push_back(p->sort());
+                    int_args.push_back(lower_term(p));
+                }
+            }
+            Sort* ret_s = sort_has_bv(t->sort()) ? lift_sort(t->sort()) : t->sort();
+            std::string mname = "@bvuf." + std::string(app->function()->name());
+            FunctionSymbol* mf = th_.get_or_create_instantiated_fun(
+                mname, {}, int_ps, ret_s,
+                FunctionSymbol::INTERNAL | FunctionSymbol::UNINTERPRETEDINTERNAL);
+            Term* res = th_.term(mf, int_args);
+            if (t->sort()->is_bitvec_sort()) ensure_range(res, t->sort()->bitvec_width());
+            return res;
+        }
+    }
     if (fn == smtlib::AND || fn == smtlib::OR || fn == smtlib::NOT ||
         fn == smtlib::IMPLIES || fn == smtlib::XOR || fn == smtlib::ITE ||
         fn == smtlib::EQUALS || fn == smtlib::DISTINCT ||
         fn == smtlib::LEQ || fn == smtlib::LT || fn == smtlib::GEQ || fn == smtlib::GT ||
         fn == smtlib::PLUS || fn == smtlib::MINUS || fn == smtlib::MUL ||
-        fn == smtlib::DIV || fn == smtlib::MOD || fn == smtlib::SELECT || fn == smtlib::STORE) {
+        fn == smtlib::DIV || fn == smtlib::MOD || fn == smtlib::SELECT || fn == smtlib::STORE ||
+        app->function()->is_uninterpreted()) {
         std::vector<Term*> nps;
         nps.reserve(ps.size());
         bool changed = false;

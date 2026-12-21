@@ -18,6 +18,52 @@ inline uint64_t unordered_pair_key(uint32_t a, uint32_t b) noexcept {
     return pair_key(a, b);
 }
 
+bool is_finite_sort_rec(Sort* s, std::unordered_set<Sort*>& visiting,
+                        std::unordered_map<Sort*, bool>& memo) {
+    Sort* rs = s->real_sort();
+    if (rs->is_bool_sort() || rs->is_bitvec_sort() || rs->is_finite_field_sort()) {
+        return true;
+    }
+    if (!rs->is_datatype_sort()) {
+        return false;
+    }
+    if (auto it = memo.find(rs); it != memo.end()) {
+        return it->second;
+    }
+    if (!visiting.insert(rs).second) {
+        return false; // recursive/inductive datatype -> infinite
+    }
+    bool finite = true;
+    const auto& dcs = rs->symbol()->dt_constructors();
+    if (dcs.empty() || dcs.size() > 64) {
+        finite = false;
+    } else {
+        for (const auto& dc : dcs) {
+            if (dc.selector_sorts.size() > 16) {
+                finite = false;
+                break;
+            }
+            for (Sort* ss : dc.selector_sorts) {
+                Sort* inst = ss->map_sort(rs->args())->real_sort();
+                if (!is_finite_sort_rec(inst, visiting, memo)) {
+                    finite = false;
+                    break;
+                }
+            }
+            if (!finite) break;
+        }
+    }
+    visiting.erase(rs);
+    memo[rs] = finite;
+    return finite;
+}
+
+bool is_finite_dt_sort(Sort* s) {
+    std::unordered_set<Sort*> visiting;
+    std::unordered_map<Sort*, bool> memo;
+    return is_finite_sort_rec(s, visiting, memo);
+}
+
 } // namespace
 
 DataTypeTheory::DataTypeTheory(CClosure& cc)
@@ -178,9 +224,10 @@ Clause* DataTypeTheory::check_testers() {
 }
 
 Clause* DataTypeTheory::check_exhaustiveness() {
-    // Only instantiate exhaustiveness & constructor reconstruction on user-visible DT terms
-    // that are actually involved in a selector, tester, or match — NEVER recursively on
-    // reconstruction-synthesized selector/constructor terms (avoids infinite expansion!).
+    // Instantiate exhaustiveness & constructor reconstruction on:
+    //  1) DT terms involved in a selector, tester, or match (non-recursive for infinite sorts), and
+    //  2) all terms of finite (non-recursive) datatype sorts, plus their DT-sorted selector
+    //     fields recursively (guaranteed to terminate because the sort graph is finite and acyclic).
     std::unordered_set<uint32_t> need_exhaust;
     for (CCAppTerm* sel : sels_) {
         if (sel->arg(0)->sort()->is_datatype_sort()) need_exhaust.insert(sel->arg(0)->id());
@@ -188,13 +235,13 @@ Clause* DataTypeTheory::check_exhaustiveness() {
     for (const auto& ti : testers_) {
         if (ti.arg->sort()->is_datatype_sort()) need_exhaust.insert(ti.arg->id());
     }
-    size_t n_dt = dt_terms_.size();
-    for (size_t di = 0; di < n_dt; ++di) {
+    for (size_t di = 0; di < dt_terms_.size(); ++di) {
         CCTerm* dt = dt_terms_[di];
         if (dt->is_constructor_app) continue;
-        if (!need_exhaust.count(dt->id())) continue;
-        if (!exhaust_seen_.insert(dt->id()).second) continue;
         Sort* ds = dt->sort()->real_sort();
+        const bool is_fin = is_finite_dt_sort(ds);
+        if (!is_fin && !need_exhaust.count(dt->id())) continue;
+        if (!exhaust_seen_.insert(dt->id()).second) continue;
         SortSymbol* dsym = ds->symbol();
         const auto& dcs = dsym->dt_constructors();
         if (dcs.empty()) continue;
@@ -220,7 +267,10 @@ Clause* DataTypeTheory::check_exhaustiveness() {
                 CCTerm* scc = cc_.get_cc_term(st);
                 if (!scc) {
                     CCAppTerm* sapp = cc_.create_app_term(st, sf, {dt});
-                    sels_.push_back(sapp); // register selector without triggering recursive exhaust
+                    sels_.push_back(sapp); // register selector without triggering recursive exhaust on infinite sorts
+                    if (is_fin && ss->is_datatype_sort()) {
+                        register_dt_term(sapp);
+                    }
                     if (ss->is_numeric_sort() && cc_.linar()) {
                         cc_.linar()->add_shared_term(sapp, SMTAffineTerm(st));
                     }
@@ -233,6 +283,8 @@ Clause* DataTypeTheory::check_exhaustiveness() {
                         }
                     }
                     scc = sapp;
+                } else if (is_fin && ss->is_datatype_sort()) {
+                    register_dt_term(scc);
                 }
                 sel_cc_args.push_back(scc);
                 sel_terms.push_back(st);

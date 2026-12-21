@@ -1,4 +1,5 @@
 #include "theory/cclosure/array_theory.hpp"
+#include "theory/cclosure/datatype_theory.hpp"
 #include "theory/cclosure/weak_congruence_path.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "theory/linar/linar_solve.hpp"
@@ -102,6 +103,9 @@ CCTerm* ArrayTheory::get_or_create_select(CCTerm* arr, CCTerm* idx) {
     if (t->sort()->is_numeric_sort() && cc_.linar()) {
         cc_.linar()->add_shared_term(app, SMTAffineTerm(t));
     }
+    if (t->sort()->is_datatype_sort() && cc_.datatype_theory()) {
+        cc_.datatype_theory()->register_dt_term(app);
+    }
     if (t->sort()->is_bool_sort()) {
         CCEquality* eq_t = cc_.create_equality(app, cc_.true_cc());
         CCEquality* eq_f = cc_.create_equality(app, cc_.false_cc());
@@ -121,6 +125,17 @@ CCTerm* ArrayTheory::get_or_create_diff(CCTerm* a, CCTerm* b) {
     CCAppTerm* app = cc_.create_app_term(t, diff_fn, {a, b});
     if (t->sort()->is_numeric_sort() && cc_.linar()) {
         cc_.linar()->add_shared_term(app, SMTAffineTerm(t));
+    }
+    if (t->sort()->is_datatype_sort() && cc_.datatype_theory()) {
+        cc_.datatype_theory()->register_dt_term(app);
+    }
+    if (t->sort()->is_bool_sort()) {
+        CCEquality* eq_t = cc_.create_equality(app, cc_.true_cc());
+        CCEquality* eq_f = cc_.create_equality(app, cc_.false_cc());
+        if (eq_t && eq_f) {
+            engine_.add_formula_clause({eq_t->get_pos_lit(), eq_f->get_pos_lit()},
+                engine_.own_annotation<TautologyAnnotation>("excludedMiddle"));
+        }
     }
     return app;
 }
