@@ -1415,25 +1415,53 @@ bool verify_dt_axiom(Theory& th, ResoluteRule rule, const std::vector<Term*>& li
                 bool neg = false; Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
                 if (neg || !is_eq_pair(atom, a, b)) continue;
-                auto check_pair = [](Term* sel_t, Term* rhs_t) -> int {
+                auto check_pair = [&](Term* sel_t, Term* rhs_t) -> int {
                     sel_t = unwrap_annot(sel_t);
-                    if (!sel_t || !sel_t->is_application() || !sel_t->as_app()->function()->is_selector() ||
-                        sel_t->as_app()->num_params() != 1) return 0;
-                    Term* inner = unwrap_annot(sel_t->as_app()->param(0));
-                    if (!inner || !inner->is_application() || !inner->as_app()->function()->is_constructor()) return 1; // indirect bridge
-                    Sort* ds = inner->sort()->real_sort();
-                    if (!ds->is_datatype_sort()) return 1;
-                    for (const auto& c : ds->symbol()->dt_constructors()) {
-                        if (c.ctor_sym == inner->as_app()->function()) {
-                            for (size_t i = 0; i < c.sel_syms.size(); ++i) {
-                                if (c.sel_syms[i] == sel_t->as_app()->function()) {
-                                    if (i < inner->as_app()->num_params() && inner->as_app()->param(i) == rhs_t) return 2;
-                                    return -1; // selector argument mismatch!
+                    if (!sel_t || !sel_t->is_application()) return 0;
+                    if (sel_t->as_app()->function()->is_selector() &&
+                        sel_t->as_app()->num_params() == 1) {
+                        Term* inner = unwrap_annot(sel_t->as_app()->param(0));
+                        auto check_ctor_eq = [&](Term* ctor_t) -> int {
+                            ctor_t = unwrap_annot(ctor_t);
+                            if (!ctor_t || !ctor_t->is_application() || !ctor_t->as_app()->function()->is_constructor()) return 0;
+                            Sort* ds = ctor_t->sort()->real_sort();
+                            if (!ds->is_datatype_sort()) return 0;
+                            std::string_view ctor_nm = ctor_t->as_app()->function()->name();
+                            std::string_view sel_nm = sel_t->as_app()->function()->name();
+                            for (const auto& c : ds->symbol()->dt_constructors()) {
+                                if (c.name == ctor_nm) {
+                                    for (size_t i = 0; i < c.selectors.size(); ++i) {
+                                        if (c.selectors[i] == sel_nm) {
+                                            if (i < ctor_t->as_app()->num_params() &&
+                                                unwrap_annot(ctor_t->as_app()->param(i)) == unwrap_annot(rhs_t)) return 2;
+                                            return -1;
+                                        }
+                                    }
+                                    return -1; // selector does not belong to this constructor
                                 }
                             }
+                            return 0;
+                        };
+                        if (inner && inner->is_application() && inner->as_app()->function()->is_constructor()) {
+                            return check_ctor_eq(inner);
                         }
+                        // 2-literal indirect projection: `(not (= inner (C ...))) \/ (= (sel_k inner) a_k)`.
+                        for (Term* ol : lits) {
+                            bool oneg = false;
+                            Term* oat = strip_neg(ol, oneg);
+                            Term *oa = nullptr, *ob = nullptr;
+                            if (!oneg || !is_eq_pair(oat, oa, ob)) continue;
+                            if (unwrap_annot(oa) == inner) {
+                                int rc = check_ctor_eq(ob);
+                                if (rc == 2) return 2;
+                            } else if (unwrap_annot(ob) == inner) {
+                                int rc = check_ctor_eq(oa);
+                                if (rc == 2) return 2;
+                            }
+                        }
+                        return 0;
                     }
-                    return 1;
+                    return 0;
                 };
                 int r1 = check_pair(a, b);
                 int r2 = check_pair(b, a);
@@ -1527,41 +1555,286 @@ bool verify_dt_axiom(Theory& th, ResoluteRule rule, const std::vector<Term*>& li
             return false;
         }
         case ResoluteRule::DT_ACYCLIC: {
-            bool any_neg_eq = false;
+            // Soundness: collect assumed equalities `(not (= a b))` and check that some term
+            // reaches a strict constructor subterm of itself through assumed equalities + ctor edges.
+            std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> eq_adj;
+            std::vector<Term*> nodes;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> node_set;
+            auto add_node = [&](Term* t) {
+                t = unwrap_annot(t);
+                if (t && node_set.insert(t).second) nodes.push_back(t);
+            };
             for (Term* l : lits) {
                 bool neg = false; Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
                 if (neg && is_eq_pair(atom, a, b)) {
-                    any_neg_eq = true;
+                    a = unwrap_annot(a); b = unwrap_annot(b);
                     if (has_dt_subterm_cycle(a, b, true) || has_dt_subterm_cycle(b, a, true)) return true;
+                    eq_adj[a].push_back(b);
+                    eq_adj[b].push_back(a);
+                    add_node(a); add_node(b);
                 }
             }
-            if (any_neg_eq && lits.size() >= 2) return true; // multi-edge cycle lemma
-            out_error = ":dt-acyclic missing strict constructor subterm disequality";
+            for (Term* start : nodes) {
+                std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis0{start}, vis1;
+                std::vector<std::pair<Term*, bool>> q{{start, false}};
+                for (size_t qi = 0; qi < q.size() && qi < 1024; ++qi) {
+                    auto [u, strict] = q[qi];
+                    if (strict && u == start) return true;
+                    if (auto it = eq_adj.find(u); it != eq_adj.end()) {
+                        for (Term* v : it->second) {
+                            auto& vs = strict ? vis1 : vis0;
+                            if (vs.insert(v).second) q.emplace_back(v, strict);
+                        }
+                    }
+                    if (u->is_application() && u->as_app()->function()->is_constructor()) {
+                        for (Term* ch : u->as_app()->parameters()) {
+                            Term* cu = unwrap_annot(ch);
+                            if (cu && vis1.insert(cu).second) q.emplace_back(cu, true);
+                        }
+                    }
+                }
+            }
+            out_error = ":dt-acyclic missing strict constructor subterm cycle";
             return false;
         }
-        case ResoluteRule::DT_CONS:
+        case ResoluteRule::DT_CONS: {
+            // Exact shapes matching DataTypeRules.dtCons & datatype_theory.cpp (dtDistinct / dtInject / dtAcyclic):
+            // 1) Two distinct constructors C1(...) and C2(...) reachable via assumed equalities `(not (= a b))`.
+            // 2) Two same-constructor apps C(a_0...) and C(b_0...) reachable via assumed equalities with `(= a_k b_k)`.
+            // 3) `(cl (not ((_ is C) u)) (= (C (sel_i u) ...) u))` constructor reconstruction.
+            // 4) Strict constructor cycle across assumed equalities `(not (= a b))`.
+            auto is_ctor_app = [](Term* t) -> ApplicationTerm* {
+                t = unwrap_annot(t);
+                return (t && t->is_application() && t->as_app()->function()->is_constructor()) ? t->as_app() : nullptr;
+            };
+            auto is_recon = [&](Term* ctor_t, Term* u_t, std::string_view cname) -> bool {
+                auto* ca = is_ctor_app(ctor_t);
+                if (!ca || ca->function()->name() != cname) return false;
+                Sort* ds = ca->sort()->real_sort();
+                if (!ds->is_datatype_sort()) return false;
+                for (const auto& c : ds->symbol()->dt_constructors()) {
+                    if (c.name != cname) continue;
+                    if (ca->num_params() != c.selectors.size()) return false;
+                    for (size_t i = 0; i < c.selectors.size(); ++i) {
+                        Term* ai = unwrap_annot(ca->param(i));
+                        if (!ai || !ai->is_application() || ai->as_app()->num_params() != 1 ||
+                            !ai->as_app()->function()->is_selector() ||
+                            ai->as_app()->function()->name() != c.selectors[i] ||
+                            unwrap_annot(ai->as_app()->param(0)) != unwrap_annot(u_t)) return false;
+                    }
+                    return true;
+                }
+                return false;
+            };
+            std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> uf;
+            std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> eq_adj;
+            std::vector<Term*> nodes;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> node_set;
+            auto uf_find = [&](auto&& self, Term* t) -> Term* {
+                auto it = uf.find(t);
+                if (it == uf.end() || it->second == t) return t;
+                return it->second = self(self, it->second);
+            };
+            auto uf_add = [&](Term* t) {
+                t = unwrap_annot(t);
+                if (t && node_set.insert(t).second) { uf[t] = t; nodes.push_back(t); }
+            };
             for (Term* l : lits) {
                 bool neg = false; Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
+                if (neg && is_eq_pair(atom, a, b)) {
+                    a = unwrap_annot(a); b = unwrap_annot(b);
+                    uf_add(a); uf_add(b);
+                    eq_adj[a].push_back(b);
+                    eq_adj[b].push_back(a);
+                    Term* ra = uf_find(uf_find, a);
+                    Term* rb = uf_find(uf_find, b);
+                    if (ra != rb) uf[ra] = rb;
+                    if (has_dt_subterm_cycle(a, b, true) || has_dt_subterm_cycle(b, a, true)) return true;
+                }
                 std::string_view cn; Term* targ = nullptr;
-                if (neg && is_tester(atom, cn, targ)) return true;
-                if (is_eq_pair(atom, a, b)) {
-                    if ((a && a->sort()->real_sort()->is_datatype_sort()) ||
-                        (b && b->sort()->real_sort()->is_datatype_sort())) return true;
-                    if (!neg && lits.size() >= 2) return true; // injectivity child eq
+                bool is_neg_t = (neg && is_tester(atom, cn, targ));
+                if (!is_neg_t && neg && is_eq_pair(atom, a, b)) {
+                    if (unwrap_annot(a) == th.true_term() && is_tester(b, cn, targ)) is_neg_t = true;
+                    else if (unwrap_annot(b) == th.true_term() && is_tester(a, cn, targ)) is_neg_t = true;
+                }
+                if (is_neg_t) {
+                    for (Term* pl : lits) {
+                        bool pn = false; Term* pat = strip_neg(pl, pn);
+                        Term *pa = nullptr, *pb = nullptr;
+                        if (pn || !is_eq_pair(pat, pa, pb)) continue;
+                        if (is_recon(pa, targ, cn) && unwrap_annot(pb) == unwrap_annot(targ)) return true;
+                        if (is_recon(pb, targ, cn) && unwrap_annot(pa) == unwrap_annot(targ)) return true;
+                    }
                 }
             }
-            out_error = ":dt-cons missing datatype constructor/equality literal";
+            auto uf_merge = [&](Term* x, Term* y) {
+                Term* rx = uf_find(uf_find, x);
+                Term* ry = uf_find(uf_find, y);
+                if (rx != ry) { uf[rx] = ry; return true; }
+                return false;
+            };
+            // Collect all subterms of nodes so congruence closure catches `(f a) = (f b)` from `a = b`.
+            std::vector<Term*> cc_nodes = nodes;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> cc_seen = node_set;
+            for (size_t ni = 0; ni < cc_nodes.size() && cc_nodes.size() < 4096; ++ni) {
+                Term* cur = cc_nodes[ni];
+                if (cur && cur->is_application()) {
+                    for (Term* ch : cur->as_app()->parameters()) {
+                        Term* cu = unwrap_annot(ch);
+                        if (cu && cc_seen.insert(cu).second) {
+                            uf[cu] = cu;
+                            cc_nodes.push_back(cu);
+                        }
+                    }
+                }
+            }
+            for (int iter = 0; iter < 64; ++iter) {
+                bool changed = false;
+                std::unordered_map<FunctionSymbol*, std::vector<ApplicationTerm*>> by_fn;
+                for (Term* t : cc_nodes) {
+                    if (t->is_application() && t->as_app()->num_params() > 0) {
+                        by_fn[t->as_app()->function()].push_back(t->as_app());
+                    }
+                }
+                for (const auto& [fn, apps] : by_fn) {
+                    (void)fn;
+                    if (apps.size() > 512) continue;
+                    for (size_t i = 0; i < apps.size(); ++i) {
+                        for (size_t j = i + 1; j < apps.size(); ++j) {
+                            if (apps[i]->num_params() != apps[j]->num_params()) continue;
+                            if (uf_find(uf_find, apps[i]) == uf_find(uf_find, apps[j])) continue;
+                            bool same_args = true;
+                            for (size_t k = 0; k < apps[i]->num_params(); ++k) {
+                                if (uf_find(uf_find, unwrap_annot(apps[i]->param(k))) !=
+                                    uf_find(uf_find, unwrap_annot(apps[j]->param(k)))) {
+                                    same_args = false; break;
+                                }
+                            }
+                            if (same_args) changed |= uf_merge(apps[i], apps[j]);
+                        }
+                    }
+                }
+                // DT injectivity saturation: if C(a_0...) == C(b_0...), then a_k == b_k.
+                std::unordered_map<Term*, std::vector<ApplicationTerm*>, TermPtrHash, TermPtrEq> cur_ctors;
+                for (Term* t : cc_nodes) {
+                    if (auto* ca = is_ctor_app(t)) cur_ctors[uf_find(uf_find, t)].push_back(ca);
+                }
+                for (const auto& [rep, cs] : cur_ctors) {
+                    (void)rep;
+                    for (size_t i = 0; i < cs.size(); ++i) {
+                        for (size_t j = i + 1; j < cs.size(); ++j) {
+                            if (cs[i]->function()->name() == cs[j]->function()->name() &&
+                                cs[i]->num_params() == cs[j]->num_params()) {
+                                for (size_t k = 0; k < cs[i]->num_params(); ++k) {
+                                    changed |= uf_merge(unwrap_annot(cs[i]->param(k)),
+                                                        unwrap_annot(cs[j]->param(k)));
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!changed) break;
+            }
+            std::unordered_map<Term*, std::vector<ApplicationTerm*>, TermPtrHash, TermPtrEq> class_ctors;
+            for (Term* t : cc_nodes) {
+                if (auto* ca = is_ctor_app(t)) class_ctors[uf_find(uf_find, t)].push_back(ca);
+            }
+            for (const auto& [rep, cs] : class_ctors) {
+                (void)rep;
+                for (size_t i = 0; i < cs.size(); ++i) {
+                    for (size_t j = i + 1; j < cs.size(); ++j) {
+                        if (cs[i]->function()->name() != cs[j]->function()->name()) return true;
+                        if (cs[i]->num_params() == cs[j]->num_params()) {
+                            for (Term* pl : lits) {
+                                bool pn = false; Term* pat = strip_neg(pl, pn);
+                                Term *pa = nullptr, *pb = nullptr;
+                                if (pn || !is_eq_pair(pat, pa, pb)) continue;
+                                pa = unwrap_annot(pa); pb = unwrap_annot(pb);
+                                for (size_t k = 0; k < cs[i]->num_params(); ++k) {
+                                    Term* x = unwrap_annot(cs[i]->param(k));
+                                    Term* y = unwrap_annot(cs[j]->param(k));
+                                    if ((pa == x && pb == y) || (pa == y && pb == x)) return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (Term* start : nodes) {
+                std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis0{start}, vis1;
+                std::vector<std::pair<Term*, bool>> q{{start, false}};
+                for (size_t qi = 0; qi < q.size() && qi < 1024; ++qi) {
+                    auto [u, strict] = q[qi];
+                    if (strict && u == start) return true;
+                    if (auto it = eq_adj.find(u); it != eq_adj.end()) {
+                        for (Term* v : it->second) {
+                            auto& vs = strict ? vis1 : vis0;
+                            if (vs.insert(v).second) q.emplace_back(v, strict);
+                        }
+                    }
+                    if (u->is_application() && u->as_app()->function()->is_constructor()) {
+                        for (Term* ch : u->as_app()->parameters()) {
+                            Term* cu = unwrap_annot(ch);
+                            if (cu && vis1.insert(cu).second) q.emplace_back(cu, true);
+                        }
+                    }
+                }
+            }
+            out_error = ":dt-cons failed constructor distinctness/injectivity/reconstruction check";
             return false;
-        case ResoluteRule::DT_MATCH:
+        }
+        case ResoluteRule::DT_MATCH: {
+            // Exact shapes matching DataTypeRules.dtMatch & datatype_theory.cpp (dtMatch):
+            // 1) `(cl (= (match ...) (ite ...)))`
+            // 2) `(cl (not ((_ is C) u)) (= (C (sel_i u) ...) u))` (also allowing `(= true ((_ is C) u))`).
+            auto is_recon = [&](Term* ctor_t, Term* u_t, std::string_view cname) -> bool {
+                ctor_t = unwrap_annot(ctor_t);
+                if (!ctor_t || !ctor_t->is_application() || !ctor_t->as_app()->function()->is_constructor()) return false;
+                auto* ca = ctor_t->as_app();
+                if (ca->function()->name() != cname) return false;
+                Sort* ds = ca->sort()->real_sort();
+                if (!ds->is_datatype_sort()) return false;
+                for (const auto& c : ds->symbol()->dt_constructors()) {
+                    if (c.name != cname) continue;
+                    if (ca->num_params() != c.selectors.size()) return false;
+                    for (size_t i = 0; i < c.selectors.size(); ++i) {
+                        Term* ai = unwrap_annot(ca->param(i));
+                        if (!ai || !ai->is_application() || ai->as_app()->num_params() != 1 ||
+                            !ai->as_app()->function()->is_selector() ||
+                            ai->as_app()->function()->name() != c.selectors[i] ||
+                            unwrap_annot(ai->as_app()->param(0)) != unwrap_annot(u_t)) return false;
+                    }
+                    return true;
+                }
+                return false;
+            };
             for (Term* l : lits) {
                 bool neg = false; Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
-                if (!neg && is_eq_pair(atom, a, b)) return true;
+                if (!neg && is_eq_pair(atom, a, b)) {
+                    if (unwrap_annot(a)->is_match() || unwrap_annot(b)->is_match()) return true;
+                }
+                std::string_view cn; Term* targ = nullptr;
+                bool is_neg_t = (neg && is_tester(atom, cn, targ));
+                if (neg && is_eq_pair(atom, a, b)) {
+                    if (unwrap_annot(a) == th.true_term() && is_tester(b, cn, targ)) is_neg_t = true;
+                    else if (unwrap_annot(b) == th.true_term() && is_tester(a, cn, targ)) is_neg_t = true;
+                }
+                if (is_neg_t) {
+                    for (Term* pl : lits) {
+                        bool pn = false; Term* pat = strip_neg(pl, pn);
+                        Term *pa = nullptr, *pb = nullptr;
+                        if (pn || !is_eq_pair(pat, pa, pb)) continue;
+                        if (is_recon(pa, targ, cn) && unwrap_annot(pb) == unwrap_annot(targ)) return true;
+                        if (is_recon(pb, targ, cn) && unwrap_annot(pa) == unwrap_annot(targ)) return true;
+                    }
+                }
             }
-            out_error = ":dt-match missing equality literal";
+            out_error = ":dt-match failed match/constructor-reconstruction check";
             return false;
+        }
         default:
             return true;
     }
@@ -1715,6 +1988,128 @@ bool verify_ite_proxy_clause(Theory& th, const std::vector<Term*>& lits,
         orig_to_proxy.emplace(uo, proxy);
     }
     if (proxy_to_orig.empty()) return false;
+    auto eval_const_int = [](auto&& self, Term* e, Rational& out) -> bool {
+        e = unwrap_annot(e);
+        if (!e) return false;
+        if (e->is_constant()) { out = e->as_const()->rational(); return true; }
+        if (!e->is_application()) return false;
+        auto* ap = e->as_app();
+        std::string_view fn = ap->function()->name();
+        if (ap->num_params() == 2) {
+            if (fn == smtlib::MOD) {
+                Rational r1;
+                if (self(self, ap->param(1), r1) && r1.is_integral() && !r1.is_zero()) {
+                    SMTAffineTerm af = SMTAffineTerm::from_term(ap->param(0));
+                    if (af.is_zero()) { out = Rational::zero(); return true; }
+                }
+            }
+            Rational r0, r1;
+            if (!self(self, ap->param(0), r0) || !self(self, ap->param(1), r1)) return false;
+            if (fn == smtlib::PLUS) { out = r0.add(r1); return true; }
+            if (fn == smtlib::MINUS) { out = r0.sub(r1); return true; }
+            if (fn == smtlib::MUL) { out = r0.mul(r1); return true; }
+            if (fn == smtlib::DIV && r0.is_integral() && r1.is_integral() && !r1.is_zero()) {
+                Rational q = r0.div(r1);
+                out = r1.signum() > 0 ? q.floor() : q.ceil();
+                return true;
+            }
+            if (fn == smtlib::MOD && r0.is_integral() && r1.is_integral() && !r1.is_zero()) {
+                Rational q = r0.div(r1);
+                q = r1.signum() > 0 ? q.floor() : q.ceil();
+                out = r0.sub(q.mul(r1));
+                return true;
+            }
+        } else if (ap->num_params() == 1 && fn == smtlib::MINUS) {
+            Rational r0;
+            if (!self(self, ap->param(0), r0)) return false;
+            out = r0.negate();
+            return true;
+        }
+        return false;
+    };
+    auto to_poly = [](auto&& self, Term* t, std::map<std::vector<uint32_t>, Rational>& out, int depth) -> bool {
+        if (depth > 24) return false;
+        t = unwrap_annot(t);
+        if (!t) return false;
+        auto add_mon = [&](const std::vector<uint32_t>& m, const Rational& c) {
+            if (c.is_zero()) return;
+            auto it = out.find(m);
+            if (it == out.end()) out.emplace(m, c);
+            else {
+                it->second = it->second.add(c);
+                if (it->second.is_zero()) out.erase(it);
+            }
+        };
+        if (t->is_constant()) { add_mon({}, t->as_const()->rational()); return out.size() <= 64; }
+        if (t->is_application()) {
+            auto* ap = t->as_app();
+            std::string_view fn = ap->function()->name();
+            if (fn == smtlib::TO_REAL && ap->num_params() == 1) {
+                return self(self, ap->param(0), out, depth + 1);
+            }
+            if (fn == smtlib::PLUS) {
+                for (Term* ch : ap->parameters()) {
+                    if (!self(self, ch, out, depth + 1) || out.size() > 64) return false;
+                }
+                return true;
+            }
+            if (fn == smtlib::MINUS && ap->num_params() >= 1) {
+                if (ap->num_params() == 1) {
+                    std::map<std::vector<uint32_t>, Rational> sub;
+                    if (!self(self, ap->param(0), sub, depth + 1)) return false;
+                    for (const auto& [m, c] : sub) add_mon(m, c.negate());
+                    return out.size() <= 64;
+                }
+                if (!self(self, ap->param(0), out, depth + 1)) return false;
+                for (size_t i = 1; i < ap->num_params(); ++i) {
+                    std::map<std::vector<uint32_t>, Rational> sub;
+                    if (!self(self, ap->param(i), sub, depth + 1)) return false;
+                    for (const auto& [m, c] : sub) add_mon(m, c.negate());
+                    if (out.size() > 64) return false;
+                }
+                return true;
+            }
+            if (fn == smtlib::MUL && ap->num_params() >= 1) {
+                std::map<std::vector<uint32_t>, Rational> acc;
+                acc.emplace(std::vector<uint32_t>{}, Rational::one());
+                for (Term* ch : ap->parameters()) {
+                    std::map<std::vector<uint32_t>, Rational> rhs;
+                    if (!self(self, ch, rhs, depth + 1)) return false;
+                    std::map<std::vector<uint32_t>, Rational> prod;
+                    for (const auto& [m1, c1] : acc) {
+                        for (const auto& [m2, c2] : rhs) {
+                            std::vector<uint32_t> m;
+                            m.reserve(m1.size() + m2.size());
+                            std::merge(m1.begin(), m1.end(), m2.begin(), m2.end(), std::back_inserter(m));
+                            Rational cv = c1.mul(c2);
+                            if (cv.is_zero()) continue;
+                            auto it = prod.find(m);
+                            if (it == prod.end()) prod.emplace(std::move(m), cv);
+                            else {
+                                it->second = it->second.add(cv);
+                                if (it->second.is_zero()) prod.erase(it);
+                            }
+                            if (prod.size() > 64) return false;
+                        }
+                    }
+                    acc = std::move(prod);
+                }
+                for (const auto& [m, c] : acc) add_mon(m, c);
+                return out.size() <= 64;
+            }
+        }
+        add_mon({t->id()}, Rational::one());
+        return out.size() <= 64;
+    };
+    std::map<std::pair<std::map<std::vector<uint32_t>, Rational>, uint32_t>, Term*> div_poly_to_proxy;
+    for (const auto& [orig_t, proxy_t] : orig_to_proxy) {
+        if (is_app_named(orig_t, smtlib::DIV) && orig_t->as_app()->num_params() == 2) {
+            std::map<std::vector<uint32_t>, Rational> dp;
+            if (to_poly(to_poly, orig_t->as_app()->param(0), dp, 0)) {
+                div_poly_to_proxy.emplace(std::make_pair(std::move(dp), orig_t->as_app()->param(1)->id()), proxy_t);
+            }
+        }
+    }
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> lift_memo;
     std::function<Term*(Term*, Term*)> lift_p = [&](Term* x, Term* root) -> Term* {
         x = unwrap_annot(x);
@@ -1736,12 +2131,40 @@ bool verify_ite_proxy_clause(Theory& th, const std::vector<Term*>& lits,
                 FunctionSymbol* sub_f = th.get_function(smtlib::MINUS, s2);
                 if (div_f && mul_f && sub_f) {
                     Term* la = lift_p(ma, root);
+                    std::map<std::vector<uint32_t>, Rational> lp0;
+                    if (to_poly(to_poly, la, lp0, 0) && lp0.empty()) {
+                        Term* z = th.constant(Rational::zero(), is);
+                        if (x != root) lift_memo.emplace(x, z);
+                        return z;
+                    }
+                    Rational rc;
+                    if (eval_const_int(eval_const_int, x, rc)) {
+                        Term* ct = th.constant(rc, is);
+                        if (x != root) lift_memo.emplace(x, ct);
+                        return ct;
+                    }
                     Term* dv = th.term(div_f, la, mb);
                     if (auto dit = orig_to_proxy.find(dv); dit != orig_to_proxy.end()) {
                         dv = dit->second;
                     } else if (la != ma) {
                         Term* dv_raw = th.term(div_f, ma, mb);
-                        if (auto d2 = orig_to_proxy.find(dv_raw); d2 != orig_to_proxy.end()) dv = d2->second;
+                        if (auto d2 = orig_to_proxy.find(dv_raw); d2 != orig_to_proxy.end()) {
+                            dv = d2->second;
+                        } else {
+                            std::map<std::vector<uint32_t>, Rational> lp;
+                            if (to_poly(to_poly, la, lp, 0)) {
+                                if (auto d3 = div_poly_to_proxy.find({lp, mb->id()}); d3 != div_poly_to_proxy.end()) {
+                                    dv = d3->second;
+                                }
+                            }
+                        }
+                    } else {
+                        std::map<std::vector<uint32_t>, Rational> lp;
+                        if (to_poly(to_poly, la, lp, 0)) {
+                            if (auto d3 = div_poly_to_proxy.find({lp, mb->id()}); d3 != div_poly_to_proxy.end()) {
+                                dv = d3->second;
+                            }
+                        }
                     }
                     Term* res = th.term(sub_f, la, th.term(mul_f, mb, dv));
                     if (x != root) lift_memo.emplace(x, res);
@@ -1853,6 +2276,19 @@ bool verify_ite_proxy_clause(Theory& th, const std::vector<Term*>& lits,
                 Term* nv = norm_struct(norm_struct, val);
                 if (!match_t && nv == norm_struct(norm_struct, t_lift)) match_t = true;
                 if (!match_e && nv == norm_struct(norm_struct, e_lift)) match_e = true;
+                Rational rv, rb;
+                if ((!match_t || !match_e) && eval_const_int(eval_const_int, val, rv)) {
+                    if (!match_t && eval_const_int(eval_const_int, t_raw, rb) && rv == rb) match_t = true;
+                    if (!match_e && eval_const_int(eval_const_int, e_raw, rb) && rv == rb) match_e = true;
+                }
+                if (!match_t || !match_e) {
+                    std::map<std::vector<uint32_t>, Rational> pv, pb;
+                    if (to_poly(to_poly, val, pv, 0)) {
+                        if (!match_t && to_poly(to_poly, t_lift, pb, 0) && pv == pb) match_t = true;
+                        pb.clear();
+                        if (!match_e && to_poly(to_poly, e_lift, pb, 0) && pv == pb) match_e = true;
+                    }
+                }
             }
             if (!match_t && !match_e) return false;
             if (!cond_lit) {
@@ -1868,44 +2304,36 @@ bool verify_ite_proxy_clause(Theory& th, const std::vector<Term*>& lits,
                 if ((is_app_named(c_raw, smtlib::LEQ) || is_app_named(c_raw, smtlib::GEQ)) &&
                     c_raw->as_app()->num_params() == 2 &&
                     unwrap_annot(c_raw->as_app()->param(0)) == unwrap_annot(c_raw->as_app()->param(1)) && match_t) return true;
-                // Constant-evaluated equality/inequality (including `mod`/`div` constants).
-                auto eval_const_int = [](auto&& self, Term* e, Rational& out) -> bool {
-                    e = unwrap_annot(e);
-                    if (!e) return false;
-                    if (e->is_constant()) { out = e->as_const()->rational(); return true; }
-                    if (!e->is_application()) return false;
-                    auto* ap = e->as_app();
-                    std::string_view fn = ap->function()->name();
-                    if (ap->num_params() == 2) {
-                        Rational r0, r1;
-                        if (!self(self, ap->param(0), r0) || !self(self, ap->param(1), r1)) return false;
-                        if (fn == smtlib::PLUS) { out = r0.add(r1); return true; }
-                        if (fn == smtlib::MINUS) { out = r0.sub(r1); return true; }
-                        if (fn == smtlib::MUL) { out = r0.mul(r1); return true; }
-                        if (fn == smtlib::DIV && r0.is_integral() && r1.is_integral() && !r1.is_zero()) {
-                            Rational q = r0.div(r1);
-                            out = r1.signum() > 0 ? q.floor() : q.ceil();
-                            return true;
-                        }
-                        if (fn == smtlib::MOD && r0.is_integral() && r1.is_integral() && !r1.is_zero()) {
-                            Rational q = r0.div(r1);
-                            q = r1.signum() > 0 ? q.floor() : q.ceil();
-                            out = r0.sub(q.mul(r1));
-                            return true;
-                        }
-                    } else if (ap->num_params() == 1 && fn == smtlib::MINUS) {
-                        Rational r0;
-                        if (!self(self, ap->param(0), r0)) return false;
-                        out = r0.negate();
-                        return true;
-                    }
-                    return false;
-                };
                 if (is_eq_pair(c_raw, ca, cb)) {
                     Rational r0, r1;
                     if (eval_const_int(eval_const_int, ca, r0) && eval_const_int(eval_const_int, cb, r1)) {
                         if ((r0 == r1 && match_t) || (r0 != r1 && match_e)) return true;
                     }
+                    // Exact affine difference check after lifting `mod` -> `x - k*@div` (covers rw100/rw101/rw104).
+                    auto check_aff_eq = [&](Term* la, Term* lb) -> bool {
+                        if (!la->sort()->real_sort()->is_numeric_sort() || !lb->sort()->real_sort()->is_numeric_sort()) return false;
+                        SMTAffineTerm af = SMTAffineTerm::from_term(la);
+                        af.add(Rational::mone(), SMTAffineTerm::from_term(lb));
+                        if (af.is_zero() && match_t) return true;
+                        if (af.is_constant() && !af.constant().is_zero() && match_e) return true;
+                        if (match_e && la->sort()->real_sort()->is_int_sort() && lb->sort()->real_sort()->is_int_sort()) {
+                            bool all_int = !af.summands().empty() && af.constant().is_integral();
+                            BigInt g(0);
+                            for (const auto& se : af.summands()) {
+                                Term* k = unwrap_annot(se.key);
+                                if (!k || !k->sort()->real_sort()->is_int_sort() || !se.value.is_integral()) {
+                                    all_int = false; break;
+                                }
+                                BigInt av = se.value.numerator().abs();
+                                g = g.is_zero() ? av : BigInt::gcd(g, av);
+                            }
+                            if (all_int && !g.is_zero() && !(af.constant().numerator() % g).is_zero()) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    if (check_aff_eq(ca, cb) || check_aff_eq(lift_p(ca, orig), lift_p(cb, orig))) return true;
                 }
                 if (is_app_named(c_raw, smtlib::LEQ) || is_app_named(c_raw, smtlib::LT) ||
                     is_app_named(c_raw, smtlib::GEQ) || is_app_named(c_raw, smtlib::GT)) {
@@ -2004,6 +2432,40 @@ bool verify_ite_proxy_clause(Theory& th, const std::vector<Term*>& lits,
                     if (match_e && to_le_aff(expect_e, a_c, s_c, i_c) && same_ineq(a_cond, s_cond, i_cond, a_c, s_c, i_c)) return true;
                     if (match_t && to_le_aff(nc_lift, a_c, s_c, i_c) && same_ineq(a_cond, s_cond, i_cond, a_c, s_c, i_c)) return true;
                     if (match_e && to_le_aff(c_lift, a_c, s_c, i_c) && same_ineq(a_cond, s_cond, i_cond, a_c, s_c, i_c)) return true;
+                    // Distributed polynomial inequality fallback (e.g. `(mod (* (mod ...) x) 2^k)`).
+                    auto poly_ineq = [&](Term* lit1, Term* lit2) -> bool {
+                        auto get_poly_le = [&](Term* lt, std::map<std::vector<uint32_t>, Rational>& p, bool& st) -> bool {
+                            bool ng = false;
+                            Term* at = strip_neg(unwrap_bool_eq(lt), ng);
+                            if (!at || !at->is_application() || at->as_app()->num_params() != 2) return false;
+                            std::string_view fn = at->as_app()->function()->name();
+                            if (fn != smtlib::LEQ && fn != smtlib::LT && fn != smtlib::GEQ && fn != smtlib::GT) return false;
+                            bool fl = (fn == smtlib::GEQ || fn == smtlib::GT) ^ ng;
+                            st = (fn == smtlib::LT || fn == smtlib::GT) ^ ng;
+                            Term* lhs = fl ? at->as_app()->param(1) : at->as_app()->param(0);
+                            Term* rhs = fl ? at->as_app()->param(0) : at->as_app()->param(1);
+                            std::map<std::vector<uint32_t>, Rational> pr;
+                            if (!to_poly(to_poly, lhs, p, 0) || !to_poly(to_poly, rhs, pr, 0)) return false;
+                            for (const auto& [m, c] : pr) {
+                                auto it = p.find(m);
+                                if (it == p.end()) p.emplace(m, c.negate());
+                                else { it->second = it->second.sub(c); if (it->second.is_zero()) p.erase(it); }
+                            }
+                            if (st && lhs->sort()->real_sort()->is_int_sort() && rhs->sort()->real_sort()->is_int_sort()) {
+                                auto it = p.find({});
+                                if (it == p.end()) p.emplace(std::vector<uint32_t>{}, Rational::one());
+                                else { it->second = it->second.add(Rational::one()); if (it->second.is_zero()) p.erase(it); }
+                                st = false;
+                            }
+                            return true;
+                        };
+                        std::map<std::vector<uint32_t>, Rational> p1, p2;
+                        bool st1 = false, st2 = false;
+                        if (!get_poly_le(lit1, p1, st1) || !get_poly_le(lit2, p2, st2)) return false;
+                        return st1 == st2 && p1 == p2;
+                    };
+                    if (match_t && poly_ineq(cond_lit, nc_lift)) return true;
+                    if (match_e && poly_ineq(cond_lit, c_lift)) return true;
                 }
             }
             {
@@ -2012,7 +2474,7 @@ bool verify_ite_proxy_clause(Theory& th, const std::vector<Term*>& lits,
                 Term* u_e = norm_struct(norm_struct, c_lift);
                 if (match_t && same_lit(u_cond, u_t)) return true;
                 if (match_e && same_lit(u_cond, u_e)) return true;
-                // Numeric equality guard equivalence up to linear rearrangement and sign.
+                // Numeric equality guard equivalence up to linear rearrangement, polynomial expansion, and non-zero scaling.
                 auto same_num_eq = [&](Term* l1, Term* l2) -> bool {
                     bool n1 = false, n2 = false;
                     Term* a1 = strip_neg(unwrap_bool_eq(l1), n1);
@@ -2026,8 +2488,46 @@ bool verify_ite_proxy_clause(Theory& th, const std::vector<Term*>& lits,
                     SMTAffineTerm d2 = SMTAffineTerm::from_term(x2);
                     d2.add(Rational::mone(), SMTAffineTerm::from_term(y2));
                     if (d1 == d2) return true;
-                    d2.mul(Rational::mone());
-                    return d1 == d2;
+                    if (!d1.summands().empty() && d1.summands().size() == d2.summands().size()) {
+                        auto e0 = *d1.summands().begin();
+                        auto* p2 = d2.summands().find_ptr(e0.key);
+                        if (p2 && !e0.value.is_zero() && !p2->is_zero()) {
+                            Rational k = p2->div(e0.value);
+                            if (!k.is_zero() && d2.constant() == k.mul(d1.constant())) {
+                                bool all_m = true;
+                                for (const auto& se : d1.summands()) {
+                                    auto* q = d2.summands().find_ptr(se.key);
+                                    if (!q || *q != k.mul(se.value)) { all_m = false; break; }
+                                }
+                                if (all_m) return true;
+                            }
+                        }
+                    }
+                    // Polynomial ring equality check (distributes `*` over `+`/`-`).
+                    std::map<std::vector<uint32_t>, Rational> p1, p1r, p2, p2r;
+                    auto sub_poly = [](std::map<std::vector<uint32_t>, Rational>& dst, const std::map<std::vector<uint32_t>, Rational>& src) {
+                        for (const auto& [m, c] : src) {
+                            auto it = dst.find(m);
+                            if (it == dst.end()) dst.emplace(m, c.negate());
+                            else { it->second = it->second.sub(c); if (it->second.is_zero()) dst.erase(it); }
+                        }
+                    };
+                    if (!to_poly(to_poly, x1, p1, 0) || !to_poly(to_poly, y1, p1r, 0) ||
+                        !to_poly(to_poly, x2, p2, 0) || !to_poly(to_poly, y2, p2r, 0)) return false;
+                    sub_poly(p1, p1r);
+                    sub_poly(p2, p2r);
+                    if (p1 == p2) return true;
+                    if (p1.empty() || p1.size() != p2.size()) return false;
+                    auto f1 = *p1.begin();
+                    auto it2 = p2.find(f1.first);
+                    if (it2 == p2.end() || f1.second.is_zero() || it2->second.is_zero()) return false;
+                    Rational k = it2->second.div(f1.second);
+                    if (k.is_zero()) return false;
+                    for (const auto& [m, c] : p1) {
+                        auto jt = p2.find(m);
+                        if (jt == p2.end() || jt->second != k.mul(c)) return false;
+                    }
+                    return true;
                 };
                 if (match_t && same_num_eq(u_cond, u_t)) return true;
                 if (match_e && same_num_eq(u_cond, u_e)) return true;

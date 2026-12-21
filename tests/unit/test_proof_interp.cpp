@@ -219,6 +219,23 @@ static void test_resolute_and_array_interpolator() {
             std::cerr << "Expected mismatched :dt-project to fail!\n";
             std::abort();
         }
+        // Strict negative checks for :dt-cons, :dt-match, :dt-acyclic.
+        Term* lst2 = dt_th.term(dt_th.declare_fun("l2", {}, list_s));
+        Annotation cons_ann{":dt-cons", std::monostate{}};
+        Annotation match_ann{":dt-match", std::monostate{}};
+        Annotation acyc_ann{":dt-acyclic", std::monostate{}};
+        if (ResoluteChecker::check(dt_th, dt_th.term(dt_ax, dt_th.annotated_term({&cons_ann, 1},
+                dt_th.term(dt_th.not_fun(), dt_th.mk_eq(nil_t, nil_t)))), err)) {
+            std::cerr << "Expected identical-ctor :dt-cons to fail!\n"; std::abort();
+        }
+        if (ResoluteChecker::check(dt_th, dt_th.term(dt_ax, dt_th.annotated_term({&match_ann, 1},
+                dt_th.mk_eq(lst, nil_t))), err)) {
+            std::cerr << "Expected bogus :dt-match without tester to fail!\n"; std::abort();
+        }
+        if (ResoluteChecker::check(dt_th, dt_th.term(dt_ax, dt_th.annotated_term({&acyc_ann, 1},
+                dt_th.term(dt_th.not_fun(), dt_th.mk_eq(lst, lst2)))), err)) {
+            std::cerr << "Expected cycle-free :dt-acyclic to fail!\n"; std::abort();
+        }
     }
 
     (void)weq; (void)bad_piv; (void)bad_farkas; (void)bad_refl; (void)bad_rule; (void)ora; (void)bad_s1;

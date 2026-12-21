@@ -5053,6 +5053,116 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                         node_emitted_lits = std::move(le_lits);
                     }
                 }
+                if (emitted_id.empty() && am.is_hole && lits.size() == 3 &&
+                    (rule == ResoluteRule::CONG || rule == ResoluteRule::TRANS)) {
+                    // 3-literal transitivity across an affine identity:
+                    // `(cl (= A B) (not (= X A)) (not (= Y B)))` where `SMTAffineTerm(X) == SMTAffineTerm(Y)`.
+                    auto try_emit_la_trans3 = [&]() -> std::pair<std::string, std::vector<Term*>> {
+                        for (size_t pi = 0; pi < 3; ++pi) {
+                            bool pneg = false;
+                            Term* pat = strip_neg(lits[pi], pneg);
+                            Term *A = nullptr, *B = nullptr;
+                            if (pneg || !is_eq_pair(pat, A, B)) continue;
+                            A = unwrap_annot(A); B = unwrap_annot(B);
+                            size_t i1 = (pi + 1) % 3, i2 = (pi + 2) % 3;
+                            auto parse_neg_eq = [&](Term* lt, Term*& x, Term*& y) -> bool {
+                                bool ng = false; Term* at = strip_neg(lt, ng);
+                                if (!ng || !is_eq_pair(at, x, y)) return false;
+                                x = unwrap_annot(x); y = unwrap_annot(y);
+                                return true;
+                            };
+                            Term *e1a = nullptr, *e1b = nullptr, *e2a = nullptr, *e2b = nullptr;
+                            if (!parse_neg_eq(lits[i1], e1a, e1b) || !parse_neg_eq(lits[i2], e2a, e2b)) continue;
+                            auto match_order = [&](size_t ia, Term* ea, Term* eb, size_t ib, Term* fa, Term* fb) -> std::pair<std::string, std::vector<Term*>> {
+                                Term* X = nullptr; bool flip_a = false;
+                                if (ea == A) { X = eb; flip_a = false; }
+                                else if (eb == A) { X = ea; flip_a = true; }
+                                else return {"", {}};
+                                Term* Y = nullptr; bool flip_b = false;
+                                if (fb == B) { Y = fa; flip_b = false; }
+                                else if (fa == B) { Y = fb; flip_b = true; }
+                                else return {"", {}};
+                                if (!X->sort()->real_sort()->is_numeric_sort() ||
+                                    !Y->sort()->real_sort()->is_numeric_sort()) return {"", {}};
+                                SMTAffineTerm dx = SMTAffineTerm::from_term(X);
+                                dx.add(Rational::mone(), SMTAffineTerm::from_term(Y));
+                                if (!dx.is_zero()) return {"", {}};
+                                Sort* ls1[2] = {X->sort(), Y->sort()};
+                                Sort* ls2[2] = {Y->sort(), X->sort()};
+                                FunctionSymbol* le_f1 = th.get_function(smtlib::LEQ, ls1);
+                                FunctionSymbol* le_f2 = th.get_function(smtlib::LEQ, ls2);
+                                if (!le_f1 || !le_f2) return {"", {}};
+                                Term* eq_xy = raw_eq(th, X, Y);
+                                Term* le_xy = th.term(le_f1, X, Y);
+                                Term* le_yx = th.term(le_f2, Y, X);
+                                Term* nle_xy = th.term(th.not_fun(), le_xy);
+                                Term* nle_yx = th.term(th.not_fun(), le_yx);
+                                if (!is_exact_farkas_ex({le_xy}, {Rational::one()}, false) ||
+                                    !is_exact_farkas_ex({le_yx}, {Rational::one()}, false)) return {"", {}};
+                                std::string raw_d = "t" + std::to_string(next_t++);
+                                std::string s0 = "t" + std::to_string(next_t++);
+                                std::string s1 = "t" + std::to_string(next_t++);
+                                std::string s2 = "t" + std::to_string(next_t++);
+                                std::string s3 = "t" + std::to_string(next_t++);
+                                std::string s_xy = "t" + std::to_string(next_t++);
+                                step_buf << "(step " << raw_d << " (cl (or " << fmt_term(eq_xy)
+                                         << " " << fmt_term(nle_xy) << " " << fmt_term(nle_yx)
+                                         << ")) :rule la_disequality)\n";
+                                step_buf << "(step " << s0 << " " << fmt_clause({eq_xy, nle_xy, nle_yx})
+                                         << " :rule or :premises (" << raw_d << "))\n";
+                                step_buf << "(step " << s1 << " " << fmt_clause({le_xy}) << " :rule la_generic :args (1))\n";
+                                step_buf << "(step " << s2 << " " << fmt_clause({le_yx}) << " :rule la_generic :args (1))\n";
+                                step_buf << "(step " << s3 << " " << fmt_clause({eq_xy, nle_yx})
+                                         << " :rule resolution :premises (" << s0 << " " << s1 << "))\n";
+                                step_buf << "(step " << s_xy << " " << fmt_clause({eq_xy})
+                                         << " :rule resolution :premises (" << s3 << " " << s2 << "))\n";
+                                stats.total_steps += 6; stats.verified_rules += 4; stats.resolution_steps += 2;
+                                Term* eq_ax = raw_eq(th, A, X);
+                                Term* eq_yb = raw_eq(th, Y, B);
+                                Term* neq_ax = th.term(th.not_fun(), eq_ax);
+                                Term* neq_xy = th.term(th.not_fun(), eq_xy);
+                                Term* neq_yb = th.term(th.not_fun(), eq_yb);
+                                std::string s_tr = "t" + std::to_string(next_t++);
+                                std::string s_out = "t" + std::to_string(next_t++);
+                                step_buf << "(step " << s_tr << " " << fmt_clause({neq_ax, neq_xy, neq_yb, pat})
+                                         << " :rule eq_transitive)\n";
+                                step_buf << "(step " << s_out << " " << fmt_clause({neq_ax, neq_yb, pat})
+                                         << " :rule resolution :premises (" << s_tr << " " << s_xy << "))\n";
+                                stats.total_steps += 2; ++stats.verified_rules; ++stats.resolution_steps;
+                                Term* cur_na = neq_ax;
+                                Term* cur_nb = neq_yb;
+                                std::string cur_id = s_out;
+                                if (flip_a) {
+                                    std::string br = emit_eq_symm_bridge(neq_ax, lits[ia]);
+                                    if (br.empty()) return {"", {}};
+                                    std::string nr = "t" + std::to_string(next_t++);
+                                    step_buf << "(step " << nr << " " << fmt_clause({lits[ia], cur_nb, pat})
+                                             << " :rule resolution :premises (" << cur_id << " " << br << "))\n";
+                                    ++stats.total_steps; ++stats.resolution_steps;
+                                    cur_na = lits[ia]; cur_id = std::move(nr);
+                                }
+                                if (flip_b) {
+                                    std::string br = emit_eq_symm_bridge(neq_yb, lits[ib]);
+                                    if (br.empty()) return {"", {}};
+                                    std::string nr = "t" + std::to_string(next_t++);
+                                    step_buf << "(step " << nr << " " << fmt_clause({cur_na, lits[ib], pat})
+                                             << " :rule resolution :premises (" << cur_id << " " << br << "))\n";
+                                    ++stats.total_steps; ++stats.resolution_steps;
+                                    cur_nb = lits[ib]; cur_id = std::move(nr);
+                                }
+                                return {cur_id, {cur_na, cur_nb, pat}};
+                            };
+                            if (auto r = match_order(i1, e1a, e1b, i2, e2a, e2b); !r.first.empty()) return r;
+                            if (auto r = match_order(i2, e2a, e2b, i1, e1a, e1b); !r.first.empty()) return r;
+                        }
+                        return {"", {}};
+                    };
+                    auto [lt_id, lt_lits] = try_emit_la_trans3();
+                    if (!lt_id.empty()) {
+                        emitted_id = std::move(lt_id);
+                        node_emitted_lits = std::move(lt_lits);
+                    }
+                }
                 if (emitted_id.empty() && am.is_hole && lits.size() == 2) {
                     if (auto comp = find_complementary_pair(th, lits)) {
                         emitted_id = emit_subproof_em(lits, *comp);
