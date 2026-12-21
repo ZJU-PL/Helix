@@ -1,0 +1,6 @@
+(set-logic UFDT)
+(declare-datatype D ((c (left D) (right D)) (a) (b)))
+(declare-fun f (D) D)
+(declare-const x D)
+(assert (= (c (f x) a) (c a b)))
+(check-sat)

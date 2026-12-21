@@ -27,3 +27,12 @@ Upstream Projects and Acknowledgements
 4. GMP (LGPL-3.0 / GPL-2.0)
    https://gmplib.org/
    Used for exact arbitrary-precision integer and rational arithmetic.
+
+5. External Regression Test Cases (tests/regress/)
+   - Bitwuzla regression tests (`bitwuzla__*`, MIT License, see tests/regress/LICENSE.bitwuzla)
+     https://github.com/bitwuzla/bitwuzla
+   - cvc5 regression tests (`cvc5__*`, Modified BSD-3-Clause License, see tests/regress/LICENSE.cvc5)
+     https://github.com/cvc5/cvc5
+   Selected SMT-LIB 2 cases have been adapted for cross-solver compatibility
+   (stripping solver-specific options/query commands and normalizing status
+   expectations).

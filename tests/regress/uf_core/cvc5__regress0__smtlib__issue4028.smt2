@@ -1,0 +1,6 @@
+(set-logic ALL)
+(push 3)
+(check-sat)
+(reset-assertions)
+(push 4)
+(check-sat)

@@ -1,0 +1,10 @@
+; Redundant store used as the index of an outer array.
+(set-logic QF_ABV)
+(declare-const x (_ BitVec 8))
+(declare-const a (Array (_ BitVec 8) Bool))
+(declare-const outer (Array (Array (_ BitVec 8) Bool) Bool))
+(assert (select a x))
+(assert (select outer a))
+(assert (not (select outer (store a x true))))
+(set-info :status unsat)
+(check-sat)

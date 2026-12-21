@@ -1,0 +1,5 @@
+(set-logic QF_NRA)
+(set-info :status sat)
+(define-fun x () Real 0)
+(assert (<= (- 1) x 3))
+(check-sat)

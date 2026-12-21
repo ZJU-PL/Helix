@@ -1,0 +1,7 @@
+(set-logic QF_BV)
+(set-info :status unsat)
+(declare-fun a () (_ BitVec 4))
+(declare-fun b () (_ BitVec 4))
+(assert (distinct (bvadd (bvmul (bvudiv a b) b) (bvurem a b)) a))
+(assert (distinct b (_ bv0 4)))
+(check-sat)

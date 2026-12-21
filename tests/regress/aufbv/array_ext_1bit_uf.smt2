@@ -1,0 +1,11 @@
+; 1-bit domain arrays proved extensionally equal by reads passed to UF.
+(set-logic QF_AUFBV)
+(declare-const a (Array (_ BitVec 1) Bool))
+(declare-const b (Array (_ BitVec 1) Bool))
+(declare-fun f ((Array (_ BitVec 1) Bool)) Bool)
+(assert (= (select a #b0) (select b #b0)))
+(assert (= (select a #b1) (select b #b1)))
+(assert (f a))
+(assert (not (f b)))
+(set-info :status unsat)
+(check-sat)

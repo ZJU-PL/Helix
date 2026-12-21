@@ -1,0 +1,8 @@
+(set-logic ALL)
+(declare-fun x () Real)
+(declare-fun y () Real)
+(declare-fun f (Real) Real)
+(push 1)
+(assert (not (= (f x) (f y))))
+(check-sat)
+(pop 1)

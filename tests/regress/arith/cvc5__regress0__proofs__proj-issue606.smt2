@@ -1,0 +1,7 @@
+(set-logic ALL)
+(declare-const x9 Bool)
+(declare-const x Int)
+(assert (< (* x x) 1))
+(check-sat)
+(assert (distinct (or x9 (not x9)) (< (* x x) 1)))
+(push)

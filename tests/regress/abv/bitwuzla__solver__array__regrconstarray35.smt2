@@ -1,0 +1,7 @@
+(set-logic ALL)
+(set-info :status unsat)
+(declare-sort U 0)
+(declare-const a (Array U (_ BitVec 8)))
+(declare-const i U)
+(assert (= (store a i #x01) ((as const (Array U (_ BitVec 8))) #x00)))
+(check-sat)

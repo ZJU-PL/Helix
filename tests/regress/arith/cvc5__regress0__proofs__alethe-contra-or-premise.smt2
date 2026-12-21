@@ -1,0 +1,5 @@
+(set-logic QF_NIA)
+(declare-fun v1 () Int)
+(declare-fun v2 () Int)
+(assert (not (or (or (>= (mod v1 3) 1) (>= (mod v2 3) 1)) (and (not (or (>= (mod v1 3) 1) (>= (mod v2 3) 1))) (or (or (>= (mod v1 3) 1) (>= (mod v2 3) 1)) (not (or (>= (mod v1 3) 1) (>= (mod v2 3) 1))))))))
+(check-sat)

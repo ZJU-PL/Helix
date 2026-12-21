@@ -1,0 +1,5 @@
+(set-logic ALL)
+(set-option :produce-models true)
+(declare-const |x�x| Bool)
+(set-info :status sat)
+(check-sat)

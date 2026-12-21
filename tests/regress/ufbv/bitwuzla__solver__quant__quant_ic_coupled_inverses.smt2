@@ -1,0 +1,8 @@
+(set-info :smt-lib-version 2.6)
+(set-logic BV)
+(set-info :status unsat)
+(declare-fun s () (_ BitVec 32))
+(declare-fun t () (_ BitVec 32))
+(assert (forall ((x1 (_ BitVec 64)) (x2 (_ BitVec 64)))
+  (not (= (bvadd (bvshl s ((_ extract 31 0) x1)) ((_ extract 31 0) x2)) t))))
+(check-sat)

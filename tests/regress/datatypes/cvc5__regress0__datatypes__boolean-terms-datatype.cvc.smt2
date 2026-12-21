@@ -1,0 +1,5 @@
+(set-logic ALL)
+(declare-datatypes ((List 0)) (((cons (car Bool) (cdr List)) (nil))))
+(declare-fun x () List)
+(assert (not (= x nil)))
+(check-sat)

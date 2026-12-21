@@ -1,0 +1,6 @@
+(set-logic QF_ABV)
+(declare-fun arr () (Array (_ BitVec 8) (_ BitVec 8)))
+(declare-fun x () (_ BitVec 8))
+(assert (= (bvmul (select arr x) (_ bv3 8)) (_ bv30 8)))
+(assert (= (select arr (bvmul x (select arr x))) (_ bv7 8)))
+(check-sat)

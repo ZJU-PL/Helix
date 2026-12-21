@@ -1,0 +1,5 @@
+(set-logic ALL)
+(declare-datatypes ((foo 0)) (((f (i Int)))))
+(declare-fun x () foo)
+(declare-fun y () Int)
+(check-sat-assuming ( (not (= x (f y))) ))

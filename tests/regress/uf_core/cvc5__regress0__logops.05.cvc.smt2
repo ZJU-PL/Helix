@@ -1,0 +1,5 @@
+(set-logic ALL)
+(declare-fun a () Bool)
+(declare-fun b () Bool)
+(declare-fun c () Bool)
+(check-sat-assuming ( (not (xor true false)) ))

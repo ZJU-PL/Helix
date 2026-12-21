@@ -1,0 +1,7 @@
+(set-logic BV)
+(set-info :status unsat)
+(set-option :produce-unsat-cores true)
+(declare-const x Bool)
+(declare-const y Bool)
+(assert (= (distinct true x) (and x (exists ((x Bool)) true))))
+(check-sat)

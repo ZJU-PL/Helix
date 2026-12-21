@@ -1,0 +1,7 @@
+(set-logic ALL)
+(set-info :status sat)
+(declare-const x (_ BitVec 2))
+(assert (distinct #b10 x))
+(push 1)
+(assert (bvult #b10 x))
+(check-sat)

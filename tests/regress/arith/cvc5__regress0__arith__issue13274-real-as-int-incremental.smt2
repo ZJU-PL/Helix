@@ -1,0 +1,7 @@
+(set-logic ALL)
+(declare-const f0 Bool)
+(declare-const f1 Real)
+(assert (=> f0 (= 0 f1)))
+(check-sat)
+(assert (= 0 f1))
+(check-sat)

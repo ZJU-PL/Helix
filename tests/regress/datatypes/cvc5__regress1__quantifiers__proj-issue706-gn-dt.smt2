@@ -1,0 +1,5 @@
+(set-logic ALL)
+(declare-datatypes ((d 0)) (((c (s Bool)))))
+(declare-const x d)
+(assert (s x))
+(check-sat)

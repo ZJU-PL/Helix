@@ -1,0 +1,7 @@
+(set-option :global-declarations true)
+(set-logic ALL)
+(set-info :status sat)
+(declare-datatypes ((Tree 0)) (((node (data Int) (color Bool) (left Tree) (right Tree)) (nil))))
+(declare-fun size (Tree) Int)
+(assert (= (size nil) 0))
+(check-sat)

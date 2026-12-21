@@ -1,0 +1,12 @@
+; Recursive learnt-clause minimization must preserve level-0 core_ids.
+(set-option :produce-unsat-cores true)
+(set-logic ALL)
+(declare-const b2 Bool)
+(declare-const x1_7 (_ BitVec 1))
+(declare-const x33_6 (_ BitVec 33))
+(assert (! (bvsle (bvxnor x1_7 x1_7) (bvurem (_ bv1 1) (_ bv1 1))) :named c0))
+(assert (! (bvslt (bvsrem (ite b2 x33_6 x33_6) (ite b2 x33_6 x33_6))
+                  (bvsub (bvashr x33_6 x33_6) (bvudiv x33_6 x33_6))) :named c2))
+(assert (! (distinct ((_ rotate_left 21) x33_6) x33_6) :named c3))
+(check-sat)
+(get-unsat-core)

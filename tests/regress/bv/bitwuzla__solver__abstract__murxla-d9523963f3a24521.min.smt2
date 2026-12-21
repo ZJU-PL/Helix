@@ -1,0 +1,6 @@
+(set-logic ALL)
+(set-info :status sat)
+(set-option :global-declarations true)
+(declare-const _x1 (_ BitVec 50))
+(assert (bvugt _x1 (bvurem _x1 _x1)))
+(check-sat)

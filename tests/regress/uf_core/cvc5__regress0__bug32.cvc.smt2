@@ -1,0 +1,5 @@
+(set-logic ALL)
+(declare-fun a () Bool)
+(declare-fun b () Bool)
+(assert a)
+(check-sat-assuming ( (not (or a b)) ))

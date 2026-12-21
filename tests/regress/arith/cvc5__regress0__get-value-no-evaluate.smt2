@@ -1,0 +1,5 @@
+(set-logic ALL)
+(set-option :global-declarations true)
+(set-option :produce-models true)
+(declare-const _x29 Real)
+(check-sat)

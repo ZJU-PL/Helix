@@ -1,0 +1,5 @@
+(set-logic ALL)
+(set-option :produce-unsat-assumptions true)
+(declare-fun x (Bool) Bool)
+(assert (distinct false (x (not (x (x false))))))
+(check-sat-assuming (true))

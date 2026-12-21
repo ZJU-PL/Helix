@@ -1,0 +1,8 @@
+(set-logic QF_BV)
+(set-info :status sat)
+(declare-fun a () (_ BitVec 16))
+(declare-fun b () (_ BitVec 16))
+(assert (= (bvmul a b (_ bv3 16)) (_ bv30 16)))
+(assert (bvugt a (_ bv1 16)))
+(assert (bvugt b (_ bv1 16)))
+(check-sat)

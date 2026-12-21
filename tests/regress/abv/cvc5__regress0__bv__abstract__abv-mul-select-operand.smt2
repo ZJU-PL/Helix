@@ -1,0 +1,5 @@
+(set-logic QF_ABV)
+(declare-fun arr () (Array (_ BitVec 4) (_ BitVec 8)))
+(declare-fun i () (_ BitVec 4))
+(assert (= (bvmul ((_ zero_extend 56) (select arr i)) (_ bv3 64)) (_ bv7 64)))
+(check-sat)

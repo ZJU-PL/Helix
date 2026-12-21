@@ -1,0 +1,5 @@
+(set-logic QF_UFBV)
+(declare-fun x () (_ BitVec 2))
+(assert (not (= x #b00)))
+(assert (not (= (bvudiv x x) #b01)))
+(check-sat)

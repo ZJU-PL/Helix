@@ -1,0 +1,7 @@
+(set-logic QF_UFNIA)
+(set-info :status sat)
+(declare-fun x () Int)
+(declare-fun y () Int)
+(assert (not (= y 0)))
+(assert (not (= (- y (* (div y x) x)) (mod y x))))
+(check-sat)

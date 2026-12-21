@@ -1,0 +1,7 @@
+(set-logic UFBV)
+(set-info :status sat)
+(declare-const b (_ BitVec 1))
+(declare-fun f ((_ BitVec 4) (_ BitVec 4)) (_ BitVec 4))
+(assert (forall ((x (_ BitVec 4)) (y (_ BitVec 4)))
+  (bvsge (f ((_ zero_extend 3) b) (bvor x (_ bv1 4))) y)))
+(check-sat)

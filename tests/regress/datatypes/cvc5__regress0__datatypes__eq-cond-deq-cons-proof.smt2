@@ -1,0 +1,5 @@
+(set-logic QF_DT)
+(declare-datatypes ((C2 0)) (((r) (g))))
+(declare-const co C2)
+(assert (= (= co r) (= co g)))
+(check-sat)

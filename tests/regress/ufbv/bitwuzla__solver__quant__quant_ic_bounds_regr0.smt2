@@ -1,0 +1,6 @@
+(set-logic BV)
+(set-info :status unsat)
+(declare-const s4 (_ BitVec 4))
+(assert (forall ((x (_ BitVec 8)))
+  (bvult x (ite (forall ((y (_ BitVec 4))) (bvult y s4)) #x01 #xFE))))
+(check-sat)

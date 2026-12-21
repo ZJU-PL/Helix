@@ -1,0 +1,8 @@
+(set-logic QF_UF)
+(set-info :smt-lib-version 2.6)
+(set-info :category "crafted")
+(set-info :status sat)
+(declare-sort I 0)
+(declare-fun e0 () I)
+(assert (= (as e0 I) (as e0 I)))
+(check-sat)

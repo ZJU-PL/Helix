@@ -1,0 +1,7 @@
+(set-info :smt-lib-version 2.6)
+(set-info :category "crafted")
+(set-logic QF_FF)
+(define-sort F () (_ FiniteField 17))
+(declare-fun x () F)
+(assert (not (= (ff.neg (ff.neg x)) x)))
+(check-sat)

@@ -1,0 +1,10 @@
+; Redundant store passed as an argument to an uninterpreted function.
+(set-logic QF_AUFBV)
+(declare-const x (_ BitVec 33))
+(declare-const a (Array (_ BitVec 33) Bool))
+(declare-fun f ((Array (_ BitVec 33) Bool)) (_ BitVec 33))
+(assert (select a x))
+(assert (= (f a) x))
+(assert (bvult x (f (store a x true))))
+(set-info :status unsat)
+(check-sat)

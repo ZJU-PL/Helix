@@ -1,0 +1,5 @@
+(set-logic ALL)
+(declare-fun A () Bool)
+(declare-fun B () Bool)
+(declare-fun C () Bool)
+(check-sat-assuming ( (not (= (= (= A B) C) (= A (= B C)))) ))

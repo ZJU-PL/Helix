@@ -1,0 +1,8 @@
+(set-logic ALL)
+(set-info :status unsat)
+(declare-fun t () Int)
+(declare-fun x () (_ BitVec 32))
+(declare-fun y () (_ BitVec 32))
+(assert (or (= t (ubv_to_int x)) (= t (ubv_to_int y))))
+(assert (< t 0))
+(check-sat)

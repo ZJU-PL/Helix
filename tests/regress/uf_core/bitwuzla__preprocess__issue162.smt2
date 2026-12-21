@@ -1,0 +1,6 @@
+(set-logic ALL)
+(declare-const v1 Bool)
+(assert v1)
+(assert (ite v1 v1 (not v1)))
+(set-info :status sat)
+(check-sat)
