@@ -1596,8 +1596,9 @@ bool DPLLEngine::solve() {
             if (!pending_conflict && bt_conflict) {
                 pending_conflict = bt_conflict;
             }
-            // Restart policy
-            if (num_conflicts_ >= next_restart_) {
+            // Restart policy (never restart while pending_conflict is active at bt,
+            // since backtracking below bt turns its false literals back to undecided!)
+            if (!pending_conflict && num_conflicts_ >= next_restart_) {
                 ++num_restarts_;
                 ++restart_idx_;
                 next_restart_ = num_conflicts_ + static_cast<uint64_t>(luby(restart_idx_)) * RESTART_FACTOR;

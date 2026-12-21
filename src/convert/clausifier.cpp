@@ -250,25 +250,53 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
         return p;
     }
 
-    // Recurse on children first for non-boolean applications (fast iterative path for deep unary chains like f^10000(x)!)
+    // Recurse on children first for non-boolean applications (fast iterative path for deep unary
+    // chains like f^10000(x) and deep left/right-skewed +/- chains like (+ (+ x 0) 0)...!).
     if (!t->sort()->is_bool_sort()) {
-        if (app->num_params() == 1 && name != smtlib::ABS && name != smtlib::TO_INT) {
-            std::vector<ApplicationTerm*> chain;
+        if ((app->num_params() == 1 && name != smtlib::ABS && name != smtlib::TO_INT) ||
+            ((name == smtlib::PLUS || name == smtlib::MINUS) && app->num_params() == 2)) {
+            struct ChainFrame {
+                ApplicationTerm* app;
+                uint32_t follow_idx;
+            };
+            std::vector<ChainFrame> chain;
             Term* cur = t;
             while (cur->is_application() && !cur->sort()->is_bool_sort()) {
                 auto* ca = cur->as_app();
                 std::string_view cn = ca->function()->name();
-                if (ca->num_params() != 1 || cn == smtlib::ITE || cn == smtlib::ABS || cn == smtlib::TO_INT) break;
-                chain.push_back(ca);
-                cur = ca->param(0);
+                if (ca->num_params() == 1 && cn != smtlib::ITE && cn != smtlib::ABS && cn != smtlib::TO_INT) {
+                    chain.push_back({ca, 0});
+                    cur = ca->param(0);
+                } else if ((cn == smtlib::PLUS || cn == smtlib::MINUS) && ca->num_params() == 2) {
+                    bool p0_leaf = ca->param(0)->is_constant() || ca->param(0)->is_variable();
+                    bool p1_leaf = ca->param(1)->is_constant() || ca->param(1)->is_variable();
+                    if (p1_leaf && !p0_leaf) {
+                        chain.push_back({ca, 0});
+                        cur = ca->param(0);
+                    } else if (p0_leaf && !p1_leaf) {
+                        chain.push_back({ca, 1});
+                        cur = ca->param(1);
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
             }
             if (chain.size() >= 8) {
                 Term* lifted = lift_term_ites_and_aux(cur, source);
                 bool ch = (lifted != cur);
                 for (size_t i = chain.size(); i > 0; --i) {
-                    ApplicationTerm* ca = chain[i - 1];
-                    if (ch) lifted = th_.term(ca->function(), lifted);
-                    else lifted = ca;
+                    const ChainFrame& cf = chain[i - 1];
+                    if (!ch) {
+                        lifted = cf.app;
+                    } else if (cf.app->num_params() == 1) {
+                        lifted = th_.term(cf.app->function(), lifted);
+                    } else if (cf.follow_idx == 0) {
+                        lifted = th_.term(cf.app->function(), lifted, cf.app->param(1));
+                    } else {
+                        lifted = th_.term(cf.app->function(), cf.app->param(0), lifted);
+                    }
                 }
                 return lifted;
             }

@@ -445,6 +445,94 @@ static void test_bool_eq_cc_lifted_proof() {
     ++g_passed;
 }
 
+static void test_pending_conflict_restart_regression() {
+    // Regression (SMT-LIB QF_NIA STC_0816 / STC_0092 / leipzig term-PGdOdF):
+    // When analyze_conflict produces a learnt clause whose asserting literal is already
+    // false at bt (setting pending_conflict = learnt), triggering a restart on the same
+    // conflict backtracked below bt and turned pending_conflict's false literals back to
+    // undecided, causing level-0 analyze_conflict to falsely return unsat.
+    const std::string stc_0816 = R"(
+        (set-logic QF_NIA)
+        (declare-fun x3 () Int)
+        (declare-fun x2 () Int)
+        (declare-fun x1 () Int)
+        (assert (= 816 (+ (* x3 x3 x3) (* x2 x2 x2) (* x1 x1 x1))))
+        (check-sat)
+    )";
+    std::string r1 = trim(run_smt2(stc_0816));
+    CHECK(r1 != "unsat");
+    CHECK(r1.find("(error") == std::string::npos);
+
+    const std::string stc_0092 = R"(
+        (set-logic QF_NIA)
+        (declare-fun x3 () Int)
+        (declare-fun x2 () Int)
+        (declare-fun x1 () Int)
+        (assert (= 92 (+ (* x3 x3 x3) (* x2 x2 x2) (* x1 x1 x1))))
+        (check-sat)
+    )";
+    std::string r2 = trim(run_smt2(stc_0092));
+    CHECK(r2 != "unsat");
+    CHECK(r2.find("(error") == std::string::npos);
+
+    const std::string leipzig = R"(
+        (set-logic QF_NIA)
+        (declare-fun x21 () Int) (assert (>= x21 0))
+        (declare-fun x32 () Int) (assert (>= x32 0))
+        (declare-fun x2 () Int)  (assert (<= 0 x2))
+        (declare-fun x37 () Int) (assert (>= x37 0))
+        (declare-fun x22 () Int) (assert (>= x22 0))
+        (declare-fun x6 () Int)  (assert (>= x6 0))
+        (declare-fun x39 () Int) (assert (<= 0 x39))
+        (declare-fun x20 () Int) (assert (<= 0 x20))
+        (declare-fun x38 () Int) (assert (>= x38 0))
+        (declare-fun x26 () Int) (assert (>= x26 0))
+        (declare-fun x4 () Int)  (assert (<= 0 x4))
+        (declare-fun x16 () Int) (assert (<= 0 x16))
+        (declare-fun x29 () Int) (assert (= (* x39 x16) x29))
+        (declare-fun x27 () Int) (assert (= (+ x29 x4) x27))
+        (declare-fun x33 () Int) (assert (= (* x20 x16) x33))
+        (declare-fun x23 () Int) (assert (= x23 (* x4 x16)))
+        (declare-fun x30 () Int) (assert (= (+ x4 x23) x30))
+        (declare-fun x9 () Int)  (assert (= x9 (* x16 x16)))
+        (declare-fun x12 () Int) (assert (= x12 (* x32 x38)))
+        (declare-fun x15 () Int) (assert (= (+ x21 x12) x15))
+        (declare-fun x13 () Int) (assert (= (* x32 x26) x13))
+        (declare-fun x36 () Int) (assert (= x36 (* x39 x26)))
+        (declare-fun x34 () Int) (assert (= x34 (+ x38 x36)))
+        (declare-fun x10 () Int) (assert (= (* x26 x20) x10))
+        (declare-fun x1 () Int)  (assert (= x1 (* x32 x27)))
+        (declare-fun x11 () Int) (assert (= (+ x1 x21) x11))
+        (declare-fun x28 () Int)
+        (assert (<= x28 x13)) (assert (<= x32 x13))
+        (assert (>= x15 x21)) (assert (>= x15 x11))
+        (assert (= x28 (* x33 x32)))
+        (declare-fun x14 () Int) (assert (= x14 (* x30 x6)))
+        (declare-fun x19 () Int) (assert (= (+ x14 x22) x19))
+        (declare-fun x8 () Int)
+        (assert (<= 1 x20)) (assert (<= x2 x19))
+        (assert (= (* x6 x9) x8)) (assert (<= x37 x8))
+        (declare-fun x35 () Int) (assert (= x35 (* x20 x38)))
+        (declare-fun x3 () Int)  (assert (= (+ x35 x39) x3))
+        (declare-fun x5 () Int)  (assert (= x5 (* x20 x26)))
+        (declare-fun x18 () Int) (assert (= x18 (* x10 x27)))
+        (declare-fun x7 () Int)  (assert (= (+ x34 x18) x7))
+        (declare-fun x24 () Int) (assert (= (* x33 x10) x24))
+        (assert (>= x3 x7)) (assert (<= 1 x26)) (assert (>= x5 x24))
+        (declare-fun x25 () Int) (assert (= x25 (* x9 x4)))
+        (declare-fun x17 () Int) (assert (= x17 (+ x25 x30)))
+        (declare-fun x31 () Int) (assert (<= x38 x17))
+        (assert (or (< x21 x15) (> x15 x11) (> x19 x2)))
+        (assert (= (* x9 x16) x31)) (assert (<= x26 x31))
+        (check-sat)
+    )";
+    std::string r3 = trim(run_smt2(leipzig));
+    CHECK(r3 == "sat");
+
+    std::cout << "[PASS] test_pending_conflict_restart_regression\n";
+    ++g_passed;
+}
+
 int main() {
     test_truth_table3();
     test_dpll_binary_watches_and_pop();
@@ -453,6 +541,7 @@ int main() {
     test_clausifier_gate_cache();
     test_dpll_unsat_core_minimization();
     test_bool_eq_cc_lifted_proof();
+    test_pending_conflict_restart_regression();
     std::cout << "All " << g_passed << " dpll/preproc tests passed!\n";
     return 0;
 }
