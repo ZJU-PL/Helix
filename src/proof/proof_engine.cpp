@@ -937,6 +937,21 @@ Term* ProofEngine::build_proof_term(Theory& th, const Clause* unsat_clause,
                     memo[n] = static_cast<const ResoluteProofAnnotation*>(n->annot)->proof_term();
                     continue;
                 }
+                if (n->leaf_kind == LeafNode::THEORY_LEMMA && n->annot && n->annot->is_cc()) {
+                    const auto* cc_ann = static_cast<const CCAnnotation*>(n->annot);
+                    const auto& use_lits = n->orig_lits.empty() ? n->lits : n->orig_lits;
+                    Term* lowered = nullptr;
+                    if (cc_ann->kind() == CCAnnotation::Kind::Congruence ||
+                        cc_ann->kind() == CCAnnotation::Kind::Transitivity) {
+                        lowered = ProofSimplifier::elaborate_cc_lemma(th, use_lits, cc_ann, axiom_fn, res_fn);
+                    } else if (cc_ann->kind() == CCAnnotation::Kind::Array) {
+                        lowered = ProofSimplifier::elaborate_array_weakeq_lemma(th, use_lits, cc_ann, axiom_fn, res_fn);
+                    }
+                    if (lowered) {
+                        memo[n] = lowered;
+                        continue;
+                    }
+                }
                 memo[n] = build_resolute_leaf_term(th, n->leaf_kind, n->annot, n->lits, n->orig_lits,
                                                    assume_fn, axiom_fn, lemma_fn);
                 continue;

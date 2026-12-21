@@ -4993,6 +4993,90 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     }
                 }
             }
+            if (emitted_id.empty() && rule == ResoluteRule::SELECTSTORE2) {
+                // Direct 1-to-1 Alethe 2.0 translation of primitive `:selectstore2`:
+                // `(cl (= k j) (= (select (store a k v) j) (select a j)))` ->
+                //   anchor + assume (not (= k j)) + arrays_row + subproof + not_not.
+                std::vector<Term*> raw_l = extract_raw_clause_lits(th, arg);
+                if (raw_l.size() == 2) {
+                    for (int k_side = 0; k_side < 2; ++k_side) {
+                        Term* eq_idx = unwrap_annot(raw_l[k_side]);
+                        Term* eq_row = unwrap_annot(raw_l[1 - k_side]);
+                        Term *ia = nullptr, *ib = nullptr, *ra = nullptr, *rb = nullptr;
+                        if (!is_eq_pair(eq_idx, ia, ib) || !is_eq_pair(eq_row, ra, rb)) continue;
+                        auto match_row = [&](Term* s_sto, Term* s_base) -> bool {
+                            if (!is_app_named(s_sto, smtlib::SELECT) || s_sto->as_app()->num_params() != 2) return false;
+                            if (!is_app_named(s_base, smtlib::SELECT) || s_base->as_app()->num_params() != 2) return false;
+                            Term* sto = unwrap_annot(s_sto->as_app()->param(0));
+                            Term* j1 = unwrap_annot(s_sto->as_app()->param(1));
+                            Term* base = unwrap_annot(s_base->as_app()->param(0));
+                            Term* j2 = unwrap_annot(s_base->as_app()->param(1));
+                            if (j1 != j2 || !is_app_named(sto, smtlib::STORE) || sto->as_app()->num_params() != 3) return false;
+                            if (unwrap_annot(sto->as_app()->param(0)) != base) return false;
+                            Term* sk = unwrap_annot(sto->as_app()->param(1));
+                            return (ia == sk && ib == j1) || (ia == j1 && ib == sk);
+                        };
+                        if (!match_row(ra, rb) && !match_row(rb, ra)) continue;
+                        Term* n_eq_idx = th.term(th.not_fun(), eq_idx);
+                        Term* nn_eq_idx = th.term(th.not_fun(), n_eq_idx);
+                        Term* nnn_eq_idx = th.term(th.not_fun(), nn_eq_idx);
+                        std::string sid = "t" + std::to_string(next_t++);
+                        std::string aid = sid + ".a0";
+                        std::string iid = sid + ".t0";
+                        std::string s_nn = "t" + std::to_string(next_t++);
+                        std::string s_out = "t" + std::to_string(next_t++);
+                        step_buf << "(anchor :step " << sid << ")\n";
+                        step_buf << "(assume " << aid << " " << fmt_term(n_eq_idx) << ")\n";
+                        step_buf << "(step " << iid << " (cl " << fmt_term(eq_row)
+                                 << ") :rule arrays_row :premises (" << aid << "))\n";
+                        step_buf << "(step " << sid << " " << fmt_clause({nn_eq_idx, eq_row})
+                                 << " :rule subproof :discharge (" << aid << "))\n";
+                        step_buf << "(step " << s_nn << " " << fmt_clause({nnn_eq_idx, eq_idx})
+                                 << " :rule not_not)\n";
+                        step_buf << "(step " << s_out << " " << fmt_clause({eq_idx, eq_row})
+                                 << " :rule resolution :premises (" << sid << " " << s_nn << "))\n";
+                        stats.total_steps += 4;
+                        stats.verified_rules += 3;
+                        ++stats.resolution_steps;
+                        emitted_id = std::move(s_out);
+                        node_emitted_lits = {eq_idx, eq_row};
+                        break;
+                    }
+                }
+            }
+            if (emitted_id.empty() && rule == ResoluteRule::CONG) {
+                // Direct 1-to-1 Alethe 2.0 translation of primitive `:cong`:
+                // `(cl (not (= a0 b0)) ... (= (f a0 ...) (f b0 ...)))` -> `eq_congruent`
+                // (preserving exact arg count/order, including identical `(= a_i a_i)`).
+                std::vector<Term*> raw_l = extract_raw_clause_lits(th, arg);
+                if (raw_l.size() >= 2) {
+                    Term* concl = unwrap_annot(raw_l.back());
+                    Term *fa = nullptr, *fb = nullptr;
+                    if (is_eq_pair(concl, fa, fb) && fa->is_application() && fb->is_application() &&
+                        fa->as_app()->function() == fb->as_app()->function() &&
+                        fa->as_app()->num_params() == fb->as_app()->num_params() &&
+                        fa->as_app()->num_params() + 1 == raw_l.size()) {
+                        bool exact = true;
+                        for (size_t i = 0; i < fa->as_app()->num_params(); ++i) {
+                            Term* nl = unwrap_annot(raw_l[i]);
+                            if (!is_app_named(nl, smtlib::NOT) || nl->as_app()->num_params() != 1) { exact = false; break; }
+                            Term *ea = nullptr, *eb = nullptr;
+                            if (!is_eq_pair(unwrap_annot(nl->as_app()->param(0)), ea, eb)) { exact = false; break; }
+                            Term* ai = unwrap_annot(fa->as_app()->param(i));
+                            Term* bi = unwrap_annot(fb->as_app()->param(i));
+                            if (ea != ai || eb != bi) { exact = false; break; }
+                        }
+                        if (exact) {
+                            std::string tid = "t" + std::to_string(next_t++);
+                            step_buf << "(step " << tid << " " << fmt_clause(raw_l) << " :rule eq_congruent)\n";
+                            ++stats.total_steps;
+                            ++stats.verified_rules;
+                            emitted_id = std::move(tid);
+                            node_emitted_lits = raw_l;
+                        }
+                    }
+                }
+            }
             if (emitted_id.empty() && rule == ResoluteRule::DISTINCT_MINUS) {
                 std::vector<Term*> raw_l = extract_raw_clause_lits(th, arg);
                 bool handled_bool_dist = false;
@@ -5291,7 +5375,8 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             emitted_raw_lits[node] = node_emitted_lits;
             if (rule == ResoluteRule::CONG || rule == ResoluteRule::TRANS ||
                 rule == ResoluteRule::SYMM || rule == ResoluteRule::REFL ||
-                rule == ResoluteRule::NOT_MINUS || rule == ResoluteRule::DISTINCT_MINUS) {
+                rule == ResoluteRule::NOT_MINUS || rule == ResoluteRule::DISTINCT_MINUS ||
+                rule == ResoluteRule::SELECTSTORE2) {
                 // Keep exact oriented/double-negated raw literals in `emitted_raw_lits`,
                 // while indexing normalized literals in `emitted_lits` for resolution matching.
                 std::vector<Term*> normed;
