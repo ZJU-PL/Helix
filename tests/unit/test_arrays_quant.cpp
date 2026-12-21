@@ -493,6 +493,88 @@ static void test_lia_bound_and_mbqi_regressions() {
     ++g_passed;
 }
 
+static void test_verit_trigger_selection() {
+    // 1. General trigger g(x) preferred over ground-specific f(x, 0) / f(x, a) (unsat via g(b) -> f(b, 0)).
+    CHECK(trim(run_smt2(R"(
+        (set-logic UF)
+        (declare-sort S 0)
+        (declare-fun f (S S) Bool)
+        (declare-fun g (S) Bool)
+        (declare-const a S)
+        (declare-const b S)
+        (assert (forall ((x S)) (=> (g x) (f x a))))
+        (assert (g b))
+        (assert (not (f b a)))
+        (check-sat)
+    )")) == "unsat");
+
+    // 2. Clean non-looping trigger Q(x) avoids looping trigger P(x) in `Q(x) /\ P(x) => P(s(x))`.
+    CHECK(trim(run_smt2(R"(
+        (set-logic UF)
+        (declare-sort S 0)
+        (declare-fun P (S) Bool)
+        (declare-fun Q (S) Bool)
+        (declare-fun s (S) S)
+        (declare-const c S)
+        (assert (forall ((x S)) (=> (and (Q x) (P x)) (P (s x)))))
+        (assert (Q c))
+        (assert (P c))
+        (assert (not (P (s c))))
+        (check-sat)
+    )")) == "unsat");
+
+    // 3. Standalone inductive rule P(x) => P(s(x)) retains forward chaining from P(c).
+    CHECK(trim(run_smt2(R"(
+        (set-logic UF)
+        (declare-sort S 0)
+        (declare-fun P (S) Bool)
+        (declare-fun s (S) S)
+        (declare-const c S)
+        (assert (forall ((x S)) (=> (P x) (P (s x)))))
+        (assert (P c))
+        (assert (not (P (s (s c)))))
+        (check-sat)
+    )")) == "unsat");
+
+    // 4. Arithmetic inductive rule P(x) => P(x + 1) retains forward chaining from P(0) (not beaten by P(x+1)).
+    CHECK(trim(run_smt2(R"(
+        (set-logic UFLIA)
+        (declare-fun P (Int) Bool)
+        (assert (forall ((x Int)) (=> (P x) (P (+ x 1)))))
+        (assert (P 0))
+        (assert (not (P 2)))
+        (check-sat)
+    )")) == "unsat");
+
+    // 5. Multi-pattern fallback covering 2 variables when no single trigger covers both.
+    CHECK(trim(run_smt2(R"(
+        (set-logic UF)
+        (declare-sort S 0)
+        (declare-fun P (S) Bool)
+        (declare-fun Q (S) Bool)
+        (declare-fun R (S S) Bool)
+        (declare-const c S)
+        (declare-const d S)
+        (assert (forall ((x S) (y S)) (=> (and (P x) (Q y)) (R x y))))
+        (assert (P c))
+        (assert (Q d))
+        (assert (not (R c d)))
+        (check-sat)
+    )")) == "unsat");
+
+    // 6. Nested forall joined by tidy_quantifiers + clean trigger yields exact sat/unsat.
+    CHECK(trim(run_smt2(R"(
+        (set-logic UFLIA)
+        (declare-fun f (Int Int) Int)
+        (assert (forall ((x Int)) (forall ((y Int)) (= (f x y) (f y x)))))
+        (assert (distinct (f 2 5) (f 5 2)))
+        (check-sat)
+    )")) == "unsat");
+
+    std::cout << "[PASS] test_verit_trigger_selection\n";
+    ++g_passed;
+}
+
 int main() {
     test_stratified_arrays();
     test_quant_rl_learner();
@@ -501,6 +583,7 @@ int main() {
     test_model_array_disambiguation_and_checked_eval();
     test_weak_eq_reason_hash_regression();
     test_lia_bound_and_mbqi_regressions();
+    test_verit_trigger_selection();
     std::cout << "All " << g_passed << " arrays/quant tests passed!\n";
     return 0;
 }

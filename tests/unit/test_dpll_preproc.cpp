@@ -680,6 +680,116 @@ static void test_deep_implication_clause_minimization() {
     ++g_passed;
 }
 
+static void test_tidy_quantifiers() {
+    using namespace helix;
+    Theory th(Logics::value_of("UFLIA"));
+    Sort* is = th.int_sort();
+    Sort* bs = th.bool_sort();
+    Sort* i1[1] = {is};
+    Sort* i2[2] = {is, is};
+    FunctionSymbol* P1 = th.declare_fun("P1", i1, bs);
+    FunctionSymbol* P2 = th.declare_fun("P2", i2, bs);
+    FunctionSymbol* Q1 = th.declare_fun("Q1", i1, bs);
+    TermVariable* x = th.create_term_variable("x", is);
+    TermVariable* y = th.create_term_variable("y", is);
+    TermVariable* a = th.create_term_variable("a", is);
+    TermVariable* b = th.create_term_variable("b", is);
+    Term* c0 = th.numeral(0, is);
+
+    auto v1 = [](TermVariable* p) { return std::array<TermVariable*, 1>{p}; };
+    auto v2 = [](TermVariable* p, TermVariable* q) { return std::array<TermVariable*, 2>{p, q}; };
+
+    // 1. qnt_rm_unused drops unused bound vars, and removes quantifier entirely when all unused.
+    {
+        auto xy = v2(x, y);
+        auto vx = v1(x);
+        std::vector<Term*> as{
+            th.forall(xy, th.term(P1, x)),
+            th.forall(vx, th.term(Q1, c0)),
+        };
+        CHECK(tidy_quantifiers(th, as));
+        CHECK(as.size() == 2);
+        CHECK(as[0]->is_quantified() && as[0]->as_quant()->variables().size() == 1);
+        CHECK(as[1] == th.term(Q1, c0));
+    }
+
+    // 2. qnt_join merges adjacent same-polarity quantifiers, does NOT merge forall/exists,
+    //    and handles shadowed variables cleanly without capture.
+    {
+        auto vx = v1(x);
+        auto vy = v1(y);
+        Term* nested_ff = th.forall(vx, th.forall(vy, th.term(P2, x, y)));
+        Term* nested_fe = th.forall(vx, th.exists(vy, th.term(P2, x, y)));
+        Term* shadowed_ff = th.forall(vx, th.forall(vx, th.term(P1, x)));
+        std::vector<Term*> as{nested_ff, nested_fe, shadowed_ff};
+        CHECK(tidy_quantifiers(th, as));
+        CHECK(as.size() == 3);
+        CHECK(as[0]->is_quantified() && as[0]->as_quant()->is_forall() &&
+              as[0]->as_quant()->variables().size() == 2);
+        CHECK(as[1]->is_quantified() && as[1]->as_quant()->is_forall() &&
+              as[1]->as_quant()->variables().size() == 1 &&
+              as[1]->as_quant()->subformula()->is_quantified() &&
+              as[1]->as_quant()->subformula()->as_quant()->is_exists());
+        CHECK(as[2]->is_quantified() && as[2]->as_quant()->is_forall() &&
+              as[2]->as_quant()->variables().size() == 1 &&
+              !as[2]->as_quant()->subformula()->is_quantified());
+    }
+
+    // 3. qnt_canon_rename alpha-canonicalizes in topological order and deduplicates assertions.
+    {
+        auto xy = v2(x, y);
+        auto ab = v2(a, b);
+        Term* f1 = th.forall(xy, th.term(P2, y, x));
+        Term* f2 = th.forall(ab, th.term(P2, b, a));
+        std::vector<Term*> as{f1, f2};
+        CHECK(tidy_quantifiers(th, as));
+        CHECK(as.size() == 1);
+        CHECK(as[0]->is_quantified() && as[0]->as_quant()->variables().size() == 2);
+        CHECK(as[0]->as_quant()->variables()[0]->name() == "@q0");
+        CHECK(as[0]->as_quant()->variables()[1]->name() == "@q1");
+    }
+
+    // 4. :pattern annotations are preserved untouched.
+    {
+        auto vx = v1(x);
+        Term* body = th.term(P1, x);
+        Annotation pat{":pattern", std::vector<Term*>{body}};
+        std::array<Annotation, 1> pats{pat};
+        Term* ann_body = th.annotated_term(pats, body);
+        Term* q_pat = th.forall(vx, ann_body);
+        std::vector<Term*> as{q_pat};
+        CHECK(!tidy_quantifiers(th, as));
+        CHECK(as[0] == q_pat);
+    }
+
+    // 5. End-to-end SMT-LIB check: nested forall joining (unlocks MBQI) and alpha-dup dedup.
+    CHECK(trim(run_smt2(R"(
+        (set-logic LIA)
+        (assert (forall ((x Int)) (forall ((y Int)) (>= (+ (* x x) (* y y)) 0))))
+        (check-sat)
+    )")) != "unsat");
+    CHECK(trim(run_smt2(R"(
+        (set-logic UFLIA)
+        (declare-fun P (Int Int) Bool)
+        (assert (forall ((x Int) (y Int)) (P y x)))
+        (assert (forall ((a Int) (b Int)) (P b a)))
+        (assert (not (P 3 7)))
+        (check-sat)
+    )")) == "unsat");
+    CHECK(trim(run_smt2(R"(
+        (set-logic UF)
+        (declare-sort S 0)
+        (declare-fun R (S S) Bool)
+        (declare-const c S)
+        (assert (forall ((x S)) (exists ((y S)) (R x y))))
+        (assert (not (exists ((z S)) (R c z))))
+        (check-sat)
+    )")) == "unsat");
+
+    std::cout << "[PASS] test_tidy_quantifiers\n";
+    ++g_passed;
+}
+
 int main() {
     test_truth_table3();
     test_dpll_binary_watches_and_pop();
@@ -691,6 +801,7 @@ int main() {
     test_pending_conflict_restart_regression();
     test_nia_bv_under_approx();
     test_deep_implication_clause_minimization();
+    test_tidy_quantifiers();
     std::cout << "All " << g_passed << " dpll/preproc tests passed!\n";
     return 0;
 }

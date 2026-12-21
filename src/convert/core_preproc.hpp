@@ -70,9 +70,18 @@ bool apply_conditional_definitions(Theory& th, std::vector<Term*>& assertions);
 // and emits progressive symmetry-breaking clauses.
 bool apply_symmetry_breaking(Theory& th, std::vector<Term*>& assertions);
 
+// Tidies quantified formulas (veriT qnt-tidy style):
+//   - drops unused bound variables (qnt_rm_unused),
+//   - joins adjacent same-polarity quantifiers (qnt_join),
+//   - alpha-canonicalizes bound variables in topological first-occurrence order (qnt_canon_rename),
+//   - deduplicates syntactically identical assertions.
+// Skips quantifiers carrying :pattern / :no-pattern annotations or let/match/lambda subterms.
+bool tidy_quantifiers(Theory& th, std::vector<Term*>& assertions);
+
 // Runs all safe level-0 core preprocessing passes in sequence.
 struct CorePreprocStats {
     size_t factored_disj = 0;
+    size_t tidied_quants = 0;
     size_t eliminated_vars = 0;
     size_t cond_defs = 0;
     size_t learned_eqs = 0;

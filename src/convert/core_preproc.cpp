@@ -1131,6 +1131,336 @@ bool apply_symmetry_breaking(Theory& th, std::vector<Term*>& assertions) {
     return true;
 }
 
+// ---------------------- tidy_quantifiers (qnt-tidy) ----------------------
+
+namespace {
+
+bool has_pattern_annot_shallow(const Term* t) noexcept {
+    if (!t || !t->is_annotated()) return false;
+    for (const auto& a : t->as_annot()->annotations()) {
+        if (a.key == ":pattern" || a.key == ":no-pattern") return true;
+    }
+    return false;
+}
+
+bool has_unsafe_quant_body_construct(const Term* root) {
+    std::unordered_set<const Term*> vis;
+    std::vector<const Term*> stk{root};
+    while (!stk.empty()) {
+        const Term* t = stk.back();
+        stk.pop_back();
+        if (!t || !vis.insert(t).second) continue;
+        if (t->is_let() || t->is_match() || t->is_lambda()) return true;
+        if (t->is_annotated()) {
+            if (has_pattern_annot_shallow(t)) return true;
+            stk.push_back(t->as_annot()->subterm());
+        } else if (t->is_quantified()) {
+            stk.push_back(t->as_quant()->subformula());
+        } else if (t->is_application()) {
+            for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+        }
+    }
+    return false;
+}
+
+Term* tidy_join_rm_unused(Theory& th, Term* root, size_t& out_changes) {
+    // Iterative post-order rewrite for qnt_rm_unused + qnt_join (skips Let/Match/Lambda/pattern).
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> memo;
+    struct Frame {
+        Term* node;
+        bool post;
+    };
+    std::vector<Frame> stk{{root, false}};
+    while (!stk.empty()) {
+        Frame fr = stk.back();
+        stk.pop_back();
+        Term* t = fr.node;
+        if (!t || memo.count(t)) continue;
+        if (t->is_constant() || t->is_variable() || t->is_let() || t->is_match() || t->is_lambda()) {
+            memo[t] = t;
+            continue;
+        }
+        if (t->is_annotated() && has_pattern_annot_shallow(t)) {
+            memo[t] = t;
+            continue;
+        }
+        if (!fr.post) {
+            stk.push_back({t, true});
+            if (t->is_annotated()) {
+                stk.push_back({t->as_annot()->subterm(), false});
+            } else if (t->is_quantified()) {
+                if (!has_pattern_annot_shallow(t->as_quant()->subformula())) {
+                    stk.push_back({t->as_quant()->subformula(), false});
+                }
+            } else if (t->is_application()) {
+                for (Term* p : t->as_app()->parameters()) stk.push_back({p, false});
+            }
+            continue;
+        }
+        if (t->is_annotated()) {
+            auto* an = t->as_annot();
+            Term* ns = memo.at(an->subterm());
+            memo[t] = (ns == an->subterm()) ? t : th.annotated_term(an->annotations(), ns);
+            continue;
+        }
+        if (t->is_application()) {
+            auto* app = t->as_app();
+            bool ch = false;
+            std::vector<Term*> nps;
+            nps.reserve(app->num_params());
+            for (Term* p : app->parameters()) {
+                Term* np = memo.at(p);
+                if (np != p) ch = true;
+                nps.push_back(np);
+            }
+            memo[t] = ch ? th.term(app->function(), nps) : t;
+            continue;
+        }
+        if (t->is_quantified()) {
+            auto* q = t->as_quant();
+            if (has_pattern_annot_shallow(q->subformula())) {
+                memo[t] = t;
+                continue;
+            }
+            Term* body = memo.at(q->subformula());
+            // qnt_rm_unused: drop bound vars not occurring free in body (and deduplicate).
+            std::unordered_set<TermVariable*> fvs(body->free_vars().begin(), body->free_vars().end());
+            std::vector<TermVariable*> kept;
+            std::unordered_set<TermVariable*> seen_v;
+            kept.reserve(q->variables().size());
+            bool dropped = false;
+            for (TermVariable* v : q->variables()) {
+                if (fvs.count(v) && seen_v.insert(v).second) kept.push_back(v);
+                else dropped = true;
+            }
+            if (dropped) ++out_changes;
+            if (kept.empty()) {
+                memo[t] = body;
+                continue;
+            }
+            // qnt_join: merge adjacent same-polarity quantifiers (capture-free because any
+            // shadowed outer var is not free in body and was already dropped above).
+            if (body->is_quantified() &&
+                body->as_quant()->quantifier() == q->quantifier() &&
+                !has_pattern_annot_shallow(body->as_quant()->subformula())) {
+                auto* inner = body->as_quant();
+                bool overlap = false;
+                for (TermVariable* iv : inner->variables()) {
+                    if (seen_v.count(iv)) { overlap = true; break; }
+                }
+                if (!overlap) {
+                    kept.insert(kept.end(), inner->variables().begin(), inner->variables().end());
+                    body = inner->subformula();
+                    ++out_changes;
+                }
+            }
+            if (!dropped && body == q->subformula()) {
+                memo[t] = t;
+            } else {
+                memo[t] = q->is_forall()
+                              ? static_cast<Term*>(th.forall(kept, body))
+                              : static_cast<Term*>(th.exists(kept, body));
+            }
+            continue;
+        }
+        memo[t] = t;
+    }
+    return memo.at(root);
+}
+
+void collect_var_order(Term* root,
+                       const std::unordered_set<TermVariable*>& target,
+                       std::vector<TermVariable*>& out_order,
+                       std::unordered_set<TermVariable*>& out_seen) {
+    // Iterative pre-order walk matching veriT qnt_canon_rename topological ordering.
+    struct Frame {
+        Term* t;
+        std::vector<TermVariable*> unshadow;
+    };
+    std::unordered_set<TermVariable*> shadowed;
+    std::vector<Frame> stk;
+    stk.push_back({root, {}});
+    while (!stk.empty()) {
+        if (!stk.back().t) {
+            for (TermVariable* v : stk.back().unshadow) shadowed.erase(v);
+            stk.pop_back();
+            continue;
+        }
+        Term* t = stk.back().t;
+        stk.back().t = nullptr;
+        if (t->is_variable()) {
+            TermVariable* tv = t->as_var();
+            if (target.count(tv) && !shadowed.count(tv) && out_seen.insert(tv).second) {
+                out_order.push_back(tv);
+            }
+        } else if (t->is_annotated()) {
+            stk.push_back({t->as_annot()->subterm(), {}});
+        } else if (t->is_quantified()) {
+            auto* q = t->as_quant();
+            std::vector<TermVariable*> added;
+            for (TermVariable* bv : q->variables()) {
+                if (target.count(bv) && shadowed.insert(bv).second) added.push_back(bv);
+            }
+            stk.push_back({q->subformula(), std::move(added)});
+        } else if (t->is_application()) {
+            const auto& params = t->as_app()->parameters();
+            for (size_t i = params.size(); i > 0; --i) {
+                stk.push_back({params[i - 1], {}});
+            }
+        }
+    }
+}
+
+Term* tidy_canon_quant(Theory& th, Term* t, uint32_t depth, uint32_t app_depth,
+                       const std::unordered_set<const Term*>& has_q, size_t& out_changes) {
+    if (!t || depth > 64 || app_depth > 256 || !has_q.count(t)) return t;
+    if (t->is_constant() || t->is_variable() || t->is_let() || t->is_match() || t->is_lambda()) return t;
+    if (t->is_annotated()) {
+        if (has_pattern_annot_shallow(t)) return t;
+        Term* ns = tidy_canon_quant(th, t->as_annot()->subterm(), depth, app_depth + 1, has_q, out_changes);
+        return (ns == t->as_annot()->subterm()) ? t : th.annotated_term(t->as_annot()->annotations(), ns);
+    }
+    if (t->is_application()) {
+        auto* app = t->as_app();
+        bool ch = false;
+        std::vector<Term*> nps;
+        nps.reserve(app->num_params());
+        for (Term* p : app->parameters()) {
+            Term* np = tidy_canon_quant(th, p, depth, app_depth + 1, has_q, out_changes);
+            if (np != p) ch = true;
+            nps.push_back(np);
+        }
+        return ch ? th.term(app->function(), nps) : t;
+    }
+    if (t->is_quantified()) {
+        auto* q = t->as_quant();
+        if (has_unsafe_quant_body_construct(q->subformula())) return t;
+        std::unordered_set<TermVariable*> target(q->variables().begin(), q->variables().end());
+        std::vector<TermVariable*> ordered;
+        std::unordered_set<TermVariable*> seen;
+        collect_var_order(q->subformula(), target, ordered, seen);
+        for (TermVariable* v : q->variables()) {
+            if (seen.insert(v).second) ordered.push_back(v);
+        }
+        // Guard against colliding with any already-free variable sharing a canonical name.
+        std::unordered_set<std::string_view> free_names;
+        for (TermVariable* fv : q->free_vars()) free_names.insert(fv->name());
+        std::vector<TermVariable*> new_vars;
+        new_vars.reserve(ordered.size());
+        std::unordered_map<TermVariable*, Term*> subst;
+        bool same_as_orig = (ordered.size() == q->variables().size());
+        for (size_t i = 0; i < ordered.size(); ++i) {
+            std::string cname = "@q" + std::to_string(depth + static_cast<uint32_t>(i));
+            if (free_names.count(cname)) return t;
+            TermVariable* nv = th.create_term_variable(cname, ordered[i]->sort());
+            new_vars.push_back(nv);
+            if (nv != ordered[i]) subst[ordered[i]] = nv;
+            if (i < q->variables().size() && nv != q->variables()[i]) same_as_orig = false;
+        }
+        Term* renamed_body = subst.empty() ? q->subformula() : substitute_term(th, q->subformula(), subst);
+        Term* canon_body = renamed_body;
+        if (has_q.count(q->subformula())) {
+            std::unordered_set<const Term*> inner_has_q;
+            std::unordered_set<const Term*> vis;
+            struct QFrame { const Term* n; bool post; };
+            std::vector<QFrame> stk{{renamed_body, false}};
+            while (!stk.empty()) {
+                QFrame fr = stk.back();
+                stk.pop_back();
+                if (!fr.n) continue;
+                if (!fr.post) {
+                    if (!vis.insert(fr.n).second) continue;
+                    stk.push_back({fr.n, true});
+                    if (fr.n->is_annotated()) stk.push_back({fr.n->as_annot()->subterm(), false});
+                    else if (fr.n->is_quantified()) stk.push_back({fr.n->as_quant()->subformula(), false});
+                    else if (fr.n->is_application()) {
+                        for (Term* p : fr.n->as_app()->parameters()) stk.push_back({p, false});
+                    }
+                } else {
+                    bool qf = fr.n->is_quantified();
+                    if (!qf && fr.n->is_annotated()) qf = inner_has_q.count(fr.n->as_annot()->subterm()) > 0;
+                    else if (!qf && fr.n->is_application()) {
+                        for (Term* p : fr.n->as_app()->parameters()) {
+                            if (inner_has_q.count(p)) { qf = true; break; }
+                        }
+                    }
+                    if (qf) inner_has_q.insert(fr.n);
+                }
+            }
+            canon_body = tidy_canon_quant(th, renamed_body,
+                                          depth + static_cast<uint32_t>(new_vars.size()),
+                                          0, inner_has_q, out_changes);
+        }
+        if (same_as_orig && canon_body == q->subformula()) return t;
+        ++out_changes;
+        return q->is_forall()
+                   ? static_cast<Term*>(th.forall(new_vars, canon_body))
+                   : static_cast<Term*>(th.exists(new_vars, canon_body));
+    }
+    return t;
+}
+
+void collect_has_quant(const Term* root, std::unordered_set<const Term*>& out_has_q) {
+    std::unordered_set<const Term*> vis;
+    struct Frame { const Term* n; bool post; };
+    std::vector<Frame> stk{{root, false}};
+    while (!stk.empty()) {
+        Frame fr = stk.back();
+        stk.pop_back();
+        if (!fr.n) continue;
+        if (!fr.post) {
+            if (!vis.insert(fr.n).second) continue;
+            stk.push_back({fr.n, true});
+            if (fr.n->is_annotated()) stk.push_back({fr.n->as_annot()->subterm(), false});
+            else if (fr.n->is_quantified()) stk.push_back({fr.n->as_quant()->subformula(), false});
+            else if (fr.n->is_application()) {
+                for (Term* p : fr.n->as_app()->parameters()) stk.push_back({p, false});
+            }
+        } else {
+            bool qf = fr.n->is_quantified();
+            if (!qf && fr.n->is_annotated()) qf = out_has_q.count(fr.n->as_annot()->subterm()) > 0;
+            else if (!qf && fr.n->is_application()) {
+                for (Term* p : fr.n->as_app()->parameters()) {
+                    if (out_has_q.count(p)) { qf = true; break; }
+                }
+            }
+            if (qf) out_has_q.insert(fr.n);
+        }
+    }
+}
+
+} // namespace
+
+bool tidy_quantifiers(Theory& th, std::vector<Term*>& assertions) {
+    size_t changes = 0;
+    bool any_quant = false;
+    for (Term* a : assertions) {
+        if (has_quant_or_match(a)) { any_quant = true; break; }
+    }
+    if (!any_quant) return false;
+    for (Term*& a : assertions) {
+        if (!has_quant_or_match(a)) continue;
+        Term* joined = tidy_join_rm_unused(th, a, changes);
+        std::unordered_set<const Term*> has_q;
+        collect_has_quant(joined, has_q);
+        Term* canon = tidy_canon_quant(th, joined, 0, 0, has_q, changes);
+        if (canon != a) {
+            a = canon;
+            if (changes == 0) ++changes;
+        }
+    }
+    // Deduplicate syntactically identical assertions produced by alpha-canonization.
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+    std::vector<Term*> dedup;
+    dedup.reserve(assertions.size());
+    for (Term* a : assertions) {
+        if (seen.insert(a).second) dedup.push_back(a);
+        else ++changes;
+    }
+    if (dedup.size() != assertions.size()) assertions.swap(dedup);
+    return changes > 0;
+}
+
 // ---------------------- run_core_preproc ----------------------
 
 CorePreprocStats run_core_preproc(Theory& th,
@@ -1144,6 +1474,10 @@ CorePreprocStats run_core_preproc(Theory& th,
         for (Term*& a : assertions) {
             a = expand_definitions(th, a);
         }
+    }
+    // 0b. Tidy quantified formulas (qnt_rm_unused + qnt_join + qnt_canon_rename + dedup).
+    if (tidy_quantifiers(th, assertions)) {
+        ++stats.tidied_quants;
     }
     // 1. Common conjunct factoring
     for (Term*& a : assertions) {

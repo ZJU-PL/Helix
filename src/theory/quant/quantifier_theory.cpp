@@ -421,9 +421,31 @@ void QuantifierTheory::register_quantified(Literal guard_lit, QuantifiedFormula*
 }
 
 void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
+    // veriT-inspired trigger selection (--triggers-sel-rm-specific / --triggers-new):
+    //   1. Collect all eligible inner and outer trigger candidates (not stopping at the first max app).
+    //   2. Score each candidate by matching-loop risk, theory/ite args, ground specificity, non-var args,
+    //      AST size, and depth.
+    //   3. Drop overly specific or looping single triggers when cleaner full-coverage triggers exist,
+    //      and skip strict super-patterns of an already selected equally clean single trigger.
+    //   4. When no single trigger covers all qvars, build up to 2 ranked greedy multi-patterns.
     std::unordered_set<TermVariable*> qvars(qe.vars.begin(), qe.vars.end());
     std::vector<Term*> candidates;
     std::unordered_set<Term*> seen_cand;
+    std::unordered_map<FunctionSymbol*, std::vector<Term*>> head_occs;
+
+    auto is_trigger_head = [](FunctionSymbol* fn) -> bool {
+        std::string_view nm = fn->name();
+        return fn->is_uninterpreted() || nm == "select" || nm == "store" ||
+               fn->is_constructor() || fn->is_selector();
+    };
+    auto is_theory_op = [](FunctionSymbol* fn) -> bool {
+        std::string_view nm = fn->name();
+        return nm == smtlib::PLUS || nm == smtlib::MINUS || nm == smtlib::MUL ||
+               nm == smtlib::DIV || nm == smtlib::MOD || nm == smtlib::DIVIDE ||
+               nm == smtlib::ABS || nm == smtlib::TO_INT || nm == smtlib::TO_REAL ||
+               nm == smtlib::ITE;
+    };
+
     std::function<void(Term*, std::unordered_set<TermVariable*>&)> collect =
         [&](Term* t, std::unordered_set<TermVariable*>& shadowed) {
             if (!t) return;
@@ -437,47 +459,207 @@ void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
                 for (TermVariable* bv : added) shadowed.erase(bv);
                 return;
             }
+            if (t->is_annotated()) {
+                collect(t->as_annot()->subterm(), shadowed);
+                return;
+            }
             if (!t->is_application()) return;
             auto* app = t->as_app();
             FunctionSymbol* fn = app->function();
-            if ((fn->is_uninterpreted() || fn->name() == "select" || fn->name() == "store" || fn->is_constructor() || fn->is_selector()) &&
-                app->num_params() > 0) {
+            if (is_trigger_head(fn) && app->num_params() > 0) {
                 bool has_qvar = false, has_shadow = false;
                 for (TermVariable* fv : t->free_vars()) {
                     if (shadowed.count(fv)) { has_shadow = true; break; }
                     if (qvars.count(fv)) has_qvar = true;
                 }
                 if (has_qvar && !has_shadow) {
-                    if (seen_cand.insert(t).second) candidates.push_back(t);
-                    return; // prefer maximal pattern applications
+                    if (seen_cand.insert(t).second && candidates.size() < 96) {
+                        candidates.push_back(t);
+                        head_occs[fn].push_back(t);
+                    }
                 }
             }
             for (Term* p : app->parameters()) collect(p, shadowed);
         };
     std::unordered_set<TermVariable*> shadowed;
     collect(qe.body, shadowed);
-    // Check if a single candidate covers all qvars
-    for (Term* c : candidates) {
-        size_t cov = 0;
-        for (TermVariable* fv : c->free_vars()) if (qvars.count(fv)) ++cov;
-        if (cov == qvars.size()) {
-            qe.patterns.push_back({c});
+    if (candidates.empty()) return;
+
+    auto contains_var = [](Term* root, TermVariable* tv) -> bool {
+        for (TermVariable* fv : root->free_vars()) {
+            if (fv == tv) return true;
         }
+        return false;
+    };
+    auto contains_subterm = [](Term* root, Term* needle) -> bool {
+        if (root == needle) return true;
+        std::vector<Term*> st{root};
+        std::unordered_set<Term*> vis;
+        while (!st.empty()) {
+            Term* cur = st.back();
+            st.pop_back();
+            if (!cur || !vis.insert(cur).second) continue;
+            if (cur == needle) return true;
+            if (cur->is_application()) {
+                for (Term* p : cur->as_app()->parameters()) st.push_back(p);
+            }
+        }
+        return false;
+    };
+
+    struct CandInfo {
+        Term* term;
+        size_t cov = 0;
+        bool is_dt_op = false;
+        bool loops = false;
+        bool has_theory_arg = false;
+        size_t ground_subterms = 0;
+        size_t non_var_args = 0;
+        size_t ast_size = 0;
+        size_t depth = 0;
+        bool has_qvar_in_sub(Term* s, const std::unordered_set<TermVariable*>& qv) const {
+            (void)this;
+            for (TermVariable* fv : s->free_vars()) if (qv.count(fv)) return true;
+            return false;
+        }
+    };
+
+    auto score_cand = [&](Term* t) -> CandInfo {
+        CandInfo info;
+        info.term = t;
+        for (TermVariable* fv : t->free_vars()) {
+            if (qvars.count(fv)) ++info.cov;
+        }
+        auto* app = t->as_app();
+        FunctionSymbol* hfn = app->function();
+        info.is_dt_op = hfn->is_constructor() || hfn->is_selector();
+        for (Term* p : app->parameters()) {
+            if (!(p->is_variable() && qvars.count(p->as_var()))) ++info.non_var_args;
+        }
+        std::function<size_t(Term*)> walk = [&](Term* cur) -> size_t {
+            ++info.ast_size;
+            if (!info.has_qvar_in_sub(cur, qvars)) {
+                ++info.ground_subterms;
+                return 1;
+            }
+            if (!cur->is_application()) return 1;
+            auto* ca = cur->as_app();
+            if (cur != t && is_theory_op(ca->function())) info.has_theory_arg = true;
+            size_t max_d = 0;
+            for (Term* p : ca->parameters()) max_d = std::max(max_d, walk(p));
+            return max_d + 1;
+        };
+        info.depth = walk(t);
+        // Simple direct matching-loop check: another f(...) in qe.body grows a bare qvar arg of f(...).
+        auto it = head_occs.find(app->function());
+        if (it != head_occs.end()) {
+            for (Term* other : it->second) {
+                if (other == t || !other->is_application()) continue;
+                auto* oa = other->as_app();
+                if (oa->num_params() != app->num_params()) continue;
+                bool matched_any = false;
+                for (uint32_t k = 0; k < app->num_params(); ++k) {
+                    Term* tk = app->param(k);
+                    Term* ok = oa->param(k);
+                    if (tk->is_variable() && qvars.count(tk->as_var()) && ok != tk && contains_var(ok, tk->as_var())) {
+                        matched_any = true;
+                        break;
+                    }
+                }
+                if (matched_any) { info.loops = true; break; }
+            }
+        }
+        return info;
+    };
+
+    std::vector<CandInfo> scored;
+    scored.reserve(candidates.size());
+    for (Term* c : candidates) scored.push_back(score_cand(c));
+
+    // 1. Single-trigger candidates covering all qvars.
+    std::vector<CandInfo> singles;
+    for (const auto& ci : scored) {
+        if (ci.cov == qvars.size()) singles.push_back(ci);
     }
-    // Otherwise greedily build a multi-pattern covering all qvars
-    if (qe.patterns.empty() && !candidates.empty()) {
+    if (!singles.empty()) {
+        std::sort(singles.begin(), singles.end(), [](const CandInfo& a, const CandInfo& b) {
+            if (a.is_dt_op != b.is_dt_op) return a.is_dt_op < b.is_dt_op;
+            if (a.has_theory_arg != b.has_theory_arg) return a.has_theory_arg < b.has_theory_arg;
+            if (a.loops != b.loops) return a.loops < b.loops;
+            if (a.ground_subterms != b.ground_subterms) return a.ground_subterms < b.ground_subterms;
+            if (a.non_var_args != b.non_var_args) return a.non_var_args < b.non_var_args;
+            if (a.ast_size != b.ast_size) return a.ast_size < b.ast_size;
+            if (a.depth != b.depth) return a.depth < b.depth;
+            return a.term->id() < b.term->id();
+        });
+        const CandInfo& best = singles.front();
+        std::vector<CandInfo> selected;
+        for (const auto& ci : singles) {
+            // --triggers-sel-rm-specific: prefer UF/array heads over datatype constructors/selectors,
+            // and drop looping / theory / overly-specific triggers when cleaner UF/array ones exist.
+            // Only suppress a looping trigger when a clean bare-variable non-looping alternative exists,
+            // preserving forward chaining for standalone inductive rules like `P(x) => P(s(x))`.
+            if (!best.is_dt_op && ci.is_dt_op) continue;
+            if (!best.has_theory_arg && ci.has_theory_arg) continue;
+            if (!best.loops && !best.has_theory_arg && !best.is_dt_op &&
+                best.non_var_args == 0 && ci.loops) continue;
+            if (best.ground_subterms == 0 && ci.ground_subterms > 0) continue;
+            bool wraps_selected = false;
+            for (const auto& prev : selected) {
+                if (prev.is_dt_op <= ci.is_dt_op &&
+                    prev.loops <= ci.loops && prev.ground_subterms <= ci.ground_subterms &&
+                    contains_subterm(ci.term, prev.term)) {
+                    wraps_selected = true;
+                    break;
+                }
+            }
+            if (wraps_selected) continue;
+            selected.push_back(ci);
+            qe.patterns.push_back({ci.term});
+            if (selected.size() >= 4) break;
+        }
+        return;
+    }
+
+    // 2. Multi-pattern fallback: build up to 2 ranked greedy covering multi-patterns.
+    std::sort(scored.begin(), scored.end(), [](const CandInfo& a, const CandInfo& b) {
+        if (a.is_dt_op != b.is_dt_op) return a.is_dt_op < b.is_dt_op;
+        if (a.has_theory_arg != b.has_theory_arg) return a.has_theory_arg < b.has_theory_arg;
+        if (a.loops != b.loops) return a.loops < b.loops;
+        if (a.ground_subterms != b.ground_subterms) return a.ground_subterms < b.ground_subterms;
+        if (a.cov != b.cov) return a.cov > b.cov;
+        if (a.non_var_args != b.non_var_args) return a.non_var_args < b.non_var_args;
+        if (a.ast_size != b.ast_size) return a.ast_size < b.ast_size;
+        if (a.depth != b.depth) return a.depth < b.depth;
+        return a.term->id() < b.term->id();
+    });
+    Term* skip_first = nullptr;
+    for (int attempt = 0; attempt < 2; ++attempt) {
         std::vector<Term*> multi;
         std::unordered_set<TermVariable*> covered;
-        for (Term* c : candidates) {
+        Term* picked_first = nullptr;
+        for (const auto& ci : scored) {
+            if (attempt == 1 && ci.term == skip_first) continue;
             bool adds = false;
-            for (TermVariable* fv : c->free_vars()) {
+            for (TermVariable* fv : ci.term->free_vars()) {
                 if (qvars.count(fv) && covered.insert(fv).second) adds = true;
             }
-            if (adds) multi.push_back(c);
+            if (adds) {
+                if (!picked_first) picked_first = ci.term;
+                multi.push_back(ci.term);
+            }
             if (covered.size() == qvars.size()) break;
         }
         if (covered.size() == qvars.size()) {
-            qe.patterns.push_back(std::move(multi));
+            bool dup = false;
+            for (const auto& ep : qe.patterns) {
+                if (ep == multi) { dup = true; break; }
+            }
+            if (!dup) qe.patterns.push_back(std::move(multi));
+            if (attempt == 0) skip_first = picked_first;
+            else break;
+        } else {
+            break;
         }
     }
 }
