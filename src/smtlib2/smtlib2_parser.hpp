@@ -3,8 +3,12 @@
 #include "logic/script.hpp"
 #include "option/option_map.hpp"
 #include "smtlib2/sexpr.hpp"
+#include "util/hash_utils.hpp"
 
+#include <array>
+#include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -32,51 +36,82 @@ private:
 
     struct Token {
         TokKind kind = TokKind::Eof;
-        std::string text;
         bool quoted_symbol = false;
         uint32_t line = 1;
+        std::string text;
     };
 
-    // Fast lexer over an in-memory buffer
+    // Streaming lexer supporting in-memory string_view, buffered file/stream reads,
+    // and lazy unbuffered reads for interactive stdin pipes.
     class Lexer {
     public:
-        explicit Lexer(std::string_view src) : src_(src) {}
-        Token peek();
-        Token next();
+        static constexpr size_t kStreamBufSize = 65536;
+        static constexpr size_t kLookaheadCap = 4;
+
+        explicit Lexer(std::string_view src);
+        Lexer(std::istream& in, bool interactive);
+
+        Lexer(const Lexer&) = delete;
+        Lexer& operator=(const Lexer&) = delete;
+
+        // k < kLookaheadCap (typically 0, 1, or 2). Returned reference stays valid
+        // until the token is consumed by next() or skip_to_sync().
+        const Token& peek(size_t k = 0);
+        // Returned reference stays valid until the next call to next() or skip_to_sync().
+        const Token& next();
         uint32_t line() const noexcept { return line_; }
         void reset_depth() noexcept { paren_depth_ = 0; }
         void skip_to_sync();
 
     private:
-        Token read_token();
+        int peek_char();
+        int consume_char();
+        void fill_buffer();
+        void read_token_into(Token& tok);
         void skip_ws_and_comments();
-        std::string_view src_;
-        size_t pos_ = 0;
+
+        std::istream* stream_ = nullptr;
+        bool interactive_ = false;
+        bool at_eof_ = false;
+        bool have_ch_ = false;
+        int cur_ch_ = -1;
+
+        const char* data_ = nullptr;
+        size_t bpos_ = 0;
+        size_t bend_ = 0;
+        std::vector<char> buf_;
+
         uint32_t line_ = 1;
         int paren_depth_ = 0;
-        bool has_peek_ = false;
-        Token peek_tok_;
+
+        std::array<Token, kLookaheadCap> slots_{};
+        uint8_t head_ = 0;
+        uint8_t count_ = 0;
+        Token cur_tok_{};
     };
 
+    static std::string_view token_display(const Token& t) noexcept;
+
     void run_lexer(Lexer& lex, const std::string& filename);
-    void parse_command(Lexer& lex, const std::string& filename);
     void expect(Lexer& lex, TokKind k, const char* what);
     std::string expect_symbol(Lexer& lex, const char* what);
+    std::string_view expect_symbol_view(Lexer& lex, const char* what);
 
-    // Sort / Term parsing
+    // Sort / Term parsing (all iterative over shared stacks)
     Sort* parse_sort(Lexer& lex, const std::unordered_map<std::string, Sort*>& sort_params);
-    Sort* resolve_sort_app(const std::string& name, const std::vector<std::string>& indices,
-                           const std::vector<Sort*>& args,
+    Sort* resolve_sort_app(std::string_view name,
+                           std::span<const std::string> indices,
+                           std::span<Sort* const> args,
                            const std::unordered_map<std::string, Sort*>& sort_params);
     Term* parse_term(Lexer& lex);
-    Term* parse_term_list_head(Lexer& lex);
-    Term* parse_qual_identifier_app(Lexer& lex, const std::vector<Term*>& args);
+    Term* parse_standalone_qualified_term(Lexer& lex, bool is_as);
     std::vector<TermVariable*> parse_sorted_var_list(Lexer& lex,
         const std::unordered_map<std::string, Sort*>& sort_params = {});
     SExpr parse_sexpr(Lexer& lex);
     std::string parse_attr_value_string(Lexer& lex);
     void parse_identifier(Lexer& lex, std::string& name, std::vector<std::string>& indices);
-    void parse_qual_identifier(Lexer& lex, std::string& name, std::vector<std::string>& indices, Sort*& as_sort);
+    void parse_identifier_to_stack(Lexer& lex, std::string_view& name, size_t indices_pos);
+    void parse_qual_identifier_to_stack(Lexer& lex, std::string_view& name, size_t indices_pos, Sort*& as_sort);
 
     // Interpolation partition tree parser
     void parse_partition_node(Lexer& lex, std::vector<Term*>& partition,
@@ -88,11 +123,15 @@ private:
     void print_unsupported();
     std::ostream& out_stream();
 
-    // Scoped local bindings for let/forall/exists/lambda/match
+    // Trail-backed scoped local bindings for let/forall/exists/lambda/match
+    struct VarTrailEntry {
+        std::string_view name;
+        Term* prev = nullptr;
+    };
     void push_var_scope();
     void pop_var_scope();
-    void bind_var(const std::string& name, Term* t);
-    Term* lookup_local_var(const std::string& name) const;
+    void bind_var(std::string_view name, Term* t);
+    Term* lookup_local_var(std::string_view name) const noexcept;
 
     Script& script_;
     OptionMap& options_;
@@ -101,13 +140,23 @@ private:
     bool had_error_ = false;
     std::string current_dir_;
 
-    std::unordered_map<std::string, std::vector<Term*>> var_bindings_;
-    std::vector<std::vector<std::string>> scope_vars_;
-    std::vector<std::pair<std::string, Term*>> named_terms_; // for push/pop
-    std::vector<size_t> named_marks_;
-    std::unordered_map<std::string, Term*> named_map_;
-    std::unordered_map<std::string, std::pair<std::vector<Sort*>, Sort*>> dummy_;
-    std::unordered_map<std::string, std::string> sort_macros_;
+    std::unordered_map<std::string_view, Term*, TransparentStringHash, std::equal_to<>> var_bindings_;
+    std::vector<VarTrailEntry> var_trail_;
+    std::vector<size_t> var_marks_;
+
+    // Reusable flat stacks for iterative parse_term()
+    std::vector<Term*> term_args_stack_;
+    std::vector<TermVariable*> term_vars_stack_;
+    std::vector<std::string> term_indices_stack_;
+    std::vector<std::string_view> term_idx_sv_scratch_;
+    std::vector<Annotation> term_annots_stack_;
+    std::vector<std::vector<Term*>> term_patterns_stack_;
+    std::vector<Term*> term_cur_pat_stack_;
+    std::vector<MatchTerm::Case> term_match_cases_stack_;
+
+    // Reusable flat stack for iterative parse_sort()
+    std::vector<Sort*> sort_args_stack_;
+    std::vector<std::string_view> sort_idx_sv_scratch_;
 };
 
 } // namespace helix
