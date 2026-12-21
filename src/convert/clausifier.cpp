@@ -1091,8 +1091,79 @@ Literal Clausifier::get_literal(Term* f, bool need_pos, bool need_neg, const Sou
     auto ps = app->parameters();
 
     if (name == smtlib::NOT && ps.size() == 1) {
-        return get_literal(ps[0], need_neg, need_pos, source).negate();
+        bool neg_flip = true;
+        Term* inner = ps[0];
+        while (inner->is_application() && inner->as_app()->function()->name() == smtlib::NOT &&
+               inner->as_app()->num_params() == 1) {
+            neg_flip = !neg_flip;
+            inner = inner->as_app()->param(0);
+        }
+        Literal inner_lit = neg_flip
+            ? get_literal(inner, need_neg, need_pos, source).negate()
+            : get_literal(inner, need_pos, need_neg, source);
+        return inner_lit;
     }
+    static thread_local uint32_t g_get_lit_depth = 0;
+    struct GetLitDepthGuard {
+        uint32_t& d;
+        uint32_t saved;
+        explicit GetLitDepthGuard(uint32_t& x) : d(x), saved(x) { ++d; }
+        ~GetLitDepthGuard() { d = saved; }
+    };
+    auto is_bool_connective = [](Term* t) -> bool {
+        if (!t || !t->is_application()) return false;
+        auto* a = t->as_app();
+        std::string_view n = a->function()->name();
+        auto ap = a->parameters();
+        if (n == smtlib::NOT && ap.size() == 1) return true;
+        if (n == smtlib::AND || n == smtlib::OR) return !ap.empty();
+        if (n == smtlib::IMPLIES && ap.size() >= 2) return true;
+        if (n == smtlib::XOR && ap.size() == 2) return true;
+        if (n == smtlib::ITE && ap.size() == 3) return true;
+        if (n == smtlib::EQUALS && ap.size() == 2 && ap[0]->sort()->is_bool_sort()) {
+            auto is_cc_b = [](Term* u) noexcept {
+                return u->is_application() &&
+                       (u->as_app()->function()->name() == smtlib::SELECT ||
+                        u->as_app()->function()->is_uninterpreted());
+            };
+            return !is_cc_b(ap[0]) && !is_cc_b(ap[1]);
+        }
+        return false;
+    };
+    if (g_get_lit_depth >= 64 && is_bool_connective(f)) {
+        // Iteratively pre-encode deep Boolean DAGs bottom-up so recursive
+        // try_encode_cached_gate/define_proxy hits lit_cache_ in O(1) depth.
+        std::vector<Term*> post;
+        std::unordered_set<Term*> vis;
+        std::vector<std::pair<Term*, bool>> st;
+        st.emplace_back(f, false);
+        while (!st.empty()) {
+            auto [cur, exit] = st.back();
+            st.pop_back();
+            if (!cur) continue;
+            if (exit) {
+                post.push_back(cur);
+                continue;
+            }
+            if (!vis.insert(cur).second) continue;
+            auto df_it = def_flags_.find(cur);
+            if (lit_cache_.count(cur) && df_it != def_flags_.end() && (df_it->second & 3u) == 3u) {
+                continue;
+            }
+            if (!is_bool_connective(cur)) continue;
+            st.emplace_back(cur, true);
+            for (Term* sub : cur->as_app()->parameters()) {
+                if (!vis.count(sub)) st.emplace_back(sub, false);
+            }
+        }
+        uint32_t saved_depth = g_get_lit_depth;
+        g_get_lit_depth = 0;
+        for (Term* node : post) {
+            (void)get_literal(node, true, true, source);
+        }
+        g_get_lit_depth = saved_depth;
+    }
+    GetLitDepthGuard depth_guard(g_get_lit_depth);
     if (!engine_.is_proof_generation_enabled() && !engine_.is_unsat_core_enabled()) {
         Literal cached_gate;
         if (try_encode_cached_gate(f, need_pos, need_neg, source, cached_gate)) {
@@ -1523,6 +1594,25 @@ Literal Clausifier::lookup_or_emit_gate(Term* orig, GateOp op, std::vector<Liter
 bool Clausifier::try_encode_cached_gate(Term* f, bool need_pos, bool need_neg,
                                         const SourceAnnotation* source, Literal& out_lit) {
     if (!f->is_application()) return false;
+    uint8_t req = static_cast<uint8_t>((need_pos ? 1u : 0u) | (need_neg ? 2u : 0u));
+    if (auto lit_it = lit_cache_.find(f); lit_it != lit_cache_.end()) {
+        auto df_it = def_flags_.find(f);
+        if (df_it != def_flags_.end() && (df_it->second & req) == req) {
+            out_lit = lit_it->second;
+            return true;
+        }
+    }
+    auto record_gate_lit = [&](Literal res) {
+        if (lit_cache_.find(f) == lit_cache_.end()) {
+            lit_cache_[f] = res;
+            lit_cache_order_.push_back(f);
+        }
+        uint8_t& flags = def_flags_[f];
+        if ((flags & req) != req) {
+            def_flags_undo_.emplace_back(f, flags);
+            flags |= req;
+        }
+    };
     auto* app = f->as_app();
     std::string_view name = app->function()->name();
     auto ps = app->parameters();
@@ -1568,10 +1658,7 @@ bool Clausifier::try_encode_cached_gate(Term* f, bool need_pos, bool need_neg,
         lits.reserve(ps.size());
         for (Term* sub : ps) lits.push_back(get_literal(sub, need_pos, need_neg, source));
         out_lit = canon_and(std::move(lits), false);
-        if (lit_cache_.find(f) == lit_cache_.end()) {
-            lit_cache_[f] = out_lit;
-            lit_cache_order_.push_back(f);
-        }
+        record_gate_lit(out_lit);
         return true;
     }
     if (name == smtlib::OR && !ps.empty()) {
@@ -1579,10 +1666,7 @@ bool Clausifier::try_encode_cached_gate(Term* f, bool need_pos, bool need_neg,
         lits.reserve(ps.size());
         for (Term* sub : ps) lits.push_back(get_literal(sub, need_pos, need_neg, source).negate());
         out_lit = canon_and(std::move(lits), true);
-        if (lit_cache_.find(f) == lit_cache_.end()) {
-            lit_cache_[f] = out_lit;
-            lit_cache_order_.push_back(f);
-        }
+        record_gate_lit(out_lit);
         return true;
     }
     if (name == smtlib::IMPLIES && ps.size() >= 2) {
@@ -1593,20 +1677,14 @@ bool Clausifier::try_encode_cached_gate(Term* f, bool need_pos, bool need_neg,
         }
         lits.push_back(get_literal(ps.back(), need_pos, need_neg, source).negate());
         out_lit = canon_and(std::move(lits), true);
-        if (lit_cache_.find(f) == lit_cache_.end()) {
-            lit_cache_[f] = out_lit;
-            lit_cache_order_.push_back(f);
-        }
+        record_gate_lit(out_lit);
         return true;
     }
     if (name == smtlib::XOR && ps.size() == 2) {
         Literal a = get_literal(ps[0], true, true, source);
         Literal b = get_literal(ps[1], true, true, source);
         out_lit = canon_xor2(a, b, false);
-        if (lit_cache_.find(f) == lit_cache_.end()) {
-            lit_cache_[f] = out_lit;
-            lit_cache_order_.push_back(f);
-        }
+        record_gate_lit(out_lit);
         return true;
     }
     if (name == smtlib::EQUALS && ps.size() == 2 && ps[0]->sort()->is_bool_sort() &&
@@ -1614,10 +1692,7 @@ bool Clausifier::try_encode_cached_gate(Term* f, bool need_pos, bool need_neg,
         Literal a = get_literal(ps[0], true, true, source);
         Literal b = get_literal(ps[1], true, true, source);
         out_lit = canon_xor2(a, b, true);
-        if (lit_cache_.find(f) == lit_cache_.end()) {
-            lit_cache_[f] = out_lit;
-            lit_cache_order_.push_back(f);
-        }
+        record_gate_lit(out_lit);
         return true;
     }
     if (name == smtlib::ITE && ps.size() == 3) {
@@ -1642,10 +1717,7 @@ bool Clausifier::try_encode_cached_gate(Term* f, bool need_pos, bool need_neg,
             if (t.is_negated()) { t = t.negate(); e = e.negate(); flip = true; }
             out_lit = lookup_or_emit_gate(f, GateOp::ITE, {c, t, e}, flip, need_pos, need_neg, source);
         }
-        if (lit_cache_.find(f) == lit_cache_.end()) {
-            lit_cache_[f] = out_lit;
-            lit_cache_order_.push_back(f);
-        }
+        record_gate_lit(out_lit);
         return true;
     }
     return false;

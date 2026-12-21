@@ -397,6 +397,9 @@ void HelixSolver::pop(uint32_t levels) {
         named_assertions_.resize(named_assertion_marks_.back());
         named_assertion_marks_.pop_back();
         size_t ntm = named_term_marks_.back();
+        if (assertion_error_level_ >= 0 && stack_level_ < static_cast<uint32_t>(assertion_error_level_)) {
+            assertion_error_level_ = -1;
+        }
         named_term_marks_.pop_back();
         while (named_term_order_.size() > ntm) {
             if (!options_.global_declarations()) {
@@ -420,7 +423,14 @@ LBool HelixSolver::assert_term(Term* term) {
         throw SMTLIBException("Asserted term must have sort Bool");
     }
     if (options_.strict_logic_check()) {
-        theory_.validate_term_for_logic(term);
+        try {
+            theory_.validate_term_for_logic(term);
+        } catch (...) {
+            if (assertion_error_level_ < 0 || static_cast<int32_t>(stack_level_) < assertion_error_level_) {
+                assertion_error_level_ = static_cast<int32_t>(stack_level_);
+            }
+            throw;
+        }
     }
     engine_->clear_assumptions();
     assertions_.push_back(term);
@@ -816,11 +826,25 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 }
 
 LBool HelixSolver::check_sat() {
-    return check_sat_internal(false, {});
+    LBool r = check_sat_internal(false, {});
+    if (r == LBool::SAT && assertion_error_level_ >= 0) {
+        last_result_ = LBool::UNKNOWN;
+        reason_unknown_ = ReasonUnknown::INCOMPLETE;
+        model_valid_ = false;
+        return LBool::UNKNOWN;
+    }
+    return r;
 }
 
 LBool HelixSolver::check_sat_assuming(std::span<Term* const> assumptions) {
-    return check_sat_internal(true, assumptions);
+    LBool r = check_sat_internal(true, assumptions);
+    if (r == LBool::SAT && assertion_error_level_ >= 0) {
+        last_result_ = LBool::UNKNOWN;
+        reason_unknown_ = ReasonUnknown::INCOMPLETE;
+        model_valid_ = false;
+        return LBool::UNKNOWN;
+    }
+    return r;
 }
 
 std::vector<Term*> HelixSolver::get_assertions() const {
@@ -1383,6 +1407,7 @@ void HelixSolver::reset() {
     last_assumptions_.clear();
     assump_lit_to_term_.clear();
     stack_level_ = 0;
+    assertion_error_level_ = -1;
     last_result_ = LBool::UNKNOWN;
     reason_unknown_ = ReasonUnknown::NONE;
     theory_.reset();
@@ -1399,6 +1424,7 @@ void HelixSolver::reset_assertions() {
     last_assumptions_.clear();
     assump_lit_to_term_.clear();
     stack_level_ = 0;
+    assertion_error_level_ = -1;
     last_result_ = LBool::UNKNOWN;
     reason_unknown_ = ReasonUnknown::NONE;
     init_engine();

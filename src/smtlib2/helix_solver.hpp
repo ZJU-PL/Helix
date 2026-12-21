@@ -129,6 +129,7 @@ private:
     LBool last_result_ = LBool::UNKNOWN;
     ReasonUnknown reason_unknown_ = ReasonUnknown::NONE;
     uint32_t stack_level_ = 0;
+    int32_t assertion_error_level_ = -1;
 
     std::unordered_map<std::string, std::string> info_map_;
     std::vector<Term*> assertions_;

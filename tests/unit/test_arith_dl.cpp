@@ -281,12 +281,82 @@ static void test_nl_shared_terms_in_nelson_oppen() {
     ++g_passed;
 }
 
+static void test_let_const_logic_validation_and_deep_define_fun() {
+    // Regression (SMT-LIB QF_LRA LassoRanker): validate_term_for_logic must propagate
+    // let-bound numeric constants (including simultaneous/chained bindings) so linear
+    // products like (* x c) are accepted in QF_LRA/QF_LIA/QF_IDL.
+    const std::string lra_let_const = R"(
+        (set-logic QF_LRA)
+        (declare-fun x () Real)
+        (declare-fun y () Real)
+        (assert (let ((z 0.0) (o 1.0))
+            (let ((s (+ z (* x o))))
+                (and (= (* s z) 0.0) (= s 3.5) (= y (* x (+ o o))) (> y 6.0)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(lra_let_const)) == "sat");
+
+    const std::string lra_let_const_unsat = R"(
+        (set-logic QF_LRA)
+        (declare-fun x () Real)
+        (assert (let ((o 1.0)) (and (= (* x o) 2.0) (< x 1.0))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(lra_let_const_unsat)) == "unsat");
+
+    const std::string lia_let_mod = R"(
+        (set-logic QF_LIA)
+        (declare-fun x () Int)
+        (assert (let ((k 5)) (= (mod x k) 3)))
+        (assert (= x 8))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(lia_let_mod)) == "sat");
+
+    const std::string idl_let_zero = R"(
+        (set-logic QF_IDL)
+        (declare-fun x () Int)
+        (declare-fun y () Int)
+        (assert (let ((z 0)) (<= (- x y) z)))
+        (assert (< y x))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(idl_let_zero)) == "unsat");
+
+    // Rejected assertion must prevent check-sat from unsoundly reporting sat.
+    const std::string rejected_assert_no_sat = R"(
+        (set-logic QF_LRA)
+        (declare-fun x () Real)
+        (declare-fun y () Real)
+        (assert (= (* x y) 1.0))
+        (check-sat)
+    )";
+    std::string r_rej = trim(run_smt2(rejected_assert_no_sat));
+    CHECK(r_rej.find("(error") != std::string::npos);
+    CHECK(r_rej.find("unknown") != std::string::npos);
+    CHECK(r_rej.find("\nsat") == std::string::npos && r_rej != "sat");
+
+    // Regression (SMT-LIB QF_UFLRA cpachecker-induction-svcomp14):
+    // Deep define-fun chains must expand iteratively without stack overflow.
+    std::string deep = "(set-logic QF_UFLRA)\n(declare-fun x () Real)\n";
+    deep += "(define-fun d0 () Real x)\n";
+    for (int i = 1; i <= 1500; ++i) {
+        deep += "(define-fun d" + std::to_string(i) + " () Real (+ d" + std::to_string(i - 1) + " 0.0))\n";
+    }
+    deep += "(assert (= d1500 2.0))\n(assert (< x 1.0))\n(check-sat)\n";
+    CHECK(trim(run_smt2(deep)) == "unsat");
+
+    std::cout << "[PASS] test_let_const_logic_validation_and_deep_define_fun\n";
+    ++g_passed;
+}
+
 int main() {
     test_integrality_constraints();
     test_offset_equalities();
     test_diophantine_solver();
     test_diff_logic_and_transitive_prop();
     test_nl_shared_terms_in_nelson_oppen();
+    test_let_const_logic_validation_and_deep_define_fun();
     std::cout << "All " << g_passed << " arith/difflogic tests passed!\n";
     return 0;
 }

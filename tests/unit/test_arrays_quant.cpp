@@ -404,12 +404,40 @@ static void test_model_array_disambiguation_and_checked_eval() {
     ++g_passed;
 }
 
+static void test_weak_eq_reason_hash_regression() {
+    // Regression (SMT-LIB QF_AUFLIA swap_t1_pp_nf_ai_00010_002):
+    // Backtracking can replace the CC explanation justifying the same store-chain
+    // segment (e.g. from {=(x3,x2), =(x30,x29)} to {=(x3,x2)}). hash_weak_segment
+    // must include pr.true_reasons so row_seen_ never suppresses the valid lemma.
+    const std::string swap_k4 = R"(
+        (set-logic QF_AUFLIA)
+        (declare-fun x28 ((Array Int Int) (Array Int Int)) Int)
+        (declare-fun x10 () (Array Int Int))
+        (declare-fun x3 () Int) (declare-fun x2 () Int) (declare-fun x30 () Int)
+        (declare-fun x29 () Int) (declare-fun x6 () Int) (declare-fun x32 () Int)
+        (assert (let ((a1 (store (store x10 x3 (select x10 x2)) x2 (select x10 x3))))
+                (let ((a2 (store (store a1 x30 (select a1 x29)) x29 (select a1 x30))))
+                (let ((a3 (store (store a2 x6 (select a2 x30)) x30 (select a2 x6))))
+                (let ((a4 (store (store a3 x32 (select a3 x2)) x2 (select a3 x32))))
+                (let ((b1 (store (store x10 x2 (select x10 x3)) x3 (select x10 x2))))
+                (let ((b2 (store (store b1 x30 (select b1 x29)) x29 (select b1 x30))))
+                (let ((b3 (store (store b2 x30 (select b2 x6)) x6 (select b2 x30))))
+                (let ((b4 (store (store b3 x2 (select b3 x32)) x32 (select b3 x2))))
+                  (let ((x22 (x28 a4 b4))) (not (= (select a4 x22) (select b4 x22)))))))))))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(swap_k4)) == "unsat");
+    std::cout << "[PASS] test_weak_eq_reason_hash_regression\n";
+    ++g_passed;
+}
+
 int main() {
     test_stratified_arrays();
     test_quant_rl_learner();
     test_ground_term_rl_ordering();
     test_ematch_priority_scheduler();
     test_model_array_disambiguation_and_checked_eval();
+    test_weak_eq_reason_hash_regression();
     std::cout << "All " << g_passed << " arrays/quant tests passed!\n";
     return 0;
 }

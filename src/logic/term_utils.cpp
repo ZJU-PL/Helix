@@ -655,32 +655,65 @@ size_t dag_size(const Term* root) {
 
 namespace {
 
-Term* expand_definitions_rec(Theory& theory, Term* root,
-                             std::unordered_map<FunctionSymbol*, Term*>& def_memo,
-                             std::unordered_set<FunctionSymbol*>& expanding,
-                             const std::function<bool()>& should_cancel) {
+// Collect all defined function symbols reachable from `term` without recursing
+// on call depth (avoids stack overflow on deep define-fun chains like sv-comp).
+void collect_defined_funs(Term* root, std::vector<FunctionSymbol*>& out_callees,
+                          const std::function<bool()>& should_cancel) {
+    std::unordered_set<Term*> visited;
+    std::unordered_set<FunctionSymbol*> seen_fn;
+    std::vector<Term*> st{root};
+    while (!st.empty()) {
+        if (should_cancel && should_cancel()) return;
+        Term* t = st.back();
+        st.pop_back();
+        if (!t || !visited.insert(t).second) continue;
+        switch (t->kind()) {
+            case TermKind::Application: {
+                auto* app = t->as_app();
+                FunctionSymbol* fs = app->function();
+                if (fs->is_defined() && fs->definition() && seen_fn.insert(fs).second) {
+                    out_callees.push_back(fs);
+                }
+                for (Term* p : app->parameters()) st.push_back(p);
+                break;
+            }
+            case TermKind::Let:
+                st.push_back(t->as_let()->subterm());
+                for (Term* v : t->as_let()->values()) st.push_back(v);
+                break;
+            case TermKind::Quantified:
+                st.push_back(t->as_quant()->subformula());
+                break;
+            case TermKind::Annotated:
+                st.push_back(t->as_annot()->subterm());
+                break;
+            case TermKind::Lambda:
+                st.push_back(t->as_lambda()->subterm());
+                break;
+            case TermKind::Match:
+                st.push_back(t->as_match()->data_term());
+                for (const auto& c : t->as_match()->cases()) st.push_back(c.body);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+Term* apply_expanded_defs(Theory& theory, Term* root,
+                          const std::unordered_map<FunctionSymbol*, Term*>& def_memo,
+                          const std::function<bool()>& should_cancel) {
     return transform_term(theory, root, [&](Term* t) -> Term* {
         if (should_cancel && should_cancel()) return nullptr;
         if (t->is_application()) {
             auto* app = t->as_app();
             FunctionSymbol* fs = app->function();
             if (fs->is_defined()) {
-                if (expanding.count(fs)) return t;
-                Term* expanded_def = nullptr;
                 auto it = def_memo.find(fs);
-                if (it != def_memo.end()) {
-                    expanded_def = it->second;
-                } else {
-                    expanding.insert(fs);
-                    expanded_def = expand_definitions_rec(theory, fs->definition(), def_memo, expanding, should_cancel);
-                    expanding.erase(fs);
-                    if (!expanded_def) return nullptr;
-                    def_memo[fs] = expanded_def;
-                }
+                if (it == def_memo.end()) return t;
+                Term* expanded_def = it->second;
                 auto dvars = fs->definition_vars();
-                if (dvars.empty()) {
-                    return expanded_def;
-                }
+                if (dvars.empty()) return expanded_def;
                 std::unordered_map<TermVariable*, Term*> subst;
                 for (size_t i = 0; i < dvars.size(); ++i) {
                     subst[dvars[i]] = app->param(i);
@@ -697,9 +730,44 @@ Term* expand_definitions_rec(Theory& theory, Term* root,
 Term* expand_definitions(Theory& theory, Term* root,
                          const std::function<bool()>& should_cancel) {
     if (!root || !theory.has_defined_funs()) return root;
+    // Iterative post-order topological sort of all reachable define-fun symbols.
+    std::vector<FunctionSymbol*> order;
+    std::unordered_map<FunctionSymbol*, uint8_t> state; // 0/absent=unvisited, 1=visiting, 2=done
+    std::vector<std::pair<FunctionSymbol*, bool>> dfs;
+    std::vector<FunctionSymbol*> root_callees;
+    collect_defined_funs(root, root_callees, should_cancel);
+    if (should_cancel && should_cancel()) return nullptr;
+    for (FunctionSymbol* fs : root_callees) {
+        if (!state.count(fs)) dfs.emplace_back(fs, false);
+    }
+    while (!dfs.empty()) {
+        if (should_cancel && should_cancel()) return nullptr;
+        auto [fs, exit] = dfs.back();
+        dfs.pop_back();
+        if (exit) {
+            state[fs] = 2;
+            order.push_back(fs);
+            continue;
+        }
+        if (state[fs] != 0) continue;
+        state[fs] = 1;
+        dfs.emplace_back(fs, true);
+        std::vector<FunctionSymbol*> callees;
+        collect_defined_funs(fs->definition(), callees, should_cancel);
+        if (should_cancel && should_cancel()) return nullptr;
+        for (FunctionSymbol* c : callees) {
+            if (state[c] == 0) dfs.emplace_back(c, false);
+        }
+    }
     std::unordered_map<FunctionSymbol*, Term*> def_memo;
-    std::unordered_set<FunctionSymbol*> expanding;
-    return expand_definitions_rec(theory, root, def_memo, expanding, should_cancel);
+    def_memo.reserve(order.size() * 2 + 1);
+    for (FunctionSymbol* fs : order) {
+        if (should_cancel && should_cancel()) return nullptr;
+        Term* expanded = apply_expanded_defs(theory, fs->definition(), def_memo, should_cancel);
+        if (!expanded) return nullptr;
+        def_memo[fs] = expanded;
+    }
+    return apply_expanded_defs(theory, root, def_memo, should_cancel);
 }
 
 bool term_contains_quantifier(const Term* root) {

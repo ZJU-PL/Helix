@@ -1794,43 +1794,29 @@ void Theory::declare_proof_symbols() {
 
 namespace {
 
-bool is_numeric_constant_term(const Term* t) {
-    if (!t) return false;
-    while (t->is_annotated()) t = t->as_annot()->subterm();
-    if (t->is_constant()) return t->sort()->is_numeric_sort();
-    if (t->is_application()) {
-        const ApplicationTerm* a = t->as_app();
-        std::string_view n = a->function()->name();
-        if (n == smtlib::MINUS && a->num_params() == 1) {
-            return is_numeric_constant_term(a->param(0));
-        }
-        if ((n == smtlib::PLUS || n == smtlib::MINUS || n == smtlib::MUL || n == smtlib::DIVIDE) &&
-            a->num_params() >= 2) {
-            for (Term* p : a->parameters()) {
-                if (!is_numeric_constant_term(p)) return false;
-            }
-            return true;
-        }
-        if (n == smtlib::TO_REAL && a->num_params() == 1) {
-            return is_numeric_constant_term(a->param(0));
-        }
-    }
-    return false;
-}
+using ConstVarEnv = std::unordered_map<const TermVariable*, Rational>;
 
-bool eval_numeric_constant_term(const Term* t, Rational& out) {
+bool eval_numeric_constant_term(const Term* t, Rational& out, const ConstVarEnv* env = nullptr) {
     if (!t) return false;
     while (t->is_annotated()) t = t->as_annot()->subterm();
     if (t->is_constant() && t->sort()->is_numeric_sort()) {
         out = t->as_const()->rational();
         return true;
     }
+    if (t->is_variable() && env) {
+        auto it = env->find(t->as_var());
+        if (it != env->end()) {
+            out = it->second;
+            return true;
+        }
+        return false;
+    }
     if (t->is_application()) {
         const ApplicationTerm* a = t->as_app();
         std::string_view n = a->function()->name();
         if (n == smtlib::MINUS && a->num_params() == 1) {
             Rational v;
-            if (!eval_numeric_constant_term(a->param(0), v)) return false;
+            if (!eval_numeric_constant_term(a->param(0), v, env)) return false;
             out = -v;
             return true;
         }
@@ -1838,7 +1824,7 @@ bool eval_numeric_constant_term(const Term* t, Rational& out) {
             Rational acc = Rational::zero();
             for (Term* p : a->parameters()) {
                 Rational v;
-                if (!eval_numeric_constant_term(p, v)) return false;
+                if (!eval_numeric_constant_term(p, v, env)) return false;
                 acc = acc.add(v);
             }
             out = acc;
@@ -1846,10 +1832,10 @@ bool eval_numeric_constant_term(const Term* t, Rational& out) {
         }
         if (n == smtlib::MINUS && a->num_params() >= 2) {
             Rational acc;
-            if (!eval_numeric_constant_term(a->param(0), acc)) return false;
+            if (!eval_numeric_constant_term(a->param(0), acc, env)) return false;
             for (uint32_t i = 1; i < a->num_params(); ++i) {
                 Rational v;
-                if (!eval_numeric_constant_term(a->param(i), v)) return false;
+                if (!eval_numeric_constant_term(a->param(i), v, env)) return false;
                 acc = acc.sub(v);
             }
             out = acc;
@@ -1859,7 +1845,7 @@ bool eval_numeric_constant_term(const Term* t, Rational& out) {
             Rational acc = Rational::one();
             for (Term* p : a->parameters()) {
                 Rational v;
-                if (!eval_numeric_constant_term(p, v)) return false;
+                if (!eval_numeric_constant_term(p, v, env)) return false;
                 acc = acc.mul(v);
             }
             out = acc;
@@ -1867,41 +1853,48 @@ bool eval_numeric_constant_term(const Term* t, Rational& out) {
         }
         if (n == smtlib::DIVIDE && a->num_params() == 2) {
             Rational l, r;
-            if (!eval_numeric_constant_term(a->param(0), l) ||
-                !eval_numeric_constant_term(a->param(1), r) || r.is_zero()) return false;
+            if (!eval_numeric_constant_term(a->param(0), l, env) ||
+                !eval_numeric_constant_term(a->param(1), r, env) || r.is_zero()) return false;
             out = l / r;
             return true;
         }
         if (n == smtlib::TO_REAL && a->num_params() == 1) {
-            return eval_numeric_constant_term(a->param(0), out);
+            return eval_numeric_constant_term(a->param(0), out, env);
         }
     }
     return false;
 }
 
+bool is_numeric_constant_term(const Term* t, const ConstVarEnv* env = nullptr) {
+    Rational v;
+    return eval_numeric_constant_term(t, v, env);
+}
+
 bool collect_dl_linear(const Term* t, const Rational& scale,
-                       std::unordered_map<const Term*, Rational>& coeffs, bool& saw_unsupported) {
+                       std::unordered_map<const Term*, Rational>& coeffs, bool& saw_unsupported,
+                       const ConstVarEnv* env = nullptr) {
     if (!t) return false;
     while (t->is_annotated()) t = t->as_annot()->subterm();
     if (t->is_constant()) return true;
+    if (t->is_variable() && env && env->count(t->as_var())) return true;
     if (t->is_application()) {
         const ApplicationTerm* a = t->as_app();
         std::string_view n = a->function()->name();
         if (a->function()->is_intern()) {
             if (n == smtlib::PLUS) {
                 for (Term* p : a->parameters()) {
-                    if (!collect_dl_linear(p, scale, coeffs, saw_unsupported)) return false;
+                    if (!collect_dl_linear(p, scale, coeffs, saw_unsupported, env)) return false;
                 }
                 return true;
             }
             if (n == smtlib::MINUS) {
                 if (a->num_params() == 1) {
-                    return collect_dl_linear(a->param(0), -scale, coeffs, saw_unsupported);
+                    return collect_dl_linear(a->param(0), -scale, coeffs, saw_unsupported, env);
                 }
                 if (a->num_params() >= 2) {
-                    if (!collect_dl_linear(a->param(0), scale, coeffs, saw_unsupported)) return false;
+                    if (!collect_dl_linear(a->param(0), scale, coeffs, saw_unsupported, env)) return false;
                     for (uint32_t i = 1; i < a->num_params(); ++i) {
-                        if (!collect_dl_linear(a->param(i), -scale, coeffs, saw_unsupported)) return false;
+                        if (!collect_dl_linear(a->param(i), -scale, coeffs, saw_unsupported, env)) return false;
                     }
                     return true;
                 }
@@ -1911,7 +1904,7 @@ bool collect_dl_linear(const Term* t, const Rational& scale,
                 const Term* nonconst = nullptr;
                 for (Term* p : a->parameters()) {
                     Rational v;
-                    if (eval_numeric_constant_term(p, v)) {
+                    if (eval_numeric_constant_term(p, v, env)) {
                         c = c.mul(v);
                     } else if (!nonconst) {
                         nonconst = p;
@@ -1921,15 +1914,15 @@ bool collect_dl_linear(const Term* t, const Rational& scale,
                     }
                 }
                 if (!nonconst) return true;
-                return collect_dl_linear(nonconst, scale * c, coeffs, saw_unsupported);
+                return collect_dl_linear(nonconst, scale * c, coeffs, saw_unsupported, env);
             }
             if (n == smtlib::TO_REAL && a->num_params() == 1) {
-                return collect_dl_linear(a->param(0), scale, coeffs, saw_unsupported);
+                return collect_dl_linear(a->param(0), scale, coeffs, saw_unsupported, env);
             }
             if (n == smtlib::ITE || n == smtlib::DIV || n == smtlib::MOD ||
                 n == smtlib::ABS || n == smtlib::DIVIDE) {
                 Rational v;
-                if (eval_numeric_constant_term(t, v)) return true;
+                if (eval_numeric_constant_term(t, v, env)) return true;
                 if (n == smtlib::ITE) {
                     // Atomic ITE term in DL comparison
                     coeffs[t] = coeffs[t].add(scale);
@@ -1944,11 +1937,12 @@ bool collect_dl_linear(const Term* t, const Rational& scale,
     return true;
 }
 
-void check_dl_atom(const Term* lhs, const Term* rhs, std::string_view logic_name, std::string_view op) {
+void check_dl_atom(const Term* lhs, const Term* rhs, std::string_view logic_name, std::string_view op,
+                   const ConstVarEnv* env = nullptr) {
     std::unordered_map<const Term*, Rational> coeffs;
     bool unsupported = false;
-    if (!collect_dl_linear(lhs, Rational::one(), coeffs, unsupported) ||
-        !collect_dl_linear(rhs, -Rational::one(), coeffs, unsupported)) {
+    if (!collect_dl_linear(lhs, Rational::one(), coeffs, unsupported, env) ||
+        !collect_dl_linear(rhs, -Rational::one(), coeffs, unsupported, env)) {
         throw SMTLIBException("Expression in '" + std::string(op) + "' violates difference logic " +
                               std::string(logic_name));
     }
@@ -2099,23 +2093,92 @@ void Theory::validate_datatype_for_logic(const std::vector<RawDatatypeDecl>& dec
 void Theory::validate_term_for_logic(Term* root) const {
     if (!has_logic_ || !root) return;
     const Logics& l = logic_;
-    std::unordered_set<const Term*> visited;
+    std::unordered_map<const Term*, uint32_t> visited;
     std::unordered_set<const Sort*> seen_sorts;
-    std::vector<const Term*> stack;
-    stack.push_back(root);
+    ConstVarEnv let_env;
+    uint32_t env_epoch = 1;
+    uint32_t next_epoch = 2;
+    struct SavedBinding {
+        const TermVariable* var;
+        bool had_prev;
+        Rational prev_val;
+    };
+    enum class FrameKind : uint8_t { Visit, EnterLet, ExitScope };
+    struct Frame {
+        FrameKind kind = FrameKind::Visit;
+        const Term* term = nullptr;
+        size_t saved_mark = 0;
+        uint32_t saved_epoch = 0;
+    };
+    std::vector<SavedBinding> saved_bindings;
+    std::vector<Frame> stack;
+    stack.push_back({FrameKind::Visit, root, 0, 0});
 
     bool is_pure_dl = l.is_difference_logic() && !l.is_nonlinear_arithmetic() &&
                       (l.features() & Logics::LA) == 0;
 
     while (!stack.empty()) {
-        const Term* t = stack.back();
+        Frame fr = stack.back();
         stack.pop_back();
-        if (!t || !visited.insert(t).second) continue;
+        if (fr.kind == FrameKind::ExitScope) {
+            while (saved_bindings.size() > fr.saved_mark) {
+                SavedBinding sb = std::move(saved_bindings.back());
+                saved_bindings.pop_back();
+                if (sb.had_prev) let_env[sb.var] = sb.prev_val;
+                else let_env.erase(sb.var);
+            }
+            env_epoch = fr.saved_epoch;
+            continue;
+        }
+        if (fr.kind == FrameKind::EnterLet) {
+            const LetTerm* lt = fr.term->as_let();
+            auto lvars = lt->variables();
+            auto lvals = lt->values();
+            // Simultaneous binding semantics: evaluate all RHS under the outer let_env
+            // (values have already been validated under the outer let_env).
+            std::vector<std::pair<const TermVariable*, Rational>> new_consts;
+            for (size_t i = 0; i < lvars.size() && i < lvals.size(); ++i) {
+                Rational cv;
+                if (eval_numeric_constant_term(lvals[i], cv, let_env.empty() ? nullptr : &let_env)) {
+                    new_consts.emplace_back(lvars[i], std::move(cv));
+                }
+            }
+            size_t mark = saved_bindings.size();
+            uint32_t old_epoch = env_epoch;
+            bool changed = false;
+            for (TermVariable* lv : lvars) {
+                if (auto it = let_env.find(lv); it != let_env.end()) {
+                    saved_bindings.push_back({lv, true, it->second});
+                    let_env.erase(it);
+                    changed = true;
+                }
+            }
+            for (const auto& [lv, cv] : new_consts) {
+                bool already_saved = false;
+                for (size_t k = mark; k < saved_bindings.size(); ++k) {
+                    if (saved_bindings[k].var == lv) { already_saved = true; break; }
+                }
+                if (!already_saved) saved_bindings.push_back({lv, false, Rational::zero()});
+                let_env[lv] = cv;
+                changed = true;
+            }
+            if (changed) {
+                env_epoch = next_epoch++;
+                stack.push_back({FrameKind::ExitScope, nullptr, mark, old_epoch});
+            }
+            stack.push_back({FrameKind::Visit, lt->subterm(), 0, 0});
+            continue;
+        }
+        const Term* t = fr.term;
+        if (!t) continue;
+        auto [vit, inserted] = visited.emplace(t, env_epoch);
+        if (!inserted && vit->second == env_epoch) continue;
+        vit->second = env_epoch;
 
         validate_sort_impl(l, t->sort(), "term", nullptr, nullptr, seen_sorts);
 
         if (t->is_annotated()) {
-            stack.push_back(t->as_annot()->subterm());
+            stack.push_back({FrameKind::Visit, t->as_annot()->subterm(), 0, 0});
             continue;
         }
         if (t->is_quantified()) {
@@ -2126,7 +2189,21 @@ void Theory::validate_term_for_logic(Term* root) const {
             for (TermVariable* v : q->variables()) {
                 validate_sort_impl(l, v->sort(), "quantifier binder", nullptr, nullptr, seen_sorts);
             }
-            stack.push_back(q->subformula());
+            size_t mark = saved_bindings.size();
+            uint32_t old_epoch = env_epoch;
+            bool changed = false;
+            for (TermVariable* v : q->variables()) {
+                if (auto it = let_env.find(v); it != let_env.end()) {
+                    saved_bindings.push_back({v, true, it->second});
+                    let_env.erase(it);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                env_epoch = next_epoch++;
+                stack.push_back({FrameKind::ExitScope, nullptr, mark, old_epoch});
+            }
+            stack.push_back({FrameKind::Visit, q->subformula(), 0, 0});
             continue;
         }
         if (t->is_let()) {
@@ -2134,8 +2211,9 @@ void Theory::validate_term_for_logic(Term* root) const {
             for (TermVariable* v : lt->variables()) {
                 validate_sort_impl(l, v->sort(), "let binder", nullptr, nullptr, seen_sorts);
             }
-            for (Term* val : lt->values()) stack.push_back(val);
-            stack.push_back(lt->subterm());
+            // LIFO order: validate values under outer let_env, then EnterLet to bind & visit body.
+            stack.push_back({FrameKind::EnterLet, lt, 0, 0});
+            for (Term* val : lt->values()) stack.push_back({FrameKind::Visit, val, 0, 0});
             continue;
         }
         if (t->is_lambda()) {
@@ -2143,7 +2221,7 @@ void Theory::validate_term_for_logic(Term* root) const {
             for (TermVariable* v : lm->variables()) {
                 validate_sort_impl(l, v->sort(), "lambda binder", nullptr, nullptr, seen_sorts);
             }
-            stack.push_back(lm->subterm());
+            stack.push_back({FrameKind::Visit, lm->subterm(), 0, 0});
             continue;
         }
         if (t->is_match()) {
@@ -2151,12 +2229,12 @@ void Theory::validate_term_for_logic(Term* root) const {
                 throw SMTLIBException("match expression is not allowed in logic " + l.name());
             }
             const MatchTerm* mt = t->as_match();
-            stack.push_back(mt->data_term());
+            stack.push_back({FrameKind::Visit, mt->data_term(), 0, 0});
             for (const auto& c : mt->cases()) {
                 for (TermVariable* v : c.vars) {
                     validate_sort_impl(l, v->sort(), "match pattern", nullptr, nullptr, seen_sorts);
                 }
-                stack.push_back(c.body);
+                stack.push_back({FrameKind::Visit, c.body, 0, 0});
             }
             continue;
         }
@@ -2204,8 +2282,9 @@ void Theory::validate_term_for_logic(Term* root) const {
                                           "' is not allowed in logic " + l.name());
                 }
                 if (!l.is_nonlinear_arithmetic() && (fname == smtlib::DIV || fname == smtlib::MOD)) {
+                    const ConstVarEnv* env_ptr = let_env.empty() ? nullptr : &let_env;
                     for (uint32_t i = 1; i < params.size(); ++i) {
-                        if (!is_numeric_constant_term(params[i])) {
+                        if (!is_numeric_constant_term(params[i], env_ptr)) {
                             throw SMTLIBException("Nonlinear '" + std::string(fname) +
                                                   "' is not allowed in logic " + l.name());
                         }
@@ -2220,8 +2299,9 @@ void Theory::validate_term_for_logic(Term* root) const {
                     throw SMTLIBException("Real division '/' is not allowed in logic " + l.name());
                 }
                 if (!l.is_nonlinear_arithmetic()) {
+                    const ConstVarEnv* env_ptr = let_env.empty() ? nullptr : &let_env;
                     for (uint32_t i = 1; i < params.size(); ++i) {
-                        if (!is_numeric_constant_term(params[i])) {
+                        if (!is_numeric_constant_term(params[i], env_ptr)) {
                             throw SMTLIBException("Nonlinear division '/' is not allowed in logic " + l.name());
                         }
                     }
@@ -2231,9 +2311,10 @@ void Theory::validate_term_for_logic(Term* root) const {
                     throw SMTLIBException("Arithmetic operator '*' is not allowed in logic " + l.name());
                 }
                 if (!l.is_nonlinear_arithmetic()) {
+                    const ConstVarEnv* env_ptr = let_env.empty() ? nullptr : &let_env;
                     int nonconst = 0;
                     for (Term* p : params) {
-                        if (!is_numeric_constant_term(p)) {
+                        if (!is_numeric_constant_term(p, env_ptr)) {
                             ++nonconst;
                             if (nonconst >= 2) {
                                 throw SMTLIBException("Nonlinear multiplication is not allowed in logic " + l.name());
@@ -2248,14 +2329,16 @@ void Theory::validate_term_for_logic(Term* root) const {
                 }
                 if (is_pure_dl && (fname == smtlib::LEQ || fname == smtlib::LT ||
                                    fname == smtlib::GEQ || fname == smtlib::GT)) {
+                    const ConstVarEnv* env_ptr = let_env.empty() ? nullptr : &let_env;
                     for (uint32_t i = 0; i + 1 < params.size(); ++i) {
-                        check_dl_atom(params[i], params[i + 1], l.name(), fname);
+                        check_dl_atom(params[i], params[i + 1], l.name(), fname, env_ptr);
                     }
                 }
             } else if (is_pure_dl && (fname == smtlib::EQUALS || fname == smtlib::DISTINCT) &&
                        params.size() >= 2 && params[0]->sort()->is_numeric_sort()) {
+                const ConstVarEnv* env_ptr = let_env.empty() ? nullptr : &let_env;
                 for (uint32_t i = 0; i + 1 < params.size(); ++i) {
-                    check_dl_atom(params[i], params[i + 1], l.name(), fname);
+                    check_dl_atom(params[i], params[i + 1], l.name(), fname, env_ptr);
                 }
             } else if (is_bv_cmp_name(fname) || is_bv_bin_name(fname) ||
                        is_bv_unary_name(fname) || is_bv_overflow_bin(fname) ||
@@ -2273,7 +2356,7 @@ void Theory::validate_term_for_logic(Term* root) const {
             }
         }
 
-        for (Term* p : params) stack.push_back(p);
+        for (Term* p : params) stack.push_back({FrameKind::Visit, p, 0, 0});
     }
 }
 

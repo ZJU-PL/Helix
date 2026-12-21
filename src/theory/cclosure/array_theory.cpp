@@ -21,13 +21,31 @@ inline uint64_t unordered_pair_key(uint32_t a, uint32_t b) noexcept {
     return pair_key(a, b);
 }
 
-inline uint64_t hash_weak_segment(uint64_t seed, const CCAnnotation::WeakPathSegment& seg) noexcept {
+inline uint64_t hash_weak_segment(uint64_t seed,
+                                  const CCAnnotation::WeakPathSegment& seg,
+                                  const std::vector<Literal>& true_reasons) noexcept {
     uint64_t h = seed;
     auto mix = [&](uint64_t v) {
         h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
     };
     for (Term* t : seg.terms) mix(t ? t->id() : 0ULL);
     for (Term* k : seg.store_idxs) mix((k ? k->id() : 0ULL) ^ 0xa5a5a5a5ULL);
+    // Include canonicalized equality-explanation literals: the same store-chain
+    // segment can be justified by different CC proof trees across backtracks, so
+    // omitting true_reasons lets a stale/backtracked proof suppress the valid lemma.
+    if (!true_reasons.empty()) {
+        std::vector<uintptr_t> rkeys;
+        rkeys.reserve(true_reasons.size());
+        for (Literal lr : true_reasons) {
+            if (!lr.is_null()) rkeys.push_back(lr.raw());
+        }
+        std::sort(rkeys.begin(), rkeys.end());
+        rkeys.erase(std::unique(rkeys.begin(), rkeys.end()), rkeys.end());
+        mix(static_cast<uint64_t>(rkeys.size()) ^ 0x5a5a5a5a5a5a5a5aULL);
+        for (uintptr_t rk : rkeys) mix(static_cast<uint64_t>(rk) ^ 0xc3a5c85c97cb3127ULL);
+    } else {
+        mix(0x5a5a5a5a5a5a5a5aULL);
+    }
     return h;
 }
 
@@ -296,7 +314,7 @@ Clause* ArrayTheory::check_extensionality() {
                 uint64_t key = unordered_pair_key(c1->id(), c2->id()) ^ 0xbeef1234beef1234ULL;
                 auto pr = wcp.find_primary_path(c1, c2);
                 if (pr.found) {
-                    uint64_t pkey = hash_weak_segment(key, pr.segment);
+                    uint64_t pkey = hash_weak_segment(key, pr.segment, pr.true_reasons);
                     if (!roc_seen_.insert(pkey).second) continue;
                     CCEquality* veq = get_or_create_eq(v1, v2);
                     if (veq) {
@@ -596,7 +614,7 @@ Clause* ArrayTheory::check_extensionality() {
                 if (wcp.same_primary_component(a, b)) {
                     auto pr = wcp.find_primary_path(a, b);
                     if (pr.found && pr.store_indices.size() >= 2 && pr.store_indices.size() <= 4) {
-                        uint64_t pkey = hash_weak_segment(key ^ 0x4488cc11aa55ee22ULL, pr.segment);
+                        uint64_t pkey = hash_weak_segment(key ^ 0x4488cc11aa55ee22ULL, pr.segment, pr.true_reasons);
                         if (ext_seen_.insert(pkey).second) {
                             std::vector<Literal> lits;
                             std::unordered_set<Literal, LiteralHash> seen_l;
@@ -804,7 +822,7 @@ Clause* ArrayTheory::final_check() {
                 uint64_t key = pair_key(sel->id(), con->id()) ^ 0x22446688aabbccddULL;
                 auto pr = wcp.find_weak_path(a, con, idx);
                 if (!pr.found) continue;
-                uint64_t pkey = hash_weak_segment(key, pr.segment);
+                uint64_t pkey = hash_weak_segment(key, pr.segment, pr.true_reasons);
                 if (!roc_seen_.insert(pkey).second) continue;
                 std::vector<Literal> lits;
                 std::unordered_set<Literal, LiteralHash> seen_l;
@@ -850,7 +868,7 @@ Clause* ArrayTheory::final_check() {
                     uint64_t key = unordered_pair_key(sel1->id(), sel2->id()) ^ 0x77553311ffeeddccULL;
                     auto pr = wcp.find_weak_path(a, b, i);
                     if (!pr.found) continue;
-                    uint64_t pkey = hash_weak_segment(key, pr.segment);
+                    uint64_t pkey = hash_weak_segment(key, pr.segment, pr.true_reasons);
                     if (!row_seen_.insert(pkey).second) continue;
                     std::vector<Literal> lits;
                     std::unordered_set<Literal, LiteralHash> seen_l;
