@@ -60,6 +60,7 @@ void OptionMap::init_defaults() {
     random_seed_ = 11350294LL;
     verbosity_ = LogProxy::LOGLEVEL_INFO;
     sat_solver_ = "auto";
+    proof_format_ = "resolute";
     partial_restarts_ = true;
     core_preproc_ = true;
     ite_flattening_ = true;
@@ -93,7 +94,9 @@ bool OptionMap::parse_bool(std::string_view s) {
 
 ProofMode OptionMap::effective_proof_mode() const noexcept {
     if (proof_level_ != ProofMode::NONE) return proof_level_;
-    if (produce_proofs_ || proof_check_mode_) return ProofMode::LOWLEVEL;
+    if (produce_proofs_ || proof_check_mode_) {
+        return (proof_format_ == "alethe") ? ProofMode::FULL : ProofMode::LOWLEVEL;
+    }
     if (produce_interpolants_) return ProofMode::CLAUSES;
     return ProofMode::NONE;
 }
@@ -137,6 +140,7 @@ bool OptionMap::has_option(std::string_view key) const {
            key == smtlib::PRINT_TERMS_CSE ||
            key == smtlib::CONTINUE_ON_ERROR ||
            key == ":sat-solver" ||
+           key == ":proof-format" ||
            key == ":partial-restarts" ||
            key == ":core-preproc" ||
            key == ":ite-flattening" ||
@@ -158,6 +162,7 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
                key == smtlib::PROOF_TRANSFORMATION || key == smtlib::PROOF_LEVEL ||
                key == smtlib::CHECK_TYPE || key == smtlib::SIMPLIFY_CHECK_TYPE ||
                key == smtlib::INSTANTIATION_METHOD || key == ":sat-solver" ||
+               key == ":proof-format" ||
                key == ":ef-solver" || key == ":ef-gen-mode") {
         set(key, std::string(raw));
     } else if (has_option(key)) {
@@ -272,6 +277,14 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
         sat_solver_ = (l == "dpll") ? "builtin" : l;
         return;
     }
+    if (key == ":proof-format") {
+        std::string l = to_lower_copy(as_str());
+        if (l != "resolute" && l != "alethe") {
+            throw SMTLIBException("Invalid proof-format: " + l + " (expected resolute or alethe)");
+        }
+        proof_format_ = l;
+        return;
+    }
     if (key == ":partial-restarts") { partial_restarts_ = as_bool(); return; }
     if (key == ":core-preproc") { core_preproc_ = as_bool(); return; }
     if (key == ":ite-flattening") { ite_flattening_ = as_bool(); return; }
@@ -367,6 +380,7 @@ OptionValue OptionMap::get(std::string_view key) const {
         }
     }
     if (key == ":sat-solver") return sat_solver_;
+    if (key == ":proof-format") return proof_format_;
     if (key == ":partial-restarts") return partial_restarts_;
     if (key == ":core-preproc") return core_preproc_;
     if (key == ":ite-flattening") return ite_flattening_;

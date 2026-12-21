@@ -7,6 +7,7 @@
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "proof/model_prover.hpp"
+#include "proof/alethe_proof.hpp"
 #include "proof/proof_engine.hpp"
 
 #include <sstream>
@@ -885,6 +886,22 @@ Term* HelixSolver::get_proof() {
     return ProofEngine::build_proof_term(theory_, engine_->get_proof(),
                                          options_.proof_transformation(),
                                          options_.effective_proof_mode());
+}
+
+std::string HelixSolver::get_proof_string() {
+    if (options_.effective_proof_mode() == ProofMode::NONE) {
+        throw SMTLIBException("Option :produce-proofs is not enabled");
+    }
+    if (last_result_ != LBool::UNSAT) {
+        throw SMTLIBException("No proof available (formula is not unsat)");
+    }
+    if (options_.proof_format() == "alethe") {
+        Term* resolute = ProofEngine::build_proof_term(theory_, engine_->get_proof(),
+                                                       options_.proof_transformation(),
+                                                       ProofMode::FULL);
+        return AletheProof::export_from_resolute(theory_, resolute);
+    }
+    return print_term::format_term(get_proof(), options_.print_terms_cse());
 }
 
 void HelixSolver::clone_declarations_to(HelixSolver& checker) {

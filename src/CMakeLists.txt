@@ -62,6 +62,7 @@ add_library(helix_core STATIC
     exists_forall/ef_solver.cpp
     # proof
     proof/resolute_rules.cpp
+    proof/alethe_proof.cpp
     proof/proof_simplifier.cpp
     proof/model_prover.cpp
     proof/proof_engine.cpp

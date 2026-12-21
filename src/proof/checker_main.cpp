@@ -1,5 +1,6 @@
 #include "logic/term.hpp"
 #include "option/option_map.hpp"
+#include "proof/alethe_proof.hpp"
 #include "proof/proof_engine.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
@@ -55,18 +56,20 @@ bool check_legacy_proof_tree(helix::Term* root, size_t& out_nodes, size_t& out_r
 
 int main(int argc, char** argv) {
     bool resolute_mode = false;
+    bool alethe_mode = false;
     bool legacy_mode = false;
     bool strict_no_oracle = false;
     const char* input_path = nullptr;
     for (int i = 1; i < argc; ++i) {
         std::string arg(argv[i]);
         if (arg == "--resolute") resolute_mode = true;
+        else if (arg == "--alethe") alethe_mode = true;
         else if (arg == "--legacy") legacy_mode = true;
         else if (arg == "--no-oracle") strict_no_oracle = true;
         else input_path = argv[i];
     }
     if (!input_path) {
-        std::cerr << "USAGE: helix_proofcheck [--resolute] [--legacy] [--no-oracle] <input.smt2>\n";
+        std::cerr << "USAGE: helix_proofcheck [--resolute] [--alethe] [--legacy] [--no-oracle] <input.smt2>\n";
         return 1;
     }
     helix::DefaultLogger logger;
@@ -74,20 +77,37 @@ int main(int argc, char** argv) {
     options.set(":print-success", false);
     options.set(":produce-proofs", true);
     options.set(":proof-check-mode", true);
-    if (resolute_mode) {
+    if (resolute_mode || alethe_mode) {
         options.set(":proof-level", std::string("FULL"));
+    }
+    if (alethe_mode) {
+        options.set(":proof-format", std::string("alethe"));
     }
     helix::HelixSolver solver(options);
     helix::SMTLIB2Parser parser(solver, options, std::cout);
     int rc = parser.parse_file(input_path);
-    if (rc == 0 && (resolute_mode || legacy_mode)) {
+    if (rc == 0 && (resolute_mode || alethe_mode || legacy_mode)) {
         helix::Term* pf = nullptr;
         try {
             pf = solver.get_proof();
         } catch (const helix::SMTLIBException&) {
             pf = nullptr;
         }
-        if (pf && resolute_mode) {
+        if (pf && alethe_mode) {
+            std::string err;
+            helix::AletheStats astats;
+            std::string alethe_txt = helix::AletheProof::export_from_resolute(
+                solver.theory(), pf, &astats);
+            if (!helix::AletheProof::check(alethe_txt, err, &astats, !strict_no_oracle)) {
+                std::cerr << "(error \"Alethe check failed: " << err << "\")\n";
+                return 2;
+            }
+            std::cout << "; alethe-ok steps=" << astats.total_steps
+                      << " assume=" << astats.assume_steps
+                      << " res=" << astats.resolution_steps
+                      << " rules=" << astats.verified_rules
+                      << " hole=" << astats.hole_steps << "\n";
+        } else if (pf && resolute_mode) {
             std::string err;
             helix::ResoluteStats stats;
             if (!helix::ProofEngine::check_resolute_proof(

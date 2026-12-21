@@ -1339,11 +1339,11 @@ bool DPLLEngine::apply_assumptions() {
                     if (produce_proofs_) steps.push_back({assump.negate(), reason});
                     if (produce_unsat_cores_) merge_core_ids(core_acc, reason->core_ids);
                 }
-                // Walk level-0 explanations
+                // Walk all trail explanations (including level > 0 propagations from earlier assumptions)
                 uint32_t m = ++mark_ctr_;
                 if (reason) {
                     for (Literal rl : reason->literals()) {
-                        if (rl.get_atom() != a && rl.get_atom()->decide_level == 0 && rl.get_atom()->explanation) {
+                        if (rl.get_atom() != a) {
                             rl.get_atom()->mark = m;
                         }
                     }
@@ -1351,24 +1351,18 @@ bool DPLLEngine::apply_assumptions() {
                 for (size_t i = trail_.size(); i > 0; --i) {
                     Literal tlit = trail_[i - 1];
                     DPLLAtom* ta = tlit.get_atom();
-                    if (ta->mark == m && ta->decide_level == 0 && ta->explanation) {
+                    if (ta->mark != m) continue;
+                    if (ta->explanation) {
                         if (produce_proofs_) steps.push_back({tlit, ta->explanation});
                         if (produce_unsat_cores_) merge_core_ids(core_acc, ta->explanation->core_ids);
                         for (Literal rl : ta->explanation->literals()) {
-                            if (rl.get_atom() != ta && rl.get_atom()->decide_level == 0 && rl.get_atom()->explanation) {
+                            if (rl.get_atom() != ta) {
                                 rl.get_atom()->mark = m;
                             }
                         }
-                    }
-                }
-                // Check remaining assumptions used
-                if (produce_proofs_ && reason) {
-                    for (Literal rl : reason->literals()) {
-                        if (rl.get_atom() != a && rl.get_atom()->decide_level > 0 && !rl.get_atom()->explanation) {
-                            Literal pos = rl.negate();
-                            Clause* ac2 = make_temp_clause({pos}, make_leaf(LeafNode::ASSUMPTION, nullptr, {pos}));
-                            steps.push_back({pos, ac2});
-                        }
+                    } else if (produce_proofs_ && ta->decide_level > 0) {
+                        Clause* ac2 = make_temp_clause({tlit}, make_leaf(LeafNode::ASSUMPTION, nullptr, {tlit}));
+                        steps.push_back({tlit, ac2});
                     }
                 }
                 unsat_clause_ = produce_proofs_

@@ -53,6 +53,7 @@ public:
     LBool check_sat_assuming(std::span<Term* const> assumptions) override;
     std::vector<Term*> get_assertions() const override;
     Term* get_proof() override;
+    std::string get_proof_string() override;
     std::vector<Term*> get_unsat_core() override;
     std::vector<Term*> get_unsat_assumptions() override;
     std::vector<GetValueResult> get_value(std::span<Term* const> terms) override;

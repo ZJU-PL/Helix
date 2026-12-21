@@ -13,9 +13,12 @@
 #include "logic/theory.hpp"
 #include "model/model.hpp"
 #include "option/option_map.hpp"
+#include "proof/alethe_proof.hpp"
 #include "proof/model_prover.hpp"
 #include "proof/proof_simplifier.hpp"
 #include "proof/resolute_rules.hpp"
+#include "smtlib2/helix_solver.hpp"
+#include "smtlib2/smtlib2_parser.hpp"
 #include "theory/bv/bv_inverter.hpp"
 #include "theory/bv/bv_preproc.hpp"
 #include "theory/bv/bv_rewriter.hpp"
@@ -494,6 +497,136 @@ static void test_decoupled_unsat_core() {
     std::cout << "[PASS] test_decoupled_unsat_core\n";
 }
 
+static void test_alethe_export_and_check() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) { std::cerr << "FAIL [alethe]: " << msg << "\n"; std::abort(); }
+    };
+    struct ErrLog : LogProxy {
+        std::string errs;
+        void log(int level, const std::string& msg) override {
+            if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
+        }
+    };
+    auto run_alethe = [&](const std::string& smt, bool require_no_hole, AletheStats& out_stats) -> std::string {
+        ErrLog log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-proofs", true);
+        opts.set(":proof-check-mode", true);
+        opts.set(":proof-format", std::string("alethe"));
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        std::string s = out.str();
+        chk(s.rfind("unsat\n", 0) == 0, ("expected unsat, got: " + s).c_str());
+        std::string pf = s.substr(6);
+        std::string err;
+        chk(AletheProof::check(pf, err, &out_stats, !require_no_hole),
+            ("AletheProof::check failed: " + err + "\nProof:\n" + pf).c_str());
+        return pf;
+    };
+
+    // 1. Option default and validation
+    {
+        ErrLog log;
+        OptionMap opts(log, false);
+        chk(opts.proof_format() == "resolute", "default :proof-format should be resolute");
+        opts.set_from_string(":proof-format", "alethe");
+        chk(opts.proof_format() == "alethe", ":proof-format set alethe failed");
+        bool threw = false;
+        try { opts.set_from_string(":proof-format", "invalid"); }
+        catch (const SMTLIBException&) { threw = true; }
+        chk(threw, "invalid :proof-format must throw");
+    }
+
+    // 2. QF_UF congruence + resolution (zero holes)
+    {
+        AletheStats st;
+        std::string pf = run_alethe(R"(
+            (set-logic QF_UF)
+            (declare-sort U 0)
+            (declare-fun f (U) U)
+            (declare-const a U)
+            (declare-const b U)
+            (assert (= a b))
+            (assert (not (= (f a) (f b))))
+            (check-sat)
+            (get-proof)
+        )", true, st);
+        chk(st.hole_steps == 0, "QF_UF Alethe proof should have 0 holes");
+        chk(pf.find("eq_congruent") != std::string::npos, "expected eq_congruent in QF_UF Alethe proof");
+        chk(pf.find("(cl)") != std::string::npos, "expected final empty clause (cl)");
+    }
+
+    // 3. QF_LRA Farkas -> la_generic with explicit rational :args (zero holes)
+    {
+        AletheStats st;
+        std::string pf = run_alethe(R"(
+            (set-logic QF_LRA)
+            (declare-const x Real)
+            (declare-const y Real)
+            (assert (<= (+ (* 2.0 x) y) 3.0))
+            (assert (>= x 2.0))
+            (assert (>= y 0.0))
+            (check-sat)
+            (get-proof)
+        )", true, st);
+        chk(st.hole_steps == 0, "QF_LRA Alethe proof should have 0 holes");
+        chk(pf.find("la_generic") != std::string::npos, "expected la_generic in QF_LRA Alethe proof");
+    }
+
+    // 4. Propositional (check-sat-assuming) with boolean rules & subproof (zero holes)
+    {
+        AletheStats st;
+        std::string pf = run_alethe(R"(
+            (set-logic ALL)
+            (declare-const p Bool)
+            (declare-const q Bool)
+            (check-sat-assuming ((and p q) (not (or p q))))
+            (get-proof)
+        )", true, st);
+        chk(st.hole_steps == 0, "propositional assumption Alethe proof should have 0 holes");
+        chk(pf.find("resolution") != std::string::npos, "expected resolution step");
+    }
+
+    // 5. Array select-over-store-same -> arrays_idx (zero holes)
+    {
+        AletheStats st;
+        std::string pf = run_alethe(R"(
+            (set-logic QF_AX)
+            (declare-sort I 0)
+            (declare-sort E 0)
+            (declare-const a (Array I E))
+            (declare-const i I)
+            (declare-const v E)
+            (assert (not (= (select (store a i v) i) v)))
+            (check-sat)
+            (get-proof)
+        )", true, st);
+        chk(st.hole_steps == 0, "selectstore1 Alethe proof should have 0 holes");
+        chk(pf.find("arrays_idx") != std::string::npos, "expected arrays_idx");
+    }
+
+    // 6. Negative checker tests
+    {
+        std::string err;
+        chk(!AletheProof::check("(step t0 (cl) :rule hole)\n", err, nullptr, false),
+            "hole must fail strict check");
+        chk(AletheProof::check("(step t0 (cl) :rule hole)\n", err, nullptr, true),
+            "hole must pass non-strict check");
+        chk(!AletheProof::check("(step t0 (cl) :rule resolution :premises (a0 a1))\n", err, nullptr, true),
+            "dangling premise must fail");
+        chk(!AletheProof::check("(assume a0 p)\n(assume a1 (not p))\n(step t0 (cl q) :rule resolution :premises (a0 a1))\n", err, nullptr, true),
+            "bad resolution conclusion must fail");
+        chk(!AletheProof::check("(assume a0 p)\n", err, nullptr, true),
+            "non-empty final clause must fail");
+    }
+
+    std::cout << "[PASS] test_alethe_export_and_check\n";
+}
+
 
 int main() {
     test_resolute_and_array_interpolator();
@@ -501,6 +634,7 @@ int main() {
     test_model_prover_affine_cc_and_poly_mul();
     test_recycle_pivots_and_resolute_exact();
     test_decoupled_unsat_core();
+    test_alethe_export_and_check();
     std::cout << "All proof/interp tests passed!\n";
     return 0;
 }

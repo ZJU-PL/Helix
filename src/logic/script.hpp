@@ -49,6 +49,7 @@ public:
     virtual LBool check_sat_assuming(std::span<Term* const> assumptions) = 0;
     virtual std::vector<Term*> get_assertions() const = 0;
     virtual Term* get_proof() = 0;
+    virtual std::string get_proof_string() { return ""; }
     virtual std::vector<Term*> get_unsat_core() = 0;
     virtual std::vector<Term*> get_unsat_assumptions() = 0;
     virtual std::vector<GetValueResult> get_value(std::span<Term* const> terms) = 0;
