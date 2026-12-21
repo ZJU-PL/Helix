@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <map>
 
 namespace helix::bv {
 
@@ -618,13 +619,23 @@ Term* BvQuantSolver::miniscope_forall(const std::vector<TermVariable*>& vars, Te
         return th_.mk_and(out);
     }
 
-    // 2. (forall X (ite c A B)) <=> (ite c (forall X_A A) (forall X_B B)) when c uses no X
+    // 2. (forall X (ite c A B)) <=> (forall X_dep (ite c (forall X_indep A) (forall X_indep B)))
+    //    where X_indep are variables in X that do not appear in condition c.
     if (fn == smtlib::ITE && app->num_params() == 3 && body->sort()->is_bool_sort()) {
         std::unordered_set<TermVariable*> uset(used.begin(), used.end());
-        if (collect_target_vars(app->param(0), uset).empty()) {
-            return th_.mk_ite(app->param(0),
-                              miniscope_forall(used, app->param(1)),
-                              miniscope_forall(used, app->param(2)));
+        auto c_vars_vec = collect_target_vars(app->param(0), uset);
+        std::unordered_set<TermVariable*> c_vars(c_vars_vec.begin(), c_vars_vec.end());
+        std::vector<TermVariable*> dep, indep;
+        for (TermVariable* v : used) {
+            if (c_vars.count(v)) dep.push_back(v);
+            else indep.push_back(v);
+        }
+        if (!indep.empty()) {
+            Term* ite_pushed = th_.mk_ite(app->param(0),
+                                          miniscope_forall(indep, app->param(1)),
+                                          miniscope_forall(indep, app->param(2)));
+            if (dep.empty()) return ite_pushed;
+            return th_.quantified_formula(QuantifiedFormula::FORALL, dep, ite_pushed);
         }
     }
 
@@ -662,7 +673,7 @@ Term* BvQuantSolver::miniscope_forall(const std::vector<TermVariable*>& vars, Te
                 }
             }
             if (!indep.empty() || !dep_idxs.empty()) {
-                std::unordered_map<uint32_t, std::vector<Term*>> comps;
+                std::map<uint32_t, std::vector<Term*>> comps;
                 for (size_t i : dep_idxs) comps[find(static_cast<uint32_t>(i))].push_back(parts[i]);
                 if (!indep.empty() || comps.size() >= 2) {
                     std::vector<Term*> out = std::move(indep);
@@ -671,6 +682,29 @@ Term* BvQuantSolver::miniscope_forall(const std::vector<TermVariable*>& vars, Te
                         out.push_back(miniscope_forall(used, sub));
                     }
                     return (out.size() == 1) ? out[0] : th_.mk_or(out);
+                }
+            }
+        }
+    }
+
+    // Trivial universal falsehoods over a non-singleton BV domain (width >= 1):
+    //   (forall ((v BVw)) (= v t))  /  (forall ((v BVw)) (distinct v t))  (v not free in t)
+    //   (forall ((v BVw)) (not (= v t)))  (v not free in t)
+    if (used.size() == 1 && used[0]->sort()->real_sort()->is_bitvec_sort() &&
+        used[0]->sort()->real_sort()->bitvec_width() >= 1) {
+        TermVariable* v = used[0];
+        if ((fn == smtlib::EQUALS || fn == smtlib::DISTINCT) && app->num_params() == 2) {
+            if ((app->param(0) == v && !term_uses_var(app->param(1), v)) ||
+                (app->param(1) == v && !term_uses_var(app->param(0), v))) {
+                return th_.false_term();
+            }
+        }
+        if (fn == smtlib::NOT && app->num_params() == 1 && app->param(0)->is_application()) {
+            auto* ia = app->param(0)->as_app();
+            if (ia->function()->name() == smtlib::EQUALS && ia->num_params() == 2) {
+                if ((ia->param(0) == v && !term_uses_var(ia->param(1), v)) ||
+                    (ia->param(1) == v && !term_uses_var(ia->param(0), v))) {
+                    return th_.false_term();
                 }
             }
         }
@@ -753,9 +787,343 @@ Term* BvQuantSolver::preprocess_quant(Term* root, bool allow_func_skolem) {
             pbody = rewriter_.rewrite(pbody, {}, term_req_);
             pbody = push_negations(pbody);
 
+            // Array-quantifier preprocessing:
+            //   1) Expand read-over-write & push select through ite for terms referencing bound array vars.
+            //   2) Lift ite out of Boolean predicates (so miniscoping & scalarization expose pure BV branches).
+            //   3) Eliminate bound array vars pinned by `target = store(... (store base k a) ...)` (array DER).
+            //   4) Scalarize bound array vars appearing only as `select(a, i_1..i_k)` into fresh element vars.
+            std::vector<TermVariable*> cur_vars = vars;
+            bool has_arr_var = false;
+            for (TermVariable* v : cur_vars) {
+                if (v->sort()->real_sort()->is_array_sort()) { has_arr_var = true; break; }
+            }
+            if (has_arr_var) {
+                std::unordered_set<TermVariable*> arr_vset;
+                for (TermVariable* v : cur_vars) {
+                    if (v->sort()->real_sort()->is_array_sort()) arr_vset.insert(v);
+                }
+                auto is_bv_pred = [](std::string_view fn) noexcept {
+                    return fn == smtlib::EQUALS || fn == smtlib::DISTINCT ||
+                           fn == smtlib::BVULT || fn == smtlib::BVULE ||
+                           fn == smtlib::BVUGT || fn == smtlib::BVUGE ||
+                           fn == smtlib::BVSLT || fn == smtlib::BVSLE ||
+                           fn == smtlib::BVSGT || fn == smtlib::BVSGE;
+                };
+                auto has_any_var = [](Term* root, const std::unordered_set<TermVariable*>& vs) -> bool {
+                    return !collect_target_vars(root, vs).empty();
+                };
+                // 1) Read-over-write + push select through ite (bounded)
+                int row_budget = 48;
+                for (int round = 0; round < 6 && row_budget > 0; ++round) {
+                    bool changed = false;
+                    std::unordered_set<TermVariable*> bset(cur_vars.begin(), cur_vars.end());
+                    Term* next = transform_term(th_, pbody, [&](Term* u) -> Term* {
+                        if (row_budget <= 0 || !u->is_application()) return u;
+                        auto* a = u->as_app();
+                        if (a->function()->name() != smtlib::SELECT || a->num_params() != 2) return u;
+                        Term* base = a->param(0);
+                        Term* idx = a->param(1);
+                        if (!base->is_application()) return u;
+                        auto* ba = base->as_app();
+                        std::string_view bfn = ba->function()->name();
+                        if (bfn == smtlib::STORE && ba->num_params() == 3) {
+                            if (!has_any_var(base, arr_vset) && !has_any_var(idx, arr_vset) &&
+                                !has_any_var(base, bset)) {
+                                return u;
+                            }
+                            Term* eq = rewriter_.rewrite(th_.mk_eq(ba->param(1), idx), {}, term_req_);
+                            --row_budget;
+                            changed = true;
+                            if (eq == th_.true_term()) return ba->param(2);
+                            if (eq == th_.false_term()) return th_.term(a->function(), ba->param(0), idx);
+                            return th_.mk_ite(eq, ba->param(2), th_.term(a->function(), ba->param(0), idx));
+                        }
+                        if (bfn == smtlib::ITE && ba->num_params() == 3) {
+                            --row_budget;
+                            changed = true;
+                            Term* s_then = th_.term(a->function(), ba->param(1), idx);
+                            Term* s_else = th_.term(a->function(), ba->param(2), idx);
+                            return th_.mk_ite(ba->param(0), s_then, s_else);
+                        }
+                        return u;
+                    }, [&]() { return term_req_ && term_req_->is_termination_requested(); });
+                    if (!next) return nullptr;
+                    pbody = rewriter_.rewrite(next, {}, term_req_);
+                    if (!changed) break;
+                }
+                pbody = push_negations(pbody);
+
+                // 2) Lift ite out of Boolean predicates / negation (bounded)
+                int lift_budget = 24;
+                for (int round = 0; round < 4 && lift_budget > 0; ++round) {
+                    bool changed = false;
+                    Term* next = transform_term(th_, pbody, [&](Term* u) -> Term* {
+                        if (lift_budget <= 0 || !u->is_application()) return u;
+                        auto* a = u->as_app();
+                        std::string_view fn = a->function()->name();
+                        if (fn == smtlib::NOT && a->num_params() == 1 && a->param(0)->is_application() &&
+                            a->param(0)->as_app()->function()->name() == smtlib::ITE &&
+                            a->param(0)->as_app()->num_params() == 3) {
+                            auto* ia = a->param(0)->as_app();
+                            --lift_budget;
+                            changed = true;
+                            return th_.mk_ite(ia->param(0), th_.mk_not(ia->param(1)), th_.mk_not(ia->param(2)));
+                        }
+                        if (!is_bv_pred(fn) || a->num_params() != 2) return u;
+                        for (size_t i = 0; i < 2; ++i) {
+                            if (a->param(i)->is_application() &&
+                                a->param(i)->as_app()->function()->name() == smtlib::ITE &&
+                                a->param(i)->as_app()->num_params() == 3) {
+                                auto* ia = a->param(i)->as_app();
+                                Term* l_then = (i == 0) ? ia->param(1) : a->param(0);
+                                Term* r_then = (i == 1) ? ia->param(1) : a->param(1);
+                                Term* l_else = (i == 0) ? ia->param(2) : a->param(0);
+                                Term* r_else = (i == 1) ? ia->param(2) : a->param(1);
+                                --lift_budget;
+                                changed = true;
+                                return th_.mk_ite(ia->param(0),
+                                                  th_.term(a->function(), l_then, r_then),
+                                                  th_.term(a->function(), l_else, r_else));
+                            }
+                        }
+                        return u;
+                    }, [&]() { return term_req_ && term_req_->is_termination_requested(); });
+                    if (!next) return nullptr;
+                    pbody = rewriter_.rewrite(next, {}, term_req_);
+                    if (!changed) break;
+                }
+                pbody = push_negations(pbody);
+
+                // 3) Array DER: in (forall a ... (not (= target (store ... (store base k a) ...))) ...),
+                //    if every outer store index is provably distinct from k and a is not in target,
+                //    substitute a := (select target k).
+                {
+                    std::vector<Term*> disj;
+                    flatten_op(pbody, smtlib::OR, disj);
+                    std::unordered_map<TermVariable*, Term*> arr_der;
+                    auto match_store_var = [&](Term* target, Term* store_expr) -> std::pair<TermVariable*, Term*> {
+                        std::vector<Term*> outer_idxs;
+                        Term* cur = store_expr;
+                        while (cur->is_application() && cur->as_app()->function()->name() == smtlib::STORE &&
+                               cur->as_app()->num_params() == 3) {
+                            auto* sa = cur->as_app();
+                            Term* idx = sa->param(1);
+                            Term* val = sa->param(2);
+                            if (val->is_variable() && arr_vset.count(val->as_var()) &&
+                                !term_uses_var(idx, val->as_var()) && !term_uses_var(target, val->as_var())) {
+                                bool distinct_from_outer = true;
+                                for (Term* oidx : outer_idxs) {
+                                    Term* eq = rewriter_.rewrite(th_.mk_eq(oidx, idx), {}, term_req_);
+                                    if (eq != th_.false_term()) { distinct_from_outer = false; break; }
+                                }
+                                if (distinct_from_outer) {
+                                    Sort* asort = target->sort()->real_sort();
+                                    return {val->as_var(), th_.term(th_.get_select_fun(asort), target, idx)};
+                                }
+                            }
+                            outer_idxs.push_back(idx);
+                            cur = sa->param(0);
+                        }
+                        return {nullptr, nullptr};
+                    };
+                    for (Term* d : disj) {
+                        if (!d->is_application() || d->as_app()->function()->name() != smtlib::NOT ||
+                            d->as_app()->num_params() != 1) continue;
+                        Term* inner = d->as_app()->param(0);
+                        if (!inner->is_application() || inner->as_app()->function()->name() != smtlib::EQUALS ||
+                            inner->as_app()->num_params() != 2) continue;
+                        Term* lhs = inner->as_app()->param(0);
+                        Term* rhs = inner->as_app()->param(1);
+                        if (!lhs->sort()->real_sort()->is_array_sort()) continue;
+                        auto [v1, r1] = match_store_var(lhs, rhs);
+                        if (v1 && !arr_der.count(v1)) { arr_der[v1] = r1; continue; }
+                        auto [v2, r2] = match_store_var(rhs, lhs);
+                        if (v2 && !arr_der.count(v2)) { arr_der[v2] = r2; }
+                    }
+                    if (!arr_der.empty()) {
+                        // Drop any entry whose RHS references another eliminated array var
+                        std::unordered_set<TermVariable*> keys;
+                        for (const auto& [v, _] : arr_der) keys.insert(v);
+                        std::unordered_map<TermVariable*, Term*> safe_der;
+                        for (const auto& [v, rhs] : arr_der) {
+                            if (collect_target_vars(rhs, keys).empty()) safe_der[v] = rhs;
+                        }
+                        if (!safe_der.empty()) {
+                            pbody = substitute_term(th_, pbody, safe_der);
+                            pbody = push_negations(rewriter_.rewrite(pbody, {}, term_req_));
+                            std::vector<TermVariable*> kept;
+                            for (TermVariable* v : cur_vars) {
+                                if (term_uses_var(pbody, v)) kept.push_back(v);
+                            }
+                            cur_vars = std::move(kept);
+                        }
+                    }
+                }
+
+                // 4) Quantified-array scalarization (fixpoint for nested arrays):
+                //    if bound array var `a` occurs only as `select(a, i_1..i_k)` (k <= 6),
+                //    replace each read with ite-chained fresh element vars v_1..v_k.
+                const int max_spass = static_cast<int>(std::min<size_t>(cur_vars.size() + 2, 16));
+                for (int spass = 0; spass < max_spass; ++spass) {
+                    std::unordered_set<TermVariable*> cand_arr;
+                    for (TermVariable* v : cur_vars) {
+                        if (v->sort()->real_sort()->is_array_sort()) cand_arr.insert(v);
+                    }
+                    if (cand_arr.empty()) break;
+
+                    std::unordered_map<TermVariable*, std::vector<Term*>> reads_of;
+                    std::unordered_set<TermVariable*> bad_arr;
+                    // Iterative traversal tracking inner-bound variables so index terms cannot escape scope.
+                    struct Frame { Term* t; bool enter; };
+                    std::vector<TermVariable*> inner_bvars;
+                    std::vector<size_t> scope_marks;
+                    std::vector<Frame> st{{pbody, true}};
+                    while (!st.empty()) {
+                        auto [u, enter] = st.back();
+                        st.pop_back();
+                        if (!u) continue;
+                        if (!enter) {
+                            inner_bvars.resize(scope_marks.back());
+                            scope_marks.pop_back();
+                            continue;
+                        }
+                        if (u->is_variable()) {
+                            TermVariable* tv = u->as_var();
+                            if (cand_arr.count(tv)) bad_arr.insert(tv);
+                            continue;
+                        }
+                        if (u->is_quantified()) {
+                            auto* iq = u->as_quant();
+                            scope_marks.push_back(inner_bvars.size());
+                            st.push_back({u, false});
+                            for (TermVariable* bv : iq->variables()) {
+                                if (cand_arr.count(bv)) bad_arr.insert(bv);
+                                inner_bvars.push_back(bv);
+                            }
+                            st.push_back({iq->subformula(), true});
+                            continue;
+                        }
+                        if (u->is_let()) {
+                            auto* lt = u->as_let();
+                            for (Term* lv : lt->values()) st.push_back({lv, true});
+                            scope_marks.push_back(inner_bvars.size());
+                            st.push_back({u, false});
+                            for (TermVariable* bv : lt->variables()) {
+                                if (cand_arr.count(bv)) bad_arr.insert(bv);
+                                inner_bvars.push_back(bv);
+                            }
+                            st.push_back({lt->subterm(), true});
+                            continue;
+                        }
+                        if (u->is_annotated()) {
+                            st.push_back({u->as_annot()->subterm(), true});
+                            continue;
+                        }
+                        if (u->is_lambda() || u->is_match()) {
+                            bad_arr.insert(cand_arr.begin(), cand_arr.end());
+                            break;
+                        }
+                        if (!u->is_application()) continue;
+                        auto* a = u->as_app();
+                        if (a->function()->name() == smtlib::SELECT && a->num_params() == 2 &&
+                            a->param(0)->is_variable() && cand_arr.count(a->param(0)->as_var())) {
+                            TermVariable* av = a->param(0)->as_var();
+                            Term* idx = a->param(1);
+                            bool ok = !term_uses_var(idx, av);
+                            if (ok && !inner_bvars.empty()) {
+                                std::unordered_set<TermVariable*> ib(inner_bvars.begin(), inner_bvars.end());
+                                if (!collect_target_vars(idx, ib).empty()) ok = false;
+                            }
+                            if (!ok) {
+                                bad_arr.insert(av);
+                            } else {
+                                auto& vec = reads_of[av];
+                                if (std::find(vec.begin(), vec.end(), idx) == vec.end()) {
+                                    vec.push_back(idx);
+                                    if (vec.size() > 6) bad_arr.insert(av);
+                                }
+                            }
+                            st.push_back({idx, true});
+                            continue;
+                        }
+                        for (Term* p : a->parameters()) st.push_back({p, true});
+                    }
+
+                    std::unordered_set<TermVariable*> pending_arr;
+                    std::vector<TermVariable*> pending_order;
+                    for (TermVariable* av : cur_vars) {
+                        if (!cand_arr.count(av) || bad_arr.count(av)) continue;
+                        auto rit = reads_of.find(av);
+                        if (rit == reads_of.end() || rit->second.empty()) continue;
+                        pending_arr.insert(av);
+                        pending_order.push_back(av);
+                    }
+                    if (pending_order.empty()) break;
+
+                    // Pick only vars whose index terms mention NO variable in pending_arr so that
+                    // post-order transform_term never mutates an index before visiting its parent select.
+                    // If every pending var depends on another (rare cycle), peel just one var in this pass.
+                    std::vector<TermVariable*> batch;
+                    for (TermVariable* av : pending_order) {
+                        bool dep_on_pending = false;
+                        for (Term* idx : reads_of.at(av)) {
+                            if (!collect_target_vars(idx, pending_arr).empty()) {
+                                dep_on_pending = true;
+                                break;
+                            }
+                        }
+                        if (!dep_on_pending) batch.push_back(av);
+                    }
+                    if (batch.empty()) batch.push_back(pending_order.front());
+
+                    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> sel_repl;
+                    std::unordered_set<TermVariable*> elim_arr;
+                    std::vector<TermVariable*> new_vars;
+                    for (TermVariable* av : batch) {
+                        const auto& idxs = reads_of.at(av);
+                        Sort* asort = av->sort()->real_sort();
+                        Sort* esort = asort->args()[1]->real_sort();
+                        FunctionSymbol* sf = th_.get_select_fun(asort);
+                        std::vector<TermVariable*> fvs;
+                        fvs.reserve(idxs.size());
+                        for (size_t k = 0; k < idxs.size(); ++k) {
+                            TermVariable* fv = th_.create_fresh_term_variable("@bqas_" + std::to_string(fresh_ctr_++), esort);
+                            fvs.push_back(fv);
+                            new_vars.push_back(fv);
+                        }
+                        for (size_t k = 0; k < idxs.size(); ++k) {
+                            Term* acc = fvs[k];
+                            for (size_t m = k; m > 0; --m) {
+                                Term* eq = rewriter_.rewrite(th_.mk_eq(idxs[k], idxs[m - 1]), {}, term_req_);
+                                if (eq == th_.true_term()) { acc = fvs[m - 1]; break; }
+                                if (eq == th_.false_term()) continue;
+                                acc = th_.mk_ite(eq, fvs[m - 1], acc);
+                            }
+                            sel_repl[th_.term(sf, av, idxs[k])] = acc;
+                        }
+                        elim_arr.insert(av);
+                    }
+                    if (elim_arr.empty()) break;
+                    pbody = transform_term(th_, pbody, [&](Term* u) -> Term* {
+                        auto it = sel_repl.find(u);
+                        return (it != sel_repl.end()) ? it->second : u;
+                    }, [&]() { return term_req_ && term_req_->is_termination_requested(); });
+                    if (!pbody) return nullptr;
+                    std::vector<TermVariable*> next_vars;
+                    for (TermVariable* v : cur_vars) {
+                        if (term_uses_var(pbody, v)) next_vars.push_back(v);
+                    }
+                    for (TermVariable* v : new_vars) {
+                        if (term_uses_var(pbody, v)) next_vars.push_back(v);
+                    }
+                    cur_vars = std::move(next_vars);
+                    pbody = push_negations(rewriter_.rewrite(pbody, {}, term_req_));
+                }
+            }
+
             // Generalized DER + exact bijective inverse elimination (Bitwuzla quant.cpp)
             std::vector<TermVariable*> kept_vars;
-            pbody = eliminate_der_and_inverses(vars, pbody, kept_vars);
+            pbody = eliminate_der_and_inverses(cur_vars, pbody, kept_vars);
             pbody = rewriter_.rewrite(pbody, {}, term_req_);
             pbody = push_negations(pbody);
 

@@ -418,10 +418,16 @@ static void test_bv_four_phases() {
                           th->bitvec_const(BigInt(16), 8)),
                 th->term(th->get_function(smtlib::BVUGT, s2), vx, th->bitvec_const(BigInt(0), 8))));
         chk(qs.preprocess_for_test(q_der) == th->true_term(), "Quant DER + inverse elim");
-        // (forall qx qy. (or (= qx y) (= qy x))) -> splits into independent 1-var foralls!
-        Term* q_ms = th->quantified_formula(
+        // (forall qx qy. (or (= qx y) (= qy x))) -> miniscopes to trivial universal falsehoods -> false
+        Term* q_ms_false = th->quantified_formula(
             QuantifiedFormula::FORALL, std::array<TermVariable*, 2>{vx, vy},
             th->mk_or(th->mk_eq(vx, y), th->mk_eq(vy, x)));
+        chk(qs.preprocess_for_test(q_ms_false) == th->false_term(), "Quant OR miniscoping trivial false");
+        // (forall qx qy. (or (bvule qx y) (bvule qy x))) -> splits into independent 1-var foralls!
+        FunctionSymbol* bvule_f = th->get_function(smtlib::BVULE, s2);
+        Term* q_ms = th->quantified_formula(
+            QuantifiedFormula::FORALL, std::array<TermVariable*, 2>{vx, vy},
+            th->mk_or(th->term(bvule_f, vx, y), th->term(bvule_f, vy, x)));
         Term* ms_res = qs.preprocess_for_test(q_ms);
         chk(ms_res->is_application() && ms_res->as_app()->function()->name() == smtlib::OR &&
             ms_res->as_app()->param(0)->is_quantified() && ms_res->as_app()->param(1)->is_quantified(),
@@ -1202,6 +1208,95 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         parser.parse_string(smt);
         chk(log.errs.empty(), log.errs.c_str());
         chk(out.str().find("sat\n") != std::string::npos, "post-pop subst elision sat");
+    }
+
+    // 19. Nested quantified-array scalarization with cross-var index dependency (ABV)
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-logic ABV)
+            (declare-fun x12 () (_ BitVec 64))
+            (declare-fun x6 () (_ BitVec 64))
+            (declare-fun x10 () (_ BitVec 64))
+            (declare-fun x4 () (Array (_ BitVec 64) (Array (_ BitVec 64) (_ BitVec 64))))
+            (declare-fun x5 () (Array (_ BitVec 64) (Array (_ BitVec 64) (_ BitVec 64))))
+            (declare-fun x11 () (Array (_ BitVec 64) (Array (_ BitVec 64) (_ BitVec 32))))
+            (assert (forall ((x2 (Array (_ BitVec 64) (_ BitVec 64)))
+                             (x3 (Array (_ BitVec 64) (_ BitVec 32)))
+                             (x9 (Array (_ BitVec 64) (_ BitVec 64))))
+              (= (_ bv1 32)
+                 (select (select (store x11 x12 x3)
+                                 (select (select (store x5 x12 x2) x10) x6))
+                         (bvadd (_ bv8 64)
+                                (select (select (store x4 x12 x9) x10) x6))))))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("sat\n") != std::string::npos, "nested quant array scalarization sat");
+    }
+
+    // 20. Quantified array store-DER and partial-var ite miniscoping
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-logic ABV)
+            (declare-fun target () (Array (_ BitVec 8) (Array (_ BitVec 8) (_ BitVec 8))))
+            (declare-fun base () (Array (_ BitVec 8) (Array (_ BitVec 8) (_ BitVec 8))))
+            (declare-fun k () (_ BitVec 8))
+            (declare-fun j () (_ BitVec 8))
+            (assert (forall ((a (Array (_ BitVec 8) (_ BitVec 8))) (y (_ BitVec 8)))
+              (or (not (= target (store base k a)))
+                  (ite (= y k)
+                       (= (select a j) (_ bv5 8))
+                       (= (select (select target k) j) (_ bv5 8))))))
+            (assert (not (= (select (select target k) j) (_ bv5 8))))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("sat\n") != std::string::npos, "quant array store-DER sat");
+    }
+
+    // 21. Trivial universal falsehood with distinct
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-logic BV)
+            (declare-fun c () (_ BitVec 8))
+            (assert (forall ((x (_ BitVec 8))) (distinct x c)))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("unsat\n") != std::string::npos, "quant distinct trivial unsat");
     }
 
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
