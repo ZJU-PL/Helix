@@ -56,6 +56,7 @@ void HelixSolver::init_engine() {
     bv_quant_ = std::make_unique<bv::BvQuantSolver>(theory_, options_.logger(), &timeout_);
     dl_solver_ = std::make_unique<dl::DiffLogicSolver>(theory_, options_.logger(), &timeout_);
     ef_solver_ = std::make_unique<ef::EfSolver>(theory_, options_.logger(), &timeout_);
+    nia_bv_solver_ = std::make_unique<nia::NiaBvApproxSolver>(theory_, options_.logger(), &timeout_);
     clausifier_->set_pattern_map(&pattern_map_);
     clausifier_->set_ite_flattening(options_.ite_flattening());
 
@@ -74,6 +75,7 @@ void HelixSolver::init_engine() {
     bv_model_active_ = false;
     dl_model_active_ = false;
     ef_model_active_ = false;
+    nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
     bv_quant_unsat_core_active_ = false;
     bv_quant_unsat_assump_active_ = false;
@@ -368,6 +370,7 @@ void HelixSolver::push(uint32_t levels) {
     bv_model_active_ = false;
     dl_model_active_ = false;
     ef_model_active_ = false;
+    nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
     bv_quant_unsat_core_active_ = false;
     bv_quant_unsat_assump_active_ = false;
@@ -406,6 +409,7 @@ void HelixSolver::pop(uint32_t levels) {
     bv_model_active_ = false;
     dl_model_active_ = false;
     ef_model_active_ = false;
+    nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
     last_result_ = LBool::UNKNOWN;
 }
@@ -437,6 +441,7 @@ LBool HelixSolver::assert_term(Term* term) {
     bv_model_active_ = false;
     dl_model_active_ = false;
     ef_model_active_ = false;
+    nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
     bv_quant_unsat_core_active_ = false;
     bv_quant_unsat_assump_active_ = false;
@@ -481,6 +486,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     bv_model_active_ = false;
     dl_model_active_ = false;
     ef_model_active_ = false;
+    nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
     reason_unknown_ = ReasonUnknown::NONE;
     engine_->clear_assumptions();
@@ -717,6 +723,33 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             return LBool::UNKNOWN;
         }
         ef_solver_->reset();
+    }
+
+    // SAT-only fast path: bounded QF_NIA -> QF_BV under-approximation with exact BigInt verification.
+    if (nia_bv_solver_ &&
+        stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
+        !options_.produce_proofs() && !options_.proof_check_mode() &&
+        !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
+        !options_.produce_unsat_assumptions() &&
+        options_.effective_proof_mode() == ProofMode::NONE &&
+        nia::NiaBvApproxSolver::can_handle(theory_, assertions_, assumptions)) {
+        int64_t budget_ms = 250;
+        if (options_.timeout_ms() > 0) {
+            budget_ms = std::min<int64_t>(budget_ms, std::max<int64_t>(1, options_.timeout_ms() / 4));
+        }
+        if (nia_bv_solver_->solve(assertions_, options_.sat_solver(), budget_ms) == nia::NiaBvResult::SAT) {
+            last_result_ = LBool::SAT;
+            nia_bv_model_active_ = true;
+            model_valid_ = true;
+            if (options_.model_check_mode()) {
+                std::string err;
+                if (!nia_bv_solver_->check_assertions(assertions_, err)) {
+                    options_.logger().error(err);
+                }
+            }
+            return LBool::SAT;
+        }
+        nia_bv_solver_->reset();
     }
 
     if (core_deferred_) {
@@ -1034,6 +1067,14 @@ std::vector<GetValueResult> HelixSolver::get_value(std::span<Term* const> terms)
         }
         return res;
     }
+    if (nia_bv_model_active_) {
+        std::vector<GetValueResult> res;
+        res.reserve(terms.size());
+        for (Term* t : terms) {
+            res.push_back({t, nia_bv_solver_->evaluate(t)});
+        }
+        return res;
+    }
     if (dl_model_active_) {
         std::vector<GetValueResult> res;
         res.reserve(terms.size());
@@ -1066,13 +1107,14 @@ std::vector<std::pair<std::string, bool>> HelixSolver::get_assignment() {
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
         throw SMTLIBException("No assignment available");
     }
-    if (!bv_model_active_ && !bv_quant_model_active_ && !dl_model_active_) ensure_model_built();
+    if (!bv_model_active_ && !bv_quant_model_active_ && !dl_model_active_ && !nia_bv_model_active_) ensure_model_built();
     std::vector<std::pair<std::string, bool>> res;
     for (const auto& [name, term] : named_assertions_) {
         if (term->sort()->is_bool_sort()) {
             Term* v = bv_quant_model_active_ ? bv_quant_->evaluate(term)
                     : (dl_model_active_ ? dl_solver_->evaluate(term)
-                    : (bv_model_active_ ? bv_theory_->evaluate(term) : model_->evaluate(term)));
+                    : (nia_bv_model_active_ ? nia_bv_solver_->evaluate(term)
+                    : (bv_model_active_ ? bv_theory_->evaluate(term) : model_->evaluate(term))));
             res.emplace_back(name, v == theory_.true_term());
         }
     }
@@ -1091,6 +1133,9 @@ std::string HelixSolver::get_model_string() {
     }
     if (ef_model_active_) {
         return ef_solver_->format_model();
+    }
+    if (nia_bv_model_active_) {
+        return nia_bv_solver_->format_model();
     }
     if (dl_model_active_) {
         std::ostringstream os;

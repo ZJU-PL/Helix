@@ -13,6 +13,7 @@
 #include "theory/difflogic/diff_logic_theory.hpp"
 #include "exists_forall/ef_solver.hpp"
 #include "theory/linar/linar_solve.hpp"
+#include "theory/linar/nia_bv_approx.hpp"
 #include "theory/quant/quantifier_theory.hpp"
 #include "util/timeout.hpp"
 
@@ -107,6 +108,7 @@ private:
     std::unique_ptr<bv::BvQuantSolver> bv_quant_;
     std::unique_ptr<dl::DiffLogicSolver> dl_solver_;
     std::unique_ptr<ef::EfSolver> ef_solver_;
+    std::unique_ptr<nia::NiaBvApproxSolver> nia_bv_solver_;
     std::unique_ptr<ModelBuilder> model_;
 
     bool bv_deferred_ = false;
@@ -116,6 +118,7 @@ private:
     bool bv_model_active_ = false;
     bool dl_model_active_ = false;
     bool ef_model_active_ = false;
+    bool nia_bv_model_active_ = false;
     bool bv_quant_model_active_ = false;
     bool bv_quant_unsat_core_active_ = false;
     bool bv_quant_unsat_assump_active_ = false;

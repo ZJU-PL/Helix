@@ -4,7 +4,8 @@
 #include "convert/ite_flattener.hpp"
 #include "dpll/bool_gate.hpp"
 #include "dpll/dpll_engine.hpp"
-#include "logic/theory.hpp"
+#include "logic/smtlib_constants.hpp"
+#include "theory/linar/nia_bv_approx.hpp"
 
 #include <iostream>
 #include <sstream>
@@ -534,6 +535,116 @@ static void test_pending_conflict_restart_regression() {
     ++g_passed;
 }
 
+static void test_nia_bv_under_approx() {
+    struct CaptureErrLog : helix::LogProxy {
+        std::string errs;
+        void log(int level, const std::string& msg) override {
+            if (level <= helix::LogProxy::LOGLEVEL_ERROR) errs += msg + "\n";
+        }
+    };
+    auto run_checked = [](const std::string& smt,
+                          const std::vector<std::pair<std::string, std::string>>& opts = {}) {
+        CaptureErrLog log;
+        helix::OptionMap options(log, false);
+        options.set(":print-success", false);
+        for (const auto& [k, v] : opts) options.set_from_string(k, v);
+        helix::HelixSolver solver(options);
+        std::ostringstream out;
+        helix::SMTLIB2Parser parser(solver, options, out);
+        parser.parse_string(smt);
+        CHECK(log.errs.empty());
+        return trim(out.str());
+    };
+
+    // 1. Sum of three cubes with small solution: 92 = 4^3 + 3^3 + 1^3 (found directly via BV!)
+    {
+        std::string r = run_checked(R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_NIA)
+            (declare-fun x1 () Int)
+            (declare-fun x2 () Int)
+            (declare-fun x3 () Int)
+            (assert (= 92 (+ (* x1 x1 x1) (* x2 x2 x2) (* x3 x3 x3))))
+            (check-sat)
+        )");
+        CHECK(r == "sat");
+    }
+
+    // 2. Signed product, abs, let, ite, distinct, Bool var, get-value & get-model
+    {
+        std::string r = run_checked(R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_NIA)
+            (declare-fun x () Int)
+            (declare-fun y () Int)
+            (declare-fun b () Bool)
+            (assert (< x 0))
+            (assert (> y 0))
+            (assert (= (* x y) (- 15)))
+            (assert (let ((d (abs (- x y)))) (ite b (= d 8) (= d 16))))
+            (assert (distinct x y 0))
+            (check-sat)
+            (get-value ((= (* x y) (- 15)) b))
+        )");
+        CHECK(r.rfind("sat\n", 0) == 0);
+        CHECK(r.find("((= (* x y) (- 15)) true)") != std::string::npos);
+    }
+
+    // 3. Unsatisfiable QF_NIA falls back cleanly to main solver and returns unsat
+    {
+        std::string r = run_checked(R"(
+            (set-logic QF_NIA)
+            (declare-fun x () Int)
+            (assert (= (* x x) (- 1)))
+            (check-sat)
+        )");
+        CHECK(r == "unsat");
+    }
+
+    // 4. Direct solver API check on negative/nonneg bounds and unsupported ops (div/mod, QF_LIA)
+    {
+        Theory th(Logics::value_of("QF_NIA"));
+        Sort* is = th.int_sort();
+        Sort* i2[2] = {is, is};
+        Term* x = th.term(th.declare_fun("x", {}, is));
+        Term* y = th.term(th.declare_fun("y", {}, is));
+        Term* mul = th.term(th.get_function(smtlib::MUL, i2), x, y);
+        Term* eq = th.mk_eq(mul, th.numeral(12, is));
+        Term* ge0 = th.term(th.get_function(smtlib::GEQ, i2), x, th.numeral(2, is));
+        std::vector<Term*> as{eq, ge0};
+        CHECK(nia::NiaBvApproxSolver::can_handle(th, as, {}));
+        SilentLogger log;
+        nia::NiaBvApproxSolver approx(th, log);
+        CHECK(approx.solve(as, "cadical", 200) == nia::NiaBvResult::SAT);
+        std::string err;
+        CHECK(approx.check_assertions(as, err));
+
+        Term* div_t = th.term(th.get_function(smtlib::DIV, i2), x, y);
+        Term* bad = th.mk_eq(div_t, th.numeral(1, is));
+        CHECK(!nia::NiaBvApproxSolver::can_handle(th, std::vector<Term*>{eq, bad}, {}));
+        Term* lin = th.mk_eq(th.term(th.get_function(smtlib::PLUS, i2), x, y), th.numeral(5, is));
+        CHECK(!nia::NiaBvApproxSolver::can_handle(th, std::vector<Term*>{lin}, {}));
+    }
+
+    // 5. Proof mode bypasses under-approx cleanly and still proves UNSAT
+    {
+        std::string r = run_checked(R"(
+            (set-option :produce-proofs true)
+            (set-option :proof-check-mode true)
+            (set-logic QF_NIA)
+            (declare-fun x () Int)
+            (assert (= (* x x) (- 1)))
+            (check-sat)
+        )");
+        CHECK(r == "unsat");
+    }
+
+    std::cout << "[PASS] test_nia_bv_under_approx\n";
+    ++g_passed;
+}
+
 int main() {
     test_truth_table3();
     test_dpll_binary_watches_and_pop();
@@ -543,6 +654,7 @@ int main() {
     test_dpll_unsat_core_minimization();
     test_bool_eq_cc_lifted_proof();
     test_pending_conflict_restart_regression();
+    test_nia_bv_under_approx();
     std::cout << "All " << g_passed << " dpll/preproc tests passed!\n";
     return 0;
 }

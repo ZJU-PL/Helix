@@ -49,6 +49,7 @@ add_library(helix_core STATIC
     theory/linar/diophantine_systems.cpp
     theory/linar/linar_solve.cpp
     theory/linar/nonlinear_solve.cpp
+    theory/linar/nia_bv_approx.cpp
     # theory/difflogic
     theory/difflogic/diff_logic_theory.cpp
     # theory/quant
