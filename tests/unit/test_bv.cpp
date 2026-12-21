@@ -2920,6 +2920,44 @@ static void test_bv_step5_distinct_n_ite_and_ipasir_up() {
         chk(errs.empty(), errs.c_str());
         chk(out == "unsat\n", ("IPASIR-UP trans+cong unsat got: " + out).c_str());
     }
+    // 5. Incremental pure-BV check-sat followed by opaque array assertion must not call
+    //    CaDiCaL add_observed_var() on previously eliminated (non-clean) variables.
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_AUFBV)
+            (declare-const b1 Bool)
+            (declare-const b2 Bool)
+            (declare-const b3 Bool)
+            (declare-const x3_4 (_ BitVec 3))
+            (declare-const x7_6 (_ BitVec 7))
+            (declare-const x7_7 (_ BitVec 7))
+            (declare-const x1_8 (_ BitVec 1))
+            (declare-const a9 (Array (_ BitVec 7) (_ BitVec 1)))
+            (declare-const a10 (Array (_ BitVec 7) (_ BitVec 1)))
+            (declare-const a12 (Array (_ BitVec 7) Bool))
+            (declare-const a13 (Array (_ BitVec 7) Bool))
+            (assert (bvuge #b1 x1_8))
+            (assert b3)
+            (check-sat)
+            (push 1)
+            (assert (not b1))
+            (check-sat)
+            (push 1)
+            (assert (= (bvudiv x7_6 x7_6) (concat x3_4 (_ bv0 4)) (bvshl x7_6 x7_7)))
+            (check-sat)
+            (pop 1)
+            (assert b2)
+            (check-sat)
+            (pop 1)
+            (assert (=> (distinct a13 a12) (distinct a10 a9)))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "sat\nsat\nunsat\nsat\nsat\n", ("incremental BV->AUFBV IPASIR-UP got: " + out).c_str());
+    }
 
     std::cout << "[PASS] test_bv_step5_distinct_n_ite_and_ipasir_up\n";
 }

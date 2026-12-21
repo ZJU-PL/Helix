@@ -47,6 +47,7 @@ private:
     LazyTheoryChecker* lazy_checker_ = nullptr;
     bool prop_connected_ = false;
     bool term_connected_ = false;
+    bool dirty_vars_ = false;
     int32_t max_var_ = 0;
     std::vector<int32_t> pending_assumptions_;
     std::vector<int8_t> model_snap_; // 1-indexed snapshot after SAT so add()/new_var() never invalidates value()

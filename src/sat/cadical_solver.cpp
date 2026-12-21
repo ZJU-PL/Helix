@@ -160,7 +160,7 @@ int CadicalSolver::solve() {
     pending_assumptions_.clear();
     model_snap_.clear();
 
-    const bool use_prop = (lazy_checker_ != nullptr && max_var_ > 0 && max_var_ <= 20000);
+    const bool use_prop = !dirty_vars_ && (lazy_checker_ != nullptr && max_var_ > 0 && max_var_ <= 20000);
     if (use_prop) {
         prop_adapter_->checker = lazy_checker_;
         prop_adapter_->max_var = max_var_;
@@ -175,6 +175,7 @@ int CadicalSolver::solve() {
     }
 
     int res = solver_->solve();
+    if (!use_prop) dirty_vars_ = true;
 
     if (res == 10) {
         model_snap_.assign(static_cast<size_t>(max_var_) + 1, 0);
@@ -204,6 +205,7 @@ bool CadicalSolver::failed(int32_t lit) const {
 
 int CadicalSolver::simplify() {
     disconnect_prop();
+    dirty_vars_ = true;
     return solver_->simplify();
 }
 
