@@ -1484,6 +1484,52 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(out.str() == "sat\n", ("ALL + produce-unsat-cores fast BV got: " + out.str()).c_str());
     }
 
+    // 27. Incremental bv_merge_ must not poison bool_cache_ / bv_cache_ across pop()
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :print-success false)
+            (set-logic QF_BV)
+            (declare-fun x () (_ BitVec 32))
+            (declare-fun y () (_ BitVec 32))
+            (declare-fun a () (_ BitVec 8))
+            (declare-fun b () (_ BitVec 8))
+            (push 1)
+            (assert (= x y))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (not (= x y)))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (bvslt ((_ sign_extend 24) a) (_ bv0 32)))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (= ((_ sign_extend 24) a) ((_ sign_extend 24) b)))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (not (= ((_ sign_extend 24) b) ((_ sign_extend 24) a))))
+            (check-sat)
+            (pop 1)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str() == "sat\nsat\nsat\nsat\nsat\n",
+            ("incremental bv_merge cache isolation got: " + out.str()).c_str());
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 

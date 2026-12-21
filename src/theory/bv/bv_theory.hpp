@@ -124,6 +124,11 @@ private:
     // AIG construction (recursive with memoization on closed terms)
     AigLit encode_bool(Term* t, const LetEnv& env);
     Bits encode_bv(Term* t, const LetEnv& env);
+    void cache_bool(Term* t, AigLit lit);
+    void cache_bv(Term* t, const Bits& bits);
+    bool has_scoped_bv_merge() const noexcept {
+        return !bv_merge_marks_.empty() && bv_merge_.merge_count() > bv_merge_marks_.front();
+    }
     Term* canonicalize_opaque(Term* t, const LetEnv& env);
     AigLit mk_term_eq(Term* a, Term* b, const LetEnv& env);
     AigLit mk_opaque_eq(Term* a, Term* b);
@@ -240,6 +245,15 @@ private:
     std::unordered_map<BitsPairKey, SignedDivCacheEntry, BitsPairKeyHash> lazy_sdiv_rem_bits_;
     std::unordered_map<TermPairKey, AigLit, TermPairHash> opaque_eq_cache_;
     std::vector<TermPairKey> opaque_eq_list_;
+    std::vector<size_t> bv_merge_marks_;
+    std::vector<Term*> bool_cache_undo_;
+    std::vector<size_t> bool_cache_marks_;
+    std::vector<Term*> bv_cache_undo_;
+    std::vector<size_t> bv_cache_marks_;
+    std::vector<TermPairKey> udiv_rem_undo_;
+    std::vector<size_t> udiv_rem_marks_;
+    std::vector<TermPairKey> sdiv_rem_undo_;
+    std::vector<size_t> sdiv_rem_marks_;
 
     // Tracked UF / Array / Opaque terms (delegated to standalone BvFunSolver & BvArraySolver)
     BvFunSolver fun_solver_;

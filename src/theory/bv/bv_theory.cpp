@@ -279,6 +279,15 @@ void BvTheory::reset() {
     bv_cache_.clear();
     udiv_rem_cache_.clear();
     sdiv_rem_cache_.clear();
+    bv_merge_marks_.clear();
+    bool_cache_undo_.clear();
+    bool_cache_marks_.clear();
+    bv_cache_undo_.clear();
+    bv_cache_marks_.clear();
+    udiv_rem_undo_.clear();
+    udiv_rem_marks_.clear();
+    sdiv_rem_undo_.clear();
+    sdiv_rem_marks_.clear();
     lazy_bv_ops_.clear();
     lazy_bv_op_map_.clear();
     lazy_udiv_rem_bits_.clear();
@@ -313,6 +322,12 @@ void BvTheory::ensure_initialized(std::string_view backend, bool track_cores) {
     cur_level_ = saved_level;
     synced_marks_.assign(saved_level, 0);
     subst_marks_.assign(saved_level, 0);
+    bv_merge_marks_.assign(saved_level, 0);
+    bool_cache_marks_.assign(saved_level, 0);
+    bv_cache_marks_.assign(saved_level, 0);
+    udiv_rem_marks_.assign(saved_level, 0);
+    sdiv_rem_marks_.assign(saved_level, 0);
+    for (uint32_t i = 0; i < saved_level; ++i) bv_merge_.push();
     backend_name_ = req;
     core_mode_ = track_cores;
     sat_ = make_sat_solver(backend, th_, logger_, term_req_);
@@ -339,6 +354,11 @@ int32_t BvTheory::get_level_act(uint32_t level) {
 void BvTheory::push() {
     synced_marks_.push_back(synced_assertions_.size());
     subst_marks_.push_back(subst_undo_.size());
+    bv_merge_marks_.push_back(bv_merge_.merge_count());
+    bool_cache_marks_.push_back(bool_cache_undo_.size());
+    bv_cache_marks_.push_back(bv_cache_undo_.size());
+    udiv_rem_marks_.push_back(udiv_rem_undo_.size());
+    sdiv_rem_marks_.push_back(sdiv_rem_undo_.size());
     bv_merge_.push();
     ++cur_level_;
     if (sat_ && cur_level_ >= level_acts_.size()) {
@@ -377,6 +397,39 @@ void BvTheory::pop(uint32_t levels) {
             }
             rewriter_.clear_cache();
         }
+        if (!bool_cache_marks_.empty()) {
+            size_t bm = bool_cache_marks_.back();
+            bool_cache_marks_.pop_back();
+            while (bool_cache_undo_.size() > bm) {
+                bool_cache_.erase(bool_cache_undo_.back());
+                bool_cache_undo_.pop_back();
+            }
+        }
+        if (!bv_cache_marks_.empty()) {
+            size_t vm = bv_cache_marks_.back();
+            bv_cache_marks_.pop_back();
+            while (bv_cache_undo_.size() > vm) {
+                bv_cache_.erase(bv_cache_undo_.back());
+                bv_cache_undo_.pop_back();
+            }
+        }
+        if (!udiv_rem_marks_.empty()) {
+            size_t um = udiv_rem_marks_.back();
+            udiv_rem_marks_.pop_back();
+            while (udiv_rem_undo_.size() > um) {
+                udiv_rem_cache_.erase(udiv_rem_undo_.back());
+                udiv_rem_undo_.pop_back();
+            }
+        }
+        if (!sdiv_rem_marks_.empty()) {
+            size_t sm2 = sdiv_rem_marks_.back();
+            sdiv_rem_marks_.pop_back();
+            while (sdiv_rem_undo_.size() > sm2) {
+                sdiv_rem_cache_.erase(sdiv_rem_undo_.back());
+                sdiv_rem_undo_.pop_back();
+            }
+        }
+        if (!bv_merge_marks_.empty()) bv_merge_marks_.pop_back();
         bv_merge_.pop();
         --cur_level_;
     }
@@ -563,6 +616,24 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
     return can;
 }
 
+void BvTheory::cache_bool(Term* t, AigLit lit) {
+    auto [it, inserted] = bool_cache_.emplace(t, lit);
+    if (inserted) {
+        if (has_scoped_bv_merge()) bool_cache_undo_.push_back(t);
+    } else {
+        it->second = lit;
+    }
+}
+
+void BvTheory::cache_bv(Term* t, const Bits& bits) {
+    auto [it, inserted] = bv_cache_.emplace(t, bits);
+    if (inserted) {
+        if (has_scoped_bv_merge()) bv_cache_undo_.push_back(t);
+    } else {
+        it->second = bits;
+    }
+}
+
 AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
     check_timeout();
     while (t->is_annotated()) t = t->as_annot()->subterm();
@@ -575,7 +646,7 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
     if (t->is_variable()) {
         if (auto it = env.find(t->as_var()); it != env.end()) return encode_bool(it->second, env);
         AigLit v = aig_->mk_var();
-        if (env.empty()) bool_cache_[t] = v;
+        if (env.empty()) cache_bool(t, v);
         return v;
     }
     if (t->is_let()) {
@@ -586,7 +657,7 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
     }
     if (!t->is_application()) {
         AigLit v = aig_->mk_var();
-        if (closed) bool_cache_[t] = v;
+        if (closed) cache_bool(t, v);
         return v;
     }
 
@@ -694,12 +765,12 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
         }
         Term* can = (arr != ps[0] || idx != ps[1]) ? th_.term(fn, arr, idx) : t;
         if (auto it = bool_cache_.find(can); it != bool_cache_.end()) {
-            if (env.empty() && can != t) bool_cache_[t] = it->second;
+            if (env.empty() && can != t) cache_bool(t, it->second);
             return it->second;
         }
         res = aig_->mk_var();
-        bool_cache_[can] = res;
-        if (env.empty() && can != t) bool_cache_[t] = res;
+        cache_bool(can, res);
+        if (env.empty() && can != t) cache_bool(t, res);
         register_select(can, arr, idx);
         return res;
     } else if (fn->is_uninterpreted()) {
@@ -720,19 +791,19 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
         }
         Term* can = ch ? th_.term(fn, cargs) : t;
         if (auto it = bool_cache_.find(can); it != bool_cache_.end()) {
-            if (env.empty() && can != t) bool_cache_[t] = it->second;
+            if (env.empty() && can != t) cache_bool(t, it->second);
             return it->second;
         }
         res = aig_->mk_var();
-        bool_cache_[can] = res;
-        if (env.empty() && can != t) bool_cache_[t] = res;
+        cache_bool(can, res);
+        if (env.empty() && can != t) cache_bool(t, res);
         if (!cargs.empty()) register_uf_app(can, fn);
         return res;
     } else {
         res = aig_->mk_var();
     }
 
-    if (env.empty()) bool_cache_[t] = res;
+    if (env.empty()) cache_bool(t, res);
     return res;
 }
 
@@ -750,7 +821,7 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
     if (t->is_variable()) {
         if (auto it = env.find(t->as_var()); it != env.end()) return encode_bv(it->second, env);
         Bits v = bb_->bv_var(w);
-        if (env.empty()) bv_cache_[t] = v;
+        if (env.empty()) cache_bv(t, v);
         return v;
     }
     if (t->is_let()) {
@@ -761,7 +832,7 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
     }
     if (!t->is_application()) {
         Bits v = bb_->bv_var(w);
-        if (closed) bv_cache_[t] = v;
+        if (closed) cache_bv(t, v);
         return v;
     }
 
@@ -815,7 +886,8 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
                     if (auto it = udiv_rem_cache_.find(key); it != udiv_rem_cache_.end()) return it->second;
                     Bits q, r;
                     bb_->bv_udiv_urem(encode_bv(ps[0], env), encode_bv(ps[1], env), q, r);
-                    auto [it2, _] = udiv_rem_cache_.emplace(key, std::make_pair(std::move(q), std::move(r)));
+                    auto [it2, ins2] = udiv_rem_cache_.emplace(key, std::make_pair(std::move(q), std::move(r)));
+                    if (ins2 && has_scoped_bv_merge()) udiv_rem_undo_.push_back(key);
                     return it2->second;
                 }
                 Bits q, r;
@@ -849,7 +921,9 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
                 entry.sb = sb;
                 bb_->bv_udiv_urem(abs_a, abs_b, entry.uq, entry.ur);
                 if (env.empty()) {
-                    sdiv_rem_cache_.emplace(TermPairKey{ps[0], ps[1]}, entry);
+                    TermPairKey key{ps[0], ps[1]};
+                    auto [it2, ins2] = sdiv_rem_cache_.emplace(key, entry);
+                    if (ins2 && has_scoped_bv_merge()) sdiv_rem_undo_.push_back(key);
                 }
                 return entry;
             };
@@ -900,7 +974,7 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
                 AigLit c = encode_bool(cps[0], env);
                 if (c == AIG_TRUE) {
                     tail = encode_bv(cps[1], env);
-                    bv_cache_[cur] = tail;
+                    cache_bv(cur, tail);
                     hit = true;
                     break;
                 }
@@ -916,7 +990,7 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
             for (size_t i = chain.size(); i > 0; --i) {
                 const auto& f = chain[i - 1];
                 if (f.c != AIG_FALSE) tail = bb_->bv_ite(f.c, f.thn, tail);
-                bv_cache_[f.node] = tail;
+                cache_bv(f.node, tail);
             }
             return tail;
         }
@@ -935,12 +1009,12 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
         }
         Term* can = (arr != ps[0] || idx != ps[1]) ? th_.term(fn, arr, idx) : t;
         if (auto it = bv_cache_.find(can); it != bv_cache_.end()) {
-            if (env.empty() && can != t) bv_cache_[t] = it->second;
+            if (env.empty() && can != t) cache_bv(t, it->second);
             return it->second;
         }
         res = bb_->bv_var(w);
-        bv_cache_[can] = res;
-        if (env.empty() && can != t) bv_cache_[t] = res;
+        cache_bv(can, res);
+        if (env.empty() && can != t) cache_bv(t, res);
         register_select(can, arr, idx);
         return res;
     } else if (fn->is_uninterpreted()) {
@@ -961,19 +1035,19 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
         }
         Term* can = ch ? th_.term(fn, cargs) : t;
         if (auto it = bv_cache_.find(can); it != bv_cache_.end()) {
-            if (env.empty() && can != t) bv_cache_[t] = it->second;
+            if (env.empty() && can != t) cache_bv(t, it->second);
             return it->second;
         }
         res = bb_->bv_var(w);
-        bv_cache_[can] = res;
-        if (env.empty() && can != t) bv_cache_[t] = res;
+        cache_bv(can, res);
+        if (env.empty() && can != t) cache_bv(t, res);
         if (!cargs.empty()) register_uf_app(can, fn);
         return res;
     } else {
         res = bb_->bv_var(w);
     }
 
-    if (env.empty()) bv_cache_[t] = res;
+    if (env.empty()) cache_bv(t, res);
     return res;
 }
 
