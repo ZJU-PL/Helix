@@ -14,6 +14,10 @@ namespace helix {
 
 namespace {
 
+bool term_id_less(const Term* a, const Term* b) noexcept {
+    return a->id() < b->id();
+}
+
 Term* strip_annots_shallow(Term* t) {
     while (t && t->is_annotated()) t = t->as_annot()->subterm();
     return t;
@@ -392,7 +396,7 @@ Term* apply_perm_canon(Theory& th,
         if (nm == smtlib::AND || nm == smtlib::OR || nm == smtlib::EQUALS ||
             nm == smtlib::DISTINCT || nm == smtlib::XOR ||
             nm == smtlib::PLUS || nm == smtlib::MUL) {
-            std::sort(nps.begin(), nps.end());
+            std::sort(nps.begin(), nps.end(), term_id_less);
         }
         Term* res = th.term(app->function(), nps);
         memo[root] = res;
@@ -492,7 +496,7 @@ Term* factor_common_conjuncts(Theory& th, Term* formula, size_t max_nodes) {
     std::vector<std::vector<Term*>> branch_conjs(disj.size());
     for (size_t i = 0; i < disj.size(); ++i) {
         collect_flat_op(disj[i], smtlib::AND, branch_conjs[i], max_nodes);
-        std::sort(branch_conjs[i].begin(), branch_conjs[i].end());
+        std::sort(branch_conjs[i].begin(), branch_conjs[i].end(), term_id_less);
         branch_conjs[i].erase(std::unique(branch_conjs[i].begin(), branch_conjs[i].end()),
                               branch_conjs[i].end());
         if (branch_conjs[i].empty()) return formula;
@@ -505,7 +509,7 @@ Term* factor_common_conjuncts(Theory& th, Term* formula, size_t max_nodes) {
         next.clear();
         std::set_intersection(common.begin(), common.end(),
                               branch_conjs[i].begin(), branch_conjs[i].end(),
-                              std::back_inserter(next));
+                              std::back_inserter(next), term_id_less);
         common.swap(next);
     }
     if (common.empty()) return formula;
@@ -533,7 +537,7 @@ Term* factor_common_conjuncts(Theory& th, Term* formula, size_t max_nodes) {
 EPartition EPartition::make_eq(Term* a, Term* b) {
     EPartition p;
     if (!a || !b || a == b) return p;
-    if (a > b) std::swap(a, b);
+    if (a->id() > b->id()) std::swap(a, b);
     p.classes.push_back({a, b});
     return p;
 }
@@ -564,7 +568,7 @@ EPartition EPartition::meet(const EPartition& p1, const EPartition& p2) {
         x = find(x);
         y = find(y);
         if (x != y) {
-            if (terms[y] < terms[x]) std::swap(x, y);
+            if (terms[y]->id() < terms[x]->id()) std::swap(x, y);
             parent[y] = x;
         }
     };
@@ -580,12 +584,12 @@ EPartition EPartition::meet(const EPartition& p1, const EPartition& p2) {
     EPartition res;
     for (auto& [_, g] : groups) {
         if (g.size() >= 2) {
-            std::sort(g.begin(), g.end());
+            std::sort(g.begin(), g.end(), term_id_less);
             res.classes.push_back(std::move(g));
         }
     }
     std::sort(res.classes.begin(), res.classes.end(),
-              [](const auto& a, const auto& b) { return a[0] < b[0]; });
+              [](const auto& a, const auto& b) { return a[0]->id() < b[0]->id(); });
     return res;
 }
 
@@ -608,12 +612,12 @@ EPartition EPartition::join(const EPartition& p1, const EPartition& p2) {
     EPartition res;
     for (auto& [_, g] : inter) {
         if (g.size() >= 2) {
-            std::sort(g.begin(), g.end());
+            std::sort(g.begin(), g.end(), term_id_less);
             res.classes.push_back(std::move(g));
         }
     }
     std::sort(res.classes.begin(), res.classes.end(),
-              [](const auto& a, const auto& b) { return a[0] < b[0]; });
+              [](const auto& a, const auto& b) { return a[0]->id() < b[0]->id(); });
     return res;
 }
 
@@ -736,7 +740,7 @@ bool apply_core_subst(Theory& th,
                 record_cheap(r, l);
             } else if (l_var && r_var && l != r) {
                 // Canonical direction to prevent trivial 2-cycles
-                if (l < r) record_cheap(r, l);
+                if (l->id() < r->id()) record_cheap(r, l);
                 else record_cheap(l, r);
             } else if (l_var || r_var) {
                 deferred_eqs.push_back(atom);
@@ -924,12 +928,16 @@ bool apply_conditional_definitions(Theory& th, std::vector<Term*>& assertions) {
     };
 
     std::unordered_map<GroupKey, std::vector<CondEntry>, GroupKeyHash> groups;
+    std::vector<GroupKey> group_order;
     for (size_t i = 0; i < assertions.size(); ++i) {
         Term* target = nullptr;
         Rational val;
         std::vector<std::pair<Term*, bool>> conds;
         if (!parse_cond_def_clause(assertions[i], target, val, conds)) continue;
-        std::sort(conds.begin(), conds.end());
+        std::sort(conds.begin(), conds.end(), [](const auto& a, const auto& b) {
+            return (a.first->id() != b.first->id()) ? (a.first->id() < b.first->id())
+                                                    : (a.second < b.second);
+        });
         // Deduplicate & reject contradictory condition literals
         bool ok = true;
         std::vector<Term*> vars;
@@ -941,12 +949,16 @@ bool apply_conditional_definitions(Theory& th, std::vector<Term*>& assertions) {
             vars.push_back(conds[j].first);
         }
         if (!ok || vars.empty() || vars.size() > 4) continue;
-        groups[{target, vars}].push_back({i, target, std::move(val), std::move(conds)});
+        GroupKey gk{target, vars};
+        auto [it, ins] = groups.try_emplace(gk);
+        if (ins) group_order.push_back(it->first);
+        it->second.push_back({i, target, std::move(val), std::move(conds)});
     }
 
     std::vector<bool> drop(assertions.size(), false);
     std::vector<Term*> new_defs;
-    for (const auto& [key, entries] : groups) {
+    for (const auto& key : group_order) {
+        const auto& entries = groups.at(key);
         const size_t m = key.vars.size();
         const size_t rows = size_t{1} << m;
         if (entries.size() != rows) continue;
@@ -1071,10 +1083,10 @@ bool apply_symmetry_breaking(Theory& th, std::vector<Term*>& assertions) {
         }
         if (!ok || !common_t || csts.size() < 2) continue;
         // Skip if common_t is itself one of the constants (degenerate)
-        std::sort(csts.begin(), csts.end());
+        std::sort(csts.begin(), csts.end(), term_id_less);
         csts.erase(std::unique(csts.begin(), csts.end()), csts.end());
         if (csts.size() < 2) continue;
-        if (std::binary_search(csts.begin(), csts.end(), common_t)) continue;
+        if (std::binary_search(csts.begin(), csts.end(), common_t, term_id_less)) continue;
         if (!seen_range_term.insert(common_t).second) continue;
 
         bool merged = false;

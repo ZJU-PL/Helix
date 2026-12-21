@@ -8,30 +8,67 @@ on:
 jobs:
   build-and-test:
     name: ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Release (built-in SAT)
+          - name: Ubuntu Release (built-in SAT)
+            os: ubuntu-latest
             preset: release-builtin
-          - name: Debug ASan/UBSan (built-in SAT)
+            use_cadical: false
+          - name: Ubuntu Release (CaDiCaL)
+            os: ubuntu-latest
+            preset: release
+            use_cadical: true
+          - name: Ubuntu Debug ASan/UBSan (built-in SAT)
+            os: ubuntu-latest
             preset: asan
+            use_cadical: false
             extra_flags: -DHELIX_USE_CADICAL=OFF
+          - name: Ubuntu Debug ASan/UBSan (CaDiCaL)
+            os: ubuntu-latest
+            preset: asan
+            use_cadical: true
+          - name: macOS Release (built-in SAT)
+            os: macos-latest
+            preset: release-builtin
+            use_cadical: false
+          - name: macOS Release (CaDiCaL)
+            os: macos-latest
+            preset: release
+            use_cadical: true
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Install dependencies (Ubuntu)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libgmp-dev pkg-config
+          pkgs="ninja-build libgmp-dev pkg-config"
+          if [ "${{ matrix.use_cadical }}" = "true" ]; then
+            pkgs="$pkgs libcadical-dev"
+          fi
+          sudo apt-get install -y $pkgs
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          pkgs="ninja gmp pkg-config"
+          if [ "${{ matrix.use_cadical }}" = "true" ]; then
+            pkgs="$pkgs cadical"
+          fi
+          brew install $pkgs
 
       - name: Configure
-        run: cmake --preset ${{ matrix.preset }} ${{ matrix.extra_flags }}
+        run: cmake --preset "${{ matrix.preset }}" ${{ matrix.extra_flags }}
 
       - name: Build
-        run: cmake --build --preset ${{ matrix.preset }} --parallel
+        run: cmake --build --preset "${{ matrix.preset }}" --parallel
 
       - name: Test
-        run: ctest --preset ${{ matrix.preset }}
+        shell: bash
+        run: |
+          jobs="$(command -v nproc >/dev/null && nproc || sysctl -n hw.ncpu)"
+          ctest --preset "${{ matrix.preset }}" --parallel "${jobs}"

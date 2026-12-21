@@ -3,6 +3,7 @@
 #include "util/hash_utils.hpp"
 
 #include <bit>
+#include <cmath>
 #include <cstdlib>
 #include <limits>
 #include <numeric>
@@ -687,7 +688,16 @@ double Rational::to_double() const noexcept {
         return static_cast<double>(num_) / static_cast<double>(den_);
     }
     BigRat* p = big_ptr();
-    return mpz_get_d(p->num.raw()) / mpz_get_d(p->den.raw());
+    long exp_n = 0;
+    long exp_d = 0;
+    double dn = mpz_get_d_2exp(&exp_n, p->num.raw());
+    double dd = mpz_get_d_2exp(&exp_d, p->den.raw());
+    if (dd == 0.0) return std::numeric_limits<double>::quiet_NaN();
+    if (dn == 0.0) return 0.0;
+    long diff = exp_n - exp_d;
+    if (diff > 1025) return (dn > 0.0) ? std::numeric_limits<double>::infinity() : -std::numeric_limits<double>::infinity();
+    if (diff < -1075) return 0.0;
+    return std::ldexp(dn / dd, static_cast<int>(diff));
 }
 
 } // namespace helix

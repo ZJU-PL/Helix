@@ -14,7 +14,7 @@
     },
     {
       "name": "release",
-      "displayName": "Release (LTO, auto CaDiCaL)",
+      "displayName": "Release (LTO, CaDiCaL)",
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",

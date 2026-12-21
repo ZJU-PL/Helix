@@ -3,6 +3,7 @@
 #include "logic/term.hpp"
 #include "logic/theory.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -77,12 +78,14 @@ public:
     static constexpr int32_t FALSE_STATUS = 0;
 
     DPLLAtom(AtomKind kind, uint32_t assertion_stack_level, int32_t hash) noexcept
-        : kind_(kind), assertion_stack_level_(assertion_stack_level), hash_(hash) {}
+        : kind_(kind), assertion_stack_level_(assertion_stack_level), hash_(hash),
+          seq_id_(next_seq_id()) {}
     virtual ~DPLLAtom() = default;
 
     AtomKind kind() const noexcept { return kind_; }
     uint32_t assertion_stack_level() const noexcept { return assertion_stack_level_; }
     int32_t hash_code() const noexcept { return hash_; }
+    uint64_t seq_id() const noexcept { return seq_id_; }
 
     // Polarity-aware cached Literal accessors
     Literal get_pos_lit() noexcept { return Literal(this, false); }
@@ -134,9 +137,15 @@ public:
     bool is_undecided() const noexcept { return decide_status == 0; }
 
 private:
+    static uint64_t next_seq_id() noexcept {
+        static std::atomic<uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
     AtomKind kind_;
     uint32_t assertion_stack_level_;
     int32_t hash_;
+    uint64_t seq_id_;
 };
 
 class BooleanVarAtom : public DPLLAtom {

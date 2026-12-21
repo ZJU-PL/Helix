@@ -9,6 +9,8 @@ find_path(CaDiCaL_INCLUDE_DIR
         /opt/homebrew/include
         /usr/local/include
         /usr/include
+    PATH_SUFFIXES
+        cadical
 )
 
 find_library(CaDiCaL_LIBRARY

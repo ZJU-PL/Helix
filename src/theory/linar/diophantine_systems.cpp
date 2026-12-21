@@ -1,6 +1,7 @@
 #include "theory/linar/diophantine_systems.hpp"
 
 #include <algorithm>
+#include <map>
 #include <unordered_map>
 
 namespace helix {
@@ -136,7 +137,7 @@ DiophantineSolver::Status DiophantineSolver::solve(size_t max_bits, size_t max_s
     }
 
     // Solve each connected component independently so UNSAT explanations stay minimal!
-    std::unordered_map<uint32_t, std::vector<uint32_t>> comp_rows;
+    std::map<uint32_t, std::vector<uint32_t>> comp_rows;
     for (uint32_t r = 0; r < nrows; ++r) {
         if (!row_done[r]) comp_rows[comp_find(r)].push_back(r);
     }

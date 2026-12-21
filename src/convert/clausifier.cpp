@@ -1623,8 +1623,16 @@ bool Clausifier::try_encode_cached_gate(Term* f, bool need_pos, bool need_neg,
                 t->as_app()->function()->is_uninterpreted());
     };
 
+    auto lit_det_key = [](Literal l) noexcept -> uint64_t {
+        DPLLAtom* a = l.get_atom();
+        return a ? ((a->seq_id() << 1) | (l.is_negated() ? 1ULL : 0ULL))
+                 : (l.is_negated() ? 1ULL : 0ULL);
+    };
+
     auto canon_and = [&](std::vector<Literal> lits, bool flip) -> Literal {
-        std::sort(lits.begin(), lits.end());
+        std::sort(lits.begin(), lits.end(), [&](Literal x, Literal y) {
+            return lit_det_key(x) < lit_det_key(y);
+        });
         std::vector<Literal> uniq;
         uniq.reserve(lits.size());
         for (Literal l : lits) {
@@ -1649,7 +1657,7 @@ bool Clausifier::try_encode_cached_gate(Term* f, bool need_pos, bool need_neg,
         if (b == true_lit_) return eff_flip ? a : a.negate();
         if (a == false_lit_) return eff_flip ? b.negate() : b;
         if (b == false_lit_) return eff_flip ? a.negate() : a;
-        if (b < a) std::swap(a, b);
+        if (lit_det_key(b) < lit_det_key(a)) std::swap(a, b);
         return lookup_or_emit_gate(f, GateOp::XOR2, {a, b}, eff_flip, need_pos, need_neg, source);
     };
 

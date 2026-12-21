@@ -1242,6 +1242,7 @@ bool NonlinearSolve::run_icp(int& budget, Clause*& out_conflict) {
     };
 
     std::unordered_map<Term*, Iv, TermPtrHash, TermPtrEq> ivs;
+    std::vector<Term*> iv_order;
     auto seed_term = [&](Term* t, bool is_int) {
         if (ivs.count(t)) return;
         Iv iv;
@@ -1251,6 +1252,7 @@ bool NonlinearSolve::run_icp(int& budget, Clause*& out_conflict) {
             iv.has_lo = iv.has_hi = true;
             iv.lo = iv.hi = aff.constant();
             ivs.emplace(t, std::move(iv));
+            iv_order.push_back(t);
             return;
         }
         Rational off, sc;
@@ -1277,6 +1279,7 @@ bool NonlinearSolve::run_icp(int& budget, Clause*& out_conflict) {
             apply(v->upper, false, v->upper_reason);
         }
         ivs.emplace(t, std::move(iv));
+        iv_order.push_back(t);
     };
 
     for (const auto& p : products_) {
@@ -1442,7 +1445,8 @@ bool NonlinearSolve::run_icp(int& budget, Clause*& out_conflict) {
     }
 
     // Emit any derived bounds that tighten violated variables in the current model
-    for (const auto& [t, iv] : ivs) {
+    for (Term* t : iv_order) {
+        const Iv& iv = ivs.at(t);
         if (SMTAffineTerm::from_term(t).is_constant()) continue;
         Rational mv = linar_.get_model_value(t);
         if (iv.has_lo && !iv.lo_deps.empty() && (mv < iv.lo || (mv == iv.lo && iv.lo_s))) {

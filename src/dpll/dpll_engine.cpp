@@ -1551,6 +1551,10 @@ bool DPLLEngine::solve() {
 
         Clause* conflict = pending_conflict;
         pending_conflict = nullptr;
+        if (!conflict && conflict_clause_) {
+            conflict = conflict_clause_;
+            conflict_clause_ = nullptr;
+        }
         if (!conflict) conflict = propagate_all();
         if (!conflict) {
             bool run_ckpt = (check_type_ == CHECK_FULL) ||
