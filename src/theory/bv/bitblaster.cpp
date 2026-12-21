@@ -120,8 +120,9 @@ Bits BitBlaster::bv_add(const Bits& a, const Bits& b) {
     Bits res(w, AIG_FALSE);
     AigLit carry = AIG_FALSE;
     for (size_t i = 0; i < w; ++i) {
-        AigLit s = full_adder_sum(a[i], b[i], carry);
-        if (i + 1 < w) carry = full_adder_carry(a[i], b[i], carry);
+        AigLit x = mgr_.mk_xor(a[i], b[i]);
+        AigLit s = mgr_.mk_xor(x, carry);
+        if (i + 1 < w) carry = mgr_.mk_ite(x, carry, a[i]);
         res[i] = s;
     }
     return res;
@@ -147,8 +148,9 @@ Bits BitBlaster::bv_sub(const Bits& a, const Bits& b) {
     AigLit carry = AIG_TRUE;
     for (size_t i = 0; i < w; ++i) {
         AigLit nb = mgr_.mk_not(b[i]);
-        res[i] = full_adder_sum(a[i], nb, carry);
-        if (i + 1 < w) carry = full_adder_carry(a[i], nb, carry);
+        AigLit x = mgr_.mk_xor(a[i], nb);
+        res[i] = mgr_.mk_xor(x, carry);
+        if (i + 1 < w) carry = mgr_.mk_ite(x, carry, a[i]);
     }
     return res;
 }
@@ -158,9 +160,12 @@ Bits BitBlaster::bv_mul(const Bits& a, const Bits& b) {
     size_t w = a.size();
     if (w == 0) return {};
     // Canonicalize operand order so bvmul(x, y) and bvmul(y, x) share identical AIG nodes!
+    // Put the operand with more constant-zero bits on the outer loop to skip whole rows.
     const Bits* pa = &a;
     const Bits* pb = &b;
-    if (a > b) std::swap(pa, pb);
+    size_t za = static_cast<size_t>(std::count(a.begin(), a.end(), AIG_FALSE));
+    size_t zb = static_cast<size_t>(std::count(b.begin(), b.end(), AIG_FALSE));
+    if (za > zb || (za == zb && a > b)) std::swap(pa, pb);
     const Bits& lhs = *pa;
     const Bits& rhs = *pb;
     Bits res(w, AIG_FALSE);
@@ -171,8 +176,9 @@ Bits BitBlaster::bv_mul(const Bits& a, const Bits& b) {
         for (size_t j = 0; j + i < w; ++j) {
             AigLit pp = mgr_.mk_and(lhs[j], rhs[i]);
             if (pp == AIG_FALSE && carry == AIG_FALSE) continue;
-            AigLit s = full_adder_sum(res[i + j], pp, carry);
-            if (i + j + 1 < w) carry = full_adder_carry(res[i + j], pp, carry);
+            AigLit x = mgr_.mk_xor(res[i + j], pp);
+            AigLit s = mgr_.mk_xor(x, carry);
+            if (i + j + 1 < w) carry = mgr_.mk_ite(x, carry, res[i + j]);
             res[i + j] = s;
         }
     }
@@ -191,12 +197,23 @@ AigLit BitBlaster::bv_eq(const Bits& a, const Bits& b) {
 
 AigLit BitBlaster::bv_ult(const Bits& a, const Bits& b) {
     assert(a.size() == b.size());
-    // Unsigned a < b <=> borrow out of (a - b) == 1 (i.e. carry out of a + ~b + 1 == 0)
-    AigLit carry = AIG_TRUE;
+    // Unsigned a < b ripple borrow: if a[i] != b[i], borrow := b[i]; else borrow unchanged.
+    // Compiles to 1 ITE + 1 XOR per non-constant bit (or 1 AND/OR gate when b[i] is constant).
+    AigLit borrow = AIG_FALSE;
     for (size_t i = 0; i < a.size(); ++i) {
-        carry = full_adder_carry(a[i], mgr_.mk_not(b[i]), carry);
+        if (b[i] == AIG_FALSE) {
+            borrow = mgr_.mk_and(mgr_.mk_not(a[i]), borrow);
+        } else if (b[i] == AIG_TRUE) {
+            borrow = mgr_.mk_or(mgr_.mk_not(a[i]), borrow);
+        } else if (a[i] == AIG_FALSE) {
+            borrow = mgr_.mk_or(b[i], borrow);
+        } else if (a[i] == AIG_TRUE) {
+            borrow = mgr_.mk_and(b[i], borrow);
+        } else {
+            borrow = mgr_.mk_ite(mgr_.mk_xor(a[i], b[i]), b[i], borrow);
+        }
     }
-    return mgr_.mk_not(carry);
+    return borrow;
 }
 
 AigLit BitBlaster::bv_ule(const Bits& a, const Bits& b) {

@@ -35,6 +35,22 @@ public:
         const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& cur_subst,
         Term*& out_var, Term*& out_rhs) const;
 
+    // Extract a linear BV equality substitution from `(= lhs rhs)` where one side
+    // decomposes as `factor * var + rest` (mod 2^w) with odd `factor` and unsubstituted
+    // 0-arity BV constant `var` (using modular inverse mod 2^w).
+    bool extract_linear_bv_substitution(
+        Term* assertion,
+        const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& cur_subst,
+        Term*& out_var, Term*& out_rhs) const;
+
+    // Extract a leading-zero / leading-one domain tightening substitution from a top-level
+    // BV inequality against a constant (returns `var -> (concat const_prefix fresh)`).
+    // Caller MUST keep the original inequality asserted (only narrows `var`'s bit-width).
+    bool extract_bv_ineq_tightening(
+        Term* assertion,
+        const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& cur_subst,
+        Term*& out_var, Term*& out_rhs) const;
+
     // Check if `var` occurs freely anywhere inside `t`.
     static bool occurs_in(Term* var, Term* t);
 

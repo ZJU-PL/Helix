@@ -19,6 +19,7 @@
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "theory/bv/bv_inverter.hpp"
+#include "theory/bv/bv_normalize.hpp"
 #include "theory/bv/bv_preproc.hpp"
 #include "theory/bv/bv_rewriter.hpp"
 #include "theory/bv/bv_sls.hpp"
@@ -1797,6 +1798,209 @@ static void test_bv_phase1_rewrites() {
     std::cout << "[PASS] test_bv_phase1_rewrites\n";
 }
 
+static void test_bv_phase2_normalize_and_subst() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) { std::cerr << "FAIL [bv_phase2]: " << msg << "\n"; std::abort(); }
+    };
+    DefaultLogger silent;
+    silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
+#ifdef HELIX_HAS_CADICAL
+    constexpr std::string_view kBvBackend = "cadical";
+#else
+    constexpr std::string_view kBvBackend = "builtin";
+#endif
+
+    Theory th(Logics::value_of("QF_BV"));
+    bv::BvRewriter rw(th);
+    Sort* bv8 = th.get_bitvec_sort(8);
+    Sort* bv4 = th.get_bitvec_sort(4);
+    Sort* bv32 = th.get_bitvec_sort(32);
+    Sort* s8_2[2] = {bv8, bv8};
+    Sort* s8_1[1] = {bv8};
+    Sort* s4_2[2] = {bv4, bv4};
+    Sort* s32_2[2] = {bv32, bv32};
+    Sort* s32_1[1] = {bv32};
+    FunctionSymbol* add8 = th.get_function(smtlib::BVADD, s8_2);
+    FunctionSymbol* neg8 = th.get_function(smtlib::BVNEG, s8_1);
+    FunctionSymbol* mul8 = th.get_function(smtlib::BVMUL, s8_2);
+    FunctionSymbol* add4 = th.get_function(smtlib::BVADD, s4_2);
+    FunctionSymbol* mul4 = th.get_function(smtlib::BVMUL, s4_2);
+    FunctionSymbol* add32 = th.get_function(smtlib::BVADD, s32_2);
+    FunctionSymbol* neg32 = th.get_function(smtlib::BVNEG, s32_1);
+
+    Term* x = th.term(th.declare_fun("p2_x", {}, bv8));
+    Term* y = th.term(th.declare_fun("p2_y", {}, bv8));
+    Term* z = th.term(th.declare_fun("p2_z", {}, bv8));
+    Term* a4 = th.term(th.declare_fun("p2_a4", {}, bv4));
+    Term* b4 = th.term(th.declare_fun("p2_b4", {}, bv4));
+    Term* c4 = th.term(th.declare_fun("p2_c4", {}, bv4));
+    auto mk_cat = [&](Term* hi, Term* lo) -> Term* {
+        Sort* sc[2] = {hi->sort(), lo->sort()};
+        return th.term(th.get_function(smtlib::CONCAT, sc), hi, lo);
+    };
+    auto mk_ext = [&](Term* t, uint32_t hi, uint32_t lo) -> Term* {
+        std::string sh = std::to_string(hi), sl = std::to_string(lo);
+        std::array<std::string_view, 2> sv{sh, sl};
+        std::array<Sort*, 1> s1{t->sort()};
+        return th.term(th.get_function_with_result(smtlib::EXTRACT, sv, nullptr, s1), t);
+    };
+
+    // 1. DAG-preserving BVADD constant hoisting & deep topological cancellation
+    Term* s_dag = th.term(add32, th.term(th.declare_fun("p2_v0", {}, bv32)),
+                          th.term(th.declare_fun("p2_v1", {}, bv32)));
+    for (int i = 2; i < 40; ++i) {
+        Term* vi = th.term(th.declare_fun("p2_v" + std::to_string(i), {}, bv32));
+        s_dag = th.term(add32, s_dag, vi);
+    }
+    Term* s_minus_726 = rw.rewrite(th.term(add32, s_dag, th.bitvec_const(BigInt((1ULL << 32) - 726), 32)), {});
+    Term* neg_s_m = rw.rewrite(th.term(neg32, s_minus_726), {});
+    Term* cancelled = rw.rewrite(th.term(add32, s_dag, neg_s_m), {});
+    chk(cancelled == th.bitvec_const(BigInt(726), 32), "deep topological BVADD cancellation -> 726");
+
+    Term* w8 = th.term(th.declare_fun("p2_w", {}, bv8));
+    Term* p_s = th.term(add8, x, y);
+    Term* p_t = th.term(add8, z, w8);
+    Term* hoisted = rw.rewrite(th.term(add8,
+                                       th.term(add8, th.bitvec_const(BigInt(1), 8), p_s),
+                                       th.term(add8, th.bitvec_const(BigInt(2), 8), p_t)), {});
+    chk(hoisted->is_application() && hoisted->as_app()->function()->name() == smtlib::BVADD &&
+            hoisted->as_app()->param(0) == th.bitvec_const(BigInt(3), 8),
+        "binary BVADD hoists combined constant to param(0)");
+    Term* inner = hoisted->as_app()->param(1);
+    chk(inner->is_application() && inner->as_app()->function()->name() == smtlib::BVADD &&
+            ((inner->as_app()->param(0) == p_s && inner->as_app()->param(1) == p_t) ||
+             (inner->as_app()->param(0) == p_t && inner->as_app()->param(1) == p_s)),
+        "binary BVADD constant hoisting preserves shared subterms");
+
+    // 2. BvNormalize::normalize_bv_eq and factor_bv_add (AigScore-gated)
+    Term* eq_neg = th.mk_eq(th.term(add8, th.term(add8, x, th.term(neg8, y)), th.bitvec_const(BigInt(254), 8)),
+                            th.bitvec_const(BigInt(0), 8));
+    Term* neq = bv::BvNormalize::normalize_bv_eq(th, eq_neg);
+    {
+        bv::BvTheory chk_t(th, silent);
+        chk(chk_t.solve(std::vector<Term*>{th.mk_distinct(std::array<Term*, 2>{eq_neg, neq})},
+                        {}, kBvBackend) == bv::BvResult::UNSAT,
+            "normalize_bv_eq soundness");
+        chk(neq->is_application() && neq->as_app()->function()->name() == smtlib::EQUALS &&
+                neq->to_string().find("bvneg") == std::string::npos,
+            "normalize_bv_eq moves negative terms across =");
+    }
+    Term* sum_mul = th.term(add4, th.term(mul4, a4, b4), th.term(mul4, a4, c4));
+    Term* fac = bv::BvNormalize::factor_bv_add(th, sum_mul);
+    chk(fac->is_application() && fac->as_app()->function()->name() == smtlib::BVMUL,
+        "factor_bv_add factors a*b + a*c -> a*(b+c)");
+    {
+        bv::BvTheory chk_t(th, silent);
+        chk(chk_t.solve(std::vector<Term*>{th.mk_distinct(std::array<Term*, 2>{sum_mul, fac})},
+                        {}, kBvBackend) == bv::BvResult::UNSAT,
+            "factor_bv_add soundness");
+    }
+
+    // 3. BVMUL pow2 -> concat & recursive (= (concat (concat a b) c) const)
+    chk(rw.rewrite(th.term(mul8, x, th.bitvec_const(BigInt(4), 8)), {}) ==
+            mk_cat(mk_ext(x, 5, 0), th.bitvec_const(BigInt(0), 2)),
+        "BVMUL pow2 -> concat(extract, 0)");
+    Term* cat3_eq = rw.rewrite(th.mk_eq(mk_cat(mk_cat(x, y), z), th.bitvec_const(BigInt(0x123456), 24)), {});
+    chk(cat3_eq->is_application() && cat3_eq->as_app()->function()->name() == smtlib::AND &&
+            cat3_eq->as_app()->num_params() == 3,
+        "recursive (= (concat (concat x y) z) const) flattens to 3 equalities");
+
+    // 4. Linear BV equality substitution (odd coeff via modinv, even coeff rejected, self-ref rejected)
+    {
+        Term* lv = nullptr; Term* lr = nullptr;
+        Term* eq_odd = th.mk_eq(th.term(add8, th.term(mul8, th.bitvec_const(BigInt(3), 8), x), y),
+                                th.bitvec_const(BigInt(7), 8));
+        chk(rw.extract_linear_bv_substitution(eq_odd, {}, lv, lr), "extract linear odd coeff");
+        chk(lv == x || lv == y, "linear subst var is x or y");
+        Term* eq_even = th.mk_eq(th.term(add8, th.term(mul8, th.bitvec_const(BigInt(2), 8), x),
+                                         th.term(mul8, th.bitvec_const(BigInt(4), 8), y)),
+                                 th.bitvec_const(BigInt(6), 8));
+        chk(!rw.extract_linear_bv_substitution(eq_even, {}, lv, lr), "even coeffs not linear-substitutable");
+        Term* eq_both = th.mk_eq(th.term(add8, x, y), th.term(add8, x, z));
+        Term* lv2 = nullptr; Term* lr2 = nullptr;
+        if (rw.extract_linear_bv_substitution(eq_both, {}, lv2, lr2)) {
+            chk(lv2 != x, "linear subst rejects var appearing on both sides");
+        }
+        // End-to-end model check with linear BV substitution & inequality tightening (no @bvtight leak)
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-models", true);
+        opts.set(":model-check-mode", true);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-logic QF_BV)
+            (declare-const a (_ BitVec 8))
+            (declare-const b (_ BitVec 8))
+            (declare-const c (_ BitVec 8))
+            (assert (= (bvadd (bvmul (_ bv3 8) a) b) (_ bv10 8)))
+            (assert (bvult a (_ bv16 8)))
+            (assert (bvuge b (_ bv240 8)))
+            (assert (not (bvult c (_ bv224 8))))
+            (assert (= (bvadd a b) c))
+            (check-sat)
+            (get-model)
+        )");
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().rfind("sat\n", 0) == 0, "linear subst + ineq tighten model check sat");
+        chk(out.str().find("@bvtight") == std::string::npos, "get-model must not leak @bvtight");
+    }
+
+    // 5. extract_bv_ineq_tightening unit coverage (unsigned, signed, negated)
+    {
+        Term *tv = nullptr, *tr = nullptr;
+        chk(rw.extract_bv_ineq_tightening(
+                th.term(th.get_function(smtlib::BVULT, s8_2), x, th.bitvec_const(BigInt(15), 8)),
+                {}, tv, tr) && tv == x, "tighten bvult 15");
+        chk(rw.extract_bv_ineq_tightening(
+                th.mk_not(th.term(th.get_function(smtlib::BVULT, s8_2), x, th.bitvec_const(BigInt(240), 8))),
+                {}, tv, tr) && tv == x, "tighten not(bvult 240)");
+        chk(rw.extract_bv_ineq_tightening(
+                th.term(th.get_function(smtlib::BVSLT, s8_2), x, th.bitvec_const(BigInt(0x8f), 8)),
+                {}, tv, tr) && tv == x, "tighten bvslt negative");
+        chk(rw.extract_bv_ineq_tightening(
+                th.term(th.get_function(smtlib::BVSGE, s8_2), x, th.bitvec_const(BigInt(0x70), 8)),
+                {}, tv, tr) && tv == x, "tighten bvsge positive");
+    }
+
+    // 6. Exhaustive 3-bit BitBlaster ITE full-adder & bv_ult verification + flattened assert_aig
+    {
+        bv::BvTheory bvt(th, silent);
+        Sort* bv3 = th.get_bitvec_sort(3);
+        Sort* s3_2[2] = {bv3, bv3};
+        Term* u = th.term(th.declare_fun("p2_bit_u3", {}, bv3));
+        Term* v = th.term(th.declare_fun("p2_bit_v3", {}, bv3));
+        for (uint32_t i = 0; i < 8; ++i) {
+            Term* ic = th.bitvec_const(BigInt(i), 3);
+            for (uint32_t j = 0; j < 8; ++j) {
+                Term* jc = th.bitvec_const(BigInt(j), 3);
+                std::array<Term*, 4> eqs{
+                    th.mk_eq(th.term(th.get_function(smtlib::BVADD, s3_2), u, v),
+                             th.bitvec_const(BigInt((i + j) & 7), 3)),
+                    th.mk_eq(th.term(th.get_function(smtlib::BVSUB, s3_2), u, v),
+                             th.bitvec_const(BigInt((i - j) & 7), 3)),
+                    th.mk_eq(th.term(th.get_function(smtlib::BVMUL, s3_2), u, v),
+                             th.bitvec_const(BigInt((i * j) & 7), 3)),
+                    th.mk_eq(th.term(th.get_function(smtlib::BVULT, s3_2), u, v),
+                             (i < j) ? th.true_term() : th.false_term())};
+                std::vector<Term*> as{th.mk_eq(u, ic), th.mk_eq(v, jc), th.mk_not(th.mk_and(eqs))};
+                bvt.reset();
+                chk(bvt.solve(as, {}, kBvBackend) == bv::BvResult::UNSAT,
+                    "exhaustive 3-bit compact adder/mul/ult + flattened assert_aig");
+            }
+        }
+    }
+
+    std::cout << "[PASS] test_bv_phase2_normalize_and_subst\n";
+}
+
 int main() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -1804,6 +2008,7 @@ int main() {
     test_bv_ashr_core_routing_and_const_regressions();
     test_bv_intro_pow2();
     test_bv_phase1_rewrites();
+    test_bv_phase2_normalize_and_subst();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

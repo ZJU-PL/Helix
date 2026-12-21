@@ -2,6 +2,7 @@
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "sat/sat_solver_factory.hpp"
+#include "theory/bv/bv_normalize.hpp"
 #include "theory/bv/bv_preproc.hpp"
 #include "theory/bv/bv_sls.hpp"
 
@@ -2476,7 +2477,17 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                 if (skip_assert[k]) continue;
                 rw = new_rewritten[k];
                 Term *var = nullptr, *rhs = nullptr;
-                if (rewriter_.extract_substitution_candidate(rw, subst_map_, var, rhs)) {
+                bool is_direct = rewriter_.extract_substitution_candidate(rw, subst_map_, var, rhs);
+                if (!is_direct && allow_global_preproc) {
+                    is_direct = rewriter_.extract_linear_bv_substitution(rw, subst_map_, var, rhs);
+                    if (is_direct) {
+                        rhs = rewriter_.rewrite(rhs, subst_map_, term_req_);
+                        if (rewriter_.occurs_in_with_subst(var, rhs, subst_map_)) {
+                            is_direct = false;
+                        }
+                    }
+                }
+                if (is_direct) {
                     // Prefer keeping an already bit-blasted BV symbol as the representative (rhs)
                     // so fresh aliases share its existing AIG wires instead of flipping direction.
                     if (bv_cache_.count(var) && !bv_cache_.count(rhs) &&
@@ -2545,6 +2556,43 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     if (allow_global_preproc) {
         if (!new_rewritten.empty()) {
             BvPreproc::apply_intro_pow2(th_, rewriter_, new_rewritten, skip_assert, term_req_);
+            if (BvNormalize::normalize_assertions(th_, rewriter_, new_rewritten, skip_assert, term_req_)) {
+                rewriter_.clear_cache();
+                for (size_t k = 0; k < new_rewritten.size(); ++k) {
+                    if (should_cancel()) return BvResult::UNKNOWN;
+                    if (!skip_assert[k] && !is_subst_def[k]) {
+                        new_rewritten[k] = rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_);
+                        reflatten_and_at(k);
+                    }
+                }
+            }
+            // Leading-zero/one BV inequality domain tightening (keeps original inequalities asserted!).
+            bool tightened = false;
+            for (int tpass = 0; tpass < 4; ++tpass) {
+                bool ch = false;
+                for (size_t k = 0; k < new_rewritten.size(); ++k) {
+                    if (should_cancel()) return BvResult::UNKNOWN;
+                    if (skip_assert[k] || is_subst_def[k]) continue;
+                    Term *var = nullptr, *rhs = nullptr;
+                    if (rewriter_.extract_bv_ineq_tightening(new_rewritten[k], subst_map_, var, rhs)) {
+                        subst_map_.emplace(var, rhs);
+                        subst_undo_.push_back(var);
+                        declared_consts_.insert(var);
+                        ch = true;
+                    }
+                }
+                if (!ch) break;
+                tightened = true;
+                rewriter_.clear_cache();
+                for (size_t k = 0; k < new_rewritten.size(); ++k) {
+                    if (should_cancel()) return BvResult::UNKNOWN;
+                    if (!skip_assert[k] && !is_subst_def[k]) {
+                        new_rewritten[k] = rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_);
+                        reflatten_and_at(k);
+                    }
+                }
+            }
+            (void)tightened;
         }
         if (new_rewritten.size() >= 2) {
             if (BvPreproc::apply_embedded_constraints(th_, new_rewritten, skip_assert, term_req_)) {
@@ -3300,6 +3348,8 @@ std::string BvTheory::format_model(std::span<Term* const>) {
         if (!c->is_application()) continue;
         FunctionSymbol* fn = c->as_app()->function();
         if (fn->num_params() != 0) continue;
+        std::string_view nm = fn->name();
+        if (fn->is_intern() || nm.rfind("@bv", 0) == 0 || nm.rfind("@bq", 0) == 0) continue;
         emit_fun(fn);
     }
     for (const auto& [fn, tbl] : model_uf_tables_) {

@@ -238,14 +238,11 @@ int32_t AigCnfEncoder::encode(AigLit root) {
                     int32_t sc = lit_of(c);
                     int32_t st_l = lit_of(t);
                     int32_t se = lit_of(e);
-                    // sv <-> ite(sc, st_l, se):
+                    // sv <-> ite(sc, st_l, se) (4-clause compact encoding):
                     sat_.add_clause({-sc, -sv, st_l});
                     sat_.add_clause({-sc, sv, -st_l});
                     sat_.add_clause({sc, -sv, se});
                     sat_.add_clause({sc, sv, -se});
-                    // Redundant consensus clauses boost BCP propagation on muxes/barrel shifters!
-                    sat_.add_clause({-sv, st_l, se});
-                    sat_.add_clause({sv, -st_l, -se});
                 } else {
                     int32_t sl = lit_of(n.left);
                     int32_t sr = lit_of(n.right);
@@ -269,9 +266,71 @@ void AigCnfEncoder::assert_aig(AigLit a, int32_t guard_sat_lit) {
         else sat_.add_clause({});
         return;
     }
-    int32_t s = encode(a);
-    if (guard_sat_lit != 0) sat_.add_clause({-guard_sat_lit, s});
-    else sat_.add_clause({s});
+    auto is_encoded_pos = [&](AigLit lit) -> bool {
+        if (aig_is_const(lit)) return true;
+        size_t idx = static_cast<size_t>(aig_var(lit) - 2);
+        return idx < aig_to_sat_.size() && aig_to_sat_[idx] != 0;
+    };
+    // Flatten top-level positive AND trees into individual unit/guarded assertions,
+    // and flatten top-level negated ANDs (ORs) directly into clauses without allocating
+    // unnecessary Tseitin variables.
+    std::vector<AigLit> st{a};
+    std::vector<AigLit> or_st;
+    std::vector<int32_t> cl;
+    while (!st.empty()) {
+        AigLit cur = st.back();
+        st.pop_back();
+        if (cur == AIG_TRUE) continue;
+        if (cur == AIG_FALSE) {
+            if (guard_sat_lit != 0) sat_.add_clause({-guard_sat_lit});
+            else sat_.add_clause({});
+            return;
+        }
+        if (!aig_is_neg(cur) && !is_encoded_pos(cur)) {
+            const auto& n = mgr_.node(cur);
+            if (!n.is_input()) {
+                st.push_back(n.right);
+                st.push_back(n.left);
+                continue;
+            }
+        }
+        if (aig_is_neg(cur) && !is_encoded_pos(cur)) {
+            AigLit pos = aig_var(cur);
+            AigLit x, y, c, t, e;
+            const auto& n = mgr_.node(pos);
+            if (!n.is_input() && !match_xor(pos, x, y) && !match_ite(pos, c, t, e)) {
+                or_st.clear();
+                cl.clear();
+                if (guard_sat_lit != 0) cl.push_back(-guard_sat_lit);
+                or_st.push_back(aig_not(n.right));
+                or_st.push_back(aig_not(n.left));
+                constexpr size_t kMaxTopOr = 64;
+                bool skip_clause = false;
+                while (!or_st.empty()) {
+                    AigLit ol = or_st.back();
+                    or_st.pop_back();
+                    if (ol == AIG_TRUE) { skip_clause = true; break; }
+                    if (ol == AIG_FALSE) continue;
+                    if (aig_is_neg(ol) && !is_encoded_pos(ol) &&
+                        cl.size() + or_st.size() < kMaxTopOr) {
+                        AigLit op = aig_var(ol);
+                        const auto& on = mgr_.node(op);
+                        if (!on.is_input() && !match_xor(op, x, y) && !match_ite(op, c, t, e)) {
+                            or_st.push_back(aig_not(on.right));
+                            or_st.push_back(aig_not(on.left));
+                            continue;
+                        }
+                    }
+                    cl.push_back(encode(ol));
+                }
+                if (!skip_clause) sat_.add_clause(cl);
+                continue;
+            }
+        }
+        int32_t s = encode(cur);
+        if (guard_sat_lit != 0) sat_.add_clause({-guard_sat_lit, s});
+        else sat_.add_clause({s});
+    }
 }
 
 void AigCnfEncoder::assert_or(const std::vector<AigLit>& lits, int32_t guard_sat_lit) {
