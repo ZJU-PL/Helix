@@ -1,6 +1,7 @@
 #include "proof/resolute_rules.hpp"
 #include "convert/smt_affine_term.hpp"
 #include "logic/smtlib_constants.hpp"
+#include "logic/term_utils.hpp"
 #include "theory/cclosure/cclosure.hpp"
 #include "theory/linar/linar_solve.hpp"
 
@@ -143,7 +144,7 @@ Term* norm_lit_term(Theory& th, Term* t) {
         atom->as_app()->num_params() == 2) {
         Term* a = atom->as_app()->param(0);
         Term* b = atom->as_app()->param(1);
-        if (b->id() < a->id()) atom = th.mk_eq(b, a);
+        if (b->id() < a->id()) atom = th.term(th.get_equals_fun(a->sort()->real_sort()), b, a);
     }
     return neg ? th.term(th.not_fun(), atom) : atom;
 }
@@ -156,7 +157,7 @@ Term* negate_norm_lit(Theory& th, Term* t) {
         atom->as_app()->num_params() == 2) {
         Term* a = atom->as_app()->param(0);
         Term* b = atom->as_app()->param(1);
-        if (b->id() < a->id()) atom = th.mk_eq(b, a);
+        if (b->id() < a->id()) atom = th.term(th.get_equals_fun(a->sort()->real_sort()), b, a);
     }
     return neg ? atom : th.term(th.not_fun(), atom);
 }
@@ -1190,17 +1191,42 @@ bool verify_core_axiom(Theory& th, ResoluteRule rule, const std::vector<Term*>& 
             out_error = ":del! clause does not equate annotated term with its subterm";
             return false;
         case ResoluteRule::EXPAND:
-            if (aux_defs && match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
                     Term *a = nullptr, *b = nullptr;
                     if (neg || !is_eq_pair(atom, a, b)) return false;
                     Term* ua = unwrap_annot(a);
                     Term* ub = unwrap_annot(b);
-                    for (const auto& [sym_t, def_t] : *aux_defs) {
-                        if ((ua == sym_t && ub == def_t) || (ub == sym_t && ua == def_t)) return true;
+                    if (aux_defs) {
+                        for (const auto& [sym_t, def_t] : *aux_defs) {
+                            if ((ua == sym_t && ub == def_t) || (ub == sym_t && ua == def_t)) return true;
+                        }
                     }
-                    return false;
+                    auto match_let_or_def = [&](Term* lhs, Term* rhs) -> bool {
+                        if (lhs->is_let()) {
+                            auto* lt = lhs->as_let();
+                            std::unordered_map<TermVariable*, Term*> sub;
+                            auto vs = lt->variables();
+                            auto vals = lt->values();
+                            for (size_t i = 0; i < vs.size() && i < vals.size(); ++i) sub[vs[i]] = vals[i];
+                            if (unwrap_annot(substitute_term(th, lt->subterm(), sub)) == rhs) return true;
+                        }
+                        if (lhs->is_application()) {
+                            auto* app = lhs->as_app();
+                            FunctionSymbol* fn = app->function();
+                            if (fn->is_defined() && fn->definition()) {
+                                std::unordered_map<TermVariable*, Term*> sub;
+                                auto formals = fn->definition_vars();
+                                for (size_t i = 0; i < formals.size() && i < app->num_params(); ++i) {
+                                    sub[formals[i]] = app->param(i);
+                                }
+                                if (unwrap_annot(substitute_term(th, fn->definition(), sub)) == rhs) return true;
+                            }
+                        }
+                        return false;
+                    };
+                    return match_let_or_def(ua, ub) || match_let_or_def(ub, ua);
                 })) return true;
-            out_error = ":expand clause does not match any known definition";
+            out_error = ":expand clause does not match any known definition or let binding";
             return false;
         default:
             out_error = "Unhandled core rule in verify_core_axiom: " + std::string(resolute_rule_name(rule));
@@ -1600,56 +1626,60 @@ bool verify_arith_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::
                 }
                 for (const auto& se : d.summands()) {
                     Term* qt = unwrap_annot(se.key);
-                    if (!qt || !qt->is_application() || qt->as_app()->function()->name() != smtlib::DIV ||
-                        qt->as_app()->num_params() != 2) continue;
-                    Term* x = qt->as_app()->param(0);
-                    Term* denom = unwrap_annot(qt->as_app()->param(1));
-                    if (denom && denom->is_constant() && denom->as_const()->rational().is_integral()) {
-                        Rational kv = denom->as_const()->rational();
-                        if (kv.is_zero()) continue;
-                        if (rule == ResoluteRule::DIV_LOW) {
-                            SMTAffineTerm exp(qt);
-                            exp.mul(kv);
-                            exp.add(Rational::mone(), SMTAffineTerm::from_term(x));
-                            if (!strict && d == exp) return true;
-                        } else {
-                            Rational abs_k = kv.abs();
-                            SMTAffineTerm base = SMTAffineTerm::from_term(x);
-                            SMTAffineTerm kq(qt);
-                            kq.mul(kv);
-                            base.add(Rational::mone(), kq);
-                            SMTAffineTerm exp_lt = base;
-                            exp_lt.add(abs_k.negate());
-                            SMTAffineTerm exp_le = base;
-                            exp_le.add(Rational::one().sub(abs_k));
-                            if ((strict && d == exp_lt) || (!strict && d == exp_le)) return true;
-                        }
-                    } else if (has_denom_zero_guard(denom)) {
-                        // Require matching symbolic multiplication inequality:
-                        //   :div-low : (* denom (div x denom)) - x <= 0
-                        //   :div-high: x - (* denom (div x denom)) - |denom| < 0
-                        auto matches_mul = [&](Term* t, Term* f1, Term* f2) {
-                            t = unwrap_annot(t);
-                            if (!t || !t->is_application() || t->as_app()->function()->name() != smtlib::MUL ||
-                                t->as_app()->num_params() != 2) return false;
-                            Term* p0 = unwrap_annot(t->as_app()->param(0));
-                            Term* p1 = unwrap_annot(t->as_app()->param(1));
-                            return (p0 == f1 && p1 == f2) || (p0 == f2 && p1 == f1);
-                        };
-                        for (const auto& se2 : d.summands()) {
-                            Term* mt = unwrap_annot(se2.key);
-                            if (!matches_mul(mt, denom, qt)) continue;
+                    if (!qt || !qt->is_application()) continue;
+                    // Case 1: constant integer denominator `k * (div x k)`
+                    if (qt->as_app()->function()->name() == smtlib::DIV && qt->as_app()->num_params() == 2) {
+                        Term* x = qt->as_app()->param(0);
+                        Term* denom = unwrap_annot(qt->as_app()->param(1));
+                        if (denom && denom->is_constant() && denom->as_const()->rational().is_integral()) {
+                            Rational kv = denom->as_const()->rational();
+                            if (kv.is_zero()) continue;
                             if (rule == ResoluteRule::DIV_LOW) {
-                                SMTAffineTerm exp(mt);
+                                SMTAffineTerm exp(qt);
+                                exp.mul(kv);
                                 exp.add(Rational::mone(), SMTAffineTerm::from_term(x));
                                 if (!strict && d == exp) return true;
                             } else {
+                                Rational abs_k = kv.abs();
+                                SMTAffineTerm base = SMTAffineTerm::from_term(x);
+                                SMTAffineTerm kq(qt);
+                                kq.mul(kv);
+                                base.add(Rational::mone(), kq);
+                                SMTAffineTerm exp_lt = base;
+                                exp_lt.add(abs_k.negate());
+                                SMTAffineTerm exp_le = base;
+                                exp_le.add(Rational::one().sub(abs_k));
+                                if ((strict && d == exp_lt) || (!strict && d == exp_le)) return true;
+                            }
+                        }
+                        continue;
+                    }
+                    // Case 2: symbolic denominator `(* denom (div x denom))` guarded by `(= denom 0)`
+                    if (qt->as_app()->function()->name() == smtlib::MUL && qt->as_app()->num_params() == 2) {
+                        auto try_sym_div = [&](Term* div_t, Term* denom) -> bool {
+                            div_t = unwrap_annot(div_t);
+                            denom = unwrap_annot(denom);
+                            if (!div_t || !denom || !div_t->is_application() ||
+                                div_t->as_app()->function()->name() != smtlib::DIV ||
+                                div_t->as_app()->num_params() != 2) return false;
+                            if (unwrap_annot(div_t->as_app()->param(1)) != denom) return false;
+                            if (!has_denom_zero_guard(denom)) return false;
+                            Term* x = unwrap_annot(div_t->as_app()->param(0));
+                            if (rule == ResoluteRule::DIV_LOW) {
+                                SMTAffineTerm exp(qt);
+                                exp.add(Rational::mone(), SMTAffineTerm::from_term(x));
+                                return !strict && d == exp;
+                            } else {
                                 SMTAffineTerm exp = SMTAffineTerm::from_term(x);
-                                exp.add(Rational::mone(), SMTAffineTerm(mt));
+                                exp.add(Rational::mone(), SMTAffineTerm(qt));
                                 SMTAffineTerm exp_pos = exp; exp_pos.add(Rational::mone(), SMTAffineTerm(denom));
                                 SMTAffineTerm exp_neg = exp; exp_neg.add(Rational::one(), SMTAffineTerm(denom));
-                                if (strict && (d == exp_pos || d == exp_neg)) return true;
+                                return strict && (d == exp_pos || d == exp_neg);
                             }
+                        };
+                        if (try_sym_div(qt->as_app()->param(0), qt->as_app()->param(1)) ||
+                            try_sym_div(qt->as_app()->param(1), qt->as_app()->param(0))) {
+                            return true;
                         }
                     }
                 }
@@ -1679,6 +1709,11 @@ bool verify_arith_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::
                         if (!mt || !mt->is_application()) continue;
                         std::string_view fn = mt->as_app()->function()->name();
                         if (fn == smtlib::DIV) saw_div = true;
+                        if (fn == smtlib::MUL && mt->as_app()->num_params() == 2) {
+                            Term* p0 = unwrap_annot(mt->as_app()->param(0));
+                            Term* p1 = unwrap_annot(mt->as_app()->param(1));
+                            if (is_app_named(p0, smtlib::DIV) || is_app_named(p1, smtlib::DIV)) saw_div = true;
+                        }
                         if (fn != smtlib::MOD || mt->as_app()->num_params() != 2) continue;
                         if (se.value.abs() != Rational::one()) continue;
                         saw_mod = true;
@@ -3688,13 +3723,23 @@ bool ResoluteChecker::check_conclusion(Theory& th,
                                        std::string& out_error,
                                        ResoluteStats* out_stats,
                                        bool allow_oracle,
-                                       const std::vector<std::pair<Term*, Term*>>* aux_defs) {
+                                       const std::vector<std::pair<Term*, Term*>>* aux_defs,
+                                       const std::vector<Term*>* asserted_terms) {
     out_conclusion.clear();
     if (!proof_term) {
         out_error = "Null Resolute proof term";
         return false;
     }
     if (out_stats) *out_stats = ResoluteStats{};
+
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> allowed_assumes;
+    if (asserted_terms) {
+        for (Term* t : *asserted_terms) {
+            if (!t) continue;
+            allowed_assumes.insert(unwrap_annot(t));
+            allowed_assumes.insert(norm_lit_term(th, t));
+        }
+    }
 
     auto is_reserved_meta_name = [](std::string_view name) {
         return name == "true" || name == "false" || name == "not" || name == "and" ||
@@ -3755,6 +3800,14 @@ bool ResoluteChecker::check_conclusion(Theory& th,
             if (app->num_params() != 1) {
                 out_error = "`assume` expects exactly 1 argument";
                 return false;
+            }
+            if (asserted_terms) {
+                Term* a_raw = unwrap_annot(app->param(0));
+                Term* a_norm = norm_lit_term(th, app->param(0));
+                if (!allowed_assumes.count(a_raw) && !allowed_assumes.count(a_norm)) {
+                    out_error = "Resolute `assume` does not match any asserted formula";
+                    return false;
+                }
             }
             if (out_stats) { ++out_stats->total_nodes; ++out_stats->assume_steps; }
             leaf_raw[node] = norm_lit_term(th, app->param(0));
@@ -3875,9 +3928,10 @@ bool ResoluteChecker::check(Theory& th,
                             std::string& out_error,
                             ResoluteStats* out_stats,
                             bool allow_oracle,
-                            const std::vector<std::pair<Term*, Term*>>* aux_defs) {
+                            const std::vector<std::pair<Term*, Term*>>* aux_defs,
+                            const std::vector<Term*>* asserted_terms) {
     std::vector<Term*> conclusion;
-    if (!check_conclusion(th, proof_term, conclusion, out_error, out_stats, allow_oracle, aux_defs)) {
+    if (!check_conclusion(th, proof_term, conclusion, out_error, out_stats, allow_oracle, aux_defs, asserted_terms)) {
         return false;
     }
     if (!conclusion.empty()) {

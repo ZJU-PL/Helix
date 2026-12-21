@@ -36,8 +36,18 @@ public:
     // Assert a closed SMT-LIB formula with optional SourceAnnotation (for unsat core / interpolation)
     void add_formula(Term* formula, const SourceAnnotation* source = nullptr);
 
+    // Assert a solver-derived formula (e.g. quantifier instantiation lemma) tagged with an explicit
+    // Resolute proof rule instead of claiming it was asserted by the user (`assume`).
+    void add_derived_formula(Term* formula, const SourceAnnotation* source,
+                             ResoluteRule rule, std::string_view param = {});
+
     // Convert a formula into a single DPLL Literal (for check-sat-assuming / check-allsat / get-value)
     Literal to_literal(Term* formula, const SourceAnnotation* source = nullptr);
+
+    // Convert a `(check-sat-assuming ...)` term into a DPLL Literal while preserving provenance:
+    // when proof generation is enabled and `raw_assumption` simplifies/lifts, emits a Resolute bridge
+    // clause `(not raw_assumption) \/ lifted_lit` and returns a fresh literal for `raw_assumption`.
+    Literal to_assumption_literal(Term* raw_assumption);
 
     // Preprocess (expand define-fun, unlet, lower match, strip annots, lower BV)
     Term* preprocess(Term* t);

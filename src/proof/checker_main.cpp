@@ -112,8 +112,29 @@ int main(int argc, char** argv) {
             std::string err;
             helix::ResoluteStats stats;
             const auto actx = solver.alethe_export_context();
+            const auto& log = solver.theory().logic();
+            std::vector<helix::Term*> allowed = actx.assertions;
+            allowed.insert(allowed.end(), actx.assumptions.begin(), actx.assumptions.end());
+            const bool check_prov = !(log.is_bit_vector() && log.name() != "ALL");
+            const std::vector<helix::Term*>* prov_ptr = check_prov ? &allowed : nullptr;
+            if (prov_ptr && log.name() == "ALL") {
+                std::unordered_set<helix::Term*, helix::TermPtrHash, helix::TermPtrEq> vis;
+                for (helix::Term* t : allowed) {
+                    std::vector<helix::Term*> st{t};
+                    while (!st.empty()) {
+                        helix::Term* x = st.back(); st.pop_back();
+                        if (!x || !vis.insert(x).second) continue;
+                        if (x->sort()->real_sort()->is_bitvec_sort()) { prov_ptr = nullptr; break; }
+                        if (x->is_application()) for (helix::Term* p : x->as_app()->parameters()) st.push_back(p);
+                        else if (x->is_quantified()) st.push_back(x->as_quant()->subformula());
+                        else if (x->is_let()) { st.push_back(x->as_let()->subterm()); for (helix::Term* v : x->as_let()->values()) st.push_back(v); }
+                        else if (x->is_annotated()) st.push_back(x->as_annot()->subterm());
+                    }
+                    if (!prov_ptr) break;
+                }
+            }
             if (!helix::ProofEngine::check_resolute_proof(
-                    solver.theory(), pf, err, &stats, !strict_no_oracle, &actx.aux_defs)) {
+                    solver.theory(), pf, err, &stats, !strict_no_oracle, &actx.aux_defs, prov_ptr)) {
                 std::cerr << "(error \"Resolute check failed: " << err << "\")\n";
                 return 2;
             }

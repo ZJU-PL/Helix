@@ -901,7 +901,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             if (options_.strict_logic_check()) {
                 theory_.validate_term_for_logic(a);
             }
-            Literal l = clausifier_->to_literal(a, nullptr);
+            Literal l = clausifier_->to_assumption_literal(a);
             lits.push_back(l);
             assump_lit_to_term_[l] = a;
         }
@@ -930,7 +930,27 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
                                                          ProofMode::FULL);
                 const auto aux_defs = clausifier_ ? clausifier_->aux_definitions()
                                                   : std::vector<std::pair<Term*, Term*>>{};
-                if (!ProofEngine::check_resolute_proof(theory_, pf, err, nullptr, true, &aux_defs)) {
+                const bool check_prov = !(theory_.logic().is_bit_vector() && theory_.logic().name() != "ALL");
+                std::vector<Term*> allowed = assertions_;
+                allowed.insert(allowed.end(), last_assumptions_.begin(), last_assumptions_.end());
+                const std::vector<Term*>* prov_ptr = check_prov ? &allowed : nullptr;
+                if (prov_ptr && theory_.logic().name() == "ALL") {
+                    for (Term* t : allowed) {
+                        std::vector<Term*> st{t};
+                        std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
+                        while (!st.empty()) {
+                            Term* x = st.back(); st.pop_back();
+                            if (!x || !vis.insert(x).second) continue;
+                            if (BvToIntUtils::sort_has_bv(x->sort())) { prov_ptr = nullptr; break; }
+                            if (x->is_application()) for (Term* p : x->as_app()->parameters()) st.push_back(p);
+                            else if (x->is_quantified()) st.push_back(x->as_quant()->subformula());
+                            else if (x->is_let()) { st.push_back(x->as_let()->subterm()); for (Term* v : x->as_let()->values()) st.push_back(v); }
+                            else if (x->is_annotated()) st.push_back(x->as_annot()->subterm());
+                        }
+                        if (!prov_ptr) break;
+                    }
+                }
+                if (!ProofEngine::check_resolute_proof(theory_, pf, err, nullptr, true, &aux_defs, prov_ptr)) {
                     options_.logger().error("Resolute proof check failed: " + err);
                 }
             }
@@ -1030,6 +1050,7 @@ Term* HelixSolver::get_proof() {
 AletheExportContext HelixSolver::alethe_export_context() const {
     AletheExportContext ctx;
     ctx.assertions = assertions_;
+    ctx.assumptions = last_assumptions_;
     for (const auto& [name, term] : named_assertions_) {
         if (!term) continue;
         Term* raw = term;

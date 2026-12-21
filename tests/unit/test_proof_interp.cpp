@@ -17,6 +17,7 @@
 #include "proof/model_prover.hpp"
 #include "proof/proof_engine.hpp"
 #include "proof/proof_simplifier.hpp"
+#include "proof/proof_tracker.hpp"
 #include "proof/resolute_rules.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
@@ -1180,6 +1181,92 @@ static void test_phase1_strict_checker_and_model_prover() {
     std::cout << "[PASS] test_phase1_strict_checker_and_model_prover\n";
 }
 
+static void test_phase2_proof_tracker_and_provenance() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "test_phase2_proof_tracker_and_provenance FAILED: " << msg << "\n";
+            std::abort();
+        }
+    };
+
+    // 1. Disabled ProofTracker must be a pure no-op returning nullptr.
+    {
+        Theory th(Logics::value_of("QF_UF"));
+        ProofTracker pt(th, false);
+        Term* x = th.term(th.declare_fun("x", {}, th.bool_sort()));
+        chk(!pt.enabled(), "Disabled tracker reports enabled() == false");
+        chk(pt.asserted(x) == nullptr, "Disabled asserted() must return nullptr");
+        chk(pt.reflexivity(x) == nullptr, "Disabled reflexivity() must return nullptr");
+        auto [t, pf] = pt.strip_annotations_with_proof(x);
+        chk(t == x && pf == nullptr, "Disabled strip_annotations_with_proof() must return {x, nullptr}");
+    }
+
+    // 2. Provenance checking rejects forged `assume` and accepts tracked raw `define-fun`/`let`/`:named`.
+    {
+        Theory th(Logics::value_of("QF_UF"));
+        Sort* bs = th.bool_sort();
+        FunctionSymbol* x_fn = th.declare_fun("xp", {}, bs);
+        Term* x = th.term(x_fn);
+        TermVariable* tv = th.create_term_variable("z", bs);
+        TermVariable* tv_arr[1] = {tv};
+        Term* fd_body = th.term(th.and_fun(), tv, th.term(th.not_fun(), tv));
+        FunctionSymbol* f_def = th.define_fun("fd", tv_arr, bs, fd_body);
+        Term* raw = th.term(f_def, x);
+        Annotation nm{":named", th.intern_string("a_named")};
+        Term* raw_named = th.annotated_term({&nm, 1}, raw);
+
+        ProofTracker pt(th, true);
+        auto [t1, pf1] = pt.expand_defs_with_proof(raw);
+        auto [t2, pf2] = pt.strip_annotations_with_proof(t1);
+        Term* eq_pf = (pf1 && raw != t1) ? pf1 : nullptr;
+        if (pf2 && t1 != t2) eq_pf = eq_pf ? pt.transitivity(raw, t1, t2, eq_pf, pf2) : pf2;
+        Term* a_pf = pt.asserted(raw_named);
+        Term* body_pf = (eq_pf && raw != t2) ? pt.modus_ponens(a_pf, raw, t2, eq_pf) : a_pf;
+        // t2 is (and x (not x)) -> derive false via :and- + :res
+        Term* p_x = pt.resolve(t2, body_pf, pt.axiom(ResoluteRule::AND_MINUS, std::array<Term*, 2>{th.term(th.not_fun(), t2), x}));
+        Term* p_nx = pt.resolve(t2, body_pf, pt.axiom(ResoluteRule::AND_MINUS, std::array<Term*, 2>{th.term(th.not_fun(), t2), th.term(th.not_fun(), x)}));
+        Term* root = pt.resolve(x, p_x, p_nx);
+
+        std::vector<Term*> asserted{raw_named};
+        std::string err;
+        chk(ResoluteChecker::check(th, root, err, nullptr, false, nullptr, &asserted),
+            ("Tracked define-fun proof must pass provenance check: " + err).c_str());
+
+        // Forged assumption not in `asserted` must be rejected.
+        std::vector<Term*> wrong_asserted{x};
+        chk(!ResoluteChecker::check(th, root, err, nullptr, false, nullptr, &wrong_asserted),
+            "Forged `assume` not in asserted_terms must be rejected");
+    }
+
+    // 3. End-to-end check-sat-assuming with lifted (ite ...) must pass provenance check.
+    {
+        DefaultLogger log;
+        OptionMap opts(log, true);
+        opts.set(":produce-proofs", true);
+        opts.set(":proof-level", std::string("FULL"));
+        opts.set(":proof-check-mode", true);
+        HelixSolver hs(opts);
+        std::string smt =
+            "(set-logic ALL)\n"
+            "(declare-fun b () Bool)\n"
+            "(declare-datatypes ((D 0)) (((c (s Int)))))\n"
+            "(check-sat-assuming ((not (= (c (ite b 1 0)) (ite b (c 1) (c 0))))))\n";
+        std::ostringstream out;
+        SMTLIB2Parser parser(hs, opts, out);
+        chk(parser.parse_string(smt) == 0, "parse bug310-like assumption");
+        chk(out.str().find("unsat") != std::string::npos, "expected unsat");
+        Term* pf = hs.get_proof();
+        const auto actx = hs.alethe_export_context();
+        std::vector<Term*> allowed = actx.assertions;
+        allowed.insert(allowed.end(), actx.assumptions.begin(), actx.assumptions.end());
+        std::string err;
+        chk(ProofEngine::check_resolute_proof(hs.theory(), pf, err, nullptr, true, &actx.aux_defs, &allowed),
+            ("check-sat-assuming provenance must pass: " + err).c_str());
+    }
+
+    std::cout << "[PASS] test_phase2_proof_tracker_and_provenance\n";
+}
+
 int main() {
     test_resolute_and_array_interpolator();
     test_dt_interp_aux_purify_and_divlcm();
@@ -1190,6 +1277,7 @@ int main() {
     test_dt_backtrack_soundness();
     test_root_resolute_dag_rpi_gcd_and_array_strictness();
     test_phase1_strict_checker_and_model_prover();
+    test_phase2_proof_tracker_and_provenance();
     std::cout << "All proof/interp tests passed!\n";
     return 0;
 }

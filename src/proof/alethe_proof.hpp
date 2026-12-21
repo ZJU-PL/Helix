@@ -23,6 +23,8 @@ struct AletheStats {
 struct AletheExportContext {
     // Original top-level asserted formulas (in assertion order).
     std::vector<Term*> assertions;
+    // Active assumptions passed to `(check-sat-assuming (...))`, if any.
+    std::vector<Term*> assumptions;
     // Optional mapping from original asserted formula (or stripped subterm) to its `:named` label.
     std::unordered_map<Term*, std::string, TermPtrHash, TermPtrEq> assertion_names;
     // Auxiliary proxy definitions `(proxy_nullary_term, original_term)` (e.g. `@ite.*`, `@to_int.*`, `@div.*`).

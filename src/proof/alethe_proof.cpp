@@ -4932,21 +4932,57 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                 if (emitted_id.empty() && am.is_hole && rule == ResoluteRule::FARKAS) {
                     emitted_id = try_emit_la_diseq_bridge(lits);
                 }
-                if (emitted_id.empty() && am.is_hole && rule == ResoluteRule::EXPAND && lits.size() == 1 && ctx) {
+                if (emitted_id.empty() && am.is_hole &&
+                    (rule == ResoluteRule::EXPAND || rule == ResoluteRule::DEL_ANNOT) &&
+                    lits.size() == 1) {
                     Term *ea = nullptr, *eb = nullptr;
                     bool eneg = false;
                     Term* eatom = strip_neg(lits[0], eneg);
                     if (!eneg && is_eq_pair(eatom, ea, eb)) {
                         Term* ua = unwrap_annot(ea);
                         Term* ub = unwrap_annot(eb);
-                        bool matched_def = false;
-                        for (const auto& [sym_t, def_t] : ctx->aux_defs) {
-                            if ((ua == sym_t && ub == def_t) || (ub == sym_t && ua == def_t)) {
-                                matched_def = true;
-                                break;
+                        bool matched = false;
+                        if (rule == ResoluteRule::DEL_ANNOT) {
+                            matched = (ua == ub);
+                        } else {
+                            if (ctx) {
+                                for (const auto& [sym_t, def_t] : ctx->aux_defs) {
+                                    if ((ua == sym_t && ub == def_t) || (ub == sym_t && ua == def_t)) {
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            auto match_let_or_def = [&](Term* lhs, Term* rhs) -> bool {
+                                if (lhs->is_let()) {
+                                    auto* lt = lhs->as_let();
+                                    std::unordered_map<TermVariable*, Term*> sub;
+                                    auto vs = lt->variables();
+                                    auto vals = lt->values();
+                                    for (size_t i = 0; i < vs.size() && i < vals.size(); ++i) sub[vs[i]] = vals[i];
+                                    if (unwrap_annot(substitute_term(th, lt->subterm(), sub)) == rhs) return true;
+                                }
+                                if (lhs->is_application()) {
+                                    auto* app = lhs->as_app();
+                                    FunctionSymbol* fn = app->function();
+                                    if (fn->is_defined() && fn->definition()) {
+                                        std::unordered_map<TermVariable*, Term*> sub;
+                                        auto formals = fn->definition_vars();
+                                        for (size_t i = 0; i < formals.size() && i < app->num_params(); ++i) {
+                                            sub[formals[i]] = app->param(i);
+                                        }
+                                        if (unwrap_annot(substitute_term(th, fn->definition(), sub)) == rhs) return true;
+                                    }
+                                }
+                                return false;
+                            };
+                            if (!matched && (match_let_or_def(ua, ub) || match_let_or_def(ub, ua))) {
+                                // Only emit `refl` when the Alethe checker can verify it (aux_defs);
+                                // keep `let` / `define-fun` expansion honest unless Carcara expands them.
+                                matched = false;
                             }
                         }
-                        if (matched_def) {
+                        if (matched) {
                             std::string s0 = "t" + std::to_string(next_t++);
                             step_buf << "(step " << s0 << " " << fmt_clause({lits[0]}) << " :rule refl)\n";
                             ++stats.total_steps; ++stats.verified_rules;
@@ -6074,6 +6110,57 @@ bool AletheProof::check(std::string_view alethe_text, std::string& out_error,
                         for (const auto& nxt : it->second) {
                             if (nxt == pb) { reach = true; break; }
                             if (vis.insert(nxt).second) q.push_back(nxt);
+                        }
+                    }
+                }
+                if (!reach && pos_cnt == 1 && !def_funs.empty()) {
+                    std::unordered_map<std::string, SExpr> exp_memo;
+                    std::unordered_set<std::string> exp_active;
+                    std::function<SExpr(const SExpr&, int, size_t&)> expand_d =
+                        [&](const SExpr& e, int depth, size_t& budget) -> SExpr {
+                        if (depth >= 512 || budget == 0) return e;
+                        if (e.is_atom) {
+                            auto it = def_funs.find(e.atom);
+                            if (it == def_funs.end()) return e;
+                            if (auto mit = exp_memo.find(e.atom); mit != exp_memo.end()) return mit->second;
+                            if (!exp_active.insert(e.atom).second) return e;
+                            --budget;
+                            SExpr res = expand_d(it->second, depth + 1, budget);
+                            exp_active.erase(e.atom);
+                            exp_memo.emplace(e.atom, res);
+                            return res;
+                        }
+                        if (e.list.empty()) return e;
+                        SExpr out;
+                        out.is_atom = false;
+                        out.list.reserve(e.list.size());
+                        for (const auto& ch : e.list) out.list.push_back(expand_d(ch, depth, budget));
+                        return out;
+                    };
+                    auto norm_def = [&](const std::string& s) {
+                        AletheParser ap{s, 0};
+                        SExpr se; bool eof = false; std::string er;
+                        if (!ap.parse_next(se, er, eof)) return s;
+                        size_t budget = 1048576;
+                        return expand_d(se, 0, budget).to_string();
+                    };
+                    std::unordered_map<std::string, std::vector<std::string>> eadj;
+                    for (const auto& [k, vs] : adj) {
+                        std::string nk = norm_def(k);
+                        for (const auto& v : vs) eadj[nk].push_back(norm_def(v));
+                    }
+                    std::string npa = norm_def(pa), npb = norm_def(pb);
+                    if (npa == npb) reach = true;
+                    else {
+                        std::unordered_set<std::string> vis{npa};
+                        std::vector<std::string> q{npa};
+                        for (size_t qi = 0; qi < q.size() && !reach; ++qi) {
+                            auto it = eadj.find(q[qi]);
+                            if (it == eadj.end()) continue;
+                            for (const auto& nxt : it->second) {
+                                if (nxt == npb) { reach = true; break; }
+                                if (vis.insert(nxt).second) q.push_back(nxt);
+                            }
                         }
                     }
                 }

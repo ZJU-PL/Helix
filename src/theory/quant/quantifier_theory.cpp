@@ -4,6 +4,7 @@
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
+#include "proof/resolute_rules.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "util/logger.hpp"
@@ -404,7 +405,7 @@ void QuantifierTheory::register_quantified(Literal guard_lit, QuantifiedFormula*
         }
         if (qe.vars.empty()) {
             Term* guarded = th_.mk_implies(qe.guard_lit.get_smt_formula(th_), qe.body);
-            clausifier_.add_formula(guarded, qe.source);
+            clausifier_.add_derived_formula(guarded, qe.source, ResoluteRule::ORACLE, "quantInst");
             return;
         }
     }
@@ -863,7 +864,7 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
                 term_learner_.update_index_reward(tid, r);
             }
         }
-        clausifier_.add_formula(guarded, source);
+        clausifier_.add_derived_formula(guarded, source, ResoluteRule::ORACLE, "quantInst");
     }
 
     // QuantEquality-guided instantiation (single-variable equality premises `(= v g)`):
@@ -899,7 +900,7 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
                 Term* guarded = th_.mk_implies(guard_lit.get_smt_formula(th_), inst);
                 ++quants_[qidx].inst_count;
                 added_any = true;
-                clausifier_.add_formula(guarded, source);
+                clausifier_.add_derived_formula(guarded, source, ResoluteRule::ORACLE, "quantInst");
             }
         }
     }
@@ -949,7 +950,7 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
             Term* guarded = th_.mk_implies(guard_lit.get_smt_formula(th_), inst);
             ++quants_[qidx].inst_count;
             added_any = true;
-            clausifier_.add_formula(guarded, source);
+            clausifier_.add_derived_formula(guarded, source, ResoluteRule::ORACLE, "quantInst");
         }
     }
 
@@ -1012,7 +1013,7 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
                     ++quants_[qidx].inst_count;
                     added_any = true;
                     ++emitted;
-                    clausifier_.add_formula(guarded, source);
+                    clausifier_.add_derived_formula(guarded, source, ResoluteRule::ORACLE, "quantInst");
                 }
                 // Advance cartesian odometer
                 size_t k = vars_copy.size();
@@ -1258,7 +1259,7 @@ bool QuantifierTheory::try_enum_inst() {
                 ++quants_[qidx].inst_count;
                 added_any = true;
                 emitted_for_q = true;
-                clausifier_.add_formula(guarded, source);
+                clausifier_.add_derived_formula(guarded, source, ResoluteRule::ORACLE, "quantInst");
                 return;
             }
             size_t lim = std::min(rem, cands[vi].size() - 1);
@@ -1938,7 +1939,7 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
                     ++quants_[qi].inst_count;
                     ++mbqi_cegar_total_;
                     out_added_inst = true;
-                    clausifier_.add_formula(guarded, src);
+                    clausifier_.add_derived_formula(guarded, src, ResoluteRule::ORACLE, "quantInst");
                     return false;
                 }
             }

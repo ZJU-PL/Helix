@@ -1043,24 +1043,32 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
         }
         // Resolve out remaining decision literals at levels 1..base_level_ if we want unsat_clause_
         if (produce_proofs_ || produce_unsat_cores_) {
-            // Resolve remaining level-0 units
+            // Collect all remaining literals in `learnt` as targets so propagated literals
+            // at levels 1..base_level_ (e.g. assumption bridges) are resolved down to true
+            // assumption leaves (explanation == nullptr) rather than being mis-tagged as assumptions.
+            for (Literal l : learnt) {
+                DPLLAtom* la = l.get_atom();
+                if (la->mark != m) la->mark = m;
+            }
+            std::vector<Literal> true_assumps;
             for (size_t i = trail_.size(); i > 0; --i) {
                 Literal tlit = trail_[i - 1];
                 DPLLAtom* a = tlit.get_atom();
-                if (a->mark == m && a->decide_level == 0 && a->explanation) {
+                if (a->mark != m) continue;
+                if (a->explanation) {
                     if (produce_proofs_) steps.push_back({tlit, a->explanation});
                     if (produce_unsat_cores_) merge_core_ids(core_acc, a->explanation->core_ids);
                     for (Literal rl : a->explanation->literals()) {
-                        if (rl.get_atom() != a && rl.get_atom()->mark != m && rl.get_atom()->decide_level == 0) {
+                        if (rl.get_atom() != a && rl.get_atom()->mark != m) {
                             rl.get_atom()->mark = m;
                         }
                     }
+                } else if (a->decide_level > 0) {
+                    true_assumps.push_back(tlit);
                 }
             }
             if (produce_proofs_) {
-                // Add assumption leaf resolutions for remaining literals in learnt (which are all negations of assumptions)
-                for (Literal l : learnt) {
-                    Literal pos = l.negate();
+                for (Literal pos : true_assumps) {
                     Clause* ac = make_temp_clause({pos}, make_leaf(LeafNode::ASSUMPTION, nullptr, {pos}));
                     steps.push_back({pos, ac});
                 }

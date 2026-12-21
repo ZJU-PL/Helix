@@ -35,7 +35,8 @@ public:
     // Verify a Resolute proof term (ProofMode::FULL) using the independent ResoluteChecker.
     static bool check_resolute_proof(Theory& theory, Term* proof_term, std::string& out_error,
                                      ResoluteStats* out_stats = nullptr, bool allow_oracle = true,
-                                     const std::vector<std::pair<Term*, Term*>>* aux_defs = nullptr);
+                                     const std::vector<std::pair<Term*, Term*>>* aux_defs = nullptr,
+                                     const std::vector<Term*>* asserted_terms = nullptr);
 
     // Count unique proof nodes reachable from `unsat_clause`.
     static size_t count_proof_nodes(const Clause* unsat_clause);

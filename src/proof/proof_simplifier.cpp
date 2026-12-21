@@ -38,7 +38,9 @@ Term* norm_lit(Theory& th, Term* t) {
         atom->as_app()->num_params() == 2) {
         Term* a = atom->as_app()->param(0);
         Term* b = atom->as_app()->param(1);
-        if (b->id() < a->id()) atom = th.mk_eq(b, a);
+        if (b->id() < a->id()) {
+            atom = th.term(th.get_equals_fun(a->sort()->real_sort()), b, a);
+        }
     }
     return neg ? th.term(th.not_fun(), atom) : atom;
 }
@@ -62,7 +64,9 @@ struct LitInterner {
             atom->as_app()->num_params() == 2) {
             Term* a = atom->as_app()->param(0);
             Term* b = atom->as_app()->param(1);
-            if (b->id() < a->id()) atom = th.mk_eq(b, a);
+            if (b->id() < a->id()) {
+                atom = th.term(th.get_equals_fun(a->sort()->real_sort()), b, a);
+            }
         }
         auto [ait, ins] = atom_to_even.emplace(atom, next_even);
         if (ins) next_even += 2;

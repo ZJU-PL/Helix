@@ -139,7 +139,8 @@ public:
                       std::string& out_error,
                       ResoluteStats* out_stats = nullptr,
                       bool allow_oracle = true,
-                      const std::vector<std::pair<Term*, Term*>>* aux_defs = nullptr);
+                      const std::vector<std::pair<Term*, Term*>>* aux_defs = nullptr,
+                      const std::vector<Term*>* asserted_terms = nullptr);
 
     // Verify a Resolute proof DAG and return the derived conclusion clause literals.
     static bool check_conclusion(Theory& th,
@@ -148,7 +149,8 @@ public:
                                  std::string& out_error,
                                  ResoluteStats* out_stats = nullptr,
                                  bool allow_oracle = true,
-                                 const std::vector<std::pair<Term*, Term*>>* aux_defs = nullptr);
+                                 const std::vector<std::pair<Term*, Term*>>* aux_defs = nullptr,
+                                 const std::vector<Term*>* asserted_terms = nullptr);
 };
 
 } // namespace helix
