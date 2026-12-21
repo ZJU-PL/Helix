@@ -3040,17 +3040,25 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     Term* e = lift_proxies(e_raw, orig);
                     if (c_raw == th.true_term() || c_raw == th.false_term()) return {};
                     if (c != c_raw) return {};
-                    // Determine whether cond_lit represents `(not c)` (pos branch) or `c` (neg branch).
+                    // Determine whether cond_lit represents `(not c)` (pos branch) or `c` (neg branch),
+                    // also handling negated conditions `(ite (not c_inner) t e)` (e.g. `ite3.smt2`).
                     bool pos_branch = false;
                     bool need_bool_br = false;
+                    bool c_was_not = false;
+                    Term* c_match = c;
                     bool matched = false;
                     if (val == t && match_bool_proxy(cond_lit, c, true, need_bool_br)) {
                         pos_branch = true; matched = true;
                     } else if (val == e && match_bool_proxy(cond_lit, c, false, need_bool_br)) {
                         pos_branch = false; matched = true;
+                    } else if (is_app_named(c, smtlib::NOT) && c->as_app()->num_params() == 1) {
+                        Term* ci = unwrap_annot(c->as_app()->param(0));
+                        if (val == t && match_bool_proxy(cond_lit, ci, false, need_bool_br)) {
+                            pos_branch = true; c_was_not = true; c_match = ci; matched = true;
+                        }
                     }
                     if (!matched) return {};
-                    if (need_bool_br && (c == th.true_term() || c == th.false_term())) return {};
+                    if (need_bool_br && (c_match == th.true_term() || c_match == th.false_term())) return {};
                     Term* bv = pos_branch ? th.true_term() : th.false_term();
                     Term* eq_cb = raw_eq(th, c, bv);
                     Term* n_eq_cb = th.term(th.not_fun(), eq_cb);
@@ -3118,8 +3126,19 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                              << " :rule resolution :premises (" << s_eqv1 << " " << s_br << "))\n";
                     std::string cur_id = s_fin;
                     std::vector<Term*> cur{c_lit, eq_val};
+                    if (c_was_not) {
+                        std::string s_nn = "t" + std::to_string(next_t++);
+                        std::string s_nr = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << s_nn << " " << fmt_clause({th.term(th.not_fun(), c_lit), c_match})
+                                 << " :rule not_not)\n";
+                        step_buf << "(step " << s_nr << " " << fmt_clause({c_match, eq_val})
+                                 << " :rule resolution :premises (" << cur_id << " " << s_nn << "))\n";
+                        stats.total_steps += 2; ++stats.verified_rules; ++stats.resolution_steps;
+                        cur_id = std::move(s_nr);
+                        cur = {c_match, eq_val};
+                    }
                     if (need_bool_br) {
-                        std::string bbr = emit_bool_proxy_bridge(cond_lit, c, pos_branch);
+                        std::string bbr = emit_bool_proxy_bridge(cond_lit, c_match, c_was_not ? false : pos_branch);
                         std::string rid = "t" + std::to_string(next_t++);
                         cur = {cond_lit, eq_val};
                         step_buf << "(step " << rid << " " << fmt_clause(cur)
@@ -3209,6 +3228,23 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                         cur = std::move(nxt);
                     }
                     return cur_id;
+                }
+            } else if (neg && raw_lits.size() == 2 && neqs.size() == 1) {
+                Term* n_atom = th.term(th.not_fun(), atom);
+                std::unordered_set<Term*, TermPtrHash, TermPtrEq> rs;
+                for (Term* rl : raw_lits) rs.insert(unwrap_annot(rl));
+                if (rs.count(n_atom) && rs.count(neqs[0])) {
+                    Term* eq_d = raw_eq(th, atom, neqs[0]);
+                    Term* n_eq_d = th.term(th.not_fun(), eq_d);
+                    std::string d0 = "t" + std::to_string(next_t++);
+                    std::string d1 = "t" + std::to_string(next_t++);
+                    std::string d2 = "t" + std::to_string(next_t++);
+                    step_buf << "(step " << d0 << " (cl " << fmt_term(eq_d) << ") :rule distinct_elim)\n";
+                    step_buf << "(step " << d1 << " " << fmt_clause({n_eq_d, n_atom, neqs[0]}) << " :rule equiv_pos2)\n";
+                    step_buf << "(step " << d2 << " " << fmt_clause({n_atom, neqs[0]})
+                             << " :rule resolution :premises (" << d1 << " " << d0 << "))\n";
+                    stats.total_steps += 3; stats.verified_rules += 2; ++stats.resolution_steps;
+                    return d2;
                 }
             } else if (neg && raw_lits.size() == 2 && neqs.size() >= 2) {
                 Term* conj = th.term(th.and_fun(), neqs);
