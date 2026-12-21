@@ -64,7 +64,18 @@ Term* strip_neg_local(Term* t, bool& out_neg) {
     return t;
 }
 
-bool negated_arith_to_affine_local(Term* lit, SMTAffineTerm& out_aff, bool& out_strict) {
+bool is_int_affine_local(const SMTAffineTerm& t) {
+    if (!t.constant().is_integral()) return false;
+    for (const auto& ent : t.summands()) {
+        if (!ent.key || !ent.key->sort()->real_sort()->is_int_sort() || !ent.value.is_integral()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool negated_arith_to_affine_ex_local(Term* lit, SMTAffineTerm& out_aff, bool& out_strict,
+                                      bool allow_int_tighten) {
     bool neg = false;
     Term* atom = strip_neg_local(lit, neg);
     if (!atom || !atom->is_application() || atom->as_app()->num_params() != 2) return false;
@@ -74,34 +85,54 @@ bool negated_arith_to_affine_local(Term* lit, SMTAffineTerm& out_aff, bool& out_
     if (!a->sort()->real_sort()->is_numeric_sort() || !b->sort()->real_sort()->is_numeric_sort()) return false;
     SMTAffineTerm aa = SMTAffineTerm::from_term(a);
     SMTAffineTerm bb = SMTAffineTerm::from_term(b);
+    bool is_int = allow_int_tighten &&
+                  a->sort()->real_sort()->is_int_sort() && b->sort()->real_sort()->is_int_sort() &&
+                  is_int_affine_local(aa) && is_int_affine_local(bb);
+    out_strict = false;
     if (fn == smtlib::LEQ) {
-        if (neg) { out_aff = aa; out_aff.add(Rational::mone(), bb); out_strict = false; }
-        else     { out_aff = bb; out_aff.add(Rational::mone(), aa); out_strict = true; }
+        if (neg) { out_aff = aa; out_aff.add(Rational::mone(), bb); }
+        else     { out_aff = bb; out_aff.add(Rational::mone(), aa); if (is_int) out_aff.add(Rational::one()); else out_strict = true; }
         return true;
     }
     if (fn == smtlib::LT) {
-        if (neg) { out_aff = aa; out_aff.add(Rational::mone(), bb); out_strict = true; }
-        else     { out_aff = bb; out_aff.add(Rational::mone(), aa); out_strict = false; }
+        if (neg) { out_aff = aa; out_aff.add(Rational::mone(), bb); if (is_int) out_aff.add(Rational::one()); else out_strict = true; }
+        else     { out_aff = bb; out_aff.add(Rational::mone(), aa); }
         return true;
     }
     if (fn == smtlib::GEQ) {
-        if (neg) { out_aff = bb; out_aff.add(Rational::mone(), aa); out_strict = false; }
-        else     { out_aff = aa; out_aff.add(Rational::mone(), bb); out_strict = true; }
+        if (neg) { out_aff = bb; out_aff.add(Rational::mone(), aa); }
+        else     { out_aff = aa; out_aff.add(Rational::mone(), bb); if (is_int) out_aff.add(Rational::one()); else out_strict = true; }
         return true;
     }
     if (fn == smtlib::GT) {
-        if (neg) { out_aff = bb; out_aff.add(Rational::mone(), aa); out_strict = true; }
-        else     { out_aff = aa; out_aff.add(Rational::mone(), bb); out_strict = false; }
+        if (neg) { out_aff = bb; out_aff.add(Rational::mone(), aa); if (is_int) out_aff.add(Rational::one()); else out_strict = true; }
+        else     { out_aff = aa; out_aff.add(Rational::mone(), bb); }
         return true;
     }
     return false;
 }
 
+bool negated_arith_to_affine_local(Term* lit, SMTAffineTerm& out_aff, bool& out_strict) {
+    return negated_arith_to_affine_ex_local(lit, out_aff, out_strict, false);
+}
+
 bool is_la_equiv_pair_local(Term* target_lit, Term* neg_base_lit) {
     SMTAffineTerm a1, a2;
     bool s1 = false, s2 = false;
-    if (!negated_arith_to_affine_local(target_lit, a1, s1)) return false;
-    if (!negated_arith_to_affine_local(neg_base_lit, a2, s2)) return false;
+    if (!negated_arith_to_affine_ex_local(target_lit, a1, s1, false)) return false;
+    if (!negated_arith_to_affine_ex_local(neg_base_lit, a2, s2, false)) return false;
+    a1.add(Rational::one(), a2);
+    if (!a1.is_constant()) return false;
+    int sg = a1.constant().signum();
+    return sg > 0 || (sg == 0 && (s1 || s2));
+}
+
+bool is_int_tight_equiv_pair_local(Term* target_lit, Term* neg_base_lit) {
+    SMTAffineTerm a1, a2;
+    bool s1 = false, s2 = false;
+    if (!negated_arith_to_affine_ex_local(target_lit, a1, s1, true)) return false;
+    if (!negated_arith_to_affine_ex_local(neg_base_lit, a2, s2, true)) return false;
+    if (!is_int_affine_local(a1) || !is_int_affine_local(a2)) return false;
     a1.add(Rational::one(), a2);
     if (!a1.is_constant()) return false;
     int sg = a1.constant().signum();
@@ -293,6 +324,13 @@ Term* Clausifier::try_bridge_clause_proof(Term* pf, std::span<Term* const> raw_l
             for (size_t j = 0; j < tgt_lits.size(); ++j) {
                 if (!used[j] && is_la_equiv_pair_local(tgt_lits[j], nrl)) {
                     hit = static_cast<int>(j); bk = 4; break;
+                }
+            }
+            if (hit < 0) {
+                for (size_t j = 0; j < tgt_lits.size(); ++j) {
+                    if (!used[j] && is_int_tight_equiv_pair_local(tgt_lits[j], nrl)) {
+                        hit = static_cast<int>(j); bk = 4; break;
+                    }
                 }
             }
         }

@@ -1,4 +1,5 @@
 #include "proof/alethe_proof.hpp"
+#include "logic/term_utils.hpp"
 
 #include "convert/smt_affine_term.hpp"
 #include "logic/bigint.hpp"
@@ -168,11 +169,22 @@ bool negated_arith_lit_to_affine_ex(Term* lit_term, SMTAffineTerm& out_aff,
     Term* lhs = a->param(0);
     Term* rhs = a->param(1);
     if (!lhs->sort()->is_numeric_sort() || !rhs->sort()->is_numeric_sort()) return false;
-    bool is_int = allow_int_tighten && lhs->sort()->is_int_sort() && rhs->sort()->is_int_sort();
     std::string_view fn = a->function()->name();
     bool eff_pos = is_neg;
     SMTAffineTerm la = SMTAffineTerm::from_term(lhs);
     SMTAffineTerm ra = SMTAffineTerm::from_term(rhs);
+    auto is_int_affine = [](const SMTAffineTerm& t) -> bool {
+        if (!t.constant().is_integral()) return false;
+        for (const auto& ent : t.summands()) {
+            if (!ent.key || !ent.key->sort()->real_sort()->is_int_sort() || !ent.value.is_integral()) {
+                return false;
+            }
+        }
+        return true;
+    };
+    bool is_int = allow_int_tighten &&
+                  lhs->sort()->real_sort()->is_int_sort() && rhs->sort()->real_sort()->is_int_sort() &&
+                  is_int_affine(la) && is_int_affine(ra);
     if (fn == smtlib::EQUALS) {
         if (!eff_pos) return false;
         out_is_eq = true;
@@ -1034,6 +1046,10 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
     // as Helix's CC-encoded representation of Boolean literal `p` / `(not p)`.
     auto match_bool_proxy = [&](Term* lit, Term* target, bool want_neg, bool& need_bridge) -> bool {
         need_bridge = false;
+        Term* raw_lit = unwrap_annot(lit);
+        Term* raw_tgt = unwrap_annot(target);
+        Term* raw_want = want_neg ? th.term(th.not_fun(), raw_tgt) : raw_tgt;
+        if (raw_lit == raw_want) return true;
         Term* norm_target = want_neg ? neg_norm_lit(th, target) : norm_lit(th, target);
         if (lit == norm_target) return true;
         bool neg = false;
@@ -1116,9 +1132,11 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
         return s_res;
     };
 
-    auto try_emit_la_equiv_bridge = [&](Term* target_lit, Term* base_lit) -> std::string {
-        // Prove `(cl target_lit (not base_lit))` via `la_generic :args (1 1)` when both are
-        // equivalent linear inequalities (e.g. `(< x (- 22.0))` vs `(< x (/ (- 0 22) 1))`).
+    auto try_emit_la_equiv_bridge = [&](Term* target_lit, Term* base_lit,
+                                        bool allow_int_tighten = false) -> std::string {
+        // Prove `(cl target_lit (not base_lit))` via `la_generic :args (1 1)` (or `lia_generic`
+        // when `allow_int_tighten` is set) when both are equivalent linear inequalities
+        // (e.g. `(< x (- 22.0))` vs `(< x (/ (- 0 22) 1))`, or `(<= x 0)` vs `(< x 1)` on Int).
         // Keep `neg_base` strictly aligned with the raw `base_lit` syntax (no silent
         // double-negation stripping or annotation dropping).
         if (!target_lit || !base_lit || target_lit == base_lit) return {};
@@ -1140,6 +1158,29 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             ++stats.total_steps;
             ++stats.verified_rules;
             return sid;
+        }
+        {
+            std::vector<Rational> cs;
+            if (solve_farkas_coeffs_mode({target_lit, neg_base}, false, cs)) {
+                std::string sid = "t" + std::to_string(next_t++);
+                step_buf << "(step " << sid << " " << fmt_clause({target_lit, neg_base})
+                         << " :rule la_generic :args (" << fmt_la_generic_args({target_lit, neg_base}, cs) << "))\n";
+                ++stats.total_steps;
+                ++stats.verified_rules;
+                return sid;
+            }
+        }
+        if (allow_int_tighten) {
+            std::vector<Rational> cs;
+            if (is_exact_farkas_ex({target_lit, neg_base}, {Rational::one(), Rational::one()}, true) ||
+                solve_farkas_coeffs_mode({target_lit, neg_base}, true, cs)) {
+                std::string sid = "t" + std::to_string(next_t++);
+                step_buf << "(step " << sid << " " << fmt_clause({target_lit, neg_base})
+                         << " :rule lia_generic)\n";
+                ++stats.total_steps;
+                ++stats.verified_rules;
+                return sid;
+            }
         }
         return {};
     };
@@ -2579,6 +2620,53 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
         return {"", {}};
     };
 
+    // Index auxiliary `(proxy -> orig)` definitions for fast term-level `ite` axioms,
+    // proxy-aware assertion linking, and O(DAG) `(define-fun ...)` header emission.
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> proxy_to_orig;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> orig_to_proxy_term;
+    std::unordered_map<Term*, std::string, TermPtrHash, TermPtrEq> orig_to_proxy_name;
+    if (ctx) {
+        for (const auto& [proxy, orig] : ctx->aux_defs) {
+            if (!proxy || !orig || !proxy->is_application()) continue;
+            auto* pa = proxy->as_app();
+            if (pa->num_params() != 0) continue;
+            std::string_view nm = pa->function()->name();
+            if (nm.empty() || nm[0] != '@') continue;
+            Term* uorig = unwrap_annot(orig);
+            // Skip `abs` aliases stored by `arith_aux_map_` (they share `@ite.*` proxies
+            // but are not syntactically identical to `(ite ...)` in Alethe / Carcara).
+            if (is_app_named(uorig, smtlib::ABS)) continue;
+            proxy_to_orig.emplace(proxy, uorig);
+            orig_to_proxy_term.emplace(uorig, proxy);
+            orig_to_proxy_name.emplace(uorig, std::string(nm));
+        }
+    }
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> lift_memo;
+    std::function<Term*(Term*, Term*)> lift_proxies = [&](Term* x, Term* root) -> Term* {
+        x = unwrap_annot(x);
+        if (!x) return x;
+        if (x != root) {
+            if (auto it = orig_to_proxy_term.find(x); it != orig_to_proxy_term.end()) return it->second;
+            if (auto mit = lift_memo.find(x); mit != lift_memo.end()) return mit->second;
+        }
+        if (!x->is_application() || x->as_app()->num_params() == 0) return x;
+        auto* app = x->as_app();
+        bool changed = false;
+        std::vector<Term*> nps;
+        nps.reserve(app->num_params());
+        for (Term* ch : app->parameters()) {
+            Term* lch = lift_proxies(ch, root);
+            if (lch != ch) changed = true;
+            nps.push_back(lch);
+        }
+        Term* res = changed ? th.term(app->function(), nps) : x;
+        if (changed && x != root) {
+            if (auto it = orig_to_proxy_term.find(res); it != orig_to_proxy_term.end()) res = it->second;
+        }
+        if (x != root) lift_memo.emplace(x, res);
+        return res;
+    };
+
     // -----------------------------------------------------------------------
     // Lazy assertion-to-clause linker (lightweight PreprocessProofGenerator):
     // decomposes original `(assert ...)` terms using Carcara 1.1.0 valid rules
@@ -2606,6 +2694,7 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
     std::vector<DerivNode> deriv_nodes;
     std::unordered_map<Term*, int, TermPtrHash, TermPtrEq> deriv_by_unit;
     std::unordered_map<std::vector<uint64_t>, int, VecIdHash> deriv_by_norm;
+    std::unordered_map<std::vector<uint64_t>, int, VecIdHash> deriv_by_lifted;
     std::unordered_map<std::vector<uint64_t>, int, VecIdHash> deriv_by_stripped;
     std::unordered_map<size_t, std::vector<int>> deriv_by_len;
 
@@ -2620,6 +2709,18 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
         k.reserve(ls.size());
         for (Term* l : ls) {
             Term* nl = norm_lit(th, l);
+            k.push_back(nl ? static_cast<uint64_t>(nl->id()) : 0ULL);
+        }
+        std::sort(k.begin(), k.end());
+        k.erase(std::unique(k.begin(), k.end()), k.end());
+        return k;
+    };
+    auto make_lifted_key = [&](const std::vector<Term*>& ls) {
+        std::vector<uint64_t> k;
+        k.reserve(ls.size());
+        for (Term* l : ls) {
+            Term* ll = lift_proxies(l, nullptr);
+            Term* nl = norm_lit(th, ll);
             k.push_back(nl ? static_cast<uint64_t>(nl->id()) : 0ULL);
         }
         std::sort(k.begin(), k.end());
@@ -2646,18 +2747,24 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             }
             auto nk = make_norm_key(dn.raw_lits);
             deriv_by_norm.emplace(nk, idx);
+            if (!orig_to_proxy_term.empty()) {
+                auto lk = make_lifted_key(dn.raw_lits);
+                deriv_by_lifted.emplace(lk, idx);
+            }
             auto sk = make_stripped_key(dn.raw_lits);
             deriv_by_stripped.emplace(sk, idx);
             if (dn.raw_lits.size() <= 8) {
                 auto& bucket = deriv_by_len[dn.raw_lits.size()];
-                if (bucket.size() < 96) bucket.push_back(idx);
+                if (bucket.size() < 256) bucket.push_back(idx);
             }
             deriv_nodes.push_back(std::move(dn));
-            if (depth < 8) bfs.emplace_back(idx, depth);
+            if (depth < 40) bfs.emplace_back(idx, depth);
             return idx;
         };
         for (Term* a : ctx->assertions) {
             Term* raw = unwrap_annot(a);
+            if (!raw) continue;
+            raw = unwrap_annot(formula_unlet(raw));
             if (!raw) continue;
             push_node(DerivNode{{raw}, false, -1, nullptr, -1, false, 0, {}}, 0);
         }
@@ -2804,25 +2911,29 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                    a0 != a1 && fmt_term(a0) != fmt_term(a1) && a0 == b1 && a1 == b0;
         };
         std::vector<int> match(src.size(), -1);
-        std::vector<int> bkind(src.size(), 0); // 0=exact, 1=bool_proxy, 2=la_equiv, 3=eq_symm, 4=not_not
+        std::vector<int> bkind(src.size(), 0); // 0=exact, 1=bool_proxy, 2=la_equiv, 3=eq_symm, 4=not_not, 5=eq_refl, 6=lia_equiv
         std::vector<bool> used(target_lits.size(), false);
         for (size_t i = 0; i < src.size(); ++i) {
             Term* sl = unwrap_annot(src[i]);
+            Term* sl_l = orig_to_proxy_term.empty() ? sl : lift_proxies(sl, nullptr);
             int hit = -1; int bk = 0;
             for (size_t j = 0; j < target_lits.size(); ++j) {
-                if (!used[j] && unwrap_annot(target_lits[j]) == sl) { hit = static_cast<int>(j); bk = 0; break; }
+                Term* tl = unwrap_annot(target_lits[j]);
+                if (!used[j] && (tl == sl || tl == sl_l)) { hit = static_cast<int>(j); bk = 0; break; }
             }
             if (hit < 0) {
                 for (size_t j = 0; j < target_lits.size(); ++j) {
                     if (used[j]) continue;
                     Term* tl = unwrap_annot(target_lits[j]);
-                    if (is_feq_local(sl, tl)) { hit = static_cast<int>(j); bk = 3; break; }
+                    if (is_feq_local(sl, tl) || (sl_l != sl && is_feq_local(sl_l, tl))) {
+                        hit = static_cast<int>(j); bk = 3; break;
+                    }
                 }
             }
             if (hit < 0) {
                 for (size_t j = 0; j < target_lits.size(); ++j) {
                     if (used[j]) continue;
-                    bool neg = false; Term* atom = strip_neg(sl, neg);
+                    bool neg = false; Term* atom = strip_neg(sl_l, neg);
                     bool need_br = false;
                     if (match_bool_proxy(target_lits[j], atom, neg, need_br)) {
                         if (need_br) {
@@ -2838,7 +2949,7 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                             }
                             hit = static_cast<int>(j); bk = 1; break;
                         }
-                        if (sl != target_lits[j] && norm_lit(th, sl) == norm_lit(th, target_lits[j])) {
+                        if (sl_l != target_lits[j] && norm_lit(th, sl_l) == norm_lit(th, target_lits[j])) {
                             // double-negation stripping
                             hit = static_cast<int>(j); bk = 4; break;
                         }
@@ -2846,11 +2957,22 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                 }
             }
             if (hit < 0 && src.size() <= 8) {
-                Term* neg_sl = neg_norm_lit(th, sl);
+                Term* neg_sl = neg_norm_lit(th, sl_l);
+                std::vector<Rational> cs;
                 for (size_t j = 0; j < target_lits.size(); ++j) {
                     if (used[j]) continue;
-                    if (is_exact_farkas_ex({target_lits[j], neg_sl}, {Rational::one(), Rational::one()}, false)) {
+                    if (is_exact_farkas_ex({target_lits[j], neg_sl}, {Rational::one(), Rational::one()}, false) ||
+                        solve_farkas_coeffs_mode({target_lits[j], neg_sl}, false, cs)) {
                         hit = static_cast<int>(j); bk = 2; break;
+                    }
+                }
+                if (hit < 0) {
+                    for (size_t j = 0; j < target_lits.size(); ++j) {
+                        if (used[j]) continue;
+                        if (is_exact_farkas_ex({target_lits[j], neg_sl}, {Rational::one(), Rational::one()}, true) ||
+                            solve_farkas_coeffs_mode({target_lits[j], neg_sl}, true, cs)) {
+                            hit = static_cast<int>(j); bk = 6; break;
+                        }
                     }
                 }
             }
@@ -2873,9 +2995,10 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
         for (size_t i = 0; i < src.size(); ++i) {
             if (bkind[i] == 0) continue;
             Term* sl = unwrap_annot(src[i]);
+            Term* sl_l = orig_to_proxy_term.empty() ? sl : lift_proxies(sl, nullptr);
             Term* tl = unwrap_annot(target_lits[static_cast<size_t>(match[i])]);
             if (std::find(cur.begin(), cur.end(), sl) == cur.end()) continue;
-            if (bkind[i] == 4 || bkind[i] == 2) {
+            if (bkind[i] == 4 || bkind[i] == 2 || bkind[i] == 6) {
                 Term* step_bl = sl;
                 while (step_bl != tl && is_app_named(step_bl, smtlib::NOT) && step_bl->as_app()->num_params() == 1) {
                     Term* mid = unwrap_annot(step_bl->as_app()->param(0));
@@ -2896,7 +3019,38 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     cur_id = std::move(rid); cur = std::move(nxt); step_bl = next_bl;
                 }
                 if (bkind[i] == 4 || step_bl == tl) continue;
-                std::string prem_id = try_emit_la_equiv_bridge(tl, step_bl);
+                Term* bridge_bl = (orig_to_proxy_term.empty() ? step_bl : lift_proxies(step_bl, nullptr));
+                std::string prem_id;
+                if (bridge_bl != step_bl) {
+                    // Check proxy-lifted equivalence and emit against `step_bl` (expanded via `define-fun`).
+                    Term* neg_step = (is_app_named(step_bl, smtlib::NOT) && step_bl->as_app()->num_params() == 1)
+                        ? unwrap_annot(step_bl->as_app()->param(0))
+                        : th.term(th.not_fun(), step_bl);
+                    Term* neg_bridge = (is_app_named(bridge_bl, smtlib::NOT) && bridge_bl->as_app()->num_params() == 1)
+                        ? unwrap_annot(bridge_bl->as_app()->param(0))
+                        : th.term(th.not_fun(), bridge_bl);
+                    std::vector<Rational> cs;
+                    if (is_exact_farkas_ex({tl, neg_bridge}, {Rational::one(), Rational::one()}, false)) {
+                        prem_id = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << prem_id << " " << fmt_clause({tl, neg_step})
+                                 << " :rule la_generic :args (1 1))\n";
+                        ++stats.total_steps; ++stats.verified_rules;
+                    } else if (solve_farkas_coeffs_mode({tl, neg_bridge}, false, cs)) {
+                        prem_id = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << prem_id << " " << fmt_clause({tl, neg_step})
+                                 << " :rule la_generic :args (" << fmt_la_generic_args({tl, neg_bridge}, cs) << "))\n";
+                        ++stats.total_steps; ++stats.verified_rules;
+                    } else if (bkind[i] == 6 &&
+                               (is_exact_farkas_ex({tl, neg_bridge}, {Rational::one(), Rational::one()}, true) ||
+                                solve_farkas_coeffs_mode({tl, neg_bridge}, true, cs))) {
+                        prem_id = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << prem_id << " " << fmt_clause({tl, neg_step})
+                                 << " :rule lia_generic)\n";
+                        ++stats.total_steps; ++stats.verified_rules;
+                    }
+                } else {
+                    prem_id = try_emit_la_equiv_bridge(tl, step_bl, bkind[i] == 6);
+                }
                 if (prem_id.empty()) return false;
                 std::vector<Term*> nxt;
                 std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
@@ -2910,17 +3064,27 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                 continue;
             }
             std::string prem_id;
+            Term* tl_emit = tl;
             if (bkind[i] == 1) {
                 bool neg = false; Term* atom = strip_neg(sl, neg);
                 prem_id = emit_bool_proxy_bridge(tl, atom, neg);
             } else if (bkind[i] == 3) {
-                prem_id = emit_eq_symm_bridge(sl, tl);
+                if (sl_l != sl) {
+                    bool bneg = false;
+                    Term* batom = strip_neg(sl, bneg);
+                    Term *ba = nullptr, *bb = nullptr;
+                    if (is_eq_pair(batom, ba, bb)) {
+                        Term* eq_ba = th.mk_eq(bb, ba);
+                        tl_emit = bneg ? th.term(th.not_fun(), eq_ba) : eq_ba;
+                    }
+                }
+                prem_id = emit_eq_symm_bridge(sl, tl_emit);
                 if (prem_id.empty()) return false;
             }
             std::vector<Term*> nxt;
             std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
             for (Term* x : cur) if (x != sl && seen.insert(x).second) nxt.push_back(x);
-            if (seen.insert(tl).second) nxt.push_back(tl);
+            if (seen.insert(tl_emit).second) nxt.push_back(tl_emit);
             std::string rid = "t" + std::to_string(next_t++);
             step_buf << "(step " << rid << " " << fmt_clause(nxt)
                      << " :rule resolution :premises (" << cur_id << " " << prem_id << "))\n";
@@ -2930,47 +3094,6 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
         out_id = std::move(cur_id);
         out_raw_lits = std::move(cur);
         return true;
-    };
-
-    // Index auxiliary `(proxy -> orig)` definitions for fast term-level `ite` axioms
-    // and O(DAG) `(define-fun ...)` header emission.
-    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> proxy_to_orig;
-    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> orig_to_proxy_term;
-    std::unordered_map<Term*, std::string, TermPtrHash, TermPtrEq> orig_to_proxy_name;
-    if (ctx) {
-        for (const auto& [proxy, orig] : ctx->aux_defs) {
-            if (!proxy || !orig || !proxy->is_application()) continue;
-            auto* pa = proxy->as_app();
-            if (pa->num_params() != 0) continue;
-            std::string_view nm = pa->function()->name();
-            if (nm.empty() || nm[0] != '@') continue;
-            Term* uorig = unwrap_annot(orig);
-            proxy_to_orig.emplace(proxy, uorig);
-            orig_to_proxy_term.emplace(uorig, proxy);
-            orig_to_proxy_name.emplace(uorig, std::string(nm));
-        }
-    }
-    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> lift_memo;
-    std::function<Term*(Term*, Term*)> lift_proxies = [&](Term* x, Term* root) -> Term* {
-        x = unwrap_annot(x);
-        if (!x) return x;
-        if (x != root) {
-            if (auto it = orig_to_proxy_term.find(x); it != orig_to_proxy_term.end()) return it->second;
-            if (auto mit = lift_memo.find(x); mit != lift_memo.end()) return mit->second;
-        }
-        if (!x->is_application() || x->as_app()->num_params() == 0) return x;
-        auto* app = x->as_app();
-        bool changed = false;
-        std::vector<Term*> nps;
-        nps.reserve(app->num_params());
-        for (Term* ch : app->parameters()) {
-            Term* lch = lift_proxies(ch, root);
-            if (lch != ch) changed = true;
-            nps.push_back(lch);
-        }
-        Term* res = changed ? th.term(app->function(), nps) : x;
-        if (x != root) lift_memo.emplace(x, res);
-        return res;
     };
 
     auto try_emit_internal_axiom = [&](const std::vector<Term*>& raw_lits) -> std::string {
@@ -2991,29 +3114,117 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     ++stats.total_steps; ++stats.verified_rules;
                     return rf;
                 }
+                auto emit_ite_branch_core = [&](Term* p, Term* orig, Term* c, Term* t, Term* e,
+                                                Term* val, bool pos_branch) -> std::string {
+                    Term* bv = pos_branch ? th.true_term() : th.false_term();
+                    Term* eq_cb = raw_eq(th, c, bv);
+                    Term* n_eq_cb = th.term(th.not_fun(), eq_cb);
+                    Term* c_lit = pos_branch ? th.term(th.not_fun(), c) : c;
+                    std::string s_eqv = "t" + std::to_string(next_t++);
+                    std::string s_eqv1 = "t" + std::to_string(next_t++);
+                    if (pos_branch) {
+                        std::string tid_c = get_true_id();
+                        step_buf << "(step " << s_eqv << " " << fmt_clause({eq_cb, c_lit, th.term(th.not_fun(), th.true_term())})
+                                 << " :rule equiv_neg1)\n";
+                        step_buf << "(step " << s_eqv1 << " " << fmt_clause({eq_cb, c_lit})
+                                 << " :rule resolution :premises (" << s_eqv << " " << tid_c << "))\n";
+                    } else {
+                        std::string fid_c = get_false_id();
+                        step_buf << "(step " << s_eqv << " " << fmt_clause({eq_cb, c_lit, th.false_term()})
+                                 << " :rule equiv_neg2)\n";
+                        step_buf << "(step " << s_eqv1 << " " << fmt_clause({eq_cb, c_lit})
+                                 << " :rule resolution :premises (" << s_eqv << " " << fid_c << "))\n";
+                    }
+                    Term* eq_tt = raw_eq(th, t, t);
+                    Term* eq_ee = raw_eq(th, e, e);
+                    Term* ite_b = th.term(orig->as_app()->function(), bv, t, e);
+                    Term* eq_ite = raw_eq(th, p, ite_b);
+                    Term* eq_val = raw_eq(th, p, val);
+                    Term* eq_simp = raw_eq(th, ite_b, val);
+                    Term* eq_tr_lhs = eq_val;
+                    std::string s_rt = "t" + std::to_string(next_t++);
+                    std::string s_cg = "t" + std::to_string(next_t++);
+                    std::string s_cg0 = "t" + std::to_string(next_t++);
+                    std::string s_cg1 = s_cg0;
+                    std::string s_si = "t" + std::to_string(next_t++);
+                    std::string s_tr = "t" + std::to_string(next_t++);
+                    std::string s_tr1 = "t" + std::to_string(next_t++);
+                    std::string s_br = "t" + std::to_string(next_t++);
+                    std::string s_fin = "t" + std::to_string(next_t++);
+                    step_buf << "(step " << s_rt << " (cl " << fmt_term(eq_tt) << ") :rule eq_reflexive)\n";
+                    if (t == e) {
+                        step_buf << "(step " << s_cg << " " << fmt_clause({n_eq_cb, th.term(th.not_fun(), eq_tt), th.term(th.not_fun(), eq_ee), eq_ite})
+                                 << " :rule eq_congruent)\n";
+                        step_buf << "(step " << s_cg0 << " " << fmt_clause({n_eq_cb, eq_ite})
+                                 << " :rule resolution :premises (" << s_cg << " " << s_rt << "))\n";
+                        stats.total_steps += 10;
+                        stats.verified_rules += 5;
+                        stats.resolution_steps += 5;
+                    } else {
+                        std::string s_re = "t" + std::to_string(next_t++);
+                        s_cg1 = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << s_re << " (cl " << fmt_term(eq_ee) << ") :rule eq_reflexive)\n";
+                        step_buf << "(step " << s_cg << " " << fmt_clause({n_eq_cb, th.term(th.not_fun(), eq_tt), th.term(th.not_fun(), eq_ee), eq_ite})
+                                 << " :rule eq_congruent)\n";
+                        step_buf << "(step " << s_cg0 << " " << fmt_clause({n_eq_cb, th.term(th.not_fun(), eq_ee), eq_ite})
+                                 << " :rule resolution :premises (" << s_cg << " " << s_rt << "))\n";
+                        step_buf << "(step " << s_cg1 << " " << fmt_clause({n_eq_cb, eq_ite})
+                                 << " :rule resolution :premises (" << s_cg0 << " " << s_re << "))\n";
+                        stats.total_steps += 12;
+                        stats.verified_rules += 6;
+                        stats.resolution_steps += 6;
+                    }
+                    step_buf << "(step " << s_si << " (cl " << fmt_term(eq_simp) << ") :rule ite_simplify)\n";
+                    step_buf << "(step " << s_tr << " " << fmt_clause({th.term(th.not_fun(), eq_ite), th.term(th.not_fun(), eq_simp), eq_tr_lhs})
+                             << " :rule eq_transitive)\n";
+                    step_buf << "(step " << s_tr1 << " " << fmt_clause({th.term(th.not_fun(), eq_ite), eq_tr_lhs})
+                             << " :rule resolution :premises (" << s_tr << " " << s_si << "))\n";
+                    step_buf << "(step " << s_br << " " << fmt_clause({n_eq_cb, eq_tr_lhs})
+                             << " :rule resolution :premises (" << s_cg1 << " " << s_tr1 << "))\n";
+                    step_buf << "(step " << s_fin << " " << fmt_clause({c_lit, eq_val})
+                             << " :rule resolution :premises (" << s_eqv1 << " " << s_br << "))\n";
+                    return s_fin;
+                };
                 auto check_ite_const = [&](Term* p, Term* rhs, bool flipped) -> std::string {
                     auto it = proxy_to_orig.find(p);
                     if (it == proxy_to_orig.end()) return {};
                     Term* orig = it->second;
                     if (!is_app_named(orig, smtlib::ITE) || orig->as_app()->num_params() != 3) return {};
-                    Term* c = unwrap_annot(orig->as_app()->param(0));
-                    Term* t = unwrap_annot(orig->as_app()->param(1));
-                    Term* e = unwrap_annot(orig->as_app()->param(2));
-                    if ((c == th.true_term() && rhs == t) || (c == th.false_term() && rhs == e)) {
+                    Term* c_raw = unwrap_annot(orig->as_app()->param(0));
+                    Term* t = lift_proxies(unwrap_annot(orig->as_app()->param(1)), orig);
+                    Term* e = lift_proxies(unwrap_annot(orig->as_app()->param(2)), orig);
+                    std::string base_id;
+                    if ((c_raw == th.true_term() && rhs == t) || (c_raw == th.false_term() && rhs == e)) {
                         Term* eq_pr = raw_eq(th, p, rhs);
-                        std::string sid = "t" + std::to_string(next_t++);
-                        step_buf << "(step " << sid << " (cl " << fmt_term(eq_pr) << ") :rule ite_simplify)\n";
+                        base_id = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << base_id << " (cl " << fmt_term(eq_pr) << ") :rule ite_simplify)\n";
                         ++stats.total_steps; ++stats.verified_rules;
-                        if (!flipped) return sid;
-                        std::string br = emit_eq_symm_bridge(eq_pr, u);
-                        if (br.empty()) return {};
-                        std::string rid = "t" + std::to_string(next_t++);
-                        step_buf << "(step " << rid << " (cl " << fmt_term(u)
-                                 << ") :rule resolution :premises (" << sid << " " << br << "))\n";
+                    } else {
+                        Term* c = lift_proxies(c_raw, orig);
+                        Term* not_c = th.term(th.not_fun(), c);
+                        bool const_true = (rhs == t) && is_exact_farkas_ex({c}, {Rational::one()}, false);
+                        bool const_false = !const_true && (rhs == e) && is_exact_farkas_ex({not_c}, {Rational::one()}, false);
+                        if (!const_true && !const_false) return {};
+                        Term* eq_pr = raw_eq(th, p, rhs);
+                        std::string s_c = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << s_c << " (cl " << fmt_term(const_true ? c : not_c)
+                                 << ") :rule la_generic :args (1))\n";
+                        ++stats.total_steps; ++stats.verified_rules;
+                        std::string s_br = emit_ite_branch_core(p, orig, c, t, e, rhs, const_true);
+                        base_id = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << base_id << " (cl " << fmt_term(eq_pr)
+                                 << ") :rule resolution :premises (" << s_br << " " << s_c << "))\n";
                         ++stats.total_steps; ++stats.resolution_steps;
-                        return rid;
                     }
-                    return {};
+                    if (!flipped) return base_id;
+                    Term* eq_pr = raw_eq(th, p, rhs);
+                    std::string br = emit_eq_symm_bridge(eq_pr, u);
+                    if (br.empty()) return {};
+                    std::string rid = "t" + std::to_string(next_t++);
+                    step_buf << "(step " << rid << " (cl " << fmt_term(u)
+                             << ") :rule resolution :premises (" << base_id << " " << br << "))\n";
+                    ++stats.total_steps; ++stats.resolution_steps;
+                    return rid;
                 };
                 if (auto r = check_ite_const(a, b, false); !r.empty()) return r;
                 if (auto r = check_ite_const(b, a, true); !r.empty()) return r;
@@ -3039,11 +3250,13 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     Term* t = lift_proxies(t_raw, orig);
                     Term* e = lift_proxies(e_raw, orig);
                     if (c_raw == th.true_term() || c_raw == th.false_term()) return {};
-                    if (c != c_raw) return {};
                     // Determine whether cond_lit represents `(not c)` (pos branch) or `c` (neg branch),
-                    // also handling negated conditions `(ite (not c_inner) t e)` (e.g. `ite3.smt2`).
+                    // also handling negated conditions `(ite (not c_inner) t e)` and LA/LIA-equivalent
+                    // conditions (e.g. integer-tightened `(>= x 1)` vs `(not (<= x 0))`).
                     bool pos_branch = false;
                     bool need_bool_br = false;
+                    bool need_la_br = false;
+                    bool need_lia_br = false;
                     bool c_was_not = false;
                     Term* c_match = c;
                     bool matched = false;
@@ -3055,6 +3268,37 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                         Term* ci = unwrap_annot(c->as_app()->param(0));
                         if (val == t && match_bool_proxy(cond_lit, ci, false, need_bool_br)) {
                             pos_branch = true; c_was_not = true; c_match = ci; matched = true;
+                        } else if (val == e && match_bool_proxy(cond_lit, ci, true, need_bool_br)) {
+                            pos_branch = false; c_was_not = true; c_match = ci; matched = true;
+                        }
+                    }
+                    if (!matched && (val == t || val == e)) {
+                        auto check_branch_arith = [&](bool try_pos) -> bool {
+                            bool eff_neg = c_was_not ? !try_pos : try_pos;
+                            Term* base_lit = eff_neg ? th.term(th.not_fun(), c_match) : c_match;
+                            Term* neg_base = eff_neg ? c_match : th.term(th.not_fun(), c_match);
+                            if (cond_lit == base_lit) return false;
+                            if (is_exact_farkas_ex({cond_lit, neg_base}, {Rational::one(), Rational::one()}, false)) {
+                                pos_branch = try_pos; need_la_br = true; return true;
+                            }
+                            std::vector<Rational> cs;
+                            if (solve_farkas_coeffs_mode({cond_lit, neg_base}, false, cs)) {
+                                pos_branch = try_pos; need_la_br = true; return true;
+                            }
+                            if (is_exact_farkas_ex({cond_lit, neg_base}, {Rational::one(), Rational::one()}, true) ||
+                                solve_farkas_coeffs_mode({cond_lit, neg_base}, true, cs)) {
+                                pos_branch = try_pos; need_lia_br = true; return true;
+                            }
+                            return false;
+                        };
+                        if (val == t && check_branch_arith(true)) matched = true;
+                        else if (val == e && check_branch_arith(false)) matched = true;
+                        else if (is_app_named(c, smtlib::NOT) && c->as_app()->num_params() == 1) {
+                            Term* ci = unwrap_annot(c->as_app()->param(0));
+                            c_was_not = true; c_match = ci;
+                            if (val == t && check_branch_arith(true)) matched = true;
+                            else if (val == e && check_branch_arith(false)) matched = true;
+                            else { c_was_not = false; c_match = c; }
                         }
                     }
                     if (!matched) return {};
@@ -3086,27 +3330,29 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     Term* eq_simp = raw_eq(th, ite_b, val);
                     Term* eq_tr_lhs = eq_val;
                     std::string s_rt = "t" + std::to_string(next_t++);
-                    std::string s_re = "t" + std::to_string(next_t++);
                     std::string s_cg = "t" + std::to_string(next_t++);
                     std::string s_cg0 = "t" + std::to_string(next_t++);
-                    std::string s_cg1 = "t" + std::to_string(next_t++);
+                    std::string s_cg1 = s_cg0;
                     std::string s_si = "t" + std::to_string(next_t++);
                     std::string s_tr = "t" + std::to_string(next_t++);
                     std::string s_tr1 = "t" + std::to_string(next_t++);
                     std::string s_br = "t" + std::to_string(next_t++);
                     std::string s_fin = "t" + std::to_string(next_t++);
                     step_buf << "(step " << s_rt << " (cl " << fmt_term(eq_tt) << ") :rule eq_reflexive)\n";
-                    step_buf << "(step " << s_re << " (cl " << fmt_term(eq_ee) << ") :rule eq_reflexive)\n";
-                    step_buf << "(step " << s_cg << " " << fmt_clause({n_eq_cb, th.term(th.not_fun(), eq_tt), th.term(th.not_fun(), eq_ee), eq_ite})
-                             << " :rule eq_congruent)\n";
                     if (t == e) {
+                        step_buf << "(step " << s_cg << " " << fmt_clause({n_eq_cb, th.term(th.not_fun(), eq_tt), th.term(th.not_fun(), eq_ee), eq_ite})
+                                 << " :rule eq_congruent)\n";
                         step_buf << "(step " << s_cg0 << " " << fmt_clause({n_eq_cb, eq_ite})
                                  << " :rule resolution :premises (" << s_cg << " " << s_rt << "))\n";
-                        s_cg1 = s_cg0;
-                        stats.total_steps += 11;
-                        stats.verified_rules += 6;
+                        stats.total_steps += 10;
+                        stats.verified_rules += 5;
                         stats.resolution_steps += 5;
                     } else {
+                        std::string s_re = "t" + std::to_string(next_t++);
+                        s_cg1 = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << s_re << " (cl " << fmt_term(eq_ee) << ") :rule eq_reflexive)\n";
+                        step_buf << "(step " << s_cg << " " << fmt_clause({n_eq_cb, th.term(th.not_fun(), eq_tt), th.term(th.not_fun(), eq_ee), eq_ite})
+                                 << " :rule eq_congruent)\n";
                         step_buf << "(step " << s_cg0 << " " << fmt_clause({n_eq_cb, th.term(th.not_fun(), eq_ee), eq_ite})
                                  << " :rule resolution :premises (" << s_cg << " " << s_rt << "))\n";
                         step_buf << "(step " << s_cg1 << " " << fmt_clause({n_eq_cb, eq_ite})
@@ -3127,22 +3373,37 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     std::string cur_id = s_fin;
                     std::vector<Term*> cur{c_lit, eq_val};
                     if (c_was_not) {
-                        std::string s_nn = "t" + std::to_string(next_t++);
-                        std::string s_nr = "t" + std::to_string(next_t++);
-                        step_buf << "(step " << s_nn << " " << fmt_clause({th.term(th.not_fun(), c_lit), c_match})
-                                 << " :rule not_not)\n";
-                        step_buf << "(step " << s_nr << " " << fmt_clause({c_match, eq_val})
-                                 << " :rule resolution :premises (" << cur_id << " " << s_nn << "))\n";
-                        stats.total_steps += 2; ++stats.verified_rules; ++stats.resolution_steps;
-                        cur_id = std::move(s_nr);
-                        cur = {c_match, eq_val};
+                        if (pos_branch) {
+                            std::string s_nn = "t" + std::to_string(next_t++);
+                            std::string s_nr = "t" + std::to_string(next_t++);
+                            step_buf << "(step " << s_nn << " " << fmt_clause({th.term(th.not_fun(), c_lit), c_match})
+                                     << " :rule not_not)\n";
+                            step_buf << "(step " << s_nr << " " << fmt_clause({c_match, eq_val})
+                                     << " :rule resolution :premises (" << cur_id << " " << s_nn << "))\n";
+                            stats.total_steps += 2; ++stats.verified_rules; ++stats.resolution_steps;
+                            cur_id = std::move(s_nr);
+                            cur = {c_match, eq_val};
+                        } else {
+                            // `c_lit` is `(not c_match)`, already in the right shape!
+                            cur = {c_lit, eq_val};
+                        }
                     }
                     if (need_bool_br) {
-                        std::string bbr = emit_bool_proxy_bridge(cond_lit, c_match, c_was_not ? false : pos_branch);
+                        std::string bbr = emit_bool_proxy_bridge(cond_lit, c_match, c_was_not ? !pos_branch : pos_branch);
                         std::string rid = "t" + std::to_string(next_t++);
                         cur = {cond_lit, eq_val};
                         step_buf << "(step " << rid << " " << fmt_clause(cur)
                                  << " :rule resolution :premises (" << cur_id << " " << bbr << "))\n";
+                        ++stats.total_steps; ++stats.resolution_steps;
+                        cur_id = std::move(rid);
+                    } else if (need_la_br || need_lia_br) {
+                        Term* base_lit = cur[0];
+                        std::string lbr = try_emit_la_equiv_bridge(cond_lit, base_lit, need_lia_br);
+                        if (lbr.empty()) return {};
+                        std::string rid = "t" + std::to_string(next_t++);
+                        cur = {cond_lit, eq_val};
+                        step_buf << "(step " << rid << " " << fmt_clause(cur)
+                                 << " :rule resolution :premises (" << cur_id << " " << lbr << "))\n";
                         ++stats.total_steps; ++stats.resolution_steps;
                         cur_id = std::move(rid);
                     }
@@ -3330,8 +3591,15 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     hit_idx = it->second;
                 } else if (auto it2 = deriv_by_norm.find(make_norm_key(raw_lits)); it2 != deriv_by_norm.end()) {
                     hit_idx = it2->second;
-                } else if (auto it3 = deriv_by_stripped.find(make_stripped_key(raw_lits)); it3 != deriv_by_stripped.end()) {
-                    hit_idx = it3->second;
+                } else if (!orig_to_proxy_term.empty()) {
+                    if (auto itl = deriv_by_lifted.find(make_lifted_key(raw_lits)); itl != deriv_by_lifted.end()) {
+                        hit_idx = itl->second;
+                    }
+                }
+                if (hit_idx < 0) {
+                    if (auto it3 = deriv_by_stripped.find(make_stripped_key(raw_lits)); it3 != deriv_by_stripped.end()) {
+                        hit_idx = it3->second;
+                    }
                 }
                 if (hit_idx >= 0) {
                     const DerivNode& dn = deriv_nodes[hit_idx];
@@ -3647,10 +3915,19 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                 rc2 = emitted_raw_lits.count(p2) ? emitted_raw_lits[p2] : c2;
             }
 
+            auto norm_lifted = [&](Term* t) -> Term* {
+                return norm_lit(th, orig_to_proxy_term.empty() ? t : lift_proxies(t, nullptr));
+            };
+            auto lift_raw = [&](Term* t) -> Term* {
+                t = unwrap_annot(t);
+                return orig_to_proxy_term.empty() ? t : lift_proxies(t, nullptr);
+            };
+            Term* drop1_l = norm_lifted(drop1);
+            Term* drop2_l = norm_lifted(drop2);
             // Align raw pivot orientation and double negations for strict Carcara 1.1.0 resolution.
             auto align_side_to = [&](std::string& cur_id, std::vector<Term*>& rc,
-                                     Term* drop_norm, Term* target_raw) {
-                auto is_feq = [](Term* a, Term* b) -> bool {
+                                     Term* drop_norm_l, Term* target_raw) {
+                auto is_feq = [&](Term* a, Term* b) -> bool {
                     a = unwrap_annot(a); b = unwrap_annot(b);
                     bool na = is_app_named(a, smtlib::NOT) && a->as_app()->num_params() == 1;
                     bool nb = is_app_named(b, smtlib::NOT) && b->as_app()->num_params() == 1;
@@ -3658,7 +3935,8 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     if (na) { a = unwrap_annot(a->as_app()->param(0)); b = unwrap_annot(b->as_app()->param(0)); }
                     Term *a0 = nullptr, *a1 = nullptr, *b0 = nullptr, *b1 = nullptr;
                     return is_eq_pair(a, a0, a1) && is_eq_pair(b, b0, b1) && a0 != a1 &&
-                           fmt_term(a0) != fmt_term(a1) && a0 == b1 && a1 == b0;
+                           fmt_term(a0) != fmt_term(a1) &&
+                           lift_raw(a0) == lift_raw(b1) && lift_raw(a1) == lift_raw(b0);
                 };
                 auto count_nots = [](Term* t) -> int {
                     t = unwrap_annot(t);
@@ -3673,11 +3951,13 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                 for (size_t pass = 0; pass < rc.size(); ++pass) {
                     Term* bad = nullptr;
                     for (Term* x : rc) {
-                        if (norm_lit(th, x) == drop_norm && x != target_raw) { bad = x; break; }
+                        if (norm_lifted(x) == drop_norm_l && lift_raw(x) != lift_raw(target_raw)) {
+                            bad = x; break;
+                        }
                     }
                     if (!bad) break;
                     Term* step_bl = bad;
-                    while (step_bl != target_raw && count_nots(step_bl) >= want_nots + 2) {
+                    while (lift_raw(step_bl) != lift_raw(target_raw) && count_nots(step_bl) >= want_nots + 2) {
                         Term* mid = unwrap_annot(step_bl->as_app()->param(0));
                         Term* next_bl = unwrap_annot(mid->as_app()->param(0));
                         Term* not_step_bl = th.term(th.not_fun(), step_bl);
@@ -3695,15 +3975,25 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                         cur_id = std::move(rid);
                         rc = std::move(nxt);
                         step_bl = next_bl;
-                        if (step_bl == target_raw) break;
+                        if (lift_raw(step_bl) == lift_raw(target_raw)) break;
                     }
-                    if (step_bl != target_raw && is_feq(step_bl, target_raw)) {
-                        std::string br = emit_eq_symm_bridge(step_bl, target_raw);
+                    if (lift_raw(step_bl) != lift_raw(target_raw) && is_feq(step_bl, target_raw)) {
+                        Term* sym_tgt = target_raw;
+                        if (lift_raw(step_bl) != unwrap_annot(step_bl)) {
+                            bool bneg = false;
+                            Term* batom = strip_neg(step_bl, bneg);
+                            Term *ba = nullptr, *bb = nullptr;
+                            if (is_eq_pair(batom, ba, bb)) {
+                                Term* eq_ba = th.mk_eq(bb, ba);
+                                sym_tgt = bneg ? th.term(th.not_fun(), eq_ba) : eq_ba;
+                            }
+                        }
+                        std::string br = emit_eq_symm_bridge(step_bl, sym_tgt);
                         if (!br.empty()) {
                             std::vector<Term*> nxt;
                             std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
                             for (Term* y : rc) if (y != step_bl && seen.insert(y).second) nxt.push_back(y);
-                            if (seen.insert(target_raw).second) nxt.push_back(target_raw);
+                            if (seen.insert(sym_tgt).second) nxt.push_back(sym_tgt);
                             std::string rid = "t" + std::to_string(next_t++);
                             step_buf << "(step " << rid << " " << fmt_clause(nxt)
                                      << " :rule resolution :premises (" << cur_id << " " << br << "))\n";
@@ -3719,49 +4009,49 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             // contains both `(not (= (f a) b))` and `(not (= b (f a)))`) for strict Carcara 1.1.0 resolution.
             if (!use_u1 && !use_u2) {
                 Term* r1 = nullptr; Term* r2 = nullptr;
-                for (Term* x : rc1) if (norm_lit(th, x) == drop1) { r1 = x; break; }
-                for (Term* x : rc2) if (norm_lit(th, x) == drop2) { r2 = x; break; }
+                for (Term* x : rc1) if (norm_lifted(x) == drop1_l) { r1 = x; break; }
+                for (Term* x : rc2) if (norm_lifted(x) == drop2_l) { r2 = x; break; }
                 if (r1 && r2) {
                     bool r2_neg = is_app_named(r2, smtlib::NOT) && r2->as_app()->num_params() == 1;
                     Term* r2_atom = r2_neg ? unwrap_annot(r2->as_app()->param(0)) : r2;
                     Term* want_r1 = r2_neg ? r2_atom : th.term(th.not_fun(), r2);
-                    align_side_to(id1, rc1, drop1, want_r1);
+                    align_side_to(id1, rc1, drop1_l, want_r1);
                     Term* cur_r1 = nullptr;
-                    for (Term* x : rc1) if (norm_lit(th, x) == drop1) { cur_r1 = x; break; }
+                    for (Term* x : rc1) if (norm_lifted(x) == drop1_l) { cur_r1 = x; break; }
                     if (cur_r1) {
                         bool r1_neg = is_app_named(cur_r1, smtlib::NOT) && cur_r1->as_app()->num_params() == 1;
                         Term* r1_atom = r1_neg ? unwrap_annot(cur_r1->as_app()->param(0)) : cur_r1;
                         Term* want_r2 = r1_neg ? r1_atom : th.term(th.not_fun(), cur_r1);
-                        align_side_to(id2, rc2, drop2, want_r2);
+                        align_side_to(id2, rc2, drop2_l, want_r2);
                     }
                 }
             } else if (use_u1 && !use_u2 && rc1.size() == 1) {
                 Term* r1 = rc1[0];
                 bool r1_neg = is_app_named(r1, smtlib::NOT) && r1->as_app()->num_params() == 1;
                 Term* want_r2 = r1_neg ? unwrap_annot(r1->as_app()->param(0)) : th.term(th.not_fun(), r1);
-                align_side_to(id2, rc2, drop2, want_r2);
+                align_side_to(id2, rc2, drop2_l, want_r2);
             } else if (!use_u1 && use_u2 && rc2.size() == 1) {
                 Term* r2 = rc2[0];
                 bool r2_neg = is_app_named(r2, smtlib::NOT) && r2->as_app()->num_params() == 1;
                 Term* want_r1 = r2_neg ? unwrap_annot(r2->as_app()->param(0)) : th.term(th.not_fun(), r2);
-                align_side_to(id1, rc1, drop1, want_r1);
+                align_side_to(id1, rc1, drop1_l, want_r1);
             }
 
             std::vector<Term*> out_norm;
             std::unordered_set<Term*, TermPtrHash, TermPtrEq> out_norm_seen;
             if (!use_u1) {
-                for (Term* l : c1) if (l != drop1 && out_norm_seen.insert(l).second) out_norm.push_back(l);
+                for (Term* l : c1) if (norm_lifted(l) != drop1_l && out_norm_seen.insert(l).second) out_norm.push_back(l);
             }
             if (!use_u2) {
-                for (Term* l : c2) if (l != drop2 && out_norm_seen.insert(l).second) out_norm.push_back(l);
+                for (Term* l : c2) if (norm_lifted(l) != drop2_l && out_norm_seen.insert(l).second) out_norm.push_back(l);
             }
             std::vector<Term*> out_raw;
             std::unordered_set<Term*, TermPtrHash, TermPtrEq> out_raw_seen;
             if (!use_u1) {
-                for (Term* l : rc1) if (norm_lit(th, l) != drop1 && out_raw_seen.insert(l).second) out_raw.push_back(l);
+                for (Term* l : rc1) if (norm_lifted(l) != drop1_l && out_raw_seen.insert(l).second) out_raw.push_back(l);
             }
             if (!use_u2) {
-                for (Term* l : rc2) if (norm_lit(th, l) != drop2 && out_raw_seen.insert(l).second) out_raw.push_back(l);
+                for (Term* l : rc2) if (norm_lifted(l) != drop2_l && out_raw_seen.insert(l).second) out_raw.push_back(l);
             }
             std::string tid = "t" + std::to_string(next_t++);
             step_buf << "(step " << tid << " " << fmt_clause(out_raw)
@@ -3843,7 +4133,7 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             auto* app = t->as_app();
             for (Term* ch : app->parameters()) {
                 Term* cu = unwrap_annot(ch);
-                if (orig_to_proxy_name.count(cu) || has_proxy_desc(cu)) {
+                if (orig_to_proxy_name.count(cu) || proxy_to_orig.count(cu) || has_proxy_desc(cu)) {
                     res = true;
                     break;
                 }
@@ -3860,6 +4150,14 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                         out += it->second;
                         deps.push_back(it->second);
                         return;
+                    }
+                    if (t->is_application() && t->as_app()->num_params() == 0) {
+                        std::string_view pnm = t->as_app()->function()->name();
+                        if (!pnm.empty() && pnm[0] == '@' && def_by_name.count(std::string(pnm))) {
+                            out += pnm;
+                            deps.emplace_back(pnm);
+                            return;
+                        }
                     }
                 }
                 if (!t->is_application() || t->as_app()->num_params() == 0 || !has_proxy_desc(t)) {
@@ -3883,7 +4181,8 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             if (it == def_by_name.end()) { active_def.erase(nm); return; }
             std::string rhs;
             std::vector<std::string> deps;
-            fmt_with_proxies(rhs, it->second.second, it->second.second, deps);
+            Term* lifted_rhs = lift_proxies(it->second.second, it->second.second);
+            fmt_with_proxies(rhs, lifted_rhs, lifted_rhs, deps);
             for (const std::string& other : deps) {
                 if (other != nm) emit_def_rec(other);
             }
@@ -4136,6 +4435,92 @@ bool AletheProof::check(std::string_view alethe_text, std::string& out_error,
                         for (const auto& x : rc2) {
                             std::string wx = "(not " + x + ")";
                             if (rs1.count(wx) && check_raw_pair(wx, x)) { ok = true; break; }
+                        }
+                    }
+                }
+                if (!ok && !def_funs.empty()) {
+                    // Depth-bounded `define-fun` expansion fallback so resolutions between
+                    // proxy literals (e.g. `(= x7 @ite.0.0)`) and original assertions
+                    // (e.g. `(= x7 (ite ...))`) match just as under Carcara `--apply-function-defs`.
+                    std::function<SExpr(const SExpr&, int, size_t&)> expand_defs =
+                        [&](const SExpr& e, int depth, size_t& budget) -> SExpr {
+                        if (depth >= 64 || budget == 0) return e;
+                        if (e.is_atom) {
+                            auto it = def_funs.find(e.atom);
+                            if (it == def_funs.end()) return e;
+                            --budget;
+                            return expand_defs(it->second, depth + 1, budget);
+                        }
+                        if (e.list.empty()) return e;
+                        SExpr out;
+                        out.is_atom = false;
+                        out.list.reserve(e.list.size());
+                        for (const auto& ch : e.list) out.list.push_back(expand_defs(ch, depth, budget));
+                        return out;
+                    };
+                    auto expand_lit = [&](const std::string& raw_s, const std::string& canon_s, bool canon) -> std::string {
+                        if (raw_s.find('@') == std::string::npos) return canon ? canon_s : raw_s;
+                        AletheParser ap{raw_s, 0};
+                        SExpr se; bool se_eof = false; std::string se_err;
+                        if (!ap.parse_next(se, se_err, se_eof)) return canon ? canon_s : raw_s;
+                        size_t budget = 131072;
+                        SExpr ex = expand_defs(se, 0, budget);
+                        return canon ? canon_sexpr_lit(ex) : ex.to_string();
+                    };
+                    const auto& rc1 = step_raw_cl[premises[0]];
+                    const auto& rc2 = step_raw_cl[premises[1]];
+                    const auto& cc1 = step_cl[premises[0]];
+                    const auto& cc2 = step_cl[premises[1]];
+                    std::vector<std::string> ec1, ec2, econcl;
+                    ec1.reserve(rc1.size()); ec2.reserve(rc2.size()); econcl.reserve(raw_lits.size());
+                    for (size_t i = 0; i < rc1.size(); ++i) ec1.push_back(expand_lit(rc1[i], cc1[i], true));
+                    for (size_t i = 0; i < rc2.size(); ++i) ec2.push_back(expand_lit(rc2[i], cc2[i], true));
+                    for (size_t i = 0; i < raw_lits.size(); ++i) econcl.push_back(expand_lit(raw_lits[i], lits[i], true));
+                    std::unordered_set<std::string> es2(ec2.begin(), ec2.end());
+                    std::unordered_set<std::string> ec_set(econcl.begin(), econcl.end());
+                    auto try_exp_pivot = [&](const std::string& p1, const std::string& p2) -> bool {
+                        std::unordered_set<std::string> expected;
+                        for (const auto& a : ec1) if (a != p1) expected.insert(a);
+                        for (const auto& b : ec2) if (b != p2) expected.insert(b);
+                        return expected == ec_set;
+                    };
+                    for (const auto& x : ec1) {
+                        std::string nx = neg_str_lit(x);
+                        std::string wx = "(not " + x + ")";
+                        if (es2.count(nx) && try_exp_pivot(x, nx)) { ok = true; break; }
+                        if (es2.count(wx) && try_exp_pivot(x, wx)) { ok = true; break; }
+                    }
+                    if (!ok) {
+                        std::unordered_set<std::string> es1(ec1.begin(), ec1.end());
+                        for (const auto& x : ec2) {
+                            std::string wx = "(not " + x + ")";
+                            if (es1.count(wx) && try_exp_pivot(wx, x)) { ok = true; break; }
+                        }
+                    }
+                    if (!ok) {
+                        std::vector<std::string> er1, er2, erconcl;
+                        er1.reserve(rc1.size()); er2.reserve(rc2.size()); erconcl.reserve(raw_lits.size());
+                        for (size_t i = 0; i < rc1.size(); ++i) er1.push_back(expand_lit(rc1[i], cc1[i], false));
+                        for (size_t i = 0; i < rc2.size(); ++i) er2.push_back(expand_lit(rc2[i], cc2[i], false));
+                        for (size_t i = 0; i < raw_lits.size(); ++i) erconcl.push_back(expand_lit(raw_lits[i], lits[i], false));
+                        std::unordered_set<std::string> ers1(er1.begin(), er1.end());
+                        std::unordered_set<std::string> ers2(er2.begin(), er2.end());
+                        std::unordered_set<std::string> erc_set(erconcl.begin(), erconcl.end());
+                        auto try_er_pivot = [&](const std::string& p1, const std::string& p2) -> bool {
+                            std::unordered_set<std::string> expected;
+                            for (const auto& a : er1) if (a != p1) expected.insert(a);
+                            for (const auto& b : er2) if (b != p2) expected.insert(b);
+                            return expected == erc_set;
+                        };
+                        for (const auto& x : er1) {
+                            std::string wx = "(not " + x + ")";
+                            if (ers2.count(wx) && try_er_pivot(x, wx)) { ok = true; break; }
+                        }
+                        if (!ok) {
+                            for (const auto& x : er2) {
+                                std::string wx = "(not " + x + ")";
+                                if (ers1.count(wx) && try_er_pivot(wx, x)) { ok = true; break; }
+                            }
                         }
                     }
                 }
