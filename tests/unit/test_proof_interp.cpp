@@ -27,6 +27,7 @@
 #include "theory/bv/bv_quant.hpp"
 #include "theory/cclosure/cc_triggers.hpp"
 #include "theory/cclosure/cclosure.hpp"
+#include "theory/cclosure/datatype_theory.hpp"
 #include "theory/quant/dawg.hpp"
 #include "theory/quant/ematching.hpp"
 #include "util/linked_hash_map.hpp"
@@ -627,6 +628,184 @@ static void test_alethe_export_and_check() {
     std::cout << "[PASS] test_alethe_export_and_check\n";
 }
 
+static void test_dt_backtrack_soundness() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "test_dt_backtrack_soundness FAILED: " << msg << "\n";
+            std::abort();
+        }
+    };
+    auto count_dt_rule = [](const DPLLEngine& eng, std::string_view rule) {
+        size_t cnt = 0;
+        for (Clause* c : eng.clauses()) {
+            if (!c || !c->annotation) continue;
+            if (auto* cca = dynamic_cast<const CCAnnotation*>(c->annotation)) {
+                if (cca->kind() == CCAnnotation::Kind::DataType && cca->rule() == rule) ++cnt;
+            }
+        }
+        return cnt;
+    };
+
+    Theory th(Logics::value_of("ALL"));
+    Sort* is = th.int_sort();
+    SortSymbol* psym = th.declare_datatype_symbol("Pair", 0);
+    Sort* ps = th.get_sort(psym, {}, {});
+    DataTypeConstructor mk;
+    mk.name = th.intern_string("MkPair");
+    mk.selectors = {th.intern_string("fst"), th.intern_string("snd")};
+    mk.selector_sorts = {is, is};
+    DataTypeConstructor nil_c;
+    nil_c.name = th.intern_string("Empty");
+    th.register_datatype_constructors(psym, {}, {mk, nil_c});
+
+    Sort* mk_p[2] = {is, is};
+    Sort* p1[1] = {ps};
+    FunctionSymbol* mk_f = th.get_function_with_result("MkPair", {}, ps, mk_p);
+    FunctionSymbol* nil_f = th.get_function_with_result("Empty", {}, ps, {});
+    FunctionSymbol* fst_f = th.get_function_with_result("fst", {}, is, p1);
+    std::string_view is_idx[1] = {"MkPair"};
+    FunctionSymbol* is_mk_f = th.get_function_with_result(smtlib::IS, is_idx, th.bool_sort(), p1);
+
+    DefaultLogger log;
+    DPLLEngine eng(th, log);
+    CClosure cc(eng);
+    DataTypeTheory dt(cc);
+
+    auto mk_base = [&](const char* name, Sort* s) {
+        Term* t = th.term(th.declare_fun(name, {}, s));
+        return std::pair<Term*, CCTerm*>{t, cc.create_base_term(t)};
+    };
+    auto [tx, cx] = mk_base("x", is);
+    auto [ty, cy] = mk_base("y", is);
+    auto [tu, cu] = mk_base("u", is);
+    auto [tv, cv] = mk_base("v", is);
+    auto [tp, cp] = mk_base("p", ps);
+    dt.register_dt_term(cp);
+
+    Term* t_c1 = th.term(mk_f, tx, ty);
+    Term* t_c2 = th.term(mk_f, tu, tv);
+    Term* t_nil = th.term(nil_f);
+    Term* t_fst = th.term(fst_f, tp);
+    Term* t_is = th.term(is_mk_f, tp);
+
+    CCAppTerm* c1 = cc.create_app_term(t_c1, mk_f, {cx, cy});
+    CCAppTerm* c2 = cc.create_app_term(t_c2, mk_f, {cu, cv});
+    CCAppTerm* cnil = cc.create_app_term(t_nil, nil_f, {});
+    CCAppTerm* cfst = cc.create_app_term(t_fst, fst_f, {cp});
+    CCAppTerm* cis = cc.create_app_term(t_is, is_mk_f, {cp});
+    dt.register_constructor(c1);
+    dt.register_constructor(c2);
+    dt.register_constructor(cnil);
+    dt.register_selector(cfst);
+    dt.register_tester(cis, "MkPair");
+
+    CCEquality* eq_c1_nil = cc.create_equality(c1, cnil);
+    CCEquality* eq_c1_c2 = cc.create_equality(c1, c2);
+    CCEquality* eq_x_u = cc.create_equality(cx, cu);
+    CCEquality* eq_y_v = cc.create_equality(cy, cv);
+    CCEquality* eq_p_c1 = cc.create_equality(cp, c1);
+    CCEquality* eq_fst_x = cc.create_equality(cfst, cx);
+    CCEquality* eq_is_t = cc.create_equality(cis, cc.true_cc());
+
+    auto push_lits = [&](std::initializer_list<Literal> ls) {
+        cc.increased_decide_level(1);
+        for (Literal l : ls) {
+            Clause* cf = cc.set_literal(l);
+            chk(!cf, "unexpected CC conflict while setting test literal");
+        }
+    };
+    auto pop_lits = [&](std::initializer_list<Literal> ls) {
+        std::vector<Literal> v(ls.begin(), ls.end());
+        for (auto it = v.rbegin(); it != v.rend(); ++it) {
+            cc.backtrack_literal(*it);
+        }
+        cc.decreased_decide_level(0);
+    };
+
+    // 1. dtDisjoint must fire again after backtracking without pop().
+    push_lits({eq_c1_nil->get_pos_lit()});
+    chk(dt.checkpoint() != nullptr, "first dtDisjoint conflict missing");
+    pop_lits({eq_c1_nil->get_pos_lit()});
+    push_lits({eq_c1_nil->get_pos_lit()});
+    chk(dt.checkpoint() != nullptr, "second dtDisjoint conflict suppressed across backtrack");
+    pop_lits({eq_c1_nil->get_pos_lit()});
+
+    // 2. dtInject must NOT poison inj_seen_ when args already coincide on branch 1,
+    //    and must emit clauses for both fields (fst and snd) on branch 2.
+    push_lits({eq_c1_c2->get_pos_lit(), eq_x_u->get_pos_lit(), eq_y_v->get_pos_lit()});
+    chk(!dt.checkpoint(), "unexpected conflict when MkPair args already match");
+    chk(count_dt_rule(eng, "dtInject") == 0, "should not emit dtInject when args already match");
+    pop_lits({eq_c1_c2->get_pos_lit(), eq_x_u->get_pos_lit(), eq_y_v->get_pos_lit()});
+    push_lits({eq_c1_c2->get_pos_lit()});
+    chk(!dt.checkpoint(), "unexpected conflict on branch 2 dtInject");
+    chk(count_dt_rule(eng, "dtInject") == 2, "expected both dtInject clauses after backtrack");
+    pop_lits({eq_c1_c2->get_pos_lit()});
+
+    // 3. dtProject must NOT poison sel_axiom_seen_ when selector already matches on branch 1.
+    push_lits({eq_p_c1->get_pos_lit(), eq_fst_x->get_pos_lit()});
+    chk(!dt.checkpoint(), "unexpected conflict when fst(p) already equals x");
+    chk(count_dt_rule(eng, "dtProject") == 0, "should not emit dtProject when already equal");
+    pop_lits({eq_p_c1->get_pos_lit(), eq_fst_x->get_pos_lit()});
+    push_lits({eq_p_c1->get_pos_lit()});
+    chk(!dt.checkpoint(), "unexpected conflict on branch 2 dtProject");
+    chk(count_dt_rule(eng, "dtProject") == 1, "expected dtProject clause after backtrack");
+    pop_lits({eq_p_c1->get_pos_lit()});
+
+    // 4. dtTester must NOT poison test_axiom_seen_ when tester already matches on branch 1.
+    auto [tp2, cp2] = mk_base("p2", ps);
+    dt.register_dt_term(cp2);
+    Term* t_is2 = th.term(is_mk_f, tp2);
+    CCAppTerm* cis2 = cc.create_app_term(t_is2, is_mk_f, {cp2});
+    dt.register_tester(cis2, "MkPair");
+    CCEquality* eq_p2_c1 = cc.create_equality(cp2, c1);
+    CCEquality* eq_is2_t = cc.create_equality(cis2, cc.true_cc());
+    size_t test_base = count_dt_rule(eng, "dtTester");
+    push_lits({eq_p2_c1->get_pos_lit(), eq_is2_t->get_pos_lit()});
+    chk(!dt.checkpoint(), "unexpected conflict when (is MkPair p2) already true");
+    chk(count_dt_rule(eng, "dtTester") == test_base, "should not emit dtTester when already equal");
+    pop_lits({eq_p2_c1->get_pos_lit(), eq_is2_t->get_pos_lit()});
+    push_lits({eq_p2_c1->get_pos_lit()});
+    chk(!dt.checkpoint(), "unexpected conflict on branch 2 dtTester");
+    chk(count_dt_rule(eng, "dtTester") == test_base + 1, "expected dtTester clause after backtrack");
+    pop_lits({eq_p2_c1->get_pos_lit()});
+    (void)cis;
+    (void)eq_is_t;
+
+    // 5. End-to-end QF_DT check under both default and :produce-proofs true / :core-preproc false.
+    const std::string smt = R"(
+        (set-logic QF_DT)
+        (declare-datatypes ((Nat 0) (Pair 0)) (((Z) (S (pred Nat))) ((MkPair (fst Nat) (snd Nat)) (Empty))))
+        (declare-const p Pair)
+        (declare-const x Nat)
+        (declare-const y Nat)
+        (declare-const u Nat)
+        (declare-const v Nat)
+        (declare-const b Bool)
+        (assert (= p (MkPair x y)))
+        (assert (=> b (and (= x u) (= y v) (= (fst p) x) ((_ is MkPair) p) (= (MkPair x y) Empty))))
+        (assert (=> (not b) (and (= (MkPair x y) (MkPair u v))
+                                 (or (not (= x u)) (not (= y v)) (not (= (fst p) x)) (not ((_ is MkPair) p))))))
+        (check-sat)
+    )";
+    for (bool proof_no_pre : {false, true}) {
+        DefaultLogger qlog;
+        OptionMap opts(qlog, false);
+        opts.set(":print-success", false);
+        if (proof_no_pre) {
+            opts.set(":produce-proofs", true);
+            opts.set(":core-preproc", false);
+        }
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        chk(out.str().rfind("unsat\n", 0) == 0,
+            ("QF_DT end-to-end expected unsat, got: " + out.str()).c_str());
+    }
+
+    std::cout << "[PASS] test_dt_backtrack_soundness\n";
+}
+
 
 int main() {
     test_resolute_and_array_interpolator();
@@ -635,6 +814,7 @@ int main() {
     test_recycle_pivots_and_resolute_exact();
     test_decoupled_unsat_core();
     test_alethe_export_and_check();
+    test_dt_backtrack_soundness();
     std::cout << "All proof/interp tests passed!\n";
     return 0;
 }

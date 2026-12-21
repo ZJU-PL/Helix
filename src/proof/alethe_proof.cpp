@@ -2841,6 +2841,7 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
         int arg_idx = -1;
         bool is_not_not = false;
         int strip_const_kind = 0; // 1 = resolve out `false`, 2 = resolve out `(not true)`
+        bool is_distinct2_eq = false;
         std::string emitted_id;
     };
     struct VecIdHash {
@@ -2856,6 +2857,7 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
     std::unordered_map<std::vector<uint64_t>, int, VecIdHash> deriv_by_lifted;
     std::unordered_map<std::vector<uint64_t>, int, VecIdHash> deriv_by_stripped;
     std::unordered_map<size_t, std::vector<int>> deriv_by_len;
+    std::unordered_map<uint64_t, std::vector<int>> deriv_by_member;
 
     auto strip_bool_proxy_key = [&](Term* lit) -> uint64_t {
         Term* atom = nullptr; bool neg = false;
@@ -2896,9 +2898,10 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
     };
 
     if (ctx && !ctx->assertions.empty()) {
+        constexpr size_t kMaxDerivNodes = 16384;
         std::vector<std::pair<int, int>> bfs; // (node_idx, depth)
         auto push_node = [&](DerivNode dn, int depth) -> int {
-            if (deriv_nodes.size() >= 4096) return -1;
+            if (deriv_nodes.size() >= kMaxDerivNodes) return -1;
             int idx = static_cast<int>(deriv_nodes.size());
             if (!dn.is_cl && dn.raw_lits.size() == 1) {
                 if (deriv_by_unit.count(dn.raw_lits[0])) return -1;
@@ -2906,8 +2909,9 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             }
             auto nk = make_norm_key(dn.raw_lits);
             deriv_by_norm.emplace(nk, idx);
+            std::vector<uint64_t> lk;
             if (!orig_to_proxy_term.empty()) {
-                auto lk = make_lifted_key(dn.raw_lits);
+                lk = make_lifted_key(dn.raw_lits);
                 deriv_by_lifted.emplace(lk, idx);
             }
             auto sk = make_stripped_key(dn.raw_lits);
@@ -2916,8 +2920,20 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                 auto& bucket = deriv_by_len[dn.raw_lits.size()];
                 if (bucket.size() < 512) bucket.push_back(idx);
             }
+            if (dn.raw_lits.size() >= 2 && dn.raw_lits.size() <= 8) {
+                for (uint64_t id : nk) {
+                    if (!id) continue;
+                    auto& mb = deriv_by_member[id];
+                    if (mb.size() < 512 && (mb.empty() || mb.back() != idx)) mb.push_back(idx);
+                }
+                for (uint64_t id : lk) {
+                    if (!id) continue;
+                    auto& mb = deriv_by_member[id];
+                    if (mb.size() < 512 && (mb.empty() || mb.back() != idx)) mb.push_back(idx);
+                }
+            }
             deriv_nodes.push_back(std::move(dn));
-            if (depth < 256) bfs.emplace_back(idx, depth);
+            if (depth < 4096) bfs.emplace_back(idx, depth);
             return idx;
         };
         for (Term* a : ctx->assertions) {
@@ -2925,9 +2941,9 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             if (!raw) continue;
             raw = unwrap_annot(formula_unlet(raw));
             if (!raw) continue;
-            push_node(DerivNode{{raw}, false, -1, nullptr, -1, false, 0, {}}, 0);
+            push_node(DerivNode{{raw}, false, -1, nullptr, -1, false, 0, false, {}}, 0);
         }
-        for (size_t qi = 0; qi < bfs.size() && deriv_nodes.size() < 4096; ++qi) {
+        for (size_t qi = 0; qi < bfs.size() && deriv_nodes.size() < kMaxDerivNodes; ++qi) {
             auto [pidx, depth] = bfs[qi];
             if (deriv_nodes[pidx].is_cl) {
                 if (deriv_nodes[pidx].raw_lits.size() == 2) {
@@ -2935,13 +2951,13 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     Term* l1 = unwrap_annot(deriv_nodes[pidx].raw_lits[1]);
                     Term* not_true = th.term(th.not_fun(), th.true_term());
                     if (l0 == th.false_term()) {
-                        push_node(DerivNode{{l1}, false, pidx, nullptr, -1, false, 1, {}}, depth + 1);
+                        push_node(DerivNode{{l1}, false, pidx, nullptr, -1, false, 1, false, {}}, depth + 1);
                     } else if (l1 == th.false_term()) {
-                        push_node(DerivNode{{l0}, false, pidx, nullptr, -1, false, 1, {}}, depth + 1);
+                        push_node(DerivNode{{l0}, false, pidx, nullptr, -1, false, 1, false, {}}, depth + 1);
                     } else if (l0 == not_true) {
-                        push_node(DerivNode{{l1}, false, pidx, nullptr, -1, false, 2, {}}, depth + 1);
+                        push_node(DerivNode{{l1}, false, pidx, nullptr, -1, false, 2, false, {}}, depth + 1);
                     } else if (l1 == not_true) {
-                        push_node(DerivNode{{l0}, false, pidx, nullptr, -1, false, 2, {}}, depth + 1);
+                        push_node(DerivNode{{l0}, false, pidx, nullptr, -1, false, 2, false, {}}, depth + 1);
                     }
                 }
                 continue;
@@ -2953,10 +2969,10 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             std::string_view fn = app->function()->name();
             auto ps = app->parameters();
             auto add_u = [&](Term* u, const char* r, int ai = -1, bool nn = false) {
-                push_node(DerivNode{{unwrap_annot(u)}, false, pidx, r, ai, nn, 0, {}}, depth + 1);
+                push_node(DerivNode{{unwrap_annot(u)}, false, pidx, r, ai, nn, 0, false, {}}, depth + 1);
             };
             auto add_c = [&](std::vector<Term*> cs, const char* r) {
-                push_node(DerivNode{std::move(cs), true, pidx, r, -1, false, 0, {}}, depth + 1);
+                push_node(DerivNode{std::move(cs), true, pidx, r, -1, false, 0, false, {}}, depth + 1);
             };
             if (fn == smtlib::AND && !ps.empty()) {
                 for (size_t i = 0; i < ps.size(); ++i) add_u(ps[i], "and", static_cast<int>(i));
@@ -2964,6 +2980,11 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                 std::vector<Term*> cs; cs.reserve(ps.size());
                 for (Term* p : ps) cs.push_back(unwrap_annot(p));
                 add_c(std::move(cs), "or");
+            } else if (fn == smtlib::DISTINCT && ps.size() == 2) {
+                Term* d0 = unwrap_annot(ps[0]);
+                Term* d1 = unwrap_annot(ps[1]);
+                push_node(DerivNode{{th.term(th.not_fun(), raw_eq(th, d0, d1))},
+                                    false, pidx, nullptr, -1, false, 0, true, {}}, depth + 1);
             } else if (fn == smtlib::IMPLIES && ps.size() == 2) {
                 add_c({th.term(th.not_fun(), unwrap_annot(ps[0])), unwrap_annot(ps[1])}, "implies");
             } else if (fn == smtlib::ITE && ps.size() == 3 && ps[1]->sort()->real_sort()->is_bool_sort()) {
@@ -3027,6 +3048,28 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                          << " :rule resolution :premises (" << pid << " " << cid << "))\n";
                 ++stats.total_steps; ++stats.resolution_steps;
                 dn.emitted_id = std::move(s_r);
+            } else if (dn.is_distinct2_eq) {
+                const std::string& pid = deriv_nodes[dn.parent].emitted_id;
+                Term* d_atom = unwrap_annot(deriv_nodes[dn.parent].raw_lits[0]);
+                Term* neq_t = dn.raw_lits[0];
+                Term* def_eq = th.mk_eq(d_atom, neq_t);
+                std::string s_de = "t" + std::to_string(next_t++);
+                step_buf << "(step " << s_de << " (cl " << fmt_term(def_eq) << ") :rule distinct_elim)\n";
+                std::string s_ep = "t" + std::to_string(next_t++);
+                step_buf << "(step " << s_ep << " "
+                         << fmt_clause({th.term(th.not_fun(), def_eq), th.term(th.not_fun(), d_atom), neq_t})
+                         << " :rule equiv_pos2)\n";
+                std::string s_r1 = "t" + std::to_string(next_t++);
+                step_buf << "(step " << s_r1 << " "
+                         << fmt_clause({th.term(th.not_fun(), d_atom), neq_t})
+                         << " :rule resolution :premises (" << s_ep << " " << s_de << "))\n";
+                std::string s_r2 = "t" + std::to_string(next_t++);
+                step_buf << "(step " << s_r2 << " (cl " << fmt_term(neq_t)
+                         << ") :rule resolution :premises (" << pid << " " << s_r1 << "))\n";
+                stats.total_steps += 4;
+                stats.verified_rules += 2;
+                stats.resolution_steps += 2;
+                dn.emitted_id = std::move(s_r2);
             } else if (dn.is_not_not) {
                 const std::string& pid = deriv_nodes[dn.parent].emitted_id;
                 Term* outer = deriv_nodes[dn.parent].raw_lits[0];
@@ -3790,6 +3833,52 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                         done.insert(node);
                         continue;
                     }
+                }
+                // Try O(1) member-indexed lookup before falling back to `deriv_by_len`
+                // (handles large conjunctions of binary/small clauses where `deriv_by_len` caps out).
+                if (raw_lits.size() >= 2 && raw_lits.size() <= 8) {
+                    std::vector<const std::vector<int>*> buckets;
+                    auto collect_bucket = [&](uint64_t id) {
+                        if (!id) return;
+                        if (auto mit = deriv_by_member.find(id); mit != deriv_by_member.end()) {
+                            buckets.push_back(&mit->second);
+                        }
+                    };
+                    for (Term* rl : raw_lits) {
+                        Term* nl = norm_lit(th, rl);
+                        collect_bucket(nl ? static_cast<uint64_t>(nl->id()) : 0ULL);
+                        if (!orig_to_proxy_term.empty()) {
+                            Term* ll = lift_proxies(rl, nullptr);
+                            Term* nll = norm_lit(th, ll);
+                            if (nll && nll != nl) collect_bucket(static_cast<uint64_t>(nll->id()));
+                        }
+                    }
+                    std::sort(buckets.begin(), buckets.end(),
+                              [](const std::vector<int>* a, const std::vector<int>* b) {
+                                  return a->size() < b->size();
+                              });
+                    std::unordered_set<int> tried;
+                    bool linked = false;
+                    for (const std::vector<int>* b : buckets) {
+                        for (int cidx : *b) {
+                            if (tried.size() >= 128) break;
+                            if (!tried.insert(cidx).second) continue;
+                            if (deriv_nodes[cidx].raw_lits.size() != raw_lits.size()) continue;
+                            std::string bridged_id;
+                            std::vector<Term*> bridged_raw;
+                            if (try_bridge_derived_clause(cidx, raw_lits, bridged_id, bridged_raw)) {
+                                if (lits.size() <= 1) unit_id[node] = bridged_id;
+                                split_id[node] = std::move(bridged_id);
+                                emitted_raw_lits[node] = std::move(bridged_raw);
+                                emitted_lits[node] = lits;
+                                done.insert(node);
+                                linked = true;
+                                break;
+                            }
+                        }
+                        if (linked || tried.size() >= 128) break;
+                    }
+                    if (linked) continue;
                 }
                 // Try LA-equivalence matching (e.g. `(<= x 0)` vs `(<= x 0.0)`, `(>= x 1)` vs `(not (< x 1.0))`).
                 if (raw_lits.size() <= 4) {
