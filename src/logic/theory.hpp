@@ -297,6 +297,7 @@ private:
     ScopedLinkedHashMap<std::string_view, DTSelRef> dt_sels_;
     std::vector<FunctionSymbol*> declared_fun_order_;
     std::vector<size_t> declared_fun_order_marks_;
+    std::vector<bool> scope_was_global_;
     std::unordered_map<std::string_view, FunFactoryFn> fun_factories_;
 
     // Hash-consing tables (bucket lists by 32-bit hash)

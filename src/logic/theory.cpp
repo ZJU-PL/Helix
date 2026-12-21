@@ -242,6 +242,11 @@ void Theory::init_logic_symbols() {
 }
 
 void Theory::push() {
+    if (global_declarations_) {
+        scope_was_global_.push_back(true);
+        return;
+    }
+    scope_was_global_.push_back(false);
     declared_sorts_.begin_scope();
     declared_funs_.begin_scope();
     dt_ctors_.begin_scope();
@@ -250,13 +255,11 @@ void Theory::push() {
 }
 
 void Theory::pop() {
-    if (global_declarations_) {
-        // Keep symbols declared; just pop empty frame markers if any
-        if (declared_sorts_.scope_depth() > 0) declared_sorts_.end_scope();
-        if (declared_funs_.scope_depth() > 0) declared_funs_.end_scope();
-        if (dt_ctors_.scope_depth() > 0) dt_ctors_.end_scope();
-        if (dt_sels_.scope_depth() > 0) dt_sels_.end_scope();
-        if (!declared_fun_order_marks_.empty()) declared_fun_order_marks_.pop_back();
+    if (!scope_was_global_.empty()) {
+        bool was_global = scope_was_global_.back();
+        scope_was_global_.pop_back();
+        if (was_global) return;
+    } else if (global_declarations_) {
         return;
     }
     declared_sorts_.end_scope();
@@ -286,6 +289,7 @@ void Theory::reset() {
     dt_sels_.clear();
     declared_fun_order_.clear();
     declared_fun_order_marks_.clear();
+    scope_was_global_.clear();
     fun_factories_.clear();
     sort_cache_.clear();
     fun_cache_.clear();
@@ -593,8 +597,14 @@ FunctionSymbol* Theory::make_fun_symbol(std::string_view name,
     for (FunctionSymbol* f : bucket) {
         if (f->matches_signature(iname, indices, param_sorts, ret_sort)) {
             if (!def && !f->is_defined()) return f;
-            if (def && f->definition() == def) return f;
-            if (!f->is_intern()) return f;
+            if (def && f->is_defined() && f->definition() == def &&
+                f->definition_vars().size() == def_vars.size()) {
+                bool same_vars = true;
+                for (size_t i = 0; i < def_vars.size(); ++i) {
+                    if (f->definition_vars()[i] != def_vars[i]) { same_vars = false; break; }
+                }
+                if (same_vars) return f;
+            }
             if (f->is_intern() && (flags & FunctionSymbol::INTERNAL) != 0) return f;
         }
     }

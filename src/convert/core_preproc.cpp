@@ -1126,6 +1126,13 @@ CorePreprocStats run_core_preproc(Theory& th,
                                   std::vector<std::pair<Term*, Term*>>& out_elim_defs,
                                   bool enable_symmetry_breaking) {
     CorePreprocStats stats;
+    // 0. Expand define-fun aliases before any structural/substitution pass so defined
+    //    symbols are never misclassified as uninterpreted variables.
+    if (th.has_defined_funs()) {
+        for (Term*& a : assertions) {
+            a = expand_definitions(th, a);
+        }
+    }
     // 1. Common conjunct factoring
     for (Term*& a : assertions) {
         Term* na = factor_common_conjuncts(th, a);
