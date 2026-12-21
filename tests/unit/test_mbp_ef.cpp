@@ -6,6 +6,7 @@
 #include "logic/theory.hpp"
 #include "model/mbp/mbp.hpp"
 
+#include <array>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -98,10 +99,12 @@ static void test_ef_solver() {
         (check-sat)
         (get-value (x))
     )";
-    std::string r_def = run_smt2(ef_lra_sat, {{":ef-solver", "on"}, {":ef-gen-mode", "proj"}});
+    std::string r_def = run_smt2(ef_lra_sat, {{":ef-solver", "on"}, {":ef-gen-mode", "proj"}, {":model-check-mode", "true"}});
     CHECK(r_def.find("sat") != std::string::npos && r_def.find("unsat") == std::string::npos);
-    std::string r_wide = run_smt2(ef_lra_sat, {{":ef-solver", "on"}, {":ef-gen-mode", "proj-wide"}});
+    CHECK(r_def.find("ERROR") == std::string::npos && r_def.find("(error") == std::string::npos);
+    std::string r_wide = run_smt2(ef_lra_sat, {{":ef-solver", "on"}, {":ef-gen-mode", "proj-wide"}, {":model-check-mode", "true"}});
     CHECK(r_wide.find("sat") != std::string::npos && r_wide.find("unsat") == std::string::npos);
+    CHECK(r_wide.find("ERROR") == std::string::npos && r_wide.find("(error") == std::string::npos);
 
     const std::string ef_lra_unsat = R"(
         (set-logic LRA)
@@ -121,7 +124,31 @@ static void test_ef_solver() {
         (assert (forall ((y Int)) (=> (and (<= 0 y) (<= y 3)) (>= (+ x y) 5))))
         (check-sat)
     )";
-    CHECK(trim(run_smt2(ef_lia_sat, {{":ef-solver", "on"}, {":ef-gen-mode", "proj"}})) == "sat");
+    CHECK(trim(run_smt2(ef_lia_sat, {{":ef-solver", "on"}, {":ef-gen-mode", "proj"}, {":model-check-mode", "true"}})) == "sat");
+
+    // Direct check_assertions verification on EfSolver (valid SAT passes, missing snapshot fails).
+    {
+        DefaultLogger log;
+        log.set_loglevel(LogProxy::LOGLEVEL_OFF);
+        Theory th;
+        th.set_logic(Logics::value_of("LIA"));
+        Term* x = th.term(th.declare_fun("x", {}, th.int_sort()));
+        TermVariable* y = th.create_term_variable("y", th.int_sort());
+        Sort* i2[2] = {th.int_sort(), th.int_sort()};
+        Term* c_hi = th.term(th.get_function(smtlib::LEQ, i2), x, th.numeral(6));
+        Term* y_lo = th.term(th.get_function(smtlib::LEQ, i2), th.numeral(0), y);
+        Term* y_hi = th.term(th.get_function(smtlib::LEQ, i2), y, th.numeral(3));
+        Term* xy = th.term(th.get_function(smtlib::PLUS, i2), x, y);
+        Term* body = th.mk_implies(th.mk_and(y_lo, y_hi), th.term(th.get_function(smtlib::GEQ, i2), xy, th.numeral(5)));
+        std::array<TermVariable*, 1> yvars{y};
+        Term* fa = th.forall(yvars, body);
+        std::vector<Term*> as{c_hi, fa};
+        ef::EfSolver ef(th, log);
+        std::string err;
+        CHECK(!ef.check_assertions(as, err));
+        CHECK(ef.solve(as, "proj") == ef::EfResult::SAT);
+        CHECK(ef.check_assertions(as, err));
+    }
 
     std::cout << "[PASS] test_ef_solver\n";
     ++g_passed;

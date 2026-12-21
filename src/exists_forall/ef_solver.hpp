@@ -54,6 +54,7 @@ public:
 
     void reset();
 
+    bool check_assertions(std::span<Term* const> assertions, std::string& out_error) const;
     Term* evaluate(Term* t) const;
     std::string format_model() const;
     const std::unordered_map<std::string, std::string>& model_values() const noexcept {
@@ -61,12 +62,19 @@ public:
     }
 
 private:
+    struct CheckedClause {
+        std::vector<std::pair<std::string, Sort*>> udecls;
+        Term* neg_body_with_u = nullptr;
+    };
     Theory& th_;
     [[maybe_unused]] LogProxy& logger_;
     TerminationRequest* term_req_;
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> model_vals_;
     std::unordered_map<std::string, std::string> model_val_strings_;
     std::vector<std::pair<std::string, Sort*>> decl_order_;
+    std::string checked_logic_;
+    std::vector<Term*> checked_conditions_;
+    std::vector<CheckedClause> checked_uclauses_;
 };
 
 } // namespace helix::ef

@@ -29,6 +29,7 @@ static void usage() {
         << "  -smt2                Parse input as SMTLIB 2 script.\n"
         << "  -d                   Parse input as DIMACS benchmark.\n"
         << "  -ddfriendly          Exit with error code indicating problems.\n"
+        << "  --check-models       Enable internal model construction and assertion checking.\n"
         << "  -version             Print version and exit.\n";
 }
 
@@ -77,6 +78,9 @@ int main(int argc, char** argv) {
             mode = Mode::DIMACS;
         } else if (arg == "-ddfriendly") {
             ddfriendly = true;
+        } else if (arg == "--check-models") {
+            pending_opts.emplace_back(smtlib::PRODUCE_MODELS, "true");
+            pending_opts.emplace_back(smtlib::MODEL_CHECK_MODE, "true");
         } else if (arg == "-version") {
             std::cerr << "Helix 0.1.0\n";
             return 0;

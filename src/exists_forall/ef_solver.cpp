@@ -463,6 +463,48 @@ void EfSolver::reset() {
     model_vals_.clear();
     model_val_strings_.clear();
     decl_order_.clear();
+    checked_logic_.clear();
+    checked_conditions_.clear();
+    checked_uclauses_.clear();
+}
+
+bool EfSolver::check_assertions(std::span<Term* const> assertions, std::string& out_error) const {
+    if (!assertions.empty() && checked_conditions_.empty() && checked_uclauses_.empty()) {
+        out_error = "EF model check failed: no verified problem snapshot available";
+        return false;
+    }
+    for (Term* cond : checked_conditions_) {
+        Term* v = eval_with_map(th_, cond, model_vals_);
+        if (v != th_.true_term()) {
+            out_error = "EF model check failed for condition: " + print_term::format_term(cond, true) +
+                        " (evaluated to " + print_term::format_term(v, false) + ")";
+            return false;
+        }
+    }
+    if (checked_uclauses_.empty()) return true;
+    SilentLogger slog;
+    for (const auto& cc : checked_uclauses_) {
+        OptionMap fopts(slog, false);
+        fopts.set(":print-success", false);
+        fopts.set(":ef-solver", std::string("off"));
+        HelixSolver forall_ctx(fopts);
+        populate_sub_solver(th_, forall_ctx, cc.udecls, checked_logic_);
+        Term* inst_neg = subst_ground_map(th_, cc.neg_body_with_u, model_vals_);
+        Term* parsed_neg = parse_term_into(forall_ctx, fopts, inst_neg);
+        if (!parsed_neg) {
+            out_error = "EF model check failed: could not parse instantiated universal clause";
+            return false;
+        }
+        forall_ctx.assert_term(parsed_neg);
+        LBool fr = forall_ctx.check_sat();
+        if (fr != LBool::UNSAT) {
+            out_error = "EF model check failed for universal clause negation: " +
+                        print_term::format_term(inst_neg, true) +
+                        (fr == LBool::SAT ? " (counterexample exists)" : " (check returned unknown)");
+            return false;
+        }
+    }
+    return true;
 }
 
 Term* EfSolver::evaluate(Term* t) const {
@@ -632,6 +674,13 @@ EfResult EfSolver::solve(std::span<Term* const> assertions,
             // Verified solution!
             model_vals_ = std::move(x_map);
             model_val_strings_ = std::move(x_strs);
+            checked_logic_ = qf_logic;
+            checked_conditions_ = std::move(prob.conditions);
+            checked_uclauses_.clear();
+            checked_uclauses_.reserve(pclauses.size());
+            for (auto& pc : pclauses) {
+                checked_uclauses_.push_back({std::move(pc.udecls), pc.neg_body_with_u});
+            }
             return EfResult::SAT;
         }
     }

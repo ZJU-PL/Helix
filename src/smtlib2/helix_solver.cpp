@@ -719,6 +719,12 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             last_result_ = LBool::SAT;
             ef_model_active_ = true;
             model_valid_ = true;
+            if (options_.model_check_mode()) {
+                std::string err;
+                if (!ef_solver_->check_assertions(assertions_, err)) {
+                    options_.logger().error(err);
+                }
+            }
             return LBool::SAT;
         }
         if (efr == ef::EfResult::UNKNOWN && options_.ef_solver() == "on") {
