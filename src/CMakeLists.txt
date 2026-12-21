@@ -103,19 +103,48 @@ target_link_libraries(helix_core
 
 if(HELIX_HAS_CADICAL)
     target_compile_definitions(helix_core PUBLIC HELIX_HAS_CADICAL)
-    target_link_libraries(helix_core PUBLIC CaDiCaL::CaDiCaL)
+    if(HELIX_CADICAL_BUNDLED)
+        add_dependencies(helix_core cadical_ext)
+        target_link_libraries(helix_core
+            PUBLIC
+                $<BUILD_INTERFACE:CaDiCaL::CaDiCaL>
+                $<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/libcadical.a>
+        )
+        install(FILES "${CaDiCaL_LIBRARY}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    else()
+        target_link_libraries(helix_core PUBLIC CaDiCaL::CaDiCaL)
+    endif()
 endif()
 
 if(HELIX_HAS_KISSAT)
     target_compile_definitions(helix_core PUBLIC HELIX_HAS_KISSAT)
-    target_include_directories(helix_core PRIVATE "${KISSAT_INCLUDE_DIR}")
-    target_link_libraries(helix_core PUBLIC "${KISSAT_LIBRARY}")
+    if(HELIX_KISSAT_BUNDLED)
+        add_dependencies(helix_core kissat_ext)
+        target_link_libraries(helix_core
+            PUBLIC
+                $<BUILD_INTERFACE:Kissat::Kissat>
+                $<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/libkissat.a>
+        )
+        install(FILES "${Kissat_LIBRARY}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    else()
+        target_link_libraries(helix_core PUBLIC Kissat::Kissat)
+    endif()
 endif()
 
 if(HELIX_HAS_CMS)
     target_compile_definitions(helix_core PUBLIC HELIX_HAS_CMS)
-    target_include_directories(helix_core PRIVATE "${CMS_INCLUDE_DIR}")
-    target_link_libraries(helix_core PUBLIC "${CMS_LIBRARY}")
+    if(HELIX_CMS_BUNDLED)
+        add_dependencies(helix_core cms_ext)
+        target_link_libraries(helix_core
+            PUBLIC
+                $<BUILD_INTERFACE:CryptoMiniSat::CryptoMiniSat>
+                $<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/libcryptominisat5.a>
+                $<INSTALL_INTERFACE:Threads::Threads>
+        )
+        install(FILES "${CryptoMiniSat_LIBRARY}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    else()
+        target_link_libraries(helix_core PUBLIC CryptoMiniSat::CryptoMiniSat)
+    endif()
 endif()
 
 if(HELIX_IPO_ENABLED)

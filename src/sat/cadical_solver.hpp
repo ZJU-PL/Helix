@@ -2,12 +2,12 @@
 
 #include "sat/sat_solver.hpp"
 
-#ifdef HELIX_HAS_CADICAL
-#include <cadical.hpp>
-#endif
-
 #include <memory>
 #include <vector>
+
+namespace CaDiCaL {
+class Solver;
+}
 
 namespace helix {
 

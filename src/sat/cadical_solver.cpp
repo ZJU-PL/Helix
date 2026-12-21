@@ -2,6 +2,8 @@
 
 #ifdef HELIX_HAS_CADICAL
 
+#include <cadical.hpp>
+
 #include <cassert>
 #include <cstdlib>
 #include <string>

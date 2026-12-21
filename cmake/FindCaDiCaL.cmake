@@ -1,7 +1,7 @@
 include(FindPackageHandleStandardArgs)
 
 find_path(CaDiCaL_INCLUDE_DIR
-    NAMES ccadical.h
+    NAMES cadical.hpp
     HINTS
         ${CADICAL_ROOT}
         $ENV{CADICAL_ROOT}
@@ -24,8 +24,28 @@ find_library(CaDiCaL_LIBRARY
         /usr/lib
 )
 
+set(CaDiCaL_VERSION "")
+set(CaDiCaL_VERSION_MAJOR 0)
+set(CaDiCaL_VERSION_MINOR 0)
+set(CaDiCaL_VERSION_PATCH 0)
+if(CaDiCaL_INCLUDE_DIR AND EXISTS "${CaDiCaL_INCLUDE_DIR}/cadical.hpp")
+    file(STRINGS "${CaDiCaL_INCLUDE_DIR}/cadical.hpp" _cadical_ver_lines
+        REGEX "^#define CADICAL_(MAJOR|MINOR|PATCH) [0-9]+")
+    foreach(_line IN LISTS _cadical_ver_lines)
+        if(_line MATCHES "^#define CADICAL_MAJOR ([0-9]+)")
+            set(CaDiCaL_VERSION_MAJOR "${CMAKE_MATCH_1}")
+        elseif(_line MATCHES "^#define CADICAL_MINOR ([0-9]+)")
+            set(CaDiCaL_VERSION_MINOR "${CMAKE_MATCH_1}")
+        elseif(_line MATCHES "^#define CADICAL_PATCH ([0-9]+)")
+            set(CaDiCaL_VERSION_PATCH "${CMAKE_MATCH_1}")
+        endif()
+    endforeach()
+    set(CaDiCaL_VERSION "${CaDiCaL_VERSION_MAJOR}.${CaDiCaL_VERSION_MINOR}.${CaDiCaL_VERSION_PATCH}")
+endif()
+
 find_package_handle_standard_args(CaDiCaL
     REQUIRED_VARS CaDiCaL_LIBRARY CaDiCaL_INCLUDE_DIR
+    VERSION_VAR CaDiCaL_VERSION
 )
 
 if(CaDiCaL_FOUND AND NOT TARGET CaDiCaL::CaDiCaL)
