@@ -2266,6 +2266,144 @@ static void test_bv_phase4_qe_and_arrays() {
     std::cout << "[PASS] test_bv_phase4_qe_and_arrays\n";
 }
 
+static void test_bv_linear_array_solver() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) { std::cerr << "FAIL: " << msg << "\n"; std::exit(1); }
+    };
+    struct CaptureErrLog : LogProxy {
+        std::string errs;
+        void log(int level, const std::string& msg) override {
+            if (level <= 1) errs += msg + "\n";
+        }
+    };
+    // 1. Bare array disequality with zero select/store/const/ite terms
+    {
+        CaptureErrLog log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic ALL)
+            (declare-sort U0 0)
+            (declare-const a (Array (_ BitVec 16) U0))
+            (declare-const b (Array (_ BitVec 16) U0))
+            (assert (distinct a b))
+            (check-sat)
+        )");
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str() == "sat\n", "bare distinct arrays sat with valid model");
+    }
+    // 2. Propagated select-over-store model read recorded for base array model
+    {
+        CaptureErrLog log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_ABV)
+            (declare-const b Bool)
+            (declare-const i (_ BitVec 12))
+            (declare-const j (_ BitVec 12))
+            (declare-const a (Array (_ BitVec 12) Bool))
+            (assert (select a i))
+            (assert (select (store a i b) j))
+            (assert (not b))
+            (check-sat)
+        )");
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str() == "sat\n", "propagated select-over-store model read sat");
+    }
+    // 3. Array-sort ITE merged with active branch in model union-find and const-chain checks
+    {
+        CaptureErrLog log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_ABV)
+            (declare-const b2 Bool)
+            (declare-const b3 Bool)
+            (declare-const x (_ BitVec 4))
+            (declare-const a6 (Array (_ BitVec 4) (Array (_ BitVec 4) (_ BitVec 4))))
+            (declare-const a7 (Array (_ BitVec 4) (Array (_ BitVec 4) (_ BitVec 4))))
+            (assert b3)
+            (assert (= (ite (not b3) a7 a6)
+                       (ite b2 ((as const (Array (_ BitVec 4) (Array (_ BitVec 4) (_ BitVec 4))))
+                                ((as const (Array (_ BitVec 4) (_ BitVec 4))) x))
+                               (store a7 #xf ((as const (Array (_ BitVec 4) (_ BitVec 4))) x)))))
+            (check-sat)
+            (push 1)
+            (assert b2)
+            (assert (= a6 ((as const (Array (_ BitVec 4) (Array (_ BitVec 4) (_ BitVec 4))))
+                           ((as const (Array (_ BitVec 4) (_ BitVec 4))) (bvadd x #x1)))))
+            (check-sat)
+            (pop 1)
+        )");
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str() == "sat\nunsat\n", ("array ITE const equality got: " + out.str()).c_str());
+    }
+    // 4. Direct const-array equality through active array ITE with zero selects
+    {
+        CaptureErrLog log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-logic QF_ABV)
+            (declare-const c Bool)
+            (declare-const a (Array (_ BitVec 8) (_ BitVec 8)))
+            (assert c)
+            (assert (= (ite c ((as const (Array (_ BitVec 8) (_ BitVec 8))) #x00) a)
+                       ((as const (Array (_ BitVec 8) (_ BitVec 8))) #x01)))
+            (check-sat)
+        )");
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str() == "unsat\n", "const-array eq through active ITE unsat");
+    }
+    // 5. Outer array indexed by nested arrays detects select-vs-store model collision
+    {
+        CaptureErrLog log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_ABV)
+            (declare-const b1 Bool)
+            (declare-const x1 (_ BitVec 1))
+            (declare-const x8 (_ BitVec 8))
+            (declare-const a6 (Array (_ BitVec 8) (Array (_ BitVec 1) (_ BitVec 1))))
+            (declare-const a8 (Array (_ BitVec 8) (Array (_ BitVec 1) (_ BitVec 1))))
+            (declare-const a9 (Array (Array (_ BitVec 8) (Array (_ BitVec 1) (_ BitVec 1))) Bool))
+            (assert (select (store (store a9 a8 b1) a6 b1)
+                            (store (store a8 x8 ((as const (Array (_ BitVec 1) (_ BitVec 1))) x1))
+                                   x8 ((as const (Array (_ BitVec 1) (_ BitVec 1))) #b1))))
+            (check-sat)
+        )");
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str() == "sat\n", "array-indexed select-vs-store model collision sat");
+    }
+
+    std::cout << "[PASS] test_bv_linear_array_solver\n";
+}
+
 int main() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -2276,6 +2414,7 @@ int main() {
     test_bv_phase2_normalize_and_subst();
     test_bv_phase3_abstraction_lemmas();
     test_bv_phase4_qe_and_arrays();
+    test_bv_linear_array_solver();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

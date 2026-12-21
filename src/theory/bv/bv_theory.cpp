@@ -300,6 +300,7 @@ void BvTheory::reset() {
     array_solver_.clear();
     ite_opaque_apps_.clear();
     ite_opaque_seen_.clear();
+    ite_needs_eq_.clear();
     opaque_terms_.clear();
     opaque_id_.clear();
     emitted_lemmas_.clear();
@@ -451,9 +452,19 @@ void BvTheory::register_opaque_term(Term* t) {
 
 void BvTheory::register_uf_app(Term* t, FunctionSymbol* fn) {
     fun_solver_.register_app(t, fn);
+    if (t && t->is_application()) {
+        for (Term* p : t->as_app()->parameters()) {
+            if (p && p->sort() && p->sort()->is_array_sort()) {
+                ite_needs_eq_.insert(p);
+            }
+        }
+    }
 }
 
 void BvTheory::register_select(Term* sel_t, Term* arr_t, Term* idx_t) {
+    if (idx_t && idx_t->sort() && idx_t->sort()->is_array_sort()) {
+        ite_needs_eq_.insert(idx_t);
+    }
     array_solver_.register_select(sel_t, arr_t, idx_t);
 }
 
@@ -565,6 +576,9 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         register_opaque_term(can);
         if (ite_opaque_seen_.insert(can).second) {
             ite_opaque_apps_.push_back({can, c, t1, t2});
+            if (can->sort()->is_array_sort()) {
+                array_solver_.register_ite(can, c, t1, t2);
+            }
         }
         return can;
     }
@@ -575,6 +589,8 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         if (base != app->param(0) || idx != app->param(1) || val != app->param(2)) {
             can = th_.term(fn, std::array<Term*, 3>{base, idx, val});
         }
+        if (idx && idx->sort() && idx->sort()->is_array_sort()) ite_needs_eq_.insert(idx);
+        if (val && val->sort() && val->sort()->is_array_sort()) ite_needs_eq_.insert(val);
         register_opaque_term(can);
         array_solver_.register_store(can, base, idx, val);
         return can;
@@ -584,6 +600,7 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         if (val != app->param(0)) {
             can = th_.term(fn, val);
         }
+        if (val && val->sort() && val->sort()->is_array_sort()) ite_needs_eq_.insert(val);
         register_opaque_term(can);
         array_solver_.register_const(can, val);
         return can;
@@ -1198,10 +1215,17 @@ bool BvTheory::refine_model() {
         }
     }
 
-    // 3. ITE over opaque sorts
+    // 3. ITE over opaque sorts. For array-sort ITEs, BvArraySolver traverses active ITE branches
+    //    directly without allocating artificial `ite = branch` equalities; only emit equality
+    //    lemmas when the ITE is used in an opaque UF / index / value position (or non-array sort).
     for (const auto& ie : ite_opaque_apps_) {
+        if (ie.ite_term->sort()->is_array_sort() && !ite_needs_eq_.count(ie.ite_term)) continue;
         bool cv = enc_->value(ie.cond);
         Term* target = cv ? ie.then_term : ie.else_term;
+        if (ie.ite_term->sort()->is_array_sort() && target && target->is_application() &&
+            target->as_app()->function()->name() == smtlib::ITE) {
+            ite_needs_eq_.insert(target);
+        }
         if (!opaque_equal(ie.ite_term, target)) {
             emit({cv ? aig_->mk_not(ie.cond) : ie.cond, mk_opaque_eq(ie.ite_term, target)});
         }
@@ -1924,6 +1948,20 @@ void BvTheory::build_model_tables() {
             if (ra != rb) parent[ra] = rb;
         }
     }
+    // Also merge opaque ITEs with their active branch in the model's union-find so
+    // exact/const array propagation and model tables remain consistent when array ITEs
+    // omit redundant `ite = branch` clauses from the SAT encoding.
+    for (const auto& ie : ite_opaque_apps_) {
+        bool cv = enc_->value(ie.cond);
+        Term* target = cv ? ie.then_term : ie.else_term;
+        auto ia = opaque_id_.find(ie.ite_term);
+        auto ib = opaque_id_.find(target);
+        if (ia != opaque_id_.end() && ib != opaque_id_.end()) {
+            uint32_t ra = uf_find(ia->second);
+            uint32_t rb = uf_find(ib->second);
+            if (ra != rb) parent[ra] = rb;
+        }
+    }
     // Group opaque array terms, consts, and selects by array nesting depth so inner arrays
     // (and non-array opaque values at depth 0) are fully built in model_opaque_vals_ before
     // any outer array's default value, index, or selected value is evaluated.
@@ -1962,6 +2000,12 @@ void BvTheory::build_model_tables() {
         if (d > max_arr_depth) max_arr_depth = d;
         selects_by_depth[d].push_back(si);
     }
+    std::unordered_map<uint32_t, std::vector<size_t>> prop_reads_by_depth;
+    for (size_t ri = 0; ri < array_solver_.last_model_reads().size(); ++ri) {
+        uint32_t d = sort_arr_depth(sort_arr_depth, array_solver_.last_model_reads()[ri].arr_term->sort());
+        if (d > max_arr_depth) max_arr_depth = d;
+        prop_reads_by_depth[d].push_back(ri);
+    }
 
     // Depth 0: non-array opaque equivalence classes
     std::unordered_map<uint32_t, Term*> rep_u;
@@ -1987,6 +2031,16 @@ void BvTheory::build_model_tables() {
                 uint32_t r = uf_find(opaque_id_.at(se.arr_term));
                 arr_cls_entries[r].emplace_back(eval_term_rec(se.idx_term, empty),
                                                 eval_term_rec(se.sel_term, empty));
+            }
+        }
+        if (auto rit = prop_reads_by_depth.find(d); rit != prop_reads_by_depth.end()) {
+            for (size_t ri : rit->second) {
+                const auto& mr = array_solver_.last_model_reads()[ri];
+                auto idit = opaque_id_.find(mr.arr_term);
+                if (idit == opaque_id_.end()) continue;
+                uint32_t r = uf_find(idit->second);
+                arr_cls_entries[r].emplace_back(eval_term_rec(mr.idx_term, empty),
+                                                eval_term_rec(mr.elem_term, empty));
             }
         }
         std::vector<uint32_t> exact_q;
@@ -2346,38 +2400,45 @@ bool BvTheory::resolve_model_collisions() {
         }
     }
 
-    // 2. Check selects indexed by arrays (when an outer array's index sort is an array sort)
-    //    for extensional collisions with disagreeing selected values.
+    // 2. Check selects and stores indexed by arrays (when an outer array's index sort is an
+    //    array sort) for extensional collisions with disagreeing values. Because distinct
+    //    opaque classes may collapse onto the same constructed array value without an explicit
+    //    equality in the SAT encoding, checking both select and store entries ensures
+    //    `select(store(a, k, v), k')` stays consistent whenever `model(k) == model(k')`.
     const auto& sels = array_solver_.selects();
-    if (sels.size() >= 2) {
-        std::unordered_map<Sort*, std::vector<size_t>> sels_by_sort;
-        for (size_t si = 0; si < sels.size(); ++si) {
-            Sort* ars = sels[si].arr_term->sort()->real_sort();
+    const auto& stores = array_solver_.stores();
+    if (sels.size() + stores.size() >= 2) {
+        struct ArrAccessRef { Term* arr; Term* idx; Term* elem; };
+        std::unordered_map<Sort*, std::vector<ArrAccessRef>> accs_by_sort;
+        for (const auto& se : sels) {
+            Sort* ars = se.arr_term->sort()->real_sort();
             if (!ars->args()[0]->real_sort()->is_array_sort()) continue;
-            sels_by_sort[ars].push_back(si);
+            accs_by_sort[ars].push_back({se.arr_term, se.idx_term, se.sel_term});
         }
-        for (const auto& [ars, idxs] : sels_by_sort) {
+        for (const auto& st : stores) {
+            Sort* ars = st.store_term->sort()->real_sort();
+            if (!ars->args()[0]->real_sort()->is_array_sort()) continue;
+            accs_by_sort[ars].push_back({st.store_term, st.idx_term, st.val_term});
+        }
+        for (const auto& [ars, accs] : accs_by_sort) {
             (void)ars;
-            const size_t n = idxs.size();
+            const size_t n = accs.size();
             if (n < 2 || n > 128) continue;
-            std::vector<Term*> arr_v(n), idx_v(n), sel_v(n);
+            std::vector<Term*> arr_v(n), idx_v(n), elem_v(n);
             for (size_t i = 0; i < n; ++i) {
-                const auto& se = sels[idxs[i]];
-                arr_v[i] = eval_term_rec(se.arr_term, empty);
-                idx_v[i] = eval_term_rec(se.idx_term, empty);
-                sel_v[i] = eval_res(se.sel_term);
+                arr_v[i] = eval_term_rec(accs[i].arr, empty);
+                idx_v[i] = eval_term_rec(accs[i].idx, empty);
+                elem_v[i] = eval_res(accs[i].elem);
             }
             for (size_t i = 0; i < n; ++i) {
                 for (size_t j = i + 1; j < n; ++j) {
-                    if (values_equal_ext(sel_v[i], sel_v[j])) continue;
+                    if (values_equal_ext(elem_v[i], elem_v[j])) continue;
                     if (!values_equal_ext(arr_v[i], arr_v[j])) continue;
                     if (!values_equal_ext(idx_v[i], idx_v[j])) continue;
-                    const auto& s1 = sels[idxs[i]];
-                    const auto& s2 = sels[idxs[j]];
                     std::vector<AigLit> cl;
-                    if (s1.arr_term != s2.arr_term) cl.push_back(mk_term_neq_encoded(s1.arr_term, s2.arr_term));
-                    if (s1.idx_term != s2.idx_term) cl.push_back(mk_term_neq_encoded(s1.idx_term, s2.idx_term));
-                    cl.push_back(mk_term_eq_encoded(s1.sel_term, s2.sel_term));
+                    if (accs[i].arr != accs[j].arr) cl.push_back(mk_term_neq_encoded(accs[i].arr, accs[j].arr));
+                    if (accs[i].idx != accs[j].idx) cl.push_back(mk_term_neq_encoded(accs[i].idx, accs[j].idx));
+                    cl.push_back(mk_term_eq_encoded(accs[i].elem, accs[j].elem));
                     emit_perm(cl);
                 }
             }
@@ -2628,10 +2689,12 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
         }
         if (new_rewritten.size() >= 2) {
             if (BvPreproc::apply_embedded_constraints(th_, new_rewritten, skip_assert, term_req_)) {
+                rewriter_.clear_cache();
                 for (size_t k = 0; k < new_rewritten.size(); ++k) {
                     if (should_cancel()) return BvResult::UNKNOWN;
                     if (!skip_assert[k] && !is_subst_def[k]) {
                         new_rewritten[k] = rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_);
+                        reflatten_and_at(k);
                     }
                 }
             }
@@ -2661,7 +2724,10 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
             auto is_lit_term = [&](Term* t) noexcept {
                 return t == th_.true_term() || t == th_.false_term() || t->is_constant();
             };
-            for (int pass = 0; pass < 2; ++pass) {
+            const bool can_elide_imp = (cur_level_ == 0) && assertion_marks.empty() &&
+                                       start_idx == 0 && bool_cache_.empty() &&
+                                       bv_cache_.empty() && opaque_id_.empty();
+            for (int pass = 0; pass < 12; ++pass) {
                 std::vector<BatchSubstCand> cands;
                 std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> cand_idx_of;
                 for (size_t k = 0; k < preproc_implied.size(); ++k) {
@@ -2671,7 +2737,17 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                     if (pass > 0) imp = rewriter_.rewrite(imp, subst_map_, term_req_);
                     if (imp == th_.false_term()) return BvResult::UNSAT;
                     Term *var = nullptr, *rhs = nullptr;
-                    if (rewriter_.extract_substitution_candidate(imp, subst_map_, var, rhs)) {
+                    bool is_dir = rewriter_.extract_substitution_candidate(imp, subst_map_, var, rhs);
+                    if (!is_dir) {
+                        is_dir = rewriter_.extract_linear_bv_substitution(imp, subst_map_, var, rhs);
+                        if (is_dir) {
+                            rhs = rewriter_.rewrite(rhs, subst_map_, term_req_);
+                            if (rewriter_.occurs_in_with_subst(var, rhs, subst_map_)) {
+                                is_dir = false;
+                            }
+                        }
+                    }
+                    if (is_dir) {
                         auto [it, ins] = cand_idx_of.emplace(var, cands.size());
                         if (ins) {
                             cands.push_back({var, rhs, k});
@@ -2688,6 +2764,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                     subst_undo_.push_back(cands[ci].var);
                     declared_consts_.insert(cands[ci].var);
                     imp_is_subst[cands[ci].idx] = true;
+                    if (can_elide_imp) preproc_implied[cands[ci].idx] = th_.true_term();
                     ch = true;
                 }
                 if (!ch) break;
@@ -2699,6 +2776,12 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                     if (should_cancel()) return BvResult::UNKNOWN;
                     if (!skip_assert[k] && !is_subst_def[k]) {
                         new_rewritten[k] = rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_);
+                    }
+                }
+                for (size_t k = 0; k < preproc_implied.size(); ++k) {
+                    if (should_cancel()) return BvResult::UNKNOWN;
+                    if (!imp_is_subst[k] && preproc_implied[k] != th_.true_term()) {
+                        preproc_implied[k] = rewriter_.rewrite(preproc_implied[k], subst_map_, term_req_);
                     }
                 }
             }
