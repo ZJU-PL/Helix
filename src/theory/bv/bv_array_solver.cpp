@@ -478,26 +478,22 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
             }
             return nullptr;
         };
-        auto emit_const_chain_pair = [&](Term* t1, Term* d1, const std::vector<Term*>& idxs1,
-                                         Term* t2, Term* d2, const std::vector<Term*>& idxs2) {
+        auto emit_const_pair = [&](Term* t1, Term* d1, Term* t2, Term* d2,
+                                   const std::vector<AigLit>& base_lits,
+                                   const std::unordered_set<Term*, TermPtrHash, TermPtrEq>& uniq) {
             if (!t1->sort()->equals_sort(t2->sort())) return;
             if (ctx.term_equal_now(d1, d2)) return;
-            std::unordered_set<Term*, TermPtrHash, TermPtrEq> uniq;
-            uniq.reserve((idxs1.size() + idxs2.size()) * 2 + 1);
-            for (Term* ix : idxs1) uniq.insert(ix);
-            for (Term* ix : idxs2) uniq.insert(ix);
             Sort* idx_s = t1->sort()->real_sort()->args()[0]->real_sort();
             bool has_free_idx = !idx_s->is_bitvec_sort() || idx_s->bitvec_width() >= 63 ||
                                 uniq.size() < (1ULL << idx_s->bitvec_width());
             if (has_free_idx) {
-                std::vector<AigLit> cl;
-                explain_eq_ite(t1, t2, cl);
+                std::vector<AigLit> cl = base_lits;
                 cl.push_back(ctx.mk_term_eq_encoded(d1, d2));
                 ctx.emit(cl);
             } else if (idx_s->bitvec_width() <= 20 && ctx.mk_bv_const) {
                 // Coverage + DISTINCT_N missing-witness clause: instead of eagerly expanding
                 // 2^w select terms, find an uncovered domain value `miss` in the current model
-                // and emit O(|uniq|) clause: explain(t1 == t2) => (d1 == d2 OR OR (idx == miss)).
+                // and emit O(|uniq|) clause: explain(path) => (d1 == d2 OR OR (idx == miss)).
                 // When all 2^w values are already covered by store indices, section 2 checks
                 // every written domain index directly.
                 uint32_t w = idx_s->bitvec_width();
@@ -515,8 +511,7 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                     while (miss < dom && covered.count(miss)) ++miss;
                     if (miss < dom) {
                         Term* mc = ctx.mk_bv_const(BigInt(miss), w);
-                        std::vector<AigLit> cl;
-                        explain_eq_ite(t1, t2, cl);
+                        std::vector<AigLit> cl = base_lits;
                         cl.push_back(ctx.mk_term_eq_encoded(d1, d2));
                         for (Term* ix : uniq) {
                             cl.push_back(ctx.mk_term_eq_encoded(ix, mc));
@@ -525,6 +520,18 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                     }
                 }
             }
+        };
+        auto emit_const_chain_pair = [&](Term* t1, Term* d1, const std::vector<Term*>& idxs1,
+                                         Term* t2, Term* d2, const std::vector<Term*>& idxs2) {
+            if (!t1->sort()->equals_sort(t2->sort())) return;
+            if (ctx.term_equal_now(d1, d2)) return;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> uniq;
+            uniq.reserve((idxs1.size() + idxs2.size()) * 2 + 1);
+            for (Term* ix : idxs1) uniq.insert(ix);
+            for (Term* ix : idxs2) uniq.insert(ix);
+            std::vector<AigLit> base_lits;
+            explain_eq_ite(t1, t2, base_lits);
+            emit_const_pair(t1, d1, t2, d2, base_lits, uniq);
         };
         struct ConstChain { Term* arr; Term* def_val; std::vector<Term*> idxs; };
         std::unordered_map<Term*, std::vector<ConstChain>, TermPtrHash, TermPtrEq> chains_by_rep;
@@ -549,6 +556,94 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                 for (size_t b_i = a_i + 1; b_i < chains.size(); ++b_i) {
                     emit_const_chain_pair(chains[a_i].arr, chains[a_i].def_val, chains[a_i].idxs,
                                           chains[b_i].arr, chains[b_i].def_val, chains[b_i].idxs);
+                }
+            }
+        }
+
+        // 3a. Multi-source BFS across active EQ, active ITE, and bidirectional STORE edges
+        //     to link const arrays connected through a shared base array (e.g.
+        //     `(store a i v1) = (const d1)` and `(store (store a j v2) i v3) = (const d2)`).
+        if (const_apps_.size() >= 2 && !store_apps_.empty()) {
+            struct FullEdge { Term* dst; AigLit neg_lit; Term* store_idx; };
+            std::unordered_map<Term*, std::vector<FullEdge>, TermPtrHash, TermPtrEq> full_adj;
+            for (size_t oi : arr_eq_indices) {
+                const TermPairKey pk = ctx.opaque_eq_list()[oi];
+                AigLit el = ctx.opaque_eq_lit(pk);
+                if (el == AIG_TRUE || ctx.sat_value(el)) {
+                    AigLit neg_el = (el == AIG_TRUE) ? AIG_NULL : aig_not(el);
+                    full_adj[pk.a].push_back({pk.b, neg_el, nullptr});
+                    full_adj[pk.b].push_back({pk.a, neg_el, nullptr});
+                }
+            }
+            for (const auto& ie : ite_apps_) {
+                bool cv = ctx.sat_value(ie.cond_lit);
+                Term* branch = cv ? ie.then_term : ie.else_term;
+                AigLit neg_c = cv ? aig_not(ie.cond_lit) : ie.cond_lit;
+                full_adj[ie.ite_term].push_back({branch, neg_c, nullptr});
+                full_adj[branch].push_back({ie.ite_term, neg_c, nullptr});
+            }
+            for (const auto& st : store_apps_) {
+                full_adj[st.store_term].push_back({st.base_term, AIG_NULL, st.idx_term});
+                full_adj[st.base_term].push_back({st.store_term, AIG_NULL, st.idx_term});
+            }
+            struct BfsPrev { Term* prev; AigLit neg_lit; Term* store_idx; };
+            std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> owner;
+            std::unordered_map<Term*, BfsPrev, TermPtrHash, TermPtrEq> prev_map;
+            std::deque<Term*> q;
+            for (size_t ci = 0; ci < const_apps_.size(); ++ci) {
+                Term* ct = const_apps_[ci].const_term;
+                if (owner.try_emplace(ct, ci).second) {
+                    prev_map.emplace(ct, BfsPrev{nullptr, AIG_NULL, nullptr});
+                    q.push_back(ct);
+                }
+            }
+            std::unordered_set<uint64_t> pair_done;
+            auto walk_to_root = [&](Term* start,
+                                    std::vector<AigLit>& out_lits,
+                                    std::unordered_set<AigLit>& seen_lits,
+                                    std::unordered_set<Term*, TermPtrHash, TermPtrEq>& out_idxs) {
+                for (Term* cur = start; cur != nullptr;) {
+                    const BfsPrev& bp = prev_map.at(cur);
+                    if (bp.neg_lit != AIG_NULL && seen_lits.insert(bp.neg_lit).second) {
+                        out_lits.push_back(bp.neg_lit);
+                    }
+                    if (bp.store_idx) out_idxs.insert(bp.store_idx);
+                    cur = bp.prev;
+                }
+            };
+            while (!q.empty()) {
+                Term* u = q.front();
+                q.pop_front();
+                size_t ru = owner.at(u);
+                auto ait = full_adj.find(u);
+                if (ait == full_adj.end()) continue;
+                for (const FullEdge& e : ait->second) {
+                    auto oit = owner.find(e.dst);
+                    if (oit == owner.end()) {
+                        owner.emplace(e.dst, ru);
+                        prev_map.emplace(e.dst, BfsPrev{u, e.neg_lit, e.store_idx});
+                        q.push_back(e.dst);
+                    } else if (oit->second != ru) {
+                        size_t rv = oit->second;
+                        size_t lo = ru < rv ? ru : rv;
+                        size_t hi = ru < rv ? rv : ru;
+                        uint64_t pkey = (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
+                        if (!pair_done.insert(pkey).second) continue;
+                        const auto& c1 = const_apps_[ru];
+                        const auto& c2 = const_apps_[rv];
+                        if (!c1.const_term->sort()->equals_sort(c2.const_term->sort())) continue;
+                        if (ctx.term_equal_now(c1.val_term, c2.val_term)) continue;
+                        std::vector<AigLit> lits;
+                        std::unordered_set<AigLit> seen_lits;
+                        std::unordered_set<Term*, TermPtrHash, TermPtrEq> uniq;
+                        if (e.neg_lit != AIG_NULL && seen_lits.insert(e.neg_lit).second) {
+                            lits.push_back(e.neg_lit);
+                        }
+                        if (e.store_idx) uniq.insert(e.store_idx);
+                        walk_to_root(u, lits, seen_lits, uniq);
+                        walk_to_root(e.dst, lits, seen_lits, uniq);
+                        emit_const_pair(c1.const_term, c1.val_term, c2.const_term, c2.val_term, lits, uniq);
+                    }
                 }
             }
         }

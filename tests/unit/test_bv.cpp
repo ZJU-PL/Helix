@@ -1291,6 +1291,67 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(out.str().find("sat\n") != std::string::npos, "canonical array store UF lookup sat");
     }
 
+    // 18d. Const arrays linked bidirectionally through shared base array stores (unsat)
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-logic QF_ABV)
+            (declare-const a7 (Array (_ BitVec 4) Bool))
+            (declare-const b1 Bool)
+            (declare-const b2 Bool)
+            (declare-const b3 Bool)
+            (assert (= (store a7 #x0 b3) ((as const (Array (_ BitVec 4) Bool)) true)))
+            (assert (= (store (store a7 #x1 b2) #x0 (bvsgt #x8 #x0))
+                       ((as const (Array (_ BitVec 4) Bool)) (ite true b1 b3))
+                       (store (store a7 #x1 b2) #x0 (bvsgt #x8 #x0))))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("unsat\n") != std::string::npos, "bidirectional store-const chain unsat");
+    }
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-logic AUFBV)
+            (declare-const b1 Bool)
+            (declare-const b2 Bool)
+            (declare-const b3 Bool)
+            (declare-const x2_4 (_ BitVec 2))
+            (declare-const a7 (Array (_ BitVec 4) Bool))
+            (assert (bvsle #x1 (bvsmod #x7 #x0)))
+            (assert (not (bvslt (bvneg x2_4) (bvnand x2_4 x2_4))))
+            (assert (= #b00 x2_4))
+            (assert (exists ((q9 (_ BitVec 4)) (q10 (Array (_ BitVec 4) Bool)))
+                      (= (store a7 #x0 b3) ((as const (Array (_ BitVec 4) Bool)) true))))
+            (assert (= (store (store a7 #x1 b2) #x0 (bvsgt #x8 #x0))
+                       ((as const (Array (_ BitVec 4) Bool)) (ite true b1 b3))
+                       (store (store a7 #x1 b2) #x0 (bvsgt #x8 #x0))))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("unsat\n") != std::string::npos, "AUFBV bidirectional store-const chain unsat");
+    }
+
     // 19. Nested quantified-array scalarization with cross-var index dependency (ABV)
     {
         struct CaptureErrLog : LogProxy {
