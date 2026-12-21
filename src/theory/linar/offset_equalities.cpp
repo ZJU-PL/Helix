@@ -177,15 +177,17 @@ bool OffsetEqualityTable::assert_offset_eq(uint32_t lhs_id, uint32_t rhs_id, con
     vars_[a].parent = b;
     vars_[a].parent_edge = eidx;
 
-    std::unordered_set<uint32_t> affected_polys;
+    std::vector<uint32_t> affected_polys;
     for (uint32_t m : vars_[ru].members) {
         vars_[m].root = rv;
         vars_[m].offset = vars_[m].offset.add(delta);
         vars_[rv].members.push_back(m);
-        for (uint32_t pidx : vars_[m].dep_polys) affected_polys.insert(pidx);
+        for (uint32_t pidx : vars_[m].dep_polys) affected_polys.push_back(pidx);
     }
     merge_undo_.push_back(std::move(undo));
 
+    std::sort(affected_polys.begin(), affected_polys.end());
+    affected_polys.erase(std::unique(affected_polys.begin(), affected_polys.end()), affected_polys.end());
     for (uint32_t pidx : affected_polys) {
         reindex_poly(pidx, out_eqs);
     }
@@ -225,7 +227,7 @@ bool OffsetEqualityTable::explain_same_class(uint32_t x_id, uint32_t y_id,
 
 void OffsetEqualityTable::backtrack_to(size_t m) {
     if (merge_undo_.size() <= m) return;
-    std::unordered_set<uint32_t> affected_polys;
+    std::vector<uint32_t> affected_polys;
     while (merge_undo_.size() > m) {
         MergeUndo undo = std::move(merge_undo_.back());
         merge_undo_.pop_back();
@@ -243,11 +245,13 @@ void OffsetEqualityTable::backtrack_to(size_t m) {
             uint32_t mem = vars_[rv].members[i];
             vars_[mem].root = ru;
             vars_[mem].offset = vars_[mem].offset.sub(delta);
-            for (uint32_t pidx : vars_[mem].dep_polys) affected_polys.insert(pidx);
+            for (uint32_t pidx : vars_[mem].dep_polys) affected_polys.push_back(pidx);
         }
         vars_[rv].members.resize(undo.old_members_size);
         edges_.resize(undo.edges_size);
     }
+    std::sort(affected_polys.begin(), affected_polys.end());
+    affected_polys.erase(std::unique(affected_polys.begin(), affected_polys.end()), affected_polys.end());
     std::vector<ImpliedEq> dummy;
     for (uint32_t pidx : affected_polys) {
         if (pidx < polys_.size()) reindex_poly(pidx, dummy);

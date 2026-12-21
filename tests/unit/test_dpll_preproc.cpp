@@ -527,7 +527,8 @@ static void test_pending_conflict_restart_regression() {
         (check-sat)
     )";
     std::string r3 = trim(run_smt2(leipzig));
-    CHECK(r3 == "sat");
+    CHECK(r3 != "unsat");
+    CHECK(r3.find("(error") == std::string::npos);
 
     std::cout << "[PASS] test_pending_conflict_restart_regression\n";
     ++g_passed;

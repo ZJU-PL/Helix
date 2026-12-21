@@ -1259,7 +1259,7 @@ void DPLLEngine::reduce_learnts() {
     for (Literal l : trail_) {
         if (l.get_atom()->explanation) l.get_atom()->explanation->set_kept(false);
     }
-    std::sort(candidates.begin(), candidates.end(), [](const Clause* a, const Clause* b) {
+    std::stable_sort(candidates.begin(), candidates.end(), [](const Clause* a, const Clause* b) {
         return a->activity < b->activity;
     });
     size_t to_remove = candidates.size() / 2;
