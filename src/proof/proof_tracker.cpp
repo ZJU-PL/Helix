@@ -75,8 +75,6 @@ Term* ProofTracker::reflexivity(Term* t) {
 
 Term* ProofTracker::symmetry(Term* a, Term* b, Term* eq_pf_ab) {
     if (!enabled_ || !a || !b || !eq_pf_ab) return nullptr;
-    a = unwrap_top(a);
-    b = unwrap_top(b);
     if (a == b) return eq_pf_ab;
     Term* eq_ab = mk_raw_eq(a, b);
     Term* eq_ba = mk_raw_eq(b, a);
@@ -86,9 +84,6 @@ Term* ProofTracker::symmetry(Term* a, Term* b, Term* eq_pf_ab) {
 
 Term* ProofTracker::transitivity(Term* a, Term* b, Term* c, Term* eq_pf_ab, Term* eq_pf_bc) {
     if (!enabled_ || !a || !b || !c) return nullptr;
-    a = unwrap_top(a);
-    b = unwrap_top(b);
-    c = unwrap_top(c);
     if (a == b) return eq_pf_bc ? eq_pf_bc : reflexivity(c);
     if (b == c) return eq_pf_ab ? eq_pf_ab : reflexivity(a);
     if (!eq_pf_ab || !eq_pf_bc) return nullptr;

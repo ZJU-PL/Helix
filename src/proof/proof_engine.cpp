@@ -944,6 +944,12 @@ Term* ProofEngine::build_proof_term(Theory& th, const Clause* unsat_clause,
                     if (cc_ann->kind() == CCAnnotation::Kind::Congruence ||
                         cc_ann->kind() == CCAnnotation::Kind::Transitivity) {
                         lowered = ProofSimplifier::elaborate_cc_lemma(th, use_lits, cc_ann, axiom_fn, res_fn);
+                        if (!lowered) {
+                            std::vector<Term*> tlits;
+                            tlits.reserve(use_lits.size());
+                            for (Literal l : use_lits) tlits.push_back(l.get_smt_formula(th));
+                            lowered = ProofSimplifier::elaborate_la_eq_lemma(th, tlits, axiom_fn, res_fn);
+                        }
                     } else if (cc_ann->kind() == CCAnnotation::Kind::Array) {
                         lowered = ProofSimplifier::elaborate_array_weakeq_lemma(th, use_lits, cc_ann, axiom_fn, res_fn);
                     }

@@ -1267,6 +1267,155 @@ static void test_phase2_proof_tracker_and_provenance() {
     std::cout << "[PASS] test_phase2_proof_tracker_and_provenance\n";
 }
 
+static void test_phase3_proof_simplifier_lowering() {
+    auto chk = [](bool ok, const char* msg) {
+        if (!ok) {
+            std::cerr << "FAIL [test_phase3_proof_simplifier_lowering]: " << msg << "\n";
+            std::exit(1);
+        }
+    };
+    Theory th(Logics::value_of("QF_UFLIRA"));
+    Sort* is = th.int_sort();
+    Sort* rs = th.real_sort();
+    Sort* bs = th.bool_sort();
+    Sort* p1[1] = {bs};
+    Sort* p3[3] = {bs, bs, bs};
+    FunctionSymbol* assume_fn = th.get_or_create_instantiated_fun("assume", {}, p1, bs, FunctionSymbol::INTERNAL);
+    FunctionSymbol* axiom_fn = th.get_or_create_instantiated_fun("axiom", {}, p1, bs, FunctionSymbol::INTERNAL);
+    FunctionSymbol* res_fn = th.get_or_create_instantiated_fun("res", {}, p3, bs, FunctionSymbol::INTERNAL);
+    Sort* i1[1] = {is};
+    Sort* i2[2] = {is, is};
+    Sort* r2[2] = {rs, rs};
+    FunctionSymbol* f_fn = th.declare_fun("f", i1, is);
+    FunctionSymbol* plus_i = th.get_function(smtlib::PLUS, i2);
+    FunctionSymbol* minus_i = th.get_function(smtlib::MINUS, i2);
+    FunctionSymbol* mul_r = th.get_function(smtlib::MUL, r2);
+    FunctionSymbol* plus_r = th.get_function(smtlib::PLUS, r2);
+    Term* a = th.term(th.declare_fun("a", {}, is));
+    Term* b = th.term(th.declare_fun("b", {}, is));
+    Term* x = th.term(th.declare_fun("x", {}, is));
+    Term* y = th.term(th.declare_fun("y", {}, is));
+    Term* xr = th.term(th.declare_fun("xr", {}, rs));
+    Term* yr = th.term(th.declare_fun("yr", {}, rs));
+    Term* c0 = th.numeral(BigInt(0));
+    Term* c1 = th.numeral(BigInt(1));
+    Term* c2 = th.numeral(BigInt(2));
+    Term* c4 = th.numeral(BigInt(4));
+    Term* c6 = th.numeral(BigInt(6));
+    auto mk_eq_raw = [&](Term* u, Term* v) {
+        return th.term(th.get_equals_fun(u->sort()->real_sort()), u, v);
+    };
+    auto check_strict_refutation = [&](Term* pf, const char* label) {
+        std::string err;
+        chk(pf != nullptr, label);
+        Term* simp = ProofSimplifier::simplify(th, pf);
+        chk(ProofEngine::check_resolute_proof(th, simp, err, nullptr, false),
+            (std::string(label) + " resolute: " + err).c_str());
+        AletheStats astats;
+        std::string al = AletheProof::export_from_resolute(th, simp, &astats);
+        chk(AletheProof::check(al, err, &astats, false),
+            (std::string(label) + " alethe: " + err).c_str());
+        chk(astats.hole_steps == 0, (std::string(label) + " unexpected Alethe hole").c_str());
+    };
+
+    // 1. CC lemma with numeric constant contradiction: a=0, f(a)=f(b), b=1 => false.
+    {
+        Term* eq_a0 = mk_eq_raw(a, c0);
+        Term* eq_b1 = mk_eq_raw(b, c1);
+        Term* eq_01 = mk_eq_raw(c0, c1);
+        std::vector<Term*> cl{
+            th.term(th.not_fun(), eq_a0),
+            th.term(th.not_fun(), eq_b1),
+            th.term(th.not_fun(), eq_01),
+        };
+        Term* pf = ProofSimplifier::elaborate_cc_lemma_terms(th, cl, axiom_fn, res_fn);
+        chk(pf != nullptr, "cc numeric constant contra returns proof");
+        Term* eq_fa_fb = mk_eq_raw(th.term(f_fn, a), th.term(f_fn, b));
+        Term* eq_fa_0 = mk_eq_raw(th.term(f_fn, a), c0);
+        Term* eq_fb_1 = mk_eq_raw(th.term(f_fn, b), c1);
+        std::vector<Term*> cl2{
+            th.term(th.not_fun(), eq_a0),
+            th.term(th.not_fun(), eq_b1),
+            th.term(th.not_fun(), eq_fa_fb),
+            th.term(th.not_fun(), eq_fa_0),
+            th.term(th.not_fun(), eq_fb_1),
+        };
+        // Wrap as coarse :cong leaf inside a refutation to also test simplify() pre-pass.
+        Term* big_or = th.term(th.or_fun(), cl2);
+        Annotation ann;
+        ann.key = th.intern_string(":cong");
+        ann.value = std::monostate{};
+        Term* leaf = th.term(axiom_fn, th.annotated_term({&ann, 1}, big_or));
+        Term* ref = th.term(res_fn, eq_a0, th.term(assume_fn, eq_a0), leaf);
+        ref = th.term(res_fn, eq_b1, th.term(assume_fn, eq_b1), ref);
+        ref = th.term(res_fn, eq_fa_fb, th.term(assume_fn, eq_fa_fb), ref);
+        ref = th.term(res_fn, eq_fa_0, th.term(assume_fn, eq_fa_0), ref);
+        ref = th.term(res_fn, eq_fb_1, th.term(assume_fn, eq_fb_1), ref);
+        check_strict_refutation(ref, "cc-const-contra");
+        (void)pf;
+    }
+
+    // 2. 1-literal affine zero equality: (= (+ x y) (+ y x)).
+    {
+        Term* xy = th.term(plus_i, x, y);
+        Term* yx = th.term(plus_i, y, x);
+        Term* eq_xy_yx = mk_eq_raw(xy, yx);
+        Term* pf = ProofSimplifier::elaborate_la_eq_lemma(th, {eq_xy_yx}, axiom_fn, res_fn);
+        chk(pf != nullptr, "1-lit affine zero eq returns proof");
+        Term* ref = th.term(res_fn, eq_xy_yx, pf, th.term(assume_fn, th.term(th.not_fun(), eq_xy_yx)));
+        check_strict_refutation(ref, "la-eq-zero");
+    }
+
+    // 3. 2-literal scaled affine equality equivalence (including negative & fractional scale).
+    {
+        Term* lhs = th.term(minus_i, th.term(minus_i, x, c2), y);
+        Term* p1_eq = mk_eq_raw(lhs, c4);
+        Term* n1_eq = mk_eq_raw(x, th.term(plus_i, c6, y));
+        Term* pf = ProofSimplifier::elaborate_la_eq_lemma(
+            th, {p1_eq, th.term(th.not_fun(), n1_eq)}, axiom_fn, res_fn);
+        chk(pf != nullptr, "2-lit affine eq pair returns proof");
+        Term* ref = th.term(res_fn, p1_eq, pf, th.term(assume_fn, th.term(th.not_fun(), p1_eq)));
+        ref = th.term(res_fn, n1_eq, th.term(assume_fn, n1_eq), ref);
+        check_strict_refutation(ref, "la-eq-pair-int");
+
+        // Fractional negative scaling on Real: 2*xr + 3*yr = 6  <=>  -2/3*xr - yr = -2
+        Term* r_two = th.constant(Rational::value_of(2), rs);
+        Term* r_three = th.constant(Rational::value_of(3), rs);
+        Term* r_six = th.constant(Rational::value_of(6), rs);
+        Term* r_neg_two = th.constant(Rational::value_of(-2), rs);
+        Term* r_neg_twothirds = th.constant(Rational::value_of(-2, 3), rs);
+        Term* r_neg_one = th.constant(Rational::value_of(-1), rs);
+        Term* rl = th.term(plus_r, th.term(mul_r, r_two, xr), th.term(mul_r, r_three, yr));
+        Term* rn = th.term(plus_r, th.term(mul_r, r_neg_twothirds, xr), th.term(mul_r, r_neg_one, yr));
+        Term* pr = mk_eq_raw(rl, r_six);
+        Term* nr = mk_eq_raw(r_neg_two, rn); // flipped orientation!
+        Term* pfr = ProofSimplifier::elaborate_la_eq_lemma(
+            th, {pr, th.term(th.not_fun(), nr)}, axiom_fn, res_fn);
+        chk(pfr != nullptr, "2-lit fractional negative real eq pair returns proof");
+        Term* refr = th.term(res_fn, pr, pfr, th.term(assume_fn, th.term(th.not_fun(), pr)));
+        refr = th.term(res_fn, nr, th.term(assume_fn, nr), refr);
+        check_strict_refutation(refr, "la-eq-pair-real-frac");
+    }
+
+    // 4. 3-literal affine transitivity (with flipped premise orientations).
+    {
+        Term* xy = th.term(plus_i, x, y);
+        Term* yx = th.term(plus_i, y, x);
+        Term* eq_ab = mk_eq_raw(a, b);
+        Term* eq_xy_a = mk_eq_raw(xy, a); // flipped vs (a = xy)
+        Term* eq_b_yx = mk_eq_raw(b, yx); // flipped vs (yx = b)
+        std::vector<Term*> cl{eq_ab, th.term(th.not_fun(), eq_xy_a), th.term(th.not_fun(), eq_b_yx)};
+        Term* pf = ProofSimplifier::elaborate_la_eq_lemma(th, cl, axiom_fn, res_fn);
+        chk(pf != nullptr, "3-lit affine trans3 returns proof");
+        Term* ref = th.term(res_fn, eq_ab, pf, th.term(assume_fn, th.term(th.not_fun(), eq_ab)));
+        ref = th.term(res_fn, eq_xy_a, th.term(assume_fn, eq_xy_a), ref);
+        ref = th.term(res_fn, eq_b_yx, th.term(assume_fn, eq_b_yx), ref);
+        check_strict_refutation(ref, "la-trans3");
+    }
+
+    std::cout << "[PASS] test_phase3_proof_simplifier_lowering\n";
+}
+
 int main() {
     test_resolute_and_array_interpolator();
     test_dt_interp_aux_purify_and_divlcm();
@@ -1278,6 +1427,7 @@ int main() {
     test_root_resolute_dag_rpi_gcd_and_array_strictness();
     test_phase1_strict_checker_and_model_prover();
     test_phase2_proof_tracker_and_provenance();
+    test_phase3_proof_simplifier_lowering();
     std::cout << "All proof/interp tests passed!\n";
     return 0;
 }

@@ -1294,7 +1294,7 @@ bool verify_arith_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::
                     d2.add(Rational::mone(), SMTAffineTerm::from_term(a2->as_app()->param(flip ? 0 : 1)));
                     if (n2) { d2.negate(); strict = !strict; }
                     if (d2 == de) has_lt = true;
-                    else if (d2 == neg_de) has_gt = true;
+                    if (d2 == neg_de) has_gt = true;
                     (void)strict;
                 }
                 if (has_lt && has_gt) return true;

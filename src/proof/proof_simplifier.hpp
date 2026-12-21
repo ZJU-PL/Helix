@@ -27,13 +27,26 @@ class ProofSimplifier {
 public:
     static Term* simplify(Theory& th, Term* proof_term, ProofSimplifyStats* out_stats = nullptr);
 
-    // Lower a CClosure lemma (Kind::CC) into primitive Resolute (:refl/:symm/:trans/:cong/:res).
-    // Returns nullptr if no pure CC proof exists for the clause.
+    // Lower a CClosure lemma (Kind::CC) into primitive Resolute
+    // (:refl/:symm/:trans/:cong/:farkas/:res). Returns nullptr if no proof applies.
     static Term* elaborate_cc_lemma(Theory& th,
                                     const std::vector<Literal>& lits,
                                     const CCAnnotation* cc_ann,
                                     FunctionSymbol* axiom_fn,
                                     FunctionSymbol* res_fn);
+
+    static Term* elaborate_cc_lemma_terms(Theory& th,
+                                          const std::vector<Term*>& clause_lits,
+                                          FunctionSymbol* axiom_fn,
+                                          FunctionSymbol* res_fn);
+
+    // Lower a 1-/2-literal affine equality equivalence or 3-literal affine transitivity
+    // lemma into primitive Resolute (:refl/:symm/:trans/:trichotomy/:farkas/:res).
+    // Returns nullptr if no proof applies.
+    static Term* elaborate_la_eq_lemma(Theory& th,
+                                       const std::vector<Term*>& clause_lits,
+                                       FunctionSymbol* axiom_fn,
+                                       FunctionSymbol* res_fn);
 
     // Lower an Array weak-equivalence lemma (:readOverWeakEQ / :readConstWeakEQ) into
     // primitive Resolute (:selectstore2/:const/:refl/:symm/:trans/:cong/:res), matching
