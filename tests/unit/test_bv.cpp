@@ -1351,6 +1351,32 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(log.errs.empty(), log.errs.c_str());
         chk(out.str().find("unsat\n") != std::string::npos, "AUFBV bidirectional store-const chain unsat");
     }
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic AUFBV)
+            (declare-const a (Array (_ BitVec 4) Bool))
+            (declare-const b Bool)
+            (assert (exists ((q (_ BitVec 4))) (= (select a #x0) b)))
+            (assert (forall ((x (_ BitVec 4))) (= x x)))
+            (assert (and (= b true) (= (select a #x0) b)))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("sat\n") != std::string::npos, "AUFBV model-check-mode ground and vacuous exists sat");
+    }
 
     // 19. Nested quantified-array scalarization with cross-var index dependency (ABV)
     {

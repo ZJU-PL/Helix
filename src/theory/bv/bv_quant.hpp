@@ -57,6 +57,7 @@ public:
     const std::vector<Term*>& unsat_assumptions() const noexcept { return unsat_assumptions_; }
 
     Term* evaluate(Term* term);
+    bool check_assertions(std::span<Term* const> assertions, std::string& out_error);
     std::string format_model(std::span<Term* const> assertions);
 
     // Exposed for unit testing quantifier preprocessing (DER, miniscoping, functional Skolemization).

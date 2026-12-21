@@ -2965,6 +2965,57 @@ Term* BvQuantSolver::evaluate(Term* term) {
     return parent_->evaluate(term);
 }
 
+bool BvQuantSolver::check_assertions(std::span<Term* const> assertions, std::string& out_error) {
+    if (!parent_) return true;
+    auto has_any_quant = [](Term* root) -> bool {
+        std::unordered_set<Term*> vis;
+        std::vector<Term*> st{root};
+        while (!st.empty()) {
+            Term* t = st.back();
+            st.pop_back();
+            if (!t || !vis.insert(t).second) continue;
+            if (t->is_quantified()) return true;
+            if (t->is_annotated()) st.push_back(t->as_annot()->subterm());
+            else if (t->is_let()) {
+                st.push_back(t->as_let()->subterm());
+                for (Term* v : t->as_let()->values()) st.push_back(v);
+            } else if (t->is_application()) {
+                for (Term* p : t->as_app()->parameters()) st.push_back(p);
+            }
+        }
+        return false;
+    };
+    auto strip_vacuous = [&](Term* t) -> Term* {
+        while (t) {
+            while (t->is_annotated()) t = t->as_annot()->subterm();
+            if (!t->is_quantified()) break;
+            auto* q = t->as_quant();
+            std::unordered_set<TermVariable*> targets(q->variables().begin(), q->variables().end());
+            if (!collect_target_vars(q->subformula(), targets).empty()) break;
+            t = q->subformula();
+        }
+        return t;
+    };
+    std::vector<Term*> work;
+    work.reserve(assertions.size());
+    for (Term* a : assertions) work.push_back(a);
+    while (!work.empty()) {
+        Term* cur = strip_vacuous(work.back());
+        work.pop_back();
+        if (!cur) continue;
+        if (cur->is_application() && cur->as_app()->function()->name() == smtlib::AND) {
+            for (Term* p : cur->as_app()->parameters()) work.push_back(p);
+            continue;
+        }
+        if (has_any_quant(cur)) continue;
+        if (parent_->evaluate(cur) != th_.true_term()) {
+            out_error = "BV quant model check failed on assertion: " + cur->to_string();
+            return false;
+        }
+    }
+    return true;
+}
+
 std::string BvQuantSolver::format_model(std::span<Term* const> assertions) {
     if (!parent_) return "()";
     (void)assertions;
