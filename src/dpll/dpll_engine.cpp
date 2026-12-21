@@ -178,8 +178,14 @@ Clause* DPLLEngine::add_formula_clause(std::vector<Literal> lits, const IAnnotat
                                        const SourceAnnotation* source, Term* proof_term) {
     const ProofNode* pn = nullptr;
     if (produce_proofs_) {
-        pn = make_leaf(source ? LeafNode::ASSERTED : LeafNode::THEORY_LEMMA,
-                       source ? static_cast<const IAnnotation*>(source) : annot, lits);
+        if (annot && annot->is_resolute_proof()) {
+            pn = make_leaf(LeafNode::RESOLUTE_PROOF, annot, lits);
+        } else if (annot && annot->is_tautology()) {
+            pn = make_leaf(LeafNode::TAUTOLOGY, annot, lits);
+        } else {
+            pn = make_leaf(source ? LeafNode::ASSERTED : LeafNode::THEORY_LEMMA,
+                           source ? static_cast<const IAnnotation*>(source) : annot, lits);
+        }
     }
     Clause* cls = add_formula_clause(std::move(lits), pn);
     if (cls) {

@@ -1122,6 +1122,8 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
         // Keep `neg_base` strictly aligned with the raw `base_lit` syntax (no silent
         // double-negation stripping or annotation dropping).
         if (!target_lit || !base_lit || target_lit == base_lit) return {};
+        bool tn = false, bn = false;
+        if (strip_neg(target_lit, tn) == strip_neg(base_lit, bn)) return {};
         Term* raw_base = unwrap_annot(base_lit);
         Term* neg_base = nullptr;
         if (is_app_named(raw_base, smtlib::NOT) && raw_base->as_app()->num_params() == 1) {
@@ -1220,7 +1222,11 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
         std::unordered_map<Term*, int, TermPtrHash, TermPtrEq> seen_base;
         for (size_t i = 0; i < base_lits.size(); ++i) {
             Term* bl = unwrap_annot(base_lits[i]);
-            if (seen_base.count(bl)) {
+            bool has_exact_unused = false;
+            for (size_t j = 0; j < target_lits.size(); ++j) {
+                if (!used[j] && unwrap_annot(target_lits[j]) == bl) { has_exact_unused = true; break; }
+            }
+            if (!has_exact_unused && seen_base.count(bl)) {
                 match_to[i] = -4;
                 continue;
             }
@@ -1469,8 +1475,8 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             }
         } else if ((rule == ResoluteRule::IFF_MINUS1 || rule == ResoluteRule::IFF_MINUS2 || rule == ResoluteRule::EQ_MINUS) && lits.size() <= 3) {
             for (Term* l : lits) {
-                Term* atom = nullptr; bool neg = false;
-                unwrap_proxy_target(l, atom, neg);
+                bool neg = false;
+                Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
                 if (!neg || !is_eq_pair(atom, a, b) || !a->sort()->real_sort()->is_bool_sort()) continue;
                 if (auto id = try_all("equiv_pos1", "", {raw_neg(atom), raw_pos(a), raw_neg(b)}); !id.empty()) return id;
@@ -1478,8 +1484,8 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             }
         } else if ((rule == ResoluteRule::IFF_PLUS1 || rule == ResoluteRule::IFF_PLUS2 || rule == ResoluteRule::EQ_PLUS) && lits.size() <= 3) {
             for (Term* l : lits) {
-                Term* atom = nullptr; bool neg = false;
-                unwrap_proxy_target(l, atom, neg);
+                bool neg = false;
+                Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
                 if (neg || !is_eq_pair(atom, a, b) || !a->sort()->real_sort()->is_bool_sort()) continue;
                 if (auto id = try_all("equiv_neg1", "", {raw_pos(atom), raw_neg(a), raw_neg(b)}); !id.empty()) return id;
@@ -3399,10 +3405,60 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             const auto& lits = split_lits_map[node];
             std::vector<Term*> node_emitted_lits = lits;
             std::string emitted_id;
-            // Handle 2-literal excluded middle `(cl (not F) F)` using a zero-hole Alethe subproof!
-            if (lits.size() == 2 && (rule == ResoluteRule::NOT_PLUS || rule == ResoluteRule::NOT_MINUS ||
-                                    rule == ResoluteRule::SYMM || rule == ResoluteRule::CONG ||
-                                    rule == ResoluteRule::TRANS)) {
+            // Handle 2-literal excluded middle `(cl (not F) F)` using a zero-hole Alethe subproof,
+            // preserving raw double-negations for `:not-` and flipped equalities for `:symm`.
+            if (rule == ResoluteRule::NOT_MINUS) {
+                std::vector<Term*> raw_l = extract_raw_clause_lits(th, arg);
+                if (raw_l.size() == 2) {
+                    auto is_nn_pair = [](Term* a, Term* b) -> bool {
+                        a = unwrap_annot(a); b = unwrap_annot(b);
+                        if (!is_app_named(a, smtlib::NOT) || a->as_app()->num_params() != 1) return false;
+                        Term* m1 = unwrap_annot(a->as_app()->param(0));
+                        if (!is_app_named(m1, smtlib::NOT) || m1->as_app()->num_params() != 1) return false;
+                        Term* m2 = unwrap_annot(m1->as_app()->param(0));
+                        if (!is_app_named(m2, smtlib::NOT) || m2->as_app()->num_params() != 1) return false;
+                        return unwrap_annot(m2->as_app()->param(0)) == b;
+                    };
+                    if (is_nn_pair(raw_l[0], raw_l[1]) || is_nn_pair(raw_l[1], raw_l[0])) {
+                        std::string tid = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << tid << " " << fmt_clause(raw_l) << " :rule not_not)\n";
+                        ++stats.total_steps; ++stats.verified_rules;
+                        emitted_id = tid;
+                        node_emitted_lits = raw_l;
+                    }
+                }
+            }
+            if (emitted_id.empty() && rule == ResoluteRule::SYMM) {
+                std::vector<Term*> raw_l = extract_raw_clause_lits(th, arg);
+                if (raw_l.size() == 2) {
+                    auto is_symm_pair = [](Term* neg_eq, Term* pos_eq) -> bool {
+                        neg_eq = unwrap_annot(neg_eq); pos_eq = unwrap_annot(pos_eq);
+                        if (!is_app_named(neg_eq, smtlib::NOT) || neg_eq->as_app()->num_params() != 1) return false;
+                        Term *a0 = nullptr, *a1 = nullptr, *b0 = nullptr, *b1 = nullptr;
+                        return is_eq_pair(unwrap_annot(neg_eq->as_app()->param(0)), a0, a1) &&
+                               is_eq_pair(pos_eq, b0, b1) &&
+                               a0 == b1 && a1 == b0 && a0 != a1 && fmt_term(a0) != fmt_term(a1);
+                    };
+                    if (is_symm_pair(raw_l[0], raw_l[1])) {
+                        emitted_id = emit_eq_symm_bridge(unwrap_annot(raw_l[0]->as_app()->param(0)), raw_l[1]);
+                        if (!emitted_id.empty()) node_emitted_lits = raw_l;
+                    } else if (is_symm_pair(raw_l[1], raw_l[0])) {
+                        emitted_id = emit_eq_symm_bridge(unwrap_annot(raw_l[1]->as_app()->param(0)), raw_l[0]);
+                        if (!emitted_id.empty()) node_emitted_lits = raw_l;
+                    }
+                }
+            }
+            if (emitted_id.empty() && rule == ResoluteRule::DISTINCT_MINUS) {
+                std::vector<Term*> raw_l = extract_raw_clause_lits(th, arg);
+                if (std::string d_id = try_emit_internal_axiom(raw_l); !d_id.empty()) {
+                    emitted_id = std::move(d_id);
+                    node_emitted_lits = std::move(raw_l);
+                }
+            }
+            if (emitted_id.empty() && lits.size() == 2 &&
+                (rule == ResoluteRule::NOT_PLUS || rule == ResoluteRule::NOT_MINUS ||
+                 rule == ResoluteRule::SYMM || rule == ResoluteRule::CONG ||
+                 rule == ResoluteRule::TRANS)) {
                 if (auto comp = find_complementary_pair(th, lits)) {
                     emitted_id = emit_subproof_em(lits, *comp);
                 }
@@ -3412,7 +3468,8 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                 if (am.is_hole) {
                     emitted_id = try_emit_bridged_core(rule, lits);
                 }
-                if (emitted_id.empty() && am.is_hole && rule == ResoluteRule::ORACLE) {
+                if (emitted_id.empty() && am.is_hole &&
+                    (rule == ResoluteRule::ORACLE || rule == ResoluteRule::NOT_PLUS)) {
                     emitted_id = try_emit_bool_em(lits);
                 }
                 if (emitted_id.empty() && am.is_hole && rule == ResoluteRule::FARKAS) {
@@ -3466,8 +3523,10 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             }
             emitted_raw_lits[node] = node_emitted_lits;
             if (rule == ResoluteRule::CONG || rule == ResoluteRule::TRANS ||
-                rule == ResoluteRule::SYMM || rule == ResoluteRule::REFL) {
-                // `try_emit_cc_alethe` returns exact oriented raw literals; keep them verbatim for `res`.
+                rule == ResoluteRule::SYMM || rule == ResoluteRule::REFL ||
+                rule == ResoluteRule::NOT_MINUS || rule == ResoluteRule::DISTINCT_MINUS) {
+                // Keep exact oriented/double-negated raw literals in `emitted_raw_lits`,
+                // while indexing normalized literals in `emitted_lits` for resolution matching.
                 std::vector<Term*> normed;
                 normed.reserve(node_emitted_lits.size());
                 std::unordered_set<Term*, TermPtrHash, TermPtrEq> ns;

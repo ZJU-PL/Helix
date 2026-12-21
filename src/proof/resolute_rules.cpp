@@ -2155,9 +2155,17 @@ Term* build_resolute_leaf_term(Theory& th,
 
     if (leaf_kind == LeafNode::TAUTOLOGY) {
         std::string rn = annot ? annot->to_string() : "or+";
-        rule = classify_tautology(rn);
-        if (rule == ResoluteRule::NOT_PLUS && !check_tautology_clause(th, extract_clause_lits(th, ct))) {
-            rule = ResoluteRule::OR_PLUS;
+        if (rn == "EQ") {
+            if (check_tautology_clause(th, extract_clause_lits(th, ct))) rule = ResoluteRule::NOT_PLUS;
+            else rule = ResoluteRule::CONG;
+        } else if (rn == "linarShare") {
+            rule = ResoluteRule::ORACLE;
+        } else {
+            rule = classify_tautology(rn);
+            if (rule == ResoluteRule::NOT_PLUS && rn != "not+" && rn != "excludedMiddle" &&
+                !check_tautology_clause(th, extract_clause_lits(th, ct))) {
+                rule = ResoluteRule::OR_PLUS;
+            }
         }
     } else if (annot && annot->is_la()) {
         const auto* la = static_cast<const LAAnnotation*>(annot);

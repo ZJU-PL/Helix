@@ -193,6 +193,7 @@ public:
     virtual bool is_eq() const noexcept { return false; }
     virtual bool is_quant() const noexcept { return false; }
     virtual bool is_tautology() const noexcept { return false; }
+    virtual bool is_resolute_proof() const noexcept { return false; }
 };
 
 class SourceAnnotation : public IAnnotation {
@@ -220,6 +221,20 @@ private:
     std::string rule_;
 };
 
+// Stores an explicit frontend Resolute proof term (derived directly from original
+// `(assert ...)` terms by Clausifier) so ProofMode::FULL does not fall back to
+// flat `(assume <cnf-clause>)` leaves.
+class ResoluteProofAnnotation : public IAnnotation {
+public:
+    explicit ResoluteProofAnnotation(Term* proof_term) : proof_term_(proof_term) {}
+    Term* proof_term() const noexcept { return proof_term_; }
+    bool is_resolute_proof() const noexcept override { return true; }
+    std::string to_string() const override { return "resolute"; }
+
+private:
+    Term* proof_term_;
+};
+
 // Proof DAG nodes stored on Clauses when proof/core/interpolant mode is enabled.
 enum class ProofNodeKind : uint8_t { Leaf, Resolution };
 
@@ -237,8 +252,9 @@ public:
     static constexpr int ASSUMPTION    = 1;
     static constexpr int ASSERTED      = 2;
     static constexpr int THEORY_LEMMA  = 3;
-    static constexpr int TAUTOLOGY     = 4;
-    static constexpr int QUANT_INST    = 5;
+    static constexpr int TAUTOLOGY      = 4;
+    static constexpr int QUANT_INST     = 5;
+    static constexpr int RESOLUTE_PROOF = 6;
 
     LeafNode(int leaf_kind, const IAnnotation* annot, std::vector<Literal> lits = {})
         : leaf_kind_(leaf_kind), annot_(annot), lits_(std::move(lits)) {}

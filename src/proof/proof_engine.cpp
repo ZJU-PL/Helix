@@ -867,16 +867,22 @@ Term* ProofEngine::build_proof_term(Theory& th, const Clause* unsat_clause,
         if (!n || memo.count(n)) continue;
         if (n->is_leaf) {
             if (resolute) {
+                if (n->leaf_kind == LeafNode::RESOLUTE_PROOF && n->annot && n->annot->is_resolute_proof()) {
+                    memo[n] = static_cast<const ResoluteProofAnnotation*>(n->annot)->proof_term();
+                    continue;
+                }
                 memo[n] = build_resolute_leaf_term(th, n->leaf_kind, n->annot, n->lits, n->orig_lits,
                                                    assume_fn, axiom_fn, lemma_fn);
                 continue;
             }
             Term* ct = clause_lits_to_term(th, n->orig_lits.empty() ? n->lits : n->orig_lits);
-            if (n->leaf_kind == LeafNode::ASSERTED) {
+            if (n->leaf_kind == LeafNode::ASSERTED || n->leaf_kind == LeafNode::RESOLUTE_PROOF) {
                 Term* src = ct;
                 if (n->annot && n->annot->is_source()) {
                     const auto* sa = static_cast<const SourceAnnotation*>(n->annot);
                     if (sa->orig_formula()) src = sa->orig_formula();
+                } else if (n->source && n->source->orig_formula()) {
+                    src = n->source->orig_formula();
                 }
                 memo[n] = th.term(assert_fn, src);
             } else if (n->leaf_kind == LeafNode::ASSUMPTION) {

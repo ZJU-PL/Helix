@@ -15,6 +15,7 @@
 namespace helix {
 
 class QuantifierTheory;
+enum class ResoluteRule : uint8_t;
 
 // Converts arbitrary SMT-LIB 2 formulas into CNF clauses + theory atoms,
 // registering EUF, Array, Datatype, Linear Arithmetic, BV-to-Int, and Quantifier hooks.
@@ -73,10 +74,20 @@ private:
     Term* lift_term_ites_and_aux(Term* t, const SourceAnnotation* source);
     Term* normalize_term_for_arith(Term* t, const SourceAnnotation* source);
 
-    void assert_pos(Term* f, const SourceAnnotation* source);
-    void assert_neg(Term* f, const SourceAnnotation* source);
-    void add_clause(std::vector<Literal> lits, const SourceAnnotation* source, Term* orig = nullptr);
+    void assert_pos(Term* f, const SourceAnnotation* source, Term* pf = nullptr);
+    void assert_neg(Term* f, const SourceAnnotation* source, Term* pf = nullptr);
+    void add_clause(std::vector<Literal> lits, const SourceAnnotation* source, Term* orig = nullptr,
+                    Term* pf = nullptr, std::span<Term* const> raw_lits = {});
     void add_taut_clause(std::vector<Literal> lits, const SourceAnnotation* source, Term* orig, std::string_view rule);
+
+    // Frontend Resolute proof builders (only called when engine_.is_proof_generation_enabled())
+    Term* mk_raw_not(Term* t);
+    Term* mk_raw_eq(Term* a, Term* b);
+    Term* mk_res_assume(Term* f);
+    Term* mk_res_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::string_view param = {});
+    Term* mk_res_step(Term* piv, Term* p1, Term* p2);
+    Term* try_bridge_clause_proof(Term* pf, std::span<Term* const> raw_lits,
+                                  const std::vector<Literal>& filtered);
 
     // Returns a Literal representing `f` (and emits Tseitin defs with appropriate polarity)
     Literal get_literal(Term* f, bool need_pos, bool need_neg, const SourceAnnotation* source);
@@ -178,6 +189,9 @@ private:
     std::vector<size_t> div_marks_;
 
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> quant_registered_;
+    FunctionSymbol* res_assume_fn_ = nullptr;
+    FunctionSymbol* res_axiom_fn_ = nullptr;
+    FunctionSymbol* res_res_fn_ = nullptr;
 };
 
 } // namespace helix
