@@ -2699,6 +2699,126 @@ static void test_bv_step3_aig_abstract_and_sls() {
     std::cout << "[PASS] test_bv_step3_aig_abstract_and_sls\n";
 }
 
+static void test_bv_step4_quant_mbqi() {
+    auto run_smt = [](const char* smt, std::string& errs) -> std::string {
+        struct CaptureErrLog : LogProxy {
+            std::string& e;
+            explicit CaptureErrLog(std::string& err_ref) : e(err_ref) {}
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) e += msg + "\n";
+            }
+        } log(errs);
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        return out.str();
+    };
+    auto chk = [](bool ok, const char* msg) {
+        if (!ok) {
+            std::cerr << "[FAIL] test_bv_step4_quant_mbqi: " << msg << "\n";
+            std::exit(1);
+        }
+    };
+
+    // 1. Array-sorted bound variable MBQI proving SAT cleanly
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-logic ABV)
+            (declare-const c (_ BitVec 8))
+            (declare-const a (Array (_ BitVec 8) (_ BitVec 8)))
+            (assert (= a ((as const (Array (_ BitVec 8) (_ BitVec 8))) #x00)))
+            (assert (= c #x05))
+            (assert (forall ((b (Array (_ BitVec 8) (_ BitVec 8))) (i (_ BitVec 8)))
+              (or (distinct b a) (= (select b i) #x00))))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "sat\n", ("array bound var MBQI sat got: " + out).c_str());
+    }
+    // 2. Array-sorted bound variable MBQI proving UNSAT cleanly
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-logic ABV)
+            (assert (forall ((b (Array (_ BitVec 8) (_ BitVec 8))))
+              (= (select b #x00) #x00)))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "unsat\n", ("array bound var MBQI unsat got: " + out).c_str());
+    }
+    // 3. U-sorted bound variable MBQI (both SAT and UNSAT)
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-logic UFBV)
+            (declare-sort U 0)
+            (declare-fun p (U) Bool)
+            (declare-const x U)
+            (assert (p x))
+            (assert (forall ((u U)) (or (not (p u)) (p u))))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "sat\n", ("U bound var MBQI sat got: " + out).c_str());
+
+        errs.clear();
+        out = run_smt(R"(
+            (set-logic UFBV)
+            (declare-sort U 0)
+            (declare-fun f (U) (_ BitVec 4))
+            (declare-const u0 U)
+            (assert (= (f u0) #x1))
+            (assert (forall ((u U)) (distinct (f u) #x1)))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "unsat\n", ("U bound var MBQI unsat got: " + out).c_str());
+    }
+    // 4. ABV/316834-style nested array store/select quantifier
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-logic ABV)
+            (declare-fun x9 () (_ BitVec 64))
+            (declare-fun x11 () (Array (_ BitVec 64) (_ BitVec 1)))
+            (declare-fun x12 () (_ BitVec 64))
+            (declare-fun x14 () (_ BitVec 64))
+            (declare-fun x15 () (Array (_ BitVec 64) (Array (_ BitVec 64) (_ BitVec 64))))
+            (declare-fun x5 () (_ BitVec 64))
+            (assert (= (_ bv0 64) (select (select x15 x5) (bvadd (_ bv4 64) x14))))
+            (assert (= x11 ((as const (Array (_ BitVec 64) (_ BitVec 1))) (_ bv1 1))))
+            (assert (forall ((x3 (Array (_ BitVec 64) (_ BitVec 64))) (x7 (_ BitVec 64)))
+              (or (not (= (_ bv0 1) (select x11 x7)))
+                  (not (= (select x3 (_ bv4 64)) x9))
+                  (not (= (select (select (store x15 x7 x3) x9) (bvadd (_ bv4 64) x12)) (_ bv0 64))))))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "sat\n", ("nested array quant MBQI sat got: " + out).c_str());
+    }
+    // 5. Acyclic array DER chain
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-logic ABV)
+            (declare-const target (Array (_ BitVec 8) (Array (_ BitVec 8) (_ BitVec 8))))
+            (assert (forall ((a (Array (_ BitVec 8) (_ BitVec 8))) (b (_ BitVec 8)))
+              (=> (and (= a (select target #x01)) (= b (select a #x02)))
+                  (= b (select (select target #x01) #x02)))))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "sat\n", ("acyclic array DER got: " + out).c_str());
+    }
+
+    std::cout << "[PASS] test_bv_step4_quant_mbqi\n";
+}
+
 int main() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -2712,6 +2832,7 @@ int main() {
     test_bv_linear_array_solver();
     test_bv_step2_preproc_and_gauss();
     test_bv_step3_aig_abstract_and_sls();
+    test_bv_step4_quant_mbqi();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

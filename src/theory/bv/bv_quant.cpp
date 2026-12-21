@@ -289,6 +289,7 @@ void BvQuantSolver::reset() {
     ground_terms_.clear();
     ground_seen_.clear();
     sel_count_.clear();
+    ic_inst_count_.clear();
     boundary_widths_done_.clear();
     inv_tried_quants_.clear();
     bvnot_tried_quants_.clear();
@@ -597,6 +598,7 @@ Term* BvQuantSolver::eliminate_der_and_inverses(const std::vector<TermVariable*>
 }
 
 Term* BvQuantSolver::miniscope_forall(const std::vector<TermVariable*>& vars, Term* body) {
+    if (term_req_ && term_req_->is_termination_requested()) throw BvTimeout{};
     if (vars.empty()) return body;
     std::unordered_set<TermVariable*> vset(vars.begin(), vars.end());
     std::vector<TermVariable*> used;
@@ -674,12 +676,24 @@ Term* BvQuantSolver::miniscope_forall(const std::vector<TermVariable*>& vars, Te
             }
             if (!indep.empty() || !dep_idxs.empty()) {
                 std::map<uint32_t, std::vector<Term*>> comps;
-                for (size_t i : dep_idxs) comps[find(static_cast<uint32_t>(i))].push_back(parts[i]);
+                std::map<uint32_t, std::unordered_set<TermVariable*>> comp_vsets;
+                for (size_t i : dep_idxs) {
+                    uint32_t r = find(static_cast<uint32_t>(i));
+                    comps[r].push_back(parts[i]);
+                    for (TermVariable* v : collect_target_vars(parts[i], uset)) {
+                        comp_vsets[r].insert(v);
+                    }
+                }
                 if (!indep.empty() || comps.size() >= 2) {
                     std::vector<Term*> out = std::move(indep);
-                    for (auto& [_, cparts] : comps) {
+                    for (auto& [r, cparts] : comps) {
                         Term* sub = (cparts.size() == 1) ? cparts[0] : th_.mk_or(cparts);
-                        out.push_back(miniscope_forall(used, sub));
+                        std::vector<TermVariable*> comp_vars;
+                        const auto& cvs = comp_vsets[r];
+                        for (TermVariable* v : used) {
+                            if (cvs.count(v)) comp_vars.push_back(v);
+                        }
+                        out.push_back(miniscope_forall(comp_vars, sub));
                     }
                     return (out.size() == 1) ? out[0] : th_.mk_or(out);
                 }
@@ -1082,15 +1096,39 @@ Term* BvQuantSolver::preprocess_quant(Term* root, bool allow_func_skolem) {
                         if (v2 && !arr_der.count(v2)) { arr_der[v2] = r2; }
                     }
                     if (!arr_der.empty()) {
-                        // Drop any entry whose RHS references another eliminated array var
+                        // DFS back-edge cycle breaking so acyclic array DER chains both eliminate.
                         std::unordered_set<TermVariable*> keys;
                         for (const auto& [v, _] : arr_der) keys.insert(v);
+                        std::unordered_map<TermVariable*, std::vector<TermVariable*>> deps;
+                        for (const auto& [v, rhs] : arr_der) deps[v] = collect_target_vars(rhs, keys);
+                        std::unordered_map<TermVariable*, uint8_t> color; // 0=unvisited, 1=visiting, 2=done
+                        std::unordered_set<TermVariable*> dropped;
+                        auto dfs_cyc = [&](auto& self, TermVariable* v) -> void {
+                            color[v] = 1;
+                            for (TermVariable* d : deps[v]) {
+                                if (dropped.count(d)) continue;
+                                uint8_t c = color[d];
+                                if (c == 1) {
+                                    dropped.insert(v);
+                                    return;
+                                }
+                                if (c == 0) self(self, d);
+                            }
+                            color[v] = 2;
+                        };
+                        for (const auto& [v, _] : arr_der) {
+                            if (color[v] == 0) dfs_cyc(dfs_cyc, v);
+                        }
                         std::unordered_map<TermVariable*, Term*> safe_der;
                         for (const auto& [v, rhs] : arr_der) {
-                            if (collect_target_vars(rhs, keys).empty()) safe_der[v] = rhs;
+                            if (!dropped.count(v)) safe_der[v] = rhs;
                         }
                         if (!safe_der.empty()) {
-                            pbody = substitute_term(th_, pbody, safe_der);
+                            for (int pass = 0; pass < 8; ++pass) {
+                                Term* nb = substitute_term(th_, pbody, safe_der);
+                                if (nb == pbody) break;
+                                pbody = nb;
+                            }
                             pbody = push_negations(rewriter_.rewrite(pbody, {}, term_req_));
                             std::vector<TermVariable*> kept;
                             for (TermVariable* v : cur_vars) {
@@ -1262,20 +1300,26 @@ Term* BvQuantSolver::preprocess_quant(Term* root, bool allow_func_skolem) {
                 }
             }
 
-            // Generalized DER + exact bijective inverse elimination (Bitwuzla quant.cpp)
-            std::vector<TermVariable*> kept_vars;
-            pbody = eliminate_der_and_inverses(cur_vars, pbody, kept_vars);
-            pbody = rewriter_.rewrite(pbody, {}, term_req_);
-            pbody = push_negations(pbody);
+            // Multi-round quantifier preprocessing fixpoint: re-run DER/inverse elimination
+            // whenever disjunct/conjunct simplifications shrink `kept_vars` or simplify `pbody`.
+            std::vector<TermVariable*> kept_vars = cur_vars;
+            for (int outer_q = 0; outer_q < 3; ++outer_q) {
+                Term* prev_body = pbody;
+                size_t prev_nv = kept_vars.size();
+                std::vector<TermVariable*> next_vars;
+                pbody = eliminate_der_and_inverses(kept_vars, pbody, next_vars);
+                kept_vars = std::move(next_vars);
+                pbody = rewriter_.rewrite(pbody, {}, term_req_);
+                pbody = push_negations(pbody);
 
-            // Exact disjunct/conjunct-level quantifier simplifications on `forall kept_vars pbody`:
-            //   (a) Compound equality-to-constant substitution inside sibling QF disjuncts/conjuncts:
-            //       (or (not (= e c)) P(e)) <=> (or (not (= e c)) P(c))
-            //       (and (= e c) P(e))      <=> (and (= e c) P(c))
-            //   (b) Existential shifted-slice equality elimination:
-            //       (forall v. D | (A +- concat(v[h..l], 0^k)) != B)
-            //         <=> D | extract(k-1, 0, B - A) != 0^k
-            for (int qround = 0; qround < 16; ++qround) {
+                // Exact disjunct/conjunct-level quantifier simplifications on `forall kept_vars pbody`:
+                //   (a) Compound equality-to-constant substitution inside sibling QF disjuncts/conjuncts:
+                //       (or (not (= e c)) P(e)) <=> (or (not (= e c)) P(c))
+                //       (and (= e c) P(e))      <=> (and (= e c) P(c))
+                //   (b) Existential shifted-slice equality elimination:
+                //       (forall v. D | (A +- concat(v[h..l], 0^k)) != B)
+                //         <=> D | extract(k-1, 0, B - A) != 0^k
+                for (int qround = 0; qround < 16; ++qround) {
                 if (term_req_ && term_req_->is_termination_requested()) throw BvTimeout{};
                 if (term_dag_size(pbody, 4096) > 4096) break;
 
@@ -1538,6 +1582,9 @@ Term* BvQuantSolver::preprocess_quant(Term* root, bool allow_func_skolem) {
                     continue;
                 }
                 break;
+                }
+                if (pbody == prev_body && kept_vars.size() == prev_nv) break;
+                if (kept_vars.empty()) break;
             }
 
             // Connected-component miniscoping (`and` / `ite` / `or`)
@@ -1725,27 +1772,94 @@ Term* BvQuantSolver::normalize_and_abstract(Term* root, bool allow_func_skolem) 
     return res;
 }
 
+BvQuantSolver::ModelUfCache BvQuantSolver::build_model_uf_cache(BvTheory& parent_bv) {
+    struct TermVecHash {
+        size_t operator()(const std::vector<Term*>& v) const noexcept {
+            size_t h = v.size() * 0x9e3779b97f4a7c15ULL;
+            for (Term* t : v) {
+                h ^= std::hash<Term*>{}(t) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            }
+            return h;
+        }
+    };
+    ModelUfCache cache;
+    const auto& tables = parent_bv.model_uf_tables();
+    cache.reserve(tables.size());
+    for (const auto& [fn, rows] : tables) {
+        ModelUfEntry entry;
+        std::unordered_set<std::vector<Term*>, TermVecHash> seen_args;
+        seen_args.reserve(rows.size() * 2 + 1);
+        for (const auto& [args, rv] : rows) {
+            if (seen_args.insert(args).second) {
+                entry.uniq.emplace_back(args, rv);
+                if (entry.uniq.size() > 512) break;
+            }
+        }
+        // Cache mode + projection / affine-delta synthesis once per function symbol per round.
+        Term* def = parent_bv.default_value_for(fn->return_sort());
+        std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> rv_freq;
+        Term* mode_val = def;
+        size_t mode_cnt = 0;
+        for (const auto& [args, rv] : entry.uniq) {
+            (void)args;
+            size_t c = ++rv_freq[rv];
+            if (c > mode_cnt ||
+                (c == mode_cnt && rv == def) ||
+                (c == mode_cnt && mode_val != def && rv->id() < mode_val->id())) {
+                mode_cnt = c;
+                mode_val = rv;
+            }
+        }
+        int proj_idx = -1;
+        size_t proj_cnt = mode_cnt;
+        bool proj_has_delta = false;
+        BigInt proj_delta(0);
+        const auto& psorts = fn->param_sorts();
+        Sort* ret_s = fn->return_sort()->real_sort();
+        for (size_t i = 0; i < psorts.size(); ++i) {
+            if (!psorts[i]->real_sort()->equals_sort(ret_s)) continue;
+            size_t id_c = 0;
+            for (const auto& [args, rv] : entry.uniq) {
+                if (i < args.size() && args[i] == rv) ++id_c;
+            }
+            if (id_c > proj_cnt) {
+                proj_cnt = id_c;
+                proj_idx = static_cast<int>(i);
+                proj_has_delta = false;
+                proj_delta = BigInt(0);
+            }
+            if (ret_s->is_bitvec_sort() && entry.uniq.size() >= 2) {
+                uint32_t w = ret_s->bitvec_width();
+                std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> dfreq;
+                for (const auto& [args, rv] : entry.uniq) {
+                    if (i >= args.size() || !args[i]->is_constant() || !rv->is_constant()) continue;
+                    FastBv fb_r = FastBv::from_bigint(rv->as_const()->rational().numerator(), w);
+                    FastBv fb_a = FastBv::from_bigint(args[i]->as_const()->rational().numerator(), w);
+                    BigInt d = fb_r.bv_sub(fb_a).to_bigint();
+                    Term* dt = bv_const_of(th_, d, w);
+                    size_t dc = ++dfreq[dt];
+                    if (dc > proj_cnt) {
+                        proj_cnt = dc;
+                        proj_idx = static_cast<int>(i);
+                        proj_has_delta = !d.is_zero();
+                        proj_delta = d;
+                    }
+                }
+            }
+        }
+        entry.mode_val = mode_val;
+        entry.proj_idx = proj_idx;
+        entry.proj_has_delta = proj_has_delta;
+        entry.proj_delta = std::move(proj_delta);
+        cache.emplace(fn, std::move(entry));
+    }
+    return cache;
+}
+
 Term* BvQuantSolver::replace_model_terms(Term* root, BvTheory& parent_bv,
+                                         const ModelUfCache& uf_cache,
                                          std::unordered_set<Term*, TermPtrHash, TermPtrEq>& u_tokens,
                                          bool& ok) {
-    const auto& tables = parent_bv.model_uf_tables();
-    std::unordered_map<FunctionSymbol*, std::vector<std::pair<std::vector<Term*>, Term*>>> uniq_tables;
-    auto get_uniq_table = [&](FunctionSymbol* fn) -> const std::vector<std::pair<std::vector<Term*>, Term*>>* {
-        auto it = tables.find(fn);
-        if (it == tables.end()) return nullptr;
-        auto uit = uniq_tables.find(fn);
-        if (uit != uniq_tables.end()) return &uit->second;
-        if (it->second.size() > 512) { ok = false; return nullptr; }
-        std::vector<std::pair<std::vector<Term*>, Term*>> uniq;
-        for (const auto& [args, rv] : it->second) {
-            bool seen = false;
-            for (const auto& [pa, _] : uniq) {
-                if (pa == args) { seen = true; break; }
-            }
-            if (!seen) uniq.emplace_back(args, rv);
-        }
-        return &uniq_tables.emplace(fn, std::move(uniq)).first->second;
-    };
     auto note_u_tokens = [&](Term* v) {
         std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
         std::vector<Term*> st{v};
@@ -1801,81 +1915,34 @@ Term* BvQuantSolver::replace_model_terms(Term* root, BvTheory& parent_bv,
         if (fn->is_uninterpreted() && app->num_params() > 0) {
             Term* def = parent_bv.default_value_for(fn->return_sort());
             note_u_tokens(def);
-            const auto* uniq = get_uniq_table(fn);
-            if (!ok) return t;
-            if (!uniq) {
+            auto uit = uf_cache.find(fn);
+            if (uit == uf_cache.end()) {
                 memo[t] = def;
                 return def;
             }
-            // Smart UF macro synthesis for MBQI:
-            //   1) Most-frequent return value (mode) as default -> constant functions converge in 1 round!
-            //   2) Projection f(..., x_i, ...) = x_i or affine offset f(..., x_i, ...) = x_i + delta
-            //      when strictly more entries agree than mode -> identity/offset Skolem functions converge in 1-2 rounds!
-            std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> rv_freq;
-            Term* mode_val = def;
-            size_t mode_cnt = 0;
-            for (const auto& [args, rv] : *uniq) {
-                (void)args;
-                size_t c = ++rv_freq[rv];
-                if (c > mode_cnt ||
-                    (c == mode_cnt && rv == def) ||
-                    (c == mode_cnt && mode_val != def && rv->id() < mode_val->id())) {
-                    mode_cnt = c;
-                    mode_val = rv;
-                }
-            }
-            int proj_idx = -1;
-            size_t proj_cnt = mode_cnt;
-            bool proj_has_delta = false;
-            BigInt proj_delta(0);
-            const auto& psorts = fn->param_sorts();
+            const ModelUfEntry& entry = uit->second;
+            if (entry.uniq.size() > 512) { ok = false; return t; }
+            const auto& uniq = entry.uniq;
+            Term* mode_val = entry.mode_val;
+            int proj_idx = entry.proj_idx;
+            bool proj_has_delta = entry.proj_has_delta;
+            const BigInt& proj_delta = entry.proj_delta;
             Sort* ret_s = fn->return_sort()->real_sort();
-            for (size_t i = 0; i < psorts.size(); ++i) {
-                if (!psorts[i]->real_sort()->equals_sort(ret_s)) continue;
-                size_t id_c = 0;
-                for (const auto& [args, rv] : *uniq) {
-                    if (i < args.size() && args[i] == rv) ++id_c;
-                }
-                if (id_c > proj_cnt) {
-                    proj_cnt = id_c;
-                    proj_idx = static_cast<int>(i);
-                    proj_has_delta = false;
-                    proj_delta = BigInt(0);
-                }
-                if (ret_s->is_bitvec_sort() && uniq->size() >= 2) {
-                    uint32_t w = ret_s->bitvec_width();
-                    std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> dfreq;
-                    for (const auto& [args, rv] : *uniq) {
-                        if (i >= args.size() || !args[i]->is_constant() || !rv->is_constant()) continue;
-                        FastBv fb_r = FastBv::from_bigint(rv->as_const()->rational().numerator(), w);
-                        FastBv fb_a = FastBv::from_bigint(args[i]->as_const()->rational().numerator(), w);
-                        BigInt d = fb_r.bv_sub(fb_a).to_bigint();
-                        Term* dt = bv_const_of(th_, d, w);
-                        size_t dc = ++dfreq[dt];
-                        if (dc > proj_cnt) {
-                            proj_cnt = dc;
-                            proj_idx = static_cast<int>(i);
-                            proj_has_delta = !d.is_zero();
-                            proj_delta = d;
-                        }
-                    }
-                }
-            }
+
             Term* chosen_def = mode_val;
-            Term* delta_term = nullptr;
             if (proj_idx >= 0) {
                 chosen_def = nps[static_cast<size_t>(proj_idx)];
                 if (proj_has_delta && ret_s->is_bitvec_sort()) {
                     uint32_t w = ret_s->bitvec_width();
-                    delta_term = bv_const_of(th_, proj_delta, w);
+                    Term* delta_term = bv_const_of(th_, proj_delta, w);
                     Sort* s2[2] = {ret_s, ret_s};
                     chosen_def = th_.term(th_.get_function(smtlib::BVADD, s2), chosen_def, delta_term);
                 }
             }
             note_u_tokens(chosen_def);
             Term* acc = chosen_def;
-            for (size_t k = uniq->size(); k > 0; --k) {
-                const auto& [args, rv] = (*uniq)[k - 1];
+            for (size_t k = uniq.size(); k > 0; --k) {
+                const auto& [args, rv] = uniq[k - 1];
                 note_u_tokens(rv);
                 for (Term* a : args) note_u_tokens(a);
                 if (proj_idx >= 0 && static_cast<size_t>(proj_idx) < args.size()) {
@@ -2558,10 +2625,87 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                 for (size_t i = 0; i < ts.size(); ++i) ts[i] = items[i].t;
             }
 
+            // Build deduplicated UF cache + macro metadata ONCE per parent SAT model round.
+            const ModelUfCache uf_cache = build_model_uf_cache(*parent_);
+            constexpr uint32_t kQuantIcValueLimit = 16;
+
             bool added_lemma = false;
             bool mbqi_complete = true;
             size_t num_satisfied = 0;
             GroundPatternIndex pat_idx;
+
+            auto try_ground_fallback = [&](size_t qidx, const QuantInfo& qi_ref) -> bool {
+                std::unordered_map<TermVariable*, Term*> sm;
+                std::vector<Term*> used_terms;
+                used_terms.reserve(qi_ref.vars.size());
+                for (TermVariable* v : qi_ref.vars) {
+                    Sort* rs = v->sort()->real_sort();
+                    auto it = ground_terms_.find(rs);
+                    if (it != ground_terms_.end() && !it->second.empty()) {
+                        Term* best = it->second[0];
+                        uint32_t best_c = sel_count_.count(best) ? sel_count_.at(best) : 0u;
+                        for (Term* c : it->second) {
+                            uint32_t cc = sel_count_.count(c) ? sel_count_.at(c) : 0u;
+                            if (cc < best_c) { best = c; best_c = cc; }
+                        }
+                        sm[v] = best;
+                        used_terms.push_back(best);
+                    } else {
+                        sm[v] = parent_->default_value_for(rs);
+                    }
+                }
+                if (emit_inst_lemma(qidx, sm)) {
+                    for (Term* ut : used_terms) ++sel_count_[ut];
+                    return true;
+                }
+                // Try rotating one variable through alternative ground terms to avoid stalling on duplicates.
+                for (TermVariable* v : qi_ref.vars) {
+                    Sort* rs = v->sort()->real_sort();
+                    auto it = ground_terms_.find(rs);
+                    if (it == ground_terms_.end()) continue;
+                    Term* orig = sm[v];
+                    size_t tried = 0;
+                    for (Term* c : it->second) {
+                        if (c == orig) continue;
+                        sm[v] = c;
+                        if (emit_inst_lemma(qidx, sm)) {
+                            ++sel_count_[c];
+                            return true;
+                        }
+                        if (++tried >= 32) break;
+                    }
+                    sm[v] = orig;
+                }
+                return false;
+            };
+
+            auto is_safe_model_term = [&](Term* mv,
+                                          const std::unordered_set<Term*, TermPtrHash, TermPtrEq>& known_u) -> bool {
+                if (!mv) return false;
+                std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
+                std::vector<Term*> st{mv};
+                while (!st.empty()) {
+                    Term* x = st.back(); st.pop_back();
+                    if (!x || !vis.insert(x).second) continue;
+                    if (x->is_constant()) continue;
+                    if (x->is_application()) {
+                        auto* xa = x->as_app();
+                        std::string_view xn = xa->function()->name();
+                        if (xa->num_params() == 0 && xa->function()->is_uninterpreted()) {
+                            if (is_u_sort(x->sort())) {
+                                if (!known_u.count(x)) return false;
+                            } else if (is_internal_bv_aux_name(xn)) {
+                                return false;
+                            }
+                            continue;
+                        }
+                        for (Term* p : xa->parameters()) st.push_back(p);
+                    } else {
+                        return false;
+                    }
+                }
+                return true;
+            };
 
             for (size_t qi_idx : active_foralls) {
                 if (term_req_ && term_req_->is_termination_requested()) return BvResult::UNKNOWN;
@@ -2580,34 +2724,20 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
 
                 const QuantInfo qi = quants_[qi_idx];
 
-                // Opaque bound variables (U / Array): ground/default instantiation only.
-                if (qi.has_opaque_bound_var) {
+                // Nested quantifiers with opaque bound vars fall back directly to ground inst.
+                if (qi.has_opaque_bound_var && qi.has_nested_quant) {
                     mbqi_complete = false;
-                    std::unordered_map<TermVariable*, Term*> sm;
-                    for (TermVariable* v : qi.vars) {
-                        Sort* rs = v->sort()->real_sort();
-                        auto it = ground_terms_.find(rs);
-                        if (it != ground_terms_.end() && !it->second.empty()) {
-                            Term* best = it->second[0];
-                            for (Term* c : it->second) {
-                                if (sel_count_[c] < sel_count_[best]) best = c;
-                            }
-                            sm[v] = best;
-                            ++sel_count_[best];
-                        } else {
-                            sm[v] = parent_->default_value_for(rs);
-                        }
-                    }
-                    if (emit_inst_lemma(qi_idx, sm)) added_lemma = true;
+                    if (try_ground_fallback(qi_idx, qi)) added_lemma = true;
                     continue;
                 }
 
-                // Exact child MBQI check (using BvQuantSolver recursively up to depth 2 if nested quants remain!)
+                // Exact child MBQI check (also enabled for Array/U bound vars when non-nested!).
                 bool model_ok = true;
                 std::unordered_set<Term*, TermPtrHash, TermPtrEq> u_tokens;
-                Term* body_model = replace_model_terms(qi.body, *parent_, u_tokens, model_ok);
+                Term* body_model = replace_model_terms(qi.body, *parent_, uf_cache, u_tokens, model_ok);
                 if (!model_ok) {
                     mbqi_complete = false;
+                    if (qi.has_opaque_bound_var && try_ground_fallback(qi_idx, qi)) added_lemma = true;
                     continue;
                 }
 
@@ -2669,73 +2799,83 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                     eval_child = [&](Term* t) { return child_qf->evaluate(t); };
                 }
 
+                // UNSAT is 100% sound even for Array/U bound vars: no assignment in any extension
+                // of parent_'s model falsifies body_model.
                 if (cres == BvResult::UNSAT) {
                     ++num_satisfied;
                     continue;
                 }
                 if (cres != BvResult::SAT) {
                     mbqi_complete = false;
-                    // For nested quantifiers where recursive MBQI timed out/was unknown, still emit ground inst!
-                    if (qi.has_nested_quant) {
-                        std::unordered_map<TermVariable*, Term*> sm;
-                        for (TermVariable* v : qi.vars) {
-                            auto it = ground_terms_.find(v->sort()->real_sort());
-                            if (it != ground_terms_.end() && !it->second.empty()) {
-                                Term* best = it->second[0];
-                                for (Term* c : it->second) if (sel_count_[c] < sel_count_[best]) best = c;
-                                sm[v] = best;
-                                ++sel_count_[best];
-                            } else {
-                                sm[v] = parent_->default_value_for(v->sort()->real_sort());
-                            }
-                        }
-                        if (emit_inst_lemma(qi_idx, sm)) added_lemma = true;
-                    }
+                    // Adaptive quant_ic_value_limit fallback for both nested and non-nested quants.
+                    if (try_ground_fallback(qi_idx, qi)) added_lemma = true;
                     continue;
                 }
 
+                uint32_t& ic_cnt = ic_inst_count_[qi.proxy];
+                ++ic_cnt;
                 std::unordered_map<TermVariable*, Term*> ce_vals;
                 std::unordered_map<TermVariable*, Term*> sym_vals;
+                std::vector<Term*> picked_gterms;
                 for (size_t k = 0; k < qi.vars.size(); ++k) {
+                    Sort* vrs = qi.vars[k]->sort()->real_sort();
                     Term* mv = eval_child(ics[k]);
-                    if (!mv) mv = parent_->default_value_for(qi.vars[k]->sort()->real_sort());
+                    if (!mv || (qi.has_opaque_bound_var && !is_bv_or_bool(vrs) &&
+                                !is_safe_model_term(mv, u_tokens))) {
+                        auto git = ground_terms_.find(vrs);
+                        if (git != ground_terms_.end() && !git->second.empty()) {
+                            Term* best = git->second[0];
+                            uint32_t best_c = sel_count_.count(best) ? sel_count_.at(best) : 0u;
+                            for (Term* c : git->second) {
+                                uint32_t cc = sel_count_.count(c) ? sel_count_.at(c) : 0u;
+                                if (cc < best_c) { best = c; best_c = cc; }
+                            }
+                            mv = best;
+                        } else {
+                            mv = parent_->default_value_for(vrs);
+                        }
+                    }
                     ce_vals[qi.vars[k]] = mv;
                     auto git = val_to_gterms.find(mv);
                     if (git != val_to_gterms.end() && !git->second.empty()) {
                         sym_vals[qi.vars[k]] = git->second.front();
-                        ++sel_count_[git->second.front()];
+                        picked_gterms.push_back(git->second.front());
                     } else {
                         sym_vals[qi.vars[k]] = mv;
                     }
                 }
 
-                // 1) Bitwuzla symbolic value matching (non-constant user/Skolem terms preferred!)
+                // 1) Symbolic value matching (non-constant user/Skolem terms preferred)
                 bool this_added = emit_inst_lemma(qi_idx, sym_vals);
+                if (this_added) {
+                    for (Term* gt : picked_gterms) ++sel_count_[gt];
+                }
 
-                // 1b) Direct Skolem constant instantiation (@bqsk_*) before derived terms (bvnot/inverter)
+                // 1b) Direct Skolem constant instantiation (@bqsk_*) before derived terms
                 if (!qi.has_nested_quant && round >= 1 && !skolem_consts_.empty()) {
                     if (emit_skolem_const_lemmas(qi_idx, qi, sym_vals)) {
                         this_added = true;
                     }
                 }
 
-                // 1c) Joint structural pattern matching (e.g., F(b)/F(a) against ma = F(@bqsk_a), delta := 0)
+                // 1c) Joint structural pattern matching
                 if (!qi.has_nested_quant && round >= 1) {
                     if (emit_joint_pattern_lemmas(qi_idx, qi, sym_vals, pat_idx)) {
                         this_added = true;
                     }
                 }
 
-                // 2) Bitwuzla BvInverter (Tables 3-7 + underdet + quant_ic_bounds + acyclic inv_deps)
-                if (!qi.has_nested_quant && round >= 1 && round <= 12) {
+                // 2) BvInverter (only for non-opaque bound vars under quant_ic_value_limit)
+                if (!qi.has_nested_quant && !qi.has_opaque_bound_var &&
+                    round >= 1 && round <= 12 && ic_cnt <= kQuantIcValueLimit) {
                     if (emit_inverter_lemmas(qi_idx, qi.body, qi.vars, ce_vals, sym_vals)) {
                         this_added = true;
                     }
                 }
 
-                // 2b) Direct & bitwise-complement matching for masked undef refinement (Alive2):
-                //     emit all direct free ground constants FIRST, then derived `(bvnot gt)` terms.
-                if (!qi.has_nested_quant && round >= 1 && bvnot_tried_quants_.insert(qi.proxy).second) {
+                // 2b) Direct & bitwise-complement matching for masked undef refinement
+                if (!qi.has_nested_quant && !qi.has_opaque_bound_var &&
+                    round >= 1 && bvnot_tried_quants_.insert(qi.proxy).second) {
                     std::unordered_map<uint32_t, std::vector<Term*>> body_bv_consts;
                     std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_t;
                     std::vector<Term*> bst{qi.body};
@@ -2796,9 +2936,12 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                     }
                 }
 
-                // 3) Fall back to concrete counterexample value if symbolic instantiation was a duplicate
+                // 3) Fall back to concrete counterexample value (or ground fallback under quant_ic_value_limit).
                 if (!this_added) {
                     this_added = emit_inst_lemma(qi_idx, ce_vals);
+                }
+                if (!this_added && (qi.has_opaque_bound_var || ic_cnt >= kQuantIcValueLimit)) {
+                    this_added = try_ground_fallback(qi_idx, qi);
                 }
 
                 if (this_added) added_lemma = true;

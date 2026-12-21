@@ -83,7 +83,18 @@ private:
     Term* normalize_and_abstract(Term* t, bool allow_func_skolem = true);
     void collect_ground_terms(Term* root, bool skip_quant_subtrees);
     void ensure_boundary_terms(uint32_t width);
+    struct ModelUfEntry {
+        std::vector<std::pair<std::vector<Term*>, Term*>> uniq;
+        Term* mode_val = nullptr;
+        int proj_idx = -1;
+        bool proj_has_delta = false;
+        BigInt proj_delta{0};
+    };
+    using ModelUfCache = std::unordered_map<FunctionSymbol*, ModelUfEntry>;
+
+    ModelUfCache build_model_uf_cache(BvTheory& parent_bv);
     Term* replace_model_terms(Term* root, BvTheory& parent_bv,
+                              const ModelUfCache& uf_cache,
                               std::unordered_set<Term*, TermPtrHash, TermPtrEq>& u_tokens,
                               bool& ok);
     bool try_finite_expand(size_t qi_idx);
@@ -127,6 +138,7 @@ private:
     std::unordered_map<Sort*, std::vector<Term*>> ground_terms_;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> ground_seen_;
     std::unordered_map<Term*, uint32_t, TermPtrHash, TermPtrEq> sel_count_;
+    std::unordered_map<Term*, uint32_t, TermPtrHash, TermPtrEq> ic_inst_count_;
     std::unordered_set<uint32_t> boundary_widths_done_;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> inv_tried_quants_;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> bvnot_tried_quants_;
