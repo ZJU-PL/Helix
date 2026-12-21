@@ -1698,9 +1698,352 @@ bool verify_bv_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::str
     return false;
 }
 
+bool verify_ite_proxy_clause(Theory& th, const std::vector<Term*>& lits,
+                             const std::vector<std::pair<Term*, Term*>>* aux_defs) {
+    if (!aux_defs || aux_defs->empty() || lits.empty() || lits.size() > 2) return false;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> proxy_to_orig;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> orig_to_proxy;
+    for (const auto& [proxy, orig] : *aux_defs) {
+        if (!proxy || !orig || !proxy->is_application()) continue;
+        auto* pa = proxy->as_app();
+        if (pa->num_params() != 0) continue;
+        std::string_view nm = pa->function()->name();
+        if (nm.empty() || nm[0] != '@') continue;
+        Term* uo = unwrap_annot(orig);
+        if (is_app_named(uo, smtlib::ABS)) continue;
+        proxy_to_orig.emplace(proxy, uo);
+        orig_to_proxy.emplace(uo, proxy);
+    }
+    if (proxy_to_orig.empty()) return false;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> lift_memo;
+    std::function<Term*(Term*, Term*)> lift_p = [&](Term* x, Term* root) -> Term* {
+        x = unwrap_annot(x);
+        if (!x) return x;
+        if (x != root) {
+            if (auto it = orig_to_proxy.find(x); it != orig_to_proxy.end()) return it->second;
+            if (auto mit = lift_memo.find(x); mit != lift_memo.end()) return mit->second;
+        }
+        if (!x->is_application() || x->as_app()->num_params() == 0) return x;
+        auto* app = x->as_app();
+        if (app->function()->name() == smtlib::MOD && app->num_params() == 2) {
+            Term* ma = unwrap_annot(app->param(0));
+            Term* mb = unwrap_annot(app->param(1));
+            if (mb && mb->is_constant() && !mb->as_const()->rational().is_zero()) {
+                Sort* is = ma->sort()->real_sort();
+                Sort* s2[2] = {is, is};
+                FunctionSymbol* div_f = th.get_function(smtlib::DIV, s2);
+                FunctionSymbol* mul_f = th.get_function(smtlib::MUL, s2);
+                FunctionSymbol* sub_f = th.get_function(smtlib::MINUS, s2);
+                if (div_f && mul_f && sub_f) {
+                    Term* la = lift_p(ma, root);
+                    Term* dv = th.term(div_f, la, mb);
+                    if (auto dit = orig_to_proxy.find(dv); dit != orig_to_proxy.end()) {
+                        dv = dit->second;
+                    } else if (la != ma) {
+                        Term* dv_raw = th.term(div_f, ma, mb);
+                        if (auto d2 = orig_to_proxy.find(dv_raw); d2 != orig_to_proxy.end()) dv = d2->second;
+                    }
+                    Term* res = th.term(sub_f, la, th.term(mul_f, mb, dv));
+                    if (x != root) lift_memo.emplace(x, res);
+                    return res;
+                }
+            }
+        }
+        bool ch = false;
+        std::vector<Term*> nps;
+        nps.reserve(app->num_params());
+        for (Term* p : app->parameters()) {
+            Term* lp = lift_p(p, root);
+            if (lp != p) ch = true;
+            nps.push_back(lp);
+        }
+        Term* res = ch ? th.term(app->function(), nps) : x;
+        if (ch && x != root) {
+            if (auto it = orig_to_proxy.find(res); it != orig_to_proxy.end()) res = it->second;
+        }
+        if (x != root) lift_memo.emplace(x, res);
+        return res;
+    };
+    auto unwrap_bool_eq = [&](Term* x) -> Term* {
+        x = unwrap_annot(x);
+        bool neg = false;
+        Term* at = strip_neg(x, neg);
+        Term *a = nullptr, *b = nullptr;
+        if (is_eq_pair(at, a, b) && a->sort()->real_sort()->is_bool_sort()) {
+            Term* ua = unwrap_annot(a);
+            Term* ub = unwrap_annot(b);
+            Term* inner = nullptr;
+            bool flip = false;
+            if (ua == th.true_term()) inner = ub;
+            else if (ub == th.true_term()) inner = ua;
+            else if (ua == th.false_term()) { inner = ub; flip = true; }
+            else if (ub == th.false_term()) { inner = ua; flip = true; }
+            if (inner) {
+                bool eff_neg = neg ^ flip;
+                return eff_neg ? th.term(th.not_fun(), inner) : inner;
+            }
+        }
+        return x;
+    };
+    auto same_lit = [&](Term* a, Term* b) -> bool {
+        a = unwrap_bool_eq(a); b = unwrap_bool_eq(b);
+        if (a == b) return true;
+        bool na = false, nb = false;
+        Term* aa = strip_neg(a, na);
+        Term* ab = strip_neg(b, nb);
+        if (na != nb) return false;
+        if (aa == ab) return true;
+        Term *xa = nullptr, *xb = nullptr, *ya = nullptr, *yb = nullptr;
+        if (is_eq_pair(aa, xa, xb) && is_eq_pair(ab, ya, yb)) {
+            return (xa == ya && xb == yb) || (xa == yb && xb == ya);
+        }
+        return false;
+    };
+    auto check_eq = [&](Term* eq_lit, Term* cond_lit) -> bool {
+        bool eneg = false;
+        Term* eat = strip_neg(eq_lit, eneg);
+        Term *ea = nullptr, *eb = nullptr;
+        if (eneg || !is_eq_pair(eat, ea, eb)) return false;
+        auto try_dir = [&](Term* p, Term* val) -> bool {
+            auto it = proxy_to_orig.find(unwrap_annot(p));
+            if (it == proxy_to_orig.end()) return false;
+            Term* orig = it->second;
+            if (!is_app_named(orig, smtlib::ITE) || orig->as_app()->num_params() != 3) return false;
+            Term* c_raw = unwrap_annot(orig->as_app()->param(0));
+            Term* t_raw = unwrap_annot(orig->as_app()->param(1));
+            Term* e_raw = unwrap_annot(orig->as_app()->param(2));
+            Term* t_lift = lift_p(t_raw, orig);
+            Term* e_lift = lift_p(e_raw, orig);
+            // Handle `mod` expansion equivalence inside `=` / `distinct` / Bool atoms via `lift_p`.
+            auto norm_struct = [&](auto&& self, Term* t) -> Term* {
+                t = unwrap_annot(t);
+                if (!t || !t->is_application()) return t;
+                auto* ap = t->as_app();
+                if (ap->num_params() == 0) return t;
+                if (ap->function()->name() == smtlib::TO_REAL && ap->num_params() == 1) {
+                    Term* inner = self(self, ap->param(0));
+                    if (inner->sort()->real_sort()->is_int_sort()) return inner;
+                }
+                std::vector<Term*> ps;
+                ps.reserve(ap->num_params());
+                bool ch = false;
+                for (Term* p : ap->parameters()) {
+                    Term* lp = self(self, p);
+                    if (lp != p) ch = true;
+                    ps.push_back(lp);
+                }
+                if (is_app_named(t, smtlib::EQUALS) && ps.size() == 2 && ps[1]->id() < ps[0]->id()) {
+                    std::swap(ps[0], ps[1]); ch = true;
+                }
+                if (is_app_named(t, smtlib::DISTINCT) && ps.size() == 2 && ps[1]->id() < ps[0]->id()) {
+                    std::swap(ps[0], ps[1]); ch = true;
+                }
+                if (is_app_named(t, smtlib::PLUS) || is_app_named(t, smtlib::MINUS) ||
+                    is_app_named(t, smtlib::MUL) || is_app_named(t, smtlib::TO_REAL)) {
+                    if (t->sort()->real_sort()->is_numeric_sort()) {
+                        SMTAffineTerm af = SMTAffineTerm::from_term(ch ? th.term(ap->function(), ps) : t);
+                        if (af.summands().size() <= 8) return af.to_term(th, t->sort()->real_sort());
+                    }
+                }
+                return ch ? th.term(ap->function(), ps) : t;
+            };
+            bool match_t = (unwrap_annot(val) == t_lift || unwrap_annot(val) == t_raw);
+            bool match_e = (unwrap_annot(val) == e_lift || unwrap_annot(val) == e_raw);
+            if (!match_t || !match_e) {
+                Term* nv = norm_struct(norm_struct, val);
+                if (!match_t && nv == norm_struct(norm_struct, t_lift)) match_t = true;
+                if (!match_e && nv == norm_struct(norm_struct, e_lift)) match_e = true;
+            }
+            if (!match_t && !match_e) return false;
+            if (!cond_lit) {
+                if (c_raw == th.true_term() && match_t) return true;
+                if (c_raw == th.false_term() && match_e) return true;
+                Term *ca = nullptr, *cb = nullptr;
+                if (is_eq_pair(c_raw, ca, cb) && unwrap_annot(ca) == unwrap_annot(cb) && match_t) return true;
+                if (is_app_named(c_raw, smtlib::DISTINCT) && c_raw->as_app()->num_params() == 2 &&
+                    unwrap_annot(c_raw->as_app()->param(0)) == unwrap_annot(c_raw->as_app()->param(1)) && match_e) return true;
+                if ((is_app_named(c_raw, smtlib::LT) || is_app_named(c_raw, smtlib::GT)) &&
+                    c_raw->as_app()->num_params() == 2 &&
+                    unwrap_annot(c_raw->as_app()->param(0)) == unwrap_annot(c_raw->as_app()->param(1)) && match_e) return true;
+                if ((is_app_named(c_raw, smtlib::LEQ) || is_app_named(c_raw, smtlib::GEQ)) &&
+                    c_raw->as_app()->num_params() == 2 &&
+                    unwrap_annot(c_raw->as_app()->param(0)) == unwrap_annot(c_raw->as_app()->param(1)) && match_t) return true;
+                // Constant-evaluated equality/inequality (including `mod`/`div` constants).
+                auto eval_const_int = [](auto&& self, Term* e, Rational& out) -> bool {
+                    e = unwrap_annot(e);
+                    if (!e) return false;
+                    if (e->is_constant()) { out = e->as_const()->rational(); return true; }
+                    if (!e->is_application()) return false;
+                    auto* ap = e->as_app();
+                    std::string_view fn = ap->function()->name();
+                    if (ap->num_params() == 2) {
+                        Rational r0, r1;
+                        if (!self(self, ap->param(0), r0) || !self(self, ap->param(1), r1)) return false;
+                        if (fn == smtlib::PLUS) { out = r0.add(r1); return true; }
+                        if (fn == smtlib::MINUS) { out = r0.sub(r1); return true; }
+                        if (fn == smtlib::MUL) { out = r0.mul(r1); return true; }
+                        if (fn == smtlib::DIV && r0.is_integral() && r1.is_integral() && !r1.is_zero()) {
+                            Rational q = r0.div(r1);
+                            out = r1.signum() > 0 ? q.floor() : q.ceil();
+                            return true;
+                        }
+                        if (fn == smtlib::MOD && r0.is_integral() && r1.is_integral() && !r1.is_zero()) {
+                            Rational q = r0.div(r1);
+                            q = r1.signum() > 0 ? q.floor() : q.ceil();
+                            out = r0.sub(q.mul(r1));
+                            return true;
+                        }
+                    } else if (ap->num_params() == 1 && fn == smtlib::MINUS) {
+                        Rational r0;
+                        if (!self(self, ap->param(0), r0)) return false;
+                        out = r0.negate();
+                        return true;
+                    }
+                    return false;
+                };
+                if (is_eq_pair(c_raw, ca, cb)) {
+                    Rational r0, r1;
+                    if (eval_const_int(eval_const_int, ca, r0) && eval_const_int(eval_const_int, cb, r1)) {
+                        if ((r0 == r1 && match_t) || (r0 != r1 && match_e)) return true;
+                    }
+                }
+                if (is_app_named(c_raw, smtlib::LEQ) || is_app_named(c_raw, smtlib::LT) ||
+                    is_app_named(c_raw, smtlib::GEQ) || is_app_named(c_raw, smtlib::GT)) {
+                    Rational r0, r1;
+                    if (eval_const_int(eval_const_int, c_raw->as_app()->param(0), r0) &&
+                        eval_const_int(eval_const_int, c_raw->as_app()->param(1), r1)) {
+                        std::string_view fn = c_raw->as_app()->function()->name();
+                        bool cv = (fn == smtlib::LEQ) ? (r0 <= r1) :
+                                  (fn == smtlib::LT)  ? (r0 < r1) :
+                                  (fn == smtlib::GEQ) ? (r0 >= r1) : (r0 > r1);
+                        if ((cv && match_t) || (!cv && match_e)) return true;
+                    }
+                }
+                return false;
+            }
+            Term* c_lift = lift_p(c_raw, orig);
+            Term* nc_raw = th.term(th.not_fun(), c_raw);
+            Term* nc_lift = th.term(th.not_fun(), c_lift);
+            if (match_t && (same_lit(cond_lit, nc_raw) || same_lit(cond_lit, nc_lift))) return true;
+            if (match_e && (same_lit(cond_lit, c_raw) || same_lit(cond_lit, c_lift))) return true;
+            // Handle arithmetic comparison normalization (<, <=, >, >=, integer unit-gap, negated).
+            auto to_le_aff = [&](Term* lit, SMTAffineTerm& out_aff, bool& out_strict, bool& out_int) -> bool {
+                lit = unwrap_bool_eq(lit);
+                bool neg = false;
+                Term* at = strip_neg(lit, neg);
+                if (!at || !at->is_application() || at->as_app()->num_params() != 2) return false;
+                std::string_view fn = at->as_app()->function()->name();
+                if (fn != smtlib::LEQ && fn != smtlib::LT && fn != smtlib::GEQ && fn != smtlib::GT) return false;
+                Term* p0 = norm_struct(norm_struct, at->as_app()->param(0));
+                Term* p1 = norm_struct(norm_struct, at->as_app()->param(1));
+                out_int = p0->sort()->real_sort()->is_int_sort() && p1->sort()->real_sort()->is_int_sort();
+                bool flip = (fn == smtlib::GEQ || fn == smtlib::GT) ^ neg;
+                bool strict = (fn == smtlib::LT || fn == smtlib::GT) ^ neg;
+                out_aff = SMTAffineTerm::from_term(flip ? p1 : p0);
+                out_aff.add(Rational::mone(), SMTAffineTerm::from_term(flip ? p0 : p1));
+                if (strict && out_int) {
+                    out_aff.add(Rational::one());
+                    strict = false;
+                }
+                out_strict = strict;
+                return true;
+            };
+            {
+                SMTAffineTerm a_cond, a_c;
+                bool s_cond = false, s_c = false, i_cond = false, i_c = false;
+                auto strip_to_real = [&](const SMTAffineTerm& in) -> SMTAffineTerm {
+                    SMTAffineTerm out(in.constant());
+                    for (const auto& se : in.summands()) {
+                        Term* k = unwrap_annot(se.key);
+                        if (is_app_named(k, smtlib::TO_REAL) && k->as_app()->num_params() == 1) {
+                            k = unwrap_annot(k->as_app()->param(0));
+                        }
+                        out.add(se.value, k);
+                    }
+                    return out;
+                };
+                auto all_int_valued = [](const SMTAffineTerm& af) {
+                    for (const auto& se : af.summands()) {
+                        Term* k = unwrap_annot(se.key);
+                        if (!k || !k->sort()->real_sort()->is_int_sort() || !se.value.is_integral()) return false;
+                    }
+                    return af.constant().is_integral();
+                };
+                auto same_ineq = [&](const SMTAffineTerm& a1, bool s1, bool i1,
+                                     const SMTAffineTerm& a2, bool s2, bool i2) -> bool {
+                    if (s1 == s2 && a1 == a2) return true;
+                    SMTAffineTerm b1 = strip_to_real(a1);
+                    SMTAffineTerm b2 = strip_to_real(a2);
+                    if (s1 && all_int_valued(b1)) { b1.add(Rational::one()); s1 = false; }
+                    if (s2 && all_int_valued(b2)) { b2.add(Rational::one()); s2 = false; }
+                    if (s1 == s2 && b1 == b2) return true;
+                    if (b1.summands().empty() || b1.summands().size() != b2.summands().size()) return false;
+                    auto e0 = *b1.summands().begin();
+                    auto* p2 = b2.summands().find_ptr(e0.key);
+                    if (!p2 || e0.value.is_zero() || p2->is_zero()) return false;
+                    Rational g = p2->div(e0.value); // b2 = g * b1
+                    if (g.signum() <= 0) return false;
+                    for (const auto& se : b1.summands()) {
+                        auto* q = b2.summands().find_ptr(se.key);
+                        if (!q || *q != g.mul(se.value)) return false;
+                    }
+                    if (s1 == s2 && b2.constant() == g.mul(b1.constant())) return true;
+                    // Exact integer GCD equivalence: for integer-valued linear combination S and integer g > 0,
+                    // `g*S <= -c2` iff `S <= floor(-c2 / g)`.
+                    if (!s1 && !s2 && all_int_valued(b1) && all_int_valued(b2) && (i1 || i2)) {
+                        if (g.is_integral() && b1.constant().negate() == b2.constant().negate().div(g).floor()) return true;
+                        Rational inv = Rational::one().div(g);
+                        if (inv.is_integral() && b2.constant().negate() == b1.constant().negate().div(inv).floor()) return true;
+                    }
+                    return false;
+                };
+                if (to_le_aff(cond_lit, a_cond, s_cond, i_cond)) {
+                    Term* expect_t = nc_raw;
+                    Term* expect_e = c_raw;
+                    if (match_t && to_le_aff(expect_t, a_c, s_c, i_c) && same_ineq(a_cond, s_cond, i_cond, a_c, s_c, i_c)) return true;
+                    if (match_e && to_le_aff(expect_e, a_c, s_c, i_c) && same_ineq(a_cond, s_cond, i_cond, a_c, s_c, i_c)) return true;
+                    if (match_t && to_le_aff(nc_lift, a_c, s_c, i_c) && same_ineq(a_cond, s_cond, i_cond, a_c, s_c, i_c)) return true;
+                    if (match_e && to_le_aff(c_lift, a_c, s_c, i_c) && same_ineq(a_cond, s_cond, i_cond, a_c, s_c, i_c)) return true;
+                }
+            }
+            {
+                Term* u_cond = norm_struct(norm_struct, cond_lit);
+                Term* u_t = norm_struct(norm_struct, nc_lift);
+                Term* u_e = norm_struct(norm_struct, c_lift);
+                if (match_t && same_lit(u_cond, u_t)) return true;
+                if (match_e && same_lit(u_cond, u_e)) return true;
+                // Numeric equality guard equivalence up to linear rearrangement and sign.
+                auto same_num_eq = [&](Term* l1, Term* l2) -> bool {
+                    bool n1 = false, n2 = false;
+                    Term* a1 = strip_neg(unwrap_bool_eq(l1), n1);
+                    Term* a2 = strip_neg(unwrap_bool_eq(l2), n2);
+                    if (n1 != n2) return false;
+                    Term *x1 = nullptr, *y1 = nullptr, *x2 = nullptr, *y2 = nullptr;
+                    if (!is_eq_pair(a1, x1, y1) || !is_eq_pair(a2, x2, y2)) return false;
+                    if (!x1->sort()->real_sort()->is_numeric_sort() || !x2->sort()->real_sort()->is_numeric_sort()) return false;
+                    SMTAffineTerm d1 = SMTAffineTerm::from_term(x1);
+                    d1.add(Rational::mone(), SMTAffineTerm::from_term(y1));
+                    SMTAffineTerm d2 = SMTAffineTerm::from_term(x2);
+                    d2.add(Rational::mone(), SMTAffineTerm::from_term(y2));
+                    if (d1 == d2) return true;
+                    d2.mul(Rational::mone());
+                    return d1 == d2;
+                };
+                if (match_t && same_num_eq(u_cond, u_t)) return true;
+                if (match_e && same_num_eq(u_cond, u_e)) return true;
+            }
+            return false;
+        };
+        return try_dir(ea, eb) || try_dir(eb, ea);
+    };
+    if (lits.size() == 1) return check_eq(lits[0], nullptr);
+    return check_eq(lits[0], lits[1]) || check_eq(lits[1], lits[0]);
+}
+
 bool verify_axiom(Theory& th, ResoluteRule rule, const std::string& param,
                   const std::vector<Term*>& lits, std::string& out_error,
-                  ResoluteStats* stats, bool allow_oracle) {
+                  ResoluteStats* stats, bool allow_oracle,
+                  const std::vector<std::pair<Term*, Term*>>* aux_defs) {
     if (rule == ResoluteRule::ORACLE) {
         if (!allow_oracle) {
             out_error = "Disallowed :oracle rule encountered in strict Resolute check";
@@ -1764,6 +2107,9 @@ bool verify_axiom(Theory& th, ResoluteRule rule, const std::string& param,
         case ResoluteRule::DISTINCT_MINUS:
         case ResoluteRule::ITE1:
         case ResoluteRule::ITE2:
+            if (verify_ite_proxy_clause(th, lits, aux_defs)) return ok();
+            if (!verify_core_axiom(th, rule, lits, out_error)) return false;
+            return ok();
         case ResoluteRule::EXPAND:
         case ResoluteRule::DEL_ANNOT:
         case ResoluteRule::FORALL_PLUS:
@@ -2302,7 +2648,8 @@ bool ResoluteChecker::check(Theory& th,
                             Term* proof_term,
                             std::string& out_error,
                             ResoluteStats* out_stats,
-                            bool allow_oracle) {
+                            bool allow_oracle,
+                            const std::vector<std::pair<Term*, Term*>>* aux_defs) {
     if (!proof_term) {
         out_error = "Null Resolute proof term";
         return false;
@@ -2386,7 +2733,7 @@ bool ResoluteChecker::check(Theory& th,
             }
             leaf_raw[node] = norm_lit_term(th, arg);
             std::vector<Term*> lits = extract_clause_lits(th, arg);
-            if (!verify_axiom(th, rule, param, lits, out_error, out_stats, allow_oracle)) {
+            if (!verify_axiom(th, rule, param, lits, out_error, out_stats, allow_oracle, aux_defs)) {
                 return false;
             }
             memo[node] = std::move(lits);

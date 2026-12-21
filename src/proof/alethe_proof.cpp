@@ -2679,6 +2679,106 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     ++stats.resolution_steps;
                     return s_sym;
                 }
+                if (ps.size() >= 3 && !ps[0]->sort()->real_sort()->is_bool_sort()) {
+                    // (cl (distinct x_0 ... x_{n-1}) (= x_0 x_1) ... (= x_{n-2} x_{n-1}))
+                    std::vector<Term*> neqs;
+                    std::vector<Term*> eqs;
+                    neqs.reserve(ps.size() * (ps.size() - 1) / 2);
+                    eqs.reserve(ps.size() * (ps.size() - 1) / 2);
+                    for (size_t i = 0; i < ps.size(); ++i) {
+                        for (size_t j = i + 1; j < ps.size(); ++j) {
+                            Term* eq_ij = raw_eq(th, ps[i], ps[j]);
+                            eqs.push_back(eq_ij);
+                            neqs.push_back(th.term(th.not_fun(), eq_ij));
+                        }
+                    }
+                    // Verify every required pairwise equality is present in `lits` (same or flipped direction).
+                    std::vector<Term*> matched_target(eqs.size(), nullptr);
+                    std::vector<bool> flipped(eqs.size(), false);
+                    bool all_matched = true;
+                    for (size_t m = 0; m < eqs.size(); ++m) {
+                        Term *ea = nullptr, *eb = nullptr;
+                        is_eq_pair(eqs[m], ea, eb);
+                        bool found = false;
+                        for (size_t li = 0; li < lits.size(); ++li) {
+                            if (li == k) continue;
+                            Term* cand = unwrap_annot(lits[li]);
+                            bool cneg = false;
+                            Term* cat = strip_neg(cand, cneg);
+                            Term *oa = nullptr, *ob = nullptr;
+                            if (cneg || !is_eq_pair(cat, oa, ob)) continue;
+                            if (oa == ea && ob == eb) {
+                                matched_target[m] = cand; flipped[m] = false; found = true; break;
+                            }
+                            if (oa == eb && ob == ea) {
+                                matched_target[m] = cand; flipped[m] = true; found = true; break;
+                            }
+                        }
+                        if (!found) { all_matched = false; break; }
+                    }
+                    if (!all_matched || neqs.size() < 3) continue;
+                    Term* and_rhs = th.term(th.and_fun(), neqs);
+                    Term* def_eq = th.mk_eq(d_atom, and_rhs);
+                    std::string s_def = "t" + std::to_string(next_t++);
+                    std::string s_ep = "t" + std::to_string(next_t++);
+                    std::string s_imp = "t" + std::to_string(next_t++);
+                    step_buf << "(step " << s_def << " " << fmt_clause({def_eq}) << " :rule distinct_elim)\n";
+                    step_buf << "(step " << s_ep << " (cl " << fmt_term(neg_norm_lit(th, def_eq))
+                             << " " << fmt_term(d_atom) << " " << fmt_term(th.term(th.not_fun(), and_rhs))
+                             << ") :rule equiv_pos1)\n";
+                    step_buf << "(step " << s_imp << " (cl " << fmt_term(d_atom) << " "
+                             << fmt_term(th.term(th.not_fun(), and_rhs))
+                             << ") :rule resolution :premises (" << s_ep << " " << s_def << "))\n";
+                    stats.total_steps += 3;
+                    stats.verified_rules += 2;
+                    ++stats.resolution_steps;
+                    std::vector<Term*> na_lits;
+                    na_lits.reserve(neqs.size() + 1);
+                    na_lits.push_back(and_rhs);
+                    std::vector<Term*> cur_lits;
+                    cur_lits.reserve(neqs.size() + 1);
+                    cur_lits.push_back(d_atom);
+                    for (Term* nq : neqs) {
+                        Term* nn = th.term(th.not_fun(), nq);
+                        na_lits.push_back(nn);
+                        cur_lits.push_back(nn);
+                    }
+                    std::string s_na = "t" + std::to_string(next_t++);
+                    std::string cur_id = "t" + std::to_string(next_t++);
+                    step_buf << "(step " << s_na << " " << fmt_clause(na_lits) << " :rule and_neg)\n";
+                    step_buf << "(step " << cur_id << " " << fmt_clause(cur_lits)
+                             << " :rule resolution :premises (" << s_imp << " " << s_na << "))\n";
+                    stats.total_steps += 2;
+                    ++stats.verified_rules;
+                    ++stats.resolution_steps;
+                    for (size_t m = 0; m < eqs.size(); ++m) {
+                        Term* nn = th.term(th.not_fun(), neqs[m]);
+                        Term* nnn = th.term(th.not_fun(), nn);
+                        std::string s_nn = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << s_nn << " (cl " << fmt_term(nnn) << " " << fmt_term(eqs[m])
+                                 << ") :rule not_not)\n";
+                        cur_lits[1 + m] = eqs[m];
+                        std::string s_r = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << s_r << " " << fmt_clause(cur_lits)
+                                 << " :rule resolution :premises (" << cur_id << " " << s_nn << "))\n";
+                        stats.total_steps += 2;
+                        ++stats.verified_rules;
+                        ++stats.resolution_steps;
+                        cur_id = std::move(s_r);
+                        if (flipped[m]) {
+                            std::string ebr = emit_eq_symm_bridge(eqs[m], matched_target[m]);
+                            if (ebr.empty()) { cur_id.clear(); break; }
+                            cur_lits[1 + m] = matched_target[m];
+                            std::string s_sym = "t" + std::to_string(next_t++);
+                            step_buf << "(step " << s_sym << " " << fmt_clause(cur_lits)
+                                     << " :rule resolution :premises (" << cur_id << " " << ebr << "))\n";
+                            ++stats.total_steps;
+                            ++stats.resolution_steps;
+                            cur_id = std::move(s_sym);
+                        }
+                    }
+                    if (!cur_id.empty()) return cur_id;
+                }
             }
         }
         return {};
@@ -3972,11 +4072,52 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     Term* t = lift_proxies(unwrap_annot(orig->as_app()->param(1)), orig);
                     Term* e = lift_proxies(unwrap_annot(orig->as_app()->param(2)), orig);
                     std::string base_id;
+                    Term *ca = nullptr, *cb = nullptr;
                     if ((c_raw == th.true_term() && rhs == t) || (c_raw == th.false_term() && rhs == e)) {
                         Term* eq_pr = raw_eq(th, p, rhs);
                         base_id = "t" + std::to_string(next_t++);
                         step_buf << "(step " << base_id << " (cl " << fmt_term(eq_pr) << ") :rule ite_simplify)\n";
                         ++stats.total_steps; ++stats.verified_rules;
+                    } else if (rhs == t && is_eq_pair(c_raw, ca, cb) && unwrap_annot(ca) == unwrap_annot(cb)) {
+                        Term* c = lift_proxies(c_raw, orig);
+                        Term* eq_pr = raw_eq(th, p, rhs);
+                        std::string s_c = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << s_c << " (cl " << fmt_term(c) << ") :rule eq_reflexive)\n";
+                        ++stats.total_steps; ++stats.verified_rules;
+                        std::string s_br = emit_ite_branch_core(p, orig, c, t, e, rhs, true);
+                        base_id = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << base_id << " (cl " << fmt_term(eq_pr)
+                                 << ") :rule resolution :premises (" << s_br << " " << s_c << "))\n";
+                        ++stats.total_steps; ++stats.resolution_steps;
+                    } else if (rhs == e && is_app_named(c_raw, smtlib::DISTINCT) &&
+                               c_raw->as_app()->num_params() == 2 &&
+                               unwrap_annot(c_raw->as_app()->param(0)) == unwrap_annot(c_raw->as_app()->param(1))) {
+                        Term* c = lift_proxies(c_raw, orig);
+                        Term* x = unwrap_annot(c->as_app()->param(0));
+                        Term* eq_xx = raw_eq(th, x, x);
+                        Term* neq_xx = th.term(th.not_fun(), eq_xx);
+                        Term* def_eq = th.mk_eq(c, neq_xx);
+                        Term* eq_pr = raw_eq(th, p, rhs);
+                        std::string s_def = "t" + std::to_string(next_t++);
+                        std::string s_ep = "t" + std::to_string(next_t++);
+                        std::string s_imp = "t" + std::to_string(next_t++);
+                        std::string s_r = "t" + std::to_string(next_t++);
+                        std::string s_c = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << s_def << " (cl " << fmt_term(def_eq) << ") :rule distinct_elim)\n";
+                        step_buf << "(step " << s_ep << " (cl " << fmt_term(neg_norm_lit(th, def_eq))
+                                 << " " << fmt_term(th.term(th.not_fun(), c)) << " " << fmt_term(neq_xx)
+                                 << ") :rule equiv_pos2)\n";
+                        step_buf << "(step " << s_imp << " (cl " << fmt_term(th.term(th.not_fun(), c)) << " "
+                                 << fmt_term(neq_xx) << ") :rule resolution :premises (" << s_ep << " " << s_def << "))\n";
+                        step_buf << "(step " << s_r << " (cl " << fmt_term(eq_xx) << ") :rule eq_reflexive)\n";
+                        step_buf << "(step " << s_c << " (cl " << fmt_term(th.term(th.not_fun(), c))
+                                 << ") :rule resolution :premises (" << s_imp << " " << s_r << "))\n";
+                        stats.total_steps += 5; stats.verified_rules += 3; stats.resolution_steps += 2;
+                        std::string s_br = emit_ite_branch_core(p, orig, c, t, e, rhs, false);
+                        base_id = "t" + std::to_string(next_t++);
+                        step_buf << "(step " << base_id << " (cl " << fmt_term(eq_pr)
+                                 << ") :rule resolution :premises (" << s_br << " " << s_c << "))\n";
+                        ++stats.total_steps; ++stats.resolution_steps;
                     } else {
                         Term* c = lift_proxies(c_raw, orig);
                         Term* not_c = th.term(th.not_fun(), c);
@@ -4735,6 +4876,14 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     }
                 }
             }
+            if (emitted_id.empty() &&
+                (rule == ResoluteRule::ITE1 || rule == ResoluteRule::ITE2 || rule == ResoluteRule::ORACLE)) {
+                std::vector<Term*> raw_l = extract_raw_clause_lits(th, arg);
+                if (std::string ite_id = try_emit_internal_axiom(raw_l); !ite_id.empty()) {
+                    emitted_id = std::move(ite_id);
+                    node_emitted_lits = std::move(raw_l);
+                }
+            }
             if (emitted_id.empty() && lits.size() == 2 &&
                 (rule == ResoluteRule::NOT_PLUS || rule == ResoluteRule::NOT_MINUS ||
                  rule == ResoluteRule::SYMM || rule == ResoluteRule::CONG ||
@@ -4989,7 +5138,8 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             if (rule == ResoluteRule::CONG || rule == ResoluteRule::TRANS ||
                 rule == ResoluteRule::SYMM || rule == ResoluteRule::REFL ||
                 rule == ResoluteRule::NOT_MINUS || rule == ResoluteRule::DISTINCT_MINUS ||
-                rule == ResoluteRule::SELECTSTORE2) {
+                rule == ResoluteRule::SELECTSTORE2 || rule == ResoluteRule::ITE1 ||
+                rule == ResoluteRule::ITE2 || rule == ResoluteRule::ORACLE) {
                 // Keep exact oriented/double-negated raw literals in `emitted_raw_lits`,
                 // while indexing normalized literals in `emitted_lits` for resolution matching.
                 std::vector<Term*> normed;

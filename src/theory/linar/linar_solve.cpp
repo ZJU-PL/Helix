@@ -2342,7 +2342,7 @@ bool LinArSolve::generate_hnf_cut() {
     if (cut_lit.is_null() || !engine_.is_undecided(cut_lit)) return false;
 
     ++num_cuts_;
-    auto* ann = engine_.own_annotation<LAAnnotation>(ur.tight ? "HNFCut" : "HNFBranch");
+    auto* ann = engine_.own_annotation<TautologyAnnotation>("excludedMiddle");
     engine_.add_formula_clause({cut_lit, cut_lit.negate()}, ann);
     suggested_lit_ = cut_lit;
     return true;
@@ -2423,7 +2423,7 @@ Clause* LinArSolve::check_integer_feasibility() {
             BoundConstraint* bc = get_or_create_var_bound(v, InfinitesimalNumber(fl, 0));
             if (engine_.is_undecided(bc->get_pos_lit())) {
                 ++num_cuts_;
-                auto* ann = engine_.own_annotation<LAAnnotation>("BranchCut");
+                auto* ann = engine_.own_annotation<TautologyAnnotation>("excludedMiddle");
                 engine_.add_formula_clause({bc->get_pos_lit(), bc->get_neg_lit()}, ann);
                 return nullptr;
             }
@@ -2438,7 +2438,7 @@ Clause* LinArSolve::check_integer_feasibility() {
                 BoundConstraint* bc2 = get_or_create_var_bound(v, InfinitesimalNumber(fl2, 0));
                 if (engine_.is_undecided(bc2->get_pos_lit())) {
                     ++num_cuts_;
-                    auto* ann = engine_.own_annotation<LAAnnotation>("BranchCut");
+                    auto* ann = engine_.own_annotation<TautologyAnnotation>("excludedMiddle");
                     engine_.add_formula_clause({bc2->get_pos_lit(), bc2->get_neg_lit()}, ann);
                     return nullptr;
                 }
@@ -2448,7 +2448,7 @@ Clause* LinArSolve::check_integer_feasibility() {
                                     (ub.is_finite() && v->value.compare_to(ub) > 0))) {
                     return make_row_conflict(rows_[v->basic_row], v->value.compare_to(lb) < 0);
                 }
-                auto* ann = engine_.own_annotation<LAAnnotation>("BranchCut");
+                auto* ann = engine_.own_annotation<TautologyAnnotation>("excludedMiddle");
                 engine_.add_formula_clause({bc2->get_pos_lit(), bc2->get_neg_lit()}, ann);
                 return nullptr;
             }

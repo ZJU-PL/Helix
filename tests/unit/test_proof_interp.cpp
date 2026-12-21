@@ -982,6 +982,69 @@ static void test_root_resolute_dag_rpi_gcd_and_array_strictness() {
             "Bogus :extdiff must be rejected");
     }
 
+    // 5) 3-arg :distinct+ Alethe lowering + strict @ite.* proxy verification.
+    {
+        DefaultLogger logger;
+        OptionMap opts(logger, true);
+        opts.set(":produce-proofs", true);
+        opts.set(":proof-level", std::string("FULL"));
+        opts.set(":proof-format", std::string("alethe"));
+        HelixSolver hs(opts);
+        std::string smt =
+            "(set-logic ALL)\n"
+            "(declare-sort U 0)\n"
+            "(declare-fun x () U) (declare-fun y () U) (declare-fun z () U)\n"
+            "(assert (not (distinct x y z)))\n"
+            "(assert (not (= x y))) (assert (not (= x z))) (assert (not (= y z)))\n"
+            "(check-sat)\n";
+        std::ostringstream dummy;
+        SMTLIB2Parser parser(hs, opts, dummy);
+        chk(parser.parse_string(smt) == 0, "parse 3-arg distinct");
+        Term* pf = hs.get_proof();
+        std::string err;
+        ResoluteStats rst;
+        const auto actx = hs.alethe_export_context();
+        chk(ProofEngine::check_resolute_proof(hs.theory(), pf, err, &rst, false, &actx.aux_defs),
+            ("3-arg distinct Resolute strict check: " + err).c_str());
+        AletheStats ast;
+        std::string al = AletheProof::export_from_resolute(hs.theory(), pf, &ast, &actx);
+        chk(AletheProof::check(al, err, &ast, false) && ast.hole_steps == 0,
+            ("3-arg distinct Alethe strict check: " + err).c_str());
+
+        // Bogus non-Boolean @ite proxy equality must be rejected by ResoluteChecker.
+        Theory& th = hs.theory();
+        Sort* is = th.int_sort();
+        Sort* bs = th.bool_sort();
+        FunctionSymbol* p_fn = th.get_or_create_fresh_aux_fun("@ite.99", {}, is);
+        FunctionSymbol* c_fn = th.declare_fun("cond_it", {}, bs);
+        Term* p_t = th.term(p_fn);
+        Term* c_t = th.term(c_fn);
+        Term* orig_ite = th.mk_ite(c_t, th.constant(Rational::one(), is), th.constant(Rational::zero(), is));
+        std::vector<std::pair<Term*, Term*>> defs{{p_t, orig_ite}};
+        Sort* p1[1] = {bs};
+        FunctionSymbol* f_ax = th.get_or_create_instantiated_fun("axiom", {}, p1, bs, FunctionSymbol::INTERNAL);
+        std::vector<Annotation> anns(1);
+        anns[0].key = th.intern_string(":ite1");
+        anns[0].value = std::monostate{};
+        Sort* p3[3] = {bs, bs, bs};
+        FunctionSymbol* f_as = th.get_or_create_instantiated_fun("assume", {}, p1, bs, FunctionSymbol::INTERNAL);
+        FunctionSymbol* f_rs = th.get_or_create_instantiated_fun("res", {}, p3, bs, FunctionSymbol::INTERNAL);
+        Term* eq_bad = th.mk_eq(p_t, th.constant(Rational::value_of(2, 1), is));
+        Term* eq_good = th.mk_eq(p_t, th.constant(Rational::one(), is));
+        Term* bad_ite = th.term(f_ax, th.annotated_term(anns, th.mk_or(th.term(th.not_fun(), c_t), eq_bad)));
+        Term* bad_root = th.term(f_rs, eq_bad,
+                                 th.term(f_rs, c_t, th.term(f_as, c_t), bad_ite),
+                                 th.term(f_as, th.term(th.not_fun(), eq_bad)));
+        chk(!ProofEngine::check_resolute_proof(th, bad_root, err, nullptr, false, &defs),
+            "Bogus @ite proxy value must be rejected");
+        Term* good_ite = th.term(f_ax, th.annotated_term(anns, th.mk_or(th.term(th.not_fun(), c_t), eq_good)));
+        Term* good_root = th.term(f_rs, eq_good,
+                                  th.term(f_rs, c_t, th.term(f_as, c_t), good_ite),
+                                  th.term(f_as, th.term(th.not_fun(), eq_good)));
+        chk(ProofEngine::check_resolute_proof(th, good_root, err, nullptr, false, &defs),
+            ("Valid @ite proxy branch must pass: " + err).c_str());
+    }
+
     std::cout << "[PASS] test_root_resolute_dag_rpi_gcd_and_array_strictness\n";
 }
 

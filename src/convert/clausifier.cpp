@@ -720,8 +720,8 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
         Term* else_t = lift_term_ites_and_aux(app->param(2), source);
         Literal eq_t = encode_eq(p, then_t, source);
         Literal eq_e = encode_eq(p, else_t, source);
-        add_clause({c_lit.negate(), eq_t}, source, t);
-        add_clause({c_lit, eq_e}, source, t);
+        add_taut_clause({c_lit.negate(), eq_t}, source, t, "ite1");
+        add_taut_clause({c_lit, eq_e}, source, t, "ite2");
         return p;
     }
 

@@ -111,8 +111,9 @@ int main(int argc, char** argv) {
         } else if (pf && resolute_mode) {
             std::string err;
             helix::ResoluteStats stats;
+            const auto actx = solver.alethe_export_context();
             if (!helix::ProofEngine::check_resolute_proof(
-                    solver.theory(), pf, err, &stats, !strict_no_oracle)) {
+                    solver.theory(), pf, err, &stats, !strict_no_oracle, &actx.aux_defs)) {
                 std::cerr << "(error \"Resolute check failed: " << err << "\")\n";
                 return 2;
             }

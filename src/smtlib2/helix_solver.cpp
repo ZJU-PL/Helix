@@ -807,7 +807,9 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
                 Term* pf = ProofEngine::build_proof_term(theory_, engine_->get_proof(),
                                                          options_.proof_transformation(),
                                                          ProofMode::FULL);
-                if (!ProofEngine::check_resolute_proof(theory_, pf, err)) {
+                const auto aux_defs = clausifier_ ? clausifier_->aux_definitions()
+                                                  : std::vector<std::pair<Term*, Term*>>{};
+                if (!ProofEngine::check_resolute_proof(theory_, pf, err, nullptr, true, &aux_defs)) {
                     options_.logger().error("Resolute proof check failed: " + err);
                 }
             }

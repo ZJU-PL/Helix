@@ -1049,8 +1049,9 @@ bool ProofEngine::check_proof(Theory& th, const Clause* unsat_clause, std::strin
 }
 
 bool ProofEngine::check_resolute_proof(Theory& th, Term* proof_term, std::string& out_error,
-                                       ResoluteStats* out_stats, bool allow_oracle) {
-    return ResoluteChecker::check(th, proof_term, out_error, out_stats, allow_oracle);
+                                       ResoluteStats* out_stats, bool allow_oracle,
+                                       const std::vector<std::pair<Term*, Term*>>* aux_defs) {
+    return ResoluteChecker::check(th, proof_term, out_error, out_stats, allow_oracle, aux_defs);
 }
 
 } // namespace helix

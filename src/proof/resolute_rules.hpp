@@ -138,7 +138,8 @@ public:
                       Term* proof_term,
                       std::string& out_error,
                       ResoluteStats* out_stats = nullptr,
-                      bool allow_oracle = true);
+                      bool allow_oracle = true,
+                      const std::vector<std::pair<Term*, Term*>>* aux_defs = nullptr);
 };
 
 } // namespace helix
