@@ -180,7 +180,64 @@ private:
         Bits uq;
         Bits ur;
     };
+    enum class LazyBvOp : uint8_t { MUL, UDIV, UREM, SDIV, SREM, SMOD };
+    struct LazyBvOpKey {
+        LazyBvOp op;
+        uint32_t width;
+        Bits a_bits;
+        Bits b_bits;
+        bool operator==(const LazyBvOpKey& o) const noexcept {
+            return op == o.op && width == o.width && a_bits == o.a_bits && b_bits == o.b_bits;
+        }
+    };
+    struct BitsHash {
+        static size_t mix(size_t h, const Bits& bs) noexcept {
+            h ^= bs.size() * 0x9e3779b97f4a7c15ULL;
+            for (AigLit l : bs) {
+                h ^= static_cast<size_t>(static_cast<uint32_t>(l)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            }
+            return h;
+        }
+    };
+    struct LazyBvOpKeyHash {
+        size_t operator()(const LazyBvOpKey& k) const noexcept {
+            size_t h = (static_cast<size_t>(k.op) << 32) ^ k.width;
+            h = BitsHash::mix(h, k.a_bits);
+            return BitsHash::mix(h, k.b_bits);
+        }
+    };
+    struct BitsPairKey {
+        Bits a_bits;
+        Bits b_bits;
+        bool operator==(const BitsPairKey& o) const noexcept {
+            return a_bits == o.a_bits && b_bits == o.b_bits;
+        }
+    };
+    struct BitsPairKeyHash {
+        size_t operator()(const BitsPairKey& k) const noexcept {
+            return BitsHash::mix(BitsHash::mix(0, k.a_bits), k.b_bits);
+        }
+    };
+    struct LazyBvOpEntry {
+        LazyBvOp op;
+        uint32_t width;
+        Bits a_bits;
+        Bits b_bits;
+        Bits out_bits;
+        uint8_t cheap_rounds = 0;
+        uint8_t val_inst_cnt = 0;
+        bool blasted = false;
+    };
+
+    Bits encode_lazy_bv_op(LazyBvOp op, uint32_t w, Bits a_bits, Bits b_bits);
+    bool refine_lazy_bv_ops(const std::function<bool(const std::vector<AigLit>&)>& emit);
+    Bits blast_lazy_bv_op(const LazyBvOpEntry& e);
+
     std::unordered_map<TermPairKey, SignedDivCacheEntry, TermPairHash> sdiv_rem_cache_;
+    std::vector<LazyBvOpEntry> lazy_bv_ops_;
+    std::unordered_map<LazyBvOpKey, size_t, LazyBvOpKeyHash> lazy_bv_op_map_;
+    std::unordered_map<BitsPairKey, std::pair<Bits, Bits>, BitsPairKeyHash> lazy_udiv_rem_bits_;
+    std::unordered_map<BitsPairKey, SignedDivCacheEntry, BitsPairKeyHash> lazy_sdiv_rem_bits_;
     std::unordered_map<TermPairKey, AigLit, TermPairHash> opaque_eq_cache_;
     std::vector<TermPairKey> opaque_eq_list_;
 

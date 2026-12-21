@@ -279,6 +279,10 @@ void BvTheory::reset() {
     bv_cache_.clear();
     udiv_rem_cache_.clear();
     sdiv_rem_cache_.clear();
+    lazy_bv_ops_.clear();
+    lazy_bv_op_map_.clear();
+    lazy_udiv_rem_bits_.clear();
+    lazy_sdiv_rem_bits_.clear();
     opaque_eq_cache_.clear();
     opaque_eq_list_.clear();
     fun_solver_.clear();
@@ -781,56 +785,78 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
     else if (name == smtlib::BVCOMP && ps.size() == 2) res = bb_->bv_comp(encode_bv(ps[0], env), encode_bv(ps[1], env));
     else if (name == smtlib::BVADD) { res = encode_bv(ps[0], env); for (size_t i = 1; i < ps.size(); ++i) res = bb_->bv_add(res, encode_bv(ps[i], env)); }
     else if (name == smtlib::BVSUB && ps.size() == 2) res = bb_->bv_sub(encode_bv(ps[0], env), encode_bv(ps[1], env));
-    else if (name == smtlib::BVMUL) { res = encode_bv(ps[0], env); for (size_t i = 1; i < ps.size(); ++i) res = bb_->bv_mul(res, encode_bv(ps[i], env)); }
-    else if ((name == smtlib::BVUDIV || name == smtlib::BVUREM) && ps.size() == 2) {
-        auto get_udiv_rem = [&]() -> std::pair<Bits, Bits> {
-            if (env.empty()) {
-                TermPairKey key{ps[0], ps[1]};
-                if (auto it = udiv_rem_cache_.find(key); it != udiv_rem_cache_.end()) return it->second;
-                Bits q, r;
-                bb_->bv_udiv_urem(encode_bv(ps[0], env), encode_bv(ps[1], env), q, r);
-                auto [it2, _] = udiv_rem_cache_.emplace(key, std::make_pair(std::move(q), std::move(r)));
-                return it2->second;
-            }
-            Bits q, r;
-            bb_->bv_udiv_urem(encode_bv(ps[0], env), encode_bv(ps[1], env), q, r);
-            return {std::move(q), std::move(r)};
-        };
-        auto [q, r] = get_udiv_rem();
-        res = (name == smtlib::BVUDIV) ? std::move(q) : std::move(r);
-    } else if ((name == smtlib::BVSDIV || name == smtlib::BVSREM || name == smtlib::BVSMOD) && ps.size() == 2) {
-        auto get_sdiv_rem = [&]() -> SignedDivCacheEntry {
-            if (env.empty()) {
-                TermPairKey key{ps[0], ps[1]};
-                if (auto it = sdiv_rem_cache_.find(key); it != sdiv_rem_cache_.end()) return it->second;
-            }
+    else if (name == smtlib::BVMUL) {
+        res = encode_bv(ps[0], env);
+        for (size_t i = 1; i < ps.size(); ++i) {
+            Bits rhs = encode_bv(ps[i], env);
+            if (w >= 33) res = encode_lazy_bv_op(LazyBvOp::MUL, w, std::move(res), std::move(rhs));
+            else res = bb_->bv_mul(res, rhs);
+        }
+    } else if ((name == smtlib::BVUDIV || name == smtlib::BVUREM) && ps.size() == 2) {
+        if (w >= 33) {
             Bits a = encode_bv(ps[0], env);
             Bits b = encode_bv(ps[1], env);
-            AigLit sa = a.back(), sb = b.back();
-            Bits abs_a = bb_->bv_ite(sa, bb_->bv_neg(a), a);
-            Bits abs_b = bb_->bv_ite(sb, bb_->bv_neg(b), b);
-            SignedDivCacheEntry entry;
-            entry.sa = sa;
-            entry.sb = sb;
-            bb_->bv_udiv_urem(abs_a, abs_b, entry.uq, entry.ur);
-            if (env.empty()) {
-                sdiv_rem_cache_.emplace(TermPairKey{ps[0], ps[1]}, entry);
-            }
-            return entry;
-        };
-        SignedDivCacheEntry e = get_sdiv_rem();
-        if (name == smtlib::BVSDIV) {
-            res = bb_->bv_ite(aig_->mk_iff(e.sa, e.sb), e.uq, bb_->bv_neg(e.uq));
-        } else if (name == smtlib::BVSREM) {
-            res = bb_->bv_ite(e.sa, bb_->bv_neg(e.ur), e.ur);
+            res = encode_lazy_bv_op(name == smtlib::BVUDIV ? LazyBvOp::UDIV : LazyBvOp::UREM,
+                                    w, std::move(a), std::move(b));
         } else {
+            auto get_udiv_rem = [&]() -> std::pair<Bits, Bits> {
+                if (env.empty()) {
+                    TermPairKey key{ps[0], ps[1]};
+                    if (auto it = udiv_rem_cache_.find(key); it != udiv_rem_cache_.end()) return it->second;
+                    Bits q, r;
+                    bb_->bv_udiv_urem(encode_bv(ps[0], env), encode_bv(ps[1], env), q, r);
+                    auto [it2, _] = udiv_rem_cache_.emplace(key, std::make_pair(std::move(q), std::move(r)));
+                    return it2->second;
+                }
+                Bits q, r;
+                bb_->bv_udiv_urem(encode_bv(ps[0], env), encode_bv(ps[1], env), q, r);
+                return {std::move(q), std::move(r)};
+            };
+            auto [q, r] = get_udiv_rem();
+            res = (name == smtlib::BVUDIV) ? std::move(q) : std::move(r);
+        }
+    } else if ((name == smtlib::BVSDIV || name == smtlib::BVSREM || name == smtlib::BVSMOD) && ps.size() == 2) {
+        if (w >= 33) {
+            Bits a = encode_bv(ps[0], env);
             Bits b = encode_bv(ps[1], env);
-            Bits zero(w, AIG_FALSE);
-            AigLit u_eq_0 = bb_->bv_eq(e.ur, zero);
-            Bits neg_u = bb_->bv_neg(e.ur);
-            Bits r_neg_b = bb_->bv_ite(e.sa, neg_u, bb_->bv_add(e.ur, b));
-            Bits r_pos_b = bb_->bv_ite(e.sa, bb_->bv_add(neg_u, b), e.ur);
-            res = bb_->bv_ite(u_eq_0, zero, bb_->bv_ite(e.sb, r_neg_b, r_pos_b));
+            LazyBvOp op = (name == smtlib::BVSDIV) ? LazyBvOp::SDIV
+                        : (name == smtlib::BVSREM) ? LazyBvOp::SREM
+                                                   : LazyBvOp::SMOD;
+            res = encode_lazy_bv_op(op, w, std::move(a), std::move(b));
+        } else {
+            auto get_sdiv_rem = [&]() -> SignedDivCacheEntry {
+                if (env.empty()) {
+                    TermPairKey key{ps[0], ps[1]};
+                    if (auto it = sdiv_rem_cache_.find(key); it != sdiv_rem_cache_.end()) return it->second;
+                }
+                Bits a = encode_bv(ps[0], env);
+                Bits b = encode_bv(ps[1], env);
+                AigLit sa = a.back(), sb = b.back();
+                Bits abs_a = bb_->bv_ite(sa, bb_->bv_neg(a), a);
+                Bits abs_b = bb_->bv_ite(sb, bb_->bv_neg(b), b);
+                SignedDivCacheEntry entry;
+                entry.sa = sa;
+                entry.sb = sb;
+                bb_->bv_udiv_urem(abs_a, abs_b, entry.uq, entry.ur);
+                if (env.empty()) {
+                    sdiv_rem_cache_.emplace(TermPairKey{ps[0], ps[1]}, entry);
+                }
+                return entry;
+            };
+            SignedDivCacheEntry e = get_sdiv_rem();
+            if (name == smtlib::BVSDIV) {
+                res = bb_->bv_ite(aig_->mk_iff(e.sa, e.sb), e.uq, bb_->bv_neg(e.uq));
+            } else if (name == smtlib::BVSREM) {
+                res = bb_->bv_ite(e.sa, bb_->bv_neg(e.ur), e.ur);
+            } else {
+                Bits b = encode_bv(ps[1], env);
+                Bits zero(w, AIG_FALSE);
+                AigLit u_eq_0 = bb_->bv_eq(e.ur, zero);
+                Bits neg_u = bb_->bv_neg(e.ur);
+                Bits r_neg_b = bb_->bv_ite(e.sa, neg_u, bb_->bv_add(e.ur, b));
+                Bits r_pos_b = bb_->bv_ite(e.sa, bb_->bv_add(neg_u, b), e.ur);
+                res = bb_->bv_ite(u_eq_0, zero, bb_->bv_ite(e.sb, r_neg_b, r_pos_b));
+            }
         }
     }
     else if (name == smtlib::BVSHL && ps.size() == 2) res = bb_->bv_shl(encode_bv(ps[0], env), encode_bv(ps[1], env));
@@ -970,25 +996,26 @@ bool BvTheory::refine_model() {
     round_val_cache_.clear();
 
     // Canonical deduplicated theory-lemma emitter (drops tautologies & duplicate clauses).
-    auto emit = [&](const std::vector<AigLit>& lits) {
+    auto emit = [&](const std::vector<AigLit>& lits) -> bool {
         std::vector<AigLit> canon;
         canon.reserve(lits.size());
         for (AigLit l : lits) {
-            if (l == AIG_TRUE) return;
+            if (l == AIG_TRUE) return false;
             if (l == AIG_FALSE) continue;
             // Only skip if strictly assigned TRUE in the SAT model (never drop on unassigned/0!).
-            if (enc_->value3(l) == 1) return;
+            if (enc_->value3(l) == 1) return false;
             canon.push_back(l);
         }
         std::sort(canon.begin(), canon.end());
         canon.erase(std::unique(canon.begin(), canon.end()), canon.end());
         for (size_t i = 0; i + 1 < canon.size(); ++i) {
-            if (aig_->mk_not(canon[i]) == canon[i + 1]) return;
+            if (aig_->mk_not(canon[i]) == canon[i + 1]) return false;
         }
-        if (!emitted_lemmas_.insert(canon).second) return;
+        if (!emitted_lemmas_.insert(canon).second) return false;
         // Theory lemmas are globally valid tautologies -> permanent (guard = 0)!
         enc_->assert_or(canon, 0);
         added = true;
+        return true;
     };
 
     // 1. Union-find over opaque terms (Array and uninterpreted sorts) from TRUE equality vars
@@ -1122,7 +1149,531 @@ bool BvTheory::refine_model() {
 
     fun_solver_.check(ctx);
     array_solver_.check(ctx);
-    return added;
+    if (added) return true;
+    return refine_lazy_bv_ops(emit);
+}
+
+namespace {
+
+bool try_const_bits(const Bits& bits, BigInt& out) {
+    for (AigLit l : bits) {
+        if (!aig_is_const(l)) return false;
+    }
+    BigInt v(0);
+    for (size_t i = bits.size(); i > 0; --i) {
+        v = v << 1;
+        if (bits[i - 1] == AIG_TRUE) v += BigInt(1);
+    }
+    out = std::move(v);
+    return true;
+}
+
+bool is_exact_pow2(const BigInt& v, uint32_t w, uint32_t& out_k) {
+    if (v.is_zero()) return false;
+    size_t bl = v.bit_length();
+    if (bl == 0 || bl > w) return false;
+    uint32_t k = static_cast<uint32_t>(bl - 1);
+    if (v == BigInt::pow2(k)) {
+        out_k = k;
+        return true;
+    }
+    return false;
+}
+
+uint32_t count_trailing_zeros(const BigInt& v, uint32_t w) {
+    uint32_t c = 0;
+    while (c < w && !v.test_bit(c)) ++c;
+    return c;
+}
+
+Bits shl_const_bits(const Bits& a, uint32_t k) {
+    size_t w = a.size();
+    Bits res(w, AIG_FALSE);
+    for (size_t i = k; i < w; ++i) res[i] = a[i - k];
+    return res;
+}
+
+Bits lshr_const_bits(const Bits& a, uint32_t k) {
+    size_t w = a.size();
+    Bits res(w, AIG_FALSE);
+    for (size_t i = k; i < w; ++i) res[i - k] = a[i];
+    return res;
+}
+
+Bits low_mask_bits(const Bits& a, uint32_t k) {
+    size_t w = a.size();
+    Bits res(w, AIG_FALSE);
+    size_t lim = std::min<size_t>(k, w);
+    for (size_t i = 0; i < lim; ++i) res[i] = a[i];
+    return res;
+}
+
+BigInt eval_exact_lazy_op(uint8_t op_raw, uint32_t w, const BigInt& va, const BigInt& vb) {
+    BigInt mod = BigInt::pow2(w);
+    BigInt half = BigInt::pow2(w - 1);
+    switch (op_raw) {
+        case 0: // MUL
+            return BigInt::smt_mod(va * vb, mod);
+        case 1: // UDIV
+            return vb.is_zero() ? (mod - BigInt(1)) : BigInt::smt_div(va, vb);
+        case 2: // UREM
+            return vb.is_zero() ? va : BigInt::smt_mod(va, vb);
+        case 3: { // SDIV
+            bool sa = va >= half, sb = vb >= half;
+            BigInt aa = sa ? (mod - va) : va;
+            BigInt ab = sb ? (mod - vb) : vb;
+            BigInt u = ab.is_zero() ? (mod - BigInt(1)) : BigInt::smt_div(aa, ab);
+            return BigInt::smt_mod(sa == sb ? u : (mod - u), mod);
+        }
+        case 4: { // SREM
+            bool sa = va >= half, sb = vb >= half;
+            BigInt aa = sa ? (mod - va) : va;
+            BigInt ab = sb ? (mod - vb) : vb;
+            BigInt u = ab.is_zero() ? aa : BigInt::smt_mod(aa, ab);
+            return BigInt::smt_mod(sa ? (mod - u) : u, mod);
+        }
+        default: { // SMOD
+            bool sa = va >= half, sb = vb >= half;
+            BigInt aa = sa ? (mod - va) : va;
+            BigInt ab = sb ? (mod - vb) : vb;
+            BigInt u = ab.is_zero() ? aa : BigInt::smt_mod(aa, ab);
+            if (u.is_zero()) return BigInt(0);
+            if (!sa && !sb) return u;
+            if (sa && !sb) return BigInt::smt_mod((mod - u) + vb, mod);
+            if (!sa && sb) return BigInt::smt_mod(u + vb, mod);
+            return BigInt::smt_mod(mod - u, mod);
+        }
+    }
+}
+
+} // namespace
+
+Bits BvTheory::encode_lazy_bv_op(LazyBvOp op, uint32_t w, Bits a_bits, Bits b_bits) {
+    if (op == LazyBvOp::MUL && a_bits > b_bits) {
+        std::swap(a_bits, b_bits);
+    }
+
+    BigInt ca, cb;
+    bool a_is_c = try_const_bits(a_bits, ca);
+    bool b_is_c = try_const_bits(b_bits, cb);
+    if (a_is_c && b_is_c) {
+        return bb_->bv_const(eval_exact_lazy_op(static_cast<uint8_t>(op), w, ca, cb), w);
+    }
+
+    BigInt mod = BigInt::pow2(w);
+    BigInt ones = mod - BigInt(1);
+    uint32_t pk = 0;
+    if (op == LazyBvOp::MUL) {
+        if (a_is_c) {
+            if (ca.is_zero()) return Bits(w, AIG_FALSE);
+            if (ca.is_one()) return b_bits;
+            if (ca == ones) return bb_->bv_neg(b_bits);
+            if (is_exact_pow2(ca, w, pk)) return shl_const_bits(b_bits, pk);
+        }
+        if (b_is_c) {
+            if (cb.is_zero()) return Bits(w, AIG_FALSE);
+            if (cb.is_one()) return a_bits;
+            if (cb == ones) return bb_->bv_neg(a_bits);
+            if (is_exact_pow2(cb, w, pk)) return shl_const_bits(a_bits, pk);
+        }
+    } else if (op == LazyBvOp::UDIV) {
+        if (b_is_c) {
+            if (cb.is_zero()) return Bits(w, AIG_TRUE);
+            if (cb.is_one()) return a_bits;
+            if (is_exact_pow2(cb, w, pk)) return lshr_const_bits(a_bits, pk);
+        }
+        if (a_is_c && ca.is_zero()) {
+            return bb_->bv_ite(bb_->bv_eq(b_bits, Bits(w, AIG_FALSE)),
+                               Bits(w, AIG_TRUE), Bits(w, AIG_FALSE));
+        }
+        if (a_bits == b_bits) {
+            return bb_->bv_ite(bb_->bv_eq(a_bits, Bits(w, AIG_FALSE)),
+                               Bits(w, AIG_TRUE), bb_->bv_const(BigInt(1), w));
+        }
+    } else if (op == LazyBvOp::UREM) {
+        if (b_is_c) {
+            if (cb.is_zero()) return a_bits;
+            if (cb.is_one()) return Bits(w, AIG_FALSE);
+            if (is_exact_pow2(cb, w, pk)) return low_mask_bits(a_bits, pk);
+        }
+        if (a_bits == b_bits || (a_is_c && ca.is_zero())) return Bits(w, AIG_FALSE);
+    } else if (op == LazyBvOp::SDIV) {
+        if (b_is_c) {
+            if (cb.is_zero()) {
+                return bb_->bv_ite(a_bits.back(), bb_->bv_const(BigInt(1), w), Bits(w, AIG_TRUE));
+            }
+            if (cb.is_one()) return a_bits;
+            if (cb == ones) return bb_->bv_neg(a_bits);
+        }
+        if (a_bits == b_bits) {
+            return bb_->bv_ite(bb_->bv_eq(a_bits, Bits(w, AIG_FALSE)),
+                               Bits(w, AIG_TRUE), bb_->bv_const(BigInt(1), w));
+        }
+    } else { // SREM / SMOD
+        if (b_is_c) {
+            if (cb.is_zero()) return a_bits;
+            if (cb.is_one() || cb == ones) return Bits(w, AIG_FALSE);
+        }
+        if (a_bits == b_bits || (a_is_c && ca.is_zero())) return Bits(w, AIG_FALSE);
+    }
+
+    LazyBvOpKey key{op, w, a_bits, b_bits};
+    if (auto it = lazy_bv_op_map_.find(key); it != lazy_bv_op_map_.end()) {
+        return lazy_bv_ops_[it->second].out_bits;
+    }
+    Bits out_bits = bb_->bv_var(w);
+    size_t idx = lazy_bv_ops_.size();
+    lazy_bv_ops_.push_back({op, w, std::move(a_bits), std::move(b_bits), out_bits, 0, 0, false});
+    lazy_bv_op_map_.emplace(std::move(key), idx);
+    return out_bits;
+}
+
+Bits BvTheory::blast_lazy_bv_op(const LazyBvOpEntry& e) {
+    check_timeout();
+    if (e.op == LazyBvOp::MUL) {
+        return bb_->bv_mul(e.a_bits, e.b_bits);
+    }
+    if (e.op == LazyBvOp::UDIV || e.op == LazyBvOp::UREM) {
+        BitsPairKey pk{e.a_bits, e.b_bits};
+        auto it = lazy_udiv_rem_bits_.find(pk);
+        if (it == lazy_udiv_rem_bits_.end()) {
+            Bits q, r;
+            bb_->bv_udiv_urem(e.a_bits, e.b_bits, q, r);
+            it = lazy_udiv_rem_bits_.emplace(std::move(pk), std::make_pair(std::move(q), std::move(r))).first;
+        }
+        return (e.op == LazyBvOp::UDIV) ? it->second.first : it->second.second;
+    }
+    BitsPairKey pk{e.a_bits, e.b_bits};
+    auto it = lazy_sdiv_rem_bits_.find(pk);
+    if (it == lazy_sdiv_rem_bits_.end()) {
+        AigLit sa = e.a_bits.back(), sb = e.b_bits.back();
+        Bits abs_a = bb_->bv_ite(sa, bb_->bv_neg(e.a_bits), e.a_bits);
+        Bits abs_b = bb_->bv_ite(sb, bb_->bv_neg(e.b_bits), e.b_bits);
+        SignedDivCacheEntry se;
+        se.sa = sa;
+        se.sb = sb;
+        bb_->bv_udiv_urem(abs_a, abs_b, se.uq, se.ur);
+        it = lazy_sdiv_rem_bits_.emplace(std::move(pk), std::move(se)).first;
+    }
+    const SignedDivCacheEntry& se = it->second;
+    if (e.op == LazyBvOp::SDIV) {
+        return bb_->bv_ite(aig_->mk_iff(se.sa, se.sb), se.uq, bb_->bv_neg(se.uq));
+    }
+    if (e.op == LazyBvOp::SREM) {
+        return bb_->bv_ite(se.sa, bb_->bv_neg(se.ur), se.ur);
+    }
+    Bits zero(e.width, AIG_FALSE);
+    AigLit u_eq_0 = bb_->bv_eq(se.ur, zero);
+    Bits neg_u = bb_->bv_neg(se.ur);
+    Bits r_neg_b = bb_->bv_ite(se.sa, neg_u, bb_->bv_add(se.ur, e.b_bits));
+    Bits r_pos_b = bb_->bv_ite(se.sa, bb_->bv_add(neg_u, e.b_bits), se.ur);
+    return bb_->bv_ite(u_eq_0, zero, bb_->bv_ite(se.sb, r_neg_b, r_pos_b));
+}
+
+bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<AigLit>&)>& emit) {
+    if (lazy_bv_ops_.empty()) return false;
+    struct Violated {
+        size_t idx;
+        BigInt va;
+        BigInt vb;
+        BigInt vo;
+        BigInt target;
+    };
+    std::vector<Violated> violated;
+    for (size_t i = 0; i < lazy_bv_ops_.size(); ++i) {
+        const auto& e = lazy_bv_ops_[i];
+        if (e.blasted) continue;
+        check_timeout();
+        BigInt va = bb_->eval_bits(e.a_bits, *enc_);
+        BigInt vb = bb_->eval_bits(e.b_bits, *enc_);
+        BigInt vo = bb_->eval_bits(e.out_bits, *enc_);
+        BigInt target = eval_exact_lazy_op(static_cast<uint8_t>(e.op), e.width, va, vb);
+        if (vo != target) {
+            violated.push_back({i, std::move(va), std::move(vb), std::move(vo), std::move(target)});
+        }
+    }
+    if (violated.empty()) return false;
+
+    bool added = false;
+    auto emit_track = [&](const std::vector<AigLit>& cl) {
+        if (emit(cl)) added = true;
+    };
+
+    // Pass 0: pure UF congruence across unblasted entries sharing (op, width)
+    // (closes benchmarks whose UF skeleton is already UNSAT without touching AIG multipliers/dividers).
+    {
+        struct OpValKey {
+            uint8_t op;
+            uint32_t width;
+            std::string va;
+            std::string vb;
+            bool operator==(const OpValKey& o) const noexcept {
+                return op == o.op && width == o.width && va == o.va && vb == o.vb;
+            }
+        };
+        struct OpValKeyHash {
+            size_t operator()(const OpValKey& k) const noexcept {
+                size_t h = std::hash<std::string>{}(k.va);
+                h ^= std::hash<std::string>{}(k.vb) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= (static_cast<size_t>(k.op) << 32) ^ k.width;
+                return h;
+            }
+        };
+        std::unordered_map<OpValKey, std::vector<std::pair<size_t, BigInt>>, OpValKeyHash> groups;
+        for (size_t i = 0; i < lazy_bv_ops_.size(); ++i) {
+            const auto& e = lazy_bv_ops_[i];
+            if (e.blasted) continue;
+            BigInt va = bb_->eval_bits(e.a_bits, *enc_);
+            BigInt vb = bb_->eval_bits(e.b_bits, *enc_);
+            BigInt vo = bb_->eval_bits(e.out_bits, *enc_);
+            OpValKey gk{static_cast<uint8_t>(e.op), e.width, va.to_string(16), vb.to_string(16)};
+            auto& bucket = groups[gk];
+            for (const auto& [pi, pvo] : bucket) {
+                if (pvo != vo) {
+                    const auto& pe = lazy_bv_ops_[pi];
+                    std::vector<AigLit> cl;
+                    if (pe.a_bits != e.a_bits) cl.push_back(aig_->mk_not(bb_->bv_eq(pe.a_bits, e.a_bits)));
+                    if (pe.b_bits != e.b_bits) cl.push_back(aig_->mk_not(bb_->bv_eq(pe.b_bits, e.b_bits)));
+                    cl.push_back(bb_->bv_eq(pe.out_bits, e.out_bits));
+                    emit_track(cl);
+                }
+            }
+            bucket.emplace_back(i, std::move(vo));
+        }
+        if (added) return true;
+    }
+
+    // Pass 1: cheap algebraic / bit-level / boundary lemmas (no multipliers or dividers!)
+    // Factor multi-bit bit-length/ctz guards into one AIG literal and emit all violated bits
+    // in a single round so wide ops never stall on 1-bit-per-round refinement.
+    constexpr uint8_t kMaxCheapRounds = 6;
+    for (const auto& v : violated) {
+        auto& e = lazy_bv_ops_[v.idx];
+        if (e.cheap_rounds >= kMaxCheapRounds) continue;
+        bool prev_added = added;
+        uint32_t w = e.width;
+        BigInt mod = BigInt::pow2(w);
+        BigInt ones = mod - BigInt(1);
+        BigInt half = BigInt::pow2(w - 1);
+        Bits zero(w, AIG_FALSE);
+        Bits all1(w, AIG_TRUE);
+        uint32_t pk = 0;
+        auto mk_or_all = [&](const std::vector<AigLit>& lits) -> AigLit {
+            AigLit acc = AIG_FALSE;
+            for (AigLit l : lits) acc = aig_->mk_or(acc, l);
+            return acc;
+        };
+
+        if (e.op == LazyBvOp::MUL) {
+            if (v.va.is_zero()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.out_bits, zero)});
+            } else if (v.vb.is_zero()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, zero)});
+            } else if (v.va.is_one()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(BigInt(1), w))),
+                            bb_->bv_eq(e.out_bits, e.b_bits)});
+            } else if (v.vb.is_one()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
+                            bb_->bv_eq(e.out_bits, e.a_bits)});
+            } else if (v.va == ones) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, all1)),
+                            bb_->bv_eq(e.out_bits, bb_->bv_neg(e.b_bits))});
+            } else if (v.vb == ones) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, all1)),
+                            bb_->bv_eq(e.out_bits, bb_->bv_neg(e.a_bits))});
+            } else if (is_exact_pow2(v.va, w, pk)) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, w))),
+                            bb_->bv_eq(e.out_bits, shl_const_bits(e.b_bits, pk))});
+            } else if (is_exact_pow2(v.vb, w, pk)) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
+                            bb_->bv_eq(e.out_bits, shl_const_bits(e.a_bits, pk))});
+            } else {
+                // Parity bit: (a[0] & b[0]) <=> out[0]
+                if ((v.va.is_odd() && v.vb.is_odd()) != v.vo.is_odd()) {
+                    emit_track({aig_->mk_iff(aig_->mk_and(e.a_bits[0], e.b_bits[0]), e.out_bits[0])});
+                }
+                // Trailing zero bits propagation (all violated bits in one round)
+                uint32_t ctz_a = count_trailing_zeros(v.va, w);
+                uint32_t ctz_b = count_trailing_zeros(v.vb, w);
+                if (ctz_a > 0) {
+                    std::vector<AigLit> gl;
+                    for (uint32_t t = 0; t < ctz_a; ++t) gl.push_back(e.a_bits[t]);
+                    AigLit guard = AIG_NULL;
+                    for (uint32_t j = 0; j < ctz_a; ++j) {
+                        if (v.vo.test_bit(j)) {
+                            if (guard == AIG_NULL) guard = mk_or_all(gl);
+                            emit_track({guard, aig_->mk_not(e.out_bits[j])});
+                        }
+                    }
+                }
+                if (ctz_b > 0) {
+                    std::vector<AigLit> gl;
+                    for (uint32_t t = 0; t < ctz_b; ++t) gl.push_back(e.b_bits[t]);
+                    AigLit guard = AIG_NULL;
+                    for (uint32_t j = 0; j < ctz_b; ++j) {
+                        if (v.vo.test_bit(j)) {
+                            if (guard == AIG_NULL) guard = mk_or_all(gl);
+                            emit_track({guard, aig_->mk_not(e.out_bits[j])});
+                        }
+                    }
+                }
+                // No-overflow upper bit-length bound: a < 2^p && b < 2^q && p + q <= w => out < 2^(p+q)
+                uint32_t p = static_cast<uint32_t>(v.va.bit_length());
+                uint32_t q = static_cast<uint32_t>(v.vb.bit_length());
+                if (p + q < w) {
+                    std::vector<AigLit> gl;
+                    for (uint32_t t = p; t < w; ++t) gl.push_back(e.a_bits[t]);
+                    for (uint32_t t = q; t < w; ++t) gl.push_back(e.b_bits[t]);
+                    AigLit guard = AIG_NULL;
+                    for (uint32_t j = p + q; j < w; ++j) {
+                        if (v.vo.test_bit(j)) {
+                            if (guard == AIG_NULL) guard = mk_or_all(gl);
+                            emit_track({guard, aig_->mk_not(e.out_bits[j])});
+                        }
+                    }
+                }
+            }
+        } else if (e.op == LazyBvOp::UDIV) {
+            if (v.vb.is_zero()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, all1)});
+            } else if (v.vb.is_one()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
+                            bb_->bv_eq(e.out_bits, e.a_bits)});
+            } else if (v.va.is_zero()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.b_bits, zero),
+                            bb_->bv_eq(e.out_bits, zero)});
+            } else if (v.vb > v.va) {
+                emit_track({aig_->mk_not(bb_->bv_ult(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, zero)});
+            } else if (v.va == v.vb) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.b_bits, zero),
+                            bb_->bv_eq(e.out_bits, bb_->bv_const(BigInt(1), w))});
+            } else if (is_exact_pow2(v.vb, w, pk)) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
+                            bb_->bv_eq(e.out_bits, lshr_const_bits(e.a_bits, pk))});
+            } else if (v.vo > v.va) {
+                emit_track({bb_->bv_eq(e.b_bits, zero), bb_->bv_ule(e.out_bits, e.a_bits)});
+            } else {
+                uint32_t p = static_cast<uint32_t>(v.va.bit_length());
+                uint32_t q = static_cast<uint32_t>(v.vb.bit_length());
+                if (p >= q && q >= 1) {
+                    uint32_t hi_lim = p - q + 1;
+                    std::vector<AigLit> gl;
+                    for (uint32_t t = p; t < w; ++t) gl.push_back(e.a_bits[t]);
+                    gl.push_back(aig_->mk_not(e.b_bits[q - 1]));
+                    AigLit guard = AIG_NULL;
+                    for (uint32_t j = hi_lim; j < w; ++j) {
+                        if (v.vo.test_bit(j)) {
+                            if (guard == AIG_NULL) guard = mk_or_all(gl);
+                            emit_track({guard, aig_->mk_not(e.out_bits[j])});
+                        }
+                    }
+                    if (p > q && v.vo < BigInt::pow2(p - q - 1)) {
+                        std::vector<AigLit> cl;
+                        cl.push_back(bb_->bv_eq(e.b_bits, zero));
+                        cl.push_back(aig_->mk_not(e.a_bits[p - 1]));
+                        for (uint32_t t = q; t < w; ++t) cl.push_back(e.b_bits[t]);
+                        for (uint32_t t = p - q - 1; t < w; ++t) cl.push_back(e.out_bits[t]);
+                        emit_track(cl);
+                    }
+                }
+            }
+        } else if (e.op == LazyBvOp::UREM) {
+            if (v.vb.is_zero()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, e.a_bits)});
+            } else if (v.vb.is_one()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
+                            bb_->bv_eq(e.out_bits, zero)});
+            } else if (v.vb > v.va) {
+                emit_track({aig_->mk_not(bb_->bv_ult(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, e.a_bits)});
+            } else if (v.va == v.vb) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, zero)});
+            } else if (is_exact_pow2(v.vb, w, pk)) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
+                            bb_->bv_eq(e.out_bits, low_mask_bits(e.a_bits, pk))});
+            } else if (v.vo >= v.vb) {
+                emit_track({bb_->bv_eq(e.b_bits, zero), bb_->bv_ult(e.out_bits, e.b_bits)});
+            } else if (v.vo > v.va) {
+                emit_track({bb_->bv_ule(e.out_bits, e.a_bits)});
+            }
+        } else if (e.op == LazyBvOp::SDIV) {
+            if (v.vb.is_zero()) {
+                if (v.va >= half) {
+                    emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), aig_->mk_not(e.a_bits.back()),
+                                bb_->bv_eq(e.out_bits, bb_->bv_const(BigInt(1), w))});
+                } else {
+                    emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), e.a_bits.back(),
+                                bb_->bv_eq(e.out_bits, all1)});
+                }
+            } else if (v.vb.is_one()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
+                            bb_->bv_eq(e.out_bits, e.a_bits)});
+            } else if (v.vb == ones) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, all1)),
+                            bb_->bv_eq(e.out_bits, bb_->bv_neg(e.a_bits))});
+            } else if (v.va.is_zero()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.b_bits, zero),
+                            bb_->bv_eq(e.out_bits, zero)});
+            } else if (v.va == v.vb) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.b_bits, zero),
+                            bb_->bv_eq(e.out_bits, bb_->bv_const(BigInt(1), w))});
+            } else if (v.va == BigInt::smt_mod(mod - v.vb, mod) && v.va != half) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_neg(e.b_bits))),
+                            bb_->bv_eq(e.b_bits, zero),
+                            bb_->bv_eq(e.a_bits, bb_->bv_const(half, w)),
+                            bb_->bv_eq(e.out_bits, all1)});
+            }
+        } else { // SREM / SMOD
+            if (v.vb.is_zero()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, e.a_bits)});
+            } else if (v.vb.is_one()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
+                            bb_->bv_eq(e.out_bits, zero)});
+            } else if (v.vb == ones) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, all1)), bb_->bv_eq(e.out_bits, zero)});
+            } else if (v.va.is_zero()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.out_bits, zero)});
+            } else if (v.va == v.vb) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, zero)});
+            } else if (v.va == BigInt::smt_mod(mod - v.vb, mod)) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_neg(e.b_bits))),
+                            bb_->bv_eq(e.out_bits, zero)});
+            } else if (e.op == LazyBvOp::SREM && !v.vo.is_zero() && ((v.vo >= half) != (v.va >= half))) {
+                emit_track({bb_->bv_eq(e.out_bits, zero), aig_->mk_iff(e.out_bits.back(), e.a_bits.back())});
+            }
+        }
+        if (added != prev_added) ++e.cheap_rounds;
+    }
+    if (added) return true;
+
+    // Pass 2: bounded model-driven point instantiation lemmas
+    constexpr uint8_t kMaxValInst = 4;
+    for (const auto& v : violated) {
+        auto& e = lazy_bv_ops_[v.idx];
+        if (e.val_inst_cnt >= kMaxValInst) continue;
+        ++e.val_inst_cnt;
+        emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, e.width))),
+                    aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, e.width))),
+                    bb_->bv_eq(e.out_bits, bb_->bv_const(v.target, e.width))});
+    }
+    if (added) return true;
+
+    // Pass 3: lazily bit-blast ONE violated op (prefer MUL before div/rem/mod, narrowest first)
+    size_t best_pos = 0;
+    for (size_t i = 1; i < violated.size(); ++i) {
+        const auto& ea = lazy_bv_ops_[violated[best_pos].idx];
+        const auto& eb = lazy_bv_ops_[violated[i].idx];
+        bool a_mul = (ea.op == LazyBvOp::MUL);
+        bool b_mul = (eb.op == LazyBvOp::MUL);
+        if ((b_mul && !a_mul) || (a_mul == b_mul && eb.width < ea.width)) {
+            best_pos = i;
+        }
+    }
+    auto& e = lazy_bv_ops_[violated[best_pos].idx];
+    Bits exact_bits = blast_lazy_bv_op(e);
+    AigLit eq_lit = bb_->bv_eq(e.out_bits, exact_bits);
+    enc_->assert_aig(eq_lit, 0);
+    e.blasted = true;
+    return true;
 }
 
 namespace { bool values_equal_ext(Term* a, Term* b); }

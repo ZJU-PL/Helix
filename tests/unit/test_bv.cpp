@@ -1299,6 +1299,114 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(out.str().find("unsat\n") != std::string::npos, "quant distinct trivial unsat");
     }
 
+    // 22. Wide BV lazy abstraction: SAT model check across mul/udiv/urem/sdiv/srem/smod (forcing blast)
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-fun a () (_ BitVec 64))
+            (declare-fun b () (_ BitVec 64))
+            (assert (bvugt a (_ bv100 64)))
+            (assert (bvugt b (_ bv100 64)))
+            (assert (= (bvmul a b) (_ bv11021 64)))
+            (assert (= (bvudiv (bvmul a b) b) a))
+            (assert (= (bvurem a b) a))
+            (assert (= (bvsdiv a (_ bv0 64)) (_ bv18446744073709551615 64)))
+            (assert (= (bvsrem (bvneg a) (_ bv7 64)) (bvneg (bvurem a (_ bv7 64)))))
+            (assert (= (bvsmod (bvneg (_ bv10 64)) (_ bv7 64)) (_ bv4 64)))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("sat\n") != std::string::npos, "wide lazy bv sat model check");
+    }
+
+    // 23. Wide BV lazy abstraction: UNSAT via algebraic bounds and Pass 0 congruence + push/pop
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :print-success false)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-fun x () (_ BitVec 128))
+            (declare-fun y () (_ BitVec 128))
+            (declare-fun z () (_ BitVec 128))
+            (push 1)
+            (assert (= x y))
+            (assert (distinct (bvmul x z) (bvmul z y)))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (distinct y (_ bv0 128)))
+            (assert (bvugt (bvudiv x y) x))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (= x (_ bv2 128)))
+            (assert (= (bvmul x y) (_ bv3 128)))
+            (check-sat)
+            (pop 1)
+            (assert (= x (_ bv0 128)))
+            (assert (= (bvudiv y x) (bvnot (_ bv0 128))))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        std::string s = out.str();
+        chk(s == "unsat\nunsat\nunsat\nsat\n", ("wide lazy bv push/pop got: " + s).c_str());
+    }
+
+    // 24. Wide BV lazy abstraction: MIN_INT / -1 and srem/smod edge cases
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-fun a () (_ BitVec 64))
+            (declare-fun b () (_ BitVec 64))
+            (assert (= a (_ bv9223372036854775808 64)))
+            (assert (= b (_ bv18446744073709551615 64)))
+            (assert (= (bvsdiv a b) a))
+            (assert (= (bvsrem a b) (_ bv0 64)))
+            (assert (= (bvsmod a b) (_ bv0 64)))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str().find("sat\n") != std::string::npos, "wide lazy bv MIN_INT/-1 sat");
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 
