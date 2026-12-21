@@ -2814,7 +2814,7 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             if (neg) neg_eqs.emplace_back(a, b);
             else pos_eqs.emplace_back(a, b);
         }
-        if (has_ite || terms.size() > 2048) return {"", {}};
+        if (terms.size() > 2048) return {"", {}};
 
         struct ProofEdge {
             Term* to = nullptr;
@@ -4932,6 +4932,29 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                 if (emitted_id.empty() && am.is_hole && rule == ResoluteRule::FARKAS) {
                     emitted_id = try_emit_la_diseq_bridge(lits);
                 }
+                if (emitted_id.empty() && am.is_hole && rule == ResoluteRule::EXPAND && lits.size() == 1 && ctx) {
+                    Term *ea = nullptr, *eb = nullptr;
+                    bool eneg = false;
+                    Term* eatom = strip_neg(lits[0], eneg);
+                    if (!eneg && is_eq_pair(eatom, ea, eb)) {
+                        Term* ua = unwrap_annot(ea);
+                        Term* ub = unwrap_annot(eb);
+                        bool matched_def = false;
+                        for (const auto& [sym_t, def_t] : ctx->aux_defs) {
+                            if ((ua == sym_t && ub == def_t) || (ub == sym_t && ua == def_t)) {
+                                matched_def = true;
+                                break;
+                            }
+                        }
+                        if (matched_def) {
+                            std::string s0 = "t" + std::to_string(next_t++);
+                            step_buf << "(step " << s0 << " " << fmt_clause({lits[0]}) << " :rule refl)\n";
+                            ++stats.total_steps; ++stats.verified_rules;
+                            emitted_id = std::move(s0);
+                            node_emitted_lits = {lits[0]};
+                        }
+                    }
+                }
                 if (emitted_id.empty() && am.is_hole &&
                     (rule == ResoluteRule::CONG || rule == ResoluteRule::TRANS ||
                      rule == ResoluteRule::SYMM || rule == ResoluteRule::REFL)) {
@@ -5974,6 +5997,50 @@ bool AletheProof::check(std::string_view alethe_text, std::string& out_error,
                 if (lits.size() != 1 || !sexpr_is_eq(eq_node, a, b) || a != b) {
                     out_error = "Invalid `eq_reflexive` in step " + id;
                     return false;
+                }
+                ++stats.verified_rules;
+            } else if (rule == "refl") {
+                std::string a, b;
+                const SExpr& eq_node = is_cl ? (cmd.list[2].list.size() == 2 ? cmd.list[2].list[1] : cmd.list[2]) : cmd.list[2];
+                if (lits.size() != 1 || !sexpr_is_eq(eq_node, a, b)) {
+                    out_error = "Invalid `refl` in step " + id;
+                    return false;
+                }
+                if (a != b) {
+                    std::unordered_map<std::string, SExpr> exp_memo;
+                    std::unordered_set<std::string> exp_active;
+                    std::function<SExpr(const SExpr&, int, size_t&)> expand_d =
+                        [&](const SExpr& e, int depth, size_t& budget) -> SExpr {
+                        if (depth >= 512 || budget == 0) return e;
+                        if (e.is_atom) {
+                            auto it = def_funs.find(e.atom);
+                            if (it == def_funs.end()) return e;
+                            if (auto mit = exp_memo.find(e.atom); mit != exp_memo.end()) return mit->second;
+                            if (!exp_active.insert(e.atom).second) return e;
+                            --budget;
+                            SExpr res = expand_d(it->second, depth + 1, budget);
+                            exp_active.erase(e.atom);
+                            exp_memo.emplace(e.atom, res);
+                            return res;
+                        }
+                        if (e.list.empty()) return e;
+                        SExpr out;
+                        out.is_atom = false;
+                        out.list.reserve(e.list.size());
+                        for (const auto& ch : e.list) out.list.push_back(expand_d(ch, depth, budget));
+                        return out;
+                    };
+                    auto norm_def = [&](const std::string& s) {
+                        AletheParser ap{s, 0};
+                        SExpr se; bool eof = false; std::string er;
+                        if (!ap.parse_next(se, er, eof)) return s;
+                        size_t budget = 1048576;
+                        return expand_d(se, 0, budget).to_string();
+                    };
+                    if (def_funs.empty() || norm_def(a) != norm_def(b)) {
+                        out_error = "Invalid `refl` in step " + id;
+                        return false;
+                    }
                 }
                 ++stats.verified_rules;
             } else if (rule == "eq_transitive") {

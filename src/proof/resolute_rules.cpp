@@ -815,34 +815,49 @@ bool has_dt_subterm_cycle(Term* root, Term* target, bool strict) {
     return false;
 }
 
-bool verify_core_axiom(Theory& th, ResoluteRule rule, const std::vector<Term*>& lits, std::string& out_error) {
+bool verify_core_axiom(Theory& th, ResoluteRule rule, const std::vector<Term*>& lits,
+                       const std::vector<std::pair<Term*, Term*>>* aux_defs,
+                       std::string& out_error) {
     if (lits.empty()) {
         out_error = std::string(resolute_rule_name(rule)) + " axiom has empty clause";
         return false;
     }
     if (check_tautology_clause(th, lits)) return true;
-    auto any_lit = [&](auto&& pred) {
-        for (Term* l : lits) if (pred(l)) return true;
+
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> lit_set(lits.begin(), lits.end());
+    auto has_lit = [&](Term* t) -> bool {
+        return lit_set.count(norm_lit_term(th, t)) > 0;
+    };
+    auto has_neg_lit = [&](Term* t) -> bool {
+        return lit_set.count(negate_norm_lit(th, t)) > 0;
+    };
+    auto mk_raw_eq = [&](Term* a, Term* b) -> Term* {
+        a = unwrap_annot(a);
+        b = unwrap_annot(b);
+        return th.term(th.get_equals_fun(a->sort()->real_sort()), a, b);
+    };
+    auto match_eq_or_unit_bool = [&](auto&& fn) -> bool {
+        for (Term* l : lits) {
+            bool neg = false;
+            Term* atom = strip_neg(l, neg);
+            if (fn(l, neg, atom)) return true;
+        }
         return false;
     };
-    auto any_pos_app = [&](std::string_view fn) {
-        return any_lit([&](Term* l) {
-            bool neg = false; Term* a = strip_neg(l, neg);
-            return !neg && is_app_named(a, fn);
-        });
-    };
-    auto any_neg_app = [&](std::string_view fn) {
-        return any_lit([&](Term* l) {
-            bool neg = false; Term* a = strip_neg(l, neg);
-            return neg && is_app_named(a, fn);
-        });
-    };
+
     switch (rule) {
         case ResoluteRule::NOT_PLUS:
-        case ResoluteRule::NOT_MINUS:
-            // Must contain at least one negation or complementary pair / Bool excluded middle (`x = true | x = false`)
-            if (any_lit([&](Term* l) { bool n = false; strip_neg(l, n); return n; })) return true;
-            if (rule == ResoluteRule::NOT_PLUS) {
+            // {p, (not p)} (via check_tautology_clause), {(= x true), (= x false)}, or (= (not false) true)
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    Term *a = nullptr, *b = nullptr;
+                    if (neg || !is_eq_pair(atom, a, b)) return false;
+                    auto check_nf = [&](Term* x, Term* y) {
+                        bool yn = false; Term* ya = strip_neg(y, yn);
+                        return x == th.true_term() && yn && ya == th.false_term();
+                    };
+                    return check_nf(a, b) || check_nf(b, a);
+                })) return true;
+            {
                 std::unordered_set<Term*, TermPtrHash, TermPtrEq> eq_true, eq_false;
                 for (Term* l : lits) {
                     bool neg = false; Term* atom = strip_neg(l, neg);
@@ -857,90 +872,339 @@ bool verify_core_axiom(Theory& th, ResoluteRule rule, const std::vector<Term*>& 
                     if (eq_false.count(t)) return true;
                 }
             }
-            out_error = std::string(resolute_rule_name(rule)) + " missing negated literal";
+            out_error = ":not+ clause is not a valid negation introduction tautology";
+            return false;
+        case ResoluteRule::NOT_MINUS:
+            // {(not (not p)), p} (via check_tautology_clause) or (= (not true) false)
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    Term *a = nullptr, *b = nullptr;
+                    if (neg || !is_eq_pair(atom, a, b)) return false;
+                    auto check_nt = [&](Term* x, Term* y) {
+                        bool yn = false; Term* ya = strip_neg(y, yn);
+                        return x == th.false_term() && yn && ya == th.true_term();
+                    };
+                    return check_nt(a, b) || check_nt(b, a);
+                })) return true;
+            out_error = ":not- clause is not a valid negation elimination tautology";
             return false;
         case ResoluteRule::AND_PLUS:
-            if (any_pos_app(smtlib::AND)) return true;
-            out_error = ":and+ missing positive (and ...) literal";
+            // {(and p1 ... pn), (not p1), ..., (not pn)}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (neg || !is_app_named(atom, smtlib::AND)) return false;
+                    for (Term* p : atom->as_app()->parameters()) {
+                        if (!has_neg_lit(p)) return false;
+                    }
+                    return true;
+                })) return true;
+            out_error = ":and+ missing matching (and p1 ... pn) and all (not pi)";
             return false;
         case ResoluteRule::AND_MINUS:
-            if (any_neg_app(smtlib::AND)) return true;
-            out_error = ":and- missing negated (and ...) literal";
+            // {(not (and ... pi ...)), pi}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (!neg || !is_app_named(atom, smtlib::AND)) return false;
+                    for (Term* p : atom->as_app()->parameters()) {
+                        if (has_lit(p)) return true;
+                    }
+                    return false;
+                })) return true;
+            out_error = ":and- missing matching (not (and ... pi ...)) and pi";
             return false;
         case ResoluteRule::OR_PLUS:
-            if (any_pos_app(smtlib::OR) || lits.size() >= 2) return true;
-            out_error = ":or+ missing positive (or ...) literal";
+            // {(or ... pi ...), (not pi)}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (neg || !is_app_named(atom, smtlib::OR)) return false;
+                    for (Term* p : atom->as_app()->parameters()) {
+                        if (has_neg_lit(p)) return true;
+                    }
+                    return false;
+                })) return true;
+            out_error = ":or+ missing matching (or ... pi ...) and (not pi)";
             return false;
         case ResoluteRule::OR_MINUS:
-            if (any_neg_app(smtlib::OR)) return true;
-            out_error = ":or- missing negated (or ...) literal";
+            // {(not (or p1 ... pn)), p1, ..., pn}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (!neg || !is_app_named(atom, smtlib::OR)) return false;
+                    for (Term* p : atom->as_app()->parameters()) {
+                        if (!has_lit(p)) return false;
+                    }
+                    return true;
+                })) return true;
+            out_error = ":or- missing matching (not (or p1 ... pn)) and all pi";
             return false;
         case ResoluteRule::IMP_PLUS:
-            if (any_pos_app(smtlib::IMPLIES)) return true;
-            out_error = ":=>+ missing positive (=> ...) literal";
+            // {(=> p1 ... pk), pi} for i < k-1, or {(=> p1 ... pk), (not pk)}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (neg || !is_app_named(atom, smtlib::IMPLIES) || atom->as_app()->num_params() < 2) return false;
+                    const auto& ps = atom->as_app()->parameters();
+                    for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                        if (has_lit(ps[i])) return true;
+                    }
+                    return has_neg_lit(ps.back());
+                })) return true;
+            out_error = ":=>+ missing matching (=> ...) and premise/negated conclusion";
             return false;
         case ResoluteRule::IMP_MINUS:
-            if (any_neg_app(smtlib::IMPLIES)) return true;
-            out_error = ":=>- missing negated (=> ...) literal";
+            // {(not (=> p1 ... pk)), (not p1), ..., (not p_{k-1}), pk}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (!neg || !is_app_named(atom, smtlib::IMPLIES) || atom->as_app()->num_params() < 2) return false;
+                    const auto& ps = atom->as_app()->parameters();
+                    for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                        if (!has_neg_lit(ps[i])) return false;
+                    }
+                    return has_lit(ps.back());
+                })) return true;
+            out_error = ":=>- missing matching (not (=> ...)), negated premises, and conclusion";
             return false;
         case ResoluteRule::IFF_PLUS1:
+            // {(= a b), (not a), (not b)} or {(= eq true), (not eq)}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    Term *a = nullptr, *b = nullptr;
+                    if (neg || !is_eq_pair(atom, a, b) || !a->sort()->real_sort()->is_bool_sort()) return false;
+                    if (has_neg_lit(a) && has_neg_lit(b)) return true;
+                    if (b == th.true_term() && has_neg_lit(a)) return true;
+                    if (a == th.true_term() && has_neg_lit(b)) return true;
+                    return false;
+                })) return true;
+            out_error = ":=+1 missing matching (= a b), (not a), (not b)";
+            return false;
         case ResoluteRule::IFF_PLUS2:
-        case ResoluteRule::EQ_PLUS:
-            if (any_pos_app(smtlib::EQUALS)) return true;
-            out_error = std::string(resolute_rule_name(rule)) + " missing positive (= ...) literal";
+            // {(= a b), a, b} or {(= eq false), eq}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    Term *a = nullptr, *b = nullptr;
+                    if (neg || !is_eq_pair(atom, a, b) || !a->sort()->real_sort()->is_bool_sort()) return false;
+                    if (has_lit(a) && has_lit(b)) return true;
+                    if (b == th.false_term() && has_lit(a)) return true;
+                    if (a == th.false_term() && has_lit(b)) return true;
+                    return false;
+                })) return true;
+            out_error = ":=+2 missing matching (= a b), a, b";
             return false;
         case ResoluteRule::IFF_MINUS1:
         case ResoluteRule::IFF_MINUS2:
+            // {(not (= p0 ... pn)), (not pi), p_{i+1}} or {..., pi, (not p_{i+1})}
+            // Note: 2-arg (= a b) is ID-canonicalized by norm_lit_term, so polarity orientation
+            // on {a, b} may swap across :-1 / :-2; both forms are sound Boolean tautologies.
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (!neg || !is_app_named(atom, smtlib::EQUALS) || atom->as_app()->num_params() < 2) return false;
+                    const auto& ps = atom->as_app()->parameters();
+                    if (!ps[0]->sort()->real_sort()->is_bool_sort()) return false;
+                    for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                        if (rule == ResoluteRule::IFF_MINUS1) {
+                            if (has_neg_lit(ps[i]) && has_lit(ps[i + 1])) return true;
+                            if (ps.size() == 2 && has_lit(ps[i]) && has_neg_lit(ps[i + 1])) return true;
+                        } else {
+                            if (has_lit(ps[i]) && has_neg_lit(ps[i + 1])) return true;
+                            if (ps.size() == 2 && has_neg_lit(ps[i]) && has_lit(ps[i + 1])) return true;
+                        }
+                    }
+                    return false;
+                })) return true;
+            out_error = std::string(resolute_rule_name(rule)) + " missing matching (not (= a b)) and opposite-polarity literals";
+            return false;
+        case ResoluteRule::EQ_PLUS:
+            // {(= p0 ... pn), (not (= p0 p1)), ..., (not (= p_{n-1} pn))}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (neg || !is_app_named(atom, smtlib::EQUALS) || atom->as_app()->num_params() < 2) return false;
+                    const auto& ps = atom->as_app()->parameters();
+                    for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                        if (!has_neg_lit(mk_raw_eq(ps[i], ps[i + 1]))) return false;
+                    }
+                    return true;
+                })) return true;
+            out_error = ":=+ missing matching (= p0 ... pn) and negated adjacent equalities";
+            return false;
         case ResoluteRule::EQ_MINUS:
-            if (any_neg_app(smtlib::EQUALS)) return true;
-            out_error = std::string(resolute_rule_name(rule)) + " missing negated (= ...) literal";
+            // {(not (= p0 ... pn)), (= pi pj)}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (!neg || !is_app_named(atom, smtlib::EQUALS) || atom->as_app()->num_params() < 2) return false;
+                    const auto& ps = atom->as_app()->parameters();
+                    for (size_t i = 0; i < ps.size(); ++i) {
+                        for (size_t j = i + 1; j < ps.size(); ++j) {
+                            if (has_lit(mk_raw_eq(ps[i], ps[j]))) return true;
+                        }
+                    }
+                    return false;
+                })) return true;
+            out_error = ":=- missing matching (not (= p0 ... pn)) and implied pair equality";
             return false;
         case ResoluteRule::XOR_PLUS:
-            if (any_pos_app(smtlib::XOR)) return true;
-            out_error = ":xor+ missing positive (xor ...) literal";
+            // {(xor a b), (not a), b} or {(xor a b), a, (not b)}
+            // Also allow left-associated n-ary step: (xor p0 ... p_{k-2} p_{k-1}) vs
+            // acc=(xor p0 ... p_{k-2}) and b=p_{k-1}.
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (neg || !is_app_named(atom, smtlib::XOR) || atom->as_app()->num_params() < 2) return false;
+                    const auto& ps = atom->as_app()->parameters();
+                    Term* a = (ps.size() == 2) ? ps[0] : th.term(th.xor_fun(), std::span<Term* const>(ps.data(), ps.size() - 1));
+                    Term* b = ps.back();
+                    return (has_neg_lit(a) && has_lit(b)) || (has_lit(a) && has_neg_lit(b));
+                })) return true;
+            out_error = ":xor+ missing matching (xor a b) and opposite-polarity literals";
             return false;
         case ResoluteRule::XOR_MINUS:
-            if (any_neg_app(smtlib::XOR)) return true;
-            out_error = ":xor- missing negated (xor ...) literal";
+            // {(not (xor a b)), (not a), (not b)} or {(not (xor a b)), a, b}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (!neg || !is_app_named(atom, smtlib::XOR) || atom->as_app()->num_params() < 2) return false;
+                    const auto& ps = atom->as_app()->parameters();
+                    Term* a = (ps.size() == 2) ? ps[0] : th.term(th.xor_fun(), std::span<Term* const>(ps.data(), ps.size() - 1));
+                    Term* b = ps.back();
+                    return (has_neg_lit(a) && has_neg_lit(b)) || (has_lit(a) && has_lit(b));
+                })) return true;
+            out_error = ":xor- missing matching (not (xor a b)) and same-polarity literals";
             return false;
         case ResoluteRule::DISTINCT_PLUS:
-            if (any_pos_app(smtlib::DISTINCT)) return true;
-            out_error = ":distinct+ missing positive (distinct ...) literal";
+            // {(distinct p0 ... pn), (= pi pj) for all i < j}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (neg || !is_app_named(atom, smtlib::DISTINCT) || atom->as_app()->num_params() < 2) return false;
+                    const auto& ps = atom->as_app()->parameters();
+                    for (size_t i = 0; i < ps.size(); ++i) {
+                        for (size_t j = i + 1; j < ps.size(); ++j) {
+                            if (!has_lit(mk_raw_eq(ps[i], ps[j]))) return false;
+                        }
+                    }
+                    return true;
+                })) return true;
+            out_error = ":distinct+ missing matching (distinct ...) and all pairwise equalities";
             return false;
         case ResoluteRule::DISTINCT_MINUS:
-            if (any_neg_app(smtlib::DISTINCT)) return true;
-            out_error = ":distinct- missing negated (distinct ...) literal";
+            // {(not (distinct p0 ... pn)), (not (= pi pj))}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (!neg || !is_app_named(atom, smtlib::DISTINCT) || atom->as_app()->num_params() < 2) return false;
+                    const auto& ps = atom->as_app()->parameters();
+                    for (size_t i = 0; i < ps.size(); ++i) {
+                        for (size_t j = i + 1; j < ps.size(); ++j) {
+                            if (has_neg_lit(mk_raw_eq(ps[i], ps[j]))) return true;
+                        }
+                    }
+                    return false;
+                })) return true;
+            out_error = ":distinct- missing matching (not (distinct ...)) and negated pair equality";
             return false;
         case ResoluteRule::ITE1:
+            // Bool: {(not (ite c t e)), (not c), t} or {(ite c t e), (not c), (not t)}
+            // Value: {(not c), (= (ite c t e) t)} or {(= (ite true t e) t)}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (is_app_named(atom, smtlib::ITE) && atom->as_app()->num_params() == 3) {
+                        Term* c = atom->as_app()->param(0);
+                        Term* t = atom->as_app()->param(1);
+                        if (!has_neg_lit(c) && c != th.true_term()) return false;
+                        return neg ? has_lit(t) : has_neg_lit(t);
+                    }
+                    Term *a = nullptr, *b = nullptr;
+                    if (!neg && is_eq_pair(atom, a, b)) {
+                        auto chk = [&](Term* it, Term* val) {
+                            if (!is_app_named(it, smtlib::ITE) || it->as_app()->num_params() != 3) return false;
+                            Term* c = it->as_app()->param(0);
+                            Term* t = it->as_app()->param(1);
+                            return val == t && (c == th.true_term() || has_neg_lit(c));
+                        };
+                        return chk(a, b) || chk(b, a);
+                    }
+                    return false;
+                })) return true;
+            out_error = ":ite1 clause does not match (ite c t e) true-branch rule";
+            return false;
         case ResoluteRule::ITE2:
-            if (any_lit([&](Term* l) {
-                bool found = false;
-                std::vector<Term*> st{l};
-                while (!st.empty()) {
-                    Term* t = unwrap_annot(st.back()); st.pop_back();
-                    if (!t || !t->is_application()) continue;
-                    if (t->as_app()->function()->name() == smtlib::ITE) { found = true; break; }
-                    for (Term* p : t->as_app()->parameters()) st.push_back(p);
-                }
-                return found;
-            })) return true;
-            out_error = std::string(resolute_rule_name(rule)) + " missing ite term";
+            // Bool: {(not (ite c t e)), c, e} or {(ite c t e), c, (not e)}
+            // Value: {c, (= (ite c t e) e)} or {(= (ite false t e) e)}
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    if (is_app_named(atom, smtlib::ITE) && atom->as_app()->num_params() == 3) {
+                        Term* c = atom->as_app()->param(0);
+                        Term* e = atom->as_app()->param(2);
+                        if (!has_lit(c) && c != th.false_term()) return false;
+                        return neg ? has_lit(e) : has_neg_lit(e);
+                    }
+                    Term *a = nullptr, *b = nullptr;
+                    if (!neg && is_eq_pair(atom, a, b)) {
+                        auto chk = [&](Term* it, Term* val) {
+                            if (!is_app_named(it, smtlib::ITE) || it->as_app()->num_params() != 3) return false;
+                            Term* c = it->as_app()->param(0);
+                            Term* e = it->as_app()->param(2);
+                            return val == e && (c == th.false_term() || has_lit(c));
+                        };
+                        return chk(a, b) || chk(b, a);
+                    }
+                    return false;
+                })) return true;
+            out_error = ":ite2 clause does not match (ite c t e) false-branch rule";
             return false;
         case ResoluteRule::FORALL_PLUS:
         case ResoluteRule::FORALL_MINUS:
-            if (any_lit([&](Term* l) { bool n = false; Term* a = strip_neg(l, n); return a && a->is_quantified() && a->as_quant()->is_forall(); })) return true;
-            out_error = std::string(resolute_rule_name(rule)) + " missing forall quantifier literal";
-            return false;
         case ResoluteRule::EXISTS_PLUS:
-        case ResoluteRule::EXISTS_MINUS:
-            if (any_lit([&](Term* l) { bool n = false; Term* a = strip_neg(l, n); return a && a->is_quantified() && a->as_quant()->is_exists(); })) return true;
-            out_error = std::string(resolute_rule_name(rule)) + " missing exists quantifier literal";
+        case ResoluteRule::EXISTS_MINUS: {
+            // Exact quantifier body matching: require quantifier literal + an instance literal
+            // matching body under a consistent variable-to-term substitution.
+            auto match_inst = [&](Term* pat, Term* inst,
+                                  const std::unordered_set<Term*, TermPtrHash, TermPtrEq>& bvars,
+                                  std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& env,
+                                  auto&& self) -> bool {
+                pat = unwrap_annot(pat);
+                inst = unwrap_annot(inst);
+                if (!pat || !inst) return false;
+                if (bvars.count(pat)) {
+                    auto it = env.find(pat);
+                    if (it != env.end()) return it->second == inst;
+                    if (pat->sort()->real_sort() != inst->sort()->real_sort()) return false;
+                    env[pat] = inst;
+                    return true;
+                }
+                if (pat == inst) return true;
+                if (pat->is_application() && inst->is_application()) {
+                    auto* pa = pat->as_app();
+                    auto* ia = inst->as_app();
+                    if (pa->function() != ia->function() || pa->num_params() != ia->num_params()) return false;
+                    for (size_t i = 0; i < pa->num_params(); ++i) {
+                        if (!self(pa->param(i), ia->param(i), bvars, env, self)) return false;
+                    }
+                    return true;
+                }
+                return false;
+            };
+            bool want_forall = (rule == ResoluteRule::FORALL_PLUS || rule == ResoluteRule::FORALL_MINUS);
+            bool want_neg_q = (rule == ResoluteRule::FORALL_MINUS || rule == ResoluteRule::EXISTS_MINUS);
+            bool want_neg_b = (rule == ResoluteRule::FORALL_PLUS || rule == ResoluteRule::EXISTS_PLUS);
+            for (Term* l : lits) {
+                bool qneg = false;
+                Term* qa = strip_neg(l, qneg);
+                if (qneg != want_neg_q || !qa || !qa->is_quantified()) continue;
+                auto* q = qa->as_quant();
+                if (q->is_forall() != want_forall) continue;
+                std::unordered_set<Term*, TermPtrHash, TermPtrEq> bvars(q->variables().begin(), q->variables().end());
+                for (Term* l2 : lits) {
+                    if (l2 == l) continue;
+                    bool bneg = false;
+                    Term* ba = strip_neg(l2, bneg);
+                    if (bneg != want_neg_b) continue;
+                    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> env;
+                    if (match_inst(q->subformula(), ba, bvars, env, match_inst)) return true;
+                }
+            }
+            out_error = std::string(resolute_rule_name(rule)) + " failed exact quantifier instantiation check";
+            return false;
+        }
+        case ResoluteRule::DEL_ANNOT:
+            // {(= (! t ...) t)} or {(not (! t ...)), t} (latter already covered by check_tautology_clause)
+            if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    Term *a = nullptr, *b = nullptr;
+                    return !neg && is_eq_pair(atom, a, b) && unwrap_annot(a) == unwrap_annot(b);
+                })) return true;
+            out_error = ":del! clause does not equate annotated term with its subterm";
             return false;
         case ResoluteRule::EXPAND:
-        case ResoluteRule::DEL_ANNOT:
-            return true;
+            if (aux_defs && match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
+                    Term *a = nullptr, *b = nullptr;
+                    if (neg || !is_eq_pair(atom, a, b)) return false;
+                    Term* ua = unwrap_annot(a);
+                    Term* ub = unwrap_annot(b);
+                    for (const auto& [sym_t, def_t] : *aux_defs) {
+                        if ((ua == sym_t && ub == def_t) || (ub == sym_t && ua == def_t)) return true;
+                    }
+                    return false;
+                })) return true;
+            out_error = ":expand clause does not match any known definition";
+            return false;
         default:
-            return true;
+            out_error = "Unhandled core rule in verify_core_axiom: " + std::string(resolute_rule_name(rule));
+            return false;
     }
 }
 
@@ -961,29 +1225,95 @@ bool verify_arith_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::
         }
         return false;
     };
+    auto has_denom_zero_guard = [&](Term* denom) -> bool {
+        denom = unwrap_annot(denom);
+        if (!denom) return false;
+        for (Term* l : lits) {
+            bool neg = false;
+            Term* atom = strip_neg(l, neg);
+            Term *a = nullptr, *b = nullptr;
+            if (neg || !is_eq_pair(atom, a, b)) continue;
+            a = unwrap_annot(a); b = unwrap_annot(b);
+            if ((a == denom && b->is_constant() && b->as_const()->rational().is_zero()) ||
+                (b == denom && a->is_constant() && a->as_const()->rational().is_zero())) {
+                return true;
+            }
+        }
+        return false;
+    };
     switch (rule) {
-        case ResoluteRule::TRICHOTOMY:
-            if (lits.size() >= 2 && (has_fn(smtlib::LT) || has_fn(smtlib::LEQ) || has_fn(smtlib::GT) || has_fn(smtlib::GEQ)) && has_fn(smtlib::EQUALS)) return true;
-            out_error = ":trichotomy requires ordering and equality literals";
+        case ResoluteRule::TRICHOTOMY: {
+            // Exact 3-way trichotomy over identical affine difference `d = a - b`:
+            // `(a < b) \/ (= a b) \/ (b < a)` (or equivalent `<=`/`>=`/`>`/`not` forms).
+            for (Term* l : lits) {
+                bool neg = false;
+                Term* atom = strip_neg(l, neg);
+                Term *ea = nullptr, *eb = nullptr;
+                if (neg || !is_eq_pair(atom, ea, eb) ||
+                    !ea->sort()->is_numeric_sort() || !eb->sort()->is_numeric_sort()) continue;
+                SMTAffineTerm de = SMTAffineTerm::from_term(ea);
+                de.add(Rational::mone(), SMTAffineTerm::from_term(eb));
+                SMTAffineTerm neg_de = de; neg_de.negate();
+                bool has_lt = false, has_gt = false;
+                for (Term* l2 : lits) {
+                    if (l2 == l) continue;
+                    bool n2 = false;
+                    Term* a2 = strip_neg(l2, n2);
+                    if (!a2 || !a2->is_application() || a2->as_app()->num_params() != 2) continue;
+                    std::string_view fn = a2->as_app()->function()->name();
+                    if (fn != smtlib::LEQ && fn != smtlib::LT && fn != smtlib::GEQ && fn != smtlib::GT) continue;
+                    bool flip = (fn == smtlib::GEQ || fn == smtlib::GT);
+                    bool strict = (fn == smtlib::LT || fn == smtlib::GT);
+                    SMTAffineTerm d2 = SMTAffineTerm::from_term(a2->as_app()->param(flip ? 1 : 0));
+                    d2.add(Rational::mone(), SMTAffineTerm::from_term(a2->as_app()->param(flip ? 0 : 1)));
+                    if (n2) { d2.negate(); strict = !strict; }
+                    if (d2 == de) has_lt = true;
+                    else if (d2 == neg_de) has_gt = true;
+                    (void)strict;
+                }
+                if (has_lt && has_gt) return true;
+            }
+            out_error = ":trichotomy requires matching <, =, > literals on the same expression";
             return false;
-        case ResoluteRule::TOTAL:
-            if (lits.size() >= 2 && (has_fn(smtlib::LEQ) || has_fn(smtlib::LT) || has_fn(smtlib::GEQ) || has_fn(smtlib::GT))) return true;
-            out_error = ":total requires at least two ordering literals";
-            return false;
-        case ResoluteRule::TOTAL_INT: {
-            if (lits.size() == 2) {
-                SMTAffineTerm a0, a1;
-                bool st0 = false, eq0 = false, st1 = false, eq1 = false;
-                if (negated_arith_lit_to_affine(lits[0], a0, st0, eq0) &&
-                    negated_arith_lit_to_affine(lits[1], a1, st1, eq1) && !eq0 && !eq1) {
-                    SMTAffineTerm sum = a0; sum.add(Rational::one(), a1);
-                    if (sum.is_constant() && sum.constant().signum() > 0) return true;
-                    out_error = ":total-int bounds do not form a valid integer gap";
-                    return false;
+        }
+        case ResoluteRule::TOTAL: {
+            // Exact totality: `(a <= b) \/ (b < a)` or `(a <= b) \/ (b <= a)` on the same affine diff.
+            std::vector<std::pair<SMTAffineTerm, bool>> ineqs;
+            for (Term* l : lits) {
+                SMTAffineTerm a; bool st = false, ieq = false;
+                if (negated_arith_lit_to_affine(l, a, st, ieq) && !ieq) {
+                    ineqs.emplace_back(a, st);
                 }
             }
-            if (lits.size() >= 2 && (has_fn(smtlib::LEQ) || has_fn(smtlib::LT))) return true;
-            out_error = ":total-int requires two Int ordering literals";
+            for (size_t i = 0; i < ineqs.size(); ++i) {
+                for (size_t j = i + 1; j < ineqs.size(); ++j) {
+                    SMTAffineTerm sum = ineqs[i].first;
+                    sum.add(Rational::one(), ineqs[j].first);
+                    if (sum.is_constant()) {
+                        int sg = sum.constant().signum();
+                        if (sg > 0 || (sg == 0 && (ineqs[i].second || ineqs[j].second))) return true;
+                    }
+                }
+            }
+            out_error = ":total requires complementary ordering literals on the same expression";
+            return false;
+        }
+        case ResoluteRule::TOTAL_INT: {
+            std::vector<SMTAffineTerm> ineqs;
+            for (Term* l : lits) {
+                SMTAffineTerm a; bool st = false, ieq = false;
+                if (negated_arith_lit_to_affine(l, a, st, ieq) && !ieq) {
+                    ineqs.push_back(a);
+                }
+            }
+            for (size_t i = 0; i < ineqs.size(); ++i) {
+                for (size_t j = i + 1; j < ineqs.size(); ++j) {
+                    SMTAffineTerm sum = ineqs[i];
+                    sum.add(Rational::one(), ineqs[j]);
+                    if (sum.is_constant() && sum.constant().signum() > 0) return true;
+                }
+            }
+            out_error = ":total-int bounds do not form a valid integer gap";
             return false;
         }
         case ResoluteRule::POLY_PLUS:
@@ -1099,10 +1429,62 @@ bool verify_arith_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::
             out_error = std::string(resolute_rule_name(rule)) + " missing numeric equality";
             return false;
         }
-        case ResoluteRule::MULPOS:
-            if (has_fn(smtlib::MUL) || has_fn(smtlib::LEQ) || has_fn(smtlib::LT)) return true;
-            out_error = ":mulpos missing arithmetic inequality/product";
+        case ResoluteRule::MULPOS: {
+            // Require a positive product inequality together with sign guards on its factors,
+            // e.g. `(<= a 0) \/ (<= b 0) \/ (<= 0 (* a b))` (or `<` / `>=` / `>` equivalents).
+            auto get_sign_bound = [](Term* l, Term*& out_term, bool& out_is_pos, bool& out_strict) -> bool {
+                bool neg = false;
+                Term* atom = strip_neg(l, neg);
+                if (!atom || !atom->is_application() || atom->as_app()->num_params() != 2) return false;
+                std::string_view fn = atom->as_app()->function()->name();
+                if (fn != smtlib::LEQ && fn != smtlib::LT && fn != smtlib::GEQ && fn != smtlib::GT) return false;
+                bool flip = (fn == smtlib::GEQ || fn == smtlib::GT);
+                bool strict = (fn == smtlib::LT || fn == smtlib::GT);
+                SMTAffineTerm d = SMTAffineTerm::from_term(atom->as_app()->param(flip ? 1 : 0));
+                d.add(Rational::mone(), SMTAffineTerm::from_term(atom->as_app()->param(flip ? 0 : 1)));
+                if (neg) { d.negate(); strict = !strict; }
+                if (!d.constant().is_zero() || d.num_summands() != 1) return false;
+                const auto& se = *d.summands().begin();
+                out_term = unwrap_annot(se.key);
+                out_is_pos = (se.value.signum() < 0); // -t <= 0  <=>  t >= 0
+                out_strict = strict;
+                return true;
+            };
+            for (Term* l : lits) {
+                Term* prod = nullptr; bool p_pos = false, p_strict = false;
+                if (!get_sign_bound(l, prod, p_pos, p_strict) || !prod || !prod->is_application() ||
+                    prod->as_app()->function()->name() != smtlib::MUL || prod->as_app()->num_params() < 2) {
+                    continue;
+                }
+                int neg_sign_count = 0;
+                bool all_guarded = true;
+                for (Term* fac : prod->as_app()->parameters()) {
+                    fac = unwrap_annot(fac);
+                    if (fac->is_constant()) {
+                        int sg = fac->as_const()->rational().signum();
+                        if (sg == 0) { all_guarded = false; break; }
+                        if (sg < 0) ++neg_sign_count;
+                        continue;
+                    }
+                    bool found = false;
+                    for (Term* lg : lits) {
+                        if (lg == l) continue;
+                        Term* gt = nullptr; bool g_pos = false, g_strict = false;
+                        if (!get_sign_bound(lg, gt, g_pos, g_strict) || gt != fac) continue;
+                        // In a clause `neg_guard \/ pos_conclusion`, `!g_pos` guards `fac > 0`.
+                        if (g_pos) ++neg_sign_count;
+                        found = true;
+                        break;
+                    }
+                    if (!found) { all_guarded = false; break; }
+                }
+                if (all_guarded && ((p_pos && (neg_sign_count % 2 == 0)) || (!p_pos && (neg_sign_count % 2 == 1)))) {
+                    return true;
+                }
+            }
+            out_error = ":mulpos missing matching product sign guards";
             return false;
+        }
         case ResoluteRule::TO_INT_HIGH:
         case ResoluteRule::TO_INT_LOW: {
             if (!has_fn(smtlib::TO_INT)) {
@@ -1154,12 +1536,44 @@ bool verify_arith_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::
             return false;
         }
         case ResoluteRule::TO_REAL_DEF:
-            if (has_fn(smtlib::TO_REAL)) return true;
-            out_error = ":to_real-def missing to_real term";
+            for (Term* l : lits) {
+                bool neg = false; Term* atom = strip_neg(l, neg);
+                Term *a = nullptr, *b = nullptr;
+                if (!neg && is_eq_pair(atom, a, b) &&
+                    a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort() &&
+                    (is_app_named(a, smtlib::TO_REAL) || is_app_named(b, smtlib::TO_REAL)) &&
+                    SMTAffineTerm::from_term(a) == SMTAffineTerm::from_term(b)) {
+                    return true;
+                }
+            }
+            out_error = ":to_real-def missing valid (= (to_real x) x) equality";
             return false;
         case ResoluteRule::DIVIDE_DEF:
-            if (has_fn(smtlib::DIVIDE)) return true;
-            out_error = ":/def missing / term";
+            for (Term* l : lits) {
+                bool neg = false; Term* atom = strip_neg(l, neg);
+                Term *a = nullptr, *b = nullptr;
+                if (neg || !is_eq_pair(atom, a, b)) continue;
+                auto match_divdef = [&](Term* mul_t, Term* num_t) -> bool {
+                    mul_t = unwrap_annot(mul_t);
+                    num_t = unwrap_annot(num_t);
+                    if (!mul_t || !mul_t->is_application() || mul_t->as_app()->function()->name() != smtlib::MUL ||
+                        mul_t->as_app()->num_params() != 2) return false;
+                    auto chk = [&](Term* div_t, Term* d_t) {
+                        div_t = unwrap_annot(div_t);
+                        d_t = unwrap_annot(d_t);
+                        if (!div_t || !div_t->is_application() || div_t->as_app()->function()->name() != smtlib::DIVIDE ||
+                            div_t->as_app()->num_params() != 2) return false;
+                        if (unwrap_annot(div_t->as_app()->param(0)) != num_t ||
+                            unwrap_annot(div_t->as_app()->param(1)) != d_t) return false;
+                        if (d_t->is_constant()) return !d_t->as_const()->rational().is_zero();
+                        return has_denom_zero_guard(d_t);
+                    };
+                    return chk(mul_t->as_app()->param(0), mul_t->as_app()->param(1)) ||
+                           chk(mul_t->as_app()->param(1), mul_t->as_app()->param(0));
+                };
+                if (match_divdef(a, b) || match_divdef(b, a)) return true;
+            }
+            out_error = ":/def requires (= (* d (/ n d)) n) with nonzero constant d or (= d 0) guard";
             return false;
         case ResoluteRule::DIV_LOW:
         case ResoluteRule::DIV_HIGH: {
@@ -1210,8 +1624,33 @@ bool verify_arith_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::
                             exp_le.add(Rational::one().sub(abs_k));
                             if ((strict && d == exp_lt) || (!strict && d == exp_le)) return true;
                         }
-                    } else {
-                        return true;
+                    } else if (has_denom_zero_guard(denom)) {
+                        // Require matching symbolic multiplication inequality:
+                        //   :div-low : (* denom (div x denom)) - x <= 0
+                        //   :div-high: x - (* denom (div x denom)) - |denom| < 0
+                        auto matches_mul = [&](Term* t, Term* f1, Term* f2) {
+                            t = unwrap_annot(t);
+                            if (!t || !t->is_application() || t->as_app()->function()->name() != smtlib::MUL ||
+                                t->as_app()->num_params() != 2) return false;
+                            Term* p0 = unwrap_annot(t->as_app()->param(0));
+                            Term* p1 = unwrap_annot(t->as_app()->param(1));
+                            return (p0 == f1 && p1 == f2) || (p0 == f2 && p1 == f1);
+                        };
+                        for (const auto& se2 : d.summands()) {
+                            Term* mt = unwrap_annot(se2.key);
+                            if (!matches_mul(mt, denom, qt)) continue;
+                            if (rule == ResoluteRule::DIV_LOW) {
+                                SMTAffineTerm exp(mt);
+                                exp.add(Rational::mone(), SMTAffineTerm::from_term(x));
+                                if (!strict && d == exp) return true;
+                            } else {
+                                SMTAffineTerm exp = SMTAffineTerm::from_term(x);
+                                exp.add(Rational::mone(), SMTAffineTerm(mt));
+                                SMTAffineTerm exp_pos = exp; exp_pos.add(Rational::mone(), SMTAffineTerm(denom));
+                                SMTAffineTerm exp_neg = exp; exp_neg.add(Rational::one(), SMTAffineTerm(denom));
+                                if (strict && (d == exp_pos || d == exp_neg)) return true;
+                            }
+                        }
                     }
                 }
             }
@@ -1264,20 +1703,35 @@ bool verify_arith_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::
                         }
                     }
                     if (saw_mod && saw_div) {
-                        // Allow symbolic denominator form `a = b*(div a b) + (mod a b)`
-                        bool has_const_denom = false;
+                        // Allow symbolic denominator form `a = b*(div a b) + (mod a b)` only when `(= b 0)` guards it.
                         for (const auto& se : d.summands()) {
                             Term* mt = unwrap_annot(se.key);
-                            if (mt && mt->is_application() && mt->as_app()->function()->name() == smtlib::MOD &&
-                                mt->as_app()->num_params() == 2) {
-                                Term* denom = unwrap_annot(mt->as_app()->param(1));
-                                if (denom && denom->is_constant() && denom->as_const()->rational().is_integral() &&
-                                    !denom->as_const()->rational().is_zero()) {
-                                    has_const_denom = true;
-                                }
+                            if (!mt || !mt->is_application() || mt->as_app()->function()->name() != smtlib::MOD ||
+                                mt->as_app()->num_params() != 2) continue;
+                            Term* x = unwrap_annot(mt->as_app()->param(0));
+                            Term* denom = unwrap_annot(mt->as_app()->param(1));
+                            if (denom && denom->is_constant() && denom->as_const()->rational().is_integral()) continue;
+                            if (!has_denom_zero_guard(denom)) continue;
+                            for (const auto& se2 : d.summands()) {
+                                Term* mul_t = unwrap_annot(se2.key);
+                                if (!mul_t || !mul_t->is_application() || mul_t->as_app()->function()->name() != smtlib::MUL ||
+                                    mul_t->as_app()->num_params() != 2) continue;
+                                auto is_div_pair = [&](Term* dt, Term* d2) {
+                                    dt = unwrap_annot(dt); d2 = unwrap_annot(d2);
+                                    return d2 == denom && dt && dt->is_application() &&
+                                           dt->as_app()->function()->name() == smtlib::DIV &&
+                                           dt->as_app()->num_params() == 2 &&
+                                           unwrap_annot(dt->as_app()->param(0)) == x &&
+                                           unwrap_annot(dt->as_app()->param(1)) == denom;
+                                };
+                                if (!is_div_pair(mul_t->as_app()->param(0), mul_t->as_app()->param(1)) &&
+                                    !is_div_pair(mul_t->as_app()->param(1), mul_t->as_app()->param(0))) continue;
+                                SMTAffineTerm exp = SMTAffineTerm::from_term(x);
+                                exp.add(Rational::mone(), SMTAffineTerm(mul_t));
+                                exp.add(Rational::mone(), SMTAffineTerm(mt));
+                                if (d == exp || neg_d == exp) return true;
                             }
                         }
-                        if (!has_const_denom) return true;
                     }
                 }
                 if (atom && atom->is_application() && atom->as_app()->num_params() == 2) {
@@ -2587,6 +3041,11 @@ bool verify_axiom(Theory& th, ResoluteRule rule, const std::string& param,
             if (check_tautology_clause(th, lits) || check_local_cc(th, lits)) return ok();
             out_error = std::string(resolute_rule_name(rule)) + " axiom failed congruence closure check";
             return false;
+        case ResoluteRule::ITE1:
+        case ResoluteRule::ITE2:
+            if (verify_ite_proxy_clause(th, lits, aux_defs)) return ok();
+            if (!verify_core_axiom(th, rule, lits, aux_defs, out_error)) return false;
+            return ok();
         case ResoluteRule::NOT_PLUS:
         case ResoluteRule::NOT_MINUS:
         case ResoluteRule::OR_PLUS:
@@ -2605,18 +3064,13 @@ bool verify_axiom(Theory& th, ResoluteRule rule, const std::string& param,
         case ResoluteRule::EQ_MINUS:
         case ResoluteRule::DISTINCT_PLUS:
         case ResoluteRule::DISTINCT_MINUS:
-        case ResoluteRule::ITE1:
-        case ResoluteRule::ITE2:
-            if (verify_ite_proxy_clause(th, lits, aux_defs)) return ok();
-            if (!verify_core_axiom(th, rule, lits, out_error)) return false;
-            return ok();
         case ResoluteRule::EXPAND:
         case ResoluteRule::DEL_ANNOT:
         case ResoluteRule::FORALL_PLUS:
         case ResoluteRule::FORALL_MINUS:
         case ResoluteRule::EXISTS_PLUS:
         case ResoluteRule::EXISTS_MINUS:
-            if (!verify_core_axiom(th, rule, lits, out_error)) return false;
+            if (!verify_core_axiom(th, rule, lits, aux_defs, out_error)) return false;
             return ok();
         case ResoluteRule::FARKAS:
             if (!verify_farkas_clause(th, lits, param, out_error)) return false;
@@ -2656,12 +3110,31 @@ bool verify_axiom(Theory& th, ResoluteRule rule, const std::string& param,
             for (Term* l : lits) {
                 bool neg = false; Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
-                if (!neg && is_eq_pair(atom, a, b)) {
-                    Term *sa = nullptr, *si = nullptr;
-                    if (is_select_term(a, sa, si) || is_select_term(b, sa, si)) return ok();
-                }
+                if (neg || !is_eq_pair(atom, a, b)) continue;
+                auto match_ss1_eq = [&](Term* sel, Term* val) -> bool {
+                    Term *arr = nullptr, *idx = nullptr;
+                    if (!is_select_term(sel, arr, idx)) return false;
+                    // Walk all store terms in the clause connected via negated equalities
+                    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+                    std::vector<Term*> st(lits.begin(), lits.end());
+                    while (!st.empty()) {
+                        Term* t = unwrap_annot(st.back()); st.pop_back();
+                        if (!t || !seen.insert(t).second) continue;
+                        Term *base = nullptr, *si = nullptr, *sv = nullptr;
+                        if (is_store_term(t, base, si, sv) && sv == val &&
+                            check_local_weak_eq_reach(lits, arr, t, nullptr, false) &&
+                            check_local_weak_eq_reach(lits, si, idx, nullptr, false)) {
+                            return true;
+                        }
+                        if (t->is_application()) {
+                            for (Term* p : t->as_app()->parameters()) st.push_back(p);
+                        }
+                    }
+                    return false;
+                };
+                if (match_ss1_eq(a, b) || match_ss1_eq(b, a)) return ok();
             }
-            out_error = ":selectstore1 missing positive select equality";
+            out_error = ":selectstore1 clause failed exact store/select reachability check";
             return false;
         case ResoluteRule::SELECTSTORE2:
             if (lits.size() == 2) {
@@ -2687,12 +3160,15 @@ bool verify_axiom(Theory& th, ResoluteRule rule, const std::string& param,
             for (Term* l : lits) {
                 bool neg = false; Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
-                if (!neg && is_eq_pair(atom, a, b)) {
-                    Term *sa = nullptr, *si = nullptr;
-                    if (is_select_term(a, sa, si) && is_select_term(b, sa, si)) return ok();
+                if (neg || !is_eq_pair(atom, a, b)) continue;
+                Term *sa1 = nullptr, *si1 = nullptr, *sa2 = nullptr, *si2 = nullptr;
+                if (!is_select_term(a, sa1, si1) || !is_select_term(b, sa2, si2)) continue;
+                if (check_local_weak_eq_reach(lits, sa1, sa2, si1, false) ||
+                    check_local_weak_eq_reach(lits, sa1, sa2, si2, false)) {
+                    return ok();
                 }
             }
-            out_error = ":selectstore2 missing positive select-select equality";
+            out_error = ":selectstore2 clause failed weak-i select reachability check";
             return false;
         case ResoluteRule::EXTDIFF:
             if (lits.size() == 2) {
@@ -2735,9 +3211,10 @@ bool verify_axiom(Theory& th, ResoluteRule rule, const std::string& param,
             for (Term* l : lits) {
                 bool neg = false; Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
-                if (!neg && is_eq_pair(atom, a, b) && a->sort()->real_sort()->is_array_sort()) return ok();
+                if (neg || !is_eq_pair(atom, a, b) || !a->sort()->real_sort()->is_array_sort()) continue;
+                if (check_local_weak_eq_reach(lits, a, b, nullptr, true)) return ok();
             }
-            out_error = ":extdiff missing positive array equality";
+            out_error = ":extdiff multi-literal clause failed weak-equivalence check";
             return false;
         case ResoluteRule::CONST:
             if (lits.size() == 1) {
@@ -2753,36 +3230,85 @@ bool verify_axiom(Theory& th, ResoluteRule rule, const std::string& param,
                 out_error = ":const unit clause does not match (= (select (const v) i) v)";
                 return false;
             }
+            // Exact constArrayEq: `(not (= (const v1) (const v2))) \/ (= v1 v2)`.
+            if (lits.size() == 2) {
+                auto match_ceq = [](Term* neg_eq, Term* pos_eq) -> bool {
+                    bool nn = false, np = false;
+                    Term* an = strip_neg(neg_eq, nn);
+                    Term* ap = strip_neg(pos_eq, np);
+                    Term *a0 = nullptr, *a1 = nullptr, *p0 = nullptr, *p1 = nullptr;
+                    if (!nn || np || !is_eq_pair(an, a0, a1) || !is_eq_pair(ap, p0, p1)) return false;
+                    Term *v0 = nullptr, *v1 = nullptr;
+                    if (!is_const_arr_term(a0, v0) || !is_const_arr_term(a1, v1)) return false;
+                    return (p0 == v0 && p1 == v1) || (p0 == v1 && p1 == v0);
+                };
+                if (match_ceq(lits[0], lits[1]) || match_ceq(lits[1], lits[0])) return ok();
+            }
             for (Term* l : lits) {
                 bool neg = false; Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
-                if (!neg && is_eq_pair(atom, a, b)) return ok();
+                if (neg || !is_eq_pair(atom, a, b)) continue;
+                auto match_c_reach = [&](Term* sel, Term* val) -> bool {
+                    Term *arr = nullptr, *idx = nullptr;
+                    if (!is_select_term(sel, arr, idx)) return false;
+                    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+                    std::vector<Term*> st(lits.begin(), lits.end());
+                    while (!st.empty()) {
+                        Term* t = unwrap_annot(st.back()); st.pop_back();
+                        if (!t || !seen.insert(t).second) continue;
+                        Term* cv = nullptr;
+                        if (is_const_arr_term(t, cv) && cv == val &&
+                            check_local_weak_eq_reach(lits, arr, t, idx, false)) {
+                            return true;
+                        }
+                        if (t->is_application()) {
+                            for (Term* p : t->as_app()->parameters()) st.push_back(p);
+                        }
+                    }
+                    return false;
+                };
+                if (match_c_reach(a, b) || match_c_reach(b, a)) return ok();
             }
-            out_error = ":const axiom missing positive equality";
+            out_error = ":const clause failed weak-i path check to const(v)";
             return false;
         case ResoluteRule::CONST_WEAKEQ: {
-            Term* pos_a = nullptr;
-            std::vector<Term*> const_arrs;
+            std::vector<std::pair<Term*, Term*>> const_arrs; // (const_term, value)
+            std::vector<std::pair<Term*, Term*>> pos_eqs;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+            std::vector<Term*> st;
             for (Term* l : lits) {
                 bool neg = false; Term* atom = strip_neg(l, neg);
                 Term *a = nullptr, *b = nullptr;
-                if (!is_eq_pair(atom, a, b)) continue;
-                if (!neg && !pos_a) { pos_a = a; }
-                Term* cv = nullptr;
-                if (is_const_arr_term(a, cv)) const_arrs.push_back(a);
-                if (is_const_arr_term(b, cv)) const_arrs.push_back(b);
+                if (is_eq_pair(atom, a, b) && !neg) pos_eqs.emplace_back(a, b);
+                st.push_back(l);
             }
-            if (pos_a && const_arrs.size() >= 2) {
+            while (!st.empty()) {
+                Term* t = unwrap_annot(st.back()); st.pop_back();
+                if (!t || !seen.insert(t).second) continue;
+                Term* cv = nullptr;
+                if (is_const_arr_term(t, cv)) const_arrs.emplace_back(t, cv);
+                if (t->is_application()) {
+                    for (Term* p : t->as_app()->parameters()) st.push_back(p);
+                }
+            }
+            if (!pos_eqs.empty() && const_arrs.size() >= 2) {
                 for (size_t i = 0; i < const_arrs.size(); ++i) {
                     for (size_t j = i + 1; j < const_arrs.size(); ++j) {
-                        if (check_local_weak_eq_reach(lits, const_arrs[i], const_arrs[j], nullptr, true)) return ok();
+                        if (!check_local_weak_eq_reach(lits, const_arrs[i].first, const_arrs[j].first, nullptr, true)) {
+                            continue;
+                        }
+                        for (auto [pa, pb] : pos_eqs) {
+                            if (check_local_weak_eq_reach(lits, pa, const_arrs[i].second, nullptr, false) &&
+                                check_local_weak_eq_reach(lits, pb, const_arrs[j].second, nullptr, false)) return ok();
+                            if (check_local_weak_eq_reach(lits, pb, const_arrs[i].second, nullptr, false) &&
+                                check_local_weak_eq_reach(lits, pa, const_arrs[j].second, nullptr, false)) return ok();
+                        }
                     }
                 }
-                out_error = ":const-weakeq const arrays are not connected by equality/store path";
+                out_error = ":const-weakeq const arrays are not connected by equality/store path matching conclusion";
                 return false;
             }
-            if (pos_a && !lits.empty()) return ok();
-            out_error = ":const-weakeq failed weak-equivalence check";
+            out_error = ":const-weakeq requires two const arrays connected by equality/store path";
             return false;
         }
         case ResoluteRule::READ_CONST_WEAKEQ: {
@@ -2946,12 +3472,24 @@ ResoluteRule classify_cc(Theory& th, const CCAnnotation* cc, const std::vector<L
             for (Literal l : lits) {
                 if (l.is_negated()) continue;
                 Term *a = nullptr, *b = nullptr;
-                if (is_eq_pair(l.get_smt_formula(th), a, b)) {
-                    bool as = a->is_application() && a->as_app()->function()->name() == smtlib::SELECT;
-                    bool bs = b->is_application() && b->as_app()->function()->name() == smtlib::SELECT;
-                    if (as && bs) return ResoluteRule::SELECTSTORE2;
-                    if (as || bs) return ResoluteRule::SELECTSTORE1;
+                if (!is_eq_pair(l.get_smt_formula(th), a, b)) continue;
+                auto is_ss1 = [&](Term* sel, Term* val) {
+                    Term *arr = nullptr, *idx = nullptr, *sb = nullptr, *si = nullptr, *sv = nullptr;
+                    return is_select_term(sel, arr, idx) && is_store_term(arr, sb, si, sv) && sv == val;
+                };
+                if (lits.size() == 1 && (is_ss1(a, b) || is_ss1(b, a))) return ResoluteRule::SELECTSTORE1;
+                bool has_neg_eq = false;
+                for (Literal l2 : lits) {
+                    if (l2.is_negated()) {
+                        Term *x = nullptr, *y = nullptr;
+                        if (is_eq_pair(l2.get_smt_formula(th), x, y)) { has_neg_eq = true; break; }
+                    }
                 }
+                if (has_neg_eq && (is_ss1(a, b) || is_ss1(b, a))) return ResoluteRule::SELECTSTORE1;
+                bool as = a->is_application() && a->as_app()->function()->name() == smtlib::SELECT;
+                bool bs = b->is_application() && b->as_app()->function()->name() == smtlib::SELECT;
+                if (as && bs) return ResoluteRule::SELECTSTORE2;
+                if (as || bs) return ResoluteRule::SELECTSTORE1;
             }
             return ResoluteRule::SELECTSTORE1;
         }
@@ -2960,7 +3498,7 @@ ResoluteRule classify_cc(Theory& th, const CCAnnotation* cc, const std::vector<L
         if (r == "readOverWeakEQ") return ResoluteRule::READ_OVER_WEAKEQ;
         if (r == "readConstWeakEQ") return ResoluteRule::READ_CONST_WEAKEQ;
         if (r == "weakeqExt") return ResoluteRule::WEAKEQ_EXT;
-        if (r == "extDiff" || r == "extStore1" || r == "extFinite") return ResoluteRule::EXTDIFF;
+        if (r == "extDiff" || r == "extStore1") return ResoluteRule::EXTDIFF;
         return ResoluteRule::ORACLE;
     }
     if (cc->kind() == CCAnnotation::Kind::DataType) {
@@ -3144,24 +3682,35 @@ Term* build_resolute_leaf_term(Theory& th,
     return th.term(axiom_fn, th.annotated_term(anns, ct));
 }
 
-bool ResoluteChecker::check(Theory& th,
-                            Term* proof_term,
-                            std::string& out_error,
-                            ResoluteStats* out_stats,
-                            bool allow_oracle,
-                            const std::vector<std::pair<Term*, Term*>>* aux_defs) {
+bool ResoluteChecker::check_conclusion(Theory& th,
+                                       Term* proof_term,
+                                       std::vector<Term*>& out_conclusion,
+                                       std::string& out_error,
+                                       ResoluteStats* out_stats,
+                                       bool allow_oracle,
+                                       const std::vector<std::pair<Term*, Term*>>* aux_defs) {
+    out_conclusion.clear();
     if (!proof_term) {
         out_error = "Null Resolute proof term";
         return false;
     }
     if (out_stats) *out_stats = ResoluteStats{};
 
+    auto is_reserved_meta_name = [](std::string_view name) {
+        return name == "true" || name == "false" || name == "not" || name == "and" ||
+               name == "or" || name == "xor" || name == "=>" || name == "=" ||
+               name == "distinct" || name == "ite" || name == "+" || name == "-" ||
+               name == "*" || name == "/" || name == "div" || name == "mod" ||
+               name == "<" || name == "<=" || name == ">" || name == ">=" ||
+               name == "select" || name == "store" || name == "to_real" || name == "to_int";
+    };
+
     std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> memo;
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> leaf_raw;
     std::unordered_set<std::string> meta_fun_defs;
     auto unwrap_meta = [&](Term* t, bool record_defs) -> Term* {
         // Unwrap annotations (including :define-fun / :refine-fun / :declare-fun)
-        // and reject duplicate named defs on first visit
+        // and reject duplicate named defs or shadowing of built-in symbols on first visit
         // (matching MinimalProofChecker.java DefineFunWalker / addRefineFun).
         while (t && t->is_annotated()) {
             if (record_defs) {
@@ -3169,9 +3718,15 @@ bool ResoluteChecker::check(Theory& th,
                     if ((an.key == ":define-fun" || an.key == ":refine-fun") &&
                         std::holds_alternative<std::string_view>(an.value)) {
                         std::string fn_name(std::get<std::string_view>(an.value));
-                        if (!fn_name.empty() && !meta_fun_defs.insert(fn_name).second) {
-                            out_error = "Duplicate " + std::string(an.key) + " definition: " + fn_name;
-                            return nullptr;
+                        if (!fn_name.empty()) {
+                            if (is_reserved_meta_name(fn_name)) {
+                                out_error = std::string(an.key) + " attempts to shadow built-in symbol: " + fn_name;
+                                return nullptr;
+                            }
+                            if (!meta_fun_defs.insert(fn_name).second) {
+                                out_error = "Duplicate " + std::string(an.key) + " definition: " + fn_name;
+                                return nullptr;
+                            }
                         }
                     }
                 }
@@ -3307,7 +3862,25 @@ bool ResoluteChecker::check(Theory& th,
     }
 
     auto it = memo.find(proof_term);
-    if (it == memo.end() || !it->second.empty()) {
+    if (it == memo.end()) {
+        out_error = "Resolute proof root was not evaluated";
+        return false;
+    }
+    out_conclusion = it->second;
+    return true;
+}
+
+bool ResoluteChecker::check(Theory& th,
+                            Term* proof_term,
+                            std::string& out_error,
+                            ResoluteStats* out_stats,
+                            bool allow_oracle,
+                            const std::vector<std::pair<Term*, Term*>>* aux_defs) {
+    std::vector<Term*> conclusion;
+    if (!check_conclusion(th, proof_term, conclusion, out_error, out_stats, allow_oracle, aux_defs)) {
+        return false;
+    }
+    if (!conclusion.empty()) {
         out_error = "Resolute proof root does not derive the empty clause (false)";
         return false;
     }

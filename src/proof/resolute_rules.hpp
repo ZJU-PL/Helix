@@ -140,6 +140,15 @@ public:
                       ResoluteStats* out_stats = nullptr,
                       bool allow_oracle = true,
                       const std::vector<std::pair<Term*, Term*>>* aux_defs = nullptr);
+
+    // Verify a Resolute proof DAG and return the derived conclusion clause literals.
+    static bool check_conclusion(Theory& th,
+                                 Term* proof_term,
+                                 std::vector<Term*>& out_conclusion,
+                                 std::string& out_error,
+                                 ResoluteStats* out_stats = nullptr,
+                                 bool allow_oracle = true,
+                                 const std::vector<std::pair<Term*, Term*>>* aux_defs = nullptr);
 };
 
 } // namespace helix

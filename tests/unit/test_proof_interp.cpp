@@ -1065,6 +1065,121 @@ static void test_root_resolute_dag_rpi_gcd_and_array_strictness() {
     std::cout << "[PASS] test_root_resolute_dag_rpi_gcd_and_array_strictness\n";
 }
 
+static void test_phase1_strict_checker_and_model_prover() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "test_phase1_strict_checker_and_model_prover FAILED: " << msg << "\n";
+            std::abort();
+        }
+    };
+    Theory th(Logics::value_of("QF_AUFLIA"));
+    Sort* bs = th.bool_sort();
+    Sort* is = th.int_sort();
+    Sort* i_arr[2] = {is, is};
+    Sort* arr_s = th.get_sort(smtlib::ARRAY, {}, i_arr);
+    Sort* p1[1] = {bs};
+    Sort* p3[3] = {bs, bs, bs};
+    FunctionSymbol* f_ax = th.get_or_create_instantiated_fun("axiom", {}, p1, bs, FunctionSymbol::INTERNAL);
+    FunctionSymbol* f_as = th.get_or_create_instantiated_fun("assume", {}, p1, bs, FunctionSymbol::INTERNAL);
+    FunctionSymbol* f_rs = th.get_or_create_instantiated_fun("res", {}, p3, bs, FunctionSymbol::INTERNAL);
+
+    Term* p = th.term(th.declare_fun("p", {}, bs));
+    Term* q = th.term(th.declare_fun("q", {}, bs));
+    Term* x = th.term(th.declare_fun("x", {}, is));
+    Term* y = th.term(th.declare_fun("y", {}, is));
+    Term* d = th.term(th.declare_fun("d", {}, is));
+    Term* a = th.term(th.declare_fun("a", {}, arr_s));
+    Term* b = th.term(th.declare_fun("b", {}, arr_s));
+    Term* c_arr = th.term(th.get_function_with_result(smtlib::CONST_SYM, {}, arr_s, std::array<Sort*, 1>{is}), x);
+    Term* c_arr2 = th.term(th.get_function_with_result(smtlib::CONST_SYM, {}, arr_s, std::array<Sort*, 1>{is}), y);
+
+    auto mk_ax = [&](std::string_view rule, Term* body) {
+        Annotation ann{th.intern_string(rule), std::monostate{}};
+        return th.term(f_ax, th.annotated_term({&ann, 1}, body));
+    };
+    auto reject_unit = [&](std::string_view rule, Term* body, const char* msg) {
+        Term* ax = mk_ax(rule, body);
+        std::vector<Term*> concl;
+        std::string err;
+        chk(!ResoluteChecker::check_conclusion(th, ax, concl, err, nullptr, false), msg);
+    };
+
+    // 1. Bogus core axioms must be rejected strictly.
+    reject_unit(":or+", th.term(th.or_fun(), p, q), "Bogus :or+ of unrelated literals must fail");
+    reject_unit(":and-", th.term(th.or_fun(), th.mk_not(th.mk_and(p, p)), q), "Bogus :and- must fail");
+    reject_unit(":ite1", th.mk_or(th.mk_not(p), th.mk_eq(th.mk_ite(p, x, y), y)), "Bogus :ite1 wrong branch must fail");
+    reject_unit(":del!", th.mk_eq(x, y), "Bogus :del! equating distinct terms must fail");
+    reject_unit(":expand", th.mk_eq(x, y), "Bogus :expand without aux_defs must fail");
+    reject_unit(":total-int", th.mk_or(th.term("<=", std::array<Term*, 2>{x, y}),
+                                        th.term("<=", std::array<Term*, 2>{x, th.term("+", std::array<Term*, 2>{y, th.numeral(1, is)})})),
+                "Bogus :total-int non-gap must fail");
+    Term* div_xd = th.term("div", std::array<Term*, 2>{x, d});
+    Term* mod_xd = th.term("mod", std::array<Term*, 2>{x, d});
+    reject_unit(":div-low", th.term("<=", std::array<Term*, 2>{th.term("*", std::array<Term*, 2>{d, div_xd}), x}),
+                "Unguarded symbolic :div-low must fail");
+    reject_unit(":mod-def", th.mk_eq(x, th.term("+", std::array<Term*, 2>{th.term("*", std::array<Term*, 2>{d, div_xd}), mod_xd})),
+                "Unguarded symbolic :mod-def must fail");
+
+    // 2. Bogus multi-literal array axioms must be rejected strictly.
+    Term* sel_a = th.term(th.get_select_fun(arr_s), a, x);
+    reject_unit(":selectstore1", th.mk_or(th.mk_not(p), th.mk_eq(sel_a, y)),
+                "Bogus multi-literal :selectstore1 must fail");
+    reject_unit(":const-weakeq", th.mk_or(th.mk_not(th.mk_eq(a, b)), th.mk_eq(x, y)),
+                "Bogus :const-weakeq without const arrays must fail");
+    // Valid constArrayEq must pass.
+    {
+        std::vector<Term*> concl;
+        std::string err;
+        Term* ceq_ax = mk_ax(":const", th.mk_or(th.mk_not(th.mk_eq(c_arr, c_arr2)), th.mk_eq(x, y)));
+        chk(ResoluteChecker::check_conclusion(th, ceq_ax, concl, err, nullptr, false),
+            ("Valid constArrayEq must pass: " + err).c_str());
+    }
+
+    // 3. Reserved symbol shadowing in :define-fun / :refine-fun must be rejected.
+    {
+        Annotation bad_df{":define-fun", th.intern_string("and")};
+        Term* eq_xx = th.mk_eq(x, x);
+        Term* pf = th.annotated_term({&bad_df, 1},
+                                     th.term(f_rs, eq_xx, mk_ax(":refl", eq_xx), th.term(f_as, th.mk_not(eq_xx))));
+        std::string err;
+        chk(!ResoluteChecker::check(th, pf, err, nullptr, false),
+            "Shadowing built-in `and` via :define-fun must be rejected");
+    }
+
+    // 4. Nested ModelProver::simplify_with_proof must produce DAG-verified proof terms,
+    //    and tampered RHS / bogus single-step rules must fail check_model_proof.
+    {
+        Term* xp0 = th.term("+", std::array<Term*, 2>{x, th.numeral(0, is)});
+        Term* nested_ite = th.mk_ite(th.true_term(), xp0, y);
+        Term* nested_bool = th.mk_not(th.mk_eq(xp0, x));
+        Term* same_ite = th.mk_ite(p, xp0, x);
+        std::vector<Term*> cases{nested_ite, nested_bool, same_ite, th.mk_eq(xp0, x)};
+        for (Term* t : cases) {
+            auto r = ModelProver::simplify_with_proof(th, t);
+            std::string err;
+            chk(ModelProver::check_model_proof(th, {t}, r.eq_proof, err),
+                ("ModelProver nested proof must verify: " + err).c_str());
+        }
+        // Negative: forged single-step :ite1 on nested expression (missing :cong/:trans) must fail!
+        std::string err;
+        Term* bogus_mp = mk_ax(":ite1", th.mk_eq(nested_ite, y));
+        chk(!ModelProver::check_model_proof(th, {nested_ite}, bogus_mp, err),
+            "Forged ModelProver :ite1 proof must be rejected");
+        // Negative: tampered RHS must fail!
+        Term* bad_rhs = mk_ax(":refl", th.mk_eq(nested_ite, y));
+        chk(!ModelProver::check_model_proof(th, {nested_ite}, bad_rhs, err),
+            "Tampered ModelProver RHS must be rejected");
+        // Negative: shadowing built-in in :refine-fun must fail!
+        Annotation bad_rf{":refine-fun", th.intern_string("+")};
+        auto ok_r = ModelProver::simplify_with_proof(th, nested_ite);
+        Term* bad_mp_rf = th.annotated_term({&bad_rf, 1}, ok_r.eq_proof);
+        chk(!ModelProver::check_model_proof(th, {nested_ite}, bad_mp_rf, err),
+            "Shadowing `+` via :refine-fun in ModelProver must be rejected");
+    }
+
+    std::cout << "[PASS] test_phase1_strict_checker_and_model_prover\n";
+}
+
 int main() {
     test_resolute_and_array_interpolator();
     test_dt_interp_aux_purify_and_divlcm();
@@ -1074,6 +1189,7 @@ int main() {
     test_alethe_export_and_check();
     test_dt_backtrack_soundness();
     test_root_resolute_dag_rpi_gcd_and_array_strictness();
+    test_phase1_strict_checker_and_model_prover();
     std::cout << "All proof/interp tests passed!\n";
     return 0;
 }
