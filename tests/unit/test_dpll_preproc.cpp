@@ -645,6 +645,41 @@ static void test_nia_bv_under_approx() {
     ++g_passed;
 }
 
+static void test_deep_implication_clause_minimization() {
+    // Regression (SMT-LIB incremental QF_UFLRA cpachecker-bmc.Problem07_30):
+    // Recursive Sörensson–Biere minimization in DPLLEngine::analyze_conflict
+    // overflowed the stack on deep implication chains (SIGSEGV / ASAN stack-overflow).
+    SilentLogger log;
+    Theory th;
+    th.set_logic(Logics::value_of("QF_UF"));
+    DPLLEngine eng(th, log);
+    constexpr int CHAIN = 25000;
+    auto* p = eng.create_bool_var();
+    std::vector<DPLLAtom*> chain;
+    chain.reserve(CHAIN);
+    for (int i = 0; i < CHAIN; ++i) chain.push_back(eng.create_bool_var());
+    auto* q = eng.create_bool_var();
+    auto* r = eng.create_bool_var();
+    auto* s = eng.create_bool_var();
+    // p => c_0 => c_1 => ... => c_{CHAIN-1}
+    eng.add_formula_clause({p->get_neg_lit(), chain[0]->get_pos_lit()});
+    for (int i = 1; i < CHAIN; ++i) {
+        eng.add_formula_clause({chain[i - 1]->get_neg_lit(), chain[i]->get_pos_lit()});
+    }
+    // q => r, q => s, and (p & c_{CHAIN-1} & r & s) is false -> 1-UIP learnt = {~q, ~c_{CHAIN-1}, ~p}
+    eng.add_formula_clause({q->get_neg_lit(), r->get_pos_lit()});
+    eng.add_formula_clause({q->get_neg_lit(), s->get_pos_lit()});
+    eng.add_formula_clause({p->get_neg_lit(), chain.back()->get_neg_lit(), r->get_neg_lit(), s->get_neg_lit()});
+    // Assume p so p and the entire 25,000-node chain sit at level 1 before q is decided at level 2.
+    eng.set_assumptions({p->get_pos_lit()});
+    CHECK(eng.solve());
+    CHECK(eng.is_true(p->get_pos_lit()));
+    CHECK(eng.is_true(chain.back()->get_pos_lit()));
+    CHECK(eng.is_false(q->get_pos_lit()));
+    std::cout << "[PASS] test_deep_implication_clause_minimization\n";
+    ++g_passed;
+}
+
 int main() {
     test_truth_table3();
     test_dpll_binary_watches_and_pop();
@@ -655,6 +690,7 @@ int main() {
     test_bool_eq_cc_lifted_proof();
     test_pending_conflict_restart_regression();
     test_nia_bv_under_approx();
+    test_deep_implication_clause_minimization();
     std::cout << "All " << g_passed << " dpll/preproc tests passed!\n";
     return 0;
 }

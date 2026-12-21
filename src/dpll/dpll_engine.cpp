@@ -1090,39 +1090,66 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
         }
     }
 
-    // Recursive learnt-clause literal minimization (Sörensson–Biere) when proof DAG is disabled.
+    // Iterative learnt-clause literal minimization (Sörensson–Biere) when proof DAG is disabled.
+    // Explicit DFS stack avoids stack overflow on deep BMC implication chains (e.g. cpachecker-bmc).
     if (!produce_proofs_ && learnt.size() > 2 && max_level > base_level_) {
         std::vector<uint32_t> extra_core_ids;
         std::vector<DPLLAtom*> extra_l0_atoms;
-        std::unordered_map<DPLLAtom*, int> min_state; // 1 = redundant, -1 = kept
-        std::function<bool(DPLLAtom*)> is_redundant = [&](DPLLAtom* atom) -> bool {
-            if (auto it = min_state.find(atom); it != min_state.end()) return it->second > 0;
-            Clause* reason = atom->explanation;
-            if (!reason || atom->decide_level == 0) {
-                min_state[atom] = -1;
+        std::unordered_map<DPLLAtom*, int8_t> min_state; // 1 = redundant, -1 = kept, 2 = active
+        struct MinFrame {
+            DPLLAtom* atom;
+            size_t next_idx;
+            std::vector<DPLLAtom*> local_l0;
+        };
+        std::vector<MinFrame> dfs;
+        auto is_redundant = [&](DPLLAtom* root) -> bool {
+            if (auto it = min_state.find(root); it != min_state.end()) return it->second == 1;
+            if (!root->explanation || root->decide_level == 0) {
+                min_state[root] = -1;
                 return false;
             }
-            // Cycle guard (explanations are DAG-ordered by trail, so mark tentatively redundant)
-            min_state[atom] = 1;
-            std::vector<DPLLAtom*> local_l0;
-            for (Literal rl : reason->literals()) {
-                DPLLAtom* ra = rl.get_atom();
-                if (ra == atom) continue;
+            dfs.clear();
+            min_state[root] = 2;
+            dfs.push_back({root, 0, {}});
+            auto fail_stack = [&]() {
+                for (const auto& f : dfs) min_state[f.atom] = -1;
+                dfs.clear();
+            };
+            while (!dfs.empty()) {
+                MinFrame& cur = dfs.back();
+                Clause* reason = cur.atom->explanation;
+                const auto& rlits = reason->literals();
+                if (cur.next_idx >= rlits.size()) {
+                    min_state[cur.atom] = 1;
+                    if (produce_unsat_cores_) {
+                        merge_core_ids(extra_core_ids, reason->core_ids);
+                        extra_l0_atoms.insert(extra_l0_atoms.end(), cur.local_l0.begin(), cur.local_l0.end());
+                    }
+                    dfs.pop_back();
+                    continue;
+                }
+                DPLLAtom* ra = rlits[cur.next_idx++].get_atom();
+                if (ra == cur.atom) continue;
                 if (ra->decide_level == 0) {
                     if (produce_unsat_cores_ && ra->explanation && ra->mark != m) {
-                        local_l0.push_back(ra);
+                        cur.local_l0.push_back(ra);
                     }
                     continue;
                 }
                 if (ra->mark == m) continue;
-                if (!is_redundant(ra)) {
-                    min_state[atom] = -1;
+                if (auto it = min_state.find(ra); it != min_state.end()) {
+                    if (it->second == 1) continue;
+                    // Either proven non-redundant (-1) or unexpected cycle (2).
+                    fail_stack();
                     return false;
                 }
-            }
-            if (produce_unsat_cores_) {
-                merge_core_ids(extra_core_ids, reason->core_ids);
-                extra_l0_atoms.insert(extra_l0_atoms.end(), local_l0.begin(), local_l0.end());
+                if (!ra->explanation) {
+                    min_state[ra] = -1;
+                    fail_stack();
+                    return false;
+                }
+                min_state[ra] = 2;
+                dfs.push_back({ra, 0, {}});
             }
             return true;
         };
@@ -1131,25 +1158,7 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
             DPLLAtom* la = learnt[i].get_atom();
             bool drop = false;
             if (la->explanation && la->decide_level > 0) {
-                std::vector<DPLLAtom*> local_l0;
-                // Only drop if every other literal in la's reason is already in learnt/level0/redundant
-                drop = true;
-                for (Literal rl : la->explanation->literals()) {
-                    DPLLAtom* ra = rl.get_atom();
-                    if (ra == la) continue;
-                    if (ra->decide_level == 0) {
-                        if (produce_unsat_cores_ && ra->explanation && ra->mark != m) {
-                            local_l0.push_back(ra);
-                        }
-                        continue;
-                    }
-                    if (ra->mark == m) continue;
-                    if (!is_redundant(ra)) { drop = false; break; }
-                }
-                if (drop && produce_unsat_cores_) {
-                    merge_core_ids(extra_core_ids, la->explanation->core_ids);
-                    extra_l0_atoms.insert(extra_l0_atoms.end(), local_l0.begin(), local_l0.end());
-                }
+                drop = is_redundant(la);
             }
             if (!drop) learnt[write++] = learnt[i];
         }
