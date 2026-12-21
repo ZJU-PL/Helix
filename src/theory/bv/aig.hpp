@@ -110,6 +110,16 @@ public:
     bool value(AigLit a) const;
     void clear_model_cache() const;
 
+    // Non-mutating lookup of an already-encoded SAT literal (0 if unencoded).
+    int32_t encoded_sat_lit(AigLit a) const noexcept {
+        if (a == AIG_TRUE) return true_lit_;
+        if (a == AIG_FALSE) return -true_lit_;
+        size_t idx = static_cast<size_t>(aig_var(a) - 2);
+        if (idx >= aig_to_sat_.size() || aig_to_sat_[idx] == 0) return 0;
+        int32_t v = aig_to_sat_[idx];
+        return aig_is_neg(a) ? -v : v;
+    }
+
     void reset();
 
 private:

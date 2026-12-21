@@ -494,16 +494,36 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                 explain_eq_ite(t1, t2, cl);
                 cl.push_back(ctx.mk_term_eq_encoded(d1, d2));
                 ctx.emit(cl);
-            } else if (idx_s->bitvec_width() <= 6 && ctx.mk_bv_const) {
+            } else if (idx_s->bitvec_width() <= 20 && ctx.mk_bv_const) {
+                // Coverage + DISTINCT_N missing-witness clause: instead of eagerly expanding
+                // 2^w select terms, find an uncovered domain value `miss` in the current model
+                // and emit O(|uniq|) clause: explain(t1 == t2) => (d1 == d2 OR OR (idx == miss)).
+                // When all 2^w values are already covered by store indices, section 2 checks
+                // every written domain index directly.
                 uint32_t w = idx_s->bitvec_width();
                 uint64_t dom = 1ULL << w;
-                size_t prev_sel = select_apps_.size();
-                for (uint64_t k = 0; k < dom; ++k) {
-                    Term* kc = ctx.mk_bv_const(BigInt(k), w);
-                    (void)ctx.get_or_create_select_term(t1, kc);
-                    (void)ctx.get_or_create_select_term(t2, kc);
+                std::unordered_set<uint64_t> covered;
+                covered.reserve(uniq.size() * 2 + 1);
+                for (Term* ix : uniq) {
+                    const BvValKey& vk = ctx.val_key(ix);
+                    if (vk.tag == BvValKey::Tag::BV && vk.bv.width() <= 64) {
+                        covered.insert(vk.bv.to_bigint().to_u64());
+                    }
                 }
-                if (select_apps_.size() > prev_sel) ctx.mark_added();
+                if (covered.size() < dom) {
+                    uint64_t miss = 0;
+                    while (miss < dom && covered.count(miss)) ++miss;
+                    if (miss < dom) {
+                        Term* mc = ctx.mk_bv_const(BigInt(miss), w);
+                        std::vector<AigLit> cl;
+                        explain_eq_ite(t1, t2, cl);
+                        cl.push_back(ctx.mk_term_eq_encoded(d1, d2));
+                        for (Term* ix : uniq) {
+                            cl.push_back(ctx.mk_term_eq_encoded(ix, mc));
+                        }
+                        ctx.emit(cl);
+                    }
+                }
             }
         };
         struct ConstChain { Term* arr; Term* def_val; std::vector<Term*> idxs; };

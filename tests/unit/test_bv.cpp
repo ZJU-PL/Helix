@@ -2819,6 +2819,110 @@ static void test_bv_step4_quant_mbqi() {
     std::cout << "[PASS] test_bv_step4_quant_mbqi\n";
 }
 
+static void test_bv_step5_distinct_n_ite_and_ipasir_up() {
+    auto run_smt = [](const char* smt, std::string& errs) -> std::string {
+        struct CaptureErrLog : LogProxy {
+            std::string& e;
+            explicit CaptureErrLog(std::string& err_ref) : e(err_ref) {}
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) e += msg + "\n";
+            }
+        } log(errs);
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        return out.str();
+    };
+    auto chk = [](bool ok, const char* msg) {
+        if (!ok) {
+            std::cerr << "[FAIL] test_bv_step5_distinct_n_ite_and_ipasir_up: " << msg << "\n";
+            std::exit(1);
+        }
+    };
+
+    // 1. Const-array store chain covering full 2-bit domain (SAT when all 4 indices distinct)
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_ABV)
+            (declare-const i0 (_ BitVec 2))
+            (declare-const i1 (_ BitVec 2))
+            (declare-const i2 (_ BitVec 2))
+            (declare-const i3 (_ BitVec 2))
+            (assert (= (store (store (store (store
+                         ((as const (Array (_ BitVec 2) (_ BitVec 4))) #x0)
+                         i0 #x1) i1 #x1) i2 #x1) i3 #x1)
+                       ((as const (Array (_ BitVec 2) (_ BitVec 4))) #x1)))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "sat\n", ("distinct-n 2-bit sat got: " + out).c_str());
+    }
+    // 2. Const-array store chain with 4 indices forced to collide -> missing witness -> UNSAT
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-logic QF_ABV)
+            (declare-const i0 (_ BitVec 2))
+            (declare-const i1 (_ BitVec 2))
+            (declare-const i2 (_ BitVec 2))
+            (declare-const i3 (_ BitVec 2))
+            (assert (= i0 i1))
+            (assert (= (store (store (store (store
+                         ((as const (Array (_ BitVec 2) (_ BitVec 4))) #x0)
+                         i0 #x1) i1 #x1) i2 #x1) i3 #x1)
+                       ((as const (Array (_ BitVec 2) (_ BitVec 4))) #x1)))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "unsat\n", ("distinct-n collision unsat got: " + out).c_str());
+    }
+    // 3. Native opaque ITE edge in UF congruence (no artificial ite=branch equalities)
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-logic QF_UFBV)
+            (declare-sort U 0)
+            (declare-fun f (U) U)
+            (declare-const c Bool)
+            (declare-const a U)
+            (declare-const b U)
+            (assert c)
+            (assert (distinct (f (ite c a b)) (f a)))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "unsat\n", ("native opaque ITE UF congruence got: " + out).c_str());
+    }
+    // 4. IPASIR-UP transitivity + UF congruence chain on uninterpreted sort
+    {
+        std::string errs;
+        std::string out = run_smt(R"(
+            (set-logic QF_UFBV)
+            (declare-sort U 0)
+            (declare-fun g (U) U)
+            (declare-const u0 U)
+            (declare-const u1 U)
+            (declare-const u2 U)
+            (declare-const u3 U)
+            (assert (= u0 u1))
+            (assert (= u1 u2))
+            (assert (= (g u0) u3))
+            (assert (distinct (g u2) u3))
+            (check-sat)
+        )", errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "unsat\n", ("IPASIR-UP trans+cong unsat got: " + out).c_str());
+    }
+
+    std::cout << "[PASS] test_bv_step5_distinct_n_ite_and_ipasir_up\n";
+}
+
 int main() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -2833,6 +2937,7 @@ int main() {
     test_bv_step2_preproc_and_gauss();
     test_bv_step3_aig_abstract_and_sls();
     test_bv_step4_quant_mbqi();
+    test_bv_step5_distinct_n_ite_and_ipasir_up();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

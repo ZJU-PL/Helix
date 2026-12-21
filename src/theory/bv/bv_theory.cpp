@@ -300,7 +300,6 @@ void BvTheory::reset() {
     array_solver_.clear();
     ite_opaque_apps_.clear();
     ite_opaque_seen_.clear();
-    ite_needs_eq_.clear();
     opaque_terms_.clear();
     opaque_id_.clear();
     emitted_lemmas_.clear();
@@ -452,19 +451,9 @@ void BvTheory::register_opaque_term(Term* t) {
 
 void BvTheory::register_uf_app(Term* t, FunctionSymbol* fn) {
     fun_solver_.register_app(t, fn);
-    if (t && t->is_application()) {
-        for (Term* p : t->as_app()->parameters()) {
-            if (p && p->sort() && p->sort()->is_array_sort()) {
-                ite_needs_eq_.insert(p);
-            }
-        }
-    }
 }
 
 void BvTheory::register_select(Term* sel_t, Term* arr_t, Term* idx_t) {
-    if (idx_t && idx_t->sort() && idx_t->sort()->is_array_sort()) {
-        ite_needs_eq_.insert(idx_t);
-    }
     array_solver_.register_select(sel_t, arr_t, idx_t);
 }
 
@@ -586,11 +575,9 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         Term* base = canonicalize_opaque(app->param(0), env);
         Term* idx = resolve_arg(app->param(1));
         Term* val = resolve_arg(app->param(2));
-        if (base != app->param(0) || idx != app->param(1) || val != app->param(2)) {
+        if (idx != app->param(1) || val != app->param(2) || base != app->param(0)) {
             can = th_.term(fn, std::array<Term*, 3>{base, idx, val});
         }
-        if (idx && idx->sort() && idx->sort()->is_array_sort()) ite_needs_eq_.insert(idx);
-        if (val && val->sort() && val->sort()->is_array_sort()) ite_needs_eq_.insert(val);
         register_opaque_term(can);
         array_solver_.register_store(can, base, idx, val);
         return can;
@@ -600,7 +587,6 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         if (val != app->param(0)) {
             can = th_.term(fn, val);
         }
-        if (val && val->sort() && val->sort()->is_array_sort()) ite_needs_eq_.insert(val);
         register_opaque_term(can);
         array_solver_.register_const(can, val);
         return can;
@@ -1149,6 +1135,18 @@ bool BvTheory::refine_model() {
         eq_adj[ia].push_back({ib, el});
         eq_adj[ib].push_back({ia, el});
     }
+    // Native active opaque ITE edges (no artificial `ite = branch` equality variables needed).
+    for (const auto& ie : ite_opaque_apps_) {
+        bool cv = enc_->value(ie.cond);
+        Term* target = cv ? ie.then_term : ie.else_term;
+        AigLit edge_lit = cv ? ie.cond : aig_->mk_not(ie.cond);
+        uint32_t ia = opaque_id_.at(ie.ite_term);
+        uint32_t ib = opaque_id_.at(target);
+        uint32_t ra = uf_find(ia), rb = uf_find(ib);
+        if (ra != rb) parent[ra] = rb;
+        eq_adj[ia].push_back({ib, edge_lit});
+        eq_adj[ib].push_back({ia, edge_lit});
+    }
     auto explain_opaque_eq = [&](Term* a, Term* b, std::vector<AigLit>& out_neg_reasons) {
         if (a == b) return;
         uint32_t src = opaque_id_.at(a), dst = opaque_id_.at(b);
@@ -1203,7 +1201,7 @@ bool BvTheory::refine_model() {
         else cl.push_back(mk_term_neq_encoded(a, b));
     };
 
-    // 2. Transitivity of opaque equality variables
+    // 2. Transitivity of opaque equality variables (active ITE edges are already in eq_adj).
     for (const auto& pk : opaque_eq_list_) {
         AigLit el = opaque_eq_cache_.at(pk);
         if (enc_->value(el)) continue;
@@ -1212,22 +1210,6 @@ bool BvTheory::refine_model() {
             explain_opaque_eq(pk.a, pk.b, cl);
             cl.push_back(el);
             emit(cl);
-        }
-    }
-
-    // 3. ITE over opaque sorts. For array-sort ITEs, BvArraySolver traverses active ITE branches
-    //    directly without allocating artificial `ite = branch` equalities; only emit equality
-    //    lemmas when the ITE is used in an opaque UF / index / value position (or non-array sort).
-    for (const auto& ie : ite_opaque_apps_) {
-        if (ie.ite_term->sort()->is_array_sort() && !ite_needs_eq_.count(ie.ite_term)) continue;
-        bool cv = enc_->value(ie.cond);
-        Term* target = cv ? ie.then_term : ie.else_term;
-        if (ie.ite_term->sort()->is_array_sort() && target && target->is_application() &&
-            target->as_app()->function()->name() == smtlib::ITE) {
-            ite_needs_eq_.insert(target);
-        }
-        if (!opaque_equal(ie.ite_term, target)) {
-            emit({cv ? aig_->mk_not(ie.cond) : ie.cond, mk_opaque_eq(ie.ite_term, target)});
         }
     }
 
@@ -3023,8 +3005,192 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
         call_assumps.emplace_back(aa, a);
     }
 
+    // Lightweight IPASIR-UP in-search checker: injects strictly falsified opaque transitivity
+    // and UF congruence clauses over already-encoded SAT variables without restarting CaDiCaL.
+    struct InSearchOpaqueChecker final : LazyTheoryChecker {
+        BvTheory& self;
+        std::vector<std::vector<AigLit>> pending_canon;
+        std::unordered_set<std::vector<AigLit>, LitClauseHash> pending_seen;
+        explicit InSearchOpaqueChecker(BvTheory& s) : self(s) {}
+
+        void on_clause_sent(size_t idx) override {
+            if (idx < pending_canon.size()) {
+                self.emitted_lemmas_.insert(pending_canon[idx]);
+            }
+        }
+
+        bool check_model(const std::function<int32_t(int32_t)>& model_val,
+                         std::vector<std::vector<int32_t>>& out_clauses) override {
+            pending_canon.clear();
+            pending_seen.clear();
+            if (self.opaque_terms_.empty() || !self.enc_ || !self.aig_) return true;
+            auto lookup_aig = [&](AigLit a) -> int32_t {
+                if (a == AIG_TRUE || a == AIG_FALSE || a == AIG_NULL) return 0;
+                return self.enc_->encoded_sat_lit(a);
+            };
+            auto aig_true = [&](AigLit a, bool& known) -> bool {
+                if (a == AIG_TRUE) { known = true; return true; }
+                if (a == AIG_FALSE) { known = true; return false; }
+                int32_t sl = lookup_aig(a);
+                if (sl == 0) { known = false; return false; }
+                int32_t mv = model_val(sl);
+                if (mv == 0) { known = false; return false; }
+                known = true;
+                return mv > 0;
+            };
+            const size_t n_op = self.opaque_terms_.size();
+            std::vector<uint32_t> parent(n_op);
+            for (uint32_t i = 0; i < n_op; ++i) parent[i] = i;
+            std::vector<std::vector<std::pair<uint32_t, AigLit>>> adj(n_op);
+            auto uf_find = [&](uint32_t x) {
+                while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+                return x;
+            };
+            auto add_edge = [&](uint32_t ia, uint32_t ib, AigLit lit) {
+                if (ia >= n_op || ib >= n_op) return;
+                uint32_t ra = uf_find(ia), rb = uf_find(ib);
+                if (ra != rb) parent[ra] = rb;
+                adj[ia].push_back({ib, lit});
+                adj[ib].push_back({ia, lit});
+            };
+            for (const auto& pk : self.opaque_eq_list_) {
+                AigLit el = self.opaque_eq_cache_.at(pk);
+                bool known = false;
+                if (!aig_true(el, known) || !known) continue;
+                add_edge(self.opaque_id_.at(pk.a), self.opaque_id_.at(pk.b), el);
+            }
+            for (const auto& ie : self.ite_opaque_apps_) {
+                bool known = false;
+                bool cv = aig_true(ie.cond, known);
+                if (!known) continue;
+                Term* target = cv ? ie.then_term : ie.else_term;
+                AigLit edge_lit = cv ? ie.cond : self.aig_->mk_not(ie.cond);
+                add_edge(self.opaque_id_.at(ie.ite_term), self.opaque_id_.at(target), edge_lit);
+            }
+            auto explain_encoded = [&](Term* a, Term* b, std::vector<AigLit>& out_aig) -> bool {
+                if (a == b) return true;
+                auto ia_it = self.opaque_id_.find(a);
+                auto ib_it = self.opaque_id_.find(b);
+                if (ia_it == self.opaque_id_.end() || ib_it == self.opaque_id_.end()) return false;
+                uint32_t src = ia_it->second, dst = ib_it->second;
+                if (uf_find(src) != uf_find(dst)) return false;
+                std::vector<int32_t> prev_n(n_op, -1);
+                std::vector<AigLit> prev_l(n_op, AIG_NULL);
+                std::vector<uint32_t> q{src};
+                prev_n[src] = static_cast<int32_t>(src);
+                for (size_t qi = 0; qi < q.size(); ++qi) {
+                    uint32_t u = q[qi];
+                    if (u == dst) break;
+                    for (const auto& [v, l] : adj[u]) {
+                        if (prev_n[v] != -1) continue;
+                        prev_n[v] = static_cast<int32_t>(u);
+                        prev_l[v] = l;
+                        q.push_back(v);
+                    }
+                }
+                if (prev_n[dst] == -1) return false;
+                for (uint32_t cur = dst; cur != src; cur = static_cast<uint32_t>(prev_n[cur])) {
+                    if (prev_l[cur] != AIG_TRUE && prev_l[cur] != AIG_NULL) {
+                        out_aig.push_back(self.aig_->mk_not(prev_l[cur]));
+                    }
+                }
+                return true;
+            };
+            auto try_emit_aig = [&](const std::vector<AigLit>& lits) {
+                std::vector<AigLit> canon;
+                canon.reserve(lits.size());
+                for (AigLit l : lits) {
+                    if (l == AIG_TRUE) return;
+                    if (l == AIG_FALSE) continue;
+                    canon.push_back(l);
+                }
+                std::sort(canon.begin(), canon.end());
+                canon.erase(std::unique(canon.begin(), canon.end()), canon.end());
+                for (size_t i = 0; i + 1 < canon.size(); ++i) {
+                    if (self.aig_->mk_not(canon[i]) == canon[i + 1]) return;
+                }
+                std::vector<int32_t> sat_cl;
+                sat_cl.reserve(canon.size());
+                for (AigLit l : canon) {
+                    int32_t sl = lookup_aig(l);
+                    if (sl == 0 || model_val(sl) != -1) return;
+                    sat_cl.push_back(sl);
+                }
+                if (self.emitted_lemmas_.count(canon) || !pending_seen.insert(canon).second) return;
+                pending_canon.push_back(std::move(canon));
+                out_clauses.push_back(std::move(sat_cl));
+            };
+
+            // 1. Opaque transitivity conflicts
+            for (const auto& pk : self.opaque_eq_list_) {
+                AigLit el = self.opaque_eq_cache_.at(pk);
+                bool known = false;
+                if (aig_true(el, known) || !known) continue;
+                std::vector<AigLit> cl;
+                if (explain_encoded(pk.a, pk.b, cl)) {
+                    cl.push_back(el);
+                    try_emit_aig(cl);
+                }
+            }
+            // 2. UF congruence conflicts on opaque-only signatures where eq var already exists
+            for (const auto& [fn, apps] : self.fun_solver_.uf_apps()) {
+                if (apps.size() < 2) continue;
+                if (!is_opaque_sort(fn->return_sort())) continue;
+                bool all_opaque = true;
+                for (Sort* ps : fn->param_sorts()) {
+                    if (!is_opaque_sort(ps)) { all_opaque = false; break; }
+                }
+                if (!all_opaque) continue;
+                std::unordered_map<std::vector<uint32_t>, Term*,
+                                   std::function<size_t(const std::vector<uint32_t>&)>> rep_map(
+                    apps.size() * 2 + 1, [](const std::vector<uint32_t>& v) {
+                        size_t h = v.size() * 0x9e3779b97f4a7c15ULL;
+                        for (uint32_t x : v) h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                        return h;
+                    });
+                for (Term* t : apps) {
+                    auto ps = t->as_app()->parameters();
+                    std::vector<uint32_t> sig;
+                    sig.reserve(ps.size());
+                    bool ok = true;
+                    for (Term* a : ps) {
+                        auto it = self.opaque_id_.find(a);
+                        if (it == self.opaque_id_.end()) { ok = false; break; }
+                        sig.push_back(uf_find(it->second));
+                    }
+                    if (!ok) continue;
+                    auto [it, ins] = rep_map.try_emplace(sig, t);
+                    if (ins) continue;
+                    Term* r = it->second;
+                    auto it_t = self.opaque_id_.find(t);
+                    auto it_r = self.opaque_id_.find(r);
+                    if (it_t == self.opaque_id_.end() || it_r == self.opaque_id_.end()) continue;
+                    if (uf_find(it_t->second) == uf_find(it_r->second)) continue;
+                    Term* ea = t->id() < r->id() ? t : r;
+                    Term* eb = t->id() < r->id() ? r : t;
+                    auto eq_it = self.opaque_eq_cache_.find(TermPairKey{ea, eb});
+                    if (eq_it == self.opaque_eq_cache_.end()) continue;
+                    std::vector<AigLit> cl;
+                    bool ex_ok = true;
+                    auto pr = r->as_app()->parameters();
+                    for (size_t i = 0; i < ps.size(); ++i) {
+                        if (!explain_encoded(ps[i], pr[i], cl)) { ex_ok = false; break; }
+                    }
+                    if (ex_ok) {
+                        cl.push_back(eq_it->second);
+                        try_emit_aig(cl);
+                    }
+                }
+            }
+            return out_clauses.empty();
+        }
+    };
+
+    InSearchOpaqueChecker in_search_checker(*this);
+
     while (true) {
         if (should_cancel()) {
+            sat_->set_lazy_checker(nullptr);
             return BvResult::UNKNOWN;
         }
         // Re-apply active level & core & call assumptions before every solve()!
@@ -3041,7 +3207,14 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
             sat_->assume(aa);
         }
 
+        if (sat_->supports_lazy_checker() && !opaque_terms_.empty() &&
+            (!opaque_eq_list_.empty() || !ite_opaque_apps_.empty())) {
+            sat_->set_lazy_checker(&in_search_checker);
+        } else {
+            sat_->set_lazy_checker(nullptr);
+        }
         int res = sat_->solve();
+        sat_->set_lazy_checker(nullptr);
         if (res == SatSolver::UNSAT) {
             if (track_cores) {
                 std::unordered_set<std::string> seen_nm;

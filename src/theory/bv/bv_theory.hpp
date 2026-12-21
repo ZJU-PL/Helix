@@ -265,7 +265,6 @@ private:
     BvArraySolver array_solver_;
     std::vector<IteOpaqueEntry> ite_opaque_apps_;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> ite_opaque_seen_;
-    std::unordered_set<Term*, TermPtrHash, TermPtrEq> ite_needs_eq_;
     std::vector<Term*> opaque_terms_;
     std::unordered_map<Term*, uint32_t, TermPtrHash, TermPtrEq> opaque_id_;
     std::unordered_set<std::vector<AigLit>, LitClauseHash> emitted_lemmas_;

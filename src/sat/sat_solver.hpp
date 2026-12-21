@@ -1,12 +1,26 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <span>
 #include <string_view>
 #include <vector>
 
 namespace helix {
+
+// Optional lazy IPASIR-UP theory checker invoked on complete assignments during CDCL search.
+struct LazyTheoryChecker {
+    virtual ~LazyTheoryChecker() = default;
+    // Returns true if the candidate model is accepted without injecting external clauses.
+    // Returns false with non-empty `out_clauses` to inject strictly falsified conflict clauses
+    // over existing SAT variables without restarting.
+    virtual bool check_model(const std::function<int32_t(int32_t)>& model_val,
+                             std::vector<std::vector<int32_t>>& out_clauses) = 0;
+    // Called only when clause `idx` from the most recent check_model() call has actually been
+    // delivered (terminated with 0) to the SAT solver.
+    virtual void on_clause_sent(size_t idx) { (void)idx; }
+};
 
 // Minimal IPASIR-style pluggable SAT solver interface (inspired by Bitwuzla's SatSolver).
 // Literals are signed non-zero 32-bit integers (variable v >= 1, negation -v).
@@ -62,6 +76,16 @@ public:
         (void)state;
         (void)cb;
     }
+
+    // Optional IPASIR-UP lazy theory checker hook (implemented by CaDiCaL 3.x backend).
+    virtual void set_lazy_checker(LazyTheoryChecker* checker) { (void)checker; }
+    virtual bool supports_lazy_checker() const noexcept { return false; }
+
+    // Optional tuning profile ("default", "sat", "unsat").
+    virtual void set_profile(std::string_view profile) { (void)profile; }
+
+    // Current number of allocated SAT variables.
+    virtual int32_t num_vars() const noexcept { return 0; }
 
     virtual std::string_view name() const noexcept = 0;
 };
