@@ -2128,6 +2128,129 @@ static void test_bv_phase3_abstraction_lemmas() {
     std::cout << "[PASS] test_bv_phase3_abstraction_lemmas\n";
 }
 
+static void test_bv_phase4_qe_and_arrays() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) { std::cerr << "FAIL [bv_phase4]: " << msg << "\n"; std::abort(); }
+    };
+    struct CaptureErrLog : LogProxy {
+        std::string errs;
+        void log(int level, const std::string& msg) override {
+            if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
+        }
+    };
+
+    // 1. Array rewrite rules: (store A i (select A i)) -> A and (= (store A i v) A) <=> (= (select A i) v)
+    {
+        Theory th(Logics::value_of("QF_ABV"));
+        bv::BvRewriter rw(th);
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Sort* arr_s = th.get_array_sort(bv8, bv8);
+        Term* A = th.term(th.declare_fun("p4_A", {}, arr_s));
+        Term* i = th.term(th.declare_fun("p4_i", {}, bv8));
+        Term* v = th.term(th.declare_fun("p4_v", {}, bv8));
+        FunctionSymbol* sel_f = th.get_select_fun(arr_s);
+        FunctionSymbol* st_f = th.get_store_fun(arr_s);
+        Term* sel_ai = th.term(sel_f, A, i);
+        Term* st_noop = th.term(st_f, std::array<Term*, 3>{A, i, sel_ai});
+        chk(rw.rewrite(st_noop, {}) == A, "(store A i (select A i)) -> A");
+        Term* st_v = th.term(st_f, std::array<Term*, 3>{A, i, v});
+        chk(rw.rewrite(th.mk_eq(st_v, A), {}) == rw.rewrite(th.mk_eq(sel_ai, v), {}),
+            "(= (store A i v) A) -> (= (select A i) v)");
+        chk(rw.rewrite(th.mk_eq(A, st_v), {}) == rw.rewrite(th.mk_eq(sel_ai, v), {}),
+            "(= A (store A i v)) -> (= (select A i) v)");
+    }
+
+    // 2. Existential store-chain elimination (including aliasing indices!)
+    {
+        CaptureErrLog log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-logic ABV)
+            (declare-const A (Array (_ BitVec 8) (_ BitVec 8)))
+            (declare-const B (Array (_ BitVec 8) (_ BitVec 8)))
+            (declare-const i (_ BitVec 8))
+            (declare-const j (_ BitVec 8))
+            (push 1)
+            (assert (= i j))
+            (assert (not (exists ((u (_ BitVec 8)) (v (_ BitVec 8))) (= (store (store A i u) j v) B))))
+            (assert (= B (store A i (_ bv42 8))))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (distinct i j))
+            (assert (exists ((u (_ BitVec 8)) (v (_ BitVec 8))) (= (store (store A i u) j v) B)))
+            (assert (distinct (select A (_ bv0 8)) (select B (_ bv0 8))))
+            (assert (distinct i (_ bv0 8)))
+            (assert (distinct j (_ bv0 8)))
+            (check-sat)
+            (pop 1)
+        )");
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str() == "unsat\nunsat\n", ("store-chain QE got: " + out.str()).c_str());
+    }
+
+    // 3. Existential shifted-slice equality elimination & extract over bvneg/n-ary bvadd
+    {
+        CaptureErrLog log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-logic BV)
+            (declare-const x (_ BitVec 16))
+            (push 1)
+            (assert (exists ((a (_ BitVec 16)) (b (_ BitVec 16)))
+                      (= (bvadd x (bvmul a (_ bv65520 16))) (bvmul b (_ bv16 16)))))
+            (assert (distinct ((_ extract 3 0) x) (_ bv0 4)))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (not (exists ((a (_ BitVec 16)) (b (_ BitVec 16)))
+                           (= (bvadd x (bvmul a (_ bv65520 16))) (bvmul b (_ bv16 16))))))
+            (assert (= ((_ extract 3 0) x) (_ bv0 4)))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (exists ((a (_ BitVec 16)) (b (_ BitVec 16)))
+                      (= (bvadd x (bvmul a (_ bv65520 16))) (bvmul b (_ bv16 16)))))
+            (assert (= ((_ extract 3 0) x) (_ bv0 4)))
+            (check-sat)
+            (pop 1)
+        )");
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str() == "unsat\nunsat\nsat\n", ("shifted-slice QE got: " + out.str()).c_str());
+    }
+
+    // 4. Compound equality-to-constant substitution inside quantifier AND-conjuncts & OR-disjuncts
+    {
+        CaptureErrLog log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-logic BV)
+            (declare-const x (_ BitVec 32))
+            (declare-const y (_ BitVec 32))
+            (assert (not (exists ((z (_ BitVec 32)))
+                           (let ((p (bvadd (bvmul x y) (bvmul y y))))
+                             (=> (and (= (_ bv0 32) p) (bvult z x)) (bvsge p (_ bv0 32)))))))
+            (check-sat)
+        )");
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str() == "unsat\n", ("compound eq const QE got: " + out.str()).c_str());
+    }
+
+    std::cout << "[PASS] test_bv_phase4_qe_and_arrays\n";
+}
+
 int main() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -2137,6 +2260,7 @@ int main() {
     test_bv_phase1_rewrites();
     test_bv_phase2_normalize_and_subst();
     test_bv_phase3_abstraction_lemmas();
+    test_bv_phase4_qe_and_arrays();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

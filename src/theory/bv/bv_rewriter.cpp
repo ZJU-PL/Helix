@@ -1288,13 +1288,23 @@ Term* BvRewriter::rewrite_extract(FunctionSymbol* fn, Term* arg, uint32_t hi, ui
         Sort* s2[2] = {a->sort(), b->sort()};
         return th_.term(th_.get_function(iname, s2), a, b);
     }
-    if (lo == 0 && (iname == smtlib::BVADD || iname == smtlib::BVSUB || iname == smtlib::BVMUL) &&
-        ia->num_params() == 2 &&
-        (out_w <= aw / 2 || ia->param(0)->is_constant() || ia->param(1)->is_constant())) {
+    if (lo == 0 && iname == smtlib::BVNEG && ia->num_params() == 1 && out_w < aw) {
         Term* a = make_extract(ia->param(0), hi, 0);
-        Term* b = make_extract(ia->param(1), hi, 0);
-        Sort* s2[2] = {a->sort(), b->sort()};
-        return th_.term(th_.get_function(iname, s2), a, b);
+        Sort* s1[1] = {a->sort()};
+        return th_.term(th_.get_function(smtlib::BVNEG, s1), a);
+    }
+    if (lo == 0 && (iname == smtlib::BVADD || iname == smtlib::BVSUB || iname == smtlib::BVMUL) &&
+        ia->num_params() >= 2 &&
+        (out_w <= aw / 2 || (ia->num_params() == 2 && (ia->param(0)->is_constant() || ia->param(1)->is_constant())))) {
+        auto ps_ext = ia->parameters();
+        Term* acc = make_extract(ps_ext[0], hi, 0);
+        Sort* s2[2] = {acc->sort(), acc->sort()};
+        FunctionSymbol* ef = th_.get_function(iname, s2);
+        for (size_t i = 1; i < ps_ext.size(); ++i) {
+            Term* b = make_extract(ps_ext[i], hi, 0);
+            acc = th_.term(ef, acc, b);
+        }
+        return acc;
     }
     return th_.term(fn ? fn : get_extract_fn(arg->sort(), hi, lo), arg);
     };
@@ -1736,6 +1746,22 @@ Term* BvRewriter::rewrite_app(
                 }
             }
         }
+        // Array self-store equality: (= (store A i v) A) <=> (= (select A i) v)
+        if (a->sort()->real_sort()->is_array_sort()) {
+            auto try_eq_self_store = [&](Term* st_t, Term* arr_t) -> Term* {
+                if (!st_t->is_application() || st_t->as_app()->function()->name() != smtlib::STORE ||
+                    st_t->as_app()->num_params() != 3) return nullptr;
+                auto* sa = st_t->as_app();
+                if (sa->param(0) != arr_t) return nullptr;
+                FunctionSymbol* sel_f = th_.get_select_fun(arr_t->sort()->real_sort());
+                Term* sel = th_.term(sel_f, arr_t, sa->param(1));
+                Term* val = sa->param(2);
+                if (sel->id() > val->id()) std::swap(sel, val);
+                return th_.mk_eq(sel, val);
+            };
+            if (Term* r = try_eq_self_store(a, b)) return r;
+            if (Term* r = try_eq_self_store(b, a)) return r;
+        }
         if (a->id() > b->id()) std::swap(a, b);
         return th_.mk_eq(a, b);
     }
@@ -1816,6 +1842,12 @@ Term* BvRewriter::rewrite_app(
         // (store (const v) idx v) -> (const v)
         if (base->is_application() && base->as_app()->function()->name() == smtlib::CONST_SYM &&
             base->as_app()->num_params() == 1 && base->as_app()->param(0) == val) {
+            return base;
+        }
+        // (store arr idx (select arr idx)) -> arr
+        if (val->is_application() && val->as_app()->function()->name() == smtlib::SELECT &&
+            val->as_app()->num_params() == 2 &&
+            val->as_app()->param(0) == base && val->as_app()->param(1) == idx) {
             return base;
         }
         return th_.term(fn, ps);

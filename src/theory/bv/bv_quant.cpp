@@ -946,6 +946,95 @@ Term* BvQuantSolver::preprocess_quant(Term* root, bool allow_func_skolem) {
                 }
                 pbody = push_negations(pbody);
 
+                // 2b) Existential store-chain elimination (before single-var Array DER):
+                //     (forall v1..vk. D | store^k(A, i_r -> e_r) != B)
+                //       <=> D | store^k(A, i_r -> (e_r is v_r ? select(B, i_r) : e_r)) != B
+                //     Works even when store indices alias or some outer values are non-variable terms.
+                {
+                    std::vector<Term*> disj;
+                    flatten_op(pbody, smtlib::OR, disj);
+                    bool sc_changed = false;
+                    for (size_t di = 0; di < disj.size() && !sc_changed; ++di) {
+                        Term* d = disj[di];
+                        Term *lhs = nullptr, *rhs = nullptr;
+                        if (d->is_application() && d->as_app()->function()->name() == smtlib::DISTINCT &&
+                            d->as_app()->num_params() == 2) {
+                            lhs = d->as_app()->param(0);
+                            rhs = d->as_app()->param(1);
+                        } else if (d->is_application() && d->as_app()->function()->name() == smtlib::NOT &&
+                                   d->as_app()->num_params() == 1 && d->as_app()->param(0)->is_application() &&
+                                   d->as_app()->param(0)->as_app()->function()->name() == smtlib::EQUALS &&
+                                   d->as_app()->param(0)->as_app()->num_params() == 2) {
+                            lhs = d->as_app()->param(0)->as_app()->param(0);
+                            rhs = d->as_app()->param(0)->as_app()->param(1);
+                        } else {
+                            continue;
+                        }
+                        if (!lhs->sort()->real_sort()->is_array_sort()) continue;
+                        auto try_chain = [&](Term* chain, Term* target) -> Term* {
+                            struct Step { Term* idx; Term* val; bool elim; };
+                            std::vector<Step> steps;
+                            std::unordered_set<TermVariable*> elim_vs;
+                            std::unordered_set<TermVariable*> seen_vs;
+                            Term* cur = chain;
+                            while (cur && cur->is_application() &&
+                                   cur->as_app()->function()->name() == smtlib::STORE &&
+                                   cur->as_app()->num_params() == 3) {
+                                Term* idx = cur->as_app()->param(1);
+                                Term* val = cur->as_app()->param(2);
+                                bool is_ev = false;
+                                if (val->is_variable() && arr_vset.count(val->as_var()) &&
+                                    !seen_vs.count(val->as_var())) {
+                                    is_ev = true;
+                                    seen_vs.insert(val->as_var());
+                                    elim_vs.insert(val->as_var());
+                                }
+                                steps.push_back({idx, val, is_ev});
+                                cur = cur->as_app()->param(0);
+                            }
+                            if (elim_vs.empty()) return nullptr;
+                            for (TermVariable* tv : elim_vs) {
+                                if (term_uses_var(cur, tv) || term_uses_var(target, tv)) return nullptr;
+                            }
+                            for (const auto& s : steps) {
+                                for (TermVariable* tv : elim_vs) {
+                                    if (term_uses_var(s.idx, tv)) return nullptr;
+                                    if (!s.elim && term_uses_var(s.val, tv)) return nullptr;
+                                }
+                            }
+                            for (size_t dj = 0; dj < disj.size(); ++dj) {
+                                if (dj == di) continue;
+                                for (TermVariable* tv : elim_vs) {
+                                    if (term_uses_var(disj[dj], tv)) return nullptr;
+                                }
+                            }
+                            Sort* asort = target->sort()->real_sort();
+                            FunctionSymbol* sel_f = th_.get_select_fun(asort);
+                            FunctionSymbol* st_f = chain->as_app()->function();
+                            Term* acc = cur;
+                            for (auto it = steps.rbegin(); it != steps.rend(); ++it) {
+                                Term* nv = it->elim ? th_.term(sel_f, target, it->idx) : it->val;
+                                acc = th_.term(st_f, std::array<Term*, 3>{acc, it->idx, nv});
+                            }
+                            return th_.mk_not(th_.mk_eq(acc, target));
+                        };
+                        Term* rep = try_chain(lhs, rhs);
+                        if (!rep) rep = try_chain(rhs, lhs);
+                        if (rep) {
+                            disj[di] = rep;
+                            sc_changed = true;
+                        }
+                    }
+                    if (sc_changed) {
+                        pbody = push_negations(rewriter_.rewrite(th_.mk_or(disj), {}, term_req_));
+                        std::vector<TermVariable*> kept;
+                        for (TermVariable* v : cur_vars) {
+                            if (term_uses_var(pbody, v)) kept.push_back(v);
+                        }
+                        cur_vars = std::move(kept);
+                    }
+                }
+
                 // 3) Array DER: in (forall a ... (not (= target (store ... (store base k a) ...))) ...),
                 //    if every outer store index is provably distinct from k and a is not in target,
                 //    substitute a := (select target k).
@@ -1178,6 +1267,278 @@ Term* BvQuantSolver::preprocess_quant(Term* root, bool allow_func_skolem) {
             pbody = eliminate_der_and_inverses(cur_vars, pbody, kept_vars);
             pbody = rewriter_.rewrite(pbody, {}, term_req_);
             pbody = push_negations(pbody);
+
+            // Exact disjunct/conjunct-level quantifier simplifications on `forall kept_vars pbody`:
+            //   (a) Compound equality-to-constant substitution inside sibling QF disjuncts/conjuncts:
+            //       (or (not (= e c)) P(e)) <=> (or (not (= e c)) P(c))
+            //       (and (= e c) P(e))      <=> (and (= e c) P(c))
+            //   (b) Existential shifted-slice equality elimination:
+            //       (forall v. D | (A +- concat(v[h..l], 0^k)) != B)
+            //         <=> D | extract(k-1, 0, B - A) != 0^k
+            for (int qround = 0; qround < 16; ++qround) {
+                if (term_req_ && term_req_->is_termination_requested()) throw BvTimeout{};
+                if (term_dag_size(pbody, 4096) > 4096) break;
+
+                auto as_eq = [](Term* d, Term*& lhs, Term*& rhs) -> bool {
+                    if (!d || !d->is_application()) return false;
+                    auto* a = d->as_app();
+                    if (a->function()->name() == smtlib::EQUALS && a->num_params() == 2) {
+                        lhs = a->param(0);
+                        rhs = a->param(1);
+                        return true;
+                    }
+                    return false;
+                };
+                auto as_neq = [](Term* d, Term*& lhs, Term*& rhs) -> bool {
+                    if (!d || !d->is_application()) return false;
+                    auto* a = d->as_app();
+                    std::string_view fn = a->function()->name();
+                    if (fn == smtlib::DISTINCT && a->num_params() == 2) {
+                        lhs = a->param(0);
+                        rhs = a->param(1);
+                        return true;
+                    }
+                    if (fn == smtlib::NOT && a->num_params() == 1 && a->param(0)->is_application()) {
+                        auto* eq = a->param(0)->as_app();
+                        if (eq->function()->name() == smtlib::EQUALS && eq->num_params() == 2) {
+                            lhs = eq->param(0);
+                            rhs = eq->param(1);
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+
+                // (a1) AND-conjunct compound equality-to-constant substitution
+                if (pbody->is_application() && pbody->as_app()->function()->name() == smtlib::AND) {
+                    std::vector<Term*> conjs;
+                    flatten_op(pbody, smtlib::AND, conjs);
+                    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> c_eq_subst;
+                    for (Term* c : conjs) {
+                        Term *lhs = nullptr, *rhs = nullptr;
+                        if (!as_eq(c, lhs, rhs)) continue;
+                        bool lc = lhs->is_constant() || lhs == th_.true_term() || lhs == th_.false_term();
+                        bool rc = rhs->is_constant() || rhs == th_.true_term() || rhs == th_.false_term();
+                        if (lc == rc) continue;
+                        Term* expr = lc ? rhs : lhs;
+                        Term* cval = lc ? lhs : rhs;
+                        if (contains_quant_fast(expr)) continue;
+                        c_eq_subst.try_emplace(expr, cval);
+                    }
+                    bool ach = false;
+                    if (!c_eq_subst.empty()) {
+                        for (size_t ci = 0; ci < conjs.size(); ++ci) {
+                            if (contains_quant_fast(conjs[ci])) continue;
+                            Term *lhs = nullptr, *rhs = nullptr;
+                            Term* self_expr = nullptr;
+                            if (as_eq(conjs[ci], lhs, rhs)) {
+                                bool lc = lhs->is_constant() || lhs == th_.true_term() || lhs == th_.false_term();
+                                bool rc = rhs->is_constant() || rhs == th_.true_term() || rhs == th_.false_term();
+                                if (lc != rc) self_expr = lc ? rhs : lhs;
+                            }
+                            std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> local;
+                            for (const auto& [e, cv] : c_eq_subst) {
+                                if (e != self_expr) local.emplace(e, cv);
+                            }
+                            if (local.empty()) continue;
+                            Term* nc = transform_term(th_, conjs[ci], [&](Term* u) -> Term* {
+                                auto it = local.find(u);
+                                return (it != local.end()) ? it->second : u;
+                            }, [&]() { return term_req_ && term_req_->is_termination_requested(); });
+                            if (nc && nc != conjs[ci]) {
+                                conjs[ci] = nc;
+                                ach = true;
+                            }
+                        }
+                    }
+                    if (ach) {
+                        pbody = push_negations(rewriter_.rewrite(th_.mk_and(conjs), {}, term_req_));
+                        std::vector<TermVariable*> nxt;
+                        for (TermVariable* v : kept_vars) if (term_uses_var(pbody, v)) nxt.push_back(v);
+                        kept_vars.swap(nxt);
+                        continue;
+                    }
+                    break;
+                }
+
+                std::vector<Term*> disjs;
+                flatten_op(pbody, smtlib::OR, disjs);
+                // Deduplicate exact disjuncts
+                {
+                    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_d;
+                    std::vector<Term*> uniq_d;
+                    uniq_d.reserve(disjs.size());
+                    for (Term* d : disjs) {
+                        if (seen_d.insert(d).second) uniq_d.push_back(d);
+                    }
+                    disjs.swap(uniq_d);
+                }
+                bool qch = false;
+
+                // (a2) OR-disjunct compound equality-to-constant substitution
+                std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> c_eq_subst;
+                for (Term* d : disjs) {
+                    Term *lhs = nullptr, *rhs = nullptr;
+                    if (!as_neq(d, lhs, rhs)) continue;
+                    bool lc = lhs->is_constant() || lhs == th_.true_term() || lhs == th_.false_term();
+                    bool rc = rhs->is_constant() || rhs == th_.true_term() || rhs == th_.false_term();
+                    if (lc == rc) continue;
+                    Term* expr = lc ? rhs : lhs;
+                    Term* cval = lc ? lhs : rhs;
+                    if (contains_quant_fast(expr)) continue;
+                    c_eq_subst.try_emplace(expr, cval);
+                }
+                if (!c_eq_subst.empty()) {
+                    for (size_t di = 0; di < disjs.size(); ++di) {
+                        if (contains_quant_fast(disjs[di])) continue;
+                        Term *lhs = nullptr, *rhs = nullptr;
+                        bool is_n = as_neq(disjs[di], lhs, rhs);
+                        Term* self_expr = nullptr;
+                        if (is_n) {
+                            bool lc = lhs->is_constant() || lhs == th_.true_term() || lhs == th_.false_term();
+                            bool rc = rhs->is_constant() || rhs == th_.true_term() || rhs == th_.false_term();
+                            if (lc != rc) self_expr = lc ? rhs : lhs;
+                        }
+                        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> local;
+                        for (const auto& [e, cv] : c_eq_subst) {
+                            if (e != self_expr) local.emplace(e, cv);
+                        }
+                        if (local.empty()) continue;
+                        Term* nd = transform_term(th_, disjs[di], [&](Term* u) -> Term* {
+                            auto it = local.find(u);
+                            return (it != local.end()) ? it->second : u;
+                        }, [&]() { return term_req_ && term_req_->is_termination_requested(); });
+                        if (nd && nd != disjs[di]) {
+                            disjs[di] = nd;
+                            qch = true;
+                        }
+                    }
+                    if (qch) {
+                        pbody = push_negations(rewriter_.rewrite(th_.mk_or(disjs), {}, term_req_));
+                        std::vector<TermVariable*> nxt;
+                        for (TermVariable* v : kept_vars) if (term_uses_var(pbody, v)) nxt.push_back(v);
+                        kept_vars.swap(nxt);
+                        continue;
+                    }
+                }
+
+                if (kept_vars.empty()) break;
+                std::unordered_set<TermVariable*> kset(kept_vars.begin(), kept_vars.end());
+
+                // (c) Existential shifted-slice equality elimination:
+                //     forall v. D | (sum != 0) where v appears solely as +- concat(extract(hi,lo,v), 0^k)
+                for (size_t di = 0; di < disjs.size() && !qch; ++di) {
+                    Term *lhs = nullptr, *rhs = nullptr;
+                    if (!as_neq(disjs[di], lhs, rhs)) continue;
+                    Sort* rs = lhs->sort()->real_sort();
+                    if (!rs->is_bitvec_sort()) continue;
+                    uint32_t w = rs->bitvec_width();
+                    if (w < 2) continue;
+
+                    std::vector<std::pair<Term*, bool>> lin; // (term, neg_sign)
+                    auto collect_lin = [&](auto&& self, Term* t, bool neg, int depth) -> void {
+                        if (!t || depth > 24) { lin.emplace_back(t, neg); return; }
+                        if (t->is_application()) {
+                            auto* a = t->as_app();
+                            std::string_view fn = a->function()->name();
+                            if (fn == smtlib::BVADD && a->num_params() >= 1) {
+                                for (Term* p : a->parameters()) self(self, p, neg, depth + 1);
+                                return;
+                            }
+                            if (fn == smtlib::BVNEG && a->num_params() == 1) {
+                                self(self, a->param(0), !neg, depth + 1);
+                                return;
+                            }
+                            if (fn == smtlib::BVSUB && a->num_params() == 2) {
+                                self(self, a->param(0), neg, depth + 1);
+                                self(self, a->param(1), !neg, depth + 1);
+                                return;
+                            }
+                        }
+                        lin.emplace_back(t, neg);
+                    };
+                    collect_lin(collect_lin, lhs, false, 0);
+                    collect_lin(collect_lin, rhs, true, 0);
+
+                    auto match_shifted_var = [&](Term* t, TermVariable*& out_v, uint32_t& out_k) -> bool {
+                        if (!t || !t->is_application()) return false;
+                        auto* a = t->as_app();
+                        std::string_view fn = a->function()->name();
+                        if (fn == smtlib::CONCAT && a->num_params() == 2 &&
+                            a->param(1)->is_constant() &&
+                            a->param(1)->as_const()->rational().numerator().is_zero()) {
+                            uint32_t k = a->param(1)->sort()->bitvec_width();
+                            if (k == 0 || k >= w) return false;
+                            Term* hi_p = a->param(0);
+                            if (hi_p->is_application() &&
+                                hi_p->as_app()->function()->name() == smtlib::EXTRACT &&
+                                hi_p->as_app()->num_params() == 1 &&
+                                hi_p->as_app()->param(0)->is_variable()) {
+                                TermVariable* tv = hi_p->as_app()->param(0)->as_var();
+                                if (kset.count(tv)) { out_v = tv; out_k = k; return true; }
+                            }
+                        }
+                        if (fn == smtlib::BVSHL && a->num_params() == 2 &&
+                            a->param(0)->is_variable() && a->param(1)->is_constant()) {
+                            BigInt kb = a->param(1)->as_const()->rational().numerator();
+                            if (kb > BigInt(0) && kb < BigInt(w)) {
+                                TermVariable* tv = a->param(0)->as_var();
+                                if (kset.count(tv)) {
+                                    out_v = tv;
+                                    out_k = static_cast<uint32_t>(kb.to_u64());
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    };
+
+                    for (size_t li = 0; li < lin.size(); ++li) {
+                        TermVariable* tv = nullptr;
+                        uint32_t k = 0;
+                        if (!match_shifted_var(lin[li].first, tv, k)) continue;
+                        bool unique = true;
+                        for (size_t lj = 0; lj < lin.size() && unique; ++lj) {
+                            if (lj != li && term_uses_var(lin[lj].first, tv)) unique = false;
+                        }
+                        for (size_t dj = 0; dj < disjs.size() && unique; ++dj) {
+                            if (dj != di && term_uses_var(disjs[dj], tv)) unique = false;
+                        }
+                        if (!unique) continue;
+                        // Build rest = sum_{lj != li} (+- lin[lj]) mod 2^w; low k bits must be 0.
+                        Sort* s1[1] = {rs};
+                        Sort* s2[2] = {rs, rs};
+                        FunctionSymbol* addf = th_.get_function(smtlib::BVADD, s2);
+                        FunctionSymbol* negf = th_.get_function(smtlib::BVNEG, s1);
+                        Term* rest = nullptr;
+                        for (size_t lj = 0; lj < lin.size(); ++lj) {
+                            if (lj == li) continue;
+                            Term* term_j = lin[lj].second ? th_.term(negf, lin[lj].first) : lin[lj].first;
+                            rest = rest ? th_.term(addf, rest, term_j) : term_j;
+                        }
+                        if (!rest) {
+                            disjs[di] = th_.false_term();
+                        } else {
+                            std::string sh = std::to_string(k - 1);
+                            std::string sl = "0";
+                            std::array<std::string_view, 2> svs{sh, sl};
+                            std::array<Sort*, 1> es1{rs};
+                            Term* ext = th_.term(th_.get_function_with_result(smtlib::EXTRACT, svs, nullptr, es1), rest);
+                            disjs[di] = th_.mk_not(th_.mk_eq(ext, th_.bitvec_const(BigInt(0), k)));
+                        }
+                        qch = true;
+                        break;
+                    }
+                }
+                if (qch) {
+                    pbody = push_negations(rewriter_.rewrite(th_.mk_or(disjs), {}, term_req_));
+                    std::vector<TermVariable*> nxt;
+                    for (TermVariable* v : kept_vars) if (term_uses_var(pbody, v)) nxt.push_back(v);
+                    kept_vars.swap(nxt);
+                    continue;
+                }
+                break;
+            }
 
             // Connected-component miniscoping (`and` / `ite` / `or`)
             Term* res = miniscope_forall(kept_vars, pbody);
