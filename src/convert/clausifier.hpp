@@ -78,7 +78,8 @@ private:
     void assert_neg(Term* f, const SourceAnnotation* source, Term* pf = nullptr);
     void add_clause(std::vector<Literal> lits, const SourceAnnotation* source, Term* orig = nullptr,
                     Term* pf = nullptr, std::span<Term* const> raw_lits = {});
-    void add_taut_clause(std::vector<Literal> lits, const SourceAnnotation* source, Term* orig, std::string_view rule);
+    void add_taut_clause(std::vector<Literal> lits, const SourceAnnotation* source, Term* orig, std::string_view rule,
+                         Term* pf = nullptr, std::span<Term* const> raw_lits = {});
 
     // Frontend Resolute proof builders (only called when engine_.is_proof_generation_enabled())
     Term* mk_raw_not(Term* t);

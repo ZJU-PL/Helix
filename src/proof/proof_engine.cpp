@@ -194,96 +194,162 @@ PNode* apply_lower_units(PDag& dag, PNode* root) {
         for (Literal l : cur->lits) if (l != ul.negate()) rn->lits.push_back(l);
         cur = rn;
     }
-    return cur;
+    return cur->lits.empty() ? cur : root;
 }
 
-// RecyclePivotsWithIntersection (RPI): prune resolution steps whose pivot is already safe downstream.
+// RecyclePivotsWithIntersection (RPI): exact port of SMTInterpol's OccurrenceCounter.java
+// + RecyclePivots.java. Computes safe-literal intersections in strict last-visit topological
+// order across arbitrary DAG fan-out (`indeg > 1`), treating pruned edges as TOP (nullopt).
 PNode* apply_rpi(PDag& dag, PNode* root) {
     if (!root || root->is_leaf) return root;
-    // Compute in-degrees & topological order (root -> leaves)
-    std::unordered_map<PNode*, int> indeg;
-    std::vector<PNode*> order;
-    std::unordered_set<PNode*> vis;
-    std::vector<PNode*> st{root};
-    while (!st.empty()) {
-        PNode* n = st.back(); st.pop_back();
-        if (!n || !vis.insert(n).second) continue;
-        order.push_back(n);
-        if (!n->is_leaf) {
-            if (n->primary) { ++indeg[n->primary]; st.push_back(n->primary); }
-            if (n->secondary) { ++indeg[n->secondary]; st.push_back(n->secondary); }
-        }
-    }
-    std::unordered_map<PNode*, std::unordered_set<Literal, LiteralHash>> safe;
-    safe[root] = {};
-    std::unordered_set<PNode*> safe_init;
-    safe_init.insert(root);
-    auto propagate_safe = [&](PNode* child, const std::unordered_set<Literal, LiteralHash>& cand) {
-        if (!child) return;
-        if (!safe_init.count(child)) {
-            safe_init.insert(child);
-            safe[child] = cand;
-        } else {
-            auto& cur = safe[child];
-            for (auto it = cur.begin(); it != cur.end(); ) {
-                if (!cand.count(*it)) it = cur.erase(it);
-                else ++it;
+    // Pass 1: OccurrenceCounter (count reachable direct parent edges in the DAG).
+    std::unordered_map<PNode*, size_t> counts;
+    {
+        std::vector<PNode*> st{root};
+        while (!st.empty()) {
+            PNode* n = st.back();
+            st.pop_back();
+            if (!n) continue;
+            size_t& c = counts[n];
+            if (++c == 1 && !n->is_leaf) {
+                if (n->secondary) st.push_back(n->secondary);
+                if (n->primary) st.push_back(n->primary);
             }
         }
-    };
+    }
+    // Pass 2: Last-visit topological expansion with safe-literal intersection.
+    using SafeSet = std::unordered_set<Literal, LiteralHash>;
+    std::unordered_map<PNode*, size_t> seen;
+    std::unordered_map<PNode*, std::optional<SafeSet>> safe_acc;
     std::unordered_map<PNode*, PNode*> replaced;
-    for (PNode* n : order) {
-        if (n->is_leaf) continue;
-        const auto& ns = safe[n];
-        // Check if pivot or ~pivot is already in safe[n]
+    struct Item { PNode* node; std::optional<SafeSet> safes; };
+    std::vector<Item> todo;
+    todo.push_back({root, SafeSet(root->lits.begin(), root->lits.end())});
+
+    auto merge_safe = [&](PNode* node, std::optional<SafeSet>& incoming) {
+        if (!incoming.has_value()) return; // TOP (pruned edge) is identity for intersection
+        auto it = safe_acc.find(node);
+        if (it == safe_acc.end() || !it->second.has_value()) {
+            safe_acc[node] = std::move(incoming);
+            return;
+        }
+        SafeSet& cur = *it->second;
+        for (auto sit = cur.begin(); sit != cur.end(); ) {
+            if (!incoming->count(*sit)) sit = cur.erase(sit);
+            else ++sit;
+        }
+    };
+
+    while (!todo.empty()) {
+        Item item = std::move(todo.back());
+        todo.pop_back();
+        PNode* n = item.node;
+        if (!n) continue;
+        merge_safe(n, item.safes);
+        if (++seen[n] < counts[n]) continue;
+        if (n->is_leaf || !n->primary || !n->secondary) continue;
+
+        auto sit = safe_acc.find(n);
+        if (sit == safe_acc.end() || !sit->second.has_value()) {
+            // All incoming paths to `n` were pruned; propagate TOP so child counts finish.
+            if (!n->secondary->is_leaf) todo.push_back({n->secondary, std::nullopt});
+            if (!n->primary->is_leaf) todo.push_back({n->primary, std::nullopt});
+            continue;
+        }
+        const SafeSet& ms = *sit->second;
         std::unordered_set<Literal, LiteralHash> s1(n->primary->lits.begin(), n->primary->lits.end());
-        Literal p_in_prim = s1.count(n->pivot) ? n->pivot : n->pivot.negate();
-        if (ns.count(p_in_prim)) {
+        std::unordered_set<Literal, LiteralHash> s2(n->secondary->lits.begin(), n->secondary->lits.end());
+        bool dir1 = s1.count(n->pivot) && s2.count(n->pivot.negate());
+        bool dir2 = s1.count(n->pivot.negate()) && s2.count(n->pivot);
+        if (!dir1 && !dir2) {
+            if (!n->secondary->is_leaf) todo.push_back({n->secondary, ms});
+            if (!n->primary->is_leaf) todo.push_back({n->primary, ms});
+            continue;
+        }
+        Literal p1_lit = dir1 ? n->pivot : n->pivot.negate();
+        Literal p2_lit = p1_lit.negate();
+        if (ms.count(p1_lit)) {
+            // Pivot literal in primary is safe downstream -> drop secondary, keep primary.
             replaced[n] = n->primary;
-            propagate_safe(n->primary, ns);
-            continue;
-        }
-        if (ns.count(p_in_prim.negate())) {
+            if (!n->secondary->is_leaf) todo.push_back({n->secondary, std::nullopt});
+            if (!n->primary->is_leaf) todo.push_back({n->primary, ms});
+        } else if (ms.count(p2_lit)) {
+            // Pivot literal in secondary is safe downstream -> drop primary, keep secondary.
             replaced[n] = n->secondary;
-            propagate_safe(n->secondary, ns);
-            continue;
+            if (!n->secondary->is_leaf) todo.push_back({n->secondary, ms});
+            if (!n->primary->is_leaf) todo.push_back({n->primary, std::nullopt});
+        } else {
+            // Keep both premises; each premise's pivot literal becomes safe above `n`.
+            if (!n->secondary->is_leaf) {
+                SafeSet cs = ms;
+                cs.insert(p2_lit);
+                todo.push_back({n->secondary, std::move(cs)});
+            }
+            if (!n->primary->is_leaf) {
+                SafeSet cp = ms;
+                cp.insert(p1_lit);
+                todo.push_back({n->primary, std::move(cp)});
+            }
         }
-        auto sp1 = ns; sp1.insert(p_in_prim);
-        auto sp2 = ns; sp2.insert(p_in_prim.negate());
-        propagate_safe(n->primary, sp1);
-        propagate_safe(n->secondary, sp2);
     }
     if (replaced.empty()) return root;
+    // Pass 3: Iterative bottom-up rebuild (no recursion stack overflow on deep proofs).
     std::unordered_map<PNode*, PNode*> rebuilt;
-    std::function<PNode*(PNode*)> rebuild = [&](PNode* n) -> PNode* {
-        if (!n) return nullptr;
-        if (auto it = rebuilt.find(n); it != rebuilt.end()) return it->second;
-        if (auto rit = replaced.find(n); rit != replaced.end()) return rebuilt[n] = rebuild(rit->second);
-        if (n->is_leaf) return rebuilt[n] = n;
-        PNode* p1 = rebuild(n->primary);
-        PNode* p2 = rebuild(n->secondary);
-        if (p1 == n->primary && p2 == n->secondary) return rebuilt[n] = n;
-        std::unordered_set<Literal, LiteralHash> s1(p1->lits.begin(), p1->lits.end());
-        std::unordered_set<Literal, LiteralHash> s2(p2->lits.begin(), p2->lits.end());
-        bool has_p = s1.count(n->pivot) && s2.count(n->pivot.negate());
-        bool has_n = s1.count(n->pivot.negate()) && s2.count(n->pivot);
-        if (!has_p && !has_n) {
-            if (!s1.count(n->pivot) && !s1.count(n->pivot.negate())) return rebuilt[n] = p1;
-            return rebuilt[n] = p2;
+    struct Frame { PNode* node; bool post; };
+    std::vector<Frame> st{{root, false}};
+    while (!st.empty()) {
+        auto [n, post] = st.back();
+        st.pop_back();
+        if (!n || rebuilt.count(n)) continue;
+        if (auto rit = replaced.find(n); rit != replaced.end()) {
+            PNode* tgt = rit->second;
+            if (!post) {
+                st.push_back({n, true});
+                if (!rebuilt.count(tgt)) st.push_back({tgt, false});
+            } else {
+                rebuilt[n] = rebuilt[tgt];
+            }
+            continue;
         }
-        PNode* rn = dag.make_node();
-        rn->is_leaf = false;
-        rn->pivot = n->pivot;
-        rn->primary = p1;
-        rn->secondary = p2;
-        std::unordered_set<Literal, LiteralHash> out(p1->lits.begin(), p1->lits.end());
-        Literal lp = has_p ? n->pivot : n->pivot.negate();
-        out.erase(lp);
-        for (Literal l : p2->lits) if (l != lp.negate()) out.insert(l);
-        rn->lits.assign(out.begin(), out.end());
-        return rebuilt[n] = rn;
-    };
-    return rebuild(root);
+        if (n->is_leaf) {
+            rebuilt[n] = n;
+            continue;
+        }
+        if (!post) {
+            st.push_back({n, true});
+            if (n->secondary && !rebuilt.count(n->secondary)) st.push_back({n->secondary, false});
+            if (n->primary && !rebuilt.count(n->primary)) st.push_back({n->primary, false});
+        } else {
+            PNode* p1 = rebuilt[n->primary];
+            PNode* p2 = rebuilt[n->secondary];
+            if (p1 == n->primary && p2 == n->secondary) {
+                rebuilt[n] = n;
+                continue;
+            }
+            std::unordered_set<Literal, LiteralHash> s1(p1->lits.begin(), p1->lits.end());
+            std::unordered_set<Literal, LiteralHash> s2(p2->lits.begin(), p2->lits.end());
+            bool has_p = s1.count(n->pivot) && s2.count(n->pivot.negate());
+            bool has_n = s1.count(n->pivot.negate()) && s2.count(n->pivot);
+            if (!has_p && !has_n) {
+                if (!s1.count(n->pivot) && !s1.count(n->pivot.negate())) rebuilt[n] = p1;
+                else rebuilt[n] = p2;
+                continue;
+            }
+            PNode* rn = dag.make_node();
+            rn->is_leaf = false;
+            rn->pivot = n->pivot;
+            rn->primary = p1;
+            rn->secondary = p2;
+            std::unordered_set<Literal, LiteralHash> out(p1->lits.begin(), p1->lits.end());
+            Literal lp = has_p ? n->pivot : n->pivot.negate();
+            out.erase(lp);
+            for (Literal l : p2->lits) if (l != lp.negate()) out.insert(l);
+            rn->lits.assign(out.begin(), out.end());
+            rebuilt[n] = rn;
+        }
+    }
+    PNode* res = rebuilt.count(root) ? rebuilt[root] : root;
+    return res->lits.empty() ? res : root;
 }
 
 bool check_farkas_lemma(const Clause* cls, const LAAnnotation* la, const LinArSolve* linar, std::string& out_error) {
