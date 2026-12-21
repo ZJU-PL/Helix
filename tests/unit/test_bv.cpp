@@ -1407,6 +1407,83 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         chk(out.str().find("sat\n") != std::string::npos, "wide lazy bv MIN_INT/-1 sat");
     }
 
+    // 25. Wide lazy bvumulo/bvsmulo, bvsdivo(x, x), bvsrem/bvsmod signed range bounds
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :print-success false)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-fun x () (_ BitVec 256))
+            (declare-fun y () (_ BitVec 64))
+            (declare-fun z () (_ BitVec 4))
+            (push 1)
+            (assert (bvsdivo z z))
+            (assert (bvsmulo x x))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (bvsle (bvsmod (_ bv13415129572683545996 64) y)
+                           (bvadd #x1e7457b0aed0cfdc (_ bv9223372036854775807 64))))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (bvumulo (_ bv3 128) (_ bv5 128)))
+            (check-sat)
+            (pop 1)
+            (assert (bvsmulo (_ bv18446744073709551615 64) (_ bv9223372036854775808 64)))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        std::string s = out.str();
+        chk(s == "unsat\nunsat\nunsat\nsat\n", ("wide lazy ovf/smod got: " + s).c_str());
+    }
+
+    // 26. ALL logic without quantifiers keeps fast BvTheory path under :produce-unsat-cores true
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = R"(
+            (set-option :print-success false)
+            (set-option :produce-unsat-cores true)
+            (set-logic ALL)
+            (declare-sort U0 0)
+            (declare-const u1 U0)
+            (declare-const b4 Bool)
+            (declare-const x32_5 (_ BitVec 32))
+            (declare-const x32_6 (_ BitVec 32))
+            (declare-const a7 (Array (_ BitVec 32) (_ BitVec 32)))
+            (assert (! (distinct (bvadd x32_6 x32_5) (bvand (bvsdiv x32_6 x32_5) (bvand x32_6 x32_5)) (_ bv1 32)) :named c0))
+            (assert (! (bvsle (select a7 (ite b4 x32_5 x32_5)) x32_6) :named c1))
+            (assert (! (= (concat (_ bv1 27) (ite b4 #b11110 (_ bv1 5))) x32_5) :named c3))
+            (assert (! (ite b4 b4 b4) :named c4))
+            (assert (! (= u1 u1) :named c5))
+            (check-sat)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str() == "sat\n", ("ALL + produce-unsat-cores fast BV got: " + out.str()).c_str());
+    }
+
     std::cout << "[PASS] test_bv_ashr_core_routing_and_const_regressions\n";
 }
 

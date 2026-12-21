@@ -89,10 +89,8 @@ bool HelixSolver::can_use_fast_bv() const {
     }
     const Logics& l = theory_.logic();
     if (l.name() == "ALL") {
-        // Defer ALL-logic scripts until check-sat inspects whether assertions are pure BV/ABV/UFBV.
-        if (options_.produce_unsat_cores() || options_.produce_unsat_assumptions()) {
-            return false;
-        }
+        // Defer ALL-logic scripts until check_sat_internal() inspects whether assertions are pure BV
+        // (and rejects quantified ALL scripts when unsat cores/assumptions are requested).
         return true;
     }
     if (l.is_arithmetic() || l.is_datatype()) return false;

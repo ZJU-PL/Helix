@@ -180,7 +180,7 @@ private:
         Bits uq;
         Bits ur;
     };
-    enum class LazyBvOp : uint8_t { MUL, UDIV, UREM, SDIV, SREM, SMOD };
+    enum class LazyBvOp : uint8_t { MUL, UDIV, UREM, SDIV, SREM, SMOD, UMULO, SMULO };
     struct LazyBvOpKey {
         LazyBvOp op;
         uint32_t width;

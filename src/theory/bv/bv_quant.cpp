@@ -687,6 +687,48 @@ Term* BvQuantSolver::miniscope_forall(const std::vector<TermVariable*>& vars, Te
         }
     }
 
+    // Deduplicate n-ary `=` and detect duplicate args in `distinct` before trivial falsehood checks.
+    if (fn == smtlib::DISTINCT && app->num_params() >= 2) {
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_d;
+        for (Term* p : app->parameters()) {
+            if (!seen_d.insert(p).second) return th_.false_term();
+        }
+    }
+    if (fn == smtlib::EQUALS && app->num_params() >= 2) {
+        std::vector<Term*> uniq;
+        uniq.reserve(app->num_params());
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_e;
+        for (Term* p : app->parameters()) {
+            if (seen_e.insert(p).second) uniq.push_back(p);
+        }
+        if (uniq.size() == 1) return th_.true_term();
+        if (uniq.size() < app->num_params()) {
+            return miniscope_forall(used, th_.term(app->function(), uniq));
+        }
+    }
+    if (fn == smtlib::NOT && app->num_params() == 1 && app->param(0)->is_application()) {
+        auto* ia = app->param(0)->as_app();
+        std::string_view ifn = ia->function()->name();
+        if (ifn == smtlib::DISTINCT && ia->num_params() >= 2) {
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_d;
+            for (Term* p : ia->parameters()) {
+                if (!seen_d.insert(p).second) return th_.true_term();
+            }
+        }
+        if (ifn == smtlib::EQUALS && ia->num_params() >= 2) {
+            std::vector<Term*> uniq;
+            uniq.reserve(ia->num_params());
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_e;
+            for (Term* p : ia->parameters()) {
+                if (seen_e.insert(p).second) uniq.push_back(p);
+            }
+            if (uniq.size() == 1) return th_.false_term();
+            if (uniq.size() < ia->num_params()) {
+                return miniscope_forall(used, th_.mk_not(th_.term(ia->function(), uniq)));
+            }
+        }
+    }
+
     // Trivial universal falsehoods over a non-singleton BV domain (width >= 1):
     //   (forall ((v BVw)) (= v t))  /  (forall ((v BVw)) (distinct v t))  (v not free in t)
     //   (forall ((v BVw)) (not (= v t)))  (v not free in t)
@@ -721,6 +763,7 @@ Term* BvQuantSolver::preprocess_quant(Term* root, bool allow_func_skolem) {
     //   - Applies Bitwuzla generalized DER + bijective inverse elimination (`underdet = false`)
     //   - Applies connected-component miniscoping (`and` / `ite` / `or`)
     std::vector<TermVariable*> outer_foralls;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> closed_memo[3]; // indexed by pol + 1
 
     std::function<Term*(Term*, int)> go = [&](Term* t, int pol) -> Term* {
         if (term_req_ && term_req_->is_termination_requested()) throw BvTimeout{};
@@ -729,6 +772,15 @@ Term* BvQuantSolver::preprocess_quant(Term* root, bool allow_func_skolem) {
         if (t == th_.true_term() || t == th_.false_term() || t->is_constant() || t->is_variable()) {
             return t;
         }
+        const bool can_memo = outer_foralls.empty();
+        if (can_memo) {
+            auto& cm = closed_memo[pol + 1];
+            if (auto it = cm.find(t); it != cm.end()) return it->second;
+        }
+        auto store_memo = [&](Term* r) -> Term* {
+            if (can_memo) closed_memo[pol + 1][t] = r;
+            return r;
+        };
         if (t->is_quantified()) {
             auto* q = t->as_quant();
             std::vector<TermVariable*> vars(q->variables().begin(), q->variables().end());
@@ -1130,47 +1182,47 @@ Term* BvQuantSolver::preprocess_quant(Term* root, bool allow_func_skolem) {
             // Connected-component miniscoping (`and` / `ite` / `or`)
             Term* res = miniscope_forall(kept_vars, pbody);
             if (q->is_exists()) res = th_.mk_not(res);
-            return res;
+            return store_memo(res);
         }
         if (t->is_application()) {
             auto* app = t->as_app();
             std::string_view fn = app->function()->name();
             size_t n = app->num_params();
             if (!contains_quant_fast(t)) {
-                return rewriter_.rewrite(t, {}, term_req_);
+                return store_memo(rewriter_.rewrite(t, {}, term_req_));
             }
             std::vector<Term*> nps;
             nps.reserve(n);
             bool ch = false;
             if (fn == smtlib::NOT && n == 1) {
                 Term* np = go(app->param(0), -pol);
-                return th_.mk_not(np);
+                return store_memo(th_.mk_not(np));
             } else if (fn == smtlib::AND || fn == smtlib::OR) {
                 for (Term* p : app->parameters()) {
                     Term* np = go(p, pol);
                     if (np != p) ch = true;
                     nps.push_back(np);
                 }
-                return ch ? (fn == smtlib::AND ? th_.mk_and(nps) : th_.mk_or(nps)) : t;
+                return store_memo(ch ? (fn == smtlib::AND ? th_.mk_and(nps) : th_.mk_or(nps)) : t);
             } else if (fn == smtlib::IMPLIES && n == 2) {
                 Term* a = go(app->param(0), -pol);
                 Term* b = go(app->param(1), pol);
-                return th_.mk_implies(a, b);
+                return store_memo(th_.mk_implies(a, b));
             } else if (fn == smtlib::ITE && n == 3) {
                 Term* c = go(app->param(0), 0);
                 Term* t1 = go(app->param(1), pol);
                 Term* t2 = go(app->param(2), pol);
-                return th_.mk_ite(c, t1, t2);
+                return store_memo(th_.mk_ite(c, t1, t2));
             } else {
                 for (Term* p : app->parameters()) {
                     Term* np = go(p, 0);
                     if (np != p) ch = true;
                     nps.push_back(np);
                 }
-                return ch ? th_.term(app->function(), nps) : t;
+                return store_memo(ch ? th_.term(app->function(), nps) : t);
             }
         }
-        return t;
+        return store_memo(t);
     };
 
     Term* res = go(root, 1);

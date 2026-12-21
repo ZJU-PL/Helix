@@ -668,11 +668,21 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
     } else if (name == smtlib::BVSSUBO && ps.size() == 2) {
         res = bb_->bv_ssubo(encode_bv(ps[0], env), encode_bv(ps[1], env));
     } else if (name == smtlib::BVUMULO && ps.size() == 2) {
-        res = bb_->bv_umulo(encode_bv(ps[0], env), encode_bv(ps[1], env));
+        uint32_t pw = ps[0]->sort()->bitvec_width();
+        Bits a = encode_bv(ps[0], env);
+        Bits b = encode_bv(ps[1], env);
+        res = (pw >= 33) ? encode_lazy_bv_op(LazyBvOp::UMULO, pw, std::move(a), std::move(b))[0]
+                         : bb_->bv_umulo(a, b);
     } else if (name == smtlib::BVSMULO && ps.size() == 2) {
-        res = bb_->bv_smulo(encode_bv(ps[0], env), encode_bv(ps[1], env));
+        uint32_t pw = ps[0]->sort()->bitvec_width();
+        Bits a = encode_bv(ps[0], env);
+        Bits b = encode_bv(ps[1], env);
+        res = (pw >= 33) ? encode_lazy_bv_op(LazyBvOp::SMULO, pw, std::move(a), std::move(b))[0]
+                         : bb_->bv_smulo(a, b);
     } else if (name == smtlib::BVSDIVO && ps.size() == 2) {
-        res = bb_->bv_sdivo(encode_bv(ps[0], env), encode_bv(ps[1], env));
+        Bits a = encode_bv(ps[0], env);
+        Bits b = encode_bv(ps[1], env);
+        res = (a.size() >= 2 && a == b) ? AIG_FALSE : bb_->bv_sdivo(a, b);
     } else if (name == smtlib::SELECT && ps.size() == 2) {
         Term* arr = canonicalize_opaque(ps[0], env);
         Term* idx = ps[1];
@@ -1232,7 +1242,7 @@ BigInt eval_exact_lazy_op(uint8_t op_raw, uint32_t w, const BigInt& va, const Bi
             BigInt u = ab.is_zero() ? aa : BigInt::smt_mod(aa, ab);
             return BigInt::smt_mod(sa ? (mod - u) : u, mod);
         }
-        default: { // SMOD
+        case 5: { // SMOD
             bool sa = va >= half, sb = vb >= half;
             BigInt aa = sa ? (mod - va) : va;
             BigInt ab = sb ? (mod - vb) : vb;
@@ -1243,13 +1253,21 @@ BigInt eval_exact_lazy_op(uint8_t op_raw, uint32_t w, const BigInt& va, const Bi
             if (!sa && sb) return BigInt::smt_mod(u + vb, mod);
             return BigInt::smt_mod(mod - u, mod);
         }
+        case 6: // UMULO
+            return (va * vb >= mod) ? BigInt(1) : BigInt(0);
+        default: { // SMULO
+            BigInt sa = (va >= half) ? (va - mod) : va;
+            BigInt sb = (vb >= half) ? (vb - mod) : vb;
+            BigInt prod = sa * sb;
+            return (prod >= half || prod < -half) ? BigInt(1) : BigInt(0);
+        }
     }
 }
 
 } // namespace
 
 Bits BvTheory::encode_lazy_bv_op(LazyBvOp op, uint32_t w, Bits a_bits, Bits b_bits) {
-    if (op == LazyBvOp::MUL && a_bits > b_bits) {
+    if ((op == LazyBvOp::MUL || op == LazyBvOp::UMULO || op == LazyBvOp::SMULO) && a_bits > b_bits) {
         std::swap(a_bits, b_bits);
     }
 
@@ -1257,13 +1275,27 @@ Bits BvTheory::encode_lazy_bv_op(LazyBvOp op, uint32_t w, Bits a_bits, Bits b_bi
     bool a_is_c = try_const_bits(a_bits, ca);
     bool b_is_c = try_const_bits(b_bits, cb);
     if (a_is_c && b_is_c) {
-        return bb_->bv_const(eval_exact_lazy_op(static_cast<uint8_t>(op), w, ca, cb), w);
+        uint32_t ow = (op == LazyBvOp::UMULO || op == LazyBvOp::SMULO) ? 1u : w;
+        return bb_->bv_const(eval_exact_lazy_op(static_cast<uint8_t>(op), w, ca, cb), ow);
     }
 
     BigInt mod = BigInt::pow2(w);
     BigInt ones = mod - BigInt(1);
+    BigInt half = BigInt::pow2(w - 1);
     uint32_t pk = 0;
-    if (op == LazyBvOp::MUL) {
+    if (op == LazyBvOp::UMULO) {
+        if ((a_is_c && (ca.is_zero() || ca.is_one())) ||
+            (b_is_c && (cb.is_zero() || cb.is_one()))) {
+            return Bits(1, AIG_FALSE);
+        }
+    } else if (op == LazyBvOp::SMULO) {
+        if ((a_is_c && (ca.is_zero() || ca.is_one())) ||
+            (b_is_c && (cb.is_zero() || cb.is_one()))) {
+            return Bits(1, AIG_FALSE);
+        }
+        if (a_is_c && ca == ones) return Bits(1, bb_->bv_eq(b_bits, bb_->bv_const(half, w)));
+        if (b_is_c && cb == ones) return Bits(1, bb_->bv_eq(a_bits, bb_->bv_const(half, w)));
+    } else if (op == LazyBvOp::MUL) {
         if (a_is_c) {
             if (ca.is_zero()) return Bits(w, AIG_FALSE);
             if (ca.is_one()) return b_bits;
@@ -1321,7 +1353,8 @@ Bits BvTheory::encode_lazy_bv_op(LazyBvOp op, uint32_t w, Bits a_bits, Bits b_bi
     if (auto it = lazy_bv_op_map_.find(key); it != lazy_bv_op_map_.end()) {
         return lazy_bv_ops_[it->second].out_bits;
     }
-    Bits out_bits = bb_->bv_var(w);
+    uint32_t ow = (op == LazyBvOp::UMULO || op == LazyBvOp::SMULO) ? 1u : w;
+    Bits out_bits = bb_->bv_var(ow);
     size_t idx = lazy_bv_ops_.size();
     lazy_bv_ops_.push_back({op, w, std::move(a_bits), std::move(b_bits), out_bits, 0, 0, false});
     lazy_bv_op_map_.emplace(std::move(key), idx);
@@ -1332,6 +1365,12 @@ Bits BvTheory::blast_lazy_bv_op(const LazyBvOpEntry& e) {
     check_timeout();
     if (e.op == LazyBvOp::MUL) {
         return bb_->bv_mul(e.a_bits, e.b_bits);
+    }
+    if (e.op == LazyBvOp::UMULO) {
+        return Bits(1, bb_->bv_umulo(e.a_bits, e.b_bits));
+    }
+    if (e.op == LazyBvOp::SMULO) {
+        return Bits(1, bb_->bv_smulo(e.a_bits, e.b_bits));
     }
     if (e.op == LazyBvOp::UDIV || e.op == LazyBvOp::UREM) {
         BitsPairKey pk{e.a_bits, e.b_bits};
@@ -1622,6 +1661,54 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
                             bb_->bv_eq(e.a_bits, bb_->bv_const(half, w)),
                             bb_->bv_eq(e.out_bits, all1)});
             }
+        } else if (e.op == LazyBvOp::UMULO) {
+            AigLit ol = e.out_bits[0];
+            if (v.va.is_zero() || v.va.is_one()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, w))), aig_->mk_not(ol)});
+            } else if (v.vb.is_zero() || v.vb.is_one()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))), aig_->mk_not(ol)});
+            } else {
+                uint32_t p = static_cast<uint32_t>(v.va.bit_length());
+                uint32_t q = static_cast<uint32_t>(v.vb.bit_length());
+                if (!v.vo.is_zero() && p + q <= w) {
+                    std::vector<AigLit> cl;
+                    for (uint32_t t = p; t < w; ++t) cl.push_back(e.a_bits[t]);
+                    for (uint32_t t = q; t < w; ++t) cl.push_back(e.b_bits[t]);
+                    cl.push_back(aig_->mk_not(ol));
+                    emit_track(cl);
+                } else if (v.vo.is_zero() && p >= 1 && q >= 1 && p + q - 2 >= w) {
+                    emit_track({aig_->mk_not(e.a_bits[p - 1]), aig_->mk_not(e.b_bits[q - 1]), ol});
+                }
+            }
+        } else if (e.op == LazyBvOp::SMULO) {
+            AigLit ol = e.out_bits[0];
+            if (v.va.is_zero() || v.va.is_one()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, w))), aig_->mk_not(ol)});
+            } else if (v.vb.is_zero() || v.vb.is_one()) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))), aig_->mk_not(ol)});
+            } else if (v.va == ones) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, all1)),
+                            aig_->mk_iff(ol, bb_->bv_eq(e.b_bits, bb_->bv_const(half, w)))});
+            } else if (v.vb == ones) {
+                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, all1)),
+                            aig_->mk_iff(ol, bb_->bv_eq(e.a_bits, bb_->bv_const(half, w)))});
+            } else {
+                bool sa = v.va >= half, sb = v.vb >= half;
+                BigInt ma = sa ? (mod - v.va) : v.va;
+                BigInt mb = sb ? (mod - v.vb) : v.vb;
+                uint32_t p = static_cast<uint32_t>(ma.bit_length());
+                uint32_t q = static_cast<uint32_t>(mb.bit_length());
+                if (!v.vo.is_zero() && p + q <= w - 2) {
+                    std::vector<AigLit> cl;
+                    for (uint32_t t = p; t < w; ++t) cl.push_back(sa ? aig_->mk_not(e.a_bits[t]) : e.a_bits[t]);
+                    for (uint32_t t = q; t < w; ++t) cl.push_back(sb ? aig_->mk_not(e.b_bits[t]) : e.b_bits[t]);
+                    cl.push_back(aig_->mk_not(ol));
+                    emit_track(cl);
+                } else if (v.vo.is_zero() && !sa && !sb && p >= 1 && q >= 1 && p + q - 2 >= w - 1) {
+                    emit_track({e.a_bits.back(), e.b_bits.back(),
+                                aig_->mk_not(e.a_bits[p - 1]), aig_->mk_not(e.b_bits[q - 1]), ol});
+                }
+            }
         } else { // SREM / SMOD
             if (v.vb.is_zero()) {
                 emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, e.a_bits)});
@@ -1637,8 +1724,33 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
             } else if (v.va == BigInt::smt_mod(mod - v.vb, mod)) {
                 emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_neg(e.b_bits))),
                             bb_->bv_eq(e.out_bits, zero)});
-            } else if (e.op == LazyBvOp::SREM && !v.vo.is_zero() && ((v.vo >= half) != (v.va >= half))) {
-                emit_track({bb_->bv_eq(e.out_bits, zero), aig_->mk_iff(e.out_bits.back(), e.a_bits.back())});
+            } else if (e.op == LazyBvOp::SREM) {
+                if (v.va < half && v.vo > v.va) {
+                    emit_track({e.a_bits.back(), bb_->bv_ule(e.out_bits, e.a_bits)});
+                } else if (v.va >= half && (v.vo < half ? !v.vo.is_zero() : v.vo < v.va)) {
+                    emit_track({aig_->mk_not(e.a_bits.back()), bb_->bv_sle(e.a_bits, e.out_bits)});
+                    emit_track({aig_->mk_not(e.a_bits.back()), bb_->bv_sle(e.out_bits, zero)});
+                }
+            } else if (e.op == LazyBvOp::SMOD) {
+                BigInt sa = (v.va >= half) ? (v.va - mod) : v.va;
+                BigInt sb = (v.vb >= half) ? (v.vb - mod) : v.vb;
+                BigInt so = (v.vo >= half) ? (v.vo - mod) : v.vo;
+                if (sa.is_negative() && so < sa) {
+                    emit_track({aig_->mk_not(e.a_bits.back()), bb_->bv_sle(e.a_bits, e.out_bits)});
+                }
+                if (!sb.is_zero() && !sb.is_negative()) {
+                    if (so.is_negative() || so >= sb) {
+                        emit_track({bb_->bv_eq(e.b_bits, zero), e.b_bits.back(), bb_->bv_sle(zero, e.out_bits)});
+                        emit_track({bb_->bv_eq(e.b_bits, zero), e.b_bits.back(), bb_->bv_slt(e.out_bits, e.b_bits)});
+                    }
+                    if (!sa.is_negative() && so > sa) {
+                        emit_track({bb_->bv_eq(e.b_bits, zero), e.b_bits.back(), e.a_bits.back(),
+                                    bb_->bv_ule(e.out_bits, e.a_bits)});
+                    }
+                } else if (sb.is_negative() && (so <= sb || so > BigInt(0))) {
+                    emit_track({aig_->mk_not(e.b_bits.back()), bb_->bv_slt(e.b_bits, e.out_bits)});
+                    emit_track({aig_->mk_not(e.b_bits.back()), bb_->bv_sle(e.out_bits, zero)});
+                }
             }
         }
         if (added != prev_added) ++e.cheap_rounds;
@@ -1651,9 +1763,10 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
         auto& e = lazy_bv_ops_[v.idx];
         if (e.val_inst_cnt >= kMaxValInst) continue;
         ++e.val_inst_cnt;
+        uint32_t ow = static_cast<uint32_t>(e.out_bits.size());
         emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, e.width))),
                     aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, e.width))),
-                    bb_->bv_eq(e.out_bits, bb_->bv_const(v.target, e.width))});
+                    bb_->bv_eq(e.out_bits, bb_->bv_const(v.target, ow))});
     }
     if (added) return true;
 
