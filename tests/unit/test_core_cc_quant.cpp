@@ -59,6 +59,15 @@ static void test_rational() {
     assert(rb.add(-rb).is_small());
     assert(rb.mul(Rational::value_of(1, 1000000000000000000LL)).is_small());
 
+    // Regression: unsequenced std::move(td)/std::move(od) in Rational::add dropped k * den on x86_64.
+    auto rbn = Rational::from_string("36893488138829168641/4294967296");
+    auto rbn_p1 = Rational::from_string("36893488143124135937/4294967296");
+    auto rbn_m2 = Rational::from_string("36893488130239234049/4294967296");
+    assert(rbn.add(Rational::one()) == rbn_p1);
+    assert(Rational::one().add(rbn) == rbn_p1);
+    assert(rbn.add(Rational::value_of(-2, 1)) == rbn_m2);
+    assert(Rational::value_of(-2, 1).add(rbn) == rbn_m2);
+
     // Special values
     assert(Rational::one().div(Rational::zero()) == Rational::positive_infinity());
     assert(Rational::mone().div(Rational::zero()) == Rational::negative_infinity());

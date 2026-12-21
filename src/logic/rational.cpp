@@ -337,8 +337,14 @@ Rational Rational::add(const Rational& o) const {
     if (td == od) {
         return value_of(tn + on, td);
     }
-    if (td.is_one()) return make_big(tn * od + on, std::move(od));
-    if (od.is_one()) return make_big(on * td + tn, std::move(td));
+    if (td.is_one()) {
+        BigInt n = tn * od + on;
+        return make_big(std::move(n), std::move(od));
+    }
+    if (od.is_one()) {
+        BigInt n = on * td + tn;
+        return make_big(std::move(n), std::move(td));
+    }
     BigInt g = BigInt::gcd(td, od);
     BigInt tdg = td / g;
     BigInt odg = od / g;
