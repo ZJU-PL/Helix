@@ -2606,6 +2606,99 @@ static void test_bv_step2_preproc_and_gauss() {
     std::cout << "[PASS] test_bv_step2_preproc_and_gauss\n";
 }
 
+static void test_bv_step3_aig_abstract_and_sls() {
+    auto chk = [](bool ok, const char* msg) {
+        if (!ok) {
+            std::cerr << "[FAIL] test_bv_step3_aig_abstract_and_sls: " << msg << "\n";
+            std::exit(1);
+        }
+    };
+
+    // 1. 2-level AIG rewriting rules (preserving XOR / ITE canonical shapes)
+    {
+        bv::AigMgr mgr;
+        bv::AigLit x = mgr.mk_var();
+        bv::AigLit y = mgr.mk_var();
+        bv::AigLit z = mgr.mk_var();
+        // ~(~x & y) & x == x
+        chk(mgr.mk_and(mgr.mk_not(mgr.mk_and(mgr.mk_not(x), y)), x) == x, "neg-and subsumption 1");
+        // x & ~(x & y) == x & ~y
+        chk(mgr.mk_and(x, mgr.mk_not(mgr.mk_and(x, y))) == mgr.mk_and(x, mgr.mk_not(y)), "neg-and simplify");
+        // (x & y) & (x & z) == (x & y) & z (no extra gate vs direct)
+        chk(mgr.mk_and(mgr.mk_and(x, y), mgr.mk_and(x, z)) == mgr.mk_and(mgr.mk_and(x, y), z), "pos-pos subsumption");
+        // (x & y) & ~(~x & z) == x & y
+        chk(mgr.mk_and(mgr.mk_and(x, y), mgr.mk_not(mgr.mk_and(mgr.mk_not(x), z))) == mgr.mk_and(x, y), "pos-neg tautology");
+        // ~(x & y) & ~(x & ~y) == ~x
+        chk(mgr.mk_and(mgr.mk_not(mgr.mk_and(x, y)), mgr.mk_not(mgr.mk_and(x, mgr.mk_not(y)))) == mgr.mk_not(x),
+            "neg-neg complement elimination");
+        // XOR and ITE remain intact and non-trivial
+        bv::AigLit xr = mgr.mk_xor(x, y);
+        bv::AigLit it = mgr.mk_ite(x, y, z);
+        chk(!bv::aig_is_const(xr) && !bv::aig_is_const(it), "xor/ite preserved");
+    }
+
+    // 2. Adaptive lazy multiplication + square multiplier path on wide BVs
+    {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-const a (_ BitVec 64))
+            (declare-const b (_ BitVec 64))
+            (assert (= a b))
+            (assert (= (bvmul a b) (_ bv144 64)))
+            (assert (bvugt a (_ bv0 64)))
+            (assert (bvult a (_ bv100 64)))
+            (check-sat)
+        )");
+        chk(log.errs.empty(), log.errs.c_str());
+        chk(out.str() == "sat\n", ("wide sq mul got: " + out.str()).c_str());
+    }
+
+    // 3. Direct BvSls test covering extended ops (bvsdiv, bvsrem, bvsmod, repeat, overflow, bvashr, n-ary)
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        std::string_view idx8[1] = {"8"};
+        Sort* bv8 = th.get_sort("BitVec", idx8, {});
+        std::string_view idx2[1] = {"2"};
+        Sort* s1[1] = {bv8};
+        Sort* s2[2] = {bv8, bv8};
+        Term* x = th.term(th.declare_fun("x", {}, bv8));
+        Term* y = th.term(th.declare_fun("y", {}, bv8));
+        Term* z = th.term(th.declare_fun("z", {}, bv8));
+        Term* neg7 = th.bitvec_const(BigInt(249), 8); // -7
+        Term* k3 = th.bitvec_const(BigInt(3), 8);
+        Term* k1 = th.bitvec_const(BigInt(1), 8);
+        Term* k2 = th.bitvec_const(BigInt(2), 8);
+        std::vector<Term*> as;
+        as.push_back(th.mk_eq(th.term(th.get_function(smtlib::BVSDIV, s2), x, k3), th.bitvec_const(BigInt(254), 8))); // x/3 = -2
+        as.push_back(th.mk_eq(th.term(th.get_function(smtlib::BVSREM, s2), x, k3), th.bitvec_const(BigInt(255), 8))); // x srem 3 = -1 => x=-7
+        as.push_back(th.mk_eq(th.term(th.get_function(smtlib::BVSMOD, s2), neg7, y), k2));
+        as.push_back(th.mk_not(th.term(th.get_function(smtlib::BVUADDO, s2), y, k1)));
+        as.push_back(th.mk_eq(th.term(th.get_function(smtlib::BVASHR, s2), x, k1), th.bitvec_const(BigInt(252), 8)));
+        as.push_back(th.mk_eq(th.term(th.get_function_with_result(smtlib::REPEAT, idx2, nullptr, s1), z),
+                              th.bitvec_const(BigInt(0x1212), 16)));
+        bv::BvSls::ModelMap model;
+        bool ok = bv::BvSls::try_solve(th, as, model, nullptr, 50000, 500);
+        chk(ok, "BvSls solved extended ops formula");
+        chk(model.at(x)->as_const()->as_bigint() == BigInt(249), "BvSls x == -7");
+        chk(model.at(z)->as_const()->as_bigint() == BigInt(0x12), "BvSls z == 0x12");
+    }
+
+    std::cout << "[PASS] test_bv_step3_aig_abstract_and_sls\n";
+}
+
 int main() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -2618,6 +2711,7 @@ int main() {
     test_bv_phase4_qe_and_arrays();
     test_bv_linear_array_solver();
     test_bv_step2_preproc_and_gauss();
+    test_bv_step3_aig_abstract_and_sls();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

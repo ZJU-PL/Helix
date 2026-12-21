@@ -345,7 +345,7 @@ bool BvSls::try_solve(Theory& th,
                 if (!mark[p]) { mark[p] = 1; queue.push_back(p); }
             }
         }
-        std::sort(queue.begin(), queue.end());
+        if (queue.size() > 1) std::sort(queue.begin(), queue.end());
         for (uint32_t u : queue) {
             nodes[u].val = eval_node(nodes[u], nodes);
             mark[u] = 0;
@@ -381,15 +381,23 @@ bool BvSls::try_solve(Theory& th,
             if (nd.children.empty()) return false;
             auto non_const = [&](size_t i) { return nodes[nd.children[i]].op != Op::CONST; };
             auto choose_child = [&](auto&& pred) -> int {
-                std::vector<size_t> cands;
+                int chosen = -1;
+                size_t seen = 0;
                 for (size_t i = 0; i < nd.children.size(); ++i) {
-                    if (non_const(i) && pred(i)) cands.push_back(i);
+                    if (non_const(i) && pred(i)) {
+                        ++seen;
+                        if (rng() % seen == 0) chosen = static_cast<int>(i);
+                    }
                 }
-                if (cands.empty()) {
-                    for (size_t i = 0; i < nd.children.size(); ++i) if (non_const(i)) cands.push_back(i);
+                if (chosen >= 0) return chosen;
+                seen = 0;
+                for (size_t i = 0; i < nd.children.size(); ++i) {
+                    if (non_const(i)) {
+                        ++seen;
+                        if (rng() % seen == 0) chosen = static_cast<int>(i);
+                    }
                 }
-                if (cands.empty()) return -1;
-                return static_cast<int>(cands[static_cast<size_t>(rng() % cands.size())]);
+                return chosen;
             };
 
             switch (nd.op) {
@@ -472,14 +480,27 @@ bool BvSls::try_solve(Theory& th,
                 case Op::BVXNOR: {
                     int ci = choose_child([&](size_t) { return true; });
                     if (ci < 0) return false;
-                    if (nd.children.size() == 2) {
-                        const FastBv& s = nodes[nd.children[1 - ci]].val;
-                        FastBv nt = target.bv_not();
-                        cur = nd.children[ci];
-                        if (nd.op == Op::BVXNOR) target = nt.bv_xor(s);
-                        else if (nd.op == Op::BVNAND) target = nt.bv_or(s.bv_not());
-                        else target = nt.bv_and(s.bv_not());
-                    } else return false;
+                    FastBv nt = target.bv_not();
+                    cur = nd.children[ci];
+                    if (nd.op == Op::BVXNOR) {
+                        FastBv other = FastBv::zero(w);
+                        for (size_t i = 0; i < nd.children.size(); ++i) {
+                            if (static_cast<int>(i) != ci) other = other.bv_xor(nodes[nd.children[i]].val);
+                        }
+                        target = nt.bv_xor(other);
+                    } else if (nd.op == Op::BVNAND) {
+                        FastBv other = FastBv::ones(w);
+                        for (size_t i = 0; i < nd.children.size(); ++i) {
+                            if (static_cast<int>(i) != ci) other = other.bv_and(nodes[nd.children[i]].val);
+                        }
+                        target = nt.bv_or(other.bv_not());
+                    } else {
+                        FastBv other = FastBv::zero(w);
+                        for (size_t i = 0; i < nd.children.size(); ++i) {
+                            if (static_cast<int>(i) != ci) other = other.bv_or(nodes[nd.children[i]].val);
+                        }
+                        target = nt.bv_and(other.bv_not());
+                    }
                     break;
                 }
                 case Op::BVADD: {
@@ -516,32 +537,32 @@ bool BvSls::try_solve(Theory& th,
                     int ci = choose_child([&](size_t) { return true; });
                     if (ci < 0) return false;
                     cur = nd.children[ci];
-                    if (nd.children.size() == 2) {
-                        const FastBv& s = nodes[nd.children[1 - ci]].val;
-                        FastBv not_s = s.bv_not();
-                        if (target.bv_and(s) == target) {
-                            // Keep bits where s==1 exact, diversify bits where s==0
-                            target = target.bv_or(FastBv::random(rng, w).bv_and(not_s));
-                        } else {
-                            // Concise move: set required 1-bits while keeping compatible bits
-                            target = nodes[cur].val.bv_and(not_s).bv_or(target);
-                        }
-                    } else target = nodes[cur].val.flip_bit(static_cast<uint32_t>(rng()));
+                    FastBv s = FastBv::ones(w);
+                    for (size_t i = 0; i < nd.children.size(); ++i) {
+                        if (static_cast<int>(i) != ci) s = s.bv_and(nodes[nd.children[i]].val);
+                    }
+                    FastBv not_s = s.bv_not();
+                    if (target.bv_and(s) == target) {
+                        target = target.bv_or(FastBv::random(rng, w).bv_and(not_s));
+                    } else {
+                        target = nodes[cur].val.bv_and(not_s).bv_or(target);
+                    }
                     break;
                 }
                 case Op::BVOR: {
                     int ci = choose_child([&](size_t) { return true; });
                     if (ci < 0) return false;
                     cur = nd.children[ci];
-                    if (nd.children.size() == 2) {
-                        const FastBv& s = nodes[nd.children[1 - ci]].val;
-                        FastBv not_s = s.bv_not();
-                        if (target.bv_or(s) == target) {
-                            target = target.bv_and(FastBv::random(rng, w).bv_or(not_s));
-                        } else {
-                            target = nodes[cur].val.bv_or(s).bv_and(target);
-                        }
-                    } else target = nodes[cur].val.flip_bit(static_cast<uint32_t>(rng()));
+                    FastBv s = FastBv::zero(w);
+                    for (size_t i = 0; i < nd.children.size(); ++i) {
+                        if (static_cast<int>(i) != ci) s = s.bv_or(nodes[nd.children[i]].val);
+                    }
+                    FastBv not_s = s.bv_not();
+                    if (target.bv_or(s) == target) {
+                        target = target.bv_and(FastBv::random(rng, w).bv_or(not_s));
+                    } else {
+                        target = nodes[cur].val.bv_or(s).bv_and(target);
+                    }
                     break;
                 }
                 case Op::BVMUL: {
@@ -583,30 +604,68 @@ bool BvSls::try_solve(Theory& th,
                     const FastBv& s = nodes[nd.children[1 - ci]].val;
                     cur = nd.children[ci];
                     if (ci == 0) {
-                        target = s.is_zero() ? target : target.bv_urem(s);
+                        if (s.is_zero()) {
+                            // x urem 0 == x
+                        } else if (target.ult(s)) {
+                            uint64_t mult = static_cast<uint64_t>(rng() % 3);
+                            target = (mult == 0) ? target : target.bv_add(s.bv_mul(FastBv::from_u64(mult, w)));
+                        } else {
+                            target = target.bv_urem(s);
+                        }
                     } else {
                         FastBv diff = s.bv_sub(target);
                         target = (target == s) ? FastBv::zero(w) : (diff.is_zero() ? FastBv::one(w) : diff);
                     }
                     break;
                 }
-                case Op::CONCAT: {
-                    if (nd.children.size() != 2) {
-                        int ci = choose_child([&](size_t) { return true; });
-                        if (ci < 0) return false;
-                        cur = nd.children[ci];
-                        target = FastBv::random(rng, nodes[cur].width);
+                case Op::BVSDIV: {
+                    int ci = choose_child([&](size_t) { return true; });
+                    if (ci < 0) return false;
+                    const FastBv& s = nodes[nd.children[1 - ci]].val;
+                    cur = nd.children[ci];
+                    if (ci == 0) {
+                        target = s.is_zero() ? FastBv::random(rng, w) : target.bv_mul(s);
                     } else {
-                        uint32_t lw = nodes[nd.children[1]].width;
-                        uint32_t hw = nodes[nd.children[0]].width;
-                        int ci = choose_child([&](size_t) { return true; });
-                        if (ci < 0) return false;
-                        cur = nd.children[ci];
-                        target = (ci == 0) ? target.bv_extract(hw + lw - 1, lw)
-                                           : target.bv_extract(lw - 1, 0);
+                        if (target.is_all1()) target = FastBv::zero(w);
+                        else if (target.is_zero()) target = s.bv_add(FastBv::one(w));
+                        else target = s.bv_sdiv(target);
                     }
                     break;
                 }
+                case Op::BVSREM:
+                case Op::BVSMOD: {
+                    int ci = choose_child([&](size_t) { return true; });
+                    if (ci < 0) return false;
+                    const FastBv& s = nodes[nd.children[1 - ci]].val;
+                    cur = nd.children[ci];
+                    if (ci == 0) {
+                        if (!s.is_zero()) {
+                            uint64_t m = static_cast<uint64_t>(rng() % 3);
+                            if (m == 1) target = target.bv_add(s);
+                            else if (m == 2) target = target.bv_sub(s);
+                        }
+                    } else {
+                        FastBv cand = s.bv_sub(target);
+                        target = cand.is_zero() ? FastBv::one(w) : cand;
+                    }
+                    break;
+                }
+                case Op::CONCAT: {
+                    int ci = choose_child([&](size_t) { return true; });
+                    if (ci < 0) return false;
+                    uint32_t lo_sum = 0;
+                    for (size_t i = static_cast<size_t>(ci) + 1; i < nd.children.size(); ++i) {
+                        lo_sum += nodes[nd.children[i]].width;
+                    }
+                    cur = nd.children[ci];
+                    uint32_t cw = nodes[cur].width;
+                    target = target.bv_extract(lo_sum + cw - 1, lo_sum);
+                    break;
+                }
+                case Op::REPEAT:
+                    cur = nd.children[0];
+                    target = target.bv_extract(nodes[cur].width - 1, 0);
+                    break;
                 case Op::EXTRACT: {
                     uint32_t cw = nodes[nd.children[0]].width;
                     uint32_t lo = nd.idx1;
@@ -641,7 +700,13 @@ bool BvSls::try_solve(Theory& th,
                     if (ci == 0) {
                         const FastBv& s = nodes[nd.children[1]].val;
                         if (s.ult(FastBv::from_u64(w, w))) {
-                            target = (nd.op == Op::BVSHL) ? target.bv_lshr(s) : target.bv_shl(s);
+                            if (nd.op == Op::BVASHR) {
+                                FastBv shifted = target.bv_shl(s);
+                                if (shifted.bv_ashr(s) == target) target = shifted;
+                                else target = FastBv::random(rng, w);
+                            } else {
+                                target = (nd.op == Op::BVSHL) ? target.bv_lshr(s) : target.bv_shl(s);
+                            }
                         } else target = FastBv::random(rng, w);
                     } else {
                         target = FastBv::from_u64(rng() % (w + 1), w);
@@ -662,6 +727,31 @@ bool BvSls::try_solve(Theory& th,
                     else target = FastBv::zero(cw);
                     break;
                 }
+                case Op::BVUADDO:
+                case Op::BVSADDO:
+                case Op::BVSSUBO:
+                case Op::BVUMULO:
+                case Op::BVSMULO: {
+                    int ci = choose_child([&](size_t) { return true; });
+                    if (ci < 0) return false;
+                    cur = nd.children[ci];
+                    uint32_t cw = nodes[cur].width;
+                    const FastBv& s = nodes[nd.children[1 - ci]].val;
+                    bool want_ovf = !target.is_zero();
+                    if (want_ovf) {
+                        if (nd.op == Op::BVUADDO) {
+                            target = s.is_zero() ? FastBv::ones(cw) : s.bv_neg();
+                        } else if (nd.op == Op::BVSADDO || nd.op == Op::BVSSUBO) {
+                            target = (rng() % 2 == 0) ? FastBv::min_signed(cw)
+                                                      : FastBv::min_signed(cw).bv_sub(FastBv::one(cw));
+                        } else {
+                            target = FastBv::ones(cw);
+                        }
+                    } else {
+                        target = (rng() % 2 == 0) ? FastBv::zero(cw) : FastBv::one(cw);
+                    }
+                    break;
+                }
                 case Op::BVULT:
                 case Op::BVULE:
                 case Op::BVUGT:
@@ -678,13 +768,25 @@ bool BvSls::try_solve(Theory& th,
                     bool want_true = !target.is_zero();
                     bool strict = (nd.op == Op::BVULT || nd.op == Op::BVUGT ||
                                    nd.op == Op::BVSLT || nd.op == Op::BVSGT || nd.op == Op::BVUSUBO);
+                    bool eff_strict = want_true ? strict : !strict;
+                    bool is_signed = (nd.op == Op::BVSLT || nd.op == Op::BVSLE ||
+                                      nd.op == Op::BVSGT || nd.op == Op::BVSGE);
                     bool is_lt_form = (nd.op == Op::BVULT || nd.op == Op::BVULE ||
                                        nd.op == Op::BVSLT || nd.op == Op::BVSLE || nd.op == Op::BVUSUBO);
                     bool need_less = want_true ? (ci == 0 ? is_lt_form : !is_lt_form)
                                                : (ci == 0 ? !is_lt_form : is_lt_form);
+                    FastBv min_v = is_signed ? FastBv::min_signed(cw) : FastBv::zero(cw);
+                    FastBv max_v = is_signed ? min_v.bv_sub(FastBv::one(cw)) : FastBv::ones(cw);
+                    if (eff_strict && ((need_less && s == min_v) || (!need_less && s == max_v))) {
+                        int alt = 1 - ci;
+                        if (!non_const(static_cast<size_t>(alt))) return false;
+                        cur = nd.children[static_cast<size_t>(alt)];
+                        target = need_less ? max_v : min_v;
+                        break;
+                    }
                     cur = nd.children[ci];
-                    target = need_less ? (strict ? s.bv_sub(FastBv::one(cw)) : s)
-                                       : (strict ? s.bv_add(FastBv::one(cw)) : s);
+                    target = need_less ? (eff_strict ? s.bv_sub(FastBv::one(cw)) : s)
+                                       : (eff_strict ? s.bv_add(FastBv::one(cw)) : s);
                     break;
                 }
                 default: {

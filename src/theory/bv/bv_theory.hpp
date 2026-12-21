@@ -234,6 +234,8 @@ private:
         uint64_t word_lemma_mask = 0;
         uint8_t cheap_rounds = 0;
         uint8_t val_inst_cnt = 0;
+        uint8_t val_inst_sq_cnt = 0;
+        bool sq_blasted = false;
         bool blasted = false;
     };
 

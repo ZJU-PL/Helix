@@ -1888,12 +1888,16 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
     }
     if (added) return true;
 
-    // Pass 2: bounded model-driven point instantiation lemmas
-    constexpr uint8_t kMaxValInst = 8;
+    // Pass 2: adaptive model-driven point instantiation lemmas (budget scales with width,
+    // tracking repeated square evaluations to switch to bv_mul_square before full blasting).
     for (const auto& v : violated) {
         auto& e = lazy_bv_ops_[v.idx];
-        if (e.val_inst_cnt >= kMaxValInst) continue;
+        uint32_t val_limit = std::min<uint32_t>(32u, std::max<uint32_t>(2u, e.width / 8u));
+        if (e.val_inst_cnt >= val_limit) continue;
         ++e.val_inst_cnt;
+        if (e.op == LazyBvOp::MUL && v.va == v.vb) {
+            ++e.val_inst_sq_cnt;
+        }
         uint32_t ow = static_cast<uint32_t>(e.out_bits.size());
         emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, e.width))),
                     aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, e.width))),
@@ -1901,7 +1905,9 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
     }
     if (added) return true;
 
-    // Pass 3: lazily bit-blast ONE violated op (prefer MUL before div/rem/mod, narrowest first)
+    // Pass 3: lazily bit-blast ONE violated op (prefer MUL before div/rem/mod, narrowest first).
+    // When all value instantiations on a MUL were squares, emit a conditional square-multiplier
+    // lemma before falling back to the full general multiplier.
     size_t best_pos = 0;
     for (size_t i = 1; i < violated.size(); ++i) {
         const auto& ea = lazy_bv_ops_[violated[best_pos].idx];
@@ -1912,7 +1918,16 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
             best_pos = i;
         }
     }
-    auto& e = lazy_bv_ops_[violated[best_pos].idx];
+    const auto& bv = violated[best_pos];
+    auto& e = lazy_bv_ops_[bv.idx];
+    if (e.op == LazyBvOp::MUL && !e.sq_blasted && e.a_bits != e.b_bits &&
+        e.val_inst_sq_cnt > 0 && e.val_inst_sq_cnt >= e.val_inst_cnt && bv.va == bv.vb) {
+        Bits sq_bits = bb_->bv_mul_square(e.a_bits);
+        emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)),
+                    bb_->bv_eq(e.out_bits, sq_bits)});
+        e.sq_blasted = true;
+        if (added) return true;
+    }
     Bits exact_bits = blast_lazy_bv_op(e);
     AigLit eq_lit = bb_->bv_eq(e.out_bits, exact_bits);
     enc_->assert_aig(eq_lit, 0);

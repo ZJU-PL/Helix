@@ -31,12 +31,22 @@ AigLit AigMgr::mk_and(AigLit a, AigLit b) {
     if (a == b) return a;
     if (a == aig_not(b)) return AIG_FALSE;
 
-    // 1-level local simplification (contraposition / absorption)
+    // 2-level local structural rewriting (Brummayer-Biere rules).
+    // Preserves canonical shapes created by mk_xor (~(a&b) & ~(~a&~b)) and
+    // mk_ite (~(c&~t) & ~(~c&~e)) so match_xor / match_ite stay intact.
     if (!aig_is_neg(a)) {
         const Node& na = node(a);
         if (!na.is_input()) {
             if (b == na.left || b == na.right) return a;
             if (b == aig_not(na.left) || b == aig_not(na.right)) return AIG_FALSE;
+        }
+    } else {
+        const Node& na = node(a);
+        if (!na.is_input()) {
+            // ~(~b & x) & b -> b; ~(b & x) & b -> b & ~x
+            if (b == aig_not(na.left) || b == aig_not(na.right)) return b;
+            if (b == na.left) return mk_and(b, aig_not(na.right));
+            if (b == na.right) return mk_and(b, aig_not(na.left));
         }
     }
     if (!aig_is_neg(b)) {
@@ -44,6 +54,13 @@ AigLit AigMgr::mk_and(AigLit a, AigLit b) {
         if (!nb.is_input()) {
             if (a == nb.left || a == nb.right) return b;
             if (a == aig_not(nb.left) || a == aig_not(nb.right)) return AIG_FALSE;
+        }
+    } else {
+        const Node& nb = node(b);
+        if (!nb.is_input()) {
+            if (a == aig_not(nb.left) || a == aig_not(nb.right)) return a;
+            if (a == nb.left) return mk_and(a, aig_not(nb.right));
+            if (a == nb.right) return mk_and(a, aig_not(nb.left));
         }
     }
     if (!aig_is_neg(a) && !aig_is_neg(b)) {
@@ -53,6 +70,44 @@ AigLit AigMgr::mk_and(AigLit a, AigLit b) {
             if (na.left == aig_not(nb.left) || na.left == aig_not(nb.right) ||
                 na.right == aig_not(nb.left) || na.right == aig_not(nb.right)) {
                 return AIG_FALSE;
+            }
+            if (na.left == nb.left || na.right == nb.left) return mk_and(a, nb.right);
+            if (na.left == nb.right || na.right == nb.right) return mk_and(a, nb.left);
+        }
+    } else if (!aig_is_neg(a) && aig_is_neg(b)) {
+        const Node& na = node(a);
+        const Node& nb = node(b);
+        if (!na.is_input() && !nb.is_input()) {
+            if (na.left == aig_not(nb.left) || na.left == aig_not(nb.right) ||
+                na.right == aig_not(nb.left) || na.right == aig_not(nb.right)) {
+                return a;
+            }
+            if (na.left == nb.left || na.right == nb.left) return mk_and(a, aig_not(nb.right));
+            if (na.left == nb.right || na.right == nb.right) return mk_and(a, aig_not(nb.left));
+        }
+    } else if (aig_is_neg(a) && !aig_is_neg(b)) {
+        const Node& na = node(a);
+        const Node& nb = node(b);
+        if (!na.is_input() && !nb.is_input()) {
+            if (nb.left == aig_not(na.left) || nb.left == aig_not(na.right) ||
+                nb.right == aig_not(na.left) || nb.right == aig_not(na.right)) {
+                return b;
+            }
+            if (nb.left == na.left || nb.right == na.left) return mk_and(b, aig_not(na.right));
+            if (nb.left == na.right || nb.right == na.right) return mk_and(b, aig_not(na.left));
+        }
+    } else {
+        const Node& na = node(a);
+        const Node& nb = node(b);
+        if (!na.is_input() && !nb.is_input()) {
+            // ~(x & y) & ~(x & ~y) -> ~x (disjoint from xor/ite patterns)
+            if ((na.left == nb.left && na.right == aig_not(nb.right)) ||
+                (na.left == nb.right && na.right == aig_not(nb.left))) {
+                return aig_not(na.left);
+            }
+            if ((na.right == nb.left && na.left == aig_not(nb.right)) ||
+                (na.right == nb.right && na.left == aig_not(nb.left))) {
+                return aig_not(na.right);
             }
         }
     }
