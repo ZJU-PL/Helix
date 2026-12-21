@@ -91,7 +91,9 @@ private:
         size_t operator()(const NormKey& k) const noexcept {
             size_t h = k.const_off.hash_code();
             for (const auto& [v, c] : k.terms) {
-                h ^= (static_cast<size_t>(v) * 0x9e3779b97f4a7c15ULL) ^ c.hash_code() + (h << 6) + (h >> 2);
+                const size_t term_h =
+                    (static_cast<size_t>(v) * 0x9e3779b97f4a7c15ULL) ^ c.hash_code();
+                h ^= term_h + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             }
             return h;
         }
