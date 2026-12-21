@@ -192,11 +192,16 @@ const SMTLIB2Parser::Token& SMTLIB2Parser::Lexer::next() {
 }
 
 void SMTLIB2Parser::Lexer::skip_to_sync() {
-    if (paren_depth_ == 0 && count_ > 0 &&
-        (slots_[head_].kind == TokKind::Eof || slots_[head_].kind == TokKind::LParen)) {
-        return;
+    while (count_ > 0) {
+        const Token& tok = slots_[head_];
+        if (paren_depth_ == 0 && (tok.kind == TokKind::Eof || tok.kind == TokKind::LParen)) {
+            return;
+        }
+        if (tok.kind == TokKind::LParen) ++paren_depth_;
+        else if (tok.kind == TokKind::RParen && paren_depth_ > 0) --paren_depth_;
+        head_ = static_cast<uint8_t>((head_ + 1) & (kLookaheadCap - 1));
+        --count_;
     }
-    count_ = 0;
     head_ = 0;
     while (paren_depth_ > 0) {
         int c = consume_char();

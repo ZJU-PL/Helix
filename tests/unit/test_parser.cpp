@@ -242,6 +242,23 @@ static void test_qualified_annot_match_and_recovery() {
         CHECK(r.rfind("sat") == r.size() - 3);
     }
 
+    // Error recovery across parens inside strings, quoted symbols, comments, and nested errors.
+    {
+        std::string smt = R"(
+            (set-option :continue-on-error true)
+            (set-logic QF_LIA)
+            (declare-const x Int)
+            (assert (bad "paren ) inside str" |paren ) in sym| ; paren ) in comment
+                :bad))
+            (assert (()))
+            (assert (= x 42))
+            (check-sat)
+        )";
+        std::string r = trim(run_smt2(smt));
+        CHECK(r.find("(error") != std::string::npos);
+        CHECK(r.rfind("sat") == r.size() - 3);
+    }
+
     // Standalone indexed/as identifiers and zero-arg app
     {
         std::string smt = R"(
