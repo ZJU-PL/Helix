@@ -1,0 +1,6 @@
+(set-logic ALL)
+(declare-fun a () Real)
+(declare-fun b () Real)
+(declare-fun c () Real)
+(assert (< (* c (div b (+ a 2))) a))
+(check-sat)

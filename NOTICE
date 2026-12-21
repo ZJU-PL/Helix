@@ -35,6 +35,8 @@ Upstream Projects and Acknowledgements
      https://github.com/cvc5/cvc5
    - OpenSMT regression tests (`opensmt__*`, MIT License, see tests/regress/LICENSE.opensmt)
      https://github.com/usi-verification-and-security/opensmt
+   - Z3 regression tests (`z3test__*`, MIT License, see tests/regress/LICENSE.z3test)
+     https://github.com/Z3Prover/z3test
    Selected SMT-LIB 2 cases have been adapted for cross-solver compatibility
    (stripping solver-specific options/query commands and normalizing status
    expectations).
