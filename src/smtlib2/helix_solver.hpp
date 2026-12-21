@@ -5,6 +5,7 @@
 #include "logic/script.hpp"
 #include "model/model.hpp"
 #include "option/option_map.hpp"
+#include "proof/alethe_proof.hpp"
 #include "theory/bv/bv_quant.hpp"
 #include "theory/bv/bv_theory.hpp"
 #include "theory/cclosure/array_theory.hpp"
@@ -54,6 +55,7 @@ public:
     std::vector<Term*> get_assertions() const override;
     Term* get_proof() override;
     std::string get_proof_string() override;
+    AletheExportContext alethe_export_context() const;
     std::vector<Term*> get_unsat_core() override;
     std::vector<Term*> get_unsat_assumptions() override;
     std::vector<GetValueResult> get_value(std::span<Term* const> terms) override;

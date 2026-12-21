@@ -60,6 +60,9 @@ public:
         auto it = arith_aux_map_.find(t);
         return it == arith_aux_map_.end() ? nullptr : it->second;
     }
+    // Returns `(proxy_const, original_term)` definitions for `@ite.*`, `@to_int.*`, and `@div.*`
+    // symbols currently in scope (for Alethe `(define-fun ...)` headers).
+    std::vector<std::pair<Term*, Term*>> aux_definitions() const;
     const std::unordered_map<Term*, Literal, TermPtrHash, TermPtrEq>& lit_cache() const noexcept {
         return lit_cache_;
     }

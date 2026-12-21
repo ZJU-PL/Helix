@@ -1834,6 +1834,29 @@ void Clausifier::pop() {
     }
 }
 
+std::vector<std::pair<Term*, Term*>> Clausifier::aux_definitions() const {
+    std::vector<std::pair<Term*, Term*>> out;
+    auto push_if_nullary_aux = [&](Term* proxy, Term* orig) {
+        if (!proxy || !orig || !proxy->is_application()) return;
+        auto* app = proxy->as_app();
+        if (app->num_params() != 0) return;
+        std::string_view nm = app->function()->name();
+        if (nm.empty() || nm[0] != '@') return;
+        out.emplace_back(proxy, orig);
+    };
+    for (Term* orig : ite_proxy_order_) {
+        if (auto it = ite_proxy_map_.find(orig); it != ite_proxy_map_.end()) {
+            push_if_nullary_aux(it->second, orig);
+        }
+    }
+    for (Term* orig : arith_aux_order_) {
+        if (auto it = arith_aux_map_.find(orig); it != arith_aux_map_.end()) {
+            push_if_nullary_aux(it->second, orig);
+        }
+    }
+    return out;
+}
+
 void Clausifier::reset() {
     lit_cache_.clear();
     lit_cache_order_.clear();

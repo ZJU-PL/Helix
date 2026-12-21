@@ -96,8 +96,9 @@ int main(int argc, char** argv) {
         if (pf && alethe_mode) {
             std::string err;
             helix::AletheStats astats;
+            helix::AletheExportContext actx = solver.alethe_export_context();
             std::string alethe_txt = helix::AletheProof::export_from_resolute(
-                solver.theory(), pf, &astats);
+                solver.theory(), pf, &astats, &actx);
             if (!helix::AletheProof::check(alethe_txt, err, &astats, !strict_no_oracle)) {
                 std::cerr << "(error \"Alethe check failed: " << err << "\")\n";
                 return 2;

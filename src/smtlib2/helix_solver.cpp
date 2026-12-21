@@ -894,6 +894,21 @@ Term* HelixSolver::get_proof() {
                                          options_.effective_proof_mode());
 }
 
+AletheExportContext HelixSolver::alethe_export_context() const {
+    AletheExportContext ctx;
+    ctx.assertions = assertions_;
+    for (const auto& [name, term] : named_assertions_) {
+        if (!term) continue;
+        Term* raw = term;
+        while (raw && raw->is_annotated()) raw = raw->as_annot()->subterm();
+        if (raw) ctx.assertion_names.emplace(raw, name);
+    }
+    if (clausifier_) {
+        ctx.aux_defs = clausifier_->aux_definitions();
+    }
+    return ctx;
+}
+
 std::string HelixSolver::get_proof_string() {
     if (options_.effective_proof_mode() == ProofMode::NONE) {
         throw SMTLIBException("Option :produce-proofs is not enabled");
@@ -905,7 +920,8 @@ std::string HelixSolver::get_proof_string() {
         Term* resolute = ProofEngine::build_proof_term(theory_, engine_->get_proof(),
                                                        options_.proof_transformation(),
                                                        ProofMode::FULL);
-        return AletheProof::export_from_resolute(theory_, resolute);
+        AletheExportContext ctx = alethe_export_context();
+        return AletheProof::export_from_resolute(theory_, resolute, nullptr, &ctx);
     }
     return print_term::format_term(get_proof(), options_.print_terms_cse());
 }
