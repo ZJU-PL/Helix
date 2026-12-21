@@ -122,6 +122,7 @@ public:
     AvailableTransformations proof_transformation() const noexcept { return proof_trans_; }
     InstantiationMethod instantiation_method() const noexcept { return inst_method_; }
     const std::string& sat_solver() const noexcept { return sat_solver_; }
+    const std::string& sat_profile() const noexcept { return sat_profile_; }
     const std::string& proof_format() const noexcept { return proof_format_; }
 
     // Solver heuristic & preprocessing feature flags
@@ -185,6 +186,7 @@ private:
     AvailableTransformations proof_trans_ = AvailableTransformations::NONE;
     InstantiationMethod inst_method_ = InstantiationMethod::E_MATCHING_CONFLICT;
     std::string sat_solver_ = "auto";
+    std::string sat_profile_ = "default";
     std::string proof_format_ = "resolute";
     bool partial_restarts_ = true;
     bool core_preproc_ = true;

@@ -17,6 +17,8 @@ add_library(helix_core STATIC
     # sat backends
     sat/dpll_sat_solver.cpp
     sat/cadical_solver.cpp
+    sat/kissat_solver.cpp
+    sat/cms_solver.cpp
     sat/sat_solver_factory.cpp
     # convert
     convert/smt_affine_term.cpp
@@ -102,6 +104,18 @@ target_link_libraries(helix_core
 if(HELIX_HAS_CADICAL)
     target_compile_definitions(helix_core PUBLIC HELIX_HAS_CADICAL)
     target_link_libraries(helix_core PUBLIC CaDiCaL::CaDiCaL)
+endif()
+
+if(HELIX_HAS_KISSAT)
+    target_compile_definitions(helix_core PUBLIC HELIX_HAS_KISSAT)
+    target_include_directories(helix_core PRIVATE "${KISSAT_INCLUDE_DIR}")
+    target_link_libraries(helix_core PUBLIC "${KISSAT_LIBRARY}")
+endif()
+
+if(HELIX_HAS_CMS)
+    target_compile_definitions(helix_core PUBLIC HELIX_HAS_CMS)
+    target_include_directories(helix_core PRIVATE "${CMS_INCLUDE_DIR}")
+    target_link_libraries(helix_core PUBLIC "${CMS_LIBRARY}")
 endif()
 
 if(HELIX_IPO_ENABLED)

@@ -17,6 +17,7 @@
 #include "proof/proof_simplifier.hpp"
 #include "proof/resolute_rules.hpp"
 #include "sat/sat_solver_factory.hpp"
+#include "sat/sat_solver_factory.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "theory/bv/bv_abstraction_lemmas.hpp"
@@ -2923,6 +2924,74 @@ static void test_bv_step5_distinct_n_ite_and_ipasir_up() {
     std::cout << "[PASS] test_bv_step5_distinct_n_ite_and_ipasir_up\n";
 }
 
+static void test_bv_step6_sat_profiles_and_factory() {
+    auto chk = [](bool ok, const char* msg) {
+        if (!ok) {
+            std::cerr << "[FAIL] test_bv_step6_sat_profiles_and_factory: " << msg << "\n";
+            std::exit(1);
+        }
+    };
+    auto run_smt = [](const char* smt, std::string& errs) -> std::string {
+        struct CaptureErrLog : LogProxy {
+            std::string& e;
+            explicit CaptureErrLog(std::string& err_ref) : e(err_ref) {}
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) e += msg + "\n";
+            }
+        } log(errs);
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        return out.str();
+    };
+
+    // Query backend availability flags safely.
+    (void)has_kissat_backend();
+    (void)has_cms_backend();
+    chk(has_cadical_backend(), "CaDiCaL backend expected in this build");
+
+    // Verify :sat-profile sat / unsat / default produce correct answers.
+    for (const char* prof : {"default", "sat", "unsat"}) {
+        std::string errs;
+        std::string smt = std::string("(set-option :sat-profile ") + prof + R"()
+            (set-logic QF_BV)
+            (declare-const x (_ BitVec 8))
+            (declare-const y (_ BitVec 8))
+            (assert (= (bvadd x y) #x2a))
+            (assert (bvult x #x10))
+            (check-sat)
+            (push 1)
+            (assert (= x #x01))
+            (assert (= y #x01))
+            (check-sat)
+            (pop 1)
+        )";
+        std::string out = run_smt(smt.c_str(), errs);
+        chk(errs.empty(), errs.c_str());
+        chk(out == "sat\nunsat\n", ("profile " + std::string(prof) + " got: " + out).c_str());
+    }
+
+    // Invalid backend throws SMTLIBException cleanly.
+    {
+        struct NullLog : LogProxy {
+            void log(int, const std::string&) override {}
+        } log;
+        Theory th(Logics::value_of("QF_BV"));
+        bool threw = false;
+        try {
+            (void)make_sat_solver("nonexistent_sat_backend", th, log, nullptr);
+        } catch (const SMTLIBException&) {
+            threw = true;
+        }
+        chk(threw, "unknown backend threw SMTLIBException");
+    }
+
+    std::cout << "[PASS] test_bv_step6_sat_profiles_and_factory\n";
+}
+
 int main() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -2938,6 +3007,7 @@ int main() {
     test_bv_step3_aig_abstract_and_sls();
     test_bv_step4_quant_mbqi();
     test_bv_step5_distinct_n_ite_and_ipasir_up();
+    test_bv_step6_sat_profiles_and_factory();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

@@ -60,6 +60,7 @@ void OptionMap::init_defaults() {
     random_seed_ = 11350294LL;
     verbosity_ = LogProxy::LOGLEVEL_INFO;
     sat_solver_ = "auto";
+    sat_profile_ = "default";
     proof_format_ = "resolute";
     partial_restarts_ = true;
     core_preproc_ = true;
@@ -141,6 +142,7 @@ bool OptionMap::has_option(std::string_view key) const {
            key == smtlib::PRINT_TERMS_CSE ||
            key == smtlib::CONTINUE_ON_ERROR ||
            key == ":sat-solver" ||
+           key == ":sat-profile" ||
            key == ":proof-format" ||
            key == ":partial-restarts" ||
            key == ":core-preproc" ||
@@ -164,6 +166,7 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
                key == smtlib::PROOF_TRANSFORMATION || key == smtlib::PROOF_LEVEL ||
                key == smtlib::CHECK_TYPE || key == smtlib::SIMPLIFY_CHECK_TYPE ||
                key == smtlib::INSTANTIATION_METHOD || key == ":sat-solver" ||
+               key == ":sat-profile" ||
                key == ":proof-format" ||
                key == ":ef-solver" || key == ":ef-gen-mode") {
         set(key, std::string(raw));
@@ -279,6 +282,14 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
         sat_solver_ = (l == "dpll") ? "builtin" : l;
         return;
     }
+    if (key == ":sat-profile") {
+        std::string l = to_lower_copy(as_str());
+        if (l != "default" && l != "sat" && l != "unsat") {
+            throw SMTLIBException("Invalid sat-profile: " + l + " (expected default, sat, or unsat)");
+        }
+        sat_profile_ = l;
+        return;
+    }
     if (key == ":proof-format") {
         std::string l = to_lower_copy(as_str());
         if (l != "resolute" && l != "alethe") {
@@ -383,6 +394,7 @@ OptionValue OptionMap::get(std::string_view key) const {
         }
     }
     if (key == ":sat-solver") return sat_solver_;
+    if (key == ":sat-profile") return sat_profile_;
     if (key == ":proof-format") return proof_format_;
     if (key == ":partial-restarts") return partial_restarts_;
     if (key == ":core-preproc") return core_preproc_;

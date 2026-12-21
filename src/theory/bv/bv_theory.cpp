@@ -333,6 +333,9 @@ void BvTheory::ensure_initialized(std::string_view backend, bool track_cores) {
     backend_name_ = req;
     core_mode_ = track_cores;
     sat_ = make_sat_solver(backend, th_, logger_, term_req_);
+    if (!sat_profile_.empty() && sat_profile_ != "default") {
+        sat_->set_profile(sat_profile_);
+    }
     if (term_req_) {
         sat_->set_terminate(term_req_, term_req_trampoline);
     }

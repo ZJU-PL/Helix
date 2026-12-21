@@ -596,6 +596,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             bv_quant_->reset();
         }
         bv_theory_->set_elim_bvudiv(options_.pp_elim_bvudiv());
+        bv_theory_->set_sat_profile(options_.sat_profile());
         bv::BvResult bvr = bv_theory_->solve(assertions_, assertion_marks_, assertion_names_, assumptions,
                                              options_.sat_solver(), track_cores, track_assumps);
         if (bvr == bv::BvResult::UNSAT) {
