@@ -135,6 +135,16 @@ bool LinArSolve::has_var(Term* t) const {
     return base_var_map_.find(t) != base_var_map_.end();
 }
 
+bool LinArSolve::has_non_integral_int_var() {
+    compute_model_delta();
+    for (LinVar* v : vars_) {
+        if (v->is_int && !get_var_value(v).is_integral()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 LinVar* LinArSolve::get_or_create_base_var(Term* t) {
     if (auto it = base_var_map_.find(t); it != base_var_map_.end()) {
         return it->second;

@@ -273,6 +273,17 @@ void QuantifierTheory::extract_bound_constraints(QuantEntry& qe) {
         bool is_lower = (coeff.signum() < 0);
         rest.mul(coeff.negate().inverse());
         bool is_int = target->sort()->is_int_sort();
+        if (is_int) {
+            if (!rest.is_integral()) continue;
+            bool all_int_terms = true;
+            for (const auto& se : rest.summands()) {
+                if (!se.key->sort()->is_int_sort()) {
+                    all_int_terms = false;
+                    break;
+                }
+            }
+            if (!all_int_terms) continue;
+        }
         Term* bt = rest.to_term(th_, target->sort());
         qe.bound_constraints.push_back({target, std::move(diff), strict, is_int, is_lower, bt});
         if (qe.bound_constraints.size() >= 16) break;
@@ -1284,6 +1295,7 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
             cv = concrete_val_term(cc_t, rs);
         } else if (rs->is_int_sort() || rs->is_real_sort()) {
             Rational mv = linar_.has_var(ct_term) ? linar_.get_model_value(ct_term) : Rational::zero();
+            if (rs->is_int_sort() && !mv.is_integral()) return false;
             if (mv > max_num) max_num = mv;
             cv = th_.constant(mv, rs);
         } else if (rs->is_bool_sort()) {
@@ -1629,19 +1641,34 @@ Clause* QuantifierTheory::final_check() {
     last_fc_trail_size_ = engine_.trail().size();
     last_fc_atoms_size_ = engine_.all_atoms().size();
     bool engine_changed = (engine_.trail().size() != trail_before || engine_.all_atoms().size() != atoms_before);
+    bool linar_pending = linar_.has_pending_suggestion() ||
+                         linar_.has_non_integral_int_var() ||
+                         (linar_.nl_has_constraints() && !linar_.nl_all_satisfied());
+    if (mbqi_verified_ && (linar_pending ||
+                           mbqi_verified_trail_ != engine_.trail().size() ||
+                           mbqi_verified_atoms_ != engine_.all_atoms().size() ||
+                           mbqi_verified_epoch_ != cc_.merge_epoch())) {
+        mbqi_verified_ = false;
+    }
     if (any && engine_changed) {
         ++rounds_;
-        mbqi_rounds_ = 0;
-        mbqi_verified_ = false;
+        invalidate_mbqi();
     } else if (!mbqi_verified_ && mbqi_rounds_ < 6) {
         ++mbqi_rounds_;
         bool cegar_added = false;
         bool ok = try_mbqi(cegar_added);
         if (ok) {
-            mbqi_verified_ = true;
+            bool still_pending = linar_.has_pending_suggestion() ||
+                                 linar_.has_non_integral_int_var() ||
+                                 (linar_.nl_has_constraints() && !linar_.nl_all_satisfied());
+            if (!still_pending) {
+                mbqi_verified_ = true;
+                mbqi_verified_trail_ = engine_.trail().size();
+                mbqi_verified_atoms_ = engine_.all_atoms().size();
+                mbqi_verified_epoch_ = cc_.merge_epoch();
+            }
         } else if (cegar_added) {
-            mbqi_verified_ = false;
-            mbqi_rounds_ = 0;
+            invalidate_mbqi();
             ++rounds_;
         }
     }
@@ -1649,7 +1676,16 @@ Clause* QuantifierTheory::final_check() {
 }
 
 int QuantifierTheory::check_completeness() {
-    if (quants_.empty() || mbqi_verified_) return DPLLEngine::COMPLETE;
+    if (quants_.empty()) return DPLLEngine::COMPLETE;
+    if (mbqi_verified_ &&
+        mbqi_verified_trail_ == engine_.trail().size() &&
+        mbqi_verified_atoms_ == engine_.all_atoms().size() &&
+        mbqi_verified_epoch_ == cc_.merge_epoch() &&
+        !linar_.has_pending_suggestion() &&
+        !linar_.has_non_integral_int_var() &&
+        (!linar_.nl_has_constraints() || linar_.nl_all_satisfied())) {
+        return DPLLEngine::COMPLETE;
+    }
     return DPLLEngine::INCOMPLETE_QUANTIFIER;
 }
 
@@ -1662,15 +1698,13 @@ void QuantifierTheory::backtrack_all() {
         term_learner_.commit_round();
     }
     last_decide_level_ = 0;
-    mbqi_verified_ = false;
-    mbqi_rounds_ = 0;
+    invalidate_mbqi();
     for (size_t i = 0; i < quants_.size(); ++i) dirty_quants_.insert(i);
 }
 
 void QuantifierTheory::push() {
     quant_marks_.push_back(quants_.size());
-    mbqi_verified_ = false;
-    mbqi_rounds_ = 0;
+    invalidate_mbqi();
 }
 
 void QuantifierTheory::pop() {
@@ -1697,8 +1731,7 @@ void QuantifierTheory::pop() {
     last_fc_trail_size_ = 0;
     last_fc_atoms_size_ = 0;
     rounds_ = 0;
-    mbqi_verified_ = false;
-    mbqi_rounds_ = 0;
+    invalidate_mbqi();
     mbqi_cegar_total_ = 0;
     hit_incomplete_ = !quants_.empty();
 }

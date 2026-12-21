@@ -165,6 +165,10 @@ public:
     Rational get_model_value(Term* t);
     Rational get_var_value(LinVar* v);
     bool has_var(Term* t) const;
+    bool has_pending_suggestion() const noexcept {
+        return !suggested_lit_.is_null() || prop_head_ < prop_queue_.size();
+    }
+    bool has_non_integral_int_var();
     const std::vector<LinVar*>& vars() const noexcept { return vars_; }
 
     // ITheory interface

@@ -431,6 +431,68 @@ static void test_weak_eq_reason_hash_regression() {
     ++g_passed;
 }
 
+static void test_lia_bound_and_mbqi_regressions() {
+    // Regression 1 (SMT-LIB LIA scrambled708 / 50 LIA + 1 AUFLIRA ERR):
+    // QuantifierTheory::extract_bound_constraints divided an Int constraint by |coeff| > 1
+    // and called rest.to_term(th_, Int) without checking rest.is_integral() / Int summands.
+    const std::string non_int_bound = R"(
+        (set-logic LIA)
+        (declare-fun x2 () Int) (declare-fun x4 () Int)
+        (declare-fun x1 () Int) (declare-fun x5 () Int)
+        (assert (not (and (<= 5 x1)
+                          (exists ((x3 Int)) (and (<= 6 x3) (<= (+ x2 (* x3 2)) (+ 10 x4))))
+                          (<= 4 x1)
+                          (<= (+ (* x5 2) x2) (+ x4 10)))))
+        (assert (and (< x1 x5) (<= 5 x1) (<= (+ x2 (* 2 x5)) (+ 10 x4))))
+        (check-sat)
+    )";
+    std::string r1 = trim(run_smt2(non_int_bound));
+    CHECK(r1.find("(error") == std::string::npos);
+    CHECK(r1 != "sat");
+
+    // Regression 2 (SMT-LIB LIA scrambled270968 / jain_2):
+    // MBQI must not run on a non-integral LinAr model or leave mbqi_verified_ stale across
+    // subsequent set_literal / LinAr cut & branch steps.
+    const std::string jain2 = R"(
+        (set-logic LIA)
+        (declare-fun x1 () Int) (declare-fun x6 () Int) (declare-fun x7 () Int)
+        (declare-fun x4 () Int) (declare-fun x8 () Int) (declare-fun x2 () Int)
+        (assert (and (= x4 (+ x8 (* x7 2))) (= (+ x6 (* x1 2)) x2)))
+        (assert (and (exists ((x5 Int)) (= (+ (* 2 x5) 1) x8))
+                     (exists ((x3 Int)) (= x6 (+ 1 (* 2 x3))))))
+        (assert (not (and (exists ((x3 Int)) (= x2 (+ 1 (* x3 2))))
+                          (exists ((x5 Int)) (= x4 (+ 1 (* x5 2)))))))
+        (check-sat)
+    )";
+    std::string r2 = trim(run_smt2(jain2));
+    CHECK(r2 != "sat");
+    CHECK(r2.find("(error") == std::string::npos);
+
+    // Regression 3 (SMT-LIB LIA scrambled150713 / jain_7):
+    const std::string jain7 = R"(
+        (set-logic LIA)
+        (declare-fun x11 () Int) (declare-fun x7 () Int) (declare-fun x2 () Int)
+        (declare-fun x3 () Int) (declare-fun x1 () Int) (declare-fun x5 () Int)
+        (declare-fun x10 () Int) (declare-fun x9 () Int) (declare-fun x6 () Int)
+        (assert (and (= x7 (+ x6 (* x11 4194304)))
+                     (= (+ x5 (* x9 1048576)) x3)
+                     (= (+ (* 2097152 x2) x10) x1)))
+        (assert (not (and (exists ((x8 Int)) (= (* 1048576 x8) x3))
+                          (exists ((x12 Int)) (= (* 4194304 x12) x7))
+                          (exists ((x4 Int)) (= x1 (* x4 2097152))))))
+        (assert (and (exists ((x12 Int)) (= x6 (* x12 4194304)))
+                     (exists ((x8 Int)) (= x5 (* 1048576 x8)))
+                     (exists ((x4 Int)) (= (* x4 2097152) x10))))
+        (check-sat)
+    )";
+    std::string r3 = trim(run_smt2(jain7));
+    CHECK(r3 != "sat");
+    CHECK(r3.find("(error") == std::string::npos);
+
+    std::cout << "[PASS] test_lia_bound_and_mbqi_regressions\n";
+    ++g_passed;
+}
+
 int main() {
     test_stratified_arrays();
     test_quant_rl_learner();
@@ -438,6 +500,7 @@ int main() {
     test_ematch_priority_scheduler();
     test_model_array_disambiguation_and_checked_eval();
     test_weak_eq_reason_hash_regression();
+    test_lia_bound_and_mbqi_regressions();
     std::cout << "All " << g_passed << " arrays/quant tests passed!\n";
     return 0;
 }

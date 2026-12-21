@@ -59,8 +59,8 @@ public:
     size_t num_triggers() const noexcept { return triggers_.size(); }
 
     // ITheory interface
-    Clause* set_literal(Literal) override { return nullptr; }
-    void backtrack_literal(Literal) override { mbqi_verified_ = false; mbqi_rounds_ = 0; }
+    Clause* set_literal(Literal) override { invalidate_mbqi(); return nullptr; }
+    void backtrack_literal(Literal) override { invalidate_mbqi(); }
     Clause* checkpoint() override;
     Clause* final_check() override;
     Literal get_propagated_literal() override { return Literal(); }
@@ -69,10 +69,13 @@ public:
     int check_completeness() override;
     void increased_decide_level(int level) override { last_decide_level_ = level; }
     void decreased_decide_level(int level) override {
-        if (rl_order_ && level < last_decide_level_) {
-            double r = static_cast<double>(last_decide_level_ - level) * 15.0;
-            cnstr_learner_.add_reward(r);
-            term_learner_.add_reward(r);
+        if (level < last_decide_level_) {
+            if (rl_order_) {
+                double r = static_cast<double>(last_decide_level_ - level) * 15.0;
+                cnstr_learner_.add_reward(r);
+                term_learner_.add_reward(r);
+            }
+            invalidate_mbqi();
         }
         last_decide_level_ = level;
     }
@@ -167,7 +170,15 @@ private:
     bool propagate_unknown_aux_ = false;
     uint8_t inst_method_ = INST_EMATCHING_CONFLICT;
     bool hit_incomplete_ = false;
+    void invalidate_mbqi() noexcept {
+        mbqi_verified_ = false;
+        mbqi_rounds_ = 0;
+        mbqi_verified_epoch_ = UINT64_MAX;
+    }
     bool mbqi_verified_ = false;
+    size_t mbqi_verified_trail_ = 0;
+    size_t mbqi_verified_atoms_ = 0;
+    uint64_t mbqi_verified_epoch_ = UINT64_MAX;
     uint32_t mbqi_rounds_ = 0;
     uint32_t mbqi_cegar_total_ = 0;
     bool rl_order_ = false;
