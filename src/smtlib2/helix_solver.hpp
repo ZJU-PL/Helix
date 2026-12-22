@@ -57,6 +57,12 @@ public:
     void push(uint32_t levels = 1) override;
     void pop(uint32_t levels = 1) override;
     LBool assert_term(Term* term) override;
+    // Initial-value (phase) hint for the next check-sat calls: `var` is Bool-sorted (preferred
+    // polarity) or a theory term (preferred equality atom `var = value`). Hints are search guidance
+    // only and never change satisfiability.
+    void set_initial_value(Term* var, Term* value);
+    void clear_initial_values() noexcept { initial_values_.clear(); }
+    size_t num_initial_values() const noexcept { return initial_values_.size(); }
     LBool check_sat() override;
     LBool check_sat_assuming(std::span<Term* const> assumptions) override;
     std::vector<Term*> get_assertions() const override;
@@ -219,6 +225,8 @@ private:
     std::unordered_map<Term*, std::vector<std::vector<Term*>>> pattern_map_;
     std::vector<Term*> last_assumptions_;
     std::unordered_map<Literal, Term*, LiteralHash> assump_lit_to_term_;
+    std::vector<std::pair<Term*, Term*>> initial_values_;
+    std::vector<GetValueResult> get_value_impl(std::span<Term* const> terms);
 };
 
 } // namespace helix

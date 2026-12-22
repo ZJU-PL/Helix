@@ -154,6 +154,8 @@ private:
                                 bool flip, bool need_pos, bool need_neg,
                                 const SourceAnnotation* source);
 
+    void assert_pending_lambda_axioms(const SourceAnnotation* source);
+
     DPLLEngine& engine_;
     Theory& th_;
     CClosure& cc_;
@@ -162,6 +164,7 @@ private:
     LinArSolve& linar_;
     QuantifierTheory* quant_ = nullptr;
     BvToIntUtils bv2int_;
+    std::vector<Term*> lambda_axioms_;
     const std::unordered_map<Term*, std::vector<std::vector<Term*>>>* pattern_map_ = nullptr;
 
     BooleanVarAtom* true_atom_ = nullptr;

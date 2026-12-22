@@ -27,6 +27,7 @@ add_library(helix_core STATIC
     convert/ite_flattener.cpp
     convert/core_preproc.cpp
     convert/clausifier.cpp
+    convert/lambda_lift.cpp
     # theory/bv (AIG bit-blaster, BV/Core rewriter, inverter, SLS, UF/Array solvers, BV quantifiers)
     theory/bv/aig.cpp
     theory/bv/bitblaster.cpp
@@ -182,6 +183,8 @@ set(HELIX_API_SOURCES
     api/api_context.cpp
     api/api_ast.cpp
     api/api_solver.cpp
+    api/api_ext.cpp
+    api/api_tactic.cpp
     util/library_info.cpp
 )
 

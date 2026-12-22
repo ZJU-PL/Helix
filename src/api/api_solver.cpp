@@ -1,4 +1,5 @@
 #include "api/api_context.hpp"
+#include "convert/lambda_lift.hpp"
 #include "logic/bigint.hpp"
 #include "logic/term_utils.hpp"
 #include "model/mbp/mbp.hpp"
@@ -76,6 +77,10 @@ void parse_smtlib_stats(const std::string& raw, std::vector<stat_entry>& out) {
     }
 }
 
+} // namespace
+
+namespace helix::api {
+
 Term* ctx_to_solver_term(context* ctx, solver_ref* sr, Term* t) {
     if (!sr->owns_solver) return t;
     translator tr(ctx->theory(), sr->solver->theory());
@@ -98,6 +103,98 @@ ast_vector_ref* wrap_term_vec(context* ctx, const std::vector<Term*>& terms) {
     }
     return vec;
 }
+
+model_ref* snapshot_model(context* ctx, HelixSolver& hs, bool translate) {
+    std::string model_str = hs.get_model_string();
+    // Snapshot 0-ary uninterpreted constants, n-ary UF interpretations, and
+    // uninterpreted sort universes before allocating model_ref / func_interp_ref
+    // so exceptions cannot leave leaked objects or dangling refcounts on sr.
+    std::vector<std::pair<FunctionSymbol*, Term*>> interps;
+    std::unordered_map<FunctionSymbol*, Term*> interp_map;
+    struct SnapFi {
+        FunctionSymbol* fun = nullptr;
+        std::vector<std::pair<std::vector<Term*>, Term*>> entries;
+        Term* else_val = nullptr;
+    };
+    std::vector<SnapFi> fi_snaps;
+    std::vector<std::pair<Sort*, std::vector<Term*>>> sort_univs;
+
+    translator tr(hs.theory(), ctx->theory());
+    std::vector<FunctionSymbol*> const_funs;
+    std::vector<Term*> const_terms;
+    for (FunctionSymbol* f : hs.theory().all_declared_funs_order()) {
+        if (f->num_params() != 0 || !f->is_uninterpreted() || f->is_defined() ||
+            f->is_constructor() || f->is_selector() || f->is_tester()) continue;
+        const_funs.push_back(f);
+        const_terms.push_back(hs.theory().term(f));
+    }
+    if (!const_terms.empty()) {
+        auto vals = hs.get_value(const_terms);
+        interps.reserve(vals.size());
+        for (size_t i = 0; i < vals.size(); ++i) {
+            Term* cv = translate ? tr.translate_term(vals[i].value) : vals[i].value;
+            FunctionSymbol* cf = translate ? tr.translate_fun(const_funs[i]) : const_funs[i];
+            interps.emplace_back(cf, cv);
+            interp_map.emplace(cf, cv);
+        }
+    }
+    auto raw_fis = hs.get_model_func_interps();
+    fi_snaps.reserve(raw_fis.size());
+    for (const auto& rf : raw_fis) {
+        SnapFi sf;
+        sf.fun = translate ? tr.translate_fun(rf.fun) : rf.fun;
+        sf.else_val = translate ? tr.translate_term(rf.else_val) : rf.else_val;
+        sf.entries.reserve(rf.entries.size());
+        for (const auto& e : rf.entries) {
+            std::vector<Term*> args;
+            args.reserve(e.args.size());
+            for (Term* a : e.args) args.push_back(translate ? tr.translate_term(a) : a);
+            Term* rv = translate ? tr.translate_term(e.ret) : e.ret;
+            sf.entries.emplace_back(std::move(args), rv);
+        }
+        fi_snaps.push_back(std::move(sf));
+    }
+    auto raw_univs = hs.get_model_sort_universes();
+    sort_univs.reserve(raw_univs.size());
+    for (const auto& [s, u] : raw_univs) {
+        Sort* ts = translate ? tr.translate_sort(s) : s;
+        std::vector<Term*> tu;
+        tu.reserve(u.size());
+        for (Term* t : u) tu.push_back(translate ? tr.translate_term(t) : t);
+        sort_univs.emplace_back(ts, std::move(tu));
+    }
+
+    auto* mr = new model_ref(*ctx);
+    mr->model_string = std::move(model_str);
+    mr->const_interps = std::move(interps);
+    mr->const_interp_map = std::move(interp_map);
+    for (auto& sf : fi_snaps) {
+        auto* fi = new func_interp_ref(*ctx);
+        fi->owner_mutated = mr->mutated;
+        fi->fun = sf.fun;
+        fi->else_val = sf.else_val;
+        fi->entries.reserve(sf.entries.size());
+        for (auto& [args, rv] : sf.entries) {
+            auto* fe = new func_entry_ref(*ctx);
+            fe->args = std::move(args);
+            fe->value = rv;
+            if (ctx->user_ref_count()) fe->inc_ref();
+            fi->entries.push_back(fe);
+        }
+        if (ctx->user_ref_count()) fi->inc_ref();
+        mr->func_interps.emplace_back(sf.fun, fi);
+        mr->func_interp_map.emplace(sf.fun, fi);
+    }
+    for (auto& [s, u] : sort_univs) {
+        mr->sort_universe_map[s] = u;
+        mr->sort_universes.emplace_back(s, std::move(u));
+    }
+    return mr;
+}
+
+} // namespace helix::api
+
+namespace {
 
 const char* reason_unknown_str(ReasonUnknown r) {
     switch (r) {
@@ -431,7 +528,12 @@ void HELIX_API Helix_solver_set_params(Helix_context c, Helix_solver s, Helix_pa
     HELIX_RESET_ERR(c);
     if (!s || !p) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null solver or params"); return; }
     HELIX_API_TRY
-        to_ctx(c)->apply_params(*to_solver(s)->solver, *to_params(p));
+        auto* ctx = to_ctx(c);
+        param_descrs_ref* d = mk_solver_param_descrs(ctx);
+        bool ok = validate_params(ctx, to_params(p)->entries, *d);
+        if (ctx->user_ref_count()) { d->inc_ref(); d->dec_ref(); }
+        if (!ok) return;
+        ctx->apply_params(*to_solver(s)->solver, *to_params(p));
     HELIX_API_CATCH_VOID(c)
 }
 
@@ -464,6 +566,7 @@ void HELIX_API Helix_solver_pop(Helix_context c, Helix_solver s, unsigned n) {
             }
         }
         sr->solver->pop(n);
+        drop_rec_axioms_above(sr, sr->solver->stack_level());
         ++sr->model_epoch;
     HELIX_API_CATCH_VOID(c)
 }
@@ -475,6 +578,9 @@ void HELIX_API Helix_solver_reset(Helix_context c, Helix_solver s) {
         auto* sr = to_solver(s);
         sr->tracked_assertions.clear();
         sr->tracked_marks.clear();
+        sr->rec_axioms.clear();
+        sr->cube_active = false;
+        pp_solver_reset_results(sr);
         sr->solver->reset();
         sr->solver->set_option(":print-success", false);
         sr->solver->set_option(":produce-models", true);
@@ -497,6 +603,9 @@ void HELIX_API Helix_solver_reset_assertions(Helix_context c, Helix_solver s) {
         auto* sr = to_solver(s);
         sr->tracked_assertions.clear();
         sr->tracked_marks.clear();
+        sr->rec_axioms.clear();
+        sr->cube_active = false;
+        pp_solver_reset_results(sr);
         sr->solver->reset_assertions();
         ++sr->model_epoch;
     HELIX_API_CATCH_VOID(c)
@@ -516,6 +625,7 @@ void HELIX_API Helix_solver_assert(Helix_context c, Helix_solver s, Helix_ast a)
         if (!t) return;
         auto* sr = to_solver(s);
         sync_logic_if_needed(sr);
+        ensure_rec_axioms(to_ctx(c), sr, t);
         Term* st = ctx_to_solver_term(to_ctx(c), sr, t);
         sr->solver->assert_term(st);
         ++sr->model_epoch;
@@ -544,6 +654,7 @@ void HELIX_API Helix_solver_assert_and_track(Helix_context c, Helix_solver s,
         ann.key = ctx->theory().intern_string(smtlib::NAMED);
         ann.value = ctx->theory().intern_string(nm);
         Term* labeled = ctx->theory().annotated_term({&ann, 1}, ta);
+        ensure_rec_axioms(ctx, sr, ta);
         Term* st = ctx_to_solver_term(ctx, sr, labeled);
         sr->solver->assert_term(st);
         sr->tracked_assertions.emplace_back(ta, tp);
@@ -577,6 +688,7 @@ Helix_lbool HELIX_API Helix_solver_check(Helix_context c, Helix_solver s) {
         auto* sr = to_solver(s);
         sync_logic_if_needed(sr);
         ++sr->model_epoch;
+        if (sr->is_pp()) return pp_solver_check(to_ctx(c), sr, {});
         return of_lbool(sr->solver->check_sat());
     HELIX_API_CATCH(c, HELIX_L_UNDEF)
 }
@@ -595,13 +707,20 @@ Helix_lbool HELIX_API Helix_solver_check_assumptions(Helix_context c, Helix_solv
         sync_logic_if_needed(sr);
         sr->solver->set_option(":produce-unsat-assumptions", true);
         std::vector<Term*> as;
+        std::vector<Term*> ctx_as;
         as.reserve(num_assumptions);
+        ctx_as.reserve(num_assumptions);
         for (unsigned i = 0; i < num_assumptions; ++i) {
             Term* t = get_term(c, assumptions[i]);
             if (!t) return HELIX_L_UNDEF;
-            as.push_back(ctx_to_solver_term(ctx, sr, t));
+            ctx_as.push_back(t);
         }
         ++sr->model_epoch;
+        if (sr->is_pp()) return pp_solver_check(ctx, sr, ctx_as);
+        for (Term* t : ctx_as) {
+            ensure_rec_axioms(ctx, sr, t);
+            as.push_back(ctx_to_solver_term(ctx, sr, t));
+        }
         return of_lbool(sr->solver->check_sat_assuming(as));
     HELIX_API_CATCH(c, HELIX_L_UNDEF)
 }
@@ -612,93 +731,29 @@ Helix_model HELIX_API Helix_solver_get_model(Helix_context c, Helix_solver s) {
     HELIX_API_TRY
         auto* ctx = to_ctx(c);
         auto* sr = to_solver(s);
-        std::string model_str = sr->solver->get_model_string();
-        // Snapshot 0-ary uninterpreted constants, n-ary UF interpretations, and
-        // uninterpreted sort universes before allocating model_ref / func_interp_ref
-        // so exceptions cannot leave leaked objects or dangling refcounts on sr.
-        std::vector<std::pair<FunctionSymbol*, Term*>> interps;
-        std::unordered_map<FunctionSymbol*, Term*> interp_map;
-        struct SnapFi {
-            FunctionSymbol* fun = nullptr;
-            std::vector<std::pair<std::vector<Term*>, Term*>> entries;
-            Term* else_val = nullptr;
-        };
-        std::vector<SnapFi> fi_snaps;
-        std::vector<std::pair<Sort*, std::vector<Term*>>> sort_univs;
-
-        translator tr(sr->solver->theory(), ctx->theory());
-        std::vector<FunctionSymbol*> const_funs;
-        std::vector<Term*> const_terms;
-        for (FunctionSymbol* f : sr->solver->theory().all_declared_funs_order()) {
-            if (f->num_params() != 0 || !f->is_uninterpreted() || f->is_defined() ||
-                f->is_constructor() || f->is_selector() || f->is_tester()) continue;
-            const_funs.push_back(f);
-            const_terms.push_back(sr->solver->theory().term(f));
-        }
-        if (!const_terms.empty()) {
-            auto vals = sr->solver->get_value(const_terms);
-            interps.reserve(vals.size());
-            for (size_t i = 0; i < vals.size(); ++i) {
-                Term* cv = sr->owns_solver ? tr.translate_term(vals[i].value) : vals[i].value;
-                FunctionSymbol* cf = sr->owns_solver ? tr.translate_fun(const_funs[i]) : const_funs[i];
-                interps.emplace_back(cf, cv);
-                interp_map.emplace(cf, cv);
+        if (sr->is_pp()) {
+            if (!sr->pp_model || sr->pp_epoch != sr->model_epoch) {
+                ctx->set_error(HELIX_INVALID_USAGE, "there is no current model");
+                return nullptr;
             }
+            model_ref* mr = convert_model(ctx, sr->pp_model, sr->imported_mc);
+            return of_model(mr);
         }
-        auto raw_fis = sr->solver->get_model_func_interps();
-        fi_snaps.reserve(raw_fis.size());
-        for (const auto& rf : raw_fis) {
-            SnapFi sf;
-            sf.fun = sr->owns_solver ? tr.translate_fun(rf.fun) : rf.fun;
-            sf.else_val = sr->owns_solver ? tr.translate_term(rf.else_val) : rf.else_val;
-            sf.entries.reserve(rf.entries.size());
-            for (const auto& e : rf.entries) {
-                std::vector<Term*> args;
-                args.reserve(e.args.size());
-                for (Term* a : e.args) args.push_back(sr->owns_solver ? tr.translate_term(a) : a);
-                Term* rv = sr->owns_solver ? tr.translate_term(e.ret) : e.ret;
-                sf.entries.emplace_back(std::move(args), rv);
+        model_ref* mr = snapshot_model(ctx, *sr->solver, sr->owns_solver);
+        if (!sr->imported_mc.empty()) {
+            model_ref* conv = convert_model(ctx, mr, sr->imported_mc);
+            if (!ctx->user_ref_count()) {
+                // Non-RC contexts own every object until deletion; the intermediate snapshot is
+                // simply left to the context.
+            } else {
+                mr->inc_ref();
+                mr->dec_ref();
             }
-            fi_snaps.push_back(std::move(sf));
+            return of_model(conv);
         }
-        auto raw_univs = sr->solver->get_model_sort_universes();
-        sort_univs.reserve(raw_univs.size());
-        for (const auto& [s, u] : raw_univs) {
-            Sort* ts = sr->owns_solver ? tr.translate_sort(s) : s;
-            std::vector<Term*> tu;
-            tu.reserve(u.size());
-            for (Term* t : u) tu.push_back(sr->owns_solver ? tr.translate_term(t) : t);
-            sort_univs.emplace_back(ts, std::move(tu));
-        }
-
-        auto* mr = new model_ref(*ctx);
         mr->src_solver = sr;
         if (ctx->user_ref_count()) sr->inc_ref();
         mr->epoch = sr->model_epoch;
-        mr->model_string = std::move(model_str);
-        mr->const_interps = std::move(interps);
-        mr->const_interp_map = std::move(interp_map);
-        for (auto& sf : fi_snaps) {
-            auto* fi = new func_interp_ref(*ctx);
-            fi->owner_mutated = mr->mutated;
-            fi->fun = sf.fun;
-            fi->else_val = sf.else_val;
-            fi->entries.reserve(sf.entries.size());
-            for (auto& [args, rv] : sf.entries) {
-                auto* fe = new func_entry_ref(*ctx);
-                fe->args = std::move(args);
-                fe->value = rv;
-                if (ctx->user_ref_count()) fe->inc_ref();
-                fi->entries.push_back(fe);
-            }
-            if (ctx->user_ref_count()) fi->inc_ref();
-            mr->func_interps.emplace_back(sf.fun, fi);
-            mr->func_interp_map.emplace(sf.fun, fi);
-        }
-        for (auto& [s, u] : sort_univs) {
-            mr->sort_universe_map[s] = u;
-            mr->sort_universes.emplace_back(s, std::move(u));
-        }
         return of_model(mr);
     HELIX_API_CATCH(c, nullptr)
 }
@@ -732,6 +787,18 @@ Helix_ast_vector HELIX_API Helix_solver_get_unsat_core(Helix_context c, Helix_so
             return of_ast_vec(new ast_vector_ref(*ctx));
         }
         std::vector<Term*> core;
+        if (sr->is_pp()) {
+            if (sr->pp_result != HELIX_L_FALSE || sr->pp_epoch != sr->model_epoch) {
+                return of_ast_vec(new ast_vector_ref(*ctx));
+            }
+            if (sr->pp_last) {
+                translator tr(sr->pp_last->theory(), ctx->theory());
+                for (Term* t : sr->pp_last->get_unsat_core()) core.push_back(tr.translate_term(t));
+            } else {
+                for (const auto& [ta, tp] : sr->tracked_assertions) core.push_back(tp);
+            }
+            return of_ast_vec(wrap_term_vec(ctx, core));
+        }
         if (sr->owns_solver) {
             translator tr(sr->solver->theory(), ctx->theory());
             for (Term* t : sr->solver->get_unsat_core()) {
@@ -751,6 +818,17 @@ Helix_ast_vector HELIX_API Helix_solver_get_unsat_assumptions(Helix_context c, H
         auto* ctx = to_ctx(c);
         auto* sr = to_solver(s);
         std::vector<Term*> out;
+        if (sr->is_pp()) {
+            if (sr->pp_result == HELIX_L_FALSE && sr->pp_epoch == sr->model_epoch) {
+                if (sr->pp_last) {
+                    translator tr(sr->pp_last->theory(), ctx->theory());
+                    for (Term* t : sr->pp_last->get_unsat_assumptions()) out.push_back(tr.translate_term(t));
+                } else {
+                    out = sr->pp_core;
+                }
+            }
+            return of_ast_vec(wrap_term_vec(ctx, out));
+        }
         if (sr->owns_solver) {
             translator tr(sr->solver->theory(), ctx->theory());
             for (Term* t : sr->solver->get_unsat_assumptions()) {
@@ -811,7 +889,14 @@ Helix_ast_vector HELIX_API Helix_solver_get_interpolants(Helix_context c, Helix_
 Helix_string HELIX_API Helix_solver_get_reason_unknown(Helix_context c, Helix_solver s) {
     HELIX_RESET_ERR_RET(c, "");
     if (!s) return "";
-    return to_ctx(c)->mk_external_string(reason_unknown_str(to_solver(s)->solver->reason_unknown()));
+    auto* sr = to_solver(s);
+    if (sr->is_pp()) {
+        if (sr->pp_last && sr->pp_result == HELIX_L_UNDEF && sr->pp_reason.empty()) {
+            return to_ctx(c)->mk_external_string(reason_unknown_str(sr->pp_last->reason_unknown()));
+        }
+        return to_ctx(c)->mk_external_string(sr->pp_result == HELIX_L_UNDEF ? sr->pp_reason : std::string());
+    }
+    return to_ctx(c)->mk_external_string(reason_unknown_str(sr->solver->reason_unknown()));
 }
 
 Helix_ast HELIX_API Helix_solver_congruence_root(Helix_context c, Helix_solver s, Helix_ast a) {
@@ -948,7 +1033,9 @@ Helix_stats HELIX_API Helix_solver_get_statistics(Helix_context c, Helix_solver 
     if (!s) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null solver"); return nullptr; }
     HELIX_API_TRY
         auto* ctx = to_ctx(c);
-        std::string raw = to_solver(s)->solver->all_statistics();
+        auto* sr = to_solver(s);
+        std::string raw = (sr->is_pp() && sr->pp_last) ? sr->pp_last->all_statistics()
+                                                       : sr->solver->all_statistics();
         std::vector<stat_entry> entries;
         parse_smtlib_stats(raw, entries);
         auto* st = new stats_ref(*ctx);
@@ -1190,6 +1277,10 @@ Term* default_val_for_sort(Theory& th, Sort* sort) {
     return th.term(th.get_or_create_model_value("@0", rs));
 }
 
+} // namespace
+
+namespace helix::api {
+
 Term* eval_snapshot(Theory& th, const model_ref& mr, Term* t, bool completion, bool& ok) {
     if (!t) { ok = false; return nullptr; }
     if (t->is_annotated()) return eval_snapshot(th, mr, t->as_annot()->subterm(), completion, ok);
@@ -1226,6 +1317,20 @@ Term* eval_snapshot(Theory& th, const model_ref& mr, Term* t, bool completion, b
     std::string_view name = fn->name();
     auto ps = app->parameters();
 
+    if (const rec_def* rd = mr.ctx().find_rec(fn); rd && rd->defined && rd->vars.size() == ps.size()) {
+        thread_local unsigned rec_depth = 0;
+        if (rec_depth > 2000) { ok = false; return nullptr; }
+        std::unordered_map<TermVariable*, Term*> sub;
+        for (size_t i = 0; i < ps.size(); ++i) {
+            Term* av = eval_snapshot(th, mr, ps[i], completion, ok);
+            if (!ok) return nullptr;
+            sub[rd->vars[i]] = av;
+        }
+        ++rec_depth;
+        Term* r = eval_snapshot(th, mr, substitute_term(th, rd->body, sub), completion, ok);
+        --rec_depth;
+        return r;
+    }
     if (fn->is_defined()) {
         std::unordered_map<TermVariable*, Term*> sub;
         for (size_t i = 0; i < fn->definition_vars().size() && i < ps.size(); ++i) {
@@ -1506,6 +1611,10 @@ Term* eval_snapshot(Theory& th, const model_ref& mr, Term* t, bool completion, b
     return nullptr;
 }
 
+} // namespace helix::api
+
+namespace {
+
 std::string format_model_snapshot(context& ctx, const model_ref& mr) {
     std::ostringstream os;
     os << "(";
@@ -1634,7 +1743,8 @@ bool HELIX_API Helix_model_eval(Helix_context c, Helix_model m, Helix_ast t,
         auto* mr = to_model(m);
         Term* term = get_term(c, t);
         if (!term) return false;
-        if (!*mr->mutated && mr->src_solver && mr->epoch == mr->src_solver->model_epoch) {
+        if (!*mr->mutated && mr->src_solver && mr->epoch == mr->src_solver->model_epoch &&
+            !term_uses_rec_fun(ctx, term)) {
             Term* st = ctx_to_solver_term(ctx, mr->src_solver, term);
             Term* query[1] = {st};
             auto res = mr->src_solver->solver->get_value(query);
@@ -1643,7 +1753,7 @@ bool HELIX_API Helix_model_eval(Helix_context c, Helix_model m, Helix_ast t,
             return true;
         }
         bool ok = true;
-        Term* ev = eval_snapshot(ctx->theory(), *mr, term, model_completion, ok);
+        Term* ev = eval_snapshot(ctx->theory(), *mr, beta_reduce_selects(ctx->theory(), term), model_completion, ok);
         if (ok && ev) {
             *v = of_ast_ref(ctx->wrap_term(ev));
             return true;

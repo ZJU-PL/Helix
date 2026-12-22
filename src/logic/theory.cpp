@@ -1754,11 +1754,14 @@ AnnotatedTerm* Theory::annotated_term(std::span<const Annotation> annots, Term* 
 }
 
 LambdaTerm* Theory::lambda(std::span<TermVariable* const> vars, Term* body) {
-    // Build array/function sort if 1 arg (basic support)
-    Sort* s = body->sort();
-    if (vars.size() == 1) {
-        s = get_array_sort(vars[0]->sort(), body->sort());
+    if (vars.empty()) throw SMTLIBException("lambda requires at least one bound variable");
+    // Helix arrays are unary: a multi-variable lambda is curried into nested single-variable
+    // lambdas, i.e. (lambda ((x A) (y B)) b) : (Array A (Array B S)).
+    if (vars.size() > 1) {
+        body = lambda(vars.subspan(1), body);
+        vars = vars.subspan(0, 1);
     }
+    Sort* s = get_array_sort(vars[0]->sort(), body->sort());
     uint32_t h = hash_utils::hash_jenkins_pair(body->hash_code(), 0xaaaau);
     for (TermVariable* v : vars) h = hash_utils::hash_jenkins(h, v->hash_code());
     TermVariable** varr = alloc_var_array(vars);

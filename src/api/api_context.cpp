@@ -73,6 +73,7 @@ solver_ref::solver_ref(context& c, std::unique_ptr<HelixSolver> owned)
 
 solver_ref::~solver_ref() {
     ctx().unregister_solver(this);
+    if (pp_model) ctx().release(pp_model);
 }
 
 func_interp_ref::~func_interp_ref() {

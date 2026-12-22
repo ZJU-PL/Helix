@@ -1,6 +1,8 @@
 #include "convert/clausifier.hpp"
 #include "convert/core_preproc.hpp"
 #include "convert/ite_flattener.hpp"
+#include "convert/lambda_lift.hpp"
+#include "logic/exceptions.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "proof/proof_tracker.hpp"
@@ -1405,6 +1407,16 @@ Term* Clausifier::preprocess(Term* t) {
     t = expand_definitions(th_, t);
     t = formula_unlet(t);
     t = strip_annotations(t);
+    if (term_contains_lambda(t)) {
+        std::vector<Term*> axs;
+        t = lift_lambdas(th_, t, axs);
+        if (!axs.empty()) {
+            if (!th_.logic().is_quantified()) {
+                throw SMTLIBException("lambda terms that cannot be beta-reduced require a logic with quantifiers");
+            }
+            for (Term* ax : axs) lambda_axioms_.push_back(ax);
+        }
+    }
     if (term_contains_datatype(t)) {
         t = lower_match(t);
     }
@@ -3377,7 +3389,28 @@ void Clausifier::add_formula(Term* formula, const SourceAnnotation* source) {
             assert_pos(ax, source);
         }
     }
+    assert_pending_lambda_axioms(source);
     assert_pos(p, source, root_pf);
+}
+
+void Clausifier::assert_pending_lambda_axioms(const SourceAnnotation* source) {
+    while (!lambda_axioms_.empty()) {
+        auto pending = std::move(lambda_axioms_);
+        lambda_axioms_.clear();
+        for (Term* ax : pending) {
+            Term* pax = preprocess(ax);
+            if (th_.logic().is_bit_vector()) {
+                if (bv2int_.saw_incomplete()) { saw_incomplete_ = true; saw_nonquant_incomplete_ = true; }
+                for (const auto& meta : bv2int_.bv_array_meta()) {
+                    arr_.set_bv_array_info(meta.lifted_arr, meta.idx_bw, meta.elem_bw);
+                }
+                auto axioms = bv2int_.range_axioms();
+                bv2int_.clear_axioms();
+                for (Term* bax : axioms) assert_pos(bax, source);
+            }
+            assert_pos(pax, source);
+        }
+    }
 }
 
 void Clausifier::add_derived_formula(Term* formula, const SourceAnnotation* source,
@@ -3392,6 +3425,7 @@ void Clausifier::add_derived_formula(Term* formula, const SourceAnnotation* sour
         bv2int_.clear_axioms();
         for (Term* ax : axioms) assert_pos(ax, source);
     }
+    assert_pending_lambda_axioms(source);
     Term* pf = nullptr;
     if (engine_.is_proof_generation_enabled()) {
         ProofTracker pt(th_, true);
@@ -3448,6 +3482,7 @@ Literal Clausifier::to_literal(Term* formula, const SourceAnnotation* source) {
         bv2int_.clear_axioms();
         for (Term* ax : axioms) assert_pos(ax, source);
     }
+    assert_pending_lambda_axioms(source);
     return get_literal(p, true, true, source);
 }
 

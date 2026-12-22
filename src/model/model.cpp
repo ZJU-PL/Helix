@@ -1319,6 +1319,11 @@ Term* ModelBuilder::eval_checked(Term* term, bool& verifiable) {
     if (!term) return th_.false_term();
     if (term->is_annotated()) return eval_checked(term->as_annot()->subterm(), verifiable);
     if (term->is_let()) return eval_checked(formula_unlet(term), verifiable);
+    if (term->is_lambda()) {
+        // Lambdas denote (possibly infinite) arrays that have no finite model value here.
+        verifiable = false;
+        return get_default_value(term->sort());
+    }
     if (term->is_match()) {
         auto* mt = term->as_match();
         Term* dv = eval_checked(mt->data_term(), verifiable);

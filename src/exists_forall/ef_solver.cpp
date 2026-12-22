@@ -318,7 +318,13 @@ void populate_sub_solver(const Theory& src_th,
         }
         Sort* dst_rs = ok ? map_sort_to(fn->return_sort(), dst.theory()) : nullptr;
         if (ok && dst_rs) {
-            dst.declare_fun(fn->name(), ps, dst_rs);
+            // Declarations whose sorts are not admitted by the (narrower) sub-solver logic are
+            // irrelevant to the EF sub-problem; if one is referenced later, parsing fails and the
+            // EF engine soundly reports UNSUPPORTED.
+            try {
+                dst.declare_fun(fn->name(), ps, dst_rs);
+            } catch (const SMTLIBException&) {
+            }
         }
     }
     for (const auto& [name, s] : extra_decls) {

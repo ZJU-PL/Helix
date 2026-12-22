@@ -2008,6 +2008,7 @@ Helix_ast_kind HELIX_API Helix_get_ast_kind(Helix_context c, Helix_ast a) {
         case TermKind::Application: return HELIX_APP_AST;
         case TermKind::Variable: return HELIX_VAR_AST;
         case TermKind::Quantified: return HELIX_QUANTIFIER_AST;
+        case TermKind::Lambda: return HELIX_QUANTIFIER_AST;
         case TermKind::Let: return HELIX_LET_AST;
         case TermKind::Annotated: return HELIX_ANNOTATED_AST;
         default: return HELIX_UNKNOWN_AST;
@@ -2139,19 +2140,24 @@ bool HELIX_API Helix_is_lambda(Helix_context c, Helix_ast a) {
     return t && t->is_lambda();
 }
 
+static std::span<TermVariable* const> binder_vars(Term* t) {
+    if (t->is_lambda()) return t->as_lambda()->variables();
+    return t->as_quant()->variables();
+}
+
 unsigned HELIX_API Helix_get_quantifier_num_bound(Helix_context c, Helix_ast a) {
     HELIX_RESET_ERR_RET(c, 0);
     Term* t = get_term(c, a);
-    if (!t || !t->is_quantified()) return 0;
-    return static_cast<unsigned>(t->as_quant()->variables().size());
+    if (!t || (!t->is_quantified() && !t->is_lambda())) return 0;
+    return static_cast<unsigned>(binder_vars(t).size());
 }
 
 Helix_symbol HELIX_API Helix_get_quantifier_bound_name(Helix_context c, Helix_ast a, unsigned i) {
     HELIX_RESET_ERR_RET(c, nullptr);
     HELIX_API_TRY
         Term* t = get_term(c, a);
-        if (!t || !t->is_quantified()) return nullptr;
-        auto vs = t->as_quant()->variables();
+        if (!t || (!t->is_quantified() && !t->is_lambda())) return nullptr;
+        auto vs = binder_vars(t);
         if (i >= vs.size()) { to_ctx(c)->set_error(HELIX_IOB, "bound var index out of bounds"); return nullptr; }
         return of_sym(to_ctx(c)->mk_string_symbol(vs[i]->name()));
     HELIX_API_CATCH(c, nullptr)
@@ -2161,8 +2167,8 @@ Helix_sort HELIX_API Helix_get_quantifier_bound_sort(Helix_context c, Helix_ast 
     HELIX_RESET_ERR_RET(c, nullptr);
     HELIX_API_TRY
         Term* t = get_term(c, a);
-        if (!t || !t->is_quantified()) return nullptr;
-        auto vs = t->as_quant()->variables();
+        if (!t || (!t->is_quantified() && !t->is_lambda())) return nullptr;
+        auto vs = binder_vars(t);
         if (i >= vs.size()) { to_ctx(c)->set_error(HELIX_IOB, "bound var index out of bounds"); return nullptr; }
         return of_sort_ref(to_ctx(c)->wrap_sort(vs[i]->sort()));
     HELIX_API_CATCH(c, nullptr)
@@ -2172,8 +2178,9 @@ Helix_ast HELIX_API Helix_get_quantifier_body(Helix_context c, Helix_ast a) {
     HELIX_RESET_ERR_RET(c, nullptr);
     HELIX_API_TRY
         Term* t = get_term(c, a);
-        if (!t || !t->is_quantified()) return nullptr;
-        return of_ast_ref(to_ctx(c)->wrap_term(t->as_quant()->subformula()));
+        if (!t || (!t->is_quantified() && !t->is_lambda())) return nullptr;
+        return of_ast_ref(to_ctx(c)->wrap_term(t->is_lambda() ? t->as_lambda()->subterm()
+                                                               : t->as_quant()->subformula()));
     HELIX_API_CATCH(c, nullptr)
 }
 
@@ -2288,6 +2295,15 @@ Helix_ast HELIX_API Helix_update_term(Helix_context c, Helix_ast a,
             }
             auto* q = t->as_quant();
             return of_ast_ref(ctx->wrap_term(th.quantified_formula(q->quantifier(), q->variables(), nb)));
+        }
+        if (t->is_lambda()) {
+            if (num_args != 1) {
+                ctx->set_error(HELIX_INVALID_ARG, "lambda update_term expects 1 body arg");
+                return nullptr;
+            }
+            Term* nb = get_term(c, args[0]);
+            if (!nb) return nullptr;
+            return of_ast_ref(ctx->wrap_term(th.lambda(t->as_lambda()->variables(), nb)));
         }
         if (t->is_annotated()) {
             if (num_args != 1) {

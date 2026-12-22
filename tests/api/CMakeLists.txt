@@ -27,3 +27,4 @@ add_helix_cpp_api_test(helix_test_cpp_api_parity_r3  helix.cpp_api_parity_r3  te
 add_helix_cpp_api_test(helix_test_cpp_api_parity_r4  helix.cpp_api_parity_r4  test_cpp_api_parity_r4.cpp)
 add_helix_cpp_api_test(helix_test_api_edge_cases     helix.api_edge_cases     test_api_edge_cases.cpp)
 add_helix_cpp_api_test(helix_test_api_parity_r6      helix.api_parity_r6      test_api_parity_r6.cpp)
+add_helix_cpp_api_test(helix_test_api_parity_r7      helix.api_parity_r7      test_api_parity_r7.cpp)

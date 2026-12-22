@@ -31,6 +31,12 @@ HELIX_DEFINE_TYPE(Helix_stats);
 HELIX_DEFINE_TYPE(Helix_ast_vector);
 HELIX_DEFINE_TYPE(Helix_ast_map);
 HELIX_DEFINE_TYPE(Helix_parser_context);
+HELIX_DEFINE_TYPE(Helix_param_descrs);
+HELIX_DEFINE_TYPE(Helix_goal);
+HELIX_DEFINE_TYPE(Helix_tactic);
+HELIX_DEFINE_TYPE(Helix_probe);
+HELIX_DEFINE_TYPE(Helix_apply_result);
+HELIX_DEFINE_TYPE(Helix_simplifier);
 
 typedef const char* Helix_string;
 typedef const char* Helix_char_ptr;
@@ -198,6 +204,23 @@ typedef enum {
     HELIX_DEC_REF_ERROR,
     HELIX_EXCEPTION
 } Helix_error_code;
+
+typedef enum {
+    HELIX_PK_UINT,
+    HELIX_PK_BOOL,
+    HELIX_PK_DOUBLE,
+    HELIX_PK_SYMBOL,
+    HELIX_PK_STRING,
+    HELIX_PK_OTHER,
+    HELIX_PK_INVALID
+} Helix_param_kind;
+
+typedef enum {
+    HELIX_GOAL_PRECISE,
+    HELIX_GOAL_UNDER,
+    HELIX_GOAL_OVER,
+    HELIX_GOAL_UNDER_OVER
+} Helix_goal_prec;
 
 typedef enum {
     HELIX_PRINT_SMTLIB2_COMPLIANT = 0,
@@ -710,6 +733,188 @@ HELIX_API bool Helix_stats_is_double(Helix_context c, Helix_stats s, unsigned id
 HELIX_API unsigned Helix_stats_get_uint_value(Helix_context c, Helix_stats s, unsigned idx);
 HELIX_API double Helix_stats_get_double_value(Helix_context c, Helix_stats s, unsigned idx);
 HELIX_API Helix_string Helix_stats_to_string(Helix_context c, Helix_stats s);
+
+/* =========================================================================
+ * Lambdas, as-array, set operations & power
+ *
+ * Helix arrays are unary: a lambda over n bound variables is curried into
+ * nested single-variable lambdas, i.e. its sort is (Array D1 (Array D2 ... R)).
+ * Set operations use Z3's (Array T Bool) encoding.
+ * ========================================================================= */
+
+HELIX_API Helix_ast Helix_mk_lambda(Helix_context c, unsigned num_decls, Helix_sort const sorts[],
+                                    Helix_symbol const decl_names[], Helix_ast body);
+HELIX_API Helix_ast Helix_mk_lambda_const(Helix_context c, unsigned num_bound, Helix_app const bound[],
+                                          Helix_ast body);
+HELIX_API Helix_ast Helix_mk_as_array(Helix_context c, Helix_func_decl f);
+HELIX_API Helix_sort Helix_mk_set_sort(Helix_context c, Helix_sort ty);
+HELIX_API Helix_ast Helix_mk_empty_set(Helix_context c, Helix_sort domain);
+HELIX_API Helix_ast Helix_mk_full_set(Helix_context c, Helix_sort domain);
+HELIX_API Helix_ast Helix_mk_set_add(Helix_context c, Helix_ast set, Helix_ast elem);
+HELIX_API Helix_ast Helix_mk_set_del(Helix_context c, Helix_ast set, Helix_ast elem);
+HELIX_API Helix_ast Helix_mk_set_union(Helix_context c, unsigned num_args, Helix_ast const args[]);
+HELIX_API Helix_ast Helix_mk_set_intersect(Helix_context c, unsigned num_args, Helix_ast const args[]);
+HELIX_API Helix_ast Helix_mk_set_difference(Helix_context c, Helix_ast arg1, Helix_ast arg2);
+HELIX_API Helix_ast Helix_mk_set_complement(Helix_context c, Helix_ast arg);
+HELIX_API Helix_ast Helix_mk_set_member(Helix_context c, Helix_ast elem, Helix_ast set);
+HELIX_API Helix_ast Helix_mk_set_subset(Helix_context c, Helix_ast arg1, Helix_ast arg2);
+/* Power with an integral numeral exponent (expanded into multiplication). */
+HELIX_API Helix_ast Helix_mk_power(Helix_context c, Helix_ast arg1, Helix_ast arg2);
+
+/* =========================================================================
+ * Recursive functions
+ * ========================================================================= */
+
+HELIX_API Helix_func_decl Helix_mk_rec_func_decl(Helix_context c, Helix_symbol s,
+                                                 unsigned domain_size, Helix_sort const domain[],
+                                                 Helix_sort range);
+HELIX_API void Helix_add_rec_def(Helix_context c, Helix_func_decl f, unsigned n,
+                                 Helix_ast args[], Helix_ast body);
+
+/* =========================================================================
+ * Declaration parameters (non-integer kinds), tracing
+ * ========================================================================= */
+
+HELIX_API double Helix_get_decl_double_parameter(Helix_context c, Helix_func_decl d, unsigned idx);
+HELIX_API Helix_string Helix_get_decl_rational_parameter(Helix_context c, Helix_func_decl d, unsigned idx);
+HELIX_API Helix_sort Helix_get_decl_sort_parameter(Helix_context c, Helix_func_decl d, unsigned idx);
+HELIX_API Helix_ast Helix_get_decl_ast_parameter(Helix_context c, Helix_func_decl d, unsigned idx);
+HELIX_API Helix_func_decl Helix_get_decl_func_decl_parameter(Helix_context c, Helix_func_decl d, unsigned idx);
+
+/* Trace tags are accepted for compatibility; Helix has no trace-tag instrumentation
+ * (like release builds of Z3), so enabling a tag has no observable effect. */
+HELIX_API void Helix_enable_trace(Helix_string tag);
+HELIX_API void Helix_disable_trace(Helix_string tag);
+
+/* =========================================================================
+ * Quantifier elimination helpers
+ * ========================================================================= */
+
+/* Best-effort elimination of `vars` from `body` by solving top-level equalities.
+ * The result is equivalent to (exists vars body) modulo the remaining variables;
+ * on return `vars` holds the variables that could not be eliminated. */
+HELIX_API Helix_ast Helix_qe_lite(Helix_context c, Helix_ast_vector vars, Helix_ast body);
+HELIX_API Helix_ast Helix_qe_model_project_skolem(Helix_context c, Helix_model m,
+                                                  unsigned num_bounds, Helix_app const bound[],
+                                                  Helix_ast body, Helix_ast_map map);
+HELIX_API Helix_ast Helix_qe_model_project_with_witness(Helix_context c, Helix_model m,
+                                                        unsigned num_bounds, Helix_app const bound[],
+                                                        Helix_ast body, Helix_ast_map map);
+
+/* =========================================================================
+ * Parameter descriptors
+ * ========================================================================= */
+
+HELIX_API void Helix_param_descrs_inc_ref(Helix_context c, Helix_param_descrs p);
+HELIX_API void Helix_param_descrs_dec_ref(Helix_context c, Helix_param_descrs p);
+HELIX_API Helix_param_kind Helix_param_descrs_get_kind(Helix_context c, Helix_param_descrs p, Helix_symbol n);
+HELIX_API unsigned Helix_param_descrs_size(Helix_context c, Helix_param_descrs p);
+HELIX_API Helix_symbol Helix_param_descrs_get_name(Helix_context c, Helix_param_descrs p, unsigned i);
+HELIX_API Helix_string Helix_param_descrs_get_documentation(Helix_context c, Helix_param_descrs p, Helix_symbol s);
+HELIX_API Helix_string Helix_param_descrs_to_string(Helix_context c, Helix_param_descrs p);
+HELIX_API void Helix_params_validate(Helix_context c, Helix_params p, Helix_param_descrs d);
+HELIX_API Helix_param_descrs Helix_solver_get_param_descrs(Helix_context c, Helix_solver s);
+HELIX_API Helix_param_descrs Helix_simplify_get_param_descrs(Helix_context c);
+HELIX_API Helix_param_descrs Helix_get_global_param_descrs(Helix_context c);
+
+/* =========================================================================
+ * Solver extensions
+ * ========================================================================= */
+
+HELIX_API Helix_solver Helix_mk_simple_solver(Helix_context c);
+HELIX_API Helix_lbool Helix_solver_get_consequences(Helix_context c, Helix_solver s,
+                                                    Helix_ast_vector assumptions,
+                                                    Helix_ast_vector variables,
+                                                    Helix_ast_vector consequences);
+HELIX_API Helix_ast_vector Helix_solver_cube(Helix_context c, Helix_solver s, Helix_ast_vector vars,
+                                             unsigned backtrack_level);
+HELIX_API Helix_string Helix_solver_to_dimacs_string(Helix_context c, Helix_solver s, bool include_names);
+HELIX_API void Helix_solver_set_initial_value(Helix_context c, Helix_solver s, Helix_ast v, Helix_ast val);
+HELIX_API void Helix_solver_solve_for(Helix_context c, Helix_solver s, Helix_ast_vector variables,
+                                      Helix_ast_vector terms, Helix_ast_vector guards);
+HELIX_API void Helix_solver_import_model_converter(Helix_context c, Helix_solver src, Helix_solver dst);
+
+/* =========================================================================
+ * Goals, tactics, probes & simplifiers
+ * ========================================================================= */
+
+HELIX_API Helix_goal Helix_mk_goal(Helix_context c, bool models, bool unsat_cores, bool proofs);
+HELIX_API void Helix_goal_inc_ref(Helix_context c, Helix_goal g);
+HELIX_API void Helix_goal_dec_ref(Helix_context c, Helix_goal g);
+HELIX_API Helix_goal_prec Helix_goal_precision(Helix_context c, Helix_goal g);
+HELIX_API void Helix_goal_assert(Helix_context c, Helix_goal g, Helix_ast a);
+HELIX_API bool Helix_goal_inconsistent(Helix_context c, Helix_goal g);
+HELIX_API unsigned Helix_goal_depth(Helix_context c, Helix_goal g);
+HELIX_API void Helix_goal_reset(Helix_context c, Helix_goal g);
+HELIX_API unsigned Helix_goal_size(Helix_context c, Helix_goal g);
+HELIX_API Helix_ast Helix_goal_formula(Helix_context c, Helix_goal g, unsigned idx);
+HELIX_API unsigned Helix_goal_num_exprs(Helix_context c, Helix_goal g);
+HELIX_API bool Helix_goal_is_decided_sat(Helix_context c, Helix_goal g);
+HELIX_API bool Helix_goal_is_decided_unsat(Helix_context c, Helix_goal g);
+HELIX_API Helix_goal Helix_goal_translate(Helix_context source, Helix_goal g, Helix_context target);
+HELIX_API Helix_model Helix_goal_convert_model(Helix_context c, Helix_goal g, Helix_model m);
+HELIX_API Helix_string Helix_goal_to_string(Helix_context c, Helix_goal g);
+HELIX_API Helix_string Helix_goal_to_dimacs_string(Helix_context c, Helix_goal g, bool include_names);
+
+HELIX_API Helix_tactic Helix_mk_tactic(Helix_context c, Helix_string name);
+HELIX_API void Helix_tactic_inc_ref(Helix_context c, Helix_tactic t);
+HELIX_API void Helix_tactic_dec_ref(Helix_context c, Helix_tactic t);
+HELIX_API Helix_tactic Helix_tactic_and_then(Helix_context c, Helix_tactic t1, Helix_tactic t2);
+HELIX_API Helix_tactic Helix_tactic_or_else(Helix_context c, Helix_tactic t1, Helix_tactic t2);
+HELIX_API Helix_tactic Helix_tactic_par_or(Helix_context c, unsigned num, Helix_tactic const ts[]);
+HELIX_API Helix_tactic Helix_tactic_par_and_then(Helix_context c, Helix_tactic t1, Helix_tactic t2);
+HELIX_API Helix_tactic Helix_tactic_try_for(Helix_context c, Helix_tactic t, unsigned ms);
+HELIX_API Helix_tactic Helix_tactic_when(Helix_context c, Helix_probe p, Helix_tactic t);
+HELIX_API Helix_tactic Helix_tactic_cond(Helix_context c, Helix_probe p, Helix_tactic t1, Helix_tactic t2);
+HELIX_API Helix_tactic Helix_tactic_repeat(Helix_context c, Helix_tactic t, unsigned max);
+HELIX_API Helix_tactic Helix_tactic_skip(Helix_context c);
+HELIX_API Helix_tactic Helix_tactic_fail(Helix_context c);
+HELIX_API Helix_tactic Helix_tactic_fail_if(Helix_context c, Helix_probe p);
+HELIX_API Helix_tactic Helix_tactic_fail_if_not_decided(Helix_context c);
+HELIX_API Helix_tactic Helix_tactic_using_params(Helix_context c, Helix_tactic t, Helix_params p);
+HELIX_API Helix_string Helix_tactic_get_help(Helix_context c, Helix_tactic t);
+HELIX_API Helix_param_descrs Helix_tactic_get_param_descrs(Helix_context c, Helix_tactic t);
+HELIX_API Helix_string Helix_tactic_get_descr(Helix_context c, Helix_string name);
+HELIX_API unsigned Helix_get_num_tactics(Helix_context c);
+HELIX_API Helix_string Helix_get_tactic_name(Helix_context c, unsigned i);
+HELIX_API Helix_apply_result Helix_tactic_apply(Helix_context c, Helix_tactic t, Helix_goal g);
+HELIX_API Helix_apply_result Helix_tactic_apply_ex(Helix_context c, Helix_tactic t, Helix_goal g, Helix_params p);
+HELIX_API Helix_solver Helix_mk_solver_from_tactic(Helix_context c, Helix_tactic t);
+
+HELIX_API void Helix_apply_result_inc_ref(Helix_context c, Helix_apply_result r);
+HELIX_API void Helix_apply_result_dec_ref(Helix_context c, Helix_apply_result r);
+HELIX_API Helix_string Helix_apply_result_to_string(Helix_context c, Helix_apply_result r);
+HELIX_API unsigned Helix_apply_result_get_num_subgoals(Helix_context c, Helix_apply_result r);
+HELIX_API Helix_goal Helix_apply_result_get_subgoal(Helix_context c, Helix_apply_result r, unsigned i);
+
+HELIX_API Helix_probe Helix_mk_probe(Helix_context c, Helix_string name);
+HELIX_API void Helix_probe_inc_ref(Helix_context c, Helix_probe p);
+HELIX_API void Helix_probe_dec_ref(Helix_context c, Helix_probe p);
+HELIX_API Helix_probe Helix_probe_const(Helix_context c, double val);
+HELIX_API Helix_probe Helix_probe_lt(Helix_context c, Helix_probe p1, Helix_probe p2);
+HELIX_API Helix_probe Helix_probe_gt(Helix_context c, Helix_probe p1, Helix_probe p2);
+HELIX_API Helix_probe Helix_probe_le(Helix_context c, Helix_probe p1, Helix_probe p2);
+HELIX_API Helix_probe Helix_probe_ge(Helix_context c, Helix_probe p1, Helix_probe p2);
+HELIX_API Helix_probe Helix_probe_eq(Helix_context c, Helix_probe p1, Helix_probe p2);
+HELIX_API Helix_probe Helix_probe_and(Helix_context c, Helix_probe p1, Helix_probe p2);
+HELIX_API Helix_probe Helix_probe_or(Helix_context c, Helix_probe p1, Helix_probe p2);
+HELIX_API Helix_probe Helix_probe_not(Helix_context c, Helix_probe p);
+HELIX_API double Helix_probe_apply(Helix_context c, Helix_probe p, Helix_goal g);
+HELIX_API unsigned Helix_get_num_probes(Helix_context c);
+HELIX_API Helix_string Helix_get_probe_name(Helix_context c, unsigned i);
+HELIX_API Helix_string Helix_probe_get_descr(Helix_context c, Helix_string name);
+
+HELIX_API Helix_simplifier Helix_mk_simplifier(Helix_context c, Helix_string name);
+HELIX_API void Helix_simplifier_inc_ref(Helix_context c, Helix_simplifier s);
+HELIX_API void Helix_simplifier_dec_ref(Helix_context c, Helix_simplifier s);
+HELIX_API Helix_simplifier Helix_simplifier_and_then(Helix_context c, Helix_simplifier s1, Helix_simplifier s2);
+HELIX_API Helix_simplifier Helix_simplifier_using_params(Helix_context c, Helix_simplifier s, Helix_params p);
+HELIX_API Helix_string Helix_simplifier_get_help(Helix_context c, Helix_simplifier s);
+HELIX_API Helix_param_descrs Helix_simplifier_get_param_descrs(Helix_context c, Helix_simplifier s);
+HELIX_API Helix_string Helix_simplifier_get_descr(Helix_context c, Helix_string name);
+HELIX_API unsigned Helix_get_num_simplifiers(Helix_context c);
+HELIX_API Helix_string Helix_get_simplifier_name(Helix_context c, unsigned i);
+HELIX_API Helix_solver Helix_solver_add_simplifier(Helix_context c, Helix_solver s, Helix_simplifier simplifier);
 
 #ifdef __cplusplus
 }

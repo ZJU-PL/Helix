@@ -1,5 +1,6 @@
 #include "smtlib2/helix_solver.hpp"
 #include "convert/core_preproc.hpp"
+#include "convert/lambda_lift.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "interpolate/aux_function_remover.hpp"
 #include "interpolate/interpolator.hpp"
@@ -574,6 +575,18 @@ LBool HelixSolver::assert_term(Term* term) {
     return engine_->is_unsat() ? LBool::UNSAT : LBool::UNKNOWN;
 }
 
+void HelixSolver::set_initial_value(Term* var, Term* value) {
+    ensure_logic();
+    if (!var || !value) throw SMTLIBException("initial value requires a variable and a value");
+    if (!var->sort()->real_sort()->equals_sort(value->sort()->real_sort())) {
+        throw SMTLIBException("initial value sort does not match variable sort");
+    }
+    for (auto& [v, x] : initial_values_) {
+        if (v == var) { x = value; return; }
+    }
+    initial_values_.emplace_back(var, value);
+}
+
 LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* const> assumptions) {
     ensure_logic();
     model_.reset();
@@ -642,7 +655,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
                 for (const Sort* ps : fn->param_sorts()) check_sort(check_sort, ps);
                 if (fn->is_defined() && fn->definition()) stk.push_back(fn->definition());
                 for (Term* p : app->parameters()) stk.push_back(p);
-            } else if (t->is_match()) {
+            } else if (t->is_match() || t->is_lambda()) {
                 bad = true;
                 break;
             }
@@ -654,8 +667,14 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         return true;
     };
 
+    auto any_lambda = [&]() -> bool {
+        for (Term* t : assertions_) if (term_contains_lambda(t)) return true;
+        if (has_assumptions) for (Term* t : assumptions) if (term_contains_lambda(t)) return true;
+        return false;
+    };
+
     if ((bv_deferred_ || (assertions_.empty() && has_assumptions && !assumptions.empty())) &&
-        can_use_fast_bv() && all_logic_is_pure_bv()) {
+        can_use_fast_bv() && all_logic_is_pure_bv() && !any_lambda()) {
         bv_unsat_core_active_ = false;
         bv_unsat_assump_active_ = false;
         bv_lrat_active_ = false;
@@ -948,6 +967,15 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             assump_lit_to_term_[l] = a;
         }
         engine_->set_assumptions(std::move(lits));
+    }
+
+    for (const auto& [var, val] : initial_values_) {
+        Term* hint = var->sort()->is_bool_sort() ? var : theory_.mk_eq(var, val);
+        Literal l = clausifier_->to_literal(hint);
+        if (l.is_null()) continue;
+        bool want_true = !var->sort()->is_bool_sort() || val == theory_.true_term();
+        // preferred_sign == true selects the negative polarity of the atom.
+        engine_->set_preferred_sign(l.get_atom(), want_true ? l.is_negated() : !l.is_negated());
     }
 
     engine_->set_completeness(DPLLEngine::COMPLETE);
@@ -1285,6 +1313,20 @@ void HelixSolver::ensure_model_built() {
 }
 
 std::vector<GetValueResult> HelixSolver::get_value(std::span<Term* const> terms) {
+    bool any_lambda = false;
+    for (Term* t : terms) {
+        if (term_contains_lambda(t)) { any_lambda = true; break; }
+    }
+    if (!any_lambda) return get_value_impl(terms);
+    std::vector<Term*> reduced;
+    reduced.reserve(terms.size());
+    for (Term* t : terms) reduced.push_back(beta_reduce_selects(theory_, t));
+    auto res = get_value_impl(reduced);
+    for (size_t i = 0; i < res.size() && i < terms.size(); ++i) res[i].term = terms[i];
+    return res;
+}
+
+std::vector<GetValueResult> HelixSolver::get_value_impl(std::span<Term* const> terms) {
     if (!options_.produce_models() && !options_.model_check_mode()) {
         throw SMTLIBException("Option :produce-models is not enabled");
     }
@@ -1848,6 +1890,7 @@ std::vector<std::vector<Term*>> HelixSolver::find_implied_equality(std::span<Ter
 }
 
 void HelixSolver::reset() {
+    initial_values_.clear();
     assertions_.clear();
     assertion_names_.clear();
     assertion_marks_.clear();

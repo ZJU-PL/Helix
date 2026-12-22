@@ -31,6 +31,7 @@
 namespace helix::api {
 
 class context;
+struct model_ref;
 
 class object {
 public:
@@ -144,6 +145,36 @@ struct parser_context_ref final : public object {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Tactic / probe / simplifier trees (immutable, shared between handles)
+// ---------------------------------------------------------------------------
+struct probe_node;
+struct tactic_node;
+using probe_ptr = std::shared_ptr<const probe_node>;
+using tactic_ptr = std::shared_ptr<const tactic_node>;
+using param_entries = std::vector<std::pair<std::string, param_val>>;
+
+struct probe_node {
+    enum class kind_t : uint8_t { Named, Const, Lt, Gt, Le, Ge, Eq, And, Or, Not };
+    kind_t kind = kind_t::Named;
+    std::string name;
+    double value = 0.0;
+    std::vector<probe_ptr> children;
+};
+
+struct tactic_node {
+    enum class kind_t : uint8_t { Named, AndThen, OrElse, ParOr, ParAndThen, TryFor, When, Cond, Repeat, FailIf, UsingParams };
+    kind_t kind = kind_t::Named;
+    std::string name;
+    std::vector<tactic_ptr> children;
+    probe_ptr probe;
+    unsigned num = 0;
+    param_entries params;
+};
+
+// Ordered constant eliminations (applied in reverse order when converting models).
+using model_converter_defs = std::vector<std::pair<FunctionSymbol*, Term*>>;
+
 struct solver_ref final : public object {
     bool owns_solver = false;
     HelixSolver* solver = nullptr;
@@ -152,6 +183,30 @@ struct solver_ref final : public object {
     uint64_t model_epoch = 1;
     std::vector<std::pair<Term*, Term*>> tracked_assertions; // ctx terms (assertion, track_lit)
     std::vector<size_t> tracked_marks;
+
+    // Recursive-function axioms already asserted into `solver` (ctx symbol, scope level).
+    std::vector<std::pair<FunctionSymbol*, unsigned>> rec_axioms;
+
+    // Cube enumeration state (ctx-level literals).
+    bool cube_active = false;
+    std::vector<std::vector<Term*>> cube_queue;
+    size_t cube_pos = 0;
+    size_t cube_sig_assertions = 0;
+    unsigned cube_sig_level = 0;
+
+    // Transform-then-solve solvers (Helix_mk_solver_from_tactic / Helix_solver_add_simplifier).
+    tactic_ptr pp_tactic;
+    tactic_ptr pp_simplifier;
+    std::unique_ptr<HelixSolver> pp_last;      // solver used by the last check (simplifier mode)
+    model_ref* pp_model = nullptr;      // model of the last satisfiable check (ref held)
+    model_converter_defs pp_mc;                // eliminations performed by the last check
+    Helix_lbool pp_result = HELIX_L_UNDEF;
+    std::string pp_reason;
+    std::vector<Term*> pp_core;                // ctx terms (tactic mode, conservative core)
+    uint64_t pp_epoch = 0;
+    model_converter_defs imported_mc;          // Helix_solver_import_model_converter
+
+    bool is_pp() const noexcept { return static_cast<bool>(pp_tactic) || static_cast<bool>(pp_simplifier); }
 
     solver_ref(context& c, HelixSolver* borrowed);
     solver_ref(context& c, std::unique_ptr<HelixSolver> owned);
@@ -187,6 +242,61 @@ struct model_ref final : public object {
 
     explicit model_ref(context& c) : object(c) {}
     ~model_ref() override;
+};
+
+struct param_descr_entry {
+    std::string name;
+    Helix_param_kind kind = HELIX_PK_INVALID;
+    std::string doc;
+};
+
+struct param_descrs_ref final : public object {
+    std::vector<param_descr_entry> entries;
+    explicit param_descrs_ref(context& c) : object(c) {}
+};
+
+struct goal_ref final : public object {
+    std::vector<Term*> formulas; // ctx terms
+    bool models = true;
+    bool unsat_cores = false;
+    bool proofs = false;
+    unsigned depth = 0;
+    Helix_goal_prec precision = HELIX_GOAL_PRECISE;
+    bool inconsistent = false;
+    model_converter_defs mc;
+    model_ref* base_model = nullptr; // model found by a deciding tactic (ref held)
+    explicit goal_ref(context& c) : object(c) {}
+    ~goal_ref() override;
+    void add(Term* f);
+    void set_base_model(model_ref* m);
+};
+
+struct apply_result_ref final : public object {
+    std::vector<goal_ref*> subgoals; // refs held
+    explicit apply_result_ref(context& c) : object(c) {}
+    ~apply_result_ref() override;
+};
+
+struct tactic_ref final : public object {
+    tactic_ptr node;
+    explicit tactic_ref(context& c, tactic_ptr n) : object(c), node(std::move(n)) {}
+};
+
+struct probe_ref final : public object {
+    probe_ptr node;
+    explicit probe_ref(context& c, probe_ptr n) : object(c), node(std::move(n)) {}
+};
+
+struct simplifier_ref final : public object {
+    tactic_ptr node;
+    explicit simplifier_ref(context& c, tactic_ptr n) : object(c), node(std::move(n)) {}
+};
+
+// Recursive function definition registered with Helix_add_rec_def (ctx terms).
+struct rec_def {
+    bool defined = false;
+    std::vector<TermVariable*> vars;
+    Term* body = nullptr;
 };
 
 // Memoized deep translator between two independent Theory arenas (used for
@@ -273,7 +383,20 @@ public:
 
     uint32_t next_fresh_id() noexcept { return fresh_ctr_++; }
 
+    // Recursive functions (Helix_mk_rec_func_decl / Helix_add_rec_def).
+    rec_def& declare_rec(FunctionSymbol* f) { return rec_defs_[f]; }
+    const rec_def* find_rec(FunctionSymbol* f) const {
+        auto it = rec_defs_.find(f);
+        return it == rec_defs_.end() ? nullptr : &it->second;
+    }
+    bool has_rec_defs() const noexcept { return !rec_defs_.empty(); }
+
+    // Holds a reference on `o` for the lifetime of a borrowed raw pointer when user RC is on.
+    void hold(object* o) { if (o && user_rc_) o->inc_ref(); }
+    void release(object* o) noexcept { if (o && user_rc_ && !destroying_) o->dec_ref(); }
+
 private:
+    std::unordered_map<FunctionSymbol*, rec_def> rec_defs_;
     bool user_rc_ = false;
     bool destroying_ = false;
     std::vector<std::pair<std::string, std::string>> cfg_params_;
@@ -355,6 +478,46 @@ inline Helix_ast_map of_ast_map(ast_map_ref* m) noexcept { return reinterpret_ca
 
 inline parser_context_ref* to_pc(Helix_parser_context pc) noexcept { return reinterpret_cast<parser_context_ref*>(pc); }
 inline Helix_parser_context of_pc(parser_context_ref* pc) noexcept { return reinterpret_cast<Helix_parser_context>(pc); }
+
+inline param_descrs_ref* to_pd(Helix_param_descrs p) noexcept { return reinterpret_cast<param_descrs_ref*>(p); }
+inline Helix_param_descrs of_pd(param_descrs_ref* p) noexcept { return reinterpret_cast<Helix_param_descrs>(p); }
+inline goal_ref* to_goal(Helix_goal g) noexcept { return reinterpret_cast<goal_ref*>(g); }
+inline Helix_goal of_goal(goal_ref* g) noexcept { return reinterpret_cast<Helix_goal>(g); }
+inline apply_result_ref* to_ar(Helix_apply_result r) noexcept { return reinterpret_cast<apply_result_ref*>(r); }
+inline Helix_apply_result of_ar(apply_result_ref* r) noexcept { return reinterpret_cast<Helix_apply_result>(r); }
+inline tactic_ref* to_tactic(Helix_tactic t) noexcept { return reinterpret_cast<tactic_ref*>(t); }
+inline Helix_tactic of_tactic(tactic_ref* t) noexcept { return reinterpret_cast<Helix_tactic>(t); }
+inline probe_ref* to_probe(Helix_probe p) noexcept { return reinterpret_cast<probe_ref*>(p); }
+inline Helix_probe of_probe(probe_ref* p) noexcept { return reinterpret_cast<Helix_probe>(p); }
+inline simplifier_ref* to_simp(Helix_simplifier s) noexcept { return reinterpret_cast<simplifier_ref*>(s); }
+inline Helix_simplifier of_simp(simplifier_ref* s) noexcept { return reinterpret_cast<Helix_simplifier>(s); }
+
+// ---------------------------------------------------------------------------
+// Cross-module helpers (defined in api_solver.cpp / api_ext.cpp / api_tactic.cpp)
+// ---------------------------------------------------------------------------
+Term* ctx_to_solver_term(context* ctx, solver_ref* sr, Term* t);
+Term* solver_to_ctx_term(context* ctx, solver_ref* sr, Term* t);
+ast_vector_ref* wrap_term_vec(context* ctx, const std::vector<Term*>& terms);
+Term* eval_snapshot(Theory& th, const model_ref& mr, Term* t, bool completion, bool& ok);
+// Snapshot the current model of `hs` into a fresh, solver-independent model_ref (ctx terms).
+model_ref* snapshot_model(context* ctx, HelixSolver& hs, bool translate);
+model_ref* copy_model(context* ctx, const model_ref& src);
+void model_set_const(model_ref& m, FunctionSymbol* f, Term* v);
+// Applies `mc` (reverse order) on top of `base` (may be null) and returns a fresh model.
+model_ref* convert_model(context* ctx, const model_ref* base, const model_converter_defs& mc);
+// Asserts definitional axioms of recursive functions occurring in `t` (ctx term) into `sr`.
+void ensure_rec_axioms(context* ctx, solver_ref* sr, Term* t);
+void drop_rec_axioms_above(solver_ref* sr, unsigned level);
+bool term_uses_rec_fun(const context* ctx, Term* t);
+// DIMACS rendering of a set of (ctx) formulas via Tseitin encoding.
+std::string formulas_to_dimacs(context* ctx, const std::vector<Term*>& fmls, bool include_names);
+// Parameter descriptors.
+param_descrs_ref* mk_solver_param_descrs(context* ctx);
+param_descrs_ref* mk_simplify_param_descrs(context* ctx);
+bool validate_params(context* ctx, const param_entries& entries, const param_descrs_ref& d);
+// Transform-then-solve solver hooks (api_tactic.cpp).
+Helix_lbool pp_solver_check(context* ctx, solver_ref* sr, const std::vector<Term*>& assumptions);
+void pp_solver_reset_results(solver_ref* sr);
 
 inline Term* get_term(Helix_context c, Helix_ast a) {
     if (!a) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null ast"); return nullptr; }
