@@ -3654,13 +3654,6 @@ class Solver(HelixPPObject):
         _hx_assert(isinstance(other, Solver), "Solver expected")
         Helix_solver_import_model_converter(self.ctx.ref(), other.solver, self.solver)
 
-    def add_simplifier(self, simplifier):
-        """Return a new `Solver` that applies `simplifier` before solving."""
-        if isinstance(simplifier, str):
-            simplifier = Simplifier(simplifier, self.ctx)
-        _hx_assert(isinstance(simplifier, Simplifier), "Simplifier expected")
-        return Solver(Helix_solver_add_simplifier(self.ctx.ref(), self.solver, simplifier.simplifier), self.ctx)
-
     def interrupt(self):
         """Interrupt a running `check()` on this solver (thread-safe)."""
         if self.solver is not None:
@@ -3826,7 +3819,7 @@ def SimpleSolver(ctx=None, logFile=None):
 
 
 # =========================================================================
-# Goals, ApplyResult, Simplifiers, Tactics & Probes
+# Goals, ApplyResult, Tactics & Probes
 # =========================================================================
 
 
@@ -3931,7 +3924,10 @@ class Goal(HelixPPObject):
         return self.translate(self.ctx)
 
     def simplify(self, *arguments, **keywords):
-        return Tactic("simplify", self.ctx)(self, *arguments, **keywords)[0]
+        ng = Goal(ctx=self.ctx)
+        for i in range(len(self)):
+            ng.add(simplify(self[i], *arguments, **keywords))
+        return ng
 
     def as_expr(self):
         sz = len(self)
@@ -3997,74 +3993,8 @@ class ApplyResult(HelixPPObject):
         return Or([self[i].as_expr() for i in range(sz)])
 
 
-def num_simplifiers(ctx=None) -> int:
-    return int(Helix_get_num_simplifiers(_get_ctx(ctx).ref()))
-
-
-def simplifier_name(i, ctx=None) -> str:
-    return Helix_get_simplifier_name(_get_ctx(ctx).ref(), i)
-
-
-def simplifier_description(name, ctx=None) -> str:
-    return Helix_simplifier_get_descr(_get_ctx(ctx).ref(), str(name))
-
-
-def simplifiers(ctx=None):
-    """Return a list of all available simplifier names."""
-    c = _get_ctx(ctx)
-    return [Helix_get_simplifier_name(c.ref(), i) for i in range(Helix_get_num_simplifiers(c.ref()))]
-
-
-class Simplifier:
-    """Preprocessing simplifier pipeline attached to a Solver."""
-
-    def __init__(self, simplifier, ctx=None):
-        self.ctx = _get_ctx(ctx)
-        self.simplifier = None
-        if isinstance(simplifier, SimplifierObj):
-            self.simplifier = simplifier
-        elif isinstance(simplifier, (list, tuple)):
-            _hx_assert(len(simplifier) > 0, "Non-empty list of simplifiers expected")
-            simps = [s if isinstance(s, Simplifier) else Simplifier(s, self.ctx) for s in simplifier]
-            cur = simps[0]
-            for s in simps[1:]:
-                cur = Simplifier(Helix_simplifier_and_then(self.ctx.ref(), cur.simplifier, s.simplifier), self.ctx)
-            self.simplifier = cur.simplifier
-        else:
-            _hx_assert(isinstance(simplifier, str), "Simplifier name expected")
-            self.simplifier = Helix_mk_simplifier(self.ctx.ref(), simplifier)
-        Helix_simplifier_inc_ref(self.ctx.ref(), self.simplifier)
-
-    def __deepcopy__(self, memo=None):
-        return Simplifier(self.simplifier, self.ctx)
-
-    def __del__(self):
-        if (
-            getattr(self, "ctx", None) is not None
-            and self.ctx.ref() is not None
-            and self.simplifier is not None
-            and Helix_simplifier_dec_ref is not None
-        ):
-            Helix_simplifier_dec_ref(self.ctx.ref(), self.simplifier)
-            self.simplifier = None
-
-    def using_params(self, *args, **keys):
-        p = args2params(args, keys, self.ctx)
-        return Simplifier(Helix_simplifier_using_params(self.ctx.ref(), self.simplifier, p.params), self.ctx)
-
-    def add(self, solver):
-        _hx_assert(isinstance(solver, Solver), "Solver expected")
-        return Solver(Helix_solver_add_simplifier(self.ctx.ref(), solver.solver, self.simplifier), self.ctx)
-
-    def help(self):
-        print(Helix_simplifier_get_help(self.ctx.ref(), self.simplifier))
-
-    def param_descrs(self):
-        return ParamDescrsRef(Helix_simplifier_get_param_descrs(self.ctx.ref(), self.simplifier), self.ctx)
-
-
 class Tactic:
-    """Goal-transforming tactic (composable via `Then`, `OrElse`, `Repeat`, `With`, etc.)."""
+    """End-to-end solving tactic (composable via `OrElse`, `ParOr`, `TryFor`, `Cond`, `When`, `With`)."""
 
     def __init__(self, tactic, ctx=None):
         self.ctx = _get_ctx(ctx)
@@ -4122,33 +4052,11 @@ def _to_tactic(t, ctx=None):
     return t if isinstance(t, Tactic) else Tactic(t, ctx)
 
 
-def _and_then(t1, t2, ctx=None):
-    t1 = _to_tactic(t1, ctx)
-    t2 = _to_tactic(t2, t1.ctx)
-    _hx_assert(t1.ctx == t2.ctx, "Context mismatch")
-    return Tactic(Helix_tactic_and_then(t1.ctx.ref(), t1.tactic, t2.tactic), t1.ctx)
-
-
 def _or_else(t1, t2, ctx=None):
     t1 = _to_tactic(t1, ctx)
     t2 = _to_tactic(t2, t1.ctx)
     _hx_assert(t1.ctx == t2.ctx, "Context mismatch")
     return Tactic(Helix_tactic_or_else(t1.ctx.ref(), t1.tactic, t2.tactic), t1.ctx)
-
-
-def AndThen(*ts, **ks):
-    """Sequential tactic composition `t1 ; t2 ; ...`."""
-    _hx_assert(len(ts) >= 2, "At least two tactics expected")
-    ctx = ks.get("ctx", None)
-    r = _to_tactic(ts[0], ctx)
-    for t in ts[1:]:
-        r = _and_then(r, t, r.ctx)
-    return r
-
-
-def Then(*ts, **ks):
-    """Shorthand for `AndThen(*ts, **ks)`."""
-    return AndThen(*ts, **ks)
 
 
 def OrElse(*ts, **ks):
@@ -4176,17 +4084,6 @@ def ParOr(*ts, **ks):
     return Tactic(Helix_tactic_par_or(ctx.ref(), len(ts_list), arr), ctx)
 
 
-def ParThen(t1, t2, ctx=None):
-    t1 = _to_tactic(t1, ctx)
-    t2 = _to_tactic(t2, t1.ctx)
-    _hx_assert(t1.ctx == t2.ctx, "Context mismatch")
-    return Tactic(Helix_tactic_par_and_then(t1.ctx.ref(), t1.tactic, t2.tactic), t1.ctx)
-
-
-def ParAndThen(t1, t2, ctx=None):
-    return ParThen(t1, t2, ctx)
-
-
 def With(t, *args, **keys):
     ctx = keys.pop("ctx", None)
     t = _to_tactic(t, ctx)
@@ -4197,11 +4094,6 @@ def With(t, *args, **keys):
 def WithParams(t, p):
     t = _to_tactic(t, p.ctx)
     return Tactic(Helix_tactic_using_params(t.ctx.ref(), t.tactic, p.params), t.ctx)
-
-
-def Repeat(t, max=4294967295, ctx=None):
-    t = _to_tactic(t, ctx)
-    return Tactic(Helix_tactic_repeat(t.ctx.ref(), t.tactic, max), t.ctx)
 
 
 def TryFor(t, ms, ctx=None):

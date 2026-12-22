@@ -51,7 +51,6 @@ TYPE_MAP = {
     "Helix_tactic": "TacticObj",
     "Helix_probe": "ProbeObj",
     "Helix_apply_result": "ApplyResultObj",
-    "Helix_simplifier": "SimplifierObj",
     "Helix_error_handler": "_error_handler_type",
 }
 

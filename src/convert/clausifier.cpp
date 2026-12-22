@@ -1513,7 +1513,7 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
     std::string_view name = fn->name();
 
     // Non-boolean term ITE: introduce fresh proxy variable p with c => p=then, !c => p=else
-    if (name == smtlib::ITE && !t->sort()->is_bool_sort()) {
+    if (!fn->is_uninterpreted() && name == smtlib::ITE && !t->sort()->is_bool_sort() && app->num_params() == 3) {
         if (auto it = ite_proxy_map_.find(t); it != ite_proxy_map_.end()) {
             return it->second;
         }
@@ -1623,7 +1623,7 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
         Term* cur = changed ? th_.term(fn, nps) : t;
 
         // Normalize special integer/real operators via defining axioms
-        if (name == smtlib::ABS && nps.size() == 1) {
+        if (!fn->is_uninterpreted() && name == smtlib::ABS && nps.size() == 1) {
             if (auto it = arith_aux_map_.find(cur); it != arith_aux_map_.end()) return it->second;
             Term* a = nps[0];
             if (a->is_constant()) {
@@ -2118,10 +2118,10 @@ CCTerm* Clausifier::create_cc_term(Term* t, const SourceAnnotation* source) {
         }
         CCAppTerm* c = cc_.create_app_term(flat, fn, std::move(arg_ccs));
 
-        if (name == smtlib::SELECT) arr_.register_select(c);
-        else if (name == smtlib::STORE) arr_.register_store(c);
-        else if (name == smtlib::DIFF && app->num_params() == 2) arr_.register_diff(c);
-        else if (name == smtlib::CONST_SYM && flat->sort()->is_array_sort()) arr_.register_const(c);
+        if (!fn->is_uninterpreted() && name == smtlib::SELECT && app->num_params() == 2) arr_.register_select(c);
+        else if (!fn->is_uninterpreted() && name == smtlib::STORE && app->num_params() == 3) arr_.register_store(c);
+        else if (!fn->is_uninterpreted() && name == smtlib::DIFF && app->num_params() == 2) arr_.register_diff(c);
+        else if (!fn->is_uninterpreted() && name == smtlib::CONST_SYM && app->num_params() == 1 && flat->sort()->is_array_sort()) arr_.register_const(c);
         else if (fn->is_constructor()) dt_.register_constructor(c);
         else if (fn->is_selector()) dt_.register_selector(c);
         else if (fn->is_tester() && !fn->indices().empty()) dt_.register_tester(c, fn->indices()[0]);
@@ -2382,6 +2382,9 @@ void Clausifier::define_proxy(Literal p, Term* f, bool need_pos, bool need_neg,
     if (do_neg) flags |= 2u;
 
     auto* app = f->as_app();
+    if (app->function()->is_uninterpreted() && !app->function()->is_tester()) {
+        return;
+    }
     std::string_view name = app->function()->name();
     auto ps = app->parameters();
 
@@ -2436,7 +2439,7 @@ void Clausifier::define_proxy(Literal p, Term* f, bool need_pos, bool need_neg,
                 }
             }
         }
-    } else if (name == smtlib::IMPLIES) {
+    } else if (name == smtlib::IMPLIES && ps.size() >= 2) {
         // Right-associative: (=> a1 a2 ... an) = (or (not a1) ... (not a_{n-1}) an)
         std::vector<Literal> sub_lits;
         std::vector<Term*> raw_subs;
@@ -2470,7 +2473,7 @@ void Clausifier::define_proxy(Literal p, Term* f, bool need_pos, bool need_neg,
                 }
             }
         }
-    } else if (name == smtlib::XOR) {
+    } else if (name == smtlib::XOR && !ps.empty()) {
         Literal acc = get_literal(ps[0], true, true, source);
         Term* acc_term = ps[0];
         for (size_t i = 1; i < ps.size(); ++i) {
@@ -2770,6 +2773,9 @@ Literal Clausifier::get_literal(Term* f, bool need_pos, bool need_neg, const Sou
     }
 
     auto* app = f->as_app();
+    if (app->function()->is_uninterpreted() && !app->function()->is_tester()) {
+        return encode_predicate_app(f, source);
+    }
     std::string_view name = app->function()->name();
     auto ps = app->parameters();
 
@@ -2917,393 +2923,421 @@ Literal Clausifier::get_literal(Term* f, bool need_pos, bool need_neg, const Sou
 }
 
 void Clausifier::assert_pos(Term* f, const SourceAnnotation* source, Term* pf) {
-    if (f == th_.true_term()) return;
-    if (f == th_.false_term()) {
-        Term* raw1[1] = {f};
-        add_clause({}, source, f, pf, raw1);
-        return;
-    }
-    if (f->is_quantified()) {
-        auto* q = f->as_quant();
-        auto fvs = q->subformula()->free_vars();
-        bool any_used = false;
-        for (TermVariable* bv : q->variables()) {
-            for (TermVariable* fv : fvs) {
-                if (bv == fv) { any_used = true; break; }
-            }
-            if (any_used) break;
-        }
-        if (!any_used) {
-            Term* sub_pf = nullptr;
-            if (pf) {
-                ProofTracker pt(th_, true);
-                ResoluteRule r = q->is_forall() ? ResoluteRule::FORALL_MINUS : ResoluteRule::EXISTS_MINUS;
-                sub_pf = pt.resolve(f, pf, pt.axiom(r, std::array<Term*, 2>{mk_raw_not(f), q->subformula()}));
-            }
-            assert_pos(q->subformula(), source, sub_pf);
-            return;
-        }
-        if (q->is_exists()) {
-            Term* sk = skolemize(q, true, source);
-            Term* sk_pf = nullptr;
-            if (pf) {
-                ProofTracker pt(th_, true);
-                sk_pf = pt.resolve(f, pf, pt.axiom(ResoluteRule::EXISTS_MINUS,
-                                                   std::array<Term*, 2>{mk_raw_not(f), sk}));
-            }
-            assert_pos(sk, source, sk_pf);
-            return;
-        }
-        saw_incomplete_ = true;
-        if (th_.logic().is_bit_vector()) saw_nonquant_incomplete_ = true;
-        if (quant_) {
-            std::vector<std::vector<Term*>> pats;
-            if (pattern_map_) {
-                if (auto pit = pattern_map_->find(f); pit != pattern_map_->end()) pats = pit->second;
-            }
-            quant_->register_quantified(true_lit_, q, true, pats, source, pf);
-        }
-        return;
-    }
-    if (f->is_application()) {
-        auto* app = f->as_app();
-        std::string_view name = app->function()->name();
-        auto ps = app->parameters();
-        if (name == smtlib::NOT && ps.size() == 1) {
-            assert_neg(ps[0], source, pf);
-            return;
-        }
-        if (name == smtlib::AND) {
-            for (Term* sub : ps) {
-                Term* sub_pf = pf ? mk_res_step(f, pf, mk_res_axiom(ResoluteRule::AND_MINUS, {mk_raw_not(f), sub})) : nullptr;
-                assert_pos(sub, source, sub_pf);
-            }
-            return;
-        }
-        if (name == smtlib::OR) {
-            if (!engine_.is_proof_generation_enabled()) {
-                Term* factored = factor_common_conjuncts(th_, f);
-                if (factored != f) {
-                    assert_pos(factored, source);
-                    return;
-                }
-            }
-            std::vector<Literal> cl;
-            cl.reserve(ps.size());
-            std::vector<Term*> raw_lits;
-            if (pf) raw_lits.reserve(ps.size());
-            for (Term* sub : ps) {
-                cl.push_back(get_literal(sub, true, false, source));
-                if (pf) raw_lits.push_back(sub);
-            }
-            Term* cl_pf = nullptr;
-            if (pf && !raw_lits.empty()) {
-                std::vector<Term*> ax{mk_raw_not(f)};
-                ax.insert(ax.end(), raw_lits.begin(), raw_lits.end());
-                cl_pf = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::OR_MINUS, ax));
-            }
-            add_clause(std::move(cl), source, f, cl_pf, raw_lits);
-            return;
-        }
-        if (name == smtlib::IMPLIES) {
-            std::vector<Literal> cl;
-            cl.reserve(ps.size());
-            std::vector<Term*> raw_lits;
-            if (pf) raw_lits.reserve(ps.size());
-            for (size_t i = 0; i + 1 < ps.size(); ++i) {
-                cl.push_back(get_literal(ps[i], false, true, source).negate());
-                if (pf) raw_lits.push_back(mk_raw_not(ps[i]));
-            }
-            cl.push_back(get_literal(ps.back(), true, false, source));
-            Term* cl_pf = nullptr;
-            if (pf) {
-                raw_lits.push_back(ps.back());
-                std::vector<Term*> ax{mk_raw_not(f)};
-                ax.insert(ax.end(), raw_lits.begin(), raw_lits.end());
-                cl_pf = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IMP_MINUS, ax));
-            }
-            add_clause(std::move(cl), source, f, cl_pf, raw_lits);
-            return;
-        }
-        if (name == smtlib::EQUALS && ps.size() >= 2 && ps[0]->sort()->is_bool_sort()) {
-            for (size_t i = 0; i + 1 < ps.size(); ++i) {
-                Literal la = get_literal(ps[i], true, true, source);
-                Literal lb = get_literal(ps[i + 1], true, true, source);
-                if (pf) {
-                    Term* n0 = mk_raw_not(ps[i]);
-                    Term* n1 = mk_raw_not(ps[i + 1]);
-                    Term* r1[2] = {n0, ps[i + 1]};
-                    Term* r2[2] = {ps[i], n1};
-                    Term* pf1 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IFF_MINUS1, {mk_raw_not(f), n0, ps[i + 1]}));
-                    Term* pf2 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IFF_MINUS2, {mk_raw_not(f), ps[i], n1}));
-                    add_clause({la.negate(), lb}, source, f, pf1, r1);
-                    add_clause({la, lb.negate()}, source, f, pf2, r2);
-                } else {
-                    add_clause({la.negate(), lb}, source, f);
-                    add_clause({la, lb.negate()}, source, f);
-                }
-                bool a_cc = ps[i]->is_application() && (ps[i]->as_app()->function()->name() == smtlib::SELECT || ps[i]->as_app()->function()->is_uninterpreted());
-                bool b_cc = ps[i + 1]->is_application() && (ps[i + 1]->as_app()->function()->name() == smtlib::SELECT || ps[i + 1]->as_app()->function()->is_uninterpreted());
-                if (a_cc || b_cc) {
-                    CCTerm* ca = create_cc_term(ps[i], source);
-                    CCTerm* cb = create_cc_term(ps[i + 1], source);
-                    CCEquality* ceq = cc_.create_equality(ca, cb, th_.mk_eq(ca->flat_term(), cb->flat_term()));
-                    if (ceq) {
-                        Term* raw_eq = mk_raw_eq(ps[i], ps[i + 1]);
-                        Term* eq_pf = pf ? mk_res_step(f, pf, mk_res_axiom(ResoluteRule::EQ_MINUS, {mk_raw_not(f), raw_eq})) : nullptr;
-                        Term* r1[1] = {raw_eq};
-                        add_clause({ceq->get_pos_lit()}, source, f, eq_pf, eq_pf ? std::span<Term* const>(r1, 1) : std::span<Term* const>{});
-                    }
-                }
-            }
-            return;
-        }
-        if (name == smtlib::EQUALS && ps.size() > 2) {
-            for (size_t i = 0; i + 1 < ps.size(); ++i) {
-                Term* raw_eq = mk_raw_eq(ps[i], ps[i + 1]);
-                Term* eq_pf = pf ? mk_res_step(f, pf, mk_res_axiom(ResoluteRule::EQ_MINUS, {mk_raw_not(f), raw_eq})) : nullptr;
-                Term* r1[1] = {raw_eq};
-                add_clause({encode_eq(ps[i], ps[i + 1], source)}, source, f, eq_pf,
-                           eq_pf ? std::span<Term* const>(r1, 1) : std::span<Term* const>{});
-            }
-            return;
-        }
-        if (name == smtlib::DISTINCT && ps.size() >= 2) {
-            for (size_t i = 0; i < ps.size(); ++i) {
-                for (size_t j = i + 1; j < ps.size(); ++j) {
-                    if (pf) {
-                        Term* neq = mk_raw_not(mk_raw_eq(ps[i], ps[j]));
-                        Term* r1[1] = {neq};
-                        Term* pf_ij = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::DISTINCT_MINUS, {mk_raw_not(f), neq}));
-                        add_clause({encode_eq(ps[i], ps[j], source).negate()}, source, f, pf_ij, r1);
-                    } else {
-                        add_clause({encode_eq(ps[i], ps[j], source).negate()}, source, f);
-                    }
-                }
-            }
-            return;
-        }
-        if ((name == smtlib::LEQ || name == smtlib::LT || name == smtlib::GEQ || name == smtlib::GT) && ps.size() > 2) {
-            std::vector<Term*> cmp_terms;
-            if (pf) {
-                cmp_terms.reserve(ps.size() - 1);
-                for (size_t i = 0; i + 1 < ps.size(); ++i) cmp_terms.push_back(th_.term(app->function(), ps[i], ps[i + 1]));
-            }
-            Term* conj = pf ? th_.term(th_.and_fun(), cmp_terms) : nullptr;
-            Term* conj_pf = nullptr;
-            if (pf) {
-                Term* eq_fc = mk_raw_eq(f, conj);
-                Term* exp_pf = mk_res_axiom(ResoluteRule::EXPAND, {eq_fc});
-                Term* iff_ax = mk_res_axiom(ResoluteRule::IFF_MINUS1, {mk_raw_not(eq_fc), mk_raw_not(f), conj});
-                conj_pf = mk_res_step(f, pf, mk_res_step(eq_fc, exp_pf, iff_ax));
-            }
-            for (size_t i = 0; i + 1 < ps.size(); ++i) {
-                if (pf) {
-                    Term* and_ax = mk_res_axiom(ResoluteRule::AND_MINUS, {mk_raw_not(conj), cmp_terms[i]});
-                    Term* pf_i = mk_res_step(conj, conj_pf, and_ax);
-                    Term* r1[1] = {cmp_terms[i]};
-                    add_clause({encode_ineq(name, ps[i], ps[i + 1], source)}, source, f, pf_i, r1);
-                } else {
-                    add_clause({encode_ineq(name, ps[i], ps[i + 1], source)}, source, f);
-                }
-            }
-            return;
-        }
-        if (name == smtlib::ITE && ps.size() == 3) {
-            Literal c = get_literal(ps[0], true, true, source);
-            Literal t = get_literal(ps[1], true, false, source);
-            Literal e = get_literal(ps[2], true, false, source);
-            if (pf) {
-                Term* nc = mk_raw_not(ps[0]);
-                Term* r1[2] = {nc, ps[1]};
-                Term* r2[2] = {ps[0], ps[2]};
-                Term* pf1 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::ITE1, {mk_raw_not(f), nc, ps[1]}));
-                Term* pf2 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::ITE2, {mk_raw_not(f), ps[0], ps[2]}));
-                add_clause({c.negate(), t}, source, f, pf1, r1);
-                add_clause({c, e}, source, f, pf2, r2);
-            } else {
-                add_clause({c.negate(), t}, source, f);
-                add_clause({c, e}, source, f);
-            }
-            return;
-        }
-        if (name == smtlib::XOR && ps.size() == 2) {
-            Literal la = get_literal(ps[0], true, true, source);
-            Literal lb = get_literal(ps[1], true, true, source);
-            if (pf) {
-                Term* n0 = mk_raw_not(ps[0]);
-                Term* n1 = mk_raw_not(ps[1]);
-                Term* r1[2] = {n0, n1};
-                Term* r2[2] = {ps[0], ps[1]};
-                Term* pf1 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::XOR_MINUS, {mk_raw_not(f), n0, n1}));
-                Term* pf2 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::XOR_MINUS, {mk_raw_not(f), ps[0], ps[1]}));
-                add_clause({la.negate(), lb.negate()}, source, f, pf1, r1);
-                add_clause({la, lb}, source, f, pf2, r2);
-            } else {
-                add_clause({la.negate(), lb.negate()}, source, f);
-                add_clause({la, lb}, source, f);
-            }
-            return;
-        }
-    }
-    Literal lit = get_literal(f, true, false, source);
-    Term* raw1[1] = {f};
-    add_clause({lit}, source, f, pf, raw1);
+    assert_worklist(f, true, source, pf);
 }
 
 void Clausifier::assert_neg(Term* f, const SourceAnnotation* source, Term* pf) {
-    if (f == th_.false_term()) return;
-    if (f == th_.true_term()) {
-        Term* raw1[1] = {mk_raw_not(f)};
-        add_clause({}, source, f, pf, raw1);
-        return;
-    }
-    if (f->is_quantified()) {
-        auto* q = f->as_quant();
-        auto fvs = q->subformula()->free_vars();
-        bool any_used = false;
-        for (TermVariable* bv : q->variables()) {
-            for (TermVariable* fv : fvs) {
-                if (bv == fv) { any_used = true; break; }
+    assert_worklist(f, false, source, pf);
+}
+
+void Clausifier::assert_worklist(Term* root, bool root_pos, const SourceAnnotation* source, Term* root_pf) {
+    struct WorkItem {
+        Term* f;
+        Term* pf;
+        bool pos;
+    };
+    std::vector<WorkItem> stack;
+    stack.push_back({root, root_pf, root_pos});
+
+    while (!stack.empty()) {
+        const WorkItem cur = stack.back();
+        stack.pop_back();
+        Term* f = cur.f;
+        Term* pf = cur.pf;
+
+        if (cur.pos) {
+            if (f == th_.true_term()) continue;
+            if (f == th_.false_term()) {
+                Term* raw1[1] = {f};
+                add_clause({}, source, f, pf, raw1);
+                continue;
             }
-            if (any_used) break;
-        }
-        if (!any_used) {
-            Term* sub_pf = nullptr;
-            if (pf) {
-                ProofTracker pt(th_, true);
-                ResoluteRule r = q->is_exists() ? ResoluteRule::EXISTS_PLUS : ResoluteRule::FORALL_PLUS;
-                sub_pf = pt.resolve(f, pf, pt.axiom(r, std::array<Term*, 2>{f, mk_raw_not(q->subformula())}));
+            if (f->is_quantified()) {
+                auto* q = f->as_quant();
+                auto fvs = q->subformula()->free_vars();
+                bool any_used = false;
+                for (TermVariable* bv : q->variables()) {
+                    for (TermVariable* fv : fvs) {
+                        if (bv == fv) { any_used = true; break; }
+                    }
+                    if (any_used) break;
+                }
+                if (!any_used) {
+                    Term* sub_pf = nullptr;
+                    if (pf) {
+                        ProofTracker pt(th_, true);
+                        ResoluteRule r = q->is_forall() ? ResoluteRule::FORALL_MINUS : ResoluteRule::EXISTS_MINUS;
+                        sub_pf = pt.resolve(f, pf, pt.axiom(r, std::array<Term*, 2>{mk_raw_not(f), q->subformula()}));
+                    }
+                    stack.push_back({q->subformula(), sub_pf, true});
+                    continue;
+                }
+                if (q->is_exists()) {
+                    Term* sk = skolemize(q, true, source);
+                    Term* sk_pf = nullptr;
+                    if (pf) {
+                        ProofTracker pt(th_, true);
+                        sk_pf = pt.resolve(f, pf, pt.axiom(ResoluteRule::EXISTS_MINUS,
+                                                           std::array<Term*, 2>{mk_raw_not(f), sk}));
+                    }
+                    stack.push_back({sk, sk_pf, true});
+                    continue;
+                }
+                saw_incomplete_ = true;
+                if (th_.logic().is_bit_vector()) saw_nonquant_incomplete_ = true;
+                if (quant_) {
+                    std::vector<std::vector<Term*>> pats;
+                    if (pattern_map_) {
+                        if (auto pit = pattern_map_->find(f); pit != pattern_map_->end()) pats = pit->second;
+                    }
+                    quant_->register_quantified(true_lit_, q, true, pats, source, pf);
+                }
+                continue;
             }
-            assert_neg(q->subformula(), source, sub_pf);
-            return;
-        }
-        if (q->is_forall()) {
-            Term* sk = skolemize(q, false, source);
-            Term* sk_pf = nullptr;
-            if (pf) {
-                ProofTracker pt(th_, true);
-                sk_pf = pt.resolve(f, pf, pt.axiom(ResoluteRule::FORALL_PLUS,
-                                                   std::array<Term*, 2>{f, sk}));
-            }
-            assert_pos(sk, source, sk_pf);
-            return;
-        }
-        saw_incomplete_ = true;
-        if (th_.logic().is_bit_vector()) saw_nonquant_incomplete_ = true;
-        if (quant_) {
-            std::vector<std::vector<Term*>> pats;
-            if (pattern_map_) {
-                if (auto pit = pattern_map_->find(f); pit != pattern_map_->end()) pats = pit->second;
-            }
-            quant_->register_quantified(true_lit_, q, false, pats, source, pf);
-        }
-        return;
-    }
-    if (f->is_application()) {
-        auto* app = f->as_app();
-        std::string_view name = app->function()->name();
-        auto ps = app->parameters();
-        if (name == smtlib::NOT && ps.size() == 1) {
-            Term* inner_pf = nullptr;
-            if (pf) {
-                Term* outer = mk_raw_not(f);
-                inner_pf = mk_res_step(outer, pf, mk_res_axiom(ResoluteRule::NOT_MINUS, {mk_raw_not(outer), ps[0]}));
-            }
-            assert_pos(ps[0], source, inner_pf);
-            return;
-        }
-        if (name == smtlib::OR) {
-            for (Term* sub : ps) {
-                Term* sub_pf = pf ? mk_res_step(f, pf, mk_res_axiom(ResoluteRule::OR_PLUS, {f, mk_raw_not(sub)})) : nullptr;
-                assert_neg(sub, source, sub_pf);
-            }
-            return;
-        }
-        if (name == smtlib::AND) {
-            std::vector<Literal> cl;
-            cl.reserve(ps.size());
-            std::vector<Term*> raw_lits;
-            if (pf) raw_lits.reserve(ps.size());
-            for (Term* sub : ps) {
-                cl.push_back(get_literal(sub, false, true, source).negate());
-                if (pf) raw_lits.push_back(mk_raw_not(sub));
-            }
-            Term* cl_pf = nullptr;
-            if (pf && !raw_lits.empty()) {
-                std::vector<Term*> ax{f};
-                ax.insert(ax.end(), raw_lits.begin(), raw_lits.end());
-                cl_pf = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::AND_PLUS, ax));
-            }
-            add_clause(std::move(cl), source, f, cl_pf, raw_lits);
-            return;
-        }
-        if (name == smtlib::IMPLIES) {
-            for (size_t i = 0; i + 1 < ps.size(); ++i) {
-                Term* sub_pf = pf
-                    ? mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IMP_PLUS, {f, ps[i]}))
-                    : nullptr;
-                assert_pos(ps[i], source, sub_pf);
-            }
-            Term* last_pf = pf
-                ? mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IMP_PLUS, {f, mk_raw_not(ps.back())}))
-                : nullptr;
-            assert_neg(ps.back(), source, last_pf);
-            return;
-        }
-        if (name == smtlib::EQUALS && ps.size() == 2 && ps[0]->sort()->is_bool_sort()) {
-            Literal la = get_literal(ps[0], true, true, source);
-            Literal lb = get_literal(ps[1], true, true, source);
-            if (pf) {
-                Term* n0 = mk_raw_not(ps[0]);
-                Term* n1 = mk_raw_not(ps[1]);
-                Term* r1[2] = {n0, n1};
-                Term* r2[2] = {ps[0], ps[1]};
-                Term* pf1 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IFF_PLUS1, {f, n0, n1}));
-                Term* pf2 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IFF_PLUS2, {f, ps[0], ps[1]}));
-                add_clause({la.negate(), lb.negate()}, source, f, pf1, r1);
-                add_clause({la, lb}, source, f, pf2, r2);
-            } else {
-                add_clause({la.negate(), lb.negate()}, source, f);
-                add_clause({la, lb}, source, f);
-            }
-            bool a_cc = ps[0]->is_application() && (ps[0]->as_app()->function()->name() == smtlib::SELECT || ps[0]->as_app()->function()->is_uninterpreted());
-            bool b_cc = ps[1]->is_application() && (ps[1]->as_app()->function()->name() == smtlib::SELECT || ps[1]->as_app()->function()->is_uninterpreted());
-            if (a_cc || b_cc) {
-                CCTerm* ca = create_cc_term(ps[0], source);
-                CCTerm* cb = create_cc_term(ps[1], source);
-                CCEquality* ceq = cc_.create_equality(ca, cb, th_.mk_eq(ca->flat_term(), cb->flat_term()));
-                if (ceq) {
-                    Term* r1[1] = {mk_raw_not(f)};
-                    add_clause({ceq->get_neg_lit()}, source, f, pf, pf ? std::span<Term* const>(r1, 1) : std::span<Term* const>{});
+            if (f->is_application() && !f->as_app()->function()->is_uninterpreted()) {
+                auto* app = f->as_app();
+                std::string_view name = app->function()->name();
+                auto ps = app->parameters();
+                if (name == smtlib::NOT && ps.size() == 1) {
+                    stack.push_back({ps[0], pf, false});
+                    continue;
+                }
+                if (name == smtlib::AND) {
+                    for (size_t i = ps.size(); i-- > 0;) {
+                        Term* sub = ps[i];
+                        Term* sub_pf = pf ? mk_res_step(f, pf, mk_res_axiom(ResoluteRule::AND_MINUS, {mk_raw_not(f), sub})) : nullptr;
+                        stack.push_back({sub, sub_pf, true});
+                    }
+                    continue;
+                }
+                if (name == smtlib::OR) {
+                    if (!engine_.is_proof_generation_enabled()) {
+                        Term* factored = factor_common_conjuncts(th_, f);
+                        if (factored != f) {
+                            stack.push_back({factored, nullptr, true});
+                            continue;
+                        }
+                    }
+                    std::vector<Literal> cl;
+                    cl.reserve(ps.size());
+                    std::vector<Term*> raw_lits;
+                    if (pf) raw_lits.reserve(ps.size());
+                    for (Term* sub : ps) {
+                        cl.push_back(get_literal(sub, true, false, source));
+                        if (pf) raw_lits.push_back(sub);
+                    }
+                    Term* cl_pf = nullptr;
+                    if (pf && !raw_lits.empty()) {
+                        std::vector<Term*> ax{mk_raw_not(f)};
+                        ax.insert(ax.end(), raw_lits.begin(), raw_lits.end());
+                        cl_pf = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::OR_MINUS, ax));
+                    }
+                    add_clause(std::move(cl), source, f, cl_pf, raw_lits);
+                    continue;
+                }
+                if (name == smtlib::IMPLIES) {
+                    std::vector<Literal> cl;
+                    cl.reserve(ps.size());
+                    std::vector<Term*> raw_lits;
+                    if (pf) raw_lits.reserve(ps.size());
+                    for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                        cl.push_back(get_literal(ps[i], false, true, source).negate());
+                        if (pf) raw_lits.push_back(mk_raw_not(ps[i]));
+                    }
+                    cl.push_back(get_literal(ps.back(), true, false, source));
+                    Term* cl_pf = nullptr;
+                    if (pf) {
+                        raw_lits.push_back(ps.back());
+                        std::vector<Term*> ax{mk_raw_not(f)};
+                        ax.insert(ax.end(), raw_lits.begin(), raw_lits.end());
+                        cl_pf = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IMP_MINUS, ax));
+                    }
+                    add_clause(std::move(cl), source, f, cl_pf, raw_lits);
+                    continue;
+                }
+                if (name == smtlib::EQUALS && ps.size() >= 2 && ps[0]->sort()->is_bool_sort()) {
+                    for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                        Literal la = get_literal(ps[i], true, true, source);
+                        Literal lb = get_literal(ps[i + 1], true, true, source);
+                        if (pf) {
+                            Term* n0 = mk_raw_not(ps[i]);
+                            Term* n1 = mk_raw_not(ps[i + 1]);
+                            Term* r1[2] = {n0, ps[i + 1]};
+                            Term* r2[2] = {ps[i], n1};
+                            Term* pf1 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IFF_MINUS1, {mk_raw_not(f), n0, ps[i + 1]}));
+                            Term* pf2 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IFF_MINUS2, {mk_raw_not(f), ps[i], n1}));
+                            add_clause({la.negate(), lb}, source, f, pf1, r1);
+                            add_clause({la, lb.negate()}, source, f, pf2, r2);
+                        } else {
+                            add_clause({la.negate(), lb}, source, f);
+                            add_clause({la, lb.negate()}, source, f);
+                        }
+                        bool a_cc = ps[i]->is_application() && (ps[i]->as_app()->function()->name() == smtlib::SELECT || ps[i]->as_app()->function()->is_uninterpreted());
+                        bool b_cc = ps[i + 1]->is_application() && (ps[i + 1]->as_app()->function()->name() == smtlib::SELECT || ps[i + 1]->as_app()->function()->is_uninterpreted());
+                        if (a_cc || b_cc) {
+                            CCTerm* ca = create_cc_term(ps[i], source);
+                            CCTerm* cb = create_cc_term(ps[i + 1], source);
+                            CCEquality* ceq = cc_.create_equality(ca, cb, th_.mk_eq(ca->flat_term(), cb->flat_term()));
+                            if (ceq) {
+                                Term* raw_eq = mk_raw_eq(ps[i], ps[i + 1]);
+                                Term* eq_pf = pf ? mk_res_step(f, pf, mk_res_axiom(ResoluteRule::EQ_MINUS, {mk_raw_not(f), raw_eq})) : nullptr;
+                                Term* r1[1] = {raw_eq};
+                                add_clause({ceq->get_pos_lit()}, source, f, eq_pf, eq_pf ? std::span<Term* const>(r1, 1) : std::span<Term* const>{});
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (name == smtlib::EQUALS && ps.size() > 2) {
+                    for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                        Term* raw_eq = mk_raw_eq(ps[i], ps[i + 1]);
+                        Term* eq_pf = pf ? mk_res_step(f, pf, mk_res_axiom(ResoluteRule::EQ_MINUS, {mk_raw_not(f), raw_eq})) : nullptr;
+                        Term* r1[1] = {raw_eq};
+                        add_clause({encode_eq(ps[i], ps[i + 1], source)}, source, f, eq_pf,
+                                   eq_pf ? std::span<Term* const>(r1, 1) : std::span<Term* const>{});
+                    }
+                    continue;
+                }
+                if (name == smtlib::DISTINCT && ps.size() >= 2) {
+                    for (size_t i = 0; i < ps.size(); ++i) {
+                        for (size_t j = i + 1; j < ps.size(); ++j) {
+                            if (pf) {
+                                Term* neq = mk_raw_not(mk_raw_eq(ps[i], ps[j]));
+                                Term* r1[1] = {neq};
+                                Term* pf_ij = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::DISTINCT_MINUS, {mk_raw_not(f), neq}));
+                                add_clause({encode_eq(ps[i], ps[j], source).negate()}, source, f, pf_ij, r1);
+                            } else {
+                                add_clause({encode_eq(ps[i], ps[j], source).negate()}, source, f);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if ((name == smtlib::LEQ || name == smtlib::LT || name == smtlib::GEQ || name == smtlib::GT) && ps.size() > 2) {
+                    std::vector<Term*> cmp_terms;
+                    if (pf) {
+                        cmp_terms.reserve(ps.size() - 1);
+                        for (size_t i = 0; i + 1 < ps.size(); ++i) cmp_terms.push_back(th_.term(app->function(), ps[i], ps[i + 1]));
+                    }
+                    Term* conj = pf ? th_.term(th_.and_fun(), cmp_terms) : nullptr;
+                    Term* conj_pf = nullptr;
+                    if (pf) {
+                        Term* eq_fc = mk_raw_eq(f, conj);
+                        Term* exp_pf = mk_res_axiom(ResoluteRule::EXPAND, {eq_fc});
+                        Term* iff_ax = mk_res_axiom(ResoluteRule::IFF_MINUS1, {mk_raw_not(eq_fc), mk_raw_not(f), conj});
+                        conj_pf = mk_res_step(f, pf, mk_res_step(eq_fc, exp_pf, iff_ax));
+                    }
+                    for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                        if (pf) {
+                            Term* and_ax = mk_res_axiom(ResoluteRule::AND_MINUS, {mk_raw_not(conj), cmp_terms[i]});
+                            Term* pf_i = mk_res_step(conj, conj_pf, and_ax);
+                            Term* r1[1] = {cmp_terms[i]};
+                            add_clause({encode_ineq(name, ps[i], ps[i + 1], source)}, source, f, pf_i, r1);
+                        } else {
+                            add_clause({encode_ineq(name, ps[i], ps[i + 1], source)}, source, f);
+                        }
+                    }
+                    continue;
+                }
+                if (name == smtlib::ITE && ps.size() == 3) {
+                    Literal c = get_literal(ps[0], true, true, source);
+                    Literal t = get_literal(ps[1], true, false, source);
+                    Literal e = get_literal(ps[2], true, false, source);
+                    if (pf) {
+                        Term* nc = mk_raw_not(ps[0]);
+                        Term* r1[2] = {nc, ps[1]};
+                        Term* r2[2] = {ps[0], ps[2]};
+                        Term* pf1 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::ITE1, {mk_raw_not(f), nc, ps[1]}));
+                        Term* pf2 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::ITE2, {mk_raw_not(f), ps[0], ps[2]}));
+                        add_clause({c.negate(), t}, source, f, pf1, r1);
+                        add_clause({c, e}, source, f, pf2, r2);
+                    } else {
+                        add_clause({c.negate(), t}, source, f);
+                        add_clause({c, e}, source, f);
+                    }
+                    continue;
+                }
+                if (name == smtlib::XOR && ps.size() == 2) {
+                    Literal la = get_literal(ps[0], true, true, source);
+                    Literal lb = get_literal(ps[1], true, true, source);
+                    if (pf) {
+                        Term* n0 = mk_raw_not(ps[0]);
+                        Term* n1 = mk_raw_not(ps[1]);
+                        Term* r1[2] = {n0, n1};
+                        Term* r2[2] = {ps[0], ps[1]};
+                        Term* pf1 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::XOR_MINUS, {mk_raw_not(f), n0, n1}));
+                        Term* pf2 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::XOR_MINUS, {mk_raw_not(f), ps[0], ps[1]}));
+                        add_clause({la.negate(), lb.negate()}, source, f, pf1, r1);
+                        add_clause({la, lb}, source, f, pf2, r2);
+                    } else {
+                        add_clause({la.negate(), lb.negate()}, source, f);
+                        add_clause({la, lb}, source, f);
+                    }
+                    continue;
                 }
             }
-            return;
+            Literal lit = get_literal(f, true, false, source);
+            Term* raw1[1] = {f};
+            add_clause({lit}, source, f, pf, raw1);
+            continue;
         }
-        if (name == smtlib::ITE && ps.size() == 3) {
-            Literal c = get_literal(ps[0], true, true, source);
-            Literal t = get_literal(ps[1], false, true, source);
-            Literal e = get_literal(ps[2], false, true, source);
-            if (pf) {
-                Term* nc = mk_raw_not(ps[0]);
-                Term* nt = mk_raw_not(ps[1]);
-                Term* ne = mk_raw_not(ps[2]);
-                Term* r1[2] = {nc, nt};
-                Term* r2[2] = {ps[0], ne};
-                Term* pf1 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::ITE1, {f, nc, nt}));
-                Term* pf2 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::ITE2, {f, ps[0], ne}));
-                add_clause({c.negate(), t.negate()}, source, f, pf1, r1);
-                add_clause({c, e.negate()}, source, f, pf2, r2);
-            } else {
-                add_clause({c.negate(), t.negate()}, source, f);
-                add_clause({c, e.negate()}, source, f);
+
+        if (f == th_.false_term()) continue;
+        if (f == th_.true_term()) {
+            Term* raw1[1] = {mk_raw_not(f)};
+            add_clause({}, source, f, pf, raw1);
+            continue;
+        }
+        if (f->is_quantified()) {
+            auto* q = f->as_quant();
+            auto fvs = q->subformula()->free_vars();
+            bool any_used = false;
+            for (TermVariable* bv : q->variables()) {
+                for (TermVariable* fv : fvs) {
+                    if (bv == fv) { any_used = true; break; }
+                }
+                if (any_used) break;
             }
-            return;
+            if (!any_used) {
+                Term* sub_pf = nullptr;
+                if (pf) {
+                    ProofTracker pt(th_, true);
+                    ResoluteRule r = q->is_exists() ? ResoluteRule::EXISTS_PLUS : ResoluteRule::FORALL_PLUS;
+                    sub_pf = pt.resolve(f, pf, pt.axiom(r, std::array<Term*, 2>{f, mk_raw_not(q->subformula())}));
+                }
+                stack.push_back({q->subformula(), sub_pf, false});
+                continue;
+            }
+            if (q->is_forall()) {
+                Term* sk = skolemize(q, false, source);
+                Term* sk_pf = nullptr;
+                if (pf) {
+                    ProofTracker pt(th_, true);
+                    sk_pf = pt.resolve(f, pf, pt.axiom(ResoluteRule::FORALL_PLUS,
+                                                       std::array<Term*, 2>{f, sk}));
+                }
+                stack.push_back({sk, sk_pf, true});
+                continue;
+            }
+            saw_incomplete_ = true;
+            if (th_.logic().is_bit_vector()) saw_nonquant_incomplete_ = true;
+            if (quant_) {
+                std::vector<std::vector<Term*>> pats;
+                if (pattern_map_) {
+                    if (auto pit = pattern_map_->find(f); pit != pattern_map_->end()) pats = pit->second;
+                }
+                quant_->register_quantified(true_lit_, q, false, pats, source, pf);
+            }
+            continue;
         }
+        if (f->is_application() && !f->as_app()->function()->is_uninterpreted()) {
+            auto* app = f->as_app();
+            std::string_view name = app->function()->name();
+            auto ps = app->parameters();
+            if (name == smtlib::NOT && ps.size() == 1) {
+                Term* inner_pf = nullptr;
+                if (pf) {
+                    Term* outer = mk_raw_not(f);
+                    inner_pf = mk_res_step(outer, pf, mk_res_axiom(ResoluteRule::NOT_MINUS, {mk_raw_not(outer), ps[0]}));
+                }
+                stack.push_back({ps[0], inner_pf, true});
+                continue;
+            }
+            if (name == smtlib::OR) {
+                for (size_t i = ps.size(); i-- > 0;) {
+                    Term* sub = ps[i];
+                    Term* sub_pf = pf ? mk_res_step(f, pf, mk_res_axiom(ResoluteRule::OR_PLUS, {f, mk_raw_not(sub)})) : nullptr;
+                    stack.push_back({sub, sub_pf, false});
+                }
+                continue;
+            }
+            if (name == smtlib::AND) {
+                std::vector<Literal> cl;
+                cl.reserve(ps.size());
+                std::vector<Term*> raw_lits;
+                if (pf) raw_lits.reserve(ps.size());
+                for (Term* sub : ps) {
+                    cl.push_back(get_literal(sub, false, true, source).negate());
+                    if (pf) raw_lits.push_back(mk_raw_not(sub));
+                }
+                Term* cl_pf = nullptr;
+                if (pf && !raw_lits.empty()) {
+                    std::vector<Term*> ax{f};
+                    ax.insert(ax.end(), raw_lits.begin(), raw_lits.end());
+                    cl_pf = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::AND_PLUS, ax));
+                }
+                add_clause(std::move(cl), source, f, cl_pf, raw_lits);
+                continue;
+            }
+            if (name == smtlib::IMPLIES) {
+                if (!ps.empty()) {
+                    Term* last_pf = pf
+                        ? mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IMP_PLUS, {f, mk_raw_not(ps.back())}))
+                        : nullptr;
+                    stack.push_back({ps.back(), last_pf, false});
+                    for (size_t i = ps.size() - 1; i-- > 0;) {
+                        Term* sub_pf = pf
+                            ? mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IMP_PLUS, {f, ps[i]}))
+                            : nullptr;
+                        stack.push_back({ps[i], sub_pf, true});
+                    }
+                }
+                continue;
+            }
+            if (name == smtlib::EQUALS && ps.size() == 2 && ps[0]->sort()->is_bool_sort()) {
+                Literal la = get_literal(ps[0], true, true, source);
+                Literal lb = get_literal(ps[1], true, true, source);
+                if (pf) {
+                    Term* n0 = mk_raw_not(ps[0]);
+                    Term* n1 = mk_raw_not(ps[1]);
+                    Term* r1[2] = {n0, n1};
+                    Term* r2[2] = {ps[0], ps[1]};
+                    Term* pf1 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IFF_PLUS1, {f, n0, n1}));
+                    Term* pf2 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IFF_PLUS2, {f, ps[0], ps[1]}));
+                    add_clause({la.negate(), lb.negate()}, source, f, pf1, r1);
+                    add_clause({la, lb}, source, f, pf2, r2);
+                } else {
+                    add_clause({la.negate(), lb.negate()}, source, f);
+                    add_clause({la, lb}, source, f);
+                }
+                bool a_cc = ps[0]->is_application() && (ps[0]->as_app()->function()->name() == smtlib::SELECT || ps[0]->as_app()->function()->is_uninterpreted());
+                bool b_cc = ps[1]->is_application() && (ps[1]->as_app()->function()->name() == smtlib::SELECT || ps[1]->as_app()->function()->is_uninterpreted());
+                if (a_cc || b_cc) {
+                    CCTerm* ca = create_cc_term(ps[0], source);
+                    CCTerm* cb = create_cc_term(ps[1], source);
+                    CCEquality* ceq = cc_.create_equality(ca, cb, th_.mk_eq(ca->flat_term(), cb->flat_term()));
+                    if (ceq) {
+                        Term* r1[1] = {mk_raw_not(f)};
+                        add_clause({ceq->get_neg_lit()}, source, f, pf, pf ? std::span<Term* const>(r1, 1) : std::span<Term* const>{});
+                    }
+                }
+                continue;
+            }
+            if (name == smtlib::ITE && ps.size() == 3) {
+                Literal c = get_literal(ps[0], true, true, source);
+                Literal t = get_literal(ps[1], false, true, source);
+                Literal e = get_literal(ps[2], false, true, source);
+                if (pf) {
+                    Term* nc = mk_raw_not(ps[0]);
+                    Term* nt = mk_raw_not(ps[1]);
+                    Term* ne = mk_raw_not(ps[2]);
+                    Term* r1[2] = {nc, nt};
+                    Term* r2[2] = {ps[0], ne};
+                    Term* pf1 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::ITE1, {f, nc, nt}));
+                    Term* pf2 = mk_res_step(f, pf, mk_res_axiom(ResoluteRule::ITE2, {f, ps[0], ne}));
+                    add_clause({c.negate(), t.negate()}, source, f, pf1, r1);
+                    add_clause({c, e.negate()}, source, f, pf2, r2);
+                } else {
+                    add_clause({c.negate(), t.negate()}, source, f);
+                    add_clause({c, e.negate()}, source, f);
+                }
+                continue;
+            }
+        }
+        Literal lit = get_literal(f, false, true, source);
+        Term* raw1[1] = {mk_raw_not(f)};
+        add_clause({lit.negate()}, source, f, pf, raw1);
     }
-    Literal lit = get_literal(f, false, true, source);
-    Term* raw1[1] = {mk_raw_not(f)};
-    add_clause({lit.negate()}, source, f, pf, raw1);
 }
 
 static bool term_contains_bv_sort(Term* root) {
@@ -3947,6 +3981,9 @@ bool Clausifier::try_encode_cached_gate(Term* f, bool need_pos, bool need_neg,
         }
     };
     auto* app = f->as_app();
+    if (app->function()->is_uninterpreted() && !app->function()->is_tester()) {
+        return false;
+    }
     std::string_view name = app->function()->name();
     auto ps = app->parameters();
 

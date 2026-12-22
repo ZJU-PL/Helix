@@ -221,7 +221,7 @@ class TestRCGCConcurrencyAndEdgeCases(unittest.TestCase):
             self.assertEqual(m[y].as_long(), m[x].as_long() * 2 + 1)
             g = hx.Goal(ctx=c)
             g.add(x > 0, y > x)
-            _ = hx.Then("simplify", "solve-eqs", ctx=c)(g)
+            _ = hx.OrElse("fail", "qflia", ctx=c)(g)
             dt = hx.Datatype(f"Box{i}", c)
             dt.declare("mk", ("v", hx.IntSort(c)))
             dt = dt.create()
@@ -316,13 +316,11 @@ class TestRCGCConcurrencyAndEdgeCases(unittest.TestCase):
         with self.assertRaises(hx.HelixException):
             _ = s.model()
 
-        # Unknown tactic / probe / simplifier
+        # Unknown tactic / probe
         with self.assertRaises(hx.HelixException):
             hx.Tactic("no_such_tactic_xyz", c)
         with self.assertRaises(hx.HelixException):
             hx.Probe("no_such_probe_xyz", c)
-        with self.assertRaises(hx.HelixException):
-            hx.Simplifier("no_such_simplifier_xyz", c)
 
         # Invalid SMT-LIB2 syntax
         with self.assertRaises(hx.HelixException):

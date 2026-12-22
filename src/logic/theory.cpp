@@ -894,10 +894,16 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
         if (name == smtlib::TRUE_SYM && param_sorts.empty()) return true_term_->function();
         if (name == smtlib::FALSE_SYM && param_sorts.empty()) return false_term_->function();
         if (name == smtlib::NOT && param_sorts.size() == 1 && param_sorts[0]->is_bool_sort()) return not_fun_;
-        if (name == smtlib::AND) return and_fun_;
-        if (name == smtlib::OR) return or_fun_;
-        if (name == smtlib::IMPLIES) return implies_fun_;
-        if (name == smtlib::XOR) return xor_fun_;
+        auto all_bool = [&]() {
+            for (Sort* ps : param_sorts) {
+                if (!ps->is_bool_sort()) return false;
+            }
+            return true;
+        };
+        if (name == smtlib::AND && !param_sorts.empty() && all_bool()) return and_fun_;
+        if (name == smtlib::OR && !param_sorts.empty() && all_bool()) return or_fun_;
+        if (name == smtlib::IMPLIES && param_sorts.size() >= 2 && all_bool()) return implies_fun_;
+        if (name == smtlib::XOR && param_sorts.size() >= 2 && all_bool()) return xor_fun_;
         if (name == smtlib::EQUALS && param_sorts.size() >= 2) {
             Sort* s = param_sorts[0]->real_sort();
             for (Sort* ps : param_sorts) {

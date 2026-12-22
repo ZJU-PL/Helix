@@ -1837,6 +1837,7 @@ Term* HelixSolver::simplify_term_rec(Term* t) {
     return transform_term(theory_, t, [&](Term* cur) -> Term* {
         if (!cur->is_application()) return cur;
         auto* app = cur->as_app();
+        if (app->function()->is_uninterpreted()) return cur;
         std::string_view fn = app->function()->name();
         auto ps = app->parameters();
         if (fn == smtlib::NOT && ps.size() == 1) return theory_.mk_not(ps[0]);

@@ -255,19 +255,17 @@ class TestModelsAndQE(unittest.TestCase):
         self.assertIsInstance(sk_map, hx.AstMap)
 
 
-class TestGoalsTacticsProbesSimplifiers(unittest.TestCase):
-    def test_goals_tactics_probes_and_simplifiers(self):
+class TestGoalsTacticsProbes(unittest.TestCase):
+    def test_goals_tactics_and_probes(self):
         c = hx.Context()
         x, y = hx.Ints("x y", c)
 
-        self.assertIn("simplify", hx.tactics(c))
+        self.assertIn("smt", hx.tactics(c))
+        self.assertIn("qfbv", hx.tactics(c))
+        self.assertIn("qflia", hx.tactics(c))
         self.assertIn("size", hx.probes(c))
-        self.assertIn("simplify", hx.simplifiers(c))
-        self.assertTrue(len(hx.tactic_description("simplify", c)) > 0)
+        self.assertTrue(len(hx.tactic_description("qflia", c)) > 0)
         self.assertTrue(len(hx.probe_description("size", c)) > 0)
-        self.assertTrue(len(hx.simplifier_description("simplify", c)) > 0)
-        self.assertGreater(hx.num_simplifiers(c), 0)
-        self.assertIsInstance(hx.simplifier_name(0, c), str)
 
         g = hx.Goal(ctx=c)
         g.add(x == 2, y == x + 3, hx.Or(y == 5, y == 6))
@@ -286,24 +284,20 @@ class TestGoalsTacticsProbesSimplifiers(unittest.TestCase):
         self.assertEqual(hx.And(p_sz >= 2, p_sz <= 4)(g), 1.0)
         self.assertEqual(hx.Or(p_sz > 10, hx.Not(p_sz < 1))(g), 1.0)
 
-        # Tactic combinators
-        t = hx.Then("simplify", "solve-eqs", ctx=c)
+        # End-to-end tactic combinators
+        t = hx.OrElse(hx.Tactic("fail", c), hx.Tactic("qflia", c), ctx=c)
         ar = t(g)
-        self.assertGreaterEqual(len(ar), 1)
+        self.assertEqual(len(ar), 1)
         self.assertTrue(hx.is_expr(ar.as_expr()))
-        ts = hx.OrElse(hx.FailIf(p_sz > 100), hx.When(p_sz >= 1, "simplify"), ctx=c)
+        ts = hx.OrElse(hx.FailIf(p_sz > 100), hx.When(p_sz >= 1, "qflia"), ctx=c)
         self.assertGreaterEqual(len(ts(g)), 1)
-        tc = hx.If(p_sz > 1, hx.Tactic("simplify", c), hx.Tactic("skip", c))
+        tc = hx.If(p_sz > 1, hx.Tactic("qflia", c), hx.Tactic("skip", c))
         self.assertGreaterEqual(len(tc(g)), 1)
-        t_par = hx.ParOr("simplify", "skip", ctx=c)
+        t_par = hx.ParOr("qflia", "smt", ctx=c)
         self.assertGreaterEqual(len(t_par(g)), 1)
-        t_pt = hx.ParThen("simplify", "solve-eqs", ctx=c)
-        self.assertGreaterEqual(len(t_pt(g)), 1)
-        t_rep = hx.Repeat(hx.OrElse("split-clause", "skip", ctx=c), max=3, ctx=c)
-        self.assertGreaterEqual(len(t_rep(hx.Or(x == 1, x == 2))), 2)
-        t_tf = hx.TryFor("simplify", 2000, ctx=c)
+        t_tf = hx.TryFor("qflia", 2000, ctx=c)
         self.assertGreaterEqual(len(t_tf(g)), 1)
-        t_w = hx.With("simplify", ctx=c)
+        t_w = hx.With("qflia", ctx=c)
         self.assertGreaterEqual(len(t_w(g)), 1)
         _ = hx.FailIfNotDecided(c)
 
@@ -315,17 +309,10 @@ class TestGoalsTacticsProbesSimplifiers(unittest.TestCase):
 
         g_conv = hx.Goal(ctx=c)
         g_conv.add(x == 7, y == x + 3)
-        sub_g = hx.Tactic("solve-eqs", c)(g_conv)[0]
+        sub_g = hx.Tactic("qflia", c)(g_conv)[0]
         mc = sub_g.convert_model(hx.Model(c))
         self.assertEqual(mc.eval(x, model_completion=True).as_long(), 7)
         self.assertEqual(mc.eval(y, model_completion=True).as_long(), 10)
-
-        # Simplifier attached to solver
-        simp = hx.Simplifier(["simplify", "solve-eqs"], ctx=c)
-        ss = simp.add(hx.Solver(ctx=c))
-        ss.add(x == 3, y == x * 2)
-        self.assertEqual(ss.check(), hx.sat)
-        self.assertEqual(ss.model()[y].as_long(), 6)
 
         # Top-level simplify
         self.assertEqual(hx.simplify(hx.IntVal(2, c) + hx.IntVal(3, c)).as_long(), 5)
@@ -436,7 +423,7 @@ class TestContainersParsingPrinterAndUtils(unittest.TestCase):
         g_pp = hx.Goal(ctx=c)
         g_pp.add(x > 0, y > 0)
         self.assertIn("x > 0", str(g_pp))
-        ar_pp = hx.Tactic("simplify", c)(g_pp)
+        ar_pp = hx.Tactic("qflia", c)(g_pp)
         self.assertIn("[", str(ar_pp))
         mp_pp = hx.AstMap(ctx=c)
         mp_pp[x] = y
@@ -594,6 +581,94 @@ class TestContainersParsingPrinterAndUtils(unittest.TestCase):
         sl2 = hx.Solver(ctx=cc2)
         sl2.from_string(sl.to_smt2())
         self.assertEqual(sl2.check(), hx.sat)
+
+        # Bug #11: Goal.convert_model preserves base_model with Model(c), None, and merges extra symbols
+        ct = hx.Context()
+        tx, ty, tz = hx.Ints("tx ty tz", ct)
+        tg = hx.Goal(ctx=ct)
+        tg.add(ty == tx + 5, tx >= 3, tx <= 6)
+        tar = hx.Tactic("qflia", ctx=ct)(tg)
+        self.assertEqual(len(tar), 1)
+        self.assertEqual(len(tar[0]), 0)
+        for tm in (tar[0].convert_model(hx.Model(ct)), tar[0].convert_model()):
+            self.assertTrue(hx.is_true(tm.eval(ty == tx + 5, True)))
+            self.assertTrue(hx.is_true(tm.eval(hx.And(tx >= 3, tx <= 6), True)))
+        ts_extra = hx.Solver(ctx=ct)
+        ts_extra.add(tz == 99, tx == 1234)
+        self.assertEqual(ts_extra.check(), hx.sat)
+        tmerged = tar[0].convert_model(ts_extra.model())
+        self.assertTrue(hx.is_true(tmerged.eval(ty == tx + 5, True)))
+        self.assertEqual(tmerged.eval(tz, True).as_long(), 99)
+
+        # Bug #12: Tactic.solver().proof() / proof_string()
+        cp = hx.Context(produce_proofs=True)
+        px, py = hx.Ints("px py", cp)
+        for ps in (
+            hx.Tactic("qflia", ctx=cp).solver(),
+            hx.Tactic("smt", ctx=cp).solver(),
+        ):
+            ps.set(produce_proofs=True)
+            ps.add(py == px + 1, px > 5, py < 6)
+            self.assertEqual(ps.check(), hx.unsat)
+            self.assertGreater(len(str(ps.proof())), 0)
+            self.assertGreater(len(ps.proof_string()), 0)
+
+        # Bug #13: ModelRef.eval on quantified formulas preserves quantifier (Z3Py parity)
+        cq = hx.Context()
+        qx, qy = hx.Ints("qx qy", cq)
+        q1 = hx.Exists([qx], qx == qy + 1)
+        q2 = hx.ForAll([qx], qx == qx)
+        sqe = hx.Solver(ctx=cq)
+        sqe.add(qy == 4, q1, q2)
+        self.assertEqual(sqe.check(), hx.sat)
+        mq = sqe.model()
+        ev1 = mq.eval(q1, True)
+        self.assertFalse(hx.is_false(ev1))
+        self.assertIn("5", str(ev1))
+        self.assertTrue(hx.is_true(mq.eval(q2, True)))
+        self.assertFalse(hx.is_false(mq.eval(hx.Or(q1, False), True)))
+        self.assertTrue(hx.is_false(mq.eval(hx.And(q1, False), True)))
+
+        # Bug #14: BvRewriter numeric constant value equality in simplify / distinct / select
+        cb = hx.Context()
+        bx3 = hx.Int("bx3", cb)
+        barr = hx.Array("barr", hx.IntSort(cb), hx.IntSort(cb))
+        self.assertTrue(hx.is_true(hx.simplify(3 * bx3 + (-1) * (3 * bx3) == 0)))
+        self.assertTrue(hx.is_false(hx.simplify(hx.Distinct(3 * bx3 + (-1) * (3 * bx3), 0, 1))))
+        self.assertEqual(hx.simplify(hx.Select(hx.Store(barr, 0, 42), 3 * bx3 + (-1) * (3 * bx3))).as_long(), 42)
+
+        # Bugs #15-#20: shadowed built-in names + QF_BV live BV2Int/SBV2Int/Int2BV eval
+        cs = hx.Context()
+        b_add, b_and = hx.BitVec("bvadd", 8, cs), hx.BitVec("bvand", 8, cs)
+        sbv = hx.SolverFor("QF_BV", ctx=cs)
+        sbv.add(b_add + b_and == 42)
+        self.assertEqual(sbv.check(), hx.sat)
+        self.assertTrue(hx.is_true(sbv.model().eval(b_add + b_and == 42, True)))
+
+        ba = hx.BitVec("ba_c", 8, cs)
+        sbv2 = hx.SolverFor("QF_BV", ctx=cs)
+        sbv2.add(ba == 236)
+        self.assertEqual(sbv2.check(), hx.sat)
+        mbv2 = sbv2.model()
+        self.assertEqual(mbv2.eval(hx.BV2Int(ba, False), True).as_long(), 236)
+        self.assertEqual(mbv2.eval(hx.BV2Int(ba, True), True).as_long(), -20)
+        self.assertEqual(mbv2.eval(hx.Int2BV(hx.IntVal(5, cs), 8), True).as_long(), 5)
+
+        p_and, p_xor = hx.Bool("and", cs), hx.Bool("xor", cs)
+        self.assertFalse(hx.is_true(hx.simplify(p_and)) or hx.is_false(hx.simplify(p_and)))
+        suf = hx.SolverFor("QF_UF", ctx=cs)
+        suf.add(p_and, hx.Not(p_xor))
+        self.assertEqual(suf.check(), hx.sat)
+        cs_rt = hx.Context()
+        suf_rt = hx.Solver(ctx=cs_rt)
+        suf_rt.from_string(suf.to_smt2())
+        self.assertEqual(suf_rt.check(), hx.sat)
+
+        i_ite, i_sel = hx.Int("ite", cs), hx.Int("select", cs)
+        slia = hx.SolverFor("QF_LIA", ctx=cs)
+        slia.add(i_ite + i_sel == 10, i_ite > 3)
+        self.assertEqual(slia.check(), hx.sat)
+        self.assertTrue(hx.is_true(slia.model().eval(i_ite + i_sel == 10, True)))
 
 
 if __name__ == "__main__":

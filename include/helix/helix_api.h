@@ -6,7 +6,7 @@
  * Thread-Safety Contract (context-confined model, matching Z3):
  *   1. One context per thread: independent Helix_context instances and all
  *      handles derived from them (ASTs, sorts, func_decls, solvers, models,
- *      goals, tactics, probes, simplifiers, containers) may be used
+ *      goals, tactics, probes, containers) may be used
  *      concurrently from different threads without external locking.
  *   2. No concurrent access to a shared context: calling API functions on the
  *      same Helix_context (or handles belonging to it) from multiple threads
@@ -63,7 +63,6 @@ HELIX_DEFINE_TYPE(Helix_goal);
 HELIX_DEFINE_TYPE(Helix_tactic);
 HELIX_DEFINE_TYPE(Helix_probe);
 HELIX_DEFINE_TYPE(Helix_apply_result);
-HELIX_DEFINE_TYPE(Helix_simplifier);
 
 typedef const char* Helix_string;
 typedef const char* Helix_char_ptr;
@@ -863,7 +862,7 @@ HELIX_API void Helix_solver_solve_for(Helix_context c, Helix_solver s, Helix_ast
 HELIX_API void Helix_solver_import_model_converter(Helix_context c, Helix_solver src, Helix_solver dst);
 
 /* =========================================================================
- * Goals, tactics, probes & simplifiers
+ * Goals, tactics & probes
  * ========================================================================= */
 
 HELIX_API Helix_goal Helix_mk_goal(Helix_context c, bool models, bool unsat_cores, bool proofs);
@@ -887,14 +886,11 @@ HELIX_API Helix_string Helix_goal_to_dimacs_string(Helix_context c, Helix_goal g
 HELIX_API Helix_tactic Helix_mk_tactic(Helix_context c, Helix_string name);
 HELIX_API void Helix_tactic_inc_ref(Helix_context c, Helix_tactic t);
 HELIX_API void Helix_tactic_dec_ref(Helix_context c, Helix_tactic t);
-HELIX_API Helix_tactic Helix_tactic_and_then(Helix_context c, Helix_tactic t1, Helix_tactic t2);
 HELIX_API Helix_tactic Helix_tactic_or_else(Helix_context c, Helix_tactic t1, Helix_tactic t2);
 HELIX_API Helix_tactic Helix_tactic_par_or(Helix_context c, unsigned num, Helix_tactic const ts[]);
-HELIX_API Helix_tactic Helix_tactic_par_and_then(Helix_context c, Helix_tactic t1, Helix_tactic t2);
 HELIX_API Helix_tactic Helix_tactic_try_for(Helix_context c, Helix_tactic t, unsigned ms);
 HELIX_API Helix_tactic Helix_tactic_when(Helix_context c, Helix_probe p, Helix_tactic t);
 HELIX_API Helix_tactic Helix_tactic_cond(Helix_context c, Helix_probe p, Helix_tactic t1, Helix_tactic t2);
-HELIX_API Helix_tactic Helix_tactic_repeat(Helix_context c, Helix_tactic t, unsigned max);
 HELIX_API Helix_tactic Helix_tactic_skip(Helix_context c);
 HELIX_API Helix_tactic Helix_tactic_fail(Helix_context c);
 HELIX_API Helix_tactic Helix_tactic_fail_if(Helix_context c, Helix_probe p);
@@ -931,18 +927,6 @@ HELIX_API double Helix_probe_apply(Helix_context c, Helix_probe p, Helix_goal g)
 HELIX_API unsigned Helix_get_num_probes(Helix_context c);
 HELIX_API Helix_string Helix_get_probe_name(Helix_context c, unsigned i);
 HELIX_API Helix_string Helix_probe_get_descr(Helix_context c, Helix_string name);
-
-HELIX_API Helix_simplifier Helix_mk_simplifier(Helix_context c, Helix_string name);
-HELIX_API void Helix_simplifier_inc_ref(Helix_context c, Helix_simplifier s);
-HELIX_API void Helix_simplifier_dec_ref(Helix_context c, Helix_simplifier s);
-HELIX_API Helix_simplifier Helix_simplifier_and_then(Helix_context c, Helix_simplifier s1, Helix_simplifier s2);
-HELIX_API Helix_simplifier Helix_simplifier_using_params(Helix_context c, Helix_simplifier s, Helix_params p);
-HELIX_API Helix_string Helix_simplifier_get_help(Helix_context c, Helix_simplifier s);
-HELIX_API Helix_param_descrs Helix_simplifier_get_param_descrs(Helix_context c, Helix_simplifier s);
-HELIX_API Helix_string Helix_simplifier_get_descr(Helix_context c, Helix_string name);
-HELIX_API unsigned Helix_get_num_simplifiers(Helix_context c);
-HELIX_API Helix_string Helix_get_simplifier_name(Helix_context c, unsigned i);
-HELIX_API Helix_solver Helix_solver_add_simplifier(Helix_context c, Helix_solver s, Helix_simplifier simplifier);
 
 #ifdef __cplusplus
 }

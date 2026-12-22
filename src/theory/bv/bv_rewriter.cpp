@@ -560,9 +560,24 @@ void extract_bv_base_offset(Term* t, Term*& base, BigInt& offset, uint32_t w) {
 }
 
 // Sound syntactic disequality check (handles constants, bvnot, and base+const1 != base+const2!).
+bool constants_equal(const Term* a, const Term* b) {
+    if (a == b) return true;
+    if (!a || !b || !a->is_constant() || !b->is_constant()) return false;
+    const auto* ca = a->as_const();
+    const auto* cb = b->as_const();
+    if (a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
+        return ca->rational() == cb->rational();
+    }
+    if (a->sort()->is_bitvec_sort() && b->sort()->is_bitvec_sort() &&
+        a->sort()->bitvec_width() == b->sort()->bitvec_width()) {
+        return ca->rational() == cb->rational();
+    }
+    return false;
+}
+
 bool are_bv_provably_distinct(Term* a, Term* b) {
     if (a == b) return false;
-    if (a->is_constant() && b->is_constant()) return true;
+    if (a->is_constant() && b->is_constant()) return !constants_equal(a, b);
     if (is_bv_not_of(a, b) || is_bool_not_of(a, b)) return true;
     if (a->sort()->is_bitvec_sort() && b->sort()->is_bitvec_sort() &&
         a->sort()->bitvec_width() == b->sort()->bitvec_width()) {
@@ -1318,6 +1333,9 @@ Term* BvRewriter::rewrite_app(
     std::vector<Term*>& ps,
     const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>&) {
     FunctionSymbol* fn = app->function();
+    if (fn->is_uninterpreted() && !fn->is_constructor() && !fn->is_selector() && !fn->is_tester()) {
+        return th_.term(fn, ps);
+    }
     std::string_view name = fn->name();
 
     // ----- Core / Bool rewrites -----
@@ -1437,9 +1455,11 @@ Term* BvRewriter::rewrite_app(
             if (b == th_.false_term()) return th_.mk_not(a);
             if (is_bool_not_of(a, b)) return th_.false_term();
         }
-        if ((a->is_constant() && b->is_constant()) ||
-            ((a == th_.true_term() || a == th_.false_term()) &&
-             (b == th_.true_term() || b == th_.false_term()))) {
+        if (a->is_constant() && b->is_constant()) {
+            return constants_equal(a, b) ? th_.true_term() : th_.false_term();
+        }
+        if ((a == th_.true_term() || a == th_.false_term()) &&
+            (b == th_.true_term() || b == th_.false_term())) {
             return (a == b) ? th_.true_term() : th_.false_term();
         }
         if (are_bv_provably_distinct(a, b)) return th_.false_term();
@@ -1769,7 +1789,7 @@ Term* BvRewriter::rewrite_app(
     }
     if (name == smtlib::DISTINCT && ps.size() == 2) {
         Term* a = ps[0]; Term* b = ps[1];
-        if (a == b) return th_.false_term();
+        if (a == b || constants_equal(a, b)) return th_.false_term();
         if (are_bv_provably_distinct(a, b)) return th_.true_term();
         if (a->sort()->is_bitvec_sort()) {
             int rc = check_bv_ring_eq(a, b, a->sort()->bitvec_width());
@@ -1781,10 +1801,18 @@ Term* BvRewriter::rewrite_app(
     }
     if (name == smtlib::DISTINCT && ps.size() > 2) {
         std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+        std::vector<Term*> seen_num_consts;
         bool all_const = true;
         for (Term* p : ps) {
             if (!seen.insert(p).second) return th_.false_term();
-            if (!p->is_constant() && p != th_.true_term() && p != th_.false_term()) all_const = false;
+            if (p->is_constant() && p->sort()->is_numeric_sort()) {
+                for (Term* prev : seen_num_consts) {
+                    if (constants_equal(prev, p)) return th_.false_term();
+                }
+                seen_num_consts.push_back(p);
+            } else if (!p->is_constant() && p != th_.true_term() && p != th_.false_term()) {
+                all_const = false;
+            }
         }
         if (all_const) return th_.true_term();
         return th_.term(fn, ps);
@@ -1800,7 +1828,7 @@ Term* BvRewriter::rewrite_app(
                 return aa->param(0);
             }
             if (aa->function()->name() == smtlib::STORE && aa->num_params() == 3) {
-                if (aa->param(1) == idx) return aa->param(2);
+                if (aa->param(1) == idx || constants_equal(aa->param(1), idx)) return aa->param(2);
                 if (are_bv_provably_distinct(aa->param(1), idx)) {
                     cur = aa->param(0);
                     continue;
@@ -1822,7 +1850,7 @@ Term* BvRewriter::rewrite_app(
                cur->as_app()->function()->name() == smtlib::STORE &&
                cur->as_app()->num_params() == 3) {
             auto* sa = cur->as_app();
-            if (sa->param(1) == idx) {
+            if (sa->param(1) == idx || constants_equal(sa->param(1), idx)) {
                 cur = sa->param(0);
                 dropped = true;
                 break;

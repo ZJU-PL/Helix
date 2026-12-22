@@ -72,7 +72,6 @@ class goal;
 class apply_result;
 class tactic;
 class probe;
-class simplifier;
 template <typename T> class ast_vector_tpl;
 template <typename T> class array;
 template <typename T> class cast_ast;
@@ -290,9 +289,6 @@ public:
     unsigned num_probes() const { unsigned r = Helix_get_num_probes(ctx_); check_error(); return r; }
     std::string probe_name(unsigned i) const { const char* r = Helix_get_probe_name(ctx_, i); check_error(); return r ? r : ""; }
     std::string probe_description(const char* name) const { const char* r = Helix_probe_get_descr(ctx_, name); check_error(); return r ? r : ""; }
-    unsigned num_simplifiers() const { unsigned r = Helix_get_num_simplifiers(ctx_); check_error(); return r; }
-    std::string simplifier_name(unsigned i) const { const char* r = Helix_get_simplifier_name(ctx_, i); check_error(); return r ? r : ""; }
-    std::string simplifier_description(const char* name) const { const char* r = Helix_simplifier_get_descr(ctx_, name); check_error(); return r ? r : ""; }
 
     expr constant(const symbol& name, const sort& s);
     expr constant(const char* name, const sort& s);
@@ -1431,7 +1427,6 @@ public:
     struct translate {};
     explicit solver(context& c) : object(c) { init(Helix_mk_solver(c)); check_error(); }
     solver(context& c, simple) : object(c) { init(Helix_mk_simple_solver(c)); check_error(); }
-    solver(const solver& s, const simplifier& simp);
     solver(context& c, const char* logic) : object(c) {
         init(Helix_mk_solver_for_logic(c, c.str_symbol(logic)));
         check_error();
@@ -1935,9 +1930,7 @@ public:
     }
 };
 
-inline tactic operator&(const tactic& t1, const tactic& t2) { check_context(t1, t2); tactic r(t1.ctx(), Helix_tactic_and_then(t1.ctx(), t1, t2)); t1.check_error(); return r; }
 inline tactic operator|(const tactic& t1, const tactic& t2) { check_context(t1, t2); tactic r(t1.ctx(), Helix_tactic_or_else(t1.ctx(), t1, t2)); t1.check_error(); return r; }
-inline tactic repeat(const tactic& t, unsigned max = UINT_MAX) { tactic r(t.ctx(), Helix_tactic_repeat(t.ctx(), t, max)); t.check_error(); return r; }
 inline tactic with(const tactic& t, const params& p) { check_context(t, p); tactic r(t.ctx(), Helix_tactic_using_params(t.ctx(), t, p)); t.check_error(); return r; }
 inline tactic try_for(const tactic& t, unsigned ms) { tactic r(t.ctx(), Helix_tactic_try_for(t.ctx(), t, ms)); t.check_error(); return r; }
 inline tactic par_or(unsigned n, const tactic* tactics) {
@@ -1948,72 +1941,9 @@ inline tactic par_or(unsigned n, const tactic* tactics) {
     tactics[0].check_error();
     return r;
 }
-inline tactic par_and_then(const tactic& t1, const tactic& t2) { check_context(t1, t2); tactic r(t1.ctx(), Helix_tactic_par_and_then(t1.ctx(), t1, t2)); t1.check_error(); return r; }
 inline tactic fail_if(const probe& p) { tactic r(p.ctx(), Helix_tactic_fail_if(p.ctx(), p)); p.check_error(); return r; }
 inline tactic when(const probe& p, const tactic& t) { check_context(p, t); tactic r(t.ctx(), Helix_tactic_when(t.ctx(), p, t)); t.check_error(); return r; }
 inline tactic cond(const probe& p, const tactic& t1, const tactic& t2) { check_context(p, t1); check_context(p, t2); tactic r(t1.ctx(), Helix_tactic_cond(t1.ctx(), p, t1, t2)); t1.check_error(); return r; }
-
-class simplifier : public object {
-    Helix_simplifier s_ = nullptr;
-    void init(Helix_simplifier s) {
-        s_ = s;
-        if (s_) Helix_simplifier_inc_ref(ctx(), s_);
-    }
-public:
-    simplifier(context& c, const char* name) : object(c) {
-        Helix_simplifier s = Helix_mk_simplifier(c, name);
-        check_error();
-        init(s);
-    }
-    simplifier(context& c, Helix_simplifier s) : object(c) { init(s); }
-    simplifier(const simplifier& o) : object(o) { init(o.s_); }
-    simplifier(simplifier&& o) noexcept : object(o), s_(o.s_) { o.s_ = nullptr; }
-    ~simplifier() override { if (s_) Helix_simplifier_dec_ref(ctx(), s_); }
-    simplifier& operator=(const simplifier& o) {
-        if (this != &o) {
-            if (o.s_) Helix_simplifier_inc_ref(o.ctx(), o.s_);
-            if (s_) Helix_simplifier_dec_ref(ctx(), s_);
-            ctx_ = o.ctx_;
-            s_ = o.s_;
-        }
-        return *this;
-    }
-    simplifier& operator=(simplifier&& o) noexcept {
-        if (this != &o) {
-            if (s_) Helix_simplifier_dec_ref(ctx(), s_);
-            ctx_ = o.ctx_;
-            s_ = o.s_;
-            o.s_ = nullptr;
-        }
-        return *this;
-    }
-    operator Helix_simplifier() const noexcept { return s_; }
-    std::string help() const { const char* r = Helix_simplifier_get_help(ctx(), s_); check_error(); return r ? r : ""; }
-    param_descrs get_param_descrs() const {
-        Helix_param_descrs r = Helix_simplifier_get_param_descrs(ctx(), s_);
-        check_error();
-        return param_descrs(ctx(), r);
-    }
-};
-
-inline simplifier operator&(const simplifier& s1, const simplifier& s2) {
-    check_context(s1, s2);
-    simplifier r(s1.ctx(), Helix_simplifier_and_then(s1.ctx(), s1, s2));
-    s1.check_error();
-    return r;
-}
-inline simplifier with(const simplifier& s, const params& p) {
-    check_context(s, p);
-    simplifier r(s.ctx(), Helix_simplifier_using_params(s.ctx(), s, p));
-    s.check_error();
-    return r;
-}
-inline solver::solver(const solver& s, const simplifier& simp) : object(s) {
-    check_context(s, simp);
-    Helix_solver r = Helix_solver_add_simplifier(s.ctx(), s, simp);
-    s.check_error();
-    init(r);
-}
 
 // =========================================================================
 // Internal literal-promotion helper for symmetric operator overloads

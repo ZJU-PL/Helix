@@ -894,22 +894,16 @@ def _bind_signatures(library):
     library.Helix_tactic_inc_ref.argtypes = [ContextObj, TacticObj]
     library.Helix_tactic_dec_ref.restype = None
     library.Helix_tactic_dec_ref.argtypes = [ContextObj, TacticObj]
-    library.Helix_tactic_and_then.restype = TacticObj
-    library.Helix_tactic_and_then.argtypes = [ContextObj, TacticObj, TacticObj]
     library.Helix_tactic_or_else.restype = TacticObj
     library.Helix_tactic_or_else.argtypes = [ContextObj, TacticObj, TacticObj]
     library.Helix_tactic_par_or.restype = TacticObj
     library.Helix_tactic_par_or.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(TacticObj)]
-    library.Helix_tactic_par_and_then.restype = TacticObj
-    library.Helix_tactic_par_and_then.argtypes = [ContextObj, TacticObj, TacticObj]
     library.Helix_tactic_try_for.restype = TacticObj
     library.Helix_tactic_try_for.argtypes = [ContextObj, TacticObj, ctypes.c_uint]
     library.Helix_tactic_when.restype = TacticObj
     library.Helix_tactic_when.argtypes = [ContextObj, ProbeObj, TacticObj]
     library.Helix_tactic_cond.restype = TacticObj
     library.Helix_tactic_cond.argtypes = [ContextObj, ProbeObj, TacticObj, TacticObj]
-    library.Helix_tactic_repeat.restype = TacticObj
-    library.Helix_tactic_repeat.argtypes = [ContextObj, TacticObj, ctypes.c_uint]
     library.Helix_tactic_skip.restype = TacticObj
     library.Helix_tactic_skip.argtypes = [ContextObj]
     library.Helix_tactic_fail.restype = TacticObj
@@ -978,28 +972,6 @@ def _bind_signatures(library):
     library.Helix_get_probe_name.argtypes = [ContextObj, ctypes.c_uint]
     library.Helix_probe_get_descr.restype = ctypes.c_char_p
     library.Helix_probe_get_descr.argtypes = [ContextObj, ctypes.c_char_p]
-    library.Helix_mk_simplifier.restype = SimplifierObj
-    library.Helix_mk_simplifier.argtypes = [ContextObj, ctypes.c_char_p]
-    library.Helix_simplifier_inc_ref.restype = None
-    library.Helix_simplifier_inc_ref.argtypes = [ContextObj, SimplifierObj]
-    library.Helix_simplifier_dec_ref.restype = None
-    library.Helix_simplifier_dec_ref.argtypes = [ContextObj, SimplifierObj]
-    library.Helix_simplifier_and_then.restype = SimplifierObj
-    library.Helix_simplifier_and_then.argtypes = [ContextObj, SimplifierObj, SimplifierObj]
-    library.Helix_simplifier_using_params.restype = SimplifierObj
-    library.Helix_simplifier_using_params.argtypes = [ContextObj, SimplifierObj, Params]
-    library.Helix_simplifier_get_help.restype = ctypes.c_char_p
-    library.Helix_simplifier_get_help.argtypes = [ContextObj, SimplifierObj]
-    library.Helix_simplifier_get_param_descrs.restype = ParamDescrs
-    library.Helix_simplifier_get_param_descrs.argtypes = [ContextObj, SimplifierObj]
-    library.Helix_simplifier_get_descr.restype = ctypes.c_char_p
-    library.Helix_simplifier_get_descr.argtypes = [ContextObj, ctypes.c_char_p]
-    library.Helix_get_num_simplifiers.restype = ctypes.c_uint
-    library.Helix_get_num_simplifiers.argtypes = [ContextObj]
-    library.Helix_get_simplifier_name.restype = ctypes.c_char_p
-    library.Helix_get_simplifier_name.argtypes = [ContextObj, ctypes.c_uint]
-    library.Helix_solver_add_simplifier.restype = SolverObj
-    library.Helix_solver_add_simplifier.argtypes = [ContextObj, SolverObj, SimplifierObj]
     library.Helix_mk_ast_vector.restype = AstVectorObj
     library.Helix_mk_ast_vector.argtypes = [ContextObj]
     library.Helix_ast_vector_inc_ref.restype = None
@@ -2785,11 +2757,6 @@ def Helix_tactic_inc_ref(a0, a1):
 def Helix_tactic_dec_ref(a0, a1):
     _lib.Helix_tactic_dec_ref(a0, a1)
 
-def Helix_tactic_and_then(a0, a1, a2):
-    r = _lib.Helix_tactic_and_then(a0, a1, a2)
-    _check_error(a0)
-    return r
-
 def Helix_tactic_or_else(a0, a1, a2):
     r = _lib.Helix_tactic_or_else(a0, a1, a2)
     _check_error(a0)
@@ -2797,11 +2764,6 @@ def Helix_tactic_or_else(a0, a1, a2):
 
 def Helix_tactic_par_or(a0, a1, a2):
     r = _lib.Helix_tactic_par_or(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_tactic_par_and_then(a0, a1, a2):
-    r = _lib.Helix_tactic_par_and_then(a0, a1, a2)
     _check_error(a0)
     return r
 
@@ -2817,11 +2779,6 @@ def Helix_tactic_when(a0, a1, a2):
 
 def Helix_tactic_cond(a0, a1, a2, a3):
     r = _lib.Helix_tactic_cond(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_tactic_repeat(a0, a1, a2):
-    r = _lib.Helix_tactic_repeat(a0, a1, a2)
     _check_error(a0)
     return r
 
@@ -2986,57 +2943,6 @@ def Helix_probe_get_descr(a0, a1):
     r = _lib.Helix_probe_get_descr(a0, _str_to_bytes(a1))
     _check_error(a0)
     return _to_pystr(r)
-
-def Helix_mk_simplifier(a0, a1):
-    r = _lib.Helix_mk_simplifier(a0, _str_to_bytes(a1))
-    _check_error(a0)
-    return r
-
-def Helix_simplifier_inc_ref(a0, a1):
-    _lib.Helix_simplifier_inc_ref(a0, a1)
-
-def Helix_simplifier_dec_ref(a0, a1):
-    _lib.Helix_simplifier_dec_ref(a0, a1)
-
-def Helix_simplifier_and_then(a0, a1, a2):
-    r = _lib.Helix_simplifier_and_then(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_simplifier_using_params(a0, a1, a2):
-    r = _lib.Helix_simplifier_using_params(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_simplifier_get_help(a0, a1):
-    r = _lib.Helix_simplifier_get_help(a0, a1)
-    _check_error(a0)
-    return _to_pystr(r)
-
-def Helix_simplifier_get_param_descrs(a0, a1):
-    r = _lib.Helix_simplifier_get_param_descrs(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_simplifier_get_descr(a0, a1):
-    r = _lib.Helix_simplifier_get_descr(a0, _str_to_bytes(a1))
-    _check_error(a0)
-    return _to_pystr(r)
-
-def Helix_get_num_simplifiers(a0):
-    r = _lib.Helix_get_num_simplifiers(a0)
-    _check_error(a0)
-    return r
-
-def Helix_get_simplifier_name(a0, a1):
-    r = _lib.Helix_get_simplifier_name(a0, a1)
-    _check_error(a0)
-    return _to_pystr(r)
-
-def Helix_solver_add_simplifier(a0, a1, a2):
-    r = _lib.Helix_solver_add_simplifier(a0, a1, a2)
-    _check_error(a0)
-    return r
 
 def Helix_mk_ast_vector(a0):
     r = _lib.Helix_mk_ast_vector(a0)

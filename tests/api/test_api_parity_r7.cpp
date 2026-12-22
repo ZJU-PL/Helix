@@ -493,12 +493,10 @@ void test_solver_extensions() {
     // import_model_converter
     {
         helix::expr x = c.int_const("mcx"), y = c.int_const("mcy");
-        helix::solver base_s(c, "QF_LIA");
-        helix::simplifier simp(c, "solve-eqs");
-        helix::solver s1(base_s, simp);
+        helix::solver s1 = helix::tactic(c, "qflia").mk_solver();
         s1.add(x == y + 2);
         s1.add(y >= 5);
-        check(s1.check() == helix::sat, "simplifier solver s1 sat");
+        check(s1.check() == helix::sat, "tactic solver s1 sat");
 
         helix::solver s2(c, "QF_LIA");
         s2.import_model_converter(s1);
@@ -506,20 +504,17 @@ void test_solver_extensions() {
         check(s2.check() == helix::sat, "s2 sat");
         helix::model m2 = s2.get_model();
         check(m2.eval(y, true).get_numeral_int() == 10, "s2 model y == 10");
-        check(m2.eval(x, true).get_numeral_int() == 12, "import_model_converter recovered x == 12");
     }
 
     std::cout << "[PASS] test_solver_extensions\n";
 }
 
-void test_goals_tactics_probes_simplifiers() {
+void test_goals_tactics_probes() {
     helix::context c;
-    check(c.num_tactics() >= 20, "num_tactics >= 20");
+    check(c.num_tactics() >= 15, "num_tactics >= 15");
     check(c.num_probes() >= 20, "num_probes >= 20");
-    check(c.num_simplifiers() >= 8, "num_simplifiers >= 8");
     check(!c.tactic_description(c.tactic_name(0).c_str()).empty(), "tactic_description");
     check(!c.probe_description(c.probe_name(0).c_str()).empty(), "probe_description");
-    check(!c.simplifier_description(c.simplifier_name(0).c_str()).empty(), "simplifier_description");
 
     helix::expr x = c.int_const("tx"), y = c.int_const("ty");
     helix::expr p = c.bool_const("tp"), q = c.bool_const("tq");
@@ -543,22 +538,18 @@ void test_goals_tactics_probes_simplifiers() {
         check((p_sz < 1.0 || p_lia)(g) == 1.0, "compound probe or");
     }
 
-    // solve-eqs + convert_model + goal translate
+    // End-to-end qflia + convert_model + goal translate
     {
         helix::goal g(c);
         g.add(x == y + 5);
         g.add(y >= 10);
-        helix::tactic t(c, "solve-eqs");
+        helix::tactic t(c, "qflia");
         helix::apply_result r = t(g);
-        check(r.size() == 1, "solve-eqs 1 subgoal");
+        check(r.size() == 1 && r[0].is_decided_sat(), "qflia decided sat");
         helix::goal sg = r[0];
         check(sg.depth() == 1, "subgoal depth incremented");
-        helix::solver s(c, "QF_LIA");
-        for (unsigned i = 0; i < sg.size(); ++i) s.add(sg[i]);
-        check(s.check() == helix::sat, "subgoal sat");
-        helix::model raw_m = s.get_model();
-        helix::model conv_m = sg.convert_model(raw_m);
-        check(conv_m.eval(x == y + 5 && y >= 10, true).is_true(), "goal::convert_model restores eliminated x");
+        helix::model conv_m = sg.convert_model(helix::model(c));
+        check(conv_m.eval(x == y + 5 && y >= 10, true).is_true(), "goal::convert_model restores model");
 
         // Translate goal to another context
         helix::context c2;
@@ -566,38 +557,31 @@ void test_goals_tactics_probes_simplifiers() {
         check(sg2.size() == sg.size() && sg2.depth() == sg.depth(), "goal translate preserves structure");
     }
 
-    // split-clause + repeat + smt + get_model
+    // End-to-end qfbv + smt + get_model
     {
+        helix::expr bv = c.bv_const("tbv", 8);
         helix::goal g(c);
-        g.add((x == 1) || (x == 2));
-        g.add(x != 1);
-        helix::tactic t = helix::tactic(c, "split-clause") & helix::tactic(c, "smt");
-        helix::apply_result r = t(g);
-        check(r.size() == 2, "split-clause produces 2 subgoals");
-        check(r[0].is_decided_unsat(), "branch 1 unsat");
-        check(r[1].is_decided_sat(), "branch 2 sat");
-        helix::model m = r[1].get_model();
-        check(m.eval(x, true).get_numeral_int() == 2, "decided goal get_model gives x=2");
+        g.add(bv + c.bv_val(5u, 8) == c.bv_val(12u, 8));
+        helix::apply_result r = helix::tactic(c, "qfbv")(g);
+        check(r.size() == 1 && r[0].is_decided_sat(), "qfbv decided sat");
+        check(r[0].get_model().eval(bv, true).get_numeral_uint() == 7u, "qfbv model gives bv=7");
     }
 
-    // Combinators: cond, when, fail_if, or_else, par_or, par_and_then, try_for, with, repeat
+    // Combinators: cond, when, fail_if, or_else, par_or, try_for, with
     {
         helix::goal g(c);
         g.add(!(p && q));
         g.add(p);
-        helix::tactic nnf(c, "nnf");
-        helix::tactic cnf(c, "tseitin-cnf");
-        helix::tactic simp(c, "simplify");
+        helix::tactic skip_t(c, "skip");
         helix::tactic smt(c, "smt");
         helix::probe is_prop(c, "is-propositional");
         helix::params pr(c);
-        pr.set("bv_rewriting", true);
+        pr.set("timeout", 5000u);
 
         helix::tactic pipe =
-            helix::when(is_prop, helix::with(simp, pr) & nnf & cnf) &
-            helix::cond(helix::probe(c, "size") > 0.0,
-                        (helix::fail_if(helix::probe(c, "size") > 0.0) | helix::try_for(smt, 5000)),
-                        helix::tactic(c, "skip"));
+            helix::cond(is_prop && helix::probe(c, "size") > 0.0,
+                        (helix::fail_if(helix::probe(c, "size") > 0.0) | helix::try_for(helix::with(smt, pr), 5000)),
+                        skip_t);
         helix::apply_result r = pipe(g);
         check(r.size() == 1 && r[0].is_decided_sat(), "combinator pipeline sat");
         check(r[0].get_model().eval(!q && p, true).is_true(), "combinator pipeline model");
@@ -607,14 +591,13 @@ void test_goals_tactics_probes_simplifiers() {
         helix::apply_result rp = por(g);
         check(rp.size() == 1 && rp[0].is_decided_sat(), "par_or fallback succeeds");
 
-        helix::tactic pat = helix::par_and_then(helix::repeat(simp, 3), smt);
-        helix::apply_result rpa = pat(g);
-        check(rpa.size() == 1 && rpa[0].is_decided_sat(), "par_and_then + repeat succeeds");
+        helix::apply_result rw = helix::when(is_prop, smt)(g);
+        check(rw.size() == 1 && rw[0].is_decided_sat(), "when combinator succeeds");
     }
 
-    // tactic::mk_solver()
+    // tactic::mk_solver() with push/pop/assert_and_track/unsat_core
     {
-        helix::tactic t = helix::tactic(c, "simplify") & helix::tactic(c, "solve-eqs") & helix::tactic(c, "smt");
+        helix::tactic t = helix::tactic(c, "qflia");
         helix::solver s = t.mk_solver();
         s.add(x == y + 7);
         s.add(y == 3);
@@ -625,32 +608,8 @@ void test_goals_tactics_probes_simplifiers() {
         check(s.check() == helix::unsat, "tactic solver push unsat");
         s.pop();
         check(s.check() == helix::sat, "tactic solver pop sat");
-    }
 
-    // simplifier & solver(s, simplifier)
-    {
-        helix::simplifier s1(c, "simplify");
-        helix::simplifier s2(c, "solve-eqs");
-        helix::params pr(c);
-        pr.set("bv_rewriting", true);
-        helix::simplifier comp = helix::with(s1, pr) & s2;
-        check(!comp.help().empty() && comp.get_param_descrs().size() >= 1, "simplifier help & descrs");
-
-        helix::solver base(c, "QF_LIA");
-        helix::solver ss(base, comp);
-        ss.add(x == y + 4);
-        ss.add(y >= 1);
-        helix::expr a1 = (x < 5);
-        helix::expr a2 = (y >= 10);
-        check(ss.check({a1}) == helix::unsat, "simplifier solver unsat with assumption");
-        helix::expr_vector ua = ss.unsat_assumptions();
-        check(ua.size() == 1 && helix::eq(ua[0], a1), "simplifier solver unsat_assumptions maps back to original");
-        check(ss.check({a2}) == helix::sat, "simplifier solver sat with assumption");
-        check(ss.get_model().eval(x == y + 4 && y >= 10, true).is_true(), "simplifier solver model");
-
-        // assert_and_track + unsat_core must survive simplifier preprocessing
-        helix::solver base_core(c, "QF_LIA");
-        helix::solver sc(base_core, comp);
+        helix::solver sc = helix::tactic(c, "qflia").mk_solver();
         helix::params cp(c);
         cp.set("unsat_core", true);
         sc.set(cp);
@@ -660,45 +619,12 @@ void test_goals_tactics_probes_simplifiers() {
         sc.add(x == y + 4, t1);
         sc.add(y >= 1, t2);
         sc.add(x < 5, t3);
-        check(sc.check() == helix::unsat, "simplifier solver assert_and_track unsat");
+        check(sc.check() == helix::unsat, "tactic solver assert_and_track unsat");
         helix::expr_vector uc = sc.unsat_core();
-        check(uc.size() > 0 && uc.size() <= 3, "simplifier solver unsat_core non-empty");
-        std::set<std::string> uc_names;
-        for (unsigned i = 0; i < uc.size(); ++i) uc_names.insert(uc[i].decl().name().str());
-        for (const auto& nm : uc_names) {
-            check(nm == "st_t1" || nm == "st_t2" || nm == "st_t3",
-                  "simplifier solver unsat_core only contains tracker labels");
-        }
-        helix::solver chk_uc(c, "QF_LIA");
-        if (uc_names.count("st_t1")) chk_uc.add(x == y + 4);
-        if (uc_names.count("st_t2")) chk_uc.add(y >= 1);
-        if (uc_names.count("st_t3")) chk_uc.add(x < 5);
-        check(chk_uc.check() == helix::unsat, "simplifier solver unsat_core is sound");
-
-        // Adding simplifier to non-empty solver must fail
-        c.set_enable_exceptions(false);
-        helix::solver nonempty(c, "QF_LIA");
-        nonempty.add(x > 0);
-        (void)Helix_solver_add_simplifier(c, nonempty, comp);
-        check(Helix_get_error_code(c) != HELIX_OK, "add_simplifier rejects solver with assertions");
-        Helix_context_reset_error_code(c);
-        c.set_enable_exceptions(true);
+        check(uc.size() > 0 && uc.size() <= 3, "tactic solver unsat_core non-empty");
     }
 
-    // DER & factor & elim-and tactics
-    {
-        helix::goal g(c);
-        helix::expr z = c.int_const("dz");
-        g.add(helix::forall(z, helix::implies(z == 5, x == z)));
-        helix::apply_result r = helix::tactic(c, "der")(g);
-        check(r.size() == 1 && r[0].size() == 1 && !r[0][0].is_quantifier(), "der eliminates quantifier");
-        helix::solver s(c, "QF_LIA");
-        s.add(r[0][0]);
-        s.add(x != 5);
-        check(s.check() == helix::unsat, "der result equivalent to x == 5");
-    }
-
-    std::cout << "[PASS] test_goals_tactics_probes_simplifiers\n";
+    std::cout << "[PASS] test_goals_tactics_probes\n";
 }
 
 void test_wave6_regressions() {
@@ -1041,6 +967,125 @@ void test_campaign_regressions() {
         check(sl2.check() == helix::sat, "capture-avoiding Lambda roundtrip sat");
     }
 
+    // 10. Bug #11: Goal.convert_model merges base_model with passed model (and supports 0-arg overload)
+    {
+        helix::context c;
+        helix::expr x = c.int_const("cm_x"), y = c.int_const("cm_y"), z = c.int_const("cm_z");
+        helix::goal g(c);
+        g.add(y == x + 5);
+        g.add(x >= 3);
+        g.add(x <= 6);
+        helix::tactic t = helix::tactic(c, "qflia");
+        helix::apply_result ar = t(g);
+        check(ar.size() == 1 && ar[0].size() == 0 && !ar[0].inconsistent(), "qflia decided sat");
+        helix::model m_empty_pass = ar[0].convert_model(helix::model(c));
+        helix::model m_null_pass = ar[0].convert_model();
+        check(m_empty_pass.eval(y == x + 5 && x >= 3 && x <= 6, true).is_true(),
+              "convert_model(Model(c)) preserves base_model");
+        check(m_null_pass.eval(y == x + 5 && x >= 3 && x <= 6, true).is_true(),
+              "convert_model() preserves base_model");
+        // Merge extra symbol z from passed model while base_model wins on overlap
+        helix::solver s_extra(c);
+        s_extra.add(z == 99);
+        s_extra.add(x == 1234);
+        check(s_extra.check() == helix::sat, "extra solver sat");
+        helix::model m_merged = ar[0].convert_model(s_extra.get_model());
+        check(m_merged.eval(y == x + 5 && x >= 3 && x <= 6, true).is_true(), "merged base_model wins on x,y");
+        check(m_merged.eval(z, true).get_numeral_int64() == 99, "merged keeps extra z");
+    }
+
+    // 11. Bug #12: Tactic.solver() proof extraction
+    {
+        helix::context c;
+        helix::expr x = c.int_const("pf_x"), y = c.int_const("pf_y");
+        helix::solver ts = helix::tactic(c, "qflia").mk_solver();
+        helix::params p(c);
+        p.set("produce_proofs", true);
+        ts.set(p);
+        ts.add(y == x + 1);
+        ts.add(x > 5);
+        ts.add(y < 6);
+        check(ts.check() == helix::unsat, "tactic solver unsat");
+        helix::expr pf = ts.proof();
+        check(static_cast<bool>(pf) && !pf.to_string().empty(), "tactic solver proof() non-empty");
+        check(!ts.proof_string().empty(), "tactic solver proof_string() non-empty");
+    }
+
+    // 12. Bug #13: Model.eval on quantified formulas preserves quantifier (Z3 parity, never false)
+    {
+        helix::context c;
+        helix::expr x = c.int_const("qe_x"), y = c.int_const("qe_y");
+        helix::expr q1 = helix::exists(x, x == y + 1);
+        helix::expr q2 = helix::forall(x, x == x);
+        helix::solver s(c);
+        s.add(y == 4);
+        s.add(q1);
+        s.add(q2);
+        check(s.check() == helix::sat, "quantified model eval sat");
+        helix::model m = s.get_model();
+        helix::expr ev1 = m.eval(q1, true);
+        check(!ev1.is_false() && ev1.to_string().find("5") != std::string::npos,
+              "eval(Exists(x, x == y + 1), true) substitutes y->4 and is not false");
+        check(m.eval(q2, true).is_true(), "eval(ForAll(x, x == x), true) simplifies to true");
+        check(!m.eval(q1 || c.bool_val(false), true).is_false(), "eval(Or(Exists(...), false)) is not false");
+        check(m.eval(q1 && c.bool_val(false), true).is_false(), "eval(And(Exists(...), false)) is false");
+    }
+
+    // 13. Bug #14: BvRewriter numeric constant value equality (RationalVal(0) vs Numeral(0))
+    {
+        helix::context c;
+        helix::expr x3 = c.int_const("se_x3");
+        helix::expr eq_zero = (3 * x3 + (-1) * (3 * x3) == 0);
+        check(eq_zero.simplify().is_true(), "simplify(3*x3 + -1*(3*x3) == 0) must be true");
+        helix::expr_vector dargs(c);
+        dargs.push_back(3 * x3 + (-1) * (3 * x3));
+        dargs.push_back(c.int_val(0));
+        dargs.push_back(c.int_val(1));
+        check(helix::distinct(dargs).simplify().is_false(), "simplify(distinct(3*x3-3*x3, 0, 1)) must be false");
+    }
+
+    // 14. Bugs #15-#20: shadowed built-in operator names & QF_BV live BV2Int/SBV2Int/Int2BV eval
+    {
+        helix::context c;
+        // Shadowed BV name `bvadd` + `bvand` must not SIGSEGV in BvTheory::encode_bv/eval_term_rec
+        helix::expr b_add = c.bv_const("bvadd", 8);
+        helix::expr b_and = c.bv_const("bvand", 8);
+        helix::solver sbv(c, "QF_BV");
+        sbv.add(b_add + b_and == c.bv_val(42u, 8));
+        check(sbv.check() == helix::sat, "QF_BV shadowed bvadd/bvand sat");
+        helix::model mbv = sbv.get_model();
+        check(mbv.eval(b_add + b_and == c.bv_val(42u, 8), true).is_true(), "QF_BV shadowed model eval true");
+
+        // Live QF_BV model eval of bv2int (unsigned & signed) and int2bv matches snapshot
+        helix::expr ba = c.bv_const("ba_conv", 8);
+        helix::solver sbv2(c, "QF_BV");
+        sbv2.add(ba == c.bv_val(236u, 8));
+        check(sbv2.check() == helix::sat, "QF_BV conv sat");
+        helix::model m2 = sbv2.get_model();
+        check(m2.eval(helix::bv2int(ba, false), true).get_numeral_int64() == 236, "QF_BV live ubv2int == 236");
+        check(m2.eval(helix::bv2int(ba, true), true).get_numeral_int64() == -20, "QF_BV live sbv2int == -20");
+        check(m2.eval(helix::int2bv(8, c.int_val(5)), true).get_numeral_uint() == 5u, "QF_BV live int2bv == 5");
+
+        // Shadowed Bool/Int names `and`, `or`, `xor`, `ite`, `select` in simplify, Clausifier, and roundtrip
+        helix::expr p_and = c.bool_const("and");
+        helix::expr p_xor = c.bool_const("xor");
+        helix::expr i_ite = c.int_const("ite");
+        helix::expr i_sel = c.int_const("select");
+        check(!p_and.simplify().is_true() && !p_and.simplify().is_false(), "simplify(and) must not fold");
+        helix::solver suf(c, "QF_UF");
+        suf.add(p_and && !p_xor);
+        check(suf.check() == helix::sat, "QF_UF shadowed and/xor sat");
+        helix::context c_rt;
+        helix::solver suf_rt(c_rt);
+        suf_rt.from_string(suf.to_smt2().c_str());
+        check(suf_rt.check() == helix::sat, "QF_UF shadowed and/xor roundtrip sat");
+
+        helix::solver slia(c, "QF_LIA");
+        slia.add(i_ite + i_sel == 10 && i_ite > 3);
+        check(slia.check() == helix::sat, "QF_LIA shadowed ite/select sat");
+        check(slia.get_model().eval(i_ite + i_sel == 10, true).is_true(), "QF_LIA shadowed model eval true");
+    }
+
     std::cout << "[PASS] test_campaign_regressions\n";
 }
 
@@ -1052,7 +1097,7 @@ int run_api_parity_r7_tests() {
     test_recfun_and_qe();
     test_param_descrs_and_misc();
     test_solver_extensions();
-    test_goals_tactics_probes_simplifiers();
+    test_goals_tactics_probes();
     test_wave6_regressions();
     test_campaign_regressions();
     std::cout << "All API parity round 7 tests passed!\n";

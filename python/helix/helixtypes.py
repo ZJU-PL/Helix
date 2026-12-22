@@ -117,7 +117,3 @@ class ProbeObj(_OpaqueHandle):
 
 class ApplyResultObj(_OpaqueHandle):
     pass
-
-
-class SimplifierObj(_OpaqueHandle):
-    pass

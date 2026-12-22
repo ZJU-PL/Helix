@@ -1498,7 +1498,7 @@ Helix_lbool HELIX_API Helix_solver_get_consequences(Helix_context c, Helix_solve
     HELIX_API_TRY
         auto* sr = to_solver(s);
         if (sr->is_pp()) {
-            ctx->set_error(HELIX_INVALID_USAGE, "consequences are not supported by tactic/simplifier solvers");
+            ctx->set_error(HELIX_INVALID_USAGE, "consequences are not supported by tactic solvers");
             return HELIX_L_UNDEF;
         }
         Theory& th = ctx->theory();
@@ -1580,7 +1580,7 @@ Helix_ast_vector HELIX_API Helix_solver_cube(Helix_context c, Helix_solver s, He
     HELIX_API_TRY
         auto* sr = to_solver(s);
         if (sr->is_pp()) {
-            ctx->set_error(HELIX_INVALID_USAGE, "cubing is not supported by tactic/simplifier solvers");
+            ctx->set_error(HELIX_INVALID_USAGE, "cubing is not supported by tactic solvers");
             return nullptr;
         }
         HelixSolver& hs = *sr->solver;
@@ -1796,7 +1796,7 @@ void HELIX_API Helix_solver_import_model_converter(Helix_context c, Helix_solver
         to_ctx(c)->set_error(HELIX_INVALID_ARG, "solvers belong to different contexts");
         return;
     }
-    // Helix solvers only change the vocabulary through tactic/simplifier eliminations; import
+    // Helix solvers only change the vocabulary through tactic eliminations; import
     // them so that models of `dst` are extended with the eliminated constants of `src`.
     model_converter_defs mc = s->imported_mc;
     mc.insert(mc.end(), s->pp_mc.begin(), s->pp_mc.end());

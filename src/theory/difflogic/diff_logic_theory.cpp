@@ -506,6 +506,10 @@ Term* DiffLogicSolver::evaluate(Term* t) {
         if (fn->is_defined()) {
             return evaluate(expand_definitions(th_, t));
         }
+        if (fn->is_uninterpreted()) {
+            if (t->sort()->is_bool_sort()) return th_.false_term();
+            return th_.constant(Rational::zero(), t->sort());
+        }
         std::string_view nm = fn->name();
         auto ps = app->parameters();
         if (t->sort()->is_numeric_sort()) {

@@ -93,6 +93,7 @@ private:
 
     void assert_pos(Term* f, const SourceAnnotation* source, Term* pf = nullptr);
     void assert_neg(Term* f, const SourceAnnotation* source, Term* pf = nullptr);
+    void assert_worklist(Term* root, bool root_pos, const SourceAnnotation* source, Term* root_pf);
     void add_clause(std::vector<Literal> lits, const SourceAnnotation* source, Term* orig = nullptr,
                     Term* pf = nullptr, std::span<Term* const> raw_lits = {});
     void add_taut_clause(std::vector<Literal> lits, const SourceAnnotation* source, Term* orig, std::string_view rule,

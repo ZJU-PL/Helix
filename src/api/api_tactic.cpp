@@ -1,11 +1,8 @@
-// Helix C API: goals, tactics, apply_results, probes, simplifiers, and
-// transform-then-solve solvers (Helix_mk_solver_from_tactic, Helix_solver_add_simplifier).
+// Helix C API: goals, end-to-end tactics, apply_results, probes, and
+// tactic-backed solvers (Helix_mk_solver_from_tactic).
 
 #include "api/api_context.hpp"
-#include "convert/core_preproc.hpp"
-#include "convert/lambda_lift.hpp"
 #include "logic/term_utils.hpp"
-#include "theory/bv/bv_rewriter.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -26,119 +23,15 @@ Term* strip_annot(Term* t) {
     return t;
 }
 
-bool is_uninterp_const(Term* t) {
-    return t && t->is_application() && t->as_app()->num_params() == 0 &&
-           t->as_app()->function()->is_uninterpreted();
-}
-
 void flatten_and(Term* t, std::vector<Term*>& out) {
     Term* s = strip_annot(t);
-    if (s->is_application() && s->as_app()->function()->name() == smtlib::AND) {
+    if (s->is_application() && !s->as_app()->function()->is_uninterpreted() &&
+        s->as_app()->function()->name() == smtlib::AND) {
         for (Term* p : s->as_app()->parameters()) flatten_and(p, out);
         return;
     }
     out.push_back(t);
 }
-
-Term* mk_and_n(Theory& th, const std::vector<Term*>& args) {
-    if (args.empty()) return th.true_term();
-    if (args.size() == 1) return args[0];
-    return th.term(smtlib::AND, args);
-}
-
-Term* mk_or_n(Theory& th, const std::vector<Term*>& args) {
-    if (args.empty()) return th.false_term();
-    if (args.size() == 1) return args[0];
-    return th.term(smtlib::OR, args);
-}
-
-Term* replace_subterms(Theory& th, Term* t, const std::unordered_map<Term*, Term*>& m,
-                       std::unordered_map<Term*, Term*>& memo) {
-    if (auto it = m.find(t); it != m.end()) return it->second;
-    if (auto it = memo.find(t); it != memo.end()) return it->second;
-    Term* res = t;
-    switch (t->kind()) {
-        case TermKind::Constant:
-        case TermKind::Variable:
-            break;
-        case TermKind::Application: {
-            auto* app = t->as_app();
-            if (app->num_params() == 0) break;
-            std::vector<Term*> args;
-            args.reserve(app->num_params());
-            bool ch = false;
-            for (Term* p : app->parameters()) {
-                Term* np = replace_subterms(th, p, m, memo);
-                ch |= (np != p);
-                args.push_back(np);
-            }
-            if (ch) res = th.term(app->function(), args);
-            break;
-        }
-        case TermKind::Let:
-            res = replace_subterms(th, formula_unlet(t), m, memo);
-            break;
-        case TermKind::Quantified: {
-            auto* q = t->as_quant();
-            std::unordered_map<Term*, Term*> inner = m;
-            for (TermVariable* v : q->variables()) inner.erase(v);
-            std::unordered_map<Term*, Term*> imemo;
-            Term* nb = replace_subterms(th, q->subformula(), inner, imemo);
-            if (nb != q->subformula()) res = th.quantified_formula(q->quantifier(), q->variables(), nb);
-            break;
-        }
-        case TermKind::Lambda: {
-            auto* lm = t->as_lambda();
-            std::unordered_map<Term*, Term*> inner = m;
-            for (TermVariable* v : lm->variables()) inner.erase(v);
-            std::unordered_map<Term*, Term*> imemo;
-            Term* nb = replace_subterms(th, lm->subterm(), inner, imemo);
-            if (nb != lm->subterm()) res = th.lambda(lm->variables(), nb);
-            break;
-        }
-        case TermKind::Annotated: {
-            auto* at = t->as_annot();
-            Term* ns = replace_subterms(th, at->subterm(), m, memo);
-            if (ns != at->subterm()) res = th.annotated_term(at->annotations(), ns);
-            break;
-        }
-        case TermKind::Match: {
-            auto* mt = t->as_match();
-            bool ch = false;
-            Term* nd = replace_subterms(th, mt->data_term(), m, memo);
-            ch |= (nd != mt->data_term());
-            std::vector<MatchTerm::Case> cases(mt->cases().begin(), mt->cases().end());
-            for (auto& c : cases) {
-                std::unordered_map<Term*, Term*> inner = m;
-                for (TermVariable* v : c.vars) inner.erase(v);
-                std::unordered_map<Term*, Term*> imemo;
-                Term* nb = replace_subterms(th, c.body, inner, imemo);
-                ch |= (nb != c.body);
-                c.body = nb;
-            }
-            if (ch) res = th.match(nd, cases);
-            break;
-        }
-    }
-    memo[t] = res;
-    return res;
-}
-
-Term* apply_mc_to_term(Theory& th, Term* t, const model_converter_defs& mc) {
-    if (mc.empty() || !t) return t;
-    Term* cur = t;
-    for (const auto& [f, def] : mc) {
-        if (!f || !def || f->num_params() != 0) continue;
-        std::unordered_map<Term*, Term*> m{{th.term(f), def}};
-        std::unordered_map<Term*, Term*> memo;
-        cur = replace_subterms(th, cur, m, memo);
-    }
-    return cur;
-}
-
-// ---------------------------------------------------------------------------
-// Goal cloning & NNF / Tseitin / elim-and / DER transformations
-// ---------------------------------------------------------------------------
 
 goal_ref* clone_goal(context* ctx, const goal_ref& src) {
     auto* g = new goal_ref(*ctx);
@@ -152,299 +45,6 @@ goal_ref* clone_goal(context* ctx, const goal_ref& src) {
     g->mc = src.mc;
     if (src.base_model) g->set_base_model(src.base_model);
     return g;
-}
-
-void set_goal_formulas(goal_ref& g, const std::vector<Term*>& fs) {
-    g.formulas.clear();
-    g.inconsistent = false;
-    for (Term* f : fs) g.add(f);
-}
-
-Term* to_nnf(Theory& th, Term* t, bool neg) {
-    t = strip_annot(t);
-    if (t == th.true_term()) return neg ? th.false_term() : th.true_term();
-    if (t == th.false_term()) return neg ? th.true_term() : th.false_term();
-    if (t->is_let()) return to_nnf(th, formula_unlet(t), neg);
-    if (t->is_quantified()) {
-        auto* q = t->as_quant();
-        int qk = neg ? (q->is_forall() ? QuantifiedFormula::EXISTS : QuantifiedFormula::FORALL)
-                     : q->quantifier();
-        return th.quantified_formula(qk, q->variables(), to_nnf(th, q->subformula(), neg));
-    }
-    if (t->is_application() && t->sort()->is_bool_sort()) {
-        auto* app = t->as_app();
-        std::string_view n = app->function()->name();
-        auto ps = app->parameters();
-        if (n == smtlib::NOT && ps.size() == 1) return to_nnf(th, ps[0], !neg);
-        if (n == smtlib::AND && !ps.empty()) {
-            std::vector<Term*> args;
-            args.reserve(ps.size());
-            for (Term* p : ps) args.push_back(to_nnf(th, p, neg));
-            return neg ? mk_or_n(th, args) : mk_and_n(th, args);
-        }
-        if (n == smtlib::OR && !ps.empty()) {
-            std::vector<Term*> args;
-            args.reserve(ps.size());
-            for (Term* p : ps) args.push_back(to_nnf(th, p, neg));
-            return neg ? mk_and_n(th, args) : mk_or_n(th, args);
-        }
-        if (n == smtlib::IMPLIES && ps.size() >= 2) {
-            // a1 => (a2 => ... => an) == !a1 \/ ... \/ !a(n-1) \/ an
-            std::vector<Term*> args;
-            args.reserve(ps.size());
-            for (size_t i = 0; i + 1 < ps.size(); ++i) args.push_back(to_nnf(th, ps[i], !neg));
-            args.push_back(to_nnf(th, ps.back(), neg));
-            return neg ? mk_and_n(th, args) : mk_or_n(th, args);
-        }
-        if ((n == smtlib::EQUALS || n == smtlib::DISTINCT || n == smtlib::XOR) &&
-            ps.size() == 2 && ps[0]->sort()->is_bool_sort()) {
-            bool want_eq = (n == smtlib::EQUALS) ? !neg : neg;
-            Term* a_pos = to_nnf(th, ps[0], false);
-            Term* a_neg = to_nnf(th, ps[0], true);
-            Term* b_pos = to_nnf(th, ps[1], false);
-            Term* b_neg = to_nnf(th, ps[1], true);
-            if (want_eq) {
-                return mk_and_n(th, {mk_or_n(th, {a_neg, b_pos}), mk_or_n(th, {a_pos, b_neg})});
-            }
-            return mk_and_n(th, {mk_or_n(th, {a_pos, b_pos}), mk_or_n(th, {a_neg, b_neg})});
-        }
-        if (n == smtlib::ITE && ps.size() == 3) {
-            Term* c_pos = to_nnf(th, ps[0], false);
-            Term* c_neg = to_nnf(th, ps[0], true);
-            Term* t_br = to_nnf(th, ps[1], neg);
-            Term* e_br = to_nnf(th, ps[2], neg);
-            return mk_and_n(th, {mk_or_n(th, {c_neg, t_br}), mk_or_n(th, {c_pos, e_br})});
-        }
-    }
-    return neg ? th.mk_not(t) : t;
-}
-
-Term* elim_and_rec(Theory& th, Term* t, std::unordered_map<Term*, Term*>& memo) {
-    if (auto it = memo.find(t); it != memo.end()) return it->second;
-    Term* res = t;
-    if (t->is_application()) {
-        auto* app = t->as_app();
-        std::vector<Term*> args;
-        args.reserve(app->num_params());
-        bool ch = false;
-        for (Term* p : app->parameters()) {
-            Term* np = elim_and_rec(th, p, memo);
-            ch |= (np != p);
-            args.push_back(np);
-        }
-        if (app->function()->name() == smtlib::AND && !args.empty()) {
-            std::vector<Term*> negs;
-            negs.reserve(args.size());
-            for (Term* a : args) negs.push_back(th.mk_not(a));
-            res = th.mk_not(mk_or_n(th, negs));
-        } else if (ch) {
-            res = th.term(app->function(), args);
-        }
-    } else if (t->is_annotated()) {
-        Term* ns = elim_and_rec(th, t->as_annot()->subterm(), memo);
-        if (ns != t->as_annot()->subterm()) res = th.annotated_term(t->as_annot()->annotations(), ns);
-    } else if (t->is_quantified()) {
-        auto* q = t->as_quant();
-        Term* nb = elim_and_rec(th, q->subformula(), memo);
-        if (nb != q->subformula()) res = th.quantified_formula(q->quantifier(), q->variables(), nb);
-    }
-    memo[t] = res;
-    return res;
-}
-
-class TseitinClausifier {
-public:
-    explicit TseitinClausifier(context* ctx) : ctx_(ctx), th_(ctx->theory()) {}
-
-    void clausify(Term* f) {
-        std::vector<Term*> conj;
-        flatten_and(f, conj);
-        for (Term* c : conj) {
-            Term* s = strip_annot(c);
-            if (s == th_.true_term()) continue;
-            if (s == th_.false_term()) { clauses_.push_back(th_.false_term()); continue; }
-            if (s->is_application() && s->as_app()->function()->name() == smtlib::OR) {
-                std::vector<Term*> lits;
-                for (Term* p : s->as_app()->parameters()) lits.push_back(encode(p));
-                clauses_.push_back(mk_or_n(th_, lits));
-            } else {
-                clauses_.push_back(encode(s));
-            }
-        }
-    }
-
-    const std::vector<Term*>& clauses() const noexcept { return clauses_; }
-
-private:
-    Term* fresh_bool() {
-        std::string nm = "__htseitin_" + std::to_string(ctx_->next_fresh_id());
-        while (th_.lookup_declared_fun(nm)) nm = "__htseitin_" + std::to_string(ctx_->next_fresh_id());
-        return th_.term(th_.declare_fun(nm, {}, th_.bool_sort()));
-    }
-
-    Term* encode(Term* t) {
-        Term* s = strip_annot(t);
-        if (auto it = cache_.find(s); it != cache_.end()) return it->second;
-        if (s == th_.true_term() || s == th_.false_term()) return s;
-        if (!s->is_application() || !s->sort()->is_bool_sort()) return s;
-        auto* app = s->as_app();
-        std::string_view n = app->function()->name();
-        auto ps = app->parameters();
-        if (n == smtlib::NOT && ps.size() == 1) {
-            Term* inner = encode(ps[0]);
-            Term* res = (inner->is_application() && inner->as_app()->function()->name() == smtlib::NOT)
-                            ? inner->as_app()->param(0)
-                            : th_.mk_not(inner);
-            cache_[s] = res;
-            return res;
-        }
-        bool is_gate = (n == smtlib::AND || n == smtlib::OR || n == smtlib::IMPLIES ||
-                        n == smtlib::XOR || n == smtlib::ITE ||
-                        ((n == smtlib::EQUALS || n == smtlib::DISTINCT) && ps.size() == 2 &&
-                         ps[0]->sort()->is_bool_sort()));
-        if (!is_gate || ps.empty()) return s;
-        std::vector<Term*> ls;
-        ls.reserve(ps.size());
-        for (Term* p : ps) ls.push_back(encode(p));
-        Term* g = fresh_bool();
-        Term* ng = th_.mk_not(g);
-        auto neg = [&](Term* x) {
-            return (x->is_application() && x->as_app()->function()->name() == smtlib::NOT)
-                       ? x->as_app()->param(0)
-                       : th_.mk_not(x);
-        };
-        if (n == smtlib::AND) {
-            std::vector<Term*> big{g};
-            for (Term* l : ls) { clauses_.push_back(mk_or_n(th_, {ng, l})); big.push_back(neg(l)); }
-            clauses_.push_back(mk_or_n(th_, big));
-        } else if (n == smtlib::OR) {
-            std::vector<Term*> big{ng};
-            for (Term* l : ls) { clauses_.push_back(mk_or_n(th_, {g, neg(l)})); big.push_back(l); }
-            clauses_.push_back(mk_or_n(th_, big));
-        } else if (n == smtlib::IMPLIES) {
-            std::vector<Term*> big{ng};
-            for (size_t i = 0; i < ls.size(); ++i) {
-                Term* l = (i + 1 == ls.size()) ? ls[i] : neg(ls[i]);
-                clauses_.push_back(mk_or_n(th_, {g, neg(l)}));
-                big.push_back(l);
-            }
-            clauses_.push_back(mk_or_n(th_, big));
-        } else if (n == smtlib::XOR) {
-            Term* acc = ls[0];
-            for (size_t i = 1; i < ls.size(); ++i) {
-                Term* b = ls[i];
-                Term* x = (i + 1 == ls.size()) ? g : fresh_bool();
-                Term* nx = neg(x);
-                clauses_.push_back(mk_or_n(th_, {nx, acc, b}));
-                clauses_.push_back(mk_or_n(th_, {nx, neg(acc), neg(b)}));
-                clauses_.push_back(mk_or_n(th_, {x, neg(acc), b}));
-                clauses_.push_back(mk_or_n(th_, {x, acc, neg(b)}));
-                acc = x;
-            }
-            if (ls.size() == 1) {
-                clauses_.push_back(mk_or_n(th_, {ng, acc}));
-                clauses_.push_back(mk_or_n(th_, {g, neg(acc)}));
-            }
-        } else if (n == smtlib::EQUALS || n == smtlib::DISTINCT) {
-            Term* a = ls[0];
-            Term* b = ls[1];
-            Term* e = (n == smtlib::EQUALS) ? g : ng;
-            Term* ne = (n == smtlib::EQUALS) ? ng : g;
-            clauses_.push_back(mk_or_n(th_, {ne, neg(a), b}));
-            clauses_.push_back(mk_or_n(th_, {ne, a, neg(b)}));
-            clauses_.push_back(mk_or_n(th_, {e, a, b}));
-            clauses_.push_back(mk_or_n(th_, {e, neg(a), neg(b)}));
-        } else { // ITE
-            Term* c = ls[0];
-            Term* a = ls[1];
-            Term* b = ls[2];
-            clauses_.push_back(mk_or_n(th_, {ng, neg(c), a}));
-            clauses_.push_back(mk_or_n(th_, {ng, c, b}));
-            clauses_.push_back(mk_or_n(th_, {g, neg(c), neg(a)}));
-            clauses_.push_back(mk_or_n(th_, {g, c, neg(b)}));
-        }
-        cache_[s] = g;
-        return g;
-    }
-
-    context* ctx_;
-    Theory& th_;
-    std::unordered_map<Term*, Term*> cache_;
-    std::vector<Term*> clauses_;
-};
-
-// Destructive Equality Resolution (DER) on a single quantifier:
-//   (forall (... x ...) (or (not (= x t)) rest))  -->  (forall (...) rest[x := t])
-// when x does not occur free in t.
-Term* apply_der_term(Theory& th, Term* root) {
-    return transform_term(th, root, [&](Term* t) -> Term* {
-        if (!t->is_quantified() || !t->as_quant()->is_forall()) return t;
-        auto* q = t->as_quant();
-        Term* body = strip_annot(q->subformula());
-        // Handle `(implies (= x t) P)` as well as `(or (not (= x t)) P)`
-        std::vector<Term*> disj;
-        if (body->is_application() && body->as_app()->function()->name() == smtlib::IMPLIES &&
-            body->as_app()->num_params() == 2) {
-            std::vector<Term*> ants;
-            flatten_and(body->as_app()->param(0), ants);
-            for (Term* a : ants) disj.push_back(th.mk_not(a));
-            disj.push_back(body->as_app()->param(1));
-        } else if (body->is_application() && body->as_app()->function()->name() == smtlib::OR) {
-            for (Term* p : body->as_app()->parameters()) disj.push_back(p);
-        } else {
-            disj.push_back(body);
-        }
-        std::vector<TermVariable*> vars(q->variables().begin(), q->variables().end());
-        bool changed = false;
-        bool progress = true;
-        while (progress) {
-            progress = false;
-            for (size_t di = 0; di < disj.size() && !progress; ++di) {
-                Term* d = strip_annot(disj[di]);
-                if (!d->is_application() || d->as_app()->function()->name() != smtlib::NOT ||
-                    d->as_app()->num_params() != 1) continue;
-                Term* eq = strip_annot(d->as_app()->param(0));
-                if (!eq->is_application() || eq->as_app()->function()->name() != smtlib::EQUALS ||
-                    eq->as_app()->num_params() != 2) continue;
-                Term* l = strip_annot(eq->as_app()->param(0));
-                Term* r = strip_annot(eq->as_app()->param(1));
-                TermVariable* xv = nullptr;
-                Term* rhs = nullptr;
-                auto find_v = [&](Term* cand) -> TermVariable* {
-                    if (!cand->is_variable()) return nullptr;
-                    auto it = std::find(vars.begin(), vars.end(), cand->as_var());
-                    return it != vars.end() ? *it : nullptr;
-                };
-                if (TermVariable* lv = find_v(l)) {
-                    bool occ = false;
-                    for (TermVariable* fv : r->free_vars()) if (fv == lv) { occ = true; break; }
-                    if (!occ) { xv = lv; rhs = r; }
-                }
-                if (!xv) {
-                    if (TermVariable* rv = find_v(r)) {
-                        bool occ = false;
-                        for (TermVariable* fv : l->free_vars()) if (fv == rv) { occ = true; break; }
-                        if (!occ) { xv = rv; rhs = l; }
-                    }
-                }
-                if (!xv) continue;
-                std::unordered_map<TermVariable*, Term*> sub{{xv, rhs}};
-                std::vector<Term*> ndisj;
-                for (size_t dj = 0; dj < disj.size(); ++dj) {
-                    if (dj == di) continue;
-                    ndisj.push_back(substitute_term(th, disj[dj], sub));
-                }
-                disj = std::move(ndisj);
-                vars.erase(std::find(vars.begin(), vars.end(), xv));
-                changed = true;
-                progress = true;
-            }
-        }
-        if (!changed) return t;
-        Term* nb = mk_or_n(th, disj);
-        if (vars.empty()) return nb;
-        return th.forall(vars, nb);
-    });
 }
 
 // ---------------------------------------------------------------------------
@@ -641,26 +241,13 @@ double eval_probe(const probe_node& p, const goal_ref& g) {
 }
 
 // ---------------------------------------------------------------------------
-// Tactics & Simplifiers registry
+// Tactics registry (end-to-end solving & control tactics)
 // ---------------------------------------------------------------------------
 
 const NamedDesc kTactics[] = {
     {"skip", "do nothing tactic"},
     {"fail", "always fail tactic"},
     {"fail-if-undecided", "fail if goal is undecided"},
-    {"simplify", "apply simplification rules (core + BV rewriter)"},
-    {"solve-eqs", "eliminate variables by solving equalities"},
-    {"propagate-values", "propagate constant and Boolean values"},
-    {"ctx-simplify", "apply context-dependent simplification rules"},
-    {"ctx-solver-simplify", "apply context-dependent simplification rules"},
-    {"nnf", "put the goal into negation normal form"},
-    {"tseitin-cnf", "convert goal into CNF using Tseitin encoding"},
-    {"elim-and", "eliminate conjunctions inside formulas using De Morgan laws"},
-    {"split-clause", "split a clause in a goal into subgoals"},
-    {"factor", "factor common conjuncts out of disjunctions and learn implied equalities"},
-    {"der", "apply destructive equality resolution and tidy quantifiers"},
-    {"symmetry-reduce", "add symmetry-breaking clauses for uninterpreted sorts"},
-    {"bv-rewrite", "apply the bit-vector algebraic rewriter"},
     {"smt", "apply the general Helix SMT solver"},
     {"sat", "decide the goal using Helix"},
     {"default", "default Helix strategy"},
@@ -678,30 +265,9 @@ const NamedDesc kTactics[] = {
     {"ufbv", "decide UFBV goals"},
 };
 
-const NamedDesc kSimplifiers[] = {
-    {"skip", "do nothing simplifier"},
-    {"simplify", "apply simplification rules (core + BV rewriter)"},
-    {"solve-eqs", "eliminate variables by solving equalities"},
-    {"propagate-values", "propagate constant and Boolean values"},
-    {"ctx-simplify", "apply context-dependent simplification rules"},
-    {"nnf", "put assertions into negation normal form"},
-    {"elim-and", "eliminate conjunctions inside formulas using De Morgan laws"},
-    {"factor", "factor common conjuncts out of disjunctions and learn implied equalities"},
-    {"der", "apply destructive equality resolution and tidy quantifiers"},
-    {"symmetry-reduce", "add symmetry-breaking clauses for uninterpreted sorts"},
-    {"bv-rewrite", "apply the bit-vector algebraic rewriter"},
-};
-
 const NamedDesc* find_tactic_desc(const std::string& name) {
     for (const auto& t : kTactics) {
         if (name == t.name) return &t;
-    }
-    return nullptr;
-}
-
-const NamedDesc* find_simplifier_desc(const std::string& name) {
-    for (const auto& s : kSimplifiers) {
-        if (name == s.name) return &s;
     }
     return nullptr;
 }
@@ -802,19 +368,11 @@ TacticOut solve_goal_with_logic(TacticExec& ex, const goal_ref& g, const std::st
     return out;
 }
 
-bool param_bool(const param_entries& ps, const char* key, bool def) {
-    for (const auto& [k, v] : ps) {
-        if (k == key && std::holds_alternative<bool>(v)) return std::get<bool>(v);
-    }
-    return def;
-}
-
-// Applies a named tactic to a single goal.
+// Applies a named end-to-end or control tactic to a single goal.
 TacticOut run_named_tactic(TacticExec& ex, const std::string& name, const goal_ref& g) {
     TacticOut out;
     if (ex.timed_out()) { out.ok = false; out.err = "tactic timeout"; return out; }
     context* ctx = ex.ctx;
-    Theory& th = ctx->theory();
 
     if (name == "skip") {
         push_goal(ctx, out.subgoals, clone_goal(ctx, g));
@@ -839,168 +397,8 @@ TacticOut run_named_tactic(TacticExec& ex, const std::string& name, const goal_r
         push_goal(ctx, out.subgoals, clone_goal(ctx, g));
         return out;
     }
-    if (name == "simplify" || name == "bv-rewrite" || name == "ctx-simplify" || name == "ctx-solver-simplify") {
-        goal_ref* ng = clone_goal(ctx, g);
-        ng->depth = g.depth + 1;
-        std::vector<Term*> work = ng->formulas;
-        if (name == "ctx-simplify" || name == "ctx-solver-simplify") {
-            std::unordered_map<Term*, Term*> unit_map;
-            for (Term* f : work) {
-                Term* s = strip_annot(f);
-                if (is_uninterp_const(s) && s->sort()->is_bool_sort()) {
-                    unit_map[s] = th.true_term();
-                } else if (s->is_application() && s->as_app()->function()->name() == smtlib::NOT &&
-                           s->as_app()->num_params() == 1 && is_uninterp_const(strip_annot(s->as_app()->param(0)))) {
-                    unit_map[strip_annot(s->as_app()->param(0))] = th.false_term();
-                }
-            }
-            if (!unit_map.empty()) {
-                for (Term*& f : work) {
-                    Term* s = strip_annot(f);
-                    // Preserve the unit literal itself, simplify all other formulas with it.
-                    if (unit_map.count(s)) continue;
-                    if (s->is_application() && s->as_app()->function()->name() == smtlib::NOT &&
-                        s->as_app()->num_params() == 1 && unit_map.count(strip_annot(s->as_app()->param(0)))) {
-                        continue;
-                    }
-                    std::unordered_map<Term*, Term*> memo;
-                    f = replace_subterms(th, f, unit_map, memo);
-                }
-            }
-        }
-        bool run_bv = param_bool(ex.active_params, "bv_rewriting", true) &&
-                      param_bool(ex.active_params, "bv_rewrite", true) &&
-                      param_bool(ex.active_params, "flat", true);
-        bv::BvRewriter bv_rw(th);
-        std::vector<Term*> simp;
-        simp.reserve(work.size());
-        for (Term* f : work) {
-            Term* cur = f;
-            if (name != "bv-rewrite") {
-                cur = ctx->primary_solver().simplify(cur);
-            }
-            if (run_bv || name == "bv-rewrite") {
-                cur = bv_rw.rewrite(cur);
-            }
-            simp.push_back(cur);
-        }
-        set_goal_formulas(*ng, simp);
-        push_goal(ctx, out.subgoals, ng);
-        return out;
-    }
-    if (name == "solve-eqs" || name == "propagate-values") {
-        goal_ref* ng = clone_goal(ctx, g);
-        ng->depth = g.depth + 1;
-        std::vector<Term*> work = ng->formulas;
-        std::vector<std::pair<Term*, Term*>> elims;
-        if (!work.empty()) {
-            apply_core_subst(th, work, elims);
-        }
-        // apply_core_subst returns elims in reverse-topological order (or elimination order);
-        // record (FunctionSymbol*, Term*) for model conversion.
-        for (const auto& [lhs, rhs] : elims) {
-            if (is_uninterp_const(lhs)) {
-                ng->mc.emplace_back(lhs->as_app()->function(), rhs);
-            }
-        }
-        bv::BvRewriter bv_rw(th);
-        for (Term*& f : work) {
-            f = bv_rw.rewrite(ctx->primary_solver().simplify(f));
-        }
-        set_goal_formulas(*ng, work);
-        push_goal(ctx, out.subgoals, ng);
-        return out;
-    }
-    if (name == "nnf") {
-        goal_ref* ng = clone_goal(ctx, g);
-        ng->depth = g.depth + 1;
-        std::vector<Term*> next;
-        next.reserve(ng->formulas.size());
-        for (Term* f : ng->formulas) next.push_back(to_nnf(th, f, false));
-        set_goal_formulas(*ng, next);
-        push_goal(ctx, out.subgoals, ng);
-        return out;
-    }
-    if (name == "elim-and") {
-        goal_ref* ng = clone_goal(ctx, g);
-        ng->depth = g.depth + 1;
-        std::unordered_map<Term*, Term*> memo;
-        std::vector<Term*> next;
-        next.reserve(ng->formulas.size());
-        for (Term* f : ng->formulas) next.push_back(elim_and_rec(th, f, memo));
-        set_goal_formulas(*ng, next);
-        push_goal(ctx, out.subgoals, ng);
-        return out;
-    }
-    if (name == "tseitin-cnf") {
-        goal_ref* ng = clone_goal(ctx, g);
-        ng->depth = g.depth + 1;
-        TseitinClausifier tc(ctx);
-        for (Term* f : ng->formulas) tc.clausify(f);
-        set_goal_formulas(*ng, tc.clauses());
-        push_goal(ctx, out.subgoals, ng);
-        return out;
-    }
-    if (name == "split-clause") {
-        // Find the shortest top-level disjunction (length >= 2) and split on it.
-        size_t best_idx = g.formulas.size();
-        size_t best_len = SIZE_MAX;
-        for (size_t i = 0; i < g.formulas.size(); ++i) {
-            Term* s = strip_annot(g.formulas[i]);
-            if (s->is_application() && s->as_app()->function()->name() == smtlib::OR &&
-                s->as_app()->num_params() >= 2 && s->as_app()->num_params() < best_len) {
-                best_len = s->as_app()->num_params();
-                best_idx = i;
-            }
-        }
-        if (best_idx == g.formulas.size()) {
-            out.ok = false;
-            out.err = "split-clause: no clause to split";
-            return out;
-        }
-        auto ps = strip_annot(g.formulas[best_idx])->as_app()->parameters();
-        for (Term* lit : ps) {
-            goal_ref* ng = clone_goal(ctx, g);
-            ng->depth = g.depth + 1;
-            ng->formulas.erase(ng->formulas.begin() + static_cast<std::ptrdiff_t>(best_idx));
-            ng->add(lit);
-            push_goal(ctx, out.subgoals, ng);
-        }
-        return out;
-    }
-    if (name == "factor") {
-        goal_ref* ng = clone_goal(ctx, g);
-        ng->depth = g.depth + 1;
-        std::vector<Term*> next;
-        next.reserve(ng->formulas.size());
-        for (Term* f : ng->formulas) next.push_back(factor_common_conjuncts(th, f));
-        for (Term* eq : learn_implied_equalities(th, next)) next.push_back(eq);
-        set_goal_formulas(*ng, next);
-        push_goal(ctx, out.subgoals, ng);
-        return out;
-    }
-    if (name == "der") {
-        goal_ref* ng = clone_goal(ctx, g);
-        ng->depth = g.depth + 1;
-        std::vector<Term*> next;
-        next.reserve(ng->formulas.size());
-        for (Term* f : ng->formulas) next.push_back(apply_der_term(th, f));
-        tidy_quantifiers(th, next);
-        set_goal_formulas(*ng, next);
-        push_goal(ctx, out.subgoals, ng);
-        return out;
-    }
-    if (name == "symmetry-reduce") {
-        goal_ref* ng = clone_goal(ctx, g);
-        ng->depth = g.depth + 1;
-        std::vector<Term*> next = ng->formulas;
-        apply_symmetry_breaking(th, next);
-        set_goal_formulas(*ng, next);
-        push_goal(ctx, out.subgoals, ng);
-        return out;
-    }
 
-    // Deciding tactics: map name -> logic.
+    // End-to-end deciding tactics: map name -> logic.
     if (name == "smt" || name == "sat" || name == "default") return solve_goal_with_logic(ex, g, "");
     if (name == "qfbv") return solve_goal_with_logic(ex, g, "QF_BV");
     if (name == "qflia") return solve_goal_with_logic(ex, g, "QF_LIA");
@@ -1020,10 +418,6 @@ TacticOut run_named_tactic(TacticExec& ex, const std::string& name, const goal_r
     return out;
 }
 
-bool goals_equal(const goal_ref& a, const goal_ref& b) {
-    return a.inconsistent == b.inconsistent && a.formulas == b.formulas;
-}
-
 TacticOut run_tactic(TacticExec& ex, const tactic_node& t, const goal_ref& g) {
     if (ex.timed_out()) {
         TacticOut out;
@@ -1035,27 +429,6 @@ TacticOut run_tactic(TacticExec& ex, const tactic_node& t, const goal_ref& g) {
     switch (t.kind) {
         case tactic_node::kind_t::Named:
             return run_named_tactic(ex, t.name, g);
-        case tactic_node::kind_t::AndThen:
-        case tactic_node::kind_t::ParAndThen: {
-            TacticOut r1 = run_tactic(ex, *t.children[0], g);
-            if (!r1.ok) return r1;
-            TacticOut out;
-            for (goal_ref* sg : r1.subgoals) {
-                if (sg->inconsistent) {
-                    push_goal(ctx, out.subgoals, clone_goal(ctx, *sg));
-                    continue;
-                }
-                TacticOut r2 = run_tactic(ex, *t.children[1], *sg);
-                if (!r2.ok) {
-                    release_goals(ctx, r1.subgoals);
-                    release_goals(ctx, out.subgoals);
-                    return r2;
-                }
-                for (goal_ref* sg2 : r2.subgoals) out.subgoals.push_back(sg2);
-            }
-            release_goals(ctx, r1.subgoals);
-            return out;
-        }
         case tactic_node::kind_t::OrElse:
         case tactic_node::kind_t::ParOr: {
             std::string last_err = "tactic failed";
@@ -1097,44 +470,6 @@ TacticOut run_tactic(TacticExec& ex, const tactic_node& t, const goal_ref& g) {
             }
             TacticOut out;
             push_goal(ctx, out.subgoals, clone_goal(ctx, g));
-            return out;
-        }
-        case tactic_node::kind_t::Repeat: {
-            unsigned cap = std::min(t.num, 64u);
-            std::vector<goal_ref*> cur;
-            push_goal(ctx, cur, clone_goal(ctx, g));
-            for (unsigned iter = 0; iter < cap; ++iter) {
-                if (ex.timed_out()) {
-                    release_goals(ctx, cur);
-                    TacticOut out;
-                    out.ok = false;
-                    out.err = "tactic timeout";
-                    return out;
-                }
-                std::vector<goal_ref*> next;
-                bool any_changed = false;
-                for (goal_ref* sg : cur) {
-                    if (sg->inconsistent) {
-                        push_goal(ctx, next, clone_goal(ctx, *sg));
-                        continue;
-                    }
-                    TacticOut r = run_tactic(ex, *t.children[0], *sg);
-                    if (!r.ok) {
-                        // Z3 repeat stops on failure and preserves the current subgoal.
-                        push_goal(ctx, next, clone_goal(ctx, *sg));
-                        continue;
-                    }
-                    if (r.subgoals.size() != 1 || !goals_equal(*sg, *r.subgoals[0])) {
-                        any_changed = true;
-                    }
-                    for (goal_ref* ns : r.subgoals) next.push_back(ns);
-                }
-                release_goals(ctx, cur);
-                cur = std::move(next);
-                if (!any_changed) break;
-            }
-            TacticOut out;
-            out.subgoals = std::move(cur);
             return out;
         }
         case tactic_node::kind_t::UsingParams: {
@@ -1237,7 +572,6 @@ void pp_solver_reset_results(solver_ref* sr) {
 Helix_lbool pp_solver_check(context* ctx, solver_ref* sr, const std::vector<Term*>& assumptions) {
     pp_solver_reset_results(sr);
     sr->pp_epoch = sr->model_epoch;
-    Theory& th = ctx->theory();
 
     auto* g = new goal_ref(*ctx);
     ctx->hold(g);
@@ -1248,9 +582,7 @@ Helix_lbool pp_solver_check(context* ctx, solver_ref* sr, const std::vector<Term
 
     std::vector<Term*> asserts = get_ctx_assertions(ctx, sr);
     for (Term* a : asserts) g->add(a);
-    if (sr->pp_tactic) {
-        for (Term* a : assumptions) g->add(a);
-    }
+    for (Term* a : assumptions) g->add(a);
 
     TacticExec ex;
     ex.ctx = ctx;
@@ -1261,8 +593,6 @@ Helix_lbool pp_solver_check(context* ctx, solver_ref* sr, const std::vector<Term
     }
 
     if ((g->unsat_cores && !sr->tracked_assertions.empty()) || g->proofs) {
-        // Cross-assertion simplification strips/merges :named annotations and does not emit
-        // proof derivations from original assertions; solve directly to preserve soundness.
         solver_ref* tmp = ctx->mk_solver(sr->logic_name);
         ctx->hold(tmp);
         struct TGuard { context* c; solver_ref* s; ~TGuard() { c->release(s); } } tguard{ctx, tmp};
@@ -1297,8 +627,7 @@ Helix_lbool pp_solver_check(context* ctx, solver_ref* sr, const std::vector<Term
         return sr->pp_result;
     }
 
-    tactic_ptr pipeline = sr->pp_tactic ? sr->pp_tactic : sr->pp_simplifier;
-    TacticOut res = run_tactic(ex, *pipeline, *g);
+    TacticOut res = run_tactic(ex, *sr->pp_tactic, *g);
     if (!res.ok) {
         sr->pp_result = HELIX_L_UNDEF;
         sr->pp_reason = res.err;
@@ -1306,7 +635,7 @@ Helix_lbool pp_solver_check(context* ctx, solver_ref* sr, const std::vector<Term
     }
     struct RGuard { context* c; std::vector<goal_ref*>& gs; ~RGuard() { release_goals(c, gs); } } rguard{ctx, res.subgoals};
 
-    // Fast path: all subgoals already inconsistent (for tactic mode, or simplifier mode with no assumptions).
+    // Fast path: all subgoals already inconsistent.
     bool all_unsat = true;
     for (goal_ref* sg : res.subgoals) {
         if (!sg->inconsistent) { all_unsat = false; break; }
@@ -1317,21 +646,19 @@ Helix_lbool pp_solver_check(context* ctx, solver_ref* sr, const std::vector<Term
         return HELIX_L_FALSE;
     }
 
-    // Fast path (tactic mode): a subgoal was already decided SAT.
-    if (sr->pp_tactic) {
-        for (goal_ref* sg : res.subgoals) {
-            if (!sg->inconsistent && sg->formulas.empty()) {
-                model_ref* m = convert_model(ctx, sg->base_model, sg->mc);
-                ctx->hold(m);
-                sr->pp_model = m;
-                sr->pp_mc = sg->mc;
-                sr->pp_result = HELIX_L_TRUE;
-                return HELIX_L_TRUE;
-            }
+    // Fast path: a subgoal was already decided SAT.
+    for (goal_ref* sg : res.subgoals) {
+        if (!sg->inconsistent && sg->formulas.empty()) {
+            model_ref* m = convert_model(ctx, sg->base_model, sg->mc);
+            ctx->hold(m);
+            sr->pp_model = m;
+            sr->pp_mc = sg->mc;
+            sr->pp_result = HELIX_L_TRUE;
+            return HELIX_L_TRUE;
         }
     }
 
-    // Solve remaining subgoals with fresh HelixSolvers inheriting logic & options.
+    // Fallback: solve any undecided subgoals (e.g. from `skip`) with fresh HelixSolvers.
     bool saw_unknown = false;
     std::string unk_reason;
     for (goal_ref* sg : res.subgoals) {
@@ -1343,29 +670,11 @@ Helix_lbool pp_solver_check(context* ctx, solver_ref* sr, const std::vector<Term
         if (ex.has_deadline) {
             tmp->solver->set_option(smtlib::TIMEOUT, static_cast<int64_t>(ex.remaining_ms()));
         }
-        // When tracking unsat cores in simplifier mode with tracked assertions, assert the
-        // simplified subterms while preserving :named labels if the goal kept 1:1 count, or
-        // assert the simplified formulas directly.
         for (Term* f : sg->formulas) {
             ensure_rec_axioms(ctx, tmp, f);
             tmp->solver->assert_term(ctx_to_solver_term(ctx, tmp, f));
         }
-        LBool r;
-        std::unordered_map<Term*, Term*> simp_to_orig;
-        if (!sr->pp_tactic && !assumptions.empty()) {
-            std::vector<Term*> sa;
-            sa.reserve(assumptions.size());
-            for (Term* a : assumptions) {
-                Term* sub_a = apply_mc_to_term(th, a, sg->mc);
-                ensure_rec_axioms(ctx, tmp, sub_a);
-                Term* st = ctx_to_solver_term(ctx, tmp, sub_a);
-                simp_to_orig[sub_a] = a;
-                sa.push_back(st);
-            }
-            r = tmp->solver->check_sat_assuming(sa);
-        } else {
-            r = tmp->solver->check_sat();
-        }
+        LBool r = tmp->solver->check_sat();
         if (r == LBool::SAT) {
             model_ref* raw_m = snapshot_model(ctx, *tmp->solver, tmp->owns_solver);
             model_ref* conv = convert_model(ctx, raw_m, sg->mc);
@@ -1379,21 +688,7 @@ Helix_lbool pp_solver_check(context* ctx, solver_ref* sr, const std::vector<Term
         }
         if (r == LBool::UNSAT) {
             if (res.subgoals.size() == 1) {
-                if (!sr->pp_tactic && !assumptions.empty()) {
-                    translator tr(tmp->solver->theory(), th);
-                    for (Term* ct : tmp->solver->get_unsat_assumptions()) {
-                        Term* cctx = tr.translate_term(ct);
-                        auto it = simp_to_orig.find(cctx);
-                        sr->pp_core.push_back(it != simp_to_orig.end() ? it->second : cctx);
-                    }
-                    // Keep pp_last nullptr when assumptions were rewritten so unsat_assumptions
-                    // returns the original caller terms in sr->pp_core.
-                    if (sg->mc.empty()) {
-                        sr->pp_last = ctx->detach_solver(tmp);
-                    }
-                } else {
-                    sr->pp_last = ctx->detach_solver(tmp);
-                }
+                sr->pp_last = ctx->detach_solver(tmp);
             }
             continue;
         }
@@ -1678,17 +973,6 @@ void HELIX_API Helix_tactic_dec_ref(Helix_context, Helix_tactic t) {
     if (t) to_tactic(t)->dec_ref();
 }
 
-Helix_tactic HELIX_API Helix_tactic_and_then(Helix_context c, Helix_tactic t1, Helix_tactic t2) {
-    HELIX_RESET_ERR_RET(c, nullptr);
-    if (!t1 || !t2) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null tactic"); return nullptr; }
-    HELIX_API_TRY
-        auto n = std::make_shared<tactic_node>();
-        n->kind = tactic_node::kind_t::AndThen;
-        n->children = {to_tactic(t1)->node, to_tactic(t2)->node};
-        return of_tactic(new tactic_ref(*to_ctx(c), std::move(n)));
-    HELIX_API_CATCH(c, nullptr)
-}
-
 Helix_tactic HELIX_API Helix_tactic_or_else(Helix_context c, Helix_tactic t1, Helix_tactic t2) {
     HELIX_RESET_ERR_RET(c, nullptr);
     if (!t1 || !t2) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null tactic"); return nullptr; }
@@ -1710,17 +994,6 @@ Helix_tactic HELIX_API Helix_tactic_par_or(Helix_context c, unsigned num, Helix_
             if (!ts[i]) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null tactic in par_or"); return nullptr; }
             n->children.push_back(to_tactic(ts[i])->node);
         }
-        return of_tactic(new tactic_ref(*to_ctx(c), std::move(n)));
-    HELIX_API_CATCH(c, nullptr)
-}
-
-Helix_tactic HELIX_API Helix_tactic_par_and_then(Helix_context c, Helix_tactic t1, Helix_tactic t2) {
-    HELIX_RESET_ERR_RET(c, nullptr);
-    if (!t1 || !t2) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null tactic"); return nullptr; }
-    HELIX_API_TRY
-        auto n = std::make_shared<tactic_node>();
-        n->kind = tactic_node::kind_t::ParAndThen;
-        n->children = {to_tactic(t1)->node, to_tactic(t2)->node};
         return of_tactic(new tactic_ref(*to_ctx(c), std::move(n)));
     HELIX_API_CATCH(c, nullptr)
 }
@@ -1757,18 +1030,6 @@ Helix_tactic HELIX_API Helix_tactic_cond(Helix_context c, Helix_probe p, Helix_t
         n->kind = tactic_node::kind_t::Cond;
         n->probe = to_probe(p)->node;
         n->children = {to_tactic(t1)->node, to_tactic(t2)->node};
-        return of_tactic(new tactic_ref(*to_ctx(c), std::move(n)));
-    HELIX_API_CATCH(c, nullptr)
-}
-
-Helix_tactic HELIX_API Helix_tactic_repeat(Helix_context c, Helix_tactic t, unsigned max) {
-    HELIX_RESET_ERR_RET(c, nullptr);
-    if (!t) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null tactic"); return nullptr; }
-    HELIX_API_TRY
-        auto n = std::make_shared<tactic_node>();
-        n->kind = tactic_node::kind_t::Repeat;
-        n->num = max;
-        n->children = {to_tactic(t)->node};
         return of_tactic(new tactic_ref(*to_ctx(c), std::move(n)));
     HELIX_API_CATCH(c, nullptr)
 }
@@ -2011,130 +1272,6 @@ Helix_string HELIX_API Helix_probe_get_descr(Helix_context c, Helix_string name)
     const auto* d = find_probe_desc(name);
     if (!d) { to_ctx(c)->set_error(HELIX_INVALID_ARG, std::string("unknown probe: ") + name); return ""; }
     return d->descr;
-}
-
-// =========================================================================
-// Simplifiers
-// =========================================================================
-
-Helix_simplifier HELIX_API Helix_mk_simplifier(Helix_context c, Helix_string name) {
-    HELIX_RESET_ERR_RET(c, nullptr);
-    if (!name || !find_simplifier_desc(name)) {
-        to_ctx(c)->set_error(HELIX_INVALID_ARG, std::string("unknown simplifier: ") + (name ? name : "<null>"));
-        return nullptr;
-    }
-    HELIX_API_TRY
-        auto n = std::make_shared<tactic_node>();
-        n->kind = tactic_node::kind_t::Named;
-        n->name = name;
-        return of_simp(new simplifier_ref(*to_ctx(c), std::move(n)));
-    HELIX_API_CATCH(c, nullptr)
-}
-
-void HELIX_API Helix_simplifier_inc_ref(Helix_context, Helix_simplifier s) {
-    if (s) to_simp(s)->inc_ref();
-}
-
-void HELIX_API Helix_simplifier_dec_ref(Helix_context, Helix_simplifier s) {
-    if (s) to_simp(s)->dec_ref();
-}
-
-Helix_simplifier HELIX_API Helix_simplifier_and_then(Helix_context c, Helix_simplifier s1, Helix_simplifier s2) {
-    HELIX_RESET_ERR_RET(c, nullptr);
-    if (!s1 || !s2) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null simplifier"); return nullptr; }
-    HELIX_API_TRY
-        auto n = std::make_shared<tactic_node>();
-        n->kind = tactic_node::kind_t::AndThen;
-        n->children = {to_simp(s1)->node, to_simp(s2)->node};
-        return of_simp(new simplifier_ref(*to_ctx(c), std::move(n)));
-    HELIX_API_CATCH(c, nullptr)
-}
-
-Helix_simplifier HELIX_API Helix_simplifier_using_params(Helix_context c, Helix_simplifier s, Helix_params p) {
-    HELIX_RESET_ERR_RET(c, nullptr);
-    if (!s || !p) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null simplifier or params"); return nullptr; }
-    HELIX_API_TRY
-        auto n = std::make_shared<tactic_node>();
-        n->kind = tactic_node::kind_t::UsingParams;
-        n->children = {to_simp(s)->node};
-        n->params = to_params(p)->entries;
-        return of_simp(new simplifier_ref(*to_ctx(c), std::move(n)));
-    HELIX_API_CATCH(c, nullptr)
-}
-
-Helix_string HELIX_API Helix_simplifier_get_help(Helix_context c, Helix_simplifier s) {
-    HELIX_RESET_ERR_RET(c, "");
-    if (!s) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null simplifier"); return ""; }
-    HELIX_API_TRY
-        auto* ctx = to_ctx(c);
-        const auto& node = *to_simp(s)->node;
-        std::ostringstream os;
-        if (node.kind == tactic_node::kind_t::Named) {
-            if (const auto* d = find_simplifier_desc(node.name)) os << d->name << ": " << d->descr << "\n";
-        } else {
-            os << "compound simplifier\n";
-        }
-        param_descrs_ref* pd = mk_simplify_param_descrs(ctx);
-        for (const auto& e : pd->entries) os << "  :" << e.name << " - " << e.doc << "\n";
-        if (ctx->user_ref_count()) { pd->inc_ref(); pd->dec_ref(); }
-        return ctx->mk_external_string(os.str());
-    HELIX_API_CATCH(c, "")
-}
-
-Helix_param_descrs HELIX_API Helix_simplifier_get_param_descrs(Helix_context c, Helix_simplifier s) {
-    HELIX_RESET_ERR_RET(c, nullptr);
-    if (!s) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null simplifier"); return nullptr; }
-    HELIX_API_TRY
-        return of_pd(mk_simplify_param_descrs(to_ctx(c)));
-    HELIX_API_CATCH(c, nullptr)
-}
-
-Helix_string HELIX_API Helix_simplifier_get_descr(Helix_context c, Helix_string name) {
-    HELIX_RESET_ERR_RET(c, "");
-    if (!name) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null simplifier name"); return ""; }
-    const auto* d = find_simplifier_desc(name);
-    if (!d) { to_ctx(c)->set_error(HELIX_INVALID_ARG, std::string("unknown simplifier: ") + name); return ""; }
-    return d->descr;
-}
-
-unsigned HELIX_API Helix_get_num_simplifiers(Helix_context c) {
-    HELIX_RESET_ERR_RET(c, 0);
-    return static_cast<unsigned>(std::size(kSimplifiers));
-}
-
-Helix_string HELIX_API Helix_get_simplifier_name(Helix_context c, unsigned i) {
-    HELIX_RESET_ERR_RET(c, "");
-    if (i >= std::size(kSimplifiers)) {
-        to_ctx(c)->set_error(HELIX_IOB, "simplifier index out of bounds");
-        return "";
-    }
-    return kSimplifiers[i].name;
-}
-
-Helix_solver HELIX_API Helix_solver_add_simplifier(Helix_context c, Helix_solver s, Helix_simplifier simplifier) {
-    HELIX_RESET_ERR_RET(c, nullptr);
-    if (!s || !simplifier) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null solver or simplifier"); return nullptr; }
-    HELIX_API_TRY
-        auto* ctx = to_ctx(c);
-        auto* src = to_solver(s);
-        if (!src->solver->get_assertions().empty() || src->solver->stack_level() > 0) {
-            ctx->set_error(HELIX_INVALID_ARG, "adding a simplifier to a solver with assertions or scopes is not allowed");
-            return nullptr;
-        }
-        solver_ref* dst = ctx->mk_solver(src->logic_name);
-        copy_solver_options(*src->solver, *dst->solver);
-        dst->pp_tactic = src->pp_tactic;
-        tactic_ptr sn = to_simp(simplifier)->node;
-        if (src->pp_simplifier) {
-            auto comp = std::make_shared<tactic_node>();
-            comp->kind = tactic_node::kind_t::AndThen;
-            comp->children = {src->pp_simplifier, sn};
-            dst->pp_simplifier = std::move(comp);
-        } else {
-            dst->pp_simplifier = std::move(sn);
-        }
-        return of_solver(dst);
-    HELIX_API_CATCH(c, nullptr)
 }
 
 } // extern "C"

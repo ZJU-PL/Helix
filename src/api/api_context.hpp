@@ -147,7 +147,7 @@ struct parser_context_ref final : public object {
 };
 
 // ---------------------------------------------------------------------------
-// Tactic / probe / simplifier trees (immutable, shared between handles)
+// Tactic / probe trees (immutable, shared between handles)
 // ---------------------------------------------------------------------------
 struct probe_node;
 struct tactic_node;
@@ -164,7 +164,7 @@ struct probe_node {
 };
 
 struct tactic_node {
-    enum class kind_t : uint8_t { Named, AndThen, OrElse, ParOr, ParAndThen, TryFor, When, Cond, Repeat, FailIf, UsingParams };
+    enum class kind_t : uint8_t { Named, OrElse, ParOr, TryFor, When, Cond, FailIf, UsingParams };
     kind_t kind = kind_t::Named;
     std::string name;
     std::vector<tactic_ptr> children;
@@ -196,10 +196,9 @@ struct solver_ref final : public object {
     size_t cube_sig_assertions = 0;
     unsigned cube_sig_level = 0;
 
-    // Transform-then-solve solvers (Helix_mk_solver_from_tactic / Helix_solver_add_simplifier).
+    // Tactic-backed solvers (Helix_mk_solver_from_tactic).
     tactic_ptr pp_tactic;
-    tactic_ptr pp_simplifier;
-    std::unique_ptr<HelixSolver> pp_last;      // solver used by the last check (simplifier mode)
+    std::unique_ptr<HelixSolver> pp_last;      // solver used by the last check (fallback/proof/core)
     model_ref* pp_model = nullptr;      // model of the last satisfiable check (ref held)
     model_converter_defs pp_mc;                // eliminations performed by the last check
     Helix_lbool pp_result = HELIX_L_UNDEF;
@@ -208,7 +207,7 @@ struct solver_ref final : public object {
     uint64_t pp_epoch = 0;
     model_converter_defs imported_mc;          // Helix_solver_import_model_converter
 
-    bool is_pp() const noexcept { return static_cast<bool>(pp_tactic) || static_cast<bool>(pp_simplifier); }
+    bool is_pp() const noexcept { return static_cast<bool>(pp_tactic); }
 
     solver_ref(context& c, HelixSolver* borrowed);
     solver_ref(context& c, std::unique_ptr<HelixSolver> owned);
@@ -287,11 +286,6 @@ struct tactic_ref final : public object {
 struct probe_ref final : public object {
     probe_ptr node;
     explicit probe_ref(context& c, probe_ptr n) : object(c), node(std::move(n)) {}
-};
-
-struct simplifier_ref final : public object {
-    tactic_ptr node;
-    explicit simplifier_ref(context& c, tactic_ptr n) : object(c), node(std::move(n)) {}
 };
 
 // Recursive function definition registered with Helix_add_rec_def (ctx terms).
@@ -500,8 +494,6 @@ inline tactic_ref* to_tactic(Helix_tactic t) noexcept { return reinterpret_cast<
 inline Helix_tactic of_tactic(tactic_ref* t) noexcept { return reinterpret_cast<Helix_tactic>(t); }
 inline probe_ref* to_probe(Helix_probe p) noexcept { return reinterpret_cast<probe_ref*>(p); }
 inline Helix_probe of_probe(probe_ref* p) noexcept { return reinterpret_cast<Helix_probe>(p); }
-inline simplifier_ref* to_simp(Helix_simplifier s) noexcept { return reinterpret_cast<simplifier_ref*>(s); }
-inline Helix_simplifier of_simp(simplifier_ref* s) noexcept { return reinterpret_cast<Helix_simplifier>(s); }
 
 // ---------------------------------------------------------------------------
 // Cross-module helpers (defined in api_solver.cpp / api_ext.cpp / api_tactic.cpp)
