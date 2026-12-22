@@ -558,8 +558,8 @@ bool verify_farkas_clause(Theory& th, const std::vector<Term*>& lits,
     }
     std::vector<Rational> coeffs = parse_coeff_list(coeff_str);
     if (coeffs.size() != lits.size()) {
-        // Non-matching length (e.g. duplicated/factored literal): don't reject valid solver lemma
-        return true;
+        out_error = ":farkas multiplier count does not match clause length";
+        return false;
     }
     SMTAffineTerm sum;
     bool any_strict = false;
@@ -1435,8 +1435,24 @@ bool verify_arith_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::
     };
     switch (rule) {
         case ResoluteRule::TRICHOTOMY: {
-            // Exact 3-way trichotomy over identical affine difference `d = a - b`:
-            // `(a < b) \/ (= a b) \/ (b < a)` (or equivalent `<=`/`>=`/`>`/`not` forms).
+            // Exact 3-way trichotomy over identical (or non-zero scaled / Int-tightened)
+            // affine difference `de = ea - eb`:
+            // `(de < 0) \/ (de = 0) \/ (de > 0)`.
+            auto match_nonzero_scale = [](const SMTAffineTerm& a, const SMTAffineTerm& b, Rational& out_k) -> bool {
+                if (a.summands().size() != b.summands().size() || b.summands().empty()) return false;
+                const auto& fe = *b.summands().begin();
+                const Rational* ap = a.summands().find_ptr(fe.key);
+                if (!ap || ap->is_zero() || fe.value.is_zero()) return false;
+                Rational k = ap->div(fe.value);
+                if (k.is_zero()) return false;
+                if (a.constant() != k.mul(b.constant())) return false;
+                for (const auto& ent : b.summands()) {
+                    const Rational* av = a.summands().find_ptr(ent.key);
+                    if (!av || *av != k.mul(ent.value)) return false;
+                }
+                out_k = std::move(k);
+                return true;
+            };
             for (Term* l : lits) {
                 bool neg = false;
                 Term* atom = strip_neg(l, neg);
@@ -1445,25 +1461,24 @@ bool verify_arith_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::
                     !ea->sort()->is_numeric_sort() || !eb->sort()->is_numeric_sort()) continue;
                 SMTAffineTerm de = SMTAffineTerm::from_term(ea);
                 de.add(Rational::mone(), SMTAffineTerm::from_term(eb));
-                SMTAffineTerm neg_de = de; neg_de.negate();
-                bool has_lt = false, has_gt = false;
+                if (de.is_zero()) return true;
+                // Using `negated_arith_lit_to_affine`, each other literal's negation yields
+                // `aff <= 0` (already Int-tightened when operands are Int):
+                //   aff == k * de with k > 0  =>  negated l2 implies de <= 0
+                //   aff == k * de with k < 0  =>  negated l2 implies de >= 0
+                bool has_le = false, has_ge = false;
                 for (Term* l2 : lits) {
                     if (l2 == l) continue;
-                    bool n2 = false;
-                    Term* a2 = strip_neg(l2, n2);
-                    if (!a2 || !a2->is_application() || a2->as_app()->num_params() != 2) continue;
-                    std::string_view fn = a2->as_app()->function()->name();
-                    if (fn != smtlib::LEQ && fn != smtlib::LT && fn != smtlib::GEQ && fn != smtlib::GT) continue;
-                    bool flip = (fn == smtlib::GEQ || fn == smtlib::GT);
-                    bool strict = (fn == smtlib::LT || fn == smtlib::GT);
-                    SMTAffineTerm d2 = SMTAffineTerm::from_term(a2->as_app()->param(flip ? 1 : 0));
-                    d2.add(Rational::mone(), SMTAffineTerm::from_term(a2->as_app()->param(flip ? 0 : 1)));
-                    if (n2) { d2.negate(); strict = !strict; }
-                    if (d2 == de) has_lt = true;
-                    if (d2 == neg_de) has_gt = true;
-                    (void)strict;
+                    SMTAffineTerm aff;
+                    bool st = false, ieq = false;
+                    if (!negated_arith_lit_to_affine(l2, aff, st, ieq) || ieq) continue;
+                    Rational k;
+                    if (match_nonzero_scale(aff, de, k)) {
+                        if (k.signum() > 0) has_le = true;
+                        else if (k.signum() < 0) has_ge = true;
+                    }
                 }
-                if (has_lt && has_gt) return true;
+                if (has_le && has_ge) return true;
             }
             out_error = ":trichotomy requires matching <, =, > literals on the same expression";
             return false;
@@ -3648,7 +3663,7 @@ ResoluteRule classify_tautology(const std::string& r) {
 }
 
 ResoluteRule classify_la(const std::string& r, const LAAnnotation* la) {
-    if (r == "trichotomy") return ResoluteRule::TRICHOTOMY;
+    if (r == "trichotomy" || r == "Trichotomy") return ResoluteRule::TRICHOTOMY;
     if (r == "total") return ResoluteRule::TOTAL;
     if (r == "total-int") return ResoluteRule::TOTAL_INT;
     if (r == "mulpos") return ResoluteRule::MULPOS;

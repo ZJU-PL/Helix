@@ -1618,6 +1618,106 @@ static void test_native_resolute_quant_and_preproc() {
     std::cout << "[PASS] test_native_resolute_quant_and_preproc\n";
 }
 
+void test_scaled_trichotomy_and_strict_farkas() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "FAIL: " << msg << "\n";
+            std::exit(1);
+        }
+    };
+    Theory th(Logics::value_of("QF_LIA"));
+    Sort* ints = th.int_sort();
+    Sort* ps[2] = {ints, ints};
+    Sort* bs = th.bool_sort();
+    Sort* ax_p[1] = {bs};
+    FunctionSymbol* f_ax = th.get_or_create_instantiated_fun("axiom", {}, ax_p, bs, FunctionSymbol::INTERNAL);
+    FunctionSymbol* le_f = th.get_function(smtlib::LEQ, ps);
+    FunctionSymbol* sub_f = th.get_function(smtlib::MINUS, ps);
+    FunctionSymbol* mul_f = th.get_function(smtlib::MUL, ps);
+    FunctionSymbol* add_f = th.get_function(smtlib::PLUS, ps);
+    Term* x = th.term(th.declare_fun("x", {}, ints));
+    Term* y = th.term(th.declare_fun("y", {}, ints));
+    Term* c1 = th.constant(Rational::value_of(1), ints);
+    Term* c2 = th.constant(Rational::value_of(2), ints);
+    Term* c3 = th.constant(Rational::value_of(3), ints);
+    Term* c6 = th.constant(Rational::value_of(6), ints);
+    Term* eq = th.mk_eq(th.term(mul_f, c3, x), th.term(add_f, th.term(mul_f, c3, y), c6));
+    Term* diff = th.term(sub_f, x, y);
+    Term* nle2 = th.term(th.not_fun(), th.term(le_f, diff, c2));
+    Term* le1 = th.term(le_f, diff, c1);
+    Term* nle3 = th.term(th.not_fun(), th.term(le_f, diff, c3));
+
+    auto mk_ax = [&](const std::string& rule, const std::string& val, Term* body) -> Term* {
+        std::vector<Annotation> anns(1);
+        anns[0].key = th.intern_string(rule);
+        if (!val.empty()) anns[0].value = th.intern_string(val);
+        else anns[0].value = std::monostate{};
+        return th.term(f_ax, th.annotated_term(anns, body));
+    };
+
+    Sort* p3[3] = {bs, bs, bs};
+    FunctionSymbol* f_ass = th.get_or_create_instantiated_fun("assume", {}, ax_p, bs, FunctionSymbol::INTERNAL);
+    FunctionSymbol* f_res = th.get_or_create_instantiated_fun("res", {}, p3, bs, FunctionSymbol::INTERNAL);
+    std::string err;
+    Term* good_tri = mk_ax(":trichotomy", "", th.term(th.or_fun(), eq, nle2, le1));
+    Term* a_eq = th.term(f_ass, th.term(th.not_fun(), eq));
+    Term* a_le2 = th.term(f_ass, th.term(le_f, diff, c2));
+    Term* a_nle1 = th.term(f_ass, th.term(th.not_fun(), le1));
+    Term* r1 = th.term(f_res, eq, good_tri, a_eq);
+    Term* r2 = th.term(f_res, th.term(le_f, diff, c2), a_le2, r1);
+    Term* r3 = th.term(f_res, le1, r2, a_nle1);
+    chk(ProofEngine::check_resolute_proof(th, r3, err, nullptr, false),
+        ("Scaled Int :trichotomy must pass: " + err).c_str());
+
+    AletheStats ast;
+    std::string al_txt = AletheProof::export_from_resolute(th, r3, &ast);
+    chk(ast.hole_steps == 0, ("Scaled Int :trichotomy must export with 0 Alethe holes, got " +
+                              std::to_string(ast.hole_steps) + "\n" + al_txt).c_str());
+    chk(AletheProof::check(al_txt, err, &ast, false),
+        ("Scaled Int :trichotomy Alethe proof must check cleanly: " + err).c_str());
+
+    err.clear();
+    Term* bad_tri = mk_ax(":trichotomy", "", th.term(th.or_fun(), eq, nle3, le1));
+    chk(!ProofEngine::check_resolute_proof(th, bad_tri, err, nullptr, false) &&
+            err.find(":trichotomy") != std::string::npos,
+        ("Invalid scaled Int :trichotomy must be rejected by :trichotomy rule, got: " + err).c_str());
+
+    err.clear();
+    Term* bad_fk = mk_ax(":farkas", "1,1", th.term(th.or_fun(), eq, nle2, le1));
+    chk(!ProofEngine::check_resolute_proof(th, bad_fk, err, nullptr, false) &&
+            err.find("multiplier count") != std::string::npos,
+        ("Mismatched :farkas multiplier count must be rejected, got: " + err).c_str());
+
+    // BoundProp / EqProp end-to-end check (zero-oracle Resolute + Alethe).
+    {
+        DefaultLogger logger;
+        OptionMap opts(logger, true);
+        opts.set(":print-success", false);
+        opts.set(":produce-proofs", true);
+        opts.set(":proof-level", std::string("FULL"));
+        HelixSolver solver(opts);
+        std::ostringstream out;
+        SMTLIB2Parser parser(solver, opts, out);
+        chk(parser.parse_string(
+                "(set-logic QF_LIA)\n"
+                "(declare-fun x () Int)\n"
+                "(assert (>= x 5))\n"
+                "(assert (<= x 5))\n"
+                "(assert (not (= x 5)))\n"
+                "(check-sat)\n") == 0, "parse BoundProp/EqProp test");
+        Term* pf = solver.get_proof();
+        ResoluteStats rs;
+        const auto actx = solver.alethe_export_context();
+        std::string rerr;
+        chk(ProofEngine::check_resolute_proof(
+                solver.theory(), pf, rerr, &rs, false, &actx.aux_defs, &actx.assertions),
+            ("BoundProp/EqProp Resolute must pass with 0 oracles: " + rerr).c_str());
+        chk(rs.oracle_steps == 0, "BoundProp/EqProp must have 0 oracle steps");
+    }
+
+    std::cout << "[PASS] test_scaled_trichotomy_and_strict_farkas\n";
+}
+
 int main() {
     test_resolute_and_array_interpolator();
     test_dt_interp_aux_purify_and_divlcm();
@@ -1631,6 +1731,7 @@ int main() {
     test_phase2_proof_tracker_and_provenance();
     test_phase3_proof_simplifier_lowering();
     test_native_resolute_quant_and_preproc();
+    test_scaled_trichotomy_and_strict_farkas();
     std::cout << "All proof/interp tests passed!\n";
     return 0;
 }

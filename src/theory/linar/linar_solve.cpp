@@ -955,9 +955,13 @@ void LinArSolve::propagate_bounds_for_var(LinVar* v, bool is_lower, const Infini
                 BoundConstraint* bc = *it;
                 if (!bc->is_undecided()) continue;
                 std::vector<Literal> rs;
-                if (!v->lower_reason.is_null()) rs.push_back(v->lower_reason);
-                prop_queue_.push_back({bc->get_neg_lit(), std::move(rs),
-                    engine_.own_annotation<LAAnnotation>("BoundProp")});
+                auto* ann = engine_.own_annotation<LAAnnotation>("BoundProp");
+                if (!v->lower_reason.is_null()) {
+                    rs.push_back(v->lower_reason);
+                    ann->add(bc->get_pos_lit(), Rational::one());
+                    ann->add(v->lower_reason, la_signed_coeff(v->lower_reason, Rational::one(), true));
+                }
+                prop_queue_.push_back({bc->get_neg_lit(), std::move(rs), ann});
             }
         } else {
             auto begin = std::lower_bound(v->bounds.begin(), v->bounds.end(), v->upper, cmp_bc);
@@ -968,9 +972,13 @@ void LinArSolve::propagate_bounds_for_var(LinVar* v, bool is_lower, const Infini
                 BoundConstraint* bc = *it;
                 if (!bc->is_undecided()) continue;
                 std::vector<Literal> rs;
-                if (!v->upper_reason.is_null()) rs.push_back(v->upper_reason);
-                prop_queue_.push_back({bc->get_pos_lit(), std::move(rs),
-                    engine_.own_annotation<LAAnnotation>("BoundProp")});
+                auto* ann = engine_.own_annotation<LAAnnotation>("BoundProp");
+                if (!v->upper_reason.is_null()) {
+                    rs.push_back(v->upper_reason);
+                    ann->add(bc->get_neg_lit(), Rational::one());
+                    ann->add(v->upper_reason, la_signed_coeff(v->upper_reason, Rational::one(), false));
+                }
+                prop_queue_.push_back({bc->get_pos_lit(), std::move(rs), ann});
             }
         }
     }
@@ -990,9 +998,13 @@ void LinArSolve::propagate_bounds_for_var(LinVar* v, bool is_lower, const Infini
                 LAEquality* eq = *it;
                 if (!eq->is_undecided()) continue;
                 std::vector<Literal> rs;
-                if (!v->lower_reason.is_null()) rs.push_back(v->lower_reason);
-                prop_queue_.push_back({eq->get_neg_lit(), std::move(rs),
-                    engine_.own_annotation<LAAnnotation>("EqProp")});
+                auto* ann = engine_.own_annotation<LAAnnotation>("EqProp");
+                if (!v->lower_reason.is_null()) {
+                    rs.push_back(v->lower_reason);
+                    ann->add(eq->get_pos_lit(), Rational::one());
+                    ann->add(v->lower_reason, la_signed_coeff(v->lower_reason, Rational::one(), true));
+                }
+                prop_queue_.push_back({eq->get_neg_lit(), std::move(rs), ann});
             }
         } else {
             auto cmp_inf_eq = [](const InfinitesimalNumber& b, const LAEquality* eq) {
@@ -1006,9 +1018,13 @@ void LinArSolve::propagate_bounds_for_var(LinVar* v, bool is_lower, const Infini
                 LAEquality* eq = *it;
                 if (!eq->is_undecided()) continue;
                 std::vector<Literal> rs;
-                if (!v->upper_reason.is_null()) rs.push_back(v->upper_reason);
-                prop_queue_.push_back({eq->get_neg_lit(), std::move(rs),
-                    engine_.own_annotation<LAAnnotation>("EqProp")});
+                auto* ann = engine_.own_annotation<LAAnnotation>("EqProp");
+                if (!v->upper_reason.is_null()) {
+                    rs.push_back(v->upper_reason);
+                    ann->add(eq->get_pos_lit(), Rational::mone());
+                    ann->add(v->upper_reason, la_signed_coeff(v->upper_reason, Rational::one(), false));
+                }
+                prop_queue_.push_back({eq->get_neg_lit(), std::move(rs), ann});
             }
         }
         if (v->lower.is_finite() && v->upper.is_finite() && v->lower == v->upper && v->lower.eps() == 0) {
@@ -1018,8 +1034,12 @@ void LinArSolve::propagate_bounds_for_var(LinVar* v, bool is_lower, const Infini
                 std::vector<Literal> rs;
                 if (!v->lower_reason.is_null()) rs.push_back(v->lower_reason);
                 if (!v->upper_reason.is_null() && v->upper_reason != v->lower_reason) rs.push_back(v->upper_reason);
+                bool is_tri = !v->lower_reason.is_null() && !v->upper_reason.is_null() &&
+                    v->lower_reason != v->upper_reason &&
+                    v->lower_reason.get_atom()->kind() == AtomKind::BoundConstraint &&
+                    v->upper_reason.get_atom()->kind() == AtomKind::BoundConstraint;
                 prop_queue_.push_back({(*it)->get_pos_lit(), std::move(rs),
-                    engine_.own_annotation<LAAnnotation>("EqProp")});
+                    engine_.own_annotation<LAAnnotation>(is_tri ? "Trichotomy" : "DiseqConflict")});
             }
         }
     }

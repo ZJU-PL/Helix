@@ -2843,20 +2843,25 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             for (int perm = 0; perm < 2; ++perm) {
                 Term* o0 = oth[perm];
                 Term* o1 = oth[1 - perm];
-                auto prove_imp = [&](Term* concl_lit, Term* hyp_pos_le) -> std::pair<std::string, bool> {
-                    if (concl_lit == neg_norm_lit(th, hyp_pos_le)) return {"EXACT", true};
+                auto prove_imp = [&](Term* concl_lit, Term* hyp_pos_le) -> std::pair<std::string, std::vector<Rational>> {
+                    if (concl_lit == neg_norm_lit(th, hyp_pos_le)) return {"EXACT", {}};
                     std::vector<Term*> pair{concl_lit, hyp_pos_le};
                     if (is_exact_farkas_ex(pair, {Rational::one(), Rational::one()}, false)) {
-                        return {"la_generic", true};
+                        return {"la_generic", {Rational::one(), Rational::one()}};
                     }
-                    if (is_exact_farkas_ex(pair, {Rational::one(), Rational::one()}, true)) {
-                        return {"lia_generic", true};
+                    std::vector<Rational> cs;
+                    if (solve_farkas_coeffs_mode(pair, false, cs)) {
+                        return {"la_generic", std::move(cs)};
                     }
-                    return {"", false};
+                    if (is_exact_farkas_ex(pair, {Rational::one(), Rational::one()}, true) ||
+                        solve_farkas_coeffs_mode(pair, true, cs)) {
+                        return {"lia_generic", {}};
+                    }
+                    return {"", {}};
                 };
-                auto [r0, ok0] = prove_imp(o0, le_ab);
-                auto [r1, ok1] = prove_imp(o1, le_ba);
-                if (!ok0 || !ok1) continue;
+                auto [r0, c0] = prove_imp(o0, le_ab);
+                auto [r1, c1] = prove_imp(o1, le_ba);
+                if (r0.empty() || r1.empty()) continue;
                 std::string raw_d = "t" + std::to_string(next_t++);
                 step_buf << "(step " << raw_d << " (cl (or " << fmt_term(lits[ei])
                          << " " << fmt_term(nle_ab) << " " << fmt_term(nle_ba)
@@ -2867,13 +2872,13 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                          << ") :rule or :premises (" << raw_d << "))\n";
                 stats.total_steps += 2; stats.verified_rules += 2;
                 std::vector<Term*> cur{lits[ei], norm_lit(th, nle_ab), norm_lit(th, nle_ba)};
-                auto apply_step = [&](const std::string& rkind, Term* hyp_pos_le, Term* target_o) {
+                auto apply_step = [&](const std::string& rkind, const std::vector<Rational>& rcs, Term* hyp_pos_le, Term* target_o) {
                     if (rkind == "EXACT") return;
                     Term* npiv = neg_norm_lit(th, hyp_pos_le);
                     std::string sid = "t" + std::to_string(next_t++);
                     step_buf << "(step " << sid << " (cl " << fmt_term(target_o)
                              << " " << fmt_term(hyp_pos_le) << ") :rule " << rkind;
-                    if (rkind == "la_generic") step_buf << " :args (1 1)";
+                    if (rkind == "la_generic") step_buf << " :args (" << fmt_la_generic_args({target_o, hyp_pos_le}, rcs) << ")";
                     step_buf << ")\n";
                     ++stats.total_steps; ++stats.verified_rules;
                     std::vector<Term*> nxt;
@@ -2887,8 +2892,8 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     cur_id = std::move(rid);
                     cur = std::move(nxt);
                 };
-                apply_step(r0, le_ab, o0);
-                apply_step(r1, le_ba, o1);
+                apply_step(r0, c0, le_ab, o0);
+                apply_step(r1, c1, le_ba, o1);
                 return cur_id;
             }
         }
@@ -4533,7 +4538,8 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                     (rule == ResoluteRule::ORACLE || rule == ResoluteRule::NOT_PLUS)) {
                     emitted_id = try_emit_bool_em(lits);
                 }
-                if (emitted_id.empty() && am.is_hole && rule == ResoluteRule::FARKAS) {
+                if (emitted_id.empty() && am.is_hole &&
+                    (rule == ResoluteRule::FARKAS || rule == ResoluteRule::TRICHOTOMY)) {
                     emitted_id = try_emit_la_diseq_bridge(lits);
                 }
                 if (emitted_id.empty() && am.is_hole &&
