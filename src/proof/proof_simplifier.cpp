@@ -582,14 +582,28 @@ Term* ProofSimplifier::simplify(Theory& th, Term* proof_term, ProofSimplifyStats
         std::vector<uint32_t> raw_leaf(n, kNoLit);
         std::vector<uint32_t> piv_id(n, kNoLit);
         std::vector<uint32_t> npiv_id(n, kNoLit);
+        bool proven_exact = true;
         for (uint32_t id : order) {
             auto [c1, c2] = children[id];
             Term* raw = unwrap_annot(idx.nodes[id]);
             if (c1 < 0) {
-                if (raw && raw->is_application() && raw->as_app()->num_params() == 1) {
-                    proven[id] = extract_lit_ids(li, raw->as_app()->param(0));
-                    raw_leaf[id] = li.intern(raw->as_app()->param(0));
+                if (raw && raw->is_application()) {
+                    auto* rapp = raw->as_app();
+                    if (rapp->function()->name() == "quant" && rapp->num_params() == 3) {
+                        Term* eq_q = th.term(th.get_equals_fun(th.bool_sort()),
+                                             unwrap_annot(rapp->param(0)), unwrap_annot(rapp->param(1)));
+                        uint32_t lid = li.intern(eq_q);
+                        proven[id] = {lid};
+                        raw_leaf[id] = lid;
+                        continue;
+                    }
+                    if (rapp->num_params() == 1) {
+                        proven[id] = extract_lit_ids(li, rapp->param(0));
+                        raw_leaf[id] = li.intern(rapp->param(0));
+                        continue;
+                    }
                 }
+                proven_exact = false;
                 continue;
             }
             auto* app = raw->as_app();
@@ -614,6 +628,7 @@ Term* ProofSimplifier::simplify(Theory& th, Term* proof_term, ProofSimplifyStats
                 }
             }
             if (!dir1 && !dir2) {
+                proven_exact = false;
                 proven[id] = l1;
                 continue;
             }
@@ -625,11 +640,15 @@ Term* ProofSimplifier::simplify(Theory& th, Term* proof_term, ProofSimplifyStats
         // Top-down safe-literal propagation in strict reverse-postorder (parents before children!).
         // Even simpler and faster than explicit todo stack with vector copies: `order` reversed IS
         // a valid topological order where every parent is processed strictly before both children!
+        // Skip recycling if any node's conclusion could not be tracked exactly (otherwise a bogus
+        // `proven[0]` could seed `safe_acc[0]` and soundly break a valid proof).
         std::vector<uint8_t> has_safe(n, 0);
         std::vector<LitVec> safe_acc(n);
         std::vector<int32_t> replaced(n, -1);
-        has_safe[0] = 1;
-        safe_acc[0] = proven[0];
+        if (proven_exact) {
+            has_safe[0] = 1;
+            safe_acc[0] = proven[0];
+        }
         auto push_safe = [&](int32_t cid, const LitVec& src, uint32_t extra = kNoLit) {
             if (cid < 0 || children[cid].first < 0) return;
             if (!has_safe[cid]) {

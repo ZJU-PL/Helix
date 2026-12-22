@@ -1929,6 +1929,33 @@ static void test_smtlib_probe_regressions() {
         check_zero_oracle("smtlib-deep-quant-implication", ss.str());
     }
 
+    // 5. RecyclePivots (Pass 2) must track `quant` leaf conclusions identically to Pass 1
+    // (`UFIDL/scrambled332639.smt2` / `LIA/scrambled405526.smt2` regression).
+    check_zero_oracle(
+        "smtlib-rpi-quant-leaf-ufidl",
+        "(set-logic UFIDL)\n"
+        "(declare-fun x22 () Int)\n(declare-fun x51 () Int)\n(declare-fun x17 () Int)\n"
+        "(declare-fun x9 () Int)\n(declare-fun x27 () Int)\n(declare-fun x10 () Int)\n"
+        "(declare-fun x25 () Int)\n"
+        "(declare-fun x53 (Int Int) Int)\n(declare-fun x16 (Int Int) Int)\n"
+        "(declare-fun x11 (Int Int) Int)\n(declare-fun x5 (Int Int) Int)\n"
+        "(declare-fun x23 (Int Int) Int)\n(declare-fun x14 (Int Int) Int)\n"
+        "(declare-fun x20 (Int Int) Int)\n(declare-fun x3 (Int Int) Int)\n"
+        "(assert (forall ((a Int) (b Int)) (= (= (x53 a b) x22) (<= a b))))\n"
+        "(assert (forall ((a Int) (b Int)) (= (= (x20 a b) x22) (= a b))))\n"
+        "(assert (forall ((a Int) (b Int)) (= (= (x11 a b) x22) (and (= a x22) (= b x22)))))\n"
+        "(assert (forall ((a Int) (b Int)) (= (= (x16 a b) x22) (>= a b))))\n"
+        "(assert (forall ((a Int) (b Int)) (= (= (x14 a b) x22) (> a b))))\n"
+        "(assert (forall ((a Int) (b Int)) (= (= (x23 a b) x22) (< a b))))\n"
+        "(assert (forall ((a Int) (b Int)) (= (= (x3 a b) x22) (not (= a b)))))\n"
+        "(assert (forall ((a Int) (b Int)) (= (= (x5 a b) x22) (or (= b x22) (= a x22)))))\n"
+        "(assert (let ((x28 (= x51 x17))) "
+        "(let ((x38 (>= x9 x27)) (x48 (= x10 x22)) (x12 (<= x9 x27)) "
+        "(x13 (or (> x51 x17) x28 (not x28) (< x51 x17))) (x15 (= x25 x22))) "
+        "(not (=> (=> (=> true (=> (= x9 x27) (=> (= x10 (x11 (x11 (x5 (x5 (x5 (x23 x51 x17) (x14 x51 x17)) (x20 x51 x17)) (x3 x51 x17)) (x16 x9 x27)) (x53 x9 x27))) "
+        "(and x12 x13 (=> (and x12 x13 x38) (and (=> x48 (=> true true)) x48)) x38)))) x15) x15)))))\n"
+        "(check-sat)\n");
+
     std::cout << "[PASS] test_smtlib_probe_regressions\n";
 }
 
