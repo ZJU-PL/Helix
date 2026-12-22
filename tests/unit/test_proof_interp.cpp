@@ -1592,6 +1592,29 @@ static void test_native_resolute_quant_and_preproc() {
         "(assert (and (= x 0) (exists ((y Int)) (> x 1))))\n"
         "(check-sat)\n");
 
+    check_zero_oracle_unsat(
+        "native-assumption-preproc-bridged",
+        "(set-logic QF_LIA)\n"
+        "(declare-fun p () Bool)\n"
+        "(declare-fun x () Int)\n"
+        "(define-fun f ((a Int)) Bool (< a 0))\n"
+        "(check-sat-assuming ((and p false)))\n");
+
+    check_zero_oracle_unsat(
+        "native-assumption-let-and-ineq",
+        "(set-logic QF_LIA)\n"
+        "(declare-fun x () Int)\n"
+        "(assert (>= x 0))\n"
+        "(check-sat-assuming ((let ((z x)) (< z 0))))\n");
+
+    check_zero_oracle_unsat(
+        "native-assumption-define-fun-and-eq",
+        "(set-logic QF_LIA)\n"
+        "(declare-fun x () Int)\n"
+        "(define-fun negx ((a Int)) Bool (= a (- 1)))\n"
+        "(assert (= x 1))\n"
+        "(check-sat-assuming ((negx x)))\n");
+
     std::cout << "[PASS] test_native_resolute_quant_and_preproc\n";
 }
 
