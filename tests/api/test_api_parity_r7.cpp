@@ -1011,6 +1011,36 @@ void test_campaign_regressions() {
               "depth-40 LIA DAG model eval == 2^40");
     }
 
+    // 9. Capture-avoiding substitute on ForAll & Lambda (including to_smt2 -> from_string roundtrip)
+    {
+        helix::context c, c2;
+        helix::expr x = c.int_const("x");
+        helix::expr y = c.int_const("y");
+        helix::expr qf = helix::forall(x, helix::implies(x == 0, y == 5));
+        helix::expr_vector from(c), to(c);
+        from.push_back(y);
+        to.push_back(x);
+        helix::expr qsub = qf.substitute(from, to);
+        check(qsub.to_string().find("x!0") != std::string::npos, "ForAll binder alpha-renamed to avoid capture");
+        helix::solver s(c);
+        s.add(qsub);
+        s.add(x == 5);
+        helix::solver s2(c2);
+        s2.from_string(s.to_smt2().c_str());
+        check(s2.check() != helix::unsat, "capture-avoiding ForAll roundtrip must not flip to unsat");
+
+        helix::expr lam = helix::lambda(x, x + y);
+        helix::expr lsub = lam.substitute(from, to);
+        check(lsub.to_string().find("x!0") != std::string::npos, "Lambda binder alpha-renamed to avoid capture");
+        helix::solver sl(c);
+        sl.add(x == 10);
+        sl.add(helix::select(lsub, c.int_val(3)) == 13);
+        check(sl.check() == helix::sat, "capture-avoiding Lambda sat");
+        helix::solver sl2(c2);
+        sl2.from_string(sl.to_smt2().c_str());
+        check(sl2.check() == helix::sat, "capture-avoiding Lambda roundtrip sat");
+    }
+
     std::cout << "[PASS] test_campaign_regressions\n";
 }
 

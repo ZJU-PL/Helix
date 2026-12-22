@@ -3204,6 +3204,8 @@ class ModelRef(HelixPPObject):
         out = (Ast * 1)()
         if Helix_model_eval(self.ctx.ref(), self.model, t.as_ast(), bool(model_completion), out):
             return _to_expr_ref(out[0], self.ctx)
+        if not model_completion:
+            return t
         raise HelixException("failed to evaluate expression in the model")
 
     def evaluate(self, t, model_completion=False):
@@ -3911,8 +3913,10 @@ class Goal(HelixPPObject):
     def insert(self, *args):
         self.assert_exprs(*args)
 
-    def convert_model(self, model):
+    def convert_model(self, model=None):
         """Convert a model for this transformed goal back to the original variables."""
+        if model is None:
+            return ModelRef(Helix_goal_convert_model(self.ctx.ref(), self.goal, None), self.ctx)
         _hx_assert(isinstance(model, ModelRef), "ModelRef expected")
         return ModelRef(Helix_goal_convert_model(self.ctx.ref(), self.goal, model.model), self.ctx)
 

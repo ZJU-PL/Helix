@@ -768,6 +768,20 @@ Helix_ast HELIX_API Helix_solver_get_proof(Helix_context c, Helix_solver s) {
     HELIX_API_TRY
         auto* ctx = to_ctx(c);
         auto* sr = to_solver(s);
+        if (sr->is_pp()) {
+            if (!sr->solver->options().produce_proofs()) {
+                ctx->set_error(HELIX_INVALID_USAGE, "Proof production is not enabled");
+                return nullptr;
+            }
+            if (sr->pp_result != HELIX_L_FALSE || sr->pp_epoch != sr->model_epoch || !sr->pp_last) {
+                ctx->set_error(HELIX_INVALID_USAGE, "No proof available (formula is not unsat)");
+                return nullptr;
+            }
+            Term* p = sr->pp_last->get_proof();
+            if (!p) return nullptr;
+            translator tr(sr->pp_last->theory(), ctx->theory());
+            return of_ast_ref(ctx->wrap_term(tr.translate_term(p)));
+        }
         Term* p = sr->solver->get_proof();
         return p ? of_ast_ref(ctx->wrap_term(solver_to_ctx_term(ctx, sr, p))) : nullptr;
     HELIX_API_CATCH(c, nullptr)
@@ -777,7 +791,20 @@ Helix_string HELIX_API Helix_solver_get_proof_string(Helix_context c, Helix_solv
     HELIX_RESET_ERR_RET(c, "");
     if (!s) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null solver"); return ""; }
     HELIX_API_TRY
-        return to_ctx(c)->mk_external_string(to_solver(s)->solver->get_proof_string());
+        auto* ctx = to_ctx(c);
+        auto* sr = to_solver(s);
+        if (sr->is_pp()) {
+            if (!sr->solver->options().produce_proofs()) {
+                ctx->set_error(HELIX_INVALID_USAGE, "Proof production is not enabled");
+                return "";
+            }
+            if (sr->pp_result != HELIX_L_FALSE || sr->pp_epoch != sr->model_epoch || !sr->pp_last) {
+                ctx->set_error(HELIX_INVALID_USAGE, "No proof available (formula is not unsat)");
+                return "";
+            }
+            return ctx->mk_external_string(sr->pp_last->get_proof_string());
+        }
+        return ctx->mk_external_string(sr->solver->get_proof_string());
     HELIX_API_CATCH(c, "")
 }
 
@@ -1142,7 +1169,13 @@ void HELIX_API Helix_solver_from_string(Helix_context c, Helix_solver s, Helix_s
             sr->solver->theory().set_logic(Logics::all_logic());
         }
         if (rc != 0) {
-            ctx->set_error(HELIX_PARSER_ERROR, "failed to load SMT-LIB2 string into solver");
+            std::string detail = out.str();
+            while (!detail.empty() && (detail.back() == '\n' || detail.back() == '\r' || detail.back() == ' ')) {
+                detail.pop_back();
+            }
+            ctx->set_error(HELIX_PARSER_ERROR,
+                           detail.empty() ? std::string("failed to load SMT-LIB2 string into solver")
+                                          : ("failed to load SMT-LIB2 string into solver: " + detail));
         } else if (sr->solver->theory().has_logic()) {
             sr->logic_name = std::string(sr->solver->theory().logic().name());
         }
@@ -1775,6 +1808,190 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
     return nullptr;
 }
 
+bool term_contains_quantifier(Term* root) {
+    if (!root) return false;
+    std::unordered_set<Term*> seen;
+    std::vector<Term*> stk{root};
+    while (!stk.empty()) {
+        Term* t = stk.back();
+        stk.pop_back();
+        if (!t || !seen.insert(t).second) continue;
+        switch (t->kind()) {
+            case TermKind::Quantified:
+                return true;
+            case TermKind::Application:
+                for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+                break;
+            case TermKind::Let:
+                for (Term* v : t->as_let()->values()) stk.push_back(v);
+                stk.push_back(t->as_let()->subterm());
+                break;
+            case TermKind::Lambda:
+                stk.push_back(t->as_lambda()->subterm());
+                break;
+            case TermKind::Annotated:
+                stk.push_back(t->as_annot()->subterm());
+                break;
+            case TermKind::Match:
+                stk.push_back(t->as_match()->data_term());
+                for (const auto& mc : t->as_match()->cases()) stk.push_back(mc.body);
+                break;
+            case TermKind::Constant:
+            case TermKind::Variable:
+                break;
+        }
+    }
+    return false;
+}
+
+Term* eval_with_quantifiers_rec(Theory& th, const model_ref& mr, Term* t, bool completion,
+                                std::unordered_map<Term*, Term*>& memo, unsigned depth) {
+    if (!t) return nullptr;
+    if (auto it = memo.find(t); it != memo.end()) return it->second;
+    if (depth >= 200) return t;
+    auto save = [&](Term* r) -> Term* {
+        memo[t] = r;
+        return r;
+    };
+    if (t->is_variable()) return save(t);
+    if (t->is_constant()) return save(ModelBuilder::normalize_constant(th, t));
+    if (t->is_annotated()) {
+        return save(eval_with_quantifiers_rec(th, mr, t->as_annot()->subterm(), completion, memo, depth + 1));
+    }
+    if (t->is_let()) {
+        return save(eval_with_quantifiers_rec(th, mr, formula_unlet(t), completion, memo, depth + 1));
+    }
+    // Ground quantifier-free subterms can be evaluated directly via eval_snapshot.
+    if (t->free_vars().empty() && !term_contains_quantifier(t)) {
+        bool ok = true;
+        Term* ev = eval_snapshot(th, mr, t, completion, ok);
+        if (ok && ev) return save(ev);
+        return save(t);
+    }
+    if (t->is_quantified()) {
+        auto* q = t->as_quant();
+        Term* eb = eval_with_quantifiers_rec(th, mr, q->subformula(), completion, memo, depth + 1);
+        if (!eb) return save(t);
+        if (eb == th.true_term() || eb == th.false_term()) return save(eb);
+        auto fvs = eb->free_vars();
+        std::unordered_set<TermVariable*> fvset(fvs.begin(), fvs.end());
+        std::vector<TermVariable*> used;
+        for (TermVariable* v : q->variables()) {
+            if (fvset.count(v)) used.push_back(v);
+        }
+        if (used.empty()) return save(eb);
+        return save(q->is_forall() ? th.forall(used, eb) : th.exists(used, eb));
+    }
+    if (!t->is_application()) return save(t);
+
+    auto* app = t->as_app();
+    FunctionSymbol* fn = app->function();
+    std::string_view name = fn->name();
+    auto ps = app->parameters();
+
+    if (fn->is_intern() && !fn->is_uninterpreted_internal()) {
+        if (name == smtlib::NOT && ps.size() == 1) {
+            Term* v = eval_with_quantifiers_rec(th, mr, ps[0], completion, memo, depth + 1);
+            if (v == th.true_term()) return save(th.false_term());
+            if (v == th.false_term()) return save(th.true_term());
+            return save(th.term(fn, v));
+        }
+        if (name == smtlib::AND) {
+            std::vector<Term*> rem;
+            for (Term* p : ps) {
+                Term* v = eval_with_quantifiers_rec(th, mr, p, completion, memo, depth + 1);
+                if (v == th.false_term()) return save(th.false_term());
+                if (v != th.true_term()) rem.push_back(v);
+            }
+            if (rem.empty()) return save(th.true_term());
+            if (rem.size() == 1) return save(rem[0]);
+            return save(th.term(fn, rem));
+        }
+        if (name == smtlib::OR) {
+            std::vector<Term*> rem;
+            for (Term* p : ps) {
+                Term* v = eval_with_quantifiers_rec(th, mr, p, completion, memo, depth + 1);
+                if (v == th.true_term()) return save(th.true_term());
+                if (v != th.false_term()) rem.push_back(v);
+            }
+            if (rem.empty()) return save(th.false_term());
+            if (rem.size() == 1) return save(rem[0]);
+            return save(th.term(fn, rem));
+        }
+        if (name == smtlib::IMPLIES && ps.size() >= 2) {
+            std::vector<Term*> rem;
+            for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                Term* v = eval_with_quantifiers_rec(th, mr, ps[i], completion, memo, depth + 1);
+                if (v == th.false_term()) return save(th.true_term());
+                if (v != th.true_term()) rem.push_back(v);
+            }
+            Term* cons = eval_with_quantifiers_rec(th, mr, ps.back(), completion, memo, depth + 1);
+            if (cons == th.true_term()) return save(th.true_term());
+            if (rem.empty()) return save(cons);
+            rem.push_back(cons);
+            return save(th.term(fn, rem));
+        }
+        if (name == smtlib::ITE && ps.size() == 3) {
+            Term* vc = eval_with_quantifiers_rec(th, mr, ps[0], completion, memo, depth + 1);
+            if (vc == th.true_term()) return save(eval_with_quantifiers_rec(th, mr, ps[1], completion, memo, depth + 1));
+            if (vc == th.false_term()) return save(eval_with_quantifiers_rec(th, mr, ps[2], completion, memo, depth + 1));
+            Term* va = eval_with_quantifiers_rec(th, mr, ps[1], completion, memo, depth + 1);
+            Term* vb = eval_with_quantifiers_rec(th, mr, ps[2], completion, memo, depth + 1);
+            if (va == vb) return save(va);
+            return save(th.term(fn, vc, va, vb));
+        }
+        if (name == smtlib::XOR) {
+            bool parity = false;
+            std::vector<Term*> rem;
+            for (Term* p : ps) {
+                Term* v = eval_with_quantifiers_rec(th, mr, p, completion, memo, depth + 1);
+                if (v == th.true_term()) parity = !parity;
+                else if (v != th.false_term()) rem.push_back(v);
+            }
+            if (rem.empty()) return save(parity ? th.true_term() : th.false_term());
+            Term* acc = rem.size() == 1 ? rem[0] : th.term(fn, rem);
+            return save(parity ? th.mk_not(acc) : acc);
+        }
+    }
+
+    std::vector<Term*> av;
+    av.reserve(ps.size());
+    bool any_sym = false;
+    for (Term* p : ps) {
+        Term* v = eval_with_quantifiers_rec(th, mr, p, completion, memo, depth + 1);
+        av.push_back(v);
+        if (!v || !v->free_vars().empty() || term_contains_quantifier(v)) any_sym = true;
+    }
+    if (fn->is_intern() && !fn->is_uninterpreted_internal()) {
+        if (name == smtlib::EQUALS && av.size() >= 2) {
+            bool all_same = true;
+            for (size_t i = 1; i < av.size(); ++i) {
+                if (av[i] != av[0]) { all_same = false; break; }
+            }
+            if (all_same) return save(th.true_term());
+        }
+        if (name == smtlib::DISTINCT && av.size() >= 2) {
+            for (size_t i = 0; i < av.size(); ++i) {
+                for (size_t j = i + 1; j < av.size(); ++j) {
+                    if (av[i] == av[j]) return save(th.false_term());
+                }
+            }
+        }
+    }
+    Term* rebuilt = av.empty() ? t : th.term(fn, av);
+    if (!any_sym && rebuilt->free_vars().empty() && !term_contains_quantifier(rebuilt)) {
+        bool ok = true;
+        Term* ev = eval_snapshot(th, mr, rebuilt, completion, ok);
+        if (ok && ev) return save(ev);
+    }
+    return save(rebuilt);
+}
+
+Term* eval_with_quantifiers(Theory& th, const model_ref& mr, Term* t, bool completion) {
+    std::unordered_map<Term*, Term*> memo;
+    return eval_with_quantifiers_rec(th, mr, t, completion, memo, 0);
+}
+
 } // namespace
 
 } // namespace helix::api
@@ -1909,6 +2126,14 @@ bool HELIX_API Helix_model_eval(Helix_context c, Helix_model m, Helix_ast t,
         auto* mr = to_model(m);
         Term* term = get_term(c, t);
         if (!term) return false;
+        if (term_contains_quantifier(term)) {
+            Term* ev = eval_with_quantifiers(ctx->theory(), *mr, beta_reduce_selects(ctx->theory(), term), model_completion);
+            if (ev) {
+                *v = of_ast_ref(ctx->wrap_term(ev));
+                return true;
+            }
+            return false;
+        }
         if (!*mr->mutated && mr->src_solver && mr->epoch == mr->src_solver->model_epoch &&
             !term_uses_rec_fun(ctx, term)) {
             Term* st = ctx_to_solver_term(ctx, mr->src_solver, term);

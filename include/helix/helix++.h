@@ -1747,10 +1747,13 @@ public:
         check_error();
         return r;
     }
-    model get_model() const {
+    model convert_model() const {
         model r(ctx(), Helix_goal_convert_model(ctx(), g_, nullptr));
         check_error();
         return r;
+    }
+    model get_model() const {
+        return convert_model();
     }
     expr as_expr() const {
         unsigned n = size();

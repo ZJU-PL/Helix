@@ -811,14 +811,49 @@ bool NonlinearSolve::refine_product(const Product& p, int& budget, Clause*& out_
         }
         // Global tangent plane: x^2 - 2*x0*x + x0^2 >= 0 (tight at x = x0!)
         if (mv < exact) {
+            auto fits_tan = [](const Rational& r) {
+                return r.numerator().bit_length() <= 32 && r.denominator().bit_length() <= 32;
+            };
             Rational x0 = xv;
             if (is_int && !x0.is_integral()) x0 = x0.floor();
-            SMTAffineTerm d = ma;
-            d.add(Rational::two().mul(x0).negate(), xa);
-            d.add(x0.mul(x0));
-            added |= emit_clause({mk_ge(d, Rational::zero(), false, is_int)},
-                                 key_lit("sq_tan", p.prod, p.x, &x0), budget, out_conflict);
-            if (out_conflict) return true;
+            if (!fits_tan(x0)) {
+                Rational best;
+                bool have_best = false;
+                for (const Rational& cand : {xv.floor(), xv.ceil()}) {
+                    if (fits_tan(cand) &&
+                        mv.sub(Rational::two().mul(cand).mul(xv)).add(cand.mul(cand)).signum() < 0) {
+                        best = cand;
+                        have_best = true;
+                        break;
+                    }
+                }
+                x0 = have_best ? best : Rational::zero();
+                if (!have_best) {
+                    // Try a low-denominator dyadic rounding before skipping to avoid 2^k bit blowup.
+                    Rational scale = Rational::value_of(1024, 1);
+                    Rational approx = xv.mul(scale).floor().div(scale);
+                    if (fits_tan(approx) &&
+                        mv.sub(Rational::two().mul(approx).mul(xv)).add(approx.mul(approx)).signum() < 0) {
+                        x0 = approx;
+                        have_best = true;
+                    }
+                }
+                if (have_best) {
+                    SMTAffineTerm d = ma;
+                    d.add(Rational::two().mul(x0).negate(), xa);
+                    d.add(x0.mul(x0));
+                    added |= emit_clause({mk_ge(d, Rational::zero(), false, is_int)},
+                                         key_lit("sq_tan", p.prod, p.x, &x0), budget, out_conflict);
+                    if (out_conflict) return true;
+                }
+            } else {
+                SMTAffineTerm d = ma;
+                d.add(Rational::two().mul(x0).negate(), xa);
+                d.add(x0.mul(x0));
+                added |= emit_clause({mk_ge(d, Rational::zero(), false, is_int)},
+                                     key_lit("sq_tan", p.prod, p.x, &x0), budget, out_conflict);
+                if (out_conflict) return true;
+            }
             // Exact quadratic vertex tangent plane from any 2-var slack (a*m + b*x):
             // vertex is x0 = -b / (2*a), refuting a*x^2 + b*x + c < 0 (or <= 0 when disc < 0) in 1 step!
             Rational m_off, m_sc, x_off, x_sc;
@@ -879,24 +914,28 @@ bool NonlinearSolve::refine_product(const Product& p, int& budget, Clause*& out_
             }
             if (has_sum) {
                 Rational s0 = xv.add(yv);
-                Rational cap = s0.mul(s0).div(Rational::value_of(4, 1));
-                if (is_int) cap = cap.floor();
-                if (mv > cap) {
-                    SMTAffineTerm sum_xy = xa; sum_xy.add(ya);
-                    added |= emit_clause({mk_eq(sum_xy, s0, is_int).negate(), mk_le(ma, cap, false, is_int)},
-                                         key_lit("amgm_s", p.prod, p.x, &s0), budget, out_conflict);
-                    if (out_conflict) return true;
+                if (s0.numerator().bit_length() <= 32 && s0.denominator().bit_length() <= 32) {
+                    Rational cap = s0.mul(s0).div(Rational::value_of(4, 1));
+                    if (is_int) cap = cap.floor();
+                    if (mv > cap) {
+                        SMTAffineTerm sum_xy = xa; sum_xy.add(ya);
+                        added |= emit_clause({mk_eq(sum_xy, s0, is_int).negate(), mk_le(ma, cap, false, is_int)},
+                                             key_lit("amgm_s", p.prod, p.x, &s0), budget, out_conflict);
+                        if (out_conflict) return true;
+                    }
                 }
             }
             if (has_dif) {
                 Rational d0 = xv.sub(yv);
-                Rational flr = d0.mul(d0).negate().div(Rational::value_of(4, 1));
-                if (is_int) flr = flr.ceil();
-                if (mv < flr) {
-                    SMTAffineTerm dif_xy = xa; dif_xy.add(Rational::mone(), ya);
-                    added |= emit_clause({mk_eq(dif_xy, d0, is_int).negate(), mk_ge(ma, flr, false, is_int)},
-                                         key_lit("amgm_d", p.prod, p.x, &d0), budget, out_conflict);
-                    if (out_conflict) return true;
+                if (d0.numerator().bit_length() <= 32 && d0.denominator().bit_length() <= 32) {
+                    Rational flr = d0.mul(d0).negate().div(Rational::value_of(4, 1));
+                    if (is_int) flr = flr.ceil();
+                    if (mv < flr) {
+                        SMTAffineTerm dif_xy = xa; dif_xy.add(Rational::mone(), ya);
+                        added |= emit_clause({mk_eq(dif_xy, d0, is_int).negate(), mk_ge(ma, flr, false, is_int)},
+                                             key_lit("amgm_d", p.prod, p.x, &d0), budget, out_conflict);
+                        if (out_conflict) return true;
+                    }
                 }
             }
         }
@@ -2084,7 +2123,8 @@ bool NonlinearSolve::check_univariate_sturm(int& budget, Clause*& out_conflict) 
                 }
             }
             // Globally valid convex tangent for even-degree P(x) (when negQ'' >= 0 everywhere)
-            if (!is_int && poly_deg(P) >= 4 && poly_deg(P) % 2 == 0) {
+            if (!is_int && poly_deg(P) >= 4 && poly_deg(P) % 2 == 0 &&
+                xv.numerator().bit_length() <= 32 && xv.denominator().bit_length() <= 32) {
                 Poly p_dd = poly_deriv(poly_deriv(P));
                 if (sturm_check_always_nonneg(p_dd, false)) {
                     Rational p0 = poly_eval(P, xv);

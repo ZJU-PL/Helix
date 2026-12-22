@@ -167,6 +167,88 @@ Helix_decl_kind classify_decl(FunctionSymbol* f) {
     return HELIX_OP_INTERNAL;
 }
 
+static void collect_term_symbol_names(Term* root, std::unordered_set<std::string_view>& out,
+                                      std::unordered_set<Term*>& visited) {
+    if (!root || !visited.insert(root).second) return;
+    switch (root->kind()) {
+        case TermKind::Constant:
+            break;
+        case TermKind::Variable:
+            out.insert(root->as_var()->name());
+            break;
+        case TermKind::Application: {
+            auto* app = root->as_app();
+            if (app->num_params() == 0 && !app->function()->is_intern()) {
+                out.insert(app->function()->name());
+            }
+            for (Term* p : app->parameters()) collect_term_symbol_names(p, out, visited);
+            break;
+        }
+        case TermKind::Let: {
+            auto* lt = root->as_let();
+            for (Term* v : lt->values()) collect_term_symbol_names(v, out, visited);
+            collect_term_symbol_names(lt->subterm(), out, visited);
+            break;
+        }
+        case TermKind::Quantified:
+            collect_term_symbol_names(root->as_quant()->subformula(), out, visited);
+            break;
+        case TermKind::Annotated:
+            collect_term_symbol_names(root->as_annot()->subterm(), out, visited);
+            break;
+        case TermKind::Lambda:
+            collect_term_symbol_names(root->as_lambda()->subterm(), out, visited);
+            break;
+        case TermKind::Match: {
+            auto* mt = root->as_match();
+            collect_term_symbol_names(mt->data_term(), out, visited);
+            for (const auto& mc : mt->cases()) collect_term_symbol_names(mc.body, out, visited);
+            break;
+        }
+    }
+}
+
+static std::vector<TermVariable*> prepare_binder_subst(
+    Theory& th,
+    std::span<TermVariable* const> bound_vars,
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& inner_map,
+    bool& renamed) {
+    renamed = false;
+    for (TermVariable* v : bound_vars) inner_map.erase(v);
+    std::vector<TermVariable*> nvars(bound_vars.begin(), bound_vars.end());
+    if (inner_map.empty()) return nvars;
+
+    std::unordered_set<std::string_view> rhs_names;
+    std::unordered_set<Term*> visited;
+    for (const auto& [k, val] : inner_map) {
+        (void)k;
+        collect_term_symbol_names(val, rhs_names, visited);
+    }
+    if (rhs_names.empty()) return nvars;
+
+    std::unordered_set<std::string> taken;
+    for (std::string_view nm : rhs_names) taken.emplace(nm);
+    for (TermVariable* v : bound_vars) taken.emplace(v->name());
+
+    for (size_t i = 0; i < nvars.size(); ++i) {
+        TermVariable* v = nvars[i];
+        if (rhs_names.count(v->name())) {
+            std::string base(v->name());
+            unsigned idx = 0;
+            std::string cand;
+            do {
+                cand = base + "!" + std::to_string(idx++);
+            } while (taken.count(cand));
+            taken.insert(cand);
+            TermVariable* nv = th.create_term_variable(cand, v->sort());
+            nvars[i] = nv;
+            inner_map[v] = nv;
+            renamed = true;
+        }
+    }
+    return nvars;
+}
+
 Term* subst_term_map(Theory& th, Term* root,
                      const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& smap,
                      std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& memo) {
@@ -202,20 +284,24 @@ Term* subst_term_map(Theory& th, Term* root,
                 nvals.push_back(nv);
             }
             std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_map = smap;
-            for (TermVariable* v : lt->variables()) inner_map.erase(v);
+            bool renamed = false;
+            auto nvars = prepare_binder_subst(th, lt->variables(), inner_map, renamed);
             std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_memo;
             Term* nsub = subst_term_map(th, lt->subterm(), inner_map, inner_memo);
-            if (nsub != lt->subterm()) ch = true;
-            if (ch) res = th.let(lt->variables(), nvals, nsub);
+            if (nsub != lt->subterm() || renamed) ch = true;
+            if (ch) res = th.let(nvars, nvals, nsub);
             break;
         }
         case TermKind::Quantified: {
             auto* q = root->as_quant();
             std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_map = smap;
-            for (TermVariable* v : q->variables()) inner_map.erase(v);
+            bool renamed = false;
+            auto nvars = prepare_binder_subst(th, q->variables(), inner_map, renamed);
             std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_memo;
             Term* nsub = subst_term_map(th, q->subformula(), inner_map, inner_memo);
-            if (nsub != q->subformula()) res = th.quantified_formula(q->quantifier(), q->variables(), nsub);
+            if (nsub != q->subformula() || renamed) {
+                res = th.quantified_formula(q->quantifier(), nvars, nsub);
+            }
             break;
         }
         case TermKind::Annotated: {
@@ -253,10 +339,11 @@ Term* subst_term_map(Theory& th, Term* root,
         case TermKind::Lambda: {
             auto* lm = root->as_lambda();
             std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_map = smap;
-            for (TermVariable* v : lm->variables()) inner_map.erase(v);
+            bool renamed = false;
+            auto nvars = prepare_binder_subst(th, lm->variables(), inner_map, renamed);
             std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_memo;
             Term* nsub = subst_term_map(th, lm->subterm(), inner_map, inner_memo);
-            if (nsub != lm->subterm()) res = th.lambda(lm->variables(), nsub);
+            if (nsub != lm->subterm() || renamed) res = th.lambda(nvars, nsub);
             break;
         }
         case TermKind::Match: {
@@ -268,11 +355,12 @@ Term* subst_term_map(Theory& th, Term* root,
             ncases.reserve(mt->cases().size());
             for (const auto& mc : mt->cases()) {
                 std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_map = smap;
-                for (TermVariable* v : mc.vars) inner_map.erase(v);
+                bool renamed = false;
+                auto nvars = prepare_binder_subst(th, mc.vars, inner_map, renamed);
                 std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_memo;
                 Term* nbody = subst_term_map(th, mc.body, inner_map, inner_memo);
-                if (nbody != mc.body) ch = true;
-                ncases.push_back(MatchTerm::Case{mc.constructor, mc.vars, nbody});
+                if (nbody != mc.body || renamed) ch = true;
+                ncases.push_back(MatchTerm::Case{mc.constructor, std::move(nvars), nbody});
             }
             if (ch) res = th.match(ndata, ncases);
             break;

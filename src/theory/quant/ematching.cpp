@@ -500,7 +500,9 @@ void EMatchingEngine::execute(CClosure& cc,
                         if (ins.arg_pos >= p->num_args() || p->arg(ins.arg_pos)->rep() != srep) continue;
                         cands.push_back(p);
                     }
-                    std::sort(cands.begin(), cands.end());
+                    std::sort(cands.begin(), cands.end(), [](CCAppTerm* a, CCAppTerm* b) {
+                        return a->id() < b->id();
+                    });
                     cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
                 }
                 order_apps(cands);

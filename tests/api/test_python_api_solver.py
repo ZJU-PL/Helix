@@ -565,6 +565,36 @@ class TestContainersParsingPrinterAndUtils(unittest.TestCase):
         self.assertEqual(s_dag2.check(), hx.sat)
         self.assertEqual(s_dag2.model().eval(td, True).as_long(), 1 << 50)
 
+        # Bug #9: ModelRef.eval(unassigned, model_completion=False) returns the expression itself (Z3Py parity)
+        cm = hx.Context()
+        xm, ym = hx.Ints("xm ym", cm)
+        m_part = hx.Model(cm)
+        m_part.update_value(xm, hx.IntVal(11, cm))
+        self.assertEqual(m_part.eval(xm, False).as_long(), 11)
+        self.assertTrue(hx.eq(m_part.eval(ym, False), ym))
+        self.assertEqual(m_part.eval(ym, True).as_long(), 0)
+
+        # Bug #10: Capture-avoiding substitute on ForAll & Lambda + to_smt2 roundtrip
+        cc, cc2 = hx.Context(), hx.Context()
+        cx, cy = hx.Ints("x y", cc)
+        qf = hx.ForAll([cx], hx.Implies(cx == 0, cy == 5))
+        qsub = hx.substitute(qf, (cy, cx))
+        self.assertIn("x!0", qsub.sexpr())
+        sq = hx.Solver(ctx=cc)
+        sq.add(qsub, cx == 5)
+        sq2 = hx.Solver(ctx=cc2)
+        sq2.from_string(sq.to_smt2())
+        self.assertNotEqual(sq2.check(), hx.unsat)
+
+        lam = hx.Lambda([cx], cx + cy)
+        lsub = hx.substitute(lam, (cy, cx))
+        self.assertIn("x!0", lsub.sexpr())
+        sl = hx.Solver(ctx=cc)
+        sl.add(cx == 10, hx.Select(lsub, 3) == 13)
+        sl2 = hx.Solver(ctx=cc2)
+        sl2.from_string(sl.to_smt2())
+        self.assertEqual(sl2.check(), hx.sat)
+
 
 if __name__ == "__main__":
     unittest.main()

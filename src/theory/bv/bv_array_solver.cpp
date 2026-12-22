@@ -498,15 +498,39 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                 // every written domain index directly.
                 uint32_t w = idx_s->bitvec_width();
                 uint64_t dom = 1ULL << w;
+                const bool is_bijection = (uniq.size() == dom && dom <= 128);
                 std::unordered_set<uint64_t> covered;
                 covered.reserve(uniq.size() * 2 + 1);
+                std::unordered_map<uint64_t, std::vector<Term*>> by_val;
+                if (is_bijection) by_val.reserve(uniq.size() * 2 + 1);
                 for (Term* ix : uniq) {
                     const BvValKey& vk = ctx.val_key(ix);
                     if (vk.tag == BvValKey::Tag::BV && vk.bv.width() <= 64) {
-                        covered.insert(vk.bv.to_bigint().to_u64());
+                        uint64_t v = vk.bv.to_bigint().to_u64();
+                        covered.insert(v);
+                        if (is_bijection) by_val[v].push_back(ix);
                     }
                 }
                 if (covered.size() < dom) {
+                    if (is_bijection) {
+                        // Exact bijection (|uniq| == 2^w): whenever base_lits hold and d1 != d2,
+                        // every domain value must be hit, so the indices must be pairwise distinct.
+                        // Emit disequality lemmas for all colliding pairs in the current model.
+                        for (auto& [val, bucket] : by_val) {
+                            (void)val;
+                            if (bucket.size() < 2) continue;
+                            std::sort(bucket.begin(), bucket.end(),
+                                      [](Term* a, Term* b) { return a->id() < b->id(); });
+                            for (size_t i = 0; i < bucket.size(); ++i) {
+                                for (size_t j = i + 1; j < bucket.size(); ++j) {
+                                    std::vector<AigLit> cl = base_lits;
+                                    cl.push_back(ctx.mk_term_eq_encoded(d1, d2));
+                                    cl.push_back(ctx.mk_term_neq_encoded(bucket[i], bucket[j]));
+                                    ctx.emit(cl);
+                                }
+                            }
+                        }
+                    }
                     uint64_t miss = 0;
                     while (miss < dom && covered.count(miss)) ++miss;
                     if (miss < dom) {

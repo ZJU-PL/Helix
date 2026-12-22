@@ -1,1 +1,2 @@
+(error "Sort mismatch in 'div' (expected Int)")
 sat

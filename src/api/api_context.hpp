@@ -514,6 +514,8 @@ Term* eval_snapshot(Theory& th, const model_ref& mr, Term* t, bool completion, b
 model_ref* snapshot_model(context* ctx, HelixSolver& hs, bool translate);
 model_ref* copy_model(context* ctx, const model_ref& src);
 void model_set_const(model_ref& m, FunctionSymbol* f, Term* v);
+void merge_model_into(context* ctx, model_ref& dst, const model_ref& src);
+void apply_model_converter(context* ctx, model_ref& m, const model_converter_defs& mc);
 // Applies `mc` (reverse order) on top of `base` (may be null) and returns a fresh model.
 model_ref* convert_model(context* ctx, const model_ref* base, const model_converter_defs& mc);
 // Asserts definitional axioms of recursive functions occurring in `t` (ctx term) into `sr`.

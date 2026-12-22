@@ -642,17 +642,66 @@ void model_set_const(model_ref& m, FunctionSymbol* f, Term* v) {
     m.const_interp_map.emplace(f, v);
 }
 
-model_ref* convert_model(context* ctx, const model_ref* base, const model_converter_defs& mc) {
-    model_ref* m = base ? copy_model(ctx, *base) : new model_ref(*ctx);
-    *m->mutated = true;
+void merge_model_into(context* ctx, model_ref& dst, const model_ref& src) {
+    *dst.mutated = true;
+    for (const auto& [f, v] : src.const_interps) {
+        model_set_const(dst, f, v);
+    }
+    for (const auto& [f, fi] : src.func_interps) {
+        if (!fi) continue;
+        auto* nfi = new func_interp_ref(*ctx);
+        nfi->owner_mutated = dst.mutated;
+        nfi->fun = fi->fun;
+        nfi->else_val = fi->else_val;
+        for (func_entry_ref* e : fi->entries) {
+            if (!e) continue;
+            auto* ne = new func_entry_ref(*ctx);
+            ne->args = e->args;
+            ne->value = e->value;
+            if (ctx->user_ref_count()) ne->inc_ref();
+            nfi->entries.push_back(ne);
+        }
+        if (ctx->user_ref_count()) nfi->inc_ref();
+        if (auto it = dst.func_interp_map.find(f); it != dst.func_interp_map.end()) {
+            func_interp_ref* old = it->second;
+            it->second = nfi;
+            for (auto& [df, dfi] : dst.func_interps) {
+                if (df == f) dfi = nfi;
+            }
+            if (old && ctx->user_ref_count()) old->dec_ref();
+        } else {
+            dst.func_interps.emplace_back(f, nfi);
+            dst.func_interp_map.emplace(f, nfi);
+        }
+    }
+    for (const auto& [s, univ] : src.sort_universes) {
+        if (auto it = dst.sort_universe_map.find(s); it != dst.sort_universe_map.end()) {
+            it->second = univ;
+            for (auto& [ds, du] : dst.sort_universes) {
+                if (ds == s) du = univ;
+            }
+        } else {
+            dst.sort_universes.emplace_back(s, univ);
+            dst.sort_universe_map.emplace(s, univ);
+        }
+    }
+}
+
+void apply_model_converter(context* ctx, model_ref& m, const model_converter_defs& mc) {
+    *m.mutated = true;
     Theory& th = ctx->theory();
     for (size_t i = mc.size(); i > 0; --i) {
         const auto& [f, def] = mc[i - 1];
         if (!f || !def || f->num_params() != 0) continue;
         bool ok = true;
-        Term* v = eval_snapshot(th, *m, def, true, ok);
-        if (ok && v) model_set_const(*m, f, v);
+        Term* v = eval_snapshot(th, m, def, true, ok);
+        if (ok && v) model_set_const(m, f, v);
     }
+}
+
+model_ref* convert_model(context* ctx, const model_ref* base, const model_converter_defs& mc) {
+    model_ref* m = base ? copy_model(ctx, *base) : new model_ref(*ctx);
+    apply_model_converter(ctx, *m, mc);
     return m;
 }
 

@@ -1260,9 +1260,9 @@ Helix_lbool pp_solver_check(context* ctx, solver_ref* sr, const std::vector<Term
                       std::chrono::milliseconds(sr->solver->options().timeout_ms());
     }
 
-    if (g->unsat_cores && !sr->tracked_assertions.empty()) {
-        // Cross-assertion simplification strips or merges :named tracking annotations.
-        // Solve the tracked assertions directly so unsat cores stay sound and minimal.
+    if ((g->unsat_cores && !sr->tracked_assertions.empty()) || g->proofs) {
+        // Cross-assertion simplification strips/merges :named annotations and does not emit
+        // proof derivations from original assertions; solve directly to preserve soundness.
         solver_ref* tmp = ctx->mk_solver(sr->logic_name);
         ctx->hold(tmp);
         struct TGuard { context* c; solver_ref* s; ~TGuard() { c->release(s); } } tguard{ctx, tmp};
@@ -1563,11 +1563,17 @@ Helix_model HELIX_API Helix_goal_convert_model(Helix_context c, Helix_goal g, He
     HELIX_API_TRY
         auto* ctx = to_ctx(c);
         auto* gr = to_goal(g);
-        const model_ref* base = m ? to_model(m) : gr->base_model;
-        if (!m && !base && !(gr->formulas.empty() && !gr->inconsistent)) {
+        if (!m && !gr->base_model && !(gr->formulas.empty() && !gr->inconsistent)) {
             ctx->set_error(HELIX_INVALID_USAGE, "goal has no model to extract");
             return nullptr;
         }
+        if (m && gr->base_model) {
+            model_ref* merged = copy_model(ctx, *to_model(m));
+            merge_model_into(ctx, *merged, *gr->base_model);
+            apply_model_converter(ctx, *merged, gr->mc);
+            return of_model(merged);
+        }
+        const model_ref* base = m ? to_model(m) : gr->base_model;
         return of_model(convert_model(ctx, base, gr->mc));
     HELIX_API_CATCH(c, nullptr)
 }
