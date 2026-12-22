@@ -350,7 +350,7 @@ static void test_let_const_logic_validation_and_deep_define_fun() {
     ++g_passed;
 }
 
-int main() {
+int run_arith_dl_tests() {
     test_integrality_constraints();
     test_offset_equalities();
     test_diophantine_solver();

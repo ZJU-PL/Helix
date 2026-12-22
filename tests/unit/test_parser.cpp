@@ -309,7 +309,7 @@ static void test_print_success_default_and_opt_in() {
     ++g_passed;
 }
 
-int main() {
+int run_parser_tests() {
     test_stream_chunk_boundaries();
     test_interactive_stream_mode();
     test_deep_iterative_nesting();

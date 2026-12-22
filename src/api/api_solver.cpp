@@ -580,6 +580,7 @@ void HELIX_API Helix_solver_reset(Helix_context c, Helix_solver s) {
         sr->tracked_marks.clear();
         sr->rec_axioms.clear();
         sr->cube_active = false;
+        sr->last_check_had_assumptions = false;
         pp_solver_reset_results(sr);
         sr->solver->reset();
         sr->solver->set_option(":print-success", false);
@@ -605,6 +606,7 @@ void HELIX_API Helix_solver_reset_assertions(Helix_context c, Helix_solver s) {
         sr->tracked_marks.clear();
         sr->rec_axioms.clear();
         sr->cube_active = false;
+        sr->last_check_had_assumptions = false;
         pp_solver_reset_results(sr);
         sr->solver->reset_assertions();
         ++sr->model_epoch;
@@ -687,6 +689,7 @@ Helix_lbool HELIX_API Helix_solver_check(Helix_context c, Helix_solver s) {
     HELIX_API_TRY
         auto* sr = to_solver(s);
         sync_logic_if_needed(sr);
+        sr->last_check_had_assumptions = false;
         ++sr->model_epoch;
         if (sr->is_pp()) return pp_solver_check(to_ctx(c), sr, {});
         return of_lbool(sr->solver->check_sat());
@@ -715,6 +718,7 @@ Helix_lbool HELIX_API Helix_solver_check_assumptions(Helix_context c, Helix_solv
             if (!t) return HELIX_L_UNDEF;
             ctx_as.push_back(t);
         }
+        sr->last_check_had_assumptions = (num_assumptions > 0);
         ++sr->model_epoch;
         if (sr->is_pp()) return pp_solver_check(ctx, sr, ctx_as);
         for (Term* t : ctx_as) {
@@ -783,29 +787,54 @@ Helix_ast_vector HELIX_API Helix_solver_get_unsat_core(Helix_context c, Helix_so
     HELIX_API_TRY
         auto* ctx = to_ctx(c);
         auto* sr = to_solver(s);
-        if (!sr->solver->options().produce_unsat_cores()) {
+        const bool want_tracked = sr->solver->options().produce_unsat_cores();
+        const bool want_assumps = sr->last_check_had_assumptions &&
+                                  sr->solver->options().produce_unsat_assumptions();
+        if (!want_tracked && !want_assumps) {
             return of_ast_vec(new ast_vector_ref(*ctx));
         }
         std::vector<Term*> core;
+        std::unordered_set<Term*> seen;
+        auto push_unique = [&](Term* t) {
+            if (t && seen.insert(t).second) core.push_back(t);
+        };
         if (sr->is_pp()) {
             if (sr->pp_result != HELIX_L_FALSE || sr->pp_epoch != sr->model_epoch) {
                 return of_ast_vec(new ast_vector_ref(*ctx));
             }
             if (sr->pp_last) {
                 translator tr(sr->pp_last->theory(), ctx->theory());
-                for (Term* t : sr->pp_last->get_unsat_core()) core.push_back(tr.translate_term(t));
+                if (want_tracked) {
+                    for (Term* t : sr->pp_last->get_unsat_core()) push_unique(tr.translate_term(t));
+                }
+                if (want_assumps) {
+                    for (Term* t : sr->pp_last->get_unsat_assumptions()) push_unique(tr.translate_term(t));
+                }
             } else {
-                for (const auto& [ta, tp] : sr->tracked_assertions) core.push_back(tp);
+                if (want_tracked) {
+                    for (const auto& [ta, tp] : sr->tracked_assertions) push_unique(tp);
+                }
+                if (want_assumps) {
+                    for (Term* t : sr->pp_core) push_unique(t);
+                }
             }
             return of_ast_vec(wrap_term_vec(ctx, core));
         }
         if (sr->owns_solver) {
             translator tr(sr->solver->theory(), ctx->theory());
-            for (Term* t : sr->solver->get_unsat_core()) {
-                core.push_back(tr.translate_term(t));
+            if (want_tracked) {
+                for (Term* t : sr->solver->get_unsat_core()) push_unique(tr.translate_term(t));
+            }
+            if (want_assumps) {
+                for (Term* t : sr->solver->get_unsat_assumptions()) push_unique(tr.translate_term(t));
             }
         } else {
-            core = sr->solver->get_unsat_core();
+            if (want_tracked) {
+                for (Term* t : sr->solver->get_unsat_core()) push_unique(t);
+            }
+            if (want_assumps) {
+                for (Term* t : sr->solver->get_unsat_assumptions()) push_unique(t);
+            }
         }
         return of_ast_vec(wrap_term_vec(ctx, core));
     HELIX_API_CATCH(c, nullptr)
@@ -1357,16 +1386,43 @@ Term* default_val_for_sort(Theory& th, Sort* sort) {
 
 namespace helix::api {
 
+namespace {
+
+Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completion, bool& ok);
+
+} // namespace
+
 Term* eval_snapshot(Theory& th, const model_ref& mr, Term* t, bool completion, bool& ok) {
     if (!t) { ok = false; return nullptr; }
     thread_local unsigned eval_depth = 0;
+    thread_local std::unordered_map<Term*, Term*>* tls_memo = nullptr;
     constexpr unsigned kMaxEvalDepth = 200;
     if (eval_depth >= kMaxEvalDepth) { ok = false; return nullptr; }
+    std::unordered_map<Term*, Term*> local_memo;
+    std::unordered_map<Term*, Term*>* prev_memo = tls_memo;
+    if (eval_depth == 0) tls_memo = &local_memo;
     struct DepthGuard {
         unsigned& d;
-        explicit DepthGuard(unsigned& r) : d(r) { ++d; }
-        ~DepthGuard() { --d; }
-    } depth_guard(eval_depth);
+        std::unordered_map<Term*, Term*>*& slot;
+        std::unordered_map<Term*, Term*>* prev;
+        DepthGuard(unsigned& r, std::unordered_map<Term*, Term*>*& s, std::unordered_map<Term*, Term*>* p)
+            : d(r), slot(s), prev(p) { ++d; }
+        ~DepthGuard() { --d; slot = prev; }
+    } depth_guard(eval_depth, tls_memo, prev_memo);
+
+    if (tls_memo && t->free_vars().empty()) {
+        if (auto it = tls_memo->find(t); it != tls_memo->end()) return it->second;
+    }
+    Term* res = eval_snapshot_impl(th, mr, t, completion, ok);
+    if (ok && res && tls_memo && t->free_vars().empty()) {
+        (*tls_memo)[t] = res;
+    }
+    return res;
+}
+
+namespace {
+
+Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completion, bool& ok) {
     if (t->is_annotated()) return eval_snapshot(th, mr, t->as_annot()->subterm(), completion, ok);
     if (t->is_let()) return eval_snapshot(th, mr, formula_unlet(t), completion, ok);
     if (t->is_match()) {
@@ -1718,6 +1774,8 @@ Term* eval_snapshot(Theory& th, const model_ref& mr, Term* t, bool completion, b
     ok = false;
     return nullptr;
 }
+
+} // namespace
 
 } // namespace helix::api
 

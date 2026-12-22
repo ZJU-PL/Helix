@@ -432,7 +432,7 @@ void test_wave3_regressions() {
 
 } // namespace
 
-int main() {
+int run_api_parity_r6_tests() {
     test_parser_context_and_to_apps();
     test_numerals_and_tracking_semantics();
     test_const_array_chain_and_diophantine_regressions();

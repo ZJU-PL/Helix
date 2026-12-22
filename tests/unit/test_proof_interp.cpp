@@ -1959,7 +1959,7 @@ static void test_smtlib_probe_regressions() {
     std::cout << "[PASS] test_smtlib_probe_regressions\n";
 }
 
-int main() {
+int run_proof_interp_tests() {
     test_resolute_and_array_interpolator();
     test_dt_interp_aux_purify_and_divlcm();
     test_model_prover_affine_cc_and_poly_mul();

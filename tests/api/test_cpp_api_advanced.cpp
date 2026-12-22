@@ -675,7 +675,7 @@ void test_randomized_advanced_fuzz() {
 
 } // namespace
 
-int main() {
+int run_cpp_api_advanced_tests() {
     test_parameter_and_decl_params();
     test_is_lambda();
     test_parse_with_decls_string_and_file();

@@ -471,6 +471,100 @@ class TestContainersParsingPrinterAndUtils(unittest.TestCase):
         self.assertEqual(helixutil.vset([1, 2, 1, 3, 2]), [1, 2, 3])
         self.assertIsNotNone(helixutil.ehash(x))
 
+    def test_wave2_parity_and_coverage_extensions(self):
+        c = hx.Context()
+        x, y, z = hx.Ints("x y z", c)
+        r = hx.Real("r", c)
+
+        # Arithmetic predicates
+        self.assertTrue(hx.is_add(x + y))
+        self.assertTrue(hx.is_sub(x - y))
+        self.assertTrue(hx.is_mul(x * y))
+        self.assertTrue(hx.is_div(r / 2))
+        self.assertTrue(hx.is_idiv(x / 2))
+        self.assertTrue(hx.is_mod(x % 3))
+        self.assertTrue(hx.is_le(x <= y))
+        self.assertTrue(hx.is_lt(x < y))
+        self.assertTrue(hx.is_ge(x >= y))
+        self.assertTrue(hx.is_gt(x > y))
+        self.assertTrue(hx.is_to_real(hx.ToReal(x)))
+        self.assertTrue(hx.is_to_int(hx.ToInt(r)))
+        self.assertTrue(hx.is_is_int(hx.IsInt(r)))
+
+        # Bug #6: SMod + wide BitVecs (1, 5, 65, 128, 256 bits)
+        self.assertEqual(hx.simplify(hx.SMod(hx.BitVecVal(-7, 8, c), hx.BitVecVal(3, 8, c))).as_long(), 2)
+        for w in (1, 5, 65, 128, 256):
+            ba, bb = hx.BitVecs(f"wa_{w} wb_{w}", w, c)
+            sb = hx.SolverFor("QF_BV", ctx=c)
+            sb.add(ba == hx.BitVecVal("1" if w == 1 else "98765", w, c), bb == hx.BitVecVal("1", w, c))
+            sb.add((ba + bb) - bb == ba)
+            self.assertEqual(sb.check(), hx.sat)
+
+        # Bug #7: unsat_core() after check(assumptions) merges failed assumptions & tracked assertions
+        su = hx.SolverFor("QF_LIA", ctx=c)
+        su.add(x > 5)
+        bad_a = x < 0
+        self.assertEqual(su.check(bad_a), hx.unsat)
+        self.assertIn(bad_a, su.unsat_core())
+        su2 = hx.SolverFor("QF_LIA", ctx=c)
+        tp = hx.Bool("tp_u", c)
+        su2.assert_and_track(x > 5, tp)
+        self.assertEqual(su2.check(bad_a), hx.unsat)
+        uc2 = su2.unsat_core()
+        self.assertIn(tp, uc2)
+        self.assertIn(bad_a, uc2)
+
+        # parse_smt2_string with sorts & decls maps
+        U = hx.DeclareSort("U_map", c)
+        u = hx.Const("u_m", U)
+        fu = hx.Function("fu_m", U, hx.IntSort(c))
+        vec = hx.parse_smt2_string("(assert (= (fu_m u_m) 42))", sorts={"U_map": U}, decls={"u_m": u.decl(), "fu_m": fu}, ctx=c)
+        self.assertEqual(len(vec), 1)
+        self.assertNotEqual(fu, u.decl())
+        self.assertIn("fu_m", fu.sexpr())
+        self.assertIsInstance(hash(fu), int)
+
+        # Goal dimacs / sexpr / translate / simplify + solve_using / prove counterexample
+        g = hx.Goal(ctx=c)
+        g.add(x == 1, y == x + 2)
+        self.assertIn("=", g.sexpr())
+        self.assertIn("p cnf", g.dimacs())
+        c2 = hx.Context()
+        g2 = g.translate(c2)
+        self.assertEqual(len(g2), 2)
+        gs = g.simplify()
+        self.assertGreaterEqual(len(gs), 1)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            hx.solve_using(hx.Solver(ctx=c), x == 3, show=True)
+            hx.prove(x > 0, show=True)
+        out = buf.getvalue()
+        self.assertIn("Solution:", out)
+        self.assertIn("counterexample", out)
+
+        # Bug #8: depth-50 shared DAG BV & LIA model evaluation must finish in O(N) time
+        c_dag = hx.Context()
+        ba = hx.BitVec("dag_a", 32, c_dag)
+        s_dag = hx.SolverFor("QF_BV", ctx=c_dag)
+        cur = ba
+        for i in range(50):
+            nxt = hx.BitVec(f"dag_v{i}", 32, c_dag)
+            s_dag.add(nxt == cur + cur)
+            cur = nxt
+        s_dag.add(ba == 1)
+        self.assertEqual(s_dag.check(), hx.sat)
+        self.assertEqual(s_dag.model().eval(cur, True).as_long(), 0)
+
+        xd = hx.Int("dag_x", c_dag)
+        td = xd
+        for _ in range(50):
+            td = td + td
+        s_dag2 = hx.SolverFor("QF_LIA", ctx=c_dag)
+        s_dag2.add(xd == 1)
+        self.assertEqual(s_dag2.check(), hx.sat)
+        self.assertEqual(s_dag2.model().eval(td, True).as_long(), 1 << 50)
+
 
 if __name__ == "__main__":
     unittest.main()

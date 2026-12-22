@@ -1,19 +1,31 @@
-function(add_helix_unit_test target_name test_name source_file)
-    add_executable(${target_name} ${source_file})
-    target_link_libraries(${target_name} PRIVATE Helix::core Helix::warnings)
-    if(HELIX_IPO_ENABLED)
-        set_property(TARGET ${target_name} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-    endif()
-    add_test(NAME ${test_name} COMMAND ${target_name})
-    set_tests_properties(${test_name} PROPERTIES LABELS "unit")
-endfunction()
+add_executable(helix_unit_tests
+    unit_test_runner.cpp
+    test_core_cc_quant.cpp
+    test_proof_interp.cpp
+    test_bv.cpp
+    test_dpll_preproc.cpp
+    test_arith_dl.cpp
+    test_arrays_quant.cpp
+    test_mbp_ef.cpp
+    test_parser.cpp
+    test_infra.cpp
+)
+target_link_libraries(helix_unit_tests PRIVATE Helix::core Helix::warnings)
+if(HELIX_IPO_ENABLED)
+    set_property(TARGET helix_unit_tests PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+endif()
 
-add_helix_unit_test(helix_test_core_cc_quant helix.core_cc_quant test_core_cc_quant.cpp)
-add_helix_unit_test(helix_test_proof_interp  helix.proof_interp  test_proof_interp.cpp)
-add_helix_unit_test(helix_test_bv            helix.bv            test_bv.cpp)
-add_helix_unit_test(helix_test_dpll_preproc  helix.dpll_preproc  test_dpll_preproc.cpp)
-add_helix_unit_test(helix_test_arith_dl      helix.arith_dl      test_arith_dl.cpp)
-add_helix_unit_test(helix_test_arrays_quant  helix.arrays_quant  test_arrays_quant.cpp)
-add_helix_unit_test(helix_test_mbp_ef        helix.mbp_ef        test_mbp_ef.cpp)
-add_helix_unit_test(helix_test_parser        helix.parser        test_parser.cpp)
-add_helix_unit_test(helix_test_infra         helix.infra         test_infra.cpp)
+foreach(suite IN ITEMS
+    core_cc_quant
+    proof_interp
+    bv
+    dpll_preproc
+    arith_dl
+    arrays_quant
+    mbp_ef
+    parser
+    infra
+)
+    add_test(NAME "helix.${suite}" COMMAND helix_unit_tests "${suite}")
+    set_tests_properties("helix.${suite}" PROPERTIES LABELS "unit")
+endforeach()

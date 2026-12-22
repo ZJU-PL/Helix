@@ -155,6 +155,7 @@ private:
 
     // Model evaluation helpers
     Term* eval_term_rec(Term* t, const LetEnv& env);
+    Term* eval_term_rec_uncached(Term* t, const LetEnv& env);
     Term* eval_uf(FunctionSymbol* fn, const std::vector<Term*>& args);
     Term* eval_array_select(Term* arr_val, Term* idx_val);
     Term* mk_bv_const(const BigInt& val, uint32_t width) const;
@@ -187,6 +188,7 @@ private:
     // Caches (for closed terms, i.e., env.empty())
     std::unordered_map<Term*, AigLit, TermPtrHash, TermPtrEq> bool_cache_;
     std::unordered_map<Term*, Bits, TermPtrHash, TermPtrEq> bv_cache_;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> eval_memo_;
     std::unordered_map<TermPairKey, std::pair<Bits, Bits>, TermPairHash> udiv_rem_cache_;
     struct SignedDivCacheEntry {
         AigLit sa;

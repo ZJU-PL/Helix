@@ -790,7 +790,7 @@ static void test_tidy_quantifiers() {
     ++g_passed;
 }
 
-int main() {
+int run_dpll_preproc_tests() {
     test_truth_table3();
     test_dpll_binary_watches_and_pop();
     test_dpll_partial_restart_and_used_times();

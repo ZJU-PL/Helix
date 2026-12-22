@@ -154,7 +154,7 @@ static void test_ef_solver() {
     ++g_passed;
 }
 
-int main() {
+int run_mbp_ef_tests() {
     test_lra_mbp();
     test_lia_mbp();
     test_ef_solver();

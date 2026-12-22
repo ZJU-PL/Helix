@@ -182,6 +182,7 @@ struct solver_ref final : public object {
     std::unique_ptr<HelixSolver> owned_solver;
     std::string logic_name;
     uint64_t model_epoch = 1;
+    bool last_check_had_assumptions = false;
     std::vector<std::pair<Term*, Term*>> tracked_assertions; // ctx terms (assertion, track_lit)
     std::vector<size_t> tracked_marks;
 

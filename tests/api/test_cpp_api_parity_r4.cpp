@@ -342,7 +342,7 @@ void test_12_thread_mega_stress() {
 
 } // namespace
 
-int main() {
+int run_cpp_api_parity_r4_tests() {
     test_bool_bitwise_and_bv_unsigned_minmax();
     test_bv_overflow_underflow_and_ext_rotate_exhaustive();
     test_mixed_int_real_and_eval_snapshot();

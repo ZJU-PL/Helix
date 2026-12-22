@@ -70,6 +70,7 @@ private:
     Term* canonical_store(Term* base, Term* idx, Term* val);
     Term* pick_fresh_value(Sort* sort, const std::unordered_set<Term*>& forbidden);
     Term* pick_distinct_value(Sort* sort, Term* avoid);
+    Term* evaluate_uncached(Term* term);
     Term* eval_app(ApplicationTerm* app);
     Term* eval_uf(FunctionSymbol* fn, const std::vector<Term*>& arg_vals);
     Term* eval_checked(Term* term, bool& verifiable);
@@ -99,6 +100,7 @@ private:
     std::unordered_map<FunctionSymbol*, Term*> fun_defaults_;
     std::vector<std::pair<Term*, Term*>> elim_defs_;
     std::unordered_map<Term*, Term*> elim_map_;
+    std::unordered_map<Term*, Term*> eval_memo_;
 };
 
 } // namespace helix

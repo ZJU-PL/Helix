@@ -3614,7 +3614,7 @@ static void test_bv_to_int_model_reconstruction() {
     std::cout << "[PASS] test_bv_to_int_model_reconstruction\n";
 }
 
-int main() {
+int run_bv_tests() {
     test_bv_four_phases();
     test_bv_merge_table();
     test_bv_array_model_and_lshr_regressions();

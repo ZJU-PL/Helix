@@ -943,12 +943,80 @@ void test_campaign_regressions() {
         }
     }
 
+    // 6. unsat_core() after check(assumptions) must include failed assumptions (Z3 parity)
+    {
+        helix::context c;
+        helix::expr x = c.int_const("uc_x");
+        helix::solver s(c, "QF_LIA");
+        s.add(x > 5);
+        helix::expr bad_a = (x < 0);
+        helix::expr_vector as(c);
+        as.push_back(bad_a);
+        check(s.check(as) == helix::unsat, "assump check unsat");
+        helix::expr_vector uc = s.unsat_core();
+        check(uc.size() == 1 && helix::eq(uc[0], bad_a), "unsat_core returns failed assumption without produce_unsat_cores");
+
+        // Combined assert_and_track + check(assumptions)
+        helix::solver s2(c, "QF_LIA");
+        helix::expr p = c.bool_const("uc_p");
+        s2.add(x > 5, p);
+        check(s2.check(as) == helix::unsat, "tracked + assump check unsat");
+        helix::expr_vector uc2 = s2.unsat_core();
+        bool saw_p = false, saw_a = false;
+        for (unsigned i = 0; i < uc2.size(); ++i) {
+            if (helix::eq(uc2[i], p)) saw_p = true;
+            if (helix::eq(uc2[i], bad_a)) saw_a = true;
+        }
+        check(saw_p && saw_a, "unsat_core merges tracked assertion and failed assumption");
+    }
+
+    // 7. Wide & odd-width BitVecs (1, 5, 65, 128, 256 bits) + bvsmod
+    {
+        helix::context c;
+        for (unsigned w : {1u, 5u, 65u, 128u, 256u}) {
+            helix::expr a = c.bv_const(("wb_a_" + std::to_string(w)).c_str(), w);
+            helix::expr b = c.bv_const(("wb_b_" + std::to_string(w)).c_str(), w);
+            helix::solver s(c, "QF_BV");
+            s.add(a == c.bv_val(w == 1 ? "1" : "12345", w));
+            s.add(b == c.bv_val("1", w));
+            s.add(((a + b) - b) == a);
+            s.add(helix::rotate_left(helix::rotate_right(a, 3), 3) == a);
+            check(s.check() == helix::sat, "wide BV sat");
+        }
+    }
+
+    // 8. Depth-50 shared DAG BV & LIA model evaluation must stay O(N), not O(2^N)
+    {
+        helix::context c;
+        helix::expr a = c.bv_const("dag_bv_a", 32);
+        helix::solver s(c, "QF_BV");
+        helix::expr cur = a;
+        for (int i = 0; i < 50; ++i) {
+            helix::expr nxt = c.bv_const(("dag_bv_" + std::to_string(i)).c_str(), 32);
+            s.add(nxt == cur + cur);
+            cur = nxt;
+        }
+        s.add(a == c.bv_val(1u, 32));
+        check(s.check() == helix::sat, "depth-50 BV DAG sat");
+        helix::model m = s.get_model();
+        check(m.eval(cur, true).get_numeral_uint64() == 0, "depth-50 BV DAG model eval == 0");
+
+        helix::expr x = c.int_const("dag_int_x");
+        helix::expr t = x;
+        for (int i = 0; i < 40; ++i) t = t + t;
+        helix::solver s2(c, "QF_LIA");
+        s2.add(x == 1);
+        check(s2.check() == helix::sat, "depth-40 LIA DAG sat");
+        check(s2.get_model().eval(t, true).get_numeral_int64() == (int64_t{1} << 40),
+              "depth-40 LIA DAG model eval == 2^40");
+    }
+
     std::cout << "[PASS] test_campaign_regressions\n";
 }
 
 } // namespace
 
-int main() {
+int run_api_parity_r7_tests() {
     test_lambdas_and_as_array();
     test_sets_and_power();
     test_recfun_and_qe();

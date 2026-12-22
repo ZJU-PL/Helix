@@ -781,7 +781,7 @@ void test_multithreaded_parity_stress() {
 
 } // namespace
 
-int main() {
+int run_cpp_api_parity_tests() {
     test_global_params_and_solver_sugar();
     test_model_func_interp_and_sort_universe();
     test_manual_mutated_stale_and_translated_models();

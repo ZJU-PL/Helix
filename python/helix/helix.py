@@ -2149,6 +2149,13 @@ def SRem(a, b):
     return BitVecRef(Helix_mk_bvsrem(a.ctx_ref(), a.as_ast(), b.as_ast()), a.ctx)
 
 
+def SMod(a, b):
+    """Signed bit-vector modulus (matches Z3's SMod)."""
+    a, b = _coerce_exprs(a, b)
+    _hx_assert(is_bv(a), "Helix bit-vector expression expected")
+    return BitVecRef(Helix_mk_bvsmod(a.ctx_ref(), a.as_ast(), b.as_ast()), a.ctx)
+
+
 def LShR(a, b):
     """Logical (unsigned) right shift."""
     a, b = _coerce_exprs(a, b)

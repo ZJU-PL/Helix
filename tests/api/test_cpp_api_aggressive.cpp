@@ -552,7 +552,7 @@ void test_multithreaded_multi_theory_stress() {
 
 } // namespace
 
-int main() {
+int run_cpp_api_aggressive_tests() {
     test_bv_semantics_exhaustive();
     test_new_z3pp_apis();
     test_randomized_bv_fuzz_and_self_check();

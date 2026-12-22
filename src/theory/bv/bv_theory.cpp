@@ -308,6 +308,7 @@ void BvTheory::reset() {
     fresh_ctr_ = 0;
     model_opaque_vals_.clear();
     model_sls_vals_.clear();
+    eval_memo_.clear();
     sls_active_ = false;
     model_uf_tables_.clear();
     model_arr_entries_.clear();
@@ -460,6 +461,7 @@ void BvTheory::pop(uint32_t levels) {
     last_lrat_proof_.clear();
     last_sat_assumptions_.clear();
     model_sls_vals_.clear();
+    eval_memo_.clear();
     sls_active_ = false;
 }
 
@@ -1948,6 +1950,7 @@ void BvTheory::build_model_tables() {
     LetEnv empty;
     model_opaque_vals_.clear();
     model_sls_vals_.clear();
+    eval_memo_.clear();
     sls_active_ = false;
     model_uf_tables_.clear();
     model_arr_entries_.clear();
@@ -2346,6 +2349,7 @@ void BvTheory::build_model_tables() {
             return model_opaque_vals_[t];
         },
         model_uf_tables_);
+    eval_memo_.clear();
 }
 
 bool BvTheory::resolve_model_collisions() {
@@ -2495,6 +2499,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     last_lrat_proof_.clear();
     last_sat_assumptions_.clear();
     model_sls_vals_.clear();
+    eval_memo_.clear();
     sls_active_ = false;
     work_steps_ = 0;
     auto should_cancel = [this]() -> bool {
@@ -2902,6 +2907,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
             BvSls::ModelMap sls_model;
             if (BvSls::try_solve(th_, sls_asserts, sls_model, term_req_)) {
                 model_sls_vals_ = std::move(sls_model);
+                eval_memo_.clear();
                 sls_active_ = true;
                 std::string ver_err;
                 if (check_assertions(assertions, ver_err)) {
@@ -2909,6 +2915,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                     return BvResult::SAT;
                 }
                 model_sls_vals_.clear();
+                eval_memo_.clear();
                 sls_active_ = false;
             }
         }
@@ -3459,6 +3466,18 @@ Term* BvTheory::eval_array_select(Term* arr_val, Term* idx_val) {
 }
 
 Term* BvTheory::eval_term_rec(Term* t, const LetEnv& env) {
+    while (t->is_annotated()) t = t->as_annot()->subterm();
+    if (t == th_.true_term() || t == th_.false_term() || t->is_constant()) return t;
+    const bool can_memo = env.empty() || t->free_vars().empty();
+    if (can_memo) {
+        if (auto mit = eval_memo_.find(t); mit != eval_memo_.end()) return mit->second;
+    }
+    Term* res = eval_term_rec_uncached(t, env);
+    if (can_memo) eval_memo_[t] = res;
+    return res;
+}
+
+Term* BvTheory::eval_term_rec_uncached(Term* t, const LetEnv& env) {
     while (t->is_annotated()) t = t->as_annot()->subterm();
     if (t == th_.true_term() || t == th_.false_term() || t->is_constant()) return t;
     if (t->is_variable()) {

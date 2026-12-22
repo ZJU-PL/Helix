@@ -575,7 +575,7 @@ static void test_verit_trigger_selection() {
     ++g_passed;
 }
 
-int main() {
+int run_arrays_quant_tests() {
     test_stratified_arrays();
     test_quant_rl_learner();
     test_ground_term_rl_ordering();

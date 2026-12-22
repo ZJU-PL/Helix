@@ -368,7 +368,7 @@ static void test_multithreaded_rational_and_solvers() {
     ++g_passed;
 }
 
-int main() {
+int run_infra_tests() {
     test_stats_registry();
     test_solver_stats_integration();
     test_signal_handler_and_cancellation();

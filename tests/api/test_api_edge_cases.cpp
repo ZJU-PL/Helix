@@ -418,7 +418,7 @@ void test_12_thread_api_edge_torture() {
 
 } // namespace
 
-int main() {
+int run_api_edge_cases_tests() {
     test_non_rc_context_full_surface();
     test_ast_containers_raii_and_self_assign();
     test_numerals_print_modes_and_debruijn();

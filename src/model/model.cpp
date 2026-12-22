@@ -974,6 +974,7 @@ void ModelBuilder::build() {
     class_vals_.clear();
     fun_tables_.clear();
     fun_defaults_.clear();
+    eval_memo_.clear();
     used_int_vals_.clear();
     used_real_vals_.clear();
     used_arr_vals_by_sort_.clear();
@@ -1808,6 +1809,14 @@ Term* ModelBuilder::eval_checked(Term* term, bool& verifiable) {
 }
 
 Term* ModelBuilder::evaluate(Term* term) {
+    if (!term) return th_.false_term();
+    if (auto it = eval_memo_.find(term); it != eval_memo_.end()) return it->second;
+    Term* res = evaluate_uncached(term);
+    eval_memo_[term] = res;
+    return res;
+}
+
+Term* ModelBuilder::evaluate_uncached(Term* term) {
     if (!term) return th_.false_term();
     if (term->is_annotated()) return evaluate(term->as_annot()->subterm());
     if (term->is_let()) return evaluate(formula_unlet(term));

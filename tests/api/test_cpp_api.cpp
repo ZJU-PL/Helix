@@ -307,7 +307,7 @@ static void test_multithreaded_contexts() {
     for (int v : ok) check(v == 1, "threaded context solved accurately");
 }
 
-int main() {
+int run_cpp_api_tests() {
     test_qf_lia_lra_and_reset();
     test_bv_abv_uf_and_multi_solver();
     test_dt_quant_and_containers();

@@ -378,7 +378,7 @@ void test_multithreaded_r3_stress() {
 
 } // namespace
 
-int main() {
+int run_cpp_api_parity_r3_tests() {
     test_mod_bv_and_rem_int();
     test_real_numeral_validation();
     test_array_helper();

@@ -552,7 +552,7 @@ static void test_quant_enum_inst() {
 }
 
 
-int main() {
+int run_core_cc_quant_tests() {
     test_rational();
     test_linked_hash_map();
     test_theory_and_terms();
