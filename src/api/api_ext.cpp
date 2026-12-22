@@ -267,7 +267,7 @@ const OptionDoc kSolverOptions[] = {
     {":continue-on-error", "continue after SMT-LIB command errors"},
     {":regular-output-channel", "regular output channel"},
     {":diagnostic-output-channel", "diagnostic output channel"},
-    {":sat-solver", "SAT backend (auto, builtin, cadical, kissat, cms)"},
+    {":sat-solver", "SAT backend (auto, cadical, kissat, cms)"},
     {":sat-profile", "SAT backend tuning profile"},
     {":partial-restarts", "enable partial restarts in the CDCL(T) engine"},
     {":core-preproc", "enable core preprocessing (factoring, variable elimination)"},

@@ -35,7 +35,7 @@ enum class BvResult : uint8_t {
 
 // Standalone incremental bit-blasting BV + UF + Array theory solver (inspired by Bitwuzla).
 // Supports:
-//   - Pluggable SAT backend ("builtin" DPLLEngine CDCL or optional "cadical")
+//   - Pluggable external SAT backend ("cadical", optional "kissat"/"cms")
 //   - BV/Core/Array algebraic rewriting + scoped variable substitution
 //   - Hash-consed AIG with 1-level local simplification + XOR/ITE Tseitin encoding
 //   - Incremental Level Mode (reuses AIG, Tseitin clauses, theory lemmas, and learnt clauses across push/pop)

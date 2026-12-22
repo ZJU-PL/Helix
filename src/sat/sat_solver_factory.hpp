@@ -10,12 +10,11 @@
 
 namespace helix {
 
-// Create a pluggable SAT solver backend:
-//   "builtin"       - built-in DPLLEngine CDCL solver (zero external deps)
+// Create a pluggable external SAT solver backend:
 //   "cadical"       - CaDiCaL 3.x backend (requires HELIX_HAS_CADICAL)
 //   "kissat"        - Kissat backend (requires HELIX_HAS_KISSAT)
 //   "cms" / "cryptominisat" - CryptoMiniSat backend (requires HELIX_HAS_CMS)
-//   "auto"          - CaDiCaL -> Kissat -> CMS -> "builtin"
+//   "auto"          - CaDiCaL -> Kissat -> CMS
 std::unique_ptr<SatSolver> make_sat_solver(std::string_view kind,
                                            Theory& smt_theory,
                                            LogProxy& logger,

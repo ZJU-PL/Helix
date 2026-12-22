@@ -15,7 +15,6 @@ add_library(helix_core STATIC
     dpll/bool_gate.cpp
     dpll/dpll_engine.cpp
     # sat backends
-    sat/dpll_sat_solver.cpp
     sat/cadical_solver.cpp
     sat/kissat_solver.cpp
     sat/cms_solver.cpp

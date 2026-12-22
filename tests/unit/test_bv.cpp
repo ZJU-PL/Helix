@@ -72,7 +72,7 @@ static void test_bv_four_phases() {
 #ifdef HELIX_HAS_CADICAL
     constexpr std::string_view kBvBackend = "cadical";
 #else
-    constexpr std::string_view kBvBackend = "builtin";
+    constexpr std::string_view kBvBackend = "auto";
 #endif
     auto mk_th = [&](std::string_view logic_name) {
         return std::make_unique<Theory>(Logics::value_of(logic_name));
@@ -369,7 +369,7 @@ static void test_bv_four_phases() {
         bvt.reset();
         Term* na1 = th->term(th->declare_fun("na1", {}, narr));
         Term* na2 = th->term(th->declare_fun("na2", {}, narr));
-        chk(bvt.solve(std::vector<Term*>{th->mk_distinct(std::array<Term*, 2>{na1, na2})}, {}, "builtin") == BvResult::SAT, "nested arr ext");
+        chk(bvt.solve(std::vector<Term*>{th->mk_distinct(std::array<Term*, 2>{na1, na2})}, {}, "auto") == BvResult::SAT, "nested arr ext");
     }
 
     // 7. FastBv (w=1,8,32,64,128), DER/miniscoping/functional Skolemization, flatten_and, De Morgan
@@ -810,7 +810,7 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         } silent;
         BvTheory bvt(th, silent);
         std::vector<Term*> asserts = {sm1};
-        chk(bvt.solve(asserts, {}, "builtin") == BvResult::SAT, "bvsmulo(x1, #b1) sat");
+        chk(bvt.solve(asserts, {}, "auto") == BvResult::SAT, "bvsmulo(x1, #b1) sat");
         chk(bvt.evaluate(x1) == b1, "bvsmulo(x1, #b1) forces x1 == #b1");
         std::string err;
         chk(bvt.check_assertions(asserts, err), err.c_str());
@@ -1149,7 +1149,7 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         HelixSolver solver(opts);
         SMTLIB2Parser parser(solver, opts, out);
         std::string smt = R"(
-            (set-option :sat-solver builtin)
+            (set-option :sat-solver auto)
             (set-option :produce-models true)
             (set-option :model-check-mode true)
             (set-logic QF_AUFBV)
@@ -1227,7 +1227,7 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         HelixSolver solver(opts);
         SMTLIB2Parser parser(solver, opts, out);
         std::string smt = R"(
-            (set-option :sat-solver builtin)
+            (set-option :sat-solver auto)
             (set-option :produce-models true)
             (set-option :model-check-mode true)
             (set-logic QF_AUFBV)
@@ -1262,7 +1262,7 @@ void test_bv_ashr_core_routing_and_const_regressions() {
         HelixSolver solver(opts);
         SMTLIB2Parser parser(solver, opts, out);
         std::string smt = R"(
-            (set-option :sat-solver builtin)
+            (set-option :sat-solver auto)
             (set-option :produce-models true)
             (set-option :model-check-mode true)
             (set-logic QF_AUFBV)
@@ -1814,7 +1814,7 @@ static void test_bv_phase1_rewrites() {
 #ifdef HELIX_HAS_CADICAL
     constexpr std::string_view kBvBackend = "cadical";
 #else
-    constexpr std::string_view kBvBackend = "builtin";
+    constexpr std::string_view kBvBackend = "auto";
 #endif
 
     Theory th(Logics::value_of("QF_BV"));
@@ -1974,7 +1974,7 @@ static void test_bv_phase2_normalize_and_subst() {
 #ifdef HELIX_HAS_CADICAL
     constexpr std::string_view kBvBackend = "cadical";
 #else
-    constexpr std::string_view kBvBackend = "builtin";
+    constexpr std::string_view kBvBackend = "auto";
 #endif
 
     Theory th(Logics::value_of("QF_BV"));

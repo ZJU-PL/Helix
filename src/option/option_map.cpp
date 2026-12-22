@@ -276,12 +276,11 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     }
     if (key == ":sat-solver") {
         std::string l = to_lower_copy(as_str());
-        if (l != "builtin" && l != "cadical" && l != "kissat" &&
-            l != "cms" && l != "cryptominisat" && l != "auto" && l != "dpll") {
+        if (l != "cadical" && l != "kissat" &&
+            l != "cms" && l != "cryptominisat" && l != "auto") {
             throw SMTLIBException("Invalid sat-solver backend: " + l);
         }
-        if (l == "dpll") sat_solver_ = "builtin";
-        else if (l == "cryptominisat") sat_solver_ = "cms";
+        if (l == "cryptominisat") sat_solver_ = "cms";
         else sat_solver_ = l;
         return;
     }

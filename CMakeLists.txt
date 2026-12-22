@@ -72,7 +72,7 @@ if(HELIX_USE_CADICAL)
         endif()
     endif()
 else()
-    message(STATUS "Helix: CaDiCaL disabled (HELIX_USE_CADICAL=OFF); using built-in DPLLEngine SAT backend only")
+    message(STATUS "Helix: CaDiCaL disabled (HELIX_USE_CADICAL=OFF)")
 endif()
 
 set(HELIX_HAS_KISSAT OFF)
@@ -111,6 +111,10 @@ if(HELIX_USE_CMS)
             message(STATUS "Helix: Using bundled CryptoMiniSat ${CryptoMiniSat_VERSION} (${CryptoMiniSat_LIBRARY}, headers: ${CryptoMiniSat_INCLUDE_DIR})")
         endif()
     endif()
+endif()
+
+if(NOT HELIX_HAS_CADICAL AND NOT HELIX_HAS_KISSAT AND NOT HELIX_HAS_CMS)
+    message(FATAL_ERROR "Helix requires at least one external SAT backend (CaDiCaL, Kissat, or CryptoMiniSat) for the BV stack.")
 endif()
 
 # ---------------------------------------------------------------------------

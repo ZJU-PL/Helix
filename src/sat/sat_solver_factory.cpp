@@ -2,7 +2,6 @@
 #include "logic/exceptions.hpp"
 #include "sat/cadical_solver.hpp"
 #include "sat/cms_solver.hpp"
-#include "sat/dpll_sat_solver.hpp"
 #include "sat/kissat_solver.hpp"
 
 #include <algorithm>
@@ -42,7 +41,7 @@ std::unique_ptr<SatSolver> make_sat_solver(std::string_view kind,
     std::string k(kind);
     for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
-    if (k == "auto") {
+    if (k == "auto" || k.empty()) {
 #ifdef HELIX_HAS_CADICAL
         k = "cadical";
 #elif defined(HELIX_HAS_KISSAT)
@@ -50,7 +49,7 @@ std::unique_ptr<SatSolver> make_sat_solver(std::string_view kind,
 #elif defined(HELIX_HAS_CMS)
         k = "cms";
 #else
-        k = "builtin";
+        throw SMTLIBException("No external SAT backend (cadical/kissat/cms) is enabled in this build");
 #endif
     }
     if (k == "cadical") {
@@ -73,9 +72,6 @@ std::unique_ptr<SatSolver> make_sat_solver(std::string_view kind,
 #else
         throw SMTLIBException("SAT backend 'cms' is not enabled in this build");
 #endif
-    }
-    if (k == "builtin" || k == "dpll" || k.empty()) {
-        return std::make_unique<DpllSatSolver>(smt_theory, logger, term_req);
     }
     throw SMTLIBException("Unknown SAT solver backend: " + std::string(kind));
 }

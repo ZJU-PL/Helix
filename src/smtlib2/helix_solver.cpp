@@ -161,8 +161,7 @@ bool HelixSolver::can_use_fast_bv() const {
     const bool allow_lrat = (options_.proof_format() == "lrat") &&
                             !options_.produce_interpolants() &&
                             theory_.logic().name() == "QF_BV" &&
-                            has_cadical_backend() &&
-                            options_.sat_solver() != "builtin";
+                            has_cadical_backend();
     if (!allow_lrat && (options_.produce_proofs() || options_.proof_check_mode() ||
                         options_.produce_interpolants() || options_.proof_level() != ProofMode::NONE)) {
         return false;

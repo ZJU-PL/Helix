@@ -24,17 +24,6 @@
       }
     },
     {
-      "name": "release-builtin",
-      "displayName": "Release (built-in SAT only)",
-      "inherits": "base",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "HELIX_ENABLE_LTO": "ON",
-        "HELIX_USE_CADICAL": "OFF",
-        "HELIX_BUILD_TESTS": "ON"
-      }
-    },
-    {
       "name": "debug",
       "displayName": "Debug",
       "inherits": "base",
@@ -55,7 +44,6 @@
   ],
   "buildPresets": [
     { "name": "release", "configurePreset": "release" },
-    { "name": "release-builtin", "configurePreset": "release-builtin" },
     { "name": "debug", "configurePreset": "debug" },
     { "name": "asan", "configurePreset": "asan" }
   ],
@@ -63,11 +51,6 @@
     {
       "name": "release",
       "configurePreset": "release",
-      "output": { "outputOnFailure": true }
-    },
-    {
-      "name": "release-builtin",
-      "configurePreset": "release-builtin",
       "output": { "outputOnFailure": true }
     },
     {
