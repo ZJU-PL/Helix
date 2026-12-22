@@ -2774,7 +2774,11 @@ Literal Clausifier::get_literal(Term* f, bool need_pos, bool need_neg, const Sou
 
     auto* app = f->as_app();
     if (app->function()->is_uninterpreted() && !app->function()->is_tester()) {
-        return encode_predicate_app(f, source);
+        if (auto it = lit_cache_.find(f); it != lit_cache_.end()) return it->second;
+        Literal lit = encode_predicate_app(f, source);
+        lit_cache_[f] = lit;
+        lit_cache_order_.push_back(f);
+        return lit;
     }
     std::string_view name = app->function()->name();
     auto ps = app->parameters();
