@@ -59,6 +59,7 @@ public:
     Term* evaluate(Term* term);
     bool check_assertions(std::span<Term* const> assertions, std::string& out_error);
     std::string format_model(std::span<Term* const> assertions);
+    BvTheory* parent_bv() const noexcept { return parent_.get(); }
 
     // Exposed for unit testing quantifier preprocessing (DER, miniscoping, functional Skolemization).
     Term* preprocess_for_test(Term* root);

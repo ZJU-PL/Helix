@@ -3315,6 +3315,305 @@ static void test_cadical_lrat_and_bv_proofs() {
     std::cout << "[PASS] test_cadical_lrat_and_bv_proofs\n";
 }
 
+static void test_bv_to_int_model_reconstruction() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "FAIL: " << msg << "\n";
+            std::exit(1);
+        }
+    };
+    auto solve_with_log = [](const std::string& script, std::string& out_err) -> std::string {
+        std::ostringstream out, err;
+        DefaultLogger logger;
+        logger.set_loglevel(LogProxy::LOGLEVEL_ERROR);
+        OptionMap opts(logger, false);
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::istringstream in(script);
+        // Capture any error messages from solver by inspecting solver output / checking separately.
+        parser.parse_stream(in);
+        out_err = err.str();
+        return out.str();
+    };
+    auto check_model_has_no_placeholder = [&](const std::string& output, const char* name) {
+        chk(output.find("(as @") == std::string::npos, (std::string(name) + " leaked placeholder: " + output).c_str());
+        chk(output.find("@bv") == std::string::npos, (std::string(name) + " leaked internal @bv symbol: " + output).c_str());
+        chk(output.find("error") == std::string::npos, (std::string(name) + " reported error: " + output).c_str());
+    };
+    auto check_assertions_via_api = [&](const std::string& logic, const std::string& body,
+                                        const std::vector<std::string>& checks, const char* name) {
+        DefaultLogger logger;
+        logger.set_loglevel(LogProxy::LOGLEVEL_ERROR);
+        OptionMap opts(logger, false);
+        opts.set(":produce-proofs", true);
+        opts.set(":produce-interpolants", true);
+        opts.set(":produce-models", true);
+        opts.set(":model-check-mode", true);
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, std::cerr);
+        solver.set_logic(logic);
+        std::istringstream in(body);
+        parser.parse_stream(in);
+        chk(solver.check_sat() == LBool::SAT, (std::string(name) + " expected sat").c_str());
+        std::string model_str = solver.get_model_string();
+        check_model_has_no_placeholder(model_str, name);
+        for (const auto& c : checks) {
+            Term* t = parser.parse_term_from_string(c);
+            auto vals = solver.get_value(std::span<Term* const>(&t, 1));
+            chk(vals.size() == 1 && vals[0].value == solver.theory().true_term(),
+                (std::string(name) + " check failed: " + c + " -> " +
+                 (vals.empty() ? "<empty>" : vals[0].value->to_string()) +
+                 "\nmodel:\n" + model_str).c_str());
+        }
+    };
+
+    // 1. QF_BV with proofs + interpolants (forces bv_to_int fallback)
+    {
+        std::string err;
+        std::string out = solve_with_log(
+            "(set-option :produce-proofs true)\n"
+            "(set-option :produce-interpolants true)\n"
+            "(set-option :produce-models true)\n"
+            "(set-option :model-check-mode true)\n"
+            "(set-logic QF_BV)\n"
+            "(declare-const a (_ BitVec 16))\n"
+            "(declare-const b (_ BitVec 16))\n"
+            "(assert (= a #x0064))\n"
+            "(assert (= (bvadd a b) #x00b1))\n"
+            "(assert (not (bvuaddo a b)))\n"
+            "(check-sat)\n"
+            "(get-value (a b (bvadd a b) (bvuaddo a b) (bv2nat b)))\n"
+            "(get-model)\n",
+            err);
+        check_model_has_no_placeholder(out, "qfbv-bv2int-basic");
+        chk(out.find("sat") != std::string::npos, "qfbv-bv2int-basic sat");
+        chk(out.find("77") != std::string::npos, ("qfbv-bv2int-basic missing 77: " + out).c_str());
+    }
+
+    // 2. Comprehensive BV operators + conversions + overflow predicates + w=1
+    check_assertions_via_api(
+        "QF_BV",
+        "(declare-const x (_ BitVec 8))\n"
+        "(declare-const y (_ BitVec 8))\n"
+        "(declare-const z (_ BitVec 8))\n"
+        "(declare-const b1 (_ BitVec 1))\n"
+        "(assert (= x #x0f))\n"
+        "(assert (= y #x03))\n"
+        "(assert (= z (bvand x #x3c)))\n"
+        "(assert (= b1 #b1))\n"
+        "(assert (not (= x y)))\n",
+        {
+            "(= x #x0f)",
+            "(= y #x03)",
+            "(= z #x0c)",
+            "(= (bvadd x y) #x12)",
+            "(= (bvsub x y) #x0c)",
+            "(= (bvmul x y) #x2d)",
+            "(= (bvudiv x y) #x05)",
+            "(= (bvurem x y) #x00)",
+            "(= (bvudiv x #x00) #xff)",
+            "(= (bvurem x #x00) #x0f)",
+            "(= (bvsdiv #xf6 #x03) #xfd)",
+            "(= (bvsrem #xf6 #x03) #xff)",
+            "(= (bvsmod #xf6 #x03) #x02)",
+            "(= (bvsdiv #x05 #x00) #xff)",
+            "(= (bvsdiv #xfb #x00) #x01)",
+            "(= (bvor x y) #x0f)",
+            "(= (bvxor x y) #x0c)",
+            "(= (bvnand x y) #xfc)",
+            "(= (bvnor x y) #xf0)",
+            "(= (bvxnor x y) #xf3)",
+            "(= (bvcomp x x) #b1)",
+            "(= (bvcomp x y) #b0)",
+            "(= (bvshl y #x02) #x0c)",
+            "(= (bvlshr x #x02) #x03)",
+            "(= (bvashr #xf0 #x02) #xfc)",
+            "(= ((_ extract 3 0) x) #xf)",
+            "(= (concat y x) #x030f)",
+            "(= ((_ zero_extend 4) y) #x003)",
+            "(= ((_ sign_extend 4) #x8) #xf8)",
+            "(= ((_ repeat 2) #x3) #x33)",
+            "(= ((_ rotate_left 4) x) #xf0)",
+            "(= ((_ rotate_right 4) x) #xf0)",
+            "(bvult y x)",
+            "(bvslt #xf0 x)",
+            "(not (bvuaddo x y))",
+            "(bvuaddo #xff #x01)",
+            "(bvusubo y x)",
+            "(bvsaddo #x7f #x01)",
+            "(bvssubo #x80 #x01)",
+            "(bvumulo #x20 #x10)",
+            "(bvsmulo #x40 #x02)",
+            "(bvsdivo #x80 #xff)",
+            "(bvnego #x80)",
+            "(bvnego b1)",
+            "(bvsaddo b1 b1)",
+            "(bvsmulo b1 b1)",
+            "(bvsdivo b1 b1)",
+            "(= (bvsdiv b1 b1) #b1)",
+            "(= (bv2nat x) 15)",
+            "(= (ubv_to_int x) 15)",
+            "(= (sbv_to_int #xff) (- 1))",
+            "(= ((_ int_to_bv 8) 258) #x02)",
+            "(= ((_ nat2bv 8) 258) #x02)",
+        },
+        "qfbv-bv2int-ops");
+
+    // 2b. Mixed BV + Int (ALL logic) with proofs + interpolants
+    check_assertions_via_api(
+        "ALL",
+        "(declare-const n Int)\n"
+        "(declare-const a (_ BitVec 8))\n"
+        "(declare-const b (_ BitVec 8))\n"
+        "(assert (= n 258))\n"
+        "(assert (= a ((_ int_to_bv 8) n)))\n"
+        "(assert (= (ubv_to_int b) (+ (ubv_to_int a) 10)))\n",
+        {
+            "(= n 258)",
+            "(= a #x02)",
+            "(= b #x0c)",
+            "(= (sbv_to_int b) 12)",
+        },
+        "all-bv2int-mixed");
+
+    // 3. Incremental push/pop + distinct on small bitwidth
+    {
+        DefaultLogger logger;
+        logger.set_loglevel(LogProxy::LOGLEVEL_ERROR);
+        OptionMap opts(logger, false);
+        opts.set(":produce-proofs", true);
+        opts.set(":produce-interpolants", true);
+        opts.set(":produce-models", true);
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, std::cerr);
+        solver.set_logic("QF_BV");
+        std::istringstream in(
+            "(declare-const a (_ BitVec 2))\n"
+            "(declare-const b (_ BitVec 2))\n"
+            "(declare-const c (_ BitVec 2))\n"
+            "(assert (distinct a b c))\n");
+        parser.parse_stream(in);
+        solver.push();
+        solver.assert_term(parser.parse_term_from_string("(= a #b01)"));
+        solver.assert_term(parser.parse_term_from_string("(= b #b10)"));
+        chk(solver.check_sat() == LBool::SAT, "qfbv-bv2int-push sat");
+        check_model_has_no_placeholder(solver.get_model_string(), "qfbv-bv2int-push");
+        Term* d1 = parser.parse_term_from_string("(and (= a #b01) (= b #b10) (distinct a b c))");
+        chk(solver.get_value(std::span<Term* const>(&d1, 1))[0].value == solver.theory().true_term(),
+            "qfbv-bv2int-push value check");
+        solver.pop();
+        solver.assert_term(parser.parse_term_from_string("(= a #b11)"));
+        chk(solver.check_sat() == LBool::SAT, "qfbv-bv2int-pop sat");
+        check_model_has_no_placeholder(solver.get_model_string(), "qfbv-bv2int-pop");
+        Term* d2 = parser.parse_term_from_string("(and (= a #b11) (distinct a b c))");
+        chk(solver.get_value(std::span<Term* const>(&d2, 1))[0].value == solver.theory().true_term(),
+            "qfbv-bv2int-pop value check");
+    }
+
+    // 4. QF_ABV with proofs + interpolants (arrays + nested arrays)
+    check_assertions_via_api(
+        "QF_ABV",
+        "(declare-const arr (Array (_ BitVec 8) (_ BitVec 8)))\n"
+        "(declare-const arr2 (Array (_ BitVec 4) (Array (_ BitVec 4) (_ BitVec 8))))\n"
+        "(declare-const k (_ BitVec 8))\n"
+        "(declare-const v (_ BitVec 8))\n"
+        "(assert (= k #x05))\n"
+        "(assert (= (select arr k) #x2a))\n"
+        "(assert (= (select (store arr #x01 v) #x01) #x09))\n"
+        "(assert (= (select (select arr2 #x2) #x3) #x77))\n",
+        {
+            "(= (select arr #x05) #x2a)",
+            "(= v #x09)",
+            "(= (select (store arr #x01 v) #x01) #x09)",
+            "(= (select (select arr2 #x2) #x3) #x77)",
+        },
+        "qfabv-bv2int-arrays");
+
+    // 5. QF_UFBV / QF_AUFBV with proofs + interpolants (incl. array-returning UF + distinct arrays)
+    check_assertions_via_api(
+        "QF_AUFBV",
+        "(declare-fun f ((_ BitVec 8)) (_ BitVec 8))\n"
+        "(declare-fun p ((_ BitVec 8)) Bool)\n"
+        "(declare-fun g ((Array (_ BitVec 8) (_ BitVec 8))) (_ BitVec 8))\n"
+        "(declare-fun h ((_ BitVec 8)) (Array (_ BitVec 8) (_ BitVec 8)))\n"
+        "(declare-const x (_ BitVec 8))\n"
+        "(declare-const y (_ BitVec 8))\n"
+        "(declare-const m (Array (_ BitVec 8) (_ BitVec 8)))\n"
+        "(declare-const m2 (Array (_ BitVec 8) (_ BitVec 8)))\n"
+        "(assert (= x #x04))\n"
+        "(assert (= (f x) #x0b))\n"
+        "(assert (= (f (bvadd x #x01)) y))\n"
+        "(assert (= y #x0c))\n"
+        "(assert (p x))\n"
+        "(assert (not (p (bvadd x #x01))))\n"
+        "(assert (= (g m) #x33))\n"
+        "(assert (= (select m #x02) #x44))\n"
+        "(assert (= (select (h x) #x01) #x55))\n"
+        "(assert (distinct m m2))\n",
+        {
+            "(= x #x04)",
+            "(= (f x) #x0b)",
+            "(= (f #x05) #x0c)",
+            "(p #x04)",
+            "(not (p #x05))",
+            "(= (g m) #x33)",
+            "(= (select m #x02) #x44)",
+            "(= (select (h #x04) #x01) #x55)",
+            "(distinct m m2)",
+        },
+        "qfaufbv-bv2int-uf");
+
+    // 6. Nested BV-array UNSAT soundness check under bv_to_int (regression for lift_array SELECT)
+    {
+        DefaultLogger logger;
+        logger.set_loglevel(LogProxy::LOGLEVEL_ERROR);
+        OptionMap opts(logger, false);
+        opts.set(":produce-proofs", true);
+        opts.set(":produce-interpolants", true);
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, std::cerr);
+        solver.set_logic("QF_ABV");
+        std::istringstream in(
+            "(declare-const arr2 (Array (_ BitVec 4) (Array (_ BitVec 4) (_ BitVec 8))))\n"
+            "(declare-const inner (Array (_ BitVec 4) (_ BitVec 8)))\n"
+            "(assert (= (select (select arr2 #x2) #x3) #x77))\n"
+            "(assert (= (select arr2 #x2) inner))\n"
+            "(assert (not (= (select inner #x3) #x77)))\n");
+        parser.parse_stream(in);
+        chk(solver.check_sat() == LBool::UNSAT, "qfabv-nested-select-unsat");
+    }
+
+    // 7. Randomized QF_BV with proofs + interpolants + model-check-mode
+    {
+        std::mt19937 rng(0xBADC0DEu);
+        for (int trial = 0; trial < 20; ++trial) {
+            uint32_t a_val = rng() % 256;
+            uint32_t b_val = rng() % 256;
+            uint32_t sum = (a_val + b_val) & 0xffu;
+            uint32_t xr = a_val ^ b_val;
+            uint32_t mask = a_val & 0x5au;
+            std::ostringstream body;
+            body << "(declare-const a (_ BitVec 8))\n"
+                 << "(declare-const b (_ BitVec 8))\n"
+                 << "(declare-const c (_ BitVec 8))\n"
+                 << "(assert (= (bvadd a b) (_ bv" << sum << " 8)))\n"
+                 << "(assert (= (bvxor a b) (_ bv" << xr << " 8)))\n"
+                 << "(assert (= c (bvand a (_ bv90 8))))\n"
+                 << "(assert (= a (_ bv" << a_val << " 8)))\n";
+            check_assertions_via_api(
+                "QF_BV", body.str(),
+                {
+                    "(= a (_ bv" + std::to_string(a_val) + " 8))",
+                    "(= b (_ bv" + std::to_string(b_val) + " 8))",
+                    "(= c (_ bv" + std::to_string(mask) + " 8))",
+                },
+                "qfbv-bv2int-rand");
+        }
+    }
+
+    std::cout << "[PASS] test_bv_to_int_model_reconstruction\n";
+}
+
 int main() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -3332,6 +3631,7 @@ int main() {
     test_bv_step5_distinct_n_ite_and_ipasir_up();
     test_bv_step6_sat_profiles_and_factory();
     test_cadical_lrat_and_bv_proofs();
+    test_bv_to_int_model_reconstruction();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

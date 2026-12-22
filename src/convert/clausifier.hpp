@@ -83,6 +83,7 @@ public:
     const std::unordered_map<Term*, Literal, TermPtrHash, TermPtrEq>& lit_cache() const noexcept {
         return lit_cache_;
     }
+    const BvToIntUtils& bv_to_int() const noexcept { return bv2int_; }
     uint64_t gate_cache_hits() const noexcept { return gate_cache_hits_; }
 
 private:

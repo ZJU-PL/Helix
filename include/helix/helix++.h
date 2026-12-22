@@ -17,9 +17,11 @@
 #include <helix/helix.h>
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <initializer_list>
+#include <iterator>
 #include <ostream>
 #include <string>
 #include <type_traits>
@@ -43,12 +45,18 @@ class symbol;
 class params;
 class ast;
 class sort;
+class constructors;
+class constructor_list;
 class func_decl;
 class expr;
+class func_entry;
+class func_interp;
 class model;
+class parameter;
 class stats;
 class solver;
 template <typename T> class ast_vector_tpl;
+template <typename T> class array;
 template <typename T> class cast_ast;
 using ast_vector = ast_vector_tpl<ast>;
 using expr_vector = ast_vector_tpl<expr>;
@@ -58,6 +66,28 @@ class ast_map;
 
 template <typename T>
 inline constexpr bool is_non_bool_integral_v = std::is_integral_v<T> && !std::is_same_v<T, bool>;
+
+template <typename... Args>
+inline constexpr bool is_mixed_func_args_v =
+    (sizeof...(Args) >= 3) &&
+    ((std::is_same_v<std::decay_t<Args>, expr> ||
+      is_non_bool_integral_v<std::decay_t<Args>> ||
+      std::is_same_v<std::decay_t<Args>, bool>) && ...) &&
+    ((sizeof...(Args) >= 6) || !(std::is_same_v<std::decay_t<Args>, expr> && ...));
+
+inline void set_param(const char* param, const char* value) {
+    Helix_global_param_set(param, value);
+}
+inline void set_param(const char* param, bool value) {
+    Helix_global_param_set(param, value ? "true" : "false");
+}
+inline void set_param(const char* param, int value) {
+    auto s = std::to_string(value);
+    Helix_global_param_set(param, s.c_str());
+}
+inline void reset_params() {
+    Helix_global_param_reset_all();
+}
 
 inline void get_version(unsigned& major, unsigned& minor,
                         unsigned& build_number, unsigned& revision_number) {
@@ -169,10 +199,10 @@ public:
 
     Helix_error_code check_error() const {
         Helix_error_code e = Helix_get_error_code(ctx_);
-        if (e != HELIX_OK) {
+        if (e != HELIX_OK && enable_exceptions_) {
             std::string msg = Helix_get_error_msg(ctx_, e);
             Helix_context_reset_error_code(ctx_);
-            if (enable_exceptions_) HELIX_THROW(exception(msg));
+            HELIX_THROW(exception(msg));
         }
         return e;
     }
@@ -190,28 +220,39 @@ public:
     }
     void set_print_mode(Helix_ast_print_mode mode) { Helix_set_ast_print_mode(ctx_, mode); }
     void interrupt() { Helix_interrupt(ctx_); }
+    Helix_context detach() noexcept { Helix_context r = ctx_; ctx_ = nullptr; return r; }
 
     symbol str_symbol(const char* s);
     symbol int_symbol(int n);
 
     sort uninterpreted_sort(const char* name);
+    sort uninterpreted_sort(const symbol& name);
     sort bool_sort();
     sort int_sort();
     sort real_sort();
     sort bv_sort(unsigned sz);
     sort array_sort(const sort& dom, const sort& rng);
+    sort datatype(const symbol& name, const constructors& cs);
+    sort datatype(const char* name, const constructors& cs);
+    sort datatype_sort(const symbol& name);
+    sort datatype_sort(const char* name);
+    sort_vector datatypes(unsigned n, const symbol* names, constructor_list* const* cons);
     sort tuple_sort(const char* name, unsigned n, const char* const* field_names,
                     const sort* field_sorts, func_decl& mk_decl, func_decl_vector& projs);
     sort enumeration_sort(const char* name, unsigned n, const char* const* enum_names,
                           func_decl_vector& cs, func_decl_vector& ts);
+    expr variable(unsigned idx, const sort& s);
 
     func_decl function(const symbol& name, unsigned arity, const sort* domain, const sort& range);
     func_decl function(const char* name, unsigned arity, const sort* domain, const sort& range);
+    func_decl function(const symbol& name, const sort_vector& domain, const sort& range);
     func_decl function(const char* name, const sort& domain, const sort& range);
     func_decl function(const char* name, const sort& d1, const sort& d2, const sort& range);
     func_decl function(const char* name, const sort& d1, const sort& d2, const sort& d3, const sort& range);
     func_decl function(const char* name, const sort& d1, const sort& d2, const sort& d3, const sort& d4, const sort& range);
+    func_decl function(const char* name, const sort& d1, const sort& d2, const sort& d3, const sort& d4, const sort& d5, const sort& range);
     func_decl function(const char* name, const sort_vector& domain, const sort& range);
+    func_decl function(const std::string& name, const sort_vector& domain, const sort& range);
 
     expr constant(const symbol& name, const sort& s);
     expr constant(const char* name, const sort& s);
@@ -252,6 +293,8 @@ public:
 
     expr_vector parse_string(const char* str);
     expr_vector parse_file(const char* filename);
+    expr_vector parse_string(const char* str, const sort_vector& sorts, const func_decl_vector& decls);
+    expr_vector parse_file(const char* filename, const sort_vector& sorts, const func_decl_vector& decls);
 };
 
 class object {
@@ -264,7 +307,7 @@ public:
     object& operator=(const object& o) noexcept { ctx_ = o.ctx_; return *this; }
     virtual ~object() = default;
     context& ctx() const noexcept { assert(ctx_); return *ctx_; }
-    void check_error() const { if (ctx_) ctx_->check_error(); }
+    Helix_error_code check_error() const { return ctx_ ? ctx_->check_error() : HELIX_OK; }
     friend void check_context(const object& a, const object& b) {
         assert(a.ctx_ && b.ctx_ && a.ctx_ == b.ctx_);
         (void)a; (void)b;
@@ -386,17 +429,23 @@ public:
         return k != HELIX_SORT_AST && k != HELIX_FUNC_DECL_AST && k != HELIX_UNKNOWN_AST;
     }
     std::string to_string() const { return ast_ ? std::string(Helix_ast_to_string(ctx(), ast_)) : std::string(); }
-    friend bool eq(const ast& a, const ast& b) { return Helix_is_eq_ast(a.ctx(), a.ast_, b.ast_); }
+    friend bool eq(const ast& a, const ast& b);
     friend std::ostream& operator<<(std::ostream& out, const ast& a) { return out << a.to_string(); }
 };
+
+inline bool eq(const ast& a, const ast& b) {
+    return Helix_is_eq_ast(a.ctx(), a.ast_, b.ast_);
+}
 
 class sort : public ast {
 public:
     sort() = default;
     sort(context& c) : ast(c) {}
     sort(context& c, Helix_sort s) : ast(c, s ? Helix_sort_to_ast(c, s) : nullptr) {}
+    sort(context& c, Helix_ast a) : ast(c, a) {}
     operator Helix_sort() const noexcept { return ast_ ? Helix_to_sort(ctx(), ast_) : nullptr; }
 
+    unsigned id() const { unsigned r = Helix_get_sort_id(ctx(), *this); check_error(); return r; }
     Helix_sort_kind sort_kind() const { return Helix_get_sort_kind(ctx(), *this); }
     symbol name() const { return symbol(ctx(), Helix_get_sort_name(ctx(), *this)); }
     bool is_bool() const { return sort_kind() == HELIX_BOOL_SORT; }
@@ -406,9 +455,12 @@ public:
     bool is_bv() const { return sort_kind() == HELIX_BV_SORT; }
     bool is_array() const { return sort_kind() == HELIX_ARRAY_SORT; }
     bool is_datatype() const { return sort_kind() == HELIX_DATATYPE_SORT; }
+    bool is_finite_field() const { return sort_kind() == HELIX_FINITE_FIELD_SORT; }
     unsigned bv_size() const { unsigned r = Helix_get_bv_sort_size(ctx(), *this); check_error(); return r; }
     sort array_domain() const { sort r(ctx(), Helix_get_array_sort_domain(ctx(), *this)); check_error(); return r; }
     sort array_range() const { sort r(ctx(), Helix_get_array_sort_range(ctx(), *this)); check_error(); return r; }
+    func_decl_vector constructors() const;
+    func_decl_vector recognizers() const;
     std::string to_string() const { return ast_ ? std::string(Helix_sort_to_string(ctx(), *this)) : std::string(); }
     friend bool operator==(const sort& a, const sort& b) { return Helix_is_eq_sort(a.ctx(), a, b); }
     friend bool operator!=(const sort& a, const sort& b) { return !(a == b); }
@@ -429,9 +481,12 @@ public:
     symbol name() const { return symbol(ctx(), Helix_get_decl_name(ctx(), *this)); }
     Helix_decl_kind decl_kind() const { return Helix_get_decl_kind(ctx(), *this); }
     unsigned arity() const { return Helix_get_arity(ctx(), *this); }
+    unsigned num_parameters() const { unsigned r = Helix_get_decl_num_parameters(ctx(), *this); check_error(); return r; }
+    parameter operator[](unsigned i) const;
     bool is_const() const { return arity() == 0; }
     sort domain(unsigned i) const { sort r(ctx(), Helix_get_domain(ctx(), *this, i)); check_error(); return r; }
     sort range() const { sort r(ctx(), Helix_get_range(ctx(), *this)); check_error(); return r; }
+    func_decl_vector accessors() const;
     std::string to_string() const { return ast_ ? std::string(Helix_func_decl_to_string(ctx(), *this)) : std::string(); }
 
     friend bool operator==(const func_decl& a, const func_decl& b) { return Helix_is_eq_func_decl(a.ctx(), a, b); }
@@ -456,6 +511,8 @@ public:
               std::enable_if_t<(is_non_bool_integral_v<T1> || std::is_same_v<T1, bool>) &&
                                (is_non_bool_integral_v<T2> || std::is_same_v<T2, bool>), int> = 0>
     expr operator()(T1 a1, T2 a2) const;
+    template <typename... Args, std::enable_if_t<is_mixed_func_args_v<Args...>, int> = 0>
+    expr operator()(const Args&... args) const;
 };
 
 class expr : public ast {
@@ -472,6 +529,7 @@ public:
     bool is_bv() const { return get_sort().is_bv(); }
     bool is_array() const { return get_sort().is_array(); }
     bool is_datatype() const { return get_sort().is_datatype(); }
+    bool is_finite_field() const { return get_sort().is_finite_field(); }
     bool is_numeral() const { return Helix_is_numeral_ast(ctx(), ast_); }
     bool is_app() const { return Helix_is_app(ctx(), ast_); }
     bool is_var() const { return kind() == HELIX_VAR_AST; }
@@ -479,6 +537,7 @@ public:
     bool is_quantifier() const { return kind() == HELIX_QUANTIFIER_AST; }
     bool is_forall() const { return Helix_is_quantifier_forall(ctx(), ast_); }
     bool is_exists() const { return Helix_is_quantifier_exists(ctx(), ast_); }
+    bool is_lambda() const { return Helix_is_lambda(ctx(), ast_); }
     bool is_well_sorted() const { bool r = Helix_is_well_sorted(ctx(), ast_); check_error(); return r; }
 
     bool is_true() const { return bool_value() == HELIX_L_TRUE; }
@@ -493,6 +552,8 @@ public:
     bool is_distinct() const { return is_app() && decl().decl_kind() == HELIX_OP_DISTINCT; }
     Helix_lbool bool_value() const { return Helix_get_bool_value(ctx(), ast_); }
     bool as_bool() const { return bool_value() == HELIX_L_TRUE; }
+
+    operator Helix_app() const { assert(is_app()); return Helix_to_app(ctx(), ast_); }
 
     func_decl decl() const {
         Helix_app ap = Helix_to_app(ctx(), ast_);
@@ -513,16 +574,84 @@ public:
         check_error();
         return r;
     }
+    expr_vector args() const;
+    class iterator {
+        const expr* e_;
+        unsigned idx_;
+    public:
+        using iterator_category = std::input_iterator_tag;
+        using value_type = expr;
+        using difference_type = std::ptrdiff_t;
+        using pointer = const expr*;
+        using reference = expr;
+        iterator(const expr* e, unsigned i) noexcept : e_(e), idx_(i) {}
+        bool operator==(const iterator& o) const noexcept { return idx_ == o.idx_; }
+        bool operator!=(const iterator& o) const noexcept { return idx_ != o.idx_; }
+        iterator& operator++() noexcept { ++idx_; return *this; }
+        iterator operator++(int) noexcept { iterator tmp = *this; ++idx_; return tmp; }
+        expr operator*() const { return e_->arg(idx_); }
+    };
+    iterator begin() const noexcept { return iterator(this, 0); }
+    iterator end() const { return iterator(this, num_args()); }
+
+    unsigned index() const { unsigned r = Helix_get_index_value(ctx(), ast_); check_error(); return r; }
     expr body() const { expr r(ctx(), Helix_get_quantifier_body(ctx(), ast_)); check_error(); return r; }
+    unsigned num_bound() const { unsigned r = Helix_get_quantifier_num_bound(ctx(), ast_); check_error(); return r; }
+    symbol bound_name(unsigned i) const { symbol r(ctx(), Helix_get_quantifier_bound_name(ctx(), ast_, i)); check_error(); return r; }
+    sort bound_sort(unsigned i) const { sort r(ctx(), Helix_get_quantifier_bound_sort(ctx(), ast_, i)); check_error(); return r; }
+    unsigned num_patterns() const { unsigned r = Helix_get_quantifier_num_patterns(ctx(), ast_); check_error(); return r; }
+    expr pattern(unsigned i) const {
+        Helix_pattern p = Helix_get_quantifier_pattern_ast(ctx(), ast_, i);
+        check_error();
+        expr r(ctx(), Helix_pattern_to_ast(ctx(), p));
+        check_error();
+        return r;
+    }
+    unsigned hi() const {
+        func_decl d = decl();
+        assert(d.num_parameters() == 2);
+        int r = Helix_get_decl_int_parameter(ctx(), d, 0);
+        check_error();
+        return static_cast<unsigned>(r);
+    }
+    unsigned lo() const {
+        func_decl d = decl();
+        assert(d.num_parameters() == 2);
+        int r = Helix_get_decl_int_parameter(ctx(), d, 1);
+        check_error();
+        return static_cast<unsigned>(r);
+    }
 
     bool is_numeral_i(int& i) const { bool r = Helix_get_numeral_int(ctx(), ast_, &i); check_error(); return r; }
     bool is_numeral_u(unsigned& u) const { bool r = Helix_get_numeral_uint(ctx(), ast_, &u); check_error(); return r; }
     bool is_numeral_i64(int64_t& i) const { bool r = Helix_get_numeral_int64(ctx(), ast_, &i); check_error(); return r; }
     bool is_numeral_u64(uint64_t& u) const { bool r = Helix_get_numeral_uint64(ctx(), ast_, &u); check_error(); return r; }
+    bool is_numeral(double& d) const {
+        if (!is_numeral()) return false;
+        double v = Helix_get_numeral_double(ctx(), ast_);
+        if (check_error() != HELIX_OK) return false;
+        d = v;
+        return true;
+    }
     bool is_numeral(std::string& s) const {
         if (!is_numeral()) return false;
-        s = Helix_get_numeral_string(ctx(), ast_);
-        check_error();
+        const char* r = Helix_get_numeral_string(ctx(), ast_);
+        if (check_error() != HELIX_OK) return false;
+        s = r;
+        return true;
+    }
+    bool is_numeral(std::string& s, unsigned precision) const {
+        if (!is_numeral()) return false;
+        const char* r = Helix_get_numeral_decimal_string(ctx(), ast_, precision);
+        if (check_error() != HELIX_OK) return false;
+        s = r;
+        return true;
+    }
+    bool as_binary(std::string& s) const {
+        if (!is_numeral()) return false;
+        const char* r = Helix_get_numeral_binary_string(ctx(), ast_);
+        if (check_error() != HELIX_OK) return false;
+        s = r;
         return true;
     }
 
@@ -554,18 +683,34 @@ public:
         if (!ok && ctx().enable_exceptions()) HELIX_THROW(exception("not a 64-bit unsigned numeral"));
         return v;
     }
+    int64_t as_int64() const { return get_numeral_int64(); }
+    uint64_t as_uint64() const { return get_numeral_uint64(); }
+    double as_double() const { double d = Helix_get_numeral_double(ctx(), ast_); check_error(); return d; }
     std::string get_numeral_string() const {
         std::string s = Helix_get_numeral_string(ctx(), ast_);
         check_error();
         return s;
     }
     std::string get_decimal_string() const { return get_numeral_string(); }
+    std::string get_decimal_string(unsigned precision) const {
+        std::string s = Helix_get_numeral_decimal_string(ctx(), ast_, precision);
+        check_error();
+        return s;
+    }
     expr numerator() const { expr r(ctx(), Helix_get_numerator(ctx(), ast_)); check_error(); return r; }
     expr denominator() const { expr r(ctx(), Helix_get_denominator(ctx(), ast_)); check_error(); return r; }
 
     expr simplify() const { expr r(ctx(), Helix_simplify(ctx(), ast_)); check_error(); return r; }
+    expr simplify(const params& p) const { expr r(ctx(), Helix_simplify_ex(ctx(), ast_, p)); check_error(); return r; }
     expr substitute(const expr_vector& from, const expr_vector& to) const;
     expr substitute(const expr& from, const expr& to) const;
+    expr substitute(const expr_vector& to) const { return substitute_vars(to); }
+    expr substitute(const func_decl_vector& funs, const expr_vector& bodies) const;
+    expr substitute_vars(const expr_vector& to) const;
+    expr update(const expr_vector& new_args) const;
+    expr update(unsigned n, const expr* new_args) const;
+    expr update_field(const func_decl& field_access, const expr& new_value) const;
+    expr bit2bool(unsigned i) const;
     expr extract(unsigned hi, unsigned lo) const {
         expr r(ctx(), Helix_mk_extract(ctx(), hi, lo, ast_));
         check_error();
@@ -574,6 +719,8 @@ public:
     expr repeat(unsigned i) const { expr r(ctx(), Helix_mk_repeat(ctx(), i, ast_)); check_error(); return r; }
     expr rotate_left(unsigned i) const { expr r(ctx(), Helix_mk_rotate_left(ctx(), i, ast_)); check_error(); return r; }
     expr rotate_right(unsigned i) const { expr r(ctx(), Helix_mk_rotate_right(ctx(), i, ast_)); check_error(); return r; }
+    expr ext_rotate_left(const expr& n) const;
+    expr ext_rotate_right(const expr& n) const;
     expr zext(unsigned i) const { expr r(ctx(), Helix_mk_zero_ext(ctx(), i, ast_)); check_error(); return r; }
     expr sext(unsigned i) const { expr r(ctx(), Helix_mk_sign_ext(ctx(), i, ast_)); check_error(); return r; }
     expr translate(context& target) const {
@@ -617,6 +764,8 @@ public:
     friend expr operator*(const expr& a, const expr& b);
     friend expr operator/(const expr& a, const expr& b);
     friend expr operator%(const expr& a, const expr& b);
+    friend expr mod(const expr& a, const expr& b);
+    friend expr rem(const expr& a, const expr& b);
     friend expr operator<(const expr& a, const expr& b);
     friend expr operator<=(const expr& a, const expr& b);
     friend expr operator>(const expr& a, const expr& b);
@@ -697,13 +846,8 @@ public:
     explicit ast_vector_tpl(context& c) : object(c) { init(Helix_mk_ast_vector(c)); }
     ast_vector_tpl(context& c, Helix_ast_vector v) : object(c) { init(v); }
     ast_vector_tpl(context& c, const ast_vector_tpl& src) : object(c) {
-        init(Helix_mk_ast_vector(c));
-        for (unsigned i = 0; i < src.size(); ++i) {
-            Helix_ast t = Helix_translate(src.ctx(), src[i], c);
-            c.check_error();
-            Helix_ast_vector_push(c, v_, t);
-            c.check_error();
-        }
+        init(Helix_ast_vector_translate(src.ctx(), src, c));
+        c.check_error();
     }
     ast_vector_tpl(const ast_vector_tpl& o) : object(o) { init(o.v_); }
     ast_vector_tpl(ast_vector_tpl&& o) noexcept : object(o), v_(o.v_) { o.v_ = nullptr; }
@@ -731,13 +875,26 @@ public:
     operator Helix_ast_vector() const noexcept { return v_; }
     unsigned size() const { return v_ ? Helix_ast_vector_size(ctx(), v_) : 0; }
     bool empty() const { return size() == 0; }
-    void push_back(const T& e) { Helix_ast_vector_push(ctx(), v_, static_cast<Helix_ast>(e)); check_error(); }
+    void push_back(const T& e) { check_context(*this, e); Helix_ast_vector_push(ctx(), v_, static_cast<Helix_ast>(e)); check_error(); }
     void resize(unsigned n) { Helix_ast_vector_resize(ctx(), v_, n); check_error(); }
+    void clear() { resize(0); }
     void pop_back() { assert(size() > 0); resize(size() - 1); }
+    bool contains(const T& x) const {
+        for (unsigned i = 0; i < size(); ++i) {
+            if (eq((*this)[i], x)) return true;
+        }
+        return false;
+    }
     ast_vector_tpl& set(unsigned i, const ast& e) {
+        check_context(*this, e);
         Helix_ast_vector_set(ctx(), v_, i, static_cast<Helix_ast>(e));
         check_error();
         return *this;
+    }
+    ast_vector_tpl translate(context& target) const {
+        ast_vector_tpl r(target, Helix_ast_vector_translate(ctx(), v_, target));
+        target.check_error();
+        return r;
     }
     T operator[](unsigned i) const {
         Helix_ast a = Helix_ast_vector_get(ctx(), v_, i);
@@ -749,12 +906,22 @@ public:
     std::string to_string() const { return v_ ? std::string(Helix_ast_vector_to_string(ctx(), v_)) : std::string(); }
 
     struct iterator {
+        using iterator_category = std::input_iterator_tag;
+        using value_type = T;
+        using difference_type = std::ptrdiff_t;
+        using pointer = const T*;
+        using reference = T;
         const ast_vector_tpl* vec;
         unsigned idx;
         bool operator==(const iterator& o) const noexcept { return idx == o.idx; }
         bool operator!=(const iterator& o) const noexcept { return idx != o.idx; }
         iterator& operator++() noexcept { ++idx; return *this; }
         iterator operator++(int) noexcept { iterator tmp = *this; ++idx; return tmp; }
+        void set(const T& arg) {
+            check_context(*vec, arg);
+            Helix_ast_vector_set(vec->ctx(), *vec, idx, static_cast<Helix_ast>(arg));
+            vec->check_error();
+        }
         T operator*() const { return (*vec)[idx]; }
     };
     iterator begin() const noexcept { return {this, 0}; }
@@ -763,6 +930,31 @@ public:
     friend std::ostream& operator<<(std::ostream& out, const ast_vector_tpl& v) {
         return out << v.to_string();
     }
+};
+
+template <typename T>
+class array {
+    std::vector<T> data_;
+public:
+    array() = default;
+    explicit array(unsigned sz) : data_(sz) {}
+    array(unsigned sz, const T& val) : data_(sz, val) {}
+    explicit array(const ast_vector_tpl<T>& v) {
+        data_.reserve(v.size());
+        for (unsigned i = 0; i < v.size(); ++i) data_.push_back(v[i]);
+    }
+    unsigned size() const noexcept { return static_cast<unsigned>(data_.size()); }
+    bool empty() const noexcept { return data_.empty(); }
+    void resize(unsigned sz) { data_.resize(sz); }
+    void resize(unsigned sz, const T& val) { data_.resize(sz, val); }
+    T& operator[](unsigned i) noexcept { return data_[i]; }
+    const T& operator[](unsigned i) const noexcept { return data_[i]; }
+    T* ptr() noexcept { return data_.empty() ? nullptr : data_.data(); }
+    const T* ptr() const noexcept { return data_.empty() ? nullptr : data_.data(); }
+    auto begin() noexcept { return data_.begin(); }
+    auto end() noexcept { return data_.end(); }
+    auto begin() const noexcept { return data_.begin(); }
+    auto end() const noexcept { return data_.end(); }
 };
 
 class ast_map : public object {
@@ -796,16 +988,101 @@ public:
         return *this;
     }
     operator Helix_ast_map() const noexcept { return m_; }
-    bool contains(const ast& k) const { return Helix_ast_map_contains(ctx(), m_, k); }
-    ast find(const ast& k) const { ast r(ctx(), Helix_ast_map_find(ctx(), m_, k)); check_error(); return r; }
-    void insert(const ast& k, const ast& v) { Helix_ast_map_insert(ctx(), m_, k, v); check_error(); }
-    void erase(const ast& k) { Helix_ast_map_erase(ctx(), m_, k); check_error(); }
+    bool contains(const ast& k) const { check_context(*this, k); return Helix_ast_map_contains(ctx(), m_, k); }
+    ast find(const ast& k) const { check_context(*this, k); ast r(ctx(), Helix_ast_map_find(ctx(), m_, k)); check_error(); return r; }
+    void insert(const ast& k, const ast& v) { check_context(*this, k); check_context(*this, v); Helix_ast_map_insert(ctx(), m_, k, v); check_error(); }
+    void erase(const ast& k) { check_context(*this, k); Helix_ast_map_erase(ctx(), m_, k); check_error(); }
     void reset() { Helix_ast_map_reset(ctx(), m_); check_error(); }
     unsigned size() const { return m_ ? Helix_ast_map_size(ctx(), m_) : 0; }
     bool empty() const { return size() == 0; }
     ast_vector keys() const { ast_vector r(ctx(), Helix_ast_map_keys(ctx(), m_)); check_error(); return r; }
     std::string to_string() const { return m_ ? std::string(Helix_ast_map_to_string(ctx(), m_)) : std::string(); }
     friend std::ostream& operator<<(std::ostream& out, const ast_map& m) { return out << m.to_string(); }
+};
+
+class func_entry : public object {
+    Helix_func_entry e_ = nullptr;
+    void init(Helix_func_entry e) {
+        e_ = e;
+        if (e_) Helix_func_entry_inc_ref(ctx(), e_);
+    }
+public:
+    func_entry() = default;
+    func_entry(context& c, Helix_func_entry e) : object(c) { init(e); }
+    func_entry(const func_entry& o) : object(o) { init(o.e_); }
+    func_entry(func_entry&& o) noexcept : object(o), e_(o.e_) { o.e_ = nullptr; }
+    ~func_entry() override { if (e_) Helix_func_entry_dec_ref(ctx(), e_); }
+    func_entry& operator=(const func_entry& o) {
+        if (this != &o) {
+            if (o.e_) Helix_func_entry_inc_ref(o.ctx(), o.e_);
+            if (e_) Helix_func_entry_dec_ref(ctx(), e_);
+            ctx_ = o.ctx_;
+            e_ = o.e_;
+        }
+        return *this;
+    }
+    func_entry& operator=(func_entry&& o) noexcept {
+        if (this != &o) {
+            if (e_) Helix_func_entry_dec_ref(ctx(), e_);
+            ctx_ = o.ctx_;
+            e_ = o.e_;
+            o.e_ = nullptr;
+        }
+        return *this;
+    }
+    operator Helix_func_entry() const noexcept { return e_; }
+    explicit operator bool() const noexcept { return e_ != nullptr; }
+    expr value() const { expr r(ctx(), Helix_func_entry_get_value(ctx(), e_)); check_error(); return r; }
+    unsigned num_args() const { unsigned r = Helix_func_entry_get_num_args(ctx(), e_); check_error(); return r; }
+    expr arg(unsigned i) const { expr r(ctx(), Helix_func_entry_get_arg(ctx(), e_, i)); check_error(); return r; }
+};
+
+class func_interp : public object {
+    Helix_func_interp fi_ = nullptr;
+    void init(Helix_func_interp f) {
+        fi_ = f;
+        if (fi_) Helix_func_interp_inc_ref(ctx(), fi_);
+    }
+public:
+    func_interp() = default;
+    func_interp(context& c, Helix_func_interp f) : object(c) { init(f); }
+    func_interp(const func_interp& o) : object(o) { init(o.fi_); }
+    func_interp(func_interp&& o) noexcept : object(o), fi_(o.fi_) { o.fi_ = nullptr; }
+    ~func_interp() override { if (fi_) Helix_func_interp_dec_ref(ctx(), fi_); }
+    func_interp& operator=(const func_interp& o) {
+        if (this != &o) {
+            if (o.fi_) Helix_func_interp_inc_ref(o.ctx(), o.fi_);
+            if (fi_) Helix_func_interp_dec_ref(ctx(), fi_);
+            ctx_ = o.ctx_;
+            fi_ = o.fi_;
+        }
+        return *this;
+    }
+    func_interp& operator=(func_interp&& o) noexcept {
+        if (this != &o) {
+            if (fi_) Helix_func_interp_dec_ref(ctx(), fi_);
+            ctx_ = o.ctx_;
+            fi_ = o.fi_;
+            o.fi_ = nullptr;
+        }
+        return *this;
+    }
+    operator Helix_func_interp() const noexcept { return fi_; }
+    explicit operator bool() const noexcept { return fi_ != nullptr; }
+    expr else_value() const { expr r(ctx(), Helix_func_interp_get_else(ctx(), fi_)); check_error(); return r; }
+    unsigned num_entries() const { unsigned r = Helix_func_interp_get_num_entries(ctx(), fi_); check_error(); return r; }
+    func_entry entry(unsigned i) const { func_entry e(ctx(), Helix_func_interp_get_entry(ctx(), fi_, i)); check_error(); return e; }
+    void add_entry(const expr_vector& args, const expr& value) {
+        check_context(*this, args);
+        check_context(*this, value);
+        Helix_func_interp_add_entry(ctx(), fi_, args, value);
+        check_error();
+    }
+    void set_else(const expr& value) {
+        check_context(*this, value);
+        Helix_func_interp_set_else(ctx(), fi_, value);
+        check_error();
+    }
 };
 
 class model : public object {
@@ -815,8 +1092,14 @@ class model : public object {
         if (m_) Helix_model_inc_ref(ctx(), m_);
     }
 public:
+    struct translate {};
     model() = default;
+    explicit model(context& c) : object(c) { init(Helix_mk_model(c)); check_error(); }
     model(context& c, Helix_model m) : object(c) { init(m); }
+    model(const model& src, context& dst, translate) : object(dst) {
+        init(Helix_model_translate(src.ctx(), src, dst));
+        dst.check_error();
+    }
     model(const model& o) : object(o) { init(o.m_); }
     model(model&& o) noexcept : object(o), m_(o.m_) { o.m_ = nullptr; }
     ~model() override { if (m_) Helix_model_dec_ref(ctx(), m_); }
@@ -853,13 +1136,22 @@ public:
         return expr(ctx(), v);
     }
     unsigned num_consts() const { return m_ ? Helix_model_get_num_consts(ctx(), m_) : 0; }
-    unsigned size() const { return num_consts(); }
+    unsigned num_funcs() const { return m_ ? Helix_model_get_num_funcs(ctx(), m_) : 0; }
+    unsigned size() const { return num_consts() + num_funcs(); }
     func_decl get_const_decl(unsigned i) const {
         func_decl f(ctx(), Helix_model_get_const_decl(ctx(), m_, i));
         check_error();
         return f;
     }
-    func_decl operator[](unsigned i) const { return get_const_decl(i); }
+    func_decl get_func_decl(unsigned i) const {
+        func_decl f(ctx(), Helix_model_get_func_decl(ctx(), m_, i));
+        check_error();
+        return f;
+    }
+    func_decl operator[](unsigned i) const {
+        unsigned nc = num_consts();
+        return i < nc ? get_const_decl(i) : get_func_decl(i - nc);
+    }
     bool has_interp(const func_decl& f) const {
         check_context(*this, f);
         return Helix_model_has_interp(ctx(), m_, f);
@@ -869,6 +1161,41 @@ public:
         Helix_ast v = Helix_model_get_const_interp(ctx(), m_, f);
         check_error();
         return expr(ctx(), v);
+    }
+    func_interp get_func_interp(const func_decl& f) const {
+        check_context(*this, f);
+        Helix_func_interp fi = Helix_model_get_func_interp(ctx(), m_, f);
+        check_error();
+        return func_interp(ctx(), fi);
+    }
+    void add_const_interp(const func_decl& f, const expr& value) {
+        check_context(*this, f);
+        check_context(*this, value);
+        Helix_model_add_const_interp(ctx(), m_, f, value);
+        check_error();
+    }
+    func_interp add_func_interp(const func_decl& f, const expr& else_val) {
+        check_context(*this, f);
+        check_context(*this, else_val);
+        Helix_func_interp fi = Helix_model_add_func_interp(ctx(), m_, f, else_val);
+        check_error();
+        return func_interp(ctx(), fi);
+    }
+    unsigned num_sorts() const {
+        unsigned r = m_ ? Helix_model_get_num_sorts(ctx(), m_) : 0;
+        check_error();
+        return r;
+    }
+    sort get_sort(unsigned i) const {
+        sort s(ctx(), Helix_model_get_sort(ctx(), m_, i));
+        check_error();
+        return s;
+    }
+    expr_vector sort_universe(const sort& s) const {
+        check_context(*this, s);
+        expr_vector r(ctx(), Helix_model_get_sort_universe(ctx(), m_, s));
+        check_error();
+        return r;
     }
     std::string to_string() const { return m_ ? std::string(Helix_model_to_string(ctx(), m_)) : std::string(); }
     friend std::ostream& operator<<(std::ostream& out, const model& m) { return out << m.to_string(); }
@@ -915,6 +1242,28 @@ public:
     friend std::ostream& operator<<(std::ostream& out, const stats& s) { return out << s.to_string(); }
 };
 
+class parameter {
+    Helix_parameter_kind kind_;
+    func_decl decl_;
+    unsigned idx_;
+    context& ctx() const noexcept { return decl_.ctx(); }
+    void check_error() const { ctx().check_error(); }
+public:
+    parameter(const func_decl& d, unsigned idx) : kind_(HELIX_PARAMETER_SYMBOL), decl_(d), idx_(idx) {
+        if (idx >= d.num_parameters() && ctx().enable_exceptions()) {
+            HELIX_THROW(exception("parameter index is out of bounds"));
+        }
+        kind_ = Helix_get_decl_parameter_kind(ctx(), d, idx);
+        check_error();
+    }
+    parameter(const expr& e, unsigned idx) : parameter(e.decl(), idx) {}
+    Helix_parameter_kind kind() const noexcept { return kind_; }
+    int get_int() const { int r = Helix_get_decl_int_parameter(ctx(), decl_, idx_); check_error(); return r; }
+    symbol get_symbol() const { symbol r(ctx(), Helix_get_decl_symbol_parameter(ctx(), decl_, idx_)); check_error(); return r; }
+};
+
+inline parameter func_decl::operator[](unsigned i) const { return parameter(*this, i); }
+
 class solver : public object {
     Helix_solver s_ = nullptr;
     void init(Helix_solver s) {
@@ -922,10 +1271,19 @@ class solver : public object {
         if (s_) Helix_solver_inc_ref(ctx(), s_);
     }
 public:
+    struct translate {};
     explicit solver(context& c) : object(c) { init(Helix_mk_solver(c)); check_error(); }
     solver(context& c, const char* logic) : object(c) {
         init(Helix_mk_solver_for_logic(c, c.str_symbol(logic)));
         check_error();
+    }
+    solver(context& c, const symbol& logic) : object(c) {
+        init(Helix_mk_solver_for_logic(c, logic));
+        check_error();
+    }
+    solver(context& c, const solver& src, translate) : object(c) {
+        init(Helix_solver_translate(src.ctx(), src, c));
+        c.check_error();
     }
     solver(context& c, Helix_solver s) : object(c) { init(s); }
     solver(const solver& o) : object(o) { init(o.s_); }
@@ -957,6 +1315,7 @@ public:
     void set(const char* k, unsigned v) { params p(ctx()); p.set(k, v); set(p); }
     void set(const char* k, int v) { params p(ctx()); p.set(k, v); set(p); }
     void set(const char* k, double v) { params p(ctx()); p.set(k, v); set(p); }
+    void set(const char* k, const symbol& v) { params p(ctx()); p.set(k, v); set(p); }
     void set(const char* k, const char* v) { params p(ctx()); p.set(k, v); set(p); }
 
     void push() { Helix_solver_push(ctx(), s_); check_error(); }
@@ -970,6 +1329,9 @@ public:
     void add(const expr& e, const char* p) { add(e, ctx().bool_const(p)); }
     void add(const expr_vector& es) {
         for (unsigned i = 0; i < es.size(); ++i) add(es[i]);
+    }
+    void add(std::initializer_list<expr> es) {
+        for (const expr& e : es) add(e);
     }
     expr_vector assertions() const { expr_vector r(ctx(), Helix_solver_get_assertions(ctx(), s_)); check_error(); return r; }
 
@@ -1017,12 +1379,50 @@ public:
         return r;
     }
     std::string reason_unknown() const { return std::string(Helix_solver_get_reason_unknown(ctx(), s_)); }
+    expr congruence_root(const expr& t) const {
+        check_context(*this, t);
+        expr r(ctx(), Helix_solver_congruence_root(ctx(), s_, t));
+        check_error();
+        return r;
+    }
+    expr congruence_next(const expr& t) const {
+        check_context(*this, t);
+        expr r(ctx(), Helix_solver_congruence_next(ctx(), s_, t));
+        check_error();
+        return r;
+    }
+    expr congruence_explain(const expr& a, const expr& b) const {
+        check_context(*this, a);
+        check_context(*this, b);
+        expr r(ctx(), Helix_solver_congruence_explain(ctx(), s_, a, b));
+        check_error();
+        return r;
+    }
+    expr_vector units() const { expr_vector r(ctx(), Helix_solver_get_units(ctx(), s_)); check_error(); return r; }
+    expr_vector non_units() const { expr_vector r(ctx(), Helix_solver_get_non_units(ctx(), s_)); check_error(); return r; }
+    expr_vector trail() const { expr_vector r(ctx(), Helix_solver_get_trail(ctx(), s_)); check_error(); return r; }
+    expr_vector trail(array<unsigned>& levels) const {
+        expr_vector r(ctx(), Helix_solver_get_trail(ctx(), s_));
+        check_error();
+        unsigned sz = r.size();
+        levels.resize(sz);
+        Helix_solver_get_levels(ctx(), s_, r, sz, levels.ptr());
+        check_error();
+        return r;
+    }
     stats statistics() const { stats st(ctx(), Helix_solver_get_statistics(ctx(), s_)); check_error(); return st; }
     void interrupt() { Helix_solver_interrupt(ctx(), s_); }
 
     void from_string(const char* str) { Helix_solver_from_string(ctx(), s_, str); check_error(); }
     void from_file(const char* file) { Helix_solver_from_file(ctx(), s_, file); check_error(); }
-    std::string to_smt2() const { std::string r = Helix_solver_to_string(ctx(), s_); check_error(); return r; }
+    std::string to_smt2(const char* status = nullptr) const {
+        std::string r = Helix_solver_to_string(ctx(), s_);
+        check_error();
+        if (status && *status) {
+            r += "(set-info :status " + std::string(status) + ")\n";
+        }
+        return r;
+    }
     friend std::ostream& operator<<(std::ostream& out, const solver& s) { return out << s.to_smt2(); }
 };
 
@@ -1253,20 +1653,9 @@ inline expr operator/(const expr& a, T b) { return a / detail::to_num_expr(a, b)
 template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
 inline expr operator/(T a, const expr& b) { return detail::to_num_expr(b, a) / b; }
 
-inline expr operator%(const expr& a, const expr& b) {
-    check_context(a, b);
-    Helix_ast r = a.is_bv() ? Helix_mk_bvsmod(a.ctx(), a, b) : Helix_mk_mod(a.ctx(), a, b);
-    a.check_error();
-    return expr(a.ctx(), r);
-}
-template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
-inline expr operator%(const expr& a, T b) { return a % detail::to_num_expr(a, b); }
-template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
-inline expr operator%(T a, const expr& b) { return detail::to_num_expr(b, a) % b; }
-
 inline expr mod(const expr& a, const expr& b) {
     check_context(a, b);
-    Helix_ast r = Helix_mk_mod(a.ctx(), a, b);
+    Helix_ast r = a.is_bv() ? Helix_mk_bvsmod(a.ctx(), a, b) : Helix_mk_mod(a.ctx(), a, b);
     a.check_error();
     return expr(a.ctx(), r);
 }
@@ -1274,6 +1663,23 @@ template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
 inline expr mod(const expr& a, T b) { return mod(a, detail::to_num_expr(a, b)); }
 template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
 inline expr mod(T a, const expr& b) { return mod(detail::to_num_expr(b, a), b); }
+
+inline expr operator%(const expr& a, const expr& b) { return mod(a, b); }
+template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
+inline expr operator%(const expr& a, T b) { return mod(a, b); }
+template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
+inline expr operator%(T a, const expr& b) { return mod(a, b); }
+
+inline expr rem(const expr& a, const expr& b) {
+    check_context(a, b);
+    Helix_ast r = Helix_mk_rem(a.ctx(), a, b);
+    a.check_error();
+    return expr(a.ctx(), r);
+}
+template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
+inline expr rem(const expr& a, T b) { return rem(a, detail::to_num_expr(a, b)); }
+template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
+inline expr rem(T a, const expr& b) { return rem(detail::to_num_expr(b, a), b); }
 
 inline expr operator<(const expr& a, const expr& b) {
     check_context(a, b);
@@ -1326,6 +1732,7 @@ inline expr operator~(const expr& a) {
 }
 inline expr operator&(const expr& a, const expr& b) {
     check_context(a, b);
+    if (a.is_bool()) return a && b;
     Helix_ast r = Helix_mk_bvand(a.ctx(), a, b);
     a.check_error();
     return expr(a.ctx(), r);
@@ -1337,6 +1744,7 @@ inline expr operator&(T a, const expr& b) { return detail::to_num_expr(b, a) & b
 
 inline expr operator|(const expr& a, const expr& b) {
     check_context(a, b);
+    if (a.is_bool()) return a || b;
     Helix_ast r = Helix_mk_bvor(a.ctx(), a, b);
     a.check_error();
     return expr(a.ctx(), r);
@@ -1392,9 +1800,42 @@ HELIX_DEF_BV_BINOP(sge, Helix_mk_bvsge)
 HELIX_DEF_BV_BINOP(bvnand, Helix_mk_bvnand)
 HELIX_DEF_BV_BINOP(bvnor, Helix_mk_bvnor)
 HELIX_DEF_BV_BINOP(bvxnor, Helix_mk_bvxnor)
-HELIX_DEF_BV_BINOP(nand, Helix_mk_bvnand)
-HELIX_DEF_BV_BINOP(nor, Helix_mk_bvnor)
-HELIX_DEF_BV_BINOP(xnor, Helix_mk_bvxnor)
+
+inline expr nand(const expr& a, const expr& b) {
+    check_context(a, b);
+    if (a.is_bool()) return !(a && b);
+    expr r(a.ctx(), Helix_mk_bvnand(a.ctx(), a, b));
+    a.check_error();
+    return r;
+}
+template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
+inline expr nand(const expr& a, T b) { return nand(a, detail::to_num_expr(a, b)); }
+template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
+inline expr nand(T a, const expr& b) { return nand(detail::to_num_expr(b, a), b); }
+
+inline expr nor(const expr& a, const expr& b) {
+    check_context(a, b);
+    if (a.is_bool()) return !(a || b);
+    expr r(a.ctx(), Helix_mk_bvnor(a.ctx(), a, b));
+    a.check_error();
+    return r;
+}
+template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
+inline expr nor(const expr& a, T b) { return nor(a, detail::to_num_expr(a, b)); }
+template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
+inline expr nor(T a, const expr& b) { return nor(detail::to_num_expr(b, a), b); }
+
+inline expr xnor(const expr& a, const expr& b) {
+    check_context(a, b);
+    if (a.is_bool()) return !(a ^ b);
+    expr r(a.ctx(), Helix_mk_bvxnor(a.ctx(), a, b));
+    a.check_error();
+    return r;
+}
+template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
+inline expr xnor(const expr& a, T b) { return xnor(a, detail::to_num_expr(a, b)); }
+template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
+inline expr xnor(T a, const expr& b) { return xnor(detail::to_num_expr(b, a), b); }
 
 #undef HELIX_DEF_BV_BINOP
 
@@ -1434,18 +1875,122 @@ inline expr bvumulo(const expr& a, const expr& b) { check_context(a, b); expr r(
 inline expr bvsmulo(const expr& a, const expr& b) { check_context(a, b); expr r(a.ctx(), Helix_mk_bvsmulo(a.ctx(), a, b)); a.check_error(); return r; }
 inline expr bvsdivo(const expr& a, const expr& b) { check_context(a, b); expr r(a.ctx(), Helix_mk_bvsdivo(a.ctx(), a, b)); a.check_error(); return r; }
 
-// Z3-named no-overflow helpers (negations of Helix overflow predicates)
+// Z3-named no-overflow / no-underflow predicates (exact two's-complement semantics
+// matching Z3's api_bv.cpp bit-for-bit across all widths w >= 1).
 inline expr bvneg_no_overflow(const expr& a) { return !bvnego(a); }
 inline expr bvadd_no_overflow(const expr& a, const expr& b, bool is_signed) {
-    return is_signed ? !bvsaddo(a, b) : !bvuaddo(a, b);
+    check_context(a, b);
+    if (!is_signed) return !bvuaddo(a, b);
+    unsigned w = a.get_sort().bv_size();
+    expr zero = a.ctx().bv_val(0u, w);
+    return implies(slt(zero, a) && slt(zero, b), slt(zero, a + b));
+}
+inline expr bvadd_no_underflow(const expr& a, const expr& b) {
+    check_context(a, b);
+    unsigned w = a.get_sort().bv_size();
+    expr zero = a.ctx().bv_val(0u, w);
+    return implies(slt(a, zero) && slt(b, zero), slt(a + b, zero));
+}
+inline expr bvsub_no_overflow(const expr& a, const expr& b) {
+    check_context(a, b);
+    unsigned w = a.get_sort().bv_size();
+    expr zero = a.ctx().bv_val(0u, w);
+    expr min_s = shl(a.ctx().bv_val(1u, w), a.ctx().bv_val(w - 1, w));
+    return ite(b == min_s, slt(a, zero), bvadd_no_overflow(a, -b, true));
 }
 inline expr bvsub_no_underflow(const expr& a, const expr& b, bool is_signed) {
-    return is_signed ? !bvssubo(a, b) : !bvusubo(a, b);
+    check_context(a, b);
+    if (!is_signed) return ule(b, a);
+    unsigned w = a.get_sort().bv_size();
+    expr zero = a.ctx().bv_val(0u, w);
+    return implies(slt(zero, b), bvadd_no_underflow(a, -b));
 }
 inline expr bvmul_no_overflow(const expr& a, const expr& b, bool is_signed) {
-    return is_signed ? !bvsmulo(a, b) : !bvumulo(a, b);
+    check_context(a, b);
+    if (!is_signed) return !bvumulo(a, b);
+    unsigned w = a.get_sort().bv_size();
+    expr zero = a.ctx().bv_val(0u, w);
+    return implies(slt(a, zero) == slt(b, zero), !bvsmulo(a, b));
+}
+inline expr bvmul_no_underflow(const expr& a, const expr& b) {
+    check_context(a, b);
+    unsigned w = a.get_sort().bv_size();
+    expr zero = a.ctx().bv_val(0u, w);
+    return implies(slt(a, zero) != slt(b, zero), !bvsmulo(a, b));
 }
 inline expr bvsdiv_no_overflow(const expr& a, const expr& b) { return !bvsdivo(a, b); }
+
+inline expr bvredand(const expr& a) {
+    unsigned w = a.get_sort().bv_size();
+    return bvcomp(a, ~a.ctx().bv_val(0u, w));
+}
+inline expr bvredor(const expr& a) {
+    unsigned w = a.get_sort().bv_size();
+    return ~bvcomp(a, a.ctx().bv_val(0u, w));
+}
+
+inline expr ext_rotate_left(const expr& a, const expr& n) {
+    check_context(a, n);
+    unsigned w = a.get_sort().bv_size();
+    expr wbv = a.ctx().bv_val(w, w);
+    expr s = urem(n, wbv);
+    return shl(a, s) | lshr(a, wbv - s);
+}
+inline expr ext_rotate_right(const expr& a, const expr& n) {
+    check_context(a, n);
+    unsigned w = a.get_sort().bv_size();
+    expr wbv = a.ctx().bv_val(w, w);
+    expr s = urem(n, wbv);
+    return lshr(a, s) | shl(a, wbv - s);
+}
+
+inline expr min(const expr& a, const expr& b) {
+    check_context(a, b);
+    return a.is_bv() ? ite(uge(a, b), b, a) : ite(a >= b, b, a);
+}
+template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
+inline expr min(const expr& a, T b) { return min(a, detail::to_num_expr(a, b)); }
+template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
+inline expr min(T a, const expr& b) { return min(detail::to_num_expr(b, a), b); }
+
+inline expr max(const expr& a, const expr& b) {
+    check_context(a, b);
+    return a.is_bv() ? ite(uge(a, b), a, b) : ite(a >= b, a, b);
+}
+template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
+inline expr max(const expr& a, T b) { return max(a, detail::to_num_expr(a, b)); }
+template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int> = 0>
+inline expr max(T a, const expr& b) { return max(detail::to_num_expr(b, a), b); }
+
+// Pseudo-Boolean constraints lowered cleanly to LIA (exact semantics).
+namespace detail {
+inline expr pb_sum(const expr_vector& es, const int* coeffs) {
+    context& c = es.ctx();
+    expr acc = c.int_val(0);
+    for (unsigned i = 0; i < es.size(); ++i) {
+        int coeff = coeffs ? coeffs[i] : 1;
+        expr term = ite(es[i], c.int_val(coeff), c.int_val(0));
+        acc = (i == 0) ? term : (acc + term);
+    }
+    return acc;
+}
+} // namespace detail
+
+inline expr pble(const expr_vector& es, const int* coeffs, int bound) {
+    return detail::pb_sum(es, coeffs) <= bound;
+}
+inline expr pbge(const expr_vector& es, const int* coeffs, int bound) {
+    return detail::pb_sum(es, coeffs) >= bound;
+}
+inline expr pbeq(const expr_vector& es, const int* coeffs, int bound) {
+    return detail::pb_sum(es, coeffs) == bound;
+}
+inline expr atmost(const expr_vector& es, unsigned bound) {
+    return detail::pb_sum(es, nullptr) <= bound;
+}
+inline expr atleast(const expr_vector& es, unsigned bound) {
+    return detail::pb_sum(es, nullptr) >= bound;
+}
 
 // Arithmetic helpers
 inline expr abs(const expr& a) { expr r(a.ctx(), Helix_mk_abs(a.ctx(), a)); a.check_error(); return r; }
@@ -1505,10 +2050,107 @@ inline expr array_ext(const expr& a, const expr& b) {
     return r;
 }
 
+// Array-backed set primitives matching Z3's (Array T Bool) set encoding.
+inline expr empty_set(const sort& s) { return const_array(s, s.ctx().bool_val(false)); }
+inline expr full_set(const sort& s) { return const_array(s, s.ctx().bool_val(true)); }
+inline expr set_member(const expr& elem, const expr& set) { return select(set, elem); }
+inline expr set_add(const expr& set, const expr& elem) { return store(set, elem, set.ctx().bool_val(true)); }
+inline expr set_del(const expr& set, const expr& elem) { return store(set, elem, set.ctx().bool_val(false)); }
+
+// =========================================================================
+// Algebraic datatype builders (mirrors z3++.h constructors/constructor_list)
+// =========================================================================
+
+class constructors {
+    friend class constructor_list;
+    context& ctx_;
+    std::vector<Helix_constructor> cons_;
+    std::vector<unsigned> num_fields_;
+public:
+    explicit constructors(context& c) : ctx_(c) {}
+    constructors(const constructors&) = delete;
+    constructors& operator=(const constructors&) = delete;
+    ~constructors() {
+        for (Helix_constructor con : cons_) Helix_del_constructor(ctx_, con);
+    }
+
+    void add(const symbol& name, const symbol& rec, unsigned n,
+             const symbol* names, const sort* fields, const unsigned* sort_refs = nullptr) {
+        std::vector<Helix_symbol> nms(n);
+        std::vector<Helix_sort> srts(n, nullptr);
+        std::vector<unsigned> refs(n, 0);
+        for (unsigned i = 0; i < n; ++i) {
+            nms[i] = names[i];
+            if (fields) srts[i] = static_cast<Helix_sort>(fields[i]);
+            if (sort_refs) refs[i] = sort_refs[i];
+        }
+        Helix_constructor con = Helix_mk_constructor(ctx_, name, rec, n, nms.data(),
+                                                     fields ? srts.data() : nullptr, refs.data());
+        ctx_.check_error();
+        cons_.push_back(con);
+        num_fields_.push_back(n);
+    }
+
+    Helix_constructor operator[](unsigned i) const { return cons_[i]; }
+    unsigned size() const noexcept { return static_cast<unsigned>(cons_.size()); }
+
+    void query(unsigned i, func_decl& constructor, func_decl& tester, func_decl_vector& accs) {
+        Helix_func_decl c_decl = nullptr;
+        Helix_func_decl t_decl = nullptr;
+        std::vector<Helix_func_decl> raw_accs(num_fields_[i], nullptr);
+        Helix_query_constructor(ctx_, cons_[i], num_fields_[i], &c_decl, &t_decl, raw_accs.data());
+        ctx_.check_error();
+        constructor = func_decl(ctx_, c_decl);
+        tester = func_decl(ctx_, t_decl);
+        accs.clear();
+        for (unsigned j = 0; j < num_fields_[i]; ++j) accs.push_back(func_decl(ctx_, raw_accs[j]));
+    }
+};
+
+class constructor_list {
+    context& ctx_;
+    Helix_constructor_list clist_ = nullptr;
+public:
+    explicit constructor_list(const constructors& cs) : ctx_(cs.ctx_) {
+        std::vector<Helix_constructor> raw(cs.size());
+        for (unsigned i = 0; i < cs.size(); ++i) raw[i] = cs[i];
+        clist_ = Helix_mk_constructor_list(ctx_, cs.size(), raw.data());
+        ctx_.check_error();
+    }
+    constructor_list(const constructor_list&) = delete;
+    constructor_list& operator=(const constructor_list&) = delete;
+    ~constructor_list() { if (clist_) Helix_del_constructor_list(ctx_, clist_); }
+    operator Helix_constructor_list() const noexcept { return clist_; }
+};
+
 // =========================================================================
 // Quantifiers (mirrors z3++.h)
 // =========================================================================
 
+inline expr forall(const expr_vector& xs, const expr& b, unsigned weight, const expr_vector& patterns) {
+    check_context(xs, b);
+    check_context(patterns, b);
+    context& c = b.ctx();
+    std::vector<Helix_app> raw_vars;
+    raw_vars.reserve(xs.size());
+    for (unsigned i = 0; i < xs.size(); ++i) raw_vars.push_back(Helix_to_app(c, xs[i]));
+    c.check_error();
+    std::vector<ast> pat_guards;
+    std::vector<Helix_pattern> raw_pats;
+    pat_guards.reserve(patterns.size());
+    raw_pats.reserve(patterns.size());
+    for (unsigned i = 0; i < patterns.size(); ++i) {
+        Helix_ast t = patterns[i];
+        Helix_pattern p = Helix_mk_pattern(c, 1, &t);
+        c.check_error();
+        pat_guards.emplace_back(c, Helix_pattern_to_ast(c, p));
+        raw_pats.push_back(p);
+    }
+    expr r(c, Helix_mk_forall_const(c, weight, static_cast<unsigned>(raw_vars.size()), raw_vars.data(),
+                                    static_cast<unsigned>(raw_pats.size()), raw_pats.data(), b));
+    c.check_error();
+    return r;
+}
 inline expr forall(const expr_vector& xs, const expr& b) {
     std::vector<Helix_app> raw;
     raw.reserve(xs.size());
@@ -1532,6 +2174,30 @@ inline expr forall(const expr& x1, const expr& x2, const expr& b) { return foral
 inline expr forall(const expr& x1, const expr& x2, const expr& x3, const expr& b) { return forall({x1, x2, x3}, b); }
 inline expr forall(const expr& x1, const expr& x2, const expr& x3, const expr& x4, const expr& b) { return forall({x1, x2, x3, x4}, b); }
 
+inline expr exists(const expr_vector& xs, const expr& b, unsigned weight, const expr_vector& patterns) {
+    check_context(xs, b);
+    check_context(patterns, b);
+    context& c = b.ctx();
+    std::vector<Helix_app> raw_vars;
+    raw_vars.reserve(xs.size());
+    for (unsigned i = 0; i < xs.size(); ++i) raw_vars.push_back(Helix_to_app(c, xs[i]));
+    c.check_error();
+    std::vector<ast> pat_guards;
+    std::vector<Helix_pattern> raw_pats;
+    pat_guards.reserve(patterns.size());
+    raw_pats.reserve(patterns.size());
+    for (unsigned i = 0; i < patterns.size(); ++i) {
+        Helix_ast t = patterns[i];
+        Helix_pattern p = Helix_mk_pattern(c, 1, &t);
+        c.check_error();
+        pat_guards.emplace_back(c, Helix_pattern_to_ast(c, p));
+        raw_pats.push_back(p);
+    }
+    expr r(c, Helix_mk_exists_const(c, weight, static_cast<unsigned>(raw_vars.size()), raw_vars.data(),
+                                    static_cast<unsigned>(raw_pats.size()), raw_pats.data(), b));
+    c.check_error();
+    return r;
+}
 inline expr exists(const expr_vector& xs, const expr& b) {
     std::vector<Helix_app> raw;
     raw.reserve(xs.size());
@@ -1562,11 +2228,90 @@ inline expr exists(const expr& x1, const expr& x2, const expr& x3, const expr& x
 inline symbol context::str_symbol(const char* s) { return symbol(*this, Helix_mk_string_symbol(ctx_, s)); }
 inline symbol context::int_symbol(int n) { return symbol(*this, Helix_mk_int_symbol(ctx_, n)); }
 inline sort context::uninterpreted_sort(const char* name) { sort r(*this, Helix_mk_uninterpreted_sort(ctx_, str_symbol(name))); check_error(); return r; }
+inline sort context::uninterpreted_sort(const symbol& name) { sort r(*this, Helix_mk_uninterpreted_sort(ctx_, name)); check_error(); return r; }
 inline sort context::bool_sort() { return sort(*this, Helix_mk_bool_sort(ctx_)); }
 inline sort context::int_sort() { return sort(*this, Helix_mk_int_sort(ctx_)); }
 inline sort context::real_sort() { return sort(*this, Helix_mk_real_sort(ctx_)); }
 inline sort context::bv_sort(unsigned sz) { sort r(*this, Helix_mk_bv_sort(ctx_, sz)); check_error(); return r; }
 inline sort context::array_sort(const sort& dom, const sort& rng) { sort r(*this, Helix_mk_array_sort(ctx_, dom, rng)); check_error(); return r; }
+inline sort context::datatype(const symbol& name, const constructors& cs) {
+    std::vector<Helix_constructor> raw(cs.size());
+    for (unsigned i = 0; i < cs.size(); ++i) raw[i] = cs[i];
+    sort r(*this, Helix_mk_datatype(ctx_, name, cs.size(), raw.data()));
+    check_error();
+    return r;
+}
+inline sort context::datatype(const char* name, const constructors& cs) {
+    return datatype(str_symbol(name), cs);
+}
+inline sort context::datatype_sort(const symbol& name) {
+    sort r(*this, Helix_mk_uninterpreted_sort(ctx_, name));
+    check_error();
+    return r;
+}
+inline sort context::datatype_sort(const char* name) {
+    return datatype_sort(str_symbol(name));
+}
+inline sort_vector context::datatypes(unsigned n, const symbol* names, constructor_list* const* cons) {
+    sort_vector res(*this);
+    std::vector<Helix_symbol> nms(n);
+    std::vector<Helix_sort> srts(n, nullptr);
+    std::vector<Helix_constructor_list> cls(n);
+    for (unsigned i = 0; i < n; ++i) {
+        nms[i] = names[i];
+        cls[i] = *cons[i];
+    }
+    Helix_mk_datatypes(ctx_, n, nms.data(), srts.data(), cls.data());
+    check_error();
+    for (unsigned i = 0; i < n; ++i) res.push_back(sort(*this, srts[i]));
+    return res;
+}
+inline expr context::variable(unsigned idx, const sort& s) {
+    expr r(*this, Helix_mk_bound(ctx_, idx, s));
+    check_error();
+    return r;
+}
+inline func_decl_vector sort::constructors() const {
+    assert(is_datatype());
+    func_decl_vector cs(ctx());
+    unsigned n = Helix_get_datatype_sort_num_constructors(ctx(), *this);
+    check_error();
+    for (unsigned i = 0; i < n; ++i) {
+        cs.push_back(func_decl(ctx(), Helix_get_datatype_sort_constructor(ctx(), *this, i)));
+        check_error();
+    }
+    return cs;
+}
+inline func_decl_vector sort::recognizers() const {
+    assert(is_datatype());
+    func_decl_vector rs(ctx());
+    unsigned n = Helix_get_datatype_sort_num_constructors(ctx(), *this);
+    check_error();
+    for (unsigned i = 0; i < n; ++i) {
+        rs.push_back(func_decl(ctx(), Helix_get_datatype_sort_recognizer(ctx(), *this, i)));
+        check_error();
+    }
+    return rs;
+}
+inline func_decl_vector func_decl::accessors() const {
+    sort s = range();
+    assert(s.is_datatype());
+    unsigned n = Helix_get_datatype_sort_num_constructors(ctx(), s);
+    check_error();
+    unsigned idx = 0;
+    for (; idx < n; ++idx) {
+        func_decl f(ctx(), Helix_get_datatype_sort_constructor(ctx(), s, idx));
+        if (id() == f.id()) break;
+    }
+    assert(idx < n);
+    func_decl_vector accs(ctx());
+    unsigned ar = arity();
+    for (unsigned i = 0; i < ar; ++i) {
+        accs.push_back(func_decl(ctx(), Helix_get_datatype_sort_constructor_accessor(ctx(), s, idx, i)));
+        check_error();
+    }
+    return accs;
+}
 inline sort context::tuple_sort(const char* name, unsigned n, const char* const* field_names,
                                 const sort* field_sorts, func_decl& mk_decl, func_decl_vector& projs) {
     std::vector<Helix_symbol> fsyms(n);
@@ -1607,6 +2352,14 @@ inline func_decl context::function(const symbol& name, unsigned arity, const sor
 inline func_decl context::function(const char* name, unsigned arity, const sort* domain, const sort& range) {
     return function(str_symbol(name), arity, domain, range);
 }
+inline func_decl context::function(const symbol& name, const sort_vector& domain, const sort& range) {
+    std::vector<Helix_sort> ds;
+    ds.reserve(domain.size());
+    for (unsigned i = 0; i < domain.size(); ++i) ds.push_back(domain[i]);
+    func_decl r(*this, Helix_mk_func_decl(ctx_, name, static_cast<unsigned>(ds.size()), ds.data(), range));
+    check_error();
+    return r;
+}
 inline func_decl context::function(const char* name, const sort& d1, const sort& range) {
     return function(name, 1, &d1, range);
 }
@@ -1622,13 +2375,47 @@ inline func_decl context::function(const char* name, const sort& d1, const sort&
     sort ds[4] = {d1, d2, d3, d4};
     return function(name, 4, ds, range);
 }
+inline func_decl context::function(const char* name, const sort& d1, const sort& d2, const sort& d3, const sort& d4, const sort& d5, const sort& range) {
+    sort ds[5] = {d1, d2, d3, d4, d5};
+    return function(name, 5, ds, range);
+}
 inline func_decl context::function(const char* name, const sort_vector& domain, const sort& range) {
-    std::vector<Helix_sort> ds;
-    ds.reserve(domain.size());
-    for (unsigned i = 0; i < domain.size(); ++i) ds.push_back(domain[i]);
-    func_decl r(*this, Helix_mk_func_decl(ctx_, str_symbol(name), static_cast<unsigned>(ds.size()), ds.data(), range));
-    check_error();
-    return r;
+    return function(str_symbol(name), domain, range);
+}
+inline func_decl context::function(const std::string& name, const sort_vector& domain, const sort& range) {
+    return function(name.c_str(), domain, range);
+}
+
+// Z3-style free function declarations (ADL / unqualified helix::function(...))
+inline func_decl function(const symbol& name, unsigned arity, const sort* domain, const sort& range) {
+    return range.ctx().function(name, arity, domain, range);
+}
+inline func_decl function(const char* name, unsigned arity, const sort* domain, const sort& range) {
+    return range.ctx().function(name, arity, domain, range);
+}
+inline func_decl function(const char* name, const sort& domain, const sort& range) {
+    return range.ctx().function(name, domain, range);
+}
+inline func_decl function(const char* name, const sort& d1, const sort& d2, const sort& range) {
+    return range.ctx().function(name, d1, d2, range);
+}
+inline func_decl function(const char* name, const sort& d1, const sort& d2, const sort& d3, const sort& range) {
+    return range.ctx().function(name, d1, d2, d3, range);
+}
+inline func_decl function(const char* name, const sort& d1, const sort& d2, const sort& d3, const sort& d4, const sort& range) {
+    return range.ctx().function(name, d1, d2, d3, d4, range);
+}
+inline func_decl function(const char* name, const sort& d1, const sort& d2, const sort& d3, const sort& d4, const sort& d5, const sort& range) {
+    return range.ctx().function(name, d1, d2, d3, d4, d5, range);
+}
+inline func_decl function(const symbol& name, const sort_vector& domain, const sort& range) {
+    return range.ctx().function(name, domain, range);
+}
+inline func_decl function(const char* name, const sort_vector& domain, const sort& range) {
+    return range.ctx().function(name, domain, range);
+}
+inline func_decl function(const std::string& name, const sort_vector& domain, const sort& range) {
+    return range.ctx().function(name.c_str(), domain, range);
 }
 
 inline expr context::constant(const symbol& name, const sort& s) { expr r(*this, Helix_mk_const(ctx_, name, s)); check_error(); return r; }
@@ -1679,6 +2466,50 @@ inline expr_vector context::parse_string(const char* str) {
 inline expr_vector context::parse_file(const char* filename) {
     expr_vector r(*this, Helix_parse_smtlib2_file(ctx_, filename));
     check_error();
+    return r;
+}
+inline expr_vector context::parse_string(const char* str, const sort_vector& sorts, const func_decl_vector& decls) {
+    std::vector<Helix_symbol> sn(sorts.size()), dn(decls.size());
+    std::vector<Helix_sort> ss(sorts.size());
+    std::vector<Helix_func_decl> ds(decls.size());
+    for (unsigned i = 0; i < sorts.size(); ++i) { sn[i] = sorts[i].name(); ss[i] = sorts[i]; }
+    for (unsigned i = 0; i < decls.size(); ++i) { dn[i] = decls[i].name(); ds[i] = decls[i]; }
+    expr_vector r(*this, Helix_parse_smtlib2_string_with_decls(
+        ctx_, str,
+        static_cast<unsigned>(ss.size()), sn.empty() ? nullptr : sn.data(), ss.empty() ? nullptr : ss.data(),
+        static_cast<unsigned>(ds.size()), dn.empty() ? nullptr : dn.data(), ds.empty() ? nullptr : ds.data()));
+    check_error();
+    return r;
+}
+inline expr_vector context::parse_file(const char* filename, const sort_vector& sorts, const func_decl_vector& decls) {
+    std::vector<Helix_symbol> sn(sorts.size()), dn(decls.size());
+    std::vector<Helix_sort> ss(sorts.size());
+    std::vector<Helix_func_decl> ds(decls.size());
+    for (unsigned i = 0; i < sorts.size(); ++i) { sn[i] = sorts[i].name(); ss[i] = sorts[i]; }
+    for (unsigned i = 0; i < decls.size(); ++i) { dn[i] = decls[i].name(); ds[i] = decls[i]; }
+    expr_vector r(*this, Helix_parse_smtlib2_file_with_decls(
+        ctx_, filename,
+        static_cast<unsigned>(ss.size()), sn.empty() ? nullptr : sn.data(), ss.empty() ? nullptr : ss.data(),
+        static_cast<unsigned>(ds.size()), dn.empty() ? nullptr : dn.data(), ds.empty() ? nullptr : ds.data()));
+    check_error();
+    return r;
+}
+
+inline expr qe_model_project(const model& m, const expr_vector& bounds, const expr& body) {
+    check_context(m, bounds);
+    check_context(m, body);
+    std::vector<Helix_app> raw;
+    raw.reserve(bounds.size());
+    for (unsigned i = 0; i < bounds.size(); ++i) {
+        if (!bounds[i].is_app()) {
+            if (m.ctx().enable_exceptions()) HELIX_THROW(exception("model projection bounds must be applications"));
+            return expr(m.ctx());
+        }
+        raw.push_back(Helix_to_app(m.ctx(), bounds[i]));
+    }
+    expr r(m.ctx(), Helix_qe_model_project(m.ctx(), m, static_cast<unsigned>(raw.size()),
+                                           raw.empty() ? nullptr : raw.data(), body));
+    m.check_error();
     return r;
 }
 
@@ -1747,6 +2578,23 @@ template <typename T1, typename T2,
           std::enable_if_t<(is_non_bool_integral_v<T1> || std::is_same_v<T1, bool>) &&
                            (is_non_bool_integral_v<T2> || std::is_same_v<T2, bool>), int>>
 inline expr func_decl::operator()(T1 a1, T2 a2) const { return (*this)(to_arg_expr(0, a1), to_arg_expr(1, a2)); }
+template <typename... Args, std::enable_if_t<is_mixed_func_args_v<Args...>, int>>
+inline expr func_decl::operator()(const Args&... args) const {
+    std::vector<expr> converted;
+    converted.reserve(sizeof...(Args));
+    unsigned idx = 0;
+    auto push_one = [&](const auto& a) {
+        using D = std::decay_t<decltype(a)>;
+        if constexpr (std::is_same_v<D, expr>) {
+            converted.push_back(a);
+            ++idx;
+        } else {
+            converted.push_back(to_arg_expr(idx++, a));
+        }
+    };
+    (push_one(args), ...);
+    return (*this)(static_cast<unsigned>(converted.size()), converted.data());
+}
 
 inline expr expr::substitute(const expr_vector& from, const expr_vector& to) const {
     assert(from.size() == to.size());
@@ -1770,6 +2618,66 @@ inline expr expr::substitute(const expr& from, const expr& to) const {
     check_error();
     return r;
 }
+inline expr expr::substitute(const func_decl_vector& funs, const expr_vector& bodies) const {
+    check_context(*this, funs);
+    check_context(*this, bodies);
+    if (funs.size() != bodies.size()) {
+        if (ctx().enable_exceptions()) HELIX_THROW(exception("substitute_funs: funs and bodies size mismatch"));
+        return expr(ctx());
+    }
+    std::vector<Helix_func_decl> rf;
+    std::vector<Helix_ast> rt;
+    rf.reserve(funs.size());
+    rt.reserve(bodies.size());
+    for (unsigned i = 0; i < funs.size(); ++i) {
+        rf.push_back(funs[i]);
+        rt.push_back(bodies[i]);
+    }
+    expr r(ctx(), Helix_substitute_funs(ctx(), ast_, static_cast<unsigned>(rf.size()), rf.data(), rt.data()));
+    check_error();
+    return r;
+}
+inline expr expr::substitute_vars(const expr_vector& to) const {
+    check_context(*this, to);
+    std::vector<Helix_ast> rt;
+    rt.reserve(to.size());
+    for (unsigned i = 0; i < to.size(); ++i) rt.push_back(to[i]);
+    expr r(ctx(), Helix_substitute_vars(ctx(), ast_, static_cast<unsigned>(rt.size()), rt.data()));
+    check_error();
+    return r;
+}
+inline expr_vector expr::args() const {
+    expr_vector vec(ctx());
+    unsigned n = num_args();
+    for (unsigned i = 0; i < n; ++i) vec.push_back(arg(i));
+    return vec;
+}
+inline expr expr::update(const expr_vector& new_args) const {
+    check_context(*this, new_args);
+    std::vector<Helix_ast> raw;
+    raw.reserve(new_args.size());
+    for (unsigned i = 0; i < new_args.size(); ++i) raw.push_back(new_args[i]);
+    expr r(ctx(), Helix_update_term(ctx(), ast_, static_cast<unsigned>(raw.size()), raw.data()));
+    check_error();
+    return r;
+}
+inline expr expr::update(unsigned n, const expr* new_args) const {
+    std::vector<Helix_ast> raw(n);
+    for (unsigned i = 0; i < n; ++i) raw[i] = new_args[i];
+    expr r(ctx(), Helix_update_term(ctx(), ast_, n, raw.data()));
+    check_error();
+    return r;
+}
+inline expr expr::update_field(const func_decl& field_access, const expr& new_value) const {
+    check_context(*this, field_access);
+    check_context(*this, new_value);
+    expr r(ctx(), Helix_datatype_update_field(ctx(), field_access, ast_, new_value));
+    check_error();
+    return r;
+}
+inline expr expr::bit2bool(unsigned i) const { return extract(i, i) == 1u; }
+inline expr expr::ext_rotate_left(const expr& n) const { return helix::ext_rotate_left(*this, n); }
+inline expr expr::ext_rotate_right(const expr& n) const { return helix::ext_rotate_right(*this, n); }
 
 inline expr expr::operator[](const expr& i) const { return select(*this, i); }
 template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int>>

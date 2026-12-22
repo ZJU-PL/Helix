@@ -68,6 +68,15 @@ public:
     std::vector<GetValueResult> get_value(std::span<Term* const> terms) override;
     std::vector<std::pair<std::string, bool>> get_assignment() override;
     std::string get_model_string() override;
+    std::vector<ModelBuilder::FuncInterpData> get_model_func_interps();
+    std::vector<std::pair<Sort*, std::vector<Term*>>> get_model_sort_universes();
+    Term* congruence_root(Term* t) const;
+    Term* congruence_next(Term* t) const;
+    Term* congruence_explain(Term* a, Term* b);
+    std::vector<Term*> get_units();
+    std::vector<Term*> get_non_units();
+    std::vector<Term*> get_trail();
+    std::vector<unsigned> get_trail_levels(std::span<Term* const> literals);
     std::vector<Term*> get_interpolants(std::span<Term* const> partition,
                                         std::span<const int> start_of_subtree) override;
     Term* simplify(Term* term) override;

@@ -56,8 +56,34 @@ Term* BvToIntUtils::lift_array(Term* arr) {
         } else if (fn == smtlib::CONST_SYM && ps.size() == 1) {
             Term* lv = ps[0]->sort()->is_bitvec_sort() ? to_uint(ps[0]) : lower_term(ps[0]);
             res = th_.term(th_.get_const_array_fun(ls), lv);
+        } else if (fn == smtlib::SELECT && ps.size() == 2) {
+            Term* la = lift_array(ps[0]);
+            Term* li = ps[1]->sort()->is_bitvec_sort() ? to_uint(ps[1]) : lower_term(ps[1]);
+            res = th_.term(th_.get_select_fun(la->sort()), la, li);
         } else if (fn == smtlib::ITE && ps.size() == 3) {
             res = th_.mk_ite(lower_term(ps[0]), lift_array(ps[1]), lift_array(ps[2]));
+        } else if (app->function()->is_uninterpreted() && app->num_params() > 0) {
+            std::vector<Sort*> int_ps;
+            std::vector<Term*> int_args;
+            int_ps.reserve(ps.size());
+            int_args.reserve(ps.size());
+            for (Term* p : ps) {
+                if (p->sort()->is_bitvec_sort()) {
+                    int_ps.push_back(int_sort_);
+                    int_args.push_back(to_uint(p));
+                } else if (sort_has_bv(p->sort())) {
+                    int_ps.push_back(lift_sort(p->sort()));
+                    int_args.push_back(lift_array(p));
+                } else {
+                    int_ps.push_back(p->sort());
+                    int_args.push_back(lower_term(p));
+                }
+            }
+            std::string mname = "@bvuf." + std::string(app->function()->name());
+            FunctionSymbol* mf = th_.get_or_create_instantiated_fun(
+                mname, {}, int_ps, ls,
+                FunctionSymbol::INTERNAL | FunctionSymbol::UNINTERPRETEDINTERNAL);
+            res = th_.term(mf, int_args);
         } else if (app->num_params() == 0) {
             std::string mname = "@bvarr." + std::string(app->function()->name());
             FunctionSymbol* mf = th_.get_or_create_instantiated_fun(

@@ -39,8 +39,26 @@ public:
     // Normalize a constant/ground value term (ConstantTermNormalizer.java).
     static Term* normalize_constant(Theory& th, Term* term);
 
+    // Evaluate BV operations, BV comparisons, overflow predicates, and BV<->Int conversions
+    // given a callback evaluating child terms. Returns nullptr if `app` is not a handled BV op.
+    static Term* eval_bv_app(Theory& th, ApplicationTerm* app,
+                             const std::function<Term*(Term*)>& eval_child);
+
     // Build a compact Resolute model-proof term certifying assertions via ModelProver.
     Term* build_model_proof(const std::vector<Term*>& assertions);
+
+    // Read-only model introspection for C/C++ API (func_interp, func_entry, sort_universe).
+    struct FunEntry {
+        std::vector<Term*> args;
+        Term* ret;
+    };
+    struct FuncInterpData {
+        FunctionSymbol* fun = nullptr;
+        std::vector<FunEntry> entries;
+        Term* else_val = nullptr;
+    };
+    std::vector<FuncInterpData> get_func_interps();
+    std::vector<std::pair<Sort*, std::vector<Term*>>> get_sort_universes();
 
 private:
     Term* get_class_value(CCTerm* rep);
@@ -55,6 +73,10 @@ private:
     Term* eval_uf(FunctionSymbol* fn, const std::vector<Term*>& arg_vals);
     Term* eval_checked(Term* term, bool& verifiable);
     Term* lookup_div_zero_value(ApplicationTerm* app, Sort* rs);
+    Term* mk_bv_const(const BigInt& val, uint32_t width);
+    Term* eval_lowered_int_term(Term* int_term);
+    Term* lift_model_val_to_sort(Term* val, Sort* target_sort);
+    void build_bv_models();
 
     Theory& th_;
     DPLLEngine& engine_;
@@ -72,10 +94,6 @@ private:
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> nl_terms_;
     std::unordered_map<CCTerm*, Term*> class_vals_;
     // Function table: fun_sym -> vector of (arg_vals, ret_val)
-    struct FunEntry {
-        std::vector<Term*> args;
-        Term* ret;
-    };
     std::unordered_map<FunctionSymbol*, std::vector<FunEntry>> fun_tables_;
     std::unordered_map<FunctionSymbol*, Term*> fun_defaults_;
     std::vector<std::pair<Term*, Term*>> elim_defs_;

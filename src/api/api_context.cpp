@@ -3,9 +3,21 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <mutex>
 #include <sstream>
 
 namespace helix::api {
+
+namespace {
+std::mutex& global_params_mutex() {
+    static std::mutex m;
+    return m;
+}
+std::vector<std::pair<std::string, std::string>>& global_params_store() {
+    static std::vector<std::pair<std::string, std::string>> store;
+    return store;
+}
+} // namespace
 
 object::object(context& c) : ctx_(c) {
     ctx_.register_object(this);
@@ -50,14 +62,29 @@ ast_map_ref::~ast_map_ref() {
 }
 
 solver_ref::solver_ref(context& c, HelixSolver* borrowed)
-    : object(c), owns_solver(false), solver(borrowed) {}
+    : object(c), owns_solver(false), solver(borrowed) {
+    c.register_solver(this);
+}
 
 solver_ref::solver_ref(context& c, std::unique_ptr<HelixSolver> owned)
-    : object(c), owns_solver(true), solver(owned.get()), owned_solver(std::move(owned)) {}
+    : object(c), owns_solver(true), solver(owned.get()), owned_solver(std::move(owned)) {
+    c.register_solver(this);
+}
 
-solver_ref::~solver_ref() = default;
+solver_ref::~solver_ref() {
+    ctx().unregister_solver(this);
+}
+
+func_interp_ref::~func_interp_ref() {
+    for (func_entry_ref* e : entries) {
+        if (e && ctx().user_ref_count()) e->dec_ref();
+    }
+}
 
 model_ref::~model_ref() {
+    for (auto& [_, fi] : func_interps) {
+        if (fi && ctx().user_ref_count()) fi->dec_ref();
+    }
     if (src_solver && ctx().user_ref_count()) {
         src_solver->dec_ref();
     }
@@ -357,6 +384,10 @@ context::context(config_ref* cfg, bool user_rc)
     if (cfg) {
         cfg_params_ = cfg->params;
         apply_config_to(*primary_solver_);
+    } else {
+        std::lock_guard<std::mutex> lk(global_params_mutex());
+        cfg_params_ = global_params_store();
+        apply_config_to(*primary_solver_);
     }
     // Use ALL logic on the context Theory so users can build sorts/terms freely
     // across UF/LIA/LRA/BV/Array/DT without pre-declaring a logic (just like Z3).
@@ -594,12 +625,24 @@ solver_ref* context::mk_solver(std::string_view logic_name) {
     return sr;
 }
 
+void context::register_solver(solver_ref* s) {
+    if (!s) return;
+    std::lock_guard<std::mutex> lk(solvers_mutex_);
+    active_solvers_.push_back(s);
+}
+
+void context::unregister_solver(solver_ref* s) noexcept {
+    if (!s) return;
+    std::lock_guard<std::mutex> lk(solvers_mutex_);
+    active_solvers_.erase(std::remove(active_solvers_.begin(), active_solvers_.end(), s),
+                          active_solvers_.end());
+}
+
 void context::interrupt() {
     primary_solver_->request_cancel();
-    for (object* o : live_objects_) {
-        if (auto* sr = dynamic_cast<solver_ref*>(o); sr && sr->solver) {
-            sr->solver->request_cancel();
-        }
+    std::lock_guard<std::mutex> lk(solvers_mutex_);
+    for (solver_ref* sr : active_solvers_) {
+        if (sr && sr->solver) sr->solver->request_cancel();
     }
 }
 
@@ -668,7 +711,10 @@ void HELIX_API Helix_context_reset_error_code(Helix_context c) {
 
 Helix_config HELIX_API Helix_mk_config(void) {
     try {
-        return helix::api::of_cfg(new helix::api::config_ref());
+        auto* cfg = new helix::api::config_ref();
+        std::lock_guard<std::mutex> lk(helix::api::global_params_mutex());
+        cfg->params = helix::api::global_params_store();
+        return helix::api::of_cfg(cfg);
     } catch (...) {
         return nullptr;
     }
@@ -686,6 +732,35 @@ void HELIX_API Helix_set_param_value(Helix_config c, Helix_string param_id,
         if (k == param_id) { v = param_value; return; }
     }
     cfg->params.emplace_back(param_id, param_value);
+}
+
+void HELIX_API Helix_global_param_set(Helix_string param_id, Helix_string param_value) {
+    if (!param_id || !param_value) return;
+    std::lock_guard<std::mutex> lk(helix::api::global_params_mutex());
+    auto& store = helix::api::global_params_store();
+    for (auto& [k, v] : store) {
+        if (k == param_id) { v = param_value; return; }
+    }
+    store.emplace_back(param_id, param_value);
+}
+
+void HELIX_API Helix_global_param_reset_all(void) {
+    std::lock_guard<std::mutex> lk(helix::api::global_params_mutex());
+    helix::api::global_params_store().clear();
+}
+
+bool HELIX_API Helix_global_param_get(Helix_string param_id, Helix_string* param_value) {
+    if (!param_id || !param_value) return false;
+    thread_local std::string buf;
+    std::lock_guard<std::mutex> lk(helix::api::global_params_mutex());
+    for (const auto& [k, v] : helix::api::global_params_store()) {
+        if (k == param_id) {
+            buf = v;
+            *param_value = buf.c_str();
+            return true;
+        }
+    }
+    return false;
 }
 
 Helix_context HELIX_API Helix_mk_context(Helix_config c) {
@@ -708,13 +783,11 @@ void HELIX_API Helix_del_context(Helix_context c) {
     delete helix::api::to_ctx(c);
 }
 
-void HELIX_API Helix_inc_ref(Helix_context c, Helix_ast a) {
-    HELIX_RESET_ERR(c);
+void HELIX_API Helix_inc_ref(Helix_context, Helix_ast a) {
     if (a) helix::api::to_ast_ref(a)->inc_ref();
 }
 
-void HELIX_API Helix_dec_ref(Helix_context c, Helix_ast a) {
-    HELIX_RESET_ERR(c);
+void HELIX_API Helix_dec_ref(Helix_context, Helix_ast a) {
     if (a) helix::api::to_ast_ref(a)->dec_ref();
 }
 
@@ -799,13 +872,11 @@ Helix_params HELIX_API Helix_mk_params(Helix_context c) {
     HELIX_API_CATCH(c, nullptr)
 }
 
-void HELIX_API Helix_params_inc_ref(Helix_context c, Helix_params p) {
-    HELIX_RESET_ERR(c);
+void HELIX_API Helix_params_inc_ref(Helix_context, Helix_params p) {
     if (p) helix::api::to_params(p)->inc_ref();
 }
 
-void HELIX_API Helix_params_dec_ref(Helix_context c, Helix_params p) {
-    HELIX_RESET_ERR(c);
+void HELIX_API Helix_params_dec_ref(Helix_context, Helix_params p) {
     if (p) helix::api::to_params(p)->dec_ref();
 }
 

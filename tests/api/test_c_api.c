@@ -200,12 +200,13 @@ static void test_arith_real_and_model_snapshot(void) {
     check(Helix_model_eval(ctx, m, x, true, &xv_snap), "snapshot eval x after push");
     int64_t xi_snap = 0;
     check(Helix_get_numeral_int64(ctx, xv_snap, &xi_snap) && xi_snap == 7, "snapshot x == 7");
-    // Complex eval after push should fail cleanly with HELIX_INVALID_USAGE
+    // Complex eval after push evaluates cleanly from snapshot (matching Z3 model semantics)
     Helix_ast c_snap = NULL;
-    check(!Helix_model_eval(ctx, m, Helix_mk_add(ctx, 2, sum_args), true, &c_snap),
-          "complex eval fails on stale model");
-    check(Helix_get_error_code(ctx) == HELIX_INVALID_USAGE, "stale model error code");
-    Helix_context_reset_error_code(ctx);
+    check(Helix_model_eval(ctx, m, Helix_mk_add(ctx, 2, sum_args), true, &c_snap),
+          "complex eval succeeds on stale model snapshot");
+    int64_t ci_snap = 0;
+    check(Helix_get_numeral_int64(ctx, c_snap, &ci_snap) && ci_snap == 10, "snapshot x+y == 10");
+    check(Helix_get_error_code(ctx) == HELIX_OK, "stale model snapshot no error");
     Helix_solver_pop(ctx, s, 1);
 
     // Reset solver while holding context ASTs and reuse them!

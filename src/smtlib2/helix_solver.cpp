@@ -12,6 +12,7 @@
 #include "sat/lrat_proof.hpp"
 #include "sat/sat_solver_factory.hpp"
 
+#include <limits>
 #include <sstream>
 
 namespace helix {
@@ -1396,6 +1397,201 @@ std::string HelixSolver::get_model_string() {
     }
     ensure_model_built();
     return model_->format_model();
+}
+
+std::vector<ModelBuilder::FuncInterpData> HelixSolver::get_model_func_interps() {
+    if (!options_.produce_models() && !options_.model_check_mode()) {
+        throw SMTLIBException("Option :produce-models is not enabled");
+    }
+    if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
+        throw SMTLIBException("No model available");
+    }
+    auto from_bv = [&](bv::BvTheory* bv) {
+        std::vector<ModelBuilder::FuncInterpData> out;
+        if (!bv) return out;
+        const auto& tables = bv->model_uf_tables();
+        for (FunctionSymbol* fn : theory_.all_declared_funs_order()) {
+            if (!fn->is_uninterpreted() || fn->is_defined() || fn->is_constructor() ||
+                fn->is_selector() || fn->is_tester() || fn->num_params() == 0) {
+                continue;
+            }
+            ModelBuilder::FuncInterpData d;
+            d.fun = fn;
+            if (auto it = tables.find(fn); it != tables.end()) {
+                for (const auto& [args, rv] : it->second) {
+                    bool seen = false;
+                    for (const auto& e : d.entries) {
+                        if (e.args == args) { seen = true; break; }
+                    }
+                    if (!seen) d.entries.push_back({args, rv});
+                }
+            }
+            d.else_val = bv->default_value_for(fn->return_sort());
+            out.push_back(std::move(d));
+        }
+        return out;
+    };
+    if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
+    if (bv_model_active_) return from_bv(bv_theory_.get());
+    if (ef_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
+    ensure_model_built();
+    return model_->get_func_interps();
+}
+
+std::vector<std::pair<Sort*, std::vector<Term*>>> HelixSolver::get_model_sort_universes() {
+    if (!options_.produce_models() && !options_.model_check_mode()) {
+        throw SMTLIBException("Option :produce-models is not enabled");
+    }
+    if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
+        throw SMTLIBException("No model available");
+    }
+    auto from_bv = [&](bv::BvTheory* bv) {
+        std::vector<std::pair<Sort*, std::vector<Term*>>> out;
+        if (!bv) return out;
+        std::unordered_map<Sort*, std::unordered_set<Term*>> seen;
+        std::unordered_map<Sort*, std::vector<Term*>> vals;
+        std::vector<Sort*> sorts;
+        std::unordered_set<Sort*> sort_set;
+        for (const auto& e : theory_.declared_sorts()) {
+            SortSymbol* ss = e.value;
+            if (ss->is_internal() || ss->is_datatype() || ss->num_params() != 0) continue;
+            Sort* s = theory_.get_sort(ss, {}, {})->real_sort();
+            if (sort_set.insert(s).second) sorts.push_back(s);
+        }
+        if (sorts.empty()) return out;
+        auto add = [&](Term* t) {
+            if (!t) return;
+            Sort* rs = t->sort()->real_sort();
+            if (sort_set.count(rs) && seen[rs].insert(t).second) vals[rs].push_back(t);
+        };
+        for (Term* c : bv->declared_consts()) add(bv->evaluate(c));
+        for (const auto& [_, tbl] : bv->model_uf_tables()) {
+            for (const auto& [args, rv] : tbl) {
+                for (Term* a : args) add(a);
+                add(rv);
+            }
+        }
+        for (Sort* s : sorts) {
+            auto& u = vals[s];
+            if (u.empty()) u.push_back(bv->default_value_for(s));
+            std::sort(u.begin(), u.end(), [](Term* a, Term* b) {
+                return a->to_string() < b->to_string();
+            });
+            out.emplace_back(s, std::move(u));
+        }
+        return out;
+    };
+    if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
+    if (bv_model_active_) return from_bv(bv_theory_.get());
+    if (ef_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
+    ensure_model_built();
+    return model_->get_sort_universes();
+}
+
+Term* HelixSolver::congruence_root(Term* t) const {
+    if (!t || !cc_ || bv_model_active_ || bv_quant_model_active_) return t;
+    CCTerm* ct = cc_->get_cc_term(t);
+    if (!ct) return t;
+    CCTerm* rep = ct->rep();
+    return (rep && rep->flat_term()) ? rep->flat_term() : t;
+}
+
+Term* HelixSolver::congruence_next(Term* t) const {
+    if (!t || !cc_ || bv_model_active_ || bv_quant_model_active_) return t;
+    CCTerm* ct = cc_->get_cc_term(t);
+    if (!ct) return t;
+    CCTerm* rep = ct->rep();
+    if (!rep || rep->members.size() <= 1) return t;
+    const auto& members = rep->members;
+    for (size_t i = 0; i < members.size(); ++i) {
+        if (members[i] == ct) {
+            CCTerm* nxt = members[(i + 1) % members.size()];
+            return (nxt && nxt->flat_term()) ? nxt->flat_term() : t;
+        }
+    }
+    return t;
+}
+
+Term* HelixSolver::congruence_explain(Term* a, Term* b) {
+    if (!a || !b) return theory_.false_term();
+    if (a == b) return theory_.true_term();
+    if (!cc_ || bv_model_active_ || bv_quant_model_active_) return theory_.false_term();
+    CCTerm* ca = cc_->get_cc_term(a);
+    CCTerm* cb = cc_->get_cc_term(b);
+    if (!ca || !cb || ca->rep() != cb->rep()) return theory_.false_term();
+    std::vector<Literal> reasons;
+    cc_->explain_eq(ca, cb, reasons);
+    if (reasons.empty()) return theory_.true_term();
+    std::vector<Term*> formulas;
+    formulas.reserve(reasons.size());
+    for (Literal l : reasons) {
+        formulas.push_back(l.get_smt_formula(theory_));
+    }
+    return formulas.size() == 1 ? formulas[0] : theory_.mk_and(formulas);
+}
+
+std::vector<Term*> HelixSolver::get_units() {
+    if (!engine_ || bv_model_active_ || bv_quant_model_active_) return {};
+    std::vector<Term*> out;
+    std::unordered_set<Term*> seen;
+    int base = engine_->get_base_level();
+    for (Literal l : engine_->trail()) {
+        DPLLAtom* a = l.get_atom();
+        if (!a || a->decide_level > base) continue;
+        Term* f = l.get_smt_formula(theory_);
+        if (f && f != theory_.true_term() && seen.insert(f).second) out.push_back(f);
+    }
+    return out;
+}
+
+std::vector<Term*> HelixSolver::get_non_units() {
+    if (!engine_ || bv_model_active_ || bv_quant_model_active_) return {};
+    std::vector<Term*> out;
+    std::vector<Term*> lits;
+    for (Clause* cls : engine_->clauses()) {
+        if (!cls || cls->size() < 2) continue;
+        lits.clear();
+        bool ok = true;
+        for (Literal l : cls->literals()) {
+            Term* f = l.get_smt_formula(theory_);
+            if (!f) { ok = false; break; }
+            lits.push_back(f);
+        }
+        if (ok && lits.size() >= 2) out.push_back(theory_.mk_or(lits));
+    }
+    return out;
+}
+
+std::vector<Term*> HelixSolver::get_trail() {
+    if (!engine_ || bv_model_active_ || bv_quant_model_active_) return {};
+    std::vector<Term*> out;
+    out.reserve(engine_->trail().size());
+    for (Literal l : engine_->trail()) {
+        Term* f = l.get_smt_formula(theory_);
+        if (f && f != theory_.true_term()) out.push_back(f);
+    }
+    return out;
+}
+
+std::vector<unsigned> HelixSolver::get_trail_levels(std::span<Term* const> literals) {
+    std::vector<unsigned> out(literals.size(), std::numeric_limits<unsigned>::max());
+    if (!engine_ || bv_model_active_ || bv_quant_model_active_ || literals.empty()) return out;
+    std::unordered_map<Term*, unsigned> lvl_map;
+    lvl_map.reserve(engine_->trail().size());
+    for (Literal l : engine_->trail()) {
+        DPLLAtom* a = l.get_atom();
+        if (!a) continue;
+        Term* f = l.get_smt_formula(theory_);
+        if (!f) continue;
+        unsigned lvl = a->decide_level < 0 ? 0u : static_cast<unsigned>(a->decide_level);
+        lvl_map.emplace(f, lvl);
+    }
+    for (size_t i = 0; i < literals.size(); ++i) {
+        if (auto it = lvl_map.find(literals[i]); it != lvl_map.end()) {
+            out[i] = it->second;
+        }
+    }
+    return out;
 }
 
 bool HelixSolver::verify_interpolants(std::span<Term* const> partition,

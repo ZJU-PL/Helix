@@ -858,6 +858,9 @@ void ModelBuilder::build() {
         }
     }
 
+    // 5.5. Reconstruct concrete BitVec / BV-array / BV-UF models from bv_to_int mappings.
+    build_bv_models();
+
     // 6. Recover constants eliminated by level-0 preprocessing (core_subst).
     elim_map_.clear();
     for (const auto& [var, rhs] : elim_defs_) {
@@ -1129,6 +1132,11 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
     }
     if (name == smtlib::CONST_SYM && app->sort()->is_array_sort()) {
         return th_.term(fn, evaluate(ps[0]));
+    }
+
+    // BV <-> Int conversions and BitVec operations (shared with snapshot model evaluator)
+    if (Term* bv_res = eval_bv_app(th_, app, [this](Term* p) { return evaluate(p); })) {
+        return bv_res;
     }
 
     // Datatypes
@@ -1468,10 +1476,453 @@ Term* ModelBuilder::normalize_constant(Theory& th, Term* t) {
     return t;
 }
 
+static bool sort_matches_lifted(const Sort* orig, const Sort* lifted) {
+    if (!orig || !lifted) return false;
+    const Sort* ro = orig->real_sort();
+    const Sort* rl = lifted->real_sort();
+    if (ro->is_bitvec_sort()) return rl->is_int_sort();
+    if (ro->is_array_sort()) {
+        return rl->is_array_sort() &&
+               sort_matches_lifted(ro->args()[0], rl->args()[0]) &&
+               sort_matches_lifted(ro->args()[1], rl->args()[1]);
+    }
+    return ro->equals_sort(rl);
+}
+
+Term* ModelBuilder::mk_bv_const(const BigInt& val, uint32_t width) {
+    BigInt mod = BigInt::pow2(width);
+    BigInt m = BigInt::smt_mod(val, mod);
+    if (m.signum() < 0) m = m + mod;
+    return th_.bitvec_const(m, width);
+}
+
+Term* ModelBuilder::eval_lowered_int_term(Term* int_term) {
+    if (!int_term) return nullptr;
+    if (int_term->is_constant()) {
+        return normalize_constant(th_, int_term);
+    }
+    if (CCTerm* ct = cc_.get_cc_term(int_term)) {
+        return normalize_constant(th_, get_class_value(ct->rep()));
+    }
+    if (linar_.has_var(int_term)) {
+        return normalize_constant(th_, th_.constant(linar_.get_model_value(int_term), int_term->sort()));
+    }
+    return nullptr;
+}
+
+Term* ModelBuilder::lift_model_val_to_sort(Term* val, Sort* target_sort) {
+    if (!target_sort) return val;
+    Sort* rs = target_sort->real_sort();
+    if (rs->is_bitvec_sort()) {
+        if (!val) return get_default_value(rs);
+        Term* nv = normalize_constant(th_, val);
+        if (nv && nv->is_constant()) {
+            return mk_bv_const(nv->as_const()->rational().numerator(), rs->bitvec_width());
+        }
+        return get_default_value(rs);
+    }
+    if (rs->is_array_sort()) {
+        Sort* ks = rs->args()[0]->real_sort();
+        Sort* vs = rs->args()[1]->real_sort();
+        if (val && val->is_application()) {
+            auto* app = val->as_app();
+            std::string_view nm = app->function()->name();
+            if (nm == smtlib::CONST_SYM && app->num_params() == 1) {
+                Term* elem = lift_model_val_to_sort(app->param(0), vs);
+                return th_.term(th_.get_const_array_fun(rs), elem);
+            }
+            if (nm == smtlib::STORE && app->num_params() == 3) {
+                Term* base = lift_model_val_to_sort(app->param(0), rs);
+                Term* idx = lift_model_val_to_sort(app->param(1), ks);
+                Term* elem = lift_model_val_to_sort(app->param(2), vs);
+                return canonical_store(base, idx, elem);
+            }
+        }
+        return get_default_value(rs);
+    }
+    return val ? normalize_constant(th_, val) : get_default_value(rs);
+}
+
+void ModelBuilder::build_bv_models() {
+    const auto& bv2int = clausifier_.bv_to_int();
+    if (bv2int.uint_cache().empty() && bv2int.arr_cache().empty()) return;
+
+    // 1. Reconstruct 0-ary uninterpreted BitVec constants from uint_cache_
+    for (const auto& [bv_term, int_term] : bv2int.uint_cache()) {
+        if (!bv_term || !bv_term->is_application()) continue;
+        auto* app = bv_term->as_app();
+        FunctionSymbol* fn = app->function();
+        if (app->num_params() != 0 || !fn->is_uninterpreted() ||
+            fn->is_defined() || fn->is_intern() || fn->is_model_value()) {
+            continue;
+        }
+        Sort* rs = bv_term->sort()->real_sort();
+        if (!rs->is_bitvec_sort()) continue;
+        Term* iv = eval_lowered_int_term(int_term);
+        if (iv && iv->is_constant()) {
+            fun_defaults_[fn] = mk_bv_const(iv->as_const()->rational().numerator(), rs->bitvec_width());
+        } else {
+            fun_defaults_[fn] = get_default_value(rs);
+        }
+    }
+
+    // 2. Reconstruct 0-ary uninterpreted BV-array constants from arr_cache_
+    for (const auto& [arr_term, lifted_arr] : bv2int.arr_cache()) {
+        if (!arr_term || !arr_term->is_application()) continue;
+        auto* app = arr_term->as_app();
+        FunctionSymbol* fn = app->function();
+        if (app->num_params() != 0 || !fn->is_uninterpreted() ||
+            fn->is_defined() || fn->is_intern() || fn->is_model_value()) {
+            continue;
+        }
+        Sort* rs = arr_term->sort()->real_sort();
+        if (!rs->is_array_sort() || !BvToIntUtils::sort_has_bv(rs)) continue;
+        Term* lifted_val = nullptr;
+        if (lifted_arr) {
+            if (CCTerm* ct = cc_.get_cc_term(lifted_arr)) {
+                lifted_val = get_class_value(ct->rep());
+            } else {
+                lifted_val = get_default_value(lifted_arr->sort());
+            }
+        }
+        fun_defaults_[fn] = lift_model_val_to_sort(lifted_val, rs);
+    }
+
+    // 3. Reconstruct uninterpreted functions with BV / BV-array arguments or return sorts from @bvuf.<name>
+    std::unordered_map<std::string_view, std::vector<FunctionSymbol*>> mirror_funs;
+    for (const auto& [mf, _] : fun_tables_) {
+        if (mf && mf->is_uninterpreted_internal() && mf->name().starts_with("@bvuf.")) {
+            mirror_funs[mf->name().substr(6)].push_back(mf);
+        }
+    }
+    if (mirror_funs.empty()) return;
+
+    for (FunctionSymbol* fn : th_.all_declared_funs_order()) {
+        if (!fn->is_uninterpreted() || fn->is_defined() || fn->is_constructor() ||
+            fn->is_selector() || fn->num_params() == 0) {
+            continue;
+        }
+        bool has_bv = BvToIntUtils::sort_has_bv(fn->return_sort());
+        if (!has_bv) {
+            for (Sort* ps : fn->param_sorts()) {
+                if (BvToIntUtils::sort_has_bv(ps)) { has_bv = true; break; }
+            }
+        }
+        if (!has_bv) continue;
+        auto mit = mirror_funs.find(fn->name());
+        if (mit == mirror_funs.end()) continue;
+        for (FunctionSymbol* mf : mit->second) {
+            if (mf->num_params() != fn->num_params()) continue;
+            if (!sort_matches_lifted(fn->return_sort(), mf->return_sort())) continue;
+            bool ok = true;
+            for (uint32_t i = 0; i < fn->num_params(); ++i) {
+                if (!sort_matches_lifted(fn->param_sorts()[i], mf->param_sorts()[i])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            auto& dst_tbl = fun_tables_[fn];
+            dst_tbl.clear();
+            for (const auto& entry : fun_tables_[mf]) {
+                std::vector<Term*> bv_args;
+                bv_args.reserve(entry.args.size());
+                for (uint32_t i = 0; i < fn->num_params(); ++i) {
+                    bv_args.push_back(lift_model_val_to_sort(entry.args[i], fn->param_sorts()[i]));
+                }
+                Term* bv_ret = lift_model_val_to_sort(entry.ret, fn->return_sort());
+                bool exists = false;
+                for (const auto& e : dst_tbl) {
+                    if (e.args == bv_args) { exists = true; break; }
+                }
+                if (!exists) dst_tbl.push_back({std::move(bv_args), bv_ret});
+            }
+            if (!dst_tbl.empty()) {
+                fun_defaults_[fn] = dst_tbl.back().ret;
+            }
+            break;
+        }
+    }
+}
+
+Term* ModelBuilder::eval_bv_app(Theory& th, ApplicationTerm* app,
+                                const std::function<Term*(Term*)>& eval_child) {
+    FunctionSymbol* fn = app->function();
+    std::string_view name = fn->name();
+    auto ps = app->parameters();
+    auto mk_bv = [&](const BigInt& val, uint32_t width) -> Term* {
+        BigInt mod = BigInt::pow2(width);
+        BigInt m = BigInt::smt_mod(val, mod);
+        if (m.signum() < 0) m = m + mod;
+        return th.bitvec_const(m, width);
+    };
+    auto bv_num = [&](Term* p, BigInt& out) -> bool {
+        Term* v = eval_child(p);
+        if (!v || !v->is_constant()) return false;
+        out = v->as_const()->rational().numerator();
+        return true;
+    };
+    auto parse_idx = [&](size_t idx, uint32_t& out) -> bool {
+        if (idx >= fn->indices().size()) return false;
+        out = static_cast<uint32_t>(std::stoul(std::string(fn->indices()[idx])));
+        return true;
+    };
+    auto to_signed = [](const BigInt& x, uint32_t bw) -> BigInt {
+        if (bw == 0) return BigInt(0);
+        BigInt half = BigInt::pow2(bw - 1);
+        return x >= half ? (x - BigInt::pow2(bw)) : x;
+    };
+
+    if ((name == smtlib::BV2NAT || name == smtlib::UBV_TO_INT) && ps.size() == 1) {
+        Term* v = eval_child(ps[0]);
+        if (v && v->is_constant()) return th.numeral(v->as_const()->rational().numerator(), th.int_sort());
+    }
+    if (name == smtlib::SBV_TO_INT && ps.size() == 1 && ps[0]->sort()->real_sort()->is_bitvec_sort()) {
+        Term* v = eval_child(ps[0]);
+        if (v && v->is_constant()) {
+            uint32_t pw = ps[0]->sort()->real_sort()->bitvec_width();
+            return th.numeral(to_signed(v->as_const()->rational().numerator(), pw), th.int_sort());
+        }
+    }
+    if ((name == smtlib::NAT2BV || name == smtlib::INT_TO_BV) && ps.size() == 1 &&
+        app->sort()->real_sort()->is_bitvec_sort()) {
+        Term* v = eval_child(ps[0]);
+        if (v && v->is_constant()) {
+            return mk_bv(v->as_const()->rational().numerator(), app->sort()->real_sort()->bitvec_width());
+        }
+    }
+    if (app->sort()->real_sort()->is_bitvec_sort() && !ps.empty() && !fn->is_uninterpreted()) {
+        uint32_t w = app->sort()->real_sort()->bitvec_width();
+        BigInt mod = BigInt::pow2(w);
+        BigInt a, b;
+        if (name == smtlib::BVNOT && ps.size() == 1 && bv_num(ps[0], a)) return mk_bv((mod - BigInt(1)) - a, w);
+        if (name == smtlib::BVNEG && ps.size() == 1 && bv_num(ps[0], a)) return mk_bv(mod - a, w);
+        if (name == smtlib::BVAND && bv_num(ps[0], a)) {
+            bool ok = true;
+            for (size_t i = 1; i < ps.size() && ok; ++i) { ok = bv_num(ps[i], b); a = a & b; }
+            if (ok) return mk_bv(a, w);
+        }
+        if (name == smtlib::BVOR && bv_num(ps[0], a)) {
+            bool ok = true;
+            for (size_t i = 1; i < ps.size() && ok; ++i) { ok = bv_num(ps[i], b); a = a | b; }
+            if (ok) return mk_bv(a, w);
+        }
+        if (name == smtlib::BVXOR && bv_num(ps[0], a)) {
+            bool ok = true;
+            for (size_t i = 1; i < ps.size() && ok; ++i) { ok = bv_num(ps[i], b); a = a ^ b; }
+            if (ok) return mk_bv(a, w);
+        }
+        if (name == smtlib::BVNAND && ps.size() == 2 && bv_num(ps[0], a) && bv_num(ps[1], b)) return mk_bv((mod - BigInt(1)) - (a & b), w);
+        if (name == smtlib::BVNOR && ps.size() == 2 && bv_num(ps[0], a) && bv_num(ps[1], b)) return mk_bv((mod - BigInt(1)) - (a | b), w);
+        if (name == smtlib::BVXNOR && ps.size() == 2 && bv_num(ps[0], a) && bv_num(ps[1], b)) return mk_bv((mod - BigInt(1)) - (a ^ b), w);
+        if (name == smtlib::BVCOMP && ps.size() == 2 && bv_num(ps[0], a) && bv_num(ps[1], b)) return mk_bv(a == b ? BigInt(1) : BigInt(0), 1);
+        if (name == smtlib::BVADD && bv_num(ps[0], a)) {
+            bool ok = true;
+            for (size_t i = 1; i < ps.size() && ok; ++i) { ok = bv_num(ps[i], b); a = a + b; }
+            if (ok) return mk_bv(a, w);
+        }
+        if (name == smtlib::BVSUB && ps.size() == 2 && bv_num(ps[0], a) && bv_num(ps[1], b)) return mk_bv(a - b, w);
+        if (name == smtlib::BVMUL && bv_num(ps[0], a)) {
+            bool ok = true;
+            for (size_t i = 1; i < ps.size() && ok; ++i) { ok = bv_num(ps[i], b); a = a * b; }
+            if (ok) return mk_bv(a, w);
+        }
+        if (name == smtlib::BVUDIV && ps.size() == 2 && bv_num(ps[0], a) && bv_num(ps[1], b)) return mk_bv(b.is_zero() ? (mod - BigInt(1)) : BigInt::smt_div(a, b), w);
+        if (name == smtlib::BVUREM && ps.size() == 2 && bv_num(ps[0], a) && bv_num(ps[1], b)) return mk_bv(b.is_zero() ? a : BigInt::smt_mod(a, b), w);
+        if (name == smtlib::BVSDIV && ps.size() == 2 && w > 0 && bv_num(ps[0], a) && bv_num(ps[1], b)) {
+            bool sa = a >= BigInt::pow2(w - 1), sb = b >= BigInt::pow2(w - 1);
+            BigInt aa = sa ? (mod - a) : a, ab = sb ? (mod - b) : b;
+            BigInt u = ab.is_zero() ? (mod - BigInt(1)) : BigInt::smt_div(aa, ab);
+            return mk_bv(sa == sb ? u : (mod - u), w);
+        }
+        if (name == smtlib::BVSREM && ps.size() == 2 && w > 0 && bv_num(ps[0], a) && bv_num(ps[1], b)) {
+            bool sa = a >= BigInt::pow2(w - 1), sb = b >= BigInt::pow2(w - 1);
+            BigInt aa = sa ? (mod - a) : a, ab = sb ? (mod - b) : b;
+            BigInt u = ab.is_zero() ? aa : BigInt::smt_mod(aa, ab);
+            return mk_bv(sa ? (mod - u) : u, w);
+        }
+        if (name == smtlib::BVSMOD && ps.size() == 2 && w > 0 && bv_num(ps[0], a) && bv_num(ps[1], b)) {
+            bool sa = a >= BigInt::pow2(w - 1), sb = b >= BigInt::pow2(w - 1);
+            BigInt aa = sa ? (mod - a) : a, ab = sb ? (mod - b) : b;
+            BigInt u = ab.is_zero() ? aa : BigInt::smt_mod(aa, ab);
+            if (u.is_zero()) return mk_bv(BigInt(0), w);
+            if (!sa && !sb) return mk_bv(u, w);
+            if (sa && !sb) return mk_bv((mod - u) + b, w);
+            if (!sa && sb) return mk_bv(u + b, w);
+            return mk_bv(mod - u, w);
+        }
+        if (name == smtlib::BVSHL && ps.size() == 2 && bv_num(ps[0], a) && bv_num(ps[1], b)) {
+            if (b >= BigInt(w)) return mk_bv(BigInt(0), w);
+            return mk_bv(a * BigInt::pow2(static_cast<uint32_t>(b.to_u64())), w);
+        }
+        if (name == smtlib::BVLSHR && ps.size() == 2 && bv_num(ps[0], a) && bv_num(ps[1], b)) {
+            if (b >= BigInt(w)) return mk_bv(BigInt(0), w);
+            return mk_bv(BigInt::smt_div(a, BigInt::pow2(static_cast<uint32_t>(b.to_u64()))), w);
+        }
+        if (name == smtlib::BVASHR && ps.size() == 2 && w > 0 && bv_num(ps[0], a) && bv_num(ps[1], b)) {
+            bool neg = a >= BigInt::pow2(w - 1);
+            if (b >= BigInt(w)) return mk_bv(neg ? (mod - BigInt(1)) : BigInt(0), w);
+            uint32_t sh = static_cast<uint32_t>(b.to_u64());
+            if (sh == 0) return mk_bv(a, w);
+            BigInt q = BigInt::smt_div(a, BigInt::pow2(sh));
+            return mk_bv(neg ? (mod - BigInt::pow2(w - sh) + q) : q, w);
+        }
+        if (name == smtlib::CONCAT && bv_num(ps[0], a)) {
+            bool ok = true;
+            for (size_t i = 1; i < ps.size() && ok; ++i) {
+                ok = bv_num(ps[i], b);
+                a = (a * BigInt::pow2(ps[i]->sort()->real_sort()->bitvec_width())) + b;
+            }
+            if (ok) return mk_bv(a, w);
+        }
+        uint32_t idx0 = 0, idx1 = 0;
+        if (name == smtlib::EXTRACT && ps.size() == 1 && parse_idx(0, idx0) && parse_idx(1, idx1) &&
+            idx0 >= idx1 && bv_num(ps[0], a)) {
+            return mk_bv(BigInt::smt_div(a, BigInt::pow2(idx1)), idx0 - idx1 + 1);
+        }
+        if (name == smtlib::ZERO_EXTEND && ps.size() == 1 && bv_num(ps[0], a)) return mk_bv(a, w);
+        if (name == smtlib::SIGN_EXTEND && ps.size() == 1 && bv_num(ps[0], a)) {
+            return mk_bv(to_signed(a, ps[0]->sort()->real_sort()->bitvec_width()), w);
+        }
+        if (name == smtlib::REPEAT && ps.size() == 1 && parse_idx(0, idx0) && bv_num(ps[0], a)) {
+            uint32_t pw = ps[0]->sort()->real_sort()->bitvec_width();
+            BigInt r = a;
+            for (uint32_t i = 1; i < idx0; ++i) r = r * BigInt::pow2(pw) + a;
+            return mk_bv(r, w);
+        }
+        if ((name == smtlib::ROTATE_LEFT || name == smtlib::ROTATE_RIGHT) &&
+            ps.size() == 1 && w > 0 && parse_idx(0, idx0) && bv_num(ps[0], a)) {
+            uint32_t k = idx0 % w;
+            if (name == smtlib::ROTATE_RIGHT) k = (w - k) % w;
+            return mk_bv(BigInt::smt_mod(a * BigInt::pow2(k), mod) + BigInt::smt_div(a, BigInt::pow2(w - k)), w);
+        }
+    }
+    if ((name == smtlib::BVULT || name == smtlib::BVULE || name == smtlib::BVUGT || name == smtlib::BVUGE ||
+         name == smtlib::BVSLT || name == smtlib::BVSLE || name == smtlib::BVSGT || name == smtlib::BVSGE) &&
+        ps.size() == 2 && ps[0]->sort()->real_sort()->is_bitvec_sort()) {
+        BigInt a, b;
+        if (bv_num(ps[0], a) && bv_num(ps[1], b)) {
+            uint32_t pw = ps[0]->sort()->real_sort()->bitvec_width();
+            BigInt sa = to_signed(a, pw), sb = to_signed(b, pw);
+            bool r = (name == smtlib::BVULT) ? (a < b) : (name == smtlib::BVULE) ? (a <= b) :
+                     (name == smtlib::BVUGT) ? (a > b) : (name == smtlib::BVUGE) ? (a >= b) :
+                     (name == smtlib::BVSLT) ? (sa < sb) : (name == smtlib::BVSLE) ? (sa <= sb) :
+                     (name == smtlib::BVSGT) ? (sa > sb) : (sa >= sb);
+            return r ? th.true_term() : th.false_term();
+        }
+    }
+    if (name == smtlib::BVNEGO && ps.size() == 1 && ps[0]->sort()->real_sort()->is_bitvec_sort()) {
+        BigInt a;
+        if (bv_num(ps[0], a)) {
+            uint32_t pw = ps[0]->sort()->real_sort()->bitvec_width();
+            return (pw > 0 && a == BigInt::pow2(pw - 1)) ? th.true_term() : th.false_term();
+        }
+    }
+    if ((name == smtlib::BVUADDO || name == smtlib::BVSADDO || name == smtlib::BVUSUBO ||
+         name == smtlib::BVSSUBO || name == smtlib::BVUMULO || name == smtlib::BVSMULO ||
+         name == smtlib::BVSDIVO) && ps.size() == 2 && ps[0]->sort()->real_sort()->is_bitvec_sort()) {
+        BigInt va, vb;
+        if (bv_num(ps[0], va) && bv_num(ps[1], vb)) {
+            uint32_t pw = ps[0]->sort()->real_sort()->bitvec_width();
+            BigInt mod = BigInt::pow2(pw);
+            BigInt half = (pw > 0) ? BigInt::pow2(pw - 1) : BigInt(0);
+            BigInt max_s = half - BigInt(1);
+            BigInt min_s = -half;
+            BigInt sa = to_signed(va, pw), sb = to_signed(vb, pw);
+            bool r = false;
+            if (name == smtlib::BVUADDO) r = (va + vb) >= mod;
+            else if (name == smtlib::BVSADDO) { BigInt s = sa + sb; r = s > max_s || s < min_s; }
+            else if (name == smtlib::BVUSUBO) r = va < vb;
+            else if (name == smtlib::BVSSUBO) { BigInt s = sa - sb; r = s > max_s || s < min_s; }
+            else if (name == smtlib::BVUMULO) r = (va * vb) >= mod;
+            else if (name == smtlib::BVSMULO) { BigInt p = sa * sb; r = p > max_s || p < min_s; }
+            else r = (pw > 0 && va == half && vb == mod - BigInt(1));
+            return r ? th.true_term() : th.false_term();
+        }
+    }
+    return nullptr;
+}
+
 Term* ModelBuilder::build_model_proof(const std::vector<Term*>& assertions) {
     Term* conj = assertions.empty() ? th_.true_term() : (assertions.size() == 1 ? assertions[0] : th_.mk_and(assertions));
     auto res = ModelProver::simplify_with_proof(th_, conj);
     return res.eq_proof;
+}
+
+std::vector<ModelBuilder::FuncInterpData> ModelBuilder::get_func_interps() {
+    std::vector<FuncInterpData> out;
+    for (FunctionSymbol* fn : th_.all_declared_funs_order()) {
+        if (!fn->is_uninterpreted() || fn->is_defined() || fn->is_constructor() ||
+            fn->is_selector() || fn->is_tester() || fn->num_params() == 0) {
+            continue;
+        }
+        FuncInterpData d;
+        d.fun = fn;
+        if (auto it = fun_tables_.find(fn); it != fun_tables_.end()) {
+            d.entries.reserve(it->second.size());
+            for (const auto& e : it->second) {
+                std::vector<Term*> nargs;
+                nargs.reserve(e.args.size());
+                for (Term* a : e.args) nargs.push_back(normalize_constant(th_, a));
+                d.entries.push_back({std::move(nargs), normalize_constant(th_, e.ret)});
+            }
+        }
+        Term* def = fun_defaults_.count(fn) ? fun_defaults_[fn] : get_default_value(fn->return_sort());
+        d.else_val = normalize_constant(th_, def);
+        out.push_back(std::move(d));
+    }
+    return out;
+}
+
+std::vector<std::pair<Sort*, std::vector<Term*>>> ModelBuilder::get_sort_universes() {
+    std::vector<std::pair<Sort*, std::vector<Term*>>> out;
+    std::unordered_map<Sort*, std::unordered_set<Term*>> seen;
+    std::unordered_map<Sort*, std::vector<Term*>> vals;
+    std::vector<Sort*> sorts;
+    std::unordered_set<Sort*> sort_set;
+
+    for (const auto& e : th_.declared_sorts()) {
+        SortSymbol* ss = e.value;
+        if (ss->is_internal() || ss->is_datatype() || ss->num_params() != 0) continue;
+        Sort* s = th_.get_sort(ss, {}, {})->real_sort();
+        if (sort_set.insert(s).second) sorts.push_back(s);
+    }
+    if (sorts.empty()) return out;
+
+    std::unordered_set<Term*> visited;
+    auto collect = [&](auto&& self, Term* t) -> void {
+        if (!t || !visited.insert(t).second) return;
+        Sort* rs = t->sort()->real_sort();
+        if (sort_set.count(rs) && seen[rs].insert(t).second) {
+            vals[rs].push_back(t);
+        }
+        if (t->is_application()) {
+            auto* app = t->as_app();
+            FunctionSymbol* fn = app->function();
+            if (fn->is_constructor() || fn->name() == smtlib::STORE || fn->name() == smtlib::CONST_SYM) {
+                for (Term* p : app->parameters()) self(self, p);
+            }
+        }
+    };
+
+    for (const auto& [_, cv] : class_vals_) collect(collect, cv);
+    for (const auto& [_, dv] : fun_defaults_) collect(collect, dv);
+    for (const auto& [_, tbl] : fun_tables_) {
+        for (const auto& e : tbl) {
+            for (Term* a : e.args) collect(collect, a);
+            collect(collect, e.ret);
+        }
+    }
+
+    for (Sort* s : sorts) {
+        auto& u = vals[s];
+        if (u.empty()) u.push_back(get_default_value(s));
+        std::sort(u.begin(), u.end(), [](Term* a, Term* b) {
+            return a->to_string() < b->to_string();
+        });
+        out.emplace_back(s, std::move(u));
+    }
+    return out;
 }
 
 } // namespace helix

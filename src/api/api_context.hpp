@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -144,12 +145,32 @@ struct solver_ref final : public object {
     ~solver_ref() override;
 };
 
+struct func_entry_ref final : public object {
+    std::vector<Term*> args;
+    Term* value = nullptr;
+    explicit func_entry_ref(context& c) : object(c) {}
+};
+
+struct func_interp_ref final : public object {
+    std::shared_ptr<bool> owner_mutated;
+    FunctionSymbol* fun = nullptr;
+    std::vector<func_entry_ref*> entries;
+    Term* else_val = nullptr;
+    explicit func_interp_ref(context& c) : object(c) {}
+    ~func_interp_ref() override;
+};
+
 struct model_ref final : public object {
-    solver_ref* src_solver = nullptr; // borrowed non-owning pointer? No, inc_ref'd for safety!
+    solver_ref* src_solver = nullptr; // inc_ref'd when user_ref_count() is enabled
     uint64_t epoch = 0;
+    std::shared_ptr<bool> mutated = std::make_shared<bool>(false);
     std::string model_string;
     std::vector<std::pair<FunctionSymbol*, Term*>> const_interps; // ctx FunctionSymbol* -> ctx Term*
     std::unordered_map<FunctionSymbol*, Term*> const_interp_map;
+    std::vector<std::pair<FunctionSymbol*, func_interp_ref*>> func_interps;
+    std::unordered_map<FunctionSymbol*, func_interp_ref*> func_interp_map;
+    std::vector<std::pair<Sort*, std::vector<Term*>>> sort_universes;
+    std::unordered_map<Sort*, std::vector<Term*>> sort_universe_map;
 
     explicit model_ref(context& c) : object(c) {}
     ~model_ref() override;
@@ -165,6 +186,8 @@ public:
     FunctionSymbol* translate_fun(FunctionSymbol* f);
     Term* translate_term(Term* t);
     void clone_declarations();
+    void bind_sort(Sort* src, Sort* dst) { if (src && dst) sort_map_[src] = dst; }
+    void bind_fun(FunctionSymbol* src, FunctionSymbol* dst) { if (src && dst) fun_map_[src] = dst; }
 
 private:
     void ensure_datatype_cloned(SortSymbol* ss);
@@ -226,6 +249,8 @@ public:
     void update_config_param(const std::string& key, const std::string& val);
 
     solver_ref* mk_solver(std::string_view logic_name);
+    void register_solver(solver_ref* s);
+    void unregister_solver(solver_ref* s) noexcept;
 
     void interrupt();
 
@@ -242,6 +267,8 @@ private:
     std::unique_ptr<HelixSolver> primary_solver_;
 
     std::unordered_set<object*> live_objects_;
+    std::mutex solvers_mutex_;
+    std::vector<solver_ref*> active_solvers_;
     std::unordered_map<Term*, ast_ref*> term_cache_;
     std::unordered_map<Sort*, ast_ref*> sort_cache_;
     std::unordered_map<FunctionSymbol*, ast_ref*> fun_cache_;
@@ -297,6 +324,12 @@ inline Helix_solver of_solver(solver_ref* s) noexcept { return reinterpret_cast<
 
 inline model_ref* to_model(Helix_model m) noexcept { return reinterpret_cast<model_ref*>(m); }
 inline Helix_model of_model(model_ref* m) noexcept { return reinterpret_cast<Helix_model>(m); }
+
+inline func_interp_ref* to_fi(Helix_func_interp f) noexcept { return reinterpret_cast<func_interp_ref*>(f); }
+inline Helix_func_interp of_fi(func_interp_ref* f) noexcept { return reinterpret_cast<Helix_func_interp>(f); }
+
+inline func_entry_ref* to_fe(Helix_func_entry e) noexcept { return reinterpret_cast<func_entry_ref*>(e); }
+inline Helix_func_entry of_fe(func_entry_ref* e) noexcept { return reinterpret_cast<Helix_func_entry>(e); }
 
 inline stats_ref* to_stats(Helix_stats s) noexcept { return reinterpret_cast<stats_ref*>(s); }
 inline Helix_stats of_stats(stats_ref* s) noexcept { return reinterpret_cast<Helix_stats>(s); }

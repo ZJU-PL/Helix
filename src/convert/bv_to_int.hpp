@@ -29,6 +29,21 @@ public:
     void clear_axioms() { range_axioms_.clear(); bv_array_meta_.clear(); }
     bool saw_incomplete() const noexcept { return saw_incomplete_; }
 
+    const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& uint_cache() const noexcept {
+        return uint_cache_;
+    }
+    const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& arr_cache() const noexcept {
+        return arr_cache_;
+    }
+    Term* find_uint(Term* bv) const {
+        auto it = uint_cache_.find(bv);
+        return it == uint_cache_.end() ? nullptr : it->second;
+    }
+    Term* find_arr(Term* arr) const {
+        auto it = arr_cache_.find(arr);
+        return it == arr_cache_.end() ? nullptr : it->second;
+    }
+
     void push();
     void pop();
     void reset();
