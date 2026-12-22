@@ -568,13 +568,14 @@ bool project_lia_cube(Theory& th,
                 LinearConstraint nc = cns[i];
                 Rational ci = nc.expr.coeff_of(y);
                 if (!ci.is_zero()) {
-                    // Scale nc by `a` so `a * y` can be replaced cleanly by `rest`.
+                    // Scale nc by `a` so `a * ci * y` becomes `ci * (a * y) = ci * rest`.
                     Rational a_r = Rational::value_of(a);
+                    nc.expr.coeffs.erase(y);
                     nc.expr.scale(a_r);
                     if (nc.tag == LinearConstraint::POS_DIV || nc.tag == LinearConstraint::NEG_DIV) {
                         nc.divisor = nc.divisor * a;
                     }
-                    nc.expr.substitute(y, rest);
+                    nc.expr.add_scaled(rest, ci);
                 }
                 if (!nc.expr.is_const()) next.push_back(std::move(nc));
             }

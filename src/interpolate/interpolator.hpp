@@ -48,6 +48,7 @@ private:
     Term* interpolate_la_lemma(const Clause* cls, int cut_start, int cut_end, bool& out_mixed);
     Term* interpolate_cc_lemma(const Clause* cls, int cut_start, int cut_end, bool& out_mixed);
     Term* interpolate_array_lemma(const Clause* cls, const CCAnnotation* ann, int cut_start, int cut_end, bool& out_mixed);
+    int lookup_partition(const SourceAnnotation* sa) const;
 
     Theory& th_;
     const Clause* unsat_clause_;
@@ -55,6 +56,7 @@ private:
     int num_parts_;
     std::vector<int> start_of_subtree_;
     std::vector<Term*> part_formulas_;
+    std::unordered_map<Term*, int, TermPtrHash, TermPtrEq> part_formula_map_;
 
     // Precomputed symbol occurrence bitmasks/sets per partition
     std::vector<std::unordered_set<FunctionSymbol*>> part_syms_;

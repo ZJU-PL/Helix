@@ -1824,7 +1824,7 @@ bool HELIX_API Helix_is_numeral_ast(Helix_context c, Helix_ast a) {
     if (!a || to_ast_ref(a)->kind != ast_kind_tag::Term) return false;
     Term* t = to_ast_ref(a)->term;
     while (t && t->is_annotated()) t = t->as_annot()->subterm();
-    return t && t->is_constant();
+    return t && t->is_constant() && !t->as_const()->is_string();
 }
 
 bool HELIX_API Helix_is_app(Helix_context c, Helix_ast a) {

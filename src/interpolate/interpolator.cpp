@@ -37,9 +37,22 @@ Interpolator::Interpolator(Theory& theory, const Clause* unsat_clause,
       start_of_subtree_(start_of_subtree.begin(), start_of_subtree.end()),
       part_formulas_(partition_formulas.begin(), partition_formulas.end()),
       part_syms_(num_partitions) {
-    // Seed symbol sets from explicit partition formulas (covers unused shared symbols & mixed-cut projection)
+    // Seed symbol sets and unnamed-formula fallback map from explicit partition formulas
+    // (covers unused shared symbols, mixed-cut projection, and unnamed API assertions).
     for (int i = 0; i < num_parts_ && i < static_cast<int>(part_formulas_.size()); ++i) {
-        if (part_formulas_[i]) collect_symbols(part_formulas_[i], part_syms_[i]);
+        if (!part_formulas_[i]) continue;
+        collect_symbols(part_formulas_[i], part_syms_[i]);
+        std::vector<Term*> stk{part_formulas_[i]};
+        while (!stk.empty()) {
+            Term* node = stk.back();
+            stk.pop_back();
+            if (!node) continue;
+            Term* bare = strip_annotations(node);
+            part_formula_map_.emplace(bare, i);
+            if (bare->is_application() && bare->as_app()->function()->name() == smtlib::AND) {
+                for (Term* p : bare->as_app()->parameters()) stk.push_back(p);
+            }
+        }
     }
     // Walk proof DAG to gather uninterpreted symbols per partition from asserted leaves
     std::unordered_set<const Clause*> visited;
@@ -49,11 +62,7 @@ Interpolator::Interpolator(Theory& theory, const Clause* unsat_clause,
         const Clause* c = st.back();
         st.pop_back();
         if (!c || !visited.insert(c).second) continue;
-        int pid = -1;
-        if (c->source_annot) {
-            auto it = part_map_.find(c->source_annot->name());
-            if (it != part_map_.end()) pid = it->second;
-        }
+        int pid = lookup_partition(c->source_annot);
         const ProofNode* pn = c->proof();
         if (!pn || pn->is_leaf()) {
             bool use_part_formula = (pid >= 0 && pid < static_cast<int>(part_formulas_.size()) && part_formulas_[pid] != nullptr);
@@ -71,12 +80,12 @@ Interpolator::Interpolator(Theory& theory, const Clause* unsat_clause,
                 const auto* leaf = static_cast<const LeafNode*>(pn);
                 if (leaf->leaf_kind() == LeafNode::ASSERTED && leaf->annotation() && leaf->annotation()->is_source()) {
                     const auto* sa = static_cast<const SourceAnnotation*>(leaf->annotation());
-                    auto it = part_map_.find(sa->name());
-                    if (it != part_map_.end() && it->second >= 0 && it->second < num_parts_) {
-                        bool has_pf = (it->second < static_cast<int>(part_formulas_.size()) && part_formulas_[it->second] != nullptr);
-                        if (sa->orig_formula()) collect_symbols(sa->orig_formula(), part_syms_[it->second]);
+                    int spid = lookup_partition(sa);
+                    if (spid >= 0 && spid < num_parts_) {
+                        bool has_pf = (spid < static_cast<int>(part_formulas_.size()) && part_formulas_[spid] != nullptr);
+                        if (sa->orig_formula()) collect_symbols(sa->orig_formula(), part_syms_[spid]);
                         if (!has_pf) {
-                            for (Literal l : leaf->literals()) collect_symbols(l.get_smt_formula(th_), part_syms_[it->second]);
+                            for (Literal l : leaf->literals()) collect_symbols(l.get_smt_formula(th_), part_syms_[spid]);
                         }
                     }
                 }
@@ -87,6 +96,20 @@ Interpolator::Interpolator(Theory& theory, const Clause* unsat_clause,
             for (const auto& step : res->steps()) st.push_back(step.secondary);
         }
     }
+}
+
+int Interpolator::lookup_partition(const SourceAnnotation* sa) const {
+    if (!sa) return -1;
+    if (!sa->name().empty()) {
+        if (auto it = part_map_.find(sa->name()); it != part_map_.end()) return it->second;
+    }
+    if (sa->orig_formula()) {
+        if (auto it = part_formula_map_.find(strip_annotations(sa->orig_formula()));
+            it != part_formula_map_.end()) {
+            return it->second;
+        }
+    }
+    return -1;
 }
 
 Interpolator::Color Interpolator::classify_symbol(FunctionSymbol* fn, int cut_start, int cut_end) const {
@@ -330,18 +353,12 @@ Term* Interpolator::interpolate_array_lemma(const Clause* cls, const CCAnnotatio
 
 Term* Interpolator::interpolate_leaf(const Clause* cls, int cut_start, int cut_end, bool& out_mixed) {
     // Determine if leaf is an asserted clause in A or B
-    int pid = -1;
-    if (cls->source_annot) {
-        auto it = part_map_.find(cls->source_annot->name());
-        if (it != part_map_.end()) pid = it->second;
-    }
+    int pid = lookup_partition(cls->source_annot);
     const ProofNode* pn = cls->proof();
     if (pid < 0 && pn && pn->is_leaf()) {
         const auto* leaf = static_cast<const LeafNode*>(pn);
         if (leaf->leaf_kind() == LeafNode::ASSERTED && leaf->annotation() && leaf->annotation()->is_source()) {
-            const auto* sa = static_cast<const SourceAnnotation*>(leaf->annotation());
-            auto it = part_map_.find(sa->name());
-            if (it != part_map_.end()) pid = it->second;
+            pid = lookup_partition(static_cast<const SourceAnnotation*>(leaf->annotation()));
         }
     }
     if (pid >= 0) {

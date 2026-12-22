@@ -1156,6 +1156,21 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
                 }
             }
         }
+        // Wrong-constructor selector application is uninterpreted in SMT-LIB;
+        // recover its assigned value from the congruence closure / linear solver.
+        if (CCTerm* ct = cc_.get_cc_term(app)) {
+            return get_class_value(ct->rep());
+        }
+        if (app->sort()->is_numeric_sort() && linar_.has_var(app)) {
+            return normalize_constant(th_, th_.constant(linar_.get_model_value(app), app->sort()));
+        }
+        for (CCTerm* t : cc_.all_terms()) {
+            if (!t->is_app()) continue;
+            CCAppTerm* ca = t->as_app();
+            if (ca->func() == fn && ca->num_args() == 1 && get_class_value(ca->args()[0]->rep()) == dv) {
+                return get_class_value(ca->rep());
+            }
+        }
         return get_default_value(app->sort());
     }
     if (fn->is_tester() && !fn->indices().empty()) {
