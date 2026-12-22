@@ -1227,6 +1227,34 @@ void test_campaign_regressions() {
         }
     }
 
+    // 19. Bug #29: Nested quantifier trigger chain with many CC merges must not blow up quadratically
+    {
+        helix::context c;
+        helix::sort U = c.uninterpreted_sort("U_b29");
+        helix::func_decl f = c.function("f29", U, U);
+        helix::func_decl g = c.function("g29", U, U);
+        helix::expr x = c.constant("x29", U);
+        helix::solver s(c, "UF");
+        helix::params p(c);
+        p.set("timeout", 2000u);
+        s.set(p);
+        s.add(helix::forall(x, f(g(x)) == g(x)));
+        std::vector<helix::expr> cs;
+        for (int i = 0; i < 40; ++i) {
+            cs.push_back(c.constant(("c29_" + std::to_string(i)).c_str(), U));
+        }
+        s.push();
+        for (int i = 0; i < 39; ++i) {
+            s.add(g(cs[i]) == g(cs[i + 1]));
+            s.add(f(g(cs[i])) == f(g(cs[i + 1])));
+        }
+        s.add(f(g(cs[0])) != g(cs[39]));
+        check(s.check() == helix::unsat, "Bug #29 nested trigger chain unsat quickly");
+        s.pop();
+        s.add(f(g(cs[0])) == g(cs[0]));
+        check(s.check() != helix::unsat, "Bug #29 after pop remains non-unsat");
+    }
+
     std::cout << "[PASS] test_campaign_regressions\n";
 }
 

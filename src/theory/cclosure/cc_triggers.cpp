@@ -81,25 +81,30 @@ void CCTriggerNetwork::flush_callbacks(
     const std::vector<std::pair<uint32_t, CCAppTerm*>>& pending_rev,
     const std::vector<std::pair<uint32_t, CCAppTerm*>>& pending_cong,
     const std::vector<uint32_t>& pending_cmp) {
+    DPLLEngine& eng = cc_.engine();
     for (auto [tid, app] : pending_find) {
+        if (eng.is_termination_requested()) return;
         if (tid < find_triggers_.size() && find_triggers_[tid].cb) {
             ++stats_.activations;
             find_triggers_[tid].cb(app);
         }
     }
     for (auto [tid, app] : pending_rev) {
+        if (eng.is_termination_requested()) return;
         if (tid < rev_triggers_.size() && rev_triggers_[tid].cb) {
             ++stats_.activations;
             rev_triggers_[tid].cb(app);
         }
     }
     for (auto [cid, app] : pending_cong) {
+        if (eng.is_termination_requested()) return;
         if (cid < cong_triggers_.size() && cong_triggers_[cid].cb) {
             ++stats_.activations;
             cong_triggers_[cid].cb(app);
         }
     }
     for (uint32_t cid : pending_cmp) {
+        if (eng.is_termination_requested()) return;
         if (cid < compare_triggers_.size() && compare_triggers_[cid].cb) {
             ++stats_.activations;
             compare_triggers_[cid].cb();
@@ -305,6 +310,9 @@ void CCTriggerNetwork::on_merge(CCTerm* old_rep, CCTerm* new_rep) {
     std::vector<uint32_t> pending_cmp;
 
     // 1. ReverseTriggerTrigger merge: move active (master, offset) buckets from old_rep into new_rep.
+    DPLLEngine& eng = cc_.engine();
+    bool stop = eng.is_termination_requested();
+    uint32_t pair_checks = 0;
     if (auto oit = rep_rev_keys_.find(oid); oit != rep_rev_keys_.end()) {
         // Copy tag list because inserting into rep_rev_keys_ could rehash the outer map.
         std::vector<BucketTag> tags = oit->second;
@@ -329,14 +337,28 @@ void CCTriggerNetwork::on_merge(CCTerm* old_rep, CCTerm* new_rep) {
             const uint32_t dst_old_apps = static_cast<uint32_t>(dst.apps.size());
 
             // Cross-activate old triggers x new apps, and new triggers x old apps
-            for (uint32_t tid : old_trigs) {
-                for (uint32_t ai = 0; ai < dst_old_apps; ++ai) {
-                    fire_rev_pair(tid, dst.apps[ai], pending_rev);
+            if (!stop) {
+                for (uint32_t tid : old_trigs) {
+                    for (uint32_t ai = 0; ai < dst_old_apps; ++ai) {
+                        if ((++pair_checks & 1023u) == 0 && eng.is_termination_requested()) {
+                            stop = true;
+                            break;
+                        }
+                        fire_rev_pair(tid, dst.apps[ai], pending_rev);
+                    }
+                    if (stop) break;
                 }
             }
-            for (uint32_t ti = 0; ti < dst_old_trigs; ++ti) {
-                for (CCAppTerm* app : old_apps) {
-                    fire_rev_pair(dst.triggers[ti], app, pending_rev);
+            if (!stop) {
+                for (uint32_t ti = 0; ti < dst_old_trigs; ++ti) {
+                    for (CCAppTerm* app : old_apps) {
+                        if ((++pair_checks & 1023u) == 0 && eng.is_termination_requested()) {
+                            stop = true;
+                            break;
+                        }
+                        fire_rev_pair(dst.triggers[ti], app, pending_rev);
+                    }
+                    if (stop) break;
                 }
             }
 

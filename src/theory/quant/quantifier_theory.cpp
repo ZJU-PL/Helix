@@ -99,12 +99,25 @@ void QuantifierTheory::index_trigger_watchers(size_t qidx, bool register_in_net)
                             FunctionSymbol* gfn = pt->as_app()->function();
                             if (gfn->is_uninterpreted() || gfn->is_constructor() || gfn->is_selector() || gfn->is_tester()) {
                                 tn->add_find_trigger(gfn, [this, qidx, fn, pi, mark_dirty_app](CCAppTerm* g_app) {
-                                    if (!g_app || qidx >= quants_.size()) return;
+                                    if (!g_app || qidx >= quants_.size() || engine_.is_termination_requested()) return;
+                                    uint64_t grp = (static_cast<uint64_t>(qidx) << 24) ^
+                                                   (reinterpret_cast<uintptr_t>(fn) & 0xfffffULL) ^
+                                                   (static_cast<uint64_t>(pi) << 20);
+                                    uint32_t& cnt = dyn_rev_counts_[grp];
+                                    constexpr uint32_t kMaxDynRevPerSlot = 16;
+                                    if (cnt > kMaxDynRevPerSlot) return;
+                                    uint32_t rep_id = g_app->rep() ? g_app->rep()->id() : g_app->id();
                                     uint64_t dk = (static_cast<uint64_t>(qidx) << 40) ^
-                                                  (static_cast<uint64_t>(g_app->id()) << 12) ^
+                                                  (static_cast<uint64_t>(rep_id) << 12) ^
                                                   (reinterpret_cast<uintptr_t>(fn) & 0xfffULL) ^
                                                   (static_cast<uint64_t>(pi) << 4);
                                     if (!dyn_rev_seen_.insert(dk).second) return;
+                                    if (++cnt > kMaxDynRevPerSlot) {
+                                        // Upgrade to a single FindTrigger(fn) (exact superset for mark_dirty_app)
+                                        // to avoid quadratic ReverseTrigger bucket blowup on large CC merges.
+                                        cc_.trigger_network().add_find_trigger(fn, mark_dirty_app);
+                                        return;
+                                    }
                                     cc_.trigger_network().add_reverse_trigger(fn, pi, g_app, Rational::zero(), mark_dirty_app);
                                 });
                             }
@@ -2142,6 +2155,7 @@ void QuantifierTheory::pop() {
     compare_trigger_quants_.clear();
     multi_pattern_quants_.clear();
     dyn_rev_seen_.clear();
+    dyn_rev_counts_.clear();
     dirty_quants_.clear();
     // Surviving level < pop quantifiers remain registered in CClosure::trigger_network().
     for (size_t i = 0; i < quants_.size(); ++i) index_trigger_watchers(i, false);

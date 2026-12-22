@@ -785,6 +785,26 @@ class TestContainersParsingPrinterAndUtils(unittest.TestCase):
             self.assertTrue(hx.is_true(m28.eval(a, True)))
             self.assertTrue(hx.is_true(m28_2.eval(a.translate(cb28_2), True)))
 
+        # Bug #29: Nested quantifier trigger chain + large CC merges + push/pop must stay fast
+        cb29 = hx.Context()
+        U29 = hx.DeclareSort("U_b29", cb29)
+        f29 = hx.Function("f29", U29, U29)
+        g29 = hx.Function("g29", U29, U29)
+        x29 = hx.Const("x29", U29)
+        sb29 = hx.SolverFor("UF", ctx=cb29)
+        sb29.set(timeout=2000)
+        sb29.add(hx.ForAll([x29], f29(g29(x29)) == g29(x29)))
+        cs29 = [hx.Const(f"c29_{i}", U29) for i in range(40)]
+        sb29.push()
+        for i in range(39):
+            sb29.add(g29(cs29[i]) == g29(cs29[i + 1]))
+            sb29.add(f29(g29(cs29[i])) == f29(g29(cs29[i + 1])))
+        sb29.add(f29(g29(cs29[0])) != g29(cs29[39]))
+        self.assertEqual(sb29.check(), hx.unsat)
+        sb29.pop()
+        sb29.add(f29(g29(cs29[0])) == g29(cs29[0]))
+        self.assertNotEqual(sb29.check(), hx.unsat)
+
 
 if __name__ == "__main__":
     unittest.main()

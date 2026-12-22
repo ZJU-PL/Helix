@@ -532,6 +532,10 @@ Clause* CClosure::process_merge_queue() {
     if (sig_dirty_) rebuild_signature_table();
     size_t head = 0;
     while (head < merge_queue_.size()) {
+        if ((head & 255u) == 0 && engine_.is_termination_requested()) {
+            merge_queue_.clear();
+            return nullptr;
+        }
         PendingMerge pm = std::move(merge_queue_[head++]);
         if (Clause* conflict = do_merge(pm)) {
             merge_queue_.clear();

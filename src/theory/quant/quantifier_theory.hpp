@@ -164,6 +164,7 @@ private:
     std::unordered_set<size_t> compare_trigger_quants_;
     std::unordered_set<size_t> multi_pattern_quants_;
     std::unordered_set<uint64_t> dyn_rev_seen_;
+    std::unordered_map<uint64_t, uint32_t> dyn_rev_counts_;
     std::unordered_set<size_t> dirty_quants_;
     size_t last_fc_trail_size_ = 0;
     size_t last_fc_atoms_size_ = 0;
