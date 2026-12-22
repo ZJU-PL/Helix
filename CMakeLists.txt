@@ -25,9 +25,15 @@ option(HELIX_FORCE_BUNDLED_CMS "Always download and build bundled CryptoMiniSat 
 option(HELIX_BUILD_CLI "Build the helix CLI executable" ON)
 option(HELIX_BUILD_PROOFCHECK "Build the helix_proofcheck standalone proof checker" ON)
 option(HELIX_BUILD_C_API "Build the Z3-style C API library (Helix::api)" ON)
-option(HELIX_BUILD_SHARED "Build the shared library target (libhelix)" OFF)
+option(HELIX_BUILD_SHARED "Build the shared library target (libhelix)" ON)
+option(HELIX_BUILD_PYTHON "Enable the Z3-style Python API (requires HELIX_BUILD_SHARED)" ON)
 option(HELIX_BUILD_TESTS "Build Helix unit tests" ${PROJECT_IS_TOP_LEVEL})
 option(HELIX_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+
+if(HELIX_BUILD_PYTHON AND NOT HELIX_BUILD_SHARED)
+    message(STATUS "Helix: HELIX_BUILD_PYTHON=ON enables HELIX_BUILD_SHARED=ON")
+    set(HELIX_BUILD_SHARED ON CACHE BOOL "Build the shared library target (libhelix)" FORCE)
+endif()
 
 # Export compile_commands.json for clangd/IDEs when top-level
 if(PROJECT_IS_TOP_LEVEL AND NOT DEFINED CMAKE_EXPORT_COMPILE_COMMANDS)

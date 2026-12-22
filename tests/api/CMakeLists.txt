@@ -28,3 +28,22 @@ add_helix_cpp_api_test(helix_test_cpp_api_parity_r4  helix.cpp_api_parity_r4  te
 add_helix_cpp_api_test(helix_test_api_edge_cases     helix.api_edge_cases     test_api_edge_cases.cpp)
 add_helix_cpp_api_test(helix_test_api_parity_r6      helix.api_parity_r6      test_api_parity_r6.cpp)
 add_helix_cpp_api_test(helix_test_api_parity_r7      helix.api_parity_r7      test_api_parity_r7.cpp)
+
+if(HELIX_BUILD_PYTHON AND TARGET helix_shared AND NOT HELIX_ENABLE_ASAN)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_FOUND)
+        file(GLOB HELIX_PYTHON_API_TESTS "${CMAKE_CURRENT_SOURCE_DIR}/test_python_api*.py")
+        if(HELIX_PYTHON_API_TESTS)
+            add_test(NAME helix.python_api
+                COMMAND "${Python3_EXECUTABLE}" -m unittest discover
+                        -s "${CMAKE_CURRENT_SOURCE_DIR}"
+                        -p "test_python_api*.py"
+                        -v
+            )
+            set_tests_properties(helix.python_api PROPERTIES
+                LABELS "api;python"
+                ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python;HELIX_LIBRARY_PATH=$<TARGET_FILE:helix_shared>"
+            )
+        endif()
+    endif()
+endif()

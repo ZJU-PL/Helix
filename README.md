@@ -42,7 +42,10 @@ Custom dependency prefixes can be passed via `GMP_ROOT` and `CADICAL_ROOT` (eith
 | `HELIX_USE_CMS` | `ON` | Enable optional CryptoMiniSat SAT backend if found |
 | `HELIX_BUILD_CLI` | `ON` | Build `helix` CLI |
 | `HELIX_BUILD_PROOFCHECK` | `ON` | Build `helix_proofcheck` standalone proof checker |
-| `HELIX_BUILD_TESTS` | `ON` (top-level) | Build `helix_tests` and register CTest |
+| `HELIX_BUILD_C_API` | `ON` | Build static C API library (`Helix::api`) |
+| `HELIX_BUILD_SHARED` | `ON` | Build shared library (`libhelix`) for C/Python FFI |
+| `HELIX_BUILD_PYTHON` | `ON` | Enable Python API bindings and Python API CTest |
+| `HELIX_BUILD_TESTS` | `ON` (top-level) | Build unit/API tests and register CTest |
 | `HELIX_WARNINGS_AS_ERRORS` | `OFF` | Treat compiler warnings as errors |
 
 ## Usage
@@ -53,14 +56,43 @@ Custom dependency prefixes can be passed via `GMP_ROOT` and `CADICAL_ROOT` (eith
 ./build/release/src/helix_proofcheck --resolute --no-oracle proof.res
 ```
 
+### Python API (Z3-compatible)
+
+Build `libhelix` (enabled by default in Release), then import `helix` from `python/` (or install via `pip install -e python`):
+
+```python
+import helix as hx
+
+x, y = hx.Ints("x y")
+s = hx.Solver()
+s.add(x > 0, y == 2 * x + 1, y < 10)
+assert s.check() == hx.sat
+print(s.model())  # e.g. [x = 1, y = 3]
+
+# Craig interpolation (sequence and tree)
+ctx = hx.Context(produce_interpolants=True)
+a, b = hx.Ints("a b", ctx)
+p1, p2 = hx.Bools("p1 p2", ctx)
+si = hx.Solver(ctx=ctx)
+si.assert_and_track(hx.And(a >= 10, b == a + 1), p1)
+si.assert_and_track(b <= 5, p2)
+assert si.check() == hx.unsat
+print(si.interpolants([p1, p2]))
+```
+
+Set `HELIX_LIBRARY_PATH` if `libhelix.{dylib,so,dll}` is placed outside the standard build directories.
+
 ## Repository Layout
 
 ```text
 CMakeLists.txt       Root Modern CMake configuration & package export
 CMakePresets.json    release / debug / asan presets
 cmake/               FindGMP, FindCaDiCaL, CompilerWarnings, HelixConfig
-src/                 Core library (Helix::core), CLI (helix), proof checker
-tests/               Unit tests (unit/) and SMT-LIB 2 regressions (regress/)
+include/helix/       C API (helix.h, helix_api.h) and C++ API (helix++.h)
+python/helix/        Z3-compatible Python API (ctypes over libhelix)
+scripts/             Code generation scripts (gen_python_api.py)
+src/                 Core library (Helix::core), C API (Helix::api / libhelix), CLI, proof checker
+tests/               Unit tests (unit/), C/C++/Python API tests (api/), SMT-LIB 2 regressions (regress/)
 docs/                Architecture notes
 ```
 

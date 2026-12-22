@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "helix-solver"
+version = "0.1.0"
+description = "Python API for the Helix SMT solver (Z3-compatible interface with Craig interpolation and Resolute proofs)"
+readme = "../README.md"
+license = { text = "LGPL-3.0-or-later" }
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["helix*"]

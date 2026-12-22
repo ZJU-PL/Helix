@@ -6,6 +6,7 @@ build/
 build-*/
 CMakeUserPresets.json
 
+.coverage
 *.plist
 
 # Editor / OS
@@ -18,5 +19,7 @@ compile_commands.json
 # Python / fuzz artifacts
 __pycache__/
 *.pyc
+.pytest_cache/
+.coverage
 fuzz_100k_bugs/
 *.log
