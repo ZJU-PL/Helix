@@ -81,6 +81,9 @@ Helix_ast mk_indexed_unary_bv(Helix_context c, const char* op, unsigned idx0, He
 
 Helix_decl_kind classify_decl(FunctionSymbol* f) {
     if (!f) return HELIX_OP_INTERNAL;
+    if ((f->flags() & FunctionSymbol::NUMERALDECL) != 0) {
+        return f->return_sort()->is_bitvec_sort() ? HELIX_OP_BNUM : HELIX_OP_ANUM;
+    }
     if (f->is_constructor()) return HELIX_OP_DT_CONSTRUCTOR;
     if (f->is_tester()) return HELIX_OP_DT_RECOGNISER;
     if (f->is_selector()) return HELIX_OP_DT_ACCESSOR;
@@ -1865,10 +1868,16 @@ bool HELIX_API Helix_is_numeral_ast(Helix_context c, Helix_ast a) {
     return t && t->is_constant() && !t->as_const()->is_string();
 }
 
+bool is_numeral_term(Term* t) noexcept {
+    while (t && t->is_annotated()) t = t->as_annot()->subterm();
+    return t && t->is_constant() && !t->as_const()->is_string();
+}
+
 bool HELIX_API Helix_is_app(Helix_context c, Helix_ast a) {
     HELIX_RESET_ERR_RET(c, false);
     if (!a || to_ast_ref(a)->kind != ast_kind_tag::Term) return false;
-    return to_ast_ref(a)->term->is_application();
+    Term* t = to_ast_ref(a)->term;
+    return t && (t->is_application() || is_numeral_term(t));
 }
 
 bool HELIX_API Helix_is_eq_ast(Helix_context c, Helix_ast t1, Helix_ast t2) {
@@ -2043,7 +2052,7 @@ bool HELIX_API Helix_is_well_sorted(Helix_context c, Helix_ast t) {
 Helix_app HELIX_API Helix_to_app(Helix_context c, Helix_ast a) {
     HELIX_RESET_ERR_RET(c, nullptr);
     Term* t = get_term(c, a);
-    if (!t || !t->is_application()) {
+    if (!t || !(t->is_application() || (t->is_constant() && !t->as_const()->is_string()))) {
         to_ctx(c)->set_error(HELIX_INVALID_ARG, "AST is not an application");
         return nullptr;
     }
@@ -2060,11 +2069,26 @@ Helix_func_decl HELIX_API Helix_get_app_decl(Helix_context c, Helix_app a) {
     HELIX_RESET_ERR_RET(c, nullptr);
     HELIX_API_TRY
         Term* t = get_term(c, Helix_app_to_ast(c, a));
-        if (!t || !t->is_application()) {
-            to_ctx(c)->set_error(HELIX_INVALID_ARG, "AST is not an application");
-            return nullptr;
+        if (!t) return nullptr;
+        if (t->is_application()) {
+            return of_fun_ref(to_ctx(c)->wrap_fun(t->as_app()->function()));
         }
-        return of_fun_ref(to_ctx(c)->wrap_fun(t->as_app()->function()));
+        if (t->is_constant() && !t->as_const()->is_string()) {
+            Theory& th = to_ctx(c)->theory();
+            Sort* s = t->sort();
+            std::string_view nm = s->is_bitvec_sort() ? "bv" : (s->is_real_sort() ? "Real" : "Int");
+            std::string wbuf;
+            std::vector<std::string_view> idxs;
+            if (s->is_bitvec_sort()) {
+                wbuf = std::to_string(s->bitvec_width());
+                idxs.push_back(wbuf);
+            }
+            FunctionSymbol* nf = th.get_or_create_instantiated_fun(
+                nm, idxs, {}, s, FunctionSymbol::INTERNAL | FunctionSymbol::NUMERALDECL);
+            return of_fun_ref(to_ctx(c)->wrap_fun(nf));
+        }
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "AST is not an application");
+        return nullptr;
     HELIX_API_CATCH(c, nullptr)
 }
 
@@ -2079,7 +2103,13 @@ Helix_ast HELIX_API Helix_get_app_arg(Helix_context c, Helix_app a, unsigned i) 
     HELIX_RESET_ERR_RET(c, nullptr);
     HELIX_API_TRY
         Term* t = get_term(c, Helix_app_to_ast(c, a));
-        if (!t || !t->is_application()) return nullptr;
+        if (!t) return nullptr;
+        if (!t->is_application()) {
+            if (t->is_constant() && !t->as_const()->is_string()) {
+                to_ctx(c)->set_error(HELIX_IOB, "app arg index out of bounds");
+            }
+            return nullptr;
+        }
         if (i >= t->as_app()->num_params()) {
             to_ctx(c)->set_error(HELIX_IOB, "app arg index out of bounds");
             return nullptr;
@@ -2152,12 +2182,14 @@ unsigned HELIX_API Helix_get_quantifier_num_patterns(Helix_context c, Helix_ast 
     Term* t = get_term(c, a);
     if (!t || !t->is_quantified()) return 0;
     Term* body = t->as_quant()->subformula();
-    if (!body->is_annotated()) return 0;
     unsigned cnt = 0;
-    for (const auto& ann : body->as_annot()->annotations()) {
-        if (ann.key == smtlib::PATTERN && std::holds_alternative<std::vector<Term*>>(ann.value)) {
-            ++cnt;
+    while (body && body->is_annotated()) {
+        for (const auto& ann : body->as_annot()->annotations()) {
+            if (ann.key == smtlib::PATTERN && std::holds_alternative<std::vector<Term*>>(ann.value)) {
+                ++cnt;
+            }
         }
+        body = body->as_annot()->subterm();
     }
     return cnt;
 }
@@ -2168,8 +2200,8 @@ Helix_pattern HELIX_API Helix_get_quantifier_pattern_ast(Helix_context c, Helix_
         Term* t = get_term(c, a);
         if (!t || !t->is_quantified()) return nullptr;
         Term* body = t->as_quant()->subformula();
-        if (body->is_annotated()) {
-            unsigned idx = 0;
+        unsigned idx = 0;
+        while (body && body->is_annotated()) {
             for (const auto& ann : body->as_annot()->annotations()) {
                 if (ann.key == smtlib::PATTERN && std::holds_alternative<std::vector<Term*>>(ann.value)) {
                     if (idx == i) {
@@ -2178,6 +2210,7 @@ Helix_pattern HELIX_API Helix_get_quantifier_pattern_ast(Helix_context c, Helix_
                     ++idx;
                 }
             }
+            body = body->as_annot()->subterm();
         }
         to_ctx(c)->set_error(HELIX_IOB, "quantifier pattern index out of bounds");
         return nullptr;
@@ -2208,6 +2241,13 @@ Helix_ast HELIX_API Helix_update_term(Helix_context c, Helix_ast a,
         Theory& th = ctx->theory();
         Term* t = get_term(c, a);
         if (!t) return nullptr;
+        if (t->is_constant() && !t->as_const()->is_string()) {
+            if (num_args != 0) {
+                ctx->set_error(HELIX_INVALID_ARG, "update_term arg count mismatch");
+                return nullptr;
+            }
+            return a;
+        }
         if (t->is_application()) {
             auto* app = t->as_app();
             if (num_args != app->num_params()) {
@@ -2221,7 +2261,19 @@ Helix_ast HELIX_API Helix_update_term(Helix_context c, Helix_ast a,
                 if (!nt) return nullptr;
                 ts.push_back(nt);
             }
-            return of_ast_ref(ctx->wrap_term(th.term(app->function(), ts)));
+            FunctionSymbol* fn = app->function();
+            std::string_view fname = fn->name();
+            if (fname == smtlib::EQUALS || fname == smtlib::DISTINCT || fname == smtlib::ITE ||
+                fname == smtlib::SELECT || fname == smtlib::STORE) {
+                return of_ast_ref(ctx->wrap_term(th.term(fname, ts)));
+            }
+            for (unsigned i = 0; i < num_args; ++i) {
+                if (!ts[i]->sort()->real_sort()->equals_sort(fn->param_sorts()[i]->real_sort())) {
+                    ctx->set_error(HELIX_SORT_ERROR, "update_term argument sort mismatch");
+                    return nullptr;
+                }
+            }
+            return of_ast_ref(ctx->wrap_term(th.term(fn, ts)));
         }
         if (t->is_quantified()) {
             if (num_args != 1) {

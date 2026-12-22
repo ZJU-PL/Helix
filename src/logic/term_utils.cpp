@@ -196,12 +196,23 @@ Term* subst_impl(Theory& theory, Term* root,
 
     struct Work {
         Term* t;
-        enum State : uint8_t { Enter, AfterLetVals, ExitLet, ExitBinder, ExitApp, ExitAnnot, ExitMatch } state;
+        enum State : uint8_t {
+            Enter,
+            AfterLetVals,
+            ExitLet,
+            ExitBinder,
+            ExitApp,
+            ExitAnnot,
+            EnterMatchCase,
+            ExitMatchCase,
+            ExitMatch
+        } state;
         size_t saved_idx;
     };
     std::vector<Work> st;
     std::vector<Term*> result_stack;
     std::vector<std::vector<TermVariable*>> binder_vars_stack;
+    std::vector<std::vector<TermVariable*>> finished_match_vars;
     auto push_binder_scope = [&](std::span<TermVariable* const> bvars, Term* body) {
         std::unordered_set<TermVariable*> shadowed(bvars.begin(), bvars.end());
         std::unordered_set<TermVariable*> forbidden;
@@ -311,8 +322,7 @@ Term* subst_impl(Theory& theory, Term* root,
                         auto* mt = t->as_match();
                         st.push_back({t, Work::ExitMatch, result_stack.size()});
                         for (size_t i = mt->cases().size(); i > 0; --i) {
-                            // Push case body (note: simplified shadowing check)
-                            st.push_back({mt->cases()[i - 1].body, Work::Enter, 0});
+                            st.push_back({t, Work::EnterMatchCase, i - 1});
                         }
                         st.push_back({mt->data_term(), Work::Enter, 0});
                         break;
@@ -392,10 +402,26 @@ Term* subst_impl(Theory& theory, Term* root,
                 result_stack.push_back(res);
                 break;
             }
+            case Work::EnterMatchCase: {
+                auto* mt = t->as_match();
+                const auto& mc = mt->cases()[w.saved_idx];
+                push_binder_scope(mc.vars, mc.body);
+                st.push_back({t, Work::ExitMatchCase, w.saved_idx});
+                st.push_back({mc.body, Work::Enter, 0});
+                break;
+            }
+            case Work::ExitMatchCase: {
+                scopes.pop_back();
+                memo_stack.pop_back();
+                finished_match_vars.push_back(std::move(binder_vars_stack.back()));
+                binder_vars_stack.pop_back();
+                break;
+            }
             case Work::ExitMatch: {
                 auto* mt = t->as_match();
                 size_t nc = mt->cases().size();
                 size_t base = result_stack.size() - (nc + 1);
+                size_t mv_base = finished_match_vars.size() - nc;
                 Term* new_data = result_stack[base];
                 bool changed = (new_data != mt->data_term());
                 std::vector<MatchTerm::Case> new_cases(mt->cases().begin(), mt->cases().end());
@@ -405,8 +431,13 @@ Term* subst_impl(Theory& theory, Term* root,
                         changed = true;
                         new_cases[i].body = nb;
                     }
+                    if (!finished_match_vars[mv_base + i].empty()) {
+                        changed = true;
+                        new_cases[i].vars = std::move(finished_match_vars[mv_base + i]);
+                    }
                 }
                 result_stack.resize(base);
+                finished_match_vars.resize(mv_base);
                 Term* res = changed ? theory.match(new_data, new_cases) : t;
                 memo_stack.back()[t] = res;
                 result_stack.push_back(res);

@@ -1194,6 +1194,31 @@ Term* eval_snapshot(Theory& th, const model_ref& mr, Term* t, bool completion, b
     if (!t) { ok = false; return nullptr; }
     if (t->is_annotated()) return eval_snapshot(th, mr, t->as_annot()->subterm(), completion, ok);
     if (t->is_let()) return eval_snapshot(th, mr, formula_unlet(t), completion, ok);
+    if (t->is_match()) {
+        auto* mt = t->as_match();
+        Term* dv = eval_snapshot(th, mr, mt->data_term(), completion, ok);
+        if (!ok) return nullptr;
+        if (dv && dv->is_application() && dv->as_app()->function()->is_constructor()) {
+            auto* dapp = dv->as_app();
+            FunctionSymbol* dfn = dapp->function();
+            for (const auto& mc : mt->cases()) {
+                if (!mc.constructor) {
+                    std::unordered_map<TermVariable*, Term*> sub;
+                    if (!mc.vars.empty()) sub[mc.vars[0]] = dv;
+                    return eval_snapshot(th, mr, substitute_term(th, mc.body, sub), completion, ok);
+                }
+                if (mc.constructor->name() == dfn->name()) {
+                    std::unordered_map<TermVariable*, Term*> sub;
+                    for (size_t k = 0; k < mc.vars.size() && k < dapp->num_params(); ++k) {
+                        sub[mc.vars[k]] = dapp->param(k);
+                    }
+                    return eval_snapshot(th, mr, substitute_term(th, mc.body, sub), completion, ok);
+                }
+            }
+        }
+        ok = false;
+        return nullptr;
+    }
     if (t->is_constant()) return ModelBuilder::normalize_constant(th, t);
     if (!t->is_application()) { ok = false; return nullptr; }
     auto* app = t->as_app();
@@ -1918,12 +1943,13 @@ void HELIX_API Helix_func_interp_add_entry(Helix_context c, Helix_func_interp f,
                 ctx->set_error(HELIX_SORT_ERROR, "func_interp entry argument sort mismatch");
                 return;
             }
-            arg_terms.push_back(at);
+            arg_terms.push_back(ModelBuilder::normalize_constant(ctx->theory(), at));
         }
         if (!val->sort()->real_sort()->equals_sort(fi->fun->return_sort()->real_sort())) {
             ctx->set_error(HELIX_SORT_ERROR, "func_interp entry value sort mismatch");
             return;
         }
+        val = ModelBuilder::normalize_constant(ctx->theory(), val);
         if (fi->owner_mutated) *fi->owner_mutated = true;
         for (func_entry_ref* e : fi->entries) {
             if (e && e->args == arg_terms) {

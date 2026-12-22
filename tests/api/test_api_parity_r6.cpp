@@ -69,21 +69,37 @@ void test_parser_context_and_to_apps() {
     check(Helix_ast_vector_size(nc, nv) == 1, "non-RC parser_context parse");
     Helix_del_context(nc);
 
-    // to_apps helper
+    // to_apps helper (matches Z3: numerals are 0-arg apps; bound vars are not apps)
     helix::expr_vector ev(c);
     ev.push_back(c.int_const("ta"));
-    ev.push_back(c.int_const("tb"));
+    ev.push_back(c.int_val(5));
     auto apps = helix::to_apps(ev);
-    check(apps.size() == 2, "to_apps valid");
+    check(apps.size() == 2, "to_apps valid including numeral");
+    check(c.int_val(5).is_app() && c.int_val(5).is_const() && c.int_val(5).num_args() == 0 &&
+              c.int_val(5).decl().decl_kind() == HELIX_OP_ANUM,
+          "int numeral is 0-arg ANUM app");
+    check(c.real_val(1, 2).is_app() && c.real_val(1, 2).is_const() && c.real_val(1, 2).num_args() == 0 &&
+              c.real_val(1, 2).decl().decl_kind() == HELIX_OP_ANUM,
+          "real numeral is 0-arg ANUM app");
+    check(c.bv_val(5u, 8).is_app() && c.bv_val(5u, 8).decl().decl_kind() == HELIX_OP_BNUM &&
+              c.bv_val(5u, 8).decl().num_parameters() == 1 &&
+              c.bv_val(5u, 8).decl()[0].get_int() == 8,
+          "bv numeral is 0-arg BNUM app");
+    c.set_enable_exceptions(false);
+    check(Helix_get_app_arg(c, Helix_to_app(c, c.int_val(5)), 0) == nullptr &&
+              Helix_get_error_code(c) == HELIX_IOB,
+          "numeral app arg(0) sets HELIX_IOB");
+    Helix_context_reset_error_code(c);
+    c.set_enable_exceptions(true);
     helix::expr_vector bad(c);
-    bad.push_back(c.int_val(5));
+    bad.push_back(c.variable(0, I));
     bool threw = false;
     try {
         (void)helix::to_apps(bad);
     } catch (const helix::exception&) {
         threw = true;
     }
-    check(threw, "to_apps throws on non-app numeral");
+    check(threw, "to_apps throws on bound variable");
     std::cout << "[PASS] test_parser_context_and_to_apps\n";
 }
 
@@ -229,12 +245,197 @@ void test_const_array_chain_and_diophantine_regressions() {
     std::cout << "[PASS] test_const_array_chain_and_diophantine_regressions\n";
 }
 
+void test_wave3_regressions() {
+    // 1. Translator match/lambda variable shadowing & parametric DT sort-var shadowing
+    {
+        auto tb = std::make_unique<helix::context>();
+        std::unique_ptr<helix::expr_vector> pb;
+        std::unique_ptr<helix::expr_vector> cb;
+        std::unique_ptr<helix::expr_vector> lb;
+        std::unique_ptr<helix::expr_vector> db;
+        {
+            helix::context ta;
+            auto ps = ta.parse_string(
+                "(declare-datatypes ((Opt 0)) (((None) (Some (val Int)))))"
+                "(declare-const o Opt)"
+                "(assert (= o (Some 5)))"
+                "(assert (= (let ((x 10)) (+ (match o ((None x) ((Some x) x))) x)) 15))");
+            pb = std::make_unique<helix::expr_vector>(*tb, ps);
+
+            // Capture-avoidance check: negation of valid forall must be unsat
+            auto cs = ta.parse_string(
+                "(declare-datatypes ((Opt2 0)) (((None2) (Some2 (val2 Int)))))"
+                "(declare-const o2 Opt2)"
+                "(assert (= o2 (Some2 5)))"
+                "(assert (not (forall ((x Int)) (= (let ((y (+ x 1))) (match o2 ((None2 0) ((Some2 x) (+ x y))))) (+ x 6)))))");
+            cb = std::make_unique<helix::expr_vector>(*tb, cs);
+
+            auto ls = ta.parse_string(
+                "(declare-const arr_l (Array Int Int))"
+                "(assert (let ((x 10)) (and (= arr_l (lambda ((x Int)) (+ x 1))) (= x 10))))");
+            lb = std::make_unique<helix::expr_vector>(*tb, ls);
+
+            auto ds = ta.parse_string(
+                "(declare-datatype Wrap (par (T) ((mkW (unw T)))))"
+                "(declare-datatype Pair (par (T) ((mkP (fst (Wrap T)) (snd T)))))"
+                "(declare-const p (Pair Int))"
+                "(assert (= p (mkP (mkW 3) 4)))"
+                "(assert (= (unw (fst p)) 3))");
+            db = std::make_unique<helix::expr_vector>(*tb, ds);
+        } // ta destroyed before tb solves!
+
+        helix::solver sb(*tb, "ALL");
+        sb.add(*pb);
+        check(sb.check() == helix::sat, "translator match shadowing sat");
+        helix::model mb = sb.get_model();
+        for (unsigned i = 0; i < pb->size(); ++i) {
+            check(mb.eval((*pb)[i], true).is_true(), "translator match shadowing model");
+        }
+
+        helix::solver sc(*tb, "ALL");
+        sc.add(*cb);
+        check(sc.check() == helix::unsat, "translator match capture avoidance unsat");
+
+        // Verify lambda body retained shadowed var x (not outer let x=10) via serialized SMT-LIB
+        check(lb->size() == 1, "translator lambda vector size");
+        std::string lsmt = (*lb)[0].to_string();
+        check(lsmt.find("(lambda ((x Int)) (+ x 1))") != std::string::npos,
+              "translator lambda preserved inner bound x");
+        check(lsmt.find("(= x 10)") != std::string::npos,
+              "translator lambda restored outer let x");
+
+        helix::solver sd(*tb, "ALL");
+        sd.add(*db);
+        check(sd.check() == helix::sat, "translator parametric DT sort-var shadowing sat");
+        helix::model md = sd.get_model();
+        for (unsigned i = 0; i < db->size(); ++i) {
+            check(md.eval((*db)[i], true).is_true(), "translator parametric DT model");
+        }
+    }
+
+    // 2. func_interp::add_entry Real literal normalization & deduplication
+    {
+        helix::context c;
+        helix::sort R = c.real_sort();
+        helix::func_decl rf = c.function("rf_w3", R, R);
+        helix::model m(c);
+        helix::func_interp fi = m.add_func_interp(rf, c.real_val(0));
+        helix::expr_vector a1(c);
+        a1.push_back(c.real_val("1.0"));
+        fi.add_entry(a1, c.real_val("6/2"));
+        check(m.eval(rf(c.real_val(1)), true).get_numeral_int() == 3, "func_interp 1.0 matches 1");
+        check(m.eval(rf(c.real_val("2/2")), true).get_numeral_int() == 3, "func_interp 2/2 matches 1.0");
+        check(m.eval(rf(c.real_val("3/3")), true).get_numeral_int() == 3, "func_interp 3/3 matches 1.0");
+        check(m.eval(rf(c.real_val(2)), true).get_numeral_int() == 0, "func_interp else unchanged");
+
+        helix::expr_vector a2(c);
+        a2.push_back(c.real_val("4/4"));
+        fi.add_entry(a2, c.real_val(7));
+        check(fi.num_entries() == 1, "func_interp 4/4 deduplicates with 1.0");
+        check(m.eval(rf(c.real_val(1)), true).get_numeral_int() == 7, "func_interp overwrite visible");
+    }
+
+    // 3. Nested :pattern annotation counting & retrieval
+    {
+        helix::context c;
+        auto pv = c.parse_string(
+            "(declare-fun pf (Int) Int)"
+            "(declare-fun pg (Int) Int)"
+            "(assert (forall ((x Int)) (! (! (= (pf x) (pg x)) :pattern ((pf x))) :pattern ((pg x)))))");
+        check(pv.size() == 1 && pv[0].is_quantifier(), "nested pattern quantifier parsed");
+        helix::expr q = pv[0];
+        check(Helix_get_quantifier_num_patterns(c, q) == 2, "nested pattern count == 2");
+        Helix_pattern p0 = Helix_get_quantifier_pattern_ast(c, q, 0);
+        Helix_pattern p1 = Helix_get_quantifier_pattern_ast(c, q, 1);
+        check(p0 != nullptr && p1 != nullptr, "nested patterns retrieved");
+        std::string s0 = Helix_ast_to_string(c, Helix_pattern_to_ast(c, p0));
+        std::string s1 = Helix_ast_to_string(c, Helix_pattern_to_ast(c, p1));
+        check((s0.find("pg") != std::string::npos && s1.find("pf") != std::string::npos) ||
+                  (s0.find("pf") != std::string::npos && s1.find("pg") != std::string::npos),
+              "nested pattern terms distinct");
+        c.set_enable_exceptions(false);
+        check(Helix_get_quantifier_pattern_ast(c, q, 2) == nullptr &&
+                  Helix_get_error_code(c) == HELIX_IOB,
+              "nested pattern OOB sets HELIX_IOB");
+        Helix_context_reset_error_code(c);
+        c.set_enable_exceptions(true);
+    }
+
+    // 4. Polymorphic update(), sort-mismatch rejection, and numeral update()
+    {
+        helix::context c;
+        helix::sort I = c.int_sort();
+        helix::sort B8 = c.bv_sort(8);
+        helix::expr p = c.bool_const("up"), q = c.bool_const("uq");
+        helix::expr x = c.int_const("ux"), y = c.int_const("uy");
+        helix::expr_vector xy(c); xy.push_back(x); xy.push_back(y);
+        helix::expr eq_i = (p == q).update(xy);
+        check(eq_i.is_eq() && eq_i.arg(0).is_int() && eq_i.arg(1).is_int(), "update poly =");
+
+        helix::expr_vector ite_a(c); ite_a.push_back(p); ite_a.push_back(x); ite_a.push_back(y);
+        helix::expr ite_i = helix::ite(p, q, p).update(ite_a);
+        check(ite_i.is_ite() && ite_i.is_int(), "update poly ite");
+
+        helix::expr ai = c.constant("uai", c.array_sort(I, I));
+        helix::expr ab = c.constant("uab", c.array_sort(B8, B8));
+        helix::expr k8 = c.bv_const("uk8", 8), v8 = c.bv_const("uv8", 8);
+        helix::expr_vector sel_a(c); sel_a.push_back(ab); sel_a.push_back(k8);
+        helix::expr sel_b = helix::select(ai, x).update(sel_a);
+        check(sel_b.is_bv() && sel_b.get_sort().bv_size() == 8, "update poly select");
+
+        helix::expr_vector st_a(c); st_a.push_back(ab); st_a.push_back(k8); st_a.push_back(v8);
+        helix::expr st_b = helix::store(ai, x, y).update(st_a);
+        check(st_b.is_array() && st_b.get_sort().array_domain().bv_size() == 8 &&
+                  st_b.get_sort().array_range().bv_size() == 8,
+              "update poly store");
+
+        helix::expr n5 = c.int_val(5);
+        helix::expr_vector empty(c);
+        check(helix::eq(n5.update(empty), n5), "update numeral 0-arg");
+
+        c.set_enable_exceptions(false);
+        helix::expr_vector pq(c); pq.push_back(p); pq.push_back(q);
+        check(!static_cast<bool>((x + y).update(pq)) && Helix_get_error_code(c) == HELIX_SORT_ERROR,
+              "update non-poly sort mismatch");
+        Helix_context_reset_error_code(c);
+        helix::expr_vector xp(c); xp.push_back(x); xp.push_back(p);
+        check(!static_cast<bool>((x == y).update(xp)) && Helix_get_error_code(c) != HELIX_OK,
+              "update poly = sort mismatch");
+        Helix_context_reset_error_code(c);
+        helix::expr_vector one(c); one.push_back(x);
+        check(!static_cast<bool>(n5.update(one)) && Helix_get_error_code(c) == HELIX_INVALID_ARG,
+              "update numeral 1-arg rejected");
+        Helix_context_reset_error_code(c);
+        c.set_enable_exceptions(true);
+    }
+
+    // 5. NUMERALDECL never emits spurious declare-fun in solver::to_smt2()
+    {
+        helix::context c;
+        helix::expr x = c.int_const("sx"), b = c.bv_const("sb", 8);
+        helix::expr n = c.int_val(42), bn = c.bv_val(7u, 8);
+        (void)n.decl();
+        (void)bn.decl();
+        helix::solver s(c, "QF_UFLIA");
+        s.add(x == n);
+        std::string smt = s.to_smt2();
+        check(smt.find("declare-fun Int") == std::string::npos, "to_smt2 no Int NUMERALDECL");
+        helix::solver sb(c, "QF_BV");
+        sb.add(b == bn);
+        std::string smtb = sb.to_smt2();
+        check(smtb.find("declare-fun bv") == std::string::npos, "to_smt2 no bv NUMERALDECL");
+    }
+
+    std::cout << "[PASS] test_wave3_regressions\n";
+}
+
 } // namespace
 
 int main() {
     test_parser_context_and_to_apps();
     test_numerals_and_tracking_semantics();
     test_const_array_chain_and_diophantine_regressions();
+    test_wave3_regressions();
     std::cout << "All API parity round 6 tests passed!\n";
     return 0;
 }

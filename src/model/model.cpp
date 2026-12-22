@@ -1319,6 +1319,31 @@ Term* ModelBuilder::eval_checked(Term* term, bool& verifiable) {
     if (!term) return th_.false_term();
     if (term->is_annotated()) return eval_checked(term->as_annot()->subterm(), verifiable);
     if (term->is_let()) return eval_checked(formula_unlet(term), verifiable);
+    if (term->is_match()) {
+        auto* mt = term->as_match();
+        Term* dv = eval_checked(mt->data_term(), verifiable);
+        if (!verifiable) return get_default_value(term->sort());
+        if (dv && dv->is_application() && dv->as_app()->function()->is_constructor()) {
+            auto* dapp = dv->as_app();
+            FunctionSymbol* dfn = dapp->function();
+            for (const auto& mc : mt->cases()) {
+                if (!mc.constructor) {
+                    std::unordered_map<TermVariable*, Term*> sub;
+                    if (!mc.vars.empty()) sub[mc.vars[0]] = dv;
+                    return eval_checked(substitute_term(th_, mc.body, sub), verifiable);
+                }
+                if (mc.constructor->name() == dfn->name()) {
+                    std::unordered_map<TermVariable*, Term*> sub;
+                    for (size_t k = 0; k < mc.vars.size() && k < dapp->num_params(); ++k) {
+                        sub[mc.vars[k]] = dapp->param(k);
+                    }
+                    return eval_checked(substitute_term(th_, mc.body, sub), verifiable);
+                }
+            }
+        }
+        verifiable = false;
+        return get_default_value(term->sort());
+    }
     if (term->is_quantified()) {
         auto* q = term->as_quant();
         Term* body = q->subformula();
@@ -1494,6 +1519,12 @@ Term* ModelBuilder::evaluate(Term* term) {
     if (!term) return th_.false_term();
     if (term->is_annotated()) return evaluate(term->as_annot()->subterm());
     if (term->is_let()) return evaluate(formula_unlet(term));
+    if (term->is_match()) {
+        bool ok = true;
+        Term* v = eval_checked(term, ok);
+        if (ok) return normalize_constant(th_, v);
+        return get_default_value(term->sort());
+    }
     if (term->is_quantified()) {
         bool ok = true;
         Term* v = eval_checked(term, ok);

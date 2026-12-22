@@ -104,8 +104,11 @@ void translator::ensure_datatype_cloned(SortSymbol* ss) {
     sort_sym_map_[ss] = dst_sym;
 
     std::vector<Sort*> new_params;
+    std::vector<std::pair<SortSymbol*, Sort*>> prev_sort_vars;
     for (uint32_t pi = 0; pi < ss->dt_params().size(); ++pi) {
         Sort* op = ss->dt_params()[pi];
+        auto pit = sort_var_map_.find(op->symbol());
+        prev_sort_vars.emplace_back(op->symbol(), pit != sort_var_map_.end() ? pit->second : nullptr);
         Sort* np = dst_.create_sort_variable(op->name(), pi);
         sort_var_map_[op->symbol()] = np;
         new_params.push_back(np);
@@ -119,6 +122,10 @@ void translator::ensure_datatype_cloned(SortSymbol* ss) {
             nc.selector_sorts.push_back(translate_sort(oc.selector_sorts[si]));
         }
         new_ctors.push_back(std::move(nc));
+    }
+    for (const auto& [sym, old_s] : prev_sort_vars) {
+        if (old_s) sort_var_map_[sym] = old_s;
+        else sort_var_map_.erase(sym);
     }
     dst_.register_datatype_constructors(dst_sym, new_params, new_ctors);
 }
@@ -325,12 +332,22 @@ Term* translator::translate_term(Term* t) {
         case TermKind::Lambda: {
             auto* lm = t->as_lambda();
             std::vector<TermVariable*> nvars;
+            std::vector<TermVariable*> prev;
+            nvars.reserve(lm->variables().size());
+            prev.reserve(lm->variables().size());
             for (TermVariable* v : lm->variables()) {
+                auto pit = var_map_.find(v);
+                prev.push_back(pit != var_map_.end() ? pit->second : nullptr);
                 TermVariable* nv = dst_.create_term_variable(v->name(), translate_sort(v->sort()));
                 var_map_[v] = nv;
                 nvars.push_back(nv);
             }
-            res = dst_.lambda(nvars, translate_term(lm->subterm()));
+            Term* body = translate_term(lm->subterm());
+            for (size_t i = 0; i < lm->variables().size(); ++i) {
+                if (prev[i]) var_map_[lm->variables()[i]] = prev[i];
+                else var_map_.erase(lm->variables()[i]);
+            }
+            res = dst_.lambda(nvars, body);
             break;
         }
         case TermKind::Match: {
@@ -341,12 +358,20 @@ Term* translator::translate_term(Term* t) {
             for (const auto& c : mt->cases()) {
                 MatchTerm::Case nc;
                 nc.constructor = c.constructor ? translate_fun(c.constructor) : nullptr;
+                std::vector<TermVariable*> prev;
+                prev.reserve(c.vars.size());
                 for (TermVariable* v : c.vars) {
+                    auto pit = var_map_.find(v);
+                    prev.push_back(pit != var_map_.end() ? pit->second : nullptr);
                     TermVariable* nv = dst_.create_term_variable(v->name(), translate_sort(v->sort()));
                     var_map_[v] = nv;
                     nc.vars.push_back(nv);
                 }
                 nc.body = translate_term(c.body);
+                for (size_t i = 0; i < c.vars.size(); ++i) {
+                    if (prev[i]) var_map_[c.vars[i]] = prev[i];
+                    else var_map_.erase(c.vars[i]);
+                }
                 cases.push_back(std::move(nc));
             }
             res = dst_.match(data, cases);

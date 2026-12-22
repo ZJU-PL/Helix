@@ -25,6 +25,7 @@ public:
     static constexpr uint32_t CONSTRUCTOR           = 128u;
     static constexpr uint32_t SELECTOR              = 256u;
     static constexpr uint32_t TESTER                = 512u;
+    static constexpr uint32_t NUMERALDECL           = 1024u;
 
     FunctionSymbol(uint32_t id, std::string_view name,
                    std::span<const std::string_view> indices,
