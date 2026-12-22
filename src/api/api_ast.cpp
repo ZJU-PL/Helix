@@ -1536,6 +1536,36 @@ Helix_ast HELIX_API Helix_mk_array_ext(Helix_context c, Helix_ast t1, Helix_ast 
 // Numerals & Value Inspection
 // =========================================================================
 
+static bool is_valid_uint_digits(std::string_view sv) noexcept {
+    if (sv.empty()) return false;
+    for (char ch : sv) {
+        if (ch < '0' || ch > '9') return false;
+    }
+    return true;
+}
+
+static bool is_valid_int_numeral(std::string_view sv) noexcept {
+    if (sv.empty()) return false;
+    if (sv[0] == '-') sv.remove_prefix(1);
+    return is_valid_uint_digits(sv);
+}
+
+static bool is_valid_real_numeral(std::string_view sv) noexcept {
+    if (sv.empty()) return false;
+    size_t slash = sv.find('/');
+    if (slash != std::string_view::npos) {
+        if (sv.find('/', slash + 1) != std::string_view::npos) return false;
+        return is_valid_int_numeral(sv.substr(0, slash)) &&
+               is_valid_int_numeral(sv.substr(slash + 1));
+    }
+    if (sv[0] == '-') sv.remove_prefix(1);
+    size_t dot = sv.find('.');
+    if (dot == std::string_view::npos) return is_valid_uint_digits(sv);
+    if (sv.find('.', dot + 1) != std::string_view::npos) return false;
+    return is_valid_uint_digits(sv.substr(0, dot)) &&
+           is_valid_uint_digits(sv.substr(dot + 1));
+}
+
 Helix_ast HELIX_API Helix_mk_numeral(Helix_context c, Helix_string numeral, Helix_sort ty) {
     HELIX_RESET_ERR_RET(c, nullptr);
     if (!numeral) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null numeral string"); return nullptr; }
@@ -1550,14 +1580,18 @@ Helix_ast HELIX_API Helix_mk_numeral(Helix_context c, Helix_string numeral, Heli
             return nullptr;
         }
         if (s->is_bitvec_sort()) {
+            if (!is_valid_int_numeral(sv)) {
+                ctx->set_error(HELIX_INVALID_ARG, "invalid bit-vector numeral string");
+                return nullptr;
+            }
             bool neg = sv[0] == '-';
             BigInt bi(neg ? sv.substr(1) : sv);
             if (neg) bi = -bi;
             return of_ast_ref(ctx->wrap_term(th.bitvec_const(bi, s->bitvec_width())));
         }
         if (s->is_real_sort()) {
-            if (sv == "inf" || sv == "-inf" || sv == "nan") {
-                ctx->set_error(HELIX_INVALID_ARG, "non-finite real numeral is not allowed");
+            if (!is_valid_real_numeral(sv)) {
+                ctx->set_error(HELIX_INVALID_ARG, "invalid real numeral string");
                 return nullptr;
             }
             Rational r = Rational::from_string(sv);
@@ -1568,6 +1602,10 @@ Helix_ast HELIX_API Helix_mk_numeral(Helix_context c, Helix_string numeral, Heli
             return of_ast_ref(ctx->wrap_term(th.constant(r, s)));
         }
         if (s->is_int_sort()) {
+            if (!is_valid_int_numeral(sv)) {
+                ctx->set_error(HELIX_INVALID_ARG, "invalid integer numeral string");
+                return nullptr;
+            }
             bool neg = sv[0] == '-';
             BigInt bi(neg ? sv.substr(1) : sv);
             if (neg) bi = -bi;

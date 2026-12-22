@@ -304,7 +304,7 @@ void ModelBuilder::build_arrays_bottom_up() {
         return a->to_string() < b->to_string();
     });
 
-    struct StoreAdj { CCTerm* to_rep; CCTerm* idx_rep; };
+    struct StoreAdj { CCTerm* to_rep; CCTerm* idx_rep; CCTerm* val_rep; bool is_forward; };
     for (Sort* rs : arr_sorts) {
         const auto& reps = reps_by_sort[rs];
         Sort* ks = rs->args()[0]->real_sort();
@@ -320,9 +320,10 @@ void ModelBuilder::build_arrays_bottom_up() {
                 CCTerm* sr = app->rep();
                 CCTerm* br = app->arg(0)->rep();
                 CCTerm* ir = app->arg(1)->rep();
+                CCTerm* vr = app->arg(2)->rep();
                 if (sr != br) {
-                    store_adj[sr].push_back({br, ir});
-                    store_adj[br].push_back({sr, ir});
+                    store_adj[sr].push_back({br, ir, vr, false});
+                    store_adj[br].push_back({sr, ir, vr, true});
                 }
             } else if (t->is_select_app && app->arg(0)->sort()->real_sort()->equals_sort(rs)) {
                 sort_selects.push_back(app);
@@ -385,19 +386,72 @@ void ModelBuilder::build_arrays_bottom_up() {
             }
         }
 
+        // Propagate const-array bases and store writes along store-connected components
+        // (preferring forward store edges from const-array roots before backward edges).
+        std::unordered_map<CCTerm*, Term*> base_of;
+        std::unordered_map<CCTerm*, std::vector<std::pair<Term*, Term*>>> store_ov_of;
+        std::deque<CCTerm*> cbfs;
+        for (CCTerm* rep : reps) {
+            if (class_vals_.count(rep)) continue;
+            for (CCTerm* m : rep->members) {
+                if (m->is_const_array && m->is_app()) {
+                    Term* elem = get_class_value(m->as_app()->arg(0)->rep());
+                    base_of[rep] = th_.term(th_.get_const_array_fun(rs), elem);
+                    store_ov_of[rep] = {};
+                    cbfs.push_back(rep);
+                    break;
+                }
+            }
+        }
+        while (!cbfs.empty()) {
+            CCTerm* cur = cbfs.front();
+            cbfs.pop_front();
+            auto ait = store_adj.find(cur);
+            if (ait == store_adj.end()) continue;
+            for (const StoreAdj& e : ait->second) {
+                if (base_of.count(e.to_rep)) continue;
+                base_of[e.to_rep] = base_of[cur];
+                std::vector<std::pair<Term*, Term*>> nov = store_ov_of[cur];
+                Term* iv = get_class_value(e.idx_rep);
+                if (e.is_forward) {
+                    Term* vv = get_class_value(e.val_rep);
+                    bool found = false;
+                    for (auto& [k, v] : nov) {
+                        if (k == iv) { v = vv; found = true; break; }
+                    }
+                    if (!found) nov.emplace_back(iv, vv);
+                    store_ov_of[e.to_rep] = std::move(nov);
+                    cbfs.push_front(e.to_rep);
+                } else {
+                    nov.erase(std::remove_if(nov.begin(), nov.end(),
+                                             [&](const auto& kv) { return kv.first == iv; }),
+                              nov.end());
+                    store_ov_of[e.to_rep] = std::move(nov);
+                    cbfs.push_back(e.to_rep);
+                }
+            }
+        }
+
         // Build initial canonical array values for each rep of sort rs.
         for (CCTerm* rep : reps) {
             if (class_vals_.count(rep)) continue;
             Term* base = nullptr;
-            for (CCTerm* m : rep->members) {
-                if (m->is_const_array && m->is_app()) {
-                    Term* elem = get_class_value(m->as_app()->arg(0)->rep());
-                    base = th_.term(th_.get_const_array_fun(rs), elem);
-                    break;
-                }
+            if (auto bit = base_of.find(rep); bit != base_of.end()) {
+                base = bit->second;
+            } else {
+                base = get_default_value(rs);
             }
-            if (!base) base = get_default_value(rs);
-            std::vector<std::pair<Term*, Term*>> overrides = direct_overrides[rep];
+            std::vector<std::pair<Term*, Term*>> overrides;
+            if (auto sit = store_ov_of.find(rep); sit != store_ov_of.end()) {
+                overrides = sit->second;
+            }
+            for (const auto& [dk, dv] : direct_overrides[rep]) {
+                bool found = false;
+                for (auto& [k, v] : overrides) {
+                    if (k == dk) { v = dv; found = true; break; }
+                }
+                if (!found) overrides.emplace_back(dk, dv);
+            }
             const auto& didxs = direct_idx_set[rep];
             auto record_prop = [&](Term* iv, Term* vv) {
                 if (didxs.count(iv)) return;
@@ -530,11 +584,7 @@ Term* ModelBuilder::build_array_value(CCTerm* rep) {
             break;
         }
     }
-    if (!base) base = get_default_value(rs);
-
-    // Build bidirectional store adjacency on CC reps once for weak-index propagation
-    // Store edge: (store_rep <-> base_rep) labeled with store index rep.
-    struct StoreAdj { CCTerm* to_rep; CCTerm* idx_rep; };
+    struct StoreAdj { CCTerm* to_rep; CCTerm* idx_rep; CCTerm* val_rep; bool is_forward; };
     std::unordered_map<CCTerm*, std::vector<StoreAdj>> store_adj;
     for (CCTerm* t : cc_.all_terms()) {
         if (!t->is_store_app || !t->is_app()) continue;
@@ -543,15 +593,84 @@ Term* ModelBuilder::build_array_value(CCTerm* rep) {
         CCTerm* sr = st->rep();
         CCTerm* br = st->arg(0)->rep();
         CCTerm* ir = st->arg(1)->rep();
+        CCTerm* vr = st->arg(2)->rep();
         if (sr != br) {
-            store_adj[sr].push_back({br, ir});
-            store_adj[br].push_back({sr, ir});
+            store_adj[sr].push_back({br, ir, vr, false});
+            store_adj[br].push_back({sr, ir, vr, true});
         }
+    }
+
+    std::vector<std::pair<Term*, Term*>> overrides;
+    if (!base) {
+        // BFS store_adj to inherit const-array base and store writes from any connected const array.
+        std::unordered_map<CCTerm*, std::vector<std::pair<Term*, Term*>>> path_ov;
+        std::deque<CCTerm*> cbfs;
+        std::unordered_set<CCTerm*> seen;
+        for (CCTerm* t : cc_.all_terms()) {
+            if (!t->is_const_array || !t->is_app()) continue;
+            if (!t->sort()->real_sort()->equals_sort(rs)) continue;
+            CCTerm* cr = t->rep();
+            if (!seen.insert(cr).second) continue;
+            Term* elem = get_class_value(t->as_app()->arg(0)->rep());
+            path_ov[cr] = {};
+            cbfs.push_back(cr);
+            if (!base && cr == rep) {
+                base = th_.term(th_.get_const_array_fun(rs), elem);
+                break;
+            }
+            // Store root elem in case BFS reaches rep.
+            (void)elem;
+        }
+        if (!base && !cbfs.empty()) {
+            std::unordered_map<CCTerm*, Term*> base_map;
+            for (CCTerm* cr : cbfs) {
+                for (CCTerm* m : cr->members) {
+                    if (m->is_const_array && m->is_app()) {
+                        Term* elem = get_class_value(m->as_app()->arg(0)->rep());
+                        base_map[cr] = th_.term(th_.get_const_array_fun(rs), elem);
+                        break;
+                    }
+                }
+            }
+            while (!cbfs.empty()) {
+                CCTerm* cur = cbfs.front();
+                cbfs.pop_front();
+                if (cur == rep) {
+                    base = base_map[cur];
+                    overrides = path_ov[cur];
+                    break;
+                }
+                auto ait = store_adj.find(cur);
+                if (ait == store_adj.end()) continue;
+                for (const StoreAdj& e : ait->second) {
+                    if (base_map.count(e.to_rep)) continue;
+                    base_map[e.to_rep] = base_map[cur];
+                    std::vector<std::pair<Term*, Term*>> nov = path_ov[cur];
+                    Term* iv = get_class_value(e.idx_rep);
+                    if (e.is_forward) {
+                        Term* vv = get_class_value(e.val_rep);
+                        bool found = false;
+                        for (auto& [k, v] : nov) {
+                            if (k == iv) { v = vv; found = true; break; }
+                        }
+                        if (!found) nov.emplace_back(iv, vv);
+                        path_ov[e.to_rep] = std::move(nov);
+                        cbfs.push_front(e.to_rep);
+                    } else {
+                        nov.erase(std::remove_if(nov.begin(), nov.end(),
+                                                 [&](const auto& kv) { return kv.first == iv; }),
+                                  nov.end());
+                        path_ov[e.to_rep] = std::move(nov);
+                        cbfs.push_back(e.to_rep);
+                    }
+                }
+            }
+        }
+        if (!base) base = get_default_value(rs);
     }
 
     // Gather all select(a, i) where a->rep() == rep OR propagates through bidirectional
     // store chains (store(b, k, v) <-> b) with val(k) != val(i) (weak-i equivalence class!).
-    std::vector<std::pair<Term*, Term*>> overrides;
     std::unordered_set<Term*> direct_idxs;
     auto record_override = [&](Term* iv, Term* vv, bool is_direct) {
         if (!is_direct && direct_idxs.count(iv)) return;

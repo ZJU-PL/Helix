@@ -1710,56 +1710,52 @@ bool LinArSolve::try_period_phase_tighten() {
 Clause* LinArSolve::check_diophantine_system() {
     if (!diophantine_enabled_ || engine_.is_proof_generation_enabled()) return nullptr;
     DiophantineSolver ds;
-    std::vector<uint32_t> eq_rows;
-    for (uint32_t ridx = 0; ridx < rows_.size(); ++ridx) {
-        const TableauRow& row = rows_[ridx];
-        LinVar* bv = vars_[row.basic_var];
-        if (!bv->is_int || !bv->lower.is_finite() || bv->lower != bv->upper || bv->lower.eps() != 0) continue;
+    std::vector<std::vector<uint32_t>> eq_reason_vars;
+    for (LinVar* v : vars_) {
+        if (!v->is_slack || !v->is_int || v->def.empty()) continue;
+        if (!v->lower.is_finite() || v->lower != v->upper || v->lower.eps() != 0 || !v->lower.is_integral()) continue;
         bool all_int = true;
         BigInt lcm_den(1);
-        for (size_t k = 0; k < row.idx.size(); ++k) {
-            LinVar* x = vars_[row.idx[k]];
-            if (!x->is_int) { all_int = false; break; }
-            lcm_den = BigInt::lcm(lcm_den, row.coeff[k].denominator());
+        for (const auto& [vid, coeff] : v->def) {
+            if (!vars_[vid]->is_int) { all_int = false; break; }
+            lcm_den = BigInt::lcm(lcm_den, coeff.denominator());
         }
         if (!all_int) continue;
-        lcm_den = BigInt::lcm(lcm_den, bv->lower.real().denominator());
+        lcm_den = BigInt::lcm(lcm_den, v->lower.real().denominator());
         std::vector<std::pair<uint32_t, BigInt>> terms;
-        BigInt const_t = -(bv->lower.real().numerator() * (lcm_den / bv->lower.real().denominator()));
-        for (size_t k = 0; k < row.idx.size(); ++k) {
-            LinVar* x = vars_[row.idx[k]];
-            BigInt scale = lcm_den / row.coeff[k].denominator();
-            BigInt c = row.coeff[k].numerator() * scale;
+        std::vector<uint32_t> rvars;
+        rvars.push_back(v->id);
+        BigInt const_t = -(v->lower.real().numerator() * (lcm_den / v->lower.real().denominator()));
+        for (const auto& [vid, coeff] : v->def) {
+            LinVar* x = vars_[vid];
+            BigInt scale = lcm_den / coeff.denominator();
+            BigInt c = coeff.numerator() * scale;
             bool x_fixed = x->lower.is_finite() && x->lower == x->upper && x->lower.eps() == 0 && x->lower.is_integral();
             if (x_fixed) {
                 const_t += c * x->lower.real().numerator();
+                rvars.push_back(x->id);
             } else {
                 terms.emplace_back(x->id, std::move(c));
             }
         }
-        ds.add_equation(ridx, terms, const_t);
-        eq_rows.push_back(ridx);
+        uint32_t eid = static_cast<uint32_t>(eq_reason_vars.size());
+        ds.add_equation(eid, terms, const_t);
+        eq_reason_vars.push_back(std::move(rvars));
     }
-    if (eq_rows.size() < 2) return nullptr;
+    if (eq_reason_vars.size() < 2) return nullptr;
     if (ds.solve() != DiophantineSolver::Status::UNSAT) return nullptr;
 
-    // Collect exact negated fixed-variable reasons from every contributing row.
+    // Collect exact negated fixed-variable reasons from every contributing equation.
     std::vector<Literal> lits;
     const uint32_t gen = next_lit_stamp();
     auto push_r = [&](Literal r) {
         if (!r.is_null() && mark_seen_lit(r, gen)) lits.push_back(r.negate());
     };
-    for (uint32_t ridx : ds.unsat_rows()) {
-        const TableauRow& row = rows_[ridx];
-        LinVar* bv = vars_[row.basic_var];
-        push_r(bv->lower_reason);
-        push_r(bv->upper_reason);
-        for (uint32_t vid : row.idx) {
-            LinVar* x = vars_[vid];
-            if (x->lower.is_finite() && x->lower == x->upper && x->lower.eps() == 0) {
-                push_r(x->lower_reason);
-                push_r(x->upper_reason);
-            }
+    for (uint32_t eid : ds.unsat_rows()) {
+        for (uint32_t vid : eq_reason_vars[eid]) {
+            LinVar* fv = vars_[vid];
+            push_r(fv->lower_reason);
+            push_r(fv->upper_reason);
         }
     }
     auto* ann = engine_.own_annotation<LAAnnotation>("Diophantine");

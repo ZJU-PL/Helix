@@ -215,6 +215,9 @@ void test_ast_containers_raii_and_self_assign() {
     helix::expr_vector v2(c2, v);
     check(v2.size() == 4 && !static_cast<bool>(v2[1]) && static_cast<bool>(v2[2]),
           "expr_vector translate preserves null slots");
+    helix::array<Helix_ast> raw_arr(v2);
+    check(raw_arr.size() == 4 && raw_arr[1] == nullptr && raw_arr[2] != nullptr,
+          "array<Helix_ast>(expr_vector) converting ctor");
 
     auto it = v.begin();
     check(helix::eq(*it, x), "iterator deref");

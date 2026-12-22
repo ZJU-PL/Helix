@@ -79,7 +79,6 @@ void parse_smtlib_stats(const std::string& raw, std::vector<stat_entry>& out) {
 Term* ctx_to_solver_term(context* ctx, solver_ref* sr, Term* t) {
     if (!sr->owns_solver) return t;
     translator tr(ctx->theory(), sr->solver->theory());
-    tr.clone_declarations();
     return tr.translate_term(t);
 }
 
@@ -111,6 +110,40 @@ const char* reason_unknown_str(ReasonUnknown r) {
         case ReasonUnknown::RESOURCE_OUT: return "resource out";
     }
     return "unknown";
+}
+
+Sort* register_sort_binding(Theory& dst_th, translator& tr_in,
+                            std::vector<std::pair<Sort*, Sort*>>& bindings,
+                            Sort* s, const std::string& alias) {
+    Sort* ts = tr_in.translate_sort(s);
+    if (!alias.empty() && alias != ts->name() && !dst_th.lookup_sort_symbol(alias)) {
+        dst_th.define_sort(alias, {}, ts);
+    }
+    bindings.emplace_back(ts, s);
+    return ts;
+}
+
+FunctionSymbol* register_fun_binding(Theory& dst_th, translator& tr_in,
+                                     std::vector<std::pair<FunctionSymbol*, FunctionSymbol*>>& bindings,
+                                     FunctionSymbol* f, const std::string& alias) {
+    FunctionSymbol* tf = tr_in.translate_fun(f);
+    if (!alias.empty() && alias != tf->name() && !dst_th.lookup_declared_fun(alias)) {
+        std::vector<TermVariable*> pvars;
+        std::vector<Term*> pterms;
+        pvars.reserve(tf->num_params());
+        pterms.reserve(tf->num_params());
+        for (uint32_t pi = 0; pi < tf->num_params(); ++pi) {
+            TermVariable* pv = dst_th.create_term_variable(
+                "__hp_" + std::to_string(pi), tf->param_sorts()[pi]);
+            pvars.push_back(pv);
+            pterms.push_back(pv);
+        }
+        FunctionSymbol* af = dst_th.define_fun(
+            alias, pvars, tf->return_sort(), dst_th.term(tf, pterms));
+        bindings.emplace_back(af, f);
+    }
+    bindings.emplace_back(tf, f);
+    return tf;
 }
 
 } // namespace
@@ -179,6 +212,8 @@ Helix_ast_vector HELIX_API Helix_parse_smtlib2_string_with_decls(
 
         translator tr_in(ctx->theory(), tmp.theory());
         translator tr_out(tmp.theory(), ctx->theory());
+        std::vector<std::pair<Sort*, Sort*>> sort_bindings;
+        std::vector<std::pair<FunctionSymbol*, FunctionSymbol*>> fun_bindings;
 
         for (unsigned i = 0; i < num_sorts; ++i) {
             if (!sort_names[i]) {
@@ -187,13 +222,10 @@ Helix_ast_vector HELIX_API Helix_parse_smtlib2_string_with_decls(
             }
             Sort* s = get_sort(c, sorts[i]);
             if (!s) return nullptr;
-            Sort* ts = tr_in.translate_sort(s);
-            std::string alias = ctx->symbol_name_str(to_sym(sort_names[i]));
-            if (alias != ts->name() && !tmp.theory().lookup_sort_symbol(alias)) {
-                tmp.theory().define_sort(alias, {}, ts);
-            }
-            tr_out.bind_sort(ts, s);
+            register_sort_binding(tmp.theory(), tr_in, sort_bindings, s,
+                                  ctx->symbol_name_str(to_sym(sort_names[i])));
         }
+        for (const auto& [ts, s] : sort_bindings) tr_out.bind_sort(ts, s);
 
         for (unsigned i = 0; i < num_decls; ++i) {
             if (!decl_names[i]) {
@@ -202,26 +234,10 @@ Helix_ast_vector HELIX_API Helix_parse_smtlib2_string_with_decls(
             }
             FunctionSymbol* f = get_fun(c, decls[i]);
             if (!f) return nullptr;
-            FunctionSymbol* tf = tr_in.translate_fun(f);
-            std::string alias = ctx->symbol_name_str(to_sym(decl_names[i]));
-            bool needs_alias = (alias != tf->name());
-            if (needs_alias && !tmp.theory().lookup_declared_fun(alias)) {
-                std::vector<TermVariable*> pvars;
-                std::vector<Term*> pterms;
-                pvars.reserve(tf->num_params());
-                pterms.reserve(tf->num_params());
-                for (uint32_t pi = 0; pi < tf->num_params(); ++pi) {
-                    TermVariable* pv = tmp.theory().create_term_variable(
-                        "__hp_" + std::to_string(pi), tf->param_sorts()[pi]);
-                    pvars.push_back(pv);
-                    pterms.push_back(pv);
-                }
-                FunctionSymbol* af = tmp.theory().define_fun(
-                    alias, pvars, tf->return_sort(), tmp.theory().term(tf, pterms));
-                tr_out.bind_fun(af, f);
-            }
-            tr_out.bind_fun(tf, f);
+            register_fun_binding(tmp.theory(), tr_in, fun_bindings, f,
+                                 ctx->symbol_name_str(to_sym(decl_names[i])));
         }
+        for (const auto& [tf, f] : fun_bindings) tr_out.bind_fun(tf, f);
 
         std::ostringstream out;
         SMTLIB2Parser parser(tmp, tmp.options(), out);
@@ -253,6 +269,81 @@ Helix_ast_vector HELIX_API Helix_parse_smtlib2_file_with_decls(
         buf << ifs.rdbuf();
         return Helix_parse_smtlib2_string_with_decls(
             c, buf.str().c_str(), num_sorts, sort_names, sorts, num_decls, decl_names, decls);
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_parser_context HELIX_API Helix_mk_parser_context(Helix_context c) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        return of_pc(new parser_context_ref(*to_ctx(c)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+void HELIX_API Helix_parser_context_inc_ref(Helix_context, Helix_parser_context pc) {
+    if (pc) to_pc(pc)->inc_ref();
+}
+
+void HELIX_API Helix_parser_context_dec_ref(Helix_context, Helix_parser_context pc) {
+    if (pc) to_pc(pc)->dec_ref();
+}
+
+void HELIX_API Helix_parser_context_add_sort(Helix_context c, Helix_parser_context pc, Helix_sort s) {
+    HELIX_RESET_ERR(c);
+    if (!pc) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null parser_context"); return; }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        auto* pcr = to_pc(pc);
+        Sort* sr = get_sort(c, s);
+        if (!sr) return;
+        translator tr_in(ctx->theory(), pcr->solver->theory());
+        for (const auto& [ts, cs] : pcr->sort_bindings) tr_in.bind_sort(cs, ts);
+        for (const auto& [tf, cf] : pcr->fun_bindings) tr_in.bind_fun(cf, tf);
+        register_sort_binding(pcr->solver->theory(), tr_in, pcr->sort_bindings, sr, std::string());
+    HELIX_API_CATCH_VOID(c)
+}
+
+void HELIX_API Helix_parser_context_add_decl(Helix_context c, Helix_parser_context pc, Helix_func_decl f) {
+    HELIX_RESET_ERR(c);
+    if (!pc) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null parser_context"); return; }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        auto* pcr = to_pc(pc);
+        FunctionSymbol* fn = get_fun(c, f);
+        if (!fn) return;
+        translator tr_in(ctx->theory(), pcr->solver->theory());
+        for (const auto& [ts, cs] : pcr->sort_bindings) tr_in.bind_sort(cs, ts);
+        for (const auto& [tf, cf] : pcr->fun_bindings) tr_in.bind_fun(cf, tf);
+        register_fun_binding(pcr->solver->theory(), tr_in, pcr->fun_bindings, fn, std::string());
+    HELIX_API_CATCH_VOID(c)
+}
+
+Helix_ast_vector HELIX_API Helix_parser_context_from_string(Helix_context c, Helix_parser_context pc,
+                                                            Helix_string s) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!pc || !s) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null parser_context or string"); return nullptr; }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        auto* pcr = to_pc(pc);
+        size_t prev_count = pcr->solver->get_assertions().size();
+        std::ostringstream out;
+        SMTLIB2Parser parser(*pcr->solver, pcr->solver->options(), out);
+        int rc = parser.parse_string(s, "<parser-context>");
+        if (rc != 0) {
+            ctx->set_error(HELIX_PARSER_ERROR, "failed to parse SMT-LIB2 string");
+            return nullptr;
+        }
+        translator tr_out(pcr->solver->theory(), ctx->theory());
+        for (const auto& [ts, cs] : pcr->sort_bindings) tr_out.bind_sort(ts, cs);
+        for (const auto& [tf, cf] : pcr->fun_bindings) tr_out.bind_fun(tf, cf);
+        tr_out.clone_declarations();
+        std::vector<Term*> all_asserts = pcr->solver->get_assertions();
+        size_t start = all_asserts.size() >= prev_count ? prev_count : 0;
+        std::vector<Term*> asserts;
+        asserts.reserve(all_asserts.size() - start);
+        for (size_t i = start; i < all_asserts.size(); ++i) {
+            asserts.push_back(tr_out.translate_term(all_asserts[i]));
+        }
+        return of_ast_vec(wrap_term_vec(ctx, asserts));
     HELIX_API_CATCH(c, nullptr)
 }
 
@@ -440,8 +531,9 @@ void HELIX_API Helix_solver_assert_and_track(Helix_context c, Helix_solver s,
         Term* ta = get_term(c, a);
         Term* tp = get_term(c, p);
         if (!ta || !tp) return;
-        if (!tp->is_application() || tp->as_app()->num_params() != 0 || !tp->sort()->is_bool_sort()) {
-            ctx->set_error(HELIX_INVALID_ARG, "tracking literal must be a Boolean constant");
+        if (!tp->is_application() || tp->as_app()->num_params() != 0 ||
+            !tp->as_app()->function()->is_uninterpreted() || !tp->sort()->is_bool_sort()) {
+            ctx->set_error(HELIX_INVALID_ARG, "tracking literal must be an uninterpreted Boolean constant");
             return;
         }
         auto* sr = to_solver(s);
@@ -636,6 +728,9 @@ Helix_ast_vector HELIX_API Helix_solver_get_unsat_core(Helix_context c, Helix_so
     HELIX_API_TRY
         auto* ctx = to_ctx(c);
         auto* sr = to_solver(s);
+        if (!sr->solver->options().produce_unsat_cores()) {
+            return of_ast_vec(new ast_vector_ref(*ctx));
+        }
         std::vector<Term*> core;
         if (sr->owns_solver) {
             translator tr(sr->solver->theory(), ctx->theory());
@@ -955,6 +1050,62 @@ Helix_string HELIX_API Helix_solver_to_string(Helix_context c, Helix_solver s) {
             }
             os << "))\n";
         }
+        std::vector<Term*> asserts = sr->solver->get_assertions();
+        std::unordered_set<std::string> named_labels;
+        std::unordered_set<std::string> used_zero_arg_names;
+        {
+            std::vector<Term*> stk(asserts.begin(), asserts.end());
+            std::unordered_set<Term*> seen;
+            while (!stk.empty()) {
+                Term* cur = stk.back();
+                stk.pop_back();
+                if (!cur || !seen.insert(cur).second) continue;
+                switch (cur->kind()) {
+                    case TermKind::Annotated: {
+                        auto* at = cur->as_annot();
+                        for (const auto& ann : at->annotations()) {
+                            if (ann.key == smtlib::NAMED) {
+                                if (auto* sv = std::get_if<std::string_view>(&ann.value)) {
+                                    named_labels.emplace(*sv);
+                                }
+                            }
+                        }
+                        stk.push_back(at->subterm());
+                        break;
+                    }
+                    case TermKind::Application: {
+                        auto* app = cur->as_app();
+                        if (app->num_params() == 0 && app->function()->is_uninterpreted()) {
+                            used_zero_arg_names.emplace(app->function()->name());
+                        }
+                        for (Term* p : app->parameters()) stk.push_back(p);
+                        break;
+                    }
+                    case TermKind::Let: {
+                        auto* lt = cur->as_let();
+                        for (Term* v : lt->values()) stk.push_back(v);
+                        stk.push_back(lt->subterm());
+                        break;
+                    }
+                    case TermKind::Quantified:
+                        stk.push_back(cur->as_quant()->subformula());
+                        break;
+                    case TermKind::Lambda:
+                        stk.push_back(cur->as_lambda()->subterm());
+                        break;
+                    case TermKind::Match: {
+                        auto* mt = cur->as_match();
+                        stk.push_back(mt->data_term());
+                        for (const auto& mc : mt->cases()) stk.push_back(mc.body);
+                        break;
+                    }
+                    case TermKind::Constant:
+                    case TermKind::Variable:
+                        break;
+                }
+            }
+        }
+
         for (FunctionSymbol* f : sr->solver->theory().all_declared_funs_order()) {
             if (f->is_constructor() || f->is_selector() || f->is_tester()) continue;
             if (f->is_defined() && f->definition()) {
@@ -970,6 +1121,10 @@ Helix_string HELIX_API Helix_solver_to_string(Helix_context c, Helix_solver s) {
                 continue;
             }
             if (!f->is_uninterpreted() || f->is_defined()) continue;
+            if (f->num_params() == 0 && named_labels.count(std::string(f->name())) &&
+                !used_zero_arg_names.count(std::string(f->name()))) {
+                continue;
+            }
             os << "(declare-fun " << print_term::quote_identifier(f->name()) << " (";
             bool first = true;
             for (Sort* ps : f->param_sorts()) {
@@ -979,8 +1134,21 @@ Helix_string HELIX_API Helix_solver_to_string(Helix_context c, Helix_solver s) {
             }
             os << ") " << f->return_sort()->to_string() << ")\n";
         }
-        for (Term* a : sr->solver->get_assertions()) {
-            os << "(assert " << ctx->format_term(a) << ")\n";
+        std::unordered_set<std::string> emitted_named;
+        for (Term* a : asserts) {
+            Term* to_print = a;
+            if (a && a->is_annotated()) {
+                std::string lbl;
+                for (const auto& ann : a->as_annot()->annotations()) {
+                    if (ann.key == smtlib::NAMED) {
+                        if (auto* sv = std::get_if<std::string_view>(&ann.value)) lbl = *sv;
+                    }
+                }
+                if (!lbl.empty() && (used_zero_arg_names.count(lbl) || !emitted_named.insert(lbl).second)) {
+                    to_print = a->as_annot()->subterm();
+                }
+            }
+            os << "(assert " << ctx->format_term(to_print) << ")\n";
         }
         return ctx->mk_external_string(os.str());
     HELIX_API_CATCH(c, "")

@@ -131,6 +131,19 @@ struct ast_map_ref final : public object {
     ~ast_map_ref() override;
 };
 
+struct parser_context_ref final : public object {
+    std::unique_ptr<HelixSolver> solver;
+    std::vector<std::pair<Sort*, Sort*>> sort_bindings;           // tmp -> ctx
+    std::vector<std::pair<FunctionSymbol*, FunctionSymbol*>> fun_bindings; // tmp -> ctx
+    explicit parser_context_ref(context& c)
+        : object(c), solver(std::make_unique<HelixSolver>()) {
+        solver->set_option(":print-success", false);
+        solver->set_option(":continue-on-error", false);
+        solver->set_option(":produce-assertions", true);
+        solver->theory().set_logic(Logics::all_logic());
+    }
+};
+
 struct solver_ref final : public object {
     bool owns_solver = false;
     HelixSolver* solver = nullptr;
@@ -339,6 +352,9 @@ inline Helix_ast_vector of_ast_vec(ast_vector_ref* v) noexcept { return reinterp
 
 inline ast_map_ref* to_ast_map(Helix_ast_map m) noexcept { return reinterpret_cast<ast_map_ref*>(m); }
 inline Helix_ast_map of_ast_map(ast_map_ref* m) noexcept { return reinterpret_cast<Helix_ast_map>(m); }
+
+inline parser_context_ref* to_pc(Helix_parser_context pc) noexcept { return reinterpret_cast<parser_context_ref*>(pc); }
+inline Helix_parser_context of_pc(parser_context_ref* pc) noexcept { return reinterpret_cast<Helix_parser_context>(pc); }
 
 inline Term* get_term(Helix_context c, Helix_ast a) {
     if (!a) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null ast"); return nullptr; }

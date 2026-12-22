@@ -48,6 +48,7 @@ class sort;
 class constructors;
 class constructor_list;
 class func_decl;
+class parser_context;
 class expr;
 class func_entry;
 class func_interp;
@@ -515,6 +516,56 @@ public:
     expr operator()(const Args&... args) const;
 };
 
+class parser_context : public object {
+    Helix_parser_context pc_ = nullptr;
+    void init(Helix_parser_context pc) {
+        pc_ = pc;
+        if (pc_) Helix_parser_context_inc_ref(ctx(), pc_);
+    }
+public:
+    explicit parser_context(context& c) : object(c) {
+        init(Helix_mk_parser_context(c));
+        check_error();
+    }
+    parser_context(const parser_context& o) : object(o) { init(o.pc_); }
+    parser_context(parser_context&& o) noexcept : object(o), pc_(o.pc_) { o.pc_ = nullptr; }
+    ~parser_context() override { if (pc_) Helix_parser_context_dec_ref(ctx(), pc_); }
+    parser_context& operator=(const parser_context& o) {
+        if (this != &o) {
+            if (o.pc_) Helix_parser_context_inc_ref(o.ctx(), o.pc_);
+            if (pc_) Helix_parser_context_dec_ref(ctx(), pc_);
+            ctx_ = o.ctx_;
+            pc_ = o.pc_;
+        }
+        return *this;
+    }
+    parser_context& operator=(parser_context&& o) noexcept {
+        if (this != &o) {
+            if (pc_) Helix_parser_context_dec_ref(ctx(), pc_);
+            ctx_ = o.ctx_;
+            pc_ = o.pc_;
+            o.pc_ = nullptr;
+        }
+        return *this;
+    }
+    explicit operator bool() const noexcept { return pc_ != nullptr; }
+    operator Helix_parser_context() const noexcept { return pc_; }
+
+    void add_sort(const sort& s) {
+        check_context(*this, s);
+        Helix_parser_context_add_sort(ctx(), pc_, s);
+        check_error();
+    }
+    void add_decl(const func_decl& f) {
+        check_context(*this, f);
+        Helix_parser_context_add_decl(ctx(), pc_, f);
+        check_error();
+    }
+    // Compatibility overload matching z3++.h (where add_sort is overloaded for func_decl).
+    void add_sort(const func_decl& f) { add_decl(f); }
+    expr_vector parse_string(const char* s);
+};
+
 class expr : public ast {
 public:
     expr() = default;
@@ -939,9 +990,10 @@ public:
     array() = default;
     explicit array(unsigned sz) : data_(sz) {}
     array(unsigned sz, const T& val) : data_(sz, val) {}
-    explicit array(const ast_vector_tpl<T>& v) {
+    template <typename T2>
+    explicit array(const ast_vector_tpl<T2>& v) {
         data_.reserve(v.size());
-        for (unsigned i = 0; i < v.size(); ++i) data_.push_back(v[i]);
+        for (unsigned i = 0; i < v.size(); ++i) data_.push_back(static_cast<T>(v[i]));
     }
     unsigned size() const noexcept { return static_cast<unsigned>(data_.size()); }
     bool empty() const noexcept { return data_.empty(); }
@@ -2458,6 +2510,12 @@ inline expr context::num_val(int64_t n, const sort& s) { expr r(*this, Helix_mk_
 inline expr context::num_val(uint64_t n, const sort& s) { expr r(*this, Helix_mk_unsigned_int64(ctx_, n, s)); check_error(); return r; }
 inline expr context::num_val(const char* n, const sort& s) { expr r(*this, Helix_mk_numeral(ctx_, n, s)); check_error(); return r; }
 
+inline expr_vector parser_context::parse_string(const char* s) {
+    expr_vector r(ctx(), Helix_parser_context_from_string(ctx(), pc_, s));
+    check_error();
+    return r;
+}
+
 inline expr_vector context::parse_string(const char* str) {
     expr_vector r(*this, Helix_parse_smtlib2_string(ctx_, str));
     check_error();
@@ -2495,18 +2553,27 @@ inline expr_vector context::parse_file(const char* filename, const sort_vector& 
     return r;
 }
 
+inline std::vector<Helix_app> to_apps(const expr_vector& bounds) {
+    std::vector<Helix_app> apps;
+    apps.reserve(bounds.size());
+    for (unsigned i = 0; i < bounds.size(); ++i) {
+        if (!Helix_is_app(bounds.ctx(), bounds[i])) {
+            if (bounds.ctx().enable_exceptions()) {
+                HELIX_THROW(exception("model projection bounds must be applications"));
+            }
+            apps.clear();
+            return apps;
+        }
+        apps.push_back(Helix_to_app(bounds.ctx(), bounds[i]));
+    }
+    return apps;
+}
+
 inline expr qe_model_project(const model& m, const expr_vector& bounds, const expr& body) {
     check_context(m, bounds);
     check_context(m, body);
-    std::vector<Helix_app> raw;
-    raw.reserve(bounds.size());
-    for (unsigned i = 0; i < bounds.size(); ++i) {
-        if (!bounds[i].is_app()) {
-            if (m.ctx().enable_exceptions()) HELIX_THROW(exception("model projection bounds must be applications"));
-            return expr(m.ctx());
-        }
-        raw.push_back(Helix_to_app(m.ctx(), bounds[i]));
-    }
+    std::vector<Helix_app> raw = to_apps(bounds);
+    if (bounds.size() > 0 && raw.empty()) return expr(m.ctx());
     expr r(m.ctx(), Helix_qe_model_project(m.ctx(), m, static_cast<unsigned>(raw.size()),
                                            raw.empty() ? nullptr : raw.data(), body));
     m.check_error();

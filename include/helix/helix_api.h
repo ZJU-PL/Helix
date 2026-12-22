@@ -30,6 +30,7 @@ HELIX_DEFINE_TYPE(Helix_func_entry);
 HELIX_DEFINE_TYPE(Helix_stats);
 HELIX_DEFINE_TYPE(Helix_ast_vector);
 HELIX_DEFINE_TYPE(Helix_ast_map);
+HELIX_DEFINE_TYPE(Helix_parser_context);
 
 typedef const char* Helix_string;
 typedef const char* Helix_char_ptr;
@@ -590,6 +591,14 @@ HELIX_API Helix_ast_vector Helix_parse_smtlib2_file_with_decls(
     Helix_context c, Helix_string file_name,
     unsigned num_sorts, Helix_symbol const sort_names[], Helix_sort const sorts[],
     unsigned num_decls, Helix_symbol const decl_names[], Helix_func_decl const decls[]);
+
+HELIX_API Helix_parser_context Helix_mk_parser_context(Helix_context c);
+HELIX_API void Helix_parser_context_inc_ref(Helix_context c, Helix_parser_context pc);
+HELIX_API void Helix_parser_context_dec_ref(Helix_context c, Helix_parser_context pc);
+HELIX_API void Helix_parser_context_add_sort(Helix_context c, Helix_parser_context pc, Helix_sort s);
+HELIX_API void Helix_parser_context_add_decl(Helix_context c, Helix_parser_context pc, Helix_func_decl f);
+HELIX_API Helix_ast_vector Helix_parser_context_from_string(Helix_context c, Helix_parser_context pc,
+                                                            Helix_string s);
 
 /* =========================================================================
  * Solver
