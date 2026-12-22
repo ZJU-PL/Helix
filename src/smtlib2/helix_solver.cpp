@@ -9,6 +9,8 @@
 #include "proof/model_prover.hpp"
 #include "proof/alethe_proof.hpp"
 #include "proof/proof_engine.hpp"
+#include "sat/lrat_proof.hpp"
+#include "sat/sat_solver_factory.hpp"
 
 #include <sstream>
 
@@ -137,14 +139,21 @@ void HelixSolver::init_engine() {
     bv_quant_unsat_assump_active_ = false;
     bv_unsat_core_active_ = false;
     bv_unsat_assump_active_ = false;
+    bv_lrat_active_ = false;
 }
 
 bool HelixSolver::can_use_fast_bv() const {
     if (!theory_.has_logic() || !theory_.logic().is_bit_vector()) return false;
-    if (options_.produce_proofs() || options_.proof_check_mode() ||
-        options_.produce_interpolants() || options_.proof_level() != ProofMode::NONE) {
+    const bool allow_lrat = (options_.proof_format() == "lrat") &&
+                            !options_.produce_interpolants() &&
+                            theory_.logic().name() == "QF_BV" &&
+                            has_cadical_backend() &&
+                            options_.sat_solver() != "builtin";
+    if (!allow_lrat && (options_.produce_proofs() || options_.proof_check_mode() ||
+                        options_.produce_interpolants() || options_.proof_level() != ProofMode::NONE)) {
         return false;
     }
+    if (allow_lrat && options_.produce_interpolants()) return false;
     const Logics& l = theory_.logic();
     if (l.name() == "ALL") {
         // Defer ALL-logic scripts until check_sat_internal() inspects whether assertions are pure BV
@@ -447,6 +456,7 @@ void HelixSolver::push(uint32_t levels) {
     bv_quant_unsat_assump_active_ = false;
     bv_unsat_core_active_ = false;
     bv_unsat_assump_active_ = false;
+    bv_lrat_active_ = false;
     last_result_ = LBool::UNKNOWN;
 }
 
@@ -518,6 +528,7 @@ LBool HelixSolver::assert_term(Term* term) {
     bv_quant_unsat_assump_active_ = false;
     bv_unsat_core_active_ = false;
     bv_unsat_assump_active_ = false;
+    bv_lrat_active_ = false;
     last_result_ = LBool::UNKNOWN;
     if (theory_.logic().name() == "QF_FF") {
         return LBool::UNKNOWN;
@@ -634,6 +645,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         can_use_fast_bv() && all_logic_is_pure_bv()) {
         bv_unsat_core_active_ = false;
         bv_unsat_assump_active_ = false;
+        bv_lrat_active_ = false;
         bv_quant_unsat_core_active_ = false;
         bv_quant_unsat_assump_active_ = false;
         bool track_cores = options_.produce_unsat_cores();
@@ -680,6 +692,10 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         }
         bv_theory_->set_elim_bvudiv(options_.pp_elim_bvudiv());
         bv_theory_->set_sat_profile(options_.sat_profile());
+        const bool want_lrat = (options_.proof_format() == "lrat") &&
+                               (options_.effective_proof_mode() != ProofMode::NONE) &&
+                               theory_.logic().name() == "QF_BV";
+        bv_theory_->set_lrat_mode(want_lrat);
         bv::BvResult bvr;
         {
             auto st = stats_.scope_state(sid_.st_bv);
@@ -691,6 +707,19 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             last_result_ = LBool::UNSAT;
             bv_unsat_core_active_ = track_cores;
             bv_unsat_assump_active_ = track_assumps;
+            bv_lrat_active_ = want_lrat && bv_theory_->lrat_mode();
+            if (bv_lrat_active_ && options_.proof_check_mode()) {
+                auto st = stats_.scope_state(sid_.st_proof_check);
+                auto tm = stats_.scope_timer(sid_.time_proof_check);
+                std::string err;
+                LratStats lstats;
+                if (!verify_lrat_indexed(bv_theory_->traced_original_clauses(),
+                                         bv_theory_->last_lrat_proof(),
+                                         bv_theory_->last_sat_assumptions(),
+                                         err, &lstats)) {
+                    options_.logger().error("LRAT proof check failed: " + err);
+                }
+            }
             return LBool::UNSAT;
         }
         if (bvr == bv::BvResult::SAT) {
@@ -1069,6 +1098,9 @@ std::string HelixSolver::get_proof_string() {
     }
     if (last_result_ != LBool::UNSAT) {
         throw SMTLIBException("No proof available (formula is not unsat)");
+    }
+    if (options_.proof_format() == "lrat" && bv_lrat_active_) {
+        return bv_theory_->last_lrat_proof();
     }
     if (options_.proof_format() == "alethe") {
         Term* resolute = ProofEngine::build_proof_term(theory_, engine_->get_proof(),

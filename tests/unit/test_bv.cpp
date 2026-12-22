@@ -16,7 +16,7 @@
 #include "proof/model_prover.hpp"
 #include "proof/proof_simplifier.hpp"
 #include "proof/resolute_rules.hpp"
-#include "sat/sat_solver_factory.hpp"
+#include "sat/lrat_proof.hpp"
 #include "sat/sat_solver_factory.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
@@ -3194,6 +3194,127 @@ static void test_bv_step6_sat_profiles_and_factory() {
     std::cout << "[PASS] test_bv_step6_sat_profiles_and_factory\n";
 }
 
+static void test_cadical_lrat_and_bv_proofs() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "test_cadical_lrat_and_bv_proofs FAILED: " << msg << "\n";
+            std::abort();
+        }
+    };
+    if (!has_cadical_backend()) {
+        std::cout << "[SKIP] test_cadical_lrat_and_bv_proofs (CaDiCaL unavailable)\n";
+        return;
+    }
+
+    // 1. Direct CaDiCaL LRAT tracing on PHP(3,2) + negative tampering checks.
+    {
+        Theory th(Logics::value_of("QF_UF"));
+        struct SilentLog : LogProxy { void log(int, const std::string&) override {} } log;
+        auto sat = make_sat_solver("cadical", th, log, nullptr);
+        chk(sat->supports_lrat_tracing(), "CaDiCaL must support LRAT tracing");
+        chk(sat->enable_lrat_tracing(), "enable_lrat_tracing succeeds");
+        int32_t v[3][2];
+        for (int p = 0; p < 3; ++p)
+            for (int h = 0; h < 2; ++h) v[p][h] = sat->new_var();
+        for (int p = 0; p < 3; ++p) sat->add_clause({v[p][0], v[p][1]});
+        for (int h = 0; h < 2; ++h)
+            for (int p1 = 0; p1 < 3; ++p1)
+                for (int p2 = p1 + 1; p2 < 3; ++p2) sat->add_clause({-v[p1][h], -v[p2][h]});
+        chk(sat->solve() == SatSolver::UNSAT, "PHP(3,2) is UNSAT");
+        std::string lrat = sat->extract_lrat_proof();
+        chk(!lrat.empty(), "LRAT proof text must be non-empty");
+        std::string err;
+        LratStats st;
+        chk(verify_lrat_indexed(sat->traced_original_clauses(), lrat, {}, err, &st),
+            ("PHP(3,2) LRAT verification failed: " + err).c_str());
+        chk(st.concluded_empty && st.added_steps > 0, "PHP(3,2) must derive empty clause");
+
+        // Negative: tampered antecedent / missing conclusion must fail.
+        chk(!verify_lrat_indexed(sat->traced_original_clauses(), "100 0 999999 0\n", {}, err),
+            "Bogus LRAT antecedent must fail");
+        chk(!verify_lrat_indexed(sat->traced_original_clauses(), "", {}, err),
+            "Empty LRAT proof without empty original clause must fail");
+        chk(!verify_lrat_text({{1}, {-1}}, "3 1 0 1 0\n", {}, err),
+            "LRAT proof without empty clause derivation must fail");
+    }
+
+    // 2. End-to-end HelixSolver QF_BV with :proof-format lrat (no BvToInt fallback!).
+    auto check_bv_lrat = [&](const char* name, const std::string& smt) {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        chk(parser.parse_string(smt) == 0, name);
+        chk(log.errs.empty(), (std::string(name) + " errors: " + log.errs).c_str());
+        chk(out.str().find("unsat") != std::string::npos, (std::string(name) + " expected unsat").c_str());
+        chk(solver.bv_theory() && solver.bv_theory()->lrat_mode(), (std::string(name) + " must use BvTheory LRAT").c_str());
+        std::string err;
+        LratStats st;
+        chk(verify_lrat_indexed(solver.bv_theory()->traced_original_clauses(),
+                                solver.bv_theory()->last_lrat_proof(),
+                                solver.bv_theory()->last_sat_assumptions(),
+                                err, &st),
+            (std::string(name) + " LRAT verify failed: " + err).c_str());
+        chk(st.concluded_empty || st.concluded_assumptions, name);
+    };
+
+    check_bv_lrat(
+        "qfbv-lrat-bvmul-comm",
+        "(set-option :produce-proofs true)\n"
+        "(set-option :proof-check-mode true)\n"
+        "(set-option :proof-format lrat)\n"
+        "(set-logic QF_BV)\n"
+        "(declare-const x (_ BitVec 8))\n"
+        "(declare-const y (_ BitVec 8))\n"
+        "(assert (not (= (bvmul x y) (bvmul y x))))\n"
+        "(check-sat)\n");
+
+    check_bv_lrat(
+        "qfbv-lrat-bvudiv-bvurem",
+        "(set-option :produce-proofs true)\n"
+        "(set-option :proof-check-mode true)\n"
+        "(set-option :proof-format lrat)\n"
+        "(set-logic QF_BV)\n"
+        "(declare-const a (_ BitVec 8))\n"
+        "(declare-const b (_ BitVec 8))\n"
+        "(assert (not (= b #x00)))\n"
+        "(assert (not (= (bvadd (bvmul b (bvudiv a b)) (bvurem a b)) a)))\n"
+        "(check-sat)\n");
+
+    check_bv_lrat(
+        "qfbv-lrat-incremental-assumptions",
+        "(set-option :produce-proofs true)\n"
+        "(set-option :proof-check-mode true)\n"
+        "(set-option :proof-format lrat)\n"
+        "(set-logic QF_BV)\n"
+        "(declare-const a (_ BitVec 8))\n"
+        "(declare-const b (_ BitVec 8))\n"
+        "(assert (= (bvadd a b) #x0f))\n"
+        "(push 1)\n"
+        "(assert (= a #x03))\n"
+        "(check-sat)\n"
+        "(pop 1)\n"
+        "(check-sat-assuming ((= a #x05) (= b #x05)))\n");
+
+    // Verify early false assertion still emits a valid LRAT proof.
+    check_bv_lrat(
+        "qfbv-lrat-const-false",
+        "(set-option :produce-proofs true)\n"
+        "(set-option :proof-check-mode true)\n"
+        "(set-option :proof-format lrat)\n"
+        "(set-logic QF_BV)\n"
+        "(assert (= #x01 #x02))\n"
+        "(check-sat)\n");
+
+    std::cout << "[PASS] test_cadical_lrat_and_bv_proofs\n";
+}
+
 int main() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -3210,6 +3331,7 @@ int main() {
     test_bv_step4_quant_mbqi();
     test_bv_step5_distinct_n_ite_and_ipasir_up();
     test_bv_step6_sat_profiles_and_factory();
+    test_cadical_lrat_and_bv_proofs();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

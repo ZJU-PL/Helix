@@ -71,6 +71,17 @@ public:
     virtual int simplify() { return 0; }
     virtual int fixed(int32_t lit) const { (void)lit; return 0; }
 
+    // Optional ASCII LRAT proof tracing (implemented by CaDiCaL 3.x backend).
+    // Call enable_lrat_tracing() BEFORE adding any clauses or solving.
+    virtual bool supports_lrat_tracing() const noexcept { return false; }
+    virtual bool enable_lrat_tracing() { return false; }
+    virtual bool lrat_tracing_enabled() const noexcept { return false; }
+    virtual std::string extract_lrat_proof() { return {}; }
+    virtual const std::vector<std::pair<uint64_t, std::vector<int32_t>>>& traced_original_clauses() const {
+        static const std::vector<std::pair<uint64_t, std::vector<int32_t>>> kEmpty;
+        return kEmpty;
+    }
+
     // Optional termination callback: return non-zero to abort solve().
     virtual void set_terminate(void* state, int (*cb)(void* state)) {
         (void)state;

@@ -91,6 +91,11 @@ public:
     bool elim_bvudiv() const noexcept { return elim_bvudiv_; }
     void set_sat_profile(std::string_view p) { sat_profile_ = std::string(p); }
     const std::string& sat_profile() const noexcept { return sat_profile_; }
+    void set_lrat_mode(bool enabled) noexcept { lrat_mode_ = enabled; }
+    bool lrat_mode() const noexcept { return lrat_mode_; }
+    const std::string& last_lrat_proof() const noexcept { return last_lrat_proof_; }
+    const std::vector<std::pair<uint64_t, std::vector<int32_t>>>& traced_original_clauses() const;
+    const std::vector<int32_t>& last_sat_assumptions() const noexcept { return last_sat_assumptions_; }
 
 private:
     struct LitClauseHash {
@@ -279,6 +284,10 @@ private:
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> model_sls_vals_;
     bool sls_active_ = false;
     bool elim_bvudiv_ = false;
+    bool lrat_mode_ = false;
+    bool sat_lrat_active_ = false;
+    std::string last_lrat_proof_;
+    std::vector<int32_t> last_sat_assumptions_;
     std::string sat_profile_ = "default";
     std::unordered_map<FunctionSymbol*, std::vector<std::pair<std::vector<Term*>, Term*>>> model_uf_tables_;
     std::unordered_map<Term*, std::vector<std::pair<Term*, Term*>>, TermPtrHash, TermPtrEq> model_arr_entries_;

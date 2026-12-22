@@ -295,8 +295,8 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     }
     if (key == ":proof-format") {
         std::string l = to_lower_copy(as_str());
-        if (l != "resolute" && l != "alethe") {
-            throw SMTLIBException("Invalid proof-format: " + l + " (expected resolute or alethe)");
+        if (l != "resolute" && l != "alethe" && l != "lrat") {
+            throw SMTLIBException("Invalid proof-format: " + l + " (expected resolute, alethe, or lrat)");
         }
         proof_format_ = l;
         return;

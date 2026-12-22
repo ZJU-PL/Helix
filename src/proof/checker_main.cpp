@@ -2,6 +2,7 @@
 #include "option/option_map.hpp"
 #include "proof/alethe_proof.hpp"
 #include "proof/proof_engine.hpp"
+#include "sat/lrat_proof.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "util/logger.hpp"
@@ -58,6 +59,7 @@ int main(int argc, char** argv) {
     bool resolute_mode = false;
     bool alethe_mode = false;
     bool legacy_mode = false;
+    bool lrat_mode = false;
     bool strict_no_oracle = false;
     const char* input_path = nullptr;
     for (int i = 1; i < argc; ++i) {
@@ -65,11 +67,12 @@ int main(int argc, char** argv) {
         if (arg == "--resolute") resolute_mode = true;
         else if (arg == "--alethe") alethe_mode = true;
         else if (arg == "--legacy") legacy_mode = true;
+        else if (arg == "--lrat") lrat_mode = true;
         else if (arg == "--no-oracle") strict_no_oracle = true;
         else input_path = argv[i];
     }
     if (!input_path) {
-        std::cerr << "USAGE: helix_proofcheck [--resolute] [--alethe] [--legacy] [--no-oracle] <input.smt2>\n";
+        std::cerr << "USAGE: helix_proofcheck [--resolute] [--alethe] [--legacy] [--lrat] [--no-oracle] <input.smt2>\n";
         return 1;
     }
     helix::DefaultLogger logger;
@@ -83,9 +86,34 @@ int main(int argc, char** argv) {
     if (alethe_mode) {
         options.set(":proof-format", std::string("alethe"));
     }
+    if (lrat_mode) {
+        options.set(":proof-format", std::string("lrat"));
+    }
     helix::HelixSolver solver(options);
     helix::SMTLIB2Parser parser(solver, options, std::cout);
     int rc = parser.parse_file(input_path);
+    if (rc == 0 && lrat_mode) {
+        if (!solver.bv_theory() || !solver.bv_theory()->lrat_mode()) {
+            std::cerr << "(error \"LRAT proof unavailable for this query (requires QF_BV + CaDiCaL)\")\n";
+            return 2;
+        }
+        std::string err;
+        helix::LratStats lstats;
+        if (!helix::verify_lrat_indexed(solver.bv_theory()->traced_original_clauses(),
+                                        solver.bv_theory()->last_lrat_proof(),
+                                        solver.bv_theory()->last_sat_assumptions(),
+                                        err, &lstats)) {
+            std::cerr << "(error \"LRAT check failed: " << err << "\")\n";
+            return 2;
+        }
+        std::cout << "; lrat-ok orig=" << lstats.original_clauses
+                  << " added=" << lstats.added_steps
+                  << " del=" << lstats.deletion_steps
+                  << " rat=" << lstats.rat_steps
+                  << " empty=" << (lstats.concluded_empty ? 1 : 0)
+                  << " assump=" << (lstats.concluded_assumptions ? 1 : 0) << "\n";
+        return 0;
+    }
     if (rc == 0 && (resolute_mode || alethe_mode || legacy_mode)) {
         helix::Term* pf = nullptr;
         try {

@@ -20,6 +20,7 @@ add_library(helix_core STATIC
     sat/kissat_solver.cpp
     sat/cms_solver.cpp
     sat/sat_solver_factory.cpp
+    sat/lrat_proof.cpp
     # convert
     convert/smt_affine_term.cpp
     convert/bv_to_int.cpp

@@ -2,7 +2,11 @@
 
 #include "sat/sat_solver.hpp"
 
+#include <cstdint>
+#include <cstdio>
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace CaDiCaL {
@@ -29,6 +33,13 @@ public:
     bool failed(int32_t lit) const override;
     int simplify() override;
     int fixed(int32_t lit) const override;
+    bool supports_lrat_tracing() const noexcept override { return true; }
+    bool enable_lrat_tracing() override;
+    bool lrat_tracing_enabled() const noexcept override { return lrat_enabled_; }
+    std::string extract_lrat_proof() override;
+    const std::vector<std::pair<uint64_t, std::vector<int32_t>>>& traced_original_clauses() const override {
+        return traced_clauses_;
+    }
     void set_terminate(void* state, int (*cb)(void* state)) override;
     void set_lazy_checker(LazyTheoryChecker* checker) override;
     bool supports_lazy_checker() const noexcept override { return true; }
@@ -38,6 +49,7 @@ public:
 
 private:
     void disconnect_prop();
+    void sync_lrat_clause_id();
     struct TermAdapter;
     struct PropAdapter;
 
@@ -51,6 +63,14 @@ private:
     int32_t max_var_ = 0;
     std::vector<int32_t> pending_assumptions_;
     std::vector<int8_t> model_snap_; // 1-indexed snapshot after SAT so add()/new_var() never invalidates value()
+    bool lrat_enabled_ = false;
+    bool lrat_concluded_ = false;
+    bool lrat_dirty_id_ = false;
+    long lrat_scan_pos_ = 0;
+    uint64_t lrat_next_id_ = 1;
+    std::FILE* lrat_file_ = nullptr;
+    std::vector<int32_t> cur_clause_;
+    std::vector<std::pair<uint64_t, std::vector<int32_t>>> traced_clauses_;
 };
 #endif
 

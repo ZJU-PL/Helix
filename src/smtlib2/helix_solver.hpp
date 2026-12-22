@@ -80,6 +80,7 @@ public:
     std::string statistics_report() const;
     std::string format_statistics_short() const;
     const StatsRegistry& stats() const noexcept { return stats_; }
+    bv::BvTheory* bv_theory() const noexcept { return bv_theory_.get(); }
     void attach_signal_flags(const volatile std::sig_atomic_t* cancel_flag,
                              const volatile std::sig_atomic_t* timeout_flag) noexcept {
         timeout_.set_external_flags(cancel_flag, timeout_flag);
@@ -183,6 +184,7 @@ private:
     bool bv_quant_unsat_assump_active_ = false;
     bool bv_unsat_core_active_ = false;
     bool bv_unsat_assump_active_ = false;
+    bool bv_lrat_active_ = false;
     bool model_valid_ = false;
     LBool last_result_ = LBool::UNKNOWN;
     ReasonUnknown reason_unknown_ = ReasonUnknown::NONE;

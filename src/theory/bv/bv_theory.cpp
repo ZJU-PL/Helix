@@ -1,4 +1,5 @@
 #include "theory/bv/bv_theory.hpp"
+#include "logic/exceptions.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "sat/sat_solver_factory.hpp"
@@ -314,11 +315,19 @@ void BvTheory::reset() {
     model_sort_defaults_.clear();
     model_u_ctr_ = 0;
     declared_consts_.clear();
+    sat_lrat_active_ = false;
+    last_lrat_proof_.clear();
+    last_sat_assumptions_.clear();
+}
+
+const std::vector<std::pair<uint64_t, std::vector<int32_t>>>& BvTheory::traced_original_clauses() const {
+    static const std::vector<std::pair<uint64_t, std::vector<int32_t>>> kEmpty;
+    return sat_ ? sat_->traced_original_clauses() : kEmpty;
 }
 
 void BvTheory::ensure_initialized(std::string_view backend, bool track_cores) {
     std::string req(backend);
-    if (sat_ && backend_name_ == req && core_mode_ == track_cores) return;
+    if (sat_ && backend_name_ == req && core_mode_ == track_cores && sat_lrat_active_ == lrat_mode_) return;
     uint32_t saved_level = cur_level_;
     reset();
     cur_level_ = saved_level;
@@ -333,6 +342,14 @@ void BvTheory::ensure_initialized(std::string_view backend, bool track_cores) {
     backend_name_ = req;
     core_mode_ = track_cores;
     sat_ = make_sat_solver(backend, th_, logger_, term_req_);
+    sat_lrat_active_ = false;
+    if (lrat_mode_) {
+        if (!sat_->supports_lrat_tracing() || !sat_->enable_lrat_tracing()) {
+            throw SMTLIBException("SAT backend '" + std::string(sat_->name()) +
+                                  "' does not support LRAT proof tracing");
+        }
+        sat_lrat_active_ = true;
+    }
     if (!sat_profile_.empty() && sat_profile_ != "default") {
         sat_->set_profile(sat_profile_);
     }
@@ -440,6 +457,8 @@ void BvTheory::pop(uint32_t levels) {
     }
     unsat_core_names_.clear();
     unsat_assumptions_.clear();
+    last_lrat_proof_.clear();
+    last_sat_assumptions_.clear();
     model_sls_vals_.clear();
     sls_active_ = false;
 }
@@ -2473,6 +2492,8 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     ensure_initialized(backend, track_cores);
     unsat_core_names_.clear();
     unsat_assumptions_.clear();
+    last_lrat_proof_.clear();
+    last_sat_assumptions_.clear();
     model_sls_vals_.clear();
     sls_active_ = false;
     work_steps_ = 0;
@@ -2496,7 +2517,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     // Bitwuzla flatten_and on fresh level-0 non-core solves:
     // Expand top-level (and a b ...) before variable substitution, embedded_constraints, skeleton_preproc, and BvSls!
     const size_t orig_batch_n = new_rewritten.size();
-    const bool allow_global_preproc = !track_cores && !track_assumptions && cur_level_ == 0 &&
+    const bool allow_global_preproc = !lrat_mode_ && !track_cores && !track_assumptions && cur_level_ == 0 &&
                                       assertion_marks.empty() && start_idx == 0;
     if (allow_global_preproc && !new_rewritten.empty()) {
         std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_flat;
@@ -2557,7 +2578,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
         }
     };
     bool single_level_batch = assertion_marks.empty() || start_idx >= assertion_marks.back();
-    if (!track_cores && single_level_batch && !new_rewritten.empty()) {
+    if (!lrat_mode_ && !track_cores && single_level_batch && !new_rewritten.empty()) {
         bool pass_changed = false;
         auto is_lit_term = [&](Term* t) noexcept {
             return t == th_.true_term() || t == th_.false_term() || t->is_constant();
@@ -3204,17 +3225,25 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
             return BvResult::UNKNOWN;
         }
         // Re-apply active level & core & call assumptions before every solve()!
+        last_sat_assumptions_.clear();
         if (track_cores) {
             for (const auto& sa : synced_assertions_) {
-                if (sa.core_act != 0) sat_->assume(sa.core_act);
+                if (sa.core_act != 0) {
+                    sat_->assume(sa.core_act);
+                    last_sat_assumptions_.push_back(sa.core_act);
+                }
             }
         } else {
             for (uint32_t lvl = 1; lvl <= cur_level_ && lvl < level_acts_.size(); ++lvl) {
-                if (level_acts_[lvl] != 0) sat_->assume(level_acts_[lvl]);
+                if (level_acts_[lvl] != 0) {
+                    sat_->assume(level_acts_[lvl]);
+                    last_sat_assumptions_.push_back(level_acts_[lvl]);
+                }
             }
         }
         for (const auto& [aa, _] : call_assumps) {
             sat_->assume(aa);
+            last_sat_assumptions_.push_back(aa);
         }
 
         if (sat_->supports_lazy_checker() && !opaque_terms_.empty() &&
@@ -3226,6 +3255,9 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
         int res = sat_->solve();
         sat_->set_lazy_checker(nullptr);
         if (res == SatSolver::UNSAT) {
+            if (sat_lrat_active_) {
+                last_lrat_proof_ = sat_->extract_lrat_proof();
+            }
             if (track_cores) {
                 std::unordered_set<std::string> seen_nm;
                 for (const auto& sa : synced_assertions_) {

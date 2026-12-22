@@ -120,7 +120,90 @@ CadicalSolver::~CadicalSolver() {
     if (solver_) {
         disconnect_prop();
         if (term_connected_) solver_->disconnect_terminator();
+        if (lrat_enabled_) {
+            solver_->close_proof_trace();
+            lrat_enabled_ = false;
+        }
     }
+    if (lrat_file_) {
+        std::fclose(lrat_file_);
+        lrat_file_ = nullptr;
+    }
+}
+
+bool CadicalSolver::enable_lrat_tracing() {
+    if (lrat_enabled_) return true;
+    if (max_var_ != 0 || !traced_clauses_.empty()) return false;
+    std::FILE* fp = std::tmpfile();
+    if (!fp) return false;
+    solver_->set("lrat", 1);
+    solver_->set("binary", 0);
+    if (!solver_->trace_proof(fp, "helix-lrat")) {
+        std::fclose(fp);
+        return false;
+    }
+    lrat_file_ = fp;
+    lrat_enabled_ = true;
+    lrat_dirty_id_ = false;
+    lrat_scan_pos_ = 0;
+    lrat_next_id_ = 1;
+    return true;
+}
+
+void CadicalSolver::sync_lrat_clause_id() {
+    if (!lrat_enabled_ || !lrat_file_ || !lrat_dirty_id_) return;
+    solver_->flush_proof_trace();
+    std::fflush(lrat_file_);
+    std::fseek(lrat_file_, 0, SEEK_END);
+    long end_pos = std::ftell(lrat_file_);
+    if (end_pos > lrat_scan_pos_) {
+        std::string chunk(static_cast<size_t>(end_pos - lrat_scan_pos_), '\0');
+        std::fseek(lrat_file_, lrat_scan_pos_, SEEK_SET);
+        size_t nr = std::fread(chunk.data(), 1, chunk.size(), lrat_file_);
+        chunk.resize(nr);
+        size_t p = 0;
+        while (p < chunk.size()) {
+            size_t eol = chunk.find('\n', p);
+            size_t line_end = (eol == std::string::npos) ? chunk.size() : eol;
+            size_t i = p;
+            while (i < line_end && (chunk[i] == ' ' || chunk[i] == '\t')) ++i;
+            if (i < line_end && chunk[i] >= '0' && chunk[i] <= '9') {
+                uint64_t cid = 0;
+                while (i < line_end && chunk[i] >= '0' && chunk[i] <= '9') {
+                    cid = cid * 10 + static_cast<uint64_t>(chunk[i] - '0');
+                    ++i;
+                }
+                while (i < line_end && (chunk[i] == ' ' || chunk[i] == '\t')) ++i;
+                bool is_del = (i < line_end && chunk[i] == 'd');
+                if (!is_del && cid >= lrat_next_id_) {
+                    lrat_next_id_ = cid + 1;
+                }
+            }
+            if (eol == std::string::npos) break;
+            p = eol + 1;
+        }
+        lrat_scan_pos_ = end_pos;
+    }
+    lrat_dirty_id_ = false;
+}
+
+std::string CadicalSolver::extract_lrat_proof() {
+    if (!lrat_enabled_ || !lrat_file_) return {};
+    if (!lrat_concluded_) {
+        solver_->conclude();
+        lrat_concluded_ = true;
+        lrat_dirty_id_ = true;
+    }
+    solver_->flush_proof_trace();
+    std::fflush(lrat_file_);
+    std::fseek(lrat_file_, 0, SEEK_END);
+    long sz = std::ftell(lrat_file_);
+    if (sz <= 0) return {};
+    std::string out(static_cast<size_t>(sz), '\0');
+    std::fseek(lrat_file_, 0, SEEK_SET);
+    size_t nread = std::fread(out.data(), 1, static_cast<size_t>(sz), lrat_file_);
+    out.resize(nread);
+    return out;
 }
 
 int32_t CadicalSolver::new_var() {
@@ -130,7 +213,20 @@ int32_t CadicalSolver::new_var() {
 void CadicalSolver::add(int32_t lit) {
     assert(std::abs(lit) <= max_var_);
     disconnect_prop();
+    lrat_concluded_ = false;
+    if (lrat_enabled_) {
+        if (lit == 0) {
+            sync_lrat_clause_id();
+            traced_clauses_.emplace_back(lrat_next_id_++, std::move(cur_clause_));
+            cur_clause_.clear();
+        } else {
+            cur_clause_.push_back(lit);
+        }
+    }
     solver_->add(lit);
+    // CaDiCaL 3.1.1 may interleave derived/deletion steps during `add(0)` (e.g., eager
+    // strengthening/subsumption), advancing clause IDs before the next original clause is added.
+    if (lrat_enabled_ && lit == 0) lrat_dirty_id_ = true;
 }
 
 void CadicalSolver::assume(int32_t lit) {
@@ -156,13 +252,15 @@ void CadicalSolver::set_profile(std::string_view profile) {
 
 int CadicalSolver::solve() {
     disconnect_prop();
+    lrat_concluded_ = false;
     for (int32_t a : pending_assumptions_) {
         solver_->assume(a);
     }
     pending_assumptions_.clear();
     model_snap_.clear();
 
-    const bool use_prop = !dirty_vars_ && (lazy_checker_ != nullptr && max_var_ > 0 && max_var_ <= 20000);
+    const bool use_prop = !lrat_enabled_ && !dirty_vars_ &&
+                          (lazy_checker_ != nullptr && max_var_ > 0 && max_var_ <= 20000);
     if (use_prop) {
         prop_adapter_->checker = lazy_checker_;
         prop_adapter_->max_var = max_var_;
@@ -178,6 +276,7 @@ int CadicalSolver::solve() {
 
     int res = solver_->solve();
     if (!use_prop) dirty_vars_ = true;
+    if (lrat_enabled_) lrat_dirty_id_ = true;
 
     if (res == 10) {
         model_snap_.assign(static_cast<size_t>(max_var_) + 1, 0);

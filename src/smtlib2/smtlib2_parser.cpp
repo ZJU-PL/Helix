@@ -1026,10 +1026,10 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 out_stream().flush();
             } else if (c == "get-proof") {
                 expect(lex, TokKind::RParen, "')'");
-                if (options_.proof_format() == "alethe") {
-                    std::string alethe = script_.get_proof_string();
-                    out_stream() << alethe;
-                    if (!alethe.empty() && alethe.back() != '\n') out_stream() << "\n";
+                if (options_.proof_format() == "alethe" || options_.proof_format() == "lrat") {
+                    std::string ptxt = script_.get_proof_string();
+                    out_stream() << ptxt;
+                    if (!ptxt.empty() && ptxt.back() != '\n') out_stream() << "\n";
                 } else {
                     Term* proof = script_.get_proof();
                     out_stream() << print_term::format_term(proof, options_.print_terms_cse()) << "\n";
