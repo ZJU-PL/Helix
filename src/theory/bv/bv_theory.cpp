@@ -2325,12 +2325,12 @@ void BvTheory::build_model_tables() {
                         bool ok = true;
                         for (uint32_t r : members) {
                             if (values_equal_ext(eval_array_select(cls_val[r], k), va)) { ok = false; break; }
-                            Term* cand = th_.term(sto_f, std::array<Term*, 3>{cls_val[r], k, va});
+                            Term* cand = canonicalize_array_store(th_, sto_f, cls_val[r], k, va);
                             if (collides_with_used(rs, cand)) { ok = false; break; }
                         }
                         if (!ok) continue;
                         for (uint32_t r : members) {
-                            cls_val[r] = th_.term(sto_f, std::array<Term*, 3>{cls_val[r], k, va});
+                            cls_val[r] = canonicalize_array_store(th_, sto_f, cls_val[r], k, va);
                         }
                         bumped = true;
                     }
@@ -3361,6 +3361,21 @@ void unwrap_array_val(Term* arr, Term*& out_base, std::vector<std::pair<Term*, T
 bool values_equal_ext(Term* a, Term* b) {
     if (a == b) return true;
     if (!a || !b) return false;
+    if (a->is_constant() && b->is_constant() &&
+        a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
+        return a->as_const()->rational() == b->as_const()->rational();
+    }
+    if (a->is_application() && b->is_application()) {
+        auto* aa = a->as_app();
+        auto* ab = b->as_app();
+        if (aa->function()->is_constructor() && ab->function()->is_constructor()) {
+            if (aa->function() != ab->function() || aa->num_params() != ab->num_params()) return false;
+            for (size_t i = 0; i < aa->num_params(); ++i) {
+                if (!values_equal_ext(aa->param(i), ab->param(i))) return false;
+            }
+            return true;
+        }
+    }
     Sort* sa = a->sort()->real_sort();
     Sort* sb = b->sort()->real_sort();
     if (!sa->is_array_sort() || !sb->is_array_sort() || !sa->equals_sort(sb)) return false;
@@ -3383,9 +3398,23 @@ bool values_equal_ext(Term* a, Term* b) {
     Term* db = nullptr;
     bool ca = is_const_arr(ba, da);
     bool cb = is_const_arr(bb, db);
+    Sort* idx_s = sa->args()[0]->real_sort();
+    if (ca && cb && idx_s->is_bool_sort()) {
+        auto lookup_bool = [&](const std::vector<std::pair<Term*, Term*>>& es, Term* def, bool bval) -> Term* {
+            for (const auto& [k, v] : es) {
+                if (k->is_application() && k->as_app()->num_params() == 0) {
+                    std::string_view nm = k->as_app()->function()->name();
+                    if ((bval && nm == smtlib::TRUE_SYM) || (!bval && nm == smtlib::FALSE_SYM)) return v;
+                }
+            }
+            return def;
+        };
+        return values_equal_ext(lookup_bool(ea, da, false), lookup_bool(eb, db, false)) &&
+               values_equal_ext(lookup_bool(ea, da, true), lookup_bool(eb, db, true));
+    }
     if (ca && cb) {
         if (!values_equal_ext(da, db)) return false;
-    } else if (ba != bb) {
+    } else if (!values_equal_ext(ba, bb)) {
         return false;
     }
 

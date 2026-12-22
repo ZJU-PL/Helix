@@ -839,6 +839,7 @@ Helix_goal HELIX_API Helix_goal_translate(Helix_context source, Helix_goal g, He
             if (sg->base_model) dg->set_base_model(sg->base_model);
         } else {
             translator tr(src_ctx->theory(), dst_ctx->theory());
+            src_ctx->copy_rec_defs_to(*dst_ctx, tr);
             for (Term* f : sg->formulas) dg->formulas.push_back(tr.translate_term(f));
             for (const auto& [fn, def] : sg->mc) {
                 dg->mc.emplace_back(tr.translate_fun(fn), tr.translate_term(def));

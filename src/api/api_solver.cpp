@@ -504,8 +504,9 @@ Helix_solver HELIX_API Helix_solver_translate(Helix_context source, Helix_solver
         for (Term* a : src_sr->solver->get_assertions()) {
             dst_sr->solver->assert_term(tr_s.translate_term(a));
         }
-        if (!src_sr->tracked_assertions.empty()) {
+        if (!src_sr->tracked_assertions.empty() || src_ctx->has_rec_defs()) {
             translator tr_c(src_ctx->theory(), dst_ctx->theory());
+            src_ctx->copy_rec_defs_to(*dst_ctx, tr_c);
             dst_sr->tracked_assertions.reserve(src_sr->tracked_assertions.size());
             for (const auto& [ta, tp] : src_sr->tracked_assertions) {
                 dst_sr->tracked_assertions.emplace_back(tr_c.translate_term(ta), tr_c.translate_term(tp));
@@ -1421,6 +1422,116 @@ namespace helix::api {
 
 namespace {
 
+bool snapshot_values_equal(Term* a, Term* b);
+
+void snapshot_unwrap_array(Term* t, Term*& base_out, std::vector<std::pair<Term*, Term*>>& entries) {
+    Term* cur = t;
+    while (cur && cur->is_application()) {
+        auto* app = cur->as_app();
+        if (app->function()->name() != smtlib::STORE || app->num_params() != 3) break;
+        Term* k = app->param(1);
+        Term* v = app->param(2);
+        bool seen = false;
+        for (const auto& [ek, _] : entries) {
+            if (snapshot_values_equal(ek, k)) { seen = true; break; }
+        }
+        if (!seen) entries.emplace_back(k, v);
+        cur = app->param(0);
+    }
+    base_out = cur;
+}
+
+bool snapshot_values_equal(Term* a, Term* b) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    if (a->is_constant() && b->is_constant() &&
+        a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
+        return a->as_const()->rational() == b->as_const()->rational();
+    }
+    if (a->is_application() && b->is_application()) {
+        auto* aa = a->as_app();
+        auto* ab = b->as_app();
+        if (aa->function()->is_constructor() && ab->function()->is_constructor()) {
+            if (aa->function() != ab->function() || aa->num_params() != ab->num_params()) return false;
+            for (size_t i = 0; i < aa->num_params(); ++i) {
+                if (!snapshot_values_equal(aa->param(i), ab->param(i))) return false;
+            }
+            return true;
+        }
+    }
+    Sort* sa = a->sort()->real_sort();
+    Sort* sb = b->sort()->real_sort();
+    if (!sa->is_array_sort() || !sb->is_array_sort() || !sa->equals_sort(sb)) return false;
+
+    Term* ba = nullptr;
+    Term* bb = nullptr;
+    std::vector<std::pair<Term*, Term*>> ea, eb;
+    snapshot_unwrap_array(a, ba, ea);
+    snapshot_unwrap_array(b, bb, eb);
+
+    auto is_const_arr = [](Term* t, Term*& def_out) -> bool {
+        if (t && t->is_application() && t->as_app()->function()->name() == smtlib::CONST_SYM &&
+            t->as_app()->num_params() == 1) {
+            def_out = t->as_app()->param(0);
+            return true;
+        }
+        return false;
+    };
+    Term* da = nullptr;
+    Term* db = nullptr;
+    bool ca = is_const_arr(ba, da);
+    bool cb = is_const_arr(bb, db);
+
+    auto find_entry = [](const std::vector<std::pair<Term*, Term*>>& es, Term* idx) -> Term* {
+        for (const auto& [k, v] : es) {
+            if (snapshot_values_equal(k, idx)) return v;
+        }
+        return nullptr;
+    };
+
+    // Finite-domain exact check for Bool-indexed arrays (domain size = 2).
+    Sort* idx_s = sa->args()[0]->real_sort();
+    if (ca && cb && idx_s->is_bool_sort()) {
+        auto lookup_bool = [&](const std::vector<std::pair<Term*, Term*>>& es, Term* def, bool bval) -> Term* {
+            for (const auto& [k, v] : es) {
+                if (k->is_application() && k->as_app()->num_params() == 0) {
+                    std::string_view nm = k->as_app()->function()->name();
+                    if ((bval && nm == smtlib::TRUE_SYM) || (!bval && nm == smtlib::FALSE_SYM)) return v;
+                }
+            }
+            return def;
+        };
+        return snapshot_values_equal(lookup_bool(ea, da, false), lookup_bool(eb, db, false)) &&
+               snapshot_values_equal(lookup_bool(ea, da, true), lookup_bool(eb, db, true));
+    }
+
+    if (ca && cb) {
+        if (!snapshot_values_equal(da, db)) return false;
+    } else if (!snapshot_values_equal(ba, bb)) {
+        return false;
+    }
+
+    for (const auto& [k, va] : ea) {
+        Term* vb = find_entry(eb, k);
+        if (vb) {
+            if (!snapshot_values_equal(va, vb)) return false;
+        } else if (cb) {
+            if (!snapshot_values_equal(va, db)) return false;
+        } else {
+            return false;
+        }
+    }
+    for (const auto& [k, vb] : eb) {
+        if (find_entry(ea, k)) continue;
+        if (ca) {
+            if (!snapshot_values_equal(vb, da)) return false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completion, bool& ok);
 
 } // namespace
@@ -1530,7 +1641,12 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
         if (auto it = mr.func_interp_map.find(fn); it != mr.func_interp_map.end() && it->second) {
             func_interp_ref* fi = it->second;
             for (func_entry_ref* e : fi->entries) {
-                if (e && e->args == av) return ModelBuilder::normalize_constant(th, e->value);
+                if (!e || e->args.size() != av.size()) continue;
+                bool match = true;
+                for (size_t k = 0; k < av.size(); ++k) {
+                    if (!snapshot_values_equal(e->args[k], av[k])) { match = false; break; }
+                }
+                if (match) return ModelBuilder::normalize_constant(th, e->value);
             }
             if (fi->else_val) return ModelBuilder::normalize_constant(th, fi->else_val);
         }
@@ -1589,12 +1705,7 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
         for (size_t i = 1; i < ps.size(); ++i) {
             Term* cur = eval_snapshot(th, mr, ps[i], completion, ok);
             if (!ok) return nullptr;
-            if (prev->is_constant() && cur->is_constant() &&
-                prev->sort()->is_numeric_sort() && cur->sort()->is_numeric_sort()) {
-                if (prev->as_const()->rational() != cur->as_const()->rational()) return th.false_term();
-            } else if (prev != cur) {
-                return th.false_term();
-            }
+            if (!snapshot_values_equal(prev, cur)) return th.false_term();
             prev = cur;
         }
         return th.true_term();
@@ -1609,12 +1720,7 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
         }
         for (size_t i = 0; i < vals.size(); ++i) {
             for (size_t j = i + 1; j < vals.size(); ++j) {
-                if (vals[i]->is_constant() && vals[j]->is_constant() &&
-                    vals[i]->sort()->is_numeric_sort() && vals[j]->sort()->is_numeric_sort()) {
-                    if (vals[i]->as_const()->rational() == vals[j]->as_const()->rational()) return th.false_term();
-                } else if (vals[i] == vals[j]) {
-                    return th.false_term();
-                }
+                if (snapshot_values_equal(vals[i], vals[j])) return th.false_term();
             }
         }
         return th.true_term();
@@ -1697,7 +1803,7 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
         while (arr && arr->is_application()) {
             auto* aa = arr->as_app();
             if (aa->function()->name() == smtlib::STORE && aa->num_params() == 3) {
-                if (aa->param(1) == idx) return aa->param(2);
+                if (snapshot_values_equal(aa->param(1), idx)) return aa->param(2);
                 arr = aa->param(0);
             } else if (aa->function()->name() == smtlib::CONST_SYM && aa->num_params() == 1) {
                 return aa->param(0);
@@ -1718,14 +1824,14 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
         while (cur->is_application() && cur->as_app()->function()->name() == smtlib::STORE) {
             auto* sa = cur->as_app();
             bool seen = false;
-            for (const auto& [k, _] : entries) if (k == sa->param(1)) { seen = true; break; }
+            for (const auto& [k, _] : entries) if (snapshot_values_equal(k, sa->param(1))) { seen = true; break; }
             if (!seen) entries.emplace_back(sa->param(1), sa->param(2));
             cur = sa->param(0);
         }
         Term* bdef = (cur->is_application() && cur->as_app()->function()->name() == smtlib::CONST_SYM)
             ? cur->as_app()->param(0) : nullptr;
         std::vector<std::pair<Term*, Term*>> filt;
-        for (auto& [k, v] : entries) if (!bdef || v != bdef) filt.emplace_back(k, v);
+        for (auto& [k, v] : entries) if (!bdef || !snapshot_values_equal(v, bdef)) filt.emplace_back(k, v);
         std::sort(filt.begin(), filt.end(), [](const auto& a, const auto& b) {
             return a.first->to_string() < b.first->to_string();
         });
@@ -1796,7 +1902,12 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
         if (auto it = mr.func_interp_map.find(fn); it != mr.func_interp_map.end() && it->second) {
             func_interp_ref* fi = it->second;
             for (func_entry_ref* e : fi->entries) {
-                if (e && e->args == av) return ModelBuilder::normalize_constant(th, e->value);
+                if (!e || e->args.size() != av.size()) continue;
+                bool match = true;
+                for (size_t k = 0; k < av.size(); ++k) {
+                    if (!snapshot_values_equal(e->args[k], av[k])) { match = false; break; }
+                }
+                if (match) return ModelBuilder::normalize_constant(th, e->value);
             }
             if (fi->else_val) return ModelBuilder::normalize_constant(th, fi->else_val);
         }
@@ -2077,6 +2188,7 @@ Helix_model HELIX_API Helix_model_translate(Helix_context c, Helix_model m, Heli
         auto* dst_ctx = to_ctx(dst);
         auto* src_mr = to_model(m);
         translator tr(src_ctx->theory(), dst_ctx->theory());
+        src_ctx->copy_rec_defs_to(*dst_ctx, tr);
         auto* dst_mr = new model_ref(*dst_ctx);
         *dst_mr->mutated = true;
         for (const auto& [fn, val] : src_mr->const_interps) {

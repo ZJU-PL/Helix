@@ -391,6 +391,26 @@ public:
         return it == rec_defs_.end() ? nullptr : &it->second;
     }
     bool has_rec_defs() const noexcept { return !rec_defs_.empty(); }
+    const std::unordered_map<FunctionSymbol*, rec_def>& rec_defs() const noexcept { return rec_defs_; }
+    void copy_rec_defs_to(context& dst, translator& tr) const {
+        if (rec_defs_.empty() || &dst == this) return;
+        for (const auto& [sfn, _] : rec_defs_) {
+            dst.declare_rec(tr.translate_fun(sfn));
+        }
+        for (const auto& [sfn, srd] : rec_defs_) {
+            if (!srd.defined) continue;
+            FunctionSymbol* dfn = tr.translate_fun(sfn);
+            rec_def& drd = dst.declare_rec(dfn);
+            if (drd.defined) continue;
+            drd.vars.reserve(srd.vars.size());
+            for (TermVariable* v : srd.vars) {
+                Term* tv = tr.translate_term(v);
+                if (tv && tv->is_variable()) drd.vars.push_back(tv->as_var());
+            }
+            drd.body = tr.translate_term(srd.body);
+            drd.defined = (drd.vars.size() == srd.vars.size() && drd.body != nullptr);
+        }
+    }
 
     // Holds a reference on `o` for the lifetime of a borrowed raw pointer when user RC is on.
     void hold(object* o) { if (o && user_rc_) o->inc_ref(); }

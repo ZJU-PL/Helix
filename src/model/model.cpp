@@ -1328,6 +1328,116 @@ Term* ModelBuilder::eval_uf(FunctionSymbol* fn, const std::vector<Term*>& arg_va
     return get_default_value(fn->return_sort());
 }
 
+namespace {
+bool model_values_equal_ext(Term* a, Term* b);
+
+void model_unwrap_array(Term* t, Term*& base_out, std::vector<std::pair<Term*, Term*>>& entries) {
+    Term* cur = t;
+    while (cur && cur->is_application()) {
+        auto* app = cur->as_app();
+        if (app->function()->name() != smtlib::STORE || app->num_params() != 3) break;
+        Term* k = app->param(1);
+        Term* v = app->param(2);
+        bool seen = false;
+        for (const auto& [ek, _] : entries) {
+            if (model_values_equal_ext(ek, k)) { seen = true; break; }
+        }
+        if (!seen) entries.emplace_back(k, v);
+        cur = app->param(0);
+    }
+    base_out = cur;
+}
+
+bool model_values_equal_ext(Term* a, Term* b) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    if (a->is_constant() && b->is_constant() &&
+        a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
+        return a->as_const()->rational() == b->as_const()->rational();
+    }
+    if (a->is_application() && b->is_application()) {
+        auto* aa = a->as_app();
+        auto* ab = b->as_app();
+        if (aa->function()->is_constructor() && ab->function()->is_constructor()) {
+            if (aa->function() != ab->function() || aa->num_params() != ab->num_params()) return false;
+            for (size_t i = 0; i < aa->num_params(); ++i) {
+                if (!model_values_equal_ext(aa->param(i), ab->param(i))) return false;
+            }
+            return true;
+        }
+    }
+    Sort* sa = a->sort()->real_sort();
+    Sort* sb = b->sort()->real_sort();
+    if (!sa->is_array_sort() || !sb->is_array_sort() || !sa->equals_sort(sb)) return false;
+
+    Term* ba = nullptr;
+    Term* bb = nullptr;
+    std::vector<std::pair<Term*, Term*>> ea, eb;
+    model_unwrap_array(a, ba, ea);
+    model_unwrap_array(b, bb, eb);
+
+    auto is_const_arr = [](Term* t, Term*& def_out) -> bool {
+        if (t && t->is_application() && t->as_app()->function()->name() == smtlib::CONST_SYM &&
+            t->as_app()->num_params() == 1) {
+            def_out = t->as_app()->param(0);
+            return true;
+        }
+        return false;
+    };
+    Term* da = nullptr;
+    Term* db = nullptr;
+    bool ca = is_const_arr(ba, da);
+    bool cb = is_const_arr(bb, db);
+
+    auto find_entry = [](const std::vector<std::pair<Term*, Term*>>& es, Term* idx) -> Term* {
+        for (const auto& [k, v] : es) {
+            if (model_values_equal_ext(k, idx)) return v;
+        }
+        return nullptr;
+    };
+
+    Sort* idx_s = sa->args()[0]->real_sort();
+    if (ca && cb && idx_s->is_bool_sort()) {
+        auto lookup_bool = [&](const std::vector<std::pair<Term*, Term*>>& es, Term* def, bool bval) -> Term* {
+            for (const auto& [k, v] : es) {
+                if (k->is_application() && k->as_app()->num_params() == 0) {
+                    std::string_view nm = k->as_app()->function()->name();
+                    if ((bval && nm == smtlib::TRUE_SYM) || (!bval && nm == smtlib::FALSE_SYM)) return v;
+                }
+            }
+            return def;
+        };
+        return model_values_equal_ext(lookup_bool(ea, da, false), lookup_bool(eb, db, false)) &&
+               model_values_equal_ext(lookup_bool(ea, da, true), lookup_bool(eb, db, true));
+    }
+
+    if (ca && cb) {
+        if (!model_values_equal_ext(da, db)) return false;
+    } else if (!model_values_equal_ext(ba, bb)) {
+        return false;
+    }
+    for (const auto& [k, va] : ea) {
+        Term* vb = find_entry(eb, k);
+        if (vb) {
+            if (!model_values_equal_ext(va, vb)) return false;
+        } else if (cb) {
+            if (!model_values_equal_ext(va, db)) return false;
+        } else {
+            return false;
+        }
+    }
+    for (const auto& [k, vb] : eb) {
+        if (find_entry(ea, k)) continue;
+        if (ca) {
+            if (!model_values_equal_ext(vb, da)) return false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
 Term* ModelBuilder::eval_app(ApplicationTerm* app) {
     FunctionSymbol* fn = app->function();
     std::string_view name = fn->name();
@@ -1381,12 +1491,7 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         Term* prev = evaluate(ps[0]);
         for (size_t i = 1; i < ps.size(); ++i) {
             Term* cur = evaluate(ps[i]);
-            if (prev->is_constant() && cur->is_constant() &&
-                prev->sort()->is_numeric_sort() && cur->sort()->is_numeric_sort()) {
-                if (prev->as_const()->rational() != cur->as_const()->rational()) return th_.false_term();
-            } else if (prev != cur) {
-                return th_.false_term();
-            }
+            if (!model_values_equal_ext(prev, cur)) return th_.false_term();
             prev = cur;
         }
         return th_.true_term();
@@ -1396,12 +1501,7 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         for (Term* p : ps) vals.push_back(evaluate(p));
         for (size_t i = 0; i < vals.size(); ++i) {
             for (size_t j = i + 1; j < vals.size(); ++j) {
-                if (vals[i]->is_constant() && vals[j]->is_constant() &&
-                    vals[i]->sort()->is_numeric_sort() && vals[j]->sort()->is_numeric_sort()) {
-                    if (vals[i]->as_const()->rational() == vals[j]->as_const()->rational()) return th_.false_term();
-                } else if (vals[i] == vals[j]) {
-                    return th_.false_term();
-                }
+                if (model_values_equal_ext(vals[i], vals[j])) return th_.false_term();
             }
         }
         return th_.true_term();
@@ -1488,7 +1588,7 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         while (arr->is_application()) {
             auto* aa = arr->as_app();
             if (aa->function()->name() == smtlib::STORE) {
-                if (evaluate(aa->param(1)) == idx) return evaluate(aa->param(2));
+                if (model_values_equal_ext(evaluate(aa->param(1)), idx)) return evaluate(aa->param(2));
                 arr = aa->param(0);
             } else if (aa->function()->name() == smtlib::CONST_SYM) {
                 return evaluate(aa->param(0));

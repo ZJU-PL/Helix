@@ -2827,6 +2827,9 @@ Helix_ast_vector HELIX_API Helix_ast_vector_translate(Helix_context source,
         auto* dst_ctx = to_ctx(target);
         auto* src_v = to_ast_vec(v);
         translator tr(src_ctx->theory(), dst_ctx->theory());
+        if (source != target && src_ctx->has_rec_defs()) {
+            src_ctx->copy_rec_defs_to(*dst_ctx, tr);
+        }
         auto* dst_v = new ast_vector_ref(*dst_ctx);
         dst_v->items.reserve(src_v->items.size());
         for (ast_ref* ar : src_v->items) {
@@ -2864,6 +2867,9 @@ Helix_ast HELIX_API Helix_translate(Helix_context source, Helix_ast a, Helix_con
         auto* src_ctx = to_ctx(source);
         auto* dst_ctx = to_ctx(target);
         translator tr(src_ctx->theory(), dst_ctx->theory());
+        if (src_ctx->has_rec_defs()) {
+            src_ctx->copy_rec_defs_to(*dst_ctx, tr);
+        }
         ast_ref* ar = to_ast_ref(a);
         if (ar->kind == ast_kind_tag::Term) return of_ast_ref(dst_ctx->wrap_term(tr.translate_term(ar->term)));
         if (ar->kind == ast_kind_tag::Sort) return of_ast_ref(dst_ctx->wrap_sort(tr.translate_sort(ar->sort)));

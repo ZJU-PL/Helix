@@ -1086,6 +1086,61 @@ void test_campaign_regressions() {
         check(slia.get_model().eval(i_ite + i_sel == 10, true).is_true(), "QF_LIA shadowed model eval true");
     }
 
+    // 15. Bug #21: Extensional array equality in live and translated snapshot models
+    //     (unsorted QF_ABV store chains + finite-domain Bool-indexed arrays)
+    {
+        helix::context c, c2;
+        helix::solver s(c);
+        s.from_string(
+            "(set-logic QF_ABV)\n"
+            "(declare-fun v0 () Bool)(declare-fun v1 () Bool)(declare-fun v3 () Bool)\n"
+            "(declare-fun v4 () Bool)(declare-fun v5 () Bool)(declare-fun v6 () Bool)\n"
+            "(declare-fun v7 () Bool)(declare-fun v8 () Bool)(declare-fun v9 () Bool)\n"
+            "(declare-fun bv_31-0 () (_ BitVec 31))\n"
+            "(declare-fun arr () (Array (_ BitVec 31) Bool))\n"
+            "(assert (= (= (store (store arr bv_31-0 v3) bv_31-0 v4) (store arr bv_31-0 v3) arr) v6 v4 v0\n"
+            "           (xor v4 v3 false v5 (= (store arr bv_31-0 v3) arr))))\n"
+            "(assert (or v8 v7))(assert (or v1 v8))(assert (or v1 v9 v8))(assert (or v5 v1))(assert v7)\n");
+        check(s.check() == helix::sat, "Bug #21 QF_ABV sat");
+        helix::model m = s.get_model();
+        helix::model m2(c2, Helix_model_translate(c, m, c2));
+        for (unsigned i = 0; i < s.assertions().size(); ++i) {
+            helix::expr a = s.assertions()[i];
+            check(m.eval(a, true).is_true(), "Bug #21 live eval true");
+            check(m2.eval(helix::expr(c2, Helix_translate(c, a, c2)), true).is_true(), "Bug #21 snap eval true");
+        }
+        // Finite-domain Bool-indexed array: Store(Store(K(False), True, True), False, True) == K(True)
+        helix::expr kf = helix::const_array(c.bool_sort(), c.bool_val(false));
+        helix::expr kt = helix::const_array(c.bool_sort(), c.bool_val(true));
+        helix::expr filled = helix::store(helix::store(kf, c.bool_val(true), c.bool_val(true)),
+                                          c.bool_val(false), c.bool_val(true));
+        helix::expr eq_b = (filled == kt);
+        check(m.eval(eq_b, true).is_true(), "Bug #21 live Bool-array extensional eq");
+        check(m2.eval(helix::expr(c2, Helix_translate(c, eq_b, c2)), true).is_true(),
+              "Bug #21 snap Bool-array extensional eq");
+    }
+
+    // 16. Bug #22: Recursive function definitions propagate across cross-context translate
+    {
+        helix::context c1, c2;
+        helix::sort is = c1.int_sort();
+        helix::expr n = c1.int_const("rc_n");
+        helix::expr_vector args(c1);
+        args.push_back(n);
+        helix::func_decl f = c1.recfun("rc_dbl", is, is);
+        c1.recdef(f, args, n + n);
+        helix::solver s(c1);
+        helix::expr v = c1.int_const("rc_v");
+        s.add(v == 7);
+        check(s.check() == helix::sat, "Bug #22 recfun sat");
+        helix::model m1 = s.get_model();
+        helix::model m2(c2, Helix_model_translate(c1, m1, c2));
+        helix::expr q = (f(v) == 14);
+        check(m1.eval(q, true).is_true(), "Bug #22 live recfun eval true");
+        check(m2.eval(helix::expr(c2, Helix_translate(c1, q, c2)), true).is_true(),
+              "Bug #22 translated snapshot recfun eval true");
+    }
+
     std::cout << "[PASS] test_campaign_regressions\n";
 }
 

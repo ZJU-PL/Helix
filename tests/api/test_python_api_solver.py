@@ -670,6 +670,47 @@ class TestContainersParsingPrinterAndUtils(unittest.TestCase):
         self.assertEqual(slia.check(), hx.sat)
         self.assertTrue(hx.is_true(slia.model().eval(i_ite + i_sel == 10, True)))
 
+        # Bug #21: Extensional array equality in live & translated snapshot models
+        ca, ca2 = hx.Context(), hx.Context()
+        sa = hx.Solver(ctx=ca)
+        sa.from_string(
+            "(set-logic QF_ABV)\n"
+            "(declare-fun v0 () Bool)(declare-fun v1 () Bool)(declare-fun v3 () Bool)\n"
+            "(declare-fun v4 () Bool)(declare-fun v5 () Bool)(declare-fun v6 () Bool)\n"
+            "(declare-fun v7 () Bool)(declare-fun v8 () Bool)(declare-fun v9 () Bool)\n"
+            "(declare-fun bv_31-0 () (_ BitVec 31))\n"
+            "(declare-fun arr () (Array (_ BitVec 31) Bool))\n"
+            "(assert (= (= (store (store arr bv_31-0 v3) bv_31-0 v4) (store arr bv_31-0 v3) arr) v6 v4 v0\n"
+            "           (xor v4 v3 false v5 (= (store arr bv_31-0 v3) arr))))\n"
+            "(assert (or v8 v7))(assert (or v1 v8))(assert (or v1 v9 v8))(assert (or v5 v1))(assert v7)\n"
+        )
+        self.assertEqual(sa.check(), hx.sat)
+        ma = sa.model()
+        ma2 = ma.translate(ca2)
+        for a in sa.assertions():
+            self.assertTrue(hx.is_true(ma.eval(a, True)))
+            self.assertTrue(hx.is_true(ma2.eval(a.translate(ca2), True)))
+        kf = hx.K(hx.BoolSort(ca), False)
+        kt = hx.K(hx.BoolSort(ca), True)
+        eq_b = (hx.Store(hx.Store(kf, True, True), False, True) == kt)
+        self.assertTrue(hx.is_true(ma.eval(eq_b, True)))
+        self.assertTrue(hx.is_true(ma2.eval(eq_b.translate(ca2), True)))
+
+        # Bug #22: Recursive function definitions propagate across cross-context translate
+        cr1, cr2 = hx.Context(), hx.Context()
+        rf = hx.RecFunction("rc_dbl", hx.IntSort(cr1), hx.IntSort(cr1))
+        rn = hx.Int("rc_n", cr1)
+        hx.RecAddDefinition(rf, [rn], rn + rn)
+        rv = hx.Int("rc_v", cr1)
+        sr = hx.Solver(ctx=cr1)
+        sr.add(rv == 7)
+        self.assertEqual(sr.check(), hx.sat)
+        mr1 = sr.model()
+        mr2 = mr1.translate(cr2)
+        rq = (rf(rv) == 14)
+        self.assertTrue(hx.is_true(mr1.eval(rq, True)))
+        self.assertTrue(hx.is_true(mr2.eval(rq.translate(cr2), True)))
+
 
 if __name__ == "__main__":
     unittest.main()
