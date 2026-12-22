@@ -972,11 +972,21 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
             }
         }
         if (name == smtlib::DIV && param_sorts.size() >= 2 && int_sort_) {
+            for (Sort* ps : param_sorts) {
+                if (!ps || !ps->real_sort()->is_int_sort()) {
+                    throw SMTLIBException("Sort mismatch in 'div' (expected Int)");
+                }
+            }
             Sort* i2[2] = {int_sort_, int_sort_};
             return make_fun_symbol(smtlib::DIV, {}, i2, int_sort_, {}, nullptr,
                                    FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
         }
         if (name == smtlib::MOD && param_sorts.size() == 2 && int_sort_) {
+            if (!param_sorts[0] || !param_sorts[1] ||
+                !param_sorts[0]->real_sort()->is_int_sort() ||
+                !param_sorts[1]->real_sort()->is_int_sort()) {
+                throw SMTLIBException("Sort mismatch in 'mod' (expected Int)");
+            }
             Sort* i2[2] = {int_sort_, int_sort_};
             return make_fun_symbol(smtlib::MOD, {}, i2, int_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
         }
@@ -985,26 +995,59 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
                 Sort* r1[1] = {real_sort_};
                 return make_fun_symbol(smtlib::ABS, {}, r1, real_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
             }
-            if (int_sort_) {
+            if (param_sorts[0] && param_sorts[0]->real_sort()->is_int_sort() && int_sort_) {
                 Sort* i1[1] = {int_sort_};
                 return make_fun_symbol(smtlib::ABS, {}, i1, int_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
             }
+            throw SMTLIBException("Sort mismatch in 'abs' (expected Int or Real)");
         }
-        if (name == smtlib::TO_REAL && param_sorts.size() == 1) return get_to_real_fun();
-        if (name == smtlib::TO_INT && param_sorts.size() == 1) return get_to_int_fun();
-        if (name == smtlib::IS_INT && param_sorts.size() == 1) return get_is_int_fun();
+        if (name == smtlib::TO_REAL && param_sorts.size() == 1) {
+            if (!param_sorts[0] || !param_sorts[0]->real_sort()->is_numeric_sort()) {
+                throw SMTLIBException("Sort mismatch in 'to_real' (expected numeric)");
+            }
+            return get_to_real_fun();
+        }
+        if (name == smtlib::TO_INT && param_sorts.size() == 1) {
+            if (!param_sorts[0] || !param_sorts[0]->real_sort()->is_numeric_sort()) {
+                throw SMTLIBException("Sort mismatch in 'to_int' (expected numeric)");
+            }
+            return get_to_int_fun();
+        }
+        if (name == smtlib::IS_INT && param_sorts.size() == 1) {
+            if (!param_sorts[0] || !param_sorts[0]->real_sort()->is_numeric_sort()) {
+                throw SMTLIBException("Sort mismatch in 'is_int' (expected numeric)");
+            }
+            return get_is_int_fun();
+        }
 
         // 6. Arrays
         if (name == smtlib::SELECT && param_sorts.size() == 2 && param_sorts[0]->is_array_sort()) {
+            Sort* rs = param_sorts[0]->real_sort();
+            Sort* dom = rs->args()[0]->real_sort();
+            Sort* idx = param_sorts[1]->real_sort();
+            if (!idx->equals_sort(dom)) {
+                throw SMTLIBException("Array index sort mismatch in 'select'");
+            }
             return get_select_fun(param_sorts[0]);
         }
         if (name == smtlib::STORE && param_sorts.size() == 3 && param_sorts[0]->is_array_sort()) {
+            Sort* rs = param_sorts[0]->real_sort();
+            Sort* dom = rs->args()[0]->real_sort();
+            Sort* rng = rs->args()[1]->real_sort();
+            Sort* idx = param_sorts[1]->real_sort();
+            Sort* val = param_sorts[2]->real_sort();
+            if (!idx->equals_sort(dom) || !val->equals_sort(rng)) {
+                throw SMTLIBException("Array sort mismatch in 'store'");
+            }
             return get_store_fun(param_sorts[0]);
         }
         if (name == smtlib::CONST_SYM && param_sorts.size() == 1 && ret_sort && ret_sort->is_array_sort()) {
             return get_const_array_fun(ret_sort);
         }
         if (name == smtlib::DIFF && param_sorts.size() == 2 && param_sorts[0]->is_array_sort()) {
+            if (!param_sorts[1]->equals_sort(param_sorts[0])) {
+                throw SMTLIBException("Sort mismatch in '" + std::string(name) + "'");
+            }
             return get_diff_fun(param_sorts[0]);
         }
 
@@ -1017,25 +1060,39 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
             return make_fun_symbol(name, {}, param_sorts, param_sorts[0], {}, nullptr, FunctionSymbol::INTERNAL);
         }
         if (is_bv_bin_name(name) && param_sorts.size() >= 2 && param_sorts[0]->is_bitvec_sort()) {
+            Sort* bv = param_sorts[0]->real_sort();
+            for (size_t i = 1; i < param_sorts.size(); ++i) {
+                if (!param_sorts[i]->equals_sort(bv)) {
+                    throw SMTLIBException("BitVec sort mismatch in '" + std::string(name) + "'");
+                }
+            }
             uint32_t flags = FunctionSymbol::INTERNAL;
             if (name == smtlib::BVAND || name == smtlib::BVOR || name == smtlib::BVXOR ||
                 name == smtlib::BVADD || name == smtlib::BVMUL) {
                 flags |= FunctionSymbol::LEFTASSOC;
             }
-            Sort* bv = param_sorts[0]->real_sort();
             Sort* p2[2] = {bv, bv};
             return make_fun_symbol(name, {}, p2, bv, {}, nullptr, flags);
         }
         if (is_bv_cmp_name(name) && param_sorts.size() == 2 && param_sorts[0]->is_bitvec_sort()) {
+            if (!param_sorts[1]->equals_sort(param_sorts[0])) {
+                throw SMTLIBException("BitVec sort mismatch in '" + std::string(name) + "'");
+            }
             return make_fun_symbol(name, {}, param_sorts, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
         }
         if (name == smtlib::BVCOMP && param_sorts.size() == 2 && param_sorts[0]->is_bitvec_sort()) {
+            if (!param_sorts[1]->equals_sort(param_sorts[0])) {
+                throw SMTLIBException("BitVec sort mismatch in '" + std::string(name) + "'");
+            }
             return make_fun_symbol(name, {}, param_sorts, get_bitvec_sort(1), {}, nullptr, FunctionSymbol::INTERNAL);
         }
         if (name == smtlib::BVNEGO && param_sorts.size() == 1 && param_sorts[0]->is_bitvec_sort()) {
             return make_fun_symbol(name, {}, param_sorts, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
         }
         if (is_bv_overflow_bin(name) && param_sorts.size() == 2 && param_sorts[0]->is_bitvec_sort()) {
+            if (!param_sorts[1]->equals_sort(param_sorts[0])) {
+                throw SMTLIBException("BitVec sort mismatch in '" + std::string(name) + "'");
+            }
             return make_fun_symbol(name, {}, param_sorts, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
         }
         if ((name == smtlib::BV2NAT || name == smtlib::UBV_TO_INT || name == smtlib::SBV_TO_INT) &&

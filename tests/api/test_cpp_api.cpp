@@ -57,7 +57,7 @@ static void test_bv_abv_uf_and_multi_solver() {
     helix::context c;
     helix::expr a = c.bv_const("a", 8);
     helix::expr b = c.bv_const("b", 8);
-    helix::expr k = c.bv_const("k", 8);
+    helix::expr k = c.bv_const("k", 1);
     helix::sort bv8 = c.bv_sort(8);
     helix::expr arr = helix::const_array(bv8, c.bv_val(0u, 8));
     arr = helix::store(arr, a, b);

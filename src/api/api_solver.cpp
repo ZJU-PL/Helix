@@ -1283,6 +1283,14 @@ namespace helix::api {
 
 Term* eval_snapshot(Theory& th, const model_ref& mr, Term* t, bool completion, bool& ok) {
     if (!t) { ok = false; return nullptr; }
+    thread_local unsigned eval_depth = 0;
+    constexpr unsigned kMaxEvalDepth = 200;
+    if (eval_depth >= kMaxEvalDepth) { ok = false; return nullptr; }
+    struct DepthGuard {
+        unsigned& d;
+        explicit DepthGuard(unsigned& r) : d(r) { ++d; }
+        ~DepthGuard() { --d; }
+    } depth_guard(eval_depth);
     if (t->is_annotated()) return eval_snapshot(th, mr, t->as_annot()->subterm(), completion, ok);
     if (t->is_let()) return eval_snapshot(th, mr, formula_unlet(t), completion, ok);
     if (t->is_match()) {
@@ -1318,18 +1326,13 @@ Term* eval_snapshot(Theory& th, const model_ref& mr, Term* t, bool completion, b
     auto ps = app->parameters();
 
     if (const rec_def* rd = mr.ctx().find_rec(fn); rd && rd->defined && rd->vars.size() == ps.size()) {
-        thread_local unsigned rec_depth = 0;
-        if (rec_depth > 2000) { ok = false; return nullptr; }
         std::unordered_map<TermVariable*, Term*> sub;
         for (size_t i = 0; i < ps.size(); ++i) {
             Term* av = eval_snapshot(th, mr, ps[i], completion, ok);
             if (!ok) return nullptr;
             sub[rd->vars[i]] = av;
         }
-        ++rec_depth;
-        Term* r = eval_snapshot(th, mr, substitute_term(th, rd->body, sub), completion, ok);
-        --rec_depth;
-        return r;
+        return eval_snapshot(th, mr, substitute_term(th, rd->body, sub), completion, ok);
     }
     if (fn->is_defined()) {
         std::unordered_map<TermVariable*, Term*> sub;

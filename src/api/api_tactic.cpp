@@ -1260,6 +1260,43 @@ Helix_lbool pp_solver_check(context* ctx, solver_ref* sr, const std::vector<Term
                       std::chrono::milliseconds(sr->solver->options().timeout_ms());
     }
 
+    if (g->unsat_cores && !sr->tracked_assertions.empty()) {
+        // Cross-assertion simplification strips or merges :named tracking annotations.
+        // Solve the tracked assertions directly so unsat cores stay sound and minimal.
+        solver_ref* tmp = ctx->mk_solver(sr->logic_name);
+        ctx->hold(tmp);
+        struct TGuard { context* c; solver_ref* s; ~TGuard() { c->release(s); } } tguard{ctx, tmp};
+        copy_solver_options(*sr->solver, *tmp->solver);
+        for (Term* f : asserts) {
+            ensure_rec_axioms(ctx, tmp, f);
+            tmp->solver->assert_term(ctx_to_solver_term(ctx, tmp, f));
+        }
+        LBool r;
+        if (!assumptions.empty()) {
+            std::vector<Term*> sa;
+            sa.reserve(assumptions.size());
+            for (Term* a : assumptions) {
+                ensure_rec_axioms(ctx, tmp, a);
+                sa.push_back(ctx_to_solver_term(ctx, tmp, a));
+            }
+            r = tmp->solver->check_sat_assuming(sa);
+        } else {
+            r = tmp->solver->check_sat();
+        }
+        if (r == LBool::SAT) {
+            model_ref* m = snapshot_model(ctx, *tmp->solver, tmp->owns_solver);
+            ctx->hold(m);
+            sr->pp_model = m;
+            sr->pp_result = HELIX_L_TRUE;
+        } else if (r == LBool::UNSAT) {
+            sr->pp_result = HELIX_L_FALSE;
+        } else {
+            sr->pp_result = HELIX_L_UNDEF;
+        }
+        sr->pp_last = ctx->detach_solver(tmp);
+        return sr->pp_result;
+    }
+
     tactic_ptr pipeline = sr->pp_tactic ? sr->pp_tactic : sr->pp_simplifier;
     TacticOut res = run_tactic(ex, *pipeline, *g);
     if (!res.ok) {
@@ -1336,8 +1373,7 @@ Helix_lbool pp_solver_check(context* ctx, solver_ref* sr, const std::vector<Term
             ctx->hold(conv);
             sr->pp_model = conv;
             sr->pp_mc = sg->mc;
-            sr->pp_last = std::move(tmp->owned_solver);
-            tmp->solver = nullptr;
+            sr->pp_last = ctx->detach_solver(tmp);
             sr->pp_result = HELIX_L_TRUE;
             return HELIX_L_TRUE;
         }
@@ -1353,20 +1389,17 @@ Helix_lbool pp_solver_check(context* ctx, solver_ref* sr, const std::vector<Term
                     // Keep pp_last nullptr when assumptions were rewritten so unsat_assumptions
                     // returns the original caller terms in sr->pp_core.
                     if (sg->mc.empty()) {
-                        sr->pp_last = std::move(tmp->owned_solver);
-                        tmp->solver = nullptr;
+                        sr->pp_last = ctx->detach_solver(tmp);
                     }
                 } else {
-                    sr->pp_last = std::move(tmp->owned_solver);
-                    tmp->solver = nullptr;
+                    sr->pp_last = ctx->detach_solver(tmp);
                 }
             }
             continue;
         }
         saw_unknown = true;
         if (res.subgoals.size() == 1) {
-            sr->pp_last = std::move(tmp->owned_solver);
-            tmp->solver = nullptr;
+            sr->pp_last = ctx->detach_solver(tmp);
         }
     }
 

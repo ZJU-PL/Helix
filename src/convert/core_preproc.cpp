@@ -35,7 +35,7 @@ bool has_quant_or_match(const Term* root) {
         const Term* t = stk.back();
         stk.pop_back();
         if (!t || !vis.insert(t).second) continue;
-        if (t->is_quantified() || t->is_match()) return true;
+        if (t->is_quantified() || t->is_match() || t->is_lambda()) return true;
         if (t->is_annotated()) {
             stk.push_back(t->as_annot()->subterm());
         } else if (t->is_let()) {
@@ -123,7 +123,7 @@ Term* subst_consts(Theory& th,
             stk.pop_back();
             continue;
         }
-        if (t->is_constant() || t->is_variable() || t->is_quantified() || t->is_match()) {
+        if (t->is_constant() || t->is_variable() || t->is_quantified() || t->is_match() || t->is_lambda()) {
             memo[t] = t;
             stk.pop_back();
             continue;

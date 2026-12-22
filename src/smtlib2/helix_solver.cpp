@@ -1745,6 +1745,33 @@ std::vector<Term*> HelixSolver::get_interpolants(std::span<Term* const> partitio
     // Map assertion label -> partition index (including conjuncts of `(and name1 name2 ...)`)
     std::unordered_map<std::string, int> part_map;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> partitioned_bare;
+    std::function<Term*(Term*)> resolve_named = [&](Term* node) -> Term* {
+        if (!node) return nullptr;
+        Term* bare = strip_annotations(node);
+        if (bare->is_application() && bare->as_app()->num_params() == 0 &&
+            bare->as_app()->function()->is_uninterpreted()) {
+            std::string sym_nm(bare->as_app()->function()->name());
+            for (const auto& [name, term] : named_assertions_) {
+                if (name == sym_nm) return term;
+            }
+        }
+        if (bare->is_application() && bare->as_app()->function()->name() == smtlib::AND) {
+            bool changed = false;
+            std::vector<Term*> args;
+            args.reserve(bare->as_app()->num_params());
+            for (Term* p : bare->as_app()->parameters()) {
+                Term* rp = resolve_named(p);
+                if (rp != p) changed = true;
+                args.push_back(rp);
+            }
+            if (changed) return theory_.mk_and(args);
+        }
+        return node;
+    };
+    std::vector<Term*> resolved_partition;
+    resolved_partition.reserve(partition.size());
+    for (Term* p : partition) resolved_partition.push_back(resolve_named(p));
+
     std::function<void(Term*, int)> register_part = [&](Term* node, int pidx) {
         if (!node) return;
         std::string pname;
@@ -1762,8 +1789,8 @@ std::vector<Term*> HelixSolver::get_interpolants(std::span<Term* const> partitio
             for (Term* p : bare->as_app()->parameters()) register_part(p, pidx);
         }
     };
-    for (size_t i = 0; i < partition.size(); ++i) {
-        register_part(partition[i], static_cast<int>(i));
+    for (size_t i = 0; i < resolved_partition.size(); ++i) {
+        register_part(resolved_partition[i], static_cast<int>(i));
     }
     // Collect unpartitioned assertions (background formulas, matching Java InterpolantChecker.assertUnpartitionedFormulas)
     std::vector<Term*> unpartitioned;
@@ -1777,7 +1804,7 @@ std::vector<Term*> HelixSolver::get_interpolants(std::span<Term* const> partitio
     }
 
     Interpolator interp(theory_, engine_->get_proof(), part_map,
-                        static_cast<int>(partition.size()), start_of_subtree, partition);
+                        static_cast<int>(resolved_partition.size()), start_of_subtree, resolved_partition);
     auto itps = interp.compute_interpolants();
     for (Term*& itp : itps) {
         itp = AuxFunctionRemover::remove(theory_, itp);
@@ -1794,7 +1821,7 @@ std::vector<Term*> HelixSolver::get_interpolants(std::span<Term* const> partitio
     if (options_.interpolant_check_mode()) {
         std::string err;
         try {
-            if (!verify_interpolants(partition, start_of_subtree, unpartitioned, itps, err)) {
+            if (!verify_interpolants(resolved_partition, start_of_subtree, unpartitioned, itps, err)) {
                 options_.logger().error(err);
             }
         } catch (const std::exception& ex) {

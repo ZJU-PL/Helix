@@ -1310,7 +1310,11 @@ Sort* SMTLIB2Parser::parse_sort(Lexer& lex, const std::unordered_map<std::string
                 std::string name = expect_symbol(lex, "indexed sort name");
                 size_t ipos = idx_buf.size();
                 while (lex.peek().kind != TokKind::RParen) {
-                    idx_buf.push_back(lex.next().text);
+                    const Token& idx = lex.next();
+                    if (idx.kind != TokKind::Numeral && idx.kind != TokKind::Symbol) {
+                        throw SMTLIBException("Expected index numeral or symbol at line " + std::to_string(idx.line));
+                    }
+                    idx_buf.push_back(idx.text);
                 }
                 expect(lex, TokKind::RParen, "')'");
                 std::span<const std::string> idx_span(idx_buf.data() + ipos, idx_buf.size() - ipos);
@@ -1401,7 +1405,11 @@ Term* SMTLIB2Parser::parse_standalone_qualified_term(Lexer& lex, bool is_as) {
         std::string_view name = th.intern_string(expect_symbol_view(lex, "indexed symbol name"));
         size_t ipos = term_indices_stack_.size();
         while (lex.peek().kind != TokKind::RParen) {
-            term_indices_stack_.push_back(lex.next().text);
+            const Token& idx = lex.next();
+            if (idx.kind != TokKind::Numeral && idx.kind != TokKind::Symbol) {
+                throw SMTLIBException("Expected index numeral or symbol at line " + std::to_string(idx.line));
+            }
+            term_indices_stack_.push_back(idx.text);
         }
         expect(lex, TokKind::RParen, "')'");
         term_idx_sv_scratch_.clear();
@@ -1702,6 +1710,10 @@ Term* SMTLIB2Parser::parse_term(Lexer& lex) {
                 stack.pop_back();
                 std::span<TermVariable* const> vars_span(term_vars_stack_.data() + done.pos_b,
                                                          term_vars_stack_.size() - done.pos_b);
+                if (vars_span.empty()) {
+                    term_vars_stack_.resize(done.pos_b);
+                    throw SMTLIBException("Quantifier requires at least one bound variable");
+                }
                 t = th.quantified_formula(done.quant, vars_span, t);
                 term_vars_stack_.resize(done.pos_b);
             } else if (f.kind == Frame::Kind::LambdaBody) {

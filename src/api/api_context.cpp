@@ -47,17 +47,13 @@ void params_ref::set(const std::string& key, param_val val) {
 }
 
 ast_vector_ref::~ast_vector_ref() {
-    for (ast_ref* a : items) {
-        if (a && ctx().user_ref_count()) a->dec_ref();
-    }
+    for (ast_ref* a : items) ctx().release(a);
 }
 
 ast_map_ref::~ast_map_ref() {
-    if (ctx().user_ref_count()) {
-        for (auto& [k, v] : map) {
-            if (k) k->dec_ref();
-            if (v) v->dec_ref();
-        }
+    for (auto& [k, v] : map) {
+        ctx().release(k);
+        ctx().release(v);
     }
 }
 
@@ -77,18 +73,12 @@ solver_ref::~solver_ref() {
 }
 
 func_interp_ref::~func_interp_ref() {
-    for (func_entry_ref* e : entries) {
-        if (e && ctx().user_ref_count()) e->dec_ref();
-    }
+    for (func_entry_ref* e : entries) ctx().release(e);
 }
 
 model_ref::~model_ref() {
-    for (auto& [_, fi] : func_interps) {
-        if (fi && ctx().user_ref_count()) fi->dec_ref();
-    }
-    if (src_solver && ctx().user_ref_count()) {
-        src_solver->dec_ref();
-    }
+    for (auto& [_, fi] : func_interps) ctx().release(fi);
+    ctx().release(src_solver);
 }
 
 // =========================================================================
@@ -662,6 +652,15 @@ void context::unregister_solver(solver_ref* s) noexcept {
     std::lock_guard<std::mutex> lk(solvers_mutex_);
     active_solvers_.erase(std::remove(active_solvers_.begin(), active_solvers_.end(), s),
                           active_solvers_.end());
+}
+
+std::unique_ptr<HelixSolver> context::detach_solver(solver_ref* s) noexcept {
+    if (!s) return nullptr;
+    std::lock_guard<std::mutex> lk(solvers_mutex_);
+    active_solvers_.erase(std::remove(active_solvers_.begin(), active_solvers_.end(), s),
+                          active_solvers_.end());
+    s->solver = nullptr;
+    return std::move(s->owned_solver);
 }
 
 void context::interrupt() {

@@ -21,6 +21,19 @@ bool is_select_app(const Term* t) {
            t->as_app()->function()->name() == smtlib::SELECT;
 }
 
+bool is_store_app(const Term* t) {
+    return t->is_application() && t->as_app()->num_params() == 3 &&
+           t->as_app()->function()->name() == smtlib::STORE;
+}
+
+bool lambda_head_through_store(Theory& th, Term* t) {
+    t = strip_annot(t);
+    if (!t) return false;
+    if (lambda_head(th, t)) return true;
+    if (is_store_app(t)) return lambda_head_through_store(th, t->as_app()->param(0));
+    return false;
+}
+
 // Beta-reduces a single-variable lambda applied to `arg`.
 Term* beta(Theory& th, Term* lam, Term* arg) {
     auto* lm = lam->as_lambda();
@@ -46,8 +59,20 @@ private:
             case TermKind::Application: {
                 auto* app = t->as_app();
                 if (is_select_app(t)) {
-                    if (Term* lam = lambda_head(th_, app->param(0))) {
+                    Term* arr = strip_annot(app->param(0));
+                    if (Term* lam = lambda_head(th_, arr)) {
                         res = process(beta(th_, lam, app->param(1)));
+                        break;
+                    }
+                    if (arr && is_store_app(arr) &&
+                        lambda_head_through_store(th_, arr->as_app()->param(0))) {
+                        Term* k = arr->as_app()->param(1);
+                        Term* v = arr->as_app()->param(2);
+                        Term* q = app->param(1);
+                        Term* eq_args[2] = {q, k};
+                        Term* sel_args[2] = {arr->as_app()->param(0), q};
+                        res = process(th_.mk_ite(th_.term(smtlib::EQUALS, eq_args), v,
+                                                 th_.term(smtlib::SELECT, sel_args)));
                         break;
                     }
                 }

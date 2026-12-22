@@ -85,7 +85,9 @@ void test_lambdas_and_as_array() {
         s.pop();
     }
 
-    // Non-finite lambda in quantifier-free logic is rejected cleanly
+    // Non-finite lambda in quantifier-free logic is rejected cleanly (including
+    // with exceptions disabled and before check() clears error state; regression
+    // against core_preproc substituting arr == lambda to true).
     {
         helix::expr a = c.constant("aq", c.array_sort(I, I));
         helix::solver s(c, "QF_ALIA");
@@ -97,6 +99,15 @@ void test_lambdas_and_as_array() {
             threw = true;
         }
         check(threw, "non-finite lambda rejected in QF_ALIA");
+
+        c.set_enable_exceptions(false);
+        helix::solver s2(c, "QF_ALIA");
+        helix::expr a2 = c.constant("aq2", c.array_sort(I, I));
+        s2.add(a2 == lam1);
+        check(Helix_get_error_code(c) != HELIX_OK,
+              "non-finite lambda sets error code immediately on add in QF_ALIA");
+        Helix_context_reset_error_code(c);
+        c.set_enable_exceptions(true);
     }
 
     // Multi-variable (curried) lambda & as_array
@@ -156,6 +167,25 @@ void test_sets_and_power() {
         helix::solver s_sub2(c, "ALL");
         s_sub2.add(!helix::set_subset(s2, s1));
         check(s_sub2.check() == helix::unsat, "{2} subseteq {1,2}");
+
+        // Read-over-write-over-lambda reduction regression
+        helix::expr qv = c.int_const("sqv");
+        helix::expr kv = c.int_const("skv");
+        helix::expr vv = c.int_const("svv");
+        helix::expr xv = c.int_const("sxv");
+        helix::expr lam = helix::lambda(xv, xv + 1);
+        helix::expr st_lam = helix::store(lam, kv, vv);
+        helix::solver s_row(c, "ALL");
+        s_row.add(helix::select(st_lam, qv) != helix::ite(qv == kv, vv, qv + 1));
+        check(s_row.check() == helix::unsat, "select(store(lambda, k, v), q) reduces cleanly");
+
+        helix::expr cs = helix::set_del(helix::set_complement(helix::set_add(e, c.int_val(3))),
+                                        c.int_val(6));
+        helix::solver s_cdel(c, "ALL");
+        s_cdel.add(helix::set_member(c.int_val(3), cs) ||
+                   helix::set_member(c.int_val(6), cs) ||
+                   !helix::set_member(c.int_val(7), cs));
+        check(s_cdel.check() == helix::unsat, "set_del(set_complement({3}), 6) decides cleanly");
     }
 
     // Power pw()
@@ -228,6 +258,23 @@ void test_recfun_and_qe() {
         helix::solver s(c, "ALL");
         s.add(add2(3, 4) != 7);
         check(s.check() == helix::unsat, "2-arg recfun add2(3, 4) == 7");
+    }
+
+    // Non-terminating recfun in model::eval must bail cleanly without stack overflow
+    // (including self-recursive arguments like loop2(loop2(n))).
+    {
+        helix::func_decl loop1 = c.recfun("loop1", I, I);
+        helix::func_decl loop2 = c.recfun("loop2", I, I);
+        helix::expr ln = c.int_const("ln");
+        helix::expr_vector lva(c);
+        lva.push_back(ln);
+        c.recdef(loop1, lva, loop1(ln) + 1);
+        c.recdef(loop2, lva, loop2(loop2(ln)));
+        helix::model m(c);
+        m.add_const_interp(ln.decl(), c.int_val(0));
+        Helix_ast out = nullptr;
+        check(!Helix_model_eval(c, m, loop1(ln), false, &out), "non-term loop1 eval bails cleanly");
+        check(!Helix_model_eval(c, m, loop2(ln), false, &out), "non-term loop2 arg-recursion eval bails cleanly");
     }
 
     // qe_lite
@@ -601,6 +648,33 @@ void test_goals_tactics_probes_simplifiers() {
         check(ss.check({a2}) == helix::sat, "simplifier solver sat with assumption");
         check(ss.get_model().eval(x == y + 4 && y >= 10, true).is_true(), "simplifier solver model");
 
+        // assert_and_track + unsat_core must survive simplifier preprocessing
+        helix::solver base_core(c, "QF_LIA");
+        helix::solver sc(base_core, comp);
+        helix::params cp(c);
+        cp.set("unsat_core", true);
+        sc.set(cp);
+        helix::expr t1 = c.bool_const("st_t1");
+        helix::expr t2 = c.bool_const("st_t2");
+        helix::expr t3 = c.bool_const("st_t3");
+        sc.add(x == y + 4, t1);
+        sc.add(y >= 1, t2);
+        sc.add(x < 5, t3);
+        check(sc.check() == helix::unsat, "simplifier solver assert_and_track unsat");
+        helix::expr_vector uc = sc.unsat_core();
+        check(uc.size() > 0 && uc.size() <= 3, "simplifier solver unsat_core non-empty");
+        std::set<std::string> uc_names;
+        for (unsigned i = 0; i < uc.size(); ++i) uc_names.insert(uc[i].decl().name().str());
+        for (const auto& nm : uc_names) {
+            check(nm == "st_t1" || nm == "st_t2" || nm == "st_t3",
+                  "simplifier solver unsat_core only contains tracker labels");
+        }
+        helix::solver chk_uc(c, "QF_LIA");
+        if (uc_names.count("st_t1")) chk_uc.add(x == y + 4);
+        if (uc_names.count("st_t2")) chk_uc.add(y >= 1);
+        if (uc_names.count("st_t3")) chk_uc.add(x < 5);
+        check(chk_uc.check() == helix::unsat, "simplifier solver unsat_core is sound");
+
         // Adding simplifier to non-empty solver must fail
         c.set_enable_exceptions(false);
         helix::solver nonempty(c, "QF_LIA");
@@ -627,6 +701,180 @@ void test_goals_tactics_probes_simplifiers() {
     std::cout << "[PASS] test_goals_tactics_probes_simplifiers\n";
 }
 
+void test_wave6_regressions() {
+    helix::context c;
+    c.set_enable_exceptions(false);
+
+    // Truncated indexed term & indexed sort must fail cleanly (no EOF infinite loop)
+    const char* bad_inputs[] = {
+        "(assert (= (_ bv1 8) (_ bv1 1",
+        "(declare-const z (_ BitVec 8",
+    };
+    for (const char* s : bad_inputs) {
+        Helix_context_reset_error_code(c);
+        check(Helix_parse_smtlib2_string(c, s) == nullptr && Helix_get_error_code(c) != HELIX_OK,
+              "truncated indexed syntax returns error cleanly");
+        Helix_context_reset_error_code(c);
+    }
+
+    // Strict C API sort validation on core Boolean, arith, BV, and array_ext builders
+    helix::expr x = c.int_const("w6_x");
+    helix::expr b8 = c.bv_const("w6_b8", 8);
+    helix::expr b16 = c.bv_const("w6_b16", 16);
+    helix::expr p = c.bool_const("w6_p");
+    helix::expr a1 = c.constant("w6_a1", c.array_sort(c.int_sort(), c.int_sort()));
+    helix::expr a2 = c.constant("w6_a2", c.array_sort(c.bv_sort(8), c.int_sort()));
+    auto expect_sort_err = [&](Helix_ast r, const char* msg) {
+        check(r == nullptr && Helix_get_error_code(c) != HELIX_OK, msg);
+        Helix_context_reset_error_code(c);
+    };
+    expect_sort_err(Helix_mk_eq(c, x, b8), "mk_eq rejects Int vs BV");
+    expect_sort_err(Helix_mk_iff(c, x, p), "mk_iff rejects non-Bool");
+    expect_sort_err(Helix_mk_not(c, x), "mk_not rejects non-Bool");
+    expect_sort_err(Helix_mk_implies(c, p, x), "mk_implies rejects non-Bool");
+    expect_sort_err(Helix_mk_xor(c, x, p), "mk_xor rejects non-Bool");
+    Helix_ast bad_bool[1] = {x};
+    expect_sort_err(Helix_mk_and(c, 1, bad_bool), "mk_and rejects non-Bool");
+    expect_sort_err(Helix_mk_or(c, 1, bad_bool), "mk_or rejects non-Bool");
+    expect_sort_err(Helix_mk_ite(c, x, p, p), "mk_ite rejects non-Bool condition");
+    expect_sort_err(Helix_mk_ite(c, p, x, b8), "mk_ite rejects mismatched branches");
+    Helix_ast bad_num[1] = {p};
+    expect_sort_err(Helix_mk_add(c, 1, bad_num), "mk_add(1) rejects Bool");
+    expect_sort_err(Helix_mk_mul(c, 1, bad_num), "mk_mul(1) rejects Bool");
+    expect_sort_err(Helix_mk_sub(c, 1, bad_num), "mk_sub(1) rejects Bool");
+    expect_sort_err(Helix_mk_bvadd(c, b8, b16), "mk_bvadd rejects BV width mismatch");
+    expect_sort_err(Helix_mk_bvult(c, b8, b16), "mk_bvult rejects BV width mismatch");
+    expect_sort_err(Helix_mk_bvcomp(c, b8, b16), "mk_bvcomp rejects BV width mismatch");
+    expect_sort_err(Helix_mk_bvuaddo(c, b8, b16), "mk_bvuaddo rejects BV width mismatch");
+    expect_sort_err(Helix_mk_array_ext(c, a1, a2), "mk_array_ext rejects array sort mismatch");
+
+    // Empty quantifier variable list rejected cleanly per SMT-LIB2.6
+    Helix_context_reset_error_code(c);
+    check(Helix_parse_smtlib2_string(c, "(assert (forall () true))") == nullptr &&
+              Helix_get_error_code(c) != HELIX_OK,
+          "empty forall rejected cleanly");
+    Helix_context_reset_error_code(c);
+
+    c.set_enable_exceptions(true);
+
+    // RC-mode context teardown with live ast_vector/ast_map/model/func_interp must never UAF
+    for (int iter = 0; iter < 32; ++iter) {
+        Helix_context rc = Helix_mk_context_rc(nullptr);
+        Helix_set_error_handler(rc, nullptr);
+        Helix_sort I = Helix_mk_int_sort(rc);
+        Helix_ast_vector pv = Helix_parse_smtlib2_string(rc, "(declare-const u Int)(assert (= u 7))");
+        check(pv != nullptr && Helix_ast_vector_size(rc, pv) == 1, "RC live parse vector");
+        Helix_ast_map mp = Helix_mk_ast_map(rc);
+        Helix_ast k = Helix_mk_const(rc, Helix_mk_string_symbol(rc, "mk"), I);
+        Helix_ast v = Helix_mk_int(rc, 9, I);
+        Helix_ast_map_insert(rc, mp, k, v);
+        Helix_model m = Helix_mk_model(rc);
+        Helix_func_decl uf = Helix_mk_func_decl(rc, Helix_mk_string_symbol(rc, "uf"), 1, &I, I);
+        Helix_func_interp fi = Helix_model_add_func_interp(rc, m, uf, v);
+        Helix_ast_vector ev = Helix_mk_ast_vector(rc);
+        Helix_ast_vector_push(rc, ev, Helix_mk_int(rc, 1, I));
+        Helix_func_interp_add_entry(rc, fi, ev, v);
+        // Intentionally do NOT dec_ref pv/mp/m/fi/ev before Helix_del_context
+        Helix_del_context(rc);
+    }
+
+    // Tracked literals passed to solver::interpolants() must resolve via named_assertions_
+    // for both sequence ({0,0,0}) and tree ({0,1,2}) Craig interpolation.
+    {
+        helix::expr a = c.int_const("ia"), b = c.int_const("ib"), d = c.int_const("id");
+        helix::expr p0 = (a >= 3) && (b >= a);
+        helix::expr p1 = (b <= d - 2);
+        helix::expr p2 = (d <= 4);
+        helix::solver si(c, "QF_LIA");
+        helix::params pr(c);
+        pr.set("proof", true);
+        pr.set("produce-interpolants", true);
+        si.set(pr);
+        helix::expr t0 = c.bool_const("itp_t0"), t1 = c.bool_const("itp_t1"), t2 = c.bool_const("itp_t2");
+        si.add(p0, t0);
+        si.add(p1, t1);
+        si.add(p2, t2);
+        check(si.check() == helix::unsat, "tracked interpolants unsat");
+        helix::expr_vector parts(c);
+        parts.push_back(t0);
+        parts.push_back(t1);
+        parts.push_back(t2);
+        helix::expr_vector seq = si.interpolants(parts, {0, 0, 0});
+        check(seq.size() == 2, "tracked seq interpolants size 2");
+        auto check_unsat = [&](const std::initializer_list<helix::expr>& fs, const char* msg) {
+            helix::solver sc(c, "QF_LIA");
+            for (const auto& f : fs) sc.add(f);
+            check(sc.check() == helix::unsat, msg);
+        };
+        check_unsat({p0, !seq[0]}, "tracked seq: p0 => I0");
+        check_unsat({seq[0], p1, !seq[1]}, "tracked seq: I0 & p1 => I1");
+        check_unsat({seq[1], p2}, "tracked seq: I1 & p2 => false");
+
+        helix::expr_vector tr = si.interpolants(parts, {0, 1, 2});
+        check(tr.size() == 2, "tracked tree interpolants size 2");
+        check_unsat({p0, !tr[0]}, "tracked tree: p0 => I0");
+        check_unsat({p1, !tr[1]}, "tracked tree: p1 => I1");
+        check_unsat({tr[0], tr[1], p2}, "tracked tree: I0 & I1 & p2 => false");
+    }
+
+    // Wave 7: Cross-context rejection & extended sort/arity/indexed contracts
+    {
+        helix::context c1, c2;
+        c1.set_enable_exceptions(false);
+        helix::sort I1 = c1.int_sort(), B1 = c1.bool_sort(), BV8 = c1.bv_sort(8);
+        helix::sort A1 = c1.array_sort(I1, I1), SI1 = c1.set_sort(I1);
+        helix::expr x1 = c1.int_const("xc1"), p1 = c1.bool_const("xp1");
+        helix::expr b8 = c1.bv_const("xb8", 8), a1 = c1.constant("xa1", A1), s1 = c1.constant("xs1", SI1);
+        helix::func_decl f1 = c1.function("xf1", I1, B1, I1);
+        helix::expr x2 = c2.int_const("xc2");
+        helix::sort I2 = c2.int_sort();
+        auto bad = [&](bool failed, const char* msg) {
+            check(failed && Helix_get_error_code(c1) != HELIX_OK, msg);
+            Helix_context_reset_error_code(c1);
+        };
+        bad(Helix_mk_eq(c1, x1, x2) == nullptr, "xctx mk_eq rejected");
+        bad(Helix_mk_const(c1, c1.str_symbol("bad"), I2) == nullptr, "xctx mk_const sort rejected");
+        Helix_solver sv = Helix_mk_solver(c1);
+        Helix_solver_assert(c1, sv, c2.bool_const("xp2"));
+        bad(true, "xctx solver_assert rejected");
+        bad(Helix_simplify(c1, x2) == nullptr, "xctx simplify rejected");
+        bad(Helix_mk_repeat(c1, 0, b8) == nullptr, "repeat(0) rejected");
+        bad(Helix_mk_int2bv(c1, 0, x1) == nullptr, "int2bv(0) rejected");
+        bad(Helix_mk_select(c1, a1, b8) == nullptr, "select wrong idx sort rejected");
+        bad(Helix_mk_store(c1, a1, x1, p1) == nullptr, "store wrong val sort rejected");
+        bad(Helix_mk_set_add(c1, s1, p1) == nullptr, "set_add wrong elem sort rejected");
+        bad(Helix_mk_set_del(c1, s1, c1.real_const("xr1")) == nullptr, "set_del Real elem on Int set rejected");
+        bad(Helix_mk_set_member(c1, c1.real_const("xr2"), s1) == nullptr, "set_member Real elem on Int set rejected");
+        bad(Helix_mk_mod(c1, b8, b8) == nullptr, "mod on BV rejected");
+        bad(Helix_mk_div(c1, b8, b8) == nullptr, "div on BV rejected");
+        bad(Helix_mk_abs(c1, p1) == nullptr, "abs on Bool rejected");
+        bad(Helix_mk_int2real(c1, p1) == nullptr, "int2real on Bool rejected");
+        bad(Helix_mk_is_int(c1, b8) == nullptr, "is_int on BV rejected");
+        Helix_ast one_arg[1] = {x1};
+        bad(Helix_mk_app(c1, f1, 1, one_arg) == nullptr, "mk_app wrong arity rejected");
+        Helix_ast bad_args[2] = {x1, x1};
+        bad(Helix_mk_app(c1, f1, 2, bad_args) == nullptr, "mk_app wrong arg sort rejected");
+        Helix_ast sub_f[1] = {x1}, sub_t[1] = {p1};
+        bad(Helix_substitute(c1, x1, 1, sub_f, sub_t) == nullptr, "substitute sort mismatch rejected");
+        c1.set_enable_exceptions(true);
+        (void)x2;
+    }
+
+    // Shared DAG term in Clausifier::lift_term_ites_and_aux must not blow up exponentially (O(2^N))
+    {
+        helix::sort I = c.int_sort();
+        helix::func_decl f2 = c.function("dag_f", I, I, I);
+        helix::expr t = c.int_const("dag_x0");
+        for (int k = 0; k < 40; ++k) {
+            t = f2(t, t);
+        }
+        helix::solver s(c, "QF_UFLIA");
+        s.add(t >= 0);
+        check(s.check() == helix::sat, "depth-40 shared DAG term solves immediately");
+    }
+    std::cout << "[PASS] test_wave6_regressions\n";
+}
+
 } // namespace
 
 int main() {
@@ -636,6 +884,7 @@ int main() {
     test_param_descrs_and_misc();
     test_solver_extensions();
     test_goals_tactics_probes_simplifiers();
+    test_wave6_regressions();
     std::cout << "All API parity round 7 tests passed!\n";
     return 0;
 }

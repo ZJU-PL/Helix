@@ -374,6 +374,7 @@ public:
     solver_ref* mk_solver(std::string_view logic_name);
     void register_solver(solver_ref* s);
     void unregister_solver(solver_ref* s) noexcept;
+    std::unique_ptr<HelixSolver> detach_solver(solver_ref* s) noexcept;
 
     void interrupt();
 
@@ -522,6 +523,10 @@ void pp_solver_reset_results(solver_ref* sr);
 inline Term* get_term(Helix_context c, Helix_ast a) {
     if (!a) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null ast"); return nullptr; }
     ast_ref* r = to_ast_ref(a);
+    if (&r->ctx() != to_ctx(c)) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "AST belongs to a different context");
+        return nullptr;
+    }
     if (r->kind != ast_kind_tag::Term || !r->term) {
         to_ctx(c)->set_error(HELIX_INVALID_ARG, "expected term AST");
         return nullptr;
@@ -532,6 +537,10 @@ inline Term* get_term(Helix_context c, Helix_ast a) {
 inline Sort* get_sort(Helix_context c, Helix_sort s) {
     if (!s) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null sort"); return nullptr; }
     ast_ref* r = to_ast_ref(s);
+    if (&r->ctx() != to_ctx(c)) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "sort belongs to a different context");
+        return nullptr;
+    }
     if (r->kind != ast_kind_tag::Sort || !r->sort) {
         to_ctx(c)->set_error(HELIX_INVALID_ARG, "expected sort AST");
         return nullptr;
@@ -542,6 +551,10 @@ inline Sort* get_sort(Helix_context c, Helix_sort s) {
 inline FunctionSymbol* get_fun(Helix_context c, Helix_func_decl f) {
     if (!f) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null func_decl"); return nullptr; }
     ast_ref* r = to_ast_ref(f);
+    if (&r->ctx() != to_ctx(c)) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "func_decl belongs to a different context");
+        return nullptr;
+    }
     if (r->kind != ast_kind_tag::FuncDecl || !r->fun) {
         to_ctx(c)->set_error(HELIX_INVALID_ARG, "expected func_decl AST");
         return nullptr;

@@ -969,16 +969,32 @@ Helix_ast HELIX_API Helix_mk_app(Helix_context c, Helix_func_decl d,
     HELIX_RESET_ERR_RET(c, nullptr);
     if (num_args > 0 && !args) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null args"); return nullptr; }
     HELIX_API_TRY
+        auto* ctx = to_ctx(c);
         FunctionSymbol* f = get_fun(c, d);
         if (!f) return nullptr;
+        Theory& th = ctx->theory();
+        if (!f->is_left_assoc() && !f->is_right_assoc() && !f->is_chainable() &&
+            !f->is_pairwise() && num_args != f->num_params()) {
+            ctx->set_error(HELIX_INVALID_ARG, "wrong number of arguments in mk_app");
+            return nullptr;
+        }
         std::vector<Term*> ts;
         ts.reserve(num_args);
         for (unsigned i = 0; i < num_args; ++i) {
             Term* t = get_term(c, args[i]);
             if (!t) return nullptr;
+            if (i < f->num_params()) {
+                Sort* ps = f->param_sorts()[i]->real_sort();
+                Sort* ts_s = t->sort()->real_sort();
+                if (!ts_s->equals_sort(ps) &&
+                    !(th.is_ira() && ps->is_numeric_sort() && ts_s->is_numeric_sort())) {
+                    ctx->set_error(HELIX_SORT_ERROR, "argument sort mismatch in mk_app");
+                    return nullptr;
+                }
+            }
             ts.push_back(t);
         }
-        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().term(f, ts)));
+        return of_ast_ref(ctx->wrap_term(th.term(f, ts)));
     HELIX_API_CATCH(c, nullptr)
 }
 
@@ -1189,10 +1205,19 @@ Helix_ast HELIX_API Helix_mk_false(Helix_context c) {
 Helix_ast HELIX_API Helix_mk_eq(Helix_context c, Helix_ast l, Helix_ast r) {
     HELIX_RESET_ERR_RET(c, nullptr);
     HELIX_API_TRY
+        auto* ctx = to_ctx(c);
         Term* a = get_term(c, l);
         Term* b = get_term(c, r);
         if (!a || !b) return nullptr;
-        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().mk_eq(a, b)));
+        Theory& th = ctx->theory();
+        Sort* sa = a->sort()->real_sort();
+        Sort* sb = b->sort()->real_sort();
+        if (!sa->equals_sort(sb) &&
+            !(th.is_ira() && sa->is_numeric_sort() && sb->is_numeric_sort())) {
+            ctx->set_error(HELIX_SORT_ERROR, "sort mismatch in eq");
+            return nullptr;
+        }
+        return of_ast_ref(ctx->wrap_term(th.mk_eq(a, b)));
     HELIX_API_CATCH(c, nullptr)
 }
 
@@ -1209,44 +1234,83 @@ Helix_ast HELIX_API Helix_mk_distinct(Helix_context c, unsigned num_args, Helix_
 Helix_ast HELIX_API Helix_mk_not(Helix_context c, Helix_ast a) {
     HELIX_RESET_ERR_RET(c, nullptr);
     HELIX_API_TRY
+        auto* ctx = to_ctx(c);
         Term* t = get_term(c, a);
         if (!t) return nullptr;
-        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().mk_not(t)));
+        if (!t->sort()->real_sort()->is_bool_sort()) {
+            ctx->set_error(HELIX_SORT_ERROR, "not expects a Bool argument");
+            return nullptr;
+        }
+        return of_ast_ref(ctx->wrap_term(ctx->theory().mk_not(t)));
     HELIX_API_CATCH(c, nullptr)
 }
 
 Helix_ast HELIX_API Helix_mk_ite(Helix_context c, Helix_ast t1, Helix_ast t2, Helix_ast t3) {
     HELIX_RESET_ERR_RET(c, nullptr);
     HELIX_API_TRY
+        auto* ctx = to_ctx(c);
         Term* a = get_term(c, t1);
         Term* b = get_term(c, t2);
         Term* d = get_term(c, t3);
         if (!a || !b || !d) return nullptr;
-        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().mk_ite(a, b, d)));
+        Theory& th = ctx->theory();
+        if (!a->sort()->real_sort()->is_bool_sort()) {
+            ctx->set_error(HELIX_SORT_ERROR, "ite condition must be Bool");
+            return nullptr;
+        }
+        Sort* sb = b->sort()->real_sort();
+        Sort* sd = d->sort()->real_sort();
+        if (!sb->equals_sort(sd) &&
+            !(th.is_ira() && sb->is_numeric_sort() && sd->is_numeric_sort())) {
+            ctx->set_error(HELIX_SORT_ERROR, "ite branches have mismatched sorts");
+            return nullptr;
+        }
+        return of_ast_ref(ctx->wrap_term(th.mk_ite(a, b, d)));
     HELIX_API_CATCH(c, nullptr)
 }
 
 Helix_ast HELIX_API Helix_mk_iff(Helix_context c, Helix_ast t1, Helix_ast t2) {
-    return Helix_mk_eq(c, t1, t2);
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Term* a = get_term(c, t1);
+        Term* b = get_term(c, t2);
+        if (!a || !b) return nullptr;
+        if (!a->sort()->real_sort()->is_bool_sort() || !b->sort()->real_sort()->is_bool_sort()) {
+            ctx->set_error(HELIX_SORT_ERROR, "iff expects Bool arguments");
+            return nullptr;
+        }
+        return of_ast_ref(ctx->wrap_term(ctx->theory().mk_eq(a, b)));
+    HELIX_API_CATCH(c, nullptr)
 }
 
 Helix_ast HELIX_API Helix_mk_implies(Helix_context c, Helix_ast t1, Helix_ast t2) {
     HELIX_RESET_ERR_RET(c, nullptr);
     HELIX_API_TRY
+        auto* ctx = to_ctx(c);
         Term* a = get_term(c, t1);
         Term* b = get_term(c, t2);
         if (!a || !b) return nullptr;
-        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().mk_implies(a, b)));
+        if (!a->sort()->real_sort()->is_bool_sort() || !b->sort()->real_sort()->is_bool_sort()) {
+            ctx->set_error(HELIX_SORT_ERROR, "implies expects Bool arguments");
+            return nullptr;
+        }
+        return of_ast_ref(ctx->wrap_term(ctx->theory().mk_implies(a, b)));
     HELIX_API_CATCH(c, nullptr)
 }
 
 Helix_ast HELIX_API Helix_mk_xor(Helix_context c, Helix_ast t1, Helix_ast t2) {
     HELIX_RESET_ERR_RET(c, nullptr);
     HELIX_API_TRY
+        auto* ctx = to_ctx(c);
         Term* a = get_term(c, t1);
         Term* b = get_term(c, t2);
         if (!a || !b) return nullptr;
-        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().mk_xor(a, b)));
+        if (!a->sort()->real_sort()->is_bool_sort() || !b->sort()->real_sort()->is_bool_sort()) {
+            ctx->set_error(HELIX_SORT_ERROR, "xor expects Bool arguments");
+            return nullptr;
+        }
+        return of_ast_ref(ctx->wrap_term(ctx->theory().mk_xor(a, b)));
     HELIX_API_CATCH(c, nullptr)
 }
 
@@ -1255,14 +1319,19 @@ Helix_ast HELIX_API Helix_mk_and(Helix_context c, unsigned num_args, Helix_ast c
     if (num_args == 0) return Helix_mk_true(c);
     if (!args) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null args"); return nullptr; }
     HELIX_API_TRY
+        auto* ctx = to_ctx(c);
         std::vector<Term*> ts;
         ts.reserve(num_args);
         for (unsigned i = 0; i < num_args; ++i) {
             Term* t = get_term(c, args[i]);
             if (!t) return nullptr;
+            if (!t->sort()->real_sort()->is_bool_sort()) {
+                ctx->set_error(HELIX_SORT_ERROR, "and expects Bool arguments");
+                return nullptr;
+            }
             ts.push_back(t);
         }
-        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().mk_and(ts)));
+        return of_ast_ref(ctx->wrap_term(ctx->theory().mk_and(ts)));
     HELIX_API_CATCH(c, nullptr)
 }
 
@@ -1271,14 +1340,19 @@ Helix_ast HELIX_API Helix_mk_or(Helix_context c, unsigned num_args, Helix_ast co
     if (num_args == 0) return Helix_mk_false(c);
     if (!args) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null args"); return nullptr; }
     HELIX_API_TRY
+        auto* ctx = to_ctx(c);
         std::vector<Term*> ts;
         ts.reserve(num_args);
         for (unsigned i = 0; i < num_args; ++i) {
             Term* t = get_term(c, args[i]);
             if (!t) return nullptr;
+            if (!t->sort()->real_sort()->is_bool_sort()) {
+                ctx->set_error(HELIX_SORT_ERROR, "or expects Bool arguments");
+                return nullptr;
+            }
             ts.push_back(t);
         }
-        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().mk_or(ts)));
+        return of_ast_ref(ctx->wrap_term(ctx->theory().mk_or(ts)));
     HELIX_API_CATCH(c, nullptr)
 }
 
@@ -1292,7 +1366,12 @@ Helix_ast HELIX_API Helix_mk_add(Helix_context c, unsigned num_args, Helix_ast c
     if (num_args == 1) {
         if (!args) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null args array"); return nullptr; }
         Term* t = get_term(c, args[0]);
-        return t ? of_ast_ref(to_ctx(c)->wrap_term(t)) : nullptr;
+        if (!t) return nullptr;
+        if (!t->sort()->real_sort()->is_numeric_sort()) {
+            to_ctx(c)->set_error(HELIX_SORT_ERROR, "add expects numeric arguments");
+            return nullptr;
+        }
+        return of_ast_ref(to_ctx(c)->wrap_term(t));
     }
     return mk_nary_term(c, smtlib::PLUS, num_args, args);
 }
@@ -1303,7 +1382,12 @@ Helix_ast HELIX_API Helix_mk_mul(Helix_context c, unsigned num_args, Helix_ast c
     if (num_args == 1) {
         if (!args) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null args array"); return nullptr; }
         Term* t = get_term(c, args[0]);
-        return t ? of_ast_ref(to_ctx(c)->wrap_term(t)) : nullptr;
+        if (!t) return nullptr;
+        if (!t->sort()->real_sort()->is_numeric_sort()) {
+            to_ctx(c)->set_error(HELIX_SORT_ERROR, "mul expects numeric arguments");
+            return nullptr;
+        }
+        return of_ast_ref(to_ctx(c)->wrap_term(t));
     }
     return mk_nary_term(c, smtlib::MUL, num_args, args);
 }
@@ -1316,7 +1400,12 @@ Helix_ast HELIX_API Helix_mk_sub(Helix_context c, unsigned num_args, Helix_ast c
     }
     if (num_args == 1) {
         Term* t = get_term(c, args[0]);
-        return t ? of_ast_ref(to_ctx(c)->wrap_term(t)) : nullptr;
+        if (!t) return nullptr;
+        if (!t->sort()->real_sort()->is_numeric_sort()) {
+            to_ctx(c)->set_error(HELIX_SORT_ERROR, "sub expects numeric arguments");
+            return nullptr;
+        }
+        return of_ast_ref(to_ctx(c)->wrap_term(t));
     }
     return mk_nary_term(c, smtlib::MINUS, num_args, args);
 }
@@ -1471,6 +1560,11 @@ Helix_ast HELIX_API Helix_mk_zero_ext(Helix_context c, unsigned i, Helix_ast t1)
 }
 
 Helix_ast HELIX_API Helix_mk_repeat(Helix_context c, unsigned i, Helix_ast t1) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (i == 0) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "repeat count must be positive");
+        return nullptr;
+    }
     return mk_indexed_unary_bv(c, smtlib::REPEAT, i, t1);
 }
 
@@ -1487,6 +1581,11 @@ Helix_ast HELIX_API Helix_mk_bv2int(Helix_context c, Helix_ast t1, bool is_signe
 }
 
 Helix_ast HELIX_API Helix_mk_int2bv(Helix_context c, unsigned n, Helix_ast t1) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (n == 0) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "int2bv bit-width must be positive");
+        return nullptr;
+    }
     return mk_indexed_unary_bv(c, smtlib::INT_TO_BV, n, t1);
 }
 
@@ -1530,6 +1629,10 @@ Helix_ast HELIX_API Helix_mk_array_ext(Helix_context c, Helix_ast t1, Helix_ast 
         Term* b = get_term(c, t2);
         if (!a || !b) return nullptr;
         Theory& th = to_ctx(c)->theory();
+        if (!a->sort()->real_sort()->is_array_sort() || !a->sort()->equals_sort(b->sort())) {
+            to_ctx(c)->set_error(HELIX_SORT_ERROR, "array_ext expects two arrays of identical sort");
+            return nullptr;
+        }
         FunctionSymbol* df = th.get_diff_fun(a->sort());
         return of_ast_ref(to_ctx(c)->wrap_term(th.term(df, a, b)));
     HELIX_API_CATCH(c, nullptr)
@@ -2411,6 +2514,10 @@ Helix_ast HELIX_API Helix_substitute(Helix_context c, Helix_ast a,
             Term* ft = get_term(c, from[i]);
             Term* tt = get_term(c, to[i]);
             if (!ft || !tt) return nullptr;
+            if (!ft->sort()->real_sort()->equals_sort(tt->sort()->real_sort())) {
+                to_ctx(c)->set_error(HELIX_SORT_ERROR, "sort mismatch in substitute");
+                return nullptr;
+            }
             smap[ft] = tt;
         }
         std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> memo;

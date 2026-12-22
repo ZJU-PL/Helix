@@ -1502,6 +1502,11 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
     if (t->is_constant() || t->is_variable()) return t;
     if (t->is_quantified()) return t;
     if (!t->is_application()) return t;
+    if (!t->sort()->is_bool_sort()) {
+        if (auto it = lift_cache_.find(t); it != lift_cache_.end()) {
+            return it->second;
+        }
+    }
 
     auto* app = t->as_app();
     FunctionSymbol* fn = app->function();
@@ -1599,6 +1604,10 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
                     } else {
                         lifted = th_.term(cf.app->function(), cf.app->param(0), lifted);
                     }
+                }
+                if (lift_cache_.find(t) == lift_cache_.end()) {
+                    lift_cache_[t] = lifted;
+                    lift_cache_order_.push_back(t);
                 }
                 return lifted;
             }
@@ -1969,6 +1978,10 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
                 saw_incomplete_ = true;
                 saw_nonquant_incomplete_ = true;
             }
+        }
+        if (lift_cache_.find(t) == lift_cache_.end()) {
+            lift_cache_[t] = cur;
+            lift_cache_order_.push_back(t);
         }
         return cur;
     }
@@ -4057,6 +4070,7 @@ void Clausifier::push() {
     gate_cache_marks_.push_back(gate_cache_undo_.size());
     ite_proxy_marks_.push_back(ite_proxy_order_.size());
     arith_aux_marks_.push_back(arith_aux_order_.size());
+    lift_cache_marks_.push_back(lift_cache_order_.size());
     div_marks_.push_back(div_order_.size());
     bv2int_.push();
 }
@@ -4096,6 +4110,11 @@ void Clausifier::pop() {
     while (arith_aux_order_.size() > am) {
         arith_aux_map_.erase(arith_aux_order_.back());
         arith_aux_order_.pop_back();
+    }
+    size_t lfm = lift_cache_marks_.back(); lift_cache_marks_.pop_back();
+    while (lift_cache_order_.size() > lfm) {
+        lift_cache_.erase(lift_cache_order_.back());
+        lift_cache_order_.pop_back();
     }
     size_t dm = div_marks_.back(); div_marks_.pop_back();
     while (div_order_.size() > dm) {
@@ -4149,6 +4168,9 @@ void Clausifier::reset() {
     arith_aux_map_.clear();
     arith_aux_order_.clear();
     arith_aux_marks_.clear();
+    lift_cache_.clear();
+    lift_cache_order_.clear();
+    lift_cache_marks_.clear();
     div_atoms_.clear();
     div_order_.clear();
     div_marks_.clear();

@@ -200,6 +200,10 @@ private:
     std::vector<Term*> arith_aux_order_;
     std::vector<size_t> arith_aux_marks_;
 
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> lift_cache_;
+    std::vector<Term*> lift_cache_order_;
+    std::vector<size_t> lift_cache_marks_;
+
     struct DivEntry {
         Term* term;
         BigInt k;
