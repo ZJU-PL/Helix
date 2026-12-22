@@ -83,7 +83,7 @@ void test_bv_overflow_underflow_and_ext_rotate_exhaustive() {
         helix::expr ua = a.zext(w);
         helix::expr ub = b.zext(w);
 
-        helix::expr smin = (w == 1) ? c.bv_val(1u, 2) : c.bv_val(~0ULL, w).sext(w).extract(2 * w - 1, 0);
+        helix::expr smin = (w == 1) ? c.bv_val(1u, 2) : c.bv_val(~uint64_t{0}, w).sext(w).extract(2 * w - 1, 0);
         (void)smin;
         // Exact signed bounds in width 2*w: [-2^(w-1), 2^(w-1)-1]
         int64_t s_lo = -(1LL << (w - 1));
@@ -113,7 +113,7 @@ void test_bv_overflow_underflow_and_ext_rotate_exhaustive() {
               (helix::bvmul_no_overflow(a, b, true) != helix::sle(s_mul, hi_e)) ||
               (helix::bvmul_no_underflow(a, b) != helix::sge(s_mul, lo_e)) ||
               (helix::bvsdiv_no_overflow(a, b) !=
-               !((a == c.bv_val(1ULL << (w - 1), w)) && (b == ~c.bv_val(0u, w)))));
+               !((a == c.bv_val(uint64_t{1} << (w - 1), w)) && (b == ~c.bv_val(0u, w)))));
         check(s.check() == helix::unsat, "BV overflow/underflow exact at width " + std::to_string(w));
 
         // ext_rotate_left / ext_rotate_right exact check for all shift amounts 0..2*w
