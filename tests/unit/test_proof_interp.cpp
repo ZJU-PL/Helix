@@ -1838,6 +1838,100 @@ void test_java_smtinterpol_parity_and_strictness() {
     std::cout << "[PASS] test_java_smtinterpol_parity_and_strictness\n";
 }
 
+static void test_smtlib_probe_regressions() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "test_smtlib_probe_regressions FAILED: " << msg << "\n";
+            std::abort();
+        }
+    };
+
+    // 1. ProofTracker::congruence with duplicate changed arguments: (f a a) -> (f b b).
+    {
+        Theory th(Logics::value_of("QF_UF"));
+        ProofTracker pt(th, true);
+        Sort* us = th.get_sort(th.declare_sort("U", 0), {}, {});
+        Sort* p2[2] = {us, us};
+        FunctionSymbol* f = th.declare_fun("f", p2, us);
+        Term* a = th.term(th.declare_fun("a", {}, us));
+        Term* b = th.term(th.declare_fun("b", {}, us));
+        Term* faa = th.term(f, a, a);
+        Term* fbb = th.term(f, b, b);
+        Term* eq_ab = th.mk_eq(a, b);
+        Term* eq_pf = pt.asserted(eq_ab);
+        Term* cong_pf = pt.congruence(faa, fbb, std::array<Term*, 2>{a, a}, std::array<Term*, 2>{b, b},
+                                      std::array<Term*, 2>{eq_pf, eq_pf});
+        std::vector<Term*> concl;
+        std::string err;
+        chk(cong_pf != nullptr, "congruence with duplicate changed args must succeed");
+        chk(ResoluteChecker::check_conclusion(th, cong_pf, concl, err, nullptr, false),
+            ("duplicate-arg congruence failed strict check: " + err).c_str());
+        chk(concl.size() == 1 && concl[0] == th.mk_eq(faa, fbb),
+            "duplicate-arg congruence must conclude (= (f a a) (f b b))");
+    }
+
+    auto check_zero_oracle = [&](const char* name, const std::string& smt) {
+        DefaultLogger logger;
+        OptionMap opts(logger, true);
+        opts.set(":print-success", false);
+        opts.set(":produce-proofs", true);
+        opts.set(":proof-level", std::string("FULL"));
+        HelixSolver solver(opts);
+        std::ostringstream out;
+        SMTLIB2Parser parser(solver, opts, out);
+        chk(parser.parse_string(smt) == 0, name);
+        Term* pf = solver.get_proof();
+        chk(pf != nullptr, name);
+        ResoluteStats rs;
+        const auto actx = solver.alethe_export_context();
+        std::vector<Term*> allowed = actx.assertions;
+        allowed.insert(allowed.end(), actx.assumptions.begin(), actx.assumptions.end());
+        std::string err;
+        chk(ProofEngine::check_resolute_proof(
+                solver.theory(), pf, err, &rs, false, &actx.aux_defs, &allowed),
+            (std::string(name) + " failed Resolute check: " + err).c_str());
+        chk(rs.oracle_steps == 0, (std::string(name) + " had oracle steps").c_str());
+    };
+
+    // 2. LIA overlapping integer bounds inside (not (and ...)) (`scrambled154228.smt2` pattern).
+    check_zero_oracle(
+        "smtlib-lia-overlapping-bounds",
+        "(set-logic LIA)\n"
+        "(declare-fun x3 () Int)\n"
+        "(declare-fun x1 () Int)\n"
+        "(declare-fun x4 () Int)\n"
+        "(assert (and (>= x1 (* x4 2)) (<= x3 x4) (<= 4 x4)))\n"
+        "(assert (not (and (>= x4 1) (>= x4 0) (<= 3 x4) "
+        "(exists ((x2 Int)) (and (>= x1 (* 2 x2)) (<= x3 (+ 3 x2)) (<= 4 x2))) (<= 2 x4))))\n"
+        "(check-sat)\n");
+
+    // 3. Deep chained define-fun (> 128 levels, `QF_UFLRA/scrambled240851.smt2` pattern).
+    {
+        std::ostringstream ss;
+        ss << "(set-logic QF_UFLRA)\n(declare-fun p () Bool)\n"
+           << "(define-fun d0 () Bool (and p (not p)))\n";
+        for (int i = 1; i <= 200; ++i) {
+            ss << "(define-fun d" << i << " () Bool (and d" << (i - 1) << " true))\n";
+        }
+        ss << "(assert d200)\n(check-sat)\n";
+        check_zero_oracle("smtlib-deep-define-fun-chain", ss.str());
+    }
+
+    // 4. Deep nested forall/=>/define-fun (> 128 levels, `AUFDTLIRA/scrambled283128.smt2` pattern).
+    {
+        std::ostringstream ss;
+        ss << "(set-logic AUFLIA)\n(declare-fun p (Int) Bool)\n"
+           << "(define-fun def_true () Bool true)\n(assert (not (forall ((x Int)) ";
+        for (int i = 0; i < 160; ++i) ss << "(=> def_true ";
+        ss << "(or (p x) (not (p x)))";
+        for (int i = 0; i < 160; ++i) ss << ")";
+        ss << ")))\n(check-sat)\n";
+        check_zero_oracle("smtlib-deep-quant-implication", ss.str());
+    }
+
+    std::cout << "[PASS] test_smtlib_probe_regressions\n";
+}
+
 int main() {
     test_resolute_and_array_interpolator();
     test_dt_interp_aux_purify_and_divlcm();
@@ -1853,6 +1947,7 @@ int main() {
     test_native_resolute_quant_and_preproc();
     test_scaled_trichotomy_and_strict_farkas();
     test_java_smtinterpol_parity_and_strictness();
+    test_smtlib_probe_regressions();
     std::cout << "All proof/interp tests passed!\n";
     return 0;
 }

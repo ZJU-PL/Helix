@@ -4,8 +4,169 @@
 
 #include <functional>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace helix {
+
+namespace {
+
+struct RewriteStep {
+    bool matched = false;
+    bool only_if_changed = false;
+    Term* next = nullptr;
+    Term* pf = nullptr;
+};
+
+template <typename TryStep>
+std::pair<Term*, Term*> run_iterative_rewrite(Theory& th, ProofTracker& pt, Term* root,
+                                              TryStep&& try_step) {
+    if (!root) return {root, nullptr};
+    struct Frame {
+        Term* node = nullptr;
+        uint8_t state = 0; // 0=enter, 1=after_step, 2=after_children
+        bool only_if_changed = false;
+        Term* next_t = nullptr;
+        Term* step_pf = nullptr;
+    };
+    std::unordered_map<Term*, std::pair<Term*, Term*>, TermPtrHash, TermPtrEq> memo;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> active;
+    std::vector<Frame> st;
+    st.push_back(Frame{root, 0, false, nullptr, nullptr});
+
+    while (!st.empty()) {
+        Frame& fr = st.back();
+        Term* t = fr.node;
+        if (fr.state == 0) {
+            if (!t || memo.count(t)) {
+                st.pop_back();
+                continue;
+            }
+            if (!active.insert(t).second) {
+                st.pop_back();
+                continue;
+            }
+            RewriteStep rs = try_step(t);
+            if (rs.matched) {
+                if (!rs.next || rs.next == t || active.count(rs.next)) {
+                    memo.emplace(t, std::make_pair(t, nullptr));
+                    active.erase(t);
+                    st.pop_back();
+                } else {
+                    fr.state = 1;
+                    fr.only_if_changed = rs.only_if_changed;
+                    fr.next_t = rs.next;
+                    fr.step_pf = rs.pf;
+                    if (!memo.count(rs.next)) {
+                        st.push_back(Frame{rs.next, 0, false, nullptr, nullptr});
+                    }
+                }
+                continue;
+            }
+            if (t->is_application()) {
+                auto* app = t->as_app();
+                auto ps = app->parameters();
+                if (ps.empty()) {
+                    memo.emplace(t, std::make_pair(t, nullptr));
+                    active.erase(t);
+                    st.pop_back();
+                    continue;
+                }
+                fr.state = 2;
+                for (auto it = ps.rbegin(); it != ps.rend(); ++it) {
+                    Term* p = *it;
+                    if (p && !memo.count(p) && !active.count(p)) {
+                        st.push_back(Frame{p, 0, false, nullptr, nullptr});
+                    }
+                }
+                continue;
+            }
+            if (t->is_quantified()) {
+                Term* sub = t->as_quant()->subformula();
+                fr.state = 2;
+                if (sub && !memo.count(sub) && !active.count(sub)) {
+                    st.push_back(Frame{sub, 0, false, nullptr, nullptr});
+                }
+                continue;
+            }
+            // Preserve `let` and other leaves when not handled by try_step.
+            memo.emplace(t, std::make_pair(t, nullptr));
+            active.erase(t);
+            st.pop_back();
+            continue;
+        }
+        if (fr.state == 1) {
+            Term* next_t = fr.next_t;
+            Term* step_pf = fr.step_pf;
+            bool only_if_changed = fr.only_if_changed;
+            auto it = memo.find(next_t);
+            Term* final_t = (it != memo.end()) ? it->second.first : next_t;
+            Term* tail_pf = (it != memo.end()) ? it->second.second : nullptr;
+            std::pair<Term*, Term*> res{t, nullptr};
+            if (only_if_changed) {
+                if (final_t != next_t && tail_pf) {
+                    res = {final_t, pt.transitivity(t, next_t, final_t, step_pf, tail_pf)};
+                }
+            } else {
+                Term* total_pf = (tail_pf && next_t != final_t)
+                    ? pt.transitivity(t, next_t, final_t, step_pf, tail_pf)
+                    : step_pf;
+                res = {final_t, total_pf};
+            }
+            memo.emplace(t, res);
+            active.erase(t);
+            st.pop_back();
+            continue;
+        }
+        // state == 2: after children
+        std::pair<Term*, Term*> res{t, nullptr};
+        if (t->is_application()) {
+            auto* app = t->as_app();
+            std::vector<Term*> oargs, sargs, cpfs;
+            oargs.reserve(app->num_params());
+            sargs.reserve(app->num_params());
+            cpfs.reserve(app->num_params());
+            bool changed = false;
+            bool ok = true;
+            for (Term* p : app->parameters()) {
+                auto it = memo.find(p);
+                Term* sp = (it != memo.end()) ? it->second.first : p;
+                Term* cpf = (it != memo.end()) ? it->second.second : nullptr;
+                if (sp != p) {
+                    if (!cpf) { ok = false; break; }
+                    changed = true;
+                }
+                oargs.push_back(p);
+                sargs.push_back(sp);
+                cpfs.push_back(cpf);
+            }
+            if (ok && changed) {
+                Term* nt = th.term(app->function(), sargs);
+                if (Term* cpf = pt.congruence(t, nt, oargs, sargs, cpfs)) {
+                    res = {nt, cpf};
+                }
+            }
+        } else if (t->is_quantified()) {
+            auto* q = t->as_quant();
+            Term* sub = q->subformula();
+            auto it = memo.find(sub);
+            Term* nb = (it != memo.end()) ? it->second.first : sub;
+            Term* bpf = (it != memo.end()) ? it->second.second : nullptr;
+            if (nb != sub && bpf) {
+                Term* nq = th.quantified_formula(q->quantifier(), q->variables(), nb);
+                if (Term* qpf = pt.quant_cong(q, nq->as_quant(), bpf)) {
+                    res = {nq, qpf};
+                }
+            }
+        }
+        memo.emplace(t, res);
+        active.erase(t);
+        st.pop_back();
+    }
+    auto it = memo.find(root);
+    return (it != memo.end()) ? it->second : std::make_pair(root, nullptr);
+}
+
+} // namespace
 
 ProofTracker::ProofTracker(Theory& th, bool enabled) noexcept
     : th_(th), enabled_(enabled) {}
@@ -104,12 +265,15 @@ Term* ProofTracker::congruence(Term* orig, Term* simp,
     if (orig == simp) return reflexivity(orig);
     std::vector<Term*> cl;
     std::vector<std::pair<Term*, Term*>> changed;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_eq;
     for (size_t i = 0; i < orig_args.size(); ++i) {
         if (orig_args[i] == simp_args[i]) continue;
         if (!child_eq_pfs[i]) return nullptr;
         Term* eq_i = mk_raw_eq(orig_args[i], simp_args[i]);
-        cl.push_back(mk_raw_not(eq_i));
-        changed.emplace_back(eq_i, child_eq_pfs[i]);
+        if (seen_eq.insert(eq_i).second) {
+            cl.push_back(mk_raw_not(eq_i));
+            changed.emplace_back(eq_i, child_eq_pfs[i]);
+        }
     }
     cl.push_back(mk_raw_eq(orig, simp));
     Term* pf = axiom(ResoluteRule::CONG, cl);
@@ -144,76 +308,35 @@ Term* ProofTracker::rewrite_rule(ResoluteRule rule, Term* from, Term* to, std::s
 
 std::pair<Term*, Term*> ProofTracker::expand_defs_with_proof(Term* root) {
     if (!enabled_ || !root) return {root, nullptr};
-    std::unordered_map<Term*, std::pair<Term*, Term*>, TermPtrHash, TermPtrEq> memo;
-    std::function<std::pair<Term*, Term*>(Term*, int)> go =
-        [&](Term* t, int depth) -> std::pair<Term*, Term*> {
-        if (!t || depth > 128) return {t, nullptr};
-        if (auto it = memo.find(t); it != memo.end()) return it->second;
-        std::pair<Term*, Term*> res{t, nullptr};
+    return run_iterative_rewrite(th_, *this, root, [&](Term* t) -> RewriteStep {
         if (t->is_application()) {
             auto* app = t->as_app();
             FunctionSymbol* fn = app->function();
             if (fn->is_defined() && fn->definition()) {
-                std::unordered_map<TermVariable*, Term*> sub;
                 auto formals = fn->definition_vars();
-                for (size_t i = 0; i < formals.size() && i < app->num_params(); ++i) {
-                    sub[formals[i]] = app->param(i);
+                Term* unfolded = fn->definition();
+                if (!formals.empty()) {
+                    std::unordered_map<TermVariable*, Term*> sub;
+                    for (size_t i = 0; i < formals.size() && i < app->num_params(); ++i) {
+                        sub[formals[i]] = app->param(i);
+                    }
+                    unfolded = substitute_term(th_, unfolded, sub);
                 }
-                Term* unfolded = substitute_term(th_, fn->definition(), sub);
                 Term* exp_pf = rewrite_rule(ResoluteRule::EXPAND, t, unfolded);
-                auto [final_t, tail_pf] = go(unfolded, depth + 1);
-                Term* total_pf = (tail_pf && unfolded != final_t)
-                    ? transitivity(t, unfolded, final_t, exp_pf, tail_pf)
-                    : exp_pf;
-                res = {final_t, total_pf};
-            } else {
-                std::vector<Term*> oargs, sargs, cpfs;
-                bool changed = false;
-                for (Term* p : app->parameters()) {
-                    auto [sp, cpf] = go(p, depth + 1);
-                    if (sp != p) changed = true;
-                    oargs.push_back(p);
-                    sargs.push_back(sp);
-                    cpfs.push_back(cpf);
-                }
-                if (changed) {
-                    Term* nt = th_.term(fn, sargs);
-                    Term* cpf = congruence(t, nt, oargs, sargs, cpfs);
-                    res = {nt, cpf};
-                }
+                return RewriteStep{true, false, unfolded, exp_pf};
             }
         } else if (t->is_annotated()) {
-            auto [st, spf] = go(t->as_annot()->subterm(), depth + 1);
-            if (st != t->as_annot()->subterm()) {
-                Term* inner = t->as_annot()->subterm();
-                Term* del_pf = rewrite_rule(ResoluteRule::DEL_ANNOT, t, inner);
-                res = {st, transitivity(t, inner, st, del_pf, spf)};
-            }
-        } else if (t->is_quantified()) {
-            auto* q = t->as_quant();
-            auto [nb, bpf] = go(q->subformula(), depth + 1);
-            if (nb != q->subformula() && bpf) {
-                Term* nq = th_.quantified_formula(q->quantifier(), q->variables(), nb);
-                res = {nq, quant_cong(q, nq->as_quant(), bpf)};
-            }
-        } else if (t->is_let()) {
-            // Preserve `let` for unlet_with_proof; do not silently rewrite inside without proof.
-            res = {t, nullptr};
+            Term* inner = t->as_annot()->subterm();
+            Term* del_pf = rewrite_rule(ResoluteRule::DEL_ANNOT, t, inner);
+            return RewriteStep{true, true, inner, del_pf};
         }
-        memo.emplace(t, res);
-        return res;
-    };
-    return go(root, 0);
+        return RewriteStep{};
+    });
 }
 
 std::pair<Term*, Term*> ProofTracker::unlet_with_proof(Term* root) {
     if (!enabled_ || !root) return {root, nullptr};
-    std::unordered_map<Term*, std::pair<Term*, Term*>, TermPtrHash, TermPtrEq> memo;
-    std::function<std::pair<Term*, Term*>(Term*, int)> go =
-        [&](Term* t, int depth) -> std::pair<Term*, Term*> {
-        if (!t || depth > 128) return {t, nullptr};
-        if (auto it = memo.find(t); it != memo.end()) return it->second;
-        std::pair<Term*, Term*> res{t, nullptr};
+    return run_iterative_rewrite(th_, *this, root, [&](Term* t) -> RewriteStep {
         if (t->is_let()) {
             auto* lt = t->as_let();
             std::unordered_map<TermVariable*, Term*> sub;
@@ -224,100 +347,31 @@ std::pair<Term*, Term*> ProofTracker::unlet_with_proof(Term* root) {
             }
             Term* body_sub = substitute_term(th_, lt->subterm(), sub);
             Term* exp_pf = rewrite_rule(ResoluteRule::EXPAND, t, body_sub);
-            auto [final_t, tail_pf] = go(body_sub, depth + 1);
-            Term* total_pf = (tail_pf && body_sub != final_t)
-                ? transitivity(t, body_sub, final_t, exp_pf, tail_pf)
-                : exp_pf;
-            res = {final_t, total_pf};
-        } else if (t->is_application()) {
-            auto* app = t->as_app();
-            std::vector<Term*> oargs, sargs, cpfs;
-            bool changed = false;
-            for (Term* p : app->parameters()) {
-                auto [sp, cpf] = go(p, depth + 1);
-                if (sp != p) changed = true;
-                oargs.push_back(p);
-                sargs.push_back(sp);
-                cpfs.push_back(cpf);
-            }
-            if (changed) {
-                Term* nt = th_.term(app->function(), sargs);
-                res = {nt, congruence(t, nt, oargs, sargs, cpfs)};
-            }
+            return RewriteStep{true, false, body_sub, exp_pf};
         } else if (t->is_annotated()) {
             Term* inner = t->as_annot()->subterm();
-            auto [st, spf] = go(inner, depth + 1);
-            if (st != inner) {
-                Term* del_pf = rewrite_rule(ResoluteRule::DEL_ANNOT, t, inner);
-                res = {st, transitivity(t, inner, st, del_pf, spf)};
-            }
-        } else if (t->is_quantified()) {
-            auto* q = t->as_quant();
-            auto [nb, bpf] = go(q->subformula(), depth + 1);
-            if (nb != q->subformula() && bpf) {
-                Term* nq = th_.quantified_formula(q->quantifier(), q->variables(), nb);
-                res = {nq, quant_cong(q, nq->as_quant(), bpf)};
-            }
+            Term* del_pf = rewrite_rule(ResoluteRule::DEL_ANNOT, t, inner);
+            return RewriteStep{true, true, inner, del_pf};
         }
-        memo.emplace(t, res);
-        return res;
-    };
-    return go(root, 0);
+        return RewriteStep{};
+    });
 }
 
 std::pair<Term*, Term*> ProofTracker::strip_annotations_with_proof(Term* root) {
     if (!enabled_ || !root) return {root, nullptr};
-    std::unordered_map<Term*, std::pair<Term*, Term*>, TermPtrHash, TermPtrEq> memo;
-    std::function<std::pair<Term*, Term*>(Term*, int)> go =
-        [&](Term* t, int depth) -> std::pair<Term*, Term*> {
-        if (!t || depth > 128) return {t, nullptr};
-        if (auto it = memo.find(t); it != memo.end()) return it->second;
-        std::pair<Term*, Term*> res{t, nullptr};
+    return run_iterative_rewrite(th_, *this, root, [&](Term* t) -> RewriteStep {
         if (t->is_annotated()) {
             Term* inner = t->as_annot()->subterm();
-            auto [st, spf] = go(inner, depth + 1);
             Term* del_pf = rewrite_rule(ResoluteRule::DEL_ANNOT, t, inner);
-            Term* total_pf = (spf && inner != st)
-                ? transitivity(t, inner, st, del_pf, spf)
-                : del_pf;
-            res = {st, total_pf};
-        } else if (t->is_application()) {
-            auto* app = t->as_app();
-            std::vector<Term*> oargs, sargs, cpfs;
-            bool changed = false;
-            for (Term* p : app->parameters()) {
-                auto [sp, cpf] = go(p, depth + 1);
-                if (sp != p) changed = true;
-                oargs.push_back(p);
-                sargs.push_back(sp);
-                cpfs.push_back(cpf);
-            }
-            if (changed) {
-                Term* nt = th_.term(app->function(), sargs);
-                res = {nt, congruence(t, nt, oargs, sargs, cpfs)};
-            }
-        } else if (t->is_quantified()) {
-            auto* q = t->as_quant();
-            auto [nb, bpf] = go(q->subformula(), depth + 1);
-            if (nb != q->subformula() && bpf) {
-                Term* nq = th_.quantified_formula(q->quantifier(), q->variables(), nb);
-                res = {nq, quant_cong(q, nq->as_quant(), bpf)};
-            }
+            return RewriteStep{true, false, inner, del_pf};
         }
-        memo.emplace(t, res);
-        return res;
-    };
-    return go(root, 0);
+        return RewriteStep{};
+    });
 }
 
 std::pair<Term*, Term*> ProofTracker::lower_match_with_proof(Term* root) {
     if (!enabled_ || !root) return {root, nullptr};
-    std::unordered_map<Term*, std::pair<Term*, Term*>, TermPtrHash, TermPtrEq> memo;
-    std::function<std::pair<Term*, Term*>(Term*, int)> go =
-        [&](Term* t, int depth) -> std::pair<Term*, Term*> {
-        if (!t || depth > 128) return {t, nullptr};
-        if (auto it = memo.find(t); it != memo.end()) return it->second;
-        std::pair<Term*, Term*> res{t, nullptr};
+    return run_iterative_rewrite(th_, *this, root, [&](Term* t) -> RewriteStep {
         if (t->is_match()) {
             auto* mt = t->as_match();
             Term* d = mt->data_term();
@@ -358,45 +412,14 @@ std::pair<Term*, Term*> ProofTracker::lower_match_with_proof(Term* root) {
                 acc = th_.mk_ite(cond, body, acc);
             }
             Term* m_pf = rewrite_rule(ResoluteRule::DT_MATCH, t, acc);
-            auto [final_t, tail_pf] = go(acc, depth + 1);
-            Term* total_pf = (tail_pf && acc != final_t)
-                ? transitivity(t, acc, final_t, m_pf, tail_pf)
-                : m_pf;
-            res = {final_t, total_pf};
-        } else if (t->is_application()) {
-            auto* app = t->as_app();
-            std::vector<Term*> oargs, sargs, cpfs;
-            bool changed = false;
-            for (Term* p : app->parameters()) {
-                auto [sp, cpf] = go(p, depth + 1);
-                if (sp != p) changed = true;
-                oargs.push_back(p);
-                sargs.push_back(sp);
-                cpfs.push_back(cpf);
-            }
-            if (changed) {
-                Term* nt = th_.term(app->function(), sargs);
-                res = {nt, congruence(t, nt, oargs, sargs, cpfs)};
-            }
+            return RewriteStep{true, false, acc, m_pf};
         } else if (t->is_annotated()) {
             Term* inner = t->as_annot()->subterm();
-            auto [st, spf] = go(inner, depth + 1);
-            if (st != inner) {
-                Term* del_pf = rewrite_rule(ResoluteRule::DEL_ANNOT, t, inner);
-                res = {st, transitivity(t, inner, st, del_pf, spf)};
-            }
-        } else if (t->is_quantified()) {
-            auto* q = t->as_quant();
-            auto [nb, bpf] = go(q->subformula(), depth + 1);
-            if (nb != q->subformula() && bpf) {
-                Term* nq = th_.quantified_formula(q->quantifier(), q->variables(), nb);
-                res = {nq, quant_cong(q, nq->as_quant(), bpf)};
-            }
+            Term* del_pf = rewrite_rule(ResoluteRule::DEL_ANNOT, t, inner);
+            return RewriteStep{true, true, inner, del_pf};
         }
-        memo.emplace(t, res);
-        return res;
-    };
-    return go(root, 0);
+        return RewriteStep{};
+    });
 }
 
 } // namespace helix

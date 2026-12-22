@@ -119,7 +119,8 @@ bool negated_arith_to_affine_local(Term* lit, SMTAffineTerm& out_aff, bool& out_
 }
 
 bool is_la_equiv_pair_scaled_local(Term* target_lit, Term* neg_base_lit,
-                                   bool allow_int_tighten, std::string& out_params) {
+                                   bool allow_int_tighten, std::string& out_params,
+                                   Rational* out_slack = nullptr) {
     SMTAffineTerm a1, a2;
     bool s1 = false, s2 = false;
     if (!negated_arith_to_affine_ex_local(target_lit, a1, s1, allow_int_tighten)) return false;
@@ -130,6 +131,7 @@ bool is_la_equiv_pair_scaled_local(Term* target_lit, Term* neg_base_lit,
         int sg = sum.constant().signum();
         if (sg > 0 || (sg == 0 && (s1 || s2))) {
             out_params = "1,1";
+            if (out_slack) *out_slack = sum.constant();
             return true;
         }
     }
@@ -147,6 +149,7 @@ bool is_la_equiv_pair_scaled_local(Term* target_lit, Term* neg_base_lit,
     int sg = scaled.constant().signum();
     if (sg > 0 || (sg == 0 && (s1 || s2))) {
         out_params = "1," + k.to_string();
+        if (out_slack) *out_slack = scaled.constant();
         return true;
     }
     return false;
@@ -876,16 +879,30 @@ Term* Clausifier::try_bridge_clause_proof(Term* pf, std::span<Term* const> raw_l
         if (hit < 0 && raw_lits.size() <= 128) {
             bool rneg = is_app_named_local(rls, smtlib::NOT) && rls->as_app()->num_params() == 1;
             Term* nrl = rneg ? unwrap_annot_local(rls->as_app()->param(0)) : mk_raw_not(rls);
-            for (size_t j = 0; j < tgt_lits.size(); ++j) {
-                if (!used[j] && is_la_equiv_pair_scaled_local(tgt_lits[j], nrl, false, lp)) {
-                    hit = static_cast<int>(j); bk = 4; break;
-                }
-            }
-            if (hit < 0) {
+            // Pick the minimum-slack valid target literal so weaker bounds (e.g. `<= x 2`)
+            // are never greedily stolen by stronger bounds (e.g. `<= x 0`).
+            // Try integer-tightened semantics first: for Int bounds, Real slack=0 can
+            // falsely prefer a weaker bound (e.g. `x < 1` matching `x <= 1` over `x <= 0`).
+            for (int int_tight = 1; int_tight >= 0 && hit < 0; --int_tight) {
+                Rational best_slack;
+                std::string best_lp;
+                int best_j = -1;
                 for (size_t j = 0; j < tgt_lits.size(); ++j) {
-                    if (!used[j] && is_la_equiv_pair_scaled_local(tgt_lits[j], nrl, true, lp)) {
-                        hit = static_cast<int>(j); bk = 4; break;
+                    if (used[j]) continue;
+                    std::string cand_lp;
+                    Rational cand_slack;
+                    if (is_la_equiv_pair_scaled_local(tgt_lits[j], nrl, int_tight != 0, cand_lp, &cand_slack)) {
+                        if (best_j < 0 || cand_slack < best_slack) {
+                            best_j = static_cast<int>(j);
+                            best_lp = std::move(cand_lp);
+                            best_slack = std::move(cand_slack);
+                        }
                     }
+                }
+                if (best_j >= 0) {
+                    hit = best_j;
+                    bk = 4;
+                    lp = std::move(best_lp);
                 }
             }
         }
