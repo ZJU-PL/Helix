@@ -28,7 +28,7 @@ OptionMap::OptionMap(LogProxy& logger, bool frontend_active)
 }
 
 void OptionMap::init_defaults() {
-    print_success_ = true;
+    print_success_ = false;
     print_terms_cse_ = true;
     continue_on_error_ = true;
     regular_out_ = "stdout";

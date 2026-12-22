@@ -289,11 +289,32 @@ static void test_qualified_annot_match_and_recovery() {
     ++g_passed;
 }
 
+static void test_print_success_default_and_opt_in() {
+    auto run_default = [](const std::string& smt) {
+        SilentLogger log;
+        helix::OptionMap opts(log, false);
+        helix::HelixSolver solver(opts);
+        std::ostringstream out;
+        helix::SMTLIB2Parser parser(solver, opts, out);
+        int rc = parser.parse_string(smt);
+        CHECK(rc == 0);
+        return trim(out.str());
+    };
+
+    CHECK(run_default("(set-logic QF_LIA)\n(declare-const x Int)\n(assert (= x 1))\n(check-sat)\n") == "sat");
+    CHECK(run_default("(set-option :print-success true)\n(set-logic QF_LIA)\n(declare-const x Int)\n(assert (= x 1))\n(check-sat)\n") ==
+          "success\nsuccess\nsuccess\nsuccess\nsat");
+
+    std::cout << "[PASS] test_print_success_default_and_opt_in\n";
+    ++g_passed;
+}
+
 int main() {
     test_stream_chunk_boundaries();
     test_interactive_stream_mode();
     test_deep_iterative_nesting();
     test_qualified_annot_match_and_recovery();
+    test_print_success_default_and_opt_in();
     std::cout << "All " << g_passed << " parser tests passed!\n";
     return 0;
 }

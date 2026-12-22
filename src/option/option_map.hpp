@@ -149,7 +149,7 @@ private:
     [[maybe_unused]] bool frontend_active_;
     bool started_ = false;
 
-    bool print_success_ = true;
+    bool print_success_ = false;
     bool print_terms_cse_ = true;
     bool continue_on_error_ = true;
     std::string regular_out_ = "stdout";

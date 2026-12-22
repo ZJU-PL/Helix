@@ -261,20 +261,118 @@ Term* ModelBuilder::pick_fresh_value(Sort* sort, const std::unordered_set<Term*>
         return nullptr;
     }
     if (rs->is_datatype_sort()) {
-        const auto& ctors = rs->symbol()->dt_constructors();
-        for (const auto& c : ctors) {
-            std::vector<Term*> args;
-            std::vector<Sort*> ss;
-            for (Sort* s : c.selector_sorts) {
-                Sort* ms = s->map_sort(rs->args())->real_sort();
-                ss.push_back(ms);
-                args.push_back(get_default_value(ms));
+        std::function<Term*(Sort*, const std::unordered_set<Term*>&, int)> pick_dt =
+            [&](Sort* s_in, const std::unordered_set<Term*>& forb, int depth) -> Term* {
+            Sort* drs = s_in->real_sort();
+            const auto& ctors = drs->symbol()->dt_constructors();
+            auto build_ctor_args = [&](const DataTypeConstructor& c,
+                                       std::vector<Sort*>& out_ss,
+                                       std::vector<Term*>& out_args) {
+                out_ss.clear();
+                out_args.clear();
+                for (Sort* s : c.selector_sorts) {
+                    Sort* ms = s->map_sort(drs->args())->real_sort();
+                    out_ss.push_back(ms);
+                    out_args.push_back(get_default_value(ms));
+                }
+            };
+            // 1) Try each constructor with default arguments.
+            for (const auto& c : ctors) {
+                std::vector<Term*> args;
+                std::vector<Sort*> ss;
+                build_ctor_args(c, ss, args);
+                FunctionSymbol* cf = th_.get_function_with_result(c.name, {}, drs, ss);
+                Term* cand = th_.term(cf, args);
+                if (!forb.count(cand)) return cand;
             }
-            FunctionSymbol* cf = th_.get_function_with_result(c.name, {}, rs, ss);
-            Term* cand = th_.term(cf, args);
-            if (!forbidden.count(cand)) return cand;
-        }
-        return nullptr;
+            const size_t max_tries = forb.size() + 4;
+            // 2) Vary one non-DT argument per constructor (without mutating global used_* sets).
+            for (const auto& c : ctors) {
+                if (c.selector_sorts.empty()) continue;
+                std::vector<Term*> base_args;
+                std::vector<Sort*> ss;
+                build_ctor_args(c, ss, base_args);
+                FunctionSymbol* cf = th_.get_function_with_result(c.name, {}, drs, ss);
+                for (size_t i = 0; i < ss.size(); ++i) {
+                    Sort* s = ss[i];
+                    if (s->is_datatype_sort()) continue;
+                    if (s->is_bool_sort()) {
+                        for (Term* bv : {th_.false_term(), th_.true_term()}) {
+                            if (bv == base_args[i]) continue;
+                            std::vector<Term*> args = base_args;
+                            args[i] = bv;
+                            Term* cand = th_.term(cf, args);
+                            if (!forb.count(cand)) return cand;
+                        }
+                    } else if (s->is_int_sort() || s->is_real_sort()) {
+                        for (size_t k = 1; k <= max_tries; ++k) {
+                            std::vector<Term*> args = base_args;
+                            args[i] = normalize_constant(th_, th_.constant(Rational::value_of(static_cast<int64_t>(k), 1), s));
+                            Term* cand = th_.term(cf, args);
+                            if (!forb.count(cand)) return cand;
+                        }
+                    } else if (s->is_bitvec_sort()) {
+                        uint32_t w = s->bitvec_width();
+                        uint64_t limit = (w < 16) ? (1ULL << w) : max_tries;
+                        for (uint64_t k = 1; k <= max_tries && k < limit; ++k) {
+                            std::vector<Term*> args = base_args;
+                            args[i] = th_.bitvec_const(BigInt(std::to_string(k)), w);
+                            Term* cand = th_.term(cf, args);
+                            if (!forb.count(cand)) return cand;
+                        }
+                    } else if (s->is_finite_field_sort()) {
+                        BigInt order = s->ff_order();
+                        for (uint64_t k = 1; k <= max_tries && BigInt(std::to_string(k)).compare(order) < 0; ++k) {
+                            std::vector<Term*> args = base_args;
+                            args[i] = th_.ff_const(BigInt(std::to_string(k)), order);
+                            Term* cand = th_.term(cf, args);
+                            if (!forb.count(cand)) return cand;
+                        }
+                    } else if (!s->is_array_sort()) {
+                        for (size_t k = 1; k <= max_tries; ++k) {
+                            std::string mv_name = "@" + std::to_string(k);
+                            std::vector<Term*> args = base_args;
+                            args[i] = th_.term(th_.get_or_create_model_value(mv_name, s));
+                            Term* cand = th_.term(cf, args);
+                            if (!forb.count(cand)) return cand;
+                        }
+                    }
+                }
+            }
+            // 3) Recurse into datatype-sorted fields (handles both self-recursive and mutually recursive sorts)
+            // by projecting `forb` onto matching constructor applications whose other args equal `base_args`.
+            if (depth < 16) {
+                for (const auto& c : ctors) {
+                    if (c.selector_sorts.empty()) continue;
+                    std::vector<Term*> base_args;
+                    std::vector<Sort*> ss;
+                    build_ctor_args(c, ss, base_args);
+                    FunctionSymbol* cf = th_.get_function_with_result(c.name, {}, drs, ss);
+                    for (size_t i = 0; i < ss.size(); ++i) {
+                        if (!ss[i]->is_datatype_sort()) continue;
+                        std::unordered_set<Term*> sub_forb;
+                        for (Term* f : forb) {
+                            if (!f || !f->is_application()) continue;
+                            auto* fa = f->as_app();
+                            if (fa->function() != cf || fa->num_params() != ss.size()) continue;
+                            bool others_match = true;
+                            for (size_t j = 0; j < ss.size(); ++j) {
+                                if (j != i && fa->param(j) != base_args[j]) { others_match = false; break; }
+                            }
+                            if (others_match) sub_forb.insert(fa->param(i));
+                        }
+                        if (Term* sub_v = pick_dt(ss[i], sub_forb, depth + 1)) {
+                            std::vector<Term*> args = base_args;
+                            args[i] = sub_v;
+                            Term* cand = th_.term(cf, args);
+                            if (!forb.count(cand)) return cand;
+                        }
+                    }
+                }
+            }
+            return nullptr;
+        };
+        return pick_dt(rs, forbidden, 0);
     }
     // Uninterpreted sort: prefer existing model values not in forbidden, then fresh @k
     for (const auto& [_, cv] : class_vals_) {
@@ -806,6 +904,31 @@ Term* ModelBuilder::get_class_value(CCTerm* rep) {
         class_vals_[rep] = v;
         return v;
     }
+    if (rs->is_bitvec_sort()) {
+        for (CCTerm* m : rep->members) {
+            Term* ft = m->flat_term();
+            if (ft && ft->is_constant()) {
+                Term* v = normalize_constant(th_, ft);
+                class_vals_[rep] = v;
+                return v;
+            }
+        }
+        const auto& ucache = clausifier_.bv_to_int().uint_cache();
+        for (CCTerm* m : rep->members) {
+            auto it = ucache.find(m->flat_term());
+            if (it != ucache.end() && it->second) {
+                Term* iv = eval_lowered_int_term(it->second);
+                if (iv && iv->is_constant()) {
+                    Term* v = mk_bv_const(iv->as_const()->rational().numerator(), rs->bitvec_width());
+                    class_vals_[rep] = v;
+                    return v;
+                }
+            }
+        }
+        Term* v = get_default_value(rs);
+        class_vals_[rep] = v;
+        return v;
+    }
     if (rs->is_datatype_sort()) {
         std::unordered_set<CCTerm*> visiting;
         return build_dt_value(rep, visiting);
@@ -921,9 +1044,136 @@ void ModelBuilder::build() {
             get_class_value(rep);
         }
     }
-    // 2. Datatypes
-    for (CCTerm* rep : cc_.representatives()) {
-        if (rep->sort()->real_sort()->is_datatype_sort()) get_class_value(rep);
+    // 2. Datatypes: assign ground/ready constructor classes bottom-up first,
+    // then assign non-constructor classes while respecting CC disequalities
+    // (avoiding default-value collisions like `x0 = nil` under `(not (= x0 nil))`),
+    // then finalize remaining constructor-backed classes.
+    {
+        std::vector<CCTerm*> dt_reps;
+        std::unordered_map<CCTerm*, CCAppTerm*> ctor_of;
+        for (CCTerm* rep : cc_.representatives()) {
+            if (!rep->sort()->real_sort()->is_datatype_sort()) continue;
+            dt_reps.push_back(rep);
+            for (CCTerm* m : rep->members) {
+                if (m->is_app() && m->as_app()->func()->is_constructor()) {
+                    ctor_of[rep] = m->as_app();
+                    break;
+                }
+            }
+        }
+        std::unordered_map<CCTerm*, std::vector<CCTerm*>> dt_diseqs;
+        for (const auto& d : cc_.diseq_stack()) {
+            CCTerm* ra = d.a->rep();
+            CCTerm* rb = d.b->rep();
+            if (ra == rb || !ra->sort()->real_sort()->is_datatype_sort()) continue;
+            dt_diseqs[ra].push_back(rb);
+            dt_diseqs[rb].push_back(ra);
+        }
+        std::unordered_map<Sort*, std::unordered_set<Term*>> used_dt_vals;
+        // 2a. Fixpoint for constructor classes whose DT arguments are already assigned.
+        bool progress = true;
+        while (progress) {
+            progress = false;
+            for (CCTerm* rep : dt_reps) {
+                if (class_vals_.count(rep)) continue;
+                auto cit = ctor_of.find(rep);
+                if (cit == ctor_of.end()) continue;
+                CCAppTerm* app = cit->second;
+                bool ready = true;
+                for (CCTerm* a : app->args()) {
+                    CCTerm* ar = a->rep();
+                    if (ar->sort()->real_sort()->is_datatype_sort() && !class_vals_.count(ar)) {
+                        ready = false;
+                        break;
+                    }
+                }
+                if (!ready) continue;
+                std::vector<Term*> args;
+                args.reserve(app->num_args());
+                for (CCTerm* a : app->args()) args.push_back(get_class_value(a->rep()));
+                Term* v = th_.term(app->func(), args);
+                class_vals_[rep] = v;
+                used_dt_vals[rep->sort()->real_sort()].insert(v);
+                progress = true;
+            }
+        }
+        // 2b. Non-constructor DT classes: avoid already-assigned disequal values
+        // (and softly avoid already-used values of the same sort for infinite sorts).
+        for (CCTerm* rep : dt_reps) {
+            if (class_vals_.count(rep) || ctor_of.count(rep)) continue;
+            Sort* rs = rep->sort()->real_sort();
+            std::unordered_set<Term*> forb;
+            if (auto dit = dt_diseqs.find(rep); dit != dt_diseqs.end()) {
+                for (CCTerm* other : dit->second) {
+                    if (auto vit = class_vals_.find(other); vit != class_vals_.end()) {
+                        forb.insert(vit->second);
+                    }
+                }
+            }
+            Term* v = nullptr;
+            if (!forb.empty() || used_dt_vals[rs].count(get_default_value(rs))) {
+                std::unordered_set<Term*> soft_forb = forb;
+                if (auto uit = used_dt_vals.find(rs); uit != used_dt_vals.end()) {
+                    soft_forb.insert(uit->second.begin(), uit->second.end());
+                }
+                v = pick_fresh_value(rs, soft_forb);
+                if (!v) v = pick_fresh_value(rs, forb);
+            }
+            if (!v) v = get_default_value(rs);
+            class_vals_[rep] = v;
+            used_dt_vals[rs].insert(v);
+        }
+        // 2c. Remaining constructor-backed DT classes.
+        for (CCTerm* rep : dt_reps) {
+            if (!class_vals_.count(rep)) get_class_value(rep);
+        }
+        // 2d. Repair any remaining disequality collisions between a non-constructor DT class
+        // and a constructor-backed class whose argument was chosen later (e.g. `x1 != (a x2)`).
+        auto rebuild_ctor_deps = [&]() {
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                for (CCTerm* rep : dt_reps) {
+                    auto cit = ctor_of.find(rep);
+                    if (cit == ctor_of.end()) continue;
+                    CCAppTerm* app = cit->second;
+                    std::vector<Term*> args;
+                    args.reserve(app->num_args());
+                    for (CCTerm* a : app->args()) args.push_back(get_class_value(a->rep()));
+                    Term* nv = th_.term(app->func(), args);
+                    if (class_vals_[rep] != nv) {
+                        class_vals_[rep] = nv;
+                        changed = true;
+                    }
+                }
+            }
+        };
+        for (int round = 0; round < 16; ++round) {
+            bool repaired = false;
+            for (const auto& d : cc_.diseq_stack()) {
+                CCTerm* ra = d.a->rep();
+                CCTerm* rb = d.b->rep();
+                if (ra == rb || !ra->sort()->real_sort()->is_datatype_sort()) continue;
+                if (class_vals_[ra] != class_vals_[rb]) continue;
+                CCTerm* bad = !ctor_of.count(ra) ? ra : (!ctor_of.count(rb) ? rb : nullptr);
+                if (!bad) continue;
+                Sort* rs = bad->sort()->real_sort();
+                std::unordered_set<Term*> forb{class_vals_[bad]};
+                if (auto dit = dt_diseqs.find(bad); dit != dt_diseqs.end()) {
+                    for (CCTerm* other : dit->second) {
+                        if (auto vit = class_vals_.find(other); vit != class_vals_.end()) forb.insert(vit->second);
+                    }
+                }
+                if (Term* nv = pick_fresh_value(rs, forb)) {
+                    class_vals_[bad] = nv;
+                    used_dt_vals[rs].insert(nv);
+                    rebuild_ctor_deps();
+                    repaired = true;
+                    break;
+                }
+            }
+            if (!repaired) break;
+        }
     }
     // 3. Arrays (bottom-up by nesting depth, disambiguating colliding non-const classes)
     build_arrays_bottom_up();

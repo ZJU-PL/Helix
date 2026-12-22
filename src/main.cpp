@@ -59,6 +59,7 @@ int main(int argc, char** argv) {
             pending_opts.emplace_back(smtlib::VERBOSITY, std::to_string(LogProxy::LOGLEVEL_WARN));
         } else if (arg == "-q") {
             pending_opts.emplace_back(smtlib::VERBOSITY, std::to_string(LogProxy::LOGLEVEL_ERROR));
+            pending_opts.emplace_back(smtlib::PRINT_SUCCESS, "false");
         } else if (arg == "-trace") {
             pending_opts.emplace_back(smtlib::VERBOSITY, std::to_string(LogProxy::LOGLEVEL_TRACE));
         } else if (arg == "-t" && i + 1 < argc) {

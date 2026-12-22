@@ -791,6 +791,24 @@ Term* BvToIntUtils::to_uint(Term* bv) {
             Term* li = ps[1]->sort()->is_bitvec_sort() ? to_uint(ps[1]) : lower_term(ps[1]);
             res = th_.term(th_.get_select_fun(la->sort()), la, li);
             ensure_range(res, w);
+        } else if (app->function()->is_selector() && ps.size() == 1 && ps[0]->is_application() &&
+                   ps[0]->as_app()->function()->is_constructor()) {
+            // Reduce BV-sorted datatype selector on matching constructor directly (sel_k(c(a0..)) = a_k)
+            // so BV-to-Int lowering does not turn it into an unconstrained Int variable.
+            auto* capp = ps[0]->as_app();
+            Sort* ds = ps[0]->sort()->real_sort();
+            if (ds->is_datatype_sort()) {
+                for (const auto& dc : ds->symbol()->dt_constructors()) {
+                    if (dc.name != capp->function()->name()) continue;
+                    for (size_t k = 0; k < dc.selectors.size() && k < capp->num_params(); ++k) {
+                        if (dc.selectors[k] == fn) {
+                            res = to_uint(capp->param(k));
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
         } else if (app->function()->is_uninterpreted() && app->num_params() > 0) {
             // Uninterpreted function over BV/BV-array arguments: lift to Int-domain mirror UF so
             // congruence closure sees equalities like (bvadd 1 255) == 0 inside (f ...)!
