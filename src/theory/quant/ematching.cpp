@@ -411,7 +411,8 @@ void EMatchingEngine::execute(CClosure& cc,
                               uint8_t skip_val,
                               size_t max_results,
                               std::vector<EMatchResult>& out_results,
-                              UintLearner* term_learner) {
+                              UintLearner* term_learner,
+                              const std::function<bool()>& should_stop) {
     if (!prog.valid || max_results == 0) return;
 
     // Pre-index CCAppTerm* by (FunctionSymbol*, arity) once per execution for FIND instructions.
@@ -461,8 +462,15 @@ void EMatchingEngine::execute(CClosure& cc,
         }
     };
 
+    size_t steps = 0;
+    bool aborted = false;
+
     std::function<void(size_t)> run = [&](size_t pc) {
-        if (out_results.size() >= max_results || pc >= prog.code.size()) return;
+        if (aborted || out_results.size() >= max_results || pc >= prog.code.size()) return;
+        if ((++steps & 1023u) == 0 && should_stop && should_stop()) {
+            aborted = true;
+            return;
+        }
         const EMInstr& ins = prog.code[pc];
         switch (ins.op) {
             case EMInstr::Op::FIND: {
@@ -476,7 +484,7 @@ void EMatchingEngine::execute(CClosure& cc,
                     if (term_learner) cur_term_ids.push_back(app->id());
                     run(pc + 1);
                     if (term_learner) cur_term_ids.pop_back();
-                    if (out_results.size() >= max_results) return;
+                    if (aborted || out_results.size() >= max_results) return;
                 }
                 return;
             }
@@ -511,7 +519,7 @@ void EMatchingEngine::execute(CClosure& cc,
                     if (term_learner) cur_term_ids.push_back(p->id());
                     run(pc + 1);
                     if (term_learner) cur_term_ids.pop_back();
-                    if (out_results.size() >= max_results) return;
+                    if (aborted || out_results.size() >= max_results) return;
                 }
                 return;
             }
@@ -532,7 +540,7 @@ void EMatchingEngine::execute(CClosure& cc,
                     if (term_learner) cur_term_ids.push_back(app->id());
                     run(pc + 1);
                     if (term_learner) cur_term_ids.pop_back();
-                    if (out_results.size() >= max_results) return;
+                    if (aborted || out_results.size() >= max_results) return;
                 }
                 return;
             }

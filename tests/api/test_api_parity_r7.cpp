@@ -1141,6 +1141,92 @@ void test_campaign_regressions() {
               "Bug #22 translated snapshot recfun eval true");
     }
 
+    // 17. Bugs #23 & #25: from_string ignores (check-sat)/(get-model)/(exit) (Z3 parity)
+    //     and eval_snapshot handles deeply nested (>250-level) non-recursive DAGs cleanly
+    {
+        helix::context c, c2;
+        helix::solver s(c);
+        s.from_string(
+            "(set-logic QF_LIA)\n"
+            "(declare-const bx Int)\n"
+            "(assert (= bx 11))\n"
+            "(check-sat)\n"
+            "(get-model)\n"
+            "(exit)\n");
+        check(s.assertions().size() == 1, "Bug #23 from_string loads assertion without failing on check-sat/exit");
+        check(s.check() == helix::sat, "Bug #23 check sat after from_string");
+        check(s.get_model().eval(c.int_const("bx"), true).get_numeral_int64() == 11, "Bug #23 model value == 11");
+
+        // Deep (>250-level) nested conjunction evaluated on translated snapshot model
+        helix::expr x = c.int_const("deep_x");
+        helix::expr cur = (x == 1);
+        for (int i = 0; i < 320; ++i) {
+            cur = cur && (x >= -i);
+        }
+        helix::solver sd(c, "QF_LIA");
+        sd.add(x == 1);
+        check(sd.check() == helix::sat, "Bug #25 deep DAG sat");
+        helix::model m = sd.get_model();
+        helix::model m2(c2, Helix_model_translate(c, m, c2));
+        check(m2.eval(helix::expr(c2, Helix_translate(c, cur, c2)), true).is_true(),
+              "Bug #25 eval_snapshot handles depth-320 DAG");
+    }
+
+    // 18. Bugs #26, #27, #28: BV-DT mismatched selector, BV-DT constructor model, define-fun mod-by-0
+    {
+        // Bug #26: BV-sorted datatype selector on mismatched constructor must not SIGSEGV
+        helix::context c26;
+        helix::solver s26(c26);
+        s26.from_string(
+            "(set-logic ALL)\n"
+            "(declare-datatypes ((D 0)) (((c1 (s1 (_ BitVec 8))) (c2 (s2 Int)))))\n"
+            "(declare-const x D)\n"
+            "(assert (= x (c2 3)))\n"
+            "(assert (= (s1 (c2 3)) (_ bv5 8)))\n");
+        check(s26.check() == helix::sat, "Bug #26 mismatched BV-DT selector sat without crash");
+
+        // Bug #27: QF_UFBVDT 256-bit BV constructor preserved in live & snapshot models
+        helix::context c27, c27_2;
+        helix::solver s27(c27);
+        s27.from_string(
+            "(set-logic QF_UFBVDT)\n"
+            "(declare-datatypes ((D 0)) (((mk (val (_ BitVec 256))) (emp))))\n"
+            "(declare-fun f (D) (_ BitVec 256))\n"
+            "(declare-const a (_ BitVec 256))\n"
+            "(assert (= (f (mk (_ bv3337024914 256))) (_ bv3337024914 256)))\n"
+            "(assert (= (val (mk a)) (_ bv42 256)))\n");
+        check(s27.check() == helix::sat, "Bug #27 QF_UFBVDT sat");
+        helix::model m27 = s27.get_model();
+        helix::model m27_2(c27_2, Helix_model_translate(c27, m27, c27_2));
+        for (unsigned i = 0; i < s27.assertions().size(); ++i) {
+            helix::expr a = s27.assertions()[i];
+            check(m27.eval(a, true).is_true(), "Bug #27 live eval true");
+            check(m27_2.eval(helix::expr(c27_2, Helix_translate(c27, a, c27_2)), true).is_true(),
+                  "Bug #27 snap eval true");
+        }
+
+        // Bug #28: define-fun with mod-by-zero keeps live & translated snapshot model consistent
+        helix::context c28, c28_2;
+        helix::solver s28(c28);
+        s28.from_string(
+            "(set-logic QF_UFNIA)\n"
+            "(declare-fun g (Int) Int)\n"
+            "(define-fun h ((x Int) (y Int)) Int (mod x (g y)))\n"
+            "(declare-const u Int)\n"
+            "(assert (= (g 0) 0))\n"
+            "(assert (= (h u 0) 7))\n"
+            "(assert (= u 10))\n");
+        check(s28.check() == helix::sat, "Bug #28 QF_UFNIA mod-by-zero sat");
+        helix::model m28 = s28.get_model();
+        helix::model m28_2(c28_2, Helix_model_translate(c28, m28, c28_2));
+        for (unsigned i = 0; i < s28.assertions().size(); ++i) {
+            helix::expr a = s28.assertions()[i];
+            check(m28.eval(a, true).is_true(), "Bug #28 live eval true");
+            check(m28_2.eval(helix::expr(c28_2, Helix_translate(c28, a, c28_2)), true).is_true(),
+                  "Bug #28 snap eval true");
+        }
+    }
+
     std::cout << "[PASS] test_campaign_regressions\n";
 }
 

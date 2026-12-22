@@ -711,6 +711,80 @@ class TestContainersParsingPrinterAndUtils(unittest.TestCase):
         self.assertTrue(hx.is_true(mr1.eval(rq, True)))
         self.assertTrue(hx.is_true(mr2.eval(rq.translate(cr2), True)))
 
+        # Bugs #23 & #25: from_string ignores (check-sat)/(get-model)/(exit) and eval_snapshot handles deep DAGs
+        cd1, cd2 = hx.Context(), hx.Context()
+        sd = hx.Solver(ctx=cd1)
+        sd.from_string(
+            "(set-logic QF_LIA)\n"
+            "(declare-const bx Int)\n"
+            "(assert (= bx 11))\n"
+            "(check-sat)\n"
+            "(get-model)\n"
+            "(exit)\n"
+        )
+        self.assertEqual(len(sd.assertions()), 1)
+        self.assertEqual(sd.check(), hx.sat)
+        self.assertEqual(sd.model().eval(hx.Int("bx", cd1), True).as_long(), 11)
+
+        dx = hx.Int("deep_x", cd1)
+        deep_f = (dx == 1)
+        for k in range(320):
+            deep_f = hx.And(deep_f, dx >= -k)
+        sdeep = hx.SolverFor("QF_LIA", ctx=cd1)
+        sdeep.add(dx == 1)
+        self.assertEqual(sdeep.check(), hx.sat)
+        mdeep2 = sdeep.model().translate(cd2)
+        self.assertTrue(hx.is_true(mdeep2.eval(deep_f.translate(cd2), True)))
+
+        # Bug #26: BV-sorted datatype selector on mismatched constructor must not SIGSEGV
+        cb26 = hx.Context()
+        sb26 = hx.Solver(ctx=cb26)
+        sb26.from_string(
+            "(set-logic ALL)\n"
+            "(declare-datatypes ((D 0)) (((c1 (s1 (_ BitVec 8))) (c2 (s2 Int)))))\n"
+            "(declare-const x D)\n"
+            "(assert (= x (c2 3)))\n"
+            "(assert (= (s1 (c2 3)) (_ bv5 8)))\n"
+        )
+        self.assertEqual(sb26.check(), hx.sat)
+
+        # Bug #27: QF_UFBVDT constructor with 256-bit BV field preserves constructor in model
+        cb27, cb27_2 = hx.Context(), hx.Context()
+        sb27 = hx.Solver(ctx=cb27)
+        sb27.from_string(
+            "(set-logic QF_UFBVDT)\n"
+            "(declare-datatypes ((D 0)) (((mk (val (_ BitVec 256))) (emp))))\n"
+            "(declare-fun f (D) (_ BitVec 256))\n"
+            "(declare-const a (_ BitVec 256))\n"
+            "(assert (= (f (mk (_ bv3337024914 256))) (_ bv3337024914 256)))\n"
+            "(assert (= (val (mk a)) (_ bv42 256)))\n"
+        )
+        self.assertEqual(sb27.check(), hx.sat)
+        m27 = sb27.model()
+        m27_2 = m27.translate(cb27_2)
+        for a in sb27.assertions():
+            self.assertTrue(hx.is_true(m27.eval(a, True)))
+            self.assertTrue(hx.is_true(m27_2.eval(a.translate(cb27_2), True)))
+
+        # Bug #28: define-fun with mod-by-zero keeps live & translated snapshot model consistent
+        cb28, cb28_2 = hx.Context(), hx.Context()
+        sb28 = hx.Solver(ctx=cb28)
+        sb28.from_string(
+            "(set-logic QF_UFNIA)\n"
+            "(declare-fun g (Int) Int)\n"
+            "(define-fun h ((x Int) (y Int)) Int (mod x (g y)))\n"
+            "(declare-const u Int)\n"
+            "(assert (= (g 0) 0))\n"
+            "(assert (= (h u 0) 7))\n"
+            "(assert (= u 10))\n"
+        )
+        self.assertEqual(sb28.check(), hx.sat)
+        m28 = sb28.model()
+        m28_2 = m28.translate(cb28_2)
+        for a in sb28.assertions():
+            self.assertTrue(hx.is_true(m28.eval(a, True)))
+            self.assertTrue(hx.is_true(m28_2.eval(a.translate(cb28_2), True)))
+
 
 if __name__ == "__main__":
     unittest.main()

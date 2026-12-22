@@ -719,14 +719,24 @@ void QuantifierTheory::match_multi_pattern(const QuantEntry& qe, size_t pat_idx,
                                            std::unordered_map<TermVariable*, Term*>& subst,
                                            std::vector<std::unordered_map<TermVariable*, Term*>>& results,
                                            size_t max_results) {
-    if (results.size() >= max_results) return;
+    thread_local size_t mp_steps = 0;
+    thread_local bool mp_aborted = false;
+    if (pat_idx == 0) {
+        mp_steps = 0;
+        mp_aborted = false;
+    }
+    if (mp_aborted || results.size() >= max_results) return;
+    if ((++mp_steps & 1023u) == 0 && engine_.is_termination_requested()) {
+        mp_aborted = true;
+        return;
+    }
     if (pat_idx == pats.size()) {
         if (subst.size() == qvars.size()) results.push_back(subst);
         return;
     }
     Term* pat = pats[pat_idx];
     for (CCTerm* t : cc_.all_terms()) {
-        if (results.size() >= max_results) break;
+        if (mp_aborted || results.size() >= max_results) break;
         if (!t->sort()->equals_sort(pat->sort())) continue;
         if (pat->is_application() && !t->is_app()) continue;
         if (pat->is_application() && t->as_app()->func() != pat->as_app()->function()) continue;
@@ -793,7 +803,8 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
         std::vector<EMatchResult> em_matches;
         if (prog.valid) {
             EMatchingEngine::execute(cc_, prog, &dawg_, quants_[qidx].emitted_dawg, 1, 64,
-                                     em_matches, rl_order_ ? &term_learner_ : nullptr);
+                                     em_matches, rl_order_ ? &term_learner_ : nullptr,
+                                     [this]() { return engine_.is_termination_requested(); });
         } else {
             // Fallback recursive matcher for bare-variable or non-compiled triggers
             std::unordered_map<TermVariable*, Term*> subst;
@@ -2018,6 +2029,10 @@ Clause* QuantifierTheory::final_check() {
         term_learner_.reset_round();
     }
     for (uint32_t idx : order) {
+        if (engine_.is_termination_requested()) {
+            hit_incomplete_ = true;
+            break;
+        }
         size_t i = idx;
         dirty_quants_.erase(i);
         quants_[i].unknown_dawg_pending = false;

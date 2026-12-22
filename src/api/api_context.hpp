@@ -240,6 +240,7 @@ struct model_ref final : public object {
     std::unordered_map<FunctionSymbol*, func_interp_ref*> func_interp_map;
     std::vector<std::pair<Sort*, std::vector<Term*>>> sort_universes;
     std::unordered_map<Sort*, std::vector<Term*>> sort_universe_map;
+    std::vector<ModelBuilder::DivZeroEntry> div_zero_interps;
 
     explicit model_ref(context& c) : object(c) {}
     ~model_ref() override;

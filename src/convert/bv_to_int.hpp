@@ -51,6 +51,7 @@ public:
 private:
     Term* to_uint(Term* bv);
     Term* to_sint(Term* bv);
+    Term* wrap_bv_for_dt(Term* bv);
     Term* lift_array(Term* arr);
     Sort* lift_sort(Sort* s);
     void ensure_int_sort();

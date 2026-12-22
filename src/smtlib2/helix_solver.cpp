@@ -1529,6 +1529,15 @@ std::vector<std::pair<Sort*, std::vector<Term*>>> HelixSolver::get_model_sort_un
     return model_->get_sort_universes();
 }
 
+std::vector<ModelBuilder::DivZeroEntry> HelixSolver::get_model_div_zero_interps() {
+    if (!options_.produce_models() && !options_.model_check_mode()) return {};
+    if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) return {};
+    if (bv_quant_model_active_ || bv_model_active_ || ef_model_active_ ||
+        nia_bv_model_active_ || dl_model_active_) return {};
+    ensure_model_built();
+    return model_->div_zero_table();
+}
+
 Term* HelixSolver::congruence_root(Term* t) const {
     if (!t || !cc_ || bv_model_active_ || bv_quant_model_active_) return t;
     CCTerm* ct = cc_->get_cc_term(t);

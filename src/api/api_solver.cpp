@@ -164,10 +164,19 @@ model_ref* snapshot_model(context* ctx, HelixSolver& hs, bool translate) {
         sort_univs.emplace_back(ts, std::move(tu));
     }
 
+    auto raw_dz = hs.get_model_div_zero_interps();
+    std::vector<ModelBuilder::DivZeroEntry> dz_snaps;
+    dz_snaps.reserve(raw_dz.size());
+    for (const auto& e : raw_dz) {
+        Term* tv = e.value ? (translate ? tr.translate_term(e.value) : e.value) : nullptr;
+        if (tv) dz_snaps.push_back({e.op, e.dividend, tv});
+    }
+
     auto* mr = new model_ref(*ctx);
     mr->model_string = std::move(model_str);
     mr->const_interps = std::move(interps);
     mr->const_interp_map = std::move(interp_map);
+    mr->div_zero_interps = std::move(dz_snaps);
     for (auto& sf : fi_snaps) {
         auto* fi = new func_interp_ref(*ctx);
         fi->owner_mutated = mr->mutated;
@@ -1164,6 +1173,7 @@ void HELIX_API Helix_solver_from_string(Helix_context c, Helix_solver s, Helix_s
         bool prev_coe = opts.continue_on_error();
         opts.set(":continue-on-error", false);
         SMTLIB2Parser parser(*sr->solver, opts, out);
+        parser.set_ignore_check(true);
         int rc = parser.parse_string(str, "<api-solver-string>");
         opts.set(":continue-on-error", prev_coe);
         if (!sr->solver->theory().has_logic()) {
@@ -1534,34 +1544,46 @@ bool snapshot_values_equal(Term* a, Term* b) {
 
 Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completion, bool& ok);
 
+thread_local unsigned g_snap_eval_depth = 0;
+thread_local unsigned g_snap_rec_depth = 0;
+thread_local std::unordered_map<Term*, Term*>* g_snap_memo = nullptr;
+
+Term* eval_snapshot_rec(Theory& th, const model_ref& mr, Term* t, bool completion, bool& ok) {
+    if (!t) { ok = false; return nullptr; }
+    constexpr unsigned kMaxEvalDepth = 2048;
+    if (g_snap_eval_depth >= kMaxEvalDepth) { ok = false; return nullptr; }
+    if (g_snap_memo && t->free_vars().empty()) {
+        if (auto it = g_snap_memo->find(t); it != g_snap_memo->end()) return it->second;
+    }
+    struct DepthGuard {
+        unsigned& d;
+        explicit DepthGuard(unsigned& r) : d(r) { ++d; }
+        ~DepthGuard() { --d; }
+    } depth_guard(g_snap_eval_depth);
+
+    Term* res = eval_snapshot_impl(th, mr, t, completion, ok);
+    if (ok && res && g_snap_memo && t->free_vars().empty()) {
+        (*g_snap_memo)[t] = res;
+    }
+    return res;
+}
+
 } // namespace
 
 Term* eval_snapshot(Theory& th, const model_ref& mr, Term* t, bool completion, bool& ok) {
     if (!t) { ok = false; return nullptr; }
-    thread_local unsigned eval_depth = 0;
-    thread_local std::unordered_map<Term*, Term*>* tls_memo = nullptr;
-    constexpr unsigned kMaxEvalDepth = 200;
-    if (eval_depth >= kMaxEvalDepth) { ok = false; return nullptr; }
+    if (g_snap_eval_depth > 0) {
+        return eval_snapshot_rec(th, mr, t, completion, ok);
+    }
     std::unordered_map<Term*, Term*> local_memo;
-    std::unordered_map<Term*, Term*>* prev_memo = tls_memo;
-    if (eval_depth == 0) tls_memo = &local_memo;
-    struct DepthGuard {
-        unsigned& d;
+    std::unordered_map<Term*, Term*>* prev_memo = g_snap_memo;
+    g_snap_memo = &local_memo;
+    struct MemoGuard {
         std::unordered_map<Term*, Term*>*& slot;
         std::unordered_map<Term*, Term*>* prev;
-        DepthGuard(unsigned& r, std::unordered_map<Term*, Term*>*& s, std::unordered_map<Term*, Term*>* p)
-            : d(r), slot(s), prev(p) { ++d; }
-        ~DepthGuard() { --d; slot = prev; }
-    } depth_guard(eval_depth, tls_memo, prev_memo);
-
-    if (tls_memo && t->free_vars().empty()) {
-        if (auto it = tls_memo->find(t); it != tls_memo->end()) return it->second;
-    }
-    Term* res = eval_snapshot_impl(th, mr, t, completion, ok);
-    if (ok && res && tls_memo && t->free_vars().empty()) {
-        (*tls_memo)[t] = res;
-    }
-    return res;
+        ~MemoGuard() { slot = prev; }
+    } memo_guard{g_snap_memo, prev_memo};
+    return eval_snapshot_rec(th, mr, t, completion, ok);
 }
 
 namespace {
@@ -1602,6 +1624,13 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
     auto ps = app->parameters();
 
     if (const rec_def* rd = mr.ctx().find_rec(fn); rd && rd->defined && rd->vars.size() == ps.size()) {
+        constexpr unsigned kMaxRecDepth = 200;
+        if (g_snap_rec_depth >= kMaxRecDepth) { ok = false; return nullptr; }
+        struct RecGuard {
+            unsigned& d;
+            explicit RecGuard(unsigned& r) : d(r) { ++d; }
+            ~RecGuard() { --d; }
+        } rec_guard(g_snap_rec_depth);
         std::unordered_map<TermVariable*, Term*> sub;
         for (size_t i = 0; i < ps.size(); ++i) {
             Term* av = eval_snapshot(th, mr, ps[i], completion, ok);
@@ -1757,7 +1786,13 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
             Rational acc = vs[0]->as_const()->rational();
             for (size_t i = 1; i < vs.size(); ++i) {
                 Rational d = vs[i]->as_const()->rational();
-                if (d.is_zero()) { ok = completion; return completion ? th.constant(Rational::zero(), app->sort()) : nullptr; }
+                if (d.is_zero()) {
+                    for (const auto& e : mr.div_zero_interps) {
+                        if (e.op == smtlib::DIVIDE && e.dividend == acc && e.value) return e.value;
+                    }
+                    ok = completion;
+                    return completion ? th.constant(Rational::zero(), app->sort()) : nullptr;
+                }
                 acc = acc.div(d);
             }
             return ModelBuilder::normalize_constant(th, th.constant(acc, app->sort()));
@@ -1766,7 +1801,14 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
             BigInt acc = vs[0]->as_const()->rational().numerator();
             for (size_t i = 1; i < vs.size(); ++i) {
                 BigInt d = vs[i]->as_const()->rational().numerator();
-                if (d.is_zero()) { ok = completion; return completion ? th.numeral(0, th.int_sort()) : nullptr; }
+                if (d.is_zero()) {
+                    Rational ar = Rational::value_of(acc, BigInt(1));
+                    for (const auto& e : mr.div_zero_interps) {
+                        if (e.op == smtlib::DIV && e.dividend == ar && e.value) return e.value;
+                    }
+                    ok = completion;
+                    return completion ? th.numeral(0, th.int_sort()) : nullptr;
+                }
                 acc = BigInt::smt_div(acc, d);
             }
             return th.numeral(acc, th.int_sort());
@@ -1774,7 +1816,14 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
         if (name == smtlib::MOD && vs.size() == 2) {
             BigInt a = vs[0]->as_const()->rational().numerator();
             BigInt b = vs[1]->as_const()->rational().numerator();
-            if (b.is_zero()) { ok = completion; return completion ? th.numeral(0, th.int_sort()) : nullptr; }
+            if (b.is_zero()) {
+                Rational ar = Rational::value_of(a, BigInt(1));
+                for (const auto& e : mr.div_zero_interps) {
+                    if (e.op == smtlib::MOD && e.dividend == ar && e.value) return e.value;
+                }
+                ok = completion;
+                return completion ? th.numeral(0, th.int_sort()) : nullptr;
+            }
             return th.numeral(BigInt::smt_mod(a, b), th.int_sort());
         }
         if (name == smtlib::ABS && vs.size() == 1) return ModelBuilder::normalize_constant(th, th.constant(vs[0]->as_const()->rational().abs(), app->sort()));
@@ -1959,7 +2008,7 @@ Term* eval_with_quantifiers_rec(Theory& th, const model_ref& mr, Term* t, bool c
                                 std::unordered_map<Term*, Term*>& memo, unsigned depth) {
     if (!t) return nullptr;
     if (auto it = memo.find(t); it != memo.end()) return it->second;
-    if (depth >= 200) return t;
+    if (depth >= 2048) return t;
     auto save = [&](Term* r) -> Term* {
         memo[t] = r;
         return r;
@@ -2224,6 +2273,10 @@ Helix_model HELIX_API Helix_model_translate(Helix_context c, Helix_model m, Heli
             for (Term* t : u) du.push_back(tr.translate_term(t));
             dst_mr->sort_universe_map[ds] = du;
             dst_mr->sort_universes.emplace_back(ds, std::move(du));
+        }
+        dst_mr->div_zero_interps.reserve(src_mr->div_zero_interps.size());
+        for (const auto& e : src_mr->div_zero_interps) {
+            if (e.value) dst_mr->div_zero_interps.push_back({e.op, e.dividend, tr.translate_term(e.value)});
         }
         return of_model(dst_mr);
     HELIX_API_CATCH(dst, nullptr)

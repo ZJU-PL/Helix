@@ -941,9 +941,35 @@ Term* ModelBuilder::get_class_value(CCTerm* rep) {
         }
         const auto& ucache = clausifier_.bv_to_int().uint_cache();
         for (CCTerm* m : rep->members) {
-            auto it = ucache.find(m->flat_term());
+            Term* ft = m->flat_term();
+            if (ft && ft->is_application()) {
+                auto* fa = ft->as_app();
+                if (fa->function()->is_uninterpreted_internal() &&
+                    fa->function()->name().starts_with("@int2bv_dt.") && fa->num_params() == 1) {
+                    Term* iv = eval_lowered_int_term(fa->param(0));
+                    if (iv && iv->is_constant()) {
+                        Term* v = mk_bv_const(iv->as_const()->rational().numerator(), rs->bitvec_width());
+                        class_vals_[rep] = v;
+                        return v;
+                    }
+                }
+            }
+            auto it = ucache.find(ft);
             if (it != ucache.end() && it->second) {
                 Term* iv = eval_lowered_int_term(it->second);
+                if (iv && iv->is_constant()) {
+                    Term* v = mk_bv_const(iv->as_const()->rational().numerator(), rs->bitvec_width());
+                    class_vals_[rep] = v;
+                    return v;
+                }
+            }
+        }
+        // Check if any parent application `ubv_to_int(m)` already has an Int value in CC/LinAr.
+        for (CCAppTerm* p : rep->parents) {
+            if (!p || p->num_args() != 1) continue;
+            std::string_view pnm = p->func()->name();
+            if (pnm == smtlib::UBV_TO_INT || pnm == smtlib::BV2NAT) {
+                Term* iv = eval_lowered_int_term(p->flat_term());
                 if (iv && iv->is_constant()) {
                     Term* v = mk_bv_const(iv->as_const()->rational().numerator(), rs->bitvec_width());
                     class_vals_[rep] = v;
@@ -975,6 +1001,7 @@ void ModelBuilder::build() {
     fun_tables_.clear();
     fun_defaults_.clear();
     eval_memo_.clear();
+    div_zero_table_.clear();
     used_int_vals_.clear();
     used_real_vals_.clear();
     used_arr_vals_by_sort_.clear();
@@ -1257,6 +1284,40 @@ void ModelBuilder::build() {
     // 5.5. Reconstruct concrete BitVec / BV-array / BV-UF models from bv_to_int mappings.
     build_bv_models();
 
+    // 5.6. Collect model values for div/mod/divide terms whose divisor evaluates to 0
+    //      so define-fun expansions and snapshot evaluators stay consistent with LinAr/CC.
+    {
+        auto record_div_zero = [&](Term* t, Term* val_src) {
+            if (!t || !t->is_application()) return;
+            auto* a = t->as_app();
+            std::string_view nm = a->function()->name();
+            if ((nm != smtlib::DIV && nm != smtlib::MOD && nm != smtlib::DIVIDE) || a->num_params() != 2) return;
+            Term* v1 = evaluate(a->param(1));
+            if (!v1 || !v1->is_constant() || !v1->as_const()->rational().is_zero()) return;
+            Term* v0 = evaluate(a->param(0));
+            if (!v0 || !v0->is_constant()) return;
+            Term* mv = nullptr;
+            if (val_src && linar_.has_var(val_src)) {
+                mv = normalize_constant(th_, th_.constant(linar_.get_model_value(val_src), t->sort()));
+            } else if (CCTerm* ct = val_src ? cc_.get_cc_term(val_src) : nullptr) {
+                mv = normalize_constant(th_, get_class_value(ct->rep()));
+            }
+            if (!mv) return;
+            Rational dv = v0->as_const()->rational();
+            for (const auto& e : div_zero_table_) {
+                if (e.op == nm && e.dividend == dv) return;
+            }
+            div_zero_table_.push_back({std::string(nm), dv, mv});
+        };
+        for (CCTerm* ct : cc_.all_terms()) {
+            if (ct && ct->flat_term()) record_div_zero(ct->flat_term(), ct->flat_term());
+        }
+        for (const auto& [orig, aux] : clausifier_.arith_aux_map()) {
+            record_div_zero(orig, aux ? aux : orig);
+        }
+        eval_memo_.clear();
+    }
+
     // 6. Recover constants eliminated by level-0 preprocessing (core_subst).
     elim_map_.clear();
     for (const auto& [var, rhs] : elim_defs_) {
@@ -1308,6 +1369,16 @@ Term* ModelBuilder::lookup_div_zero_value(ApplicationTerm* app, Sort* rs) {
                 if (n0 != p0 || n1 != p1) {
                     if (Term* v = try_lookup(th_.term(ra->function(), n0, n1))) return v;
                 }
+            }
+        }
+    }
+    if (!div_zero_table_.empty() && app && app->num_params() == 2) {
+        Term* v0 = evaluate(app->param(0));
+        if (v0 && v0->is_constant()) {
+            Rational dv = v0->as_const()->rational();
+            std::string_view nm = app->function()->name();
+            for (const auto& e : div_zero_table_) {
+                if (e.op == nm && e.dividend == dv && e.value) return e.value;
             }
         }
     }

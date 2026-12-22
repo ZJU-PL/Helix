@@ -673,9 +673,11 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 print_success();
             } else if (c == "check-sat") {
                 expect(lex, TokKind::RParen, "')'");
-                LBool res = script_.check_sat();
-                out_stream() << lbool_to_string(res) << "\n";
-                out_stream().flush();
+                if (!ignore_check_) {
+                    LBool res = script_.check_sat();
+                    out_stream() << lbool_to_string(res) << "\n";
+                    out_stream().flush();
+                }
             } else if (c == "push") {
                 uint32_t levels = 1;
                 if (lex.peek().kind == TokKind::Numeral) {
@@ -700,9 +702,11 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 }
                 expect(lex, TokKind::RParen, "')'");
                 expect(lex, TokKind::RParen, "')'");
-                LBool res = script_.check_sat_assuming(assump);
-                out_stream() << lbool_to_string(res) << "\n";
-                out_stream().flush();
+                if (!ignore_check_) {
+                    LBool res = script_.check_sat_assuming(assump);
+                    out_stream() << lbool_to_string(res) << "\n";
+                    out_stream().flush();
+                }
             } else if (c == "exit") {
                 expect(lex, TokKind::RParen, "')'");
                 script_.exit();
@@ -979,19 +983,21 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 }
                 expect(lex, TokKind::RParen, "')'");
                 expect(lex, TokKind::RParen, "')'");
-                auto models = script_.check_all_sat(preds);
-                out_stream() << "(";
-                for (size_t i = 0; i < models.size(); ++i) {
-                    if (i > 0) out_stream() << " ";
+                if (!ignore_check_) {
+                    auto models = script_.check_all_sat(preds);
                     out_stream() << "(";
-                    for (size_t j = 0; j < models[i].size(); ++j) {
-                        if (j > 0) out_stream() << " ";
-                        out_stream() << print_term::format_term(models[i][j], options_.print_terms_cse());
+                    for (size_t i = 0; i < models.size(); ++i) {
+                        if (i > 0) out_stream() << " ";
+                        out_stream() << "(";
+                        for (size_t j = 0; j < models[i].size(); ++j) {
+                            if (j > 0) out_stream() << " ";
+                            out_stream() << print_term::format_term(models[i][j], options_.print_terms_cse());
+                        }
+                        out_stream() << ")";
                     }
-                    out_stream() << ")";
+                    out_stream() << ")\n";
+                    out_stream().flush();
                 }
-                out_stream() << ")\n";
-                out_stream().flush();
             } else if (c == "find-implied-equality") {
                 expect(lex, TokKind::LParen, "'('");
                 std::vector<Term*> x, y;
@@ -1001,60 +1007,70 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 while (lex.peek().kind != TokKind::RParen) y.push_back(parse_term(lex));
                 expect(lex, TokKind::RParen, "')'");
                 expect(lex, TokKind::RParen, "')'");
-                auto eqs = script_.find_implied_equality(x, y);
-                out_stream() << "(";
-                for (size_t i = 0; i < eqs.size(); ++i) {
-                    if (i > 0) out_stream() << " ";
+                if (!ignore_check_) {
+                    auto eqs = script_.find_implied_equality(x, y);
                     out_stream() << "(";
-                    for (size_t j = 0; j < eqs[i].size(); ++j) {
-                        if (j > 0) out_stream() << " ";
-                        out_stream() << print_term::format_term(eqs[i][j], options_.print_terms_cse());
+                    for (size_t i = 0; i < eqs.size(); ++i) {
+                        if (i > 0) out_stream() << " ";
+                        out_stream() << "(";
+                        for (size_t j = 0; j < eqs[i].size(); ++j) {
+                            if (j > 0) out_stream() << " ";
+                            out_stream() << print_term::format_term(eqs[i][j], options_.print_terms_cse());
+                        }
+                        out_stream() << ")";
                     }
-                    out_stream() << ")";
+                    out_stream() << ")\n";
+                    out_stream().flush();
                 }
-                out_stream() << ")\n";
-                out_stream().flush();
             } else if (c == "get-assertions") {
                 expect(lex, TokKind::RParen, "')'");
-                auto as = script_.get_assertions();
-                out_stream() << "(";
-                for (size_t i = 0; i < as.size(); ++i) {
-                    if (i > 0) out_stream() << "\n ";
-                    out_stream() << print_term::format_term(as[i], options_.print_terms_cse());
+                if (!ignore_check_) {
+                    auto as = script_.get_assertions();
+                    out_stream() << "(";
+                    for (size_t i = 0; i < as.size(); ++i) {
+                        if (i > 0) out_stream() << "\n ";
+                        out_stream() << print_term::format_term(as[i], options_.print_terms_cse());
+                    }
+                    out_stream() << ")\n";
+                    out_stream().flush();
                 }
-                out_stream() << ")\n";
-                out_stream().flush();
             } else if (c == "get-proof") {
                 expect(lex, TokKind::RParen, "')'");
-                if (options_.proof_format() == "alethe" || options_.proof_format() == "lrat") {
-                    std::string ptxt = script_.get_proof_string();
-                    out_stream() << ptxt;
-                    if (!ptxt.empty() && ptxt.back() != '\n') out_stream() << "\n";
-                } else {
-                    Term* proof = script_.get_proof();
-                    out_stream() << print_term::format_term(proof, options_.print_terms_cse()) << "\n";
+                if (!ignore_check_) {
+                    if (options_.proof_format() == "alethe" || options_.proof_format() == "lrat") {
+                        std::string ptxt = script_.get_proof_string();
+                        out_stream() << ptxt;
+                        if (!ptxt.empty() && ptxt.back() != '\n') out_stream() << "\n";
+                    } else {
+                        Term* proof = script_.get_proof();
+                        out_stream() << print_term::format_term(proof, options_.print_terms_cse()) << "\n";
+                    }
+                    out_stream().flush();
                 }
-                out_stream().flush();
             } else if (c == "get-unsat-core") {
                 expect(lex, TokKind::RParen, "')'");
-                auto core = script_.get_unsat_core();
-                out_stream() << "(";
-                for (size_t i = 0; i < core.size(); ++i) {
-                    if (i > 0) out_stream() << " ";
-                    out_stream() << print_term::format_term(core[i], false);
+                if (!ignore_check_) {
+                    auto core = script_.get_unsat_core();
+                    out_stream() << "(";
+                    for (size_t i = 0; i < core.size(); ++i) {
+                        if (i > 0) out_stream() << " ";
+                        out_stream() << print_term::format_term(core[i], false);
+                    }
+                    out_stream() << ")\n";
+                    out_stream().flush();
                 }
-                out_stream() << ")\n";
-                out_stream().flush();
             } else if (c == "get-unsat-assumptions") {
                 expect(lex, TokKind::RParen, "')'");
-                auto ua = script_.get_unsat_assumptions();
-                out_stream() << "(";
-                for (size_t i = 0; i < ua.size(); ++i) {
-                    if (i > 0) out_stream() << " ";
-                    out_stream() << print_term::format_term(ua[i], false);
+                if (!ignore_check_) {
+                    auto ua = script_.get_unsat_assumptions();
+                    out_stream() << "(";
+                    for (size_t i = 0; i < ua.size(); ++i) {
+                        if (i > 0) out_stream() << " ";
+                        out_stream() << print_term::format_term(ua[i], false);
+                    }
+                    out_stream() << ")\n";
+                    out_stream().flush();
                 }
-                out_stream() << ")\n";
-                out_stream().flush();
             } else if (c == "get-value") {
                 expect(lex, TokKind::LParen, "'('");
                 std::vector<Term*> ts;
@@ -1063,30 +1079,36 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 }
                 expect(lex, TokKind::RParen, "')'");
                 expect(lex, TokKind::RParen, "')'");
-                auto vals = script_.get_value(ts);
-                out_stream() << "(";
-                for (size_t i = 0; i < vals.size(); ++i) {
-                    if (i > 0) out_stream() << "\n ";
-                    out_stream() << "(" << print_term::format_term(vals[i].term, options_.print_terms_cse())
-                                 << " " << print_term::format_term(vals[i].value, options_.print_terms_cse()) << ")";
+                if (!ignore_check_) {
+                    auto vals = script_.get_value(ts);
+                    out_stream() << "(";
+                    for (size_t i = 0; i < vals.size(); ++i) {
+                        if (i > 0) out_stream() << "\n ";
+                        out_stream() << "(" << print_term::format_term(vals[i].term, options_.print_terms_cse())
+                                     << " " << print_term::format_term(vals[i].value, options_.print_terms_cse()) << ")";
+                    }
+                    out_stream() << ")\n";
+                    out_stream().flush();
                 }
-                out_stream() << ")\n";
-                out_stream().flush();
             } else if (c == "get-assignment") {
                 expect(lex, TokKind::RParen, "')'");
-                auto as = script_.get_assignment();
-                out_stream() << "(";
-                for (size_t i = 0; i < as.size(); ++i) {
-                    if (i > 0) out_stream() << "\n ";
-                    out_stream() << "(" << print_term::quote_identifier(as[i].first)
-                                 << " " << (as[i].second ? "true" : "false") << ")";
+                if (!ignore_check_) {
+                    auto as = script_.get_assignment();
+                    out_stream() << "(";
+                    for (size_t i = 0; i < as.size(); ++i) {
+                        if (i > 0) out_stream() << "\n ";
+                        out_stream() << "(" << print_term::quote_identifier(as[i].first)
+                                     << " " << (as[i].second ? "true" : "false") << ")";
+                    }
+                    out_stream() << ")\n";
+                    out_stream().flush();
                 }
-                out_stream() << ")\n";
-                out_stream().flush();
             } else if (c == "get-model") {
                 expect(lex, TokKind::RParen, "')'");
-                out_stream() << script_.get_model_string() << "\n";
-                out_stream().flush();
+                if (!ignore_check_) {
+                    out_stream() << script_.get_model_string() << "\n";
+                    out_stream().flush();
+                }
             } else if (c == "get-interpolants") {
                 std::vector<Term*> partition;
                 std::vector<int> start_of_subtree;
@@ -1094,14 +1116,16 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                     parse_partition_node(lex, partition, start_of_subtree, 0);
                 }
                 expect(lex, TokKind::RParen, "')'");
-                auto itps = script_.get_interpolants(partition, start_of_subtree);
-                out_stream() << "(";
-                for (size_t i = 0; i < itps.size(); ++i) {
-                    if (i > 0) out_stream() << "\n ";
-                    out_stream() << print_term::format_term(itps[i], options_.print_terms_cse());
+                if (!ignore_check_) {
+                    auto itps = script_.get_interpolants(partition, start_of_subtree);
+                    out_stream() << "(";
+                    for (size_t i = 0; i < itps.size(); ++i) {
+                        if (i > 0) out_stream() << "\n ";
+                        out_stream() << print_term::format_term(itps[i], options_.print_terms_cse());
+                    }
+                    out_stream() << ")\n";
+                    out_stream().flush();
                 }
-                out_stream() << ")\n";
-                out_stream().flush();
             } else if (c == "simplify") {
                 Term* term = parse_term(lex);
                 expect(lex, TokKind::RParen, "')'");

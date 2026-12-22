@@ -626,6 +626,7 @@ model_ref* copy_model(context* ctx, const model_ref& src) {
     }
     m->sort_universes = src.sort_universes;
     m->sort_universe_map = src.sort_universe_map;
+    m->div_zero_interps = src.div_zero_interps;
     return m;
 }
 

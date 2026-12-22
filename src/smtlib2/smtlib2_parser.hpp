@@ -29,6 +29,10 @@ public:
     // Helper for standalone term/sexpr parsing (e.g., unit tests, model checking, proofs)
     Term* parse_term_from_string(const std::string& content);
 
+    // When true, query/check commands (check-sat, check-sat-assuming, get-model, etc.)
+    // are parsed for syntax validity and ignored without invoking solving (Z3 from_string parity).
+    void set_ignore_check(bool v) noexcept { ignore_check_ = v; }
+
 private:
     enum class TokKind : uint8_t {
         Eof, LParen, RParen, Symbol, Keyword, Numeral, Decimal, Hex, Binary, FiniteField, String
@@ -157,6 +161,7 @@ private:
     // Reusable flat stack for iterative parse_sort()
     std::vector<Sort*> sort_args_stack_;
     std::vector<std::string_view> sort_idx_sv_scratch_;
+    bool ignore_check_ = false;
 };
 
 } // namespace helix

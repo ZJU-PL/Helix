@@ -791,25 +791,36 @@ Term* BvToIntUtils::to_uint(Term* bv) {
             Term* li = ps[1]->sort()->is_bitvec_sort() ? to_uint(ps[1]) : lower_term(ps[1]);
             res = th_.term(th_.get_select_fun(la->sort()), la, li);
             ensure_range(res, w);
-        } else if (app->function()->is_selector() && ps.size() == 1 && ps[0]->is_application() &&
-                   ps[0]->as_app()->function()->is_constructor()) {
-            // Reduce BV-sorted datatype selector on matching constructor directly (sel_k(c(a0..)) = a_k)
-            // so BV-to-Int lowering does not turn it into an unconstrained Int variable.
-            auto* capp = ps[0]->as_app();
-            Sort* ds = ps[0]->sort()->real_sort();
-            if (ds->is_datatype_sort()) {
-                for (const auto& dc : ds->symbol()->dt_constructors()) {
-                    if (dc.name != capp->function()->name()) continue;
-                    for (size_t k = 0; k < dc.selectors.size() && k < capp->num_params(); ++k) {
-                        if (dc.selectors[k] == fn) {
-                            res = to_uint(capp->param(k));
-                            break;
+        } else if (app->function()->is_selector() && ps.size() == 1) {
+            if (ps[0]->is_application() && ps[0]->as_app()->function()->is_constructor()) {
+                // Reduce BV-sorted datatype selector on matching constructor directly (sel_k(c(a0..)) = a_k)
+                // so BV-to-Int lowering does not turn it into an unconstrained Int variable.
+                auto* capp = ps[0]->as_app();
+                Sort* ds = ps[0]->sort()->real_sort();
+                if (ds->is_datatype_sort()) {
+                    for (const auto& dc : ds->symbol()->dt_constructors()) {
+                        if (dc.name != capp->function()->name()) continue;
+                        for (size_t k = 0; k < dc.selectors.size() && k < capp->num_params(); ++k) {
+                            if (dc.selectors[k] == fn) {
+                                res = to_uint(capp->param(k));
+                                break;
+                            }
                         }
+                        break;
                     }
-                    break;
                 }
             }
-        } else if (app->function()->is_uninterpreted() && app->num_params() > 0) {
+            if (!res) {
+                // Mismatched constructor or symbolic datatype term: preserve real datatype selector
+                // so DatatypeTheory resolves `sel(ctor(...))` in CC, bridged to Int via `ubv_to_int`.
+                Term* ld = lower_term(ps[0]);
+                Term* sel_t = (ld == ps[0]) ? bv : th_.term(app->function(), ld);
+                FunctionSymbol* u2i = th_.get_function(smtlib::UBV_TO_INT, std::array<Sort*, 1>{bv->sort()});
+                res = th_.term(u2i, sel_t);
+                ensure_range(res, w);
+            }
+        } else if (app->function()->is_uninterpreted() && !app->function()->is_constructor() &&
+                   !app->function()->is_tester() && app->num_params() > 0) {
             // Uninterpreted function over BV/BV-array arguments: lift to Int-domain mirror UF so
             // congruence closure sees equalities like (bvadd 1 255) == 0 inside (f ...)!
             std::vector<Sort*> int_ps;
@@ -848,6 +859,34 @@ Term* BvToIntUtils::to_uint(Term* bv) {
 
     if (uint_cache_.emplace(bv, res).second) uint_cache_undo_.push_back(bv);
     return res;
+}
+
+Term* BvToIntUtils::wrap_bv_for_dt(Term* bv) {
+    ensure_int_sort();
+    Sort* bvs = bv->sort()->real_sort();
+    uint32_t w = bvs->bitvec_width();
+    Term* u = to_uint(bv);
+    Term* wrapped = nullptr;
+    if (u->is_constant()) {
+        BigInt mod = BigInt::pow2(w);
+        BigInt m = BigInt::smt_mod(u->as_const()->rational().numerator(), mod);
+        if (m.signum() < 0) m = m + mod;
+        wrapped = th_.bitvec_const(m, w);
+    } else {
+        std::string wname = "@int2bv_dt." + std::to_string(w);
+        FunctionSymbol* wf = th_.get_or_create_instantiated_fun(
+            wname, {}, std::array<Sort*, 1>{int_sort_}, bvs,
+            FunctionSymbol::INTERNAL | FunctionSymbol::UNINTERPRETEDINTERNAL);
+        wrapped = th_.term(wf, u);
+    }
+    // Bridge wrapped BV term back to its exact Int value `u` via `ubv_to_int(wrapped) = u`
+    // so `@int2bv_dt.<w>` is injective in CC and Datatype selectors round-trip to `u`.
+    if (bounded_.insert(wrapped).second) {
+        bounded_undo_.push_back(wrapped);
+        FunctionSymbol* u2i = th_.get_function(smtlib::UBV_TO_INT, std::array<Sort*, 1>{bvs});
+        range_axioms_.push_back(th_.mk_eq(th_.term(u2i, wrapped), u));
+    }
+    return wrapped;
 }
 
 Term* BvToIntUtils::lower_term(Term* t) {
@@ -957,9 +996,31 @@ Term* BvToIntUtils::lower_term(Term* t) {
     if (sort_has_bv(t->sort())) {
         return lift_array(t);
     }
+    // Preserve real Datatype constructors and testers so DatatypeTheory enforces injectivity,
+    // disjointness, acyclicity, and selector/tester axioms on datatypes with BitVec fields.
+    if (app->function()->is_constructor()) {
+        std::vector<Term*> nps;
+        nps.reserve(ps.size());
+        bool changed = false;
+        for (Term* p : ps) {
+            Term* np = p->sort()->is_bitvec_sort() ? wrap_bv_for_dt(p) : lower_term(p);
+            if (np != p) changed = true;
+            nps.push_back(np);
+        }
+        return changed ? th_.term(app->function(), nps) : t;
+    }
+    if (app->function()->is_tester() && ps.size() == 1) {
+        Term* np = lower_term(ps[0]);
+        return (np != ps[0]) ? th_.term(app->function(), np) : t;
+    }
+    if (app->function()->is_selector() && ps.size() == 1) {
+        Term* np = lower_term(ps[0]);
+        return (np != ps[0]) ? th_.term(app->function(), np) : t;
+    }
     // Recurse into Boolean/equality/arithmetic/select/store connectives so nested BV subterms
     // inside `(store arr k (xor ... (select arr k)))` etc. are lowered consistently!
-    if (app->function()->is_uninterpreted() && app->num_params() > 0) {
+    if (app->function()->is_uninterpreted() && !app->function()->is_constructor() &&
+        !app->function()->is_selector() && !app->function()->is_tester() && app->num_params() > 0) {
         bool has_bv_arg = false;
         for (Term* p : ps) {
             if (sort_has_bv(p->sort())) { has_bv_arg = true; break; }

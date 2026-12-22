@@ -57,8 +57,14 @@ public:
         std::vector<FunEntry> entries;
         Term* else_val = nullptr;
     };
+    struct DivZeroEntry {
+        std::string op;
+        Rational dividend;
+        Term* value = nullptr;
+    };
     std::vector<FuncInterpData> get_func_interps();
     std::vector<std::pair<Sort*, std::vector<Term*>>> get_sort_universes();
+    const std::vector<DivZeroEntry>& div_zero_table() const noexcept { return div_zero_table_; }
 
 private:
     Term* get_class_value(CCTerm* rep);
@@ -101,6 +107,7 @@ private:
     std::vector<std::pair<Term*, Term*>> elim_defs_;
     std::unordered_map<Term*, Term*> elim_map_;
     std::unordered_map<Term*, Term*> eval_memo_;
+    std::vector<DivZeroEntry> div_zero_table_;
 };
 
 } // namespace helix

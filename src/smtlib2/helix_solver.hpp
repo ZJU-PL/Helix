@@ -76,6 +76,7 @@ public:
     std::string get_model_string() override;
     std::vector<ModelBuilder::FuncInterpData> get_model_func_interps();
     std::vector<std::pair<Sort*, std::vector<Term*>>> get_model_sort_universes();
+    std::vector<ModelBuilder::DivZeroEntry> get_model_div_zero_interps();
     Term* congruence_root(Term* t) const;
     Term* congruence_next(Term* t) const;
     Term* congruence_explain(Term* a, Term* b);

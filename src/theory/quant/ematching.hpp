@@ -5,6 +5,7 @@
 #include "util/uint_learner.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -66,7 +67,8 @@ public:
                         uint8_t skip_val,
                         size_t max_results,
                         std::vector<EMatchResult>& out_results,
-                        UintLearner* term_learner = nullptr);
+                        UintLearner* term_learner = nullptr,
+                        const std::function<bool()>& should_stop = {});
 };
 
 } // namespace helix
