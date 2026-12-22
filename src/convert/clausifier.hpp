@@ -41,6 +41,12 @@ public:
     void add_derived_formula(Term* formula, const SourceAnnotation* source,
                              ResoluteRule rule, std::string_view param = {});
 
+    // Assert a native quantifier instantiation lemma using `:forall-` (when `positive`)
+    // or `:exists+` (when `!positive`), matching Java SMTInterpol's CoreRules.java.
+    void add_quant_inst(Literal guard_lit, QuantifiedFormula* q, bool positive,
+                        Term* raw_pos_inst, const SourceAnnotation* source,
+                        Term* guard_pf = nullptr);
+
     // Convert a formula into a single DPLL Literal (for check-sat-assuming / check-allsat / get-value)
     Literal to_literal(Term* formula, const SourceAnnotation* source = nullptr);
 

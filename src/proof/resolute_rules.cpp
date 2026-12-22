@@ -176,6 +176,18 @@ std::vector<Term*> extract_clause_lits(Theory& th, Term* ct) {
     return out;
 }
 
+std::vector<Term*> extract_raw_clause_lits(Term* ct) {
+    ct = unwrap_annot(ct);
+    if (!ct) return {};
+    std::vector<Term*> out;
+    if (ct->is_application() && ct->as_app()->function()->name() == smtlib::OR) {
+        for (Term* p : ct->as_app()->parameters()) out.push_back(unwrap_annot(p));
+        return out;
+    }
+    out.push_back(ct);
+    return out;
+}
+
 bool is_eq_pair(Term* t, Term*& a, Term*& b) {
     t = unwrap_annot(t);
     if (t && t->is_application() && t->as_app()->function()->name() == smtlib::EQUALS &&
@@ -1031,13 +1043,16 @@ bool verify_core_axiom(Theory& th, ResoluteRule rule, const std::vector<Term*>& 
         case ResoluteRule::XOR_PLUS:
             // {(xor a b), (not a), b} or {(xor a b), a, (not b)}
             // Also allow left-associated n-ary step: (xor p0 ... p_{k-2} p_{k-1}) vs
-            // acc=(xor p0 ... p_{k-2}) and b=p_{k-1}.
+            // acc=(xor (xor p0 p1) ... p_{k-2}) or flat (xor p0 ... p_{k-2}), and b=p_{k-1}.
             if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
                     if (neg || !is_app_named(atom, smtlib::XOR) || atom->as_app()->num_params() < 2) return false;
                     const auto& ps = atom->as_app()->parameters();
-                    Term* a = (ps.size() == 2) ? ps[0] : th.term(th.xor_fun(), std::span<Term* const>(ps.data(), ps.size() - 1));
+                    Term* a_flat = (ps.size() == 2) ? ps[0] : th.term(th.xor_fun(), std::span<Term* const>(ps.data(), ps.size() - 1));
+                    Term* a_left = ps[0];
+                    for (size_t i = 1; i + 1 < ps.size(); ++i) a_left = th.term(th.xor_fun(), a_left, ps[i]);
                     Term* b = ps.back();
-                    return (has_neg_lit(a) && has_lit(b)) || (has_lit(a) && has_neg_lit(b));
+                    return (has_neg_lit(a_flat) && has_lit(b)) || (has_lit(a_flat) && has_neg_lit(b)) ||
+                           (has_neg_lit(a_left) && has_lit(b)) || (has_lit(a_left) && has_neg_lit(b));
                 })) return true;
             out_error = ":xor+ missing matching (xor a b) and opposite-polarity literals";
             return false;
@@ -1046,9 +1061,12 @@ bool verify_core_axiom(Theory& th, ResoluteRule rule, const std::vector<Term*>& 
             if (match_eq_or_unit_bool([&](Term*, bool neg, Term* atom) {
                     if (!neg || !is_app_named(atom, smtlib::XOR) || atom->as_app()->num_params() < 2) return false;
                     const auto& ps = atom->as_app()->parameters();
-                    Term* a = (ps.size() == 2) ? ps[0] : th.term(th.xor_fun(), std::span<Term* const>(ps.data(), ps.size() - 1));
+                    Term* a_flat = (ps.size() == 2) ? ps[0] : th.term(th.xor_fun(), std::span<Term* const>(ps.data(), ps.size() - 1));
+                    Term* a_left = ps[0];
+                    for (size_t i = 1; i + 1 < ps.size(); ++i) a_left = th.term(th.xor_fun(), a_left, ps[i]);
                     Term* b = ps.back();
-                    return (has_neg_lit(a) && has_neg_lit(b)) || (has_lit(a) && has_lit(b));
+                    return (has_neg_lit(a_flat) && has_neg_lit(b)) || (has_lit(a_flat) && has_lit(b)) ||
+                           (has_neg_lit(a_left) && has_neg_lit(b)) || (has_lit(a_left) && has_lit(b));
                 })) return true;
             out_error = ":xor- missing matching (not (xor a b)) and same-polarity literals";
             return false;
@@ -1153,10 +1171,43 @@ bool verify_core_axiom(Theory& th, ResoluteRule rule, const std::vector<Term*>& 
                     auto* pa = pat->as_app();
                     auto* ia = inst->as_app();
                     if (pa->function() != ia->function() || pa->num_params() != ia->num_params()) return false;
+                    bool all_ok = true;
+                    auto env_snap = env;
                     for (size_t i = 0; i < pa->num_params(); ++i) {
-                        if (!self(pa->param(i), ia->param(i), bvars, env, self)) return false;
+                        if (!self(pa->param(i), ia->param(i), bvars, env, self)) { all_ok = false; break; }
                     }
-                    return true;
+                    if (all_ok) return true;
+                    env = std::move(env_snap);
+                    if (pa->function()->name() == smtlib::EQUALS && pa->num_params() == 2) {
+                        return self(pa->param(0), ia->param(1), bvars, env, self) &&
+                               self(pa->param(1), ia->param(0), bvars, env, self);
+                    }
+                    return false;
+                }
+                if (pat->is_quantified() && inst->is_quantified()) {
+                    auto* pq = pat->as_quant();
+                    auto* iq = inst->as_quant();
+                    if (pq->quantifier() != iq->quantifier() ||
+                        pq->variables().size() != iq->variables().size()) return false;
+                    for (size_t i = 0; i < pq->variables().size(); ++i) {
+                        if (pq->variables()[i] != iq->variables()[i]) return false;
+                    }
+                    std::unordered_set<Term*, TermPtrHash, TermPtrEq> inner_bv = bvars;
+                    for (TermVariable* v : pq->variables()) inner_bv.erase(v);
+                    return self(pq->subformula(), iq->subformula(), inner_bv, env, self);
+                }
+                if (pat->is_let() && inst->is_let()) {
+                    auto* pl = pat->as_let();
+                    auto* il = inst->as_let();
+                    if (pl->variables().size() != il->variables().size() ||
+                        pl->values().size() != il->values().size()) return false;
+                    for (size_t i = 0; i < pl->values().size(); ++i) {
+                        if (pl->variables()[i] != il->variables()[i]) return false;
+                        if (!self(pl->values()[i], il->values()[i], bvars, env, self)) return false;
+                    }
+                    std::unordered_set<Term*, TermPtrHash, TermPtrEq> inner_bv = bvars;
+                    for (TermVariable* v : pl->variables()) inner_bv.erase(v);
+                    return self(pl->subterm(), il->subterm(), inner_bv, env, self);
                 }
                 return false;
             };
@@ -1172,9 +1223,18 @@ bool verify_core_axiom(Theory& th, ResoluteRule rule, const std::vector<Term*>& 
                 std::unordered_set<Term*, TermPtrHash, TermPtrEq> bvars(q->variables().begin(), q->variables().end());
                 for (Term* l2 : lits) {
                     if (l2 == l) continue;
-                    bool bneg = false;
-                    Term* ba = strip_neg(l2, bneg);
-                    if (bneg != want_neg_b) continue;
+                    // Peel at most one outer `not` when matching negated body/instance so
+                    // `(not (not F))` matches `(not F)` under `:forall+` and `(not F)` matches
+                    // `(not F)` under `:exists-` (matching Java CoreRules.java).
+                    Term* ul2 = unwrap_annot(l2);
+                    Term* ba = ul2;
+                    if (want_neg_b) {
+                        if (is_app_named(ul2, smtlib::NOT) && ul2->as_app()->num_params() == 1) {
+                            ba = unwrap_annot(ul2->as_app()->param(0));
+                        } else {
+                            continue;
+                        }
+                    }
                     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> env;
                     if (match_inst(q->subformula(), ba, bvars, env, match_inst)) return true;
                 }
@@ -1201,6 +1261,76 @@ bool verify_core_axiom(Theory& th, ResoluteRule rule, const std::vector<Term*>& 
                             if ((ua == sym_t && ub == def_t) || (ub == sym_t && ua == def_t)) return true;
                         }
                     }
+                    auto alpha_eq = [&](Term* x, Term* y,
+                                        std::unordered_map<TermVariable*, TermVariable*>& map_xy,
+                                        std::unordered_set<TermVariable*>& bound_y,
+                                        auto&& self) -> bool {
+                        x = unwrap_annot(x);
+                        y = unwrap_annot(y);
+                        if (!x || !y) return x == y;
+                        if (x->is_variable() && y->is_variable()) {
+                            auto* xv = x->as_var();
+                            auto* yv = y->as_var();
+                            if (auto it = map_xy.find(xv); it != map_xy.end()) return it->second == yv;
+                            return !bound_y.count(yv) && xv == yv;
+                        }
+                        if (x == y && map_xy.empty() && bound_y.empty()) return true;
+                        if (x->kind() != y->kind()) return false;
+                        if (x->is_constant()) return x == y;
+                        if (x->is_application()) {
+                            auto* ax = x->as_app();
+                            auto* ay = y->as_app();
+                            if (ax->function() != ay->function() || ax->num_params() != ay->num_params()) return false;
+                            for (size_t i = 0; i < ax->num_params(); ++i) {
+                                if (!self(ax->param(i), ay->param(i), map_xy, bound_y, self)) return false;
+                            }
+                            return true;
+                        }
+                        if (x->is_quantified()) {
+                            auto* qx = x->as_quant();
+                            auto* qy = y->as_quant();
+                            if (qx->quantifier() != qy->quantifier() ||
+                                qx->variables().size() != qy->variables().size()) return false;
+                            auto saved_m = map_xy;
+                            auto saved_b = bound_y;
+                            for (size_t i = 0; i < qx->variables().size(); ++i) {
+                                if (qx->variables()[i]->sort()->real_sort() != qy->variables()[i]->sort()->real_sort()) return false;
+                                map_xy[qx->variables()[i]] = qy->variables()[i];
+                                bound_y.insert(qy->variables()[i]);
+                            }
+                            bool ok = self(qx->subformula(), qy->subformula(), map_xy, bound_y, self);
+                            map_xy = std::move(saved_m);
+                            bound_y = std::move(saved_b);
+                            return ok;
+                        }
+                        if (x->is_let()) {
+                            auto* lx = x->as_let();
+                            auto* ly = y->as_let();
+                            if (lx->variables().size() != ly->variables().size() ||
+                                lx->values().size() != ly->values().size()) return false;
+                            for (size_t i = 0; i < lx->values().size(); ++i) {
+                                if (!self(lx->values()[i], ly->values()[i], map_xy, bound_y, self)) return false;
+                            }
+                            auto saved_m = map_xy;
+                            auto saved_b = bound_y;
+                            for (size_t i = 0; i < lx->variables().size(); ++i) {
+                                if (lx->variables()[i]->sort()->real_sort() != ly->variables()[i]->sort()->real_sort()) return false;
+                                map_xy[lx->variables()[i]] = ly->variables()[i];
+                                bound_y.insert(ly->variables()[i]);
+                            }
+                            bool ok = self(lx->subterm(), ly->subterm(), map_xy, bound_y, self);
+                            map_xy = std::move(saved_m);
+                            bound_y = std::move(saved_b);
+                            return ok;
+                        }
+                        return x == y;
+                    };
+                    auto eq_alpha = [&](Term* x, Term* y) -> bool {
+                        if (x == y) return true;
+                        std::unordered_map<TermVariable*, TermVariable*> map_xy;
+                        std::unordered_set<TermVariable*> bound_y;
+                        return alpha_eq(x, y, map_xy, bound_y, alpha_eq);
+                    };
                     auto match_let_or_def = [&](Term* lhs, Term* rhs) -> bool {
                         if (lhs->is_let()) {
                             auto* lt = lhs->as_let();
@@ -1208,18 +1338,54 @@ bool verify_core_axiom(Theory& th, ResoluteRule rule, const std::vector<Term*>& 
                             auto vs = lt->variables();
                             auto vals = lt->values();
                             for (size_t i = 0; i < vs.size() && i < vals.size(); ++i) sub[vs[i]] = vals[i];
-                            if (unwrap_annot(substitute_term(th, lt->subterm(), sub)) == rhs) return true;
+                            if (eq_alpha(unwrap_annot(substitute_term(th, lt->subterm(), sub)), rhs)) return true;
                         }
                         if (lhs->is_application()) {
                             auto* app = lhs->as_app();
                             FunctionSymbol* fn = app->function();
+                            std::string_view nm = fn->name();
+                            if ((nm == smtlib::LEQ || nm == smtlib::LT || nm == smtlib::GEQ || nm == smtlib::GT) &&
+                                app->num_params() > 2 && is_app_named(rhs, smtlib::AND) &&
+                                rhs->as_app()->num_params() + 1 == app->num_params()) {
+                                bool ok_chain = true;
+                                for (size_t i = 0; i + 1 < app->num_params(); ++i) {
+                                    Term* exp_i = th.term(fn, app->param(i), app->param(i + 1));
+                                    if (unwrap_annot(rhs->as_app()->param(i)) != exp_i) { ok_chain = false; break; }
+                                }
+                                if (ok_chain) return true;
+                            }
+                            if ((nm == smtlib::DIV || nm == smtlib::MOD) && app->num_params() > 2) {
+                                Sort* int_s = th.int_sort();
+                                Sort* i2[2] = {int_s, int_s};
+                                FunctionSymbol* bin_fn = th.get_function(nm, i2);
+                                Term* acc = unwrap_annot(app->param(0));
+                                for (size_t i = 1; i < app->num_params(); ++i) {
+                                    acc = th.term(bin_fn, acc, unwrap_annot(app->param(i)));
+                                }
+                                if (acc == rhs) return true;
+                            }
+                            if (nm == smtlib::DIVISIBLE && app->num_params() == 1 && !fn->indices().empty()) {
+                                BigInt k(std::string(fn->indices()[0]));
+                                Term* a0 = unwrap_annot(app->param(0));
+                                Sort* int_s = th.int_sort();
+                                Sort* i2[2] = {int_s, int_s};
+                                Term* zero_i = th.numeral(0, int_s);
+                                if (k.is_zero()) {
+                                    if (rhs == mk_raw_eq(a0, zero_i)) return true;
+                                } else if (k.is_one()) {
+                                    if (rhs == th.true_term()) return true;
+                                } else {
+                                    Term* mod_t = th.term(th.get_function(smtlib::MOD, i2), a0, th.numeral(k, int_s));
+                                    if (rhs == mk_raw_eq(mod_t, zero_i)) return true;
+                                }
+                            }
                             if (fn->is_defined() && fn->definition()) {
                                 std::unordered_map<TermVariable*, Term*> sub;
                                 auto formals = fn->definition_vars();
                                 for (size_t i = 0; i < formals.size() && i < app->num_params(); ++i) {
                                     sub[formals[i]] = app->param(i);
                                 }
-                                if (unwrap_annot(substitute_term(th, fn->definition(), sub)) == rhs) return true;
+                                if (eq_alpha(unwrap_annot(substitute_term(th, fn->definition(), sub)), rhs)) return true;
                             }
                         }
                         return false;
@@ -3752,6 +3918,7 @@ bool ResoluteChecker::check_conclusion(Theory& th,
 
     std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> memo;
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> leaf_raw;
+    std::unordered_map<Term*, bool, TermPtrHash, TermPtrEq> has_assume;
     std::unordered_set<std::string> meta_fun_defs;
     auto unwrap_meta = [&](Term* t, bool record_defs) -> Term* {
         // Unwrap annotations (including :define-fun / :refine-fun / :declare-fun)
@@ -3810,6 +3977,7 @@ bool ResoluteChecker::check_conclusion(Theory& th,
                 }
             }
             if (out_stats) { ++out_stats->total_nodes; ++out_stats->assume_steps; }
+            has_assume[node] = true;
             leaf_raw[node] = norm_lit_term(th, app->param(0));
             memo[node] = extract_clause_lits(th, app->param(0));
             continue;
@@ -3841,9 +4009,17 @@ bool ResoluteChecker::check_conclusion(Theory& th,
             }
             leaf_raw[node] = norm_lit_term(th, arg);
             std::vector<Term*> lits = extract_clause_lits(th, arg);
-            if (!verify_axiom(th, rule, param, lits, out_error, out_stats, allow_oracle, aux_defs)) {
+            bool need_raw_lits = (rule == ResoluteRule::FORALL_PLUS || rule == ResoluteRule::FORALL_MINUS ||
+                                  rule == ResoluteRule::EXISTS_PLUS || rule == ResoluteRule::EXISTS_MINUS);
+            if (need_raw_lits) {
+                std::vector<Term*> raw_lits = extract_raw_clause_lits(arg);
+                if (!verify_axiom(th, rule, param, raw_lits, out_error, out_stats, allow_oracle, aux_defs)) {
+                    return false;
+                }
+            } else if (!verify_axiom(th, rule, param, lits, out_error, out_stats, allow_oracle, aux_defs)) {
                 return false;
             }
+            has_assume[node] = false;
             memo[node] = std::move(lits);
             continue;
         }
@@ -3895,7 +4071,76 @@ bool ResoluteChecker::check_conclusion(Theory& th,
             if (!use_u2) {
                 for (Term* l : c2) if (l != drop2) out.insert(l);
             }
+            has_assume[node] = has_assume[p1] || has_assume[p2];
             memo[node].assign(out.begin(), out.end());
+            continue;
+        }
+
+        if (fn == "quant") {
+            if (app->num_params() != 3) {
+                out_error = "`quant` expects 3 arguments (orig_q, simp_q, body_eq_pf)";
+                return false;
+            }
+            Term* orig_t = unwrap_annot(app->param(0));
+            Term* simp_t = unwrap_annot(app->param(1));
+            Term* sub_pf = app->param(2);
+            if (!post) {
+                st.push_back({node, true});
+                if (!memo.count(sub_pf)) st.push_back({sub_pf, false});
+                continue;
+            }
+            if (out_stats) ++out_stats->total_nodes;
+            if (!orig_t || !simp_t || !orig_t->is_quantified() || !simp_t->is_quantified()) {
+                out_error = "`quant` expects quantified formulas as first two arguments";
+                return false;
+            }
+            if (has_assume[sub_pf]) {
+                out_error = "`quant` body equivalence proof must not depend on `assume` steps";
+                return false;
+            }
+            auto* oq = orig_t->as_quant();
+            auto* sq = simp_t->as_quant();
+            if (oq->quantifier() != sq->quantifier() ||
+                oq->variables().size() != sq->variables().size()) {
+                out_error = "`quant` binder mismatch";
+                return false;
+            }
+            for (size_t i = 0; i < oq->variables().size(); ++i) {
+                if (oq->variables()[i]->sort()->real_sort() != sq->variables()[i]->sort()->real_sort()) {
+                    out_error = "`quant` variable sort mismatch";
+                    return false;
+                }
+            }
+            const auto& sc = memo[sub_pf];
+            Term *lhs = nullptr, *rhs = nullptr;
+            if (sc.size() != 1 || !is_eq_pair(sc[0], lhs, rhs)) {
+                out_error = "`quant` premise must prove a unit equality";
+                return false;
+            }
+            Term* o_body = oq->subformula();
+            Term* s_body = sq->subformula();
+            auto match_bodies = [&](Term* l, Term* r) -> bool {
+                if (r != s_body) return false;
+                if (l == o_body) {
+                    for (size_t i = 0; i < oq->variables().size(); ++i) {
+                        if (oq->variables()[i] != sq->variables()[i]) return false;
+                    }
+                    return true;
+                }
+                std::unordered_map<TermVariable*, Term*> rename;
+                for (size_t i = 0; i < oq->variables().size(); ++i) {
+                    if (oq->variables()[i] != sq->variables()[i]) rename[oq->variables()[i]] = sq->variables()[i];
+                }
+                return !rename.empty() && substitute_term(th, o_body, rename) == l;
+            };
+            if (!match_bodies(lhs, rhs) && !match_bodies(rhs, lhs)) {
+                out_error = "`quant` premise equality does not match quantifier bodies";
+                return false;
+            }
+            has_assume[node] = false;
+            Term* eq_q = norm_lit_term(th, th.term(th.get_equals_fun(th.bool_sort()), oq, sq));
+            leaf_raw[node] = eq_q;
+            memo[node] = {eq_q};
             continue;
         }
 
@@ -3905,6 +4150,7 @@ bool ResoluteChecker::check_conclusion(Theory& th,
                 return false;
             }
             if (out_stats) ++out_stats->total_nodes;
+            has_assume[node] = false;
             leaf_raw[node] = norm_lit_term(th, app->param(0));
             memo[node] = extract_clause_lits(th, app->param(0));
             continue;

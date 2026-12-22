@@ -1146,6 +1146,9 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                 post_order.push_back(n);
                 st.push_back(app->param(1));
                 st.push_back(app->param(2));
+            } else if (fn == "quant" && app->num_params() == 3) {
+                // Keep quantifier-body subproof local to Resolute; emit honest hole in Alethe.
+                continue;
             } else if ((fn == "assume" || fn == "axiom" || fn == "oracle" || fn == "choose") &&
                        app->num_params() >= 1) {
                 leaf_raw_map[n] = norm_lit(th, app->param(0));
@@ -4548,6 +4551,7 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
                         } else {
                             if (ctx) {
                                 for (const auto& [sym_t, def_t] : ctx->aux_defs) {
+                                    if (is_app_named(def_t, smtlib::ABS)) continue;
                                     if ((ua == sym_t && ub == def_t) || (ub == sym_t && ua == def_t)) {
                                         matched = true;
                                         break;
@@ -4921,6 +4925,22 @@ std::string AletheProof::export_from_resolute(Theory& th, Term* resolute_proof,
             emitted_raw_lits[node] = std::move(out_raw);
             done.insert(node);
             if (derived_empty) break;
+            continue;
+        }
+        if (fn == "quant" && app->num_params() == 3) {
+            Term* oq = unwrap_annot(app->param(0));
+            Term* sq = unwrap_annot(app->param(1));
+            Term* eq_q = th.term(th.get_equals_fun(th.bool_sort()), oq, sq);
+            Term* norm_q = norm_lit(th, eq_q);
+            std::string tid = "t" + std::to_string(next_t++);
+            step_buf << "(step " << tid << " " << fmt_clause({eq_q}) << " :rule hole)\n";
+            ++stats.total_steps;
+            ++stats.hole_steps;
+            split_id[node] = tid;
+            leaf_raw_map[node] = norm_q;
+            emitted_lits[node] = {norm_q};
+            emitted_raw_lits[node] = {eq_q};
+            done.insert(node);
             continue;
         }
         return {};

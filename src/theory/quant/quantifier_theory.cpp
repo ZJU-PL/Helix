@@ -293,11 +293,13 @@ void QuantifierTheory::extract_bound_constraints(QuantEntry& qe) {
 
 void QuantifierTheory::register_quantified(Literal guard_lit, QuantifiedFormula* q, bool positive,
                                            const std::vector<std::vector<Term*>>& user_patterns,
-                                           const SourceAnnotation* source) {
+                                           const SourceAnnotation* source,
+                                           Term* guard_pf) {
     QuantEntry qe;
     qe.guard_lit = guard_lit;
     qe.formula = q;
     qe.positive = positive;
+    qe.guard_pf = guard_pf;
     qe.body = positive ? q->subformula() : th_.mk_not(q->subformula());
     qe.vars.assign(q->variables().begin(), q->variables().end());
     qe.patterns = user_patterns;
@@ -396,6 +398,10 @@ void QuantifierTheory::register_quantified(Literal guard_lit, QuantifiedFormula*
             if (!elim_tv || !elim_repl) break;
             std::unordered_map<TermVariable*, Term*> step_subst{{elim_tv, elim_repl}};
             qe.body = substitute_term(th_, qe.body, step_subst);
+            for (auto& [k, v] : qe.der_subst) {
+                v = substitute_term(th_, v, step_subst);
+            }
+            qe.der_subst[elim_tv] = elim_repl;
             qvars.erase(elim_tv);
             std::vector<TermVariable*> rem;
             for (TermVariable* v : qe.vars) {
@@ -404,8 +410,8 @@ void QuantifierTheory::register_quantified(Literal guard_lit, QuantifiedFormula*
             qe.vars = std::move(rem);
         }
         if (qe.vars.empty()) {
-            Term* guarded = th_.mk_implies(qe.guard_lit.get_smt_formula(th_), qe.body);
-            clausifier_.add_derived_formula(guarded, qe.source, ResoluteRule::ORACLE, "quantInst");
+            Term* raw_pos_inst = substitute_term(th_, qe.formula->subformula(), qe.der_subst);
+            clausifier_.add_quant_inst(qe.guard_lit, qe.formula, qe.positive, raw_pos_inst, qe.source, qe.guard_pf);
             return;
         }
     }
@@ -745,7 +751,18 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
     const std::vector<std::vector<Term*>> pats_copy = quants_[qidx].patterns;
     Term* body = quants_[qidx].body;
     Literal guard_lit = quants_[qidx].guard_lit;
+    QuantifiedFormula* const orig_formula = quants_[qidx].formula;
+    const bool orig_positive = quants_[qidx].positive;
+    Term* const guard_pf = quants_[qidx].guard_pf;
+    const auto der_subst_copy = quants_[qidx].der_subst;
     const SourceAnnotation* source = quants_[qidx].source;
+    auto build_raw_pos_inst = [&](const std::unordered_map<TermVariable*, Term*>& subst) -> Term* {
+        if (der_subst_copy.empty()) return substitute_term(th_, orig_formula->subformula(), subst);
+        auto full = der_subst_copy;
+        for (auto& [k, v] : full) v = substitute_term(th_, v, subst);
+        for (const auto& [k, v] : subst) full[k] = v;
+        return substitute_term(th_, orig_formula->subformula(), full);
+    };
     std::unordered_set<TermVariable*> qvars(vars_copy.begin(), vars_copy.end());
     bool added_any = false;
 
@@ -853,8 +870,8 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
             inst->as_app()->function()->name().rfind("@AUX", 0) == 0) {
             continue;
         }
-        // Assert guard => inst
-        Term* guarded = th_.mk_implies(guard_lit.get_smt_formula(th_), inst);
+        // Assert guard => inst via native :forall- / :exists+
+        Term* raw_pos_inst = build_raw_pos_inst(sm.subst);
         ++quants_[qidx].inst_count;
         added_any = true;
         if (rl_order_) {
@@ -864,7 +881,7 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
                 term_learner_.update_index_reward(tid, r);
             }
         }
-        clausifier_.add_derived_formula(guarded, source, ResoluteRule::ORACLE, "quantInst");
+        clausifier_.add_quant_inst(guard_lit, orig_formula, orig_positive, raw_pos_inst, source, guard_pf);
     }
 
     // QuantEquality-guided instantiation (single-variable equality premises `(= v g)`):
@@ -897,10 +914,10 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
                 std::unordered_map<TermVariable*, Term*> subst{{v, ct}};
                 Term* inst = substitute_term(th_, body, subst);
                 if (!inst_seen_.insert(inst).second) continue;
-                Term* guarded = th_.mk_implies(guard_lit.get_smt_formula(th_), inst);
+                Term* raw_pos_inst = build_raw_pos_inst(subst);
                 ++quants_[qidx].inst_count;
                 added_any = true;
-                clausifier_.add_derived_formula(guarded, source, ResoluteRule::ORACLE, "quantInst");
+                clausifier_.add_quant_inst(guard_lit, orig_formula, orig_positive, raw_pos_inst, source, guard_pf);
             }
         }
     }
@@ -947,10 +964,10 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
             int sc = eval_ground_status(inst);
             if (sc > 0) { had_satisfied_match = true; continue; }
             if (!inst_seen_.insert(inst).second) continue;
-            Term* guarded = th_.mk_implies(guard_lit.get_smt_formula(th_), inst);
+            Term* raw_pos_inst = build_raw_pos_inst(subst);
             ++quants_[qidx].inst_count;
             added_any = true;
-            clausifier_.add_derived_formula(guarded, source, ResoluteRule::ORACLE, "quantInst");
+            clausifier_.add_quant_inst(guard_lit, orig_formula, orig_positive, raw_pos_inst, source, guard_pf);
         }
     }
 
@@ -1009,11 +1026,11 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
                 }
                 Term* inst = substitute_term(th_, body, subst);
                 if (inst_seen_.insert(inst).second) {
-                    Term* guarded = th_.mk_implies(guard_lit.get_smt_formula(th_), inst);
+                    Term* raw_pos_inst = build_raw_pos_inst(subst);
                     ++quants_[qidx].inst_count;
                     added_any = true;
                     ++emitted;
-                    clausifier_.add_derived_formula(guarded, source, ResoluteRule::ORACLE, "quantInst");
+                    clausifier_.add_quant_inst(guard_lit, orig_formula, orig_positive, raw_pos_inst, source, guard_pf);
                 }
                 // Advance cartesian odometer
                 size_t k = vars_copy.size();
@@ -1213,11 +1230,22 @@ bool QuantifierTheory::try_enum_inst() {
     bool added_any = false;
     for (size_t qidx : active_indices) {
         if (quants_[qidx].inst_count >= max_inst_per_quant_) continue;
-        // Copy fields before clausifier_.add_formula() may append nested quantifiers.
+        // Copy fields before clausifier_.add_quant_inst() may append nested quantifiers.
         const Literal guard_lit = quants_[qidx].guard_lit;
+        QuantifiedFormula* const orig_formula = quants_[qidx].formula;
+        const bool orig_positive = quants_[qidx].positive;
+        Term* const guard_pf = quants_[qidx].guard_pf;
+        const auto der_subst_copy = quants_[qidx].der_subst;
         Term* const body = quants_[qidx].body;
         const auto vars_copy = quants_[qidx].vars;
         const SourceAnnotation* const source = quants_[qidx].source;
+        auto build_raw_pos_inst = [&](const std::unordered_map<TermVariable*, Term*>& subst) -> Term* {
+            if (der_subst_copy.empty()) return substitute_term(th_, orig_formula->subformula(), subst);
+            auto full = der_subst_copy;
+            for (auto& [k, v] : full) v = substitute_term(th_, v, subst);
+            for (const auto& [k, v] : subst) full[k] = v;
+            return substitute_term(th_, orig_formula->subformula(), full);
+        };
 
         std::vector<std::vector<Term*>> cands(vars_copy.size());
         size_t max_sum = 0;
@@ -1255,11 +1283,11 @@ bool QuantifierTheory::try_enum_inst() {
                     return;
                 }
                 if (!inst_seen_.insert(inst).second) return;
-                Term* guarded = th_.mk_implies(guard_lit.get_smt_formula(th_), inst);
+                Term* raw_pos_inst = build_raw_pos_inst(subst);
                 ++quants_[qidx].inst_count;
                 added_any = true;
                 emitted_for_q = true;
-                clausifier_.add_derived_formula(guarded, source, ResoluteRule::ORACLE, "quantInst");
+                clausifier_.add_quant_inst(guard_lit, orig_formula, orig_positive, raw_pos_inst, source, guard_pf);
                 return;
             }
             size_t lim = std::min(rem, cands[vi].size() - 1);
@@ -1934,12 +1962,15 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
             if (ok_ext) {
                 Term* inst = substitute_term(th_, qe.body, cegar_subst);
                 if (inst_seen_.insert(inst).second) {
-                    Term* guarded = th_.mk_implies(qe.guard_lit.get_smt_formula(th_), inst);
+                    auto full = qe.der_subst;
+                    for (auto& [k, v] : full) v = substitute_term(th_, v, cegar_subst);
+                    for (const auto& [k, v] : cegar_subst) full[k] = v;
+                    Term* raw_pos_inst = substitute_term(th_, qe.formula->subformula(), full);
                     const SourceAnnotation* src = qe.source;
                     ++quants_[qi].inst_count;
                     ++mbqi_cegar_total_;
                     out_added_inst = true;
-                    clausifier_.add_derived_formula(guarded, src, ResoluteRule::ORACLE, "quantInst");
+                    clausifier_.add_quant_inst(qe.guard_lit, qe.formula, qe.positive, raw_pos_inst, src, qe.guard_pf);
                     return false;
                 }
             }

@@ -24,6 +24,7 @@ void ProofTracker::ensure_fns() {
     axiom_fn_ = th_.get_or_create_instantiated_fun("axiom", {}, p1, bs, FunctionSymbol::INTERNAL);
     oracle_fn_ = th_.get_or_create_instantiated_fun("oracle", {}, p1, bs, FunctionSymbol::INTERNAL);
     res_fn_ = th_.get_or_create_instantiated_fun("res", {}, p3, bs, FunctionSymbol::INTERNAL);
+    quant_fn_ = th_.get_or_create_instantiated_fun("quant", {}, p3, bs, FunctionSymbol::INTERNAL);
 }
 
 Term* ProofTracker::mk_raw_not(Term* t) {
@@ -118,6 +119,13 @@ Term* ProofTracker::congruence(Term* orig, Term* simp,
     return pf;
 }
 
+Term* ProofTracker::quant_cong(QuantifiedFormula* orig, QuantifiedFormula* simp, Term* body_eq_pf) {
+    if (!enabled_ || !orig || !simp || !body_eq_pf) return nullptr;
+    if (orig == simp) return reflexivity(orig);
+    ensure_fns();
+    return th_.term(quant_fn_, orig, simp, body_eq_pf);
+}
+
 Term* ProofTracker::modus_ponens(Term* pf_a, Term* a, Term* b, Term* eq_pf_ab) {
     if (!enabled_ || !pf_a || !a || !b) return nullptr;
     if (a == b || !eq_pf_ab) return pf_a;
@@ -181,6 +189,13 @@ std::pair<Term*, Term*> ProofTracker::expand_defs_with_proof(Term* root) {
                 Term* del_pf = rewrite_rule(ResoluteRule::DEL_ANNOT, t, inner);
                 res = {st, transitivity(t, inner, st, del_pf, spf)};
             }
+        } else if (t->is_quantified()) {
+            auto* q = t->as_quant();
+            auto [nb, bpf] = go(q->subformula(), depth + 1);
+            if (nb != q->subformula() && bpf) {
+                Term* nq = th_.quantified_formula(q->quantifier(), q->variables(), nb);
+                res = {nq, quant_cong(q, nq->as_quant(), bpf)};
+            }
         } else if (t->is_let()) {
             // Preserve `let` for unlet_with_proof; do not silently rewrite inside without proof.
             res = {t, nullptr};
@@ -236,6 +251,13 @@ std::pair<Term*, Term*> ProofTracker::unlet_with_proof(Term* root) {
                 Term* del_pf = rewrite_rule(ResoluteRule::DEL_ANNOT, t, inner);
                 res = {st, transitivity(t, inner, st, del_pf, spf)};
             }
+        } else if (t->is_quantified()) {
+            auto* q = t->as_quant();
+            auto [nb, bpf] = go(q->subformula(), depth + 1);
+            if (nb != q->subformula() && bpf) {
+                Term* nq = th_.quantified_formula(q->quantifier(), q->variables(), nb);
+                res = {nq, quant_cong(q, nq->as_quant(), bpf)};
+            }
         }
         memo.emplace(t, res);
         return res;
@@ -273,6 +295,102 @@ std::pair<Term*, Term*> ProofTracker::strip_annotations_with_proof(Term* root) {
             if (changed) {
                 Term* nt = th_.term(app->function(), sargs);
                 res = {nt, congruence(t, nt, oargs, sargs, cpfs)};
+            }
+        } else if (t->is_quantified()) {
+            auto* q = t->as_quant();
+            auto [nb, bpf] = go(q->subformula(), depth + 1);
+            if (nb != q->subformula() && bpf) {
+                Term* nq = th_.quantified_formula(q->quantifier(), q->variables(), nb);
+                res = {nq, quant_cong(q, nq->as_quant(), bpf)};
+            }
+        }
+        memo.emplace(t, res);
+        return res;
+    };
+    return go(root, 0);
+}
+
+std::pair<Term*, Term*> ProofTracker::lower_match_with_proof(Term* root) {
+    if (!enabled_ || !root) return {root, nullptr};
+    std::unordered_map<Term*, std::pair<Term*, Term*>, TermPtrHash, TermPtrEq> memo;
+    std::function<std::pair<Term*, Term*>(Term*, int)> go =
+        [&](Term* t, int depth) -> std::pair<Term*, Term*> {
+        if (!t || depth > 128) return {t, nullptr};
+        if (auto it = memo.find(t); it != memo.end()) return it->second;
+        std::pair<Term*, Term*> res{t, nullptr};
+        if (t->is_match()) {
+            auto* mt = t->as_match();
+            Term* d = mt->data_term();
+            Sort* ds = d->sort()->real_sort();
+            auto cases = mt->cases();
+            auto make_ctor_subst = [&](const MatchTerm::Case& c) {
+                std::unordered_map<TermVariable*, Term*> sub;
+                if (!c.constructor) {
+                    if (!c.vars.empty()) sub[c.vars[0]] = d;
+                    return sub;
+                }
+                const DataTypeConstructor* found = nullptr;
+                for (const auto& dc : ds->symbol()->dt_constructors()) {
+                    if (dc.name == c.constructor->name()) { found = &dc; break; }
+                }
+                if (found) {
+                    for (size_t k = 0; k < c.vars.size() && k < found->selectors.size(); ++k) {
+                        Sort* ss = found->selector_sorts[k]->map_sort(ds->args())->real_sort();
+                        Sort* p1[1] = {ds};
+                        FunctionSymbol* sf = th_.get_function_with_result(found->selectors[k], {}, ss, p1);
+                        sub[c.vars[k]] = th_.term(sf, d);
+                    }
+                }
+                return sub;
+            };
+            Term* acc = substitute_term(th_, cases.back().body, make_ctor_subst(cases.back()));
+            for (size_t i = cases.size() - 1; i > 0; --i) {
+                const auto& c = cases[i - 1];
+                if (!c.constructor) {
+                    acc = substitute_term(th_, c.body, make_ctor_subst(c));
+                    continue;
+                }
+                Term* body = substitute_term(th_, c.body, make_ctor_subst(c));
+                std::string_view idx[1] = {c.constructor->name()};
+                Sort* p1[1] = {ds};
+                FunctionSymbol* tf = th_.get_function_with_result(smtlib::IS, idx, th_.bool_sort(), p1);
+                Term* cond = th_.term(tf, d);
+                acc = th_.mk_ite(cond, body, acc);
+            }
+            Term* m_pf = rewrite_rule(ResoluteRule::DT_MATCH, t, acc);
+            auto [final_t, tail_pf] = go(acc, depth + 1);
+            Term* total_pf = (tail_pf && acc != final_t)
+                ? transitivity(t, acc, final_t, m_pf, tail_pf)
+                : m_pf;
+            res = {final_t, total_pf};
+        } else if (t->is_application()) {
+            auto* app = t->as_app();
+            std::vector<Term*> oargs, sargs, cpfs;
+            bool changed = false;
+            for (Term* p : app->parameters()) {
+                auto [sp, cpf] = go(p, depth + 1);
+                if (sp != p) changed = true;
+                oargs.push_back(p);
+                sargs.push_back(sp);
+                cpfs.push_back(cpf);
+            }
+            if (changed) {
+                Term* nt = th_.term(app->function(), sargs);
+                res = {nt, congruence(t, nt, oargs, sargs, cpfs)};
+            }
+        } else if (t->is_annotated()) {
+            Term* inner = t->as_annot()->subterm();
+            auto [st, spf] = go(inner, depth + 1);
+            if (st != inner) {
+                Term* del_pf = rewrite_rule(ResoluteRule::DEL_ANNOT, t, inner);
+                res = {st, transitivity(t, inner, st, del_pf, spf)};
+            }
+        } else if (t->is_quantified()) {
+            auto* q = t->as_quant();
+            auto [nb, bpf] = go(q->subformula(), depth + 1);
+            if (nb != q->subformula() && bpf) {
+                Term* nq = th_.quantified_formula(q->quantifier(), q->variables(), nb);
+                res = {nq, quant_cong(q, nq->as_quant(), bpf)};
             }
         }
         memo.emplace(t, res);

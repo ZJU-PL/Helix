@@ -1416,6 +1416,185 @@ static void test_phase3_proof_simplifier_lowering() {
     std::cout << "[PASS] test_phase3_proof_simplifier_lowering\n";
 }
 
+static void test_native_resolute_quant_and_preproc() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "test_native_resolute_quant_and_preproc FAILED: " << msg << "\n";
+            std::abort();
+        }
+    };
+
+    // 1. ProofTracker::quant_cong for annotations, define-fun, and alpha-renamed let + negative tests.
+    {
+        Theory th(Logics::value_of("ALL"));
+        ProofTracker pt(th, true);
+        Sort* is = th.int_sort();
+        Sort* rs = th.real_sort();
+        Sort* bs = th.bool_sort();
+        TermVariable* xv = th.create_term_variable("x", is);
+        Term* z = th.numeral(0, is);
+        Annotation qid{":qid", th.intern_string("q1")};
+        Term* ann_body = th.annotated_term({&qid, 1}, th.mk_eq(xv, z));
+        Term* q_ann = th.quantified_formula(QuantifiedFormula::FORALL, std::array<TermVariable*, 1>{xv}, ann_body);
+        auto [q_stripped, pf_strip] = pt.strip_annotations_with_proof(q_ann);
+        std::vector<Term*> concl;
+        std::string err;
+        chk(q_stripped != q_ann && pf_strip != nullptr, "strip_annotations_with_proof must rewrite inside forall");
+        chk(ResoluteChecker::check_conclusion(th, pf_strip, concl, err, nullptr, false),
+            ("quant_cong strip_annotations must pass strictly: " + err).c_str());
+        chk(concl.size() == 1, "quant_cong concludes unit equality");
+
+        // Negative: quant node whose body_eq_pf depends on `assume` must be rejected!
+        Sort* p1[1] = {bs};
+        Sort* p3[3] = {bs, bs, bs};
+        FunctionSymbol* f_as = th.get_or_create_instantiated_fun("assume", {}, p1, bs, FunctionSymbol::INTERNAL);
+        FunctionSymbol* f_q = th.get_or_create_instantiated_fun("quant", {}, p3, bs, FunctionSymbol::INTERNAL);
+        Term* eq_xz = th.mk_eq(xv, z);
+        Term* bad_q = th.term(f_q, q_ann, q_stripped, th.term(f_as, th.mk_eq(ann_body, th.mk_eq(xv, z))));
+        chk(!ResoluteChecker::check_conclusion(th, bad_q, concl, err, nullptr, false),
+            "quant node depending on assume must be rejected");
+        // Negative: mismatched body equality must be rejected!
+        Term* bad_eq_q = th.term(f_q, q_ann, q_stripped, pt.reflexivity(eq_xz));
+        chk(!ResoluteChecker::check_conclusion(th, bad_eq_q, concl, err, nullptr, false),
+            "quant node with mismatched body equality must be rejected");
+
+        // Shadowed let inside quantifier (`issue11066` pattern).
+        TermVariable* xr = th.create_term_variable("xr", rs);
+        TermVariable* yr = th.create_term_variable("yr", rs);
+        Term* inner_q = th.quantified_formula(QuantifiedFormula::EXISTS, std::array<TermVariable*, 1>{xr},
+                                              th.term(">", std::array<Term*, 2>{th.constant(Rational::zero(), rs), yr}));
+        Term* let_b = th.let(std::array<TermVariable*, 1>{yr}, std::array<Term*, 1>{xr},
+                             th.mk_and(th.term("<=", std::array<Term*, 2>{th.constant(Rational::zero(), rs), xr}), inner_q));
+        Term* q_let = th.quantified_formula(QuantifiedFormula::EXISTS, std::array<TermVariable*, 1>{xr}, let_b);
+        auto [q_unlet, pf_unlet] = pt.unlet_with_proof(q_let);
+        chk(q_unlet != q_let && pf_unlet != nullptr, "unlet_with_proof must rewrite inside exists");
+        chk(ResoluteChecker::check_conclusion(th, pf_unlet, concl, err, nullptr, false),
+            ("quant_cong unlet must pass strictly: " + err).c_str());
+
+        // define-fun inside quantifier (`dd_issue3481` / `dd_N627` pattern).
+        FunctionSymbol* df = th.define_fun("d", std::array<TermVariable*, 1>{xv}, bs, th.mk_eq(xv, z));
+        Term* q_df = th.quantified_formula(QuantifiedFormula::EXISTS, std::array<TermVariable*, 1>{xv}, th.term(df, xv));
+        auto [q_exp, pf_exp] = pt.expand_defs_with_proof(q_df);
+        chk(q_exp != q_df && pf_exp != nullptr, "expand_defs_with_proof must rewrite inside exists");
+        chk(ResoluteChecker::check_conclusion(th, pf_exp, concl, err, nullptr, false),
+            ("quant_cong expand_defs must pass strictly: " + err).c_str());
+
+        // DT match lowering (`dt-color-2.6` pattern).
+        SortSymbol* color_ss = th.declare_datatype_symbol("Color", 0);
+        Sort* color_s = th.get_sort(color_ss, {}, {});
+        DataTypeConstructor c_red; c_red.name = th.intern_string("red");
+        DataTypeConstructor c_green; c_green.name = th.intern_string("green");
+        th.register_datatype_constructors(color_ss, {}, {c_red, c_green});
+        FunctionSymbol* fn_red = th.instantiate_dt_constructor(color_ss, 0, {});
+        FunctionSymbol* fn_green = th.instantiate_dt_constructor(color_ss, 1, {});
+        Term* c = th.term(th.declare_fun("c", {}, color_s));
+        MatchTerm::Case c1{fn_red, {}, th.numeral(5, is)};
+        MatchTerm::Case c2{fn_green, {}, th.numeral(3, is)};
+        Term* m_term = th.match(c, std::array<MatchTerm::Case, 2>{c1, c2});
+        Term* m_formula = th.term("<", std::array<Term*, 2>{m_term, z});
+        auto [m_low, pf_m] = pt.lower_match_with_proof(m_formula);
+        chk(m_low != m_formula && pf_m != nullptr, "lower_match_with_proof must rewrite match term");
+        chk(ResoluteChecker::check_conclusion(th, pf_m, concl, err, nullptr, false),
+            ("lower_match_with_proof must pass strictly: " + err).c_str());
+    }
+
+    // 2. End-to-end native Resolute checks with ZERO oracles (`allow_oracle = false`).
+    auto check_zero_oracle_unsat = [&](const char* name, const std::string& smt) {
+        DefaultLogger logger;
+        OptionMap opts(logger, true);
+        opts.set(":produce-proofs", true);
+        opts.set(":proof-check-mode", true);
+        opts.set(":proof-level", std::string("FULL"));
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, std::cerr);
+        std::istringstream iss(smt);
+        chk(parser.parse_stream(iss) == 0, name);
+        Term* pf = solver.get_proof();
+        chk(pf != nullptr, name);
+        std::string err;
+        ResoluteStats stats;
+        const auto actx = solver.alethe_export_context();
+        std::vector<Term*> allowed = actx.assertions;
+        allowed.insert(allowed.end(), actx.assumptions.begin(), actx.assumptions.end());
+        chk(ResoluteChecker::check(solver.theory(), pf, err, &stats, false, &actx.aux_defs, &allowed),
+            (std::string(name) + ": " + err).c_str());
+        chk(stats.oracle_steps == 0, (std::string(name) + ": expected 0 oracle steps").c_str());
+    };
+
+    check_zero_oracle_unsat(
+        "native-forall-minus-inst",
+        "(set-logic UFLIA)\n"
+        "(declare-fun p (Int) Bool)\n"
+        "(declare-fun a () Int)\n"
+        "(assert (forall ((x Int)) (p x)))\n"
+        "(assert (not (p a)))\n"
+        "(check-sat)\n");
+
+    check_zero_oracle_unsat(
+        "native-exists-plus-inst",
+        "(set-logic UFLIA)\n"
+        "(declare-fun p (Int) Bool)\n"
+        "(declare-fun a () Int)\n"
+        "(assert (not (exists ((x Int)) (not (p x)))))\n"
+        "(assert (not (p a)))\n"
+        "(check-sat)\n");
+
+    check_zero_oracle_unsat(
+        "native-exists-minus-skolem",
+        "(set-logic UFLIA)\n"
+        "(declare-fun p (Int) Bool)\n"
+        "(assert (exists ((x Int)) (and (p x) (not (p x)))))\n"
+        "(check-sat)\n");
+
+    check_zero_oracle_unsat(
+        "native-forall-plus-skolem",
+        "(set-logic UFLIA)\n"
+        "(declare-fun p (Int) Bool)\n"
+        "(assert (not (forall ((x Int)) (or (p x) (not (p x))))))\n"
+        "(check-sat)\n");
+
+    check_zero_oracle_unsat(
+        "native-chained-ineq-and-divisible",
+        "(set-logic QF_LIA)\n"
+        "(declare-fun a () Int)\n"
+        "(declare-fun b () Int)\n"
+        "(declare-fun c () Int)\n"
+        "(assert (< a b c))\n"
+        "(assert (>= a c))\n"
+        "(check-sat)\n");
+
+    check_zero_oracle_unsat(
+        "native-divisible-bridge",
+        "(set-logic QF_LIA)\n"
+        "(declare-fun x () Int)\n"
+        "(assert ((_ divisible 14) x))\n"
+        "(assert (not ((_ divisible 7) x)))\n"
+        "(check-sat)\n");
+
+    check_zero_oracle_unsat(
+        "native-nested-div",
+        "(set-logic QF_LIA)\n"
+        "(declare-fun a () Int)\n"
+        "(assert (>= a 0))\n"
+        "(assert (< (div a 2) (div (div a 2) 2)))\n"
+        "(check-sat)\n");
+
+    check_zero_oracle_unsat(
+        "native-const-div-mod-nested",
+        "(set-logic QF_LIA)\n"
+        "(assert (= 0 (mod (div (- 6) 2) 2)))\n"
+        "(check-sat)\n");
+
+    check_zero_oracle_unsat(
+        "native-vacuous-exists-inside-and",
+        "(set-logic UFLIA)\n"
+        "(declare-fun x () Int)\n"
+        "(assert (and (= x 0) (exists ((y Int)) (> x 1))))\n"
+        "(check-sat)\n");
+
+    std::cout << "[PASS] test_native_resolute_quant_and_preproc\n";
+}
+
 int main() {
     test_resolute_and_array_interpolator();
     test_dt_interp_aux_purify_and_divlcm();
@@ -1428,6 +1607,7 @@ int main() {
     test_phase1_strict_checker_and_model_prover();
     test_phase2_proof_tracker_and_provenance();
     test_phase3_proof_simplifier_lowering();
+    test_native_resolute_quant_and_preproc();
     std::cout << "All proof/interp tests passed!\n";
     return 0;
 }

@@ -34,6 +34,9 @@ public:
                      std::span<Term* const> orig_args,
                      std::span<Term* const> simp_args,
                      std::span<Term* const> child_eq_pfs);
+    // Congruence under a quantifier binder (`(quant orig simp body_eq_pf)`),
+    // matching Java SMTInterpol's ProofTracker.quantCong / ProofConstants.FN_QUANT.
+    Term* quant_cong(QuantifiedFormula* orig, QuantifiedFormula* simp, Term* body_eq_pf);
 
     // Derive `b` from proof of `a` and proof of `(= a b)` via `:= -1` + `:res`.
     Term* modus_ponens(Term* pf_a, Term* a, Term* b, Term* eq_pf_ab);
@@ -46,6 +49,7 @@ public:
     std::pair<Term*, Term*> expand_defs_with_proof(Term* t);
     std::pair<Term*, Term*> unlet_with_proof(Term* t);
     std::pair<Term*, Term*> strip_annotations_with_proof(Term* t);
+    std::pair<Term*, Term*> lower_match_with_proof(Term* t);
 
 private:
     Term* unwrap_top(Term* t) const noexcept;
@@ -60,6 +64,7 @@ private:
     FunctionSymbol* axiom_fn_ = nullptr;
     FunctionSymbol* oracle_fn_ = nullptr;
     FunctionSymbol* res_fn_ = nullptr;
+    FunctionSymbol* quant_fn_ = nullptr;
 };
 
 } // namespace helix

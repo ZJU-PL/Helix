@@ -454,6 +454,13 @@ Term* ProofSimplifier::simplify(Theory& th, Term* proof_term, ProofSimplifyStats
             }
             auto* app = raw->as_app();
             if (app->function()->name() != "res" || app->num_params() != 3) {
+                if (app->function()->name() == "quant" && app->num_params() == 3) {
+                    Term* eq_q = th.term(th.get_equals_fun(th.bool_sort()),
+                                         unwrap_annot(app->param(0)), unwrap_annot(app->param(1)));
+                    uint32_t lid = li.intern(eq_q);
+                    memo[id] = {node, {lid}, lid};
+                    continue;
+                }
                 LitVec ls = (app->num_params() == 1) ? extract_lit_ids(li, app->param(0)) : LitVec{};
                 uint32_t rl = (app->num_params() == 1) ? li.intern(app->param(0)) : kNoLit;
                 memo[id] = {node, std::move(ls), rl};
@@ -1131,6 +1138,12 @@ struct LocalCC {
             if (!raw || !raw->is_application()) return false;
             auto* app = raw->as_app();
             if (app->function()->name() != "res" || app->num_params() != 3) {
+                if (app->function()->name() == "quant" && app->num_params() == 3) {
+                    Term* eq_q = th.term(th.get_equals_fun(th.bool_sort()),
+                                         unwrap_annot(app->param(0)), unwrap_annot(app->param(1)));
+                    memo[n] = {li.intern(eq_q)};
+                    continue;
+                }
                 memo[n] = (app->num_params() == 1) ? extract_lit_ids(li, app->param(0)) : LitVec{};
                 continue;
             }

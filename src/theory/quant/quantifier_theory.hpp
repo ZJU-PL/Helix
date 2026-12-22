@@ -24,7 +24,8 @@ public:
 
     void register_quantified(Literal guard_lit, QuantifiedFormula* q, bool positive,
                              const std::vector<std::vector<Term*>>& user_patterns,
-                             const SourceAnnotation* source);
+                             const SourceAnnotation* source,
+                             Term* guard_pf = nullptr);
 
     static constexpr uint8_t INST_AUF_CONFLICT = 0;
     static constexpr uint8_t INST_EMATCHING_CONFLICT = 1;
@@ -114,6 +115,8 @@ private:
         Literal guard_lit;
         QuantifiedFormula* formula;
         bool positive;
+        Term* guard_pf = nullptr; // proof of `formula` (pos) or `(not formula)` (neg) when guard_lit == true_lit_
+        std::unordered_map<TermVariable*, Term*> der_subst; // accumulated DER substitutions over formula->variables()
         Term* body; // normalized body (negated if !positive)
         std::vector<TermVariable*> vars;
         std::vector<std::vector<Term*>> patterns;

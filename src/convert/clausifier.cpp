@@ -123,7 +123,6 @@ bool is_la_equiv_pair_scaled_local(Term* target_lit, Term* neg_base_lit,
     bool s1 = false, s2 = false;
     if (!negated_arith_to_affine_ex_local(target_lit, a1, s1, allow_int_tighten)) return false;
     if (!negated_arith_to_affine_ex_local(neg_base_lit, a2, s2, allow_int_tighten)) return false;
-    if (allow_int_tighten && (!is_int_affine_local(a1) || !is_int_affine_local(a2))) return false;
     SMTAffineTerm sum = a1;
     sum.add(Rational::one(), a2);
     if (sum.is_constant()) {
@@ -334,6 +333,43 @@ Term* Clausifier::try_bridge_clause_proof(Term* pf, std::span<Term* const> raw_l
         if (auto it = raw_to_proxy.find(tt); it != raw_to_proxy.end() && it->second == tr) {
             return mk_res_axiom(ResoluteRule::EXPAND, {mk_raw_eq(tr, tt)});
         }
+        // Check nested proxy congruence: if `tt` is a known proxy for `orig` (e.g. `@ite.1.1` for `(abs @ite.0.0)`
+        // and `tr` is `(abs (abs r6))`), prove `tr = orig` via `:cong` then `:expand` `orig = tt`.
+        if (tt->is_application() && tt->as_app()->num_params() == 0 &&
+            tt->as_app()->function()->name().rfind("@", 0) == 0) {
+            auto match_proxy_table = [&](const auto& tbl) -> Term* {
+                for (const auto& [orig, proxy] : tbl) {
+                    if (proxy != tt || orig == tr) continue;
+                    Term* uo = unwrap_annot_local(orig);
+                    if (!uo || !uo->is_application() || !tr->is_application()) continue;
+                    auto* ar = tr->as_app();
+                    auto* ao = uo->as_app();
+                    if (ar->function() != ao->function() || ar->num_params() != ao->num_params()) continue;
+                    std::vector<Term*> cl;
+                    std::vector<std::pair<Term*, Term*>> ch_pfs;
+                    bool ok = true;
+                    for (size_t k = 0; k < ar->num_params(); ++k) {
+                        Term* c1 = unwrap_annot_local(ar->param(k));
+                        Term* c2 = unwrap_annot_local(ao->param(k));
+                        if (c1 == c2) continue;
+                        Term* cpf = prove_term_eq(c1, c2, depth + 1);
+                        if (!cpf) { ok = false; break; }
+                        Term* eq_k = mk_raw_eq(c1, c2);
+                        cl.push_back(mk_raw_not(eq_k));
+                        ch_pfs.emplace_back(eq_k, cpf);
+                    }
+                    if (!ok) continue;
+                    cl.push_back(mk_raw_eq(tr, uo));
+                    Term* pf_c = mk_res_axiom(ResoluteRule::CONG, cl);
+                    for (const auto& [eq_k, cpf] : ch_pfs) pf_c = mk_res_step(eq_k, cpf, pf_c);
+                    Term* exp_pf = mk_res_axiom(ResoluteRule::EXPAND, {mk_raw_eq(uo, tt)});
+                    return mk_trans_pf(tr, uo, tt, pf_c, exp_pf);
+                }
+                return nullptr;
+            };
+            if (Term* pf = match_proxy_table(arith_aux_map_)) return pf;
+            if (Term* pf = match_proxy_table(ite_proxy_map_)) return pf;
+        }
         if (tr->is_application() && tt->is_application()) {
             auto* ar = tr->as_app();
             auto* at = tt->as_app();
@@ -418,6 +454,125 @@ Term* Clausifier::try_bridge_clause_proof(Term* pf, std::span<Term* const> raw_l
         if (!t->is_application()) return {t, nullptr};
         auto* app = t->as_app();
         std::string_view fn = app->function()->name();
+        if ((fn == smtlib::DIV || fn == smtlib::MOD) && app->num_params() > 2) {
+            Sort* int_s = th_.int_sort();
+            Sort* i2[2] = {int_s, int_s};
+            FunctionSymbol* bin_fn = th_.get_function(fn, i2);
+            Term* acc = unwrap_annot_local(app->param(0));
+            for (size_t i = 1; i < app->num_params(); ++i) {
+                acc = th_.term(bin_fn, acc, unwrap_annot_local(app->param(i)));
+            }
+            Term* exp_pf = mk_res_axiom(ResoluteRule::EXPAND, {mk_raw_eq(t, acc)});
+            auto [lifted, l_pf] = lift_raw_with_proof(acc, depth + 1);
+            if (l_pf && lifted != acc) {
+                return {lifted, mk_trans_pf(t, acc, lifted, exp_pf, l_pf)};
+            }
+            return {acc, exp_pf};
+        }
+        if (fn == smtlib::DIVISIBLE && app->num_params() == 1 && !app->function()->indices().empty()) {
+            BigInt k(std::string(app->function()->indices()[0]));
+            Term* raw_a = unwrap_annot_local(app->param(0));
+            Sort* int_s = th_.int_sort();
+            Sort* i2[2] = {int_s, int_s};
+            Term* zero_i = th_.numeral(0, int_s);
+            Term* expanded = nullptr;
+            if (k.is_zero()) expanded = mk_raw_eq(raw_a, zero_i);
+            else if (k.is_one()) expanded = th_.true_term();
+            else expanded = mk_raw_eq(th_.term(th_.get_function(smtlib::MOD, i2), raw_a, th_.numeral(k, int_s)), zero_i);
+            Term* exp_pf = mk_res_axiom(ResoluteRule::EXPAND, {mk_raw_eq(t, expanded)});
+            auto [lifted, l_pf] = lift_raw_with_proof(expanded, depth + 1);
+            if (l_pf && lifted != expanded) {
+                return {lifted, mk_trans_pf(t, expanded, lifted, exp_pf, l_pf)};
+            }
+            return {expanded, exp_pf};
+        }
+        if ((fn == smtlib::DIV || fn == smtlib::MOD) && app->num_params() == 2) {
+            Term* orig_a = unwrap_annot_local(app->param(0));
+            Term* orig_b = unwrap_annot_local(app->param(1));
+            Term* raw_a = orig_a;
+            Term* raw_b = orig_b;
+            Term* pre_pf = nullptr;
+            SMTAffineTerm aa = SMTAffineTerm::from_term(raw_a);
+            SMTAffineTerm ba = SMTAffineTerm::from_term(raw_b);
+            if (!aa.is_constant() || !ba.is_constant()) {
+                auto [la, lpa] = lift_raw_with_proof(orig_a, depth + 1);
+                auto [lb, lpb] = lift_raw_with_proof(orig_b, depth + 1);
+                if ((la != orig_a && lpa) || (lb != orig_b && lpb)) {
+                    SMTAffineTerm aa2 = SMTAffineTerm::from_term(la);
+                    SMTAffineTerm ba2 = SMTAffineTerm::from_term(lb);
+                    if (aa2.is_constant() && ba2.is_constant() && !ba2.constant().is_zero() &&
+                        aa2.constant().is_integral() && ba2.constant().is_integral()) {
+                        Term* nt = th_.term(app->function(), la, lb);
+                        std::vector<Term*> cl;
+                        std::vector<std::pair<Term*, Term*>> ch;
+                        if (la != orig_a) { Term* e = mk_raw_eq(orig_a, la); cl.push_back(mk_raw_not(e)); ch.emplace_back(e, lpa); }
+                        if (lb != orig_b) { Term* e = mk_raw_eq(orig_b, lb); cl.push_back(mk_raw_not(e)); ch.emplace_back(e, lpb); }
+                        cl.push_back(mk_raw_eq(t, nt));
+                        pre_pf = mk_res_axiom(ResoluteRule::CONG, cl);
+                        for (const auto& [ek, cpf] : ch) pre_pf = mk_res_step(ek, cpf, pre_pf);
+                        raw_a = la; raw_b = lb;
+                        aa = aa2; ba = ba2;
+                    }
+                }
+            }
+            if (aa.is_constant() && ba.is_constant() && !ba.constant().is_zero() &&
+                aa.constant().is_integral() && ba.constant().is_integral()) {
+                BigInt ai = aa.constant().numerator();
+                BigInt bi = ba.constant().numerator();
+                BigInt qval = BigInt::smt_div(ai, bi);
+                BigInt rval = BigInt::smt_mod(ai, bi);
+                Sort* int_s = th_.int_sort();
+                Sort* i2[2] = {int_s, int_s};
+                Term* div_t = th_.term(th_.get_function(smtlib::DIV, i2), raw_a, raw_b);
+                Term* qval_t = th_.numeral(qval, int_s);
+                Term* zero_i = th_.numeral(0, int_s);
+                Term* abs_b_t = th_.numeral(bi.abs(), int_s);
+                Term* bq_t = th_.term(th_.get_function(smtlib::MUL, i2), raw_b, div_t);
+                Term* rem_t = th_.term(th_.get_function(smtlib::MINUS, i2), raw_a, bq_t);
+                Term* c_lo = th_.term(th_.get_function(smtlib::GEQ, i2), rem_t, zero_i);
+                Term* c_hi = th_.term(th_.get_function(smtlib::LT, i2), rem_t, abs_b_t);
+                Term* lo_pf = mk_res_axiom(ResoluteRule::DIV_LOW, {c_lo});
+                Term* hi_pf = mk_res_axiom(ResoluteRule::DIV_HIGH, {c_hi});
+                Term* lt_d = th_.term(th_.get_function(smtlib::LT, i2), div_t, qval_t);
+                Term* gt_d = th_.term(th_.get_function(smtlib::GT, i2), div_t, qval_t);
+                Term* eq_d = mk_raw_eq(div_t, qval_t);
+                Term* tr = mk_res_axiom(ResoluteRule::TRICHOTOMY, {lt_d, eq_d, gt_d});
+                std::string b_abs = bi.abs().to_string();
+                Term* f_lt = mk_res_axiom(ResoluteRule::FARKAS, {mk_raw_not(bi.is_negative() ? c_lo : c_hi), mk_raw_not(lt_d)}, "1," + b_abs);
+                Term* f_gt = mk_res_axiom(ResoluteRule::FARKAS, {mk_raw_not(bi.is_negative() ? c_hi : c_lo), mk_raw_not(gt_d)}, "1," + b_abs);
+                Term* s1 = mk_res_step(bi.is_negative() ? c_lo : c_hi, bi.is_negative() ? lo_pf : hi_pf, f_lt);
+                Term* s2 = mk_res_step(bi.is_negative() ? c_hi : c_lo, bi.is_negative() ? hi_pf : lo_pf, f_gt);
+                Term* pf_div = mk_res_step(gt_d, mk_res_step(lt_d, tr, s1), s2);
+                if (fn == smtlib::DIV) {
+                    if (pre_pf) pf_div = mk_trans_pf(t, div_t, qval_t, pre_pf, pf_div);
+                    return {qval_t, pf_div};
+                }
+                Term* mod_t = th_.term(th_.get_function(smtlib::MOD, i2), raw_a, raw_b);
+                Term* rval_t = th_.numeral(rval, int_s);
+                Term* sum_t = th_.term(th_.get_function(smtlib::PLUS, i2), bq_t, mod_t);
+                Term* eq_md = mk_res_axiom(ResoluteRule::MOD_DEF, {mk_raw_eq(raw_a, sum_t)});
+                Term* lt_m = th_.term(th_.get_function(smtlib::LT, i2), mod_t, rval_t);
+                Term* gt_m = th_.term(th_.get_function(smtlib::GT, i2), mod_t, rval_t);
+                Term* eq_m = mk_raw_eq(mod_t, rval_t);
+                Term* eq_a_sum = mk_raw_eq(raw_a, sum_t);
+                std::string c_eq_d = (div_t->id() < qval_t->id()) ? bi.to_string() : (-bi).to_string();
+                std::string c_eq_a = (raw_a->id() < sum_t->id()) ? "1" : "-1";
+                Term* tr_m = mk_res_axiom(ResoluteRule::TRICHOTOMY, {lt_m, eq_m, gt_m});
+                std::string c_eq_d_neg = (div_t->id() < qval_t->id()) ? (-bi).to_string() : bi.to_string();
+                std::string c_eq_a_neg = (raw_a->id() < sum_t->id()) ? "-1" : "1";
+                Term* fm1 = mk_res_axiom(ResoluteRule::FARKAS,
+                                         {mk_raw_not(eq_a_sum), mk_raw_not(eq_d), mk_raw_not(lt_m)},
+                                         c_eq_a + "," + c_eq_d + ",1");
+                Term* fm2 = mk_res_axiom(ResoluteRule::FARKAS,
+                                         {mk_raw_not(eq_a_sum), mk_raw_not(eq_d), mk_raw_not(gt_m)},
+                                         c_eq_a_neg + "," + c_eq_d_neg + ",1");
+                Term* sm1 = mk_res_step(eq_d, pf_div, mk_res_step(eq_a_sum, eq_md, fm1));
+                Term* sm2 = mk_res_step(eq_d, pf_div, mk_res_step(eq_a_sum, eq_md, fm2));
+                Term* pf_mod = mk_res_step(gt_m, mk_res_step(lt_m, tr_m, sm1), sm2);
+                if (pre_pf) pf_mod = mk_trans_pf(t, mod_t, rval_t, pre_pf, pf_mod);
+                return {rval_t, pf_mod};
+            }
+        }
         if (fn == smtlib::MOD && app->num_params() == 2) {
             auto [a_l, a_pf] = lift_raw_with_proof(app->param(0), depth + 1);
             Term* b = unwrap_annot_local(app->param(1));
@@ -488,6 +643,11 @@ Term* Clausifier::try_bridge_clause_proof(Term* pf, std::span<Term* const> raw_l
         cl.push_back(mk_raw_eq(t, nt));
         Term* pf_c = mk_res_axiom(ResoluteRule::CONG, cl);
         for (const auto& [ek, cpf] : ch_pfs) pf_c = mk_res_step(ek, cpf, pf_c);
+        if (auto it = raw_to_proxy.find(nt); it != raw_to_proxy.end()) {
+            Term* p = it->second;
+            Term* exp_pf = mk_res_axiom(ResoluteRule::EXPAND, {mk_raw_eq(nt, p)});
+            return {p, mk_trans_pf(t, nt, p, pf_c, exp_pf)};
+        }
         return {nt, pf_c};
     };
 
@@ -585,6 +745,43 @@ Term* Clausifier::try_bridge_clause_proof(Term* pf, std::span<Term* const> raw_l
         }
         if (hit < 0 && raw_lits.size() <= 128) {
             bool rneg = is_app_named_local(rls, smtlib::NOT) && rls->as_app()->num_params() == 1;
+            Term* ra = rneg ? unwrap_annot_local(rls->as_app()->param(0)) : unwrap_annot_local(rls);
+            Term *a0 = nullptr, *a1 = nullptr;
+            if (is_eq_pair_local(ra, a0, a1) &&
+                a0->sort()->real_sort()->is_numeric_sort() && a1->sort()->real_sort()->is_numeric_sort()) {
+                SMTAffineTerm da = SMTAffineTerm::from_term(a0);
+                da.add(Rational::mone(), SMTAffineTerm::from_term(a1));
+                if (!da.summands().empty()) {
+                    for (size_t j = 0; j < tgt_lits.size(); ++j) {
+                        if (used[j]) continue;
+                        bool tneg = is_app_named_local(tgt_lits[j], smtlib::NOT) && tgt_lits[j]->as_app()->num_params() == 1;
+                        if (tneg != rneg) continue;
+                        Term* ta = tneg ? unwrap_annot_local(tgt_lits[j]->as_app()->param(0)) : unwrap_annot_local(tgt_lits[j]);
+                        Term *b0 = nullptr, *b1 = nullptr;
+                        if (!is_eq_pair_local(ta, b0, b1) ||
+                            !b0->sort()->real_sort()->is_numeric_sort() || !b1->sort()->real_sort()->is_numeric_sort()) continue;
+                        SMTAffineTerm db = SMTAffineTerm::from_term(b0);
+                        db.add(Rational::mone(), SMTAffineTerm::from_term(b1));
+                        if (db.summands().size() != da.summands().size()) continue;
+                        const auto& fe = *da.summands().begin();
+                        const Rational* bval = db.summands().find_ptr(fe.key);
+                        if (!bval || bval->is_zero() || fe.value.is_zero()) continue;
+                        Rational k = fe.value.div(*bval);
+                        if (k.is_zero()) continue;
+                        SMTAffineTerm diff = da;
+                        diff.add(k.negate(), db);
+                        if (diff.is_constant() && diff.constant().is_zero()) {
+                            hit = static_cast<int>(j);
+                            bk = 8;
+                            lp = k.to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (hit < 0 && raw_lits.size() <= 128) {
+            bool rneg = is_app_named_local(rls, smtlib::NOT) && rls->as_app()->num_params() == 1;
             Term* nrl = rneg ? unwrap_annot_local(rls->as_app()->param(0)) : mk_raw_not(rls);
             for (size_t j = 0; j < tgt_lits.size(); ++j) {
                 if (!used[j] && is_la_equiv_pair_scaled_local(tgt_lits[j], nrl, false, lp)) {
@@ -677,6 +874,21 @@ Term* Clausifier::try_bridge_clause_proof(Term* pf, std::span<Term* const> raw_l
                     Rational g = norm.gcd_coeffs();
                     if (!g.is_zero() && !norm.constant().div(g).is_integral()) {
                         match[i] = -8;
+                    } else if (raw_lits.size() <= 128) {
+                        auto [la_r, la_pf] = lift_raw_with_proof(rls, 0);
+                        Term *a2 = nullptr, *b2 = nullptr;
+                        if (la_pf && la_r != rls && is_eq_pair_local(la_r, a2, b2) &&
+                            a2->sort()->real_sort()->is_numeric_sort() && b2->sort()->real_sort()->is_numeric_sort()) {
+                            SMTAffineTerm d2 = SMTAffineTerm::from_term(a2);
+                            d2.add(Rational::mone(), SMTAffineTerm::from_term(b2));
+                            if (d2.is_constant() && !d2.constant().is_zero()) {
+                                match[i] = -9;
+                            } else {
+                                return nullptr;
+                            }
+                        } else {
+                            return nullptr;
+                        }
                     } else {
                         return nullptr;
                     }
@@ -745,6 +957,23 @@ Term* Clausifier::try_bridge_clause_proof(Term* pf, std::span<Term* const> raw_l
             cur_pf = mk_res_step(rls, cur_pf, ax);
             continue;
         }
+        if (match[i] == -9) {
+            if (!emit_strip_double_nots(cur_pf, rl, rls)) return nullptr;
+            auto [la_r, la_pf] = lift_raw_with_proof(rls, 0);
+            if (!la_pf || la_r == rls) return nullptr;
+            Term *a2 = nullptr, *b2 = nullptr;
+            if (!is_eq_pair_local(la_r, a2, b2)) return nullptr;
+            Term* eq_rl = mk_raw_eq(rls, la_r);
+            Term* iff_ax = mk_res_axiom(ResoluteRule::IFF_MINUS1, {mk_raw_not(eq_rl), mk_raw_not(rls), la_r});
+            cur_pf = mk_res_step(rls, cur_pf, mk_res_step(eq_rl, la_pf, iff_ax));
+            SMTAffineTerm d2 = SMTAffineTerm::from_term(a2);
+            d2.add(Rational::mone(), SMTAffineTerm::from_term(b2));
+            if (b2->id() < a2->id()) d2.negate();
+            std::string_view coeff = d2.constant().signum() > 0 ? std::string_view("1") : std::string_view("-1");
+            Term* ax = mk_res_axiom(ResoluteRule::FARKAS, {mk_raw_not(la_r)}, coeff);
+            cur_pf = mk_res_step(la_r, cur_pf, ax);
+            continue;
+        }
         Term* tl = tgt_lits[static_cast<size_t>(match[i])];
         if (kind[i] == 1) {
             if (!emit_strip_double_nots(cur_pf, rl, tl)) return nullptr;
@@ -782,6 +1011,43 @@ Term* Clausifier::try_bridge_clause_proof(Term* pf, std::span<Term* const> raw_l
             Term* nrl = rneg ? unwrap_annot_local(rls->as_app()->param(0)) : mk_raw_not(rls);
             Term* ax = mk_res_axiom(ResoluteRule::FARKAS, {tl, nrl}, la_params[i].empty() ? std::string_view("1,1") : std::string_view(la_params[i]));
             cur_pf = mk_res_step(rls, cur_pf, ax);
+        } else if (kind[i] == 8) {
+            if (!emit_strip_double_nots(cur_pf, rl, rls)) return nullptr;
+            bool rneg = is_app_named_local(rls, smtlib::NOT) && rls->as_app()->num_params() == 1;
+            Term* ra = rneg ? unwrap_annot_local(rls->as_app()->param(0)) : unwrap_annot_local(rls);
+            Term* ta = rneg ? unwrap_annot_local(tl->as_app()->param(0)) : unwrap_annot_local(tl);
+            Term *a0 = nullptr, *a1 = nullptr, *b0 = nullptr, *b1 = nullptr;
+            if (!is_eq_pair_local(ra, a0, a1) || !is_eq_pair_local(ta, b0, b1)) return nullptr;
+            // For rneg: prove (or eq_a (not eq_b)) via trichotomy(a0, a1) + 2*Farkas.
+            // For !rneg: prove (or (not eq_a) eq_b) via trichotomy(b0, b1) + 2*Farkas.
+            Term *p0 = rneg ? a0 : b0, *p1 = rneg ? a1 : b1;
+            Term *q0 = rneg ? b0 : a0, *q1 = rneg ? b1 : a1;
+            Term* eq_p = rneg ? ra : ta;
+            Term* eq_q = rneg ? ta : ra;
+            Sort* sr = p0->sort()->real_sort();
+            Sort* s2[2] = {sr, sr};
+            SMTAffineTerm dp = SMTAffineTerm::from_term(p0);
+            dp.add(Rational::mone(), SMTAffineTerm::from_term(p1));
+            Term* q_lo = (q0->id() <= q1->id()) ? q0 : q1;
+            Term* q_hi = (q0->id() <= q1->id()) ? q1 : q0;
+            SMTAffineTerm dq = SMTAffineTerm::from_term(q_lo);
+            dq.add(Rational::mone(), SMTAffineTerm::from_term(q_hi));
+            if (dp.summands().empty() || dq.summands().size() != dp.summands().size()) return nullptr;
+            const auto& fe = *dp.summands().begin();
+            const Rational* qv = dq.summands().find_ptr(fe.key);
+            if (!qv || qv->is_zero() || fe.value.is_zero()) return nullptr;
+            Rational k = fe.value.div(*qv);
+            Term* lt_p = th_.term(th_.get_function(smtlib::LT, s2), p0, p1);
+            Term* gt_p = th_.term(th_.get_function(smtlib::GT, s2), p0, p1);
+            Term* tr = mk_res_axiom(ResoluteRule::TRICHOTOMY, {lt_p, eq_p, gt_p});
+            Term* f_lt = mk_res_axiom(ResoluteRule::FARKAS,
+                                      {mk_raw_not(lt_p), mk_raw_not(eq_q)},
+                                      "1," + k.negate().to_string());
+            Term* f_gt = mk_res_axiom(ResoluteRule::FARKAS,
+                                      {mk_raw_not(gt_p), mk_raw_not(eq_q)},
+                                      "1," + k.to_string());
+            Term* br = mk_res_step(gt_p, mk_res_step(lt_p, tr, f_lt), f_gt);
+            cur_pf = mk_res_step(rls, cur_pf, br);
         } else if (kind[i] == 6 || kind[i] == 7) {
             if (!emit_strip_double_nots(cur_pf, rl, rls)) return nullptr;
             bool rneg = is_app_named_local(rls, smtlib::NOT) && rls->as_app()->num_params() == 1;
@@ -1938,7 +2204,7 @@ Term* Clausifier::skolemize(QuantifiedFormula* q, bool positive, const SourceAnn
         subst[v] = th_.term(sk);
     }
     Term* body = substitute_term(th_, q->subformula(), subst);
-    return positive ? body : th_.mk_not(body);
+    return positive ? body : (engine_.is_proof_generation_enabled() ? mk_raw_not(body) : th_.mk_not(body));
 }
 
 void Clausifier::define_proxy(Literal p, Term* f, bool need_pos, bool need_neg,
@@ -2189,16 +2455,52 @@ void Clausifier::define_proxy(Literal p, Term* f, bool need_pos, bool need_neg,
         }
     } else if ((name == smtlib::LEQ || name == smtlib::LT || name == smtlib::GEQ || name == smtlib::GT) && ps.size() > 2) {
         std::vector<Literal> cmp_lits;
+        std::vector<Term*> cmp_terms;
+        if (want_pf) cmp_terms.reserve(ps.size() - 1);
         for (size_t i = 0; i + 1 < ps.size(); ++i) {
             cmp_lits.push_back(encode_ineq(name, ps[i], ps[i + 1], source));
+            if (want_pf) cmp_terms.push_back(th_.term(app->function(), ps[i], ps[i + 1]));
         }
+        Term* conj = want_pf ? th_.term(th_.and_fun(), cmp_terms) : nullptr;
+        Term* exp_pf = want_pf ? mk_res_axiom(ResoluteRule::EXPAND, {mk_raw_eq(f, conj)}) : nullptr;
         if (do_pos) {
-            for (Literal cl : cmp_lits) add_clause({p.negate(), cl}, source, f);
+            for (size_t i = 0; i < cmp_lits.size(); ++i) {
+                if (want_pf) {
+                    Term* eq_fc = mk_raw_eq(f, conj);
+                    Term* iff_ax = mk_res_axiom(ResoluteRule::IFF_MINUS1,
+                                                {mk_raw_not(eq_fc), mk_raw_not(f), conj});
+                    Term* f_imp_c = mk_res_step(eq_fc, exp_pf, iff_ax);
+                    Term* and_ax = mk_res_axiom(ResoluteRule::AND_MINUS,
+                                                {mk_raw_not(conj), cmp_terms[i]});
+                    Term* pf_i = mk_res_step(conj, f_imp_c, and_ax);
+                    Term* r2[2] = {mk_raw_not(f), cmp_terms[i]};
+                    add_taut_clause({p.negate(), cmp_lits[i]}, source, f, "and-", pf_i, r2);
+                } else {
+                    add_clause({p.negate(), cmp_lits[i]}, source, f);
+                }
+            }
         }
         if (do_neg) {
             std::vector<Literal> cl{p};
-            for (Literal c : cmp_lits) cl.push_back(c.negate());
-            add_clause(std::move(cl), source, f);
+            std::vector<Term*> raw;
+            if (want_pf) { raw.reserve(cmp_lits.size() + 1); raw.push_back(f); }
+            for (size_t i = 0; i < cmp_lits.size(); ++i) {
+                cl.push_back(cmp_lits[i].negate());
+                if (want_pf) raw.push_back(mk_raw_not(cmp_terms[i]));
+            }
+            if (want_pf) {
+                Term* eq_fc = mk_raw_eq(f, conj);
+                Term* iff_ax = mk_res_axiom(ResoluteRule::IFF_MINUS2,
+                                            {mk_raw_not(eq_fc), f, mk_raw_not(conj)});
+                Term* c_imp_f = mk_res_step(eq_fc, exp_pf, iff_ax);
+                std::vector<Term*> ax_lits{conj};
+                for (size_t i = 1; i < raw.size(); ++i) ax_lits.push_back(raw[i]);
+                Term* and_ax = mk_res_axiom(ResoluteRule::AND_PLUS, ax_lits);
+                Term* pf_neg = mk_res_step(conj, and_ax, c_imp_f);
+                add_taut_clause(std::move(cl), source, f, "and+", pf_neg, raw);
+            } else {
+                add_clause(std::move(cl), source, f);
+            }
         }
     }
 }
@@ -2218,7 +2520,36 @@ Literal Clausifier::get_literal(Term* f, bool need_pos, bool need_neg, const Sou
             }
         }
         if (used.empty()) {
-            return get_literal(q->subformula(), need_pos, need_neg, source);
+            if (!engine_.is_proof_generation_enabled()) {
+                return get_literal(q->subformula(), need_pos, need_neg, source);
+            }
+            Literal p = get_or_create_proxy(f);
+            if (lit_cache_.find(f) == lit_cache_.end()) {
+                lit_cache_[f] = p;
+                lit_cache_order_.push_back(f);
+            }
+            uint8_t& flags = def_flags_[f];
+            bool do_pos = need_pos && !(flags & 1u);
+            bool do_neg = need_neg && !(flags & 2u);
+            if (do_pos || do_neg) {
+                def_flags_undo_.emplace_back(f, flags);
+                if (do_pos) flags |= 1u;
+                if (do_neg) flags |= 2u;
+                Term* body = q->subformula();
+                Literal sub_lit = get_literal(body, do_pos, do_neg, source);
+                ProofTracker pt(th_, true);
+                if (do_pos) {
+                    ResoluteRule r = q->is_forall() ? ResoluteRule::FORALL_MINUS : ResoluteRule::EXISTS_MINUS;
+                    Term* r2[2] = {mk_raw_not(f), body};
+                    add_clause({p.negate(), sub_lit}, source, f, pt.axiom(r, r2), r2);
+                }
+                if (do_neg) {
+                    ResoluteRule r = q->is_forall() ? ResoluteRule::FORALL_PLUS : ResoluteRule::EXISTS_PLUS;
+                    Term* r2[2] = {f, mk_raw_not(body)};
+                    add_clause({p, sub_lit.negate()}, source, f, pt.axiom(r, r2), r2);
+                }
+            }
+            return p;
         }
         saw_incomplete_ = true; // mark unless quantifier theory solves completely
         if (th_.logic().is_bit_vector()) saw_nonquant_incomplete_ = true;
@@ -2244,13 +2575,27 @@ Literal Clausifier::get_literal(Term* f, bool need_pos, bool need_neg, const Sou
                 quant_->register_quantified(p, q, true, pats, source);
             } else if (do_pos && q->is_exists()) {
                 Term* sk = skolemize(q, true, source);
-                add_clause({p.negate(), get_literal(sk, true, false, source)}, source, f);
+                if (engine_.is_proof_generation_enabled()) {
+                    ProofTracker pt(th_, true);
+                    Term* r2[2] = {mk_raw_not(f), sk};
+                    Term* sk_pf = pt.axiom(ResoluteRule::EXISTS_MINUS, std::span<Term* const>(r2, 2));
+                    add_clause({p.negate(), get_literal(sk, true, false, source)}, source, f, sk_pf, r2);
+                } else {
+                    add_clause({p.negate(), get_literal(sk, true, false, source)}, source, f);
+                }
             }
             if (do_neg && q->is_exists()) {
                 quant_->register_quantified(p.negate(), q, false, pats, source);
             } else if (do_neg && q->is_forall()) {
                 Term* sk = skolemize(q, false, source);
-                add_clause({p, get_literal(sk, true, false, source)}, source, f);
+                if (engine_.is_proof_generation_enabled()) {
+                    ProofTracker pt(th_, true);
+                    Term* r2[2] = {f, sk};
+                    Term* sk_pf = pt.axiom(ResoluteRule::FORALL_PLUS, std::span<Term* const>(r2, 2));
+                    add_clause({p, get_literal(sk, true, false, source)}, source, f, sk_pf, r2);
+                } else {
+                    add_clause({p, get_literal(sk, true, false, source)}, source, f);
+                }
             }
         }
         return p;
@@ -2426,10 +2771,10 @@ void Clausifier::assert_pos(Term* f, const SourceAnnotation* source, Term* pf) {
         }
         if (!any_used) {
             Term* sub_pf = nullptr;
-            if (pf && q->is_forall()) {
+            if (pf) {
                 ProofTracker pt(th_, true);
-                sub_pf = pt.resolve(f, pf, pt.axiom(ResoluteRule::FORALL_MINUS,
-                                                    std::array<Term*, 2>{mk_raw_not(f), q->subformula()}));
+                ResoluteRule r = q->is_forall() ? ResoluteRule::FORALL_MINUS : ResoluteRule::EXISTS_MINUS;
+                sub_pf = pt.resolve(f, pf, pt.axiom(r, std::array<Term*, 2>{mk_raw_not(f), q->subformula()}));
             }
             assert_pos(q->subformula(), source, sub_pf);
             return;
@@ -2439,8 +2784,8 @@ void Clausifier::assert_pos(Term* f, const SourceAnnotation* source, Term* pf) {
             Term* sk_pf = nullptr;
             if (pf) {
                 ProofTracker pt(th_, true);
-                sk_pf = pt.resolve(f, pf, pt.axiom(ResoluteRule::ORACLE,
-                                                   std::array<Term*, 2>{mk_raw_not(f), sk}, "skolemize"));
+                sk_pf = pt.resolve(f, pf, pt.axiom(ResoluteRule::EXISTS_MINUS,
+                                                   std::array<Term*, 2>{mk_raw_not(f), sk}));
             }
             assert_pos(sk, source, sk_pf);
             return;
@@ -2452,7 +2797,7 @@ void Clausifier::assert_pos(Term* f, const SourceAnnotation* source, Term* pf) {
             if (pattern_map_) {
                 if (auto pit = pattern_map_->find(f); pit != pattern_map_->end()) pats = pit->second;
             }
-            quant_->register_quantified(true_lit_, q, true, pats, source);
+            quant_->register_quantified(true_lit_, q, true, pats, source, pf);
         }
         return;
     }
@@ -2575,8 +2920,28 @@ void Clausifier::assert_pos(Term* f, const SourceAnnotation* source, Term* pf) {
             return;
         }
         if ((name == smtlib::LEQ || name == smtlib::LT || name == smtlib::GEQ || name == smtlib::GT) && ps.size() > 2) {
+            std::vector<Term*> cmp_terms;
+            if (pf) {
+                cmp_terms.reserve(ps.size() - 1);
+                for (size_t i = 0; i + 1 < ps.size(); ++i) cmp_terms.push_back(th_.term(app->function(), ps[i], ps[i + 1]));
+            }
+            Term* conj = pf ? th_.term(th_.and_fun(), cmp_terms) : nullptr;
+            Term* conj_pf = nullptr;
+            if (pf) {
+                Term* eq_fc = mk_raw_eq(f, conj);
+                Term* exp_pf = mk_res_axiom(ResoluteRule::EXPAND, {eq_fc});
+                Term* iff_ax = mk_res_axiom(ResoluteRule::IFF_MINUS1, {mk_raw_not(eq_fc), mk_raw_not(f), conj});
+                conj_pf = mk_res_step(f, pf, mk_res_step(eq_fc, exp_pf, iff_ax));
+            }
             for (size_t i = 0; i + 1 < ps.size(); ++i) {
-                add_clause({encode_ineq(name, ps[i], ps[i + 1], source)}, source, f);
+                if (pf) {
+                    Term* and_ax = mk_res_axiom(ResoluteRule::AND_MINUS, {mk_raw_not(conj), cmp_terms[i]});
+                    Term* pf_i = mk_res_step(conj, conj_pf, and_ax);
+                    Term* r1[1] = {cmp_terms[i]};
+                    add_clause({encode_ineq(name, ps[i], ps[i + 1], source)}, source, f, pf_i, r1);
+                } else {
+                    add_clause({encode_ineq(name, ps[i], ps[i + 1], source)}, source, f);
+                }
             }
             return;
         }
@@ -2640,7 +3005,13 @@ void Clausifier::assert_neg(Term* f, const SourceAnnotation* source, Term* pf) {
             if (any_used) break;
         }
         if (!any_used) {
-            assert_neg(q->subformula(), source);
+            Term* sub_pf = nullptr;
+            if (pf) {
+                ProofTracker pt(th_, true);
+                ResoluteRule r = q->is_exists() ? ResoluteRule::EXISTS_PLUS : ResoluteRule::FORALL_PLUS;
+                sub_pf = pt.resolve(f, pf, pt.axiom(r, std::array<Term*, 2>{f, mk_raw_not(q->subformula())}));
+            }
+            assert_neg(q->subformula(), source, sub_pf);
             return;
         }
         if (q->is_forall()) {
@@ -2648,8 +3019,8 @@ void Clausifier::assert_neg(Term* f, const SourceAnnotation* source, Term* pf) {
             Term* sk_pf = nullptr;
             if (pf) {
                 ProofTracker pt(th_, true);
-                sk_pf = pt.resolve(f, pf, pt.axiom(ResoluteRule::ORACLE,
-                                                   std::array<Term*, 2>{f, sk}, "skolemize"));
+                sk_pf = pt.resolve(f, pf, pt.axiom(ResoluteRule::FORALL_PLUS,
+                                                   std::array<Term*, 2>{f, sk}));
             }
             assert_pos(sk, source, sk_pf);
             return;
@@ -2661,7 +3032,7 @@ void Clausifier::assert_neg(Term* f, const SourceAnnotation* source, Term* pf) {
             if (pattern_map_) {
                 if (auto pit = pattern_map_->find(f); pit != pattern_map_->end()) pats = pit->second;
             }
-            quant_->register_quantified(true_lit_, q, false, pats, source);
+            quant_->register_quantified(true_lit_, q, false, pats, source, pf);
         }
         return;
     }
@@ -2705,12 +3076,12 @@ void Clausifier::assert_neg(Term* f, const SourceAnnotation* source, Term* pf) {
         }
         if (name == smtlib::IMPLIES) {
             for (size_t i = 0; i + 1 < ps.size(); ++i) {
-                Term* sub_pf = (pf && ps.size() == 2)
+                Term* sub_pf = pf
                     ? mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IMP_PLUS, {f, ps[i]}))
                     : nullptr;
                 assert_pos(ps[i], source, sub_pf);
             }
-            Term* last_pf = (pf && ps.size() == 2)
+            Term* last_pf = pf
                 ? mk_res_step(f, pf, mk_res_axiom(ResoluteRule::IMP_PLUS, {f, mk_raw_not(ps.back())}))
                 : nullptr;
             assert_neg(ps.back(), source, last_pf);
@@ -2738,7 +3109,10 @@ void Clausifier::assert_neg(Term* f, const SourceAnnotation* source, Term* pf) {
                 CCTerm* ca = create_cc_term(ps[0], source);
                 CCTerm* cb = create_cc_term(ps[1], source);
                 CCEquality* ceq = cc_.create_equality(ca, cb, th_.mk_eq(ca->flat_term(), cb->flat_term()));
-                if (ceq) add_clause({ceq->get_neg_lit()}, source, f);
+                if (ceq) {
+                    Term* r1[1] = {mk_raw_not(f)};
+                    add_clause({ceq->get_neg_lit()}, source, f, pf, pf ? std::span<Term* const>(r1, 1) : std::span<Term* const>{});
+                }
             }
             return;
         }
@@ -2804,14 +3178,36 @@ void Clausifier::add_formula(Term* formula, const SourceAnnotation* source) {
         ProofTracker pt(th_, true);
         Term* raw_top = raw;
         while (raw_top && raw_top->is_annotated()) raw_top = raw_top->as_annot()->subterm();
-        auto [t1, pf1] = pt.expand_defs_with_proof(raw_top);
-        auto [t2, pf2] = pt.unlet_with_proof(t1);
-        auto [t3, pf3] = pt.strip_annotations_with_proof(t2);
+        Term* cur = raw_top;
         Term* eq_pf = nullptr;
-        if (pf1 && raw_top != t1) eq_pf = pf1;
-        if (pf2 && t1 != t2) eq_pf = eq_pf ? pt.transitivity(raw_top, t1, t2, eq_pf, pf2) : pf2;
-        if (pf3 && t2 != t3) eq_pf = eq_pf ? pt.transitivity(raw_top, t2, t3, eq_pf, pf3) : pf3;
-        p = preprocess(formula);
+        for (int round = 0; round < 4; ++round) {
+            Term* start = cur;
+            auto [tu, pfu] = pt.unlet_with_proof(cur);
+            if (pfu && cur != tu) {
+                eq_pf = eq_pf ? pt.transitivity(raw_top, cur, tu, eq_pf, pfu) : pfu;
+                cur = tu;
+            }
+            auto [te, pfe] = pt.expand_defs_with_proof(cur);
+            if (pfe && cur != te) {
+                eq_pf = eq_pf ? pt.transitivity(raw_top, cur, te, eq_pf, pfe) : pfe;
+                cur = te;
+            }
+            if (cur == start) break;
+        }
+        auto [t3, pf3] = pt.strip_annotations_with_proof(cur);
+        if (pf3 && cur != t3) {
+            eq_pf = eq_pf ? pt.transitivity(raw_top, cur, t3, eq_pf, pf3) : pf3;
+            cur = t3;
+        }
+        if (term_contains_datatype(cur)) {
+            auto [tm, pfm] = pt.lower_match_with_proof(cur);
+            if (pfm && cur != tm) {
+                eq_pf = eq_pf ? pt.transitivity(raw_top, cur, tm, eq_pf, pfm) : pfm;
+                cur = tm;
+                t3 = tm;
+            }
+        }
+        p = preprocess(t3);
         if (p == t3) {
             Term* a_pf = pt.asserted(raw);
             root_pf = (eq_pf && raw_top != p) ? pt.modus_ponens(a_pf, raw_top, p, eq_pf) : a_pf;
@@ -2857,6 +3253,43 @@ void Clausifier::add_derived_formula(Term* formula, const SourceAnnotation* sour
     assert_pos(p, source, pf);
 }
 
+void Clausifier::add_quant_inst(Literal guard_lit, QuantifiedFormula* q, bool positive,
+                                Term* raw_pos_inst, const SourceAnnotation* source,
+                                Term* guard_pf) {
+    const bool use_native = engine_.is_proof_generation_enabled() && q && raw_pos_inst &&
+                            (!th_.logic().is_bit_vector() ||
+                             (th_.logic().name() == "ALL" && !term_contains_bv_sort(q))) &&
+                            (guard_lit != true_lit_ || guard_pf != nullptr);
+    if (!use_native) {
+        Term* inst = positive ? raw_pos_inst : th_.mk_not(raw_pos_inst);
+        Term* guarded = th_.mk_implies(guard_lit.get_smt_formula(th_), inst);
+        add_derived_formula(guarded, source, ResoluteRule::ORACLE, "quantInst");
+        return;
+    }
+    ProofTracker pt(th_, true);
+    if (guard_lit == true_lit_ && guard_pf) {
+        if (positive) {
+            Term* ax = pt.axiom(ResoluteRule::FORALL_MINUS, std::array<Term*, 2>{mk_raw_not(q), raw_pos_inst});
+            Term* inst_pf = pt.resolve(q, guard_pf, ax);
+            assert_pos(raw_pos_inst, source, inst_pf);
+        } else {
+            Term* ax = pt.axiom(ResoluteRule::EXISTS_PLUS, std::array<Term*, 2>{q, mk_raw_not(raw_pos_inst)});
+            Term* inst_pf = pt.resolve(q, guard_pf, ax);
+            assert_neg(raw_pos_inst, source, inst_pf);
+        }
+        return;
+    }
+    if (positive) {
+        Term* r2[2] = {mk_raw_not(q), raw_pos_inst};
+        Term* ax = pt.axiom(ResoluteRule::FORALL_MINUS, r2);
+        add_clause({guard_lit.negate(), get_literal(raw_pos_inst, true, false, source)}, source, q, ax, r2);
+    } else {
+        Term* r2[2] = {q, mk_raw_not(raw_pos_inst)};
+        Term* ax = pt.axiom(ResoluteRule::EXISTS_PLUS, r2);
+        add_clause({guard_lit.negate(), get_literal(raw_pos_inst, false, true, source).negate()}, source, q, ax, r2);
+    }
+}
+
 Literal Clausifier::to_literal(Term* formula, const SourceAnnotation* source) {
     Term* p = preprocess(formula);
     if (th_.logic().is_bit_vector()) {
@@ -2897,13 +3330,34 @@ Literal Clausifier::to_assumption_literal(Term* raw_assumption) {
     } else {
         Term* l_term = unwrap_annot_local(lit.get_smt_formula(th_));
         Term* r2[2] = {mk_raw_not(raw_top), l_term};
-        auto [t1, pf1] = pt.expand_defs_with_proof(raw_top);
-        auto [t2, pf2] = pt.unlet_with_proof(t1);
-        auto [t3, pf3] = pt.strip_annotations_with_proof(t2);
+        Term* cur = raw_top;
         Term* eq_pf = nullptr;
-        if (pf1 && raw_top != t1) eq_pf = pf1;
-        if (pf2 && t1 != t2) eq_pf = eq_pf ? pt.transitivity(raw_top, t1, t2, eq_pf, pf2) : pf2;
-        if (pf3 && t2 != t3) eq_pf = eq_pf ? pt.transitivity(raw_top, t2, t3, eq_pf, pf3) : pf3;
+        for (int round = 0; round < 4; ++round) {
+            Term* start = cur;
+            auto [tu, pfu] = pt.unlet_with_proof(cur);
+            if (pfu && cur != tu) {
+                eq_pf = eq_pf ? pt.transitivity(raw_top, cur, tu, eq_pf, pfu) : pfu;
+                cur = tu;
+            }
+            auto [te, pfe] = pt.expand_defs_with_proof(cur);
+            if (pfe && cur != te) {
+                eq_pf = eq_pf ? pt.transitivity(raw_top, cur, te, eq_pf, pfe) : pfe;
+                cur = te;
+            }
+            if (cur == start) break;
+        }
+        auto [t3, pf3] = pt.strip_annotations_with_proof(cur);
+        if (pf3 && cur != t3) {
+            eq_pf = eq_pf ? pt.transitivity(raw_top, cur, t3, eq_pf, pf3) : pf3;
+            cur = t3;
+        }
+        if (term_contains_datatype(cur)) {
+            auto [tm, pfm] = pt.lower_match_with_proof(cur);
+            if (pfm && cur != tm) {
+                eq_pf = eq_pf ? pt.transitivity(raw_top, cur, tm, eq_pf, pfm) : pfm;
+                t3 = tm;
+            }
+        }
         if (t3 == l_term && eq_pf) {
             Term* eq_rl = th_.term(th_.get_equals_fun(th_.bool_sort()), raw_top, l_term);
             Term* iff_ax = pt.axiom(ResoluteRule::IFF_MINUS1,
