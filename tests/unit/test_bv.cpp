@@ -2019,7 +2019,7 @@ static void test_bv_phase2_normalize_and_subst() {
         Term* vi = th.term(th.declare_fun("p2_v" + std::to_string(i), {}, bv32));
         s_dag = th.term(add32, s_dag, vi);
     }
-    Term* s_minus_726 = rw.rewrite(th.term(add32, s_dag, th.bitvec_const(BigInt((1ULL << 32) - 726), 32)), {});
+    Term* s_minus_726 = rw.rewrite(th.term(add32, s_dag, th.bitvec_const(BigInt((uint64_t{1} << 32) - 726), 32)), {});
     Term* neg_s_m = rw.rewrite(th.term(neg32, s_minus_726), {});
     Term* cancelled = rw.rewrite(th.term(add32, s_dag, neg_s_m), {});
     chk(cancelled == th.bitvec_const(BigInt(726), 32), "deep topological BVADD cancellation -> 726");
