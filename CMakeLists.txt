@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.21)
 project(Helix
     VERSION 0.1.0
     DESCRIPTION "Modern C++20 SMT solver with Craig interpolation, zero-oracle Resolute proofs, and an independent BV/UFBV engine"
-    LANGUAGES CXX
+    LANGUAGES C CXX
 )
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
@@ -24,6 +24,8 @@ option(HELIX_CMS_FALLBACK_DOWNLOAD "Automatically download and build bundled Cry
 option(HELIX_FORCE_BUNDLED_CMS "Always download and build bundled CryptoMiniSat instead of using system CryptoMiniSat" OFF)
 option(HELIX_BUILD_CLI "Build the helix CLI executable" ON)
 option(HELIX_BUILD_PROOFCHECK "Build the helix_proofcheck standalone proof checker" ON)
+option(HELIX_BUILD_C_API "Build the Z3-style C API library (Helix::api)" ON)
+option(HELIX_BUILD_SHARED "Build the shared library target (libhelix)" OFF)
 option(HELIX_BUILD_TESTS "Build Helix unit tests" ${PROJECT_IS_TOP_LEVEL})
 option(HELIX_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 

@@ -1,0 +1,2167 @@
+#include "api/api_context.hpp"
+#include "logic/term_utils.hpp"
+
+#include <array>
+#include <cstdlib>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+using namespace helix;
+using namespace helix::api;
+
+Helix_ast mk_unary_term(Helix_context c, const char* op, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* t = get_term(c, a);
+        if (!t) return nullptr;
+        Theory& th = to_ctx(c)->theory();
+        Term* args[1] = {t};
+        return of_ast_ref(to_ctx(c)->wrap_term(th.term(op, args)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast mk_binary_term(Helix_context c, const char* op, Helix_ast a, Helix_ast b) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* ta = get_term(c, a);
+        Term* tb = get_term(c, b);
+        if (!ta || !tb) return nullptr;
+        Theory& th = to_ctx(c)->theory();
+        Term* args[2] = {ta, tb};
+        return of_ast_ref(to_ctx(c)->wrap_term(th.term(op, args)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast mk_nary_term(Helix_context c, const char* op, unsigned n, Helix_ast const args[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (n > 0 && !args) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "null args array");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        std::vector<Term*> ts;
+        ts.reserve(n);
+        for (unsigned i = 0; i < n; ++i) {
+            Term* t = get_term(c, args[i]);
+            if (!t) return nullptr;
+            ts.push_back(t);
+        }
+        Theory& th = to_ctx(c)->theory();
+        return of_ast_ref(to_ctx(c)->wrap_term(th.term(op, ts)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast mk_indexed_unary_bv(Helix_context c, const char* op, unsigned idx0, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* t = get_term(c, a);
+        if (!t) return nullptr;
+        Theory& th = to_ctx(c)->theory();
+        std::string s0 = std::to_string(idx0);
+        std::string_view idxs[1] = {s0};
+        Term* args[1] = {t};
+        Sort* ps[1] = {t->sort()};
+        FunctionSymbol* fs = th.get_function_with_result(op, idxs, nullptr, ps);
+        if (!fs) {
+            to_ctx(c)->set_error(HELIX_SORT_ERROR, std::string("invalid operands for ") + op);
+            return nullptr;
+        }
+        return of_ast_ref(to_ctx(c)->wrap_term(th.term(fs, args)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_decl_kind classify_decl(FunctionSymbol* f) {
+    if (!f) return HELIX_OP_INTERNAL;
+    if (f->is_constructor()) return HELIX_OP_DT_CONSTRUCTOR;
+    if (f->is_tester()) return HELIX_OP_DT_RECOGNISER;
+    if (f->is_selector()) return HELIX_OP_DT_ACCESSOR;
+    if (f->is_uninterpreted()) return HELIX_OP_UNINTERPRETED;
+    std::string_view n = f->name();
+    if (n == smtlib::TRUE_SYM) return HELIX_OP_TRUE;
+    if (n == smtlib::FALSE_SYM) return HELIX_OP_FALSE;
+    if (n == smtlib::EQUALS) return HELIX_OP_EQ;
+    if (n == smtlib::DISTINCT) return HELIX_OP_DISTINCT;
+    if (n == smtlib::ITE) return HELIX_OP_ITE;
+    if (n == smtlib::AND) return HELIX_OP_AND;
+    if (n == smtlib::OR) return HELIX_OP_OR;
+    if (n == smtlib::XOR) return HELIX_OP_XOR;
+    if (n == smtlib::NOT) return HELIX_OP_NOT;
+    if (n == smtlib::IMPLIES) return HELIX_OP_IMPLIES;
+    if (n == smtlib::LEQ) return HELIX_OP_LE;
+    if (n == smtlib::GEQ) return HELIX_OP_GE;
+    if (n == smtlib::LT) return HELIX_OP_LT;
+    if (n == smtlib::GT) return HELIX_OP_GT;
+    if (n == smtlib::PLUS) return HELIX_OP_ADD;
+    if (n == smtlib::MINUS) return f->num_params() == 1 ? HELIX_OP_UMINUS : HELIX_OP_SUB;
+    if (n == smtlib::MUL) return HELIX_OP_MUL;
+    if (n == smtlib::DIVIDE) return HELIX_OP_DIV;
+    if (n == smtlib::DIV) return HELIX_OP_IDIV;
+    if (n == smtlib::MOD) return HELIX_OP_MOD;
+    if (n == smtlib::ABS) return HELIX_OP_ABS;
+    if (n == smtlib::DIVISIBLE) return HELIX_OP_DIVISIBLE;
+    if (n == smtlib::TO_REAL) return HELIX_OP_TO_REAL;
+    if (n == smtlib::TO_INT) return HELIX_OP_TO_INT;
+    if (n == smtlib::IS_INT) return HELIX_OP_IS_INT;
+    if (n == smtlib::STORE) return HELIX_OP_STORE;
+    if (n == smtlib::SELECT) return HELIX_OP_SELECT;
+    if (n == smtlib::CONST_SYM) return HELIX_OP_CONST_ARRAY;
+    if (n == smtlib::DIFF) return HELIX_OP_ARRAY_EXT;
+    if (n == smtlib::BVNEG) return HELIX_OP_BNEG;
+    if (n == smtlib::BVADD) return HELIX_OP_BADD;
+    if (n == smtlib::BVSUB) return HELIX_OP_BSUB;
+    if (n == smtlib::BVMUL) return HELIX_OP_BMUL;
+    if (n == smtlib::BVSDIV) return HELIX_OP_BSDIV;
+    if (n == smtlib::BVUDIV) return HELIX_OP_BUDIV;
+    if (n == smtlib::BVSREM) return HELIX_OP_BSREM;
+    if (n == smtlib::BVUREM) return HELIX_OP_BUREM;
+    if (n == smtlib::BVSMOD) return HELIX_OP_BSMOD;
+    if (n == smtlib::BVULE) return HELIX_OP_ULEQ;
+    if (n == smtlib::BVSLE) return HELIX_OP_SLEQ;
+    if (n == smtlib::BVUGE) return HELIX_OP_UGEQ;
+    if (n == smtlib::BVSGE) return HELIX_OP_SGEQ;
+    if (n == smtlib::BVULT) return HELIX_OP_ULT;
+    if (n == smtlib::BVSLT) return HELIX_OP_SLT;
+    if (n == smtlib::BVUGT) return HELIX_OP_UGT;
+    if (n == smtlib::BVSGT) return HELIX_OP_SGT;
+    if (n == smtlib::BVAND) return HELIX_OP_BAND;
+    if (n == smtlib::BVOR) return HELIX_OP_BOR;
+    if (n == smtlib::BVNOT) return HELIX_OP_BNOT;
+    if (n == smtlib::BVXOR) return HELIX_OP_BXOR;
+    if (n == smtlib::BVNAND) return HELIX_OP_BNAND;
+    if (n == smtlib::BVNOR) return HELIX_OP_BNOR;
+    if (n == smtlib::BVXNOR) return HELIX_OP_BXNOR;
+    if (n == smtlib::CONCAT) return HELIX_OP_CONCAT;
+    if (n == smtlib::SIGN_EXTEND) return HELIX_OP_SIGN_EXT;
+    if (n == smtlib::ZERO_EXTEND) return HELIX_OP_ZERO_EXT;
+    if (n == smtlib::EXTRACT) return HELIX_OP_EXTRACT;
+    if (n == smtlib::REPEAT) return HELIX_OP_REPEAT;
+    if (n == smtlib::BVSHL) return HELIX_OP_BSHL;
+    if (n == smtlib::BVLSHR) return HELIX_OP_BLSHR;
+    if (n == smtlib::BVASHR) return HELIX_OP_BASHR;
+    if (n == smtlib::ROTATE_LEFT) return HELIX_OP_ROTATE_LEFT;
+    if (n == smtlib::ROTATE_RIGHT) return HELIX_OP_ROTATE_RIGHT;
+    if (n == smtlib::BVCOMP) return HELIX_OP_BCOMP;
+    if (n == smtlib::UBV_TO_INT || n == smtlib::BV2NAT) return HELIX_OP_BV2INT;
+    if (n == smtlib::SBV_TO_INT) return HELIX_OP_SBV2INT;
+    if (n == smtlib::INT_TO_BV || n == smtlib::NAT2BV) return HELIX_OP_INT2BV;
+    if (n == smtlib::BVNEGO) return HELIX_OP_BNEGO;
+    if (n == smtlib::BVUADDO) return HELIX_OP_BUADDO;
+    if (n == smtlib::BVSADDO) return HELIX_OP_BSADDO;
+    if (n == smtlib::BVUSUBO) return HELIX_OP_BUSUBO;
+    if (n == smtlib::BVSSUBO) return HELIX_OP_BSSUBO;
+    if (n == smtlib::BVUMULO) return HELIX_OP_BUMULO;
+    if (n == smtlib::BVSMULO) return HELIX_OP_BSMULO;
+    if (n == smtlib::BVSDIVO) return HELIX_OP_BSDIVO;
+    return HELIX_OP_INTERNAL;
+}
+
+Term* subst_term_map(Theory& th, Term* root,
+                     const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& smap,
+                     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& memo) {
+    if (!root) return nullptr;
+    if (auto it = smap.find(root); it != smap.end()) return it->second;
+    if (auto it = memo.find(root); it != memo.end()) return it->second;
+    Term* res = root;
+    switch (root->kind()) {
+        case TermKind::Constant:
+        case TermKind::Variable:
+            break;
+        case TermKind::Application: {
+            auto* app = root->as_app();
+            bool ch = false;
+            std::vector<Term*> args;
+            args.reserve(app->num_params());
+            for (Term* p : app->parameters()) {
+                Term* np = subst_term_map(th, p, smap, memo);
+                if (np != p) ch = true;
+                args.push_back(np);
+            }
+            if (ch) res = th.term(app->function(), args);
+            break;
+        }
+        case TermKind::Let: {
+            auto* lt = root->as_let();
+            bool ch = false;
+            std::vector<Term*> nvals;
+            nvals.reserve(lt->values().size());
+            for (Term* v : lt->values()) {
+                Term* nv = subst_term_map(th, v, smap, memo);
+                if (nv != v) ch = true;
+                nvals.push_back(nv);
+            }
+            std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_map = smap;
+            for (TermVariable* v : lt->variables()) inner_map.erase(v);
+            std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_memo;
+            Term* nsub = subst_term_map(th, lt->subterm(), inner_map, inner_memo);
+            if (nsub != lt->subterm()) ch = true;
+            if (ch) res = th.let(lt->variables(), nvals, nsub);
+            break;
+        }
+        case TermKind::Quantified: {
+            auto* q = root->as_quant();
+            std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_map = smap;
+            for (TermVariable* v : q->variables()) inner_map.erase(v);
+            std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_memo;
+            Term* nsub = subst_term_map(th, q->subformula(), inner_map, inner_memo);
+            if (nsub != q->subformula()) res = th.quantified_formula(q->quantifier(), q->variables(), nsub);
+            break;
+        }
+        case TermKind::Annotated: {
+            auto* at = root->as_annot();
+            bool ch = false;
+            std::vector<Annotation> nanns;
+            nanns.reserve(at->annotations().size());
+            for (const auto& ann : at->annotations()) {
+                Annotation na = ann;
+                if (std::holds_alternative<std::vector<Term*>>(ann.value)) {
+                    const auto& pts = std::get<std::vector<Term*>>(ann.value);
+                    std::vector<Term*> npts;
+                    npts.reserve(pts.size());
+                    bool pch = false;
+                    for (Term* pt : pts) {
+                        Term* npt = subst_term_map(th, pt, smap, memo);
+                        if (npt != pt) pch = true;
+                        npts.push_back(npt);
+                    }
+                    if (pch) ch = true;
+                    na.value = std::move(npts);
+                } else if (std::holds_alternative<Term*>(ann.value)) {
+                    Term* old_t = std::get<Term*>(ann.value);
+                    Term* new_t = subst_term_map(th, old_t, smap, memo);
+                    if (new_t != old_t) ch = true;
+                    na.value = new_t;
+                }
+                nanns.push_back(std::move(na));
+            }
+            Term* nsub = subst_term_map(th, at->subterm(), smap, memo);
+            if (nsub != at->subterm()) ch = true;
+            if (ch) res = th.annotated_term(nanns, nsub);
+            break;
+        }
+        case TermKind::Lambda: {
+            auto* lm = root->as_lambda();
+            std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_map = smap;
+            for (TermVariable* v : lm->variables()) inner_map.erase(v);
+            std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_memo;
+            Term* nsub = subst_term_map(th, lm->subterm(), inner_map, inner_memo);
+            if (nsub != lm->subterm()) res = th.lambda(lm->variables(), nsub);
+            break;
+        }
+        case TermKind::Match: {
+            auto* mt = root->as_match();
+            bool ch = false;
+            Term* ndata = subst_term_map(th, mt->data_term(), smap, memo);
+            if (ndata != mt->data_term()) ch = true;
+            std::vector<MatchTerm::Case> ncases;
+            ncases.reserve(mt->cases().size());
+            for (const auto& mc : mt->cases()) {
+                std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_map = smap;
+                for (TermVariable* v : mc.vars) inner_map.erase(v);
+                std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> inner_memo;
+                Term* nbody = subst_term_map(th, mc.body, inner_map, inner_memo);
+                if (nbody != mc.body) ch = true;
+                ncases.push_back(MatchTerm::Case{mc.constructor, mc.vars, nbody});
+            }
+            if (ch) res = th.match(ndata, ncases);
+            break;
+        }
+    }
+    memo[root] = res;
+    return res;
+}
+
+Term* build_quant_debruijn(context* ctx, int quant_kind,
+                           unsigned num_patterns, Helix_pattern const patterns[],
+                           unsigned num_decls, Helix_sort const sorts[],
+                           Helix_symbol const decl_names[], Helix_ast body_ast) {
+    Theory& th = ctx->theory();
+    Term* body = get_term(of_ctx(ctx), body_ast);
+    if (!body) return nullptr;
+    if (!body->sort()->is_bool_sort()) {
+        ctx->set_error(HELIX_SORT_ERROR, "quantifier body must have sort Bool");
+        return nullptr;
+    }
+    if (num_patterns > 0 && !patterns) {
+        ctx->set_error(HELIX_INVALID_PATTERN, "null patterns array");
+        return nullptr;
+    }
+    if (num_decls == 0) return body;
+    std::vector<TermVariable*> bvars;
+    bvars.reserve(num_decls);
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> smap;
+    for (unsigned i = 0; i < num_decls; ++i) {
+        if (!decl_names[i]) {
+            ctx->set_error(HELIX_INVALID_ARG, "null quantifier bound variable name");
+            return nullptr;
+        }
+        Sort* s = get_sort(of_ctx(ctx), sorts[i]);
+        if (!s) return nullptr;
+        std::string nm = ctx->symbol_name_str(to_sym(decl_names[i]));
+        TermVariable* tv = th.create_term_variable(nm, s);
+        bvars.push_back(tv);
+        unsigned db_idx = num_decls - 1 - i;
+        TermVariable* sentinel = ctx->mk_bound_var(db_idx, s);
+        smap[sentinel] = tv;
+    }
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> memo;
+    Term* nbody = smap.empty() ? body : subst_term_map(th, body, smap, memo);
+    if (num_patterns > 0) {
+        std::vector<Annotation> anns;
+        anns.reserve(num_patterns);
+        for (unsigned pi = 0; pi < num_patterns; ++pi) {
+            ast_ref* pr = to_ast_ref(patterns[pi]);
+            if (!pr || pr->kind != ast_kind_tag::Pattern) {
+                ctx->set_error(HELIX_INVALID_PATTERN, "invalid pattern handle");
+                return nullptr;
+            }
+            std::vector<Term*> pterms;
+            pterms.reserve(pr->pattern_terms.size());
+            for (Term* pt : pr->pattern_terms) {
+                std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> pmemo;
+                pterms.push_back(subst_term_map(th, pt, smap, pmemo));
+            }
+            Annotation a;
+            a.key = th.intern_string(smtlib::PATTERN);
+            a.value = std::move(pterms);
+            anns.push_back(std::move(a));
+        }
+        nbody = th.annotated_term(anns, nbody);
+    }
+    return th.quantified_formula(quant_kind, bvars, nbody);
+}
+
+Term* build_quant_const(context* ctx, int quant_kind,
+                        unsigned num_bound, Helix_app const bound[],
+                        unsigned num_patterns, Helix_pattern const patterns[],
+                        Helix_ast body_ast) {
+    Theory& th = ctx->theory();
+    Term* body = get_term(of_ctx(ctx), body_ast);
+    if (!body) return nullptr;
+    if (!body->sort()->is_bool_sort()) {
+        ctx->set_error(HELIX_SORT_ERROR, "quantifier body must have sort Bool");
+        return nullptr;
+    }
+    if (num_patterns > 0 && !patterns) {
+        ctx->set_error(HELIX_INVALID_PATTERN, "null patterns array");
+        return nullptr;
+    }
+    if (num_bound == 0) return body;
+    std::vector<TermVariable*> bvars;
+    bvars.reserve(num_bound);
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> smap;
+    for (unsigned i = 0; i < num_bound; ++i) {
+        Term* bt = get_term(of_ctx(ctx), Helix_app_to_ast(of_ctx(ctx), bound[i]));
+        if (!bt) return nullptr;
+        if (smap.count(bt)) {
+            ctx->set_error(HELIX_INVALID_ARG, "duplicate bound variable in quantifier");
+            return nullptr;
+        }
+        std::string nm;
+        if (bt->is_variable()) {
+            nm = std::string(bt->as_var()->name());
+        } else if (bt->is_application() && bt->as_app()->num_params() == 0) {
+            nm = std::string(bt->as_app()->function()->name());
+        } else {
+            ctx->set_error(HELIX_INVALID_ARG, "bound variable in quantifier must be a constant or variable");
+            return nullptr;
+        }
+        TermVariable* tv = th.create_term_variable(nm, bt->sort());
+        bvars.push_back(tv);
+        smap[bt] = tv;
+    }
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> memo;
+    Term* nbody = smap.empty() ? body : subst_term_map(th, body, smap, memo);
+    if (num_patterns > 0) {
+        std::vector<Annotation> anns;
+        anns.reserve(num_patterns);
+        for (unsigned pi = 0; pi < num_patterns; ++pi) {
+            ast_ref* pr = to_ast_ref(patterns[pi]);
+            if (!pr || pr->kind != ast_kind_tag::Pattern) {
+                ctx->set_error(HELIX_INVALID_PATTERN, "invalid pattern handle");
+                return nullptr;
+            }
+            std::vector<Term*> pterms;
+            pterms.reserve(pr->pattern_terms.size());
+            for (Term* pt : pr->pattern_terms) {
+                std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> pmemo;
+                pterms.push_back(subst_term_map(th, pt, smap, pmemo));
+            }
+            Annotation a;
+            a.key = th.intern_string(smtlib::PATTERN);
+            a.value = std::move(pterms);
+            anns.push_back(std::move(a));
+        }
+        nbody = th.annotated_term(anns, nbody);
+    }
+    return th.quantified_formula(quant_kind, bvars, nbody);
+}
+
+bool extract_u64(Helix_context c, Helix_ast a, uint64_t& out) {
+    Term* t = get_term(c, a);
+    if (!t) return false;
+    while (t->is_annotated()) t = t->as_annot()->subterm();
+    if (!t->is_constant()) return false;
+    const auto* ct = t->as_const();
+    if (ct->is_string() || ct->is_finite_field() || !ct->rational().is_integral()) return false;
+    BigInt bi = ct->as_bigint();
+    if (bi.signum() < 0 || !bi.fits_u64()) return false;
+    out = bi.to_u64();
+    return true;
+}
+
+bool extract_i64(Helix_context c, Helix_ast a, int64_t& out) {
+    Term* t = get_term(c, a);
+    if (!t) return false;
+    while (t->is_annotated()) t = t->as_annot()->subterm();
+    if (!t->is_constant()) return false;
+    const auto* ct = t->as_const();
+    if (ct->is_string() || ct->is_finite_field() || !ct->rational().is_integral()) return false;
+    BigInt bi = ct->as_bigint();
+    if (!bi.fits_i64()) return false;
+    out = bi.to_i64();
+    return true;
+}
+
+} // namespace
+
+extern "C" {
+
+// =========================================================================
+// Sorts & Algebraic Datatypes
+// =========================================================================
+
+Helix_sort HELIX_API Helix_mk_uninterpreted_sort(Helix_context c, Helix_symbol s) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!s) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null symbol"); return nullptr; }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Theory& th = ctx->theory();
+        std::string nm = ctx->symbol_name_str(to_sym(s));
+        if (!th.lookup_sort_symbol(nm)) th.declare_sort(nm, 0);
+        return of_sort_ref(ctx->wrap_sort(th.get_sort(nm)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_sort HELIX_API Helix_mk_bool_sort(Helix_context c) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        return of_sort_ref(to_ctx(c)->wrap_sort(to_ctx(c)->theory().bool_sort()));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_sort HELIX_API Helix_mk_int_sort(Helix_context c) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        return of_sort_ref(to_ctx(c)->wrap_sort(to_ctx(c)->theory().int_sort()));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_sort HELIX_API Helix_mk_real_sort(Helix_context c) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        return of_sort_ref(to_ctx(c)->wrap_sort(to_ctx(c)->theory().real_sort()));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_sort HELIX_API Helix_mk_bv_sort(Helix_context c, unsigned sz) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (sz == 0) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "bit-vector width must be > 0"); return nullptr; }
+    HELIX_API_TRY
+        return of_sort_ref(to_ctx(c)->wrap_sort(to_ctx(c)->theory().get_bitvec_sort(sz)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_sort HELIX_API Helix_mk_array_sort(Helix_context c, Helix_sort domain, Helix_sort range) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Sort* ds = get_sort(c, domain);
+        Sort* rs = get_sort(c, range);
+        if (!ds || !rs) return nullptr;
+        return of_sort_ref(to_ctx(c)->wrap_sort(to_ctx(c)->theory().get_array_sort(ds, rs)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_sort HELIX_API Helix_mk_sort_var(Helix_context c, Helix_symbol name, unsigned pos) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!name) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null symbol"); return nullptr; }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        return of_sort_ref(ctx->wrap_sort(ctx->theory().create_sort_variable(ctx->symbol_name_str(to_sym(name)), pos)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_sort HELIX_API Helix_mk_tuple_sort(Helix_context c,
+                                         Helix_symbol mk_tuple_name,
+                                         unsigned num_fields,
+                                         Helix_symbol const field_names[],
+                                         Helix_sort const field_sorts[],
+                                         Helix_func_decl* mk_tuple_decl,
+                                         Helix_func_decl proj_decls[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!mk_tuple_name || (num_fields > 0 && (!field_names || !field_sorts))) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "invalid tuple sort arguments");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Theory& th = ctx->theory();
+        std::string nm = ctx->symbol_name_str(to_sym(mk_tuple_name));
+        Theory::RawCtorDecl cd;
+        cd.name = nm;
+        for (unsigned i = 0; i < num_fields; ++i) {
+            if (!field_names[i]) {
+                to_ctx(c)->set_error(HELIX_INVALID_ARG, "null tuple field name");
+                return nullptr;
+            }
+            Sort* fs = get_sort(c, field_sorts[i]);
+            if (!fs) return nullptr;
+            cd.selectors.push_back(ctx->symbol_name_str(to_sym(field_names[i])));
+            cd.selector_sorts.push_back(fs);
+        }
+        Theory::RawDatatypeDecl dd;
+        dd.name = nm;
+        dd.ctors.push_back(std::move(cd));
+        th.declare_datatypes({dd});
+        Sort* tuple_s = th.get_sort(nm);
+        SortSymbol* ss = tuple_s->symbol();
+        if (mk_tuple_decl) *mk_tuple_decl = of_fun_ref(ctx->wrap_fun(ss->dt_constructors()[0].ctor_sym));
+        if (proj_decls) {
+            for (unsigned i = 0; i < num_fields; ++i) {
+                proj_decls[i] = of_fun_ref(ctx->wrap_fun(ss->dt_constructors()[0].sel_syms[i]));
+            }
+        }
+        return of_sort_ref(ctx->wrap_sort(tuple_s));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_sort HELIX_API Helix_mk_enumeration_sort(Helix_context c,
+                                               Helix_symbol name,
+                                               unsigned n,
+                                               Helix_symbol const enum_names[],
+                                               Helix_func_decl enum_consts[],
+                                               Helix_func_decl enum_testers[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!name || (n > 0 && !enum_names)) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "invalid enumeration sort arguments");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Theory& th = ctx->theory();
+        std::string nm = ctx->symbol_name_str(to_sym(name));
+        Theory::RawDatatypeDecl dd;
+        dd.name = nm;
+        for (unsigned i = 0; i < n; ++i) {
+            if (!enum_names[i]) {
+                to_ctx(c)->set_error(HELIX_INVALID_ARG, "null enum element name");
+                return nullptr;
+            }
+            Theory::RawCtorDecl cd;
+            cd.name = ctx->symbol_name_str(to_sym(enum_names[i]));
+            dd.ctors.push_back(std::move(cd));
+        }
+        th.declare_datatypes({dd});
+        Sort* es = th.get_sort(nm);
+        SortSymbol* ss = es->symbol();
+        for (unsigned i = 0; i < n; ++i) {
+            if (enum_consts) enum_consts[i] = of_fun_ref(ctx->wrap_fun(ss->dt_constructors()[i].ctor_sym));
+            if (enum_testers) enum_testers[i] = of_fun_ref(ctx->wrap_fun(ss->dt_constructors()[i].tester_sym));
+        }
+        return of_sort_ref(ctx->wrap_sort(es));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_constructor HELIX_API Helix_mk_constructor(Helix_context c,
+                                                 Helix_symbol name,
+                                                 Helix_symbol recognizer,
+                                                 unsigned num_fields,
+                                                 Helix_symbol const field_names[],
+                                                 Helix_sort const sorts[],
+                                                 unsigned const sort_refs[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!name || !recognizer || (num_fields > 0 && !field_names)) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "invalid constructor arguments");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        auto cr = std::make_unique<ctor_ref>();
+        cr->name = ctx->symbol_name_str(to_sym(name));
+        cr->recognizer = ctx->symbol_name_str(to_sym(recognizer));
+        cr->field_names.reserve(num_fields);
+        cr->field_sorts.reserve(num_fields);
+        cr->sort_refs.reserve(num_fields);
+        for (unsigned i = 0; i < num_fields; ++i) {
+            if (!field_names[i]) {
+                ctx->set_error(HELIX_INVALID_ARG, "null constructor field name");
+                return nullptr;
+            }
+            cr->field_names.push_back(ctx->symbol_name_str(to_sym(field_names[i])));
+            Sort* fs = nullptr;
+            if (sorts && sorts[i]) {
+                fs = get_sort(c, sorts[i]);
+                if (!fs) return nullptr;
+            }
+            cr->field_sorts.push_back(fs);
+            cr->sort_refs.push_back(sort_refs ? sort_refs[i] : 0);
+        }
+        return of_ctor(cr.release());
+    HELIX_API_CATCH(c, nullptr)
+}
+
+void HELIX_API Helix_del_constructor(Helix_context, Helix_constructor constr) {
+    delete to_ctor(constr);
+}
+
+Helix_constructor_list HELIX_API Helix_mk_constructor_list(Helix_context c,
+                                                           unsigned num_constructors,
+                                                           Helix_constructor const constructors[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_constructors > 0 && !constructors) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "null constructors array");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        auto* cl = new ctor_list_ref();
+        cl->ctors.reserve(num_constructors);
+        for (unsigned i = 0; i < num_constructors; ++i) cl->ctors.push_back(to_ctor(constructors[i]));
+        return of_ctor_list(cl);
+    HELIX_API_CATCH(c, nullptr)
+}
+
+void HELIX_API Helix_del_constructor_list(Helix_context, Helix_constructor_list clist) {
+    delete to_ctor_list(clist);
+}
+
+void HELIX_API Helix_mk_datatypes(Helix_context c,
+                                  unsigned num_sorts,
+                                  Helix_symbol const sort_names[],
+                                  Helix_sort sorts[],
+                                  Helix_constructor_list constructor_lists[]) {
+    HELIX_RESET_ERR(c);
+    if (num_sorts == 0) return;
+    if (!sort_names || !sorts || !constructor_lists) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "null datatypes argument");
+        return;
+    }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Theory& th = ctx->theory();
+        // Validate everything before declaring any datatype symbols in Theory.
+        for (unsigned si = 0; si < num_sorts; ++si) {
+            if (!sort_names[si] || !constructor_lists[si]) {
+                ctx->set_error(HELIX_INVALID_ARG, "null datatype sort name or constructor list");
+                return;
+            }
+            ctor_list_ref* cl = to_ctor_list(constructor_lists[si]);
+            for (ctor_ref* cr : cl->ctors) {
+                if (!cr) {
+                    ctx->set_error(HELIX_INVALID_ARG, "null constructor in constructor list");
+                    return;
+                }
+                for (size_t fi = 0; fi < cr->field_names.size(); ++fi) {
+                    if (!cr->field_sorts[fi] && cr->sort_refs[fi] >= num_sorts) {
+                        ctx->set_error(HELIX_INVALID_ARG, "datatype sort_ref out of bounds");
+                        return;
+                    }
+                }
+            }
+        }
+        std::vector<SortSymbol*> dt_syms;
+        std::vector<std::string> names;
+        dt_syms.reserve(num_sorts);
+        names.reserve(num_sorts);
+        for (unsigned si = 0; si < num_sorts; ++si) {
+            std::string nm = ctx->symbol_name_str(to_sym(sort_names[si]));
+            names.push_back(nm);
+            dt_syms.push_back(th.declare_datatype_symbol(nm, 0));
+        }
+        std::vector<Sort*> dt_sorts;
+        dt_sorts.reserve(num_sorts);
+        for (unsigned si = 0; si < num_sorts; ++si) {
+            dt_sorts.push_back(th.get_sort(names[si]));
+        }
+        for (unsigned si = 0; si < num_sorts; ++si) {
+            ctor_list_ref* cl = to_ctor_list(constructor_lists[si]);
+            std::vector<DataTypeConstructor> ctors;
+            ctors.reserve(cl->ctors.size());
+            for (ctor_ref* cr : cl->ctors) {
+                DataTypeConstructor dc;
+                dc.name = th.intern_string(cr->name);
+                for (size_t fi = 0; fi < cr->field_names.size(); ++fi) {
+                    dc.selectors.push_back(th.intern_string(cr->field_names[fi]));
+                    Sort* fs = cr->field_sorts[fi];
+                    if (!fs) {
+                        unsigned ref = cr->sort_refs[fi];
+                        if (ref >= num_sorts) {
+                            ctx->set_error(HELIX_INVALID_ARG, "datatype sort_ref out of bounds");
+                            return;
+                        }
+                        fs = dt_sorts[ref];
+                    }
+                    dc.selector_sorts.push_back(fs);
+                }
+                ctors.push_back(std::move(dc));
+            }
+            th.register_datatype_constructors(dt_syms[si], {}, ctors);
+            const auto& registered = dt_syms[si]->dt_constructors();
+            for (size_t ci = 0; ci < cl->ctors.size(); ++ci) {
+                cl->ctors[ci]->ctor_sym = registered[ci].ctor_sym;
+                cl->ctors[ci]->tester_sym = registered[ci].tester_sym;
+                cl->ctors[ci]->sel_syms = registered[ci].sel_syms;
+            }
+            sorts[si] = of_sort_ref(ctx->wrap_sort(dt_sorts[si]));
+        }
+    HELIX_API_CATCH_VOID(c)
+}
+
+Helix_sort HELIX_API Helix_mk_datatype(Helix_context c,
+                                       Helix_symbol name,
+                                       unsigned num_constructors,
+                                       Helix_constructor constructors[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Helix_constructor_list cl = Helix_mk_constructor_list(c, num_constructors, constructors);
+        if (!cl) return nullptr;
+        Helix_sort out_sort = nullptr;
+        Helix_mk_datatypes(c, 1, &name, &out_sort, &cl);
+        Helix_del_constructor_list(c, cl);
+        return out_sort;
+    HELIX_API_CATCH(c, nullptr)
+}
+
+void HELIX_API Helix_query_constructor(Helix_context c,
+                                       Helix_constructor constr,
+                                       unsigned num_fields,
+                                       Helix_func_decl* constructor,
+                                       Helix_func_decl* tester,
+                                       Helix_func_decl accessors[]) {
+    HELIX_RESET_ERR(c);
+    ctor_ref* cr = to_ctor(constr);
+    if (!cr || !cr->ctor_sym) {
+        to_ctx(c)->set_error(HELIX_INVALID_USAGE, "constructor has not been registered via mk_datatype(s)");
+        return;
+    }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        if (constructor) *constructor = of_fun_ref(ctx->wrap_fun(cr->ctor_sym));
+        if (tester) *tester = of_fun_ref(ctx->wrap_fun(cr->tester_sym));
+        if (accessors) {
+            for (unsigned i = 0; i < num_fields && i < cr->sel_syms.size(); ++i) {
+                accessors[i] = of_fun_ref(ctx->wrap_fun(cr->sel_syms[i]));
+            }
+        }
+    HELIX_API_CATCH_VOID(c)
+}
+
+Helix_sort_kind HELIX_API Helix_get_sort_kind(Helix_context c, Helix_sort t) {
+    HELIX_RESET_ERR_RET(c, HELIX_UNKNOWN_SORT);
+    Sort* s = get_sort(c, t);
+    if (!s) return HELIX_UNKNOWN_SORT;
+    Sort* rs = s->real_sort();
+    if (rs->is_bool_sort()) return HELIX_BOOL_SORT;
+    if (rs->is_int_sort()) return HELIX_INT_SORT;
+    if (rs->is_real_sort()) return HELIX_REAL_SORT;
+    if (rs->is_bitvec_sort()) return HELIX_BV_SORT;
+    if (rs->is_array_sort()) return HELIX_ARRAY_SORT;
+    if (rs->is_datatype_sort()) return HELIX_DATATYPE_SORT;
+    if (rs->is_finite_field_sort()) return HELIX_FINITE_FIELD_SORT;
+    if (rs->symbol()->is_sort_variable()) return HELIX_TYPE_VAR;
+    return HELIX_UNINTERPRETED_SORT;
+}
+
+Helix_symbol HELIX_API Helix_get_sort_name(Helix_context c, Helix_sort d) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    Sort* s = get_sort(c, d);
+    if (!s) return nullptr;
+    HELIX_API_TRY
+        return of_sym(to_ctx(c)->mk_string_symbol(s->name()));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+unsigned HELIX_API Helix_get_bv_sort_size(Helix_context c, Helix_sort t) {
+    HELIX_RESET_ERR_RET(c, 0);
+    Sort* s = get_sort(c, t);
+    if (!s || !s->is_bitvec_sort()) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "sort is not a BitVec sort");
+        return 0;
+    }
+    return s->bitvec_width();
+}
+
+Helix_sort HELIX_API Helix_get_array_sort_domain(Helix_context c, Helix_sort t) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    Sort* s = get_sort(c, t);
+    if (!s || !s->is_array_sort()) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "sort is not an Array sort");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        return of_sort_ref(to_ctx(c)->wrap_sort(s->real_sort()->args()[0]));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_sort HELIX_API Helix_get_array_sort_range(Helix_context c, Helix_sort t) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    Sort* s = get_sort(c, t);
+    if (!s || !s->is_array_sort()) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "sort is not an Array sort");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        return of_sort_ref(to_ctx(c)->wrap_sort(s->real_sort()->args()[1]));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+bool HELIX_API Helix_is_eq_sort(Helix_context c, Helix_sort s1, Helix_sort s2) {
+    HELIX_RESET_ERR_RET(c, false);
+    Sort* a = get_sort(c, s1);
+    Sort* b = get_sort(c, s2);
+    if (!a || !b) return false;
+    return a->equals_sort(b);
+}
+
+Helix_string HELIX_API Helix_sort_to_string(Helix_context c, Helix_sort s) {
+    HELIX_RESET_ERR_RET(c, "");
+    Sort* sr = get_sort(c, s);
+    if (!sr) return "";
+    HELIX_API_TRY
+        return to_ctx(c)->mk_external_string(sr->to_string());
+    HELIX_API_CATCH(c, "")
+}
+
+Helix_ast HELIX_API Helix_sort_to_ast(Helix_context c, Helix_sort s) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!get_sort(c, s)) return nullptr;
+    return of_ast_ref(to_ast_ref(s));
+}
+
+Helix_sort HELIX_API Helix_to_sort(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!a || to_ast_ref(a)->kind != ast_kind_tag::Sort) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "AST is not a sort");
+        return nullptr;
+    }
+    return of_sort_ref(to_ast_ref(a));
+}
+
+// =========================================================================
+// Declarations, Constants & Applications
+// =========================================================================
+
+Helix_func_decl HELIX_API Helix_mk_func_decl(Helix_context c, Helix_symbol s,
+                                             unsigned domain_size,
+                                             Helix_sort const domain[],
+                                             Helix_sort range) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!s || (domain_size > 0 && !domain)) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "invalid func_decl arguments");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Theory& th = ctx->theory();
+        std::vector<Sort*> ps;
+        ps.reserve(domain_size);
+        for (unsigned i = 0; i < domain_size; ++i) {
+            Sort* ds = get_sort(c, domain[i]);
+            if (!ds) return nullptr;
+            ps.push_back(ds);
+        }
+        Sort* rs = get_sort(c, range);
+        if (!rs) return nullptr;
+        std::string nm = ctx->symbol_name_str(to_sym(s));
+        FunctionSymbol* existing = th.lookup_declared_fun(nm);
+        if (existing && existing->matches_signature(nm, {}, ps, rs)) {
+            return of_fun_ref(ctx->wrap_fun(existing));
+        }
+        FunctionSymbol* f = th.declare_fun(nm, ps, rs);
+        return of_fun_ref(ctx->wrap_fun(f));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_app(Helix_context c, Helix_func_decl d,
+                                 unsigned num_args, Helix_ast const args[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_args > 0 && !args) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null args"); return nullptr; }
+    HELIX_API_TRY
+        FunctionSymbol* f = get_fun(c, d);
+        if (!f) return nullptr;
+        std::vector<Term*> ts;
+        ts.reserve(num_args);
+        for (unsigned i = 0; i < num_args; ++i) {
+            Term* t = get_term(c, args[i]);
+            if (!t) return nullptr;
+            ts.push_back(t);
+        }
+        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().term(f, ts)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_const(Helix_context c, Helix_symbol s, Helix_sort ty) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Helix_func_decl f = Helix_mk_func_decl(c, s, 0, nullptr, ty);
+        if (!f) return nullptr;
+        return Helix_mk_app(c, f, 0, nullptr);
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_func_decl HELIX_API Helix_mk_fresh_func_decl(Helix_context c, Helix_string prefix,
+                                                   unsigned domain_size,
+                                                   Helix_sort const domain[],
+                                                   Helix_sort range) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (domain_size > 0 && !domain) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null domain"); return nullptr; }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Theory& th = ctx->theory();
+        std::string nm = std::string(prefix ? prefix : "k") + "!" + std::to_string(ctx->next_fresh_id());
+        while (th.lookup_declared_fun(nm)) {
+            nm = std::string(prefix ? prefix : "k") + "!" + std::to_string(ctx->next_fresh_id());
+        }
+        std::vector<Sort*> ps;
+        ps.reserve(domain_size);
+        for (unsigned i = 0; i < domain_size; ++i) {
+            Sort* ds = get_sort(c, domain[i]);
+            if (!ds) return nullptr;
+            ps.push_back(ds);
+        }
+        Sort* rs = get_sort(c, range);
+        if (!rs) return nullptr;
+        return of_fun_ref(ctx->wrap_fun(th.declare_fun(nm, ps, rs)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_fresh_const(Helix_context c, Helix_string prefix, Helix_sort ty) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Helix_func_decl f = Helix_mk_fresh_func_decl(c, prefix, 0, nullptr, ty);
+        if (!f) return nullptr;
+        return Helix_mk_app(c, f, 0, nullptr);
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_symbol HELIX_API Helix_get_decl_name(Helix_context c, Helix_func_decl d) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    FunctionSymbol* f = get_fun(c, d);
+    if (!f) return nullptr;
+    HELIX_API_TRY
+        return of_sym(to_ctx(c)->mk_string_symbol(f->name()));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_decl_kind HELIX_API Helix_get_decl_kind(Helix_context c, Helix_func_decl d) {
+    HELIX_RESET_ERR_RET(c, HELIX_OP_INTERNAL);
+    FunctionSymbol* f = get_fun(c, d);
+    if (!f) return HELIX_OP_INTERNAL;
+    return classify_decl(f);
+}
+
+unsigned HELIX_API Helix_get_arity(Helix_context c, Helix_func_decl d) {
+    HELIX_RESET_ERR_RET(c, 0);
+    FunctionSymbol* f = get_fun(c, d);
+    return f ? f->num_params() : 0;
+}
+
+Helix_sort HELIX_API Helix_get_domain(Helix_context c, Helix_func_decl d, unsigned i) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    FunctionSymbol* f = get_fun(c, d);
+    if (!f) return nullptr;
+    if (i >= f->num_params()) {
+        to_ctx(c)->set_error(HELIX_IOB, "domain index out of bounds");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        return of_sort_ref(to_ctx(c)->wrap_sort(f->param_sorts()[i]));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_sort HELIX_API Helix_get_range(Helix_context c, Helix_func_decl d) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    FunctionSymbol* f = get_fun(c, d);
+    if (!f) return nullptr;
+    HELIX_API_TRY
+        return of_sort_ref(to_ctx(c)->wrap_sort(f->return_sort()));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+bool HELIX_API Helix_is_eq_func_decl(Helix_context c, Helix_func_decl f1, Helix_func_decl f2) {
+    HELIX_RESET_ERR_RET(c, false);
+    FunctionSymbol* a = get_fun(c, f1);
+    FunctionSymbol* b = get_fun(c, f2);
+    return a && b && a == b;
+}
+
+Helix_string HELIX_API Helix_func_decl_to_string(Helix_context c, Helix_func_decl d) {
+    HELIX_RESET_ERR_RET(c, "");
+    FunctionSymbol* f = get_fun(c, d);
+    if (!f) return "";
+    HELIX_API_TRY
+        return to_ctx(c)->mk_external_string(f->to_string());
+    HELIX_API_CATCH(c, "")
+}
+
+Helix_ast HELIX_API Helix_func_decl_to_ast(Helix_context c, Helix_func_decl d) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!get_fun(c, d)) return nullptr;
+    return of_ast_ref(to_ast_ref(d));
+}
+
+Helix_func_decl HELIX_API Helix_to_func_decl(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!a || to_ast_ref(a)->kind != ast_kind_tag::FuncDecl) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "AST is not a func_decl");
+        return nullptr;
+    }
+    return of_fun_ref(to_ast_ref(a));
+}
+
+// =========================================================================
+// Propositional Logic & Equality
+// =========================================================================
+
+Helix_ast HELIX_API Helix_mk_true(Helix_context c) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().true_term()));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_false(Helix_context c) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().false_term()));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_eq(Helix_context c, Helix_ast l, Helix_ast r) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* a = get_term(c, l);
+        Term* b = get_term(c, r);
+        if (!a || !b) return nullptr;
+        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().mk_eq(a, b)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_distinct(Helix_context c, unsigned num_args, Helix_ast const args[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_args == 0) return Helix_mk_true(c);
+    if (!args) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null args array"); return nullptr; }
+    if (num_args == 1) {
+        return get_term(c, args[0]) ? Helix_mk_true(c) : nullptr;
+    }
+    return mk_nary_term(c, smtlib::DISTINCT, num_args, args);
+}
+
+Helix_ast HELIX_API Helix_mk_not(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* t = get_term(c, a);
+        if (!t) return nullptr;
+        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().mk_not(t)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_ite(Helix_context c, Helix_ast t1, Helix_ast t2, Helix_ast t3) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* a = get_term(c, t1);
+        Term* b = get_term(c, t2);
+        Term* d = get_term(c, t3);
+        if (!a || !b || !d) return nullptr;
+        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().mk_ite(a, b, d)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_iff(Helix_context c, Helix_ast t1, Helix_ast t2) {
+    return Helix_mk_eq(c, t1, t2);
+}
+
+Helix_ast HELIX_API Helix_mk_implies(Helix_context c, Helix_ast t1, Helix_ast t2) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* a = get_term(c, t1);
+        Term* b = get_term(c, t2);
+        if (!a || !b) return nullptr;
+        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().mk_implies(a, b)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_xor(Helix_context c, Helix_ast t1, Helix_ast t2) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* a = get_term(c, t1);
+        Term* b = get_term(c, t2);
+        if (!a || !b) return nullptr;
+        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().mk_xor(a, b)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_and(Helix_context c, unsigned num_args, Helix_ast const args[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_args == 0) return Helix_mk_true(c);
+    if (!args) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null args"); return nullptr; }
+    HELIX_API_TRY
+        std::vector<Term*> ts;
+        ts.reserve(num_args);
+        for (unsigned i = 0; i < num_args; ++i) {
+            Term* t = get_term(c, args[i]);
+            if (!t) return nullptr;
+            ts.push_back(t);
+        }
+        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().mk_and(ts)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_or(Helix_context c, unsigned num_args, Helix_ast const args[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_args == 0) return Helix_mk_false(c);
+    if (!args) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null args"); return nullptr; }
+    HELIX_API_TRY
+        std::vector<Term*> ts;
+        ts.reserve(num_args);
+        for (unsigned i = 0; i < num_args; ++i) {
+            Term* t = get_term(c, args[i]);
+            if (!t) return nullptr;
+            ts.push_back(t);
+        }
+        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().mk_or(ts)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+// =========================================================================
+// Arithmetic
+// =========================================================================
+
+Helix_ast HELIX_API Helix_mk_add(Helix_context c, unsigned num_args, Helix_ast const args[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_args == 0) return Helix_mk_int(c, 0, Helix_mk_int_sort(c));
+    if (num_args == 1) {
+        if (!args) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null args array"); return nullptr; }
+        Term* t = get_term(c, args[0]);
+        return t ? of_ast_ref(to_ctx(c)->wrap_term(t)) : nullptr;
+    }
+    return mk_nary_term(c, smtlib::PLUS, num_args, args);
+}
+
+Helix_ast HELIX_API Helix_mk_mul(Helix_context c, unsigned num_args, Helix_ast const args[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_args == 0) return Helix_mk_int(c, 1, Helix_mk_int_sort(c));
+    if (num_args == 1) {
+        if (!args) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null args array"); return nullptr; }
+        Term* t = get_term(c, args[0]);
+        return t ? of_ast_ref(to_ctx(c)->wrap_term(t)) : nullptr;
+    }
+    return mk_nary_term(c, smtlib::MUL, num_args, args);
+}
+
+Helix_ast HELIX_API Helix_mk_sub(Helix_context c, unsigned num_args, Helix_ast const args[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_args == 0 || !args) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "sub requires at least one argument");
+        return nullptr;
+    }
+    if (num_args == 1) {
+        Term* t = get_term(c, args[0]);
+        return t ? of_ast_ref(to_ctx(c)->wrap_term(t)) : nullptr;
+    }
+    return mk_nary_term(c, smtlib::MINUS, num_args, args);
+}
+
+Helix_ast HELIX_API Helix_mk_unary_minus(Helix_context c, Helix_ast arg) {
+    return mk_unary_term(c, smtlib::MINUS, arg);
+}
+
+Helix_ast HELIX_API Helix_mk_div(Helix_context c, Helix_ast arg1, Helix_ast arg2) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* a = get_term(c, arg1);
+        Term* b = get_term(c, arg2);
+        if (!a || !b) return nullptr;
+        const char* op = (a->sort()->is_real_sort() || b->sort()->is_real_sort())
+                             ? smtlib::DIVIDE
+                             : smtlib::DIV;
+        Term* args[2] = {a, b};
+        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().term(op, args)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_mod(Helix_context c, Helix_ast arg1, Helix_ast arg2) {
+    return mk_binary_term(c, smtlib::MOD, arg1, arg2);
+}
+
+Helix_ast HELIX_API Helix_mk_abs(Helix_context c, Helix_ast arg) {
+    return mk_unary_term(c, smtlib::ABS, arg);
+}
+
+Helix_ast HELIX_API Helix_mk_divisible(Helix_context c, Helix_ast arg, unsigned k) {
+    return mk_indexed_unary_bv(c, smtlib::DIVISIBLE, k, arg);
+}
+
+Helix_ast HELIX_API Helix_mk_lt(Helix_context c, Helix_ast t1, Helix_ast t2) {
+    return mk_binary_term(c, smtlib::LT, t1, t2);
+}
+
+Helix_ast HELIX_API Helix_mk_le(Helix_context c, Helix_ast t1, Helix_ast t2) {
+    return mk_binary_term(c, smtlib::LEQ, t1, t2);
+}
+
+Helix_ast HELIX_API Helix_mk_gt(Helix_context c, Helix_ast t1, Helix_ast t2) {
+    return mk_binary_term(c, smtlib::GT, t1, t2);
+}
+
+Helix_ast HELIX_API Helix_mk_ge(Helix_context c, Helix_ast t1, Helix_ast t2) {
+    return mk_binary_term(c, smtlib::GEQ, t1, t2);
+}
+
+Helix_ast HELIX_API Helix_mk_int2real(Helix_context c, Helix_ast t1) {
+    return mk_unary_term(c, smtlib::TO_REAL, t1);
+}
+
+Helix_ast HELIX_API Helix_mk_real2int(Helix_context c, Helix_ast t1) {
+    return mk_unary_term(c, smtlib::TO_INT, t1);
+}
+
+Helix_ast HELIX_API Helix_mk_is_int(Helix_context c, Helix_ast t1) {
+    return mk_unary_term(c, smtlib::IS_INT, t1);
+}
+
+// =========================================================================
+// Bit-Vectors
+// =========================================================================
+
+Helix_ast HELIX_API Helix_mk_bvnot(Helix_context c, Helix_ast t1) { return mk_unary_term(c, smtlib::BVNOT, t1); }
+Helix_ast HELIX_API Helix_mk_bvand(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVAND, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvor(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVOR, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvxor(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVXOR, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvnand(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVNAND, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvnor(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVNOR, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvxnor(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVXNOR, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvneg(Helix_context c, Helix_ast t1) { return mk_unary_term(c, smtlib::BVNEG, t1); }
+Helix_ast HELIX_API Helix_mk_bvadd(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVADD, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvsub(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVSUB, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvmul(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVMUL, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvudiv(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVUDIV, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvsdiv(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVSDIV, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvurem(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVUREM, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvsrem(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVSREM, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvsmod(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVSMOD, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvult(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVULT, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvslt(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVSLT, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvule(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVULE, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvsle(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVSLE, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvuge(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVUGE, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvsge(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVSGE, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvugt(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVUGT, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvsgt(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVSGT, t1, t2); }
+Helix_ast HELIX_API Helix_mk_concat(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::CONCAT, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvshl(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVSHL, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvlshr(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVLSHR, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvashr(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVASHR, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvcomp(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVCOMP, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvnego(Helix_context c, Helix_ast t1) { return mk_unary_term(c, smtlib::BVNEGO, t1); }
+Helix_ast HELIX_API Helix_mk_bvuaddo(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVUADDO, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvsaddo(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVSADDO, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvusubo(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVUSUBO, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvssubo(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVSSUBO, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvumulo(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVUMULO, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvsmulo(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVSMULO, t1, t2); }
+Helix_ast HELIX_API Helix_mk_bvsdivo(Helix_context c, Helix_ast t1, Helix_ast t2) { return mk_binary_term(c, smtlib::BVSDIVO, t1, t2); }
+
+Helix_ast HELIX_API Helix_mk_extract(Helix_context c, unsigned high, unsigned low, Helix_ast t1) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* t = get_term(c, t1);
+        if (!t) return nullptr;
+        Theory& th = to_ctx(c)->theory();
+        std::string sh = std::to_string(high);
+        std::string sl = std::to_string(low);
+        std::string_view idxs[2] = {sh, sl};
+        Term* args[1] = {t};
+        Sort* ps[1] = {t->sort()};
+        FunctionSymbol* fs = th.get_function_with_result(smtlib::EXTRACT, idxs, nullptr, ps);
+        if (!fs) {
+            to_ctx(c)->set_error(HELIX_SORT_ERROR, "invalid extract bounds or sort");
+            return nullptr;
+        }
+        return of_ast_ref(to_ctx(c)->wrap_term(th.term(fs, args)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_sign_ext(Helix_context c, unsigned i, Helix_ast t1) {
+    return mk_indexed_unary_bv(c, smtlib::SIGN_EXTEND, i, t1);
+}
+
+Helix_ast HELIX_API Helix_mk_zero_ext(Helix_context c, unsigned i, Helix_ast t1) {
+    return mk_indexed_unary_bv(c, smtlib::ZERO_EXTEND, i, t1);
+}
+
+Helix_ast HELIX_API Helix_mk_repeat(Helix_context c, unsigned i, Helix_ast t1) {
+    return mk_indexed_unary_bv(c, smtlib::REPEAT, i, t1);
+}
+
+Helix_ast HELIX_API Helix_mk_rotate_left(Helix_context c, unsigned i, Helix_ast t1) {
+    return mk_indexed_unary_bv(c, smtlib::ROTATE_LEFT, i, t1);
+}
+
+Helix_ast HELIX_API Helix_mk_rotate_right(Helix_context c, unsigned i, Helix_ast t1) {
+    return mk_indexed_unary_bv(c, smtlib::ROTATE_RIGHT, i, t1);
+}
+
+Helix_ast HELIX_API Helix_mk_bv2int(Helix_context c, Helix_ast t1, bool is_signed) {
+    return mk_unary_term(c, is_signed ? smtlib::SBV_TO_INT : smtlib::UBV_TO_INT, t1);
+}
+
+Helix_ast HELIX_API Helix_mk_int2bv(Helix_context c, unsigned n, Helix_ast t1) {
+    return mk_indexed_unary_bv(c, smtlib::INT_TO_BV, n, t1);
+}
+
+// =========================================================================
+// Arrays
+// =========================================================================
+
+Helix_ast HELIX_API Helix_mk_select(Helix_context c, Helix_ast a, Helix_ast i) {
+    return mk_binary_term(c, smtlib::SELECT, a, i);
+}
+
+Helix_ast HELIX_API Helix_mk_store(Helix_context c, Helix_ast a, Helix_ast i, Helix_ast v) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* ta = get_term(c, a);
+        Term* ti = get_term(c, i);
+        Term* tv = get_term(c, v);
+        if (!ta || !ti || !tv) return nullptr;
+        Term* args[3] = {ta, ti, tv};
+        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().term(smtlib::STORE, args)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_const_array(Helix_context c, Helix_sort domain, Helix_ast v) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Sort* dom = get_sort(c, domain);
+        Term* val = get_term(c, v);
+        if (!dom || !val) return nullptr;
+        Theory& th = to_ctx(c)->theory();
+        Sort* arr_s = th.get_array_sort(dom, val->sort());
+        FunctionSymbol* fs = th.get_const_array_fun(arr_s);
+        return of_ast_ref(to_ctx(c)->wrap_term(th.term(fs, val)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_array_ext(Helix_context c, Helix_ast t1, Helix_ast t2) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* a = get_term(c, t1);
+        Term* b = get_term(c, t2);
+        if (!a || !b) return nullptr;
+        Theory& th = to_ctx(c)->theory();
+        FunctionSymbol* df = th.get_diff_fun(a->sort());
+        return of_ast_ref(to_ctx(c)->wrap_term(th.term(df, a, b)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+// =========================================================================
+// Numerals & Value Inspection
+// =========================================================================
+
+Helix_ast HELIX_API Helix_mk_numeral(Helix_context c, Helix_string numeral, Helix_sort ty) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!numeral) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null numeral string"); return nullptr; }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Theory& th = ctx->theory();
+        Sort* s = get_sort(c, ty);
+        if (!s) return nullptr;
+        std::string_view sv(numeral);
+        if (sv.empty()) {
+            ctx->set_error(HELIX_INVALID_ARG, "empty numeral string");
+            return nullptr;
+        }
+        if (s->is_bitvec_sort()) {
+            bool neg = sv[0] == '-';
+            BigInt bi(neg ? sv.substr(1) : sv);
+            if (neg) bi = -bi;
+            return of_ast_ref(ctx->wrap_term(th.bitvec_const(bi, s->bitvec_width())));
+        }
+        if (s->is_real_sort()) {
+            if (sv == "inf" || sv == "-inf" || sv == "nan") {
+                ctx->set_error(HELIX_INVALID_ARG, "non-finite real numeral is not allowed");
+                return nullptr;
+            }
+            Rational r = Rational::from_string(sv);
+            return of_ast_ref(ctx->wrap_term(th.constant(r, s)));
+        }
+        if (s->is_int_sort()) {
+            bool neg = sv[0] == '-';
+            BigInt bi(neg ? sv.substr(1) : sv);
+            if (neg) bi = -bi;
+            return of_ast_ref(ctx->wrap_term(th.numeral(bi, s)));
+        }
+        ctx->set_error(HELIX_SORT_ERROR, "unsupported sort for numeral");
+        return nullptr;
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_real(Helix_context c, int num, int den) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (den == 0) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "zero denominator"); return nullptr; }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Theory& th = ctx->theory();
+        return of_ast_ref(ctx->wrap_term(th.constant(Rational::value_of(num, den), th.real_sort())));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_int(Helix_context c, int v, Helix_sort ty) {
+    return Helix_mk_int64(c, static_cast<int64_t>(v), ty);
+}
+
+Helix_ast HELIX_API Helix_mk_unsigned_int(Helix_context c, unsigned v, Helix_sort ty) {
+    return Helix_mk_unsigned_int64(c, static_cast<uint64_t>(v), ty);
+}
+
+Helix_ast HELIX_API Helix_mk_int64(Helix_context c, int64_t v, Helix_sort ty) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Theory& th = ctx->theory();
+        Sort* s = get_sort(c, ty);
+        if (!s) return nullptr;
+        if (s->is_bitvec_sort()) {
+            return of_ast_ref(ctx->wrap_term(th.bitvec_const(BigInt(v), s->bitvec_width())));
+        }
+        if (s->is_int_sort()) {
+            return of_ast_ref(ctx->wrap_term(th.numeral(v, s)));
+        }
+        if (s->is_real_sort()) {
+            return of_ast_ref(ctx->wrap_term(th.constant(Rational::value_of(v, 1), s)));
+        }
+        ctx->set_error(HELIX_SORT_ERROR, "unsupported sort for int64 numeral");
+        return nullptr;
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_unsigned_int64(Helix_context c, uint64_t v, Helix_sort ty) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Theory& th = ctx->theory();
+        Sort* s = get_sort(c, ty);
+        if (!s) return nullptr;
+        BigInt bi(v);
+        if (s->is_bitvec_sort()) {
+            return of_ast_ref(ctx->wrap_term(th.bitvec_const(bi, s->bitvec_width())));
+        }
+        if (s->is_int_sort()) {
+            return of_ast_ref(ctx->wrap_term(th.numeral(bi, s)));
+        }
+        if (s->is_real_sort()) {
+            return of_ast_ref(ctx->wrap_term(th.constant(Rational::value_of(bi), s)));
+        }
+        ctx->set_error(HELIX_SORT_ERROR, "unsupported sort for uint64 numeral");
+        return nullptr;
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_bv_numeral(Helix_context c, unsigned sz, bool const* bits) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (sz == 0 || !bits) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "invalid bv numeral bits"); return nullptr; }
+    HELIX_API_TRY
+        BigInt val(0);
+        // Z3 convention: bits[0] is least significant bit.
+        for (unsigned i = sz; i > 0; --i) {
+            val = val << 1;
+            if (bits[i - 1]) val += BigInt(1);
+        }
+        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->theory().bitvec_const(val, sz)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_string HELIX_API Helix_get_numeral_string(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, "");
+    HELIX_API_TRY
+        Term* t = get_term(c, a);
+        if (!t) return "";
+        while (t->is_annotated()) t = t->as_annot()->subterm();
+        if (!t->is_constant()) {
+            to_ctx(c)->set_error(HELIX_INVALID_ARG, "AST is not a numeral");
+            return "";
+        }
+        auto* ct = t->as_const();
+        if (ct->is_string()) {
+            to_ctx(c)->set_error(HELIX_INVALID_ARG, "AST is not a numeral");
+            return "";
+        }
+        if (ct->is_bitvec() || ct->is_finite_field()) return to_ctx(c)->mk_external_string(ct->as_bigint().to_string());
+        return to_ctx(c)->mk_external_string(ct->rational().to_string());
+    HELIX_API_CATCH(c, "")
+}
+
+bool HELIX_API Helix_get_numeral_int(Helix_context c, Helix_ast a, int* i) {
+    HELIX_RESET_ERR_RET(c, false);
+    if (!i) return false;
+    int64_t v = 0;
+    if (!extract_i64(c, a, v)) return false;
+    if (v < INT_MIN || v > INT_MAX) return false;
+    *i = static_cast<int>(v);
+    return true;
+}
+
+bool HELIX_API Helix_get_numeral_uint(Helix_context c, Helix_ast a, unsigned* u) {
+    HELIX_RESET_ERR_RET(c, false);
+    if (!u) return false;
+    uint64_t v = 0;
+    if (!extract_u64(c, a, v)) return false;
+    if (v > UINT_MAX) return false;
+    *u = static_cast<unsigned>(v);
+    return true;
+}
+
+bool HELIX_API Helix_get_numeral_int64(Helix_context c, Helix_ast a, int64_t* i) {
+    HELIX_RESET_ERR_RET(c, false);
+    if (!i) return false;
+    return extract_i64(c, a, *i);
+}
+
+bool HELIX_API Helix_get_numeral_uint64(Helix_context c, Helix_ast a, uint64_t* u) {
+    HELIX_RESET_ERR_RET(c, false);
+    if (!u) return false;
+    return extract_u64(c, a, *u);
+}
+
+Helix_ast HELIX_API Helix_get_numerator(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* t = get_term(c, a);
+        if (!t) return nullptr;
+        while (t->is_annotated()) t = t->as_annot()->subterm();
+        if (!t->is_constant() || t->as_const()->is_string()) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "AST is not a numeral"); return nullptr; }
+        Theory& th = to_ctx(c)->theory();
+        return of_ast_ref(to_ctx(c)->wrap_term(th.numeral(t->as_const()->rational().numerator(), th.int_sort())));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_get_denominator(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* t = get_term(c, a);
+        if (!t) return nullptr;
+        while (t->is_annotated()) t = t->as_annot()->subterm();
+        if (!t->is_constant() || t->as_const()->is_string()) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "AST is not a numeral"); return nullptr; }
+        Theory& th = to_ctx(c)->theory();
+        return of_ast_ref(to_ctx(c)->wrap_term(th.numeral(t->as_const()->rational().denominator(), th.int_sort())));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_lbool HELIX_API Helix_get_bool_value(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, HELIX_L_UNDEF);
+    Term* t = get_term(c, a);
+    if (!t) return HELIX_L_UNDEF;
+    while (t->is_annotated()) t = t->as_annot()->subterm();
+    Theory& th = to_ctx(c)->theory();
+    if (t == th.true_term()) return HELIX_L_TRUE;
+    if (t == th.false_term()) return HELIX_L_FALSE;
+    return HELIX_L_UNDEF;
+}
+
+bool HELIX_API Helix_is_numeral_ast(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, false);
+    if (!a || to_ast_ref(a)->kind != ast_kind_tag::Term) return false;
+    Term* t = to_ast_ref(a)->term;
+    while (t && t->is_annotated()) t = t->as_annot()->subterm();
+    return t && t->is_constant();
+}
+
+bool HELIX_API Helix_is_app(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, false);
+    if (!a || to_ast_ref(a)->kind != ast_kind_tag::Term) return false;
+    return to_ast_ref(a)->term->is_application();
+}
+
+bool HELIX_API Helix_is_eq_ast(Helix_context c, Helix_ast t1, Helix_ast t2) {
+    HELIX_RESET_ERR_RET(c, false);
+    if (t1 == t2) return true;
+    if (!t1 || !t2) return false;
+    ast_ref* r1 = to_ast_ref(t1);
+    ast_ref* r2 = to_ast_ref(t2);
+    if (r1->kind != r2->kind) return false;
+    if (r1->kind == ast_kind_tag::Term) return r1->term == r2->term;
+    if (r1->kind == ast_kind_tag::Sort) return r1->sort == r2->sort;
+    if (r1->kind == ast_kind_tag::FuncDecl) return r1->fun == r2->fun;
+    return r1->pattern_terms == r2->pattern_terms;
+}
+
+// =========================================================================
+// Quantifiers, Patterns & Bound Variables
+// =========================================================================
+
+Helix_ast HELIX_API Helix_mk_bound(Helix_context c, unsigned index, Helix_sort ty) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Sort* s = get_sort(c, ty);
+        if (!s) return nullptr;
+        return of_ast_ref(to_ctx(c)->wrap_term(to_ctx(c)->mk_bound_var(index, s)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_pattern HELIX_API Helix_mk_pattern(Helix_context c, unsigned num_patterns,
+                                         Helix_ast const terms[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_patterns == 0 || !terms) {
+        to_ctx(c)->set_error(HELIX_INVALID_PATTERN, "pattern must have at least one term");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        std::vector<Term*> pts;
+        pts.reserve(num_patterns);
+        for (unsigned i = 0; i < num_patterns; ++i) {
+            Term* t = get_term(c, terms[i]);
+            if (!t) return nullptr;
+            pts.push_back(t);
+        }
+        return of_pat_ref(to_ctx(c)->wrap_pattern(std::move(pts)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_forall(Helix_context c, unsigned /*weight*/,
+                                    unsigned num_patterns, Helix_pattern const patterns[],
+                                    unsigned num_decls, Helix_sort const sorts[],
+                                    Helix_symbol const decl_names[], Helix_ast body) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_decls > 0 && (!sorts || !decl_names)) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "null sorts or decl_names");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        Term* q = build_quant_debruijn(to_ctx(c), QuantifiedFormula::FORALL,
+                                       num_patterns, patterns, num_decls, sorts, decl_names, body);
+        return q ? of_ast_ref(to_ctx(c)->wrap_term(q)) : nullptr;
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_exists(Helix_context c, unsigned /*weight*/,
+                                    unsigned num_patterns, Helix_pattern const patterns[],
+                                    unsigned num_decls, Helix_sort const sorts[],
+                                    Helix_symbol const decl_names[], Helix_ast body) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_decls > 0 && (!sorts || !decl_names)) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "null sorts or decl_names");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        Term* q = build_quant_debruijn(to_ctx(c), QuantifiedFormula::EXISTS,
+                                       num_patterns, patterns, num_decls, sorts, decl_names, body);
+        return q ? of_ast_ref(to_ctx(c)->wrap_term(q)) : nullptr;
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_forall_const(Helix_context c, unsigned /*weight*/,
+                                          unsigned num_bound, Helix_app const bound[],
+                                          unsigned num_patterns, Helix_pattern const patterns[],
+                                          Helix_ast body) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_bound > 0 && !bound) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null bound"); return nullptr; }
+    HELIX_API_TRY
+        Term* q = build_quant_const(to_ctx(c), QuantifiedFormula::FORALL,
+                                    num_bound, bound, num_patterns, patterns, body);
+        return q ? of_ast_ref(to_ctx(c)->wrap_term(q)) : nullptr;
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_exists_const(Helix_context c, unsigned /*weight*/,
+                                          unsigned num_bound, Helix_app const bound[],
+                                          unsigned num_patterns, Helix_pattern const patterns[],
+                                          Helix_ast body) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_bound > 0 && !bound) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null bound"); return nullptr; }
+    HELIX_API_TRY
+        Term* q = build_quant_const(to_ctx(c), QuantifiedFormula::EXISTS,
+                                    num_bound, bound, num_patterns, patterns, body);
+        return q ? of_ast_ref(to_ctx(c)->wrap_term(q)) : nullptr;
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_pattern_to_ast(Helix_context c, Helix_pattern p) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!p || to_ast_ref(p)->kind != ast_kind_tag::Pattern) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "invalid pattern");
+        return nullptr;
+    }
+    return of_ast_ref(to_ast_ref(p));
+}
+
+// =========================================================================
+// AST Inspection, Substitution, Simplification & Printing
+// =========================================================================
+
+Helix_ast_kind HELIX_API Helix_get_ast_kind(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, HELIX_UNKNOWN_AST);
+    if (!a) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null ast"); return HELIX_UNKNOWN_AST; }
+    ast_ref* r = to_ast_ref(a);
+    if (r->kind == ast_kind_tag::Sort) return HELIX_SORT_AST;
+    if (r->kind == ast_kind_tag::FuncDecl) return HELIX_FUNC_DECL_AST;
+    if (r->kind != ast_kind_tag::Term || !r->term) return HELIX_UNKNOWN_AST;
+    switch (r->term->kind()) {
+        case TermKind::Constant: return HELIX_NUMERAL_AST;
+        case TermKind::Application: return HELIX_APP_AST;
+        case TermKind::Variable: return HELIX_VAR_AST;
+        case TermKind::Quantified: return HELIX_QUANTIFIER_AST;
+        case TermKind::Let: return HELIX_LET_AST;
+        case TermKind::Annotated: return HELIX_ANNOTATED_AST;
+        default: return HELIX_UNKNOWN_AST;
+    }
+}
+
+unsigned HELIX_API Helix_get_ast_id(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, 0);
+    if (!a) return 0;
+    ast_ref* r = to_ast_ref(a);
+    if (r->kind == ast_kind_tag::Term && r->term) return r->term->id();
+    if (r->kind == ast_kind_tag::Sort && r->sort) return r->sort->id();
+    if (r->kind == ast_kind_tag::FuncDecl && r->fun) return r->fun->id();
+    return 0;
+}
+
+unsigned HELIX_API Helix_get_ast_hash(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, 0);
+    if (!a) return 0;
+    ast_ref* r = to_ast_ref(a);
+    if (r->kind == ast_kind_tag::Term && r->term) return r->term->hash_code();
+    if (r->kind == ast_kind_tag::Sort && r->sort) return r->sort->hash_code();
+    if (r->kind == ast_kind_tag::FuncDecl && r->fun) return r->fun->hash_code();
+    return 0;
+}
+
+Helix_sort HELIX_API Helix_get_sort(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* t = get_term(c, a);
+        if (!t) return nullptr;
+        return of_sort_ref(to_ctx(c)->wrap_sort(t->sort()));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+bool HELIX_API Helix_is_well_sorted(Helix_context c, Helix_ast t) {
+    HELIX_RESET_ERR_RET(c, false);
+    if (!t || to_ast_ref(t)->kind != ast_kind_tag::Term) return false;
+    return to_ast_ref(t)->term && to_ast_ref(t)->term->sort() != nullptr;
+}
+
+Helix_app HELIX_API Helix_to_app(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    Term* t = get_term(c, a);
+    if (!t || !t->is_application()) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "AST is not an application");
+        return nullptr;
+    }
+    return of_app_ref(to_ast_ref(a));
+}
+
+Helix_ast HELIX_API Helix_app_to_ast(Helix_context c, Helix_app a) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!a) return nullptr;
+    return of_ast_ref(to_ast_ref(a));
+}
+
+Helix_func_decl HELIX_API Helix_get_app_decl(Helix_context c, Helix_app a) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* t = get_term(c, Helix_app_to_ast(c, a));
+        if (!t || !t->is_application()) {
+            to_ctx(c)->set_error(HELIX_INVALID_ARG, "AST is not an application");
+            return nullptr;
+        }
+        return of_fun_ref(to_ctx(c)->wrap_fun(t->as_app()->function()));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+unsigned HELIX_API Helix_get_app_num_args(Helix_context c, Helix_app a) {
+    HELIX_RESET_ERR_RET(c, 0);
+    Term* t = get_term(c, Helix_app_to_ast(c, a));
+    if (!t || !t->is_application()) return 0;
+    return t->as_app()->num_params();
+}
+
+Helix_ast HELIX_API Helix_get_app_arg(Helix_context c, Helix_app a, unsigned i) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* t = get_term(c, Helix_app_to_ast(c, a));
+        if (!t || !t->is_application()) return nullptr;
+        if (i >= t->as_app()->num_params()) {
+            to_ctx(c)->set_error(HELIX_IOB, "app arg index out of bounds");
+            return nullptr;
+        }
+        return of_ast_ref(to_ctx(c)->wrap_term(t->as_app()->param(i)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+bool HELIX_API Helix_is_quantifier_forall(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, false);
+    if (!a || to_ast_ref(a)->kind != ast_kind_tag::Term) return false;
+    Term* t = to_ast_ref(a)->term;
+    return t && t->is_quantified() && t->as_quant()->is_forall();
+}
+
+bool HELIX_API Helix_is_quantifier_exists(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, false);
+    if (!a || to_ast_ref(a)->kind != ast_kind_tag::Term) return false;
+    Term* t = to_ast_ref(a)->term;
+    return t && t->is_quantified() && t->as_quant()->is_exists();
+}
+
+unsigned HELIX_API Helix_get_quantifier_num_bound(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, 0);
+    Term* t = get_term(c, a);
+    if (!t || !t->is_quantified()) return 0;
+    return static_cast<unsigned>(t->as_quant()->variables().size());
+}
+
+Helix_symbol HELIX_API Helix_get_quantifier_bound_name(Helix_context c, Helix_ast a, unsigned i) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* t = get_term(c, a);
+        if (!t || !t->is_quantified()) return nullptr;
+        auto vs = t->as_quant()->variables();
+        if (i >= vs.size()) { to_ctx(c)->set_error(HELIX_IOB, "bound var index out of bounds"); return nullptr; }
+        return of_sym(to_ctx(c)->mk_string_symbol(vs[i]->name()));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_sort HELIX_API Helix_get_quantifier_bound_sort(Helix_context c, Helix_ast a, unsigned i) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* t = get_term(c, a);
+        if (!t || !t->is_quantified()) return nullptr;
+        auto vs = t->as_quant()->variables();
+        if (i >= vs.size()) { to_ctx(c)->set_error(HELIX_IOB, "bound var index out of bounds"); return nullptr; }
+        return of_sort_ref(to_ctx(c)->wrap_sort(vs[i]->sort()));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_get_quantifier_body(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* t = get_term(c, a);
+        if (!t || !t->is_quantified()) return nullptr;
+        return of_ast_ref(to_ctx(c)->wrap_term(t->as_quant()->subformula()));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_substitute(Helix_context c, Helix_ast a,
+                                     unsigned num_exprs,
+                                     Helix_ast const from[],
+                                     Helix_ast const to[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* root = get_term(c, a);
+        if (!root) return nullptr;
+        if (num_exprs == 0) return a;
+        if (!from || !to) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null from/to"); return nullptr; }
+        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> smap;
+        for (unsigned i = 0; i < num_exprs; ++i) {
+            Term* ft = get_term(c, from[i]);
+            Term* tt = get_term(c, to[i]);
+            if (!ft || !tt) return nullptr;
+            smap[ft] = tt;
+        }
+        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> memo;
+        return of_ast_ref(to_ctx(c)->wrap_term(subst_term_map(to_ctx(c)->theory(), root, smap, memo)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_substitute_vars(Helix_context c, Helix_ast a,
+                                          unsigned num_exprs,
+                                          Helix_ast const to[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* root = get_term(c, a);
+        if (!root) return nullptr;
+        if (num_exprs == 0) return a;
+        if (!to) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null to"); return nullptr; }
+        auto* ctx = to_ctx(c);
+        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> smap;
+        for (unsigned i = 0; i < num_exprs; ++i) {
+            Term* tt = get_term(c, to[i]);
+            if (!tt) return nullptr;
+            smap[ctx->mk_bound_var(i, tt->sort())] = tt;
+        }
+        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> memo;
+        return of_ast_ref(ctx->wrap_term(subst_term_map(ctx->theory(), root, smap, memo)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_simplify(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        Term* t = get_term(c, a);
+        if (!t) return nullptr;
+        auto* ctx = to_ctx(c);
+        return of_ast_ref(ctx->wrap_term(ctx->primary_solver().simplify(t)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_translate(Helix_context source, Helix_ast a, Helix_context target) {
+    HELIX_RESET_ERR_RET(target, nullptr);
+    if (!source || !a) {
+        to_ctx(target)->set_error(HELIX_INVALID_ARG, "null source context or ast");
+        return nullptr;
+    }
+    if (source == target) return a;
+    HELIX_API_TRY
+        auto* src_ctx = to_ctx(source);
+        auto* dst_ctx = to_ctx(target);
+        translator tr(src_ctx->theory(), dst_ctx->theory());
+        ast_ref* ar = to_ast_ref(a);
+        if (ar->kind == ast_kind_tag::Term) return of_ast_ref(dst_ctx->wrap_term(tr.translate_term(ar->term)));
+        if (ar->kind == ast_kind_tag::Sort) return of_ast_ref(dst_ctx->wrap_sort(tr.translate_sort(ar->sort)));
+        if (ar->kind == ast_kind_tag::FuncDecl) return of_ast_ref(dst_ctx->wrap_fun(tr.translate_fun(ar->fun)));
+        std::vector<Term*> pts;
+        for (Term* pt : ar->pattern_terms) pts.push_back(tr.translate_term(pt));
+        return of_ast_ref(dst_ctx->wrap_pattern(std::move(pts)));
+    HELIX_API_CATCH(target, nullptr)
+}
+
+Helix_string HELIX_API Helix_ast_to_string(Helix_context c, Helix_ast a) {
+    HELIX_RESET_ERR_RET(c, "");
+    if (!a) return "";
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        ast_ref* r = to_ast_ref(a);
+        if (r->kind == ast_kind_tag::Sort && r->sort) return ctx->mk_external_string(r->sort->to_string());
+        if (r->kind == ast_kind_tag::FuncDecl && r->fun) return ctx->mk_external_string(r->fun->to_string());
+        if (r->kind == ast_kind_tag::Pattern) {
+            std::ostringstream os;
+            os << "(:pattern";
+            for (Term* pt : r->pattern_terms) os << " " << ctx->format_term(pt);
+            os << ")";
+            return ctx->mk_external_string(os.str());
+        }
+        return ctx->mk_external_string(ctx->format_term(r->term));
+    HELIX_API_CATCH(c, "")
+}
+
+// =========================================================================
+// AST Vectors & AST Maps
+// =========================================================================
+
+Helix_ast_vector HELIX_API Helix_mk_ast_vector(Helix_context c) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        return of_ast_vec(new ast_vector_ref(*to_ctx(c)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+void HELIX_API Helix_ast_vector_inc_ref(Helix_context c, Helix_ast_vector v) {
+    HELIX_RESET_ERR(c);
+    if (v) to_ast_vec(v)->inc_ref();
+}
+
+void HELIX_API Helix_ast_vector_dec_ref(Helix_context c, Helix_ast_vector v) {
+    HELIX_RESET_ERR(c);
+    if (v) to_ast_vec(v)->dec_ref();
+}
+
+unsigned HELIX_API Helix_ast_vector_size(Helix_context c, Helix_ast_vector v) {
+    HELIX_RESET_ERR_RET(c, 0);
+    if (!v) return 0;
+    return static_cast<unsigned>(to_ast_vec(v)->items.size());
+}
+
+Helix_ast HELIX_API Helix_ast_vector_get(Helix_context c, Helix_ast_vector v, unsigned i) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!v || i >= to_ast_vec(v)->items.size()) {
+        to_ctx(c)->set_error(HELIX_IOB, "ast_vector index out of bounds");
+        return nullptr;
+    }
+    return of_ast_ref(to_ast_vec(v)->items[i]);
+}
+
+void HELIX_API Helix_ast_vector_set(Helix_context c, Helix_ast_vector v, unsigned i, Helix_ast a) {
+    HELIX_RESET_ERR(c);
+    if (!v || i >= to_ast_vec(v)->items.size()) {
+        to_ctx(c)->set_error(HELIX_IOB, "ast_vector index out of bounds");
+        return;
+    }
+    auto* vec = to_ast_vec(v);
+    ast_ref* nv = to_ast_ref(a);
+    ast_ref* ov = vec->items[i];
+    if (to_ctx(c)->user_ref_count()) {
+        if (nv) nv->inc_ref();
+        if (ov) ov->dec_ref();
+    }
+    vec->items[i] = nv;
+}
+
+void HELIX_API Helix_ast_vector_resize(Helix_context c, Helix_ast_vector v, unsigned n) {
+    HELIX_RESET_ERR(c);
+    if (!v) return;
+    HELIX_API_TRY
+        auto* vec = to_ast_vec(v);
+        if (n < vec->items.size() && to_ctx(c)->user_ref_count()) {
+            for (size_t i = n; i < vec->items.size(); ++i) {
+                if (vec->items[i]) vec->items[i]->dec_ref();
+            }
+        }
+        vec->items.resize(n, nullptr);
+    HELIX_API_CATCH_VOID(c)
+}
+
+void HELIX_API Helix_ast_vector_push(Helix_context c, Helix_ast_vector v, Helix_ast a) {
+    HELIX_RESET_ERR(c);
+    if (!v) return;
+    HELIX_API_TRY
+        ast_ref* ar = to_ast_ref(a);
+        if (ar && to_ctx(c)->user_ref_count()) ar->inc_ref();
+        to_ast_vec(v)->items.push_back(ar);
+    HELIX_API_CATCH_VOID(c)
+}
+
+Helix_string HELIX_API Helix_ast_vector_to_string(Helix_context c, Helix_ast_vector v) {
+    HELIX_RESET_ERR_RET(c, "");
+    if (!v) return "";
+    HELIX_API_TRY
+        std::ostringstream os;
+        os << "(ast-vector";
+        for (ast_ref* ar : to_ast_vec(v)->items) {
+            os << "\n  " << (ar ? Helix_ast_to_string(c, of_ast_ref(ar)) : "null");
+        }
+        os << ")";
+        return to_ctx(c)->mk_external_string(os.str());
+    HELIX_API_CATCH(c, "")
+}
+
+Helix_ast_map HELIX_API Helix_mk_ast_map(Helix_context c) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        return of_ast_map(new ast_map_ref(*to_ctx(c)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+void HELIX_API Helix_ast_map_inc_ref(Helix_context c, Helix_ast_map m) {
+    HELIX_RESET_ERR(c);
+    if (m) to_ast_map(m)->inc_ref();
+}
+
+void HELIX_API Helix_ast_map_dec_ref(Helix_context c, Helix_ast_map m) {
+    HELIX_RESET_ERR(c);
+    if (m) to_ast_map(m)->dec_ref();
+}
+
+bool HELIX_API Helix_ast_map_contains(Helix_context c, Helix_ast_map m, Helix_ast k) {
+    HELIX_RESET_ERR_RET(c, false);
+    if (!m || !k) return false;
+    return to_ast_map(m)->map.count(to_ast_ref(k)) != 0;
+}
+
+Helix_ast HELIX_API Helix_ast_map_find(Helix_context c, Helix_ast_map m, Helix_ast k) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!m || !k) return nullptr;
+    auto it = to_ast_map(m)->map.find(to_ast_ref(k));
+    if (it == to_ast_map(m)->map.end()) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "key not found in ast_map");
+        return nullptr;
+    }
+    return of_ast_ref(it->second);
+}
+
+void HELIX_API Helix_ast_map_insert(Helix_context c, Helix_ast_map m, Helix_ast k, Helix_ast v) {
+    HELIX_RESET_ERR(c);
+    if (!m || !k) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null ast_map or key"); return; }
+    HELIX_API_TRY
+        auto* mp = to_ast_map(m);
+        ast_ref* kr = to_ast_ref(k);
+        ast_ref* vr = to_ast_ref(v);
+        auto it = mp->map.find(kr);
+        if (it == mp->map.end()) {
+            if (to_ctx(c)->user_ref_count()) {
+                kr->inc_ref();
+                if (vr) vr->inc_ref();
+            }
+            mp->map.emplace(kr, vr);
+            mp->order.push_back(kr);
+        } else {
+            ast_ref* ov = it->second;
+            if (to_ctx(c)->user_ref_count()) {
+                if (vr) vr->inc_ref();
+                if (ov) ov->dec_ref();
+            }
+            it->second = vr;
+        }
+    HELIX_API_CATCH_VOID(c)
+}
+
+void HELIX_API Helix_ast_map_erase(Helix_context c, Helix_ast_map m, Helix_ast k) {
+    HELIX_RESET_ERR(c);
+    if (!m || !k) return;
+    auto* mp = to_ast_map(m);
+    ast_ref* kr = to_ast_ref(k);
+    auto it = mp->map.find(kr);
+    if (it == mp->map.end()) return;
+    ast_ref* ov = it->second;
+    mp->map.erase(it);
+    mp->order.erase(std::remove(mp->order.begin(), mp->order.end(), kr), mp->order.end());
+    if (to_ctx(c)->user_ref_count()) {
+        kr->dec_ref();
+        if (ov) ov->dec_ref();
+    }
+}
+
+void HELIX_API Helix_ast_map_reset(Helix_context c, Helix_ast_map m) {
+    HELIX_RESET_ERR(c);
+    if (!m) return;
+    auto* mp = to_ast_map(m);
+    if (to_ctx(c)->user_ref_count()) {
+        for (auto& [k, v] : mp->map) {
+            if (k) k->dec_ref();
+            if (v) v->dec_ref();
+        }
+    }
+    mp->map.clear();
+    mp->order.clear();
+}
+
+unsigned HELIX_API Helix_ast_map_size(Helix_context c, Helix_ast_map m) {
+    HELIX_RESET_ERR_RET(c, 0);
+    return m ? static_cast<unsigned>(to_ast_map(m)->map.size()) : 0;
+}
+
+Helix_ast_vector HELIX_API Helix_ast_map_keys(Helix_context c, Helix_ast_map m) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!m) return nullptr;
+    HELIX_API_TRY
+        auto* vec = new ast_vector_ref(*to_ctx(c));
+        for (ast_ref* k : to_ast_map(m)->order) {
+            if (k && to_ctx(c)->user_ref_count()) k->inc_ref();
+            vec->items.push_back(k);
+        }
+        return of_ast_vec(vec);
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_string HELIX_API Helix_ast_map_to_string(Helix_context c, Helix_ast_map m) {
+    HELIX_RESET_ERR_RET(c, "");
+    if (!m) return "";
+    HELIX_API_TRY
+        auto* mp = to_ast_map(m);
+        std::ostringstream os;
+        os << "(ast-map";
+        for (ast_ref* k : mp->order) {
+            ast_ref* v = mp->map.at(k);
+            std::string ks = Helix_ast_to_string(c, of_ast_ref(k));
+            std::string vs = v ? Helix_ast_to_string(c, of_ast_ref(v)) : "null";
+            os << "\n  (" << ks << " -> " << vs << ")";
+        }
+        os << ")";
+        return to_ctx(c)->mk_external_string(os.str());
+    HELIX_API_CATCH(c, "")
+}
+
+} // extern "C"

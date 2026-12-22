@@ -1,0 +1,318 @@
+#include <helix/helix++.h>
+
+#include <cassert>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+static void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "FAIL: " << msg << "\n";
+        std::abort();
+    }
+}
+
+static void test_qf_lia_lra_and_reset() {
+    helix::context c;
+    unsigned maj = 0, min = 0, bld = 0, rev = 0;
+    helix::get_version(maj, min, bld, rev);
+    check(maj == 0 && min == 1 && !helix::get_full_version().empty(), "version");
+
+    helix::expr x = c.int_const("x");
+    helix::expr y = c.int_const("y");
+    helix::expr r = c.real_const("r");
+    helix::solver s(c, "ALL");
+    s.add(x + y == 10);
+    s.add(x - y == 4);
+    s.add(r == helix::to_real(y) + c.real_val(1, 2));
+    s.add(x >= 0 && y < 10u);
+    s.add(helix::iff(x == 7, y == 3));
+    check(s.check() == helix::sat, "LIA+LRA sat");
+
+    helix::model m = s.get_model();
+    check(m.eval(x).get_numeral_int() == 7, "x == 7");
+    check(m.eval(y).get_numeral_int64() == 3, "y == 3");
+    check(m.eval(x + y).get_numeral_uint() == 10u, "x+y == 10");
+    check(m.size() >= 3, "model size >= 3");
+    check(m.has_interp(x.decl()), "has_interp x");
+    check(m.get_const_interp(x.decl()).get_numeral_int() == 7, "const interp x");
+
+    // Reset solver while keeping context exprs alive
+    s.push();
+    check(s.num_scopes() == 1, "num_scopes == 1");
+    s.add(x == 999);
+    check(s.check() == helix::unsat, "unsat under push");
+    s.pop();
+    check(s.check() == helix::sat, "sat after pop");
+
+    s.reset();
+    s.add(x == 55);
+    check(s.check() == helix::sat, "sat after reset");
+    check(s.get_model().eval(x).get_numeral_int() == 55, "x == 55 after reset");
+}
+
+static void test_bv_abv_uf_and_multi_solver() {
+    helix::context c;
+    helix::expr a = c.bv_const("a", 8);
+    helix::expr b = c.bv_const("b", 8);
+    helix::expr k = c.bv_const("k", 8);
+    helix::sort bv8 = c.bv_sort(8);
+    helix::expr arr = helix::const_array(bv8, c.bv_val(0u, 8));
+    arr = helix::store(arr, a, b);
+
+    helix::solver s_bv(c, "QF_ABV");
+    s_bv.add(a == 250u);
+    s_bv.add(a + b == 4u);
+    s_bv.add(helix::bvuaddo(a, b));
+    s_bv.add(helix::rotate_left(a, 8) == a);
+    s_bv.add(helix::select(arr, a) == 10u);
+    s_bv.add(k == helix::bvcomp(a, a));
+    check(s_bv.check() == helix::sat, "QF_ABV sat");
+    helix::model mbv = s_bv.get_model();
+    check(mbv.eval(b).get_numeral_uint64() == 10ULL, "b == 10");
+
+    // Second solver with different logic on the SAME context
+    helix::solver s_uf(c, "QF_UF");
+    helix::sort U = c.uninterpreted_sort("U");
+    helix::func_decl f = c.function("f", U, U);
+    helix::expr u1 = c.constant("u1", U);
+    helix::expr u2 = c.constant("u2", U);
+    s_uf.add(u1 == u2);
+    s_uf.add(f(u1) != f(u2));
+    check(s_uf.check() == helix::unsat, "congruence unsat");
+
+    // Verify operators with bool & integer templates have no ambiguity
+    helix::expr p = c.bool_const("p");
+    check(static_cast<bool>(p == true), "p == true");
+    check(static_cast<bool>(false != p), "false != p");
+    check(static_cast<bool>(a != 0u), "a != 0u");
+    check(static_cast<bool>(1ULL == a), "1ULL == a");
+    check(static_cast<bool>((a + 1u) < 10ULL), "unsigned/uint64 arith+cmp templates");
+    check(static_cast<bool>((a & 0xffu) == a), "unsigned bitwise template");
+
+    // Symmetric left-side bitwise/mod/ite/array/bv/Z3-alias idioms
+    helix::expr sym_bv = ((0xffu & a) | (1u | a)) ^ (0x0f ^ a);
+    check(sym_bv.is_bv(), "left-side bitwise ops");
+    check(helix::ult(a, 255u).is_bool() && helix::uge(255u, a).is_bool(), "symmetric BV cmp");
+    check(helix::shl(1, b).is_bv() && helix::lshr(a, 2).is_bv(), "symmetric BV shifts");
+    check(helix::nand(a, b).is_bv() && helix::nor(a, b).is_bv() && helix::xnor(a, b).is_bv(), "nand/nor/xnor");
+    check(helix::bvadd_no_overflow(a, b, false).is_bool(), "bvadd_no_overflow");
+    check(helix::implies(true, p).is_bool() && helix::iff(p, false).is_bool(), "implies/iff with bool");
+    check(helix::ite(p, a, 0).is_bv() && helix::ite(p, 1, a).is_bv() && helix::ite(p, true, p).is_bool(), "ite literals");
+    check(a.rotate_left(2).zext(8).sext(8).repeat(1).is_bv(), "expr BV fluent methods");
+    check((arr[a] == 10u).is_eq() && (helix::store(arr, 1, 42)[1] == 42).is_eq(), "array indexing + store literals");
+
+    // concat/sum/mk_xor on expr_vector
+    helix::expr_vector bvs(c);
+    bvs.push_back(a);
+    bvs.push_back(b);
+    check(helix::concat(bvs).get_sort().bv_size() == 16, "concat(expr_vector)");
+    check(helix::sum(bvs).is_bv(), "sum(expr_vector) bv");
+    helix::expr_vector bs(c);
+    bs.push_back(p);
+    bs.push_back(!p);
+    check(helix::mk_xor(bs).is_bool(), "mk_xor(expr_vector)");
+
+    // Mixed func_decl operator() and multi-arity functions
+    helix::sort I = c.int_sort();
+    helix::func_decl g = c.function("g", I, I, I);
+    helix::expr xi = c.int_const("gx");
+    helix::expr yi = c.int_const("gy");
+    check(g(xi, 1).is_app() && g(2, yi).is_app() && g(3, 4).is_app(), "mixed func_decl()");
+    check(helix::mod(10, xi).is_int() && (10 % xi).is_int(), "symmetric mod/%");
+    helix::func_decl h4 = c.function("h4", I, I, I, I, I);
+    check(h4(xi, yi, xi, yi).num_args() == 4, "4-arg func_decl()");
+
+    // Z3-style AST predicates, cast_ast, to_expr/to_sort/to_func_decl, single substitute
+    check(helix::to_sort(c, static_cast<Helix_ast>(I)).is_int(), "to_sort");
+    check(helix::to_func_decl(c, static_cast<Helix_ast>(g)).arity() == 2, "to_func_decl");
+    check(helix::to_expr(c, static_cast<Helix_ast>(xi)).is_int(), "to_expr");
+    check(static_cast<helix::ast&>(I).is_sort() && static_cast<helix::ast&>(g).is_func_decl() &&
+          static_cast<helix::ast&>(xi).is_expr(), "ast::is_*");
+    int iv = 0;
+    std::string ns;
+    check(c.int_val(7).is_numeral_i(iv) && iv == 7, "is_numeral_i");
+    check(c.int_val(7).is_numeral(ns) && ns == "7", "is_numeral(string)");
+    check((xi + 1).substitute(xi, c.int_val(9)).simplify().get_numeral_int() == 10, "single substitute");
+    check(helix::forall({xi, yi}, xi + yi == yi + xi).is_forall(), "forall initializer_list");
+    check(helix::exists(xi, yi, c.int_const("gz"), xi == yi).is_exists(), "exists 3-arg");
+    check((!p).is_not() && (p && !p).is_bool() && (p || true).is_bool() && helix::ite(p, xi, yi).is_ite(), "expr predicates");
+    check(mbv.num_consts() == mbv.size() && mbv[0].is_const(), "model num_consts/operator[]");
+
+    // Cross-context expr_vector translation, front/back/pop_back, set_enable_exceptions
+    helix::expr_vector ev(c);
+    ev.push_back(xi);
+    ev.push_back(yi);
+    check(ev.front().to_string() == "gx" && ev.back().to_string() == "gy", "front/back");
+    ev.pop_back();
+    check(ev.size() == 1, "pop_back");
+    helix::context c_other;
+    helix::expr_vector ev2(c_other, ev);
+    check(ev2.size() == 1 && ev2[0].is_int(), "cross-context expr_vector");
+    check(c.enable_exceptions(), "enable_exceptions default true");
+    c.set_enable_exceptions(false);
+    check(!c.enable_exceptions(), "set_enable_exceptions(false)");
+    c.set_enable_exceptions(true);
+
+    // solver::check(initializer_list) and solver::add(expr_vector)
+    helix::solver si_l(c, "QF_UF");
+    si_l.add(!(p && c.bool_const("q_init")));
+    check(si_l.check({p, c.bool_const("q_init")}) == helix::unsat, "check(initializer_list)");
+    helix::expr_vector assert_vec(c);
+    assert_vec.push_back(p);
+    si_l.add(assert_vec);
+    check(si_l.assertions().size() == 2, "add(expr_vector)");
+}
+
+static void test_dt_quant_and_containers() {
+    helix::context c;
+    const char* fnames[2] = {"fst", "snd"};
+    helix::sort fsorts[2] = {c.int_sort(), c.int_sort()};
+    helix::func_decl mk_pair;
+    helix::func_decl_vector projs(c);
+    helix::sort pair_s = c.tuple_sort("Pair", 2, fnames, fsorts, mk_pair, projs);
+    check(pair_s.is_datatype(), "pair is datatype");
+
+    const char* enames[2] = {"A", "B"};
+    helix::func_decl_vector econsts(c), etesters(c);
+    helix::sort enum_s = c.enumeration_sort("E", 2, enames, econsts, etesters);
+    check(enum_s.is_datatype(), "enum is datatype");
+
+    helix::solver s(c, "ALL");
+    helix::expr pv = mk_pair(c.int_val(3), c.int_val(4));
+    helix::expr ev = c.constant("ev", enum_s);
+    s.add(projs[0](pv) == 3);
+    s.add(ev == econsts[0]());
+    s.add(etesters[0](ev));
+    check(s.check() == helix::sat, "DT sat");
+
+    // Quantifiers
+    helix::sort U = c.uninterpreted_sort("UQ");
+    helix::func_decl f = c.function("fq", U, U);
+    helix::expr qx = c.constant("qx", U);
+    helix::solver sq(c, "UF");
+    sq.add(helix::forall(qx, f(qx) == qx));
+    sq.add(helix::exists(qx, f(qx) != qx));
+    check(sq.check() == helix::unsat, "quant unsat");
+
+    // ast_map, expr_vector, substitute, simplify, translate
+    helix::expr_vector from(c), to(c);
+    helix::expr xi = c.int_const("xi");
+    from.push_back(xi);
+    to.push_back(c.int_val(40));
+    helix::expr res = (xi + 2).substitute(from, to).simplify();
+    check(res.get_numeral_int() == 42, "substitute+simplify == 42");
+
+    helix::ast_map am(c);
+    am.insert(xi, res);
+    check(am.size() == 1 && am.contains(xi), "ast_map insert/contains");
+    helix::ast_map am2 = std::move(am);
+    check(am2.size() == 1, "ast_map move assign");
+
+    helix::context c2;
+    helix::expr tr = (xi + 2).translate(c2);
+    check(tr.is_int() && !tr.to_string().empty(), "cross-context translate");
+}
+
+static void test_exceptions_cores_proof_interp_parse() {
+    helix::config cfg;
+    cfg.set("unsat_core", true);
+    cfg.set("proof", true);
+    cfg.set("interpolants", true);
+    helix::context c(cfg);
+
+    helix::expr p = c.bool_const("p");
+    helix::expr q = c.bool_const("q");
+    helix::solver s(c, "QF_LIA");
+    s.add(p, "t1");
+    s.add(!p, "t2");
+    s.add(q, "t3");
+    check(s.check() == helix::unsat, "tracked unsat");
+    check(s.unsat_core().size() == 2, "core size 2");
+    check(static_cast<bool>(s.proof()), "proof exists");
+    check(!s.proof_string().empty(), "proof_string non-empty");
+
+    bool caught = false;
+    try {
+        (void)s.get_model();
+    } catch (const helix::exception&) {
+        caught = true;
+    }
+    check(caught, "exception thrown on get_model for UNSAT");
+
+    // Disable exceptions
+    c.enable_exceptions(false);
+    helix::model m_empty = s.get_model();
+    check(!m_empty, "null model when exceptions disabled");
+    check(c.real_val(1, 2).get_numeral_int() == 0, "get_numeral_int non-throwing when exceptions disabled");
+    c.enable_exceptions(true);
+
+    // Assumptions
+    helix::solver sa(c, "QF_UF");
+    helix::expr a = c.bool_const("a");
+    helix::expr b = c.bool_const("b");
+    sa.add(!(a && b));
+    helix::expr_vector as(c);
+    as.push_back(a);
+    as.push_back(b);
+    check(sa.check(as) == helix::unsat, "assumptions unsat");
+    check(sa.unsat_assumptions().size() >= 1, "unsat_assumptions non-empty");
+
+    // Interpolants
+    helix::solver si(c, "QF_LIA");
+    helix::expr ix = c.int_const("ix");
+    helix::expr iy = c.int_const("iy");
+    helix::expr_vector parts(c);
+    parts.push_back(ix >= iy && iy >= 5);
+    parts.push_back(ix <= 3);
+    si.add(parts[0]);
+    si.add(parts[1]);
+    check(si.check() == helix::unsat, "interp unsat");
+    helix::expr_vector itps = si.interpolants(parts, {0, 1});
+    check(itps.size() == 1, "one interpolant");
+
+    // Statistics & SMT-LIB2 parsing
+    helix::stats st = si.statistics();
+    check(!st.to_string().empty(), "stats to_string");
+    helix::stats st2 = std::move(st);
+    check(!st2.to_string().empty(), "stats move assign");
+
+    helix::expr_vector parsed = c.parse_string("(declare-const z Int) (assert (= z 7))");
+    check(parsed.size() == 1, "parse_string 1 assertion");
+    helix::solver sf(c);
+    sf.from_string("(set-logic QF_LIA) (declare-const w Int) (assert (= w 9))");
+    check(sf.check() == helix::sat, "from_string sat");
+    check(sf.to_smt2().find("declare-fun w") != std::string::npos, "to_smt2");
+}
+
+static void test_multithreaded_contexts() {
+    std::vector<std::thread> threads;
+    std::vector<int> ok(4, 0);
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([t, &ok]() {
+            helix::context c;
+            helix::solver s(c, "QF_BV");
+            helix::expr x = c.bv_const("x", 16);
+            helix::expr y = c.bv_const("y", 16);
+            s.add(x + y == static_cast<unsigned>(100 + t));
+            s.add(x == static_cast<unsigned>(40 + t));
+            if (s.check() == helix::sat && s.get_model().eval(y).get_numeral_uint() == 60u) {
+                ok[t] = 1;
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    for (int v : ok) check(v == 1, "threaded context solved accurately");
+}
+
+int main() {
+    test_qf_lia_lra_and_reset();
+    test_bv_abv_uf_and_multi_solver();
+    test_dt_quant_and_containers();
+    test_exceptions_cores_proof_interp_parse();
+    test_multithreaded_contexts();
+    std::cout << "All C++20 API tests passed!\n";
+    return 0;
+}

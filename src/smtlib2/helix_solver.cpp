@@ -16,6 +16,18 @@
 
 namespace helix {
 
+HelixSolver::HelixSolver()
+    : owned_logger_(std::make_unique<NullLogger>()),
+      owned_options_(std::make_unique<OptionMap>(*owned_logger_)),
+      options_(*owned_options_) {
+    info_map_[smtlib::SMT_LIB_VERSION] = "2.6";
+    info_map_[smtlib::NAME] = "\"Helix\"";
+    info_map_[smtlib::VERSION] = "\"cpp-port\"";
+    info_map_[smtlib::AUTHORS] = "\"Juergen Christ, Jochen Hoenicke, Matthias Heizmann, Tanja Schindler\"";
+    init_stats();
+    init_engine();
+}
+
 HelixSolver::HelixSolver(OptionMap& options) : options_(options) {
     info_map_[smtlib::SMT_LIB_VERSION] = "2.6";
     info_map_[smtlib::NAME] = "\"Helix\"";

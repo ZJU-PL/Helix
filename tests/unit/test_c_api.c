@@ -1,0 +1,614 @@
+#include <helix/helix.h>
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_err_count = 0;
+static Helix_error_code g_last_err = HELIX_OK;
+
+static void test_err_handler(Helix_context c, Helix_error_code e) {
+    (void)c;
+    ++g_err_count;
+    g_last_err = e;
+}
+
+static void check(bool cond, const char* msg) {
+    if (!cond) {
+        fprintf(stderr, "FAIL: %s\n", msg);
+        exit(1);
+    }
+}
+
+static void test_version_and_errors(void) {
+    unsigned maj = 99, min = 99, bld = 99, rev = 99;
+    Helix_get_version(&maj, &min, &bld, &rev);
+    check(maj == 0 && min == 1 && bld == 0 && rev == 0, "version tuple");
+    check(strcmp(Helix_get_full_version(), helix_version_string()) == 0, "full version matches");
+
+    Helix_config cfg = Helix_mk_config();
+    Helix_set_param_value(cfg, "model", "true");
+    Helix_context ctx = Helix_mk_context(cfg);
+    Helix_del_config(cfg);
+
+    check(Helix_get_error_code(ctx) == HELIX_OK, "initial error code OK");
+    g_err_count = 0;
+    g_last_err = HELIX_OK;
+    Helix_set_error_handler(ctx, test_err_handler);
+
+    Helix_set_error(ctx, HELIX_INVALID_ARG);
+    check(g_err_count == 1 && g_last_err == HELIX_INVALID_ARG, "error handler invoked");
+    check(Helix_get_error_code(ctx) == HELIX_INVALID_ARG, "get_error_code matches");
+    check(strlen(Helix_get_error_msg(ctx, HELIX_INVALID_ARG)) > 0, "error msg non-empty");
+    Helix_context_reset_error_code(ctx);
+    check(Helix_get_error_code(ctx) == HELIX_OK, "reset error code");
+
+    Helix_set_ast_print_mode(ctx, HELIX_PRINT_SMTLIB2_CSE);
+    check(Helix_get_ast_print_mode(ctx) == HELIX_PRINT_SMTLIB2_CSE, "print mode CSE");
+    Helix_set_ast_print_mode(ctx, HELIX_PRINT_SMTLIB2_COMPLIANT);
+    check(Helix_get_ast_print_mode(ctx) == HELIX_PRINT_SMTLIB2_COMPLIANT, "print mode compliant");
+
+    Helix_del_context(ctx);
+}
+
+static void test_symbols_params_containers(void) {
+    Helix_context ctx = Helix_mk_context_rc(NULL);
+    Helix_set_error_handler(ctx, NULL);
+
+    Helix_symbol s_int = Helix_mk_int_symbol(ctx, 42);
+    Helix_symbol s_str = Helix_mk_string_symbol(ctx, "hello");
+    check(Helix_get_symbol_kind(ctx, s_int) == HELIX_INT_SYMBOL, "int symbol kind");
+    check(Helix_get_symbol_int(ctx, s_int) == 42, "int symbol value");
+    check(Helix_get_symbol_kind(ctx, s_str) == HELIX_STRING_SYMBOL, "string symbol kind");
+    check(strcmp(Helix_get_symbol_string(ctx, s_str), "hello") == 0, "string symbol value");
+
+    Helix_params p = Helix_mk_params(ctx);
+    Helix_params_inc_ref(ctx, p);
+    Helix_params_set_bool(ctx, p, Helix_mk_string_symbol(ctx, "model"), true);
+    Helix_params_set_uint(ctx, p, Helix_mk_string_symbol(ctx, "rlimit"), 50000);
+    Helix_params_set_double(ctx, p, Helix_mk_string_symbol(ctx, "timeout"), 10.0);
+    Helix_params_set_symbol(ctx, p, Helix_mk_string_symbol(ctx, "sat-solver"),
+                            Helix_mk_string_symbol(ctx, "cadical"));
+    Helix_params_set_string(ctx, p, Helix_mk_string_symbol(ctx, "note"), "abc");
+    check(strlen(Helix_params_to_string(ctx, p)) > 0, "params_to_string non-empty");
+    Helix_params_dec_ref(ctx, p);
+
+    Helix_sort int_s = Helix_mk_int_sort(ctx);
+    Helix_ast x = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "x"), int_s);
+    Helix_inc_ref(ctx, x);
+    Helix_ast y = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "y"), int_s);
+    Helix_inc_ref(ctx, y);
+
+    Helix_ast_vector v = Helix_mk_ast_vector(ctx);
+    Helix_ast_vector_inc_ref(ctx, v);
+    Helix_ast_vector_push(ctx, v, x);
+    Helix_ast_vector_push(ctx, v, y);
+    check(Helix_ast_vector_size(ctx, v) == 2, "vec size 2");
+    check(Helix_is_eq_ast(ctx, Helix_ast_vector_get(ctx, v, 0), x), "vec get 0");
+    Helix_ast_vector_set(ctx, v, 1, x);
+    check(Helix_is_eq_ast(ctx, Helix_ast_vector_get(ctx, v, 1), x), "vec set 1");
+    check(strlen(Helix_ast_vector_to_string(ctx, v)) > 0, "vec to_string");
+    Helix_ast_vector_resize(ctx, v, 1);
+    check(Helix_ast_vector_size(ctx, v) == 1, "vec resize 1");
+    Helix_ast_vector_dec_ref(ctx, v);
+
+    Helix_ast_map mp = Helix_mk_ast_map(ctx);
+    Helix_ast_map_inc_ref(ctx, mp);
+    Helix_ast_map_insert(ctx, mp, x, y);
+    check(Helix_ast_map_size(ctx, mp) == 1, "map size 1");
+    check(Helix_ast_map_contains(ctx, mp, x), "map contains x");
+    check(Helix_is_eq_ast(ctx, Helix_ast_map_find(ctx, mp, x), y), "map find x");
+    Helix_ast_vector ks = Helix_ast_map_keys(ctx, mp);
+    Helix_ast_vector_inc_ref(ctx, ks);
+    check(Helix_ast_vector_size(ctx, ks) == 1, "map keys size 1");
+    Helix_ast_vector_dec_ref(ctx, ks);
+    check(strlen(Helix_ast_map_to_string(ctx, mp)) > 0, "map to_string");
+    Helix_ast_map_erase(ctx, mp, x);
+    check(Helix_ast_map_size(ctx, mp) == 0, "map erase");
+    Helix_ast_map_insert(ctx, mp, y, x);
+    Helix_ast_map_reset(ctx, mp);
+    check(Helix_ast_map_size(ctx, mp) == 0, "map reset");
+    Helix_ast_map_dec_ref(ctx, mp);
+
+    Helix_dec_ref(ctx, y);
+    Helix_dec_ref(ctx, x);
+    Helix_del_context(ctx);
+}
+
+static void test_arith_real_and_model_snapshot(void) {
+    Helix_context ctx = Helix_mk_context(NULL);
+    Helix_set_error_handler(ctx, NULL);
+
+    Helix_sort int_s = Helix_mk_int_sort(ctx);
+    Helix_sort real_s = Helix_mk_real_sort(ctx);
+    check(Helix_get_sort_kind(ctx, int_s) == HELIX_INT_SORT, "int sort kind");
+    check(Helix_get_sort_kind(ctx, real_s) == HELIX_REAL_SORT, "real sort kind");
+    check(!Helix_is_eq_sort(ctx, int_s, real_s), "int != real");
+
+    Helix_ast x = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "x"), int_s);
+    Helix_ast y = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "y"), int_s);
+    Helix_ast r = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "r"), real_s);
+    Helix_ast sum_args[2] = {x, y};
+    Helix_ast diff_args[2] = {x, y};
+    Helix_ast mul_args[2] = {x, Helix_mk_int(ctx, 2, int_s)};
+    Helix_ast half = Helix_mk_real(ctx, 1, 2);
+    check(Helix_is_numeral_ast(ctx, half), "half is numeral");
+    int num = 0, den = 0;
+    check(Helix_get_numeral_int(ctx, Helix_get_numerator(ctx, half), &num) && num == 1, "half numerator");
+    check(Helix_get_numeral_int(ctx, Helix_get_denominator(ctx, half), &den) && den == 2, "half denominator");
+    check(!Helix_get_numeral_int(ctx, half, &num), "non-integral real 1/2 must not extract as int");
+    check(!Helix_get_numeral_uint(ctx, half, (unsigned*)&num), "non-integral real 1/2 must not extract as uint");
+    check(Helix_mk_numeral(ctx, "inf", real_s) == NULL && Helix_get_error_code(ctx) == HELIX_INVALID_ARG, "reject inf real");
+    check(Helix_mk_numeral(ctx, "", int_s) == NULL && Helix_get_error_code(ctx) == HELIX_INVALID_ARG, "reject empty numeral");
+    Helix_context_reset_error_code(ctx);
+    // Unary add/mul/sub and distinct(0/1) match Z3 semantics
+    check(Helix_is_eq_ast(ctx, Helix_mk_add(ctx, 1, &x), x), "add(1, x) == x");
+    check(Helix_is_eq_ast(ctx, Helix_mk_mul(ctx, 1, &x), x), "mul(1, x) == x");
+    check(Helix_is_eq_ast(ctx, Helix_mk_sub(ctx, 1, &x), x), "sub(1, x) == x");
+    check(Helix_mk_sub(ctx, 0, NULL) == NULL && Helix_get_error_code(ctx) == HELIX_INVALID_ARG, "sub(0) invalid");
+    Helix_context_reset_error_code(ctx);
+    check(Helix_get_bool_value(ctx, Helix_mk_distinct(ctx, 0, NULL)) == HELIX_L_TRUE, "distinct(0) true");
+    check(Helix_get_bool_value(ctx, Helix_mk_distinct(ctx, 1, &x)) == HELIX_L_TRUE, "distinct(1, x) true");
+
+    Helix_ast ten = Helix_mk_int(ctx, 10, int_s);
+    Helix_ast three = Helix_mk_unsigned_int(ctx, 3, int_s);
+    Helix_ast neg2 = Helix_mk_int64(ctx, -2, int_s);
+    Helix_ast big = Helix_mk_unsigned_int64(ctx, 100ULL, int_s);
+    (void)big;
+
+    Helix_solver s = Helix_mk_solver_for_logic(ctx, Helix_mk_string_symbol(ctx, "ALL"));
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, Helix_mk_add(ctx, 2, sum_args), ten));
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, Helix_mk_sub(ctx, 2, diff_args), Helix_mk_int(ctx, 4, int_s)));
+    Helix_solver_assert(ctx, s, Helix_mk_gt(ctx, Helix_mk_mul(ctx, 2, mul_args), Helix_mk_unary_minus(ctx, three)));
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, Helix_mk_div(ctx, x, three), Helix_mk_int(ctx, 2, int_s)));
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, Helix_mk_mod(ctx, x, three), Helix_mk_int(ctx, 1, int_s)));
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, Helix_mk_abs(ctx, neg2), Helix_mk_int(ctx, 2, int_s)));
+    Helix_solver_assert(ctx, s, Helix_mk_divisible(ctx, y, 3));
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, r, Helix_mk_add(ctx, 2, (Helix_ast[2]){Helix_mk_int2real(ctx, y), half})));
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, Helix_mk_real2int(ctx, r), three));
+    Helix_solver_assert(ctx, s, Helix_mk_not(ctx, Helix_mk_is_int(ctx, r)));
+    Helix_solver_assert(ctx, s, Helix_mk_le(ctx, Helix_mk_int(ctx, 0, int_s), x));
+    Helix_solver_assert(ctx, s, Helix_mk_lt(ctx, y, ten));
+    Helix_solver_assert(ctx, s, Helix_mk_ge(ctx, x, y));
+
+    check(Helix_solver_check(ctx, s) == HELIX_L_TRUE, "arith formula SAT");
+    Helix_model m = Helix_solver_get_model(ctx, s);
+    check(m != NULL, "model non-null");
+    check(Helix_model_get_num_consts(ctx, m) >= 3, "model has >= 3 consts");
+
+    Helix_ast xv = NULL, yv = NULL, sumv = NULL;
+    check(Helix_model_eval(ctx, m, x, true, &xv) && xv != NULL, "eval x");
+    check(Helix_model_eval(ctx, m, y, true, &yv) && yv != NULL, "eval y");
+    check(Helix_model_eval(ctx, m, Helix_mk_add(ctx, 2, sum_args), true, &sumv) && sumv != NULL, "eval x+y");
+    int64_t xi = 0, yi = 0, si = 0;
+    check(Helix_get_numeral_int64(ctx, xv, &xi) && xi == 7, "x == 7");
+    check(Helix_get_numeral_int64(ctx, yv, &yi) && yi == 3, "y == 3");
+    check(Helix_get_numeral_int64(ctx, sumv, &si) && si == 10, "x+y == 10");
+
+    Helix_func_decl xd = Helix_get_app_decl(ctx, Helix_to_app(ctx, x));
+    check(Helix_model_has_interp(ctx, m, xd), "model has interp x");
+    Helix_ast xci = Helix_model_get_const_interp(ctx, m, xd);
+    int xci_val = 0;
+    check(Helix_get_numeral_int(ctx, xci, &xci_val) && xci_val == 7, "const interp x == 7");
+    check(strlen(Helix_model_to_string(ctx, m)) > 0, "model_to_string");
+
+    // Verify snapshot fallback after solver state modification (push invalidates epoch)
+    Helix_solver_push(ctx, s);
+    Helix_ast xv_snap = NULL;
+    check(Helix_model_eval(ctx, m, x, true, &xv_snap), "snapshot eval x after push");
+    int64_t xi_snap = 0;
+    check(Helix_get_numeral_int64(ctx, xv_snap, &xi_snap) && xi_snap == 7, "snapshot x == 7");
+    // Complex eval after push should fail cleanly with HELIX_INVALID_USAGE
+    Helix_ast c_snap = NULL;
+    check(!Helix_model_eval(ctx, m, Helix_mk_add(ctx, 2, sum_args), true, &c_snap),
+          "complex eval fails on stale model");
+    check(Helix_get_error_code(ctx) == HELIX_INVALID_USAGE, "stale model error code");
+    Helix_context_reset_error_code(ctx);
+    Helix_solver_pop(ctx, s, 1);
+
+    // Reset solver while holding context ASTs and reuse them!
+    Helix_solver_reset(ctx, s);
+    check(Helix_solver_get_num_scopes(ctx, s) == 0, "scopes 0 after reset");
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, x, Helix_mk_int(ctx, 99, int_s)));
+    check(Helix_solver_check(ctx, s) == HELIX_L_TRUE, "re-solve after reset SAT");
+    Helix_model m2 = Helix_solver_get_model(ctx, s);
+    Helix_ast xv2 = NULL;
+    check(Helix_model_eval(ctx, m2, x, true, &xv2), "eval x after reset");
+    int xv2_i = 0;
+    check(Helix_get_numeral_int(ctx, xv2, &xv2_i) && xv2_i == 99, "x == 99 after reset");
+
+    // Statistics
+    Helix_stats st = Helix_solver_get_statistics(ctx, s);
+    check(st != NULL && strlen(Helix_stats_to_string(ctx, st)) > 0, "stats non-empty");
+    (void)Helix_stats_size(ctx, st);
+
+    Helix_del_context(ctx);
+}
+
+static void test_bv_and_arrays(void) {
+    Helix_context ctx = Helix_mk_context(NULL);
+    Helix_set_error_handler(ctx, NULL);
+
+    Helix_sort bv8 = Helix_mk_bv_sort(ctx, 8);
+    check(Helix_get_sort_kind(ctx, bv8) == HELIX_BV_SORT, "bv sort kind");
+    check(Helix_get_bv_sort_size(ctx, bv8) == 8, "bv width 8");
+
+    bool bits[8] = {true, false, true, false, false, false, false, false}; /* 0b00000101 = 5 */
+    Helix_ast c5 = Helix_mk_bv_numeral(ctx, 8, bits);
+    uint64_t u5 = 0;
+    check(Helix_get_numeral_uint64(ctx, c5, &u5) && u5 == 5, "bv numeral bits == 5");
+
+    Helix_ast a = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "a"), bv8);
+    Helix_ast b = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "b"), bv8);
+    Helix_ast c250 = Helix_mk_numeral(ctx, "250", bv8);
+    Helix_ast cneg5 = Helix_mk_numeral(ctx, "-5", bv8);
+    uint64_t u251 = 0;
+    check(Helix_get_numeral_uint64(ctx, cneg5, &u251) && u251 == 251, "bv8(-5) wraps to 251");
+    Helix_ast c10 = Helix_mk_unsigned_int(ctx, 10, bv8);
+    Helix_ast c1 = Helix_mk_unsigned_int(ctx, 1, bv8);
+
+    // Exercise all BV ops in well-sorted expressions
+    Helix_ast e_ops = Helix_mk_and(ctx, 10, (Helix_ast[10]){
+        Helix_mk_eq(ctx, Helix_mk_bvadd(ctx, a, b), Helix_mk_unsigned_int(ctx, 4, bv8)),
+        Helix_mk_eq(ctx, a, c250),
+        Helix_mk_bvuaddo(ctx, a, c10),
+        Helix_mk_not(ctx, Helix_mk_bvsaddo(ctx, c5, c10)),
+        Helix_mk_not(ctx, Helix_mk_bvusubo(ctx, c10, c5)),
+        Helix_mk_not(ctx, Helix_mk_bvssubo(ctx, c10, c5)),
+        Helix_mk_not(ctx, Helix_mk_bvumulo(ctx, c5, c10)),
+        Helix_mk_not(ctx, Helix_mk_bvsmulo(ctx, c5, c10)),
+        Helix_mk_not(ctx, Helix_mk_bvnego(ctx, c5)),
+        Helix_mk_not(ctx, Helix_mk_bvsdivo(ctx, c10, c5))
+    });
+    check(Helix_is_well_sorted(ctx, e_ops), "bv overflow ops well-sorted");
+
+    Helix_ast e_ext = Helix_mk_and(ctx, 12, (Helix_ast[12]){
+        Helix_mk_eq(ctx, Helix_mk_extract(ctx, 3, 0, c5), Helix_mk_extract(ctx, 3, 0, Helix_mk_bvand(ctx, c5, Helix_mk_bvnot(ctx, Helix_mk_unsigned_int(ctx, 0, bv8))))),
+        Helix_mk_eq(ctx, Helix_mk_concat(ctx, Helix_mk_extract(ctx, 3, 0, c5), Helix_mk_extract(ctx, 7, 4, c5)),
+                    Helix_mk_rotate_right(ctx, 4, c5)),
+        Helix_mk_eq(ctx, Helix_mk_rotate_left(ctx, 8, c5), c5),
+        Helix_mk_eq(ctx, Helix_mk_zero_ext(ctx, 8, c5), Helix_mk_repeat(ctx, 2, c5)),
+        Helix_mk_bvsle(ctx, Helix_mk_sign_ext(ctx, 8, c5), Helix_mk_unsigned_int(ctx, 200, Helix_mk_bv_sort(ctx, 16))),
+        Helix_mk_eq(ctx, Helix_mk_bvcomp(ctx, c5, c5), Helix_mk_unsigned_int(ctx, 1, Helix_mk_bv_sort(ctx, 1))),
+        Helix_mk_eq(ctx, Helix_mk_bvor(ctx, c5, c1), c5),
+        Helix_mk_eq(ctx, Helix_mk_bvxor(ctx, c5, c5), Helix_mk_unsigned_int(ctx, 0, bv8)),
+        Helix_mk_eq(ctx, Helix_mk_bvnand(ctx, c5, c5), Helix_mk_bvnot(ctx, c5)),
+        Helix_mk_eq(ctx, Helix_mk_bvnor(ctx, c5, c5), Helix_mk_bvnot(ctx, c5)),
+        Helix_mk_eq(ctx, Helix_mk_bvxnor(ctx, c5, c5), Helix_mk_bvnot(ctx, Helix_mk_unsigned_int(ctx, 0, bv8))),
+        Helix_mk_eq(ctx, Helix_mk_bvshl(ctx, c5, c1), c10)
+    });
+    check(Helix_is_well_sorted(ctx, e_ext), "bv bitwise/ext ops well-sorted");
+    (void)Helix_mk_bvlshr(ctx, c10, c1);
+    (void)Helix_mk_bvashr(ctx, c10, c1);
+    (void)Helix_mk_bvudiv(ctx, c10, c5);
+    (void)Helix_mk_bvsdiv(ctx, c10, c5);
+    (void)Helix_mk_bvurem(ctx, c10, c5);
+    (void)Helix_mk_bvsrem(ctx, c10, c5);
+    (void)Helix_mk_bvsmod(ctx, c10, c5);
+    (void)Helix_mk_bvneg(ctx, c5);
+    (void)Helix_mk_bvsub(ctx, c10, c5);
+    (void)Helix_mk_bvmul(ctx, c5, c1);
+    (void)Helix_mk_bvult(ctx, c5, c10);
+    (void)Helix_mk_bvslt(ctx, c5, c10);
+    (void)Helix_mk_bvule(ctx, c5, c10);
+    (void)Helix_mk_bvuge(ctx, c10, c5);
+    (void)Helix_mk_bvsge(ctx, c10, c5);
+    (void)Helix_mk_bvugt(ctx, c10, c5);
+    (void)Helix_mk_bvsgt(ctx, c10, c5);
+    (void)Helix_mk_bv2int(ctx, c5, false);
+    (void)Helix_mk_int2bv(ctx, 8, Helix_mk_int(ctx, 5, Helix_mk_int_sort(ctx)));
+
+    // Arrays (QF_ABV)
+    Helix_sort arr_s = Helix_mk_array_sort(ctx, bv8, bv8);
+    check(Helix_get_sort_kind(ctx, arr_s) == HELIX_ARRAY_SORT, "array sort kind");
+    check(Helix_is_eq_sort(ctx, Helix_get_array_sort_domain(ctx, arr_s), bv8), "array dom");
+    check(Helix_is_eq_sort(ctx, Helix_get_array_sort_range(ctx, arr_s), bv8), "array rng");
+    Helix_ast base = Helix_mk_const_array(ctx, bv8, Helix_mk_unsigned_int(ctx, 0, bv8));
+    Helix_ast arr1 = Helix_mk_store(ctx, base, a, b);
+    Helix_ast arr2 = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "arr2"), arr_s);
+    (void)Helix_mk_array_ext(ctx, arr1, arr2);
+
+    Helix_solver s = Helix_mk_solver_for_logic(ctx, Helix_mk_string_symbol(ctx, "QF_ABV"));
+    Helix_solver_assert(ctx, s, e_ops);
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, Helix_mk_select(ctx, arr1, a), Helix_mk_unsigned_int(ctx, 10, bv8)));
+    check(Helix_solver_check(ctx, s) == HELIX_L_TRUE, "QF_ABV SAT");
+    Helix_model m = Helix_solver_get_model(ctx, s);
+    Helix_ast bv_val = NULL;
+    check(Helix_model_eval(ctx, m, b, true, &bv_val), "eval bv b");
+    uint64_t bi = 0;
+    check(Helix_get_numeral_uint64(ctx, bv_val, &bi) && bi == 10, "b == 10");
+
+    // Cross-solver isolation: create a QF_LIA solver on the SAME context!
+    Helix_solver s_lia = Helix_mk_solver_for_logic(ctx, Helix_mk_string_symbol(ctx, "QF_LIA"));
+    Helix_sort int_s = Helix_mk_int_sort(ctx);
+    Helix_ast k = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "k"), int_s);
+    Helix_solver_assert(ctx, s_lia, Helix_mk_eq(ctx, k, Helix_mk_int(ctx, 123, int_s)));
+    check(Helix_solver_check(ctx, s_lia) == HELIX_L_TRUE, "secondary QF_LIA solver SAT");
+    Helix_model m_lia = Helix_solver_get_model(ctx, s_lia);
+    Helix_ast kv = NULL;
+    check(Helix_model_eval(ctx, m_lia, k, true, &kv), "eval k in secondary solver");
+    int ki = 0;
+    check(Helix_get_numeral_int(ctx, kv, &ki) && ki == 123, "k == 123");
+
+    Helix_del_context(ctx);
+}
+
+static void test_datatypes_quantifiers_and_subst(void) {
+    Helix_context ctx = Helix_mk_context(NULL);
+    Helix_set_error_handler(ctx, NULL);
+
+    Helix_sort int_s = Helix_mk_int_sort(ctx);
+
+    // Tuple sort
+    Helix_symbol fnames[2] = {Helix_mk_string_symbol(ctx, "fst"), Helix_mk_string_symbol(ctx, "snd")};
+    Helix_sort fsorts[2] = {int_s, int_s};
+    Helix_func_decl mk_pair = NULL;
+    Helix_func_decl projs[2] = {NULL, NULL};
+    Helix_sort pair_s = Helix_mk_tuple_sort(ctx, Helix_mk_string_symbol(ctx, "Pair"), 2, fnames, fsorts, &mk_pair, projs);
+    check(Helix_get_sort_kind(ctx, pair_s) == HELIX_DATATYPE_SORT, "tuple is datatype");
+    Helix_ast pargs[2] = {Helix_mk_int(ctx, 7, int_s), Helix_mk_int(ctx, 9, int_s)};
+    Helix_ast pair_v = Helix_mk_app(ctx, mk_pair, 2, pargs);
+    Helix_ast fst_arg[1] = {pair_v};
+    Helix_ast fst_v = Helix_mk_app(ctx, projs[0], 1, fst_arg);
+
+    // Enumeration sort
+    Helix_symbol colors[3] = {
+        Helix_mk_string_symbol(ctx, "Red"),
+        Helix_mk_string_symbol(ctx, "Green"),
+        Helix_mk_string_symbol(ctx, "Blue")
+    };
+    Helix_func_decl cdecls[3] = {NULL, NULL, NULL};
+    Helix_func_decl tdecls[3] = {NULL, NULL, NULL};
+    Helix_sort color_s = Helix_mk_enumeration_sort(ctx, Helix_mk_string_symbol(ctx, "Color"), 3, colors, cdecls, tdecls);
+    check(Helix_get_sort_kind(ctx, color_s) == HELIX_DATATYPE_SORT, "enum is datatype");
+
+    // Recursive datatype: IntList = nil | cons(head: Int, tail: IntList)
+    Helix_constructor c_nil = Helix_mk_constructor(ctx, Helix_mk_string_symbol(ctx, "nil"),
+                                                   Helix_mk_string_symbol(ctx, "is-nil"),
+                                                   0, NULL, NULL, NULL);
+    Helix_symbol cons_fields[2] = {Helix_mk_string_symbol(ctx, "head"), Helix_mk_string_symbol(ctx, "tail")};
+    Helix_sort cons_sorts[2] = {int_s, NULL};
+    unsigned cons_refs[2] = {0, 0};
+    Helix_constructor c_cons = Helix_mk_constructor(ctx, Helix_mk_string_symbol(ctx, "cons"),
+                                                    Helix_mk_string_symbol(ctx, "is-cons"),
+                                                    2, cons_fields, cons_sorts, cons_refs);
+    Helix_constructor ctors[2] = {c_nil, c_cons};
+    Helix_sort list_s = Helix_mk_datatype(ctx, Helix_mk_string_symbol(ctx, "IntList"), 2, ctors);
+    check(Helix_get_sort_kind(ctx, list_s) == HELIX_DATATYPE_SORT, "list is datatype");
+    Helix_func_decl f_cons = NULL, t_cons = NULL, cons_accs[2] = {NULL, NULL};
+    Helix_query_constructor(ctx, c_cons, 2, &f_cons, &t_cons, cons_accs);
+    check(f_cons != NULL && t_cons != NULL && cons_accs[0] != NULL && cons_accs[1] != NULL, "query_constructor");
+    Helix_del_constructor(ctx, c_nil);
+    Helix_del_constructor(ctx, c_cons);
+
+    // Invalid sort_ref in mk_datatypes must fail cleanly without leaving a zombie sort
+    Helix_symbol bad_field = Helix_mk_string_symbol(ctx, "bf");
+    Helix_sort bad_fsort = NULL;
+    unsigned bad_ref = 99;
+    Helix_constructor bad_ctor = Helix_mk_constructor(ctx, Helix_mk_string_symbol(ctx, "badc"),
+                                                      Helix_mk_string_symbol(ctx, "is-badc"),
+                                                      1, &bad_field, &bad_fsort, &bad_ref);
+    check(Helix_mk_datatype(ctx, Helix_mk_string_symbol(ctx, "ZombieDT"), 1, &bad_ctor) == NULL,
+          "invalid sort_ref rejected");
+    check(Helix_get_error_code(ctx) == HELIX_INVALID_ARG, "invalid sort_ref error code");
+    Helix_context_reset_error_code(ctx);
+    Helix_del_constructor(ctx, bad_ctor);
+
+    // Mutually recursive datatypes: Tree / Forest
+    Helix_symbol tree_fields[2] = {Helix_mk_string_symbol(ctx, "val"), Helix_mk_string_symbol(ctx, "kids")};
+    Helix_sort tree_sorts[2] = {int_s, NULL};
+    unsigned tree_refs[2] = {0, 1};
+    Helix_constructor c_node = Helix_mk_constructor(ctx, Helix_mk_string_symbol(ctx, "node"),
+                                                    Helix_mk_string_symbol(ctx, "is-node"),
+                                                    2, tree_fields, tree_sorts, tree_refs);
+    Helix_constructor c_fnil = Helix_mk_constructor(ctx, Helix_mk_string_symbol(ctx, "fnil"),
+                                                    Helix_mk_string_symbol(ctx, "is-fnil"),
+                                                    0, NULL, NULL, NULL);
+    Helix_symbol for_fields[2] = {Helix_mk_string_symbol(ctx, "hd"), Helix_mk_string_symbol(ctx, "tl")};
+    Helix_sort for_sorts[2] = {NULL, NULL};
+    unsigned for_refs[2] = {0, 1};
+    Helix_constructor c_fcons = Helix_mk_constructor(ctx, Helix_mk_string_symbol(ctx, "fcons"),
+                                                     Helix_mk_string_symbol(ctx, "is-fcons"),
+                                                     2, for_fields, for_sorts, for_refs);
+    Helix_constructor_list clists[2] = {
+        Helix_mk_constructor_list(ctx, 1, &c_node),
+        Helix_mk_constructor_list(ctx, 2, (Helix_constructor[2]){c_fnil, c_fcons})
+    };
+    Helix_symbol mr_names[2] = {Helix_mk_string_symbol(ctx, "Tree"), Helix_mk_string_symbol(ctx, "Forest")};
+    Helix_sort mr_sorts[2] = {NULL, NULL};
+    Helix_mk_datatypes(ctx, 2, mr_names, mr_sorts, clists);
+    check(Helix_get_error_code(ctx) == HELIX_OK && mr_sorts[0] != NULL && mr_sorts[1] != NULL,
+          "mutually recursive datatypes ok");
+    Helix_del_constructor_list(ctx, clists[0]);
+    Helix_del_constructor_list(ctx, clists[1]);
+    Helix_del_constructor(ctx, c_node);
+    Helix_del_constructor(ctx, c_fnil);
+    Helix_del_constructor(ctx, c_fcons);
+
+    // is_quantifier_forall on a sort must return false with HELIX_OK
+    check(!Helix_is_quantifier_forall(ctx, Helix_sort_to_ast(ctx, int_s)), "sort is not forall");
+    check(Helix_get_error_code(ctx) == HELIX_OK, "is_quantifier_forall on sort leaves HELIX_OK");
+
+    // Solve with tuple + enum
+    Helix_solver s_dt = Helix_mk_solver_for_logic(ctx, Helix_mk_string_symbol(ctx, "ALL"));
+    Helix_ast col = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "col"), color_s);
+    Helix_solver_assert(ctx, s_dt, Helix_mk_eq(ctx, fst_v, Helix_mk_int(ctx, 7, int_s)));
+    check(Helix_get_error_code(ctx) == HELIX_OK, "DT assert 1 OK");
+    Helix_solver_assert(ctx, s_dt, Helix_mk_eq(ctx, col, Helix_mk_app(ctx, cdecls[1], 0, NULL)));
+    check(Helix_get_error_code(ctx) == HELIX_OK, "DT assert 2 OK");
+    Helix_solver_assert(ctx, s_dt, Helix_mk_app(ctx, tdecls[1], 1, &col));
+    check(Helix_get_error_code(ctx) == HELIX_OK, "DT assert 3 OK");
+    check(Helix_solver_check(ctx, s_dt) == HELIX_L_TRUE, "DT tuple+enum SAT");
+
+    // Quantifiers: de Bruijn and *_const + patterns
+    Helix_sort u = Helix_mk_uninterpreted_sort(ctx, Helix_mk_string_symbol(ctx, "U"));
+    Helix_func_decl f = Helix_mk_func_decl(ctx, Helix_mk_string_symbol(ctx, "f"), 1, &u, u);
+    Helix_ast b0 = Helix_mk_bound(ctx, 0, u);
+    Helix_ast fb0 = Helix_mk_app(ctx, f, 1, &b0);
+    Helix_pattern pat = Helix_mk_pattern(ctx, 1, &fb0);
+    Helix_symbol xsym = Helix_mk_string_symbol(ctx, "x");
+    Helix_ast q_db = Helix_mk_forall(ctx, 0, 1, &pat, 1, &u, &xsym, Helix_mk_eq(ctx, fb0, b0));
+    check(Helix_is_quantifier_forall(ctx, q_db), "de Bruijn forall");
+    check(Helix_get_quantifier_num_bound(ctx, q_db) == 1, "quant num bound 1");
+    check(Helix_is_eq_sort(ctx, Helix_get_quantifier_bound_sort(ctx, q_db, 0), u), "quant bound sort U");
+    check(strcmp(Helix_get_symbol_string(ctx, Helix_get_quantifier_bound_name(ctx, q_db, 0)), "x") == 0, "quant bound name");
+    check(Helix_get_quantifier_body(ctx, q_db) != NULL, "quant body non-null");
+    check(Helix_pattern_to_ast(ctx, pat) != NULL, "pattern_to_ast");
+
+    Helix_ast xc = Helix_mk_const(ctx, xsym, u);
+    Helix_app bound[1] = {Helix_to_app(ctx, xc)};
+    Helix_ast q_const = Helix_mk_exists_const(ctx, 0, 1, bound, 0, NULL,
+                                              Helix_mk_not(ctx, Helix_mk_eq(ctx, Helix_mk_app(ctx, f, 1, &xc), xc)));
+    check(Helix_is_quantifier_exists(ctx, q_const), "exists_const");
+
+    Helix_solver s_q = Helix_mk_solver_for_logic(ctx, Helix_mk_string_symbol(ctx, "UF"));
+    Helix_solver_assert(ctx, s_q, q_db);
+    check(Helix_get_error_code(ctx) == HELIX_OK, "quant assert 1 OK");
+    Helix_solver_assert(ctx, s_q, q_const);
+    check(Helix_get_error_code(ctx) == HELIX_OK, "quant assert 2 OK");
+    check(Helix_solver_check(ctx, s_q) == HELIX_L_FALSE, "forall f(x)=x & exists f(x)!=x UNSAT");
+
+    // 2-variable de Bruijn order check: decl_names=[a, b] => bound(0) is b, bound(1) is a
+    Helix_sort real_s = Helix_mk_real_sort(ctx);
+    Helix_sort db2_sorts[2] = {int_s, real_s};
+    Helix_symbol db2_names[2] = {Helix_mk_string_symbol(ctx, "qa"), Helix_mk_string_symbol(ctx, "qb")};
+    Helix_ast db2_body = Helix_mk_eq(ctx, Helix_mk_int2real(ctx, Helix_mk_bound(ctx, 1, int_s)),
+                                     Helix_mk_bound(ctx, 0, real_s));
+    Helix_ast q_db2 = Helix_mk_forall(ctx, 0, 0, NULL, 2, db2_sorts, db2_names, db2_body);
+    check(q_db2 != NULL && Helix_get_error_code(ctx) == HELIX_OK, "2-var de Bruijn forall ok");
+    check(Helix_is_eq_sort(ctx, Helix_get_quantifier_bound_sort(ctx, q_db2, 0), int_s), "db2 var 0 is Int");
+    check(Helix_is_eq_sort(ctx, Helix_get_quantifier_bound_sort(ctx, q_db2, 1), real_s), "db2 var 1 is Real");
+    // Non-Bool quantifier body rejected with HELIX_SORT_ERROR
+    check(Helix_mk_forall(ctx, 0, 0, NULL, 1, &int_s, &xsym, Helix_mk_int(ctx, 1, int_s)) == NULL,
+          "non-Bool quantifier body rejected");
+    check(Helix_get_error_code(ctx) == HELIX_SORT_ERROR, "non-Bool quantifier body error code");
+    Helix_context_reset_error_code(ctx);
+    // Duplicate bound var rejected in *_const
+    Helix_app dup_bound[2] = {Helix_to_app(ctx, xc), Helix_to_app(ctx, xc)};
+    check(Helix_mk_forall_const(ctx, 0, 2, dup_bound, 0, NULL, Helix_mk_true(ctx)) == NULL,
+          "duplicate bound var rejected");
+    check(Helix_get_error_code(ctx) == HELIX_INVALID_ARG, "duplicate bound var error code");
+    Helix_context_reset_error_code(ctx);
+
+    // Substitution & simplification
+    Helix_ast c1 = Helix_mk_int(ctx, 1, int_s);
+    Helix_ast c2 = Helix_mk_int(ctx, 2, int_s);
+    Helix_ast x_i = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "xi"), int_s);
+    Helix_ast add_x1 = Helix_mk_add(ctx, 2, (Helix_ast[2]){x_i, c1});
+    Helix_ast subst_res = Helix_substitute(ctx, add_x1, 1, &x_i, &c2);
+    Helix_ast simp_res = Helix_simplify(ctx, subst_res);
+    int simp_i = 0;
+    check(Helix_get_numeral_int(ctx, simp_res, &simp_i) && simp_i == 3, "simplify(2+1)==3");
+
+    Helix_ast bv_var = Helix_mk_bound(ctx, 0, int_s);
+    Helix_ast sv_res = Helix_substitute_vars(ctx, bv_var, 1, &c2);
+    check(Helix_is_eq_ast(ctx, sv_res, c2), "substitute_vars");
+
+    // Cross-context translate
+    Helix_context ctx2 = Helix_mk_context(NULL);
+    Helix_ast trans = Helix_translate(ctx, add_x1, ctx2);
+    check(trans != NULL && Helix_is_well_sorted(ctx2, trans), "translate AST across contexts");
+    check(strlen(Helix_ast_to_string(ctx2, trans)) > 0, "translated AST printable");
+    Helix_del_context(ctx2);
+
+    Helix_del_context(ctx);
+}
+
+static void test_cores_assumptions_proof_interp_parse(void) {
+    Helix_config cfg = Helix_mk_config();
+    Helix_set_param_value(cfg, "unsat_core", "true");
+    Helix_set_param_value(cfg, "proof", "true");
+    Helix_set_param_value(cfg, "interpolants", "true");
+    Helix_context ctx = Helix_mk_context(cfg);
+    Helix_del_config(cfg);
+    Helix_set_error_handler(ctx, NULL);
+
+    Helix_sort bool_s = Helix_mk_bool_sort(ctx);
+    Helix_sort int_s = Helix_mk_int_sort(ctx);
+    Helix_ast p = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "p"), bool_s);
+    Helix_ast q = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "q"), bool_s);
+    Helix_ast t1 = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "t1"), bool_s);
+    Helix_ast t2 = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "t2"), bool_s);
+    Helix_ast t3 = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "t3"), bool_s);
+
+    Helix_solver s = Helix_mk_solver_for_logic(ctx, Helix_mk_string_symbol(ctx, "QF_LIA"));
+    Helix_solver_assert_and_track(ctx, s, p, t1);
+    Helix_solver_assert_and_track(ctx, s, Helix_mk_not(ctx, p), t2);
+    Helix_solver_assert_and_track(ctx, s, q, t3);
+    check(Helix_solver_check(ctx, s) == HELIX_L_FALSE, "tracked formula UNSAT");
+
+    // Calling get_model on UNSAT must return NULL without leaking memory
+    Helix_model bad_m = Helix_solver_get_model(ctx, s);
+    check(bad_m == NULL && Helix_get_error_code(ctx) == HELIX_EXCEPTION, "get_model on UNSAT fails cleanly");
+    Helix_context_reset_error_code(ctx);
+
+    Helix_ast_vector core = Helix_solver_get_unsat_core(ctx, s);
+    check(core != NULL && Helix_ast_vector_size(ctx, core) == 2, "unsat core size == 2");
+    bool saw_t1 = false, saw_t2 = false;
+    for (unsigned i = 0; i < Helix_ast_vector_size(ctx, core); ++i) {
+        Helix_ast ce = Helix_ast_vector_get(ctx, core, i);
+        if (Helix_is_eq_ast(ctx, ce, t1)) saw_t1 = true;
+        if (Helix_is_eq_ast(ctx, ce, t2)) saw_t2 = true;
+    }
+    check(saw_t1 && saw_t2, "unsat core contains exact tracked literals t1 and t2");
+    Helix_ast proof_ast = Helix_solver_get_proof(ctx, s);
+    check(proof_ast != NULL, "proof AST non-null");
+    check(strlen(Helix_solver_get_proof_string(ctx, s)) > 0, "proof string non-empty");
+
+    // Unsat assumptions
+    Helix_solver s2 = Helix_mk_solver_for_logic(ctx, Helix_mk_string_symbol(ctx, "QF_UF"));
+    Helix_ast a = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "a"), bool_s);
+    Helix_ast b = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "b"), bool_s);
+    Helix_ast assumps[2] = {a, b};
+    Helix_solver_assert(ctx, s2, Helix_mk_not(ctx, Helix_mk_and(ctx, 2, assumps)));
+    check(Helix_solver_check_assumptions(ctx, s2, 2, assumps) == HELIX_L_FALSE, "assumptions UNSAT");
+    Helix_ast_vector ua = Helix_solver_get_unsat_assumptions(ctx, s2);
+    check(ua != NULL && Helix_ast_vector_size(ctx, ua) >= 1, "unsat assumptions non-empty");
+
+    // Interpolants
+    Helix_solver s3 = Helix_mk_solver_for_logic(ctx, Helix_mk_string_symbol(ctx, "QF_LIA"));
+    Helix_ast x = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "x"), int_s);
+    Helix_ast y = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "y"), int_s);
+    Helix_ast pa = Helix_mk_and(ctx, 2, (Helix_ast[2]){Helix_mk_ge(ctx, x, y), Helix_mk_ge(ctx, y, Helix_mk_int(ctx, 5, int_s))});
+    Helix_ast pb = Helix_mk_le(ctx, x, Helix_mk_int(ctx, 3, int_s));
+    Helix_ast parts[2] = {pa, pb};
+    int starts[2] = {0, 1};
+    Helix_solver_assert(ctx, s3, pa);
+    Helix_solver_assert(ctx, s3, pb);
+    check(Helix_solver_check(ctx, s3) == HELIX_L_FALSE, "interp formula UNSAT");
+    Helix_ast_vector itps = Helix_solver_get_interpolants(ctx, s3, 2, parts, starts);
+    check(itps != NULL && Helix_ast_vector_size(ctx, itps) == 1, "one interpolant returned");
+
+    // Parse standalone + from_string + to_string
+    Helix_ast_vector parsed = Helix_parse_smtlib2_string(ctx,
+        "(declare-const z Int) (assert (> z 0)) (assert (< z 10))");
+    check(parsed != NULL && Helix_ast_vector_size(ctx, parsed) == 2, "parsed 2 assertions");
+
+    Helix_solver s4 = Helix_mk_solver(ctx);
+    Helix_solver_from_string(ctx, s4, "(set-logic QF_UF) (declare-sort SU 0) (declare-const wu SU) (assert (= wu wu))");
+    check(Helix_solver_check(ctx, s4) == HELIX_L_TRUE, "from_string SAT");
+    const char* s4_str = Helix_solver_to_string(ctx, s4);
+    check(strstr(s4_str, "set-logic QF_UF") != NULL, "to_string contains set-logic QF_UF");
+    check(strstr(s4_str, "declare-sort SU 0") != NULL, "to_string contains declare-sort SU 0");
+    check(strstr(s4_str, "declare-fun wu") != NULL, "to_string contains wu");
+    check(Helix_ast_vector_size(ctx, Helix_solver_get_assertions(ctx, s4)) == 1, "1 assertion");
+    Helix_solver s5 = Helix_mk_solver(ctx);
+    Helix_solver_from_string(ctx, s5, s4_str);
+    check(Helix_get_error_code(ctx) == HELIX_OK && Helix_solver_check(ctx, s5) == HELIX_L_TRUE,
+          "to_string round-trips through from_string");
+
+    Helix_del_context(ctx);
+}
+
+int main(void) {
+    test_version_and_errors();
+    test_symbols_params_containers();
+    test_arith_real_and_model_snapshot();
+    test_bv_and_arrays();
+    test_datatypes_quantifiers_and_subst();
+    test_cores_assumptions_proof_interp_parse();
+    printf("All C11 API tests passed!\n");
+    return 0;
+}

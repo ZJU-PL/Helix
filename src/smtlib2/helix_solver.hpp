@@ -29,12 +29,17 @@ namespace helix {
 
 class HelixSolver : public Script {
 public:
+    // Self-contained owning constructor (manages its own NullLogger and OptionMap).
+    HelixSolver();
     explicit HelixSolver(OptionMap& options);
     ~HelixSolver() override;
 
     HelixSolver(const HelixSolver&) = delete;
     HelixSolver& operator=(const HelixSolver&) = delete;
 
+    OptionMap& options() noexcept { return options_; }
+    const OptionMap& options() const noexcept { return options_; }
+    LogProxy& logger() noexcept { return options_.logger(); }
     Theory& theory() override { return theory_; }
     void set_logic(const std::string& logic) override;
     void set_option(std::string_view opt, const OptionValue& value) override;
@@ -150,6 +155,8 @@ private:
     LBool check_sat_internal(bool has_assumptions, std::span<Term* const> assumptions);
     Term* simplify_term_rec(Term* t);
 
+    std::unique_ptr<LogProxy> owned_logger_;
+    std::unique_ptr<OptionMap> owned_options_;
     OptionMap& options_;
     Theory theory_;
     TimeoutHandler timeout_;

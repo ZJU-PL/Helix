@@ -1,6 +1,7 @@
 #pragma once
 
 #include "logic/bigint.hpp"
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -16,7 +17,7 @@ public:
     struct BigRat {
         BigInt num;
         BigInt den;
-        mutable uint32_t refcount = 1; // single-threaded solver => non-atomic fast inc/dec
+        mutable std::atomic<uint32_t> refcount{1}; // atomic so cross-thread teardown/sharing is race-free
         BigRat(BigInt n, BigInt d) : num(std::move(n)), den(std::move(d)) {}
     };
 
@@ -24,7 +25,7 @@ public:
 
     Rational(const Rational& o) noexcept : num_(o.num_), den_(o.den_) {
         if (den_ == -1) {
-            big_ptr()->refcount++;
+            big_ptr()->refcount.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -38,7 +39,7 @@ public:
             if (den_ == -1) release();
             num_ = o.num_;
             den_ = o.den_;
-            if (den_ == -1) big_ptr()->refcount++;
+            if (den_ == -1) big_ptr()->refcount.fetch_add(1, std::memory_order_relaxed);
         }
         return *this;
     }
@@ -132,7 +133,7 @@ private:
 
     void release() noexcept {
         BigRat* p = big_ptr();
-        if (--p->refcount == 0) {
+        if (p->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             free_big(p);
         }
     }

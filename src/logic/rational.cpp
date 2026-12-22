@@ -51,26 +51,27 @@ inline BigInt i128_to_bigint(i128 v) {
     return neg ? -r : r;
 }
 
-// Single-threaded freelist pool for BigRat to avoid heap churn on >63-bit overflows
-// and reuse GMP limb allocations cleanly (freed at exit for zero leaks under LSan).
+// Per-thread freelist pool for BigRat to avoid heap churn on >63-bit overflows
+// and reuse GMP limb allocations cleanly (freed at thread exit for zero leaks under LSan).
+// State: 0 = uninitialized, 1 = alive, -1 = destroyed (avoids resurrecting during teardown).
 constexpr size_t kBigRatPoolMax = 1024;
-bool g_big_rat_pool_alive = false;
+thread_local int g_big_rat_pool_state = 0;
 
 struct BigRatPool {
     std::vector<Rational::BigRat*> free_list;
     BigRatPool() {
         free_list.reserve(256);
-        g_big_rat_pool_alive = true;
+        g_big_rat_pool_state = 1;
     }
     ~BigRatPool() {
-        g_big_rat_pool_alive = false;
+        g_big_rat_pool_state = -1;
         for (Rational::BigRat* p : free_list) delete p;
         free_list.clear();
     }
 };
 
 BigRatPool& big_rat_pool() noexcept {
-    static BigRatPool pool;
+    thread_local BigRatPool pool;
     return pool;
 }
 
@@ -106,20 +107,22 @@ const Rational& Rational::nan() noexcept {
 }
 
 Rational::BigRat* Rational::alloc_big(BigInt n, BigInt d) {
-    BigRatPool& pool = big_rat_pool();
-    if (g_big_rat_pool_alive && !pool.free_list.empty()) {
-        BigRat* p = pool.free_list.back();
-        pool.free_list.pop_back();
-        mpz_swap(p->num.raw(), n.raw());
-        mpz_swap(p->den.raw(), d.raw());
-        p->refcount = 1;
-        return p;
+    if (g_big_rat_pool_state >= 0) {
+        BigRatPool& pool = big_rat_pool();
+        if (g_big_rat_pool_state == 1 && !pool.free_list.empty()) {
+            BigRat* p = pool.free_list.back();
+            pool.free_list.pop_back();
+            mpz_swap(p->num.raw(), n.raw());
+            mpz_swap(p->den.raw(), d.raw());
+            p->refcount.store(1, std::memory_order_relaxed);
+            return p;
+        }
     }
     return new BigRat(std::move(n), std::move(d));
 }
 
 void Rational::free_big(BigRat* p) noexcept {
-    if (g_big_rat_pool_alive) {
+    if (g_big_rat_pool_state == 1) {
         BigRatPool& pool = big_rat_pool();
         if (pool.free_list.size() < kBigRatPoolMax) {
             pool.free_list.push_back(p);
@@ -187,17 +190,7 @@ Rational Rational::value_of(const BigInt& num) {
     if (num.fits_i64_abs_safe()) {
         return Rational(num.to_i64(), 1, RawTag{});
     }
-    BigRatPool& pool = big_rat_pool();
-    BigRat* p = nullptr;
-    if (g_big_rat_pool_alive && !pool.free_list.empty()) {
-        p = pool.free_list.back();
-        pool.free_list.pop_back();
-        mpz_set(p->num.raw(), num.raw());
-        mpz_set_ui(p->den.raw(), 1);
-        p->refcount = 1;
-    } else {
-        p = new BigRat(num, BigInt::one());
-    }
+    BigRat* p = alloc_big(BigInt(num), BigInt::one());
     return Rational(static_cast<int64_t>(reinterpret_cast<uintptr_t>(p)), -1, RawTag{});
 }
 

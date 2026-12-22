@@ -100,4 +100,11 @@ private:
     std::ostream* out_ = &std::cerr;
 };
 
+class NullLogger : public LogProxy {
+public:
+    NullLogger() { level_ = LOGLEVEL_OFF; }
+    void log(int /*level*/, const std::string& /*msg*/) override {}
+    void out_of_memory(const char* /*msg*/) override {}
+};
+
 } // namespace helix

@@ -152,6 +152,14 @@ if(HELIX_HAS_CMS)
     endif()
 endif()
 
+if(HELIX_BUILD_SHARED)
+    set_target_properties(helix_core PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+endif()
+
 if(HELIX_IPO_ENABLED)
     set_property(TARGET helix_core PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 endif()
@@ -167,7 +175,113 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/helix"
     FILES_MATCHING
     PATTERN "*.hpp"
+    PATTERN "api" EXCLUDE
 )
+
+set(HELIX_API_SOURCES
+    api/api_context.cpp
+    api/api_ast.cpp
+    api/api_solver.cpp
+    util/library_info.cpp
+)
+
+if(HELIX_BUILD_C_API)
+    add_library(helix_api STATIC ${HELIX_API_SOURCES})
+    add_library(Helix::api ALIAS helix_api)
+    target_compile_features(helix_api PUBLIC cxx_std_20)
+    target_include_directories(helix_api
+        PUBLIC
+            $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_link_libraries(helix_api
+        PUBLIC
+            helix_core
+        PRIVATE
+            helix_warnings
+    )
+    if(HELIX_BUILD_SHARED)
+        set_target_properties(helix_api PROPERTIES
+            POSITION_INDEPENDENT_CODE ON
+            CXX_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON
+        )
+    endif()
+    if(HELIX_IPO_ENABLED)
+        set_property(TARGET helix_api PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+    endif()
+    install(TARGETS helix_api
+        EXPORT HelixTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+    install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/helix/"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/helix"
+        FILES_MATCHING
+        PATTERN "*.h"
+    )
+endif()
+
+if(HELIX_BUILD_SHARED)
+    add_library(helix_shared SHARED
+        ${HELIX_API_SOURCES}
+    )
+    add_library(Helix::shared ALIAS helix_shared)
+    set_target_properties(helix_shared PROPERTIES
+        OUTPUT_NAME helix
+        VERSION "${PROJECT_VERSION}"
+        SOVERSION "${PROJECT_VERSION_MAJOR}"
+        CXX_VISIBILITY_PRESET hidden
+        C_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+    target_compile_definitions(helix_shared
+        PRIVATE
+            HELIX_BUILDING_SHARED
+            "HELIX_VERSION_STRING=\"${PROJECT_VERSION}\""
+        INTERFACE
+            HELIX_USING_SHARED
+    )
+    target_include_directories(helix_shared
+        PUBLIC
+            $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_link_libraries(helix_shared
+        PRIVATE
+            helix_core
+            helix_warnings
+    )
+    if(APPLE)
+        target_link_options(helix_shared PRIVATE
+            "LINKER:-exported_symbol,_Helix_*"
+            "LINKER:-exported_symbol,_helix_version_string"
+        )
+    elseif(UNIX)
+        target_link_options(helix_shared PRIVATE "LINKER:--exclude-libs,ALL")
+    endif()
+    if(HELIX_IPO_ENABLED)
+        set_property(TARGET helix_shared PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+    endif()
+    install(TARGETS helix_shared
+        EXPORT HelixTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+    if(NOT HELIX_BUILD_C_API)
+        install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/helix/"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/helix"
+            FILES_MATCHING
+            PATTERN "*.h"
+        )
+    endif()
+endif()
 
 if(HELIX_BUILD_CLI)
     add_executable(helix main.cpp)

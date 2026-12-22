@@ -4,18 +4,22 @@
 #include "option/option_map.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
+#include "util/error_boundary.hpp"
 #include "util/logger.hpp"
 #include "util/signal_handler.hpp"
 #include "util/statistics.hpp"
 #include "util/timeout.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #define CHECK(cond)                                                              \
     do {                                                                         \
@@ -253,10 +257,123 @@ static void test_signal_handler_and_cancellation() {
     ++g_passed;
 }
 
+static void test_owning_solver_and_boundary() {
+    // 1. Self-contained owning HelixSolver() requires no external OptionMap or LogProxy.
+    {
+        HelixSolver solver;
+        solver.options().set(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser parser(solver, solver.options(), out);
+        parser.parse_string(R"(
+            (set-logic QF_BV)
+            (declare-const x (_ BitVec 8))
+            (assert (= (bvadd x #x01) #x00))
+            (check-sat)
+        )");
+        CHECK(out.str().find("sat") != std::string::npos);
+    }
+
+    // 2. Uniform exception boundary maps C++ exceptions to status + message.
+    {
+        std::string err;
+        CHECK(run_exception_boundary(err, [] {}) == BoundaryStatus::OK);
+        CHECK(err.empty());
+
+        CHECK(run_exception_boundary(err, [] { throw SMTLIBException("bad input"); }) ==
+              BoundaryStatus::SOLVER_ERROR);
+        CHECK(err == "bad input");
+
+        CHECK(run_exception_boundary(err, [] { throw std::invalid_argument("null handle"); }) ==
+              BoundaryStatus::INVALID_ARGUMENT);
+        CHECK(err == "null handle");
+
+        CHECK(run_exception_boundary(err, [] { throw std::bad_alloc(); }) ==
+              BoundaryStatus::OUT_OF_MEMORY);
+
+        CHECK(run_exception_boundary(err, [] { throw std::runtime_error("boom"); }) ==
+              BoundaryStatus::INTERNAL_ERROR);
+        CHECK(err == "boom");
+
+        CHECK(run_exception_boundary(err, [] { throw 42; }) == BoundaryStatus::INTERNAL_ERROR);
+    }
+
+    std::cout << "[PASS] test_owning_solver_and_boundary\n";
+    ++g_passed;
+}
+
+static void test_multithreaded_rational_and_solvers() {
+    constexpr int kThreads = 8;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([t, &failures]() {
+            try {
+                // Stress thread-local BigRatPool and atomic BigRat refcount on >63-bit values.
+                BigInt base = BigInt::pow2(100) + BigInt(t + 1);
+                Rational acc = Rational::value_of(base, BigInt(3));
+                for (int i = 0; i < 200; ++i) {
+                    Rational step = Rational::value_of(BigInt::pow2(90) + BigInt(i));
+                    Rational tmp = acc + step;
+                    Rational copy = tmp;
+                    acc = copy - step;
+                }
+                if (acc != Rational::value_of(base, BigInt(3))) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+
+                // Independent owning HelixSolver instances solving QF_LIA and QF_BV concurrently.
+                for (int iter = 0; iter < 5; ++iter) {
+                    HelixSolver solver;
+                    solver.options().set(":print-success", false);
+                    std::ostringstream out;
+                    SMTLIB2Parser parser(solver, solver.options(), out);
+                    parser.parse_string(R"(
+                        (set-logic QF_LIA)
+                        (declare-const x Int)
+                        (declare-const y Int)
+                        (assert (>= x 100000000000000000000000000000))
+                        (assert (= y (+ x 42)))
+                        (assert (< y 100000000000000000000000000040))
+                        (check-sat)
+                    )");
+                    if (out.str().find("unsat") == std::string::npos) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    solver.reset();
+                    std::ostringstream out2;
+                    SMTLIB2Parser parser2(solver, solver.options(), out2);
+                    parser2.parse_string(R"(
+                        (set-logic QF_BV)
+                        (declare-const x (_ BitVec 16))
+                        (assert (= (bvadd x #x0001) #x0000))
+                        (check-sat)
+                    )");
+                    if (out2.str().find("sat") == std::string::npos) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    CHECK(failures.load() == 0);
+
+    std::cout << "[PASS] test_multithreaded_rational_and_solvers\n";
+    ++g_passed;
+}
+
 int main() {
     test_stats_registry();
     test_solver_stats_integration();
     test_signal_handler_and_cancellation();
+    test_owning_solver_and_boundary();
+    test_multithreaded_rational_and_solvers();
     std::cout << "All " << g_passed << " infra tests passed!\n";
     return 0;
 }
