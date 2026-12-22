@@ -143,9 +143,8 @@ int main(int argc, char** argv) {
             const auto& log = solver.theory().logic();
             std::vector<helix::Term*> allowed = actx.assertions;
             allowed.insert(allowed.end(), actx.assumptions.begin(), actx.assumptions.end());
-            const bool check_prov = !(log.is_bit_vector() && log.name() != "ALL");
-            const std::vector<helix::Term*>* prov_ptr = check_prov ? &allowed : nullptr;
-            if (prov_ptr && log.name() == "ALL") {
+            const std::vector<helix::Term*>* prov_ptr = &allowed;
+            if (log.is_bit_vector()) {
                 std::unordered_set<helix::Term*, helix::TermPtrHash, helix::TermPtrEq> vis;
                 for (helix::Term* t : allowed) {
                     std::vector<helix::Term*> st{t};

@@ -283,7 +283,6 @@ bool check_local_cc(Theory& th, const std::vector<Term*>& clause_lits) {
             Term* t = st.back(); st.pop_back();
             if (!t || !terms.insert(t).second) continue;
             if (t->is_application()) {
-                if (t->as_app()->function()->name() == smtlib::ITE) has_ite = true;
                 for (Term* p : t->as_app()->parameters()) st.push_back(p);
             }
         }
@@ -292,12 +291,16 @@ bool check_local_cc(Theory& th, const std::vector<Term*>& clause_lits) {
         bool neg = false;
         Term* atom = strip_neg(lt, neg);
         Term *a = nullptr, *b = nullptr;
-        if (!is_eq_pair(atom, a, b)) return true; // contains predicate literal
+        if (!is_eq_pair(atom, a, b)) {
+            if (!atom || !atom->sort()->real_sort()->is_bool_sort()) return false;
+            a = atom;
+            b = th.true_term();
+        }
         add_sub(a); add_sub(b);
         if (neg) neg_eqs.emplace_back(a, b);
         else pos_eqs.emplace_back(a, b);
     }
-    if (has_ite) return true;
+    (void)has_ite;
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> uf;
     std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> sz;
     std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> parents;
@@ -554,7 +557,8 @@ bool verify_farkas_clause(Theory& th, const std::vector<Term*>& lits,
                 }
             }
         }
-        return true; // allow symbolic/slack LA lemma emitted without explicit flattened coeffs
+        out_error = ":farkas missing explicit multipliers";
+        return false;
     }
     std::vector<Rational> coeffs = parse_coeff_list(coeff_str);
     if (coeffs.size() != lits.size()) {
@@ -1625,7 +1629,7 @@ bool verify_arith_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::
                     if (rule == ResoluteRule::POLY_MUL) {
                         auto [oka, pa] = expand_poly(a);
                         auto [okb, pb] = expand_poly(b);
-                        if (oka && okb && pa != pb) {
+                        if (!oka || !okb || pa != pb) {
                             out_error = ":poly* polynomial equality mismatch";
                             return false;
                         }
@@ -1964,7 +1968,10 @@ bool verify_arith_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::
                             mt->as_app()->num_params() != 2) continue;
                         Term* denom = unwrap_annot(mt->as_app()->param(1));
                         if (d.num_summands() == 1 && !strict && se.value == Rational::mone() && d.constant().is_zero()) {
-                            return true; // 0 <= (mod x k)
+                            bool non_zero_d = (denom && denom->is_constant() &&
+                                               denom->as_const()->rational().is_integral() &&
+                                               !denom->as_const()->rational().is_zero());
+                            if (non_zero_d || has_denom_zero_guard(denom)) return true; // 0 <= (mod x k)
                         }
                         if (denom && denom->is_constant() && denom->as_const()->rational().is_integral()) {
                             Rational abs_k = denom->as_const()->rational().abs();
@@ -3016,6 +3023,96 @@ bool verify_ite_proxy_clause(Theory& th, const std::vector<Term*>& lits,
                                   (fn == smtlib::GEQ) ? (r0 >= r1) : (r0 > r1);
                         if ((cv && match_t) || (!cv && match_e)) return true;
                     }
+                }
+                auto eval_const_bool = [&](auto&& self, Term* e, bool& out, int depth) -> bool {
+                    if (depth > 24 || !e) return false;
+                    e = unwrap_annot(e);
+                    if (e == th.true_term()) { out = true; return true; }
+                    if (e == th.false_term()) { out = false; return true; }
+                    if (!e->is_application()) return false;
+                    auto* ap = e->as_app();
+                    std::string_view fn = ap->function()->name();
+                    if (fn == smtlib::NOT && ap->num_params() == 1) {
+                        bool b = false;
+                        if (!self(self, ap->param(0), b, depth + 1)) return false;
+                        out = !b; return true;
+                    }
+                    if (fn == smtlib::AND) {
+                        bool has_false = false, all_known = true;
+                        for (Term* ch : ap->parameters()) {
+                            bool b = false;
+                            if (!self(self, ch, b, depth + 1)) all_known = false;
+                            else if (!b) { has_false = true; break; }
+                        }
+                        if (has_false) { out = false; return true; }
+                        if (all_known) { out = true; return true; }
+                        return false;
+                    }
+                    if (fn == smtlib::OR) {
+                        bool has_true = false, all_known = true;
+                        for (Term* ch : ap->parameters()) {
+                            bool b = false;
+                            if (!self(self, ch, b, depth + 1)) all_known = false;
+                            else if (b) { has_true = true; break; }
+                        }
+                        if (has_true) { out = true; return true; }
+                        if (all_known) { out = false; return true; }
+                        return false;
+                    }
+                    if (fn == smtlib::IMPLIES && ap->num_params() == 2) {
+                        bool a = false, b = false;
+                        bool oka = self(self, ap->param(0), a, depth + 1);
+                        bool okb = self(self, ap->param(1), b, depth + 1);
+                        if ((oka && !a) || (okb && b)) { out = true; return true; }
+                        if (oka && okb) { out = !a || b; return true; }
+                        return false;
+                    }
+                    if (fn == smtlib::XOR && ap->num_params() == 2) {
+                        bool a = false, b = false;
+                        if (!self(self, ap->param(0), a, depth + 1) || !self(self, ap->param(1), b, depth + 1)) return false;
+                        out = (a != b); return true;
+                    }
+                    if (fn == smtlib::ITE && ap->num_params() == 3) {
+                        bool c = false;
+                        if (!self(self, ap->param(0), c, depth + 1)) return false;
+                        return self(self, ap->param(c ? 1 : 2), out, depth + 1);
+                    }
+                    if (fn == smtlib::EQUALS && ap->num_params() == 2) {
+                        Term* p0 = unwrap_annot(ap->param(0));
+                        Term* p1 = unwrap_annot(ap->param(1));
+                        if (p0 == p1) { out = true; return true; }
+                        if (p0->sort()->real_sort()->is_bool_sort()) {
+                            bool a = false, b = false;
+                            if (!self(self, p0, a, depth + 1) || !self(self, p1, b, depth + 1)) return false;
+                            out = (a == b); return true;
+                        }
+                        if (p0->sort()->real_sort()->is_numeric_sort() && p1->sort()->real_sort()->is_numeric_sort()) {
+                            Rational r0, r1;
+                            if (eval_const_int(eval_const_int, p0, r0) && eval_const_int(eval_const_int, p1, r1)) {
+                                out = (r0 == r1); return true;
+                            }
+                            SMTAffineTerm af = SMTAffineTerm::from_term(p0);
+                            af.add(Rational::mone(), SMTAffineTerm::from_term(p1));
+                            if (af.is_constant()) { out = af.constant().is_zero(); return true; }
+                        }
+                        return false;
+                    }
+                    if ((fn == smtlib::LEQ || fn == smtlib::LT || fn == smtlib::GEQ || fn == smtlib::GT) &&
+                        ap->num_params() == 2) {
+                        Rational r0, r1;
+                        if (eval_const_int(eval_const_int, ap->param(0), r0) &&
+                            eval_const_int(eval_const_int, ap->param(1), r1)) {
+                            out = (fn == smtlib::LEQ) ? (r0 <= r1) :
+                                  (fn == smtlib::LT)  ? (r0 < r1) :
+                                  (fn == smtlib::GEQ) ? (r0 >= r1) : (r0 > r1);
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                bool cb_val = false;
+                if (eval_const_bool(eval_const_bool, c_raw, cb_val, 0)) {
+                    if ((cb_val && match_t) || (!cb_val && match_e)) return true;
                 }
                 return false;
             }

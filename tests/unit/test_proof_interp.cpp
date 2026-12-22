@@ -1718,6 +1718,126 @@ void test_scaled_trichotomy_and_strict_farkas() {
     std::cout << "[PASS] test_scaled_trichotomy_and_strict_farkas\n";
 }
 
+void test_java_smtinterpol_parity_and_strictness() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "FAIL: " << msg << "\n";
+            std::exit(1);
+        }
+    };
+    auto check_zero_oracle = [&](const char* name, const char* smt) {
+        DefaultLogger logger;
+        OptionMap opts(logger, true);
+        opts.set(":print-success", false);
+        opts.set(":produce-proofs", true);
+        opts.set(":proof-level", std::string("FULL"));
+        HelixSolver solver(opts);
+        std::ostringstream out;
+        SMTLIB2Parser parser(solver, opts, out);
+        chk(parser.parse_string(smt) == 0, name);
+        Term* pf = solver.get_proof();
+        ResoluteStats rs;
+        const auto actx = solver.alethe_export_context();
+        std::vector<Term*> allowed = actx.assertions;
+        allowed.insert(allowed.end(), actx.assumptions.begin(), actx.assumptions.end());
+        std::string err;
+        chk(ProofEngine::check_resolute_proof(
+                solver.theory(), pf, err, &rs, false, &actx.aux_defs, &allowed),
+            (std::string(name) + " failed Resolute check: " + err).c_str());
+        chk(rs.oracle_steps == 0, (std::string(name) + " had oracle steps").c_str());
+    };
+
+    check_zero_oracle(
+        "parity-mod-neg-divisor",
+        "(set-logic QF_LIA)\n"
+        "(declare-fun x () Int)\n"
+        "(assert (not (= (mod x 101) (mod x (- 101)))))\n"
+        "(check-sat)\n");
+
+    check_zero_oracle(
+        "parity-poly-mul-assumption",
+        "(set-logic ALL)\n"
+        "(declare-fun x () Real)\n"
+        "(declare-fun y () Real)\n"
+        "(check-sat-assuming ((not (= (* x y) (* y x)))))\n");
+
+    check_zero_oracle(
+        "parity-horn-non-bv-quant",
+        "(set-logic HORN)\n"
+        "(declare-fun a () Real)\n"
+        "(assert (= a 0.0))\n"
+        "(assert (forall ((q3 Real) (q4 Bool)) (distinct (- q3 (+ q3 q3)) (+ q3 q3) q3)))\n"
+        "(check-sat)\n");
+
+    check_zero_oracle(
+        "parity-gomory-lia-unsat",
+        "(set-logic QF_LIA)\n"
+        "(declare-fun x () Int)\n"
+        "(declare-fun y () Int)\n"
+        "(assert (<= (+ (* 3 x) (* 2 y)) 4))\n"
+        "(assert (<= 3 (+ (* 3 x) (* 2 y))))\n"
+        "(assert (<= (- (* 3 x) (* 2 y)) 2))\n"
+        "(assert (<= 1 (- (* 3 x) (* 2 y))))\n"
+        "(check-sat)\n");
+
+    // Negative strictness checks matching Java SMTInterpol MinimalProofChecker.
+    Theory th(Logics::value_of("QF_UFLIA"));
+    Sort* ints = th.int_sort();
+    Sort* bs = th.bool_sort();
+    Sort* p1[1] = {bs};
+    Sort* ps2[2] = {ints, ints};
+    Sort* u1[1] = {ints};
+    FunctionSymbol* f_ax = th.get_or_create_instantiated_fun("axiom", {}, p1, bs, FunctionSymbol::INTERNAL);
+    FunctionSymbol* pred_p = th.declare_fun("P", u1, bs);
+    FunctionSymbol* le_f = th.get_function(smtlib::LEQ, ps2);
+    FunctionSymbol* mod_f = th.get_function(smtlib::MOD, ps2);
+    FunctionSymbol* div_f = th.get_function(smtlib::DIV, ps2);
+    Term* a = th.term(th.declare_fun("a", {}, ints));
+    Term* b = th.term(th.declare_fun("b", {}, ints));
+    Term* c = th.term(th.declare_fun("c", {}, bs));
+    Term* z0 = th.constant(Rational::zero(), ints);
+    Term* c2 = th.constant(Rational::value_of(2), ints);
+    auto mk_ax = [&](std::string_view rule, Term* body) -> Term* {
+        std::vector<Annotation> anns(1);
+        anns[0].key = th.intern_string(rule);
+        anns[0].value = std::monostate{};
+        return th.term(f_ax, th.annotated_term(anns, body));
+    };
+
+    std::string err;
+    Term* l1 = th.term(le_f, a, z0);
+    Term* l2 = th.term(le_f, b, z0);
+    Term* l3 = th.term(le_f, z0, a);
+    Term* bad_bare_farkas = mk_ax(":farkas", th.term(th.or_fun(), l1, l2, l3));
+    chk(!ProofEngine::check_resolute_proof(th, bad_bare_farkas, err, nullptr, false) &&
+            err.find("missing explicit multipliers") != std::string::npos,
+        ("Bare 3-lit :farkas must be rejected, got: " + err).c_str());
+
+    err.clear();
+    Term* bad_cong_pred = mk_ax(":cong", th.term(th.or_fun(), th.term(pred_p, a), th.term(th.not_fun(), th.mk_eq(a, b))));
+    chk(!ProofEngine::check_resolute_proof(th, bad_cong_pred, err, nullptr, false),
+        "Bogus predicate :cong must be rejected");
+
+    err.clear();
+    Term* ite_ab = th.term(th.get_ite_fun(ints), c, a, b);
+    Term* bad_cong_ite = mk_ax(":cong", th.term(th.or_fun(), th.mk_eq(ite_ab, b), th.term(th.not_fun(), th.mk_eq(a, b))));
+    chk(!ProofEngine::check_resolute_proof(th, bad_cong_ite, err, nullptr, false),
+        "Bogus ITE :cong must be rejected");
+
+    err.clear();
+    Term* mod0 = th.term(mod_f, a, z0);
+    Term* bad_mod0 = mk_ax(":mod-def", th.term(le_f, z0, mod0));
+    chk(!ProofEngine::check_resolute_proof(th, bad_mod0, err, nullptr, false),
+        "Unguarded 0 <= (mod a 0) must be rejected by :mod-def");
+
+    err.clear();
+    Term* bad_polymul = mk_ax(":poly*", th.mk_eq(th.term(div_f, a, c2), th.term(div_f, b, c2)));
+    chk(!ProofEngine::check_resolute_proof(th, bad_polymul, err, nullptr, false),
+        "Non-polynomial :poly* must be rejected");
+
+    std::cout << "[PASS] test_java_smtinterpol_parity_and_strictness\n";
+}
+
 int main() {
     test_resolute_and_array_interpolator();
     test_dt_interp_aux_purify_and_divlcm();
@@ -1732,6 +1852,7 @@ int main() {
     test_phase3_proof_simplifier_lowering();
     test_native_resolute_quant_and_preproc();
     test_scaled_trichotomy_and_strict_farkas();
+    test_java_smtinterpol_parity_and_strictness();
     std::cout << "All proof/interp tests passed!\n";
     return 0;
 }

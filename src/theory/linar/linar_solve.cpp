@@ -1371,7 +1371,11 @@ Clause* LinArSolve::check_disequalities() {
             // Check if forced equal by bounds: conflict!
             InfinitesimalNumber tb(eq->value(), 0);
             if (v->lower.is_finite() && v->upper.is_finite() && v->lower == tb && v->upper == tb) {
-                auto* ann = engine_.own_annotation<LAAnnotation>("DiseqConflict");
+                bool is_tri = !v->lower_reason.is_null() && !v->upper_reason.is_null() &&
+                    v->lower_reason != v->upper_reason &&
+                    v->lower_reason.get_atom()->kind() == AtomKind::BoundConstraint &&
+                    v->upper_reason.get_atom()->kind() == AtomKind::BoundConstraint;
+                auto* ann = engine_.own_annotation<LAAnnotation>(is_tri ? "Trichotomy" : "DiseqConflict");
                 std::vector<Literal> lits{dlit.negate()};
                 ann->add(dlit, Rational::one());
                 if (!v->lower_reason.is_null() && v->lower_reason != dlit.negate()) {
@@ -1610,7 +1614,10 @@ Clause* LinArSolve::check_integer_gcd(LinVar* v) {
                 }
             }
         }
-        if (!ann) ann = engine_.own_annotation<LAAnnotation>("GCD");
+        if (!ann) {
+            if (engine_.is_proof_generation_enabled()) return nullptr;
+            ann = engine_.own_annotation<LAAnnotation>("GCD");
+        }
         return engine_.make_theory_clause(std::move(lits), ann);
     }
     return nullptr;
@@ -1883,6 +1890,7 @@ Clause* LinArSolve::make_gomory_or_branch_cut(LinVar* basic_v, const TableauRow&
     cut_lhs.negate();
     cut_lhs.add(f0);
     // Normalize to integer coefficients only if all terms are Int; otherwise keep exact rational
+    SMTAffineTerm unnorm_cut = cut_lhs;
     bool all_int = true;
     for (const auto& e : cut_lhs.summands()) {
         if (!e.key->sort()->is_int_sort()) { all_int = false; break; }
@@ -1914,10 +1922,153 @@ Clause* LinArSolve::make_gomory_or_branch_cut(LinVar* basic_v, const TableauRow&
     if (cut_lit.is_null()) return nullptr;
     if (engine_.is_true(cut_lit)) return nullptr;
 
+    // Build native Resolute proof (:total-int + 2x :farkas) matching Java SMTInterpol's Gomory cut.
+    const IAnnotation* ann = nullptr;
+    if (engine_.is_proof_generation_enabled()) {
+        auto add_var_aff = [&](SMTAffineTerm& aff, LinVar* lv, const Rational& c) -> bool {
+            if (c.is_zero()) return true;
+            if (lv->term) {
+                if (!lv->is_int) return false;
+                aff.add(c, lv->term);
+                return true;
+            }
+            if (lv->def.empty()) return false;
+            for (const auto& [vid, dc] : lv->def) {
+                LinVar* dv = vars_[vid];
+                if (!dv->term || !dv->is_int) return false;
+                aff.add(c.mul(dc), dv->term);
+            }
+            return true;
+        };
+        SMTAffineTerm i_aff;
+        bool ok = add_var_aff(i_aff, basic_v, Rational::one());
+        i_aff.add(v.floor().negate());
+        struct GmiTerm { Literal r; bool at_lower; Rational coeff; };
+        std::vector<GmiTerm> p_terms, n_terms;
+        for (size_t k = 0; ok && k < row.idx.size(); ++k) {
+            LinVar* x = vars_[row.idx[k]];
+            const Rational& rc = row.coeff[k];
+            ExactInfinitesimalNumber xl = x->lower.is_finite()
+                ? ExactInfinitesimalNumber(x->lower.real(), Rational::value_of(x->lower.eps(), 1))
+                : ExactInfinitesimalNumber();
+            bool at_lower = x->lower.is_finite() && x->value == xl;
+            Rational bnd = at_lower ? x->lower.real() : x->upper.real();
+            Rational d = at_lower ? rc : rc.negate();
+            Rational neg_d = d.negate();
+            Literal rk = at_lower ? x->lower_reason : x->upper_reason;
+            if (x->is_int) {
+                Rational mk = neg_d.floor();
+                Rational fj = neg_d.frac();
+                Rational alpha = (fj <= f0) ? mk : mk.add(Rational::one());
+                Rational sgn = at_lower ? alpha : alpha.negate();
+                if (!add_var_aff(i_aff, x, sgn)) { ok = false; break; }
+                i_aff.add(sgn.mul(bnd).negate());
+                if (!fj.is_zero()) {
+                    if (rk.is_null()) { ok = false; break; }
+                    if (fj <= f0) p_terms.push_back({rk, at_lower, fj});
+                    else n_terms.push_back({rk, at_lower, Rational::one().sub(fj)});
+                }
+            } else {
+                if (neg_d.signum() > 0) {
+                    if (rk.is_null()) { ok = false; break; }
+                    p_terms.push_back({rk, at_lower, neg_d});
+                } else if (neg_d.signum() < 0) {
+                    if (rk.is_null()) { ok = false; break; }
+                    n_terms.push_back({rk, at_lower, d});
+                }
+            }
+        }
+        if (ok && !i_aff.is_constant()) {
+            for (const auto& se : i_aff.summands()) {
+                if (!se.value.is_integral() || !se.key->sort()->is_int_sort()) { ok = false; break; }
+            }
+        } else {
+            ok = false;
+        }
+        Rational scale = Rational::one();
+        if (ok && all_int) {
+            if (!unnorm_cut.summands().empty() && !cut_lhs.summands().empty()) {
+                const auto& fe = *unnorm_cut.summands().begin();
+                if (const Rational* cv = cut_lhs.summands().find_ptr(fe.key); cv && !fe.value.is_zero()) {
+                    scale = cv->div(fe.value);
+                    if (scale.signum() <= 0) ok = false;
+                } else {
+                    ok = false;
+                }
+            } else {
+                ok = false;
+            }
+        }
+        if (ok) {
+            Sort* int_s = th.int_sort();
+            Sort* bs = th.bool_sort();
+            Sort* i2[2] = {int_s, int_s};
+            FunctionSymbol* le_fn = th.get_function(smtlib::LEQ, i2);
+            if (le_fn) {
+                Rational q = i_aff.constant().negate();
+                i_aff.add(q);
+                Term* i_term = i_aff.to_term(th, int_s);
+                Term* t_lo = th.term(le_fn, i_term, th.constant(q, int_s));
+                Term* t_hi = th.term(le_fn, th.constant(q.add(Rational::one()), int_s), i_term);
+                Sort* p1[1] = {bs};
+                Sort* p3[3] = {bs, bs, bs};
+                FunctionSymbol* b_ax = th.get_or_create_instantiated_fun("axiom", {}, p1, bs, FunctionSymbol::INTERNAL);
+                FunctionSymbol* b_res = th.get_or_create_instantiated_fun("res", {}, p3, bs, FunctionSymbol::INTERNAL);
+                auto mk_ax = [&](ResoluteRule rule, const std::vector<Term*>& alits, std::string_view param = {}) -> Term* {
+                    Term* ct = (alits.size() == 1) ? alits[0] : th.term(th.or_fun(), alits);
+                    std::vector<Annotation> anns;
+                    Annotation a;
+                    a.key = th.intern_string(resolute_rule_name(rule));
+                    if (!param.empty()) a.value = th.intern_string(param);
+                    else a.value = std::monostate{};
+                    anns.push_back(a);
+                    return th.term(b_ax, th.annotated_term(anns, ct));
+                };
+                Term* neg_cut_t = cut_lit.negate().get_smt_formula(th);
+                auto mk_branch = [&](Term* bound_t, const Rational& i_mult,
+                                     const std::vector<GmiTerm>& side_terms) -> Term* {
+                    std::unordered_map<Literal, Rational, LiteralHash> cmap;
+                    std::vector<Literal> order;
+                    for (const auto& gt : side_terms) {
+                        Rational mag = scale.mul(gt.coeff).div(one_minus_f0);
+                        Rational sc = la_signed_coeff(gt.r, mag, gt.at_lower);
+                        if (gt.r.get_atom() && gt.r.get_atom()->kind() == AtomKind::LAEquality) {
+                            auto* eq = static_cast<LAEquality*>(gt.r.get_atom());
+                            if (eq->smt_scale().is_zero()) return nullptr;
+                            sc = sc.div(eq->smt_scale());
+                        }
+                        auto [it, ins] = cmap.emplace(gt.r, sc);
+                        if (ins) order.push_back(gt.r);
+                        else it->second = it->second.add(sc);
+                    }
+                    std::vector<Term*> flits{th.term(th.not_fun(), bound_t), neg_cut_t};
+                    std::string param = i_mult.to_string() + ",1";
+                    for (Literal r : order) {
+                        const Rational& sc = cmap[r];
+                        if (sc.is_zero()) continue;
+                        flits.push_back(r.negate().get_smt_formula(th));
+                        param.push_back(',');
+                        param += sc.to_string();
+                    }
+                    return mk_ax(ResoluteRule::FARKAS, flits, param);
+                };
+                Term* f1 = mk_branch(t_lo, scale, n_terms);
+                Term* f2 = mk_branch(t_hi, scale.mul(f0).div(one_minus_f0), p_terms);
+                if (f1 && f2) {
+                    Term* tot = mk_ax(ResoluteRule::TOTAL_INT, {t_lo, t_hi});
+                    Term* r1 = th.term(b_res, t_lo, tot, f1);
+                    Term* r2 = th.term(b_res, t_hi, r1, f2);
+                    ann = engine_.own_annotation<ResoluteProofAnnotation>(r2);
+                }
+            }
+        }
+        if (!ann) return nullptr; // never emit uncertified GomoryCut under proof generation
+    } else {
+        ann = engine_.own_annotation<LAAnnotation>("GomoryCut");
+    }
     std::vector<Literal> lits{cut_lit};
     for (Literal r : reasons) lits.push_back(r.negate());
     ++num_cuts_;
-    auto* ann = engine_.own_annotation<LAAnnotation>("GomoryCut");
     Clause* cls = engine_.add_formula_clause(std::move(lits), ann);
     return (cls && engine_.has_conflict()) ? cls : nullptr;
 }

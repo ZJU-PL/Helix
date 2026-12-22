@@ -959,11 +959,10 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
                                                          ProofMode::FULL);
                 const auto aux_defs = clausifier_ ? clausifier_->aux_definitions()
                                                   : std::vector<std::pair<Term*, Term*>>{};
-                const bool check_prov = !(theory_.logic().is_bit_vector() && theory_.logic().name() != "ALL");
                 std::vector<Term*> allowed = assertions_;
                 allowed.insert(allowed.end(), last_assumptions_.begin(), last_assumptions_.end());
-                const std::vector<Term*>* prov_ptr = check_prov ? &allowed : nullptr;
-                if (prov_ptr && theory_.logic().name() == "ALL") {
+                const std::vector<Term*>* prov_ptr = &allowed;
+                if (theory_.logic().is_bit_vector()) {
                     for (Term* t : allowed) {
                         std::vector<Term*> st{t};
                         std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
