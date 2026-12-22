@@ -15,6 +15,11 @@ ModelBuilder::ModelBuilder(Theory& theory, DPLLEngine& engine, CClosure& cc,
       clausifier_(clausifier), partial_(partial) {}
 
 Term* ModelBuilder::get_default_value(Sort* sort) {
+    std::unordered_set<Sort*> visiting;
+    return get_default_value(sort, visiting);
+}
+
+Term* ModelBuilder::get_default_value(Sort* sort, std::unordered_set<Sort*>& visiting) {
     Sort* rs = sort->real_sort();
     if (rs->is_bool_sort()) return th_.false_term();
     if (rs->is_int_sort()) return th_.numeral(0, rs);
@@ -22,31 +27,52 @@ Term* ModelBuilder::get_default_value(Sort* sort) {
     if (rs->is_bitvec_sort()) return th_.bitvec_const(BigInt(0), rs->bitvec_width());
     if (rs->is_finite_field_sort()) return th_.ff_const(BigInt(0), rs->ff_order());
     if (rs->is_array_sort()) {
-        Term* elem = get_default_value(rs->args()[1]);
+        if (visiting.size() >= 16 || !visiting.insert(rs).second) {
+            return th_.term(th_.get_or_create_model_value("@0", rs));
+        }
+        Term* elem = get_default_value(rs->args()[1], visiting);
+        visiting.erase(rs);
         FunctionSymbol* cf = th_.get_const_array_fun(rs);
         return th_.term(cf, elem);
     }
     if (rs->is_datatype_sort()) {
-        // Pick a non-recursive constructor if available
+        if (visiting.size() >= 16 || !visiting.insert(rs).second) {
+            return th_.term(th_.get_or_create_model_value("@0", rs));
+        }
         const auto& ctors = rs->symbol()->dt_constructors();
+        // Prefer nullary constructors first.
         for (const auto& c : ctors) {
             if (c.selector_sorts.empty()) {
+                visiting.erase(rs);
                 FunctionSymbol* cf = th_.get_function_with_result(c.name, {}, rs, {});
                 return th_.term(cf);
             }
         }
-        if (!ctors.empty()) {
-            const auto& c = ctors[0];
-            std::vector<Term*> args;
-            std::vector<Sort*> ss;
+        // Otherwise pick a constructor that does not directly recurse into any active sort.
+        for (const auto& c : ctors) {
+            bool hits_cycle = false;
             for (Sort* s : c.selector_sorts) {
                 Sort* ms = s->map_sort(rs->args())->real_sort();
-                ss.push_back(ms);
-                args.push_back(get_default_value(ms));
+                if (visiting.count(ms)) { hits_cycle = true; break; }
             }
-            FunctionSymbol* cf = th_.get_function_with_result(c.name, {}, rs, ss);
-            return th_.term(cf, args);
+            if (!hits_cycle) {
+                std::vector<Term*> args;
+                std::vector<Sort*> ss;
+                args.reserve(c.selector_sorts.size());
+                ss.reserve(c.selector_sorts.size());
+                for (Sort* s : c.selector_sorts) {
+                    Sort* ms = s->map_sort(rs->args())->real_sort();
+                    ss.push_back(ms);
+                    args.push_back(get_default_value(ms, visiting));
+                }
+                visiting.erase(rs);
+                FunctionSymbol* cf = th_.get_function_with_result(c.name, {}, rs, ss);
+                return th_.term(cf, args);
+            }
         }
+        visiting.erase(rs);
+        FunctionSymbol* mv = th_.get_or_create_model_value("@0", rs);
+        return th_.term(mv);
     }
     // Uninterpreted sort: return @0
     FunctionSymbol* mv = th_.get_or_create_model_value("@0", rs);
@@ -1316,6 +1342,15 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
 
     if (fn->is_model_value()) return app;
 
+    // User-declared (uninterpreted) functions may legally share names with built-ins
+    // (e.g. `(declare-fun mod () Bool)` in QF_UF); dispatch them before built-in checks.
+    if (fn->is_uninterpreted() && !fn->is_constructor() && !fn->is_selector() && !fn->is_tester()) {
+        std::vector<Term*> av;
+        av.reserve(ps.size());
+        for (Term* p : ps) av.push_back(evaluate(p));
+        return eval_uf(fn, av);
+    }
+
     if (name == smtlib::TRUE_SYM) return th_.true_term();
     if (name == smtlib::FALSE_SYM) return th_.false_term();
     if (name == smtlib::NOT) return evaluate(ps[0]) == th_.true_term() ? th_.false_term() : th_.true_term();
@@ -1660,6 +1695,7 @@ Term* ModelBuilder::eval_checked(Term* term, bool& verifiable) {
         }
         std::string_view name = fn->name();
         auto ps = app->parameters();
+        if (fn->is_intern() && !fn->is_uninterpreted_internal()) {
         if (name == smtlib::NOT && ps.size() == 1) {
             bool ok = true;
             Term* v = eval_checked(ps[0], ok);
@@ -1757,6 +1793,7 @@ Term* ModelBuilder::eval_checked(Term* term, bool& verifiable) {
             }
             return th_.true_term();
         }
+        } // fn->is_intern() && !fn->is_uninterpreted_internal()
         for (Term* p : ps) {
             bool ok = true;
             eval_checked(p, ok);
@@ -2068,6 +2105,7 @@ void ModelBuilder::build_bv_models() {
 Term* ModelBuilder::eval_bv_app(Theory& th, ApplicationTerm* app,
                                 const std::function<Term*(Term*)>& eval_child) {
     FunctionSymbol* fn = app->function();
+    if (!fn->is_intern() || fn->is_uninterpreted_internal()) return nullptr;
     std::string_view name = fn->name();
     auto ps = app->parameters();
     auto mk_bv = [&](const BigInt& val, uint32_t width) -> Term* {

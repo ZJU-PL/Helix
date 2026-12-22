@@ -1,5 +1,32 @@
 #pragma once
 
+/*
+ * Helix C API
+ *
+ * Thread-Safety Contract (context-confined model, matching Z3):
+ *   1. One context per thread: independent Helix_context instances and all
+ *      handles derived from them (ASTs, sorts, func_decls, solvers, models,
+ *      goals, tactics, probes, simplifiers, containers) may be used
+ *      concurrently from different threads without external locking.
+ *   2. No concurrent access to a shared context: calling API functions on the
+ *      same Helix_context (or handles belonging to it) from multiple threads
+ *      simultaneously is undefined behavior.
+ *   3. Cross-context transfer: moving handles across contexts/threads requires
+ *      explicit translation (Helix_translate, Helix_solver_translate,
+ *      Helix_model_translate, etc.) while neither source nor destination
+ *      context is being mutated concurrently. Mixing handles from different
+ *      contexts directly is invalid.
+ *   4. Allowed cross-thread exceptions:
+ *        - Helix_interrupt(ctx) / Helix_solver_interrupt(ctx, s) may be called
+ *          from another thread to cancel an in-progress check.
+ *        - Global parameter/trace configuration (Helix_global_param_*,
+ *          Helix_enable_trace / Helix_disable_trace) is internally synchronized.
+ *        - When Helix_enable_concurrent_dec_ref(ctx) is enabled (for managed
+ *          runtimes whose GC finalizers run on arbitrary threads), *_dec_ref
+ *          calls may arrive from another thread and are deferred to the owning
+ *          context thread.
+ */
+
 #include <stdbool.h>
 #include <stdint.h>
 #include "helix_macros.h"
@@ -263,6 +290,7 @@ HELIX_API bool Helix_global_param_get(Helix_string param_id, Helix_string* param
 HELIX_API Helix_context Helix_mk_context(Helix_config c);
 HELIX_API Helix_context Helix_mk_context_rc(Helix_config c);
 HELIX_API void Helix_del_context(Helix_context c);
+HELIX_API void Helix_enable_concurrent_dec_ref(Helix_context c);
 
 HELIX_API void Helix_inc_ref(Helix_context c, Helix_ast a);
 HELIX_API void Helix_dec_ref(Helix_context c, Helix_ast a);

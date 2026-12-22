@@ -63,6 +63,7 @@ public:
 private:
     Term* get_class_value(CCTerm* rep);
     Term* get_default_value(Sort* sort);
+    Term* get_default_value(Sort* sort, std::unordered_set<Sort*>& visiting);
     Term* build_dt_value(CCTerm* rep, std::unordered_set<CCTerm*>& visiting);
     Term* build_array_value(CCTerm* rep);
     void build_arrays_bottom_up();

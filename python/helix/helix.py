@@ -132,9 +132,17 @@ def helix_error_handler(c, e):
 class Context:
     """Manages Helix ASTs, sorts, declarations, solvers, and configuration.
 
-    Helix uses a default global context (`main_ctx()`). Multiple independent
-    contexts may be created (including across threads); objects from different
-    contexts cannot be mixed directly, but can be moved via `.translate(dst)`.
+    Thread-safety contract (context-confined, matching Z3):
+      - Use one dedicated `Context` per thread; independent contexts and their
+        derived objects (`Solver`, `ExprRef`, `ModelRef`, etc.) are thread-safe
+        to run concurrently.
+      - Do NOT share a single `Context` across threads—in particular, do NOT use
+        the implicit global default `main_ctx()` (omitting `ctx=`) from multiple
+        threads concurrently; create an explicit `c = Context()` per thread.
+      - Move objects across contexts/threads explicitly via `.translate(dst)`
+        while neither context is being mutated concurrently.
+      - `ctx.interrupt()` / `solver.interrupt()` are thread-safe, and GC
+        finalizers (`__del__`) are protected via `Helix_enable_concurrent_dec_ref`.
     """
 
     def __init__(self, *args, **kws):
@@ -149,6 +157,7 @@ class Context:
         finally:
             Helix_del_config(conf)
         self.owner = True
+        Helix_enable_concurrent_dec_ref(self.ctx)
         self._eh = Helix_set_error_handler(self.ctx, helix_error_handler)
         Helix_set_ast_print_mode(self.ctx, HELIX_PRINT_SMTLIB2_COMPLIANT)
 
@@ -456,20 +465,26 @@ def is_sort(s) -> bool:
 
 
 def _to_sort_ref(s, ctx):
-    k = Helix_get_sort_kind(ctx.ref(), s)
-    if k == HELIX_BOOL_SORT:
-        return BoolSortRef(s, ctx)
-    if k in (HELIX_INT_SORT, HELIX_REAL_SORT):
-        return ArithSortRef(s, ctx)
-    if k == HELIX_BV_SORT:
-        return BitVecSortRef(s, ctx)
-    if k == HELIX_ARRAY_SORT:
-        return ArraySortRef(s, ctx)
-    if k == HELIX_DATATYPE_SORT:
-        return DatatypeSortRef(s, ctx)
-    if k == HELIX_TYPE_VAR:
-        return TypeVarRef(s, ctx)
-    return SortRef(s, ctx)
+    ctx_ref = ctx.ref()
+    ast_h = Helix_sort_to_ast(ctx_ref, s)
+    Helix_inc_ref(ctx_ref, ast_h)
+    try:
+        k = Helix_get_sort_kind(ctx_ref, s)
+        if k == HELIX_BOOL_SORT:
+            return BoolSortRef(s, ctx)
+        if k in (HELIX_INT_SORT, HELIX_REAL_SORT):
+            return ArithSortRef(s, ctx)
+        if k == HELIX_BV_SORT:
+            return BitVecSortRef(s, ctx)
+        if k == HELIX_ARRAY_SORT:
+            return ArraySortRef(s, ctx)
+        if k == HELIX_DATATYPE_SORT:
+            return DatatypeSortRef(s, ctx)
+        if k == HELIX_TYPE_VAR:
+            return TypeVarRef(s, ctx)
+        return SortRef(s, ctx)
+    finally:
+        Helix_dec_ref(ctx_ref, ast_h)
 
 
 def _sort(ctx, a):
@@ -749,30 +764,34 @@ def _to_expr_ref(a, ctx):
     if isinstance(a, Pattern):
         return PatternRef(a, ctx)
     ctx_ref = ctx.ref()
-    k = Helix_get_ast_kind(ctx_ref, a)
-    if k == HELIX_QUANTIFIER_AST:
-        return QuantifierRef(a, ctx)
-    s_ref = _sort(ctx, a)
-    sk = s_ref.kind()
-    if sk == HELIX_BOOL_SORT:
-        return BoolRef(a, ctx)
-    if sk == HELIX_INT_SORT:
-        if k == HELIX_NUMERAL_AST:
-            return IntNumRef(a, ctx)
-        return ArithRef(a, ctx)
-    if sk == HELIX_REAL_SORT:
-        if k == HELIX_NUMERAL_AST:
-            return RatNumRef(a, ctx)
-        return ArithRef(a, ctx)
-    if sk == HELIX_BV_SORT:
-        if k == HELIX_NUMERAL_AST:
-            return BitVecNumRef(a, ctx)
-        return BitVecRef(a, ctx)
-    if sk == HELIX_ARRAY_SORT:
-        return ArrayRef(a, ctx)
-    if sk == HELIX_DATATYPE_SORT:
-        return DatatypeRef(a, ctx)
-    return ExprRef(a, ctx)
+    Helix_inc_ref(ctx_ref, a)
+    try:
+        k = Helix_get_ast_kind(ctx_ref, a)
+        if k == HELIX_QUANTIFIER_AST:
+            return QuantifierRef(a, ctx)
+        s_ref = _sort(ctx, a)
+        sk = s_ref.kind()
+        if sk == HELIX_BOOL_SORT:
+            return BoolRef(a, ctx)
+        if sk == HELIX_INT_SORT:
+            if k == HELIX_NUMERAL_AST:
+                return IntNumRef(a, ctx)
+            return ArithRef(a, ctx)
+        if sk == HELIX_REAL_SORT:
+            if k == HELIX_NUMERAL_AST:
+                return RatNumRef(a, ctx)
+            return ArithRef(a, ctx)
+        if sk == HELIX_BV_SORT:
+            if k == HELIX_NUMERAL_AST:
+                return BitVecNumRef(a, ctx)
+            return BitVecRef(a, ctx)
+        if sk == HELIX_ARRAY_SORT:
+            return ArrayRef(a, ctx)
+        if sk == HELIX_DATATYPE_SORT:
+            return DatatypeRef(a, ctx)
+        return ExprRef(a, ctx)
+    finally:
+        Helix_dec_ref(ctx_ref, a)
 
 
 def _coerce_expr_merge(s, a):

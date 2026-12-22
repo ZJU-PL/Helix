@@ -82,6 +82,15 @@ print(si.interpolants([p1, p2]))
 
 Set `HELIX_LIBRARY_PATH` if `libhelix.{dylib,so,dll}` is placed outside the standard build directories.
 
+### Thread-Safety Contract (C / C++ / Python APIs)
+
+Helix follows a **context-confined** concurrency model (matching Z3), keeping hot API paths lock-free:
+
+- **One `Context` per thread**: independent `Context` instances (and all `Solver`/`AST`/`Model`/`Tactic`/`Goal` objects created from them) are safe to run concurrently across threads.
+- **No concurrent sharing of one `Context`**: concurrently calling API functions on the same `Context` (including the implicit Python default `main_ctx()` when `ctx=` is omitted) is undefined behavior.
+- **Explicit cross-context transfer**: moving objects across threads/contexts requires `.translate(dst_ctx)` at a synchronized point; mixing handles from different contexts directly is rejected.
+- **Allowed cross-thread calls**: `ctx.interrupt()` / `solver.interrupt()` are thread-safe; managed runtimes (e.g. Python) enable `Helix_enable_concurrent_dec_ref` so GC finalizers running on another thread safely defer releases to the owning thread.
+
 ## Repository Layout
 
 ```text

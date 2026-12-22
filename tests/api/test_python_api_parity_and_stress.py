@@ -347,6 +347,73 @@ class TestRCGCConcurrencyAndEdgeCases(unittest.TestCase):
         with self.assertRaises(hx.HelixException):
             p.py_value()
 
+    def test_fuzz_campaign_regressions(self):
+        # 1. Incremental QF_LRA stale model_delta_
+        c1 = hx.Context()
+        r0, r1, r2 = hx.Reals("r0 r1 r2", c1)
+        s1 = hx.SolverFor("QF_LRA", ctx=c1)
+        s1.add(r0 >= 0, r1 <= 1, r2 >= -1)
+        self.assertEqual(s1.check(), hx.sat)
+        _ = s1.model()
+        s1.push()
+        c_new = hx.RealVal(-1, c1) <= 4 * r0 - 2 * r1 - r2
+        s1.add(c_new)
+        self.assertEqual(s1.check(), hx.sat)
+        self.assertTrue(hx.is_true(s1.model().eval(c_new, model_completion=True)))
+        s1.pop()
+
+        # 2. Mutually recursive datatype with no nullary constructor
+        c2 = hx.Context()
+        s2 = hx.Solver(ctx=c2)
+        s2.from_string(
+            "(set-logic ALL)\n"
+            "(declare-datatypes ((A 0) (B 0)) (((mkA (b B))) ((mkB (a A)))))\n"
+            "(declare-const x A)\n"
+            "(assert (= x x))\n"
+        )
+        self.assertEqual(s2.check(), hx.sat)
+        _ = str(s2.model())
+
+        # 3. Uninterpreted symbol sharing built-in name (`mod`) in QF_UF
+        c3 = hx.Context()
+        s3 = hx.Solver(ctx=c3)
+        s3.from_string("(set-logic QF_UF)\n(declare-fun mod () Bool)\n(assert mod)\n")
+        self.assertEqual(s3.check(), hx.sat)
+        m3 = s3.model()
+        for a in s3.assertions():
+            self.assertTrue(hx.is_true(m3.eval(a, model_completion=True)))
+
+        # 4. Solver.from_string with (set-logic QF_LRA) and integer numerals
+        c4 = hx.Context()
+        s4 = hx.Solver(ctx=c4)
+        s4.from_string("(set-logic QF_LRA)\n(assert (> (- 1 2) 0))\n(check-sat)\n")
+        self.assertEqual(s4.check(), hx.unsat)
+
+        # 5. Multithreaded recursive Datatype + cross-thread gc.collect() (concurrent_dec_ref)
+        errors = []
+
+        def dt_worker(tid):
+            try:
+                for i in range(25):
+                    ct = hx.Context()
+                    DT = hx.Datatype("Node", ct)
+                    DT.declare("leaf", ("v", hx.IntSort(ct)))
+                    DT.declare("pair", ("l", DT), ("r", DT))
+                    DT = DT.create()
+                    n = hx.Const("n", DT)
+                    st = hx.Solver(ctx=ct)
+                    st.add(n == DT.pair(DT.leaf(i), DT.leaf(i + 1)))
+                    assert st.check() == hx.sat
+                    assert st.model().eval(DT.v(DT.l(n))).as_long() == i
+                    if i % 5 == 0:
+                        gc.collect()
+            except Exception as exc:
+                errors.append((tid, exc))
+
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            list(ex.map(dt_worker, range(6)))
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

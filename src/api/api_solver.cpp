@@ -1053,7 +1053,55 @@ void HELIX_API Helix_solver_from_string(Helix_context c, Helix_solver s, Helix_s
     HELIX_RESET_ERR(c);
     if (!s || !str) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null solver or string"); return; }
     HELIX_API_TRY
+        auto* ctx = to_ctx(c);
         auto* sr = to_solver(s);
+        // If the solver is pristine (no explicit logic, no assertions, no user declarations),
+        // reset its Theory before parsing so `(set-logic QF_LRA)` / `(set-logic QF_UF)` in the
+        // script starts cleanly without pre-loaded `ALL` symbols (such as `Int` or `mod`).
+        bool pristine = sr->logic_name.empty() &&
+                        sr->solver->get_assertions().empty() &&
+                        sr->solver->stack_level() == 0 &&
+                        sr->solver->num_initial_values() == 0 &&
+                        sr->tracked_assertions.empty();
+        if (pristine) {
+            for (const auto& e : sr->solver->theory().declared_sorts()) {
+                if (!e.value->is_internal()) { pristine = false; break; }
+            }
+        }
+        if (pristine) {
+            for (const auto& e : sr->solver->theory().declared_funs()) {
+                if (e.value && !e.value->is_intern()) { pristine = false; break; }
+            }
+        }
+        if (pristine) {
+            OptionMap& prev = sr->solver->options();
+            const int64_t saved_timeout = prev.timeout_ms();
+            const int64_t saved_rlimit = prev.resource_limit();
+            const int64_t saved_seed = prev.random_seed();
+            const bool saved_proofs = prev.produce_proofs();
+            const bool saved_cores = prev.produce_unsat_cores();
+            const bool saved_interps = prev.produce_interpolants();
+            const bool saved_partial = prev.models_partial();
+            const bool saved_mcheck = prev.model_check_mode();
+            const std::string saved_sat = prev.sat_solver();
+            const std::string saved_profile = prev.sat_profile();
+            sr->solver->reset();
+            sr->solver->set_option(":print-success", false);
+            sr->solver->set_option(":produce-models", true);
+            sr->solver->set_option(":produce-assertions", true);
+            sr->solver->set_option(":produce-unsat-assumptions", true);
+            ctx->apply_config_to(*sr->solver);
+            if (saved_timeout > 0) sr->solver->set_option(":timeout", saved_timeout);
+            if (saved_rlimit > 0) sr->solver->set_option(":reproducible-resource-limit", saved_rlimit);
+            if (saved_seed != 0) sr->solver->set_option(":random-seed", saved_seed);
+            if (saved_proofs) sr->solver->set_option(":produce-proofs", true);
+            if (saved_cores) sr->solver->set_option(":produce-unsat-cores", true);
+            if (saved_interps) sr->solver->set_option(":produce-interpolants", true);
+            if (saved_partial) sr->solver->set_option(":models-partial", true);
+            if (saved_mcheck) sr->solver->set_option(":model-check-mode", true);
+            if (!saved_sat.empty()) sr->solver->set_option(":sat-solver", saved_sat);
+            if (!saved_profile.empty()) sr->solver->set_option(":sat-profile", saved_profile);
+        }
         std::ostringstream out;
         OptionMap& opts = sr->solver->options();
         bool prev_coe = opts.continue_on_error();
@@ -1061,8 +1109,11 @@ void HELIX_API Helix_solver_from_string(Helix_context c, Helix_solver s, Helix_s
         SMTLIB2Parser parser(*sr->solver, opts, out);
         int rc = parser.parse_string(str, "<api-solver-string>");
         opts.set(":continue-on-error", prev_coe);
+        if (!sr->solver->theory().has_logic()) {
+            sr->solver->theory().set_logic(Logics::all_logic());
+        }
         if (rc != 0) {
-            to_ctx(c)->set_error(HELIX_PARSER_ERROR, "failed to load SMT-LIB2 string into solver");
+            ctx->set_error(HELIX_PARSER_ERROR, "failed to load SMT-LIB2 string into solver");
         } else if (sr->solver->theory().has_logic()) {
             sr->logic_name = std::string(sr->solver->theory().logic().name());
         }
@@ -1245,7 +1296,7 @@ Helix_string HELIX_API Helix_solver_to_string(Helix_context c, Helix_solver s) {
 
 namespace {
 
-Term* default_val_for_sort(Theory& th, Sort* sort) {
+Term* default_val_for_sort_rec(Theory& th, Sort* sort, std::unordered_set<Sort*>& visiting) {
     Sort* rs = sort->real_sort();
     if (rs->is_bool_sort()) return th.false_term();
     if (rs->is_int_sort()) return th.numeral(0, rs);
@@ -1253,28 +1304,53 @@ Term* default_val_for_sort(Theory& th, Sort* sort) {
     if (rs->is_bitvec_sort()) return th.bitvec_const(BigInt(0), rs->bitvec_width());
     if (rs->is_finite_field_sort()) return th.ff_const(BigInt(0), rs->ff_order());
     if (rs->is_array_sort()) {
-        return th.term(th.get_const_array_fun(rs), default_val_for_sort(th, rs->args()[1]));
+        if (visiting.size() >= 16 || !visiting.insert(rs).second) {
+            return th.term(th.get_or_create_model_value("@0", rs));
+        }
+        Term* elem = default_val_for_sort_rec(th, rs->args()[1], visiting);
+        visiting.erase(rs);
+        return th.term(th.get_const_array_fun(rs), elem);
     }
     if (rs->is_datatype_sort()) {
+        if (visiting.size() >= 16 || !visiting.insert(rs).second) {
+            return th.term(th.get_or_create_model_value("@0", rs));
+        }
         const auto& ctors = rs->symbol()->dt_constructors();
         for (const auto& dc : ctors) {
             if (dc.selector_sorts.empty()) {
+                visiting.erase(rs);
                 return th.term(th.get_function_with_result(dc.name, {}, rs, {}));
             }
         }
-        if (!ctors.empty()) {
-            const auto& dc = ctors[0];
-            std::vector<Term*> args;
-            std::vector<Sort*> ss;
+        for (const auto& dc : ctors) {
+            bool hits_cycle = false;
             for (Sort* s : dc.selector_sorts) {
                 Sort* ms = s->map_sort(rs->args())->real_sort();
-                ss.push_back(ms);
-                args.push_back(default_val_for_sort(th, ms));
+                if (visiting.count(ms)) { hits_cycle = true; break; }
             }
-            return th.term(th.get_function_with_result(dc.name, {}, rs, ss), args);
+            if (!hits_cycle) {
+                std::vector<Term*> args;
+                std::vector<Sort*> ss;
+                args.reserve(dc.selector_sorts.size());
+                ss.reserve(dc.selector_sorts.size());
+                for (Sort* s : dc.selector_sorts) {
+                    Sort* ms = s->map_sort(rs->args())->real_sort();
+                    ss.push_back(ms);
+                    args.push_back(default_val_for_sort_rec(th, ms, visiting));
+                }
+                visiting.erase(rs);
+                return th.term(th.get_function_with_result(dc.name, {}, rs, ss), args);
+            }
         }
+        visiting.erase(rs);
+        return th.term(th.get_or_create_model_value("@0", rs));
     }
     return th.term(th.get_or_create_model_value("@0", rs));
+}
+
+Term* default_val_for_sort(Theory& th, Sort* sort) {
+    std::unordered_set<Sort*> visiting;
+    return default_val_for_sort_rec(th, sort, visiting);
 }
 
 } // namespace
@@ -1344,6 +1420,35 @@ Term* eval_snapshot(Theory& th, const model_ref& mr, Term* t, bool completion, b
         return eval_snapshot(th, mr, substitute_term(th, fn->definition(), sub), completion, ok);
     }
     if (fn->is_model_value()) return app;
+    // Uninterpreted user symbols (e.g. `(declare-fun mod () Bool)` in QF_UF) must be
+    // resolved via the model snapshot before matching built-in operator names.
+    if (fn->is_uninterpreted() && !fn->is_constructor() && !fn->is_selector() && !fn->is_tester()) {
+        if (fn->num_params() == 0) {
+            if (auto it = mr.const_interp_map.find(fn); it != mr.const_interp_map.end()) {
+                return ModelBuilder::normalize_constant(th, it->second);
+            }
+            if (completion) return default_val_for_sort(th, fn->return_sort());
+            ok = false;
+            return nullptr;
+        }
+        std::vector<Term*> av;
+        av.reserve(ps.size());
+        for (Term* p : ps) {
+            Term* v = eval_snapshot(th, mr, p, completion, ok);
+            if (!ok) return nullptr;
+            av.push_back(v);
+        }
+        if (auto it = mr.func_interp_map.find(fn); it != mr.func_interp_map.end() && it->second) {
+            func_interp_ref* fi = it->second;
+            for (func_entry_ref* e : fi->entries) {
+                if (e && e->args == av) return ModelBuilder::normalize_constant(th, e->value);
+            }
+            if (fi->else_val) return ModelBuilder::normalize_constant(th, fi->else_val);
+        }
+        if (completion) return default_val_for_sort(th, fn->return_sort());
+        ok = false;
+        return nullptr;
+    }
     if (name == smtlib::TRUE_SYM) return th.true_term();
     if (name == smtlib::FALSE_SYM) return th.false_term();
     if (name == smtlib::NOT && ps.size() == 1) {

@@ -875,6 +875,77 @@ void test_wave6_regressions() {
     std::cout << "[PASS] test_wave6_regressions\n";
 }
 
+void test_campaign_regressions() {
+    // 1. Incremental QF_LRA model_delta_ invalidation across push/check
+    {
+        helix::context c;
+        helix::expr r0 = c.real_const("r0"), r1 = c.real_const("r1"), r2 = c.real_const("r2");
+        helix::solver s(c, "QF_LRA");
+        s.add(r0 >= 0);
+        s.add(r1 <= 1);
+        s.add(r2 >= -1);
+        check(s.check() == helix::sat, "inc QF_LRA base sat");
+        (void)s.get_model();
+        s.push();
+        helix::expr c_new = (c.real_val(-1) <= 4 * r0 - 2 * r1 - r2);
+        s.add(c_new);
+        check(s.check() == helix::sat, "inc QF_LRA pushed sat");
+        check(s.get_model().eval(c_new, true).is_true(), "inc QF_LRA model satisfies pushed bound");
+        s.pop();
+    }
+
+    // 2. Mutually recursive datatype without nullary constructors must not stack-overflow in default value
+    {
+        helix::context c;
+        helix::solver s(c);
+        s.from_string(
+            "(set-logic ALL)\n"
+            "(declare-datatypes ((A 0) (B 0)) (((mkA (b B))) ((mkB (a A)))))\n"
+            "(declare-const x A)\n"
+            "(assert (= x x))\n");
+        check(s.check() == helix::sat, "mutually recursive DT sat");
+        helix::model m = s.get_model();
+        check(!m.to_string().empty(), "mutually recursive DT model formatted");
+    }
+
+    // 3. Uninterpreted symbol sharing a built-in operator name (e.g., `mod` in QF_UF)
+    {
+        helix::context c;
+        helix::solver s(c);
+        s.from_string(
+            "(set-logic QF_UF)\n"
+            "(declare-fun mod () Bool)\n"
+            "(assert mod)\n");
+        check(s.check() == helix::sat, "QF_UF user symbol named mod sat");
+        helix::model m = s.get_model();
+        helix::expr_vector as = s.assertions();
+        check(as.size() == 1 && m.eval(as[0], true).is_true(), "QF_UF mod evaluates to true");
+    }
+
+    // 4. solver::from_string with (set-logic QF_LRA) and integer numerals
+    {
+        helix::context c;
+        helix::solver s(c);
+        s.from_string("(set-logic QF_LRA)\n(assert (> (- 1 2) 0))\n");
+        check(s.check() == helix::unsat, "from_string QF_LRA integer numerals unsat");
+    }
+
+    // 5. enable_concurrent_dec_ref deferred release safety
+    {
+        helix::context c;
+        c.enable_concurrent_dec_ref();
+        for (int i = 0; i < 100; ++i) {
+            helix::expr x = c.int_const(("cd_x_" + std::to_string(i)).c_str());
+            helix::expr e = (x + i == i * 2);
+            helix::solver s(c);
+            s.add(e);
+            check(s.check() == helix::sat, "concurrent_dec_ref solver sat");
+        }
+    }
+
+    std::cout << "[PASS] test_campaign_regressions\n";
+}
+
 } // namespace
 
 int main() {
@@ -885,6 +956,7 @@ int main() {
     test_solver_extensions();
     test_goals_tactics_probes_simplifiers();
     test_wave6_regressions();
+    test_campaign_regressions();
     std::cout << "All API parity round 7 tests passed!\n";
     return 0;
 }

@@ -45,6 +45,7 @@ public:
     uint32_t ref_count() const noexcept { return ref_count_.load(std::memory_order_relaxed); }
     void inc_ref() noexcept { ref_count_.fetch_add(1, std::memory_order_relaxed); }
     void dec_ref() noexcept;
+    void dec_ref_immediate() noexcept;
 
 private:
     context& ctx_;
@@ -337,7 +338,11 @@ public:
     Theory& theory() noexcept { return primary_solver_->theory(); }
     OptionMap& options() noexcept { return primary_solver_->options(); }
     bool user_ref_count() const noexcept { return user_rc_; }
-    bool is_destroying() const noexcept { return destroying_; }
+    bool is_destroying() const noexcept { return destroying_.load(std::memory_order_acquire); }
+    void enable_concurrent_dec_ref() noexcept { concurrent_dec_ref_.store(true, std::memory_order_release); }
+    bool concurrent_dec_ref() const noexcept { return concurrent_dec_ref_.load(std::memory_order_acquire); }
+    void enqueue_dec_ref(object* o) noexcept;
+    void flush_dec_refs() noexcept;
 
     void register_object(object* o);
     void unregister_and_delete(object* o) noexcept;
@@ -394,12 +399,16 @@ public:
 
     // Holds a reference on `o` for the lifetime of a borrowed raw pointer when user RC is on.
     void hold(object* o) { if (o && user_rc_) o->inc_ref(); }
-    void release(object* o) noexcept { if (o && user_rc_ && !destroying_) o->dec_ref(); }
+    void release(object* o) noexcept { if (o && user_rc_ && !is_destroying()) o->dec_ref_immediate(); }
 
 private:
     std::unordered_map<FunctionSymbol*, rec_def> rec_defs_;
     bool user_rc_ = false;
-    bool destroying_ = false;
+    std::atomic<bool> destroying_{false};
+    std::atomic<bool> concurrent_dec_ref_{false};
+    bool flushing_dec_refs_ = false;
+    std::mutex dec_ref_mutex_;
+    std::vector<object*> pending_dec_refs_;
     std::vector<std::pair<std::string, std::string>> cfg_params_;
     std::unique_ptr<HelixSolver> primary_solver_;
 

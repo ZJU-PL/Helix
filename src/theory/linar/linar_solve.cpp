@@ -3148,6 +3148,7 @@ Clause* LinArSolve::check_nelson_oppen() {
 }
 
 Clause* LinArSolve::final_check() {
+    model_delta_valid_ = false;
     if (Clause* c = solve_simplex()) return c;
     if (Clause* c = check_disequalities()) return c;
     size_t prev_cuts = num_cuts_;
@@ -3241,6 +3242,7 @@ void LinArSolve::remove_atom(DPLLAtom* atom) {
 }
 
 void LinArSolve::push() {
+    model_delta_valid_ = false;
     var_marks_.push_back(vars_.size());
     row_marks_.push_back(rows_.size());
     bound_marks_.push_back(all_bounds_.size());
@@ -3251,6 +3253,7 @@ void LinArSolve::push() {
 }
 
 void LinArSolve::pop() {
+    model_delta_valid_ = false;
     backtrack_all();
     offset_eq_.pop();
     size_t sm = shared_marks_.back(); shared_marks_.pop_back();

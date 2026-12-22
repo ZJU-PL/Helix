@@ -188,6 +188,8 @@ def _bind_signatures(library):
     library.Helix_mk_context_rc.argtypes = [Config]
     library.Helix_del_context.restype = None
     library.Helix_del_context.argtypes = [ContextObj]
+    library.Helix_enable_concurrent_dec_ref.restype = None
+    library.Helix_enable_concurrent_dec_ref.argtypes = [ContextObj]
     library.Helix_inc_ref.restype = None
     library.Helix_inc_ref.argtypes = [ContextObj, Ast]
     library.Helix_dec_ref.restype = None
@@ -1101,6 +1103,9 @@ def Helix_mk_context_rc(a0):
 
 def Helix_del_context(a0):
     _lib.Helix_del_context(a0)
+
+def Helix_enable_concurrent_dec_ref(a0):
+    _lib.Helix_enable_concurrent_dec_ref(a0)
 
 def Helix_inc_ref(a0, a1):
     _lib.Helix_inc_ref(a0, a1)

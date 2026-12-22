@@ -12,6 +12,16 @@
  *     and quantifier builders (forall/exists)
  *   - Exceptions (helix::exception) controlled by set_enable_exceptions()
  *   - Zero dependencies on internal Helix headers
+ *
+ * Thread-Safety Contract:
+ *   - Each thread must own its own helix::context (and all objects created from
+ *     it). Independent contexts are completely safe to use concurrently.
+ *   - Sharing a single helix::context (or its solvers/exprs/models) across
+ *     threads without external synchronization is undefined behavior.
+ *   - Transferring objects across threads/contexts requires explicit
+ *     .translate(dst_ctx) at a synchronized point.
+ *   - Cross-thread cancellation via ctx.interrupt() / solver.interrupt() is
+ *     thread-safe.
  */
 
 #include <helix/helix.h>
@@ -230,6 +240,7 @@ public:
     }
     void set_print_mode(Helix_ast_print_mode mode) { Helix_set_ast_print_mode(ctx_, mode); }
     void interrupt() { Helix_interrupt(ctx_); }
+    void enable_concurrent_dec_ref() { Helix_enable_concurrent_dec_ref(ctx_); }
     Helix_context detach() noexcept { Helix_context r = ctx_; ctx_ = nullptr; return r; }
 
     symbol str_symbol(const char* s);

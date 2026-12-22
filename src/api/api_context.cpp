@@ -25,6 +25,15 @@ object::object(context& c) : ctx_(c) {
 
 void object::dec_ref() noexcept {
     if (ctx_.is_destroying()) return;
+    if (ctx_.concurrent_dec_ref()) {
+        ctx_.enqueue_dec_ref(this);
+        return;
+    }
+    dec_ref_immediate();
+}
+
+void object::dec_ref_immediate() noexcept {
+    if (ctx_.is_destroying()) return;
     uint32_t prev = ref_count_.fetch_sub(1, std::memory_order_acq_rel);
     if (prev == 0) {
         ref_count_.store(0, std::memory_order_relaxed);
@@ -411,7 +420,11 @@ context::context(config_ref* cfg, bool user_rc)
 }
 
 context::~context() {
-    destroying_ = true;
+    destroying_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(dec_ref_mutex_);
+        pending_dec_refs_.clear();
+    }
     std::vector<object*> objs(live_objects_.begin(), live_objects_.end());
     live_objects_.clear();
     term_cache_.clear();
@@ -422,12 +435,37 @@ context::~context() {
     }
 }
 
+void context::enqueue_dec_ref(object* o) noexcept {
+    if (!o || is_destroying()) return;
+    std::lock_guard<std::mutex> lk(dec_ref_mutex_);
+    if (!is_destroying()) pending_dec_refs_.push_back(o);
+}
+
+void context::flush_dec_refs() noexcept {
+    if (!concurrent_dec_ref() || flushing_dec_refs_ || is_destroying()) return;
+    flushing_dec_refs_ = true;
+    std::vector<object*> batch;
+    {
+        std::lock_guard<std::mutex> lk(dec_ref_mutex_);
+        if (pending_dec_refs_.empty()) {
+            flushing_dec_refs_ = false;
+            return;
+        }
+        batch.swap(pending_dec_refs_);
+    }
+    for (object* o : batch) {
+        if (o) o->dec_ref_immediate();
+    }
+    flushing_dec_refs_ = false;
+}
+
 void context::register_object(object* o) {
+    flush_dec_refs();
     live_objects_.insert(o);
 }
 
 void context::unregister_and_delete(object* o) noexcept {
-    if (destroying_) return;
+    if (is_destroying()) return;
     live_objects_.erase(o);
     if (auto* ar = dynamic_cast<ast_ref*>(o)) {
         detach_ast(ar);
@@ -806,6 +844,10 @@ Helix_context HELIX_API Helix_mk_context_rc(Helix_config c) {
 
 void HELIX_API Helix_del_context(Helix_context c) {
     delete helix::api::to_ctx(c);
+}
+
+void HELIX_API Helix_enable_concurrent_dec_ref(Helix_context c) {
+    if (c) helix::api::to_ctx(c)->enable_concurrent_dec_ref();
 }
 
 void HELIX_API Helix_inc_ref(Helix_context, Helix_ast a) {
