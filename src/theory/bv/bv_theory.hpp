@@ -135,6 +135,7 @@ private:
     Bits encode_bv(Term* t, const LetEnv& env);
     void cache_bool(Term* t, AigLit lit);
     void cache_bv(Term* t, const Bits& bits);
+    void cache_opaque(Term* t, Term* can);
     bool has_scoped_bv_merge() const noexcept {
         return !bv_merge_marks_.empty() && bv_merge_.merge_count() > bv_merge_marks_.front();
     }
@@ -188,6 +189,7 @@ private:
     // Caches (for closed terms, i.e., env.empty())
     std::unordered_map<Term*, AigLit, TermPtrHash, TermPtrEq> bool_cache_;
     std::unordered_map<Term*, Bits, TermPtrHash, TermPtrEq> bv_cache_;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> opaque_cache_;
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> eval_memo_;
     std::unordered_map<TermPairKey, std::pair<Bits, Bits>, TermPairHash> udiv_rem_cache_;
     struct SignedDivCacheEntry {
@@ -241,6 +243,7 @@ private:
         Bits b_bits;
         Bits out_bits;
         uint64_t word_lemma_mask = 0;
+        uint32_t core_lemma_mask = 0;
         uint8_t cheap_rounds = 0;
         uint8_t val_inst_cnt = 0;
         uint8_t val_inst_sq_cnt = 0;
@@ -264,6 +267,8 @@ private:
     std::vector<size_t> bool_cache_marks_;
     std::vector<Term*> bv_cache_undo_;
     std::vector<size_t> bv_cache_marks_;
+    std::vector<Term*> opaque_cache_undo_;
+    std::vector<size_t> opaque_cache_marks_;
     std::vector<TermPairKey> udiv_rem_undo_;
     std::vector<size_t> udiv_rem_marks_;
     std::vector<TermPairKey> sdiv_rem_undo_;

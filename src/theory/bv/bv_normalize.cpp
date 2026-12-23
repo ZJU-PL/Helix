@@ -402,7 +402,11 @@ Term* BvNormalize::normalize_bv_eq(Theory& th, Term* eq) {
     BigInt half = bv_pow2_n(w - 1);
     std::unordered_map<Term*, BigInt, TermPtrHash, TermPtrEq> diff;
     for (const auto& [t, c] : lt) diff[t] = bv_mask_n(diff[t] + c, w);
-    for (const auto& [t, c] : rt) diff[t] = bv_mask_n(diff[t] + (mod - c), w);
+    bool cross_overlap = (!lc.is_zero() && !rc.is_zero());
+    for (const auto& [t, c] : rt) {
+        if (lt.count(t)) cross_overlap = true;
+        diff[t] = bv_mask_n(diff[t] + (mod - c), w);
+    }
     BigInt dc = bv_mask_n(lc + (mod - rc), w);
 
     size_t orig_count = lt.size() + rt.size() + (!lc.is_zero() ? 1 : 0) + (!rc.is_zero() ? 1 : 0);
@@ -427,6 +431,12 @@ Term* BvNormalize::normalize_bv_eq(Theory& th, Term* eq) {
     };
     bool orig_has_neg = has_neg_coeff(lt) || has_neg_coeff(rt);
     size_t new_count = pos_terms.size() + neg_terms.size() + (!dc.is_zero() ? 1 : 0);
+
+    // Do not shatter a large shared BVADD DAG on one side when there is zero cross-side
+    // cancellation and the equality is not a small negation-elimination rewrite.
+    if (!cross_overlap && orig_count > 6 && !(pos_terms.size() + neg_terms.size() <= 2)) {
+        return eq;
+    }
 
     if (new_count >= orig_count && !(orig_has_neg && orig_count <= 8)) {
         return eq;

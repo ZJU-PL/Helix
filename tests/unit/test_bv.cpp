@@ -3614,6 +3614,124 @@ static void test_bv_to_int_model_reconstruction() {
     std::cout << "[PASS] test_bv_to_int_model_reconstruction\n";
 }
 
+static void test_bv_qfabv_perf_regressions() {
+    auto chk = [](bool c, const char* msg) {
+        if (!c) {
+            std::cerr << "FAIL [qfabv_perf]: " << msg << "\n";
+            std::exit(1);
+        }
+    };
+    auto run_smt = [&chk](const std::string& smt) {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        return out.str();
+    };
+
+    // 1. canonicalize_opaque memoization: depth-40 shared ite(c, store(A, i, v), A) DAG + push/pop
+    {
+        std::ostringstream smt;
+        smt << "(set-option :print-success false)\n"
+            << "(set-option :produce-models true)\n"
+            << "(set-option :model-check-mode true)\n"
+            << "(set-logic QF_ABV)\n"
+            << "(declare-const a0 (Array (_ BitVec 8) (_ BitVec 8)))\n";
+        for (int i = 1; i <= 40; ++i) {
+            smt << "(declare-const c" << i << " Bool)\n"
+                << "(declare-const a" << i << " (Array (_ BitVec 8) (_ BitVec 8)))\n"
+                << "(assert (= a" << i << " (ite c" << i << " (store a" << (i - 1)
+                << " (_ bv" << i << " 8) (_ bv" << (i + 1) << " 8)) a" << (i - 1) << ")))\n";
+        }
+        smt << "(push 1)\n"
+            << "(assert c40)\n"
+            << "(assert (distinct (select a40 (_ bv40 8)) (_ bv41 8)))\n"
+            << "(check-sat)\n"
+            << "(pop 1)\n"
+            << "(assert (not c40))\n"
+            << "(assert (= (select a40 (_ bv40 8)) (_ bv99 8)))\n"
+            << "(check-sat)\n";
+        std::string res = run_smt(smt.str());
+        chk(res == "unsat\nsat\n", ("opaque_cache_ depth-40 DAG push/pop got: " + res).c_str());
+    }
+
+    // 2. bvand contiguous mask -> concat/extract enables 32/64-bit bvmul sharing regardless of eq order
+    {
+        for (int flip = 0; flip < 2; ++flip) {
+            std::string lhs = "(bvadd z (concat #x00000000 (bvmul x5451 ((_ extract 31 0) x5446))))";
+            std::string rhs = "(bvadd z (bvand #x00000000ffffffff m64))";
+            if (flip) std::swap(lhs, rhs);
+            std::string smt =
+                "(set-option :print-success false)\n"
+                "(set-logic QF_BV)\n"
+                "(declare-const x5451 (_ BitVec 32))\n"
+                "(declare-const x5446 (_ BitVec 64))\n"
+                "(declare-const z (_ BitVec 64))\n"
+                "(define-const m64 (_ BitVec 64) (bvmul x5446 (bvand #x00000000ffffffff "
+                "(concat (ite (= #b1 ((_ extract 31 31) x5451)) #xffffffff #x00000000) x5451))))\n"
+                "(assert (not (= " + lhs + " " + rhs + ")))\n"
+                "(check-sat)\n";
+            std::string res = run_smt(smt);
+            chk(res == "unsat\n", "bvand contiguous mask bvmul sharing unsat");
+        }
+        // High and middle contiguous masks (SAT + model-check-mode)
+        std::string smt_masks = R"(
+            (set-option :print-success false)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-const x (_ BitVec 32))
+            (declare-const y (_ BitVec 32))
+            (assert (= (bvand #xffff0000 x) #x12340000))
+            (assert (= (bvand #x00ffff00 y) #x00abcd00))
+            (assert (= ((_ extract 15 8) y) #xcd))
+            (check-sat)
+        )";
+        chk(run_smt(smt_masks) == "sat\n", "bvand hi/mid contiguous masks sat");
+    }
+
+    // 3. Wide 1024-bit bvudiv lazy abstraction (core boundary lemmas + nested SAT without blasting)
+    {
+        std::string smt = R"(
+            (set-option :print-success false)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_ABV)
+            (declare-const a (_ BitVec 1024))
+            (declare-const b (_ BitVec 1024))
+            (push 1)
+            (assert (distinct b (_ bv0 1024)))
+            (assert (bvugt (bvudiv a b) a))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (bvult a b))
+            (assert (distinct (bvudiv a b) (_ bv0 1024)))
+            (check-sat)
+            (pop 1)
+            (declare-const c (_ BitVec 128))
+            (declare-const d (_ BitVec 128))
+            (declare-const e (_ BitVec 128))
+            (declare-const idx (_ BitVec 128))
+            (declare-const arr (Array (_ BitVec 128) (_ BitVec 128)))
+            (assert (distinct (bvudiv (bvudiv (bvudiv c d) (bvudiv c e)) (bvudiv d e))
+                              (select arr idx)))
+            (check-sat)
+        )";
+        chk(run_smt(smt) == "unsat\nunsat\nsat\n", "wide bvudiv abstraction unsat+sat");
+    }
+
+    std::cout << "[PASS] test_bv_qfabv_perf_regressions\n";
+}
+
 int run_bv_tests() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -3632,6 +3750,7 @@ int run_bv_tests() {
     test_bv_step6_sat_profiles_and_factory();
     test_cadical_lrat_and_bv_proofs();
     test_bv_to_int_model_reconstruction();
+    test_bv_qfabv_perf_regressions();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

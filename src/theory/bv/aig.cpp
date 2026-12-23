@@ -231,6 +231,32 @@ bool AigCnfEncoder::match_ite(AigLit pos_id, AigLit& out_c, AigLit& out_t, AigLi
            try_match(l.right, l.left, r.right, r.left);
 }
 
+bool AigCnfEncoder::match_maj(AigLit pos_id, AigLit& out_a, AigLit& out_b, AigLit& out_c) const {
+    const auto& n = mgr_.node(pos_id);
+    if (n.is_input() || !aig_is_neg(n.left) || !aig_is_neg(n.right)) return false;
+    // Pattern for pos_id = ~(u & v) & ~(w & ~(~u & ~v)) = ~maj(u, v, w) = maj(~u, ~v, ~w).
+    auto try_order = [&](AigLit p_lit, AigLit r_lit) -> bool {
+        const auto& p = mgr_.node(p_lit);
+        const auto& r = mgr_.node(r_lit);
+        if (p.is_input() || r.is_input()) return false;
+        auto try_r = [&](AigLit nq_lit, AigLit w_lit) -> bool {
+            if (!aig_is_neg(nq_lit)) return false;
+            const auto& q = mgr_.node(nq_lit);
+            if (q.is_input()) return false;
+            if ((q.left == aig_not(p.left) && q.right == aig_not(p.right)) ||
+                (q.left == aig_not(p.right) && q.right == aig_not(p.left))) {
+                out_a = aig_not(p.left);
+                out_b = aig_not(p.right);
+                out_c = aig_not(w_lit);
+                return true;
+            }
+            return false;
+        };
+        return try_r(r.left, r.right) || try_r(r.right, r.left);
+    };
+    return try_order(n.left, n.right) || try_order(n.right, n.left);
+}
+
 int32_t AigCnfEncoder::encode(AigLit root) {
     assert(root != AIG_NULL);
     if (root == AIG_TRUE) return true_sat_lit();
@@ -269,6 +295,10 @@ int32_t AigCnfEncoder::encode(AigLit root) {
                     if (!aig_is_const(c) && !is_encoded(aig_var(c))) st.push_back({aig_var(c), false});
                     if (!aig_is_const(t) && !is_encoded(aig_var(t))) st.push_back({aig_var(t), false});
                     if (!aig_is_const(e) && !is_encoded(aig_var(e))) st.push_back({aig_var(e), false});
+                } else if (match_maj(p, c, t, e)) {
+                    if (!aig_is_const(c) && !is_encoded(aig_var(c))) st.push_back({aig_var(c), false});
+                    if (!aig_is_const(t) && !is_encoded(aig_var(t))) st.push_back({aig_var(t), false});
+                    if (!aig_is_const(e) && !is_encoded(aig_var(e))) st.push_back({aig_var(e), false});
                 } else {
                     if (!aig_is_const(n.left) && !is_encoded(aig_var(n.left))) st.push_back({aig_var(n.left), false});
                     if (!aig_is_const(n.right) && !is_encoded(aig_var(n.right))) st.push_back({aig_var(n.right), false});
@@ -293,11 +323,24 @@ int32_t AigCnfEncoder::encode(AigLit root) {
                     int32_t sc = lit_of(c);
                     int32_t st_l = lit_of(t);
                     int32_t se = lit_of(e);
-                    // sv <-> ite(sc, st_l, se) (4-clause compact encoding):
+                    // sv <-> ite(sc, st_l, se) with consensus clauses for full unit propagation:
                     sat_.add_clause({-sc, -sv, st_l});
                     sat_.add_clause({-sc, sv, -st_l});
                     sat_.add_clause({sc, -sv, se});
                     sat_.add_clause({sc, sv, -se});
+                    sat_.add_clause({-st_l, -se, sv});
+                    sat_.add_clause({st_l, se, -sv});
+                } else if (match_maj(p, c, t, e)) {
+                    int32_t sa = lit_of(c);
+                    int32_t sb = lit_of(t);
+                    int32_t sc = lit_of(e);
+                    // sv <-> maj(sa, sb, sc) (6-clause propagation-complete encoding):
+                    sat_.add_clause({-sa, -sb, sv});
+                    sat_.add_clause({-sa, -sc, sv});
+                    sat_.add_clause({-sb, -sc, sv});
+                    sat_.add_clause({sa, sb, -sv});
+                    sat_.add_clause({sa, sc, -sv});
+                    sat_.add_clause({sb, sc, -sv});
                 } else {
                     int32_t sl = lit_of(n.left);
                     int32_t sr = lit_of(n.right);
@@ -353,7 +396,8 @@ void AigCnfEncoder::assert_aig(AigLit a, int32_t guard_sat_lit) {
             AigLit pos = aig_var(cur);
             AigLit x, y, c, t, e;
             const auto& n = mgr_.node(pos);
-            if (!n.is_input() && !match_xor(pos, x, y) && !match_ite(pos, c, t, e)) {
+            if (!n.is_input() && !match_xor(pos, x, y) && !match_ite(pos, c, t, e) &&
+                !match_maj(pos, c, t, e)) {
                 or_st.clear();
                 cl.clear();
                 if (guard_sat_lit != 0) cl.push_back(-guard_sat_lit);
@@ -370,7 +414,8 @@ void AigCnfEncoder::assert_aig(AigLit a, int32_t guard_sat_lit) {
                         cl.size() + or_st.size() < kMaxTopOr) {
                         AigLit op = aig_var(ol);
                         const auto& on = mgr_.node(op);
-                        if (!on.is_input() && !match_xor(op, x, y) && !match_ite(op, c, t, e)) {
+                        if (!on.is_input() && !match_xor(op, x, y) && !match_ite(op, c, t, e) &&
+                            !match_maj(op, c, t, e)) {
                             or_st.push_back(aig_not(on.right));
                             or_st.push_back(aig_not(on.left));
                             continue;

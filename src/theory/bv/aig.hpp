@@ -125,6 +125,7 @@ public:
 private:
     bool match_xor(AigLit pos_id, AigLit& out_x, AigLit& out_y) const;
     bool match_ite(AigLit pos_id, AigLit& out_c, AigLit& out_t, AigLit& out_e) const;
+    bool match_maj(AigLit pos_id, AigLit& out_a, AigLit& out_b, AigLit& out_c) const;
     int32_t get_or_alloc_sat_var(AigLit pos_id);
     int32_t true_sat_lit();
 

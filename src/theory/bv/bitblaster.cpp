@@ -7,6 +7,13 @@ namespace helix::bv {
 
 Bits BitBlaster::bv_const(const BigInt& val, uint32_t width) const {
     Bits res(width, AIG_FALSE);
+    if (width <= 64 && val.signum() >= 0 && mpz_fits_ulong_p(val.raw())) {
+        uint64_t u = static_cast<uint64_t>(mpz_get_ui(val.raw()));
+        for (uint32_t i = 0; i < width && u != 0; ++i, u >>= 1) {
+            if (u & 1ULL) res[i] = AIG_TRUE;
+        }
+        return res;
+    }
     BigInt u = val;
     if (u.signum() < 0) {
         u = u + BigInt::pow2(width);
@@ -110,8 +117,10 @@ AigLit BitBlaster::full_adder_sum(AigLit a, AigLit b, AigLit cin) {
 }
 
 AigLit BitBlaster::full_adder_carry(AigLit a, AigLit b, AigLit cin) {
-    // Majority(a, b, cin) = (a & b) | (cin & (a ^ b)) — shares (a ^ b) with sum!
-    return mgr_.mk_or(mgr_.mk_and(a, b), mgr_.mk_and(cin, mgr_.mk_xor(a, b)));
+    // Majority(a, b, cin) = (a & b) | (cin & (a | b))
+    //                     = ~(~(a & b) & ~(cin & ~(~a & ~b)))
+    // Shares (a & b) and (~a & ~b) with mk_xor(a, b) and matches AigCnfEncoder::match_maj!
+    return mgr_.mk_or(mgr_.mk_and(a, b), mgr_.mk_and(cin, mgr_.mk_or(a, b)));
 }
 
 Bits BitBlaster::bv_add(const Bits& a, const Bits& b) {
@@ -122,7 +131,7 @@ Bits BitBlaster::bv_add(const Bits& a, const Bits& b) {
     for (size_t i = 0; i < w; ++i) {
         AigLit x = mgr_.mk_xor(a[i], b[i]);
         AigLit s = mgr_.mk_xor(x, carry);
-        if (i + 1 < w) carry = mgr_.mk_ite(x, carry, a[i]);
+        if (i + 1 < w) carry = full_adder_carry(a[i], b[i], carry);
         res[i] = s;
     }
     return res;
@@ -150,7 +159,7 @@ Bits BitBlaster::bv_sub(const Bits& a, const Bits& b) {
         AigLit nb = mgr_.mk_not(b[i]);
         AigLit x = mgr_.mk_xor(a[i], nb);
         res[i] = mgr_.mk_xor(x, carry);
-        if (i + 1 < w) carry = mgr_.mk_ite(x, carry, a[i]);
+        if (i + 1 < w) carry = full_adder_carry(a[i], nb, carry);
     }
     return res;
 }
@@ -178,7 +187,7 @@ Bits BitBlaster::bv_mul(const Bits& a, const Bits& b) {
             if (pp == AIG_FALSE && carry == AIG_FALSE) continue;
             AigLit x = mgr_.mk_xor(res[i + j], pp);
             AigLit s = mgr_.mk_xor(x, carry);
-            if (i + j + 1 < w) carry = mgr_.mk_ite(x, carry, res[i + j]);
+            if (i + j + 1 < w) carry = full_adder_carry(res[i + j], pp, carry);
             res[i + j] = s;
         }
     }
@@ -202,7 +211,7 @@ Bits BitBlaster::bv_mul_square(const Bits& a) {
             if (pp == AIG_FALSE && carry == AIG_FALSE) continue;
             AigLit x = mgr_.mk_xor(res[pos], pp);
             AigLit s = mgr_.mk_xor(x, carry);
-            if (pos + 1 < w) carry = mgr_.mk_ite(x, carry, res[pos]);
+            if (pos + 1 < w) carry = full_adder_carry(res[pos], pp, carry);
             res[pos] = s;
         }
     }
@@ -221,8 +230,8 @@ AigLit BitBlaster::bv_eq(const Bits& a, const Bits& b) {
 
 AigLit BitBlaster::bv_ult(const Bits& a, const Bits& b) {
     assert(a.size() == b.size());
-    // Unsigned a < b ripple borrow: if a[i] != b[i], borrow := b[i]; else borrow unchanged.
-    // Compiles to 1 ITE + 1 XOR per non-constant bit (or 1 AND/OR gate when b[i] is constant).
+    // Unsigned a < b ripple borrow: borrow_next = majority(~a[i], b[i], borrow).
+    // Compiles to a single propagation-complete majority gate per bit (half the SAT vars of xor+ite!).
     AigLit borrow = AIG_FALSE;
     for (size_t i = 0; i < a.size(); ++i) {
         if (b[i] == AIG_FALSE) {
@@ -234,7 +243,7 @@ AigLit BitBlaster::bv_ult(const Bits& a, const Bits& b) {
         } else if (a[i] == AIG_TRUE) {
             borrow = mgr_.mk_and(b[i], borrow);
         } else {
-            borrow = mgr_.mk_ite(mgr_.mk_xor(a[i], b[i]), b[i], borrow);
+            borrow = full_adder_carry(mgr_.mk_not(a[i]), b[i], borrow);
         }
     }
     return borrow;

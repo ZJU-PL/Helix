@@ -581,7 +581,9 @@ PreprocResult BvPreproc::apply_concat_slice_subst(Theory& th,
             return PreprocResult::NO_CHANGE;
         }
 
-        // General `(= (concat v1 ... vk) rhs)` with distinct unsubstituted 0-arity BV vars.
+        // General `(= (concat ... v ...) rhs)`: any unsubstituted 0-arity BV var in `parts`
+        // that does not occur in `rhs` is uniquely determined by its slice of `rhs`
+        // (and the original equality assertion remains asserted to enforce all other parts).
         TermSet seen_vars;
         std::vector<std::tuple<Term*, uint32_t, uint32_t>> bindings;
         bindings.reserve(parts.size());
@@ -591,9 +593,9 @@ PreprocResult BvPreproc::apply_concat_slice_subst(Theory& th,
             uint32_t hi = cur_hi - 1;
             uint32_t lo = cur_hi - pw;
             cur_hi = lo;
-            if (!is_const_var_p(p) || subst_map.count(p)) return PreprocResult::NO_CHANGE;
-            if (!seen_vars.insert(p).second) return PreprocResult::NO_CHANGE;
-            if (BvRewriter::occurs_in_with_subst(p, rhs, subst_map)) return PreprocResult::NO_CHANGE;
+            if (!is_const_var_p(p) || subst_map.count(p)) continue;
+            if (!seen_vars.insert(p).second) continue;
+            if (BvRewriter::occurs_in_with_subst(p, rhs, subst_map)) continue;
             bindings.emplace_back(p, hi, lo);
         }
         bool local_ch = false;
@@ -749,9 +751,12 @@ bool BvPreproc::apply_embedded_constraints(Theory& th,
 
     bool any_changed = false;
     uint64_t steps = 0;
+    // Shared DAG memo across all assertions for strict subterms (!at_root):
+    // In a finite term DAG, assertion i cannot contain itself as a proper subterm,
+    // so strict subterm substitutions are independent of `my_idx`.
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> shared_memo;
 
     auto subst_term = [&](Term* root, size_t my_idx) -> Term* {
-        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> memo;
         struct Frame { Term* t; bool post; bool at_root; };
         std::vector<Frame> st;
         std::vector<Term*> rstack;
@@ -774,13 +779,13 @@ bool BvPreproc::apply_embedded_constraints(Theory& th,
                             continue;
                         }
                     }
+                    if (auto mit = shared_memo.find(t); mit != shared_memo.end()) {
+                        rstack.push_back(mit->second);
+                        continue;
+                    }
                 }
                 if (t->id() < min_id || !t->is_application()) {
                     rstack.push_back(t);
-                    continue;
-                }
-                if (auto mit = memo.find(t); mit != memo.end()) {
-                    rstack.push_back(mit->second);
                     continue;
                 }
                 auto* app = t->as_app();
@@ -808,7 +813,7 @@ bool BvPreproc::apply_embedded_constraints(Theory& th,
                 }
                 Term* res = ch ? th.term(app->function(), std::span<Term* const>(rstack.data() + base, n)) : t;
                 rstack.resize(base);
-                memo[t] = res;
+                if (!fr.at_root) shared_memo[t] = res;
                 rstack.push_back(res);
             }
         }

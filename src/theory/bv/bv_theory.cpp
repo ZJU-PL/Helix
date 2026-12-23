@@ -280,6 +280,7 @@ void BvTheory::reset() {
     unsat_assumptions_.clear();
     bool_cache_.clear();
     bv_cache_.clear();
+    opaque_cache_.clear();
     udiv_rem_cache_.clear();
     sdiv_rem_cache_.clear();
     bv_merge_marks_.clear();
@@ -287,6 +288,8 @@ void BvTheory::reset() {
     bool_cache_marks_.clear();
     bv_cache_undo_.clear();
     bv_cache_marks_.clear();
+    opaque_cache_undo_.clear();
+    opaque_cache_marks_.clear();
     udiv_rem_undo_.clear();
     udiv_rem_marks_.clear();
     sdiv_rem_undo_.clear();
@@ -337,6 +340,7 @@ void BvTheory::ensure_initialized(std::string_view backend, bool track_cores) {
     bv_merge_marks_.assign(saved_level, 0);
     bool_cache_marks_.assign(saved_level, 0);
     bv_cache_marks_.assign(saved_level, 0);
+    opaque_cache_marks_.assign(saved_level, 0);
     udiv_rem_marks_.assign(saved_level, 0);
     sdiv_rem_marks_.assign(saved_level, 0);
     for (uint32_t i = 0; i < saved_level; ++i) bv_merge_.push();
@@ -380,6 +384,7 @@ void BvTheory::push() {
     bv_merge_marks_.push_back(bv_merge_.merge_count());
     bool_cache_marks_.push_back(bool_cache_undo_.size());
     bv_cache_marks_.push_back(bv_cache_undo_.size());
+    opaque_cache_marks_.push_back(opaque_cache_undo_.size());
     udiv_rem_marks_.push_back(udiv_rem_undo_.size());
     sdiv_rem_marks_.push_back(sdiv_rem_undo_.size());
     bv_merge_.push();
@@ -434,6 +439,14 @@ void BvTheory::pop(uint32_t levels) {
             while (bv_cache_undo_.size() > vm) {
                 bv_cache_.erase(bv_cache_undo_.back());
                 bv_cache_undo_.pop_back();
+            }
+        }
+        if (!opaque_cache_marks_.empty()) {
+            size_t om = opaque_cache_marks_.back();
+            opaque_cache_marks_.pop_back();
+            while (opaque_cache_undo_.size() > om) {
+                opaque_cache_.erase(opaque_cache_undo_.back());
+                opaque_cache_undo_.pop_back();
             }
         }
         if (!udiv_rem_marks_.empty()) {
@@ -513,9 +526,17 @@ AigLit BvTheory::mk_term_eq(Term* a, Term* b, const LetEnv& env) {
 Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
     check_timeout();
     while (t->is_annotated()) t = t->as_annot()->subterm();
+    const bool closed = env.empty() || t->free_vars().empty();
+    if (closed) {
+        if (auto it = opaque_cache_.find(t); it != opaque_cache_.end()) {
+            return it->second;
+        }
+    }
     if (t->is_variable()) {
         auto it = env.find(t->as_var());
         if (it != env.end()) return canonicalize_opaque(it->second, env);
+        register_opaque_term(t);
+        if (closed) cache_opaque(t, t);
         return t;
     }
     if (t->is_let()) {
@@ -524,108 +545,109 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         for (size_t i = 0; i < lt->variables().size(); ++i) {
             nenv[lt->variables()[i]] = lt->values()[i];
         }
-        return canonicalize_opaque(lt->subterm(), nenv);
+        Term* res = canonicalize_opaque(lt->subterm(), nenv);
+        if (closed) cache_opaque(t, res);
+        return res;
     }
     if (!t->is_application()) {
         register_opaque_term(t);
+        if (closed) cache_opaque(t, t);
         return t;
     }
     auto* app = t->as_app();
     FunctionSymbol* fn = app->function();
     std::string_view name = fn->name();
 
-    Term* can = t;
-    if (!env.empty()) {
-        std::vector<Term*> nps;
-        bool ch = false;
-        nps.reserve(app->num_params());
-        for (Term* p : app->parameters()) {
-            Term* np = p;
-            Sort* ps = p->sort()->real_sort();
-            if (is_opaque_sort(ps)) np = canonicalize_opaque(p, env);
-            else if (p->is_variable()) {
-                if (auto it = env.find(p->as_var()); it != env.end()) np = it->second;
-            }
-            if (np != p) ch = true;
-            nps.push_back(np);
-        }
-        if (ch) can = th_.term(fn, nps);
-        app = can->as_app();
-    }
-
     if (app->num_params() == 0 && fn->is_uninterpreted()) {
-        declared_consts_.insert(can);
-        register_opaque_term(can);
-        return can;
+        declared_consts_.insert(t);
+        register_opaque_term(t);
+        if (closed) cache_opaque(t, t);
+        return t;
     }
-    auto resolve_arg = [&](Term* p) -> Term* {
-        if (is_opaque_sort(p->sort())) return canonicalize_opaque(p, env);
-        if (p->sort()->is_bitvec_sort()) (void)encode_bv(p, env);
-        else (void)encode_bool(p, env);
-        if (env.empty()) return p;
+    auto sub_if_env = [&](Term* p) -> Term* {
+        if (env.empty() || p->free_vars().empty()) return p;
+        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> sub_memo;
         std::function<Term*(Term*)> sub = [&](Term* x) -> Term* {
             while (x->is_annotated()) x = x->as_annot()->subterm();
             if (x->is_variable()) {
                 auto it = env.find(x->as_var());
                 return (it != env.end()) ? sub(it->second) : x;
             }
-            if (!x->is_application()) return x;
+            if (!x->is_application() || x->free_vars().empty()) return x;
+            if (auto sit = sub_memo.find(x); sit != sub_memo.end()) return sit->second;
             auto* xa = x->as_app();
-            std::vector<Term*> nps; bool ch = false;
+            std::vector<Term*> nps;
+            bool ch = false;
             nps.reserve(xa->num_params());
-            for (Term* xp : xa->parameters()) { Term* np = sub(xp); if (np != xp) ch = true; nps.push_back(np); }
-            return ch ? th_.term(xa->function(), nps) : x;
+            for (Term* xp : xa->parameters()) {
+                Term* np = sub(xp);
+                if (np != xp) ch = true;
+                nps.push_back(np);
+            }
+            Term* r = ch ? th_.term(xa->function(), nps) : x;
+            sub_memo.emplace(x, r);
+            return r;
         };
         return sub(p);
     };
+    auto resolve_arg = [&](Term* p) -> Term* {
+        if (is_opaque_sort(p->sort())) return canonicalize_opaque(p, env);
+        if (p->sort()->is_bitvec_sort()) (void)encode_bv(p, env);
+        else (void)encode_bool(p, env);
+        return sub_if_env(p);
+    };
 
+    Term* res = t;
     if (name == smtlib::ITE && app->num_params() == 3) {
         AigLit c = encode_bool(app->param(0), env);
-        Term* t1 = canonicalize_opaque(app->param(1), env);
-        Term* t2 = canonicalize_opaque(app->param(2), env);
-        if (c == AIG_TRUE) return t1;
-        if (c == AIG_FALSE) return t2;
-        if (t1 == t2) return t1;
-        register_opaque_term(can);
-        if (ite_opaque_seen_.insert(can).second) {
-            ite_opaque_apps_.push_back({can, c, t1, t2});
-            if (can->sort()->is_array_sort()) {
-                array_solver_.register_ite(can, c, t1, t2);
+        if (c == AIG_TRUE) {
+            res = canonicalize_opaque(app->param(1), env);
+        } else if (c == AIG_FALSE) {
+            res = canonicalize_opaque(app->param(2), env);
+        } else {
+            Term* t1 = canonicalize_opaque(app->param(1), env);
+            Term* t2 = canonicalize_opaque(app->param(2), env);
+            if (t1 == t2) {
+                res = t1;
+            } else {
+                Term* c_term = sub_if_env(app->param(0));
+                Term* can = (c_term != app->param(0) || t1 != app->param(1) || t2 != app->param(2))
+                                ? th_.term(fn, std::array<Term*, 3>{c_term, t1, t2})
+                                : t;
+                register_opaque_term(can);
+                if (ite_opaque_seen_.insert(can).second) {
+                    ite_opaque_apps_.push_back({can, c, t1, t2});
+                    if (can->sort()->is_array_sort()) {
+                        array_solver_.register_ite(can, c, t1, t2);
+                    }
+                }
+                res = can;
             }
         }
-        return can;
-    }
-    if (name == smtlib::STORE && app->num_params() == 3) {
+    } else if (name == smtlib::STORE && app->num_params() == 3) {
         Term* base = canonicalize_opaque(app->param(0), env);
         Term* idx = resolve_arg(app->param(1));
         Term* val = resolve_arg(app->param(2));
-        if (idx != app->param(1) || val != app->param(2) || base != app->param(0)) {
-            can = th_.term(fn, std::array<Term*, 3>{base, idx, val});
-        }
+        Term* can = (base != app->param(0) || idx != app->param(1) || val != app->param(2))
+                        ? th_.term(fn, std::array<Term*, 3>{base, idx, val})
+                        : t;
         register_opaque_term(can);
         array_solver_.register_store(can, base, idx, val);
-        return can;
-    }
-    if (name == smtlib::CONST_SYM && app->num_params() == 1 && can->sort()->is_array_sort()) {
+        res = can;
+    } else if (name == smtlib::CONST_SYM && app->num_params() == 1 && t->sort()->is_array_sort()) {
         Term* val = resolve_arg(app->param(0));
-        if (val != app->param(0)) {
-            can = th_.term(fn, val);
-        }
+        Term* can = (val != app->param(0)) ? th_.term(fn, val) : t;
         register_opaque_term(can);
         array_solver_.register_const(can, val);
-        return can;
-    }
-    if (name == smtlib::SELECT && app->num_params() == 2) {
+        res = can;
+    } else if (name == smtlib::SELECT && app->num_params() == 2) {
         Term* arr = canonicalize_opaque(app->param(0), env);
         Term* idx = resolve_arg(app->param(1));
-        if (arr != app->param(0) || idx != app->param(1)) {
-            can = th_.term(fn, arr, idx);
-        }
+        Term* can = (arr != app->param(0) || idx != app->param(1)) ? th_.term(fn, arr, idx) : t;
         register_opaque_term(can);
         register_select(can, arr, idx);
-        return can;
-    }
-    if (fn->is_uninterpreted()) {
+        res = can;
+    } else if (fn->is_uninterpreted()) {
         std::vector<Term*> cargs;
         cargs.reserve(app->num_params());
         bool ch = false;
@@ -634,15 +656,25 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
             if (np != p) ch = true;
             cargs.push_back(np);
         }
-        if (ch) {
-            can = th_.term(fn, cargs);
-        }
+        Term* can = ch ? th_.term(fn, cargs) : t;
         register_opaque_term(can);
         register_uf_app(can, fn);
-        return can;
+        res = can;
+    } else {
+        std::vector<Term*> cargs;
+        cargs.reserve(app->num_params());
+        bool ch = false;
+        for (Term* p : app->parameters()) {
+            Term* np = resolve_arg(p);
+            if (np != p) ch = true;
+            cargs.push_back(np);
+        }
+        Term* can = ch ? th_.term(fn, cargs) : t;
+        register_opaque_term(can);
+        res = can;
     }
-    register_opaque_term(can);
-    return can;
+    if (closed) cache_opaque(t, res);
+    return res;
 }
 
 void BvTheory::cache_bool(Term* t, AigLit lit) {
@@ -660,6 +692,15 @@ void BvTheory::cache_bv(Term* t, const Bits& bits) {
         if (has_scoped_bv_merge()) bv_cache_undo_.push_back(t);
     } else {
         it->second = bits;
+    }
+}
+
+void BvTheory::cache_opaque(Term* t, Term* can) {
+    auto [it, inserted] = opaque_cache_.emplace(t, can);
+    if (inserted) {
+        if (has_scoped_bv_merge()) opaque_cache_undo_.push_back(t);
+    } else {
+        it->second = can;
     }
 }
 
@@ -1411,12 +1452,14 @@ Bits BvTheory::encode_lazy_bv_op(LazyBvOp op, uint32_t w, Bits a_bits, Bits b_bi
             if (ca.is_one()) return b_bits;
             if (ca == ones) return bb_->bv_neg(b_bits);
             if (is_exact_pow2(ca, w, pk)) return shl_const_bits(b_bits, pk);
+            if (w <= 128) return bb_->bv_mul(a_bits, b_bits);
         }
         if (b_is_c) {
             if (cb.is_zero()) return Bits(w, AIG_FALSE);
             if (cb.is_one()) return a_bits;
             if (cb == ones) return bb_->bv_neg(a_bits);
             if (is_exact_pow2(cb, w, pk)) return shl_const_bits(a_bits, pk);
+            if (w <= 128) return bb_->bv_mul(a_bits, b_bits);
         }
     } else if (op == LazyBvOp::UDIV) {
         if (b_is_c) {
@@ -1594,13 +1637,18 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
     }
 
     // Pass 1: cheap algebraic / bit-level / boundary lemmas (no multipliers or dividers!)
-    // Factor multi-bit bit-length/ctz guards into one AIG literal and emit all violated bits
-    // in a single round so wide ops never stall on 1-bit-per-round refinement.
-    constexpr uint8_t kMaxCheapRounds = 12;
+    // Core structural lemmas (e.g. b==0, b==1, a<b, a==b, out<=a) are emitted independently
+    // and tracked in core_lemma_mask so they are never blocked by parameterized pow2/bitlen budgets.
+    constexpr uint8_t kMaxCheapRounds = 16;
+    auto try_core = [&](LazyBvOpEntry& e, unsigned bit, bool cond, auto&& build_clause) {
+        if (!cond) return;
+        uint32_t mask_bit = 1u << bit;
+        if (e.core_lemma_mask & mask_bit) return;
+        e.core_lemma_mask |= mask_bit;
+        emit_track(build_clause());
+    };
     for (const auto& v : violated) {
         auto& e = lazy_bv_ops_[v.idx];
-        if (e.cheap_rounds >= kMaxCheapRounds) continue;
-        bool prev_added = added;
         uint32_t w = e.width;
         BigInt mod = BigInt::pow2(w);
         BigInt ones = mod - BigInt(1);
@@ -1615,137 +1663,175 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
         };
 
         if (e.op == LazyBvOp::MUL) {
-            if (v.va.is_zero()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.out_bits, zero)});
-            } else if (v.vb.is_zero()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, zero)});
-            } else if (v.va.is_one()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(BigInt(1), w))),
-                            bb_->bv_eq(e.out_bits, e.b_bits)});
-            } else if (v.vb.is_one()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
-                            bb_->bv_eq(e.out_bits, e.a_bits)});
-            } else if (v.va == ones) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, all1)),
-                            bb_->bv_eq(e.out_bits, bb_->bv_neg(e.b_bits))});
-            } else if (v.vb == ones) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, all1)),
-                            bb_->bv_eq(e.out_bits, bb_->bv_neg(e.a_bits))});
-            } else if (is_exact_pow2(v.va, w, pk)) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, w))),
-                            bb_->bv_eq(e.out_bits, shl_const_bits(e.b_bits, pk))});
-            } else if (is_exact_pow2(v.vb, w, pk)) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
-                            bb_->bv_eq(e.out_bits, shl_const_bits(e.a_bits, pk))});
-            } else {
-                // Parity bit: (a[0] & b[0]) <=> out[0]
-                if ((v.va.is_odd() && v.vb.is_odd()) != v.vo.is_odd()) {
-                    emit_track({aig_->mk_iff(aig_->mk_and(e.a_bits[0], e.b_bits[0]), e.out_bits[0])});
+            try_core(e, 0, v.va.is_zero(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.out_bits, zero)};
+            });
+            try_core(e, 1, v.vb.is_zero(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, zero)};
+            });
+            try_core(e, 2, v.va.is_one(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(BigInt(1), w))),
+                                           bb_->bv_eq(e.out_bits, e.b_bits)};
+            });
+            try_core(e, 3, v.vb.is_one(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
+                                           bb_->bv_eq(e.out_bits, e.a_bits)};
+            });
+            try_core(e, 4, v.va == ones, [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, all1)),
+                                           bb_->bv_eq(e.out_bits, bb_->bv_neg(e.b_bits))};
+            });
+            try_core(e, 5, v.vb == ones, [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, all1)),
+                                           bb_->bv_eq(e.out_bits, bb_->bv_neg(e.a_bits))};
+            });
+            try_core(e, 6, (v.va.is_odd() && v.vb.is_odd()) != v.vo.is_odd(), [&]() {
+                return std::vector<AigLit>{aig_->mk_iff(aig_->mk_and(e.a_bits[0], e.b_bits[0]), e.out_bits[0])};
+            });
+            if (e.cheap_rounds < kMaxCheapRounds) {
+                bool param_added = false;
+                auto emit_param = [&](const std::vector<AigLit>& cl) {
+                    if (emit(cl)) { added = true; param_added = true; }
+                };
+                if (!v.va.is_one() && is_exact_pow2(v.va, w, pk)) {
+                    emit_param({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, w))),
+                                bb_->bv_eq(e.out_bits, shl_const_bits(e.b_bits, pk))});
                 }
-                // Trailing zero bits propagation (all violated bits in one round)
-                uint32_t ctz_a = count_trailing_zeros(v.va, w);
-                uint32_t ctz_b = count_trailing_zeros(v.vb, w);
-                if (ctz_a > 0) {
-                    std::vector<AigLit> gl;
-                    for (uint32_t t = 0; t < ctz_a; ++t) gl.push_back(e.a_bits[t]);
-                    AigLit guard = AIG_NULL;
-                    for (uint32_t j = 0; j < ctz_a; ++j) {
-                        if (v.vo.test_bit(j)) {
-                            if (guard == AIG_NULL) guard = mk_or_all(gl);
-                            emit_track({guard, aig_->mk_not(e.out_bits[j])});
+                if (!v.vb.is_one() && is_exact_pow2(v.vb, w, pk)) {
+                    emit_param({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
+                                bb_->bv_eq(e.out_bits, shl_const_bits(e.a_bits, pk))});
+                }
+                if (!param_added && !v.va.is_zero() && !v.vb.is_zero()) {
+                    // Trailing zero bits propagation (all violated bits in one round)
+                    uint32_t ctz_a = count_trailing_zeros(v.va, w);
+                    uint32_t ctz_b = count_trailing_zeros(v.vb, w);
+                    if (ctz_a > 0) {
+                        std::vector<AigLit> gl;
+                        for (uint32_t t = 0; t < ctz_a; ++t) gl.push_back(e.a_bits[t]);
+                        AigLit guard = AIG_NULL;
+                        for (uint32_t j = 0; j < ctz_a; ++j) {
+                            if (v.vo.test_bit(j)) {
+                                if (guard == AIG_NULL) guard = mk_or_all(gl);
+                                emit_param({guard, aig_->mk_not(e.out_bits[j])});
+                            }
+                        }
+                    }
+                    if (ctz_b > 0) {
+                        std::vector<AigLit> gl;
+                        for (uint32_t t = 0; t < ctz_b; ++t) gl.push_back(e.b_bits[t]);
+                        AigLit guard = AIG_NULL;
+                        for (uint32_t j = 0; j < ctz_b; ++j) {
+                            if (v.vo.test_bit(j)) {
+                                if (guard == AIG_NULL) guard = mk_or_all(gl);
+                                emit_param({guard, aig_->mk_not(e.out_bits[j])});
+                            }
+                        }
+                    }
+                    // No-overflow upper bit-length bound: a < 2^p && b < 2^q && p + q <= w => out < 2^(p+q)
+                    uint32_t p = static_cast<uint32_t>(v.va.bit_length());
+                    uint32_t q = static_cast<uint32_t>(v.vb.bit_length());
+                    if (p + q < w) {
+                        std::vector<AigLit> gl;
+                        for (uint32_t t = p; t < w; ++t) gl.push_back(e.a_bits[t]);
+                        for (uint32_t t = q; t < w; ++t) gl.push_back(e.b_bits[t]);
+                        AigLit guard = AIG_NULL;
+                        for (uint32_t j = p + q; j < w; ++j) {
+                            if (v.vo.test_bit(j)) {
+                                if (guard == AIG_NULL) guard = mk_or_all(gl);
+                                emit_param({guard, aig_->mk_not(e.out_bits[j])});
+                            }
                         }
                     }
                 }
-                if (ctz_b > 0) {
-                    std::vector<AigLit> gl;
-                    for (uint32_t t = 0; t < ctz_b; ++t) gl.push_back(e.b_bits[t]);
-                    AigLit guard = AIG_NULL;
-                    for (uint32_t j = 0; j < ctz_b; ++j) {
-                        if (v.vo.test_bit(j)) {
-                            if (guard == AIG_NULL) guard = mk_or_all(gl);
-                            emit_track({guard, aig_->mk_not(e.out_bits[j])});
-                        }
-                    }
-                }
-                // No-overflow upper bit-length bound: a < 2^p && b < 2^q && p + q <= w => out < 2^(p+q)
-                uint32_t p = static_cast<uint32_t>(v.va.bit_length());
-                uint32_t q = static_cast<uint32_t>(v.vb.bit_length());
-                if (p + q < w) {
-                    std::vector<AigLit> gl;
-                    for (uint32_t t = p; t < w; ++t) gl.push_back(e.a_bits[t]);
-                    for (uint32_t t = q; t < w; ++t) gl.push_back(e.b_bits[t]);
-                    AigLit guard = AIG_NULL;
-                    for (uint32_t j = p + q; j < w; ++j) {
-                        if (v.vo.test_bit(j)) {
-                            if (guard == AIG_NULL) guard = mk_or_all(gl);
-                            emit_track({guard, aig_->mk_not(e.out_bits[j])});
-                        }
-                    }
-                }
+                if (param_added) ++e.cheap_rounds;
             }
         } else if (e.op == LazyBvOp::UDIV) {
-            if (v.vb.is_zero()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, all1)});
-            } else if (v.vb.is_one()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
-                            bb_->bv_eq(e.out_bits, e.a_bits)});
-            } else if (v.va.is_zero()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.b_bits, zero),
-                            bb_->bv_eq(e.out_bits, zero)});
-            } else if (v.vb > v.va) {
-                emit_track({aig_->mk_not(bb_->bv_ult(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, zero)});
-            } else if (v.va == v.vb) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.b_bits, zero),
-                            bb_->bv_eq(e.out_bits, bb_->bv_const(BigInt(1), w))});
-            } else if (is_exact_pow2(v.vb, w, pk)) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
-                            bb_->bv_eq(e.out_bits, lshr_const_bits(e.a_bits, pk))});
-            } else if (v.vo > v.va) {
-                emit_track({bb_->bv_eq(e.b_bits, zero), bb_->bv_ule(e.out_bits, e.a_bits)});
-            } else {
-                uint32_t p = static_cast<uint32_t>(v.va.bit_length());
-                uint32_t q = static_cast<uint32_t>(v.vb.bit_length());
-                if (p >= q && q >= 1) {
-                    uint32_t hi_lim = p - q + 1;
-                    std::vector<AigLit> gl;
-                    for (uint32_t t = p; t < w; ++t) gl.push_back(e.a_bits[t]);
-                    gl.push_back(aig_->mk_not(e.b_bits[q - 1]));
-                    AigLit guard = AIG_NULL;
-                    for (uint32_t j = hi_lim; j < w; ++j) {
-                        if (v.vo.test_bit(j)) {
-                            if (guard == AIG_NULL) guard = mk_or_all(gl);
-                            emit_track({guard, aig_->mk_not(e.out_bits[j])});
+            try_core(e, 0, v.vb.is_zero(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, all1)};
+            });
+            try_core(e, 1, v.vb.is_one(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
+                                           bb_->bv_eq(e.out_bits, e.a_bits)};
+            });
+            try_core(e, 2, v.va.is_zero() && !v.vb.is_zero(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.b_bits, zero),
+                                           bb_->bv_eq(e.out_bits, zero)};
+            });
+            try_core(e, 3, v.vb > v.va && !v.vo.is_zero(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_ult(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, zero)};
+            });
+            try_core(e, 4, v.va == v.vb && !v.vb.is_zero(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.b_bits, zero),
+                                           bb_->bv_eq(e.out_bits, bb_->bv_const(BigInt(1), w))};
+            });
+            try_core(e, 5, !v.vb.is_zero() && v.vo > v.va, [&]() {
+                return std::vector<AigLit>{bb_->bv_eq(e.b_bits, zero), bb_->bv_ule(e.out_bits, e.a_bits)};
+            });
+            if (e.cheap_rounds < kMaxCheapRounds && !v.vb.is_zero()) {
+                bool param_added = false;
+                auto emit_param = [&](const std::vector<AigLit>& cl) {
+                    if (emit(cl)) { added = true; param_added = true; }
+                };
+                if (!v.vb.is_one() && is_exact_pow2(v.vb, w, pk)) {
+                    emit_param({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
+                                bb_->bv_eq(e.out_bits, lshr_const_bits(e.a_bits, pk))});
+                } else if (v.va >= v.vb) {
+                    uint32_t p = static_cast<uint32_t>(v.va.bit_length());
+                    uint32_t q = static_cast<uint32_t>(v.vb.bit_length());
+                    if (p >= q && q >= 1) {
+                        uint32_t hi_lim = p - q + 1;
+                        std::vector<AigLit> gl;
+                        for (uint32_t t = p; t < w; ++t) gl.push_back(e.a_bits[t]);
+                        gl.push_back(aig_->mk_not(e.b_bits[q - 1]));
+                        AigLit guard = AIG_NULL;
+                        for (uint32_t j = hi_lim; j < w; ++j) {
+                            if (v.vo.test_bit(j)) {
+                                if (guard == AIG_NULL) guard = mk_or_all(gl);
+                                emit_param({guard, aig_->mk_not(e.out_bits[j])});
+                            }
+                        }
+                        if (p > q && v.vo < BigInt::pow2(p - q - 1)) {
+                            std::vector<AigLit> cl;
+                            cl.push_back(bb_->bv_eq(e.b_bits, zero));
+                            cl.push_back(aig_->mk_not(e.a_bits[p - 1]));
+                            for (uint32_t t = q; t < w; ++t) cl.push_back(e.b_bits[t]);
+                            for (uint32_t t = p - q - 1; t < w; ++t) cl.push_back(e.out_bits[t]);
+                            emit_param(cl);
                         }
                     }
-                    if (p > q && v.vo < BigInt::pow2(p - q - 1)) {
-                        std::vector<AigLit> cl;
-                        cl.push_back(bb_->bv_eq(e.b_bits, zero));
-                        cl.push_back(aig_->mk_not(e.a_bits[p - 1]));
-                        for (uint32_t t = q; t < w; ++t) cl.push_back(e.b_bits[t]);
-                        for (uint32_t t = p - q - 1; t < w; ++t) cl.push_back(e.out_bits[t]);
-                        emit_track(cl);
-                    }
                 }
+                if (param_added) ++e.cheap_rounds;
             }
         } else if (e.op == LazyBvOp::UREM) {
-            if (v.vb.is_zero()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, e.a_bits)});
-            } else if (v.vb.is_one()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
-                            bb_->bv_eq(e.out_bits, zero)});
-            } else if (v.vb > v.va) {
-                emit_track({aig_->mk_not(bb_->bv_ult(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, e.a_bits)});
-            } else if (v.va == v.vb) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, zero)});
-            } else if (is_exact_pow2(v.vb, w, pk)) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
-                            bb_->bv_eq(e.out_bits, low_mask_bits(e.a_bits, pk))});
-            } else if (v.vo >= v.vb) {
-                emit_track({bb_->bv_eq(e.b_bits, zero), bb_->bv_ult(e.out_bits, e.b_bits)});
-            } else if (v.vo > v.va) {
-                emit_track({bb_->bv_ule(e.out_bits, e.a_bits)});
+            try_core(e, 0, v.vb.is_zero(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, e.a_bits)};
+            });
+            try_core(e, 1, v.vb.is_one(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
+                                           bb_->bv_eq(e.out_bits, zero)};
+            });
+            try_core(e, 2, v.vb > v.va && v.vo != v.va, [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_ult(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, e.a_bits)};
+            });
+            try_core(e, 3, v.va == v.vb && !v.vo.is_zero(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, zero)};
+            });
+            try_core(e, 4, !v.vb.is_zero() && v.vo >= v.vb, [&]() {
+                return std::vector<AigLit>{bb_->bv_eq(e.b_bits, zero), bb_->bv_ult(e.out_bits, e.b_bits)};
+            });
+            try_core(e, 5, v.vo > v.va, [&]() {
+                return std::vector<AigLit>{bb_->bv_ule(e.out_bits, e.a_bits)};
+            });
+            if (e.cheap_rounds < kMaxCheapRounds && !v.vb.is_zero() && !v.vb.is_one() && is_exact_pow2(v.vb, w, pk)) {
+                if (emit({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
+                          bb_->bv_eq(e.out_bits, low_mask_bits(e.a_bits, pk))})) {
+                    added = true;
+                    ++e.cheap_rounds;
+                }
             }
         } else if (e.op == LazyBvOp::SDIV) {
+            if (e.cheap_rounds >= kMaxCheapRounds) continue;
+            bool prev_added = added;
             if (v.vb.is_zero()) {
                 if (v.va >= half) {
                     emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), aig_->mk_not(e.a_bits.back()),
@@ -1772,7 +1858,10 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
                             bb_->bv_eq(e.a_bits, bb_->bv_const(half, w)),
                             bb_->bv_eq(e.out_bits, all1)});
             }
+            if (added != prev_added) ++e.cheap_rounds;
         } else if (e.op == LazyBvOp::UMULO) {
+            if (e.cheap_rounds >= kMaxCheapRounds) continue;
+            bool prev_added = added;
             AigLit ol = e.out_bits[0];
             if (v.va.is_zero() || v.va.is_one()) {
                 emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, w))), aig_->mk_not(ol)});
@@ -1791,7 +1880,10 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
                     emit_track({aig_->mk_not(e.a_bits[p - 1]), aig_->mk_not(e.b_bits[q - 1]), ol});
                 }
             }
+            if (added != prev_added) ++e.cheap_rounds;
         } else if (e.op == LazyBvOp::SMULO) {
+            if (e.cheap_rounds >= kMaxCheapRounds) continue;
+            bool prev_added = added;
             AigLit ol = e.out_bits[0];
             if (v.va.is_zero() || v.va.is_one()) {
                 emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, w))), aig_->mk_not(ol)});
@@ -1820,7 +1912,10 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
                                 aig_->mk_not(e.a_bits[p - 1]), aig_->mk_not(e.b_bits[q - 1]), ol});
                 }
             }
+            if (added != prev_added) ++e.cheap_rounds;
         } else { // SREM / SMOD
+            if (e.cheap_rounds >= kMaxCheapRounds) continue;
+            bool prev_added = added;
             if (v.vb.is_zero()) {
                 emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, e.a_bits)});
             } else if (v.vb.is_one()) {
@@ -1863,13 +1958,12 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
                     emit_track({aig_->mk_not(e.b_bits.back()), bb_->bv_sle(e.out_bits, zero)});
                 }
             }
+            if (added != prev_added) ++e.cheap_rounds;
         }
-        if (added != prev_added) ++e.cheap_rounds;
     }
-    if (added) return true;
 
     // Pass 1b: verified word-level abstraction lemmas (MUL3_IC, MUL5..MUL19, UDIV6..36, UREM7..15)
-    // Checked arithmetically first so satisfied lemmas allocate zero AIG nodes.
+    // Run alongside Pass 1 so violated algebraic lemmas fire immediately instead of stalling behind pow2 rounds.
     for (const auto& v : violated) {
         auto& e = lazy_bv_ops_[v.idx];
         if (e.width < 3) continue;
@@ -1899,10 +1993,13 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
     if (added) return true;
 
     // Pass 2: adaptive model-driven point instantiation lemmas (budget scales with width,
-    // tracking repeated square evaluations to switch to bv_mul_square before full blasting).
+    // giving wide div/rem extra headroom before blasting O(w^2) divider circuits).
     for (const auto& v : violated) {
         auto& e = lazy_bv_ops_[v.idx];
-        uint32_t val_limit = std::min<uint32_t>(32u, std::max<uint32_t>(2u, e.width / 8u));
+        bool is_div_rem = (e.op == LazyBvOp::UDIV || e.op == LazyBvOp::UREM ||
+                           e.op == LazyBvOp::SDIV || e.op == LazyBvOp::SREM || e.op == LazyBvOp::SMOD);
+        uint32_t max_lim = (is_div_rem && e.width >= 256) ? 96u : 32u;
+        uint32_t val_limit = std::min<uint32_t>(max_lim, std::max<uint32_t>(2u, e.width / 8u));
         if (e.val_inst_cnt >= val_limit) continue;
         ++e.val_inst_cnt;
         if (e.op == LazyBvOp::MUL && v.va == v.vb) {
