@@ -10,8 +10,7 @@
 
 namespace helix {
 
-// Proof-level Craig interpolator for algebraic DataType lemmas
-// (modeled after SMTInterpol's DatatypeInterpolator.java and DatatypeCycleInterpolator.java).
+// Proof-level Craig interpolator for algebraic DataType lemmas.
 //
 // Handles:
 //   - dtDisjoint, dtInject, dtConstructor, dtProject, dtTester, dtUnique, dtExhaust, dtCycle.

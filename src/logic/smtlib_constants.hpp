@@ -150,7 +150,7 @@ inline constexpr const char* VERBOSITY = ":verbosity";
 inline constexpr const char* STDOUT = "stdout";
 inline constexpr const char* STDERR = "stderr";
 
-// SMTInterpol-specific options
+// Solver-specific options
 inline constexpr const char* PRINT_TERMS_CSE = ":print-terms-cse";
 inline constexpr const char* CONTINUE_ON_ERROR = ":continue-on-error";
 inline constexpr const char* TIMEOUT = ":timeout";

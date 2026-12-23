@@ -8,7 +8,7 @@
 
 namespace helix {
 
-// Compact proof-producing term simplifier modeled after SMTInterpol's ModelProver.java.
+// Compact proof-producing term simplifier.
 // Simplifies boolean, ITE, let, and linear arithmetic terms while constructing a Resolute
 // equality proof term certifying `(= input output)` via `:refl`, `:trans`, `:cong`, `:ite1`, `:ite2`, `:poly+`.
 struct RewriteProofResult {
@@ -20,7 +20,7 @@ class ModelProver {
 public:
     static RewriteProofResult simplify_with_proof(Theory& th, Term* term);
 
-    // Validate a Resolute model proof term (modeled after MinimalProofChecker.checkModelProof),
+    // Validate a Resolute model proof term,
     // unwrapping optional `:refine-fun` annotations and checking that the derived equality matches
     // the expected assertion conjunction.
     static bool check_model_proof(Theory& th,

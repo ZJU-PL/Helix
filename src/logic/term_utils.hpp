@@ -47,7 +47,7 @@ bool term_contains_quantifier(const Term* root);
 bool term_contains_array(const Term* root);
 bool term_contains_datatype(const Term* root);
 
-// Simplifies ground/obvious boolean combinations matching Util.java
+// Simplifies ground/obvious boolean combinations.
 Term* util_not(Theory& theory, Term* t);
 Term* util_and(Theory& theory, std::span<Term* const> args);
 Term* util_or(Theory& theory, std::span<Term* const> args);

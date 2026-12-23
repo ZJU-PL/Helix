@@ -9,9 +9,10 @@ Upstream Projects and Acknowledgements
 
 1. SMTInterpol (LGPL-3.0)
    https://github.com/ultimate-pa/smtinterpol
-   Helix originated as a modern C++20 port and independent evolution of
-   SMTInterpol's core CDCL(T) architecture, theory solvers, Craig
-   interpolation algorithms, and Resolute proof system.
+   Helix's core CDCL(T) architecture, theory solvers, Craig interpolation
+   algorithms, and Resolute proof system draw architectural and algorithmic
+   inspiration from SMTInterpol, implemented and evolved independently in
+   modern C++20.
 
 2. Bitwuzla (MIT)
    https://github.com/bitwuzla/bitwuzla

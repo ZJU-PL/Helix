@@ -5,8 +5,7 @@
 
 namespace helix {
 
-// Replaces every occurrence of internal `@AUX*` function symbols with their
-// stored definitions (modeled after SMTInterpol's AuxFunctionRemover.java).
+// Replaces every occurrence of internal `@AUX*` function symbols with their stored definitions.
 class AuxFunctionRemover {
 public:
     static Term* remove(Theory& th, Term* term);

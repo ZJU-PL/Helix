@@ -11,9 +11,7 @@
 
 namespace helix {
 
-// Register-based E-matching bytecode engine modeled on SMTInterpol's
-// PatternCompiler.java + EMatching.java + ICode (FindCode, ReverseCode,
-// GetArgCode, CompareCode, YieldCode).
+// Register-based E-matching bytecode engine (FIND, REVERSE, MATCH_CLASS, GET_ARG, COMPARE, YIELD).
 struct EMInstr {
     enum class Op : uint8_t {
         FIND,        // iterate all CCAppTerm* with func == fn and num_args == arity -> reg[out_reg]

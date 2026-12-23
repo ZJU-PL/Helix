@@ -8,7 +8,7 @@
 
 namespace helix {
 
-// DIMACS CNF frontend matching SMTInterpol's -d flag.
+// DIMACS CNF frontend (invoked via -d).
 class DIMACSParser {
 public:
     DIMACSParser(Script& script, OptionMap& options, std::ostream& out);

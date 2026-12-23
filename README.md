@@ -107,4 +107,6 @@ docs/                Architecture notes
 
 ## License & Acknowledgements
 
-Helix is licensed under **LGPL-3.0** (see [LICENSE](LICENSE), [COPYING](COPYING), [COPYING.LESSER](COPYING.LESSER)). See [NOTICE](NOTICE) for full upstream acknowledgements (SMTInterpol, Bitwuzla, CaDiCaL, GMP).
+Helix is licensed under **LGPL-3.0** (see [LICENSE](LICENSE), [COPYING](COPYING), [COPYING.LESSER](COPYING.LESSER)).
+
+Helix's core CDCL(T) engine, Craig interpolation framework, and Resolute proof system are architecturally inspired by [SMTInterpol](https://github.com/ultimate-pa/smtinterpol), while its standalone bit-vector stack draws inspiration from [Bitwuzla](https://github.com/bitwuzla/bitwuzla) and its C/C++/Python bindings provide a Z3-compatible API. See [NOTICE](NOTICE) for full upstream acknowledgements (SMTInterpol, Bitwuzla, CaDiCaL, GMP, and external regression suites).

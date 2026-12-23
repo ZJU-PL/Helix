@@ -10,8 +10,8 @@
 
 namespace helix {
 
-// Insertion-order-preserving hash map with O(1) lookup, insert, erase, and dense
-// iteration (cache-friendly alternative to Java's LinkedHashMap).
+// Insertion-order-preserving hash map with O(1) lookup, insert, erase, and
+// cache-friendly dense iteration.
 // Iteration order matches insertion order; erasing an entry uses a tombstone
 // slot in the dense vector (compacted on rehash/clear) so insertion order of
 // remaining elements is strictly preserved!
@@ -156,7 +156,7 @@ public:
         }
     }
 
-    // Java Map.put semantics: returns previous value if present
+    // Insert or overwrite `key`, returning the previous value if present.
     std::optional<V> put(const K& key, V val) {
         ensure_capacity();
         size_t mask = buckets_.size() - 1;
@@ -309,7 +309,7 @@ private:
     Eq eq_{};
 };
 
-// Insertion-order-preserving hash set (alternative to Java's LinkedHashSet).
+// Insertion-order-preserving hash set with cache-friendly dense iteration.
 template <typename K, typename Hash = std::hash<K>, typename Eq = std::equal_to<K>>
 class LinkedHashSet {
 public:

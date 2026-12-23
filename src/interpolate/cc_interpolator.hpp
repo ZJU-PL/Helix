@@ -9,8 +9,7 @@
 
 namespace helix {
 
-// Proof-level congruence closure Craig interpolator
-// (modeled after SMTInterpol's CCInterpolator.java).
+// Proof-level congruence closure Craig interpolator.
 class CCInterpolator {
 public:
     enum class Color : uint8_t { A = 1, B = 2, AB = 3 };

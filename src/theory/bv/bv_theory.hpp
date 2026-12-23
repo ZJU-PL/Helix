@@ -53,7 +53,7 @@ public:
                            std::span<Term* const> assertions,
                            std::span<Term* const> assumptions);
 
-    // Incremental assertion stack notifications (must mirror SMTInterpol's push/pop).
+    // Incremental assertion stack notifications (matching solver push/pop scopes).
     void push();
     void pop(uint32_t levels = 1);
 

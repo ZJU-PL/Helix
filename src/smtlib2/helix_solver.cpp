@@ -1649,7 +1649,7 @@ bool HelixSolver::verify_interpolants(std::span<Term* const> partition,
                                       std::span<Term* const> unpartitioned,
                                       const std::vector<Term*>& itps,
                                       std::string& out_error) {
-    // 1. Craig symbol condition (SymbolChecker.java): every non-global uninterpreted symbol
+    // 1. Craig symbol condition: every non-global uninterpreted symbol
     //    appearing in itps[i] must occur both in subtree A_i = [start_i, i] and outside it (B_i).
     {
         std::unordered_set<FunctionSymbol*> globals;
@@ -1800,7 +1800,7 @@ std::vector<Term*> HelixSolver::get_interpolants(std::span<Term* const> partitio
     for (size_t i = 0; i < resolved_partition.size(); ++i) {
         register_part(resolved_partition[i], static_cast<int>(i));
     }
-    // Collect unpartitioned assertions (background formulas, matching Java InterpolantChecker.assertUnpartitionedFormulas)
+    // Collect unpartitioned assertions (background formulas)
     std::vector<Term*> unpartitioned;
     for (Term* a : assertions_) {
         if (!a) continue;

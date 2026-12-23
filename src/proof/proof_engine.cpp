@@ -197,8 +197,7 @@ PNode* apply_lower_units(PDag& dag, PNode* root) {
     return cur->lits.empty() ? cur : root;
 }
 
-// RecyclePivotsWithIntersection (RPI): exact port of SMTInterpol's OccurrenceCounter.java
-// + RecyclePivots.java. Computes safe-literal intersections in strict last-visit topological
+// RecyclePivotsWithIntersection (RPI): computes safe-literal intersections in strict last-visit topological
 // order across arbitrary DAG fan-out (`indeg > 1`), treating pruned edges as TOP (nullopt).
 PNode* apply_rpi(PDag& dag, PNode* root) {
     if (!root || root->is_leaf) return root;

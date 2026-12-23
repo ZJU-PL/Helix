@@ -13,7 +13,7 @@ namespace helix {
 
 class LinArSolve;
 
-// Complete SMTInterpol Resolute proof rule language matching ProofRules.java.
+// Resolute proof rule language.
 enum class ResoluteRule : uint8_t {
     // Structural rules
     ASSUME,
@@ -21,7 +21,7 @@ enum class ResoluteRule : uint8_t {
     AXIOM,
     ORACLE,
 
-    // Core rules (CoreRules.java)
+    // Core rules
     FALSE_MINUS,
     TRUE_PLUS,
     NOT_PLUS,
@@ -55,7 +55,7 @@ enum class ResoluteRule : uint8_t {
     EXPAND,
     DEL_ANNOT,
 
-    // Arithmetic rules (ArithmeticRules.java)
+    // Arithmetic rules
     TRICHOTOMY,
     TOTAL,
     TOTAL_INT,
@@ -72,7 +72,7 @@ enum class ResoluteRule : uint8_t {
     MOD_DEF,
     DIVISIBLE_LCM,
 
-    // Array rules (ArrayRules.java + Hoenicke-Schindler weak-eq rules)
+    // Array rules (including weak-equivalence rules)
     SELECTSTORE1,
     SELECTSTORE2,
     EXTDIFF,
@@ -82,7 +82,7 @@ enum class ResoluteRule : uint8_t {
     READ_CONST_WEAKEQ,
     WEAKEQ_EXT,
 
-    // DataType rules (DataTypeRules.java)
+    // DataType rules
     DT_PROJECT,
     DT_CONS,
     DT_TEST_PLUS,
@@ -91,7 +91,7 @@ enum class ResoluteRule : uint8_t {
     DT_ACYCLIC,
     DT_MATCH,
 
-    // BitVector rules (BitvectorRules.java)
+    // BitVector rules
     BVCONST,
     BVLITERAL,
     INT2UBV2INT,
@@ -131,7 +131,7 @@ Term* build_resolute_leaf_term(Theory& th,
                                FunctionSymbol* axiom_fn,
                                FunctionSymbol* oracle_fn);
 
-// Independent bottom-up DAG checker for SMTInterpol Resolute proof terms.
+// Independent bottom-up DAG checker for Resolute proof terms.
 class ResoluteChecker {
 public:
     static bool check(Theory& th,

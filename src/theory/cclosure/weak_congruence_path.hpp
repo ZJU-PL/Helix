@@ -6,8 +6,7 @@
 
 namespace helix {
 
-// Weak-equivalence path builder modeled after SMTInterpol's WeakCongruencePath.java
-// (Christ-Hoenicke-Nutz / Hoenicke-Schindler, IJCAR 2015/2018).
+// Weak-equivalence path builder (Christ-Hoenicke-Nutz / Hoenicke-Schindler, IJCAR 2015/2018).
 //
 // Operates directly on CClosure equivalence classes and store edges (store(a, i, v) <-> a):
 //   - Primary paths ignore all store indices (used for constStoreEq and weakeqExt).

@@ -85,7 +85,7 @@ Logics Logics::value_of(std::string_view logic) {
 }
 
 bool Logics::is_supported_by_helix() const noexcept {
-    // SMTInterpol supports QF_ and quantified combinations of UF, AX, DT, BV (via int), LA/DL/IA/RA (and partial NIA/HORN/ALL)
+    // Helix supports QF_ and quantified combinations of UF, AX, DT, BV, LA/DL/IA/RA (and NIA/NRA/HORN/ALL).
     if (name_ == "ALL" || name_ == "HORN" || name_ == "CORE") return true;
     return !is_floating_point() && !is_string();
 }

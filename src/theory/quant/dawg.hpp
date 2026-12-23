@@ -10,7 +10,7 @@
 
 namespace helix {
 
-// Hash-consed Directed Acyclic Word Graph (DAWG) modeled on SMTInterpol's Dawg.java
+// Hash-consed Directed Acyclic Word Graph (DAWG)
 // (used for conflict-driven quantifier instantiation filtering over equivalence-class tuples).
 //
 // Each non-final node maps discrete Letters to child Dawg nodes plus a default `else_trans`

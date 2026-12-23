@@ -1229,7 +1229,7 @@ bool verify_core_axiom(Theory& th, ResoluteRule rule, const std::vector<Term*>& 
                     if (l2 == l) continue;
                     // Peel at most one outer `not` when matching negated body/instance so
                     // `(not (not F))` matches `(not F)` under `:forall+` and `(not F)` matches
-                    // `(not F)` under `:exists-` (matching Java CoreRules.java).
+                    // `(not F)` under `:exists-`.
                     Term* ul2 = unwrap_annot(l2);
                     Term* ba = ul2;
                     if (want_neg_b) {
@@ -4034,8 +4034,7 @@ bool ResoluteChecker::check_conclusion(Theory& th,
     std::unordered_set<std::string> meta_fun_defs;
     auto unwrap_meta = [&](Term* t, bool record_defs) -> Term* {
         // Unwrap annotations (including :define-fun / :refine-fun / :declare-fun)
-        // and reject duplicate named defs or shadowing of built-in symbols on first visit
-        // (matching MinimalProofChecker.java DefineFunWalker / addRefineFun).
+        // and reject duplicate named defs or shadowing of built-in symbols on first visit.
         while (t && t->is_annotated()) {
             if (record_defs) {
                 for (const auto& an : t->as_annot()->annotations()) {

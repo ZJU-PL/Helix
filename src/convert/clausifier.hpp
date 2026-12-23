@@ -42,7 +42,7 @@ public:
                              ResoluteRule rule, std::string_view param = {});
 
     // Assert a native quantifier instantiation lemma using `:forall-` (when `positive`)
-    // or `:exists+` (when `!positive`), matching Java SMTInterpol's CoreRules.java.
+    // or `:exists+` (when `!positive`).
     void add_quant_inst(Literal guard_lit, QuantifiedFormula* q, bool positive,
                         Term* raw_pos_inst, const SourceAnnotation* source,
                         Term* guard_pf = nullptr);

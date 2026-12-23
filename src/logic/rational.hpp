@@ -11,7 +11,7 @@ namespace helix {
 
 // 16-byte exact Rational number with inline 63-bit fast path (no heap allocation!)
 // and refcounted GMP mpz_t fallback for arbitrarily large values.
-// Matches SMTInterpol's Rational.java semantics for finite values, +inf, -inf, and nan.
+// Supports exact finite rationals as well as +inf, -inf, and nan.
 class Rational {
 public:
     struct BigRat {

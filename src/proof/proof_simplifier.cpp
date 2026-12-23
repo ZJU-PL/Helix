@@ -530,8 +530,7 @@ Term* ProofSimplifier::simplify(Theory& th, Term* proof_term, ProofSimplifyStats
     // Pass 1: Bottom-up dead-resolution pruning + CSE sharing
     Term* cur = run_bottom_up(proof_term, &st_local.nodes_before);
 
-    // Pass 2: Full-DAG RecyclePivots (exact port of SMTInterpol's OccurrenceCounter.java
-    // + RecyclePivots.java). Handles arbitrary fan-out (`counts[n] > 1`) via safe-literal
+    // Pass 2: Full-DAG RecyclePivots. Handles arbitrary fan-out (`counts[n] > 1`) via safe-literal
     // intersection in strict last-visit topological order, indexed densely via DagIndexer.
     bool recycled = false;
     {
@@ -860,7 +859,7 @@ struct PairPtrHash {
 };
 
 // Local proof-producing congruence closure (acyclic spanning forest over negated equalities
-// and congruence edges), mirroring SMTInterpol's CCProofGenerator / ProofSimplifier.
+// and congruence edges).
 struct LocalCC {
     Theory& th;
     ResBuilder& rb;

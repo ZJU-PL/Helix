@@ -14,7 +14,7 @@
 
 namespace {
 
-// Lightweight structural checker for legacy SMTInterpol proof trees (`@res`, `@lemma`, `@asserted`).
+// Lightweight structural checker for legacy proof trees (`@res`, `@lemma`, `@asserted`).
 bool check_legacy_proof_tree(helix::Term* root, size_t& out_nodes, size_t& out_res,
                              size_t& out_lemmas, size_t& out_asserted, std::string& out_error) {
     out_nodes = out_res = out_lemmas = out_asserted = 0;

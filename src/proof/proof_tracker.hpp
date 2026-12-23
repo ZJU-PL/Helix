@@ -11,7 +11,7 @@
 
 namespace helix {
 
-// Lightweight frontend Resolute proof builder modeled on SMTInterpol's ProofTracker.java.
+// Lightweight frontend Resolute proof builder.
 // When `enabled` is false, all methods immediately return nullptr with zero allocation.
 class ProofTracker {
 public:
@@ -34,8 +34,7 @@ public:
                      std::span<Term* const> orig_args,
                      std::span<Term* const> simp_args,
                      std::span<Term* const> child_eq_pfs);
-    // Congruence under a quantifier binder (`(quant orig simp body_eq_pf)`),
-    // matching Java SMTInterpol's ProofTracker.quantCong / ProofConstants.FN_QUANT.
+    // Congruence under a quantifier binder (`(quant orig simp body_eq_pf)`).
     Term* quant_cong(QuantifiedFormula* orig, QuantifiedFormula* simp, Term* body_eq_pf);
 
     // Derive `b` from proof of `a` and proof of `(= a b)` via `:= -1` + `:res`.

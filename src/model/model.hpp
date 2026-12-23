@@ -36,7 +36,7 @@ public:
     // Verify a list of asserted formulas evaluate to true in this model.
     bool check_assertions(const std::vector<Term*>& assertions, std::string& out_error);
 
-    // Normalize a constant/ground value term (ConstantTermNormalizer.java).
+    // Normalize a constant/ground value term.
     static Term* normalize_constant(Theory& th, Term* term);
 
     // Evaluate BV operations, BV comparisons, overflow predicates, and BV<->Int conversions

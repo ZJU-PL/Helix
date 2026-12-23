@@ -20,8 +20,8 @@ void Interpolator::collect_symbols(const Term* root, std::unordered_set<Function
     std::unordered_set<FunctionSymbol*> raw;
     collect_uninterpreted_funs(root, raw);
     for (FunctionSymbol* fn : raw) {
-        // Datatype constructors, selectors, and testers are interpreted theory symbols
-        // (INTERNAL in Java SMTInterpol), so they are always shared across interpolant cuts.
+        // Datatype constructors, selectors, and testers are interpreted theory symbols,
+        // so they are always shared across interpolant cuts.
         if (fn->is_constructor() || fn->is_selector() || fn->is_tester()) continue;
         out.insert(fn);
     }

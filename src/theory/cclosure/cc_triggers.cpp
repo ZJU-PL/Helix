@@ -31,7 +31,7 @@ void CCTriggerNetwork::param_keys(CCTerm* arg, const Rational& extra_offset,
     // Primary direct representative key (shifted only by caller's explicit extra_offset).
     uint32_t direct_rep = arg->rep()->id();
     out.emplace_back(direct_rep, extra_offset);
-    // Offset-equality key (matching Java CCParameter / OffsettedCCTerm):
+    // Offset-equality key (base_rep, offset):
     // if `arg` is affine-equivalent to `base + off`, also register under `(base_rep, off + extra_offset)`.
     if (cc_.offset_equalities() && arg->affine_base && arg->affine_base != arg &&
         !arg->flat_term()->is_constant()) {

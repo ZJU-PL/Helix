@@ -664,7 +664,7 @@ Clause* LinArSolve::make_row_conflict(const TableauRow& row, bool violated_lower
 
 Clause* LinArSolve::try_soi_step(bool& out_pivoted) {
     out_pivoted = false;
-    // Sum-of-Infeasibilities (SOI, KBD2013 / SOIPivoter.java) pivot step:
+    // Sum-of-Infeasibilities (SOI, King-Barrett-Dutertre 2013) pivot step:
     // Reuse dense gradient buffer across calls (zero per-iteration heap allocation).
     const uint32_t gen = next_soi_gen();
     for (uint32_t ri = 0; ri < static_cast<uint32_t>(rows_.size()); ++ri) {
@@ -1918,7 +1918,7 @@ Clause* LinArSolve::make_gomory_or_branch_cut(LinVar* basic_v, const TableauRow&
     if (cut_lit.is_null()) return nullptr;
     if (engine_.is_true(cut_lit)) return nullptr;
 
-    // Build native Resolute proof (:total-int + 2x :farkas) matching Java SMTInterpol's Gomory cut.
+    // Build native Resolute proof (:total-int + 2x :farkas) for a Gomory cut.
     const IAnnotation* ann = nullptr;
     if (engine_.is_proof_generation_enabled()) {
         auto add_var_aff = [&](SMTAffineTerm& aff, LinVar* lv, const Rational& c) -> bool {
@@ -2070,8 +2070,8 @@ Clause* LinArSolve::make_gomory_or_branch_cut(LinVar* basic_v, const TableauRow&
 }
 
 bool LinArSolve::generate_hnf_cut() {
-    // Port of SMTInterpol's CutCreator ("Cuts from Proofs" unimodular Hermite Normal Form)
-    // upgraded with connected-component decomposition (Union-Find), flat vectors (no std::map),
+    // "Cuts from Proofs" unimodular Hermite Normal Form cut generator with
+    // connected-component decomposition (Union-Find), flat vectors (no std::map),
     // binary search, and reusable merge buffers.
     struct SparseCol {
         std::vector<uint32_t> idx; // sorted LinVar ids (current non-basics)
@@ -2625,7 +2625,7 @@ Clause* LinArSolve::check_integer_feasibility() {
 }
 
 void LinArSolve::mutate_shared_collisions(const std::vector<size_t>& active) {
-    // Model-value mutation (modeled after SMTInterpol's LinArSolve.mutate()):
+    // Model-value mutation:
     // Perturb non-basic variables involved in shared-term value collisions so unrelated
     // unconstrained terms do not all sit at 0 and flood Pass 2b with spurious MBTC splits.
     if (active.size() < 2) return;
@@ -3025,7 +3025,7 @@ Clause* LinArSolve::check_nelson_oppen() {
     }
     std::sort(by_rep.begin(), by_rep.end());
 
-    // Perturb free non-basic variables away from shared-term value collisions (like Java's mutate())
+    // Perturb free non-basic variables away from shared-term value collisions
     // before grouping active entries by LA value for Pass 1b & Pass 2b.
     mutate_shared_collisions(active);
 

@@ -9,7 +9,7 @@
 namespace helix {
 
 // Replaces every occurrence of a non-AB-shared subterm in an interpolant with a
-// deterministic fresh purification variable (modeled after InterpolantPurifier.java).
+// deterministic fresh purification variable.
 class InterpolantPurifier {
 public:
     using IsSymbolSharedFn = std::function<bool(FunctionSymbol*)>;

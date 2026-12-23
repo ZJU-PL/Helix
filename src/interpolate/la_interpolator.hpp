@@ -9,8 +9,7 @@
 
 namespace helix {
 
-// Farkas-sum proof-level linear arithmetic Craig interpolator
-// (modeled after SMTInterpol's LAInterpolator.java).
+// Farkas-sum proof-level linear arithmetic Craig interpolator.
 class LAInterpolator {
 public:
     enum class Color : uint8_t { A = 1, B = 2, AB = 3 };

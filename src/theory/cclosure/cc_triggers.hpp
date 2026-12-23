@@ -16,10 +16,9 @@ class CClosure;
 // Two-level lazy, undoable, offset-aware reverse-trigger network for CClosure.
 //
 // Combines:
-//   - SMTInterpol's FindTriggerTrigger / MasterReverseTrigger / ReverseTriggerTrigger /
-//     CompareTrigger / CongruenceTrigger / DTReverseTrigger design (Java theory/cclosure/*Trigger*.java),
-//     supporting OffsettedCCTerm (base_rep, offset) parameter keys.
-//   - Bitwuzla-style backtrackable deduplication & deferred callback flushing (zero re-entrancy
+//   - Lazy FindTrigger / MasterReverseTrigger / ReverseTrigger / CompareTrigger /
+//     CongruenceTrigger / DTReverseTrigger dispatch supporting affine (base_rep, offset) keys.
+//   - Backtrackable deduplication & deferred callback flushing (zero re-entrancy
 //     hazard and O(1) LIFO rollback aligned 1:1 with CClosure's merge undo stack).
 //
 // Overhead on quantifier-free formulas is zero: no FindTrigger/ReverseTrigger bucket is populated

@@ -18,7 +18,7 @@ struct ProofSimplifyStats {
     size_t merged_cse = 0;
 };
 
-// Resolute proof DAG simplifier modeled on SMTInterpol's ProofSimplifier.java.
+// Resolute proof DAG simplifier.
 // Performs dead-resolution elimination (missing pivot pruning), tautology/duplicate
 // premise folding, self-redundant step collapse, structural DAG hash-consing,
 // full-DAG RecyclePivots, and lowering of CC / Array weak-equivalence lemmas into
@@ -49,8 +49,7 @@ public:
                                        FunctionSymbol* res_fn);
 
     // Lower an Array weak-equivalence lemma (:readOverWeakEQ / :readConstWeakEQ) into
-    // primitive Resolute (:selectstore2/:const/:refl/:symm/:trans/:cong/:res), matching
-    // ProofSimplifier.java's convertArraySelectWeakEqLemma / convertArraySelectConstWeakEqLemma.
+    // primitive Resolute (:selectstore2/:const/:refl/:symm/:trans/:cong/:res).
     static Term* elaborate_array_weakeq_lemma(Theory& th,
                                               const std::vector<Literal>& lits,
                                               const CCAnnotation* cc_ann,

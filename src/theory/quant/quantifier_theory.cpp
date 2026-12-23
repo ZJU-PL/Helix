@@ -163,8 +163,7 @@ void QuantifierTheory::index_trigger_watchers(size_t qidx, bool register_in_net)
 }
 
 void QuantifierTheory::extract_quant_equalities(QuantEntry& qe) {
-    // Extract (not (= lhs rhs)) / (= lhs rhs) literals mentioning quantified variables
-    // (modeled after QuantEquality.java / QuantAuxEquality.java).
+    // Extract (not (= lhs rhs)) / (= lhs rhs) literals mentioning quantified variables.
     std::unordered_set<TermVariable*> qvars(qe.vars.begin(), qe.vars.end());
     std::vector<Term*> lits;
     std::function<void(Term*)> flatten = [&](Term* t) {

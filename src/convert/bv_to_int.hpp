@@ -9,8 +9,7 @@
 
 namespace helix {
 
-// Translates SMT-LIB FixedSizeBitVectors operations into Int arithmetic
-// (matching SMTInterpol's BvToIntUtils.java strategy).
+// Translates SMT-LIB FixedSizeBitVectors operations into Int arithmetic.
 class BvToIntUtils {
 public:
     explicit BvToIntUtils(Theory& theory);

@@ -10,8 +10,7 @@ namespace helix {
 
 class InterpolantPurifier;
 
-// Mixed-equality and offset-equality interpolation helper
-// (modeled after SMTInterpol's EQInterpolator.java).
+// Mixed-equality and offset-equality interpolation helper.
 class EQInterpolator {
 public:
     enum class Color : uint8_t { A = 1, B = 2, AB = 3 };

@@ -46,14 +46,13 @@ public:
     const UintLearner& cnstr_learner() const noexcept { return cnstr_learner_; }
     const UintLearner& term_learner() const noexcept { return term_learner_; }
 
-    // 4-valued DAWG instantiation lattice (matching Java's QuantifierTheory options)
+    // 4-valued DAWG instantiation lattice
     static constexpr uint8_t DAWG_SKIP = 0;
     static constexpr uint8_t DAWG_EMITTED = 1;
     static constexpr uint8_t DAWG_UNKNOWN_TERM = 2;
     static constexpr uint8_t DAWG_CONFLICT = 3;
 
-    // Structured event-driven CC trigger descriptors
-    // (modeled after SignatureTrigger, CompareTrigger, CongruenceTrigger, DTReverseTrigger).
+    // Structured event-driven CC trigger descriptors.
     struct CCTrigger {
         enum class Kind : uint8_t { SIGNATURE, COMPARE, CONGRUENCE, DT_REVERSE };
         Kind kind;
@@ -92,8 +91,7 @@ public:
     bool is_mbqi_verified() const noexcept { return mbqi_verified_; }
 
 private:
-    // Quantified linear bound constraint: `c * var + rest <= 0` (or `< 0`)
-    // modeled after SMTInterpol's QuantBoundConstraint.java.
+    // Quantified linear bound constraint: `c * var + rest <= 0` (or `< 0`).
     struct QuantBoundConstraint {
         TermVariable* var = nullptr;
         SMTAffineTerm aff;
@@ -103,7 +101,7 @@ private:
         Term* bound_term = nullptr;
     };
 
-    // Quantified equality / auxiliary equality descriptors (QuantEquality.java / QuantAuxEquality.java)
+    // Quantified equality / auxiliary equality descriptors
     struct QuantEquality {
         Term* lhs = nullptr;
         Term* rhs = nullptr;
