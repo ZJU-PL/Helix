@@ -295,11 +295,11 @@ static void test_dt_interp_aux_purify_and_divlcm() {
         auto* a2 = eng.create_bool_var(t2);
         Literal l1 = a1->get_pos_lit();
         Literal l2 = a2->get_pos_lit();
-        Clause cls({l1, l2}, 0);
+        Clause* cls = eng.make_temp_clause({l1, l2});
         CCAnnotation ann(CCAnnotation::Kind::DataType, "dtExhaust");
         bool mixed = false;
         Term* itp = DatatypeInterpolator::interpolate_lemma(
-            dt_th, &cls, &ann,
+            dt_th, cls, &ann,
             [&](const Term*) { return DatatypeInterpolator::Color::AB; },
             [&](Literal l) { return l == l1 ? DatatypeInterpolator::Color::A : DatatypeInterpolator::Color::B; },
             mixed);

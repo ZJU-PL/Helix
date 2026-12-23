@@ -14,8 +14,8 @@ namespace helix {
 struct TruthTable3 {
     static constexpr int32_t kNullVar = -1;
 
-    uint32_t nvars = 0;
     std::array<int32_t, 3> label{kNullVar, kNullVar, kNullVar};
+    uint8_t nvars = 0;
     uint8_t mask = 0;
 
     static constexpr int32_t encode_lit(int32_t var, bool neg) noexcept {
@@ -24,11 +24,11 @@ struct TruthTable3 {
     static constexpr int32_t lit_var(int32_t lit) noexcept { return lit >> 1; }
     static constexpr bool lit_neg(int32_t lit) noexcept { return (lit & 1) != 0; }
 
-    static TruthTable3 make_const(bool val) noexcept {
-        return {0, {kNullVar, kNullVar, kNullVar}, val ? uint8_t{0xff} : uint8_t{0x00}};
+    static constexpr TruthTable3 make_const(bool val) noexcept {
+        return {{kNullVar, kNullVar, kNullVar}, 0, val ? uint8_t{0xff} : uint8_t{0x00}};
     }
-    static TruthTable3 make_var(int32_t var, bool neg = false) noexcept {
-        return {1, {var, kNullVar, kNullVar}, neg ? uint8_t{0x0f} : uint8_t{0xf0}};
+    static constexpr TruthTable3 make_var(int32_t var, bool neg = false) noexcept {
+        return {{var, kNullVar, kNullVar}, 1, neg ? uint8_t{0x0f} : uint8_t{0xf0}};
     }
     static TruthTable3 make_binary(uint8_t tt8, int32_t lit0, int32_t lit1) noexcept;
     static TruthTable3 make_ternary(uint8_t tt8, int32_t lit0, int32_t lit1, int32_t lit2) noexcept;

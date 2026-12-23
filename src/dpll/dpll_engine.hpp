@@ -3,15 +3,17 @@
 #include "dpll/atom_queue.hpp"
 #include "dpll/dpll_atom.hpp"
 #include "dpll/i_theory.hpp"
+#include "util/arena.hpp"
 #include "util/logger.hpp"
 #include "util/timeout.hpp"
 
 #include <cstdint>
 #include <deque>
 #include <memory>
-#include <random>
+#include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace helix {
@@ -55,7 +57,7 @@ public:
     void set_partial_restarts(bool enabled) noexcept { partial_restarts_ = enabled; }
     bool partial_restarts() const noexcept { return partial_restarts_; }
     std::vector<std::string> get_unsat_core_names() const;
-    void set_random_seed(uint64_t seed) { rng_.seed(seed); }
+    void set_random_seed(uint64_t seed) noexcept { rng_state_ = seed; }
     void set_resource_limit(uint64_t limit) noexcept { resource_limit_ = limit; }
     uint64_t resource_used() const noexcept { return resource_used_; }
     void reset_resource_used() noexcept { resource_used_ = 0; }
@@ -137,6 +139,37 @@ public:
     uint64_t num_learnt_clauses() const noexcept { return learnts_.size(); }
 
 private:
+    struct BinWatch {
+        Literal other;
+        Clause* cls;
+    };
+    struct Watch {
+        Literal blocker;
+        Clause* cls;
+    };
+    struct StringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+    };
+    struct MinFrame {
+        DPLLAtom* atom;
+        size_t next_idx;
+        size_t l0_begin;
+    };
+
+    static uint32_t lit_watch_idx(Literal lit) noexcept {
+        return (static_cast<uint32_t>(lit.get_atom()->index_in_engine) << 1) |
+               static_cast<uint32_t>(lit.raw() & 1ULL);
+    }
+
+    Clause* alloc_clause(std::span<const Literal> lits, uint32_t stack_level,
+                         bool is_learnt = false, const ProofNode* proof = nullptr);
+    bool dedup_and_register_lits(std::vector<Literal>& lits);
+    Clause* add_formula_clause_deduped(std::span<const Literal> lits, const ProofNode* proof);
+
+    void assign_undecided_unchecked(Literal lit, DPLLAtom* atom, Clause* reason) noexcept;
     bool set_literal_internal(Literal lit, Clause* reason);
     Clause* propagate_all();
     Clause* propagate_unit_watches(Literal false_lit);
@@ -157,13 +190,26 @@ private:
     void rescale_clause_activities();
     void attach_clause(Clause* cls);
     void detach_clause(Clause* cls);
+    void sweep_deleted_watches();
     void reduce_learnts();
     void partial_restart();
     void handle_unsat_clause(Clause* cls);
     bool apply_assumptions();
     Literal pick_branch_literal();
-    void record_propagation_count();
     static uint32_t luby(uint32_t i) noexcept;
+
+    uint32_t next_mark() noexcept;
+    uint32_t next_dedup_mark() noexcept;
+    uint32_t next_level_mark();
+    uint32_t next_min_mark();
+    uint32_t next_core_mark();
+    uint32_t mark_assumptions_in_dedup() noexcept;
+
+    std::span<const uint32_t> core_ids_of(const Clause* c) const noexcept;
+    void set_core_ids(Clause* c, std::span<const uint32_t> ids);
+    void reset_core_acc();
+    void acc_core_ids(std::span<const uint32_t> ids);
+    void finalize_core_ids(Clause* c);
 
     Theory& smt_theory_;
     LogProxy& logger_;
@@ -175,14 +221,20 @@ private:
     bool stop_requested_ = false;
     bool unsat_ = false;
     bool unsat_from_assumptions_ = false;
+    bool pending_units_needs_sync_ = false;
     int completeness_ = COMPLETE;
 
     std::vector<ITheory*> theories_;
     std::vector<DPLLAtom*> atoms_;
-    std::vector<std::unique_ptr<BooleanVarAtom>> owned_bool_vars_;
-    std::vector<std::unique_ptr<Clause>> owned_clauses_;
+    std::deque<BooleanVarAtom> owned_bool_vars_;
+    ChunkedArena clause_arena_{64 * 1024};
     std::vector<std::unique_ptr<ProofNode>> owned_proofs_;
     std::vector<std::unique_ptr<IAnnotation>> annotations_;
+
+    // Flat SoA watch lists indexed by (atom_idx << 1) | negated
+    std::vector<std::vector<BinWatch>> bin_watches_;
+    std::vector<std::vector<Watch>> watches_;
+    size_t deleted_non_bin_watches_ = 0;
 
     std::vector<Clause*> clauses_;
     std::vector<Clause*> learnts_;
@@ -204,9 +256,26 @@ private:
     std::vector<Literal> unsat_assumptions_;
 
     std::vector<std::string> core_id_to_name_;
-    std::unordered_map<std::string, uint32_t> core_name_to_id_;
+    std::unordered_map<std::string, uint32_t, StringHash, std::equal_to<>> core_name_to_id_;
+    std::unordered_map<const Clause*, std::span<const uint32_t>> clause_core_ids_;
+    std::vector<uint32_t> core_seen_;
+    std::vector<uint32_t> core_buf_;
+    uint32_t core_mark_ctr_ = 1;
     uint32_t intern_core_name(std::string_view name);
-    static void merge_core_ids(std::vector<uint32_t>& dst, const std::vector<uint32_t>& src);
+
+    // Reusable scratch buffers for conflict analysis, minimization, LBD, and DAG walks
+    std::vector<Literal> learnt_buf_;
+    std::vector<ResolutionStep> steps_buf_;
+    std::vector<uint32_t> level_seen_;
+    uint32_t level_mark_ctr_ = 1;
+    std::vector<MinFrame> min_dfs_buf_;
+    std::vector<uint32_t> min_state_;
+    uint32_t min_mark_ctr_ = 1;
+    std::vector<DPLLAtom*> min_local_l0_buf_;
+    std::vector<DPLLAtom*> min_extra_l0_buf_;
+    std::vector<uint32_t> min_extra_core_buf_;
+    std::unordered_set<const Clause*> visited_clauses_buf_;
+    std::vector<const Clause*> clause_stack_buf_;
 
     // Push/pop stack
     uint32_t stack_level_ = 0;
@@ -224,7 +293,7 @@ private:
     uint32_t mark_ctr_ = 1;
     uint32_t dedup_mark_ctr_ = 1;
     uint32_t next_bool_id_ = 0;
-    std::mt19937_64 rng_{11350294ULL};
+    uint64_t rng_state_{11350294ULL};
 
     // Restarts & GC
     bool partial_restarts_ = true;

@@ -1,110 +1,173 @@
 #pragma once
 
-#include "dpll/dpll_atom.hpp"
-#include <cassert>
+#include <cstdint>
 #include <vector>
 
 namespace helix {
 
-// Max-heap ordered by DPLLAtom::activity (matching SMTInterpol's AtomQueue).
+// Cache-friendly 4-ary max-heap ordered by atom activity, storing {activity, index}
+// directly so sift operations never chase DPLLAtom* pointers.
 class AtomQueue {
 public:
-    void add(DPLLAtom* atom) {
-        if (atom->in_queue) return;
-        atom->in_queue = true;
-        atom->heap_index = static_cast<int32_t>(heap_.size());
-        heap_.push_back(atom);
-        sift_up(atom->heap_index);
+    void add(int32_t idx, double activity) {
+        if (idx < 0) return;
+        ensure_pos_size(static_cast<size_t>(idx) + 1);
+        if (heap_pos_[idx] >= 0) return;
+        const int32_t pos = static_cast<int32_t>(heap_.size());
+        heap_pos_[idx] = pos;
+        heap_.push_back({activity, idx});
+        if (!dirty_) {
+            sift_up(pos);
+        }
     }
 
     bool empty() const noexcept { return heap_.empty(); }
     size_t size() const noexcept { return heap_.size(); }
-    DPLLAtom* peek() const noexcept { return heap_.empty() ? nullptr : heap_[0]; }
 
-    DPLLAtom* pop() {
-        if (heap_.empty()) return nullptr;
-        DPLLAtom* top = heap_[0];
-        top->in_queue = false;
-        top->heap_index = -1;
-        DPLLAtom* last = heap_.back();
+    int32_t peek() noexcept {
+        if (heap_.empty()) return -1;
+        if (dirty_) [[unlikely]] heapify();
+        return heap_[0].index;
+    }
+
+    int32_t pop() noexcept {
+        if (heap_.empty()) return -1;
+        if (dirty_) [[unlikely]] heapify();
+        const int32_t top_idx = heap_[0].index;
+        heap_pos_[top_idx] = -1;
+        const Entry last = heap_.back();
         heap_.pop_back();
         if (!heap_.empty()) {
             heap_[0] = last;
-            last->heap_index = 0;
+            heap_pos_[last.index] = 0;
             sift_down(0);
         }
-        return top;
+        return top_idx;
     }
 
-    void increased_activity(DPLLAtom* atom) {
-        if (atom->in_queue) {
-            sift_up(atom->heap_index);
+    void increased_activity(int32_t idx, double activity) noexcept {
+        if (idx < 0 || static_cast<size_t>(idx) >= heap_pos_.size()) return;
+        const int32_t pos = heap_pos_[idx];
+        if (pos < 0) return;
+        heap_[pos].activity = activity;
+        if (!dirty_) {
+            sift_up(pos);
         }
     }
 
-    void clear() {
-        for (DPLLAtom* a : heap_) {
-            a->in_queue = false;
-            a->heap_index = -1;
+    void increased_activity_lazy(int32_t idx, double activity) noexcept {
+        if (idx < 0 || static_cast<size_t>(idx) >= heap_pos_.size()) return;
+        const int32_t pos = heap_pos_[idx];
+        if (pos < 0) return;
+        heap_[pos].activity = activity;
+        dirty_ = true;
+    }
+
+    void rescale(double inv) noexcept {
+        for (Entry& e : heap_) e.activity *= inv;
+    }
+
+    void clear() noexcept {
+        for (const Entry& e : heap_) {
+            heap_pos_[e.index] = -1;
         }
         heap_.clear();
+        dirty_ = false;
     }
 
-    void remove(DPLLAtom* atom) {
-        if (!atom->in_queue) return;
-        int32_t idx = atom->heap_index;
-        atom->in_queue = false;
-        atom->heap_index = -1;
-        DPLLAtom* last = heap_.back();
+    void remove(int32_t idx) noexcept {
+        if (idx < 0 || static_cast<size_t>(idx) >= heap_pos_.size()) return;
+        const int32_t pos = heap_pos_[idx];
+        if (pos < 0) return;
+        heap_pos_[idx] = -1;
+        const Entry last = heap_.back();
         heap_.pop_back();
-        if (idx < static_cast<int32_t>(heap_.size())) {
-            heap_[idx] = last;
-            last->heap_index = idx;
-            sift_up(idx);
-            sift_down(idx);
+        if (pos < static_cast<int32_t>(heap_.size())) {
+            heap_[pos] = last;
+            heap_pos_[last.index] = pos;
+            if (!dirty_) {
+                sift_up(pos);
+                sift_down(pos);
+            }
         }
+    }
+
+    bool contains(int32_t idx) const noexcept {
+        return idx >= 0 && static_cast<size_t>(idx) < heap_pos_.size() && heap_pos_[idx] >= 0;
     }
 
 private:
-    static bool higher_priority(const DPLLAtom* a, const DPLLAtom* b) noexcept {
-        if (a->activity != b->activity) return a->activity > b->activity;
-        return a->index_in_engine < b->index_in_engine;
+    struct Entry {
+        double activity;
+        int32_t index;
+    };
+
+    static bool higher_priority(const Entry& a, const Entry& b) noexcept {
+        return a.activity != b.activity ? a.activity > b.activity : a.index < b.index;
     }
 
-    void sift_up(int32_t i) {
-        DPLLAtom* atom = heap_[i];
+    void ensure_pos_size(size_t needed) {
+        if (needed > heap_pos_.size()) {
+            size_t cap = heap_pos_.capacity();
+            if (needed > cap) {
+                heap_pos_.reserve(needed > cap * 2 ? needed : cap * 2);
+            }
+            heap_pos_.resize(needed, -1);
+        }
+    }
+
+    void heapify() noexcept {
+        const int32_t n = static_cast<int32_t>(heap_.size());
+        if (n >= 2) {
+            for (int32_t i = (n - 2) >> 2; i >= 0; --i) {
+                sift_down(i);
+            }
+        }
+        dirty_ = false;
+    }
+
+    void sift_up(int32_t i) noexcept {
+        const Entry entry = heap_[i];
         while (i > 0) {
-            int32_t p = (i - 1) >> 1;
-            if (!higher_priority(atom, heap_[p])) break;
+            const int32_t p = (i - 1) >> 2;
+            if (!higher_priority(entry, heap_[p])) break;
             heap_[i] = heap_[p];
-            heap_[i]->heap_index = i;
+            heap_pos_[heap_[i].index] = i;
             i = p;
         }
-        heap_[i] = atom;
-        atom->heap_index = i;
+        heap_[i] = entry;
+        heap_pos_[entry.index] = i;
     }
 
-    void sift_down(int32_t i) {
-        int32_t n = static_cast<int32_t>(heap_.size());
-        DPLLAtom* atom = heap_[i];
+    void sift_down(int32_t i) noexcept {
+        const int32_t n = static_cast<int32_t>(heap_.size());
+        const Entry entry = heap_[i];
         while (true) {
-            int32_t left = (i << 1) + 1;
-            if (left >= n) break;
-            int32_t best = left;
-            int32_t right = left + 1;
-            if (right < n && higher_priority(heap_[right], heap_[left])) {
-                best = right;
+            const int32_t c0 = (i << 2) + 1;
+            if (c0 >= n) break;
+            int32_t best = c0;
+            if (c0 + 3 < n) {
+                const int32_t b01 = higher_priority(heap_[c0 + 1], heap_[c0]) ? (c0 + 1) : c0;
+                const int32_t b23 = higher_priority(heap_[c0 + 3], heap_[c0 + 2]) ? (c0 + 3) : (c0 + 2);
+                best = higher_priority(heap_[b23], heap_[b01]) ? b23 : b01;
+            } else {
+                const int32_t end = c0 + 4 < n ? c0 + 4 : n;
+                for (int32_t c = c0 + 1; c < end; ++c) {
+                    if (higher_priority(heap_[c], heap_[best])) best = c;
+                }
             }
-            if (!higher_priority(heap_[best], atom)) break;
+            if (!higher_priority(heap_[best], entry)) break;
             heap_[i] = heap_[best];
-            heap_[i]->heap_index = i;
+            heap_pos_[heap_[i].index] = i;
             i = best;
         }
-        heap_[i] = atom;
-        atom->heap_index = i;
+        heap_[i] = entry;
+        heap_pos_[entry.index] = i;
     }
 
-    std::vector<DPLLAtom*> heap_;
+    std::vector<Entry> heap_;
+    std::vector<int32_t> heap_pos_;
+    bool dirty_ = false;
 };
 
 } // namespace helix

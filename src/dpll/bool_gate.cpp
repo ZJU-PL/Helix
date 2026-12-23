@@ -7,7 +7,10 @@ namespace helix {
 
 namespace {
 
-uint8_t flip_col(uint8_t mask, uint32_t col) noexcept {
+// Projection masks for sorted 3-variable index (b0 << 2) | (b1 << 1) | b2.
+constexpr std::array<uint8_t, 3> kVarMask{0xf0u, 0xccu, 0xaau};
+
+constexpr uint8_t flip_col(uint8_t mask, uint32_t col) noexcept {
     // col 0: swap bits 0..3 with 4..7; col 1: swap (0,1,4,5) with (2,3,6,7); col 2: swap even/odd.
     switch (col) {
         case 0: return static_cast<uint8_t>(((mask & 0x0fu) << 4) | ((mask & 0xf0u) >> 4));
@@ -17,54 +20,85 @@ uint8_t flip_col(uint8_t mask, uint32_t col) noexcept {
     return mask;
 }
 
-uint8_t swap_cols(uint8_t mask, uint32_t c1, uint32_t c2) noexcept {
+constexpr uint8_t swap_cols(uint8_t mask, uint32_t c1, uint32_t c2) noexcept {
     if (c1 == c2) return mask;
-    uint8_t res = 0;
-    for (uint32_t idx = 0; idx < 8; ++idx) {
-        uint32_t b0 = (idx >> 2) & 1u;
-        uint32_t b1 = (idx >> 1) & 1u;
-        uint32_t b2 = idx & 1u;
-        uint32_t bits[3] = {b0, b1, b2};
-        std::swap(bits[c1], bits[c2]);
-        uint32_t nidx = (bits[0] << 2) | (bits[1] << 1) | bits[2];
-        if ((mask >> idx) & 1u) res |= static_cast<uint8_t>(1u << nidx);
+    if (c1 > c2) {
+        const uint32_t tmp = c1;
+        c1 = c2;
+        c2 = tmp;
     }
-    return res;
+    if (c1 == 0 && c2 == 1) {
+        return static_cast<uint8_t>((mask & 0xc3u) | ((mask & 0x0cu) << 2) | ((mask & 0x30u) >> 2));
+    }
+    if (c1 == 1 && c2 == 2) {
+        return static_cast<uint8_t>((mask & 0x99u) | ((mask & 0x22u) << 1) | ((mask & 0x44u) >> 1));
+    }
+    // c1 == 0 && c2 == 2
+    return static_cast<uint8_t>((mask & 0xa5u) | ((mask & 0x0au) << 3) | ((mask & 0x50u) >> 3));
 }
 
-bool depends_on(uint8_t mask, uint32_t col) noexcept {
+constexpr bool depends_on(uint8_t mask, uint32_t col) noexcept {
     return mask != flip_col(mask, col);
 }
 
-uint8_t restrict_eq(uint8_t mask, uint32_t keep_col, uint32_t dup_col) noexcept {
-    uint8_t res = 0;
-    for (uint32_t idx = 0; idx < 8; ++idx) {
-        uint32_t bits[3] = {(idx >> 2) & 1u, (idx >> 1) & 1u, idx & 1u};
-        bits[dup_col] = bits[keep_col];
-        uint32_t src = (bits[0] << 2) | (bits[1] << 1) | bits[2];
-        if ((mask >> src) & 1u) res |= static_cast<uint8_t>(1u << idx);
+constexpr uint8_t restrict_eq(uint8_t mask, uint32_t keep_col, uint32_t dup_col) noexcept {
+    if (keep_col == dup_col) return mask;
+    if (keep_col > dup_col) {
+        const uint32_t tmp = keep_col;
+        keep_col = dup_col;
+        dup_col = tmp;
     }
-    return res;
+    if (keep_col == 0 && dup_col == 1) {
+        const uint8_t lo = static_cast<uint8_t>(mask & 0x03u);
+        const uint8_t hi = static_cast<uint8_t>(mask & 0xc0u);
+        return static_cast<uint8_t>(lo | (lo << 2) | hi | (hi >> 2));
+    }
+    if (keep_col == 0 && dup_col == 2) {
+        const uint8_t lo = static_cast<uint8_t>(mask & 0x05u);
+        const uint8_t hi = static_cast<uint8_t>(mask & 0xa0u);
+        return static_cast<uint8_t>(lo | (lo << 1) | hi | (hi >> 1));
+    }
+    // keep_col == 1 && dup_col == 2
+    const uint8_t even = static_cast<uint8_t>(mask & 0x11u);
+    const uint8_t odd = static_cast<uint8_t>(mask & 0x88u);
+    return static_cast<uint8_t>(even | (even << 1) | odd | (odd >> 1));
 }
 
-uint8_t eval_table(const TruthTable3& t, const int32_t* vars, uint32_t nv, uint32_t assign) noexcept {
-    uint32_t idx = 0;
-    for (uint32_t c = 0; c < t.nvars; ++c) {
-        uint32_t bit = 0;
-        for (uint32_t k = 0; k < nv; ++k) {
-            if (vars[k] == t.label[c]) {
-                bit = (assign >> (nv - 1 - k)) & 1u;
-                break;
-            }
+constexpr uint8_t find_var_mask(const int32_t* vars, uint32_t nv, int32_t v) noexcept {
+    for (uint32_t k = 0; k < nv; ++k) {
+        if (vars[k] == v) return kVarMask[k];
+    }
+    return 0;
+}
+
+constexpr uint8_t expand_to_frame(const TruthTable3& sub, const int32_t* uvars, uint32_t nu) noexcept {
+    switch (sub.nvars) {
+        case 0:
+            return (sub.mask & 1u) ? uint8_t{0xffu} : uint8_t{0x00u};
+        case 1: {
+            const uint8_t x = find_var_mask(uvars, nu, sub.label[0]);
+            return (sub.mask & 0x80u) ? x : static_cast<uint8_t>(~x);
         }
-        idx = (idx << 1) | bit;
+        case 2: {
+            const uint8_t x0 = find_var_mask(uvars, nu, sub.label[0]);
+            const uint8_t x1 = find_var_mask(uvars, nu, sub.label[1]);
+            const uint8_t nx0 = static_cast<uint8_t>(~x0);
+            const uint8_t nx1 = static_cast<uint8_t>(~x1);
+            const uint8_t m = sub.mask;
+            uint8_t res = 0;
+            if (m & 0x01u) res |= static_cast<uint8_t>(nx0 & nx1);
+            if (m & 0x04u) res |= static_cast<uint8_t>(nx0 & x1);
+            if (m & 0x10u) res |= static_cast<uint8_t>(x0 & nx1);
+            if (m & 0x40u) res |= static_cast<uint8_t>(x0 & x1);
+            return res;
+        }
+        default:
+            // All 3 sorted variables of `sub` are in `uvars` with nu <= 3, so frames match exactly.
+            return sub.mask;
     }
-    if (t.nvars == 1) idx <<= 2;
-    else if (t.nvars == 2) idx <<= 1;
-    return static_cast<uint8_t>((t.mask >> idx) & 1u);
 }
 
-void push_unique_var(std::array<int32_t, 6>& vars, uint32_t& count, int32_t v) noexcept {
+constexpr void push_unique_var(std::array<int32_t, 6>& vars, uint32_t& count, int32_t v) noexcept {
     for (uint32_t i = 0; i < count; ++i) {
         if (vars[i] == v) return;
     }
@@ -89,47 +123,33 @@ bool compose_general(const TruthTable3& f,
         push_unique_var(uvars, nu, f.label[1]);
     }
     if (nu > 3) return false;
-    std::sort(uvars.begin(), uvars.begin() + nu);
+
+    // Sorting network for at most 3 elements.
+    if (nu >= 2 && uvars[1] < uvars[0]) std::swap(uvars[0], uvars[1]);
+    if (nu == 3) {
+        if (uvars[2] < uvars[1]) std::swap(uvars[1], uvars[2]);
+        if (uvars[1] < uvars[0]) std::swap(uvars[0], uvars[1]);
+    }
+
+    const uint8_t m0 = sub0 ? expand_to_frame(*sub0, uvars.data(), nu)
+                            : find_var_mask(uvars.data(), nu, f.label[0]);
+    const uint8_t m1 = sub1 ? expand_to_frame(*sub1, uvars.data(), nu)
+                            : find_var_mask(uvars.data(), nu, f.label[1]);
+    const uint8_t nm0 = static_cast<uint8_t>(~m0);
+    const uint8_t nm1 = static_cast<uint8_t>(~m1);
+
+    const uint8_t fm = f.mask;
+    uint8_t rmask = 0;
+    if (fm & 0x01u) rmask |= static_cast<uint8_t>(nm0 & nm1);
+    if (fm & 0x04u) rmask |= static_cast<uint8_t>(nm0 & m1);
+    if (fm & 0x10u) rmask |= static_cast<uint8_t>(m0 & nm1);
+    if (fm & 0x40u) rmask |= static_cast<uint8_t>(m0 & m1);
 
     TruthTable3 res;
-    res.nvars = nu;
     res.label = {TruthTable3::kNullVar, TruthTable3::kNullVar, TruthTable3::kNullVar};
     for (uint32_t i = 0; i < nu; ++i) res.label[i] = uvars[i];
-    res.mask = 0;
-
-    for (uint32_t a = 0; a < (1u << nu); ++a) {
-        uint8_t b0 = sub0 ? eval_table(*sub0, uvars.data(), nu, a)
-                          : [&]() -> uint8_t {
-                              for (uint32_t k = 0; k < nu; ++k) {
-                                  if (uvars[k] == f.label[0]) {
-                                      return static_cast<uint8_t>((a >> (nu - 1 - k)) & 1u);
-                                  }
-                              }
-                              return 0;
-                          }();
-        uint8_t b1 = sub1 ? eval_table(*sub1, uvars.data(), nu, a)
-                          : [&]() -> uint8_t {
-                              for (uint32_t k = 0; k < nu; ++k) {
-                                  if (uvars[k] == f.label[1]) {
-                                      return static_cast<uint8_t>((a >> (nu - 1 - k)) & 1u);
-                                  }
-                              }
-                              return 0;
-                          }();
-        uint8_t fv = static_cast<uint8_t>((f.mask >> ((b0 << 2) | (b1 << 1))) & 1u);
-        if (fv) {
-            uint32_t shifted = a << (3u - nu);
-            if (nu == 3) {
-                res.mask |= static_cast<uint8_t>(1u << shifted);
-            } else if (nu == 2) {
-                res.mask |= static_cast<uint8_t>(0x3u << shifted);
-            } else if (nu == 1) {
-                res.mask |= static_cast<uint8_t>(0xfu << shifted);
-            } else {
-                res.mask = 0xff;
-            }
-        }
-    }
+    res.nvars = static_cast<uint8_t>(nu);
+    res.mask = rmask;
     res.normalize();
     out = res;
     return true;
@@ -138,13 +158,13 @@ bool compose_general(const TruthTable3& f,
 } // namespace
 
 TruthTable3 TruthTable3::make_binary(uint8_t tt8, int32_t lit0, int32_t lit1) noexcept {
-    TruthTable3 t{2, {lit0, lit1, kNullVar}, tt8};
+    TruthTable3 t{{lit0, lit1, kNullVar}, 2, tt8};
     t.normalize2();
     return t;
 }
 
 TruthTable3 TruthTable3::make_ternary(uint8_t tt8, int32_t lit0, int32_t lit1, int32_t lit2) noexcept {
-    TruthTable3 t{3, {lit0, lit1, lit2}, tt8};
+    TruthTable3 t{{lit0, lit1, lit2}, 3, tt8};
     t.normalize3();
     return t;
 }

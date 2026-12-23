@@ -5,9 +5,11 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace helix {
@@ -95,51 +97,39 @@ public:
     virtual Term* get_smt_formula(Theory& theory) = 0;
     virtual std::string to_string() const;
 
-    // DPLL state (owned/mutated by DPLLEngine)
-    int32_t decide_status = 0;         // 0 = undecided, +1 = pos true, -1 = neg true
-    int32_t decide_level = -1;         // decision level when assigned
-    int32_t stack_position = -1;       // index on trail
+    // DPLL state (owned/mutated by DPLLEngine), packed hot-first with zero internal padding.
     Clause* explanation = nullptr;     // unit/reason clause (nullptr if decision)
     double activity = 0.0;
-    bool preferred_sign = false;       // false => pos, true => neg
-    bool in_queue = false;
-    int32_t heap_index = -1;
+    int32_t decide_level = -1;         // decision level when assigned
+    int32_t stack_position = -1;       // index on trail
     int32_t index_in_engine = -1;      // unique dense index in DPLLEngine
     uint32_t mark = 0;                 // scratch mark for conflict analysis / proofs
     uint32_t dedup_mark = 0;           // dedicated mark for clause deduplication
+    int8_t decide_status = 0;          // 0 = undecided, +1 = pos true, -1 = neg true
+    bool preferred_sign = false;       // false => pos, true => neg
 
-    // Flat binary watch entry (avoids swap/compaction overhead of general 2WL)
-    struct BinWatch {
-        Literal other;
-        Clause* cls;
-    };
-    std::vector<BinWatch> pos_bin_watchers;
-    std::vector<BinWatch> neg_bin_watchers;
-
-    // Watch lists stored flat on atom for cache locality!
-    std::vector<Clause*> pos_watchers;
-    std::vector<Clause*> neg_watchers;
-
-    std::vector<BinWatch>& bin_watchers_for_false_lit(Literal false_lit) noexcept {
-        return false_lit.is_negated() ? neg_bin_watchers : pos_bin_watchers;
-    }
-    std::vector<Clause*>& watchers_for_false_lit(Literal false_lit) noexcept {
-        return false_lit.is_negated() ? neg_watchers : pos_watchers;
-    }
-
-    // Helper: is lit currently true / false / undecided?
+    // Helper: is lit currently true / false / undecided? (branchless)
     bool is_true(Literal lit) const noexcept {
-        return decide_status == (lit.is_negated() ? -1 : 1);
+        const int8_t want = static_cast<int8_t>(1 - (static_cast<int>(lit.raw() & 1ULL) << 1));
+        return decide_status == want;
     }
     bool is_false(Literal lit) const noexcept {
-        return decide_status == (lit.is_negated() ? 1 : -1);
+        const int8_t avoid = static_cast<int8_t>((static_cast<int>(lit.raw() & 1ULL) << 1) - 1);
+        return decide_status == avoid;
     }
     bool is_undecided() const noexcept { return decide_status == 0; }
 
 private:
     static uint64_t next_seq_id() noexcept {
-        static std::atomic<uint64_t> counter{1};
-        return counter.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<uint64_t> global_counter{1};
+        thread_local uint64_t local_cur = 0;
+        thread_local uint64_t local_end = 0;
+        if (local_cur == local_end) [[unlikely]] {
+            constexpr uint64_t kBatch = 1024;
+            local_cur = global_counter.fetch_add(kBatch, std::memory_order_relaxed);
+            local_end = local_cur + kBatch;
+        }
+        return local_cur++;
     }
 
     AtomKind kind_;
@@ -292,22 +282,33 @@ private:
     std::vector<ResolutionStep> steps_;
 };
 
-// A Clause in the CDCL engine.
-class Clause {
+// A Clause in the CDCL engine. Literals live inline immediately after the header
+// (allocated via ChunkedArena::allocate_flex<Clause, Literal>), avoiding a second
+// heap allocation and pointer chase during BCP.
+class alignas(Literal) Clause {
+private:
+    uint32_t size_ = 0;
+    bool learnt_ = false;
+    bool deleted_ = false;
+    bool kept_ = false;
+    bool has_core_ = false;
+    uint32_t stack_level_ = 0;
+
 public:
-    Clause(std::vector<Literal> lits, uint32_t stack_level, bool is_learnt = false,
-           const ProofNode* proof = nullptr)
-        : lits_(std::move(lits)), stack_level_(stack_level),
-          learnt_(is_learnt), proof_(proof) {}
+    Clause(uint32_t num_lits, uint32_t stack_level, bool is_learnt = false,
+           const ProofNode* proof = nullptr) noexcept
+        : size_(num_lits), learnt_(is_learnt), stack_level_(stack_level), proof_(proof) {}
 
     ~Clause() = default;
 
-    std::span<Literal> literals() noexcept { return lits_; }
-    std::span<const Literal> literals() const noexcept { return lits_; }
-    size_t size() const noexcept { return lits_.size(); }
-    bool empty() const noexcept { return lits_.empty(); }
-    Literal& operator[](size_t i) noexcept { return lits_[i]; }
-    const Literal& operator[](size_t i) const noexcept { return lits_[i]; }
+    std::span<Literal> literals() noexcept { return {lits_data(), size_}; }
+    std::span<const Literal> literals() const noexcept { return {lits_data(), size_}; }
+    Literal* data() noexcept { return lits_data(); }
+    const Literal* data() const noexcept { return lits_data(); }
+    size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+    Literal& operator[](size_t i) noexcept { return lits_data()[i]; }
+    const Literal& operator[](size_t i) const noexcept { return lits_data()[i]; }
 
     uint32_t stack_level() const noexcept { return stack_level_; }
     bool is_learnt() const noexcept { return learnt_; }
@@ -315,36 +316,43 @@ public:
     void set_deleted(bool d) noexcept { deleted_ = d; }
     bool is_kept() const noexcept { return kept_; }
     void set_kept(bool k) noexcept { kept_ = k; }
+    bool has_core() const noexcept { return has_core_; }
+    void set_has_core(bool h) noexcept { has_core_ = h; }
 
-    double activity = 0.0;
     uint32_t lbd = 0;
     int32_t used_times = 0;
+    double activity = 0.0;
 
     const ProofNode* proof() const noexcept { return proof_; }
     void set_proof(const ProofNode* p) noexcept { proof_ = p; }
     const IAnnotation* annotation = nullptr;
     const SourceAnnotation* source_annot = nullptr; // quick access for unsat core
     Term* proof_term = nullptr;                     // cached Resolute/proof term
-    std::vector<uint32_t> core_ids;                 // sorted unique core assertion IDs (empty if no core tracking)
 
     // Exact 2-watched literal indices are always 0 and 1 (when size >= 2).
-    Literal watcher0() const noexcept { return lits_[0]; }
-    Literal watcher1() const noexcept { return lits_[1]; }
+    Literal watcher0() const noexcept { return lits_data()[0]; }
+    Literal watcher1() const noexcept { return lits_data()[1]; }
 
     void swap_lits(size_t i, size_t j) noexcept {
-        std::swap(lits_[i], lits_[j]);
+        Literal* p = lits_data();
+        std::swap(p[i], p[j]);
     }
 
     Term* to_smt_formula(Theory& theory) const;
     std::string to_string() const;
 
 private:
-    std::vector<Literal> lits_;
-    uint32_t stack_level_;
-    bool learnt_ = false;
-    bool deleted_ = false;
-    bool kept_ = false;
+    Literal* lits_data() noexcept {
+        return reinterpret_cast<Literal*>(reinterpret_cast<char*>(this) + sizeof(Clause));
+    }
+    const Literal* lits_data() const noexcept {
+        return reinterpret_cast<const Literal*>(reinterpret_cast<const char*>(this) + sizeof(Clause));
+    }
+
     const ProofNode* proof_ = nullptr;
 };
+static_assert(std::is_trivially_destructible_v<Clause>);
+static_assert(alignof(Clause) >= alignof(Literal));
+static_assert(sizeof(Clause) % alignof(Literal) == 0);
 
 } // namespace helix
