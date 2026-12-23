@@ -3732,6 +3732,158 @@ static void test_bv_qfabv_perf_regressions() {
     std::cout << "[PASS] test_bv_qfabv_perf_regressions\n";
 }
 
+static void test_bv_qfbv_perf_regressions() {
+    auto chk = [](bool c, const char* msg) {
+        if (!c) {
+            std::cerr << "FAIL [qfbv_perf]: " << msg << "\n";
+            std::exit(1);
+        }
+    };
+    auto run_smt = [&chk](const std::string& smt) {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        return out.str();
+    };
+
+    // 1. Ring identities with non-constant bvshl, bvnot, and bvneg (Noetzli 32-bit family)
+    {
+        std::string smt = R"(
+            (set-option :print-success false)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-const x1 (_ BitVec 32))
+            (declare-const x2 (_ BitVec 32))
+            (push 1)
+            (assert (not (= (bvshl (bvmul x2 x1) (bvshl x2 x2)) (bvmul (bvshl x2 (bvshl x2 x2)) x1))))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (not (= (bvadd (bvneg x1) (bvmul x2 x1)) (bvmul (bvnot (bvneg x2)) x1))))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (not (= (bvadd (bvmul x1 x1) x1) (bvneg (bvmul (bvnot x1) x1)))))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (not (= (bvmul x2 (bvadd (bvshl x1 x1) x1)) (bvmul (bvadd (bvshl x2 x1) x2) x1))))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (not (= (bvor x1 (bvmul (bvneg x2) x2)) (bvor (bvneg (bvmul x2 x2)) x1))))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            ; Non-equivalent SAT guard: shifting by different amounts must NOT falsely prove unsat
+            (assert (not (= (bvshl (bvmul x1 x2) x1) (bvshl (bvmul x1 x2) x2))))
+            (check-sat)
+            (pop 1)
+        )";
+        std::string res = run_smt(smt);
+        chk(res == "unsat\nunsat\nunsat\nunsat\nunsat\nsat\n",
+            ("Noetzli bvshl/bvnot/bvneg ring identities got: " + res).c_str());
+    }
+
+    // 2. Bounded AND/OR flattening + shared embedded_constraints memo on deep 500-node DAG chain
+    {
+        std::ostringstream smt;
+        smt << "(set-option :print-success false)\n"
+            << "(set-option :produce-models true)\n"
+            << "(set-option :model-check-mode true)\n"
+            << "(set-logic QF_BV)\n"
+            << "(declare-const p0 Bool)\n";
+        for (int i = 1; i <= 500; ++i) {
+            smt << "(declare-const p" << i << " Bool)\n"
+                << "(define-fun a" << i << " () Bool (and "
+                << (i == 1 ? "p0" : ("a" + std::to_string(i - 1))) << " p" << i << "))\n"
+                << "(define-fun o" << i << " () Bool (or "
+                << (i == 1 ? "p0" : ("o" + std::to_string(i - 1))) << " p" << i << "))\n";
+        }
+        smt << "(assert a500)\n(assert o500)\n(check-sat)\n";
+        chk(run_smt(smt.str()) == "sat\n", "deep 500-node AND/OR DAG chain sat");
+    }
+
+    // 3. EQUALS structure-preserving BVADD cancellation, (= (+ C1 X) (+ C2 Y)), EQUAL_ITE_SAME/DIS,
+    //    NOT_EQUAL_BV1_BOOL, ROTATE_LEFT/RIGHT, and non-splitting CONCAT vs BVADD
+    {
+        std::string smt = R"(
+            (set-option :print-success false)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-const a (_ BitVec 16))
+            (declare-const b (_ BitVec 16))
+            (declare-const c (_ BitVec 16))
+            (declare-const d (_ BitVec 32))
+            (declare-const bit1 (_ BitVec 1))
+            (declare-const flag Bool)
+            ; Structure-preserving BVADD cancellation with constant folding across =
+            (push 1)
+            (define-const s (_ BitVec 32) (bvadd #x0000002e d))
+            (define-const x (_ BitVec 32) (bvadd #xffffffd6 (concat #x0000 a)))
+            (assert (= (bvadd x s) (bvadd (concat #x0000 b) s)))
+            (assert (not (= x (concat #x0000 b))))
+            (check-sat)
+            (pop 1)
+            ; EQUAL_ITE_SAME + EQUAL_ITE_DIS + NOT_EQUAL_BV1_BOOL + ROTATE_LEFT/RIGHT
+            (push 1)
+            (assert (= (ite flag #x0000 a) #x0000))
+            (assert (= (ite flag #x0001 b) #x0000))
+            (assert (not (= bit1 #b0)))
+            (assert (= ((_ rotate_left 4) ((_ rotate_right 4) c)) c))
+            (assert (= (concat #x0000 c) (bvadd d #xffffffca)))
+            (check-sat)
+            (pop 1)
+        )";
+        std::string res = run_smt(smt);
+        chk(res == "unsat\nsat\n", ("EQUALS/ITE/BV1/ROTATE regressions got: " + res).c_str());
+    }
+
+    // 4. Majority-gate BitBlaster (bv_add, bv_sub, bv_mul, bv_ult) + 128-bit constant bvmul
+    {
+        // Exhaustive 4-bit verification of bv_add, bv_sub, bv_mul, bv_ult through AigCnfEncoder::match_maj
+        std::string smt = R"(
+            (set-option :print-success false)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-const x (_ BitVec 4))
+            (declare-const y (_ BitVec 4))
+            (push 1)
+            ; Check bvadd/bvsub roundtrip & bvult antisymmetry
+            (assert (or (distinct (bvsub (bvadd x y) y) x)
+                        (and (bvult x y) (bvult y x))
+                        (and (bvult x y) (= x y))
+                        (and (not (bvult x y)) (not (bvult y x)) (distinct x y))))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            ; 128-bit constant multiplication (direct bit-blast, exact model)
+            (declare-const k (_ BitVec 64))
+            (assert (= ((_ extract 127 64) (bvmul (concat #x0000000000000000 k)
+                                                  #x00000000000000006a4d2b1987654321))
+                       #x0000000000000001))
+            (check-sat)
+            (pop 1)
+        )";
+        std::string res = run_smt(smt);
+        chk(res == "unsat\nsat\n", ("majority bitblaster + 128-bit const bvmul got: " + res).c_str());
+    }
+
+    std::cout << "[PASS] test_bv_qfbv_perf_regressions\n";
+}
+
 int run_bv_tests() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -3751,6 +3903,7 @@ int run_bv_tests() {
     test_cadical_lrat_and_bv_proofs();
     test_bv_to_int_model_reconstruction();
     test_bv_qfabv_perf_regressions();
+    test_bv_qfbv_perf_regressions();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

@@ -1770,42 +1770,6 @@ Term* BvRewriter::rewrite_app(
                 }
 
                 // Non-constant equality rules from Bitwuzla rewrites_core.cpp
-                // 0. Fold constants across both sides of (= (+ C1 X) (+ C2 Y)):
-                //    keeps isolated vars/concats clean and reconstructs shared (+ (C1-C2) X) DAG nodes!
-                {
-                    auto split_const_add = [](Term* t, Term*& out_c, Term*& out_x) -> bool {
-                        if (!t->is_application()) return false;
-                        auto* ta = t->as_app();
-                        if (ta->function()->name() != smtlib::BVADD || ta->num_params() != 2) return false;
-                        if (ta->param(0)->is_constant() && !ta->param(1)->is_constant()) {
-                            out_c = ta->param(0); out_x = ta->param(1); return true;
-                        }
-                        if (ta->param(1)->is_constant() && !ta->param(0)->is_constant()) {
-                            out_c = ta->param(1); out_x = ta->param(0); return true;
-                        }
-                        return false;
-                    };
-                    Term *ca = nullptr, *xa = nullptr, *cb = nullptr, *xb = nullptr;
-                    if (split_const_add(ea, ca, xa) && split_const_add(eb, cb, xb)) {
-                        BigInt va = bvv(ca), vb = bvv(cb);
-                        if (va == vb) return eq_self(eq_self, xa, xb, eq_depth + 1);
-                        bool xa_add = xa->is_application() && xa->as_app()->function()->name() == smtlib::BVADD;
-                        bool xb_add = xb->is_application() && xb->as_app()->function()->name() == smtlib::BVADD;
-                        bool attach_to_a = (xa_add && !xb_add) ||
-                                           (xa_add == xb_add && (is_const_var(xb) || (!is_const_var(xa) && xa->id() > xb->id())));
-                        Sort* s2[2] = {ea->sort(), ea->sort()};
-                        FunctionSymbol* bf = th_.get_function(smtlib::BVADD, s2);
-                        if (attach_to_a) {
-                            BigInt d = bv_mask(va - vb, w);
-                            Term* na = d.is_zero() ? xa : th_.term(bf, th_.bitvec_const(d, w), xa);
-                            return eq_self(eq_self, na, xb, eq_depth + 1);
-                        } else {
-                            BigInt d = bv_mask(vb - va, w);
-                            Term* nb = d.is_zero() ? xb : th_.term(bf, th_.bitvec_const(d, w), xb);
-                            return eq_self(eq_self, xa, nb, eq_depth + 1);
-                        }
-                    }
-                }
                 // 1. Direct top-level BVADD common-child peeling preserves shared inner BVADD DAGs intact!
                 {
                     Term* pa = ea;
@@ -1916,6 +1880,40 @@ Term* BvRewriter::rewrite_app(
                             if (!nb) nb = th_.bitvec_const(BigInt(0), w);
                             return eq_self(eq_self, na, nb, eq_depth + 1);
                         }
+                        // Fold constants across both sides of (= (+ C1 X) (+ C2 Y)) AFTER common
+                        // summands have been cancelled: isolates vars/concats and reconstructs shared (+ (C1-C2) X).
+                        auto split_const_add = [](Term* t, Term*& out_c, Term*& out_x) -> bool {
+                            if (!t->is_application()) return false;
+                            auto* ta = t->as_app();
+                            if (ta->function()->name() != smtlib::BVADD || ta->num_params() != 2) return false;
+                            if (ta->param(0)->is_constant() && !ta->param(1)->is_constant()) {
+                                out_c = ta->param(0); out_x = ta->param(1); return true;
+                            }
+                            if (ta->param(1)->is_constant() && !ta->param(0)->is_constant()) {
+                                out_c = ta->param(1); out_x = ta->param(0); return true;
+                            }
+                            return false;
+                        };
+                        Term *ca = nullptr, *xa = nullptr, *cb = nullptr, *xb = nullptr;
+                        if (split_const_add(ea, ca, xa) && split_const_add(eb, cb, xb)) {
+                            BigInt va = bvv(ca), vb = bvv(cb);
+                            if (va == vb) return eq_self(eq_self, xa, xb, eq_depth + 1);
+                            bool xa_add = xa->is_application() && xa->as_app()->function()->name() == smtlib::BVADD;
+                            bool xb_add = xb->is_application() && xb->as_app()->function()->name() == smtlib::BVADD;
+                            bool attach_to_a = (xa_add && !xb_add) ||
+                                               (xa_add == xb_add && (is_const_var(xb) || (!is_const_var(xa) && xa->id() > xb->id())));
+                            Sort* s2[2] = {ea->sort(), ea->sort()};
+                            FunctionSymbol* bf = th_.get_function(smtlib::BVADD, s2);
+                            if (attach_to_a) {
+                                BigInt d = bv_mask(va - vb, w);
+                                Term* na = d.is_zero() ? xa : th_.term(bf, th_.bitvec_const(d, w), xa);
+                                return eq_self(eq_self, na, xb, eq_depth + 1);
+                            } else {
+                                BigInt d = bv_mask(vb - va, w);
+                                Term* nb = d.is_zero() ? xb : th_.term(bf, th_.bitvec_const(d, w), xb);
+                                return eq_self(eq_self, xa, nb, eq_depth + 1);
+                            }
+                        }
                     }
                     if (an == smtlib::CONCAT && bn == smtlib::CONCAT &&
                         aa->num_params() == 2 && ba->num_params() == 2) {
@@ -1971,7 +1969,7 @@ Term* BvRewriter::rewrite_app(
                         Term* e_lo = mk_ext(eb, rw - 1, 0);
                         bool hi_simp = !(e_hi->is_application() && e_hi->as_app()->function()->name() == smtlib::EXTRACT);
                         bool lo_simp = !(e_lo->is_application() && e_lo->as_app()->function()->name() == smtlib::EXTRACT);
-                        if (hi_simp || lo_simp) {
+                        if (hi_simp && lo_simp) {
                             return mk_and_s(eq_self(eq_self, aa->param(0), e_hi, eq_depth + 1),
                                             eq_self(eq_self, aa->param(1), e_lo, eq_depth + 1));
                         }
@@ -1982,7 +1980,7 @@ Term* BvRewriter::rewrite_app(
                         Term* e_lo = mk_ext(ea, rw - 1, 0);
                         bool hi_simp = !(e_hi->is_application() && e_hi->as_app()->function()->name() == smtlib::EXTRACT);
                         bool lo_simp = !(e_lo->is_application() && e_lo->as_app()->function()->name() == smtlib::EXTRACT);
-                        if (hi_simp || lo_simp) {
+                        if (hi_simp && lo_simp) {
                             return mk_and_s(eq_self(eq_self, ba->param(0), e_hi, eq_depth + 1),
                                             eq_self(eq_self, ba->param(1), e_lo, eq_depth + 1));
                         }
