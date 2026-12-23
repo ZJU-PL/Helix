@@ -210,8 +210,24 @@ int32_t CadicalSolver::new_var() {
     return ++max_var_;
 }
 
+void CadicalSolver::snapshot_model_if_live() {
+    if (!sat_model_live_) return;
+    sat_model_live_ = false;
+    if (!solver_ || solved_max_var_ <= 0) return;
+    model_snap_.assign(static_cast<size_t>(solved_max_var_) + 1, 0);
+    for (int32_t v = 1; v <= solved_max_var_; ++v) {
+        int val = solver_->val(v);
+        model_snap_[static_cast<size_t>(v)] = (val > 0) ? 1 : ((val < 0) ? -1 : 0);
+    }
+}
+
+void CadicalSolver::release_model() {
+    sat_model_live_ = false;
+}
+
 void CadicalSolver::add(int32_t lit) {
     assert(std::abs(lit) <= max_var_);
+    snapshot_model_if_live();
     disconnect_prop();
     lrat_concluded_ = false;
     if (lrat_enabled_) {
@@ -231,6 +247,7 @@ void CadicalSolver::add(int32_t lit) {
 
 void CadicalSolver::assume(int32_t lit) {
     assert(lit != 0 && std::abs(lit) <= max_var_);
+    snapshot_model_if_live();
     disconnect_prop();
     pending_assumptions_.push_back(lit);
 }
@@ -251,6 +268,8 @@ void CadicalSolver::set_profile(std::string_view profile) {
 }
 
 int CadicalSolver::solve() {
+    sat_model_live_ = false;
+    solved_max_var_ = 0;
     disconnect_prop();
     lrat_concluded_ = false;
     for (int32_t a : pending_assumptions_) {
@@ -279,11 +298,8 @@ int CadicalSolver::solve() {
     if (lrat_enabled_) lrat_dirty_id_ = true;
 
     if (res == 10) {
-        model_snap_.assign(static_cast<size_t>(max_var_) + 1, 0);
-        for (int32_t v = 1; v <= max_var_; ++v) {
-            int val = solver_->val(v);
-            model_snap_[static_cast<size_t>(v)] = (val > 0) ? 1 : ((val < 0) ? -1 : 0);
-        }
+        sat_model_live_ = true;
+        solved_max_var_ = max_var_;
         return SAT;
     }
     if (res == 20) return UNSAT;
@@ -293,6 +309,12 @@ int CadicalSolver::solve() {
 int32_t CadicalSolver::value(int32_t lit) const {
     if (lit == 0) return 0;
     int32_t v = lit > 0 ? lit : -lit;
+    if (sat_model_live_) {
+        if (v < 1 || v > solved_max_var_) return 0;
+        int val = solver_->val(v);
+        int8_t s = (val > 0) ? 1 : ((val < 0) ? -1 : 0);
+        return lit > 0 ? s : -s;
+    }
     if (static_cast<size_t>(v) < model_snap_.size()) {
         int8_t s = model_snap_[static_cast<size_t>(v)];
         return lit > 0 ? s : -s;
@@ -305,6 +327,7 @@ bool CadicalSolver::failed(int32_t lit) const {
 }
 
 int CadicalSolver::simplify() {
+    snapshot_model_if_live();
     disconnect_prop();
     dirty_vars_ = true;
     return solver_->simplify();

@@ -1036,6 +1036,10 @@ Term* BvRewriter::rewrite(Term* root,
     std::vector<uint8_t> dstack; // 1 if result depended on an enclosing let binding
     std::unordered_map<TermVariable*, std::vector<Term*>> let_bindings;
     std::vector<std::vector<TermVariable*>> scope_vars;
+    std::vector<uint32_t> env_stack;
+    std::unordered_map<Term*, std::pair<uint32_t, Term*>, TermPtrHash, TermPtrEq> let_cache;
+    uint32_t cur_env_id = 0;
+    uint32_t next_env_id = 0;
     size_t active_bindings = 0;
     uint64_t steps = 0;
 
@@ -1074,6 +1078,10 @@ Term* BvRewriter::rewrite(Term* root,
                         dstack.push_back(0);
                         continue;
                     }
+                } else if (auto lit = let_cache.find(t); lit != let_cache.end() && lit->second.first == cur_env_id) {
+                    rstack.push_back(lit->second.second);
+                    dstack.push_back(1);
+                    continue;
                 }
                 auto* lt = t->as_let();
                 st.push_back({t, Phase::LetBind, outer_empty});
@@ -1102,6 +1110,13 @@ Term* BvRewriter::rewrite(Term* root,
                 dstack.push_back(0);
                 continue;
             }
+            if (active_bindings > 0) {
+                if (auto lit = let_cache.find(t); lit != let_cache.end() && lit->second.first == cur_env_id) {
+                    rstack.push_back(lit->second.second);
+                    dstack.push_back(1);
+                    continue;
+                }
+            }
             if (!t->is_application()) {
                 rstack.push_back(t);
                 dstack.push_back(0);
@@ -1125,6 +1140,8 @@ Term* BvRewriter::rewrite(Term* root,
                 scope_vars.back().push_back(v);
                 ++active_bindings;
             }
+            env_stack.push_back(cur_env_id);
+            cur_env_id = ++next_env_id;
             rstack.resize(base);
             dstack.resize(base);
             st.push_back({t, Phase::LetExit, fr.outer_empty});
@@ -1140,11 +1157,14 @@ Term* BvRewriter::rewrite(Term* root,
                 --active_bindings;
             }
             scope_vars.pop_back();
+            cur_env_id = env_stack.back();
+            env_stack.pop_back();
             Term* res = rstack.back();
             if (fr.outer_empty) {
                 cache_[t] = res;
                 dstack.back() = 0;
             } else {
+                let_cache[t] = {cur_env_id, res};
                 dstack.back() = 1;
             }
         } else { // Phase::AppExit
@@ -1158,6 +1178,7 @@ Term* BvRewriter::rewrite(Term* root,
             dstack.resize(base);
             Term* res = rewrite_app(app, nps, subst);
             if (!any_dep) cache_[t] = res;
+            else if (active_bindings > 0) let_cache[t] = {cur_env_id, res};
             rstack.push_back(res);
             dstack.push_back(any_dep);
         }
@@ -1392,81 +1413,93 @@ Term* BvRewriter::rewrite_app(
         }
         return th_.mk_not(ps[0]);
     }
-    if (name == smtlib::AND) {
+    if (name == smtlib::AND || name == smtlib::OR) {
+        const bool is_and = (name == smtlib::AND);
+        Term* absorb = is_and ? th_.false_term() : th_.true_term();
+        Term* ident = is_and ? th_.true_term() : th_.false_term();
+        auto is_not_of = [](Term* a, Term* b) noexcept {
+            return a->is_application() && a->as_app()->function()->name() == smtlib::NOT &&
+                   a->as_app()->num_params() == 1 && a->as_app()->param(0) == b;
+        };
+        if (ps.size() == 2) {
+            Term* a0 = ps[0];
+            Term* a1 = ps[1];
+            if (a0 == absorb || a1 == absorb) return absorb;
+            if (a0 == ident) return a1;
+            if (a1 == ident) return a0;
+            if (a0 == a1) return a0;
+            if (is_not_of(a0, a1) || is_not_of(a1, a0)) return absorb;
+        }
+        constexpr size_t MAX_FLAT = 16;
         std::vector<Term*> flat;
+        flat.reserve(std::min<size_t>(ps.size(), MAX_FLAT));
         std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+        const bool use_hash = (ps.size() > MAX_FLAT);
+        if (use_hash) seen.reserve(ps.size() * 2 + 1);
         size_t expanded = 0;
         bool simplified = false;
-        constexpr size_t MAX_FLAT = 16;
-        for (Term* p : ps) {
-            std::vector<Term*> st{p};
+        std::vector<Term*> st;
+        st.reserve(MAX_FLAT);
+        for (size_t pi = 0; pi < ps.size(); ++pi) {
+            st.push_back(ps[pi]);
+            const size_t rem_inputs = ps.size() - 1 - pi;
             while (!st.empty()) {
-                Term* x = st.back(); st.pop_back();
-                if (x == th_.false_term()) return th_.false_term();
-                if (x == th_.true_term()) { simplified = true; continue; }
-                if (expanded < MAX_FLAT && x->is_application() &&
-                    x->as_app()->function()->name() == smtlib::AND) {
-                    ++expanded;
+                Term* x = st.back();
+                st.pop_back();
+                if (x == absorb) return absorb;
+                if (x == ident) { simplified = true; continue; }
+                // Bound total flattened leaf count (not just node count) to prevent O(N^2) blowup
+                // on chains containing wide n-ary AND/OR children.
+                if (!use_hash && expanded < MAX_FLAT && x->is_application() &&
+                    x->as_app()->function()->name() == name) {
                     auto xps = x->as_app()->parameters();
-                    for (size_t xi = xps.size(); xi > 0; --xi) st.push_back(xps[xi - 1]);
-                    continue;
+                    if (flat.size() + st.size() + rem_inputs + xps.size() <= MAX_FLAT) {
+                        ++expanded;
+                        for (size_t xi = xps.size(); xi > 0; --xi) st.push_back(xps[xi - 1]);
+                        continue;
+                    }
                 }
-                if (seen.insert(x).second) flat.push_back(x);
-                else simplified = true;
-            }
-        }
-        for (Term* x : flat) {
-            if (x->is_application() && x->as_app()->function()->name() == smtlib::NOT &&
-                seen.count(x->as_app()->param(0))) {
-                return th_.false_term();
-            }
-        }
-        if (flat.empty()) return th_.true_term();
-        if (flat.size() == 1) return flat[0];
-        if (!simplified && expanded > 0 && ps.size() == 2 && flat.size() > 2) {
-            Term* a0 = ps[0]; Term* a1 = ps[1];
-            if (a0->id() > a1->id()) std::swap(a0, a1);
-            return th_.mk_and(a0, a1);
-        }
-        return th_.mk_and(flat);
-    }
-    if (name == smtlib::OR) {
-        std::vector<Term*> flat;
-        std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
-        size_t expanded = 0;
-        bool simplified = false;
-        constexpr size_t MAX_FLAT = 16;
-        for (Term* p : ps) {
-            std::vector<Term*> st{p};
-            while (!st.empty()) {
-                Term* x = st.back(); st.pop_back();
-                if (x == th_.true_term()) return th_.true_term();
-                if (x == th_.false_term()) { simplified = true; continue; }
-                if (expanded < MAX_FLAT && x->is_application() &&
-                    x->as_app()->function()->name() == smtlib::OR) {
-                    ++expanded;
-                    auto xps = x->as_app()->parameters();
-                    for (size_t xi = xps.size(); xi > 0; --xi) st.push_back(xps[xi - 1]);
-                    continue;
+                if (use_hash) {
+                    if (seen.insert(x).second) flat.push_back(x);
+                    else simplified = true;
+                } else {
+                    bool dup = false;
+                    for (Term* f : flat) {
+                        if (f == x) { dup = true; break; }
+                    }
+                    if (!dup) flat.push_back(x);
+                    else simplified = true;
                 }
-                if (seen.insert(x).second) flat.push_back(x);
-                else simplified = true;
             }
         }
-        for (Term* x : flat) {
-            if (x->is_application() && x->as_app()->function()->name() == smtlib::NOT &&
-                seen.count(x->as_app()->param(0))) {
-                return th_.true_term();
+        if (use_hash) {
+            for (Term* x : flat) {
+                if (x->is_application() && x->as_app()->function()->name() == smtlib::NOT &&
+                    x->as_app()->num_params() == 1 && seen.count(x->as_app()->param(0))) {
+                    return absorb;
+                }
+            }
+        } else {
+            for (Term* x : flat) {
+                if (x->is_application() && x->as_app()->function()->name() == smtlib::NOT &&
+                    x->as_app()->num_params() == 1) {
+                    Term* inner = x->as_app()->param(0);
+                    for (Term* f : flat) {
+                        if (f == inner) return absorb;
+                    }
+                }
             }
         }
-        if (flat.empty()) return th_.false_term();
+        if (flat.empty()) return ident;
         if (flat.size() == 1) return flat[0];
-        if (!simplified && expanded > 0 && ps.size() == 2 && flat.size() > 2) {
-            Term* a0 = ps[0]; Term* a1 = ps[1];
+        if (!simplified && ps.size() == 2 && (expanded == 0 || flat.size() > 2)) {
+            Term* a0 = ps[0];
+            Term* a1 = ps[1];
             if (a0->id() > a1->id()) std::swap(a0, a1);
-            return th_.mk_or(a0, a1);
+            if (app->num_params() == 2 && app->param(0) == a0 && app->param(1) == a1) return app;
+            return th_.term(app->function(), a0, a1);
         }
-        return th_.mk_or(flat);
+        return th_.term(app->function(), flat);
     }
     if (name == smtlib::IMPLIES && ps.size() == 2) {
         Term* a = ps[0]; Term* b = ps[1];
@@ -1495,21 +1528,47 @@ Term* BvRewriter::rewrite_app(
     }
     if (name == smtlib::ITE && ps.size() == 3) {
         Term* c = ps[0]; Term* t = ps[1]; Term* e = ps[2];
-        if (c == th_.true_term()) return t;
-        if (c == th_.false_term()) return e;
-        if (t == e) return t;
-        if (c->is_application() && c->as_app()->function()->name() == smtlib::NOT &&
-            c->as_app()->num_params() == 1) {
-            c = c->as_app()->param(0);
-            std::swap(t, e);
-        }
-        if (t->sort()->is_bool_sort()) {
-            if (t == th_.true_term() && e == th_.false_term()) return c;
-            if (t == th_.false_term() && e == th_.true_term()) return th_.mk_not(c);
-            if (t == th_.true_term()) return th_.mk_or(c, e);
-            if (t == th_.false_term()) return th_.mk_and(th_.mk_not(c), e);
-            if (e == th_.true_term()) return th_.mk_or(th_.mk_not(c), t);
-            if (e == th_.false_term()) return th_.mk_and(c, t);
+        for (int iter = 0; iter < 8; ++iter) {
+            if (c == th_.true_term()) return t;
+            if (c == th_.false_term()) return e;
+            if (t == e) return t;
+            if (c->is_application() && c->as_app()->function()->name() == smtlib::NOT &&
+                c->as_app()->num_params() == 1) {
+                c = c->as_app()->param(0);
+                std::swap(t, e);
+            }
+            if (t->sort()->is_bool_sort()) {
+                if (t == th_.true_term() && e == th_.false_term()) return c;
+                if (t == th_.false_term() && e == th_.true_term()) return th_.mk_not(c);
+                if (t == th_.true_term()) return th_.mk_or(c, e);
+                if (t == th_.false_term()) return th_.mk_and(th_.mk_not(c), e);
+                if (e == th_.true_term()) return th_.mk_or(th_.mk_not(c), t);
+                if (e == th_.false_term()) return th_.mk_and(c, t);
+            }
+            bool changed = false;
+            // ITE_THEN_ITE1/2/3: collapse nested ITE in `then` branch
+            if (t->is_application() && t->as_app()->function()->name() == smtlib::ITE &&
+                t->as_app()->num_params() == 3) {
+                Term* c1 = t->as_app()->param(0);
+                Term* t1 = t->as_app()->param(1);
+                Term* e1 = t->as_app()->param(2);
+                if (c1 == c) { t = t1; changed = true; }
+                else if (is_bool_not_of(c1, c)) { t = e1; changed = true; }
+                else if (e1 == e) { c = th_.mk_and(c, c1); t = t1; changed = true; }
+                else if (t1 == e) { c = th_.mk_and(c, th_.mk_not(c1)); t = e1; changed = true; }
+            }
+            // ITE_ELSE_ITE1/2/3: collapse nested ITE in `else` branch
+            if (!changed && e->is_application() && e->as_app()->function()->name() == smtlib::ITE &&
+                e->as_app()->num_params() == 3) {
+                Term* c2 = e->as_app()->param(0);
+                Term* t2 = e->as_app()->param(1);
+                Term* e2 = e->as_app()->param(2);
+                if (c2 == c) { e = e2; changed = true; }
+                else if (is_bool_not_of(c2, c)) { e = t2; changed = true; }
+                else if (t2 == t) { c = th_.mk_or(c, c2); e = e2; changed = true; }
+                else if (e2 == t) { c = th_.mk_or(c, th_.mk_not(c2)); e = t2; changed = true; }
+            }
+            if (!changed) break;
         }
         return th_.mk_ite(c, t, e);
     }
@@ -1939,6 +1998,23 @@ Term* BvRewriter::rewrite_app(
                     if (an == smtlib::BVNEG && bn == smtlib::BVNEG &&
                         aa->num_params() == 1 && ba->num_params() == 1) {
                         return eq_self(eq_self, aa->param(0), ba->param(0), eq_depth + 1);
+                    }
+                    // EQUAL_ITE with shared condition: simplify whenever at least one branch resolves directly.
+                    if (an == smtlib::ITE && bn == smtlib::ITE &&
+                        aa->num_params() == 3 && ba->num_params() == 3) {
+                        Term* c1 = aa->param(0); Term* t1 = aa->param(1); Term* e1 = aa->param(2);
+                        Term* c2 = ba->param(0); Term* t2 = ba->param(1); Term* e2 = ba->param(2);
+                        if (is_bool_not_of(c1, c2)) { c2 = c1; std::swap(t2, e2); }
+                        if (c1 == c2) {
+                            if (t1 == t2) return mk_or_s(c1, eq_self(eq_self, e1, e2, eq_depth + 1));
+                            if (e1 == e2) return mk_or_s(mk_not_s(c1), eq_self(eq_self, t1, t2, eq_depth + 1));
+                            if (are_bv_provably_distinct(t1, t2)) {
+                                return mk_and_s(mk_not_s(c1), eq_self(eq_self, e1, e2, eq_depth + 1));
+                            }
+                            if (are_bv_provably_distinct(e1, e2)) {
+                                return mk_and_s(c1, eq_self(eq_self, t1, t2, eq_depth + 1));
+                            }
+                        }
                     }
                 }
                 // Bitwuzla (= a (ite c a b)) -> (or c (= a b)), (= a (ite c b a)) -> (or (not c) (= a b)),

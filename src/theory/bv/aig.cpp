@@ -1,5 +1,6 @@
 #include "theory/bv/aig.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <utility>
 
@@ -7,6 +8,7 @@ namespace helix::bv {
 
 AigLit AigMgr::mk_var() {
     nodes_.push_back({AIG_NULL, AIG_NULL});
+    parents_.push_back(0);
     return static_cast<AigLit>(nodes_.size() + 1);
 }
 
@@ -128,6 +130,15 @@ AigLit AigMgr::mk_and(AigLit a, AigLit b) {
         pos = (pos + 1) & mask;
     }
     nodes_.push_back({a, b});
+    parents_.push_back(0);
+    if (!aig_is_const(a)) {
+        uint8_t& pc = parents_[static_cast<size_t>(aig_var(a) - 2)];
+        if (pc < 2) ++pc;
+    }
+    if (!aig_is_const(b)) {
+        uint8_t& pc = parents_[static_cast<size_t>(aig_var(b) - 2)];
+        if (pc < 2) ++pc;
+    }
     AigLit id = static_cast<AigLit>(nodes_.size() + 1);
     unique_buckets_[pos] = id;
     ++unique_count_;
@@ -165,6 +176,7 @@ AigLit AigMgr::mk_ite(AigLit c, AigLit t, AigLit e) {
 
 void AigMgr::reset() {
     nodes_.clear();
+    parents_.clear();
     unique_buckets_.clear();
     unique_count_ = 0;
 }
@@ -268,9 +280,47 @@ int32_t AigCnfEncoder::encode(AigLit root) {
         return idx < aig_to_sat_.size() && aig_to_sat_[idx] != 0;
     };
 
+    auto collect_merged_and = [&](AigLit pos_id, std::vector<AigLit>& out) {
+        out.clear();
+        const auto& root_n = mgr_.node(pos_id);
+        std::vector<AigLit> work{root_n.right, root_n.left};
+        constexpr size_t kMaxMergedAnd = 32;
+        AigLit tx, ty, tc, tt, te;
+        while (!work.empty()) {
+            AigLit cur = work.back();
+            work.pop_back();
+            if (cur == AIG_TRUE) continue;
+            if (cur == AIG_FALSE) {
+                out.assign(1, AIG_FALSE);
+                return;
+            }
+            if (!aig_is_neg(cur) && !is_encoded(cur) && mgr_.parent_count(cur) <= 1 &&
+                out.size() + work.size() + 1 < kMaxMergedAnd) {
+                const auto& cn = mgr_.node(cur);
+                if (!cn.is_input() && !match_xor(cur, tx, ty) && !match_ite(cur, tc, tt, te) &&
+                    !match_maj(cur, tc, tt, te)) {
+                    work.push_back(cn.right);
+                    work.push_back(cn.left);
+                    continue;
+                }
+            }
+            out.push_back(cur);
+        }
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        for (size_t i = 0; i + 1 < out.size(); ++i) {
+            if (aig_not(out[i]) == out[i + 1]) {
+                out.assign(1, AIG_FALSE);
+                return;
+            }
+        }
+    };
+
     if (!is_encoded(root_pos)) {
         struct Frame { AigLit pos; bool post; };
         std::vector<Frame> st;
+        std::vector<AigLit> merged_args;
+        std::vector<int32_t> merged_cl;
         st.push_back({root_pos, false});
         uint64_t steps = 0;
         while (!st.empty()) {
@@ -300,8 +350,12 @@ int32_t AigCnfEncoder::encode(AigLit root) {
                     if (!aig_is_const(t) && !is_encoded(aig_var(t))) st.push_back({aig_var(t), false});
                     if (!aig_is_const(e) && !is_encoded(aig_var(e))) st.push_back({aig_var(e), false});
                 } else {
-                    if (!aig_is_const(n.left) && !is_encoded(aig_var(n.left))) st.push_back({aig_var(n.left), false});
-                    if (!aig_is_const(n.right) && !is_encoded(aig_var(n.right))) st.push_back({aig_var(n.right), false});
+                    collect_merged_and(p, merged_args);
+                    for (AigLit arg : merged_args) {
+                        if (!aig_is_const(arg) && !is_encoded(aig_var(arg))) {
+                            st.push_back({aig_var(arg), false});
+                        }
+                    }
                 }
             } else {
                 auto lit_of = [&](AigLit a) -> int32_t {
@@ -342,12 +396,22 @@ int32_t AigCnfEncoder::encode(AigLit root) {
                     sat_.add_clause({sa, sc, -sv});
                     sat_.add_clause({sb, sc, -sv});
                 } else {
-                    int32_t sl = lit_of(n.left);
-                    int32_t sr = lit_of(n.right);
-                    // sv <-> (sl & sr)
-                    sat_.add_clause({-sv, sl});
-                    sat_.add_clause({-sv, sr});
-                    sat_.add_clause({sv, -sl, -sr});
+                    collect_merged_and(p, merged_args);
+                    if (merged_args.size() == 1 && merged_args[0] == AIG_FALSE) {
+                        sat_.add_clause({-sv});
+                    } else if (merged_args.empty()) {
+                        sat_.add_clause({sv});
+                    } else {
+                        merged_cl.clear();
+                        merged_cl.reserve(merged_args.size() + 1);
+                        merged_cl.push_back(sv);
+                        for (AigLit arg : merged_args) {
+                            int32_t sa = lit_of(arg);
+                            sat_.add_clause({-sv, sa});
+                            merged_cl.push_back(-sa);
+                        }
+                        sat_.add_clause(merged_cl);
+                    }
                 }
             }
         }
@@ -458,7 +522,11 @@ int32_t AigCnfEncoder::value3(AigLit a) const {
 }
 
 void AigCnfEncoder::clear_model_cache() const {
-    model_cache_.clear();
+    ++model_gen_;
+    if (model_gen_ >= 0x7fffffffu) {
+        model_cache_.clear();
+        model_gen_ = 1;
+    }
 }
 
 bool AigCnfEncoder::value(AigLit a) const {
@@ -466,10 +534,28 @@ bool AigCnfEncoder::value(AigLit a) const {
     if (a == AIG_FALSE) return false;
     const AigLit root_pos = aig_var(a);
     const size_t root_idx = static_cast<size_t>(root_pos - 2);
+    const uint32_t gen = model_gen_;
+    if (root_idx < model_cache_.size() && (model_cache_[root_idx] >> 1) == gen) {
+        bool b = (model_cache_[root_idx] & 1u) != 0;
+        return aig_is_neg(a) ? !b : b;
+    }
+    // O(1) fast path: encoded AIG gates have permanent Tseitin bi-implications in SAT,
+    // so a non-zero SAT model value directly determines the gate value without walking the AIG.
+    if (root_idx < aig_to_sat_.size() && aig_to_sat_[root_idx] != 0) {
+        int32_t sv_val = sat_.value(aig_to_sat_[root_idx]);
+        if (sv_val != 0) {
+            bool b = (sv_val > 0);
+            if (root_idx >= model_cache_.size()) {
+                model_cache_.resize(mgr_.num_nodes(), 0);
+            }
+            model_cache_[root_idx] = (gen << 1) | (b ? 1u : 0u);
+            return aig_is_neg(a) ? !b : b;
+        }
+    }
     if (root_idx >= model_cache_.size()) {
         model_cache_.resize(mgr_.num_nodes(), 0);
     }
-    if (model_cache_[root_idx] == 0) {
+    if ((model_cache_[root_idx] >> 1) != gen) {
         std::vector<std::pair<AigLit, bool>> st;
         st.emplace_back(root_pos, false);
         while (!st.empty()) {
@@ -477,43 +563,58 @@ bool AigCnfEncoder::value(AigLit a) const {
             st.pop_back();
             size_t idx = static_cast<size_t>(p - 2);
             if (idx >= model_cache_.size()) model_cache_.resize(mgr_.num_nodes(), 0);
-            if (model_cache_[idx] != 0) continue;
+            if ((model_cache_[idx] >> 1) == gen) continue;
+            if (idx < aig_to_sat_.size() && aig_to_sat_[idx] != 0) {
+                int32_t sv_val = sat_.value(aig_to_sat_[idx]);
+                if (sv_val != 0) {
+                    model_cache_[idx] = (gen << 1) | (sv_val > 0 ? 1u : 0u);
+                    continue;
+                }
+            }
             const auto& n = mgr_.node(p);
             if (n.is_input()) {
                 bool b = false;
                 if (idx < aig_to_sat_.size() && aig_to_sat_[idx] != 0) {
                     b = (sat_.value(aig_to_sat_[idx]) > 0);
                 }
-                model_cache_[idx] = b ? 1 : -1;
+                model_cache_[idx] = (gen << 1) | (b ? 1u : 0u);
                 continue;
             }
             if (!post) {
                 st.emplace_back(p, true);
-                if (!aig_is_const(n.left) && model_cache_[static_cast<size_t>(aig_var(n.left) - 2)] == 0) {
-                    st.emplace_back(aig_var(n.left), false);
+                if (!aig_is_const(n.left)) {
+                    size_t li = static_cast<size_t>(aig_var(n.left) - 2);
+                    if (li >= model_cache_.size() || (model_cache_[li] >> 1) != gen) {
+                        st.emplace_back(aig_var(n.left), false);
+                    }
                 }
-                if (!aig_is_const(n.right) && model_cache_[static_cast<size_t>(aig_var(n.right) - 2)] == 0) {
-                    st.emplace_back(aig_var(n.right), false);
+                if (!aig_is_const(n.right)) {
+                    size_t ri = static_cast<size_t>(aig_var(n.right) - 2);
+                    if (ri >= model_cache_.size() || (model_cache_[ri] >> 1) != gen) {
+                        st.emplace_back(aig_var(n.right), false);
+                    }
                 }
             } else {
                 auto lit_val = [&](AigLit x) -> bool {
                     if (x == AIG_TRUE) return true;
                     if (x == AIG_FALSE) return false;
-                    int8_t v = model_cache_[static_cast<size_t>(aig_var(x) - 2)];
-                    bool b = (v > 0);
+                    uint32_t entry = model_cache_[static_cast<size_t>(aig_var(x) - 2)];
+                    bool b = (entry & 1u) != 0;
                     return aig_is_neg(x) ? !b : b;
                 };
-                model_cache_[idx] = (lit_val(n.left) && lit_val(n.right)) ? 1 : -1;
+                bool res = lit_val(n.left) && lit_val(n.right);
+                model_cache_[idx] = (gen << 1) | (res ? 1u : 0u);
             }
         }
     }
-    bool b = (model_cache_[root_idx] > 0);
+    bool b = (model_cache_[root_idx] & 1u) != 0;
     return aig_is_neg(a) ? !b : b;
 }
 
 void AigCnfEncoder::reset() {
     aig_to_sat_.clear();
     model_cache_.clear();
+    model_gen_ = 1;
     true_lit_ = 0;
 }
 

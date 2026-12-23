@@ -3884,6 +3884,158 @@ static void test_bv_qfbv_perf_regressions() {
     std::cout << "[PASS] test_bv_qfbv_perf_regressions\n";
 }
 
+static void test_bv_qfabv_perf_regressions_r2() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "FAIL [test_bv_qfabv_perf_regressions_r2]: " << msg << "\n";
+            std::abort();
+        }
+    };
+    auto run_smt = [&](const std::string& smt) -> std::string {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        chk(log.errs.empty(), ("unexpected solver error: " + log.errs).c_str());
+        return out.str();
+    };
+
+    // 1. Deep binary AND chain with duplicate conjuncts inside a large let (O(N) bounded flattening + let cache)
+    {
+        std::ostringstream ss;
+        ss << "(set-option :print-success false)\n"
+           << "(set-option :produce-models true)\n"
+           << "(set-option :model-check-mode true)\n"
+           << "(set-logic QF_ABV)\n"
+           << "(declare-const arr (Array (_ BitVec 32) (_ BitVec 8)))\n"
+           << "(assert (let (";
+        for (int i = 0; i < 120; ++i) {
+            ss << "(v" << i << " (select arr (_ bv" << i << " 32))) ";
+        }
+        ss << ") ";
+        for (int i = 0; i < 120; ++i) {
+            ss << "(and (= v" << i << " (_ bv" << (i & 7) << " 8)) ";
+            if (i % 10 == 0) ss << "(and (= v0 (_ bv0 8)) ";
+        }
+        ss << "true";
+        for (int i = 0; i < 120; ++i) {
+            ss << ")";
+            if (i % 10 == 0) ss << ")";
+        }
+        ss << "))\n(check-sat)\n";
+        std::string res = run_smt(ss.str());
+        chk(res == "sat\n", ("deep let+AND chain got: " + res).c_str());
+    }
+
+    // 2. Long linear store chain jump table (SAT with model check + UNSAT conflict)
+    {
+        std::ostringstream ss;
+        ss << "(set-option :print-success false)\n"
+           << "(set-option :produce-models true)\n"
+           << "(set-option :model-check-mode true)\n"
+           << "(set-logic QF_ABV)\n"
+           << "(declare-const a0 (Array (_ BitVec 16) (_ BitVec 16)))\n"
+           << "(declare-const k (_ BitVec 16))\n";
+        for (int i = 0; i < 32; ++i) {
+            ss << "(define-const a" << (i + 1) << " (Array (_ BitVec 16) (_ BitVec 16)) "
+               << "(store a" << i << " (_ bv" << (i * 2) << " 16) (_ bv" << (100 + i) << " 16)))\n";
+        }
+        ss << "(push 1)\n"
+           << "(assert (= (select a32 (_ bv10 16)) (_ bv105 16)))\n"
+           << "(assert (= (select a32 (_ bv30 16)) (_ bv115 16)))\n"
+           << "(assert (= (select a20 (_ bv10 16)) (_ bv105 16)))\n"
+           << "(assert (= (select a32 (_ bv7 16)) (_ bv42 16)))\n"
+           << "(assert (= (select a12 (_ bv7 16)) (_ bv42 16)))\n"
+           << "(check-sat)\n"
+           << "(pop 1)\n"
+           << "(push 1)\n"
+           << "(assert (= (select a32 (_ bv10 16)) (_ bv999 16)))\n"
+           << "(check-sat)\n"
+           << "(pop 1)\n"
+           << "(push 1)\n"
+           << "(assert (= (select a32 (_ bv7 16)) (_ bv1 16)))\n"
+           << "(assert (= (select a12 (_ bv7 16)) (_ bv2 16)))\n"
+           << "(check-sat)\n"
+           << "(pop 1)\n";
+        std::string res = run_smt(ss.str());
+        chk(res == "sat\nunsat\nunsat\n", ("linear store chain jump got: " + res).c_str());
+    }
+
+    // 3. Deferred 1024-bit store payload + 1024-bit nested bvudiv O(w) abstraction lemmas + model check
+    {
+        std::ostringstream ss;
+        ss << "(set-option :print-success false)\n"
+           << "(set-option :produce-models true)\n"
+           << "(set-option :model-check-mode true)\n"
+           << "(set-logic QF_ABV)\n"
+           << "(declare-const arr (Array (_ BitVec 1024) (_ BitVec 1024)))\n"
+           << "(declare-const x (_ BitVec 1024))\n"
+           << "(declare-const y (_ BitVec 1024))\n"
+           << "(declare-const z (_ BitVec 1024))\n"
+           << "(declare-const idx (_ BitVec 1024))\n";
+        for (int i = 0; i < 40; ++i) {
+            ss << "(declare-const p" << i << " (_ BitVec 1024))\n"
+               << "(declare-const v" << i << " (_ BitVec 1024))\n";
+        }
+        ss << "(assert (let ((q (bvudiv (bvudiv (bvudiv x y) (bvudiv x z)) (bvudiv y z))))\n"
+           << "  (= q (select ";
+        for (int i = 39; i >= 0; --i) ss << "(store ";
+        ss << "arr";
+        for (int i = 0; i < 40; ++i) ss << " p" << i << " v" << i << ")";
+        ss << " idx))))\n"
+           << "(check-sat)\n";
+        std::string res = run_smt(ss.str());
+        chk(res == "sat\n", ("1024-bit deferred store + udiv got: " + res).c_str());
+    }
+
+    // 4. Exhaustive 4-bit verification of nested ITE (ITE_THEN_ITE/ITE_ELSE_ITE) + EQUAL_ITE + AIG AND merging
+    {
+        std::string smt = R"(
+            (set-option :print-success false)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-const c1 Bool)
+            (declare-const c2 Bool)
+            (declare-const a (_ BitVec 4))
+            (declare-const b (_ BitVec 4))
+            (declare-const d (_ BitVec 4))
+            (declare-const w1 (_ BitVec 64))
+            (declare-const w2 (_ BitVec 64))
+            (push 1)
+            (assert (or
+                (distinct (ite c1 (ite c1 a b) d) (ite c1 a d))
+                (distinct (ite c1 (ite c2 a d) d) (ite (and c1 c2) a d))
+                (distinct (ite c1 (ite c2 d a) d) (ite (and c1 (not c2)) a d))
+                (distinct (ite c1 a (ite c1 b d)) (ite c1 a d))
+                (distinct (ite c1 a (ite c2 a d)) (ite (or c1 c2) a d))
+                (distinct (ite c1 a (ite c2 d a)) (ite (or c1 (not c2)) a d))
+                (distinct (= (ite c1 a b) (ite c1 a d)) (or c1 (= b d)))
+                (distinct (= (ite c1 #x0 a) (ite c1 #x1 b)) (and (not c1) (= a b)))))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            ; 64-bit equality exercises multi-input positive AND-gate merging in AigCnfEncoder
+            (assert (= w1 (bvadd w2 #x0000000000000001)))
+            (assert (= (bvsub w1 #x0000000000000001) w2))
+            (assert (distinct w1 #x0000000000000000))
+            (check-sat)
+            (pop 1)
+        )";
+        std::string res = run_smt(smt);
+        chk(res == "unsat\nsat\n", ("nested ITE + merged AND got: " + res).c_str());
+    }
+
+    std::cout << "[PASS] test_bv_qfabv_perf_regressions_r2\n";
+}
+
 int run_bv_tests() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -3904,6 +4056,7 @@ int run_bv_tests() {
     test_bv_to_int_model_reconstruction();
     test_bv_qfabv_perf_regressions();
     test_bv_qfbv_perf_regressions();
+    test_bv_qfabv_perf_regressions_r2();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

@@ -242,6 +242,8 @@ bool emit_violated_udiv_lemmas(
         band(vx, bneg(vt, w)) < band(vs, vt), emit, [&]() {
             return bb.bv_uge(bb.bv_and(x, bb.bv_neg(t)), bb.bv_and(s, t));
         });
+    // Return before constructing O(w log w) barrel-shifter lemmas if cheap O(w) lemmas already fired.
+    if (added) return true;
     // UDIV13: (bvuge s (bvlshr x t))
     added |= try_emit(emitted_mask, 7,
         vs < blshr(vx, vt, w), emit, [&]() {

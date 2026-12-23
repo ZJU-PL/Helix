@@ -30,6 +30,7 @@ public:
     void assume(int32_t lit) override;
     int solve() override;
     int32_t value(int32_t lit) const override;
+    void release_model() override;
     bool failed(int32_t lit) const override;
     int simplify() override;
     int fixed(int32_t lit) const override;
@@ -49,6 +50,7 @@ public:
 
 private:
     void disconnect_prop();
+    void snapshot_model_if_live();
     void sync_lrat_clause_id();
     struct TermAdapter;
     struct PropAdapter;
@@ -62,7 +64,9 @@ private:
     bool dirty_vars_ = false;
     int32_t max_var_ = 0;
     std::vector<int32_t> pending_assumptions_;
-    std::vector<int8_t> model_snap_; // 1-indexed snapshot after SAT so add()/new_var() never invalidates value()
+    bool sat_model_live_ = false;
+    int32_t solved_max_var_ = 0;
+    std::vector<int8_t> model_snap_; // 1-indexed fallback snapshot if add()/assume() is called without release_model()
     bool lrat_enabled_ = false;
     bool lrat_concluded_ = false;
     bool lrat_dirty_id_ = false;

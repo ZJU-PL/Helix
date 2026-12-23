@@ -308,6 +308,7 @@ void BvTheory::reset() {
     opaque_id_.clear();
     emitted_lemmas_.clear();
     round_val_cache_.clear();
+    round_val_gen_ = 1;
     fresh_ctr_ = 0;
     model_opaque_vals_.clear();
     model_sls_vals_.clear();
@@ -626,8 +627,24 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         }
     } else if (name == smtlib::STORE && app->num_params() == 3) {
         Term* base = canonicalize_opaque(app->param(0), env);
-        Term* idx = resolve_arg(app->param(1));
-        Term* val = resolve_arg(app->param(2));
+        auto defer_store_arg = [&](Term* p) -> Term* {
+            if (is_opaque_sort(p->sort())) return canonicalize_opaque(p, env);
+            Term* sp = sub_if_env(p);
+            // Defer bit-blasting of constants and 0-arity BV/Bool symbols in STORE payloads
+            // until referenced by an assertion or array conflict lemma (avoids eagerly blasting
+            // thousands of unused wide store indices/values).
+            if (sp->is_constant() || sp == th_.true_term() || sp == th_.false_term()) return sp;
+            if (sp->is_application() && sp->as_app()->num_params() == 0 &&
+                sp->as_app()->function()->is_uninterpreted()) {
+                declared_consts_.insert(sp);
+                return sp;
+            }
+            if (p->sort()->is_bitvec_sort()) (void)encode_bv(p, env);
+            else (void)encode_bool(p, env);
+            return sp;
+        };
+        Term* idx = defer_store_arg(app->param(1));
+        Term* val = defer_store_arg(app->param(2));
         Term* can = (base != app->param(0) || idx != app->param(1) || val != app->param(2))
                         ? th_.term(fn, std::array<Term*, 3>{base, idx, val})
                         : t;
@@ -1149,11 +1166,38 @@ Term* BvTheory::get_or_create_select_term(Term* arr_t, Term* idx_t) {
     return st;
 }
 
+namespace {
+
+// Deterministic non-zero, non-all-ones default for unblasted 0-arity BV symbols (w >= 32)
+// so deferred store indices do not spuriously collide with SAT phase-0 / phase-1 defaults.
+inline uint64_t unblasted_bv_const_val(const FunctionSymbol* fn, uint32_t w) noexcept {
+    if (w < 32) return 0ULL;
+    uint64_t h = static_cast<uint64_t>(fn->hash_code()) * 0x9e3779b97f4a7c15ULL;
+    h ^= h >> 33;
+    h |= 1ULL;
+    if (w < 64) {
+        uint64_t mask = (1ULL << w) - 1ULL;
+        h &= mask;
+        if (h == 0ULL || h == mask) h = 3ULL;
+    }
+    return h;
+}
+
+} // namespace
+
 bool BvTheory::refine_model() {
     bool added = false;
-    round_val_cache_.clear();
+    ++round_val_gen_;
+    if (round_val_gen_ == 0) {
+        round_val_cache_.clear();
+        round_val_gen_ = 1;
+    }
+    const uint32_t rv_gen = round_val_gen_;
+    std::vector<std::vector<AigLit>> pending_emit;
 
     // Canonical deduplicated theory-lemma emitter (drops tautologies & duplicate clauses).
+    // Clauses are buffered and flushed to SAT at the end of refine_model() so the live SAT
+    // model can be queried lazily via solver_->val() without snapshotting all max_var_ variables.
     auto emit = [&](const std::vector<AigLit>& lits) -> bool {
         std::vector<AigLit> canon;
         canon.reserve(lits.size());
@@ -1170,10 +1214,18 @@ bool BvTheory::refine_model() {
             if (aig_->mk_not(canon[i]) == canon[i + 1]) return false;
         }
         if (!emitted_lemmas_.insert(canon).second) return false;
-        // Theory lemmas are globally valid tautologies -> permanent (guard = 0)!
-        enc_->assert_or(canon, 0);
+        pending_emit.push_back(std::move(canon));
         added = true;
         return true;
+    };
+    auto flush_pending = [&]() {
+        if (pending_emit.empty()) return;
+        sat_->release_model();
+        for (const auto& cl : pending_emit) {
+            // Theory lemmas are globally valid tautologies -> permanent (guard = 0)!
+            enc_->assert_or(cl, 0);
+        }
+        pending_emit.clear();
     };
 
     // 1. Union-find over opaque terms (Array and uninterpreted sorts) from TRUE equality vars
@@ -1251,14 +1303,48 @@ bool BvTheory::refine_model() {
         return uf_find(ia->second) == uf_find(ib->second);
     };
     auto get_val_key = [&](Term* p) -> const BvValKey& {
-        if (auto it = round_val_cache_.find(p); it != round_val_cache_.end()) return it->second;
-        LetEnv empty;
+        auto [it, ins] = round_val_cache_.try_emplace(p, 0u, BvValKey{});
+        if (!ins && it->second.first == rv_gen) return it->second.second;
         Sort* rs = p->sort()->real_sort();
+        auto is_uninterp_const = [](Term* x) noexcept {
+            return x->is_application() && x->as_app()->num_params() == 0 &&
+                   x->as_app()->function()->is_uninterpreted();
+        };
         BvValKey k;
-        if (rs->is_bool_sort()) k = BvValKey::make_bool(enc_->value(encode_bool(p, empty)));
-        else if (rs->is_bitvec_sort()) k = BvValKey::make_bv(bb_->eval_fast_bv(encode_bv(p, empty), *enc_));
-        else k = BvValKey::make_opaque(uf_find(opaque_id_.at(p)));
-        return round_val_cache_.emplace(p, std::move(k)).first->second;
+        if (rs->is_bool_sort()) {
+            if (p == th_.true_term()) k = BvValKey::make_bool(true);
+            else if (p == th_.false_term()) k = BvValKey::make_bool(false);
+            else if (auto bit = bool_cache_.find(p); bit != bool_cache_.end()) {
+                k = BvValKey::make_bool(enc_->value(bit->second));
+            } else if (is_uninterp_const(p)) {
+                k = BvValKey::make_bool(false);
+            } else {
+                LetEnv empty;
+                k = BvValKey::make_bool(enc_->value(encode_bool(p, empty)));
+            }
+        } else if (rs->is_bitvec_sort()) {
+            Term* q = bv_merge_.find(p);
+            if (!q) q = p;
+            if (q->is_constant()) {
+                k = BvValKey::make_bv(FastBv::from_bigint(q->as_const()->rational().numerator(), rs->bitvec_width()));
+            } else if (auto bit = bv_cache_.find(q); bit != bv_cache_.end()) {
+                k = BvValKey::make_bv(bb_->eval_fast_bv(bit->second, *enc_));
+            } else if (is_uninterp_const(q)) {
+                // Unconstrained 0-arity BV symbol not yet bit-blasted uses a deterministic distinct
+                // default (matching eval_uf) so deferred store indices avoid colliding with 0 / ~0.
+                uint32_t w = rs->bitvec_width();
+                uint64_t dv = unblasted_bv_const_val(q->as_app()->function(), w);
+                k = BvValKey::make_bv(FastBv::from_u64(dv, w));
+            } else {
+                LetEnv empty;
+                k = BvValKey::make_bv(bb_->eval_fast_bv(encode_bv(q, empty), *enc_));
+            }
+        } else {
+            k = BvValKey::make_opaque(uf_find(opaque_id_.at(p)));
+        }
+        it->second.first = rv_gen;
+        it->second.second = std::move(k);
+        return it->second.second;
     };
     auto term_equal_now = [&](Term* a, Term* b) -> bool {
         if (a == b) return true;
@@ -1310,8 +1396,13 @@ bool BvTheory::refine_model() {
 
     fun_solver_.check(ctx);
     array_solver_.check(ctx);
-    if (added) return true;
-    return refine_lazy_bv_ops(emit);
+    if (added) {
+        flush_pending();
+        return true;
+    }
+    bool lazy_added = refine_lazy_bv_ops(emit);
+    flush_pending();
+    return lazy_added;
 }
 
 namespace {
@@ -1767,6 +1858,22 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
             try_core(e, 5, !v.vb.is_zero() && v.vo > v.va, [&]() {
                 return std::vector<AigLit>{bb_->bv_eq(e.b_bits, zero), bb_->bv_ule(e.out_bits, e.a_bits)};
             });
+            // Unconditional converse of UDIV4: (a >= b) => udiv(a, b) != 0 (also holds for b == 0 since ~0 != 0).
+            try_core(e, 6, v.va >= v.vb && v.vo.is_zero(), [&]() {
+                return std::vector<AigLit>{bb_->bv_ult(e.a_bits, e.b_bits), aig_->mk_not(bb_->bv_eq(e.out_bits, zero))};
+            });
+            // Strict decrease for b >= 2 and a >= 1: (b > 1 && a != 0) => udiv(a, b) < a.
+            try_core(e, 7, v.vb > BigInt(1) && !v.va.is_zero() && v.vo >= v.va, [&]() {
+                return std::vector<AigLit>{bb_->bv_ule(e.b_bits, bb_->bv_const(BigInt(1), w)),
+                                           bb_->bv_eq(e.a_bits, zero),
+                                           bb_->bv_ult(e.out_bits, e.a_bits)};
+            });
+            // Top-bit divisor exact quotient: (b >= 2^(w-1) && a >= b) => udiv(a, b) == 1.
+            try_core(e, 8, v.vb >= half && v.va >= v.vb && !v.vo.is_one(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(e.b_bits.back()),
+                                           bb_->bv_ult(e.a_bits, e.b_bits),
+                                           bb_->bv_eq(e.out_bits, bb_->bv_const(BigInt(1), w))};
+            });
             if (e.cheap_rounds < kMaxCheapRounds && !v.vb.is_zero()) {
                 bool param_added = false;
                 auto emit_param = [&](const std::vector<AigLit>& cl) {
@@ -1776,27 +1883,23 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
                     emit_param({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
                                 bb_->bv_eq(e.out_bits, lshr_const_bits(e.a_bits, pk))});
                 } else if (v.va >= v.vb) {
-                    uint32_t p = static_cast<uint32_t>(v.va.bit_length());
                     uint32_t q = static_cast<uint32_t>(v.vb.bit_length());
-                    if (p >= q && q >= 1) {
-                        uint32_t hi_lim = p - q + 1;
-                        std::vector<AigLit> gl;
-                        for (uint32_t t = p; t < w; ++t) gl.push_back(e.a_bits[t]);
-                        gl.push_back(aig_->mk_not(e.b_bits[q - 1]));
-                        AigLit guard = AIG_NULL;
-                        for (uint32_t j = hi_lim; j < w; ++j) {
-                            if (v.vo.test_bit(j)) {
-                                if (guard == AIG_NULL) guard = mk_or_all(gl);
-                                emit_param({guard, aig_->mk_not(e.out_bits[j])});
-                            }
+                    // O(w) constant-shift sandwich: 2^(q-1) <= b < 2^q => (a >> q) <= udiv(a, b) <= (a >> (q-1)).
+                    if (q >= 2) {
+                        BigInt a_shr_qm1 = v.va >> (q - 1);
+                        if (v.vo > a_shr_qm1) {
+                            // b[q-1] == 1 => b >= 2^(q-1) => udiv(a, b) <= (a >> (q-1))
+                            emit_param({aig_->mk_not(e.b_bits[q - 1]),
+                                        bb_->bv_ule(e.out_bits, lshr_const_bits(e.a_bits, q - 1))});
                         }
-                        if (p > q && v.vo < BigInt::pow2(p - q - 1)) {
-                            std::vector<AigLit> cl;
-                            cl.push_back(bb_->bv_eq(e.b_bits, zero));
-                            cl.push_back(aig_->mk_not(e.a_bits[p - 1]));
-                            for (uint32_t t = q; t < w; ++t) cl.push_back(e.b_bits[t]);
-                            for (uint32_t t = p - q - 1; t < w; ++t) cl.push_back(e.out_bits[t]);
-                            emit_param(cl);
+                    }
+                    if (q >= 1 && q < w) {
+                        BigInt a_shr_q = v.va >> q;
+                        if (v.vo < a_shr_q) {
+                            std::vector<AigLit> hi_b;
+                            for (uint32_t t = q; t < w; ++t) hi_b.push_back(e.b_bits[t]);
+                            emit_param({bb_->bv_eq(e.b_bits, zero), mk_or_all(hi_b),
+                                        bb_->bv_ule(lshr_const_bits(e.a_bits, q), e.out_bits)});
                         }
                     }
                 }
@@ -1962,8 +2065,11 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
         }
     }
 
-    // Pass 1b: verified word-level abstraction lemmas (MUL3_IC, MUL5..MUL19, UDIV6..36, UREM7..15)
-    // Run alongside Pass 1 so violated algebraic lemmas fire immediately instead of stalling behind pow2 rounds.
+    if (added) return true;
+
+    // Pass 1b: verified word-level abstraction lemmas (MUL3_IC, MUL5..MUL19, UDIV6..36, UREM7..15).
+    // Run only after cheap Pass 1 boundary/pow2 lemmas have converged so wide ops (e.g. 1024-bit UDIV)
+    // do not eagerly construct O(w log w) barrel-shifter lemmas when simple UDIV1..4 already suffice.
     for (const auto& v : violated) {
         auto& e = lazy_bv_ops_[v.idx];
         if (e.width < 3) continue;
@@ -2037,6 +2143,7 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
     }
     Bits exact_bits = blast_lazy_bv_op(e);
     AigLit eq_lit = bb_->bv_eq(e.out_bits, exact_bits);
+    sat_->release_model();
     enc_->assert_aig(eq_lit, 0);
     e.blasted = true;
     return true;
@@ -3424,6 +3531,13 @@ Term* BvTheory::eval_uf(FunctionSymbol* fn, const std::vector<Term*>& args) {
             if (match) return rv;
         }
     }
+    if (args.empty()) {
+        Sort* rs = fn->return_sort()->real_sort();
+        if (rs->is_bitvec_sort() && rs->bitvec_width() >= 32) {
+            uint32_t w = rs->bitvec_width();
+            return mk_bv_const(BigInt(unblasted_bv_const_val(fn, w)), w);
+        }
+    }
     return default_value(fn->return_sort());
 }
 
@@ -3598,7 +3712,8 @@ Term* BvTheory::eval_array_select(Term* arr_val, Term* idx_val) {
 Term* BvTheory::eval_term_rec(Term* t, const LetEnv& env) {
     while (t->is_annotated()) t = t->as_annot()->subterm();
     if (t == th_.true_term() || t == th_.false_term() || t->is_constant()) return t;
-    const bool can_memo = env.empty() || t->free_vars().empty();
+    const bool is_zero_app = t->is_application() && t->as_app()->num_params() == 0;
+    const bool can_memo = env.empty() || is_zero_app || (env.size() <= 64 && t->free_vars().empty());
     if (can_memo) {
         if (auto mit = eval_memo_.find(t); mit != eval_memo_.end()) return mit->second;
     }
@@ -3620,7 +3735,8 @@ Term* BvTheory::eval_term_rec_uncached(Term* t, const LetEnv& env) {
         for (size_t i = 0; i < lt->variables().size(); ++i) nenv[lt->variables()[i]] = eval_term_rec(lt->values()[i], env);
         return eval_term_rec(lt->subterm(), nenv);
     }
-    if (env.empty() || t->free_vars().empty()) {
+    const bool is_zero_app = t->is_application() && t->as_app()->num_params() == 0;
+    if (env.empty() || is_zero_app || (env.size() <= 64 && t->free_vars().empty())) {
         if (auto sit = subst_map_.find(t); sit != subst_map_.end()) {
             Term* cur = sit->second;
             int guard = 0;

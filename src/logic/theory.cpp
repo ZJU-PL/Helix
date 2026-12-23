@@ -1450,12 +1450,14 @@ Term* Theory::mk_not(Term* a) {
 }
 
 Term* Theory::mk_and(std::span<Term* const> args) {
+    constexpr size_t kMaxFlatAnd = 64;
     std::vector<Term*> flat;
     flat.reserve(args.size());
     for (Term* a : args) {
         if (a == false_term_) return false_term_;
         if (a == true_term_) continue;
-        if (a->is_application() && a->as_app()->function() == and_fun_) {
+        if (a->is_application() && a->as_app()->function() == and_fun_ &&
+            flat.size() + a->as_app()->num_params() <= kMaxFlatAnd) {
             for (Term* sub : a->as_app()->parameters()) flat.push_back(sub);
         } else {
             flat.push_back(a);
@@ -1472,12 +1474,14 @@ Term* Theory::mk_and(Term* a, Term* b) {
 }
 
 Term* Theory::mk_or(std::span<Term* const> args) {
+    constexpr size_t kMaxFlatOr = 64;
     std::vector<Term*> flat;
     flat.reserve(args.size());
     for (Term* a : args) {
         if (a == true_term_) return true_term_;
         if (a == false_term_) continue;
-        if (a->is_application() && a->as_app()->function() == or_fun_) {
+        if (a->is_application() && a->as_app()->function() == or_fun_ &&
+            flat.size() + a->as_app()->num_params() <= kMaxFlatOr) {
             for (Term* sub : a->as_app()->parameters()) flat.push_back(sub);
         } else {
             flat.push_back(a);

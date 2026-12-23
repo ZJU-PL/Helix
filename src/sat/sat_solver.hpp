@@ -65,6 +65,10 @@ public:
     // Model value of literal after SAT: +1 (true), -1 (false), 0 (unassigned).
     virtual int32_t value(int32_t lit) const = 0;
 
+    // Optional hint before adding clauses for the next incremental round: tells the backend
+    // that the previous SAT model will no longer be queried, avoiding full-model snapshots.
+    virtual void release_model() {}
+
     // True if assumption literal participated in the UNSAT core after UNSAT.
     virtual bool failed(int32_t lit) const = 0;
 

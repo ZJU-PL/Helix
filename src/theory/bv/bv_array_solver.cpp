@@ -11,13 +11,15 @@ void BvArraySolver::clear() {
     select_apps_.clear();
     select_seen_.clear();
     store_apps_.clear();
-    store_seen_.clear();
+    store_map_.clear();
     const_apps_.clear();
-    const_seen_.clear();
+    const_map_.clear();
     ite_apps_.clear();
-    ite_seen_.clear();
+    ite_map_.clear();
     last_model_reads_.clear();
     ext_witness_done_.clear();
+    checked_gen_.clear();
+    check_gen_ = 1;
 }
 
 void BvArraySolver::register_select(Term* sel_t, Term* arr_t, Term* idx_t) {
@@ -27,19 +29,19 @@ void BvArraySolver::register_select(Term* sel_t, Term* arr_t, Term* idx_t) {
 }
 
 void BvArraySolver::register_store(Term* store_t, Term* base_t, Term* idx_t, Term* val_t) {
-    if (store_seen_.insert(store_t).second) {
+    if (store_map_.try_emplace(store_t, store_apps_.size()).second) {
         store_apps_.push_back({store_t, base_t, idx_t, val_t});
     }
 }
 
 void BvArraySolver::register_const(Term* const_t, Term* val_t) {
-    if (const_seen_.insert(const_t).second) {
+    if (const_map_.try_emplace(const_t, const_apps_.size()).second) {
         const_apps_.push_back({const_t, val_t});
     }
 }
 
 void BvArraySolver::register_ite(Term* ite_t, AigLit cond_lit, Term* then_t, Term* else_t) {
-    if (ite_seen_.insert(ite_t).second) {
+    if (ite_map_.try_emplace(ite_t, ite_apps_.size()).second) {
         ite_apps_.push_back({ite_t, cond_lit, then_t, else_t});
     }
 }
@@ -51,22 +53,9 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
         return;
     }
 
-    // Index registered store / const / ite nodes by term pointer.
-    std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> store_map;
-    store_map.reserve(store_apps_.size() * 2 + 1);
-    for (size_t i = 0; i < store_apps_.size(); ++i) {
-        store_map.emplace(store_apps_[i].store_term, i);
-    }
-    std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> const_map;
-    const_map.reserve(const_apps_.size() * 2 + 1);
-    for (size_t i = 0; i < const_apps_.size(); ++i) {
-        const_map.emplace(const_apps_[i].const_term, i);
-    }
-    std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> ite_map;
-    ite_map.reserve(ite_apps_.size() * 2 + 1);
-    for (size_t i = 0; i < ite_apps_.size(); ++i) {
-        ite_map.emplace(ite_apps_[i].ite_term, i);
-    }
+    const auto& store_map = store_map_;
+    const auto& const_map = const_map_;
+    const auto& ite_map = ite_map_;
 
     // Build active parent adjacency restricted to array equalities and their store/ite subterms.
     enum class ParentKind : uint8_t { STORE, ITE, EQ };
@@ -122,10 +111,129 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
         Term* elem_term;
         BvValKey idx_key;
         BvValKey elem_key;
+        int32_t start_seg = -1;
+        uint32_t start_pos = 0;
     };
+    struct ArrIdxKey {
+        Term* arr;
+        BvValKey idx;
+        bool operator==(const ArrIdxKey& o) const noexcept {
+            return arr == o.arr && idx == o.idx;
+        }
+    };
+    struct ArrIdxKeyHash {
+        size_t operator()(const ArrIdxKey& k) const noexcept {
+            uint64_t h = static_cast<uint64_t>(k.arr->id()) * 0x9e3779b97f4a7c15ULL;
+            return static_cast<size_t>(h ^ (k.idx.hash() + (h << 6) + (h >> 2)));
+        }
+    };
+    ++check_gen_;
+    if (check_gen_ == 0) {
+        checked_gen_.clear();
+        check_gen_ = 1;
+    }
+    const uint32_t cur_cgen = check_gen_;
     std::deque<Access> accesses;
-    std::unordered_set<Term*, TermPtrHash, TermPtrEq> checked_keys;
-    std::unordered_map<Term*, std::unordered_map<BvValKey, size_t, BvValKeyHash>, TermPtrHash, TermPtrEq> array_model;
+    std::unordered_map<ArrIdxKey, size_t, ArrIdxKeyHash> array_model;
+    array_model.reserve(select_apps_.size() * 2 + 16);
+    // Secondary per-array read list ONLY for arrays appearing in array equalities (for extensionality check).
+    std::unordered_map<Term*, std::vector<size_t>, TermPtrHash, TermPtrEq> eq_arr_reads;
+
+    // Identify maximal non-branching linear store segments outside `active_nodes` (O(|stores|)).
+    // Segments of length >= 8 are lazily indexed by model index value only after >= 4 hits,
+    // collapsing O(|selects| * |stores|) chain walks to O(|selects| + |stores|) while keeping
+    // 1-2 select benchmarks over huge store chains O(1).
+    struct LinearSeg {
+        std::vector<size_t> store_idxs; // bottom (pos=0) to top (pos=L-1)
+        Term* base_below = nullptr;     // store_apps_[store_idxs[0]].base_term
+        uint32_t hits = 0;
+        bool indexed = false;
+        std::unordered_map<BvValKey, std::vector<uint32_t>, BvValKeyHash> writes_by_idx;
+    };
+    std::vector<LinearSeg> linear_segs;
+    std::vector<std::pair<int32_t, uint32_t>> store_seg_pos(store_apps_.size(), {-1, 0});
+    if (store_apps_.size() >= 8) {
+        std::vector<uint32_t> child_store_cnt(store_apps_.size(), 0);
+        std::vector<int32_t> base_store_idx(store_apps_.size(), -1);
+        for (size_t i = 0; i < store_apps_.size(); ++i) {
+            if (auto bit = store_map.find(store_apps_[i].base_term); bit != store_map.end()) {
+                base_store_idx[i] = static_cast<int32_t>(bit->second);
+                ++child_store_cnt[bit->second];
+            }
+        }
+        auto is_seg_eligible = [&](size_t si) -> bool {
+            return !active_nodes.count(store_apps_[si].store_term);
+        };
+        std::vector<uint8_t> visited_st(store_apps_.size(), 0);
+        for (size_t i = 0; i < store_apps_.size(); ++i) {
+            if (visited_st[i] || !is_seg_eligible(i)) continue;
+            // Start only at segment tops (not continued upward by a unique eligible child store).
+            if (child_store_cnt[i] == 1) {
+                // Check if its single child is also eligible; if so, defer until we see that child.
+                continue;
+            }
+            std::vector<size_t> rev_chain;
+            size_t cur_si = i;
+            while (true) {
+                visited_st[cur_si] = 1;
+                rev_chain.push_back(cur_si);
+                int32_t bsi = base_store_idx[cur_si];
+                if (bsi < 0) break;
+                size_t ub = static_cast<size_t>(bsi);
+                if (visited_st[ub] || !is_seg_eligible(ub) || child_store_cnt[ub] != 1) break;
+                cur_si = ub;
+            }
+            if (rev_chain.size() >= 8) {
+                int32_t seg_id = static_cast<int32_t>(linear_segs.size());
+                LinearSeg seg;
+                seg.store_idxs.assign(rev_chain.rbegin(), rev_chain.rend());
+                seg.base_below = store_apps_[seg.store_idxs[0]].base_term;
+                for (uint32_t p = 0; p < seg.store_idxs.size(); ++p) {
+                    store_seg_pos[seg.store_idxs[p]] = {seg_id, p};
+                }
+                linear_segs.push_back(std::move(seg));
+            }
+        }
+        // Handle any eligible chains whose top happened to have child_store_cnt == 1
+        // where its unique child was ineligible (in active_nodes).
+        for (size_t i = 0; i < store_apps_.size(); ++i) {
+            if (visited_st[i] || !is_seg_eligible(i)) continue;
+            // Walk up to the highest eligible ancestor in this linear chain.
+            size_t top_si = i;
+            // Find any unvisited eligible node whose child isn't eligible via a simple check:
+            // since child_store_cnt == 1, only nodes immediately below an active_node remain.
+            std::vector<size_t> rev_chain;
+            size_t cur_si = top_si;
+            while (true) {
+                visited_st[cur_si] = 1;
+                rev_chain.push_back(cur_si);
+                int32_t bsi = base_store_idx[cur_si];
+                if (bsi < 0) break;
+                size_t ub = static_cast<size_t>(bsi);
+                if (visited_st[ub] || !is_seg_eligible(ub) || child_store_cnt[ub] != 1) break;
+                cur_si = ub;
+            }
+            if (rev_chain.size() >= 8) {
+                int32_t seg_id = static_cast<int32_t>(linear_segs.size());
+                LinearSeg seg;
+                seg.store_idxs.assign(rev_chain.rbegin(), rev_chain.rend());
+                seg.base_below = store_apps_[seg.store_idxs[0]].base_term;
+                for (uint32_t p = 0; p < seg.store_idxs.size(); ++p) {
+                    store_seg_pos[seg.store_idxs[p]] = {seg_id, p};
+                }
+                linear_segs.push_back(std::move(seg));
+            }
+        }
+    }
+
+    bool emitted_any = false;
+    auto emit_and_mark = [&](const std::vector<AigLit>& cl) {
+        if (!emitted_any) {
+            emitted_any = true;
+            last_model_reads_.clear();
+        }
+        ctx.emit(cl);
+    };
 
     // Collect minimal negated path conditions along the active model graph via BFS only on conflict.
     enum class ReasonKind : uint8_t { NONE, STORE_NEQ_IDX, LIT };
@@ -213,13 +321,22 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
     };
 
     auto add_congruence_lemma = [&](Term* arr, const Access& a1, const Access& a2) {
+        // When two accesses jumped down the same linear store segment to `base_below`,
+        // tighten the meeting point to their lowest common store node in that segment.
+        Term* meet = arr;
+        if (a1.start_seg >= 0 && a1.start_seg == a2.start_seg &&
+            linear_segs[static_cast<size_t>(a1.start_seg)].base_below == arr) {
+            uint32_t lca_pos = std::min(a1.start_pos, a2.start_pos);
+            size_t lca_si = linear_segs[static_cast<size_t>(a1.start_seg)].store_idxs[lca_pos];
+            meet = store_apps_[lca_si].store_term;
+        }
         std::vector<AigLit> cl;
         std::unordered_set<AigLit> seen;
-        collect_path_conditions(a1, arr, cl, seen);
-        collect_path_conditions(a2, arr, cl, seen);
+        collect_path_conditions(a1, meet, cl, seen);
+        collect_path_conditions(a2, meet, cl, seen);
         ctx.add_neq_reason(a1.idx_term, a2.idx_term, cl);
         cl.push_back(ctx.mk_term_eq_encoded(a1.elem_term, a2.elem_term));
-        ctx.emit(cl);
+        emit_and_mark(cl);
     };
 
     auto add_access_store_lemma = [&](const Access& acc, const StoreEntry& st) {
@@ -228,7 +345,7 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
         collect_path_conditions(acc, st.store_term, cl, seen);
         ctx.add_neq_reason(acc.idx_term, st.idx_term, cl);
         cl.push_back(ctx.mk_term_eq_encoded(acc.elem_term, st.val_term));
-        ctx.emit(cl);
+        emit_and_mark(cl);
     };
 
     auto add_access_const_lemma = [&](const Access& acc, const ConstEntry& ce) {
@@ -236,13 +353,23 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
         std::unordered_set<AigLit> seen;
         collect_path_conditions(acc, ce.const_term, cl, seen);
         cl.push_back(ctx.mk_term_eq_encoded(acc.elem_term, ce.val_term));
-        ctx.emit(cl);
+        emit_and_mark(cl);
     };
 
     auto check_access_obj = [&](Term* key_term, Term* arr_term, Term* idx_term, Term* elem_term) {
-        if (!checked_keys.insert(key_term).second) return;
+        auto [cit_g, cins_g] = checked_gen_.try_emplace(key_term, cur_cgen);
+        if (!cins_g) {
+            if (cit_g->second == cur_cgen) return;
+            cit_g->second = cur_cgen;
+        }
         size_t acc_id = accesses.size();
-        accesses.push_back({arr_term, idx_term, elem_term, ctx.val_key(idx_term), ctx.val_key(elem_term)});
+        int32_t s_seg = -1;
+        uint32_t s_pos = 0;
+        if (auto sit0 = store_map.find(arr_term); sit0 != store_map.end()) {
+            s_seg = store_seg_pos[sit0->second].first;
+            s_pos = store_seg_pos[sit0->second].second;
+        }
+        accesses.push_back({arr_term, idx_term, elem_term, ctx.val_key(idx_term), ctx.val_key(elem_term), s_seg, s_pos});
         const Access& acc = accesses[acc_id];
 
         std::vector<Term*> visit{arr_term};
@@ -251,8 +378,44 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
             Term* cur = visit.back();
             visit.pop_back();
 
-            auto& amodel = array_model[cur];
-            auto [it, inserted] = amodel.try_emplace(acc.idx_key, acc_id);
+            // Fast O(1) jump across indexed linear store segments (zero intermediate hash-table churn).
+            if (auto sit = store_map.find(cur); sit != store_map.end()) {
+                int32_t seg_id = store_seg_pos[sit->second].first;
+                if (seg_id >= 0) {
+                    LinearSeg& seg = linear_segs[static_cast<size_t>(seg_id)];
+                    uint32_t pos = store_seg_pos[sit->second].second;
+                    if (!seg.indexed && ++seg.hits == 4) {
+                        seg.indexed = true;
+                        seg.writes_by_idx.reserve(seg.store_idxs.size() * 2 + 1);
+                        for (uint32_t p = 0; p < seg.store_idxs.size(); ++p) {
+                            const StoreEntry& sse = store_apps_[seg.store_idxs[p]];
+                            seg.writes_by_idx[ctx.val_key(sse.idx_term)].push_back(p);
+                        }
+                    }
+                    if (seg.indexed) {
+                        auto wit = seg.writes_by_idx.find(acc.idx_key);
+                        if (wit != seg.writes_by_idx.end()) {
+                            const auto& positions = wit->second;
+                            auto ub = std::upper_bound(positions.begin(), positions.end(), pos);
+                            if (ub != positions.begin()) {
+                                uint32_t wpos = *std::prev(ub);
+                                const StoreEntry& st = store_apps_[seg.store_idxs[wpos]];
+                                if (ctx.val_key(st.val_term) != acc.elem_key) {
+                                    add_access_store_lemma(acc, st);
+                                    break;
+                                }
+                                // Overwritten at wpos with matching value: done with this branch.
+                                continue;
+                            }
+                        }
+                        // No store in [0..pos] writes acc.idx_key -> jump directly to base_below!
+                        visit.push_back(seg.base_below);
+                        continue;
+                    }
+                }
+            }
+
+            auto [it, inserted] = array_model.try_emplace(ArrIdxKey{cur, acc.idx_key}, acc_id);
             if (!inserted) {
                 if (it->second == acc_id) continue;
                 const Access& other = accesses[it->second];
@@ -262,7 +425,12 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                 }
                 continue;
             }
-            last_model_reads_.push_back({cur, acc.idx_term, acc.elem_term});
+            if (active_nodes.count(cur)) {
+                eq_arr_reads[cur].push_back(acc_id);
+            }
+            if (!emitted_any) {
+                last_model_reads_.push_back({cur, acc.idx_term, acc.elem_term});
+            }
 
             if (auto sit = store_map.find(cur); sit != store_map.end()) {
                 const StoreEntry& st = store_apps_[sit->second];
@@ -342,13 +510,13 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
             if (ext_witness_done_.count(pk)) continue;
             // Check whether existing read values already witness a != b.
             bool witnessed = false;
-            auto ia = array_model.find(pk.a);
-            auto ib = array_model.find(pk.b);
-            if (ia != array_model.end() && ib != array_model.end()) {
+            auto ia = eq_arr_reads.find(pk.a);
+            auto ib = eq_arr_reads.find(pk.b);
+            if (ia != eq_arr_reads.end() && ib != eq_arr_reads.end()) {
                 const auto& small = (ia->second.size() <= ib->second.size()) ? ia->second : ib->second;
-                const auto& large = (ia->second.size() <= ib->second.size()) ? ib->second : ia->second;
-                for (const auto& [ikey, aid1] : small) {
-                    if (auto jt = large.find(ikey); jt != large.end()) {
+                Term* other_arr = (ia->second.size() <= ib->second.size()) ? pk.b : pk.a;
+                for (size_t aid1 : small) {
+                    if (auto jt = array_model.find(ArrIdxKey{other_arr, accesses[aid1].idx_key}); jt != array_model.end()) {
                         if (accesses[aid1].elem_key != accesses[jt->second].elem_key) {
                             witnessed = true;
                             break;
@@ -362,7 +530,7 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
             Term* d = ctx.fresh_witness(idx_s, "@bvdiff_");
             Term* sa = ctx.get_or_create_select_term(pk.a, d);
             Term* sb = ctx.get_or_create_select_term(pk.b, d);
-            ctx.emit({el, ctx.mk_term_neq_encoded(sa, sb)});
+            emit_and_mark({el, ctx.mk_term_neq_encoded(sa, sb)});
             check_access_obj(sa, pk.a, d, sa);
             check_access_obj(sb, pk.b, d, sb);
         }

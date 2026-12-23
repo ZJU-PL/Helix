@@ -51,6 +51,7 @@ public:
     AigLit mk_ite(AigLit c, AigLit t, AigLit e);
 
     const Node& node(AigLit a) const noexcept { return nodes_[static_cast<size_t>(aig_var(a) - 2)]; }
+    uint8_t parent_count(AigLit a) const noexcept { return parents_[static_cast<size_t>(aig_var(a) - 2)]; }
     size_t num_nodes() const noexcept { return nodes_.size(); }
     void reset();
 
@@ -68,6 +69,7 @@ private:
     }
 
     std::vector<Node> nodes_;
+    std::vector<uint8_t> parents_; // saturating fan-out count (0, 1, 2+) per node
     // Compact 4-byte-slot linear-probing unique table (0 = empty; stores positive AigLit id).
     std::vector<AigLit> unique_buckets_;
     size_t unique_count_ = 0;
@@ -132,7 +134,8 @@ private:
     const AigMgr& mgr_;
     SatSolver& sat_;
     std::vector<int32_t> aig_to_sat_; // indexed by (aig_var - 2); 0 = not encoded yet
-    mutable std::vector<int8_t> model_cache_; // 0=unknown, 1=true, -1=false (indexed by aig_var - 2)
+    mutable std::vector<uint32_t> model_cache_; // (model_gen_ << 1) | val_bit (indexed by aig_var - 2)
+    mutable uint32_t model_gen_ = 1;
     int32_t true_lit_ = 0;
     LevelMode level_mode_ = LevelMode::PERMANENT;
     TerminationRequest* term_req_ = nullptr;

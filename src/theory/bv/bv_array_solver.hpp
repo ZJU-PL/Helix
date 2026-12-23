@@ -63,13 +63,15 @@ private:
     std::vector<SelectEntry> select_apps_;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> select_seen_;
     std::vector<StoreEntry> store_apps_;
-    std::unordered_set<Term*, TermPtrHash, TermPtrEq> store_seen_;
+    std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> store_map_;
     std::vector<ConstEntry> const_apps_;
-    std::unordered_set<Term*, TermPtrHash, TermPtrEq> const_seen_;
+    std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> const_map_;
     std::vector<IteEntry> ite_apps_;
-    std::unordered_set<Term*, TermPtrHash, TermPtrEq> ite_seen_;
+    std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> ite_map_;
     std::vector<ModelRead> last_model_reads_;
     std::unordered_set<TermPairKey, TermPairHash> ext_witness_done_;
+    std::unordered_map<Term*, uint32_t, TermPtrHash, TermPtrEq> checked_gen_;
+    uint32_t check_gen_ = 1;
 };
 
 } // namespace helix::bv

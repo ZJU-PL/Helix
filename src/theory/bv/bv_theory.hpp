@@ -282,7 +282,8 @@ private:
     std::vector<Term*> opaque_terms_;
     std::unordered_map<Term*, uint32_t, TermPtrHash, TermPtrEq> opaque_id_;
     std::unordered_set<std::vector<AigLit>, LitClauseHash> emitted_lemmas_;
-    std::unordered_map<Term*, BvValKey, TermPtrHash, TermPtrEq> round_val_cache_;
+    std::unordered_map<Term*, std::pair<uint32_t, BvValKey>, TermPtrHash, TermPtrEq> round_val_cache_;
+    uint32_t round_val_gen_ = 1;
     uint32_t fresh_ctr_ = 0;
     uint64_t work_steps_ = 0;
 
