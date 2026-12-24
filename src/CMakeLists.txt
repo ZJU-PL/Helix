@@ -71,6 +71,7 @@ add_library(helix_core STATIC
     opt/maxsmt.cpp
     opt/optsmt.cpp
     opt/opt_context.cpp
+    opt/opt_parse.cpp
     # proof
     proof/resolute_rules.cpp
     proof/proof_tracker.cpp

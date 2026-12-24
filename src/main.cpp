@@ -1,5 +1,6 @@
 #include "dimacs/dimacs_parser.hpp"
 #include "logic/smtlib_constants.hpp"
+#include "opt/opt_parse.hpp"
 #include "option/option_map.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
@@ -29,6 +30,8 @@ static void usage() {
         << "  -r <num>             Use a different random seed.\n"
         << "  -smt2                Parse input as SMTLIB 2 script.\n"
         << "  -d                   Parse input as DIMACS benchmark.\n"
+        << "  -wcnf                Parse input as MaxSAT WCNF benchmark.\n"
+        << "  -opb                 Parse input as Pseudo-Boolean OPB benchmark.\n"
         << "  -ddfriendly          Exit with error code indicating problems.\n"
         << "  --check-models       Enable internal model construction and assertion checking.\n"
         << "  --stats              Print statistics and phase timings to stderr on exit.\n"
@@ -39,7 +42,7 @@ int main(int argc, char** argv) {
     DefaultLogger logger;
     OptionMap options(logger, true);
 
-    enum class Mode { SMT2, DIMACS };
+    enum class Mode { SMT2, DIMACS, WCNF, OPB };
     Mode mode = Mode::SMT2;
     std::vector<std::pair<std::string, std::string>> pending_opts;
     bool ddfriendly = false;
@@ -80,6 +83,12 @@ int main(int argc, char** argv) {
             mode = Mode::SMT2;
         } else if (arg == "-d") {
             mode = Mode::DIMACS;
+        } else if (arg == "-wcnf") {
+            mode = Mode::WCNF;
+            pending_opts.emplace_back(smtlib::PRODUCE_MODELS, "true");
+        } else if (arg == "-opb") {
+            mode = Mode::OPB;
+            pending_opts.emplace_back(smtlib::PRODUCE_MODELS, "true");
         } else if (arg == "-ddfriendly") {
             ddfriendly = true;
         } else if (arg == "--check-models") {
@@ -124,6 +133,12 @@ int main(int argc, char** argv) {
     int rc = 0;
     if (mode == Mode::DIMACS) {
         DIMACSParser parser(solver, options, std::cout);
+        rc = filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
+    } else if (mode == Mode::WCNF) {
+        opt::WCNFParser parser(options, std::cout);
+        rc = filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
+    } else if (mode == Mode::OPB) {
+        opt::OPBParser parser(options, std::cout);
         rc = filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
     } else {
         SMTLIB2Parser parser(solver, options, std::cout);

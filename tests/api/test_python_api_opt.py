@@ -409,23 +409,26 @@ class TestPythonOptimizeAPI(unittest.TestCase):
     @unittest.skipUnless(HAS_Z3, "z3py not installed")
     def test_differential_maxsmt_against_z3(self):
         rng = random.Random(20261227)
-        for trial in range(25):
-            n = rng.randint(4, 7)
+        for trial in range(30):
+            n = rng.randint(4, 8)
             hx_vs = [helix.Bool(f"b{i}") for i in range(n)]
             z3_vs = [z3.Bool(f"b{i}") for i in range(n)]
             ho_m = helix.Optimize()
+            ho_r = helix.Optimize()
             ho_l = helix.Optimize()
             ho_m.set(maxsat_engine="maxres")
+            ho_r.set(maxsat_engine="rc2")
             ho_l.set(maxsat_engine="linear")
             zo = z3.Optimize()
 
             # Add random 2-SAT hard clauses.
-            for _ in range(rng.randint(2, 6)):
+            for _ in range(rng.randint(2, 7)):
                 i, j = rng.sample(range(n), 2)
                 si, sj = rng.choice([True, False]), rng.choice([True, False])
                 hc = helix.Or(hx_vs[i] if si else helix.Not(hx_vs[i]), hx_vs[j] if sj else helix.Not(hx_vs[j]))
                 zc = z3.Or(z3_vs[i] if si else z3.Not(z3_vs[i]), z3_vs[j] if sj else z3.Not(z3_vs[j]))
                 ho_m.add(hc)
+                ho_r.add(hc)
                 ho_l.add(hc)
                 zo.add(zc)
 
@@ -438,26 +441,87 @@ class TestPythonOptimizeAPI(unittest.TestCase):
                 hf = hx_vs[i] if pos else helix.Not(hx_vs[i])
                 zf = z3_vs[i] if pos else z3.Not(z3_vs[i])
                 hm = ho_m.add_soft(hf, w)
+                hr_s = ho_r.add_soft(hf, w)
                 hl = ho_l.add_soft(hf, w)
                 zh = zo.add_soft(zf, w)
 
-            rm, rl, rz = ho_m.check(), ho_l.check(), zo.check()
+            rm, rr, rl, rz = ho_m.check(), ho_r.check(), ho_l.check(), zo.check()
             self.assertEqual(str(rm), str(rz), f"MaxSMT maxres trial {trial} status mismatch")
+            self.assertEqual(str(rr), str(rz), f"MaxSMT rc2 trial {trial} status mismatch")
             self.assertEqual(str(rl), str(rz), f"MaxSMT linear trial {trial} status mismatch")
             if rz == z3.sat:
                 cm = hm.value().as_long()
+                cr = hr_s.value().as_long()
                 cl = hl.value().as_long()
                 cz = zh.value().as_long()
                 self.assertEqual(cm, cz, f"MaxSMT maxres trial {trial}: helix={cm} z3={cz}")
+                self.assertEqual(cr, cz, f"MaxSMT rc2 trial {trial}: helix={cr} z3={cz}")
                 self.assertEqual(cl, cz, f"MaxSMT linear trial {trial}: helix={cl} z3={cz}")
                 # Double-check model penalty matches optimal cost.
-                for name, o in (("maxres", ho_m), ("linear", ho_l)):
+                for name, o in (("maxres", ho_m), ("rc2", ho_r), ("linear", ho_l)):
                     m = o.model()
                     pen = sum(
                         w for (i, pos, w) in weights
                         if helix.is_true(m[hx_vs[i]]) != pos
                     )
                     self.assertEqual(pen, cz, f"MaxSMT {name} trial {trial} model penalty={pen} != {cz}")
+
+    @unittest.skipUnless(HAS_Z3, "z3py not installed")
+    def test_differential_symba_box_against_basic_and_z3(self):
+        rng = random.Random(20261228)
+        for trial in range(25):
+            hc = helix.Context()
+            is_real = (trial % 2 == 0)
+            hx_x, hx_y = (helix.Reals if is_real else helix.Ints)("x y", ctx=hc)
+            z3_x, z3_y = (z3.Reals if is_real else z3.Ints)("x y")
+            ho_s = helix.Optimize(ctx=hc)
+            ho_b = helix.Optimize(ctx=hc)
+            ho_s.set(priority="box", optsmt_engine="symba")
+            ho_b.set(priority="box", optsmt_engine="basic")
+            zo = z3.Optimize()
+            zo.set(priority="box")
+            hx_cs, z3_cs = [], []
+            for _ in range(rng.randint(2, 5)):
+                a, b = rng.randint(-3, 3), rng.randint(-3, 3)
+                if a == 0 and b == 0:
+                    a = 1
+                rhs = rng.randint(-10, 10)
+                op = rng.choice(["<=", "<", ">=", ">"] + (["!="] if is_real else []))
+                if op == "<=":
+                    hct, zct = (a * hx_x + b * hx_y <= rhs), (a * z3_x + b * z3_y <= rhs)
+                elif op == "<":
+                    hct, zct = (a * hx_x + b * hx_y < rhs), (a * z3_x + b * z3_y < rhs)
+                elif op == ">=":
+                    hct, zct = (a * hx_x + b * hx_y >= rhs), (a * z3_x + b * z3_y >= rhs)
+                elif op == ">":
+                    hct, zct = (a * hx_x + b * hx_y > rhs), (a * z3_x + b * z3_y > rhs)
+                else:
+                    hct, zct = (a * hx_x + b * hx_y != rhs), (a * z3_x + b * z3_y != rhs)
+                hx_cs.append(hct)
+                z3_cs.append(zct)
+            ho_s.add(*hx_cs)
+            ho_b.add(*hx_cs)
+            zo.add(*z3_cs)
+
+            hs, hb, dirs = [], [], []
+            for _ in range(3):
+                c1, c2 = rng.randint(-2, 2), rng.randint(-2, 2)
+                if c1 == 0 and c2 == 0:
+                    c1 = 1
+                is_max = rng.choice([True, False])
+                dirs.append(is_max)
+                hobj = c1 * hx_x + c2 * hx_y
+                hs.append(ho_s.maximize(hobj) if is_max else ho_s.minimize(hobj))
+                hb.append(ho_b.maximize(hobj) if is_max else ho_b.minimize(hobj))
+
+            rs, rb, rz = ho_s.check(), ho_b.check(), zo.check()
+            self.assertEqual(str(rs), str(rb), f"Symba trial {trial} status vs basic")
+            self.assertEqual(str(rs), str(rz), f"Symba trial {trial} status vs z3")
+            if rs == helix.sat:
+                for i in range(3):
+                    vs = _val_tuple_from_helix(ho_s.upper_values(hs[i]) if dirs[i] else ho_s.lower_values(hs[i]))
+                    vb = _val_tuple_from_helix(ho_b.upper_values(hb[i]) if dirs[i] else ho_b.lower_values(hb[i]))
+                    self.assertEqual(vs, vb, f"Symba trial {trial} obj {i}: symba={vs} basic={vb}")
 
     @unittest.skipUnless(HAS_Z3, "z3py not installed")
     def test_differential_pareto_against_z3(self):

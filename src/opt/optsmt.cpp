@@ -34,12 +34,6 @@ Term* mk_cmp(Theory& th, std::string_view op, Term* a, Term* b) {
     return th.term(th.get_function(op, s2), a, b);
 }
 
-Term* mk_bv_cmp(Theory& th, std::string_view op, Term* a, Term* b) {
-    Sort* s = a->sort();
-    Sort* s2[2] = {s, s};
-    return th.term(th.get_function(op, s2), a, b);
-}
-
 Term* eval_term(HelixSolver& s, Term* t) {
     Term* arr[1] = {t};
     auto vals = s.get_value(arr);
@@ -166,15 +160,31 @@ bool is_pure_linear_term(const Term* root) {
     return true;
 }
 
+Term* mk_bv_bit_eq(Theory& th, Term* obj, uint32_t bit_idx, bool bit_val) {
+    std::string sb = std::to_string(bit_idx);
+    std::string_view idxs[2] = {sb, sb};
+    Sort* ps[1] = {obj->sort()};
+    FunctionSymbol* ext = th.get_function_with_result(smtlib::EXTRACT, idxs, nullptr, ps);
+    Term* bit_term = th.term(ext, obj);
+    return th.mk_eq(bit_term, th.bitvec_const(BigInt(bit_val ? 1 : 0), 1));
+}
+
+// Model-guided MSB-first BitVec maximization (OBV-BS):
+// Pins each bit from MSB down to LSB using single-bit extract assumptions (zero fresh
+// w-bit comparators, zero inner push/pop, full learned-clause preservation). Whenever the
+// current satisfying model already has bit i = 1, commits that bit with no solver call.
 OptSmtResult optimize_bv_max(HelixSolver& s, Term* obj) {
     OptSmtResult res;
     Theory& th = s.theory();
     const uint32_t w = obj->sort()->bitvec_width();
-    const BigInt max_u = (BigInt(1) << w) - BigInt(1);
+    if (w == 0) {
+        res.status = LBool::UNKNOWN;
+        res.reason_unknown = "zero-width BitVec objective";
+        return res;
+    }
 
-    BigInt lo(0);
-    BigInt hi = max_u;
-    bool have_model = false;
+    BigInt cur(0);
+    BigInt hi = BigInt::pow2(w) - BigInt(1);
 
     {
         ScopedPop sc(s);
@@ -188,36 +198,46 @@ OptSmtResult optimize_bv_max(HelixSolver& s, Term* obj) {
             res.reason_unknown = opt_reason_str(s.reason_unknown());
             return res;
         }
-        if (!term_to_bigint(eval_term(s, obj), lo)) {
+        if (!term_to_bigint(eval_term(s, obj), cur)) {
             res.status = LBool::UNKNOWN;
             res.reason_unknown = "could not evaluate BitVec objective";
             return res;
         }
-        have_model = true;
         save_model(s, res);
 
-        while (lo < hi) {
-            BigInt diff = hi - lo;
-            BigInt mid = lo + ((diff + BigInt(1)) >> 1);
-            s.push(1);
-            s.assert_term(mk_bv_cmp(th, smtlib::BVUGE, obj, th.bitvec_const(mid, w)));
-            LBool mr = s.check_sat();
+        std::vector<Term*> fixed_assumps;
+        fixed_assumps.reserve(w);
+        std::vector<Term*> trial_assumps;
+        trial_assumps.reserve(w);
+
+        for (uint32_t step = w; step > 0; --step) {
+            const uint32_t bit = step - 1;
+            if (mpz_tstbit(cur.raw(), bit) != 0) {
+                // Model-guided skip: current model already witnesses bit = 1 with all higher
+                // bits pinned, so pin bit = 1 with zero solver call.
+                fixed_assumps.push_back(mk_bv_bit_eq(th, obj, bit, true));
+                continue;
+            }
+
+            Term* bit_eq_1 = mk_bv_bit_eq(th, obj, bit, true);
+            trial_assumps = fixed_assumps;
+            trial_assumps.push_back(bit_eq_1);
+            LBool mr = s.check_sat_assuming(trial_assumps);
             if (mr == LBool::SAT) {
-                BigInt mv = mid;
-                if (term_to_bigint(eval_term(s, obj), mv) && mv > lo) {
-                    lo = mv;
+                BigInt mv = cur;
+                if (term_to_bigint(eval_term(s, obj), mv) && mpz_tstbit(mv.raw(), bit) != 0) {
+                    cur = mv;
                 } else {
-                    lo = mid;
+                    cur = cur | BigInt::pow2(bit);
                 }
                 save_model(s, res);
-                s.pop(1);
+                fixed_assumps.push_back(bit_eq_1);
             } else if (mr == LBool::UNSAT) {
-                hi = mid - BigInt(1);
-                s.pop(1);
+                hi -= BigInt::pow2(bit);
+                fixed_assumps.push_back(mk_bv_bit_eq(th, obj, bit, false));
             } else {
-                s.pop(1);
                 res.status = LBool::UNKNOWN;
-                res.lower = OptValue::from_rational(Rational::value_of(lo));
+                res.lower = OptValue::from_rational(Rational::value_of(cur));
                 res.upper = OptValue::from_rational(Rational::value_of(hi));
                 res.reason_unknown = opt_reason_str(s.reason_unknown());
                 return res;
@@ -225,11 +245,9 @@ OptSmtResult optimize_bv_max(HelixSolver& s, Term* obj) {
         }
     }
 
-    if (have_model) {
-        res.status = LBool::SAT;
-        res.lower = OptValue::from_rational(Rational::value_of(lo));
-        res.upper = OptValue::from_rational(Rational::value_of(lo));
-    }
+    res.status = LBool::SAT;
+    res.lower = OptValue::from_rational(Rational::value_of(cur));
+    res.upper = OptValue::from_rational(Rational::value_of(cur));
     return res;
 }
 
@@ -685,6 +703,293 @@ OptSmtResult optimize_objective(HelixSolver& s,
         }
     }
     return raw;
+}
+
+SymbaBoxResult optimize_box_symba(HelixSolver& s,
+                                  const std::vector<BoxObjectiveSpec>& specs,
+                                  const OptSmtConfig& cfg) {
+    SymbaBoxResult out;
+    out.results.resize(specs.size());
+    if (specs.empty()) return out;
+
+    Theory& th = s.theory();
+    const size_t n = specs.size();
+
+    struct SymbaItem {
+        Term* orig = nullptr;
+        Term* max_obj = nullptr;
+        Term* proxy_var = nullptr;
+        bool is_max = true;
+        bool is_real = false;
+        bool is_int = false;
+        bool is_bv = false;
+        uint32_t bv_width = 0;
+        bool pure_lin = false;
+        bool closed = false;
+        OptValue best = OptValue::neg_inf();
+        uint32_t stagnant_steps = 0;
+    };
+
+    std::vector<SymbaItem> items(n);
+    std::vector<size_t> arith_idxs;
+    static uint64_t symba_ctr = 0;
+    for (size_t i = 0; i < n; ++i) {
+        auto& it = items[i];
+        it.orig = specs[i].term;
+        it.is_max = specs[i].is_max;
+        Sort* rs = it.orig ? it.orig->sort()->real_sort() : nullptr;
+        if (!rs || (!rs->is_int_sort() && !rs->is_real_sort() && !rs->is_bitvec_sort())) {
+            out.results[i].status = LBool::UNKNOWN;
+            out.results[i].reason_unknown = "objective must be Int, Real, or BitVec";
+            out.overall = LBool::UNKNOWN;
+            out.reason_unknown = out.results[i].reason_unknown;
+            it.closed = true;
+            continue;
+        }
+        it.is_real = rs->is_real_sort();
+        it.is_int = rs->is_int_sort();
+        it.is_bv = rs->is_bitvec_sort();
+        it.bv_width = it.is_bv ? rs->bitvec_width() : 0;
+        it.pure_lin = specs[i].pure_linear_safe && (it.is_real || it.is_int);
+        it.max_obj = it.is_max ? it.orig : mk_neg_term(th, it.orig);
+        if (it.is_real || it.is_int) {
+            if (it.pure_lin) {
+                std::string nm = "@symba_" + std::to_string(symba_ctr++);
+                it.proxy_var = th.term(th.get_or_create_fresh_aux_fun(nm, {}, rs));
+            }
+            arith_idxs.push_back(i);
+        }
+    }
+
+    auto capture_out_model = [&]() {
+        out.have_model = true;
+        capture_solver_model(s, out.const_model, out.model_string,
+                             out.func_interps, out.sort_universes, out.div_zero_interps);
+    };
+
+    auto finalize_item = [&](size_t i, LBool st, const OptValue& raw_lo, const OptValue& raw_hi,
+                             const std::string& reason = "") {
+        auto& it = items[i];
+        it.closed = true;
+        out.results[i].status = st;
+        out.results[i].reason_unknown = reason;
+        OptValue lo = adjust_result_val(raw_lo, it.is_max, it.is_bv, it.bv_width);
+        OptValue hi = adjust_result_val(raw_hi, it.is_max, it.is_bv, it.bv_width);
+        if (!it.is_max) std::swap(lo, hi);
+        out.results[i].lower = std::move(lo);
+        out.results[i].upper = std::move(hi);
+        if (st == LBool::UNKNOWN && out.overall == LBool::SAT) {
+            out.overall = LBool::UNKNOWN;
+            out.reason_unknown = reason;
+        }
+    };
+
+    auto eval_and_update = [&](size_t i, bool& improved_any) {
+        auto& it = items[i];
+        if (it.closed) return;
+        Rational rval = Rational::zero();
+        if (!term_to_rational(eval_term(s, it.max_obj), rval)) return;
+        OptValue cand = OptValue::from_rational(rval, 0);
+        if (cand > it.best) {
+            it.best = cand;
+            it.stagnant_steps = 0;
+            improved_any = true;
+        }
+    };
+
+    if (!arith_idxs.empty()) {
+        ScopedPop sc(s);
+        for (size_t i : arith_idxs) {
+            if (items[i].proxy_var) {
+                s.assert_term(th.mk_eq(items[i].proxy_var, items[i].max_obj));
+            }
+        }
+
+        // Initial check initializes EVERY arithmetic objective simultaneously!
+        LBool r0 = s.check_sat();
+        if (r0 == LBool::UNSAT) {
+            out.overall = LBool::UNSAT;
+            for (size_t i = 0; i < n; ++i) out.results[i].status = LBool::UNSAT;
+            return out;
+        }
+        if (r0 == LBool::UNKNOWN) {
+            std::string rs = opt_reason_str(s.reason_unknown());
+            out.overall = LBool::UNKNOWN;
+            out.reason_unknown = rs;
+            for (size_t i = 0; i < n; ++i) {
+                out.results[i].status = LBool::UNKNOWN;
+                out.results[i].reason_unknown = rs;
+            }
+            return out;
+        }
+
+        bool init_imp = false;
+        for (size_t i : arith_idxs) eval_and_update(i, init_imp);
+        capture_out_model();
+
+        // Cooperative Simplex vertex/ray jumps on the initial Boolean branch.
+        auto probe_simplex_on_branch = [&](size_t i) {
+            auto& it = items[i];
+            if (it.closed || !it.proxy_var || !s.has_simplex_model()) return;
+            LinVar* lv = s.linar()->find_base_var(it.proxy_var);
+            if (!lv) return;
+            auto opt_r = s.linar()->optimize_var_max(lv);
+            if (opt_r.status == LinArSolve::OptResult::UNBOUNDED) {
+                finalize_item(i, LBool::SAT, OptValue::pos_inf(), OptValue::pos_inf());
+                return;
+            }
+            if (opt_r.status == LinArSolve::OptResult::OPTIMAL) {
+                s.invalidate_model();
+                if (it.is_real) {
+                    Rational rval = opt_r.value.real();
+                    int8_t eps = opt_r.value.eps().is_negative() ? -1 : 0;
+                    OptValue cand = OptValue::from_rational(rval, eps);
+                    if (eps == 0 && s.linar()->has_active_diseqs()) {
+                        s.push(1);
+                        s.assert_term(th.mk_eq(it.proxy_var, th.constant(rval, th.real_sort())));
+                        LBool eqr = s.check_sat();
+                        s.pop(1);
+                        if (eqr == LBool::UNSAT) {
+                            cand = OptValue::from_rational(rval, -1);
+                        } else if (eqr == LBool::SAT) {
+                            if (cand > it.best) {
+                                it.best = cand;
+                                capture_out_model();
+                            }
+                            return;
+                        } else {
+                            return;
+                        }
+                    }
+                    if (cand > it.best) {
+                        it.best = cand;
+                        if (eps == 0) capture_out_model();
+                    }
+                }
+            }
+        };
+
+        for (size_t i : arith_idxs) probe_simplex_on_branch(i);
+
+        // Global-Push loop: assert OR_{i in U} strict_better(obj_i, best_i).
+        // A single UNSAT simultaneously closes EVERY remaining unclosed objective!
+        while (true) {
+            std::vector<size_t> unclosed;
+            for (size_t i : arith_idxs) {
+                if (!items[i].closed) unclosed.push_back(i);
+            }
+            if (unclosed.empty()) break;
+
+            // If any objective is non-linear or jumped too many times (e.g. wide Int range),
+            // close it exactly via `optimize_objective` on the same shared worker.
+            bool handled_fallback = false;
+            for (size_t i : unclosed) {
+                auto& it = items[i];
+                if (!it.pure_lin || it.stagnant_steps >= 4) {
+                    auto single = optimize_objective(s, it.orig, it.is_max, cfg, false, it.pure_lin);
+                    out.results[i].status = single.status;
+                    out.results[i].lower = single.lower;
+                    out.results[i].upper = single.upper;
+                    out.results[i].reason_unknown = single.reason_unknown;
+                    it.closed = true;
+                    if (single.have_model && (!out.have_model || single.status == LBool::SAT)) {
+                        out.have_model = true;
+                        out.const_model = std::move(single.const_model);
+                        out.model_string = std::move(single.model_string);
+                        out.func_interps = std::move(single.func_interps);
+                        out.sort_universes = std::move(single.sort_universes);
+                        out.div_zero_interps = std::move(single.div_zero_interps);
+                    }
+                    if (single.status == LBool::UNSAT) {
+                        out.overall = LBool::UNSAT;
+                        return out;
+                    }
+                    if (single.status == LBool::UNKNOWN && out.overall == LBool::SAT) {
+                        out.overall = LBool::UNKNOWN;
+                        out.reason_unknown = single.reason_unknown;
+                    }
+                    handled_fallback = true;
+                    break;
+                }
+            }
+            if (handled_fallback) continue;
+
+            std::vector<Term*> disj;
+            disj.reserve(unclosed.size());
+            for (size_t i : unclosed) {
+                auto& it = items[i];
+                Sort* rs = it.is_real ? th.real_sort() : th.int_sort();
+                Term* lhs = it.proxy_var ? it.proxy_var : it.max_obj;
+                std::string_view cmp_op = (it.best.eps_coeff < 0) ? smtlib::GEQ : smtlib::GT;
+                disj.push_back(mk_cmp(th, cmp_op, lhs, th.constant(it.best.finite, rs)));
+            }
+
+            s.push(1);
+            s.assert_term(disj.size() == 1 ? disj[0] : th.mk_or(disj));
+            LBool mr = s.check_sat();
+            if (mr == LBool::UNSAT) {
+                s.pop(1);
+                // Simultaneous optimality proof for ALL remaining unclosed objectives!
+                for (size_t i : unclosed) {
+                    finalize_item(i, LBool::SAT, items[i].best, items[i].best);
+                }
+                break;
+            }
+            if (mr == LBool::UNKNOWN) {
+                std::string rs = opt_reason_str(s.reason_unknown());
+                s.pop(1);
+                for (size_t i : unclosed) {
+                    finalize_item(i, LBool::UNKNOWN, items[i].best, OptValue::pos_inf(), rs);
+                }
+                break;
+            }
+
+            // SAT: update ALL unclosed objectives from this single model, then jump via Simplex.
+            bool improved_any = false;
+            for (size_t i : unclosed) {
+                OptValue prev = items[i].best;
+                eval_and_update(i, improved_any);
+                if (items[i].best == prev) ++items[i].stagnant_steps;
+            }
+            if (improved_any) capture_out_model();
+            for (size_t i : unclosed) {
+                OptValue prev = items[i].best;
+                probe_simplex_on_branch(i);
+                if (!items[i].closed && items[i].best == prev && items[i].is_int) {
+                    ++items[i].stagnant_steps;
+                }
+            }
+            s.pop(1);
+        }
+    }
+
+    // Optimize any BitVec objectives on the same shared worker using model-guided OBV.
+    for (size_t i = 0; i < n; ++i) {
+        if (items[i].closed) continue;
+        auto single = optimize_objective(s, items[i].orig, items[i].is_max, cfg, false, false);
+        out.results[i].status = single.status;
+        out.results[i].lower = single.lower;
+        out.results[i].upper = single.upper;
+        out.results[i].reason_unknown = single.reason_unknown;
+        items[i].closed = true;
+        if (single.have_model && (!out.have_model || i + 1 == n)) {
+            out.have_model = true;
+            out.const_model = std::move(single.const_model);
+            out.model_string = std::move(single.model_string);
+            out.func_interps = std::move(single.func_interps);
+            out.sort_universes = std::move(single.sort_universes);
+            out.div_zero_interps = std::move(single.div_zero_interps);
+        }
+        if (single.status == LBool::UNSAT) {
+            out.overall = LBool::UNSAT;
+            return out;
+        }
+        if (single.status == LBool::UNKNOWN && out.overall == LBool::SAT) {
+            out.overall = LBool::UNKNOWN;
+            out.reason_unknown = single.reason_unknown;
+        }
+    }
+    return out;
 }
 
 } // namespace helix::opt

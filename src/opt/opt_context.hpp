@@ -29,6 +29,8 @@ struct OptModelSnapshot {
 struct OptStats {
     uint64_t check_calls = 0;
     uint64_t solver_checks = 0;
+    uint64_t worker_builds = 0;
+    uint64_t worker_reuses = 0;
     double last_time_sec = 0.0;
 };
 
@@ -37,6 +39,7 @@ struct OptParams {
     std::string maxsat_engine = "maxres"; // "maxres" | "linear"
     std::string optsmt_engine = "basic";  // "basic" | "symba"
     uint32_t bisect_rounds = 64;
+    bool elim_quantifiers = true;
     int64_t timeout_ms = 0;
     int64_t rlimit = 0;
     int64_t random_seed = 0;
@@ -67,6 +70,7 @@ public:
     };
 
     explicit OptContext(Theory& th);
+    ~OptContext();
 
     Theory& theory() noexcept { return th_; }
     const Theory& theory() const noexcept { return th_; }
@@ -122,8 +126,11 @@ public:
                           const std::function<Sort*(Sort*)>& tr_sort);
 
 private:
-    std::unique_ptr<HelixSolver> make_worker(bool pure_linear_mode,
-                                             const std::vector<Term*>& extra_assumps);
+    struct WorkerState;
+
+    WorkerState& ensure_worker(bool pure_linear_mode, bool has_maxsmt);
+    void unwind_worker_pareto();
+    void reset_worker();
     void copy_model_from(HelixSolver& worker,
                          const std::vector<std::pair<FunctionSymbol*, Term*>>& wconsts,
                          const std::string& wmodel_str,
@@ -131,10 +138,10 @@ private:
                          const std::vector<std::pair<Sort*, std::vector<Term*>>>& wunivs,
                          const std::vector<ModelBuilder::DivZeroEntry>& wdz);
     void reset_pareto();
-    LBool execute_lex(const std::vector<Term*>& assumptions);
-    LBool execute_box(const std::vector<Term*>& assumptions);
-    LBool execute_pareto(const std::vector<Term*>& assumptions);
-    void capture_worker_unsat_core(HelixSolver& worker,
+    LBool execute_lex(WorkerState& ws, const std::vector<Term*>& assumptions);
+    LBool execute_box(WorkerState& ws, const std::vector<Term*>& assumptions);
+    LBool execute_pareto(WorkerState& ws, const std::vector<Term*>& assumptions);
+    void capture_worker_unsat_core(WorkerState& ws,
                                    const std::vector<Term*>& assumptions,
                                    bool had_assumps);
 
@@ -166,6 +173,9 @@ private:
     bool pareto_active_ = false;
     std::vector<std::vector<OptValue>> pareto_points_;
     uint64_t pareto_epoch_ = 0;
+
+    // Reusable incremental worker solver (lazily created, scope-synced with push/pop).
+    std::unique_ptr<WorkerState> worker_;
 };
 
 } // namespace helix::opt

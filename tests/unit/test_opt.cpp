@@ -4,7 +4,9 @@
 #include "logic/smtlib_constants.hpp"
 #include "logic/theory.hpp"
 #include "opt/opt_context.hpp"
+#include "opt/opt_parse.hpp"
 #include "opt/opt_value.hpp"
+#include "option/option_map.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 
@@ -544,6 +546,441 @@ static void test_nonlinear_and_smtlib2() {
     ++g_passed;
 }
 
+static void test_obv_and_worker_reuse() {
+    // OBV 128-bit bit-pattern mask max/min + mixed Array+BV fallback.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().priority = "box";
+        Term* x = mk_bv_const(th, "x128", 128);
+        BigInt mask = (BigInt::pow2(128) - BigInt(1)) ^ BigInt::pow2(127) ^ BigInt::pow2(63) ^ BigInt::pow2(0);
+        opt.add_hard(th.mk_eq(mk_bin(th, smtlib::BVAND, x, th.bitvec_const(mask, 128)), x));
+        unsigned hmax = opt.add_objective(x, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hmax) == OptValue::from_rational(Rational::value_of(mask)));
+        CHECK(eval_const_in_opt(opt, x)->as_const()->as_bigint() == mask);
+        CHECK(opt.stats().worker_builds == 1);
+
+        // Minimize with bit constraint in a pushed scope reuses the worker.
+        opt.push();
+        Term* lo_mask = BigInt::pow2(10) > BigInt(0) ? th.bitvec_const(BigInt::pow2(10), 128) : nullptr;
+        opt.add_hard(mk_bin(th, smtlib::BVUGE, x, lo_mask));
+        unsigned hmin = opt.add_objective(x, false);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_lower_value(hmin) == OptValue::from_rational(Rational::value_of(BigInt::pow2(10))));
+        CHECK(opt.stats().worker_builds == 1);
+        CHECK(opt.stats().worker_reuses >= 1);
+        opt.pop(1);
+
+        // After pop, hmax still holds and worker was still reused.
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hmax) == OptValue::from_rational(Rational::value_of(mask)));
+        CHECK(opt.stats().worker_builds == 1);
+        CHECK(opt.stats().worker_reuses >= 2);
+    }
+
+    // Mixed Array + BV objective exercises non-fast-BV (DPLLEngine) OBV path.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Sort* arr_s = th.get_array_sort(bv8, bv8);
+        Term* arr = th.term(th.declare_fun("arr", {}, arr_s));
+        Term* idx = mk_bv_const(th, "idx", 8);
+        Sort* sel_ps[2] = {arr_s, bv8};
+        Term* sel = th.term(th.get_function(smtlib::SELECT, sel_ps), arr, idx);
+        opt.add_hard(mk_bin(th, smtlib::BVULE, sel, th.bitvec_const(BigInt(200), 8)));
+        opt.add_hard(th.mk_not(th.mk_eq(sel, th.bitvec_const(BigInt(200), 8))));
+        unsigned h = opt.add_objective(sel, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(h) == OptValue::from_rational(Rational::value_of(199, 1)));
+    }
+
+    // Box multi-objective reuses a single worker across all objectives.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().priority = "box";
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "bx");
+        Term* y = mk_int_const(th, "by");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, y, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, mk_bin(th, smtlib::PLUS, x, y), th.numeral(BigInt(10), I)));
+        unsigned h1 = opt.add_objective(x, true);
+        unsigned h2 = opt.add_objective(y, true);
+        unsigned h3 = opt.add_objective(x, false);
+        unsigned h4 = opt.add_objective(y, false);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(h1) == OptValue::from_rational(Rational::value_of(10, 1)));
+        CHECK(opt.get_upper_value(h2) == OptValue::from_rational(Rational::value_of(10, 1)));
+        CHECK(opt.get_lower_value(h3) == OptValue::zero());
+        CHECK(opt.get_lower_value(h4) == OptValue::zero());
+        CHECK(opt.stats().worker_builds == 1);
+    }
+
+    // Pareto enumeration reuses a single worker and keeps its Pareto scope across check() calls.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().priority = "pareto";
+        Sort* I = th.int_sort();
+        Term* p = mk_int_const(th, "pp");
+        Term* q = mk_int_const(th, "pq");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, p, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, q, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, mk_bin(th, smtlib::PLUS, p, q), th.numeral(BigInt(3), I)));
+        opt.add_objective(p, true);
+        opt.add_objective(q, true);
+        int count = 0;
+        while (opt.optimize() == LBool::SAT) ++count;
+        CHECK(count == 4);
+        CHECK(opt.stats().worker_builds == 1);
+        CHECK(opt.stats().worker_reuses >= 4);
+    }
+
+    // Incremental push/pop switching between pure linear and MaxSmt rebuilds cleanly when needed.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "sx");
+        Term* b = mk_bool_const(th, "sb");
+        opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(5), I)));
+        unsigned hx = opt.add_objective(x, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(5, 1)));
+        CHECK(opt.stats().worker_builds == 1);
+
+        opt.push();
+        opt.add_hard(th.mk_not(b));
+        unsigned hs = opt.add_soft(b, Rational::value_of(7, 1), "g");
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hs) == OptValue::from_rational(Rational::value_of(7, 1)));
+        opt.pop(1);
+
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(5, 1)));
+    }
+
+    // set_initial_value inside push/pop rebuilds safely without leaking initial value.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "ix");
+        opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(8), I)));
+        unsigned hx = opt.add_objective(x, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        opt.push();
+        opt.set_initial_value(x, th.numeral(BigInt(3), I));
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(8, 1)));
+        opt.pop(1);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(8, 1)));
+    }
+
+    std::cout << "[PASS] test_obv_and_worker_reuse\n";
+    ++g_passed;
+}
+
+static void test_qe_named_cores_array_dt_and_parsers() {
+    // 1. LRA quantifier elimination preprocessing inside OptContext.
+    {
+        const std::string smt = R"(
+(set-logic LRA)
+(declare-const x Real)
+(assert (exists ((z Real)) (and (>= z 0.0) (<= z 3.0) (= x (+ z 2.0)))))
+(maximize x)
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-opt-lra-qe>") == 0);
+        std::string r = out.str();
+        CHECK(r.find("sat") != std::string::npos);
+        CHECK(r.find("(x 5)") != std::string::npos);
+    }
+
+    // 2. SMT-LIB2 :named assertions -> tracked unsat core under maximize.
+    {
+        const std::string smt = R"(
+(set-option :produce-unsat-cores true)
+(set-logic QF_LIA)
+(declare-const x Int)
+(declare-const y Int)
+(assert (! (<= x 5) :named p1))
+(assert (! (>= x 10) :named p2))
+(assert (! (= y 1) :named p3))
+(maximize x)
+(check-sat)
+(get-unsat-core)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-opt-named-core>") == 0);
+        std::string r = out.str();
+        CHECK(r.find("unsat") != std::string::npos);
+        CHECK(r.find("p1") != std::string::npos);
+        CHECK(r.find("p2") != std::string::npos);
+        CHECK(r.find("p3") == std::string::npos);
+    }
+
+    // 3. OptContext::evaluate_in_model for Arrays (const, store, select) and Datatypes (ctor, sel, tester).
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        Sort* I = th.int_sort();
+        Sort* arr_s = th.get_array_sort(I, I);
+        Term* x = mk_int_const(th, "ax");
+        opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(9), I)));
+        unsigned hx = opt.add_objective(x, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(9, 1)));
+
+        Sort* p_i1[1] = {I};
+        Sort* p_store[3] = {arr_s, I, I};
+        Sort* p_sel[2] = {arr_s, I};
+        FunctionSymbol* const_fn = th.get_function_with_result(smtlib::CONST_SYM, {}, arr_s, p_i1);
+        FunctionSymbol* store_fn = th.get_function(smtlib::STORE, p_store);
+        FunctionSymbol* select_fn = th.get_function(smtlib::SELECT, p_sel);
+        Term* base = th.term(const_fn, th.numeral(BigInt(7), I));
+        Term* arr1 = th.term(store_fn, base, th.numeral(BigInt(1), I), x);
+        Term* sel_hit = th.term(select_fn, arr1, th.numeral(BigInt(1), I));
+        Term* sel_miss = th.term(select_fn, arr1, th.numeral(BigInt(2), I));
+        CHECK(opt.evaluate_in_model(sel_hit)->as_const()->rational() == Rational::value_of(9, 1));
+        CHECK(opt.evaluate_in_model(sel_miss)->as_const()->rational() == Rational::value_of(7, 1));
+
+        // Datatype Pair(fst: Int, snd: Int)
+        SortSymbol* dt_sym = th.declare_datatype_symbol("OptPair", 0);
+        DataTypeConstructor ctor;
+        ctor.name = "mk-opt-pair";
+        ctor.selectors = {"op-fst", "op-snd"};
+        ctor.selector_sorts = {I, I};
+        th.register_datatype_constructors(dt_sym, {}, {ctor});
+        Sort* pair_s = th.get_sort("OptPair", {}, {});
+        Sort* p_pair1[1] = {pair_s};
+        FunctionSymbol* mk_p = th.instantiate_dt_constructor(dt_sym, 0, {});
+        FunctionSymbol* sel_fst = th.instantiate_dt_selector(dt_sym, 0, 0, {});
+        FunctionSymbol* sel_snd = th.instantiate_dt_selector(dt_sym, 0, 1, {});
+        std::string_view test_idx[1] = {"mk-opt-pair"};
+        FunctionSymbol* is_p = th.get_function_with_result(smtlib::IS, test_idx, th.bool_sort(), p_pair1);
+        Term* pv = th.term(mk_p, x, th.numeral(BigInt(42), I));
+        CHECK(opt.evaluate_in_model(th.term(sel_fst, pv))->as_const()->rational() == Rational::value_of(9, 1));
+        CHECK(opt.evaluate_in_model(th.term(sel_snd, pv))->as_const()->rational() == Rational::value_of(42, 1));
+        CHECK(opt.evaluate_in_model(th.term(is_p, pv)) == th.true_term());
+    }
+
+    // 4. WCNF parser: legacy header + modern headerless + unweighted CNF.
+    {
+        DefaultLogger log;
+        OptionMap opts(log, false);
+        opts.set(":produce-models", true);
+        std::istringstream legacy(
+            "c legacy weighted partial maxsat\n"
+            "p wcnf 3 4 100\n"
+            "100 -1 -2 0\n"
+            "3 1 0\n"
+            "5 2 0\n"
+            "4 3 0\n");
+        std::ostringstream out;
+        WCNFParser wp(opts, out);
+        CHECK(wp.parse_stream(legacy) == 0);
+        CHECK(out.str().find("o 3\n") != std::string::npos);
+        CHECK(out.str().find("s OPTIMUM FOUND\n") != std::string::npos);
+        CHECK(out.str().find("v -1 2 3 0\n") != std::string::npos);
+
+        std::istringstream modern(
+            "c modern headerless\n"
+            "h -1 -2 0\n"
+            "3 1 0\n"
+            "5 2 0\n");
+        std::ostringstream out2;
+        WCNFParser wp2(opts, out2);
+        CHECK(wp2.parse_stream(modern) == 0);
+        CHECK(out2.str().find("o 3\n") != std::string::npos);
+        CHECK(out2.str().find("s OPTIMUM FOUND\n") != std::string::npos);
+
+        std::istringstream cnf(
+            "p cnf 1 2\n"
+            "1 0\n"
+            "-1 0\n");
+        std::ostringstream out3;
+        WCNFParser wp3(opts, out3);
+        CHECK(wp3.parse_stream(cnf) == 0);
+        CHECK(out3.str().find("o 1\n") != std::string::npos);
+    }
+
+    // 5. OPB parser: min and max with negated literals and linear constraints.
+    {
+        DefaultLogger log;
+        OptionMap opts(log, false);
+        opts.set(":produce-models", true);
+        std::istringstream opb_min(
+            "* minimize 3*x1 + 5*x2 + 2*~x3 s.t. x1 + x2 >= 1, x2 + x3 <= 1\n"
+            "min: 3 x1 +5 x2 +2 ~x3 ;\n"
+            "1 x1 +1 x2 >= 1 ;\n"
+            "1 x2 +1 x3 <= 1 ;\n");
+        std::ostringstream out;
+        OPBParser op(opts, out);
+        CHECK(op.parse_stream(opb_min) == 0);
+        // Best: x1=1, x2=0, x3=1 -> 3*1 + 5*0 + 2*0 = 3
+        CHECK(out.str().find("o 3\n") != std::string::npos);
+        CHECK(out.str().find("s OPTIMUM FOUND\n") != std::string::npos);
+        CHECK(out.str().find("v x1 -x2 x3\n") != std::string::npos);
+
+        std::istringstream opb_max(
+            "max: 4 x1 7 x2 3 x3 ;\n"
+            "2 x1 3 x2 1 x3 <= 4 ;\n");
+        std::ostringstream out2;
+        OPBParser op2(opts, out2);
+        CHECK(op2.parse_stream(opb_max) == 0);
+        // Best: x2=1, x3=1 -> 10 (weight 4)
+        CHECK(out2.str().find("o 10\n") != std::string::npos);
+    }
+
+    std::cout << "[PASS] test_qe_named_cores_array_dt_and_parsers\n";
+    ++g_passed;
+}
+
+static void test_maxres_rc2_and_symba() {
+    // 1. Stratified MaxRes vs RC2 vs Linear agreement on multi-tier, overlapping & disjoint cores.
+    auto check_all_engines = [](const std::string& label, auto setup, const Rational& expected) {
+        for (const char* eng : {"maxres", "rc2", "linear"}) {
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            OptContext opt(th);
+            opt.params().maxsat_engine = eng;
+            unsigned h = setup(th, opt);
+            CHECK(opt.optimize() == LBool::SAT);
+            OptValue exp = OptValue::from_rational(expected);
+            if (!(opt.get_lower_value(h) == exp && opt.get_upper_value(h) == exp)) {
+                std::cerr << "Engine mismatch (" << label << ", " << eng << "): got "
+                          << opt.get_upper_value(h).format_smt2() << " expected "
+                          << expected.to_string() << "\n";
+                CHECK(false);
+            }
+        }
+    };
+
+    // Disjoint + multi-weight cores + forced high-weight core.
+    check_all_engines("stratified_disjoint", [](Theory& th, OptContext& opt) {
+        std::vector<Term*> xs;
+        for (int i = 0; i < 6; ++i) xs.push_back(mk_bool_const(th, "d" + std::to_string(i)));
+        opt.add_hard(th.mk_not(th.mk_and(std::vector<Term*>{xs[0], xs[1]})));
+        opt.add_hard(th.mk_not(th.mk_and(std::vector<Term*>{xs[2], xs[3]})));
+        opt.add_hard(th.mk_not(th.mk_and(std::vector<Term*>{xs[1], xs[2], xs[4]})));
+        opt.add_hard(th.mk_not(th.mk_and(std::vector<Term*>{xs[4], xs[5]})));
+        unsigned h = opt.add_soft(xs[0], Rational::value_of(10, 1));
+        opt.add_soft(xs[1], Rational::value_of(8, 1));
+        opt.add_soft(xs[2], Rational::value_of(3, 1));
+        opt.add_soft(xs[3], Rational::value_of(7, 1));
+        opt.add_soft(xs[4], Rational::value_of(5, 1));
+        opt.add_soft(xs[5], Rational::value_of(6, 1));
+        return h; // violate xs[1](8) + xs[2](3) + xs[4](5) = 16
+    }, Rational::value_of(16, 1));
+
+    // At-most-1 over 5 variables (tests Totalizer bound relaxation >= 4!).
+    check_all_engines("amo5_totalizer", [](Theory& th, OptContext& opt) {
+        std::vector<Term*> xs;
+        for (int i = 0; i < 5; ++i) xs.push_back(mk_bool_const(th, "a" + std::to_string(i)));
+        for (int i = 0; i < 5; ++i) {
+            for (int j = i + 1; j < 5; ++j) {
+                opt.add_hard(th.mk_not(th.mk_and(std::vector<Term*>{xs[i], xs[j]})));
+            }
+        }
+        unsigned h = opt.add_soft(xs[0], Rational::value_of(2, 1));
+        opt.add_soft(xs[1], Rational::value_of(4, 1));
+        opt.add_soft(xs[2], Rational::value_of(6, 1));
+        opt.add_soft(xs[3], Rational::value_of(8, 1));
+        opt.add_soft(xs[4], Rational::value_of(10, 1));
+        return h; // keep xs[4](10), violate 2+4+6+8 = 20
+    }, Rational::value_of(20, 1));
+
+    // Fractional weights in RC2 + MaxRes.
+    check_all_engines("rc2_frac", [](Theory& th, OptContext& opt) {
+        Term* a = mk_bool_const(th, "fa");
+        Term* b = mk_bool_const(th, "fb");
+        Term* c = mk_bool_const(th, "fc");
+        opt.add_hard(th.mk_not(th.mk_and(std::vector<Term*>{a, b})));
+        opt.add_hard(th.mk_not(th.mk_and(std::vector<Term*>{b, c})));
+        unsigned h = opt.add_soft(a, Rational::value_of(1, 2));
+        opt.add_soft(b, Rational::value_of(3, 4));
+        opt.add_soft(c, Rational::value_of(1, 2));
+        return h; // violate b (3/4) < a+c (1)
+    }, Rational::value_of(3, 4));
+
+    // 2. Symba vs basic on multi-objective LRA (attained, strict open, disequality, unbounded).
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().priority = "box";
+        opt.params().optsmt_engine = "symba";
+        Sort* R = th.real_sort();
+        Term* x = mk_real_const(th, "sx");
+        Term* y = mk_real_const(th, "sy");
+        Term* z = mk_real_const(th, "sz");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.constant(Rational::zero(), R)));
+        opt.add_hard(mk_bin(th, smtlib::LT, x, th.constant(Rational::value_of(5, 1), R)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, y, th.constant(Rational::value_of(4, 1), R)));
+        opt.add_hard(th.mk_not(th.mk_eq(y, th.constant(Rational::value_of(4, 1), R))));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, z, th.constant(Rational::value_of(1, 1), R)));
+        unsigned h1 = opt.add_objective(x, true);
+        unsigned h2 = opt.add_objective(y, true);
+        unsigned h3 = opt.add_objective(x, false);
+        unsigned h4 = opt.add_objective(z, true); // unbounded
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(h1) == OptValue::from_rational(Rational::value_of(5, 1), -1));
+        CHECK(opt.get_upper_value(h2) == OptValue::from_rational(Rational::value_of(4, 1), -1));
+        CHECK(opt.get_lower_value(h3) == OptValue::zero());
+        CHECK(opt.get_upper_value(h4).is_pos_inf());
+        CHECK(opt.stats().worker_builds == 1);
+    }
+
+    // 3. Symba on wide Int range + mixed BV objective.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().priority = "box";
+        opt.params().optsmt_engine = "symba";
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "ix");
+        Term* y = mk_int_const(th, "iy");
+        Term* bv = mk_bv_const(th, "ibv", 8);
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(100000), I)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, y, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, mk_bin(th, smtlib::PLUS, x, y), th.numeral(BigInt(100005), I)));
+        opt.add_hard(th.mk_not(th.mk_eq(bv, th.bitvec_const(BigInt(255), 8))));
+        unsigned hx = opt.add_objective(x, true);
+        unsigned hy = opt.add_objective(y, true);
+        unsigned hb = opt.add_objective(bv, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(100000, 1)));
+        CHECK(opt.get_upper_value(hy) == OptValue::from_rational(Rational::value_of(100005, 1)));
+        CHECK(opt.get_upper_value(hb) == OptValue::from_rational(Rational::value_of(254, 1)));
+        CHECK(opt.stats().worker_builds == 1);
+    }
+
+    std::cout << "[PASS] test_maxres_rc2_and_symba\n";
+    ++g_passed;
+}
+
 int run_opt_tests() {
     std::cout << std::unitbuf;
     g_passed = 0;
@@ -554,6 +991,9 @@ int run_opt_tests() {
     test_maxsmt_engines_and_edge_cases();
     test_priorities_scopes_and_cores();
     test_nonlinear_and_smtlib2();
+    test_obv_and_worker_reuse();
+    test_qe_named_cores_array_dt_and_parsers();
+    test_maxres_rc2_and_symba();
     std::cout << "All " << g_passed << " opt tests passed.\n";
     return 0;
 }

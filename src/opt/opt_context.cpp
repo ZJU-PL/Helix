@@ -2,6 +2,7 @@
 #include "logic/exceptions.hpp"
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
+#include "model/mbp/lra_qe.hpp"
 
 #include <chrono>
 #include <sstream>
@@ -305,6 +306,37 @@ private:
     std::unordered_map<TermVariable*, TermVariable*> var_map_;
 };
 
+bool contains_quantifier(const Term* root) {
+    if (!root) return false;
+    std::unordered_set<const Term*> vis;
+    std::vector<const Term*> stk{root};
+    while (!stk.empty()) {
+        const Term* t = stk.back();
+        stk.pop_back();
+        if (!t || !vis.insert(t).second) continue;
+        if (t->is_quantified()) return true;
+        if (t->is_annotated()) {
+            stk.push_back(t->as_annot()->subterm());
+        } else if (t->is_let()) {
+            for (Term* v : t->as_let()->values()) stk.push_back(v);
+            stk.push_back(t->as_let()->subterm());
+        } else if (t->is_application()) {
+            for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+        } else if (t->is_match()) {
+            stk.push_back(t->as_match()->data_term());
+            for (const auto& c : t->as_match()->cases()) stk.push_back(c.body);
+        }
+    }
+    return false;
+}
+
+Term* apply_lra_qe_if_needed(Theory& th, Term* f, bool enabled) {
+    if (!enabled || !contains_quantifier(f)) return f;
+    bool changed = false;
+    Term* res = mbp::eliminate_lra_quantifiers(th, f, changed);
+    return (changed && res) ? res : f;
+}
+
 std::string reason_str(ReasonUnknown r) {
     switch (r) {
         case ReasonUnknown::NONE: return "";
@@ -412,9 +444,102 @@ OptValue eval_objective_val(HelixSolver& w, const OptContext::Objective& obj) {
 
 } // namespace
 
+struct OptContext::WorkerState {
+    struct ScopeMark {
+        size_t hard_count = 0;
+        size_t tracked_count = 0;
+        size_t init_count = 0;
+        size_t tracked_undo_pos = 0;
+    };
+
+    std::unique_ptr<HelixSolver> solver;
+    OptTranslator tr;
+    OptTranslator tr_back;
+
+    // Configuration fingerprint.
+    bool pure_linear_mode = false;
+    bool has_maxsmt = false;
+    bool elim_quantifiers = true;
+    std::string logic;
+    int64_t timeout_ms = 0;
+    int64_t rlimit = 0;
+    int64_t random_seed = 0;
+
+    // Incremental sync state (lockstep with OptContext's push/pop stack).
+    size_t synced_hard_count = 0;
+    size_t synced_tracked_count = 0;
+    size_t synced_init_count = 0;
+    std::vector<ScopeMark> marks;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> tracked_set;
+    std::vector<Term*> tracked_undo;
+
+    // Persistent Pareto scope (kept open across successive check() calls for clause reuse).
+    bool pareto_blocks_active = false;
+    size_t pareto_blocked_count = 0;
+    uint64_t pareto_epoch = 0;
+    std::vector<Term*> pareto_assumps;
+
+    WorkerState(Theory& src_th, std::unique_ptr<HelixSolver> s)
+        : solver(std::move(s)),
+          tr(src_th, solver->theory()),
+          tr_back(solver->theory(), src_th) {}
+
+    bool matches_config(bool lin, bool maxsmt, const OptParams& p, size_t cur_init_size) const {
+        return pure_linear_mode == lin &&
+               has_maxsmt == maxsmt &&
+               elim_quantifiers == p.elim_quantifiers &&
+               logic == p.logic &&
+               timeout_ms == p.timeout_ms &&
+               rlimit == p.rlimit &&
+               random_seed == p.random_seed &&
+               cur_init_size >= synced_init_count;
+    }
+
+    void sync_slice(OptContext& ctx,
+                    size_t tracked_end,
+                    size_t hard_end,
+                    size_t init_end) {
+        tr.clone_declarations();
+        while (synced_tracked_count < tracked_end) {
+            const auto& [tf, tl] = ctx.tracked_[synced_tracked_count++];
+            if (tracked_set.insert(tf).second) {
+                tracked_undo.push_back(tf);
+            }
+            Term* wtf = apply_lra_qe_if_needed(solver->theory(), tr.translate_term(tf), elim_quantifiers);
+            Term* wtl = tr.translate_term(tl);
+            solver->assert_term(solver->theory().mk_implies(wtl, wtf));
+        }
+        while (synced_hard_count < hard_end) {
+            Term* hf = ctx.hard_[synced_hard_count++];
+            if (tracked_set.count(hf)) continue;
+            Term* whf = apply_lra_qe_if_needed(solver->theory(), tr.translate_term(hf), elim_quantifiers);
+            solver->assert_term(whf);
+        }
+        while (synced_init_count < init_end) {
+            const auto& [v, val] = ctx.init_vals_[synced_init_count++];
+            solver->set_initial_value(tr.translate_term(v), tr.translate_term(val));
+        }
+    }
+};
+
 OptContext::OptContext(Theory& th) : th_(th) {}
 
+OptContext::~OptContext() = default;
+
+void OptContext::unwind_worker_pareto() {
+    if (!worker_ || !worker_->pareto_blocks_active) return;
+    worker_->solver->pop(1);
+    worker_->pareto_blocks_active = false;
+    worker_->pareto_blocked_count = 0;
+    worker_->pareto_assumps.clear();
+}
+
+void OptContext::reset_worker() {
+    worker_.reset();
+}
+
 void OptContext::reset_pareto() {
+    unwind_worker_pareto();
     pareto_active_ = false;
     pareto_points_.clear();
     ++pareto_epoch_;
@@ -427,12 +552,26 @@ void OptContext::push() {
     obj_marks_.push_back(objectives_.size());
     soft_trail_marks_.push_back(soft_term_trail_.size());
     reset_pareto();
+    if (worker_) {
+        if (worker_->marks.size() + 1 != hard_marks_.size()) {
+            reset_worker();
+        } else {
+            // Flush any pending level-k assertions before pushing level k+1 so they stay in level k.
+            worker_->sync_slice(*this, tracked_.size(), hard_.size(), init_vals_.size());
+            worker_->marks.push_back({worker_->synced_hard_count,
+                                      worker_->synced_tracked_count,
+                                      worker_->synced_init_count,
+                                      worker_->tracked_undo.size()});
+            worker_->solver->push(1);
+        }
+    }
 }
 
 void OptContext::pop(uint32_t levels) {
     if (levels > hard_marks_.size()) {
         throw SMTLIBException("Cannot pop beyond optimize scope stack level 0");
     }
+    unwind_worker_pareto();
     for (uint32_t i = 0; i < levels; ++i) {
         hard_.resize(hard_marks_.back());
         hard_marks_.pop_back();
@@ -454,6 +593,22 @@ void OptContext::pop(uint32_t levels) {
                 soft_id_to_idx_.erase(objectives_.back().soft_id);
             }
             objectives_.pop_back();
+        }
+        if (worker_) {
+            if (worker_->marks.empty() || init_vals_.size() < worker_->marks.back().init_count) {
+                reset_worker();
+            } else {
+                auto mk = worker_->marks.back();
+                worker_->marks.pop_back();
+                worker_->solver->pop(1);
+                worker_->synced_hard_count = mk.hard_count;
+                worker_->synced_tracked_count = mk.tracked_count;
+                worker_->synced_init_count = mk.init_count;
+                while (worker_->tracked_undo.size() > mk.tracked_undo_pos) {
+                    worker_->tracked_set.erase(worker_->tracked_undo.back());
+                    worker_->tracked_undo.pop_back();
+                }
+            }
         }
     }
     model_.available = false;
@@ -571,49 +726,60 @@ std::vector<Term*> OptContext::get_upper_vector(unsigned idx) const {
     return objective(idx).upper.to_vector_terms(th_);
 }
 
-std::unique_ptr<HelixSolver> OptContext::make_worker(bool pure_linear_mode,
-                                                     const std::vector<Term*>& extra_assumps) {
-    auto w = std::make_unique<HelixSolver>();
-    w->set_option(":print-success", false);
-    w->set_option(":produce-models", true);
-    w->set_option(":produce-assertions", true);
-    w->set_option(":produce-unsat-assumptions", true);
-    if (params_.timeout_ms > 0) w->set_option(":timeout", params_.timeout_ms);
-    if (params_.rlimit > 0) w->set_option(":reproducible-resource-limit", params_.rlimit);
-    if (params_.random_seed != 0) w->set_option(":random-seed", params_.random_seed);
-    if (pure_linear_mode) {
-        w->set_option(":diff-logic-fast", false);
-        w->set_option(":core-preproc", false);
+OptContext::WorkerState& OptContext::ensure_worker(bool pure_linear_mode, bool has_maxsmt) {
+    if (worker_ && worker_->matches_config(pure_linear_mode, has_maxsmt, params_, init_vals_.size()) &&
+        worker_->marks.size() == hard_marks_.size() &&
+        worker_->synced_hard_count <= hard_.size() &&
+        worker_->synced_tracked_count <= tracked_.size()) {
+        ++stats_.worker_reuses;
+        worker_->sync_slice(*this, tracked_.size(), hard_.size(), init_vals_.size());
+        return *worker_;
     }
-    bool has_maxsmt = false;
-    for (const auto& o : objectives_) {
-        if (o.kind == ObjKind::MaxSmt) { has_maxsmt = true; break; }
+
+    auto s = std::make_unique<HelixSolver>();
+    s->set_option(":print-success", false);
+    s->set_option(":produce-models", true);
+    s->set_option(":produce-assertions", true);
+    s->set_option(":produce-unsat-assumptions", true);
+    if (params_.timeout_ms > 0) s->set_option(":timeout", params_.timeout_ms);
+    if (params_.rlimit > 0) s->set_option(":reproducible-resource-limit", params_.rlimit);
+    if (params_.random_seed != 0) s->set_option(":random-seed", params_.random_seed);
+    if (pure_linear_mode) {
+        s->set_option(":diff-logic-fast", false);
+        s->set_option(":core-preproc", false);
     }
     if (!params_.logic.empty() && !has_maxsmt) {
-        w->set_logic(params_.logic);
+        s->set_logic(params_.logic);
     } else {
-        w->theory().set_logic(Logics::all_logic());
+        s->theory().set_logic(Logics::all_logic());
     }
-    OptTranslator tr(th_, w->theory());
-    tr.clone_declarations();
 
-    // Build set of tracked formulas so we assert tracked implications for unsat core extraction.
-    std::unordered_set<Term*, TermPtrHash, TermPtrEq> tracked_set;
-    for (const auto& [tf, tl] : tracked_) {
-        tracked_set.insert(tf);
-        Term* wtf = tr.translate_term(tf);
-        Term* wtl = tr.translate_term(tl);
-        w->assert_term(w->theory().mk_implies(wtl, wtf));
+    worker_ = std::make_unique<WorkerState>(th_, std::move(s));
+    worker_->pure_linear_mode = pure_linear_mode;
+    worker_->has_maxsmt = has_maxsmt;
+    worker_->elim_quantifiers = params_.elim_quantifiers;
+    worker_->logic = params_.logic;
+    worker_->timeout_ms = params_.timeout_ms;
+    worker_->rlimit = params_.rlimit;
+    worker_->random_seed = params_.random_seed;
+    ++stats_.worker_builds;
+
+    // Mirror existing push/pop scopes so future pop() stays in lockstep.
+    const size_t n_scopes = hard_marks_.size();
+    for (size_t lvl = 0; lvl <= n_scopes; ++lvl) {
+        size_t h_end = (lvl < n_scopes) ? hard_marks_[lvl] : hard_.size();
+        size_t t_end = (lvl < n_scopes) ? tracked_marks_[lvl] : tracked_.size();
+        size_t i_end = (lvl < n_scopes) ? init_marks_[lvl] : init_vals_.size();
+        worker_->sync_slice(*this, t_end, h_end, i_end);
+        if (lvl < n_scopes) {
+            worker_->marks.push_back({worker_->synced_hard_count,
+                                      worker_->synced_tracked_count,
+                                      worker_->synced_init_count,
+                                      worker_->tracked_undo.size()});
+            worker_->solver->push(1);
+        }
     }
-    for (Term* hf : hard_) {
-        if (tracked_set.count(hf)) continue;
-        w->assert_term(tr.translate_term(hf));
-    }
-    for (const auto& [v, val] : init_vals_) {
-        w->set_initial_value(tr.translate_term(v), tr.translate_term(val));
-    }
-    (void)extra_assumps;
-    return w;
+    return *worker_;
 }
 
 void OptContext::copy_model_from(HelixSolver& worker,
@@ -663,16 +829,15 @@ void OptContext::copy_model_from(HelixSolver& worker,
     }
 }
 
-void OptContext::capture_worker_unsat_core(HelixSolver& worker,
+void OptContext::capture_worker_unsat_core(WorkerState& ws,
                                            const std::vector<Term*>& assumptions,
                                            bool had_assumps) {
     unsat_core_.clear();
     if (!had_assumps && tracked_.empty()) return;
-    OptTranslator tr_back(worker.theory(), th_);
-    std::vector<Term*> raw = worker.get_unsat_assumptions();
+    std::vector<Term*> raw = ws.solver->get_unsat_assumptions();
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
     for (Term* a : raw) {
-        Term* ta = tr_back.translate_term(a);
+        Term* ta = ws.tr_back.translate_term(a);
         if (seen.insert(ta).second) unsat_core_.push_back(ta);
     }
     (void)assumptions;
@@ -684,26 +849,53 @@ LBool OptContext::optimize(const std::vector<Term*>& assumptions) {
     unsat_core_.clear();
     reason_unknown_.clear();
 
-    // First verify base satisfiability (and extract exact unsat core if UNSAT!).
+    bool has_maxsmt = false;
+    bool any_lin = false;
+    bool any_quant_hard = false;
+    if (params_.elim_quantifiers) {
+        for (Term* hf : hard_) {
+            if (contains_quantifier(hf)) { any_quant_hard = true; break; }
+        }
+    }
+    std::vector<Term*> all_hard = hard_;
+    all_hard.insert(all_hard.end(), assumptions.begin(), assumptions.end());
+    for (const auto& obj : objectives_) {
+        if (obj.kind == ObjKind::MaxSmt) {
+            has_maxsmt = true;
+        } else if (params_.priority != "pareto" &&
+                   (is_pure_linear_problem(all_hard, obj.term) || any_quant_hard)) {
+            any_lin = true;
+        }
+    }
+
+    WorkerState& ws = ensure_worker(any_lin, has_maxsmt);
+    const bool reusing_pareto = (params_.priority == "pareto" &&
+                                 pareto_active_ &&
+                                 ws.pareto_blocks_active &&
+                                 ws.pareto_epoch == pareto_epoch_ &&
+                                 ws.pareto_assumps == assumptions);
+    if (!reusing_pareto) {
+        unwind_worker_pareto();
+    }
+
+    // First verify base satisfiability (and extract exact unsat core if UNSAT!) on the SAME worker.
     const bool need_assumps = !assumptions.empty() || !tracked_.empty();
-    if (!pareto_active_ || params_.priority != "pareto") {
+    if (!reusing_pareto) {
         model_.available = false;
-        auto w0 = make_worker(false, assumptions);
-        OptTranslator tr(th_, w0->theory());
         std::vector<Term*> all_a;
         all_a.reserve(tracked_.size() + assumptions.size());
-        for (const auto& [_, tl] : tracked_) all_a.push_back(tr.translate_term(tl));
-        for (Term* a : assumptions) all_a.push_back(tr.translate_term(a));
+        for (const auto& [_, tl] : tracked_) all_a.push_back(ws.tr.translate_term(tl));
+        for (Term* a : assumptions) all_a.push_back(ws.tr.translate_term(a));
         ++stats_.solver_checks;
-        LBool r0 = all_a.empty() ? w0->check_sat() : w0->check_sat_assuming(all_a);
+        LBool r0 = all_a.empty() ? ws.solver->check_sat() : ws.solver->check_sat_assuming(all_a);
         if (r0 == LBool::UNSAT) {
-            capture_worker_unsat_core(*w0, assumptions, need_assumps);
+            capture_worker_unsat_core(ws, assumptions, need_assumps);
             last_result_ = LBool::UNSAT;
             stats_.last_time_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             return LBool::UNSAT;
         }
         if (r0 == LBool::UNKNOWN) {
-            reason_unknown_ = reason_str(w0->reason_unknown());
+            reason_unknown_ = reason_str(ws.solver->reason_unknown());
             last_result_ = LBool::UNKNOWN;
             stats_.last_time_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             return LBool::UNKNOWN;
@@ -714,8 +906,8 @@ LBool OptContext::optimize(const std::vector<Term*>& assumptions) {
             std::vector<ModelBuilder::FuncInterpData> wfis;
             std::vector<std::pair<Sort*, std::vector<Term*>>> wunivs;
             std::vector<ModelBuilder::DivZeroEntry> wdz;
-            capture_solver_model(*w0, wc, wm, wfis, wunivs, wdz);
-            copy_model_from(*w0, wc, wm, wfis, wunivs, wdz);
+            capture_solver_model(*ws.solver, wc, wm, wfis, wunivs, wdz);
+            copy_model_from(*ws.solver, wc, wm, wfis, wunivs, wdz);
             last_result_ = LBool::SAT;
             stats_.last_time_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             return LBool::SAT;
@@ -724,32 +916,28 @@ LBool OptContext::optimize(const std::vector<Term*>& assumptions) {
 
     LBool res = LBool::UNKNOWN;
     if (params_.priority == "box") {
-        res = execute_box(assumptions);
+        res = execute_box(ws, assumptions);
     } else if (params_.priority == "pareto") {
-        res = execute_pareto(assumptions);
+        res = execute_pareto(ws, assumptions);
     } else {
-        res = execute_lex(assumptions);
+        res = execute_lex(ws, assumptions);
     }
     last_result_ = res;
     stats_.last_time_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return res;
 }
 
-LBool OptContext::execute_lex(const std::vector<Term*>& assumptions) {
-    // Work on a fresh solver carrying all hard constraints, tracked labels asserted, and assumptions.
-    bool any_lin = false;
-    std::vector<Term*> all_hard = hard_;
-    all_hard.insert(all_hard.end(), assumptions.begin(), assumptions.end());
-    for (const auto& obj : objectives_) {
-        if (obj.kind != ObjKind::MaxSmt && is_pure_linear_problem(all_hard, obj.term)) {
-            any_lin = true;
-        }
-    }
+LBool OptContext::execute_lex(WorkerState& ws, const std::vector<Term*>& assumptions) {
+    struct ScopedWorkerPop {
+        HelixSolver& s;
+        explicit ScopedWorkerPop(HelixSolver& solver) : s(solver) { s.push(1); }
+        ~ScopedWorkerPop() { s.pop(1); }
+    };
 
-    auto w = make_worker(any_lin, assumptions);
-    OptTranslator tr(th_, w->theory());
-    for (const auto& [_, tl] : tracked_) w->assert_term(tr.translate_term(tl));
-    for (Term* a : assumptions) w->assert_term(tr.translate_term(a));
+    HelixSolver& w = *ws.solver;
+    ScopedWorkerPop sc(w);
+    for (const auto& [_, tl] : tracked_) w.assert_term(ws.tr.translate_term(tl));
+    for (Term* a : assumptions) w.assert_term(ws.tr.translate_term(a));
 
     OptSmtConfig cfg;
     cfg.bisect_rounds = params_.bisect_rounds;
@@ -766,24 +954,24 @@ LBool OptContext::execute_lex(const std::vector<Term*>& assumptions) {
         if (obj.kind == ObjKind::MaxSmt) {
             std::vector<SoftConstraint> wsofts;
             wsofts.reserve(obj.softs.size());
-            for (const auto& sc : obj.softs) {
-                wsofts.push_back({tr.translate_term(sc.formula), sc.weight});
+            for (const auto& sc_item : obj.softs) {
+                wsofts.push_back({ws.tr.translate_term(sc_item.formula), sc_item.weight});
             }
-            auto mr = solve_maxsmt(*w, wsofts, params_.maxsat_engine, !is_last);
+            auto mr = solve_maxsmt(w, wsofts, params_.maxsat_engine, !is_last);
             obj.lower = mr.lower;
             obj.upper = mr.upper;
             if (mr.status == LBool::UNSAT) {
                 return LBool::UNSAT;
             }
             if (mr.status == LBool::SAT) {
-                copy_model_from(*w, mr.const_model, mr.model_string,
+                copy_model_from(w, mr.const_model, mr.model_string,
                                 mr.func_interps, mr.sort_universes, mr.div_zero_interps);
                 have_any_model = true;
             } else {
                 overall = LBool::UNKNOWN;
                 reason_unknown_ = mr.reason_unknown;
                 if (!mr.const_model.empty()) {
-                    copy_model_from(*w, mr.const_model, mr.model_string,
+                    copy_model_from(w, mr.const_model, mr.model_string,
                                     mr.func_interps, mr.sort_universes, mr.div_zero_interps);
                     have_any_model = true;
                 }
@@ -792,9 +980,9 @@ LBool OptContext::execute_lex(const std::vector<Term*>& assumptions) {
             continue;
         }
 
-        Term* wobj = tr.translate_term(obj.term);
-        bool pure_lin = is_pure_linear_problem(w->get_assertions(), wobj);
-        auto or_res = optimize_objective(*w, wobj, obj.kind == ObjKind::Maximize, cfg, !is_last, pure_lin);
+        Term* wobj = ws.tr.translate_term(obj.term);
+        bool pure_lin = is_pure_linear_problem(w.get_assertions(), wobj);
+        auto or_res = optimize_objective(w, wobj, obj.kind == ObjKind::Maximize, cfg, !is_last, pure_lin);
         obj.lower = or_res.lower;
         obj.upper = or_res.upper;
 
@@ -802,10 +990,8 @@ LBool OptContext::execute_lex(const std::vector<Term*>& assumptions) {
             return LBool::UNSAT;
         }
         if (or_res.have_model) {
-            // Preserve valid witness model (especially if a prior objective was open-bounded
-            // and this one is unbounded, or this one hit bisection limit).
             if (or_res.status == LBool::SAT || !have_any_model) {
-                copy_model_from(*w, or_res.const_model, or_res.model_string,
+                copy_model_from(w, or_res.const_model, or_res.model_string,
                                 or_res.func_interps, or_res.sort_universes, or_res.div_zero_interps);
                 have_any_model = true;
             }
@@ -819,37 +1005,101 @@ LBool OptContext::execute_lex(const std::vector<Term*>& assumptions) {
     return overall;
 }
 
-LBool OptContext::execute_box(const std::vector<Term*>& assumptions) {
+LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumptions) {
+    struct ScopedWorkerPop {
+        HelixSolver& s;
+        explicit ScopedWorkerPop(HelixSolver& solver) : s(solver) { s.push(1); }
+        ~ScopedWorkerPop() { s.pop(1); }
+    };
+
+    HelixSolver& w = *ws.solver;
+    ScopedWorkerPop base_sc(w);
+    for (const auto& [_, tl] : tracked_) w.assert_term(ws.tr.translate_term(tl));
+    for (Term* a : assumptions) w.assert_term(ws.tr.translate_term(a));
+
     OptSmtConfig cfg;
     cfg.bisect_rounds = params_.bisect_rounds;
     cfg.engine = params_.optsmt_engine;
 
     bool have_model = false;
     LBool overall = LBool::SAT;
-    std::vector<Term*> all_hard = hard_;
-    all_hard.insert(all_hard.end(), assumptions.begin(), assumptions.end());
+
+    // Symba-style cooperative solving for non-MaxSMT box objectives on the shared worker.
+    if (params_.optsmt_engine == "symba") {
+        std::vector<BoxObjectiveSpec> specs;
+        std::vector<size_t> spec_to_obj;
+        auto base_asserts = w.get_assertions();
+        for (size_t i = 0; i < objectives_.size(); ++i) {
+            const auto& obj = objectives_[i];
+            if (obj.kind == ObjKind::MaxSmt) continue;
+            Term* wobj = ws.tr.translate_term(obj.term);
+            bool pure_lin = is_pure_linear_problem(base_asserts, wobj);
+            specs.push_back({wobj, obj.kind == ObjKind::Maximize, pure_lin});
+            spec_to_obj.push_back(i);
+        }
+        if (specs.size() >= 2) {
+            ++stats_.solver_checks;
+            auto sr = optimize_box_symba(w, specs, cfg);
+            for (size_t k = 0; k < spec_to_obj.size(); ++k) {
+                auto& obj = objectives_[spec_to_obj[k]];
+                obj.lower = sr.results[k].lower;
+                obj.upper = sr.results[k].upper;
+            }
+            if (sr.have_model) {
+                copy_model_from(w, sr.const_model, sr.model_string,
+                                sr.func_interps, sr.sort_universes, sr.div_zero_interps);
+                have_model = true;
+            }
+            if (sr.overall == LBool::UNSAT) return LBool::UNSAT;
+            if (sr.overall == LBool::UNKNOWN) {
+                overall = LBool::UNKNOWN;
+                reason_unknown_ = sr.reason_unknown;
+            }
+            // Solve any remaining MaxSmt objectives on the same shared worker.
+            for (size_t i = 0; i < objectives_.size(); ++i) {
+                auto& obj = objectives_[i];
+                if (obj.kind != ObjKind::MaxSmt) continue;
+                ScopedWorkerPop obj_sc(w);
+                ++stats_.solver_checks;
+                std::vector<SoftConstraint> wsofts;
+                wsofts.reserve(obj.softs.size());
+                for (const auto& sc_item : obj.softs) {
+                    wsofts.push_back({ws.tr.translate_term(sc_item.formula), sc_item.weight});
+                }
+                auto mr = solve_maxsmt(w, wsofts, params_.maxsat_engine, false);
+                obj.lower = mr.lower;
+                obj.upper = mr.upper;
+                if (mr.status == LBool::UNSAT) return LBool::UNSAT;
+                if (mr.status == LBool::SAT && !have_model) {
+                    copy_model_from(w, mr.const_model, mr.model_string,
+                                    mr.func_interps, mr.sort_universes, mr.div_zero_interps);
+                    have_model = true;
+                } else if (mr.status == LBool::UNKNOWN) {
+                    overall = LBool::UNKNOWN;
+                    reason_unknown_ = mr.reason_unknown;
+                }
+            }
+            return overall;
+        }
+    }
 
     for (size_t i = 0; i < objectives_.size(); ++i) {
         auto& obj = objectives_[i];
-        bool pure_lin = (obj.kind != ObjKind::MaxSmt) && is_pure_linear_problem(all_hard, obj.term);
-        auto w = make_worker(pure_lin, assumptions);
-        OptTranslator tr(th_, w->theory());
-        for (const auto& [_, tl] : tracked_) w->assert_term(tr.translate_term(tl));
-        for (Term* a : assumptions) w->assert_term(tr.translate_term(a));
+        ScopedWorkerPop obj_sc(w);
         ++stats_.solver_checks;
 
         if (obj.kind == ObjKind::MaxSmt) {
             std::vector<SoftConstraint> wsofts;
             wsofts.reserve(obj.softs.size());
-            for (const auto& sc : obj.softs) {
-                wsofts.push_back({tr.translate_term(sc.formula), sc.weight});
+            for (const auto& sc_item : obj.softs) {
+                wsofts.push_back({ws.tr.translate_term(sc_item.formula), sc_item.weight});
             }
-            auto mr = solve_maxsmt(*w, wsofts, params_.maxsat_engine, false);
+            auto mr = solve_maxsmt(w, wsofts, params_.maxsat_engine, false);
             obj.lower = mr.lower;
             obj.upper = mr.upper;
             if (mr.status == LBool::UNSAT) return LBool::UNSAT;
             if (mr.status == LBool::SAT && !have_model) {
-                copy_model_from(*w, mr.const_model, mr.model_string,
+                copy_model_from(w, mr.const_model, mr.model_string,
                                 mr.func_interps, mr.sort_universes, mr.div_zero_interps);
                 have_model = true;
             } else if (mr.status == LBool::UNKNOWN) {
@@ -859,13 +1109,14 @@ LBool OptContext::execute_box(const std::vector<Term*>& assumptions) {
             continue;
         }
 
-        Term* wobj = tr.translate_term(obj.term);
-        auto or_res = optimize_objective(*w, wobj, obj.kind == ObjKind::Maximize, cfg, false, pure_lin);
+        Term* wobj = ws.tr.translate_term(obj.term);
+        bool pure_lin = is_pure_linear_problem(w.get_assertions(), wobj);
+        auto or_res = optimize_objective(w, wobj, obj.kind == ObjKind::Maximize, cfg, false, pure_lin);
         obj.lower = or_res.lower;
         obj.upper = or_res.upper;
         if (or_res.status == LBool::UNSAT) return LBool::UNSAT;
         if (or_res.have_model && (!have_model || i + 1 == objectives_.size())) {
-            copy_model_from(*w, or_res.const_model, or_res.model_string,
+            copy_model_from(w, or_res.const_model, or_res.model_string,
                             or_res.func_interps, or_res.sort_universes, or_res.div_zero_interps);
             have_model = true;
         }
@@ -877,36 +1128,46 @@ LBool OptContext::execute_box(const std::vector<Term*>& assumptions) {
     return overall;
 }
 
-LBool OptContext::execute_pareto(const std::vector<Term*>& assumptions) {
-    auto w = make_worker(false, assumptions);
-    OptTranslator tr(th_, w->theory());
-    for (const auto& [_, tl] : tracked_) w->assert_term(tr.translate_term(tl));
-    for (Term* a : assumptions) w->assert_term(tr.translate_term(a));
+LBool OptContext::execute_pareto(WorkerState& ws, const std::vector<Term*>& assumptions) {
+    HelixSolver& w = *ws.solver;
+    if (!ws.pareto_blocks_active ||
+        ws.pareto_epoch != pareto_epoch_ ||
+        ws.pareto_assumps != assumptions) {
+        unwind_worker_pareto();
+        w.push(1);
+        ws.pareto_blocks_active = true;
+        ws.pareto_blocked_count = 0;
+        ws.pareto_epoch = pareto_epoch_;
+        ws.pareto_assumps = assumptions;
+        for (const auto& [_, tl] : tracked_) w.assert_term(ws.tr.translate_term(tl));
+        for (Term* a : assumptions) w.assert_term(ws.tr.translate_term(a));
+    }
 
-    // Block every previously enumerated Pareto-optimal point.
-    for (const auto& pt : pareto_points_) {
+    // Incrementally assert only newly discovered Pareto-optimal blocking clauses.
+    while (ws.pareto_blocked_count < pareto_points_.size()) {
+        const auto& pt = pareto_points_[ws.pareto_blocked_count++];
         std::vector<Term*> disj;
         disj.reserve(objectives_.size());
         for (size_t i = 0; i < objectives_.size(); ++i) {
-            disj.push_back(tr.translate_term(mk_strict_better(th_, objectives_[i], pt[i])));
+            disj.push_back(ws.tr.translate_term(mk_strict_better(th_, objectives_[i], pt[i])));
         }
         if (disj.empty()) {
-            w->assert_term(w->theory().false_term());
+            w.assert_term(w.theory().false_term());
         } else if (disj.size() == 1) {
-            w->assert_term(disj[0]);
+            w.assert_term(disj[0]);
         } else {
-            w->assert_term(w->theory().mk_or(disj));
+            w.assert_term(w.theory().mk_or(disj));
         }
     }
 
     ++stats_.solver_checks;
-    LBool r = w->check_sat();
+    LBool r = w.check_sat();
     if (r == LBool::UNSAT) {
         model_.available = false;
         return LBool::UNSAT;
     }
     if (r == LBool::UNKNOWN) {
-        reason_unknown_ = reason_str(w->reason_unknown());
+        reason_unknown_ = reason_str(w.reason_unknown());
         return LBool::UNKNOWN;
     }
 
@@ -916,17 +1177,16 @@ LBool OptContext::execute_pareto(const std::vector<Term*>& assumptions) {
     auto eval_all = [&]() {
         cur.clear();
         for (const auto& obj : objectives_) {
-            // Translate objective to worker arena via memoized `tr`.
             Objective wobj = obj;
             if (obj.kind == ObjKind::MaxSmt) {
                 wobj.softs.clear();
-                for (const auto& sc : obj.softs) {
-                    wobj.softs.push_back({tr.translate_term(sc.formula), sc.weight});
+                for (const auto& sc_item : obj.softs) {
+                    wobj.softs.push_back({ws.tr.translate_term(sc_item.formula), sc_item.weight});
                 }
             } else {
-                wobj.term = tr.translate_term(obj.term);
+                wobj.term = ws.tr.translate_term(obj.term);
             }
-            cur.push_back(eval_objective_val(*w, wobj));
+            cur.push_back(eval_objective_val(w, wobj));
         }
     };
 
@@ -936,7 +1196,7 @@ LBool OptContext::execute_pareto(const std::vector<Term*>& assumptions) {
     std::vector<ModelBuilder::FuncInterpData> best_fis;
     std::vector<std::pair<Sort*, std::vector<Term*>>> best_univs;
     std::vector<ModelBuilder::DivZeroEntry> best_dz;
-    capture_solver_model(*w, best_c, best_ms, best_fis, best_univs, best_dz);
+    capture_solver_model(w, best_c, best_ms, best_fis, best_univs, best_dz);
 
     constexpr uint32_t kMaxClimb = 10000;
     bool proven_optimal = false;
@@ -946,27 +1206,27 @@ LBool OptContext::execute_pareto(const std::vector<Term*>& assumptions) {
         no_worse.reserve(objectives_.size());
         strict.reserve(objectives_.size());
         for (size_t i = 0; i < objectives_.size(); ++i) {
-            no_worse.push_back(tr.translate_term(mk_no_worse(th_, objectives_[i], cur[i])));
-            strict.push_back(tr.translate_term(mk_strict_better(th_, objectives_[i], cur[i])));
+            no_worse.push_back(ws.tr.translate_term(mk_no_worse(th_, objectives_[i], cur[i])));
+            strict.push_back(ws.tr.translate_term(mk_strict_better(th_, objectives_[i], cur[i])));
         }
-        w->push(1);
-        for (Term* nw : no_worse) w->assert_term(nw);
-        if (strict.size() == 1) w->assert_term(strict[0]);
-        else if (strict.size() > 1) w->assert_term(w->theory().mk_or(strict));
+        w.push(1);
+        for (Term* nw : no_worse) w.assert_term(nw);
+        if (strict.size() == 1) w.assert_term(strict[0]);
+        else if (strict.size() > 1) w.assert_term(w.theory().mk_or(strict));
         ++stats_.solver_checks;
-        LBool cr = w->check_sat();
+        LBool cr = w.check_sat();
         if (cr == LBool::SAT) {
             eval_all();
-            capture_solver_model(*w, best_c, best_ms, best_fis, best_univs, best_dz);
-            w->pop(1);
+            capture_solver_model(w, best_c, best_ms, best_fis, best_univs, best_dz);
+            w.pop(1);
             continue;
         }
-        w->pop(1);
+        w.pop(1);
         if (cr == LBool::UNSAT) {
             proven_optimal = true;
             break;
         }
-        reason_unknown_ = reason_str(w->reason_unknown());
+        reason_unknown_ = reason_str(w.reason_unknown());
         return LBool::UNKNOWN;
     }
 
@@ -981,7 +1241,7 @@ LBool OptContext::execute_pareto(const std::vector<Term*>& assumptions) {
         objectives_[i].lower = cur[i];
         objectives_[i].upper = cur[i];
     }
-    copy_model_from(*w, best_c, best_ms, best_fis, best_univs, best_dz);
+    copy_model_from(w, best_c, best_ms, best_fis, best_univs, best_dz);
     return LBool::SAT;
 }
 
@@ -1135,7 +1395,73 @@ Term* OptContext::evaluate_in_model(Term* root) const {
             if (c == th_.false_term()) return eval(app->param(2));
             return t;
         }
+        if (nm == smtlib::CONST_SYM && app->sort()->is_array_sort() && app->num_params() == 1) {
+            return th_.term(fn, eval(app->param(0)));
+        }
+        if (nm == smtlib::STORE && app->num_params() == 3) {
+            return th_.term(fn, eval(app->param(0)), eval(app->param(1)), eval(app->param(2)));
+        }
+        if (nm == smtlib::SELECT && app->num_params() == 2) {
+            Term* arr = eval(app->param(0));
+            Term* idx = eval(app->param(1));
+            auto vals_eq = [](Term* a, Term* b) {
+                if (a == b) return true;
+                if (a && b && a->is_constant() && b->is_constant() &&
+                    a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
+                    return a->as_const()->rational() == b->as_const()->rational();
+                }
+                return false;
+            };
+            while (arr && arr->is_application()) {
+                auto* aa = arr->as_app();
+                if (aa->function()->name() == smtlib::STORE && aa->num_params() == 3) {
+                    if (vals_eq(aa->param(1), idx)) return aa->param(2);
+                    arr = aa->param(0);
+                    continue;
+                }
+                if (aa->function()->name() == smtlib::CONST_SYM && aa->num_params() == 1) {
+                    return aa->param(0);
+                }
+                break;
+            }
+            return th_.term(fn, arr, idx);
+        }
         if (Term* bvr = ModelBuilder::eval_bv_app(th_, app, eval)) return bvr;
+
+        if (fn->is_constructor()) {
+            std::vector<Term*> cav;
+            cav.reserve(app->num_params());
+            for (Term* p : app->parameters()) cav.push_back(eval(p));
+            return th_.term(fn, cav);
+        }
+        if (fn->is_selector() && app->num_params() == 1) {
+            Term* dv = eval(app->param(0));
+            if (dv && dv->is_application() && dv->as_app()->function()->is_constructor()) {
+                SortSymbol* dsym = dv->sort()->real_sort()->symbol();
+                for (const auto& dc : dsym->dt_constructors()) {
+                    if (dc.name != dv->as_app()->function()->name()) continue;
+                    for (size_t k = 0; k < dc.selectors.size(); ++k) {
+                        if (dc.selectors[k] == nm) return dv->as_app()->param(k);
+                    }
+                }
+            }
+            auto fit = fmap.find(fn);
+            if (fit != fmap.end()) {
+                for (const auto& e : fit->second->entries) {
+                    if (e.args.size() == 1 && e.args[0] == dv) return e.ret;
+                }
+                if (fit->second->else_val) return fit->second->else_val;
+            }
+            return th_.term(fn, dv);
+        }
+        if (fn->is_tester() && !fn->indices().empty() && app->num_params() == 1) {
+            Term* dv = eval(app->param(0));
+            if (dv && dv->is_application() && dv->as_app()->function()->is_constructor()) {
+                return dv->as_app()->function()->name() == fn->indices()[0]
+                    ? th_.true_term() : th_.false_term();
+            }
+            return th_.false_term();
+        }
 
         std::vector<Term*> args;
         args.reserve(app->num_params());
@@ -1252,6 +1578,7 @@ void OptContext::clone_state_from(const OptContext& src,
                                   const std::function<Term*(Term*)>& tr_term,
                                   const std::function<FunctionSymbol*(FunctionSymbol*)>& tr_fun,
                                   const std::function<Sort*(Sort*)>& tr_sort) {
+    reset_worker();
     params_ = src.params_;
     stats_ = src.stats_;
     last_result_ = src.last_result_;

@@ -39,6 +39,39 @@ OptSmtResult optimize_objective(HelixSolver& s,
                                 bool commit_optimal = false,
                                 bool pure_linear_safe = false);
 
+struct BoxObjectiveSpec {
+    Term* term = nullptr;
+    bool is_max = true;
+    bool pure_linear_safe = false;
+};
+
+struct BoxObjectiveResult {
+    LBool status = LBool::UNKNOWN;
+    OptValue lower = OptValue::neg_inf();
+    OptValue upper = OptValue::pos_inf();
+    std::string reason_unknown;
+};
+
+struct SymbaBoxResult {
+    LBool overall = LBool::SAT;
+    std::string reason_unknown;
+    std::vector<BoxObjectiveResult> results;
+    bool have_model = false;
+    std::vector<std::pair<FunctionSymbol*, Term*>> const_model;
+    std::string model_string;
+    std::vector<ModelBuilder::FuncInterpData> func_interps;
+    std::vector<std::pair<Sort*, std::vector<Term*>>> sort_universes;
+    std::vector<ModelBuilder::DivZeroEntry> div_zero_interps;
+};
+
+// Symba-style cooperative multi-objective box optimizer (Li et al., POPL 2014).
+// Optimizes all arithmetic (Int/Real) objectives simultaneously on a single shared solver
+// using advancing disjunctions and per-branch Simplex vertex/ray jumps, falling back to
+// `optimize_objective` only for BV objectives or stagnant Int/nonlinear objectives.
+SymbaBoxResult optimize_box_symba(HelixSolver& s,
+                                  const std::vector<BoxObjectiveSpec>& specs,
+                                  const OptSmtConfig& cfg = {});
+
 // Helper: checks whether a batch of assertions + objective is pure linear arithmetic
 // (safe to trust Simplex unboundedness rays and exact strict infinitesimal bounds).
 bool is_pure_linear_problem(const std::vector<Term*>& assertions, Term* obj);

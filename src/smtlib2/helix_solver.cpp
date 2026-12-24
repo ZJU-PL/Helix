@@ -474,6 +474,7 @@ void HelixSolver::push(uint32_t levels) {
     bv_unsat_assump_active_ = false;
     bv_lrat_active_ = false;
     opt_model_active_ = false;
+    opt_unsat_core_active_ = false;
     last_result_ = LBool::UNKNOWN;
 }
 
@@ -548,6 +549,7 @@ LBool HelixSolver::assert_term(Term* term) {
     bv_unsat_assump_active_ = false;
     bv_lrat_active_ = false;
     opt_model_active_ = false;
+    opt_unsat_core_active_ = false;
     last_result_ = LBool::UNKNOWN;
     if (theory_.logic().name() == "QF_FF") {
         return LBool::UNKNOWN;
@@ -602,6 +604,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
     opt_model_active_ = false;
+    opt_unsat_core_active_ = false;
     reason_unknown_ = ReasonUnknown::NONE;
     engine_->clear_assumptions();
     assump_lit_to_term_.clear();
@@ -620,7 +623,18 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         if (theory_.has_logic() && theory_.logic().name() != "ALL") {
             p.logic = theory_.logic().name();
         }
-        for (Term* a : assertions_) run.add_hard(a);
+        const bool track_opt_cores = options_.produce_unsat_cores() && !named_assertions_.empty();
+        for (size_t ai = 0; ai < assertions_.size(); ++ai) {
+            Term* a = assertions_[ai];
+            const std::string& lbl = (ai < assertion_names_.size()) ? assertion_names_[ai] : std::string{};
+            if (track_opt_cores && !lbl.empty()) {
+                Term* lt = theory_.term(
+                    theory_.get_or_create_instantiated_fun(lbl, {}, {}, theory_.bool_sort(), 0));
+                run.add_hard_tracked(a, lt);
+            } else {
+                run.add_hard(a);
+            }
+        }
         for (const auto& [v, val] : initial_values_) run.set_initial_value(v, val);
         for (unsigned i = 0; i < opt_ctx_->num_objectives(); ++i) {
             const auto& o = opt_ctx_->objective(i);
@@ -636,6 +650,8 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         if (r == LBool::SAT) {
             opt_model_active_ = run.get_model().available;
             model_valid_ = true;
+        } else if (r == LBool::UNSAT) {
+            opt_unsat_core_active_ = track_opt_cores;
         } else if (r == LBool::UNKNOWN) {
             reason_unknown_ = ReasonUnknown::INCOMPLETE;
         }
@@ -1311,6 +1327,9 @@ std::vector<Term*> HelixSolver::get_unsat_core() {
     }
     if (last_result_ != LBool::UNSAT) {
         throw SMTLIBException("No unsat core available (formula is not unsat)");
+    }
+    if (opt_unsat_core_active_ && opt_ctx_) {
+        return opt_ctx_->get_unsat_core();
     }
     std::vector<std::string> names = bv_quant_unsat_core_active_
         ? bv_quant_->unsat_core_names()
@@ -2055,6 +2074,7 @@ void HelixSolver::reset() {
     reason_unknown_ = ReasonUnknown::NONE;
     opt_ctx_.reset();
     opt_model_active_ = false;
+    opt_unsat_core_active_ = false;
     theory_.reset();
     options_.reset();
     stats_.reset_values();
@@ -2076,6 +2096,7 @@ void HelixSolver::reset_assertions() {
     reason_unknown_ = ReasonUnknown::NONE;
     opt_ctx_.reset();
     opt_model_active_ = false;
+    opt_unsat_core_active_ = false;
     init_engine();
 }
 
@@ -2087,6 +2108,7 @@ void HelixSolver::assert_soft(Term* term, const Rational& weight, std::string_vi
     }
     opt_ctx_->add_soft(term, weight, id);
     opt_model_active_ = false;
+    opt_unsat_core_active_ = false;
     last_result_ = LBool::UNKNOWN;
 }
 
@@ -2097,6 +2119,7 @@ unsigned HelixSolver::maximize(Term* term) {
         for (uint32_t i = 0; i < stack_level_; ++i) opt_ctx_->push();
     }
     opt_model_active_ = false;
+    opt_unsat_core_active_ = false;
     last_result_ = LBool::UNKNOWN;
     return opt_ctx_->add_objective(term, true);
 }
@@ -2108,6 +2131,7 @@ unsigned HelixSolver::minimize(Term* term) {
         for (uint32_t i = 0; i < stack_level_; ++i) opt_ctx_->push();
     }
     opt_model_active_ = false;
+    opt_unsat_core_active_ = false;
     last_result_ = LBool::UNKNOWN;
     return opt_ctx_->add_objective(term, false);
 }

@@ -32,7 +32,9 @@ struct MaxSmtResult {
 
 // Solves weighted partial MaxSMT on `base_solver` (assumed to already contain all hard
 // constraints at its current scope; this function manages its own push/pop).
-// `engine`: "maxres" (default core-guided MaxRes) or "linear" (exact linear cost search).
+// `engine`: "maxres" (default stratified core-guided MaxRes with disjoint cores),
+//           "rc2"    (stratified core-guided RC2 with lazy balanced Totalizers),
+//        or "linear" (exact linear cost search).
 // Evaluates violation cost on original `softs` so every reported model is verified.
 MaxSmtResult solve_maxsmt(HelixSolver& base_solver,
                           const std::vector<SoftConstraint>& softs,

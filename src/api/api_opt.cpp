@@ -15,9 +15,10 @@ param_descrs_ref* mk_opt_param_descrs(context* ctx) {
     auto* d = new param_descrs_ref(*ctx);
     d->entries = {
         {"priority", HELIX_PK_SYMBOL, "multi-objective priority: 'lex' (default), 'box', or 'pareto'"},
-        {"maxsat_engine", HELIX_PK_SYMBOL, "MaxSMT engine: 'maxres' (default) or 'linear'"},
+        {"maxsat_engine", HELIX_PK_SYMBOL, "MaxSMT engine: 'maxres' (default), 'rc2', or 'linear'"},
         {"optsmt_engine", HELIX_PK_SYMBOL, "OMT engine: 'basic' (default) or 'symba'"},
         {"optsmt_bisect_rounds", HELIX_PK_UINT, "max bisection rounds for non-linear Real objectives (default 64)"},
+        {"elim_quantifiers", HELIX_PK_BOOL, "eliminate LRA quantifiers on hard constraints before optimizing (default true)"},
         {"timeout", HELIX_PK_UINT, "timeout in milliseconds (0 = no timeout)"},
         {"rlimit", HELIX_PK_UINT, "reproducible resource limit (0 = no limit)"},
         {"random_seed", HELIX_PK_UINT, "random seed"},
@@ -256,6 +257,8 @@ void HELIX_API Helix_optimize_set_params(Helix_context c, Helix_optimize o, Heli
                 op.optsmt_engine = param_val_as_string(ctx, v);
             } else if (k == "optsmt_bisect_rounds") {
                 if (std::holds_alternative<uint32_t>(v)) op.bisect_rounds = std::get<uint32_t>(v);
+            } else if (k == "elim_quantifiers") {
+                if (std::holds_alternative<bool>(v)) op.elim_quantifiers = std::get<bool>(v);
             } else if (k == "timeout") {
                 if (std::holds_alternative<uint32_t>(v)) op.timeout_ms = static_cast<int64_t>(std::get<uint32_t>(v));
             } else if (k == "rlimit") {
@@ -343,9 +346,13 @@ Helix_stats HELIX_API Helix_optimize_get_statistics(Helix_context c, Helix_optim
         auto* st = new stats_ref(*ctx);
         st->entries.push_back({"check_calls", true, os.check_calls, 0.0});
         st->entries.push_back({"solver_checks", true, os.solver_checks, 0.0});
+        st->entries.push_back({"worker_builds", true, os.worker_builds, 0.0});
+        st->entries.push_back({"worker_reuses", true, os.worker_reuses, 0.0});
         st->entries.push_back({"time", false, 0, os.last_time_sec});
         st->raw_text = "(:check_calls " + std::to_string(os.check_calls) +
-                       " :solver_checks " + std::to_string(os.solver_checks) + ")";
+                       " :solver_checks " + std::to_string(os.solver_checks) +
+                       " :worker_builds " + std::to_string(os.worker_builds) +
+                       " :worker_reuses " + std::to_string(os.worker_reuses) + ")";
         return of_stats(st);
     HELIX_API_CATCH(c, nullptr)
 }
