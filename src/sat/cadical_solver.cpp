@@ -101,6 +101,7 @@ CadicalSolver::CadicalSolver()
     : solver_(std::make_unique<CaDiCaL::Solver>()),
       term_adapter_(std::make_unique<TermAdapter>()),
       prop_adapter_(std::make_unique<PropAdapter>()) {
+    solver_->set("shrink", 0);
     solver_->set("quiet", 1);
     solver_->set("ilb", 2); // Incremental lazy backtracking
 }

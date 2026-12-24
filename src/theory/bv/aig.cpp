@@ -201,6 +201,7 @@ int32_t AigCnfEncoder::get_or_alloc_sat_var(AigLit pos_id) {
     if (idx >= aig_to_sat_.size()) aig_to_sat_.resize(idx + 1, 0);
     if (aig_to_sat_[idx] == 0) {
         aig_to_sat_[idx] = sat_.new_var();
+        ++stats_.num_vars;
     }
     return aig_to_sat_[idx];
 }
@@ -208,6 +209,7 @@ int32_t AigCnfEncoder::get_or_alloc_sat_var(AigLit pos_id) {
 bool AigCnfEncoder::match_xor(AigLit pos_id, AigLit& out_x, AigLit& out_y) const {
     const auto& n = mgr_.node(pos_id);
     if (n.is_input() || !aig_is_neg(n.left) || !aig_is_neg(n.right)) return false;
+    if (mgr_.parent_count(n.left) > 1 || mgr_.parent_count(n.right) > 1) return false;
     const auto& l = mgr_.node(n.left);
     const auto& r = mgr_.node(n.right);
     if (l.is_input() || r.is_input()) return false;
@@ -224,6 +226,7 @@ bool AigCnfEncoder::match_xor(AigLit pos_id, AigLit& out_x, AigLit& out_y) const
 bool AigCnfEncoder::match_ite(AigLit pos_id, AigLit& out_c, AigLit& out_t, AigLit& out_e) const {
     const auto& n = mgr_.node(pos_id);
     if (n.is_input() || !aig_is_neg(n.left) || !aig_is_neg(n.right)) return false;
+    if (mgr_.parent_count(n.left) > 1 || mgr_.parent_count(n.right) > 1) return false;
     const auto& l = mgr_.node(n.left);
     const auto& r = mgr_.node(n.right);
     if (l.is_input() || r.is_input()) return false;
@@ -246,13 +249,14 @@ bool AigCnfEncoder::match_ite(AigLit pos_id, AigLit& out_c, AigLit& out_t, AigLi
 bool AigCnfEncoder::match_maj(AigLit pos_id, AigLit& out_a, AigLit& out_b, AigLit& out_c) const {
     const auto& n = mgr_.node(pos_id);
     if (n.is_input() || !aig_is_neg(n.left) || !aig_is_neg(n.right)) return false;
+    if (mgr_.parent_count(n.left) > 1 || mgr_.parent_count(n.right) > 1) return false;
     // Pattern for pos_id = ~(u & v) & ~(w & ~(~u & ~v)) = ~maj(u, v, w) = maj(~u, ~v, ~w).
     auto try_order = [&](AigLit p_lit, AigLit r_lit) -> bool {
         const auto& p = mgr_.node(p_lit);
         const auto& r = mgr_.node(r_lit);
         if (p.is_input() || r.is_input()) return false;
         auto try_r = [&](AigLit nq_lit, AigLit w_lit) -> bool {
-            if (!aig_is_neg(nq_lit)) return false;
+            if (!aig_is_neg(nq_lit) || mgr_.parent_count(nq_lit) > 1) return false;
             const auto& q = mgr_.node(nq_lit);
             if (q.is_input()) return false;
             if ((q.left == aig_not(p.left) && q.right == aig_not(p.right)) ||
@@ -373,17 +377,21 @@ int32_t AigCnfEncoder::encode(AigLit root) {
                     sat_.add_clause({-sv, sx, sy});
                     sat_.add_clause({sv, -sx, sy});
                     sat_.add_clause({sv, sx, -sy});
+                    ++stats_.num_xors;
+                    stats_.num_clauses += 4;
+                    stats_.num_lits += 12;
                 } else if (match_ite(p, c, t, e)) {
                     int32_t sc = lit_of(c);
                     int32_t st_l = lit_of(t);
                     int32_t se = lit_of(e);
-                    // sv <-> ite(sc, st_l, se) with consensus clauses for full unit propagation:
+                    // 4-clause Tseitin encoding for sv <-> ite(sc, st_l, se):
                     sat_.add_clause({-sc, -sv, st_l});
                     sat_.add_clause({-sc, sv, -st_l});
                     sat_.add_clause({sc, -sv, se});
                     sat_.add_clause({sc, sv, -se});
-                    sat_.add_clause({-st_l, -se, sv});
-                    sat_.add_clause({st_l, se, -sv});
+                    ++stats_.num_ites;
+                    stats_.num_clauses += 4;
+                    stats_.num_lits += 12;
                 } else if (match_maj(p, c, t, e)) {
                     int32_t sa = lit_of(c);
                     int32_t sb = lit_of(t);
@@ -395,13 +403,21 @@ int32_t AigCnfEncoder::encode(AigLit root) {
                     sat_.add_clause({sa, sb, -sv});
                     sat_.add_clause({sa, sc, -sv});
                     sat_.add_clause({sb, sc, -sv});
+                    ++stats_.num_majs;
+                    stats_.num_clauses += 6;
+                    stats_.num_lits += 18;
                 } else {
                     collect_merged_and(p, merged_args);
                     if (merged_args.size() == 1 && merged_args[0] == AIG_FALSE) {
                         sat_.add_clause({-sv});
+                        ++stats_.num_clauses;
+                        ++stats_.num_lits;
                     } else if (merged_args.empty()) {
                         sat_.add_clause({sv});
+                        ++stats_.num_clauses;
+                        ++stats_.num_lits;
                     } else {
+                        if (merged_args.size() > 2) ++stats_.num_merged;
                         merged_cl.clear();
                         merged_cl.reserve(merged_args.size() + 1);
                         merged_cl.push_back(sv);
@@ -411,6 +427,8 @@ int32_t AigCnfEncoder::encode(AigLit root) {
                             merged_cl.push_back(-sa);
                         }
                         sat_.add_clause(merged_cl);
+                        stats_.num_clauses += merged_args.size() + 1;
+                        stats_.num_lits += 3 * merged_args.size() + 1;
                     }
                 }
             }
@@ -487,7 +505,12 @@ void AigCnfEncoder::assert_aig(AigLit a, int32_t guard_sat_lit) {
                     }
                     cl.push_back(encode(ol));
                 }
-                if (!skip_clause) sat_.add_clause(cl);
+                if (!skip_clause) {
+                    sat_.add_clause(cl);
+                    ++stats_.num_top_ors;
+                    ++stats_.num_clauses;
+                    stats_.num_lits += cl.size();
+                }
                 continue;
             }
         }
@@ -616,6 +639,7 @@ void AigCnfEncoder::reset() {
     model_cache_.clear();
     model_gen_ = 1;
     true_lit_ = 0;
+    stats_ = {};
 }
 
 } // namespace helix::bv

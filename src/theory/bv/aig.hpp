@@ -124,6 +124,18 @@ public:
 
     void reset();
 
+    struct Stats {
+        uint64_t num_vars = 0;
+        uint64_t num_clauses = 0;
+        uint64_t num_lits = 0;
+        uint64_t num_ites = 0;
+        uint64_t num_xors = 0;
+        uint64_t num_majs = 0;
+        uint64_t num_merged = 0;
+        uint64_t num_top_ors = 0;
+    };
+    const Stats& stats() const noexcept { return stats_; }
+
 private:
     bool match_xor(AigLit pos_id, AigLit& out_x, AigLit& out_y) const;
     bool match_ite(AigLit pos_id, AigLit& out_c, AigLit& out_t, AigLit& out_e) const;
@@ -140,6 +152,7 @@ private:
     LevelMode level_mode_ = LevelMode::PERMANENT;
     TerminationRequest* term_req_ = nullptr;
     int32_t guard_lit_ = 0;
+    Stats stats_;
 };
 
 } // namespace helix::bv

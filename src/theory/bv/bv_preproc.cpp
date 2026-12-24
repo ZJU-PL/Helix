@@ -791,15 +791,12 @@ bool BvPreproc::apply_embedded_constraints(Theory& th,
                 }
                 auto* app = t->as_app();
                 std::string_view fn = app->function()->name();
-                bool recurse = is_bool_skeleton_op(fn, app->num_params()) ||
-                               fn == smtlib::EQUALS || fn == smtlib::DISTINCT ||
-                               (fn == smtlib::ITE && app->num_params() == 3);
-                if (!recurse) {
+                size_t n = app->num_params();
+                if (n == 0) {
                     rstack.push_back(t);
                     continue;
                 }
                 st.push_back({t, true, fr.at_root});
-                size_t n = app->num_params();
                 for (size_t k = n; k > 0; --k) {
                     bool child_root = fr.at_root && (fn == smtlib::NOT && n == 1);
                     st.push_back({app->param(k - 1), false, child_root});
@@ -831,16 +828,7 @@ bool BvPreproc::apply_embedded_constraints(Theory& th,
                       raw->as_app()->num_params() == 1;
         Term* core = is_neg ? raw->as_app()->param(0) : raw;
         while (core->is_annotated()) core = core->as_annot()->subterm();
-        if (!core->is_application()) continue;
-        std::string_view fn = core->as_app()->function()->name();
-        if (fn != smtlib::AND && fn != smtlib::OR && fn != smtlib::IMPLIES &&
-            fn != smtlib::XOR && fn != smtlib::ITE && fn != smtlib::EQUALS &&
-            fn != smtlib::DISTINCT) {
-            continue;
-        }
-        if (auto it = source_idx.find(core); it != source_idx.end() && it->second == i) {
-            if (!is_bool_skeleton_op(fn, core->as_app()->num_params())) continue;
-        }
+        if (!core->is_application() || core->as_app()->num_params() == 0) continue;
         Term* na = subst_term(raw, i);
         if (na != raw) {
             assertions[i] = na;
@@ -857,7 +845,9 @@ bool BvPreproc::apply_skeleton_preproc(Theory& th,
                                        const std::vector<bool>* is_subst_def,
                                        TermSet* out_seen_backbone,
                                        TerminationRequest* term_req) {
-    if (backend != "cadical" || !has_cadical_backend()) return false;
+    if ((backend != "cadical" && backend != "auto" && !backend.empty()) || !has_cadical_backend()) {
+        return false;
+    }
     size_t active_cnt = 0;
     for (size_t i = 0; i < assertions.size(); ++i) {
         if (is_skipped(i, skip_assert, is_subst_def)) continue;

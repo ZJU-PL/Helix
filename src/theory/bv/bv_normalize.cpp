@@ -433,12 +433,41 @@ Term* BvNormalize::normalize_bv_eq(Theory& th, Term* eq) {
     size_t new_count = pos_terms.size() + neg_terms.size() + (!dc.is_zero() ? 1 : 0);
 
     // Do not shatter a large shared BVADD DAG on one side when there is zero cross-side
-    // cancellation and the equality is not a small negation-elimination rewrite.
+    // cancellation and the equality is not a small negation-elimination rewrite (unless
+    // distributing bvmul(const, bvadd(...)) strictly shrinks the local AIG cost).
+    bool has_const_mul_over_add = false;
+    auto check_dist = [&](Term* root) {
+        std::vector<Term*> st{root};
+        size_t budget = 32;
+        while (!st.empty() && budget-- > 0) {
+            Term* cur = st.back(); st.pop_back();
+            if (!cur || !cur->is_application()) continue;
+            auto* ca = cur->as_app();
+            std::string_view cn = ca->function()->name();
+            if (cn == smtlib::BVMUL && ca->num_params() == 2) {
+                Term* other = ca->param(0)->is_constant() ? ca->param(1) :
+                              (ca->param(1)->is_constant() ? ca->param(0) : nullptr);
+                if (other && other->is_application()) {
+                    std::string_view on = other->as_app()->function()->name();
+                    if (on == smtlib::BVADD || on == smtlib::BVSUB || on == smtlib::BVNEG) {
+                        has_const_mul_over_add = true;
+                        return;
+                    }
+                }
+            }
+            if (cn == smtlib::BVADD || cn == smtlib::BVSUB || cn == smtlib::BVNEG || cn == smtlib::BVMUL) {
+                for (Term* cp : ca->parameters()) st.push_back(cp);
+            }
+        }
+    };
     if (!cross_overlap && orig_count > 6 && !(pos_terms.size() + neg_terms.size() <= 2)) {
-        return eq;
+        check_dist(lhs);
+        if (!has_const_mul_over_add) check_dist(rhs);
+        if (!has_const_mul_over_add || orig_count > 48) return eq;
     }
 
-    if (new_count >= orig_count && !(orig_has_neg && orig_count <= 8)) {
+    const bool allow_aig_tie = has_const_mul_over_add && new_count <= orig_count && orig_count <= 48;
+    if (new_count >= orig_count && !(orig_has_neg && orig_count <= 8) && !allow_aig_tie) {
         return eq;
     }
 
@@ -471,6 +500,15 @@ Term* BvNormalize::normalize_bv_eq(Theory& th, Term* eq) {
     if (new_count < orig_count) return res;
     if (orig_has_neg && !neg_terms.empty() && new_count <= orig_count) return res;
     if (orig_has_neg && neg_terms.empty() && pos_terms.size() == 1 && l_const.is_zero()) return res;
+    if (allow_aig_tie) {
+        constexpr uint32_t kAigBudget = 16384;
+        size_t old_score = compute_aig_score(eq, kAigBudget);
+        size_t new_score = compute_aig_score(res, kAigBudget);
+        if (old_score != static_cast<size_t>(-1) && new_score != static_cast<size_t>(-1) &&
+            new_score < old_score) {
+            return res;
+        }
+    }
     return eq;
 }
 

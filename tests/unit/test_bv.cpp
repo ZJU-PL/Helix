@@ -20,6 +20,7 @@
 #include "sat/sat_solver_factory.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
+#include "theory/bv/aig.hpp"
 #include "theory/bv/bv_abstraction_lemmas.hpp"
 #include "theory/bv/bv_inverter.hpp"
 #include "theory/bv/bv_normalize.hpp"
@@ -2258,13 +2259,24 @@ static void test_bv_phase3_abstraction_lemmas() {
         bool ok = bv::emit_violated_mul_lemmas(
             aig, bb, 64, x, s, t, BigInt(2), BigInt(4), BigInt(3), lm,
             [&](const std::vector<bv::AigLit>&) { ++fired; return true; });
-        chk(ok && fired >= 1 && lm != 0, "wide MUL word lemma fired on bogus triple");
-        // Second call with same mask must not re-emit the same lemma.
-        fired = 0;
-        bv::emit_violated_mul_lemmas(
-            aig, bb, 64, x, s, t, BigInt(2), BigInt(4), BigInt(3), lm,
-            [&](const std::vector<bv::AigLit>&) { ++fired; return true; });
-        chk(fired == 0, "emitted_mask deduplicates word lemmas");
+        chk(ok && fired == 1 && lm != 0, "wide MUL emits one violated lemma per round");
+        // Subsequent calls advance through remaining violated lemmas without repeating bits.
+        uint64_t prev_lm = lm;
+        size_t rounds = 1;
+        while (rounds < 64) {
+            fired = 0;
+            bool more = bv::emit_violated_mul_lemmas(
+                aig, bb, 64, x, s, t, BigInt(2), BigInt(4), BigInt(3), lm,
+                [&](const std::vector<bv::AigLit>&) { ++fired; return true; });
+            if (!more) {
+                chk(fired == 0, "no emission when exhausted");
+                break;
+            }
+            chk(fired == 1 && (lm & ~prev_lm) != 0, "each round emits a fresh single lemma");
+            prev_lm = lm;
+            ++rounds;
+        }
+        chk(rounds < 64, "emitted_mask terminates and deduplicates word lemmas");
     }
 
     // 4. End-to-end wide 128-bit squaring & division check
@@ -4218,6 +4230,500 @@ static void test_bv_qfabv_perf_regressions_r3() {
     std::cout << "[PASS] test_bv_qfabv_perf_regressions_r3\n";
 }
 
+static void test_bv_bitwuzla_parity_rewrites() {
+    using namespace helix::bv;
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "FAIL test_bv_bitwuzla_parity_rewrites: " << msg << "\n";
+            std::abort();
+        }
+    };
+    auto run_smt = [&](const std::string& smt) -> std::string {
+        struct CapLog : DefaultLogger {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        chk(log.errs.empty(), ("unexpected solver error: " + log.errs).c_str());
+        return out.str();
+    };
+    DefaultLogger silent;
+    silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
+#ifdef HELIX_HAS_CADICAL
+    constexpr std::string_view kBvBackend = "cadical";
+#else
+    constexpr std::string_view kBvBackend = "auto";
+#endif
+    auto mk_app1 = [](Theory& th, const char* op, Term* a) {
+        Sort* s1[1] = {a->sort()};
+        return th.term(th.get_function(op, s1), a);
+    };
+    auto mk_app2 = [](Theory& th, const char* op, Term* a, Term* b) {
+        Sort* s2[2] = {a->sort(), b->sort()};
+        return th.term(th.get_function(op, s2), a, b);
+    };
+    // Verify rw(lhs) == expected_rhs (optional) and LHS <-> RHS semantically via BvTheory.
+    auto check_equiv = [&](Theory& th, BvRewriter& rw, BvTheory& bvt, Term* lhs, const char* label,
+                           bool require_changed = false) -> Term* {
+        Term* r = rw.rewrite(lhs, {});
+        if (require_changed && r == lhs) {
+            std::cerr << "FAIL test_bv_bitwuzla_parity_rewrites (not simplified): " << label << "\n";
+            std::abort();
+        }
+        Term* diff = lhs->sort()->is_bool_sort() ? th.mk_not(th.mk_eq(lhs, r))
+                                                 : th.mk_not(th.mk_eq(lhs, r));
+        if (bvt.solve(std::vector<Term*>{diff}, {}, kBvBackend) != BvResult::UNSAT) {
+            std::cerr << "FAIL test_bv_bitwuzla_parity_rewrites (unsound rewrite): " << label << "\n";
+            std::abort();
+        }
+        bvt.reset();
+        return r;
+    };
+
+    // 1. BVSMOD/BVUDIV/BVUREM by 2^k, including INT_MIN (k = w - 1) guard and k >= w.
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        BvRewriter rw(th);
+        BvTheory bvt(th, silent);
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Term* x = th.term(th.declare_fun("x", {}, bv8));
+        Term* r_smod2 = check_equiv(th, rw, bvt, mk_app2(th, smtlib::BVSMOD, x, th.bitvec_const(BigInt(4), 8)),
+                                    "bvsmod 2^2", true);
+        chk(r_smod2->is_application() && r_smod2->as_app()->function()->name() == smtlib::CONCAT,
+            "bvsmod 2^2 -> concat");
+        Term* r_smod6 = check_equiv(th, rw, bvt, mk_app2(th, smtlib::BVSMOD, x, th.bitvec_const(BigInt(64), 8)),
+                                    "bvsmod 2^6", true);
+        chk(r_smod6->is_application() && r_smod6->as_app()->function()->name() == smtlib::CONCAT,
+            "bvsmod 2^6 -> concat");
+        // k = w - 1 (0x80 == -128 < 0) must NOT rewrite to concat(0, extract(6, 0, x)).
+        Term* r_smod7 = check_equiv(th, rw, bvt, mk_app2(th, smtlib::BVSMOD, x, th.bitvec_const(BigInt(128), 8)),
+                                    "bvsmod INT_MIN", false);
+        chk(!(r_smod7->is_application() && r_smod7->as_app()->function()->name() == smtlib::CONCAT),
+            "bvsmod INT_MIN must not become unsigned concat");
+        Term* r_udiv = check_equiv(th, rw, bvt, mk_app2(th, smtlib::BVUDIV, x, th.bitvec_const(BigInt(8), 8)),
+                                   "bvudiv 2^3", true);
+        chk(r_udiv->is_application() && r_udiv->as_app()->function()->name() == smtlib::CONCAT,
+            "bvudiv 2^3 -> concat");
+        Term* r_urem = check_equiv(th, rw, bvt, mk_app2(th, smtlib::BVUREM, x, th.bitvec_const(BigInt(8), 8)),
+                                   "bvurem 2^3", true);
+        chk(r_urem->is_application() && r_urem->as_app()->function()->name() == smtlib::CONCAT,
+            "bvurem 2^3 -> concat");
+        // k >= w edge cases (using constant > 2^(w-1) is fine for bvudiv/bvurem; exact 2^w doesn't fit in w bits).
+        check_equiv(th, rw, bvt, mk_app2(th, smtlib::BVUDIV, x, th.bitvec_const(BigInt(128), 8)),
+                    "bvudiv 2^7", true);
+        check_equiv(th, rw, bvt, mk_app2(th, smtlib::BVUREM, x, th.bitvec_const(BigInt(128), 8)),
+                    "bvurem 2^7", true);
+    }
+
+    // 2. DISTINCT_CARD, BV_XOR_NOT, ITE_THEN/ELSE_ITE with not/bvnot, ITE_COND_EQUAL / ITE_BOOL_TO_BV1.
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        BvRewriter rw(th);
+        BvTheory bvt(th, silent);
+        Sort* bool_s = th.bool_sort();
+        Sort* bv1 = th.get_bitvec_sort(1);
+        Sort* bv4 = th.get_bitvec_sort(4);
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Term* c = th.term(th.declare_fun("c", {}, bool_s));
+        Term* c1 = th.term(th.declare_fun("c1", {}, bool_s));
+        Term* p = th.term(th.declare_fun("p", {}, bool_s));
+        Term* q = th.term(th.declare_fun("q", {}, bool_s));
+        Term* b1 = th.term(th.declare_fun("b1", {}, bv1));
+        Term* x = th.term(th.declare_fun("x", {}, bv8));
+        Term* y = th.term(th.declare_fun("y", {}, bv8));
+        Term* z = th.term(th.declare_fun("z", {}, bv8));
+        Term* h1 = th.term(th.declare_fun("h1", {}, bv4));
+        Term* h2 = th.term(th.declare_fun("h2", {}, bv4));
+        Term* l1 = th.term(th.declare_fun("l1", {}, bv4));
+        Term* l2 = th.term(th.declare_fun("l2", {}, bv4));
+
+        // DISTINCT_CARD
+        Sort* sb3[3] = {bool_s, bool_s, bool_s};
+        chk(rw.rewrite(th.term(th.get_function(smtlib::DISTINCT, sb3), std::array<Term*, 3>{c, c1, p}), {}) ==
+                th.false_term(),
+            "distinct bool arity 3 -> false");
+        Sort* bv2 = th.get_bitvec_sort(2);
+        Sort* s2_5[5] = {bv2, bv2, bv2, bv2, bv2};
+        std::vector<Term*> d5;
+        for (int i = 0; i < 5; ++i) d5.push_back(th.term(th.declare_fun("d" + std::to_string(i), {}, bv2)));
+        chk(rw.rewrite(th.term(th.get_function(smtlib::DISTINCT, s2_5), d5), {}) == th.false_term(),
+            "distinct bv2 arity 5 -> false");
+        Sort* s2_4[4] = {bv2, bv2, bv2, bv2};
+        std::vector<Term*> d4(d5.begin(), d5.begin() + 4);
+        chk(bvt.solve(std::vector<Term*>{rw.rewrite(th.term(th.get_function(smtlib::DISTINCT, s2_4), d4), {})},
+                      {}, kBvBackend) == BvResult::SAT,
+            "distinct bv2 arity 4 is SAT");
+        bvt.reset();
+
+        // BV_XOR_NOT: (bvxor (bvnot x) (bvnot y)) -> (bvxor x y)
+        Term* rxn = check_equiv(th, rw, bvt,
+            mk_app2(th, smtlib::BVXOR, mk_app1(th, smtlib::BVNOT, x), mk_app1(th, smtlib::BVNOT, y)),
+            "bvxor bvnot bvnot", true);
+        chk(rxn->is_application() && rxn->as_app()->function()->name() == smtlib::BVXOR, "xor not stripped");
+
+        // ITE_THEN_ITE / ITE_ELSE_ITE with not / bvnot wrappers
+        check_equiv(th, rw, bvt,
+            th.mk_ite(c, th.mk_not(th.mk_ite(c1, p, th.mk_not(q))), q),
+            "ite_then_ite bool not", true);
+        check_equiv(th, rw, bvt,
+            th.mk_ite(c, th.mk_not(th.mk_ite(c, p, q)), p),
+            "ite_then_ite bool same cond", true);
+        check_equiv(th, rw, bvt,
+            th.mk_ite(c, x, mk_app1(th, smtlib::BVNOT, th.mk_ite(c1, mk_app1(th, smtlib::BVNOT, x), y))),
+            "ite_else_ite bvnot", true);
+        check_equiv(th, rw, bvt,
+            th.mk_ite(c, mk_app1(th, smtlib::BVNOT, th.mk_ite(c1, y, mk_app1(th, smtlib::BVNOT, x))), x),
+            "ite_then_ite bvnot", true);
+
+        // ITE_COND_EQUAL / ITE_BOOL_TO_BV1 (Bool + 1-bit BV, both constants & both polarities)
+        chk(check_equiv(th, rw, bvt, th.mk_ite(th.mk_eq(p, th.true_term()), th.true_term(), th.false_term()),
+                        "ite cond eq bool true", true) == p,
+            "ite (= p true) true false -> p");
+        chk(check_equiv(th, rw, bvt, th.mk_ite(th.mk_eq(p, th.false_term()), th.true_term(), th.false_term()),
+                        "ite cond eq bool false inv", true) == th.mk_not(p),
+            "ite (= p false) true false -> not p");
+        chk(check_equiv(th, rw, bvt,
+                        th.mk_ite(th.mk_eq(b1, th.bitvec_const(BigInt(1), 1)),
+                                  th.bitvec_const(BigInt(1), 1), th.bitvec_const(BigInt(0), 1)),
+                        "ite bool_to_bv1 pos", true) == b1,
+            "ite (= b1 1) 1 0 -> b1");
+        chk(check_equiv(th, rw, bvt,
+                        th.mk_ite(th.mk_eq(b1, th.bitvec_const(BigInt(0), 1)),
+                                  th.bitvec_const(BigInt(0), 1), th.bitvec_const(BigInt(1), 1)),
+                        "ite bool_to_bv1 zero pos", true) == b1,
+            "ite (= b1 0) 0 1 -> b1");
+        check_equiv(th, rw, bvt,
+                    th.mk_ite(th.mk_eq(b1, th.bitvec_const(BigInt(1), 1)),
+                              th.bitvec_const(BigInt(0), 1), th.bitvec_const(BigInt(1), 1)),
+                    "ite bool_to_bv1 neg", true);
+
+        // ITE_BV_CONCAT (with bvnot wrapper)
+        Term* r_icat = check_equiv(th, rw, bvt,
+            th.mk_ite(c, mk_app2(th, smtlib::CONCAT, h1, l1),
+                      mk_app1(th, smtlib::BVNOT, mk_app2(th, smtlib::CONCAT, mk_app1(th, smtlib::BVNOT, h1), l2))),
+            "ite_bv_concat bvnot", true);
+        chk(r_icat->is_application() && r_icat->as_app()->function()->name() == smtlib::CONCAT,
+            "ite_bv_concat -> concat");
+
+        // ITE_BV_OP (comm + non-comm)
+        check_equiv(th, rw, bvt,
+            th.mk_ite(c, mk_app2(th, smtlib::BVADD, x, y), mk_app2(th, smtlib::BVADD, z, x)),
+            "ite_bv_op bvadd comm", true);
+        check_equiv(th, rw, bvt,
+            th.mk_ite(c, mk_app2(th, smtlib::BVAND, x, y), mk_app2(th, smtlib::BVAND, x, z)),
+            "ite_bv_op bvand", true);
+        check_equiv(th, rw, bvt,
+            th.mk_ite(c, mk_app2(th, smtlib::BVMUL, x, y), mk_app2(th, smtlib::BVMUL, z, x)),
+            "ite_bv_op bvmul comm", true);
+        check_equiv(th, rw, bvt,
+            th.mk_ite(c, mk_app2(th, smtlib::BVUDIV, x, y), mk_app2(th, smtlib::BVUDIV, x, z)),
+            "ite_bv_op bvudiv left", true);
+        // Non-commutative bvudiv must NOT swap operands
+        Term* udiv_nc = th.mk_ite(c, mk_app2(th, smtlib::BVUDIV, x, y), mk_app2(th, smtlib::BVUDIV, y, z));
+        chk(check_equiv(th, rw, bvt, udiv_nc, "ite_bv_op bvudiv non-comm", false) == udiv_nc,
+            "ite_bv_op bvudiv must not swap");
+        check_equiv(th, rw, bvt,
+            th.mk_ite(c, mk_app2(th, smtlib::BVUREM, x, y), mk_app2(th, smtlib::BVUREM, z, y)),
+            "ite_bv_op bvurem right", true);
+        (void)h2;
+    }
+
+    // 3. EQUAL_CONST mixed runs, EQUAL_ITE_INVERTED, EQUAL_BV_UDIV1, EQUAL_BV_MUL_UDIV_ZERO.
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        BvRewriter rw(th);
+        BvTheory bvt(th, silent);
+        Sort* bool_s = th.bool_sort();
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Term* c = th.term(th.declare_fun("c", {}, bool_s));
+        Term* p = th.term(th.declare_fun("p", {}, bool_s));
+        Term* q = th.term(th.declare_fun("q", {}, bool_s));
+        Term* a = th.term(th.declare_fun("a", {}, bv8));
+        Term* b = th.term(th.declare_fun("b", {}, bv8));
+
+        Term* r_and_c = check_equiv(th, rw, bvt,
+            th.mk_eq(mk_app2(th, smtlib::BVAND, a, b), th.bitvec_const(BigInt(0x3c), 8)),
+            "equal_const bvand 0x3c", true);
+        chk(r_and_c->is_application() && r_and_c->as_app()->function()->name() == smtlib::AND,
+            "bvand mixed const splits into AND");
+        Term* r_or_c = check_equiv(th, rw, bvt,
+            th.mk_eq(mk_app2(th, smtlib::BVOR, a, b), th.bitvec_const(BigInt(0x0f), 8)),
+            "equal_const bvor 0x0f", true);
+        chk(r_or_c->is_application() && r_or_c->as_app()->function()->name() == smtlib::AND,
+            "bvor mixed const splits into AND");
+
+        check_equiv(th, rw, bvt, th.mk_eq(p, th.mk_not(th.mk_ite(c, p, q))),
+                    "equal_ite_inverted bool", true);
+        check_equiv(th, rw, bvt, th.mk_eq(a, mk_app1(th, smtlib::BVNOT, th.mk_ite(c, b, a))),
+                    "equal_ite_inverted bv", true);
+
+        chk(check_equiv(th, rw, bvt,
+                        th.mk_eq(th.bitvec_const(BigInt(0), 8),
+                                 mk_app2(th, smtlib::BVUDIV, th.bitvec_const(BigInt(0xff), 8), a)),
+                        "equal_bv_udiv1", true) == th.false_term(),
+            "(= 0 (bvudiv ~0 a)) -> false");
+        check_equiv(th, rw, bvt,
+                    th.mk_eq(mk_app2(th, smtlib::BVMUL, mk_app2(th, smtlib::BVUDIV, a, b), b),
+                             th.bitvec_const(BigInt(0), 8)),
+                    "equal_bv_mul_udiv_zero", true);
+        // Spot-check boundary values for bvmul(bvudiv(a, b), b) == 0 via SMT model check.
+        std::string smt_z = R"(
+            (set-option :print-success false)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-const a (_ BitVec 8))
+            (declare-const b (_ BitVec 8))
+            (push 1)
+            (assert (= (bvmul (bvudiv a b) b) #x00))
+            (assert (not (or (= b #x00) (bvugt b a))))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (= (bvmul (bvudiv a b) b) #x00))
+            (assert (= b #x00))
+            (check-sat)
+            (pop 1)
+        )";
+        chk(run_smt(smt_z) == "unsat\nsat\n", "equal_bv_mul_udiv_zero smt check");
+    }
+
+    // 4. BV_ADD_ITE1/2, BV_ADD_SHL, BV_MUL_BV1/ITE/CONST_ADD, BV_AND_XOR/XNOR,
+    //    BV_SHR_NOT, NORM_BV_CONCAT_BV_NOT, BV_CONCAT_AND, BV_SLT_BV_UDIV1, BV_ULT_ITE/BV_SLT_ITE.
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        BvRewriter rw(th);
+        BvTheory bvt(th, silent);
+        Sort* bool_s = th.bool_sort();
+        Sort* bv1 = th.get_bitvec_sort(1);
+        Sort* bv4 = th.get_bitvec_sort(4);
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Term* c = th.term(th.declare_fun("c", {}, bool_s));
+        Term* x = th.term(th.declare_fun("x", {}, bv8));
+        Term* y = th.term(th.declare_fun("y", {}, bv8));
+        Term* z = th.term(th.declare_fun("z", {}, bv8));
+        Term* b1a = th.term(th.declare_fun("b1a", {}, bv1));
+        Term* b1b = th.term(th.declare_fun("b1b", {}, bv1));
+        Term* h = th.term(th.declare_fun("h", {}, bv4));
+        Term* l = th.term(th.declare_fun("l", {}, bv4));
+        Term* zero8 = th.bitvec_const(BigInt(0), 8);
+
+        // BV_ADD_SHL is lowered at bitblast time to preserve ring algebra during rewriting.
+        Term* add_shl = mk_app2(th, smtlib::BVADD, x, mk_app2(th, smtlib::BVSHL, y, x));
+        Term* or_shl = mk_app2(th, smtlib::BVOR, x, mk_app2(th, smtlib::BVSHL, y, x));
+        chk(rw.rewrite(add_shl, {}) == add_shl, "bv_add_shl preserves bvadd during rewriting");
+        chk(bvt.solve(std::vector<Term*>{th.mk_not(th.mk_eq(add_shl, or_shl))}, {}, kBvBackend) == BvResult::UNSAT,
+            "bv_add_shl bitblast lowering is sound");
+        bvt.reset();
+        check_equiv(th, rw, bvt,
+            mk_app2(th, smtlib::BVADD,
+                    mk_app1(th, smtlib::BVNOT, th.mk_ite(c, x, y)),
+                    mk_app1(th, smtlib::BVNOT, th.mk_ite(c, x, z))),
+            "bv_add_ite1 bvnot", true);
+        check_equiv(th, rw, bvt,
+            mk_app2(th, smtlib::BVADD, x, th.mk_ite(c, zero8, y)),
+            "bv_add_ite2 general", true);
+
+        Term* r_mul1 = check_equiv(th, rw, bvt, mk_app2(th, smtlib::BVMUL, b1a, b1b), "bv_mul_bv1", true);
+        chk(r_mul1->is_application() && r_mul1->as_app()->function()->name() == smtlib::BVAND,
+            "1-bit bvmul -> bvand");
+        check_equiv(th, rw, bvt, mk_app2(th, smtlib::BVMUL, x, th.mk_ite(c, zero8, y)), "bv_mul_ite", true);
+        check_equiv(th, rw, bvt,
+            mk_app2(th, smtlib::BVMUL, th.bitvec_const(BigInt(3), 8),
+                    mk_app2(th, smtlib::BVADD, x, th.bitvec_const(BigInt(5), 8))),
+            "bv_mul_const_add", true);
+
+        check_equiv(th, rw, bvt, mk_app2(th, smtlib::BVAND, x, mk_app2(th, smtlib::BVXOR, x, y)),
+                    "bv_and_xor", true);
+        check_equiv(th, rw, bvt,
+                    mk_app2(th, smtlib::BVAND, x, mk_app1(th, smtlib::BVNOT, mk_app2(th, smtlib::BVXOR, x, y))),
+                    "bv_and_xnor", true);
+        check_equiv(th, rw, bvt,
+                    mk_app2(th, smtlib::BVAND, mk_app1(th, smtlib::BVNOT, x), mk_app2(th, smtlib::BVXOR, x, y)),
+                    "bv_and_not_xor", true);
+
+        check_equiv(th, rw, bvt,
+                    mk_app2(th, smtlib::BVLSHR, mk_app1(th, smtlib::BVNOT, x), x),
+                    "bv_shr_not", true);
+
+        Term* r_cat_not = check_equiv(th, rw, bvt,
+            mk_app2(th, smtlib::CONCAT, mk_app1(th, smtlib::BVNOT, h), mk_app1(th, smtlib::BVNOT, l)),
+            "norm_bv_concat_bv_not", true);
+        chk(r_cat_not->is_application() && r_cat_not->as_app()->function()->name() == smtlib::BVNOT,
+            "concat(bvnot, bvnot) -> bvnot(concat)");
+
+        check_equiv(th, rw, bvt,
+            mk_app2(th, smtlib::CONCAT,
+                    mk_app1(th, smtlib::BVNOT, mk_app2(th, smtlib::BVAND, h, th.bitvec_const(BigInt(0x5), 4))),
+                    l),
+            "bv_concat_and bvnot", true);
+
+        Term* r_slt_div = check_equiv(th, rw, bvt,
+            mk_app2(th, smtlib::BVSLT, zero8,
+                    mk_app2(th, smtlib::BVUDIV, th.bitvec_const(BigInt(0x7f), 8), x)),
+            "bv_slt_bv_udiv1 pos", true);
+        chk(r_slt_div->is_application() && r_slt_div->as_app()->function()->name() == smtlib::AND,
+            "bvslt 0 (bvudiv pos x) -> and");
+        // msb(c) == 1 must NOT apply BV_SLT_BV_UDIV1.
+        Term* slt_neg_c = mk_app2(th, smtlib::BVSLT, zero8,
+                                  mk_app2(th, smtlib::BVUDIV, th.bitvec_const(BigInt(0x80), 8), x));
+        chk(check_equiv(th, rw, bvt, slt_neg_c, "bv_slt_bv_udiv1 neg c", false) == slt_neg_c,
+            "bvslt 0 (bvudiv neg x) untouched");
+        // w = 1 boundary case: (bvslt #b0 (bvudiv #b0 b1a)) is always false.
+        chk(check_equiv(th, rw, bvt,
+                        mk_app2(th, smtlib::BVSLT, th.bitvec_const(BigInt(0), 1),
+                                mk_app2(th, smtlib::BVUDIV, th.bitvec_const(BigInt(0), 1), b1a)),
+                        "bv_slt_bv_udiv1 w=1", true) == th.false_term(),
+            "bvslt 0 (bvudiv 0 b1) -> false");
+
+        check_equiv(th, rw, bvt,
+            mk_app2(th, smtlib::BVULT, th.mk_ite(c, x, y), th.mk_ite(c, x, z)),
+            "bv_ult_ite", true);
+        check_equiv(th, rw, bvt,
+                    mk_app2(th, smtlib::BVSGE,
+                            mk_app1(th, smtlib::BVNOT, th.mk_ite(c, y, x)),
+                            mk_app1(th, smtlib::BVNOT, th.mk_ite(c, z, x))),
+                    "bv_slt_ite bvnot", true);
+    }
+
+    // 5. BvNormalize::normalize_bv_eq const-mul-over-add AIG tie-break.
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        BvTheory bvt(th, silent);
+        Sort* bv8 = th.get_bitvec_sort(8);
+        std::vector<Term*> vs;
+        for (int i = 0; i < 6; ++i) vs.push_back(th.term(th.declare_fun("n" + std::to_string(i), {}, bv8)));
+        Term* lhs = mk_app2(th, smtlib::BVADD,
+                            mk_app2(th, smtlib::BVMUL, th.bitvec_const(BigInt(3), 8),
+                                    mk_app2(th, smtlib::BVADD, vs[0], vs[1])),
+                            vs[2]);
+        Term* rhs = mk_app2(th, smtlib::BVADD,
+                            mk_app2(th, smtlib::BVADD, vs[3], vs[4]),
+                            mk_app2(th, smtlib::BVADD, vs[5], th.bitvec_const(BigInt(1), 8)));
+        Term* eq = th.mk_eq(lhs, rhs);
+        Term* norm = BvNormalize::normalize_bv_eq(th, eq);
+        chk(bvt.solve(std::vector<Term*>{th.mk_not(th.mk_eq(eq, norm))}, {}, kBvBackend) == BvResult::UNSAT,
+            "normalize_bv_eq sound");
+        bvt.reset();
+    }
+
+    // 6. BvPreproc::apply_embedded_constraints recurses into BV ops without self-cycles.
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        BvTheory bvt(th, silent);
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Term* x = th.term(th.declare_fun("x", {}, bv8));
+        Term* y = th.term(th.declare_fun("y", {}, bv8));
+        Term* cond = mk_app2(th, smtlib::BVULT, x, y);
+        Term* a1 = th.mk_eq(mk_app2(th, smtlib::BVADD, x,
+                                    th.mk_ite(cond, th.bitvec_const(BigInt(1), 8), th.bitvec_const(BigInt(2), 8))),
+                            th.bitvec_const(BigInt(5), 8));
+        std::vector<Term*> as{cond, a1};
+        std::vector<bool> skip(as.size(), false);
+        bool ch = BvPreproc::apply_embedded_constraints(th, as, skip);
+        chk(ch && as[0] == cond && as[1] != a1, "embedded_constraints recurses into bvadd/ite without self-cycle");
+        // Verify original and simplified assertions are equisatisfiable (x + 1 == 5 && x < y).
+        chk(bvt.solve(as, {}, kBvBackend) == BvResult::SAT, "embedded_constraints result SAT");
+        bvt.reset();
+    }
+
+    // 7. BvPreproc::apply_skeleton_preproc runs under default "auto" backend when CaDiCaL is present.
+#ifdef HELIX_HAS_CADICAL
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        Sort* bool_s = th.bool_sort();
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Term* p = th.term(th.declare_fun("p", {}, bool_s));
+        Term* q = th.term(th.declare_fun("q", {}, bool_s));
+        Term* x = th.term(th.declare_fun("x", {}, bv8));
+        // Skeleton forces p = true and q = true via (or p q) and (not q) -> Wait: make p forced!
+        // (and (or p q) (or p (not q))) forces p = true.
+        std::vector<Term*> as{
+            th.mk_or(p, q),
+            th.mk_or(p, th.mk_not(q)),
+            th.mk_eq(x, th.mk_ite(p, th.bitvec_const(BigInt(7), 8), th.bitvec_const(BigInt(9), 8))),
+        };
+        std::vector<bool> skip(as.size(), false);
+        size_t before = as.size();
+        bool unsat = BvPreproc::apply_skeleton_preproc(th, as, skip, "auto");
+        chk(!unsat && as.size() > before, "skeleton_preproc runs under auto backend and extracts backbone");
+    }
+#endif
+
+    // 8. AigCnfEncoder 4-clause match_ite and parent_count > 1 guard.
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        auto sat1 = make_sat_solver(kBvBackend, th, silent);
+        AigMgr mgr1;
+        AigLit c = mgr1.mk_var(), t = mgr1.mk_var(), e = mgr1.mk_var();
+        AigLit ite = mgr1.mk_ite(c, t, e);
+        AigCnfEncoder enc1(mgr1, *sat1);
+        enc1.encode(ite);
+        chk(enc1.stats().num_ites == 1 && enc1.stats().num_clauses == 4 && enc1.stats().num_lits == 12,
+            "match_ite uses 4-clause Tseitin encoding");
+
+        auto sat2 = make_sat_solver(kBvBackend, th, silent);
+        AigMgr mgr2;
+        AigLit c2 = mgr2.mk_var(), t2 = mgr2.mk_var(), e2 = mgr2.mk_var(), x2 = mgr2.mk_var();
+        AigLit ite2 = mgr2.mk_ite(c2, t2, e2);
+        // Share one inner AND node (~(c2 & ~t2)) so parent_count > 1 disables match_ite extraction.
+        AigLit shared = mgr2.mk_and(c2, mgr2.mk_not(t2));
+        AigLit other = mgr2.mk_and(shared, x2);
+        AigCnfEncoder enc2(mgr2, *sat2);
+        enc2.encode(ite2);
+        enc2.encode(other);
+        chk(mgr2.parent_count(shared) > 1 && enc2.stats().num_ites == 0,
+            "match_ite skips shared inner AND (parent_count > 1)");
+    }
+
+    // 9. Lazy abstraction refinement emits at most 1 violated lemma per term per round.
+    {
+        AigMgr aig;
+        BitBlaster bb(aig);
+        uint32_t w = 8;
+        auto mk_bv = [&]() {
+            Bits v;
+            for (uint32_t i = 0; i < w; ++i) v.push_back(aig.mk_var());
+            return v;
+        };
+        Bits x = mk_bv(), s = mk_bv(), t = mk_bv();
+        // Pick values violating multiple MUL/UDIV/UREM lemmas at once.
+        size_t mul_cnt = 0;
+        uint64_t mul_mask = 0;
+        chk(emit_violated_mul_lemmas(aig, bb, w, x, s, t, BigInt(0), BigInt(0), BigInt(1), mul_mask,
+                                     [&](const std::vector<AigLit>&) { ++mul_cnt; return true; }),
+            "mul lemma emitted");
+        chk(mul_cnt == 1, "emit_violated_mul_lemmas emits at most 1 lemma per round");
+
+        size_t udiv_cnt = 0;
+        uint64_t udiv_mask = 0;
+        chk(emit_violated_udiv_lemmas(aig, bb, w, x, s, t, BigInt(5), BigInt(255), BigInt(7), udiv_mask,
+                                      [&](const std::vector<AigLit>&) { ++udiv_cnt; return true; }),
+            "udiv lemma emitted");
+        chk(udiv_cnt >= 1, "emit_violated_udiv_lemmas emits violated lemmas in batch");
+        udiv_cnt = 0;
+        chk(!emit_violated_udiv_lemmas(aig, bb, w, x, s, t, BigInt(5), BigInt(255), BigInt(7), udiv_mask,
+                                       [&](const std::vector<AigLit>&) { ++udiv_cnt; return true; }) &&
+                udiv_cnt == 0,
+            "emit_violated_udiv_lemmas deduplicates via mask");
+
+        size_t urem_cnt = 0;
+        uint64_t urem_mask = 0;
+        chk(emit_violated_urem_lemmas(aig, bb, w, x, s, t, BigInt(3), BigInt(2), BigInt(5), urem_mask,
+                                      [&](const std::vector<AigLit>&) { ++urem_cnt; return true; }),
+            "urem lemma emitted");
+        chk(urem_cnt == 1, "emit_violated_urem_lemmas emits at most 1 lemma per round");
+    }
+
+    std::cout << "[PASS] test_bv_bitwuzla_parity_rewrites\n";
+}
+
 int run_bv_tests() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -4240,6 +4746,7 @@ int run_bv_tests() {
     test_bv_qfbv_perf_regressions();
     test_bv_qfabv_perf_regressions_r2();
     test_bv_qfabv_perf_regressions_r3();
+    test_bv_bitwuzla_parity_rewrites();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

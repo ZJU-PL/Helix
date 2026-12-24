@@ -981,7 +981,24 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
     else if (name == smtlib::BVNOR && ps.size() == 2) res = bb_->bv_nor(encode_bv(ps[0], env), encode_bv(ps[1], env));
     else if (name == smtlib::BVXNOR && ps.size() == 2) res = bb_->bv_xnor(encode_bv(ps[0], env), encode_bv(ps[1], env));
     else if (name == smtlib::BVCOMP && ps.size() == 2) res = bb_->bv_comp(encode_bv(ps[0], env), encode_bv(ps[1], env));
-    else if (name == smtlib::BVADD) { res = encode_bv(ps[0], env); for (size_t i = 1; i < ps.size(); ++i) res = bb_->bv_add(res, encode_bv(ps[i], env)); }
+    else if (name == smtlib::BVADD) {
+        // BV_ADD_SHL at bitblast time: (bvadd a (bvshl b a)) == (bvor a (bvshl b a))
+        // because bits >= a of a are 0 (a < 2^a). Lowering here preserves ring algebra during rewriting.
+        if (ps.size() == 2) {
+            auto is_shl_by = [](Term* x, Term* y) noexcept {
+                return y->is_application() && y->as_app()->function()->name() == smtlib::BVSHL &&
+                       y->as_app()->num_params() == 2 && y->as_app()->param(1) == x;
+            };
+            if (is_shl_by(ps[0], ps[1]) || is_shl_by(ps[1], ps[0])) {
+                res = bb_->bv_or(encode_bv(ps[0], env), encode_bv(ps[1], env));
+            } else {
+                res = bb_->bv_add(encode_bv(ps[0], env), encode_bv(ps[1], env));
+            }
+        } else {
+            res = encode_bv(ps[0], env);
+            for (size_t i = 1; i < ps.size(); ++i) res = bb_->bv_add(res, encode_bv(ps[i], env));
+        }
+    }
     else if (name == smtlib::BVSUB && ps.size() == 2) res = bb_->bv_sub(encode_bv(ps[0], env), encode_bv(ps[1], env));
     else if (name == smtlib::BVMUL) {
         res = encode_bv(ps[0], env);
@@ -3062,7 +3079,8 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                 }
                 if (need_skeleton) {
                     size_t before_sz = new_rewritten.size();
-                    if (BvPreproc::apply_skeleton_preproc(th_, new_rewritten, skip_assert, backend,
+                    if (BvPreproc::apply_skeleton_preproc(th_, new_rewritten, skip_assert,
+                                                          sat_ ? sat_->name() : backend,
                                                           &is_subst_def, &seen_backbone, term_req_)) {
                         return BvResult::UNSAT;
                     }
