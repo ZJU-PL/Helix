@@ -4901,6 +4901,137 @@ static void test_bv_global_adder_and_shift_rewrites() {
     std::cout << "[PASS] test_bv_global_adder_and_shift_rewrites\n";
 }
 
+static void test_bv_extract_and_div_zero_rewrites() {
+    using namespace helix::bv;
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "FAIL test_bv_extract_and_div_zero_rewrites: " << msg << "\n";
+            std::abort();
+        }
+    };
+    DefaultLogger silent;
+    silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
+#ifdef HELIX_HAS_CADICAL
+    constexpr std::string_view kBvBackend = "cadical";
+#else
+    constexpr std::string_view kBvBackend = "auto";
+#endif
+    auto mk1 = [](Theory& th, std::string_view op, Term* a) {
+        Sort* s1[1] = {a->sort()};
+        return th.term(th.get_function(op, s1), a);
+    };
+    auto mk2 = [](Theory& th, std::string_view op, Term* a, Term* b) {
+        Sort* s2[2] = {a->sort(), b->sort()};
+        return th.term(th.get_function(op, s2), a, b);
+    };
+    auto mk_ext = [](Theory& th, Term* a, uint32_t hi, uint32_t lo) {
+        std::string sh = std::to_string(hi);
+        std::string sl = std::to_string(lo);
+        std::array<std::string_view, 2> idxs{sh, sl};
+        std::array<Sort*, 1> s1{a->sort()};
+        return th.term(th.get_function_with_result(smtlib::EXTRACT, idxs, nullptr, s1), a);
+    };
+    auto check_equiv = [&](Theory& th, BvRewriter& rw, BvTheory& bvt, Term* lhs, const char* label,
+                           bool require_changed = true) -> Term* {
+        Term* r = rw.rewrite(lhs, {});
+        if (require_changed && r == lhs) {
+            std::cerr << "FAIL test_bv_extract_and_div_zero_rewrites (not simplified): " << label << "\n";
+            std::abort();
+        }
+        Term* diff = th.mk_not(th.mk_eq(lhs, r));
+        if (bvt.solve(std::vector<Term*>{diff}, {}, kBvBackend) != BvResult::UNSAT) {
+            std::cerr << "FAIL test_bv_extract_and_div_zero_rewrites (unsound): " << label << "\n";
+            std::abort();
+        }
+        bvt.reset();
+        return r;
+    };
+
+    // 1. BV_EXTRACT_AND/OR/XOR guard: push only when a child is const or extract.
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        BvRewriter rw(th);
+        BvTheory bvt(th, silent);
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Sort* bv16 = th.get_bitvec_sort(16);
+        Term* x = th.term(th.declare_fun("x", {}, bv8));
+        Term* y = th.term(th.declare_fun("y", {}, bv8));
+        Term* w = th.term(th.declare_fun("w", {}, bv16));
+        for (const char* op : {smtlib::BVAND, smtlib::BVOR, smtlib::BVXOR}) {
+            Term* e_var = mk_ext(th, mk2(th, op, x, y), 6, 2);
+            Term* r_var = check_equiv(th, rw, bvt, e_var, "extract bitwise vars kept", false);
+            chk(r_var->is_application() && r_var->as_app()->function()->name() == smtlib::EXTRACT,
+                "extract bitwise vars must not push unconditionally");
+
+            Term* e_const = mk_ext(th, mk2(th, op, x, th.bitvec_const(BigInt(0x0f), 8)), 7, 4);
+            Term* r_const = check_equiv(th, rw, bvt, e_const, "extract bitwise const pushes");
+            chk(!(r_const->is_application() && r_const->as_app()->function()->name() == smtlib::EXTRACT &&
+                  r_const->as_app()->param(0)->is_application() &&
+                  r_const->as_app()->param(0)->as_app()->function()->name() == op),
+                "extract bitwise const must simplify past bitwise op");
+
+            Term* e_ext = mk_ext(th, mk2(th, op, x, mk_ext(th, w, 7, 0)), 5, 1);
+            Term* r_ext = check_equiv(th, rw, bvt, e_ext, "extract bitwise extract pushes");
+            chk(r_ext->is_application() && r_ext->as_app()->function()->name() == op,
+                "extract bitwise extract must push");
+        }
+    }
+
+    // 2. Guarded extract does not explode on chained bvand/ite/bvlshr (nextpoweroftwo pattern).
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        BvRewriter rw(th);
+        Sort* bv64 = th.get_bitvec_sort(64);
+        Term* x = th.term(th.declare_fun("x", {}, bv64));
+        Term* cur = x;
+        for (uint32_t k = 1; k < 64; ++k) {
+            Term* ncur = mk1(th, smtlib::BVNOT, cur);
+            Term* sh = th.bitvec_const(BigInt(k), 64);
+            Term* cond = th.mk_eq(mk_ext(th, cur, 63, 63), th.bitvec_const(BigInt(1), 1));
+            Term* ashr = th.mk_ite(cond,
+                                   mk1(th, smtlib::BVNOT, mk2(th, smtlib::BVLSHR, ncur, sh)),
+                                   mk2(th, smtlib::BVLSHR, cur, sh));
+            cur = mk2(th, smtlib::BVAND, ncur, mk1(th, smtlib::BVNOT, ashr));
+        }
+        size_t before_terms = th.num_terms();
+        Term* out = rw.rewrite(cur, {});
+        chk(out != nullptr, "chained bvand/ite/bvlshr rewrite succeeds");
+        size_t created = th.num_terms() - before_terms;
+        chk(created < 20000, "chained bvand/ite/bvlshr must not blow up terms");
+    }
+
+    // 3. BV_UDIV_ZERO, BV_UDIV_SAME, BV_UREM_ZERO (incl. w=1 edge cases).
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        BvRewriter rw(th);
+        BvTheory bvt(th, silent);
+        for (uint32_t w : {1u, 8u}) {
+            Sort* bs = th.get_bitvec_sort(w);
+            Term* x = th.term(th.declare_fun("x_" + std::to_string(w), {}, bs));
+            Term* z = th.bitvec_const(BigInt(0), w);
+            Term* one = th.bitvec_const(BigInt(1), w);
+            Term* all1 = th.bitvec_const(BigInt::pow2(w) - BigInt(1), w);
+
+            Term* r_dz = check_equiv(th, rw, bvt, mk2(th, smtlib::BVUDIV, z, x), "bvudiv 0 x");
+            chk(r_dz->is_application() && r_dz->as_app()->function()->name() == smtlib::ITE,
+                "bvudiv 0 x -> ite");
+
+            Term* r_ds = check_equiv(th, rw, bvt, mk2(th, smtlib::BVUDIV, x, x), "bvudiv x x");
+            if (w == 1) chk(r_ds == all1, "bvudiv x x (w=1) -> #b1");
+            else chk(r_ds->is_application() && r_ds->as_app()->function()->name() == smtlib::ITE,
+                     "bvudiv x x -> ite");
+
+            chk(check_equiv(th, rw, bvt, mk2(th, smtlib::BVUREM, z, x), "bvurem 0 x") == z,
+                "bvurem 0 x -> 0");
+            // Constant checks stay folded directly.
+            chk(rw.rewrite(mk2(th, smtlib::BVUDIV, z, z), {}) == all1, "bvudiv 0 0 -> all1");
+            chk(rw.rewrite(mk2(th, smtlib::BVUDIV, z, one), {}) == z, "bvudiv 0 1 -> 0");
+        }
+    }
+
+    std::cout << "[PASS] test_bv_extract_and_div_zero_rewrites\n";
+}
+
 int run_bv_tests() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -4925,6 +5056,7 @@ int run_bv_tests() {
     test_bv_qfabv_perf_regressions_r3();
     test_bv_bitwuzla_parity_rewrites();
     test_bv_global_adder_and_shift_rewrites();
+    test_bv_extract_and_div_zero_rewrites();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

@@ -32,6 +32,7 @@ public:
     }
     bool all_satisfied() const noexcept { return all_satisfied_; }
     void collect_nl_terms(std::unordered_set<Term*, TermPtrHash, TermPtrEq>& out) const;
+    const std::unordered_set<Term*, TermPtrHash, TermPtrEq>& cached_nl_terms() const;
 
     // Called from LinArSolve::final_check() after Simplex + diseq + Int + Nelson-Oppen succeed.
     // Returns a conflict clause if an immediate contradiction is derived, or nullptr otherwise.
@@ -101,6 +102,12 @@ private:
     std::vector<size_t> divide_marks_;
 
     std::unordered_set<std::string> emitted_keys_;
+    mutable std::unordered_set<Term*, TermPtrHash, TermPtrEq> nl_terms_cache_;
+    mutable bool nl_terms_dirty_ = true;
+    struct ProdVal { Rational mv, xv, yv; bool violated = false; };
+    std::vector<ProdVal> prod_vals_buf_;
+    size_t slack_index_var_count_ = 0;
+    std::vector<std::vector<uint32_t>> var_two_slacks_;
     int rounds_ = 0;
     int total_lemmas_ = 0;
     bool all_satisfied_ = true;

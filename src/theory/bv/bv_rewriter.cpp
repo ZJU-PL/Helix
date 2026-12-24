@@ -1361,11 +1361,17 @@ Term* BvRewriter::rewrite_extract(FunctionSymbol* fn, Term* arg, uint32_t hi, ui
     }
     if ((iname == smtlib::BVAND || iname == smtlib::BVOR || iname == smtlib::BVXOR) &&
         ia->num_params() == 2) {
-        Term* a = make_extract(ia->param(0), hi, lo);
-        Term* b = make_extract(ia->param(1), hi, lo);
-        if (a->id() > b->id()) std::swap(a, b);
-        Sort* s2[2] = {a->sort(), b->sort()};
-        return th_.term(th_.get_function(iname, s2), a, b);
+        auto is_const_val_extract = [](const Term* t) noexcept {
+            return t->is_constant() ||
+                   (t->is_application() && t->as_app()->function()->name() == smtlib::EXTRACT);
+        };
+        if (is_const_val_extract(ia->param(0)) || is_const_val_extract(ia->param(1))) {
+            Term* a = make_extract(ia->param(0), hi, lo);
+            Term* b = make_extract(ia->param(1), hi, lo);
+            if (a->id() > b->id()) std::swap(a, b);
+            Sort* s2[2] = {a->sort(), b->sort()};
+            return th_.term(th_.get_function(iname, s2), a, b);
+        }
     }
     if (lo == 0 && iname == smtlib::BVNEG && ia->num_params() == 1 && out_w < aw) {
         Term* a = make_extract(ia->param(0), hi, 0);
@@ -3560,6 +3566,16 @@ Term* BvRewriter::rewrite_app(
             if (ps[0]->is_constant() && ps[1]->is_constant()) {
                 return th_.bitvec_const(BigInt::smt_div(bv_val(ps[0]), bv_val(ps[1])), w);
             }
+            if (is_bv_zero(ps[0])) {
+                Term* z = th_.bitvec_const(BigInt(0), w);
+                return th_.mk_ite(th_.mk_eq(ps[1], z), th_.bitvec_const(all1, w), z);
+            }
+            if (ps[0] == ps[1]) {
+                if (w == 1) return th_.bitvec_const(all1, 1);
+                Term* z = th_.bitvec_const(BigInt(0), w);
+                return th_.mk_ite(th_.mk_eq(ps[0], z), th_.bitvec_const(all1, w),
+                                  th_.bitvec_const(BigInt(1), w));
+            }
             uint32_t k = 0;
             if (is_bv_pow2(ps[1], k) && k >= 1) {
                 if (k >= w) return th_.bitvec_const(BigInt(0), w);
@@ -3574,6 +3590,7 @@ Term* BvRewriter::rewrite_app(
             if (is_bv_zero(ps[1])) return ps[0];
             if (is_bv_one(ps[1])) return th_.bitvec_const(BigInt(0), w);
             if (ps[0] == ps[1]) return th_.bitvec_const(BigInt(0), w);
+            if (is_bv_zero(ps[0])) return th_.bitvec_const(BigInt(0), w);
             if (ps[0]->is_constant() && ps[1]->is_constant()) {
                 return th_.bitvec_const(BigInt::smt_mod(bv_val(ps[0]), bv_val(ps[1])), w);
             }
@@ -3961,6 +3978,22 @@ Term* BvRewriter::rewrite_app(
         if (name == smtlib::BVULE && (is_bv_zero(a) || is_bv_all1(b))) return th_.true_term();
         if (name == smtlib::BVUGT && is_bv_zero(a)) return th_.false_term();
         if (name == smtlib::BVUGE && (is_bv_all1(a) || is_bv_zero(b))) return th_.true_term();
+        if (name == smtlib::BVSLT || name == smtlib::BVSLE ||
+            name == smtlib::BVSGT || name == smtlib::BVSGE) {
+            uint32_t pw = a->sort()->bitvec_width();
+            auto is_min_s = [&](const Term* t) {
+                return t->is_constant() &&
+                       t->as_const()->rational().numerator() == cached_pow2(pw - 1);
+            };
+            auto is_max_s = [&](const Term* t) {
+                return t->is_constant() &&
+                       t->as_const()->rational().numerator() == cached_pow2(pw - 1) - BigInt(1);
+            };
+            if (name == smtlib::BVSLT && (is_min_s(b) || is_max_s(a))) return th_.false_term();
+            if (name == smtlib::BVSLE && (is_min_s(a) || is_max_s(b))) return th_.true_term();
+            if (name == smtlib::BVSGT && (is_min_s(a) || is_max_s(b))) return th_.false_term();
+            if (name == smtlib::BVSGE && (is_min_s(b) || is_max_s(a))) return th_.true_term();
+        }
         if (a->is_constant() && b->is_constant()) {
             uint32_t pw = a->sort()->bitvec_width();
             BigInt va = a->as_const()->rational().numerator();

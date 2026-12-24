@@ -67,11 +67,17 @@ struct LinVar {
     // Bound atoms defined over this variable (sorted ascending by bound/value for propagation)
     std::vector<BoundConstraint*> bounds;
     std::vector<LAEquality*> equalities;
-    bool bounds_dirty = false; // true if a bound was added while lower/upper was finite
-    bool eqs_dirty = false;    // true if an equality was added while lower/upper was finite
+    bool lower_bounds_dirty = false; // true if a bound < lower was added while lower was finite
+    bool upper_bounds_dirty = false; // true if a bound >= upper was added while upper was finite
+    bool lower_eqs_dirty = false;    // true if an equality < lower was added while lower was finite
+    bool upper_eqs_dirty = false;    // true if an equality > upper was added while upper was finite
 
-    // Column occurrence set: indices of basic rows containing this non-basic var
-    std::vector<uint32_t> col_rows;
+    // Column occurrence set: (row_idx, pos_in_row) of basic rows containing this non-basic var
+    struct ColEntry {
+        uint32_t row_idx;
+        uint32_t pos;
+    };
+    std::vector<ColEntry> col_rows;
 
     // Shared CC term if Nelson-Oppen shared
     CCTerm* cc_term = nullptr;
@@ -208,8 +214,9 @@ public:
 private:
     struct TableauRow {
         uint32_t basic_var = 0;
-        std::vector<uint32_t> idx;   // strictly sorted nonbasic var_ids
-        std::vector<Rational> coeff; // parallel nonzero coefficients
+        std::vector<uint32_t> idx;     // strictly sorted nonbasic var_ids
+        std::vector<uint32_t> col_pos; // parallel index into vars_[idx[k]]->col_rows
+        std::vector<Rational> coeff;   // parallel nonzero Rational coefficients
 
         size_t size() const noexcept { return idx.size(); }
         bool empty() const noexcept { return idx.empty(); }
@@ -230,6 +237,8 @@ private:
         InfinitesimalNumber old_bound;
         Literal old_reason;
         bool old_strict;
+        bool old_bounds_dirty;
+        bool old_eqs_dirty;
     };
 
     struct LiteralMark {
@@ -243,7 +252,7 @@ private:
     Clause* assert_lower(LinVar* v, const InfinitesimalNumber& bound, Literal reason, bool strict);
     Clause* assert_upper(LinVar* v, const InfinitesimalNumber& bound, Literal reason, bool strict);
     void update_nonbasic_value(LinVar* v, const ExactInfinitesimalNumber& new_val);
-    void pivot(uint32_t row_idx, uint32_t entering_var);
+    void pivot(uint32_t row_idx, uint32_t entering_var, size_t epos);
     Clause* try_soi_step(bool& out_pivoted);
     Clause* solve_simplex();
     Clause* make_row_conflict(const TableauRow& row, bool violated_lower);
@@ -271,8 +280,13 @@ private:
     BoundConstraint* get_or_create_var_bound(LinVar* v, const InfinitesimalNumber& b);
     LAEquality* get_or_create_var_eq(LinVar* v, const Rational& val);
 
-    void add_col_entry(uint32_t var_id, uint32_t row_idx);
-    void remove_col_entry(uint32_t var_id, uint32_t row_idx);
+    uint32_t add_col_entry(uint32_t var_id, uint32_t row_idx, uint32_t pos);
+    void remove_col_entry(uint32_t var_id, uint32_t row_idx, uint32_t col_pos);
+    void sync_row_oob(uint32_t row_idx);
+    LAAnnotation* make_la_annot(std::string_view rule);
+    const TautologyAnnotation* taut_eq() const noexcept;
+    const TautologyAnnotation* taut_em() const noexcept;
+    const TautologyAnnotation* taut_share() const noexcept;
 
     DPLLEngine& engine_;
     CClosure* cc_ = nullptr;
@@ -315,20 +329,33 @@ private:
         bool operator==(const SlackKey& o) const noexcept {
             return def == o.def;
         }
+        bool operator==(const std::vector<std::pair<uint32_t, Rational>>& o) const noexcept {
+            return def == o;
+        }
     };
     struct SlackKeyHash {
-        size_t operator()(const SlackKey& k) const noexcept {
+        using is_transparent = void;
+        size_t operator()(const std::vector<std::pair<uint32_t, Rational>>& def) const noexcept {
             uint32_t h = 0x811c9dc5u;
-            for (const auto& [vid, coeff] : k.def) {
+            for (const auto& [vid, coeff] : def) {
                 h = hash_utils::hash_jenkins(h, vid);
                 h = hash_utils::hash_jenkins(h, coeff.hash_code());
             }
             return h;
         }
+        size_t operator()(const SlackKey& k) const noexcept {
+            return (*this)(k.def);
+        }
+    };
+    struct SlackKeyEq {
+        using is_transparent = void;
+        bool operator()(const SlackKey& a, const SlackKey& b) const noexcept { return a.def == b.def; }
+        bool operator()(const SlackKey& a, const std::vector<std::pair<uint32_t, Rational>>& b) const noexcept { return a.def == b; }
+        bool operator()(const std::vector<std::pair<uint32_t, Rational>>& a, const SlackKey& b) const noexcept { return a == b.def; }
     };
 
     std::unordered_map<Term*, LinVar*, TermPtrHash, TermPtrEq> base_var_map_;
-    std::unordered_map<SlackKey, LinVar*, SlackKeyHash> slack_map_;
+    std::unordered_map<SlackKey, LinVar*, SlackKeyHash, SlackKeyEq> slack_map_;
     std::unordered_map<BoundKey, BoundConstraint*, BoundKeyHash> bound_map_;
     std::unordered_map<EqKey, LAEquality*, EqKeyHash> eq_map_;
 
@@ -380,9 +407,15 @@ private:
     uint64_t num_cuts_ = 0;
 
     // Reusable scratch buffers (avoid per-pivot / per-SOI / per-clause heap churn)
+    mutable std::vector<std::pair<uint32_t, Rational>> aff_def_buf_;
     std::vector<uint32_t> pivot_idx_buf_;
+    std::vector<uint32_t> pivot_colpos_buf_;
     std::vector<Rational> pivot_coeff_buf_;
-    std::vector<uint32_t> pivot_other_rows_;
+    std::vector<LinVar::ColEntry> pivot_other_rows_;
+    std::vector<std::pair<uint32_t, size_t>> no_by_rep_buf_;
+    std::vector<std::pair<Rational, size_t>> no_by_val_buf_;
+    std::vector<size_t> no_active_buf_;
+    std::vector<uint8_t> no_shared_mult_buf_;
     std::vector<Rational> work_vals_;
     std::vector<uint32_t> work_gen_;
     std::vector<uint32_t> work_ids_;
@@ -393,6 +426,9 @@ private:
     std::vector<uint32_t> soi_grad_gen_;
     std::vector<uint32_t> soi_grad_ids_;
     uint32_t soi_cur_gen_ = 0;
+    std::vector<int8_t> row_oob_dir_;
+    std::vector<uint32_t> row_oob_pos_;
+    std::vector<uint32_t> oob_rows_;
     std::vector<uint32_t> seen_lit_stamp_;
     uint32_t seen_lit_gen_ = 0;
 

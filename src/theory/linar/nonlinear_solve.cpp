@@ -271,20 +271,20 @@ bool find_rational_roots(const Poly& p_int, std::vector<Rational>& out_roots) {
     if (!get_small_divisors(a0.to_i64(), ps, 16) || !get_small_divisors(ad.to_i64(), qs, 16)) {
         return false;
     }
-    std::unordered_set<std::string> seen;
     for (int64_t num : ps) {
         for (int64_t den : qs) {
             Rational r1 = Rational::value_of(num, den);
-            if (poly_eval(p, r1).is_zero() && seen.insert(r1.to_string()).second) {
+            if (poly_eval(p, r1).is_zero()) {
                 out_roots.push_back(r1);
             }
             Rational r2 = r1.negate();
-            if (poly_eval(p, r2).is_zero() && seen.insert(r2.to_string()).second) {
+            if (poly_eval(p, r2).is_zero()) {
                 out_roots.push_back(r2);
             }
         }
     }
     std::sort(out_roots.begin(), out_roots.end());
+    out_roots.erase(std::unique(out_roots.begin(), out_roots.end()), out_roots.end());
     return true;
 }
 
@@ -314,16 +314,19 @@ bool isolate_roots_rec(const Poly& p_sf, const std::vector<Poly>& seq,
         // Nudge away from mid to isolate remaining roots cleanly
         Rational eps = hi.sub(lo).div(Rational::value_of(1024, 1));
         Rational ml = mid.sub(eps), mr = mid.add(eps);
-        for (int k = 0; k < 20 && (ml <= lo || poly_eval(p_sf, ml).is_zero() ||
-             sturm_var_at(seq, ml) - sturm_var_at(seq, mr) != 1); ++k) {
+        int v_ml = sturm_var_at(seq, ml);
+        int v_mr = sturm_var_at(seq, mr);
+        for (int k = 0; k < 20 && (ml <= lo || poly_eval(p_sf, ml).is_zero() || v_ml - v_mr != 1); ++k) {
             eps = eps.div(Rational::two());
             ml = mid.sub(eps);
             mr = mid.add(eps);
+            v_ml = sturm_var_at(seq, ml);
+            v_mr = sturm_var_at(seq, mr);
         }
         if (ml <= lo || mr >= hi) return false;
-        if (sturm_var_at(seq, ml) - sturm_var_at(seq, mr) != 1) return false;
-        return isolate_roots_rec(p_sf, seq, lo, v_lo, ml, sturm_var_at(seq, ml), depth + 1, out) &&
-               isolate_roots_rec(p_sf, seq, mr, sturm_var_at(seq, mr), hi, v_hi, depth + 1, out);
+        if (v_ml - v_mr != 1) return false;
+        return isolate_roots_rec(p_sf, seq, lo, v_lo, ml, v_ml, depth + 1, out) &&
+               isolate_roots_rec(p_sf, seq, mr, v_mr, hi, v_hi, depth + 1, out);
     }
     int v_mid = sturm_var_at(seq, mid);
     return isolate_roots_rec(p_sf, seq, lo, v_lo, mid, v_mid, depth + 1, out) &&
@@ -512,6 +515,7 @@ void NonlinearSolve::register_mul(Term* prod_term, const std::vector<Term*>& fac
         Term* m = (i == 0) ? prod_term : th_.term(mul_f, std::vector<Term*>(sorted.begin() + i, sorted.end()));
         if (seen_products_.insert(m).second) {
             products_.push_back({m, lhs, cur_rhs, is_int});
+            nl_terms_dirty_ = true;
         }
         cur_rhs = m;
     }
@@ -521,9 +525,10 @@ void NonlinearSolve::register_divmod(Term* a, Term* b, Term* div_term, Term* mod
     if (!a || !b || !div_term) return;
     if (seen_divmods_.insert(div_term).second) {
         divmods_.push_back({a, b, div_term, mod_term});
+        nl_terms_dirty_ = true;
     } else if (mod_term) {
         for (auto& dm : divmods_) {
-            if (dm.div_t == div_term && !dm.mod_t) { dm.mod_t = mod_term; break; }
+            if (dm.div_t == div_term && !dm.mod_t) { dm.mod_t = mod_term; nl_terms_dirty_ = true; break; }
         }
     }
 }
@@ -532,6 +537,7 @@ void NonlinearSolve::register_divide(Term* a, Term* b, Term* q_term) {
     if (!a || !b || !q_term) return;
     if (seen_divides_.insert(q_term).second) {
         divides_.push_back({a, b, q_term});
+        nl_terms_dirty_ = true;
     }
 }
 
@@ -622,7 +628,9 @@ bool NonlinearSolve::emit_clause(std::vector<Literal> lits, const std::string& d
     }
     (void)any_false;
     if (!dedup_key.empty()) emitted_keys_.insert(dedup_key);
-    auto* ann = engine_.own_annotation<LAAnnotation>("Nonlinear");
+    const IAnnotation* ann = engine_.is_proof_generation_enabled()
+        ? engine_.own_annotation<LAAnnotation>("Nonlinear")
+        : nullptr;
     ++total_lemmas_;
     --budget;
     if (!any_undef) {
@@ -861,23 +869,26 @@ bool NonlinearSolve::refine_product(const Product& p, int& budget, Clause*& out_
             LinVar* xvar = linar_.find_existing_affine_var(xa, x_off, x_sc);
             if (mvar && xvar && m_sc.is_one() && x_sc.is_one() && m_off.is_zero() && x_off.is_zero()) {
                 std::vector<Rational> vtx_cands;
-                for (const LinVar* sv : linar_.vars()) {
-                    if (!sv->is_slack || sv->def.size() != 2) continue;
-                    Rational ca, cb;
-                    if (sv->def[0].first == mvar->id && sv->def[1].first == xvar->id) {
-                        ca = sv->def[0].second; cb = sv->def[1].second;
-                    } else if (sv->def[1].first == mvar->id && sv->def[0].first == xvar->id) {
-                        ca = sv->def[1].second; cb = sv->def[0].second;
-                    } else {
-                        continue;
-                    }
-                    if (ca.is_zero() || cb.is_zero()) continue;
-                    Rational vx = cb.negate().div(Rational::two().mul(ca));
-                    if (is_int && !vx.is_integral()) {
-                        vtx_cands.push_back(vx.floor());
-                        vtx_cands.push_back(vx.ceil());
-                    } else {
-                        vtx_cands.push_back(std::move(vx));
+                if (mvar->id < var_two_slacks_.size()) {
+                    const auto& lvars = linar_.vars();
+                    for (uint32_t sid : var_two_slacks_[mvar->id]) {
+                        const LinVar* sv = lvars[sid];
+                        Rational ca, cb;
+                        if (sv->def[0].first == mvar->id && sv->def[1].first == xvar->id) {
+                            ca = sv->def[0].second; cb = sv->def[1].second;
+                        } else if (sv->def[1].first == mvar->id && sv->def[0].first == xvar->id) {
+                            ca = sv->def[1].second; cb = sv->def[0].second;
+                        } else {
+                            continue;
+                        }
+                        if (ca.is_zero() || cb.is_zero()) continue;
+                        Rational vx = cb.negate().div(Rational::two().mul(ca));
+                        if (is_int && !vx.is_integral()) {
+                            vtx_cands.push_back(vx.floor());
+                            vtx_cands.push_back(vx.ceil());
+                        } else {
+                            vtx_cands.push_back(std::move(vx));
+                        }
                     }
                 }
                 for (const Rational& rvx : vtx_cands) {
@@ -899,18 +910,21 @@ bool NonlinearSolve::refine_product(const Product& p, int& budget, Clause*& out_
         LinVar* yvar = linar_.find_existing_affine_var(ya, y_off, y_sc);
         if (xvar && yvar && x_sc.is_one() && y_sc.is_one() && x_off.is_zero() && y_off.is_zero()) {
             bool has_sum = false, has_dif = false;
-            for (const LinVar* sv : linar_.vars()) {
-                if (!sv->is_slack || sv->def.size() != 2) continue;
-                Rational cx, cy;
-                if (sv->def[0].first == xvar->id && sv->def[1].first == yvar->id) {
-                    cx = sv->def[0].second; cy = sv->def[1].second;
-                } else if (sv->def[1].first == xvar->id && sv->def[0].first == yvar->id) {
-                    cx = sv->def[1].second; cy = sv->def[0].second;
-                } else {
-                    continue;
+            if (xvar->id < var_two_slacks_.size()) {
+                const auto& lvars = linar_.vars();
+                for (uint32_t sid : var_two_slacks_[xvar->id]) {
+                    const LinVar* sv = lvars[sid];
+                    Rational cx, cy;
+                    if (sv->def[0].first == xvar->id && sv->def[1].first == yvar->id) {
+                        cx = sv->def[0].second; cy = sv->def[1].second;
+                    } else if (sv->def[1].first == xvar->id && sv->def[0].first == yvar->id) {
+                        cx = sv->def[1].second; cy = sv->def[0].second;
+                    } else {
+                        continue;
+                    }
+                    if (cx == cy && cx.is_one()) has_sum = true;
+                    else if (cx == cy.negate() && (cx.is_one() || cx.negate().is_one())) has_dif = true;
                 }
-                if (cx == cy && cx.is_one()) has_sum = true;
-                else if (cx == cy.negate() && (cx.is_one() || cx.negate().is_one())) has_dif = true;
             }
             if (has_sum) {
                 Rational s0 = xv.add(yv);
@@ -1192,17 +1206,18 @@ bool NonlinearSolve::refine_divide(const Divide& dv, int& budget, Clause*& out_c
 
 bool NonlinearSolve::check_common_factors(int& budget, Clause*& out_conflict) {
     bool added = false;
+    const bool use_cache = (prod_vals_buf_.size() == products_.size());
     for (size_t i = 0; i < products_.size(); ++i) {
         const auto& p1 = products_[i];
-        Rational m1 = linar_.get_model_value(p1.prod);
-        Rational x1 = linar_.get_model_value(p1.x);
-        Rational y1 = linar_.get_model_value(p1.y);
+        const Rational m1 = use_cache ? prod_vals_buf_[i].mv : linar_.get_model_value(p1.prod);
+        const Rational x1 = use_cache ? prod_vals_buf_[i].xv : linar_.get_model_value(p1.x);
+        const Rational y1 = use_cache ? prod_vals_buf_[i].yv : linar_.get_model_value(p1.y);
         for (size_t j = i + 1; j < products_.size(); ++j) {
             const auto& p2 = products_[j];
             if (p1.is_int != p2.is_int) continue;
-            Rational m2 = linar_.get_model_value(p2.prod);
-            Rational x2 = linar_.get_model_value(p2.x);
-            Rational y2 = linar_.get_model_value(p2.y);
+            const Rational m2 = use_cache ? prod_vals_buf_[j].mv : linar_.get_model_value(p2.prod);
+            const Rational x2 = use_cache ? prod_vals_buf_[j].xv : linar_.get_model_value(p2.x);
+            const Rational y2 = use_cache ? prod_vals_buf_[j].yv : linar_.get_model_value(p2.y);
 
             // Match shared factor (a1 == a2) with distinct other factors (b1, b2)
             auto check_pair = [&](Term* a, Term* b1, Term* b2, const Rational& av,
@@ -1782,12 +1797,14 @@ bool NonlinearSolve::check_hyperbolic_factoring(int& budget, Clause*& out_confli
 
         // Match a*m + b*x + c*y = target  =>  a*x*y + b*x + c*y + (-target) = 0
         const Product* matched_p = nullptr;
+        uint32_t matched_mvid = UINT32_MAX;
         Rational ca, cb, cc;
         for (const auto& [vid, coeff] : sv->def) {
             auto it = prod_by_vid.find(vid);
             if (it != prod_by_vid.end()) {
                 if (matched_p) { matched_p = nullptr; break; }
                 matched_p = it->second;
+                matched_mvid = vid;
                 ca = coeff;
             }
         }
@@ -1797,7 +1814,7 @@ bool NonlinearSolve::check_hyperbolic_factoring(int& budget, Clause*& out_confli
         LinVar* yv = linar_.find_existing_affine_var(SMTAffineTerm::from_term(matched_p->y), yo, ys);
         bool ok = true;
         for (const auto& [vid, coeff] : sv->def) {
-            if (matched_p && vid == linar_.find_existing_affine_var(SMTAffineTerm::from_term(matched_p->prod), xo, xs)->id) continue;
+            if (vid == matched_mvid) continue;
             if (vid == xv->id) cb = cb.add(coeff);
             else if (vid == yv->id) cc = cc.add(coeff);
             else { ok = false; break; }
@@ -2164,20 +2181,22 @@ Clause* NonlinearSolve::check_and_refine() {
         all_satisfied_ = true;
         return nullptr;
     }
+    if (engine_.is_termination_requested()) return nullptr;
     all_satisfied_ = true;
     int budget = MAX_LEMMAS_PER_CALL;
     Clause* conflict = nullptr;
     bool any_violated = false;
     bool any_added = false;
 
-    for (const auto& p : products_) {
+    prod_vals_buf_.resize(products_.size());
+    for (size_t i = 0; i < products_.size(); ++i) {
+        const auto& p = products_[i];
         Rational mv = linar_.get_model_value(p.prod);
         Rational xv = linar_.get_model_value(p.x);
         Rational yv = linar_.get_model_value(p.y);
-        if (mv != xv.mul(yv)) {
-            any_violated = true;
-            break;
-        }
+        bool viol = (mv != xv.mul(yv));
+        prod_vals_buf_[i] = {std::move(mv), std::move(xv), std::move(yv), viol};
+        if (viol) any_violated = true;
     }
     if (!any_violated) {
         for (const auto& dm : divmods_) {
@@ -2208,6 +2227,23 @@ Clause* NonlinearSolve::check_and_refine() {
         return nullptr;
     }
 
+    // Incrementally maintain var_id -> 2-var slack indices for O(deg) lookup in refine_product()
+    const auto& lvars = linar_.vars();
+    if (lvars.size() < slack_index_var_count_) {
+        var_two_slacks_.clear();
+        slack_index_var_count_ = 0;
+    }
+    if (lvars.size() > slack_index_var_count_) {
+        var_two_slacks_.resize(lvars.size());
+        for (size_t vid = slack_index_var_count_; vid < lvars.size(); ++vid) {
+            const LinVar* sv = lvars[vid];
+            if (!sv->is_slack || sv->def.size() != 2) continue;
+            var_two_slacks_[sv->def[0].first].push_back(static_cast<uint32_t>(vid));
+            var_two_slacks_[sv->def[1].first].push_back(static_cast<uint32_t>(vid));
+        }
+        slack_index_var_count_ = lvars.size();
+    }
+
     all_satisfied_ = false;
     if (rounds_ < MAX_ROUNDS && total_lemmas_ < MAX_TOTAL_LEMMAS && budget > 0) {
         // Phase 1: Exact algebraic refutations & global propagation first (solves hard UNSAT in 1 round!)
@@ -2224,13 +2260,10 @@ Clause* NonlinearSolve::check_and_refine() {
     }
 
     // Phase 2: Incremental linearization lemmas per violated constraint
-    for (const auto& p : products_) {
-        Rational mv = linar_.get_model_value(p.prod);
-        Rational xv = linar_.get_model_value(p.x);
-        Rational yv = linar_.get_model_value(p.y);
-        if (mv != xv.mul(yv)) {
+    for (size_t i = 0; i < products_.size(); ++i) {
+        if (prod_vals_buf_[i].violated) {
             if (rounds_ < MAX_ROUNDS && total_lemmas_ < MAX_TOTAL_LEMMAS && budget > 0) {
-                any_added |= refine_product(p, budget, conflict);
+                any_added |= refine_product(products_[i], budget, conflict);
                 if (conflict) return conflict;
             }
         }
@@ -2299,6 +2332,7 @@ void NonlinearSolve::pop() {
         }
     }
     clear_round_state();
+    nl_terms_dirty_ = true;
 }
 
 void NonlinearSolve::clear_round_state() {
@@ -2306,6 +2340,15 @@ void NonlinearSolve::clear_round_state() {
     rounds_ = 0;
     total_lemmas_ = 0;
     all_satisfied_ = true;
+}
+
+const std::unordered_set<Term*, TermPtrHash, TermPtrEq>& NonlinearSolve::cached_nl_terms() const {
+    if (nl_terms_dirty_) {
+        nl_terms_cache_.clear();
+        collect_nl_terms(nl_terms_cache_);
+        nl_terms_dirty_ = false;
+    }
+    return nl_terms_cache_;
 }
 
 void NonlinearSolve::collect_nl_terms(std::unordered_set<Term*, TermPtrHash, TermPtrEq>& out) const {
@@ -2345,6 +2388,10 @@ void NonlinearSolve::reset() {
     prod_marks_.clear();
     divmod_marks_.clear();
     divide_marks_.clear();
+    nl_terms_cache_.clear();
+    nl_terms_dirty_ = true;
+    var_two_slacks_.clear();
+    slack_index_var_count_ = 0;
     clear_round_state();
 }
 

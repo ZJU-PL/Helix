@@ -325,23 +325,34 @@ Rational Rational::add(const Rational& o) const {
         return (den_ == 0) ? *this : o;
     }
     // At least one is big rational
-    BigInt tn = numerator(), td = denominator();
-    BigInt on = o.numerator(), od = o.denominator();
+    BigInt tn_tmp, td_tmp, on_tmp, od_tmp;
+    const BigInt& tn = (den_ == -1) ? big_ptr()->num : (tn_tmp = BigInt(num_));
+    const BigInt& td = (den_ == -1) ? big_ptr()->den : (td_tmp = BigInt(den_));
+    const BigInt& on = (o.den_ == -1) ? o.big_ptr()->num : (on_tmp = BigInt(o.num_));
+    const BigInt& od = (o.den_ == -1) ? o.big_ptr()->den : (od_tmp = BigInt(o.den_));
     if (td == od) {
         return value_of(tn + on, td);
     }
     if (td.is_one()) {
-        BigInt n = tn * od + on;
-        return make_big(std::move(n), std::move(od));
+        return make_big(tn * od + on, od);
     }
     if (od.is_one()) {
-        BigInt n = on * td + tn;
-        return make_big(std::move(n), std::move(td));
+        return make_big(on * td + tn, td);
     }
     BigInt g = BigInt::gcd(td, od);
     BigInt tdg = td / g;
     BigInt odg = od / g;
-    return value_of(tn * odg + on * tdg, td * odg);
+    BigInt new_n = tn * odg + on * tdg;
+    if (new_n.is_zero()) return zero();
+    BigInt new_d = td * odg;
+    if (!g.is_one()) {
+        BigInt g2 = BigInt::gcd(new_n, g);
+        if (!g2.is_one()) {
+            new_n = new_n / g2;
+            new_d = new_d / g2;
+        }
+    }
+    return make_big(std::move(new_n), std::move(new_d));
 }
 
 Rational Rational::sub(const Rational& o) const {
@@ -393,7 +404,16 @@ Rational Rational::mul(const Rational& o) const {
     if (o.is_one()) return *this;
     if (is_mone()) return o.negate();
     if (o.is_mone()) return negate();
-    return value_of(numerator() * o.numerator(), denominator() * o.denominator());
+    BigInt tn_tmp, td_tmp, on_tmp, od_tmp;
+    const BigInt& tn = (den_ == -1) ? big_ptr()->num : (tn_tmp = BigInt(num_));
+    const BigInt& td = (den_ == -1) ? big_ptr()->den : (td_tmp = BigInt(den_));
+    const BigInt& on = (o.den_ == -1) ? o.big_ptr()->num : (on_tmp = BigInt(o.num_));
+    const BigInt& od = (o.den_ == -1) ? o.big_ptr()->den : (od_tmp = BigInt(o.den_));
+    BigInt g1 = od.is_one() ? BigInt::one() : BigInt::gcd(tn, od);
+    BigInt g2 = td.is_one() ? BigInt::one() : BigInt::gcd(on, td);
+    BigInt rn = (g1.is_one() ? tn : (tn / g1)) * (g2.is_one() ? on : (on / g2));
+    BigInt rd = (g2.is_one() ? td : (td / g2)) * (g1.is_one() ? od : (od / g1));
+    return make_big(std::move(rn), std::move(rd));
 }
 
 Rational& Rational::add_mul_inplace(const Rational& a, const Rational& b) {
@@ -475,6 +495,61 @@ Rational& Rational::add_mul_inplace(const Rational& a, const Rational& b) {
         *this = add(make_big(i128_to_bigint(pn), i128_to_bigint(pd)));
         return *this;
     }
+    if (den_ != 0 && a.den_ != 0 && b.den_ != 0) {
+        if (is_zero()) {
+            *this = a.mul(b);
+            return *this;
+        }
+        BigInt tn_tmp, td_tmp, an_tmp, ad_tmp, bn_tmp, bd_tmp;
+        const BigInt& tn = (den_ == -1) ? big_ptr()->num : (tn_tmp = BigInt(num_));
+        const BigInt& td = (den_ == -1) ? big_ptr()->den : (td_tmp = BigInt(den_));
+        const BigInt& an = (a.den_ == -1) ? a.big_ptr()->num : (an_tmp = BigInt(a.num_));
+        const BigInt& ad = (a.den_ == -1) ? a.big_ptr()->den : (ad_tmp = BigInt(a.den_));
+        const BigInt& bn = (b.den_ == -1) ? b.big_ptr()->num : (bn_tmp = BigInt(b.num_));
+        const BigInt& bd = (b.den_ == -1) ? b.big_ptr()->den : (bd_tmp = BigInt(b.den_));
+        // Cross-cancel product a*b
+        BigInt g1 = bd.is_one() ? BigInt::one() : BigInt::gcd(an, bd);
+        BigInt g2 = ad.is_one() ? BigInt::one() : BigInt::gcd(bn, ad);
+        BigInt pn = (g1.is_one() ? an : (an / g1)) * (g2.is_one() ? bn : (bn / g2));
+        BigInt pd = (g2.is_one() ? ad : (ad / g2)) * (g1.is_one() ? bd : (bd / g1));
+        if (td == pd) {
+            BigInt new_n = tn + pn;
+            if (new_n.is_zero()) { *this = zero(); return *this; }
+            if (td.is_one()) { *this = make_big(std::move(new_n), BigInt::one()); return *this; }
+            BigInt g = BigInt::gcd(new_n, td);
+            if (!g.is_one()) *this = make_big(new_n / g, td / g);
+            else *this = make_big(std::move(new_n), td);
+            return *this;
+        }
+        if (td.is_one()) {
+            BigInt new_n = std::move(pn);
+            mpz_addmul(new_n.raw(), tn.raw(), pd.raw());
+            *this = make_big(std::move(new_n), std::move(pd));
+            return *this;
+        }
+        if (pd.is_one()) {
+            BigInt new_n = tn;
+            mpz_addmul(new_n.raw(), pn.raw(), td.raw());
+            *this = make_big(std::move(new_n), td);
+            return *this;
+        }
+        BigInt g = BigInt::gcd(td, pd);
+        BigInt tdg = g.is_one() ? td : (td / g);
+        BigInt pdg = g.is_one() ? pd : (pd / g);
+        BigInt new_n = tn * pdg;
+        mpz_addmul(new_n.raw(), pn.raw(), tdg.raw());
+        if (new_n.is_zero()) { *this = zero(); return *this; }
+        BigInt new_d = td * pdg;
+        if (!g.is_one()) {
+            BigInt g2_add = BigInt::gcd(new_n, g);
+            if (!g2_add.is_one()) {
+                new_n = new_n / g2_add;
+                new_d = new_d / g2_add;
+            }
+        }
+        *this = make_big(std::move(new_n), std::move(new_d));
+        return *this;
+    }
     *this = add(a.mul(b));
     return *this;
 }
@@ -534,7 +609,19 @@ Rational Rational::div(const Rational& o) const {
         int s = signum();
         return s > 0 ? positive_infinity() : (s < 0 ? negative_infinity() : nan());
     }
-    return value_of(numerator() * o.denominator(), denominator() * o.numerator());
+    BigInt tn_tmp, td_tmp, on_tmp, od_tmp;
+    const BigInt& tn = (den_ == -1) ? big_ptr()->num : (tn_tmp = BigInt(num_));
+    const BigInt& td = (den_ == -1) ? big_ptr()->den : (td_tmp = BigInt(den_));
+    const BigInt& on_raw = (o.den_ == -1) ? o.big_ptr()->num : (on_tmp = BigInt(o.num_));
+    const BigInt& od_raw = (o.den_ == -1) ? o.big_ptr()->den : (od_tmp = BigInt(o.den_));
+    bool flip = on_raw.is_negative();
+    BigInt on_pos = flip ? -on_raw : on_raw;
+    BigInt od_signed = flip ? -od_raw : od_raw;
+    BigInt g1 = on_pos.is_one() ? BigInt::one() : BigInt::gcd(tn, on_pos);
+    BigInt g2 = td.is_one() ? BigInt::one() : BigInt::gcd(od_signed, td);
+    BigInt rn = (g1.is_one() ? tn : (tn / g1)) * (g2.is_one() ? od_signed : (od_signed / g2));
+    BigInt rd = (g2.is_one() ? td : (td / g2)) * (g1.is_one() ? on_pos : (on_pos / g1));
+    return make_big(std::move(rn), std::move(rd));
 }
 
 Rational Rational::negate() const {
@@ -621,11 +708,15 @@ Rational Rational::gcd(const Rational& o) const {
         }
         return value_of(BigInt(gn), i128_to_bigint(d));
     }
-    BigInt td = denominator(), od = o.denominator();
+    BigInt tn_tmp, td_tmp, on_tmp, od_tmp;
+    const BigInt& tn = (den_ == -1) ? big_ptr()->num : (tn_tmp = BigInt(num_));
+    const BigInt& td = (den_ == -1) ? big_ptr()->den : (td_tmp = BigInt(den_));
+    const BigInt& on = (o.den_ == -1) ? o.big_ptr()->num : (on_tmp = BigInt(o.num_));
+    const BigInt& od = (o.den_ == -1) ? o.big_ptr()->den : (od_tmp = BigInt(o.den_));
     BigInt gd = BigInt::gcd(td, od);
     BigInt d = (td / gd) * od;
-    BigInt n = BigInt::gcd(numerator(), o.numerator());
-    return value_of(n, d);
+    BigInt n = BigInt::gcd(tn, on);
+    return make_big(std::move(n), std::move(d));
 }
 
 int Rational::compare_to(const Rational& o) const noexcept {
@@ -641,8 +732,18 @@ int Rational::compare_to(const Rational& o) const noexcept {
     }
     if (den_ == 0) return num_;
     if (o.den_ == 0) return -o.num_;
-    BigInt lt = numerator() * o.denominator();
-    BigInt rt = o.numerator() * denominator();
+    int s1 = signum();
+    int s2 = o.signum();
+    if (s1 != s2) return s1 < s2 ? -1 : 1;
+    if (s1 == 0) return 0;
+    BigInt tn_tmp, td_tmp, on_tmp, od_tmp;
+    const BigInt& tn = (den_ == -1) ? big_ptr()->num : (tn_tmp = BigInt(num_));
+    const BigInt& td = (den_ == -1) ? big_ptr()->den : (td_tmp = BigInt(den_));
+    const BigInt& on = (o.den_ == -1) ? o.big_ptr()->num : (on_tmp = BigInt(o.num_));
+    const BigInt& od = (o.den_ == -1) ? o.big_ptr()->den : (od_tmp = BigInt(o.den_));
+    if (td == od) return tn.compare(on);
+    BigInt lt = tn * od;
+    BigInt rt = on * td;
     return lt.compare(rt);
 }
 

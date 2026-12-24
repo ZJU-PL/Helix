@@ -99,16 +99,22 @@ private:
         }
     };
 
+    struct SavedLink {
+        uint32_t node;
+        uint32_t parent;
+        uint32_t parent_edge;
+    };
+
     struct MergeUndo {
         uint32_t old_root;
         uint32_t new_root;
         size_t old_members_size;
         size_t edges_size;
-        std::vector<std::pair<uint32_t, std::pair<uint32_t, Rational>>> saved_tree;
+        std::vector<SavedLink> saved_tree;
     };
 
     uint32_t ensure_var(uint32_t ext_id);
-    void reroot(uint32_t x, std::vector<std::pair<uint32_t, std::pair<uint32_t, Rational>>>& saved);
+    void reroot(uint32_t x, std::vector<SavedLink>& saved);
     NormKey normalize_poly(const Poly& p) const;
     void reindex_poly(uint32_t pidx, std::vector<ImpliedEq>& out_eqs);
     void collect_poly_eq_edges(uint32_t p1, uint32_t p2, std::vector<uint32_t>& out) const;

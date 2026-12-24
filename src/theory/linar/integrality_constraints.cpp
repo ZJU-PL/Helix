@@ -5,12 +5,9 @@ namespace helix {
 namespace {
 
 // Positive rational GCD: gcd(a1/b1, a2/b2) = gcd(a1, a2) / lcm(b1, b2) (for reduced fractions).
-Rational rational_gcd(const Rational& x, const Rational& y) {
-    if (x.is_zero()) return y.abs();
-    if (y.is_zero()) return x.abs();
-    BigInt n = BigInt::gcd(x.numerator().abs(), y.numerator().abs());
-    BigInt d = BigInt::lcm(x.denominator(), y.denominator());
-    return Rational::value_of(n, d);
+// Reuse Rational::gcd() which has an inline 64-bit fast path (no BigInt heap churn).
+inline Rational rational_gcd(const Rational& x, const Rational& y) {
+    return x.gcd(y);
 }
 
 // Compute x mod p in [0, p) for rational x and positive rational p.
@@ -70,9 +67,9 @@ bool IntegralityConstraint::is_feasible(std::vector<uint32_t>& out_expl_vars) co
         return fixed_sum.is_integral();
     }
     // Check exists t in Z: (D/L)*t + A/B in Z  <=>  L mod B == 0.
-    // Note: since g = D/L is reduced and fixed_sum = A/B is reduced,
-    // fixed_sum / g * D = fixed_sum * L has denominator B / gcd(B, L).
-    // Thus L % B == 0 iff (fixed_sum * g.denominator()) is integral!
+    if (g.is_small() && fixed_sum.is_small()) {
+        return (g.small_den() % fixed_sum.small_den()) == 0;
+    }
     BigInt rem = BigInt::smt_mod(g.denominator(), fixed_sum.denominator());
     return rem.is_zero();
 }

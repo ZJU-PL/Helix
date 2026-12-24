@@ -23,8 +23,7 @@ uint32_t OffsetEqualityTable::ensure_var(uint32_t ext_id) {
     return it->second;
 }
 
-void OffsetEqualityTable::reroot(uint32_t x,
-                                 std::vector<std::pair<uint32_t, std::pair<uint32_t, Rational>>>& saved) {
+void OffsetEqualityTable::reroot(uint32_t x, std::vector<SavedLink>& saved) {
     std::vector<uint32_t> path;
     uint32_t cur = x;
     while (vars_[cur].parent != UINT32_MAX) {
@@ -34,9 +33,9 @@ void OffsetEqualityTable::reroot(uint32_t x,
     if (path.empty()) return;
     // Save old tree links along path before reversing
     for (uint32_t node : path) {
-        saved.push_back({node, {vars_[node].parent, Rational::value_of(vars_[node].parent_edge, 1)}});
+        saved.push_back({node, vars_[node].parent, vars_[node].parent_edge});
     }
-    saved.push_back({cur, {vars_[cur].parent, Rational::value_of(vars_[cur].parent_edge, 1)}});
+    saved.push_back({cur, vars_[cur].parent, vars_[cur].parent_edge});
     for (size_t i = path.size(); i > 0; --i) {
         uint32_t child = path[i - 1];
         uint32_t par = vars_[child].parent;
@@ -49,6 +48,21 @@ void OffsetEqualityTable::reroot(uint32_t x,
 }
 
 OffsetEqualityTable::NormKey OffsetEqualityTable::normalize_poly(const Poly& p) const {
+    if (p.def.size() == 1) {
+        const auto& [ext_v, coeff] = p.def[0];
+        NormKey key;
+        auto it = ext_to_int_.find(ext_v);
+        if (it == ext_to_int_.end()) {
+            key.const_off = p.const_off;
+            if (!coeff.is_zero()) key.terms.emplace_back(ext_v, coeff);
+            return key;
+        }
+        uint32_t iv = it->second;
+        uint32_t r_ext = int_to_ext_[vars_[iv].root];
+        key.const_off = vars_[iv].offset.is_zero() ? p.const_off : p.const_off.add(coeff.mul(vars_[iv].offset));
+        if (r_ext != kZeroVar && !coeff.is_zero()) key.terms.emplace_back(r_ext, coeff);
+        return key;
+    }
     std::unordered_map<uint32_t, Rational> acc;
     Rational coff = p.const_off;
     for (const auto& [ext_v, coeff] : p.def) {
@@ -173,7 +187,7 @@ bool OffsetEqualityTable::assert_offset_eq(uint32_t lhs_id, uint32_t rhs_id, con
     edges_.push_back({lhs_id, rhs_id, k, reason_tag});
 
     reroot(a, undo.saved_tree);
-    undo.saved_tree.push_back({a, {vars_[a].parent, Rational::value_of(vars_[a].parent_edge, 1)}});
+    undo.saved_tree.push_back({a, vars_[a].parent, vars_[a].parent_edge});
     vars_[a].parent = b;
     vars_[a].parent_edge = eidx;
 
@@ -233,9 +247,9 @@ void OffsetEqualityTable::backtrack_to(size_t m) {
         merge_undo_.pop_back();
         // Restore proof-tree parent links in reverse save order
         for (size_t i = undo.saved_tree.size(); i > 0; --i) {
-            const auto& [node, pr] = undo.saved_tree[i - 1];
-            vars_[node].parent = pr.first;
-            vars_[node].parent_edge = static_cast<uint32_t>(pr.second.small_num());
+            const SavedLink& sl = undo.saved_tree[i - 1];
+            vars_[sl.node].parent = sl.parent;
+            vars_[sl.node].parent_edge = sl.parent_edge;
         }
         // Recover delta from any moved member (members[old_members_size .. end))
         uint32_t rv = undo.new_root;
