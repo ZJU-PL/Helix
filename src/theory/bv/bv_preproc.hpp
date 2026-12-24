@@ -108,6 +108,37 @@ public:
                                      const std::vector<bool>& skip_assert,
                                      const std::vector<bool>* is_subst_def = nullptr,
                                      TerminationRequest* term_req = nullptr);
+
+    // Pass 5 (ripple_carry_elim):
+    // Recognizes word-level ripple-carry full-adder recurrences (width w >= 2):
+    //   sum  = a ^ b ^ c
+    //   cout = maj(a, b, c)  [(a&b)|(a&c)|(b&c) or (a&b)|(c&(a^b))]
+    //   c    = concat(cout[w-2:0], c0)  (directly or via extract slices + var aliases)
+    // Replaces the sum equality with `sum = bvadd(a, b, zero_extend(w-1, c0))`,
+    // elides the carry-recurrence equalities, and records exact closed-form
+    // substitutions for `c`, its aliases, and `cout` for model reconstruction.
+    static bool apply_ripple_carry_elim(Theory& th,
+                                        std::vector<Term*>& assertions,
+                                        std::vector<bool>& skip_assert,
+                                        const std::vector<bool>* is_subst_def,
+                                        SubstMap& subst_map,
+                                        std::vector<Term*>& subst_undo,
+                                        TermSet& declared_consts,
+                                        TerminationRequest* term_req = nullptr);
+
+    // Pass 6 (shifted_interval_prop):
+    // Collects top-level unsigned bounds `lo <= expr <= hi` (on any BV term `expr`) and
+    // proves non-wrapping of `(c0 + base) mod 2^w` either from `c0 <= lo <= hi < 2^w`
+    // or from an unconditional unsigned upper bound `c0 + max_u(base) < 2^w`.
+    // Rewrites comparisons between `expr` and constants anywhere in active assertions:
+    //   - folds comparisons provably true/false outside [lo, hi] (preserving defining bounds)
+    //   - translates `(c0 + base) ⋈ k` into `base ⋈ (k - c0)` when non-wrapping.
+    // Returns UNSAT if top-level unsigned bounds on the same term are empty.
+    static PreprocResult apply_shifted_interval_prop(Theory& th,
+                                                     std::vector<Term*>& assertions,
+                                                     const std::vector<bool>& skip_assert,
+                                                     const std::vector<bool>* is_subst_def = nullptr,
+                                                     TerminationRequest* term_req = nullptr);
 };
 
 } // namespace helix::bv

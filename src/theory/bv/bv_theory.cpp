@@ -2734,21 +2734,21 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     try {
     // Sync only newly added assertions since the previous solve() (incremental level mode!)
     size_t start_idx = synced_assertions_.size();
+    const bool allow_global_preproc = !lrat_mode_ && !track_cores && !track_assumptions && cur_level_ == 0 &&
+                                      assertion_marks.empty() && start_idx == 0;
     std::vector<Term*> new_rewritten;
     new_rewritten.reserve(assertions.size() > start_idx ? assertions.size() - start_idx : 0);
     for (size_t i = start_idx; i < assertions.size(); ++i) {
         if (should_cancel()) return BvResult::UNKNOWN;
         Term* ea = assertions[i] ? expand_definitions(th_, assertions[i], should_cancel) : th_.true_term();
         if (!ea) return BvResult::UNKNOWN;
-        Term* rw = rewriter_.rewrite(ea, subst_map_, term_req_);
-        new_rewritten.push_back(rw);
+        new_rewritten.push_back(allow_global_preproc ? ea : rewriter_.rewrite(ea, subst_map_, term_req_));
     }
 
     // Bitwuzla flatten_and on fresh level-0 non-core solves:
-    // Expand top-level (and a b ...) before variable substitution, embedded_constraints, skeleton_preproc, and BvSls!
+    // Expand top-level (and a b ...) before ripple-carry elimination, rewriting, substitution,
+    // embedded_constraints, skeleton_preproc, and BvSls!
     const size_t orig_batch_n = new_rewritten.size();
-    const bool allow_global_preproc = !lrat_mode_ && !track_cores && !track_assumptions && cur_level_ == 0 &&
-                                      assertion_marks.empty() && start_idx == 0;
     if (allow_global_preproc && !new_rewritten.empty()) {
         std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_flat;
         std::vector<Term*> st;
@@ -2782,6 +2782,17 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     // Scoped variable substitution (disabled when track_cores is true or when a single new batch spans multiple levels!)
     std::vector<bool> skip_assert(new_rewritten.size(), false);
     std::vector<bool> is_subst_def(new_rewritten.size(), false);
+    if (allow_global_preproc && !new_rewritten.empty()) {
+        BvPreproc::apply_ripple_carry_elim(
+            th_, new_rewritten, skip_assert, &is_subst_def,
+            subst_map_, subst_undo_, declared_consts_, term_req_);
+        for (size_t k = 0; k < new_rewritten.size(); ++k) {
+            if (should_cancel()) return BvResult::UNKNOWN;
+            if (!skip_assert[k]) {
+                new_rewritten[k] = rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_);
+            }
+        }
+    }
     auto reflatten_and_at = [&](size_t k) {
         if (!allow_global_preproc || skip_assert[k] || is_subst_def[k]) return;
         Term* t = new_rewritten[k];
@@ -3061,6 +3072,14 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                 if (rewrite_all_active()) return BvResult::UNSAT;
             }
             if (BvPreproc::apply_bv_order_prop(th_, new_rewritten, skip_assert, &is_subst_def, term_req_)) {
+                outer_changed = true;
+                need_skeleton = true;
+                if (rewrite_all_active()) return BvResult::UNSAT;
+            }
+            PreprocResult sir = BvPreproc::apply_shifted_interval_prop(
+                th_, new_rewritten, skip_assert, &is_subst_def, term_req_);
+            if (sir == PreprocResult::UNSAT) return BvResult::UNSAT;
+            if (sir == PreprocResult::CHANGED) {
                 outer_changed = true;
                 need_skeleton = true;
                 if (rewrite_all_active()) return BvResult::UNSAT;

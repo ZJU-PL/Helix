@@ -7,8 +7,10 @@
 #include "util/logger.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <map>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -1833,6 +1835,976 @@ bool BvPreproc::apply_cond_swap_elim(Theory& th,
         if (nr != assertions[i]) assertions[i] = nr;
     }
     return any_changed;
+}
+
+bool BvPreproc::apply_ripple_carry_elim(Theory& th,
+                                        std::vector<Term*>& assertions,
+                                        std::vector<bool>& skip_assert,
+                                        const std::vector<bool>* is_subst_def,
+                                        SubstMap& subst_map,
+                                        std::vector<Term*>& subst_undo,
+                                        TermSet& declared_consts,
+                                        TerminationRequest* term_req) {
+    if (assertions.size() < 2) return false;
+    if (skip_assert.size() < assertions.size()) skip_assert.resize(assertions.size(), false);
+
+    auto strip_annot = [](Term* t) noexcept {
+        while (t && t->is_annotated()) t = t->as_annot()->subterm();
+        return t;
+    };
+    auto is_bv_var_w = [](Term* t, uint32_t& out_w) noexcept {
+        if (!t || !t->is_application()) return false;
+        auto* app = t->as_app();
+        FunctionSymbol* fn = app->function();
+        Sort* rs = t->sort()->real_sort();
+        if (app->num_params() != 0 || !fn->is_uninterpreted() || fn->is_defined() ||
+            !rs->is_bitvec_sort()) {
+            return false;
+        }
+        out_w = rs->bitvec_width();
+        return out_w >= 2;
+    };
+    auto parse_idx = [](std::string_view s, uint32_t& out) noexcept {
+        uint64_t v = 0;
+        if (s.empty()) return false;
+        for (char c : s) {
+            if (c < '0' || c > '9') return false;
+            v = v * 10u + static_cast<uint64_t>(c - '0');
+            if (v > UINT32_MAX) return false;
+        }
+        out = static_cast<uint32_t>(v);
+        return true;
+    };
+    auto match_extract = [&](Term* t, Term*& out_arg, uint32_t& out_hi, uint32_t& out_lo) noexcept {
+        t = strip_annot(t);
+        if (!t || !t->is_application()) return false;
+        auto* app = t->as_app();
+        FunctionSymbol* fn = app->function();
+        if (fn->name() != smtlib::EXTRACT || app->num_params() != 1 || fn->indices().size() != 2) {
+            return false;
+        }
+        if (!parse_idx(fn->indices()[0], out_hi) || !parse_idx(fn->indices()[1], out_lo)) return false;
+        out_arg = strip_annot(app->param(0));
+        return out_arg != nullptr;
+    };
+    auto flatten_op = [&](Term* root, std::string_view op_name, std::vector<Term*>& out, size_t max_terms) {
+        out.clear();
+        std::vector<Term*> st{strip_annot(root)};
+        while (!st.empty()) {
+            Term* cur = strip_annot(st.back());
+            st.pop_back();
+            if (!cur) return false;
+            if (cur->is_application() && cur->as_app()->function()->name() == op_name &&
+                cur->as_app()->num_params() >= 1) {
+                auto ps = cur->as_app()->parameters();
+                if (out.size() + st.size() + ps.size() > max_terms) return false;
+                for (size_t i = ps.size(); i > 0; --i) st.push_back(ps[i - 1]);
+            } else {
+                out.push_back(cur);
+                if (out.size() > max_terms) return false;
+            }
+        }
+        return true;
+    };
+    auto sort3 = [](std::array<Term*, 3>& arr) noexcept {
+        std::sort(arr.begin(), arr.end(), [](Term* a, Term* b) { return a->id() < b->id(); });
+    };
+    auto match_xor3 = [&](Term* t, std::array<Term*, 3>& out) {
+        std::vector<Term*> flat;
+        if (!flatten_op(t, smtlib::BVXOR, flat, 3) || flat.size() != 3) return false;
+        out = {flat[0], flat[1], flat[2]};
+        sort3(out);
+        return true;
+    };
+    auto match_maj3 = [&](Term* t, std::array<Term*, 3>& out) {
+        std::vector<Term*> ors;
+        if (!flatten_op(t, smtlib::BVOR, ors, 3)) return false;
+        if (ors.size() == 3) {
+            std::array<std::pair<Term*, Term*>, 3> pairs;
+            for (size_t i = 0; i < 3; ++i) {
+                Term* oi = ors[i];
+                if (!oi->is_application() || oi->as_app()->function()->name() != smtlib::BVAND ||
+                    oi->as_app()->num_params() != 2) {
+                    return false;
+                }
+                Term* x = strip_annot(oi->as_app()->param(0));
+                Term* y = strip_annot(oi->as_app()->param(1));
+                if (x->id() > y->id()) std::swap(x, y);
+                pairs[i] = {x, y};
+            }
+            // Collect multiset of 6 endpoints: must be 3 distinct terms, each appearing twice,
+            // and all 3 pairs distinct (i.e. {(a,b), (a,c), (b,c)}).
+            std::array<Term*, 6> all{pairs[0].first, pairs[0].second,
+                                     pairs[1].first, pairs[1].second,
+                                     pairs[2].first, pairs[2].second};
+            std::sort(all.begin(), all.end(), [](Term* x, Term* y) { return x->id() < y->id(); });
+            if (all[0] != all[1] || all[2] != all[3] || all[4] != all[5]) return false;
+            if (all[0] == all[2] || all[2] == all[4]) return false;
+            if (pairs[0] == pairs[1] || pairs[0] == pairs[2] || pairs[1] == pairs[2]) return false;
+            out = {all[0], all[2], all[4]};
+            return true;
+        }
+        if (ors.size() == 2) {
+            for (size_t k = 0; k < 2; ++k) {
+                Term* p_ab = ors[k];
+                Term* p_cx = ors[1 - k];
+                if (!p_ab->is_application() || p_ab->as_app()->function()->name() != smtlib::BVAND ||
+                    p_ab->as_app()->num_params() != 2 ||
+                    !p_cx->is_application() || p_cx->as_app()->function()->name() != smtlib::BVAND ||
+                    p_cx->as_app()->num_params() != 2) {
+                    continue;
+                }
+                Term* a = strip_annot(p_ab->as_app()->param(0));
+                Term* b = strip_annot(p_ab->as_app()->param(1));
+                if (a == b) continue;
+                for (size_t j = 0; j < 2; ++j) {
+                    Term* c = strip_annot(p_cx->as_app()->param(j));
+                    Term* x = strip_annot(p_cx->as_app()->param(1 - j));
+                    if (!x->is_application() || x->as_app()->function()->name() != smtlib::BVXOR ||
+                        x->as_app()->num_params() != 2) {
+                        continue;
+                    }
+                    Term* x0 = strip_annot(x->as_app()->param(0));
+                    Term* x1 = strip_annot(x->as_app()->param(1));
+                    if (((x0 == a && x1 == b) || (x0 == b && x1 == a)) && c != a && c != b) {
+                        out = {a, b, c};
+                        sort3(out);
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+    auto match_concat_shifted = [&](Term* t, uint32_t w, Term*& out_cout, Term*& out_c0) {
+        t = strip_annot(t);
+        if (!t || !t->is_application() || t->as_app()->function()->name() != smtlib::CONCAT ||
+            t->as_app()->num_params() != 2) {
+            return false;
+        }
+        Term* hi_t = strip_annot(t->as_app()->param(0));
+        Term* lo_t = strip_annot(t->as_app()->param(1));
+        if (!lo_t || !lo_t->sort()->real_sort()->is_bitvec_sort() ||
+            lo_t->sort()->real_sort()->bitvec_width() != 1) {
+            return false;
+        }
+        Term* ex_arg = nullptr;
+        uint32_t ehi = 0, elo = 0;
+        if (!match_extract(hi_t, ex_arg, ehi, elo) || ehi != w - 2 || elo != 0) return false;
+        uint32_t uw = 0;
+        if (!is_bv_var_w(ex_arg, uw) || uw != w) return false;
+        out_cout = ex_arg;
+        out_c0 = lo_t;
+        return true;
+    };
+    auto occurs_any = [&](Term* root, const std::unordered_set<Term*, TermPtrHash, TermPtrEq>& banned) {
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
+        std::vector<Term*> st{strip_annot(root)};
+        while (!st.empty()) {
+            Term* cur = strip_annot(st.back());
+            st.pop_back();
+            if (!cur || !vis.insert(cur).second) continue;
+            if (banned.count(cur)) return true;
+            if (cur->is_application()) {
+                for (Term* p : cur->as_app()->parameters()) st.push_back(p);
+            }
+        }
+        return false;
+    };
+
+    struct MajCand {
+        size_t idx = 0;
+        Term* cout = nullptr;
+        uint32_t width = 0;
+        std::array<Term*, 3> args{};
+    };
+    struct XorKey {
+        Term* a;
+        Term* b;
+        Term* c;
+        bool operator==(const XorKey& o) const noexcept { return a == o.a && b == o.b && c == o.c; }
+    };
+    struct XorKeyHash {
+        size_t operator()(const XorKey& k) const noexcept {
+            size_t h = TermPtrHash{}(k.a);
+            h ^= TermPtrHash{}(k.b) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= TermPtrHash{}(k.c) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct XorCand {
+        size_t idx = 0;
+        Term* sum = nullptr;
+    };
+    struct PairKey {
+        Term* v;
+        Term* u;
+        bool operator==(const PairKey& o) const noexcept { return v == o.v && u == o.u; }
+    };
+    struct PairKeyHash {
+        size_t operator()(const PairKey& k) const noexcept {
+            size_t h = TermPtrHash{}(k.v);
+            h ^= TermPtrHash{}(k.u) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
+    // Pass 1: Quick scan for majority-of-3 equalities.
+    std::vector<MajCand> maj_cands;
+    for (size_t i = 0; i < assertions.size(); ++i) {
+        if (term_req && (i & 4095u) == 0 && term_req->is_termination_requested()) throw BvTimeout{};
+        if (is_skipped(i, skip_assert, is_subst_def) || !assertions[i]) continue;
+        Term* a = strip_annot(assertions[i]);
+        if (!a->is_application() || a->as_app()->function()->name() != smtlib::EQUALS ||
+            a->as_app()->num_params() != 2) {
+            continue;
+        }
+        Term* lhs = strip_annot(a->as_app()->param(0));
+        Term* rhs = strip_annot(a->as_app()->param(1));
+        uint32_t w = 0;
+        std::array<Term*, 3> args{};
+        if (is_bv_var_w(lhs, w) && match_maj3(rhs, args)) {
+            maj_cands.push_back({i, lhs, w, args});
+        } else if (is_bv_var_w(rhs, w) && match_maj3(lhs, args)) {
+            maj_cands.push_back({i, rhs, w, args});
+        }
+    }
+    if (maj_cands.empty()) return false;
+
+    // Pass 2: Index xor3, hi/lo carry slices, shifted concat defs, and pure var aliases.
+    std::unordered_map<XorKey, std::vector<XorCand>, XorKeyHash> xor_map;
+    std::unordered_map<PairKey, size_t, PairKeyHash> hi_eqs;
+    std::unordered_map<Term*, std::pair<Term*, size_t>, TermPtrHash, TermPtrEq> lo_eqs;
+    std::unordered_map<Term*, std::tuple<Term*, Term*, size_t>, TermPtrHash, TermPtrEq> cat_eqs;
+    std::unordered_map<Term*, std::vector<std::pair<Term*, size_t>>, TermPtrHash, TermPtrEq> alias_adj;
+
+    for (size_t i = 0; i < assertions.size(); ++i) {
+        if (is_skipped(i, skip_assert, is_subst_def) || !assertions[i]) continue;
+        Term* a = strip_annot(assertions[i]);
+        if (!a->is_application() || a->as_app()->function()->name() != smtlib::EQUALS ||
+            a->as_app()->num_params() != 2) {
+            continue;
+        }
+        Term* lhs = strip_annot(a->as_app()->param(0));
+        Term* rhs = strip_annot(a->as_app()->param(1));
+        if (!lhs->sort()->real_sort()->is_bitvec_sort()) continue;
+        uint32_t ew = lhs->sort()->real_sort()->bitvec_width();
+        if (ew >= 2) {
+            uint32_t wl = 0, wr = 0;
+            bool vl = is_bv_var_w(lhs, wl);
+            bool vr = is_bv_var_w(rhs, wr);
+            if (vl && vr && lhs != rhs && wl == wr) {
+                alias_adj[lhs].push_back({rhs, i});
+                alias_adj[rhs].push_back({lhs, i});
+                continue;
+            }
+            std::array<Term*, 3> xargs{};
+            if (match_xor3(rhs, xargs)) {
+                xor_map[{xargs[0], xargs[1], xargs[2]}].push_back({i, lhs});
+            }
+            if (match_xor3(lhs, xargs)) {
+                xor_map[{xargs[0], xargs[1], xargs[2]}].push_back({i, rhs});
+            }
+            Term *cout_t = nullptr, *c0_t = nullptr;
+            if (vl && match_concat_shifted(rhs, ew, cout_t, c0_t)) {
+                cat_eqs.try_emplace(lhs, cout_t, c0_t, i);
+            } else if (vr && match_concat_shifted(lhs, ew, cout_t, c0_t)) {
+                cat_eqs.try_emplace(rhs, cout_t, c0_t, i);
+            }
+            continue;
+        }
+        // 1-bit slice equalities
+        Term *la = nullptr, *ra = nullptr;
+        uint32_t lhi = 0, llo = 0, rhi = 0, rlo = 0;
+        bool l_ex = match_extract(lhs, la, lhi, llo);
+        bool r_ex = match_extract(rhs, ra, rhi, rlo);
+        if (l_ex && lhi == 0 && llo == 0) {
+            uint32_t lw = 0;
+            if (is_bv_var_w(la, lw)) lo_eqs.try_emplace(la, rhs, i);
+        }
+        if (r_ex && rhi == 0 && rlo == 0) {
+            uint32_t rw = 0;
+            if (is_bv_var_w(ra, rw)) lo_eqs.try_emplace(ra, lhs, i);
+        }
+    }
+    // Separate pass for (w-1)-bit hi slice equalities (= extract(w-1,1,v) extract(w-2,0,u)).
+    for (size_t i = 0; i < assertions.size(); ++i) {
+        if (is_skipped(i, skip_assert, is_subst_def) || !assertions[i]) continue;
+        Term* a = strip_annot(assertions[i]);
+        if (!a->is_application() || a->as_app()->function()->name() != smtlib::EQUALS ||
+            a->as_app()->num_params() != 2) {
+            continue;
+        }
+        Term* lhs = strip_annot(a->as_app()->param(0));
+        Term* rhs = strip_annot(a->as_app()->param(1));
+        Term *la = nullptr, *ra = nullptr;
+        uint32_t lhi = 0, llo = 0, rhi = 0, rlo = 0;
+        if (match_extract(lhs, la, lhi, llo) && match_extract(rhs, ra, rhi, rlo)) {
+            uint32_t lw = 0, rw = 0;
+            if (is_bv_var_w(la, lw) && is_bv_var_w(ra, rw) && lw == rw && lw >= 2) {
+                if (lhi == lw - 1 && llo == 1 && rhi == rw - 2 && rlo == 0) {
+                    hi_eqs.try_emplace({la, ra}, i);
+                } else if (rhi == rw - 1 && rlo == 1 && lhi == lw - 2 && llo == 0) {
+                    hi_eqs.try_emplace({ra, la}, i);
+                }
+            }
+        }
+    }
+
+    bool any_changed = false;
+    for (const auto& mc : maj_cands) {
+        if (is_skipped(mc.idx, skip_assert, is_subst_def)) continue;
+        if (subst_map.count(mc.cout)) continue;
+        auto xit = xor_map.find({mc.args[0], mc.args[1], mc.args[2]});
+        if (xit == xor_map.end()) continue;
+
+        bool matched = false;
+        for (size_t ci = 0; ci < 3 && !matched; ++ci) {
+            Term* c_term = mc.args[ci];
+            Term* a_term = mc.args[(ci + 1) % 3];
+            Term* b_term = mc.args[(ci + 2) % 3];
+            Term* c0_term = nullptr;
+            std::vector<size_t> elide_idxs{mc.idx};
+            std::vector<Term*> alias_vars;
+
+            Term* direct_cout = nullptr;
+            if (match_concat_shifted(c_term, mc.width, direct_cout, c0_term) && direct_cout == mc.cout) {
+                // Directly embedded concat(extract(w-2, 0, cout), c0).
+            } else {
+                uint32_t cw = 0;
+                if (!is_bv_var_w(c_term, cw) || cw != mc.width || c_term == mc.cout) continue;
+                // BFS over pure equality aliases from c_term to find the carry recurrence def.
+                struct BfsNode {
+                    Term* v;
+                    int parent;
+                    size_t edge_idx;
+                };
+                std::vector<BfsNode> q{{c_term, -1, 0}};
+                std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen{c_term};
+                int found_q = -1;
+                size_t extra_hi = 0, extra_lo = 0, extra_cat = 0;
+                bool use_cat = false;
+                for (size_t qi = 0; qi < q.size() && qi < 32; ++qi) {
+                    Term* v = q[qi].v;
+                    if (v == mc.cout || subst_map.count(v)) continue;
+                    if (auto cit = cat_eqs.find(v); cit != cat_eqs.end()) {
+                        auto [cu, cc0, cidx] = cit->second;
+                        if (cu == mc.cout && !is_skipped(cidx, skip_assert, is_subst_def)) {
+                            found_q = static_cast<int>(qi);
+                            c0_term = cc0;
+                            extra_cat = cidx;
+                            use_cat = true;
+                            break;
+                        }
+                    }
+                    auto hit = hi_eqs.find({v, mc.cout});
+                    auto lit = lo_eqs.find(v);
+                    if (hit != hi_eqs.end() && lit != lo_eqs.end() &&
+                        !is_skipped(hit->second, skip_assert, is_subst_def) &&
+                        !is_skipped(lit->second.second, skip_assert, is_subst_def)) {
+                        found_q = static_cast<int>(qi);
+                        c0_term = lit->second.first;
+                        extra_hi = hit->second;
+                        extra_lo = lit->second.second;
+                        break;
+                    }
+                    if (auto ait = alias_adj.find(v); ait != alias_adj.end()) {
+                        for (auto [nv, eidx] : ait->second) {
+                            if (is_skipped(eidx, skip_assert, is_subst_def) || nv == mc.cout ||
+                                subst_map.count(nv)) {
+                                continue;
+                            }
+                            if (seen.insert(nv).second) {
+                                q.push_back({nv, static_cast<int>(qi), eidx});
+                            }
+                        }
+                    }
+                }
+                if (found_q < 0 || !c0_term) continue;
+                for (int cur = found_q; cur >= 0; cur = q[static_cast<size_t>(cur)].parent) {
+                    alias_vars.push_back(q[static_cast<size_t>(cur)].v);
+                    if (q[static_cast<size_t>(cur)].parent >= 0) {
+                        elide_idxs.push_back(q[static_cast<size_t>(cur)].edge_idx);
+                    }
+                }
+                if (use_cat) {
+                    elide_idxs.push_back(extra_cat);
+                } else {
+                    elide_idxs.push_back(extra_hi);
+                    elide_idxs.push_back(extra_lo);
+                }
+            }
+
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> banned;
+            banned.insert(mc.cout);
+            for (Term* av : alias_vars) banned.insert(av);
+            if (occurs_any(a_term, banned) || occurs_any(b_term, banned) || occurs_any(c0_term, banned)) {
+                continue;
+            }
+
+            for (const auto& xc : xit->second) {
+                if (is_skipped(xc.idx, skip_assert, is_subst_def)) continue;
+                if (banned.count(xc.sum)) continue;
+
+                Sort* ws = a_term->sort()->real_sort();
+                Sort* s2[2] = {ws, ws};
+                FunctionSymbol* addf = th.get_function(smtlib::BVADD, s2);
+                Term* sum_expr = th.term(addf, a_term, b_term);
+                bool c0_zero = c0_term->is_constant() &&
+                               c0_term->as_const()->rational().numerator().is_zero();
+                if (!c0_zero) {
+                    Term* cin_ext = nullptr;
+                    if (c0_term->is_constant()) {
+                        cin_ext = th.bitvec_const(c0_term->as_const()->rational().numerator(), mc.width);
+                    } else {
+                        std::string ext_s = std::to_string(mc.width - 1);
+                        std::array<std::string_view, 1> svs{ext_s};
+                        std::array<Sort*, 1> s1{c0_term->sort()->real_sort()};
+                        cin_ext = th.term(
+                            th.get_function_with_result(smtlib::ZERO_EXTEND, svs, nullptr, s1),
+                            c0_term);
+                    }
+                    sum_expr = th.term(addf, sum_expr, cin_ext);
+                }
+
+                // Exact closed-form model reconstruction for carry vars:
+                //   c    = (a ^ b) ^ sum_expr
+                //   cout = maj(a, b, c)
+                FunctionSymbol* xorf = th.get_function(smtlib::BVXOR, s2);
+                FunctionSymbol* andf = th.get_function(smtlib::BVAND, s2);
+                FunctionSymbol* orf = th.get_function(smtlib::BVOR, s2);
+                Term* c_expr = th.term(xorf, th.term(xorf, a_term, b_term), sum_expr);
+                Term* cout_expr = th.term(
+                    orf,
+                    th.term(andf, a_term, b_term),
+                    th.term(orf, th.term(andf, a_term, c_expr), th.term(andf, b_term, c_expr)));
+
+                assertions[xc.idx] = th.mk_eq(xc.sum, sum_expr);
+                for (size_t eidx : elide_idxs) {
+                    skip_assert[eidx] = true;
+                    assertions[eidx] = th.true_term();
+                }
+                for (Term* av : alias_vars) {
+                    subst_map.emplace(av, c_expr);
+                    subst_undo.push_back(av);
+                    declared_consts.insert(av);
+                }
+                subst_map.emplace(mc.cout, cout_expr);
+                subst_undo.push_back(mc.cout);
+                declared_consts.insert(mc.cout);
+
+                any_changed = true;
+                matched = true;
+                break;
+            }
+        }
+    }
+    return any_changed;
+}
+
+PreprocResult BvPreproc::apply_shifted_interval_prop(Theory& th,
+                                                     std::vector<Term*>& assertions,
+                                                     const std::vector<bool>& skip_assert,
+                                                     const std::vector<bool>* is_subst_def,
+                                                     TerminationRequest* term_req) {
+    if (assertions.empty()) return PreprocResult::NO_CHANGE;
+
+    auto pow2_p = [](uint32_t w) -> BigInt {
+        BigInt r;
+        mpz_ui_pow_ui(r.raw(), 2, static_cast<unsigned long>(w));
+        return r;
+    };
+    auto all1_p = [&](uint32_t w) -> BigInt {
+        return pow2_p(w) - BigInt(1);
+    };
+    auto is_bv_const = [](const Term* t) noexcept {
+        return t && t->is_constant() && t->sort()->real_sort()->is_bitvec_sort();
+    };
+    auto const_val = [&](const Term* t, uint32_t w) -> BigInt {
+        return bv_mask_p(t->as_const()->rational().numerator(), w);
+    };
+
+    // Sound unsigned upper bound in [0, 2^w - 1].
+    std::unordered_map<Term*, BigInt, TermPtrHash, TermPtrEq> umax_memo;
+    auto bv_max_u = [&](auto&& self, Term* t, int depth) -> BigInt {
+        while (t && t->is_annotated()) t = t->as_annot()->subterm();
+        Sort* s = t->sort()->real_sort();
+        uint32_t w = s->bitvec_width();
+        if (w == 0 || w > 512) return BigInt(0);
+        if (is_bv_const(t)) return const_val(t, w);
+        BigInt max_w = all1_p(w);
+        if (depth > 12 || !t->is_application()) return max_w;
+        if (auto it = umax_memo.find(t); it != umax_memo.end()) return it->second;
+        BigInt res = max_w;
+        auto* app = t->as_app();
+        std::string_view fn = app->function()->name();
+        size_t n = app->num_params();
+        if (fn == smtlib::ZERO_EXTEND && n == 1) {
+            res = self(self, app->param(0), depth + 1);
+        } else if (fn == smtlib::SIGN_EXTEND && n == 1) {
+            uint32_t iw = app->param(0)->sort()->real_sort()->bitvec_width();
+            BigInt im = self(self, app->param(0), depth + 1);
+            if (iw >= 1 && im < pow2_p(iw - 1)) res = im;
+        } else if (fn == smtlib::EXTRACT && n == 1 && app->function()->indices().size() == 2) {
+            uint32_t hi = parse_u32_idx(app->function()->indices()[0]);
+            uint32_t lo = parse_u32_idx(app->function()->indices()[1]);
+            uint32_t iw = app->param(0)->sort()->real_sort()->bitvec_width();
+            if (hi + 1 == iw) {
+                BigInt im = self(self, app->param(0), depth + 1);
+                BigInt sh;
+                mpz_fdiv_q_2exp(sh.raw(), im.raw(), static_cast<mp_bitcnt_t>(lo));
+                res = sh < max_w ? sh : max_w;
+            }
+        } else if (fn == smtlib::BVAND && n >= 2) {
+            for (Term* p : app->parameters()) {
+                BigInt pm = self(self, p, depth + 1);
+                if (pm < res) res = pm;
+            }
+        } else if (fn == smtlib::BVADD && n >= 2) {
+            BigInt sum(0);
+            bool ok = true;
+            for (Term* p : app->parameters()) {
+                sum = sum + self(self, p, depth + 1);
+                if (sum > max_w) { ok = false; break; }
+            }
+            if (ok) res = sum;
+        } else if (fn == smtlib::BVMUL && n == 2) {
+            BigInt m0 = self(self, app->param(0), depth + 1);
+            BigInt m1 = self(self, app->param(1), depth + 1);
+            BigInt prod = m0 * m1;
+            if (prod <= max_w) res = prod;
+        } else if (fn == smtlib::BVLSHR && n == 2 && is_bv_const(app->param(1))) {
+            BigInt sh_v = const_val(app->param(1), w);
+            if (sh_v >= BigInt(w)) {
+                res = BigInt(0);
+            } else {
+                uint32_t sh_u = static_cast<uint32_t>(mpz_get_ui(sh_v.raw()));
+                BigInt im = self(self, app->param(0), depth + 1);
+                mpz_fdiv_q_2exp(res.raw(), im.raw(), static_cast<mp_bitcnt_t>(sh_u));
+            }
+        } else if (fn == smtlib::BVSHL && n == 2 && is_bv_const(app->param(1))) {
+            BigInt sh_v = const_val(app->param(1), w);
+            if (sh_v >= BigInt(w)) {
+                res = BigInt(0);
+            } else {
+                uint32_t sh_u = static_cast<uint32_t>(mpz_get_ui(sh_v.raw()));
+                BigInt im = self(self, app->param(0), depth + 1);
+                BigInt shifted;
+                mpz_mul_2exp(shifted.raw(), im.raw(), static_cast<mp_bitcnt_t>(sh_u));
+                if (shifted <= max_w) res = shifted;
+            }
+        } else if (fn == smtlib::ITE && n == 3) {
+            BigInt mt = self(self, app->param(1), depth + 1);
+            BigInt me = self(self, app->param(2), depth + 1);
+            res = mt > me ? mt : me;
+        } else if (fn == smtlib::CONCAT && n >= 2) {
+            BigInt acc(0);
+            for (Term* p : app->parameters()) {
+                uint32_t pw = p->sort()->real_sort()->bitvec_width();
+                BigInt shifted;
+                mpz_mul_2exp(shifted.raw(), acc.raw(), static_cast<mp_bitcnt_t>(pw));
+                acc = shifted + self(self, p, depth + 1);
+            }
+            if (acc <= max_w) res = acc;
+        }
+        umax_memo.emplace(t, res);
+        return res;
+    };
+
+    // Decompose `t` as `(c0 + base) mod 2^w` if `t` is a BVADD tree with exactly one
+    // non-constant summand and nonzero constant sum `c0`.
+    auto decompose_add_const = [&](Term* t, uint32_t w, BigInt& out_c0, Term*& out_base) -> bool {
+        while (t && t->is_annotated()) t = t->as_annot()->subterm();
+        if (!t || !t->is_application() || t->as_app()->function()->name() != smtlib::BVADD ||
+            t->as_app()->num_params() < 2) {
+            return false;
+        }
+        BigInt csum(0);
+        Term* base = nullptr;
+        size_t budget = 32;
+        std::vector<Term*> st{t};
+        while (!st.empty()) {
+            if (budget == 0) return false;
+            --budget;
+            Term* cur = st.back();
+            st.pop_back();
+            while (cur && cur->is_annotated()) cur = cur->as_annot()->subterm();
+            if (is_bv_const(cur)) {
+                csum = bv_mask_p(csum + const_val(cur, w), w);
+            } else if (cur && cur->is_application() &&
+                       cur->as_app()->function()->name() == smtlib::BVADD &&
+                       cur->as_app()->num_params() >= 2) {
+                for (Term* p : cur->as_app()->parameters()) st.push_back(p);
+            } else {
+                if (base != nullptr) return false;
+                base = cur;
+            }
+        }
+        if (!base || csum.is_zero()) return false;
+        out_c0 = std::move(csum);
+        out_base = base;
+        return true;
+    };
+
+    struct ExprKey {
+        Term* base = nullptr;
+        std::string c0_hex;
+        uint32_t width = 0;
+        bool operator==(const ExprKey& o) const noexcept {
+            return base == o.base && width == o.width && c0_hex == o.c0_hex;
+        }
+    };
+    struct ExprKeyHash {
+        size_t operator()(const ExprKey& k) const noexcept {
+            size_t h1 = std::hash<Term*>{}(k.base);
+            size_t h2 = std::hash<std::string>{}(k.c0_hex);
+            size_t h3 = std::hash<uint32_t>{}(k.width);
+            size_t h = h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+            return h ^ (h3 + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+        }
+    };
+    auto make_key = [&](Term* e, uint32_t w, BigInt& out_c0, Term*& out_base) -> ExprKey {
+        if (decompose_add_const(e, w, out_c0, out_base)) {
+            return ExprKey{out_base, out_c0.to_string(16), w};
+        }
+        out_c0 = BigInt(0);
+        out_base = e;
+        return ExprKey{e, {}, w};
+    };
+
+    enum class CmpKind : uint8_t { EQ, ULT, ULE };
+    auto parse_cmp = [&](Term* t, Term*& lhs, Term*& rhs, CmpKind& kind) -> bool {
+        while (t && t->is_annotated()) t = t->as_annot()->subterm();
+        if (!t || !t->is_application()) return false;
+        bool neg = false;
+        if (t->as_app()->function()->name() == smtlib::NOT && t->as_app()->num_params() == 1) {
+            neg = true;
+            t = t->as_app()->param(0);
+            while (t && t->is_annotated()) t = t->as_annot()->subterm();
+            if (!t || !t->is_application()) return false;
+        }
+        auto* app = t->as_app();
+        if (app->num_params() != 2) return false;
+        Term* a = app->param(0);
+        Term* b = app->param(1);
+        if (!a->sort()->real_sort()->is_bitvec_sort() ||
+            !b->sort()->real_sort()->is_bitvec_sort()) {
+            return false;
+        }
+        std::string_view fn = app->function()->name();
+        if (!neg && fn == smtlib::EQUALS) { lhs = a; rhs = b; kind = CmpKind::EQ; return true; }
+        if (fn == smtlib::BVULT) {
+            if (!neg) { lhs = a; rhs = b; kind = CmpKind::ULT; }
+            else      { lhs = b; rhs = a; kind = CmpKind::ULE; }
+            return true;
+        }
+        if (fn == smtlib::BVULE) {
+            if (!neg) { lhs = a; rhs = b; kind = CmpKind::ULE; }
+            else      { lhs = b; rhs = a; kind = CmpKind::ULT; }
+            return true;
+        }
+        if (fn == smtlib::BVUGT) {
+            if (!neg) { lhs = b; rhs = a; kind = CmpKind::ULT; }
+            else      { lhs = a; rhs = b; kind = CmpKind::ULE; }
+            return true;
+        }
+        if (fn == smtlib::BVUGE) {
+            if (!neg) { lhs = b; rhs = a; kind = CmpKind::ULE; }
+            else      { lhs = a; rhs = b; kind = CmpKind::ULT; }
+            return true;
+        }
+        return false;
+    };
+
+    struct IntervalInfo {
+        Term* base = nullptr;
+        BigInt c0{0};
+        uint32_t width = 0;
+        bool has_lo = false;
+        bool has_hi = false;
+        BigInt lo{0};
+        BigInt hi{0};
+        size_t lo_src = static_cast<size_t>(-1);
+        size_t hi_src = static_cast<size_t>(-1);
+        bool can_shift = false;
+        BigInt eff_lo{0};
+        BigInt eff_hi{0};
+    };
+
+    std::unordered_map<ExprKey, IntervalInfo, ExprKeyHash> intervals;
+    std::vector<uint8_t> is_def_assert(assertions.size(), 0);
+
+    for (size_t i = 0; i < assertions.size(); ++i) {
+        if (term_req && term_req->is_termination_requested()) return PreprocResult::NO_CHANGE;
+        if (is_skipped(i, skip_assert, is_subst_def)) continue;
+        Term *a = nullptr, *b = nullptr;
+        CmpKind kind = CmpKind::EQ;
+        if (!parse_cmp(assertions[i], a, b, kind)) continue;
+        bool a_c = is_bv_const(a);
+        bool b_c = is_bv_const(b);
+        if (a_c == b_c) continue;
+        Term* expr = a_c ? b : a;
+        Term* c_term = a_c ? a : b;
+        uint32_t w = expr->sort()->real_sort()->bitvec_width();
+        if (w == 0 || w > 512) continue;
+        BigInt k = const_val(c_term, w);
+        BigInt all1 = all1_p(w);
+        BigInt c0;
+        Term* base = nullptr;
+        ExprKey key = make_key(expr, w, c0, base);
+        auto& info = intervals[key];
+        if (!info.base) {
+            info.base = base;
+            info.c0 = c0;
+            info.width = w;
+        }
+        auto update_lo = [&](const BigInt& nlo) {
+            if (!info.has_lo || nlo > info.lo) {
+                info.has_lo = true;
+                info.lo = nlo;
+                info.lo_src = i;
+            }
+        };
+        auto update_hi = [&](const BigInt& nhi) {
+            if (!info.has_hi || nhi < info.hi) {
+                info.has_hi = true;
+                info.hi = nhi;
+                info.hi_src = i;
+            }
+        };
+        if (kind == CmpKind::EQ) {
+            update_lo(k);
+            update_hi(k);
+        } else if (!a_c) {
+            // expr < k  or  expr <= k
+            if (kind == CmpKind::ULT) {
+                if (k.is_zero()) return PreprocResult::UNSAT;
+                update_hi(k - BigInt(1));
+            } else {
+                update_hi(k);
+            }
+        } else {
+            // k < expr  or  k <= expr
+            if (kind == CmpKind::ULT) {
+                if (k == all1) return PreprocResult::UNSAT;
+                update_lo(k + BigInt(1));
+            } else {
+                update_lo(k);
+            }
+        }
+    }
+
+    if (intervals.empty()) return PreprocResult::NO_CHANGE;
+
+    // Finalize effective intervals & check non-wrapping proof for shifted expressions.
+    std::vector<ExprKey> useless_keys;
+    for (auto& [key, info] : intervals) {
+        BigInt all1 = all1_p(info.width);
+        BigInt p2 = pow2_p(info.width);
+        if (info.has_lo && info.has_hi && info.lo > info.hi) {
+            return PreprocResult::UNSAT;
+        }
+        info.eff_lo = info.has_lo ? info.lo : BigInt(0);
+        info.eff_hi = info.has_hi ? info.hi : all1;
+        if (!info.c0.is_zero()) {
+            // Case 1: top-level bounds prove c0 <= lo <= hi < 2^w (no wraparound possible).
+            if (info.has_lo && info.has_hi && info.lo >= info.c0) {
+                info.can_shift = true;
+            } else {
+                // Case 2: intrinsic upper bound on base proves c0 + max_u(base) < 2^w.
+                BigInt bmax = bv_max_u(bv_max_u, info.base, 0);
+                if (info.c0 + bmax < p2) {
+                    info.can_shift = true;
+                    if (info.c0 > info.eff_lo) info.eff_lo = info.c0;
+                    BigInt ihi = info.c0 + bmax;
+                    if (ihi < info.eff_hi) info.eff_hi = ihi;
+                    if (info.eff_lo > info.eff_hi) return PreprocResult::UNSAT;
+                }
+            }
+        }
+        if (!info.can_shift && !info.has_lo && !info.has_hi) {
+            useless_keys.push_back(key);
+        } else {
+            if (info.has_lo && info.lo_src < is_def_assert.size()) is_def_assert[info.lo_src] = 1;
+            if (info.has_hi && info.hi_src < is_def_assert.size()) is_def_assert[info.hi_src] = 1;
+        }
+    }
+    for (const auto& k : useless_keys) intervals.erase(k);
+    if (intervals.empty()) return PreprocResult::NO_CHANGE;
+
+    // Helper to rewrite a single BV comparison node against an active interval.
+    auto rewrite_cmp = [&](Term* node, bool is_def_root) -> Term* {
+        while (node && node->is_annotated()) node = node->as_annot()->subterm();
+        if (!node || !node->is_application()) return nullptr;
+        auto* app = node->as_app();
+        if (app->num_params() != 2) return nullptr;
+        std::string_view fn = app->function()->name();
+        bool is_eq = (fn == smtlib::EQUALS);
+        bool is_ult = (fn == smtlib::BVULT);
+        bool is_ule = (fn == smtlib::BVULE);
+        bool is_ugt = (fn == smtlib::BVUGT);
+        bool is_uge = (fn == smtlib::BVUGE);
+        if (!is_eq && !is_ult && !is_ule && !is_ugt && !is_uge) return nullptr;
+        Term* a = app->param(0);
+        Term* b = app->param(1);
+        if (!a->sort()->real_sort()->is_bitvec_sort() ||
+            !b->sort()->real_sort()->is_bitvec_sort()) {
+            return nullptr;
+        }
+        bool a_c = is_bv_const(a);
+        bool b_c = is_bv_const(b);
+        if (a_c == b_c) return nullptr;
+        Term* expr = a_c ? b : a;
+        Term* c_term = a_c ? a : b;
+        uint32_t w = expr->sort()->real_sort()->bitvec_width();
+        if (w == 0 || w > 512) return nullptr;
+        BigInt c0;
+        Term* base = nullptr;
+        ExprKey key = make_key(expr, w, c0, base);
+        auto it = intervals.find(key);
+        if (it == intervals.end()) return nullptr;
+        const IntervalInfo& info = it->second;
+        BigInt k = const_val(c_term, w);
+
+        // Normalize relation to expr < k, expr <= k, k < expr, k <= expr, or expr = k.
+        enum class Rel : uint8_t { EQ, E_LT_K, E_LE_K, K_LT_E, K_LE_E };
+        Rel rel = Rel::EQ;
+        if (is_eq) rel = Rel::EQ;
+        else if (is_ult) rel = a_c ? Rel::K_LT_E : Rel::E_LT_K;
+        else if (is_ule) rel = a_c ? Rel::K_LE_E : Rel::E_LE_K;
+        else if (is_ugt) rel = a_c ? Rel::E_LT_K : Rel::K_LT_E;
+        else if (is_uge) rel = a_c ? Rel::E_LE_K : Rel::K_LE_E;
+
+        if (!is_def_root) {
+            if (rel == Rel::EQ) {
+                if (k < info.eff_lo || k > info.eff_hi) return th.false_term();
+                if (info.eff_lo == info.eff_hi) return th.true_term();
+            } else if (rel == Rel::E_LT_K) {
+                if (k <= info.eff_lo) return th.false_term();
+                if (k > info.eff_hi) return th.true_term();
+            } else if (rel == Rel::E_LE_K) {
+                if (k < info.eff_lo) return th.false_term();
+                if (k >= info.eff_hi) return th.true_term();
+            } else if (rel == Rel::K_LT_E) {
+                if (k >= info.eff_hi) return th.false_term();
+                if (k < info.eff_lo) return th.true_term();
+            } else if (rel == Rel::K_LE_E) {
+                if (k > info.eff_hi) return th.false_term();
+                if (k <= info.eff_lo) return th.true_term();
+            }
+        }
+        if (info.can_shift && k >= info.c0) {
+            BigInt dk = k - info.c0;
+            Term* dkt = th.bitvec_const(dk, w);
+            Sort* ws = base->sort()->real_sort();
+            Sort* s2[2] = {ws, ws};
+            switch (rel) {
+                case Rel::EQ:     return th.mk_eq(base, dkt);
+                case Rel::E_LT_K: return th.term(th.get_function(smtlib::BVULT, s2), base, dkt);
+                case Rel::E_LE_K: return th.term(th.get_function(smtlib::BVULE, s2), base, dkt);
+                case Rel::K_LT_E: return th.term(th.get_function(smtlib::BVULT, s2), dkt, base);
+                case Rel::K_LE_E: return th.term(th.get_function(smtlib::BVULE, s2), dkt, base);
+            }
+        }
+        return nullptr;
+    };
+
+    bool any_changed = false;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> memo;
+    std::vector<Term*> st;
+    std::vector<uint8_t> expanded;
+    for (size_t i = 0; i < assertions.size(); ++i) {
+        if (term_req && term_req->is_termination_requested()) {
+            return any_changed ? PreprocResult::CHANGED : PreprocResult::NO_CHANGE;
+        }
+        if (is_skipped(i, skip_assert, is_subst_def)) continue;
+        Term* root = assertions[i];
+        if (is_def_assert[i]) {
+            Term* cur = root;
+            while (cur && cur->is_annotated()) cur = cur->as_annot()->subterm();
+            if (cur && cur->is_application() && cur->as_app()->function()->name() == smtlib::NOT &&
+                cur->as_app()->num_params() == 1) {
+                if (Term* nr = rewrite_cmp(cur->as_app()->param(0), true)) {
+                    assertions[i] = th.mk_not(nr);
+                    any_changed = true;
+                }
+            } else if (Term* nr = rewrite_cmp(cur, true)) {
+                assertions[i] = nr;
+                any_changed = true;
+            }
+            continue;
+        }
+        // Iterative DAG rewrite for interior subterms.
+        st.clear();
+        expanded.clear();
+        st.push_back(root);
+        expanded.push_back(0);
+        while (!st.empty()) {
+            if (term_req && term_req->is_termination_requested()) {
+                return any_changed ? PreprocResult::CHANGED : PreprocResult::NO_CHANGE;
+            }
+            Term* cur = st.back();
+            uint8_t done = expanded.back();
+            if (!cur || cur->is_constant() || cur->is_variable() || cur->is_quantified() ||
+                cur->is_lambda() || cur->is_let()) {
+                memo.emplace(cur, cur);
+                st.pop_back();
+                expanded.pop_back();
+                continue;
+            }
+            if (auto it = memo.find(cur); it != memo.end()) {
+                st.pop_back();
+                expanded.pop_back();
+                continue;
+            }
+            if (!done) {
+                expanded.back() = 1;
+                if (cur->is_annotated()) {
+                    Term* sub = cur->as_annot()->subterm();
+                    if (!memo.count(sub)) { st.push_back(sub); expanded.push_back(0); }
+                } else if (cur->is_application()) {
+                    for (Term* p : cur->as_app()->parameters()) {
+                        if (!memo.count(p)) { st.push_back(p); expanded.push_back(0); }
+                    }
+                }
+                continue;
+            }
+            st.pop_back();
+            expanded.pop_back();
+            Term* res = cur;
+            if (cur->is_annotated()) {
+                Term* sub = cur->as_annot()->subterm();
+                Term* nsub = memo[sub];
+                if (nsub != sub) res = th.annotated_term(cur->as_annot()->annotations(), nsub);
+            } else if (cur->is_application()) {
+                auto* app = cur->as_app();
+                size_t n = app->num_params();
+                if (n > 0) {
+                    bool ch = false;
+                    std::vector<Term*> nps;
+                    nps.reserve(n);
+                    for (Term* p : app->parameters()) {
+                        Term* np = memo[p];
+                        if (np != p) ch = true;
+                        nps.push_back(np);
+                    }
+                    Term* rebuilt = ch ? th.term(app->function(), nps) : cur;
+                    if (Term* nr = rewrite_cmp(rebuilt, false)) {
+                        res = nr;
+                    } else {
+                        res = rebuilt;
+                    }
+                }
+            }
+            memo.emplace(cur, res);
+        }
+        Term* nroot = memo[root];
+        if (nroot != root) {
+            assertions[i] = nroot;
+            any_changed = true;
+        }
+    }
+    return any_changed ? PreprocResult::CHANGED : PreprocResult::NO_CHANGE;
 }
 
 } // namespace helix::bv

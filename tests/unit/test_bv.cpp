@@ -5032,6 +5032,253 @@ static void test_bv_extract_and_div_zero_rewrites() {
     std::cout << "[PASS] test_bv_extract_and_div_zero_rewrites\n";
 }
 
+static void test_bv_ripple_carry_elim() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "FAIL test_bv_ripple_carry_elim: " << msg << "\n";
+            std::abort();
+        }
+    };
+    auto run_smt = [&](const std::string& smt) {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        return out.str();
+    };
+
+    // 1. Wide 4096-bit ripple-carry bvsub equivalence (3-term maj + slice equalities + alias).
+    {
+        const uint32_t W = 4096;
+        std::ostringstream ss;
+        ss << "(set-logic QF_BV)\n"
+           << "(declare-fun a () (_ BitVec " << W << "))\n"
+           << "(declare-fun b () (_ BitVec " << W << "))\n"
+           << "(declare-fun diff () (_ BitVec " << W << "))\n"
+           << "(assert (= (bvsub a b) diff))\n"
+           << "(declare-fun c1 () (_ BitVec " << W << "))\n"
+           << "(declare-fun c1a () (_ BitVec " << W << "))\n"
+           << "(declare-fun co1 () (_ BitVec " << W << "))\n"
+           << "(declare-fun negb () (_ BitVec " << W << "))\n"
+           << "(assert (= negb (bvxor c1 (bvxor (_ bv1 " << W << ") (bvnot b)))))\n"
+           << "(assert (= co1 (bvor (bvand (_ bv1 " << W << ") c1) "
+           << "(bvor (bvand (bvnot b) (_ bv1 " << W << ")) (bvand c1 (bvnot b))))))\n"
+           << "(assert (= ((_ extract " << (W - 1) << " 1) c1a) ((_ extract " << (W - 2) << " 0) co1)))\n"
+           << "(assert (= ((_ extract 0 0) c1a) (_ bv0 1)))\n"
+           << "(assert (= c1 c1a))\n"
+           << "(declare-fun c2 () (_ BitVec " << W << "))\n"
+           << "(declare-fun c2a () (_ BitVec " << W << "))\n"
+           << "(declare-fun co2 () (_ BitVec " << W << "))\n"
+           << "(declare-fun res () (_ BitVec " << W << "))\n"
+           << "(assert (= co2 (bvor (bvand negb c2) (bvor (bvand a negb) (bvand a c2)))))\n"
+           << "(assert (= res (bvxor c2 (bvxor a negb))))\n"
+           << "(assert (= c2 c2a))\n"
+           << "(assert (= ((_ extract " << (W - 2) << " 0) co2) ((_ extract " << (W - 1) << " 1) c2a)))\n"
+           << "(assert (= (_ bv0 1) ((_ extract 0 0) c2a)))\n"
+           << "(assert (not (= res diff)))\n"
+           << "(check-sat)\n";
+        chk(run_smt(ss.str()) == "unsat\n", "4096-bit ripple-carry bvsub -> unsat");
+    }
+
+    // 2. Carry-propagate maj form (a&b)|(c&(a^b)), direct concat, symbolic 1-bit cin, exact model check!
+    {
+        std::string smt = R"(
+(set-option :print-success false)
+(set-logic QF_BV)
+(set-option :produce-models true)
+(declare-fun a () (_ BitVec 8))
+(declare-fun b () (_ BitVec 8))
+(declare-fun cin () (_ BitVec 1))
+(declare-fun c () (_ BitVec 8))
+(declare-fun co () (_ BitVec 8))
+(declare-fun s () (_ BitVec 8))
+(assert (= co (bvor (bvand a b) (bvand c (bvxor a b)))))
+(assert (= s (bvxor (bvxor a b) c)))
+(assert (= c (concat ((_ extract 6 0) co) cin)))
+(assert (= a #x3b))
+(assert (= b #x47))
+(assert (= cin #b1))
+(assert (= s #x83))
+(check-sat)
+(get-value (s c co))
+)";
+        std::string out = run_smt(smt);
+        chk(out.find("sat\n") == 0, "carry-propagate maj + symbolic cin SAT");
+        chk(out.find("(_ bv131 8)") != std::string::npos &&
+            out.find("(_ bv255 8)") != std::string::npos &&
+            out.find("(_ bv127 8)") != std::string::npos,
+            ("exact model reconstruction for s/c/co got: " + out).c_str());
+    }
+
+    std::cout << "[PASS] test_bv_ripple_carry_elim\n";
+}
+
+static void test_bv_and_ite_zero_and_shifted_interval() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "FAIL test_bv_and_ite_zero_and_shifted_interval: " << msg << "\n";
+            std::abort();
+        }
+    };
+    auto run_smt = [&](const std::string& smt) {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        return out.str();
+    };
+
+    // 1. Contiguous high-bits mask and bounded constant-leaf ITE lifting for (= (bvand x mask) 0).
+    {
+        std::string smt = R"(
+(set-logic QF_BV)
+(declare-fun x () (_ BitVec 11))
+(declare-fun k () (_ BitVec 11))
+(define-fun topmask ((m (_ BitVec 11))) (_ BitVec 11)
+  (ite (= (_ bv1 11) m) (_ bv1024 11)
+  (ite (= (_ bv2 11) m) (_ bv1536 11)
+  (ite (= (_ bv3 11) m) (_ bv1792 11)
+  (ite (= (_ bv4 11) m) (_ bv1920 11) (_ bv0 11))))))
+(define-fun ref ((a (_ BitVec 11)) (m (_ BitVec 11))) Bool
+  (or (and (= m (_ bv1 11)) (= ((_ extract 10 10) a) (_ bv0 1)))
+      (and (= m (_ bv2 11)) (= ((_ extract 10 9) a) (_ bv0 2)))
+      (and (= m (_ bv3 11)) (= ((_ extract 10 8) a) (_ bv0 3)))
+      (and (= m (_ bv4 11)) (= ((_ extract 10 7) a) (_ bv0 4)))
+      (and (distinct m (_ bv1 11)) (distinct m (_ bv2 11))
+           (distinct m (_ bv3 11)) (distinct m (_ bv4 11)))))
+(assert (distinct (= (bvand x (topmask k)) (_ bv0 11)) (ref x k)))
+(check-sat)
+)";
+        chk(run_smt(smt) == "unsat\n", "bvand with constant-leaf topmask ITE equals extract prefix checks");
+    }
+
+    // 2. Non-contiguous mask equivalence sanity.
+    {
+        std::string smt = R"(
+(set-logic QF_BV)
+(declare-fun x () (_ BitVec 8))
+(assert (distinct (= (bvand x #b01110000) #x00) (= ((_ extract 6 4) x) #b000)))
+(check-sat)
+)";
+        chk(run_smt(smt) == "unsat\n", "bvand contiguous middle mask equals extract");
+    }
+
+    // 3. Shifted interval propagation (bound-proved non-wrapping): c0 <= lo <= hi < 2^w.
+    {
+        std::string smt = R"(
+(set-logic QF_BV)
+(declare-fun x () (_ BitVec 64))
+(define-fun base () (_ BitVec 64) (_ bv140133954569888 64))
+(define-fun ptr () (_ BitVec 64) (bvadd base (bvmul (_ bv2 64) ((_ zero_extend 56) ((_ extract 7 0) x)))))
+(assert (bvule (_ bv140133954569900 64) ptr))
+(assert (bvule ptr (_ bv140133954569920 64)))
+(assert (ite (bvult ptr (_ bv140133954569890 64)) true
+        (ite (bvugt ptr (_ bv140133954569930 64)) true
+        (bvugt ((_ extract 7 0) x) (_ bv16 8)))))
+(check-sat)
+)";
+        chk(run_smt(smt) == "unsat\n", "shifted interval prop folds out-of-range and translates in-range");
+    }
+
+    // 4. Shifted interval propagation via intrinsic upper bound when lo < c0.
+    {
+        std::string smt = R"(
+(set-logic QF_BV)
+(declare-fun x () (_ BitVec 8))
+(define-fun y () (_ BitVec 64) (bvadd (_ bv140133921092240 64) (bvmul (_ bv8 64) ((_ zero_extend 56) (bvand x (_ bv63 8))))))
+(assert (bvuge y (_ bv140133921092000 64)))
+(assert (bvule y (_ bv140133921092900 64)))
+(assert (bvult y (_ bv140133921092240 64)))
+(check-sat)
+)";
+        chk(run_smt(smt) == "unsat\n", "intrinsic upper bound proves c0 + base cannot underflow below c0");
+    }
+
+    // 5. Wraparound counterexample: lo < c0 and base unbounded => MUST remain SAT!
+    {
+        std::string smt = R"(
+(set-logic QF_BV)
+(declare-fun x () (_ BitVec 8))
+(define-fun y () (_ BitVec 8) (bvadd (_ bv200 8) x))
+(assert (bvule (_ bv10 8) y))
+(assert (bvule y (_ bv250 8)))
+(assert (bvult y (_ bv200 8)))
+(check-sat)
+)";
+        chk(run_smt(smt) == "sat\n", "wraparound case must NOT fold y < c0 to false");
+    }
+
+    // 6. Empty top-level unsigned interval => UNSAT.
+    {
+        std::string smt = R"(
+(set-logic QF_BV)
+(declare-fun x () (_ BitVec 32))
+(assert (bvule (_ bv50 32) x))
+(assert (bvule x (_ bv40 32)))
+(check-sat)
+)";
+        chk(run_smt(smt) == "unsat\n", "empty unsigned interval -> unsat");
+    }
+
+    std::cout << "[PASS] test_bv_and_ite_zero_and_shifted_interval\n";
+}
+
+static void test_bv_udiv_urem_galois_rewrites() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "FAIL test_bv_udiv_urem_galois_rewrites: " << msg << "\n";
+            std::abort();
+        }
+    };
+    auto run_smt = [&](const std::string& smt) {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        chk(log.errs.empty(), log.errs.c_str());
+        return out.str();
+    };
+    const char* cases[] = {
+        "(assert (distinct (bvugt x2 (bvudiv x1 (bvnot x1))) (bvult x1 (bvnot (bvudiv x1 x2)))))",
+        "(assert (distinct (bvurem x2 (bvudiv x2 x1)) (bvurem (bvurem x2 x1) (bvudiv x2 x1))))",
+        "(assert (distinct (bvurem (bvnot x2) x1) (bvurem (bvnot (bvurem x2 x1)) x1)))",
+        "(assert (distinct (bvuge (bvudiv x1 x2) (bvmul x1 x1)) (bvule x2 (bvudiv x1 (bvmul x1 x1)))))",
+        "(assert (distinct (bvadd (bvnot x1) (bvurem x1 x2)) (bvnot (bvmul (bvudiv x1 x2) x2))))",
+        "(assert (distinct (bvsub x1 (bvurem x1 x2)) (bvmul (bvudiv x1 x2) x2)))",
+    };
+    for (const char* c : cases) {
+        std::string smt = std::string("(set-logic QF_BV)\n"
+                                      "(declare-fun x1 () (_ BitVec 512))\n"
+                                      "(declare-fun x2 () (_ BitVec 512))\n") +
+                          c + "\n(check-sat)\n";
+        chk(run_smt(smt) == "unsat\n", c);
+    }
+    std::cout << "[PASS] test_bv_udiv_urem_galois_rewrites\n";
+}
+
 int run_bv_tests() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -5057,6 +5304,9 @@ int run_bv_tests() {
     test_bv_bitwuzla_parity_rewrites();
     test_bv_global_adder_and_shift_rewrites();
     test_bv_extract_and_div_zero_rewrites();
+    test_bv_ripple_carry_elim();
+    test_bv_and_ite_zero_and_shifted_interval();
+    test_bv_udiv_urem_galois_rewrites();
     std::cout << "All bv tests passed!\n";
     return 0;
 }
