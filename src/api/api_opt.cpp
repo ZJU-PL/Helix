@@ -1,9 +1,11 @@
 #include "api/api_context.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 
+#include <cctype>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -73,6 +75,124 @@ model_ref* build_model_from_opt(context* ctx, const opt::OptModelSnapshot& snap)
     mr->div_zero_interps = snap.div_zero_interps;
     return mr;
 }
+
+std::string to_lower_ascii(std::string_view sv) {
+    std::string out(sv);
+    for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return out;
+}
+
+class OptImportScript final : public Script {
+public:
+    explicit OptImportScript(HelixSolver& inner) : inner_(inner) {}
+
+    Theory& theory() override { return inner_.theory(); }
+    void set_logic(const std::string& logic) override { inner_.set_logic(logic); }
+    void set_option(std::string_view opt, const OptionValue& value) override { inner_.set_option(opt, value); }
+    OptionValue get_option(std::string_view opt) const override { return inner_.get_option(opt); }
+    void set_info(std::string_view info, const std::string& value) override { inner_.set_info(info, value); }
+    std::string get_info(std::string_view info) const override { return inner_.get_info(info); }
+
+    void declare_sort(std::string_view sort, uint32_t arity) override {
+        if (SortSymbol* existing = inner_.theory().lookup_sort_symbol(sort);
+            existing && !existing->is_internal() && !existing->is_datatype() &&
+            !script_sorts_.count(std::string(sort)) && existing->num_params() == arity) {
+            script_sorts_.emplace(sort);
+            return;
+        }
+        inner_.declare_sort(sort, arity);
+        script_sorts_.emplace(sort);
+    }
+
+    void define_sort(std::string_view sort, std::span<Sort* const> params, Sort* def) override {
+        inner_.define_sort(sort, params, def);
+        script_sorts_.emplace(sort);
+    }
+
+    void declare_datatypes(const std::vector<Theory::RawDatatypeDecl>& decls) override {
+        inner_.declare_datatypes(decls);
+        for (const auto& d : decls) script_sorts_.insert(d.name);
+    }
+
+    void declare_fun(std::string_view fun, std::span<Sort* const> param_sorts, Sort* result_sort) override {
+        if (FunctionSymbol* existing = inner_.theory().lookup_declared_fun(fun);
+            existing && !existing->is_defined() && !script_funs_.count(std::string(fun)) &&
+            existing->num_params() == param_sorts.size() &&
+            existing->return_sort()->real_sort() == result_sort->real_sort()) {
+            bool same_params = true;
+            for (size_t i = 0; i < param_sorts.size(); ++i) {
+                if (existing->param_sorts()[i]->real_sort() != param_sorts[i]->real_sort()) {
+                    same_params = false;
+                    break;
+                }
+            }
+            if (same_params) {
+                script_funs_.emplace(fun);
+                return;
+            }
+        }
+        inner_.declare_fun(fun, param_sorts, result_sort);
+        script_funs_.emplace(fun);
+    }
+
+    void define_fun(std::string_view fun, std::span<TermVariable* const> params,
+                    Sort* result_sort, Term* definition) override {
+        inner_.define_fun(fun, params, result_sort, definition);
+        script_funs_.emplace(fun);
+    }
+
+    void push(uint32_t levels = 1) override { inner_.push(levels); }
+    void pop(uint32_t levels = 1) override { inner_.pop(levels); }
+    LBool assert_term(Term* term) override { return inner_.assert_term(term); }
+    void assert_soft(Term* f, const Rational& w, std::string_view id) override { inner_.assert_soft(f, w, id); }
+    unsigned maximize(Term* t) override { return inner_.maximize(t); }
+    unsigned minimize(Term* t) override { return inner_.minimize(t); }
+    std::string get_objectives() const override { return inner_.get_objectives(); }
+    bool has_objectives() const noexcept override { return inner_.has_objectives(); }
+    LBool check_sat() override { return inner_.check_sat(); }
+    LBool check_sat_assuming(std::span<Term* const> assumptions) override { return inner_.check_sat_assuming(assumptions); }
+    std::vector<Term*> get_assertions() const override { return inner_.get_assertions(); }
+    Term* get_proof() override { return inner_.get_proof(); }
+    std::string get_proof_string() override { return inner_.get_proof_string(); }
+    std::vector<Term*> get_unsat_core() override { return inner_.get_unsat_core(); }
+    std::vector<Term*> get_unsat_assumptions() override { return inner_.get_unsat_assumptions(); }
+    std::vector<GetValueResult> get_value(std::span<Term* const> terms) override { return inner_.get_value(terms); }
+    std::vector<std::pair<std::string, bool>> get_assignment() override { return inner_.get_assignment(); }
+    std::string get_model_string() override { return inner_.get_model_string(); }
+    std::vector<Term*> get_interpolants(std::span<Term* const> partition,
+                                        std::span<const int> start_of_subtree) override {
+        return inner_.get_interpolants(partition, start_of_subtree);
+    }
+    Term* simplify(Term* term) override { return inner_.simplify(term); }
+    std::vector<std::vector<Term*>> check_all_sat(std::span<Term* const> predicates) override {
+        return inner_.check_all_sat(predicates);
+    }
+    std::vector<std::vector<Term*>> find_implied_equality(std::span<Term* const> x,
+                                                          std::span<Term* const> y) override {
+        return inner_.find_implied_equality(x, y);
+    }
+    std::string echo(const std::string& msg) override { return inner_.echo(msg); }
+    void reset() override {
+        inner_.reset();
+        script_sorts_.clear();
+        script_funs_.clear();
+    }
+    void reset_assertions() override { inner_.reset_assertions(); }
+    void exit() override { inner_.exit(); }
+    void register_named_term(std::string_view name, Term* term) override { inner_.register_named_term(name, term); }
+    Term* lookup_named_term(std::string_view name) const override { return inner_.lookup_named_term(name); }
+    void register_pattern(Term* quant, const std::vector<std::vector<Term*>>& patterns) override {
+        inner_.register_pattern(quant, patterns);
+    }
+    ReasonUnknown reason_unknown() const override { return inner_.reason_unknown(); }
+    std::string all_statistics() const override { return inner_.all_statistics(); }
+    uint32_t stack_level() const override { return inner_.stack_level(); }
+
+private:
+    HelixSolver& inner_;
+    std::unordered_set<std::string> script_sorts_;
+    std::unordered_set<std::string> script_funs_;
+};
 
 Rational parse_weight_string(const char* s) {
     if (!s || *s == '\0') throw SMTLIBException("null or empty soft constraint weight");
@@ -253,37 +373,57 @@ void HELIX_API Helix_optimize_set_params(Helix_context c, Helix_optimize o, Heli
         if (ctx->user_ref_count()) { d->inc_ref(); d->dec_ref(); }
         if (!ok) return;
         auto& op = to_opt(o)->opt->params();
+        auto next = op;
         for (const auto& [k, v] : to_params(p)->entries) {
             if (k == "priority") {
-                op.priority = param_val_as_string(ctx, v);
+                std::string l = to_lower_ascii(param_val_as_string(ctx, v));
+                if (l != "lex" && l != "box" && l != "pareto") {
+                    ctx->set_error(HELIX_INVALID_ARG,
+                                   "Invalid priority: " + l + " (expected lex, box, or pareto)");
+                    return;
+                }
+                next.priority = std::move(l);
             } else if (k == "maxsat_engine") {
-                op.maxsat_engine = param_val_as_string(ctx, v);
+                std::string l = to_lower_ascii(param_val_as_string(ctx, v));
+                if (l != "maxres" && l != "rc2" && l != "linear") {
+                    ctx->set_error(HELIX_INVALID_ARG,
+                                   "Invalid maxsat_engine: " + l + " (expected maxres, rc2, or linear)");
+                    return;
+                }
+                next.maxsat_engine = std::move(l);
             } else if (k == "optsmt_engine") {
-                op.optsmt_engine = param_val_as_string(ctx, v);
+                std::string l = to_lower_ascii(param_val_as_string(ctx, v));
+                if (l != "basic" && l != "symba") {
+                    ctx->set_error(HELIX_INVALID_ARG,
+                                   "Invalid optsmt_engine: " + l + " (expected basic or symba)");
+                    return;
+                }
+                next.optsmt_engine = std::move(l);
             } else if (k == "optsmt_bisect_rounds") {
-                if (std::holds_alternative<uint32_t>(v)) op.bisect_rounds = std::get<uint32_t>(v);
+                if (std::holds_alternative<uint32_t>(v)) next.bisect_rounds = std::get<uint32_t>(v);
             } else if (k == "elim_quantifiers") {
-                if (std::holds_alternative<bool>(v)) op.elim_quantifiers = std::get<bool>(v);
+                if (std::holds_alternative<bool>(v)) next.elim_quantifiers = std::get<bool>(v);
             } else if (k == "maxlex_enable") {
-                if (std::holds_alternative<bool>(v)) op.maxlex_enable = std::get<bool>(v);
+                if (std::holds_alternative<bool>(v)) next.maxlex_enable = std::get<bool>(v);
             } else if (k == "enable_core_rotate") {
-                if (std::holds_alternative<bool>(v)) op.enable_core_rotate = std::get<bool>(v);
+                if (std::holds_alternative<bool>(v)) next.enable_core_rotate = std::get<bool>(v);
             } else if (k == "maxres_lp_relaxation") {
-                if (std::holds_alternative<bool>(v)) op.maxres_lp_relaxation = std::get<bool>(v);
+                if (std::holds_alternative<bool>(v)) next.maxres_lp_relaxation = std::get<bool>(v);
             } else if (k == "elim_01") {
-                if (std::holds_alternative<bool>(v)) op.elim_01 = std::get<bool>(v);
+                if (std::holds_alternative<bool>(v)) next.elim_01 = std::get<bool>(v);
             } else if (k == "pareto_cone_step") {
-                if (std::holds_alternative<bool>(v)) op.pareto_cone_step = std::get<bool>(v);
+                if (std::holds_alternative<bool>(v)) next.pareto_cone_step = std::get<bool>(v);
             } else if (k == "timeout") {
-                if (std::holds_alternative<uint32_t>(v)) op.timeout_ms = static_cast<int64_t>(std::get<uint32_t>(v));
+                if (std::holds_alternative<uint32_t>(v)) next.timeout_ms = static_cast<int64_t>(std::get<uint32_t>(v));
             } else if (k == "rlimit") {
-                if (std::holds_alternative<uint32_t>(v)) op.rlimit = static_cast<int64_t>(std::get<uint32_t>(v));
+                if (std::holds_alternative<uint32_t>(v)) next.rlimit = static_cast<int64_t>(std::get<uint32_t>(v));
             } else if (k == "random_seed") {
-                if (std::holds_alternative<uint32_t>(v)) op.random_seed = static_cast<int64_t>(std::get<uint32_t>(v));
+                if (std::holds_alternative<uint32_t>(v)) next.random_seed = static_cast<int64_t>(std::get<uint32_t>(v));
             } else if (k == "logic") {
-                op.logic = param_val_as_string(ctx, v);
+                next.logic = param_val_as_string(ctx, v);
             }
         }
+        op = std::move(next);
     HELIX_API_CATCH_VOID(c)
 }
 
@@ -389,11 +529,16 @@ void HELIX_API Helix_optimize_from_string(Helix_context c, Helix_optimize o, Hel
         tr_in.clone_declarations();
 
         std::ostringstream out;
-        SMTLIB2Parser parser(tmp, tmp.options(), out);
+        OptImportScript import_script(tmp);
+        SMTLIB2Parser parser(import_script, tmp.options(), out);
         parser.set_ignore_check(true);
         int rc = parser.parse_string(s, "<api-optimize-string>");
         if (rc != 0) {
-            ctx->set_error(HELIX_PARSER_ERROR, "failed to parse SMT-LIB2 string into optimize");
+            std::string err = out.str();
+            while (!err.empty() && (err.back() == '\n' || err.back() == '\r')) err.pop_back();
+            ctx->set_error(HELIX_PARSER_ERROR,
+                           err.empty() ? "failed to parse SMT-LIB2 string into optimize"
+                                       : "failed to parse SMT-LIB2 string into optimize: " + err);
             return;
         }
         if (tmp.theory().has_logic() && tmp.theory().logic().name() != "ALL") {

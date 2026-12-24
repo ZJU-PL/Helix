@@ -569,6 +569,49 @@ class TestPythonOptimizeAPI(unittest.TestCase):
             zp2.add((m[zb1].as_long(), m[zb2].as_long()))
         self.assertEqual(hp2, zp2)
 
+    def test_param_validation_and_from_string_redecl(self):
+        # 1. Invalid enum parameter values must raise HelixException without mutating prior params.
+        ho = helix.Optimize()
+        ho.set(priority="box", maxsat_engine="rc2", optsmt_engine="symba")
+        for kw in (
+            {"priority": "nope"},
+            {"maxsat_engine": "nope"},
+            {"optsmt_engine": "nope"},
+        ):
+            with self.assertRaises(helix.HelixException):
+                ho.set(**kw)
+        # Prior valid settings still work (case-insensitive normalization also accepted).
+        ho.set(priority="BOX", maxsat_engine="RC2", optsmt_engine="SYMBA")
+        x = helix.Int("pv_x")
+        ho.add(x >= 0, x <= 5)
+        hx = ho.maximize(x)
+        self.assertEqual(ho.check(), helix.sat)
+        self.assertEqual(ho.upper(hx).as_long(), 5)
+
+        # 2. Re-declaring the same symbol/sort across separate Optimize.from_string calls in one Context.
+        c = helix.Context()
+        o1 = helix.Optimize(ctx=c)
+        o1.from_string("(declare-sort S 0)\n(declare-const qx Real)\n(assert (and (>= qx 0) (<= qx 4)))\n(maximize qx)\n")
+        self.assertEqual(o1.check(), helix.sat)
+        self.assertEqual(helix.OptimizeObjective(o1, 0, True).value().as_long(), 4)
+
+        o2 = helix.Optimize(ctx=c)
+        o2.from_string("(declare-sort S 0)\n(declare-const qx Real)\n(assert (and (>= qx 1) (<= qx 6)))\n(maximize qx)\n")
+        self.assertEqual(o2.check(), helix.sat)
+        self.assertEqual(helix.OptimizeObjective(o2, 0, True).value().as_long(), 6)
+
+        # Duplicate declaration within the same script must still fail with parser detail.
+        o3 = helix.Optimize(ctx=c)
+        with self.assertRaises(helix.HelixException) as cm_dup:
+            o3.from_string("(declare-const dy Int)\n(declare-const dy Int)\n")
+        self.assertIn("already declared", str(cm_dup.exception))
+
+        # Conflicting sort against an existing declaration in Context must fail with detail.
+        o4 = helix.Optimize(ctx=c)
+        with self.assertRaises(helix.HelixException) as cm_sort:
+            o4.from_string("(declare-const qx Int)\n(assert (>= qx 0))\n")
+        self.assertIn("already declared", str(cm_sort.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
