@@ -593,21 +593,40 @@ bool constants_equal(const Term* a, const Term* b) {
     return false;
 }
 
-bool are_bv_provably_distinct(Term* a, Term* b) {
-    if (a == b) return false;
+bool are_bv_provably_distinct_rec(Term* a, Term* b, int depth, int& budget) {
+    if (a == b || depth > 32 || budget <= 0) return false;
+    --budget;
     if (a->is_constant() && b->is_constant()) return !constants_equal(a, b);
     if (is_bv_not_of(a, b) || is_bool_not_of(a, b)) return true;
     if (a->sort()->is_bitvec_sort() && b->sort()->is_bitvec_sort() &&
         a->sort()->bitvec_width() == b->sort()->bitvec_width()) {
-        if (strip_add_sub_const_base(a) != strip_add_sub_const_base(b)) return false;
-        uint32_t w = a->sort()->bitvec_width();
-        Term *ba = nullptr, *bb = nullptr;
-        BigInt oa, ob;
-        extract_bv_base_offset(a, ba, oa, w);
-        extract_bv_base_offset(b, bb, ob, w);
-        if (ba == bb && oa != ob) return true;
+        if (strip_add_sub_const_base(a) == strip_add_sub_const_base(b)) {
+            uint32_t w = a->sort()->bitvec_width();
+            Term *ba = nullptr, *bb = nullptr;
+            BigInt oa, ob;
+            extract_bv_base_offset(a, ba, oa, w);
+            extract_bv_base_offset(b, bb, ob, w);
+            if (ba == bb && oa != ob) return true;
+        }
+    }
+    if (b->is_application() && b->as_app()->function()->name() == smtlib::ITE &&
+        b->as_app()->num_params() == 3) {
+        auto* ba = b->as_app();
+        return are_bv_provably_distinct_rec(a, ba->param(1), depth + 1, budget) &&
+               are_bv_provably_distinct_rec(a, ba->param(2), depth + 1, budget);
+    }
+    if (a->is_application() && a->as_app()->function()->name() == smtlib::ITE &&
+        a->as_app()->num_params() == 3) {
+        auto* aa = a->as_app();
+        return are_bv_provably_distinct_rec(aa->param(1), b, depth + 1, budget) &&
+               are_bv_provably_distinct_rec(aa->param(2), b, depth + 1, budget);
     }
     return false;
+}
+
+bool are_bv_provably_distinct(Term* a, Term* b) {
+    int budget = 128;
+    return are_bv_provably_distinct_rec(a, b, 0, budget);
 }
 
 bool is_const_or_extract(const Term* t) {
@@ -623,6 +642,10 @@ bool is_const_or_extract(const Term* t) {
 } // namespace
 
 BvRewriter::BvRewriter(Theory& th) : th_(th) {}
+
+bool BvRewriter::are_bv_provably_distinct(Term* a, Term* b) {
+    return helix::bv::are_bv_provably_distinct(a, b);
+}
 
 bool BvRewriter::occurs_in(Term* var, Term* t) {
     if (!t) return false;
@@ -1568,6 +1591,30 @@ Term* BvRewriter::rewrite_app(
                 else if (t2 == t) { c = th_.mk_or(c, c2); e = e2; changed = true; }
                 else if (e2 == t) { c = th_.mk_or(c, th_.mk_not(c2)); e = t2; changed = true; }
             }
+            // Simplify matching ITEs inside a branch's store base/value under the branch condition.
+            auto simplify_store_under_cond = [&](Term*& branch, bool cond_val) {
+                if (!branch->is_application() || branch->as_app()->function()->name() != smtlib::STORE ||
+                    branch->as_app()->num_params() != 3) {
+                    return false;
+                }
+                auto* sa = branch->as_app();
+                auto peel = [&](Term* x) -> Term* {
+                    if (x->is_application() && x->as_app()->function()->name() == smtlib::ITE &&
+                        x->as_app()->num_params() == 3) {
+                        auto* xa = x->as_app();
+                        if (xa->param(0) == c) return cond_val ? xa->param(1) : xa->param(2);
+                        if (is_bool_not_of(xa->param(0), c)) return cond_val ? xa->param(2) : xa->param(1);
+                    }
+                    return x;
+                };
+                Term* nb = peel(sa->param(0));
+                Term* nv = peel(sa->param(2));
+                if (nb == sa->param(0) && nv == sa->param(2)) return false;
+                branch = th_.term(sa->function(), std::array<Term*, 3>{nb, sa->param(1), nv});
+                return true;
+            };
+            if (!changed && simplify_store_under_cond(t, true)) changed = true;
+            if (!changed && simplify_store_under_cond(e, false)) changed = true;
             if (!changed) break;
         }
         return th_.mk_ite(c, t, e);
@@ -2117,30 +2164,184 @@ Term* BvRewriter::rewrite_app(
         return th_.term(fn, ps);
     }
 
-    // ----- Array rewrites (Bitwuzla ARRAY_PROP_SELECT + provably-distinct store-chain skip) -----
+    // ----- Array rewrites (ARRAY_PROP_SELECT, swap-read, bounded ITE lift, shadowed-store elim) -----
     if (name == smtlib::SELECT && ps.size() == 2) {
         Term* arr = ps[0]; Term* idx = ps[1];
-        Term* cur = arr;
-        while (cur->is_application()) {
-            auto* aa = cur->as_app();
-            if (aa->function()->name() == smtlib::CONST_SYM && aa->num_params() == 1) {
-                return aa->param(0);
+        std::unordered_map<std::pair<Term*, Term*>, Term*,
+                           decltype([](const std::pair<Term*, Term*>& p) {
+                               size_t h1 = std::hash<Term*>{}(p.first);
+                               size_t h2 = std::hash<Term*>{}(p.second);
+                               return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+                           })> sel_memo;
+        int lift_budget = 512;
+        auto is_simple_idx = [](Term* x) -> bool {
+            if (!x) return false;
+            if (x->is_constant() || x->is_variable()) return true;
+            if (!x->is_application()) return false;
+            auto* xa = x->as_app();
+            if (xa->num_params() == 0) return true;
+            std::string_view xn = xa->function()->name();
+            if ((xn == smtlib::BVADD || xn == smtlib::BVSUB) && xa->num_params() == 2) {
+                return (xa->param(0)->is_constant() && xa->param(1)->is_application() &&
+                        xa->param(1)->as_app()->num_params() == 0) ||
+                       (xa->param(1)->is_constant() && xa->param(0)->is_application() &&
+                        xa->param(0)->as_app()->num_params() == 0);
             }
-            if (aa->function()->name() == smtlib::STORE && aa->num_params() == 3) {
-                if (aa->param(1) == idx || constants_equal(aa->param(1), idx)) return aa->param(2);
-                if (are_bv_provably_distinct(aa->param(1), idx)) {
-                    cur = aa->param(0);
-                    continue;
+            return false;
+        };
+        auto has_shared_store_base = [](Term* a1, Term* a2) -> bool {
+            auto strip_stores = [](Term* a, int& cnt) -> Term* {
+                cnt = 0;
+                while (cnt < 8 && a->is_application() &&
+                       a->as_app()->function()->name() == smtlib::STORE &&
+                       a->as_app()->num_params() == 3) {
+                    a = a->as_app()->param(0);
+                    ++cnt;
+                }
+                return a;
+            };
+            int c1 = 0, c2 = 0;
+            Term* b1 = strip_stores(a1, c1);
+            Term* b2 = strip_stores(a2, c2);
+            return (c1 + c2 > 0) && b1 == b2;
+        };
+        auto mk_ite_simp = [&](Term* c, Term* t, Term* e) -> Term* {
+            for (int it = 0; it < 4; ++it) {
+                if (t == e) return t;
+                if (t->is_application() && t->as_app()->function()->name() == smtlib::ITE &&
+                    t->as_app()->num_params() == 3) {
+                    auto* ta = t->as_app();
+                    if (ta->param(0) == c) { t = ta->param(1); continue; }
+                    if (is_bool_not_of(ta->param(0), c)) { t = ta->param(2); continue; }
+                }
+                if (e->is_application() && e->as_app()->function()->name() == smtlib::ITE &&
+                    e->as_app()->num_params() == 3) {
+                    auto* ea = e->as_app();
+                    if (ea->param(0) == c) { e = ea->param(2); continue; }
+                    if (is_bool_not_of(ea->param(0), c)) { e = ea->param(1); continue; }
+                }
+                break;
+            }
+            return (t == e) ? t : th_.mk_ite(c, t, e);
+        };
+        auto is_unresolved_sel = [](Term* x) {
+            return x && x->is_application() && x->as_app()->function()->name() == smtlib::SELECT &&
+                   x->as_app()->param(0)->is_application() &&
+                   (x->as_app()->param(0)->as_app()->function()->name() == smtlib::STORE ||
+                    x->as_app()->param(0)->as_app()->function()->name() == smtlib::ITE);
+        };
+        auto resolve_sel = [&](auto&& self, Term* a, Term* i, int depth) -> Term* {
+            if (auto it = sel_memo.find({a, i}); it != sel_memo.end()) return it->second;
+            if (depth > 256) return th_.term(fn, a, i);
+            // Lift select over ITE index when DAG budget permits and either both branches
+            // resolve cleanly or the lifted select already appears inside `cond` (exposing
+            // min/max without introducing new array reads).
+            if (lift_budget > 0 && i->is_application() &&
+                i->as_app()->function()->name() == smtlib::ITE &&
+                i->as_app()->num_params() == 3) {
+                auto* ia = i->as_app();
+                Term* ic = ia->param(0);
+                Term* t1 = ia->param(1);
+                Term* t2 = ia->param(2);
+                bool ok1 = is_simple_idx(t1) || (t1->is_application() && t1->as_app()->function()->name() == smtlib::ITE);
+                bool ok2 = is_simple_idx(t2) || (t2->is_application() && t2->as_app()->function()->name() == smtlib::ITE);
+                if (ok1 && ok2) {
+                    int saved_budget = lift_budget;
+                    --lift_budget;
+                    Term* s1 = self(self, a, t1, depth + 1);
+                    Term* s2 = self(self, a, t2, depth + 1);
+                    auto cond_mentions = [](Term* cond, Term* x) -> bool {
+                        if (!cond || !x || !cond->is_application()) return false;
+                        for (Term* p : cond->as_app()->parameters()) {
+                            if (p == x) return true;
+                        }
+                        return false;
+                    };
+                    bool reuses_cond_read = cond_mentions(ic, s1) && cond_mentions(ic, s2);
+                    if (s1 == s2 || reuses_cond_read || (!is_unresolved_sel(s1) && !is_unresolved_sel(s2))) {
+                        Term* r = mk_ite_simp(ic, s1, s2);
+                        sel_memo.emplace(std::pair{a, i}, r);
+                        return r;
+                    }
+                    lift_budget = saved_budget;
                 }
             }
-            break;
-        }
-        if (cur != arr) return th_.term(fn, cur, idx);
-        return th_.term(fn, ps);
+            // Lift select over conditional array update sharing a common store base,
+            // only when both branches resolve without creating unresolved select-over-store/ite terms.
+            if (lift_budget > 0 && a->is_application() &&
+                a->as_app()->function()->name() == smtlib::ITE &&
+                a->as_app()->num_params() == 3) {
+                auto* aa = a->as_app();
+                if (has_shared_store_base(aa->param(1), aa->param(2))) {
+                    int saved_budget = lift_budget;
+                    --lift_budget;
+                    Term* s1 = self(self, aa->param(1), i, depth + 1);
+                    Term* s2 = self(self, aa->param(2), i, depth + 1);
+                    if (s1 == s2 || (!is_unresolved_sel(s1) && !is_unresolved_sel(s2))) {
+                        Term* r = mk_ite_simp(aa->param(0), s1, s2);
+                        sel_memo.emplace(std::pair{a, i}, r);
+                        return r;
+                    }
+                    lift_budget = saved_budget;
+                }
+            }
+            Term* cur = a;
+            Term* res = nullptr;
+            while (cur->is_application()) {
+                auto* aa = cur->as_app();
+                if (aa->function()->name() == smtlib::CONST_SYM && aa->num_params() == 1) {
+                    res = aa->param(0);
+                    break;
+                }
+                if (aa->function()->name() == smtlib::STORE && aa->num_params() == 3) {
+                    Term* si = aa->param(1);
+                    Term* sv = aa->param(2);
+                    if (si == i || constants_equal(si, i)) {
+                        res = sv;
+                        break;
+                    }
+                    // Array-swap read identity (unconditionally sound even when i == si):
+                    // select(store(store(A, i, A[j]), j, A[i]), i) == A[j].
+                    Term* sa = aa->param(0);
+                    if (sa->is_application() &&
+                        sa->as_app()->function()->name() == smtlib::STORE &&
+                        sa->as_app()->num_params() == 3) {
+                        auto* sa2 = sa->as_app();
+                        Term* si2 = sa2->param(1);
+                        Term* sv2 = sa2->param(2);
+                        if (si2 == i || constants_equal(si2, i)) {
+                            Term* saa = sa2->param(0);
+                            Term* old_i = self(self, saa, i, depth + 1);
+                            Term* old_j = self(self, saa, si, depth + 1);
+                            if ((sv == old_i || constants_equal(sv, old_i)) &&
+                                (sv2 == old_j || constants_equal(sv2, old_j))) {
+                                res = sv2;
+                                break;
+                            }
+                        }
+                    }
+                    if (are_bv_provably_distinct(si, i)) {
+                        cur = sa;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (!res && cur != a && lift_budget > 0 && cur->is_application() &&
+                cur->as_app()->function()->name() == smtlib::ITE &&
+                cur->as_app()->num_params() == 3) {
+                res = self(self, cur, i, depth + 1);
+            }
+            if (!res) res = (cur != a) ? th_.term(fn, cur, i) : th_.term(fn, a, i);
+            sel_memo.emplace(std::pair{a, i}, res);
+            return res;
+        };
+        return resolve_sel(resolve_sel, arr, idx, 0);
     }
     if (name == smtlib::STORE && ps.size() == 3) {
         Term* base = ps[0]; Term* idx = ps[1]; Term* val = ps[2];
         // Drop shadowed writes at the exact same index across provably-distinct intermediate stores.
+        // Reordering non-distinct writes breaks sharing on large frame-equality chains (e.g. UA).
         std::vector<std::pair<Term*, Term*>> skipped;
         Term* cur = base;
         bool dropped = false;
@@ -3292,6 +3493,14 @@ Term* BvRewriter::rewrite_app(
                 Sort* s2[2] = {aa->param(0)->sort(), ba->param(0)->sort()};
                 return th_.term(th_.get_function(name, s2), aa->param(0), ba->param(0));
             }
+        }
+        // Canonicalize > / >= to < / <= so matching conditions share a single Term*.
+        if (name == smtlib::BVUGT || name == smtlib::BVUGE || name == smtlib::BVSGT || name == smtlib::BVSGE) {
+            std::string_view canon = (name == smtlib::BVUGT) ? smtlib::BVULT :
+                                     (name == smtlib::BVUGE) ? smtlib::BVULE :
+                                     (name == smtlib::BVSGT) ? smtlib::BVSLT : smtlib::BVSLE;
+            Sort* s2[2] = {b->sort(), a->sort()};
+            return th_.term(th_.get_function(canon, s2), b, a);
         }
         return th_.term(fn, a, b);
     }

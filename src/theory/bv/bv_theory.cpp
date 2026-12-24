@@ -3043,6 +3043,17 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                 need_skeleton = true;
                 if (rewrite_all_active()) return BvResult::UNSAT;
             }
+            if (BvPreproc::apply_bv_order_prop(th_, new_rewritten, skip_assert, &is_subst_def, term_req_)) {
+                outer_changed = true;
+                need_skeleton = true;
+                if (rewrite_all_active()) return BvResult::UNSAT;
+            }
+            if (BvPreproc::apply_cond_swap_elim(th_, new_rewritten, skip_assert, &is_subst_def, term_req_)) {
+                sync_masks();
+                outer_changed = true;
+                need_skeleton = true;
+                if (rewrite_all_active()) return BvResult::UNSAT;
+            }
             if (new_rewritten.size() >= 2) {
                 if (BvPreproc::apply_embedded_constraints(th_, new_rewritten, skip_assert, &is_subst_def, term_req_)) {
                     outer_changed = true;

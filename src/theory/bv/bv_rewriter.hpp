@@ -59,6 +59,9 @@ public:
         Term* var, Term* t,
         const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& cur_subst);
 
+    // Sound syntactic disequality check (handles constants, bvnot, base+const offsets, and ITE leaves).
+    static bool are_bv_provably_distinct(Term* a, Term* b);
+
     void clear_cache() {
         cache_.clear();
         extract_cache_.clear();

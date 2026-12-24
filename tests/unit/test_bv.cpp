@@ -4036,6 +4036,188 @@ static void test_bv_qfabv_perf_regressions_r2() {
     std::cout << "[PASS] test_bv_qfabv_perf_regressions_r2\n";
 }
 
+static void test_bv_qfabv_perf_regressions_r3() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "FAIL [test_bv_qfabv_perf_regressions_r3]: " << msg << "\n";
+            std::abort();
+        }
+    };
+    auto run_smt = [&](const std::string& smt) -> std::string {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        chk(log.errs.empty(), ("unexpected solver error: " + log.errs).c_str());
+        return out.str();
+    };
+
+    // 1. Unconditional shadowed-store elimination (even when intermediate index j may alias i)
+    //    and array-swap read identity (valid for both i == j and i != j).
+    {
+        std::string smt = R"(
+            (set-option :print-success false)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_ABV)
+            (declare-const a (Array (_ BitVec 3) (_ BitVec 4)))
+            (declare-const i (_ BitVec 3))
+            (declare-const j (_ BitVec 3))
+            (declare-const k (_ BitVec 3))
+            (declare-const v1 (_ BitVec 4))
+            (declare-const v2 (_ BitVec 4))
+            (declare-const v3 (_ BitVec 4))
+            (push 1)
+            (assert (distinct
+                (store (store (store a i v1) j v2) i v3)
+                (store (store a j v2) i v3)))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert (distinct
+                (select (store (store a i (select a j)) j (select a i)) i)
+                (select a j)))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            ; Soundness check: i == j and k != i must NOT wrongly collapse distinct indices
+            (assert (= i j))
+            (assert (distinct (select (store (store a i v1) j v2) i) v1))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            ; ITE-of-store collapse with matching condition
+            (declare-const c Bool)
+            (assert (distinct
+                (ite c (store (ite c (store a i v1) a) j (ite c v2 v3)) a)
+                (ite c (store (store a i v1) j v2) a)))
+            (check-sat)
+            (pop 1)
+        )";
+        std::string res = run_smt(smt);
+        chk(res == "unsat\nunsat\nsat\nunsat\n", ("shadowed/swap/ite-store got: " + res).c_str());
+    }
+
+    // 2. Word-level BV order propagation (unsigned & signed min/max) + soundness check
+    {
+        std::string smt = R"(
+            (set-option :print-success false)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-const a (_ BitVec 8))
+            (declare-const b (_ BitVec 8))
+            (declare-const c (_ BitVec 8))
+            (define-fun umin ((x (_ BitVec 8)) (y (_ BitVec 8))) (_ BitVec 8)
+                (ite (bvult x y) x y))
+            (define-fun umax ((x (_ BitVec 8)) (y (_ BitVec 8))) (_ BitVec 8)
+                (ite (bvugt x y) x y))
+            (define-fun smin ((x (_ BitVec 8)) (y (_ BitVec 8))) (_ BitVec 8)
+                (ite (bvslt x y) x y))
+            (define-fun smax ((x (_ BitVec 8)) (y (_ BitVec 8))) (_ BitVec 8)
+                (ite (bvsgt x y) x y))
+            ; 3-element unsigned sorting network is sorted
+            (push 1)
+            (assert (let ((a1 (umin a b)) (b1 (umax a b)))
+                    (let ((b2 (umin b1 c)) (c2 (umax b1 c)))
+                    (let ((a3 (umin a1 b2)) (b3 (umax a1 b2)))
+                      (or (bvult b3 a3) (bvult c2 b3))))))
+            (check-sat)
+            (pop 1)
+            ; 3-element signed sorting network is sorted
+            (push 1)
+            (assert (let ((a1 (smin a b)) (b1 (smax a b)))
+                    (let ((b2 (smin b1 c)) (c2 (smax b1 c)))
+                    (let ((a3 (smin a1 b2)) (b3 (smax a1 b2)))
+                      (or (bvslt b3 a3) (bvslt c2 b3))))))
+            (check-sat)
+            (pop 1)
+            ; Soundness: min(a, b) < max(a, b) is NOT always true (a == b allowed)
+            (push 1)
+            (assert (not (bvult (umin a b) (umax a b))))
+            (check-sat)
+            (pop 1)
+        )";
+        std::string res = run_smt(smt);
+        chk(res == "unsat\nunsat\nsat\n", ("bv order prop got: " + res).c_str());
+    }
+
+    // 3. Conditional-swap membership cancellation (conjunction, dual disjunction, and partial-set SAT)
+    {
+        std::string smt = R"(
+            (set-option :print-success false)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_BV)
+            (declare-const x0 (_ BitVec 8))
+            (declare-const x1 (_ BitVec 8))
+            (declare-const x2 (_ BitVec 8))
+            (declare-const t (_ BitVec 8))
+            (declare-const c1 Bool)
+            (declare-const c2 Bool)
+            (push 1)
+            (assert (or (= t x0) (= t x1) (= t x2)))
+            (assert (let ((a1 (ite c1 x0 x1)) (b1 (ite c1 x1 x0)))
+                    (let ((b2 (ite c2 b1 x2)) (c2v (ite c2 x2 b1)))
+                      (and (distinct t a1) (distinct t b2) (distinct t c2v)))))
+            (check-sat)
+            (pop 1)
+            ; Dual disjunction equivalence
+            (push 1)
+            (assert (let ((a1 (ite c1 x0 x1)) (b1 (ite c1 x1 x0)))
+                      (distinct (or (= t a1) (= t b1)) (or (= t x0) (= t x1)))))
+            (check-sat)
+            (pop 1)
+            ; Soundness: missing one output element leaves SAT possible
+            (push 1)
+            (assert (let ((a1 (ite c1 x0 x1)) (b1 (ite c1 x1 x0)))
+                      (and (distinct x0 a1) (distinct x0 x2))))
+            (check-sat)
+            (pop 1)
+        )";
+        std::string res = run_smt(smt);
+        chk(res == "unsat\nunsat\nsat\n", ("cond swap elim got: " + res).c_str());
+    }
+
+    // 4. Array-swap membership + select-over-ITE argmin soundness check
+    {
+        std::string smt = R"(
+            (set-option :print-success false)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_ABV)
+            (declare-const arr (Array (_ BitVec 32) (_ BitVec 8)))
+            (declare-const base (_ BitVec 32))
+            (declare-const q (_ BitVec 32))
+            (assert (not (bvult q base)))
+            (assert (bvult q (bvadd base (_ bv3 32))))
+            (assert (let ((i0 base) (i1 (bvadd base (_ bv1 32))) (i2 (bvadd base (_ bv2 32))))
+            (let ((a0 (select arr i0)) (a1 (select arr i1)) (a2 (select arr i2)))
+            (let ((c1 (bvult a1 a0)))
+            (let ((m1 (ite c1 a1 a0)) (k1 (ite c1 i1 i0)))
+            (let ((c2 (bvult a2 m1)))
+            (let ((k2 (ite c2 i2 k1)))
+            (let ((sw (store (store arr i0 (select arr k2)) k2 a0)))
+            (let ((t (select arr q)))
+              (and (distinct t (select sw i0))
+                   (distinct t (select sw i1))
+                   (distinct t (select sw i2))))))))))))
+            (check-sat)
+        )";
+        std::string res = run_smt(smt);
+        chk(res == "unsat\n", ("array swap membership got: " + res).c_str());
+    }
+
+    std::cout << "[PASS] test_bv_qfabv_perf_regressions_r3\n";
+}
+
 int run_bv_tests() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -4057,6 +4239,7 @@ int run_bv_tests() {
     test_bv_qfabv_perf_regressions();
     test_bv_qfbv_perf_regressions();
     test_bv_qfabv_perf_regressions_r2();
+    test_bv_qfabv_perf_regressions_r3();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

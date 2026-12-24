@@ -89,6 +89,25 @@ public:
                                        const std::vector<bool>* is_subst_def = nullptr,
                                        TermSet* out_seen_backbone = nullptr,
                                        TerminationRequest* term_req = nullptr);
+    // Pass 3 (bv_order_prop):
+    // Unconditional word-level BV partial-order propagation over constants, min/max ITEs,
+    // general ITEs, and select-over-store chains. Rewrites unconditionally valid/invalid
+    // bvule/bvult/bvugt/bvuge (and signed counterparts) to true/false.
+    static bool apply_bv_order_prop(Theory& th,
+                                    std::vector<Term*>& assertions,
+                                    const std::vector<bool>& skip_assert,
+                                    const std::vector<bool>* is_subst_def = nullptr,
+                                    TerminationRequest* term_req = nullptr);
+
+    // Pass 4 (cond_swap_elim):
+    // Rewrites membership checks over conditional-swap pairs:
+    //   (t != ite(c, u, v)) /\ (t != ite(c, v, u))  <==>  (t != u) /\ (t != v)
+    // and the dual disjunction over equalities.
+    static bool apply_cond_swap_elim(Theory& th,
+                                     std::vector<Term*>& assertions,
+                                     const std::vector<bool>& skip_assert,
+                                     const std::vector<bool>* is_subst_def = nullptr,
+                                     TerminationRequest* term_req = nullptr);
 };
 
 } // namespace helix::bv
