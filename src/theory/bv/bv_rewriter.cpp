@@ -2800,6 +2800,51 @@ Term* BvRewriter::rewrite_app(
                 };
                 if (Term* r = try_and_xor(flat[0], flat[1])) return r;
                 if (Term* r = try_and_xor(flat[1], flat[0])) return r;
+                // BV_AND_CONCAT: simplify aligned concat pairs with all-zero/all-one padding halves
+                // (plus De Morgan bvnot(concat) duals).
+                auto try_and_concat = [&](Term* x, Term* y) -> Term* {
+                    bool inv_x = x->is_application() && x->as_app()->function()->name() == smtlib::BVNOT &&
+                                 x->as_app()->num_params() == 1;
+                    bool inv_y = y->is_application() && y->as_app()->function()->name() == smtlib::BVNOT &&
+                                 y->as_app()->num_params() == 1;
+                    if (inv_x != inv_y) return nullptr;
+                    Term* cx = inv_x ? x->as_app()->param(0) : x;
+                    Term* cy = inv_y ? y->as_app()->param(0) : y;
+                    if (!cx->is_application() || cx->as_app()->function()->name() != smtlib::CONCAT ||
+                        cx->as_app()->num_params() != 2) return nullptr;
+                    if (!cy->is_application() || cy->as_app()->function()->name() != smtlib::CONCAT ||
+                        cy->as_app()->num_params() != 2) return nullptr;
+                    Term* x_hi = cx->as_app()->param(0);
+                    Term* x_lo = cx->as_app()->param(1);
+                    Term* y_hi = cy->as_app()->param(0);
+                    Term* y_lo = cy->as_app()->param(1);
+                    if (x_hi->sort() != y_hi->sort()) return nullptr;
+                    if (!x_hi->is_constant() || !y_lo->is_constant()) return nullptr;
+                    if (!inv_x) {
+                        if (is_bv_zero(x_hi)) {
+                            if (is_bv_zero(y_lo)) return th_.bitvec_const(BigInt(0), w);
+                            if (is_bv_all1(y_lo)) return x;
+                        }
+                        if (is_bv_all1(x_hi) && is_bv_all1(y_lo)) {
+                            Sort* sc[2] = {y_hi->sort(), x_lo->sort()};
+                            return th_.term(th_.get_function(smtlib::CONCAT, sc), y_hi, x_lo);
+                        }
+                    } else {
+                        Sort* s1[1] = {rs};
+                        if (is_bv_all1(x_hi)) {
+                            if (is_bv_all1(y_lo)) return th_.bitvec_const(BigInt(0), w);
+                            if (is_bv_zero(y_lo)) return x;
+                        }
+                        if (is_bv_zero(x_hi) && is_bv_zero(y_lo)) {
+                            Sort* sc[2] = {y_hi->sort(), x_lo->sort()};
+                            Term* inner = th_.term(th_.get_function(smtlib::CONCAT, sc), y_hi, x_lo);
+                            return th_.term(th_.get_function(smtlib::BVNOT, s1), inner);
+                        }
+                    }
+                    return nullptr;
+                };
+                if (Term* r = try_and_concat(flat[0], flat[1])) return r;
+                if (Term* r = try_and_concat(flat[1], flat[0])) return r;
             }
             if (flat.empty()) return th_.bitvec_const(cmask, w);
             // Contiguous bitmask (bvand #b0..01..10..0 x) -> zero-padded extract (enables extract pushdown into concat/bvmul/bvadd!)
@@ -3482,6 +3527,15 @@ Term* BvRewriter::rewrite_app(
             if (cprod == all1) {
                 return mk_bvneg(acc);
             }
+            // BV_MUL_CONST_SHL: (bvmul c1 (bvshl c2 a)) -> (bvshl (c1*c2) a)
+            // Must run before pow2 concat lowering so (bvmul 2^k (bvshl c2 a)) folds directly.
+            if (acc->is_application() && acc->as_app()->function()->name() == smtlib::BVSHL &&
+                acc->as_app()->num_params() == 2 && acc->as_app()->param(0)->is_constant()) {
+                BigInt nc = bv_mask(cprod * bv_val(acc->as_app()->param(0)), w);
+                if (nc.is_zero()) return th_.bitvec_const(BigInt(0), w);
+                return th_.term(th_.get_function(smtlib::BVSHL, s2),
+                                th_.bitvec_const(nc, w), acc->as_app()->param(1));
+            }
             // Power-of-2 and negated power-of-2 multiplication -> zero-gate concat(extract, 0)
             Term* ct = th_.bitvec_const(cprod, w);
             uint32_t k = 0;
@@ -3585,23 +3639,54 @@ Term* BvRewriter::rewrite_app(
             return th_.term(fn, ps[0], ps[1]);
         }
         if (name == smtlib::BVSHL && ps.size() == 2) {
-            if (is_bv_zero(ps[0]) || is_bv_zero(ps[1])) return ps[0];
-            if (ps[1]->is_constant()) {
-                BigInt sh = bv_val(ps[1]);
+            auto mk_const_shl = [&](Term* x, const BigInt& sh) -> Term* {
+                if (sh.is_zero()) return x;
                 if (sh >= BigInt(w)) return th_.bitvec_const(BigInt(0), w);
                 uint32_t k = static_cast<uint32_t>(sh.to_u64());
-                if (ps[0]->is_constant()) {
-                    return th_.bitvec_const(bv_mask(bv_val(ps[0]) * cached_pow2(k), w), w);
+                if (x->is_constant()) {
+                    return th_.bitvec_const(bv_mask(bv_val(x) * cached_pow2(k), w), w);
                 }
-                // Bitwuzla constant shift-left -> zero-gate concat(extract, 0) (unlocks NORM_BV_OR_CONCAT & extract push!)
-                Term* lo = rewrite_extract(nullptr, ps[0], w - k - 1, 0);
+                // Constant shift-left -> zero-gate concat(extract, 0).
+                Term* lo = rewrite_extract(nullptr, x, w - k - 1, 0);
                 Term* z = th_.bitvec_const(BigInt(0), k);
                 Sort* sc[2] = {lo->sort(), z->sort()};
                 return th_.term(th_.get_function(smtlib::CONCAT, sc), lo, z);
+            };
+            if (is_bv_zero(ps[0]) || is_bv_zero(ps[1])) return ps[0];
+            // NORM_BV_SHL_NEG: (bvshl (bvneg a) b) -> (bvneg (bvshl a b))
+            if (ps[0]->is_application() && ps[0]->as_app()->function()->name() == smtlib::BVNEG &&
+                ps[0]->as_app()->num_params() == 1) {
+                Term* inner_shl = th_.term(fn, ps[0]->as_app()->param(0), ps[1]);
+                return mk_bvneg(inner_shl);
+            }
+            if (ps[1]->is_constant()) {
+                return mk_const_shl(ps[0], bv_val(ps[1]));
+            }
+            // Shift by constant-branch ITE -> single MUX over zero-gate shifted wires.
+            if (ps[1]->is_application() && ps[1]->as_app()->function()->name() == smtlib::ITE &&
+                ps[1]->as_app()->num_params() == 3 &&
+                ps[1]->as_app()->param(1)->is_constant() &&
+                ps[1]->as_app()->param(2)->is_constant()) {
+                auto* ia = ps[1]->as_app();
+                Term* tb = mk_const_shl(ps[0], bv_val(ia->param(1)));
+                Term* eb = mk_const_shl(ps[0], bv_val(ia->param(2)));
+                return (tb == eb) ? tb : th_.mk_ite(ia->param(0), tb, eb);
             }
             return th_.term(fn, ps[0], ps[1]);
         }
         if (name == smtlib::BVLSHR && ps.size() == 2) {
+            auto mk_const_lshr = [&](Term* x, const BigInt& sh) -> Term* {
+                if (sh.is_zero()) return x;
+                if (sh >= BigInt(w)) return th_.bitvec_const(BigInt(0), w);
+                uint32_t k = static_cast<uint32_t>(sh.to_u64());
+                if (x->is_constant()) {
+                    return th_.bitvec_const(BigInt::smt_div(bv_val(x), cached_pow2(k)), w);
+                }
+                Term* hi = rewrite_extract(nullptr, x, w - 1, k);
+                Term* z = th_.bitvec_const(BigInt(0), k);
+                Sort* sc[2] = {z->sort(), hi->sort()};
+                return th_.term(th_.get_function(smtlib::CONCAT, sc), z, hi);
+            };
             if (is_bv_zero(ps[0]) || is_bv_zero(ps[1])) return ps[0];
             // For all w >= 1 and 0 <= x < 2^w, x < 2^x so floor(x / 2^x) == 0.
             if (ps[0] == ps[1]) return th_.bitvec_const(BigInt(0), w);
@@ -3610,20 +3695,50 @@ Term* BvRewriter::rewrite_app(
                 return th_.term(fn, th_.bitvec_const(all1, w), ps[1]);
             }
             if (ps[1]->is_constant()) {
-                BigInt sh = bv_val(ps[1]);
-                if (sh >= BigInt(w)) return th_.bitvec_const(BigInt(0), w);
-                uint32_t k = static_cast<uint32_t>(sh.to_u64());
-                if (ps[0]->is_constant()) {
-                    return th_.bitvec_const(BigInt::smt_div(bv_val(ps[0]), cached_pow2(k)), w);
-                }
-                Term* hi = rewrite_extract(nullptr, ps[0], w - 1, k);
-                Term* z = th_.bitvec_const(BigInt(0), k);
-                Sort* sc[2] = {z->sort(), hi->sort()};
-                return th_.term(th_.get_function(smtlib::CONCAT, sc), z, hi);
+                return mk_const_lshr(ps[0], bv_val(ps[1]));
+            }
+            if (ps[1]->is_application() && ps[1]->as_app()->function()->name() == smtlib::ITE &&
+                ps[1]->as_app()->num_params() == 3 &&
+                ps[1]->as_app()->param(1)->is_constant() &&
+                ps[1]->as_app()->param(2)->is_constant()) {
+                auto* ia = ps[1]->as_app();
+                Term* tb = mk_const_lshr(ps[0], bv_val(ia->param(1)));
+                Term* eb = mk_const_lshr(ps[0], bv_val(ia->param(2)));
+                return (tb == eb) ? tb : th_.mk_ite(ia->param(0), tb, eb);
             }
             return th_.term(fn, ps[0], ps[1]);
         }
         if (name == smtlib::BVASHR && ps.size() == 2) {
+            auto mk_const_ashr = [&](Term* x, const BigInt& sh) -> Term* {
+                if (sh.is_zero()) return x;
+                if (x->is_constant()) {
+                    BigInt a = bv_val(x);
+                    bool neg = a >= cached_pow2(w - 1);
+                    if (sh >= BigInt(w)) return th_.bitvec_const(neg ? all1 : BigInt(0), w);
+                    uint32_t k = static_cast<uint32_t>(sh.to_u64());
+                    BigInt q = BigInt::smt_div(a, cached_pow2(k));
+                    return th_.bitvec_const(bv_mask(neg ? (mod - cached_pow2(w - k) + q) : q, w), w);
+                }
+                Term* msb = rewrite_extract(nullptr, x, w - 1, w - 1);
+                if (sh >= BigInt(w)) {
+                    if (w == 1) return x;
+                    std::string rep_s = std::to_string(w);
+                    std::array<std::string_view, 1> svs{rep_s};
+                    std::array<Sort*, 1> s1{msb->sort()};
+                    return th_.term(th_.get_function_with_result(smtlib::REPEAT, svs, nullptr, s1), msb);
+                }
+                uint32_t k = static_cast<uint32_t>(sh.to_u64());
+                Term* hi = rewrite_extract(nullptr, x, w - 1, k);
+                Term* sign_fill = msb;
+                if (k > 1) {
+                    std::string rep_s = std::to_string(k);
+                    std::array<std::string_view, 1> svs{rep_s};
+                    std::array<Sort*, 1> s1{msb->sort()};
+                    sign_fill = th_.term(th_.get_function_with_result(smtlib::REPEAT, svs, nullptr, s1), msb);
+                }
+                Sort* sc[2] = {sign_fill->sort(), hi->sort()};
+                return th_.term(th_.get_function(smtlib::CONCAT, sc), sign_fill, hi);
+            };
             if (is_bv_zero(ps[0]) || is_bv_all1(ps[0]) || is_bv_zero(ps[1])) return ps[0];
             if (ps[0] == ps[1]) {
                 if (w == 1) return ps[0];
@@ -3638,13 +3753,17 @@ Term* BvRewriter::rewrite_app(
                 std::array<Sort*, 1> s1{msb->sort()};
                 return th_.term(th_.get_function_with_result(smtlib::REPEAT, svs, nullptr, s1), msb);
             }
-            if (ps[0]->is_constant() && ps[1]->is_constant()) {
-                BigInt a = bv_val(ps[0]), b = bv_val(ps[1]);
-                bool neg = a >= cached_pow2(w - 1);
-                if (b >= BigInt(w)) return th_.bitvec_const(neg ? all1 : BigInt(0), w);
-                uint32_t sh = static_cast<uint32_t>(b.to_u64());
-                BigInt q = BigInt::smt_div(a, cached_pow2(sh));
-                return th_.bitvec_const(bv_mask(neg ? (mod - cached_pow2(w - sh) + q) : q, w), w);
+            if (ps[1]->is_constant()) {
+                return mk_const_ashr(ps[0], bv_val(ps[1]));
+            }
+            if (ps[1]->is_application() && ps[1]->as_app()->function()->name() == smtlib::ITE &&
+                ps[1]->as_app()->num_params() == 3 &&
+                ps[1]->as_app()->param(1)->is_constant() &&
+                ps[1]->as_app()->param(2)->is_constant()) {
+                auto* ia = ps[1]->as_app();
+                Term* tb = mk_const_ashr(ps[0], bv_val(ia->param(1)));
+                Term* eb = mk_const_ashr(ps[0], bv_val(ia->param(2)));
+                return (tb == eb) ? tb : th_.mk_ite(ia->param(0), tb, eb);
             }
             return th_.term(fn, ps[0], ps[1]);
         }

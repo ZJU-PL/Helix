@@ -4724,6 +4724,183 @@ static void test_bv_bitwuzla_parity_rewrites() {
     std::cout << "[PASS] test_bv_bitwuzla_parity_rewrites\n";
 }
 
+static void test_bv_global_adder_and_shift_rewrites() {
+    using namespace helix::bv;
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "FAIL test_bv_global_adder_and_shift_rewrites: " << msg << "\n";
+            std::abort();
+        }
+    };
+    DefaultLogger silent;
+    silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
+#ifdef HELIX_HAS_CADICAL
+    constexpr std::string_view kBvBackend = "cadical";
+#else
+    constexpr std::string_view kBvBackend = "auto";
+#endif
+    auto mk1 = [](Theory& th, const char* op, Term* a) {
+        Sort* s1[1] = {a->sort()};
+        return th.term(th.get_function(op, s1), a);
+    };
+    auto mk2 = [](Theory& th, const char* op, Term* a, Term* b) {
+        Sort* s2[2] = {a->sort(), b->sort()};
+        return th.term(th.get_function(op, s2), a, b);
+    };
+    auto check_equiv = [&](Theory& th, BvRewriter& rw, BvTheory& bvt, Term* lhs, const char* label,
+                           bool require_changed = true) -> Term* {
+        Term* r = rw.rewrite(lhs, {});
+        if (require_changed && r == lhs) {
+            std::cerr << "FAIL test_bv_global_adder_and_shift_rewrites (not simplified): " << label << "\n";
+            std::abort();
+        }
+        Term* diff = th.mk_not(th.mk_eq(lhs, r));
+        if (bvt.solve(std::vector<Term*>{diff}, {}, kBvBackend) != BvResult::UNSAT) {
+            std::cerr << "FAIL test_bv_global_adder_and_shift_rewrites (unsound): " << label << "\n";
+            std::abort();
+        }
+        bvt.reset();
+        return r;
+    };
+
+    // 1. Global adder-chain common-prefix normalization (positive + negated shared sub-sums)
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        BvRewriter rw(th);
+        BvTheory bvt(th, silent);
+        Sort* bv16 = th.get_bitvec_sort(16);
+        std::vector<Term*> xs;
+        for (int i = 0; i < 6; ++i) xs.push_back(th.term(th.declare_fun("x" + std::to_string(i), {}, bv16)));
+        Term* y = th.term(th.declare_fun("y", {}, bv16));
+        Term* z = th.term(th.declare_fun("z", {}, bv16));
+        // Build positive chain in scrambled order vs negated chains sharing x0..x3.
+        Term* pos = mk2(th, smtlib::BVADD, xs[4],
+                        mk2(th, smtlib::BVADD, xs[0],
+                            mk2(th, smtlib::BVADD, xs[5],
+                                mk2(th, smtlib::BVADD, xs[1],
+                                    mk2(th, smtlib::BVADD, xs[2], xs[3])))));
+        Term* neg_part1 = mk2(th, smtlib::BVADD, mk1(th, smtlib::BVNEG, xs[3]),
+                              mk2(th, smtlib::BVADD, mk1(th, smtlib::BVNEG, xs[1]),
+                                  mk2(th, smtlib::BVADD, mk1(th, smtlib::BVNEG, xs[2]),
+                                      mk2(th, smtlib::BVADD, mk1(th, smtlib::BVNEG, xs[0]), y))));
+        Term* neg_part2 = mk2(th, smtlib::BVADD, mk1(th, smtlib::BVNEG, xs[2]),
+                              mk2(th, smtlib::BVADD, mk1(th, smtlib::BVNEG, xs[3]),
+                                  mk2(th, smtlib::BVADD, mk1(th, smtlib::BVNEG, xs[0]),
+                                      mk2(th, smtlib::BVADD, mk1(th, smtlib::BVNEG, xs[1]),
+                                          mk2(th, smtlib::BVADD, mk1(th, smtlib::BVNEG, xs[4]), z)))));
+        std::vector<Term*> orig{
+            mk2(th, smtlib::BVULE, pos, th.bitvec_const(BigInt(1000), 16)),
+            mk2(th, smtlib::BVUGE, neg_part1, th.bitvec_const(BigInt(2), 16)),
+            mk2(th, smtlib::BVULE, neg_part2, th.bitvec_const(BigInt(50), 16)),
+        };
+        std::vector<Term*> norm = orig;
+        std::vector<bool> skip(norm.size(), false);
+        bool ch = BvNormalize::normalize_assertions(th, rw, norm, skip);
+        chk(ch, "global adder-chain normalization shrinks shared +/- chains");
+        // Verify semantic equivalence of each normalized assertion.
+        for (size_t i = 0; i < orig.size(); ++i) {
+            chk(bvt.solve(std::vector<Term*>{th.mk_not(th.mk_eq(orig[i], norm[i]))}, {}, kBvBackend) ==
+                    BvResult::UNSAT,
+                "normalized assertion equivalent to original");
+            bvt.reset();
+        }
+    }
+
+    // 2. BV_AND_CONCAT (all 3 direct cases + all 3 De Morgan bvnot(concat) duals)
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        BvRewriter rw(th);
+        BvTheory bvt(th, silent);
+        Sort* bv4 = th.get_bitvec_sort(4);
+        Term* a = th.term(th.declare_fun("a", {}, bv4));
+        Term* b = th.term(th.declare_fun("b", {}, bv4));
+        Term* z4 = th.bitvec_const(BigInt(0), 4);
+        Term* o4 = th.bitvec_const(BigInt(0xf), 4);
+        Term* c_za = mk2(th, smtlib::CONCAT, z4, a);
+        Term* c_bz = mk2(th, smtlib::CONCAT, b, z4);
+        Term* c_bo = mk2(th, smtlib::CONCAT, b, o4);
+        Term* c_oa = mk2(th, smtlib::CONCAT, o4, a);
+        chk(check_equiv(th, rw, bvt, mk2(th, smtlib::BVAND, c_za, c_bz), "and_concat z/z") ==
+                th.bitvec_const(BigInt(0), 8),
+            "and_concat (0,a)&(b,0) -> 0");
+        chk(check_equiv(th, rw, bvt, mk2(th, smtlib::BVAND, c_za, c_bo), "and_concat z/o") == c_za,
+            "and_concat (0,a)&(b,~0) -> (0,a)");
+        Term* r_oo = check_equiv(th, rw, bvt, mk2(th, smtlib::BVAND, c_oa, c_bo), "and_concat o/o");
+        chk(r_oo->is_application() && r_oo->as_app()->function()->name() == smtlib::CONCAT,
+            "and_concat (~0,a)&(b,~0) -> (b,a)");
+        // De Morgan duals
+        chk(check_equiv(th, rw, bvt,
+                        mk2(th, smtlib::BVAND, mk1(th, smtlib::BVNOT, c_oa), mk1(th, smtlib::BVNOT, c_bo)),
+                        "and_concat neg o/o") == th.bitvec_const(BigInt(0), 8),
+            "and_concat ~(~0,a)&~(b,~0) -> 0");
+        check_equiv(th, rw, bvt,
+                    mk2(th, smtlib::BVAND, mk1(th, smtlib::BVNOT, c_oa), mk1(th, smtlib::BVNOT, c_bz)),
+                    "and_concat neg o/z");
+        Term* r_nzz = check_equiv(th, rw, bvt,
+                                  mk2(th, smtlib::BVAND, mk1(th, smtlib::BVNOT, c_za), mk1(th, smtlib::BVNOT, c_bz)),
+                                  "and_concat neg z/z");
+        chk(r_nzz->is_application() && r_nzz->as_app()->function()->name() == smtlib::BVNOT,
+            "and_concat ~(0,a)&~(b,0) -> ~(b,a)");
+    }
+
+    // 3. BVASHR constant lowering, shift by constant-branch ITE, BV_MUL_CONST_SHL, NORM_BV_SHL_NEG
+    {
+        Theory th(Logics::value_of("QF_BV"));
+        BvRewriter rw(th);
+        BvTheory bvt(th, silent);
+        Sort* bool_s = th.bool_sort();
+        Sort* bv1 = th.get_bitvec_sort(1);
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Term* c = th.term(th.declare_fun("c", {}, bool_s));
+        Term* b1 = th.term(th.declare_fun("b1", {}, bv1));
+        Term* x = th.term(th.declare_fun("x", {}, bv8));
+        Term* y = th.term(th.declare_fun("y", {}, bv8));
+
+        Term* r_ashr1 = check_equiv(th, rw, bvt, mk2(th, smtlib::BVASHR, x, th.bitvec_const(BigInt(1), 8)),
+                                    "bvashr k=1");
+        chk(r_ashr1->is_application() && r_ashr1->as_app()->function()->name() == smtlib::CONCAT,
+            "bvashr k=1 -> concat");
+        Term* r_ashr3 = check_equiv(th, rw, bvt, mk2(th, smtlib::BVASHR, x, th.bitvec_const(BigInt(3), 8)),
+                                    "bvashr k=3");
+        chk(r_ashr3->is_application() && r_ashr3->as_app()->function()->name() == smtlib::CONCAT,
+            "bvashr k=3 -> concat");
+        Term* r_ashr9 = check_equiv(th, rw, bvt, mk2(th, smtlib::BVASHR, x, th.bitvec_const(BigInt(9), 8)),
+                                    "bvashr k>=w");
+        chk(r_ashr9->is_application() && r_ashr9->as_app()->function()->name() == smtlib::REPEAT,
+            "bvashr k>=w -> repeat");
+        chk(check_equiv(th, rw, bvt, mk2(th, smtlib::BVASHR, b1, th.bitvec_const(BigInt(1), 1)),
+                        "bvashr w=1 k=1", false) == b1,
+            "bvashr w=1 k=1 -> self");
+
+        Term* sh_ite = th.mk_ite(c, th.bitvec_const(BigInt(2), 8), th.bitvec_const(BigInt(5), 8));
+        for (const char* op : {smtlib::BVSHL, smtlib::BVLSHR, smtlib::BVASHR}) {
+            Term* r_si = check_equiv(th, rw, bvt, mk2(th, op, x, sh_ite), op);
+            chk(r_si->is_application() && r_si->as_app()->function()->name() == smtlib::ITE,
+                "shift by const ite -> ite");
+        }
+
+        Term* r_mcs = check_equiv(th, rw, bvt,
+            mk2(th, smtlib::BVMUL, th.bitvec_const(BigInt(3), 8),
+                mk2(th, smtlib::BVSHL, th.bitvec_const(BigInt(5), 8), x)),
+            "bv_mul_const_shl");
+        chk(r_mcs->is_application() && r_mcs->as_app()->function()->name() == smtlib::BVSHL,
+            "bv_mul_const_shl -> bvshl");
+        chk(check_equiv(th, rw, bvt,
+                        mk2(th, smtlib::BVMUL, th.bitvec_const(BigInt(16), 8),
+                            mk2(th, smtlib::BVSHL, th.bitvec_const(BigInt(16), 8), x)),
+                        "bv_mul_const_shl zero") == th.bitvec_const(BigInt(0), 8),
+            "bv_mul_const_shl 0 mod 2^8 -> 0");
+
+        Term* r_sn = check_equiv(th, rw, bvt,
+            mk2(th, smtlib::BVSHL, mk1(th, smtlib::BVNEG, x), y),
+            "norm_bv_shl_neg");
+        chk(r_sn->is_application() && r_sn->as_app()->function()->name() == smtlib::BVNEG,
+            "norm_bv_shl_neg -> bvneg(bvshl)");
+    }
+
+    std::cout << "[PASS] test_bv_global_adder_and_shift_rewrites\n";
+}
+
 int run_bv_tests() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -4747,6 +4924,7 @@ int run_bv_tests() {
     test_bv_qfabv_perf_regressions_r2();
     test_bv_qfabv_perf_regressions_r3();
     test_bv_bitwuzla_parity_rewrites();
+    test_bv_global_adder_and_shift_rewrites();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

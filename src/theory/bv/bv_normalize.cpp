@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -160,10 +161,10 @@ Term* build_sum(Theory& th, Sort* s, uint32_t w, const std::vector<Term*>& terms
     return acc;
 }
 
-// Local bounded AIG node counter for scoring candidate BV normalizations.
-// Uses square-multiplier encoding when `a == b`, and handles core bitwise/shift/slice ops.
-// Returns SIZE_MAX if the term exceeds the node budget or uses unsupported sorts.
-size_t compute_aig_score(Term* root, uint32_t budget) {
+// Shared-DAG bounded AIG node counter for scoring single terms or whole assertion sets.
+// Uses square-multiplier encoding when `a == b`, and handles core bitwise/shift/slice/cmp ops.
+// Returns SIZE_MAX if the DAG exceeds `budget` or contains unsupported sorts / width > 128.
+size_t compute_aig_score_multi(Theory& th, std::span<Term* const> roots, uint32_t budget) {
     AigMgr mgr;
     BitBlaster bb(mgr);
     std::unordered_map<Term*, Bits, TermPtrHash, TermPtrEq> cache;
@@ -175,9 +176,9 @@ size_t compute_aig_score(Term* root, uint32_t budget) {
         }
         Sort* rs = t->sort()->real_sort();
         if (rs->is_bool_sort()) {
-            if (t == t->sort()->symbol()->theory()->true_term()) {
+            if (t == th.true_term()) {
                 out = {AIG_TRUE};
-            } else if (t == t->sort()->symbol()->theory()->false_term()) {
+            } else if (t == th.false_term()) {
                 out = {AIG_FALSE};
             } else if (t->is_application()) {
                 auto* a = t->as_app();
@@ -203,11 +204,48 @@ size_t compute_aig_score(Term* root, uint32_t budget) {
                         out = {mgr.mk_or(out[0], r[0])};
                         if (mgr.num_nodes() > budget) return false;
                     }
+                } else if (fn == smtlib::IMPLIES && n == 2) {
+                    Bits l, r;
+                    if (!enc(a->param(0), l) || !enc(a->param(1), r)) return false;
+                    out = {mgr.mk_or(mgr.mk_not(l[0]), r[0])};
+                } else if (fn == smtlib::XOR && n >= 2) {
+                    if (!enc(a->param(0), out)) return false;
+                    for (size_t i = 1; i < n; ++i) {
+                        Bits r;
+                        if (!enc(a->param(i), r)) return false;
+                        out = {mgr.mk_xor(out[0], r[0])};
+                        if (mgr.num_nodes() > budget) return false;
+                    }
+                } else if (fn == smtlib::ITE && n == 3) {
+                    Bits c, t1, e1;
+                    if (!enc(a->param(0), c) || !enc(a->param(1), t1) || !enc(a->param(2), e1)) return false;
+                    out = {mgr.mk_ite(c[0], t1[0], e1[0])};
                 } else if (fn == smtlib::EQUALS && n == 2 &&
-                           (a->param(0)->sort()->is_bool_sort() || a->param(0)->sort()->is_bitvec_sort())) {
+                           (a->param(0)->sort()->real_sort()->is_bool_sort() ||
+                            a->param(0)->sort()->real_sort()->is_bitvec_sort())) {
                     Bits l, r;
                     if (!enc(a->param(0), l) || !enc(a->param(1), r)) return false;
                     out = {bb.bv_eq(l, r)};
+                } else if (fn == smtlib::DISTINCT && n == 2 &&
+                           (a->param(0)->sort()->real_sort()->is_bool_sort() ||
+                            a->param(0)->sort()->real_sort()->is_bitvec_sort())) {
+                    Bits l, r;
+                    if (!enc(a->param(0), l) || !enc(a->param(1), r)) return false;
+                    out = {mgr.mk_not(bb.bv_eq(l, r))};
+                } else if (n == 2 &&
+                           (fn == smtlib::BVULT || fn == smtlib::BVULE || fn == smtlib::BVUGT ||
+                            fn == smtlib::BVUGE || fn == smtlib::BVSLT || fn == smtlib::BVSLE ||
+                            fn == smtlib::BVSGT || fn == smtlib::BVSGE)) {
+                    Bits l, r;
+                    if (!enc(a->param(0), l) || !enc(a->param(1), r)) return false;
+                    if (fn == smtlib::BVULT) out = {bb.bv_ult(l, r)};
+                    else if (fn == smtlib::BVULE) out = {bb.bv_ule(l, r)};
+                    else if (fn == smtlib::BVUGT) out = {bb.bv_ult(r, l)};
+                    else if (fn == smtlib::BVUGE) out = {bb.bv_ule(r, l)};
+                    else if (fn == smtlib::BVSLT) out = {bb.bv_slt(l, r)};
+                    else if (fn == smtlib::BVSLE) out = {bb.bv_sle(l, r)};
+                    else if (fn == smtlib::BVSGT) out = {bb.bv_slt(r, l)};
+                    else out = {bb.bv_sle(r, l)};
                 } else {
                     out = bb.bv_var(1);
                 }
@@ -305,6 +343,16 @@ size_t compute_aig_score(Term* root, uint32_t budget) {
                 uint32_t hi = parse_idx_u32(a->function()->indices()[0]);
                 uint32_t lo = parse_idx_u32(a->function()->indices()[1]);
                 out = bb.bv_extract(l, hi, lo);
+            } else if (fn == smtlib::ZERO_EXTEND && n == 1 && a->function()->indices().size() == 1) {
+                Bits l;
+                if (!enc(a->param(0), l)) return false;
+                uint32_t ext = parse_idx_u32(a->function()->indices()[0]);
+                out = bb.bv_zero_extend(l, ext);
+            } else if (fn == smtlib::SIGN_EXTEND && n == 1 && a->function()->indices().size() == 1) {
+                Bits l;
+                if (!enc(a->param(0), l)) return false;
+                uint32_t ext = parse_idx_u32(a->function()->indices()[0]);
+                out = bb.bv_sign_extend(l, ext);
             } else if (fn == smtlib::ITE && n == 3) {
                 Bits c, t1, e1;
                 if (!enc(a->param(0), c) || !enc(a->param(1), t1) || !enc(a->param(2), e1)) return false;
@@ -325,8 +373,321 @@ size_t compute_aig_score(Term* root, uint32_t budget) {
         return true;
     };
     Bits dummy;
-    if (!enc(root, dummy)) return static_cast<size_t>(-1);
+    for (Term* r : roots) {
+        if (!enc(r, dummy)) return static_cast<size_t>(-1);
+    }
     return mgr.num_nodes();
+}
+
+size_t compute_aig_score(Term* root, uint32_t budget) {
+    if (!root) return static_cast<size_t>(-1);
+    Theory* th = root->sort()->symbol()->theory();
+    return compute_aig_score_multi(*th, std::span<Term* const>(&root, 1), budget);
+}
+
+// Canonical base representative for grouping related summands across global adder chains.
+Term* adder_cmp_repr(Term* node) noexcept {
+    Term* cur = node;
+    while (cur && cur->is_application()) {
+        auto* a = cur->as_app();
+        std::string_view fn = a->function()->name();
+        if (fn == smtlib::CONCAT && a->num_params() == 2) {
+            cur = a->param(1);
+        } else if ((fn == smtlib::EXTRACT || fn == smtlib::BVNOT || fn == smtlib::BVNEG) &&
+                   a->num_params() == 1) {
+            cur = a->param(0);
+        } else {
+            break;
+        }
+    }
+    return cur;
+}
+
+// Global adder-chain common-prefix normalization (modeled after Bitwuzla's PassNormalize
+// Pass 2 `normalize_adders`), extended to share positive and negated occurrences of identical
+// base sub-sums via `bvadd(pos_sum, bvneg(neg_sum))` over Z / 2^w Z.
+// Accepts the rewritten assertion set only when the shared-DAG AIG score strictly shrinks.
+bool normalize_adder_chains(Theory& th,
+                            BvRewriter& rewriter,
+                            std::vector<Term*>& assertions,
+                            const std::vector<bool>& skip_assert,
+                            const std::vector<bool>* is_subst_def,
+                            TerminationRequest* term_req) {
+    struct AdderInfo {
+        uint32_t width = 0;
+        Sort* sort = nullptr;
+        std::unordered_map<Term*, BigInt, TermPtrHash, TermPtrEq> terms;
+        BigInt const_sum;
+    };
+
+    std::vector<Term*> chain_order;
+    std::unordered_map<Term*, AdderInfo, TermPtrHash, TermPtrEq> adders;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> visited;
+    std::vector<Term*> visit;
+    uint64_t steps = 0;
+
+    for (size_t i = 0; i < assertions.size(); ++i) {
+        if (i < skip_assert.size() && skip_assert[i]) continue;
+        if (is_subst_def && i < is_subst_def->size() && (*is_subst_def)[i]) continue;
+        Term* a = assertions[i];
+        if (!a || a == th.true_term() || a == th.false_term()) continue;
+        visit.push_back(a);
+    }
+
+    while (!visit.empty()) {
+        if (term_req && (++steps & 4095u) == 0 && term_req->is_termination_requested()) {
+            throw BvTimeout{};
+        }
+        Term* cur = visit.back();
+        visit.pop_back();
+        while (cur && cur->is_annotated()) cur = cur->as_annot()->subterm();
+        if (!cur || !cur->is_application() || !visited.insert(cur).second) continue;
+
+        auto* app = cur->as_app();
+        std::string_view fn = app->function()->name();
+        Sort* rs = cur->sort()->real_sort();
+        if (rs->is_bitvec_sort() && rs->bitvec_width() > 64) {
+            // Skip global scoring & adder restructuring when wide BVs (> 64) appear.
+            return false;
+        }
+        if (fn == smtlib::BVADD && app->num_params() >= 2 &&
+            rs->is_bitvec_sort() && rs->bitvec_width() >= 2 && rs->bitvec_width() <= 64) {
+            AdderInfo info;
+            info.width = rs->bitvec_width();
+            info.sort = rs;
+            collect_linear_terms(cur, info.width, info.terms, info.const_sum, 256);
+            if (info.terms.size() >= 2) {
+                for (const auto& [leaf, _] : info.terms) visit.push_back(leaf);
+                chain_order.push_back(cur);
+                adders.emplace(cur, std::move(info));
+                continue;
+            }
+        }
+        for (Term* p : app->parameters()) visit.push_back(p);
+    }
+
+    if (chain_order.size() < 2) return false;
+
+    // Assign chain IDs ordered by chain length descending (longest chains first).
+    std::sort(chain_order.begin(), chain_order.end(), [&](Term* a, Term* b) {
+        const auto& ta = adders[a].terms;
+        const auto& tb = adders[b].terms;
+        if (ta.size() != tb.size()) return ta.size() > tb.size();
+        return a->id() < b->id();
+    });
+    std::unordered_map<Term*, uint64_t, TermPtrHash, TermPtrEq> chain_id;
+    chain_id.reserve(chain_order.size() * 2);
+    for (size_t i = 0; i < chain_order.size(); ++i) chain_id.emplace(chain_order[i], i);
+
+    // Map each base representative to the sorted list of chain IDs containing it.
+    std::unordered_map<Term*, std::vector<uint64_t>, TermPtrHash, TermPtrEq> repr_chains;
+    for (Term* chain : chain_order) {
+        uint64_t cid = chain_id[chain];
+        for (const auto& [t, _] : adders[chain].terms) {
+            Term* r = adder_cmp_repr(t);
+            repr_chains[r].push_back(cid);
+        }
+    }
+    for (auto& [_, vec] : repr_chains) {
+        std::sort(vec.begin(), vec.end());
+        vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
+    }
+
+    // Require at least one non-constant base term to appear in >= 2 chains.
+    bool has_shared = false;
+    for (const auto& [_, vec] : repr_chains) {
+        if (vec.size() >= 2) {
+            has_shared = true;
+            break;
+        }
+    }
+    if (!has_shared) return false;
+
+    auto cmp_terms = [&](Term* a, Term* b) {
+        Term* ra = adder_cmp_repr(a);
+        Term* rb = adder_cmp_repr(b);
+        const auto& va = repr_chains[ra];
+        const auto& vb = repr_chains[rb];
+        if (va != vb) {
+            size_t m = std::min(va.size(), vb.size());
+            for (size_t i = 0; i < m; ++i) {
+                if (va[i] != vb[i]) return va[i] < vb[i];
+            }
+            if (va.size() != vb.size()) return va.size() > vb.size();
+        }
+        if (ra->id() != rb->id()) return ra->id() < rb->id();
+        return a->id() < b->id();
+    };
+
+    // Build replacement term for each chain:
+    //   pos_sum + bvneg(neg_sum) + const_sum
+    // Both pos_sum and neg_sum fold in identical global order so S and -S share the same DAG!
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> repl;
+    repl.reserve(chain_order.size() * 2);
+    for (Term* chain : chain_order) {
+        const auto& info = adders[chain];
+        uint32_t w = info.width;
+        Sort* s = info.sort;
+        BigInt all1 = bv_pow2_n(w) - BigInt(1);
+        std::vector<Term*> pos_elems;
+        std::vector<Term*> neg_elems;
+        pos_elems.reserve(info.terms.size());
+        neg_elems.reserve(info.terms.size());
+        for (const auto& [t, coeff] : info.terms) {
+            if (coeff.is_zero()) continue;
+            if (coeff == all1) {
+                neg_elems.push_back(t);
+            } else {
+                pos_elems.push_back(t);
+            }
+        }
+        std::sort(pos_elems.begin(), pos_elems.end(), cmp_terms);
+        std::sort(neg_elems.begin(), neg_elems.end(), cmp_terms);
+
+        Sort* s1[1] = {s};
+        Sort* s2[2] = {s, s};
+        FunctionSymbol* addf = th.get_function(smtlib::BVADD, s2);
+        FunctionSymbol* negf = th.get_function(smtlib::BVNEG, s1);
+
+        auto fold_group = [&](const std::vector<Term*>& elems, bool is_neg) -> Term* {
+            if (elems.empty()) return nullptr;
+            auto materialize = [&](Term* t) -> Term* {
+                const BigInt& c = info.terms.at(t);
+                if (is_neg || c == BigInt(1)) return t;
+                return mk_scaled(th, s, w, t, c);
+            };
+            Term* acc = materialize(elems[0]);
+            for (size_t i = 1; i < elems.size(); ++i) {
+                acc = th.term(addf, materialize(elems[i]), acc);
+            }
+            return acc;
+        };
+
+        Term* pos_sum = fold_group(pos_elems, false);
+        Term* neg_sum = fold_group(neg_elems, true);
+        Term* body = nullptr;
+        if (pos_sum && neg_sum) {
+            body = th.term(th.get_function(smtlib::BVSUB, s2), pos_sum, neg_sum);
+        } else if (pos_sum) {
+            body = pos_sum;
+        } else if (neg_sum) {
+            body = th.term(negf, neg_sum);
+        } else {
+            body = th.bitvec_const(BigInt(0), w);
+        }
+        if (!info.const_sum.is_zero()) {
+            body = th.term(addf, th.bitvec_const(info.const_sum, w), body);
+        }
+        if (body != chain) repl.emplace(chain, body);
+    }
+
+    if (repl.empty()) return false;
+
+    // Substitute chains bottom-up across active assertions without flattening/re-sorting.
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> smemo;
+    auto subst_dag = [&](Term* root) -> Term* {
+        struct Frame {
+            Term* t;
+            bool post;
+        };
+        std::vector<Frame> st{{root, false}};
+        std::vector<Term*> rstack;
+        while (!st.empty()) {
+            if (term_req && (++steps & 4095u) == 0 && term_req->is_termination_requested()) {
+                throw BvTimeout{};
+            }
+            Frame fr = st.back();
+            st.pop_back();
+            Term* t = fr.t;
+            while (t && t->is_annotated()) t = t->as_annot()->subterm();
+            if (!fr.post) {
+                if (!t || !t->is_application()) {
+                    rstack.push_back(t);
+                    continue;
+                }
+                if (auto rit = repl.find(t); rit != repl.end()) {
+                    rstack.push_back(rit->second);
+                    continue;
+                }
+                if (auto mit = smemo.find(t); mit != smemo.end()) {
+                    rstack.push_back(mit->second);
+                    continue;
+                }
+                auto* app = t->as_app();
+                size_t n = app->num_params();
+                if (n == 0) {
+                    smemo.emplace(t, t);
+                    rstack.push_back(t);
+                    continue;
+                }
+                st.push_back({t, true});
+                for (size_t i = n; i > 0; --i) {
+                    st.push_back({app->param(i - 1), false});
+                }
+            } else {
+                auto* app = t->as_app();
+                size_t n = app->num_params();
+                size_t base = rstack.size() - n;
+                bool ch = false;
+                for (size_t i = 0; i < n; ++i) {
+                    if (rstack[base + i] != app->param(i)) {
+                        ch = true;
+                        break;
+                    }
+                }
+                Term* res = ch ? th.term(app->function(),
+                                         std::span<Term* const>(rstack.data() + base, n))
+                               : t;
+                rstack.resize(base);
+                smemo.emplace(t, res);
+                rstack.push_back(res);
+            }
+        }
+        return rstack.back();
+    };
+
+    std::vector<Term*> cand_all = assertions;
+    std::vector<Term*> old_changed;
+    std::vector<Term*> new_changed;
+    bool found_false = false;
+    for (size_t i = 0; i < assertions.size(); ++i) {
+        if (i < skip_assert.size() && skip_assert[i]) continue;
+        if (is_subst_def && i < is_subst_def->size() && (*is_subst_def)[i]) continue;
+        Term* a = assertions[i];
+        if (!a || a == th.true_term() || a == th.false_term()) continue;
+        Term* na = subst_dag(a);
+        if (na != a) {
+            Term* rw = rewriter.rewrite(na, {}, term_req);
+            cand_all[i] = rw;
+            if (rw == th.false_term()) {
+                found_false = true;
+                break;
+            }
+            if (rw != a) {
+                old_changed.push_back(a);
+                new_changed.push_back(rw);
+            }
+        }
+    }
+
+    if (found_false) {
+        assertions.swap(cand_all);
+        return true;
+    }
+    if (old_changed.empty()) return false;
+
+    constexpr uint32_t kGlobalAigBudget = 100000;
+    size_t new_score = compute_aig_score_multi(th, new_changed, kGlobalAigBudget);
+    if (new_score == static_cast<size_t>(-1)) return false;
+    // Cap old_score at new_score: if the original DAG already exceeds new_score nodes,
+    // new_score is strictly smaller even without finishing the original encoding.
+    size_t old_score = compute_aig_score_multi(th, old_changed,
+                                               static_cast<uint32_t>(std::min<size_t>(new_score, kGlobalAigBudget)));
+    if (old_score == static_cast<size_t>(-1) || new_score < old_score) {
+        assertions.swap(cand_all);
+        return true;
+    }
+    return false;
 }
 
 void collect_var_occurrences(Term* root,
@@ -928,6 +1289,9 @@ bool BvNormalize::normalize_assertions(Theory& th,
             assertions[i] = rewriter.rewrite(na, {}, term_req);
             any_changed = true;
         }
+    }
+    if (normalize_adder_chains(th, rewriter, assertions, skip_assert, is_subst_def, term_req)) {
+        any_changed = true;
     }
     return any_changed;
 }
