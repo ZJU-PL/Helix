@@ -82,6 +82,203 @@ std::string to_lower_ascii(std::string_view sv) {
     return out;
 }
 
+bool terms_alpha_eq(const Term* a, const Term* b,
+                    std::unordered_map<const TermVariable*, const TermVariable*>& a2b,
+                    std::unordered_map<const TermVariable*, const TermVariable*>& b2a) {
+    if (!a || !b) return a == b;
+    if (a->kind() != b->kind()) return false;
+    if (a->sort()->real_sort() != b->sort()->real_sort()) return false;
+    switch (a->kind()) {
+        case TermKind::Constant: {
+            const auto* ca = a->as_const();
+            const auto* cb = b->as_const();
+            if (ca->const_kind() != cb->const_kind()) return false;
+            if (ca->is_string()) return ca->raw_string() == cb->raw_string();
+            return ca->rational() == cb->rational();
+        }
+        case TermKind::Variable: {
+            const auto* va = a->as_var();
+            const auto* vb = b->as_var();
+            auto ita = a2b.find(va);
+            auto itb = b2a.find(vb);
+            if (ita == a2b.end() && itb == b2a.end()) return va == vb;
+            if (ita == a2b.end() || itb == b2a.end()) return false;
+            return ita->second == vb && itb->second == va;
+        }
+        case TermKind::Application: {
+            const auto* aa = a->as_app();
+            const auto* ab = b->as_app();
+            if (aa->function() != ab->function() || aa->num_params() != ab->num_params()) return false;
+            for (size_t i = 0; i < aa->num_params(); ++i) {
+                if (!terms_alpha_eq(aa->param(i), ab->param(i), a2b, b2a)) return false;
+            }
+            return true;
+        }
+        case TermKind::Let: {
+            const auto* la = a->as_let();
+            const auto* lb = b->as_let();
+            if (la->variables().size() != lb->variables().size()) return false;
+            for (size_t i = 0; i < la->values().size(); ++i) {
+                if (!terms_alpha_eq(la->values()[i], lb->values()[i], a2b, b2a)) return false;
+            }
+            std::vector<std::pair<const TermVariable*, const TermVariable*>> prev_a, prev_b;
+            for (size_t i = 0; i < la->variables().size(); ++i) {
+                const auto* va = la->variables()[i];
+                const auto* vb = lb->variables()[i];
+                if (va->sort()->real_sort() != vb->sort()->real_sort()) {
+                    for (auto& [k, v] : prev_a) { if (v) a2b[k] = v; else a2b.erase(k); }
+                    for (auto& [k, v] : prev_b) { if (v) b2a[k] = v; else b2a.erase(k); }
+                    return false;
+                }
+                auto ita = a2b.find(va);
+                auto itb = b2a.find(vb);
+                prev_a.emplace_back(va, ita != a2b.end() ? ita->second : nullptr);
+                prev_b.emplace_back(vb, itb != b2a.end() ? itb->second : nullptr);
+                a2b[va] = vb;
+                b2a[vb] = va;
+            }
+            bool eq = terms_alpha_eq(la->subterm(), lb->subterm(), a2b, b2a);
+            for (size_t i = prev_a.size(); i-- > 0;) {
+                if (prev_a[i].second) a2b[prev_a[i].first] = prev_a[i].second; else a2b.erase(prev_a[i].first);
+                if (prev_b[i].second) b2a[prev_b[i].first] = prev_b[i].second; else b2a.erase(prev_b[i].first);
+            }
+            return eq;
+        }
+        case TermKind::Quantified: {
+            const auto* qa = a->as_quant();
+            const auto* qb = b->as_quant();
+            if (qa->quantifier() != qb->quantifier() || qa->variables().size() != qb->variables().size()) return false;
+            std::vector<std::pair<const TermVariable*, const TermVariable*>> prev_a, prev_b;
+            for (size_t i = 0; i < qa->variables().size(); ++i) {
+                const auto* va = qa->variables()[i];
+                const auto* vb = qb->variables()[i];
+                if (va->sort()->real_sort() != vb->sort()->real_sort()) {
+                    for (auto& [k, v] : prev_a) { if (v) a2b[k] = v; else a2b.erase(k); }
+                    for (auto& [k, v] : prev_b) { if (v) b2a[k] = v; else b2a.erase(k); }
+                    return false;
+                }
+                auto ita = a2b.find(va);
+                auto itb = b2a.find(vb);
+                prev_a.emplace_back(va, ita != a2b.end() ? ita->second : nullptr);
+                prev_b.emplace_back(vb, itb != b2a.end() ? itb->second : nullptr);
+                a2b[va] = vb;
+                b2a[vb] = va;
+            }
+            bool eq = terms_alpha_eq(qa->subformula(), qb->subformula(), a2b, b2a);
+            for (size_t i = prev_a.size(); i-- > 0;) {
+                if (prev_a[i].second) a2b[prev_a[i].first] = prev_a[i].second; else a2b.erase(prev_a[i].first);
+                if (prev_b[i].second) b2a[prev_b[i].first] = prev_b[i].second; else b2a.erase(prev_b[i].first);
+            }
+            return eq;
+        }
+        case TermKind::Lambda: {
+            const auto* la = a->as_lambda();
+            const auto* lb = b->as_lambda();
+            if (la->variables().size() != lb->variables().size()) return false;
+            std::vector<std::pair<const TermVariable*, const TermVariable*>> prev_a, prev_b;
+            for (size_t i = 0; i < la->variables().size(); ++i) {
+                const auto* va = la->variables()[i];
+                const auto* vb = lb->variables()[i];
+                if (va->sort()->real_sort() != vb->sort()->real_sort()) {
+                    for (auto& [k, v] : prev_a) { if (v) a2b[k] = v; else a2b.erase(k); }
+                    for (auto& [k, v] : prev_b) { if (v) b2a[k] = v; else b2a.erase(k); }
+                    return false;
+                }
+                auto ita = a2b.find(va);
+                auto itb = b2a.find(vb);
+                prev_a.emplace_back(va, ita != a2b.end() ? ita->second : nullptr);
+                prev_b.emplace_back(vb, itb != b2a.end() ? itb->second : nullptr);
+                a2b[va] = vb;
+                b2a[vb] = va;
+            }
+            bool eq = terms_alpha_eq(la->subterm(), lb->subterm(), a2b, b2a);
+            for (size_t i = prev_a.size(); i-- > 0;) {
+                if (prev_a[i].second) a2b[prev_a[i].first] = prev_a[i].second; else a2b.erase(prev_a[i].first);
+                if (prev_b[i].second) b2a[prev_b[i].first] = prev_b[i].second; else b2a.erase(prev_b[i].first);
+            }
+            return eq;
+        }
+        case TermKind::Match: {
+            const auto* ma = a->as_match();
+            const auto* mb = b->as_match();
+            if (!terms_alpha_eq(ma->data_term(), mb->data_term(), a2b, b2a)) return false;
+            if (ma->cases().size() != mb->cases().size()) return false;
+            for (size_t ci = 0; ci < ma->cases().size(); ++ci) {
+                const auto& ca = ma->cases()[ci];
+                const auto& cb = mb->cases()[ci];
+                if (ca.constructor != cb.constructor || ca.vars.size() != cb.vars.size()) return false;
+                std::vector<std::pair<const TermVariable*, const TermVariable*>> prev_a, prev_b;
+                bool ok_vars = true;
+                for (size_t i = 0; i < ca.vars.size(); ++i) {
+                    if (ca.vars[i]->sort()->real_sort() != cb.vars[i]->sort()->real_sort()) {
+                        ok_vars = false;
+                        break;
+                    }
+                    auto ita = a2b.find(ca.vars[i]);
+                    auto itb = b2a.find(cb.vars[i]);
+                    prev_a.emplace_back(ca.vars[i], ita != a2b.end() ? ita->second : nullptr);
+                    prev_b.emplace_back(cb.vars[i], itb != b2a.end() ? itb->second : nullptr);
+                    a2b[ca.vars[i]] = cb.vars[i];
+                    b2a[cb.vars[i]] = ca.vars[i];
+                }
+                bool eq = ok_vars && terms_alpha_eq(ca.body, cb.body, a2b, b2a);
+                for (size_t i = prev_a.size(); i-- > 0;) {
+                    if (prev_a[i].second) a2b[prev_a[i].first] = prev_a[i].second; else a2b.erase(prev_a[i].first);
+                    if (prev_b[i].second) b2a[prev_b[i].first] = prev_b[i].second; else b2a.erase(prev_b[i].first);
+                }
+                if (!eq) return false;
+            }
+            return true;
+        }
+        case TermKind::Annotated: {
+            const auto* aa = a->as_annot();
+            const auto* ab = b->as_annot();
+            if (aa->annotations().size() != ab->annotations().size()) return false;
+            for (size_t i = 0; i < aa->annotations().size(); ++i) {
+                const auto& x = aa->annotations()[i];
+                const auto& y = ab->annotations()[i];
+                if (x.key != y.key || x.value.index() != y.value.index()) return false;
+                if (std::holds_alternative<std::string_view>(x.value)) {
+                    if (std::get<std::string_view>(x.value) != std::get<std::string_view>(y.value)) return false;
+                } else if (std::holds_alternative<bool>(x.value)) {
+                    if (std::get<bool>(x.value) != std::get<bool>(y.value)) return false;
+                } else if (std::holds_alternative<std::vector<std::string_view>>(x.value)) {
+                    if (std::get<std::vector<std::string_view>>(x.value) !=
+                        std::get<std::vector<std::string_view>>(y.value)) return false;
+                } else if (std::holds_alternative<Term*>(x.value)) {
+                    if (!terms_alpha_eq(std::get<Term*>(x.value), std::get<Term*>(y.value), a2b, b2a)) return false;
+                } else if (std::holds_alternative<std::vector<Term*>>(x.value)) {
+                    const auto& vx = std::get<std::vector<Term*>>(x.value);
+                    const auto& vy = std::get<std::vector<Term*>>(y.value);
+                    if (vx.size() != vy.size()) return false;
+                    for (size_t j = 0; j < vx.size(); ++j) {
+                        if (!terms_alpha_eq(vx[j], vy[j], a2b, b2a)) return false;
+                    }
+                }
+            }
+            return terms_alpha_eq(aa->subterm(), ab->subterm(), a2b, b2a);
+        }
+    }
+    return false;
+}
+
+bool define_fun_matches(const FunctionSymbol* existing,
+                        std::span<TermVariable* const> params,
+                        Sort* result_sort,
+                        const Term* definition) {
+    if (!existing || !existing->is_defined()) return false;
+    auto ep = existing->definition_vars();
+    if (ep.size() != params.size()) return false;
+    if (existing->return_sort()->real_sort() != result_sort->real_sort()) return false;
+    std::unordered_map<const TermVariable*, const TermVariable*> a2b, b2a;
+    for (size_t i = 0; i < ep.size(); ++i) {
+        if (ep[i]->sort()->real_sort() != params[i]->sort()->real_sort()) return false;
+        a2b[ep[i]] = params[i];
+        b2a[params[i]] = ep[i];
+    }
+    return terms_alpha_eq(existing->definition(), definition, a2b, b2a);
+}
+
 class OptImportScript final : public Script {
 public:
     explicit OptImportScript(HelixSolver& inner) : inner_(inner) {}
@@ -137,6 +334,12 @@ public:
 
     void define_fun(std::string_view fun, std::span<TermVariable* const> params,
                     Sort* result_sort, Term* definition) override {
+        if (FunctionSymbol* existing = inner_.theory().lookup_declared_fun(fun);
+            existing && existing->is_defined() && !script_funs_.count(std::string(fun)) &&
+            define_fun_matches(existing, params, result_sort, definition)) {
+            script_funs_.emplace(fun);
+            return;
+        }
         inner_.define_fun(fun, params, result_sort, definition);
         script_funs_.emplace(fun);
     }
@@ -527,11 +730,19 @@ void HELIX_API Helix_optimize_from_string(Helix_context c, Helix_optimize o, Hel
         // Pre-seed tmp with existing declarations in ctx so scripts can reference existing symbols.
         translator tr_in(ctx->theory(), tmp.theory());
         tr_in.clone_declarations();
+        std::unordered_set<std::string> preseeded_dts;
+        for (const auto& e : tmp.theory().declared_sorts()) {
+            SortSymbol* ss = e.value;
+            if (ss && !ss->is_internal() && ss->is_datatype()) {
+                preseeded_dts.emplace(ss->name());
+            }
+        }
 
         std::ostringstream out;
         OptImportScript import_script(tmp);
         SMTLIB2Parser parser(import_script, tmp.options(), out);
         parser.set_ignore_check(true);
+        parser.set_preseeded_datatypes(&preseeded_dts);
         int rc = parser.parse_string(s, "<api-optimize-string>");
         if (rc != 0) {
             std::string err = out.str();

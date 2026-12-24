@@ -612,6 +612,65 @@ class TestPythonOptimizeAPI(unittest.TestCase):
             o4.from_string("(declare-const qx Int)\n(assert (>= qx 0))\n")
         self.assertIn("already declared", str(cm_sort.exception))
 
+        # 3. Re-declaring identical define-fun (even alpha-renamed) and declare-datatypes across
+        #    separate Optimize instances in one Context succeeds, while conflicting defs fail.
+        od1 = helix.Optimize(ctx=c)
+        od1.from_string(
+            "(define-fun dff ((t Int)) Int (+ t 1))\n"
+            "(declare-const da Int)\n(assert (<= da 3))\n(maximize (dff da))\n"
+        )
+        self.assertEqual(od1.check(), helix.sat)
+        self.assertEqual(helix.OptimizeObjective(od1, 0, True).value().as_long(), 4)
+
+        od2 = helix.Optimize(ctx=c)
+        od2.from_string(
+            "(define-fun dff ((u Int)) Int (+ u 1))\n"
+            "(declare-const db Int)\n(assert (<= db 5))\n(maximize (dff db))\n"
+        )
+        self.assertEqual(od2.check(), helix.sat)
+        self.assertEqual(helix.OptimizeObjective(od2, 0, True).value().as_long(), 6)
+
+        od_bad = helix.Optimize(ctx=c)
+        with self.assertRaises(helix.HelixException) as cm_def:
+            od_bad.from_string("(define-fun dff ((t Int)) Int (+ t 2))\n")
+        self.assertIn("already declared", str(cm_def.exception))
+
+        dt1 = helix.Optimize(ctx=c)
+        dt1.from_string(
+            "(declare-datatypes ((Box 0)) (((mkb (val Int)))))\n"
+            "(declare-const b1 Box)\n(assert (<= (val b1) 3))\n(maximize (val b1))\n"
+        )
+        self.assertEqual(dt1.check(), helix.sat)
+        self.assertEqual(helix.OptimizeObjective(dt1, 0, True).value().as_long(), 3)
+
+        dt2 = helix.Optimize(ctx=c)
+        dt2.from_string(
+            "(declare-datatypes ((Box 0)) (((mkb (val Int)))))\n"
+            "(declare-const b2 Box)\n(assert (<= (val b2) 5))\n(maximize (val b2))\n"
+        )
+        self.assertEqual(dt2.check(), helix.sat)
+        self.assertEqual(helix.OptimizeObjective(dt2, 0, True).value().as_long(), 5)
+
+        dt_bad = helix.Optimize(ctx=c)
+        with self.assertRaises(helix.HelixException) as cm_dt:
+            dt_bad.from_string("(declare-datatypes ((Box 0)) (((mkb (val Real)))))\n")
+        self.assertIn("already declared", str(cm_dt.exception))
+
+        # Parameterized datatype re-declaration with alpha-renamed type parameter.
+        pd1 = helix.Optimize(ctx=c)
+        pd1.from_string(
+            "(declare-datatype Wrap (par (A) ((mkw (item A)))))\n"
+            "(declare-const w1 (Wrap Int))\n(assert (<= (item w1) 2))\n(maximize (item w1))\n"
+        )
+        self.assertEqual(pd1.check(), helix.sat)
+        pd2 = helix.Optimize(ctx=c)
+        pd2.from_string(
+            "(declare-datatype Wrap (par (T) ((mkw (item T)))))\n"
+            "(declare-const w2 (Wrap Int))\n(assert (<= (item w2) 8))\n(maximize (item w2))\n"
+        )
+        self.assertEqual(pd2.check(), helix.sat)
+        self.assertEqual(helix.OptimizeObjective(pd2, 0, True).value().as_long(), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

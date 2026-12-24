@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace helix {
@@ -32,6 +33,12 @@ public:
     // When true, query/check commands (check-sat, check-sat-assuming, get-model, etc.)
     // are parsed for syntax validity and ignored without invoking solving (Z3 from_string parity).
     void set_ignore_check(bool v) noexcept { ignore_check_ = v; }
+
+    // Optional set of datatype names pre-seeded from a caller's Theory (e.g. Optimize::from_string).
+    // Re-declaring one of these names with an identical definition is accepted once per script.
+    void set_preseeded_datatypes(const std::unordered_set<std::string>* names) noexcept {
+        preseeded_dts_ = names;
+    }
 
 private:
     enum class TokKind : uint8_t {
@@ -162,6 +169,8 @@ private:
     std::vector<Sort*> sort_args_stack_;
     std::vector<std::string_view> sort_idx_sv_scratch_;
     bool ignore_check_ = false;
+    const std::unordered_set<std::string>* preseeded_dts_ = nullptr;
+    std::unordered_set<std::string> script_dts_;
 };
 
 } // namespace helix

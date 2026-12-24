@@ -69,6 +69,47 @@ inline bool is_smt_symbol_char(int c) noexcept {
     return c >= 0 && (kCharTable[static_cast<unsigned char>(c)] & CC_SYMBOL) != 0;
 }
 
+bool sort_alpha_eq(Sort* a, Sort* b) {
+    if (!a || !b) return a == b;
+    a = a->real_sort();
+    b = b->real_sort();
+    if (a == b) return true;
+    const SortSymbol* sa = a->symbol();
+    const SortSymbol* sb = b->symbol();
+    if (sa->is_sort_variable() && sb->is_sort_variable()) {
+        return sa->sort_var_pos() == sb->sort_var_pos();
+    }
+    if (sa != sb || a->num_indices() != b->num_indices() || a->num_args() != b->num_args()) {
+        return false;
+    }
+    for (uint32_t i = 0; i < a->num_indices(); ++i) {
+        if (a->indices()[i] != b->indices()[i]) return false;
+    }
+    for (uint32_t i = 0; i < a->num_args(); ++i) {
+        if (!sort_alpha_eq(a->args()[i], b->args()[i])) return false;
+    }
+    return true;
+}
+
+bool datatype_def_matches(const SortSymbol* existing,
+                          std::span<Sort* const> params,
+                          std::span<const DataTypeConstructor> ctors) {
+    if (!existing || !existing->is_datatype()) return false;
+    if (existing->num_params() != params.size()) return false;
+    const auto& ectors = existing->dt_constructors();
+    if (ectors.size() != ctors.size()) return false;
+    for (size_t i = 0; i < ectors.size(); ++i) {
+        if (ectors[i].name != ctors[i].name) return false;
+        if (ectors[i].selectors.size() != ctors[i].selectors.size()) return false;
+        if (ectors[i].selector_sorts.size() != ctors[i].selector_sorts.size()) return false;
+        for (size_t j = 0; j < ectors[i].selectors.size(); ++j) {
+            if (ectors[i].selectors[j] != ctors[i].selectors[j]) return false;
+            if (!sort_alpha_eq(ectors[i].selector_sorts[j], ctors[i].selector_sorts[j])) return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 // === Lexer ===
@@ -823,7 +864,16 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                         expect(lex, TokKind::RParen, "')'");
                         expect(lex, TokKind::LParen, "'('");
                     }
-                    SortSymbol* dsym = script_.theory().declare_datatype_symbol(dt_name, static_cast<uint32_t>(params.size()));
+                    bool is_redecl = preseeded_dts_ && preseeded_dts_->count(dt_name) && !script_dts_.count(dt_name);
+                    SortSymbol* dsym = nullptr;
+                    if (is_redecl) {
+                        dsym = script_.theory().lookup_sort_symbol(dt_name);
+                        if (!dsym || !dsym->is_datatype() || dsym->num_params() != params.size()) {
+                            throw SMTLIBException("Sort " + dt_name + " already declared");
+                        }
+                    } else {
+                        dsym = script_.theory().declare_datatype_symbol(dt_name, static_cast<uint32_t>(params.size()));
+                    }
                     std::vector<DataTypeConstructor> ctors;
                     while (lex.peek().kind != TokKind::RParen) {
                         expect(lex, TokKind::LParen, "'('");
@@ -842,9 +892,26 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                     if (has_par) {
                         expect(lex, TokKind::RParen, "')'");
                     }
-                    script_.theory().register_datatype_constructors(dsym, params, std::move(ctors));
+                    if (is_redecl) {
+                        if (!datatype_def_matches(dsym, params, ctors)) {
+                            throw SMTLIBException("Sort " + dt_name + " already declared");
+                        }
+                    } else {
+                        script_.theory().register_datatype_constructors(dsym, params, std::move(ctors));
+                    }
+                    script_dts_.insert(dt_name);
                 } else {
-                    script_.theory().declare_datatype_symbol(dt_name, 0);
+                    bool is_redecl = preseeded_dts_ && preseeded_dts_->count(dt_name) && !script_dts_.count(dt_name);
+                    if (is_redecl) {
+                        SortSymbol* dsym = script_.theory().lookup_sort_symbol(dt_name);
+                        if (!dsym || !dsym->is_datatype() || dsym->num_params() != 0 ||
+                            !dsym->dt_constructors().empty()) {
+                            throw SMTLIBException("Sort " + dt_name + " already declared");
+                        }
+                    } else {
+                        script_.theory().declare_datatype_symbol(dt_name, 0);
+                    }
+                    script_dts_.insert(dt_name);
                 }
                 expect(lex, TokKind::RParen, "')'");
                 print_success();
@@ -866,8 +933,22 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 }
                 expect(lex, TokKind::RParen, "')'");
                 std::vector<SortSymbol*> dsyms;
+                std::vector<bool> is_redecl;
+                dsyms.reserve(headers.size());
+                is_redecl.reserve(headers.size());
                 for (auto& [dn, ar] : headers) {
-                    dsyms.push_back(script_.theory().declare_datatype_symbol(dn, ar));
+                    bool re = preseeded_dts_ && preseeded_dts_->count(dn) && !script_dts_.count(dn);
+                    if (re) {
+                        SortSymbol* dsym = script_.theory().lookup_sort_symbol(dn);
+                        if (!dsym || !dsym->is_datatype() || dsym->num_params() != ar) {
+                            throw SMTLIBException("Sort " + dn + " already declared");
+                        }
+                        dsyms.push_back(dsym);
+                    } else {
+                        dsyms.push_back(script_.theory().declare_datatype_symbol(dn, ar));
+                    }
+                    is_redecl.push_back(re);
+                    script_dts_.insert(dn);
                 }
                 expect(lex, TokKind::LParen, "'('");
                 for (size_t i = 0; i < headers.size(); ++i) {
@@ -904,7 +985,13 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                     }
                     expect(lex, TokKind::RParen, "')'");
                     if (has_par) expect(lex, TokKind::RParen, "')'");
-                    script_.theory().register_datatype_constructors(dsyms[i], params, std::move(ctors));
+                    if (is_redecl[i]) {
+                        if (!datatype_def_matches(dsyms[i], params, ctors)) {
+                            throw SMTLIBException("Sort " + headers[i].first + " already declared");
+                        }
+                    } else {
+                        script_.theory().register_datatype_constructors(dsyms[i], params, std::move(ctors));
+                    }
                 }
                 expect(lex, TokKind::RParen, "')'");
                 expect(lex, TokKind::RParen, "')'");
@@ -1212,6 +1299,8 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
             } else if (c == "reset") {
                 expect(lex, TokKind::RParen, "')'");
                 script_.reset();
+                script_dts_.clear();
+                preseeded_dts_ = nullptr;
                 print_success();
             } else if (c == "reset-assertions") {
                 expect(lex, TokKind::RParen, "')'");
