@@ -3627,6 +3627,22 @@ class Solver(HelixPPObject):
         """Return an `AstVector` of failed assumptions from the last `check(*assumptions)`."""
         return AstVector(Helix_solver_get_unsat_assumptions(self.ctx.ref(), self.solver), self.ctx)
 
+    def register_on_clause(self, user_eh):
+        """Register a callback `user_eh(proof_hint, deps, literals)` invoked on each learned clause."""
+        if user_eh is None:
+            self._on_clause_cb = None
+            Helix_solver_register_on_clause(self.ctx.ref(), self.solver, None, None)
+            return
+
+        def _trampoline(_ctx, _hint, n, deps_ptr, lits_vec):
+            deps = [deps_ptr[i] for i in range(n)] if (n > 0 and deps_ptr) else []
+            lits = AstVector(lits_vec, self.ctx) if lits_vec else []
+            # Copy elements out before C releases `lits_vec` on callback return.
+            user_eh(None, deps, [lits[i] for i in range(len(lits))])
+
+        self._on_clause_cb = ON_CLAUSE_CB(_trampoline)
+        Helix_solver_register_on_clause(self.ctx.ref(), self.solver, None, self._on_clause_cb)
+
     def interpolants(self, partitions, start_of_subtree=None):
         """Compute sequence or tree Craig interpolants after an `unsat` check.
 
@@ -4329,6 +4345,10 @@ def _pb_linear_sum(args, coeffs, ctx):
     return Sum(terms)
 
 
+def _fits_c_int(v):
+    return -(1 << 31) <= v < (1 << 31)
+
+
 def AtMost(*args):
     """Pseudo-Boolean at-most-k constraint `AtMost(b1, ..., bn, k)`."""
     args = _get_args(args)
@@ -4337,6 +4357,12 @@ def AtMost(*args):
     _hx_assert(_is_int(k), "Integer bound k expected")
     lits = args[:-1]
     ctx = _get_ctx(_ctx_from_ast_arg_list(lits))
+    if k < 0:
+        return BoolVal(False, ctx)
+    if k <= 0xFFFFFFFF:
+        lits = _coerce_expr_list(lits, ctx)
+        _args, sz = _to_ast_array(lits)
+        return BoolRef(Helix_mk_atmost(ctx.ref(), sz, _args, int(k)), ctx)
     return _pb_linear_sum(lits, [1] * len(lits), ctx) <= IntVal(k, ctx)
 
 
@@ -4348,6 +4374,12 @@ def AtLeast(*args):
     _hx_assert(_is_int(k), "Integer bound k expected")
     lits = args[:-1]
     ctx = _get_ctx(_ctx_from_ast_arg_list(lits))
+    if k <= 0:
+        return BoolVal(True, ctx)
+    if k <= 0xFFFFFFFF:
+        lits = _coerce_expr_list(lits, ctx)
+        _args, sz = _to_ast_array(lits)
+        return BoolRef(Helix_mk_atleast(ctx.ref(), sz, _args, int(k)), ctx)
     return _pb_linear_sum(lits, [1] * len(lits), ctx) >= IntVal(k, ctx)
 
 
@@ -4372,6 +4404,11 @@ def PbLe(args, k, ctx=None):
     c, lits, coeffs = _unpack_pb(args, ctx)
     if not lits:
         return BoolVal(0 <= k, c)
+    if _fits_c_int(k) and all(_fits_c_int(w) for w in coeffs):
+        lits = _coerce_expr_list(lits, c)
+        _args, sz = _to_ast_array(lits)
+        _coeffs = (ctypes.c_int * sz)(*[int(w) for w in coeffs])
+        return BoolRef(Helix_mk_pble(c.ref(), sz, _args, _coeffs, int(k)), c)
     return _pb_linear_sum(lits, coeffs, c) <= IntVal(k, c)
 
 
@@ -4381,6 +4418,11 @@ def PbGe(args, k, ctx=None):
     c, lits, coeffs = _unpack_pb(args, ctx)
     if not lits:
         return BoolVal(0 >= k, c)
+    if _fits_c_int(k) and all(_fits_c_int(w) for w in coeffs):
+        lits = _coerce_expr_list(lits, c)
+        _args, sz = _to_ast_array(lits)
+        _coeffs = (ctypes.c_int * sz)(*[int(w) for w in coeffs])
+        return BoolRef(Helix_mk_pbge(c.ref(), sz, _args, _coeffs, int(k)), c)
     return _pb_linear_sum(lits, coeffs, c) >= IntVal(k, c)
 
 
@@ -4390,6 +4432,11 @@ def PbEq(args, k, ctx=None):
     c, lits, coeffs = _unpack_pb(args, ctx)
     if not lits:
         return BoolVal(0 == k, c)
+    if _fits_c_int(k) and all(_fits_c_int(w) for w in coeffs):
+        lits = _coerce_expr_list(lits, c)
+        _args, sz = _to_ast_array(lits)
+        _coeffs = (ctypes.c_int * sz)(*[int(w) for w in coeffs])
+        return BoolRef(Helix_mk_pbeq(c.ref(), sz, _args, _coeffs, int(k)), c)
     return _pb_linear_sum(lits, coeffs, c) == IntVal(k, c)
 
 

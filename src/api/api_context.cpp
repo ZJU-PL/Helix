@@ -77,6 +77,7 @@ solver_ref::solver_ref(context& c, std::unique_ptr<HelixSolver> owned)
 }
 
 solver_ref::~solver_ref() {
+    if (solver) solver->set_on_clause_callback(nullptr);
     ctx().unregister_solver(this);
     if (pp_model) ctx().release(pp_model);
 }

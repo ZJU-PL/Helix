@@ -1,4 +1,5 @@
 #include "convert/clausifier.hpp"
+#include "logic/pb_utils.hpp"
 #include "convert/core_preproc.hpp"
 #include "convert/ite_flattener.hpp"
 #include "convert/lambda_lift.hpp"
@@ -10,6 +11,7 @@
 #include "theory/quant/quantifier_theory.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <map>
 
 namespace helix {
@@ -2320,6 +2322,160 @@ Literal Clausifier::encode_ineq(std::string_view cmp, Term* a, Term* b, const So
     return lit.is_null() ? true_lit_ : lit;
 }
 
+Literal Clausifier::encode_pb(Term* f, const SourceAnnotation* source) {
+    auto* app = f->as_app();
+    std::vector<pb::NormalizedPbLe> ineqs;
+    if (!pb::normalize_pb_to_le(app->function()->name(), app->function()->indices(), app->parameters(), ineqs)) {
+        throw SMTLIBException("Invalid pseudo-Boolean constraint signature");
+    }
+
+    auto mk_aux = [&]() -> Literal {
+        std::string nm = "@pb_aux." + std::to_string(aux_ctr_++);
+        Term* t = th_.term(th_.get_or_create_fresh_aux_fun(nm, {}, th_.bool_sort()));
+        return engine_.create_bool_var(t)->get_pos_lit();
+    };
+    auto emit_and = [&](Literal a, Literal b) -> Literal {
+        if (a == false_lit_ || b == false_lit_) return false_lit_;
+        if (a == true_lit_) return b;
+        if (b == true_lit_) return a;
+        if (a == b) return a;
+        if (a == b.negate()) return false_lit_;
+        Literal p = mk_aux();
+        add_clause({p.negate(), a}, source, f);
+        add_clause({p.negate(), b}, source, f);
+        add_clause({p, a.negate(), b.negate()}, source, f);
+        return p;
+    };
+    auto emit_or = [&](Literal a, Literal b) -> Literal {
+        return emit_and(a.negate(), b.negate()).negate();
+    };
+    auto emit_xor = [&](Literal a, Literal b) -> Literal {
+        if (a == false_lit_) return b;
+        if (b == false_lit_) return a;
+        if (a == true_lit_) return b.negate();
+        if (b == true_lit_) return a.negate();
+        if (a == b) return false_lit_;
+        if (a == b.negate()) return true_lit_;
+        Literal p = mk_aux();
+        add_clause({p.negate(), a.negate(), b.negate()}, source, f);
+        add_clause({p.negate(), a, b}, source, f);
+        add_clause({p, a.negate(), b}, source, f);
+        add_clause({p, a, b.negate()}, source, f);
+        return p;
+    };
+
+    // Exact capped balanced binary-tree Totalizer returning outputs[0..cap-1]
+    // where outputs[s-1] <=> (sum >= s).
+    std::function<std::vector<Literal>(const std::vector<Literal>&, size_t, size_t, size_t)>
+        build_tot = [&](const std::vector<Literal>& xs, size_t lo, size_t hi, size_t cap)
+        -> std::vector<Literal> {
+            const size_t n = hi - lo;
+            if (n == 0 || cap == 0) return {};
+            if (n == 1) return {xs[lo]};
+            size_t mid = lo + n / 2;
+            auto L = build_tot(xs, lo, mid, cap);
+            auto R = build_tot(xs, mid, hi, cap);
+            size_t nl = L.size(), nr = R.size();
+            size_t out_len = std::min(nl + nr, cap);
+            std::vector<Literal> out;
+            out.reserve(out_len);
+            for (size_t i = 0; i < out_len; ++i) out.push_back(mk_aux());
+            // Forward: L(a) & R(b) => out(a + b) (1-indexed counts)
+            for (size_t a = 0; a <= nl; ++a) {
+                for (size_t b = 0; b <= nr; ++b) {
+                    size_t s = a + b;
+                    if (s == 0 || s > out_len) continue;
+                    if (a == 0) add_clause({R[b - 1].negate(), out[s - 1]}, source, f);
+                    else if (b == 0) add_clause({L[a - 1].negate(), out[s - 1]}, source, f);
+                    else add_clause({L[a - 1].negate(), R[b - 1].negate(), out[s - 1]}, source, f);
+                }
+            }
+            // Reverse: out(a + b + 1) => L(a + 1) | R(b + 1)
+            for (size_t a = 0; a <= nl; ++a) {
+                for (size_t b = 0; b <= nr; ++b) {
+                    size_t s = a + b + 1;
+                    if (s > out_len) continue;
+                    if (a == nl && b < nr) add_clause({R[b], out[s - 1].negate()}, source, f);
+                    else if (b == nr && a < nl) add_clause({L[a], out[s - 1].negate()}, source, f);
+                    else if (a < nl && b < nr) add_clause({L[a], R[b], out[s - 1].negate()}, source, f);
+                }
+            }
+            return out;
+        };
+
+    auto encode_le = [&](const pb::NormalizedPbLe& le) -> Literal {
+        if (le.rhs.is_negative()) return false_lit_;
+        if (le.total_weight <= le.rhs) return true_lit_;
+
+        std::vector<Literal> lits;
+        lits.reserve(le.lits.size());
+        for (const auto& [t, neg] : le.lits) {
+            Literal l = get_literal(t, true, true, source);
+            lits.push_back(neg ? l.negate() : l);
+        }
+
+        if (le.unit_weights) {
+            size_t n = lits.size();
+            size_t k = static_cast<size_t>(le.rhs.to_u64());
+            if (k == 0) {
+                Literal acc = true_lit_;
+                for (Literal l : lits) acc = emit_and(acc, l.negate());
+                return acc;
+            }
+            if (k == n - 1) {
+                Literal acc = false_lit_;
+                for (Literal l : lits) acc = emit_or(acc, l.negate());
+                return acc;
+            }
+            if (k <= n / 2) {
+                auto out = build_tot(lits, 0, n, k + 1);
+                return out[k].negate();
+            }
+            std::vector<Literal> neg_lits;
+            neg_lits.reserve(n);
+            for (Literal l : lits) neg_lits.push_back(l.negate());
+            size_t need = n - k;
+            auto out = build_tot(neg_lits, 0, n, need);
+            return out[need - 1];
+        }
+
+        // General weighted PB: exact binary ripple-carry adder + constant comparator.
+        std::vector<Literal> acc;
+        for (size_t i = 0; i < lits.size(); ++i) {
+            Literal li = lits[i];
+            const BigInt& w = le.weights[i];
+            size_t wbits = w.bit_length();
+            Literal carry = false_lit_;
+            size_t b = 0;
+            while (b < wbits || carry != false_lit_) {
+                Literal wb = (b < wbits && w.test_bit(b)) ? li : false_lit_;
+                Literal ab = (b < acc.size()) ? acc[b] : false_lit_;
+                Literal s1 = emit_xor(ab, wb);
+                Literal sum = emit_xor(s1, carry);
+                Literal next_c = emit_or(emit_and(ab, wb), emit_and(carry, s1));
+                if (b < acc.size()) acc[b] = sum;
+                else acc.push_back(sum);
+                carry = next_c;
+                ++b;
+            }
+        }
+        size_t cmp_bits = std::max(acc.size(), le.rhs.bit_length());
+        Literal le_lit = true_lit_;
+        for (size_t b = 0; b < cmp_bits; ++b) {
+            Literal ab = (b < acc.size()) ? acc[b] : false_lit_;
+            if (le.rhs.test_bit(b)) le_lit = emit_or(ab.negate(), le_lit);
+            else le_lit = emit_and(ab.negate(), le_lit);
+        }
+        return le_lit;
+    };
+
+    Literal res = true_lit_;
+    for (const auto& ineq : ineqs) {
+        res = emit_and(res, encode_le(ineq));
+    }
+    return res;
+}
+
 Literal Clausifier::encode_divisible(const std::string& k_str, Term* a, const SourceAnnotation* source) {
     a = lift_term_ites_and_aux(a, source);
     BigInt k(k_str);
@@ -2939,6 +3095,18 @@ Literal Clausifier::get_literal(Term* f, bool need_pos, bool need_neg, const Sou
         Literal lit = encode_divisible(std::string(app->function()->indices()[0]), ps[0], source);
         lit_cache_[f] = lit;
         lit_cache_order_.push_back(f);
+        return lit;
+    }
+    if (pb::is_pb_op(name)) {
+        if (auto it = lit_cache_.find(f); it != lit_cache_.end()) return it->second;
+        Literal lit = encode_pb(f, source);
+        lit_cache_[f] = lit;
+        lit_cache_order_.push_back(f);
+        uint8_t& flags = def_flags_[f];
+        if ((flags & 3u) != 3u) {
+            def_flags_undo_.emplace_back(f, flags);
+            flags = 3u;
+        }
         return lit;
     }
     if (name == smtlib::IS && app->function()->is_tester()) {

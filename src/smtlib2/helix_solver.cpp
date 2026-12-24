@@ -156,6 +156,30 @@ void HelixSolver::init_engine() {
     bv_unsat_core_active_ = false;
     bv_unsat_assump_active_ = false;
     bv_lrat_active_ = false;
+    attach_on_clause_to_engine();
+}
+
+void HelixSolver::attach_on_clause_to_engine() {
+    if (!engine_) return;
+    if (!on_clause_cb_) {
+        engine_->set_on_clause_callback(nullptr);
+        return;
+    }
+    engine_->set_on_clause_callback([this](std::span<const Literal> lits, std::span<const uint32_t> deps) {
+        std::vector<Term*> terms;
+        terms.reserve(lits.size());
+        for (Literal l : lits) {
+            Term* f = l.get_smt_formula(theory_);
+            if (!f) return;
+            terms.push_back(f);
+        }
+        on_clause_cb_(terms, deps);
+    });
+}
+
+void HelixSolver::set_on_clause_callback(OnClauseCallback cb) {
+    on_clause_cb_ = std::move(cb);
+    attach_on_clause_to_engine();
 }
 
 bool HelixSolver::can_use_fast_bv() const {
@@ -1350,6 +1374,72 @@ std::vector<Term*> HelixSolver::get_unsat_core() {
                : (engine_->is_proof_generation_enabled()
                       ? ProofEngine::collect_unsat_core_names(engine_->get_proof())
                       : engine_->get_unsat_core_names()));
+    if (options_.core_minimize() && names.size() > 1) {
+        std::vector<std::string> dedup;
+        std::unordered_set<std::string> core_set;
+        for (const auto& n : names) {
+            if (core_set.insert(n).second) dedup.push_back(n);
+        }
+        if (dedup.size() > 1) {
+            DefaultLogger silent;
+            silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
+            OptionMap opts(silent, false);
+            opts.set(":produce-unsat-assumptions", true);
+            opts.set(":core.minimize", false);
+            HelixSolver checker(opts);
+            clone_declarations_to(checker);
+            std::unordered_map<std::string, Term*> lbl_to_act;
+            uint64_t act_ctr = 0;
+            for (const auto& n : dedup) {
+                FunctionSymbol* fn = checker.theory().get_or_create_fresh_aux_fun(
+                    "@mus_act." + std::to_string(act_ctr++), {}, checker.theory().bool_sort());
+                lbl_to_act[n] = checker.theory().term(fn);
+            }
+            SMTLIB2Parser parser(checker, opts, std::cerr);
+            for (Term* a : assertions_) {
+                std::string lbl;
+                extract_named_annotations(a, lbl);
+                if (lbl.empty()) {
+                    checker.assert_term(parser.parse_term_from_string(print_term::format_term(a, false)));
+                } else if (auto it = lbl_to_act.find(lbl); it != lbl_to_act.end()) {
+                    Term* parsed_a = parser.parse_term_from_string(print_term::format_term(a, false));
+                    checker.assert_term(checker.theory().mk_implies(it->second, parsed_a));
+                }
+            }
+            for (Term* a : last_assumptions_) {
+                checker.assert_term(parser.parse_term_from_string(print_term::format_term(a, false)));
+            }
+            std::vector<std::string> req_names;
+            std::vector<std::string> unk_names = dedup;
+            while (!unk_names.empty()) {
+                std::string cand = std::move(unk_names.back());
+                unk_names.pop_back();
+                std::vector<Term*> assumps;
+                assumps.reserve(req_names.size() + unk_names.size());
+                for (const auto& n : req_names) assumps.push_back(lbl_to_act[n]);
+                for (const auto& n : unk_names) assumps.push_back(lbl_to_act[n]);
+                LBool r = checker.check_sat_assuming(assumps);
+                if (r == LBool::SAT) {
+                    req_names.push_back(std::move(cand));
+                } else if (r == LBool::UNSAT) {
+                    std::unordered_set<Term*> failed;
+                    for (Term* ft : checker.get_unsat_assumptions()) failed.insert(ft);
+                    std::vector<std::string> next_unk;
+                    next_unk.reserve(unk_names.size());
+                    for (auto& n : unk_names) {
+                        if (failed.count(lbl_to_act[n])) next_unk.push_back(std::move(n));
+                    }
+                    unk_names = std::move(next_unk);
+                } else {
+                    req_names.push_back(std::move(cand));
+                    for (auto& n : unk_names) req_names.push_back(std::move(n));
+                    unk_names.clear();
+                    break;
+                }
+            }
+            names = std::move(req_names);
+        }
+    }
     std::vector<Term*> core;
     for (const auto& n : names) {
         core.push_back(theory_.term(theory_.get_or_create_instantiated_fun(n, {}, {}, theory_.bool_sort(), 0)));
@@ -1405,6 +1495,64 @@ std::vector<Term*> HelixSolver::get_unsat_assumptions() {
             auto it = assump_lit_to_term_.find(l);
             if (it != assump_lit_to_term_.end()) res.push_back(it->second);
             else res.push_back(l.get_smt_formula(theory_));
+        }
+    }
+    if (options_.core_minimize() && res.size() > 1) {
+        std::vector<Term*> dedup;
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+        for (Term* a : res) {
+            if (a && seen.insert(a).second) dedup.push_back(a);
+        }
+        if (dedup.size() > 1) {
+            DefaultLogger silent;
+            silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
+            OptionMap opts(silent, false);
+            opts.set(":produce-unsat-assumptions", true);
+            opts.set(":core.minimize", false);
+            HelixSolver checker(opts);
+            clone_declarations_to(checker);
+            SMTLIB2Parser parser(checker, opts, std::cerr);
+            for (Term* a : assertions_) {
+                checker.assert_term(parser.parse_term_from_string(print_term::format_term(a, false)));
+            }
+            std::vector<std::pair<Term*, Term*>> unk;
+            unk.reserve(dedup.size());
+            std::unordered_map<Term*, Term*> parsed_to_orig;
+            for (Term* a : dedup) {
+                Term* pa = parser.parse_term_from_string(print_term::format_term(a, false));
+                unk.emplace_back(a, pa);
+                parsed_to_orig[pa] = a;
+            }
+            std::vector<std::pair<Term*, Term*>> req;
+            while (!unk.empty()) {
+                auto cand = unk.back();
+                unk.pop_back();
+                std::vector<Term*> assumps;
+                assumps.reserve(req.size() + unk.size());
+                for (const auto& [_, pa] : req) assumps.push_back(pa);
+                for (const auto& [_, pa] : unk) assumps.push_back(pa);
+                LBool r = checker.check_sat_assuming(assumps);
+                if (r == LBool::SAT) {
+                    req.push_back(cand);
+                } else if (r == LBool::UNSAT) {
+                    std::unordered_set<Term*> failed;
+                    for (Term* ft : checker.get_unsat_assumptions()) failed.insert(ft);
+                    std::vector<std::pair<Term*, Term*>> next_unk;
+                    next_unk.reserve(unk.size());
+                    for (const auto& p : unk) {
+                        if (failed.count(p.second)) next_unk.push_back(p);
+                    }
+                    unk = std::move(next_unk);
+                } else {
+                    req.push_back(cand);
+                    for (const auto& p : unk) req.push_back(p);
+                    unk.clear();
+                    break;
+                }
+            }
+            res.clear();
+            res.reserve(req.size());
+            for (const auto& [orig, _] : req) res.push_back(orig);
         }
     }
     if (options_.unsat_assumptions_check_mode()) {

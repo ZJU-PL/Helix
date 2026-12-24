@@ -1,4 +1,5 @@
 #include "model/model.hpp"
+#include "logic/pb_utils.hpp"
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
@@ -1652,6 +1653,12 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         BigInt a = evaluate(ps[0])->as_const()->rational().numerator();
         if (k.is_zero()) return a.is_zero() ? th_.true_term() : th_.false_term();
         return BigInt::smt_mod(a, k).is_zero() ? th_.true_term() : th_.false_term();
+    }
+    if (pb::is_pb_op(name)) {
+        std::vector<uint8_t> vals;
+        vals.reserve(ps.size());
+        for (Term* p : ps) vals.push_back(evaluate(p) == th_.true_term() ? 1u : 0u);
+        return pb::eval_pb(name, fn->indices(), vals) ? th_.true_term() : th_.false_term();
     }
     if (name == smtlib::LEQ || name == smtlib::LT || name == smtlib::GEQ || name == smtlib::GT) {
         for (size_t i = 0; i + 1 < ps.size(); ++i) {

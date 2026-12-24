@@ -20,6 +20,7 @@
 #include "util/timeout.hpp"
 
 #include <csignal>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -80,6 +81,8 @@ public:
     AletheExportContext alethe_export_context() const;
     std::vector<Term*> get_unsat_core() override;
     std::vector<Term*> get_unsat_assumptions() override;
+    using OnClauseCallback = std::function<void(std::span<Term* const>, std::span<const uint32_t>)>;
+    void set_on_clause_callback(OnClauseCallback cb);
     std::vector<GetValueResult> get_value(std::span<Term* const> terms) override;
     bool is_verified_true(Term* term);
     std::vector<std::pair<std::string, bool>> get_assignment() override;
@@ -174,6 +177,7 @@ private:
     ReasonUnknown unknown_reason_from_timeout() const noexcept;
     LBool record_check_sat_result(LBool r);
     void init_engine();
+    void attach_on_clause_to_engine();
     void ensure_logic();
     void extract_named_annotations(Term* t, std::string& out_name);
     void ensure_model_built();
@@ -213,6 +217,7 @@ private:
     std::unique_ptr<nia::NiaBvApproxSolver> nia_bv_solver_;
     std::unique_ptr<opt::OptContext> opt_ctx_;
     std::unique_ptr<ModelBuilder> model_;
+    OnClauseCallback on_clause_cb_;
 
     bool bv_deferred_ = false;
     bool core_deferred_ = false;

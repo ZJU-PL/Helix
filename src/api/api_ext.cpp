@@ -250,6 +250,7 @@ const OptionDoc kSolverOptions[] = {
     {":interpolant-check-mode", "check every produced interpolant"},
     {":simplify-interpolants", "simplify produced interpolants"},
     {":unsat-core-check-mode", "check every produced unsat core"},
+    {":core.minimize", "minimize unsat cores and unsat assumptions to a subset-minimal MUS"},
     {":unsat-assumptions-check-mode", "check every produced set of failed assumptions"},
     {":check-type", "completeness of the final check (full, propagation, quick)"},
     {":simplify-check-type", "check type used by the simplifier"},

@@ -1297,6 +1297,78 @@ void test_optimize_cpp_api() {
     std::cout << "[PASS] test_optimize_cpp_api\n";
 }
 
+void test_pb_mus_and_on_clause_cpp_api() {
+    helix::context c;
+    helix::expr a = c.bool_const("a"), b = c.bool_const("b"), d = c.bool_const("d");
+    helix::expr_vector vs(c);
+    vs.push_back(a); vs.push_back(b); vs.push_back(d);
+
+    helix::solver s(c);
+    s.add(helix::atmost(vs, 2));
+    s.add(helix::atleast(vs, 2));
+    s.add(helix::pbeq(vs, {1, 2, 3}, 4));
+    s.add(helix::pble(vs, {1, -1, 1}, 2));
+    s.add(helix::pbge(vs, {0, 1, 2}, 2));
+    check(s.check() == helix::sat, "cpp pb SAT");
+    helix::model m = s.get_model();
+    int cnt = (m.eval(a, true).is_true() ? 1 : 0) + (m.eval(b, true).is_true() ? 1 : 0) +
+              (m.eval(d, true).is_true() ? 1 : 0);
+    int sc = (m.eval(a, true).is_true() ? 1 : 0) + (m.eval(b, true).is_true() ? 2 : 0) +
+             (m.eval(d, true).is_true() ? 3 : 0);
+    check(cnt == 2 && sc == 4, "cpp pb model satisfies cardinality and pbeq");
+
+    // MUS minimization via core.minimize
+    helix::solver sm(c);
+    helix::params p(c);
+    p.set("unsat_core", true);
+    p.set("core.minimize", true);
+    sm.set(p);
+    helix::expr p1 = c.bool_const("p1"), p2 = c.bool_const("p2"), p3 = c.bool_const("p3");
+    helix::expr x = c.int_const("x");
+    sm.add(x >= 10, p1);
+    sm.add(x <= 5, p2);
+    sm.add(x >= 0, p3);
+    check(sm.check() == helix::unsat, "cpp mus UNSAT");
+    helix::expr_vector core = sm.unsat_core();
+    check(core.size() == 2, "cpp mus core size == 2");
+
+    // on_clause callback on PHP(4,3)
+    struct CbState {
+        unsigned calls = 0;
+        bool saw_lits = false;
+    } st;
+    auto cb = [](void* uctx, Helix_ast, unsigned, unsigned const*, Helix_ast_vector lits) {
+        auto* cs = static_cast<CbState*>(uctx);
+        ++cs->calls;
+        if (lits) cs->saw_lits = true;
+    };
+    helix::solver scb(c, "QF_UF");
+    scb.register_on_clause(&st, cb);
+    std::vector<helix::expr> php;
+    for (int i = 0; i < 4; ++i) {
+        helix::expr_vector row(c);
+        for (int j = 0; j < 3; ++j) {
+            helix::expr v = c.bool_const(("p_" + std::to_string(i) + "_" + std::to_string(j)).c_str());
+            php.push_back(v);
+            row.push_back(v);
+        }
+        scb.add(helix::mk_or(row));
+    }
+    for (int j = 0; j < 3; ++j) {
+        helix::expr_vector col(c);
+        for (int i = 0; i < 4; ++i) col.push_back(php[static_cast<size_t>(i * 3 + j)]);
+        scb.add(helix::atmost(col, 1));
+    }
+    check(scb.check() == helix::unsat, "cpp php(4,3) UNSAT");
+    check(st.calls > 0 && st.saw_lits, "cpp on_clause fired");
+    unsigned prev = st.calls;
+    scb.register_on_clause(nullptr, nullptr);
+    check(scb.check() == helix::unsat, "cpp php(4,3) recheck UNSAT");
+    check(st.calls == prev, "cpp on_clause cleared");
+
+    std::cout << "[PASS] test_pb_mus_and_on_clause_cpp_api\n";
+}
+
 } // namespace
 
 int run_api_parity_r7_tests() {
@@ -1309,6 +1381,7 @@ int run_api_parity_r7_tests() {
     test_wave6_regressions();
     test_campaign_regressions();
     test_optimize_cpp_api();
+    test_pb_mus_and_on_clause_cpp_api();
     std::cout << "All API parity round 7 tests passed!\n";
     return 0;
 }

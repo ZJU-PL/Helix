@@ -120,6 +120,7 @@ private:
     Literal encode_eq(Term* a, Term* b, const SourceAnnotation* source);
     Literal encode_ineq(std::string_view cmp, Term* a, Term* b, const SourceAnnotation* source);
     Literal encode_divisible(const std::string& k_str, Term* a, const SourceAnnotation* source);
+    Literal encode_pb(Term* f, const SourceAnnotation* source);
     Literal encode_is_tester(Term* app, const SourceAnnotation* source);
     Literal encode_predicate_app(Term* app, const SourceAnnotation* source);
 

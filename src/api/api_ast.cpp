@@ -1333,6 +1333,94 @@ Helix_ast HELIX_API Helix_mk_distinct(Helix_context c, unsigned num_args, Helix_
     return mk_nary_term(c, smtlib::DISTINCT, num_args, args);
 }
 
+static Helix_ast mk_pb_card_term(Helix_context c, std::string_view op,
+                                 unsigned num_args, Helix_ast const args[], unsigned k) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_args > 0 && !args) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "null args array");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Theory& th = ctx->theory();
+        std::vector<Term*> ts;
+        ts.reserve(num_args);
+        std::vector<Sort*> ps;
+        ps.reserve(num_args);
+        for (unsigned i = 0; i < num_args; ++i) {
+            Term* t = get_term(c, args[i]);
+            if (!t) return nullptr;
+            if (!t->sort()->real_sort()->is_bool_sort()) {
+                ctx->set_error(HELIX_SORT_ERROR, "cardinality constraint expects Bool arguments");
+                return nullptr;
+            }
+            ts.push_back(t);
+            ps.push_back(t->sort());
+        }
+        std::string ks = std::to_string(k);
+        std::string_view idx[1] = {ks};
+        FunctionSymbol* fn = th.get_function_with_result(op, idx, th.bool_sort(), ps);
+        return of_ast_ref(ctx->wrap_term(th.term(fn, ts)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+static Helix_ast mk_pb_weighted_term(Helix_context c, std::string_view op,
+                                     unsigned num_args, Helix_ast const args[],
+                                     int const coeffs[], int k) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_args > 0 && (!args || !coeffs)) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "null args or coeffs array");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Theory& th = ctx->theory();
+        std::vector<Term*> ts;
+        ts.reserve(num_args);
+        std::vector<Sort*> ps;
+        ps.reserve(num_args);
+        std::vector<std::string> idx_strs;
+        idx_strs.reserve(1 + num_args);
+        idx_strs.push_back(std::to_string(static_cast<long long>(k)));
+        for (unsigned i = 0; i < num_args; ++i) {
+            Term* t = get_term(c, args[i]);
+            if (!t) return nullptr;
+            if (!t->sort()->real_sort()->is_bool_sort()) {
+                ctx->set_error(HELIX_SORT_ERROR, "pseudo-Boolean constraint expects Bool arguments");
+                return nullptr;
+            }
+            ts.push_back(t);
+            ps.push_back(t->sort());
+            idx_strs.push_back(std::to_string(static_cast<long long>(coeffs[i])));
+        }
+        std::vector<std::string_view> idxs;
+        idxs.reserve(idx_strs.size());
+        for (const auto& s : idx_strs) idxs.push_back(s);
+        FunctionSymbol* fn = th.get_function_with_result(op, idxs, th.bool_sort(), ps);
+        return of_ast_ref(ctx->wrap_term(th.term(fn, ts)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_atmost(Helix_context c, unsigned num_args, Helix_ast const args[], unsigned k) {
+    return mk_pb_card_term(c, smtlib::AT_MOST, num_args, args, k);
+}
+
+Helix_ast HELIX_API Helix_mk_atleast(Helix_context c, unsigned num_args, Helix_ast const args[], unsigned k) {
+    return mk_pb_card_term(c, smtlib::AT_LEAST, num_args, args, k);
+}
+
+Helix_ast HELIX_API Helix_mk_pble(Helix_context c, unsigned num_args, Helix_ast const args[], int const coeffs[], int k) {
+    return mk_pb_weighted_term(c, smtlib::PBLE, num_args, args, coeffs, k);
+}
+
+Helix_ast HELIX_API Helix_mk_pbge(Helix_context c, unsigned num_args, Helix_ast const args[], int const coeffs[], int k) {
+    return mk_pb_weighted_term(c, smtlib::PBGE, num_args, args, coeffs, k);
+}
+
+Helix_ast HELIX_API Helix_mk_pbeq(Helix_context c, unsigned num_args, Helix_ast const args[], int const coeffs[], int k) {
+    return mk_pb_weighted_term(c, smtlib::PBEQ, num_args, args, coeffs, k);
+}
+
 Helix_ast HELIX_API Helix_mk_not(Helix_context c, Helix_ast a) {
     HELIX_RESET_ERR_RET(c, nullptr);
     HELIX_API_TRY

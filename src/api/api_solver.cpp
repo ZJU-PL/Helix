@@ -910,6 +910,44 @@ Helix_ast_vector HELIX_API Helix_solver_get_unsat_assumptions(Helix_context c, H
     HELIX_API_CATCH(c, nullptr)
 }
 
+void HELIX_API Helix_solver_register_on_clause(Helix_context c, Helix_solver s,
+                                               void* user_ctx,
+                                               Helix_on_clause_eh on_clause_eh) {
+    HELIX_RESET_ERR(c);
+    if (!s) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null solver"); return; }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        auto* sr = to_solver(s);
+        sr->on_clause_user_ctx = user_ctx;
+        sr->on_clause_eh = on_clause_eh;
+        if (!sr->solver) return;
+        if (!on_clause_eh) {
+            sr->solver->set_on_clause_callback(nullptr);
+            return;
+        }
+        sr->solver->set_on_clause_callback(
+            [ctx, sr](std::span<Term* const> lits, std::span<const uint32_t> deps) {
+                if (!sr->on_clause_eh) return;
+                std::vector<Term*> ctx_lits;
+                ctx_lits.reserve(lits.size());
+                if (sr->owns_solver) {
+                    translator tr(sr->solver->theory(), ctx->theory());
+                    for (Term* t : lits) ctx_lits.push_back(tr.translate_term(t));
+                } else {
+                    for (Term* t : lits) ctx_lits.push_back(t);
+                }
+                ast_vector_ref* vec = wrap_term_vec(ctx, ctx_lits);
+                ctx->hold(vec);
+                std::vector<unsigned> udeps(deps.begin(), deps.end());
+                sr->on_clause_eh(sr->on_clause_user_ctx, nullptr,
+                                 static_cast<unsigned>(udeps.size()),
+                                 udeps.empty() ? nullptr : udeps.data(),
+                                 of_ast_vec(vec));
+                ctx->release(vec);
+            });
+    HELIX_API_CATCH_VOID(c)
+}
+
 Helix_ast_vector HELIX_API Helix_solver_get_interpolants(Helix_context c, Helix_solver s,
                                                          unsigned num_partitions,
                                                          Helix_ast const partitions[],

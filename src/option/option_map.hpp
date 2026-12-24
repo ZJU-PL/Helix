@@ -102,6 +102,7 @@ public:
     bool proof_check_mode() const noexcept { return proof_check_mode_; }
     bool interpolant_check_mode() const noexcept { return interpolant_check_mode_; }
     bool unsat_core_check_mode() const noexcept { return unsat_core_check_mode_; }
+    bool core_minimize() const noexcept { return core_minimize_; }
     bool unsat_assumptions_check_mode() const noexcept { return unsat_assumptions_check_mode_; }
     bool simplify_interpolants() const noexcept { return simplify_interpolants_; }
     bool simplify_repeatedly() const noexcept { return simplify_repeatedly_; }
@@ -177,6 +178,7 @@ private:
     bool proof_check_mode_ = false;
     bool interpolant_check_mode_ = false;
     bool unsat_core_check_mode_ = false;
+    bool core_minimize_ = false;
     bool unsat_assumptions_check_mode_ = false;
     bool simplify_interpolants_ = false;
     bool simplify_repeatedly_ = true;

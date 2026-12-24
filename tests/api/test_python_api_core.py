@@ -555,6 +555,44 @@ class TestQuantifiersSubstitutionAndPB(unittest.TestCase):
         self.assertTrue(hx.is_true(hx.PbEq([], 0, c)))
         self.assertTrue(hx.is_false(hx.PbEq([], 1, c)))
 
+    def test_pb_negative_mus_and_on_clause(self):
+        c = hx.Context()
+        a, b, d = hx.Bools("a b d", c)
+        s = hx.Solver(ctx=c)
+        s.add(hx.PbLe([(a, 2), (b, -3), (d, 1)], -2))
+        self.assertEqual(s.check(), hx.sat)
+        m = s.model()
+        self.assertTrue(m[b].py_value())
+        self.assertFalse(m[a].py_value())
+
+        # MUS minimization
+        sm = hx.Solver(ctx=c)
+        sm.set("core.minimize", True)
+        x = hx.Int("x", c)
+        t1, t2, t3 = hx.Bools("t1 t2 t3", c)
+        sm.assert_and_track(x >= 10, t1)
+        sm.assert_and_track(x <= 5, t2)
+        sm.assert_and_track(x >= 0, t3)
+        self.assertEqual(sm.check(), hx.unsat)
+        core = [str(e) for e in sm.unsat_core()]
+        self.assertEqual(set(core), {"t1", "t2"})
+
+        # on_clause callback on PHP(4,3)
+        seen = []
+        scb = hx.SolverFor("QF_UF", ctx=c)
+        scb.register_on_clause(lambda _h, deps, lits: seen.append((deps, len(lits))))
+        ps = [[hx.Bool(f"p_{i}_{j}", c) for j in range(3)] for i in range(4)]
+        for i in range(4):
+            scb.add(hx.Or(ps[i]))
+        for j in range(3):
+            scb.add(hx.AtMost(*[ps[i][j] for i in range(4)], 1))
+        self.assertEqual(scb.check(), hx.unsat)
+        self.assertGreater(len(seen), 0)
+        prev = len(seen)
+        scb.register_on_clause(None)
+        self.assertEqual(scb.check(), hx.unsat)
+        self.assertEqual(len(seen), prev)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,3 +1,4 @@
+#include "logic/pb_utils.hpp"
 #include "logic/theory.hpp"
 #include "logic/exceptions.hpp"
 #include "logic/print_term.hpp"
@@ -839,6 +840,9 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
 
     // 3. Indexed builtins
     if (!indices.empty()) {
+        if (pb::is_pb_op(name) && pb::valid_pb_signature(name, indices, param_sorts)) {
+            return make_fun_symbol(name, indices, param_sorts, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
         if (name == smtlib::DIVISIBLE && indices.size() == 1 && param_sorts.size() == 1 && param_sorts[0]->is_int_sort()) {
             return make_fun_symbol(name, indices, param_sorts, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
         }

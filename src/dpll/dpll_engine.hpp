@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -57,6 +58,8 @@ public:
     void set_partial_restarts(bool enabled) noexcept { partial_restarts_ = enabled; }
     bool partial_restarts() const noexcept { return partial_restarts_; }
     std::vector<std::string> get_unsat_core_names() const;
+    using OnClauseCallback = std::function<void(std::span<const Literal>, std::span<const uint32_t>)>;
+    void set_on_clause_callback(OnClauseCallback cb) { on_clause_cb_ = std::move(cb); }
     void set_random_seed(uint64_t seed) noexcept { rng_state_ = seed; }
     void set_resource_limit(uint64_t limit) noexcept { resource_limit_ = limit; }
     uint64_t resource_used() const noexcept { return resource_used_; }
@@ -311,6 +314,7 @@ private:
     uint64_t num_partial_restarts_ = 0;
     uint64_t num_theory_conflicts_ = 0;
     uint64_t num_theory_props_ = 0;
+    OnClauseCallback on_clause_cb_;
 };
 
 } // namespace helix

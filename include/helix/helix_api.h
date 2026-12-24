@@ -442,6 +442,11 @@ HELIX_API Helix_ast Helix_mk_implies(Helix_context c, Helix_ast t1, Helix_ast t2
 HELIX_API Helix_ast Helix_mk_xor(Helix_context c, Helix_ast t1, Helix_ast t2);
 HELIX_API Helix_ast Helix_mk_and(Helix_context c, unsigned num_args, Helix_ast const args[]);
 HELIX_API Helix_ast Helix_mk_or(Helix_context c, unsigned num_args, Helix_ast const args[]);
+HELIX_API Helix_ast Helix_mk_atmost(Helix_context c, unsigned num_args, Helix_ast const args[], unsigned k);
+HELIX_API Helix_ast Helix_mk_atleast(Helix_context c, unsigned num_args, Helix_ast const args[], unsigned k);
+HELIX_API Helix_ast Helix_mk_pble(Helix_context c, unsigned num_args, Helix_ast const args[], int const coeffs[], int k);
+HELIX_API Helix_ast Helix_mk_pbge(Helix_context c, unsigned num_args, Helix_ast const args[], int const coeffs[], int k);
+HELIX_API Helix_ast Helix_mk_pbeq(Helix_context c, unsigned num_args, Helix_ast const args[], int const coeffs[], int k);
 
 /* =========================================================================
  * Arithmetic
@@ -861,6 +866,12 @@ HELIX_API void Helix_solver_set_initial_value(Helix_context c, Helix_solver s, H
 HELIX_API void Helix_solver_solve_for(Helix_context c, Helix_solver s, Helix_ast_vector variables,
                                       Helix_ast_vector terms, Helix_ast_vector guards);
 HELIX_API void Helix_solver_import_model_converter(Helix_context c, Helix_solver src, Helix_solver dst);
+typedef void (*Helix_on_clause_eh)(void* ctx, Helix_ast proof_hint,
+                                   unsigned n, unsigned const* deps,
+                                   Helix_ast_vector literals);
+HELIX_API void Helix_solver_register_on_clause(Helix_context c, Helix_solver s,
+                                               void* user_ctx,
+                                               Helix_on_clause_eh on_clause_eh);
 
 /* =========================================================================
  * Goals, tactics & probes

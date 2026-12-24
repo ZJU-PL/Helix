@@ -1535,6 +1535,10 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
         learnts_.push_back(res); // keep alive for explanation pointer
     }
 
+    if (on_clause_cb_) {
+        on_clause_cb_(res->literals(), produce_unsat_cores_ ? core_ids_of(res) : std::span<const uint32_t>{});
+    }
+
     decay_activities();
     return res;
 }

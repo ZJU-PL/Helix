@@ -551,6 +551,188 @@ static void test_quant_enum_inst() {
     std::cout << "[PASS] test_quant_enum_inst\n";
 }
 
+static void test_pb_mus_and_on_clause() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) { std::cerr << "FAIL [pb_mus_on_clause]: " << msg << "\n"; std::abort(); }
+    };
+    struct ErrLog : LogProxy {
+        std::string errs;
+        void log(int level, const std::string& msg) override {
+            if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
+        }
+    };
+    // 1. SMT-LIB2 PB / cardinality constraints across QF_UF, QF_LIA, and QF_BV
+    //    (including negative weights, zero weights, k > n/2 flip, large weights,
+    //    nested polarity, push/pop, and model checking).
+    for (const char* logic : {"QF_UF", "QF_LIA", "QF_BV"}) {
+        ErrLog log;
+        OptionMap opts(log, false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        std::string smt = std::string(R"(
+            (set-option :print-success false)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic )") + logic + R"()
+            (declare-const a Bool)(declare-const b Bool)(declare-const c Bool)(declare-const d Bool)
+            (assert ((_ at-most 2) a b c d))
+            (assert ((_ at-least 2) a b c d))
+            (assert ((_ pble 1 -2 3 0) a b c))
+            (assert ((_ pbge 1000000 1000000 500000) c d))
+            (assert (not ((_ at-most 0) a b c d)))
+            (check-sat)
+            (push 1)
+            (assert ((_ at-least 3) a b c d))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert ((_ pbeq 3 1 1 2) a b c))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert ((_ at-most 3) a b c d))
+            (assert ((_ at-least 4) a b c d))
+            (check-sat)
+            (pop 1)
+            (push 1)
+            (assert ((_ at-least 0)))
+            (assert ((_ at-most 0)))
+            (assert ((_ pbeq 0)))
+            (check-sat)
+            (pop 1)
+        )";
+        parser.parse_string(smt);
+        chk(log.errs.empty(), ("PB errors in " + std::string(logic) + ": " + log.errs).c_str());
+        chk(out.str() == "sat\nunsat\nsat\nunsat\nsat\n",
+            ("PB unexpected output in " + std::string(logic) + ": " + out.str()).c_str());
+    }
+
+    // 2. :core.minimize true produces exact subset-minimal MUS for named assertions
+    //    and for check-sat-assuming (including duplicate :named labels).
+    {
+        ErrLog log;
+        OptionMap opts(log, false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-option :print-success false)
+            (set-option :produce-unsat-cores true)
+            (set-option :core.minimize true)
+            (set-option :unsat-core-check-mode true)
+            (set-logic QF_UF)
+            (declare-const p Bool)(declare-const q Bool)(declare-const r Bool)(declare-const s Bool)
+            (assert (! p :named c1))
+            (assert (! (=> p q) :named c2))
+            (assert (! (=> q r) :named c3))
+            (assert (! (not r) :named c4))
+            (assert (! (=> p s) :named c5))
+            (assert (! (or (not q) s) :named c6))
+            (assert (! (or r (not r)) :named c7))
+            (assert (! (and p (not p)) :named c_dup))
+            (assert (! (or p (not p)) :named c_dup))
+            (check-sat)
+            (get-unsat-core)
+        )");
+        chk(log.errs.empty(), ("MUS errors: " + log.errs).c_str());
+        const std::string ms = out.str();
+        chk(ms == "unsat\n(c4 c3 c2 c1)\n" || ms == "unsat\n(c_dup)\n",
+            ("MUS unexpected core: " + ms).c_str());
+        // Verify duplicate :named labels share one activation literal and minimize to (c_dup).
+        {
+            ErrLog log2;
+            OptionMap opts2(log2, false);
+            std::ostringstream out2;
+            HelixSolver solver2(opts2);
+            SMTLIB2Parser parser2(solver2, opts2, out2);
+            parser2.parse_string(R"(
+                (set-option :print-success false)
+                (set-option :produce-unsat-cores true)
+                (set-option :core.minimize true)
+                (set-option :unsat-core-check-mode true)
+                (set-logic QF_UF)
+                (declare-const p Bool)(declare-const q Bool)
+                (assert (! (or p q) :named extra))
+                (assert (! (and p (not p)) :named c_dup))
+                (assert (! (or p (not p)) :named c_dup))
+                (check-sat)
+                (get-unsat-core)
+            )");
+            chk(log2.errs.empty(), ("MUS dup errors: " + log2.errs).c_str());
+            chk(out2.str() == "unsat\n(c_dup)\n", ("MUS dup expected (c_dup), got: " + out2.str()).c_str());
+        }
+    }
+    {
+        ErrLog log;
+        OptionMap opts(log, false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(R"(
+            (set-option :print-success false)
+            (set-option :produce-unsat-assumptions true)
+            (set-option :core.minimize true)
+            (set-option :unsat-assumptions-check-mode true)
+            (set-logic QF_LIA)
+            (declare-const x Int)
+            (declare-const a1 Bool)(declare-const a2 Bool)(declare-const a3 Bool)(declare-const a4 Bool)
+            (assert (=> a1 (>= x 10)))
+            (assert (=> a2 (<= x 5)))
+            (assert (=> a3 (>= x 0)))
+            (assert (=> a4 (<= x 100)))
+            (check-sat-assuming (a1 a2 a3 a4))
+            (get-unsat-assumptions)
+        )");
+        chk(log.errs.empty(), ("MUS assumps errors: " + log.errs).c_str());
+        std::string res = out.str();
+        chk(res.find("unsat") != std::string::npos, res.c_str());
+        chk(res.find("a1") != std::string::npos && res.find("a2") != std::string::npos, res.c_str());
+        chk(res.find("a3") == std::string::npos && res.find("a4") == std::string::npos, res.c_str());
+    }
+
+    // 3. DPLLEngine / HelixSolver on_clause callback fires on conflict learning and clears cleanly.
+    {
+        ErrLog log;
+        OptionMap opts(log, false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        size_t learned_count = 0;
+        solver.set_on_clause_callback([&](std::span<Term* const> lits, std::span<const uint32_t>) {
+            (void)lits;
+            ++learned_count;
+        });
+        SMTLIB2Parser parser(solver, opts, out);
+        // PHP(4, 3): 4 pigeons, 3 holes (forces conflict learning in DPLL)
+        parser.parse_string(R"(
+            (set-option :print-success false)
+            (set-logic QF_UF)
+            (declare-const p00 Bool)(declare-const p01 Bool)(declare-const p02 Bool)
+            (declare-const p10 Bool)(declare-const p11 Bool)(declare-const p12 Bool)
+            (declare-const p20 Bool)(declare-const p21 Bool)(declare-const p22 Bool)
+            (declare-const p30 Bool)(declare-const p31 Bool)(declare-const p32 Bool)
+            (assert (or p00 p01 p02))(assert (or p10 p11 p12))
+            (assert (or p20 p21 p22))(assert (or p30 p31 p32))
+            (assert ((_ at-most 1) p00 p10 p20 p30))
+            (assert ((_ at-most 1) p01 p11 p21 p31))
+            (assert ((_ at-most 1) p02 p12 p22 p32))
+            (check-sat)
+        )");
+        chk(log.errs.empty(), ("on_clause errors: " + log.errs).c_str());
+        chk(out.str() == "unsat\n", ("PHP(4,3) got: " + out.str()).c_str());
+        chk(learned_count > 0, "Expected on_clause callback to fire on PHP(4,3)");
+
+        size_t prev = learned_count;
+        solver.set_on_clause_callback(nullptr);
+        solver.push(1);
+        solver.pop(1);
+        chk(solver.check_sat() == LBool::UNSAT, "PHP(4,3) recheck unsat");
+        chk(learned_count == prev, "Cleared on_clause callback must not fire");
+    }
+
+    std::cout << "[PASS] test_pb_mus_and_on_clause\n";
+}
+
 
 int run_core_cc_quant_tests() {
     test_rational();
@@ -560,6 +742,7 @@ int run_core_cc_quant_tests() {
     test_five_module_upgrades();
     test_cc_trigger_network();
     test_quant_enum_inst();
+    test_pb_mus_and_on_clause();
     std::cout << "All core/cc/quant tests passed!\n";
     return 0;
 }

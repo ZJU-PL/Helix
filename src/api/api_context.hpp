@@ -207,6 +207,8 @@ struct solver_ref final : public object {
     std::vector<Term*> pp_core;                // ctx terms (tactic mode, conservative core)
     uint64_t pp_epoch = 0;
     model_converter_defs imported_mc;          // Helix_solver_import_model_converter
+    void* on_clause_user_ctx = nullptr;
+    Helix_on_clause_eh on_clause_eh = nullptr;
 
     bool is_pp() const noexcept { return static_cast<bool>(pp_tactic); }
 

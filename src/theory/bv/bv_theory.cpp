@@ -1,4 +1,5 @@
 #include "theory/bv/bv_theory.hpp"
+#include "logic/pb_utils.hpp"
 #include "logic/exceptions.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
@@ -826,6 +827,30 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
             for (size_t j = i + 1; j < ps.size() && res != AIG_FALSE; ++j) {
                 res = aig_->mk_and(res, aig_->mk_not(mk_term_eq(ps[i], ps[j], env)));
             }
+        }
+    } else if (pb::is_pb_op(name)) {
+        std::vector<pb::NormalizedPbLe> ineqs;
+        if (!pb::normalize_pb_to_le(name, fn->indices(), ps, ineqs)) {
+            throw SMTLIBException("Invalid pseudo-Boolean constraint signature");
+        }
+        res = AIG_TRUE;
+        for (const auto& le : ineqs) {
+            if (le.rhs.is_negative()) { res = AIG_FALSE; break; }
+            if (le.total_weight <= le.rhs) continue;
+            uint32_t wbits = static_cast<uint32_t>(std::max<size_t>(1, le.total_weight.bit_length()));
+            Bits acc(wbits, AIG_FALSE);
+            for (size_t i = 0; i < le.lits.size(); ++i) {
+                AigLit li = encode_bool(le.lits[i].first, env);
+                if (le.lits[i].second) li = aig_->mk_not(li);
+                Bits term_bits(wbits, AIG_FALSE);
+                for (uint32_t b = 0; b < wbits; ++b) {
+                    if (le.weights[i].test_bit(b)) term_bits[b] = li;
+                }
+                acc = bb_->bv_add(acc, term_bits);
+            }
+            Bits rhs_bits = bb_->bv_const(le.rhs, wbits);
+            res = aig_->mk_and(res, bb_->bv_ule(acc, rhs_bits));
+            if (res == AIG_FALSE) break;
         }
     } else if (name == smtlib::BVULT && ps.size() == 2) {
         res = bb_->bv_ult(encode_bv(ps[0], env), encode_bv(ps[1], env));
@@ -3855,6 +3880,12 @@ Term* BvTheory::eval_term_rec_uncached(Term* t, const LetEnv& env) {
         for (Term* p : ps) vals.push_back(eval_term_rec(p, env));
         for (size_t i = 0; i < vals.size(); ++i) for (size_t j = i + 1; j < vals.size(); ++j) if (values_equal_ext(vals[i], vals[j])) return th_.false_term();
         return th_.true_term();
+    }
+    if (pb::is_pb_op(name)) {
+        std::vector<uint8_t> vals;
+        vals.reserve(ps.size());
+        for (Term* p : ps) vals.push_back(eval_term_rec(p, env) == th_.true_term() ? 1u : 0u);
+        return pb::eval_pb(name, fn->indices(), vals) ? th_.true_term() : th_.false_term();
     }
     if (name == smtlib::SELECT && ps.size() == 2) return eval_array_select(eval_term_rec(ps[0], env), eval_term_rec(ps[1], env));
     if (name == smtlib::STORE && ps.size() == 3) {

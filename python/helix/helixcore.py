@@ -334,6 +334,16 @@ def _bind_signatures(library):
     library.Helix_mk_eq.argtypes = [ContextObj, Ast, Ast]
     library.Helix_mk_distinct.restype = Ast
     library.Helix_mk_distinct.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast)]
+    library.Helix_mk_atmost.restype = Ast
+    library.Helix_mk_atmost.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.c_uint]
+    library.Helix_mk_atleast.restype = Ast
+    library.Helix_mk_atleast.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.c_uint]
+    library.Helix_mk_pble.restype = Ast
+    library.Helix_mk_pble.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    library.Helix_mk_pbge.restype = Ast
+    library.Helix_mk_pbge.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    library.Helix_mk_pbeq.restype = Ast
+    library.Helix_mk_pbeq.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.POINTER(ctypes.c_int), ctypes.c_int]
     library.Helix_mk_not.restype = Ast
     library.Helix_mk_not.argtypes = [ContextObj, Ast]
     library.Helix_mk_ite.restype = Ast
@@ -656,6 +666,8 @@ def _bind_signatures(library):
     library.Helix_solver_get_unsat_core.argtypes = [ContextObj, SolverObj]
     library.Helix_solver_get_unsat_assumptions.restype = AstVectorObj
     library.Helix_solver_get_unsat_assumptions.argtypes = [ContextObj, SolverObj]
+    library.Helix_solver_register_on_clause.restype = None
+    library.Helix_solver_register_on_clause.argtypes = [ContextObj, SolverObj, ctypes.c_void_p, ctypes.c_void_p]
     library.Helix_solver_get_interpolants.restype = AstVectorObj
     library.Helix_solver_get_interpolants.argtypes = [ContextObj, SolverObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.POINTER(ctypes.c_int)]
     library.Helix_solver_get_reason_unknown.restype = ctypes.c_char_p
@@ -1474,6 +1486,31 @@ def Helix_mk_distinct(a0, a1, a2):
     _check_error(a0)
     return r
 
+def Helix_mk_atmost(a0, a1, a2, a3):
+    r = _lib.Helix_mk_atmost(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_atleast(a0, a1, a2, a3):
+    r = _lib.Helix_mk_atleast(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_pble(a0, a1, a2, a3, a4):
+    r = _lib.Helix_mk_pble(a0, a1, a2, a3, a4)
+    _check_error(a0)
+    return r
+
+def Helix_mk_pbge(a0, a1, a2, a3, a4):
+    r = _lib.Helix_mk_pbge(a0, a1, a2, a3, a4)
+    _check_error(a0)
+    return r
+
+def Helix_mk_pbeq(a0, a1, a2, a3, a4):
+    r = _lib.Helix_mk_pbeq(a0, a1, a2, a3, a4)
+    _check_error(a0)
+    return r
+
 def Helix_mk_not(a0, a1):
     r = _lib.Helix_mk_not(a0, a1)
     _check_error(a0)
@@ -2264,6 +2301,13 @@ def Helix_solver_get_unsat_assumptions(a0, a1):
     r = _lib.Helix_solver_get_unsat_assumptions(a0, a1)
     _check_error(a0)
     return r
+
+ON_CLAUSE_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, Ast, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint), AstVectorObj)
+
+def Helix_solver_register_on_clause(a0, a1, a2, a3):
+    cb = ctypes.cast(a3, ctypes.c_void_p) if a3 is not None else None
+    _lib.Helix_solver_register_on_clause(a0, a1, a2, cb)
+    _check_error(a0)
 
 def Helix_solver_get_interpolants(a0, a1, a2, a3, a4):
     r = _lib.Helix_solver_get_interpolants(a0, a1, a2, a3, a4)

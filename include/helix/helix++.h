@@ -1522,6 +1522,10 @@ public:
     model get_model() const { model m(ctx(), Helix_solver_get_model(ctx(), s_)); check_error(); return m; }
     expr proof() const { expr p(ctx(), Helix_solver_get_proof(ctx(), s_)); check_error(); return p; }
     std::string proof_string() const { std::string r = Helix_solver_get_proof_string(ctx(), s_); check_error(); return r; }
+    void register_on_clause(void* user_ctx, Helix_on_clause_eh eh) {
+        Helix_solver_register_on_clause(ctx(), s_, user_ctx, eh);
+        check_error();
+    }
     expr_vector unsat_core() const { expr_vector r(ctx(), Helix_solver_get_unsat_core(ctx(), s_)); check_error(); return r; }
     expr_vector unsat_assumptions() const { expr_vector r(ctx(), Helix_solver_get_unsat_assumptions(ctx(), s_)); check_error(); return r; }
     expr_vector interpolants(const expr_vector& partitions, const std::vector<int>& start_of_subtree) const {
@@ -2607,19 +2611,53 @@ inline expr pb_sum(const expr_vector& es, const int* coeffs) {
 } // namespace detail
 
 inline expr pble(const expr_vector& es, const int* coeffs, int bound) {
-    return detail::pb_sum(es, coeffs) <= bound;
+    std::vector<Helix_ast> raw;
+    raw.reserve(es.size());
+    for (unsigned i = 0; i < es.size(); ++i) raw.push_back(es[i]);
+    Helix_ast r = Helix_mk_pble(es.ctx(), static_cast<unsigned>(raw.size()), raw.data(), coeffs, bound);
+    es.check_error();
+    return expr(es.ctx(), r);
 }
 inline expr pbge(const expr_vector& es, const int* coeffs, int bound) {
-    return detail::pb_sum(es, coeffs) >= bound;
+    std::vector<Helix_ast> raw;
+    raw.reserve(es.size());
+    for (unsigned i = 0; i < es.size(); ++i) raw.push_back(es[i]);
+    Helix_ast r = Helix_mk_pbge(es.ctx(), static_cast<unsigned>(raw.size()), raw.data(), coeffs, bound);
+    es.check_error();
+    return expr(es.ctx(), r);
 }
 inline expr pbeq(const expr_vector& es, const int* coeffs, int bound) {
-    return detail::pb_sum(es, coeffs) == bound;
+    std::vector<Helix_ast> raw;
+    raw.reserve(es.size());
+    for (unsigned i = 0; i < es.size(); ++i) raw.push_back(es[i]);
+    Helix_ast r = Helix_mk_pbeq(es.ctx(), static_cast<unsigned>(raw.size()), raw.data(), coeffs, bound);
+    es.check_error();
+    return expr(es.ctx(), r);
+}
+inline expr pble(const expr_vector& es, const std::vector<int>& coeffs, int bound) {
+    return pble(es, coeffs.data(), bound);
+}
+inline expr pbge(const expr_vector& es, const std::vector<int>& coeffs, int bound) {
+    return pbge(es, coeffs.data(), bound);
+}
+inline expr pbeq(const expr_vector& es, const std::vector<int>& coeffs, int bound) {
+    return pbeq(es, coeffs.data(), bound);
 }
 inline expr atmost(const expr_vector& es, unsigned bound) {
-    return detail::pb_sum(es, nullptr) <= bound;
+    std::vector<Helix_ast> raw;
+    raw.reserve(es.size());
+    for (unsigned i = 0; i < es.size(); ++i) raw.push_back(es[i]);
+    Helix_ast r = Helix_mk_atmost(es.ctx(), static_cast<unsigned>(raw.size()), raw.data(), bound);
+    es.check_error();
+    return expr(es.ctx(), r);
 }
 inline expr atleast(const expr_vector& es, unsigned bound) {
-    return detail::pb_sum(es, nullptr) >= bound;
+    std::vector<Helix_ast> raw;
+    raw.reserve(es.size());
+    for (unsigned i = 0; i < es.size(); ++i) raw.push_back(es[i]);
+    Helix_ast r = Helix_mk_atleast(es.ctx(), static_cast<unsigned>(raw.size()), raw.data(), bound);
+    es.check_error();
+    return expr(es.ctx(), r);
 }
 
 // Arithmetic helpers

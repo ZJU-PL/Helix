@@ -46,6 +46,7 @@ void OptionMap::init_defaults() {
     proof_check_mode_ = false;
     interpolant_check_mode_ = false;
     unsat_core_check_mode_ = false;
+    core_minimize_ = false;
     unsat_assumptions_check_mode_ = false;
     simplify_interpolants_ = false;
     simplify_repeatedly_ = true;
@@ -123,6 +124,7 @@ bool OptionMap::has_option(std::string_view key) const {
            key == smtlib::SIMPLIFY_INTERPOLANTS ||
            key == smtlib::PRODUCE_UNSAT_CORES ||
            key == smtlib::UNSAT_CORE_CHECK_MODE ||
+           key == smtlib::CORE_MINIMIZE ||
            key == smtlib::PRODUCE_UNSAT_ASSUMPTIONS ||
            key == smtlib::UNSAT_ASSUMPTIONS_CHECK_MODE ||
            key == smtlib::CHECK_TYPE ||
@@ -236,6 +238,7 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     if (key == smtlib::SIMPLIFY_INTERPOLANTS) { simplify_interpolants_ = as_bool(); return; }
     if (key == smtlib::PRODUCE_UNSAT_CORES) { produce_unsat_cores_ = as_bool(); return; }
     if (key == smtlib::UNSAT_CORE_CHECK_MODE) { unsat_core_check_mode_ = as_bool(); return; }
+    if (key == smtlib::CORE_MINIMIZE) { core_minimize_ = as_bool(); return; }
     if (key == smtlib::PRODUCE_UNSAT_ASSUMPTIONS) { produce_unsat_assumptions_ = as_bool(); return; }
     if (key == smtlib::UNSAT_ASSUMPTIONS_CHECK_MODE) { unsat_assumptions_check_mode_ = as_bool(); return; }
     if (key == smtlib::EPR) { epr_mode_ = as_bool(); return; }
@@ -395,6 +398,7 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == smtlib::SIMPLIFY_INTERPOLANTS) return simplify_interpolants_;
     if (key == smtlib::PRODUCE_UNSAT_CORES) return produce_unsat_cores_;
     if (key == smtlib::UNSAT_CORE_CHECK_MODE) return unsat_core_check_mode_;
+    if (key == smtlib::CORE_MINIMIZE) return core_minimize_;
     if (key == smtlib::PRODUCE_UNSAT_ASSUMPTIONS) return produce_unsat_assumptions_;
     if (key == smtlib::UNSAT_ASSUMPTIONS_CHECK_MODE) return unsat_assumptions_check_mode_;
     if (key == smtlib::EPR) return epr_mode_;
