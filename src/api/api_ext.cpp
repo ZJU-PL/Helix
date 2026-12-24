@@ -7,6 +7,7 @@
 #include "logic/bigint.hpp"
 #include "logic/rational.hpp"
 #include "logic/term_utils.hpp"
+#include "model/mbp/lra_qe.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -1301,6 +1302,14 @@ Helix_ast HELIX_API Helix_qe_lite(Helix_context c, Helix_ast_vector vars, Helix_
                 progress = true;
             }
         }
+        // Run exact linear real arithmetic elimination (NNF + Gaussian + Fourier-Motzkin)
+        // on any remaining Real variables.
+        Term* cur = mk_and_n(th, conj);
+        if (!remaining.empty()) {
+            std::vector<Term*> next_rem;
+            cur = mbp::eliminate_lra_exists_consts(th, cur, remaining, next_rem);
+            remaining = std::move(next_rem);
+        }
         // Update `vars` in place with the variables that could not be eliminated.
         std::vector<ast_ref*> keep;
         for (ast_ref* ar : vv->items) {
@@ -1308,7 +1317,7 @@ Helix_ast HELIX_API Helix_qe_lite(Helix_context c, Helix_ast_vector vars, Helix_
             else if (ctx->user_ref_count()) ar->dec_ref();
         }
         vv->items = std::move(keep);
-        return wrap(ctx, mk_and_n(th, conj));
+        return wrap(ctx, cur);
     HELIX_API_CATCH(c, nullptr)
 }
 

@@ -271,6 +271,7 @@ Helix_ast_vector HELIX_API Helix_parse_smtlib2_string(Helix_context c, Helix_str
         tmp.set_option(":produce-assertions", true);
         std::ostringstream out;
         SMTLIB2Parser parser(tmp, tmp.options(), out);
+        parser.set_ignore_check(true);
         int rc = parser.parse_string(str, "<api-string>");
         if (rc != 0) {
             ctx->set_error(HELIX_PARSER_ERROR, "failed to parse SMT-LIB2 string");
@@ -347,6 +348,7 @@ Helix_ast_vector HELIX_API Helix_parse_smtlib2_string_with_decls(
 
         std::ostringstream out;
         SMTLIB2Parser parser(tmp, tmp.options(), out);
+        parser.set_ignore_check(true);
         int rc = parser.parse_string(str, "<api-string>");
         if (rc != 0) {
             ctx->set_error(HELIX_PARSER_ERROR, "failed to parse SMT-LIB2 string");
@@ -433,6 +435,7 @@ Helix_ast_vector HELIX_API Helix_parser_context_from_string(Helix_context c, Hel
         size_t prev_count = pcr->solver->get_assertions().size();
         std::ostringstream out;
         SMTLIB2Parser parser(*pcr->solver, pcr->solver->options(), out);
+        parser.set_ignore_check(true);
         int rc = parser.parse_string(s, "<parser-context>");
         if (rc != 0) {
             ctx->set_error(HELIX_PARSER_ERROR, "failed to parse SMT-LIB2 string");
@@ -1139,35 +1142,56 @@ void HELIX_API Helix_solver_from_string(Helix_context c, Helix_solver s, Helix_s
                 if (e.value && !e.value->is_intern()) { pristine = false; break; }
             }
         }
+        struct SavedOpts {
+            int64_t timeout = 0;
+            int64_t rlimit = 0;
+            int64_t seed = 0;
+            bool proofs = false;
+            bool cores = false;
+            bool interps = false;
+            bool partial = false;
+            bool mcheck = false;
+            std::string sat;
+            std::string profile;
+        };
+        auto capture_opts = [](const OptionMap& prev) -> SavedOpts {
+            return SavedOpts{
+                prev.timeout_ms(),
+                prev.resource_limit(),
+                prev.random_seed(),
+                prev.produce_proofs(),
+                prev.produce_unsat_cores(),
+                prev.produce_interpolants(),
+                prev.models_partial(),
+                prev.model_check_mode(),
+                prev.sat_solver(),
+                prev.sat_profile(),
+            };
+        };
+        auto restore_opts = [&](HelixSolver& target, const SavedOpts& so) {
+            target.set_option(":print-success", false);
+            target.set_option(":produce-models", true);
+            target.set_option(":produce-assertions", true);
+            target.set_option(":produce-unsat-assumptions", true);
+            ctx->apply_config_to(target);
+            if (so.timeout > 0) target.set_option(":timeout", so.timeout);
+            if (so.rlimit > 0) target.set_option(":reproducible-resource-limit", so.rlimit);
+            if (so.seed != 0) target.set_option(":random-seed", so.seed);
+            if (so.proofs) target.set_option(":produce-proofs", true);
+            if (so.cores) target.set_option(":produce-unsat-cores", true);
+            if (so.interps) target.set_option(":produce-interpolants", true);
+            if (so.partial) target.set_option(":models-partial", true);
+            if (so.mcheck) target.set_option(":model-check-mode", true);
+            if (!so.sat.empty()) target.set_option(":sat-solver", so.sat);
+            if (!so.profile.empty()) target.set_option(":sat-profile", so.profile);
+        };
+        const SavedOpts saved_opts = capture_opts(sr->solver->options());
         if (pristine) {
-            OptionMap& prev = sr->solver->options();
-            const int64_t saved_timeout = prev.timeout_ms();
-            const int64_t saved_rlimit = prev.resource_limit();
-            const int64_t saved_seed = prev.random_seed();
-            const bool saved_proofs = prev.produce_proofs();
-            const bool saved_cores = prev.produce_unsat_cores();
-            const bool saved_interps = prev.produce_interpolants();
-            const bool saved_partial = prev.models_partial();
-            const bool saved_mcheck = prev.model_check_mode();
-            const std::string saved_sat = prev.sat_solver();
-            const std::string saved_profile = prev.sat_profile();
             sr->solver->reset();
-            sr->solver->set_option(":print-success", false);
-            sr->solver->set_option(":produce-models", true);
-            sr->solver->set_option(":produce-assertions", true);
-            sr->solver->set_option(":produce-unsat-assumptions", true);
-            ctx->apply_config_to(*sr->solver);
-            if (saved_timeout > 0) sr->solver->set_option(":timeout", saved_timeout);
-            if (saved_rlimit > 0) sr->solver->set_option(":reproducible-resource-limit", saved_rlimit);
-            if (saved_seed != 0) sr->solver->set_option(":random-seed", saved_seed);
-            if (saved_proofs) sr->solver->set_option(":produce-proofs", true);
-            if (saved_cores) sr->solver->set_option(":produce-unsat-cores", true);
-            if (saved_interps) sr->solver->set_option(":produce-interpolants", true);
-            if (saved_partial) sr->solver->set_option(":models-partial", true);
-            if (saved_mcheck) sr->solver->set_option(":model-check-mode", true);
-            if (!saved_sat.empty()) sr->solver->set_option(":sat-solver", saved_sat);
-            if (!saved_profile.empty()) sr->solver->set_option(":sat-profile", saved_profile);
+            restore_opts(*sr->solver, saved_opts);
         }
+        const uint32_t base_level = sr->solver->stack_level();
+        const size_t base_assert_count = sr->solver->get_assertions().size();
         std::ostringstream out;
         OptionMap& opts = sr->solver->options();
         bool prev_coe = opts.continue_on_error();
@@ -1178,6 +1202,44 @@ void HELIX_API Helix_solver_from_string(Helix_context c, Helix_solver s, Helix_s
         opts.set(":continue-on-error", prev_coe);
         if (!sr->solver->theory().has_logic()) {
             sr->solver->theory().set_logic(Logics::all_logic());
+        }
+        // Match Z3's Z3_solver_from_string: flatten any unclosed (push) scopes left by the
+        // script while keeping all surviving declarations and assertions at the entry scope level.
+        if (rc == 0 && sr->solver->stack_level() > base_level) {
+            if (base_level == 0 && sr->owns_solver) {
+                const SavedOpts post_opts = capture_opts(sr->solver->options());
+                auto flat = std::make_unique<HelixSolver>();
+                restore_opts(*flat, post_opts);
+                flat->theory().set_logic(sr->solver->theory().logic());
+                translator tr(sr->solver->theory(), flat->theory());
+                tr.clone_declarations();
+                for (Term* a : sr->solver->get_assertions()) {
+                    flat->assert_term(tr.translate_term(a));
+                }
+                sr->owned_solver = std::move(flat);
+                sr->solver = sr->owned_solver.get();
+            } else {
+                HelixSolver bridge;
+                bridge.theory().set_logic(sr->solver->theory().logic());
+                translator tr_out(sr->solver->theory(), bridge.theory());
+                tr_out.clone_declarations();
+                auto cur_asserts = sr->solver->get_assertions();
+                std::vector<Term*> added;
+                if (cur_asserts.size() >= base_assert_count) {
+                    added.reserve(cur_asserts.size() - base_assert_count);
+                    for (size_t i = base_assert_count; i < cur_asserts.size(); ++i) {
+                        added.push_back(tr_out.translate_term(cur_asserts[i]));
+                    }
+                }
+                sr->solver->pop(sr->solver->stack_level() - base_level);
+                const size_t after_pop = sr->solver->get_assertions().size();
+                const size_t skip = (after_pop >= base_assert_count) ? (after_pop - base_assert_count) : 0;
+                translator tr_in(bridge.theory(), sr->solver->theory());
+                tr_in.clone_declarations();
+                for (size_t i = skip; i < added.size(); ++i) {
+                    sr->solver->assert_term(tr_in.translate_term(added[i]));
+                }
+            }
         }
         if (rc != 0) {
             std::string detail = out.str();

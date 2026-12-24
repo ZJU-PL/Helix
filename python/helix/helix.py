@@ -4258,6 +4258,16 @@ def simplify_param_descrs(ctx=None):
     return ParamDescrsRef(Helix_simplify_get_param_descrs(ctx.ref()), ctx)
 
 
+def qelim(f, ctx=None):
+    """Eliminate linear real arithmetic quantifiers in `f` using `Tactic('qe')`."""
+    _hx_assert(is_expr(f), "Helix expression expected")
+    c = f.ctx if ctx is None else _get_ctx(ctx)
+    g = Goal(ctx=c)
+    g.add(f)
+    res = Tactic("qe", ctx=c)(g)
+    return res.as_expr()
+
+
 def help_simplify(ctx=None):
     print(simplify_param_descrs(ctx))
 

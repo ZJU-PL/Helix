@@ -61,6 +61,7 @@ add_library(helix_core STATIC
     theory/quant/ematching.cpp
     theory/quant/quantifier_theory.cpp
     # model
+    model/mbp/lra_qe.cpp
     model/mbp/mbp.cpp
     model/model.cpp
     # exists_forall

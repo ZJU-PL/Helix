@@ -385,6 +385,39 @@ public:
 
     uint32_t next_fresh_id() noexcept { return fresh_ctr_++; }
 
+    // Same-name, different-sort API declarations (Z3Py parity) mapped to unique internal
+    // FunctionSymbol names so SMT-LIB2 export remains unambiguous and valid.
+    FunctionSymbol* find_fun_overload(const std::string& logical_name,
+                                      std::span<Sort* const> param_sorts,
+                                      Sort* return_sort) const {
+        auto it = fun_overloads_.find(logical_name);
+        if (it == fun_overloads_.end()) return nullptr;
+        for (FunctionSymbol* f : it->second) {
+            if (f->num_params() != param_sorts.size()) continue;
+            if (!f->return_sort()->real_sort()->equals_sort(return_sort->real_sort())) continue;
+            bool ok = true;
+            for (size_t i = 0; i < param_sorts.size(); ++i) {
+                if (!f->param_sorts()[i]->real_sort()->equals_sort(param_sorts[i]->real_sort())) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return f;
+        }
+        return nullptr;
+    }
+    void register_fun_overload(const std::string& logical_name, FunctionSymbol* f, bool mangled) {
+        fun_overloads_[logical_name].push_back(f);
+        if (mangled) fun_display_names_[f] = logical_name;
+    }
+    std::string_view decl_display_name(const FunctionSymbol* f) const noexcept {
+        if (!f) return {};
+        if (auto it = fun_display_names_.find(f); it != fun_display_names_.end()) {
+            return it->second;
+        }
+        return f->name();
+    }
+
     // Recursive functions (Helix_mk_rec_func_decl / Helix_add_rec_def).
     rec_def& declare_rec(FunctionSymbol* f) { return rec_defs_[f]; }
     const rec_def* find_rec(FunctionSymbol* f) const {
@@ -441,6 +474,8 @@ private:
 
     std::unordered_map<uint64_t, TermVariable*> bound_var_cache_;
     std::unordered_map<TermVariable*, unsigned> bound_var_index_;
+    std::unordered_map<std::string, std::vector<FunctionSymbol*>> fun_overloads_;
+    std::unordered_map<const FunctionSymbol*, std::string> fun_display_names_;
 
     std::string string_buffer_;
     std::string error_msg_;

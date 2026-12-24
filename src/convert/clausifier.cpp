@@ -68,6 +68,35 @@ Term* strip_neg_local(Term* t, bool& out_neg) {
     return t;
 }
 
+bool term_has_bv_local(Term* root) {
+    if (!root) return false;
+    std::unordered_set<const Term*> vis;
+    std::vector<const Term*> stk{root};
+    while (!stk.empty()) {
+        const Term* t = stk.back();
+        stk.pop_back();
+        if (!t || !vis.insert(t).second) continue;
+        if (BvToIntUtils::sort_has_bv(t->sort())) return true;
+        if (t->is_annotated()) {
+            stk.push_back(t->as_annot()->subterm());
+        } else if (t->is_let()) {
+            for (Term* v : t->as_let()->values()) stk.push_back(v);
+            stk.push_back(t->as_let()->subterm());
+        } else if (t->is_quantified()) {
+            for (TermVariable* tv : t->as_quant()->variables()) {
+                if (BvToIntUtils::sort_has_bv(tv->sort())) return true;
+            }
+            stk.push_back(t->as_quant()->subformula());
+        } else if (t->is_application()) {
+            for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+        } else if (t->is_match()) {
+            stk.push_back(t->as_match()->data_term());
+            for (const auto& c : t->as_match()->cases()) stk.push_back(c.body);
+        }
+    }
+    return false;
+}
+
 bool is_int_affine_local(const SMTAffineTerm& t) {
     if (!t.constant().is_integral()) return false;
     for (const auto& ent : t.summands()) {
@@ -2719,7 +2748,7 @@ Literal Clausifier::get_literal(Term* f, bool need_pos, bool need_neg, const Sou
             return p;
         }
         saw_incomplete_ = true; // mark unless quantifier theory solves completely
-        if (th_.logic().is_bit_vector()) saw_nonquant_incomplete_ = true;
+        if (th_.logic().is_bit_vector() && term_has_bv_local(f)) saw_nonquant_incomplete_ = true;
         Literal p = get_or_create_proxy(f);
         if (lit_cache_.find(f) == lit_cache_.end()) {
             lit_cache_[f] = p;
@@ -2988,7 +3017,7 @@ void Clausifier::assert_worklist(Term* root, bool root_pos, const SourceAnnotati
                     continue;
                 }
                 saw_incomplete_ = true;
-                if (th_.logic().is_bit_vector()) saw_nonquant_incomplete_ = true;
+                if (th_.logic().is_bit_vector() && term_has_bv_local(f)) saw_nonquant_incomplete_ = true;
                 if (quant_) {
                     std::vector<std::vector<Term*>> pats;
                     if (pattern_map_) {
@@ -3224,7 +3253,7 @@ void Clausifier::assert_worklist(Term* root, bool root_pos, const SourceAnnotati
                 continue;
             }
             saw_incomplete_ = true;
-            if (th_.logic().is_bit_vector()) saw_nonquant_incomplete_ = true;
+            if (th_.logic().is_bit_vector() && term_has_bv_local(f)) saw_nonquant_incomplete_ = true;
             if (quant_) {
                 std::vector<std::vector<Term*>> pats;
                 if (pattern_map_) {

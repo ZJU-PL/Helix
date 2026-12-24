@@ -3,6 +3,7 @@
 
 #include "api/api_context.hpp"
 #include "logic/term_utils.hpp"
+#include "model/mbp/lra_qe.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -248,6 +249,7 @@ const NamedDesc kTactics[] = {
     {"skip", "do nothing tactic"},
     {"fail", "always fail tactic"},
     {"fail-if-undecided", "fail if goal is undecided"},
+    {"qe", "eliminate linear real arithmetic quantifiers"},
     {"smt", "apply the general Helix SMT solver"},
     {"sat", "decide the goal using Helix"},
     {"default", "default Helix strategy"},
@@ -395,6 +397,21 @@ TacticOut run_named_tactic(TacticExec& ex, const std::string& name, const goal_r
     }
     if (g.inconsistent) {
         push_goal(ctx, out.subgoals, clone_goal(ctx, g));
+        return out;
+    }
+
+    if (name == "qe") {
+        goal_ref* ng = clone_goal(ctx, g);
+        ng->formulas.clear();
+        ng->inconsistent = false;
+        ng->depth = g.depth + 1;
+        for (Term* f : g.formulas) {
+            bool changed = false;
+            Term* qf = mbp::eliminate_lra_quantifiers(ctx->theory(), f, changed);
+            ng->add(qf);
+            if (ng->inconsistent) break;
+        }
+        push_goal(ctx, out.subgoals, ng);
         return out;
     }
 

@@ -1047,7 +1047,20 @@ Helix_func_decl HELIX_API Helix_mk_func_decl(Helix_context c, Helix_symbol s,
         if (existing && existing->matches_signature(nm, {}, ps, rs)) {
             return of_fun_ref(ctx->wrap_fun(existing));
         }
+        if (existing) {
+            if (FunctionSymbol* ov = ctx->find_fun_overload(nm, ps, rs)) {
+                return of_fun_ref(ctx->wrap_fun(ov));
+            }
+            std::string mangled;
+            do {
+                mangled = nm + "!" + std::to_string(ctx->next_fresh_id());
+            } while (th.lookup_declared_fun(mangled));
+            FunctionSymbol* f = th.declare_fun(mangled, ps, rs);
+            ctx->register_fun_overload(nm, f, true);
+            return of_fun_ref(ctx->wrap_fun(f));
+        }
         FunctionSymbol* f = th.declare_fun(nm, ps, rs);
+        ctx->register_fun_overload(nm, f, false);
         return of_fun_ref(ctx->wrap_fun(f));
     HELIX_API_CATCH(c, nullptr)
 }
@@ -1135,7 +1148,8 @@ Helix_symbol HELIX_API Helix_get_decl_name(Helix_context c, Helix_func_decl d) {
     FunctionSymbol* f = get_fun(c, d);
     if (!f) return nullptr;
     HELIX_API_TRY
-        return of_sym(to_ctx(c)->mk_string_symbol(f->name()));
+        auto* ctx = to_ctx(c);
+        return of_sym(ctx->mk_string_symbol(ctx->decl_display_name(f)));
     HELIX_API_CATCH(c, nullptr)
 }
 

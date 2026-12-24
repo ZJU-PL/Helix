@@ -7,6 +7,7 @@
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
+#include "model/mbp/lra_qe.hpp"
 #include "proof/model_prover.hpp"
 #include "proof/alethe_proof.hpp"
 #include "proof/proof_engine.hpp"
@@ -901,6 +902,65 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             return LBool::UNKNOWN;
         }
         ef_solver_->reset();
+    }
+
+    // Exact LRA quantifier elimination (handles nested/alternating ForAll/Exists in LRA/ALL).
+    // Safe even when :produce-unsat-assumptions is enabled as long as no assumptions are passed.
+    if (stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
+        !options_.produce_proofs() && !options_.proof_check_mode() &&
+        !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
+        options_.effective_proof_mode() == ProofMode::NONE) {
+        bool has_any_quant = false;
+        for (Term* a : assertions_) {
+            std::unordered_set<const Term*> vis;
+            std::vector<const Term*> stk{a};
+            while (!stk.empty() && !has_any_quant) {
+                const Term* t = stk.back();
+                stk.pop_back();
+                if (!t || !vis.insert(t).second) continue;
+                if (t->is_quantified()) { has_any_quant = true; break; }
+                if (t->is_annotated()) stk.push_back(t->as_annot()->subterm());
+                else if (t->is_let()) {
+                    for (Term* v : t->as_let()->values()) stk.push_back(v);
+                    stk.push_back(t->as_let()->subterm());
+                } else if (t->is_application()) {
+                    for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+                }
+            }
+            if (has_any_quant) break;
+        }
+        if (has_any_quant) {
+            bool any_changed = false;
+            bool any_false = false;
+            std::vector<Term*> qf_assertions;
+            qf_assertions.reserve(assertions_.size());
+            for (Term* a : assertions_) {
+                bool ch = false;
+                Term* qf = mbp::eliminate_lra_quantifiers(theory_, a, ch);
+                if (ch) any_changed = true;
+                if (qf == theory_.false_term()) { any_false = true; break; }
+                if (qf != theory_.true_term()) qf_assertions.push_back(qf);
+            }
+            if (any_false) {
+                last_result_ = LBool::UNSAT;
+                return LBool::UNSAT;
+            }
+            if (any_changed) {
+                auto saved_a = assertions_;
+                auto saved_n = assertion_names_;
+                auto saved_na = named_assertions_;
+                init_engine();
+                assertions_ = std::move(saved_a);
+                assertion_names_ = std::move(saved_n);
+                named_assertions_ = std::move(saved_na);
+                core_deferred_ = false;
+                core_preproc_applied_ = true;
+                for (Term* qf : qf_assertions) {
+                    const SourceAnnotation* src = engine_->own_annotation<SourceAnnotation>("", qf);
+                    clausifier_->add_formula(qf, src);
+                }
+            }
+        }
     }
 
     // SAT-only fast path: bounded QF_NIA -> QF_BV under-approximation with exact BigInt verification.

@@ -805,6 +805,127 @@ class TestContainersParsingPrinterAndUtils(unittest.TestCase):
         sb29.add(f29(g29(cs29[0])) == g29(cs29[0]))
         self.assertNotEqual(sb29.check(), hx.unsat)
 
+    def test_pysmt_parity_all_lra_qe_and_overloads(self):
+        # 1. Pure LRA quantified formula behaves consistently across LRA, ALL, and default Solver().
+        for lg in ("LRA", "ALL", None):
+            c = hx.Context()
+            x, y, z = hx.Reals("x y z", c)
+            f = hx.ForAll([x], hx.Or(x < hx.RealVal(5.0, c), (x + y + z) >= hx.Q(17, 2, c)))
+            s = hx.Solver(ctx=c) if lg is None else hx.SolverFor(lg, ctx=c)
+            s.set(timeout=5000)
+            s.add(f)
+            self.assertEqual(s.check(), hx.sat, f"logic={lg}")
+            m = s.model()
+            self.assertGreaterEqual(m.eval(y, True).as_fraction() + m.eval(z, True).as_fraction(), hx.Q(17, 2, c).as_fraction() - 5)
+
+        # 2. LRA QE via qe_lite, Tactic('qe'), qelim(), and alternating ForAll-Exists solving.
+        c = hx.Context()
+        x, y, z = hx.Reals("x y z", c)
+        rect = hx.And(x >= 0, x <= 5, y >= 0, y <= 10)
+        f1 = hx.ForAll([x], hx.Exists([y], rect))
+        f2 = hx.ForAll([x], hx.Exists([y], hx.Implies(hx.And(x >= 0, x <= 4), rect)))
+        f3 = hx.Exists([x, y], hx.And(rect, z == x + y))
+        f_comb = hx.ForAll([x], hx.Or(x < 5, (x + y + z) >= hx.Q(17, 2, c)))
+
+        self.assertIn("qe", hx.tactics(c))
+        self.assertTrue(hx.is_false(hx.qelim(f1, c)))
+        self.assertTrue(hx.is_true(hx.qelim(f2, c)))
+        qe_f3 = hx.qelim(f3, c)
+        sv = hx.SolverFor("QF_LRA", ctx=c)
+        sv.add(qe_f3 != hx.And(z >= 0, z <= 15))
+        self.assertEqual(sv.check(), hx.unsat)
+        qe_comb = hx.qelim(f_comb, c)
+        sv2 = hx.SolverFor("QF_LRA", ctx=c)
+        sv2.add(qe_comb != (y + z >= hx.Q(7, 2, c)))
+        self.assertEqual(sv2.check(), hx.unsat)
+
+        elim, rem = hx.qe_lite([x, y], hx.And(rect, z == x + y))
+        self.assertEqual(len(rem), 0)
+        sv3 = hx.SolverFor("QF_LRA", ctx=c)
+        sv3.add(elim != hx.And(z >= 0, z <= 15))
+        self.assertEqual(sv3.check(), hx.unsat)
+
+        for lg in ("LRA", "ALL", None):
+            s1 = hx.Solver(ctx=c) if lg is None else hx.SolverFor(lg, ctx=c)
+            s1.add(f1)
+            self.assertEqual(s1.check(), hx.unsat, f"f1 logic={lg}")
+            s2 = hx.Solver(ctx=c) if lg is None else hx.SolverFor(lg, ctx=c)
+            s2.add(f2)
+            self.assertEqual(s2.check(), hx.sat, f"f2 logic={lg}")
+            s3 = hx.Solver(ctx=c) if lg is None else hx.SolverFor(lg, ctx=c)
+            s3.add(f3, z == 7)
+            self.assertEqual(s3.check(), hx.sat, f"f3&7 logic={lg}")
+            s4 = hx.Solver(ctx=c) if lg is None else hx.SolverFor(lg, ctx=c)
+            s4.add(f3, z == 16)
+            self.assertEqual(s4.check(), hx.unsat, f"f3&16 logic={lg}")
+
+        # 3. Same-name, different-sort declarations in a single Context (Z3Py parity) + valid SMT2 roundtrip.
+        co = hx.Context()
+        a_i = hx.Int("dup_x", co)
+        a_i2 = hx.Int("dup_x", co)
+        b_bv = hx.BitVec("dup_x", 8, co)
+        b_bv2 = hx.BitVec("dup_x", 8, co)
+        self.assertTrue(hx.eq(a_i, a_i2))
+        self.assertTrue(hx.eq(b_bv, b_bv2))
+        self.assertFalse(hx.eq(a_i.decl(), b_bv.decl()))
+        self.assertEqual(a_i.decl().name(), "dup_x")
+        self.assertEqual(b_bv.decl().name(), "dup_x")
+
+        f_ii = hx.Function("ov_f", hx.IntSort(co), hx.IntSort(co))
+        f_bi = hx.Function("ov_f", hx.BoolSort(co), hx.IntSort(co))
+        f_ii2 = hx.Function("ov_f", hx.IntSort(co), hx.IntSort(co))
+        self.assertTrue(hx.eq(f_ii, f_ii2))
+        self.assertFalse(hx.eq(f_ii, f_bi))
+        self.assertEqual(f_bi.name(), "ov_f")
+
+        so = hx.Solver(ctx=co)
+        so.add(a_i == 11, b_bv == 22, f_ii(3) == 100, f_bi(True) == 200)
+        self.assertEqual(so.check(), hx.sat)
+        mo = so.model()
+        self.assertEqual(mo[a_i].as_long(), 11)
+        self.assertEqual(mo[b_bv].as_long(), 22)
+        self.assertEqual(mo.eval(f_ii(3), True).as_long(), 100)
+        self.assertEqual(mo.eval(f_bi(True), True).as_long(), 200)
+
+        co_rt = hx.Context()
+        so_rt = hx.Solver(ctx=co_rt)
+        so_rt.from_string(so.to_smt2())
+        self.assertEqual(so_rt.check(), hx.sat)
+
+        # SMT-LIB2 parser stays strict on duplicate declarations in one script.
+        cs = hx.Context()
+        with self.assertRaises(hx.HelixException):
+            hx.parse_smt2_string("(declare-const d Int)(declare-const d (_ BitVec 8))", ctx=cs)
+
+        # parse_smt2_string / with_decls / ParserContext.from_string ignore (check-sat)/(get-model)/(exit).
+        cp = hx.Context()
+        script_chk = "(declare-const zc Int)(assert (= zc 7))(check-sat)(get-model)(exit)"
+        self.assertEqual(len(hx.parse_smt2_string(script_chk, ctx=cp)), 1)
+        zk = hx.Int("zk", cp)
+        self.assertEqual(len(hx.parse_smt2_string("(assert (= zk 8))(check-sat)(get-model)(exit)", decls={"zk": zk}, ctx=cp)), 1)
+        pc = hx.ParserContext(cp)
+        pc.add_decl(zk)
+        self.assertEqual(len(pc.from_string("(assert (= zk 9))(check-sat)(get-model)(exit)")), 1)
+
+        # Solver.from_string flattens unclosed (push) scopes to match Z3.
+        su = hx.Solver(ctx=cp)
+        su.from_string("(declare-const a Int)(assert (> a 0))(push)(declare-const b Int)(assert (< b 0))(push)(assert (= a b))")
+        self.assertEqual(su.num_scopes(), 0)
+        self.assertEqual(len(su.assertions()), 3)
+        self.assertEqual(su.check(), hx.unsat)
+
+        su2 = hx.Solver(ctx=cp)
+        x_p = hx.Int("x_p", cp)
+        su2.add(x_p > 0)
+        su2.push()
+        su2.from_string("(assert (< x_p 10))(push)(declare-const y_p Int)(assert (= y_p x_p))")
+        self.assertEqual(su2.num_scopes(), 1)
+        self.assertEqual(len(su2.assertions()), 3)
+        self.assertEqual(su2.check(), hx.sat)
+        su2.pop()
+        self.assertEqual(su2.num_scopes(), 0)
+        self.assertEqual(len(su2.assertions()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
