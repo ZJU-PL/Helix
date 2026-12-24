@@ -10,6 +10,7 @@
 #include "logic/term.hpp"
 #include "logic/theory.hpp"
 #include "option/option_map.hpp"
+#include "opt/opt_context.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "util/logger.hpp"
 
@@ -289,6 +290,12 @@ struct probe_ref final : public object {
     explicit probe_ref(context& c, probe_ptr n) : object(c), node(std::move(n)) {}
 };
 
+struct optimize_ref final : public object {
+    std::unique_ptr<opt::OptContext> opt;
+    explicit optimize_ref(context& c, Theory& th)
+        : object(c), opt(std::make_unique<opt::OptContext>(th)) {}
+};
+
 // Recursive function definition registered with Helix_add_rec_def (ctx terms).
 struct rec_def {
     bool defined = false;
@@ -549,7 +556,9 @@ inline Helix_apply_result of_ar(apply_result_ref* r) noexcept { return reinterpr
 inline tactic_ref* to_tactic(Helix_tactic t) noexcept { return reinterpret_cast<tactic_ref*>(t); }
 inline Helix_tactic of_tactic(tactic_ref* t) noexcept { return reinterpret_cast<Helix_tactic>(t); }
 inline probe_ref* to_probe(Helix_probe p) noexcept { return reinterpret_cast<probe_ref*>(p); }
-inline Helix_probe of_probe(probe_ref* p) noexcept { return reinterpret_cast<Helix_probe>(p); }
+inline Helix_probe of_probe(probe_ref* p) noexcept { return reinterpret_cast<probe_ref*>(p) ? reinterpret_cast<Helix_probe>(p) : nullptr; }
+inline optimize_ref* to_opt(Helix_optimize o) noexcept { return reinterpret_cast<optimize_ref*>(o); }
+inline Helix_optimize of_opt(optimize_ref* o) noexcept { return reinterpret_cast<Helix_optimize>(o); }
 
 // ---------------------------------------------------------------------------
 // Cross-module helpers (defined in api_solver.cpp / api_ext.cpp / api_tactic.cpp)

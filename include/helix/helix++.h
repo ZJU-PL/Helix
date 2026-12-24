@@ -68,6 +68,7 @@ class model;
 class parameter;
 class stats;
 class solver;
+class optimize;
 class goal;
 class apply_result;
 class tactic;
@@ -1684,6 +1685,116 @@ public:
     cube_generator cubes(expr_vector& vars) { return cube_generator(*this, vars); }
 
     friend std::ostream& operator<<(std::ostream& out, const solver& s) { return out << s.to_smt2(); }
+};
+
+class optimize : public object {
+    Helix_optimize o_ = nullptr;
+    void init(Helix_optimize o) {
+        o_ = o;
+        if (o_) Helix_optimize_inc_ref(ctx(), o_);
+    }
+public:
+    struct translate_tag {};
+    class handle {
+        unsigned h_ = 0;
+    public:
+        explicit handle(unsigned h = 0) noexcept : h_(h) {}
+        unsigned value() const noexcept { return h_; }
+        operator unsigned() const noexcept { return h_; }
+    };
+
+    explicit optimize(context& c) : object(c) {
+        init(Helix_mk_optimize(c));
+        check_error();
+    }
+    optimize(const optimize& o) : object(o) { init(o.o_); }
+    optimize(const optimize& src, translate_tag, context& dst) : object(dst) {
+        init(Helix_optimize_translate(src.ctx(), src.o_, dst));
+        dst.check_error();
+    }
+    optimize(context& c, Helix_optimize o) : object(c) { init(o); }
+    ~optimize() override { if (o_) Helix_optimize_dec_ref(ctx(), o_); }
+    optimize& operator=(const optimize& o) {
+        if (this != &o) {
+            if (o.o_) Helix_optimize_inc_ref(o.ctx(), o.o_);
+            if (o_) Helix_optimize_dec_ref(ctx(), o_);
+            ctx_ = o.ctx_;
+            o_ = o.o_;
+        }
+        return *this;
+    }
+    operator Helix_optimize() const noexcept { return o_; }
+
+    void set(const params& p) { Helix_optimize_set_params(ctx(), o_, p); check_error(); }
+    void push() { Helix_optimize_push(ctx(), o_); check_error(); }
+    void pop() { Helix_optimize_pop(ctx(), o_); check_error(); }
+    void add(const expr& e) { Helix_optimize_assert(ctx(), o_, e); check_error(); }
+    void add(const expr& e, const expr& p) { Helix_optimize_assert_and_track(ctx(), o_, e, p); check_error(); }
+    handle add_soft(const expr& e, unsigned weight = 1) {
+        std::string w = std::to_string(weight);
+        handle h(Helix_optimize_assert_soft(ctx(), o_, e, w.c_str(), nullptr));
+        check_error();
+        return h;
+    }
+    handle add_soft(const expr& e, const char* weight, const char* id = nullptr) {
+        Helix_symbol sym = id ? Helix_mk_string_symbol(ctx(), id) : nullptr;
+        handle h(Helix_optimize_assert_soft(ctx(), o_, e, weight, sym));
+        check_error();
+        return h;
+    }
+    handle maximize(const expr& e) {
+        handle h(Helix_optimize_maximize(ctx(), o_, e));
+        check_error();
+        return h;
+    }
+    handle minimize(const expr& e) {
+        handle h(Helix_optimize_minimize(ctx(), o_, e));
+        check_error();
+        return h;
+    }
+    check_result check() {
+        Helix_lbool r = Helix_optimize_check(ctx(), o_, 0, nullptr);
+        check_error();
+        return static_cast<check_result>(r);
+    }
+    check_result check(const expr_vector& assumptions) {
+        std::vector<Helix_ast> raw;
+        raw.reserve(assumptions.size());
+        for (unsigned i = 0; i < assumptions.size(); ++i) raw.push_back(assumptions[i]);
+        Helix_lbool r = Helix_optimize_check(ctx(), o_, static_cast<unsigned>(raw.size()), raw.data());
+        check_error();
+        return static_cast<check_result>(r);
+    }
+    model get_model() const {
+        Helix_model m = Helix_optimize_get_model(ctx(), o_);
+        check_error();
+        return model(ctx(), m);
+    }
+    expr_vector unsat_core() const {
+        expr_vector r(ctx(), Helix_optimize_get_unsat_core(ctx(), o_));
+        check_error();
+        return r;
+    }
+    std::string reason_unknown() const {
+        std::string r = Helix_optimize_get_reason_unknown(ctx(), o_);
+        check_error();
+        return r;
+    }
+    expr lower(handle h) const { expr r(ctx(), Helix_optimize_get_lower(ctx(), o_, h)); check_error(); return r; }
+    expr upper(handle h) const { expr r(ctx(), Helix_optimize_get_upper(ctx(), o_, h)); check_error(); return r; }
+    expr_vector lower_values(handle h) const { expr_vector r(ctx(), Helix_optimize_get_lower_as_vector(ctx(), o_, h)); check_error(); return r; }
+    expr_vector upper_values(handle h) const { expr_vector r(ctx(), Helix_optimize_get_upper_as_vector(ctx(), o_, h)); check_error(); return r; }
+    expr_vector assertions() const { expr_vector r(ctx(), Helix_optimize_get_assertions(ctx(), o_)); check_error(); return r; }
+    expr_vector objectives() const { expr_vector r(ctx(), Helix_optimize_get_objectives(ctx(), o_)); check_error(); return r; }
+    stats statistics() const { stats r(ctx(), Helix_optimize_get_statistics(ctx(), o_)); check_error(); return r; }
+    param_descrs get_param_descrs() const { param_descrs r(ctx(), Helix_optimize_get_param_descrs(ctx(), o_)); check_error(); return r; }
+    void set_initial_value(const expr& v, const expr& val) { Helix_optimize_set_initial_value(ctx(), o_, v, val); check_error(); }
+    void from_string(const char* s) { Helix_optimize_from_string(ctx(), o_, s); check_error(); }
+    void from_file(const char* f) { Helix_optimize_from_file(ctx(), o_, f); check_error(); }
+    std::string to_string() const { std::string r = Helix_optimize_to_string(ctx(), o_); check_error(); return r; }
+    optimize translate(context& target) const { return optimize(*this, translate_tag{}, target); }
+
+    friend std::ostream& operator<<(std::ostream& out, const optimize& o) { return out << o.to_string(); }
 };
 
 class goal : public object {

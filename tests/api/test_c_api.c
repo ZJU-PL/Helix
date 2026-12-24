@@ -603,6 +603,115 @@ static void test_cores_assumptions_proof_interp_parse(void) {
     Helix_del_context(ctx);
 }
 
+static void test_optimize_c_api(void) {
+    Helix_context ctx = Helix_mk_context_rc(NULL);
+    Helix_set_error_handler(ctx, NULL);
+
+    Helix_sort int_s = Helix_mk_int_sort(ctx);
+    Helix_sort bool_s = Helix_mk_bool_sort(ctx);
+    Helix_ast x = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "x"), int_s);
+    Helix_inc_ref(ctx, x);
+    Helix_ast p = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "p"), bool_s);
+    Helix_inc_ref(ctx, p);
+    Helix_ast q = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "q"), bool_s);
+    Helix_inc_ref(ctx, q);
+
+    Helix_optimize opt = Helix_mk_optimize(ctx);
+    Helix_optimize_inc_ref(ctx, opt);
+    check(Helix_optimize_get_param_descrs(ctx, opt) != NULL, "opt param_descrs");
+    check(strlen(Helix_optimize_get_help(ctx, opt)) > 0, "opt help");
+
+    Helix_ast c10 = Helix_mk_int(ctx, 10, int_s);
+    Helix_inc_ref(ctx, c10);
+    Helix_optimize_assert(ctx, opt, Helix_mk_le(ctx, x, c10));
+    unsigned hx = Helix_optimize_maximize(ctx, opt, x);
+    check(Helix_optimize_check(ctx, opt, 0, NULL) == HELIX_L_TRUE, "opt check SAT");
+    Helix_ast up = Helix_optimize_get_upper(ctx, opt, hx);
+    Helix_ast lo = Helix_optimize_get_lower(ctx, opt, hx);
+    int64_t upv = 0, lov = 0;
+    check(Helix_get_numeral_int64(ctx, up, &upv) && upv == 10, "opt upper == 10");
+    check(Helix_get_numeral_int64(ctx, lo, &lov) && lov == 10, "opt lower == 10");
+    Helix_ast_vector lvec = Helix_optimize_get_lower_as_vector(ctx, opt, hx);
+    Helix_ast_vector uvec = Helix_optimize_get_upper_as_vector(ctx, opt, hx);
+    Helix_ast_vector_inc_ref(ctx, lvec);
+    Helix_ast_vector_inc_ref(ctx, uvec);
+    check(Helix_ast_vector_size(ctx, lvec) == 3 && Helix_ast_vector_size(ctx, uvec) == 3, "opt vector len 3");
+    Helix_ast_vector_dec_ref(ctx, lvec);
+    Helix_ast_vector_dec_ref(ctx, uvec);
+    Helix_model m = Helix_optimize_get_model(ctx, opt);
+    Helix_model_inc_ref(ctx, m);
+    Helix_ast xv = NULL;
+    check(Helix_model_eval(ctx, m, x, true, &xv), "opt model eval x");
+    int64_t xmi = 0;
+    check(Helix_get_numeral_int64(ctx, xv, &xmi) && xmi == 10, "opt model x == 10");
+    Helix_model_dec_ref(ctx, m);
+
+    Helix_optimize_push(ctx, opt);
+    Helix_ast t1 = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "t1"), bool_s);
+    Helix_inc_ref(ctx, t1);
+    Helix_ast c20 = Helix_mk_int(ctx, 20, int_s);
+    Helix_inc_ref(ctx, c20);
+    Helix_optimize_assert_and_track(ctx, opt, Helix_mk_ge(ctx, x, c20), t1);
+    check(Helix_optimize_check(ctx, opt, 0, NULL) == HELIX_L_FALSE, "opt tracked UNSAT");
+    Helix_ast_vector core = Helix_optimize_get_unsat_core(ctx, opt);
+    Helix_ast_vector_inc_ref(ctx, core);
+    check(Helix_ast_vector_size(ctx, core) == 1, "opt core size 1");
+    Helix_ast_vector_dec_ref(ctx, core);
+    Helix_optimize_pop(ctx, opt);
+    Helix_dec_ref(ctx, t1);
+    Helix_dec_ref(ctx, c20);
+
+    // Soft constraint + translate across contexts.
+    unsigned hs = Helix_optimize_assert_soft(ctx, opt, p, "3", Helix_mk_string_symbol(ctx, "g"));
+    (void)Helix_optimize_assert_soft(ctx, opt, q, "5", Helix_mk_string_symbol(ctx, "g"));
+    Helix_ast pq[2] = {p, q};
+    Helix_optimize_assert(ctx, opt, Helix_mk_not(ctx, Helix_mk_and(ctx, 2, pq)));
+    check(Helix_optimize_check(ctx, opt, 0, NULL) == HELIX_L_TRUE, "opt soft SAT");
+    int64_t cost = 0;
+    check(Helix_get_numeral_int64(ctx, Helix_optimize_get_upper(ctx, opt, hs), &cost) && cost == 3, "opt soft cost 3");
+
+    Helix_stats st = Helix_optimize_get_statistics(ctx, opt);
+    Helix_stats_inc_ref(ctx, st);
+    check(Helix_stats_size(ctx, st) >= 2, "opt stats size");
+    Helix_stats_dec_ref(ctx, st);
+    check(strlen(Helix_optimize_to_string(ctx, opt)) > 0, "opt to_string");
+    Helix_ast_vector asserts_v = Helix_optimize_get_assertions(ctx, opt);
+    Helix_ast_vector objs_v = Helix_optimize_get_objectives(ctx, opt);
+    Helix_ast_vector_inc_ref(ctx, asserts_v);
+    Helix_ast_vector_inc_ref(ctx, objs_v);
+    check(Helix_ast_vector_size(ctx, asserts_v) == 2 && Helix_ast_vector_size(ctx, objs_v) == 2, "opt asserts/objs size");
+    Helix_ast_vector_dec_ref(ctx, asserts_v);
+    Helix_ast_vector_dec_ref(ctx, objs_v);
+
+    Helix_context dst = Helix_mk_context_rc(NULL);
+    Helix_set_error_handler(dst, NULL);
+    Helix_optimize opt2 = Helix_optimize_translate(ctx, opt, dst);
+    Helix_optimize_inc_ref(dst, opt2);
+    check(Helix_optimize_check(dst, opt2, 0, NULL) == HELIX_L_TRUE, "translated opt SAT");
+    int64_t cost2 = 0;
+    check(Helix_get_numeral_int64(dst, Helix_optimize_get_upper(dst, opt2, hs), &cost2) && cost2 == 3,
+          "translated opt soft cost 3");
+    Helix_optimize_dec_ref(dst, opt2);
+
+    Helix_optimize opt_str = Helix_mk_optimize(dst);
+    Helix_optimize_inc_ref(dst, opt_str);
+    Helix_optimize_from_string(dst, opt_str,
+        "(set-logic QF_LIA) (declare-const k Int) (assert (<= k 7)) (maximize k) (check-sat) (get-objectives)");
+    check(Helix_get_error_code(dst) == HELIX_OK, "opt from_string OK");
+    check(Helix_optimize_check(dst, opt_str, 0, NULL) == HELIX_L_TRUE, "opt from_string SAT");
+    int64_t kv = 0;
+    check(Helix_get_numeral_int64(dst, Helix_optimize_get_upper(dst, opt_str, 0), &kv) && kv == 7, "opt from_string max 7");
+    Helix_optimize_dec_ref(dst, opt_str);
+    Helix_del_context(dst);
+
+    Helix_optimize_dec_ref(ctx, opt);
+    Helix_dec_ref(ctx, c10);
+    Helix_dec_ref(ctx, q);
+    Helix_dec_ref(ctx, p);
+    Helix_dec_ref(ctx, x);
+    Helix_del_context(ctx);
+}
+
 int main(void) {
     test_version_and_errors();
     test_symbols_params_containers();
@@ -610,6 +719,7 @@ int main(void) {
     test_bv_and_arrays();
     test_datatypes_quantifiers_and_subst();
     test_cores_assumptions_proof_interp_parse();
+    test_optimize_c_api();
     printf("All C11 API tests passed!\n");
     return 0;
 }

@@ -45,6 +45,11 @@ public:
     virtual void push(uint32_t levels = 1) = 0;
     virtual void pop(uint32_t levels = 1) = 0;
     virtual LBool assert_term(Term* term) = 0;
+    virtual void assert_soft(Term*, const Rational&, std::string_view) {}
+    virtual unsigned maximize(Term*) { return 0; }
+    virtual unsigned minimize(Term*) { return 0; }
+    virtual std::string get_objectives() const { return "(objectives)\n"; }
+    virtual bool has_objectives() const noexcept { return false; }
     virtual LBool check_sat() = 0;
     virtual LBool check_sat_assuming(std::span<Term* const> assumptions) = 0;
     virtual std::vector<Term*> get_assertions() const = 0;

@@ -1022,6 +1022,67 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                     out_stream() << ")\n";
                     out_stream().flush();
                 }
+            } else if (c == "assert-soft") {
+                Term* f = parse_term(lex);
+                Rational weight = Rational::one();
+                std::string id;
+                while (lex.peek().kind == TokKind::Keyword) {
+                    std::string kw = lex.next().text;
+                    if (kw == ":weight") {
+                        if (lex.peek().kind == TokKind::LParen) {
+                            lex.next();
+                            std::string op = expect_symbol(lex, "weight operator");
+                            if (op == "/") {
+                                Token ntok = lex.next();
+                                Token dtok = lex.next();
+                                expect(lex, TokKind::RParen, "')'");
+                                Rational nr = (ntok.kind == TokKind::Decimal)
+                                    ? Rational::from_decimal_string(ntok.text)
+                                    : Rational::value_of(BigInt(ntok.text));
+                                Rational dr = (dtok.kind == TokKind::Decimal)
+                                    ? Rational::from_decimal_string(dtok.text)
+                                    : Rational::value_of(BigInt(dtok.text));
+                                weight = nr.div(dr);
+                            } else {
+                                throw SMTLIBException("Unsupported :weight expression at line " + std::to_string(lex.peek().line));
+                            }
+                        } else {
+                            Token wt = lex.next();
+                            if (wt.kind == TokKind::Numeral) {
+                                weight = Rational::value_of(BigInt(wt.text));
+                            } else if (wt.kind == TokKind::Decimal) {
+                                weight = Rational::from_decimal_string(wt.text);
+                            } else {
+                                throw SMTLIBException("Expected numeric :weight at line " + std::to_string(wt.line));
+                            }
+                        }
+                    } else if (kw == ":id") {
+                        id = expect_symbol(lex, "soft constraint id");
+                    } else {
+                        (void)parse_attr_value_string(lex);
+                    }
+                }
+                expect(lex, TokKind::RParen, "')'");
+                script_.assert_soft(f, weight, id);
+                print_success();
+            } else if (c == "maximize") {
+                Term* obj = parse_term(lex);
+                expect(lex, TokKind::RParen, "')'");
+                script_.maximize(obj);
+                print_success();
+            } else if (c == "minimize") {
+                Term* obj = parse_term(lex);
+                expect(lex, TokKind::RParen, "')'");
+                script_.minimize(obj);
+                print_success();
+            } else if (c == "get-objectives") {
+                expect(lex, TokKind::RParen, "')'");
+                if (!ignore_check_) {
+                    std::string objs = script_.get_objectives();
+                    out_stream() << objs;
+                    if (!objs.empty() && objs.back() != '\n') out_stream() << "\n";
+                    out_stream().flush();
+                }
             } else if (c == "get-assertions") {
                 expect(lex, TokKind::RParen, "')'");
                 if (!ignore_check_) {

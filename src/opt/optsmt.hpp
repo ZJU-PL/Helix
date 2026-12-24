@@ -1,0 +1,46 @@
+#pragma once
+
+#include "opt/maxsmt.hpp"
+#include "opt/opt_value.hpp"
+#include "smtlib2/helix_solver.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace helix::opt {
+
+struct OptSmtResult {
+    LBool status = LBool::UNKNOWN;
+    OptValue lower = OptValue::neg_inf();
+    OptValue upper = OptValue::pos_inf();
+    std::string reason_unknown;
+    bool have_model = false;
+    std::vector<std::pair<FunctionSymbol*, Term*>> const_model;
+    std::string model_string;
+    std::vector<ModelBuilder::FuncInterpData> func_interps;
+    std::vector<std::pair<Sort*, std::vector<Term*>>> sort_universes;
+    std::vector<ModelBuilder::DivZeroEntry> div_zero_interps;
+};
+
+struct OptSmtConfig {
+    uint32_t bisect_rounds = 64;
+    std::string engine = "basic"; // "basic" | "symba"
+};
+
+// Optimizes a single Int, Real, or BitVec objective term against `s` (which already
+// holds all active hard constraints at its current scope; this function manages its own
+// push/pop and leaves `s` restored, except when `commit_optimal` is true and an exact
+// finite optimum was attained, in which case `obj == opt_val` is asserted).
+OptSmtResult optimize_objective(HelixSolver& s,
+                                Term* obj,
+                                bool is_max,
+                                const OptSmtConfig& cfg = {},
+                                bool commit_optimal = false,
+                                bool pure_linear_safe = false);
+
+// Helper: checks whether a batch of assertions + objective is pure linear arithmetic
+// (safe to trust Simplex unboundedness rays and exact strict infinitesimal bounds).
+bool is_pure_linear_problem(const std::vector<Term*>& assertions, Term* obj);
+
+} // namespace helix::opt

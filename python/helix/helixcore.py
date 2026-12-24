@@ -972,6 +972,64 @@ def _bind_signatures(library):
     library.Helix_get_probe_name.argtypes = [ContextObj, ctypes.c_uint]
     library.Helix_probe_get_descr.restype = ctypes.c_char_p
     library.Helix_probe_get_descr.argtypes = [ContextObj, ctypes.c_char_p]
+    library.Helix_mk_optimize.restype = OptimizeObj
+    library.Helix_mk_optimize.argtypes = [ContextObj]
+    library.Helix_optimize_inc_ref.restype = None
+    library.Helix_optimize_inc_ref.argtypes = [ContextObj, OptimizeObj]
+    library.Helix_optimize_dec_ref.restype = None
+    library.Helix_optimize_dec_ref.argtypes = [ContextObj, OptimizeObj]
+    library.Helix_optimize_assert.restype = None
+    library.Helix_optimize_assert.argtypes = [ContextObj, OptimizeObj, Ast]
+    library.Helix_optimize_assert_and_track.restype = None
+    library.Helix_optimize_assert_and_track.argtypes = [ContextObj, OptimizeObj, Ast, Ast]
+    library.Helix_optimize_assert_soft.restype = ctypes.c_uint
+    library.Helix_optimize_assert_soft.argtypes = [ContextObj, OptimizeObj, Ast, ctypes.c_char_p, Symbol]
+    library.Helix_optimize_maximize.restype = ctypes.c_uint
+    library.Helix_optimize_maximize.argtypes = [ContextObj, OptimizeObj, Ast]
+    library.Helix_optimize_minimize.restype = ctypes.c_uint
+    library.Helix_optimize_minimize.argtypes = [ContextObj, OptimizeObj, Ast]
+    library.Helix_optimize_push.restype = None
+    library.Helix_optimize_push.argtypes = [ContextObj, OptimizeObj]
+    library.Helix_optimize_pop.restype = None
+    library.Helix_optimize_pop.argtypes = [ContextObj, OptimizeObj]
+    library.Helix_optimize_check.restype = ctypes.c_int
+    library.Helix_optimize_check.argtypes = [ContextObj, OptimizeObj, ctypes.c_uint, ctypes.POINTER(Ast)]
+    library.Helix_optimize_get_unsat_core.restype = AstVectorObj
+    library.Helix_optimize_get_unsat_core.argtypes = [ContextObj, OptimizeObj]
+    library.Helix_optimize_get_reason_unknown.restype = ctypes.c_char_p
+    library.Helix_optimize_get_reason_unknown.argtypes = [ContextObj, OptimizeObj]
+    library.Helix_optimize_get_model.restype = ModelObj
+    library.Helix_optimize_get_model.argtypes = [ContextObj, OptimizeObj]
+    library.Helix_optimize_set_params.restype = None
+    library.Helix_optimize_set_params.argtypes = [ContextObj, OptimizeObj, Params]
+    library.Helix_optimize_get_param_descrs.restype = ParamDescrs
+    library.Helix_optimize_get_param_descrs.argtypes = [ContextObj, OptimizeObj]
+    library.Helix_optimize_get_lower.restype = Ast
+    library.Helix_optimize_get_lower.argtypes = [ContextObj, OptimizeObj, ctypes.c_uint]
+    library.Helix_optimize_get_upper.restype = Ast
+    library.Helix_optimize_get_upper.argtypes = [ContextObj, OptimizeObj, ctypes.c_uint]
+    library.Helix_optimize_get_lower_as_vector.restype = AstVectorObj
+    library.Helix_optimize_get_lower_as_vector.argtypes = [ContextObj, OptimizeObj, ctypes.c_uint]
+    library.Helix_optimize_get_upper_as_vector.restype = AstVectorObj
+    library.Helix_optimize_get_upper_as_vector.argtypes = [ContextObj, OptimizeObj, ctypes.c_uint]
+    library.Helix_optimize_to_string.restype = ctypes.c_char_p
+    library.Helix_optimize_to_string.argtypes = [ContextObj, OptimizeObj]
+    library.Helix_optimize_get_help.restype = ctypes.c_char_p
+    library.Helix_optimize_get_help.argtypes = [ContextObj, OptimizeObj]
+    library.Helix_optimize_get_statistics.restype = StatsObj
+    library.Helix_optimize_get_statistics.argtypes = [ContextObj, OptimizeObj]
+    library.Helix_optimize_from_string.restype = None
+    library.Helix_optimize_from_string.argtypes = [ContextObj, OptimizeObj, ctypes.c_char_p]
+    library.Helix_optimize_from_file.restype = None
+    library.Helix_optimize_from_file.argtypes = [ContextObj, OptimizeObj, ctypes.c_char_p]
+    library.Helix_optimize_get_assertions.restype = AstVectorObj
+    library.Helix_optimize_get_assertions.argtypes = [ContextObj, OptimizeObj]
+    library.Helix_optimize_get_objectives.restype = AstVectorObj
+    library.Helix_optimize_get_objectives.argtypes = [ContextObj, OptimizeObj]
+    library.Helix_optimize_set_initial_value.restype = None
+    library.Helix_optimize_set_initial_value.argtypes = [ContextObj, OptimizeObj, Ast, Ast]
+    library.Helix_optimize_translate.restype = OptimizeObj
+    library.Helix_optimize_translate.argtypes = [ContextObj, OptimizeObj, ContextObj]
     library.Helix_mk_ast_vector.restype = AstVectorObj
     library.Helix_mk_ast_vector.argtypes = [ContextObj]
     library.Helix_ast_vector_inc_ref.restype = None
@@ -2943,6 +3001,140 @@ def Helix_probe_get_descr(a0, a1):
     r = _lib.Helix_probe_get_descr(a0, _str_to_bytes(a1))
     _check_error(a0)
     return _to_pystr(r)
+
+def Helix_mk_optimize(a0):
+    r = _lib.Helix_mk_optimize(a0)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_inc_ref(a0, a1):
+    _lib.Helix_optimize_inc_ref(a0, a1)
+
+def Helix_optimize_dec_ref(a0, a1):
+    _lib.Helix_optimize_dec_ref(a0, a1)
+
+def Helix_optimize_assert(a0, a1, a2):
+    _lib.Helix_optimize_assert(a0, a1, a2)
+    _check_error(a0)
+
+def Helix_optimize_assert_and_track(a0, a1, a2, a3):
+    _lib.Helix_optimize_assert_and_track(a0, a1, a2, a3)
+    _check_error(a0)
+
+def Helix_optimize_assert_soft(a0, a1, a2, a3, a4):
+    r = _lib.Helix_optimize_assert_soft(a0, a1, a2, _str_to_bytes(a3), a4)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_maximize(a0, a1, a2):
+    r = _lib.Helix_optimize_maximize(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_minimize(a0, a1, a2):
+    r = _lib.Helix_optimize_minimize(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_push(a0, a1):
+    _lib.Helix_optimize_push(a0, a1)
+    _check_error(a0)
+
+def Helix_optimize_pop(a0, a1):
+    _lib.Helix_optimize_pop(a0, a1)
+    _check_error(a0)
+
+def Helix_optimize_check(a0, a1, a2, a3):
+    r = _lib.Helix_optimize_check(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_get_unsat_core(a0, a1):
+    r = _lib.Helix_optimize_get_unsat_core(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_get_reason_unknown(a0, a1):
+    r = _lib.Helix_optimize_get_reason_unknown(a0, a1)
+    _check_error(a0)
+    return _to_pystr(r)
+
+def Helix_optimize_get_model(a0, a1):
+    r = _lib.Helix_optimize_get_model(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_set_params(a0, a1, a2):
+    _lib.Helix_optimize_set_params(a0, a1, a2)
+    _check_error(a0)
+
+def Helix_optimize_get_param_descrs(a0, a1):
+    r = _lib.Helix_optimize_get_param_descrs(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_get_lower(a0, a1, a2):
+    r = _lib.Helix_optimize_get_lower(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_get_upper(a0, a1, a2):
+    r = _lib.Helix_optimize_get_upper(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_get_lower_as_vector(a0, a1, a2):
+    r = _lib.Helix_optimize_get_lower_as_vector(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_get_upper_as_vector(a0, a1, a2):
+    r = _lib.Helix_optimize_get_upper_as_vector(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_to_string(a0, a1):
+    r = _lib.Helix_optimize_to_string(a0, a1)
+    _check_error(a0)
+    return _to_pystr(r)
+
+def Helix_optimize_get_help(a0, a1):
+    r = _lib.Helix_optimize_get_help(a0, a1)
+    _check_error(a0)
+    return _to_pystr(r)
+
+def Helix_optimize_get_statistics(a0, a1):
+    r = _lib.Helix_optimize_get_statistics(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_from_string(a0, a1, a2):
+    _lib.Helix_optimize_from_string(a0, a1, _str_to_bytes(a2))
+    _check_error(a0)
+
+def Helix_optimize_from_file(a0, a1, a2):
+    _lib.Helix_optimize_from_file(a0, a1, _str_to_bytes(a2))
+    _check_error(a0)
+
+def Helix_optimize_get_assertions(a0, a1):
+    r = _lib.Helix_optimize_get_assertions(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_get_objectives(a0, a1):
+    r = _lib.Helix_optimize_get_objectives(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_optimize_set_initial_value(a0, a1, a2, a3):
+    _lib.Helix_optimize_set_initial_value(a0, a1, a2, a3)
+    _check_error(a0)
+
+def Helix_optimize_translate(a0, a1, a2):
+    r = _lib.Helix_optimize_translate(a0, a1, a2)
+    _check_error(a0)
+    _check_error(a2)
+    return r
 
 def Helix_mk_ast_vector(a0):
     r = _lib.Helix_mk_ast_vector(a0)

@@ -1258,6 +1258,45 @@ void test_campaign_regressions() {
     std::cout << "[PASS] test_campaign_regressions\n";
 }
 
+void test_optimize_cpp_api() {
+    helix::context c;
+    helix::expr x = c.int_const("x");
+    helix::expr y = c.int_const("y");
+    helix::optimize opt(c);
+    opt.add(x >= 0 && y >= 0 && x + y <= 5);
+    auto hx = opt.maximize(x);
+    auto hy = opt.maximize(y);
+    helix::params p(c);
+    p.set("priority", "box");
+    opt.set(p);
+    check(opt.check() == helix::sat, "cpp opt box SAT");
+    check(opt.upper(hx).get_numeral_int() == 5, "cpp opt box x == 5");
+    check(opt.upper(hy).get_numeral_int() == 5, "cpp opt box y == 5");
+    check(opt.lower_values(hx).size() == 3, "cpp opt lower_values size 3");
+    check(opt.upper_values(hy).size() == 3, "cpp opt upper_values size 3");
+    check(opt.assertions().size() == 1, "cpp opt assertions size 1");
+    check(opt.objectives().size() == 2, "cpp opt objectives size 2");
+    check(opt.statistics().size() >= 2, "cpp opt statistics size >= 2");
+    check(opt.get_param_descrs().size() >= 4, "cpp opt param_descrs size >= 4");
+    check(!opt.to_string().empty(), "cpp opt to_string non-empty");
+
+    helix::context c2;
+    helix::optimize opt2 = opt.translate(c2);
+    check(opt2.check() == helix::sat, "cpp opt translate SAT");
+    check(opt2.upper(hx).get_numeral_int() == 5, "cpp opt translate x == 5");
+    check(opt2.upper(hy).get_numeral_int() == 5, "cpp opt translate y == 5");
+
+    helix::optimize opt_s(c);
+    helix::expr a = c.bool_const("a"), b = c.bool_const("b");
+    opt_s.add(!(a && b));
+    auto hs = opt_s.add_soft(a, "3", "g");
+    opt_s.add_soft(b, "5", "g");
+    check(opt_s.check() == helix::sat, "cpp opt soft SAT");
+    check(opt_s.upper(hs).get_numeral_int() == 3, "cpp opt soft cost 3");
+
+    std::cout << "[PASS] test_optimize_cpp_api\n";
+}
+
 } // namespace
 
 int run_api_parity_r7_tests() {
@@ -1269,6 +1308,7 @@ int run_api_parity_r7_tests() {
     test_goals_tactics_probes();
     test_wave6_regressions();
     test_campaign_regressions();
+    test_optimize_cpp_api();
     std::cout << "All API parity round 7 tests passed!\n";
     return 0;
 }

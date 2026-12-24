@@ -27,6 +27,8 @@
 
 namespace helix {
 
+namespace opt { class OptContext; }
+
 class HelixSolver : public Script {
 public:
     // Self-contained owning constructor (manages its own NullLogger and OptionMap).
@@ -57,6 +59,12 @@ public:
     void push(uint32_t levels = 1) override;
     void pop(uint32_t levels = 1) override;
     LBool assert_term(Term* term) override;
+    void assert_soft(Term* term, const Rational& weight, std::string_view id) override;
+    unsigned maximize(Term* term) override;
+    unsigned minimize(Term* term) override;
+    std::string get_objectives() const override;
+    bool has_objectives() const noexcept override;
+    opt::OptContext* opt_context() const noexcept { return opt_ctx_.get(); }
     // Initial-value (phase) hint for the next check-sat calls: `var` is Bool-sorted (preferred
     // polarity) or a theory term (preferred equality atom `var = value`). Hints are search guidance
     // only and never change satisfiability.
@@ -102,6 +110,15 @@ public:
     std::string format_statistics_short() const;
     const StatsRegistry& stats() const noexcept { return stats_; }
     bv::BvTheory* bv_theory() const noexcept { return bv_theory_.get(); }
+    LinArSolve* linar() const noexcept { return linar_.get(); }
+    bool has_simplex_model() const noexcept {
+        return last_result_ == LBool::SAT && linar_ &&
+               !bv_model_active_ && !dl_model_active_ && !ef_model_active_ &&
+               !nia_bv_model_active_ && !bv_quant_model_active_ &&
+               (!quant_ || !quant_->has_active_quantifiers()) &&
+               !linar_->nl_has_constraints();
+    }
+    void invalidate_model() noexcept { model_valid_ = false; }
     void attach_signal_flags(const volatile std::sig_atomic_t* cancel_flag,
                              const volatile std::sig_atomic_t* timeout_flag) noexcept {
         timeout_.set_external_flags(cancel_flag, timeout_flag);
@@ -192,6 +209,7 @@ private:
     std::unique_ptr<dl::DiffLogicSolver> dl_solver_;
     std::unique_ptr<ef::EfSolver> ef_solver_;
     std::unique_ptr<nia::NiaBvApproxSolver> nia_bv_solver_;
+    std::unique_ptr<opt::OptContext> opt_ctx_;
     std::unique_ptr<ModelBuilder> model_;
 
     bool bv_deferred_ = false;
@@ -208,6 +226,7 @@ private:
     bool bv_unsat_core_active_ = false;
     bool bv_unsat_assump_active_ = false;
     bool bv_lrat_active_ = false;
+    bool opt_model_active_ = false;
     bool model_valid_ = false;
     LBool last_result_ = LBool::UNKNOWN;
     ReasonUnknown reason_unknown_ = ReasonUnknown::NONE;

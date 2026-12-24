@@ -51,6 +51,7 @@ TYPE_MAP = {
     "Helix_tactic": "TacticObj",
     "Helix_probe": "ProbeObj",
     "Helix_apply_result": "ApplyResultObj",
+    "Helix_optimize": "OptimizeObj",
     "Helix_error_handler": "_error_handler_type",
 }
 
@@ -75,6 +76,7 @@ TRANSLATE_FUNCS = {
     "Helix_solver_translate",
     "Helix_model_translate",
     "Helix_goal_translate",
+    "Helix_optimize_translate",
 }
 
 

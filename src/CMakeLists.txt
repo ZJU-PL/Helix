@@ -66,6 +66,11 @@ add_library(helix_core STATIC
     model/model.cpp
     # exists_forall
     exists_forall/ef_solver.cpp
+    # opt (OMT / MaxSMT)
+    opt/opt_value.cpp
+    opt/maxsmt.cpp
+    opt/optsmt.cpp
+    opt/opt_context.cpp
     # proof
     proof/resolute_rules.cpp
     proof/proof_tracker.cpp
@@ -185,6 +190,7 @@ set(HELIX_API_SOURCES
     api/api_solver.cpp
     api/api_ext.cpp
     api/api_tactic.cpp
+    api/api_opt.cpp
     util/library_info.cpp
 )
 

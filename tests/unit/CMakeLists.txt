@@ -9,6 +9,7 @@ add_executable(helix_unit_tests
     test_mbp_ef.cpp
     test_parser.cpp
     test_infra.cpp
+    test_opt.cpp
 )
 target_link_libraries(helix_unit_tests PRIVATE Helix::core Helix::warnings)
 if(HELIX_IPO_ENABLED)
@@ -25,6 +26,7 @@ foreach(suite IN ITEMS
     mbp_ef
     parser
     infra
+    opt
 )
     add_test(NAME "helix.${suite}" COMMAND helix_unit_tests "${suite}")
     set_tests_properties("helix.${suite}" PROPERTIES LABELS "unit")

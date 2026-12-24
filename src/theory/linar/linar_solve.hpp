@@ -180,6 +180,19 @@ public:
         return !suggested_lit_.is_null() || prop_head_ < prop_queue_.size();
     }
     bool has_non_integral_int_var();
+    bool has_active_diseqs() const noexcept { return !active_diseqs_.empty(); }
+    LinVar* find_base_var(Term* t) const {
+        auto it = base_var_map_.find(t);
+        return it == base_var_map_.end() ? nullptr : it->second;
+    }
+    struct OptResult {
+        enum Status : uint8_t { UNBOUNDED = 0, OPTIMAL = 1, FAILED = 2 };
+        Status status = FAILED;
+        ExactInfinitesimalNumber value;
+    };
+    // Exact Phase II Simplex maximization of `obj_var` over the current feasible tableau.
+    // Preserves all active bounds and tableau feasibility invariant (lower <= value <= upper).
+    OptResult optimize_var_max(LinVar* obj_var);
     const std::vector<LinVar*>& vars() const noexcept { return vars_; }
 
     // ITheory interface

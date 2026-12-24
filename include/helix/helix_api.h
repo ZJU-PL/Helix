@@ -63,6 +63,7 @@ HELIX_DEFINE_TYPE(Helix_goal);
 HELIX_DEFINE_TYPE(Helix_tactic);
 HELIX_DEFINE_TYPE(Helix_probe);
 HELIX_DEFINE_TYPE(Helix_apply_result);
+HELIX_DEFINE_TYPE(Helix_optimize);
 
 typedef const char* Helix_string;
 typedef const char* Helix_char_ptr;
@@ -927,6 +928,42 @@ HELIX_API double Helix_probe_apply(Helix_context c, Helix_probe p, Helix_goal g)
 HELIX_API unsigned Helix_get_num_probes(Helix_context c);
 HELIX_API Helix_string Helix_get_probe_name(Helix_context c, unsigned i);
 HELIX_API Helix_string Helix_probe_get_descr(Helix_context c, Helix_string name);
+
+/* =========================================================================
+ * Optimization Modulo Theories (OMT / MaxSMT)
+ * ========================================================================= */
+
+HELIX_API Helix_optimize Helix_mk_optimize(Helix_context c);
+HELIX_API void Helix_optimize_inc_ref(Helix_context c, Helix_optimize o);
+HELIX_API void Helix_optimize_dec_ref(Helix_context c, Helix_optimize o);
+HELIX_API void Helix_optimize_assert(Helix_context c, Helix_optimize o, Helix_ast a);
+HELIX_API void Helix_optimize_assert_and_track(Helix_context c, Helix_optimize o, Helix_ast a, Helix_ast t);
+HELIX_API unsigned Helix_optimize_assert_soft(Helix_context c, Helix_optimize o, Helix_ast a,
+                                              Helix_string weight, Helix_symbol id);
+HELIX_API unsigned Helix_optimize_maximize(Helix_context c, Helix_optimize o, Helix_ast t);
+HELIX_API unsigned Helix_optimize_minimize(Helix_context c, Helix_optimize o, Helix_ast t);
+HELIX_API void Helix_optimize_push(Helix_context c, Helix_optimize o);
+HELIX_API void Helix_optimize_pop(Helix_context c, Helix_optimize o);
+HELIX_API Helix_lbool Helix_optimize_check(Helix_context c, Helix_optimize o,
+                                           unsigned num_assumptions, Helix_ast const assumptions[]);
+HELIX_API Helix_ast_vector Helix_optimize_get_unsat_core(Helix_context c, Helix_optimize o);
+HELIX_API Helix_string Helix_optimize_get_reason_unknown(Helix_context c, Helix_optimize o);
+HELIX_API Helix_model Helix_optimize_get_model(Helix_context c, Helix_optimize o);
+HELIX_API void Helix_optimize_set_params(Helix_context c, Helix_optimize o, Helix_params p);
+HELIX_API Helix_param_descrs Helix_optimize_get_param_descrs(Helix_context c, Helix_optimize o);
+HELIX_API Helix_ast Helix_optimize_get_lower(Helix_context c, Helix_optimize o, unsigned idx);
+HELIX_API Helix_ast Helix_optimize_get_upper(Helix_context c, Helix_optimize o, unsigned idx);
+HELIX_API Helix_ast_vector Helix_optimize_get_lower_as_vector(Helix_context c, Helix_optimize o, unsigned idx);
+HELIX_API Helix_ast_vector Helix_optimize_get_upper_as_vector(Helix_context c, Helix_optimize o, unsigned idx);
+HELIX_API Helix_string Helix_optimize_to_string(Helix_context c, Helix_optimize o);
+HELIX_API Helix_string Helix_optimize_get_help(Helix_context c, Helix_optimize o);
+HELIX_API Helix_stats Helix_optimize_get_statistics(Helix_context c, Helix_optimize o);
+HELIX_API void Helix_optimize_from_string(Helix_context c, Helix_optimize o, Helix_string s);
+HELIX_API void Helix_optimize_from_file(Helix_context c, Helix_optimize o, Helix_string file_name);
+HELIX_API Helix_ast_vector Helix_optimize_get_assertions(Helix_context c, Helix_optimize o);
+HELIX_API Helix_ast_vector Helix_optimize_get_objectives(Helix_context c, Helix_optimize o);
+HELIX_API void Helix_optimize_set_initial_value(Helix_context c, Helix_optimize o, Helix_ast v, Helix_ast val);
+HELIX_API Helix_optimize Helix_optimize_translate(Helix_context c, Helix_optimize o, Helix_context target);
 
 #ifdef __cplusplus
 }

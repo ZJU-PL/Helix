@@ -117,3 +117,7 @@ class ProbeObj(_OpaqueHandle):
 
 class ApplyResultObj(_OpaqueHandle):
     pass
+
+
+class OptimizeObj(_OpaqueHandle):
+    pass

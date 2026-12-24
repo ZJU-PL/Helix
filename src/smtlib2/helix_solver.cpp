@@ -8,6 +8,7 @@
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "model/mbp/lra_qe.hpp"
+#include "opt/opt_context.hpp"
 #include "proof/model_prover.hpp"
 #include "proof/alethe_proof.hpp"
 #include "proof/proof_engine.hpp"
@@ -455,6 +456,7 @@ void HelixSolver::push(uint32_t levels) {
         engine_->push();
         clausifier_->push();
         if (bv_theory_) bv_theory_->push();
+        if (opt_ctx_) opt_ctx_->push();
         assertion_marks_.push_back(assertions_.size());
         named_assertion_marks_.push_back(named_assertions_.size());
         named_term_marks_.push_back(named_term_order_.size());
@@ -471,6 +473,7 @@ void HelixSolver::push(uint32_t levels) {
     bv_unsat_core_active_ = false;
     bv_unsat_assump_active_ = false;
     bv_lrat_active_ = false;
+    opt_model_active_ = false;
     last_result_ = LBool::UNKNOWN;
 }
 
@@ -483,6 +486,7 @@ void HelixSolver::pop(uint32_t levels) {
         engine_->pop(1);
         theory_.pop();
         if (bv_theory_) bv_theory_->pop(1);
+        if (opt_ctx_) opt_ctx_->pop(1);
         assertions_.resize(assertion_marks_.back());
         assertion_names_.resize(assertion_marks_.back());
         assertion_marks_.pop_back();
@@ -543,6 +547,7 @@ LBool HelixSolver::assert_term(Term* term) {
     bv_unsat_core_active_ = false;
     bv_unsat_assump_active_ = false;
     bv_lrat_active_ = false;
+    opt_model_active_ = false;
     last_result_ = LBool::UNKNOWN;
     if (theory_.logic().name() == "QF_FF") {
         return LBool::UNKNOWN;
@@ -596,6 +601,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     ef_model_active_ = false;
     nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
+    opt_model_active_ = false;
     reason_unknown_ = ReasonUnknown::NONE;
     engine_->clear_assumptions();
     assump_lit_to_term_.clear();
@@ -603,6 +609,39 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 
     timeout_.reset_cancel();
     timeout_.set_timeout_ms(options_.timeout_ms());
+
+    if (opt_ctx_ && opt_ctx_->num_objectives() > 0) {
+        opt::OptContext run(theory_);
+        auto& p = run.params();
+        p = opt_ctx_->params();
+        p.timeout_ms = options_.timeout_ms();
+        p.rlimit = options_.resource_limit();
+        p.random_seed = options_.random_seed();
+        if (theory_.has_logic() && theory_.logic().name() != "ALL") {
+            p.logic = theory_.logic().name();
+        }
+        for (Term* a : assertions_) run.add_hard(a);
+        for (const auto& [v, val] : initial_values_) run.set_initial_value(v, val);
+        for (unsigned i = 0; i < opt_ctx_->num_objectives(); ++i) {
+            const auto& o = opt_ctx_->objective(i);
+            if (o.kind == opt::OptContext::ObjKind::MaxSmt) {
+                for (const auto& sc : o.softs) run.add_soft(sc.formula, sc.weight, o.soft_id);
+            } else {
+                run.add_objective(o.term, o.kind == opt::OptContext::ObjKind::Maximize);
+            }
+        }
+        std::vector<Term*> as(assumptions.begin(), assumptions.end());
+        LBool r = run.optimize(as);
+        last_result_ = r;
+        if (r == LBool::SAT) {
+            opt_model_active_ = run.get_model().available;
+            model_valid_ = true;
+        } else if (r == LBool::UNKNOWN) {
+            reason_unknown_ = ReasonUnknown::INCOMPLETE;
+        }
+        opt_ctx_->apply_results_from(run);
+        return r;
+    }
 
     auto all_logic_is_pure_bv = [&]() -> bool {
         if (theory_.logic().name() != "ALL") return true;
@@ -1392,6 +1431,14 @@ std::vector<GetValueResult> HelixSolver::get_value_impl(std::span<Term* const> t
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
         throw SMTLIBException("No model available");
     }
+    if (opt_model_active_ && opt_ctx_) {
+        std::vector<GetValueResult> res;
+        res.reserve(terms.size());
+        for (Term* t : terms) {
+            res.push_back({t, opt_ctx_->evaluate_in_model(t)});
+        }
+        return res;
+    }
     if (bv_quant_model_active_) {
         std::vector<GetValueResult> res;
         res.reserve(terms.size());
@@ -1448,14 +1495,15 @@ std::vector<std::pair<std::string, bool>> HelixSolver::get_assignment() {
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
         throw SMTLIBException("No assignment available");
     }
-    if (!bv_model_active_ && !bv_quant_model_active_ && !dl_model_active_ && !nia_bv_model_active_) ensure_model_built();
+    if (!opt_model_active_ && !bv_model_active_ && !bv_quant_model_active_ && !dl_model_active_ && !nia_bv_model_active_) ensure_model_built();
     std::vector<std::pair<std::string, bool>> res;
     for (const auto& [name, term] : named_assertions_) {
         if (term->sort()->is_bool_sort()) {
-            Term* v = bv_quant_model_active_ ? bv_quant_->evaluate(term)
+            Term* v = opt_model_active_ && opt_ctx_ ? opt_ctx_->evaluate_in_model(term)
+                    : (bv_quant_model_active_ ? bv_quant_->evaluate(term)
                     : (dl_model_active_ ? dl_solver_->evaluate(term)
                     : (nia_bv_model_active_ ? nia_bv_solver_->evaluate(term)
-                    : (bv_model_active_ ? bv_theory_->evaluate(term) : model_->evaluate(term))));
+                    : (bv_model_active_ ? bv_theory_->evaluate(term) : model_->evaluate(term)))));
             res.emplace_back(name, v == theory_.true_term());
         }
     }
@@ -1468,6 +1516,9 @@ std::string HelixSolver::get_model_string() {
     }
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
         throw SMTLIBException("No model available");
+    }
+    if (opt_model_active_ && opt_ctx_) {
+        return opt_ctx_->get_model().model_string;
     }
     if (bv_quant_model_active_) {
         return bv_quant_->format_model(assertions_);
@@ -2002,6 +2053,8 @@ void HelixSolver::reset() {
     assertion_error_level_ = -1;
     last_result_ = LBool::UNKNOWN;
     reason_unknown_ = ReasonUnknown::NONE;
+    opt_ctx_.reset();
+    opt_model_active_ = false;
     theory_.reset();
     options_.reset();
     stats_.reset_values();
@@ -2021,7 +2074,53 @@ void HelixSolver::reset_assertions() {
     assertion_error_level_ = -1;
     last_result_ = LBool::UNKNOWN;
     reason_unknown_ = ReasonUnknown::NONE;
+    opt_ctx_.reset();
+    opt_model_active_ = false;
     init_engine();
+}
+
+void HelixSolver::assert_soft(Term* term, const Rational& weight, std::string_view id) {
+    ensure_logic();
+    if (!opt_ctx_) {
+        opt_ctx_ = std::make_unique<opt::OptContext>(theory_);
+        for (uint32_t i = 0; i < stack_level_; ++i) opt_ctx_->push();
+    }
+    opt_ctx_->add_soft(term, weight, id);
+    opt_model_active_ = false;
+    last_result_ = LBool::UNKNOWN;
+}
+
+unsigned HelixSolver::maximize(Term* term) {
+    ensure_logic();
+    if (!opt_ctx_) {
+        opt_ctx_ = std::make_unique<opt::OptContext>(theory_);
+        for (uint32_t i = 0; i < stack_level_; ++i) opt_ctx_->push();
+    }
+    opt_model_active_ = false;
+    last_result_ = LBool::UNKNOWN;
+    return opt_ctx_->add_objective(term, true);
+}
+
+unsigned HelixSolver::minimize(Term* term) {
+    ensure_logic();
+    if (!opt_ctx_) {
+        opt_ctx_ = std::make_unique<opt::OptContext>(theory_);
+        for (uint32_t i = 0; i < stack_level_; ++i) opt_ctx_->push();
+    }
+    opt_model_active_ = false;
+    last_result_ = LBool::UNKNOWN;
+    return opt_ctx_->add_objective(term, false);
+}
+
+std::string HelixSolver::get_objectives() const {
+    if (!opt_ctx_) return "(objectives\n)\n";
+    std::ostringstream os;
+    opt_ctx_->display_assignment(os);
+    return os.str();
+}
+
+bool HelixSolver::has_objectives() const noexcept {
+    return opt_ctx_ && opt_ctx_->num_objectives() > 0;
 }
 
 std::string HelixSolver::all_statistics() const {

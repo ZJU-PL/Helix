@@ -3660,4 +3660,203 @@ void LinArSolve::pop() {
     nl_.pop();
 }
 
+LinArSolve::OptResult LinArSolve::optimize_var_max(LinVar* obj_var) {
+    OptResult res;
+    if (!obj_var) return res;
+    if (Clause* c = solve_simplex()) {
+        (void)c;
+        return res;
+    }
+    if (!oob_rows_.empty()) return res;
+
+    const ExactInfinitesimalNumber zero_ex;
+    auto to_exact = [](const InfinitesimalNumber& b) -> ExactInfinitesimalNumber {
+        return ExactInfinitesimalNumber(b.real(), Rational::value_of(b.eps(), 1));
+    };
+
+    uint64_t iter = 0;
+    const uint64_t bland_threshold = static_cast<uint64_t>(8) * std::max<size_t>(1, vars_.size());
+    const uint64_t max_iters = static_cast<uint64_t>(20000) + static_cast<uint64_t>(200) * vars_.size();
+
+    while (iter < max_iters) {
+        ++iter;
+        if ((iter & 127u) == 0 && engine_.is_termination_requested()) {
+            return res;
+        }
+        if (obj_var->upper.is_finite() && obj_var->value.compare_to(obj_var->upper) >= 0) {
+            res.status = OptResult::OPTIMAL;
+            res.value = obj_var->value;
+            model_delta_valid_ = false;
+            return res;
+        }
+
+        // Case 1: obj_var is non-basic -> try to increase obj_var directly.
+        if (!obj_var->is_basic) {
+            bool has_limit = false;
+            bool limit_is_self = false;
+            uint32_t limit_ridx = UINT32_MAX;
+            size_t limit_pos = 0;
+            ExactInfinitesimalNumber best_step;
+            ExactInfinitesimalNumber limit_target;
+
+            if (obj_var->upper.is_finite()) {
+                ExactInfinitesimalNumber ub = to_exact(obj_var->upper);
+                ExactInfinitesimalNumber step = ub.sub(obj_var->value);
+                has_limit = true;
+                limit_is_self = true;
+                best_step = step;
+                limit_target = ub;
+            }
+            for (const auto& ce : obj_var->col_rows) {
+                const uint32_t ridx = ce.row_idx;
+                const TableauRow& row = rows_[ridx];
+                const Rational& c = row.coeff[ce.pos];
+                if (c.is_zero()) continue;
+                LinVar* bv = vars_[row.basic_var];
+                bool check_upper = (c.signum() > 0);
+                InfinitesimalNumber b = check_upper ? bv->upper : bv->lower;
+                if (!b.is_finite()) continue;
+                ExactInfinitesimalNumber tb = to_exact(b);
+                ExactInfinitesimalNumber step = tb.sub(bv->value).mul(c.inverse());
+                if (step.compare_to(zero_ex) < 0) step = zero_ex;
+                if (!has_limit || step.compare_to(best_step) < 0 ||
+                    (step.compare_to(best_step) == 0 && !limit_is_self &&
+                     row.basic_var < rows_[limit_ridx].basic_var)) {
+                    has_limit = true;
+                    limit_is_self = false;
+                    limit_ridx = ridx;
+                    limit_pos = ce.pos;
+                    best_step = step;
+                    limit_target = tb;
+                }
+            }
+            if (!has_limit) {
+                res.status = OptResult::UNBOUNDED;
+                return res;
+            }
+            if (limit_is_self) {
+                update_nonbasic_value(obj_var, limit_target);
+                res.status = OptResult::OPTIMAL;
+                res.value = obj_var->value;
+                model_delta_valid_ = false;
+                return res;
+            }
+            LinVar* old_basic = vars_[rows_[limit_ridx].basic_var];
+            pivot(limit_ridx, obj_var->id, limit_pos);
+            update_nonbasic_value(old_basic, limit_target);
+            continue;
+        }
+
+        // Case 2: obj_var is basic in rows_[obj_var->basic_row].
+        const uint32_t obj_ridx = static_cast<uint32_t>(obj_var->basic_row);
+        const TableauRow& obj_row = rows_[obj_ridx];
+        const bool use_bland = (iter > bland_threshold);
+
+        uint32_t enter_id = UINT32_MAX;
+        bool enter_inc = false;
+        Rational enter_coeff = Rational::zero();
+        Rational best_abs = Rational::zero();
+
+        for (size_t k = 0; k < obj_row.idx.size(); ++k) {
+            uint32_t vid = obj_row.idx[k];
+            const Rational& c = obj_row.coeff[k];
+            if (c.is_zero()) continue;
+            LinVar* x = vars_[vid];
+            bool inc = (c.signum() > 0);
+            bool can_move = inc
+                ? (!x->upper.is_finite() || x->value.compare_to(x->upper) < 0)
+                : (!x->lower.is_finite() || x->value.compare_to(x->lower) > 0);
+            if (!can_move) continue;
+            if (use_bland) {
+                if (enter_id == UINT32_MAX || vid < enter_id) {
+                    enter_id = vid;
+                    enter_inc = inc;
+                    enter_coeff = c;
+                }
+            } else {
+                Rational cabs = c.abs();
+                if (enter_id == UINT32_MAX || cabs > best_abs ||
+                    (cabs == best_abs && vid < enter_id)) {
+                    enter_id = vid;
+                    enter_inc = inc;
+                    enter_coeff = c;
+                    best_abs = cabs;
+                }
+            }
+        }
+
+        if (enter_id == UINT32_MAX) {
+            res.status = OptResult::OPTIMAL;
+            res.value = obj_var->value;
+            model_delta_valid_ = false;
+            return res;
+        }
+
+        LinVar* enter_v = vars_[enter_id];
+        bool has_limit = false;
+        bool limit_is_enter = false;
+        uint32_t limit_ridx = UINT32_MAX;
+        size_t limit_pos = 0;
+        ExactInfinitesimalNumber best_step;
+        ExactInfinitesimalNumber limit_target;
+
+        // Bound on entering variable itself.
+        InfinitesimalNumber eb = enter_inc ? enter_v->upper : enter_v->lower;
+        if (eb.is_finite()) {
+            ExactInfinitesimalNumber teb = to_exact(eb);
+            ExactInfinitesimalNumber mag = enter_inc ? teb.sub(enter_v->value) : enter_v->value.sub(teb);
+            if (mag.compare_to(zero_ex) < 0) mag = zero_ex;
+            has_limit = true;
+            limit_is_enter = true;
+            best_step = mag;
+            limit_target = teb;
+        }
+
+        // Bounds on all basic rows containing enter_v (including obj_row itself via obj_var->upper!).
+        for (const auto& ce : enter_v->col_rows) {
+            const uint32_t ridx = ce.row_idx;
+            const TableauRow& row = rows_[ridx];
+            const Rational& c = row.coeff[ce.pos];
+            if (c.is_zero()) continue;
+            LinVar* bv = vars_[row.basic_var];
+            bool check_upper = ((c.signum() > 0) == enter_inc);
+            InfinitesimalNumber b = check_upper ? bv->upper : bv->lower;
+            if (!b.is_finite()) continue;
+            ExactInfinitesimalNumber tb = to_exact(b);
+            ExactInfinitesimalNumber delta = tb.sub(bv->value).mul(c.inverse());
+            ExactInfinitesimalNumber mag = enter_inc ? delta : delta.mul(Rational::mone());
+            if (mag.compare_to(zero_ex) < 0) mag = zero_ex;
+            if (!has_limit || mag.compare_to(best_step) < 0 ||
+                (mag.compare_to(best_step) == 0 && !limit_is_enter &&
+                 row.basic_var < rows_[limit_ridx].basic_var)) {
+                has_limit = true;
+                limit_is_enter = false;
+                limit_ridx = ridx;
+                limit_pos = ce.pos;
+                best_step = mag;
+                limit_target = tb;
+            }
+        }
+
+        if (!has_limit) {
+            res.status = OptResult::UNBOUNDED;
+            return res;
+        }
+        if (limit_is_enter) {
+            update_nonbasic_value(enter_v, limit_target);
+            continue;
+        }
+        LinVar* old_basic = vars_[rows_[limit_ridx].basic_var];
+        pivot(limit_ridx, enter_id, limit_pos);
+        update_nonbasic_value(old_basic, limit_target);
+        if (old_basic == obj_var) {
+            res.status = OptResult::OPTIMAL;
+            res.value = obj_var->value;
+            model_delta_valid_ = false;
+            return res;
+        }
+    }
+    return res;
+}
+
 } // namespace helix

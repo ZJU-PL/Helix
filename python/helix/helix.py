@@ -4537,3 +4537,211 @@ def parse_smt2_file(f, sorts=None, decls=None, ctx=None):
         Helix_parse_smtlib2_file_with_decls(ctx.ref(), str(f), ssz, snames, ssorts, dsz, dnames, ddecls),
         ctx,
     )
+
+
+# =========================================================================
+# Optimization Modulo Theories (Optimize / OptimizeObjective)
+# =========================================================================
+
+
+class OptimizeObjective:
+    """Handle for an objective added via `Optimize.maximize()`, `minimize()`, or `add_soft()`."""
+
+    def __init__(self, opt, idx: int, is_max: bool):
+        self._opt = opt
+        self._idx = int(idx)
+        self._is_max = bool(is_max)
+
+    def lower(self):
+        """Return the lower bound of the objective from the last `check()`."""
+        opt = self._opt
+        return _to_expr_ref(Helix_optimize_get_lower(opt.ctx.ref(), opt.optimize, self._idx), opt.ctx)
+
+    def upper(self):
+        """Return the upper bound of the objective from the last `check()`."""
+        opt = self._opt
+        return _to_expr_ref(Helix_optimize_get_upper(opt.ctx.ref(), opt.optimize, self._idx), opt.ctx)
+
+    def lower_values(self):
+        """Return the lower bound as `[inf_coeff, finite, eps_coeff]` (`a*oo + b + c*epsilon`)."""
+        opt = self._opt
+        return AstVector(Helix_optimize_get_lower_as_vector(opt.ctx.ref(), opt.optimize, self._idx), opt.ctx)
+
+    def upper_values(self):
+        """Return the upper bound as `[inf_coeff, finite, eps_coeff]` (`a*oo + b + c*epsilon`)."""
+        opt = self._opt
+        return AstVector(Helix_optimize_get_upper_as_vector(opt.ctx.ref(), opt.optimize, self._idx), opt.ctx)
+
+    def value(self):
+        """Return the optimal value (`upper()` for maximize, `lower()` for minimize/add_soft)."""
+        return self.upper() if self._is_max else self.lower()
+
+    def __str__(self):
+        return f"{self._idx}:{self._is_max}"
+
+
+class Optimize(HelixPPObject):
+    """OMT / MaxSMT optimizer supporting `maximize`, `minimize`, `add_soft`, and lex/box/pareto."""
+
+    def __init__(self, optimize=None, ctx=None):
+        self.ctx = _get_ctx(ctx)
+        self.optimize = Helix_mk_optimize(self.ctx.ref()) if optimize is None else optimize
+        Helix_optimize_inc_ref(self.ctx.ref(), self.optimize)
+
+    def __del__(self):
+        if (
+            getattr(self, "ctx", None) is not None
+            and self.ctx.ref() is not None
+            and self.optimize is not None
+            and Helix_optimize_dec_ref is not None
+        ):
+            Helix_optimize_dec_ref(self.ctx.ref(), self.optimize)
+            self.optimize = None
+
+    def __copy__(self):
+        return self.translate(self.ctx)
+
+    def __deepcopy__(self, memo=None):
+        return self.translate(self.ctx)
+
+    def __enter__(self):
+        self.push()
+        return self
+
+    def __exit__(self, *exc_info):
+        self.pop()
+
+    def set(self, *args, **keys):
+        """Set optimizer options (e.g. `priority='box'`, `priority='pareto'`, `maxsat_engine='linear'`)."""
+        p = args2params(args, keys, self.ctx)
+        Helix_optimize_set_params(self.ctx.ref(), self.optimize, p.params)
+
+    def help(self):
+        print(Helix_optimize_get_help(self.ctx.ref(), self.optimize))
+
+    def param_descrs(self):
+        return ParamDescrsRef(Helix_optimize_get_param_descrs(self.ctx.ref(), self.optimize), self.ctx)
+
+    def assert_exprs(self, *args):
+        args = _get_args(args)
+        bs = BoolSort(self.ctx)
+        for arg in args:
+            if isinstance(arg, (Goal, AstVector)):
+                for f in arg:
+                    Helix_optimize_assert(self.ctx.ref(), self.optimize, f.as_ast())
+            else:
+                a = bs.cast(arg)
+                Helix_optimize_assert(self.ctx.ref(), self.optimize, a.as_ast())
+
+    def add(self, *args):
+        self.assert_exprs(*args)
+
+    def __iadd__(self, fml):
+        self.add(fml)
+        return self
+
+    def assert_and_track(self, a, p):
+        if isinstance(p, str):
+            p = Bool(p, self.ctx)
+        a = BoolSort(self.ctx).cast(a)
+        _hx_assert(isinstance(p, BoolRef) and is_const(p), "Tracking literal must be a Boolean constant or string")
+        Helix_optimize_assert_and_track(self.ctx.ref(), self.optimize, a.as_ast(), p.as_ast())
+
+    def add_soft(self, arg, weight="1", id=None):
+        """Add a weighted soft constraint (penalty paid if violated). Groups share `id`."""
+        if _is_int(weight):
+            weight = str(weight)
+        elif isinstance(weight, float):
+            weight = f"{weight:.12g}"
+        elif isinstance(weight, Fraction):
+            weight = f"{weight.numerator}/{weight.denominator}"
+        _hx_assert(isinstance(weight, str), "weight should be an int, float, Fraction, or str")
+        gid = to_symbol("" if id is None else id, self.ctx)
+
+        def _asoft(a):
+            a = BoolSort(self.ctx).cast(a)
+            idx = Helix_optimize_assert_soft(self.ctx.ref(), self.optimize, a.as_ast(), weight, gid)
+            return OptimizeObjective(self, idx, is_max=False)
+
+        if isinstance(arg, (list, tuple)):
+            return [_asoft(a) for a in arg]
+        return _asoft(arg)
+
+    def maximize(self, arg):
+        _hx_assert(is_expr(arg), "Helix expression expected")
+        return OptimizeObjective(self, Helix_optimize_maximize(self.ctx.ref(), self.optimize, arg.as_ast()), is_max=True)
+
+    def minimize(self, arg):
+        _hx_assert(is_expr(arg), "Helix expression expected")
+        return OptimizeObjective(self, Helix_optimize_minimize(self.ctx.ref(), self.optimize, arg.as_ast()), is_max=False)
+
+    def set_initial_value(self, var, value):
+        value = var.sort().cast(value)
+        Helix_optimize_set_initial_value(self.ctx.ref(), self.optimize, var.as_ast(), value.as_ast())
+
+    def push(self):
+        Helix_optimize_push(self.ctx.ref(), self.optimize)
+
+    def pop(self):
+        Helix_optimize_pop(self.ctx.ref(), self.optimize)
+
+    def check(self, *assumptions):
+        assumptions = _get_args(assumptions)
+        bs = BoolSort(self.ctx)
+        casted = [bs.cast(a) for a in assumptions]
+        num = len(casted)
+        _assumps = (Ast * num)(*[a.as_ast() for a in casted])
+        return CheckSatResult(Helix_optimize_check(self.ctx.ref(), self.optimize, num, _assumps))
+
+    def reason_unknown(self) -> str:
+        return Helix_optimize_get_reason_unknown(self.ctx.ref(), self.optimize)
+
+    def model(self):
+        raw = Helix_optimize_get_model(self.ctx.ref(), self.optimize)
+        if not raw or raw.value is None:
+            raise HelixException("model is not available")
+        return ModelRef(raw, self.ctx)
+
+    def unsat_core(self):
+        return AstVector(Helix_optimize_get_unsat_core(self.ctx.ref(), self.optimize), self.ctx)
+
+    def lower(self, obj):
+        _hx_assert(isinstance(obj, OptimizeObjective), "OptimizeObjective handle expected")
+        return obj.lower()
+
+    def upper(self, obj):
+        _hx_assert(isinstance(obj, OptimizeObjective), "OptimizeObjective handle expected")
+        return obj.upper()
+
+    def lower_values(self, obj):
+        _hx_assert(isinstance(obj, OptimizeObjective), "OptimizeObjective handle expected")
+        return obj.lower_values()
+
+    def upper_values(self, obj):
+        _hx_assert(isinstance(obj, OptimizeObjective), "OptimizeObjective handle expected")
+        return obj.upper_values()
+
+    def assertions(self):
+        return AstVector(Helix_optimize_get_assertions(self.ctx.ref(), self.optimize), self.ctx)
+
+    def objectives(self):
+        return AstVector(Helix_optimize_get_objectives(self.ctx.ref(), self.optimize), self.ctx)
+
+    def statistics(self):
+        return Statistics(Helix_optimize_get_statistics(self.ctx.ref(), self.optimize), self.ctx)
+
+    def from_string(self, s):
+        Helix_optimize_from_string(self.ctx.ref(), self.optimize, str(s))
+
+    def from_file(self, filename):
+        Helix_optimize_from_file(self.ctx.ref(), self.optimize, str(filename))
+
+    def sexpr(self) -> str:
+        return Helix_optimize_to_string(self.ctx.ref(), self.optimize)
+
+    def __repr__(self):
+        return self.sexpr()
+
+    def translate(self, target):
+        _hx_assert(isinstance(target, Context), "Context expected")
+        return Optimize(Helix_optimize_translate(self.ctx.ref(), self.optimize, target.ref()), target)

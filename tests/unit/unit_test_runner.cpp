@@ -10,6 +10,7 @@ int run_arrays_quant_tests();
 int run_mbp_ef_tests();
 int run_parser_tests();
 int run_infra_tests();
+int run_opt_tests();
 
 namespace {
 
@@ -28,6 +29,7 @@ constexpr TestSuite kSuites[] = {
     {"mbp_ef",        run_mbp_ef_tests},
     {"parser",        run_parser_tests},
     {"infra",         run_infra_tests},
+    {"opt",           run_opt_tests},
 };
 
 void print_suites(std::ostream& out) {
