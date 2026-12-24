@@ -76,17 +76,47 @@ Term* mk_fresh_bool(Theory& th, std::string_view prefix, uint64_t& ctr) {
     return th.term(fn);
 }
 
-Rational eval_penalty(HelixSolver& s, const std::vector<SoftConstraint>& softs) {
+bool contains_unverifiable_term(Term* root) {
+    if (!root) return false;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
+    std::vector<Term*> stk{root};
+    while (!stk.empty()) {
+        Term* t = stk.back();
+        stk.pop_back();
+        if (!t || !vis.insert(t).second) continue;
+        if (t->is_quantified() || t->is_lambda() || t->is_match()) return true;
+        if (t->is_annotated()) {
+            stk.push_back(t->as_annot()->subterm());
+        } else if (t->is_let()) {
+            auto* lt = t->as_let();
+            for (Term* v : lt->values()) stk.push_back(v);
+            stk.push_back(lt->subterm());
+        } else if (t->is_application()) {
+            for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+        }
+    }
+    return false;
+}
+
+Rational eval_penalty(HelixSolver& s,
+                      const std::vector<SoftConstraint>& softs,
+                      const std::vector<Term*>* orig_sels = nullptr) {
     if (softs.empty()) return Rational::zero();
-    std::vector<Term*> ts;
-    ts.reserve(softs.size());
-    for (const auto& sc : softs) ts.push_back(sc.formula);
-    auto vals = s.get_value(ts);
     Term* t_true = s.theory().true_term();
     Rational cost = Rational::zero();
-    for (size_t i = 0; i < softs.size(); ++i) {
-        if (vals[i].value != t_true) {
-            cost = cost.add(softs[i].weight);
+    if (orig_sels && orig_sels->size() == softs.size()) {
+        auto rvals = s.get_value(*orig_sels);
+        for (size_t i = 0; i < softs.size(); ++i) {
+            if (rvals[i].value == t_true) continue;
+            if (!s.is_verified_true(softs[i].formula)) {
+                cost = cost.add(softs[i].weight);
+            }
+        }
+        return cost;
+    }
+    for (const auto& sc : softs) {
+        if (!s.is_verified_true(sc.formula)) {
+            cost = cost.add(sc.weight);
         }
     }
     return cost;
@@ -454,7 +484,8 @@ std::vector<Term*> trim_core(HelixSolver& s,
                              bool& have_model,
                              Rational& upper,
                              MaxSmtResult& res,
-                             bool enable_rotate) {
+                             bool enable_rotate,
+                             const std::vector<Term*>* orig_sels = nullptr) {
     if (core.size() <= 2 || core.size() > 12) return core;
     std::vector<Term*> trial;
     trial.reserve(core.size());
@@ -471,7 +502,7 @@ std::vector<Term*> trim_core(HelixSolver& s,
             core = trial;
         } else {
             if (enable_rotate && r == LBool::SAT) {
-                Rational cur = eval_penalty(s, softs);
+                Rational cur = eval_penalty(s, softs, orig_sels);
                 if (!have_model || cur < upper) {
                     upper = cur;
                     have_model = true;
@@ -512,12 +543,38 @@ MaxSmtResult solve_linear(HelixSolver& s,
                           bool commit_optimal) {
     MaxSmtResult res;
     Theory& th = s.theory();
-    Term* cost_term = build_cost_term(th, softs);
     Rational best = Rational::zero();
     bool have_model = false;
+    uint64_t aux_ctr = 0;
 
     {
         ScopedPop scope(s);
+        bool any_unver = false;
+        for (const auto& sc : softs) {
+            if (contains_unverifiable_term(sc.formula)) {
+                any_unver = true;
+                break;
+            }
+        }
+        std::vector<Term*> orig_sels;
+        std::vector<SoftConstraint> sel_softs;
+        if (any_unver) {
+            orig_sels.reserve(softs.size());
+            sel_softs.reserve(softs.size());
+            for (const auto& sc : softs) {
+                if (contains_unverifiable_term(sc.formula)) {
+                    Term* r = mk_fresh_bool(th, "@lin_r_", aux_ctr);
+                    s.assert_term(th.mk_implies(r, sc.formula));
+                    orig_sels.push_back(r);
+                    sel_softs.push_back({r, sc.weight});
+                } else {
+                    orig_sels.push_back(sc.formula);
+                    sel_softs.push_back(sc);
+                }
+            }
+        }
+        Term* cost_term = build_cost_term(th, any_unver ? sel_softs : softs);
+        const std::vector<Term*>* sel_ptr = any_unver ? &orig_sels : nullptr;
         while (true) {
             LBool r = s.check_sat();
             if (r == LBool::UNKNOWN) {
@@ -542,13 +599,18 @@ MaxSmtResult solve_linear(HelixSolver& s,
                 res.upper = OptValue::from_rational(best);
                 break;
             }
-            Rational cur = eval_penalty(s, softs);
-            if (!have_model || cur < best) {
-                best = cur;
-                have_model = true;
-                capture_solver_model(s, res.const_model, res.model_string,
-                                     res.func_interps, res.sort_universes, res.div_zero_interps);
+            Rational cur = eval_penalty(s, softs, sel_ptr);
+            if (have_model && !(cur < best)) {
+                res.status = LBool::UNKNOWN;
+                res.lower = OptValue::zero();
+                res.upper = OptValue::from_rational(best);
+                res.reason_unknown = "linear MaxSMT progress stalled";
+                return res;
             }
+            best = cur;
+            have_model = true;
+            capture_solver_model(s, res.const_model, res.model_string,
+                                 res.func_interps, res.sort_universes, res.div_zero_interps);
             if (best.is_zero()) {
                 res.status = LBool::SAT;
                 res.lower = OptValue::zero();
@@ -560,6 +622,7 @@ MaxSmtResult solve_linear(HelixSolver& s,
     }
 
     if (commit_optimal && res.status == LBool::SAT) {
+        Term* cost_term = build_cost_term(th, softs);
         assert_cost_le(s, cost_term, best);
     }
     return res;
@@ -587,6 +650,8 @@ MaxSmtResult solve_maxres(HelixSolver& s,
 
     std::vector<ActiveSoft> active;
     active.reserve(softs.size());
+    std::vector<Term*> orig_sels;
+    orig_sels.reserve(softs.size());
 
     {
         ScopedPop scope(s);
@@ -595,6 +660,7 @@ MaxSmtResult solve_maxres(HelixSolver& s,
             upper = upper.add(sc.weight);
             Term* r = mk_fresh_bool(th, "@maxres_r_", aux_ctr);
             s.assert_term(th.mk_implies(r, sc.formula));
+            orig_sels.push_back(r);
             active.push_back({r, sc.weight});
         }
 
@@ -659,7 +725,10 @@ MaxSmtResult solve_maxres(HelixSolver& s,
                     return res;
                 }
                 if (r == LBool::SAT) {
-                    Rational cur = eval_penalty(s, softs);
+                    Rational cur = eval_penalty(s, softs, &orig_sels);
+                    if (assumps.size() == active.size() && core_lower < cur) {
+                        cur = core_lower;
+                    }
                     if (!have_model || cur < upper) {
                         upper = cur;
                         have_model = true;
@@ -677,8 +746,8 @@ MaxSmtResult solve_maxres(HelixSolver& s,
                         // All literals in this tier are simultaneously satisfiable.
                         if (assumps.size() == active.size()) {
                             res.status = LBool::SAT;
-                            res.lower = OptValue::from_rational(upper);
-                            res.upper = OptValue::from_rational(upper);
+                            res.lower = OptValue::from_rational(core_lower);
+                            res.upper = OptValue::from_rational(core_lower);
                             aborted = true;
                         } else {
                             Rational next_w;
@@ -702,7 +771,7 @@ MaxSmtResult solve_maxres(HelixSolver& s,
                     return res;
                 }
                 if (core.size() > 2 && core.size() <= 12) {
-                    core = trim_core(s, std::move(core), softs, have_model, upper, res, cfg.enable_core_rotate);
+                    core = trim_core(s, std::move(core), softs, have_model, upper, res, cfg.enable_core_rotate, &orig_sels);
                 }
                 if (have_model && best_lb() >= upper) {
                     res.status = LBool::SAT;
@@ -801,7 +870,8 @@ MaxSmtResult solve_maxres(HelixSolver& s,
             } else if (active.empty()) {
                 LBool fr = s.check_sat();
                 if (fr == LBool::SAT) {
-                    Rational cur = eval_penalty(s, softs);
+                    Rational cur = eval_penalty(s, softs, &orig_sels);
+                    if (core_lower < cur) cur = core_lower;
                     capture_solver_model(s, res.const_model, res.model_string,
                                          res.func_interps, res.sort_universes, res.div_zero_interps);
                     res.status = LBool::SAT;
@@ -847,6 +917,8 @@ MaxSmtResult solve_rc2(HelixSolver& s,
     std::vector<std::unique_ptr<Totalizer>> totalizers;
     std::vector<ActiveSoft> active;
     active.reserve(softs.size());
+    std::vector<Term*> orig_sels;
+    orig_sels.reserve(softs.size());
 
     {
         ScopedPop scope(s);
@@ -855,6 +927,7 @@ MaxSmtResult solve_rc2(HelixSolver& s,
             upper = upper.add(sc.weight);
             Term* r = mk_fresh_bool(th, "@rc2_r_", aux_ctr);
             s.assert_term(th.mk_implies(r, sc.formula));
+            orig_sels.push_back(r);
             active.push_back({r, sc.weight, nullptr, 0});
         }
 
@@ -902,7 +975,10 @@ MaxSmtResult solve_rc2(HelixSolver& s,
                 return res;
             }
             if (r == LBool::SAT) {
-                Rational cur = eval_penalty(s, softs);
+                Rational cur = eval_penalty(s, softs, &orig_sels);
+                if (assumps.size() == active.size() && core_lower < cur) {
+                    cur = core_lower;
+                }
                 if (!have_model || cur < upper) {
                     upper = cur;
                     have_model = true;
@@ -910,9 +986,10 @@ MaxSmtResult solve_rc2(HelixSolver& s,
                                          res.func_interps, res.sort_universes, res.div_zero_interps);
                 }
                 if ((have_model && best_lb() >= upper) || assumps.size() == active.size()) {
+                    const Rational opt_c = (assumps.size() == active.size() && core_lower < upper) ? core_lower : upper;
                     res.status = LBool::SAT;
-                    res.lower = OptValue::from_rational(upper);
-                    res.upper = OptValue::from_rational(upper);
+                    res.lower = OptValue::from_rational(opt_c);
+                    res.upper = OptValue::from_rational(opt_c);
                     break;
                 }
                 Rational next_w;
@@ -1025,7 +1102,8 @@ MaxSmtResult solve_rc2(HelixSolver& s,
             } else if (active.empty()) {
                 LBool fr = s.check_sat();
                 if (fr == LBool::SAT) {
-                    Rational cur = eval_penalty(s, softs);
+                    Rational cur = eval_penalty(s, softs, &orig_sels);
+                    if (core_lower < cur) cur = core_lower;
                     capture_solver_model(s, res.const_model, res.model_string,
                                          res.func_interps, res.sort_universes, res.div_zero_interps);
                     res.status = LBool::SAT;
@@ -1129,7 +1207,7 @@ bool try_solve_maxlex(HelixSolver& s,
     sub_cfg.maxlex_enable = false;
     for (size_t b = 0; b < blocks.size(); ++b) {
         bool is_last = (b + 1 == blocks.size());
-        MaxSmtResult br = solve_engine(s, blocks[b], engine, !is_last, sub_cfg);
+        MaxSmtResult br = solve_engine(s, blocks[b], engine, false, sub_cfg);
         if (br.status == LBool::UNSAT) {
             out = br;
             return true;
@@ -1139,6 +1217,14 @@ bool try_solve_maxlex(HelixSolver& s,
             out.lower = OptValue::from_rational(total_cost.add(br.lower.finite));
             out.upper = OptValue::pos_inf();
             return true;
+        }
+        if (!is_last) {
+            Rational block_sum = Rational::zero();
+            for (const auto& sc_item : blocks[b]) block_sum = block_sum.add(sc_item.weight);
+            if (br.upper.finite < block_sum) {
+                Term* cost_term = build_cost_term(s.theory(), blocks[b]);
+                assert_cost_le(s, cost_term, br.upper.finite);
+            }
         }
         total_cost = total_cost.add(br.upper.finite);
         out.const_model = std::move(br.const_model);

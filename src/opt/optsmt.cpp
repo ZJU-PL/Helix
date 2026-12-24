@@ -103,8 +103,21 @@ bool is_pure_linear_term(const Term* root) {
         stk.pop_back();
         if (!t || !vis.insert(t).second) continue;
         const Sort* rs = t->sort()->real_sort();
-        if (!rs->is_bool_sort() && !rs->is_int_sort() && !rs->is_real_sort()) return false;
+        const bool is_uninterp_atom_sort =
+            !rs->is_bool_sort() && !rs->is_int_sort() && !rs->is_real_sort() &&
+            !rs->is_internal() && !rs->is_array_sort() && !rs->is_bitvec_sort() &&
+            !rs->is_datatype_sort() && !rs->is_finite_field_sort() && rs->num_args() == 0;
+        if (!rs->is_bool_sort() && !rs->is_int_sort() && !rs->is_real_sort() && !is_uninterp_atom_sort) {
+            return false;
+        }
         if (t->is_quantified() || t->is_lambda() || t->is_match()) return false;
+        if (is_uninterp_atom_sort) {
+            if (!t->is_application() || !t->as_app()->function()->is_uninterpreted() ||
+                t->as_app()->num_params() != 0) {
+                return false;
+            }
+            continue;
+        }
         if (t->is_annotated()) {
             stk.push_back(t->as_annot()->subterm());
         } else if (t->is_let()) {
@@ -848,16 +861,18 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
                         s.push(1);
                         s.assert_term(th.mk_eq(it.proxy_var, th.constant(rval, th.real_sort())));
                         LBool eqr = s.check_sat();
-                        s.pop(1);
                         if (eqr == LBool::UNSAT) {
+                            s.pop(1);
                             cand = OptValue::from_rational(rval, -1);
                         } else if (eqr == LBool::SAT) {
                             if (cand > it.best) {
                                 it.best = cand;
                                 capture_out_model();
                             }
+                            s.pop(1);
                             return;
                         } else {
+                            s.pop(1);
                             return;
                         }
                     }

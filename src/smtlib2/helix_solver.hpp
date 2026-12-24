@@ -81,6 +81,7 @@ public:
     std::vector<Term*> get_unsat_core() override;
     std::vector<Term*> get_unsat_assumptions() override;
     std::vector<GetValueResult> get_value(std::span<Term* const> terms) override;
+    bool is_verified_true(Term* term);
     std::vector<std::pair<std::string, bool>> get_assignment() override;
     std::string get_model_string() override;
     std::vector<ModelBuilder::FuncInterpData> get_model_func_interps();

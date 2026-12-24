@@ -177,6 +177,7 @@ private:
 
     bool saw_incomplete_ = false;
     bool saw_nonquant_incomplete_ = false;
+    std::vector<std::pair<bool, bool>> incomplete_marks_;
     bool ite_flattening_ = true;
     const std::unordered_set<Term*, TermPtrHash, TermPtrEq>* shared_terms_ = nullptr;
     uint32_t skolem_ctr_ = 0;

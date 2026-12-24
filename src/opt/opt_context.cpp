@@ -97,7 +97,9 @@ public:
 
     Term* translate_term(Term* t) {
         if (!t) return nullptr;
-        if (auto it = term_map_.find(t); it != term_map_.end()) return it->second;
+        if (var_map_.empty()) {
+            if (auto it = term_map_.find(t); it != term_map_.end()) return it->second;
+        }
         Term* res = nullptr;
         switch (t->kind()) {
             case TermKind::Variable: {
@@ -243,7 +245,7 @@ public:
                 break;
             }
         }
-        term_map_[t] = res;
+        if (var_map_.empty()) term_map_[t] = res;
         return res;
     }
 
@@ -1433,37 +1435,43 @@ Term* OptContext::evaluate_in_model(Term* root) const {
             return t;
         }
         if (nm == smtlib::AND) {
+            bool any_unknown = false;
             for (Term* p : app->parameters()) {
                 Term* v = eval(p);
                 if (v == th_.false_term()) return th_.false_term();
-                if (v != th_.true_term()) return t;
+                if (v != th_.true_term()) any_unknown = true;
             }
-            return th_.true_term();
+            return any_unknown ? t : th_.true_term();
         }
         if (nm == smtlib::OR) {
+            bool any_unknown = false;
             for (Term* p : app->parameters()) {
                 Term* v = eval(p);
                 if (v == th_.true_term()) return th_.true_term();
-                if (v != th_.false_term()) return t;
+                if (v != th_.false_term()) any_unknown = true;
             }
-            return th_.false_term();
+            return any_unknown ? t : th_.false_term();
         }
         if (nm == smtlib::IMPLIES) {
+            bool any_unknown = false;
             for (size_t i = 0; i + 1 < app->num_params(); ++i) {
                 Term* v = eval(app->param(i));
                 if (v == th_.false_term()) return th_.true_term();
-                if (v != th_.true_term()) return t;
+                if (v != th_.true_term()) any_unknown = true;
             }
-            return eval(app->param(app->num_params() - 1));
+            Term* cons = eval(app->param(app->num_params() - 1));
+            if (cons == th_.true_term()) return th_.true_term();
+            if (any_unknown) return t;
+            return cons;
         }
-        if (nm == smtlib::XOR && app->num_params() == 2) {
-            Term* a = eval(app->param(0));
-            Term* b = eval(app->param(1));
-            if ((a == th_.true_term() || a == th_.false_term()) &&
-                (b == th_.true_term() || b == th_.false_term())) {
-                return (a != b) ? th_.true_term() : th_.false_term();
+        if (nm == smtlib::XOR && app->num_params() >= 2) {
+            bool acc = false;
+            for (Term* p : app->parameters()) {
+                Term* v = eval(p);
+                if (v == th_.true_term()) acc = !acc;
+                else if (v != th_.false_term()) return t;
             }
-            return t;
+            return acc ? th_.true_term() : th_.false_term();
         }
         if (nm == smtlib::ITE && app->num_params() == 3) {
             Term* c = eval(app->param(0));
@@ -1547,27 +1555,53 @@ Term* OptContext::evaluate_in_model(Term* root) const {
             args.push_back(v);
             if (!v || !v->is_constant()) all_const = false;
         }
-        if (nm == smtlib::EQUALS && args.size() >= 2 && all_const) {
-            for (size_t i = 1; i < args.size(); ++i) {
-                bool eq = (args[0] == args[i]);
-                if (!eq && args[0]->sort()->is_numeric_sort() && args[i]->sort()->is_numeric_sort()) {
-                    eq = (args[0]->as_const()->rational() == args[i]->as_const()->rational());
+        auto vals_eq_opt = [&](Term* a, Term* b) -> std::optional<bool> {
+            if (!a || !b) return std::nullopt;
+            if (a == b) return true;
+            bool ab = (a == th_.true_term() || a == th_.false_term());
+            bool bb = (b == th_.true_term() || b == th_.false_term());
+            if (ab && bb) return a == b;
+            if (a->is_constant() && b->is_constant()) {
+                if (a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
+                    return a->as_const()->rational() == b->as_const()->rational();
                 }
-                if (!eq) return th_.false_term();
+                if (a->as_const()->const_kind() == b->as_const()->const_kind()) {
+                    if (a->as_const()->is_string()) {
+                        return a->as_const()->raw_string() == b->as_const()->raw_string();
+                    }
+                    if (a->sort()->real_sort() == b->sort()->real_sort()) {
+                        return a->as_const()->rational() == b->as_const()->rational();
+                    }
+                }
             }
-            return th_.true_term();
+            if (a->is_application() && b->is_application() &&
+                a->as_app()->num_params() == 0 && b->as_app()->num_params() == 0 &&
+                a->as_app()->function()->is_model_value() &&
+                b->as_app()->function()->is_model_value() &&
+                a->sort()->real_sort() == b->sort()->real_sort()) {
+                return a == b;
+            }
+            return std::nullopt;
+        };
+        if (nm == smtlib::EQUALS && args.size() >= 2) {
+            bool any_unknown = false;
+            for (size_t i = 1; i < args.size(); ++i) {
+                auto eq = vals_eq_opt(args[0], args[i]);
+                if (eq.has_value() && !*eq) return th_.false_term();
+                if (!eq.has_value()) any_unknown = true;
+            }
+            if (!any_unknown) return th_.true_term();
         }
-        if (nm == smtlib::DISTINCT && args.size() >= 2 && all_const) {
+        if (nm == smtlib::DISTINCT && args.size() >= 2) {
+            bool any_unknown = false;
             for (size_t i = 0; i < args.size(); ++i) {
                 for (size_t j = i + 1; j < args.size(); ++j) {
-                    bool eq = (args[i] == args[j]);
-                    if (!eq && args[i]->sort()->is_numeric_sort() && args[j]->sort()->is_numeric_sort()) {
-                        eq = (args[i]->as_const()->rational() == args[j]->as_const()->rational());
-                    }
-                    if (eq) return th_.false_term();
+                    auto eq = vals_eq_opt(args[i], args[j]);
+                    if (eq.has_value() && *eq) return th_.false_term();
+                    if (!eq.has_value()) any_unknown = true;
                 }
             }
-            return th_.true_term();
+            if (!any_unknown) return th_.true_term();
         }
         if (!args.empty() && all_const && args[0]->sort()->is_numeric_sort()) {
             Sort* rs = app->sort()->real_sort();
@@ -1589,8 +1623,15 @@ Term* OptContext::evaluate_in_model(Term* root) const {
                 for (Term* a : args) acc = acc.mul(get_r(a));
                 return th_.constant(acc, rs);
             }
-            if (nm == smtlib::DIVIDE && args.size() == 2 && !get_r(args[1]).is_zero()) {
-                return th_.constant(get_r(args[0]).div(get_r(args[1])), rs);
+            if (nm == smtlib::DIVIDE && args.size() >= 2) {
+                bool zero_div = false;
+                Rational acc = get_r(args[0]);
+                for (size_t i = 1; i < args.size(); ++i) {
+                    Rational d = get_r(args[i]);
+                    if (d.is_zero()) { zero_div = true; break; }
+                    acc = acc.div(d);
+                }
+                if (!zero_div) return th_.constant(acc, rs);
             }
             if (nm == smtlib::DIV && args.size() == 2 && !get_r(args[1]).is_zero() &&
                 get_r(args[0]).is_integral() && get_r(args[1]).is_integral()) {
@@ -1615,10 +1656,45 @@ Term* OptContext::evaluate_in_model(Term* root) const {
             if (nm == smtlib::TO_INT && args.size() == 1) {
                 return th_.constant(get_r(args[0]).floor(), th_.int_sort());
             }
-            if (nm == smtlib::LT && args.size() == 2) return mk_b(get_r(args[0]) < get_r(args[1]));
-            if (nm == smtlib::LEQ && args.size() == 2) return mk_b(get_r(args[0]) <= get_r(args[1]));
-            if (nm == smtlib::GT && args.size() == 2) return mk_b(get_r(args[0]) > get_r(args[1]));
-            if (nm == smtlib::GEQ && args.size() == 2) return mk_b(get_r(args[0]) >= get_r(args[1]));
+            if (nm == smtlib::IS_INT && args.size() == 1) {
+                return mk_b(get_r(args[0]).is_integral());
+            }
+            if (nm == smtlib::DIVISIBLE && args.size() == 1 && !fn->indices().empty() &&
+                get_r(args[0]).is_integral()) {
+                BigInt d(std::string(fn->indices()[0]));
+                if (!d.is_zero()) {
+                    Rational r = get_r(args[0]).div(Rational::value_of(d));
+                    return mk_b(r.is_integral());
+                }
+            }
+            if (nm == smtlib::LT && args.size() >= 2) {
+                bool ok = true;
+                for (size_t i = 0; i + 1 < args.size(); ++i) {
+                    if (!(get_r(args[i]) < get_r(args[i + 1]))) { ok = false; break; }
+                }
+                return mk_b(ok);
+            }
+            if (nm == smtlib::LEQ && args.size() >= 2) {
+                bool ok = true;
+                for (size_t i = 0; i + 1 < args.size(); ++i) {
+                    if (!(get_r(args[i]) <= get_r(args[i + 1]))) { ok = false; break; }
+                }
+                return mk_b(ok);
+            }
+            if (nm == smtlib::GT && args.size() >= 2) {
+                bool ok = true;
+                for (size_t i = 0; i + 1 < args.size(); ++i) {
+                    if (!(get_r(args[i]) > get_r(args[i + 1]))) { ok = false; break; }
+                }
+                return mk_b(ok);
+            }
+            if (nm == smtlib::GEQ && args.size() >= 2) {
+                bool ok = true;
+                for (size_t i = 0; i + 1 < args.size(); ++i) {
+                    if (!(get_r(args[i]) >= get_r(args[i + 1]))) { ok = false; break; }
+                }
+                return mk_b(ok);
+            }
         }
         auto fit = fmap.find(fn);
         if (fit != fmap.end()) {
@@ -1626,7 +1702,8 @@ Term* OptContext::evaluate_in_model(Term* root) const {
                 if (e.args.size() != args.size()) continue;
                 bool match = true;
                 for (size_t i = 0; i < args.size(); ++i) {
-                    if (e.args[i] != args[i]) { match = false; break; }
+                    auto eq = vals_eq_opt(e.args[i], args[i]);
+                    if (!eq.has_value() || !*eq) { match = false; break; }
                 }
                 if (match) return e.ret;
             }

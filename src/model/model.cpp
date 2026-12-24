@@ -1388,6 +1388,20 @@ Term* ModelBuilder::lookup_div_zero_value(ApplicationTerm* app, Sort* rs) {
 Term* ModelBuilder::eval_uf(FunctionSymbol* fn, const std::vector<Term*>& arg_vals) {
     if (fn->num_params() == 0) {
         if (auto it = fun_defaults_.find(fn); it != fun_defaults_.end()) return it->second;
+        if (fn->is_uninterpreted_internal()) {
+            Term* ft = th_.term(fn);
+            if (CCTerm* ct = cc_.get_cc_term(ft)) {
+                return get_class_value(ct->rep());
+            }
+            if (fn->return_sort()->is_numeric_sort() && linar_.has_var(ft)) {
+                return normalize_constant(th_, th_.constant(linar_.get_model_value(ft), fn->return_sort()));
+            }
+            if (fn->return_sort()->is_bool_sort()) {
+                Literal lit = clausifier_.find_literal(ft);
+                if (!lit.is_null() && engine_.is_true(lit)) return th_.true_term();
+                return th_.false_term();
+            }
+        }
         return get_default_value(fn->return_sort());
     }
     if (auto it = fun_tables_.find(fn); it != fun_tables_.end()) {
@@ -1985,6 +1999,13 @@ Term* ModelBuilder::evaluate(Term* term) {
     Term* res = evaluate_uncached(term);
     eval_memo_[term] = res;
     return res;
+}
+
+bool ModelBuilder::is_verified_true(Term* term) {
+    if (!term) return false;
+    bool ok = true;
+    Term* v = eval_checked(term, ok);
+    return ok && v == th_.true_term();
 }
 
 Term* ModelBuilder::evaluate_uncached(Term* term) {

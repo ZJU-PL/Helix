@@ -6,6 +6,7 @@
 #include "opt/opt_context.hpp"
 
 #include <cctype>
+#include <cstdint>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
@@ -75,6 +76,7 @@ int WCNFParser::parse_stream(std::istream& in) {
     OptContext opt(th);
     apply_common_options(opt, options_);
 
+    constexpr int64_t kMaxWcnfVar = 10000000;
     std::vector<Term*> vars;
     auto ensure_var = [&](int64_t lit) -> Term* {
         int64_t idx = lit < 0 ? -lit : lit;
@@ -107,11 +109,24 @@ int WCNFParser::parse_stream(std::istream& in) {
             int64_t nvars = 0, nclauses = 0;
             std::string top_tok;
             iss >> p >> fmt >> nvars >> nclauses;
+            if (nvars < 0 || nvars > kMaxWcnfVar) {
+                std::cerr << "Invalid WCNF variable count: " << nvars << "\n";
+                return 1;
+            }
             if (fmt == "cnf") {
                 unweighted_cnf = true;
             } else if (fmt == "wcnf") {
                 if (iss >> top_tok) {
-                    top = parse_positive_weight(top_tok);
+                    try {
+                        top = parse_positive_weight(top_tok);
+                    } catch (const std::exception& ex) {
+                        std::cerr << "Invalid WCNF top weight '" << top_tok << "': " << ex.what() << "\n";
+                        return 1;
+                    }
+                    if (top.signum() < 0) {
+                        std::cerr << "Invalid WCNF top weight '" << top_tok << "': must be non-negative\n";
+                        return 1;
+                    }
                     has_top = true;
                 }
             } else {
@@ -137,6 +152,10 @@ int WCNFParser::parse_stream(std::istream& in) {
                     std::cerr << "Invalid WCNF weight '" << wtok << "': " << ex.what() << "\n";
                     return 1;
                 }
+                if (w.signum() < 0) {
+                    std::cerr << "Invalid WCNF weight '" << wtok << "': must be non-negative\n";
+                    return 1;
+                }
                 if (has_top && w >= top) {
                     is_hard = true;
                 }
@@ -147,6 +166,10 @@ int WCNFParser::parse_stream(std::istream& in) {
         int64_t lit = 0;
         while (iss >> lit) {
             if (lit == 0) break;
+            if (lit == INT64_MIN || lit > kMaxWcnfVar || lit < -kMaxWcnfVar) {
+                std::cerr << "Invalid WCNF literal: " << lit << "\n";
+                return 1;
+            }
             lits.push_back(ensure_var(lit));
         }
         Term* cl = mk_bool_clause(th, lits);

@@ -654,7 +654,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         if (r == LBool::SAT) {
             opt_model_active_ = opt_ctx_->get_model().available;
             model_valid_ = true;
-            if (options_.model_check_mode() && opt_model_active_) {
+            if (options_.model_check_mode() && opt_model_active_ && assertion_error_level_ < 0) {
                 for (Term* a : assertions_) {
                     if (opt_ctx_->evaluate_in_model(a) != theory_.true_term()) {
                         options_.logger().error("OMT model check failed on assertion");
@@ -1516,6 +1516,18 @@ std::vector<GetValueResult> HelixSolver::get_value_impl(std::span<Term* const> t
         res.push_back({t, model_->evaluate(t)});
     }
     return res;
+}
+
+bool HelixSolver::is_verified_true(Term* term) {
+    if (!term) return false;
+    if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) return false;
+    if (opt_model_active_ || bv_quant_model_active_ || ef_model_active_ ||
+        nia_bv_model_active_ || dl_model_active_ || bv_model_active_) {
+        Term* arr[1] = {term};
+        return get_value(arr)[0].value == theory_.true_term();
+    }
+    ensure_model_built();
+    return model_->is_verified_true(term);
 }
 
 std::vector<std::pair<std::string, bool>> HelixSolver::get_assignment() {

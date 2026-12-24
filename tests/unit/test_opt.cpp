@@ -1134,6 +1134,211 @@ static void test_opt_options_reuse_and_maxsmt_enhancements() {
     ++g_passed;
 }
 
+static void test_fuzz_regressions() {
+    // 1. evaluate_in_model: n-ary xor, chainable <=/</>=/>/=/distinct, left-assoc /,
+    //    is_int, divisible, Bool/model-value equality, and absorbing and/or/=> over unknown.
+    {
+        const std::string smt = R"(
+(declare-const a Real)
+(declare-const b Real)
+(declare-const c Real)
+(declare-const k Int)
+(declare-const p Bool)
+(declare-const q Bool)
+(declare-sort U 0)
+(declare-const u1 U)
+(declare-const u2 U)
+(assert (<= 0.0 a b c 10.0))
+(assert (< a b c))
+(assert (= 10.0 c))
+(assert (= k 12))
+(assert (<= (/ 20.0 2.0 2.0) c))
+(assert (distinct a b c))
+(assert (or (= u1 u2) p))
+(assert (and (not q) (=> (and q (= u1 u2)) false) p))
+(assert (distinct p q))
+(assert (xor p q false))
+(maximize a)
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        s.set_option(":produce-assertions", true);
+        s.set_option(":produce-models", true);
+        s.set_option(":model-check-mode", true);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-fuzz-eval>") == 0);
+        const std::string r = out.str();
+        // Also confirms UF-atom (= u1 u2) stays on exact Simplex-in-the-loop (sat, 10 - eps).
+        CHECK(r.find("sat") != std::string::npos);
+        CHECK(r.find("unknown") == std::string::npos);
+        CHECK(r.find("(a (+ 10 (* (- 1) epsilon)))") != std::string::npos);
+        CHECK(s.opt_context() != nullptr);
+        for (Term* a : s.get_assertions()) {
+            CHECK(s.opt_context()->evaluate_in_model(a) == s.theory().true_term());
+        }
+        // Check is_int, (_ divisible d), and absorbing and/or/=> over an unevaluated quantifier.
+        Theory& th = s.theory();
+        Term* ct = th.term(th.lookup_declared_fun("c"));
+        Term* kt = th.term(th.lookup_declared_fun("k"));
+        Sort* rs1[1] = {th.real_sort()};
+        Sort* is1[1] = {th.int_sort()};
+        std::string_view d3[1] = {"3"};
+        CHECK(s.opt_context()->evaluate_in_model(th.term(th.get_function(smtlib::IS_INT, rs1), ct)) == th.true_term());
+        CHECK(s.opt_context()->evaluate_in_model(th.term(th.get_function_with_result(smtlib::DIVISIBLE, d3, th.bool_sort(), is1), kt)) == th.true_term());
+        TermVariable* zv = th.create_term_variable("z", th.int_sort());
+        Term* q_unk = th.quantified_formula(QuantifiedFormula::FORALL,
+                                            std::vector<TermVariable*>{zv},
+                                            th.mk_eq(zv, zv));
+        Term* pt = th.term(th.lookup_declared_fun("p"));
+        CHECK(s.opt_context()->evaluate_in_model(th.mk_or(std::vector<Term*>{q_unk, pt})) == th.true_term());
+        CHECK(s.opt_context()->evaluate_in_model(th.mk_and(std::vector<Term*>{q_unk, th.mk_not(pt)})) == th.false_term());
+        CHECK(s.opt_context()->evaluate_in_model(th.mk_implies(q_unk, pt)) == th.true_term());
+        CHECK(s.opt_context()->evaluate_in_model(th.mk_implies(th.mk_not(pt), q_unk)) == th.true_term());
+    }
+
+    // 2. WCNFParser must reject malformed headers/weights/literals with rc != 0 (no uncaught throw).
+    {
+        const char* bad_inputs[] = {
+            "-1 1 0\n",
+            "p wcnf -5 1 10\n",
+            "p wcnf 999999999999 1 10\n",
+            "p wcnf 1 1 badtop\n",
+            "p wcnf 1 1 -5\n",
+            "1 -9223372036854775808 0\n",
+            "1 9999999999 0\n",
+        };
+        for (const char* txt : bad_inputs) {
+            NullLogger logger;
+            OptionMap opts(logger, true);
+            std::ostringstream out;
+            opt::WCNFParser wp(opts, out);
+            std::istringstream iss(txt);
+            CHECK(wp.parse_stream(iss) != 0);
+        }
+    }
+
+    // 3. Rejected assertion must downgrade check-sat to unknown cleanly.
+    {
+        const std::string smt = R"(
+(set-logic QF_AUFLIRA)
+(declare-const x Real)
+(declare-const b Bool)
+(assert (= (* x x) 1.0))
+(assert-soft b :weight 3)
+(check-sat)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        s.set_option(":produce-assertions", true);
+        s.set_option(":produce-models", true);
+        s.set_option(":model-check-mode", true);
+        s.set_option(":continue-on-error", true);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        (void)p.parse_string(smt, "<test-fuzz-err-guard>");
+        const std::string r = out.str();
+        CHECK(r.find("error") != std::string::npos);
+        CHECK(r.find("unknown") != std::string::npos);
+    }
+
+    // 4. maxres/rc2 must not mis-score satisfied quantified soft constraints as penalized.
+    for (const char* eng : {"maxres", "rc2", "linear"}) {
+        const std::string smt = std::string(R"(
+(set-logic LRA)
+(set-option :opt.maxsat_engine )") + eng + R"()
+(declare-const x Real)
+(declare-const p Bool)
+(assert p)
+(assert-soft (forall ((q Real)) (or p (>= q 0.0) (<= q 0.0))) :weight 16)
+(assert-soft (forall ((q Real)) (or p (= q q))) :weight 19)
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        s.set_option(":produce-models", true);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-fuzz-quant-soft>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("sat") != std::string::npos);
+        CHECK(r.find("(soft 0)") != std::string::npos);
+    }
+
+    // 5. Negated quantified formula whose body cannot be evaluated concretely must not
+    //    flip from unknown -> false -> true and trick MaxSMT/maxlex into false UNSAT (s211419).
+    for (const char* eng : {"maxres", "rc2", "linear"}) {
+        const std::string smt = std::string(R"(
+(set-logic LRA)
+(set-option :opt.priority box)
+(set-option :opt.maxlex_enable true)
+(set-option :opt.maxsat_engine )") + eng + R"()
+(declare-fun v0 () Bool)
+(declare-fun v1 () Bool)
+(declare-fun v3 () Bool)
+(declare-fun v4 () Bool)
+(declare-fun v6 () Bool)
+(declare-fun r9 () Real)
+(assert (> 4277714.0 r9))
+(assert-soft (not (exists ((q0 Real) (q1 Real) (q2 Real) (q3 Real)) v6)) :weight 18)
+(assert-soft (not (forall ((q20 Bool)) (not (distinct q20 v4 (> 4277714.0 r9) q20 (< 6413.0 (- 36.0 36.0)) q20 v1 q20 q20 q20 (exists ((q0 Real) (q1 Real) (q2 Real) (q3 Real)) (or (not (< q1 q3)) (forall ((q0 Real) (q1 Real) (q2 Real) (q3 Real)) v1) v0 v4 v3 (not (exists ((q0 Real) (q1 Real) (q2 Real) (q3 Real)) v6)) v4)))))) :weight 19)
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        s.set_option(":produce-models", true);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-fuzz-s211419>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("unsat") == std::string::npos);
+        CHECK(r.find("sat") != std::string::npos);
+        CHECK(r.find("(soft 19)") != std::string::npos);
+    }
+
+    // 6. symba box must capture the model before popping the active-diseq witness scope (s204575).
+    {
+        const std::string smt = R"(
+(set-logic QF_LRA)
+(set-option :opt.priority box)
+(set-option :opt.optsmt_engine symba)
+(declare-const x Real)
+(declare-const y Real)
+(declare-const z Real)
+(declare-const b Bool)
+(assert b)
+(assert (= z 1.0))
+(assert (<= x 5.0))
+(maximize y)
+(maximize x)
+(check-sat)
+(get-objectives)
+(get-model)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        s.set_option(":produce-models", true);
+        s.set_option(":model-check-mode", true);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-fuzz-s204575>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("ERROR") == std::string::npos);
+        CHECK(r.find("sat") != std::string::npos);
+        CHECK(r.find("(y oo)") != std::string::npos);
+        CHECK(r.find("(x 5)") != std::string::npos);
+        CHECK(r.find("(define-fun z () Real\n  1.0)") != std::string::npos);
+        CHECK(r.find("(define-fun b () Bool\n  true)") != std::string::npos);
+    }
+
+    std::cout << "[PASS] test_fuzz_regressions\n";
+    ++g_passed;
+}
+
 int run_opt_tests() {
     std::cout << std::unitbuf;
     g_passed = 0;
@@ -1148,6 +1353,7 @@ int run_opt_tests() {
     test_qe_named_cores_array_dt_and_parsers();
     test_maxres_rc2_and_symba();
     test_opt_options_reuse_and_maxsmt_enhancements();
+    test_fuzz_regressions();
     std::cout << "All " << g_passed << " opt tests passed.\n";
     return 0;
 }

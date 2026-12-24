@@ -4135,6 +4135,7 @@ bool Clausifier::try_encode_cached_gate(Term* f, bool need_pos, bool need_neg,
 }
 
 void Clausifier::push() {
+    incomplete_marks_.emplace_back(saw_incomplete_, saw_nonquant_incomplete_);
     lit_cache_marks_.push_back(lit_cache_order_.size());
     def_flags_marks_.push_back(def_flags_undo_.size());
     gate_cache_marks_.push_back(gate_cache_undo_.size());
@@ -4147,6 +4148,12 @@ void Clausifier::push() {
 
 void Clausifier::pop() {
     bv2int_.pop();
+    if (!incomplete_marks_.empty()) {
+        auto [si, sni] = incomplete_marks_.back();
+        incomplete_marks_.pop_back();
+        saw_incomplete_ = si;
+        saw_nonquant_incomplete_ = sni;
+    }
     size_t gcm = gate_cache_marks_.back(); gate_cache_marks_.pop_back();
     while (gate_cache_undo_.size() > gcm) {
         auto [k, old_f] = std::move(gate_cache_undo_.back());
@@ -4248,6 +4255,7 @@ void Clausifier::reset() {
     bv2int_.reset();
     saw_incomplete_ = false;
     saw_nonquant_incomplete_ = false;
+    incomplete_marks_.clear();
     skolem_ctr_ = ite_ctr_ = aux_ctr_ = 0;
 }
 

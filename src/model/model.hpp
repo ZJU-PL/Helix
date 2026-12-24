@@ -30,6 +30,10 @@ public:
     // Evaluate an arbitrary ground SMT-LIB term in the built model.
     Term* evaluate(Term* term);
 
+    // Returns true iff `term` is concretely verified true (without defaulting
+    // unevaluated quantifiers/lambdas/matches to false and flipping under negation).
+    bool is_verified_true(Term* term);
+
     // Format complete SMT-LIB 2 (model ...) / (define-fun ...) string.
     std::string format_model();
 
