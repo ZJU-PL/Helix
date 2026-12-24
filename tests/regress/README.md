@@ -15,6 +15,7 @@
 - `bitwuzla__*` files are adapted from Bitwuzla's regression suite (MIT; see [LICENSE.bitwuzla](LICENSE.bitwuzla)).
 - `cvc5__*` files are adapted from cvc5's regression suite (Modified BSD-3-Clause; see [LICENSE.cvc5](LICENSE.cvc5)).
 - `opensmt__*` files are adapted from OpenSMT's regression suite (MIT; see [LICENSE.opensmt](LICENSE.opensmt)).
+- `yices2__*` files are adapted from Yices 2's regression suite (BSD-3-Clause; see [LICENSE.yices2](LICENSE.yices2)).
 - `z3test__*` files are adapted from Z3's regression suite (MIT; see [LICENSE.z3test](LICENSE.z3test)).
 
 ## Adding a Test
