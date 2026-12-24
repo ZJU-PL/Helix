@@ -257,6 +257,7 @@ void HelixSolver::replay_bv_deferred_to_clausifier() {
         if (lvl < saved_marks.size()) {
             engine_->push();
             clausifier_->push();
+            bv_theory_->push();
         }
     }
     (void)saved_named;

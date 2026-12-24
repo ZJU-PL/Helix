@@ -2332,6 +2332,8 @@ void NonlinearSolve::pop() {
         }
     }
     clear_round_state();
+    var_two_slacks_.clear();
+    slack_index_var_count_ = 0;
     nl_terms_dirty_ = true;
 }
 

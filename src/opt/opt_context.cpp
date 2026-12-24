@@ -249,25 +249,34 @@ public:
         return res;
     }
 
-    void clone_declarations() {
+    bool clone_declarations() {
+        bool added = false;
         for (const auto& e : src_.declared_sorts()) {
             SortSymbol* ss = e.value;
             if (ss->is_internal()) continue;
-            if (ss->is_datatype()) ensure_datatype(ss);
-            else if (!dst_.lookup_sort_symbol(ss->name())) dst_.declare_sort(ss->name(), ss->num_params());
+            if (ss->is_datatype()) {
+                if (ensure_datatype(ss)) added = true;
+            } else if (!dst_.lookup_sort_symbol(ss->name())) {
+                dst_.declare_sort(ss->name(), ss->num_params());
+                added = true;
+            }
         }
         for (FunctionSymbol* f : src_.all_declared_funs_order()) {
             if (f->is_constructor() || f->is_selector() || f->is_tester()) continue;
-            if (f->is_uninterpreted() || f->is_defined()) (void)translate_fun(f);
+            if (f->is_uninterpreted() || f->is_defined()) {
+                if (!dst_.lookup_declared_fun(f->name())) added = true;
+                (void)translate_fun(f);
+            }
         }
+        return added;
     }
 
 private:
-    void ensure_datatype(SortSymbol* ss) {
-        if (!ss || !ss->is_datatype() || sort_sym_map_.count(ss)) return;
+    bool ensure_datatype(SortSymbol* ss) {
+        if (!ss || !ss->is_datatype() || sort_sym_map_.count(ss)) return false;
         if (SortSymbol* existing = dst_.lookup_sort_symbol(ss->name())) {
             sort_sym_map_[ss] = existing;
-            return;
+            return false;
         }
         SortSymbol* dst_sym = dst_.declare_datatype_symbol(ss->name(), ss->num_params());
         sort_sym_map_[ss] = dst_sym;
@@ -296,6 +305,7 @@ private:
             else sort_var_map_.erase(sym);
         }
         dst_.register_datatype_constructors(dst_sym, new_params, nctors);
+        return true;
     }
 
     Theory& src_;
@@ -452,6 +462,7 @@ struct OptContext::WorkerState {
         size_t tracked_count = 0;
         size_t init_count = 0;
         size_t tracked_undo_pos = 0;
+        bool decl_dirty = false;
     };
 
     std::unique_ptr<HelixSolver> solver;
@@ -468,6 +479,7 @@ struct OptContext::WorkerState {
     int64_t random_seed = 0;
 
     // Incremental sync state (lockstep with OptContext's push/pop stack).
+    size_t cloned_scope = 0;
     size_t synced_hard_count = 0;
     size_t synced_tracked_count = 0;
     size_t synced_init_count = 0;
@@ -501,7 +513,9 @@ struct OptContext::WorkerState {
                     size_t tracked_end,
                     size_t hard_end,
                     size_t init_end) {
-        tr.clone_declarations();
+        if (tr.clone_declarations() && !marks.empty()) {
+            marks.back().decl_dirty = true;
+        }
         while (synced_tracked_count < tracked_end) {
             const auto& [tf, tl] = ctx.tracked_[synced_tracked_count++];
             if (tracked_set.insert(tf).second) {
@@ -597,7 +611,10 @@ void OptContext::pop(uint32_t levels) {
             objectives_.pop_back();
         }
         if (worker_) {
-            if (worker_->marks.empty() || init_vals_.size() < worker_->marks.back().init_count) {
+            if (worker_->marks.empty() ||
+                hard_marks_.size() < worker_->cloned_scope ||
+                worker_->marks.back().decl_dirty ||
+                init_vals_.size() < worker_->marks.back().init_count) {
                 reset_worker();
             } else {
                 auto mk = worker_->marks.back();
@@ -768,6 +785,7 @@ OptContext::WorkerState& OptContext::ensure_worker(bool pure_linear_mode, bool h
 
     // Mirror existing push/pop scopes so future pop() stays in lockstep.
     const size_t n_scopes = hard_marks_.size();
+    worker_->cloned_scope = n_scopes;
     for (size_t lvl = 0; lvl <= n_scopes; ++lvl) {
         size_t h_end = (lvl < n_scopes) ? hard_marks_[lvl] : hard_.size();
         size_t t_end = (lvl < n_scopes) ? tracked_marks_[lvl] : tracked_.size();

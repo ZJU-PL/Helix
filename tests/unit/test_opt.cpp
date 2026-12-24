@@ -1335,6 +1335,129 @@ static void test_fuzz_regressions() {
         CHECK(r.find("(define-fun b () Bool\n  true)") != std::string::npos);
     }
 
+    // 7. NonlinearSolve::pop must clear var_two_slacks_ so reused LinVar ids cannot
+    //    segfault on empty def[] after maxlex push/pop (s507811).
+    for (const char* eng : {"maxres", "rc2"}) {
+        const std::string smt = std::string(R"(
+(set-logic QF_AUFLIRA)
+(set-option :opt.priority box)
+(set-option :opt.maxlex_enable true)
+(set-option :opt.maxsat_engine )") + eng + R"()
+(declare-fun v0 () Bool)
+(declare-fun r1 () Real)
+(assert (or (xor v0 v0 v0) v0))
+(assert-soft (xor v0 v0 v0) :weight 5)
+(assert-soft (=> (<= (* r1 r1) 86224.0) (<= (* r1 r1) 86224.0)) :weight 10)
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        s.set_option(":produce-models", true);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-fuzz-s507811>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("sat") != std::string::npos);
+        CHECK(r.find("(soft 0)") != std::string::npos);
+    }
+
+    // 8. Clausifier::try_encode_cached_gate must reuse the existing lit_cache_ entry
+    //    instead of minting a second literal when polarity upgrades from 1 to 3 (s607411).
+    {
+        const std::string smt = R"(
+(set-logic QF_UFLIA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-fun v0 () Bool)(declare-fun v1 () Bool)(declare-fun v2 () Bool)(declare-fun i1 () Int)
+(declare-fun v3 () Bool)(declare-fun v4 () Bool)(declare-fun v5 () Bool)(declare-fun v6 () Bool)(declare-fun i3 () Int)
+(assert (not v2))
+(assert (or v6 v1 (or (or v0 v0 (= (- (- i1 76) 76) 76) (< (- (- i1 76) 76) 76)) v3 (< (- (- i1 76) 76) i1) v3 (distinct (- (- i1 117) (- i1 76)) i3))))
+(assert (or (= (- (- i1 76) 76) (- (- i1 117) (- i1 76))) v4 v2))
+(assert (or false (xor (or v0 v0 (= (- (- i1 76) 76) 76) (< (- (- i1 76) 76) 76)) (< (- (- i1 76) 76) 76) v2 v1 (or v0 v0 (= (- (- i1 76) 76) 76) (< (- (- i1 76) 76) 76))) (=> (or v0 v0 (= (- (- i1 76) 76) 76) (< (- (- i1 76) 76) 76)) (not v5))))
+(check-sat)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        s.set_option(":produce-models", true);
+        s.set_option(":model-check-mode", true);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-fuzz-s607411>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("ERROR") == std::string::npos);
+        CHECK(r.find("sat") != std::string::npos);
+    }
+
+    // 9. HelixSolver::replay_bv_deferred_to_clausifier must keep BvTheory scope depth
+    //    aligned with stack_level_ across ALL-logic incremental push/pop (s607985).
+    for (const char* eng : {"maxres", "rc2", "linear"}) {
+        const std::string smt = std::string(R"(
+(set-logic QF_BV)
+(set-option :produce-models true)
+(set-option :opt.elim_01 false)
+(set-option :opt.maxsat_engine )") + eng + R"()
+(declare-fun x () (_ BitVec 41))
+(assert-soft (not (= x x x)) :weight 14)
+(check-sat)(get-objectives)
+(push 1)
+(check-sat)(get-objectives)
+(pop 1)
+(check-sat)(get-objectives)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        s.set_option(":produce-models", true);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-fuzz-s607985>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("(soft 0)") == std::string::npos);
+        size_t cnt = 0, pos = 0;
+        while ((pos = r.find("(soft 14)", pos)) != std::string::npos) { ++cnt; pos += 9; }
+        CHECK(cnt == 3);
+    }
+
+    // 10. OptContext must reset its worker when popping below cloned_scope or out of a
+    //     scope where new declarations were cloned, preventing "already declared" errors (s607108).
+    {
+        const std::string smt = R"(
+(set-logic QF_UF)
+(set-option :produce-models true)
+(declare-fun b () Bool)
+(push 1)
+(declare-sort S0 0)
+(declare-fun f0 (S0) S0)
+(assert-soft b :weight 1)
+(check-sat)
+(pop 1)
+(check-sat)
+(declare-sort S0 0)
+(declare-fun f0 (S0) S0)
+(check-sat)
+(push 1)
+(declare-sort S1 0)
+(declare-fun f1 (S1) S1)
+(check-sat)
+(pop 1)
+(declare-sort S1 0)
+(declare-fun f1 (S1) Bool)
+(check-sat)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        s.set_option(":produce-models", true);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-fuzz-s607108>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("error") == std::string::npos);
+        CHECK(r.find("ERROR") == std::string::npos);
+        size_t cnt = 0, pos = 0;
+        while ((pos = r.find("sat", pos)) != std::string::npos) { ++cnt; pos += 3; }
+        CHECK(cnt == 5);
+    }
+
     std::cout << "[PASS] test_fuzz_regressions\n";
     ++g_passed;
 }

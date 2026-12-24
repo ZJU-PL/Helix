@@ -4001,6 +4001,9 @@ bool Clausifier::try_encode_cached_gate(Term* f, bool need_pos, bool need_neg,
             out_lit = lit_it->second;
             return true;
         }
+        // Keep the already-cached literal for `f` instead of letting lookup_or_emit_gate
+        // mint a second literal under a different gate key when polarities are upgraded.
+        return false;
     }
     auto record_gate_lit = [&](Literal res) {
         if (lit_cache_.find(f) == lit_cache_.end()) {
