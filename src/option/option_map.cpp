@@ -155,12 +155,23 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":quant-enum-inst" ||
            key == ":pp-elim-bvudiv" ||
            key == ":ef-solver" ||
-           key == ":ef-gen-mode";
+           key == ":ef-gen-mode" ||
+           key == ":opt.priority" ||
+           key == ":opt.maxsat_engine" ||
+           key == ":opt.optsmt_engine" ||
+           key == ":opt.optsmt_bisect_rounds" ||
+           key == ":opt.elim_quantifiers" ||
+           key == ":opt.maxlex_enable" ||
+           key == ":opt.enable_core_rotate" ||
+           key == ":opt.maxres_lp_relaxation" ||
+           key == ":opt.elim_01" ||
+           key == ":opt.pareto_cone_step";
 }
 
 void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
     if (key == smtlib::VERBOSITY || key == smtlib::TIMEOUT ||
-        key == smtlib::REPRODUCIBLE_RESOURCE_LIMIT || key == smtlib::RANDOM_SEED) {
+        key == smtlib::REPRODUCIBLE_RESOURCE_LIMIT || key == smtlib::RANDOM_SEED ||
+        key == ":opt.optsmt_bisect_rounds") {
         set(key, static_cast<int64_t>(std::stoll(std::string(raw))));
     } else if (key == smtlib::REGULAR_OUTPUT_CHANNEL || key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL ||
                key == smtlib::PROOF_TRANSFORMATION || key == smtlib::PROOF_LEVEL ||
@@ -168,7 +179,8 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
                key == smtlib::INSTANTIATION_METHOD || key == ":sat-solver" ||
                key == ":sat-profile" ||
                key == ":proof-format" ||
-               key == ":ef-solver" || key == ":ef-gen-mode") {
+               key == ":ef-solver" || key == ":ef-gen-mode" ||
+               key == ":opt.priority" || key == ":opt.maxsat_engine" || key == ":opt.optsmt_engine") {
         set(key, std::string(raw));
     } else if (has_option(key)) {
         set(key, parse_bool(raw));
@@ -326,6 +338,37 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
         ef_gen_mode_ = l;
         return;
     }
+    if (key == ":opt.priority") {
+        std::string l = to_lower_copy(as_str());
+        if (l != "lex" && l != "box" && l != "pareto") {
+            throw SMTLIBException("Invalid opt.priority: " + l + " (expected lex, box, or pareto)");
+        }
+        opt_priority_ = l;
+        return;
+    }
+    if (key == ":opt.maxsat_engine") {
+        std::string l = to_lower_copy(as_str());
+        if (l != "maxres" && l != "rc2" && l != "linear") {
+            throw SMTLIBException("Invalid opt.maxsat_engine: " + l + " (expected maxres, rc2, or linear)");
+        }
+        opt_maxsat_engine_ = l;
+        return;
+    }
+    if (key == ":opt.optsmt_engine") {
+        std::string l = to_lower_copy(as_str());
+        if (l != "basic" && l != "symba") {
+            throw SMTLIBException("Invalid opt.optsmt_engine: " + l + " (expected basic or symba)");
+        }
+        opt_optsmt_engine_ = l;
+        return;
+    }
+    if (key == ":opt.optsmt_bisect_rounds") { opt_bisect_rounds_ = as_i64(); return; }
+    if (key == ":opt.elim_quantifiers") { opt_elim_quantifiers_ = as_bool(); return; }
+    if (key == ":opt.maxlex_enable") { opt_maxlex_enable_ = as_bool(); return; }
+    if (key == ":opt.enable_core_rotate") { opt_enable_core_rotate_ = as_bool(); return; }
+    if (key == ":opt.maxres_lp_relaxation") { opt_maxres_lp_relaxation_ = as_bool(); return; }
+    if (key == ":opt.elim_01") { opt_elim_01_ = as_bool(); return; }
+    if (key == ":opt.pareto_cone_step") { opt_pareto_cone_step_ = as_bool(); return; }
 
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
@@ -410,6 +453,16 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":pp-elim-bvudiv") return pp_elim_bvudiv_;
     if (key == ":ef-solver") return ef_solver_;
     if (key == ":ef-gen-mode") return ef_gen_mode_;
+    if (key == ":opt.priority") return opt_priority_;
+    if (key == ":opt.maxsat_engine") return opt_maxsat_engine_;
+    if (key == ":opt.optsmt_engine") return opt_optsmt_engine_;
+    if (key == ":opt.optsmt_bisect_rounds") return opt_bisect_rounds_;
+    if (key == ":opt.elim_quantifiers") return opt_elim_quantifiers_;
+    if (key == ":opt.maxlex_enable") return opt_maxlex_enable_;
+    if (key == ":opt.enable_core_rotate") return opt_enable_core_rotate_;
+    if (key == ":opt.maxres_lp_relaxation") return opt_maxres_lp_relaxation_;
+    if (key == ":opt.elim_01") return opt_elim_01_;
+    if (key == ":opt.pareto_cone_step") return opt_pareto_cone_step_;
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
 

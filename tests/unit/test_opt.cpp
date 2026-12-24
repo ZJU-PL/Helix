@@ -426,12 +426,13 @@ static void test_priorities_scopes_and_cores() {
         CHECK(pts[2].first == 2 && pts[2].second == 0);
     }
 
-    // Pareto continuous Real must return UNKNOWN instead of silently returning a dominated point.
+    // Pareto continuous Real: cone step finds exact extreme points; disabling it returns UNKNOWN.
     {
         Theory th;
         th.set_logic(Logics::all_logic());
         OptContext opt(th);
         opt.params().priority = "pareto";
+        opt.params().pareto_cone_step = false;
         Sort* R = th.real_sort();
         Term* p = mk_real_const(th, "p");
         Term* q = mk_real_const(th, "q");
@@ -441,6 +442,31 @@ static void test_priorities_scopes_and_cores() {
         opt.add_objective(p, true);
         opt.add_objective(q, true);
         CHECK(opt.optimize() == LBool::UNKNOWN);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().priority = "pareto";
+        opt.params().pareto_cone_step = true;
+        Sort* R = th.real_sort();
+        Term* p = mk_real_const(th, "pr");
+        Term* q = mk_real_const(th, "qr");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, p, th.constant(Rational::zero(), R)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, q, th.constant(Rational::zero(), R)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, mk_bin(th, smtlib::PLUS, p, q), th.constant(Rational::value_of(2, 1), R)));
+        unsigned hp = opt.add_objective(p, true);
+        unsigned hq = opt.add_objective(q, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        Rational s1 = opt.get_upper_value(hp).finite.add(opt.get_upper_value(hq).finite);
+        CHECK(s1 == Rational::value_of(2, 1));
+        OptValue p1 = opt.get_upper_value(hp);
+        CHECK(opt.optimize() == LBool::SAT);
+        Rational s2 = opt.get_upper_value(hp).finite.add(opt.get_upper_value(hq).finite);
+        CHECK(s2 == Rational::value_of(2, 1));
+        CHECK(!(opt.get_upper_value(hp) == p1));
+        CHECK(opt.stats().worker_builds == 1);
+        CHECK(opt.stats().worker_reuses >= 1);
     }
 
     // Push/pop scoping + tracked unsat core.
@@ -981,6 +1007,133 @@ static void test_maxres_rc2_and_symba() {
     ++g_passed;
 }
 
+static void test_opt_options_reuse_and_maxsmt_enhancements() {
+    // 1. SMT-LIB2 :opt.* option forwarding + model-check-mode + cross-check-sat worker reuse!
+    {
+        const std::string smt = R"(
+(set-option :print-success false)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(set-option :opt.priority box)
+(set-option :opt.optsmt_engine symba)
+(set-logic QF_LIA)
+(declare-const p Int)
+(declare-const q Int)
+(assert (>= p 0))
+(assert (>= q 0))
+(assert (<= (+ p q) 5))
+(maximize p)
+(maximize q)
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-opt-box-symba>") == 0);
+        std::string r = out.str();
+        CHECK(r.find("sat") != std::string::npos);
+        CHECK(r.find("(p 5)") != std::string::npos);
+        CHECK(r.find("(q 5)") != std::string::npos);
+    }
+    {
+        const std::string smt = R"(
+(set-option :print-success false)
+(set-option :opt.priority pareto)
+(set-option :opt.maxsat_engine rc2)
+(set-logic QF_LIA)
+(declare-const p Int)
+(declare-const q Int)
+(assert (>= p 0))
+(assert (>= q 0))
+(assert (<= (+ p q) 2))
+(maximize p)
+(maximize q)
+(check-sat)
+(check-sat)
+(check-sat)
+(check-sat)
+)";
+        HelixSolver s;
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-opt-pareto-reuse>") == 0);
+        std::string r = out.str();
+        CHECK(r.find("unsat") != std::string::npos);
+        CHECK(s.opt_context() != nullptr);
+        CHECK(s.opt_context()->stats().worker_builds == 1);
+        CHECK(s.opt_context()->stats().worker_reuses >= 3);
+    }
+
+    // 2. elim_01: true, false, duplicate, and complementary soft constraints.
+    for (bool elim : {true, false}) {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().elim_01 = elim;
+        Term* a = mk_bool_const(th, "ea");
+        Term* b = mk_bool_const(th, "eb");
+        opt.add_hard(th.mk_not(th.mk_and(std::vector<Term*>{a, b})));
+        unsigned h = opt.add_soft(th.true_term(), Rational::value_of(9, 1));
+        opt.add_soft(th.false_term(), Rational::value_of(4, 1));
+        opt.add_soft(a, Rational::value_of(5, 1));
+        opt.add_soft(th.mk_not(a), Rational::value_of(3, 1));
+        opt.add_soft(b, Rational::value_of(6, 1));
+        // Best: a=false, b=true -> false(4) + a(5) = 9
+        // Compare a=true, b=false -> false(4) + ~a(3) + b(6) = 13
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(h) == OptValue::from_rational(Rational::value_of(9, 1)));
+    }
+
+    // 3. maxlex: super-increasing weights across engines.
+    for (bool ml : {true, false}) {
+        for (const char* eng : {"maxres", "rc2", "linear"}) {
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            OptContext opt(th);
+            opt.params().maxlex_enable = ml;
+            opt.params().maxsat_engine = eng;
+            Term* a = mk_bool_const(th, "ma");
+            Term* b = mk_bool_const(th, "mb");
+            Term* c = mk_bool_const(th, "mc");
+            Term* d = mk_bool_const(th, "md");
+            opt.add_hard(th.mk_not(th.mk_and(std::vector<Term*>{a, b})));
+            opt.add_hard(th.mk_not(th.mk_and(std::vector<Term*>{c, d})));
+            opt.add_hard(th.mk_not(th.mk_and(std::vector<Term*>{b, c})));
+            unsigned h = opt.add_soft(a, Rational::value_of(1000, 1));
+            opt.add_soft(b, Rational::value_of(100, 1));
+            opt.add_soft(c, Rational::value_of(10, 1));
+            opt.add_soft(d, Rational::value_of(1, 1));
+            // Keep a(1000), force b=false (pay 100), keep c(10), force d=false (pay 1) => total 101
+            CHECK(opt.optimize() == LBool::SAT);
+            CHECK(opt.get_upper_value(h) == OptValue::from_rational(Rational::value_of(101, 1)));
+        }
+    }
+
+    // 4. LP relaxation lower bound on pure propositional triangle conflict (with maxres and rc2).
+    for (const char* eng : {"maxres", "rc2"}) {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().maxsat_engine = eng;
+        opt.params().maxres_lp_relaxation = true;
+        Term* a = mk_bool_const(th, "ta");
+        Term* b = mk_bool_const(th, "tb");
+        Term* c = mk_bool_const(th, "tc");
+        opt.add_hard(th.mk_or(std::vector<Term*>{th.mk_not(a), th.mk_not(b)}));
+        opt.add_hard(th.mk_or(std::vector<Term*>{th.mk_not(b), th.mk_not(c)}));
+        opt.add_hard(th.mk_or(std::vector<Term*>{th.mk_not(a), th.mk_not(c)}));
+        unsigned h = opt.add_soft(a, Rational::value_of(1, 1));
+        opt.add_soft(b, Rational::value_of(1, 1));
+        opt.add_soft(c, Rational::value_of(1, 1));
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(h) == OptValue::from_rational(Rational::value_of(2, 1)));
+    }
+
+    std::cout << "[PASS] test_opt_options_reuse_and_maxsmt_enhancements\n";
+    ++g_passed;
+}
+
 int run_opt_tests() {
     std::cout << std::unitbuf;
     g_passed = 0;
@@ -994,6 +1147,7 @@ int run_opt_tests() {
     test_obv_and_worker_reuse();
     test_qe_named_cores_array_dt_and_parsers();
     test_maxres_rc2_and_symba();
+    test_opt_options_reuse_and_maxsmt_enhancements();
     std::cout << "All " << g_passed << " opt tests passed.\n";
     return 0;
 }

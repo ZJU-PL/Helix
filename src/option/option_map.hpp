@@ -138,6 +138,16 @@ public:
     bool pp_elim_bvudiv() const noexcept { return pp_elim_bvudiv_; }
     const std::string& ef_solver() const noexcept { return ef_solver_; }
     const std::string& ef_gen_mode() const noexcept { return ef_gen_mode_; }
+    const std::string& opt_priority() const noexcept { return opt_priority_; }
+    const std::string& opt_maxsat_engine() const noexcept { return opt_maxsat_engine_; }
+    const std::string& opt_optsmt_engine() const noexcept { return opt_optsmt_engine_; }
+    int64_t opt_bisect_rounds() const noexcept { return opt_bisect_rounds_; }
+    bool opt_elim_quantifiers() const noexcept { return opt_elim_quantifiers_; }
+    bool opt_maxlex_enable() const noexcept { return opt_maxlex_enable_; }
+    bool opt_enable_core_rotate() const noexcept { return opt_enable_core_rotate_; }
+    bool opt_maxres_lp_relaxation() const noexcept { return opt_maxres_lp_relaxation_; }
+    bool opt_elim_01() const noexcept { return opt_elim_01_; }
+    bool opt_pareto_cone_step() const noexcept { return opt_pareto_cone_step_; }
 
     LogProxy& logger() noexcept { return logger_; }
 
@@ -200,6 +210,16 @@ private:
     bool pp_elim_bvudiv_ = false;
     std::string ef_solver_ = "auto";
     std::string ef_gen_mode_ = "auto";
+    std::string opt_priority_ = "lex";
+    std::string opt_maxsat_engine_ = "maxres";
+    std::string opt_optsmt_engine_ = "basic";
+    int64_t opt_bisect_rounds_ = 64;
+    bool opt_elim_quantifiers_ = true;
+    bool opt_maxlex_enable_ = true;
+    bool opt_enable_core_rotate_ = true;
+    bool opt_maxres_lp_relaxation_ = true;
+    bool opt_elim_01_ = true;
+    bool opt_pareto_cone_step_ = true;
 };
 
 } // namespace helix

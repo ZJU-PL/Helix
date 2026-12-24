@@ -36,10 +36,15 @@ struct OptStats {
 
 struct OptParams {
     std::string priority = "lex";       // "lex" | "box" | "pareto"
-    std::string maxsat_engine = "maxres"; // "maxres" | "linear"
+    std::string maxsat_engine = "maxres"; // "maxres" | "rc2" | "linear"
     std::string optsmt_engine = "basic";  // "basic" | "symba"
     uint32_t bisect_rounds = 64;
     bool elim_quantifiers = true;
+    bool maxlex_enable = true;
+    bool enable_core_rotate = true;
+    bool maxres_lp_relaxation = true;
+    bool elim_01 = true;
+    bool pareto_cone_step = true;
     int64_t timeout_ms = 0;
     int64_t rlimit = 0;
     int64_t random_seed = 0;

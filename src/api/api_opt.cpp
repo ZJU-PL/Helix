@@ -19,6 +19,11 @@ param_descrs_ref* mk_opt_param_descrs(context* ctx) {
         {"optsmt_engine", HELIX_PK_SYMBOL, "OMT engine: 'basic' (default) or 'symba'"},
         {"optsmt_bisect_rounds", HELIX_PK_UINT, "max bisection rounds for non-linear Real objectives (default 64)"},
         {"elim_quantifiers", HELIX_PK_BOOL, "eliminate LRA quantifiers on hard constraints before optimizing (default true)"},
+        {"maxlex_enable", HELIX_PK_BOOL, "use lexicographic weight decomposition for super-increasing MaxSMT weights (default true)"},
+        {"enable_core_rotate", HELIX_PK_BOOL, "enable core rotation / model tightening in core-guided MaxSMT (default true)"},
+        {"maxres_lp_relaxation", HELIX_PK_BOOL, "compute LP relaxation lower bound for pure propositional MaxSMT (default true)"},
+        {"elim_01", HELIX_PK_BOOL, "fold constant and complementary soft constraints before MaxSMT (default true)"},
+        {"pareto_cone_step", HELIX_PK_BOOL, "maximize objectives sequentially inside the dominating cone for continuous Real Pareto fronts (default true)"},
         {"timeout", HELIX_PK_UINT, "timeout in milliseconds (0 = no timeout)"},
         {"rlimit", HELIX_PK_UINT, "reproducible resource limit (0 = no limit)"},
         {"random_seed", HELIX_PK_UINT, "random seed"},
@@ -259,6 +264,16 @@ void HELIX_API Helix_optimize_set_params(Helix_context c, Helix_optimize o, Heli
                 if (std::holds_alternative<uint32_t>(v)) op.bisect_rounds = std::get<uint32_t>(v);
             } else if (k == "elim_quantifiers") {
                 if (std::holds_alternative<bool>(v)) op.elim_quantifiers = std::get<bool>(v);
+            } else if (k == "maxlex_enable") {
+                if (std::holds_alternative<bool>(v)) op.maxlex_enable = std::get<bool>(v);
+            } else if (k == "enable_core_rotate") {
+                if (std::holds_alternative<bool>(v)) op.enable_core_rotate = std::get<bool>(v);
+            } else if (k == "maxres_lp_relaxation") {
+                if (std::holds_alternative<bool>(v)) op.maxres_lp_relaxation = std::get<bool>(v);
+            } else if (k == "elim_01") {
+                if (std::holds_alternative<bool>(v)) op.elim_01 = std::get<bool>(v);
+            } else if (k == "pareto_cone_step") {
+                if (std::holds_alternative<bool>(v)) op.pareto_cone_step = std::get<bool>(v);
             } else if (k == "timeout") {
                 if (std::holds_alternative<uint32_t>(v)) op.timeout_ms = static_cast<int64_t>(std::get<uint32_t>(v));
             } else if (k == "rlimit") {

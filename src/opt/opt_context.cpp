@@ -957,7 +957,9 @@ LBool OptContext::execute_lex(WorkerState& ws, const std::vector<Term*>& assumpt
             for (const auto& sc_item : obj.softs) {
                 wsofts.push_back({ws.tr.translate_term(sc_item.formula), sc_item.weight});
             }
-            auto mr = solve_maxsmt(w, wsofts, params_.maxsat_engine, !is_last);
+            MaxSmtConfig ms_cfg{params_.maxlex_enable, params_.enable_core_rotate,
+                                params_.maxres_lp_relaxation, params_.elim_01};
+            auto mr = solve_maxsmt(w, wsofts, params_.maxsat_engine, !is_last, nullptr, ms_cfg);
             obj.lower = mr.lower;
             obj.upper = mr.upper;
             if (mr.status == LBool::UNSAT) {
@@ -1066,7 +1068,9 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
                 for (const auto& sc_item : obj.softs) {
                     wsofts.push_back({ws.tr.translate_term(sc_item.formula), sc_item.weight});
                 }
-                auto mr = solve_maxsmt(w, wsofts, params_.maxsat_engine, false);
+                MaxSmtConfig ms_cfg{params_.maxlex_enable, params_.enable_core_rotate,
+                                    params_.maxres_lp_relaxation, params_.elim_01};
+                auto mr = solve_maxsmt(w, wsofts, params_.maxsat_engine, false, nullptr, ms_cfg);
                 obj.lower = mr.lower;
                 obj.upper = mr.upper;
                 if (mr.status == LBool::UNSAT) return LBool::UNSAT;
@@ -1094,7 +1098,9 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
             for (const auto& sc_item : obj.softs) {
                 wsofts.push_back({ws.tr.translate_term(sc_item.formula), sc_item.weight});
             }
-            auto mr = solve_maxsmt(w, wsofts, params_.maxsat_engine, false);
+            MaxSmtConfig ms_cfg{params_.maxlex_enable, params_.enable_core_rotate,
+                                params_.maxres_lp_relaxation, params_.elim_01};
+            auto mr = solve_maxsmt(w, wsofts, params_.maxsat_engine, false, nullptr, ms_cfg);
             obj.lower = mr.lower;
             obj.upper = mr.upper;
             if (mr.status == LBool::UNSAT) return LBool::UNSAT;
@@ -1198,6 +1204,75 @@ LBool OptContext::execute_pareto(WorkerState& ws, const std::vector<Term*>& assu
     std::vector<ModelBuilder::DivZeroEntry> best_dz;
     capture_solver_model(w, best_c, best_ms, best_fis, best_univs, best_dz);
 
+    bool has_real_obj = false;
+    for (const auto& obj : objectives_) {
+        if (obj.kind != ObjKind::MaxSmt && obj.term && obj.term->sort()->real_sort()->is_real_sort()) {
+            has_real_obj = true;
+            break;
+        }
+    }
+
+    OptSmtConfig opt_cfg;
+    opt_cfg.bisect_rounds = params_.bisect_rounds;
+    opt_cfg.engine = params_.optsmt_engine;
+    MaxSmtConfig ms_cfg{params_.maxlex_enable, params_.enable_core_rotate,
+                        params_.maxres_lp_relaxation, params_.elim_01};
+
+    // Cone step for continuous Real Pareto fronts (inspired by Z3's pareto_cone_rlimit):
+    // inside the dominating cone >= cur, sequentially maximize each objective to jump
+    // straight onto a true non-dominated Pareto-extreme point.
+    auto run_cone_step = [&]() {
+        if (!has_real_obj || !params_.pareto_cone_step || objectives_.empty()) return;
+        w.push(1);
+        for (size_t i = 0; i < objectives_.size(); ++i) {
+            w.assert_term(ws.tr.translate_term(mk_no_worse(th_, objectives_[i], cur[i])));
+        }
+        for (size_t i = 0; i < objectives_.size(); ++i) {
+            const auto& obj = objectives_[i];
+            ++stats_.solver_checks;
+            if (obj.kind == ObjKind::MaxSmt) {
+                std::vector<SoftConstraint> wsofts;
+                wsofts.reserve(obj.softs.size());
+                for (const auto& sc_item : obj.softs) {
+                    wsofts.push_back({ws.tr.translate_term(sc_item.formula), sc_item.weight});
+                }
+                auto mr = solve_maxsmt(w, wsofts, params_.maxsat_engine, true, nullptr, ms_cfg);
+                if (mr.status == LBool::SAT && mr.upper.is_finite()) {
+                    cur[i] = mr.upper;
+                    best_c = std::move(mr.const_model);
+                    best_ms = std::move(mr.model_string);
+                    best_fis = std::move(mr.func_interps);
+                    best_univs = std::move(mr.sort_universes);
+                    best_dz = std::move(mr.div_zero_interps);
+                } else {
+                    break;
+                }
+                continue;
+            }
+            Term* wobj = ws.tr.translate_term(obj.term);
+            bool pure_lin = is_pure_linear_problem(w.get_assertions(), wobj);
+            bool is_max = (obj.kind == ObjKind::Maximize);
+            auto or_res = optimize_objective(w, wobj, is_max, opt_cfg, true, pure_lin);
+            if (or_res.status != LBool::SAT) break;
+            const OptValue& opt_v = is_max ? or_res.upper : or_res.lower;
+            if (opt_v.is_finite() && !opt_v.has_eps()) {
+                cur[i] = opt_v;
+                if (or_res.have_model) {
+                    best_c = std::move(or_res.const_model);
+                    best_ms = std::move(or_res.model_string);
+                    best_fis = std::move(or_res.func_interps);
+                    best_univs = std::move(or_res.sort_universes);
+                    best_dz = std::move(or_res.div_zero_interps);
+                }
+            } else {
+                break;
+            }
+        }
+        w.pop(1);
+    };
+
+    run_cone_step();
+
     constexpr uint32_t kMaxClimb = 10000;
     bool proven_optimal = false;
     for (uint32_t step = 0; step < kMaxClimb; ++step) {
@@ -1219,6 +1294,7 @@ LBool OptContext::execute_pareto(WorkerState& ws, const std::vector<Term*>& assu
             eval_all();
             capture_solver_model(w, best_c, best_ms, best_fis, best_univs, best_dz);
             w.pop(1);
+            run_cone_step();
             continue;
         }
         w.pop(1);

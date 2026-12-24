@@ -65,6 +65,7 @@ public:
     std::string get_objectives() const override;
     bool has_objectives() const noexcept override;
     opt::OptContext* opt_context() const noexcept { return opt_ctx_.get(); }
+    void ensure_opt_ctx();
     // Initial-value (phase) hint for the next check-sat calls: `var` is Bool-sorted (preferred
     // polarity) or a theory term (preferred equality atom `var = value`). Hints are search guidance
     // only and never change satisfiability.

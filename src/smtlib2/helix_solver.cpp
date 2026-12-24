@@ -537,6 +537,15 @@ LBool HelixSolver::assert_term(Term* term) {
     if (!label.empty()) {
         named_assertions_.emplace_back(label, term);
     }
+    if (opt_ctx_) {
+        if (options_.produce_unsat_cores() && !label.empty()) {
+            Term* lt = theory_.term(
+                theory_.get_or_create_instantiated_fun(label, {}, {}, theory_.bool_sort(), 0));
+            opt_ctx_->add_hard_tracked(term, lt);
+        } else {
+            opt_ctx_->add_hard(term);
+        }
+    }
     model_valid_ = false;
     bv_model_active_ = false;
     dl_model_active_ = false;
@@ -589,9 +598,14 @@ void HelixSolver::set_initial_value(Term* var, Term* value) {
         throw SMTLIBException("initial value sort does not match variable sort");
     }
     for (auto& [v, x] : initial_values_) {
-        if (v == var) { x = value; return; }
+        if (v == var) {
+            x = value;
+            if (opt_ctx_) opt_ctx_->set_initial_value(var, value);
+            return;
+        }
     }
     initial_values_.emplace_back(var, value);
+    if (opt_ctx_) opt_ctx_->set_initial_value(var, value);
 }
 
 LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* const> assumptions) {
@@ -614,48 +628,45 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     timeout_.set_timeout_ms(options_.timeout_ms());
 
     if (opt_ctx_ && opt_ctx_->num_objectives() > 0) {
-        opt::OptContext run(theory_);
-        auto& p = run.params();
-        p = opt_ctx_->params();
+        auto& p = opt_ctx_->params();
+        p.priority = options_.opt_priority();
+        p.maxsat_engine = options_.opt_maxsat_engine();
+        p.optsmt_engine = options_.opt_optsmt_engine();
+        p.bisect_rounds = static_cast<uint32_t>(options_.opt_bisect_rounds());
+        p.elim_quantifiers = options_.opt_elim_quantifiers();
+        p.maxlex_enable = options_.opt_maxlex_enable();
+        p.enable_core_rotate = options_.opt_enable_core_rotate();
+        p.maxres_lp_relaxation = options_.opt_maxres_lp_relaxation();
+        p.elim_01 = options_.opt_elim_01();
+        p.pareto_cone_step = options_.opt_pareto_cone_step();
         p.timeout_ms = options_.timeout_ms();
         p.rlimit = options_.resource_limit();
         p.random_seed = options_.random_seed();
         if (theory_.has_logic() && theory_.logic().name() != "ALL") {
             p.logic = theory_.logic().name();
+        } else {
+            p.logic.clear();
         }
         const bool track_opt_cores = options_.produce_unsat_cores() && !named_assertions_.empty();
-        for (size_t ai = 0; ai < assertions_.size(); ++ai) {
-            Term* a = assertions_[ai];
-            const std::string& lbl = (ai < assertion_names_.size()) ? assertion_names_[ai] : std::string{};
-            if (track_opt_cores && !lbl.empty()) {
-                Term* lt = theory_.term(
-                    theory_.get_or_create_instantiated_fun(lbl, {}, {}, theory_.bool_sort(), 0));
-                run.add_hard_tracked(a, lt);
-            } else {
-                run.add_hard(a);
-            }
-        }
-        for (const auto& [v, val] : initial_values_) run.set_initial_value(v, val);
-        for (unsigned i = 0; i < opt_ctx_->num_objectives(); ++i) {
-            const auto& o = opt_ctx_->objective(i);
-            if (o.kind == opt::OptContext::ObjKind::MaxSmt) {
-                for (const auto& sc : o.softs) run.add_soft(sc.formula, sc.weight, o.soft_id);
-            } else {
-                run.add_objective(o.term, o.kind == opt::OptContext::ObjKind::Maximize);
-            }
-        }
         std::vector<Term*> as(assumptions.begin(), assumptions.end());
-        LBool r = run.optimize(as);
+        LBool r = opt_ctx_->optimize(as);
         last_result_ = r;
         if (r == LBool::SAT) {
-            opt_model_active_ = run.get_model().available;
+            opt_model_active_ = opt_ctx_->get_model().available;
             model_valid_ = true;
+            if (options_.model_check_mode() && opt_model_active_) {
+                for (Term* a : assertions_) {
+                    if (opt_ctx_->evaluate_in_model(a) != theory_.true_term()) {
+                        options_.logger().error("OMT model check failed on assertion");
+                        break;
+                    }
+                }
+            }
         } else if (r == LBool::UNSAT) {
             opt_unsat_core_active_ = track_opt_cores;
         } else if (r == LBool::UNKNOWN) {
             reason_unknown_ = ReasonUnknown::INCOMPLETE;
         }
-        opt_ctx_->apply_results_from(run);
         return r;
     }
 
@@ -2100,12 +2111,33 @@ void HelixSolver::reset_assertions() {
     init_engine();
 }
 
+void HelixSolver::ensure_opt_ctx() {
+    if (opt_ctx_) return;
+    opt_ctx_ = std::make_unique<opt::OptContext>(theory_);
+    const bool track_opt_cores = options_.produce_unsat_cores();
+    size_t pos = 0;
+    for (size_t lvl = 0; lvl <= stack_level_; ++lvl) {
+        size_t end = (lvl < assertion_marks_.size()) ? assertion_marks_[lvl] : assertions_.size();
+        while (pos < end) {
+            Term* a = assertions_[pos];
+            const std::string& lbl = (pos < assertion_names_.size()) ? assertion_names_[pos] : std::string{};
+            if (track_opt_cores && !lbl.empty()) {
+                Term* lt = theory_.term(
+                    theory_.get_or_create_instantiated_fun(lbl, {}, {}, theory_.bool_sort(), 0));
+                opt_ctx_->add_hard_tracked(a, lt);
+            } else {
+                opt_ctx_->add_hard(a);
+            }
+            ++pos;
+        }
+        if (lvl < stack_level_) opt_ctx_->push();
+    }
+    for (const auto& [v, val] : initial_values_) opt_ctx_->set_initial_value(v, val);
+}
+
 void HelixSolver::assert_soft(Term* term, const Rational& weight, std::string_view id) {
     ensure_logic();
-    if (!opt_ctx_) {
-        opt_ctx_ = std::make_unique<opt::OptContext>(theory_);
-        for (uint32_t i = 0; i < stack_level_; ++i) opt_ctx_->push();
-    }
+    ensure_opt_ctx();
     opt_ctx_->add_soft(term, weight, id);
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
@@ -2114,10 +2146,7 @@ void HelixSolver::assert_soft(Term* term, const Rational& weight, std::string_vi
 
 unsigned HelixSolver::maximize(Term* term) {
     ensure_logic();
-    if (!opt_ctx_) {
-        opt_ctx_ = std::make_unique<opt::OptContext>(theory_);
-        for (uint32_t i = 0; i < stack_level_; ++i) opt_ctx_->push();
-    }
+    ensure_opt_ctx();
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     last_result_ = LBool::UNKNOWN;
@@ -2126,10 +2155,7 @@ unsigned HelixSolver::maximize(Term* term) {
 
 unsigned HelixSolver::minimize(Term* term) {
     ensure_logic();
-    if (!opt_ctx_) {
-        opt_ctx_ = std::make_unique<opt::OptContext>(theory_);
-        for (uint32_t i = 0; i < stack_level_; ++i) opt_ctx_->push();
-    }
+    ensure_opt_ctx();
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     last_result_ = LBool::UNKNOWN;

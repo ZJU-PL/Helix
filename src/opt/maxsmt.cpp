@@ -1,5 +1,6 @@
 #include "opt/maxsmt.hpp"
 #include "logic/smtlib_constants.hpp"
+#include "opt/optsmt.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -129,23 +130,234 @@ void assert_cost_lt(HelixSolver& s, Term* cost_term, const Rational& bound) {
     s.assert_term(th.term(th.get_function(smtlib::LT, s2), cost_term, bterm));
 }
 
-std::vector<SoftConstraint> merge_softs(const std::vector<SoftConstraint>& raw) {
-    std::vector<SoftConstraint> out;
+Term* strip_not(Term* t, bool& negated) {
+    negated = false;
+    while (t) {
+        while (t->is_annotated()) t = t->as_annot()->subterm();
+        if (t->is_application() && t->as_app()->function()->name() == smtlib::NOT &&
+            t->as_app()->num_params() == 1) {
+            negated = !negated;
+            t = t->as_app()->param(0);
+        } else {
+            break;
+        }
+    }
+    return t;
+}
+
+std::vector<SoftConstraint> merge_softs(Theory& th,
+                                        const std::vector<SoftConstraint>& raw,
+                                        bool elim_01,
+                                        Rational& out_base_cost) {
+    out_base_cost = Rational::zero();
+    if (!elim_01) {
+        std::vector<SoftConstraint> out;
+        std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> idx;
+        for (const auto& sc : raw) {
+            if (sc.weight.is_zero()) continue;
+            if (sc.weight.is_negative()) {
+                throw SMTLIBException("Soft constraint weight must be non-negative");
+            }
+            auto it = idx.find(sc.formula);
+            if (it == idx.end()) {
+                idx.emplace(sc.formula, out.size());
+                out.push_back(sc);
+            } else {
+                out[it->second].weight = out[it->second].weight.add(sc.weight);
+            }
+        }
+        return out;
+    }
+
+    // elim_01: fold true/false softs, merge duplicates, and cancel complementary pairs
+    // (f, w1) + (not f, w2) -> min(w1, w2) into base_cost plus residual |w1 - w2|.
+    struct SignedWeight {
+        Term* atom = nullptr;
+        Rational pos_w = Rational::zero();
+        Rational neg_w = Rational::zero();
+    };
+    std::vector<SignedWeight> entries;
     std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> idx;
+    Term* tt = th.true_term();
+    Term* ff = th.false_term();
     for (const auto& sc : raw) {
         if (sc.weight.is_zero()) continue;
         if (sc.weight.is_negative()) {
             throw SMTLIBException("Soft constraint weight must be non-negative");
         }
-        auto it = idx.find(sc.formula);
+        bool neg = false;
+        Term* atom = strip_not(sc.formula, neg);
+        if (atom == tt) {
+            if (neg) out_base_cost = out_base_cost.add(sc.weight);
+            continue;
+        }
+        if (atom == ff) {
+            if (!neg) out_base_cost = out_base_cost.add(sc.weight);
+            continue;
+        }
+        auto it = idx.find(atom);
         if (it == idx.end()) {
-            idx.emplace(sc.formula, out.size());
-            out.push_back(sc);
+            idx.emplace(atom, entries.size());
+            SignedWeight sw;
+            sw.atom = atom;
+            if (neg) sw.neg_w = sc.weight;
+            else sw.pos_w = sc.weight;
+            entries.push_back(std::move(sw));
         } else {
-            out[it->second].weight = out[it->second].weight.add(sc.weight);
+            auto& sw = entries[it->second];
+            if (neg) sw.neg_w = sw.neg_w.add(sc.weight);
+            else sw.pos_w = sw.pos_w.add(sc.weight);
+        }
+    }
+    std::vector<SoftConstraint> out;
+    out.reserve(entries.size());
+    for (const auto& sw : entries) {
+        if (sw.pos_w.is_zero() && sw.neg_w.is_zero()) continue;
+        if (sw.pos_w.is_zero()) {
+            out.push_back({th.mk_not(sw.atom), sw.neg_w});
+        } else if (sw.neg_w.is_zero()) {
+            out.push_back({sw.atom, sw.pos_w});
+        } else if (sw.pos_w >= sw.neg_w) {
+            out_base_cost = out_base_cost.add(sw.neg_w);
+            Rational rem = sw.pos_w.sub(sw.neg_w);
+            if (!rem.is_zero()) out.push_back({sw.atom, rem});
+        } else {
+            out_base_cost = out_base_cost.add(sw.pos_w);
+            Rational rem = sw.neg_w.sub(sw.pos_w);
+            if (!rem.is_zero()) out.push_back({th.mk_not(sw.atom), rem});
         }
     }
     return out;
+}
+
+// Fast LP-relaxation lower bound for pure propositional CNF MaxSAT instances.
+// Returns a sound lower bound (>= 0) on violation penalty of `softs`, or 0 if not applicable.
+Rational compute_cnf_lp_lower_bound(HelixSolver& s, const std::vector<SoftConstraint>& softs) {
+    if (softs.size() < 3) return Rational::zero();
+    std::vector<Term*> hard = s.get_assertions();
+    if (hard.empty() || hard.size() > 256) return Rational::zero();
+
+    auto is_bool_atom = [](Term* t) {
+        return t && t->is_application() && t->as_app()->num_params() == 0 &&
+               t->sort()->is_bool_sort() && !t->is_constant() &&
+               t->as_app()->function()->is_uninterpreted();
+    };
+    auto extract_clause = [&](Term* f, std::vector<std::pair<Term*, bool>>& out_cl) -> bool {
+        out_cl.clear();
+        bool neg = false;
+        Term* core = strip_not(f, neg);
+        if (is_bool_atom(core)) {
+            out_cl.emplace_back(core, neg);
+            return true;
+        }
+        if (!core || !core->is_application()) return false;
+        auto* app = core->as_app();
+        std::string_view nm = app->function()->name();
+        if (!neg && nm == smtlib::OR) {
+            for (Term* p : app->parameters()) {
+                bool pn = false;
+                Term* pa = strip_not(p, pn);
+                if (!is_bool_atom(pa)) return false;
+                out_cl.emplace_back(pa, pn);
+            }
+            return !out_cl.empty();
+        }
+        if (neg && nm == smtlib::AND) {
+            for (Term* p : app->parameters()) {
+                bool pn = false;
+                Term* pa = strip_not(p, pn);
+                if (!is_bool_atom(pa)) return false;
+                out_cl.emplace_back(pa, !pn);
+            }
+            return !out_cl.empty();
+        }
+        return false;
+    };
+
+    std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> var_ids;
+    std::vector<std::vector<std::pair<size_t, bool>>> clauses;
+    clauses.reserve(hard.size());
+    std::vector<std::pair<Term*, bool>> tmp_cl;
+    for (Term* hf : hard) {
+        if (!extract_clause(hf, tmp_cl)) return Rational::zero();
+        std::vector<std::pair<size_t, bool>> cids;
+        cids.reserve(tmp_cl.size());
+        for (const auto& [atom, neg] : tmp_cl) {
+            auto [it, inserted] = var_ids.emplace(atom, var_ids.size());
+            if (inserted && var_ids.size() > 128) return Rational::zero();
+            cids.emplace_back(it->second, neg);
+        }
+        clauses.push_back(std::move(cids));
+    }
+
+    struct SoftLit {
+        size_t vid;
+        bool neg;
+        Rational w;
+    };
+    std::vector<SoftLit> slits;
+    slits.reserve(softs.size());
+    bool all_int = true;
+    for (const auto& sc : softs) {
+        bool neg = false;
+        Term* atom = strip_not(sc.formula, neg);
+        if (!is_bool_atom(atom)) return Rational::zero();
+        auto [it, inserted] = var_ids.emplace(atom, var_ids.size());
+        if (inserted && var_ids.size() > 128) return Rational::zero();
+        if (!sc.weight.is_integral()) all_int = false;
+        slits.push_back({it->second, neg, sc.weight});
+    }
+
+    // Build continuous LP relaxation: 0 <= r_i <= 1, clause sum >= 1, maximize -penalty.
+    HelixSolver lp;
+    lp.set_option(":print-success", false);
+    lp.set_option(":produce-models", true);
+    lp.set_option(":diff-logic-fast", false);
+    lp.set_option(":core-preproc", false);
+    lp.theory().set_logic(Logics::all_logic());
+    Theory& lth = lp.theory();
+    Sort* R = lth.real_sort();
+    Sort* r2[2] = {R, R};
+    Term* zero = lth.constant(Rational::zero(), R);
+    Term* one = lth.constant(Rational::one(), R);
+
+    std::vector<Term*> rvars;
+    rvars.reserve(var_ids.size());
+    for (size_t i = 0; i < var_ids.size(); ++i) {
+        Term* rv = lth.term(lth.declare_fun("r" + std::to_string(i), {}, R));
+        lp.assert_term(lth.term(lth.get_function(smtlib::GEQ, r2), rv, zero));
+        lp.assert_term(lth.term(lth.get_function(smtlib::LEQ, r2), rv, one));
+        rvars.push_back(rv);
+    }
+    for (const auto& cl : clauses) {
+        std::vector<Term*> terms;
+        terms.reserve(cl.size());
+        for (const auto& [vid, neg] : cl) {
+            terms.push_back(neg ? lth.term(lth.get_function(smtlib::MINUS, r2), one, rvars[vid]) : rvars[vid]);
+        }
+        Term* lhs = terms.size() == 1 ? terms[0] : lth.term(lth.get_function(smtlib::PLUS, r2), terms);
+        lp.assert_term(lth.term(lth.get_function(smtlib::GEQ, r2), lhs, one));
+    }
+
+    // Objective variable: obj = sum w_i * (satisfied_i - 1) = -penalty.
+    std::vector<Term*> oterms;
+    oterms.reserve(slits.size());
+    for (const auto& sl : slits) {
+        Term* sat_r = sl.neg
+            ? lth.term(lth.get_function(smtlib::MINUS, r2), one, rvars[sl.vid])
+            : rvars[sl.vid];
+        Term* viol = lth.term(lth.get_function(smtlib::MINUS, r2), sat_r, one);
+        oterms.push_back(lth.term(lth.get_function(smtlib::MUL, r2), lth.constant(sl.w, R), viol));
+    }
+    Term* obj_expr = oterms.size() == 1 ? oterms[0] : lth.term(lth.get_function(smtlib::PLUS, r2), oterms);
+    Term* obj_var = lth.term(lth.declare_fun("lp_obj", {}, R));
+    lp.assert_term(lth.mk_eq(obj_var, obj_expr));
+
+    OptSmtResult or_res = optimize_objective(lp, obj_var, true, {}, false, true);
+    if (or_res.status != LBool::SAT || !or_res.upper.is_finite()) return Rational::zero();
+    Rational lb = or_res.upper.finite.negate();
+    if (lb.is_negative() || lb.is_zero()) return Rational::zero();
+    return all_int ? lb.ceil() : lb;
 }
 
 // Lazy balanced binary-tree Totalizer encoding `sum(inputs) >= k` (outputs[k-1]).
@@ -234,22 +446,39 @@ private:
     }
 };
 
-// Lightweight subset trimming for small-to-medium cores so MaxRes/RC2 add fewer clauses.
-std::vector<Term*> trim_core(HelixSolver& s, std::vector<Term*> core) {
+// Lightweight subset trimming for small-to-medium cores; also harvests free SAT models
+// whenever dropping a necessary literal yields a feasible assignment!
+std::vector<Term*> trim_core(HelixSolver& s,
+                             std::vector<Term*> core,
+                             const std::vector<SoftConstraint>& softs,
+                             bool& have_model,
+                             Rational& upper,
+                             MaxSmtResult& res,
+                             bool enable_rotate) {
     if (core.size() <= 2 || core.size() > 12) return core;
     std::vector<Term*> trial;
     trial.reserve(core.size());
     size_t i = 0;
-    uint32_t budget = 12;
+    uint32_t budget = enable_rotate ? 16 : 12;
     while (i < core.size() && core.size() > 1 && budget > 0) {
         trial.clear();
         for (size_t j = 0; j < core.size(); ++j) {
             if (j != i) trial.push_back(core[j]);
         }
         --budget;
-        if (s.check_sat_assuming(trial) == LBool::UNSAT) {
+        LBool r = s.check_sat_assuming(trial);
+        if (r == LBool::UNSAT) {
             core = trial;
         } else {
+            if (enable_rotate && r == LBool::SAT) {
+                Rational cur = eval_penalty(s, softs);
+                if (!have_model || cur < upper) {
+                    upper = cur;
+                    have_model = true;
+                    capture_solver_model(s, res.const_model, res.model_string,
+                                         res.func_interps, res.sort_universes, res.div_zero_interps);
+                }
+            }
             ++i;
         }
     }
@@ -339,7 +568,8 @@ MaxSmtResult solve_linear(HelixSolver& s,
 // Stratified core-guided MaxRes with disjoint-core batching and lightweight core trimming.
 MaxSmtResult solve_maxres(HelixSolver& s,
                           const std::vector<SoftConstraint>& softs,
-                          bool commit_optimal) {
+                          bool commit_optimal,
+                          const MaxSmtConfig& cfg) {
     MaxSmtResult res;
     Theory& th = s.theory();
 
@@ -348,7 +578,9 @@ MaxSmtResult solve_maxres(HelixSolver& s,
         Rational weight;
     };
 
-    Rational lower = Rational::zero();
+    Rational core_lower = Rational::zero();
+    const Rational lp_lower = cfg.lp_relaxation ? compute_cnf_lp_lower_bound(s, softs) : Rational::zero();
+    auto best_lb = [&]() { return core_lower > lp_lower ? core_lower : lp_lower; };
     Rational upper = Rational::zero();
     bool have_model = false;
     uint64_t aux_ctr = 0;
@@ -370,7 +602,7 @@ MaxSmtResult solve_maxres(HelixSolver& s,
         bool stratified = max_weight_below(active, false, Rational::zero(), cur_weight);
 
         while (!active.empty()) {
-            if (have_model && lower >= upper) {
+            if (have_model && best_lb() >= upper) {
                 res.status = LBool::SAT;
                 res.lower = OptValue::from_rational(upper);
                 res.upper = OptValue::from_rational(upper);
@@ -421,7 +653,7 @@ MaxSmtResult solve_maxres(HelixSolver& s,
                         return res;
                     }
                     res.status = LBool::UNKNOWN;
-                    res.lower = OptValue::from_rational(lower);
+                    res.lower = OptValue::from_rational(best_lb());
                     res.upper = OptValue::from_rational(upper);
                     res.reason_unknown = opt_reason_to_string(s.reason_unknown());
                     return res;
@@ -434,7 +666,7 @@ MaxSmtResult solve_maxres(HelixSolver& s,
                         capture_solver_model(s, res.const_model, res.model_string,
                                              res.func_interps, res.sort_universes, res.div_zero_interps);
                     }
-                    if (have_model && lower >= upper) {
+                    if (have_model && best_lb() >= upper) {
                         res.status = LBool::SAT;
                         res.lower = OptValue::from_rational(upper);
                         res.upper = OptValue::from_rational(upper);
@@ -470,7 +702,14 @@ MaxSmtResult solve_maxres(HelixSolver& s,
                     return res;
                 }
                 if (core.size() > 2 && core.size() <= 12) {
-                    core = trim_core(s, std::move(core));
+                    core = trim_core(s, std::move(core), softs, have_model, upper, res, cfg.enable_core_rotate);
+                }
+                if (have_model && best_lb() >= upper) {
+                    res.status = LBool::SAT;
+                    res.lower = OptValue::from_rational(upper);
+                    res.upper = OptValue::from_rational(upper);
+                    aborted = true;
+                    break;
                 }
                 std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
                 std::vector<Term*> dedup;
@@ -508,7 +747,7 @@ MaxSmtResult solve_maxres(HelixSolver& s,
 
                 if (core_idxs.size() == 1) {
                     size_t ci = core_idxs[0];
-                    lower = lower.add(active[ci].weight);
+                    core_lower = core_lower.add(active[ci].weight);
                     active.erase(active.begin() + static_cast<ptrdiff_t>(ci));
                     rebuild_map();
                     continue;
@@ -520,7 +759,7 @@ MaxSmtResult solve_maxres(HelixSolver& s,
                         w_min = active[core_idxs[i]].weight;
                     }
                 }
-                lower = lower.add(w_min);
+                core_lower = core_lower.add(w_min);
 
                 std::vector<Term*> lits;
                 lits.reserve(core_idxs.size());
@@ -555,7 +794,7 @@ MaxSmtResult solve_maxres(HelixSolver& s,
         }
 
         if (res.status != LBool::SAT && res.status != LBool::UNSAT) {
-            if (have_model && lower >= upper) {
+            if (have_model && best_lb() >= upper) {
                 res.status = LBool::SAT;
                 res.lower = OptValue::from_rational(upper);
                 res.upper = OptValue::from_rational(upper);
@@ -586,7 +825,8 @@ MaxSmtResult solve_maxres(HelixSolver& s,
 // Stratified RC2 (Ignatiev, Morgado, Marques-Silva 2019) using lazy balanced Totalizers.
 MaxSmtResult solve_rc2(HelixSolver& s,
                        const std::vector<SoftConstraint>& softs,
-                       bool commit_optimal) {
+                       bool commit_optimal,
+                       const MaxSmtConfig& cfg) {
     MaxSmtResult res;
     Theory& th = s.theory();
 
@@ -597,7 +837,9 @@ MaxSmtResult solve_rc2(HelixSolver& s,
         size_t out_idx = 0;
     };
 
-    Rational lower = Rational::zero();
+    Rational core_lower = Rational::zero();
+    const Rational lp_lower = cfg.lp_relaxation ? compute_cnf_lp_lower_bound(s, softs) : Rational::zero();
+    auto best_lb = [&]() { return core_lower > lp_lower ? core_lower : lp_lower; };
     Rational upper = Rational::zero();
     bool have_model = false;
     uint64_t aux_ctr = 0;
@@ -620,7 +862,7 @@ MaxSmtResult solve_rc2(HelixSolver& s,
         bool stratified = max_weight_below(active, false, Rational::zero(), cur_weight);
 
         while (!active.empty()) {
-            if (have_model && lower >= upper) {
+            if (have_model && best_lb() >= upper) {
                 res.status = LBool::SAT;
                 res.lower = OptValue::from_rational(upper);
                 res.upper = OptValue::from_rational(upper);
@@ -654,7 +896,7 @@ MaxSmtResult solve_rc2(HelixSolver& s,
                     return res;
                 }
                 res.status = LBool::UNKNOWN;
-                res.lower = OptValue::from_rational(lower);
+                res.lower = OptValue::from_rational(best_lb());
                 res.upper = OptValue::from_rational(upper);
                 res.reason_unknown = opt_reason_to_string(s.reason_unknown());
                 return res;
@@ -667,7 +909,7 @@ MaxSmtResult solve_rc2(HelixSolver& s,
                     capture_solver_model(s, res.const_model, res.model_string,
                                          res.func_interps, res.sort_universes, res.div_zero_interps);
                 }
-                if ((have_model && lower >= upper) || assumps.size() == active.size()) {
+                if ((have_model && best_lb() >= upper) || assumps.size() == active.size()) {
                     res.status = LBool::SAT;
                     res.lower = OptValue::from_rational(upper);
                     res.upper = OptValue::from_rational(upper);
@@ -691,7 +933,13 @@ MaxSmtResult solve_rc2(HelixSolver& s,
                 return res;
             }
             if (core.size() > 2 && core.size() <= 12) {
-                core = trim_core(s, std::move(core));
+                core = trim_core(s, std::move(core), softs, have_model, upper, res, cfg.enable_core_rotate);
+            }
+            if (have_model && best_lb() >= upper) {
+                res.status = LBool::SAT;
+                res.lower = OptValue::from_rational(upper);
+                res.upper = OptValue::from_rational(upper);
+                break;
             }
 
             std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> lit_to_idx;
@@ -714,7 +962,7 @@ MaxSmtResult solve_rc2(HelixSolver& s,
             for (size_t i = 1; i < core_idxs.size(); ++i) {
                 if (active[core_idxs[i]].weight < w_min) w_min = active[core_idxs[i]].weight;
             }
-            lower = lower.add(w_min);
+            core_lower = core_lower.add(w_min);
 
             // Snapshot core metadata before mutating `active`.
             struct CoreItem {
@@ -770,7 +1018,7 @@ MaxSmtResult solve_rc2(HelixSolver& s,
         }
 
         if (res.status != LBool::SAT && res.status != LBool::UNSAT) {
-            if (have_model && lower >= upper) {
+            if (have_model && best_lb() >= upper) {
                 res.status = LBool::SAT;
                 res.lower = OptValue::from_rational(upper);
                 res.upper = OptValue::from_rational(upper);
@@ -798,14 +1046,138 @@ MaxSmtResult solve_rc2(HelixSolver& s,
     return res;
 }
 
+MaxSmtResult solve_engine(HelixSolver& s,
+                          const std::vector<SoftConstraint>& softs,
+                          std::string_view engine,
+                          bool commit_optimal,
+                          const MaxSmtConfig& cfg) {
+    if (engine == "linear") return solve_linear(s, softs, commit_optimal);
+    if (engine == "rc2") return solve_rc2(s, softs, commit_optimal, cfg);
+    return solve_maxres(s, softs, commit_optimal, cfg);
+}
+
+// Lexicographic decomposition (maxlex): when a weight tier strictly dominates the sum
+// of all strictly lower tiers, solve higher tiers first and commit their exact optimal cost.
+bool try_solve_maxlex(HelixSolver& s,
+                      const std::vector<SoftConstraint>& softs,
+                      std::string_view engine,
+                      const MaxSmtConfig& cfg,
+                      MaxSmtResult& out) {
+    if (softs.size() < 2) return false;
+    std::vector<Rational> weights;
+    weights.reserve(softs.size());
+    for (const auto& sc : softs) weights.push_back(sc.weight);
+    std::sort(weights.begin(), weights.end(), std::greater<Rational>());
+    weights.erase(std::unique(weights.begin(), weights.end()), weights.end());
+    if (weights.size() < 2) return false;
+
+    std::vector<Rational> tier_sum(weights.size(), Rational::zero());
+    for (const auto& sc : softs) {
+        for (size_t t = 0; t < weights.size(); ++t) {
+            if (sc.weight == weights[t]) {
+                tier_sum[t] = tier_sum[t].add(sc.weight);
+                break;
+            }
+        }
+    }
+    std::vector<Rational> suffix(weights.size(), Rational::zero());
+    for (size_t t = weights.size(); t-- > 1;) {
+        suffix[t - 1] = suffix[t].add(tier_sum[t]);
+    }
+
+    // Partition into strictly dominating blocks: a split after tier t is exact iff EVERY
+    // nonzero cost difference within the block exceeds suffix[t]. For integral weights that
+    // holds whenever gcd(weights[0..t]) > suffix[t] (and for equal rational weights, w_t > suffix[t]).
+    std::vector<std::vector<SoftConstraint>> blocks;
+    std::vector<SoftConstraint> cur_block;
+    bool cur_all_int = true;
+    BigInt cur_gcd(0);
+    bool cur_single_tier = true;
+    for (size_t t = 0; t < weights.size(); ++t) {
+        if (!cur_block.empty()) cur_single_tier = false;
+        if (weights[t].is_integral()) {
+            BigInt wi = weights[t].numerator().abs();
+            cur_gcd = cur_gcd.is_zero() ? wi : BigInt::gcd(cur_gcd, wi);
+        } else {
+            cur_all_int = false;
+        }
+        for (const auto& sc : softs) {
+            if (sc.weight == weights[t]) cur_block.push_back(sc);
+        }
+        bool can_split = false;
+        if (t + 1 < weights.size()) {
+            if (cur_single_tier) {
+                can_split = (weights[t] > suffix[t]);
+            } else if (cur_all_int && !cur_gcd.is_zero()) {
+                can_split = (Rational::value_of(cur_gcd) > suffix[t]);
+            }
+        }
+        if (can_split) {
+            blocks.push_back(std::move(cur_block));
+            cur_block.clear();
+            cur_all_int = true;
+            cur_gcd = BigInt(0);
+            cur_single_tier = true;
+        }
+    }
+    if (blocks.empty()) return false; // no strict lexicographic dominance
+    if (!cur_block.empty()) blocks.push_back(std::move(cur_block));
+
+    Rational total_cost = Rational::zero();
+    ScopedPop sc(s);
+    MaxSmtConfig sub_cfg = cfg;
+    sub_cfg.maxlex_enable = false;
+    for (size_t b = 0; b < blocks.size(); ++b) {
+        bool is_last = (b + 1 == blocks.size());
+        MaxSmtResult br = solve_engine(s, blocks[b], engine, !is_last, sub_cfg);
+        if (br.status == LBool::UNSAT) {
+            out = br;
+            return true;
+        }
+        if (br.status == LBool::UNKNOWN) {
+            out = br;
+            out.lower = OptValue::from_rational(total_cost.add(br.lower.finite));
+            out.upper = OptValue::pos_inf();
+            return true;
+        }
+        total_cost = total_cost.add(br.upper.finite);
+        out.const_model = std::move(br.const_model);
+        out.model_string = std::move(br.model_string);
+        out.func_interps = std::move(br.func_interps);
+        out.sort_universes = std::move(br.sort_universes);
+        out.div_zero_interps = std::move(br.div_zero_interps);
+    }
+    out.status = LBool::SAT;
+    out.lower = OptValue::from_rational(total_cost);
+    out.upper = OptValue::from_rational(total_cost);
+    return true;
+}
+
 } // namespace
 
 MaxSmtResult solve_maxsmt(HelixSolver& base_solver,
                           const std::vector<SoftConstraint>& raw_softs,
                           std::string_view engine,
                           bool commit_optimal,
-                          const OptValue* max_cost_bound) {
-    auto softs = merge_softs(raw_softs);
+                          const OptValue* max_cost_bound,
+                          const MaxSmtConfig& cfg) {
+    Rational base_cost = Rational::zero();
+    auto softs = merge_softs(base_solver.theory(), raw_softs, cfg.elim_01, base_cost);
+    auto finish = [&](MaxSmtResult res) {
+        if (res.status == LBool::SAT) {
+            res.lower = OptValue::from_rational(res.lower.finite.add(base_cost));
+            res.upper = OptValue::from_rational(res.upper.finite.add(base_cost));
+            if (commit_optimal) {
+                Term* ct = build_cost_term(base_solver.theory(), raw_softs);
+                assert_cost_le(base_solver, ct, res.upper.finite);
+            }
+        } else if (res.status == LBool::UNKNOWN && !base_cost.is_zero()) {
+            if (res.lower.is_finite()) res.lower = OptValue::from_rational(res.lower.finite.add(base_cost));
+            if (res.upper.is_finite()) res.upper = OptValue::from_rational(res.upper.finite.add(base_cost));
+        }
+        return res;
+    };
+
     if (softs.empty()) {
         MaxSmtResult res;
         LBool r = base_solver.check_sat();
@@ -818,21 +1190,25 @@ MaxSmtResult solve_maxsmt(HelixSolver& base_solver,
         } else if (r == LBool::UNKNOWN) {
             res.reason_unknown = opt_reason_to_string(base_solver.reason_unknown());
         }
-        return res;
+        return finish(std::move(res));
     }
 
     if (max_cost_bound && max_cost_bound->is_finite()) {
         ScopedPop sc(base_solver);
-        Term* cost_term = build_cost_term(base_solver.theory(), softs);
+        Term* cost_term = build_cost_term(base_solver.theory(), raw_softs);
         assert_cost_le(base_solver, cost_term, max_cost_bound->finite);
-        if (engine == "linear") return solve_linear(base_solver, softs, false);
-        if (engine == "rc2") return solve_rc2(base_solver, softs, false);
-        return solve_maxres(base_solver, softs, false);
+        MaxSmtResult r;
+        if (cfg.maxlex_enable && try_solve_maxlex(base_solver, softs, engine, cfg, r)) {
+            return finish(std::move(r));
+        }
+        return finish(solve_engine(base_solver, softs, engine, false, cfg));
     }
 
-    if (engine == "linear") return solve_linear(base_solver, softs, commit_optimal);
-    if (engine == "rc2") return solve_rc2(base_solver, softs, commit_optimal);
-    return solve_maxres(base_solver, softs, commit_optimal);
+    MaxSmtResult r;
+    if (cfg.maxlex_enable && try_solve_maxlex(base_solver, softs, engine, cfg, r)) {
+        return finish(std::move(r));
+    }
+    return finish(solve_engine(base_solver, softs, engine, false, cfg));
 }
 
 } // namespace helix::opt

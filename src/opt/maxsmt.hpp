@@ -30,6 +30,13 @@ struct MaxSmtResult {
     std::vector<ModelBuilder::DivZeroEntry> div_zero_interps;
 };
 
+struct MaxSmtConfig {
+    bool maxlex_enable = true;
+    bool enable_core_rotate = true;
+    bool lp_relaxation = true;
+    bool elim_01 = true;
+};
+
 // Solves weighted partial MaxSMT on `base_solver` (assumed to already contain all hard
 // constraints at its current scope; this function manages its own push/pop).
 // `engine`: "maxres" (default stratified core-guided MaxRes with disjoint cores),
@@ -40,7 +47,8 @@ MaxSmtResult solve_maxsmt(HelixSolver& base_solver,
                           const std::vector<SoftConstraint>& softs,
                           std::string_view engine = "maxres",
                           bool commit_optimal = false,
-                          const OptValue* max_cost_bound = nullptr);
+                          const OptValue* max_cost_bound = nullptr,
+                          const MaxSmtConfig& cfg = {});
 
 // Helper: snapshot model state from a satisfiable HelixSolver.
 void capture_solver_model(HelixSolver& s,
