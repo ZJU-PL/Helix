@@ -913,6 +913,38 @@ bool values_equal(Theory& th, Term* raw_a, Term* raw_b) {
             if (ft_a && ft_b && ff_a && ff_b) {
                 return values_equal(th, vt_a, vt_b) && values_equal(th, vf_a, vf_b);
             }
+        } else if (idx_s->is_bitvec_sort()) {
+            uint32_t w = idx_s->bitvec_width();
+            // By pigeonhole principle, if `keys` covers all 2^w distinct BV values,
+            // every domain index was already verified equal above regardless of base defaults!
+            if (w > 0 && w <= 20 && keys.size() >= (1ULL << w)) {
+                std::unordered_set<uint64_t> covered;
+                covered.reserve(keys.size());
+                for (Term* k : keys) {
+                    if (k && k->is_constant() && k->as_const()->is_bitvec()) {
+                        BigInt bv = k->as_const()->as_bigint();
+                        if (!bv.is_negative()) {
+                            covered.insert(static_cast<uint64_t>(std::stoull(bv.to_string())));
+                        }
+                    }
+                }
+                if (covered.size() == (1ULL << w)) return true;
+            }
+        } else if (idx_s->is_datatype_sort()) {
+            const auto& ctors = idx_s->symbol()->dt_constructors();
+            bool all_nullary = !ctors.empty();
+            for (const auto& c : ctors) {
+                if (!c.selectors.empty()) { all_nullary = false; break; }
+            }
+            if (all_nullary && keys.size() >= ctors.size()) {
+                std::unordered_set<std::string_view> covered;
+                for (Term* k : keys) {
+                    if (k && k->is_application() && k->as_app()->function()->is_constructor()) {
+                        covered.insert(k->as_app()->function()->name());
+                    }
+                }
+                if (covered.size() == ctors.size()) return true;
+            }
         }
         if (ba == bb) return true;
         if (ba && bb && ba->is_application() && bb->is_application() &&
@@ -1423,9 +1455,11 @@ void collect_cube_rec_impl(Theory& th,
                            std::vector<Term*>& out) {
     Term* t = strip_ann(raw);
     if (!t) return;
+    if (t->is_let()) t = strip_ann(formula_unlet(t));
     while (is_bool_op(t, smtlib::NOT) && t->as_app()->num_params() == 1) {
         polarity = !polarity;
         t = strip_ann(t->as_app()->param(0));
+        if (t && t->is_let()) t = strip_ann(formula_unlet(t));
     }
     if (t == th.true_term() || t == th.false_term()) return;
     if (t->is_application()) {
@@ -3176,8 +3210,10 @@ bool collect_implicant_cube(Theory& th,
     out_literals.clear();
     TermSet seen;
     for (Term* f : formulas) {
-        if (!eval_bool(th, eval_fn, f)) return false;
-        collect_cube_rec_impl(th, eval_fn, f, true, seen, out_literals);
+        if (!f) continue;
+        Term* uf = formula_unlet(f);
+        if (!eval_bool(th, eval_fn, uf)) return false;
+        collect_cube_rec_impl(th, eval_fn, uf, true, seen, out_literals);
     }
     return true;
 }
@@ -3426,26 +3462,28 @@ Term* gen_wide(Theory& th,
                std::span<Term* const> elim_vars,
                uint32_t cube_budget) {
     // Wide Boolean-cube generalization over model-true disjunctive branches.
+    MbpEval meval(th, eval_fn);
+    EvalFn efn = meval.as_fn();
     std::vector<Term*> disj_projs;
     const uint32_t limit = cube_budget == 0 ? 64u : cube_budget;
     std::vector<Term*> first_cube;
-    if (!collect_implicant_cube(th, eval_fn, formulas, first_cube)) return th.false_term();
+    if (!collect_implicant_cube(th, efn, formulas, first_cube)) return th.false_term();
     disj_projs.push_back(project_cube_lits(th, eval_fn, first_cube, elim_vars));
 
     // Walk top-level OR disjunctions and union per-branch projections satisfied by M.
     for (Term* f : formulas) {
-        Term* sf = strip_ann(f);
+        Term* sf = strip_ann(formula_unlet(f));
         if (!is_bool_op(sf, smtlib::OR)) continue;
         for (Term* br : sf->as_app()->parameters()) {
             if (disj_projs.size() >= limit) break;
-            if (!eval_bool(th, eval_fn, br)) continue;
+            if (!eval_bool(th, efn, br)) continue;
             std::vector<Term*> others;
             others.push_back(br);
             for (Term* g : formulas) {
                 if (g != f) others.push_back(g);
             }
             std::vector<Term*> br_cube;
-            if (collect_implicant_cube(th, eval_fn, others, br_cube)) {
+            if (collect_implicant_cube(th, efn, others, br_cube)) {
                 Term* p = project_cube_lits(th, eval_fn, br_cube, elim_vars);
                 if (std::find(disj_projs.begin(), disj_projs.end(), p) == disj_projs.end()) {
                     disj_projs.push_back(p);

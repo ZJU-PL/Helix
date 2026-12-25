@@ -786,6 +786,82 @@ static void test_multitheory_generalize_model() {
         << "(assert (not (> val_k 0)))\n(check-sat)\n";
     CHECK(trim(run_smt2(smt.str())) == "unsat");
 
+    // Finite-domain BitVec-indexed array extensionality regression:
+    // M(a) = (store (store (const 0) #b0 1) #b1 1) == (const 1) = M(b) over (_ BitVec 1)!
+    {
+        Sort* bv1 = th.get_bitvec_sort(1);
+        Sort* bv1_arr = th.get_array_sort(bv1, is);
+        Term* a = th.term(th.declare_fun("bv1_a", {}, bv1_arr));
+        Term* b = th.term(th.declare_fun("bv1_b", {}, bv1_arr));
+        Term* bi = th.term(th.declare_fun("bv1_i", {}, bv1));
+        Term* bx_v = th.term(th.declare_fun("bv1_x", {}, is));
+
+        auto* bv1_sto = th.get_store_fun(bv1_arr);
+        auto* bv1_sel = th.get_select_fun(bv1_arr);
+        auto* bv1_cst = th.get_const_array_fun(bv1_arr);
+
+        Term* ma = th.term(bv1_sto,
+                           th.term(bv1_sto, th.term(bv1_cst, th.numeral(0, is)),
+                                   th.bitvec_const(BigInt(0), 1), th.numeral(1, is)),
+                           th.bitvec_const(BigInt(1), 1), th.numeral(1, is));
+        Term* mb = th.term(bv1_cst, th.numeral(1, is));
+
+        auto eval_bv1 = [&](Term* t) -> Term* {
+            if (t == a) return ma;
+            if (t == b) return mb;
+            if (t == bi) return th.bitvec_const(BigInt(0), 1);
+            if (t == bx_v) return th.numeral(1, is);
+            return t;
+        };
+        std::vector<Term*> f_bv1 = {
+            th.mk_eq(a, b),
+            th.mk_eq(th.term(bv1_sel, a, bi), bx_v),
+        };
+        std::vector<Term*> e_bv1 = {a};
+        Term* g_bv1 = mbp::generalize_model(th, eval_bv1, f_bv1, e_bv1, mbp::GenMode::PROJ_LOCAL);
+        CHECK(g_bv1 != nullptr && g_bv1 != th.false_term());
+        CHECK(!term_contains_symbol(g_bv1, a));
+        // Must hold under M and entail (= (select b bi) bx_v)!
+        std::ostringstream chk;
+        chk << "(set-logic ALL)\n"
+            << "(declare-const bv1_b (Array (_ BitVec 1) Int))\n"
+            << "(declare-const bv1_i (_ BitVec 1)) (declare-const bv1_x Int)\n"
+            << "(assert " << print_term::format_term(g_bv1, false) << ")\n"
+            << "(assert (not (= (select bv1_b bv1_i) bv1_x)))\n(check-sat)\n";
+        CHECK(trim(run_smt2(chk.str())) == "unsat");
+    }
+
+    // Let-binding unwrapping in collect_implicant_cube / generalize_model:
+    // (let ((s (+ lx ly))) (and (> s 0) (< s 10))) projected over {ly} must project symbolically
+    // via Cooper LIA (to `true`), not pin `ly` to its concrete model value!
+    {
+        Term* lx = th.term(th.declare_fun("lx", {}, is));
+        Term* ly = th.term(th.declare_fun("ly", {}, is));
+        TermVariable* sv = th.create_term_variable("s", is);
+        Term* s_def = th.term(th.get_function(smtlib::PLUS, i2), lx, ly);
+        Term* body = th.mk_and(
+            th.term(th.get_function(smtlib::GT, i2), sv, th.numeral(0, is)),
+            th.term(th.get_function(smtlib::LT, i2), sv, th.numeral(10, is)));
+        std::array<TermVariable*, 1> lvars{sv};
+        std::array<Term*, 1> lvals{s_def};
+        Term* let_f = th.let(lvars, lvals, body);
+        auto eval_let = [&](Term* t) -> Term* {
+            if (t == lx) return th.numeral(2, is);
+            if (t == ly) return th.numeral(3, is);
+            return t;
+        };
+        std::vector<Term*> fs{let_f};
+        std::vector<Term*> es{ly};
+        Term* g_let = mbp::generalize_model(th, eval_let, fs, es, mbp::GenMode::PROJ_LOCAL);
+        CHECK(g_let != nullptr && g_let != th.false_term());
+        CHECK(!term_contains_symbol(g_let, ly));
+        // If `ly` were wrongly pinned to 3, `lx = 100` would fail; exact Cooper QE yields `true`!
+        std::ostringstream chk;
+        chk << "(set-logic LIA)\n(declare-const lx Int)\n(assert (= lx 100))\n"
+            << "(assert " << print_term::format_term(g_let, false) << ")\n(check-sat)\n";
+        CHECK(trim(run_smt2(chk.str())) == "sat");
+    }
+
     std::cout << "[PASS] test_multitheory_generalize_model\n";
     ++g_passed;
 }
