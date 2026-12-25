@@ -2,6 +2,7 @@
 
 #include "chc/chc_abstraction.hpp"
 #include "chc/chc_accel.hpp"
+#include "chc/chc_bit_ic3.hpp"
 #include "chc/chc_bv_encoding.hpp"
 #include "chc/chc_cegar.hpp"
 #include "chc/chc_clause.hpp"
@@ -2903,6 +2904,365 @@ void test_quant_array_verifier_and_quic3_engine() {
     ++g_passed;
 }
 
+// =========================================================================
+// Native Bit-Level IC3/PDR Engine (`ChcBitIc3`) Unit Tests
+// =========================================================================
+
+void test_bit_ic3_native_engine() {
+    std::string verr;
+
+    // 1. Bitwise safe loops (bvand, bvor, bvxor, bvshl, bvlshr, bvashr, extract)
+    {
+        // 1a. Bitwise even-parity + shift + XOR safe loop
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Loop ((_ BitVec 16)) Bool)
+            (assert (forall ((x (_ BitVec 16)))
+                (Loop (bvand x #xfffe))))
+            (assert (forall ((x (_ BitVec 16)) (m (_ BitVec 16)))
+                (=> (Loop x)
+                    (Loop (bvxor x (bvshl m #x0001))))))
+            (assert (forall ((x (_ BitVec 16)))
+                (=> (and (Loop x) (= (bvand x #x0001) #x0001)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK(ChcBitIc3::is_applicable(prob));
+
+        BitIc3Result r = ChcBitIc3::solve(prob);
+        CHECK_MSG(r.status == LBool::SAT, "1a expected sat, got " + r.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+        std::string mdl = r.solution.format_model(th, prob);
+        CHECK_MSG(mdl.find("ubv_to_int") == std::string::npos, mdl);
+        CHECK_MSG(mdl.find("divisible") == std::string::npos, mdl);
+        CHECK_MSG(mdl.find("extract") != std::string::npos || mdl.find("bvand") != std::string::npos, mdl);
+
+        // Also verify pure IC3 core with unit Houdini disabled
+        BitIc3Config no_h;
+        no_h.use_unit_houdini = false;
+        BitIc3Result r2 = ChcBitIc3::solve(prob, no_h);
+        CHECK_MSG(r2.status == LBool::SAT, "1a (no houdini) expected sat, got " + r2.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r2.solution, verr), verr);
+    }
+
+    {
+        // 1b. Non-unit relational BV invariant (every bit flips freely; forces MIC+CTG+frames!)
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Rel ((_ BitVec 8) (_ BitVec 8)) Bool)
+            (assert (forall ((x (_ BitVec 8))) (Rel x x)))
+            (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)) (m (_ BitVec 8)))
+                (=> (Rel x y)
+                    (Rel (bvxor x m) (bvxor y m)))))
+            (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+                (=> (and (Rel x y)
+                         (= ((_ extract 0 0) x) #b1)
+                         (= ((_ extract 0 0) y) #b0))
+                    false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        BitIc3Result r = ChcBitIc3::solve(prob);
+        CHECK_MSG(r.status == LBool::SAT, "1b expected sat, got " + r.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+        CHECK(r.max_level_reached >= 1);
+
+        // Non-contiguous multi-bit mask invariant (bvand / bvor / bvxor)
+        ChcProblem prob2 = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Mask ((_ BitVec 32)) Bool)
+            (assert (forall ((x (_ BitVec 32)))
+                (Mask (bvor (bvand x #x0000ff00) #x00000005))))
+            (assert (forall ((x (_ BitVec 32)) (m (_ BitVec 32)))
+                (=> (Mask x)
+                    (Mask (bvxor x (bvand m #x0000ff00))))))
+            (assert (forall ((x (_ BitVec 32)))
+                (=> (and (Mask x) (= (bvand x #x00ff00ff) #x00000004)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        BitIc3Result r2 = ChcBitIc3::solve(prob2);
+        CHECK_MSG(r2.status == LBool::SAT, "1b-mask expected sat, got " + r2.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(prob2, r2.solution, verr), verr);
+    }
+
+    {
+        // 1c. 32-bit arithmetic + unsigned comparison safe loop (100,000 steps)
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv ((_ BitVec 32) (_ BitVec 32)) Bool)
+            (assert (forall ((x (_ BitVec 32)))
+                (=> (bvult x (_ bv100000 32)) (Inv x (_ bv0 32)))))
+            (assert (forall ((x (_ BitVec 32)) (y (_ BitVec 32)))
+                (=> (and (Inv x y) (bvult y x))
+                    (Inv x (bvadd (_ bv1 32) y)))))
+            (assert (forall ((x (_ BitVec 32)))
+                (=> (Inv x (_ bv200000 32)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        BitIc3Result r = ChcBitIc3::solve(prob);
+        CHECK_MSG(r.status == LBool::SAT, "1c expected sat, got " + r.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    {
+        // 1d. Disjunctive let-heavy VMT-style Bool + BitVec transition system
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun state (Bool Bool (_ BitVec 16) (_ BitVec 16)) Bool)
+            (assert (forall ((a Bool) (b Bool) (x (_ BitVec 16)) (y (_ BitVec 16)))
+                (=> (and (not a) (not b) (= x #x0002) (= y #x0000))
+                    (state a b x y))))
+            (assert (forall ((a Bool) (b Bool) (a1 Bool) (b1 Bool)
+                             (x (_ BitVec 16)) (y (_ BitVec 16))
+                             (x1 (_ BitVec 16)) (y1 (_ BitVec 16)))
+                (=> (and (state a b x y)
+                         (let ((br1 (and (not a) (not b) a1 (not b1)
+                                         (= x1 (bvadd x #x0002)) (= y1 (bvadd y #x0004))))
+                               (br2 (and a (not b) (not a1) (not b1)
+                                         (= x1 (bvxor x #x0004)) (= y1 y))))
+                           (or br1 br2)))
+                    (state a1 b1 x1 y1))))
+            (assert (forall ((a Bool) (b Bool) (x (_ BitVec 16)) (y (_ BitVec 16)))
+                (=> (and (state a b x y)
+                         (or b (= (bvand x #x0001) #x0001) (= (bvand y #x0003) #x0002)))
+                    false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        BitIc3Result r = ChcBitIc3::solve(prob);
+        CHECK_MSG(r.status == LBool::SAT, "1d expected sat, got " + r.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    // 2. Unsafe BV traces & exact ground counterexample decoding
+    {
+        // 2a. 8-step bvshl shift-out wrap-around counterexample
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun S ((_ BitVec 8)) Bool)
+            (assert (S #x01))
+            (assert (forall ((x (_ BitVec 8)))
+                (=> (S x) (S (bvshl x #x01)))))
+            (assert (forall ((x (_ BitVec 8)))
+                (=> (and (S x) (= x #x00)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        BitIc3Result r = ChcBitIc3::solve(prob);
+        CHECK_MSG(r.status == LBool::UNSAT, "2a expected unsat, got " + r.reason_unknown);
+        CHECK(r.cex.valid);
+        CHECK(r.cex.nodes.size() == 10); // fact + 8 shifts + query
+        CHECK(r.cex.nodes[0].head_instance.has_value());
+        CHECK(r.cex.nodes[0].head_instance->args.size() == 1);
+        CHECK(r.cex.nodes[0].head_instance->args[0]->is_constant());
+        CHECK(r.cex.nodes[0].head_instance->args[0]->as_const()->as_bigint() == BigInt(1));
+        CHECK(r.cex.nodes[8].head_instance.has_value());
+        CHECK(r.cex.nodes[8].head_instance->args[0]->as_const()->as_bigint() == BigInt(0));
+        CHECK_MSG(ChcVerifier::verify_counterexample(prob, r.cex, verr), verr);
+
+        // 2b. 0-step immediate counterexample (Init /\ Bad)
+        ChcProblem prob0 = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Q ((_ BitVec 8) Bool) Bool)
+            (assert (Q #x05 true))
+            (assert (forall ((x (_ BitVec 8)) (b Bool))
+                (=> (and (Q x b) b (= (bvand x #x01) #x01)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        BitIc3Result r0 = ChcBitIc3::solve(prob0);
+        CHECK(r0.status == LBool::UNSAT);
+        CHECK(r0.cex.valid && r0.cex.nodes.size() == 2);
+        CHECK_MSG(ChcVerifier::verify_counterexample(prob0, r0.cex, verr), verr);
+
+        // 2c. Direct query counterexample (no relations, quantifier-free HornClause)
+        ChcProblem prob_dir(th);
+        {
+            Term* mask = th.bitvec_const(BigInt(0x0f), 8);
+            TermVariable* xv = th.create_term_variable("x", mask->sort());
+            Term* xor_args[2] = {xv, mask};
+            Term* xored = th.term("bvxor", xor_args);
+            HornClause dc;
+            dc.constraint = th.mk_eq(xored, th.bitvec_const(BigInt(0xa5), 8));
+            dc.vars = {xv};
+            prob_dir.add_clause(std::move(dc));
+        }
+        BitIc3Result rdir = ChcBitIc3::solve(prob_dir);
+        CHECK_MSG(rdir.status == LBool::UNSAT, "2c expected unsat, got " + rdir.reason_unknown);
+        CHECK(rdir.cex.valid && rdir.cex.nodes.size() == 1);
+        CHECK_MSG(ChcVerifier::verify_counterexample(prob_dir, rdir.cex, verr), verr);
+
+        // 2d. 10-step arithmetic loop unsafe trace
+        ChcProblem prob10 = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv ((_ BitVec 32) (_ BitVec 32)) Bool)
+            (assert (forall ((x (_ BitVec 32)))
+                (=> (bvult x (_ bv20 32)) (Inv x (_ bv0 32)))))
+            (assert (forall ((x (_ BitVec 32)) (y (_ BitVec 32)))
+                (=> (and (Inv x y) (bvult y x))
+                    (Inv x (bvadd (_ bv1 32) y)))))
+            (assert (forall ((x (_ BitVec 32)))
+                (=> (Inv x (_ bv10 32)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        BitIc3Result r10 = ChcBitIc3::solve(prob10);
+        CHECK(r10.status == LBool::UNSAT);
+        CHECK(r10.cex.valid);
+        CHECK_MSG(ChcVerifier::verify_counterexample(prob10, r10.cex, verr), verr);
+    }
+
+    // 3. Multi-relation linear BV chains, width conversions, cycles, unreachable & 0-arity rels
+    {
+        // 3a. Multi-relation chain with sign_extend, zero_extend, concat, extract, unreachable rel & 0-arity Err
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun R1 ((_ BitVec 4)) Bool)
+            (declare-fun R2 ((_ BitVec 8)) Bool)
+            (declare-fun R3 ((_ BitVec 16)) Bool)
+            (declare-fun Dead ((_ BitVec 8)) Bool)
+            (declare-fun Err () Bool)
+            (assert (R1 #b1111))
+            (assert (forall ((x (_ BitVec 4)))
+                (=> (R1 x) (R2 ((_ sign_extend 4) x)))))
+            (assert (forall ((y (_ BitVec 8)))
+                (=> (R2 y) (R3 (concat #x00 y)))))
+            (assert (forall ((z (_ BitVec 16)))
+                (=> (and (R3 z) (not (= z #x00ff))) Err)))
+            (assert (forall ((d (_ BitVec 8)))
+                (=> (Dead d) Err)))
+            (assert (=> Err false))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        BitIc3Result r = ChcBitIc3::solve(prob);
+        CHECK_MSG(r.status == LBool::SAT, "3a expected sat, got " + r.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+
+        // 3b. Multi-relation alternating cycle P <-> Q with relational bit-equality invariant
+        ChcProblem prob_cyc = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P ((_ BitVec 8) (_ BitVec 8)) Bool)
+            (declare-fun Q ((_ BitVec 8) (_ BitVec 8)) Bool)
+            (assert (forall ((a (_ BitVec 8))) (P a (bvnot a))))
+            (assert (forall ((a (_ BitVec 8)) (b (_ BitVec 8)) (m (_ BitVec 8)))
+                (=> (P a b) (Q (bvxor a m) (bvxor b m)))))
+            (assert (forall ((a (_ BitVec 8)) (b (_ BitVec 8)))
+                (=> (Q a b) (P ((_ rotate_left 1) a) ((_ rotate_left 1) b)))))
+            (assert (forall ((a (_ BitVec 8)) (b (_ BitVec 8)))
+                (=> (and (Q a b) (= ((_ extract 3 3) a) ((_ extract 3 3) b))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        BitIc3Result rc = ChcBitIc3::solve(prob_cyc);
+        CHECK_MSG(rc.status == LBool::SAT, "3b cycle expected sat, got " + rc.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(prob_cyc, rc.solution, verr), verr);
+
+        // 3c. Multi-relation unsafe chain with BV arithmetic + div/rem + define-fun
+        ChcProblem prob_chain_u = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (define-fun step ((v (_ BitVec 8))) (_ BitVec 8) (bvadd (bvurem v #x07) #x01))
+            (declare-fun A ((_ BitVec 8)) Bool)
+            (declare-fun B ((_ BitVec 8)) Bool)
+            (declare-fun C ((_ BitVec 8)) Bool)
+            (assert (A #x09))
+            (assert (forall ((x (_ BitVec 8))) (=> (A x) (B (step x)))))
+            (assert (forall ((x (_ BitVec 8))) (=> (B x) (C (bvmul x #x02)))))
+            (assert (forall ((x (_ BitVec 8))) (=> (and (C x) (= x #x06)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        BitIc3Result rcu = ChcBitIc3::solve(prob_chain_u);
+        CHECK_MSG(rcu.status == LBool::UNSAT, "3c chain expected unsat, got " + rcu.reason_unknown);
+        CHECK(rcu.cex.valid && rcu.cex.nodes.size() == 4);
+        CHECK_MSG(ChcVerifier::verify_counterexample(prob_chain_u, rcu.cex, verr), verr);
+    }
+
+    // 4. Eligibility guards (max_state_bits, non-BV, nonlinear, global uninterpreted symbol, timeout)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+
+        // 4a. max_state_bits guard returns UNKNOWN gracefully
+        ChcProblem prob32 = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Wide ((_ BitVec 32)) Bool)
+            (assert (Wide #x00000000))
+            (assert (forall ((x (_ BitVec 32))) (=> (and (Wide x) (= x #x00000001)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        BitIc3Config small_cfg;
+        small_cfg.max_state_bits = 16;
+        std::string why;
+        CHECK(!ChcBitIc3::is_applicable(prob32, small_cfg, &why));
+        CHECK(why == "max-state-bits-exceeded");
+        BitIc3Result r_lim = ChcBitIc3::solve(prob32, small_cfg);
+        CHECK(r_lim.status == LBool::UNKNOWN);
+        CHECK(r_lim.reason_unknown.find("max-state-bits-exceeded") != std::string::npos);
+
+        // 4b. Non-BV Int CHC rejected cleanly
+        ChcProblem prob_int = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (P 0))
+            (assert (forall ((x Int)) (=> (and (P x) (= x 1)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK(!ChcBitIc3::is_applicable(prob_int));
+
+        // 4c. Nonlinear BV CHC rejected cleanly
+        ChcProblem prob_nl = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun N ((_ BitVec 8)) Bool)
+            (assert (N #x00))
+            (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+                (=> (and (N x) (N y)) (N (bvadd x y)))))
+            (assert (forall ((x (_ BitVec 8))) (=> (and (N x) (= x #x01)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK(!ChcBitIc3::is_applicable(prob_nl));
+
+        // 4d. Global uninterpreted constant rejected cleanly
+        ChcProblem prob_bg = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-const k (_ BitVec 8))
+            (declare-fun G ((_ BitVec 8)) Bool)
+            (assert (G k))
+            (assert (forall ((x (_ BitVec 8))) (=> (and (G x) (not (= x k))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK(!ChcBitIc3::is_applicable(prob_bg));
+
+        // 4e. Pre-cancelled TimeoutHandler returns UNKNOWN promptly
+        TimeoutHandler cancelled;
+        cancelled.request_cancel();
+        BitIc3Result r_can = ChcBitIc3::solve(prob32, {}, &cancelled);
+        CHECK(r_can.status == LBool::UNKNOWN);
+        CHECK(r_can.reason_unknown == "cancelled");
+    }
+
+    std::cout << "[PASS] test_bit_ic3_native_engine\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -2932,6 +3292,8 @@ int run_chc_tests() {
     test_s2_adaptive_portfolio_and_cross_module_synergies();
     // Quic3 + Quantified Verifier tests
     test_quant_array_verifier_and_quic3_engine();
+    // Native Bit-Level IC3/PDR tests
+    test_bit_ic3_native_engine();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }
