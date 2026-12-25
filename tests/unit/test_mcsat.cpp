@@ -1348,6 +1348,35 @@ static void test_bool_explain_evaluation_and_conflict() {
         for (int v : ok) CHECK(v == 1);
     }
 
+    // Regression: NaPlugin::learn() Pass 0 must not invoke LibPoly's
+    // lp_polynomial_constraint_get_feasible_set on an already-assigned univariate
+    // variable (LibPoly clears lp_assignment_[top] when isolating >= 2 roots).
+    {
+        const std::string hycomp_repro = R"(
+            (set-logic QF_NRA)
+            (declare-const x Real)
+            (declare-const y Real)
+            (assert (>= x 1.0))
+            (assert (<= x 1.0))
+            (assert (or (<= (* (- x 0.0) (- x 2.0)) 0.0) (= x 1.0)))
+            (assert (= (+ (* x x) (* y y)) 5.0))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(hycomp_repro, {{":model-check-mode", "true"}})) == "sat");
+
+        const std::string hycomp_repro_unsat = R"(
+            (set-logic QF_NRA)
+            (declare-const x Real)
+            (declare-const y Real)
+            (assert (>= x 1.0))
+            (assert (<= x 1.0))
+            (assert (or (<= (* (- x 0.0) (- x 2.0)) 0.0) (<= (* (- x 1.0) (- x 3.0)) 0.0)))
+            (assert (< x 0.5))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(hycomp_repro_unsat, {{":model-check-mode", "true"}})) == "unsat");
+    }
+
     std::cout << "[PASS] test_bool_explain_evaluation_and_conflict\n";
     ++g_passed;
 }

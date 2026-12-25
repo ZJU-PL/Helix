@@ -700,8 +700,33 @@ lp_feasibility_set_t* NaPlugin::poly_constraint_feasible_set(const PolyConstrain
         return lp_polynomial_root_constraint_get_feasible_set(
             c.poly, c.root_index, c.sgn, negated ? 1 : 0, lp_assignment_);
     }
-    return lp_polynomial_constraint_get_feasible_set(
+
+    // LibPoly's lp_polynomial_constraint_get_feasible_set samples midpoints between
+    // roots and unconditionally clears lp_assignment_[top] to NULL afterwards.
+    // Callers must only invoke it when top is unassigned; guard defensively as well.
+    lp_variable_t top = lp_variable_null;
+    bool had_top_val = false;
+    lp_value_t saved_top_val;
+    if (!lp_polynomial_is_constant(c.poly)) {
+        top = lp_polynomial_top_variable(c.poly);
+        const lp_value_t* cur = lp_assignment_get_value(lp_assignment_, top);
+        assert(cur->type == LP_VALUE_NONE &&
+               "lp_polynomial_constraint_get_feasible_set requires top variable to be unassigned");
+        if (cur->type != LP_VALUE_NONE) {
+            lp_value_construct_copy(&saved_top_val, cur);
+            lp_assignment_set_value(lp_assignment_, top, nullptr);
+            had_top_val = true;
+        }
+    }
+
+    lp_feasibility_set_t* fs = lp_polynomial_constraint_get_feasible_set(
         c.poly, c.sgn, negated ? 1 : 0, lp_assignment_);
+
+    if (had_top_val) {
+        lp_assignment_set_value(lp_assignment_, top, &saved_top_val);
+        lp_value_destruct(&saved_top_val);
+    }
+    return fs;
 }
 
 void NaPlugin::collect_constraint_vars(TermId t, std::vector<VariableId>& out_vars,
@@ -981,7 +1006,7 @@ void NaPlugin::infer_bounds_from_constraint(VariableId cstr_var, TrailToken& pro
 
         const TermId x_term = lp_var_to_term(x_lp);
         const VariableId x = ctx_->var_db().find_var(x_term);
-        if (x == kNullVar) continue;
+        if (x == kNullVar || has_processed_assignment(x) || trail.has_value(x)) continue;
 
         lp_feasibility_set_t* fs = lp_feasibility_set_new_from_interval(iv);
         bool ok = feasible_set_db_.update(x, fs, {cstr_var});
@@ -1061,11 +1086,12 @@ void NaPlugin::process_variable_assignment(VariableId var, TrailToken& prop) {
     const Trail& trail = ctx_->trail();
     assert(trail.is_consistent());
 
+    const TermId t = ctx_->var_db().get_term(var);
+    if (ctx_->terms().kind(t) == TermKind::ARITH_CONST) return;
+
     processed_variables_.push_back(var);
 
-    const TermId t = ctx_->var_db().get_term(var);
-    const lp_variable_t lp_v = find_lp_var(t);
-    if (lp_v == lp_variable_null) return;
+    const lp_variable_t lp_v = get_or_add_lp_var(t);
 
     const McsatValue& val = trail.get_value(var);
     assert(val.is_lp());
@@ -1152,7 +1178,11 @@ void NaPlugin::propagate(TrailToken& prop) {
     }
 
     if (trail.is_consistent() && conflict_var_int_ != kNullVar) {
-        report_int_conflict(prop, conflict_var_int_);
+        if (has_processed_assignment(conflict_var_int_)) {
+            conflict_var_int_ = kNullVar;
+        } else {
+            report_int_conflict(prop, conflict_var_int_);
+        }
     }
 }
 
@@ -1204,8 +1234,13 @@ void NaPlugin::learn(TrailToken& prop) {
             if (cit == constraints_.end() || cit->second.is_root) { all_same_uni = false; break; }
             const auto& vars = wlm_.get_list(wlm_.get_list_ref(cv)).vars;
             if (vars.size() != 1) { all_same_uni = false; break; }
-            if (common_x == kNullVar) common_x = vars[0];
-            else if (common_x != vars[0]) { all_same_uni = false; break; }
+            if (common_x == kNullVar) {
+                common_x = vars[0];
+                if (has_processed_assignment(common_x) || trail.has_value(common_x)) {
+                    all_same_uni = false;
+                    break;
+                }
+            } else if (common_x != vars[0]) { all_same_uni = false; break; }
 
             lp_feasibility_set_t* lfs = poly_constraint_feasible_set(cit->second, is_neg_term(lit));
             if (!union_fs) {
@@ -1868,7 +1903,10 @@ void NaPlugin::explain_real_conflict(VariableId x, std::vector<TermId>& out_conf
 
 void NaPlugin::explain_int_conflict(VariableId x, std::vector<TermId>& out_conflict) {
     const TermId x_term = ctx_->var_db().get_term(x);
-    assert(find_lp_var(x_term) != lp_variable_null);
+    const lp_variable_t x_lp = find_lp_var(x_term);
+    assert(x_lp != lp_variable_null);
+    assert(lp_assignment_get_value(lp_assignment_, x_lp)->type == LP_VALUE_NONE);
+    (void)x_lp;
 
     lp_value_t v;
     lp_value_construct_none(&v);
