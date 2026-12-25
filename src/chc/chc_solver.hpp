@@ -15,7 +15,7 @@
 namespace helix::chc {
 
 struct ChcParams {
-    std::string engine = "auto";      // "auto" | "cegar" | "symex" | "spacer" | "portfolio"
+    std::string engine = "auto";      // "auto" | "portfolio" | "cegar" | "spacer" | "symex" | "kind" | "tpa" | "bit-ic3" | "quic3"
     bool preprocess = true;
     bool template_interp = true;
     bool accel = true;
@@ -26,6 +26,11 @@ struct ChcParams {
     int64_t symex_timeout_ms = 500;
     bool array_split = true;
     bool adt_expand = true;
+    bool use_global_guidance = true;
+    bool enable_bit_ic3 = true;
+    bool enable_quic3 = true;
+    bool enable_tpa = true;
+    bool enable_kind = true;
     int64_t timeout_ms = 0;
     int64_t resource_limit = 0;
     std::string sat_solver = "auto";
@@ -41,6 +46,10 @@ struct ChcStats {
     uint64_t spacer_lemmas = 0;
     uint64_t spacer_max_level = 0;
     uint64_t accel_clauses = 0;
+    uint64_t kind_k_reached = 0;
+    uint64_t tpa_refinements = 0;
+    uint64_t bit_ic3_lemmas = 0;
+    uint64_t quic3_quant_lemmas = 0;
     double last_time_sec = 0.0;
 };
 

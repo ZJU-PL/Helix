@@ -181,6 +181,11 @@ public:
     int64_t chc_symex_timeout_ms() const noexcept { return chc_symex_timeout_ms_; }
     bool chc_array_split() const noexcept { return chc_array_split_; }
     bool chc_adt_expand() const noexcept { return chc_adt_expand_; }
+    bool chc_global_guidance() const noexcept { return chc_global_guidance_; }
+    bool chc_bit_ic3() const noexcept { return chc_bit_ic3_; }
+    bool chc_quic3() const noexcept { return chc_quic3_; }
+    bool chc_tpa() const noexcept { return chc_tpa_; }
+    bool chc_kind() const noexcept { return chc_kind_; }
 
     LogProxy& logger() noexcept { return logger_; }
 
@@ -284,6 +289,11 @@ private:
     int64_t chc_symex_timeout_ms_ = 500;
     bool chc_array_split_ = true;
     bool chc_adt_expand_ = true;
+    bool chc_global_guidance_ = true;
+    bool chc_bit_ic3_ = true;
+    bool chc_quic3_ = true;
+    bool chc_tpa_ = true;
+    bool chc_kind_ = true;
 };
 
 } // namespace helix

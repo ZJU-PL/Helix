@@ -115,6 +115,11 @@ void OptionMap::init_defaults() {
     chc_symex_timeout_ms_ = 500;
     chc_array_split_ = true;
     chc_adt_expand_ = true;
+    chc_global_guidance_ = true;
+    chc_bit_ic3_ = true;
+    chc_quic3_ = true;
+    chc_tpa_ = true;
+    chc_kind_ = true;
     logger_.set_loglevel(verbosity_);
     check_type_ = CheckType::FULL;
     simplify_check_type_ = CheckType::QUICK;
@@ -237,7 +242,12 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":chc.symex-max-depth" ||
            key == ":chc.symex-timeout-ms" ||
            key == ":chc.array-split" ||
-           key == ":chc.adt-expand";
+           key == ":chc.adt-expand" ||
+           key == ":chc.global-guidance" ||
+           key == ":chc.bit-ic3" ||
+           key == ":chc.quic3" ||
+           key == ":chc.tpa" ||
+           key == ":chc.kind";
 }
 
 void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
@@ -505,9 +515,12 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     if (key == ":opt.incremental") { opt_incremental_ = as_bool(); return; }
     if (key == ":chc.engine") {
         std::string l = to_lower_copy(as_str());
-        if (l != "auto" && l != "cegar" && l != "symex" && l != "spacer" && l != "portfolio") {
+        if (l == "bit_ic3") l = "bit-ic3";
+        if (l != "auto" && l != "cegar" && l != "symex" && l != "spacer" &&
+            l != "portfolio" && l != "kind" && l != "tpa" &&
+            l != "bit-ic3" && l != "quic3") {
             throw SMTLIBException("Invalid chc.engine: " + l +
-                                  " (expected auto, cegar, symex, spacer, or portfolio)");
+                                  " (expected auto, portfolio, cegar, spacer, symex, kind, tpa, bit-ic3, or quic3)");
         }
         chc_engine_ = l;
         return;
@@ -545,6 +558,11 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     }
     if (key == ":chc.array-split") { chc_array_split_ = as_bool(); return; }
     if (key == ":chc.adt-expand") { chc_adt_expand_ = as_bool(); return; }
+    if (key == ":chc.global-guidance") { chc_global_guidance_ = as_bool(); return; }
+    if (key == ":chc.bit-ic3") { chc_bit_ic3_ = as_bool(); return; }
+    if (key == ":chc.quic3") { chc_quic3_ = as_bool(); return; }
+    if (key == ":chc.tpa") { chc_tpa_ = as_bool(); return; }
+    if (key == ":chc.kind") { chc_kind_ = as_bool(); return; }
 
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
@@ -670,6 +688,11 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":chc.symex-timeout-ms") return chc_symex_timeout_ms_;
     if (key == ":chc.array-split") return chc_array_split_;
     if (key == ":chc.adt-expand") return chc_adt_expand_;
+    if (key == ":chc.global-guidance") return chc_global_guidance_;
+    if (key == ":chc.bit-ic3") return chc_bit_ic3_;
+    if (key == ":chc.quic3") return chc_quic3_;
+    if (key == ":chc.tpa") return chc_tpa_;
+    if (key == ":chc.kind") return chc_kind_;
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
 

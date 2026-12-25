@@ -18,9 +18,10 @@ using namespace helix::api;
 param_descrs_ref* mk_fp_param_descrs(context* ctx) {
     auto* d = new param_descrs_ref(*ctx);
     d->entries = {
-        {"engine", HELIX_PK_SYMBOL, "CHC solving engine: 'auto' (default), 'cegar', 'symex', 'spacer', or 'portfolio'"},
+        {"engine", HELIX_PK_SYMBOL, "CHC solving engine: 'auto' (default), 'portfolio', 'cegar', 'spacer', 'symex', 'kind', 'tpa', 'bit-ic3', or 'quic3'"},
         {"preprocess", HELIX_PK_BOOL, "enable CHC preprocessing passes with exact back-translation (default true)"},
         {"template_interp", HELIX_PK_BOOL, "enable template-guided interpolation for loop divergence prevention (default true)"},
+        {"accel", HELIX_PK_BOOL, "enable linear loop acceleration (default true)"},
         {"bv_encoding", HELIX_PK_SYMBOL, "BitVec CHC encoding: 'auto' (default), 'int', or 'native'"},
         {"verify_solution", HELIX_PK_BOOL, "independently verify synthesized CHC invariants and counterexamples (default true)"},
         {"max_iterations", HELIX_PK_UINT, "maximum CEGAR refinements / Spacer levels (0 = unlimited)"},
@@ -28,6 +29,11 @@ param_descrs_ref* mk_fp_param_descrs(context* ctx) {
         {"symex_timeout_ms", HELIX_PK_UINT, "time budget in ms for forward symex pre-stage (default 500)"},
         {"array_split", HELIX_PK_BOOL, "enable array relation-argument splitting in preprocessor (default true)"},
         {"adt_expand", HELIX_PK_BOOL, "enable ADT constructor expansion and size-argument extension (default true)"},
+        {"global_guidance", HELIX_PK_BOOL, "enable GSpacer Global Guidance in Spacer engine (default true)"},
+        {"bit_ic3", HELIX_PK_BOOL, "enable native bit-level IC3/PDR slice for pure BV CHCs (default true)"},
+        {"quic3", HELIX_PK_BOOL, "enable Quic3 quantified array invariant slice for Array CHCs (default true)"},
+        {"tpa", HELIX_PK_BOOL, "enable Transition Power Abstraction slice for linear arithmetic CHCs (default true)"},
+        {"kind", HELIX_PK_BOOL, "enable k-induction slice for linear transition CHCs (default true)"},
         {"timeout", HELIX_PK_UINT, "timeout in milliseconds (0 = no timeout)"},
         {"sat_solver", HELIX_PK_SYMBOL, "external SAT backend: 'auto' (default), 'cadical', 'kissat', or 'cms'"},
     };
@@ -718,11 +724,15 @@ void HELIX_API Helix_fixedpoint_set_params(Helix_context c, Helix_fixedpoint d, 
             uint64_t uv = 0;
             if (k == "engine") {
                 std::string s = param_val_to_str(ctx, val);
+                for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (s == "bit_ic3") s = "bit-ic3";
                 if (!s.empty()) cp.engine = s;
             } else if (k == "preprocess") {
                 if (param_val_to_bool(ctx, val, bv)) cp.preprocess = bv;
             } else if (k == "template_interp") {
                 if (param_val_to_bool(ctx, val, bv)) cp.template_interp = bv;
+            } else if (k == "accel") {
+                if (param_val_to_bool(ctx, val, bv)) cp.accel = bv;
             } else if (k == "bv_encoding") {
                 std::string s = param_val_to_str(ctx, val);
                 if (!s.empty()) cp.bv_encoding = s;
@@ -738,6 +748,16 @@ void HELIX_API Helix_fixedpoint_set_params(Helix_context c, Helix_fixedpoint d, 
                 if (param_val_to_bool(ctx, val, bv)) cp.array_split = bv;
             } else if (k == "adt_expand") {
                 if (param_val_to_bool(ctx, val, bv)) cp.adt_expand = bv;
+            } else if (k == "global_guidance" || k == "use_global_guidance") {
+                if (param_val_to_bool(ctx, val, bv)) cp.use_global_guidance = bv;
+            } else if (k == "bit_ic3" || k == "enable_bit_ic3") {
+                if (param_val_to_bool(ctx, val, bv)) cp.enable_bit_ic3 = bv;
+            } else if (k == "quic3" || k == "enable_quic3") {
+                if (param_val_to_bool(ctx, val, bv)) cp.enable_quic3 = bv;
+            } else if (k == "tpa" || k == "enable_tpa") {
+                if (param_val_to_bool(ctx, val, bv)) cp.enable_tpa = bv;
+            } else if (k == "kind" || k == "enable_kind") {
+                if (param_val_to_bool(ctx, val, bv)) cp.enable_kind = bv;
             } else if (k == "timeout") {
                 if (param_val_to_uint(val, uv)) cp.timeout_ms = static_cast<int64_t>(uv);
             } else if (k == "sat_solver") {

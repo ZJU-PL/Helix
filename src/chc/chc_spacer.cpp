@@ -310,7 +310,8 @@ void model_resolve_ites(Theory& th,
 }
 
 // Project a SAT model of `formulas` onto `keep_params` (eliminating `elim_vars`) using
-// Helix's LRA/LIA MBP with clean EUF-safe fallback for non-arithmetic / unprojected vars.
+// Helix's multi-theory MBP (DT <-> Array -> BV -> LRA/LIA + Bool) with clean EUF-safe
+// fallback for uninterpreted / unprojected vars.
 Term* project_cube_mbp(Theory& th,
                        const mbp::EvalFn& eval_fn,
                        const std::vector<Term*>& formulas,
@@ -324,12 +325,14 @@ Term* project_cube_mbp(Theory& th,
         if (!keep_set.count(v)) elim_terms.push_back(v);
     }
 
-    // Attempt LRA/LIA MBP when all eliminated variables have Bool/Int/Real sorts.
+    // Attempt multi-theory MBP when all eliminated variables have supported sorts
+    // (Bool, Int, Real, Array, BitVec, Datatype).
     bool can_mbp = use_mbp && !elim_terms.empty();
     if (can_mbp) {
         for (Term* vt : elim_terms) {
             Sort* s = vt->sort()->real_sort();
-            if (!s->is_int_sort() && !s->is_real_sort() && !s->is_bool_sort()) {
+            if (!s->is_int_sort() && !s->is_real_sort() && !s->is_bool_sort() &&
+                !s->is_array_sort() && !s->is_bitvec_sort() && !s->is_datatype_sort()) {
                 can_mbp = false;
                 break;
             }

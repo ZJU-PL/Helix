@@ -4372,6 +4372,314 @@ void test_tpa_and_kind_engines() {
     ++g_passed;
 }
 
+// =========================================================================
+// CHC v3 Integration Tests (All :chc.engine Modes, Multi-Theory Spacer MBP,
+//                           and Adaptive Portfolio Routing)
+// =========================================================================
+
+void test_v3_integration_engines_and_portfolio() {
+    // 1. OptionMap & ChcParams round-trip for all 9 :chc.engine modes and v3 feature flags
+    {
+        DefaultLogger logger;
+        OptionMap opts(logger, false);
+        CHECK(opts.has_option(":chc.engine"));
+        CHECK(opts.has_option(":chc.global-guidance"));
+        CHECK(opts.has_option(":chc.bit-ic3"));
+        CHECK(opts.has_option(":chc.quic3"));
+        CHECK(opts.has_option(":chc.tpa"));
+        CHECK(opts.has_option(":chc.kind"));
+
+        const char* valid_engines[] = {
+            "auto", "portfolio", "cegar", "spacer", "symex", "kind", "tpa", "bit-ic3", "quic3"
+        };
+        for (const char* eng : valid_engines) {
+            opts.set_from_string(":chc.engine", eng);
+            CHECK(opts.chc_engine() == eng);
+            ChcParams cp = ChcParams::from_option_map(opts);
+            CHECK(cp.engine == eng);
+        }
+        opts.set_from_string(":chc.engine", "bit_ic3");
+        CHECK(opts.chc_engine() == "bit-ic3");
+
+        bool threw = false;
+        try {
+            opts.set_from_string(":chc.engine", "not-a-real-engine");
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+
+        opts.set(":chc.global-guidance", false);
+        opts.set(":chc.bit-ic3", false);
+        opts.set(":chc.quic3", false);
+        opts.set(":chc.tpa", false);
+        opts.set(":chc.kind", false);
+        ChcParams cp = ChcParams::from_option_map(opts);
+        CHECK(!cp.use_global_guidance);
+        CHECK(!cp.enable_bit_ic3);
+        CHECK(!cp.enable_quic3);
+        CHECK(!cp.enable_tpa);
+        CHECK(!cp.enable_kind);
+    }
+
+    auto solve_and_verify = [](const std::string& smt2,
+                               const std::string& engine,
+                               LBool expected,
+                               const std::string& label,
+                               const std::string& bv_enc = "auto") {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem prob = parse_horn_script(th, smt2, ok, err);
+        CHECK_MSG(ok, label + " parse: " + err);
+        ChcSolver solver(th);
+        solver.params().engine = engine;
+        solver.params().bv_encoding = bv_enc;
+        solver.params().timeout_ms = 5000;
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK_MSG(r.status == expected,
+                  label + " [" + engine + "] got " + std::string(lbool_to_string(r.status)) +
+                  " (" + r.reason_unknown + ")");
+        if (expected == LBool::SAT) {
+            CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), label + ": " + verr);
+        } else if (expected == LBool::UNSAT) {
+            CHECK_MSG(ChcVerifier::verify_counterexample(prob, r.cex, verr), label + ": " + verr);
+        }
+    };
+
+    // 2. Explicit :chc.engine kind (LIA k=2 safe, BV8 safe, LRA unsafe)
+    {
+        const std::string k2_lia = R"(
+            (set-logic HORN)
+            (declare-fun P (Int Int) Bool)
+            (assert (P 0 0))
+            (assert (forall ((x Int) (y Int))
+                (=> (P x y) (P (+ x 1) (+ y 1)))))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (P x y) (< x 0)) false)))
+        )";
+        solve_and_verify(k2_lia, "kind", LBool::SAT, "v3_kind_lia_safe");
+
+        const std::string kind_bv = R"(
+            (set-logic HORN)
+            (declare-fun B ((_ BitVec 8)) Bool)
+            (assert (B #x00))
+            (assert (forall ((x (_ BitVec 8)))
+                (=> (B x) (B (bvand (bvadd x #x02) #xfe)))))
+            (assert (forall ((x (_ BitVec 8)))
+                (=> (and (B x) (= (bvand x #x01) #x01)) false)))
+        )";
+        solve_and_verify(kind_bv, "kind", LBool::SAT, "v3_kind_bv_safe");
+
+        const std::string kind_lra_unsat = R"(
+            (set-logic HORN)
+            (declare-fun R (Real) Bool)
+            (assert (R 0.0))
+            (assert (forall ((x Real)) (=> (R x) (R (+ x 0.5)))))
+            (assert (forall ((x Real)) (=> (and (R x) (>= x 2.0)) false)))
+        )";
+        solve_and_verify(kind_lra_unsat, "kind", LBool::UNSAT, "v3_kind_lra_unsat");
+    }
+
+    // 3. Explicit :chc.engine tpa (two-phase LIA safe, LRA safe, multi-step LIA unsafe)
+    {
+        const std::string tpa_lia = R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int Int) Bool)
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (and (> a 0) (< b 0) (= c 1)) (Inv a b c))))
+            (assert (forall ((a Int) (b Int) (c Int) (ap Int) (bp Int) (cp Int))
+                (=> (and (Inv a b c)
+                         (= ap (+ a 1))
+                         (= bp (+ b 2))
+                         (= cp (ite (>= b 0) (* 2 c) c)))
+                    (Inv ap bp cp))))
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (and (Inv a b c) (<= c 1) (>= b a)) false)))
+        )";
+        solve_and_verify(tpa_lia, "tpa", LBool::SAT, "v3_tpa_lia_two_phase");
+        solve_and_verify(tpa_lia, "auto", LBool::SAT, "v3_auto_lia_two_phase");
+
+        const std::string tpa_lia_unsat = R"(
+            (set-logic HORN)
+            (declare-fun U (Int) Bool)
+            (assert (U 0))
+            (assert (forall ((x Int)) (=> (U x) (U (+ x 1)))))
+            (assert (forall ((x Int)) (=> (and (U x) (= x 12)) false)))
+        )";
+        solve_and_verify(tpa_lia_unsat, "tpa", LBool::UNSAT, "v3_tpa_lia_unsat");
+
+        const std::string tpa_lra = R"(
+            (set-logic HORN)
+            (declare-fun S (Real Real) Bool)
+            (assert (S 0.0 0.0))
+            (assert (forall ((x Real) (y Real))
+                (=> (S x y) (S (+ x 1.5) (+ y 0.5)))))
+            (assert (forall ((x Real) (y Real))
+                (=> (and (S x y) (< x y)) false)))
+        )";
+        solve_and_verify(tpa_lra, "tpa", LBool::SAT, "v3_tpa_lra_safe");
+        solve_and_verify(tpa_lra, "auto", LBool::SAT, "v3_auto_lra_safe");
+    }
+
+    // 4. Explicit :chc.engine bit-ic3 AND auto on bitwise BV16 safe loop + unsafe overflow
+    {
+        const std::string bv_bitwise = R"(
+            (set-logic HORN)
+            (declare-fun Loop ((_ BitVec 16)) Bool)
+            (assert (forall ((x (_ BitVec 16)))
+                (=> (= (bvand x #x0003) #x0000) (Loop x))))
+            (assert (forall ((x (_ BitVec 16)) (y (_ BitVec 16)))
+                (=> (and (Loop x) (= y (bvxor (bvshl x #x0002) #x0004))) (Loop y))))
+            (assert (forall ((x (_ BitVec 16)))
+                (=> (and (Loop x) (distinct (bvand x #x0003) #x0000)) false)))
+        )";
+        solve_and_verify(bv_bitwise, "bit-ic3", LBool::SAT, "v3_bit_ic3_bitwise_safe");
+        solve_and_verify(bv_bitwise, "auto", LBool::SAT, "v3_auto_bitwise_safe");
+
+        const std::string bv_unsafe = R"(
+            (set-logic HORN)
+            (declare-fun Shift ((_ BitVec 8)) Bool)
+            (assert (Shift #x01))
+            (assert (forall ((x (_ BitVec 8))) (=> (Shift x) (Shift (bvshl x #x01)))))
+            (assert (forall ((x (_ BitVec 8))) (=> (and (Shift x) (= x #x80)) false)))
+        )";
+        solve_and_verify(bv_unsafe, "bit-ic3", LBool::UNSAT, "v3_bit_ic3_shift_unsat");
+        solve_and_verify(bv_unsafe, "auto", LBool::UNSAT, "v3_auto_shift_unsat");
+    }
+
+    // 5. Explicit :chc.engine quic3 AND auto on Eldarica splitting3 (quantified array invariant)
+    {
+        const std::string splitting3 = R"(
+            (set-logic HORN)
+            (declare-fun inv ((Array Int Int) (Array Int Int) Int) Bool)
+            (assert (forall ((f (Array Int Int)) (g (Array Int Int)))
+                (inv ((as const (Array Int Int)) 10)
+                     ((as const (Array Int Int)) 11) 0)))
+            (assert (forall ((f (Array Int Int)) (g (Array Int Int)) (x Int))
+                (=> (inv f g x) (inv (store f x 1) (store g x 2) (+ x 1)))))
+            (assert (forall ((f (Array Int Int)) (g (Array Int Int)) (x Int) (i Int))
+                (=> (inv f g x) (> (select g i) 0))))
+        )";
+        solve_and_verify(splitting3, "quic3", LBool::SAT, "v3_quic3_splitting3");
+        solve_and_verify(splitting3, "auto", LBool::SAT, "v3_auto_splitting3");
+    }
+
+    // 6. Multi-phase LIA (GSpacer Global Guidance via auto + spacer)
+    {
+        const std::string multi_phase = R"(
+            (set-logic HORN)
+            (declare-fun inv (Int Int) Bool)
+            (assert (inv 0 5000))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (inv x y) (< x 5000)) (inv (+ x 1) y))))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (inv x y) (>= x 5000) (< x 10000)) (inv (+ x 1) (+ y 1)))))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (inv x y) (= x 10000) (distinct y 10000)) false)))
+        )";
+        solve_and_verify(multi_phase, "spacer", LBool::SAT, "v3_spacer_gspacer_multiphase");
+        solve_and_verify(multi_phase, "auto", LBool::SAT, "v3_auto_gspacer_multiphase");
+    }
+
+    // 7. Native DT MBP & BV MBP inside ChcSpacer (`project_cube_mbp`)
+    {
+        const std::string dt_spacer = R"(
+            (set-logic HORN)
+            (declare-datatypes ((Pair 0)) (((mkpair (fst Int) (snd Int)))))
+            (declare-fun Inv (Pair) Bool)
+            (assert (Inv (mkpair 0 0)))
+            (assert (forall ((p Pair) (n Int))
+                (=> (and (Inv p) (= n (+ (fst p) 1)))
+                    (Inv (mkpair n (+ (snd p) 1))))))
+            (assert (forall ((p Pair))
+                (=> (and (Inv p) (distinct (fst p) (snd p))) false)))
+        )";
+        solve_and_verify(dt_spacer, "spacer", LBool::SAT, "v3_spacer_dt_mbp");
+        solve_and_verify(dt_spacer, "auto", LBool::SAT, "v3_auto_dt_mbp");
+
+        const std::string bv_native_spacer = R"(
+            (set-logic HORN)
+            (declare-fun BvInv ((_ BitVec 8) (_ BitVec 8)) Bool)
+            (assert (BvInv #x00 #x00))
+            (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+                (=> (BvInv x y) (BvInv (bvadd x #x01) (bvadd y #x01)))))
+            (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+                (=> (and (BvInv x y) (distinct x y)) false)))
+        )";
+        solve_and_verify(bv_native_spacer, "spacer", LBool::SAT, "v3_spacer_bv_mbp", "native");
+    }
+
+    // 8. End-to-end SMT-LIB2 `(set-option :chc.engine ...)` routing through HelixSolver
+    {
+        auto run_smt2_script = [](const std::string& script) -> std::string {
+            DefaultLogger logger;
+            OptionMap opts(logger, true);
+            HelixSolver solver(opts);
+            std::ostringstream oss;
+            SMTLIB2Parser parser(solver, opts, oss);
+            std::istringstream iss(script);
+            parser.parse_stream(iss);
+            return oss.str();
+        };
+
+        std::string o1 = run_smt2_script(R"(
+            (set-option :chc.engine quic3)
+            (set-logic HORN)
+            (declare-fun inv ((Array Int Int) Int) Bool)
+            (assert (inv ((as const (Array Int Int)) 5) 0))
+            (assert (forall ((a (Array Int Int)) (i Int))
+                (=> (inv a i) (inv (store a i 7) (+ i 1)))))
+            (assert (forall ((a (Array Int Int)) (i Int) (k Int))
+                (=> (and (inv a i) (<= (select a k) 0)) false)))
+            (check-sat)
+        )");
+        CHECK_MSG(o1.find("sat") != std::string::npos && o1.find("unsat") == std::string::npos, o1);
+
+        std::string o2 = run_smt2_script(R"(
+            (set-option :chc.engine bit-ic3)
+            (set-logic HORN)
+            (declare-fun P ((_ BitVec 8)) Bool)
+            (assert (P #x00))
+            (assert (forall ((x (_ BitVec 8))) (=> (P x) (P (bvadd x #x02)))))
+            (assert (forall ((x (_ BitVec 8))) (=> (and (P x) (= (bvand x #x01) #x01)) false)))
+            (check-sat)
+        )");
+        CHECK_MSG(o2.find("sat") != std::string::npos && o2.find("unsat") == std::string::npos, o2);
+    }
+
+    // 9. Strict cancellation check across all new explicit modes
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (P 0))
+            (assert (forall ((x Int)) (=> (P x) (P (+ x 1)))))
+            (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        for (const char* eng : {"kind", "tpa", "bit-ic3", "quic3", "auto"}) {
+            TimeoutHandler cancelled;
+            cancelled.request_cancel();
+            ChcSolver solver(th);
+            solver.params().engine = eng;
+            solver.params().preprocess = false;
+            ChcSolveResult r = solver.solve_problem(prob, &cancelled);
+            CHECK_MSG(r.status == LBool::UNKNOWN, std::string("cancelled ") + eng);
+            CHECK_MSG(r.reason_unknown == "cancelled",
+                      std::string("cancelled reason ") + eng + ": " + r.reason_unknown);
+        }
+    }
+
+    std::cout << "[PASS] test_v3_integration_engines_and_portfolio\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -4409,6 +4717,8 @@ int run_chc_tests() {
     test_gspacer_spacer_ablation_lia_lra_and_soundness();
     // TPA + k-Induction tests
     test_tpa_and_kind_engines();
+    // CHC v3 Integration tests
+    test_v3_integration_engines_and_portfolio();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }
