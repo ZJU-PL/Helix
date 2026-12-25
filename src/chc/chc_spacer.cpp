@@ -263,6 +263,7 @@ void model_resolve_ites(Theory& th,
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_guards;
     bool any_ite = false;
 
+    constexpr size_t MAX_EXTRA_GUARDS = 256;
     auto resolve_fn = [&](Term* t) -> Term* {
         if (!t || !t->is_application()) return t;
         auto* app = t->as_app();
@@ -272,20 +273,24 @@ void model_resolve_ites(Theory& th,
         Term* els = app->param(2);
         Term* cv = eval_fn(cond);
         if (cv == th.true_term()) {
-            any_ite = true;
-            if (cond != th.true_term() && seen_guards.insert(cond).second) {
+            if (cond != th.true_term() && !seen_guards.count(cond)) {
+                if (extra_guards.size() >= MAX_EXTRA_GUARDS) return t;
+                seen_guards.insert(cond);
                 extra_guards.push_back(cond);
             }
+            any_ite = true;
             return thn;
         }
         if (cv == th.false_term()) {
-            any_ite = true;
             if (cond != th.false_term()) {
                 Term* nc = simplify_chc_term(th, th.mk_not(cond));
-                if (nc && nc != th.true_term() && seen_guards.insert(nc).second) {
+                if (nc && nc != th.true_term() && !seen_guards.count(nc)) {
+                    if (extra_guards.size() >= MAX_EXTRA_GUARDS) return t;
+                    seen_guards.insert(nc);
                     extra_guards.push_back(nc);
                 }
             }
+            any_ite = true;
             return els;
         }
         return t;
@@ -296,7 +301,8 @@ void model_resolve_ites(Theory& th,
         f = transform_term(th, f, resolve_fn);
     }
     if (any_ite) {
-        for (Term* g : extra_guards) {
+        for (size_t i = 0; i < extra_guards.size(); ++i) {
+            Term* g = extra_guards[i];
             Term* rg = transform_term(th, g, resolve_fn);
             if (rg && rg != th.true_term()) formulas.push_back(rg);
         }
@@ -346,45 +352,59 @@ Term* project_cube_mbp(Theory& th,
                     Term* simp = simplify_chc_term(th, proj);
                     if (simp && simp != th.false_term() &&
                         (simp != th.true_term() || keep_params.empty())) {
-                        // Drop ground tautologies (e.g. unsimplified ground mod/div) and strictly
-                        // subsumed duplicate-LHS inequalities (e.g. `x <= 198 /\ x <= 199`) while
-                        // strictly preserving original literal order!
+                        // Drop only provably closed tautologies (zero free vars and zero
+                        // uninterpreted symbols, e.g. closed ground mod/div) and strictly
+                        // subsumed duplicate-LHS inequalities while preserving literal order.
                         std::vector<Term*> plits;
                         flatten_conjunction(simp, plits);
-                        if (plits.size() >= 2) {
-                            std::vector<Term*> non_ground;
-                            non_ground.reserve(plits.size());
+                        if (!plits.empty()) {
+                            std::vector<Term*> kept_lits;
+                            kept_lits.reserve(plits.size());
+                            bool has_closed_false = false;
                             for (Term* pl : plits) {
-                                if (pl && (!pl->free_vars().empty() || pl == th.false_term())) {
-                                    non_ground.push_back(pl);
+                                if (!pl) continue;
+                                if (auto cv = eval_closed_bool(pl)) {
+                                    if (*cv) continue;
+                                    has_closed_false = true;
+                                    break;
                                 }
+                                kept_lits.push_back(pl);
                             }
-                            bool changed = (!non_ground.empty() && non_ground.size() < plits.size());
-                            if (changed) plits = std::move(non_ground);
+                            if (has_closed_false) {
+                                simp = nullptr;
+                            } else if (kept_lits.empty()) {
+                                simp = keep_params.empty() ? th.true_term() : nullptr;
+                            } else {
+                                bool changed = (kept_lits.size() < plits.size());
+                                if (changed) plits = std::move(kept_lits);
 
-                            std::vector<NormAtom> natoms;
-                            if (plits.size() >= 2 && decompose_cube_atoms(plits, natoms) &&
-                                !natoms.empty() && natoms.size() < plits.size()) {
-                                std::unordered_set<Term*, TermPtrHash, TermPtrEq> keep_set;
-                                keep_set.reserve(natoms.size() * 2 + 1);
-                                for (const NormAtom& na : natoms) {
-                                    if (na.orig_lit) keep_set.insert(na.orig_lit);
+                                std::vector<NormAtom> natoms;
+                                if (plits.size() >= 2 && decompose_cube_atoms(plits, natoms) &&
+                                    !natoms.empty() && natoms.size() < plits.size()) {
+                                    std::unordered_set<Term*, TermPtrHash, TermPtrEq> keep_lset;
+                                    keep_lset.reserve(natoms.size() * 2 + 1);
+                                    for (const NormAtom& na : natoms) {
+                                        if (na.orig_lit) keep_lset.insert(na.orig_lit);
+                                    }
+                                    std::vector<Term*> kept_ordered;
+                                    kept_ordered.reserve(natoms.size());
+                                    for (Term* pl : plits) {
+                                        if (keep_lset.erase(pl)) kept_ordered.push_back(pl);
+                                    }
+                                    if (!kept_ordered.empty() && kept_ordered.size() < plits.size()) {
+                                        plits = std::move(kept_ordered);
+                                        changed = true;
+                                    }
                                 }
-                                std::vector<Term*> kept_ordered;
-                                kept_ordered.reserve(natoms.size());
-                                for (Term* pl : plits) {
-                                    if (keep_set.erase(pl)) kept_ordered.push_back(pl);
+                                if (changed) {
+                                    simp = simplify_chc_term(th, mk_conj(th, plits));
                                 }
-                                if (!kept_ordered.empty() && kept_ordered.size() < plits.size()) {
-                                    plits = std::move(kept_ordered);
-                                    changed = true;
-                                }
-                            }
-                            if (changed) {
-                                simp = simplify_chc_term(th, mk_conj(th, plits));
                             }
                         }
-                        return simp;
+                        if (simp && simp != th.false_term() &&
+                            (simp != th.true_term() || keep_params.empty())) {
+                            return simp;
+                        }
                     }
                 }
             }
@@ -1160,36 +1180,50 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
             for (size_t idx : pr.core_indices) {
                 if (idx < cand.size()) cur.push_back(cand[idx]);
             }
+            uint32_t cur_lvl = pr.block_level;
             // Split linear equalities `lhs = rhs` in `cur` into `{lhs <= rhs, lhs >= rhs}`
-            // so literal dropping can relax `x = c` into a half-space `x >= c` or `x <= c`!
+            // per-element without ever dropping any other literal, and re-verify `expanded`
+            // before replacing `cur`.
             if (cur.size() <= 4) {
-                std::vector<NormAtom> nas;
-                if (decompose_cube_atoms(cur, nas)) {
-                    std::vector<Term*> expanded;
-                    bool split_any = false;
-                    for (const NormAtom& na : nas) {
-                        if (na.kind == GuideAtomKind::LinEq && na.lhs.num_summands() <= 2) {
-                            NormAtom le_a = na;
-                            le_a.kind = GuideAtomKind::LinLeq;
-                            NormAtom ge_a = na;
-                            ge_a.kind = GuideAtomKind::LinLeq;
-                            ge_a.lhs.negate();
-                            ge_a.rhs = ge_a.rhs.negate();
-                            Term* t1 = norm_atom_to_term(th, le_a);
-                            Term* t2 = norm_atom_to_term(th, ge_a);
-                            if (t1 && t2) {
-                                expanded.push_back(t1);
-                                expanded.push_back(t2);
-                                split_any = true;
-                                continue;
-                            }
+                std::vector<Term*> expanded;
+                expanded.reserve(cur.size() * 2);
+                bool split_any = false;
+                for (Term* lit : cur) {
+                    if (!lit) continue;
+                    std::vector<NormAtom> one;
+                    if (decompose_cube_atoms(std::span<Term* const>(&lit, 1), one) &&
+                        one.size() == 1 && one[0].kind == GuideAtomKind::LinEq &&
+                        one[0].lhs.num_summands() <= 2) {
+                        NormAtom le_a = one[0];
+                        le_a.kind = GuideAtomKind::LinLeq;
+                        NormAtom ge_a = one[0];
+                        ge_a.kind = GuideAtomKind::LinLeq;
+                        ge_a.lhs.negate();
+                        ge_a.rhs = ge_a.rhs.negate();
+                        Term* t1 = norm_atom_to_term(th, le_a);
+                        Term* t2 = norm_atom_to_term(th, ge_a);
+                        if (t1 && t2) {
+                            expanded.push_back(t1);
+                            expanded.push_back(t2);
+                            split_any = true;
+                            continue;
                         }
-                        if (na.orig_lit) expanded.push_back(na.orig_lit);
                     }
-                    if (split_any && !expanded.empty()) cur = std::move(expanded);
+                    expanded.push_back(lit);
+                }
+                if (split_any && !expanded.empty()) {
+                    PropCheckResult chk = prop.check_rel_transition(
+                        target_rel, probe_lvl, expanded, /*use_self_inductive=*/true);
+                    if (chk.status == LBool::UNSAT) {
+                        cur.clear();
+                        cur.reserve(chk.core_indices.size());
+                        for (size_t idx : chk.core_indices) {
+                            if (idx < expanded.size()) cur.push_back(expanded[idx]);
+                        }
+                        cur_lvl = chk.block_level;
+                    }
                 }
             }
-            uint32_t cur_lvl = pr.block_level;
             for (size_t i = 0; i < cur.size();) {
                 if (timeout && timeout->is_termination_requested()) break;
                 std::vector<Term*> sub;

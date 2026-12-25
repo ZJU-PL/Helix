@@ -374,6 +374,287 @@ Rational floor_rational_exact(const Rational& r) {
     return Rational::value_of(q);
 }
 
+namespace {
+
+constexpr uint32_t MAX_CLOSED_EVAL_DEPTH = 48;
+
+std::optional<bool> eval_closed_bool_rec(const Term* t, uint32_t depth);
+
+bool eval_closed_rational_rec(const Term* t, Rational& out, uint32_t depth) {
+    if (!t || depth > MAX_CLOSED_EVAL_DEPTH) return false;
+    t = strip_annotations(const_cast<Term*>(t));
+    if (!t || !t->free_vars().empty()) return false;
+    if (t->is_constant()) {
+        return extract_rational_const(t, out) && !rational_too_large(out);
+    }
+    if (!t->is_application()) return false;
+    auto* app = t->as_app();
+    auto* fn = app->function();
+    if (!fn || fn->is_uninterpreted() || fn->is_defined()) return false;
+
+    std::string_view nm = fn->name();
+    auto ps = app->parameters();
+
+    if (nm == smtlib::PLUS && !ps.empty()) {
+        Rational acc = Rational::zero();
+        for (Term* p : ps) {
+            Rational v;
+            if (!eval_closed_rational_rec(p, v, depth + 1)) return false;
+            acc = acc.add(v);
+            if (rational_too_large(acc)) return false;
+        }
+        out = acc;
+        return true;
+    }
+    if (nm == smtlib::MINUS && !ps.empty()) {
+        Rational acc;
+        if (!eval_closed_rational_rec(ps[0], acc, depth + 1)) return false;
+        if (ps.size() == 1) {
+            acc = acc.negate();
+            if (rational_too_large(acc)) return false;
+            out = acc;
+            return true;
+        }
+        for (size_t i = 1; i < ps.size(); ++i) {
+            Rational v;
+            if (!eval_closed_rational_rec(ps[i], v, depth + 1)) return false;
+            acc = acc.sub(v);
+            if (rational_too_large(acc)) return false;
+        }
+        out = acc;
+        return true;
+    }
+    if (nm == smtlib::MUL && !ps.empty()) {
+        Rational acc = Rational::one();
+        for (Term* p : ps) {
+            Rational v;
+            if (!eval_closed_rational_rec(p, v, depth + 1)) return false;
+            acc = acc.mul(v);
+            if (rational_too_large(acc)) return false;
+        }
+        out = acc;
+        return true;
+    }
+    if (nm == smtlib::DIVIDE && ps.size() >= 2 && t->sort()->is_real_sort()) {
+        Rational acc;
+        if (!eval_closed_rational_rec(ps[0], acc, depth + 1)) return false;
+        for (size_t i = 1; i < ps.size(); ++i) {
+            Rational v;
+            if (!eval_closed_rational_rec(ps[i], v, depth + 1) || v.is_zero()) return false;
+            acc = acc.div(v);
+            if (rational_too_large(acc)) return false;
+        }
+        out = acc;
+        return true;
+    }
+    if (nm == smtlib::DIV && ps.size() >= 2 && t->sort()->is_int_sort()) {
+        Rational acc;
+        if (!eval_closed_rational_rec(ps[0], acc, depth + 1) || !acc.is_integral()) return false;
+        for (size_t i = 1; i < ps.size(); ++i) {
+            Rational v;
+            if (!eval_closed_rational_rec(ps[i], v, depth + 1) || !v.is_integral() || v.is_zero()) {
+                return false;
+            }
+            BigInt q = BigInt::smt_div(acc.numerator(), v.numerator());
+            acc = Rational::value_of(q);
+            if (rational_too_large(acc)) return false;
+        }
+        out = acc;
+        return true;
+    }
+    if (nm == smtlib::MOD && ps.size() == 2 && t->sort()->is_int_sort()) {
+        Rational a, b;
+        if (!eval_closed_rational_rec(ps[0], a, depth + 1) || !a.is_integral()) return false;
+        if (!eval_closed_rational_rec(ps[1], b, depth + 1) || !b.is_integral() || b.is_zero()) {
+            return false;
+        }
+        BigInt m = BigInt::smt_mod(a.numerator(), b.numerator());
+        out = Rational::value_of(m);
+        return !rational_too_large(out);
+    }
+    if (nm == smtlib::ABS && ps.size() == 1) {
+        Rational v;
+        if (!eval_closed_rational_rec(ps[0], v, depth + 1)) return false;
+        out = v.abs();
+        return !rational_too_large(out);
+    }
+    if (nm == smtlib::TO_REAL && ps.size() == 1) {
+        return eval_closed_rational_rec(ps[0], out, depth + 1);
+    }
+    if (nm == smtlib::TO_INT && ps.size() == 1) {
+        Rational v;
+        if (!eval_closed_rational_rec(ps[0], v, depth + 1)) return false;
+        out = floor_rational_exact(v);
+        return !rational_too_large(out);
+    }
+    if (nm == smtlib::ITE && ps.size() == 3) {
+        auto cv = eval_closed_bool_rec(ps[0], depth + 1);
+        if (!cv) return false;
+        return eval_closed_rational_rec(*cv ? ps[1] : ps[2], out, depth + 1);
+    }
+    return false;
+}
+
+std::optional<bool> eval_closed_bool_rec(const Term* t, uint32_t depth) {
+    if (!t || depth > MAX_CLOSED_EVAL_DEPTH) return std::nullopt;
+    t = strip_annotations(const_cast<Term*>(t));
+    if (!t || !t->free_vars().empty() || !t->is_application()) return std::nullopt;
+    auto* app = t->as_app();
+    auto* fn = app->function();
+    if (!fn || fn->is_uninterpreted() || fn->is_defined()) return std::nullopt;
+
+    std::string_view nm = fn->name();
+    auto ps = app->parameters();
+
+    if (nm == smtlib::TRUE_SYM && ps.empty()) return true;
+    if (nm == smtlib::FALSE_SYM && ps.empty()) return false;
+    if (nm == smtlib::NOT && ps.size() == 1) {
+        auto v = eval_closed_bool_rec(ps[0], depth + 1);
+        return v ? std::optional<bool>(!*v) : std::nullopt;
+    }
+    if (nm == smtlib::AND && !ps.empty()) {
+        bool any_unknown = false;
+        for (Term* p : ps) {
+            auto v = eval_closed_bool_rec(p, depth + 1);
+            if (!v) any_unknown = true;
+            else if (!*v) return false;
+        }
+        return any_unknown ? std::nullopt : std::optional<bool>(true);
+    }
+    if (nm == smtlib::OR && !ps.empty()) {
+        bool any_unknown = false;
+        for (Term* p : ps) {
+            auto v = eval_closed_bool_rec(p, depth + 1);
+            if (!v) any_unknown = true;
+            else if (*v) return true;
+        }
+        return any_unknown ? std::nullopt : std::optional<bool>(false);
+    }
+    if (nm == smtlib::IMPLIES && ps.size() >= 2) {
+        auto res = eval_closed_bool_rec(ps.back(), depth + 1);
+        for (size_t i = ps.size() - 1; i > 0; --i) {
+            auto lhs = eval_closed_bool_rec(ps[i - 1], depth + 1);
+            if ((lhs && !*lhs) || (res && *res)) {
+                res = true;
+            } else if (lhs && *lhs && res && !*res) {
+                res = false;
+            } else {
+                res = std::nullopt;
+            }
+        }
+        return res;
+    }
+    if (nm == smtlib::XOR && ps.size() >= 2) {
+        bool acc = false;
+        for (Term* p : ps) {
+            auto v = eval_closed_bool_rec(p, depth + 1);
+            if (!v) return std::nullopt;
+            acc = (acc != *v);
+        }
+        return acc;
+    }
+    if (nm == smtlib::ITE && ps.size() == 3) {
+        auto cv = eval_closed_bool_rec(ps[0], depth + 1);
+        if (!cv) return std::nullopt;
+        return eval_closed_bool_rec(*cv ? ps[1] : ps[2], depth + 1);
+    }
+    if ((nm == smtlib::EQUALS || nm == smtlib::DISTINCT) && ps.size() >= 2) {
+        bool is_eq = (nm == smtlib::EQUALS);
+        if (!is_eq && ps.size() > 16) return std::nullopt;
+        if (ps[0]->sort()->is_numeric_sort()) {
+            std::vector<Rational> vals;
+            vals.reserve(ps.size());
+            for (Term* p : ps) {
+                if (!p->sort()->is_numeric_sort()) return std::nullopt;
+                Rational r;
+                if (!eval_closed_rational_rec(p, r, depth + 1)) return std::nullopt;
+                vals.push_back(std::move(r));
+            }
+            if (is_eq) {
+                for (size_t i = 1; i < vals.size(); ++i) {
+                    if (vals[i] != vals[0]) return false;
+                }
+                return true;
+            }
+            for (size_t i = 0; i < vals.size(); ++i) {
+                for (size_t j = i + 1; j < vals.size(); ++j) {
+                    if (vals[i] == vals[j]) return false;
+                }
+            }
+            return true;
+        }
+        if (ps[0]->sort()->is_bool_sort()) {
+            std::vector<bool> vals;
+            vals.reserve(ps.size());
+            for (Term* p : ps) {
+                if (!p->sort()->is_bool_sort()) return std::nullopt;
+                auto v = eval_closed_bool_rec(p, depth + 1);
+                if (!v) return std::nullopt;
+                vals.push_back(*v);
+            }
+            if (is_eq) {
+                for (size_t i = 1; i < vals.size(); ++i) {
+                    if (vals[i] != vals[0]) return false;
+                }
+                return true;
+            }
+            for (size_t i = 0; i < vals.size(); ++i) {
+                for (size_t j = i + 1; j < vals.size(); ++j) {
+                    if (vals[i] == vals[j]) return false;
+                }
+            }
+            return true;
+        }
+        return std::nullopt;
+    }
+    if ((nm == smtlib::LEQ || nm == smtlib::LT || nm == smtlib::GEQ || nm == smtlib::GT) &&
+        ps.size() >= 2) {
+        std::vector<Rational> vals;
+        vals.reserve(ps.size());
+        for (Term* p : ps) {
+            if (!p->sort()->is_numeric_sort()) return std::nullopt;
+            Rational r;
+            if (!eval_closed_rational_rec(p, r, depth + 1)) return std::nullopt;
+            vals.push_back(std::move(r));
+        }
+        for (size_t i = 1; i < vals.size(); ++i) {
+            bool ok = false;
+            if (nm == smtlib::LEQ) ok = (vals[i - 1] <= vals[i]);
+            else if (nm == smtlib::LT) ok = (vals[i - 1] < vals[i]);
+            else if (nm == smtlib::GEQ) ok = (vals[i - 1] >= vals[i]);
+            else ok = (vals[i - 1] > vals[i]);
+            if (!ok) return false;
+        }
+        return true;
+    }
+    if (nm == smtlib::IS_INT && ps.size() == 1) {
+        Rational v;
+        if (!eval_closed_rational_rec(ps[0], v, depth + 1)) return std::nullopt;
+        return v.is_integral();
+    }
+    if (nm == smtlib::DIVISIBLE && ps.size() == 1 && fn->indices().size() == 1) {
+        std::string_view idx_sv = fn->indices()[0];
+        if (idx_sv.empty() || idx_sv.size() > 40) return std::nullopt;
+        for (char ch : idx_sv) {
+            if (ch < '0' || ch > '9') return std::nullopt;
+        }
+        BigInt k(idx_sv);
+        if (k.signum() <= 0) return std::nullopt;
+        Rational v;
+        if (!eval_closed_rational_rec(ps[0], v, depth + 1) || !v.is_integral()) {
+            return std::nullopt;
+        }
+        return BigInt::smt_mod(v.numerator(), k).is_zero();
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+std::optional<bool> eval_closed_bool(const Term* t) {
+    return eval_closed_bool_rec(t, 0);
+}
+
 bool normalize_linear_atom(SMTAffineTerm aff,
                            GuideAtomKind kind,
                            bool is_int,
@@ -464,6 +745,12 @@ bool decompose_cube_atoms(std::span<Term* const> cube_lits, std::vector<NormAtom
     out.reserve(cube_lits.size());
     for (Term* raw : cube_lits) {
         if (!raw) continue;
+        // Soundly evaluate only provably closed interpreted ground constants (zero free vars,
+        // zero uninterpreted/defined symbols): drop proven tautologies, reject proven falsehoods.
+        if (auto cv = eval_closed_bool(raw)) {
+            if (!*cv) return false;
+            continue;
+        }
         Term* t = strip_annotations(raw);
         bool neg = false;
         while (t && t->is_application() && t->as_app()->function()->name() == smtlib::NOT &&
@@ -508,12 +795,23 @@ bool decompose_cube_atoms(std::span<Term* const> cube_lits, std::vector<NormAtom
                         // Integral equation with non-integral normalized rhs is unsatisfiable over Z.
                         SMTAffineTerm chk = SMTAffineTerm::from_term(ps[0]);
                         chk.add(Rational::mone(), SMTAffineTerm::from_term(ps[1]));
-                        Rational r = chk.constant().negate();
-                        chk.set_constant(Rational::zero());
-                        Rational sc = chk.normalize_to_int();
-                        r = r.mul(sc);
-                        Rational g = chk.gcd_coeffs();
-                        if (!g.is_zero() && !r.div(g).is_integral()) return false;
+                        bool all_int_summands = !chk.summands().empty();
+                        for (const auto& se : chk.summands()) {
+                            if (!se.key || !se.key->sort()->is_int_sort() || rational_too_large(se.value)) {
+                                all_int_summands = false;
+                                break;
+                            }
+                        }
+                        if (all_int_summands && !rational_too_large(chk.constant())) {
+                            Rational r = chk.constant().negate();
+                            chk.set_constant(Rational::zero());
+                            Rational sc = chk.normalize_to_int();
+                            r = r.mul(sc);
+                            Rational g = chk.gcd_coeffs();
+                            if (!rational_too_large(r) && !g.is_zero() && !r.div(g).is_integral()) {
+                                return false;
+                            }
+                        }
                     }
                 } else if (nm == smtlib::LEQ || nm == smtlib::LT ||
                            nm == smtlib::GEQ || nm == smtlib::GT) {
@@ -541,9 +839,8 @@ bool decompose_cube_atoms(std::span<Term* const> cube_lits, std::vector<NormAtom
             }
         }
         if (!parsed) {
-            // Skip ground tautological literals (e.g. `(= (mod (- 204) 2) 0)` or `(<= (- 13) (div (- 11) 10))`)
-            // which carry zero relation variables and otherwise fragment anti-unification clusters!
-            if (raw->free_vars().empty()) continue;
+            // Never drop unparsed ground terms (e.g. 0-arity uninterpreted background constants,
+            // ground UFs, or unsimplified non-linear terms); keep them faithfully as Opaque.
             NormAtom opaque;
             opaque.kind = GuideAtomKind::Opaque;
             opaque.orig_lit = raw;
@@ -1484,9 +1781,10 @@ void ChcGlobalGuide::append_model_affine_candidates(
         }
         if (nz < 2 || nz > 4) continue;
         // Skip huge-coefficient affine relations.
+        const Rational max_coeff = Rational::value_of(16);
         bool coeff_ok = true;
         for (const auto& se : lhs.summands()) {
-            if (!se.value.is_small() || std::abs(se.value.small_num()) > 16) {
+            if (se.value.abs() > max_coeff) {
                 coeff_ok = false;
                 break;
             }

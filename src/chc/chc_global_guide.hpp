@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -48,6 +49,11 @@ struct AntiUnifyResult {
 // Exact constant extraction & floor helper for LIA/LRA terms.
 bool extract_rational_const(const Term* t, Rational& out);
 Rational floor_rational_exact(const Rational& r);
+
+// Evaluate a closed interpreted Bool/Arith ground formula (zero free vars, zero
+// uninterpreted or defined symbols). Returns true/false only when provably closed and
+// semantically constant; returns std::nullopt otherwise.
+std::optional<bool> eval_closed_bool(const Term* t);
 
 // Canonicalize a linear atom `aff <op> 0` (where aff may include a constant term).
 bool normalize_linear_atom(SMTAffineTerm aff,

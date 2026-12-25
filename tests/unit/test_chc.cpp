@@ -3363,6 +3363,78 @@ void test_gspacer_anti_unification_and_clustering() {
             th.mk_eq(x, th.numeral(2, th.int_sort())),
         };
         CHECK(!decompose_cube_atoms(bad_eq2, bad_atoms));
+
+        // Regression: 0-arity uninterpreted background constants, ground UFs, and
+        // ground-false / ground-true mod/div literals must be handled soundly!
+        FunctionSymbol* bg_flag_fn = th.declare_fun("bg_flag", {}, th.bool_sort());
+        FunctionSymbol* bg_k_fn = th.declare_fun("bg_k", {}, th.int_sort());
+        Sort* i1[1] = {th.int_sort()};
+        FunctionSymbol* uf_f_fn = th.declare_fun("uf_f", i1, th.int_sort());
+        FunctionSymbol* mod_i = th.get_function("mod", i2);
+        FunctionSymbol* div_i = th.get_function("div", i2);
+
+        Term* bg_flag = th.term(bg_flag_fn);
+        Term* bg_k = th.term(bg_k_fn);
+        Term* bg_k_eq_1 = th.mk_eq(bg_k, th.numeral(1, th.int_sort()));
+        Term* uf_eq = th.mk_eq(th.term(uf_f_fn, th.numeral(0, th.int_sort())),
+                               th.numeral(1, th.int_sort()));
+        Term* x_eq_5 = th.mk_eq(x, th.numeral(5, th.int_sort()));
+
+        // 0-arity Bool background constant must NEVER be dropped
+        CHECK(!eval_closed_bool(bg_flag).has_value());
+        std::vector<NormAtom> bg_atoms;
+        std::vector<Term*> lits_bg_bool{bg_flag, x_eq_5};
+        CHECK(decompose_cube_atoms(lits_bg_bool, bg_atoms));
+        CHECK(bg_atoms.size() == 2);
+
+        // 0-arity Int background constant equality must NEVER be dropped
+        CHECK(!eval_closed_bool(bg_k_eq_1).has_value());
+        std::vector<Term*> lits_bg_int{bg_k_eq_1, x_eq_5};
+        CHECK(decompose_cube_atoms(lits_bg_int, bg_atoms));
+        CHECK(bg_atoms.size() == 2);
+
+        // Ground UF equality must NEVER be dropped
+        CHECK(!eval_closed_bool(uf_eq).has_value());
+        std::vector<Term*> lits_uf{uf_eq, x_eq_5};
+        CHECK(decompose_cube_atoms(lits_uf, bg_atoms));
+        CHECK(bg_atoms.size() == 2);
+
+        // Ground-false `(= (mod 3 2) 0)` must be detected as a contradiction, never dropped!
+        Term* mod_false = th.mk_eq(
+            th.term(mod_i, th.numeral(3, th.int_sort()), th.numeral(2, th.int_sort())),
+            th.numeral(0, th.int_sort()));
+        CHECK(eval_closed_bool(mod_false) == std::optional<bool>(false));
+        std::vector<Term*> lits_mod_false{mod_false, x_eq_5};
+        CHECK(!decompose_cube_atoms(lits_mod_false, bg_atoms));
+
+        // Explicit `false` literal must also return false
+        std::vector<Term*> lits_false{th.false_term(), x_eq_5};
+        CHECK(!decompose_cube_atoms(lits_false, bg_atoms));
+
+        // Provably closed tautologies (`(= (mod (- 204) 2) 0)`, `(<= (- 13) (div (- 11) 10))`)
+        // with zero uninterpreted symbols ARE safely dropped
+        Term* mod_true = th.mk_eq(
+            th.term(mod_i, th.constant(Rational::value_of(-204), th.int_sort()),
+                    th.numeral(2, th.int_sort())),
+            th.numeral(0, th.int_sort()));
+        Term* div_true = th.term(
+            leq_i, th.constant(Rational::value_of(-13), th.int_sort()),
+            th.term(div_i, th.constant(Rational::value_of(-11), th.int_sort()),
+                    th.numeral(10, th.int_sort())));
+        CHECK(eval_closed_bool(mod_true) == std::optional<bool>(true));
+        CHECK(eval_closed_bool(div_true) == std::optional<bool>(true));
+        std::vector<Term*> lits_taut{mod_true, div_true, x_eq_5};
+        CHECK(decompose_cube_atoms(lits_taut, bg_atoms));
+        CHECK(bg_atoms.size() == 1 && bg_atoms[0].kind == GuideAtomKind::LinEq);
+
+        // Unspecified mod-by-zero must remain Opaque (neither dropped nor assumed false)
+        Term* mod_zero = th.mk_eq(
+            th.term(mod_i, th.numeral(5, th.int_sort()), th.numeral(0, th.int_sort())),
+            th.numeral(0, th.int_sort()));
+        CHECK(!eval_closed_bool(mod_zero).has_value());
+        std::vector<Term*> lits_mod_zero{mod_zero, x_eq_5};
+        CHECK(decompose_cube_atoms(lits_mod_zero, bg_atoms));
+        CHECK(bg_atoms.size() == 2);
     }
 
     std::cout << "[PASS] test_gspacer_anti_unification_and_clustering\n";
@@ -3666,6 +3738,35 @@ void test_gspacer_spacer_ablation_lia_lra_and_soundness() {
             (=> (and (bad x y) (= x 6) (= y 12)) false)))
     )";
     solve_with_cfg(unsat_loop_smt, /*use_gg=*/true, LBool::UNSAT, "gspacer_unsat_soundness");
+
+    // 7. Soundness with 0-arity uninterpreted background constant + nested ITE transitions
+    //    (verifies model_resolve_ites, project_cube_mbp, and shrink_and_absorb preserve bg symbols)
+    //    Trace: (0,k) -> (1,k+1) -> (2,k+1) -> (3,k+2) -> (4,k+3), so y=k+3 is UNSAT and y=k+4 is SAT.
+    const std::string bg_const_unsat_smt = R"(
+        (set-logic HORN)
+        (declare-fun k () Int)
+        (declare-fun inv (Int Int) Bool)
+        (assert (forall ((x Int)) (=> (= x 0) (inv x k))))
+        (assert (forall ((x Int) (y Int))
+            (=> (and (inv x y) (< x 4))
+                (inv (+ x 1) (ite (ite (< x 2) (= y k) true) (+ y 1) y)))))
+        (assert (forall ((x Int) (y Int))
+            (=> (and (inv x y) (= x 4) (= y (+ k 3))) false)))
+    )";
+    solve_with_cfg(bg_const_unsat_smt, /*use_gg=*/true, LBool::UNSAT, "gspacer_bg_const_unsat");
+
+    const std::string bg_const_sat_smt = R"(
+        (set-logic HORN)
+        (declare-fun k () Int)
+        (declare-fun inv (Int Int) Bool)
+        (assert (forall ((x Int)) (=> (= x 0) (inv x k))))
+        (assert (forall ((x Int) (y Int))
+            (=> (and (inv x y) (< x 4))
+                (inv (+ x 1) (ite (ite (< x 2) (= y k) true) (+ y 1) y)))))
+        (assert (forall ((x Int) (y Int))
+            (=> (and (inv x y) (= x 4) (= y (+ k 4))) false)))
+    )";
+    solve_with_cfg(bg_const_sat_smt, /*use_gg=*/true, LBool::SAT, "gspacer_bg_const_sat");
 
     std::cout << "[PASS] test_gspacer_spacer_ablation_lia_lra_and_soundness\n";
     ++g_passed;
