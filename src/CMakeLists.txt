@@ -92,6 +92,7 @@ add_library(helix_core STATIC
     chc/chc_accel.cpp
     chc/chc_cegar.cpp
     chc/chc_bv_encoding.cpp
+    chc/chc_prop_solver.cpp
     chc/chc_spacer.cpp
     chc/chc_solver.cpp
     # proof

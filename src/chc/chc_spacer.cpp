@@ -1,27 +1,23 @@
 #include "chc/chc_spacer.hpp"
 
+#include "chc/chc_prop_solver.hpp"
 #include "chc/chc_tree_interp.hpp"
 #include "chc/chc_verifier.hpp"
+#include "convert/smt_affine_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "model/mbp/mbp.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <functional>
 #include <queue>
+#include <sstream>
 #include <unordered_set>
 
 namespace helix::chc {
 
 namespace {
-
-struct ReachFact {
-    uint32_t id = 0;
-    uint32_t rel_id = 0;
-    uint32_t clause_id = 0;
-    std::vector<Term*> concrete_args; // Ground values for rel_id
-    std::vector<uint32_t> child_reach_ids;
-};
 
 struct Pob {
     uint32_t id = 0;
@@ -42,8 +38,199 @@ struct PobCmp {
     }
 };
 
+struct LemmaEntry {
+    Term* formula = nullptr;
+    uint32_t max_level = 1; // 1..N+1 or ChcPropSolver::INF_LEVEL
+};
+
+// Extract exact Rational from a constant or unary-minus constant term.
+bool term_to_rational(const Term* t, Rational& out) {
+    if (!t) return false;
+    if (t->is_constant()) {
+        const auto* c = t->as_const();
+        if (c->is_numeral() || c->is_decimal() || c->const_kind() == ConstantKind::RationalVal) {
+            out = c->rational();
+            return true;
+        }
+    }
+    if (t->is_application() && t->as_app()->function()->name() == smtlib::MINUS &&
+        t->as_app()->num_params() == 1) {
+        Rational sub;
+        if (term_to_rational(t->as_app()->param(0), sub)) {
+            out = -sub;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Compute floor(r) as Rational for exact integer inequality tightening.
+Rational floor_rational(const Rational& r) {
+    if (r.is_integral()) return r;
+    const BigInt& num = r.numerator();
+    const BigInt& den = r.denominator();
+    // BigInt::smt_div is Euclidean floor division for positive denominator.
+    BigInt q = BigInt::smt_div(num, den);
+    return Rational::value_of(q);
+}
+
+// =========================================================================
+// Constant-Drift Widening Helpers (Normalized Linear Half-Space Decomposition)
+// =========================================================================
+
+struct NormCubeLit {
+    bool is_linear = false;
+    bool is_int = false;
+    std::string lhs_key; // Canonical signature of LHS (or opaque literal identity)
+    SMTAffineTerm lhs;   // Zero-constant normalized LHS (gcd of coeffs == 1)
+    Rational rhs = Rational::zero(); // Represents: lhs <= rhs
+    Term* orig_lit = nullptr;
+};
+
+std::string canonical_affine_key(const SMTAffineTerm& aff, bool is_int) {
+    // Build a deterministic string key over sorted (Term*, Rational) pairs.
+    std::vector<std::pair<const Term*, Rational>> terms;
+    terms.reserve(aff.num_summands());
+    for (const auto& se : aff.summands()) {
+        terms.emplace_back(se.key, se.value);
+    }
+    std::sort(terms.begin(), terms.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::ostringstream oss;
+    oss << (is_int ? "I:" : "R:");
+    for (const auto& [k, v] : terms) {
+        oss << reinterpret_cast<uintptr_t>(k) << "*" << v.to_string() << ";";
+    }
+    return oss.str();
+}
+
+// Normalize `aff <= rhs` (with aff having zero constant) by dividing by gcd(|coeffs|).
+bool finish_halfspace(SMTAffineTerm aff, bool is_int, bool strict, NormCubeLit& out) {
+    if (aff.is_constant()) return false;
+    Rational rhs = -aff.constant();
+    aff.set_constant(Rational::zero());
+    // Ensure all summands are variables (pure linear over relation params).
+    for (const auto& se : aff.summands()) {
+        if (!se.key->is_variable()) return false;
+    }
+    if (is_int) {
+        // Clear denominators first.
+        Rational scale = aff.normalize_to_int();
+        rhs = rhs.mul(scale);
+        if (strict) {
+            // aff < rhs over Z <=> aff <= ceil(rhs) - 1
+            if (rhs.is_integral()) rhs = rhs.sub(Rational::one());
+            else rhs = floor_rational(rhs);
+        } else {
+            rhs = floor_rational(rhs);
+        }
+        Rational g = aff.gcd_coeffs();
+        if (!g.is_zero() && !g.is_one()) {
+            Rational inv_g = Rational::one().div(g);
+            aff.mul(inv_g);
+            rhs = floor_rational(rhs.mul(inv_g));
+        }
+    } else {
+        if (strict) return false; // Keep strict real bounds opaque for widening
+        Rational g = aff.gcd_coeffs();
+        if (!g.is_zero() && !g.is_one()) {
+            Rational inv_g = Rational::one().div(g);
+            aff.mul(inv_g);
+            rhs = rhs.mul(inv_g);
+        }
+    }
+    out.is_linear = true;
+    out.is_int = is_int;
+    out.lhs = std::move(aff);
+    out.rhs = rhs;
+    out.lhs_key = canonical_affine_key(out.lhs, is_int);
+    return true;
+}
+
+// Parse a cube literal into 1 (or 2 for `=`) normalized half-spaces; non-linear lits stay opaque.
+void decompose_cube_literal(Term* raw, std::vector<NormCubeLit>& out) {
+    bool neg = false;
+    Term* t = strip_annotations(raw);
+    while (t && t->is_application() && t->as_app()->function()->name() == smtlib::NOT &&
+           t->as_app()->num_params() == 1) {
+        neg = !neg;
+        t = strip_annotations(t->as_app()->param(0));
+    }
+    if (t && t->is_application()) {
+        auto* app = t->as_app();
+        std::string_view nm = app->function()->name();
+        auto ps = app->parameters();
+        if (ps.size() == 2 && ps[0]->sort()->is_numeric_sort() && ps[1]->sort()->is_numeric_sort()) {
+            bool is_int = ps[0]->sort()->is_int_sort() && ps[1]->sort()->is_int_sort();
+            SMTAffineTerm diff = SMTAffineTerm::from_term(ps[0]);
+            diff.add(Rational::mone(), SMTAffineTerm::from_term(ps[1]));
+
+            if (nm == smtlib::EQUALS && !neg) {
+                NormCubeLit lo, hi;
+                SMTAffineTerm ndiff = diff;
+                ndiff.negate();
+                if (finish_halfspace(diff, is_int, false, lo) &&
+                    finish_halfspace(ndiff, is_int, false, hi)) {
+                    lo.orig_lit = raw;
+                    hi.orig_lit = raw;
+                    out.push_back(std::move(lo));
+                    out.push_back(std::move(hi));
+                    return;
+                }
+            } else if (nm == smtlib::LEQ || nm == smtlib::LT || nm == smtlib::GEQ || nm == smtlib::GT) {
+                bool strict = false;
+                if (nm == smtlib::LEQ) {
+                    if (neg) { diff.negate(); strict = true; }
+                } else if (nm == smtlib::LT) {
+                    if (!neg) { strict = true; }
+                    else { diff.negate(); strict = false; }
+                } else if (nm == smtlib::GEQ) {
+                    if (!neg) { diff.negate(); strict = false; }
+                    else { strict = true; }
+                } else { // GT
+                    if (!neg) { diff.negate(); strict = true; }
+                    else { strict = false; }
+                }
+                NormCubeLit nl;
+                if (finish_halfspace(std::move(diff), is_int, strict, nl)) {
+                    nl.orig_lit = raw;
+                    out.push_back(std::move(nl));
+                    return;
+                }
+            }
+        }
+    }
+    NormCubeLit opaque;
+    opaque.is_linear = false;
+    opaque.orig_lit = raw;
+    opaque.lhs_key = "O:" + std::to_string(reinterpret_cast<uintptr_t>(raw));
+    out.push_back(std::move(opaque));
+}
+
+Term* halfspace_to_term(Theory& th, const SMTAffineTerm& lhs, const Rational& rhs, bool is_int) {
+    Sort* s = is_int ? th.int_sort() : th.real_sort();
+    Sort* s2[2] = {s, s};
+    Term* lhs_t = lhs.to_term(th, s);
+    Term* rhs_t = th.constant(rhs, s);
+    return simplify_chc_term(th, th.term(th.get_function(smtlib::LEQ, s2), lhs_t, rhs_t));
+}
+
+struct DriftObservation {
+    uint32_t level = 0;
+    std::vector<Rational> rhs_vec;
+};
+
+struct DriftBucket {
+    std::vector<NormCubeLit> template_lits;
+    std::deque<DriftObservation> obs;
+};
+
+// =========================================================================
+// Model-Based Projection Wrapper (Linear + Multi-Body Nonlinear)
+// =========================================================================
+
 // Project a SAT model of `formulas` onto `keep_params` (eliminating `elim_vars`) using
-// Helix's LRA/LIA MBP with clean concrete-value fallback for non-arithmetic / unprojected vars.
+// Helix's LRA/LIA MBP with clean EUF-safe fallback for non-arithmetic / unprojected vars.
 Term* project_cube_mbp(Theory& th,
                        const mbp::EvalFn& eval_fn,
                        const std::vector<Term*>& formulas,
@@ -51,13 +238,17 @@ Term* project_cube_mbp(Theory& th,
                        const std::vector<TermVariable*>& elim_vars,
                        bool use_mbp) {
     std::unordered_set<TermVariable*> keep_set(keep_params.begin(), keep_params.end());
-    std::vector<Term*> elim_terms(elim_vars.begin(), elim_vars.end());
+    std::vector<Term*> elim_terms;
+    elim_terms.reserve(elim_vars.size());
+    for (TermVariable* v : elim_vars) {
+        if (!keep_set.count(v)) elim_terms.push_back(v);
+    }
 
-    // Only attempt LRA/LIA MBP when all variables involved are Bool/Int/Real (supported by mbp)
+    // Attempt LRA/LIA MBP when all eliminated variables have Bool/Int/Real sorts.
     bool can_mbp = use_mbp && !elim_terms.empty();
     if (can_mbp) {
-        for (TermVariable* v : elim_vars) {
-            Sort* s = v->sort()->real_sort();
+        for (Term* vt : elim_terms) {
+            Sort* s = vt->sort()->real_sort();
             if (!s->is_int_sort() && !s->is_real_sort() && !s->is_bool_sort()) {
                 can_mbp = false;
                 break;
@@ -69,12 +260,18 @@ Term* project_cube_mbp(Theory& th,
             Term* proj = mbp::generalize_model(th, eval_fn, formulas, elim_terms,
                                                mbp::GenMode::PROJ_LOCAL, 8);
             if (proj && proj != th.false_term()) {
-                bool pure = true;
-                for (TermVariable* fv : proj->free_vars()) {
-                    if (!keep_set.count(fv)) { pure = false; break; }
+                bool pure = !term_has_leaked_aux_symbol(proj);
+                if (pure) {
+                    for (TermVariable* fv : proj->free_vars()) {
+                        if (!keep_set.count(fv)) { pure = false; break; }
+                    }
                 }
-                if (pure && proj != th.true_term()) {
-                    return simplify_chc_term(th, proj);
+                if (pure) {
+                    Term* simp = simplify_chc_term(th, proj);
+                    if (simp && simp != th.false_term() &&
+                        (simp != th.true_term() || keep_params.empty())) {
+                        return simp;
+                    }
                 }
             }
         } catch (const std::exception&) {
@@ -82,13 +279,11 @@ Term* project_cube_mbp(Theory& th,
         }
     }
 
-    // Sound concrete cube fallback: p_i = M(p_i) for every keep parameter with clean constant value;
-    // for uninterpreted/model-value sorts (e.g. @uc_S_0), project via equalities/disequalities
-    // against ground terms occurring in `formulas` (EUF-safe, never leaking model values!).
+    // Sound concrete cube fallback: p_i = M(p_i) for clean constants, and ground-term
+    // equalities/disequalities for uninterpreted/model-value sorts (never leaking model values).
     std::vector<Term*> eqs;
     eqs.reserve(keep_params.size());
 
-    // Collect ground terms (e.g. declared uninterpreted constants `c`) from `formulas` for EUF fallback
     std::vector<Term*> ground_terms;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_gt;
     {
@@ -117,20 +312,144 @@ Term* project_cube_mbp(Theory& th,
         } else if (!term_has_leaked_aux_symbol(mv) && mv->free_vars().empty()) {
             eqs.push_back(th.mk_eq(p, mv));
         } else {
-            // Model value (e.g. uninterpreted sort @uc_S_0): express relative to ground terms of same sort
             for (Term* gt : ground_terms) {
                 if (!gt->sort()->real_sort()->equals_sort(p->sort()->real_sort())) continue;
                 Term* gmv = eval_fn(gt);
                 if (!gmv) continue;
-                if (gmv == mv) {
-                    eqs.push_back(th.mk_eq(p, gt));
-                } else {
-                    eqs.push_back(th.mk_not(th.mk_eq(p, gt)));
-                }
+                if (gmv == mv) eqs.push_back(th.mk_eq(p, gt));
+                else eqs.push_back(th.mk_not(th.mk_eq(p, gt)));
             }
         }
     }
     return simplify_chc_term(th, mk_conj(th, eqs));
+}
+
+// Refine `pred_cube` (true under `eval_fn`) so it excludes every already-discovered ReachFact
+// of `rel_id` using general half-space separators (guaranteeing strict progress on nonlinear clauses).
+Term* separate_from_reach_facts(Theory& th,
+                                const ChcProblem& prob,
+                                const ChcPropSolver& prop,
+                                uint32_t rel_id,
+                                Term* pred_cube,
+                                const mbp::EvalFn& eval_fn) {
+    const auto& rids = prop.reach_facts_for(rel_id);
+    if (rids.empty() || !pred_cube || pred_cube == th.false_term()) return pred_cube;
+    const auto& params = prob.rels[rel_id].canonical_params;
+    if (params.empty()) return pred_cube;
+
+    std::vector<Term*> model_vals(params.size(), nullptr);
+    for (size_t i = 0; i < params.size(); ++i) {
+        model_vals[i] = eval_fn(params[i]);
+    }
+
+    const auto& all_rf = prop.all_reach_facts();
+    std::vector<Term*> extra_lits;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_extra;
+
+    for (uint32_t rid : rids) {
+        const ReachFact& rf = all_rf[rid];
+        if (rf.concrete_args.size() != params.size()) continue;
+
+        // Check if rf satisfies pred_cube /\ extra_lits
+        std::unordered_map<TermVariable*, Term*> sub;
+        sub.reserve(params.size() * 2 + 1);
+        for (size_t i = 0; i < params.size(); ++i) sub[params[i]] = rf.concrete_args[i];
+
+        Term* ev_base = simplify_chc_term(th, substitute_term(th, pred_cube, sub));
+        if (ev_base == th.false_term()) continue;
+        bool already_excluded = false;
+        for (Term* ex : extra_lits) {
+            if (simplify_chc_term(th, substitute_term(th, ex, sub)) == th.false_term()) {
+                already_excluded = true;
+                break;
+            }
+        }
+        if (already_excluded) continue;
+
+        // Find a parameter where model value differs from rf and emit a general separator!
+        Term* sep = nullptr;
+        for (size_t i = 0; i < params.size(); ++i) {
+            Term* mv = model_vals[i];
+            Term* rv = rf.concrete_args[i];
+            if (!mv || !rv || mv == rv || term_has_leaked_aux_symbol(mv)) continue;
+            Sort* rs = params[i]->sort()->real_sort();
+            if (rs->is_int_sort()) {
+                Rational mr, rr;
+                if (term_to_rational(mv, mr) && term_to_rational(rv, rr) && mr != rr) {
+                    Sort* i2[2] = {th.int_sort(), th.int_sort()};
+                    if (mr > rr) {
+                        sep = th.term(th.get_function(smtlib::GEQ, i2), params[i],
+                                      th.constant(rr.add(Rational::one()), th.int_sort()));
+                    } else {
+                        sep = th.term(th.get_function(smtlib::LEQ, i2), params[i],
+                                      th.constant(rr.sub(Rational::one()), th.int_sort()));
+                    }
+                    break;
+                }
+            } else if (rs->is_real_sort()) {
+                Rational mr, rr;
+                if (term_to_rational(mv, mr) && term_to_rational(rv, rr) && mr != rr) {
+                    Sort* r2[2] = {th.real_sort(), th.real_sort()};
+                    if (mr > rr) {
+                        sep = th.term(th.get_function(smtlib::GT, r2), params[i], rv);
+                    } else {
+                        sep = th.term(th.get_function(smtlib::LT, r2), params[i], rv);
+                    }
+                    break;
+                }
+            } else if (rs->is_bool_sort()) {
+                sep = (mv == th.true_term()) ? static_cast<Term*>(params[i])
+                                             : th.mk_not(params[i]);
+                break;
+            } else if (!term_has_leaked_aux_symbol(rv)) {
+                sep = th.mk_not(th.mk_eq(params[i], rv));
+                break;
+            }
+        }
+        if (sep && seen_extra.insert(sep).second) {
+            extra_lits.push_back(sep);
+        }
+    }
+
+    if (extra_lits.empty()) return pred_cube;
+    std::vector<Term*> parts;
+    parts.reserve(1 + extra_lits.size());
+    parts.push_back(pred_cube);
+    for (Term* e : extra_lits) parts.push_back(e);
+    return simplify_chc_term(th, mk_conj(th, parts));
+}
+
+// Count top-level disjuncts in a lemma (for preferring simpler linear-combination interpolants).
+size_t count_lemma_disjuncts(Term* lemma) {
+    if (!lemma) return 0;
+    std::vector<Term*> ds;
+    flatten_disjunction(lemma, ds);
+    return ds.size();
+}
+
+// Decompose `not(lemma)` into cube conjuncts cleanly (avoiding double negation).
+void negate_lemma_to_cube_lits(Theory& th, Term* lemma, std::vector<Term*>& out_lits) {
+    out_lits.clear();
+    if (!lemma || lemma == th.true_term()) {
+        out_lits.push_back(th.false_term());
+        return;
+    }
+    if (lemma == th.false_term()) {
+        return; // Empty cube == true (whose negation is false)
+    }
+    Term* t = strip_annotations(lemma);
+    if (t->is_application() && t->as_app()->function()->name() == smtlib::NOT &&
+        t->as_app()->num_params() == 1) {
+        flatten_conjunction(t->as_app()->param(0), out_lits);
+        return;
+    }
+    if (t->is_application() && t->as_app()->function()->name() == smtlib::OR) {
+        for (Term* p : t->as_app()->parameters()) {
+            out_lits.push_back(simplify_chc_term(th, th.mk_not(p)));
+        }
+        return;
+    }
+    out_lits.push_back(simplify_chc_term(th, th.mk_not(t)));
 }
 
 } // namespace
@@ -142,80 +461,95 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
     Theory& th = *prob.th;
     const uint32_t num_rels = static_cast<uint32_t>(prob.rels.size());
 
-    // Group defining clauses per relation and query clauses
-    std::vector<std::vector<uint32_t>> head_clauses(num_rels);
-    std::vector<uint32_t> query_clauses;
-    for (uint32_t ci = 0; ci < prob.clauses.size(); ++ci) {
-        const HornClause& c = prob.clauses[ci];
-        if (c.is_query()) query_clauses.push_back(ci);
-        else head_clauses[c.head->rel_id].push_back(ci);
-    }
+    ChcPropSolver prop(prob, timeout, cfg.sat_solver);
 
-    // Monotone frame sequence: frames[rel][lvl] = list of lemmas (conjunction).
-    // Level 0 represents FALSE (no states derivable in 0 clause steps).
-    std::vector<std::vector<std::vector<Term*>>> frames(num_rels);
-    std::vector<std::vector<std::unordered_set<Term*, TermPtrHash, TermPtrEq>>> frame_sets(num_rels);
+    // Compact delta-style lemma store per relation (each lemma stored once with its max_level).
+    std::vector<std::vector<LemmaEntry>> rel_lemmas(num_rels);
+    std::vector<std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq>> lemma_idx_map(num_rels);
 
-    auto ensure_level = [&](uint32_t max_lvl) {
+    // Per-relation sliding history for constant-drift widening.
+    std::vector<std::unordered_map<std::string, DriftBucket>> drift_buckets(num_rels);
+    // Adaptive backoff for Craig interpolation calls so failed proofs never stall Spacer.
+    uint32_t interp_calls_total = 0;
+    uint32_t interp_fail_streak = 0;
+    uint32_t interp_skip_countdown = 0;
+
+    auto export_frames = [&](uint32_t max_lvl) -> std::vector<std::vector<std::vector<Term*>>> {
+        std::vector<std::vector<std::vector<Term*>>> out(num_rels);
         for (uint32_t r = 0; r < num_rels; ++r) {
-            while (frames[r].size() <= max_lvl) {
-                frames[r].emplace_back();
-                frame_sets[r].emplace_back();
+            out[r].resize(max_lvl + 2);
+            for (const LemmaEntry& le : rel_lemmas[r]) {
+                uint32_t hi = (le.max_level == ChcPropSolver::INF_LEVEL)
+                                  ? (max_lvl + 1)
+                                  : std::min<uint32_t>(le.max_level, max_lvl + 1);
+                for (uint32_t lv = 1; lv <= hi; ++lv) {
+                    out[r][lv].push_back(le.formula);
+                }
             }
         }
+        return out;
     };
 
-    ensure_level(2);
-
-    auto add_lemma_up_to = [&](uint32_t r, uint32_t max_lvl, Term* lemma) {
+    auto add_lemma_up_to = [&](uint32_t r, uint32_t lvl, Term* lemma) -> bool {
         lemma = simplify_chc_term(th, lemma);
-        if (!lemma || lemma == th.true_term() || term_has_leaked_aux_symbol(lemma)) return;
-        ensure_level(max_lvl);
-        bool added_new = false;
-        for (uint32_t lv = 1; lv <= max_lvl; ++lv) {
-            if (frame_sets[r][lv].insert(lemma).second) {
-                frames[r][lv].push_back(lemma);
-                added_new = true;
+        if (!lemma || lemma == th.true_term() || term_has_leaked_aux_symbol(lemma)) return false;
+        if (lvl == 0) return false;
+        auto& idx_map = lemma_idx_map[r];
+        auto it = idx_map.find(lemma);
+        if (it != idx_map.end()) {
+            LemmaEntry& existing = rel_lemmas[r][it->second];
+            if (existing.max_level == ChcPropSolver::INF_LEVEL ||
+                (lvl != ChcPropSolver::INF_LEVEL && lvl <= existing.max_level)) {
+                return false;
+            }
+            existing.max_level = lvl;
+            prop.add_lemma(r, lvl, lemma);
+            return true;
+        }
+        size_t pos = rel_lemmas[r].size();
+        rel_lemmas[r].push_back(LemmaEntry{lemma, lvl});
+        idx_map[lemma] = pos;
+        prop.add_lemma(r, lvl, lemma);
+        ++res.lemmas_learned;
+        return true;
+    };
+
+    auto active_lemmas_at = [&](uint32_t r, uint32_t lvl) -> std::vector<Term*> {
+        std::vector<Term*> out;
+        if (lvl == 0) {
+            out.push_back(th.false_term());
+            return out;
+        }
+        for (const LemmaEntry& le : rel_lemmas[r]) {
+            if (le.max_level == ChcPropSolver::INF_LEVEL || le.max_level >= lvl) {
+                out.push_back(le.formula);
             }
         }
-        if (added_new) ++res.lemmas_learned;
+        return out;
     };
 
     auto frame_formula = [&](uint32_t r, uint32_t lvl, std::span<Term* const> args) -> Term* {
         if (lvl == 0) return th.false_term();
-        if (lvl >= frames[r].size() || frames[r][lvl].empty()) return th.true_term();
-        Term* conj = mk_conj(th, frames[r][lvl]);
+        auto ls = active_lemmas_at(r, lvl);
+        if (ls.empty()) return th.true_term();
+        Term* conj = mk_conj(th, ls);
         const auto& params = prob.rels[r].canonical_params;
         if (params.empty() || args.empty()) return conj;
         std::unordered_map<TermVariable*, Term*> subst;
+        subst.reserve(params.size() * 2 + 1);
         for (size_t i = 0; i < params.size() && i < args.size(); ++i) subst[params[i]] = args[i];
         return substitute_term(th, conj, subst);
-    };
-
-    // Reachable under-approximation facts for concrete CEX construction & nonlinear clauses
-    std::vector<ReachFact> all_reach;
-    std::vector<std::vector<uint32_t>> reach_by_rel(num_rels);
-
-    auto record_reach = [&](uint32_t rel_id, uint32_t cid,
-                            std::vector<Term*> args,
-                            std::vector<uint32_t> child_rids) -> uint32_t {
-        for (uint32_t existing : reach_by_rel[rel_id]) {
-            if (all_reach[existing].concrete_args == args) return existing;
-        }
-        uint32_t id = static_cast<uint32_t>(all_reach.size());
-        all_reach.push_back(ReachFact{id, rel_id, cid, std::move(args), std::move(child_rids)});
-        reach_by_rel[rel_id].push_back(id);
-        return id;
     };
 
     auto build_cex_from_reach = [&](uint32_t query_cid,
                                     const std::vector<uint32_t>& body_rids) -> ChcCounterexample {
         ChcCounterexample cex;
         cex.valid = true;
+        const auto& all_rf = prop.all_reach_facts();
         std::unordered_map<uint32_t, uint32_t> r2n;
         std::function<uint32_t(uint32_t)> add_r = [&](uint32_t rid) -> uint32_t {
             if (auto it = r2n.find(rid); it != r2n.end()) return it->second;
-            const ReachFact& rf = all_reach[rid];
+            const ReachFact& rf = all_rf[rid];
             std::vector<uint32_t> ch;
             for (uint32_t cr : rf.child_reach_ids) ch.push_back(add_r(cr));
             uint32_t nid = static_cast<uint32_t>(cex.nodes.size());
@@ -239,70 +573,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
         return cex;
     };
 
-    const bool pure_bv = prob.has_bv() && !prob.has_ints() && !prob.has_reals() && !prob.has_datatypes();
-    const WorkerMode wmode = pure_bv ? WorkerMode::NativeBv : WorkerMode::Standard;
-
-    // Check if clause `ci` can satisfy `head_cube(head.args)` given body at frame `body_lvl`.
-    // Returns SAT / UNSAT / UNKNOWN. If SAT, leaves `worker` at the SAT model.
-    auto check_clause_transition = [&](uint32_t ci, uint32_t body_lvl, Term* head_cube,
-                                       std::unique_ptr<ChcWorkerSolver>& out_worker,
-                                       std::unordered_map<TermVariable*, Term*>& out_fresh) -> LBool {
-        const HornClause& c = prob.clauses[ci];
-        if (body_lvl == 0 && !c.body.empty()) return LBool::UNSAT;
-
-        out_fresh.clear();
-        for (TermVariable* v : c.vars) {
-            out_fresh[v] = th.create_fresh_term_variable("sp", v->sort());
-        }
-
-        std::vector<Term*> parts;
-        if (c.constraint && c.constraint != th.true_term()) {
-            parts.push_back(substitute_term(th, c.constraint, out_fresh));
-        }
-        for (const RelApp& b : c.body) {
-            std::vector<Term*> fa;
-            fa.reserve(b.args.size());
-            for (Term* a : b.args) fa.push_back(substitute_term(th, a, out_fresh));
-            Term* ff = frame_formula(b.rel_id, body_lvl, fa);
-            if (ff == th.false_term()) return LBool::UNSAT;
-            if (ff != th.true_term()) parts.push_back(ff);
-        }
-        if (head_cube && head_cube != th.true_term() && c.head.has_value()) {
-            const auto& hparams = prob.rels[c.head->rel_id].canonical_params;
-            std::unordered_map<TermVariable*, Term*> hsub;
-            for (size_t i = 0; i < hparams.size() && i < c.head->args.size(); ++i) {
-                hsub[hparams[i]] = substitute_term(th, c.head->args[i], out_fresh);
-            }
-            parts.push_back(substitute_term(th, head_cube, hsub));
-        }
-
-        Term* query_f = simplify_chc_term(th, mk_conj(th, parts));
-        if (query_f == th.false_term()) return LBool::UNSAT;
-
-        std::vector<Term*> sz_axioms;
-        Term* one[1] = {query_f};
-        ChcVerifier::collect_dt_size_axioms(th, one, sz_axioms);
-
-        out_worker = std::make_unique<ChcWorkerSolver>(th, wmode, 0, timeout, cfg.sat_solver);
-        out_worker->assert_formula(query_f);
-        for (Term* ax : sz_axioms) out_worker->assert_formula(ax);
-        return out_worker->check_sat();
-    };
-
-    // Check whether ALL clauses defining `rel_id` are UNSAT with `cube` at `body_lvl`.
-    auto is_cube_blocked = [&](uint32_t rel_id, uint32_t body_lvl, Term* cube) -> bool {
-        for (uint32_t ci : head_clauses[rel_id]) {
-            if (timeout && timeout->is_termination_requested()) return false;
-            std::unique_ptr<ChcWorkerSolver> w;
-            std::unordered_map<TermVariable*, Term*> fresh;
-            LBool r = check_clause_transition(ci, body_lvl, cube, w, fresh);
-            if (r != LBool::UNSAT) return false;
-        }
-        return true;
-    };
-
-    // Seed caller-provided initial cover lemmas at level 1 ONLY if verified sound on base facts
-    // and free of leaked aux symbols / foreign variables!
+    // Seed caller-provided initial cover lemmas at level 1 (or INF if inductive) ONLY if verified sound!
     for (const auto& [rid, llist] : cfg.initial_lemmas) {
         if (rid >= num_rels) continue;
         const auto& cparams = prob.rels[rid].canonical_params;
@@ -314,166 +585,655 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 if (!allowed.count(fv)) { pure = false; break; }
             }
             if (!pure) continue;
-            Term* neg_l = simplify_chc_term(th, th.mk_not(l));
-            if (is_cube_blocked(rid, 0, neg_l)) {
-                add_lemma_up_to(rid, 1, l);
+            std::vector<Term*> neg_lits;
+            negate_lemma_to_cube_lits(th, l, neg_lits);
+            PropCheckResult cr = prop.check_rel_transition(rid, 0, neg_lits, false);
+            if (cr.status == LBool::UNSAT) {
+                add_lemma_up_to(rid, cr.block_level > 0 ? cr.block_level : 1u, l);
             }
         }
     }
 
-    // Inductive generalization (MIC: drop redundant conjuncts from `cube` while staying blocked).
-    auto generalize_blocked_cube = [&](uint32_t rel_id, uint32_t body_lvl, Term* cube) -> Term* {
-        std::vector<Term*> lits;
-        flatten_conjunction(cube, lits);
-        if (lits.size() <= 1) return simplify_chc_term(th, th.mk_not(cube));
+    // Project a predecessor cube for body slot `target_bi` of clause `c`, given an active SAT model
+    // on either a RelSolver or QuerySolver. Supports both linear (body.size()==1) and multi-body
+    // nonlinear clauses (with concrete ReachFacts on MUST slots and frame constraints on MAY slots).
+    auto project_clause_slot_mbp = [&](const HornClause& c,
+                                       size_t target_bi,
+                                       uint32_t body_lvl,
+                                       Term* head_cube,
+                                       std::span<const int8_t> slot_modes,
+                                       std::span<const uint32_t> must_rids,
+                                       const mbp::EvalFn& eval_fn) -> Term* {
+        const RelApp& tb = c.body[target_bi];
+        const auto& bparams = prob.rels[tb.rel_id].canonical_params;
+        std::vector<Term*> pforms;
+        if (c.constraint && c.constraint != th.true_term()) {
+            pforms.push_back(c.constraint);
+        }
+        if (head_cube && head_cube != th.true_term() && c.head.has_value()) {
+            const auto& hparams = prob.rels[c.head->rel_id].canonical_params;
+            std::unordered_map<TermVariable*, Term*> hsub;
+            hsub.reserve(hparams.size() * 2 + 1);
+            for (size_t i = 0; i < hparams.size() && i < c.head->args.size(); ++i) {
+                hsub[hparams[i]] = c.head->args[i];
+            }
+            pforms.push_back(substitute_term(th, head_cube, hsub));
+        }
 
-        // Optional Craig interpolation generalization when there is a single defining clause at body_lvl
-        if (cfg.use_interp_gen && head_clauses[rel_id].size() == 1 && !prob.has_bv()) {
-            uint32_t ci = head_clauses[rel_id][0];
-            const HornClause& c = prob.clauses[ci];
-            if (body_lvl > 0 || c.body.empty()) {
-                const auto& params = prob.rels[rel_id].canonical_params;
+        // Constrain all OTHER body slots (MUST -> exact concrete ReachFact; MAY -> F[body_lvl]).
+        const auto& all_rf = prop.all_reach_facts();
+        for (size_t j = 0; j < c.body.size(); ++j) {
+            if (j == target_bi) continue;
+            int8_t mode = (j < slot_modes.size()) ? slot_modes[j] : ChcPropSolver::SLOT_MAY;
+            if (mode == ChcPropSolver::SLOT_MUST && j < must_rids.size() &&
+                must_rids[j] < all_rf.size()) {
+                const ReachFact& rf = all_rf[must_rids[j]];
+                for (size_t a = 0; a < c.body[j].args.size() && a < rf.concrete_args.size(); ++a) {
+                    pforms.push_back(th.mk_eq(c.body[j].args[a], rf.concrete_args[a]));
+                }
+            } else if (body_lvl > 0) {
+                Term* ff = frame_formula(c.body[j].rel_id, body_lvl, c.body[j].args);
+                if (ff && ff != th.true_term()) pforms.push_back(ff);
+            }
+        }
+
+        for (size_t a = 0; a < bparams.size() && a < tb.args.size(); ++a) {
+            pforms.push_back(th.mk_eq(bparams[a], tb.args[a]));
+        }
+
+        Term* cube = project_cube_mbp(th, eval_fn, pforms, bparams, c.vars, cfg.use_mbp);
+        if (c.body.size() > 1) {
+            cube = separate_from_reach_facts(th, prob, prop, tb.rel_id, cube, eval_fn);
+        }
+        return cube;
+    };
+
+    // Constant-drift widening: detect >= 3 lemmas with identical normalized linear structure
+    // and drifting constants; probe dropping drifting bounds and opposite-drift Fourier-Motzkin
+    // linear combinations via relative-inductiveness checks!
+    auto try_constant_drift_widening = [&](uint32_t rel_id,
+                                           uint32_t body_lvl,
+                                           uint32_t learned_lvl,
+                                           const std::vector<Term*>& cube_lits) {
+        if (!cfg.use_drift_widening) return;
+        if (!prob.has_ints() && !prob.has_reals()) return;
+        if (cube_lits.empty() || cube_lits.size() > 8) return;
+        const uint32_t probe_body_lvl =
+            (learned_lvl == ChcPropSolver::INF_LEVEL) ? ChcPropSolver::INF_LEVEL : body_lvl;
+
+        std::vector<NormCubeLit> nlits;
+        nlits.reserve(cube_lits.size() + 2);
+        for (Term* l : cube_lits) decompose_cube_literal(l, nlits);
+        if (nlits.empty() || nlits.size() > 10) return;
+
+        bool any_linear = false;
+        for (const auto& nl : nlits) {
+            if (nl.is_linear) { any_linear = true; break; }
+        }
+        if (!any_linear) return;
+
+        std::sort(nlits.begin(), nlits.end(),
+                  [](const NormCubeLit& a, const NormCubeLit& b) { return a.lhs_key < b.lhs_key; });
+
+        std::string sig;
+        std::vector<Rational> rhs_vec;
+        for (const auto& nl : nlits) {
+            sig += nl.lhs_key;
+            sig += "|";
+            if (nl.is_linear) rhs_vec.push_back(nl.rhs);
+        }
+
+        auto& bmap = drift_buckets[rel_id];
+        if (!bmap.count(sig) && bmap.size() >= 64) return;
+        DriftBucket& bucket = bmap[sig];
+        if (bucket.template_lits.empty()) {
+            bucket.template_lits = nlits;
+        }
+        for (const auto& ob : bucket.obs) {
+            if (ob.rhs_vec == rhs_vec) return; // Already recorded identical constant tuple
+        }
+        bucket.obs.push_back(DriftObservation{learned_lvl, rhs_vec});
+        if (bucket.obs.size() > 6) bucket.obs.pop_front();
+        if (bucket.obs.size() < 3) return;
+
+        const size_t nobs = bucket.obs.size();
+        const auto& v0 = bucket.obs[nobs - 3].rhs_vec;
+        const auto& v1 = bucket.obs[nobs - 2].rhs_vec;
+        const auto& v2 = bucket.obs[nobs - 1].rhs_vec;
+        const size_t nlin = v2.size();
+
+        std::vector<Rational> d1(nlin), d2(nlin);
+        bool consistent = true;
+        bool any_drifting = false;
+        for (size_t i = 0; i < nlin; ++i) {
+            d1[i] = v1[i].sub(v0[i]);
+            d2[i] = v2[i].sub(v1[i]);
+            int s1 = d1[i].signum();
+            int s2 = d2[i].signum();
+            if (s1 != s2) {
+                consistent = false;
+                break;
+            }
+            if (s2 != 0) any_drifting = true;
+        }
+        if (!consistent || !any_drifting) return;
+
+        // Map linear indices back to template_lits indices
+        std::vector<size_t> lin_to_tpl;
+        lin_to_tpl.reserve(nlin);
+        for (size_t ti = 0; ti < bucket.template_lits.size(); ++ti) {
+            if (bucket.template_lits[ti].is_linear) lin_to_tpl.push_back(ti);
+        }
+
+        // Collect stationary literals (opaque or linear with d2 == 0)
+        std::vector<Term*> stationary;
+        std::vector<size_t> pos_drift, neg_drift, all_drift;
+        size_t li = 0;
+        for (size_t ti = 0; ti < bucket.template_lits.size(); ++ti) {
+            const auto& tpl = bucket.template_lits[ti];
+            if (!tpl.is_linear) {
+                stationary.push_back(tpl.orig_lit);
+            } else {
+                int s = d2[li].signum();
+                if (s == 0) {
+                    stationary.push_back(halfspace_to_term(th, tpl.lhs, v2[li], tpl.is_int));
+                } else {
+                    all_drift.push_back(li);
+                    if (s > 0) pos_drift.push_back(li);
+                    else neg_drift.push_back(li);
+                }
+                ++li;
+            }
+        }
+
+        auto probe_and_accept = [&](std::vector<Term*> cand) -> bool {
+            if (cand.empty() || (timeout && timeout->is_termination_requested())) return false;
+
+            // Try probing `cand` with up to 4 cross-relation CTG propagation hops (cycle-free)!
+            // If `cand` fails on `rel_id` solely because an upstream relation `b_rel` lacks the
+            // projected invariant (e.g. `itp1 -> itp2` multi-phase loops), prove it on `b_rel`
+            // first and retry `cand` on `rel_id`.
+            std::unordered_set<uint32_t> active_rels;
+            std::function<bool(uint32_t, const std::vector<Term*>&, uint32_t, PropCheckResult&)>
+                probe_rel_with_ctg = [&](uint32_t cur_rel,
+                                         const std::vector<Term*>& cur_cand,
+                                         uint32_t hop_depth,
+                                         PropCheckResult& out_pr) -> bool {
+                active_rels.insert(cur_rel);
+                bool ok = false;
+                for (uint32_t tries = 0; tries < 2; ++tries) {
+                    if (timeout && timeout->is_termination_requested()) break;
+                    out_pr = prop.check_rel_transition(cur_rel, probe_body_lvl, cur_cand, /*use_self_inductive=*/true);
+                    if (out_pr.status == LBool::UNSAT) {
+                        ok = true;
+                        break;
+                    }
+                    if (out_pr.status != LBool::SAT || hop_depth == 0) break;
+                    const HornClause& sc = prob.clauses[out_pr.sat_clause_id];
+                    if (sc.body.size() != 1) break;
+                    uint32_t b_rel = sc.body[0].rel_id;
+                    if (active_rels.count(b_rel)) break; // Avoid cycles and self-loops
+
+                    mbp::EvalFn pev = prop.make_rel_model_eval(cur_rel, out_pr.sat_clause_local_idx, 0);
+                    std::vector<int8_t> one_may{ChcPropSolver::SLOT_MAY};
+                    Term* up_cube = project_clause_slot_mbp(
+                        sc, 0, probe_body_lvl, mk_conj(th, cur_cand), one_may, {}, pev);
+                    std::vector<Term*> up_lits;
+                    flatten_conjunction(up_cube, up_lits);
+                    if (up_lits.empty()) break;
+
+                    PropCheckResult up_pr;
+                    if (!probe_rel_with_ctg(b_rel, up_lits, hop_depth - 1, up_pr)) break;
+
+                    std::vector<Term*> up_core;
+                    up_core.reserve(up_pr.core_indices.size());
+                    for (size_t idx : up_pr.core_indices) {
+                        if (idx < up_lits.size()) up_core.push_back(up_lits[idx]);
+                    }
+                    Term* up_lem = simplify_chc_term(th, th.mk_not(mk_conj(th, up_core)));
+                    uint32_t up_lvl = (up_pr.block_level == ChcPropSolver::INF_LEVEL ||
+                                       probe_body_lvl == ChcPropSolver::INF_LEVEL)
+                                          ? ChcPropSolver::INF_LEVEL
+                                          : std::max<uint32_t>(up_pr.block_level, probe_body_lvl + 1);
+                    if (!add_lemma_up_to(b_rel, up_lvl, up_lem)) break;
+                }
+                active_rels.erase(cur_rel);
+                return ok;
+            };
+
+            PropCheckResult pr;
+            if (!probe_rel_with_ctg(rel_id, cand, 4, pr)) return false;
+
+            // Shrink using core + quick literal dropping
+            std::vector<Term*> cur;
+            cur.reserve(pr.core_indices.size());
+            for (size_t idx : pr.core_indices) cur.push_back(cand[idx]);
+            uint32_t cur_lvl = pr.block_level;
+
+            for (size_t i = 0; i < cur.size();) {
+                if (timeout && timeout->is_termination_requested()) break;
+                std::vector<Term*> sub;
+                sub.reserve(cur.size() - 1);
+                for (size_t j = 0; j < cur.size(); ++j) {
+                    if (j != i) sub.push_back(cur[j]);
+                }
+                PropCheckResult sr = prop.check_rel_transition(rel_id, probe_body_lvl, sub, /*use_self_inductive=*/true);
+                if (sr.status == LBool::UNSAT) {
+                    std::vector<Term*> shrunk;
+                    shrunk.reserve(sr.core_indices.size());
+                    for (size_t idx : sr.core_indices) shrunk.push_back(sub[idx]);
+                    cur = std::move(shrunk);
+                    cur_lvl = sr.block_level;
+                } else {
+                    ++i;
+                }
+            }
+            Term* wlem = simplify_chc_term(th, th.mk_not(mk_conj(th, cur)));
+            uint32_t eff_lvl = (cur_lvl == ChcPropSolver::INF_LEVEL ||
+                                probe_body_lvl == ChcPropSolver::INF_LEVEL)
+                                   ? ChcPropSolver::INF_LEVEL
+                                   : std::max<uint32_t>(cur_lvl, probe_body_lvl + 1);
+            if (add_lemma_up_to(rel_id, eff_lvl, wlem)) {
+                bucket.obs.clear();
+                return true;
+            }
+            return false;
+        };
+
+        // 1. Probe dropping all drifting bounds (keeping stationary bounds)
+        if (!stationary.empty()) {
+            if (probe_and_accept(stationary)) return;
+        }
+
+        // 2. Opposite-drift Fourier-Motzkin linear-combination probes!
+        //    For d2[pi] > 0 and d2[ni] < 0, (-d2[ni])*(L_pi <= v[pi]) + d2[pi]*(L_ni <= v[ni])
+        //    cancels the scalar drift parameter completely!
+        uint32_t pairs_tried = 0;
+        for (size_t pi : pos_drift) {
+            for (size_t ni : neg_drift) {
+                if (pairs_tried >= 6) break;
+                const auto& t_pos = bucket.template_lits[lin_to_tpl[pi]];
+                const auto& t_neg = bucket.template_lits[lin_to_tpl[ni]];
+                if (t_pos.is_int != t_neg.is_int) continue;
+                ++pairs_tried;
+
+                Rational wp = -d2[ni]; // > 0
+                Rational wn = d2[pi];  // > 0
+                SMTAffineTerm comb = t_pos.lhs;
+                comb.mul(wp);
+                comb.add(wn, t_neg.lhs);
+                if (comb.is_constant()) continue;
+
+                // Ensure the combined bound covers all 3 observations safely.
+                Rational r0 = wp.mul(v0[pi]).add(wn.mul(v0[ni]));
+                Rational r1 = wp.mul(v1[pi]).add(wn.mul(v1[ni]));
+                Rational r2 = wp.mul(v2[pi]).add(wn.mul(v2[ni]));
+                Rational r_max = r0;
+                if (r1 > r_max) r_max = r1;
+                if (r2 > r_max) r_max = r2;
+
+                comb.set_constant(-r_max);
+                NormCubeLit norm_comb;
+                if (!finish_halfspace(std::move(comb), t_pos.is_int, false, norm_comb)) continue;
+                Term* comb_lit = halfspace_to_term(th, norm_comb.lhs, norm_comb.rhs, norm_comb.is_int);
+
+                // Probe 2a: combined linear bound alone (discovers global invariants like A >= B, 2A+C >= 0)
+                if (probe_and_accept(std::vector<Term*>{comb_lit})) return;
+
+                // Probe 2b: stationary bounds + combined linear bound (discovers phased invariants like A >= 5000 => B <= A)
+                if (!stationary.empty()) {
+                    std::vector<Term*> with_stat = stationary;
+                    with_stat.push_back(comb_lit);
+                    if (probe_and_accept(std::move(with_stat))) return;
+                }
+            }
+        }
+
+        // 3. Fallback: probe dropping individual drifting bounds (when <= 3 drifting bounds).
+        //    Use the widest observed RHS `max(v0, v2)` first to generalize over all drifted points at once!
+        if (all_drift.size() >= 2 && all_drift.size() <= 3) {
+            for (size_t drop_li : all_drift) {
+                std::vector<Term*> cand_wide = stationary;
+                std::vector<Term*> cand_cur = stationary;
+                bool differs = false;
+                for (size_t keep_li : all_drift) {
+                    if (keep_li == drop_li) continue;
+                    const auto& tpl = bucket.template_lits[lin_to_tpl[keep_li]];
+                    Rational wide_rhs = (v0[keep_li] > v2[keep_li]) ? v0[keep_li] : v2[keep_li];
+                    if (wide_rhs != v2[keep_li]) differs = true;
+                    cand_wide.push_back(halfspace_to_term(th, tpl.lhs, wide_rhs, tpl.is_int));
+                    cand_cur.push_back(halfspace_to_term(th, tpl.lhs, v2[keep_li], tpl.is_int));
+                }
+                if (probe_and_accept(std::move(cand_wide))) return;
+                if (differs && probe_and_accept(std::move(cand_cur))) return;
+            }
+        }
+    };
+
+    // Inductive generalization: UNSAT-core shrink -> MIC + CTG -> optional IUC/interpolation!
+    // Returns (generalized lemma, valid max level).
+    std::function<std::pair<Term*, uint32_t>(uint32_t, uint32_t, const std::vector<Term*>&,
+                                             const std::vector<size_t>&, uint32_t, uint32_t)>
+        generalize_blocked_cube =
+            [&](uint32_t rel_id,
+                uint32_t body_lvl,
+                const std::vector<Term*>& orig_lits,
+                const std::vector<size_t>& init_core_indices,
+                uint32_t init_block_lvl,
+                uint32_t ctg_depth) -> std::pair<Term*, uint32_t> {
+        // 0. Fast inductive-literal check at body_lvl == 0: before Init's arbitrary UNSAT core
+        //    discards a multi-variable relational literal in favor of a transient loop-bound literal
+        //    (e.g. `D >= 2*E` vs `A + B < D`), test whether any single literal in `orig_lits` is
+        //    already self-inductive at INF_LEVEL!
+        std::vector<Term*> lits;
+        uint32_t cur_lvl = (init_block_lvl == 0) ? (body_lvl + 1) : init_block_lvl;
+        bool found_single_ind = false;
+        if (ctg_depth == 0 && body_lvl == 0 && orig_lits.size() >= 2 && orig_lits.size() <= 6 &&
+            init_block_lvl != ChcPropSolver::INF_LEVEL) {
+            std::vector<Term*> sorted_single = orig_lits;
+            std::stable_sort(sorted_single.begin(), sorted_single.end(),
+                             [](const Term* a, const Term* b) {
+                                 return a->free_vars().size() > b->free_vars().size();
+                             });
+            for (Term* sl : sorted_single) {
+                if (timeout && timeout->is_termination_requested()) break;
+                Term* one[1] = {sl};
+                PropCheckResult ir = prop.check_rel_transition(
+                    rel_id, ChcPropSolver::INF_LEVEL, one, /*use_self_inductive=*/true);
+                if (ir.status == LBool::UNSAT) {
+                    lits = {sl};
+                    cur_lvl = ChcPropSolver::INF_LEVEL;
+                    found_single_ind = true;
+                    break;
+                }
+            }
+        }
+
+        // 1. Otherwise start from the UNSAT core subset of cube literals!
+        if (!found_single_ind) {
+            lits.reserve(init_core_indices.size());
+            for (size_t idx : init_core_indices) {
+                if (idx < orig_lits.size()) lits.push_back(orig_lits[idx]);
+            }
+        }
+        if (lits.empty()) {
+            return {th.false_term(), cur_lvl};
+        }
+
+        // 2. MIC + CTG literal dropping with relative-inductiveness checks
+        constexpr uint32_t MAX_CTGS_PER_LIT = 3;
+        for (size_t i = 0; !found_single_ind && i < lits.size();) {
+            if (timeout && timeout->is_termination_requested()) break;
+            std::vector<Term*> cand;
+            cand.reserve(lits.size() - 1);
+            for (size_t j = 0; j < lits.size(); ++j) {
+                if (j != i) cand.push_back(lits[j]);
+            }
+
+            bool dropped = false;
+            uint32_t ctg_tries = 0;
+            while (true) {
+                if (timeout && timeout->is_termination_requested()) break;
+                PropCheckResult dr = prop.check_rel_transition(rel_id, body_lvl, cand, /*use_self_inductive=*/true);
+                if (dr.status == LBool::UNSAT) {
+                    std::vector<Term*> shrunk;
+                    shrunk.reserve(dr.core_indices.size());
+                    for (size_t idx : dr.core_indices) {
+                        if (idx < cand.size()) shrunk.push_back(cand[idx]);
+                    }
+                    lits = std::move(shrunk);
+                    cur_lvl = (dr.block_level == 0) ? (body_lvl + 1) : dr.block_level;
+                    dropped = true;
+                    break;
+                }
+                if (dr.status != LBool::SAT) break;
+
+                // CTG: try blocking the counterexample predecessor at `body_lvl - 1`!
+                if (!cfg.use_ctg || ctg_depth >= cfg.max_ctg_depth ||
+                    body_lvl == 0 || ctg_tries >= MAX_CTGS_PER_LIT) {
+                    break;
+                }
+                const HornClause& sc = prob.clauses[dr.sat_clause_id];
+                if (sc.body.empty()) break; // Fact counterexample cannot be blocked
+
+                // Extract ALL CTG predecessor cubes FIRST while `rel_id`'s SAT model is still active!
+                // (Checking `b_rel` when `b_rel == rel_id` overwrites `rel_id`'s solver model.)
+                Term* cand_cube = mk_conj(th, cand);
+                size_t slots_to_try = (sc.body.size() == 1) ? 1u : std::min<size_t>(sc.body.size(), 2u);
+                std::vector<std::pair<uint32_t, std::vector<Term*>>> ctg_candidates;
+                ctg_candidates.reserve(slots_to_try);
+                std::vector<int8_t> all_may(sc.body.size(), ChcPropSolver::SLOT_MAY);
+                for (size_t bi = 0; bi < slots_to_try; ++bi) {
+                    mbp::EvalFn ctg_eval = prop.make_rel_model_eval(
+                        rel_id, dr.sat_clause_local_idx, static_cast<int>(bi));
+                    Term* ctg_cube = project_clause_slot_mbp(
+                        sc, bi, body_lvl, cand_cube, all_may, {}, ctg_eval);
+                    std::vector<Term*> ctg_lits;
+                    flatten_conjunction(ctg_cube, ctg_lits);
+                    ctg_candidates.emplace_back(sc.body[bi].rel_id, std::move(ctg_lits));
+                }
+
+                bool blocked_any_ctg = false;
+                for (const auto& [b_rel, ctg_lits] : ctg_candidates) {
+                    PropCheckResult cr = prop.check_rel_transition(
+                        b_rel, body_lvl - 1, ctg_lits, /*use_self_inductive=*/true);
+                    if (cr.status == LBool::UNSAT) {
+                        auto [ctg_lem, ctg_lvl] = generalize_blocked_cube(
+                            b_rel, body_lvl - 1, ctg_lits, cr.core_indices, cr.block_level, ctg_depth + 1);
+                        uint32_t eff_ctg_lvl = (ctg_lvl == ChcPropSolver::INF_LEVEL)
+                                                   ? ChcPropSolver::INF_LEVEL
+                                                   : std::max<uint32_t>(ctg_lvl, body_lvl);
+                        if (add_lemma_up_to(b_rel, eff_ctg_lvl, ctg_lem)) {
+                            blocked_any_ctg = true;
+                            break;
+                        }
+                    }
+                }
+                if (!blocked_any_ctg) break;
+                ++ctg_tries;
+            }
+
+            if (!dropped) ++i;
+            // If dropped, `lits` shrank (possibly by more than 1 via UNSAT core), so re-check from `i` (clamped).
+            if (dropped && i > lits.size()) i = lits.size();
+        }
+
+        Term* mic_lemma = simplify_chc_term(th, th.mk_not(mk_conj(th, lits)));
+
+        // 3. Optional IUC / Craig interpolation over ALL defining clauses of `rel_id` at `body_lvl`
+        //    to synthesize linear-combination lemmas (e.g. a*x + b*y >= c) when MIC left >= 2 literals.
+        //    Rate-limited with exponential backoff on misses so failed proof calls never stall Spacer.
+        bool try_interp = cfg.use_interp_gen && ctg_depth == 0 && lits.size() >= 2 &&
+                          cur_lvl != ChcPropSolver::INF_LEVEL && !prob.has_bv() &&
+                          (prob.has_ints() || prob.has_reals()) &&
+                          prob.rels[rel_id].arity() <= 16 &&
+                          prop.head_clauses(rel_id).size() <= 6 &&
+                          interp_calls_total < 40;
+        if (try_interp && interp_skip_countdown > 0) {
+            --interp_skip_countdown;
+            try_interp = false;
+        }
+        if (try_interp) {
+            const auto& hcs = prop.head_clauses(rel_id);
+            const auto& params = prob.rels[rel_id].canonical_params;
+            std::vector<Term*> branches;
+            branches.reserve(hcs.size());
+            size_t total_frame_lits = 0;
+            size_t total_branch_nodes = 0;
+
+            for (uint32_t ci : hcs) {
+                const HornClause& c = prob.clauses[ci];
+                if (body_lvl == 0 && !c.body.empty()) continue;
+                if (c.constraint && dag_size(c.constraint) > 256) {
+                    branches.clear();
+                    break;
+                }
                 std::unordered_map<TermVariable*, Term*> fresh;
-                for (TermVariable* v : c.vars) fresh[v] = th.create_fresh_term_variable("ig", v->sort());
+                for (TermVariable* v : c.vars) {
+                    fresh[v] = th.create_fresh_term_variable("ig", v->sort());
+                }
                 std::vector<Term*> a_parts;
                 if (c.constraint && c.constraint != th.true_term()) {
                     a_parts.push_back(substitute_term(th, c.constraint, fresh));
                 }
                 for (const RelApp& b : c.body) {
+                    auto b_ls = active_lemmas_at(b.rel_id, body_lvl);
+                    total_frame_lits += b_ls.size();
                     std::vector<Term*> fa;
+                    fa.reserve(b.args.size());
                     for (Term* a : b.args) fa.push_back(substitute_term(th, a, fresh));
-                    a_parts.push_back(frame_formula(b.rel_id, body_lvl, fa));
+                    Term* ff = frame_formula(b.rel_id, body_lvl, fa);
+                    if (ff != th.true_term()) a_parts.push_back(ff);
                 }
-                for (size_t i = 0; i < params.size() && i < c.head->args.size(); ++i) {
-                    a_parts.push_back(th.mk_eq(params[i], substitute_term(th, c.head->args[i], fresh)));
+                for (size_t k = 0; k < params.size() && k < c.head->args.size(); ++k) {
+                    a_parts.push_back(th.mk_eq(params[k], substitute_term(th, c.head->args[k], fresh)));
                 }
+                Term* br = mk_conj(th, a_parts);
+                total_branch_nodes += dag_size(br);
+                branches.push_back(br);
+            }
+
+            if (!branches.empty() && total_frame_lits <= 24 && total_branch_nodes <= 320 &&
+                (!timeout || !timeout->is_termination_requested())) {
+                ++interp_calls_total;
+                TimeoutHandler itp_to;
+                int64_t budget_ms = 25;
+                if (timeout && timeout->has_timeout()) {
+                    budget_ms = std::min<int64_t>(budget_ms, std::max<int64_t>(1, timeout->remaining_ms() / 8));
+                }
+                itp_to.set_timeout_ms(budget_ms);
+
                 Term* itp = ChcTreeInterpolator::compute_binary_cut_interpolant(
-                    th, mk_conj(th, a_parts), cube, params, timeout, cfg.sat_solver);
+                    th, mk_disj(th, branches), mk_conj(th, lits), params, &itp_to, cfg.sat_solver);
                 if (itp && itp != th.true_term() && itp != th.false_term() &&
-                    !term_has_leaked_aux_symbol(itp)) {
-                    return simplify_chc_term(th, itp);
+                    !term_has_leaked_aux_symbol(itp) && dag_size(itp) <= 48) {
+                    Term* simp_itp = simplify_chc_term(th, itp);
+                    std::vector<Term*> itp_neg_lits;
+                    negate_lemma_to_cube_lits(th, simp_itp, itp_neg_lits);
+                    PropCheckResult ir = prop.check_rel_transition(
+                        rel_id, body_lvl, itp_neg_lits, /*use_self_inductive=*/true);
+                    if (ir.status == LBool::UNSAT) {
+                        uint32_t itp_lvl = (ir.block_level == 0) ? (body_lvl + 1) : ir.block_level;
+                        bool strictly_higher = (itp_lvl == ChcPropSolver::INF_LEVEL) ||
+                                               (cur_lvl != ChcPropSolver::INF_LEVEL && itp_lvl > cur_lvl);
+                        bool strictly_simpler = count_lemma_disjuncts(simp_itp) < lits.size();
+                        if (strictly_higher || strictly_simpler) {
+                            interp_fail_streak = 0;
+                            return {simp_itp, itp_lvl};
+                        }
+                    }
                 }
+                ++interp_fail_streak;
+                interp_skip_countdown = std::min<uint32_t>(16u, 1u << std::min<uint32_t>(interp_fail_streak, 4u));
             }
         }
 
-        // Standard MIC literal dropping
-        std::vector<bool> keep(lits.size(), true);
-        for (size_t i = 0; i < lits.size(); ++i) {
-            if (timeout && timeout->is_termination_requested()) break;
-            keep[i] = false;
-            std::vector<Term*> sub;
-            for (size_t j = 0; j < lits.size(); ++j) {
-                if (keep[j]) sub.push_back(lits[j]);
-            }
-            Term* cand = mk_conj(th, sub);
-            if (!is_cube_blocked(rel_id, body_lvl, cand)) {
-                keep[i] = true;
-            }
+        // Record for constant-drift widening after adding the lemma at top-level.
+        if (ctg_depth == 0) {
+            uint32_t eff_lvl = (cur_lvl == ChcPropSolver::INF_LEVEL)
+                                   ? ChcPropSolver::INF_LEVEL
+                                   : std::max<uint32_t>(cur_lvl, body_lvl + 1);
+            add_lemma_up_to(rel_id, eff_lvl, mic_lemma);
+            try_constant_drift_widening(rel_id, body_lvl, eff_lvl, lits);
         }
-        std::vector<Term*> final_lits;
-        for (size_t j = 0; j < lits.size(); ++j) {
-            if (keep[j]) final_lits.push_back(lits[j]);
-        }
-        return simplify_chc_term(th, th.mk_not(mk_conj(th, final_lits)));
+
+        return {mic_lemma, cur_lvl};
     };
 
-    // Check if concrete reachable facts in `reach_by_rel` already satisfy clause `ci` + `head_cube`.
-    auto try_close_with_reach_facts = [&](uint32_t ci, Term* head_cube,
-                                          std::vector<uint32_t>& out_child_rids,
-                                          std::vector<Term*>& out_head_vals) -> bool {
-        const HornClause& c = prob.clauses[ci];
-        if (c.body.empty()) {
-            std::unique_ptr<ChcWorkerSolver> w;
-            std::unordered_map<TermVariable*, Term*> fresh;
-            if (check_clause_transition(ci, 0, head_cube, w, fresh) == LBool::SAT) {
-                out_child_rids.clear();
-                out_head_vals.clear();
-                if (c.head.has_value()) {
-                    for (Term* ha : c.head->args) {
-                        Term* ev = w->eval(substitute_term(th, ha, fresh));
-                        if (!ev || !ev->free_vars().empty() || term_has_leaked_aux_symbol(ev)) {
-                            return false;
-                        }
-                        out_head_vals.push_back(ev);
-                    }
+    // Multi-body nonlinear MUST/MAY split + MBP predecessor selection.
+    // Returns true if a child POB was pushed; returns false only on solver UNKNOWN / stall.
+    auto expand_nonlinear_predecessor = [&](bool is_query,
+                                            uint32_t rel_or_qidx,
+                                            uint32_t clause_local_idx,
+                                            uint32_t clause_id,
+                                            uint32_t body_lvl,
+                                            Term* head_cube,
+                                            const std::vector<Term*>& head_cube_lits,
+                                            uint32_t child_depth,
+                                            std::vector<Pob>& pobs,
+                                            std::priority_queue<uint32_t, std::vector<uint32_t>, PobCmp>& pq,
+                                            uint32_t& total_pobs_created) -> bool {
+        const HornClause& c = prob.clauses[clause_id];
+        const size_t m = c.body.size();
+
+        auto run_split = [&](const std::vector<int8_t>& modes) -> PropCheckResult {
+            if (is_query) {
+                return prop.check_query_may_must(rel_or_qidx, body_lvl, modes);
+            }
+            return prop.check_rel_clause_may_must(
+                rel_or_qidx, clause_local_idx, body_lvl, modes, head_cube_lits);
+        };
+
+        auto push_for_slot = [&](size_t target_k,
+                                 const std::vector<int8_t>& modes,
+                                 const std::vector<uint32_t>& must_rids) {
+            mbp::EvalFn ev = is_query
+                                 ? prop.make_query_model_eval(rel_or_qidx, static_cast<int>(target_k))
+                                 : prop.make_rel_model_eval(rel_or_qidx, clause_local_idx, static_cast<int>(target_k));
+            Term* pred_cube = project_clause_slot_mbp(
+                c, target_k, body_lvl, head_cube, modes, must_rids, ev);
+            uint32_t npid = static_cast<uint32_t>(pobs.size());
+            pobs.push_back(Pob{npid, c.body[target_k].rel_id, body_lvl, child_depth, pred_cube, false});
+            pq.push(npid);
+            ++total_pobs_created;
+        };
+
+        // Pass 1: Prefer (m - 1) MUST slots + 1 (MAY & !MUST) slot so MBP fixes m-1 slots to ReachFacts!
+        for (size_t k = 0; k < m; ++k) {
+            if (timeout && timeout->is_termination_requested()) return false;
+            bool others_have_rf = true;
+            for (size_t j = 0; j < m; ++j) {
+                if (j != k && prop.reach_facts_for(c.body[j].rel_id).empty()) {
+                    others_have_rf = false;
+                    break;
                 }
+            }
+            if (!others_have_rf) continue;
+            std::vector<int8_t> modes(m, ChcPropSolver::SLOT_MUST);
+            modes[k] = ChcPropSolver::SLOT_MAY_NOT_MUST;
+            PropCheckResult sr = run_split(modes);
+            if (sr.status == LBool::SAT) {
+                push_for_slot(k, modes, sr.must_reach_ids);
                 return true;
             }
-            return false;
-        }
-        for (const RelApp& b : c.body) {
-            if (reach_by_rel[b.rel_id].empty()) return false;
         }
 
-        // Bounded search over discovered reach_facts matching `c.body`
-        std::vector<uint32_t> combo(c.body.size(), 0);
-        uint32_t budget = 64;
-        std::function<bool(size_t)> search = [&](size_t bi) -> bool {
-            if (budget == 0 || (timeout && timeout->is_termination_requested())) return false;
-            if (bi == c.body.size()) {
-                --budget;
-                std::unordered_map<TermVariable*, Term*> fresh;
-                for (TermVariable* v : c.vars) fresh[v] = th.create_fresh_term_variable("rf", v->sort());
-                std::vector<Term*> parts;
-                if (c.constraint && c.constraint != th.true_term()) {
-                    parts.push_back(substitute_term(th, c.constraint, fresh));
+        // Pass 2: Complete partition scan: prefix [0..k-1] MUST, slot k (MAY & !MUST), suffix [k+1..m-1] MAY.
+        // Try largest k first to reuse as many existing ReachFacts as possible.
+        for (size_t k = m; k-- > 0;) {
+            if (timeout && timeout->is_termination_requested()) return false;
+            bool prefix_ok = true;
+            for (size_t j = 0; j < k; ++j) {
+                if (prop.reach_facts_for(c.body[j].rel_id).empty()) {
+                    prefix_ok = false;
+                    break;
                 }
-                for (size_t k = 0; k < c.body.size(); ++k) {
-                    const ReachFact& rf = all_reach[combo[k]];
-                    for (size_t j = 0; j < c.body[k].args.size() && j < rf.concrete_args.size(); ++j) {
-                        parts.push_back(th.mk_eq(substitute_term(th, c.body[k].args[j], fresh),
-                                                 rf.concrete_args[j]));
-                    }
-                }
-                if (head_cube && head_cube != th.true_term() && c.head.has_value()) {
-                    const auto& hparams = prob.rels[c.head->rel_id].canonical_params;
-                    std::unordered_map<TermVariable*, Term*> hsub;
-                    for (size_t i = 0; i < hparams.size() && i < c.head->args.size(); ++i) {
-                        hsub[hparams[i]] = substitute_term(th, c.head->args[i], fresh);
-                    }
-                    parts.push_back(substitute_term(th, head_cube, hsub));
-                }
-                ChcWorkerSolver w(th, wmode, 100, timeout, cfg.sat_solver);
-                w.assert_formula(simplify_chc_term(th, mk_conj(th, parts)));
-                if (w.check_sat() == LBool::SAT) {
-                    out_child_rids = combo;
-                    out_head_vals.clear();
-                    if (c.head.has_value()) {
-                        for (Term* ha : c.head->args) {
-                            Term* ev = w.eval(substitute_term(th, ha, fresh));
-                            if (!ev || !ev->free_vars().empty() || term_has_leaked_aux_symbol(ev)) {
-                                return false;
-                            }
-                            out_head_vals.push_back(ev);
-                        }
-                    }
-                    return true;
-                }
-                return false;
             }
-            const auto& rlist = reach_by_rel[c.body[bi].rel_id];
-            for (size_t idx = rlist.size(); idx-- > 0;) {
-                combo[bi] = rlist[idx];
-                if (search(bi + 1)) return true;
-                if (budget == 0) return false;
+            if (!prefix_ok) continue;
+            std::vector<int8_t> modes(m, ChcPropSolver::SLOT_MAY);
+            for (size_t j = 0; j < k; ++j) modes[j] = ChcPropSolver::SLOT_MUST;
+            modes[k] = ChcPropSolver::SLOT_MAY_NOT_MUST;
+            PropCheckResult sr = run_split(modes);
+            if (sr.status == LBool::SAT) {
+                push_for_slot(k, modes, sr.must_reach_ids);
+                return true;
             }
-            return false;
-        };
-        return search(0);
+        }
+
+        return false;
     };
 
     // 1. Main Spacer/PDR frontier loop: N = 0, 1, 2, ...
+    const auto& qclauses = prop.query_clauses();
     for (uint32_t N = 0; N <= cfg.max_level; ++N) {
         if (timeout && timeout->is_termination_requested()) {
             res.status = LBool::UNKNOWN;
             res.reason_unknown = timeout->is_cancelled() ? "cancelled" : "timeout";
-            res.frames = frames;
+            res.frames = export_frames(N);
             return res;
         }
-        ensure_level(N + 1);
         res.max_level_reached = N;
 
-        // Try to block all queries at frontier level N
         std::vector<Pob> pobs;
         uint32_t total_pobs_created = 0;
 
@@ -481,100 +1241,82 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
             if (timeout && timeout->is_termination_requested()) {
                 res.status = LBool::UNKNOWN;
                 res.reason_unknown = timeout->is_cancelled() ? "cancelled" : "timeout";
-                res.frames = frames;
+                res.frames = export_frames(N);
                 return res;
             }
             if (total_pobs_created >= cfg.max_pobs) {
                 res.status = LBool::UNKNOWN;
                 res.reason_unknown = "max-pobs";
-                res.frames = frames;
+                res.frames = export_frames(N);
                 return res;
             }
 
-            // Find a query violated at level N
             bool any_query_sat = false;
-            for (uint32_t qci : query_clauses) {
+            for (uint32_t qi = 0; qi < qclauses.size(); ++qi) {
+                uint32_t qci = qclauses[qi];
                 const HornClause& qc = prob.clauses[qci];
 
-                // Fast concrete reachability check first!
+                // Fast incremental concrete reachability check (MUST) first!
                 std::vector<uint32_t> r_children;
-                std::vector<Term*> dummy_head;
-                if (try_close_with_reach_facts(qci, nullptr, r_children, dummy_head)) {
+                if (prop.check_query_must(qi, r_children)) {
                     res.status = LBool::UNSAT;
                     res.cex = build_cex_from_reach(qci, r_children);
-                    res.frames = frames;
+                    res.frames = export_frames(N);
                     return res;
                 }
 
-                std::unique_ptr<ChcWorkerSolver> qw;
-                std::unordered_map<TermVariable*, Term*> qfresh;
-                LBool qr = check_clause_transition(qci, N, nullptr, qw, qfresh);
-                if (qr == LBool::UNSAT) continue;
-                if (qr == LBool::UNKNOWN) {
+                PropCheckResult qr = prop.check_query_may(qi, N);
+                if (qr.status == LBool::UNSAT) continue;
+                if (qr.status == LBool::UNKNOWN) {
                     res.status = LBool::UNKNOWN;
-                    res.reason_unknown = "solver-unknown";
-                    res.frames = frames;
+                    res.reason_unknown = (timeout && timeout->is_termination_requested())
+                                             ? (timeout->is_cancelled() ? "cancelled" : "timeout")
+                                             : "solver-unknown";
+                    res.frames = export_frames(N);
                     return res;
                 }
 
-                // Query is SAT at level N!
                 any_query_sat = true;
                 if (qc.body.empty()) {
                     res.status = LBool::UNSAT;
                     res.cex = build_cex_from_reach(qci, {});
-                    res.frames = frames;
+                    res.frames = export_frames(N);
                     return res;
                 }
 
-                // Extract predecessor POBs for body atoms of query at level N
                 pobs.clear();
                 std::priority_queue<uint32_t, std::vector<uint32_t>, PobCmp> pq(PobCmp{&pobs});
 
-                std::vector<TermVariable*> qelim;
-                for (const auto& [_, fv] : qfresh) {
-                    if (fv->is_variable()) qelim.push_back(fv->as_var());
-                }
-
-                for (size_t bi = 0; bi < qc.body.size(); ++bi) {
-                    const RelApp& b = qc.body[bi];
-                    const auto& bparams = prob.rels[b.rel_id].canonical_params;
-                    std::vector<Term*> pforms;
-                    if (qc.constraint && qc.constraint != th.true_term()) {
-                        pforms.push_back(substitute_term(th, qc.constraint, qfresh));
-                    }
-                    std::unordered_map<TermVariable*, Term*> param_vals;
-                    for (size_t j = 0; j < bparams.size() && j < b.args.size(); ++j) {
-                        Term* fa = substitute_term(th, b.args[j], qfresh);
-                        pforms.push_back(th.mk_eq(bparams[j], fa));
-                        if (Term* ev = qw->eval(fa)) param_vals[bparams[j]] = ev;
-                    }
-                    mbp::EvalFn eval_fn = [&](Term* t) -> Term* {
-                        if (!t) return nullptr;
-                        Term* st = param_vals.empty() ? t : substitute_term(th, t, param_vals);
-                        Term* ev = qw->eval(st);
-                        return ev ? simplify_chc_term(th, ev) : nullptr;
-                    };
-                    Term* cube = project_cube_mbp(th, eval_fn, pforms, bparams, qelim,
-                                                  cfg.use_mbp && qc.body.size() == 1);
+                if (qc.body.size() == 1) {
+                    mbp::EvalFn qev = prop.make_query_model_eval(qi, 0);
+                    std::vector<int8_t> one_may{ChcPropSolver::SLOT_MAY};
+                    Term* cube = project_clause_slot_mbp(qc, 0, N, nullptr, one_may, {}, qev);
                     uint32_t pid = static_cast<uint32_t>(pobs.size());
-                    pobs.push_back(Pob{pid, b.rel_id, N, 1, cube, false});
+                    pobs.push_back(Pob{pid, qc.body[0].rel_id, N, 1, cube, false});
                     pq.push(pid);
                     ++total_pobs_created;
+                } else {
+                    if (!expand_nonlinear_predecessor(
+                            true, qi, 0, qci, N, nullptr, {}, 1, pobs, pq, total_pobs_created)) {
+                        res.status = LBool::UNKNOWN;
+                        res.reason_unknown = "nonlinear-query-split-failed";
+                        res.frames = export_frames(N);
+                        return res;
+                    }
                 }
 
-                // Process POB priority queue
                 bool progressed = false;
                 while (!pq.empty()) {
                     if (timeout && timeout->is_termination_requested()) {
                         res.status = LBool::UNKNOWN;
                         res.reason_unknown = timeout->is_cancelled() ? "cancelled" : "timeout";
-                        res.frames = frames;
+                        res.frames = export_frames(N);
                         return res;
                     }
                     if (total_pobs_created >= cfg.max_pobs) {
                         res.status = LBool::UNKNOWN;
                         res.reason_unknown = "max-pobs";
-                        res.frames = frames;
+                        res.frames = export_frames(N);
                         return res;
                     }
 
@@ -587,151 +1329,115 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                     Term* cube = pobs[pid].cube;
                     const uint32_t depth = pobs[pid].depth;
 
-                    // Already blocked by existing frame lemmas at `lvl`?
-                    {
-                        std::vector<Term*> pterms(prob.rels[rel_id].canonical_params.begin(),
-                                                  prob.rels[rel_id].canonical_params.end());
-                        ChcWorkerSolver bw(th, wmode, 100, timeout, cfg.sat_solver);
-                        bw.assert_formula(frame_formula(rel_id, lvl, pterms));
-                        bw.assert_formula(cube);
-                        if (bw.check_sat() == LBool::UNSAT) {
-                            pobs[pid].closed = true;
-                            continue;
-                        }
-                    }
-
                     if (lvl == 0) {
-                        // Level 0 is FALSE -> trivially blocked
                         pobs[pid].closed = true;
                         continue;
                     }
 
-                    // Check if any clause defining `rel_id` can reach `cube` from concrete reach_facts
-                    bool reached_now = false;
-                    for (uint32_t hci : head_clauses[rel_id]) {
-                        std::vector<uint32_t> ch_rids;
-                        std::vector<Term*> hvals;
-                        if (try_close_with_reach_facts(hci, cube, ch_rids, hvals)) {
-                            record_reach(rel_id, hci, std::move(hvals), std::move(ch_rids));
-                            pobs[pid].closed = true;
-                            reached_now = true;
-                            progressed = true;
-                            break;
-                        }
-                    }
-                    if (reached_now) {
-                        // Re-check if query is now concretely reachable!
-                        std::vector<uint32_t> qr_ch;
-                        std::vector<Term*> qh;
-                        if (try_close_with_reach_facts(qci, nullptr, qr_ch, qh)) {
-                            res.status = LBool::UNSAT;
-                            res.cex = build_cex_from_reach(qci, qr_ch);
-                            res.frames = frames;
-                            return res;
-                        }
+                    std::vector<Term*> cube_lits;
+                    flatten_conjunction(cube, cube_lits);
+
+                    // Already blocked by existing frame lemmas at `lvl`?
+                    uint32_t frame_blk_lvl = lvl;
+                    if (prop.is_blocked_in_frame(rel_id, lvl, cube_lits, &frame_blk_lvl) == LBool::UNSAT) {
+                        pobs[pid].closed = true;
                         continue;
                     }
 
-                    // Check all clauses defining `rel_id` at `body_lvl = lvl - 1`
-                    bool blocked = true;
-                    uint32_t sat_hci = UINT32_MAX;
-                    std::unique_ptr<ChcWorkerSolver> hw;
-                    std::unordered_map<TermVariable*, Term*> hfresh;
-
-                    for (uint32_t hci : head_clauses[rel_id]) {
-                        LBool hr = check_clause_transition(hci, lvl - 1, cube, hw, hfresh);
-                        if (hr == LBool::SAT) {
-                            blocked = false;
-                            sat_hci = hci;
-                            break;
-                        }
-                        if (hr == LBool::UNKNOWN) {
-                            res.status = LBool::UNKNOWN;
-                            res.reason_unknown = "solver-unknown";
-                            res.frames = frames;
-                            return res;
-                        }
-                    }
-
-                    if (blocked) {
-                        Term* lemma = generalize_blocked_cube(rel_id, lvl - 1, cube);
-                        add_lemma_up_to(rel_id, lvl, lemma);
+                    // Incremental concrete MUST check (facts or discovered ReachFacts)
+                    uint32_t reached_cid = UINT32_MAX;
+                    std::vector<uint32_t> ch_rids;
+                    std::vector<Term*> hvals;
+                    if (prop.check_rel_must(rel_id, cube_lits, reached_cid, ch_rids, hvals)) {
+                        prop.add_reach_fact(rel_id, reached_cid, std::move(hvals), std::move(ch_rids));
                         pobs[pid].closed = true;
                         progressed = true;
-                        if (lvl < N) {
+
+                        // Immediately check if query is now concretely reachable!
+                        std::vector<uint32_t> qr_ch;
+                        if (prop.check_query_must(qi, qr_ch)) {
+                            res.status = LBool::UNSAT;
+                            res.cex = build_cex_from_reach(qci, qr_ch);
+                            res.frames = export_frames(N);
+                            return res;
+                        }
+                        continue;
+                    }
+
+                    // Persistent per-relation transition check across ALL defining clauses at `lvl - 1`
+                    PropCheckResult tr = prop.check_rel_transition(
+                        rel_id, lvl - 1, cube_lits, /*use_self_inductive=*/false);
+                    if (tr.status == LBool::UNKNOWN) {
+                        res.status = LBool::UNKNOWN;
+                        res.reason_unknown = (timeout && timeout->is_termination_requested())
+                                                 ? (timeout->is_cancelled() ? "cancelled" : "timeout")
+                                                 : "solver-unknown";
+                        res.frames = export_frames(N);
+                        return res;
+                    }
+
+                    if (tr.status == LBool::UNSAT) {
+                        auto [lemma, block_lvl] = generalize_blocked_cube(
+                            rel_id, lvl - 1, cube_lits, tr.core_indices, tr.block_level, 0);
+                        uint32_t eff_lvl = (block_lvl == ChcPropSolver::INF_LEVEL)
+                                               ? ChcPropSolver::INF_LEVEL
+                                               : std::max<uint32_t>(block_lvl, lvl);
+                        add_lemma_up_to(rel_id, eff_lvl, lemma);
+                        pobs[pid].closed = true;
+                        progressed = true;
+
+                        if (eff_lvl != ChcPropSolver::INF_LEVEL && eff_lvl < N) {
+                            uint32_t next_lvl = eff_lvl + 1;
                             uint32_t npid = static_cast<uint32_t>(pobs.size());
-                            pobs.push_back(Pob{npid, rel_id, lvl + 1, depth, cube, false});
+                            pobs.push_back(Pob{npid, rel_id, next_lvl, depth, cube, false});
                             pq.push(npid);
                             ++total_pobs_created;
                         }
                     } else {
-                        // Clause `sat_hci` fired at `lvl - 1` -> push predecessor POB(s) + re-queue `pid`!
-                        const HornClause& hc = prob.clauses[sat_hci];
+                        // Defining clause `tr.sat_clause_id` fired at `lvl - 1`!
+                        const HornClause& hc = prob.clauses[tr.sat_clause_id];
                         if (hc.body.empty()) {
-                            // Fact reached directly -> record concrete ReachFact if ground values exist!
-                            std::vector<Term*> hvals;
-                            bool ground_ok = true;
-                            for (Term* ha : hc.head->args) {
-                                Term* ev = hw->eval(substitute_term(th, ha, hfresh));
-                                if (!ev || !ev->free_vars().empty() || term_has_leaked_aux_symbol(ev)) {
-                                    ground_ok = false;
-                                    break;
-                                }
-                                hvals.push_back(ev);
-                            }
-                            if (ground_ok) {
-                                record_reach(rel_id, sat_hci, std::move(hvals), {});
+                            std::vector<Term*> fvals;
+                            if (prop.eval_rel_head_ground(rel_id, tr.sat_clause_local_idx, fvals)) {
+                                prop.add_reach_fact(rel_id, tr.sat_clause_id, std::move(fvals), {});
                                 pobs[pid].closed = true;
                                 progressed = true;
+                                std::vector<uint32_t> qr_ch;
+                                if (prop.check_query_must(qi, qr_ch)) {
+                                    res.status = LBool::UNSAT;
+                                    res.cex = build_cex_from_reach(qci, qr_ch);
+                                    res.frames = export_frames(N);
+                                    return res;
+                                }
                                 continue;
                             }
                             res.status = LBool::UNKNOWN;
                             res.reason_unknown = "non-ground-fact-eval";
-                            res.frames = frames;
+                            res.frames = export_frames(N);
                             return res;
                         }
 
-                        // Re-enqueue current POB after predecessors are processed
+                        // Re-enqueue current POB after predecessor(s) are processed.
                         pq.push(pid);
 
-                        std::vector<TermVariable*> helim;
-                        for (const auto& [_, fv] : hfresh) {
-                            if (fv->is_variable()) helim.push_back(fv->as_var());
-                        }
-                        for (size_t bi = 0; bi < hc.body.size(); ++bi) {
-                            const RelApp& b = hc.body[bi];
-                            const auto& bparams = prob.rels[b.rel_id].canonical_params;
-                            std::vector<Term*> pforms;
-                            if (hc.constraint && hc.constraint != th.true_term()) {
-                                pforms.push_back(substitute_term(th, hc.constraint, hfresh));
-                            }
-                            // Include head cube instantiated at head args
-                            const auto& hparams = prob.rels[rel_id].canonical_params;
-                            std::unordered_map<TermVariable*, Term*> hsub;
-                            for (size_t i = 0; i < hparams.size() && i < hc.head->args.size(); ++i) {
-                                hsub[hparams[i]] = substitute_term(th, hc.head->args[i], hfresh);
-                            }
-                            pforms.push_back(substitute_term(th, cube, hsub));
-
-                            std::unordered_map<TermVariable*, Term*> param_vals;
-                            for (size_t j = 0; j < bparams.size() && j < b.args.size(); ++j) {
-                                Term* fa = substitute_term(th, b.args[j], hfresh);
-                                pforms.push_back(th.mk_eq(bparams[j], fa));
-                                if (Term* ev = hw->eval(fa)) param_vals[bparams[j]] = ev;
-                            }
-                            mbp::EvalFn eval_fn = [&](Term* t) -> Term* {
-                                if (!t) return nullptr;
-                                Term* st = param_vals.empty() ? t : substitute_term(th, t, param_vals);
-                                Term* ev = hw->eval(st);
-                                return ev ? simplify_chc_term(th, ev) : nullptr;
-                            };
-                            Term* pred_cube = project_cube_mbp(
-                                th, eval_fn, pforms, bparams, helim,
-                                cfg.use_mbp && hc.body.size() == 1);
+                        if (hc.body.size() == 1) {
+                            mbp::EvalFn hev = prop.make_rel_model_eval(rel_id, tr.sat_clause_local_idx, 0);
+                            std::vector<int8_t> one_may{ChcPropSolver::SLOT_MAY};
+                            Term* pred_cube = project_clause_slot_mbp(
+                                hc, 0, lvl - 1, cube, one_may, {}, hev);
                             uint32_t npid = static_cast<uint32_t>(pobs.size());
-                            pobs.push_back(Pob{npid, b.rel_id, lvl - 1, depth + 1, pred_cube, false});
+                            pobs.push_back(Pob{npid, hc.body[0].rel_id, lvl - 1, depth + 1, pred_cube, false});
                             pq.push(npid);
                             ++total_pobs_created;
+                        } else {
+                            if (!expand_nonlinear_predecessor(
+                                    false, rel_id, tr.sat_clause_local_idx, tr.sat_clause_id,
+                                    lvl - 1, cube, cube_lits, depth + 1, pobs, pq, total_pobs_created)) {
+                                res.status = LBool::UNKNOWN;
+                                res.reason_unknown = "nonlinear-split-failed";
+                                res.frames = export_frames(N);
+                                return res;
+                            }
                         }
                     }
                 }
@@ -739,43 +1445,55 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 if (!progressed) {
                     res.status = LBool::UNKNOWN;
                     res.reason_unknown = "spacer-stalled";
-                    res.frames = frames;
+                    res.frames = export_frames(N);
                     return res;
                 }
                 break; // Re-check queries from start after making progress
             }
 
-            if (!any_query_sat) break; // All queries blocked at level N!
+            if (!any_query_sat) break; // All queries blocked at frontier N!
         }
 
-        // 2. Frame propagation & inductive fixed-point detection!
+        // 2. Incremental frame propagation & inductive fixed-point detection!
         for (uint32_t k = 1; k <= N; ++k) {
+            if (timeout && timeout->is_termination_requested()) {
+                res.status = LBool::UNKNOWN;
+                res.reason_unknown = timeout->is_cancelled() ? "cancelled" : "timeout";
+                res.frames = export_frames(N);
+                return res;
+            }
             bool all_pushed = true;
             for (uint32_t r = 0; r < num_rels; ++r) {
-                for (Term* lemma : frames[r][k]) {
-                    if (frame_sets[r][k + 1].count(lemma)) continue;
-                    Term* neg_l = simplify_chc_term(th, th.mk_not(lemma));
-                    if (is_cube_blocked(r, k, neg_l)) {
-                        if (frame_sets[r][k + 1].insert(lemma).second) {
-                            frames[r][k + 1].push_back(lemma);
-                        }
+                for (LemmaEntry& le : rel_lemmas[r]) {
+                    if (le.max_level != k) continue; // Already pushed to >= k+1 or INF_LEVEL!
+                    std::vector<Term*> neg_lits;
+                    negate_lemma_to_cube_lits(th, le.formula, neg_lits);
+                    PropCheckResult pr = prop.check_rel_transition(
+                        r, k, neg_lits, /*use_self_inductive=*/true);
+                    if (pr.status == LBool::UNSAT) {
+                        uint32_t new_lvl = (pr.block_level == ChcPropSolver::INF_LEVEL)
+                                               ? ChcPropSolver::INF_LEVEL
+                                               : std::max<uint32_t>(pr.block_level, k + 1);
+                        le.max_level = new_lvl;
+                        prop.add_lemma(r, new_lvl, le.formula);
                     } else {
                         all_pushed = false;
                     }
                 }
             }
             if (all_pushed && N >= 1) {
-                // Fixed point F[k] == F[k+1] across all relations -> INDUCTIVE INVARIANT FOUND!
+                // Fixed point F[k] == F[k+1] across ALL relations -> INDUCTIVE INVARIANT FOUND!
                 ChcSolution sol;
                 for (uint32_t r = 0; r < num_rels; ++r) {
-                    Term* inv = frames[r][k].empty()
+                    auto inv_lits = active_lemmas_at(r, k + 1);
+                    Term* inv = inv_lits.empty()
                                     ? static_cast<Term*>(th.true_term())
-                                    : simplify_chc_term(th, mk_conj(th, frames[r][k]));
+                                    : simplify_chc_term(th, mk_conj(th, inv_lits));
                     sol.set(r, prob.rels[r].fn, prob.rels[r].canonical_params, inv);
                 }
                 res.status = LBool::SAT;
                 res.solution = std::move(sol);
-                res.frames = frames;
+                res.frames = export_frames(N);
                 return res;
             }
         }
@@ -783,7 +1501,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
 
     res.status = LBool::UNKNOWN;
     res.reason_unknown = "max-level";
-    res.frames = frames;
+    res.frames = export_frames(cfg.max_level);
     return res;
 }
 

@@ -15,6 +15,9 @@ struct SpacerConfig {
     uint32_t max_pobs = 2000;
     bool use_mbp = true;
     bool use_interp_gen = true;
+    bool use_ctg = true;
+    uint32_t max_ctg_depth = 2;
+    bool use_drift_widening = true;
     std::string sat_solver = "auto";
     // Optional pre-seeded cover lemmas (rel_id -> list of lemmas over canonical_params)
     std::unordered_map<uint32_t, std::vector<Term*>> initial_lemmas;
@@ -32,7 +35,8 @@ struct SpacerResult {
 };
 
 // Spacer-style Property Directed Reachability (PDR) engine over the shared ChcProblem IR,
-// reusing Helix's LRA/LIA Model-Based Projection (helix::mbp) and Craig interpolation.
+// using persistent incremental ChcPropSolver, MIC+CTG+IUC+drift-widening generalization,
+// and linear + multi-body nonlinear Model-Based Projection (helix::mbp).
 class ChcSpacer {
 public:
     static SpacerResult solve(const ChcProblem& prob,

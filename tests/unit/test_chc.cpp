@@ -8,6 +8,7 @@
 #include "chc/chc_parser.hpp"
 #include "chc/chc_pred_store.hpp"
 #include "chc/chc_preprocessor.hpp"
+#include "chc/chc_prop_solver.hpp"
 #include "chc/chc_solver.hpp"
 #include "chc/chc_spacer.hpp"
 #include "chc/chc_symex.hpp"
@@ -1715,6 +1716,278 @@ void test_e3_linear_loop_acceleration_and_soundness() {
     ++g_passed;
 }
 
+// =========================================================================
+// S1 Spacer Upgrade Tests: Persistent ChcPropSolver, MIC+CTG+IUC+Drift,
+// and Multi-Body Nonlinear Clause MBP
+// =========================================================================
+
+void test_spacer_s1_prop_solver_and_generalization_and_nonlinear_mbp() {
+    // 1. Direct ChcPropSolver test: incremental monotone frames, UNSAT core + INF_LEVEL auto-push,
+    //    relative-inductiveness check, MUST ReachFacts, and split per-clause mode (>6 clauses).
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int Bool) Bool)
+            (assert (forall ((b Bool)) (Inv 0 0 b)))
+            (assert (forall ((x Int) (y Int) (b Bool)) (=> (Inv x y b) (Inv (+ x 1) (+ y 1) b))))
+            (assert (forall ((x Int) (y Int) (b Bool)) (=> (and (Inv x y b) (< x y)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK(prob.rels.size() == 1);
+
+        ChcPropSolver prop(prob);
+        Sort* is = th.int_sort();
+        Sort* i2[2] = {is, is};
+        TermVariable* p0 = prob.rels[0].canonical_params[0];
+        TermVariable* p1 = prob.rels[0].canonical_params[1];
+        TermVariable* p2 = prob.rels[0].canonical_params[2];
+        Term* bad_lt = th.term(th.get_function("<", i2), p0, p1);
+        Term* good_ge = th.term(th.get_function(">=", i2), p0, p1);
+
+        // Before any lemma: bad_lt is NOT blocked in frame 1
+        std::array<Term*, 1> bad_arr{bad_lt};
+        CHECK(prop.is_blocked_in_frame(0, 1, bad_arr) == LBool::SAT);
+
+        // Self-inductive transition check at INF_LEVEL immediately proves (p0 < p1) blocked at INF_LEVEL!
+        std::array<Term*, 2> cube_pair{p2, bad_lt};
+        PropCheckResult tr = prop.check_rel_transition(0, ChcPropSolver::INF_LEVEL, bad_arr, /*use_self_inductive=*/true);
+        CHECK(tr.status == LBool::UNSAT);
+        CHECK(tr.block_level == ChcPropSolver::INF_LEVEL);
+
+        // Level-1 lemma blocks frame 1, NOT frame 2; INF_LEVEL lemma blocks all frames!
+        prop.add_lemma(0, 1, good_ge);
+        uint32_t blk_lvl = 0;
+        CHECK(prop.is_blocked_in_frame(0, 1, bad_arr, &blk_lvl) == LBool::UNSAT);
+        CHECK(blk_lvl == 1);
+        CHECK(prop.is_blocked_in_frame(0, 2, bad_arr) == LBool::SAT);
+
+        prop.add_lemma(0, ChcPropSolver::INF_LEVEL, good_ge);
+        CHECK(prop.is_blocked_in_frame(0, 10, bad_arr, &blk_lvl) == LBool::UNSAT);
+        CHECK(blk_lvl == ChcPropSolver::INF_LEVEL);
+
+        // UNSAT core shrinks irrelevant literal `p2` from `{p2, bad_lt}` at body_lvl=1
+        PropCheckResult tr2 = prop.check_rel_transition(0, 1, cube_pair, /*use_self_inductive=*/false);
+        CHECK(tr2.status == LBool::UNSAT);
+        CHECK(tr2.core_indices.size() == 1);
+        CHECK(tr2.core_indices[0] == 1);
+
+        // MUST check finds ground fact Inv(0, 0, b)
+        Term* eq00 = th.mk_eq(p0, th.numeral(0, is));
+        std::array<Term*, 1> init_cube{eq00};
+        uint32_t cid = UINT32_MAX;
+        std::vector<uint32_t> ch_rids;
+        std::vector<Term*> hvals;
+        CHECK(prop.check_rel_must(0, init_cube, cid, ch_rids, hvals));
+        CHECK(hvals.size() == 3);
+        prop.add_reach_fact(0, cid, hvals, ch_rids);
+        CHECK(prop.reach_facts_for(0).size() == 1);
+    }
+
+    // 2. High-fan-in relation (>6 defining clauses) exercising split per-clause persistent mode
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun S (Int Int) Bool)
+            (assert (S 0 0))
+            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (= x 0)) (S 1 (+ y 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (= x 1)) (S 2 (+ y 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (= x 2)) (S 3 (+ y 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (= x 3)) (S 4 (+ y 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (= x 4)) (S 5 (+ y 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (= x 5)) (S 6 (+ y 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (= x 6)) (S 7 (+ y 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (not (= x y))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        SpacerConfig sc;
+        SpacerResult sr = ChcSpacer::solve(prob, sc);
+        CHECK(sr.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
+    }
+
+    // 3. Constant-drift opposite-sign linear-combination widening + cross-relation CTG propagation
+    //    (two-phase bouncy counter: 2*A + C >= 0 and A >= B across itp1 -> itp2)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun itp1 (Int Int Int) Bool)
+            (declare-fun itp2 (Int Int Int) Bool)
+            (assert (itp1 0 0 0))
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (itp1 a b c) (itp1 (+ a 1) (+ b 1) (- c 2)))))
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (itp1 a b c) (itp2 a b c))))
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (itp2 a b c) (itp2 (- a 1) (- b 3) (+ c 2)))))
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (and (itp2 a b c) (<= a 0) (or (> b 0) (< c 0))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        SpacerConfig sc;
+        sc.use_ctg = true;
+        sc.use_drift_widening = true;
+        SpacerResult sr = ChcSpacer::solve(prob, sc);
+        CHECK(sr.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
+    }
+
+    // 4. Guarded relational invariant (verifies inductive-literal promotion avoids 200-step unrolling)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun inv (Int Int Int Int Int) Bool)
+            (assert (forall ((e Int)) (=> (or (= e 0) (= e 1)) (inv 100 0 0 0 e))))
+            (assert (forall ((n Int) (a Int) (b Int) (d Int) (c Int))
+                (=> (and (inv n a b d c) (< d (* 2 n)))
+                    (inv n (ite (= c 0) (+ a 1) a) (ite (= c 0) b (+ b 1)) (+ d 1) (ite (= c 0) 1 0)))))
+            (assert (forall ((n Int) (a Int) (b Int) (d Int) (c Int))
+                (=> (and (inv n a b d c) (>= d (* 2 n)) (not (= (+ a b) d))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        SpacerConfig sc;
+        SpacerResult sr = ChcSpacer::solve(prob, sc);
+        CHECK(sr.status == LBool::SAT);
+        CHECK(sr.max_level_reached <= 5);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
+    }
+
+    // 5. Multi-body nonlinear clause MBP: McCarthy 91 (SAT) directly via ChcSpacer
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun mc (Int Int) Bool)
+            (assert (forall ((x Int)) (=> (> x 100) (mc x (- x 10)))))
+            (assert (forall ((x Int) (t Int) (r Int))
+                (=> (and (<= x 100) (mc (+ x 11) t) (mc t r)) (mc x r))))
+            (assert (forall ((x Int) (r Int))
+                (=> (and (mc x r) (<= x 100) (not (= r 91))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        SpacerConfig sc;
+        SpacerResult sr = ChcSpacer::solve(prob, sc);
+        CHECK(sr.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
+    }
+
+    // 6. Multi-body nonlinear clause MBP: 3-body SAT and 2-body UNSAT with verified CEX
+    {
+        // 6a. 3-body nonlinear SAT: P(x) /\ Q(y) /\ R(z) => S(x + y + z)
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (declare-fun Q (Int) Bool)
+            (declare-fun R (Int) Bool)
+            (declare-fun S (Int) Bool)
+            (assert (P 1))
+            (assert (forall ((x Int)) (=> (P x) (P (+ x 2)))))
+            (assert (Q 2))
+            (assert (forall ((y Int)) (=> (Q y) (Q (+ y 2)))))
+            (assert (R 3))
+            (assert (forall ((z Int)) (=> (R z) (R (+ z 2)))))
+            (assert (forall ((x Int) (y Int) (z Int))
+                (=> (and (P x) (Q y) (R z)) (S (+ x y z)))))
+            (assert (forall ((s Int)) (=> (and (S s) (< s 6)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        SpacerConfig sc;
+        SpacerResult sr = ChcSpacer::solve(prob, sc);
+        CHECK(sr.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
+
+        // 6b. 2-body nonlinear UNSAT (concrete derivation tree with branching)
+        Theory th_u;
+        th_u.set_logic(Logics::all_logic());
+        ChcProblem uprob = parse_horn_script(th_u, R"(
+            (set-logic HORN)
+            (declare-fun T (Int) Bool)
+            (assert (T 1))
+            (assert (forall ((a Int) (b Int))
+                (=> (and (T a) (T b) (< a 10) (< b 10)) (T (+ a b)))))
+            (assert (forall ((x Int)) (=> (and (T x) (= x 4)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        SpacerResult sr_u = ChcSpacer::solve(uprob, sc);
+        CHECK(sr_u.status == LBool::UNSAT);
+        CHECK_MSG(ChcVerifier::verify_counterexample(uprob, sr_u.cex, verr), verr);
+    }
+
+    // 7. Nonlinear arithmetic + INF_LEVEL constant-drift widening directly via ChcSpacer
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int) Bool)
+            (assert (Inv 5 1))
+            (assert (forall ((x Int) (y Int)) (=> (Inv x y) (Inv x (* x y)))))
+            (assert (forall ((x Int) (y Int)) (=> (and (Inv x y) (<= y 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        SpacerConfig sc;
+        SpacerResult sr = ChcSpacer::solve(prob, sc);
+        CHECK(sr.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
+    }
+
+    // 8. Pure BV CHC under Spacer (verifies ChcPropSolver incremental BvTheory path)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun B ((_ BitVec 8)) Bool)
+            (assert (B (_ bv0 8)))
+            (assert (forall ((x (_ BitVec 8)))
+                (=> (and (B x) (bvult x (_ bv4 8))) (B (bvadd x (_ bv1 8))))))
+            (assert (forall ((x (_ BitVec 8)))
+                (=> (and (B x) (bvugt x (_ bv4 8))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        SpacerConfig sc;
+        SpacerResult sr = ChcSpacer::solve(prob, sc);
+        CHECK(sr.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
+    }
+
+    std::cout << "[PASS] test_spacer_s1_prop_solver_and_generalization_and_nonlinear_mbp\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -1736,6 +2009,8 @@ int run_chc_tests() {
     test_e2a_disjunctive_cegar_and_multi_cex_refinement();
     test_e2b_incremental_arg_local_invalidation();
     test_e3_linear_loop_acceleration_and_soundness();
+    // S1 tests
+    test_spacer_s1_prop_solver_and_generalization_and_nonlinear_mbp();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }
