@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cmath>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace helix::mcsat {
 
@@ -86,7 +87,12 @@ BoolPlugin::ClauseRef BoolPlugin::create_clause(std::vector<BoolLit> lits, bool 
 }
 
 void BoolPlugin::convert_term_to_cnf(TermId pos_term) {
-    if (!cnf_converted_.insert(pos_term).second) return;
+    const size_t tidx = term_index(pos_term);
+    if (tidx < cnf_converted_.size() && cnf_converted_[tidx]) return;
+    if (tidx >= cnf_converted_.size()) {
+        cnf_converted_.resize(tidx + 1, 0);
+    }
+    cnf_converted_[tidx] = 1;
 
     const auto& terms = ctx_->terms();
     const TermKind k = terms.kind(pos_term);

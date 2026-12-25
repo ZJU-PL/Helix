@@ -144,7 +144,7 @@ enum class McsatValueKind : uint8_t {
 // RAII value stored on the MCSAT trail (Boolean, exact LibPoly algebraic/rational/int, or abstract ID).
 class McsatValue {
 public:
-    McsatValue() noexcept : kind_(McsatValueKind::NONE), bool_val_(false), abstract_val_(0) {}
+    McsatValue() noexcept : kind_(McsatValueKind::NONE) {}
     ~McsatValue() noexcept { clear(); }
 
     McsatValue(const McsatValue& o);
@@ -168,10 +168,10 @@ public:
     bool is_lp() const noexcept { return kind_ == McsatValueKind::LIBPOLY; }
     bool is_abstract() const noexcept { return kind_ == McsatValueKind::ABSTRACT; }
 
-    bool bool_value() const noexcept { return bool_val_; }
-    int64_t abstract_value() const noexcept { return abstract_val_; }
-    const lp_value_t& lp_value() const noexcept { return lp_val_; }
-    lp_value_t& lp_value() noexcept { return lp_val_; }
+    bool bool_value() const noexcept { return data_.bool_val; }
+    int64_t abstract_value() const noexcept { return data_.abstract_val; }
+    const lp_value_t& lp_value() const noexcept { return data_.lp_val; }
+    lp_value_t& lp_value() noexcept { return data_.lp_val; }
 
     bool is_rational() const noexcept;
     bool is_integer() const noexcept;
@@ -186,9 +186,13 @@ public:
 
 private:
     McsatValueKind kind_;
-    bool bool_val_;
-    int64_t abstract_val_;
-    lp_value_t lp_val_{};
+    union Storage {
+        bool bool_val;
+        int64_t abstract_val;
+        lp_value_t lp_val;
+        Storage() noexcept : abstract_val(0) {}
+        ~Storage() noexcept {}
+    } data_;
 };
 
 // Canonical integer multivariate polynomial over positive arithmetic TermIds.

@@ -17,7 +17,9 @@
 
 #include <cstdint>
 #include <deque>
+#include <initializer_list>
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -47,14 +49,20 @@ public:
 
     // Assertion & incremental stack API
     void assert_formula(TermId f);
-    void assert_formulas(const std::vector<TermId>& fs);
+    void assert_formulas(std::span<const TermId> fs);
+    void assert_formulas(std::initializer_list<TermId> fs) {
+        assert_formulas(std::span<const TermId>(fs.begin(), fs.size()));
+    }
     void push();
     void pop(uint32_t levels = 1);
     void reset();
 
     // Solve current assertions (optionally with Boolean assumption TermIds).
     McsatStatus solve();
-    McsatStatus solve_with_assumptions(const std::vector<TermId>& assumptions);
+    McsatStatus solve_with_assumptions(std::span<const TermId> assumptions);
+    McsatStatus solve_with_assumptions(std::initializer_list<TermId> assumptions) {
+        return solve_with_assumptions(std::span<const TermId>(assumptions.begin(), assumptions.size()));
+    }
 
     // After UNSAT from solve_with_assumptions: indices into `assumptions` forming an unsat core.
     const std::vector<size_t>& unsat_assumption_indices() const noexcept {
@@ -66,10 +74,10 @@ public:
     McsatStatus status() const noexcept { return status_; }
 
     // Statistics
-    uint64_t num_conflicts() const noexcept { return stat_conflicts_; }
-    uint64_t num_decisions() const noexcept { return stat_decisions_; }
-    uint64_t num_restarts() const noexcept { return stat_restarts_; }
-    uint64_t num_lemmas() const noexcept { return stat_lemmas_; }
+    uint64_t num_conflicts() const noexcept { return stats_.conflicts; }
+    uint64_t num_decisions() const noexcept { return stats_.decisions; }
+    uint64_t num_restarts() const noexcept { return stats_.restarts; }
+    uint64_t num_lemmas() const noexcept { return stats_.lemmas; }
     uint64_t num_l2o_runs() const noexcept { return l2o_.num_runs(); }
     uint64_t num_l2o_solutions() const noexcept { return l2o_.num_solutions(); }
 
@@ -135,6 +143,7 @@ private:
     uint32_t ite_plugin_id_ = 1;
     uint32_t na_plugin_id_ = 2;
     uint32_t uf_plugin_id_ = 3;
+    NaPlugin* na_plugin_ = nullptr; // non-owning typed handle into plugins_[na_plugin_id_]
 
     std::unique_ptr<SolverEvaluator> evaluator_;
 
@@ -149,10 +158,12 @@ private:
     std::deque<VariableId> hinted_decision_vars_;
 
     // Pending search requests
-    bool req_restart_ = false;
-    bool req_gc_ = false;
-    bool req_recache_ = false;
-    uint32_t recache_round_ = 0;
+    struct SearchRequests {
+        bool restart = false;
+        bool gc = false;
+        bool recache = false;
+        uint32_t recache_round = 0;
+    } req_;
 
     // Conflict & assumptions state
     uint32_t plugin_in_conflict_ = kAssertionSourceId;
@@ -172,10 +183,12 @@ private:
     uint64_t rng_state_ = 11350294ULL;
 
     // Stats
-    uint64_t stat_conflicts_ = 0;
-    uint64_t stat_decisions_ = 0;
-    uint64_t stat_restarts_ = 0;
-    uint64_t stat_lemmas_ = 0;
+    struct Stats {
+        uint64_t conflicts = 0;
+        uint64_t decisions = 0;
+        uint64_t restarts = 0;
+        uint64_t lemmas = 0;
+    } stats_;
 };
 
 } // namespace helix::mcsat

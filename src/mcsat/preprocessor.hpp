@@ -5,6 +5,7 @@
 #include "mcsat/variable_db.hpp"
 
 #include <functional>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -27,7 +28,7 @@ public:
     // Preprocesses a batch of assertions at current scope: flattens conjunctions,
     // discovers new definitional substitutions for variables NOT yet in `var_db`,
     // and outputs the simplified assertions to assert into MCSAT.
-    void preprocess_batch(const std::vector<TermId>& input,
+    void preprocess_batch(std::span<const TermId> input,
                           const VariableDB& var_db,
                           std::vector<TermId>& output,
                           bool allow_arith_elim = true);

@@ -527,7 +527,7 @@ void Preprocessor::collect_referenced_elim_defs(TermId root, std::vector<TermId>
     }
 }
 
-void Preprocessor::preprocess_batch(const std::vector<TermId>& input,
+void Preprocessor::preprocess_batch(std::span<const TermId> input,
                                     const VariableDB& var_db,
                                     std::vector<TermId>& output,
                                     bool allow_arith_elim) {

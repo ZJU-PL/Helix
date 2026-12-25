@@ -59,8 +59,8 @@ public:
     void hint_value(VariableId x, const McsatValue& val) override {
         solver_.trail_.set_cached_value(x, val);
     }
-    void request_restart() override { solver_.req_restart_ = true; }
-    void request_gc() override { solver_.req_gc_ = true; }
+    void request_restart() override { solver_.req_.restart = true; }
+    void request_gc() override { solver_.req_.gc = true; }
 
 private:
     McsatSolver& solver_;
@@ -150,22 +150,23 @@ void McsatSolver::init_plugins() {
 
     bool_plugin_id_ = add(std::make_unique<BoolPlugin>());
     ite_plugin_id_ = add(std::make_unique<ItePlugin>());
-    na_plugin_id_ = add(std::make_unique<NaPlugin>());
+    auto na = std::make_unique<NaPlugin>();
+    na_plugin_ = na.get();
+    na_plugin_id_ = add(std::move(na));
     uf_plugin_id_ = add(std::make_unique<UfPlugin>());
 }
 
 void McsatSolver::reset() {
+    na_plugin_ = nullptr;
     plugins_.clear();
     plugin_ctxs_.clear();
+    processing_reg_queue_ = false;
     pending_lemmas_.clear();
     def_lemmas_.clear();
     def_lemmas_asserted_ = 0;
     top_decision_vars_.clear();
     hinted_decision_vars_.clear();
-    req_restart_ = false;
-    req_gc_ = false;
-    req_recache_ = false;
-    recache_round_ = 0;
+    req_ = {};
     plugin_in_conflict_ = kAssertionSourceId;
     assumptions_decided_level_ = -1;
     level_to_assump_idx_.clear();
@@ -175,10 +176,7 @@ void McsatSolver::reset() {
     inconsistent_push_calls_ = 0;
     elim_model_.clear();
     status_ = McsatStatus::IDLE;
-    stat_conflicts_ = 0;
-    stat_decisions_ = 0;
-    stat_restarts_ = 0;
-    stat_lemmas_ = 0;
+    stats_ = {};
 
     l2o_.clear();
     preprocessor_.clear();
@@ -307,10 +305,10 @@ void McsatSolver::assert_formula_raw(TermId f) {
 }
 
 void McsatSolver::assert_formula(TermId f) {
-    assert_formulas({f});
+    assert_formulas(std::span<const TermId>(&f, 1));
 }
 
-void McsatSolver::assert_formulas(const std::vector<TermId>& fs) {
+void McsatSolver::assert_formulas(std::span<const TermId> fs) {
     clear_search_state();
     if (!trail_.is_consistent()) return;
 
@@ -479,15 +477,15 @@ uint32_t McsatSolver::partial_restart_level() {
 }
 
 void McsatSolver::process_requests() {
-    if (!req_restart_ && !req_gc_ && !req_recache_) return;
+    if (!req_.restart && !req_.gc && !req_.recache) return;
 
     bool full_restart = false;
-    if (req_restart_) {
-        req_restart_ = false;
+    if (req_.restart) {
+        req_.restart = false;
         trail_.update_extra_cache();
         uint32_t target = trail_.decision_level_base();
-        const bool force_full = ((stat_restarts_ % 3) == 2);
-        if (options_.partial_restart && !req_gc_ && !force_full) {
+        const bool force_full = ((stats_.restarts % 3) == 2);
+        if (options_.partial_restart && !req_.gc && !force_full) {
             target = partial_restart_level();
         }
         if (assumptions_decided_level_ >= 0 &&
@@ -501,38 +499,37 @@ void McsatSolver::process_requests() {
             level_to_assump_idx_.clear();
         }
         backtrack_to(target, false);
-        ++stat_restarts_;
+        ++stats_.restarts;
         if (full_restart) {
             notify_plugins(PluginEvent::SOLVER_RESTART);
         }
     }
 
-    if (req_gc_ && full_restart && trail_.is_at_base_level()) {
-        req_gc_ = false;
+    if (req_.gc && full_restart && trail_.is_at_base_level()) {
+        req_.gc = false;
         for (auto& p : plugins_) {
             p->reduce_db();
         }
     }
 
-    if (req_recache_ && trail_.is_at_base_level()) {
-        req_recache_ = false;
-        if (options_.l2o && (recache_round_ % 2 == 0)) {
-            const bool use_cached = ((recache_round_ / 2) % 3 != 2);
-            auto* na_ptr = static_cast<NaPlugin*>(plugins_[na_plugin_id_].get());
-            const L2OResult lres = l2o_.run(trail_, *na_ptr, use_cached, active_l2o_assumptions_);
+    if (req_.recache && trail_.is_at_base_level()) {
+        req_.recache = false;
+        if (options_.l2o && (req_.recache_round % 2 == 0)) {
+            const bool use_cached = ((req_.recache_round / 2) % 3 != 2);
+            const L2OResult lres = l2o_.run(trail_, *na_plugin_, use_cached, active_l2o_assumptions_);
             if (lres != L2OResult::SKIPPED) {
                 if (lres == L2OResult::SOLUTION_FOUND) {
-                    na_ptr->on_l2o_hints_applied();
+                    na_plugin_->on_l2o_hints_applied();
                 }
                 trail_.clear_extra_cache(/*keep_best=*/true);
             } else {
-                trail_.recache(recache_round_ / 2);
+                trail_.recache(req_.recache_round / 2);
             }
         } else {
-            const uint32_t rp = options_.l2o ? (recache_round_ / 2) : recache_round_;
+            const uint32_t rp = options_.l2o ? (req_.recache_round / 2) : req_.recache_round;
             trail_.recache(rp);
         }
-        ++recache_round_;
+        ++req_.recache_round;
     }
 }
 
@@ -556,7 +553,7 @@ bool McsatSolver::decide_var(VariableId var, bool force_decision) {
         return false;
     }
 
-    ++stat_decisions_;
+    ++stats_.decisions;
     assert(trail_.has_value(var));
     return true;
 }
@@ -668,7 +665,7 @@ bool McsatSolver::decide_one_of(const std::vector<TermId>& lits, TermId decision
         push_internal();
         const bool val = is_pos_term(chosen_lit);
         trail_.add_decision(chosen_var, McsatValue::from_bool(val), kAssertionSourceId);
-        ++stat_decisions_;
+        ++stats_.decisions;
         return true;
     }
 
@@ -688,7 +685,7 @@ uint32_t McsatSolver::compute_backtrack_level(uint32_t conflict_level) const noe
 }
 
 void McsatSolver::add_lemma(const std::vector<TermId>& lemma, TermId decision_bound) {
-    ++stat_lemmas_;
+    ++stats_.lemmas;
 
     std::vector<TermId> unassigned;
     uint32_t top_level = trail_.decision_level_base();
@@ -799,10 +796,9 @@ void McsatSolver::analyze_assumption_conflict(Conflict& conflict, int64_t extra_
                 } else {
                     subst = trail_.get_bool_value(var) ? kTrueTerm : kFalseTerm;
                 }
-                auto* na_ptr = static_cast<NaPlugin*>(plugins_[na_plugin_id_].get());
                 conflict.resolve_propagation(var, subst, reasons,
-                    [na_ptr](TermId tl, TermId pv, TermId sb, std::vector<TermId>& out) {
-                        return na_ptr->eliminate_var_in_root_atom(tl, pv, sb, out);
+                    [na = na_plugin_](TermId tl, TermId pv, TermId sb, std::vector<TermId>& out) {
+                        return na->eliminate_var_in_root_atom(tl, pv, sb, out);
                     });
                 if (conflict.top_level_vars_count() == 0) {
                     conflict.recompute_level_info();
@@ -878,10 +874,9 @@ void McsatSolver::analyze_conflict(uint32_t& restart_resource) {
             assert(src < plugins_.size());
             reason.clear();
             const TermId subst = plugins_[src]->explain_propagation(var, reason);
-            auto* na_ptr = static_cast<NaPlugin*>(plugins_[na_plugin_id_].get());
             conflict.resolve_propagation(var, subst, reason,
-                [na_ptr](TermId tl, TermId pv, TermId sb, std::vector<TermId>& out) {
-                    return na_ptr->eliminate_var_in_root_atom(tl, pv, sb, out);
+                [na = na_plugin_](TermId tl, TermId pv, TermId sb, std::vector<TermId>& out) {
+                    return na->eliminate_var_in_root_atom(tl, pv, sb, out);
                 });
         } else {
             trail_.pop_propagation();
@@ -915,7 +910,7 @@ void McsatSolver::analyze_conflict(uint32_t& restart_resource) {
 bool McsatSolver::check_termination() const noexcept {
     if (term_req_ && term_req_->is_termination_requested()) return true;
     if (options_.resource_limit > 0 &&
-        (stat_conflicts_ + stat_decisions_) >= options_.resource_limit) {
+        (stats_.conflicts + stats_.decisions) >= options_.resource_limit) {
         return true;
     }
     return false;
@@ -943,10 +938,10 @@ void McsatSolver::build_reconstructed_model() {
 }
 
 McsatStatus McsatSolver::solve() {
-    return solve_with_assumptions({});
+    return solve_with_assumptions(std::span<const TermId>{});
 }
 
-McsatStatus McsatSolver::solve_with_assumptions(const std::vector<TermId>& assumptions) {
+McsatStatus McsatSolver::solve_with_assumptions(std::span<const TermId> assumptions) {
     clear_search_state();
     unsat_assumption_indices_.clear();
 
@@ -1012,7 +1007,7 @@ McsatStatus McsatSolver::solve_with_assumptions(const std::vector<TermId>& assum
     luby.reset(options_.restart_interval);
     uint32_t restart_resource = 0;
 
-    uint64_t recache_limit = stat_conflicts_ + (options_.l2o ? 50ULL : 500ULL);
+    uint64_t recache_limit = stats_.conflicts + (options_.l2o ? 50ULL : 500ULL);
     uint32_t recache_round = 0;
     bool run_learning = true;
     size_t assump_cursor = 0;
@@ -1029,11 +1024,11 @@ McsatStatus McsatSolver::solve_with_assumptions(const std::vector<TermId>& assum
         if (trail_.is_consistent() && restart_resource > luby.threshold) {
             restart_resource = 0;
             luby.next();
-            req_restart_ = true;
+            req_.restart = true;
         }
 
-        if (req_restart_ || req_gc_ || req_recache_) {
-            const bool was_restart = req_restart_;
+        if (req_.restart || req_.gc || req_.recache) {
+            const bool was_restart = req_.restart;
             process_requests();
             if (was_restart && assumptions_decided_level_ < 0) {
                 assump_cursor = 0;
@@ -1047,12 +1042,12 @@ McsatStatus McsatSolver::solve_with_assumptions(const std::vector<TermId>& assum
             goto handle_conflict;
         }
 
-        if (trail_.is_at_base_level() && stat_conflicts_ > recache_limit) {
+        if (trail_.is_at_base_level() && stats_.conflicts > recache_limit) {
             ++recache_round;
-            req_recache_ = true;
+            req_.recache = true;
             double lg = std::log10(static_cast<double>(recache_round + 9));
             const double scale = options_.l2o ? 50.0 : 250.0;
-            recache_limit = stat_conflicts_ +
+            recache_limit = stats_.conflicts +
                 static_cast<uint64_t>(static_cast<double>(recache_round) * lg * lg * lg * scale);
             continue;
         }
@@ -1076,7 +1071,7 @@ McsatStatus McsatSolver::solve_with_assumptions(const std::vector<TermId>& assum
                 trail_.add_decision(a.var, McsatValue::from_bool(a.want), kAssertionSourceId);
                 assumptions_decided_level_ = static_cast<int32_t>(trail_.decision_level());
                 level_to_assump_idx_[trail_.decision_level()] = a.orig_idx;
-                ++stat_decisions_;
+                ++stats_.decisions;
                 decided_one = true;
                 break;
             }
@@ -1099,7 +1094,7 @@ McsatStatus McsatSolver::solve_with_assumptions(const std::vector<TermId>& assum
         return status_;
 
     handle_conflict:
-        ++stat_conflicts_;
+        ++stats_.conflicts;
         notify_plugins(PluginEvent::SOLVER_CONFLICT);
 
         if (trail_.is_at_base_level()) {

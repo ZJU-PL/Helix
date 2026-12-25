@@ -4,7 +4,6 @@
 
 #include <cstdint>
 #include <deque>
-#include <unordered_set>
 #include <vector>
 
 namespace helix::mcsat {
@@ -105,7 +104,7 @@ private:
     std::deque<std::vector<Watcher>> watches_;  // indexed by BoolLit (pointer-stable on resize)
     std::vector<ClauseRef> reason_;             // indexed by VariableId
     std::vector<VariableId> propagated_;
-    std::unordered_set<TermId> cnf_converted_;
+    std::vector<uint8_t> cnf_converted_;        // indexed by term_index(pos_term)
 
     uint32_t trail_i_ = 0;
     ClauseRef conflict_clause_ = kNullClause;

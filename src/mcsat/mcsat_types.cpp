@@ -84,76 +84,116 @@ void normalize_lp_value(lp_value_t& v) {
 
 void McsatValue::clear() noexcept {
     if (kind_ == McsatValueKind::LIBPOLY) {
-        lp_value_destruct(&lp_val_);
+        lp_value_destruct(&data_.lp_val);
     }
     kind_ = McsatValueKind::NONE;
-    bool_val_ = false;
-    abstract_val_ = 0;
+    data_.abstract_val = 0;
 }
 
-McsatValue::McsatValue(const McsatValue& o)
-    : kind_(o.kind_), bool_val_(o.bool_val_), abstract_val_(o.abstract_val_) {
-    if (kind_ == McsatValueKind::LIBPOLY) {
-        lp_value_construct_copy(&lp_val_, &o.lp_val_);
+McsatValue::McsatValue(const McsatValue& o) : kind_(o.kind_) {
+    switch (kind_) {
+        case McsatValueKind::NONE:
+            data_.abstract_val = 0;
+            break;
+        case McsatValueKind::BOOL:
+            data_.bool_val = o.data_.bool_val;
+            break;
+        case McsatValueKind::ABSTRACT:
+            data_.abstract_val = o.data_.abstract_val;
+            break;
+        case McsatValueKind::LIBPOLY:
+            lp_value_construct_copy(&data_.lp_val, &o.data_.lp_val);
+            break;
     }
 }
 
-McsatValue::McsatValue(McsatValue&& o) noexcept
-    : kind_(o.kind_), bool_val_(o.bool_val_), abstract_val_(o.abstract_val_) {
-    if (kind_ == McsatValueKind::LIBPOLY) {
-        lp_value_construct_none(&lp_val_);
-        lp_value_swap(&lp_val_, &o.lp_val_);
-        lp_value_destruct(&o.lp_val_);
+McsatValue::McsatValue(McsatValue&& o) noexcept : kind_(o.kind_) {
+    switch (kind_) {
+        case McsatValueKind::NONE:
+            data_.abstract_val = 0;
+            break;
+        case McsatValueKind::BOOL:
+            data_.bool_val = o.data_.bool_val;
+            break;
+        case McsatValueKind::ABSTRACT:
+            data_.abstract_val = o.data_.abstract_val;
+            break;
+        case McsatValueKind::LIBPOLY:
+            lp_value_construct_none(&data_.lp_val);
+            lp_value_swap(&data_.lp_val, &o.data_.lp_val);
+            lp_value_destruct(&o.data_.lp_val);
+            break;
     }
     o.kind_ = McsatValueKind::NONE;
-    o.bool_val_ = false;
-    o.abstract_val_ = 0;
+    o.data_.abstract_val = 0;
 }
 
 McsatValue& McsatValue::operator=(const McsatValue& o) {
     if (this == &o) return *this;
     if (kind_ == McsatValueKind::LIBPOLY && o.kind_ == McsatValueKind::LIBPOLY) {
-        lp_value_assign(&lp_val_, &o.lp_val_);
+        lp_value_assign(&data_.lp_val, &o.data_.lp_val);
         return *this;
     }
     clear();
     kind_ = o.kind_;
-    bool_val_ = o.bool_val_;
-    abstract_val_ = o.abstract_val_;
-    if (kind_ == McsatValueKind::LIBPOLY) {
-        lp_value_construct_copy(&lp_val_, &o.lp_val_);
+    switch (kind_) {
+        case McsatValueKind::NONE:
+            data_.abstract_val = 0;
+            break;
+        case McsatValueKind::BOOL:
+            data_.bool_val = o.data_.bool_val;
+            break;
+        case McsatValueKind::ABSTRACT:
+            data_.abstract_val = o.data_.abstract_val;
+            break;
+        case McsatValueKind::LIBPOLY:
+            lp_value_construct_copy(&data_.lp_val, &o.data_.lp_val);
+            break;
     }
     return *this;
 }
 
 McsatValue& McsatValue::operator=(McsatValue&& o) noexcept {
     if (this == &o) return *this;
+    if (kind_ == McsatValueKind::LIBPOLY && o.kind_ == McsatValueKind::LIBPOLY) {
+        lp_value_swap(&data_.lp_val, &o.data_.lp_val);
+        o.clear();
+        return *this;
+    }
     clear();
     kind_ = o.kind_;
-    bool_val_ = o.bool_val_;
-    abstract_val_ = o.abstract_val_;
-    if (kind_ == McsatValueKind::LIBPOLY) {
-        lp_value_construct_none(&lp_val_);
-        lp_value_swap(&lp_val_, &o.lp_val_);
-        lp_value_destruct(&o.lp_val_);
+    switch (kind_) {
+        case McsatValueKind::NONE:
+            data_.abstract_val = 0;
+            break;
+        case McsatValueKind::BOOL:
+            data_.bool_val = o.data_.bool_val;
+            break;
+        case McsatValueKind::ABSTRACT:
+            data_.abstract_val = o.data_.abstract_val;
+            break;
+        case McsatValueKind::LIBPOLY:
+            lp_value_construct_none(&data_.lp_val);
+            lp_value_swap(&data_.lp_val, &o.data_.lp_val);
+            lp_value_destruct(&o.data_.lp_val);
+            break;
     }
     o.kind_ = McsatValueKind::NONE;
-    o.bool_val_ = false;
-    o.abstract_val_ = 0;
+    o.data_.abstract_val = 0;
     return *this;
 }
 
 McsatValue McsatValue::from_bool(bool b) noexcept {
     McsatValue v;
     v.kind_ = McsatValueKind::BOOL;
-    v.bool_val_ = b;
+    v.data_.bool_val = b;
     return v;
 }
 
 McsatValue McsatValue::from_abstract(int64_t id) noexcept {
     McsatValue v;
     v.kind_ = McsatValueKind::ABSTRACT;
-    v.abstract_val_ = id;
+    v.data_.abstract_val = id;
     return v;
 }
 
@@ -161,8 +201,8 @@ McsatValue McsatValue::from_lp(const lp_value_t& val) {
     McsatValue v;
     if (val.type == LP_VALUE_NONE) return v;
     v.kind_ = McsatValueKind::LIBPOLY;
-    lp_value_construct_copy(&v.lp_val_, &val);
-    normalize_lp_value(v.lp_val_);
+    lp_value_construct_copy(&v.data_.lp_val, &val);
+    normalize_lp_value(v.data_.lp_val);
     return v;
 }
 
@@ -173,7 +213,7 @@ McsatValue McsatValue::from_int(int64_t z) {
 McsatValue McsatValue::from_bigint(const BigInt& z) {
     McsatValue v;
     v.kind_ = McsatValueKind::LIBPOLY;
-    lp_value_construct(&v.lp_val_, LP_VALUE_INTEGER, z.raw());
+    lp_value_construct(&v.data_.lp_val, LP_VALUE_INTEGER, z.raw());
     return v;
 }
 
@@ -185,23 +225,23 @@ McsatValue McsatValue::from_rational(const Rational& r) {
     v.kind_ = McsatValueKind::LIBPOLY;
     lp_rational_t q;
     rational_to_lp_rational(r, q);
-    lp_value_construct(&v.lp_val_, LP_VALUE_RATIONAL, &q);
+    lp_value_construct(&v.data_.lp_val, LP_VALUE_RATIONAL, &q);
     lp_rational_destruct(&q);
     return v;
 }
 
 bool McsatValue::is_rational() const noexcept {
-    return kind_ == McsatValueKind::LIBPOLY && lp_value_is_rational(&lp_val_) != 0;
+    return kind_ == McsatValueKind::LIBPOLY && lp_value_is_rational(&data_.lp_val) != 0;
 }
 
 bool McsatValue::is_integer() const noexcept {
-    return kind_ == McsatValueKind::LIBPOLY && lp_value_is_integer(&lp_val_) != 0;
+    return kind_ == McsatValueKind::LIBPOLY && lp_value_is_integer(&data_.lp_val) != 0;
 }
 
 Rational McsatValue::to_rational() const {
     lp_rational_t q;
     lp_rational_construct(&q);
-    lp_value_get_rational(&lp_val_, &q);
+    lp_value_get_rational(&data_.lp_val, &q);
     Rational r = lp_rational_to_rational(q);
     lp_rational_destruct(&q);
     return r;
@@ -210,7 +250,7 @@ Rational McsatValue::to_rational() const {
 BigInt McsatValue::to_bigint() const {
     lp_integer_t z;
     lp_integer_construct(&z);
-    lp_value_floor(&lp_val_, &z);
+    lp_value_floor(&data_.lp_val, &z);
     BigInt res = lp_integer_to_bigint(z);
     lp_integer_destruct(&z);
     return res;
@@ -220,9 +260,9 @@ bool McsatValue::operator==(const McsatValue& o) const noexcept {
     if (kind_ != o.kind_) return false;
     switch (kind_) {
         case McsatValueKind::NONE: return true;
-        case McsatValueKind::BOOL: return bool_val_ == o.bool_val_;
-        case McsatValueKind::LIBPOLY: return lp_value_cmp(&lp_val_, &o.lp_val_) == 0;
-        case McsatValueKind::ABSTRACT: return abstract_val_ == o.abstract_val_;
+        case McsatValueKind::BOOL: return data_.bool_val == o.data_.bool_val;
+        case McsatValueKind::LIBPOLY: return lp_value_cmp(&data_.lp_val, &o.data_.lp_val) == 0;
+        case McsatValueKind::ABSTRACT: return data_.abstract_val == o.data_.abstract_val;
     }
     return false;
 }
@@ -230,15 +270,15 @@ bool McsatValue::operator==(const McsatValue& o) const noexcept {
 size_t McsatValue::hash() const noexcept {
     switch (kind_) {
         case McsatValueKind::NONE: return 0;
-        case McsatValueKind::BOOL: return bool_val_ ? 0x9e3779b97f4a7c15ULL : 0x517cc1b727220a95ULL;
+        case McsatValueKind::BOOL: return data_.bool_val ? 0x9e3779b97f4a7c15ULL : 0x517cc1b727220a95ULL;
         case McsatValueKind::LIBPOLY: {
             size_t h = 0x2545F4914F6CDD1DULL;
-            hash_combine(h, lp_value_hash(&lp_val_));
+            hash_combine(h, lp_value_hash(&data_.lp_val));
             return h;
         }
         case McsatValueKind::ABSTRACT: {
             size_t h = 0xbf58476d1ce4e5b9ULL;
-            hash_combine(h, static_cast<size_t>(abstract_val_));
+            hash_combine(h, static_cast<size_t>(data_.abstract_val));
             return h;
         }
     }
@@ -248,15 +288,15 @@ size_t McsatValue::hash() const noexcept {
 std::string McsatValue::to_string() const {
     switch (kind_) {
         case McsatValueKind::NONE: return "<none>";
-        case McsatValueKind::BOOL: return bool_val_ ? "true" : "false";
+        case McsatValueKind::BOOL: return data_.bool_val ? "true" : "false";
         case McsatValueKind::LIBPOLY: {
-            char* s = lp_value_to_string(&lp_val_);
+            char* s = lp_value_to_string(&data_.lp_val);
             std::string res = s ? std::string(s) : "<lp>";
             std::free(s);
             return res;
         }
         case McsatValueKind::ABSTRACT:
-            return "@" + std::to_string(abstract_val_);
+            return "@" + std::to_string(data_.abstract_val);
     }
     return "<none>";
 }

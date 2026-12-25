@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mcsat/function_ref.hpp"
 #include "mcsat/mcsat_types.hpp"
 
 #include <cstdint>
@@ -161,7 +162,7 @@ public:
     TermId substitute(TermId t, TermId pos_var, TermId subst);
     // Frontier-aware substitution: stops descending at proper subterms for which `is_frontier_stop` holds.
     TermId substitute_frontier(TermId t, TermId pos_var, TermId subst,
-                               const std::function<bool(TermId)>& is_frontier_stop);
+                               FunctionRef<bool(TermId)> is_frontier_stop);
 
     // Pretty-printing for diagnostics.
     std::string to_string(TermId t) const;
@@ -266,8 +267,18 @@ private:
 
     TermId add_node(TermNode n);
 
+    struct TransparentStringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+        size_t operator()(const std::string& s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+
     std::vector<McsatSortInfo> sorts_;
-    std::unordered_map<std::string, McsatSortId> uninterp_sort_cache_;
+    std::unordered_map<std::string, McsatSortId, TransparentStringHash, std::equal_to<>> uninterp_sort_cache_;
     std::unordered_map<ArraySortKey, McsatSortId, ArraySortKeyHash> array_sort_cache_;
     std::vector<FuncSymbolInfo> funcs_;
 

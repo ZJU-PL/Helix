@@ -230,7 +230,7 @@ void Conflict::recompute_level_info() {
 
 void Conflict::resolve_propagation(VariableId var, TermId substitution,
                                    const std::vector<TermId>& reasons,
-                                   const RootAtomElimFn& root_atom_elim) {
+                                   RootAtomElimFn root_atom_elim) {
     assert(trail_.back() == var);
     assert(trail_.get_assignment_type(var) == AssignmentType::PROPAGATION);
 

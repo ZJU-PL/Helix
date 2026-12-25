@@ -189,30 +189,7 @@ NaFeasibleSetDB::NaFeasibleSetDB() {
     memory_.emplace_back(); // sentinel at index 0
 }
 
-NaFeasibleSetDB::~NaFeasibleSetDB() {
-    clear();
-}
-
-void NaFeasibleSetDB::destroy_entry(Entry& e) noexcept {
-    if (e.feasible_set) {
-        lp_feasibility_set_t* s1 = e.feasible_set;
-        lp_feasibility_set_t* s2 = e.reason_feasible_set;
-        lp_feasibility_set_delete(s1);
-        if (s2 && s2 != s1) {
-            lp_feasibility_set_delete(s2);
-        }
-        e.feasible_set = nullptr;
-        e.reason_feasible_set = nullptr;
-    } else if (e.reason_feasible_set) {
-        lp_feasibility_set_delete(e.reason_feasible_set);
-        e.reason_feasible_set = nullptr;
-    }
-}
-
 void NaFeasibleSetDB::clear() {
-    for (size_t i = 1; i < memory_.size(); ++i) {
-        destroy_entry(memory_[i]);
-    }
     memory_.resize(1);
     var_to_index_.clear();
     updates_.clear();
@@ -220,28 +197,27 @@ void NaFeasibleSetDB::clear() {
 }
 
 uint32_t NaFeasibleSetDB::get_index(VariableId x) const noexcept {
-    auto it = var_to_index_.find(x);
-    return it == var_to_index_.end() ? 0u : it->second;
+    if (x < 0) return 0u;
+    const size_t idx = static_cast<size_t>(x);
+    return (idx < var_to_index_.size()) ? var_to_index_[idx] : 0u;
 }
 
 const lp_feasibility_set_t* NaFeasibleSetDB::get(VariableId x) const noexcept {
     const uint32_t idx = get_index(x);
-    return idx == 0 ? nullptr : memory_[idx].feasible_set;
+    return idx == 0 ? nullptr : memory_[idx].feasible_set();
 }
 
-bool NaFeasibleSetDB::update(VariableId x, lp_feasibility_set_t* new_set, std::vector<int32_t> reasons) {
+bool NaFeasibleSetDB::update(VariableId x, LpFeasibleSetPtr new_set, std::vector<int32_t> reasons) {
     bool feasible = true;
-    lp_feasibility_set_t* intersect = nullptr;
+    LpFeasibleSetPtr intersected;
     const lp_feasibility_set_t* old_set = get(x);
 
     if (old_set != nullptr) {
         assert(!lp_feasibility_set_is_empty(old_set));
         lp_feasibility_set_intersect_status_t status;
-        intersect = lp_feasibility_set_intersect_with_status(old_set, new_set, &status);
+        intersected.reset(lp_feasibility_set_intersect_with_status(old_set, new_set.get(), &status));
         switch (status) {
             case LP_FEASIBILITY_SET_INTERSECT_S1:
-                lp_feasibility_set_delete(intersect);
-                lp_feasibility_set_delete(new_set);
                 return true;
             case LP_FEASIBILITY_SET_INTERSECT_S2:
             case LP_FEASIBILITY_SET_NEW:
@@ -251,8 +227,7 @@ bool NaFeasibleSetDB::update(VariableId x, lp_feasibility_set_t* new_set, std::v
                 break;
         }
     } else {
-        feasible = !lp_feasibility_set_is_empty(new_set);
-        intersect = new_set;
+        feasible = !lp_feasibility_set_is_empty(new_set.get());
     }
 
     const uint32_t prev = get_index(x);
@@ -260,10 +235,15 @@ bool NaFeasibleSetDB::update(VariableId x, lp_feasibility_set_t* new_set, std::v
     Entry e;
     e.prev = prev;
     e.reasons = std::move(reasons);
-    e.feasible_set = intersect;
-    e.reason_feasible_set = new_set;
+    e.reason_feasible_set = std::move(new_set);
+    e.intersected_set = std::move(intersected);
     memory_.push_back(std::move(e));
-    var_to_index_[x] = new_idx;
+    assert(x >= 0);
+    const size_t x_idx = static_cast<size_t>(x);
+    if (x_idx >= var_to_index_.size()) {
+        var_to_index_.resize(x_idx + 1, 0u);
+    }
+    var_to_index_[x_idx] = new_idx;
     updates_.push_back(x);
 
     return feasible;
@@ -290,12 +270,11 @@ void NaFeasibleSetDB::pop() {
         const VariableId x = updates_.back();
         updates_.pop_back();
         const uint32_t cur_idx = static_cast<uint32_t>(memory_.size() - 1);
-        Entry& e = memory_[cur_idx];
-        const uint32_t prev = e.prev;
-        destroy_entry(e);
+        const uint32_t prev = memory_[cur_idx].prev;
         memory_.pop_back();
-        assert(var_to_index_[x] == cur_idx);
-        var_to_index_[x] = prev;
+        assert(x >= 0 && static_cast<size_t>(x) < var_to_index_.size() &&
+               var_to_index_[static_cast<size_t>(x)] == cur_idx);
+        var_to_index_[static_cast<size_t>(x)] = prev;
     }
 }
 
@@ -319,34 +298,30 @@ void NaFeasibleSetDB::quickxplain(const lp_feasibility_set_t* current,
     const size_t mid = begin + (end - begin) / 2;
 
     // Assert first half [begin, mid) and minimize second half [mid, end).
-    lp_feasibility_set_t* feasible_a = lp_feasibility_set_new_copy(current);
+    LpFeasibleSetPtr feasible_a(lp_feasibility_set_new_copy(current));
     for (size_t i = begin; i < mid; ++i) {
         lp_feasibility_set_intersect_status_t st;
-        lp_feasibility_set_t* inter =
-            lp_feasibility_set_intersect_with_status(feasible_a, memory_[indices[i]].reason_feasible_set, &st);
-        lp_feasibility_set_swap(inter, feasible_a);
-        lp_feasibility_set_delete(inter);
+        LpFeasibleSetPtr inter(lp_feasibility_set_intersect_with_status(
+            feasible_a.get(), memory_[indices[i]].reason_feasible_set.get(), &st));
+        feasible_a = std::move(inter);
     }
     const size_t old_out_size = out.size();
-    quickxplain(feasible_a, x_value, indices, mid, end, out);
-    lp_feasibility_set_delete(feasible_a);
+    quickxplain(feasible_a.get(), x_value, indices, mid, end, out);
 
     // Assert minimized second half and minimize first half [begin, mid).
-    lp_feasibility_set_t* feasible_b = lp_feasibility_set_new_copy(current);
+    LpFeasibleSetPtr feasible_b(lp_feasibility_set_new_copy(current));
     for (size_t i = old_out_size; i < out.size(); ++i) {
         lp_feasibility_set_intersect_status_t st;
-        lp_feasibility_set_t* inter =
-            lp_feasibility_set_intersect_with_status(feasible_b, memory_[out[i]].reason_feasible_set, &st);
-        lp_feasibility_set_swap(inter, feasible_b);
-        lp_feasibility_set_delete(inter);
+        LpFeasibleSetPtr inter(lp_feasibility_set_intersect_with_status(
+            feasible_b.get(), memory_[out[i]].reason_feasible_set.get(), &st));
+        feasible_b = std::move(inter);
     }
-    quickxplain(feasible_b, x_value, indices, begin, mid, out);
-    lp_feasibility_set_delete(feasible_b);
+    quickxplain(feasible_b.get(), x_value, indices, begin, mid, out);
 }
 
 void NaFeasibleSetDB::get_conflict_reasons(VariableId x,
                                            const lp_value_t* x_value,
-                                           const PriorityFn& priority_fn,
+                                           PriorityFn priority_fn,
                                            std::vector<int32_t>& out_core,
                                            std::vector<int32_t>& out_lemma_reasons) const {
     std::vector<uint32_t> reason_indices;
@@ -369,10 +344,9 @@ void NaFeasibleSetDB::get_conflict_reasons(VariableId x,
     };
     std::sort(reason_indices.begin(), reason_indices.end(), cmp);
 
-    lp_feasibility_set_t* full = lp_feasibility_set_new_full();
+    LpFeasibleSetPtr full(lp_feasibility_set_new_full());
     std::vector<uint32_t> minimal;
-    quickxplain(full, x_value, reason_indices, 0, reason_indices.size(), minimal);
-    lp_feasibility_set_delete(full);
+    quickxplain(full.get(), x_value, reason_indices, 0, reason_indices.size(), minimal);
 
     std::unordered_set<int32_t> seen_core;
     std::unordered_set<int32_t> seen_lemma;

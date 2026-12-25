@@ -97,11 +97,11 @@ void McsatTermTable::clear() {
 }
 
 McsatSortId McsatTermTable::mk_uninterp_sort(std::string_view name) {
-    std::string key(name);
-    if (auto it = uninterp_sort_cache_.find(key); it != uninterp_sort_cache_.end()) {
+    if (auto it = uninterp_sort_cache_.find(name); it != uninterp_sort_cache_.end()) {
         return it->second;
     }
     McsatSortId id = static_cast<McsatSortId>(sorts_.size());
+    std::string key(name);
     sorts_.push_back(McsatSortInfo{VarType::UNINTERP, key, kNullSort, kNullSort});
     uninterp_sort_cache_.emplace(std::move(key), id);
     return id;
@@ -707,7 +707,7 @@ TermId McsatTermTable::substitute(TermId t, TermId pos_var, TermId subst) {
 }
 
 TermId McsatTermTable::substitute_frontier(TermId t, TermId pos_var, TermId subst,
-                                           const std::function<bool(TermId)>& is_frontier_stop) {
+                                           FunctionRef<bool(TermId)> is_frontier_stop) {
     if (t == kNullTerm || pos_var == kNullTerm || subst == kNullTerm) return t;
     pos_var = unsigned_term(pos_var);
     const TermId root_pos = unsigned_term(t);

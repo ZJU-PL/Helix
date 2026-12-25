@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mcsat/function_ref.hpp"
 #include "mcsat/mcsat_term_table.hpp"
 #include "mcsat/mcsat_types.hpp"
 #include "mcsat/plugin.hpp"
@@ -7,7 +8,6 @@
 #include "mcsat/variable_db.hpp"
 
 #include <cstdint>
-#include <functional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -44,13 +44,13 @@ public:
     void recompute_level_info();
 
     // Optional callback to eliminate `pos_var = subst` inside a ROOT_ATOM literal via CAD projection.
-    using RootAtomElimFn = std::function<bool(TermId true_lit, TermId pos_var, TermId subst,
-                                              std::vector<TermId>& out_true_lits)>;
+    using RootAtomElimFn = FunctionRef<bool(TermId true_lit, TermId pos_var, TermId subst,
+                                            std::vector<TermId>& out_true_lits)>;
 
     // Resolves top propagation `var` using `(and reasons) => (var = substitution)`
     // and pops `var` from the trail.
     void resolve_propagation(VariableId var, TermId substitution, const std::vector<TermId>& reasons,
-                             const RootAtomElimFn& root_atom_elim = {});
+                             RootAtomElimFn root_atom_elim = {});
 
     const std::vector<TermId>& disjuncts() const noexcept { return disjunct_list_; }
     const std::unordered_map<VariableId, uint32_t>& all_vars() const noexcept { return vars_all_; }

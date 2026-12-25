@@ -1,13 +1,10 @@
 #pragma once
 
+#include "mcsat/function_ref.hpp"
+#include "mcsat/lp_raii.hpp"
 #include "mcsat/mcsat_types.hpp"
 
-#include <poly/feasibility_set.h>
-#include <poly/interval.h>
-
 #include <cstdint>
-#include <functional>
-#include <unordered_map>
 #include <vector>
 
 namespace helix::mcsat {
@@ -35,10 +32,10 @@ public:
         uint32_t max_level = 0;
         bool is_root = false;
     };
-    using PriorityFn = std::function<Priority(const std::vector<int32_t>& reasons)>;
+    using PriorityFn = FunctionRef<Priority(const std::vector<int32_t>& reasons)>;
 
     NaFeasibleSetDB();
-    ~NaFeasibleSetDB();
+    ~NaFeasibleSetDB() = default;
 
     NaFeasibleSetDB(const NaFeasibleSetDB&) = delete;
     NaFeasibleSetDB& operator=(const NaFeasibleSetDB&) = delete;
@@ -47,7 +44,7 @@ public:
     const lp_feasibility_set_t* get(VariableId x) const noexcept;
 
     // Takes ownership of `new_set`. Returns true if the intersected set is still non-empty.
-    bool update(VariableId x, lp_feasibility_set_t* new_set, std::vector<int32_t> reasons);
+    bool update(VariableId x, LpFeasibleSetPtr new_set, std::vector<int32_t> reasons);
 
     // Over-approximates feasible set of `x` as a single interval.
     void approximate_value(VariableId x, lp_interval_t* out) const;
@@ -58,7 +55,7 @@ public:
     // are appended to `out_lemma_reasons`.
     void get_conflict_reasons(VariableId x,
                               const lp_value_t* x_value,
-                              const PriorityFn& priority_fn,
+                              PriorityFn priority_fn,
                               std::vector<int32_t>& out_core,
                               std::vector<int32_t>& out_lemma_reasons) const;
 
@@ -70,11 +67,14 @@ private:
     struct Entry {
         uint32_t prev = 0;
         std::vector<int32_t> reasons;
-        lp_feasibility_set_t* feasible_set = nullptr;
-        lp_feasibility_set_t* reason_feasible_set = nullptr;
+        LpFeasibleSetPtr reason_feasible_set;
+        LpFeasibleSetPtr intersected_set; // non-null only when distinct from reason_feasible_set
+
+        const lp_feasibility_set_t* feasible_set() const noexcept {
+            return intersected_set ? intersected_set.get() : reason_feasible_set.get();
+        }
     };
 
-    static void destroy_entry(Entry& e) noexcept;
     uint32_t get_index(VariableId x) const noexcept;
     void quickxplain(const lp_feasibility_set_t* current,
                      const lp_value_t* x_value,
@@ -83,7 +83,7 @@ private:
                      std::vector<uint32_t>& out) const;
 
     std::vector<Entry> memory_; // index 0 is null sentinel
-    std::unordered_map<VariableId, uint32_t> var_to_index_;
+    std::vector<uint32_t> var_to_index_; // indexed by VariableId, 0 = absent
     std::vector<VariableId> updates_;
     std::vector<size_t> scopes_;
 };

@@ -1,11 +1,9 @@
 #include "mcsat/l2o.hpp"
 
+#include "mcsat/lp_raii.hpp"
 #include "mcsat/na_feasible_set_db.hpp"
 
 #include <gmp.h>
-#include <poly/feasibility_set.h>
-#include <poly/interval.h>
-#include <poly/value.h>
 
 #include <algorithm>
 #include <cmath>
@@ -768,8 +766,7 @@ L2OResult L2O::run(Trail& trail,
     std::vector<size_t> flexible_vars;
     flexible_vars.reserve(ctx.vars.size());
 
-    lp_value_t tmp_val;
-    lp_value_construct_none(&tmp_val);
+    LpValue tmp_val;
 
     for (size_t vi = 0; vi < ctx.vars.size(); ++vi) {
         L2OVar& lv = ctx.vars[vi];
@@ -799,7 +796,6 @@ L2OResult L2O::run(Trail& trail,
             if (fs != nullptr) {
                 if (lp_feasibility_set_is_empty(fs) ||
                     (is_int && !feasibility_set_contains_int(fs))) {
-                    lp_value_destruct(&tmp_val);
                     return L2OResult::SKIPPED;
                 }
 
@@ -817,18 +813,17 @@ L2OResult L2O::run(Trail& trail,
                     lv.intervals.push_back(di);
 
                     if (is_int) {
-                        lp_feasibility_set_t* sub = lp_feasibility_set_new_from_interval(I);
-                        if (feasibility_set_contains_int(sub)) {
-                            feasibility_set_pick_int_value(sub, &tmp_val);
-                            double s = std::round(safe_lp_to_double(&tmp_val));
+                        LpFeasibleSetPtr sub(lp_feasibility_set_new_from_interval(I));
+                        if (feasibility_set_contains_int(sub.get())) {
+                            feasibility_set_pick_int_value(sub.get(), tmp_val.ptr());
+                            double s = std::round(safe_lp_to_double(tmp_val.ptr()));
                             if (std::isfinite(s) && std::fabs(s) <= kMaxCoord) {
                                 lv.fs_samples.push_back(s);
                             }
                         }
-                        lp_feasibility_set_delete(sub);
                     } else {
-                        lp_interval_pick_value(I, &tmp_val);
-                        double s = safe_lp_to_double(&tmp_val);
+                        lp_interval_pick_value(I, tmp_val.ptr());
+                        double s = safe_lp_to_double(tmp_val.ptr());
                         if (std::isfinite(s) && std::fabs(s) <= kMaxCoord) {
                             lv.fs_samples.push_back(s);
                         }
@@ -855,11 +850,11 @@ L2OResult L2O::run(Trail& trail,
             if (!seeded) {
                 if (fs != nullptr) {
                     if (is_int) {
-                        feasibility_set_pick_int_value(fs, &tmp_val);
-                        ctx.values[vi] = std::round(safe_lp_to_double(&tmp_val));
+                        feasibility_set_pick_int_value(fs, tmp_val.ptr());
+                        ctx.values[vi] = std::round(safe_lp_to_double(tmp_val.ptr()));
                     } else {
-                        lp_feasibility_set_pick_value(fs, &tmp_val);
-                        ctx.values[vi] = safe_lp_to_double(&tmp_val);
+                        lp_feasibility_set_pick_value(fs, tmp_val.ptr());
+                        ctx.values[vi] = safe_lp_to_double(tmp_val.ptr());
                     }
                 } else {
                     ctx.values[vi] = 0.0;
@@ -871,8 +866,6 @@ L2OResult L2O::run(Trail& trail,
             flexible_vars.push_back(vi);
         }
     }
-
-    lp_value_destruct(&tmp_val);
 
     if (flexible_vars.empty()) {
         return L2OResult::SKIPPED;

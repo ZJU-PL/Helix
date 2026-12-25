@@ -5,7 +5,6 @@
 
 #include <deque>
 #include <functional>
-#include <unordered_map>
 #include <vector>
 
 namespace helix::mcsat {
@@ -54,7 +53,7 @@ private:
     const McsatTermTable& terms_;
     std::vector<TermId> var_to_term_;
     std::vector<VarType> var_types_;
-    std::unordered_map<TermId, VariableId> term_to_var_;
+    std::vector<VariableId> term_to_var_; // indexed by term_index(pos_term), kNullVar if absent
     std::deque<VariableId> reg_queue_;
     NewVarListener listener_;
 };

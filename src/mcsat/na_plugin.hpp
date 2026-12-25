@@ -1,19 +1,11 @@
 #pragma once
 
+#include "mcsat/lp_raii.hpp"
 #include "mcsat/na_feasible_set_db.hpp"
 #include "mcsat/plugin.hpp"
 #include "mcsat/watch_list_manager.hpp"
 
-#include <poly/assignment.h>
-#include <poly/feasibility_set.h>
-#include <poly/interval.h>
-#include <poly/polynomial.h>
-#include <poly/polynomial_context.h>
-#include <poly/variable_db.h>
-#include <poly/variable_order.h>
-
 #include <cstdint>
-#include <unordered_map>
 #include <vector>
 
 namespace helix::mcsat {
@@ -30,8 +22,8 @@ namespace helix::mcsat {
 //   - Root-atom simplification via Thom derivative sign conditions.
 class NaPlugin final : public Plugin {
 public:
-    NaPlugin();
-    ~NaPlugin() override;
+    NaPlugin() = default;
+    ~NaPlugin() override = default;
 
     NaPlugin(const NaPlugin&) = delete;
     NaPlugin& operator=(const NaPlugin&) = delete;
@@ -64,50 +56,35 @@ public:
     uint64_t num_int_conflicts() const noexcept { return stat_int_conflicts_; }
 
     // Exposes LibPoly assignment & current feasible sets for external hints (e.g. L2O).
-    const lp_assignment_t* lp_assignment() const noexcept { return lp_assignment_; }
+    const lp_assignment_t* lp_assignment() const noexcept { return lp_assignment_.get(); }
     const lp_feasibility_set_t* get_feasible_set_for_term(TermId pos_term) const noexcept;
     TermId global_bound_term() const noexcept { return global_bound_term_; }
     void on_l2o_hints_applied() noexcept { restarts_since_l2o_ = 0; }
 
 private:
     struct PolyConstraint {
-        lp_polynomial_t* poly = nullptr;
+        LpPolyPtr poly;
         lp_sign_condition_t sgn = LP_SGN_EQ_0;
         lp_variable_t root_var = lp_variable_null;
         uint32_t root_index = 0;
         bool is_root = false;
-
-        ~PolyConstraint();
-        PolyConstraint() = default;
-        PolyConstraint(const PolyConstraint&) = delete;
-        PolyConstraint& operator=(const PolyConstraint&) = delete;
-        PolyConstraint(PolyConstraint&& o) noexcept;
-        PolyConstraint& operator=(PolyConstraint&& o) noexcept;
     };
 
     struct SpeculatedBound {
-        lp_polynomial_t* poly = nullptr;
+        LpPolyPtr poly;
         lp_sign_condition_t sgn = LP_SGN_GE_0;
-        ~SpeculatedBound() {
-            if (poly) lp_polynomial_delete(poly);
-        }
-        SpeculatedBound() = default;
-        SpeculatedBound(const SpeculatedBound&) = delete;
-        SpeculatedBound& operator=(const SpeculatedBound&) = delete;
-        SpeculatedBound(SpeculatedBound&& o) noexcept : poly(o.poly), sgn(o.sgn) {
-            o.poly = nullptr;
-        }
     };
 
     struct EvalCacheEntry {
         uint32_t timestamp = 0;
+        bool valid = false;
         bool value = false;
     };
 
     struct FeasibleCacheEntry {
         VariableId top_var = kNullVar;
         uint32_t timestamp = 0;
-        lp_feasibility_set_t* set = nullptr;
+        LpFeasibleSetPtr set;
     };
 
     struct ScopeEntry {
@@ -121,16 +98,16 @@ private:
     lp_variable_t find_lp_var(TermId pos_term) const noexcept;
     TermId lp_var_to_term(lp_variable_t v) const noexcept;
 
-    lp_polynomial_t* canonical_poly_to_lp(const CanonicalPoly& p);
+    [[nodiscard]] LpPolyPtr canonical_poly_to_lp(const CanonicalPoly& p);
     CanonicalPoly lp_to_canonical_poly(const lp_polynomial_t* p) const;
 
     bool poly_constraint_is_valid(const PolyConstraint& c) const noexcept;
     bool poly_constraint_is_unit(const PolyConstraint& c) const;
     bool poly_constraint_evaluate(const PolyConstraint& c, bool& out_val) const;
-    lp_feasibility_set_t* poly_constraint_feasible_set(const PolyConstraint& c, bool negated) const;
+    [[nodiscard]] LpFeasibleSetPtr poly_constraint_feasible_set(const PolyConstraint& c, bool negated) const;
 
     void add_poly_constraint(VariableId cstr_var);
-    lp_feasibility_set_t* get_feasible_set(VariableId cstr_var, VariableId top_var, bool negated);
+    [[nodiscard]] LpFeasibleSetPtr get_feasible_set(VariableId cstr_var, VariableId top_var, bool negated);
     bool evaluate_constraint_cached(VariableId cstr_var, bool& out_val, uint32_t& out_level);
 
     void process_fully_assigned_constraint(VariableId cstr_var, TrailToken& prop);
@@ -154,25 +131,32 @@ private:
 
     NaFeasibleSetDB::Priority reason_priority(const std::vector<int32_t>& reasons) const;
 
+    const PolyConstraint* find_constraint(VariableId cstr_var) const noexcept {
+        if (cstr_var < 0) return nullptr;
+        const size_t idx = static_cast<size_t>(cstr_var);
+        return (idx < constraints_.size() && constraints_[idx].poly != nullptr) ? &constraints_[idx]
+                                                                                : nullptr;
+    }
+
     void collect_constraint_vars(TermId t, std::vector<VariableId>& out_vars,
-                                 std::vector<uint32_t>* out_degs = nullptr) const;
+                                 std::vector<uint32_t>* out_degs = nullptr);
     void clear_caches();
 
     PluginContext* ctx_ = nullptr;
 
-    // LibPoly context & dynamic order
-    lp_variable_db_t* lp_var_db_ = nullptr;
-    lp_variable_order_t* lp_var_order_ = nullptr;
-    lp_polynomial_context_t* lp_ctx_ = nullptr;
-    lp_assignment_t* lp_assignment_ = nullptr;
-    lp_interval_assignment_t* lp_interval_assignment_ = nullptr;
+    // LibPoly context & dynamic order (declared first so destroyed last)
+    LpVarDbPtr lp_var_db_;
+    LpVarOrderPtr lp_var_order_;
+    LpPolyCtxPtr lp_ctx_;
+    LpAssignPtr lp_assignment_;
+    LpIntervalAssignPtr lp_interval_assignment_;
     size_t lp_var_order_size_ = 0;
 
-    std::unordered_map<TermId, lp_variable_t> term_to_lp_var_;
-    std::unordered_map<lp_variable_t, TermId> lp_var_to_term_;
+    std::vector<lp_variable_t> term_to_lp_var_; // indexed by term_index(pos_term), lp_variable_null if absent
+    std::vector<TermId> lp_var_to_term_;        // indexed by lp_variable_t, kNullTerm if absent
 
     // Constraints & watches
-    std::unordered_map<VariableId, PolyConstraint> constraints_;
+    std::vector<PolyConstraint> constraints_;   // indexed by VariableId, poly == nullptr if absent
     std::vector<VariableId> all_constraint_vars_;
     std::vector<VariableId> arith_const_vars_;
     WatchListManager wlm_;
@@ -192,11 +176,11 @@ private:
     VariableId conflict_var_int_ = kNullVar;
     VariableId conflict_eval_var_ = kNullVar;
     VariableId conflict_var_assumption_ = kNullVar;
-    lp_value_t conflict_assumption_value_{};
+    LpValue conflict_assumption_value_;
 
-    // Timestamp-keyed caches
-    std::unordered_map<VariableId, EvalCacheEntry> eval_cache_;
-    std::unordered_map<VariableId, FeasibleCacheEntry> fs_cache_[2];
+    // Timestamp-keyed caches (indexed by VariableId)
+    std::vector<EvalCacheEntry> eval_cache_;
+    std::vector<FeasibleCacheEntry> fs_cache_[2];
 
     // Global search bound variable (__mcsat_B) when options.na_bound is enabled.
     TermId global_bound_term_ = kNullTerm;

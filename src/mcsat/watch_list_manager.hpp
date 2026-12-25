@@ -4,7 +4,6 @@
 
 #include <cstdint>
 #include <deque>
-#include <unordered_map>
 #include <vector>
 
 namespace helix::mcsat {
@@ -34,9 +33,10 @@ public:
 private:
     struct Entry {
         ConstraintUnitState state = ConstraintUnitState::UNKNOWN;
+        bool present = false;
         VariableId unit_var = kNullVar;
     };
-    std::unordered_map<VariableId, Entry> map_;
+    std::vector<Entry> entries_; // indexed by VariableId
 };
 
 // 2-watched-variable manager for nonlinear arithmetic constraints.
@@ -44,6 +44,8 @@ private:
 // are watched so the plugin is notified whenever a constraint becomes UNIT or FULLY_ASSIGNED.
 class WatchListManager {
 public:
+    static constexpr uint32_t kNullListRef = 0xFFFFFFFFu;
+
     struct VarList {
         VariableId constraint = kNullVar;
         std::vector<VariableId> vars; // non-empty
@@ -51,10 +53,12 @@ public:
 
     uint32_t new_list(VariableId constraint, std::vector<VariableId> vars);
     bool has_constraint(VariableId constraint) const noexcept {
-        return constraint_to_list_.find(constraint) != constraint_to_list_.end();
+        if (constraint < 0) return false;
+        const size_t idx = static_cast<size_t>(constraint);
+        return idx < constraint_to_list_.size() && constraint_to_list_[idx] != kNullListRef;
     }
     uint32_t get_list_ref(VariableId constraint) const noexcept {
-        return constraint_to_list_.at(constraint);
+        return constraint_to_list_[static_cast<size_t>(constraint)];
     }
     VarList& get_list(uint32_t ref) noexcept { return lists_[ref]; }
     const VarList& get_list(uint32_t ref) const noexcept { return lists_[ref]; }
@@ -66,7 +70,7 @@ public:
 
 private:
     std::vector<VarList> lists_;
-    std::unordered_map<VariableId, uint32_t> constraint_to_list_;
+    std::vector<uint32_t> constraint_to_list_; // indexed by VariableId, kNullListRef if absent
     std::deque<std::vector<uint32_t>> watches_;
 };
 
