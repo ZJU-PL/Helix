@@ -34,6 +34,12 @@ namespace helix {
 namespace opt { class OptContext; }
 namespace chc { class ChcSolver; }
 
+struct RecFunDef {
+    FunctionSymbol* fn = nullptr;
+    std::vector<TermVariable*> params;
+    Term* body = nullptr;
+};
+
 class HelixSolver : public Script {
 public:
     // Self-contained owning constructor (manages its own NullLogger and OptionMap).
@@ -60,6 +66,26 @@ public:
     void declare_fun(std::string_view fun, std::span<Sort* const> param_sorts, Sort* result_sort) override;
     void define_fun(std::string_view fun, std::span<TermVariable* const> params,
                     Sort* result_sort, Term* definition) override;
+    void define_fun_rec(FunctionSymbol* fn, std::span<TermVariable* const> params, Term* body);
+    void define_funs_rec(std::span<const RecFunDef> defs);
+    const std::vector<RecFunDef>& rec_fun_defs() const noexcept { return rec_fun_defs_; }
+    const std::vector<Term*>& rec_fun_axioms() const noexcept { return rec_fun_axioms_; }
+
+    struct FpRuleEntry {
+        Term* term = nullptr;
+        std::string name;
+    };
+    void register_fp_rel(FunctionSymbol* fn);
+    bool is_fp_rel(const FunctionSymbol* fn) const noexcept {
+        return fn && fp_rels_.count(const_cast<FunctionSymbol*>(fn)) != 0;
+    }
+    const std::vector<FunctionSymbol*>& fp_rels_order() const noexcept { return fp_rels_order_; }
+    const std::unordered_set<FunctionSymbol*>& fp_rels() const noexcept { return fp_rels_; }
+    void add_fp_rule(Term* rule, std::string_view name = "");
+    const std::vector<FpRuleEntry>& fp_rules() const noexcept { return fp_rules_; }
+    void record_fp_query(Term* query_term);
+    const std::vector<Term*>& fp_recorded_queries() const noexcept { return fp_recorded_queries_; }
+    LBool fp_query(Term* query_term);
 
     void push(uint32_t levels = 1) override;
     void pop(uint32_t levels = 1) override;
@@ -258,6 +284,7 @@ private:
     bool opt_unsat_core_active_ = false;
     bool opt_unsat_assump_active_ = false;
     bool chc_model_active_ = false;
+    bool last_was_chc_query_ = false;
     bool model_valid_ = false;
     LBool last_result_ = LBool::UNKNOWN;
     ReasonUnknown reason_unknown_ = ReasonUnknown::NONE;
@@ -277,6 +304,17 @@ private:
     std::vector<Term*> last_assumptions_;
     std::unordered_map<Literal, Term*, LiteralHash> assump_lit_to_term_;
     std::vector<std::pair<Term*, Term*>> initial_values_;
+    std::vector<RecFunDef> rec_fun_defs_;
+    std::vector<size_t> rec_fun_def_marks_;
+    std::vector<Term*> rec_fun_axioms_;
+    std::vector<size_t> rec_fun_axiom_marks_;
+    std::vector<FunctionSymbol*> fp_rels_order_;
+    std::unordered_set<FunctionSymbol*> fp_rels_;
+    std::vector<size_t> fp_rel_marks_;
+    std::vector<FpRuleEntry> fp_rules_;
+    std::vector<size_t> fp_rule_marks_;
+    std::vector<Term*> fp_recorded_queries_;
+    std::vector<size_t> fp_query_marks_;
     std::vector<GetValueResult> get_value_impl(std::span<Term* const> terms);
 };
 

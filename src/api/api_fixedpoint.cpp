@@ -1,4 +1,5 @@
 #include "api/api_context.hpp"
+#include "chc/chc_parser.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
@@ -84,260 +85,30 @@ bool param_val_to_uint(const param_val& v, uint64_t& out) {
     return false;
 }
 
-// Split a string into top-level balanced S-expressions (preserving strings, quoted symbols, ignoring comments).
-// Returns false and populates `out_error` on unbalanced parentheses, unterminated literals, or bare tokens.
-bool split_top_level_sexprs(std::string_view text,
-                            std::vector<std::string>& out,
-                            std::string& out_error) {
-    out.clear();
-    const size_t n = text.size();
-    size_t i = 0;
-    while (i < n) {
-        while (i < n && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
-        if (i >= n) break;
-        if (text[i] == ';') {
-            while (i < n && text[i] != '\n') ++i;
-            continue;
-        }
-        if (text[i] != '(') {
-            out_error = std::string("unexpected top-level token starting with '") + text[i] + "'";
-            return false;
-        }
-        size_t start = i;
-        int depth = 0;
-        bool in_str = false;
-        bool in_bar = false;
-        while (i < n) {
-            char c = text[i];
-            if (in_str) {
-                if (c == '"' && i + 1 < n && text[i + 1] == '"') {
-                    i += 2;
-                    continue;
-                }
-                if (c == '"') in_str = false;
-                ++i;
-            } else if (in_bar) {
-                if (c == '|') in_bar = false;
-                ++i;
-            } else if (c == ';') {
-                while (i < n && text[i] != '\n') ++i;
-            } else if (c == '"') {
-                in_str = true;
-                ++i;
-            } else if (c == '|') {
-                in_bar = true;
-                ++i;
-            } else if (c == '(') {
-                ++depth;
-                ++i;
-            } else if (c == ')') {
-                --depth;
-                ++i;
-                if (depth == 0) break;
-            } else {
-                ++i;
-            }
-        }
-        if (in_str) {
-            out_error = "unterminated string literal in fixedpoint input";
-            return false;
-        }
-        if (in_bar) {
-            out_error = "unterminated quoted symbol in fixedpoint input";
-            return false;
-        }
-        if (depth != 0) {
-            out_error = "unbalanced parentheses in fixedpoint input";
-            return false;
-        }
-        out.emplace_back(text.substr(start, i - start));
-    }
-    return true;
-}
-
-// Extract direct child sub-expressions of a parenthesized list `(...)`.
-std::vector<std::string> split_list_elems(std::string_view expr) {
-    if (expr.size() < 2 || expr.front() != '(' || expr.back() != ')') return {};
-    std::string_view inner = expr.substr(1, expr.size() - 2);
-    std::vector<std::string> elems;
-    const size_t n = inner.size();
-    size_t i = 0;
-    while (i < n) {
-        while (i < n && std::isspace(static_cast<unsigned char>(inner[i]))) ++i;
-        if (i >= n) break;
-        if (inner[i] == ';') {
-            while (i < n && inner[i] != '\n') ++i;
-            continue;
-        }
-        size_t start = i;
-        if (inner[i] == '(') {
-            int depth = 0;
-            bool in_str = false;
-            bool in_bar = false;
-            while (i < n) {
-                char c = inner[i];
-                if (in_str) {
-                    if (c == '"' && i + 1 < n && inner[i + 1] == '"') { i += 2; continue; }
-                    if (c == '"') in_str = false;
-                    ++i;
-                } else if (in_bar) {
-                    if (c == '|') in_bar = false;
-                    ++i;
-                } else if (c == ';') {
-                    while (i < n && inner[i] != '\n') ++i;
-                } else if (c == '"') { in_str = true; ++i; }
-                else if (c == '|') { in_bar = true; ++i; }
-                else if (c == '(') { ++depth; ++i; }
-                else if (c == ')') { --depth; ++i; if (depth == 0) break; }
-                else ++i;
-            }
-        } else if (inner[i] == '"') {
-            ++i;
-            while (i < n) {
-                if (inner[i] == '"' && i + 1 < n && inner[i + 1] == '"') { i += 2; continue; }
-                if (inner[i] == '"') { ++i; break; }
-                ++i;
-            }
-        } else if (inner[i] == '|') {
-            ++i;
-            while (i < n && inner[i] != '|') ++i;
-            if (i < n) ++i;
-        } else {
-            while (i < n && !std::isspace(static_cast<unsigned char>(inner[i])) &&
-                   inner[i] != '(' && inner[i] != ')' && inner[i] != ';') {
-                ++i;
-            }
-        }
-        elems.emplace_back(inner.substr(start, i - start));
-    }
-    return elems;
-}
-
-std::string unquote_sym(std::string_view s) {
-    if (s.size() >= 2 && s.front() == '|' && s.back() == '|') {
-        return std::string(s.substr(1, s.size() - 2));
-    }
-    return std::string(s);
-}
-
-// Parse standard `(set-logic HORN)` or Fixedpoint `(declare-rel)`/`(declare-var)`/`(rule)`/`(query)` script.
+// Parse standard `(set-logic HORN)` or Fixedpoint `(declare-rel)`/`(declare-var)`/`(rule)`/`(query)`
+// script directly through the native SMTLIB2Parser.
 bool import_fixedpoint_content(context* ctx,
                                chc::ChcSolver* solver,
                                const std::string& content,
                                std::vector<Term*>& out_queries) {
     out_queries.clear();
 
-    std::vector<std::string> sexprs;
-    std::string split_err;
-    if (!split_top_level_sexprs(content, sexprs, split_err)) {
-        ctx->set_error(HELIX_PARSER_ERROR, split_err);
-        return false;
-    }
-    std::vector<std::pair<std::string, std::string>> decl_vars; // (name, sort_str)
-    std::vector<std::string> rel_names;
-    std::unordered_map<std::string, std::vector<std::string>> rel_sorts;
-    std::vector<std::pair<std::string, std::string>> rule_tags; // (tag_name, rule_name)
-    std::vector<std::string> query_tags;
-    std::ostringstream smt_buf;
-    size_t rule_idx = 0;
-    size_t query_idx = 0;
-
-    auto wrap_vars = [&](const std::string& quant, const std::string& body) -> std::string {
-        if (decl_vars.empty()) return body;
-        std::ostringstream os;
-        os << "(" << quant << " (";
-        for (size_t i = 0; i < decl_vars.size(); ++i) {
-            if (i > 0) os << " ";
-            os << "(" << decl_vars[i].first << " " << decl_vars[i].second << ")";
-        }
-        os << ") " << body << ")";
-        return os.str();
-    };
-
-    for (const std::string& se : sexprs) {
-        auto elems = split_list_elems(se);
-        if (elems.empty()) continue;
-        const std::string& cmd = elems[0];
-
-        if (cmd == "check-sat" || cmd == "get-model" || cmd == "get-value" ||
-            cmd == "get-proof" || cmd == "get-unsat-core" || cmd == "exit" ||
-            cmd == "set-logic" || cmd == "set-info" || cmd == "set-option") {
-            continue;
-        }
-        if (cmd == "declare-rel" && elems.size() >= 3) {
-            std::string rn = unquote_sym(elems[1]);
-            rel_names.push_back(rn);
-            rel_sorts[rn] = split_list_elems(elems[2]);
-            smt_buf << "(declare-fun " << elems[1] << " " << elems[2] << " Bool)\n";
-            continue;
-        }
-        if (cmd == "declare-var" && elems.size() >= 3) {
-            decl_vars.emplace_back(elems[1], elems[2]);
-            continue;
-        }
-        if (cmd == "rule" && elems.size() >= 2) {
-            std::string tag = "@__helix_fp_rule_" + std::to_string(rule_idx++);
-            std::string rname = (elems.size() >= 3) ? unquote_sym(elems[2]) : "";
-            rule_tags.emplace_back(tag, rname);
-            smt_buf << "(assert (! " << wrap_vars("forall", elems[1]) << " :named " << tag << "))\n";
-            continue;
-        }
-        if (cmd == "query" && elems.size() >= 2) {
-            std::string tag = "@__helix_fp_query_" + std::to_string(query_idx++);
-            query_tags.push_back(tag);
-            std::string qbody = elems[1];
-            auto sit = rel_sorts.find(unquote_sym(qbody));
-            if (sit != rel_sorts.end() && !sit->second.empty()) {
-                std::ostringstream qos;
-                qos << "(exists (";
-                for (size_t qi = 0; qi < sit->second.size(); ++qi) {
-                    if (qi > 0) qos << " ";
-                    qos << "(@__fpq_" << qi << " " << sit->second[qi] << ")";
-                }
-                qos << ") (" << qbody;
-                for (size_t qi = 0; qi < sit->second.size(); ++qi) {
-                    qos << " @__fpq_" << qi;
-                }
-                qos << "))";
-                qbody = qos.str();
-            } else {
-                qbody = wrap_vars("exists", qbody);
-            }
-            smt_buf << "(assert (! " << qbody << " :named " << tag << "))\n";
-            continue;
-        }
-        smt_buf << se << "\n";
-    }
-
-    // Collect names declared by the script itself so pre-seeding `tmp` from `ctx`
-    // never collides with repeated `(declare-rel)` / `(declare-fun)` on the same Context.
+    // Collect names declared by the script itself using the native Lexer so pre-seeding `tmp`
+    // from `ctx` never collides with repeated `(declare-rel)` / `(declare-fun)` on the same Context.
     std::unordered_set<std::string> script_decl_funs;
     std::unordered_set<std::string> script_decl_sorts;
-    for (const std::string& se : sexprs) {
-        auto elems = split_list_elems(se);
-        if (elems.size() < 2) continue;
-        const std::string& cmd = elems[0];
-        if (cmd == "declare-rel" || cmd == "declare-fun" || cmd == "declare-const" ||
-            cmd == "define-fun" || cmd == "define-fun-rec") {
-            script_decl_funs.insert(unquote_sym(elems[1]));
-        } else if (cmd == "declare-sort" || cmd == "define-sort" || cmd == "declare-datatype") {
-            script_decl_sorts.insert(unquote_sym(elems[1]));
-        } else if (cmd == "declare-datatypes" && elems.size() >= 2) {
-            for (const std::string& dt_decl : split_list_elems(elems[1])) {
-                auto parts = split_list_elems(dt_decl);
-                if (!parts.empty()) script_decl_sorts.insert(unquote_sym(parts[0]));
-            }
-        }
-    }
+    SMTLIB2Parser::collect_top_level_decl_names(content, script_decl_funs, script_decl_sorts);
 
     HelixSolver tmp;
     tmp.set_option(":print-success", false);
     tmp.set_option(":continue-on-error", false);
     tmp.set_option(":produce-assertions", true);
+    tmp.set_option(":strict-logic-check", false);
     tmp.theory().set_logic(Logics::all_logic());
 
     // Pre-seed tmp only with ctx declarations not re-declared by the script itself.
     translator tr_in(ctx->theory(), tmp.theory());
+    std::unordered_set<std::string> preseeded_dts;
     for (const auto& e : ctx->theory().declared_sorts()) {
         SortSymbol* cs = e.value;
         if (!cs || cs->is_internal()) continue;
@@ -349,6 +120,7 @@ bool import_fixedpoint_content(context* ctx,
                 std::vector<Sort*> dummy_args(cs->num_params(), ctx->theory().int_sort());
                 (void)tr_in.translate_sort(ctx->theory().get_sort(cs, {}, dummy_args));
             }
+            preseeded_dts.emplace(cs->name());
         } else if (!tmp.theory().lookup_sort_symbol(cs->name())) {
             tmp.theory().declare_sort(cs->name(), cs->num_params());
         }
@@ -362,15 +134,40 @@ bool import_fixedpoint_content(context* ctx,
         (void)tr_in.translate_fun(cf);
     }
 
-    std::string script = smt_buf.str();
-    if (!script.empty()) {
-        std::istringstream iss(script);
-        std::ostringstream sink;
-        SMTLIB2Parser parser(tmp, tmp.options(), sink);
-        try {
-            parser.parse_stream(iss);
-        } catch (const std::exception& ex) {
-            ctx->set_error(HELIX_PARSER_ERROR, ex.what());
+    std::ostringstream sink;
+    SMTLIB2Parser parser(tmp, tmp.options(), sink);
+    parser.set_ignore_check(true);
+    parser.set_preseeded_datatypes(&preseeded_dts);
+    int rc = parser.parse_string(content, "<fixedpoint-string>");
+    if (rc != 0) {
+        std::string err = sink.str();
+        while (!err.empty() && (err.back() == '\n' || err.back() == '\r')) err.pop_back();
+        ctx->set_error(HELIX_PARSER_ERROR, err.empty() ? "fixedpoint parse error" : err);
+        return false;
+    }
+
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> rec_ax_set(
+        tmp.rec_fun_axioms().begin(), tmp.rec_fun_axioms().end());
+    std::vector<Term*> extra_axioms;
+    for (Term* ta : tmp.get_assertions()) {
+        if (ta && !rec_ax_set.count(ta)) extra_axioms.push_back(ta);
+    }
+
+    std::unordered_set<FunctionSymbol*> rec_fun_set;
+    for (const RecFunDef& d : tmp.rec_fun_defs()) {
+        if (d.fn) rec_fun_set.insert(d.fn);
+    }
+
+    chc::RecFunLowerResult lowered;
+    const bool has_rec = !tmp.rec_fun_defs().empty();
+    if (has_rec) {
+        lowered = chc::ChcParser::lower_rec_funs_for_fixedpoint(
+            tmp.theory(), tmp.fp_rels(), tmp.rec_fun_defs(),
+            tmp.fp_rules(), extra_axioms, tmp.fp_recorded_queries());
+        if (!lowered.ok) {
+            ctx->set_error(HELIX_PARSER_ERROR,
+                           lowered.error.empty() ? "failed to relationalize recursive functions"
+                                                 : lowered.error);
             return false;
         }
     }
@@ -393,6 +190,7 @@ bool import_fixedpoint_content(context* ctx,
             tf->is_constructor() || tf->is_selector() || tf->is_tester()) {
             continue;
         }
+        if (rec_fun_set.count(tf)) continue;
         std::vector<Sort*> c_params;
         c_params.reserve(tf->num_params());
         for (Sort* ps : tf->param_sorts()) c_params.push_back(tr_out.translate_sort(ps));
@@ -414,48 +212,78 @@ bool import_fixedpoint_content(context* ctx,
             }
         }
     }
+    if (has_rec) {
+        for (FunctionSymbol* ir : lowered.internal_rels) {
+            if (!ir) continue;
+            std::vector<Sort*> c_params;
+            c_params.reserve(ir->num_params());
+            for (Sort* ps : ir->param_sorts()) c_params.push_back(tr_out.translate_sort(ps));
+            FunctionSymbol* cir = ctx->theory().get_or_create_fresh_aux_fun(
+                ir->name(), c_params, ctx->theory().bool_sort(),
+                FunctionSymbol::INTERNAL | FunctionSymbol::UNINTERPRETEDINTERNAL);
+            tr_out.bind_fun(ir, cir);
+        }
+    }
     tr_out.clone_declarations();
 
     // Register relations explicitly declared via `(declare-rel ...)` or Bool-returning uninterpreted funs
-    std::unordered_set<std::string> explicit_rels(rel_names.begin(), rel_names.end());
-    for (FunctionSymbol* tf : tmp.theory().all_declared_funs_order()) {
-        if (!tf || !tf->is_uninterpreted() || tf->is_defined() || tf->is_intern()) continue;
-        if (!tf->return_sort()->is_bool_sort()) continue;
-        if (explicit_rels.count(std::string(tf->name())) || rel_names.empty()) {
+    if (!tmp.fp_rels_order().empty()) {
+        for (FunctionSymbol* tf : tmp.fp_rels_order()) {
+            if (!tf || rec_fun_set.count(tf)) continue;
+            FunctionSymbol* cf = tr_out.translate_fun(tf);
+            if (cf) solver->register_relation(cf);
+        }
+    } else {
+        for (FunctionSymbol* tf : tmp.theory().all_declared_funs_order()) {
+            if (!tf || !tf->is_uninterpreted() || tf->is_defined() || tf->is_intern()) continue;
+            if (rec_fun_set.count(tf)) continue;
+            if (!tf->return_sort()->is_bool_sort()) continue;
             FunctionSymbol* cf = tr_out.translate_fun(tf);
             if (cf) solver->register_relation(cf);
         }
     }
 
-    // Resolve tagged rules & queries via HelixSolver::lookup_named_term (since assert_term strips :named
-    // from get_assertions() and records named formulas in the named table).
-    std::unordered_set<Term*, TermPtrHash, TermPtrEq> handled_bare;
-    for (const auto& [tag, rname] : rule_tags) {
-        if (Term* t = tmp.lookup_named_term(tag)) {
-            Term* bare = strip_annotations(t);
-            handled_bare.insert(bare);
-            if (Term* ct = tr_out.translate_term(bare)) {
-                solver->add_rule(ct, rname);
+    if (has_rec) {
+        for (FunctionSymbol* ir : lowered.internal_rels) {
+            if (FunctionSymbol* cir = tr_out.translate_fun(ir)) {
+                solver->register_relation(cir);
             }
         }
-    }
-    for (const std::string& tag : query_tags) {
-        if (Term* t = tmp.lookup_named_term(tag)) {
-            Term* bare = strip_annotations(t);
-            handled_bare.insert(bare);
-            if (Term* ct = tr_out.translate_term(bare)) {
+        for (Term* dc : lowered.def_clauses) {
+            if (Term* ct = tr_out.translate_term(strip_annotations(dc))) {
+                solver->add_rule(ct, "");
+            }
+        }
+        for (size_t i = 0; i < lowered.rules.size(); ++i) {
+            if (Term* ct = tr_out.translate_term(strip_annotations(lowered.rules[i]))) {
+                solver->add_rule(ct, lowered.rule_names[i]);
+            }
+        }
+        for (Term* ax : lowered.axioms) {
+            if (Term* ct = tr_out.translate_term(strip_annotations(ax))) {
+                solver->assert_axiom(ct);
+            }
+        }
+        for (Term* q : lowered.queries) {
+            if (Term* ct = tr_out.translate_term(strip_annotations(q))) {
                 out_queries.push_back(ct);
             }
         }
-    }
-
-    // Any remaining untagged assertions (e.g., standard `(set-logic HORN)` `(assert ...)`) go as axioms
-    for (Term* ta : tmp.get_assertions()) {
-        if (!ta) continue;
-        Term* bare = strip_annotations(ta);
-        if (handled_bare.count(bare)) continue;
-        if (Term* ct = tr_out.translate_term(bare)) {
-            solver->assert_axiom(ct);
+    } else {
+        for (const auto& re : tmp.fp_rules()) {
+            if (Term* ct = tr_out.translate_term(strip_annotations(re.term))) {
+                solver->add_rule(ct, re.name);
+            }
+        }
+        for (Term* q : tmp.fp_recorded_queries()) {
+            if (Term* ct = tr_out.translate_term(strip_annotations(q))) {
+                out_queries.push_back(ct);
+            }
+        }
+        for (Term* ta : extra_axioms) {
+            if (Term* ct = tr_out.translate_term(strip_annotations(ta))) {
+                solver->assert_axiom(ct);
+            }
         }
     }
 

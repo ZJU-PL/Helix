@@ -1,4 +1,5 @@
 #include "smtlib2/helix_solver.hpp"
+#include "chc/chc_parser.hpp"
 #include "chc/chc_solver.hpp"
 #include "convert/core_preproc.hpp"
 #include "convert/lambda_lift.hpp"
@@ -175,6 +176,7 @@ void HelixSolver::init_engine() {
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    last_was_chc_query_ = false;
     attach_on_clause_to_engine();
 }
 
@@ -276,6 +278,21 @@ void HelixSolver::replay_chc_deferred_to_clausifier() {
             engine_->push();
             clausifier_->push();
             bv_theory_->push();
+        }
+    }
+    if (!rec_fun_defs_.empty()) {
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> already(
+            saved_assertions.begin(), saved_assertions.end());
+        for (const RecFunDef& d : rec_fun_defs_) {
+            if (!d.fn || !d.body) continue;
+            std::vector<Term*> args(d.params.begin(), d.params.end());
+            Term* lhs = args.empty() ? theory_.term(d.fn) : theory_.term(d.fn, args);
+            Term* eq = theory_.mk_eq(lhs, d.body);
+            Term* ax = d.params.empty() ? eq : static_cast<Term*>(theory_.forall(d.params, eq));
+            if (already.insert(ax).second) {
+                const SourceAnnotation* src = engine_->own_annotation<SourceAnnotation>("", ax);
+                clausifier_->add_formula(ax, src);
+            }
         }
     }
 }
@@ -496,6 +513,180 @@ void HelixSolver::define_fun(std::string_view fun, std::span<TermVariable* const
     theory_.define_fun(fun, params, result_sort, definition);
 }
 
+void HelixSolver::define_fun_rec(FunctionSymbol* fn, std::span<TermVariable* const> params, Term* body) {
+    ensure_logic();
+    if (!fn || !body) throw SMTLIBException("Invalid define-fun-rec definition");
+    if (options_.strict_logic_check()) {
+        theory_.validate_term_for_logic(body);
+    }
+    if (theory_.is_ira() && fn->return_sort()->real_sort()->is_real_sort() &&
+        body->sort()->real_sort()->is_int_sort()) {
+        body = theory_.promote_to_real(body);
+    }
+    std::vector<Term*> args(params.begin(), params.end());
+    Term* lhs = args.empty() ? theory_.term(fn) : theory_.term(fn, args);
+    Term* eq = theory_.mk_eq(lhs, body);
+    rec_fun_defs_.push_back(RecFunDef{fn, std::vector<TermVariable*>(params.begin(), params.end()), body});
+    if (!can_use_chc()) {
+        Term* ax = params.empty() ? eq : static_cast<Term*>(theory_.forall(params, eq));
+        assert_term(ax);
+        rec_fun_axioms_.push_back(ax);
+    } else {
+        chc_model_active_ = false;
+        model_valid_ = false;
+        last_result_ = LBool::UNKNOWN;
+        last_was_chc_query_ = false;
+    }
+}
+
+void HelixSolver::define_funs_rec(std::span<const RecFunDef> defs) {
+    for (const RecFunDef& d : defs) {
+        define_fun_rec(d.fn, d.params, d.body);
+    }
+}
+
+void HelixSolver::register_fp_rel(FunctionSymbol* fn) {
+    ensure_logic();
+    if (!fn) return;
+    if (fp_rels_.insert(fn).second) {
+        fp_rels_order_.push_back(fn);
+    }
+}
+
+void HelixSolver::add_fp_rule(Term* rule, std::string_view name) {
+    ensure_logic();
+    if (!rule || !rule->sort()->is_bool_sort()) {
+        throw SMTLIBException("Fixedpoint rule must have sort Bool");
+    }
+    if (options_.strict_logic_check()) {
+        theory_.validate_term_for_logic(rule);
+    }
+    fp_rules_.push_back(FpRuleEntry{rule, std::string(name)});
+    chc_model_active_ = false;
+    model_valid_ = false;
+    last_result_ = LBool::UNKNOWN;
+    last_was_chc_query_ = false;
+}
+
+void HelixSolver::record_fp_query(Term* query_term) {
+    if (!query_term) return;
+    fp_recorded_queries_.push_back(query_term);
+}
+
+LBool HelixSolver::fp_query(Term* query_term) {
+    stats_.inc(sid_.check_sat_calls);
+    auto wt = stats_.scope_timer(sid_.time_total);
+    auto ct = stats_.scope_timer(sid_.cpu_time);
+    ensure_logic();
+    if (query_term && !query_term->sort()->is_bool_sort()) {
+        throw SMTLIBException("Fixedpoint query must have sort Bool");
+    }
+
+    model_.reset();
+    model_valid_ = false;
+    bv_model_active_ = false;
+    dl_model_active_ = false;
+    dl_unsat_assump_active_ = false;
+    ef_model_active_ = false;
+    mcsat_model_active_ = false;
+    mcsat_unsat_assump_active_ = false;
+    nia_bv_model_active_ = false;
+    bv_quant_model_active_ = false;
+    opt_model_active_ = false;
+    opt_unsat_core_active_ = false;
+    opt_unsat_assump_active_ = false;
+    chc_model_active_ = false;
+    last_was_chc_query_ = true;
+    reason_unknown_ = ReasonUnknown::NONE;
+
+    timeout_.reset_cancel();
+    timeout_.set_timeout_ms(options_.timeout_ms());
+
+    if (!chc_solver_) {
+        chc_solver_ = std::make_unique<chc::ChcSolver>(theory_);
+    }
+    chc_solver_->params() = chc::ChcParams::from_option_map(options_);
+
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> rec_ax_set(
+        rec_fun_axioms_.begin(), rec_fun_axioms_.end());
+    auto mentions_fp_rel = [&](const Term* root) -> bool {
+        if (!root || fp_rels_.empty()) return false;
+        std::unordered_set<const Term*> vis;
+        std::vector<const Term*> stk{root};
+        while (!stk.empty()) {
+            const Term* t = stk.back();
+            stk.pop_back();
+            if (!t || !vis.insert(t).second) continue;
+            if (t->is_application()) {
+                if (fp_rels_.count(t->as_app()->function())) return true;
+                for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+            } else if (t->is_let()) {
+                for (Term* v : t->as_let()->values()) stk.push_back(v);
+                stk.push_back(t->as_let()->subterm());
+            } else if (t->is_quantified()) {
+                stk.push_back(t->as_quant()->subformula());
+            } else if (t->is_annotated()) {
+                stk.push_back(t->as_annot()->subterm());
+            } else if (t->is_lambda()) {
+                stk.push_back(t->as_lambda()->subterm());
+            } else if (t->is_match()) {
+                stk.push_back(t->as_match()->data_term());
+                for (const auto& mc : t->as_match()->cases()) stk.push_back(mc.body);
+            }
+        }
+        return false;
+    };
+    std::vector<Term*> all_assertions;
+    all_assertions.reserve(fp_rules_.size() + assertions_.size() + 1);
+    for (const auto& re : fp_rules_) all_assertions.push_back(re.term);
+    for (Term* a : assertions_) {
+        if (!a || rec_ax_set.count(a)) continue;
+        if (fp_rules_.empty() || mentions_fp_rel(a)) {
+            all_assertions.push_back(a);
+        }
+    }
+    if (query_term) {
+        std::vector<TermVariable*> fvs;
+        chc::collect_free_vars_ordered(query_term, fvs);
+        Term* q_clause = theory_.mk_implies(query_term, theory_.false_term());
+        if (!fvs.empty()) q_clause = theory_.forall(fvs, q_clause);
+        all_assertions.push_back(q_clause);
+    }
+
+    chc::ChcParseResult pr = chc::ChcParser::parse_assertions(
+        theory_, all_assertions, fp_rels_, rec_fun_defs_);
+    if (!pr.ok || !pr.problem) {
+        options_.logger().debug("Fixedpoint query parse failed: " + pr.error);
+        last_result_ = LBool::UNKNOWN;
+        reason_unknown_ = ReasonUnknown::INCOMPLETE;
+        return record_check_sat_result(LBool::UNKNOWN);
+    }
+
+    chc::ChcSolveResult cr;
+    {
+        auto st = stats_.scope_state(sid_.st_chc);
+        auto tm = stats_.scope_timer(sid_.time_chc);
+        cr = chc_solver_->solve_problem(*pr.problem, &timeout_);
+    }
+    if (cr.status == LBool::SAT) {
+        // CHC SAT => invariants exist => query unreachable => Fixedpoint UNSAT
+        last_result_ = LBool::SAT;
+        chc_model_active_ = true;
+        model_valid_ = true;
+        return record_check_sat_result(LBool::UNSAT);
+    }
+    if (cr.status == LBool::UNSAT) {
+        // CHC UNSAT => counterexample exists => query reachable => Fixedpoint SAT
+        last_result_ = LBool::UNSAT;
+        return record_check_sat_result(LBool::SAT);
+    }
+    last_result_ = LBool::UNKNOWN;
+    if (timeout_.is_cancelled()) reason_unknown_ = ReasonUnknown::CANCELLED;
+    else if (timeout_.is_termination_requested()) reason_unknown_ = ReasonUnknown::TIMEOUT;
+    else reason_unknown_ = ReasonUnknown::INCOMPLETE;
+    return record_check_sat_result(LBool::UNKNOWN);
+}
+
 void HelixSolver::register_named_term(std::string_view name, Term* term) {
     std::string key(name);
     named_terms_[key] = term;
@@ -555,6 +746,11 @@ void HelixSolver::push(uint32_t levels) {
         assertion_marks_.push_back(assertions_.size());
         named_assertion_marks_.push_back(named_assertions_.size());
         named_term_marks_.push_back(named_term_order_.size());
+        rec_fun_def_marks_.push_back(rec_fun_defs_.size());
+        rec_fun_axiom_marks_.push_back(rec_fun_axioms_.size());
+        fp_rel_marks_.push_back(fp_rels_order_.size());
+        fp_rule_marks_.push_back(fp_rules_.size());
+        fp_query_marks_.push_back(fp_recorded_queries_.size());
         ++stack_level_;
     }
     model_valid_ = false;
@@ -575,6 +771,7 @@ void HelixSolver::push(uint32_t levels) {
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    last_was_chc_query_ = false;
     last_result_ = LBool::UNKNOWN;
 }
 
@@ -608,6 +805,25 @@ void HelixSolver::pop(uint32_t levels) {
             }
             named_term_order_.pop_back();
         }
+        size_t rdm = rec_fun_def_marks_.back();
+        rec_fun_def_marks_.pop_back();
+        if (!options_.global_declarations()) {
+            rec_fun_defs_.resize(rdm);
+        }
+        rec_fun_axioms_.resize(rec_fun_axiom_marks_.back());
+        rec_fun_axiom_marks_.pop_back();
+        size_t frm = fp_rel_marks_.back();
+        fp_rel_marks_.pop_back();
+        if (!options_.global_declarations()) {
+            while (fp_rels_order_.size() > frm) {
+                fp_rels_.erase(fp_rels_order_.back());
+                fp_rels_order_.pop_back();
+            }
+        }
+        fp_rules_.resize(fp_rule_marks_.back());
+        fp_rule_marks_.pop_back();
+        fp_recorded_queries_.resize(fp_query_marks_.back());
+        fp_query_marks_.pop_back();
     }
     model_valid_ = false;
     bv_model_active_ = false;
@@ -627,6 +843,7 @@ void HelixSolver::pop(uint32_t levels) {
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    last_was_chc_query_ = false;
     last_result_ = LBool::UNKNOWN;
 }
 
@@ -680,6 +897,7 @@ LBool HelixSolver::assert_term(Term* term) {
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    last_was_chc_query_ = false;
     last_result_ = LBool::UNKNOWN;
     if (theory_.logic().name() == "QF_FF") {
         return LBool::UNKNOWN;
@@ -753,6 +971,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    last_was_chc_query_ = false;
     reason_unknown_ = ReasonUnknown::NONE;
     engine_->clear_assumptions();
     assump_lit_to_term_.clear();
@@ -771,38 +990,55 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         if (has_assumptions && !assumptions.empty()) {
             all_a.insert(all_a.end(), assumptions.begin(), assumptions.end());
         }
-        chc::ChcSolveResult cr;
-        {
-            auto st = stats_.scope_state(sid_.st_chc);
-            auto tm = stats_.scope_timer(sid_.time_chc);
-            cr = chc_solver_->solve_assertions(all_a, &timeout_);
-        }
-        if (cr.status == LBool::SAT) {
-            last_result_ = LBool::SAT;
-            chc_model_active_ = true;
-            model_valid_ = true;
-            return LBool::SAT;
-        }
-        if (cr.status == LBool::UNSAT) {
-            last_result_ = LBool::UNSAT;
-            return LBool::UNSAT;
-        }
-        options_.logger().debug("CHC returned unknown: " + cr.reason_unknown +
-                                " (refinements=" + std::to_string(cr.stats.cegar_refinements) +
-                                ", preds=" + std::to_string(cr.stats.cegar_preds) +
-                                ", spacer_lemmas=" + std::to_string(cr.stats.spacer_lemmas) + ")");
-        // Fall through to CDCL(T) when input isn't relational Horn clauses (parse error,
-        // quantified background constraints, or zero relation symbols); otherwise return UNKNOWN.
-        const bool no_rels = chc_solver_->last_problem() && chc_solver_->last_problem()->rels.empty();
-        if (!no_rels &&
-            cr.reason_unknown.find("Non-Horn") == std::string::npos &&
-            cr.reason_unknown.find("parse-error") == std::string::npos &&
-            cr.reason_unknown.find("quantified-constraint") == std::string::npos) {
-            last_result_ = LBool::UNKNOWN;
-            if (timeout_.is_cancelled()) reason_unknown_ = ReasonUnknown::CANCELLED;
-            else if (timeout_.is_termination_requested()) reason_unknown_ = ReasonUnknown::TIMEOUT;
-            else reason_unknown_ = ReasonUnknown::INCOMPLETE;
-            return LBool::UNKNOWN;
+        chc::ChcParseResult pr = chc::ChcParser::parse_assertions(
+            theory_, all_a, {}, rec_fun_defs_);
+        if (!pr.ok || !pr.problem) {
+            options_.logger().debug("CHC parse failed: " + pr.error);
+            if (!rec_fun_defs_.empty()) {
+                last_result_ = LBool::UNKNOWN;
+                reason_unknown_ = ReasonUnknown::INCOMPLETE;
+                last_was_chc_query_ = true;
+                return LBool::UNKNOWN;
+            }
+        } else {
+            chc::ChcSolveResult cr;
+            {
+                auto st = stats_.scope_state(sid_.st_chc);
+                auto tm = stats_.scope_timer(sid_.time_chc);
+                cr = chc_solver_->solve_problem(*pr.problem, &timeout_);
+            }
+            if (cr.status == LBool::SAT) {
+                last_result_ = LBool::SAT;
+                chc_model_active_ = true;
+                last_was_chc_query_ = true;
+                model_valid_ = true;
+                return LBool::SAT;
+            }
+            if (cr.status == LBool::UNSAT) {
+                last_result_ = LBool::UNSAT;
+                last_was_chc_query_ = true;
+                return LBool::UNSAT;
+            }
+            options_.logger().debug("CHC returned unknown: " + cr.reason_unknown +
+                                    " (refinements=" + std::to_string(cr.stats.cegar_refinements) +
+                                    ", preds=" + std::to_string(cr.stats.cegar_preds) +
+                                    ", spacer_lemmas=" + std::to_string(cr.stats.spacer_lemmas) + ")");
+            // Fall through to CDCL(T) when input isn't relational Horn clauses (parse error,
+            // quantified background constraints, or zero relation symbols) and no define-fun-rec
+            // definitions were withheld from assertions; otherwise return UNKNOWN.
+            const bool no_rels = chc_solver_->last_problem() && chc_solver_->last_problem()->rels.empty();
+            if (!rec_fun_defs_.empty() ||
+                (!no_rels &&
+                 cr.reason_unknown.find("Non-Horn") == std::string::npos &&
+                 cr.reason_unknown.find("parse-error") == std::string::npos &&
+                 cr.reason_unknown.find("quantified-constraint") == std::string::npos)) {
+                last_result_ = LBool::UNKNOWN;
+                last_was_chc_query_ = true;
+                if (timeout_.is_cancelled()) reason_unknown_ = ReasonUnknown::CANCELLED;
+                else if (timeout_.is_termination_requested()) reason_unknown_ = ReasonUnknown::TIMEOUT;
+                else reason_unknown_ = ReasonUnknown::INCOMPLETE;
+                return LBool::UNKNOWN;
+            }
         }
     }
     if (chc_deferred_) {
@@ -2038,6 +2274,9 @@ std::string HelixSolver::get_model_string() {
     if (chc_model_active_ && chc_solver_ && last_result_ == LBool::SAT) {
         return chc_solver_->format_last_model();
     }
+    if (last_was_chc_query_) {
+        throw SMTLIBException("No model available");
+    }
     if (!options_.produce_models() && !options_.model_check_mode()) {
         throw SMTLIBException("Option :produce-models is not enabled");
     }
@@ -2667,6 +2906,18 @@ void HelixSolver::reset() {
     opt_unsat_assump_active_ = false;
     chc_solver_.reset();
     chc_model_active_ = false;
+    last_was_chc_query_ = false;
+    rec_fun_defs_.clear();
+    rec_fun_def_marks_.clear();
+    rec_fun_axioms_.clear();
+    rec_fun_axiom_marks_.clear();
+    fp_rels_order_.clear();
+    fp_rels_.clear();
+    fp_rel_marks_.clear();
+    fp_rules_.clear();
+    fp_rule_marks_.clear();
+    fp_recorded_queries_.clear();
+    fp_query_marks_.clear();
     theory_.reset();
     options_.reset();
     stats_.reset_values();
@@ -2692,6 +2943,15 @@ void HelixSolver::reset_assertions() {
     opt_unsat_assump_active_ = false;
     chc_solver_.reset();
     chc_model_active_ = false;
+    last_was_chc_query_ = false;
+    rec_fun_def_marks_.clear();
+    rec_fun_axioms_.clear();
+    rec_fun_axiom_marks_.clear();
+    fp_rel_marks_.clear();
+    fp_rules_.clear();
+    fp_rule_marks_.clear();
+    fp_recorded_queries_.clear();
+    fp_query_marks_.clear();
     init_engine();
 }
 

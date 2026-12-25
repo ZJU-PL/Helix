@@ -1,4 +1,5 @@
 #include "smtlib2/smtlib2_parser.hpp"
+#include "smtlib2/helix_solver.hpp"
 #include "logic/exceptions.hpp"
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
@@ -606,6 +607,137 @@ Term* SMTLIB2Parser::lookup_local_var(std::string_view name) const noexcept {
     return (it != var_bindings_.end()) ? it->second : nullptr;
 }
 
+void SMTLIB2Parser::push_fp_var_scope() {
+    fp_var_marks_.push_back(fp_var_trail_.size());
+}
+
+void SMTLIB2Parser::pop_fp_var_scope() {
+    if (fp_var_marks_.empty()) return;
+    size_t mark = fp_var_marks_.back();
+    fp_var_marks_.pop_back();
+    if (options_.global_declarations()) {
+        fp_var_trail_.resize(mark);
+        return;
+    }
+    while (fp_var_trail_.size() > mark) {
+        FpVarTrailEntry entry = std::move(fp_var_trail_.back());
+        fp_var_trail_.pop_back();
+        if (entry.prev == nullptr) {
+            fp_vars_.erase(entry.name);
+        } else {
+            fp_vars_[entry.name] = entry.prev;
+        }
+    }
+}
+
+void SMTLIB2Parser::declare_fp_var(const std::string& name, TermVariable* tv) {
+    auto [it, inserted] = fp_vars_.emplace(name, tv);
+    if (inserted) {
+        fp_var_trail_.push_back({name, nullptr});
+    } else {
+        fp_var_trail_.push_back({name, it->second});
+        it->second = tv;
+    }
+}
+
+void SMTLIB2Parser::reset_fp_vars() {
+    fp_vars_.clear();
+    fp_var_trail_.clear();
+    fp_var_marks_.clear();
+}
+
+void SMTLIB2Parser::collect_top_level_decl_names(
+    std::string_view content,
+    std::unordered_set<std::string>& out_funs,
+    std::unordered_set<std::string>& out_sorts) {
+    out_funs.clear();
+    out_sorts.clear();
+    try {
+        Lexer lex(content);
+        auto skip_rest_of_list = [&](int depth) {
+            while (depth > 0) {
+                const Token& t = lex.next();
+                if (t.kind == TokKind::Eof) break;
+                if (t.kind == TokKind::LParen) ++depth;
+                else if (t.kind == TokKind::RParen) --depth;
+            }
+        };
+        while (true) {
+            const Token& t = lex.next();
+            if (t.kind == TokKind::Eof) break;
+            if (t.kind != TokKind::LParen) continue;
+            const Token& cmd = lex.next();
+            if (cmd.kind == TokKind::Eof) break;
+            if (cmd.kind == TokKind::RParen) continue;
+            if (cmd.kind != TokKind::Symbol) {
+                skip_rest_of_list(cmd.kind == TokKind::LParen ? 2 : 1);
+                continue;
+            }
+            std::string c = cmd.text;
+            if (c == "declare-rel" || c == "declare-fun" || c == "declare-const" ||
+                c == "define-fun" || c == "define-const" || c == "define-fun-rec") {
+                const Token& nm = lex.next();
+                if (nm.kind == TokKind::Symbol) out_funs.insert(nm.text);
+                if (nm.kind == TokKind::RParen) continue;
+                skip_rest_of_list(nm.kind == TokKind::LParen ? 2 : 1);
+            } else if (c == "define-funs-rec") {
+                const Token& lp = lex.next();
+                if (lp.kind != TokKind::LParen) {
+                    if (lp.kind != TokKind::RParen) skip_rest_of_list(1);
+                    continue;
+                }
+                while (lex.peek().kind == TokKind::LParen) {
+                    lex.next(); // '('
+                    const Token& nm = lex.next();
+                    if (nm.kind == TokKind::Symbol) out_funs.insert(nm.text);
+                    if (nm.kind != TokKind::RParen) skip_rest_of_list(nm.kind == TokKind::LParen ? 2 : 1);
+                }
+                skip_rest_of_list(2);
+            } else if (c == "declare-sort" || c == "define-sort" || c == "declare-datatype") {
+                const Token& nm = lex.next();
+                if (nm.kind == TokKind::Symbol) out_sorts.insert(nm.text);
+                if (nm.kind == TokKind::RParen) continue;
+                skip_rest_of_list(nm.kind == TokKind::LParen ? 2 : 1);
+            } else if (c == "declare-datatypes") {
+                const Token& lp1 = lex.next();
+                if (lp1.kind != TokKind::LParen) {
+                    if (lp1.kind != TokKind::RParen) skip_rest_of_list(1);
+                    continue;
+                }
+                if (lex.peek().kind == TokKind::LParen) {
+                    // SMT-LIB 2.6: ((DT1 arity1) (DT2 arity2) ...)
+                    while (lex.peek().kind == TokKind::LParen) {
+                        lex.next();
+                        const Token& nm = lex.next();
+                        if (nm.kind == TokKind::Symbol) out_sorts.insert(nm.text);
+                        if (nm.kind != TokKind::RParen) skip_rest_of_list(nm.kind == TokKind::LParen ? 2 : 1);
+                    }
+                    skip_rest_of_list(2);
+                } else {
+                    // Legacy SMT-LIB 2.0: (<params>*) ((DT1 ...) (DT2 ...))
+                    skip_rest_of_list(1); // finish first list
+                    const Token& lp2 = lex.next();
+                    if (lp2.kind == TokKind::LParen) {
+                        while (lex.peek().kind == TokKind::LParen) {
+                            lex.next();
+                            const Token& nm = lex.next();
+                            if (nm.kind == TokKind::Symbol) out_sorts.insert(nm.text);
+                            if (nm.kind != TokKind::RParen) skip_rest_of_list(nm.kind == TokKind::LParen ? 2 : 1);
+                        }
+                        skip_rest_of_list(2);
+                    } else if (lp2.kind != TokKind::RParen) {
+                        skip_rest_of_list(1);
+                    }
+                }
+            } else {
+                skip_rest_of_list(1);
+            }
+        }
+    } catch (...) {
+        // Leave real syntax errors for parse_string() to report cleanly.
+    }
+}
+
 int SMTLIB2Parser::parse_stream(std::istream& in, const std::string& filename) {
     std::string old_dir = current_dir_;
     if (filename != "<stdin>") {
@@ -726,6 +858,7 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 }
                 expect(lex, TokKind::RParen, "')'");
                 script_.push(levels);
+                for (uint32_t li = 0; li < levels; ++li) push_fp_var_scope();
                 print_success();
             } else if (c == "pop") {
                 uint32_t levels = 1;
@@ -734,6 +867,7 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 }
                 expect(lex, TokKind::RParen, "')'");
                 script_.pop(levels);
+                for (uint32_t li = 0; li < levels; ++li) pop_fp_var_scope();
                 print_success();
             } else if (c == "check-sat-assuming") {
                 expect(lex, TokKind::LParen, "'('");
@@ -929,87 +1063,171 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                                           script_.theory().logic().name());
                 }
                 expect(lex, TokKind::LParen, "'('");
-                std::vector<std::pair<std::string, uint32_t>> headers;
-                while (lex.peek().kind != TokKind::RParen) {
-                    expect(lex, TokKind::LParen, "'('");
-                    std::string dn = expect_symbol(lex, "datatype name");
-                    const Token& ar = lex.next();
-                    if (ar.kind != TokKind::Numeral) throw SMTLIBException("Expected datatype arity");
-                    headers.emplace_back(std::move(dn), static_cast<uint32_t>(std::stoul(ar.text)));
-                    expect(lex, TokKind::RParen, "')'");
-                }
-                expect(lex, TokKind::RParen, "')'");
-                std::vector<SortSymbol*> dsyms;
-                std::vector<bool> is_redecl;
-                dsyms.reserve(headers.size());
-                is_redecl.reserve(headers.size());
-                for (auto& [dn, ar] : headers) {
-                    bool re = preseeded_dts_ && preseeded_dts_->count(dn) && !script_dts_.count(dn);
-                    if (re) {
-                        SortSymbol* dsym = script_.theory().lookup_sort_symbol(dn);
-                        if (!dsym || !dsym->is_datatype() || dsym->num_params() != ar) {
-                            throw SMTLIBException("Sort " + dn + " already declared");
-                        }
-                        dsyms.push_back(dsym);
-                    } else {
-                        dsyms.push_back(script_.theory().declare_datatype_symbol(dn, ar));
-                    }
-                    is_redecl.push_back(re);
-                    script_dts_.insert(dn);
-                }
-                expect(lex, TokKind::LParen, "'('");
-                for (size_t i = 0; i < headers.size(); ++i) {
+                if (lex.peek().kind == TokKind::RParen || lex.peek().kind == TokKind::Symbol) {
+                    // Legacy SMT-LIB 2.0 syntax:
+                    //   (declare-datatypes (<sort-param>*) ((<dt> <ctor>*) ...))
                     std::unordered_map<std::string, Sort*> sp;
                     std::vector<Sort*> params;
-                    bool has_par = false;
-                    expect(lex, TokKind::LParen, "'('");
-                    if (lex.peek().kind == TokKind::Symbol && !lex.peek().quoted_symbol && lex.peek().text == "par") {
-                        has_par = true;
-                        lex.next();
-                        expect(lex, TokKind::LParen, "'('");
-                        while (lex.peek().kind != TokKind::RParen) {
-                            std::string pn = expect_symbol(lex, "sort parameter");
-                            Sort* sv = script_.theory().create_sort_variable(pn, static_cast<uint32_t>(params.size()));
-                            sp[pn] = sv;
-                            params.push_back(sv);
-                        }
-                        expect(lex, TokKind::RParen, "')'");
-                        expect(lex, TokKind::LParen, "'('");
-                    }
-                    std::vector<DataTypeConstructor> ctors;
                     while (lex.peek().kind != TokKind::RParen) {
-                        if (lex.peek().kind == TokKind::Symbol) {
-                            // Accept legacy SMT-LIB 2.0 unparenthesized nullary constructor
-                            DataTypeConstructor dc;
-                            dc.name = script_.theory().intern_string(expect_symbol_view(lex, "constructor name"));
-                            ctors.push_back(std::move(dc));
-                            continue;
-                        }
-                        expect(lex, TokKind::LParen, "'('");
-                        DataTypeConstructor dc;
-                        dc.name = script_.theory().intern_string(expect_symbol_view(lex, "constructor name"));
-                        while (lex.peek().kind != TokKind::RParen) {
-                            expect(lex, TokKind::LParen, "'('");
-                            dc.selectors.push_back(script_.theory().intern_string(expect_symbol_view(lex, "selector name")));
-                            dc.selector_sorts.push_back(parse_sort(lex, sp));
-                            expect(lex, TokKind::RParen, "')'");
-                        }
-                        expect(lex, TokKind::RParen, "')'");
-                        ctors.push_back(std::move(dc));
+                        std::string pn = expect_symbol(lex, "sort parameter");
+                        Sort* sv = script_.theory().create_sort_variable(
+                            pn, static_cast<uint32_t>(params.size()));
+                        sp[pn] = sv;
+                        params.push_back(sv);
                     }
                     expect(lex, TokKind::RParen, "')'");
-                    if (has_par) expect(lex, TokKind::RParen, "')'");
-                    if (is_redecl[i]) {
-                        if (!datatype_def_matches(dsyms[i], params, ctors)) {
-                            throw SMTLIBException("Sort " + headers[i].first + " already declared");
-                        }
-                    } else {
-                        script_.theory().register_datatype_constructors(dsyms[i], params, std::move(ctors));
+                    SExpr dt_list = parse_sexpr(lex);
+                    expect(lex, TokKind::RParen, "')'");
+                    if (dt_list.kind != SExpr::Kind::List) {
+                        throw SMTLIBException("Expected datatype definition list in declare-datatypes");
                     }
+                    const uint32_t arity = static_cast<uint32_t>(params.size());
+                    std::vector<std::string> dt_names;
+                    std::vector<SortSymbol*> dsyms;
+                    std::vector<bool> is_redecl;
+                    dt_names.reserve(dt_list.children.size());
+                    dsyms.reserve(dt_list.children.size());
+                    is_redecl.reserve(dt_list.children.size());
+                    for (const SExpr& dt_def : dt_list.children) {
+                        if (dt_def.kind != SExpr::Kind::List || dt_def.children.empty() ||
+                            dt_def.children[0].kind != SExpr::Kind::Atom) {
+                            throw SMTLIBException("Expected (datatype-name ctor ...) in legacy declare-datatypes");
+                        }
+                        const std::string& dn = dt_def.children[0].text;
+                        bool re = preseeded_dts_ && preseeded_dts_->count(dn) && !script_dts_.count(dn);
+                        if (re) {
+                            SortSymbol* dsym = script_.theory().lookup_sort_symbol(dn);
+                            if (!dsym || !dsym->is_datatype() || dsym->num_params() != arity) {
+                                throw SMTLIBException("Sort " + dn + " already declared");
+                            }
+                            dsyms.push_back(dsym);
+                        } else {
+                            dsyms.push_back(script_.theory().declare_datatype_symbol(dn, arity));
+                        }
+                        dt_names.push_back(dn);
+                        is_redecl.push_back(re);
+                        script_dts_.insert(dn);
+                    }
+                    for (size_t i = 0; i < dt_list.children.size(); ++i) {
+                        const SExpr& dt_def = dt_list.children[i];
+                        std::vector<DataTypeConstructor> ctors;
+                        for (size_t ci = 1; ci < dt_def.children.size(); ++ci) {
+                            const SExpr& csx = dt_def.children[ci];
+                            if (csx.kind == SExpr::Kind::Atom) {
+                                DataTypeConstructor dc;
+                                dc.name = script_.theory().intern_string(csx.text);
+                                ctors.push_back(std::move(dc));
+                            } else if (csx.kind == SExpr::Kind::List && !csx.children.empty() &&
+                                       csx.children[0].kind == SExpr::Kind::Atom) {
+                                DataTypeConstructor dc;
+                                dc.name = script_.theory().intern_string(csx.children[0].text);
+                                for (size_t si = 1; si < csx.children.size(); ++si) {
+                                    const SExpr& ssx = csx.children[si];
+                                    if (ssx.kind != SExpr::Kind::List || ssx.children.size() != 2 ||
+                                        ssx.children[0].kind != SExpr::Kind::Atom) {
+                                        throw SMTLIBException(
+                                            "Expected (selector sort) in legacy declare-datatypes");
+                                    }
+                                    dc.selectors.push_back(script_.theory().intern_string(ssx.children[0].text));
+                                    dc.selector_sorts.push_back(resolve_sort_from_sexpr(ssx.children[1], sp));
+                                }
+                                ctors.push_back(std::move(dc));
+                            } else {
+                                throw SMTLIBException("Invalid constructor in legacy declare-datatypes");
+                            }
+                        }
+                        if (is_redecl[i]) {
+                            if (!datatype_def_matches(dsyms[i], params, ctors)) {
+                                throw SMTLIBException("Sort " + dt_names[i] + " already declared");
+                            }
+                        } else {
+                            script_.theory().register_datatype_constructors(dsyms[i], params, std::move(ctors));
+                        }
+                    }
+                    print_success();
+                } else {
+                    std::vector<std::pair<std::string, uint32_t>> headers;
+                    while (lex.peek().kind != TokKind::RParen) {
+                        expect(lex, TokKind::LParen, "'('");
+                        std::string dn = expect_symbol(lex, "datatype name");
+                        const Token& ar = lex.next();
+                        if (ar.kind != TokKind::Numeral) throw SMTLIBException("Expected datatype arity");
+                        headers.emplace_back(std::move(dn), static_cast<uint32_t>(std::stoul(ar.text)));
+                        expect(lex, TokKind::RParen, "')'");
+                    }
+                    expect(lex, TokKind::RParen, "')'");
+                    std::vector<SortSymbol*> dsyms;
+                    std::vector<bool> is_redecl;
+                    dsyms.reserve(headers.size());
+                    is_redecl.reserve(headers.size());
+                    for (auto& [dn, ar] : headers) {
+                        bool re = preseeded_dts_ && preseeded_dts_->count(dn) && !script_dts_.count(dn);
+                        if (re) {
+                            SortSymbol* dsym = script_.theory().lookup_sort_symbol(dn);
+                            if (!dsym || !dsym->is_datatype() || dsym->num_params() != ar) {
+                                throw SMTLIBException("Sort " + dn + " already declared");
+                            }
+                            dsyms.push_back(dsym);
+                        } else {
+                            dsyms.push_back(script_.theory().declare_datatype_symbol(dn, ar));
+                        }
+                        is_redecl.push_back(re);
+                        script_dts_.insert(dn);
+                    }
+                    expect(lex, TokKind::LParen, "'('");
+                    for (size_t i = 0; i < headers.size(); ++i) {
+                        std::unordered_map<std::string, Sort*> sp;
+                        std::vector<Sort*> params;
+                        bool has_par = false;
+                        expect(lex, TokKind::LParen, "'('");
+                        if (lex.peek().kind == TokKind::Symbol && !lex.peek().quoted_symbol && lex.peek().text == "par") {
+                            has_par = true;
+                            lex.next();
+                            expect(lex, TokKind::LParen, "'('");
+                            while (lex.peek().kind != TokKind::RParen) {
+                                std::string pn = expect_symbol(lex, "sort parameter");
+                                Sort* sv = script_.theory().create_sort_variable(pn, static_cast<uint32_t>(params.size()));
+                                sp[pn] = sv;
+                                params.push_back(sv);
+                            }
+                            expect(lex, TokKind::RParen, "')'");
+                            expect(lex, TokKind::LParen, "'('");
+                        }
+                        std::vector<DataTypeConstructor> ctors;
+                        while (lex.peek().kind != TokKind::RParen) {
+                            if (lex.peek().kind == TokKind::Symbol) {
+                                // Accept legacy SMT-LIB 2.0 unparenthesized nullary constructor
+                                DataTypeConstructor dc;
+                                dc.name = script_.theory().intern_string(expect_symbol_view(lex, "constructor name"));
+                                ctors.push_back(std::move(dc));
+                                continue;
+                            }
+                            expect(lex, TokKind::LParen, "'('");
+                            DataTypeConstructor dc;
+                            dc.name = script_.theory().intern_string(expect_symbol_view(lex, "constructor name"));
+                            while (lex.peek().kind != TokKind::RParen) {
+                                expect(lex, TokKind::LParen, "'('");
+                                dc.selectors.push_back(script_.theory().intern_string(expect_symbol_view(lex, "selector name")));
+                                dc.selector_sorts.push_back(parse_sort(lex, sp));
+                                expect(lex, TokKind::RParen, "')'");
+                            }
+                            expect(lex, TokKind::RParen, "')'");
+                            ctors.push_back(std::move(dc));
+                        }
+                        expect(lex, TokKind::RParen, "')'");
+                        if (has_par) expect(lex, TokKind::RParen, "')'");
+                        if (is_redecl[i]) {
+                            if (!datatype_def_matches(dsyms[i], params, ctors)) {
+                                throw SMTLIBException("Sort " + headers[i].first + " already declared");
+                            }
+                        } else {
+                            script_.theory().register_datatype_constructors(dsyms[i], params, std::move(ctors));
+                        }
+                    }
+                    expect(lex, TokKind::RParen, "')'");
+                    expect(lex, TokKind::RParen, "')'");
+                    print_success();
                 }
-                expect(lex, TokKind::RParen, "')'");
-                expect(lex, TokKind::RParen, "')'");
-                print_success();
             } else if (c == "define-fun-rec") {
                 std::string name = expect_symbol(lex, "function name");
                 auto vars = parse_sorted_var_list(lex);
@@ -1030,18 +1248,18 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                     throw;
                 }
                 expect(lex, TokKind::RParen, "')'");
-                std::vector<Term*> args(vars.begin(), vars.end());
-                Term* lhs = args.empty() ? script_.theory().term(fn) : script_.theory().term(fn, args);
-                Term* eq = script_.theory().mk_eq(lhs, body);
-                script_.assert_term(vars.empty() ? eq : script_.theory().forall(vars, eq));
+                if (auto* hs = dynamic_cast<HelixSolver*>(&script_)) {
+                    hs->define_fun_rec(fn, vars, body);
+                } else {
+                    std::vector<Term*> args(vars.begin(), vars.end());
+                    Term* lhs = args.empty() ? script_.theory().term(fn) : script_.theory().term(fn, args);
+                    Term* eq = script_.theory().mk_eq(lhs, body);
+                    script_.assert_term(vars.empty() ? eq : script_.theory().forall(vars, eq));
+                }
                 print_success();
             } else if (c == "define-funs-rec") {
                 expect(lex, TokKind::LParen, "'('");
-                struct RecDecl {
-                    FunctionSymbol* fn = nullptr;
-                    std::vector<TermVariable*> vars;
-                };
-                std::vector<RecDecl> decls;
+                std::vector<RecFunDef> defs;
                 while (lex.peek().kind != TokKind::RParen) {
                     expect(lex, TokKind::LParen, "'('");
                     std::string name = expect_symbol(lex, "function name");
@@ -1053,29 +1271,200 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                     for (TermVariable* v : vars) arg_sorts.push_back(v->sort());
                     script_.declare_fun(name, arg_sorts, ret);
                     FunctionSymbol* fn = script_.theory().get_function_with_result(name, {}, ret, arg_sorts);
-                    decls.push_back({fn, std::move(vars)});
+                    defs.push_back(RecFunDef{fn, std::move(vars), nullptr});
                 }
                 expect(lex, TokKind::RParen, "')'");
                 expect(lex, TokKind::LParen, "'('");
-                for (const auto& d : decls) {
+                for (auto& d : defs) {
+                    if (lex.peek().kind == TokKind::RParen) {
+                        throw SMTLIBException("Too few function bodies in define-funs-rec");
+                    }
+                    push_var_scope();
+                    try {
+                        for (TermVariable* v : d.params) bind_var(v->name(), v);
+                        d.body = parse_term(lex);
+                        pop_var_scope();
+                    } catch (...) {
+                        pop_var_scope();
+                        throw;
+                    }
+                }
+                expect(lex, TokKind::RParen, "')'");
+                expect(lex, TokKind::RParen, "')'");
+                if (auto* hs = dynamic_cast<HelixSolver*>(&script_)) {
+                    hs->define_funs_rec(defs);
+                } else {
+                    for (const auto& d : defs) {
+                        std::vector<Term*> args(d.params.begin(), d.params.end());
+                        Term* lhs = args.empty() ? script_.theory().term(d.fn) : script_.theory().term(d.fn, args);
+                        Term* eq = script_.theory().mk_eq(lhs, d.body);
+                        script_.assert_term(d.params.empty() ? eq : script_.theory().forall(d.params, eq));
+                    }
+                }
+                print_success();
+            } else if (c == "declare-rel") {
+                std::string name = expect_symbol(lex, "relation name");
+                expect(lex, TokKind::LParen, "'('");
+                std::vector<Sort*> ps;
+                while (lex.peek().kind != TokKind::RParen) {
+                    ps.push_back(parse_sort(lex, {}));
+                }
+                expect(lex, TokKind::RParen, "')'");
+                while (lex.peek().kind != TokKind::RParen) {
+                    const Token& akw = lex.next();
+                    if (akw.kind != TokKind::Keyword) {
+                        throw SMTLIBException("Expected attribute keyword in declare-rel at line " +
+                                              std::to_string(akw.line));
+                    }
+                    if (lex.peek().kind != TokKind::Keyword && lex.peek().kind != TokKind::RParen) {
+                        (void)parse_sexpr(lex);
+                    }
+                }
+                expect(lex, TokKind::RParen, "')'");
+                if (!script_.theory().has_logic()) {
+                    script_.set_logic("ALL");
+                }
+                Sort* bsort = script_.theory().bool_sort();
+                script_.declare_fun(name, ps, bsort);
+                if (auto* hs = dynamic_cast<HelixSolver*>(&script_)) {
+                    FunctionSymbol* fn = script_.theory().get_function_with_result(name, {}, bsort, ps);
+                    hs->register_fp_rel(fn);
+                }
+                print_success();
+            } else if (c == "declare-var") {
+                std::string name = expect_symbol(lex, "variable name");
+                Sort* vs = parse_sort(lex, {});
+                expect(lex, TokKind::RParen, "')'");
+                TermVariable* tv = script_.theory().create_term_variable(name, vs);
+                declare_fp_var(name, tv);
+                print_success();
+            } else if (c == "rule") {
+                push_var_scope();
+                Term* body = nullptr;
+                try {
+                    for (const auto& [_, tv] : fp_vars_) {
+                        bind_var(tv->name(), tv);
+                    }
+                    body = parse_term(lex);
+                    pop_var_scope();
+                } catch (...) {
+                    pop_var_scope();
+                    throw;
+                }
+                std::string rule_name;
+                if (lex.peek().kind != TokKind::RParen) {
+                    rule_name = expect_symbol(lex, "rule name");
+                }
+                expect(lex, TokKind::RParen, "')'");
+                if (!body->sort()->is_bool_sort()) {
+                    throw SMTLIBException("Fixedpoint rule must have sort Bool");
+                }
+                std::vector<TermVariable*> free_fp_vars;
+                if (!fp_vars_.empty()) {
+                    std::unordered_set<TermVariable*> fp_set;
+                    fp_set.reserve(fp_vars_.size() * 2 + 1);
+                    for (const auto& [_, tv] : fp_vars_) fp_set.insert(tv);
+                    std::unordered_set<TermVariable*> seen;
+                    for (TermVariable* fv : body->free_vars()) {
+                        if (fp_set.count(fv) && seen.insert(fv).second) {
+                            free_fp_vars.push_back(fv);
+                        }
+                    }
+                }
+                Term* rule_term = free_fp_vars.empty()
+                    ? body
+                    : static_cast<Term*>(script_.theory().forall(free_fp_vars, body));
+                if (auto* hs = dynamic_cast<HelixSolver*>(&script_)) {
+                    hs->add_fp_rule(rule_term, rule_name);
+                } else {
+                    script_.assert_term(rule_term);
+                }
+                print_success();
+            } else if (c == "query") {
+                Theory& th = script_.theory();
+                auto* hs = dynamic_cast<HelixSolver*>(&script_);
+                Term* query_term = nullptr;
+                const Token& pk = lex.peek();
+                if (pk.kind == TokKind::Symbol) {
+                    std::string_view sym_name = pk.text;
+                    FunctionSymbol* fn = th.lookup_declared_fun(sym_name);
+                    bool is_rel_sym = fn && fn->return_sort()->is_bool_sort() &&
+                                      ((hs && hs->is_fp_rel(fn)) ||
+                                       fn->num_params() > 0 ||
+                                       !fp_vars_.count(std::string(sym_name)));
+                    if (is_rel_sym) {
+                        lex.next(); // consume relation symbol
+                        if (fn->num_params() == 0) {
+                            query_term = th.term(fn);
+                        } else {
+                            std::vector<TermVariable*> qvars;
+                            std::vector<Term*> qargs;
+                            qvars.reserve(fn->num_params());
+                            qargs.reserve(fn->num_params());
+                            for (uint32_t qi = 0; qi < fn->num_params(); ++qi) {
+                                TermVariable* qv = th.create_fresh_term_variable(
+                                    "q_" + std::to_string(qi), fn->param_sorts()[qi]);
+                                qvars.push_back(qv);
+                                qargs.push_back(qv);
+                            }
+                            query_term = th.exists(qvars, th.term(fn, qargs));
+                        }
+                    }
+                }
+                if (!query_term) {
                     push_var_scope();
                     Term* body = nullptr;
                     try {
-                        for (TermVariable* v : d.vars) bind_var(v->name(), v);
+                        for (const auto& [_, tv] : fp_vars_) {
+                            bind_var(tv->name(), tv);
+                        }
                         body = parse_term(lex);
                         pop_var_scope();
                     } catch (...) {
                         pop_var_scope();
                         throw;
                     }
-                    std::vector<Term*> args(d.vars.begin(), d.vars.end());
-                    Term* lhs = args.empty() ? script_.theory().term(d.fn) : script_.theory().term(d.fn, args);
-                    Term* eq = script_.theory().mk_eq(lhs, body);
-                    script_.assert_term(d.vars.empty() ? eq : script_.theory().forall(d.vars, eq));
+                    if (!body->sort()->is_bool_sort()) {
+                        throw SMTLIBException("Fixedpoint query must have sort Bool");
+                    }
+                    std::vector<TermVariable*> free_fp_vars;
+                    if (!fp_vars_.empty()) {
+                        std::unordered_set<TermVariable*> fp_set;
+                        fp_set.reserve(fp_vars_.size() * 2 + 1);
+                        for (const auto& [_, tv] : fp_vars_) fp_set.insert(tv);
+                        std::unordered_set<TermVariable*> seen;
+                        for (TermVariable* fv : body->free_vars()) {
+                            if (fp_set.count(fv) && seen.insert(fv).second) {
+                                free_fp_vars.push_back(fv);
+                            }
+                        }
+                    }
+                    query_term = free_fp_vars.empty()
+                        ? body
+                        : static_cast<Term*>(th.exists(free_fp_vars, body));
+                }
+                while (lex.peek().kind != TokKind::RParen) {
+                    const Token& akw = lex.next();
+                    if (akw.kind != TokKind::Keyword) {
+                        throw SMTLIBException("Expected attribute keyword in query at line " +
+                                              std::to_string(akw.line));
+                    }
+                    if (lex.peek().kind != TokKind::Keyword && lex.peek().kind != TokKind::RParen) {
+                        (void)parse_sexpr(lex);
+                    }
                 }
                 expect(lex, TokKind::RParen, "')'");
-                expect(lex, TokKind::RParen, "')'");
-                print_success();
+                if (hs) {
+                    if (ignore_check_) {
+                        hs->record_fp_query(query_term);
+                    } else {
+                        LBool res = hs->fp_query(query_term);
+                        out_stream() << lbool_to_string(res) << "\n";
+                        out_stream().flush();
+                    }
+                } else {
+                    print_unsupported();
+                }
             } else if (c == "check-allsat") {
                 expect(lex, TokKind::LParen, "'('");
                 std::vector<Term*> preds;
@@ -1315,10 +1704,12 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 script_.reset();
                 script_dts_.clear();
                 preseeded_dts_ = nullptr;
+                reset_fp_vars();
                 print_success();
             } else if (c == "reset-assertions") {
                 expect(lex, TokKind::RParen, "')'");
                 script_.reset_assertions();
+                while (!fp_var_marks_.empty()) pop_fp_var_scope();
                 print_success();
             } else if (c == "timed") {
                 auto t0 = std::chrono::steady_clock::now();
@@ -1568,6 +1959,55 @@ Sort* SMTLIB2Parser::resolve_sort_app(std::string_view name,
     sort_idx_sv_scratch_.reserve(indices.size());
     for (const auto& s : indices) sort_idx_sv_scratch_.push_back(s);
     return script_.theory().get_sort(name, sort_idx_sv_scratch_, args);
+}
+
+Sort* SMTLIB2Parser::resolve_sort_from_sexpr(const SExpr& sx,
+                                             const std::unordered_map<std::string, Sort*>& sort_params) {
+    if (sx.kind == SExpr::Kind::Atom) {
+        return resolve_sort_app(sx.text, {}, {}, sort_params);
+    }
+    if (sx.kind != SExpr::Kind::List || sx.children.empty()) {
+        throw SMTLIBException("Expected sort expression");
+    }
+    if (sx.children[0].kind == SExpr::Kind::Atom && sx.children[0].text == "_") {
+        if (sx.children.size() < 3 || sx.children[1].kind != SExpr::Kind::Atom) {
+            throw SMTLIBException("Invalid indexed sort expression");
+        }
+        std::vector<std::string> indices;
+        indices.reserve(sx.children.size() - 2);
+        for (size_t i = 2; i < sx.children.size(); ++i) {
+            if (sx.children[i].kind != SExpr::Kind::Atom) {
+                throw SMTLIBException("Invalid sort index");
+            }
+            indices.push_back(sx.children[i].text);
+        }
+        return resolve_sort_app(sx.children[1].text, indices, {}, sort_params);
+    }
+    std::string name;
+    std::vector<std::string> indices;
+    if (sx.children[0].kind == SExpr::Kind::List && !sx.children[0].children.empty() &&
+        sx.children[0].children[0].kind == SExpr::Kind::Atom &&
+        sx.children[0].children[0].text == "_") {
+        const auto& head = sx.children[0].children;
+        if (head.size() < 3 || head[1].kind != SExpr::Kind::Atom) {
+            throw SMTLIBException("Invalid indexed parametric sort");
+        }
+        name = head[1].text;
+        for (size_t i = 2; i < head.size(); ++i) {
+            if (head[i].kind != SExpr::Kind::Atom) throw SMTLIBException("Invalid sort index");
+            indices.push_back(head[i].text);
+        }
+    } else if (sx.children[0].kind == SExpr::Kind::Atom) {
+        name = sx.children[0].text;
+    } else {
+        throw SMTLIBException("Expected sort constructor name");
+    }
+    std::vector<Sort*> args;
+    args.reserve(sx.children.size() - 1);
+    for (size_t i = 1; i < sx.children.size(); ++i) {
+        args.push_back(resolve_sort_from_sexpr(sx.children[i], sort_params));
+    }
+    return resolve_sort_app(name, indices, args, sort_params);
 }
 
 std::vector<TermVariable*> SMTLIB2Parser::parse_sorted_var_list(Lexer& lex,

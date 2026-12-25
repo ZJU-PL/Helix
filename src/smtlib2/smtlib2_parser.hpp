@@ -40,6 +40,13 @@ public:
         preseeded_dts_ = names;
     }
 
+    // Collect top-level function and sort names declared by an SMT-LIB2 / Fixedpoint script
+    // using the native Lexer (used by API importers to avoid pre-seeding collisions).
+    static void collect_top_level_decl_names(
+        std::string_view content,
+        std::unordered_set<std::string>& out_funs,
+        std::unordered_set<std::string>& out_sorts);
+
 private:
     enum class TokKind : uint8_t {
         Eof, LParen, RParen, Symbol, Keyword, Numeral, Decimal, Hex, Binary, FiniteField, String
@@ -114,6 +121,8 @@ private:
                            std::span<const std::string> indices,
                            std::span<Sort* const> args,
                            const std::unordered_map<std::string, Sort*>& sort_params);
+    Sort* resolve_sort_from_sexpr(const SExpr& sx,
+                                  const std::unordered_map<std::string, Sort*>& sort_params);
     Term* parse_term(Lexer& lex);
     Term* parse_standalone_qualified_term(Lexer& lex, bool is_as);
     std::vector<TermVariable*> parse_sorted_var_list(Lexer& lex,
@@ -144,6 +153,16 @@ private:
     void bind_var(std::string_view name, Term* t);
     Term* lookup_local_var(std::string_view name) const noexcept;
 
+    // Trail-backed push/pop-scoped Fixedpoint variables (declare-var)
+    struct FpVarTrailEntry {
+        std::string name;
+        TermVariable* prev = nullptr;
+    };
+    void push_fp_var_scope();
+    void pop_fp_var_scope();
+    void declare_fp_var(const std::string& name, TermVariable* tv);
+    void reset_fp_vars();
+
     Script& script_;
     OptionMap& options_;
     std::ostream& default_out_;
@@ -154,6 +173,10 @@ private:
     std::unordered_map<std::string_view, Term*, TransparentStringHash, std::equal_to<>> var_bindings_;
     std::vector<VarTrailEntry> var_trail_;
     std::vector<size_t> var_marks_;
+
+    std::unordered_map<std::string, TermVariable*> fp_vars_;
+    std::vector<FpVarTrailEntry> fp_var_trail_;
+    std::vector<size_t> fp_var_marks_;
 
     // Reusable flat stacks for iterative parse_term()
     std::vector<Term*> term_args_stack_;
