@@ -4235,6 +4235,139 @@ void test_tpa_and_kind_engines() {
         CHECK_MSG(ChcVerifier::verify_counterexample(nullary_q, tr_z.cex, verr), verr);
     }
 
+    // 11. Regression: canonical_params variable capture in 1-relation clauses (both UNSAT & SAT)
+    {
+        // 11a. UNSAT: `true => inv(0)`, `inv(0) /\ (p0 = 5) => inv(1)`, `inv(1) => false`
+        // where `p0` is literally `prob.rels[0].canonical_params[0]`!
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        ChcProblem prob(th);
+        Sort* is = th.int_sort();
+        Sort* sorts[1] = {is};
+        uint32_t rid = prob.add_fresh_rel("inv", sorts);
+        TermVariable* p0 = prob.rels[rid].canonical_params[0];
+
+        HornClause c_fact;
+        c_fact.constraint = th.true_term();
+        c_fact.head = RelApp{rid, {th.numeral(0, is)}};
+        prob.add_clause(std::move(c_fact));
+
+        HornClause c_trans;
+        c_trans.body.push_back(RelApp{rid, {th.numeral(0, is)}});
+        c_trans.constraint = th.mk_eq(p0, th.numeral(5, is));
+        c_trans.head = RelApp{rid, {th.numeral(1, is)}};
+        prob.add_clause(std::move(c_trans));
+
+        HornClause c_query;
+        c_query.body.push_back(RelApp{rid, {th.numeral(1, is)}});
+        c_query.constraint = th.true_term();
+        prob.add_clause(std::move(c_query));
+
+        for (bool verify : {false, true}) {
+            std::string verr;
+            KindConfig kcfg;
+            kcfg.verify_solution = verify;
+            KindResult kr = ChcKind::solve(prob, kcfg);
+            CHECK_MSG(kr.status == LBool::UNSAT,
+                      "ChcKind canonical_params capture UNSAT regression failed: " + kr.reason_unknown);
+            CHECK_MSG(ChcVerifier::verify_counterexample(prob, kr.cex, verr), verr);
+
+            TpaConfig tcfg;
+            tcfg.verify_solution = verify;
+            TpaResult tr = ChcTpa::solve(prob, tcfg);
+            CHECK_MSG(tr.status == LBool::UNSAT,
+                      "ChcTpa canonical_params capture UNSAT regression failed: " + tr.reason_unknown);
+            CHECK_MSG(ChcVerifier::verify_counterexample(prob, tr.cex, verr), verr);
+        }
+    }
+    {
+        // 11b. SAT: `(p0 = 0) => inv(1)`, `inv(0) => false`
+        // where `p0` is `prob.rels[0].canonical_params[0]`!
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        ChcProblem prob(th);
+        Sort* is = th.int_sort();
+        Sort* sorts[1] = {is};
+        uint32_t rid = prob.add_fresh_rel("inv", sorts);
+        TermVariable* p0 = prob.rels[rid].canonical_params[0];
+
+        HornClause c_fact;
+        c_fact.constraint = th.mk_eq(p0, th.numeral(0, is));
+        c_fact.head = RelApp{rid, {th.numeral(1, is)}};
+        prob.add_clause(std::move(c_fact));
+
+        HornClause c_query;
+        c_query.body.push_back(RelApp{rid, {th.numeral(0, is)}});
+        c_query.constraint = th.true_term();
+        prob.add_clause(std::move(c_query));
+
+        for (bool verify : {false, true}) {
+            std::string verr;
+            KindConfig kcfg;
+            kcfg.verify_solution = verify;
+            KindResult kr = ChcKind::solve(prob, kcfg);
+            CHECK_MSG(kr.status == LBool::SAT,
+                      "ChcKind canonical_params capture SAT regression failed: " + kr.reason_unknown);
+            CHECK_MSG(ChcVerifier::verify_solution(prob, kr.solution, verr), verr);
+
+            TpaConfig tcfg;
+            tcfg.verify_solution = verify;
+            TpaResult tr = ChcTpa::solve(prob, tcfg);
+            CHECK_MSG(tr.status == LBool::SAT,
+                      "ChcTpa canonical_params capture SAT regression failed: " + tr.reason_unknown);
+            CHECK_MSG(ChcVerifier::verify_solution(prob, tr.solution, verr), verr);
+        }
+    }
+
+    // 12. Regression: 0-transition ChcTpa must never return unsound SAT when Init /\ Bad is
+    //     UNKNOWN (e.g. nonlinear arithmetic) or SAT, even with verify_solution = false
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        // Truly UNSAT (x = 2, y = 3 satisfies x*x*x + y*y*y = 35 and x + y = 5) with 0 transitions
+        ChcProblem nia_empty_tr = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P0 (Int Int) Bool)
+            (assert (forall ((x Int) (y Int))
+                (=> (= (+ (* x (* x x)) (* y (* y y))) 35) (P0 x y))))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (P0 x y) (= (+ x y) 5)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        TpaConfig tcfg;
+        tcfg.verify_solution = false;
+        tcfg.use_karr_invariants = false;
+        TpaResult tr = ChcTpa::solve(nia_empty_tr, tcfg);
+        CHECK_MSG(tr.status != LBool::SAT,
+                  "ChcTpa returned unsound SAT on 0-transition UNSAT problem with verify_solution=false");
+        if (tr.status == LBool::UNSAT) {
+            CHECK_MSG(ChcVerifier::verify_counterexample(nia_empty_tr, tr.cex, verr), verr);
+        }
+    }
+    {
+        // Also verify 0-transition SAT & UNSAT linear problems directly with verify_solution=false
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem empty_tr_unsat = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Q0 (Int) Bool)
+            (assert (Q0 7))
+            (assert (forall ((x Int)) (=> (and (Q0 x) (= x 7)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        TpaConfig tcfg;
+        tcfg.verify_solution = false;
+        tcfg.use_karr_invariants = false;
+        TpaResult tu = ChcTpa::solve(empty_tr_unsat, tcfg);
+        CHECK(tu.status == LBool::UNSAT);
+        CHECK_MSG(ChcVerifier::verify_counterexample(empty_tr_unsat, tu.cex, verr), verr);
+    }
+
     std::cout << "[PASS] test_tpa_and_kind_engines\n";
     ++g_passed;
 }

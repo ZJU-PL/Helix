@@ -1358,9 +1358,11 @@ struct LinearTS {
             out.active_param_slot.resize(1);
             out.active_param_slot[0].resize(rs.arity());
             for (size_t j = 0; j < rs.arity(); ++j) {
-                TermVariable* xv = rs.canonical_params[j];
+                Sort* ps = rs.canonical_params[j]->sort();
+                TermVariable* xv = th.create_fresh_term_variable(
+                    "ts_x_" + std::to_string(j), ps);
                 TermVariable* xpv = th.create_fresh_term_variable(
-                    "xp_" + std::to_string(j), xv->sort());
+                    "ts_xp_" + std::to_string(j), ps);
                 out.active_param_slot[0][j] = static_cast<uint32_t>(j);
                 out.x.push_back(xv);
                 out.xp.push_back(xpv);
@@ -2264,28 +2266,39 @@ public:
                 size_t bi = pick_firing_index(th_, w0, bad_sels, ts_.bads.size());
                 ChcCounterexample cex = ts_.build_cex(ts_.facts[ii].clause_id, {}, ts_.bads[bi]);
                 if (try_finalize_unsat(std::move(cex), res)) return res;
-            } else if (r0 == LBool::UNSAT) {
-                // Quick check: does a direct Craig interpolant of (Init_eff, Bad_eff) already work?
-                Term* itp0 = compute_clean_interpolant(
-                    th_, init_eff_, bad_eff_, x0_, /*strong_a_shadow=*/true, timeout_, cfg_.sat_solver);
-                if (itp0) {
-                    Term* cand = simplify_chc_term(th_, mk_conj(th_, std::vector<Term*>{aux_inv_, itp0}));
-                    if (check_ts_consecution(ts_, cand, nullptr, nullptr, timeout_, cfg_.sat_solver)) {
-                        if (try_finalize_sat(cand, res)) return res;
-                    }
+                res.reason_unknown = is_timed_out(timeout_) ? "timeout" : "cex-verification-failed";
+                return res;
+            }
+            if (r0 != LBool::UNSAT) {
+                res.reason_unknown = is_timed_out(timeout_) ? "timeout" : "init-bad-unknown";
+                return res;
+            }
+            // r0 == LBool::UNSAT:
+            // Quick check: does a direct Craig interpolant of (Init_eff, Bad_eff) already work?
+            Term* itp0 = compute_clean_interpolant(
+                th_, init_eff_, bad_eff_, x0_, /*strong_a_shadow=*/true, timeout_, cfg_.sat_solver);
+            if (itp0) {
+                Term* cand = simplify_chc_term(th_, mk_conj(th_, std::vector<Term*>{aux_inv_, itp0}));
+                if (check_ts_consecution(ts_, cand, nullptr, nullptr, timeout_, cfg_.sat_solver)) {
+                    if (try_finalize_sat(cand, res)) return res;
                 }
             }
         }
 
         if (ts_.trans.empty()) {
-            // No transitions at all and 0-step Init /\ Bad was UNSAT -> Init_eff or !Bad_qf is inductive!
+            // No transitions at all and 0-step Init /\ Bad was proved UNSAT -> !Bad_qf or Aux /\ itp0 is inductive!
             if (ts_.bad_qf_exact) {
                 Term* cand = simplify_chc_term(th_, th_.mk_not(ts_.instantiate_bad_qf(x0_)));
                 if (try_finalize_sat(cand, res)) return res;
             }
             Term* itp0 = compute_clean_interpolant(
-                th_, init_eff_, bad_eff_, x0_, /*strong_a_shadow=*/true, timeout_, cfg_.sat_solver);
-            if (itp0 && try_finalize_sat(itp0, res)) return res;
+                th_, init_eff_, bad_eff_, x0_, /*strong_a_shadow=*/false, timeout_, cfg_.sat_solver);
+            if (itp0) {
+                Term* cand = simplify_chc_term(th_, mk_conj(th_, std::vector<Term*>{aux_inv_, itp0}));
+                if (try_finalize_sat(cand, res)) return res;
+            }
+            res.reason_unknown = is_timed_out(timeout_) ? "timeout" : "empty-trans-invariant-failed";
+            return res;
         }
 
         // 3. Initialize persistent base solver (level 0 exact T^{<=1}) and mine frame equalities
@@ -2825,8 +2838,7 @@ private:
             if (!probe && mid_r && mid_r != mid_pt) {
                 ConcreteTrace tr1;
                 PowerStatus s1 = try_refute_half(from_x0, mid_r, tr1);
-                if (s1 == PowerStatus::Unreachable ||
-                    levels_[level - 1]->lemmas.size() > prev_lemmas_before) {
+                if (levels_[level - 1]->lemmas.size() > prev_lemmas_before) {
                     continue;
                 }
                 if (s1 == PowerStatus::Failed) return PowerStatus::Failed;
@@ -2834,22 +2846,21 @@ private:
                     Term* end_pt = mk_point_formula(tr1.end_vals);
                     ConcreteTrace tr2;
                     PowerStatus s2 = try_refute_half(end_pt, to_x0, tr2);
-                    if (s2 == PowerStatus::Unreachable ||
-                        levels_[level - 1]->lemmas.size() > prev_lemmas_before) {
+                    if (levels_[level - 1]->lemmas.size() > prev_lemmas_before) {
                         continue;
                     }
                     if (s2 == PowerStatus::Reachable) {
                         out_trace = stitch_traces(tr1, tr2);
                         return PowerStatus::Reachable;
                     }
+                    if (s2 == PowerStatus::Failed) return PowerStatus::Failed;
                 }
             }
 
             if (!probe && mid_l && mid_l != mid_pt) {
                 ConcreteTrace tr2;
                 PowerStatus s2 = try_refute_half(mid_l, to_x0, tr2);
-                if (s2 == PowerStatus::Unreachable ||
-                    levels_[level - 1]->lemmas.size() > prev_lemmas_before) {
+                if (levels_[level - 1]->lemmas.size() > prev_lemmas_before) {
                     continue;
                 }
                 if (s2 == PowerStatus::Failed) return PowerStatus::Failed;
@@ -2859,20 +2870,22 @@ private:
             if (can_probe()) {
                 ConcreteTrace tr1, tr2;
                 PowerStatus s1 = try_refute_half(from_x0, mid_pt, tr1);
-                if (s1 == PowerStatus::Unreachable ||
-                    levels_[level - 1]->lemmas.size() > prev_lemmas_before) {
+                if (levels_[level - 1]->lemmas.size() > prev_lemmas_before) {
                     continue;
                 }
-                if (s1 == PowerStatus::Failed) return PowerStatus::Failed;
+                if (s1 == PowerStatus::Unreachable || s1 == PowerStatus::Failed) {
+                    return PowerStatus::Failed;
+                }
 
                 // Always check the sibling half if the first half was reachable or exceeded budget!
                 if (!probe || budget.node_budget > 0) {
                     PowerStatus s2 = try_refute_half(mid_pt, to_x0, tr2);
-                    if (s2 == PowerStatus::Unreachable ||
-                        levels_[level - 1]->lemmas.size() > prev_lemmas_before) {
+                    if (levels_[level - 1]->lemmas.size() > prev_lemmas_before) {
                         continue;
                     }
-                    if (s2 == PowerStatus::Failed) return PowerStatus::Failed;
+                    if (s2 == PowerStatus::Unreachable || s2 == PowerStatus::Failed) {
+                        return PowerStatus::Failed;
+                    }
 
                     if (s1 == PowerStatus::Reachable && s2 == PowerStatus::Reachable) {
                         out_trace = stitch_traces(tr1, tr2);
@@ -2891,26 +2904,29 @@ private:
             const int capped_cex_steps = static_cast<int>(std::min<uint32_t>(cfg_.max_cex_steps, 100000u));
             int cex_b1 = capped_cex_steps;
             PowerStatus es1 = check_power_concrete(level - 1, from_x0, mid_pt, cex_b1, ex1);
-            if (es1 == PowerStatus::Unreachable ||
-                levels_[level - 1]->lemmas.size() > prev_lemmas_before) {
+            if (levels_[level - 1]->lemmas.size() > prev_lemmas_before) {
                 continue;
+            }
+            if (es1 == PowerStatus::Unreachable || es1 == PowerStatus::Failed) {
+                return PowerStatus::Failed;
             }
             int cex_b2 = (es1 == PowerStatus::Reachable)
                              ? (capped_cex_steps - static_cast<int>(std::min<size_t>(ex1.trans_clauses.size(), 100000u)))
                              : capped_cex_steps;
             if (cex_b2 >= 0) {
                 PowerStatus es2 = check_power_concrete(level - 1, mid_pt, to_x0, cex_b2, ex2);
-                if (es2 == PowerStatus::Unreachable ||
-                    levels_[level - 1]->lemmas.size() > prev_lemmas_before) {
+                if (levels_[level - 1]->lemmas.size() > prev_lemmas_before) {
                     continue;
+                }
+                if (es2 == PowerStatus::Unreachable || es2 == PowerStatus::Failed) {
+                    return PowerStatus::Failed;
                 }
                 if (es1 == PowerStatus::Reachable && es2 == PowerStatus::Reachable) {
                     out_trace = stitch_traces(ex1, ex2);
                     return PowerStatus::Reachable;
                 }
-                if (es2 == PowerStatus::Failed) return PowerStatus::Failed;
             }
-            return (es1 == PowerStatus::Failed) ? PowerStatus::Failed : PowerStatus::BudgetExceeded;
+            return PowerStatus::BudgetExceeded;
         }
         return PowerStatus::Failed;
     }
@@ -2977,15 +2993,17 @@ private:
             const size_t prev_cnt = levels_[level - 1]->lemmas.size();
             ConcreteTrace t1, t2;
             PowerStatus s1 = check_power_concrete(level - 1, from_x0, mid_pt, step_budget, t1);
-            if (s1 == PowerStatus::Unreachable || levels_[level - 1]->lemmas.size() > prev_cnt) {
+            if (levels_[level - 1]->lemmas.size() > prev_cnt) {
                 continue;
             }
+            if (s1 == PowerStatus::Unreachable) return PowerStatus::Failed;
             if (s1 != PowerStatus::Reachable) return s1;
 
             PowerStatus s2 = check_power_concrete(level - 1, mid_pt, to_x0, step_budget, t2);
-            if (s2 == PowerStatus::Unreachable || levels_[level - 1]->lemmas.size() > prev_cnt) {
+            if (levels_[level - 1]->lemmas.size() > prev_cnt) {
                 continue;
             }
+            if (s2 == PowerStatus::Unreachable) return PowerStatus::Failed;
             if (s2 != PowerStatus::Reachable) return s2;
 
             out_trace = stitch_traces(t1, t2);
