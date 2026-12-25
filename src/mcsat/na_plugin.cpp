@@ -606,6 +606,13 @@ void NaPlugin::construct(PluginContext* ctx) {
     lp_var_order_size_ = 0;
 }
 
+const lp_feasibility_set_t* NaPlugin::get_feasible_set_for_term(TermId pos_term) const noexcept {
+    if (!ctx_ || pos_term == kNullTerm) return nullptr;
+    const VariableId v = ctx_->var_db().find_var(unsigned_term(pos_term));
+    if (v == kNullVar) return nullptr;
+    return feasible_set_db_.get(v);
+}
+
 bool NaPlugin::has_processed_assignment(VariableId x) const noexcept {
     const Trail& trail = ctx_->trail();
     return trail.has_value(x) && trail.get_index(x) < trail_i_;
@@ -885,8 +892,38 @@ void NaPlugin::new_term_notify(TermId pos_term, TrailToken& prop) {
 
     if (k == TermKind::ARITH_VAR || k == TermKind::ARITH_ITE ||
         ((k == TermKind::UF_APP || k == TermKind::SELECT) && ctx_->terms().is_arith(pos_term))) {
-        ctx_->var_db().get_or_create_var(pos_term);
+        const VariableId t_var = ctx_->var_db().get_or_create_var(pos_term);
         get_or_add_lp_var(pos_term);
+
+        if (ctx_->options().na_bound) {
+            if (global_bound_term_ == kNullTerm) {
+                global_bound_term_ = ctx_->terms().mk_arith_var("__mcsat_B", /*is_int=*/true);
+            }
+            if (pos_term == global_bound_term_) {
+                ctx_->request_top_decision(t_var);
+                const RationalPoly bp = RationalPoly::from_var(global_bound_term_);
+                const int32_t min_b = std::max<int32_t>(0, ctx_->options().na_bound_min);
+                TermId min_lem = ctx_->terms().mk_rpoly_ge(
+                    bp, RationalPoly::from_bigint(BigInt(min_b)));
+                prop.definition_lemma(min_lem, global_bound_term_);
+                if (ctx_->options().na_bound_max >= 0) {
+                    TermId max_lem = ctx_->terms().mk_rpoly_le(
+                        bp, RationalPoly::from_bigint(BigInt(ctx_->options().na_bound_max)));
+                    prop.definition_lemma(max_lem, global_bound_term_);
+                }
+            } else {
+                // Ensure global_bound_term_ is registered so it gets top-decision & bounds.
+                ctx_->var_db().get_or_create_var(global_bound_term_);
+                const RationalPoly bp = RationalPoly::from_var(global_bound_term_);
+                const RationalPoly tp = RationalPoly::from_var(pos_term);
+                // -B <= t <= B  <=>  B - t >= 0  and  B + t >= 0
+                TermId ub = ctx_->terms().mk_rpoly_ge(bp, tp);
+                TermId lb = ctx_->terms().mk_rpoly_ge(
+                    RationalPoly::add(bp, tp), RationalPoly::zero());
+                prop.definition_lemma(ub, pos_term);
+                prop.definition_lemma(lb, pos_term);
+            }
+        }
         return;
     }
 
@@ -1739,12 +1776,16 @@ void NaPlugin::decide(VariableId x, TrailToken& decide_token, bool must) {
     assert(ctx_->var_db().is_arith(x));
     const bool x_is_int = ctx_->var_db().is_int(x);
     const lp_feasibility_set_t* fs = feasible_set_db_.get(x);
+    const bool is_global_bound =
+        (global_bound_term_ != kNullTerm && ctx_->var_db().get_term(x) == global_bound_term_);
 
     // After restarts on non-point integer variables, occasionally diversify away from
     // cached / boundary integer values to avoid infinite monotone enumeration on
     // unbounded Diophantine SAT problems (e.g. x > 0, y > 0, z > 0, z^2 = x^2 + y^2).
+    // Never diversify the global search bound __mcsat_B, and respect fresh L2O hints
+    // until a restart occurs.
     const bool diversify_int =
-        x_is_int && restarts_ > 0 && (next_rng() % 2 == 0) &&
+        x_is_int && !is_global_bound && restarts_since_l2o_ > 0 && (next_rng() % 2 == 0) &&
         (fs == nullptr || !feasibility_set_is_point_int(fs));
 
     // Check cached hints first.
@@ -2557,6 +2598,7 @@ void NaPlugin::pop() {
 void NaPlugin::event_notify(PluginEvent ev) {
     if (ev == PluginEvent::SOLVER_RESTART) {
         ++restarts_;
+        ++restarts_since_l2o_;
     }
 }
 

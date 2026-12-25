@@ -529,7 +529,8 @@ void Preprocessor::collect_referenced_elim_defs(TermId root, std::vector<TermId>
 
 void Preprocessor::preprocess_batch(const std::vector<TermId>& input,
                                     const VariableDB& var_db,
-                                    std::vector<TermId>& output) {
+                                    std::vector<TermId>& output,
+                                    bool allow_arith_elim) {
     std::vector<TermId> work;
     work.reserve(input.size());
     for (TermId f : input) {
@@ -861,7 +862,8 @@ void Preprocessor::preprocess_batch(const std::vector<TermId>& input,
                 return;
             }
             const TermKind tk = terms_.kind(unsigned_term(work[i]));
-            if (tk != TermKind::BOOL_EQ && !(is_pos_term(work[i]) && tk == TermKind::POLY_EQ0)) {
+            if (tk != TermKind::BOOL_EQ &&
+                !(allow_arith_elim && is_pos_term(work[i]) && tk == TermKind::POLY_EQ0)) {
                 continue;
             }
             if (round_extracted) {

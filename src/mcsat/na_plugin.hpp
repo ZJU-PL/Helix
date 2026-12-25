@@ -63,8 +63,11 @@ public:
     uint64_t num_conflicts() const noexcept { return stat_conflicts_; }
     uint64_t num_int_conflicts() const noexcept { return stat_int_conflicts_; }
 
-    // Exposes LibPoly assignment for external exact evaluation if needed.
+    // Exposes LibPoly assignment & current feasible sets for external hints (e.g. L2O).
     const lp_assignment_t* lp_assignment() const noexcept { return lp_assignment_; }
+    const lp_feasibility_set_t* get_feasible_set_for_term(TermId pos_term) const noexcept;
+    TermId global_bound_term() const noexcept { return global_bound_term_; }
+    void on_l2o_hints_applied() noexcept { restarts_since_l2o_ = 0; }
 
 private:
     struct PolyConstraint {
@@ -195,11 +198,15 @@ private:
     std::unordered_map<VariableId, EvalCacheEntry> eval_cache_;
     std::unordered_map<VariableId, FeasibleCacheEntry> fs_cache_[2];
 
+    // Global search bound variable (__mcsat_B) when options.na_bound is enabled.
+    TermId global_bound_term_ = kNullTerm;
+
     // Stats & deterministic RNG for post-restart integer diversification
     uint64_t stat_propagations_ = 0;
     uint64_t stat_conflicts_ = 0;
     uint64_t stat_int_conflicts_ = 0;
     uint64_t restarts_ = 0;
+    uint64_t restarts_since_l2o_ = 0;
     uint64_t rng_state_ = 0x9e3779b97f4a7c15ULL;
 
     uint64_t next_rng() noexcept {

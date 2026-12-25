@@ -1164,6 +1164,10 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         auto& mo = mcsat_bridge_->options();
         mo.na_mgcd = options_.mcsat_na_mgcd();
         mo.na_nlsat = options_.mcsat_na_nlsat();
+        mo.na_bound = options_.mcsat_na_bound();
+        mo.na_bound_min = static_cast<int32_t>(options_.mcsat_na_bound_min());
+        mo.na_bound_max = static_cast<int32_t>(options_.mcsat_na_bound_max());
+        mo.l2o = options_.mcsat_l2o();
         mo.partial_restart = options_.mcsat_partial_restart();
         mo.random_seed = static_cast<uint64_t>(options_.random_seed());
         mo.resource_limit = options_.resource_limit() > 0

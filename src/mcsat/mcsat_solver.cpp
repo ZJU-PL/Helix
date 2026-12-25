@@ -123,7 +123,8 @@ McsatSolver::McsatSolver(TerminationRequest* term_req)
     : term_req_(term_req),
       var_db_(terms_),
       trail_(var_db_),
-      preprocessor_(terms_) {
+      preprocessor_(terms_),
+      l2o_(terms_, var_db_) {
     var_db_.set_new_var_listener([this](VariableId v) {
         trail_.on_new_variable(v);
         var_queue_.on_new_variable(v);
@@ -169,6 +170,7 @@ void McsatSolver::reset() {
     assumptions_decided_level_ = -1;
     level_to_assump_idx_.clear();
     unsat_assumption_indices_.clear();
+    active_l2o_assumptions_.clear();
     user_scopes_.clear();
     inconsistent_push_calls_ = 0;
     elim_model_.clear();
@@ -178,6 +180,7 @@ void McsatSolver::reset() {
     stat_restarts_ = 0;
     stat_lemmas_ = 0;
 
+    l2o_.clear();
     preprocessor_.clear();
     var_queue_.clear();
     trail_.clear();
@@ -312,9 +315,11 @@ void McsatSolver::assert_formulas(const std::vector<TermId>& fs) {
     if (!trail_.is_consistent()) return;
 
     std::vector<TermId> pre;
-    preprocessor_.preprocess_batch(fs, var_db_, pre);
+    const bool allow_arith_elim = !(options_.na_bound && options_.na_bound_max >= 0);
+    preprocessor_.preprocess_batch(fs, var_db_, pre, allow_arith_elim);
 
     for (TermId f : pre) {
+        l2o_.add_assertion(f);
         if (!trail_.is_consistent()) break;
         assert_formula_raw(f);
         flush_pending_lemmas();
@@ -359,6 +364,7 @@ void McsatSolver::push() {
     push_internal();
     trail_.new_base_level();
     preprocessor_.push();
+    l2o_.push();
 }
 
 void McsatSolver::pop(uint32_t levels) {
@@ -376,6 +382,7 @@ void McsatSolver::pop(uint32_t levels) {
         const uint32_t new_base = trail_.pop_base_level();
         backtrack_to(new_base, false);
         preprocessor_.pop();
+        l2o_.pop();
 
         for (auto& p : plugins_) {
             p->on_user_pop(new_base);
@@ -509,7 +516,23 @@ void McsatSolver::process_requests() {
 
     if (req_recache_ && trail_.is_at_base_level()) {
         req_recache_ = false;
-        trail_.recache(recache_round_++);
+        if (options_.l2o && (recache_round_ % 2 == 0)) {
+            const bool use_cached = ((recache_round_ / 2) % 3 != 2);
+            auto* na_ptr = static_cast<NaPlugin*>(plugins_[na_plugin_id_].get());
+            const L2OResult lres = l2o_.run(trail_, *na_ptr, use_cached, active_l2o_assumptions_);
+            if (lres != L2OResult::SKIPPED) {
+                if (lres == L2OResult::SOLUTION_FOUND) {
+                    na_ptr->on_l2o_hints_applied();
+                }
+                trail_.clear_extra_cache(/*keep_best=*/true);
+            } else {
+                trail_.recache(recache_round_ / 2);
+            }
+        } else {
+            const uint32_t rp = options_.l2o ? (recache_round_ / 2) : recache_round_;
+            trail_.recache(rp);
+        }
+        ++recache_round_;
     }
 }
 
@@ -947,11 +970,14 @@ McsatStatus McsatSolver::solve_with_assumptions(const std::vector<TermId>& assum
     };
     std::vector<ActiveAssump> active_assumps;
     active_assumps.reserve(assumptions.size());
+    active_l2o_assumptions_.clear();
+    active_l2o_assumptions_.reserve(assumptions.size());
 
     for (size_t i = 0; i < assumptions.size(); ++i) {
         std::vector<TermId> ref_defs;
         preprocessor_.collect_referenced_elim_defs(assumptions[i], ref_defs);
         for (TermId def_eq : ref_defs) {
+            l2o_.add_assertion(def_eq);
             assert_formula_raw(def_eq);
             flush_pending_lemmas();
             if (!trail_.is_consistent()) {
@@ -976,6 +1002,7 @@ McsatStatus McsatSolver::solve_with_assumptions(const std::vector<TermId>& assum
             return status_;
         }
         active_assumps.push_back(ActiveAssump{i, lit, v, is_pos_term(lit)});
+        active_l2o_assumptions_.push_back(lit);
     }
 
     rng_state_ = options_.random_seed ? options_.random_seed : 11350294ULL;
@@ -985,7 +1012,7 @@ McsatStatus McsatSolver::solve_with_assumptions(const std::vector<TermId>& assum
     luby.reset(options_.restart_interval);
     uint32_t restart_resource = 0;
 
-    uint64_t recache_limit = stat_conflicts_ + 500;
+    uint64_t recache_limit = stat_conflicts_ + (options_.l2o ? 50ULL : 500ULL);
     uint32_t recache_round = 0;
     bool run_learning = true;
     size_t assump_cursor = 0;
@@ -1024,8 +1051,9 @@ McsatStatus McsatSolver::solve_with_assumptions(const std::vector<TermId>& assum
             ++recache_round;
             req_recache_ = true;
             double lg = std::log10(static_cast<double>(recache_round + 9));
+            const double scale = options_.l2o ? 50.0 : 250.0;
             recache_limit = stat_conflicts_ +
-                static_cast<uint64_t>(static_cast<double>(recache_round) * lg * lg * lg * 250.0);
+                static_cast<uint64_t>(static_cast<double>(recache_round) * lg * lg * lg * scale);
             continue;
         }
 

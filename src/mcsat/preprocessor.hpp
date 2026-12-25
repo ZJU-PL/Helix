@@ -29,7 +29,8 @@ public:
     // and outputs the simplified assertions to assert into MCSAT.
     void preprocess_batch(const std::vector<TermId>& input,
                           const VariableDB& var_db,
-                          std::vector<TermId>& output);
+                          std::vector<TermId>& output,
+                          bool allow_arith_elim = true);
 
     bool is_eliminated(TermId pos_var) const noexcept {
         return arith_subst_.count(pos_var) > 0 || bool_subst_.count(pos_var) > 0;

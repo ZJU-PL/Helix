@@ -1,6 +1,7 @@
 #include "test_helpers.hpp"
 
 #ifdef HELIX_HAS_LIBPOLY
+#include "mcsat/l2o.hpp"
 #include "mcsat/mcsat_solver.hpp"
 #endif
 
@@ -1947,6 +1948,270 @@ static void test_mcsat_uf_weq_incremental() {
     std::cout << "[PASS] test_mcsat_uf_weq_incremental\n";
     ++g_passed;
 }
+
+static void test_mcsat_na_bound() {
+    // 1. Standalone QF_NRA with na_bound=true: small solution, larger solution (B grows), UNSAT.
+    {
+        McsatSolver solver;
+        solver.options().na_bound = true;
+        auto& t = solver.terms();
+        TermId x = t.mk_arith_var("x", false);
+        TermId y = t.mk_arith_var("y", false);
+        RationalPoly xp = RationalPoly::from_var(x);
+        RationalPoly yp = RationalPoly::from_var(y);
+        // x^2 + y^2 = 25 /\ x > 3 /\ y > 0  -> requires B >= 4 (x=4, y=3 or similar)
+        RationalPoly sum2 = RationalPoly::add(RationalPoly::mul(xp, xp), RationalPoly::mul(yp, yp));
+        solver.assert_formulas({
+            t.mk_rpoly_eq(sum2, RationalPoly::from_bigint(BigInt(25))),
+            t.mk_rpoly_gt(xp, RationalPoly::from_bigint(BigInt(3))),
+            t.mk_rpoly_gt(yp, RationalPoly::zero()),
+        });
+        CHECK(solver.solve() == McsatStatus::SAT);
+        McsatValue vx, vy;
+        CHECK(solver.get_value(x, vx) && solver.get_value(y, vy));
+        CHECK(vx.is_lp() && vy.is_lp());
+    }
+
+    // 2. SMT-LIB QF_NIA with :mcsat-na-bound true (needs B growth to B >= 5), plus model check
+    //    and verifying internal __mcsat_B does NOT leak into get-model output.
+    {
+        std::string out = run_smt2(R"(
+            (set-logic QF_NIA)
+            (set-option :produce-models true)
+            (declare-const x Int) (declare-const y Int) (declare-const z Int)
+            (assert (> x 0)) (assert (> y 0)) (assert (> z 0))
+            (assert (= (+ (* x x) (* y y)) (* z z)))
+            (check-sat)
+            (get-model)
+        )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}, {":model-check-mode", "true"}});
+        CHECK(out.find("sat\n") == 0);
+        CHECK(out.find("__mcsat_B") == std::string::npos);
+    }
+
+    // 3. :mcsat-na-bound-min and :mcsat-na-bound-max semantics.
+    //    x >= 10 /\ x^2 = 100 -> SAT with max=10, UNSAT with max=9.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NIA)
+        (declare-const x Int)
+        (assert (>= x 10))
+        (assert (= (* x x) 100))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}, {":mcsat-na-bound-max", "10"}, {":model-check-mode", "true"}})) == "sat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NIA)
+        (declare-const x Int)
+        (assert (>= x 10))
+        (assert (= (* x x) 100))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}, {":mcsat-na-bound-max", "9"}})) == "unsat");
+
+    // Direct definitional equality (= x 5) must also respect :mcsat-na-bound-max 3 when :mcsat=on.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NIA)
+        (declare-const x Int)
+        (assert (= x 5))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}, {":mcsat-na-bound-max", "3"}})) == "unsat");
+
+    // min > max is immediately UNSAT.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real)
+        (assert (>= x 0.0))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}, {":mcsat-na-bound-min", "5"}, {":mcsat-na-bound-max", "3"}})) == "unsat");
+
+    // min <= max with feasible solution in range.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real) (declare-const y Real)
+        (assert (= (* x x) 2.0))
+        (assert (= (+ x y) 5.0))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}, {":mcsat-na-bound-min", "2"}, {":mcsat-na-bound-max", "10"},
+         {":model-check-mode", "true"}})) == "sat");
+
+    // 4. UNSAT QF_NRA with unbounded na_bound (soundness/completeness check).
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real) (declare-const y Real)
+        (assert (= (+ (* x x) (* y y)) 1.0))
+        (assert (>= (+ x y) 2.0))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}})) == "unsat");
+
+    // 5. Incremental push/pop with :mcsat-na-bound true.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NIA)
+        (declare-const x Int) (declare-const y Int)
+        (assert (> x 0))
+        (push 1)
+        (assert (= (* x x) 16))
+        (assert (= y (+ x 1)))
+        (check-sat)
+        (pop 1)
+        (push 1)
+        (assert (= (* x x) 3))
+        (check-sat)
+        (pop 1)
+        (assert (= (* x x) 49))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}, {":model-check-mode", "true"}})) == "sat\nunsat\nsat");
+
+    std::cout << "[PASS] test_mcsat_na_bound\n";
+    ++g_passed;
+}
+
+static void test_mcsat_l2o() {
+    // 1. Direct unit test of L2O hill-climbing on nonlinear real & integer systems.
+    {
+        McsatTermTable tt;
+        VariableDB vdb(tt);
+        Trail trail(vdb);
+        vdb.set_new_var_listener([&](VariableId v) { trail.on_new_variable(v); });
+
+        struct MiniCtx final : public PluginContext {
+            McsatTermTable& t;
+            VariableDB& db;
+            Trail& tr;
+            McsatOptions opts;
+            MiniCtx(McsatTermTable& tt_, VariableDB& db_, Trail& tr_) : t(tt_), db(db_), tr(tr_) {}
+            uint32_t plugin_id() const noexcept override { return 0; }
+            McsatTermTable& terms() noexcept override { return t; }
+            const McsatTermTable& terms() const noexcept override { return t; }
+            VariableDB& var_db() noexcept override { return db; }
+            const VariableDB& var_db() const noexcept override { return db; }
+            const Trail& trail() const noexcept override { return tr; }
+            const McsatOptions& options() const noexcept override { return opts; }
+            void bump_variable(VariableId, uint32_t) override {}
+            void request_top_decision(VariableId) override {}
+            void hint_next_decision(VariableId) override {}
+            void hint_value(VariableId, const McsatValue&) override {}
+            void request_restart() override {}
+            void request_gc() override {}
+        } ctx(tt, vdb, trail);
+
+        NaPlugin na;
+        na.construct(&ctx);
+
+        TermId x = tt.mk_arith_var("x", true);
+        TermId y = tt.mk_arith_var("y", true);
+        TermId b = tt.mk_bool_var("b");
+        VariableId vx = vdb.get_or_create_var(x);
+        VariableId vy = vdb.get_or_create_var(y);
+        VariableId vb = vdb.get_or_create_var(b);
+
+        RationalPoly xp = RationalPoly::from_var(x);
+        RationalPoly yp = RationalPoly::from_var(y);
+        // x >= 2, y >= 2, x*y = 12, b <=> (x + y = 7)
+        TermId c1 = tt.mk_rpoly_ge(xp, RationalPoly::from_bigint(BigInt(2)));
+        TermId c2 = tt.mk_rpoly_ge(yp, RationalPoly::from_bigint(BigInt(2)));
+        TermId c3 = tt.mk_rpoly_eq(RationalPoly::mul(xp, yp), RationalPoly::from_bigint(BigInt(12)));
+        TermId c4 = tt.mk_bool_eq(b, tt.mk_rpoly_eq(RationalPoly::add(xp, yp),
+                                                    RationalPoly::from_bigint(BigInt(7))));
+
+        L2O l2o(tt, vdb);
+        l2o.add_assertion(c1);
+        l2o.add_assertion(c2);
+        l2o.add_assertion(c3);
+        l2o.add_assertion(c4);
+
+        CHECK(l2o.run(trail, na, false) != L2OResult::SKIPPED);
+        CHECK(l2o.num_runs() == 1);
+        CHECK(trail.has_cached_value(vx));
+        CHECK(trail.has_cached_value(vy));
+        CHECK(trail.has_cached_value(vb));
+        CHECK(trail.get_cached_value(vx).is_integer());
+        CHECK(trail.get_cached_value(vy).is_integer());
+
+        // Scoped push/pop and unsupported UF term skip.
+        l2o.push();
+        McsatSortId us = tt.mk_uninterp_sort("U");
+        FuncSymId f = tt.mk_func_symbol("f", {us}, kIntSort);
+        TermId u = tt.mk_uninterp_var("u", us);
+        TermId fu = tt.mk_uf_app(f, {u});
+        l2o.add_assertion(tt.mk_rpoly_eq(RationalPoly::from_var(fu), RationalPoly::zero()));
+        CHECK(l2o.run(trail, na, false) == L2OResult::SKIPPED);
+        l2o.pop();
+        CHECK(l2o.run(trail, na, true) == L2OResult::SOLUTION_FOUND);
+    }
+
+    // 2. End-to-end SMT-LIB QF_NRA SAT & UNSAT with :mcsat-l2o true.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real) (declare-const y Real) (declare-const z Real)
+        (assert (= (+ (* x x) (* y y)) 25.0))
+        (assert (= (* x y) 12.0))
+        (assert (= (+ x y z) 10.0))
+        (assert (> x y))
+        (assert (> y 0.0))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":mcsat-l2o", "true"}, {":model-check-mode", "true"}})) == "sat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real) (declare-const y Real)
+        (assert (= (+ (* x x) (* y y)) 1.0))
+        (assert (> (* x y) 1.0))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":mcsat-l2o", "true"}})) == "unsat");
+
+    // 3. End-to-end SMT-LIB QF_NIA with :mcsat-l2o true, ARITH_ITE, XOR, and incremental push/pop.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NIA)
+        (declare-const x Int) (declare-const y Int) (declare-const z Int)
+        (declare-const p Bool) (declare-const q Bool)
+        (assert (xor p q))
+        (assert (= z (ite p (* x x) (+ (* x x) 1))))
+        (assert (> x 2))
+        (assert (> y 2))
+        (assert (= (+ z (* y y)) 50))
+        (push 1)
+        (assert (= (+ x y) 10))
+        (check-sat)
+        (pop 1)
+        (assert (= (+ x y) 100))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":mcsat-l2o", "true"}, {":model-check-mode", "true"}})) == "sat\nunsat");
+
+    // 4. Graceful skip on QF_UFNRA when :mcsat-l2o true is set globally.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UFNRA)
+        (declare-fun f (Real) Real)
+        (declare-const x Real) (declare-const y Real)
+        (assert (= (* x x) 2.0))
+        (assert (= (* y y) 2.0))
+        (assert (> x 0.0))
+        (assert (> y 0.0))
+        (assert (not (= (f x) (f y))))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":mcsat-l2o", "true"}})) == "unsat");
+
+    // 5. Combined :mcsat-l2o true + :mcsat-na-bound true on QF_NRA and QF_NIA.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NIA)
+        (declare-const a Int) (declare-const b Int) (declare-const c Int)
+        (assert (> a 0)) (assert (> b 0)) (assert (> c 0))
+        (assert (= (+ (* a a) (* b b)) (* c c)))
+        (assert (> c 6))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":mcsat-l2o", "true"}, {":mcsat-na-bound", "true"}, {":model-check-mode", "true"}})) == "sat");
+
+    // 6. check-sat-assuming with :mcsat-l2o true.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real) (declare-const y Real)
+        (declare-const p Bool) (declare-const q Bool)
+        (assert (=> p (= (+ (* x x) (* y y)) 4.0)))
+        (assert (=> q (>= (+ x y) 3.0)))
+        (check-sat-assuming (p q))
+        (check-sat-assuming (p (not q)))
+    )", {{":mcsat", "on"}, {":mcsat-l2o", "true"}, {":model-check-mode", "true"}})) == "unsat\nsat");
+
+    std::cout << "[PASS] test_mcsat_l2o\n";
+    ++g_passed;
+}
 #endif // HELIX_HAS_LIBPOLY
 
 int run_mcsat_tests() {
@@ -1969,6 +2234,8 @@ int run_mcsat_tests() {
     test_mcsat_uf_nl_arith();
     test_mcsat_weq_arrays();
     test_mcsat_uf_weq_incremental();
+    test_mcsat_na_bound();
+    test_mcsat_l2o();
     std::cout << "\nAll " << g_passed << " MCSAT unit tests passed!\n";
 #else
     std::cout << "[SKIP] MCSAT tests skipped (HELIX_HAS_LIBPOLY not defined)\n";

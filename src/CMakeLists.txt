@@ -143,6 +143,7 @@ if(HELIX_HAS_LIBPOLY)
         mcsat/uf_plugin.cpp
         mcsat/na_feasible_set_db.cpp
         mcsat/na_plugin.cpp
+        mcsat/l2o.cpp
         mcsat/preprocessor.cpp
         mcsat/mcsat_solver.cpp
         mcsat/helix_mcsat_bridge.cpp

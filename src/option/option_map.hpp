@@ -143,6 +143,10 @@ public:
     const std::string& mcsat_mode() const noexcept { return mcsat_mode_; }
     bool mcsat_na_mgcd() const noexcept { return mcsat_na_mgcd_; }
     bool mcsat_na_nlsat() const noexcept { return mcsat_na_nlsat_; }
+    bool mcsat_na_bound() const noexcept { return mcsat_na_bound_; }
+    int64_t mcsat_na_bound_min() const noexcept { return mcsat_na_bound_min_; }
+    int64_t mcsat_na_bound_max() const noexcept { return mcsat_na_bound_max_; }
+    bool mcsat_l2o() const noexcept { return mcsat_l2o_; }
     bool mcsat_partial_restart() const noexcept { return mcsat_partial_restart_; }
     const std::string& opt_priority() const noexcept { return opt_priority_; }
     const std::string& opt_maxsat_engine() const noexcept { return opt_maxsat_engine_; }
@@ -221,6 +225,10 @@ private:
     std::string mcsat_mode_ = "auto";
     bool mcsat_na_mgcd_ = false;
     bool mcsat_na_nlsat_ = false;
+    bool mcsat_na_bound_ = false;
+    int64_t mcsat_na_bound_min_ = -1;
+    int64_t mcsat_na_bound_max_ = -1;
+    bool mcsat_l2o_ = false;
     bool mcsat_partial_restart_ = true;
     std::string opt_priority_ = "lex";
     std::string opt_maxsat_engine_ = "maxres";

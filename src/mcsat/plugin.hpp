@@ -20,6 +20,10 @@ enum class PluginEvent : uint8_t {
 struct McsatOptions {
     bool na_mgcd = false;
     bool na_nlsat = false;
+    bool na_bound = false;
+    int32_t na_bound_min = -1;
+    int32_t na_bound_max = -1;
+    bool l2o = false;
     bool partial_restart = true;
     uint32_t restart_interval = 10;
     uint64_t random_seed = 11350294ULL;

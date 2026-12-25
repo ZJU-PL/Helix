@@ -79,6 +79,10 @@ void OptionMap::init_defaults() {
     mcsat_mode_ = "auto";
     mcsat_na_mgcd_ = false;
     mcsat_na_nlsat_ = false;
+    mcsat_na_bound_ = false;
+    mcsat_na_bound_min_ = -1;
+    mcsat_na_bound_max_ = -1;
+    mcsat_l2o_ = false;
     mcsat_partial_restart_ = true;
     logger_.set_loglevel(verbosity_);
     check_type_ = CheckType::FULL;
@@ -167,6 +171,10 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":mcsat" ||
            key == ":mcsat-na-mgcd" ||
            key == ":mcsat-na-nlsat" ||
+           key == ":mcsat-na-bound" ||
+           key == ":mcsat-na-bound-min" ||
+           key == ":mcsat-na-bound-max" ||
+           key == ":mcsat-l2o" ||
            key == ":mcsat-partial-restart" ||
            key == ":opt.priority" ||
            key == ":opt.maxsat_engine" ||
@@ -183,6 +191,7 @@ bool OptionMap::has_option(std::string_view key) const {
 void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
     if (key == smtlib::VERBOSITY || key == smtlib::TIMEOUT ||
         key == smtlib::REPRODUCIBLE_RESOURCE_LIMIT || key == smtlib::RANDOM_SEED ||
+        key == ":mcsat-na-bound-min" || key == ":mcsat-na-bound-max" ||
         key == ":opt.optsmt_bisect_rounds") {
         set(key, static_cast<int64_t>(std::stoll(std::string(raw))));
     } else if (key == smtlib::REGULAR_OUTPUT_CHANNEL || key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL ||
@@ -363,6 +372,24 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     }
     if (key == ":mcsat-na-mgcd") { mcsat_na_mgcd_ = as_bool(); return; }
     if (key == ":mcsat-na-nlsat") { mcsat_na_nlsat_ = as_bool(); return; }
+    if (key == ":mcsat-na-bound") { mcsat_na_bound_ = as_bool(); return; }
+    if (key == ":mcsat-na-bound-min") {
+        const int64_t v = as_i64();
+        if (v < -1 || v > INT32_MAX) {
+            throw SMTLIBException("Invalid mcsat-na-bound-min: " + std::to_string(v));
+        }
+        mcsat_na_bound_min_ = v;
+        return;
+    }
+    if (key == ":mcsat-na-bound-max") {
+        const int64_t v = as_i64();
+        if (v < -1 || v > INT32_MAX) {
+            throw SMTLIBException("Invalid mcsat-na-bound-max: " + std::to_string(v));
+        }
+        mcsat_na_bound_max_ = v;
+        return;
+    }
+    if (key == ":mcsat-l2o") { mcsat_l2o_ = as_bool(); return; }
     if (key == ":mcsat-partial-restart") { mcsat_partial_restart_ = as_bool(); return; }
     if (key == ":opt.priority") {
         std::string l = to_lower_copy(as_str());
@@ -484,6 +511,10 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":mcsat") return mcsat_mode_;
     if (key == ":mcsat-na-mgcd") return mcsat_na_mgcd_;
     if (key == ":mcsat-na-nlsat") return mcsat_na_nlsat_;
+    if (key == ":mcsat-na-bound") return mcsat_na_bound_;
+    if (key == ":mcsat-na-bound-min") return mcsat_na_bound_min_;
+    if (key == ":mcsat-na-bound-max") return mcsat_na_bound_max_;
+    if (key == ":mcsat-l2o") return mcsat_l2o_;
     if (key == ":mcsat-partial-restart") return mcsat_partial_restart_;
     if (key == ":opt.priority") return opt_priority_;
     if (key == ":opt.maxsat_engine") return opt_maxsat_engine_;

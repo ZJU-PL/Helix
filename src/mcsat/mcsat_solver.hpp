@@ -3,6 +3,7 @@
 #include "mcsat/bool_plugin.hpp"
 #include "mcsat/conflict.hpp"
 #include "mcsat/ite_plugin.hpp"
+#include "mcsat/l2o.hpp"
 #include "mcsat/mcsat_term_table.hpp"
 #include "mcsat/mcsat_types.hpp"
 #include "mcsat/na_plugin.hpp"
@@ -69,6 +70,8 @@ public:
     uint64_t num_decisions() const noexcept { return stat_decisions_; }
     uint64_t num_restarts() const noexcept { return stat_restarts_; }
     uint64_t num_lemmas() const noexcept { return stat_lemmas_; }
+    uint64_t num_l2o_runs() const noexcept { return l2o_.num_runs(); }
+    uint64_t num_l2o_solutions() const noexcept { return l2o_.num_solutions(); }
 
 private:
     class SolverPluginContext;
@@ -124,6 +127,7 @@ private:
     Trail trail_;
     VarQueue var_queue_;
     Preprocessor preprocessor_;
+    L2O l2o_;
 
     std::vector<std::unique_ptr<Plugin>> plugins_;
     std::vector<std::unique_ptr<SolverPluginContext>> plugin_ctxs_;
@@ -155,6 +159,7 @@ private:
     int32_t assumptions_decided_level_ = -1;
     std::unordered_map<uint32_t, size_t> level_to_assump_idx_;
     std::vector<size_t> unsat_assumption_indices_;
+    std::vector<TermId> active_l2o_assumptions_;
 
     // Incremental user push/pop
     std::vector<ScopeState> user_scopes_;
