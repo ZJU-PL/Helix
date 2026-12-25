@@ -384,7 +384,7 @@ int32_t AigCnfEncoder::encode(AigLit root) {
                     int32_t sc = lit_of(c);
                     int32_t st_l = lit_of(t);
                     int32_t se = lit_of(e);
-                    // 4-clause Tseitin encoding for sv <-> ite(sc, st_l, se):
+                    // 6-clause propagation-complete Tseitin encoding for sv <-> ite(sc, st_l, se):
                     sat_.add_clause({-sc, -sv, st_l});
                     sat_.add_clause({-sc, sv, -st_l});
                     sat_.add_clause({sc, -sv, se});
@@ -392,6 +392,12 @@ int32_t AigCnfEncoder::encode(AigLit root) {
                     ++stats_.num_ites;
                     stats_.num_clauses += 4;
                     stats_.num_lits += 12;
+                    if (st_l != se && st_l != -se) {
+                        sat_.add_clause({st_l, se, -sv});
+                        sat_.add_clause({-st_l, -se, sv});
+                        stats_.num_clauses += 2;
+                        stats_.num_lits += 6;
+                    }
                 } else if (match_maj(p, c, t, e)) {
                     int32_t sa = lit_of(c);
                     int32_t sb = lit_of(t);

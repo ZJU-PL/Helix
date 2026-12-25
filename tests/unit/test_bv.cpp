@@ -4656,7 +4656,7 @@ static void test_bv_bitwuzla_parity_rewrites() {
     }
 #endif
 
-    // 8. AigCnfEncoder 4-clause match_ite and parent_count > 1 guard.
+    // 8. AigCnfEncoder 6-clause propagation-complete match_ite and parent_count > 1 guard.
     {
         Theory th(Logics::value_of("QF_BV"));
         auto sat1 = make_sat_solver(kBvBackend, th, silent);
@@ -4665,8 +4665,8 @@ static void test_bv_bitwuzla_parity_rewrites() {
         AigLit ite = mgr1.mk_ite(c, t, e);
         AigCnfEncoder enc1(mgr1, *sat1);
         enc1.encode(ite);
-        chk(enc1.stats().num_ites == 1 && enc1.stats().num_clauses == 4 && enc1.stats().num_lits == 12,
-            "match_ite uses 4-clause Tseitin encoding");
+        chk(enc1.stats().num_ites == 1 && enc1.stats().num_clauses == 6 && enc1.stats().num_lits == 18,
+            "match_ite uses 6-clause propagation-complete Tseitin encoding");
 
         auto sat2 = make_sat_solver(kBvBackend, th, silent);
         AigMgr mgr2;
@@ -5279,6 +5279,339 @@ static void test_bv_udiv_urem_galois_rewrites() {
     std::cout << "[PASS] test_bv_udiv_urem_galois_rewrites\n";
 }
 
+static void test_bv_yices2_quick_wins() {
+    using namespace helix::bv;
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "FAIL test_bv_yices2_quick_wins: " << msg << "\n";
+            std::abort();
+        }
+    };
+    // 1. AigCnfEncoder: 6-clause propagation-complete ITE.
+#ifdef HELIX_HAS_CADICAL
+    {
+        DefaultLogger silent;
+        silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
+        Theory th(Logics::value_of("QF_BV"));
+        // Verify ITE consensus clauses unit-propagate sv when t == e (c unassigned).
+        for (int val = 0; val <= 1; ++val) {
+            auto sat = make_sat_solver("cadical", th, silent);
+            AigMgr mgr;
+            AigLit c = mgr.mk_var(), t = mgr.mk_var(), e = mgr.mk_var();
+            AigLit ite = mgr.mk_ite(c, t, e);
+            AigCnfEncoder enc(mgr, *sat);
+            int32_t sv = enc.encode(ite);
+            int32_t st = enc.encode(t);
+            int32_t se = enc.encode(e);
+            sat->add_clause({val ? st : -st});
+            sat->add_clause({val ? se : -se});
+            sat->simplify();
+            chk(sat->fixed(sv) == (val ? 1 : -1),
+                "match_ite consensus clauses propagate sv when t == e with c unassigned");
+        }
+    }
+#endif
+
+    // 2. BitBlaster: exhaustive bv_eq / bv_ult / bv_slt / bv_smod + MSB-cut + shifter fixed_part.
+    {
+        auto eval_aig = [](const AigMgr& mgr, AigLit root, const std::vector<bool>& vals) -> bool {
+            std::vector<uint8_t> memo(mgr.num_nodes(), 2);
+            std::function<bool(AigLit)> go = [&](AigLit l) -> bool {
+                if (l == AIG_TRUE) return true;
+                if (l == AIG_FALSE) return false;
+                AigLit p = aig_var(l);
+                size_t idx = static_cast<size_t>(p - 2);
+                bool v;
+                if (memo[idx] != 2) {
+                    v = (memo[idx] != 0);
+                } else {
+                    const auto& n = mgr.node(p);
+                    if (n.is_input()) v = vals[idx];
+                    else v = go(n.left) && go(n.right);
+                    memo[idx] = v ? 1 : 0;
+                }
+                return aig_is_neg(l) ? !v : v;
+            };
+            return go(root);
+        };
+        auto eval_bits = [&](const AigMgr& mgr, const Bits& bs, const std::vector<bool>& vals) -> uint32_t {
+            uint32_t r = 0;
+            for (size_t i = 0; i < bs.size(); ++i) {
+                if (eval_aig(mgr, bs[i], vals)) r |= (1u << i);
+            }
+            return r;
+        };
+
+        // 2a. Exhaustive equivalence of bv_eq, bv_ult, bv_slt, bv_smod for widths 1..4.
+        for (uint32_t w = 1; w <= 4; ++w) {
+            AigMgr mgr;
+            BitBlaster bb(mgr);
+            Bits a = bb.bv_var(w), b = bb.bv_var(w);
+            AigLit eq_l = bb.bv_eq(a, b);
+            AigLit ult_l = bb.bv_ult(a, b);
+            AigLit slt_l = bb.bv_slt(a, b);
+            Bits smod_b = bb.bv_smod(a, b);
+            uint32_t mask = (1u << w) - 1u;
+            int32_t sign_bit = static_cast<int32_t>(1u << (w - 1));
+            auto to_signed = [&](uint32_t x) -> int32_t {
+                return (x & static_cast<uint32_t>(sign_bit))
+                           ? static_cast<int32_t>(x) - static_cast<int32_t>(1u << w)
+                           : static_cast<int32_t>(x);
+            };
+            std::vector<bool> vals(mgr.num_nodes(), false);
+            for (uint32_t av = 0; av < (1u << w); ++av) {
+                for (uint32_t bv = 0; bv < (1u << w); ++bv) {
+                    for (uint32_t i = 0; i < w; ++i) {
+                        vals[static_cast<size_t>(aig_var(a[i]) - 2)] = ((av >> i) & 1u) != 0;
+                        vals[static_cast<size_t>(aig_var(b[i]) - 2)] = ((bv >> i) & 1u) != 0;
+                    }
+                    chk(eval_aig(mgr, eq_l, vals) == (av == bv), "bv_eq exhaustive match");
+                    chk(eval_aig(mgr, ult_l, vals) == (av < bv), "bv_ult exhaustive match");
+                    chk(eval_aig(mgr, slt_l, vals) == (to_signed(av) < to_signed(bv)), "bv_slt exhaustive match");
+                    int32_t sa = to_signed(av), sb = to_signed(bv);
+                    int32_t ref_smod = 0;
+                    if (sb == 0) {
+                        ref_smod = sa;
+                    } else {
+                        int32_t aa = sa < 0 ? -sa : sa;
+                        int32_t ab = sb < 0 ? -sb : sb;
+                        int32_t u = aa % ab;
+                        if (u == 0) ref_smod = 0;
+                        else if (sa >= 0 && sb >= 0) ref_smod = u;
+                        else if (sa < 0 && sb >= 0) ref_smod = -u + sb;
+                        else if (sa >= 0 && sb < 0) ref_smod = u + sb;
+                        else ref_smod = -u;
+                    }
+                    uint32_t expected_smod = static_cast<uint32_t>(ref_smod) & mask;
+                    chk(eval_bits(mgr, smod_b, vals) == expected_smod, "bv_smod exhaustive match");
+                }
+            }
+        }
+
+        // 2b. MSB-cut & zero-alloc bv_eq short-circuit.
+        {
+            AigMgr mgr;
+            BitBlaster bb(mgr);
+            Bits a = bb.bv_var(8), b = bb.bv_var(8);
+            b[7] = mgr.mk_not(a[7]);
+            size_t before = mgr.num_nodes();
+            chk(bb.bv_eq(a, b) == AIG_FALSE, "bv_eq short-circuits on complementary MSB");
+            chk(mgr.num_nodes() == before, "bv_eq short-circuit allocates 0 AIG nodes");
+            chk(bb.bv_ult(a, b) == b[7], "bv_ult MSB-cut returns b[7] with 0 AIG nodes");
+            chk(bb.bv_slt(a, b) == a[7], "bv_slt MSB-cut returns a[7] with 0 AIG nodes");
+            chk(mgr.num_nodes() == before, "bv_ult/bv_slt MSB-cut allocates 0 AIG nodes");
+        }
+
+        // 2c. Shifter fixed_part extraction + overflow on non-power-of-2 width (w=6).
+        {
+            AigMgr mgr;
+            BitBlaster bb(mgr);
+            Bits a = bb.bv_var(6);
+            AigLit v0 = mgr.mk_var();
+            // Shift amount = 6 + v0 (fixed_part = 2 + 4 = 6 >= w=6): unconditional overflow, 0 new gates!
+            Bits sh_ovf = {v0, AIG_TRUE, AIG_TRUE, AIG_FALSE, AIG_FALSE, AIG_FALSE};
+            size_t before = mgr.num_nodes();
+            Bits shl_ovf = bb.bv_shl(a, sh_ovf);
+            Bits lshr_ovf = bb.bv_lshr(a, sh_ovf);
+            Bits ashr_ovf = bb.bv_ashr(a, sh_ovf);
+            chk(mgr.num_nodes() == before, "shifter fixed_part >= w allocates 0 AIG nodes");
+            for (size_t i = 0; i < 6; ++i) {
+                chk(shl_ovf[i] == AIG_FALSE, "bv_shl fixed_part >= w is 0");
+                chk(lshr_ovf[i] == AIG_FALSE, "bv_lshr fixed_part >= w is 0");
+                chk(ashr_ovf[i] == a[5], "bv_ashr fixed_part >= w is sign bit");
+            }
+
+            // Mixed partial-constant shift: b = {v0, TRUE, v2, FALSE, FALSE, FALSE} => shift in {2,3,6,7}.
+            AigLit v2 = mgr.mk_var();
+            Bits sh_mix = {v0, AIG_TRUE, v2, AIG_FALSE, AIG_FALSE, AIG_FALSE};
+            Bits shl_mix = bb.bv_shl(a, sh_mix);
+            Bits lshr_mix = bb.bv_lshr(a, sh_mix);
+            Bits ashr_mix = bb.bv_ashr(a, sh_mix);
+            std::vector<bool> vals(mgr.num_nodes(), false);
+            for (uint32_t av : {0u, 1u, 0x15u, 0x2au, 0x3fu}) {
+                for (uint32_t sv0 = 0; sv0 <= 1; ++sv0) {
+                    for (uint32_t sv2 = 0; sv2 <= 1; ++sv2) {
+                        for (uint32_t i = 0; i < 6; ++i)
+                            vals[static_cast<size_t>(aig_var(a[i]) - 2)] = ((av >> i) & 1u) != 0;
+                        vals[static_cast<size_t>(aig_var(v0) - 2)] = (sv0 != 0);
+                        vals[static_cast<size_t>(aig_var(v2) - 2)] = (sv2 != 0);
+                        uint32_t sh = 2u + sv0 + (sv2 << 2);
+                        uint32_t ref_shl = (sh >= 6) ? 0u : ((av << sh) & 0x3fu);
+                        uint32_t ref_lshr = (sh >= 6) ? 0u : (av >> sh);
+                        uint32_t ref_ashr = (sh >= 6) ? ((av & 0x20u) ? 0x3fu : 0u)
+                                                      : (((av & 0x20u) ? ((av >> sh) | (0x3fu << (6 - sh))) : (av >> sh)) & 0x3fu);
+                        chk(eval_bits(mgr, shl_mix, vals) == ref_shl, "bv_shl mixed fixed_part exact");
+                        chk(eval_bits(mgr, lshr_mix, vals) == ref_lshr, "bv_lshr mixed fixed_part exact");
+                        chk(eval_bits(mgr, ashr_mix, vals) == ref_ashr, "bv_ashr mixed fixed_part exact");
+                    }
+                }
+            }
+        }
+    }
+
+    // Helper for end-to-end SMT-LIB2 runs.
+    auto run_smt = [&](const std::string& smt) -> std::string {
+        struct CaptureErrLog : LogProxy {
+            std::string errs;
+            void log(int level, const std::string& msg) override {
+                if (level <= 1) errs += msg + "\n";
+            }
+        } log;
+        OptionMap opts(log);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        chk(parser.parse_string(smt) == 0, "parse_string ok");
+        chk(log.errs.empty(), log.errs.c_str());
+        return out.str();
+    };
+
+    // 3. Lazy BV ops with level-0 sat_->fixed() bit folding (64-bit mul/div/smod + push/pop + LRAT).
+    {
+        // Clauses force y = 8 at SAT level-0 without syntactic (= y #x...) substitution,
+        // exercising fold_fixed + pow2 shortcut inside blast_lazy_bv_op.
+        std::string smt =
+            "(set-option :produce-models true)\n"
+            "(set-logic QF_BV)\n"
+            "(declare-const x (_ BitVec 64))\n"
+            "(declare-const y (_ BitVec 64))\n"
+            "(assert (bvule y #x0000000000000008))\n"
+            "(assert (bvuge y #x0000000000000008))\n"
+            "(assert (bvugt x #x0000000000000010))\n"
+            "(assert (bvult x #x0000000000000100))\n"
+            "(push 1)\n"
+            "(assert (distinct (bvmul x y) (bvshl x #x0000000000000003)))\n"
+            "(check-sat)\n"
+            "(pop 1)\n"
+            "(push 1)\n"
+            "(assert (distinct (bvudiv x y) (bvlshr x #x0000000000000003)))\n"
+            "(check-sat)\n"
+            "(pop 1)\n"
+            "(push 1)\n"
+            "(assert (= (bvsmod (bvneg x) y) #x0000000000000003))\n"
+            "(check-sat)\n"
+            "(pop 1)\n";
+        chk(run_smt(smt) == "unsat\nunsat\nsat\n",
+            "lazy 64-bit mul/udiv/smod with level-0 fixed bits + push/pop");
+
+#ifdef HELIX_HAS_CADICAL
+        // Verify LRAT proof remains valid on 64-bit lazy bvsmod (fold_fixed disabled in LRAT mode).
+        {
+            struct CaptureErrLog : LogProxy {
+                std::string errs;
+                void log(int level, const std::string& msg) override {
+                    if (level <= 1) errs += msg + "\n";
+                }
+            } log;
+            OptionMap opts(log);
+            std::ostringstream out;
+            HelixSolver solver(opts);
+            SMTLIB2Parser parser(solver, opts, out);
+            std::string lrat_smt =
+                "(set-option :produce-proofs true)\n"
+                "(set-option :proof-check-mode true)\n"
+                "(set-option :proof-format lrat)\n"
+                "(set-logic QF_BV)\n"
+                "(declare-const x (_ BitVec 40))\n"
+                "(declare-const y (_ BitVec 40))\n"
+                "(assert (bvule y #x0000000005))\n"
+                "(assert (bvuge y #x0000000005))\n"
+                "(assert (bvugt x #x0000000000))\n"
+                "(assert (bvult x #x0000000005))\n"
+                "(assert (distinct (bvsmod x y) x))\n"
+                "(check-sat)\n";
+            chk(parser.parse_string(lrat_smt) == 0 && log.errs.empty(), "lrat lazy bvsmod parse ok");
+            chk(out.str().find("unsat") != std::string::npos, "lrat lazy bvsmod unsat");
+            chk(solver.bv_theory() && solver.bv_theory()->lrat_mode(), "lrat mode active");
+            std::string err;
+            LratStats st;
+            chk(verify_lrat_indexed(solver.bv_theory()->traced_original_clauses(),
+                                    solver.bv_theory()->last_lrat_proof(),
+                                    solver.bv_theory()->last_sat_assumptions(),
+                                    err, &st),
+                ("lrat lazy bvsmod verify failed: " + err).c_str());
+        }
+#endif
+    }
+
+    // 4. InSearchOpaqueChecker: single-bit BV/Bool UF congruence + Array select congruence + push/pop.
+    {
+        // 4a. QF_UFBV: opaque transitivity -> BV-returning UF, Bool-returning UF, mixed-arg UF.
+        std::string ufbv_smt =
+            "(set-logic QF_UFBV)\n"
+            "(declare-sort U 0)\n"
+            "(declare-const a U)\n"
+            "(declare-const b U)\n"
+            "(declare-const c U)\n"
+            "(declare-const k (_ BitVec 16))\n"
+            "(declare-fun f (U) (_ BitVec 32))\n"
+            "(declare-fun p (U) Bool)\n"
+            "(declare-fun g (U (_ BitVec 16)) (_ BitVec 32))\n"
+            "(assert (= a b))\n"
+            "(push 1)\n"
+            "(assert (= b c))\n"
+            "(assert (not (= (f a) (f c))))\n"
+            "(check-sat)\n"
+            "(pop 1)\n"
+            "(push 1)\n"
+            "(assert (= b c))\n"
+            "(assert (p a))\n"
+            "(assert (not (p c)))\n"
+            "(check-sat)\n"
+            "(pop 1)\n"
+            "(push 1)\n"
+            "(assert (= b c))\n"
+            "(assert (= (bvand (g a k) #x00000001) #x00000001))\n"
+            "(assert (= (bvand (g c k) #x00000001) #x00000000))\n"
+            "(check-sat)\n"
+            "(pop 1)\n"
+            "(push 1)\n"
+            "(assert (not (= (f a) (f c))))\n"
+            "(assert (p a))\n"
+            "(assert (not (p c)))\n"
+            "(check-sat)\n"
+            "(pop 1)\n";
+        chk(run_smt(ufbv_smt) == "unsat\nunsat\nunsat\nsat\n",
+            "QF_UFBV single-bit BV/Bool/mixed-arg UF congruence + push/pop");
+
+        // 4b. QF_AUFBV: array equality transitivity + BV/Bool select congruence + push/pop.
+        std::string aufbv_smt =
+            "(set-logic QF_AUFBV)\n"
+            "(declare-sort U 0)\n"
+            "(declare-const a1 (Array U (_ BitVec 32)))\n"
+            "(declare-const a2 (Array U (_ BitVec 32)))\n"
+            "(declare-const a3 (Array U (_ BitVec 32)))\n"
+            "(declare-const u1 U)\n"
+            "(declare-const u2 U)\n"
+            "(declare-const b1 (Array (_ BitVec 8) Bool))\n"
+            "(declare-const b2 (Array (_ BitVec 8) Bool))\n"
+            "(declare-const idx (_ BitVec 8))\n"
+            "(assert (= a1 a2))\n"
+            "(push 1)\n"
+            "(assert (= a2 a3))\n"
+            "(assert (= u1 u2))\n"
+            "(assert (distinct (select a1 u1) (select a3 u2)))\n"
+            "(check-sat)\n"
+            "(pop 1)\n"
+            "(push 1)\n"
+            "(assert (= b1 b2))\n"
+            "(assert (select b1 idx))\n"
+            "(assert (not (select b2 idx)))\n"
+            "(check-sat)\n"
+            "(pop 1)\n"
+            "(push 1)\n"
+            "(assert (distinct (select a1 u1) (select a3 u2)))\n"
+            "(assert (select b1 idx))\n"
+            "(assert (not (select b2 idx)))\n"
+            "(check-sat)\n"
+            "(pop 1)\n";
+        chk(run_smt(aufbv_smt) == "unsat\nunsat\nsat\n",
+            "QF_AUFBV single-bit BV/Bool select congruence + push/pop");
+    }
+
+    std::cout << "[PASS] test_bv_yices2_quick_wins\n";
+}
+
 int run_bv_tests() {
     test_bv_four_phases();
     test_bv_merge_table();
@@ -5307,6 +5640,7 @@ int run_bv_tests() {
     test_bv_ripple_carry_elim();
     test_bv_and_ite_zero_and_shifted_interval();
     test_bv_udiv_urem_galois_rewrites();
+    test_bv_yices2_quick_wins();
     std::cout << "All bv tests passed!\n";
     return 0;
 }

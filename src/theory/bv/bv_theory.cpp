@@ -1093,12 +1093,11 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
                 res = bb_->bv_ite(e.sa, bb_->bv_neg(e.ur), e.ur);
             } else {
                 Bits b = encode_bv(ps[1], env);
+                Bits r2 = bb_->bv_ite(e.sa, bb_->bv_neg(e.ur), e.ur);
                 Bits zero(w, AIG_FALSE);
-                AigLit u_eq_0 = bb_->bv_eq(e.ur, zero);
-                Bits neg_u = bb_->bv_neg(e.ur);
-                Bits r_neg_b = bb_->bv_ite(e.sa, neg_u, bb_->bv_add(e.ur, b));
-                Bits r_pos_b = bb_->bv_ite(e.sa, bb_->bv_add(neg_u, b), e.ur);
-                res = bb_->bv_ite(u_eq_0, zero, bb_->bv_ite(e.sb, r_neg_b, r_pos_b));
+                AigLit keep_r2 = aig_->mk_or(aig_->mk_iff(e.sa, e.sb), bb_->bv_eq(e.ur, zero));
+                res = (keep_r2 == AIG_TRUE) ? std::move(r2)
+                                            : bb_->bv_ite(keep_r2, r2, bb_->bv_add(r2, b));
             }
         }
     }
@@ -1649,37 +1648,146 @@ Bits BvTheory::encode_lazy_bv_op(LazyBvOp op, uint32_t w, Bits a_bits, Bits b_bi
 
 Bits BvTheory::blast_lazy_bv_op(const LazyBvOpEntry& e) {
     check_timeout();
+    // Fold level-0 permanently fixed SAT literals into constants before building wide
+    // multiplier/divider circuits (disabled in LRAT mode to keep original clauses self-contained).
+    auto fold_fixed = [&](const Bits& bs) -> Bits {
+        if (lrat_mode_ || sat_lrat_active_ || !sat_ || !enc_) return bs;
+        Bits out = bs;
+        for (AigLit& l : out) {
+            if (aig_is_const(l)) continue;
+            int32_t sl = enc_->encoded_sat_lit(l);
+            if (sl == 0) continue;
+            int fx = sat_->fixed(sl);
+            if (fx > 0) l = AIG_TRUE;
+            else if (fx < 0) l = AIG_FALSE;
+        }
+        return out;
+    };
+    Bits fa = fold_fixed(e.a_bits);
+    Bits fb = fold_fixed(e.b_bits);
+    uint32_t w = e.width;
+
+    BigInt ca, cb;
+    bool a_is_c = try_const_bits(fa, ca);
+    bool b_is_c = try_const_bits(fb, cb);
+    if (a_is_c && b_is_c) {
+        uint32_t ow = (e.op == LazyBvOp::UMULO || e.op == LazyBvOp::SMULO) ? 1u : w;
+        return bb_->bv_const(eval_exact_lazy_op(static_cast<uint8_t>(e.op), w, ca, cb), ow);
+    }
+    BigInt mod = BigInt::pow2(w);
+    BigInt ones = mod - BigInt(1);
+    BigInt half = BigInt::pow2(w - 1);
+    uint32_t pk = 0;
+
     if (e.op == LazyBvOp::MUL) {
-        if (e.a_bits == e.b_bits) return bb_->bv_mul_square(e.a_bits);
-        return bb_->bv_mul(e.a_bits, e.b_bits);
+        if (a_is_c) {
+            if (ca.is_zero()) return Bits(w, AIG_FALSE);
+            if (ca.is_one()) return fb;
+            if (ca == ones) return bb_->bv_neg(fb);
+            if (is_exact_pow2(ca, w, pk)) return shl_const_bits(fb, pk);
+        }
+        if (b_is_c) {
+            if (cb.is_zero()) return Bits(w, AIG_FALSE);
+            if (cb.is_one()) return fa;
+            if (cb == ones) return bb_->bv_neg(fa);
+            if (is_exact_pow2(cb, w, pk)) return shl_const_bits(fa, pk);
+        }
+        if (fa == fb) return bb_->bv_mul_square(fa);
+        return bb_->bv_mul(fa, fb);
     }
     if (e.op == LazyBvOp::UMULO) {
-        return Bits(1, bb_->bv_umulo(e.a_bits, e.b_bits));
+        if ((a_is_c && (ca.is_zero() || ca.is_one())) ||
+            (b_is_c && (cb.is_zero() || cb.is_one()))) {
+            return Bits(1, AIG_FALSE);
+        }
+        return Bits(1, bb_->bv_umulo(fa, fb));
     }
     if (e.op == LazyBvOp::SMULO) {
-        return Bits(1, bb_->bv_smulo(e.a_bits, e.b_bits));
+        if ((a_is_c && (ca.is_zero() || ca.is_one())) ||
+            (b_is_c && (cb.is_zero() || cb.is_one()))) {
+            return Bits(1, AIG_FALSE);
+        }
+        if (a_is_c && ca == ones) return Bits(1, bb_->bv_eq(fb, bb_->bv_const(half, w)));
+        if (b_is_c && cb == ones) return Bits(1, bb_->bv_eq(fa, bb_->bv_const(half, w)));
+        return Bits(1, bb_->bv_smulo(fa, fb));
     }
     if (e.op == LazyBvOp::UDIV || e.op == LazyBvOp::UREM) {
-        BitsPairKey pk{e.a_bits, e.b_bits};
-        auto it = lazy_udiv_rem_bits_.find(pk);
+        if (e.op == LazyBvOp::UDIV) {
+            if (b_is_c) {
+                if (cb.is_zero()) return Bits(w, AIG_TRUE);
+                if (cb.is_one()) return fa;
+                if (is_exact_pow2(cb, w, pk)) return lshr_const_bits(fa, pk);
+            }
+            if (a_is_c && ca.is_zero()) {
+                return bb_->bv_ite(bb_->bv_eq(fb, Bits(w, AIG_FALSE)),
+                                   Bits(w, AIG_TRUE), Bits(w, AIG_FALSE));
+            }
+            if (fa == fb) {
+                return bb_->bv_ite(bb_->bv_eq(fa, Bits(w, AIG_FALSE)),
+                                   Bits(w, AIG_TRUE), bb_->bv_const(BigInt(1), w));
+            }
+        } else {
+            if (b_is_c) {
+                if (cb.is_zero()) return fa;
+                if (cb.is_one()) return Bits(w, AIG_FALSE);
+                if (is_exact_pow2(cb, w, pk)) return low_mask_bits(fa, pk);
+            }
+            if (fa == fb || (a_is_c && ca.is_zero())) return Bits(w, AIG_FALSE);
+        }
+        BitsPairKey orig_pk{e.a_bits, e.b_bits};
+        auto it = lazy_udiv_rem_bits_.find(orig_pk);
         if (it == lazy_udiv_rem_bits_.end()) {
-            Bits q, r;
-            bb_->bv_udiv_urem(e.a_bits, e.b_bits, q, r);
-            it = lazy_udiv_rem_bits_.emplace(std::move(pk), std::make_pair(std::move(q), std::move(r))).first;
+            BitsPairKey bpk{fa, fb};
+            it = lazy_udiv_rem_bits_.find(bpk);
+            if (it == lazy_udiv_rem_bits_.end()) {
+                Bits q, r;
+                bb_->bv_udiv_urem(fa, fb, q, r);
+                auto val = std::make_pair(std::move(q), std::move(r));
+                if (fa != e.a_bits || fb != e.b_bits) {
+                    lazy_udiv_rem_bits_.emplace(std::move(orig_pk), val);
+                }
+                it = lazy_udiv_rem_bits_.emplace(std::move(bpk), std::move(val)).first;
+            }
         }
         return (e.op == LazyBvOp::UDIV) ? it->second.first : it->second.second;
     }
-    BitsPairKey pk{e.a_bits, e.b_bits};
-    auto it = lazy_sdiv_rem_bits_.find(pk);
+    if (e.op == LazyBvOp::SDIV) {
+        if (b_is_c) {
+            if (cb.is_zero()) {
+                return bb_->bv_ite(fa.back(), bb_->bv_const(BigInt(1), w), Bits(w, AIG_TRUE));
+            }
+            if (cb.is_one()) return fa;
+            if (cb == ones) return bb_->bv_neg(fa);
+        }
+        if (fa == fb) {
+            return bb_->bv_ite(bb_->bv_eq(fa, Bits(w, AIG_FALSE)),
+                               Bits(w, AIG_TRUE), bb_->bv_const(BigInt(1), w));
+        }
+    } else {
+        if (b_is_c) {
+            if (cb.is_zero()) return fa;
+            if (cb.is_one() || cb == ones) return Bits(w, AIG_FALSE);
+        }
+        if (fa == fb || (a_is_c && ca.is_zero())) return Bits(w, AIG_FALSE);
+    }
+    BitsPairKey orig_pk{e.a_bits, e.b_bits};
+    auto it = lazy_sdiv_rem_bits_.find(orig_pk);
     if (it == lazy_sdiv_rem_bits_.end()) {
-        AigLit sa = e.a_bits.back(), sb = e.b_bits.back();
-        Bits abs_a = bb_->bv_ite(sa, bb_->bv_neg(e.a_bits), e.a_bits);
-        Bits abs_b = bb_->bv_ite(sb, bb_->bv_neg(e.b_bits), e.b_bits);
-        SignedDivCacheEntry se;
-        se.sa = sa;
-        se.sb = sb;
-        bb_->bv_udiv_urem(abs_a, abs_b, se.uq, se.ur);
-        it = lazy_sdiv_rem_bits_.emplace(std::move(pk), std::move(se)).first;
+        BitsPairKey bpk{fa, fb};
+        it = lazy_sdiv_rem_bits_.find(bpk);
+        if (it == lazy_sdiv_rem_bits_.end()) {
+            AigLit sa = fa.back(), sb = fb.back();
+            Bits abs_a = bb_->bv_ite(sa, bb_->bv_neg(fa), fa);
+            Bits abs_b = bb_->bv_ite(sb, bb_->bv_neg(fb), fb);
+            SignedDivCacheEntry se;
+            se.sa = sa;
+            se.sb = sb;
+            bb_->bv_udiv_urem(abs_a, abs_b, se.uq, se.ur);
+            if (fa != e.a_bits || fb != e.b_bits) {
+                lazy_sdiv_rem_bits_.emplace(std::move(orig_pk), se);
+            }
+            it = lazy_sdiv_rem_bits_.emplace(std::move(bpk), std::move(se)).first;
+        }
     }
     const SignedDivCacheEntry& se = it->second;
     if (e.op == LazyBvOp::SDIV) {
@@ -1688,12 +1796,11 @@ Bits BvTheory::blast_lazy_bv_op(const LazyBvOpEntry& e) {
     if (e.op == LazyBvOp::SREM) {
         return bb_->bv_ite(se.sa, bb_->bv_neg(se.ur), se.ur);
     }
-    Bits zero(e.width, AIG_FALSE);
-    AigLit u_eq_0 = bb_->bv_eq(se.ur, zero);
-    Bits neg_u = bb_->bv_neg(se.ur);
-    Bits r_neg_b = bb_->bv_ite(se.sa, neg_u, bb_->bv_add(se.ur, e.b_bits));
-    Bits r_pos_b = bb_->bv_ite(se.sa, bb_->bv_add(neg_u, e.b_bits), se.ur);
-    return bb_->bv_ite(u_eq_0, zero, bb_->bv_ite(se.sb, r_neg_b, r_pos_b));
+    Bits r2 = bb_->bv_ite(se.sa, bb_->bv_neg(se.ur), se.ur);
+    Bits zero(w, AIG_FALSE);
+    AigLit keep_r2 = aig_->mk_or(aig_->mk_iff(se.sa, se.sb), bb_->bv_eq(se.ur, zero));
+    if (keep_r2 == AIG_TRUE) return r2;
+    return bb_->bv_ite(keep_r2, r2, bb_->bv_add(r2, fb));
 }
 
 bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<AigLit>&)>& emit) {
@@ -2183,9 +2290,9 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
         e.sq_blasted = true;
         if (added) return true;
     }
+    sat_->release_model();
     Bits exact_bits = blast_lazy_bv_op(e);
     AigLit eq_lit = bb_->bv_eq(e.out_bits, exact_bits);
-    sat_->release_model();
     enc_->assert_aig(eq_lit, 0);
     e.blasted = true;
     return true;
@@ -3330,6 +3437,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
         BvTheory& self;
         std::vector<std::vector<AigLit>> pending_canon;
         std::unordered_set<std::vector<AigLit>, LitClauseHash> pending_seen;
+        uint32_t call_count = 0;
         explicit InSearchOpaqueChecker(BvTheory& s) : self(s) {}
 
         void on_clause_sent(size_t idx) override {
@@ -3340,8 +3448,13 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
 
         bool check_model(const std::function<int32_t(int32_t)>& model_val,
                          std::vector<std::vector<int32_t>>& out_clauses) override {
+            constexpr uint32_t kMaxCallsPerSolve = 128;
+            constexpr size_t kMaxClausesPerCall = 64;
+            constexpr size_t kMaxScanTerms = 2048;
+            constexpr size_t kMaxBvBitsPerPair = 4;
             pending_canon.clear();
             pending_seen.clear();
+            if (++call_count > kMaxCallsPerSolve) return true;
             if (self.opaque_terms_.empty() || !self.enc_ || !self.aig_) return true;
             auto lookup_aig = [&](AigLit a) -> int32_t {
                 if (a == AIG_TRUE || a == AIG_FALSE || a == AIG_NULL) return 0;
@@ -3435,13 +3548,90 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                     if (sl == 0 || model_val(sl) != -1) return;
                     sat_cl.push_back(sl);
                 }
+                if (sat_cl.empty()) return;
                 if (self.emitted_lemmas_.count(canon) || !pending_seen.insert(canon).second) return;
                 pending_canon.push_back(std::move(canon));
                 out_clauses.push_back(std::move(sat_cl));
             };
 
+            // Check if term `t` has an in-search observable encoding (without allocating SAT vars).
+            auto has_observable_encoding = [&](Term* t) -> bool {
+                Sort* rs = t->sort()->real_sort();
+                if (rs->is_bitvec_sort()) return self.bv_cache_.count(t) > 0;
+                if (rs->is_bool_sort()) return self.bool_cache_.count(t) > 0;
+                return self.opaque_id_.count(t) > 0;
+            };
+
+            // Collect strictly falsified conflict conclusion literals for `t == r` over already-encoded
+            // SAT variables (zero new SAT vars):
+            //   - BV sort: up to kMaxBvBitsPerPair differing bits j => (~t[j] | r[j]) or (t[j] | ~r[j])
+            //   - Bool sort: (~t | r) or (t | ~r)
+            //   - Opaque sort: existing opaque_eq_cache_ literal (when FALSE)
+            struct ConflictTail { AigLit l1 = AIG_NULL; AigLit l2 = AIG_NULL; };
+            auto collect_term_conflicts = [&](Term* t, Term* r,
+                                              std::vector<ConflictTail>& tails) -> bool {
+                tails.clear();
+                if (t == r) return false;
+                Sort* rs = t->sort()->real_sort();
+                if (rs->is_bitvec_sort()) {
+                    auto it_t = self.bv_cache_.find(t);
+                    auto it_r = self.bv_cache_.find(r);
+                    if (it_t == self.bv_cache_.end() || it_r == self.bv_cache_.end()) return false;
+                    const Bits& bt = it_t->second;
+                    const Bits& br = it_r->second;
+                    if (bt.size() != br.size()) return false;
+                    for (size_t j = 0; j < bt.size() && tails.size() < kMaxBvBitsPerPair; ++j) {
+                        bool kt = false, kr = false;
+                        bool vt = aig_true(bt[j], kt);
+                        bool vr = aig_true(br[j], kr);
+                        if (kt && kr && vt != vr) {
+                            if (vt) tails.push_back({self.aig_->mk_not(bt[j]), br[j]});
+                            else tails.push_back({bt[j], self.aig_->mk_not(br[j])});
+                        }
+                    }
+                    return !tails.empty();
+                }
+                if (rs->is_bool_sort()) {
+                    auto it_t = self.bool_cache_.find(t);
+                    auto it_r = self.bool_cache_.find(r);
+                    if (it_t == self.bool_cache_.end() || it_r == self.bool_cache_.end()) return false;
+                    bool kt = false, kr = false;
+                    bool vt = aig_true(it_t->second, kt);
+                    bool vr = aig_true(it_r->second, kr);
+                    if (kt && kr && vt != vr) {
+                        if (vt) tails.push_back({self.aig_->mk_not(it_t->second), it_r->second});
+                        else tails.push_back({it_t->second, self.aig_->mk_not(it_r->second)});
+                        return true;
+                    }
+                    return false;
+                }
+                auto it_t = self.opaque_id_.find(t);
+                auto it_r = self.opaque_id_.find(r);
+                if (it_t == self.opaque_id_.end() || it_r == self.opaque_id_.end()) return false;
+                if (uf_find(it_t->second) == uf_find(it_r->second)) return false;
+                Term* ea = t->id() < r->id() ? t : r;
+                Term* eb = t->id() < r->id() ? r : t;
+                auto eq_it = self.opaque_eq_cache_.find(TermPairKey{ea, eb});
+                if (eq_it == self.opaque_eq_cache_.end()) return false;
+                tails.push_back({eq_it->second, AIG_NULL});
+                return true;
+            };
+            auto emit_with_tails = [&](const std::vector<AigLit>& base,
+                                       const std::vector<ConflictTail>& tails) {
+                std::vector<AigLit> cl;
+                cl.reserve(base.size() + 2);
+                for (const auto& tl : tails) {
+                    if (out_clauses.size() >= kMaxClausesPerCall) break;
+                    cl = base;
+                    if (tl.l1 != AIG_NULL) cl.push_back(tl.l1);
+                    if (tl.l2 != AIG_NULL) cl.push_back(tl.l2);
+                    try_emit_aig(cl);
+                }
+            };
+
             // 1. Opaque transitivity conflicts
             for (const auto& pk : self.opaque_eq_list_) {
+                if (out_clauses.size() >= kMaxClausesPerCall) break;
                 AigLit el = self.opaque_eq_cache_.at(pk);
                 bool known = false;
                 if (aig_true(el, known) || !known) continue;
@@ -3451,54 +3641,105 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                     try_emit_aig(cl);
                 }
             }
-            // 2. UF congruence conflicts on opaque-only signatures where eq var already exists
+            // 2. UF congruence conflicts (opaque, Bool, and single-bit BV return sorts)
+            std::vector<ConflictTail> tails;
             for (const auto& [fn, apps] : self.fun_solver_.uf_apps()) {
-                if (apps.size() < 2) continue;
-                if (!is_opaque_sort(fn->return_sort())) continue;
-                bool all_opaque = true;
+                if (out_clauses.size() >= kMaxClausesPerCall) break;
+                if (apps.size() < 2 || apps.size() > kMaxScanTerms) continue;
+                bool has_opaque_arg = false;
                 for (Sort* ps : fn->param_sorts()) {
-                    if (!is_opaque_sort(ps)) { all_opaque = false; break; }
+                    if (is_opaque_sort(ps)) { has_opaque_arg = true; break; }
                 }
-                if (!all_opaque) continue;
-                std::unordered_map<std::vector<uint32_t>, Term*,
-                                   std::function<size_t(const std::vector<uint32_t>&)>> rep_map(
-                    apps.size() * 2 + 1, [](const std::vector<uint32_t>& v) {
+                if (!has_opaque_arg) continue;
+                std::unordered_map<std::vector<uint64_t>, Term*,
+                                   std::function<size_t(const std::vector<uint64_t>&)>> rep_map(
+                    apps.size() * 2 + 1, [](const std::vector<uint64_t>& v) {
                         size_t h = v.size() * 0x9e3779b97f4a7c15ULL;
-                        for (uint32_t x : v) h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                        for (uint64_t x : v) {
+                            h ^= static_cast<size_t>(x) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                        }
                         return h;
                     });
                 for (Term* t : apps) {
+                    if (out_clauses.size() >= kMaxClausesPerCall) break;
+                    if (!has_observable_encoding(t)) continue;
                     auto ps = t->as_app()->parameters();
-                    std::vector<uint32_t> sig;
+                    std::vector<uint64_t> sig;
                     sig.reserve(ps.size());
                     bool ok = true;
                     for (Term* a : ps) {
-                        auto it = self.opaque_id_.find(a);
-                        if (it == self.opaque_id_.end()) { ok = false; break; }
-                        sig.push_back(uf_find(it->second));
+                        if (is_opaque_sort(a->sort())) {
+                            auto it = self.opaque_id_.find(a);
+                            if (it == self.opaque_id_.end()) { ok = false; break; }
+                            sig.push_back((uint64_t{1} << 63) | uf_find(it->second));
+                        } else {
+                            sig.push_back(static_cast<uint64_t>(a->id()));
+                        }
                     }
                     if (!ok) continue;
                     auto [it, ins] = rep_map.try_emplace(sig, t);
                     if (ins) continue;
                     Term* r = it->second;
-                    auto it_t = self.opaque_id_.find(t);
-                    auto it_r = self.opaque_id_.find(r);
-                    if (it_t == self.opaque_id_.end() || it_r == self.opaque_id_.end()) continue;
-                    if (uf_find(it_t->second) == uf_find(it_r->second)) continue;
-                    Term* ea = t->id() < r->id() ? t : r;
-                    Term* eb = t->id() < r->id() ? r : t;
-                    auto eq_it = self.opaque_eq_cache_.find(TermPairKey{ea, eb});
-                    if (eq_it == self.opaque_eq_cache_.end()) continue;
-                    std::vector<AigLit> cl;
+                    if (!collect_term_conflicts(t, r, tails)) continue;
+                    std::vector<AigLit> base;
                     bool ex_ok = true;
                     auto pr = r->as_app()->parameters();
                     for (size_t i = 0; i < ps.size(); ++i) {
-                        if (!explain_encoded(ps[i], pr[i], cl)) { ex_ok = false; break; }
+                        if (is_opaque_sort(ps[i]->sort())) {
+                            if (!explain_encoded(ps[i], pr[i], base)) { ex_ok = false; break; }
+                        } else if (ps[i] != pr[i]) {
+                            ex_ok = false;
+                            break;
+                        }
                     }
-                    if (ex_ok) {
-                        cl.push_back(eq_it->second);
-                        try_emit_aig(cl);
+                    if (ex_ok) emit_with_tails(base, tails);
+                }
+            }
+            // 3. Array select congruence conflicts over opaque-equal arrays / indices
+            //    (single-bit BV / Bool / opaque element conflicts with zero new SAT vars).
+            const auto& sels = self.array_solver_.selects();
+            if (out_clauses.size() < kMaxClausesPerCall && sels.size() >= 2 && sels.size() <= kMaxScanTerms) {
+                struct SelSig {
+                    uint32_t arr_rep;
+                    uint64_t idx_sig;
+                    bool operator==(const SelSig& o) const noexcept {
+                        return arr_rep == o.arr_rep && idx_sig == o.idx_sig;
                     }
+                };
+                struct SelSigHash {
+                    size_t operator()(const SelSig& k) const noexcept {
+                        size_t h = static_cast<size_t>(k.arr_rep) * 0x9e3779b97f4a7c15ULL;
+                        return h ^ (static_cast<size_t>(k.idx_sig) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+                    }
+                };
+                std::unordered_map<SelSig, size_t, SelSigHash> sel_rep;
+                sel_rep.reserve(sels.size() * 2 + 1);
+                for (size_t si = 0; si < sels.size(); ++si) {
+                    if (out_clauses.size() >= kMaxClausesPerCall) break;
+                    const auto& se = sels[si];
+                    if (!has_observable_encoding(se.sel_term)) continue;
+                    auto ait = self.opaque_id_.find(se.arr_term);
+                    if (ait == self.opaque_id_.end()) continue;
+                    uint64_t isig = 0;
+                    if (is_opaque_sort(se.idx_term->sort())) {
+                        auto iit = self.opaque_id_.find(se.idx_term);
+                        if (iit == self.opaque_id_.end()) continue;
+                        isig = (uint64_t{1} << 63) | uf_find(iit->second);
+                    } else {
+                        isig = static_cast<uint64_t>(se.idx_term->id());
+                    }
+                    auto [it, ins] = sel_rep.try_emplace(SelSig{uf_find(ait->second), isig}, si);
+                    if (ins) continue;
+                    const auto& re = sels[it->second];
+                    if (!collect_term_conflicts(se.sel_term, re.sel_term, tails)) continue;
+                    std::vector<AigLit> base;
+                    if (!explain_encoded(se.arr_term, re.arr_term, base)) continue;
+                    if (is_opaque_sort(se.idx_term->sort())) {
+                        if (!explain_encoded(se.idx_term, re.idx_term, base)) continue;
+                    } else if (se.idx_term != re.idx_term) {
+                        continue;
+                    }
+                    emit_with_tails(base, tails);
                 }
             }
             return out_clauses.empty();
@@ -3536,6 +3777,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
 
         if (sat_->supports_lazy_checker() && !opaque_terms_.empty() &&
             (!opaque_eq_list_.empty() || !ite_opaque_apps_.empty())) {
+            in_search_checker.call_count = 0;
             sat_->set_lazy_checker(&in_search_checker);
         } else {
             sat_->set_lazy_checker(nullptr);

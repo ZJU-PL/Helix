@@ -220,20 +220,36 @@ Bits BitBlaster::bv_mul_square(const Bits& a) {
 
 AigLit BitBlaster::bv_eq(const Bits& a, const Bits& b) {
     assert(a.size() == b.size());
+    // Pass 1 (zero AIG allocations): short-circuit if any bit pair is complementary.
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i] == mgr_.mk_not(b[i])) return AIG_FALSE;
+    }
     AigLit eq = AIG_TRUE;
     for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i] == b[i]) continue;
         eq = mgr_.mk_and(eq, mgr_.mk_iff(a[i], b[i]));
         if (eq == AIG_FALSE) return AIG_FALSE;
     }
     return eq;
 }
 
-AigLit BitBlaster::bv_ult(const Bits& a, const Bits& b) {
-    assert(a.size() == b.size());
+AigLit BitBlaster::bv_ult_prefix(const Bits& a, const Bits& b, size_t n) {
+    assert(n <= a.size() && n <= b.size());
+    // MSB-cut: if a[k] == ~b[k], bits [0..k-1] cannot affect the comparison and borrow
+    // leaving bit k is simply b[k] (1 when a[k]=0,b[k]=1; 0 when a[k]=1,b[k]=0).
+    size_t start = 0;
+    AigLit borrow = AIG_FALSE;
+    for (size_t i = n; i > 0; --i) {
+        if (a[i - 1] == mgr_.mk_not(b[i - 1])) {
+            borrow = b[i - 1];
+            start = i;
+            break;
+        }
+    }
     // Unsigned a < b ripple borrow: borrow_next = majority(~a[i], b[i], borrow).
     // Compiles to a single propagation-complete majority gate per bit (half the SAT vars of xor+ite!).
-    AigLit borrow = AIG_FALSE;
-    for (size_t i = 0; i < a.size(); ++i) {
+    for (size_t i = start; i < n; ++i) {
+        if (a[i] == b[i]) continue;
         if (b[i] == AIG_FALSE) {
             borrow = mgr_.mk_and(mgr_.mk_not(a[i]), borrow);
         } else if (b[i] == AIG_TRUE) {
@@ -249,6 +265,11 @@ AigLit BitBlaster::bv_ult(const Bits& a, const Bits& b) {
     return borrow;
 }
 
+AigLit BitBlaster::bv_ult(const Bits& a, const Bits& b) {
+    assert(a.size() == b.size());
+    return bv_ult_prefix(a, b, a.size());
+}
+
 AigLit BitBlaster::bv_ule(const Bits& a, const Bits& b) {
     return mgr_.mk_not(bv_ult(b, a));
 }
@@ -257,10 +278,16 @@ AigLit BitBlaster::bv_slt(const Bits& a, const Bits& b) {
     assert(a.size() == b.size() && !a.empty());
     size_t msb = a.size() - 1;
     AigLit sa = a[msb], sb = b[msb];
-    // If signs differ: a < b iff sa=1 and sb=0; else unsigned compare on all bits
-    AigLit diff_sign = mgr_.mk_and(sa, mgr_.mk_not(sb));
-    AigLit same_sign = mgr_.mk_and(mgr_.mk_iff(sa, sb), bv_ult(a, b));
-    return mgr_.mk_or(diff_sign, same_sign);
+    // Signed a < b: if signs differ, result is sa (a<0 <= b); if signs match, unsigned < on low msb bits.
+    if (sa == mgr_.mk_not(sb)) return sa;
+    if (sa == sb) return bv_ult_prefix(a, b, msb);
+    AigLit lo_lt = bv_ult_prefix(a, b, msb);
+    // Single maj3 gate: maj3(sa, ~sb, lo_lt) == (sa & ~sb) | ((sa == sb) & lo_lt).
+    if (sa == AIG_FALSE) return mgr_.mk_and(mgr_.mk_not(sb), lo_lt);
+    if (sa == AIG_TRUE) return mgr_.mk_or(mgr_.mk_not(sb), lo_lt);
+    if (sb == AIG_FALSE) return mgr_.mk_or(sa, lo_lt);
+    if (sb == AIG_TRUE) return mgr_.mk_and(sa, lo_lt);
+    return full_adder_carry(sa, mgr_.mk_not(sb), lo_lt);
 }
 
 AigLit BitBlaster::bv_sle(const Bits& a, const Bits& b) {
@@ -274,19 +301,30 @@ Bits BitBlaster::bv_shl(const Bits& a, const Bits& b) {
         if (w == 0) return {};
         return {mgr_.mk_and(a[0], mgr_.mk_not(b[0]))};
     }
-    // Check overflow: any shift bit at index >= log2_ceil(w) sets result to 0
     size_t logw = 0;
     while ((size_t{1} << logw) < w) ++logw;
+    // Sum constant-1 control bits first: if fixed_part >= w, shift unconditionally overflows to 0.
+    size_t fixed_part = 0;
+    for (size_t s = 0; s < logw; ++s) {
+        if (b[s] == AIG_TRUE) {
+            fixed_part += (size_t{1} << s);
+            if (fixed_part >= w) return Bits(w, AIG_FALSE);
+        }
+    }
+    // Check overflow: any shift bit at index >= log2_ceil(w) sets result to 0.
     AigLit overflow = AIG_FALSE;
     for (size_t i = logw; i < w; ++i) {
         overflow = mgr_.mk_or(overflow, b[i]);
+        if (overflow == AIG_TRUE) return Bits(w, AIG_FALSE);
     }
-    // O(w log w) barrel shifter stages
-    Bits cur = a;
+    // Pre-shift by constant fixed_part in O(w) with zero AIG gates.
+    Bits cur(w, AIG_FALSE);
+    for (size_t i = fixed_part; i < w; ++i) cur[i] = a[i - fixed_part];
+    // O(w log w) barrel shifter stages over remaining non-constant control bits.
     for (size_t s = 0; s < logw; ++s) {
-        size_t shift = size_t{1} << s;
         AigLit bit = b[s];
-        if (bit == AIG_FALSE) continue;
+        if (bit == AIG_FALSE || bit == AIG_TRUE) continue;
+        size_t shift = size_t{1} << s;
         Bits next(w, AIG_FALSE);
         for (size_t i = 0; i < w; ++i) {
             AigLit shifted = (i >= shift) ? cur[i - shift] : AIG_FALSE;
@@ -310,15 +348,24 @@ Bits BitBlaster::bv_shift_right_impl(const Bits& a, const Bits& b, AigLit fill_b
     }
     size_t logw = 0;
     while ((size_t{1} << logw) < w) ++logw;
+    size_t fixed_part = 0;
+    for (size_t s = 0; s < logw; ++s) {
+        if (b[s] == AIG_TRUE) {
+            fixed_part += (size_t{1} << s);
+            if (fixed_part >= w) return Bits(w, fill_bit);
+        }
+    }
     AigLit overflow = AIG_FALSE;
     for (size_t i = logw; i < w; ++i) {
         overflow = mgr_.mk_or(overflow, b[i]);
+        if (overflow == AIG_TRUE) return Bits(w, fill_bit);
     }
-    Bits cur = a;
+    Bits cur(w, fill_bit);
+    for (size_t i = 0; i + fixed_part < w; ++i) cur[i] = a[i + fixed_part];
     for (size_t s = 0; s < logw; ++s) {
-        size_t shift = size_t{1} << s;
         AigLit bit = b[s];
-        if (bit == AIG_FALSE) continue;
+        if (bit == AIG_FALSE || bit == AIG_TRUE) continue;
+        size_t shift = size_t{1} << s;
         Bits next(w, fill_bit);
         for (size_t i = 0; i < w; ++i) {
             AigLit shifted = (i + shift < w) ? cur[i + shift] : fill_bit;
@@ -417,31 +464,22 @@ Bits BitBlaster::bv_srem(const Bits& a, const Bits& b) {
 }
 
 Bits BitBlaster::bv_smod(const Bits& a, const Bits& b) {
-    // SMT-LIB 2 exact definition:
-    //   abs_s = msb_s ? -s : s, abs_t = msb_t ? -t : t
-    //   u = bvurem(abs_s, abs_t)
-    //   if u == 0: 0
-    //   elif !msb_s && !msb_t: u
-    //   elif  msb_s && !msb_t: bvadd(bvneg(u), t)
-    //   elif !msb_s &&  msb_t: bvadd(u, t)
-    //   else:                  bvneg(u)
-    // Check b = 0: u = |s|.
-    //   s = 0 => 0; s > 0 => s; s < 0 => -(-s) = s. Exact!
+    // Compact single-adder SMT-LIB 2 exact definition:
+    //   abs_a = msb_a ? -a : a, abs_b = msb_b ? -b : b
+    //   u  = bvurem(abs_a, abs_b)
+    //   r2 = msb_a ? -u : u
+    //   if (msb_a == msb_b) || (u == 0): r2  else: r2 + b
+    // Check b = 0: u = |a|, r2 = a, and r2 + 0 = a. Exact!
     AigLit sa = a.back();
     AigLit sb = b.back();
     Bits abs_a = bv_ite(sa, bv_neg(a), a);
     Bits abs_b = bv_ite(sb, bv_neg(b), b);
     Bits u = bv_urem(abs_a, abs_b);
+    Bits r2 = bv_ite(sa, bv_neg(u), u);
     Bits zero(a.size(), AIG_FALSE);
-    AigLit u_eq_0 = bv_eq(u, zero);
-    Bits neg_u = bv_neg(u);
-    Bits c_nn = u;
-    Bits c_pn = bv_add(neg_u, b);
-    Bits c_np = bv_add(u, b);
-    Bits c_pp = neg_u;
-    Bits r_neg_b = bv_ite(sa, c_pp, c_np);
-    Bits r_pos_b = bv_ite(sa, c_pn, c_nn);
-    return bv_ite(u_eq_0, zero, bv_ite(sb, r_neg_b, r_pos_b));
+    AigLit keep_r2 = mgr_.mk_or(mgr_.mk_iff(sa, sb), bv_eq(u, zero));
+    if (keep_r2 == AIG_TRUE) return r2;
+    return bv_ite(keep_r2, r2, bv_add(r2, b));
 }
 
 Bits BitBlaster::bv_concat(const Bits& hi, const Bits& lo) const {

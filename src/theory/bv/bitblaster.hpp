@@ -86,6 +86,7 @@ public:
 private:
     AigLit full_adder_sum(AigLit a, AigLit b, AigLit cin);
     AigLit full_adder_carry(AigLit a, AigLit b, AigLit cin);
+    AigLit bv_ult_prefix(const Bits& a, const Bits& b, size_t n);
     Bits bv_shift_right_impl(const Bits& a, const Bits& b, AigLit fill_bit);
 
     AigMgr& mgr_;
