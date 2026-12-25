@@ -90,18 +90,107 @@ void reindex_clauses(ChcProblem& prob) {
     }
 }
 
+// Decompose ADT constructor equalities (`(= (C a...) (C b...))` -> `(= a_i b_i)`),
+// detect constructor clashes (`(= (C1 ...) (C2 ...))` -> false), and check ADT acyclicity
+// (`(= v (C ... v ...))` -> false). Returns false on contradiction.
+bool decompose_adt_eq(Theory& th, Term* lhs, Term* rhs, std::vector<Term*>& out) {
+    if (!lhs || !rhs) return true;
+    if (lhs == rhs) return true;
+    if (lhs->is_application() && rhs->is_application() &&
+        lhs->as_app()->function()->is_constructor() &&
+        rhs->as_app()->function()->is_constructor()) {
+        if (lhs->as_app()->function() != rhs->as_app()->function()) {
+            return false;
+        }
+        auto lp = lhs->as_app()->parameters();
+        auto rp = rhs->as_app()->parameters();
+        if (lp.size() != rp.size()) return false;
+        for (size_t k = 0; k < lp.size(); ++k) {
+            if (!decompose_adt_eq(th, lp[k], rp[k], out)) return false;
+        }
+        return true;
+    }
+    if (lhs->is_variable() && rhs->is_application() &&
+        rhs->as_app()->function()->is_constructor() &&
+        term_contains_var(rhs, lhs->as_var())) {
+        return false;
+    }
+    if (rhs->is_variable() && lhs->is_application() &&
+        lhs->as_app()->function()->is_constructor() &&
+        term_contains_var(lhs, rhs->as_var())) {
+        return false;
+    }
+    out.push_back(th.mk_eq(lhs, rhs));
+    return true;
+}
+
+// Find constructor index for a constructor application on datatype sort `dt_sort`.
+size_t find_ctor_index(const Sort* dt_sort, const FunctionSymbol* ctor_fn) {
+    if (!dt_sort || !dt_sort->is_datatype_sort() || !ctor_fn || !ctor_fn->is_constructor()) {
+        return SIZE_MAX;
+    }
+    const auto& ctors = dt_sort->symbol()->dt_constructors();
+    for (size_t ci = 0; ci < ctors.size(); ++ci) {
+        if (ctors[ci].name == ctor_fn->name()) return ci;
+    }
+    return SIZE_MAX;
+}
+
+// Check whether a datatype sort `s` is structurally recursive (references itself via constructors).
+bool is_recursive_dt_sort(const Sort* s) {
+    if (!s) return false;
+    const Sort* rs = s->real_sort();
+    if (!rs->is_datatype_sort()) return false;
+    const SortSymbol* target = rs->symbol();
+    std::unordered_set<const SortSymbol*> vis;
+    std::vector<const Sort*> stk;
+    for (const auto& c : target->dt_constructors()) {
+        for (const Sort* ss : c.selector_sorts) {
+            stk.push_back(ss->map_sort(rs->args())->real_sort());
+        }
+    }
+    while (!stk.empty()) {
+        const Sort* cur = stk.back();
+        stk.pop_back();
+        if (!cur) continue;
+        cur = cur->real_sort();
+        if (cur->symbol() == target) return true;
+        if (cur->is_datatype_sort() && vis.insert(cur->symbol()).second) {
+            for (const auto& c : cur->symbol()->dt_constructors()) {
+                for (const Sort* ss : c.selector_sorts) {
+                    stk.push_back(ss->map_sort(cur->args())->real_sort());
+                }
+            }
+        }
+        for (const Sort* a : cur->args()) stk.push_back(a);
+    }
+    return false;
+}
+
 // Eliminates local variables from `conjuncts` by equality substitution while keeping `fixed_vars`
 // un-eliminated. Returns the substitution map for eliminated variables and remaining conjuncts.
 void eliminate_local_eqs(Theory& th,
                          const std::unordered_set<TermVariable*>& fixed_vars,
                          std::vector<Term*>& conjuncts,
                          std::unordered_map<TermVariable*, Term*>& out_subst) {
+    auto all_vars_fixed = [&](const Term* t) -> bool {
+        for (TermVariable* fv : t->free_vars()) {
+            if (!fixed_vars.count(fv)) return false;
+        }
+        return true;
+    };
+
     bool progress = true;
     while (progress) {
         progress = false;
         for (size_t i = 0; i < conjuncts.size(); ++i) {
             Term* c = conjuncts[i];
             if (!c) continue;
+            if (c == th.false_term()) {
+                conjuncts.clear();
+                conjuncts.push_back(th.false_term());
+                return;
+            }
             TermVariable* elim_v = nullptr;
             Term* repl = nullptr;
             if (c->is_variable() && c->sort()->is_bool_sort() && !fixed_vars.count(c->as_var())) {
@@ -112,6 +201,24 @@ void eliminate_local_eqs(Theory& th,
                        !fixed_vars.count(c->as_app()->param(0)->as_var())) {
                 elim_v = c->as_app()->param(0)->as_var();
                 repl = th.false_term();
+            } else if (c->is_application() && c->as_app()->function()->is_tester() &&
+                       c->as_app()->num_params() == 1 && c->as_app()->param(0)->is_variable() &&
+                       !fixed_vars.count(c->as_app()->param(0)->as_var())) {
+                // Nullary constructor tester `((_ is Nil) v)` => `v = Nil`
+                TermVariable* tv = c->as_app()->param(0)->as_var();
+                Sort* ds = tv->sort()->real_sort();
+                if (ds->is_datatype_sort() && c->as_app()->function()->indices().size() == 1) {
+                    std::string_view cname = c->as_app()->function()->indices()[0];
+                    const auto& ctors = ds->symbol()->dt_constructors();
+                    for (size_t ci = 0; ci < ctors.size(); ++ci) {
+                        if (ctors[ci].name == cname && ctors[ci].selectors.empty()) {
+                            FunctionSymbol* cf = th.instantiate_dt_constructor(ds->symbol(), ci, ds->args());
+                            elim_v = tv;
+                            repl = th.term(cf);
+                            break;
+                        }
+                    }
+                }
             } else if (c->is_application() && c->as_app()->function()->name() == smtlib::EQUALS &&
                        c->as_app()->num_params() == 2) {
                 Term* a = c->as_app()->param(0);
@@ -121,6 +228,22 @@ void eliminate_local_eqs(Theory& th,
                     progress = true;
                     continue;
                 }
+                // Decompose constructor-constructor equality and check ADT acyclicity
+                if ((a->is_application() && a->as_app()->function()->is_constructor()) ||
+                    (b->is_application() && b->as_app()->function()->is_constructor())) {
+                    std::vector<Term*> decomp;
+                    if (!decompose_adt_eq(th, a, b, decomp)) {
+                        conjuncts.clear();
+                        conjuncts.push_back(th.false_term());
+                        return;
+                    }
+                    if (!(decomp.size() == 1 && decomp[0] == c)) {
+                        conjuncts[i] = th.true_term();
+                        for (Term* d : decomp) flatten_conjunction(simplify_chc_term(th, d), conjuncts);
+                        progress = true;
+                        break;
+                    }
+                }
                 bool a_local = a->is_variable() && !fixed_vars.count(a->as_var());
                 bool b_local = b->is_variable() && !fixed_vars.count(b->as_var());
                 if (a_local && !term_contains_var(b, a->as_var()) && dag_size(b) <= 64) {
@@ -129,6 +252,40 @@ void eliminate_local_eqs(Theory& th,
                 } else if (b_local && !term_contains_var(a, b->as_var()) && dag_size(a) <= 64) {
                     elim_v = b->as_var();
                     repl = a;
+                } else if (!fixed_vars.empty()) {
+                    // For QF image reconstruction: `(= fixed_term (C a_0 ... a_{k-1}))` where
+                    // `a_j` has local vars -> `((_ is C) fixed_term) /\ (= (sel_j fixed_term) a_j)`!
+                    Term* fixed_side = nullptr;
+                    Term* ctor_side = nullptr;
+                    if (all_vars_fixed(a) && b->is_application() &&
+                        b->as_app()->function()->is_constructor() && !all_vars_fixed(b)) {
+                        fixed_side = a;
+                        ctor_side = b;
+                    } else if (all_vars_fixed(b) && a->is_application() &&
+                               a->as_app()->function()->is_constructor() && !all_vars_fixed(a)) {
+                        fixed_side = b;
+                        ctor_side = a;
+                    }
+                    if (fixed_side && ctor_side) {
+                        Sort* ds = fixed_side->sort()->real_sort();
+                        size_t ci = find_ctor_index(ds, ctor_side->as_app()->function());
+                        if (ci != SIZE_MAX) {
+                            SortSymbol* dsym = ds->symbol();
+                            const auto& ctor = dsym->dt_constructors()[ci];
+                            conjuncts[i] = th.true_term();
+                            if (dsym->dt_constructors().size() > 1) {
+                                FunctionSymbol* tst = th.instantiate_dt_tester(dsym, ctor.name, ds);
+                                conjuncts.push_back(simplify_chc_term(th, th.term(tst, fixed_side)));
+                            }
+                            for (size_t si = 0; si < ctor.selectors.size() && si < ctor_side->as_app()->num_params(); ++si) {
+                                FunctionSymbol* sel = th.instantiate_dt_selector(dsym, ci, si, ds->args());
+                                Term* se = th.mk_eq(th.term(sel, fixed_side), ctor_side->as_app()->param(si));
+                                conjuncts.push_back(simplify_chc_term(th, se));
+                            }
+                            progress = true;
+                            break;
+                        }
+                    }
                 }
             }
             if (elim_v && repl) {
@@ -143,6 +300,11 @@ void eliminate_local_eqs(Theory& th,
                 for (Term* cj : conjuncts) {
                     if (!cj || cj == th.true_term()) continue;
                     Term* sc = simplify_chc_term(th, substitute_term(th, cj, step));
+                    if (sc == th.false_term()) {
+                        conjuncts.clear();
+                        conjuncts.push_back(th.false_term());
+                        return;
+                    }
                     flatten_conjunction(sc, next);
                 }
                 conjuncts = std::move(next);
@@ -612,77 +774,125 @@ bool ChcPreprocessor::pass_slicer(ChcProblem& prob, BackTranslatorStack& bts) {
         std::vector<TermVariable*> old_params;
         std::vector<uint32_t> kept_indices;
     };
-    std::vector<SlicePlan> plans;
-    std::unordered_map<uint32_t, SlicePlan> plan_by_rel;
 
-    for (uint32_t r = 0; r < num_rels; ++r) {
-        uint32_t ar = prob.rels[r].arity();
-        if (ar == 0) continue;
-        std::vector<uint32_t> kept;
-        for (uint32_t i = 0; i < ar; ++i) {
-            if (needed[r][i]) kept.push_back(i);
-        }
-        if (kept.size() == ar) continue;
-        SlicePlan sp{r, prob.rels[r].fn, prob.rels[r].canonical_params, std::move(kept)};
-        plan_by_rel[r] = sp;
-        plans.push_back(std::move(sp));
-    }
+    auto apply_keep_mask = [&](const std::vector<std::vector<bool>>& keep) -> bool {
+        std::vector<SlicePlan> plans;
+        std::unordered_map<uint32_t, SlicePlan> plan_by_rel;
 
-    if (plans.empty()) return false;
-
-    for (const auto& sp : plans) {
-        RelSym& rs = prob.rels[sp.rel_id];
-        std::vector<Sort*> ns;
-        std::vector<TermVariable*> np;
-        for (uint32_t idx : sp.kept_indices) {
-            ns.push_back(rs.arg_sorts[idx]);
-            np.push_back(rs.canonical_params[idx]);
-        }
-        rs.arg_sorts = std::move(ns);
-        rs.canonical_params = std::move(np);
-        rs.fn = th.get_or_create_fresh_aux_fun(
-            "@sl_" + rs.name, rs.arg_sorts, th.bool_sort(),
-            FunctionSymbol::INTERNAL | FunctionSymbol::UNINTERPRETEDINTERNAL);
-        prob.fn_to_rel[rs.fn] = rs.id;
-    }
-
-    for (HornClause& c : prob.clauses) {
-        if (c.head.has_value()) {
-            if (auto it = plan_by_rel.find(c.head->rel_id); it != plan_by_rel.end()) {
-                std::vector<Term*> na;
-                for (uint32_t idx : it->second.kept_indices) na.push_back(c.head->args[idx]);
-                c.head->args = std::move(na);
+        for (uint32_t r = 0; r < num_rels; ++r) {
+            uint32_t ar = prob.rels[r].arity();
+            if (ar == 0) continue;
+            std::vector<uint32_t> kept;
+            for (uint32_t i = 0; i < ar; ++i) {
+                if (keep[r][i]) kept.push_back(i);
             }
+            if (kept.size() == ar) continue;
+            SlicePlan sp{r, prob.rels[r].fn, prob.rels[r].canonical_params, std::move(kept)};
+            plan_by_rel[r] = sp;
+            plans.push_back(std::move(sp));
         }
-        for (RelApp& b : c.body) {
-            if (auto it = plan_by_rel.find(b.rel_id); it != plan_by_rel.end()) {
-                std::vector<Term*> na;
-                for (uint32_t idx : it->second.kept_indices) na.push_back(b.args[idx]);
-                b.args = std::move(na);
-            }
-        }
-        prob.refresh_clause_vars(c);
-    }
 
-    bts.push(std::make_unique<LambdaBackTranslator>(
-        [plans = std::move(plans)](Theory& th_bt, const ChcSolution& sol) {
-            ChcSolution out = sol;
-            for (const auto& sp : plans) {
-                const RelInvariant* ninv = sol.find(sp.rel_id);
-                Term* body = th_bt.false_term();
-                if (ninv && ninv->body) {
-                    std::unordered_map<TermVariable*, Term*> subst;
-                    for (size_t k = 0; k < sp.kept_indices.size() && k < ninv->params.size(); ++k) {
-                        subst[ninv->params[k]] = sp.old_params[sp.kept_indices[k]];
-                    }
-                    body = substitute_term(th_bt, ninv->body, subst);
+        if (plans.empty()) return false;
+
+        for (const auto& sp : plans) {
+            RelSym& rs = prob.rels[sp.rel_id];
+            std::vector<Sort*> ns;
+            std::vector<TermVariable*> np;
+            for (uint32_t idx : sp.kept_indices) {
+                ns.push_back(rs.arg_sorts[idx]);
+                np.push_back(rs.canonical_params[idx]);
+            }
+            rs.arg_sorts = std::move(ns);
+            rs.canonical_params = std::move(np);
+            rs.fn = th.get_or_create_fresh_aux_fun(
+                "@sl_" + rs.name, rs.arg_sorts, th.bool_sort(),
+                FunctionSymbol::INTERNAL | FunctionSymbol::UNINTERPRETEDINTERNAL);
+            prob.fn_to_rel[rs.fn] = rs.id;
+        }
+
+        for (HornClause& c : prob.clauses) {
+            if (c.head.has_value()) {
+                if (auto it = plan_by_rel.find(c.head->rel_id); it != plan_by_rel.end()) {
+                    std::vector<Term*> na;
+                    for (uint32_t idx : it->second.kept_indices) na.push_back(c.head->args[idx]);
+                    c.head->args = std::move(na);
                 }
-                out.set(sp.rel_id, sp.old_fn, sp.old_params, body);
             }
-            return out;
-        },
-        [](Theory&, const ChcCounterexample& cex) { return cex; }));
-    return true;
+            for (RelApp& b : c.body) {
+                if (auto it = plan_by_rel.find(b.rel_id); it != plan_by_rel.end()) {
+                    std::vector<Term*> na;
+                    for (uint32_t idx : it->second.kept_indices) na.push_back(b.args[idx]);
+                    b.args = std::move(na);
+                }
+            }
+            prob.refresh_clause_vars(c);
+        }
+
+        bts.push(std::make_unique<LambdaBackTranslator>(
+            [plans = std::move(plans)](Theory& th_bt, const ChcSolution& sol) {
+                ChcSolution out = sol;
+                for (const auto& sp : plans) {
+                    const RelInvariant* ninv = sol.find(sp.rel_id);
+                    Term* body = th_bt.false_term();
+                    if (ninv && ninv->body) {
+                        std::unordered_map<TermVariable*, Term*> subst;
+                        for (size_t k = 0; k < sp.kept_indices.size() && k < ninv->params.size(); ++k) {
+                            subst[ninv->params[k]] = sp.old_params[sp.kept_indices[k]];
+                        }
+                        body = substitute_term(th_bt, ninv->body, subst);
+                    }
+                    out.set(sp.rel_id, sp.old_fn, sp.old_params, body);
+                }
+                return out;
+            },
+            [](Theory&, const ChcCounterexample& cex) { return cex; }));
+        return true;
+    };
+
+    bool changed = apply_keep_mask(needed);
+
+    // Forward unconstrained-argument slicing: drop relation parameters whose least fixpoint
+    // cannot depend on the parameter (always a fresh unconstrained variable in defining clauses).
+    std::vector<std::vector<bool>> constrained(num_rels);
+    for (uint32_t r = 0; r < num_rels; ++r) {
+        constrained[r].assign(prob.rels[r].arity(), false);
+    }
+    bool fprog = true;
+    while (fprog) {
+        fprog = false;
+        for (const HornClause& c : prob.clauses) {
+            if (!c.head.has_value()) continue;
+            uint32_t h = c.head->rel_id;
+            std::unordered_set<TermVariable*> c_vars;
+            if (c.constraint && c.constraint != th.true_term()) {
+                for (TermVariable* v : c.constraint->free_vars()) c_vars.insert(v);
+            }
+            for (const RelApp& b : c.body) {
+                for (size_t bi = 0; bi < b.args.size(); ++bi) {
+                    if (constrained[b.rel_id][bi]) {
+                        for (TermVariable* v : b.args[bi]->free_vars()) c_vars.insert(v);
+                    }
+                }
+            }
+            std::unordered_map<TermVariable*, uint32_t> head_var_cnt;
+            for (Term* ha : c.head->args) {
+                for (TermVariable* v : ha->free_vars()) ++head_var_cnt[v];
+            }
+            for (const auto& [v, cnt] : head_var_cnt) {
+                if (cnt >= 2) c_vars.insert(v);
+            }
+            for (size_t i = 0; i < c.head->args.size(); ++i) {
+                if (constrained[h][i]) continue;
+                Term* ha = c.head->args[i];
+                if (!ha->is_variable() || c_vars.count(ha->as_var())) {
+                    constrained[h][i] = true;
+                    fprog = true;
+                }
+            }
+        }
+    }
+    changed |= apply_keep_mask(constrained);
+    return changed;
 }
 
 // =========================================================================
@@ -699,16 +909,24 @@ bool ChcPreprocessor::pass_equation_inliner(ChcProblem& prob, BackTranslatorStac
 // =========================================================================
 
 bool ChcPreprocessor::pass_clause_inliner(ChcProblem& prob, BackTranslatorStack& bts,
-                                          uint32_t max_prod, uint32_t max_clauses) {
+                                          uint32_t max_prod, uint32_t max_clauses,
+                                          const TimeoutHandler* timeout) {
+    if (timeout && timeout->is_termination_requested()) return false;
     Theory& th = *prob.th;
     auto rec_rels = find_recursive_rels(prob);
     const uint32_t num_rels = static_cast<uint32_t>(prob.rels.size());
 
     std::vector<std::vector<uint32_t>> def_clauses(num_rels);
     std::vector<uint32_t> use_count(num_rels, 0);
+    std::vector<bool> has_self_loop(num_rels, false);
     for (uint32_t ci = 0; ci < prob.clauses.size(); ++ci) {
         const HornClause& c = prob.clauses[ci];
-        if (c.head.has_value()) def_clauses[c.head->rel_id].push_back(ci);
+        if (c.head.has_value()) {
+            def_clauses[c.head->rel_id].push_back(ci);
+            for (const RelApp& b : c.body) {
+                if (b.rel_id == c.head->rel_id) has_self_loop[c.head->rel_id] = true;
+            }
+        }
         for (const RelApp& b : c.body) ++use_count[b.rel_id];
     }
 
@@ -767,21 +985,42 @@ bool ChcPreprocessor::pass_clause_inliner(ChcProblem& prob, BackTranslatorStack&
     std::vector<DefImage> target_images;
 
     for (uint32_t r = 0; r < num_rels; ++r) {
-        if (rec_rels.count(r)) continue;
+        if (has_self_loop[r]) continue;
         if (use_count[r] == 0) continue;
         uint32_t d = static_cast<uint32_t>(def_clauses[r].size());
         if (d == 0) continue; // handled by ReachabilityChecker
         uint32_t u = use_count[r];
-        if (d > 1 && u > 1 && static_cast<uint64_t>(d) * u > max_prod) continue;
+        const bool in_scc = (rec_rels.count(r) != 0);
+        // Inside a multi-node SCC (no direct self-loop), compress ONLY strictly linear 1-in/1-out
+        // chain links (`A -> r -> B`, arity <= 16) so nonlinear recursion is never bloated.
+        if (in_scc) {
+            if (d != 1 || u != 1 || prob.rels[r].arity() > 16) continue;
+            if (prob.clauses[def_clauses[r][0]].body.size() != 1) continue;
+            bool linear_consumer = true;
+            for (const HornClause& c : prob.clauses) {
+                uint32_t occ = 0;
+                for (const RelApp& b : c.body) if (b.rel_id == r) ++occ;
+                if (occ > 0 && (occ > 1 || c.body.size() != 1)) {
+                    linear_consumer = false;
+                    break;
+                }
+            }
+            if (!linear_consumer) continue;
+        } else {
+            uint32_t eff_max_prod = (prob.rels[r].arity() <= 16 && prob.clauses.size() <= 64)
+                                        ? max_prod
+                                        : std::min<uint32_t>(max_prod, 4u);
+            if (d > 1 && u > 1 && static_cast<uint64_t>(d) * u > eff_max_prod) continue;
+        }
         // Estimate clause growth
         uint64_t est = prob.clauses.size() - d + static_cast<uint64_t>(d) * u;
         if (est > max_clauses) continue;
-        // Skip if any consumer clause mentions `r` more than twice (avoid exponential blowup)
+        // Skip if any consumer clause mentions `r` more than once with multiple defs (avoid blowup)
         bool multi_heavy = false;
         for (const HornClause& c : prob.clauses) {
             uint32_t occ = 0;
             for (const RelApp& b : c.body) if (b.rel_id == r) ++occ;
-            if (occ > 1 && d > 1) { multi_heavy = true; break; }
+            if (occ > 1 && (d > 1 || in_scc)) { multi_heavy = true; break; }
         }
         if (multi_heavy) continue;
 
@@ -797,7 +1036,7 @@ bool ChcPreprocessor::pass_clause_inliner(ChcProblem& prob, BackTranslatorStack&
         }
         if (!all_qf) continue;
 
-        uint64_t score = static_cast<uint64_t>(d) * u;
+        uint64_t score = static_cast<uint64_t>(d) * u + (in_scc ? 1000ull : 0ull);
         if (score < best_score) {
             best_score = score;
             target = r;
@@ -890,8 +1129,32 @@ bool ChcPreprocessor::pass_clause_inliner(ChcProblem& prob, BackTranslatorStack&
                     for (uint32_t bi = slot + 1; bi < wi.clause.body.size(); ++bi) {
                         res.body.push_back(wi.clause.body[bi]);
                     }
-                    res.constraint = simplify_chc_term(th, mk_conj(th, cparts));
-                    if (res.constraint == th.false_term()) continue;
+                    // Propagate equalities and decompose ADT constructors immediately on moderate
+                    // clauses so infeasible branches (e.g. false = true, Ctor1 = Ctor2) are pruned!
+                    std::vector<Term*> flat_c;
+                    for (Term* cp : cparts) flatten_conjunction(simplify_chc_term(th, cp), flat_c);
+                    if (flat_c.size() <= 48) {
+                        std::unordered_set<TermVariable*> empty_fixed;
+                        std::unordered_map<TermVariable*, Term*> eq_subst;
+                        eliminate_local_eqs(th, empty_fixed, flat_c, eq_subst);
+                        res.constraint = simplify_chc_term(th, mk_conj(th, flat_c));
+                        if (res.constraint == th.false_term()) continue;
+                        if (!eq_subst.empty()) {
+                            if (res.head.has_value()) {
+                                for (Term*& a : res.head->args) {
+                                    a = simplify_chc_term(th, substitute_term(th, a, eq_subst));
+                                }
+                            }
+                            for (RelApp& b : res.body) {
+                                for (Term*& a : b.args) {
+                                    a = simplify_chc_term(th, substitute_term(th, a, eq_subst));
+                                }
+                            }
+                        }
+                    } else {
+                        res.constraint = simplify_chc_term(th, mk_conj(th, flat_c));
+                        if (res.constraint == th.false_term()) continue;
+                    }
                     prob.refresh_clause_vars(res);
 
                     InlineExpansion nexp = wi.exp;
@@ -1221,6 +1484,269 @@ bool ChcPreprocessor::pass_unique_ctor_expander(ChcProblem& prob, BackTranslator
             return out;
         },
         [](Theory&, const ChcCounterexample& cex) { return cex; }));
+    return true;
+}
+
+// =========================================================================
+// Pass (Phase 4): Multi-Constructor ADT Argument Expander
+// =========================================================================
+
+bool ChcPreprocessor::pass_ctor_arg_expander(ChcProblem& prob, BackTranslatorStack& bts,
+                                             bool allow_recursive) {
+    Theory& th = *prob.th;
+    if (prob.clauses.size() > 64) return false;
+
+    // Collect ADT sorts that use `_size` anywhere in the problem (avoid disrupting `_size` proofs)
+    std::unordered_set<const Sort*> sized_dt_sorts;
+    for (const HornClause& c : prob.clauses) {
+        std::unordered_set<const Term*> vis;
+        std::vector<const Term*> stk{c.constraint};
+        if (c.head.has_value()) for (Term* a : c.head->args) stk.push_back(a);
+        for (const RelApp& b : c.body) for (Term* a : b.args) stk.push_back(a);
+        while (!stk.empty()) {
+            const Term* t = stk.back();
+            stk.pop_back();
+            if (!t || !vis.insert(t).second) continue;
+            if (t->is_application()) {
+                auto* app = t->as_app();
+                if (app->function()->name() == "_size" && app->num_params() == 1) {
+                    sized_dt_sorts.insert(app->param(0)->sort()->real_sort());
+                }
+                for (Term* p : app->parameters()) stk.push_back(p);
+            }
+        }
+    }
+
+    // Pick ONE best (rel_id, arg_slot) candidate to expand per call.
+    uint32_t target_rel = UINT32_MAX;
+    uint32_t target_slot = UINT32_MAX;
+    Sort* target_sort = nullptr;
+    size_t best_est_clauses = SIZE_MAX;
+
+    for (uint32_t r = 0; r < prob.rels.size(); ++r) {
+        const RelSym& rs = prob.rels[r];
+        for (uint32_t si = 0; si < rs.arity(); ++si) {
+            Sort* s = rs.arg_sorts[si]->real_sort();
+            if (!s->is_datatype_sort()) continue;
+            if (sized_dt_sorts.count(s)) continue;
+            const auto& ctors = s->symbol()->dt_constructors();
+            const size_t k = ctors.size();
+            if (k < 2 || k > 4) continue;
+
+            bool is_rec = is_recursive_dt_sort(s);
+            if (is_rec && !allow_recursive) continue;
+            if (is_rec && prob.clauses.size() > 32) continue;
+
+            bool has_concrete_ctor = false;
+            bool has_occurrence = false;
+            bool too_heavy = false;
+            size_t est_clauses = 0;
+            for (const HornClause& c : prob.clauses) {
+                std::unordered_set<TermVariable*> distinct_uninst_vars;
+                uint32_t non_var_uninst = 0;
+                auto inspect_app = [&](const RelApp& app) {
+                    if (app.rel_id != r) return;
+                    has_occurrence = true;
+                    Term* arg = app.args[si];
+                    if (arg->is_application() && arg->as_app()->function()->is_constructor()) {
+                        has_concrete_ctor = true;
+                    } else if (arg->is_variable()) {
+                        distinct_uninst_vars.insert(arg->as_var());
+                    } else {
+                        ++non_var_uninst;
+                    }
+                };
+                if (c.head.has_value()) inspect_app(*c.head);
+                for (const RelApp& b : c.body) inspect_app(b);
+                uint32_t splits = static_cast<uint32_t>(distinct_uninst_vars.size()) + non_var_uninst;
+                if (splits > 2 || (k > 2 && splits > 1)) {
+                    too_heavy = true;
+                    break;
+                }
+                size_t mult = 1;
+                for (uint32_t p = 0; p < splits; ++p) mult *= k;
+                est_clauses += mult;
+                if (est_clauses > 96) {
+                    too_heavy = true;
+                    break;
+                }
+            }
+            if (too_heavy || !has_occurrence) continue;
+            if (is_rec && !has_concrete_ctor) continue;
+
+            size_t score = est_clauses + (is_rec ? 1000 : 0);
+            if (score < best_est_clauses) {
+                best_est_clauses = score;
+                target_rel = r;
+                target_slot = si;
+                target_sort = s;
+            }
+        }
+    }
+
+    if (target_rel == UINT32_MAX || !target_sort) return false;
+
+    const RelSym old_sym = prob.rels[target_rel];
+    SortSymbol* dsym = target_sort->symbol();
+    const auto& ctors = dsym->dt_constructors();
+    const size_t k = ctors.size();
+
+    struct BranchRelInfo {
+        uint32_t rel_id = 0;
+        FunctionSymbol* ctor_fn = nullptr;
+        FunctionSymbol* tester_fn = nullptr;
+        std::vector<FunctionSymbol*> sel_fns;
+        std::vector<Sort*> field_sorts;
+    };
+    std::vector<BranchRelInfo> branches(k);
+    for (size_t ci = 0; ci < k; ++ci) {
+        auto& br = branches[ci];
+        br.ctor_fn = th.instantiate_dt_constructor(dsym, ci, target_sort->args());
+        br.tester_fn = th.instantiate_dt_tester(dsym, ctors[ci].name, target_sort);
+        std::vector<Sort*> new_sorts;
+        for (uint32_t i = 0; i < target_slot; ++i) new_sorts.push_back(old_sym.arg_sorts[i]);
+        for (size_t fi = 0; fi < ctors[ci].selectors.size(); ++fi) {
+            FunctionSymbol* sel = th.instantiate_dt_selector(dsym, ci, fi, target_sort->args());
+            br.sel_fns.push_back(sel);
+            br.field_sorts.push_back(sel->return_sort());
+            new_sorts.push_back(sel->return_sort());
+        }
+        for (uint32_t i = target_slot + 1; i < old_sym.arity(); ++i) {
+            new_sorts.push_back(old_sym.arg_sorts[i]);
+        }
+        br.rel_id = prob.add_fresh_rel("@ce_" + old_sym.name + "_" + std::string(ctors[ci].name), new_sorts);
+    }
+
+    auto splice_args = [&](const std::vector<Term*>& orig_args,
+                           const std::vector<Term*>& field_args) -> std::vector<Term*> {
+        std::vector<Term*> out;
+        out.reserve(orig_args.size() - 1 + field_args.size());
+        for (uint32_t i = 0; i < target_slot; ++i) out.push_back(orig_args[i]);
+        for (Term* fa : field_args) out.push_back(fa);
+        for (uint32_t i = target_slot + 1; i < orig_args.size(); ++i) out.push_back(orig_args[i]);
+        return out;
+    };
+
+    std::vector<HornClause> next_clauses;
+    std::vector<uint32_t> n2o;
+
+    for (uint32_t cid = 0; cid < prob.clauses.size(); ++cid) {
+        std::vector<HornClause> work{prob.clauses[cid]};
+        while (!work.empty()) {
+            HornClause cur = std::move(work.back());
+            work.pop_back();
+
+            int occ_pos = -2; // -1 = head, >= 0 = body index, -2 = none
+            bool occ_is_ctor = false;
+            auto consider = [&](int pos, const RelApp& app) {
+                if (app.rel_id != target_rel) return;
+                bool is_c = app.args[target_slot]->is_application() &&
+                            app.args[target_slot]->as_app()->function()->is_constructor();
+                if (occ_pos == -2 || (is_c && !occ_is_ctor)) {
+                    occ_pos = pos;
+                    occ_is_ctor = is_c;
+                }
+            };
+            if (cur.head.has_value()) consider(-1, *cur.head);
+            for (size_t bi = 0; bi < cur.body.size(); ++bi) consider(static_cast<int>(bi), cur.body[bi]);
+
+            if (occ_pos == -2) {
+                if (cur.constraint != th.false_term()) {
+                    prob.refresh_clause_vars(cur);
+                    next_clauses.push_back(std::move(cur));
+                    n2o.push_back(cid);
+                }
+                continue;
+            }
+
+            RelApp& occ = (occ_pos == -1) ? *cur.head : cur.body[static_cast<size_t>(occ_pos)];
+            Term* arg = occ.args[target_slot];
+
+            if (occ_is_ctor) {
+                size_t ci = find_ctor_index(target_sort, arg->as_app()->function());
+                if (ci == SIZE_MAX) continue;
+                std::vector<Term*> fargs(arg->as_app()->parameters().begin(),
+                                         arg->as_app()->parameters().end());
+                occ.rel_id = branches[ci].rel_id;
+                occ.args = splice_args(occ.args, fargs);
+                work.push_back(std::move(cur));
+                continue;
+            }
+
+            for (size_t ci = 0; ci < k; ++ci) {
+                HornClause br_c = cur;
+                std::vector<Term*> fvars;
+                fvars.reserve(branches[ci].field_sorts.size());
+                for (Sort* fs : branches[ci].field_sorts) {
+                    fvars.push_back(th.create_fresh_term_variable("cf", fs));
+                }
+                Term* ctor_t = th.term(branches[ci].ctor_fn, fvars);
+                RelApp& br_occ = (occ_pos == -1) ? *br_c.head : br_c.body[static_cast<size_t>(occ_pos)];
+                br_occ.rel_id = branches[ci].rel_id;
+                br_occ.args = splice_args(br_occ.args, fvars);
+
+                if (arg->is_variable()) {
+                    std::unordered_map<TermVariable*, Term*> subst{{arg->as_var(), ctor_t}};
+                    if (br_c.head.has_value()) {
+                        for (Term*& a : br_c.head->args) a = simplify_chc_term(th, substitute_term(th, a, subst));
+                    }
+                    for (RelApp& b : br_c.body) {
+                        for (Term*& a : b.args) a = simplify_chc_term(th, substitute_term(th, a, subst));
+                    }
+                    br_c.constraint = simplify_chc_term(th, substitute_term(th, br_c.constraint, subst));
+                } else {
+                    br_c.constraint = simplify_chc_term(th, th.mk_and(br_c.constraint, th.mk_eq(arg, ctor_t)));
+                }
+                if (br_c.constraint != th.false_term()) {
+                    work.push_back(std::move(br_c));
+                }
+            }
+        }
+    }
+
+    prob.clauses = std::move(next_clauses);
+    reindex_clauses(prob);
+
+    bts.push(std::make_unique<LambdaBackTranslator>(
+        [old_sym, target_slot, branches = std::move(branches)](Theory& th_bt, const ChcSolution& sol) {
+            ChcSolution out = sol;
+            TermVariable* dt_param = old_sym.canonical_params[target_slot];
+            auto build_branch_body = [&](size_t ci) -> Term* {
+                const auto& br = branches[ci];
+                const RelInvariant* ninv = sol.find(br.rel_id);
+                if (!ninv || !ninv->body) return th_bt.false_term();
+                std::unordered_map<TermVariable*, Term*> subst;
+                size_t npos = 0;
+                for (uint32_t i = 0; i < target_slot && npos < ninv->params.size(); ++i, ++npos) {
+                    subst[ninv->params[npos]] = old_sym.canonical_params[i];
+                }
+                for (FunctionSymbol* sel : br.sel_fns) {
+                    if (npos < ninv->params.size()) {
+                        subst[ninv->params[npos++]] = th_bt.term(sel, dt_param);
+                    }
+                }
+                for (uint32_t i = target_slot + 1; i < old_sym.arity() && npos < ninv->params.size(); ++i, ++npos) {
+                    subst[ninv->params[npos]] = old_sym.canonical_params[i];
+                }
+                return simplify_chc_term(th_bt, substitute_term(th_bt, ninv->body, subst));
+            };
+
+            Term* acc = build_branch_body(branches.size() - 1);
+            for (size_t ci = branches.size() - 1; ci-- > 0;) {
+                Term* tst = th_bt.term(branches[ci].tester_fn, dt_param);
+                acc = th_bt.mk_ite(tst, build_branch_body(ci), acc);
+            }
+            out.set(old_sym.id, old_sym.fn, old_sym.canonical_params, simplify_chc_term(th_bt, acc));
+            return out;
+        },
+        [n2o = std::move(n2o)](Theory&, const ChcCounterexample& cex) {
+            if (!cex.valid) return cex;
+            ChcCounterexample out = cex;
+            for (CexNode& n : out.nodes) {
+                if (n.clause_id < n2o.size()) n.clause_id = n2o[n.clause_id];
+            }
+            return out;
+        }));
     return true;
 }
 
@@ -1696,6 +2222,29 @@ bool ChcPreprocessor::pass_array_splitter(ChcProblem& prob, BackTranslatorStack&
         for (RelApp& b : c.body) augment_app(b, true);
         if (c.head.has_value()) augment_app(*c.head, false);
 
+        // Also expose read-over-write `(select (store a idx val) k)` and `(select (const v) k)`
+        // for tracked constant indices inside `c.constraint` so `sel_to_var` matches cleanly!
+        if (c.constraint && c.constraint != th.true_term()) {
+            c.constraint = transform_term(th, c.constraint, [&](Term* cur) -> Term* {
+                if (!cur->is_application() || cur->as_app()->function()->name() != smtlib::SELECT ||
+                    cur->as_app()->num_params() != 2) {
+                    return cur;
+                }
+                Term* arr = cur->as_app()->param(0);
+                Term* idx = cur->as_app()->param(1);
+                if (!arr->is_application()) return cur;
+                std::string_view afn = arr->as_app()->function()->name();
+                if (afn != smtlib::STORE && afn != smtlib::CONST_SYM) return cur;
+                Sort* as = arr->sort()->real_sort();
+                auto cit = const_indices_by_sort.find(as);
+                if (cit != const_indices_by_sort.end() &&
+                    std::find(cit->second.begin(), cit->second.end(), idx) != cit->second.end()) {
+                    return eval_select(arr, idx);
+                }
+                return cur;
+            });
+        }
+
         if (!sel_to_var.empty()) {
             if (c.head.has_value()) {
                 for (Term*& a : c.head->args) a = simplify_chc_term(th, substitute_terms_map(th, a, sel_to_var));
@@ -1838,10 +2387,45 @@ PreprocResult ChcPreprocessor::run(const ChcProblem& input,
     ChcProblem& prob = *res.problem;
     Theory& th = *prob.th;
 
-    // Extended ADT/Array structural passes before compression loop
+    // Lightweight initial cleanup BEFORE ADT expansion so dead relations/record arguments
+    // are pruned before expanding large tuple/record datatypes.
+    if (cfg.enable_simplify || cfg.enable_clause_shortener) {
+        pass_simplify_and_shorten(prob, res.back_translators);
+    }
+    if (cfg.enable_equality_prop) {
+        pass_equality_prop(prob);
+    }
+    if (cfg.enable_reachability) {
+        pass_reachability(prob, res.back_translators);
+    }
+    if (cfg.enable_slicing) {
+        pass_slicer(prob, res.back_translators);
+    }
+
+    // Extended ADT structural passes before compression loop
     if (cfg.enable_unique_ctor_expand) {
         for (int r = 0; r < 4; ++r) {
             if (!pass_unique_ctor_expander(prob, res.back_translators)) break;
+            if (cfg.enable_equality_prop) pass_equality_prop(prob);
+            if (cfg.enable_simplify) pass_simplify_and_shorten(prob, res.back_translators);
+            if (cfg.enable_slicing) pass_slicer(prob, res.back_translators);
+        }
+    }
+    if (cfg.enable_unique_ctor_expand && cfg.enable_ctor_arg_expand) {
+        // First completely eliminate small non-recursive multi-ctor ADTs (e.g., Option/Either/Enum)
+        for (int r = 0; r < 4; ++r) {
+            if (!pass_ctor_arg_expander(prob, res.back_translators, false)) break;
+            if (cfg.enable_equality_prop) pass_equality_prop(prob);
+            if (cfg.enable_simplify) pass_simplify_and_shorten(prob, res.back_translators);
+            if (cfg.enable_reachability) pass_reachability(prob, res.back_translators);
+            if (cfg.enable_slicing) pass_slicer(prob, res.back_translators);
+        }
+        // Depth-1 constructor expansion for small recursive multi-ctor ADTs
+        if (pass_ctor_arg_expander(prob, res.back_translators, true)) {
+            if (cfg.enable_equality_prop) pass_equality_prop(prob);
+            if (cfg.enable_simplify) pass_simplify_and_shorten(prob, res.back_translators);
+            if (cfg.enable_reachability) pass_reachability(prob, res.back_translators);
+            if (cfg.enable_slicing) pass_slicer(prob, res.back_translators);
         }
     }
     if (cfg.enable_size_extend) {
@@ -1852,9 +2436,11 @@ PreprocResult ChcPreprocessor::run(const ChcProblem& input,
     }
 
     // Core compression fixed-point loop
+    uint32_t partial_eval_runs = 0;
     for (uint32_t round = 0; round < cfg.max_fixpoint_rounds; ++round) {
         if (timeout && timeout->is_termination_requested()) break;
         bool changed = false;
+        bool inlined_this_round = false;
         if (cfg.enable_simplify || cfg.enable_clause_shortener) {
             changed |= pass_simplify_and_shorten(prob, res.back_translators);
         }
@@ -1876,6 +2462,7 @@ PreprocResult ChcPreprocessor::run(const ChcProblem& input,
         if (cfg.enable_equation_inliner) {
             while (pass_equation_inliner(prob, res.back_translators)) {
                 changed = true;
+                inlined_this_round = true;
                 if (cfg.enable_equality_prop) pass_equality_prop(prob);
                 if (cfg.enable_simplify) pass_simplify_and_shorten(prob, res.back_translators);
             }
@@ -1884,16 +2471,24 @@ PreprocResult ChcPreprocessor::run(const ChcProblem& input,
             uint32_t inline_steps = 0;
             while (inline_steps < 64 &&
                    pass_clause_inliner(prob, res.back_translators,
-                                       cfg.max_inline_product, cfg.max_clauses_after_inline)) {
+                                       cfg.max_inline_product, cfg.max_clauses_after_inline,
+                                       timeout)) {
                 ++inline_steps;
                 changed = true;
+                inlined_this_round = true;
                 if (cfg.enable_equality_prop) pass_equality_prop(prob);
                 if (cfg.enable_simplify) pass_simplify_and_shorten(prob, res.back_translators);
                 if (timeout && timeout->is_termination_requested()) break;
             }
         }
-        if (round == 0 && cfg.enable_partial_eval) {
-            changed |= pass_partial_constraint_eval(prob, res.back_translators, timeout, cfg.sat_solver);
+        if (cfg.enable_partial_eval && prob.clauses.size() <= 128 &&
+            (!timeout || !timeout->is_termination_requested()) &&
+            (round == 0 || (inlined_this_round && partial_eval_runs < 2))) {
+            ++partial_eval_runs;
+            if (pass_partial_constraint_eval(prob, res.back_translators, timeout, cfg.sat_solver)) {
+                changed = true;
+                if (cfg.enable_reachability) pass_reachability(prob, res.back_translators);
+            }
         }
         if (!changed) break;
     }
@@ -1903,6 +2498,7 @@ PreprocResult ChcPreprocessor::run(const ChcProblem& input,
         if (pass_array_splitter(prob, res.back_translators)) {
             if (cfg.enable_equality_prop) pass_equality_prop(prob);
             if (cfg.enable_simplify) pass_simplify_and_shorten(prob, res.back_translators);
+            if (cfg.enable_reachability) pass_reachability(prob, res.back_translators);
             if (cfg.enable_slicing) pass_slicer(prob, res.back_translators);
         }
     }
@@ -1912,6 +2508,7 @@ PreprocResult ChcPreprocessor::run(const ChcProblem& input,
         if (pass_clause_splitter(prob, res.back_translators)) {
             if (cfg.enable_equality_prop) pass_equality_prop(prob);
             if (cfg.enable_simplify) pass_simplify_and_shorten(prob, res.back_translators);
+            if (cfg.enable_reachability) pass_reachability(prob, res.back_translators);
         }
     }
 

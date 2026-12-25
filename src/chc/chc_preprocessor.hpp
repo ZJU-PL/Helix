@@ -22,13 +22,14 @@ struct PreprocConfig {
     bool enable_equation_inliner = true;
     // Extended Phase 4 passes
     bool enable_unique_ctor_expand = true;
+    bool enable_ctor_arg_expand = true;
     bool enable_size_extend = true;
     bool enable_ctor_type_extend = false; // Enabled selectively when multi-ctor ADTs benefit
     bool enable_array_split = true;
     bool enable_clause_split = true;
     bool enable_finite_domain_preds = true;
     uint32_t max_fixpoint_rounds = 6;
-    uint32_t max_inline_product = 4;
+    uint32_t max_inline_product = 16;
     uint32_t max_clauses_after_inline = 512;
     std::string sat_solver = "auto";
 };
@@ -58,12 +59,14 @@ private:
     static bool pass_slicer(ChcProblem& prob, BackTranslatorStack& bts);
     static bool pass_equation_inliner(ChcProblem& prob, BackTranslatorStack& bts);
     static bool pass_clause_inliner(ChcProblem& prob, BackTranslatorStack& bts,
-                                    uint32_t max_prod, uint32_t max_clauses);
+                                    uint32_t max_prod, uint32_t max_clauses,
+                                    const TimeoutHandler* timeout = nullptr);
     static bool pass_partial_constraint_eval(ChcProblem& prob, BackTranslatorStack& bts,
                                              const TimeoutHandler* timeout,
                                              const std::string& sat_solver);
     // Extended ADT / Array / Clause / Finite-domain passes
     static bool pass_unique_ctor_expander(ChcProblem& prob, BackTranslatorStack& bts);
+    static bool pass_ctor_arg_expander(ChcProblem& prob, BackTranslatorStack& bts, bool allow_recursive);
     static bool pass_size_argument_extender(ChcProblem& prob, BackTranslatorStack& bts);
     static bool pass_ctor_type_extender(ChcProblem& prob, BackTranslatorStack& bts);
     static bool pass_array_splitter(ChcProblem& prob, BackTranslatorStack& bts);

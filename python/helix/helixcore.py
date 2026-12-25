@@ -334,16 +334,6 @@ def _bind_signatures(library):
     library.Helix_mk_eq.argtypes = [ContextObj, Ast, Ast]
     library.Helix_mk_distinct.restype = Ast
     library.Helix_mk_distinct.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast)]
-    library.Helix_mk_atmost.restype = Ast
-    library.Helix_mk_atmost.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.c_uint]
-    library.Helix_mk_atleast.restype = Ast
-    library.Helix_mk_atleast.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.c_uint]
-    library.Helix_mk_pble.restype = Ast
-    library.Helix_mk_pble.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.POINTER(ctypes.c_int), ctypes.c_int]
-    library.Helix_mk_pbge.restype = Ast
-    library.Helix_mk_pbge.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.POINTER(ctypes.c_int), ctypes.c_int]
-    library.Helix_mk_pbeq.restype = Ast
-    library.Helix_mk_pbeq.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.POINTER(ctypes.c_int), ctypes.c_int]
     library.Helix_mk_not.restype = Ast
     library.Helix_mk_not.argtypes = [ContextObj, Ast]
     library.Helix_mk_ite.restype = Ast
@@ -358,6 +348,16 @@ def _bind_signatures(library):
     library.Helix_mk_and.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast)]
     library.Helix_mk_or.restype = Ast
     library.Helix_mk_or.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast)]
+    library.Helix_mk_atmost.restype = Ast
+    library.Helix_mk_atmost.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.c_uint]
+    library.Helix_mk_atleast.restype = Ast
+    library.Helix_mk_atleast.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.c_uint]
+    library.Helix_mk_pble.restype = Ast
+    library.Helix_mk_pble.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    library.Helix_mk_pbge.restype = Ast
+    library.Helix_mk_pbge.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    library.Helix_mk_pbeq.restype = Ast
+    library.Helix_mk_pbeq.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.POINTER(ctypes.c_int), ctypes.c_int]
     library.Helix_mk_add.restype = Ast
     library.Helix_mk_add.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast)]
     library.Helix_mk_mul.restype = Ast
@@ -480,6 +480,164 @@ def _bind_signatures(library):
     library.Helix_mk_bvsmulo.argtypes = [ContextObj, Ast, Ast]
     library.Helix_mk_bvsdivo.restype = Ast
     library.Helix_mk_bvsdivo.argtypes = [ContextObj, Ast, Ast]
+    library.Helix_mk_fpa_rounding_mode_sort.restype = Sort
+    library.Helix_mk_fpa_rounding_mode_sort.argtypes = [ContextObj]
+    library.Helix_mk_fpa_sort.restype = Sort
+    library.Helix_mk_fpa_sort.argtypes = [ContextObj, ctypes.c_uint, ctypes.c_uint]
+    library.Helix_mk_fpa_sort_half.restype = Sort
+    library.Helix_mk_fpa_sort_half.argtypes = [ContextObj]
+    library.Helix_mk_fpa_sort_16.restype = Sort
+    library.Helix_mk_fpa_sort_16.argtypes = [ContextObj]
+    library.Helix_mk_fpa_sort_single.restype = Sort
+    library.Helix_mk_fpa_sort_single.argtypes = [ContextObj]
+    library.Helix_mk_fpa_sort_32.restype = Sort
+    library.Helix_mk_fpa_sort_32.argtypes = [ContextObj]
+    library.Helix_mk_fpa_sort_double.restype = Sort
+    library.Helix_mk_fpa_sort_double.argtypes = [ContextObj]
+    library.Helix_mk_fpa_sort_64.restype = Sort
+    library.Helix_mk_fpa_sort_64.argtypes = [ContextObj]
+    library.Helix_mk_fpa_sort_quadruple.restype = Sort
+    library.Helix_mk_fpa_sort_quadruple.argtypes = [ContextObj]
+    library.Helix_mk_fpa_sort_128.restype = Sort
+    library.Helix_mk_fpa_sort_128.argtypes = [ContextObj]
+    library.Helix_fpa_get_ebits.restype = ctypes.c_uint
+    library.Helix_fpa_get_ebits.argtypes = [ContextObj, Sort]
+    library.Helix_fpa_get_sbits.restype = ctypes.c_uint
+    library.Helix_fpa_get_sbits.argtypes = [ContextObj, Sort]
+    library.Helix_mk_fpa_round_nearest_ties_to_even.restype = Ast
+    library.Helix_mk_fpa_round_nearest_ties_to_even.argtypes = [ContextObj]
+    library.Helix_mk_fpa_rne.restype = Ast
+    library.Helix_mk_fpa_rne.argtypes = [ContextObj]
+    library.Helix_mk_fpa_round_nearest_ties_to_away.restype = Ast
+    library.Helix_mk_fpa_round_nearest_ties_to_away.argtypes = [ContextObj]
+    library.Helix_mk_fpa_rna.restype = Ast
+    library.Helix_mk_fpa_rna.argtypes = [ContextObj]
+    library.Helix_mk_fpa_round_toward_positive.restype = Ast
+    library.Helix_mk_fpa_round_toward_positive.argtypes = [ContextObj]
+    library.Helix_mk_fpa_rtp.restype = Ast
+    library.Helix_mk_fpa_rtp.argtypes = [ContextObj]
+    library.Helix_mk_fpa_round_toward_negative.restype = Ast
+    library.Helix_mk_fpa_round_toward_negative.argtypes = [ContextObj]
+    library.Helix_mk_fpa_rtn.restype = Ast
+    library.Helix_mk_fpa_rtn.argtypes = [ContextObj]
+    library.Helix_mk_fpa_round_toward_zero.restype = Ast
+    library.Helix_mk_fpa_round_toward_zero.argtypes = [ContextObj]
+    library.Helix_mk_fpa_rtz.restype = Ast
+    library.Helix_mk_fpa_rtz.argtypes = [ContextObj]
+    library.Helix_mk_fpa_nan.restype = Ast
+    library.Helix_mk_fpa_nan.argtypes = [ContextObj, Sort]
+    library.Helix_mk_fpa_inf.restype = Ast
+    library.Helix_mk_fpa_inf.argtypes = [ContextObj, Sort, ctypes.c_bool]
+    library.Helix_mk_fpa_zero.restype = Ast
+    library.Helix_mk_fpa_zero.argtypes = [ContextObj, Sort, ctypes.c_bool]
+    library.Helix_mk_fpa_fp.restype = Ast
+    library.Helix_mk_fpa_fp.argtypes = [ContextObj, Ast, Ast, Ast]
+    library.Helix_mk_fpa_numeral_float.restype = Ast
+    library.Helix_mk_fpa_numeral_float.argtypes = [ContextObj, ctypes.c_float, Sort]
+    library.Helix_mk_fpa_numeral_double.restype = Ast
+    library.Helix_mk_fpa_numeral_double.argtypes = [ContextObj, ctypes.c_double, Sort]
+    library.Helix_mk_fpa_numeral_int.restype = Ast
+    library.Helix_mk_fpa_numeral_int.argtypes = [ContextObj, ctypes.c_int, Sort]
+    library.Helix_mk_fpa_numeral_int_uint.restype = Ast
+    library.Helix_mk_fpa_numeral_int_uint.argtypes = [ContextObj, ctypes.c_bool, ctypes.c_int, ctypes.c_uint, Sort]
+    library.Helix_mk_fpa_numeral_int64_uint64.restype = Ast
+    library.Helix_mk_fpa_numeral_int64_uint64.argtypes = [ContextObj, ctypes.c_bool, ctypes.c_int64, ctypes.c_uint64, Sort]
+    library.Helix_mk_fpa_abs.restype = Ast
+    library.Helix_mk_fpa_abs.argtypes = [ContextObj, Ast]
+    library.Helix_mk_fpa_neg.restype = Ast
+    library.Helix_mk_fpa_neg.argtypes = [ContextObj, Ast]
+    library.Helix_mk_fpa_add.restype = Ast
+    library.Helix_mk_fpa_add.argtypes = [ContextObj, Ast, Ast, Ast]
+    library.Helix_mk_fpa_sub.restype = Ast
+    library.Helix_mk_fpa_sub.argtypes = [ContextObj, Ast, Ast, Ast]
+    library.Helix_mk_fpa_mul.restype = Ast
+    library.Helix_mk_fpa_mul.argtypes = [ContextObj, Ast, Ast, Ast]
+    library.Helix_mk_fpa_div.restype = Ast
+    library.Helix_mk_fpa_div.argtypes = [ContextObj, Ast, Ast, Ast]
+    library.Helix_mk_fpa_fma.restype = Ast
+    library.Helix_mk_fpa_fma.argtypes = [ContextObj, Ast, Ast, Ast, Ast]
+    library.Helix_mk_fpa_sqrt.restype = Ast
+    library.Helix_mk_fpa_sqrt.argtypes = [ContextObj, Ast, Ast]
+    library.Helix_mk_fpa_rem.restype = Ast
+    library.Helix_mk_fpa_rem.argtypes = [ContextObj, Ast, Ast]
+    library.Helix_mk_fpa_round_to_integral.restype = Ast
+    library.Helix_mk_fpa_round_to_integral.argtypes = [ContextObj, Ast, Ast]
+    library.Helix_mk_fpa_min.restype = Ast
+    library.Helix_mk_fpa_min.argtypes = [ContextObj, Ast, Ast]
+    library.Helix_mk_fpa_max.restype = Ast
+    library.Helix_mk_fpa_max.argtypes = [ContextObj, Ast, Ast]
+    library.Helix_mk_fpa_leq.restype = Ast
+    library.Helix_mk_fpa_leq.argtypes = [ContextObj, Ast, Ast]
+    library.Helix_mk_fpa_lt.restype = Ast
+    library.Helix_mk_fpa_lt.argtypes = [ContextObj, Ast, Ast]
+    library.Helix_mk_fpa_geq.restype = Ast
+    library.Helix_mk_fpa_geq.argtypes = [ContextObj, Ast, Ast]
+    library.Helix_mk_fpa_gt.restype = Ast
+    library.Helix_mk_fpa_gt.argtypes = [ContextObj, Ast, Ast]
+    library.Helix_mk_fpa_eq.restype = Ast
+    library.Helix_mk_fpa_eq.argtypes = [ContextObj, Ast, Ast]
+    library.Helix_mk_fpa_is_normal.restype = Ast
+    library.Helix_mk_fpa_is_normal.argtypes = [ContextObj, Ast]
+    library.Helix_mk_fpa_is_subnormal.restype = Ast
+    library.Helix_mk_fpa_is_subnormal.argtypes = [ContextObj, Ast]
+    library.Helix_mk_fpa_is_zero.restype = Ast
+    library.Helix_mk_fpa_is_zero.argtypes = [ContextObj, Ast]
+    library.Helix_mk_fpa_is_infinite.restype = Ast
+    library.Helix_mk_fpa_is_infinite.argtypes = [ContextObj, Ast]
+    library.Helix_mk_fpa_is_nan.restype = Ast
+    library.Helix_mk_fpa_is_nan.argtypes = [ContextObj, Ast]
+    library.Helix_mk_fpa_is_negative.restype = Ast
+    library.Helix_mk_fpa_is_negative.argtypes = [ContextObj, Ast]
+    library.Helix_mk_fpa_is_positive.restype = Ast
+    library.Helix_mk_fpa_is_positive.argtypes = [ContextObj, Ast]
+    library.Helix_mk_fpa_to_fp_bv.restype = Ast
+    library.Helix_mk_fpa_to_fp_bv.argtypes = [ContextObj, Ast, Sort]
+    library.Helix_mk_fpa_to_fp_float.restype = Ast
+    library.Helix_mk_fpa_to_fp_float.argtypes = [ContextObj, Ast, Ast, Sort]
+    library.Helix_mk_fpa_to_fp_real.restype = Ast
+    library.Helix_mk_fpa_to_fp_real.argtypes = [ContextObj, Ast, Ast, Sort]
+    library.Helix_mk_fpa_to_fp_signed.restype = Ast
+    library.Helix_mk_fpa_to_fp_signed.argtypes = [ContextObj, Ast, Ast, Sort]
+    library.Helix_mk_fpa_to_fp_unsigned.restype = Ast
+    library.Helix_mk_fpa_to_fp_unsigned.argtypes = [ContextObj, Ast, Ast, Sort]
+    library.Helix_mk_fpa_to_ubv.restype = Ast
+    library.Helix_mk_fpa_to_ubv.argtypes = [ContextObj, Ast, Ast, ctypes.c_uint]
+    library.Helix_mk_fpa_to_sbv.restype = Ast
+    library.Helix_mk_fpa_to_sbv.argtypes = [ContextObj, Ast, Ast, ctypes.c_uint]
+    library.Helix_mk_fpa_to_real.restype = Ast
+    library.Helix_mk_fpa_to_real.argtypes = [ContextObj, Ast]
+    library.Helix_fpa_is_numeral_nan.restype = ctypes.c_bool
+    library.Helix_fpa_is_numeral_nan.argtypes = [ContextObj, Ast]
+    library.Helix_fpa_is_numeral_inf.restype = ctypes.c_bool
+    library.Helix_fpa_is_numeral_inf.argtypes = [ContextObj, Ast]
+    library.Helix_fpa_is_numeral_zero.restype = ctypes.c_bool
+    library.Helix_fpa_is_numeral_zero.argtypes = [ContextObj, Ast]
+    library.Helix_fpa_is_numeral_normal.restype = ctypes.c_bool
+    library.Helix_fpa_is_numeral_normal.argtypes = [ContextObj, Ast]
+    library.Helix_fpa_is_numeral_subnormal.restype = ctypes.c_bool
+    library.Helix_fpa_is_numeral_subnormal.argtypes = [ContextObj, Ast]
+    library.Helix_fpa_is_numeral_positive.restype = ctypes.c_bool
+    library.Helix_fpa_is_numeral_positive.argtypes = [ContextObj, Ast]
+    library.Helix_fpa_is_numeral_negative.restype = ctypes.c_bool
+    library.Helix_fpa_is_numeral_negative.argtypes = [ContextObj, Ast]
+    library.Helix_fpa_get_numeral_sign.restype = ctypes.c_bool
+    library.Helix_fpa_get_numeral_sign.argtypes = [ContextObj, Ast, ctypes.POINTER(ctypes.c_int)]
+    library.Helix_fpa_get_numeral_sign_bv.restype = Ast
+    library.Helix_fpa_get_numeral_sign_bv.argtypes = [ContextObj, Ast]
+    library.Helix_fpa_get_numeral_significand_bv.restype = Ast
+    library.Helix_fpa_get_numeral_significand_bv.argtypes = [ContextObj, Ast]
+    library.Helix_fpa_get_numeral_exponent_bv.restype = Ast
+    library.Helix_fpa_get_numeral_exponent_bv.argtypes = [ContextObj, Ast, ctypes.c_bool]
+    library.Helix_fpa_get_numeral_significand_string.restype = ctypes.c_char_p
+    library.Helix_fpa_get_numeral_significand_string.argtypes = [ContextObj, Ast]
+    library.Helix_fpa_get_numeral_exponent_string.restype = ctypes.c_char_p
+    library.Helix_fpa_get_numeral_exponent_string.argtypes = [ContextObj, Ast, ctypes.c_bool]
+    library.Helix_fpa_get_numeral_exponent_int64.restype = ctypes.c_bool
+    library.Helix_fpa_get_numeral_exponent_int64.argtypes = [ContextObj, Ast, ctypes.POINTER(ctypes.c_int64), ctypes.c_bool]
+    library.Helix_fpa_get_numeral_significand_uint64.restype = ctypes.c_bool
+    library.Helix_fpa_get_numeral_significand_uint64.argtypes = [ContextObj, Ast, ctypes.POINTER(ctypes.c_uint64)]
+    library.Helix_fpa_get_numeral_ieee_bv.restype = Ast
+    library.Helix_fpa_get_numeral_ieee_bv.argtypes = [ContextObj, Ast]
     library.Helix_mk_select.restype = Ast
     library.Helix_mk_select.argtypes = [ContextObj, Ast, Ast]
     library.Helix_mk_store.restype = Ast
@@ -666,8 +824,6 @@ def _bind_signatures(library):
     library.Helix_solver_get_unsat_core.argtypes = [ContextObj, SolverObj]
     library.Helix_solver_get_unsat_assumptions.restype = AstVectorObj
     library.Helix_solver_get_unsat_assumptions.argtypes = [ContextObj, SolverObj]
-    library.Helix_solver_register_on_clause.restype = None
-    library.Helix_solver_register_on_clause.argtypes = [ContextObj, SolverObj, ctypes.c_void_p, ctypes.c_void_p]
     library.Helix_solver_get_interpolants.restype = AstVectorObj
     library.Helix_solver_get_interpolants.argtypes = [ContextObj, SolverObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.POINTER(ctypes.c_int)]
     library.Helix_solver_get_reason_unknown.restype = ctypes.c_char_p
@@ -866,6 +1022,8 @@ def _bind_signatures(library):
     library.Helix_solver_solve_for.argtypes = [ContextObj, SolverObj, AstVectorObj, AstVectorObj, AstVectorObj]
     library.Helix_solver_import_model_converter.restype = None
     library.Helix_solver_import_model_converter.argtypes = [ContextObj, SolverObj, SolverObj]
+    library.Helix_solver_register_on_clause.restype = None
+    library.Helix_solver_register_on_clause.argtypes = [ContextObj, SolverObj, ctypes.c_void_p, ctypes.c_void_p]
     library.Helix_mk_goal.restype = GoalObj
     library.Helix_mk_goal.argtypes = [ContextObj, ctypes.c_bool, ctypes.c_bool, ctypes.c_bool]
     library.Helix_goal_inc_ref.restype = None
@@ -1140,165 +1298,6 @@ def _bind_signatures(library):
     library.Helix_ast_map_keys.argtypes = [ContextObj, AstMapObj]
     library.Helix_ast_map_to_string.restype = ctypes.c_char_p
     library.Helix_ast_map_to_string.argtypes = [ContextObj, AstMapObj]
-    # Floating-Point Arithmetic (FPA)
-    library.Helix_mk_fpa_rounding_mode_sort.restype = Sort
-    library.Helix_mk_fpa_rounding_mode_sort.argtypes = [ContextObj]
-    library.Helix_mk_fpa_sort.restype = Sort
-    library.Helix_mk_fpa_sort.argtypes = [ContextObj, ctypes.c_uint, ctypes.c_uint]
-    library.Helix_mk_fpa_sort_half.restype = Sort
-    library.Helix_mk_fpa_sort_half.argtypes = [ContextObj]
-    library.Helix_mk_fpa_sort_16.restype = Sort
-    library.Helix_mk_fpa_sort_16.argtypes = [ContextObj]
-    library.Helix_mk_fpa_sort_single.restype = Sort
-    library.Helix_mk_fpa_sort_single.argtypes = [ContextObj]
-    library.Helix_mk_fpa_sort_32.restype = Sort
-    library.Helix_mk_fpa_sort_32.argtypes = [ContextObj]
-    library.Helix_mk_fpa_sort_double.restype = Sort
-    library.Helix_mk_fpa_sort_double.argtypes = [ContextObj]
-    library.Helix_mk_fpa_sort_64.restype = Sort
-    library.Helix_mk_fpa_sort_64.argtypes = [ContextObj]
-    library.Helix_mk_fpa_sort_quadruple.restype = Sort
-    library.Helix_mk_fpa_sort_quadruple.argtypes = [ContextObj]
-    library.Helix_mk_fpa_sort_128.restype = Sort
-    library.Helix_mk_fpa_sort_128.argtypes = [ContextObj]
-    library.Helix_fpa_get_ebits.restype = ctypes.c_uint
-    library.Helix_fpa_get_ebits.argtypes = [ContextObj, Sort]
-    library.Helix_fpa_get_sbits.restype = ctypes.c_uint
-    library.Helix_fpa_get_sbits.argtypes = [ContextObj, Sort]
-    library.Helix_mk_fpa_round_nearest_ties_to_even.restype = Ast
-    library.Helix_mk_fpa_round_nearest_ties_to_even.argtypes = [ContextObj]
-    library.Helix_mk_fpa_rne.restype = Ast
-    library.Helix_mk_fpa_rne.argtypes = [ContextObj]
-    library.Helix_mk_fpa_round_nearest_ties_to_away.restype = Ast
-    library.Helix_mk_fpa_round_nearest_ties_to_away.argtypes = [ContextObj]
-    library.Helix_mk_fpa_rna.restype = Ast
-    library.Helix_mk_fpa_rna.argtypes = [ContextObj]
-    library.Helix_mk_fpa_round_toward_positive.restype = Ast
-    library.Helix_mk_fpa_round_toward_positive.argtypes = [ContextObj]
-    library.Helix_mk_fpa_rtp.restype = Ast
-    library.Helix_mk_fpa_rtp.argtypes = [ContextObj]
-    library.Helix_mk_fpa_round_toward_negative.restype = Ast
-    library.Helix_mk_fpa_round_toward_negative.argtypes = [ContextObj]
-    library.Helix_mk_fpa_rtn.restype = Ast
-    library.Helix_mk_fpa_rtn.argtypes = [ContextObj]
-    library.Helix_mk_fpa_round_toward_zero.restype = Ast
-    library.Helix_mk_fpa_round_toward_zero.argtypes = [ContextObj]
-    library.Helix_mk_fpa_rtz.restype = Ast
-    library.Helix_mk_fpa_rtz.argtypes = [ContextObj]
-    library.Helix_mk_fpa_nan.restype = Ast
-    library.Helix_mk_fpa_nan.argtypes = [ContextObj, Sort]
-    library.Helix_mk_fpa_inf.restype = Ast
-    library.Helix_mk_fpa_inf.argtypes = [ContextObj, Sort, ctypes.c_bool]
-    library.Helix_mk_fpa_zero.restype = Ast
-    library.Helix_mk_fpa_zero.argtypes = [ContextObj, Sort, ctypes.c_bool]
-    library.Helix_mk_fpa_fp.restype = Ast
-    library.Helix_mk_fpa_fp.argtypes = [ContextObj, Ast, Ast, Ast]
-    library.Helix_mk_fpa_numeral_float.restype = Ast
-    library.Helix_mk_fpa_numeral_float.argtypes = [ContextObj, ctypes.c_float, Sort]
-    library.Helix_mk_fpa_numeral_double.restype = Ast
-    library.Helix_mk_fpa_numeral_double.argtypes = [ContextObj, ctypes.c_double, Sort]
-    library.Helix_mk_fpa_numeral_int.restype = Ast
-    library.Helix_mk_fpa_numeral_int.argtypes = [ContextObj, ctypes.c_int, Sort]
-    library.Helix_mk_fpa_numeral_int_uint.restype = Ast
-    library.Helix_mk_fpa_numeral_int_uint.argtypes = [ContextObj, ctypes.c_bool, ctypes.c_int, ctypes.c_uint, Sort]
-    library.Helix_mk_fpa_numeral_int64_uint64.restype = Ast
-    library.Helix_mk_fpa_numeral_int64_uint64.argtypes = [ContextObj, ctypes.c_bool, ctypes.c_int64, ctypes.c_uint64, Sort]
-    library.Helix_mk_fpa_abs.restype = Ast
-    library.Helix_mk_fpa_abs.argtypes = [ContextObj, Ast]
-    library.Helix_mk_fpa_neg.restype = Ast
-    library.Helix_mk_fpa_neg.argtypes = [ContextObj, Ast]
-    library.Helix_mk_fpa_add.restype = Ast
-    library.Helix_mk_fpa_add.argtypes = [ContextObj, Ast, Ast, Ast]
-    library.Helix_mk_fpa_sub.restype = Ast
-    library.Helix_mk_fpa_sub.argtypes = [ContextObj, Ast, Ast, Ast]
-    library.Helix_mk_fpa_mul.restype = Ast
-    library.Helix_mk_fpa_mul.argtypes = [ContextObj, Ast, Ast, Ast]
-    library.Helix_mk_fpa_div.restype = Ast
-    library.Helix_mk_fpa_div.argtypes = [ContextObj, Ast, Ast, Ast]
-    library.Helix_mk_fpa_fma.restype = Ast
-    library.Helix_mk_fpa_fma.argtypes = [ContextObj, Ast, Ast, Ast, Ast]
-    library.Helix_mk_fpa_sqrt.restype = Ast
-    library.Helix_mk_fpa_sqrt.argtypes = [ContextObj, Ast, Ast]
-    library.Helix_mk_fpa_rem.restype = Ast
-    library.Helix_mk_fpa_rem.argtypes = [ContextObj, Ast, Ast]
-    library.Helix_mk_fpa_round_to_integral.restype = Ast
-    library.Helix_mk_fpa_round_to_integral.argtypes = [ContextObj, Ast, Ast]
-    library.Helix_mk_fpa_min.restype = Ast
-    library.Helix_mk_fpa_min.argtypes = [ContextObj, Ast, Ast]
-    library.Helix_mk_fpa_max.restype = Ast
-    library.Helix_mk_fpa_max.argtypes = [ContextObj, Ast, Ast]
-    library.Helix_mk_fpa_leq.restype = Ast
-    library.Helix_mk_fpa_leq.argtypes = [ContextObj, Ast, Ast]
-    library.Helix_mk_fpa_lt.restype = Ast
-    library.Helix_mk_fpa_lt.argtypes = [ContextObj, Ast, Ast]
-    library.Helix_mk_fpa_geq.restype = Ast
-    library.Helix_mk_fpa_geq.argtypes = [ContextObj, Ast, Ast]
-    library.Helix_mk_fpa_gt.restype = Ast
-    library.Helix_mk_fpa_gt.argtypes = [ContextObj, Ast, Ast]
-    library.Helix_mk_fpa_eq.restype = Ast
-    library.Helix_mk_fpa_eq.argtypes = [ContextObj, Ast, Ast]
-    library.Helix_mk_fpa_is_normal.restype = Ast
-    library.Helix_mk_fpa_is_normal.argtypes = [ContextObj, Ast]
-    library.Helix_mk_fpa_is_subnormal.restype = Ast
-    library.Helix_mk_fpa_is_subnormal.argtypes = [ContextObj, Ast]
-    library.Helix_mk_fpa_is_zero.restype = Ast
-    library.Helix_mk_fpa_is_zero.argtypes = [ContextObj, Ast]
-    library.Helix_mk_fpa_is_infinite.restype = Ast
-    library.Helix_mk_fpa_is_infinite.argtypes = [ContextObj, Ast]
-    library.Helix_mk_fpa_is_nan.restype = Ast
-    library.Helix_mk_fpa_is_nan.argtypes = [ContextObj, Ast]
-    library.Helix_mk_fpa_is_negative.restype = Ast
-    library.Helix_mk_fpa_is_negative.argtypes = [ContextObj, Ast]
-    library.Helix_mk_fpa_is_positive.restype = Ast
-    library.Helix_mk_fpa_is_positive.argtypes = [ContextObj, Ast]
-    library.Helix_mk_fpa_to_fp_bv.restype = Ast
-    library.Helix_mk_fpa_to_fp_bv.argtypes = [ContextObj, Ast, Sort]
-    library.Helix_mk_fpa_to_fp_float.restype = Ast
-    library.Helix_mk_fpa_to_fp_float.argtypes = [ContextObj, Ast, Ast, Sort]
-    library.Helix_mk_fpa_to_fp_real.restype = Ast
-    library.Helix_mk_fpa_to_fp_real.argtypes = [ContextObj, Ast, Ast, Sort]
-    library.Helix_mk_fpa_to_fp_signed.restype = Ast
-    library.Helix_mk_fpa_to_fp_signed.argtypes = [ContextObj, Ast, Ast, Sort]
-    library.Helix_mk_fpa_to_fp_unsigned.restype = Ast
-    library.Helix_mk_fpa_to_fp_unsigned.argtypes = [ContextObj, Ast, Ast, Sort]
-    library.Helix_mk_fpa_to_ubv.restype = Ast
-    library.Helix_mk_fpa_to_ubv.argtypes = [ContextObj, Ast, Ast, ctypes.c_uint]
-    library.Helix_mk_fpa_to_sbv.restype = Ast
-    library.Helix_mk_fpa_to_sbv.argtypes = [ContextObj, Ast, Ast, ctypes.c_uint]
-    library.Helix_mk_fpa_to_real.restype = Ast
-    library.Helix_mk_fpa_to_real.argtypes = [ContextObj, Ast]
-    library.Helix_fpa_is_numeral_nan.restype = ctypes.c_bool
-    library.Helix_fpa_is_numeral_nan.argtypes = [ContextObj, Ast]
-    library.Helix_fpa_is_numeral_inf.restype = ctypes.c_bool
-    library.Helix_fpa_is_numeral_inf.argtypes = [ContextObj, Ast]
-    library.Helix_fpa_is_numeral_zero.restype = ctypes.c_bool
-    library.Helix_fpa_is_numeral_zero.argtypes = [ContextObj, Ast]
-    library.Helix_fpa_is_numeral_normal.restype = ctypes.c_bool
-    library.Helix_fpa_is_numeral_normal.argtypes = [ContextObj, Ast]
-    library.Helix_fpa_is_numeral_subnormal.restype = ctypes.c_bool
-    library.Helix_fpa_is_numeral_subnormal.argtypes = [ContextObj, Ast]
-    library.Helix_fpa_is_numeral_positive.restype = ctypes.c_bool
-    library.Helix_fpa_is_numeral_positive.argtypes = [ContextObj, Ast]
-    library.Helix_fpa_is_numeral_negative.restype = ctypes.c_bool
-    library.Helix_fpa_is_numeral_negative.argtypes = [ContextObj, Ast]
-    library.Helix_fpa_get_numeral_sign.restype = ctypes.c_bool
-    library.Helix_fpa_get_numeral_sign.argtypes = [ContextObj, Ast, ctypes.POINTER(ctypes.c_int)]
-    library.Helix_fpa_get_numeral_sign_bv.restype = Ast
-    library.Helix_fpa_get_numeral_sign_bv.argtypes = [ContextObj, Ast]
-    library.Helix_fpa_get_numeral_significand_bv.restype = Ast
-    library.Helix_fpa_get_numeral_significand_bv.argtypes = [ContextObj, Ast]
-    library.Helix_fpa_get_numeral_exponent_bv.restype = Ast
-    library.Helix_fpa_get_numeral_exponent_bv.argtypes = [ContextObj, Ast, ctypes.c_bool]
-    library.Helix_fpa_get_numeral_significand_string.restype = ctypes.c_char_p
-    library.Helix_fpa_get_numeral_significand_string.argtypes = [ContextObj, Ast]
-    library.Helix_fpa_get_numeral_exponent_string.restype = ctypes.c_char_p
-    library.Helix_fpa_get_numeral_exponent_string.argtypes = [ContextObj, Ast, ctypes.c_bool]
-    library.Helix_fpa_get_numeral_exponent_int64.restype = ctypes.c_bool
-    library.Helix_fpa_get_numeral_exponent_int64.argtypes = [ContextObj, Ast, ctypes.POINTER(ctypes.c_int64), ctypes.c_bool]
-    library.Helix_fpa_get_numeral_significand_uint64.restype = ctypes.c_bool
-    library.Helix_fpa_get_numeral_significand_uint64.argtypes = [ContextObj, Ast, ctypes.POINTER(ctypes.c_uint64)]
-    library.Helix_fpa_get_numeral_ieee_bv.restype = Ast
-    library.Helix_fpa_get_numeral_ieee_bv.argtypes = [ContextObj, Ast]
 
 _load_library()
 
@@ -1703,31 +1702,6 @@ def Helix_mk_distinct(a0, a1, a2):
     _check_error(a0)
     return r
 
-def Helix_mk_atmost(a0, a1, a2, a3):
-    r = _lib.Helix_mk_atmost(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_mk_atleast(a0, a1, a2, a3):
-    r = _lib.Helix_mk_atleast(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_mk_pble(a0, a1, a2, a3, a4):
-    r = _lib.Helix_mk_pble(a0, a1, a2, a3, a4)
-    _check_error(a0)
-    return r
-
-def Helix_mk_pbge(a0, a1, a2, a3, a4):
-    r = _lib.Helix_mk_pbge(a0, a1, a2, a3, a4)
-    _check_error(a0)
-    return r
-
-def Helix_mk_pbeq(a0, a1, a2, a3, a4):
-    r = _lib.Helix_mk_pbeq(a0, a1, a2, a3, a4)
-    _check_error(a0)
-    return r
-
 def Helix_mk_not(a0, a1):
     r = _lib.Helix_mk_not(a0, a1)
     _check_error(a0)
@@ -1760,6 +1734,31 @@ def Helix_mk_and(a0, a1, a2):
 
 def Helix_mk_or(a0, a1, a2):
     r = _lib.Helix_mk_or(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_atmost(a0, a1, a2, a3):
+    r = _lib.Helix_mk_atmost(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_atleast(a0, a1, a2, a3):
+    r = _lib.Helix_mk_atleast(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_pble(a0, a1, a2, a3, a4):
+    r = _lib.Helix_mk_pble(a0, a1, a2, a3, a4)
+    _check_error(a0)
+    return r
+
+def Helix_mk_pbge(a0, a1, a2, a3, a4):
+    r = _lib.Helix_mk_pbge(a0, a1, a2, a3, a4)
+    _check_error(a0)
+    return r
+
+def Helix_mk_pbeq(a0, a1, a2, a3, a4):
+    r = _lib.Helix_mk_pbeq(a0, a1, a2, a3, a4)
     _check_error(a0)
     return r
 
@@ -2065,6 +2064,401 @@ def Helix_mk_bvsmulo(a0, a1, a2):
 
 def Helix_mk_bvsdivo(a0, a1, a2):
     r = _lib.Helix_mk_bvsdivo(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_rounding_mode_sort(a0):
+    r = _lib.Helix_mk_fpa_rounding_mode_sort(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_sort(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_sort(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_sort_half(a0):
+    r = _lib.Helix_mk_fpa_sort_half(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_sort_16(a0):
+    r = _lib.Helix_mk_fpa_sort_16(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_sort_single(a0):
+    r = _lib.Helix_mk_fpa_sort_single(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_sort_32(a0):
+    r = _lib.Helix_mk_fpa_sort_32(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_sort_double(a0):
+    r = _lib.Helix_mk_fpa_sort_double(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_sort_64(a0):
+    r = _lib.Helix_mk_fpa_sort_64(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_sort_quadruple(a0):
+    r = _lib.Helix_mk_fpa_sort_quadruple(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_sort_128(a0):
+    r = _lib.Helix_mk_fpa_sort_128(a0)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_get_ebits(a0, a1):
+    r = _lib.Helix_fpa_get_ebits(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_get_sbits(a0, a1):
+    r = _lib.Helix_fpa_get_sbits(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_round_nearest_ties_to_even(a0):
+    r = _lib.Helix_mk_fpa_round_nearest_ties_to_even(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_rne(a0):
+    r = _lib.Helix_mk_fpa_rne(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_round_nearest_ties_to_away(a0):
+    r = _lib.Helix_mk_fpa_round_nearest_ties_to_away(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_rna(a0):
+    r = _lib.Helix_mk_fpa_rna(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_round_toward_positive(a0):
+    r = _lib.Helix_mk_fpa_round_toward_positive(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_rtp(a0):
+    r = _lib.Helix_mk_fpa_rtp(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_round_toward_negative(a0):
+    r = _lib.Helix_mk_fpa_round_toward_negative(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_rtn(a0):
+    r = _lib.Helix_mk_fpa_rtn(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_round_toward_zero(a0):
+    r = _lib.Helix_mk_fpa_round_toward_zero(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_rtz(a0):
+    r = _lib.Helix_mk_fpa_rtz(a0)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_nan(a0, a1):
+    r = _lib.Helix_mk_fpa_nan(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_inf(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_inf(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_zero(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_zero(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_fp(a0, a1, a2, a3):
+    r = _lib.Helix_mk_fpa_fp(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_numeral_float(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_numeral_float(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_numeral_double(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_numeral_double(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_numeral_int(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_numeral_int(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_numeral_int_uint(a0, a1, a2, a3, a4):
+    r = _lib.Helix_mk_fpa_numeral_int_uint(a0, a1, a2, a3, a4)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_numeral_int64_uint64(a0, a1, a2, a3, a4):
+    r = _lib.Helix_mk_fpa_numeral_int64_uint64(a0, a1, a2, a3, a4)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_abs(a0, a1):
+    r = _lib.Helix_mk_fpa_abs(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_neg(a0, a1):
+    r = _lib.Helix_mk_fpa_neg(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_add(a0, a1, a2, a3):
+    r = _lib.Helix_mk_fpa_add(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_sub(a0, a1, a2, a3):
+    r = _lib.Helix_mk_fpa_sub(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_mul(a0, a1, a2, a3):
+    r = _lib.Helix_mk_fpa_mul(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_div(a0, a1, a2, a3):
+    r = _lib.Helix_mk_fpa_div(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_fma(a0, a1, a2, a3, a4):
+    r = _lib.Helix_mk_fpa_fma(a0, a1, a2, a3, a4)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_sqrt(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_sqrt(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_rem(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_rem(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_round_to_integral(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_round_to_integral(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_min(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_min(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_max(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_max(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_leq(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_leq(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_lt(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_lt(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_geq(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_geq(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_gt(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_gt(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_eq(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_eq(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_is_normal(a0, a1):
+    r = _lib.Helix_mk_fpa_is_normal(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_is_subnormal(a0, a1):
+    r = _lib.Helix_mk_fpa_is_subnormal(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_is_zero(a0, a1):
+    r = _lib.Helix_mk_fpa_is_zero(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_is_infinite(a0, a1):
+    r = _lib.Helix_mk_fpa_is_infinite(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_is_nan(a0, a1):
+    r = _lib.Helix_mk_fpa_is_nan(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_is_negative(a0, a1):
+    r = _lib.Helix_mk_fpa_is_negative(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_is_positive(a0, a1):
+    r = _lib.Helix_mk_fpa_is_positive(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_to_fp_bv(a0, a1, a2):
+    r = _lib.Helix_mk_fpa_to_fp_bv(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_to_fp_float(a0, a1, a2, a3):
+    r = _lib.Helix_mk_fpa_to_fp_float(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_to_fp_real(a0, a1, a2, a3):
+    r = _lib.Helix_mk_fpa_to_fp_real(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_to_fp_signed(a0, a1, a2, a3):
+    r = _lib.Helix_mk_fpa_to_fp_signed(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_to_fp_unsigned(a0, a1, a2, a3):
+    r = _lib.Helix_mk_fpa_to_fp_unsigned(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_to_ubv(a0, a1, a2, a3):
+    r = _lib.Helix_mk_fpa_to_ubv(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_to_sbv(a0, a1, a2, a3):
+    r = _lib.Helix_mk_fpa_to_sbv(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_mk_fpa_to_real(a0, a1):
+    r = _lib.Helix_mk_fpa_to_real(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_is_numeral_nan(a0, a1):
+    r = _lib.Helix_fpa_is_numeral_nan(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_is_numeral_inf(a0, a1):
+    r = _lib.Helix_fpa_is_numeral_inf(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_is_numeral_zero(a0, a1):
+    r = _lib.Helix_fpa_is_numeral_zero(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_is_numeral_normal(a0, a1):
+    r = _lib.Helix_fpa_is_numeral_normal(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_is_numeral_subnormal(a0, a1):
+    r = _lib.Helix_fpa_is_numeral_subnormal(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_is_numeral_positive(a0, a1):
+    r = _lib.Helix_fpa_is_numeral_positive(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_is_numeral_negative(a0, a1):
+    r = _lib.Helix_fpa_is_numeral_negative(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_get_numeral_sign(a0, a1, a2):
+    r = _lib.Helix_fpa_get_numeral_sign(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_get_numeral_sign_bv(a0, a1):
+    r = _lib.Helix_fpa_get_numeral_sign_bv(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_get_numeral_significand_bv(a0, a1):
+    r = _lib.Helix_fpa_get_numeral_significand_bv(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_get_numeral_exponent_bv(a0, a1, a2):
+    r = _lib.Helix_fpa_get_numeral_exponent_bv(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_get_numeral_significand_string(a0, a1):
+    r = _lib.Helix_fpa_get_numeral_significand_string(a0, a1)
+    _check_error(a0)
+    return _to_pystr(r)
+
+def Helix_fpa_get_numeral_exponent_string(a0, a1, a2):
+    r = _lib.Helix_fpa_get_numeral_exponent_string(a0, a1, a2)
+    _check_error(a0)
+    return _to_pystr(r)
+
+def Helix_fpa_get_numeral_exponent_int64(a0, a1, a2, a3):
+    r = _lib.Helix_fpa_get_numeral_exponent_int64(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_get_numeral_significand_uint64(a0, a1, a2):
+    r = _lib.Helix_fpa_get_numeral_significand_uint64(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_fpa_get_numeral_ieee_bv(a0, a1):
+    r = _lib.Helix_fpa_get_numeral_ieee_bv(a0, a1)
     _check_error(a0)
     return r
 
@@ -2518,13 +2912,6 @@ def Helix_solver_get_unsat_assumptions(a0, a1):
     r = _lib.Helix_solver_get_unsat_assumptions(a0, a1)
     _check_error(a0)
     return r
-
-ON_CLAUSE_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, Ast, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint), AstVectorObj)
-
-def Helix_solver_register_on_clause(a0, a1, a2, a3):
-    cb = ctypes.cast(a3, ctypes.c_void_p) if a3 is not None else None
-    _lib.Helix_solver_register_on_clause(a0, a1, a2, cb)
-    _check_error(a0)
 
 def Helix_solver_get_interpolants(a0, a1, a2, a3, a4):
     r = _lib.Helix_solver_get_interpolants(a0, a1, a2, a3, a4)
@@ -2983,6 +3370,13 @@ def Helix_solver_solve_for(a0, a1, a2, a3, a4):
 
 def Helix_solver_import_model_converter(a0, a1, a2):
     _lib.Helix_solver_import_model_converter(a0, a1, a2)
+    _check_error(a0)
+
+ON_CLAUSE_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, Ast, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint), AstVectorObj)
+
+def Helix_solver_register_on_clause(a0, a1, a2, a3):
+    cb = ctypes.cast(a3, ctypes.c_void_p) if a3 is not None else None
+    _lib.Helix_solver_register_on_clause(a0, a1, a2, cb)
     _check_error(a0)
 
 def Helix_mk_goal(a0, a1, a2, a3):
@@ -3615,399 +4009,3 @@ def Helix_ast_map_to_string(a0, a1):
     r = _lib.Helix_ast_map_to_string(a0, a1)
     _check_error(a0)
     return _to_pystr(r)
-
-# Floating-Point Arithmetic (FPA)
-def Helix_mk_fpa_rounding_mode_sort(a0):
-    r = _lib.Helix_mk_fpa_rounding_mode_sort(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_sort(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_sort(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_sort_half(a0):
-    r = _lib.Helix_mk_fpa_sort_half(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_sort_16(a0):
-    r = _lib.Helix_mk_fpa_sort_16(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_sort_single(a0):
-    r = _lib.Helix_mk_fpa_sort_single(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_sort_32(a0):
-    r = _lib.Helix_mk_fpa_sort_32(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_sort_double(a0):
-    r = _lib.Helix_mk_fpa_sort_double(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_sort_64(a0):
-    r = _lib.Helix_mk_fpa_sort_64(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_sort_quadruple(a0):
-    r = _lib.Helix_mk_fpa_sort_quadruple(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_sort_128(a0):
-    r = _lib.Helix_mk_fpa_sort_128(a0)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_get_ebits(a0, a1):
-    r = _lib.Helix_fpa_get_ebits(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_get_sbits(a0, a1):
-    r = _lib.Helix_fpa_get_sbits(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_round_nearest_ties_to_even(a0):
-    r = _lib.Helix_mk_fpa_round_nearest_ties_to_even(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_rne(a0):
-    r = _lib.Helix_mk_fpa_rne(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_round_nearest_ties_to_away(a0):
-    r = _lib.Helix_mk_fpa_round_nearest_ties_to_away(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_rna(a0):
-    r = _lib.Helix_mk_fpa_rna(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_round_toward_positive(a0):
-    r = _lib.Helix_mk_fpa_round_toward_positive(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_rtp(a0):
-    r = _lib.Helix_mk_fpa_rtp(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_round_toward_negative(a0):
-    r = _lib.Helix_mk_fpa_round_toward_negative(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_rtn(a0):
-    r = _lib.Helix_mk_fpa_rtn(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_round_toward_zero(a0):
-    r = _lib.Helix_mk_fpa_round_toward_zero(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_rtz(a0):
-    r = _lib.Helix_mk_fpa_rtz(a0)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_nan(a0, a1):
-    r = _lib.Helix_mk_fpa_nan(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_inf(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_inf(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_zero(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_zero(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_fp(a0, a1, a2, a3):
-    r = _lib.Helix_mk_fpa_fp(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_numeral_float(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_numeral_float(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_numeral_double(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_numeral_double(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_numeral_int(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_numeral_int(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_numeral_int_uint(a0, a1, a2, a3, a4):
-    r = _lib.Helix_mk_fpa_numeral_int_uint(a0, a1, a2, a3, a4)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_numeral_int64_uint64(a0, a1, a2, a3, a4):
-    r = _lib.Helix_mk_fpa_numeral_int64_uint64(a0, a1, a2, a3, a4)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_abs(a0, a1):
-    r = _lib.Helix_mk_fpa_abs(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_neg(a0, a1):
-    r = _lib.Helix_mk_fpa_neg(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_add(a0, a1, a2, a3):
-    r = _lib.Helix_mk_fpa_add(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_sub(a0, a1, a2, a3):
-    r = _lib.Helix_mk_fpa_sub(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_mul(a0, a1, a2, a3):
-    r = _lib.Helix_mk_fpa_mul(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_div(a0, a1, a2, a3):
-    r = _lib.Helix_mk_fpa_div(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_fma(a0, a1, a2, a3, a4):
-    r = _lib.Helix_mk_fpa_fma(a0, a1, a2, a3, a4)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_sqrt(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_sqrt(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_rem(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_rem(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_round_to_integral(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_round_to_integral(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_min(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_min(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_max(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_max(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_leq(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_leq(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_lt(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_lt(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_geq(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_geq(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_gt(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_gt(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_eq(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_eq(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_is_normal(a0, a1):
-    r = _lib.Helix_mk_fpa_is_normal(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_is_subnormal(a0, a1):
-    r = _lib.Helix_mk_fpa_is_subnormal(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_is_zero(a0, a1):
-    r = _lib.Helix_mk_fpa_is_zero(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_is_infinite(a0, a1):
-    r = _lib.Helix_mk_fpa_is_infinite(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_is_nan(a0, a1):
-    r = _lib.Helix_mk_fpa_is_nan(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_is_negative(a0, a1):
-    r = _lib.Helix_mk_fpa_is_negative(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_is_positive(a0, a1):
-    r = _lib.Helix_mk_fpa_is_positive(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_to_fp_bv(a0, a1, a2):
-    r = _lib.Helix_mk_fpa_to_fp_bv(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_to_fp_float(a0, a1, a2, a3):
-    r = _lib.Helix_mk_fpa_to_fp_float(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_to_fp_real(a0, a1, a2, a3):
-    r = _lib.Helix_mk_fpa_to_fp_real(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_to_fp_signed(a0, a1, a2, a3):
-    r = _lib.Helix_mk_fpa_to_fp_signed(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_to_fp_unsigned(a0, a1, a2, a3):
-    r = _lib.Helix_mk_fpa_to_fp_unsigned(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_to_ubv(a0, a1, a2, a3):
-    r = _lib.Helix_mk_fpa_to_ubv(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_to_sbv(a0, a1, a2, a3):
-    r = _lib.Helix_mk_fpa_to_sbv(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_mk_fpa_to_real(a0, a1):
-    r = _lib.Helix_mk_fpa_to_real(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_is_numeral_nan(a0, a1):
-    r = _lib.Helix_fpa_is_numeral_nan(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_is_numeral_inf(a0, a1):
-    r = _lib.Helix_fpa_is_numeral_inf(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_is_numeral_zero(a0, a1):
-    r = _lib.Helix_fpa_is_numeral_zero(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_is_numeral_normal(a0, a1):
-    r = _lib.Helix_fpa_is_numeral_normal(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_is_numeral_subnormal(a0, a1):
-    r = _lib.Helix_fpa_is_numeral_subnormal(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_is_numeral_positive(a0, a1):
-    r = _lib.Helix_fpa_is_numeral_positive(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_is_numeral_negative(a0, a1):
-    r = _lib.Helix_fpa_is_numeral_negative(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_get_numeral_sign(a0, a1, a2):
-    r = _lib.Helix_fpa_get_numeral_sign(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_get_numeral_sign_bv(a0, a1):
-    r = _lib.Helix_fpa_get_numeral_sign_bv(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_get_numeral_significand_bv(a0, a1):
-    r = _lib.Helix_fpa_get_numeral_significand_bv(a0, a1)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_get_numeral_exponent_bv(a0, a1, a2):
-    r = _lib.Helix_fpa_get_numeral_exponent_bv(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_get_numeral_significand_string(a0, a1):
-    r = _lib.Helix_fpa_get_numeral_significand_string(a0, a1)
-    _check_error(a0)
-    return _to_pystr(r)
-
-def Helix_fpa_get_numeral_exponent_string(a0, a1, a2):
-    r = _lib.Helix_fpa_get_numeral_exponent_string(a0, a1, a2)
-    _check_error(a0)
-    return _to_pystr(r)
-
-def Helix_fpa_get_numeral_exponent_int64(a0, a1, a2, a3):
-    r = _lib.Helix_fpa_get_numeral_exponent_int64(a0, a1, a2, a3)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_get_numeral_significand_uint64(a0, a1, a2):
-    r = _lib.Helix_fpa_get_numeral_significand_uint64(a0, a1, a2)
-    _check_error(a0)
-    return r
-
-def Helix_fpa_get_numeral_ieee_bv(a0, a1):
-    r = _lib.Helix_fpa_get_numeral_ieee_bv(a0, a1)
-    _check_error(a0)
-    return r

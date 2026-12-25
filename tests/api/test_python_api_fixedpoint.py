@@ -327,6 +327,134 @@ class TestPythonFixedpointAPI(unittest.TestCase):
         self.assertEqual(fp_euf.query(And(PS(xs), xs != c)), unsat)
         self.assertNotIn("@uc_", str(fp_euf.get_cover_delta(-1, PS)))
 
+    # =========================================================================
+    # E4 Tests: BV-Array Relations, Multi-Ctor BV-ADTs, Pre-declared Parametric DTs
+    # =========================================================================
+
+    def test_e4_bv_array_relations(self):
+        # Safe BV32-indexed BV32-valued array loop + pure QF_ABV cover delta
+        ctx = Context()
+        fp = Fixedpoint(ctx=ctx)
+        bv32 = BitVecSort(32, ctx)
+        arr_s = Array("arr_dummy", bv32, bv32).sort()
+        A = Function("A", arr_s, bv32, BoolSort(ctx))
+        a = Array("a", bv32, bv32)
+        i = BitVec("i", 32, ctx)
+        fp.register_relation(A)
+        fp.declare_var(a, i)
+        fp.rule(A(a, BitVecVal(1, 32, ctx)), Select(a, BitVecVal(0, 32, ctx)) == BitVecVal(5, 32, ctx))
+        fp.rule(
+            A(Store(a, i, BitVecVal(42, 32, ctx)), i + 1),
+            [A(a, i), ULT(BitVecVal(0, 32, ctx), i), ULT(i, BitVecVal(16, 32, ctx))],
+        )
+        self.assertEqual(
+            fp.query(And(A(a, i), Select(a, BitVecVal(0, 32, ctx)) != BitVecVal(5, 32, ctx))),
+            unsat,
+        )
+        inv = fp.get_cover_delta(-1, A)
+        self.assertNotIn("ubv_to_int", str(inv))
+
+        # Unsafe BV8-array reachability (CEX verified via native BvArraySolver)
+        ctx2 = Context()
+        fp2 = Fixedpoint(ctx=ctx2)
+        bv8 = BitVecSort(8, ctx2)
+        arr8_s = Array("arr8_dummy", bv8, bv8).sort()
+        U = Function("U", arr8_s, bv8, BoolSort(ctx2))
+        a8 = Array("a8", bv8, bv8)
+        i8 = BitVec("i8", 8, ctx2)
+        fp2.register_relation(U)
+        fp2.declare_var(a8, i8)
+        fp2.rule(U(a8, BitVecVal(0, 8, ctx2)), Select(a8, BitVecVal(0, 8, ctx2)) == BitVecVal(1, 8, ctx2))
+        fp2.rule(
+            U(Store(a8, i8, Select(a8, i8) + 1), i8 + 1),
+            [U(a8, i8), ULT(i8, BitVecVal(3, 8, ctx2))],
+        )
+        self.assertEqual(
+            fp2.query(And(U(a8, i8), Select(a8, BitVecVal(0, 8, ctx2)) == BitVecVal(2, 8, ctx2))),
+            sat,
+        )
+
+    def test_e4_multi_ctor_bv_adt(self):
+        ctx = Context()
+        OptBV = Datatype("OptBV", ctx=ctx)
+        OptBV.declare("Nothing")
+        OptBV.declare("Some", ("val", BitVecSort(16, ctx)))
+        OptBV = OptBV.create()
+
+        fp = Fixedpoint(ctx=ctx)
+        P = Function("P", OptBV, BoolSort(ctx))
+        x = Const("x", OptBV)
+        fp.register_relation(P)
+        fp.declare_var(x)
+        fp.rule(P(OptBV.Nothing))
+        fp.rule(P(OptBV.Some(BitVecVal(0, 16, ctx))))
+        fp.rule(
+            P(OptBV.Some(OptBV.val(x) + 1)),
+            [P(x), OptBV.is_Some(x), ULT(OptBV.val(x), BitVecVal(50, 16, ctx))],
+        )
+        self.assertEqual(
+            fp.query(And(P(x), OptBV.is_Some(x), UGT(OptBV.val(x), BitVecVal(50, 16, ctx)))),
+            unsat,
+        )
+        inv = fp.get_cover_delta(-1, P)
+        self.assertNotIn("ubv_to_int", str(inv))
+        self.assertNotIn("bvdt$", str(inv))
+
+    def test_e4_predeclared_parametric_datatype_in_parse_string(self):
+        from helix import parse_smt2_string
+
+        ctx = Context()
+        parse_smt2_string(
+            "(declare-datatypes ((Box 1)) ((par (T) ((mk_box (unbox T))))))\n"
+            "(declare-datatypes ((Maybe 1)) ((par (T) ((Nothing) (Just (fromJust T))))))\n"
+            "(declare-const b0 (Box Int))\n"
+            "(assert (= (unbox b0) 0))\n",
+            ctx=ctx,
+        )
+
+        # Reuse pre-declared parametric (Box Int) without re-declaring it
+        fp1 = Fixedpoint(ctx=ctx)
+        qs1 = fp1.parse_string(
+            "(declare-rel P ((Box Int)))\n"
+            "(declare-var x Int)\n"
+            "(rule (P (mk_box 0)))\n"
+            "(rule (=> (and (P (mk_box x)) (< x 10)) (P (mk_box (+ x 1)))))\n"
+            "(query (and (P (mk_box x)) (< x 0)))\n"
+        )
+        self.assertEqual(len(qs1), 1)
+        self.assertEqual(fp1.query(qs1[0]), unsat)
+
+        # Reuse pre-declared parametric (Maybe (_ BitVec 8)) without re-declaring it
+        fp2 = Fixedpoint(ctx=ctx)
+        qs2 = fp2.parse_string(
+            "(declare-rel Q ((Maybe (_ BitVec 8))))\n"
+            "(declare-var v (_ BitVec 8))\n"
+            "(rule (Q (as Nothing (Maybe (_ BitVec 8)))))\n"
+            "(rule (=> (bvule v (_ bv5 8)) (Q (Just v))))\n"
+            "(rule (=> (and (Q (Just v)) (bvult v (_ bv10 8))) (Q (Just (bvadd v (_ bv1 8))))))\n"
+            "(query (and (Q (Just v)) (bvugt v (_ bv10 8))))\n"
+        )
+        self.assertEqual(len(qs2), 1)
+        self.assertEqual(fp2.query(qs2[0]), unsat)
+
+        # Reuse 2-parameter DT declared by one Fixedpoint inside a second Fixedpoint on same Context
+        fp3 = Fixedpoint(ctx=ctx)
+        fp3.parse_string(
+            "(declare-datatypes ((Pair2 2)) ((par (A B) ((mk_p2 (p2_fst A) (p2_snd B))))))\n"
+            "(declare-rel InitP2 ((Pair2 Int Bool)))\n"
+        )
+        fp4 = Fixedpoint(ctx=ctx)
+        qs4 = fp4.parse_string(
+            "(declare-rel R ((Pair2 Int (_ BitVec 8))))\n"
+            "(declare-var n Int)\n"
+            "(declare-var v (_ BitVec 8))\n"
+            "(rule (R (mk_p2 0 (_ bv1 8))))\n"
+            "(rule (=> (and (R (mk_p2 n v)) (< n 5)) (R (mk_p2 (+ n 1) (bvadd v (_ bv1 8))))))\n"
+            "(query (and (R (mk_p2 n v)) (< n 0)))\n"
+        )
+        self.assertEqual(len(qs4), 1)
+        self.assertEqual(fp4.query(qs4[0]), unsat)
+
 
 if __name__ == "__main__":
     unittest.main()

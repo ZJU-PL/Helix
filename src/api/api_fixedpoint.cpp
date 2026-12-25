@@ -339,6 +339,9 @@ bool import_fixedpoint_content(context* ctx,
         if (cs->is_datatype()) {
             if (cs->num_params() == 0) {
                 (void)tr_in.translate_sort(ctx->theory().get_sort(cs->name()));
+            } else {
+                std::vector<Sort*> dummy_args(cs->num_params(), ctx->theory().int_sort());
+                (void)tr_in.translate_sort(ctx->theory().get_sort(cs, {}, dummy_args));
             }
         } else if (!tmp.theory().lookup_sort_symbol(cs->name())) {
             tmp.theory().declare_sort(cs->name(), cs->num_params());

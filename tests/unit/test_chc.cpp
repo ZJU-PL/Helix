@@ -1988,6 +1988,265 @@ void test_spacer_s1_prop_solver_and_generalization_and_nonlinear_mbp() {
     ++g_passed;
 }
 
+// =========================================================================
+// E4 Tests: BV-Array Relation Params, Multi-Ctor BV-ADTs, ADT/Array Preprocessor
+// =========================================================================
+
+void test_e4_bv_arrays_bv_adts_and_preprocessor() {
+    auto solve_and_verify = [](const std::string& smt2, LBool expected, bool preprocess = true,
+                               bool check_no_ubv_to_int = false, const std::string& label = "") {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, smt2, ok, err);
+        CHECK_MSG(ok, label + " parse failed: " + err);
+        ChcSolver solver(th);
+        solver.params().preprocess = preprocess;
+        solver.params().timeout_ms = 5000;
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK_MSG(r.status == expected, label + " unexpected status: " +
+                  std::string(lbool_to_string(r.status)) + " (" + r.reason_unknown + ")");
+        std::string verr;
+        if (expected == LBool::SAT) {
+            CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), label + " sol verify: " + verr);
+            if (check_no_ubv_to_int) {
+                for (const RelSym& rs : prob.rels) {
+                    if (const RelInvariant* inv = r.solution.find(rs.id)) {
+                        if (inv->body) {
+                            std::string s = inv->body->to_string();
+                            CHECK_MSG(s.find("ubv_to_int") == std::string::npos,
+                                      label + " leaked ubv_to_int in invariant: " + s);
+                            CHECK_MSG(s.find("bvdt$") == std::string::npos,
+                                      label + " leaked shadow bvdt$ in invariant: " + s);
+                        }
+                    }
+                }
+            }
+        } else if (expected == LBool::UNSAT) {
+            CHECK_MSG(ChcVerifier::verify_counterexample(prob, r.cex, verr), label + " cex verify: " + verr);
+        }
+    };
+
+    // E4.1a: BV-Array relation params (const idx, sym idx, Bool-valued, Int-indexed, const array)
+    solve_and_verify(R"(
+        (set-logic HORN)
+        (declare-fun A ((Array (_ BitVec 32) (_ BitVec 32)) (_ BitVec 32)) Bool)
+        (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 32))))
+            (=> (= (select a #x00000000) #x00000005) (A a #x00000001))))
+        (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 32))) (i (_ BitVec 32)))
+            (=> (and (A a i) (bvuge i #x00000001) (bvult i #x0000000a))
+                (A (store a i #x0000002a) (bvadd i #x00000001)))))
+        (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 32))) (i (_ BitVec 32)))
+            (=> (and (A a i) (distinct (select a #x00000000) #x00000005)) false)))
+    )", LBool::SAT, true, true, "e4_bv_arr_const_idx_sat");
+
+    solve_and_verify(R"(
+        (set-logic HORN)
+        (declare-fun A ((Array (_ BitVec 32) (_ BitVec 8)) (_ BitVec 32)) Bool)
+        (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 8))) (k (_ BitVec 32)))
+            (=> (= (select a k) #x07) (A a k))))
+        (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 8))) (k (_ BitVec 32)) (j (_ BitVec 32)))
+            (=> (and (A a k) (distinct j k)) (A (store a j #x09) k))))
+        (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 8))) (k (_ BitVec 32)))
+            (=> (and (A a k) (distinct (select a k) #x07)) false)))
+    )", LBool::SAT, true, true, "e4_bv_arr_sym_idx_sat");
+
+    solve_and_verify(R"(
+        (set-logic HORN)
+        (declare-fun B ((Array (_ BitVec 8) Bool) (_ BitVec 8)) Bool)
+        (assert (forall ((a (Array (_ BitVec 8) Bool)) (k (_ BitVec 8)))
+            (=> (select a k) (B a k))))
+        (assert (forall ((a (Array (_ BitVec 8) Bool)) (k (_ BitVec 8)) (j (_ BitVec 8)))
+            (=> (and (B a k) (distinct j k)) (B (store a j false) k))))
+        (assert (forall ((a (Array (_ BitVec 8) Bool)) (k (_ BitVec 8)))
+            (=> (and (B a k) (not (select a k))) false)))
+    )", LBool::SAT, true, true, "e4_bv_arr_bool_val_sat");
+
+    solve_and_verify(R"(
+        (set-logic HORN)
+        (declare-fun C ((Array Int (_ BitVec 16)) Int) Bool)
+        (assert (forall ((a (Array Int (_ BitVec 16))))
+            (=> (bvule (select a 0) #x000a) (C a 1))))
+        (assert (forall ((a (Array Int (_ BitVec 16))) (i Int))
+            (=> (and (C a i) (>= i 1)) (C (store a i #x00ff) (+ i 1)))))
+        (assert (forall ((a (Array Int (_ BitVec 16))) (i Int))
+            (=> (and (C a i) (bvugt (select a 0) #x000a)) false)))
+    )", LBool::SAT, true, true, "e4_bv_arr_int_idx_sat");
+
+    // E4.1b: Nested BV-Array and multi-width BV-Array sort-aliasing disambiguation + const array
+    solve_and_verify(R"(
+        (set-logic HORN)
+        (declare-fun M ((Array (_ BitVec 8) (_ BitVec 8)) (Array (_ BitVec 32) (_ BitVec 32))) Bool)
+        (assert (M ((as const (Array (_ BitVec 8) (_ BitVec 8))) #x05)
+                   ((as const (Array (_ BitVec 32) (_ BitVec 32))) #x00000009)))
+        (assert (forall ((a (Array (_ BitVec 8) (_ BitVec 8))) (b (Array (_ BitVec 32) (_ BitVec 32))))
+            (=> (M a b) (M (store a #x01 #x02) (store b #x00000001 #x00000003)))))
+        (assert (forall ((a (Array (_ BitVec 8) (_ BitVec 8))) (b (Array (_ BitVec 32) (_ BitVec 32))))
+            (=> (and (M a b) (or (distinct (select a #x00) #x05) (distinct (select b #x00000000) #x00000009))) false)))
+    )", LBool::SAT, true, true, "e4_bv_arr_multiwidth_const_sat");
+
+    solve_and_verify(R"(
+        (set-logic HORN)
+        (declare-fun N ((Array (_ BitVec 8) (Array (_ BitVec 8) (_ BitVec 8))) (_ BitVec 8)) Bool)
+        (assert (forall ((m (Array (_ BitVec 8) (Array (_ BitVec 8) (_ BitVec 8)))))
+            (=> (= (select (select m #x00) #x00) #x03) (N m #x01))))
+        (assert (forall ((m (Array (_ BitVec 8) (Array (_ BitVec 8) (_ BitVec 8)))) (i (_ BitVec 8)))
+            (=> (and (N m i) (bvuge i #x01) (bvult i #x05))
+                (N (store m i (store (select m i) #x00 #x09)) (bvadd i #x01)))))
+        (assert (forall ((m (Array (_ BitVec 8) (Array (_ BitVec 8) (_ BitVec 8)))) (i (_ BitVec 8)))
+            (=> (and (N m i) (distinct (select (select m #x00) #x00) #x03)) false)))
+    )", LBool::SAT, true, true, "e4_bv_arr_nested_sat");
+
+    // E4.1c: BV-Array UNSAT counterexample verified via native BvArraySolver
+    solve_and_verify(R"(
+        (set-logic HORN)
+        (declare-fun U ((Array (_ BitVec 8) (_ BitVec 8)) (_ BitVec 8)) Bool)
+        (assert (forall ((a (Array (_ BitVec 8) (_ BitVec 8))))
+            (=> (= (select a #x00) #x01) (U a #x00))))
+        (assert (forall ((a (Array (_ BitVec 8) (_ BitVec 8))) (i (_ BitVec 8)))
+            (=> (and (U a i) (bvult i #x03))
+                (U (store a i (bvadd (select a i) #x01)) (bvadd i #x01)))))
+        (assert (forall ((a (Array (_ BitVec 8) (_ BitVec 8))) (i (_ BitVec 8)))
+            (=> (and (U a i) (= (select a #x00) #x02)) false)))
+    )", LBool::UNSAT, true, false, "e4_bv_arr_unsat_cex");
+
+    // E4.2a: Multi-constructor non-recursive BV-ADT (OptBV)
+    solve_and_verify(R"(
+        (set-logic HORN)
+        (declare-datatypes ((OptBV 0)) (((None) (Some (val (_ BitVec 16))))))
+        (declare-fun P (OptBV) Bool)
+        (assert (P None))
+        (assert (P (Some #x0000)))
+        (assert (forall ((x OptBV))
+            (=> (and (P x) ((_ is Some) x) (bvult (val x) #x0064))
+                (P (Some (bvadd (val x) #x0001))))))
+        (assert (forall ((x OptBV))
+            (=> (and (P x) ((_ is Some) x) (bvugt (val x) #x0064)) false)))
+    )", LBool::SAT, true, true, "e4_bv_adt_option_sat");
+
+    // E4.2b: Recursive multi-ctor BV-ADT (BVList) SAT & UNSAT with preprocess=false AND preprocess=true
+    const std::string bv_list_sat = R"(
+        (set-logic HORN)
+        (declare-datatypes ((BVList 0)) (((Nil) (Cons (hd (_ BitVec 8)) (tl BVList)))))
+        (declare-fun P (BVList) Bool)
+        (assert (P Nil))
+        (assert (forall ((l BVList) (v (_ BitVec 8)))
+            (=> (and (P l) (bvule v #x32)) (P (Cons v l)))))
+        (assert (forall ((l BVList))
+            (=> (and (P l) ((_ is Cons) l) (bvugt (hd l) #x32)) false)))
+    )";
+    solve_and_verify(bv_list_sat, LBool::SAT, false, true, "e4_bv_adt_list_sat_nopp");
+    solve_and_verify(bv_list_sat, LBool::SAT, true, true, "e4_bv_adt_list_sat_pp");
+
+    const std::string bv_list_unsat = R"(
+        (set-logic HORN)
+        (declare-datatypes ((BVList 0)) (((Nil) (Cons (hd (_ BitVec 8)) (tl BVList)))))
+        (declare-fun P (BVList) Bool)
+        (assert (P Nil))
+        (assert (forall ((l BVList))
+            (=> (P l) (P (Cons #x0a l)))))
+        (assert (forall ((l BVList))
+            (=> (and (P l) ((_ is Cons) l) (= (hd l) #x0a)) false)))
+    )";
+    solve_and_verify(bv_list_unsat, LBool::UNSAT, false, false, "e4_bv_adt_list_unsat_nopp");
+    solve_and_verify(bv_list_unsat, LBool::UNSAT, true, false, "e4_bv_adt_list_unsat_pp");
+
+    // E4.2c: Mutually recursive BV-ADTs (BvTree / BvForest) and parametric BV-ADT (Maybe (_ BitVec 8))
+    solve_and_verify(R"(
+        (set-logic HORN)
+        (declare-datatypes ((BvTree 0) (BvForest 0))
+            (((Leaf (lv (_ BitVec 8))) (Node (nv (_ BitVec 8)) (kids BvForest)))
+             ((FNil) (FCons (ft BvTree) (fr BvForest)))))
+        (declare-fun PT (BvTree) Bool)
+        (declare-fun PF (BvForest) Bool)
+        (assert (PF FNil))
+        (assert (forall ((v (_ BitVec 8))) (=> (bvule v #x10) (PT (Leaf v)))))
+        (assert (forall ((t BvTree) (f BvForest)) (=> (and (PT t) (PF f)) (PF (FCons t f)))))
+        (assert (forall ((v (_ BitVec 8)) (f BvForest)) (=> (and (PF f) (bvule v #x10)) (PT (Node v f)))))
+        (assert (forall ((t BvTree)) (=> (and (PT t) ((_ is Leaf) t) (bvugt (lv t) #x10)) false)))
+        (assert (forall ((t BvTree)) (=> (and (PT t) ((_ is Node) t) (bvugt (nv t) #x10)) false)))
+    )", LBool::SAT, false, true, "e4_bv_adt_mutual_rec_sat");
+
+    solve_and_verify(R"(
+        (set-logic HORN)
+        (declare-datatypes ((Maybe 1)) ((par (T) ((Nothing) (Just (fromJust T))))))
+        (declare-fun Q ((Maybe (_ BitVec 8))) Bool)
+        (assert (Q (as Nothing (Maybe (_ BitVec 8)))))
+        (assert (forall ((v (_ BitVec 8))) (=> (bvule v #x05) (Q (Just v)))))
+        (assert (forall ((m (Maybe (_ BitVec 8))))
+            (=> (and (Q m) ((_ is Just) m) (bvult (fromJust m) #x0a))
+                (Q (Just (bvadd (fromJust m) #x01))))))
+        (assert (forall ((m (Maybe (_ BitVec 8))))
+            (=> (and (Q m) ((_ is Just) m) (bvugt (fromJust m) #x0a)) false)))
+    )", LBool::SAT, false, true, "e4_bv_adt_param_sat");
+
+    // E4.2d: Multi-ctor ADT containing BV-Array + BV fields
+    solve_and_verify(R"(
+        (set-logic HORN)
+        (declare-datatypes ((Pkt 0))
+            (((Empty) (Data (buf (Array (_ BitVec 8) (_ BitVec 8))) (len (_ BitVec 8))))))
+        (declare-fun R (Pkt) Bool)
+        (assert (R Empty))
+        (assert (forall ((b (Array (_ BitVec 8) (_ BitVec 8))))
+            (=> (= (select b #x00) #x07) (R (Data b #x01)))))
+        (assert (forall ((p Pkt))
+            (=> (and (R p) ((_ is Data) p) (bvult (len p) #x0a))
+                (R (Data (store (buf p) (len p) #x63) (bvadd (len p) #x01))))))
+        (assert (forall ((p Pkt))
+            (=> (and (R p) ((_ is Data) p) (distinct (select (buf p) #x00) #x07)) false)))
+    )", LBool::SAT, true, true, "e4_bv_adt_arr_combo_sat");
+
+    // E4.3a: Recursive multi-ctor ADT constructor expansion (ctor-expansion1 pattern)
+    solve_and_verify(R"(
+        (set-logic HORN)
+        (declare-datatypes ((List 0)) (((empty_list) (cons_list (head Int) (tail List)))))
+        (declare-fun p (List) Bool)
+        (declare-fun q (List) Bool)
+        (assert (p empty_list))
+        (assert (forall ((x List)) (=> (p x) (q (cons_list 1 x)))))
+        (assert (forall ((x List)) (=> (and (p x) (not (= x empty_list))) false)))
+        (assert (forall ((x List)) (=> (and (q x) (= x empty_list)) false)))
+    )", LBool::SAT, true, false, "e4_ctor_expansion1_pattern");
+
+    // E4.3b: Forward unconstrained-arg slicing + array read-over-write splitting
+    solve_and_verify(R"(
+        (set-logic HORN)
+        (declare-datatypes ((Meta 0)) (((mk_meta (marr (Array Int Int)) (mtag Int)))))
+        (declare-fun Loop (Meta (Array Int Int) Int) Bool)
+        (assert (forall ((m Meta)) (Loop m ((as const (Array Int Int)) 5) 1)))
+        (assert (forall ((m Meta) (a (Array Int Int)) (i Int))
+            (=> (and (Loop m a i) (>= i 1) (< i 20))
+                (Loop m (store a i 99) (+ i 1)))))
+        (assert (forall ((m Meta) (a (Array Int Int)) (i Int))
+            (=> (and (Loop m a i) (= (select (marr m) 0) 123) (distinct (select a 0) 5)) false)))
+    )", LBool::SAT, true, false, "e4_forward_slice_and_row_split");
+
+    // E4.4: Flattened signed-negative BV arithmetic + repeated sign-bit concat lowering
+    solve_and_verify(R"(
+        (set-logic HORN)
+        (declare-fun S ((_ BitVec 8) (_ BitVec 32)) Bool)
+        (assert (forall ((x (_ BitVec 8)))
+            (=> (and (bvuge x #x00) (bvule x #x02)) (S x #x00000064))))
+        (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 32)))
+            (=> (and (S x y) (bvuge y #x0000000a))
+                (S x
+                   (bvadd y (bvmul #xffffffff
+                       (concat ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x)
+                               ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x)
+                               ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x)
+                               ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x)
+                               ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x)
+                               ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x)
+                               x)))))))
+        (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 32)))
+            (=> (and (S x y) (or (bvsgt y #x00000064) (bvslt y #x00000000))) false)))
+    )", LBool::SAT, true, true, "e4_bv_signed_neg_and_flat_concat");
+
+    std::cout << "[PASS] test_e4_bv_arrays_bv_adts_and_preprocessor\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -2011,6 +2270,8 @@ int run_chc_tests() {
     test_e3_linear_loop_acceleration_and_soundness();
     // S1 tests
     test_spacer_s1_prop_solver_and_generalization_and_nonlinear_mbp();
+    // E4 tests
+    test_e4_bv_arrays_bv_adts_and_preprocessor();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }

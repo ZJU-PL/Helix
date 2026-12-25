@@ -55,6 +55,8 @@ TYPE_MAP = {
     "Helix_optimize": "OptimizeObj",
     "Helix_fixedpoint": "FixedpointObj",
     "Helix_error_handler": "_error_handler_type",
+    "Helix_on_clause_eh": "ctypes.c_void_p",
+    "Helix_model_eh": "ctypes.c_void_p",
 }
 
 NO_CHECK_FUNCS = {
@@ -130,6 +132,9 @@ def map_c_type(raw_type: str, enum_types: set):
         raise ValueError(f"Unmapped C type: {raw_type!r} (normalized {t!r})")
     if is_array:
         ptr_count += 1
+    if base == "None" and ptr_count > 0:
+        base = "ctypes.c_void_p"
+        ptr_count -= 1
     is_str_in = (base == "ctypes.c_char_p" and ptr_count == 0)
     res = base
     for _ in range(ptr_count):
@@ -365,6 +370,34 @@ def generate_core(funcs) -> str:
                     "    cb = _error_handler_type(h) if h is not None else _error_handler_type()",
                     "    _lib.Helix_set_error_handler(c, cb)",
                     "    return cb",
+                    "",
+                ]
+            )
+            continue
+
+        if fn_name == "Helix_solver_register_on_clause":
+            lines.extend(
+                [
+                    "ON_CLAUSE_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, Ast, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint), AstVectorObj)",
+                    "",
+                    "def Helix_solver_register_on_clause(a0, a1, a2, a3):",
+                    "    cb = ctypes.cast(a3, ctypes.c_void_p) if a3 is not None else None",
+                    "    _lib.Helix_solver_register_on_clause(a0, a1, a2, cb)",
+                    "    _check_error(a0)",
+                    "",
+                ]
+            )
+            continue
+
+        if fn_name == "Helix_optimize_register_model_eh":
+            lines.extend(
+                [
+                    "MODEL_EH_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p)",
+                    "",
+                    "def Helix_optimize_register_model_eh(a0, a1, a2, a3, a4):",
+                    "    cb = ctypes.cast(a4, ctypes.c_void_p) if a4 is not None else None",
+                    "    _lib.Helix_optimize_register_model_eh(a0, a1, a2, a3, cb)",
+                    "    _check_error(a0)",
                     "",
                 ]
             )
