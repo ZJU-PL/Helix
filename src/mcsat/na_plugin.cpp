@@ -1077,6 +1077,11 @@ void NaPlugin::process_unit_constraint(VariableId cstr_var, TrailToken& prop) {
             }
             lp_interval_destruct(&iv);
         }
+    } else if (!x_is_int && lp_feasibility_set_is_point(cur_fs) &&
+               x_val.type == LP_VALUE_ALGEBRAIC &&
+               lp_upolynomial_degree(x_val.value.a.f) <= 2) {
+        // Degree-2 algebraic singleton (e.g. sqrt(c)): no branching choice, decide promptly.
+        ctx_->hint_next_decision(x);
     }
 
     lp_value_destruct(&x_val);

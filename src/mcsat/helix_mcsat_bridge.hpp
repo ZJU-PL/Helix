@@ -103,6 +103,11 @@ private:
         TermId q_var = kNullTerm;
         TermId r_var = kNullTerm;
     };
+    struct ConstModInfo {
+        RationalPoly orig_a;
+        BigInt modulus;
+        TermId q_var = kNullTerm;
+    };
     struct BridgeScope {
         size_t synced_assertions = 0;
         size_t rdiv_size = 0;
@@ -110,13 +115,42 @@ private:
         size_t emitted_axioms_size = 0;
     };
 
+    struct ConstDivCmpRewrite {
+        Term* a_term = nullptr;
+        BigInt modulus;
+        std::vector<Term*> e_pos;
+        std::vector<Term*> e_neg;
+        // 0: E <= div, 1: E < div, 2: E >= div, 3: E > div, 4: E == div
+        uint8_t cmp_kind = 0;
+    };
+
     struct TranslateCache {
         std::unordered_map<Term*, TermId> bool_memo;
         std::unordered_map<Term*, RationalPoly> arith_memo;
+        std::unordered_map<Term*, ConstDivCmpRewrite> div_rewrites;
+    };
+    struct PolyEvalState {
+        lp_variable_db_t* vdb = nullptr;
+        lp_variable_order_t* order = nullptr;
+        lp_polynomial_context_t* ctx = nullptr;
+        lp_assignment_t* assign = nullptr;
+        std::unordered_map<Term*, uint32_t> term_to_leaf;
+        std::vector<lp_variable_t> leaf_to_lp;
+        std::unordered_map<Term*, RationalPoly> poly_memo;
+
+        PolyEvalState() = default;
+        ~PolyEvalState();
+        PolyEvalState(const PolyEvalState&) = delete;
+        PolyEvalState& operator=(const PolyEvalState&) = delete;
+
+        void ensure_init();
+        TermId get_or_add_leaf(Term* key, const McsatValue& val);
     };
     struct EvalCache {
         std::unordered_map<Term*, bool> bool_memo;
         std::unordered_map<Term*, McsatValue> arith_memo;
+        bool use_poly_cmp = false;
+        PolyEvalState poly_eval;
     };
 
     Term* normalize_helix_term(Term* t);
@@ -130,12 +164,17 @@ private:
                                 std::vector<TermId>& side_axioms);
     std::pair<RationalPoly, RationalPoly> translate_idivmod(const RationalPoly& a,
                                                             const RationalPoly& b,
-                                                            std::vector<TermId>& side_axioms);
+                                                            std::vector<TermId>& side_axioms,
+                                                            bool need_div = true,
+                                                            bool need_mod = true);
 
     bool sync_assertions(std::span<Term* const> assertions,
                          std::span<const size_t> assertion_marks);
 
     // Exact model evaluation in LibPoly values (iterative + memoized).
+    bool model_has_algebraic() const;
+    bool eval_poly_build(Term* root, EvalCache& cache, RationalPoly& out, bool& ok);
+    bool eval_poly_cmp_sign(Term* lhs, Term* rhs, EvalCache& cache, int& out_sgn, bool& ok);
     void eval_dag_exact(Term* root, EvalCache& cache, bool& ok);
     bool eval_bool_root(Term* t, EvalCache& cache, bool& ok);
     McsatValue eval_arith_root(Term* t, EvalCache& cache, bool& ok);
@@ -148,11 +187,14 @@ private:
 
     // Helix 0-arity constant -> MCSAT variable TermId
     std::unordered_map<Term*, TermId, TermPtrHash, TermPtrEq> helix_to_mcsat_var_;
+    // Cached unlet + expand_definitions normalization per immutable Term*
+    std::unordered_map<Term*, Term*> normalized_cache_;
 
     // Hash-consed auxiliary operators (persistent IDs in McsatTermTable; axioms scoped via emitted_axioms_)
     std::unordered_map<RationalPoly, TermId, RPolyKeyHash> to_int_vars_;
     std::unordered_map<PairRPolyKey, TermId, PairRPolyKeyHash> rdiv_vars_;
     std::unordered_map<PairRPolyKey, std::pair<TermId, TermId>, PairRPolyKeyHash> idiv_vars_;
+    std::unordered_map<TermId, ConstModInfo> const_imod_info_;
 
     // Scoped axiom emission tracking (undone on pop so reused aux terms re-emit their axioms!)
     std::vector<RDivEntry> rdiv_entries_;

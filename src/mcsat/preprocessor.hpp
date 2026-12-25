@@ -50,7 +50,10 @@ private:
     };
 
     void flatten_and(TermId t, std::vector<TermId>& out) const;
-    bool try_extract_substitution(TermId f, const VariableDB& var_db, uint32_t max_rhs_deg);
+    TermId apply_with_memo(TermId root, std::unordered_map<TermId, TermId>& memo) const;
+    bool try_extract_substitution(TermId f, const VariableDB& var_db, uint32_t max_rhs_deg,
+                                  const std::unordered_map<TermId, uint32_t>* var_occ = nullptr,
+                                  const std::unordered_map<TermId, uint32_t>* var_max_deg = nullptr);
     bool rpoly_mentions(const RationalPoly& rp, TermId pos_var) const;
     bool bool_mentions(TermId t, TermId pos_var) const;
 

@@ -1377,6 +1377,116 @@ static void test_bool_explain_evaluation_and_conflict() {
         CHECK(trim(run_smt2(hycomp_repro_unsat, {{":model-check-mode", "true"}})) == "unsat");
     }
 
+    // Improvements regression tests:
+    // 1. Algebraic model-check polynomial evaluation (must not blow up in lp_value_add)
+    {
+        const std::string alg_cm = R"(
+            (set-logic QF_NRA)
+            (declare-const x1 Real) (declare-const x2 Real)
+            (declare-const x3 Real) (declare-const x4 Real)
+            (assert (= (+ (* (- 4) x3 x3) 1) 0))
+            (assert (= (+ 1 (* (- 4) x1 x1) (* 4 x3 x3)) 0))
+            (assert (= (+ (* (- 4) x4 x4) 1 (* 4 x3 x3)) 0))
+            (assert (> x1 0)) (assert (> x4 0)) (assert (< 0 x2))
+            (assert (= 0 (+ (* x4 x1 x1) x4 (* (- 1) x4 x4 x4) (* (- 1) x4 x2) (* (- 1) x1 x1 x1)
+                            (* (- 1) x4 x4 x2) (* (- 1) x2 x4 x4 x1) (* x4 x4 x1) (* 6 x1 x4)
+                            x1 (* (- 1) x2 x1) (* (- 1) x4 x2 x1 x1) (* x1 x1) (- 1) x2
+                            (* x1 x1 x1 x2) (* x2 x4 x4 x4) (* 2 x2 x1 x4) (* (- 1) x2 x1 x1) (* x4 x4))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(alg_cm, {{":model-check-mode", "true"}})) == "sat");
+    }
+
+    // 2. Direct constant-divisor div elimination (including negative dividend & negative divisor)
+    {
+        const std::string div_neg = R"(
+            (set-logic QF_NIA)
+            (declare-const x Int)
+            (assert (= x (- 1)))
+            (assert (= (div x 2) (- 1)))
+            (assert (= (div x (- 2)) 1))
+            (assert (<= (- 1) (div x 2)))
+            (assert (>= (- 1) (div x 2)))
+            (assert (<= 1 (div x (- 2))))
+            (assert (>= 1 (div x (- 2))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(div_neg, {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+
+        const std::string sqrt_div = R"(
+            (set-logic QF_NIA)
+            (declare-const x1 Int) (declare-const x2 Int) (declare-const x3 Int)
+            (assert (not (and (> (* (+ x3 1) (+ x3 1)) x2)
+                              (or (<= (* x3 x3) (+ x2 (div x2 1639))) (>= (+ x2 x3) (* x3 x3))))))
+            (assert (or (<= (* x1 x1) (div (* 1681 x2) 1600)) (<= (* x1 x1) (+ x1 x2))))
+            (assert (and (>= x2 1) (>= x1 1)))
+            (assert (> (* (+ 1 x1) (+ 1 x1)) x2))
+            (assert (= (div (+ (div x2 x1) x1) 2) x3))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(sqrt_div, {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    }
+
+    // 3. Symbolic variable-divisor mod reduction (sound for both b != 0 and b == 0)
+    {
+        const std::string sym_mod_unsat = R"(
+            (set-logic QF_NIA)
+            (declare-const x1 Int) (declare-const x2 Int)
+            (assert (> x2 1))
+            (assert (not (= (mod (+ (* x2 x1) 1) x2) 1)))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(sym_mod_unsat, {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+        // When x2 = 0, (mod (+ (* x2 x1) 1) x2) = (mod 1 0), which is uninterpreted and CAN != 1!
+        const std::string sym_mod_zero_sat = R"(
+            (set-logic QF_NIA)
+            (declare-const x1 Int) (declare-const x2 Int)
+            (assert (= x2 0))
+            (assert (not (= (mod (+ (* x2 x1) 1) x2) 1)))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(sym_mod_zero_sat, {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+    }
+
+    // 4. Nested constant-modulus congruence collapse & small-modulus constant-residue detection
+    {
+        const std::string nested_mod = R"(
+            (set-logic QF_NIA)
+            (declare-const x1 Int) (declare-const x2 Int)
+            (declare-const x3 Int) (declare-const x4 Int)
+            (assert (let ((x5 (mod x2 4294967296)))
+              (and (not (= (mod (+ (* x1 2 (mod x3 2147483648)) x4) 4294967296) x5))
+                   (= x5 (mod (+ x4 (* 2 x1 x3)) 4294967296)))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(nested_mod, {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+        const std::string const_res_mod = R"(
+            (set-logic QF_NIA)
+            (declare-const x Int)
+            (assert (not (= (mod (+ (* 3 x x x x) (* 2 x x x) (* 3 x x)) 4) 0)))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(const_res_mod, {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    }
+
+    // 5. Nonzero factor cancellation + sparse linear-in-v nonlinear-RHS elimination
+    {
+        const std::string factor_cancel = R"(
+            (set-logic QF_NRA)
+            (declare-const x1 Real) (declare-const x4 Real) (declare-const x5 Real)
+            (declare-const x6 Real) (declare-const x7 Real) (declare-const x8 Real)
+            (declare-const x3 Real)
+            (assert (> x5 0)) (assert (> x7 0)) (assert (> x4 0)) (assert (> x8 0))
+            (assert (= (+ (- (* x8 x5)) (* x5 x6) (- (* x4 x4 x4 x4 x5 x8))) 0))
+            (assert (= (+ (* 4 x1 x6) (- (* 4 x1 x8 x4 x4 x4 x4)) (- (* 4 x8 x1)) (* x3 x7) (- (* x4 x7))) 0))
+            (assert (not (= x3 x4)))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(factor_cancel, {{":model-check-mode", "true"}})) == "unsat");
+    }
+
     std::cout << "[PASS] test_bool_explain_evaluation_and_conflict\n";
     ++g_passed;
 }

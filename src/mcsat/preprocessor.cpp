@@ -105,8 +105,14 @@ RationalPoly Preprocessor::apply_rpoly(const RationalPoly& rp) const {
 TermId Preprocessor::apply(TermId root) const {
     if (arith_subst_.empty() && bool_subst_.empty()) return root;
     if (root == kTrueTerm || root == kFalseTerm) return root;
-
     std::unordered_map<TermId, TermId> memo;
+    return apply_with_memo(root, memo);
+}
+
+TermId Preprocessor::apply_with_memo(TermId root, std::unordered_map<TermId, TermId>& memo) const {
+    if (arith_subst_.empty() && bool_subst_.empty()) return root;
+    if (root == kTrueTerm || root == kFalseTerm) return root;
+
     struct Frame {
         TermId pos;
         bool expanded;
@@ -306,8 +312,10 @@ bool Preprocessor::bool_mentions(TermId root, TermId pos_var) const {
     return false;
 }
 
-bool Preprocessor::try_extract_substitution(TermId f, const VariableDB& var_db,
-                                            uint32_t max_rhs_deg) {
+bool Preprocessor::try_extract_substitution(
+    TermId f, const VariableDB& var_db, uint32_t max_rhs_deg,
+    const std::unordered_map<TermId, uint32_t>* var_occ,
+    const std::unordered_map<TermId, uint32_t>* var_max_deg) {
     if (is_neg_term(f)) {
         // Check !(a <=> b) where a or b is an unused BOOL_VAR => a -> !b
         if (terms_.kind(f) == TermKind::BOOL_EQ) {
@@ -379,12 +387,25 @@ bool Preprocessor::try_extract_substitution(TermId f, const VariableDB& var_db,
         }
         rest.negate_inplace(); // a * v = rest
 
-        // Only eliminate sparse linear (degree <= 1, <= 2 RHS terms) definitions to avoid
-        // fill-in / degree blowup in CAD projection.
+        // Eliminate sparse linear (degree <= 1, <= 2 RHS terms) definitions unconditionally.
+        // Also allow sparse nonlinear RHS (<= 2 terms, degree <= 5) when `v` occurs only
+        // linearly across the formula and in at most 4 assertions (avoids degree blowup while
+        // unlocking algebraic cascades like Sturm-MGC / Geogebra).
         if (!rest.is_constant()) {
             const uint32_t deg = rest.total_degree();
-            if (deg > max_rhs_deg || deg > 1) continue;
             if (rest.terms.size() > 2) continue;
+            if (deg > max_rhs_deg || deg > 1) {
+                bool allow_nl_rhs = false;
+                if (deg <= 5 && var_occ && var_max_deg) {
+                    auto oit = var_occ->find(v);
+                    auto dit = var_max_deg->find(v);
+                    if (oit != var_occ->end() && oit->second <= 4 &&
+                        dit != var_max_deg->end() && dit->second <= 1) {
+                        allow_nl_rhs = true;
+                    }
+                }
+                if (!allow_nl_rhs) continue;
+            }
         }
         bool has_ite = false;
         for (const auto& m : rest.terms) {
@@ -429,12 +450,15 @@ void Preprocessor::preprocess_batch(const std::vector<TermId>& input,
         flatten_and(f, work);
     }
 
-    // Apply existing substitutions first.
-    for (TermId& f : work) {
-        f = apply(f);
-        if (f == kFalseTerm) {
-            output.push_back(kFalseTerm);
-            return;
+    // Apply existing substitutions first with a single shared memo table.
+    if (!arith_subst_.empty() || !bool_subst_.empty()) {
+        std::unordered_map<TermId, TermId> init_memo;
+        for (TermId& f : work) {
+            f = apply_with_memo(f, init_memo);
+            if (f == kFalseTerm) {
+                output.push_back(kFalseTerm);
+                return;
+            }
         }
     }
 
@@ -443,8 +467,9 @@ void Preprocessor::preprocess_batch(const std::vector<TermId>& input,
     for (TermId f : work) flatten_and(f, flat);
     work = std::move(flat);
 
-    // Iteratively merge complementary inequalities (p >= 0 /\ -p >= 0 => p = 0)
-    // and extract definitional substitutions.
+    // Iteratively merge complementary inequalities (p >= 0 /\ -p >= 0 => p = 0),
+    // cancel strictly positive/negative/nonzero monomial factors, and extract
+    // definitional substitutions using O(DAG) shared-memo batch rewriting per round.
     struct CPolyHash {
         size_t operator()(const CanonicalPoly& cp) const noexcept { return cp.hash(); }
     };
@@ -454,7 +479,138 @@ void Preprocessor::preprocess_batch(const std::vector<TermId>& input,
         progress = false;
         ++rounds;
 
-        // Detect complementary p >= 0 and -p >= 0 pairs and collapse to p = 0.
+        // 1. Collect strict sign / nonzero knowledge for single variables at top level.
+        //    var_sign[v] = +1 if v > 0, -1 if v < 0; var_nonzero contains v != 0.
+        std::unordered_map<TermId, int> var_sign;
+        std::unordered_set<TermId> var_nonzero;
+        for (TermId f : work) {
+            if (f == kTrueTerm || f == kFalseTerm) continue;
+            const TermId pos = unsigned_term(f);
+            const TermKind tk = terms_.kind(pos);
+            if (is_neg_term(f) && tk == TermKind::POLY_EQ0) {
+                const CanonicalPoly& p = terms_.node(pos).poly;
+                if (p.terms.size() == 1 && p.terms[0].vars.size() == 1) {
+                    var_nonzero.insert(p.terms[0].vars[0].first);
+                }
+            } else if (is_neg_term(f) && tk == TermKind::POLY_GE0) {
+                // !(a*v + c >= 0) <=> a*v + c < 0
+                const CanonicalPoly& p = terms_.node(pos).poly;
+                if (p.terms.size() <= 2 && !p.terms.empty() &&
+                    p.terms[0].vars.size() == 1 && p.terms[0].vars[0].second == 1) {
+                    const TermId v = p.terms[0].vars[0].first;
+                    const BigInt& a = p.terms[0].coeff;
+                    BigInt c = (p.terms.size() == 2 && p.terms[1].vars.empty())
+                                   ? p.terms[1].coeff
+                                   : BigInt::zero();
+                    if (p.terms.size() == 1 || p.terms[1].vars.empty()) {
+                        // a*v < -c: if a < 0 and c >= 0 => (-a)*v > c >= 0 => v > 0
+                        //           if a > 0 and c >= 0 => a*v < -c <= 0 => v < 0
+                        if (a.is_negative() && !c.is_negative()) {
+                            var_sign[v] = +1;
+                            var_nonzero.insert(v);
+                        } else if (!a.is_negative() && !c.is_negative()) {
+                            var_sign[v] = -1;
+                            var_nonzero.insert(v);
+                        }
+                    }
+                }
+            } else if (is_pos_term(f) && tk == TermKind::POLY_GE0) {
+                // a*v + c >= 0 with a > 0, c < 0 => v >= -c/a > 0
+                //              with a < 0, c < 0 => (-a)*v <= c < 0 => v < 0
+                const CanonicalPoly& p = terms_.node(pos).poly;
+                if (p.terms.size() == 2 && p.terms[0].vars.size() == 1 &&
+                    p.terms[0].vars[0].second == 1 && p.terms[1].vars.empty()) {
+                    const TermId v = p.terms[0].vars[0].first;
+                    const BigInt& a = p.terms[0].coeff;
+                    const BigInt& c = p.terms[1].coeff;
+                    if (c.is_negative()) {
+                        var_sign[v] = a.is_negative() ? -1 : +1;
+                        var_nonzero.insert(v);
+                    }
+                }
+            }
+        }
+
+        // Cancel common strictly-signed / nonzero variable factors from top-level poly atoms.
+        if (!var_nonzero.empty()) {
+            for (TermId& f : work) {
+                if (f == kTrueTerm || f == kFalseTerm) continue;
+                const TermId pos = unsigned_term(f);
+                const TermKind tk = terms_.kind(pos);
+                const bool is_eq = is_pos_term(f) && tk == TermKind::POLY_EQ0;
+                const bool is_ge = is_pos_term(f) && tk == TermKind::POLY_GE0;
+                const bool is_lt = is_neg_term(f) && tk == TermKind::POLY_GE0;
+                if (!is_eq && !is_ge && !is_lt) continue;
+
+                const CanonicalPoly& p = terms_.node(pos).poly;
+                if (p.terms.size() < 2) continue;
+                if (p.terms.back().vars.empty()) continue; // has constant term => no common var factor
+
+                // Intersect variables appearing in every monomial of `p`.
+                std::vector<std::pair<TermId, uint32_t>> common = p.terms[0].vars;
+                for (size_t mi = 1; mi < p.terms.size() && !common.empty(); ++mi) {
+                    const auto& mv = p.terms[mi].vars;
+                    size_t ci = 0, mvi = 0, out_i = 0;
+                    while (ci < common.size() && mvi < mv.size()) {
+                        if (common[ci].first == mv[mvi].first) {
+                            common[out_i++] = {common[ci].first,
+                                               std::min(common[ci].second, mv[mvi].second)};
+                            ++ci; ++mvi;
+                        } else if (common[ci].first < mv[mvi].first) {
+                            ++ci;
+                        } else {
+                            ++mvi;
+                        }
+                    }
+                    common.resize(out_i);
+                }
+                if (common.empty()) continue;
+
+                bool flip_sign = false;
+                std::unordered_map<TermId, uint32_t> to_div;
+                for (const auto& [v, e] : common) {
+                    if (is_eq) {
+                        if (var_nonzero.count(v) > 0) to_div[v] = e;
+                    } else {
+                        auto sit = var_sign.find(v);
+                        if (sit != var_sign.end()) {
+                            to_div[v] = e;
+                            if (sit->second < 0 && (e & 1u) != 0) flip_sign = !flip_sign;
+                        } else if ((e & 1u) == 0 && var_nonzero.count(v) > 0) {
+                            to_div[v] = e; // v^(2k) > 0 whenever v != 0
+                        }
+                    }
+                }
+                if (to_div.empty()) continue;
+
+                CanonicalPoly q;
+                q.terms.reserve(p.terms.size());
+                for (const auto& m : p.terms) {
+                    Monomial nm;
+                    nm.coeff = flip_sign ? -m.coeff : m.coeff;
+                    nm.vars.reserve(m.vars.size());
+                    for (const auto& [v, e] : m.vars) {
+                        auto dit = to_div.find(v);
+                        uint32_t ne = (dit != to_div.end()) ? (e - dit->second) : e;
+                        if (ne > 0) nm.vars.emplace_back(v, ne);
+                    }
+                    q.terms.push_back(std::move(nm));
+                }
+                TermId nf = is_eq ? terms_.mk_poly_eq0(std::move(q))
+                          : is_ge ? terms_.mk_poly_ge0(std::move(q))
+                                  : negate_term(terms_.mk_poly_ge0(std::move(q)));
+                if (nf != f) {
+                    f = nf;
+                    progress = true;
+                    if (f == kFalseTerm) {
+                        output.push_back(kFalseTerm);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 2. Detect complementary p >= 0 and -p >= 0 pairs and collapse to p = 0.
         std::unordered_map<CanonicalPoly, size_t, CPolyHash> ge0_map;
         for (size_t i = 0; i < work.size(); ++i) {
             const TermId f = work[i];
@@ -480,24 +636,108 @@ void Preprocessor::preprocess_batch(const std::vector<TermId>& input,
             }
         }
 
+        // 3. For small/medium assertion batches, collect variable occurrence counts & max degrees
+        //    to safely permit sparse linear-in-v nonlinear-RHS substitutions without blowup.
+        std::unordered_map<TermId, uint32_t> var_occ;
+        std::unordered_map<TermId, uint32_t> var_max_deg;
+        const bool track_stats = (work.size() <= 256);
+        if (track_stats) {
+            std::unordered_set<TermId> seen_in_f;
+            std::vector<TermId> stk;
+            for (TermId f : work) {
+                if (f == kTrueTerm || f == kFalseTerm) continue;
+                seen_in_f.clear();
+                stk.clear();
+                stk.push_back(unsigned_term(f));
+                std::unordered_set<TermId> visited_nodes;
+                while (!stk.empty()) {
+                    TermId cur = stk.back();
+                    stk.pop_back();
+                    if (!visited_nodes.insert(cur).second) continue;
+                    const TermNode& n = terms_.node(cur);
+                    if (n.kind == TermKind::POLY_EQ0 || n.kind == TermKind::POLY_GE0 ||
+                        n.kind == TermKind::ROOT_ATOM) {
+                        for (const auto& m : n.poly.terms) {
+                            for (const auto& [v, e] : m.vars) {
+                                seen_in_f.insert(v);
+                                uint32_t& md = var_max_deg[v];
+                                if (e > md) md = e;
+                                if (terms_.kind(v) == TermKind::ARITH_ITE) {
+                                    stk.push_back(unsigned_term(v));
+                                }
+                            }
+                        }
+                    } else if (n.kind == TermKind::OR || n.kind == TermKind::XOR ||
+                               n.kind == TermKind::BOOL_EQ || n.kind == TermKind::BOOL_ITE) {
+                        for (TermId c : n.children) stk.push_back(unsigned_term(c));
+                    } else if (n.kind == TermKind::ARITH_ITE) {
+                        stk.push_back(unsigned_term(n.children[0]));
+                        for (const auto& m : n.ite_then.num.terms) {
+                            for (const auto& [v, e] : m.vars) {
+                                seen_in_f.insert(v);
+                                uint32_t& md = var_max_deg[v];
+                                if (e > md) md = e;
+                            }
+                        }
+                        for (const auto& m : n.ite_else.num.terms) {
+                            for (const auto& [v, e] : m.vars) {
+                                seen_in_f.insert(v);
+                                uint32_t& md = var_max_deg[v];
+                                if (e > md) md = e;
+                            }
+                        }
+                    }
+                }
+                for (TermId v : seen_in_f) ++var_occ[v];
+            }
+        }
+
+        // 4. Extract substitutions across all candidate equalities in this round,
+        //    then rewrite the entire worklist once with a shared memo table.
+        bool round_extracted = false;
         for (size_t i = 0; i < work.size(); ++i) {
             if (work[i] == kTrueTerm) continue;
             if (work[i] == kFalseTerm) {
                 output.push_back(kFalseTerm);
                 return;
             }
-            if (try_extract_substitution(work[i], var_db, 1u)) {
-                work[i] = kTrueTerm;
-                progress = true;
-                for (size_t j = 0; j < work.size(); ++j) {
-                    if (work[j] == kTrueTerm) continue;
-                    work[j] = apply(work[j]);
-                    if (work[j] == kFalseTerm) {
-                        output.push_back(kFalseTerm);
-                        return;
-                    }
+            const TermKind tk = terms_.kind(unsigned_term(work[i]));
+            if (tk != TermKind::BOOL_EQ && !(is_pos_term(work[i]) && tk == TermKind::POLY_EQ0)) {
+                continue;
+            }
+            if (round_extracted) {
+                work[i] = apply(work[i]);
+                if (work[i] == kTrueTerm) continue;
+                if (work[i] == kFalseTerm) {
+                    output.push_back(kFalseTerm);
+                    return;
                 }
             }
+            if (try_extract_substitution(work[i], var_db, 1u,
+                                         track_stats ? &var_occ : nullptr,
+                                         track_stats ? &var_max_deg : nullptr)) {
+                work[i] = kTrueTerm;
+                round_extracted = true;
+                progress = true;
+            }
+        }
+
+        if (round_extracted) {
+            std::unordered_map<TermId, TermId> round_memo;
+            std::vector<TermId> next_work;
+            next_work.reserve(work.size());
+            for (TermId f : work) {
+                if (f == kTrueTerm) continue;
+                TermId nf = apply_with_memo(f, round_memo);
+                if (nf == kFalseTerm) {
+                    output.push_back(kFalseTerm);
+                    return;
+                }
+                if (nf != kTrueTerm) {
+                    flatten_and(nf, next_work);
+                }
+            }
+            work = std::move(next_work);
         }
     }
 
