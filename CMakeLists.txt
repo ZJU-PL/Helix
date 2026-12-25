@@ -15,6 +15,8 @@ option(HELIX_ENABLE_LTO "Enable interprocedural optimization (LTO) in Release bu
 option(HELIX_ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(HELIX_USE_MPFR "Use MPFR for fast concrete floating-point arithmetic (falls back to SymFPU+GMP when unavailable)" ON)
 option(HELIX_USE_LIBPOLY "Enable MCSAT nonlinear arithmetic solver using LibPoly" ON)
+option(HELIX_LIBPOLY_FALLBACK_DOWNLOAD "Automatically download and build bundled LibPoly when system LibPoly is unavailable" ON)
+option(HELIX_FORCE_BUNDLED_LIBPOLY "Always download and build bundled LibPoly instead of using system LibPoly" OFF)
 option(HELIX_USE_CADICAL "Use CaDiCaL SAT backend (required when ON)" ON)
 option(HELIX_CADICAL_FALLBACK_DOWNLOAD "Automatically download and build bundled CaDiCaL when system CaDiCaL >= 3 is unavailable" ON)
 option(HELIX_FORCE_BUNDLED_CADICAL "Always download and build bundled CaDiCaL instead of using system CaDiCaL" OFF)
@@ -67,13 +69,23 @@ else()
 endif()
 
 set(HELIX_HAS_LIBPOLY OFF)
+set(HELIX_LIBPOLY_BUNDLED OFF)
 if(HELIX_USE_LIBPOLY)
-    find_package(LibPoly QUIET)
-    if(LibPoly_FOUND)
-        set(HELIX_HAS_LIBPOLY ON)
-        message(STATUS "Helix: Found LibPoly ${LibPoly_VERSION} (${LibPoly_LIBRARY}, headers: ${LibPoly_INCLUDE_DIR})")
-    else()
-        message(STATUS "Helix: LibPoly not found; MCSAT nonlinear arithmetic engine disabled")
+    if(NOT HELIX_FORCE_BUNDLED_LIBPOLY)
+        find_package(LibPoly QUIET)
+        if(LibPoly_FOUND)
+            set(HELIX_HAS_LIBPOLY ON)
+            message(STATUS "Helix: Found system LibPoly ${LibPoly_VERSION} (${LibPoly_LIBRARY}, headers: ${LibPoly_INCLUDE_DIR})")
+        endif()
+    endif()
+    if(NOT HELIX_HAS_LIBPOLY)
+        if(HELIX_LIBPOLY_FALLBACK_DOWNLOAD OR HELIX_FORCE_BUNDLED_LIBPOLY OR HELIX_LIBPOLY_SOURCE_DIR)
+            include(FetchLibPoly)
+            set(HELIX_HAS_LIBPOLY ON)
+            message(STATUS "Helix: Using bundled LibPoly ${LibPoly_VERSION} (${LibPoly_LIBRARY}, headers: ${LibPoly_INCLUDE_DIR})")
+        else()
+            message(STATUS "Helix: LibPoly not found; MCSAT nonlinear arithmetic engine disabled")
+        endif()
     endif()
 else()
     message(STATUS "Helix: LibPoly disabled (HELIX_USE_LIBPOLY=OFF)")
@@ -224,6 +236,7 @@ install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindGMP.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindMPFR.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindLibPoly.cmake"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FetchLibPoly.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindCaDiCaL.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FetchCaDiCaL.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindKissat.cmake"

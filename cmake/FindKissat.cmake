@@ -3,20 +3,30 @@ include(FindPackageHandleStandardArgs)
 find_path(Kissat_INCLUDE_DIR
     NAMES kissat.h
     HINTS
+        ${Kissat_ROOT}
         ${KISSAT_ROOT}
+        $ENV{Kissat_ROOT}
         $ENV{KISSAT_ROOT}
+    PATH_SUFFIXES
+        include
+        include/kissat
+        kissat
     PATHS
         /opt/homebrew/include
         /usr/local/include
         /usr/include
-    PATH_SUFFIXES kissat
 )
 
 find_library(Kissat_LIBRARY
     NAMES kissat
     HINTS
+        ${Kissat_ROOT}
         ${KISSAT_ROOT}
+        $ENV{Kissat_ROOT}
         $ENV{KISSAT_ROOT}
+    PATH_SUFFIXES
+        lib
+        lib64
     PATHS
         /opt/homebrew/lib
         /usr/local/lib

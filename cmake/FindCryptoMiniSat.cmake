@@ -3,10 +3,13 @@ include(FindPackageHandleStandardArgs)
 find_path(CryptoMiniSat_INCLUDE_DIR
     NAMES cryptominisat5/cryptominisat.h
     HINTS
+        ${CryptoMiniSat_ROOT}
         ${CMS_ROOT}
-        $ENV{CMS_ROOT}
         ${CRYPTOMINISAT_ROOT}
+        $ENV{CryptoMiniSat_ROOT}
+        $ENV{CMS_ROOT}
         $ENV{CRYPTOMINISAT_ROOT}
+    PATH_SUFFIXES include
     PATHS
         /opt/homebrew/include
         /usr/local/include
@@ -16,10 +19,13 @@ find_path(CryptoMiniSat_INCLUDE_DIR
 find_library(CryptoMiniSat_LIBRARY
     NAMES cryptominisat5
     HINTS
+        ${CryptoMiniSat_ROOT}
         ${CMS_ROOT}
-        $ENV{CMS_ROOT}
         ${CRYPTOMINISAT_ROOT}
+        $ENV{CryptoMiniSat_ROOT}
+        $ENV{CMS_ROOT}
         $ENV{CRYPTOMINISAT_ROOT}
+    PATH_SUFFIXES lib lib64
     PATHS
         /opt/homebrew/lib
         /usr/local/lib

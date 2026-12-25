@@ -3,8 +3,11 @@ include(FindPackageHandleStandardArgs)
 find_path(LibPoly_INCLUDE_DIR
     NAMES poly/poly.h
     HINTS
+        ${LibPoly_ROOT}
         ${LIBPOLY_ROOT}
+        $ENV{LibPoly_ROOT}
         $ENV{LIBPOLY_ROOT}
+    PATH_SUFFIXES include
     PATHS
         /opt/homebrew/include
         /usr/local/include
@@ -12,10 +15,14 @@ find_path(LibPoly_INCLUDE_DIR
 )
 
 find_library(LibPoly_LIBRARY
-    NAMES poly
+    NAMES poly picpoly
+    NAMES_PER_DIR
     HINTS
+        ${LibPoly_ROOT}
         ${LIBPOLY_ROOT}
+        $ENV{LibPoly_ROOT}
         $ENV{LIBPOLY_ROOT}
+    PATH_SUFFIXES lib lib64
     PATHS
         /opt/homebrew/lib
         /usr/local/lib
@@ -25,9 +32,9 @@ find_library(LibPoly_LIBRARY
 set(LibPoly_VERSION "")
 if(LibPoly_INCLUDE_DIR AND EXISTS "${LibPoly_INCLUDE_DIR}/poly/version.h")
     file(STRINGS "${LibPoly_INCLUDE_DIR}/poly/version.h" _lp_ver_lines
-        REGEX "^#define LIBPOLY_VERSION")
+        REGEX "^#define[\t ]+LIBPOLY_VERSION[\t ]+")
     foreach(_line IN LISTS _lp_ver_lines)
-        if(_line MATCHES "\"([0-9]+\\.[0-9]+\\.[0-9]+)\"")
+        if(_line MATCHES "([0-9]+\\.[0-9]+\\.[0-9]+)")
             set(LibPoly_VERSION "${CMAKE_MATCH_1}")
         endif()
     endforeach()

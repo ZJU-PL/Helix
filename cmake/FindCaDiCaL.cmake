@@ -3,21 +3,30 @@ include(FindPackageHandleStandardArgs)
 find_path(CaDiCaL_INCLUDE_DIR
     NAMES cadical.hpp
     HINTS
+        ${CaDiCaL_ROOT}
         ${CADICAL_ROOT}
+        $ENV{CaDiCaL_ROOT}
         $ENV{CADICAL_ROOT}
+    PATH_SUFFIXES
+        include
+        include/cadical
+        cadical
     PATHS
         /opt/homebrew/include
         /usr/local/include
         /usr/include
-    PATH_SUFFIXES
-        cadical
 )
 
 find_library(CaDiCaL_LIBRARY
     NAMES cadical
     HINTS
+        ${CaDiCaL_ROOT}
         ${CADICAL_ROOT}
+        $ENV{CaDiCaL_ROOT}
         $ENV{CADICAL_ROOT}
+    PATH_SUFFIXES
+        lib
+        lib64
     PATHS
         /opt/homebrew/lib
         /usr/local/lib

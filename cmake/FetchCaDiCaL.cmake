@@ -41,8 +41,8 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
 endif()
 list(APPEND _helix_cadical_env "CXXFLAGS=${_helix_cadical_cxxflags}")
 
-set(_helix_cadical_cfg_args "")
-if(UNIX AND NOT APPLE)
+set(_helix_cadical_cfg_args "-q")
+if(UNIX)
     list(APPEND _helix_cadical_cfg_args "-fPIC")
 endif()
 if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -74,6 +74,11 @@ ExternalProject_Add(cadical_ext
     BUILD_COMMAND "${CMAKE_COMMAND}" -E env ${_helix_cadical_env} "${_helix_make_exe}" -C build -j${_helix_cadical_ncpu} libcadical.a
     INSTALL_COMMAND ""
     BUILD_BYPRODUCTS "${_helix_cadical_lib}"
+    LOG_DOWNLOAD ON
+    LOG_CONFIGURE ON
+    LOG_BUILD ON
+    LOG_MERGED_STDOUTERR ON
+    LOG_OUTPUT_ON_FAILURE ON
 )
 
 if(NOT TARGET CaDiCaL::CaDiCaL)

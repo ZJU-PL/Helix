@@ -12,7 +12,6 @@ set(HELIX_KISSAT_URL_HASH
 set(HELIX_KISSAT_SOURCE_DIR "" CACHE PATH "Optional local Kissat source directory for offline builds")
 
 find_program(_helix_kissat_make NAMES make gmake REQUIRED)
-find_program(_helix_kissat_cc NAMES cc clang gcc REQUIRED)
 
 ProcessorCount(_helix_kissat_ncpu)
 if(NOT _helix_kissat_ncpu OR _helix_kissat_ncpu LESS 1)
@@ -24,7 +23,7 @@ set(_helix_kissat_src "${_helix_kissat_prefix}/src/kissat_ext")
 set(_helix_kissat_inc "${_helix_kissat_src}/src")
 set(_helix_kissat_lib "${_helix_kissat_src}/build/libkissat.a")
 
-set(_helix_kissat_env "CC=${_helix_kissat_cc}")
+set(_helix_kissat_env "CC=${CMAKE_C_COMPILER}")
 if(APPLE AND CMAKE_OSX_SYSROOT)
     list(APPEND _helix_kissat_env "SDKROOT=${CMAKE_OSX_SYSROOT}")
 endif()
@@ -37,8 +36,8 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
 endif()
 list(APPEND _helix_kissat_env "CFLAGS=${_helix_kissat_cflags}")
 
-set(_helix_kissat_cfg_args "--compact")
-if(UNIX AND NOT APPLE)
+set(_helix_kissat_cfg_args "--compact" "--quiet")
+if(UNIX)
     list(APPEND _helix_kissat_cfg_args "-fPIC")
 endif()
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -75,6 +74,12 @@ ExternalProject_Add(kissat_ext
     BUILD_COMMAND "${CMAKE_COMMAND}" -E env ${_helix_kissat_env} "${_helix_kissat_make}" -C build -j${_helix_kissat_ncpu} libkissat.a
     INSTALL_COMMAND ""
     BUILD_BYPRODUCTS "${_helix_kissat_lib}"
+    LOG_DOWNLOAD ON
+    LOG_PATCH ON
+    LOG_CONFIGURE ON
+    LOG_BUILD ON
+    LOG_MERGED_STDOUTERR ON
+    LOG_OUTPUT_ON_FAILURE ON
 )
 
 if(NOT TARGET Kissat::Kissat)

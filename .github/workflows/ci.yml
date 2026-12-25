@@ -33,16 +33,14 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          pkgs="ninja-build libgmp-dev pkg-config ccache"
-          if [ "${{ matrix.use_cadical }}" = "true" ]; then
-            pkgs="$pkgs libcadical-dev"
-          fi
-          sudo apt-get install -y $pkgs
+          # CaDiCaL 3.1.1 (Ubuntu apt only ships 1.7.4) and LibPoly 0.2.1 (static PIC)
+          # are fetched and built automatically by CMake (FetchCaDiCaL / FetchLibPoly).
+          sudo apt-get install -y ninja-build libgmp-dev libmpfr-dev pkg-config ccache
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          pkgs="ninja gmp pkg-config ccache"
+          pkgs="ninja gmp mpfr pkg-config ccache"
           if [ "${{ matrix.use_cadical }}" = "true" ]; then
             pkgs="$pkgs cadical"
           fi

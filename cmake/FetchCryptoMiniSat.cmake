@@ -26,14 +26,28 @@ set(_helix_cms_cmake_args
     "-DCMAKE_BUILD_TYPE=${_helix_cms_build_type}"
     "-DCMAKE_INSTALL_PREFIX=${_helix_cms_install}"
     "-DCMAKE_INSTALL_LIBDIR=lib"
+    "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
     "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+    "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+    "-DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON"
     "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
     "-DCMAKE_CXX_FLAGS=-Wno-deprecated-declarations"
     "-DENABLE_TESTING=OFF"
+    "-DENABLE_PYTHON_INTERFACE=OFF"
     "-DBUILD_SHARED_LIBS=OFF"
+    "-DNOBREAKID=ON"
+    "-DNOM4RI=ON"
+    "-DNOSQLITE=ON"
     "-DNOZLIB=ON"
     "-DNOTBUDDY=ON"
+    "-DONLY_SIMPLE=ON"
 )
+if(CMAKE_C_COMPILER_LAUNCHER)
+    list(APPEND _helix_cms_cmake_args "-DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}")
+endif()
+if(CMAKE_CXX_COMPILER_LAUNCHER)
+    list(APPEND _helix_cms_cmake_args "-DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}")
+endif()
 if(APPLE AND CMAKE_OSX_SYSROOT)
     list(APPEND _helix_cms_cmake_args "-DCMAKE_OSX_SYSROOT=${CMAKE_OSX_SYSROOT}")
 endif()
@@ -57,8 +71,15 @@ file(MAKE_DIRECTORY "${_helix_cms_inc}")
 ExternalProject_Add(cms_ext
     PREFIX "${_helix_cms_prefix}"
     ${_helix_cms_source_args}
+    CMAKE_GENERATOR "${CMAKE_GENERATOR}"
     CMAKE_ARGS ${_helix_cms_cmake_args}
     BUILD_BYPRODUCTS "${_helix_cms_lib}"
+    LOG_DOWNLOAD ON
+    LOG_CONFIGURE ON
+    LOG_BUILD ON
+    LOG_INSTALL ON
+    LOG_MERGED_STDOUTERR ON
+    LOG_OUTPUT_ON_FAILURE ON
 )
 
 if(NOT TARGET CryptoMiniSat::CryptoMiniSat)

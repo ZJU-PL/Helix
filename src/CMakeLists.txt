@@ -149,7 +149,17 @@ if(HELIX_HAS_LIBPOLY)
         mcsat/helix_mcsat_bridge.cpp
     )
     target_compile_definitions(helix_core PUBLIC HELIX_HAS_LIBPOLY)
-    target_link_libraries(helix_core PUBLIC LibPoly::LibPoly)
+    if(HELIX_LIBPOLY_BUNDLED)
+        add_dependencies(helix_core libpoly_ext)
+        target_link_libraries(helix_core
+            PUBLIC
+                $<BUILD_INTERFACE:LibPoly::LibPoly>
+                $<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/libpoly.a>
+        )
+        install(FILES "${LibPoly_LIBRARY}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    else()
+        target_link_libraries(helix_core PUBLIC LibPoly::LibPoly)
+    endif()
 endif()
 
 if(HELIX_HAS_CADICAL)
