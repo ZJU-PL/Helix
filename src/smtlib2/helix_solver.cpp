@@ -943,7 +943,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         }
         if (dlr == dl::DlResult::UNSAT) {
             last_result_ = LBool::UNSAT;
-            dl_unsat_assump_active_ = track_assumps && has_assumptions && !assumptions.empty();
+            dl_unsat_assump_active_ = track_assumps && has_assumptions;
             return LBool::UNSAT;
         }
         if (dlr == dl::DlResult::SAT) {
@@ -1749,8 +1749,9 @@ std::string HelixSolver::get_model_string() {
             Term* ft = theory_.term(fn);
             Term* val = dl_solver_->evaluate(ft);
             if (val) {
-                os << "  (define-fun " << fn->name() << " () " << fn->return_sort()->to_string()
-                   << " " << val->to_string() << ")\n";
+                os << "  (define-fun " << print_term::quote_identifier(fn->name()) << " () "
+                   << fn->return_sort()->to_string() << " "
+                   << print_term::format_term(val, false) << ")\n";
             }
         }
         os << ")";

@@ -553,6 +553,47 @@ static void test_diff_logic_yices_parity() {
     CHECK(r_dl.find("sat\n") == 0 && r_dl.find("(c1 true)") != std::string::npos &&
           r_dl.find("(c2 true)") != std::string::npos);
 
+    // Regression: get-model with quoted identifiers & 200-bit GMP BigRat in QF_RDL.
+    const std::string idl_quoted_model = R"(
+        (set-logic QF_IDL)
+        (set-option :produce-models true)
+        (declare-const |a b| Int)
+        (assert (= |a b| (- 5)))
+        (check-sat)
+        (get-model)
+    )";
+    std::string r_qm = trim(run_smt2(idl_quoted_model, {{":diff-logic-fast", "true"}}));
+    CHECK(r_qm.find("(define-fun |a b| () Int (- 5))") != std::string::npos);
+
+    const std::string rdl_bigrat = R"(
+        (set-logic QF_RDL)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-const x0 Real) (declare-const x1 Real)
+        (assert (< (- x0 x1) (/ 1.0 1000000000000000000000000000000000000000000000000000000000007.0)))
+        (assert (<= (- x1 x0) (- (/ 1.0 1000000000000000000000000000000000000000000000000000000000009.0))))
+        (check-sat)
+        (push 1)
+        (assert (<= (- x1 x0) (- (/ 1.0 1000000000000000000000000000000000000000000000000000000000007.0))))
+        (check-sat)
+        (pop 1)
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(rdl_bigrat, {{":diff-logic-fast", "true"}})) == "sat\nunsat\nsat");
+
+    // Regression: completeness_ must reset across calls so recovery after rlimit/timeout returns sat.
+    const std::string idl_rlimit_recover = R"(
+        (set-logic QF_IDL)
+        (declare-const a Int) (declare-const b Int) (declare-const c Int) (declare-const d Int)
+        (assert (or (< a b) (< b c)))
+        (assert (or (< c d) (< d a)))
+        (set-option :reproducible-resource-limit 1)
+        (check-sat)
+        (set-option :reproducible-resource-limit 0)
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(idl_rlimit_recover, {{":diff-logic-fast", "true"}})) == "unknown\nsat");
+
     std::cout << "[PASS] test_diff_logic_yices_parity\n";
     ++g_passed;
 }

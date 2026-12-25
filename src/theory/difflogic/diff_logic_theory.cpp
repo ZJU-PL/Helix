@@ -1942,6 +1942,7 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions,
         impl_ = std::make_unique<Impl>(th_, logger_, term_req_, is_int);
     }
 
+    impl_->eng->set_completeness(DPLLEngine::COMPLETE);
     impl_->eng->set_random_seed(random_seed_);
     impl_->eng->set_resource_limit(resource_limit_);
     impl_->eng->backtrack_all();
