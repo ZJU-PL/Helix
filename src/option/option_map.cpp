@@ -76,6 +76,10 @@ void OptionMap::init_defaults() {
     pp_elim_bvudiv_ = false;
     ef_solver_ = "auto";
     ef_gen_mode_ = "auto";
+    mcsat_mode_ = "auto";
+    mcsat_na_mgcd_ = false;
+    mcsat_na_nlsat_ = false;
+    mcsat_partial_restart_ = true;
     logger_.set_loglevel(verbosity_);
     check_type_ = CheckType::FULL;
     simplify_check_type_ = CheckType::QUICK;
@@ -160,6 +164,10 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":pp-elim-bvudiv" ||
            key == ":ef-solver" ||
            key == ":ef-gen-mode" ||
+           key == ":mcsat" ||
+           key == ":mcsat-na-mgcd" ||
+           key == ":mcsat-na-nlsat" ||
+           key == ":mcsat-partial-restart" ||
            key == ":opt.priority" ||
            key == ":opt.maxsat_engine" ||
            key == ":opt.optsmt_engine" ||
@@ -184,6 +192,7 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
                key == ":sat-profile" ||
                key == ":proof-format" ||
                key == ":ef-solver" || key == ":ef-gen-mode" ||
+               key == ":mcsat" ||
                key == ":opt.priority" || key == ":opt.maxsat_engine" || key == ":opt.optsmt_engine") {
         set(key, std::string(raw));
     } else if (has_option(key)) {
@@ -344,6 +353,17 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
         ef_gen_mode_ = l;
         return;
     }
+    if (key == ":mcsat") {
+        std::string l = to_lower_copy(as_str());
+        if (l != "auto" && l != "on" && l != "off") {
+            throw SMTLIBException("Invalid mcsat mode: " + l + " (expected auto, on, or off)");
+        }
+        mcsat_mode_ = l;
+        return;
+    }
+    if (key == ":mcsat-na-mgcd") { mcsat_na_mgcd_ = as_bool(); return; }
+    if (key == ":mcsat-na-nlsat") { mcsat_na_nlsat_ = as_bool(); return; }
+    if (key == ":mcsat-partial-restart") { mcsat_partial_restart_ = as_bool(); return; }
     if (key == ":opt.priority") {
         std::string l = to_lower_copy(as_str());
         if (l != "lex" && l != "box" && l != "pareto") {
@@ -461,6 +481,10 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":pp-elim-bvudiv") return pp_elim_bvudiv_;
     if (key == ":ef-solver") return ef_solver_;
     if (key == ":ef-gen-mode") return ef_gen_mode_;
+    if (key == ":mcsat") return mcsat_mode_;
+    if (key == ":mcsat-na-mgcd") return mcsat_na_mgcd_;
+    if (key == ":mcsat-na-nlsat") return mcsat_na_nlsat_;
+    if (key == ":mcsat-partial-restart") return mcsat_partial_restart_;
     if (key == ":opt.priority") return opt_priority_;
     if (key == ":opt.maxsat_engine") return opt_maxsat_engine_;
     if (key == ":opt.optsmt_engine") return opt_optsmt_engine_;

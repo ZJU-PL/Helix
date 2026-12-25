@@ -140,6 +140,10 @@ public:
     bool pp_elim_bvudiv() const noexcept { return pp_elim_bvudiv_; }
     const std::string& ef_solver() const noexcept { return ef_solver_; }
     const std::string& ef_gen_mode() const noexcept { return ef_gen_mode_; }
+    const std::string& mcsat_mode() const noexcept { return mcsat_mode_; }
+    bool mcsat_na_mgcd() const noexcept { return mcsat_na_mgcd_; }
+    bool mcsat_na_nlsat() const noexcept { return mcsat_na_nlsat_; }
+    bool mcsat_partial_restart() const noexcept { return mcsat_partial_restart_; }
     const std::string& opt_priority() const noexcept { return opt_priority_; }
     const std::string& opt_maxsat_engine() const noexcept { return opt_maxsat_engine_; }
     const std::string& opt_optsmt_engine() const noexcept { return opt_optsmt_engine_; }
@@ -214,6 +218,10 @@ private:
     bool pp_elim_bvudiv_ = false;
     std::string ef_solver_ = "auto";
     std::string ef_gen_mode_ = "auto";
+    std::string mcsat_mode_ = "auto";
+    bool mcsat_na_mgcd_ = false;
+    bool mcsat_na_nlsat_ = false;
+    bool mcsat_partial_restart_ = true;
     std::string opt_priority_ = "lex";
     std::string opt_maxsat_engine_ = "maxres";
     std::string opt_optsmt_engine_ = "basic";

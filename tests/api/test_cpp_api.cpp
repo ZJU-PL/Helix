@@ -307,12 +307,203 @@ static void test_multithreaded_contexts() {
     for (int v : ok) check(v == 1, "threaded context solved accurately");
 }
 
+static void test_mcsat_cpp_api() {
+#ifdef HELIX_HAS_LIBPOLY
+    helix::context c;
+
+    // 1. QF_NRA irrational algebraic root: x^2 == 2 /\ x > 0
+    {
+        helix::expr x = c.real_const("x");
+        helix::expr y = c.real_const("y");
+        helix::solver s(c, "QF_NRA");
+        s.add(x * x == c.real_val(2));
+        s.add(x > c.real_val(0));
+        check(s.check() == helix::sat, "cpp QF_NRA sqrt(2) SAT");
+
+        helix::model m = s.get_model();
+        check(m.has_interp(x.decl()), "cpp QF_NRA has_interp(x)");
+        helix::expr ci = m.get_const_interp(x.decl());
+        check(ci.to_string().find("root-obj") != std::string::npos,
+              "cpp QF_NRA const_interp is root-obj");
+        helix::expr ev_x = m.eval(x);
+        check(ev_x.to_string().find("root-obj") != std::string::npos,
+              "cpp QF_NRA model.eval(x) is root-obj");
+        check(m.eval(ev_x).to_string().find("root-obj") != std::string::npos,
+              "cpp QF_NRA live model.eval(root-obj) preserves root-obj");
+        check(m.eval(x == ev_x).is_true(), "cpp QF_NRA live model.eval(x == root-obj)");
+        check(m.eval(ev_x * ev_x == c.real_val(2)).is_true(),
+              "cpp QF_NRA live model.eval(root-obj^2 == 2)");
+        check(m.eval(x * x == c.real_val(2)).is_true(), "cpp QF_NRA model.eval(x*x == 2)");
+        check(m.eval(x > c.real_val(0)).is_true(), "cpp QF_NRA model.eval(x > 0)");
+        check(m.eval(x * x).to_string() == "2.0", "cpp QF_NRA model.eval(x*x) == 2.0");
+        check(m.to_string().find("root-obj") != std::string::npos,
+              "cpp QF_NRA model.to_string() has root-obj");
+
+        // Cross-context model translation with root-obj & compound algebraic evaluation
+        helix::context c2;
+        helix::model m2(m, c2, helix::model::translate{});
+        helix::expr x2 = c2.real_const("x");
+        check(m2.to_string().find("root-obj") != std::string::npos,
+              "cpp QF_NRA translated model has root-obj");
+        check(m2.eval(x2 * x2 == c2.real_val(2)).is_true(),
+              "cpp QF_NRA translated model.eval(x2*x2 == 2)");
+        check(m2.eval(x2 * x2).to_string() == "2.0",
+              "cpp QF_NRA translated model.eval(x2*x2) == 2.0");
+        check(m2.eval(x2 > c2.real_val(1) && x2 < c2.real_val(2)).is_true(),
+              "cpp QF_NRA translated model.eval(1 < x2 < 2)");
+        check(m2.eval(x2 == m2.eval(x2)).is_true(),
+              "cpp QF_NRA translated model.eval(x2 == root-obj)");
+
+        // push/pop on QF_NRA (also checks stale snapshot m.eval on compound root-obj terms)
+        s.push();
+        check(m.eval(x).to_string().find("root-obj") != std::string::npos,
+              "cpp QF_NRA stale model.eval(x) is root-obj");
+        check(m.eval(ev_x).to_string().find("root-obj") != std::string::npos,
+              "cpp QF_NRA stale model.eval(root-obj) is root-obj");
+        check(m.eval(x == ev_x).is_true(), "cpp QF_NRA stale model.eval(x == root-obj)");
+        check(m.eval(x * x == c.real_val(2)).is_true(),
+              "cpp QF_NRA stale model.eval(x*x == 2)");
+        check(m.eval(x * x).to_string() == "2.0",
+              "cpp QF_NRA stale model.eval(x*x) == 2.0");
+        check(m.eval(x > c.real_val(1) && x < c.real_val(2)).is_true(),
+              "cpp QF_NRA stale model.eval(1 < x < 2)");
+        check(m.eval(x + c.real_val(1)).to_string().find("root-obj") != std::string::npos,
+              "cpp QF_NRA stale model.eval(x + 1) is root-obj");
+        check(m.eval((x + c.real_val(1)) * (x - c.real_val(1)) == c.real_val(1)).is_true(),
+              "cpp QF_NRA stale model.eval((x+1)*(x-1) == 1)");
+        check(m.eval(helix::to_int(x)).get_numeral_int64() == 1,
+              "cpp QF_NRA stale model.eval(to_int(x)) == 1");
+        check(m.eval(helix::is_int(x)).is_false(),
+              "cpp QF_NRA stale model.eval(is_int(x)) == false");
+        s.add(x < c.real_val(1));
+        check(s.check() == helix::unsat, "cpp QF_NRA push x < 1 UNSAT");
+        s.pop();
+        check(s.check() == helix::sat, "cpp QF_NRA pop SAT");
+
+        // CAD conflict + assumptions + unsat_assumptions
+        helix::expr a = c.bool_const("a");
+        helix::expr b = c.bool_const("b");
+        helix::expr d = c.bool_const("d");
+        s.push();
+        s.add(x * x + y * y < c.real_val(1));
+        s.add(helix::implies(a, x + y > c.real_val(2)));
+        s.add(helix::implies(b, y > c.real_val(0)));
+        s.add(helix::implies(d, x < c.real_val(5)));
+        // Under x^2 == 2 (from base), x^2 + y^2 < 1 is already UNSAT; test in clean solver too.
+        check(s.check() == helix::unsat, "cpp QF_NRA circle conflict UNSAT");
+        s.pop();
+
+        // Assumptions on circle x^2 + y^2 == 1 in fresh QF_NRA solver
+        helix::solver sa(c, "QF_NRA");
+        sa.add(x * x + y * y == c.real_val(1));
+        sa.add(helix::implies(a, x > c.real_val(2)));
+        sa.add(helix::implies(b, y >= c.real_val(0)));
+        sa.add(helix::implies(d, x < c.real_val(5)));
+        helix::expr_vector assumps(c);
+        assumps.push_back(a);
+        assumps.push_back(b);
+        assumps.push_back(d);
+        check(sa.check(assumps) == helix::unsat, "cpp QF_NRA assumptions UNSAT");
+        helix::expr_vector core = sa.unsat_assumptions();
+        check(core.size() >= 1, "cpp QF_NRA unsat_assumptions non-empty");
+        bool found_a = false;
+        for (unsigned i = 0; i < core.size(); ++i) {
+            if (core[i].to_string() == "a") found_a = true;
+        }
+        check(found_a, "cpp QF_NRA unsat_assumptions contains a");
+
+        helix::expr_vector sat_assumps(c);
+        sat_assumps.push_back(b);
+        sat_assumps.push_back(d);
+        check(sa.check(sat_assumps) == helix::sat, "cpp QF_NRA sat assumptions SAT");
+
+        // reset()
+        sa.reset();
+        sa.add(x * x == c.real_val(9));
+        sa.add(x > c.real_val(0));
+        check(sa.check() == helix::sat, "cpp QF_NRA reset SAT");
+        check(sa.get_model().eval(x == c.real_val(3)).is_true(), "cpp QF_NRA reset x == 3");
+    }
+
+    // 2. QF_NIA SAT, UNSAT, push/pop, assumptions, model.eval
+    {
+        helix::expr xi = c.int_const("xi");
+        helix::expr yi = c.int_const("yi");
+        helix::expr zi = c.int_const("zi");
+        helix::solver s(c, "QF_NIA");
+        s.add(xi > 0);
+        s.add(yi > 0);
+        s.add(zi > 0);
+        s.add(xi * xi + yi * yi == zi * zi);
+        check(s.check() == helix::sat, "cpp QF_NIA Pythagorean SAT");
+
+        helix::model m = s.get_model();
+        int64_t xv = m.eval(xi).get_numeral_int64();
+        int64_t yv = m.eval(yi).get_numeral_int64();
+        int64_t zv = m.eval(zi).get_numeral_int64();
+        check(xv > 0 && yv > 0 && zv > 0 && xv * xv + yv * yv == zv * zv,
+              "cpp QF_NIA Pythagorean model verified");
+        check(m.eval(xi * xi + yi * yi == zi * zi).is_true(),
+              "cpp QF_NIA model.eval formula true");
+
+        // Push prime-factoring UNSAT constraint, then pop
+        s.push();
+        s.add(xi * yi == 7);
+        s.add(xi > 1 && xi < 7);
+        s.add(yi > 1 && yi < 7);
+        check(s.check() == helix::unsat, "cpp QF_NIA prime factoring UNSAT");
+        s.pop();
+        check(s.check() == helix::sat, "cpp QF_NIA pop back to SAT");
+
+        // Assumptions on QF_NIA
+        helix::expr p = c.bool_const("nia_p");
+        helix::expr q = c.bool_const("nia_q");
+        s.add(helix::implies(p, xi * xi == 2));
+        s.add(helix::implies(q, zi >= 5));
+        check(s.check({p, q}) == helix::unsat, "cpp QF_NIA assumptions UNSAT");
+        helix::expr_vector ucore = s.unsat_assumptions();
+        check(ucore.size() >= 1, "cpp QF_NIA unsat_assumptions non-empty");
+        bool has_p = false;
+        for (unsigned i = 0; i < ucore.size(); ++i) {
+            if (ucore[i].to_string() == "nia_p") has_p = true;
+        }
+        check(has_p, "cpp QF_NIA unsat_assumptions contains nia_p");
+        check(s.check({q}) == helix::sat, "cpp QF_NIA sat assumption SAT");
+    }
+
+    // 3. QF_NIRA mixed Int/Real + solver::from_string with QF_NRA irrational root
+    {
+        helix::expr k = c.int_const("nira_k");
+        helix::expr r = c.real_const("nira_r");
+        helix::solver s(c, "QF_NIRA");
+        s.add(r * r == c.real_val(2));
+        s.add(r > c.real_val(0));
+        s.add(helix::to_real(k) < r);
+        s.add(r < helix::to_real(k + 1));
+        check(s.check() == helix::sat, "cpp QF_NIRA mixed Int/Real SAT");
+        helix::model m = s.get_model();
+        check(m.eval(k).get_numeral_int64() == 1, "cpp QF_NIRA k == 1");
+        check(m.eval(r * r == c.real_val(2)).is_true(), "cpp QF_NIRA r^2 == 2");
+
+        helix::solver sf(c, "QF_NRA");
+        sf.from_string("(declare-const u Real)(assert (= (* u u) 3.0))(assert (> u 0.0))");
+        check(sf.check() == helix::sat, "cpp QF_NRA from_string SAT");
+        helix::model mf = sf.get_model();
+        helix::expr u = c.real_const("u");
+        check(mf.eval(u).to_string().find("root-obj") != std::string::npos,
+              "cpp QF_NRA from_string root-obj");
+        check(mf.eval(u * u == c.real_val(3)).is_true(), "cpp QF_NRA from_string u^2 == 3");
+    }
+#endif
+}
+
 int run_cpp_api_tests() {
     test_qf_lia_lra_and_reset();
     test_bv_abv_uf_and_multi_solver();
     test_dt_quant_and_containers();
     test_exceptions_cores_proof_interp_parse();
     test_multithreaded_contexts();
+    test_mcsat_cpp_api();
     std::cout << "All C++20 API tests passed!\n";
     return 0;
 }

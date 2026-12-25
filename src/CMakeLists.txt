@@ -113,6 +113,27 @@ target_link_libraries(helix_core
         helix_warnings
 )
 
+if(HELIX_HAS_LIBPOLY)
+    target_sources(helix_core PRIVATE
+        mcsat/mcsat_types.cpp
+        mcsat/mcsat_term_table.cpp
+        mcsat/variable_db.cpp
+        mcsat/trail.cpp
+        mcsat/var_queue.cpp
+        mcsat/watch_list_manager.cpp
+        mcsat/conflict.cpp
+        mcsat/bool_plugin.cpp
+        mcsat/ite_plugin.cpp
+        mcsat/na_feasible_set_db.cpp
+        mcsat/na_plugin.cpp
+        mcsat/preprocessor.cpp
+        mcsat/mcsat_solver.cpp
+        mcsat/helix_mcsat_bridge.cpp
+    )
+    target_compile_definitions(helix_core PUBLIC HELIX_HAS_LIBPOLY)
+    target_link_libraries(helix_core PUBLIC LibPoly::LibPoly)
+endif()
+
 if(HELIX_HAS_CADICAL)
     target_compile_definitions(helix_core PUBLIC HELIX_HAS_CADICAL)
     if(HELIX_CADICAL_BUNDLED)

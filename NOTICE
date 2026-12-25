@@ -29,7 +29,20 @@ Upstream Projects and Acknowledgements
    https://gmplib.org/
    Used for exact arbitrary-precision integer and rational arithmetic.
 
-5. External Regression Test Cases (tests/regress/)
+5. Yices 2 (GPL-3.0)
+   https://github.com/SRI-CSL/yices2
+   Helix's independent MCSAT (Model-Constructing Satisfiability) engine for
+   nonlinear real and integer arithmetic draws architectural and algorithmic
+   inspiration from Yices 2's MCSAT framework, implemented independently in
+   modern C++20.
+
+6. LibPoly (LGPL-3.0, optional external dependency)
+   https://github.com/SRI-CSL/libpoly
+   Optionally used for exact multivariate polynomial arithmetic, real algebraic
+   numbers, feasibility sets, and cylindrical algebraic decomposition (CAD)
+   projection in the MCSAT nonlinear arithmetic plugin.
+
+7. External Regression Test Cases (tests/regress/)
    - Bitwuzla regression tests (`bitwuzla__*`, MIT License, see tests/regress/LICENSE.bitwuzla)
      https://github.com/bitwuzla/bitwuzla
    - cvc5 regression tests (`cvc5__*`, Modified BSD-3-Clause License, see tests/regress/LICENSE.cvc5)

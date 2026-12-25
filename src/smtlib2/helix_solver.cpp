@@ -62,6 +62,7 @@ void HelixSolver::init_stats() {
     sid_.time_bv = stats_.new_timer("time_bv", "BV bit-blast/SLS solver", TimerMode::WALL);
     sid_.time_dl = stats_.new_timer("time_dl", "difference-logic fast path", TimerMode::WALL);
     sid_.time_ef = stats_.new_timer("time_ef", "exists-forall CEGAR solver", TimerMode::WALL);
+    sid_.time_mcsat = stats_.new_timer("time_mcsat", "MCSAT nonlinear arithmetic solver", TimerMode::WALL);
     sid_.time_nia_bv = stats_.new_timer("time_nia_bv", "QF_NIA BV under-approx", TimerMode::WALL);
     sid_.time_core_preproc = stats_.new_timer("time_core_preproc", "core preprocessing", TimerMode::WALL);
     sid_.time_clausify = stats_.new_timer("time_clausify", "clausification", TimerMode::WALL);
@@ -74,6 +75,7 @@ void HelixSolver::init_stats() {
     sid_.st_bv = stats_.new_state("bv");
     sid_.st_dl = stats_.new_state("diff_logic");
     sid_.st_ef = stats_.new_state("ef");
+    sid_.st_mcsat = stats_.new_state("mcsat");
     sid_.st_nia_bv = stats_.new_state("nia_bv");
     sid_.st_core_preproc = stats_.new_state("core_preproc");
     sid_.st_clausify = stats_.new_state("clausify");
@@ -132,6 +134,9 @@ void HelixSolver::init_engine() {
     dl_solver_ = std::make_unique<dl::DiffLogicSolver>(theory_, options_.logger(), &timeout_);
     ef_solver_ = std::make_unique<ef::EfSolver>(theory_, options_.logger(), &timeout_);
     nia_bv_solver_ = std::make_unique<nia::NiaBvApproxSolver>(theory_, options_.logger(), &timeout_);
+#ifdef HELIX_HAS_LIBPOLY
+    mcsat_bridge_ = std::make_unique<mcsat::HelixMcsatBridge>(theory_, options_.logger(), &timeout_);
+#endif
     clausifier_->set_pattern_map(&pattern_map_);
     clausifier_->set_ite_flattening(options_.ite_flattening());
 
@@ -151,6 +156,8 @@ void HelixSolver::init_engine() {
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
+    mcsat_model_active_ = false;
+    mcsat_unsat_assump_active_ = false;
     nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
     bv_quant_unsat_core_active_ = false;
@@ -486,6 +493,9 @@ void HelixSolver::push(uint32_t levels) {
         clausifier_->push();
         if (bv_theory_) bv_theory_->push();
         if (dl_solver_) dl_solver_->push();
+#ifdef HELIX_HAS_LIBPOLY
+        if (mcsat_bridge_) mcsat_bridge_->push();
+#endif
         if (opt_ctx_) opt_ctx_->push();
         assertion_marks_.push_back(assertions_.size());
         named_assertion_marks_.push_back(named_assertions_.size());
@@ -497,6 +507,8 @@ void HelixSolver::push(uint32_t levels) {
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
+    mcsat_model_active_ = false;
+    mcsat_unsat_assump_active_ = false;
     nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
     bv_quant_unsat_core_active_ = false;
@@ -519,6 +531,9 @@ void HelixSolver::pop(uint32_t levels) {
         theory_.pop();
         if (bv_theory_) bv_theory_->pop(1);
         if (dl_solver_) dl_solver_->pop(1);
+#ifdef HELIX_HAS_LIBPOLY
+        if (mcsat_bridge_) mcsat_bridge_->pop_to(stack_level_);
+#endif
         if (opt_ctx_) opt_ctx_->pop(1);
         assertions_.resize(assertion_marks_.back());
         assertion_names_.resize(assertion_marks_.back());
@@ -542,6 +557,8 @@ void HelixSolver::pop(uint32_t levels) {
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
+    mcsat_model_active_ = false;
+    mcsat_unsat_assump_active_ = false;
     nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
     last_result_ = LBool::UNKNOWN;
@@ -584,6 +601,8 @@ LBool HelixSolver::assert_term(Term* term) {
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
+    mcsat_model_active_ = false;
+    mcsat_unsat_assump_active_ = false;
     nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
     bv_quant_unsat_core_active_ = false;
@@ -650,6 +669,8 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
+    mcsat_model_active_ = false;
+    mcsat_unsat_assump_active_ = false;
     nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
     opt_model_active_ = false;
@@ -1076,6 +1097,65 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             }
         }
     }
+
+    // Independent MCSAT engine for QF_NRA, QF_NIA, QF_NIRA (and pure Bool/Int/Real ALL).
+#ifdef HELIX_HAS_LIBPOLY
+    if (options_.mcsat_mode() != "off" && mcsat_bridge_ &&
+        !on_clause_cb_ &&
+        !options_.produce_proofs() && !options_.proof_check_mode() &&
+        !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
+        options_.effective_proof_mode() == ProofMode::NONE &&
+        mcsat::HelixMcsatBridge::can_handle(theory_, assertions_, assumptions, options_.mcsat_mode())) {
+        mcsat_unsat_assump_active_ = false;
+        auto& mo = mcsat_bridge_->options();
+        mo.na_mgcd = options_.mcsat_na_mgcd();
+        mo.na_nlsat = options_.mcsat_na_nlsat();
+        mo.partial_restart = options_.mcsat_partial_restart();
+        mo.random_seed = static_cast<uint64_t>(options_.random_seed());
+        mo.resource_limit = options_.resource_limit() > 0
+                                ? static_cast<uint64_t>(options_.resource_limit())
+                                : 0ULL;
+        mcsat::BridgeResult mr;
+        {
+            auto st = stats_.scope_state(sid_.st_mcsat);
+            auto tm = stats_.scope_timer(sid_.time_mcsat);
+            mr = mcsat_bridge_->solve(assertions_, assertion_marks_, assumptions);
+        }
+        if (mr == mcsat::BridgeResult::UNSAT) {
+            last_result_ = LBool::UNSAT;
+            mcsat_unsat_assump_active_ = options_.produce_unsat_assumptions() && has_assumptions;
+            return LBool::UNSAT;
+        }
+        if (mr == mcsat::BridgeResult::SAT) {
+            last_result_ = LBool::SAT;
+            mcsat_model_active_ = true;
+            model_valid_ = true;
+            if (options_.model_check_mode()) {
+                auto st = stats_.scope_state(sid_.st_model_check);
+                auto tm = stats_.scope_timer(sid_.time_model_check);
+                std::string err;
+                if (!mcsat_bridge_->check_assertions(assertions_, err)) {
+                    options_.logger().error(err);
+                } else if (has_assumptions && !assumptions.empty()) {
+                    std::vector<Term*> assump_vec(assumptions.begin(), assumptions.end());
+                    if (!mcsat_bridge_->check_assertions(assump_vec, err)) {
+                        options_.logger().error(err);
+                    }
+                }
+            }
+            return LBool::SAT;
+        }
+        if (mr == mcsat::BridgeResult::UNKNOWN) {
+            last_result_ = LBool::UNKNOWN;
+            reason_unknown_ = timeout_.is_cancelled() ? ReasonUnknown::CANCELLED
+                              : (timeout_.is_termination_requested() ? ReasonUnknown::TIMEOUT
+                                 : (options_.resource_limit() > 0 ? ReasonUnknown::RESOURCE_OUT
+                                                                  : ReasonUnknown::INCOMPLETE));
+            return LBool::UNKNOWN;
+        }
+        mcsat_bridge_->reset();
+    }
+#endif
 
     // SAT-only fast path: bounded QF_NIA -> QF_BV under-approximation with exact BigInt verification.
     if (nia_bv_solver_ &&
@@ -1515,6 +1595,10 @@ std::vector<Term*> HelixSolver::get_unsat_assumptions() {
         res = bv_theory_->unsat_assumptions();
     } else if (dl_unsat_assump_active_) {
         res = dl_solver_->unsat_assumptions();
+#ifdef HELIX_HAS_LIBPOLY
+    } else if (mcsat_unsat_assump_active_ && mcsat_bridge_) {
+        res = mcsat_bridge_->unsat_assumptions();
+#endif
     } else {
         for (Literal l : engine_->get_unsat_assumptions()) {
             auto it = assump_lit_to_term_.find(l);
@@ -1659,6 +1743,16 @@ std::vector<GetValueResult> HelixSolver::get_value_impl(std::span<Term* const> t
         }
         return res;
     }
+#ifdef HELIX_HAS_LIBPOLY
+    if (mcsat_model_active_ && mcsat_bridge_) {
+        std::vector<GetValueResult> res;
+        res.reserve(terms.size());
+        for (Term* t : terms) {
+            res.push_back({t, mcsat_bridge_->evaluate(t)});
+        }
+        return res;
+    }
+#endif
     if (nia_bv_model_active_) {
         std::vector<GetValueResult> res;
         res.reserve(terms.size());
@@ -1696,6 +1790,7 @@ bool HelixSolver::is_verified_true(Term* term) {
     if (!term) return false;
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) return false;
     if (opt_model_active_ || bv_quant_model_active_ || ef_model_active_ ||
+        mcsat_model_active_ ||
         nia_bv_model_active_ || dl_model_active_ || bv_model_active_) {
         Term* arr[1] = {term};
         return get_value(arr)[0].value == theory_.true_term();
@@ -1711,15 +1806,23 @@ std::vector<std::pair<std::string, bool>> HelixSolver::get_assignment() {
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
         throw SMTLIBException("No assignment available");
     }
-    if (!opt_model_active_ && !bv_model_active_ && !bv_quant_model_active_ && !dl_model_active_ && !nia_bv_model_active_) ensure_model_built();
+    if (!opt_model_active_ && !bv_model_active_ && !bv_quant_model_active_ && !dl_model_active_ &&
+        !mcsat_model_active_ && !nia_bv_model_active_) ensure_model_built();
     std::vector<std::pair<std::string, bool>> res;
     for (const auto& [name, term] : named_assertions_) {
         if (term->sort()->is_bool_sort()) {
             Term* v = opt_model_active_ && opt_ctx_ ? opt_ctx_->evaluate_in_model(term)
                     : (bv_quant_model_active_ ? bv_quant_->evaluate(term)
                     : (dl_model_active_ ? dl_solver_->evaluate(term)
+#ifdef HELIX_HAS_LIBPOLY
+                    : (mcsat_model_active_ && mcsat_bridge_ ? mcsat_bridge_->evaluate(term)
+#endif
                     : (nia_bv_model_active_ ? nia_bv_solver_->evaluate(term)
-                    : (bv_model_active_ ? bv_theory_->evaluate(term) : model_->evaluate(term)))));
+                    : (bv_model_active_ ? bv_theory_->evaluate(term) : model_->evaluate(term)))
+#ifdef HELIX_HAS_LIBPOLY
+                    )
+#endif
+                    ));
             res.emplace_back(name, v == theory_.true_term());
         }
     }
@@ -1742,6 +1845,11 @@ std::string HelixSolver::get_model_string() {
     if (ef_model_active_) {
         return ef_solver_->format_model();
     }
+#ifdef HELIX_HAS_LIBPOLY
+    if (mcsat_model_active_ && mcsat_bridge_) {
+        return mcsat_bridge_->format_model();
+    }
+#endif
     if (nia_bv_model_active_) {
         return nia_bv_solver_->format_model();
     }
@@ -1802,7 +1910,7 @@ std::vector<ModelBuilder::FuncInterpData> HelixSolver::get_model_func_interps() 
     };
     if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
     if (bv_model_active_) return from_bv(bv_theory_.get());
-    if (ef_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
+    if (ef_model_active_ || mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
     ensure_model_built();
     return model_->get_func_interps();
 }
@@ -1852,7 +1960,7 @@ std::vector<std::pair<Sort*, std::vector<Term*>>> HelixSolver::get_model_sort_un
     };
     if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
     if (bv_model_active_) return from_bv(bv_theory_.get());
-    if (ef_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
+    if (ef_model_active_ || mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
     ensure_model_built();
     return model_->get_sort_universes();
 }
@@ -1861,7 +1969,7 @@ std::vector<ModelBuilder::DivZeroEntry> HelixSolver::get_model_div_zero_interps(
     if (!options_.produce_models() && !options_.model_check_mode()) return {};
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) return {};
     if (bv_quant_model_active_ || bv_model_active_ || ef_model_active_ ||
-        nia_bv_model_active_ || dl_model_active_) return {};
+        mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
     ensure_model_built();
     return model_->div_zero_table();
 }
@@ -2210,11 +2318,17 @@ std::vector<std::vector<Term*>> HelixSolver::check_all_sat(std::span<Term* const
     std::vector<std::vector<Term*>> models;
     push(1);
     while (check_sat() == LBool::SAT) {
-        ensure_model_built();
         std::vector<Term*> model_lits;
         std::vector<Term*> block_lits;
+        if (!mcsat_model_active_) ensure_model_built();
         for (Term* p : predicates) {
-            bool val = (model_->evaluate(p) == theory_.true_term());
+            Term* pv = nullptr;
+#ifdef HELIX_HAS_LIBPOLY
+            if (mcsat_model_active_ && mcsat_bridge_) pv = mcsat_bridge_->evaluate(p);
+            else
+#endif
+                pv = model_->evaluate(p);
+            bool val = (pv == theory_.true_term());
             Term* lit = val ? p : theory_.mk_not(p);
             model_lits.push_back(lit);
             block_lits.push_back(theory_.mk_not(lit));

@@ -1,0 +1,53 @@
+#pragma once
+
+#include "mcsat/mcsat_term_table.hpp"
+#include "mcsat/mcsat_types.hpp"
+
+#include <deque>
+#include <functional>
+#include <unordered_map>
+#include <vector>
+
+namespace helix::mcsat {
+
+// Bidirectional mapping between positive TermIds and dense MCSAT VariableIds.
+class VariableDB {
+public:
+    explicit VariableDB(const McsatTermTable& terms) : terms_(terms) {}
+
+    using NewVarListener = std::function<void(VariableId)>;
+    void set_new_var_listener(NewVarListener cb) { listener_ = std::move(cb); }
+
+    VariableId get_or_create_var(TermId t);
+    VariableId find_var(TermId t) const noexcept;
+    bool has_var(TermId t) const noexcept { return find_var(t) != kNullVar; }
+
+    TermId get_term(VariableId v) const noexcept { return var_to_term_[static_cast<size_t>(v)]; }
+    VarType get_type(VariableId v) const noexcept { return var_types_[static_cast<size_t>(v)]; }
+    bool is_bool(VariableId v) const noexcept { return get_type(v) == VarType::BOOL; }
+    bool is_int(VariableId v) const noexcept { return get_type(v) == VarType::INT; }
+    bool is_real(VariableId v) const noexcept { return get_type(v) == VarType::REAL; }
+    bool is_arith(VariableId v) const noexcept { return !is_bool(v); }
+
+    uint32_t size() const noexcept { return static_cast<uint32_t>(var_to_term_.size()); }
+
+    // Registration queue of newly created variables awaiting plugin notification.
+    bool has_pending_registrations() const noexcept { return !reg_queue_.empty(); }
+    VariableId pop_pending_registration() noexcept {
+        VariableId v = reg_queue_.front();
+        reg_queue_.pop_front();
+        return v;
+    }
+
+    void clear();
+
+private:
+    const McsatTermTable& terms_;
+    std::vector<TermId> var_to_term_;
+    std::vector<VarType> var_types_;
+    std::unordered_map<TermId, VariableId> term_to_var_;
+    std::deque<VariableId> reg_queue_;
+    NewVarListener listener_;
+};
+
+} // namespace helix::mcsat

@@ -16,6 +16,9 @@
 #include "theory/linar/linar_solve.hpp"
 #include "theory/linar/nia_bv_approx.hpp"
 #include "theory/quant/quantifier_theory.hpp"
+#ifdef HELIX_HAS_LIBPOLY
+#include "mcsat/helix_mcsat_bridge.hpp"
+#endif
 #include "util/statistics.hpp"
 #include "util/timeout.hpp"
 
@@ -120,6 +123,7 @@ public:
         return last_result_ == LBool::SAT && linar_ &&
                !bv_model_active_ && !dl_model_active_ && !ef_model_active_ &&
                !nia_bv_model_active_ && !bv_quant_model_active_ &&
+               !mcsat_model_active_ &&
                (!quant_ || !quant_->has_active_quantifiers()) &&
                !linar_->nl_has_constraints();
     }
@@ -152,6 +156,7 @@ private:
         uint32_t time_bv = StatsRegistry::INVALID_ID;
         uint32_t time_dl = StatsRegistry::INVALID_ID;
         uint32_t time_ef = StatsRegistry::INVALID_ID;
+        uint32_t time_mcsat = StatsRegistry::INVALID_ID;
         uint32_t time_nia_bv = StatsRegistry::INVALID_ID;
         uint32_t time_core_preproc = StatsRegistry::INVALID_ID;
         uint32_t time_clausify = StatsRegistry::INVALID_ID;
@@ -164,6 +169,7 @@ private:
         uint32_t st_bv = StatsRegistry::INVALID_ID;
         uint32_t st_dl = StatsRegistry::INVALID_ID;
         uint32_t st_ef = StatsRegistry::INVALID_ID;
+        uint32_t st_mcsat = StatsRegistry::INVALID_ID;
         uint32_t st_nia_bv = StatsRegistry::INVALID_ID;
         uint32_t st_core_preproc = StatsRegistry::INVALID_ID;
         uint32_t st_clausify = StatsRegistry::INVALID_ID;
@@ -215,6 +221,9 @@ private:
     std::unique_ptr<dl::DiffLogicSolver> dl_solver_;
     std::unique_ptr<ef::EfSolver> ef_solver_;
     std::unique_ptr<nia::NiaBvApproxSolver> nia_bv_solver_;
+#ifdef HELIX_HAS_LIBPOLY
+    std::unique_ptr<mcsat::HelixMcsatBridge> mcsat_bridge_;
+#endif
     std::unique_ptr<opt::OptContext> opt_ctx_;
     std::unique_ptr<ModelBuilder> model_;
     OnClauseCallback on_clause_cb_;
@@ -227,6 +236,8 @@ private:
     bool dl_model_active_ = false;
     bool dl_unsat_assump_active_ = false;
     bool ef_model_active_ = false;
+    bool mcsat_model_active_ = false;
+    bool mcsat_unsat_assump_active_ = false;
     bool nia_bv_model_active_ = false;
     bool bv_quant_model_active_ = false;
     bool bv_quant_unsat_core_active_ = false;

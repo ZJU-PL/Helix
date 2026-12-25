@@ -13,6 +13,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 # ---------------------------------------------------------------------------
 option(HELIX_ENABLE_LTO "Enable interprocedural optimization (LTO) in Release builds" ON)
 option(HELIX_ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(HELIX_USE_LIBPOLY "Enable MCSAT nonlinear arithmetic solver using LibPoly" ON)
 option(HELIX_USE_CADICAL "Use CaDiCaL SAT backend (required when ON)" ON)
 option(HELIX_CADICAL_FALLBACK_DOWNLOAD "Automatically download and build bundled CaDiCaL when system CaDiCaL >= 3 is unavailable" ON)
 option(HELIX_FORCE_BUNDLED_CADICAL "Always download and build bundled CaDiCaL instead of using system CaDiCaL" OFF)
@@ -50,6 +51,19 @@ endif()
 # Dependencies
 # ---------------------------------------------------------------------------
 find_package(GMP REQUIRED)
+
+set(HELIX_HAS_LIBPOLY OFF)
+if(HELIX_USE_LIBPOLY)
+    find_package(LibPoly QUIET)
+    if(LibPoly_FOUND)
+        set(HELIX_HAS_LIBPOLY ON)
+        message(STATUS "Helix: Found LibPoly ${LibPoly_VERSION} (${LibPoly_LIBRARY}, headers: ${LibPoly_INCLUDE_DIR})")
+    else()
+        message(STATUS "Helix: LibPoly not found; MCSAT nonlinear arithmetic engine disabled")
+    endif()
+else()
+    message(STATUS "Helix: LibPoly disabled (HELIX_USE_LIBPOLY=OFF)")
+endif()
 
 set(HELIX_HAS_CADICAL OFF)
 set(HELIX_CADICAL_BUNDLED OFF)
@@ -194,6 +208,7 @@ install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/HelixConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/HelixConfigVersion.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindGMP.cmake"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindLibPoly.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindCaDiCaL.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FetchCaDiCaL.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindKissat.cmake"

@@ -4,6 +4,9 @@
 #include "logic/term_utils.hpp"
 #include "model/mbp/mbp.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
+#ifdef HELIX_HAS_LIBPOLY
+#include "mcsat/helix_mcsat_bridge.hpp"
+#endif
 
 #include <cstdlib>
 #include <fstream>
@@ -1554,6 +1557,20 @@ void snapshot_unwrap_array(Term* t, Term*& base_out, std::vector<std::pair<Term*
 bool snapshot_values_equal(Term* a, Term* b) {
     if (a == b) return true;
     if (!a || !b) return false;
+#ifdef HELIX_HAS_LIBPOLY
+    const bool a_ro = helix::mcsat::is_root_obj_term(a);
+    const bool b_ro = helix::mcsat::is_root_obj_term(b);
+    if (a_ro || b_ro) {
+        helix::mcsat::McsatValue va, vb;
+        const bool ok_a = a_ro ? helix::mcsat::root_obj_to_mcsat_value(a, va)
+                               : (a->is_constant() && a->sort()->is_numeric_sort() &&
+                                  ((va = helix::mcsat::McsatValue::from_rational(a->as_const()->rational())), true));
+        const bool ok_b = b_ro ? helix::mcsat::root_obj_to_mcsat_value(b, vb)
+                               : (b->is_constant() && b->sort()->is_numeric_sort() &&
+                                  ((vb = helix::mcsat::McsatValue::from_rational(b->as_const()->rational())), true));
+        return ok_a && ok_b && va == vb;
+    }
+#endif
     if (a->is_constant() && b->is_constant() &&
         a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
         return a->as_const()->rational() == b->as_const()->rational();
@@ -1749,6 +1766,9 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
         return eval_snapshot(th, mr, substitute_term(th, fn->definition(), sub), completion, ok);
     }
     if (fn->is_model_value()) return app;
+#ifdef HELIX_HAS_LIBPOLY
+    if (helix::mcsat::is_root_obj_term(app)) return app;
+#endif
     // Uninterpreted user symbols (e.g. `(declare-fun mod () Bool)` in QF_UF) must be
     // resolved via the model snapshot before matching built-in operator names.
     if (fn->is_uninterpreted() && !fn->is_constructor() && !fn->is_selector() && !fn->is_tester()) {
@@ -1861,11 +1881,142 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
         name == smtlib::LT || name == smtlib::GEQ || name == smtlib::GT) {
         std::vector<Term*> vs;
         vs.reserve(ps.size());
+        bool any_root_obj = false;
         for (Term* p : ps) {
             Term* v = eval_snapshot(th, mr, p, completion, ok);
-            if (!ok || !v->is_constant()) { ok = false; return nullptr; }
+            if (!ok) return nullptr;
+#ifdef HELIX_HAS_LIBPOLY
+            if (helix::mcsat::is_root_obj_term(v)) {
+                any_root_obj = true;
+                vs.push_back(v);
+                continue;
+            }
+#endif
+            if (!v->is_constant()) { ok = false; return nullptr; }
             vs.push_back(v);
         }
+#ifdef HELIX_HAS_LIBPOLY
+        if (any_root_obj) {
+            std::vector<helix::mcsat::McsatValue> mvs;
+            mvs.reserve(vs.size());
+            for (Term* v : vs) {
+                helix::mcsat::McsatValue mv;
+                if (v->is_constant() && v->sort()->is_numeric_sort()) {
+                    mv = helix::mcsat::McsatValue::from_rational(v->as_const()->rational());
+                } else if (!helix::mcsat::root_obj_to_mcsat_value(v, mv)) {
+                    ok = false;
+                    return nullptr;
+                }
+                mvs.push_back(std::move(mv));
+            }
+            auto finish_arith = [&](const helix::mcsat::McsatValue& val, Sort* s) -> Term* {
+                Term* res = helix::mcsat::mcsat_value_to_helix_term(th, val, s);
+                return (res && res->is_constant()) ? ModelBuilder::normalize_constant(th, res) : res;
+            };
+            if (name == smtlib::PLUS) {
+                helix::mcsat::McsatValue acc = mvs[0];
+                lp_value_t tmp;
+                lp_value_construct_none(&tmp);
+                for (size_t i = 1; i < mvs.size(); ++i) {
+                    lp_value_add(&tmp, &acc.lp_value(), &mvs[i].lp_value());
+                    helix::mcsat::normalize_lp_value(tmp);
+                    lp_value_swap(&acc.lp_value(), &tmp);
+                }
+                lp_value_destruct(&tmp);
+                return finish_arith(acc, app->sort());
+            }
+            if (name == smtlib::MINUS) {
+                helix::mcsat::McsatValue acc = mvs[0];
+                lp_value_t tmp;
+                lp_value_construct_none(&tmp);
+                if (mvs.size() == 1) {
+                    lp_value_neg(&tmp, &acc.lp_value());
+                    helix::mcsat::normalize_lp_value(tmp);
+                    lp_value_swap(&acc.lp_value(), &tmp);
+                } else {
+                    for (size_t i = 1; i < mvs.size(); ++i) {
+                        lp_value_sub(&tmp, &acc.lp_value(), &mvs[i].lp_value());
+                        helix::mcsat::normalize_lp_value(tmp);
+                        lp_value_swap(&acc.lp_value(), &tmp);
+                    }
+                }
+                lp_value_destruct(&tmp);
+                return finish_arith(acc, app->sort());
+            }
+            if (name == smtlib::MUL) {
+                helix::mcsat::McsatValue acc = mvs[0];
+                lp_value_t tmp;
+                lp_value_construct_none(&tmp);
+                for (size_t i = 1; i < mvs.size(); ++i) {
+                    lp_value_mul(&tmp, &acc.lp_value(), &mvs[i].lp_value());
+                    helix::mcsat::normalize_lp_value(tmp);
+                    lp_value_swap(&acc.lp_value(), &tmp);
+                }
+                lp_value_destruct(&tmp);
+                return finish_arith(acc, app->sort());
+            }
+            if (name == smtlib::DIVIDE) {
+                helix::mcsat::McsatValue acc = mvs[0];
+                lp_value_t tmp;
+                lp_value_construct_none(&tmp);
+                for (size_t i = 1; i < mvs.size(); ++i) {
+                    if (lp_value_sgn(&mvs[i].lp_value()) == 0) {
+                        lp_value_destruct(&tmp);
+                        if (acc.is_rational()) {
+                            Rational ar = acc.to_rational();
+                            for (const auto& e : mr.div_zero_interps) {
+                                if (e.op == smtlib::DIVIDE && e.dividend == ar && e.value) return e.value;
+                            }
+                        }
+                        ok = completion;
+                        return completion ? th.constant(Rational::zero(), app->sort()) : nullptr;
+                    }
+                    lp_value_div(&tmp, &acc.lp_value(), &mvs[i].lp_value());
+                    helix::mcsat::normalize_lp_value(tmp);
+                    lp_value_swap(&acc.lp_value(), &tmp);
+                }
+                lp_value_destruct(&tmp);
+                return finish_arith(acc, app->sort());
+            }
+            if (name == smtlib::ABS && mvs.size() == 1) {
+                helix::mcsat::McsatValue acc = mvs[0];
+                if (lp_value_sgn(&acc.lp_value()) < 0) {
+                    lp_value_t tmp;
+                    lp_value_construct_none(&tmp);
+                    lp_value_neg(&tmp, &acc.lp_value());
+                    helix::mcsat::normalize_lp_value(tmp);
+                    lp_value_swap(&acc.lp_value(), &tmp);
+                    lp_value_destruct(&tmp);
+                }
+                return finish_arith(acc, app->sort());
+            }
+            if (name == smtlib::TO_REAL && mvs.size() == 1) {
+                return finish_arith(mvs[0], th.real_sort());
+            }
+            if (name == smtlib::TO_INT && mvs.size() == 1) {
+                return th.numeral(mvs[0].to_bigint(), th.int_sort());
+            }
+            if (name == smtlib::IS_INT && mvs.size() == 1) {
+                return mvs[0].is_integer() ? th.true_term() : th.false_term();
+            }
+            if (name == smtlib::LEQ || name == smtlib::LT ||
+                name == smtlib::GEQ || name == smtlib::GT) {
+                for (size_t i = 0; i + 1 < mvs.size(); ++i) {
+                    const int c = lp_value_cmp(&mvs[i].lp_value(), &mvs[i + 1].lp_value());
+                    const bool pass = (name == smtlib::LEQ) ? (c <= 0)
+                                    : (name == smtlib::LT)  ? (c < 0)
+                                    : (name == smtlib::GEQ) ? (c >= 0)
+                                                            : (c > 0);
+                    if (!pass) return th.false_term();
+                }
+                return th.true_term();
+            }
+            ok = false;
+            return nullptr;
+        }
+#else
+        (void)any_root_obj;
+#endif
         if (name == smtlib::PLUS) {
             Rational s = Rational::zero();
             for (Term* v : vs) s = s.add(v->as_const()->rational());
@@ -2115,6 +2266,9 @@ Term* eval_with_quantifiers_rec(Theory& th, const model_ref& mr, Term* t, bool c
     };
     if (t->is_variable()) return save(t);
     if (t->is_constant()) return save(ModelBuilder::normalize_constant(th, t));
+#ifdef HELIX_HAS_LIBPOLY
+    if (helix::mcsat::is_root_obj_term(t)) return save(t);
+#endif
     if (t->is_annotated()) {
         return save(eval_with_quantifiers_rec(th, mr, t->as_annot()->subterm(), completion, memo, depth + 1));
     }
