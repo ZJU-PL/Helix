@@ -1156,6 +1156,10 @@ struct DiffLogicSolver::Impl {
     std::vector<size_t> owned_atom_marks;
     std::vector<size_t> atom_cache_marks;
     std::vector<size_t> lit_cache_marks;
+    size_t profile_atoms = 0;
+    size_t profile_eqs = 0;
+    std::vector<size_t> profile_atom_marks;
+    std::vector<size_t> profile_eq_marks;
     std::unordered_map<Literal, Term*, LiteralHash> assump_lit_to_term;
 
     Impl(Theory& t, LogProxy& l, TerminationRequest* tr, bool ii)
@@ -1199,12 +1203,16 @@ struct DiffLogicSolver::Impl {
         owned_atom_marks.push_back(owned_atoms.size());
         atom_cache_marks.push_back(atom_cache_order.size());
         lit_cache_marks.push_back(lit_cache_order.size());
+        profile_atom_marks.push_back(profile_atoms);
+        profile_eq_marks.push_back(profile_eqs);
         eng->push();
     }
 
     void pop() {
         if (synced_marks.empty()) return;
         eng->pop(1);
+        profile_eqs = profile_eq_marks.back(); profile_eq_marks.pop_back();
+        profile_atoms = profile_atom_marks.back(); profile_atom_marks.pop_back();
         size_t lm = lit_cache_marks.back(); lit_cache_marks.pop_back();
         while (lit_cache_order.size() > lm) {
             lit_cache.erase(lit_cache_order.back());
@@ -1261,7 +1269,12 @@ struct DiffLogicSolver::Impl {
         return !rdl_th->overflowed();
     }
 
-    bool validate_term(Term* root, std::unordered_set<Term*, TermPtrHash, TermPtrEq>& vis) {
+    struct ProfileStats {
+        size_t num_atoms = 0;
+        size_t num_eqs = 0;
+    };
+
+    bool validate_term(Term* root, std::unordered_set<Term*, TermPtrHash, TermPtrEq>& vis, ProfileStats& stats) {
         bool ok = true;
         auto rec = [&](auto&& self, Term* t) -> void {
             if (!ok || !t || !vis.insert(t).second) return;
@@ -1289,24 +1302,38 @@ struct DiffLogicSolver::Impl {
                             return;
                         }
                         if (!app->param(0)->sort()->is_numeric_sort()) { ok = false; return; }
-                        for (size_t i = 0; i + 1 < app->num_params(); ++i) {
+                        auto check_pair = [&](Term* a, Term* b, std::string_view cmp, bool is_eq) -> bool {
                             std::vector<DlEdgeSpec> sp;
                             bool ta = false, un = false;
-                            std::string_view cmp = (nm == smtlib::DISTINCT) ? smtlib::EQUALS : nm;
-                            if (!parse_dl_atom(app->param(i), app->param(i + 1), cmp, is_int, var_ids, id_to_var, sp, ta, un)) {
-                                ok = false;
-                                return;
+                            if (!parse_dl_atom(a, b, cmp, is_int, var_ids, id_to_var, sp, ta, un)) {
+                                return false;
                             }
-                        }
+                            if (is_int) {
+                                for (const auto& es : sp) {
+                                    if (!es.cost.is_small() || !es.cost.is_integral()) return false;
+                                }
+                            }
+                            if (!ta && !un) {
+                                ++stats.num_atoms;
+                                if (is_eq) ++stats.num_eqs;
+                            }
+                            return true;
+                        };
                         if (nm == smtlib::DISTINCT) {
                             for (size_t i = 0; i < app->num_params(); ++i) {
                                 for (size_t j = i + 1; j < app->num_params(); ++j) {
-                                    std::vector<DlEdgeSpec> sp;
-                                    bool ta = false, un = false;
-                                    if (!parse_dl_atom(app->param(i), app->param(j), smtlib::EQUALS, is_int, var_ids, id_to_var, sp, ta, un)) {
+                                    if (!check_pair(app->param(i), app->param(j), smtlib::EQUALS, true)) {
                                         ok = false;
                                         return;
                                     }
+                                }
+                            }
+                        } else {
+                            const bool is_eq = (nm == smtlib::EQUALS);
+                            for (size_t i = 0; i + 1 < app->num_params(); ++i) {
+                                if (!check_pair(app->param(i), app->param(i + 1), nm, is_eq)) {
+                                    ok = false;
+                                    return;
                                 }
                             }
                         }
@@ -1757,6 +1784,22 @@ bool DiffLogicSolver::can_handle(const Theory& th) {
     return name == "QF_IDL" || name == "QF_RDL";
 }
 
+bool DiffLogicSolver::should_use_fw(bool is_int, size_t num_vars, size_t num_atoms, size_t num_eqs) noexcept {
+    if (is_int) {
+        // Helix's IdlFW exploits total unimodularity directly and outperforms LinArSolve
+        // across the full <= kMaxIdlDim range (even on sparse/equality-heavy QF_IDL).
+        return num_vars + 1 <= kMaxIdlDim;
+    }
+    if (num_vars + 1 > kMaxRdlDim) return false;
+    // Calibrated from Yices2's create_auto_rdl_solver + Helix benchmarks:
+    //   - small graphs (<= 200 vars) or no-equality scheduling problems -> FW
+    //   - medium/large sparse graphs with equalities -> LinArSolve (Simplex, 2x-23x faster)
+    //   - medium dense graphs (200 < V < 1000, atom_density >= 7.0) -> FW (4x-6x faster)
+    if (num_vars <= 200 || num_eqs == 0) return true;
+    if (num_vars >= 1000) return false;
+    return num_atoms >= 7 * num_vars;
+}
+
 void DiffLogicSolver::push() {
     if (impl_) impl_->push();
 }
@@ -1966,17 +2009,25 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions,
     const size_t start_idx = impl_->synced_assertions.size();
     const bool rebuild_scopes = (start_idx == 0 && impl_->synced_marks.empty() && !assertion_marks.empty());
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
+    auto check_fw_profile = [&](size_t extra_atoms, size_t extra_eqs) -> bool {
+        const size_t nvars = impl_->id_to_var.size() > 0 ? (impl_->id_to_var.size() - 1) : 0;
+        return should_use_fw(is_int, nvars, impl_->profile_atoms + extra_atoms, impl_->profile_eqs + extra_eqs);
+    };
     if (rebuild_scopes) {
         size_t pos = 0;
         for (size_t lvl = 0; lvl <= assertion_marks.size(); ++lvl) {
             size_t end = (lvl < assertion_marks.size()) ? assertion_marks[lvl] : assertions.size();
             std::vector<Term*> lvl_work;
             lvl_work.reserve(end - pos);
+            Impl::ProfileStats st;
             for (size_t i = pos; i < end; ++i) {
                 Term* t = normalize_term(assertions[i]);
-                if (!t || !impl_->validate_term(t, vis)) { reset(); return DlResult::UNSUPPORTED; }
+                if (!t || !impl_->validate_term(t, vis, st)) { reset(); return DlResult::UNSUPPORTED; }
                 lvl_work.push_back(t);
             }
+            impl_->profile_atoms += st.num_atoms;
+            impl_->profile_eqs += st.num_eqs;
+            if (!check_fw_profile(0, 0)) { reset(); return DlResult::UNSUPPORTED; }
             impl_->ensure_matrix_dim();
             if (impl_->overflowed()) { reset(); return DlResult::UNSUPPORTED; }
             for (size_t j = 0; j < lvl_work.size(); ++j) {
@@ -1994,11 +2045,15 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions,
     } else {
         std::vector<Term*> new_work;
         new_work.reserve(assertions.size() - start_idx);
+        Impl::ProfileStats st;
         for (size_t i = start_idx; i < assertions.size(); ++i) {
             Term* t = normalize_term(assertions[i]);
-            if (!t || !impl_->validate_term(t, vis)) { reset(); return DlResult::UNSUPPORTED; }
+            if (!t || !impl_->validate_term(t, vis, st)) { reset(); return DlResult::UNSUPPORTED; }
             new_work.push_back(t);
         }
+        impl_->profile_atoms += st.num_atoms;
+        impl_->profile_eqs += st.num_eqs;
+        if (!check_fw_profile(0, 0)) { reset(); return DlResult::UNSUPPORTED; }
         impl_->ensure_matrix_dim();
         if (impl_->overflowed()) { reset(); return DlResult::UNSUPPORTED; }
         for (size_t j = 0; j < new_work.size(); ++j) {
@@ -2012,11 +2067,13 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions,
 
     std::vector<Term*> assump_work;
     assump_work.reserve(assumptions.size());
+    Impl::ProfileStats assump_st;
     for (Term* a : assumptions) {
         Term* t = normalize_term(a);
-        if (!t || !impl_->validate_term(t, vis)) { reset(); return DlResult::UNSUPPORTED; }
+        if (!t || !impl_->validate_term(t, vis, assump_st)) { reset(); return DlResult::UNSUPPORTED; }
         assump_work.push_back(t);
     }
+    if (!check_fw_profile(assump_st.num_atoms, assump_st.num_eqs)) { reset(); return DlResult::UNSUPPORTED; }
     impl_->ensure_matrix_dim();
     if (impl_->overflowed()) { reset(); return DlResult::UNSUPPORTED; }
     if (impl_->unsat_before_search()) {

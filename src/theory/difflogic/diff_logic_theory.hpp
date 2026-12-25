@@ -39,6 +39,11 @@ public:
     static constexpr uint32_t kMaxIdlDim = 4096;
     static constexpr uint32_t kMaxRdlDim = 2048;
 
+    // Adaptive density/size heuristic (modeled on Yices2's create_auto_rdl_solver,
+    // calibrated to Helix's LinArSolve crossover): routes large sparse QF_RDL graphs
+    // with equalities to LinArSolve while keeping dense/no-equality RDL and IDL in FW.
+    static bool should_use_fw(bool is_int, size_t num_vars, size_t num_atoms, size_t num_eqs) noexcept;
+
     DiffLogicSolver(Theory& th, LogProxy& logger, TerminationRequest* term_req = nullptr);
     ~DiffLogicSolver();
 

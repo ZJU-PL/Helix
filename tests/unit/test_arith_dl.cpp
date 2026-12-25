@@ -594,6 +594,30 @@ static void test_diff_logic_yices_parity() {
     )";
     CHECK(trim(run_smt2(idl_rlimit_recover, {{":diff-logic-fast", "true"}})) == "unknown\nsat");
 
+    // Adaptive routing policy checks (Yices2-style RDL density/size dispatch + IDL full cap).
+    CHECK(dl::DiffLogicSolver::should_use_fw(false, 150, 200, 50));      // small RDL -> FW
+    CHECK(dl::DiffLogicSolver::should_use_fw(false, 500, 600, 0));       // no-eq RDL -> FW
+    CHECK(dl::DiffLogicSolver::should_use_fw(false, 500, 4000, 10));     // dense RDL (8.0 >= 7.0) -> FW
+    CHECK(!dl::DiffLogicSolver::should_use_fw(false, 500, 1000, 10));    // sparse RDL with eq -> LinAr
+    CHECK(!dl::DiffLogicSolver::should_use_fw(false, 1000, 12000, 5));   // >= 1000 vars RDL with eq -> LinAr
+    CHECK(dl::DiffLogicSolver::should_use_fw(true, 2500, 3000, 500));    // IDL <= kMaxIdlDim -> FW
+    CHECK(!dl::DiffLogicSolver::should_use_fw(true, 4096, 5000, 0));     // > kMaxIdlDim - 1 -> LinAr
+
+    // End-to-end incremental QF_RDL crossing sparse fallback threshold on push() and returning on pop().
+    {
+        std::string rdl_adapt = "(set-logic QF_RDL)\n(set-option :model-check-mode true)\n";
+        rdl_adapt += "(declare-const a Real)\n(declare-const b Real)\n";
+        rdl_adapt += "(assert (< (- a b) 1.0))\n(check-sat)\n(push 1)\n";
+        for (int i = 0; i < 260; ++i) {
+            rdl_adapt += "(declare-const r" + std::to_string(i) + " Real)\n";
+        }
+        for (int i = 0; i < 259; ++i) {
+            rdl_adapt += "(assert (= (- r" + std::to_string(i) + " r" + std::to_string(i + 1) + ") 1.0))\n";
+        }
+        rdl_adapt += "(check-sat)\n(pop 1)\n(assert (<= (- b a) (- 1.0)))\n(check-sat)\n";
+        CHECK(trim(run_smt2(rdl_adapt, {{":diff-logic-fast", "true"}})) == "sat\nsat\nunsat");
+    }
+
     std::cout << "[PASS] test_diff_logic_yices_parity\n";
     ++g_passed;
 }
