@@ -11,6 +11,7 @@
 #include "logic/theory.hpp"
 #include "option/option_map.hpp"
 #include "opt/opt_context.hpp"
+#include "chc/chc_solver.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "util/logger.hpp"
 
@@ -303,6 +304,13 @@ struct optimize_ref final : public object {
     ~optimize_ref() override;
 };
 
+struct fixedpoint_ref final : public object {
+    std::unique_ptr<chc::ChcSolver> solver;
+    explicit fixedpoint_ref(context& c, Theory& th)
+        : object(c), solver(std::make_unique<chc::ChcSolver>(th)) {}
+    ~fixedpoint_ref() override;
+};
+
 // Recursive function definition registered with Helix_add_rec_def (ctx terms).
 struct rec_def {
     bool defined = false;
@@ -566,6 +574,8 @@ inline probe_ref* to_probe(Helix_probe p) noexcept { return reinterpret_cast<pro
 inline Helix_probe of_probe(probe_ref* p) noexcept { return reinterpret_cast<probe_ref*>(p) ? reinterpret_cast<Helix_probe>(p) : nullptr; }
 inline optimize_ref* to_opt(Helix_optimize o) noexcept { return reinterpret_cast<optimize_ref*>(o); }
 inline Helix_optimize of_opt(optimize_ref* o) noexcept { return reinterpret_cast<Helix_optimize>(o); }
+inline fixedpoint_ref* to_fp(Helix_fixedpoint f) noexcept { return reinterpret_cast<fixedpoint_ref*>(f); }
+inline Helix_fixedpoint of_fp(fixedpoint_ref* f) noexcept { return reinterpret_cast<Helix_fixedpoint>(f); }
 
 // ---------------------------------------------------------------------------
 // Cross-module helpers (defined in api_solver.cpp / api_ext.cpp / api_tactic.cpp)

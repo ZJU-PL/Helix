@@ -53,6 +53,7 @@ TYPE_MAP = {
     "Helix_probe": "ProbeObj",
     "Helix_apply_result": "ApplyResultObj",
     "Helix_optimize": "OptimizeObj",
+    "Helix_fixedpoint": "FixedpointObj",
     "Helix_error_handler": "_error_handler_type",
 }
 

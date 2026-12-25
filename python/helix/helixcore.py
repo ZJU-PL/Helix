@@ -1046,6 +1046,60 @@ def _bind_signatures(library):
     library.Helix_optimize_register_model_eh.argtypes = [ContextObj, OptimizeObj, ModelObj, ctypes.c_void_p, ctypes.c_void_p]
     library.Helix_optimize_get_box_model.restype = ModelObj
     library.Helix_optimize_get_box_model.argtypes = [ContextObj, OptimizeObj, ctypes.c_uint]
+    library.Helix_mk_fixedpoint.restype = FixedpointObj
+    library.Helix_mk_fixedpoint.argtypes = [ContextObj]
+    library.Helix_fixedpoint_inc_ref.restype = None
+    library.Helix_fixedpoint_inc_ref.argtypes = [ContextObj, FixedpointObj]
+    library.Helix_fixedpoint_dec_ref.restype = None
+    library.Helix_fixedpoint_dec_ref.argtypes = [ContextObj, FixedpointObj]
+    library.Helix_fixedpoint_add_rule.restype = None
+    library.Helix_fixedpoint_add_rule.argtypes = [ContextObj, FixedpointObj, Ast, Symbol]
+    library.Helix_fixedpoint_add_fact.restype = None
+    library.Helix_fixedpoint_add_fact.argtypes = [ContextObj, FixedpointObj, FuncDecl, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]
+    library.Helix_fixedpoint_add_fact_ast.restype = None
+    library.Helix_fixedpoint_add_fact_ast.argtypes = [ContextObj, FixedpointObj, FuncDecl, ctypes.c_uint, ctypes.POINTER(Ast)]
+    library.Helix_fixedpoint_assert.restype = None
+    library.Helix_fixedpoint_assert.argtypes = [ContextObj, FixedpointObj, Ast]
+    library.Helix_fixedpoint_register_relation.restype = None
+    library.Helix_fixedpoint_register_relation.argtypes = [ContextObj, FixedpointObj, FuncDecl]
+    library.Helix_fixedpoint_query.restype = ctypes.c_int
+    library.Helix_fixedpoint_query.argtypes = [ContextObj, FixedpointObj, Ast]
+    library.Helix_fixedpoint_query_relations.restype = ctypes.c_int
+    library.Helix_fixedpoint_query_relations.argtypes = [ContextObj, FixedpointObj, ctypes.c_uint, ctypes.POINTER(FuncDecl)]
+    library.Helix_fixedpoint_get_answer.restype = Ast
+    library.Helix_fixedpoint_get_answer.argtypes = [ContextObj, FixedpointObj]
+    library.Helix_fixedpoint_get_reason_unknown.restype = ctypes.c_char_p
+    library.Helix_fixedpoint_get_reason_unknown.argtypes = [ContextObj, FixedpointObj]
+    library.Helix_fixedpoint_update_rule.restype = None
+    library.Helix_fixedpoint_update_rule.argtypes = [ContextObj, FixedpointObj, Ast, Symbol]
+    library.Helix_fixedpoint_get_num_levels.restype = ctypes.c_uint
+    library.Helix_fixedpoint_get_num_levels.argtypes = [ContextObj, FixedpointObj, FuncDecl]
+    library.Helix_fixedpoint_get_cover_delta.restype = Ast
+    library.Helix_fixedpoint_get_cover_delta.argtypes = [ContextObj, FixedpointObj, ctypes.c_int, FuncDecl]
+    library.Helix_fixedpoint_add_cover.restype = None
+    library.Helix_fixedpoint_add_cover.argtypes = [ContextObj, FixedpointObj, ctypes.c_int, FuncDecl, Ast]
+    library.Helix_fixedpoint_get_rules.restype = AstVectorObj
+    library.Helix_fixedpoint_get_rules.argtypes = [ContextObj, FixedpointObj]
+    library.Helix_fixedpoint_get_assertions.restype = AstVectorObj
+    library.Helix_fixedpoint_get_assertions.argtypes = [ContextObj, FixedpointObj]
+    library.Helix_fixedpoint_set_params.restype = None
+    library.Helix_fixedpoint_set_params.argtypes = [ContextObj, FixedpointObj, Params]
+    library.Helix_fixedpoint_get_param_descrs.restype = ParamDescrs
+    library.Helix_fixedpoint_get_param_descrs.argtypes = [ContextObj, FixedpointObj]
+    library.Helix_fixedpoint_get_help.restype = ctypes.c_char_p
+    library.Helix_fixedpoint_get_help.argtypes = [ContextObj, FixedpointObj]
+    library.Helix_fixedpoint_get_statistics.restype = StatsObj
+    library.Helix_fixedpoint_get_statistics.argtypes = [ContextObj, FixedpointObj]
+    library.Helix_fixedpoint_to_string.restype = ctypes.c_char_p
+    library.Helix_fixedpoint_to_string.argtypes = [ContextObj, FixedpointObj, ctypes.c_uint, ctypes.POINTER(Ast)]
+    library.Helix_fixedpoint_from_string.restype = AstVectorObj
+    library.Helix_fixedpoint_from_string.argtypes = [ContextObj, FixedpointObj, ctypes.c_char_p]
+    library.Helix_fixedpoint_from_file.restype = AstVectorObj
+    library.Helix_fixedpoint_from_file.argtypes = [ContextObj, FixedpointObj, ctypes.c_char_p]
+    library.Helix_fixedpoint_push.restype = None
+    library.Helix_fixedpoint_push.argtypes = [ContextObj, FixedpointObj]
+    library.Helix_fixedpoint_pop.restype = None
+    library.Helix_fixedpoint_pop.argtypes = [ContextObj, FixedpointObj]
     library.Helix_mk_ast_vector.restype = AstVectorObj
     library.Helix_mk_ast_vector.argtypes = [ContextObj]
     library.Helix_ast_vector_inc_ref.restype = None
@@ -3354,6 +3408,127 @@ def Helix_optimize_get_box_model(a0, a1, a2):
     r = _lib.Helix_optimize_get_box_model(a0, a1, a2)
     _check_error(a0)
     return r
+
+def Helix_mk_fixedpoint(a0):
+    r = _lib.Helix_mk_fixedpoint(a0)
+    _check_error(a0)
+    return r
+
+def Helix_fixedpoint_inc_ref(a0, a1):
+    _lib.Helix_fixedpoint_inc_ref(a0, a1)
+
+def Helix_fixedpoint_dec_ref(a0, a1):
+    _lib.Helix_fixedpoint_dec_ref(a0, a1)
+
+def Helix_fixedpoint_add_rule(a0, a1, a2, a3):
+    _lib.Helix_fixedpoint_add_rule(a0, a1, a2, a3)
+    _check_error(a0)
+
+def Helix_fixedpoint_add_fact(a0, a1, a2, a3, a4):
+    _lib.Helix_fixedpoint_add_fact(a0, a1, a2, a3, a4)
+    _check_error(a0)
+
+def Helix_fixedpoint_add_fact_ast(a0, a1, a2, a3, a4):
+    _lib.Helix_fixedpoint_add_fact_ast(a0, a1, a2, a3, a4)
+    _check_error(a0)
+
+def Helix_fixedpoint_assert(a0, a1, a2):
+    _lib.Helix_fixedpoint_assert(a0, a1, a2)
+    _check_error(a0)
+
+def Helix_fixedpoint_register_relation(a0, a1, a2):
+    _lib.Helix_fixedpoint_register_relation(a0, a1, a2)
+    _check_error(a0)
+
+def Helix_fixedpoint_query(a0, a1, a2):
+    r = _lib.Helix_fixedpoint_query(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_fixedpoint_query_relations(a0, a1, a2, a3):
+    r = _lib.Helix_fixedpoint_query_relations(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_fixedpoint_get_answer(a0, a1):
+    r = _lib.Helix_fixedpoint_get_answer(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fixedpoint_get_reason_unknown(a0, a1):
+    r = _lib.Helix_fixedpoint_get_reason_unknown(a0, a1)
+    _check_error(a0)
+    return _to_pystr(r)
+
+def Helix_fixedpoint_update_rule(a0, a1, a2, a3):
+    _lib.Helix_fixedpoint_update_rule(a0, a1, a2, a3)
+    _check_error(a0)
+
+def Helix_fixedpoint_get_num_levels(a0, a1, a2):
+    r = _lib.Helix_fixedpoint_get_num_levels(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_fixedpoint_get_cover_delta(a0, a1, a2, a3):
+    r = _lib.Helix_fixedpoint_get_cover_delta(a0, a1, a2, a3)
+    _check_error(a0)
+    return r
+
+def Helix_fixedpoint_add_cover(a0, a1, a2, a3, a4):
+    _lib.Helix_fixedpoint_add_cover(a0, a1, a2, a3, a4)
+    _check_error(a0)
+
+def Helix_fixedpoint_get_rules(a0, a1):
+    r = _lib.Helix_fixedpoint_get_rules(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fixedpoint_get_assertions(a0, a1):
+    r = _lib.Helix_fixedpoint_get_assertions(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fixedpoint_set_params(a0, a1, a2):
+    _lib.Helix_fixedpoint_set_params(a0, a1, a2)
+    _check_error(a0)
+
+def Helix_fixedpoint_get_param_descrs(a0, a1):
+    r = _lib.Helix_fixedpoint_get_param_descrs(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fixedpoint_get_help(a0, a1):
+    r = _lib.Helix_fixedpoint_get_help(a0, a1)
+    _check_error(a0)
+    return _to_pystr(r)
+
+def Helix_fixedpoint_get_statistics(a0, a1):
+    r = _lib.Helix_fixedpoint_get_statistics(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_fixedpoint_to_string(a0, a1, a2, a3):
+    r = _lib.Helix_fixedpoint_to_string(a0, a1, a2, a3)
+    _check_error(a0)
+    return _to_pystr(r)
+
+def Helix_fixedpoint_from_string(a0, a1, a2):
+    r = _lib.Helix_fixedpoint_from_string(a0, a1, _str_to_bytes(a2))
+    _check_error(a0)
+    return r
+
+def Helix_fixedpoint_from_file(a0, a1, a2):
+    r = _lib.Helix_fixedpoint_from_file(a0, a1, _str_to_bytes(a2))
+    _check_error(a0)
+    return r
+
+def Helix_fixedpoint_push(a0, a1):
+    _lib.Helix_fixedpoint_push(a0, a1)
+    _check_error(a0)
+
+def Helix_fixedpoint_pop(a0, a1):
+    _lib.Helix_fixedpoint_pop(a0, a1)
+    _check_error(a0)
 
 def Helix_mk_ast_vector(a0):
     r = _lib.Helix_mk_ast_vector(a0)

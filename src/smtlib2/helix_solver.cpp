@@ -1,4 +1,5 @@
 #include "smtlib2/helix_solver.hpp"
+#include "chc/chc_solver.hpp"
 #include "convert/core_preproc.hpp"
 #include "convert/lambda_lift.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
@@ -69,6 +70,7 @@ void HelixSolver::init_stats() {
     sid_.time_core_preproc = stats_.new_timer("time_core_preproc", "core preprocessing", TimerMode::WALL);
     sid_.time_clausify = stats_.new_timer("time_clausify", "clausification", TimerMode::WALL);
     sid_.time_solve = stats_.new_timer("time_solve", "CDCL(T) search", TimerMode::WALL);
+    sid_.time_chc = stats_.new_timer("time_chc", "CHC solver", TimerMode::WALL);
     sid_.time_proof_check = stats_.new_timer("time_proof_check", "internal proof checking", TimerMode::WALL);
     sid_.time_model_check = stats_.new_timer("time_model_check", "internal model checking", TimerMode::WALL);
 
@@ -82,6 +84,7 @@ void HelixSolver::init_stats() {
     sid_.st_core_preproc = stats_.new_state("core_preproc");
     sid_.st_clausify = stats_.new_state("clausify");
     sid_.st_cdcl_t = stats_.new_state("cdcl_t");
+    sid_.st_chc = stats_.new_state("chc");
     sid_.st_proof_check = stats_.new_state("proof_check");
     sid_.st_model_check = stats_.new_state("model_check");
     sid_.st_done = stats_.new_state("done");
@@ -151,6 +154,7 @@ void HelixSolver::init_engine() {
     model_.reset();
     model_valid_ = false;
     bv_deferred_ = false;
+    chc_deferred_ = false;
     core_deferred_ = false;
     core_preproc_applied_ = false;
     core_elim_defs_.clear();
@@ -170,6 +174,7 @@ void HelixSolver::init_engine() {
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
+    chc_model_active_ = false;
     attach_on_clause_to_engine();
 }
 
@@ -199,6 +204,7 @@ void HelixSolver::set_on_clause_callback(OnClauseCallback cb) {
 bool HelixSolver::can_use_fast_bv() const {
     if (!theory_.has_logic()) return false;
     const Logics& l = theory_.logic();
+    if (l.name() == "HORN") return false;
     if (!l.is_bit_vector() && !l.is_floating_point()) return false;
     const bool allow_lrat = (options_.proof_format() == "lrat") &&
                             !options_.produce_interpolants() &&
@@ -228,6 +234,7 @@ bool HelixSolver::can_use_fast_bv() const {
 
 bool HelixSolver::can_use_core_preproc() const {
     if (!options_.core_preproc()) return false;
+    if (theory_.has_logic() && theory_.logic().name() == "HORN") return false;
     if (options_.produce_proofs() || options_.proof_check_mode() ||
         options_.produce_interpolants() || options_.produce_unsat_cores() ||
         options_.produce_unsat_assumptions() ||
@@ -235,6 +242,42 @@ bool HelixSolver::can_use_core_preproc() const {
         return false;
     }
     return true;
+}
+
+bool HelixSolver::can_use_chc() const {
+    if (!theory_.has_logic() || theory_.logic().name() != "HORN") return false;
+    if (options_.produce_proofs() || options_.proof_check_mode() ||
+        options_.produce_interpolants() || options_.produce_unsat_cores() ||
+        options_.produce_unsat_assumptions() ||
+        options_.effective_proof_mode() != ProofMode::NONE) {
+        return false;
+    }
+    return true;
+}
+
+void HelixSolver::replay_chc_deferred_to_clausifier() {
+    if (!chc_deferred_) return;
+    chc_deferred_ = false;
+    std::vector<Term*> saved_assertions = assertions_;
+    std::vector<std::string> saved_names = assertion_names_;
+    std::vector<size_t> saved_marks = assertion_marks_;
+    init_engine();
+    size_t pos = 0;
+    for (size_t lvl = 0; lvl <= saved_marks.size(); ++lvl) {
+        size_t end = (lvl < saved_marks.size()) ? saved_marks[lvl] : saved_assertions.size();
+        while (pos < end) {
+            Term* t = saved_assertions[pos];
+            const std::string& lbl = (pos < saved_names.size()) ? saved_names[pos] : std::string{};
+            const SourceAnnotation* src = engine_->own_annotation<SourceAnnotation>(lbl, t);
+            clausifier_->add_formula(t, src);
+            ++pos;
+        }
+        if (lvl < saved_marks.size()) {
+            engine_->push();
+            clausifier_->push();
+            bv_theory_->push();
+        }
+    }
 }
 
 void HelixSolver::flush_core_deferred(bool apply_preproc) {
@@ -531,6 +574,7 @@ void HelixSolver::push(uint32_t levels) {
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
+    chc_model_active_ = false;
     last_result_ = LBool::UNKNOWN;
 }
 
@@ -582,6 +626,7 @@ void HelixSolver::pop(uint32_t levels) {
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
+    chc_model_active_ = false;
     last_result_ = LBool::UNKNOWN;
 }
 
@@ -634,8 +679,17 @@ LBool HelixSolver::assert_term(Term* term) {
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
+    chc_model_active_ = false;
     last_result_ = LBool::UNKNOWN;
     if (theory_.logic().name() == "QF_FF") {
+        return LBool::UNKNOWN;
+    }
+    if (can_use_chc()) {
+        chc_deferred_ = true;
+        return LBool::UNKNOWN;
+    }
+    if (chc_deferred_) {
+        replay_chc_deferred_to_clausifier();
         return LBool::UNKNOWN;
     }
     if (core_preproc_applied_) {
@@ -698,6 +752,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
+    chc_model_active_ = false;
     reason_unknown_ = ReasonUnknown::NONE;
     engine_->clear_assumptions();
     assump_lit_to_term_.clear();
@@ -705,6 +760,54 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 
     timeout_.reset_cancel();
     timeout_.set_timeout_ms(options_.timeout_ms());
+
+    // Native CHC solver route for `(set-logic HORN)`
+    if (can_use_chc() && (!opt_ctx_ || opt_ctx_->num_objectives() == 0)) {
+        if (!chc_solver_) {
+            chc_solver_ = std::make_unique<chc::ChcSolver>(theory_);
+        }
+        chc_solver_->params() = chc::ChcParams::from_option_map(options_);
+        std::vector<Term*> all_a = assertions_;
+        if (has_assumptions && !assumptions.empty()) {
+            all_a.insert(all_a.end(), assumptions.begin(), assumptions.end());
+        }
+        chc::ChcSolveResult cr;
+        {
+            auto st = stats_.scope_state(sid_.st_chc);
+            auto tm = stats_.scope_timer(sid_.time_chc);
+            cr = chc_solver_->solve_assertions(all_a, &timeout_);
+        }
+        if (cr.status == LBool::SAT) {
+            last_result_ = LBool::SAT;
+            chc_model_active_ = true;
+            model_valid_ = true;
+            return LBool::SAT;
+        }
+        if (cr.status == LBool::UNSAT) {
+            last_result_ = LBool::UNSAT;
+            return LBool::UNSAT;
+        }
+        options_.logger().debug("CHC returned unknown: " + cr.reason_unknown +
+                                " (refinements=" + std::to_string(cr.stats.cegar_refinements) +
+                                ", preds=" + std::to_string(cr.stats.cegar_preds) +
+                                ", spacer_lemmas=" + std::to_string(cr.stats.spacer_lemmas) + ")");
+        // Fall through to CDCL(T) when input isn't relational Horn clauses (parse error,
+        // quantified background constraints, or zero relation symbols); otherwise return UNKNOWN.
+        const bool no_rels = chc_solver_->last_problem() && chc_solver_->last_problem()->rels.empty();
+        if (!no_rels &&
+            cr.reason_unknown.find("Non-Horn") == std::string::npos &&
+            cr.reason_unknown.find("parse-error") == std::string::npos &&
+            cr.reason_unknown.find("quantified-constraint") == std::string::npos) {
+            last_result_ = LBool::UNKNOWN;
+            if (timeout_.is_cancelled()) reason_unknown_ = ReasonUnknown::CANCELLED;
+            else if (timeout_.is_termination_requested()) reason_unknown_ = ReasonUnknown::TIMEOUT;
+            else reason_unknown_ = ReasonUnknown::INCOMPLETE;
+            return LBool::UNKNOWN;
+        }
+    }
+    if (chc_deferred_) {
+        replay_chc_deferred_to_clausifier();
+    }
 
     if (opt_ctx_ && opt_ctx_->num_objectives() > 0) {
         opt::apply_option_map_to_opt(*opt_ctx_, options_);
@@ -1932,6 +2035,9 @@ std::vector<std::pair<std::string, bool>> HelixSolver::get_assignment() {
 }
 
 std::string HelixSolver::get_model_string() {
+    if (chc_model_active_ && chc_solver_ && last_result_ == LBool::SAT) {
+        return chc_solver_->format_last_model();
+    }
     if (!options_.produce_models() && !options_.model_check_mode()) {
         throw SMTLIBException("Option :produce-models is not enabled");
     }
@@ -2013,6 +2119,7 @@ std::vector<ModelBuilder::FuncInterpData> HelixSolver::get_model_func_interps() 
     if (opt_model_active_ && opt_ctx_) {
         return opt_ctx_->get_model().func_interps;
     }
+    if (chc_model_active_) return {};
     if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
     if (bv_model_active_) return from_bv(bv_theory_.get());
     if (ef_model_active_ || mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
@@ -2066,6 +2173,7 @@ std::vector<std::pair<Sort*, std::vector<Term*>>> HelixSolver::get_model_sort_un
     if (opt_model_active_ && opt_ctx_) {
         return opt_ctx_->get_model().sort_universes;
     }
+    if (chc_model_active_) return {};
     if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
     if (bv_model_active_) return from_bv(bv_theory_.get());
     if (ef_model_active_ || mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
@@ -2557,6 +2665,8 @@ void HelixSolver::reset() {
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
+    chc_solver_.reset();
+    chc_model_active_ = false;
     theory_.reset();
     options_.reset();
     stats_.reset_values();
@@ -2580,6 +2690,8 @@ void HelixSolver::reset_assertions() {
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
+    chc_solver_.reset();
+    chc_model_active_ = false;
     init_engine();
 }
 

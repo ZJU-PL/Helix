@@ -1,0 +1,36 @@
+#pragma once
+
+#include "chc/chc_clause.hpp"
+#include "util/timeout.hpp"
+
+#include <cstdint>
+#include <string>
+
+namespace helix::chc {
+
+struct SymexConfig {
+    uint32_t max_depth = 16;
+    uint32_t max_states = 512;
+    uint32_t max_states_per_rel = 128;
+    int64_t timeout_ms = 500;
+    bool use_dfs = false;
+    bool enable_subsumption = true;
+    std::string sat_solver = "auto";
+};
+
+struct SymexResult {
+    LBool status = LBool::UNKNOWN;
+    ChcSolution solution;
+    ChcCounterexample cex;
+    uint32_t states_explored = 0;
+    uint32_t max_depth_reached = 0;
+};
+
+class ChcSymex {
+public:
+    static SymexResult solve(const ChcProblem& prob,
+                             const SymexConfig& cfg = {},
+                             const TimeoutHandler* parent_timeout = nullptr);
+};
+
+} // namespace helix::chc

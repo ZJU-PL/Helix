@@ -104,6 +104,16 @@ void OptionMap::init_defaults() {
     opt_dump_benchmarks_ = false;
     opt_solution_prefix_.clear();
     opt_incremental_ = false;
+    chc_engine_ = "auto";
+    chc_preprocess_ = true;
+    chc_template_interp_ = true;
+    chc_bv_encoding_ = "auto";
+    chc_verify_solution_ = true;
+    chc_max_iterations_ = 0;
+    chc_symex_max_depth_ = 16;
+    chc_symex_timeout_ms_ = 500;
+    chc_array_split_ = true;
+    chc_adt_expand_ = true;
     logger_.set_loglevel(verbosity_);
     check_type_ = CheckType::FULL;
     simplify_check_type_ = CheckType::QUICK;
@@ -215,7 +225,17 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":opt.dump_models" ||
            key == ":opt.dump_benchmarks" ||
            key == ":opt.solution_prefix" ||
-           key == ":opt.incremental";
+           key == ":opt.incremental" ||
+           key == ":chc.engine" ||
+           key == ":chc.preprocess" ||
+           key == ":chc.template-interp" ||
+           key == ":chc.bv-encoding" ||
+           key == ":chc.verify-solution" ||
+           key == ":chc.max-iterations" ||
+           key == ":chc.symex-max-depth" ||
+           key == ":chc.symex-timeout-ms" ||
+           key == ":chc.array-split" ||
+           key == ":chc.adt-expand";
 }
 
 void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
@@ -224,7 +244,10 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
         key == ":mcsat-na-bound-min" || key == ":mcsat-na-bound-max" ||
         key == ":opt.optsmt_bisect_rounds" ||
         key == ":opt.maxres_lp_relaxation_rlimit" ||
-        key == ":opt.lns_conflicts") {
+        key == ":opt.lns_conflicts" ||
+        key == ":chc.max-iterations" ||
+        key == ":chc.symex-max-depth" ||
+        key == ":chc.symex-timeout-ms") {
         set(key, static_cast<int64_t>(std::stoll(std::string(raw))));
     } else if (key == smtlib::REGULAR_OUTPUT_CHANNEL || key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL ||
                key == smtlib::PROOF_TRANSFORMATION || key == smtlib::PROOF_LEVEL ||
@@ -235,7 +258,8 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
                key == ":ef-solver" || key == ":ef-gen-mode" ||
                key == ":mcsat" ||
                key == ":opt.priority" || key == ":opt.maxsat_engine" ||
-               key == ":opt.optsmt_engine" || key == ":opt.solution_prefix") {
+               key == ":opt.optsmt_engine" || key == ":opt.solution_prefix" ||
+               key == ":chc.engine" || key == ":chc.bv-encoding") {
         set(key, std::string(raw));
     } else if (has_option(key)) {
         set(key, parse_bool(raw));
@@ -477,6 +501,47 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     if (key == ":opt.dump_benchmarks") { opt_dump_benchmarks_ = as_bool(); return; }
     if (key == ":opt.solution_prefix") { opt_solution_prefix_ = as_str(); return; }
     if (key == ":opt.incremental") { opt_incremental_ = as_bool(); return; }
+    if (key == ":chc.engine") {
+        std::string l = to_lower_copy(as_str());
+        if (l != "auto" && l != "cegar" && l != "symex" && l != "spacer" && l != "portfolio") {
+            throw SMTLIBException("Invalid chc.engine: " + l +
+                                  " (expected auto, cegar, symex, spacer, or portfolio)");
+        }
+        chc_engine_ = l;
+        return;
+    }
+    if (key == ":chc.preprocess") { chc_preprocess_ = as_bool(); return; }
+    if (key == ":chc.template-interp") { chc_template_interp_ = as_bool(); return; }
+    if (key == ":chc.bv-encoding") {
+        std::string l = to_lower_copy(as_str());
+        if (l != "auto" && l != "int" && l != "native") {
+            throw SMTLIBException("Invalid chc.bv-encoding: " + l +
+                                  " (expected auto, int, or native)");
+        }
+        chc_bv_encoding_ = l;
+        return;
+    }
+    if (key == ":chc.verify-solution") { chc_verify_solution_ = as_bool(); return; }
+    if (key == ":chc.max-iterations") {
+        const int64_t v = as_i64();
+        if (v < 0) throw SMTLIBException("Invalid chc.max-iterations: must be non-negative");
+        chc_max_iterations_ = v;
+        return;
+    }
+    if (key == ":chc.symex-max-depth") {
+        const int64_t v = as_i64();
+        if (v < 0) throw SMTLIBException("Invalid chc.symex-max-depth: must be non-negative");
+        chc_symex_max_depth_ = v;
+        return;
+    }
+    if (key == ":chc.symex-timeout-ms") {
+        const int64_t v = as_i64();
+        if (v < 0) throw SMTLIBException("Invalid chc.symex-timeout-ms: must be non-negative");
+        chc_symex_timeout_ms_ = v;
+        return;
+    }
+    if (key == ":chc.array-split") { chc_array_split_ = as_bool(); return; }
+    if (key == ":chc.adt-expand") { chc_adt_expand_ = as_bool(); return; }
 
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
@@ -591,6 +656,16 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":opt.dump_benchmarks") return opt_dump_benchmarks_;
     if (key == ":opt.solution_prefix") return opt_solution_prefix_;
     if (key == ":opt.incremental") return opt_incremental_;
+    if (key == ":chc.engine") return chc_engine_;
+    if (key == ":chc.preprocess") return chc_preprocess_;
+    if (key == ":chc.template-interp") return chc_template_interp_;
+    if (key == ":chc.bv-encoding") return chc_bv_encoding_;
+    if (key == ":chc.verify-solution") return chc_verify_solution_;
+    if (key == ":chc.max-iterations") return chc_max_iterations_;
+    if (key == ":chc.symex-max-depth") return chc_symex_max_depth_;
+    if (key == ":chc.symex-timeout-ms") return chc_symex_timeout_ms_;
+    if (key == ":chc.array-split") return chc_array_split_;
+    if (key == ":chc.adt-expand") return chc_adt_expand_;
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
 

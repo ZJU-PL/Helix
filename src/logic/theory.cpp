@@ -1004,7 +1004,7 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
         if ((name == smtlib::ROTATE_LEFT || name == smtlib::ROTATE_RIGHT) && indices.size() == 1 && param_sorts.size() == 1 && param_sorts[0]->is_bitvec_sort()) {
             return make_fun_symbol(name, indices, param_sorts, param_sorts[0], {}, nullptr, FunctionSymbol::INTERNAL);
         }
-        if ((name == smtlib::INT_TO_BV || name == smtlib::NAT2BV) && indices.size() == 1 && param_sorts.size() == 1 && param_sorts[0]->is_int_sort()) {
+        if ((name == smtlib::INT_TO_BV || name == smtlib::NAT2BV || name == "int2bv") && indices.size() == 1 && param_sorts.size() == 1 && param_sorts[0]->is_int_sort()) {
             uint32_t w = static_cast<uint32_t>(std::stoul(std::string(indices[0])));
             return make_fun_symbol(name, indices, param_sorts, get_bitvec_sort(w), {}, nullptr, FunctionSymbol::INTERNAL);
         }
@@ -1290,7 +1290,8 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
             }
             return make_fun_symbol(name, {}, param_sorts, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
         }
-        if ((name == smtlib::BV2NAT || name == smtlib::UBV_TO_INT || name == smtlib::SBV_TO_INT) &&
+        if ((name == smtlib::BV2NAT || name == smtlib::UBV_TO_INT || name == smtlib::SBV_TO_INT ||
+             name == "bv2int") &&
             param_sorts.size() == 1 && param_sorts[0]->is_bitvec_sort()) {
             if (!int_sort_) {
                 SortSymbol* int_sym = declare_internal_sort(smtlib::INT, 0,
@@ -1421,7 +1422,7 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
                 }
             }
         }
-        // 10. Parametric datatype selector (explicitly typed by its datatype argument sort)
+        // 10. Parametric datatype selector, legacy is-Ctor tester, and _size function
         if (param_sorts.size() == 1 && param_sorts[0]->is_datatype_sort()) {
             Sort* rs = param_sorts[0]->real_sort();
             SortSymbol* dsym = rs->symbol();
@@ -1432,6 +1433,23 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
                         return instantiate_dt_selector(dsym, ci, si, rs->args());
                     }
                 }
+            }
+            if (name.starts_with("is-") && name.size() > 3) {
+                std::string_view cname = name.substr(3);
+                for (size_t ci = 0; ci < ctors.size(); ++ci) {
+                    if (ctors[ci].name == cname) {
+                        return instantiate_dt_tester(dsym, ctors[ci].name, rs);
+                    }
+                }
+            }
+            if (name == "_size") {
+                if (!int_sort_) {
+                    SortSymbol* int_sym = declare_internal_sort(smtlib::INT, 0,
+                        SortSymbol::FLAG_INTERNAL | SortSymbol::FLAG_NUMERIC | SortSymbol::FLAG_INFINITE);
+                    int_sort_ = get_sort(int_sym, {}, {});
+                }
+                return make_fun_symbol(name, {}, param_sorts, int_sort_, {}, nullptr,
+                                       FunctionSymbol::INTERNAL | FunctionSymbol::UNINTERPRETEDINTERNAL);
             }
         }
         // 10b. Parametric datatype constructor resolved by unifying argument sorts
@@ -1721,6 +1739,11 @@ Term* Theory::term(std::string_view name, std::span<const std::string_view> indi
     }
     if ((fs->is_chainable() || fs->is_pairwise()) && args.size() >= 2) {
         return term(fs, args);
+    }
+    if (args.size() == 1 &&
+        ((name == smtlib::PLUS && args[0]->sort()->is_numeric_sort()) ||
+         ((name == smtlib::AND || name == smtlib::OR) && args[0]->sort()->is_bool_sort()))) {
+        return args[0];
     }
     if (args.size() != fs->num_params()) {
         throw SMTLIBException("Wrong number of arguments for function " + std::string(name) +
@@ -2800,7 +2823,8 @@ void Theory::validate_term_for_logic(Term* root) const {
                        fname == smtlib::ROTATE_RIGHT || fname == smtlib::BVCOMP ||
                        fname == smtlib::BVNEGO || fname == smtlib::UBV_TO_INT ||
                        fname == smtlib::SBV_TO_INT || fname == smtlib::INT_TO_BV ||
-                       fname == smtlib::NAT2BV || fname == smtlib::BV2NAT) {
+                       fname == smtlib::NAT2BV || fname == smtlib::BV2NAT ||
+                       fname == "int2bv" || fname == "bv2int") {
                 if (!l.is_bit_vector() && !l.is_floating_point()) {
                     throw SMTLIBException("BitVec operator '" + std::string(fname) +
                                           "' is not allowed in logic " + l.name());

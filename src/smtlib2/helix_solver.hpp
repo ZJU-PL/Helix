@@ -32,6 +32,7 @@
 namespace helix {
 
 namespace opt { class OptContext; }
+namespace chc { class ChcSolver; }
 
 class HelixSolver : public Script {
 public:
@@ -70,6 +71,7 @@ public:
     bool has_objectives() const noexcept override;
     opt::OptContext* opt_context() const noexcept { return opt_ctx_.get(); }
     void ensure_opt_ctx();
+    chc::ChcSolver* chc_solver() const noexcept { return chc_solver_.get(); }
     // Initial-value (phase) hint for the next check-sat calls: `var` is Bool-sorted (preferred
     // polarity) or a theory term (preferred equality atom `var = value`). Hints are search guidance
     // only and never change satisfiability.
@@ -162,6 +164,7 @@ private:
         uint32_t time_core_preproc = StatsRegistry::INVALID_ID;
         uint32_t time_clausify = StatsRegistry::INVALID_ID;
         uint32_t time_solve = StatsRegistry::INVALID_ID;
+        uint32_t time_chc = StatsRegistry::INVALID_ID;
         uint32_t time_proof_check = StatsRegistry::INVALID_ID;
         uint32_t time_model_check = StatsRegistry::INVALID_ID;
         // States
@@ -175,6 +178,7 @@ private:
         uint32_t st_core_preproc = StatsRegistry::INVALID_ID;
         uint32_t st_clausify = StatsRegistry::INVALID_ID;
         uint32_t st_cdcl_t = StatsRegistry::INVALID_ID;
+        uint32_t st_chc = StatsRegistry::INVALID_ID;
         uint32_t st_proof_check = StatsRegistry::INVALID_ID;
         uint32_t st_model_check = StatsRegistry::INVALID_ID;
         uint32_t st_done = StatsRegistry::INVALID_ID;
@@ -190,7 +194,9 @@ private:
     void ensure_model_built();
     bool can_use_fast_bv() const;
     bool can_use_core_preproc() const;
+    bool can_use_chc() const;
     void replay_bv_deferred_to_clausifier();
+    void replay_chc_deferred_to_clausifier();
     void flush_core_deferred(bool apply_preproc);
     void clone_declarations_to(HelixSolver& checker);
     bool verify_interpolants(std::span<Term* const> partition,
@@ -226,10 +232,12 @@ private:
     std::unique_ptr<mcsat::HelixMcsatBridge> mcsat_bridge_;
 #endif
     std::unique_ptr<opt::OptContext> opt_ctx_;
+    std::unique_ptr<chc::ChcSolver> chc_solver_;
     std::unique_ptr<ModelBuilder> model_;
     OnClauseCallback on_clause_cb_;
 
     bool bv_deferred_ = false;
+    bool chc_deferred_ = false;
     bool core_deferred_ = false;
     bool core_preproc_applied_ = false;
     std::vector<std::pair<Term*, Term*>> core_elim_defs_;
@@ -249,6 +257,7 @@ private:
     bool opt_model_active_ = false;
     bool opt_unsat_core_active_ = false;
     bool opt_unsat_assump_active_ = false;
+    bool chc_model_active_ = false;
     bool model_valid_ = false;
     LBool last_result_ = LBool::UNKNOWN;
     ReasonUnknown reason_unknown_ = ReasonUnknown::NONE;

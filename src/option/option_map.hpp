@@ -169,6 +169,18 @@ public:
     const std::string& opt_solution_prefix() const noexcept { return opt_solution_prefix_; }
     bool opt_incremental() const noexcept { return opt_incremental_; }
 
+    // CHC (Constrained Horn Clause) solver options
+    const std::string& chc_engine() const noexcept { return chc_engine_; }
+    bool chc_preprocess() const noexcept { return chc_preprocess_; }
+    bool chc_template_interp() const noexcept { return chc_template_interp_; }
+    const std::string& chc_bv_encoding() const noexcept { return chc_bv_encoding_; }
+    bool chc_verify_solution() const noexcept { return chc_verify_solution_; }
+    int64_t chc_max_iterations() const noexcept { return chc_max_iterations_; }
+    int64_t chc_symex_max_depth() const noexcept { return chc_symex_max_depth_; }
+    int64_t chc_symex_timeout_ms() const noexcept { return chc_symex_timeout_ms_; }
+    bool chc_array_split() const noexcept { return chc_array_split_; }
+    bool chc_adt_expand() const noexcept { return chc_adt_expand_; }
+
     LogProxy& logger() noexcept { return logger_; }
 
 private:
@@ -260,6 +272,16 @@ private:
     bool opt_dump_benchmarks_ = false;
     std::string opt_solution_prefix_;
     bool opt_incremental_ = false;
+    std::string chc_engine_ = "auto";
+    bool chc_preprocess_ = true;
+    bool chc_template_interp_ = true;
+    std::string chc_bv_encoding_ = "auto";
+    bool chc_verify_solution_ = true;
+    int64_t chc_max_iterations_ = 0;
+    int64_t chc_symex_max_depth_ = 16;
+    int64_t chc_symex_timeout_ms_ = 500;
+    bool chc_array_split_ = true;
+    bool chc_adt_expand_ = true;
 };
 
 } // namespace helix

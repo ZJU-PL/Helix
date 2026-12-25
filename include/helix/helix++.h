@@ -69,6 +69,7 @@ class parameter;
 class stats;
 class solver;
 class optimize;
+class fixedpoint;
 class goal;
 class apply_result;
 class tactic;
@@ -1840,6 +1841,162 @@ public:
     optimize translate(context& target) const { return optimize(*this, translate_tag{}, target); }
 
     friend std::ostream& operator<<(std::ostream& out, const optimize& o) { return out << o.to_string(); }
+};
+
+class fixedpoint : public object {
+    Helix_fixedpoint fp_ = nullptr;
+    void init(Helix_fixedpoint fp) {
+        fp_ = fp;
+        if (fp_) Helix_fixedpoint_inc_ref(ctx(), fp_);
+    }
+public:
+    explicit fixedpoint(context& c) : object(c) {
+        init(Helix_mk_fixedpoint(c));
+        check_error();
+    }
+    fixedpoint(const fixedpoint& o) : object(o) { init(o.fp_); }
+    fixedpoint(context& c, Helix_fixedpoint fp) : object(c) { init(fp); }
+    ~fixedpoint() override { if (fp_) Helix_fixedpoint_dec_ref(ctx(), fp_); }
+    fixedpoint& operator=(const fixedpoint& o) {
+        if (this != &o) {
+            if (o.fp_) Helix_fixedpoint_inc_ref(o.ctx(), o.fp_);
+            if (fp_) Helix_fixedpoint_dec_ref(ctx(), fp_);
+            ctx_ = o.ctx_;
+            fp_ = o.fp_;
+        }
+        return *this;
+    }
+    operator Helix_fixedpoint() const noexcept { return fp_; }
+
+    void set(const params& p) { Helix_fixedpoint_set_params(ctx(), fp_, p); check_error(); }
+    void push() { Helix_fixedpoint_push(ctx(), fp_); check_error(); }
+    void pop() { Helix_fixedpoint_pop(ctx(), fp_); check_error(); }
+
+    void register_relation(const func_decl& f) {
+        Helix_fixedpoint_register_relation(ctx(), fp_, f);
+        check_error();
+    }
+    void add_rule(const expr& rule, const symbol& name) {
+        Helix_fixedpoint_add_rule(ctx(), fp_, rule, name);
+        check_error();
+    }
+    void add_rule(const expr& rule, const char* name = nullptr) {
+        Helix_symbol sym = name ? Helix_mk_string_symbol(ctx(), name) : nullptr;
+        Helix_fixedpoint_add_rule(ctx(), fp_, rule, sym);
+        check_error();
+    }
+    void update_rule(const expr& rule, const symbol& name) {
+        Helix_fixedpoint_update_rule(ctx(), fp_, rule, name);
+        check_error();
+    }
+    void update_rule(const expr& rule, const char* name) {
+        Helix_symbol sym = name ? Helix_mk_string_symbol(ctx(), name) : nullptr;
+        Helix_fixedpoint_update_rule(ctx(), fp_, rule, sym);
+        check_error();
+    }
+    void add_fact(const func_decl& r, unsigned num_args, unsigned args[]) {
+        Helix_fixedpoint_add_fact(ctx(), fp_, r, num_args, args);
+        check_error();
+    }
+    void add_fact(const func_decl& r, const expr_vector& args) {
+        std::vector<Helix_ast> raw;
+        raw.reserve(args.size());
+        for (unsigned i = 0; i < args.size(); ++i) raw.push_back(args[i]);
+        Helix_fixedpoint_add_fact_ast(ctx(), fp_, r, static_cast<unsigned>(raw.size()), raw.data());
+        check_error();
+    }
+    void add(const expr& axiom) {
+        Helix_fixedpoint_assert(ctx(), fp_, axiom);
+        check_error();
+    }
+    void add_cover(int level, const func_decl& pred, const expr& prop) {
+        Helix_fixedpoint_add_cover(ctx(), fp_, level, pred, prop);
+        check_error();
+    }
+    unsigned get_num_levels(const func_decl& pred) const {
+        unsigned r = Helix_fixedpoint_get_num_levels(ctx(), fp_, pred);
+        check_error();
+        return r;
+    }
+    expr get_cover_delta(int level, const func_decl& pred) const {
+        Helix_ast raw = Helix_fixedpoint_get_cover_delta(ctx(), fp_, level, pred);
+        check_error();
+        return expr(ctx(), raw);
+    }
+    check_result query(const expr& q) {
+        Helix_lbool r = Helix_fixedpoint_query(ctx(), fp_, q);
+        check_error();
+        return to_check_result(r);
+    }
+    check_result query(const func_decl_vector& rels) {
+        std::vector<Helix_func_decl> raw;
+        raw.reserve(rels.size());
+        for (unsigned i = 0; i < rels.size(); ++i) raw.push_back(rels[i]);
+        Helix_lbool r = Helix_fixedpoint_query_relations(ctx(), fp_, static_cast<unsigned>(raw.size()), raw.data());
+        check_error();
+        return to_check_result(r);
+    }
+    expr get_answer() const {
+        Helix_ast raw = Helix_fixedpoint_get_answer(ctx(), fp_);
+        check_error();
+        return expr(ctx(), raw);
+    }
+    std::string reason_unknown() const {
+        std::string r = Helix_fixedpoint_get_reason_unknown(ctx(), fp_);
+        check_error();
+        return r;
+    }
+    expr_vector rules() const {
+        Helix_ast_vector raw = Helix_fixedpoint_get_rules(ctx(), fp_);
+        check_error();
+        return expr_vector(ctx(), raw);
+    }
+    expr_vector assertions() const {
+        Helix_ast_vector raw = Helix_fixedpoint_get_assertions(ctx(), fp_);
+        check_error();
+        return expr_vector(ctx(), raw);
+    }
+    stats statistics() const {
+        Helix_stats raw = Helix_fixedpoint_get_statistics(ctx(), fp_);
+        check_error();
+        return stats(ctx(), raw);
+    }
+    param_descrs get_param_descrs() const {
+        Helix_param_descrs raw = Helix_fixedpoint_get_param_descrs(ctx(), fp_);
+        check_error();
+        return param_descrs(ctx(), raw);
+    }
+    std::string get_help() const {
+        std::string r = Helix_fixedpoint_get_help(ctx(), fp_);
+        check_error();
+        return r;
+    }
+    std::string help() const { return get_help(); }
+    expr_vector from_string(const char* s) {
+        Helix_ast_vector raw = Helix_fixedpoint_from_string(ctx(), fp_, s);
+        check_error();
+        return expr_vector(ctx(), raw);
+    }
+    expr_vector from_file(const char* f) {
+        Helix_ast_vector raw = Helix_fixedpoint_from_file(ctx(), fp_, f);
+        check_error();
+        return expr_vector(ctx(), raw);
+    }
+    std::string to_string() const {
+        std::string r = Helix_fixedpoint_to_string(ctx(), fp_, 0, nullptr);
+        check_error();
+        return r;
+    }
+    std::string to_string(const expr_vector& queries) const {
+        std::vector<Helix_ast> raw;
+        raw.reserve(queries.size());
+        for (unsigned i = 0; i < queries.size(); ++i) raw.push_back(queries[i]);
+        std::string r = Helix_fixedpoint_to_string(ctx(), fp_, static_cast<unsigned>(raw.size()), raw.data());
+        check_error();
+        return r;
+    }
+
+    friend std::ostream& operator<<(std::ostream& out, const fixedpoint& fp) { return out << fp.to_string(); }
 };
 
 class goal : public object {

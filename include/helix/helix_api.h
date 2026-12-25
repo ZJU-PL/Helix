@@ -64,6 +64,7 @@ HELIX_DEFINE_TYPE(Helix_tactic);
 HELIX_DEFINE_TYPE(Helix_probe);
 HELIX_DEFINE_TYPE(Helix_apply_result);
 HELIX_DEFINE_TYPE(Helix_optimize);
+HELIX_DEFINE_TYPE(Helix_fixedpoint);
 
 typedef const char* Helix_string;
 typedef const char* Helix_char_ptr;
@@ -1114,6 +1115,54 @@ HELIX_API void Helix_optimize_register_model_eh(Helix_context c, Helix_optimize 
                                                 Helix_model m, void* ctx,
                                                 Helix_model_eh model_eh);
 HELIX_API Helix_model Helix_optimize_get_box_model(Helix_context c, Helix_optimize o, unsigned idx);
+
+/* =========================================================================
+ * Fixedpoint / Constrained Horn Clause (CHC) API
+ * ========================================================================= */
+
+HELIX_API Helix_fixedpoint Helix_mk_fixedpoint(Helix_context c);
+HELIX_API void Helix_fixedpoint_inc_ref(Helix_context c, Helix_fixedpoint d);
+HELIX_API void Helix_fixedpoint_dec_ref(Helix_context c, Helix_fixedpoint d);
+HELIX_API void Helix_fixedpoint_add_rule(Helix_context c, Helix_fixedpoint d,
+                                         Helix_ast rule, Helix_symbol name);
+HELIX_API void Helix_fixedpoint_add_fact(Helix_context c, Helix_fixedpoint d,
+                                         Helix_func_decl r,
+                                         unsigned num_args, unsigned args[]);
+HELIX_API void Helix_fixedpoint_add_fact_ast(Helix_context c, Helix_fixedpoint d,
+                                             Helix_func_decl r,
+                                             unsigned num_args, Helix_ast const args[]);
+HELIX_API void Helix_fixedpoint_assert(Helix_context c, Helix_fixedpoint d, Helix_ast axiom);
+HELIX_API void Helix_fixedpoint_register_relation(Helix_context c, Helix_fixedpoint d,
+                                                  Helix_func_decl f);
+HELIX_API Helix_lbool Helix_fixedpoint_query(Helix_context c, Helix_fixedpoint d,
+                                             Helix_ast query);
+HELIX_API Helix_lbool Helix_fixedpoint_query_relations(Helix_context c, Helix_fixedpoint d,
+                                                       unsigned num_relations,
+                                                       Helix_func_decl const relations[]);
+HELIX_API Helix_ast Helix_fixedpoint_get_answer(Helix_context c, Helix_fixedpoint d);
+HELIX_API Helix_string Helix_fixedpoint_get_reason_unknown(Helix_context c, Helix_fixedpoint d);
+HELIX_API void Helix_fixedpoint_update_rule(Helix_context c, Helix_fixedpoint d,
+                                            Helix_ast a, Helix_symbol name);
+HELIX_API unsigned Helix_fixedpoint_get_num_levels(Helix_context c, Helix_fixedpoint d,
+                                                   Helix_func_decl pred);
+HELIX_API Helix_ast Helix_fixedpoint_get_cover_delta(Helix_context c, Helix_fixedpoint d,
+                                                     int level, Helix_func_decl pred);
+HELIX_API void Helix_fixedpoint_add_cover(Helix_context c, Helix_fixedpoint d,
+                                          int level, Helix_func_decl pred, Helix_ast property);
+HELIX_API Helix_ast_vector Helix_fixedpoint_get_rules(Helix_context c, Helix_fixedpoint d);
+HELIX_API Helix_ast_vector Helix_fixedpoint_get_assertions(Helix_context c, Helix_fixedpoint d);
+HELIX_API void Helix_fixedpoint_set_params(Helix_context c, Helix_fixedpoint d, Helix_params p);
+HELIX_API Helix_param_descrs Helix_fixedpoint_get_param_descrs(Helix_context c, Helix_fixedpoint d);
+HELIX_API Helix_string Helix_fixedpoint_get_help(Helix_context c, Helix_fixedpoint d);
+HELIX_API Helix_stats Helix_fixedpoint_get_statistics(Helix_context c, Helix_fixedpoint d);
+HELIX_API Helix_string Helix_fixedpoint_to_string(Helix_context c, Helix_fixedpoint d,
+                                                  unsigned num_queries, Helix_ast queries[]);
+HELIX_API Helix_ast_vector Helix_fixedpoint_from_string(Helix_context c, Helix_fixedpoint d,
+                                                        Helix_string s);
+HELIX_API Helix_ast_vector Helix_fixedpoint_from_file(Helix_context c, Helix_fixedpoint d,
+                                                      Helix_string s);
+HELIX_API void Helix_fixedpoint_push(Helix_context c, Helix_fixedpoint d);
+HELIX_API void Helix_fixedpoint_pop(Helix_context c, Helix_fixedpoint d);
 
 #ifdef __cplusplus
 }

@@ -121,3 +121,7 @@ class ApplyResultObj(_OpaqueHandle):
 
 class OptimizeObj(_OpaqueHandle):
     pass
+
+
+class FixedpointObj(_OpaqueHandle):
+    pass

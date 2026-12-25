@@ -471,7 +471,7 @@ Term* BvToIntUtils::to_uint(Term* bv) {
         auto* app = bv->as_app();
         std::string_view fn = app->function()->name();
         auto ps = app->parameters();
-        if (fn == smtlib::INT_TO_BV || fn == smtlib::NAT2BV) {
+        if (fn == smtlib::INT_TO_BV || fn == smtlib::NAT2BV || fn == "int2bv") {
             res = mod_pow2(lower_term(ps[0]), w);
         } else if (fn == smtlib::BVADD) {
             BigInt mod = BigInt::pow2(w);
@@ -908,7 +908,7 @@ Term* BvToIntUtils::lower_term(Term* t) {
     Sort* i2[2] = {int_sort_, int_sort_};
 
     if (fn == smtlib::BV2NAT || fn == smtlib::UBV_TO_INT) return to_uint(ps[0]);
-    if (fn == smtlib::SBV_TO_INT) return to_sint(ps[0]);
+    if (fn == smtlib::SBV_TO_INT || fn == "bv2int") return to_sint(ps[0]);
     if (fn == smtlib::BVULT) return th_.term(th_.get_function(smtlib::LT, i2), to_uint(ps[0]), to_uint(ps[1]));
     if (fn == smtlib::BVULE) return th_.term(th_.get_function(smtlib::LEQ, i2), to_uint(ps[0]), to_uint(ps[1]));
     if (fn == smtlib::BVUGT) return th_.term(th_.get_function(smtlib::GT, i2), to_uint(ps[0]), to_uint(ps[1]));

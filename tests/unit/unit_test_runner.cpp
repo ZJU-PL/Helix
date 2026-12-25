@@ -13,6 +13,7 @@ int run_parser_tests();
 int run_infra_tests();
 int run_opt_tests();
 int run_mcsat_tests();
+int run_chc_tests();
 
 namespace {
 
@@ -34,6 +35,7 @@ constexpr TestSuite kSuites[] = {
     {"infra",         run_infra_tests},
     {"opt",           run_opt_tests},
     {"mcsat",         run_mcsat_tests},
+    {"chc",           run_chc_tests},
 };
 
 void print_suites(std::ostream& out) {

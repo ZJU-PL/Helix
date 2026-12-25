@@ -79,6 +79,20 @@ add_library(helix_core STATIC
     opt/optsmt.cpp
     opt/opt_context.cpp
     opt/opt_parse.cpp
+    # chc (Constrained Horn Clauses: CEGAR, Tree/Template Interp, BV Encoding, Spacer-PDR)
+    chc/chc_clause.cpp
+    chc/chc_parser.cpp
+    chc/chc_verifier.cpp
+    chc/chc_preprocessor.cpp
+    chc/chc_symex.cpp
+    chc/chc_pred_store.cpp
+    chc/chc_tree_interp.cpp
+    chc/chc_abstraction.cpp
+    chc/chc_template_interp.cpp
+    chc/chc_cegar.cpp
+    chc/chc_bv_encoding.cpp
+    chc/chc_spacer.cpp
+    chc/chc_solver.cpp
     # proof
     proof/resolute_rules.cpp
     proof/proof_tracker.cpp
@@ -243,6 +257,7 @@ set(HELIX_API_SOURCES
     api/api_ext.cpp
     api/api_tactic.cpp
     api/api_opt.cpp
+    api/api_fixedpoint.cpp
     util/library_info.cpp
 )
 

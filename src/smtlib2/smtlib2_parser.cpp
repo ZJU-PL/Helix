@@ -876,6 +876,13 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                     }
                     std::vector<DataTypeConstructor> ctors;
                     while (lex.peek().kind != TokKind::RParen) {
+                        if (lex.peek().kind == TokKind::Symbol) {
+                            // Accept legacy SMT-LIB 2.0 unparenthesized nullary constructor
+                            DataTypeConstructor dc;
+                            dc.name = script_.theory().intern_string(expect_symbol_view(lex, "constructor name"));
+                            ctors.push_back(std::move(dc));
+                            continue;
+                        }
                         expect(lex, TokKind::LParen, "'('");
                         DataTypeConstructor dc;
                         dc.name = script_.theory().intern_string(expect_symbol_view(lex, "constructor name"));
@@ -971,6 +978,13 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                     }
                     std::vector<DataTypeConstructor> ctors;
                     while (lex.peek().kind != TokKind::RParen) {
+                        if (lex.peek().kind == TokKind::Symbol) {
+                            // Accept legacy SMT-LIB 2.0 unparenthesized nullary constructor
+                            DataTypeConstructor dc;
+                            dc.name = script_.theory().intern_string(expect_symbol_view(lex, "constructor name"));
+                            ctors.push_back(std::move(dc));
+                            continue;
+                        }
                         expect(lex, TokKind::LParen, "'('");
                         DataTypeConstructor dc;
                         dc.name = script_.theory().intern_string(expect_symbol_view(lex, "constructor name"));

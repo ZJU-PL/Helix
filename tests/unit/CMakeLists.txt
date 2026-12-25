@@ -12,6 +12,7 @@ add_executable(helix_unit_tests
     test_infra.cpp
     test_opt.cpp
     test_mcsat.cpp
+    test_chc.cpp
 )
 target_link_libraries(helix_unit_tests PRIVATE Helix::core Helix::warnings)
 if(HELIX_IPO_ENABLED)
@@ -31,6 +32,7 @@ foreach(suite IN ITEMS
     infra
     opt
     mcsat
+    chc
 )
     add_test(NAME "helix.${suite}" COMMAND helix_unit_tests "${suite}")
     set_tests_properties("helix.${suite}" PROPERTIES LABELS "unit")

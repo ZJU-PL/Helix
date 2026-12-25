@@ -96,6 +96,8 @@ optimize_ref::~optimize_ref() {
     if (on_model_target) ctx().release(on_model_target);
 }
 
+fixedpoint_ref::~fixedpoint_ref() = default;
+
 // =========================================================================
 // Memoized Translator between two Theory arenas
 // =========================================================================
@@ -192,7 +194,7 @@ FunctionSymbol* translator::translate_fun(FunctionSymbol* f) {
         res = dst_.get_function_with_result(f->name(), f->indices(), ret, ps);
     } else if (!f->is_intern()) {
         res = dst_.lookup_declared_fun(f->name());
-        if (!res) {
+        if (!res || !res->matches_signature(f->name(), f->indices(), ps, ret)) {
             if (f->is_defined()) {
                 std::vector<TermVariable*> dvars;
                 dvars.reserve(f->definition_vars().size());
@@ -203,8 +205,10 @@ FunctionSymbol* translator::translate_fun(FunctionSymbol* f) {
                 }
                 Term* body = translate_term(f->definition());
                 res = dst_.define_fun(f->name(), dvars, ret, body);
-            } else {
+            } else if (!res) {
                 res = dst_.declare_fun(f->name(), ps, ret);
+            } else {
+                res = dst_.get_or_create_instantiated_fun(f->name(), f->indices(), ps, ret, f->flags());
             }
         }
     } else if (f->is_uninterpreted_internal()) {

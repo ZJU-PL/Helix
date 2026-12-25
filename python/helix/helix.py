@@ -5775,3 +5775,201 @@ class Optimize(HelixPPObject):
     def translate(self, target):
         _hx_assert(isinstance(target, Context), "Context expected")
         return Optimize(Helix_optimize_translate(self.ctx.ref(), self.optimize, target.ref()), target)
+
+
+class Fixedpoint(HelixPPObject):
+    """Constrained Horn Clause (CHC) / Fixedpoint solver supporting CEGAR, Symex, and Spacer-PDR."""
+
+    def __init__(self, fixedpoint=None, ctx=None):
+        self.ctx = _get_ctx(ctx)
+        self.fixedpoint = None
+        self.vars = []
+        self.fixedpoint = Helix_mk_fixedpoint(self.ctx.ref()) if fixedpoint is None else fixedpoint
+        Helix_fixedpoint_inc_ref(self.ctx.ref(), self.fixedpoint)
+
+    def __del__(self):
+        ctx = getattr(self, "ctx", None)
+        fp = getattr(self, "fixedpoint", None)
+        if (
+            ctx is not None
+            and ctx.ref() is not None
+            and fp is not None
+            and Helix_fixedpoint_dec_ref is not None
+        ):
+            Helix_fixedpoint_dec_ref(ctx.ref(), fp)
+            self.fixedpoint = None
+
+    def __enter__(self):
+        self.push()
+        return self
+
+    def __exit__(self, *exc_info):
+        self.pop()
+
+    def set(self, *args, **keys):
+        """Set fixedpoint parameters (e.g. `engine='cegar'`, `engine='spacer'`, `timeout=5000`)."""
+        p = args2params(args, keys, self.ctx)
+        Helix_fixedpoint_set_params(self.ctx.ref(), self.fixedpoint, p.params)
+
+    def help(self):
+        print(Helix_fixedpoint_get_help(self.ctx.ref(), self.fixedpoint))
+
+    def param_descrs(self):
+        return ParamDescrsRef(Helix_fixedpoint_get_param_descrs(self.ctx.ref(), self.fixedpoint), self.ctx)
+
+    def push(self):
+        Helix_fixedpoint_push(self.ctx.ref(), self.fixedpoint)
+
+    def pop(self):
+        Helix_fixedpoint_pop(self.ctx.ref(), self.fixedpoint)
+
+    def register_relation(self, *relations):
+        """Register uninterpreted Boolean predicates as Horn relations."""
+        relations = _get_args(relations)
+        for f in relations:
+            if isinstance(f, ExprRef) and is_app(f) and f.num_args() == 0:
+                f = f.decl()
+            _hx_assert(isinstance(f, FuncDeclRef), "Function declaration expected")
+            Helix_fixedpoint_register_relation(self.ctx.ref(), self.fixedpoint, f.ast)
+
+    def declare_var(self, *vars):
+        """Declare constants as implicitly universally quantified variables in rules and existentially in queries."""
+        vars = _get_args(vars)
+        for v in vars:
+            _hx_assert(isinstance(v, ExprRef), "Helix expression expected")
+            if not any(v.eq(existing) for existing in self.vars):
+                self.vars.append(v)
+
+    def abstract(self, f, is_forall=True):
+        if not self.vars:
+            return f
+        return ForAll(self.vars, f) if is_forall else Exists(self.vars, f)
+
+    def add_rule(self, head, body=None, name=None):
+        """Add a Horn rule `body => head` (or fact `head` if `body` is None)."""
+        bs = BoolSort(self.ctx)
+        h = bs.cast(head)
+        if body is None:
+            r = h
+        elif isinstance(body, (list, tuple)):
+            b = And(*[bs.cast(x) for x in body]) if len(body) > 0 else BoolVal(True, self.ctx)
+            r = Implies(b, h)
+        else:
+            r = Implies(bs.cast(body), h)
+        if self.vars and not (is_quantifier(r) and r.is_forall()):
+            r = ForAll(self.vars, r)
+        sym = to_symbol(name, self.ctx) if name is not None else None
+        Helix_fixedpoint_add_rule(self.ctx.ref(), self.fixedpoint, r.as_ast(), sym)
+
+    def rule(self, head, body=None, name=None):
+        self.add_rule(head, body=body, name=name)
+
+    def update_rule(self, head, body, name):
+        bs = BoolSort(self.ctx)
+        h = bs.cast(head)
+        if body is None:
+            r = h
+        elif isinstance(body, (list, tuple)):
+            b = And(*[bs.cast(x) for x in body]) if len(body) > 0 else BoolVal(True, self.ctx)
+            r = Implies(b, h)
+        else:
+            r = Implies(bs.cast(body), h)
+        if self.vars and not (is_quantifier(r) and r.is_forall()):
+            r = ForAll(self.vars, r)
+        sym = to_symbol(name, self.ctx) if name is not None else None
+        Helix_fixedpoint_update_rule(self.ctx.ref(), self.fixedpoint, r.as_ast(), sym)
+
+    def fact(self, head, name=None):
+        """Add a Horn fact (either a relation application `P(0, 1)` or `(P, [args])`)."""
+        if isinstance(head, tuple) and len(head) == 2 and isinstance(head[0], FuncDeclRef):
+            self.add_fact(head[0], head[1])
+            return
+        self.add_rule(head, body=None, name=name)
+
+    def add_fact(self, r, *args):
+        """Add a ground fact for relation `r` with explicit arguments."""
+        args = _get_args(args)
+        _hx_assert(isinstance(r, FuncDeclRef), "Function declaration expected")
+        _hx_assert(len(args) == r.arity(), "Argument count mismatch with relation arity")
+        casted = [r.domain(i).cast(args[i]) for i in range(len(args))]
+        arr = (Ast * len(casted))(*[a.as_ast() for a in casted])
+        Helix_fixedpoint_add_fact_ast(self.ctx.ref(), self.fixedpoint, r.ast, len(casted), arr)
+
+    def assert_exprs(self, *args):
+        args = _get_args(args)
+        bs = BoolSort(self.ctx)
+        for arg in args:
+            if isinstance(arg, (Goal, AstVector)):
+                for f in arg:
+                    Helix_fixedpoint_assert(self.ctx.ref(), self.fixedpoint, f.as_ast())
+            else:
+                a = bs.cast(arg)
+                Helix_fixedpoint_assert(self.ctx.ref(), self.fixedpoint, a.as_ast())
+
+    def add(self, *args):
+        self.assert_exprs(*args)
+
+    def query(self, *query):
+        """Query derivability: returns `sat` if derivable (CEX exists), `unsat` if safe (invariant exists)."""
+        query = _get_args(query)
+        _hx_assert(len(query) >= 1, "At least one query argument expected")
+        if all(isinstance(q, FuncDeclRef) for q in query):
+            arr = (FuncDecl * len(query))(*[q.ast for q in query])
+            return CheckSatResult(Helix_fixedpoint_query_relations(self.ctx.ref(), self.fixedpoint, len(query), arr))
+        bs = BoolSort(self.ctx)
+        q = And(*[bs.cast(x) for x in query]) if len(query) > 1 else bs.cast(query[0])
+        if self.vars and not is_quantifier(q):
+            q = Exists(self.vars, q)
+        return CheckSatResult(Helix_fixedpoint_query(self.ctx.ref(), self.fixedpoint, q.as_ast()))
+
+    def query_relations(self, *relations):
+        relations = _get_args(relations)
+        arr = (FuncDecl * len(relations))(*[r.ast for r in relations])
+        return CheckSatResult(Helix_fixedpoint_query_relations(self.ctx.ref(), self.fixedpoint, len(relations), arr))
+
+    def get_answer(self):
+        return _to_expr_ref(Helix_fixedpoint_get_answer(self.ctx.ref(), self.fixedpoint), self.ctx)
+
+    def get_reason_unknown(self) -> str:
+        return Helix_fixedpoint_get_reason_unknown(self.ctx.ref(), self.fixedpoint)
+
+    def reason_unknown(self) -> str:
+        return self.get_reason_unknown()
+
+    def get_num_levels(self, pred) -> int:
+        _hx_assert(isinstance(pred, FuncDeclRef), "Function declaration expected")
+        return int(Helix_fixedpoint_get_num_levels(self.ctx.ref(), self.fixedpoint, pred.ast))
+
+    def get_cover_delta(self, level, pred):
+        _hx_assert(isinstance(pred, FuncDeclRef), "Function declaration expected")
+        return _to_expr_ref(Helix_fixedpoint_get_cover_delta(self.ctx.ref(), self.fixedpoint, int(level), pred.ast), self.ctx)
+
+    def add_cover(self, level, pred, property):
+        _hx_assert(isinstance(pred, FuncDeclRef), "Function declaration expected")
+        p = BoolSort(self.ctx).cast(property)
+        Helix_fixedpoint_add_cover(self.ctx.ref(), self.fixedpoint, int(level), pred.ast, p.as_ast())
+
+    def get_rules(self):
+        return AstVector(Helix_fixedpoint_get_rules(self.ctx.ref(), self.fixedpoint), self.ctx)
+
+    def get_assertions(self):
+        return AstVector(Helix_fixedpoint_get_assertions(self.ctx.ref(), self.fixedpoint), self.ctx)
+
+    def statistics(self):
+        return Statistics(Helix_fixedpoint_get_statistics(self.ctx.ref(), self.fixedpoint), self.ctx)
+
+    def parse_string(self, s):
+        return AstVector(Helix_fixedpoint_from_string(self.ctx.ref(), self.fixedpoint, str(s)), self.ctx)
+
+    def parse_file(self, filename):
+        return AstVector(Helix_fixedpoint_from_file(self.ctx.ref(), self.fixedpoint, str(filename)), self.ctx)
+
+    def sexpr(self, *queries) -> str:
+        queries = _get_args(queries)
+        bs = BoolSort(self.ctx)
+        qs = [bs.cast(q) for q in queries]
+        arr = (Ast * len(qs))(*[q.as_ast() for q in qs]) if qs else None
+        return Helix_fixedpoint_to_string(self.ctx.ref(), self.fixedpoint, len(qs), arr)
+
+    def __repr__(self):
+        return self.sexpr()

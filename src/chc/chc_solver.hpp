@@ -1,0 +1,169 @@
+#pragma once
+
+#include "chc/chc_clause.hpp"
+#include "option/option_map.hpp"
+#include "util/timeout.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace helix::chc {
+
+struct ChcParams {
+    std::string engine = "auto";      // "auto" | "cegar" | "symex" | "spacer" | "portfolio"
+    bool preprocess = true;
+    bool template_interp = true;
+    std::string bv_encoding = "auto"; // "auto" | "int" | "native"
+    bool verify_solution = true;
+    uint32_t max_iterations = 0;      // 0 = unlimited
+    uint32_t symex_max_depth = 16;
+    int64_t symex_timeout_ms = 500;
+    bool array_split = true;
+    bool adt_expand = true;
+    int64_t timeout_ms = 0;
+    std::string sat_solver = "auto";
+
+    static ChcParams from_option_map(const OptionMap& opts);
+};
+
+struct ChcStats {
+    uint64_t solve_calls = 0;
+    uint64_t cegar_refinements = 0;
+    uint64_t cegar_preds = 0;
+    uint64_t symex_states = 0;
+    uint64_t spacer_lemmas = 0;
+    uint64_t spacer_max_level = 0;
+    double last_time_sec = 0.0;
+};
+
+struct ChcSolveResult {
+    LBool status = LBool::UNKNOWN; // SAT = invariants exist (safe), UNSAT = counterexample exists
+    ChcSolution solution;
+    ChcCounterexample cex;
+    std::vector<std::vector<std::vector<Term*>>> spacer_frames;
+    std::string reason_unknown;
+    ChcStats stats;
+};
+
+// Unified CHC solver orchestrating preprocessing, forward symex/BMC, bottom-up CEGAR
+// (with tree & template interpolation), word-level BV encoding, and Spacer-PDR portfolio,
+// plus incremental CHC context management for Fixedpoint API and push/pop SMT-LIB2 HORN scripts.
+class ChcSolver {
+public:
+    explicit ChcSolver(Theory& th);
+
+    Theory& theory() noexcept { return th_; }
+    const Theory& theory() const noexcept { return th_; }
+
+    ChcParams& params() noexcept { return params_; }
+    const ChcParams& params() const noexcept { return params_; }
+    const ChcStats& stats() const noexcept { return stats_; }
+
+    // -----------------------------------------------------------------
+    // One-shot solving (used by HelixSolver in `(set-logic HORN)` mode)
+    // -----------------------------------------------------------------
+    ChcSolveResult solve_problem(const ChcProblem& prob,
+                                 const TimeoutHandler* timeout = nullptr);
+
+    ChcSolveResult solve_assertions(std::span<Term* const> assertions,
+                                    const TimeoutHandler* timeout = nullptr);
+
+    // Format model string from the last SAT `solve_assertions` / `solve_problem` call.
+    std::string format_last_model() const;
+    const ChcProblem* last_problem() const noexcept { return last_problem_.get(); }
+    const ChcSolution& last_solution() const noexcept { return last_solution_; }
+    const ChcCounterexample& last_cex() const noexcept { return last_cex_; }
+    LBool last_status() const noexcept { return last_status_; }
+    const std::string& last_reason_unknown() const noexcept { return last_reason_unknown_; }
+
+    // -----------------------------------------------------------------
+    // Incremental Fixedpoint / CHC Context API (push/pop, rules, queries)
+    // -----------------------------------------------------------------
+    void push();
+    void pop(uint32_t levels = 1);
+    void reset();
+
+    void register_relation(FunctionSymbol* fn);
+    void add_rule(Term* rule, std::string_view name = "");
+    void update_rule(Term* rule, std::string_view name);
+    void add_fact(FunctionSymbol* rel, std::span<Term* const> args);
+    void assert_axiom(Term* axiom);
+
+    // Z3 Fixedpoint query semantics:
+    //   Returns LBool::SAT   if `query` IS derivable (counterexample exists!)
+    //   Returns LBool::UNSAT if `query` is NOT derivable (safe; inductive invariants exist!)
+    //   Returns LBool::UNKNOWN otherwise.
+    LBool query(Term* query_expr, const TimeoutHandler* timeout = nullptr);
+    LBool query_relations(std::span<FunctionSymbol* const> rels,
+                          const TimeoutHandler* timeout = nullptr);
+
+    // After Fixedpoint `query`:
+    //   - If query returned UNSAT (safe): returns ground safety answer / invariant summary
+    //   - If query returned SAT (derivable): returns counterexample witness term
+    Term* get_answer() const;
+
+    // Cover / frame inspection (Z3 Fixedpoint parity):
+    //   level < 0 => inductive invariant (infinity level) for `pred`.
+    //   level >= 0 => frame `level` lemmas for `pred` (when available).
+    uint32_t get_num_levels(FunctionSymbol* pred) const;
+    Term* get_cover_delta(int level, FunctionSymbol* pred) const;
+    void add_cover(int level, FunctionSymbol* pred, Term* property,
+                   std::vector<TermVariable*> formal_vars = {});
+
+    std::vector<Term*> get_rules() const;
+    std::vector<Term*> get_assertions() const;
+    std::string to_string(std::span<Term* const> queries = {}) const;
+
+private:
+    ChcSolveResult solve_core_non_bv(
+        const ChcProblem& prob,
+        const std::unordered_map<uint32_t, std::vector<Term*>>& seed_preds,
+        const std::unordered_map<uint32_t, std::vector<Term*>>& spacer_covers,
+        const TimeoutHandler* timeout);
+
+    Theory& th_;
+    ChcParams params_;
+    ChcStats stats_;
+
+    // Last one-shot or query result state
+    std::unique_ptr<ChcProblem> last_problem_;
+    LBool last_status_ = LBool::UNKNOWN; // CHC polarity (SAT=safe, UNSAT=cex)
+    ChcSolution last_solution_;
+    ChcCounterexample last_cex_;
+    std::vector<std::vector<std::vector<Term*>>> last_frames_;
+    std::string last_reason_unknown_;
+    bool last_was_fp_query_ = false;
+    LBool last_fp_result_ = LBool::UNKNOWN; // Fixedpoint polarity (SAT=derivable, UNSAT=safe)
+
+    // Incremental Fixedpoint state (scoped with push/pop)
+    struct RuleEntry {
+        Term* term = nullptr;
+        std::string name;
+    };
+    struct CoverEntry {
+        FunctionSymbol* pred = nullptr;
+        int level = -1;
+        Term* property = nullptr;
+        std::vector<TermVariable*> formal_vars;
+    };
+    std::vector<FunctionSymbol*> reg_rels_order_;
+    std::unordered_set<FunctionSymbol*> reg_rels_;
+    std::vector<RuleEntry> fp_rules_;
+    std::vector<Term*> fp_axioms_;
+    std::vector<CoverEntry> fp_covers_;
+
+    struct ScopeMark {
+        size_t rels_size = 0;
+        size_t rules_size = 0;
+        size_t axioms_size = 0;
+        size_t covers_size = 0;
+    };
+    std::vector<ScopeMark> scope_marks_;
+};
+
+} // namespace helix::chc

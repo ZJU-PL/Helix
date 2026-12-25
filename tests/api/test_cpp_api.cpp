@@ -724,6 +724,127 @@ static void test_mcsat_cpp_api() {
 #endif
 }
 
+static void test_fixedpoint_cpp_api() {
+    helix::context c;
+
+    // 1. Safe counting loop + cover_delta verification + incremental push/pop
+    {
+        helix::fixedpoint fp(c);
+        helix::sort is = c.int_sort();
+        helix::func_decl Inv = c.function("Inv", is, c.bool_sort());
+        fp.register_relation(Inv);
+
+        helix::expr x = c.int_const("x");
+        fp.add_rule(Inv(c.int_val(0)), "init");
+        fp.add_rule(helix::forall(x, helix::implies(Inv(x) && x < 10000, Inv(x + 1))), "step");
+
+        helix::expr bad = helix::exists(x, Inv(x) && (x < 0 || x > 10000));
+        check(fp.query(bad) == helix::unsat, "cpp fp counting loop safe (unsat)");
+        helix::expr inv = fp.get_cover_delta(-1, Inv);
+        check(!inv.to_string().empty(), "cpp fp cover_delta non-empty");
+
+        // Verify cover_delta excludes -1 and includes 0
+        helix::expr_vector v0(c); v0.push_back(c.int_val(0));
+        helix::expr_vector vm1(c); vm1.push_back(c.int_val(-1));
+        helix::solver s(c);
+        s.add(inv.substitute(v0));
+        check(s.check() == helix::sat, "cpp fp cover_delta holds at 0");
+        helix::solver s2(c);
+        s2.add(inv.substitute(vm1));
+        check(s2.check() == helix::unsat, "cpp fp cover_delta rejects -1");
+
+        // Push bad fact -> SAT, pop -> UNSAT
+        fp.push();
+        helix::expr_vector bad_f(c); bad_f.push_back(c.int_val(-7));
+        fp.add_fact(Inv, bad_f);
+        check(fp.query(bad) == helix::sat, "cpp fp pushed bad fact SAT");
+        fp.pop();
+        check(fp.query(bad) == helix::unsat, "cpp fp popped back to UNSAT");
+    }
+
+    // 2. 32-bit BitVec CHC via C++ fixedpoint API
+    {
+        helix::fixedpoint fp(c);
+        helix::sort bv32 = c.bv_sort(32);
+        helix::func_decl Loop = c.function("Loop", bv32, c.bool_sort());
+        fp.register_relation(Loop);
+
+        helix::expr v = c.bv_const("v", 32);
+        fp.add_rule(Loop(c.bv_val(0, 32)));
+        fp.add_rule(helix::forall(v, helix::implies(Loop(v) && helix::ult(v, c.bv_val(50000, 32)),
+                                                    Loop(v + c.bv_val(1, 32)))));
+        helix::expr q_bad = helix::exists(v, Loop(v) && helix::ugt(v, c.bv_val(50000, 32)));
+        check(fp.query(q_bad) == helix::unsat, "cpp fp 32-bit BV counting loop safe");
+    }
+
+    // 3. from_string with both `(declare-rel)/(rule)/(query)` and Spacer engine params
+    {
+        helix::fixedpoint fp(c);
+        helix::params p(c);
+        p.set("engine", "spacer");
+        fp.set(p);
+        helix::expr_vector qs = fp.from_string(
+            "(declare-rel S (Int))\n"
+            "(declare-var k Int)\n"
+            "(rule (S 0))\n"
+            "(rule (=> (S k) (S (+ k 2))))\n"
+            "(query (and (S k) (< k 0)))\n");
+        check(qs.size() == 1, "cpp fp from_string 1 query");
+        check(fp.query(qs[0]) == helix::unsat, "cpp fp spacer safe query unsat");
+        check(fp.statistics().size() >= 4, "cpp fp statistics non-empty");
+        check(!fp.to_string().empty(), "cpp fp to_string non-empty");
+    }
+
+    // 4. Regression tests: from_file error, malformed from_string, update_rule, multi-rel query,
+    //    well-typed get_answer after Slicer, and spacer get_num_levels/get_cover_delta(1, ...)
+    {
+        helix::fixedpoint fp(c);
+        bool caught_bad = false;
+        try { (void)fp.from_string("(declare-rel Z (Int)) (rule (Z 0)"); }
+        catch (const helix::exception&) { caught_bad = true; }
+        check(caught_bad, "cpp fp malformed from_string throws helix::exception");
+
+        bool caught_file = false;
+        try { (void)fp.from_file("/nonexistent/helix_cpp_fp_missing.smt2"); }
+        catch (const helix::exception&) { caught_file = true; }
+        check(caught_file, "cpp fp missing from_file throws helix::exception");
+
+        helix::func_decl R1 = c.function("CppR1", c.int_sort(), c.bool_sort());
+        helix::func_decl R2 = c.function("CppR2", c.int_sort(), c.bool_sort());
+        fp.register_relation(R1);
+        fp.register_relation(R2);
+        fp.add_rule(R1(c.int_val(0)), "init_r");
+        helix::func_decl_vector rvec(c);
+        rvec.push_back(R1);
+        rvec.push_back(R2);
+        check(fp.query(rvec) == helix::sat, "cpp fp query(2 rels) SAT");
+        fp.update_rule(R2(c.int_val(7)), "init_r");
+        helix::func_decl_vector only_r1(c);
+        only_r1.push_back(R1);
+        check(fp.query(only_r1) == helix::unsat, "cpp fp update_rule changed R1 to unsat");
+        check(fp.query(rvec) == helix::sat, "cpp fp update_rule kept (R1|R2) sat");
+
+        // Spacer get_num_levels + get_cover_delta(1, ...) + well-typed get_answer after Slicer
+        helix::fixedpoint fp_sl(c);
+        helix::params p_ceg(c);
+        p_ceg.set("engine", "cegar");
+        fp_sl.set(p_ceg);
+        helix::sort is = c.int_sort();
+        helix::func_decl P2 = c.function("CppP2", is, is, c.bool_sort());
+        fp_sl.register_relation(P2);
+        helix::expr x = c.int_const("sx"), y = c.int_const("sy");
+        fp_sl.add_rule(P2(c.int_val(0), c.int_val(99)));
+        fp_sl.add_rule(helix::forall(x, y, helix::implies(P2(x, y) && x < 3, P2(x + 1, y))));
+        check(fp_sl.query(helix::exists(x, y, P2(x, y) && x == 2)) == helix::sat,
+              "cpp fp sliced P2 reachable SAT");
+        helix::expr ans = fp_sl.get_answer();
+        check(ans.num_args() >= 1, "cpp fp get_answer non-empty");
+        for (unsigned i = 0; i < ans.num_args(); ++i) {
+            check(ans.arg(i).num_args() == 2, "cpp fp get_answer preserves original arity 2");
+        }
+    }
+}
+
 int run_cpp_api_tests() {
     test_qf_lia_lra_and_reset();
     test_bv_abv_uf_and_multi_solver();
@@ -732,6 +853,7 @@ int run_cpp_api_tests() {
     test_multithreaded_contexts();
     test_fp_cpp_api();
     test_mcsat_cpp_api();
+    test_fixedpoint_cpp_api();
     std::cout << "All C++20 API tests passed!\n";
     return 0;
 }

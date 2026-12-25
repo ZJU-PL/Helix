@@ -54,6 +54,16 @@ public:
         return false;
     }
 
+    int64_t remaining_ms() const noexcept {
+        if (!has_timeout_) return 0;
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline_) return 1;
+        auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(deadline_ - now).count();
+        return diff > 0 ? diff : 1;
+    }
+
+    bool has_timeout() const noexcept { return has_timeout_; }
+
 private:
     bool has_timeout_ = false;
     std::atomic<bool> cancelled_{false};

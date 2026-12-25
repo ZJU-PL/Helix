@@ -938,6 +938,231 @@ static void test_fp_c_api(void) {
     Helix_del_context(ctx);
 }
 
+static void test_fixedpoint_c_api(void) {
+    Helix_context ctx = Helix_mk_context_rc(NULL);
+    Helix_set_error_handler(ctx, NULL);
+
+    Helix_fixedpoint fp = Helix_mk_fixedpoint(ctx);
+    Helix_fixedpoint_inc_ref(ctx, fp);
+    check(Helix_get_error_code(ctx) == HELIX_OK && fp != NULL, "mk_fixedpoint OK");
+
+    Helix_sort int_s = Helix_mk_int_sort(ctx);
+    Helix_sort bool_s = Helix_mk_bool_sort(ctx);
+    Helix_sort dom[1] = {int_s};
+    Helix_func_decl P = Helix_mk_func_decl(ctx, Helix_mk_string_symbol(ctx, "P"), 1, dom, bool_s);
+    Helix_inc_ref(ctx, Helix_func_decl_to_ast(ctx, P));
+    Helix_fixedpoint_register_relation(ctx, fp, P);
+
+    // Add fact P(0) using unsigned args
+    unsigned f0[1] = {0};
+    Helix_fixedpoint_add_fact(ctx, fp, P, 1, f0);
+    check(Helix_get_error_code(ctx) == HELIX_OK, "fp add_fact OK");
+
+    // Add inductive rule: forall x. P(x) => P(x + 1)
+    Helix_ast x = Helix_mk_bound(ctx, 0, int_s);
+    Helix_inc_ref(ctx, x);
+    Helix_ast one = Helix_mk_int(ctx, 1, int_s);
+    Helix_ast zero = Helix_mk_int(ctx, 0, int_s);
+    Helix_inc_ref(ctx, one);
+    Helix_inc_ref(ctx, zero);
+    Helix_ast add_args[2] = {x, one};
+    Helix_ast xp1 = Helix_mk_add(ctx, 2, add_args);
+    Helix_ast px = Helix_mk_app(ctx, P, 1, &x);
+    Helix_ast pxp1 = Helix_mk_app(ctx, P, 1, &xp1);
+    Helix_ast body = Helix_mk_implies(ctx, px, pxp1);
+    Helix_symbol xsym = Helix_mk_string_symbol(ctx, "x");
+    Helix_ast rule = Helix_mk_forall(ctx, 0, 0, NULL, 1, &int_s, &xsym, body);
+    Helix_inc_ref(ctx, rule);
+    Helix_fixedpoint_add_rule(ctx, fp, rule, Helix_mk_string_symbol(ctx, "step"));
+    check(Helix_get_error_code(ctx) == HELIX_OK, "fp add_rule OK");
+
+    // Query: exists x. P(x) /\ x < 0 -> UNSAT (safe!)
+    Helix_ast qconj_a[2] = {px, Helix_mk_lt(ctx, x, zero)};
+    Helix_ast qneg = Helix_mk_exists(ctx, 0, 0, NULL, 1, &int_s, &xsym, Helix_mk_and(ctx, 2, qconj_a));
+    Helix_inc_ref(ctx, qneg);
+    check(Helix_fixedpoint_query(ctx, fp, qneg) == HELIX_L_FALSE, "fp safe query UNSAT");
+
+    // Inspect invariant via get_cover_delta(-1, P) & get_answer
+    Helix_ast inv = Helix_fixedpoint_get_cover_delta(ctx, fp, -1, P);
+    Helix_ast ans = Helix_fixedpoint_get_answer(ctx, fp);
+    check(inv != NULL && ans != NULL, "fp cover_delta and answer non-null");
+    Helix_inc_ref(ctx, inv);
+    Helix_inc_ref(ctx, ans);
+
+    // Substitute Var(0) -> -3 in inv: must evaluate UNSAT when asserted (i.e. inv(-3) is false!)
+    Helix_ast m3 = Helix_mk_int(ctx, -3, int_s);
+    Helix_inc_ref(ctx, m3);
+    Helix_ast inv_m3 = Helix_substitute_vars(ctx, inv, 1, &m3);
+    Helix_inc_ref(ctx, inv_m3);
+    Helix_solver chk = Helix_mk_solver(ctx);
+    Helix_solver_inc_ref(ctx, chk);
+    Helix_solver_assert(ctx, chk, inv_m3);
+    check(Helix_solver_check(ctx, chk) == HELIX_L_FALSE, "fp cover_delta excludes x=-3");
+    Helix_solver_dec_ref(ctx, chk);
+    Helix_dec_ref(ctx, inv_m3);
+    Helix_dec_ref(ctx, m3);
+
+    // Push bad fact P(-5) using add_fact_ast -> query becomes SAT (derivable!)
+    Helix_fixedpoint_push(ctx, fp);
+    Helix_ast m5 = Helix_mk_int(ctx, -5, int_s);
+    Helix_inc_ref(ctx, m5);
+    Helix_fixedpoint_add_fact_ast(ctx, fp, P, 1, &m5);
+    check(Helix_fixedpoint_query(ctx, fp, qneg) == HELIX_L_TRUE, "fp pushed bad fact query SAT");
+    Helix_dec_ref(ctx, m5);
+    Helix_fixedpoint_pop(ctx, fp);
+
+    // Popped back to safe!
+    check(Helix_fixedpoint_query(ctx, fp, qneg) == HELIX_L_FALSE, "fp popped back to UNSAT");
+
+    // Inspect rules, stats, params, help, to_string
+    Helix_ast_vector rvec = Helix_fixedpoint_get_rules(ctx, fp);
+    Helix_ast_vector_inc_ref(ctx, rvec);
+    check(Helix_ast_vector_size(ctx, rvec) == 2, "fp rules size == 2");
+    Helix_ast_vector_dec_ref(ctx, rvec);
+
+    Helix_params prm = Helix_mk_params(ctx);
+    Helix_params_inc_ref(ctx, prm);
+    Helix_params_set_symbol(ctx, prm, Helix_mk_string_symbol(ctx, "engine"), Helix_mk_string_symbol(ctx, "spacer"));
+    Helix_fixedpoint_set_params(ctx, fp, prm);
+    check(Helix_fixedpoint_query(ctx, fp, qneg) == HELIX_L_FALSE, "fp spacer engine query UNSAT");
+    Helix_params_dec_ref(ctx, prm);
+
+    Helix_param_descrs pd = Helix_fixedpoint_get_param_descrs(ctx, fp);
+    Helix_param_descrs_inc_ref(ctx, pd);
+    check(Helix_param_descrs_size(ctx, pd) >= 6, "fp param_descrs non-empty");
+    Helix_param_descrs_dec_ref(ctx, pd);
+
+    Helix_stats st = Helix_fixedpoint_get_statistics(ctx, fp);
+    Helix_stats_inc_ref(ctx, st);
+    check(Helix_stats_size(ctx, st) >= 4, "fp stats non-empty");
+    Helix_stats_dec_ref(ctx, st);
+
+    check(Helix_fixedpoint_get_help(ctx, fp)[0] != '\0', "fp help non-empty");
+    check(Helix_fixedpoint_to_string(ctx, fp, 0, NULL)[0] != '\0', "fp to_string non-empty");
+
+    // Parse Fixedpoint script with declare-rel / declare-var / rule / query
+    Helix_fixedpoint fp2 = Helix_mk_fixedpoint(ctx);
+    Helix_fixedpoint_inc_ref(ctx, fp2);
+    Helix_ast_vector qs = Helix_fixedpoint_from_string(ctx, fp2,
+        "(declare-rel R (Int))\n"
+        "(declare-var n Int)\n"
+        "(rule (R 0))\n"
+        "(rule (=> (and (R n) (< n 5)) (R (+ n 1))))\n"
+        "(query (and (R n) (= n 3)))\n");
+    Helix_ast_vector_inc_ref(ctx, qs);
+    check(Helix_get_error_code(ctx) == HELIX_OK && Helix_ast_vector_size(ctx, qs) == 1,
+          "fp from_string parsed 1 query");
+    check(Helix_fixedpoint_query(ctx, fp2, Helix_ast_vector_get(ctx, qs, 0)) == HELIX_L_TRUE,
+          "fp from_string query reachable SAT");
+    Helix_ast_vector_dec_ref(ctx, qs);
+    Helix_fixedpoint_dec_ref(ctx, fp2);
+
+    // Arity mismatch error check
+    unsigned bad_args[2] = {0, 1};
+    Helix_fixedpoint_add_fact(ctx, fp, P, 2, bad_args);
+    check(Helix_get_error_code(ctx) == HELIX_INVALID_ARG, "fp add_fact arity mismatch error");
+    Helix_context_reset_error_code(ctx);
+
+    // Test update_rule, query_relations (>1 rel), add_cover, get_num_levels, get_cover_delta(1, ...)
+    {
+        Helix_fixedpoint fp3 = Helix_mk_fixedpoint(ctx);
+        Helix_fixedpoint_inc_ref(ctx, fp3);
+        Helix_func_decl A = Helix_mk_func_decl(ctx, Helix_mk_string_symbol(ctx, "RelA"), 1, dom, bool_s);
+        Helix_func_decl B = Helix_mk_func_decl(ctx, Helix_mk_string_symbol(ctx, "RelB"), 1, dom, bool_s);
+        Helix_inc_ref(ctx, Helix_func_decl_to_ast(ctx, A));
+        Helix_inc_ref(ctx, Helix_func_decl_to_ast(ctx, B));
+        Helix_fixedpoint_register_relation(ctx, fp3, A);
+        Helix_fixedpoint_register_relation(ctx, fp3, B);
+
+        Helix_ast a0 = Helix_mk_app(ctx, A, 1, &zero);
+        Helix_ast b1 = Helix_mk_app(ctx, B, 1, &one);
+        Helix_inc_ref(ctx, a0);
+        Helix_inc_ref(ctx, b1);
+
+        Helix_fixedpoint_add_rule(ctx, fp3, a0, Helix_mk_string_symbol(ctx, "r_init"));
+        Helix_func_decl qrels[2] = {A, B};
+        check(Helix_fixedpoint_query_relations(ctx, fp3, 2, qrels) == HELIX_L_TRUE,
+              "fp query_relations (2 rels) SAT via RelA");
+
+        // update_rule replaces r_init with B(1) instead of A(0)
+        Helix_fixedpoint_update_rule(ctx, fp3, b1, Helix_mk_string_symbol(ctx, "r_init"));
+        Helix_func_decl onlyA[1] = {A};
+        check(Helix_fixedpoint_query_relations(ctx, fp3, 1, onlyA) == HELIX_L_FALSE,
+              "fp update_rule made RelA unreachable");
+        check(Helix_fixedpoint_query_relations(ctx, fp3, 2, qrels) == HELIX_L_TRUE,
+              "fp update_rule made RelB reachable");
+
+        // add_cover with Var(0) + invalid cover soundness check + push/pop scoping
+        Helix_fixedpoint_push(ctx, fp3);
+        Helix_ast v0 = Helix_mk_bound(ctx, 0, int_s);
+        Helix_ast c10 = Helix_mk_int(ctx, 10, int_s);
+        Helix_ast bad_cov = Helix_mk_ge(ctx, v0, c10);
+        Helix_inc_ref(ctx, v0);
+        Helix_inc_ref(ctx, c10);
+        Helix_inc_ref(ctx, bad_cov);
+        Helix_params sp_prm = Helix_mk_params(ctx);
+        Helix_params_inc_ref(ctx, sp_prm);
+        Helix_params_set_symbol(ctx, sp_prm, Helix_mk_string_symbol(ctx, "engine"), Helix_mk_string_symbol(ctx, "spacer"));
+        Helix_fixedpoint_set_params(ctx, fp3, sp_prm);
+        Helix_fixedpoint_add_cover(ctx, fp3, 1, B, bad_cov);
+        check(Helix_fixedpoint_query(ctx, fp3, b1) == HELIX_L_TRUE,
+              "fp invalid add_cover never breaks soundness");
+        check(Helix_fixedpoint_get_num_levels(ctx, fp3, A) >= 0, "fp get_num_levels works");
+        Helix_params_dec_ref(ctx, sp_prm);
+        Helix_dec_ref(ctx, bad_cov);
+        Helix_dec_ref(ctx, c10);
+        Helix_dec_ref(ctx, v0);
+        Helix_fixedpoint_pop(ctx, fp3);
+
+        Helix_dec_ref(ctx, b1);
+        Helix_dec_ref(ctx, a0);
+        Helix_dec_ref(ctx, Helix_func_decl_to_ast(ctx, B));
+        Helix_dec_ref(ctx, Helix_func_decl_to_ast(ctx, A));
+        Helix_fixedpoint_dec_ref(ctx, fp3);
+    }
+
+    // Malformed from_string rejected + missing from_file rejected + shared-context sig collision safe!
+    {
+        Helix_fixedpoint fp4 = Helix_mk_fixedpoint(ctx);
+        Helix_fixedpoint_inc_ref(ctx, fp4);
+        Helix_ast_vector bad_qs = Helix_fixedpoint_from_string(ctx, fp4, "(declare-rel Q (Int)) (rule (Q 0)");
+        check(bad_qs == NULL && Helix_get_error_code(ctx) == HELIX_PARSER_ERROR,
+              "fp malformed from_string returns NULL + HELIX_PARSER_ERROR");
+        Helix_context_reset_error_code(ctx);
+
+        Helix_ast_vector miss_qs = Helix_fixedpoint_from_file(ctx, fp4, "/nonexistent/helix_fp_missing.smt2");
+        check(miss_qs == NULL && Helix_get_error_code(ctx) == HELIX_FILE_ACCESS_ERROR,
+              "fp missing from_file returns NULL + HELIX_FILE_ACCESS_ERROR");
+        Helix_context_reset_error_code(ctx);
+
+        // P already exists in ctx with arity 1; declare P with arity 2 via from_string -> overload, no crash!
+        Helix_ast_vector col_qs = Helix_fixedpoint_from_string(ctx, fp4,
+            "(declare-rel P (Int Int))\n"
+            "(declare-var a Int)\n"
+            "(declare-var b Int)\n"
+            "(rule (P 0 1))\n"
+            "(query P)\n");
+        check(col_qs != NULL && Helix_get_error_code(ctx) == HELIX_OK,
+              "fp shared-ctx signature collision parsed cleanly");
+        Helix_ast_vector_inc_ref(ctx, col_qs);
+        check(Helix_fixedpoint_query(ctx, fp4, Helix_ast_vector_get(ctx, col_qs, 0)) == HELIX_L_TRUE,
+              "fp shared-ctx signature collision query SAT");
+        Helix_ast_vector_dec_ref(ctx, col_qs);
+        Helix_fixedpoint_dec_ref(ctx, fp4);
+    }
+
+    Helix_dec_ref(ctx, ans);
+    Helix_dec_ref(ctx, inv);
+    Helix_dec_ref(ctx, qneg);
+    Helix_dec_ref(ctx, rule);
+    Helix_dec_ref(ctx, zero);
+    Helix_dec_ref(ctx, one);
+    Helix_dec_ref(ctx, x);
+    Helix_dec_ref(ctx, Helix_func_decl_to_ast(ctx, P));
+    Helix_fixedpoint_dec_ref(ctx, fp);
+    Helix_del_context(ctx);
+}
+
 int main(void) {
     test_version_and_errors();
     test_symbols_params_containers();
@@ -947,6 +1172,7 @@ int main(void) {
     test_cores_assumptions_proof_interp_parse();
     test_optimize_c_api();
     test_fp_c_api();
+    test_fixedpoint_c_api();
     printf("All C11 API tests passed!\n");
     return 0;
 }
