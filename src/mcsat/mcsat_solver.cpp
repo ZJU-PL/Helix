@@ -18,6 +18,9 @@ public:
         const TermId pos = unsigned_term(t);
         const TermKind k = solver_.terms_.kind(pos);
 
+        if (k == TermKind::TERM_EQ) {
+            return solver_.plugins_[solver_.uf_plugin_id_]->explain_evaluation(t, expected, out_vars);
+        }
         if (k == TermKind::POLY_EQ0 || k == TermKind::POLY_GE0 || k == TermKind::ROOT_ATOM) {
             return solver_.plugins_[solver_.na_plugin_id_]->explain_evaluation(t, expected, out_vars);
         }
@@ -147,6 +150,7 @@ void McsatSolver::init_plugins() {
     bool_plugin_id_ = add(std::make_unique<BoolPlugin>());
     ite_plugin_id_ = add(std::make_unique<ItePlugin>());
     na_plugin_id_ = add(std::make_unique<NaPlugin>());
+    uf_plugin_id_ = add(std::make_unique<UfPlugin>());
 }
 
 void McsatSolver::reset() {
@@ -206,7 +210,7 @@ void McsatSolver::process_registration_queue() {
             SolverTrailToken tok(*this, bool_plugin_id_);
             plugins_[bool_plugin_id_]->new_term_notify(pos_t, tok);
         }
-        if (k == TermKind::ARITH_ITE) {
+        if (k == TermKind::ARITH_ITE || k == TermKind::TERM_ITE) {
             SolverTrailToken tok(*this, ite_plugin_id_);
             plugins_[ite_plugin_id_]->new_term_notify(pos_t, tok);
         }
@@ -214,6 +218,14 @@ void McsatSolver::process_registration_queue() {
             k == TermKind::POLY_EQ0 || k == TermKind::POLY_GE0 || k == TermKind::ROOT_ATOM) {
             SolverTrailToken tok(*this, na_plugin_id_);
             plugins_[na_plugin_id_]->new_term_notify(pos_t, tok);
+        }
+        if (k == TermKind::UNINTERP_VAR || k == TermKind::UF_APP ||
+            k == TermKind::SELECT || k == TermKind::STORE ||
+            k == TermKind::CONST_ARRAY || k == TermKind::TERM_EQ ||
+            k == TermKind::TERM_ITE || k == TermKind::BOOL_EQ ||
+            k == TermKind::POLY_EQ0) {
+            SolverTrailToken tok(*this, uf_plugin_id_);
+            plugins_[uf_plugin_id_]->new_term_notify(pos_t, tok);
         }
     }
 
@@ -233,7 +245,33 @@ void McsatSolver::flush_pending_lemmas() {
 
         for (TermId lem : batch) {
             if (!trail_.is_consistent()) break;
-            assert_formula_raw(lem);
+            if (trail_.is_at_base_level()) {
+                assert_formula_raw(lem);
+            } else {
+                // Mid-search global theory tautology (e.g. ROW1 / TERM_ITE / Bool-ext):
+                // install as a permanent clause into plugins so it survives backtracking.
+                if (lem == kTrueTerm) continue;
+                if (lem == kFalseTerm) {
+                    trail_.set_inconsistent();
+                    plugin_in_conflict_ = kAssertionSourceId;
+                    break;
+                }
+                std::vector<TermId> lits;
+                if (is_pos_term(lem) && terms_.kind(lem) == TermKind::OR) {
+                    lits = terms_.node(lem).children;
+                } else {
+                    lits.push_back(lem);
+                }
+                for (TermId lit : lits) {
+                    if (lit == kTrueTerm || lit == kFalseTerm) continue;
+                    var_db_.get_or_create_var(unsigned_term(lit));
+                }
+                process_registration_queue();
+                for (uint32_t pi = 0; trail_.is_consistent() && pi < plugins_.size(); ++pi) {
+                    SolverTrailToken tok(*this, pi);
+                    plugins_[pi]->new_lemma_notify(lits, tok);
+                }
+            }
         }
     }
 }
@@ -375,6 +413,11 @@ bool McsatSolver::propagate(bool run_learning) {
                 any_propagated = true;
             }
             process_registration_queue();
+            if (!pending_lemmas_.empty() || def_lemmas_asserted_ < def_lemmas_.size()) {
+                flush_pending_lemmas();
+                round_progress = true;
+                any_propagated = true;
+            }
         }
 
         if (run_learning && !round_progress && trail_.is_consistent() && trail_.is_at_base_level()) {
@@ -474,7 +517,12 @@ bool McsatSolver::decide_var(VariableId var, bool force_decision) {
     assert(var != kNullVar);
     assert(!trail_.has_value(var));
 
-    const uint32_t pid = var_db_.is_bool(var) ? bool_plugin_id_ : na_plugin_id_;
+    uint32_t pid = na_plugin_id_;
+    if (var_db_.is_bool(var)) {
+        pid = bool_plugin_id_;
+    } else if (var_db_.is_uf_sort(var)) {
+        pid = uf_plugin_id_;
+    }
     SolverTrailToken tok(*this, pid, var);
 
     push_internal();
@@ -621,20 +669,29 @@ void McsatSolver::add_lemma(const std::vector<TermId>& lemma, TermId decision_bo
 
     std::vector<TermId> unassigned;
     uint32_t top_level = trail_.decision_level_base();
+    bool already_satisfied = false;
 
     for (TermId disjunct : lemma) {
         if (disjunct == kFalseTerm) continue;
+        if (disjunct == kTrueTerm) { already_satisfied = true; continue; }
         const TermId pos = unsigned_term(disjunct);
         const VariableId v = var_db_.get_or_create_var(pos);
         process_registration_queue();
 
         if (trail_.has_value(v)) {
             assert(trail_.get_value(v).is_bool());
+            if (trail_.get_bool_value(v) == is_pos_term(disjunct)) {
+                already_satisfied = true;
+            }
             const uint32_t lv = trail_.get_level(v);
             if (lv > top_level) top_level = lv;
         } else {
             unassigned.push_back(disjunct);
         }
+    }
+
+    if (already_satisfied) {
+        return;
     }
 
     if (unassigned.empty()) {
@@ -719,7 +776,11 @@ void McsatSolver::analyze_assumption_conflict(Conflict& conflict, int64_t extra_
                 } else {
                     subst = trail_.get_bool_value(var) ? kTrueTerm : kFalseTerm;
                 }
-                conflict.resolve_propagation(var, subst, reasons);
+                auto* na_ptr = static_cast<NaPlugin*>(plugins_[na_plugin_id_].get());
+                conflict.resolve_propagation(var, subst, reasons,
+                    [na_ptr](TermId tl, TermId pv, TermId sb, std::vector<TermId>& out) {
+                        return na_ptr->eliminate_var_in_root_atom(tl, pv, sb, out);
+                    });
                 if (conflict.top_level_vars_count() == 0) {
                     conflict.recompute_level_info();
                 }
@@ -766,11 +827,20 @@ void McsatSolver::analyze_conflict(uint32_t& restart_resource) {
 
         if (conflict.top_level_vars_count() == 1) {
             const VariableId top_var = conflict.get_single_top_level_var();
-            if (conflict.literal_count_of(top_var) == 1) {
+            const bool top_is_decision =
+                (trail_.get_assignment_type(top_var) == AssignmentType::DECISION);
+            // [backjump-learn]: valid when only one literal has top_var, provided:
+            //   1. We never stop on a theory propagation (must resolve it so e.g. eval conflicts
+            //      {P, ~P} substitute top_var out of P rather than learning tautology P \/ ~P), and
+            //   2. We never stop on a Boolean propagation whose literal's complement is already
+            //      in the conflict clause (again would learn tautology P \/ ~P).
+            if (conflict.literal_count_of(top_var) == 1 &&
+                (top_is_decision ||
+                 (var_db_.is_bool(top_var) && !conflict.single_literal_has_complement(top_var)))) {
                 // [backjump-learn]
                 break;
             }
-            if (trail_.get_assignment_type(top_var) == AssignmentType::DECISION) {
+            if (top_is_decision) {
                 // [backjump-decide]
                 decision_bound = var_db_.get_term(top_var);
                 break;
@@ -785,7 +855,11 @@ void McsatSolver::analyze_conflict(uint32_t& restart_resource) {
             assert(src < plugins_.size());
             reason.clear();
             const TermId subst = plugins_[src]->explain_propagation(var, reason);
-            conflict.resolve_propagation(var, subst, reason);
+            auto* na_ptr = static_cast<NaPlugin*>(plugins_[na_plugin_id_].get());
+            conflict.resolve_propagation(var, subst, reason,
+                [na_ptr](TermId tl, TermId pv, TermId sb, std::vector<TermId>& out) {
+                    return na_ptr->eliminate_var_in_root_atom(tl, pv, sb, out);
+                });
         } else {
             trail_.pop_propagation();
         }
@@ -875,6 +949,17 @@ McsatStatus McsatSolver::solve_with_assumptions(const std::vector<TermId>& assum
     active_assumps.reserve(assumptions.size());
 
     for (size_t i = 0; i < assumptions.size(); ++i) {
+        std::vector<TermId> ref_defs;
+        preprocessor_.collect_referenced_elim_defs(assumptions[i], ref_defs);
+        for (TermId def_eq : ref_defs) {
+            assert_formula_raw(def_eq);
+            flush_pending_lemmas();
+            if (!trail_.is_consistent()) {
+                status_ = McsatStatus::UNSAT;
+                return status_;
+            }
+        }
+
         TermId lit = preprocessor_.apply(assumptions[i]);
         if (lit == kTrueTerm) continue;
         if (lit == kFalseTerm) {

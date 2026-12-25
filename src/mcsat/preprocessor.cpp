@@ -245,6 +245,12 @@ bool Preprocessor::rpoly_mentions(const RationalPoly& rp, TermId pos_var) const 
             case TermKind::XOR:
             case TermKind::BOOL_EQ:
             case TermKind::BOOL_ITE:
+            case TermKind::TERM_EQ:
+            case TermKind::TERM_ITE:
+            case TermKind::UF_APP:
+            case TermKind::SELECT:
+            case TermKind::STORE:
+            case TermKind::CONST_ARRAY:
                 for (TermId c : n.children) stk.push_back(unsigned_term(c));
                 break;
             case TermKind::POLY_EQ0:
@@ -286,6 +292,12 @@ bool Preprocessor::bool_mentions(TermId root, TermId pos_var) const {
             case TermKind::XOR:
             case TermKind::BOOL_EQ:
             case TermKind::BOOL_ITE:
+            case TermKind::TERM_EQ:
+            case TermKind::TERM_ITE:
+            case TermKind::UF_APP:
+            case TermKind::SELECT:
+            case TermKind::STORE:
+            case TermKind::CONST_ARRAY:
                 for (TermId c : n.children) stk.push_back(unsigned_term(c));
                 break;
             case TermKind::POLY_EQ0:
@@ -315,7 +327,8 @@ bool Preprocessor::bool_mentions(TermId root, TermId pos_var) const {
 bool Preprocessor::try_extract_substitution(
     TermId f, const VariableDB& var_db, uint32_t max_rhs_deg,
     const std::unordered_map<TermId, uint32_t>* var_occ,
-    const std::unordered_map<TermId, uint32_t>* var_max_deg) {
+    const std::unordered_map<TermId, uint32_t>* var_max_deg,
+    const std::unordered_set<TermId>* locked_vars) {
     if (is_neg_term(f)) {
         // Check !(a <=> b) where a or b is an unused BOOL_VAR => a -> !b
         if (terms_.kind(f) == TermKind::BOOL_EQ) {
@@ -324,6 +337,7 @@ bool Preprocessor::try_extract_substitution(
                 TermId lhs = ch[side];
                 TermId rhs = negate_term(ch[1 - side]);
                 if (terms_.kind(lhs) == TermKind::BOOL_VAR &&
+                    !(locked_vars && locked_vars->count(lhs) > 0) &&
                     !var_db.has_var(lhs) &&
                     bool_subst_.count(lhs) == 0 &&
                     !bool_mentions(rhs, lhs)) {
@@ -343,6 +357,7 @@ bool Preprocessor::try_extract_substitution(
             TermId lhs = ch[side];
             TermId rhs = ch[1 - side];
             if (terms_.kind(lhs) == TermKind::BOOL_VAR &&
+                !(locked_vars && locked_vars->count(lhs) > 0) &&
                 !var_db.has_var(lhs) &&
                 bool_subst_.count(lhs) == 0 &&
                 !bool_mentions(rhs, lhs)) {
@@ -375,6 +390,7 @@ bool Preprocessor::try_extract_substitution(
     for (const auto& [v, idx] : lin_idx) {
         if (occ_count[v] != 1) continue;
         if (terms_.kind(v) != TermKind::ARITH_VAR) continue;
+        if (locked_vars && locked_vars->count(v) > 0) continue;
         if (var_db.has_var(v) || arith_subst_.count(v) > 0) continue;
 
         const BigInt& a = p.terms[idx].coeff;
@@ -407,14 +423,18 @@ bool Preprocessor::try_extract_substitution(
                 if (!allow_nl_rhs) continue;
             }
         }
-        bool has_ite = false;
+        bool has_non_var = false;
         for (const auto& m : rest.terms) {
             for (const auto& [rv, _] : m.vars) {
-                if (terms_.kind(rv) == TermKind::ARITH_ITE) { has_ite = true; break; }
+                const TermKind rk = terms_.kind(rv);
+                if (rk == TermKind::ARITH_ITE || rk == TermKind::UF_APP || rk == TermKind::SELECT) {
+                    has_non_var = true;
+                    break;
+                }
             }
-            if (has_ite) break;
+            if (has_non_var) break;
         }
-        if (has_ite) continue;
+        if (has_non_var) continue;
 
         if (terms_.is_int(v)) {
             bool all_int = true;
@@ -439,6 +459,72 @@ bool Preprocessor::try_extract_substitution(
     }
 
     return false;
+}
+
+void Preprocessor::collect_referenced_elim_defs(TermId root, std::vector<TermId>& out_defs) const {
+    if (arith_subst_.empty() && bool_subst_.empty()) return;
+    if (root == kTrueTerm || root == kFalseTerm) return;
+
+    std::unordered_set<TermId> visited;
+    std::unordered_set<TermId> emitted;
+    std::vector<TermId> stk{unsigned_term(root)};
+    auto emit_for_subtree = [&](TermId start) {
+        std::vector<TermId> lstk{unsigned_term(start)};
+        while (!lstk.empty()) {
+            TermId cur = lstk.back();
+            lstk.pop_back();
+            if (!emitted.insert(cur).second) continue;
+            if (auto ait = arith_subst_.find(cur); ait != arith_subst_.end()) {
+                RationalPoly rhs = apply_rpoly(ait->second);
+                out_defs.push_back(terms_.mk_rpoly_eq(RationalPoly::from_var(cur), rhs));
+            } else if (auto bit = bool_subst_.find(cur); bit != bool_subst_.end()) {
+                TermId rhs = apply(bit->second);
+                out_defs.push_back(terms_.mk_bool_eq(cur, rhs));
+            }
+            const TermNode& ln = terms_.node(cur);
+            for (TermId c : ln.children) lstk.push_back(unsigned_term(c));
+            if (ln.kind == TermKind::POLY_EQ0 || ln.kind == TermKind::POLY_GE0 ||
+                ln.kind == TermKind::ROOT_ATOM) {
+                for (const auto& m : ln.poly.terms) {
+                    for (const auto& [v, _] : m.vars) lstk.push_back(unsigned_term(v));
+                }
+            } else if (ln.kind == TermKind::ARITH_ITE) {
+                for (const auto& m : ln.ite_then.num.terms) {
+                    for (const auto& [v, _] : m.vars) lstk.push_back(unsigned_term(v));
+                }
+                for (const auto& m : ln.ite_else.num.terms) {
+                    for (const auto& [v, _] : m.vars) lstk.push_back(unsigned_term(v));
+                }
+            }
+        }
+    };
+
+    while (!stk.empty()) {
+        TermId cur = stk.back();
+        stk.pop_back();
+        if (!visited.insert(cur).second) continue;
+        const TermNode& n = terms_.node(cur);
+        if (n.kind == TermKind::UF_APP || n.kind == TermKind::SELECT ||
+            n.kind == TermKind::STORE || n.kind == TermKind::CONST_ARRAY ||
+            n.kind == TermKind::TERM_EQ || n.kind == TermKind::TERM_ITE) {
+            emit_for_subtree(cur);
+            continue;
+        }
+        for (TermId c : n.children) stk.push_back(unsigned_term(c));
+        if (n.kind == TermKind::POLY_EQ0 || n.kind == TermKind::POLY_GE0 ||
+            n.kind == TermKind::ROOT_ATOM) {
+            for (const auto& m : n.poly.terms) {
+                for (const auto& [v, _] : m.vars) stk.push_back(unsigned_term(v));
+            }
+        } else if (n.kind == TermKind::ARITH_ITE) {
+            for (const auto& m : n.ite_then.num.terms) {
+                for (const auto& [v, _] : m.vars) stk.push_back(unsigned_term(v));
+            }
+            for (const auto& m : n.ite_else.num.terms) {
+                for (const auto& [v, _] : m.vars) stk.push_back(unsigned_term(v));
+            }
+        }
+    }
 }
 
 void Preprocessor::preprocess_batch(const std::vector<TermId>& input,
@@ -466,6 +552,79 @@ void Preprocessor::preprocess_batch(const std::vector<TermId>& input,
     std::vector<TermId> flat;
     for (TermId f : work) flatten_and(f, flat);
     work = std::move(flat);
+
+    // Scan for variables referenced inside UF / Array / TERM_EQ / TERM_ITE subterms so
+    // the arithmetic/Boolean substitution pass never eliminates variables that appear as
+    // UF/Array arguments (EqGraph handles equalities across those terms natively).
+    std::unordered_set<TermId> uf_locked_vars;
+    {
+        std::unordered_set<TermId> visited_scan;
+        std::vector<TermId> stk;
+        for (TermId f : work) stk.push_back(unsigned_term(f));
+        auto lock_subtree = [&](TermId root_t) {
+            std::vector<TermId> lstk{unsigned_term(root_t)};
+            while (!lstk.empty()) {
+                TermId cur = lstk.back();
+                lstk.pop_back();
+                if (!uf_locked_vars.insert(cur).second) continue;
+                const TermNode& ln = terms_.node(cur);
+                for (TermId c : ln.children) lstk.push_back(unsigned_term(c));
+                if (ln.kind == TermKind::POLY_EQ0 || ln.kind == TermKind::POLY_GE0 ||
+                    ln.kind == TermKind::ROOT_ATOM) {
+                    for (const auto& m : ln.poly.terms) {
+                        for (const auto& [v, _] : m.vars) lstk.push_back(unsigned_term(v));
+                    }
+                } else if (ln.kind == TermKind::ARITH_ITE) {
+                    for (const auto& m : ln.ite_then.num.terms) {
+                        for (const auto& [v, _] : m.vars) lstk.push_back(unsigned_term(v));
+                    }
+                    for (const auto& m : ln.ite_else.num.terms) {
+                        for (const auto& [v, _] : m.vars) lstk.push_back(unsigned_term(v));
+                    }
+                }
+            }
+        };
+        while (!stk.empty()) {
+            TermId cur = stk.back();
+            stk.pop_back();
+            if (!visited_scan.insert(cur).second) continue;
+            const TermNode& n = terms_.node(cur);
+            if (n.kind == TermKind::UF_APP || n.kind == TermKind::SELECT ||
+                n.kind == TermKind::STORE || n.kind == TermKind::CONST_ARRAY ||
+                n.kind == TermKind::TERM_EQ || n.kind == TermKind::TERM_ITE) {
+                lock_subtree(cur);
+                continue;
+            }
+            for (TermId c : n.children) stk.push_back(unsigned_term(c));
+            if (n.kind == TermKind::POLY_EQ0 || n.kind == TermKind::POLY_GE0 ||
+                n.kind == TermKind::ROOT_ATOM) {
+                for (const auto& m : n.poly.terms) {
+                    for (const auto& [v, _] : m.vars) stk.push_back(unsigned_term(v));
+                }
+            } else if (n.kind == TermKind::ARITH_ITE) {
+                for (const auto& m : n.ite_then.num.terms) {
+                    for (const auto& [v, _] : m.vars) stk.push_back(unsigned_term(v));
+                }
+                for (const auto& m : n.ite_else.num.terms) {
+                    for (const auto& [v, _] : m.vars) stk.push_back(unsigned_term(v));
+                }
+            }
+        }
+
+        // Re-materialize any variables that were eliminated in an earlier batch
+        // and are now referenced inside UF/Array/TERM_EQ/TERM_ITE subterms.
+        if (!arith_subst_.empty() || !bool_subst_.empty()) {
+            for (TermId v : uf_locked_vars) {
+                if (auto ait = arith_subst_.find(v); ait != arith_subst_.end()) {
+                    RationalPoly rhs = apply_rpoly(ait->second);
+                    work.push_back(terms_.mk_rpoly_eq(RationalPoly::from_var(v), rhs));
+                } else if (auto bit = bool_subst_.find(v); bit != bool_subst_.end()) {
+                    TermId rhs = apply(bit->second);
+                    work.push_back(terms_.mk_bool_eq(v, rhs));
+                }
+            }
+        }
+    }
 
     // Iteratively merge complementary inequalities (p >= 0 /\ -p >= 0 => p = 0),
     // cancel strictly positive/negative/nonzero monomial factors, and extract
@@ -715,7 +874,8 @@ void Preprocessor::preprocess_batch(const std::vector<TermId>& input,
             }
             if (try_extract_substitution(work[i], var_db, 1u,
                                          track_stats ? &var_occ : nullptr,
-                                         track_stats ? &var_max_deg : nullptr)) {
+                                         track_stats ? &var_max_deg : nullptr,
+                                         uf_locked_vars.empty() ? nullptr : &uf_locked_vars)) {
                 work[i] = kTrueTerm;
                 round_extracted = true;
                 progress = true;

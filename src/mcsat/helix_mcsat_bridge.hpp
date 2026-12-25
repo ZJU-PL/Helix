@@ -7,6 +7,7 @@
 #include "util/timeout.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -127,7 +128,54 @@ private:
     struct TranslateCache {
         std::unordered_map<Term*, TermId> bool_memo;
         std::unordered_map<Term*, RationalPoly> arith_memo;
+        std::unordered_map<Term*, TermId> term_memo; // UNINTERP and ARRAY sorts
         std::unordered_map<Term*, ConstDivCmpRewrite> div_rewrites;
+    };
+    struct PurifyArithKey {
+        RationalPoly poly;
+        bool is_int = false;
+        bool operator==(const PurifyArithKey& o) const noexcept {
+            return is_int == o.is_int && poly == o.poly;
+        }
+    };
+    struct PurifyArithKeyHash {
+        size_t operator()(const PurifyArithKey& k) const noexcept {
+            return k.poly.hash() ^ (k.is_int ? 0x9e3779b97f4a7c15ULL : 0ULL);
+        }
+    };
+    struct ConcreteArray;
+    struct ConcreteVal {
+        bool is_array = false;
+        McsatValue scalar;
+        std::shared_ptr<ConcreteArray> arr;
+
+        static ConcreteVal from_scalar(McsatValue v) {
+            ConcreteVal c;
+            c.is_array = false;
+            c.scalar = std::move(v);
+            return c;
+        }
+        static ConcreteVal from_array(std::shared_ptr<ConcreteArray> a) {
+            ConcreteVal c;
+            c.is_array = true;
+            c.arr = std::move(a);
+            return c;
+        }
+        bool operator==(const ConcreteVal& o) const noexcept;
+        bool operator!=(const ConcreteVal& o) const noexcept { return !(*this == o); }
+    };
+    struct ConcreteArray {
+        Sort* sort = nullptr;
+        ConcreteVal default_val;
+        std::vector<std::pair<ConcreteVal, ConcreteVal>> overrides;
+
+        ConcreteVal read(const ConcreteVal& idx) const;
+        void write(const ConcreteVal& idx, const ConcreteVal& val);
+        bool equals_extensional(const ConcreteArray& o) const noexcept;
+    };
+    struct UfModelEntry {
+        std::vector<ConcreteVal> args;
+        ConcreteVal result;
     };
     struct PolyEvalState {
         lp_variable_db_t* vdb = nullptr;
@@ -149,6 +197,7 @@ private:
     struct EvalCache {
         std::unordered_map<Term*, bool> bool_memo;
         std::unordered_map<Term*, McsatValue> arith_memo;
+        std::unordered_map<Term*, ConcreteVal> term_memo; // UNINTERP and ARRAY sorts
         bool use_poly_cmp = false;
         PolyEvalState poly_eval;
     };
@@ -157,8 +206,14 @@ private:
     void translate_dag(Term* root, TranslateCache& cache, std::vector<TermId>& side_axioms);
     TermId translate_bool_root(Term* t, TranslateCache& cache, std::vector<TermId>& side_axioms);
 
+    McsatSortId get_or_create_mcsat_sort(Sort* s);
+    FuncSymId get_or_create_mcsat_func(FunctionSymbol* fn);
     TermId get_or_create_bool_var(Term* helix_const);
     TermId get_or_create_arith_var(Term* helix_const, bool is_int);
+    TermId get_or_create_uninterp_var(Term* helix_const, Sort* sort);
+    TermId purify_arith_arg(const RationalPoly& rp, bool is_int_sort,
+                            std::vector<TermId>& side_axioms);
+    void track_array_term(TermId mt, Sort* arr_sort);
     RationalPoly translate_to_int(const RationalPoly& arg, std::vector<TermId>& side_axioms);
     RationalPoly translate_rdiv(const RationalPoly& a, const RationalPoly& b,
                                 std::vector<TermId>& side_axioms);
@@ -171,13 +226,23 @@ private:
     bool sync_assertions(std::span<Term* const> assertions,
                          std::span<const size_t> assertion_marks);
 
-    // Exact model evaluation in LibPoly values (iterative + memoized).
+    // Concrete UF & extensional Array model construction
+    void invalidate_model();
+    void ensure_uf_array_model();
+    bool get_mcsat_scalar_value(TermId tid, McsatValue& out) const;
+    bool get_mcsat_concrete_value(TermId tid, Sort* sort, ConcreteVal& out) const;
+    ConcreteVal default_concrete_val(Sort* sort) const;
+    ConcreteVal pick_different_val(Sort* sort, const std::vector<ConcreteVal>& avoid) const;
+    Term* concrete_val_to_helix_term(const ConcreteVal& v, Sort* sort);
+
+    // Exact model evaluation in LibPoly / ConcreteVal values (iterative + memoized).
     bool model_has_algebraic() const;
     bool eval_poly_build(Term* root, EvalCache& cache, RationalPoly& out, bool& ok);
     bool eval_poly_cmp_sign(Term* lhs, Term* rhs, EvalCache& cache, int& out_sgn, bool& ok);
     void eval_dag_exact(Term* root, EvalCache& cache, bool& ok);
     bool eval_bool_root(Term* t, EvalCache& cache, bool& ok);
     McsatValue eval_arith_root(Term* t, EvalCache& cache, bool& ok);
+    ConcreteVal eval_term_root(Term* t, EvalCache& cache, bool& ok);
     Term* mcsat_value_to_helix_term(const McsatValue& v, Sort* sort);
     Term* algebraic_to_helix_term(const lp_algebraic_number_t& a);
 
@@ -187,6 +252,9 @@ private:
 
     // Helix 0-arity constant -> MCSAT variable TermId
     std::unordered_map<Term*, TermId, TermPtrHash, TermPtrEq> helix_to_mcsat_var_;
+    // Helix Sort* -> McsatSortId, FunctionSymbol* -> FuncSymId
+    std::unordered_map<Sort*, McsatSortId> helix_sort_to_mcsat_;
+    std::unordered_map<FunctionSymbol*, FuncSymId> helix_func_to_mcsat_;
     // Cached unlet + expand_definitions normalization per immutable Term*
     std::unordered_map<Term*, Term*> normalized_cache_;
 
@@ -195,6 +263,22 @@ private:
     std::unordered_map<PairRPolyKey, TermId, PairRPolyKeyHash> rdiv_vars_;
     std::unordered_map<PairRPolyKey, std::pair<TermId, TermId>, PairRPolyKeyHash> idiv_vars_;
     std::unordered_map<TermId, ConstModInfo> const_imod_info_;
+    std::unordered_map<PurifyArithKey, TermId, PurifyArithKeyHash> purified_arith_vars_;
+
+    // Tracked UF & Array terms for exact model construction
+    std::unordered_map<FunctionSymbol*, std::vector<TermId>> tracked_uf_apps_;
+    std::unordered_set<TermId> tracked_uf_app_set_;
+    std::unordered_map<Sort*, std::vector<TermId>> tracked_arrays_by_sort_;
+    std::unordered_map<Sort*, std::vector<TermId>> tracked_stores_by_sort_;
+    std::unordered_map<Sort*, std::vector<TermId>> tracked_selects_by_sort_;
+    std::unordered_map<Sort*, std::vector<TermId>> tracked_consts_by_sort_;
+    std::unordered_set<TermId> tracked_array_set_;
+    std::unordered_set<TermId> tracked_select_set_;
+
+    // Constructed concrete models (valid when model_built_ == true)
+    bool model_built_ = false;
+    std::unordered_map<Sort*, std::unordered_map<int64_t, std::shared_ptr<ConcreteArray>>> array_models_;
+    std::unordered_map<FunctionSymbol*, std::vector<UfModelEntry>> uf_models_;
 
     // Scoped axiom emission tracking (undone on pop so reused aux terms re-emit their axioms!)
     std::vector<RDivEntry> rdiv_entries_;

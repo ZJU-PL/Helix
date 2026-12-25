@@ -229,7 +229,8 @@ void Conflict::recompute_level_info() {
 }
 
 void Conflict::resolve_propagation(VariableId var, TermId substitution,
-                                   const std::vector<TermId>& reasons) {
+                                   const std::vector<TermId>& reasons,
+                                   const RootAtomElimFn& root_atom_elim) {
     assert(trail_.back() == var);
     assert(trail_.get_assignment_type(var) == AssignmentType::PROPAGATION);
 
@@ -238,15 +239,62 @@ void Conflict::resolve_propagation(VariableId var, TermId substitution,
     std::vector<TermId> ds = std::move(it->second);
     var_to_disjuncts_.erase(it);
 
-    for (TermId& d : ds) {
+    const TermId var_term = var_db_.get_term(var);
+    std::vector<TermId> new_disjuncts;
+    new_disjuncts.reserve(ds.size());
+
+    for (TermId d : ds) {
         remove_disjunct(d);
-        d = disjunct_substitute(d, var, substitution);
+        const TermId d_pos = unsigned_term(d);
+        if (terms_.kind(d_pos) == TermKind::ROOT_ATOM && var_db_.is_arith(var)) {
+            const TermNode& rn = terms_.node(d_pos);
+            const bool subst_is_const = (terms_.kind(substitution) == TermKind::ARITH_CONST);
+            bool direct_ok = false;
+            TermId direct_res = kNullTerm;
+
+            if (!subst_is_const && terms_.is_arith(substitution)) {
+                const TermId new_v = unsigned_term(substitution);
+                bool poly_has_new = false;
+                for (const auto& m : rn.poly.terms) {
+                    for (const auto& [v, _] : m.vars) {
+                        if (v == new_v) { poly_has_new = true; break; }
+                    }
+                    if (poly_has_new) break;
+                }
+                if (rn.root_var == var_term && !poly_has_new) {
+                    CanonicalPoly new_p = rn.poly.substitute_var(var_term, new_v);
+                    TermId atom = terms_.mk_root_atom(new_v, rn.root_index, std::move(new_p), rn.root_rel);
+                    direct_res = is_neg_term(d) ? negate_term(atom) : atom;
+                    direct_ok = true;
+                }
+            } else if (subst_is_const && rn.root_var != var_term) {
+                direct_res = disjunct_substitute(d, var, substitution);
+                if (direct_res != d) direct_ok = true;
+            }
+
+            if (direct_ok) {
+                new_disjuncts.push_back(direct_res);
+            } else if (root_atom_elim) {
+                std::vector<TermId> elim_true_lits;
+                if (root_atom_elim(negate_term(d), var_term, substitution, elim_true_lits)) {
+                    for (TermId tl : elim_true_lits) {
+                        new_disjuncts.push_back(negate_term(tl));
+                    }
+                } else {
+                    new_disjuncts.push_back(disjunct_substitute(d, var, substitution));
+                }
+            } else {
+                new_disjuncts.push_back(disjunct_substitute(d, var, substitution));
+            }
+        } else {
+            new_disjuncts.push_back(disjunct_substitute(d, var, substitution));
+        }
     }
 
     // Pop `var` from trail before re-adding substituted disjuncts and reasons.
     trail_.pop_propagation();
 
-    for (TermId d : ds) {
+    for (TermId d : new_disjuncts) {
         add_disjunct(d);
     }
     for (TermId r : reasons) {

@@ -88,17 +88,18 @@ void McsatValue::clear() noexcept {
     }
     kind_ = McsatValueKind::NONE;
     bool_val_ = false;
+    abstract_val_ = 0;
 }
 
 McsatValue::McsatValue(const McsatValue& o)
-    : kind_(o.kind_), bool_val_(o.bool_val_) {
+    : kind_(o.kind_), bool_val_(o.bool_val_), abstract_val_(o.abstract_val_) {
     if (kind_ == McsatValueKind::LIBPOLY) {
         lp_value_construct_copy(&lp_val_, &o.lp_val_);
     }
 }
 
 McsatValue::McsatValue(McsatValue&& o) noexcept
-    : kind_(o.kind_), bool_val_(o.bool_val_) {
+    : kind_(o.kind_), bool_val_(o.bool_val_), abstract_val_(o.abstract_val_) {
     if (kind_ == McsatValueKind::LIBPOLY) {
         lp_value_construct_none(&lp_val_);
         lp_value_swap(&lp_val_, &o.lp_val_);
@@ -106,6 +107,7 @@ McsatValue::McsatValue(McsatValue&& o) noexcept
     }
     o.kind_ = McsatValueKind::NONE;
     o.bool_val_ = false;
+    o.abstract_val_ = 0;
 }
 
 McsatValue& McsatValue::operator=(const McsatValue& o) {
@@ -117,6 +119,7 @@ McsatValue& McsatValue::operator=(const McsatValue& o) {
     clear();
     kind_ = o.kind_;
     bool_val_ = o.bool_val_;
+    abstract_val_ = o.abstract_val_;
     if (kind_ == McsatValueKind::LIBPOLY) {
         lp_value_construct_copy(&lp_val_, &o.lp_val_);
     }
@@ -128,6 +131,7 @@ McsatValue& McsatValue::operator=(McsatValue&& o) noexcept {
     clear();
     kind_ = o.kind_;
     bool_val_ = o.bool_val_;
+    abstract_val_ = o.abstract_val_;
     if (kind_ == McsatValueKind::LIBPOLY) {
         lp_value_construct_none(&lp_val_);
         lp_value_swap(&lp_val_, &o.lp_val_);
@@ -135,6 +139,7 @@ McsatValue& McsatValue::operator=(McsatValue&& o) noexcept {
     }
     o.kind_ = McsatValueKind::NONE;
     o.bool_val_ = false;
+    o.abstract_val_ = 0;
     return *this;
 }
 
@@ -142,6 +147,13 @@ McsatValue McsatValue::from_bool(bool b) noexcept {
     McsatValue v;
     v.kind_ = McsatValueKind::BOOL;
     v.bool_val_ = b;
+    return v;
+}
+
+McsatValue McsatValue::from_abstract(int64_t id) noexcept {
+    McsatValue v;
+    v.kind_ = McsatValueKind::ABSTRACT;
+    v.abstract_val_ = id;
     return v;
 }
 
@@ -210,8 +222,27 @@ bool McsatValue::operator==(const McsatValue& o) const noexcept {
         case McsatValueKind::NONE: return true;
         case McsatValueKind::BOOL: return bool_val_ == o.bool_val_;
         case McsatValueKind::LIBPOLY: return lp_value_cmp(&lp_val_, &o.lp_val_) == 0;
+        case McsatValueKind::ABSTRACT: return abstract_val_ == o.abstract_val_;
     }
     return false;
+}
+
+size_t McsatValue::hash() const noexcept {
+    switch (kind_) {
+        case McsatValueKind::NONE: return 0;
+        case McsatValueKind::BOOL: return bool_val_ ? 0x9e3779b97f4a7c15ULL : 0x517cc1b727220a95ULL;
+        case McsatValueKind::LIBPOLY: {
+            size_t h = 0x2545F4914F6CDD1DULL;
+            hash_combine(h, lp_value_hash(&lp_val_));
+            return h;
+        }
+        case McsatValueKind::ABSTRACT: {
+            size_t h = 0xbf58476d1ce4e5b9ULL;
+            hash_combine(h, static_cast<size_t>(abstract_val_));
+            return h;
+        }
+    }
+    return 0;
 }
 
 std::string McsatValue::to_string() const {
@@ -224,6 +255,8 @@ std::string McsatValue::to_string() const {
             std::free(s);
             return res;
         }
+        case McsatValueKind::ABSTRACT:
+            return "@" + std::to_string(abstract_val_);
     }
     return "<none>";
 }
@@ -468,6 +501,55 @@ std::pair<CanonicalPoly, BigInt> CanonicalPoly::substitute_rational(
     }
     res.canonicalize();
     return {std::move(res), std::move(common_den)};
+}
+
+CanonicalPoly CanonicalPoly::substitute_var(TermId pos_var, TermId new_var) const {
+    pos_var = unsigned_term(pos_var);
+    new_var = unsigned_term(new_var);
+    if (pos_var == new_var) return *this;
+
+    bool found = false;
+    for (const auto& m : terms) {
+        for (const auto& [v, _] : m.vars) {
+            if (v == pos_var) { found = true; break; }
+        }
+        if (found) break;
+    }
+    if (!found) return *this;
+
+    CanonicalPoly res;
+    res.terms.reserve(terms.size());
+    for (const auto& m : terms) {
+        Monomial nm;
+        nm.coeff = m.coeff;
+        nm.vars.reserve(m.vars.size());
+        bool replaced = false;
+        for (const auto& [v, e] : m.vars) {
+            if (v == pos_var) {
+                nm.vars.emplace_back(new_var, e);
+                replaced = true;
+            } else {
+                nm.vars.emplace_back(v, e);
+            }
+        }
+        if (replaced && nm.vars.size() > 1) {
+            std::sort(nm.vars.begin(), nm.vars.end(), [](const auto& a, const auto& b) {
+                return a.first < b.first;
+            });
+            size_t out = 0;
+            for (size_t i = 0; i < nm.vars.size(); ++i) {
+                if (out > 0 && nm.vars[out - 1].first == nm.vars[i].first) {
+                    nm.vars[out - 1].second += nm.vars[i].second;
+                } else {
+                    nm.vars[out++] = nm.vars[i];
+                }
+            }
+            nm.vars.resize(out);
+        }
+        res.terms.push_back(std::move(nm));
+    }
+    res.canonicalize();
+    return res;
 }
 
 size_t CanonicalPoly::hash() const noexcept {

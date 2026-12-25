@@ -51,7 +51,18 @@ enum class VarType : uint8_t {
     BOOL = 0,
     INT = 1,
     REAL = 2,
+    UNINTERP = 3,
+    ARRAY = 4,
 };
+
+using McsatSortId = uint32_t;
+inline constexpr McsatSortId kBoolSort = 0;
+inline constexpr McsatSortId kIntSort = 1;
+inline constexpr McsatSortId kRealSort = 2;
+inline constexpr McsatSortId kNullSort = 0xFFFFFFFFu;
+
+using FuncSymId = uint32_t;
+inline constexpr FuncSymId kNullFuncSym = 0xFFFFFFFFu;
 
 enum class AssignmentType : uint8_t {
     UNASSIGNED = 0,
@@ -127,12 +138,13 @@ enum class McsatValueKind : uint8_t {
     NONE = 0,
     BOOL = 1,
     LIBPOLY = 2,
+    ABSTRACT = 3, // Abstract domain element ID (UNINTERP / ARRAY sorts)
 };
 
-// RAII value stored on the MCSAT trail (Boolean or exact LibPoly real algebraic / rational / integer).
+// RAII value stored on the MCSAT trail (Boolean, exact LibPoly algebraic/rational/int, or abstract ID).
 class McsatValue {
 public:
-    McsatValue() noexcept : kind_(McsatValueKind::NONE), bool_val_(false) {}
+    McsatValue() noexcept : kind_(McsatValueKind::NONE), bool_val_(false), abstract_val_(0) {}
     ~McsatValue() noexcept { clear(); }
 
     McsatValue(const McsatValue& o);
@@ -146,6 +158,7 @@ public:
     static McsatValue from_int(int64_t z);
     static McsatValue from_bigint(const BigInt& z);
     static McsatValue from_rational(const Rational& r);
+    static McsatValue from_abstract(int64_t id) noexcept;
 
     void clear() noexcept;
 
@@ -153,8 +166,10 @@ public:
     bool is_none() const noexcept { return kind_ == McsatValueKind::NONE; }
     bool is_bool() const noexcept { return kind_ == McsatValueKind::BOOL; }
     bool is_lp() const noexcept { return kind_ == McsatValueKind::LIBPOLY; }
+    bool is_abstract() const noexcept { return kind_ == McsatValueKind::ABSTRACT; }
 
     bool bool_value() const noexcept { return bool_val_; }
+    int64_t abstract_value() const noexcept { return abstract_val_; }
     const lp_value_t& lp_value() const noexcept { return lp_val_; }
     lp_value_t& lp_value() noexcept { return lp_val_; }
 
@@ -165,12 +180,14 @@ public:
 
     bool operator==(const McsatValue& o) const noexcept;
     bool operator!=(const McsatValue& o) const noexcept { return !(*this == o); }
+    size_t hash() const noexcept;
 
     std::string to_string() const;
 
 private:
     McsatValueKind kind_;
     bool bool_val_;
+    int64_t abstract_val_;
     lp_value_t lp_val_{};
 };
 
@@ -233,6 +250,9 @@ struct CanonicalPoly {
     std::pair<CanonicalPoly, BigInt> substitute_rational(TermId pos_var,
                                                          const BigInt& num,
                                                          const BigInt& den) const;
+
+    // Substitute pos_var -> new_var (both positive arithmetic TermIds).
+    CanonicalPoly substitute_var(TermId pos_var, TermId new_var) const;
 
     bool operator==(const CanonicalPoly& o) const noexcept { return terms == o.terms; }
     bool operator!=(const CanonicalPoly& o) const noexcept { return terms != o.terms; }

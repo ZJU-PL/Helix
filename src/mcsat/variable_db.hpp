@@ -27,7 +27,16 @@ public:
     bool is_bool(VariableId v) const noexcept { return get_type(v) == VarType::BOOL; }
     bool is_int(VariableId v) const noexcept { return get_type(v) == VarType::INT; }
     bool is_real(VariableId v) const noexcept { return get_type(v) == VarType::REAL; }
-    bool is_arith(VariableId v) const noexcept { return !is_bool(v); }
+    bool is_arith(VariableId v) const noexcept {
+        const VarType vt = get_type(v);
+        return vt == VarType::INT || vt == VarType::REAL;
+    }
+    bool is_uninterp(VariableId v) const noexcept { return get_type(v) == VarType::UNINTERP; }
+    bool is_array(VariableId v) const noexcept { return get_type(v) == VarType::ARRAY; }
+    bool is_uf_sort(VariableId v) const noexcept {
+        const VarType vt = get_type(v);
+        return vt == VarType::UNINTERP || vt == VarType::ARRAY;
+    }
 
     uint32_t size() const noexcept { return static_cast<uint32_t>(var_to_term_.size()); }
 

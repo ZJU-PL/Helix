@@ -57,13 +57,31 @@ size_t McsatTermTable::ArithIteKeyHash::operator()(const ArithIteKey& k) const n
     return h;
 }
 
+size_t McsatTermTable::UfAppKeyHash::operator()(const UfAppKey& k) const noexcept {
+    size_t h = static_cast<size_t>(k.fid) * 0x9e3779b97f4a7c15ULL;
+    for (TermId a : k.args) hash_combine(h, static_cast<size_t>(a));
+    return h;
+}
+
 McsatTermTable::McsatTermTable() {
     clear();
 }
 
 void McsatTermTable::clear() {
+    sorts_.clear();
+    uninterp_sort_cache_.clear();
+    array_sort_cache_.clear();
+    funcs_.clear();
+
+    // Built-in sorts: kBoolSort=0, kIntSort=1, kRealSort=2
+    sorts_.push_back(McsatSortInfo{VarType::BOOL, "Bool", kNullSort, kNullSort});
+    sorts_.push_back(McsatSortInfo{VarType::INT, "Int", kNullSort, kNullSort});
+    sorts_.push_back(McsatSortInfo{VarType::REAL, "Real", kNullSort, kNullSort});
+
     nodes_.clear();
     bool_cache_.clear();
+    uf_app_cache_.clear();
+    const_array_cache_.clear();
     poly_atom_cache_.clear();
     root_atom_cache_.clear();
     arith_ite_cache_.clear();
@@ -73,8 +91,40 @@ void McsatTermTable::clear() {
     TermNode true_node;
     true_node.kind = TermKind::BOOL_CONST;
     true_node.type = VarType::BOOL;
+    true_node.sort_id = kBoolSort;
     true_node.name = "true";
     nodes_.push_back(std::move(true_node));
+}
+
+McsatSortId McsatTermTable::mk_uninterp_sort(std::string_view name) {
+    std::string key(name);
+    if (auto it = uninterp_sort_cache_.find(key); it != uninterp_sort_cache_.end()) {
+        return it->second;
+    }
+    McsatSortId id = static_cast<McsatSortId>(sorts_.size());
+    sorts_.push_back(McsatSortInfo{VarType::UNINTERP, key, kNullSort, kNullSort});
+    uninterp_sort_cache_.emplace(std::move(key), id);
+    return id;
+}
+
+McsatSortId McsatTermTable::mk_array_sort(McsatSortId idx_sort, McsatSortId elem_sort) {
+    ArraySortKey key{idx_sort, elem_sort};
+    if (auto it = array_sort_cache_.find(key); it != array_sort_cache_.end()) {
+        return it->second;
+    }
+    McsatSortId id = static_cast<McsatSortId>(sorts_.size());
+    std::string nm = "(Array " + sorts_[idx_sort].name + " " + sorts_[elem_sort].name + ")";
+    sorts_.push_back(McsatSortInfo{VarType::ARRAY, std::move(nm), idx_sort, elem_sort});
+    array_sort_cache_.emplace(key, id);
+    return id;
+}
+
+FuncSymId McsatTermTable::mk_func_symbol(std::string_view name,
+                                         std::vector<McsatSortId> arg_sorts,
+                                         McsatSortId ret_sort) {
+    FuncSymId id = static_cast<FuncSymId>(funcs_.size());
+    funcs_.push_back(FuncSymbolInfo{std::string(name), std::move(arg_sorts), ret_sort});
+    return id;
 }
 
 TermId McsatTermTable::add_node(TermNode n) {
@@ -87,6 +137,7 @@ TermId McsatTermTable::mk_bool_var(std::string_view name) {
     TermNode n;
     n.kind = TermKind::BOOL_VAR;
     n.type = VarType::BOOL;
+    n.sort_id = kBoolSort;
     n.name = std::string(name);
     return add_node(std::move(n));
 }
@@ -95,6 +146,7 @@ TermId McsatTermTable::mk_arith_var(std::string_view name, bool is_int_var) {
     TermNode n;
     n.kind = TermKind::ARITH_VAR;
     n.type = is_int_var ? VarType::INT : VarType::REAL;
+    n.sort_id = is_int_var ? kIntSort : kRealSort;
     n.name = std::string(name);
     return add_node(std::move(n));
 }
@@ -107,10 +159,157 @@ TermId McsatTermTable::mk_arith_const(const Rational& r, bool is_int_val) {
     TermNode n;
     n.kind = TermKind::ARITH_CONST;
     n.type = is_int_val ? VarType::INT : VarType::REAL;
+    n.sort_id = is_int_val ? kIntSort : kRealSort;
     n.const_val = r;
     TermId id = add_node(std::move(n));
     arith_const_cache_.emplace(std::move(key), id);
     return id;
+}
+
+TermId McsatTermTable::mk_uninterp_var(std::string_view name, McsatSortId sort_id) {
+    TermNode n;
+    n.kind = TermKind::UNINTERP_VAR;
+    n.type = sorts_[sort_id].kind;
+    n.sort_id = sort_id;
+    n.name = std::string(name);
+    return add_node(std::move(n));
+}
+
+TermId McsatTermTable::mk_uf_app(FuncSymId fid, std::vector<TermId> args) {
+    for (TermId& a : args) {
+        if (!is_bool(a)) a = unsigned_term(a);
+    }
+    UfAppKey key{fid, args};
+    if (auto it = uf_app_cache_.find(key); it != uf_app_cache_.end()) {
+        return it->second;
+    }
+    const McsatSortId ret_sort = funcs_[fid].ret_sort;
+    TermNode n;
+    n.kind = TermKind::UF_APP;
+    n.type = sorts_[ret_sort].kind;
+    n.sort_id = ret_sort;
+    n.func_id = fid;
+    n.children = std::move(args);
+    TermId id = add_node(std::move(n));
+    uf_app_cache_.emplace(std::move(key), id);
+    return id;
+}
+
+TermId McsatTermTable::mk_select(TermId arr, TermId idx) {
+    arr = unsigned_term(arr);
+    if (!is_bool(idx)) idx = unsigned_term(idx);
+    VecKey key{TermKind::SELECT, {arr, idx}};
+    if (auto it = bool_cache_.find(key); it != bool_cache_.end()) {
+        return it->second;
+    }
+    const McsatSortId arr_sort = sort_of(arr);
+    const McsatSortId elem_sort = sorts_[arr_sort].elem_sort;
+    TermNode n;
+    n.kind = TermKind::SELECT;
+    n.type = sorts_[elem_sort].kind;
+    n.sort_id = elem_sort;
+    n.children = {arr, idx};
+    TermId id = add_node(std::move(n));
+    bool_cache_.emplace(std::move(key), id);
+    return id;
+}
+
+TermId McsatTermTable::mk_store(TermId arr, TermId idx, TermId val) {
+    arr = unsigned_term(arr);
+    if (!is_bool(idx)) idx = unsigned_term(idx);
+    if (!is_bool(val)) val = unsigned_term(val);
+    VecKey key{TermKind::STORE, {arr, idx, val}};
+    if (auto it = bool_cache_.find(key); it != bool_cache_.end()) {
+        return it->second;
+    }
+    const McsatSortId arr_sort = sort_of(arr);
+    TermNode n;
+    n.kind = TermKind::STORE;
+    n.type = VarType::ARRAY;
+    n.sort_id = arr_sort;
+    n.children = {arr, idx, val};
+    TermId id = add_node(std::move(n));
+    bool_cache_.emplace(std::move(key), id);
+    return id;
+}
+
+TermId McsatTermTable::mk_const_array(McsatSortId array_sort_id, TermId default_val) {
+    if (!is_bool(default_val)) default_val = unsigned_term(default_val);
+    ConstArrayKey key{array_sort_id, default_val};
+    if (auto it = const_array_cache_.find(key); it != const_array_cache_.end()) {
+        return it->second;
+    }
+    TermNode n;
+    n.kind = TermKind::CONST_ARRAY;
+    n.type = VarType::ARRAY;
+    n.sort_id = array_sort_id;
+    n.children = {default_val};
+    TermId id = add_node(std::move(n));
+    const_array_cache_.emplace(key, id);
+    return id;
+}
+
+TermId McsatTermTable::mk_term_eq(TermId a, TermId b) {
+    a = unsigned_term(a);
+    b = unsigned_term(b);
+    if (a == b) return kTrueTerm;
+    if (a > b) std::swap(a, b);
+    VecKey key{TermKind::TERM_EQ, {a, b}};
+    if (auto it = bool_cache_.find(key); it != bool_cache_.end()) {
+        return it->second;
+    }
+    TermNode n;
+    n.kind = TermKind::TERM_EQ;
+    n.type = VarType::BOOL;
+    n.sort_id = kBoolSort;
+    n.children = {a, b};
+    TermId id = add_node(std::move(n));
+    bool_cache_.emplace(std::move(key), id);
+    return id;
+}
+
+TermId McsatTermTable::mk_term_ite(TermId c, TermId t, TermId e) {
+    t = unsigned_term(t);
+    e = unsigned_term(e);
+    if (c == kTrueTerm) return t;
+    if (c == kFalseTerm) return e;
+    if (t == e) return t;
+    if (is_neg_term(c)) {
+        c = unsigned_term(c);
+        std::swap(t, e);
+    }
+    VecKey key{TermKind::TERM_ITE, {c, t, e}};
+    if (auto it = bool_cache_.find(key); it != bool_cache_.end()) {
+        return it->second;
+    }
+    TermNode n;
+    n.kind = TermKind::TERM_ITE;
+    n.type = type(t);
+    n.sort_id = sort_of(t);
+    n.children = {c, t, e};
+    TermId id = add_node(std::move(n));
+    bool_cache_.emplace(std::move(key), id);
+    return id;
+}
+
+TermId McsatTermTable::mk_any_eq(TermId a, TermId b) {
+    if (a == b) return kTrueTerm;
+    if (is_bool(a)) {
+        return mk_bool_eq(a, b);
+    }
+    if (is_arith(a)) {
+        a = unsigned_term(a);
+        b = unsigned_term(b);
+        if (a == b) return kTrueTerm;
+        RationalPoly ra = (kind(a) == TermKind::ARITH_CONST)
+                              ? RationalPoly::from_rational(node(a).const_val)
+                              : RationalPoly::from_var(a);
+        RationalPoly rb = (kind(b) == TermKind::ARITH_CONST)
+                              ? RationalPoly::from_rational(node(b).const_val)
+                              : RationalPoly::from_var(b);
+        return mk_rpoly_eq(ra, rb);
+    }
+    return mk_term_eq(a, b);
 }
 
 TermId McsatTermTable::mk_or(std::vector<TermId> args) {
@@ -290,6 +489,7 @@ TermId McsatTermTable::mk_arith_ite_term(TermId c,
     TermNode n;
     n.kind = TermKind::ARITH_ITE;
     n.type = is_int_ite ? VarType::INT : VarType::REAL;
+    n.sort_id = is_int_ite ? kIntSort : kRealSort;
     n.children = {c};
     n.ite_then = std::move(pt);
     n.ite_else = std::move(pe);
@@ -517,54 +717,70 @@ TermId McsatTermTable::substitute_frontier(TermId t, TermId pos_var, TermId subs
         return root_neg ? negate_term(subst) : subst;
     }
 
-    const bool bool_subst = is_bool(pos_var);
     const bool arith_const_subst = is_arith(pos_var) && kind(subst) == TermKind::ARITH_CONST;
-    if (!bool_subst && !arith_const_subst) return t;
+    const bool arith_var_subst = is_arith(pos_var) && is_arith(subst) && !arith_const_subst;
 
     auto subst_arith_atom = [&](TermId atom_pos) -> TermId {
         const TermKind ak = kind(atom_pos);
-        const Rational& r = node(subst).const_val;
-        if (ak == TermKind::POLY_EQ0 || ak == TermKind::POLY_GE0) {
-            auto [new_p, den] = node(atom_pos).poly.substitute_rational(
-                pos_var, r.numerator(), r.denominator());
-            (void)den; // den > 0, preserves sign & zero set
-            return (ak == TermKind::POLY_EQ0) ? mk_poly_eq0(std::move(new_p))
-                                              : mk_poly_ge0(std::move(new_p));
-        }
-        if (ak == TermKind::ROOT_ATOM) {
-            const TermId rvar = node(atom_pos).root_var;
-            if (rvar == pos_var) return atom_pos;
-            auto [new_p, den] = node(atom_pos).poly.substitute_rational(
-                pos_var, r.numerator(), r.denominator());
-            (void)den;
-            if (new_p.is_constant()) return atom_pos;
-            bool has_rvar = false;
-            for (const auto& m : new_p.terms) {
-                for (const auto& [v, _] : m.vars) {
-                    if (v == rvar) { has_rvar = true; break; }
-                }
-                if (has_rvar) break;
+        if (arith_const_subst) {
+            const Rational& r = node(subst).const_val;
+            if (ak == TermKind::POLY_EQ0 || ak == TermKind::POLY_GE0) {
+                auto [new_p, den] = node(atom_pos).poly.substitute_rational(
+                    pos_var, r.numerator(), r.denominator());
+                (void)den; // den > 0, preserves sign & zero set
+                return (ak == TermKind::POLY_EQ0) ? mk_poly_eq0(std::move(new_p))
+                                                  : mk_poly_ge0(std::move(new_p));
             }
-            if (!has_rvar) return atom_pos;
-            return mk_root_atom(rvar, node(atom_pos).root_index,
-                                std::move(new_p), node(atom_pos).root_rel);
+            if (ak == TermKind::ROOT_ATOM) {
+                const TermId rvar = node(atom_pos).root_var;
+                if (rvar == pos_var) return atom_pos;
+                auto [new_p, den] = node(atom_pos).poly.substitute_rational(
+                    pos_var, r.numerator(), r.denominator());
+                (void)den;
+                if (new_p.is_constant()) return atom_pos;
+                bool has_rvar = false;
+                for (const auto& m : new_p.terms) {
+                    for (const auto& [v, _] : m.vars) {
+                        if (v == rvar) { has_rvar = true; break; }
+                    }
+                    if (has_rvar) break;
+                }
+                if (!has_rvar) return atom_pos;
+                return mk_root_atom(rvar, node(atom_pos).root_index,
+                                    std::move(new_p), node(atom_pos).root_rel);
+            }
+        } else if (arith_var_subst) {
+            const TermId new_v = unsigned_term(subst);
+            if (ak == TermKind::POLY_EQ0 || ak == TermKind::POLY_GE0) {
+                CanonicalPoly new_p = node(atom_pos).poly.substitute_var(pos_var, new_v);
+                return (ak == TermKind::POLY_EQ0) ? mk_poly_eq0(std::move(new_p))
+                                                  : mk_poly_ge0(std::move(new_p));
+            }
         }
         return atom_pos;
     };
 
     const TermKind rk = kind(root_pos);
     if (rk == TermKind::POLY_EQ0 || rk == TermKind::POLY_GE0 || rk == TermKind::ROOT_ATOM) {
-        if (!arith_const_subst) return t;
+        if (!arith_const_subst && !arith_var_subst) return t;
         TermId res = subst_arith_atom(root_pos);
         return root_neg ? negate_term(res) : res;
     }
-    if (rk != TermKind::OR && rk != TermKind::XOR &&
-        rk != TermKind::BOOL_EQ && rk != TermKind::BOOL_ITE) {
+
+    auto is_compound_subst_kind = [](TermKind k) noexcept {
+        return k == TermKind::OR || k == TermKind::XOR ||
+               k == TermKind::BOOL_EQ || k == TermKind::BOOL_ITE ||
+               k == TermKind::TERM_EQ || k == TermKind::TERM_ITE ||
+               k == TermKind::UF_APP || k == TermKind::SELECT ||
+               k == TermKind::STORE || k == TermKind::CONST_ARRAY;
+    };
+
+    if (!is_compound_subst_kind(rk)) {
         return t;
     }
 
-    // Iterative, memoized substitution on Boolean DAGs (OR / XOR / BOOL_EQ / BOOL_ITE),
-    // stopping at any proper subterm marked as a frontier boundary.
+    // Iterative, memoized substitution on term DAGs, stopping at any proper subterm
+    // marked as a frontier boundary.
     std::unordered_map<TermId, TermId> memo;
     struct Frame {
         TermId pos;
@@ -597,11 +813,10 @@ TermId McsatTermTable::substitute_frontier(TermId t, TermId pos_var, TermId subs
         const TermKind k = kind(pos);
         if (!f.expanded) {
             if (k == TermKind::POLY_EQ0 || k == TermKind::POLY_GE0 || k == TermKind::ROOT_ATOM) {
-                memo.emplace(pos, arith_const_subst ? subst_arith_atom(pos) : pos);
+                memo.emplace(pos, (arith_const_subst || arith_var_subst) ? subst_arith_atom(pos) : pos);
                 continue;
             }
-            if (k == TermKind::OR || k == TermKind::XOR ||
-                k == TermKind::BOOL_EQ || k == TermKind::BOOL_ITE) {
+            if (is_compound_subst_kind(k)) {
                 stk.push_back(Frame{pos, true});
                 const auto& ch = node(pos).children;
                 for (size_t i = ch.size(); i-- > 0;) {
@@ -641,6 +856,46 @@ TermId McsatTermTable::substitute_frontier(TermId t, TermId pos_var, TermId subs
             const TermId st = lookup(tb);
             const TermId se = lookup(eb);
             if (sc != c || st != tb || se != eb) res = mk_bool_ite(sc, st, se);
+        } else if (k == TermKind::TERM_EQ) {
+            const TermId a = node(pos).children[0];
+            const TermId b = node(pos).children[1];
+            const TermId sa = lookup(a);
+            const TermId sb = lookup(b);
+            if (sa != a || sb != b) res = mk_term_eq(sa, sb);
+        } else if (k == TermKind::TERM_ITE) {
+            const TermId c = node(pos).children[0];
+            const TermId tb = node(pos).children[1];
+            const TermId eb = node(pos).children[2];
+            const TermId sc = lookup(c);
+            const TermId st = lookup(tb);
+            const TermId se = lookup(eb);
+            if (sc != c || st != tb || se != eb) res = mk_term_ite(sc, st, se);
+        } else if (k == TermKind::UF_APP) {
+            std::vector<TermId> ch = node(pos).children;
+            bool changed = false;
+            for (TermId& c : ch) {
+                TermId sc = lookup(c);
+                if (sc != c) { c = sc; changed = true; }
+            }
+            if (changed) res = mk_uf_app(node(pos).func_id, std::move(ch));
+        } else if (k == TermKind::SELECT) {
+            const TermId a = node(pos).children[0];
+            const TermId idx = node(pos).children[1];
+            const TermId sa = lookup(a);
+            const TermId si = lookup(idx);
+            if (sa != a || si != idx) res = mk_select(sa, si);
+        } else if (k == TermKind::STORE) {
+            const TermId a = node(pos).children[0];
+            const TermId idx = node(pos).children[1];
+            const TermId val = node(pos).children[2];
+            const TermId sa = lookup(a);
+            const TermId si = lookup(idx);
+            const TermId sv = lookup(val);
+            if (sa != a || si != idx || sv != val) res = mk_store(sa, si, sv);
+        } else if (k == TermKind::CONST_ARRAY) {
+            const TermId dv = node(pos).children[0];
+            const TermId sdv = lookup(dv);
+            if (sdv != dv) res = mk_const_array(node(pos).sort_id, sdv);
         }
         memo.emplace(pos, res);
     }
@@ -676,6 +931,7 @@ std::string McsatTermTable::to_string(TermId t) const {
         case TermKind::BOOL_CONST: os << "true"; break;
         case TermKind::BOOL_VAR:
         case TermKind::ARITH_VAR:
+        case TermKind::UNINTERP_VAR:
             os << (n.name.empty() ? ("v" + std::to_string(term_index(t))) : n.name);
             break;
         case TermKind::ARITH_CONST:
@@ -692,14 +948,31 @@ std::string McsatTermTable::to_string(TermId t) const {
             os << ")";
             break;
         case TermKind::BOOL_EQ:
+        case TermKind::TERM_EQ:
             os << "(= " << to_string(n.children[0]) << " " << to_string(n.children[1]) << ")";
             break;
         case TermKind::BOOL_ITE:
+        case TermKind::TERM_ITE:
             os << "(ite " << to_string(n.children[0]) << " " << to_string(n.children[1])
                << " " << to_string(n.children[2]) << ")";
             break;
         case TermKind::ARITH_ITE:
             os << "(aite#" << term_index(t) << ")";
+            break;
+        case TermKind::UF_APP:
+            os << "(" << funcs_[n.func_id].name;
+            for (TermId c : n.children) os << " " << to_string(c);
+            os << ")";
+            break;
+        case TermKind::SELECT:
+            os << "(select " << to_string(n.children[0]) << " " << to_string(n.children[1]) << ")";
+            break;
+        case TermKind::STORE:
+            os << "(store " << to_string(n.children[0]) << " " << to_string(n.children[1])
+               << " " << to_string(n.children[2]) << ")";
+            break;
+        case TermKind::CONST_ARRAY:
+            os << "((as const " << sorts_[n.sort_id].name << ") " << to_string(n.children[0]) << ")";
             break;
         case TermKind::POLY_EQ0:
             os << "(= (" << poly_to_string(n.poly) << ") 0)";

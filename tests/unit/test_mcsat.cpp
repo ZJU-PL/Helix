@@ -1490,6 +1490,463 @@ static void test_bool_explain_evaluation_and_conflict() {
     std::cout << "[PASS] test_bool_explain_evaluation_and_conflict\n";
     ++g_passed;
 }
+
+static void test_mcsat_eq_uf_basic() {
+    // 1. Pure QF_UF (:mcsat=on): congruence chain, diamond, multi-arg, predicates, negated Bool args
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UF)
+        (declare-sort U 0)
+        (declare-fun f (U) U)
+        (declare-const a U)
+        (assert (= (f (f (f a))) a))
+        (assert (= (f (f a)) a))
+        (assert (not (= (f a) a)))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UF)
+        (declare-sort U 0)
+        (declare-fun f (U) U)
+        (declare-const a U) (declare-const b U) (declare-const c U) (declare-const d U)
+        (assert (or (= a b) (= a c)))
+        (assert (or (= b d) (= c d)))
+        (assert (or (= a b) (= c d)))
+        (assert (or (= a c) (= b d)))
+        (assert (not (= (f a) (f d))))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UF)
+        (declare-sort U 0)
+        (declare-fun g (U U) U)
+        (declare-fun P (U) Bool)
+        (declare-const a U) (declare-const b U) (declare-const c U) (declare-const d U)
+        (assert (= a c))
+        (assert (= b d))
+        (assert (P (g a b)))
+        (assert (not (P (g c d))))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    // Negated Bool argument inside UF
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UF)
+        (declare-fun h (Bool) Bool)
+        (declare-const p Bool) (declare-const q Bool)
+        (assert (= (not p) q))
+        (assert (h (not p)))
+        (assert (not (h q)))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    // SAT QF_UF with get-model, get-value, TERM_ITE, distinct, and --check-models
+    {
+        std::string out = run_smt2(R"(
+            (set-logic QF_UF)
+            (set-option :produce-models true)
+            (declare-sort U 0)
+            (declare-fun f (U) U)
+            (declare-fun P (U) Bool)
+            (declare-const a U) (declare-const b U) (declare-const c U)
+            (declare-const flag Bool)
+            (assert (distinct a b c))
+            (assert (= (f a) b))
+            (assert (= (f b) c))
+            (assert (= (ite flag a b) (f a)))
+            (assert (P (f a)))
+            (assert (not (P a)))
+            (check-sat)
+            (get-model)
+        )", {{":mcsat", "on"}, {":model-check-mode", "true"}});
+        CHECK(out.find("sat\n") == 0);
+        CHECK(out.find("define-fun f") != std::string::npos);
+        CHECK(out.find("define-fun P") != std::string::npos);
+    }
+
+    std::cout << "[PASS] test_mcsat_eq_uf_basic\n";
+    ++g_passed;
+}
+
+static void test_mcsat_uf_nl_arith() {
+    // 1. QF_UFNRA: algebraic root equality forces UF congruence!
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UFNRA)
+        (declare-fun f (Real) Real)
+        (declare-const x Real) (declare-const y Real)
+        (assert (= (* x x) 2.0)) (assert (> x 0.0))
+        (assert (= (* y y) 2.0)) (assert (> y 0.0))
+        (assert (not (= (f x) (f y))))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "unsat");
+
+    // 2. QF_UFNRA SAT with algebraic real args and algebraic real UF return + --check-models
+    {
+        std::string out = run_smt2(R"(
+            (set-logic QF_UFNRA)
+            (set-option :produce-models true)
+            (declare-fun f (Real) Real)
+            (declare-const x Real)
+            (assert (= (* x x) 2.0)) (assert (> x 0.0))
+            (assert (= (* (f x) (f x)) 3.0)) (assert (> (f x) 0.0))
+            (check-sat)
+            (get-model)
+        )", {{":model-check-mode", "true"}});
+        CHECK(out.find("sat\n") == 0);
+        CHECK(out.find("define-fun f") != std::string::npos);
+    }
+
+    // 3. Compound polynomial argument purification in UF
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UFNRA)
+        (declare-fun f (Real) Real)
+        (declare-const x Real) (declare-const y Real)
+        (assert (= (+ (* x x) 1.0) y))
+        (assert (= (f (+ (* x x) 1.0)) 7.0))
+        (assert (not (= (f y) 7.0)))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "unsat");
+
+    // 4. QF_UFNIA UNSAT & SAT with nonlinear arithmetic + UF
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UFNIA)
+        (declare-fun f (Int) Int)
+        (declare-const x Int)
+        (assert (= (+ (* x x) (- (* 2 x)) 1) 0))
+        (assert (not (= (f x) (f 1))))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UFNIA)
+        (declare-fun f (Int) Int)
+        (declare-const x Int) (declare-const y Int)
+        (assert (= (* x y) 6))
+        (assert (> x 1)) (assert (> y 1))
+        (assert (= (+ (f x) (f y)) 10))
+        (assert (not (= (f x) (f y))))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "sat");
+
+    // 5. QF_UFNIRA mixed Int/Real: non-integer Real equated to Int must be UNSAT!
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UFNIRA)
+        (declare-fun f (Real) Real)
+        (declare-const k Int) (declare-const r Real)
+        (assert (= (to_real k) r))
+        (assert (= (* 2.0 r) 1.0))
+        (assert (= (f r) 5.0))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UFNIRA)
+        (declare-fun f (Real) Real)
+        (declare-const k Int) (declare-const r Real)
+        (assert (= (to_real k) r))
+        (assert (= (* k k) 9))
+        (assert (> k 0))
+        (assert (not (= (f r) (f 3.0))))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "unsat");
+
+    // 6. ROOT_ATOM + UF arithmetic propagation interaction
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UFNRA)
+        (declare-sort U 0)
+        (declare-fun g (U) Real)
+        (declare-const a U) (declare-const b U)
+        (declare-const x Real) (declare-const y Real)
+        (assert (= a b))
+        (assert (= (* x x) 2.0)) (assert (> x 0.0))
+        (assert (= (g a) x))
+        (assert (= y (g b)))
+        (assert (not (= (* y y) 2.0)))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "unsat");
+
+    std::cout << "[PASS] test_mcsat_uf_nl_arith\n";
+    ++g_passed;
+}
+
+static void test_mcsat_weq_arrays() {
+    // 1. ROW1 & ROW2 & multi-step weak-eq chain (QF_AX, :mcsat=on)
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_AX)
+        (declare-sort I 0) (declare-sort E 0)
+        (declare-const a (Array I E))
+        (declare-const i I) (declare-const v E)
+        (assert (not (= (select (store a i v) i) v)))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_AX)
+        (declare-sort I 0) (declare-sort E 0)
+        (declare-const a (Array I E))
+        (declare-const i1 I) (declare-const i2 I) (declare-const j I)
+        (declare-const v1 E) (declare-const v2 E)
+        (assert (not (= j i1)))
+        (assert (not (= j i2)))
+        (assert (not (= (select (store (store a i1 v1) i2 v2) j) (select a j))))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    // 2. Extensionality (EXT): store-select identity, commuting stores, double-write
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_AX)
+        (declare-sort I 0) (declare-sort E 0)
+        (declare-const a (Array I E)) (declare-const i I)
+        (assert (not (= (store a i (select a i)) a)))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_AX)
+        (declare-sort I 0) (declare-sort E 0)
+        (declare-const a (Array I E))
+        (declare-const i I) (declare-const j I)
+        (declare-const v E) (declare-const w E)
+        (assert (not (= i j)))
+        (assert (not (= (store (store a i v) j w) (store (store a j w) i v))))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_AX)
+        (declare-sort I 0) (declare-sort E 0)
+        (declare-const a (Array I E))
+        (declare-const i I) (declare-const v1 E) (declare-const v2 E)
+        (assert (not (= (store (store a i v1) i v2) (store a i v2))))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    // 3. Extensionality SAT: distinguishable arrays with --check-models & get-model
+    {
+        std::string out = run_smt2(R"(
+            (set-logic QF_ALIA)
+            (set-option :produce-models true)
+            (declare-const a (Array Int Int))
+            (declare-const b (Array Int Int))
+            (declare-const i Int) (declare-const v Int)
+            (assert (not (= a (store a i v))))
+            (assert (not (= a b)))
+            (assert (= (select (store a i v) i) 42))
+            (check-sat)
+            (get-model)
+        )", {{":mcsat", "on"}, {":model-check-mode", "true"}});
+        CHECK(out.find("sat\n") == 0);
+        CHECK(out.find("define-fun a") != std::string::npos);
+        CHECK(out.find("define-fun b") != std::string::npos);
+    }
+
+    // 4. CONST_ARRAY: ROW_CONST, EXT_CONST, infinite index impossibility
+    CHECK(trim(run_smt2(R"(
+        (set-logic ALL)
+        (declare-const i Int) (declare-const j Int)
+        (assert (not (= i j)))
+        (assert (not (= (select (store ((as const (Array Int Int)) 5) i 7) j) 5)))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic ALL)
+        (declare-const x Int)
+        (assert (= x 5))
+        (assert (not (= ((as const (Array Int Int)) 5) ((as const (Array Int Int)) x))))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic ALL)
+        (declare-const i Int)
+        (assert (= (store ((as const (Array Int Int)) 0) i 1) ((as const (Array Int Int)) 1)))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    // 5. Finite Bool-indexed arrays (EXT_BOOL): 5 distinct (Array Bool Bool) is UNSAT, 4 is SAT!
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_AX)
+        (declare-const a1 (Array Bool Bool))
+        (declare-const a2 (Array Bool Bool))
+        (declare-const a3 (Array Bool Bool))
+        (declare-const a4 (Array Bool Bool))
+        (declare-const a5 (Array Bool Bool))
+        (assert (distinct a1 a2 a3 a4 a5))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_AX)
+        (declare-const a1 (Array Bool Bool))
+        (declare-const a2 (Array Bool Bool))
+        (declare-const a3 (Array Bool Bool))
+        (declare-const a4 (Array Bool Bool))
+        (assert (distinct a1 a2 a3 a4))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+
+    // 6. Bool-codomain pigeonhole: 3 distinct arrays differing at a single index over Bool -> UNSAT!
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_ALIA)
+        (declare-const a (Array Int Bool))
+        (declare-const i Int)
+        (declare-const x Bool) (declare-const y Bool)
+        (assert (distinct a (store a i x) (store a i y)))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    // 7. Nested arrays (Array Int (Array Int Int))
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_ALIA)
+        (declare-const a (Array Int (Array Int Int)))
+        (declare-const i Int) (declare-const j Int)
+        (assert (not (= (select (select (store a i (store (select a i) j 42)) i) j) 42)))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_ALIA)
+        (declare-const a (Array Int (Array Int Int)))
+        (declare-const b (Array Int (Array Int Int)))
+        (declare-const i Int) (declare-const j Int)
+        (assert (= b (store a i (store (select a i) j 42))))
+        (assert (not (= a b)))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+
+    // 8. Combined QF_AUFNRA & QF_AUFNIA (NL arith + UF + Arrays)
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_AUFNRA)
+        (declare-fun f (Real) Real)
+        (declare-const a (Array Real Real))
+        (declare-const x Real) (declare-const y Real)
+        (assert (= (* x x) 2.0)) (assert (> x 0.0))
+        (assert (= (* y y) 2.0)) (assert (> y 0.0))
+        (assert (not (= (select (store a x (f y)) y) (f x))))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "unsat");
+
+    {
+        std::string out = run_smt2(R"(
+            (set-logic QF_AUFNIA)
+            (set-option :produce-models true)
+            (declare-fun f (Int) Int)
+            (declare-const a (Array Int Int))
+            (declare-const x Int) (declare-const y Int)
+            (assert (= (* x y) 12))
+            (assert (> x 1)) (assert (> y 1))
+            (assert (= (select (store a x (f y)) x) 99))
+            (assert (= (f x) (+ x y)))
+            (assert (not (= (select a x) 99)))
+            (check-sat)
+            (get-model)
+        )", {{":model-check-mode", "true"}});
+        CHECK(out.find("sat\n") == 0);
+        CHECK(out.find("define-fun f") != std::string::npos);
+        CHECK(out.find("define-fun a") != std::string::npos);
+    }
+
+    std::cout << "[PASS] test_mcsat_weq_arrays\n";
+    ++g_passed;
+}
+
+static void test_mcsat_uf_weq_incremental() {
+    // 1. Push/pop with UF, Arrays, and ROW1 inside popped scope
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_AUFNIA)
+        (declare-fun f (Int) Int)
+        (declare-const a (Array Int Int))
+        (declare-const x Int) (declare-const y Int)
+        (assert (= (* x x) (* y y)))
+        (assert (> x 0))
+        (push 1)
+        (assert (> y 0))
+        (assert (not (= (select (store a x (f x)) y) (f y))))
+        (check-sat)
+        (pop 1)
+        (assert (< y 0))
+        (assert (= (select (store a x (f x)) y) 10))
+        (assert (= (f y) 20))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "unsat\nsat");
+
+    // 2. Incremental variable elimination in batch 1, then UF references that variable in batch 2!
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UFNIA)
+        (declare-fun f (Int) Int)
+        (declare-const x Int) (declare-const y Int)
+        (assert (= x 5))
+        (assert (= (* y y) 25))
+        (check-sat)
+        (assert (> y 0))
+        (assert (not (= (f x) (f y))))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "sat\nunsat");
+
+    // 3. check-sat-assuming + get-unsat-assumptions on QF_UFNRA
+    {
+        std::string out = run_smt2(R"(
+            (set-logic QF_UFNRA)
+            (set-option :produce-unsat-assumptions true)
+            (declare-fun f (Real) Real)
+            (declare-const x Real) (declare-const y Real)
+            (declare-const p1 Bool) (declare-const p2 Bool) (declare-const p3 Bool)
+            (assert (=> p1 (and (= (* x x) 2.0) (> x 0.0))))
+            (assert (=> p2 (and (= (* y y) 2.0) (> y 0.0))))
+            (assert (=> p3 (not (= (f x) (f y)))))
+            (check-sat-assuming (p1 p2 p3))
+            (get-unsat-assumptions)
+            (check-sat-assuming (p1 p2))
+        )", {{":model-check-mode", "true"}});
+        CHECK(out.find("unsat\n") == 0);
+        CHECK(out.find("p1") != std::string::npos);
+        CHECK(out.find("p2") != std::string::npos);
+        CHECK(out.find("p3") != std::string::npos);
+        CHECK(out.find("\nsat") != std::string::npos);
+    }
+
+    // 4. Regression: [backjump-learn] must resolve theory propagation in NaPlugin eval conflicts
+    //    (must not stop on tautology P \/ ~P and falsely declare UNSAT).
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_ANIA)
+        (declare-fun x52 () Int)(declare-fun x6 () Int)
+        (declare-fun x29 () Int)(declare-fun x21 () Int)(declare-fun x42 () Int)
+        (declare-fun x19 () Int)(declare-fun x18 () Int)(declare-fun x47 () Int)
+        (declare-fun x11 () Int)(declare-fun x24 () (Array Int Int))
+        (assert (= x11 x21))
+        (assert (let ((x13 (* x29 1))) (let ((x28 (+ x21 x13))) (let ((x7 (* x29 4))) (let ((x38 (+ x19 x7)))
+          (let ((x20 (* x29 3))) (let ((x12 (+ x20 x6))) (let ((x26 (* 2 x29))) (let ((x37 (+ x26 x47)))
+          (let ((x50 (store x24 x37 (+ 1 (select x24 x37)))))
+          (let ((x17 (store x50 x12 (+ (select x50 x12) 1))))
+          (let ((x5 (store x17 x38 (+ (select x17 x38) 1))))
+          (let ((x9 (store x5 x28 (+ (select x5 x28) 1))))
+          (let ((x33 (+ x11 x7))) (let ((x45 (+ x20 x52))) (let ((x51 (+ x42 x26))) (let ((x48 (+ x13 x18)))
+          (let ((x22 (store x24 x48 (+ (select x24 x48) 1))))
+          (let ((x16 (store x22 x51 (+ 1 (select x22 x51)))))
+          (let ((x32 (store x16 x45 (+ 1 (select x16 x45)))))
+          (let ((x41 (store x32 x33 (+ 1 (select x32 x33)))))
+            (= x9 x41))))))))))))))))))))))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+
+    // 5. Regression: Preprocessor must not eliminate v = (select (select a i) j) and drop the select
+    //    from McsatSolver (would break model construction / --check-models).
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_ANIA)
+        (declare-const a (Array Int (Array Int Int)))
+        (declare-const b (Array Int (Array Int Int)))
+        (declare-const i Int) (declare-const j Int) (declare-const v Int)
+        (assert (= b (store a i (store (select a i) (+ j 10) 0))))
+        (assert (= v (select (select b i) j)))
+        (assert (not (= a b)))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+
+    std::cout << "[PASS] test_mcsat_uf_weq_incremental\n";
+    ++g_passed;
+}
 #endif // HELIX_HAS_LIBPOLY
 
 int run_mcsat_tests() {
@@ -1508,6 +1965,10 @@ int run_mcsat_tests() {
     test_smt2_options_and_edge_cases();
     test_mcsat_review_regressions();
     test_bool_explain_evaluation_and_conflict();
+    test_mcsat_eq_uf_basic();
+    test_mcsat_uf_nl_arith();
+    test_mcsat_weq_arrays();
+    test_mcsat_uf_weq_incremental();
     std::cout << "\nAll " << g_passed << " MCSAT unit tests passed!\n";
 #else
     std::cout << "[SKIP] MCSAT tests skipped (HELIX_HAS_LIBPOLY not defined)\n";

@@ -468,7 +468,7 @@ bool BoolPlugin::explain_evaluation(TermId t, const McsatValue& expected,
     }
 
     if (root_kind == TermKind::POLY_EQ0 || root_kind == TermKind::POLY_GE0 ||
-        root_kind == TermKind::ROOT_ATOM) {
+        root_kind == TermKind::ROOT_ATOM || root_kind == TermKind::TERM_EQ) {
         const Evaluator* ev = ctx_->evaluator();
         return ev != nullptr && ev->evaluates(root_pos, McsatValue::from_bool(want_pos), out_vars);
     }
@@ -562,7 +562,8 @@ bool BoolPlugin::explain_evaluation(TermId t, const McsatValue& expected,
                 continue;
             }
 
-            if (k == TermKind::POLY_EQ0 || k == TermKind::POLY_GE0 || k == TermKind::ROOT_ATOM) {
+            if (k == TermKind::POLY_EQ0 || k == TermKind::POLY_GE0 ||
+                k == TermKind::ROOT_ATOM || k == TermKind::TERM_EQ) {
                 NodeEval ne;
                 if (const Evaluator* ev = ctx_->evaluator()) {
                     std::vector<VariableId> av;

@@ -53,6 +53,8 @@ public:
     bool explain_evaluation(TermId t, const McsatValue& expected,
                             std::vector<VariableId>& out_vars) const override;
     bool simplify_conflict_literal(TermId lit, std::vector<TermId>& out_lits) override;
+    bool eliminate_var_in_root_atom(TermId true_lit, TermId pos_var, TermId subst,
+                                    std::vector<TermId>& out_true_lits);
 
     void push() override;
     void pop() override;
@@ -169,6 +171,7 @@ private:
     // Constraints & watches
     std::unordered_map<VariableId, PolyConstraint> constraints_;
     std::vector<VariableId> all_constraint_vars_;
+    std::vector<VariableId> arith_const_vars_;
     WatchListManager wlm_;
     ConstraintUnitInfo unit_info_;
     NaFeasibleSetDB feasible_set_db_;

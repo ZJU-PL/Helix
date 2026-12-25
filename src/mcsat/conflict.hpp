@@ -7,6 +7,7 @@
 #include "mcsat/variable_db.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -32,14 +33,24 @@ public:
     bool contains_top_var(VariableId var) const noexcept;
     bool contains_at_conflict_level(VariableId var) const noexcept;
     uint32_t literal_count_of(VariableId var) const noexcept;
+    bool single_literal_has_complement(VariableId var) const noexcept {
+        auto it = var_to_disjuncts_.find(var);
+        if (it == var_to_disjuncts_.end() || it->second.size() != 1) return false;
+        return disjunct_set_.count(negate_term(it->second[0])) > 0;
+    }
 
     void set_check_false(bool v) noexcept { check_false_ = v; }
     void remove_decision_var(VariableId var);
     void recompute_level_info();
 
+    // Optional callback to eliminate `pos_var = subst` inside a ROOT_ATOM literal via CAD projection.
+    using RootAtomElimFn = std::function<bool(TermId true_lit, TermId pos_var, TermId subst,
+                                              std::vector<TermId>& out_true_lits)>;
+
     // Resolves top propagation `var` using `(and reasons) => (var = substitution)`
     // and pops `var` from the trail.
-    void resolve_propagation(VariableId var, TermId substitution, const std::vector<TermId>& reasons);
+    void resolve_propagation(VariableId var, TermId substitution, const std::vector<TermId>& reasons,
+                             const RootAtomElimFn& root_atom_elim = {});
 
     const std::vector<TermId>& disjuncts() const noexcept { return disjunct_list_; }
     const std::unordered_map<VariableId, uint32_t>& all_vars() const noexcept { return vars_all_; }

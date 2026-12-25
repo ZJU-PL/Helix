@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace helix::mcsat {
@@ -34,6 +35,10 @@ public:
         return arith_subst_.count(pos_var) > 0 || bool_subst_.count(pos_var) > 0;
     }
 
+    // Collects defining equalities for any already-eliminated variables that appear inside
+    // UF / Array / TERM_EQ / TERM_ITE subterms of `t` (for incremental batches / assumptions).
+    void collect_referenced_elim_defs(TermId t, std::vector<TermId>& out_defs) const;
+
     // Reconstructs values of all eliminated variables in reverse elimination order.
     using GetValFn = std::function<bool(TermId pos_var, McsatValue& out)>;
     using SetValFn = std::function<void(TermId pos_var, const McsatValue& val)>;
@@ -53,7 +58,8 @@ private:
     TermId apply_with_memo(TermId root, std::unordered_map<TermId, TermId>& memo) const;
     bool try_extract_substitution(TermId f, const VariableDB& var_db, uint32_t max_rhs_deg,
                                   const std::unordered_map<TermId, uint32_t>* var_occ = nullptr,
-                                  const std::unordered_map<TermId, uint32_t>* var_max_deg = nullptr);
+                                  const std::unordered_map<TermId, uint32_t>* var_max_deg = nullptr,
+                                  const std::unordered_set<TermId>* locked_vars = nullptr);
     bool rpoly_mentions(const RationalPoly& rp, TermId pos_var) const;
     bool bool_mentions(TermId t, TermId pos_var) const;
 

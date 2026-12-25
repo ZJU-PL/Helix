@@ -9,6 +9,7 @@
 #include "mcsat/plugin.hpp"
 #include "mcsat/preprocessor.hpp"
 #include "mcsat/trail.hpp"
+#include "mcsat/uf_plugin.hpp"
 #include "mcsat/var_queue.hpp"
 #include "mcsat/variable_db.hpp"
 #include "util/timeout.hpp"
@@ -129,6 +130,7 @@ private:
     uint32_t bool_plugin_id_ = 0;
     uint32_t ite_plugin_id_ = 1;
     uint32_t na_plugin_id_ = 2;
+    uint32_t uf_plugin_id_ = 3;
 
     std::unique_ptr<SolverEvaluator> evaluator_;
 

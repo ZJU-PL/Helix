@@ -873,6 +873,9 @@ void NaPlugin::new_term_notify(TermId pos_term, TrailToken& prop) {
 
     if (k == TermKind::ARITH_CONST) {
         const VariableId v = ctx_->var_db().get_or_create_var(pos_term);
+        if (std::find(arith_const_vars_.begin(), arith_const_vars_.end(), v) == arith_const_vars_.end()) {
+            arith_const_vars_.push_back(v);
+        }
         if (!ctx_->trail().has_value(v)) {
             McsatValue mv = McsatValue::from_rational(ctx_->terms().node(pos_term).const_val);
             prop.add_at_level(v, mv, ctx_->trail().decision_level_base());
@@ -880,7 +883,8 @@ void NaPlugin::new_term_notify(TermId pos_term, TrailToken& prop) {
         return;
     }
 
-    if (k == TermKind::ARITH_VAR || k == TermKind::ARITH_ITE) {
+    if (k == TermKind::ARITH_VAR || k == TermKind::ARITH_ITE ||
+        ((k == TermKind::UF_APP || k == TermKind::SELECT) && ctx_->terms().is_arith(pos_term))) {
         ctx_->var_db().get_or_create_var(pos_term);
         get_or_add_lp_var(pos_term);
         return;
@@ -1160,6 +1164,18 @@ void NaPlugin::process_variable_assignment(VariableId var, TrailToken& prop) {
 void NaPlugin::propagate(TrailToken& prop) {
     const Trail& trail = ctx_->trail();
     const VariableDB& vdb = ctx_->var_db();
+
+    // Ensure all registered ARITH_CONST terms remain bound on the trail (e.g. after user pop()).
+    if (!arith_const_vars_.empty()) {
+        for (VariableId cv : arith_const_vars_) {
+            if (!trail.is_consistent()) return;
+            if (!trail.has_value(cv)) {
+                const TermId ct = vdb.get_term(cv);
+                McsatValue mv = McsatValue::from_rational(ctx_->terms().node(ct).const_val);
+                prop.add_at_level(cv, mv, trail.decision_level_base());
+            }
+        }
+    }
 
     while (trail.is_consistent() && trail_i_ < trail.size()) {
         const VariableId var = trail.at(trail_i_++);
@@ -2338,6 +2354,113 @@ bool NaPlugin::simplify_conflict_literal(TermId lit, std::vector<TermId>& out_li
     proj.add(p);
     lp_polynomial_delete(p);
     proj.project(out_lits);
+    return true;
+}
+
+bool NaPlugin::eliminate_var_in_root_atom(TermId true_lit, TermId pos_var, TermId subst,
+                                          std::vector<TermId>& out_true_lits) {
+    const TermId pos = unsigned_term(true_lit);
+    if (ctx_->terms().kind(pos) != TermKind::ROOT_ATOM) return false;
+
+    pos_var = unsigned_term(pos_var);
+    const TermNode& n = ctx_->terms().node(pos);
+    const Trail& trail = ctx_->trail();
+    const VariableDB& vdb = ctx_->var_db();
+
+    // Collect all arithmetic variables in `n.poly`, `n.root_var`, `pos_var`, and `subst`.
+    std::vector<TermId> all_terms;
+    n.poly.collect_vars(all_terms);
+    all_terms.push_back(unsigned_term(n.root_var));
+    all_terms.push_back(pos_var);
+    const bool subst_is_const = (ctx_->terms().kind(subst) == TermKind::ARITH_CONST);
+    if (!subst_is_const) {
+        all_terms.push_back(unsigned_term(subst));
+    }
+    std::sort(all_terms.begin(), all_terms.end());
+    all_terms.erase(std::unique(all_terms.begin(), all_terms.end()), all_terms.end());
+
+    // Build a temporary variable order with all other vars sorted by trail index and `pos_var` on top.
+    std::vector<TermId> lower_terms;
+    lower_terms.reserve(all_terms.size());
+    for (TermId t : all_terms) {
+        if (t != pos_var) lower_terms.push_back(t);
+    }
+    std::sort(lower_terms.begin(), lower_terms.end(), [&](TermId a, TermId b) {
+        const VariableId va = vdb.find_var(a);
+        const VariableId vb = vdb.find_var(b);
+        const uint32_t ia = (va != kNullVar && trail.has_value(va)) ? trail.get_index(va) : 0u;
+        const uint32_t ib = (vb != kNullVar && trail.has_value(vb)) ? trail.get_index(vb) : 0u;
+        if (ia != ib) return ia < ib;
+        return a < b;
+    });
+
+    lp_variable_order_t* tmp_order = lp_variable_order_new();
+    lp_assignment_t* tmp_assign = lp_assignment_new(lp_var_db_);
+
+    for (TermId t : lower_terms) {
+        const lp_variable_t lpv = get_or_add_lp_var(t);
+        lp_variable_order_push(tmp_order, lpv);
+        const VariableId vt = vdb.find_var(t);
+        if (vt != kNullVar && trail.has_value(vt) && trail.get_value(vt).is_lp()) {
+            lp_assignment_set_value(tmp_assign, lpv, &trail.get_value(vt).lp_value());
+        } else if (ctx_->terms().kind(t) == TermKind::ARITH_CONST) {
+            McsatValue mv = McsatValue::from_rational(ctx_->terms().node(t).const_val);
+            lp_assignment_set_value(tmp_assign, lpv, &mv.lp_value());
+        }
+    }
+    const lp_variable_t top_lpv = get_or_add_lp_var(pos_var);
+    lp_variable_order_push(tmp_order, top_lpv);
+    // Intentionally leave `top_lpv` unassigned in `tmp_assign` so ProjectionMap treats it as top.
+
+    lp_polynomial_context_t* tmp_ctx =
+        lp_polynomial_context_new(lp_Z, lp_var_db_, tmp_order);
+
+    auto build_tmp_poly = [&](const CanonicalPoly& cp) -> lp_polynomial_t* {
+        lp_polynomial_t* res = lp_polynomial_new(tmp_ctx);
+        lp_monomial_t m;
+        lp_monomial_construct(tmp_ctx, &m);
+        for (const auto& term : cp.terms) {
+            lp_integer_t c;
+            bigint_to_lp_integer(term.coeff, c);
+            lp_monomial_clear(tmp_ctx, &m);
+            lp_monomial_set_coefficient(tmp_ctx, &m, &c);
+            lp_integer_destruct(&c);
+            for (const auto& [vt, exp] : term.vars) {
+                lp_monomial_push(&m, get_or_add_lp_var(vt), exp);
+            }
+            lp_polynomial_add_monomial(res, &m);
+        }
+        lp_monomial_destruct(&m);
+        return res;
+    };
+
+    CanonicalPoly eq_cp;
+    if (subst_is_const) {
+        const Rational& r = ctx_->terms().node(subst).const_val;
+        eq_cp.terms.push_back(Monomial{r.denominator(), {{pos_var, 1u}}});
+        if (!r.numerator().is_zero()) {
+            eq_cp.terms.push_back(Monomial{-r.numerator(), {}});
+        }
+    } else {
+        eq_cp.terms.push_back(Monomial{BigInt(1), {{pos_var, 1u}}});
+        eq_cp.terms.push_back(Monomial{BigInt(-1), {{unsigned_term(subst), 1u}}});
+    }
+    eq_cp.canonicalize();
+
+    lp_polynomial_t* p_lp = build_tmp_poly(n.poly);
+    lp_polynomial_t* eq_lp = build_tmp_poly(eq_cp);
+
+    ProjectionMap proj(ctx_->terms(), tmp_ctx, tmp_order, tmp_assign,
+                       lp_var_to_term_, ctx_->options().na_mgcd, ctx_->options().na_nlsat, false);
+    proj.add(p_lp);
+    proj.add(eq_lp);
+    proj.project(out_true_lits);
+
+    lp_polynomial_delete(p_lp);
+    lp_polynomial_delete(eq_lp);
+    lp_polynomial_context_detach(tmp_ctx);
+    lp_assignment_delete(tmp_assign);
+    lp_variable_order_detach(tmp_order);
     return true;
 }
 
