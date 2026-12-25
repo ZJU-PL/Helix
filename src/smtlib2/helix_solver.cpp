@@ -1115,6 +1115,8 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         }
     }
 
+    bool nia_bv_attempted = false;
+#ifdef HELIX_HAS_LIBPOLY
     // SAT-only fast pre-pass for small bounded QF_NIA formulas in auto mode:
     // under-approximates to QF_BV with exact BigInt verification before invoking MCSAT.
     if (options_.mcsat_mode() == "auto" && options_.resource_limit() == 0 && nia_bv_solver_ &&
@@ -1125,6 +1127,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         !options_.produce_unsat_assumptions() &&
         options_.effective_proof_mode() == ProofMode::NONE &&
         nia::NiaBvApproxSolver::can_handle(theory_, assertions_, assumptions)) {
+        nia_bv_attempted = true;
         int64_t budget_ms = 80;
         if (options_.timeout_ms() > 0) {
             budget_ms = std::min<int64_t>(budget_ms, std::max<int64_t>(1, options_.timeout_ms() / 10));
@@ -1153,7 +1156,6 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     }
 
     // Independent MCSAT engine for QF_NRA, QF_NIA, QF_NIRA (and pure Bool/Int/Real ALL).
-#ifdef HELIX_HAS_LIBPOLY
     if (options_.mcsat_mode() != "off" && mcsat_bridge_ &&
         !on_clause_cb_ &&
         !options_.produce_proofs() && !options_.proof_check_mode() &&
@@ -1216,7 +1218,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 #endif
 
     // SAT-only fast path: bounded QF_NIA -> QF_BV under-approximation with exact BigInt verification.
-    if (options_.mcsat_mode() != "auto" && nia_bv_solver_ &&
+    if (!nia_bv_attempted && nia_bv_solver_ &&
         stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
         !options_.produce_proofs() && !options_.proof_check_mode() &&
         !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
