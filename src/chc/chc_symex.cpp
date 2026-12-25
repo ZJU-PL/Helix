@@ -1,5 +1,6 @@
 #include "chc/chc_symex.hpp"
 
+#include "chc/chc_accel.hpp"
 #include "chc/chc_verifier.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
@@ -104,31 +105,72 @@ SymexResult ChcSymex::solve(const ChcProblem& prob,
     Theory& th = *prob.th;
     const uint32_t num_rels = static_cast<uint32_t>(prob.rels.size());
 
-    TimeoutHandler local_timeout;
-    const TimeoutHandler* eff_timeout = parent_timeout;
-    if (cfg.timeout_ms > 0) {
-        int64_t ms = cfg.timeout_ms;
-        if (parent_timeout && parent_timeout->has_timeout()) {
-            ms = std::min(ms, parent_timeout->remaining_ms());
+    class SymexChildTimeout final : public TimeoutHandler {
+    public:
+        SymexChildTimeout(const TimeoutHandler* parent, int64_t ms) : parent_(parent) {
+            int64_t eff_ms = ms;
+            if (parent_ && parent_->has_timeout()) {
+                int64_t rem = parent_->remaining_ms();
+                eff_ms = (eff_ms > 0) ? std::min(eff_ms, rem) : rem;
+            }
+            if (eff_ms > 0) set_timeout_ms(eff_ms);
         }
-        local_timeout.set_timeout_ms(ms);
-        eff_timeout = &local_timeout;
-    }
-    auto is_timed_out = [&]() -> bool {
-        if (parent_timeout && parent_timeout->is_termination_requested()) return true;
-        return local_timeout.is_termination_requested();
+        bool is_cancelled() const noexcept override {
+            return TimeoutHandler::is_cancelled() || (parent_ && parent_->is_cancelled());
+        }
+        bool is_termination_requested() const override {
+            return TimeoutHandler::is_termination_requested() ||
+                   (parent_ && parent_->is_termination_requested());
+        }
+    private:
+        const TimeoutHandler* parent_ = nullptr;
     };
 
-    const bool pure_bv = prob.has_bv() && !prob.has_ints() && !prob.has_reals() && !prob.has_datatypes();
+    SymexChildTimeout local_timeout(parent_timeout, cfg.timeout_ms);
+    const TimeoutHandler* eff_timeout = (cfg.timeout_ms > 0) ? static_cast<const TimeoutHandler*>(&local_timeout)
+                                                             : parent_timeout;
+    auto is_timed_out = [&]() -> bool {
+        return eff_timeout && eff_timeout->is_termination_requested();
+    };
+
+    // Optional sound closed-form linear loop acceleration (with guaranteed CEX back-expansion)
+    AccelResult accel;
+    const ChcProblem* work_prob_ptr = &prob;
+    if (cfg.use_loop_acceleration && !prob.has_bv() && !prob.has_quantifiers_in_constraints()) {
+        AccelConfig acfg;
+        acfg.sat_solver = cfg.sat_solver;
+        accel = ChcAccelerator::accelerate(prob, acfg, eff_timeout);
+        if (accel.num_accelerated > 0 && accel.problem) {
+            work_prob_ptr = accel.problem.get();
+            res.accel_clauses_added = accel.num_accelerated;
+        }
+    }
+    const ChcProblem& work_prob = *work_prob_ptr;
+    const uint32_t orig_clause_count = static_cast<uint32_t>(prob.clauses.size());
+    const bool used_accel = res.accel_clauses_added > 0;
+
+    const bool pure_bv = work_prob.has_bv() && !work_prob.has_ints() &&
+                         !work_prob.has_reals() && !work_prob.has_datatypes();
     const WorkerMode wmode = pure_bv ? WorkerMode::NativeBv : WorkerMode::Standard;
 
-    // Precompute clauses triggered by each body relation
+    // Precompute clauses triggered by each body relation (queries first, then accel shortcuts)
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> rel_to_body_uses(num_rels);
-    for (uint32_t ci = 0; ci < prob.clauses.size(); ++ci) {
-        const HornClause& c = prob.clauses[ci];
+    for (uint32_t ci = 0; ci < work_prob.clauses.size(); ++ci) {
+        const HornClause& c = work_prob.clauses[ci];
         for (uint32_t bi = 0; bi < c.body.size(); ++bi) {
             rel_to_body_uses[c.body[bi].rel_id].emplace_back(ci, bi);
         }
+    }
+    for (uint32_t r = 0; r < num_rels; ++r) {
+        std::stable_sort(rel_to_body_uses[r].begin(), rel_to_body_uses[r].end(),
+                         [&](const auto& a, const auto& b) {
+                             auto rank = [&](uint32_t ci) -> int {
+                                 if (work_prob.clauses[ci].is_query()) return 0;
+                                 if (used_accel && ci >= orig_clause_count) return 1;
+                                 return 2;
+                             };
+                             return rank(a.first) < rank(b.first);
+                         });
     }
 
     std::vector<UnitState> all_states;
@@ -198,7 +240,7 @@ SymexResult ChcSymex::solve(const ChcProblem& prob,
     };
 
     auto instantiate_state_for_body = [&](const UnitState& st, const RelApp& bapp) -> Term* {
-        const auto& cparams = prob.rels[st.rel_id].canonical_params;
+        const auto& cparams = work_prob.rels[st.rel_id].canonical_params;
         std::unordered_map<TermVariable*, Term*> subst;
         std::unordered_set<TermVariable*> param_set(cparams.begin(), cparams.end());
         for (size_t i = 0; i < cparams.size() && i < bapp.args.size(); ++i) {
@@ -217,7 +259,7 @@ SymexResult ChcSymex::solve(const ChcProblem& prob,
 
     auto try_step = [&](uint32_t ci, const std::vector<uint32_t>& parent_sids) -> bool {
         if (is_timed_out()) { truncated = true; return false; }
-        const HornClause& c = prob.clauses[ci];
+        const HornClause& c = work_prob.clauses[ci];
         uint32_t new_depth = 0;
         for (uint32_t pid : parent_sids) {
             new_depth = std::max(new_depth, all_states[pid].depth + 1);
@@ -251,7 +293,7 @@ SymexResult ChcSymex::solve(const ChcProblem& prob,
         }
 
         if (c.head.has_value()) {
-            const auto& hparams = prob.rels[c.head->rel_id].canonical_params;
+            const auto& hparams = work_prob.rels[c.head->rel_id].canonical_params;
             for (size_t i = 0; i < hparams.size() && i < c.head->args.size(); ++i) {
                 Term* ha = substitute_term(th, c.head->args[i], fresh);
                 parts.push_back(th.mk_eq(hparams[i], ha));
@@ -264,7 +306,7 @@ SymexResult ChcSymex::solve(const ChcProblem& prob,
         // Compact by eliminating local vars if head exists
         bool has_loc = false;
         if (c.head.has_value()) {
-            const auto& hparams = prob.rels[c.head->rel_id].canonical_params;
+            const auto& hparams = work_prob.rels[c.head->rel_id].canonical_params;
             std::unordered_set<TermVariable*> keep(hparams.begin(), hparams.end());
             combined = compact_state_formula(th, keep, combined, has_loc);
             if (combined == th.false_term()) return false;
@@ -274,7 +316,7 @@ SymexResult ChcSymex::solve(const ChcProblem& prob,
         // Check satisfiability
         ChcWorkerSolver w(th, wmode, 200, eff_timeout, cfg.sat_solver);
         w.assert_formula(combined);
-        if (prob.has_datatypes()) {
+        if (work_prob.has_datatypes()) {
             std::vector<Term*> sz_axioms;
             Term* one_f[1] = {combined};
             ChcVerifier::collect_dt_size_axioms(th, one_f, sz_axioms);
@@ -288,8 +330,20 @@ SymexResult ChcSymex::solve(const ChcProblem& prob,
         }
 
         if (c.is_query()) {
+            ChcCounterexample raw_cex = build_cex_from_state(ci, parent_sids);
+            if (used_accel && ChcAccelerator::cex_uses_accelerated(accel, raw_cex)) {
+                ChcCounterexample orig_cex;
+                if (!ChcAccelerator::expand_cex(prob, accel, raw_cex, orig_cex,
+                                                eff_timeout, cfg.sat_solver)) {
+                    truncated = true;
+                    return false;
+                }
+                res.status = LBool::UNSAT;
+                res.cex = std::move(orig_cex);
+                return true;
+            }
             res.status = LBool::UNSAT;
-            res.cex = build_cex_from_state(ci, parent_sids);
+            res.cex = std::move(raw_cex);
             return true; // Found counterexample!
         }
 
@@ -312,9 +366,9 @@ SymexResult ChcSymex::solve(const ChcProblem& prob,
     };
 
     // 1. Seed initial states from fact clauses (and check 0-body queries)
-    for (uint32_t ci = 0; ci < prob.clauses.size(); ++ci) {
+    for (uint32_t ci = 0; ci < work_prob.clauses.size(); ++ci) {
         if (is_timed_out()) { truncated = true; break; }
-        if (prob.clauses[ci].body.empty()) {
+        if (work_prob.clauses[ci].body.empty()) {
             if (try_step(ci, {})) return res;
         }
     }
@@ -328,7 +382,7 @@ SymexResult ChcSymex::solve(const ChcProblem& prob,
         uint32_t rid = all_states[sid].rel_id;
         for (const auto& [ci, slot] : rel_to_body_uses[rid]) {
             if (is_timed_out()) { truncated = true; break; }
-            const HornClause& c = prob.clauses[ci];
+            const HornClause& c = work_prob.clauses[ci];
             if (c.body.size() == 1) {
                 if (try_step(ci, {sid})) return res;
             } else {

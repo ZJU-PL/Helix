@@ -107,6 +107,7 @@ void OptionMap::init_defaults() {
     chc_engine_ = "auto";
     chc_preprocess_ = true;
     chc_template_interp_ = true;
+    chc_accel_ = true;
     chc_bv_encoding_ = "auto";
     chc_verify_solution_ = true;
     chc_max_iterations_ = 0;
@@ -229,6 +230,7 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":chc.engine" ||
            key == ":chc.preprocess" ||
            key == ":chc.template-interp" ||
+           key == ":chc.accel" ||
            key == ":chc.bv-encoding" ||
            key == ":chc.verify-solution" ||
            key == ":chc.max-iterations" ||
@@ -512,6 +514,7 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     }
     if (key == ":chc.preprocess") { chc_preprocess_ = as_bool(); return; }
     if (key == ":chc.template-interp") { chc_template_interp_ = as_bool(); return; }
+    if (key == ":chc.accel") { chc_accel_ = as_bool(); return; }
     if (key == ":chc.bv-encoding") {
         std::string l = to_lower_copy(as_str());
         if (l != "auto" && l != "int" && l != "native") {
@@ -659,6 +662,7 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":chc.engine") return chc_engine_;
     if (key == ":chc.preprocess") return chc_preprocess_;
     if (key == ":chc.template-interp") return chc_template_interp_;
+    if (key == ":chc.accel") return chc_accel_;
     if (key == ":chc.bv-encoding") return chc_bv_encoding_;
     if (key == ":chc.verify-solution") return chc_verify_solution_;
     if (key == ":chc.max-iterations") return chc_max_iterations_;

@@ -173,6 +173,7 @@ public:
     const std::string& chc_engine() const noexcept { return chc_engine_; }
     bool chc_preprocess() const noexcept { return chc_preprocess_; }
     bool chc_template_interp() const noexcept { return chc_template_interp_; }
+    bool chc_accel() const noexcept { return chc_accel_; }
     const std::string& chc_bv_encoding() const noexcept { return chc_bv_encoding_; }
     bool chc_verify_solution() const noexcept { return chc_verify_solution_; }
     int64_t chc_max_iterations() const noexcept { return chc_max_iterations_; }
@@ -275,6 +276,7 @@ private:
     std::string chc_engine_ = "auto";
     bool chc_preprocess_ = true;
     bool chc_template_interp_ = true;
+    bool chc_accel_ = true;
     std::string chc_bv_encoding_ = "auto";
     bool chc_verify_solution_ = true;
     int64_t chc_max_iterations_ = 0;

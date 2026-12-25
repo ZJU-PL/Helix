@@ -1295,6 +1295,68 @@ std::string canonical_arg_name(size_t idx) {
     return std::string(1, static_cast<char>('A' + (idx % 26))) + std::to_string(idx / 26);
 }
 
+// Rewrite `((_ divisible k) t)` -> `(= (mod t k) 0)` for portable SMT-LIB 2.6 model output.
+Term* rewrite_divisible_to_mod(Theory& th, Term* root) {
+    if (!root) return nullptr;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> memo;
+    std::function<Term*(Term*)> go = [&](Term* t) -> Term* {
+        if (!t) return nullptr;
+        if (auto it = memo.find(t); it != memo.end()) return it->second;
+        Term* res = t;
+        if (t->is_application()) {
+            auto* app = t->as_app();
+            FunctionSymbol* fs = app->function();
+            auto ps = app->parameters();
+            std::vector<Term*> nps;
+            nps.reserve(ps.size());
+            bool changed = false;
+            for (Term* p : ps) {
+                Term* np = go(p);
+                if (np != p) changed = true;
+                nps.push_back(np);
+            }
+            if (fs->name() == smtlib::DIVISIBLE && fs->indices().size() == 1 &&
+                nps.size() == 1 && nps[0]->sort()->real_sort()->is_int_sort()) {
+                std::string_view d_str = fs->indices()[0];
+                bool all_digits = !d_str.empty();
+                for (char ch : d_str) {
+                    if (ch < '0' || ch > '9') { all_digits = false; break; }
+                }
+                if (all_digits) {
+                    BigInt d{std::string(d_str)};
+                    if (d > BigInt(0)) {
+                        Sort* is = th.int_sort();
+                        Sort* i2[2] = {is, is};
+                        Term* mod_t = th.term(th.get_function(smtlib::MOD, i2),
+                                              nps[0], th.numeral(d, is));
+                        res = th.mk_eq(mod_t, th.numeral(0, is));
+                        memo[t] = res;
+                        return res;
+                    }
+                }
+            }
+            if (changed) {
+                res = th.term(fs, nps);
+            }
+        } else if (t->is_quantified()) {
+            auto* q = t->as_quant();
+            Term* nsub = go(q->subformula());
+            if (nsub != q->subformula()) {
+                res = th.quantified_formula(q->quantifier(), q->variables(), nsub);
+            }
+        } else if (t->is_annotated()) {
+            auto* an = t->as_annot();
+            Term* nsub = go(an->subterm());
+            if (nsub != an->subterm()) {
+                res = th.annotated_term(an->annotations(), nsub);
+            }
+        }
+        memo[t] = res;
+        return res;
+    };
+    return go(root);
+}
+
 } // namespace
 
 std::string ChcSolution::format_model(Theory& th, const ChcProblem& prob) const {
@@ -1322,6 +1384,7 @@ std::string ChcSolution::format_model(Theory& th, const ChcProblem& prob) const 
             size_t n = std::min(inv->params.size(), clean_params.size());
             for (size_t i = 0; i < n; ++i) rename[inv->params[i]] = clean_params[i];
             body = simplify_chc_term(th, substitute_term(th, inv->body, rename));
+            body = rewrite_divisible_to_mod(th, body);
         }
 
         os << "  (define-fun " << print_term::quote_identifier(r.fn->name()) << " (";

@@ -1,5 +1,6 @@
 #include "chc/chc_spacer.hpp"
 
+#include "chc/chc_abstraction.hpp"
 #include "chc/chc_prop_solver.hpp"
 #include "chc/chc_tree_interp.hpp"
 #include "chc/chc_verifier.hpp"
@@ -573,24 +574,68 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
         return cex;
     };
 
+    // Helper to verify a candidate initial lemma on base facts (body_lvl == 0) before seeding.
+    auto verify_and_seed_initial = [&](uint32_t rid, Term* l) {
+        if (rid >= num_rels || !l || l == th.true_term() || term_has_leaked_aux_symbol(l)) return;
+        if (timeout && timeout->is_termination_requested()) return;
+        const auto& cparams = prob.rels[rid].canonical_params;
+        std::unordered_set<TermVariable*> allowed(cparams.begin(), cparams.end());
+        for (TermVariable* fv : l->free_vars()) {
+            if (!allowed.count(fv)) return;
+        }
+        std::vector<Term*> neg_lits;
+        negate_lemma_to_cube_lits(th, l, neg_lits);
+        PropCheckResult cr = prop.check_rel_transition(rid, 0, neg_lits, false);
+        if (cr.status == LBool::UNSAT) {
+            add_lemma_up_to(rid, cr.block_level > 0 ? cr.block_level : 1u, l);
+        }
+    };
+
+    // Seed Karr affine equality invariants when enabled (bounded sub-timeout; verified on base facts).
+    if (cfg.use_karr_invariants && (prob.has_ints() || prob.has_reals()) &&
+        !prob.has_bv() && num_rels <= 256 &&
+        (!timeout || !timeout->is_termination_requested())) {
+        class KarrSubTimeout final : public TimeoutHandler {
+        public:
+            KarrSubTimeout(const TimeoutHandler* parent, int64_t ms) : parent_(parent) {
+                int64_t eff = ms;
+                if (parent_ && parent_->has_timeout()) {
+                    eff = std::min(eff, parent_->remaining_ms());
+                }
+                if (eff > 0) set_timeout_ms(eff);
+            }
+            bool is_cancelled() const noexcept override {
+                return TimeoutHandler::is_cancelled() || (parent_ && parent_->is_cancelled());
+            }
+            bool is_termination_requested() const override {
+                return TimeoutHandler::is_termination_requested() ||
+                       (parent_ && parent_->is_termination_requested());
+            }
+        private:
+            const TimeoutHandler* parent_ = nullptr;
+        };
+        KarrSubTimeout karr_tmo(timeout, 150);
+        auto karr_invs = KarrAffineAnalyzer::analyze(prob, &karr_tmo);
+        auto karr_lemmas = KarrAffineAnalyzer::export_invariants(
+            prob, karr_invs, /*include_unreachable_false=*/true);
+        const size_t max_karr_per_rel = (num_rels > 48) ? 8u : 24u;
+        for (const auto& [rid, llist] : karr_lemmas) {
+            size_t cnt = 0;
+            for (Term* l : llist) {
+                if (cnt >= max_karr_per_rel) break;
+                if (timeout && timeout->is_termination_requested()) break;
+                verify_and_seed_initial(rid, l);
+                ++cnt;
+            }
+        }
+    }
+
     // Seed caller-provided initial cover lemmas at level 1 (or INF if inductive) ONLY if verified sound!
     for (const auto& [rid, llist] : cfg.initial_lemmas) {
         if (rid >= num_rels) continue;
-        const auto& cparams = prob.rels[rid].canonical_params;
-        std::unordered_set<TermVariable*> allowed(cparams.begin(), cparams.end());
         for (Term* l : llist) {
-            if (!l || l == th.true_term() || term_has_leaked_aux_symbol(l)) continue;
-            bool pure = true;
-            for (TermVariable* fv : l->free_vars()) {
-                if (!allowed.count(fv)) { pure = false; break; }
-            }
-            if (!pure) continue;
-            std::vector<Term*> neg_lits;
-            negate_lemma_to_cube_lits(th, l, neg_lits);
-            PropCheckResult cr = prop.check_rel_transition(rid, 0, neg_lits, false);
-            if (cr.status == LBool::UNSAT) {
-                add_lemma_up_to(rid, cr.block_level > 0 ? cr.block_level : 1u, l);
-            }
+            if (timeout && timeout->is_termination_requested()) break;
+            verify_and_seed_initial(rid, l);
         }
     }
 

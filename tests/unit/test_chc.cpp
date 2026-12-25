@@ -2247,6 +2247,346 @@ void test_e4_bv_arrays_bv_adts_and_preprocessor() {
     ++g_passed;
 }
 
+// =========================================================================
+// S2 Tests: Adaptive Portfolio, Karr->Spacer Synergy, Symex Acceleration,
+//           :chc.accel Option, and Strict Timeout / Rlimit Enforcement
+// =========================================================================
+
+void test_s2_adaptive_portfolio_and_cross_module_synergies() {
+    // 1. :chc.accel option round-trip in OptionMap & ChcParams
+    {
+        NullLogger logger;
+        OptionMap opts(logger, false);
+        CHECK(opts.has_option(":chc.accel"));
+        CHECK(opts.chc_accel() == true);
+        ChcParams p1 = ChcParams::from_option_map(opts);
+        CHECK(p1.accel == true);
+
+        opts.set(":chc.accel", false);
+        CHECK(opts.chc_accel() == false);
+        CHECK(std::get<bool>(opts.get(":chc.accel")) == false);
+        ChcParams p2 = ChcParams::from_option_map(opts);
+        CHECK(p2.accel == false);
+
+        opts.set_from_string(":chc.accel", "true");
+        CHECK(opts.chc_accel() == true);
+
+        opts.set(":reproducible-resource-limit", static_cast<int64_t>(250));
+        ChcParams p3 = ChcParams::from_option_map(opts);
+        CHECK(p3.resource_limit == 250);
+    }
+
+    // 2. Karr -> ChcSpacer automatic initial lemma seeding (converges at N <= 2!) +
+    //    unsound caller lemma rejection on base facts.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun L1a (Int Int) Bool)
+            (declare-fun L1b (Int Int) Bool)
+            (declare-fun L2a (Int Int) Bool)
+            (declare-fun L2b (Int Int) Bool)
+            (declare-fun Dead (Int) Bool)
+            (assert (L1a 0 0))
+            (assert (forall ((x Int) (y Int)) (=> (L1a x y) (L1b (+ x 1) y))))
+            (assert (forall ((x Int) (y Int)) (=> (L1b x y) (L1a x (+ y 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (L1a x y) (L2a x y))))
+            (assert (forall ((x Int) (y Int)) (=> (and (L2a x y) (> y 0)) (L2b (- x 1) y))))
+            (assert (forall ((x Int) (y Int)) (=> (L2b x y) (L2a x (- y 1)))))
+            (assert (forall ((x Int)) (=> (Dead x) (Dead (+ x 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (and (L2a x y) (<= y 0) (distinct x 0)) false)))
+            (assert (forall ((x Int)) (=> (and (Dead x) (= x 42)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        SpacerConfig sc;
+        sc.use_karr_invariants = true;
+        // Inject an intentionally UNSOUND caller lemma on L1a (`x = 999`) to ensure Spacer rejects it!
+        auto l1a_id = prob.find_rel(prob.rels[0].fn);
+        CHECK(l1a_id.has_value());
+        uint32_t l1a = 0;
+        for (const RelSym& r : prob.rels) {
+            if (r.name == "L1a") { l1a = r.id; break; }
+        }
+        sc.initial_lemmas[l1a].push_back(
+            th.mk_eq(prob.rels[l1a].canonical_params[0], th.numeral(999, th.int_sort())));
+
+        SpacerResult sr = ChcSpacer::solve(prob, sc);
+        CHECK(sr.status == LBool::SAT);
+        CHECK(sr.max_level_reached <= 12);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
+
+        // Also check direct Karr-closed query converges at N <= 2
+        ChcProblem prob_karr = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int Int) Bool)
+            (declare-fun Dead (Int) Bool)
+            (assert (Inv 0 0 5))
+            (assert (forall ((x Int) (y Int) (z Int))
+                (=> (Inv x y z) (Inv (+ x 1) (+ y 2) z))))
+            (assert (forall ((x Int)) (=> (Dead x) (Dead (+ x 1)))))
+            (assert (forall ((x Int) (y Int) (z Int))
+                (=> (and (Inv x y z) (distinct (+ (* 2 x) z) (+ y 5))) false)))
+            (assert (forall ((x Int)) (=> (and (Dead x) (= x 42)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        SpacerConfig sc2;
+        sc2.use_karr_invariants = true;
+        SpacerResult sr2 = ChcSpacer::solve(prob_karr, sc2);
+        CHECK(sr2.status == LBool::SAT);
+        CHECK(sr2.max_level_reached <= 2);
+        CHECK_MSG(ChcVerifier::verify_solution(prob_karr, sr2.solution, verr), verr);
+    }
+
+    // 3. ChcAccelerator wired into ChcSymex + CEX back-expansion verified against original clauses
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun L (Int) Bool)
+            (assert (L 0))
+            (assert (forall ((x Int)) (=> (and (L x) (< x 400)) (L (+ x 1)))))
+            (assert (forall ((x Int)) (=> (and (L x) (= x 400)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        // Without acceleration, depth=8 cannot reach x=400
+        SymexConfig no_acc;
+        no_acc.max_depth = 8;
+        no_acc.use_loop_acceleration = false;
+        SymexResult sr_no = ChcSymex::solve(prob, no_acc);
+        CHECK(sr_no.status == LBool::UNKNOWN);
+
+        // With acceleration, depth=8 reaches x=400 and expands CEX back to 400 original steps!
+        SymexConfig with_acc;
+        with_acc.max_depth = 8;
+        with_acc.use_loop_acceleration = true;
+        SymexResult sr_yes = ChcSymex::solve(prob, with_acc);
+        CHECK(sr_yes.status == LBool::UNSAT);
+        CHECK(sr_yes.accel_clauses_added == 1);
+        for (const CexNode& n : sr_yes.cex.nodes) {
+            CHECK(n.clause_id < prob.clauses.size());
+        }
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_counterexample(prob, sr_yes.cex, verr), verr);
+
+        // Also via ChcSolver with engine="symex" and :chc.accel true
+        ChcSolver solver(th);
+        solver.params().engine = "symex";
+        solver.params().accel = true;
+        solver.params().symex_max_depth = 8;
+        ChcSolveResult cr = solver.solve_problem(prob);
+        CHECK(cr.status == LBool::UNSAT);
+        CHECK_MSG(ChcVerifier::verify_counterexample(prob, cr.cex, verr), verr);
+    }
+
+    // 4. Adaptive portfolio routing: large-arity pure LIA-Lin, nonlinear LIA, pure BOOL, and
+    //    div-containing LIA-Lin in both "auto" and "portfolio" modes
+    {
+        auto check_modes = [](const std::string& smt2, LBool expected, const std::string& label) {
+            for (const char* eng : {"auto", "portfolio"}) {
+                Theory th;
+                th.set_logic(Logics::all_logic());
+                bool ok = false;
+                std::string err;
+                ChcProblem prob = parse_horn_script(th, smt2, ok, err);
+                CHECK_MSG(ok, label + " parse: " + err);
+                ChcSolver solver(th);
+                solver.params().engine = eng;
+                solver.params().timeout_ms = 5000;
+                ChcSolveResult r = solver.solve_problem(prob);
+                CHECK_MSG(r.status == expected,
+                          label + " (" + eng + ") got " + std::string(lbool_to_string(r.status)) +
+                          " [" + r.reason_unknown + "]");
+                std::string verr;
+                if (expected == LBool::SAT) {
+                    CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+                } else if (expected == LBool::UNSAT) {
+                    CHECK_MSG(ChcVerifier::verify_counterexample(prob, r.cex, verr), verr);
+                }
+            }
+        };
+
+        // 4a. Large-arity pure LIA-Lin (6 args, Spacer-first path)
+        check_modes(R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int Int Int Int Int) Bool)
+            (assert (forall ((n Int))
+                (=> (>= n 0) (Inv 0 0 0 n n 1))))
+            (assert (forall ((a Int) (b Int) (c Int) (n Int) (m Int) (k Int))
+                (=> (and (Inv a b c n m k) (< a n))
+                    (Inv (+ a 1) (+ b 2) (+ c 3) n m k))))
+            (assert (forall ((a Int) (b Int) (c Int) (n Int) (m Int) (k Int))
+                (=> (and (Inv a b c n m k) (or (distinct (+ a b) c) (< m a) (distinct k 1))) false)))
+        )", LBool::SAT, "s2_large_arity_lia_lin");
+
+        // 4b. Nonlinear LIA (2-body clause, CEGAR-first + Spacer backup)
+        check_modes(R"(
+            (set-logic HORN)
+            (declare-fun Mc (Int Int) Bool)
+            (assert (forall ((x Int)) (=> (> x 100) (Mc x (- x 10)))))
+            (assert (forall ((x Int) (y Int) (z Int))
+                (=> (and (<= x 100) (Mc (+ x 11) y) (Mc y z)) (Mc x z))))
+            (assert (forall ((x Int) (r Int))
+                (=> (and (<= x 101) (Mc x r) (distinct r 91)) false)))
+        )", LBool::SAT, "s2_nonlinear_lia_mc91");
+
+        // 4c. Pure BOOL CHC
+        check_modes(R"(
+            (set-logic HORN)
+            (declare-fun S (Bool Bool Bool) Bool)
+            (assert (S true false true))
+            (assert (forall ((a Bool) (b Bool) (c Bool))
+                (=> (S a b c) (S b a (not (= a b))))))
+            (assert (forall ((a Bool) (b Bool) (c Bool))
+                (=> (and (S a b c) (not c)) false)))
+        )", LBool::SAT, "s2_pure_bool");
+
+        // 4d. Cross-module E1+E4 synergy: BV32-array + 3-variable relational invariant
+        check_modes(R"(
+            (set-logic HORN)
+            (declare-fun Pal ((Array (_ BitVec 32) (_ BitVec 32)) (_ BitVec 32) (_ BitVec 32)) Bool)
+            (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 32))) (n (_ BitVec 32)))
+                (=> (and (bvule n #x00000064) (= (select a #x00000000) #x0000002a))
+                    (Pal a #x00000001 n))))
+            (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 32))) (i (_ BitVec 32)) (n (_ BitVec 32)))
+                (=> (and (Pal a i n) (bvult i n))
+                    (Pal (store a i #x00000007) (bvadd i #x00000001) n))))
+            (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 32))) (i (_ BitVec 32)) (n (_ BitVec 32)))
+                (=> (and (Pal a i n) (distinct (select a #x00000000) #x0000002a)) false)))
+        )", LBool::SAT, "s2_e1_e4_bv32_array");
+    }
+
+    // 5. Strict timeout, cancellation, and reproducible resource limit enforcement
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        // Nonlinear arithmetic loop requiring non-trivial invariants
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int Int Int) Bool)
+            (assert (P 0 1 1))
+            (assert (forall ((x Int) (y Int) (z Int))
+                (=> (and (P x y z) (< x 100000)) (P (+ x 1) (+ y (* 2 x) 1) (+ z y)))))
+            (assert (forall ((x Int) (y Int) (z Int))
+                (=> (and (P x y z) (= x 100000) (< z 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        // 5a. Pre-cancelled TimeoutHandler returns immediately with "cancelled"
+        {
+            TimeoutHandler cancelled_tmo;
+            cancelled_tmo.request_cancel();
+            ChcSolver solver(th);
+            solver.params().engine = "auto";
+            ChcSolveResult r = solver.solve_problem(prob, &cancelled_tmo);
+            CHECK(r.status == LBool::UNKNOWN);
+            CHECK(r.reason_unknown == "cancelled");
+        }
+
+        // 5b. Tiny resource_limit returns cleanly with "resource-out"
+        {
+            ChcSolver solver(th);
+            solver.params().engine = "portfolio";
+            solver.params().preprocess = false;
+            solver.params().resource_limit = 5;
+            ChcSolveResult r = solver.solve_problem(prob);
+            CHECK(r.status == LBool::UNKNOWN);
+            CHECK(r.reason_unknown == "resource-out");
+        }
+
+        // 5c. Tight wall-clock timeout returns promptly (never hangs)
+        {
+            ChcSolver solver(th);
+            solver.params().engine = "auto";
+            solver.params().preprocess = false;
+            solver.params().timeout_ms = 25;
+            ChcSolveResult r = solver.solve_problem(prob);
+            CHECK(r.status == LBool::UNKNOWN || r.status == LBool::SAT);
+            CHECK(r.stats.last_time_sec < 2.0);
+        }
+    }
+
+    // 6. Divisible-to-mod portable model output & pure-BV divisible back-translation (zero ubv_to_int leak)
+    {
+        // 6a. Non-BV Int parity invariant formats `(= (mod ... 2) 0)` without `(_ divisible ...)`
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int Int Int) Bool)
+            (assert (forall ((a Int)) (P 0 0 (* 2 a))))
+            (assert (forall ((a Int) (b Int) (c Int) (d Int) (e Int) (f Int))
+                (=> (and (P a b c)
+                         (or (and (= d (+ a 1)) (= e (+ b 1)))
+                             (and (= d (- a 1)) (= e (- b 1))))
+                         (= f (+ c d e)))
+                    (P d e f))))
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (and (P a b c) (= c 77)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        ChcSolver solver(th);
+        solver.params().engine = "auto";
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK(r.status == LBool::SAT);
+        std::string mdl = solver.format_last_model();
+        CHECK_MSG(mdl.find("divisible") == std::string::npos, "Model should not leak divisible: " + mdl);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+
+        // Also directly check format_model rewrites explicit `(_ divisible 2)` -> `(= (mod A 2) 0)`
+        {
+            ChcProblem p2 = parse_horn_script(th, R"(
+                (set-logic HORN)
+                (declare-fun Q (Int) Bool)
+                (assert (Q 0))
+                (assert (forall ((x Int)) (=> (and (Q x) (= x 1)) false)))
+            )", ok, err);
+            CHECK_MSG(ok, err);
+            ChcSolution sol2;
+            std::string_view idx2[1] = {"2"};
+            Term* qa[1] = {p2.rels[0].canonical_params[0]};
+            Term* div2 = th.term("divisible", idx2, nullptr, qa);
+            sol2.set(0, p2.rels[0].fn, p2.rels[0].canonical_params, div2);
+            std::string fm = sol2.format_model(th, p2);
+            CHECK_MSG(fm.find("divisible") == std::string::npos, fm);
+            CHECK_MSG(fm.find("mod") != std::string::npos, fm);
+        }
+
+        // 6b. BV8 Even parity under engine="spacer" back-translates `(_ divisible 2)` into pure BV!
+        ChcProblem bv_prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Even ((_ BitVec 8)) Bool)
+            (assert (forall ((x (_ BitVec 8))) (Even (bvand x (_ bv254 8)))))
+            (assert (forall ((x (_ BitVec 8))) (=> (and (Even x) (= (bvand x (_ bv1 8)) (_ bv1 8))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        ChcSolver bv_solver(th);
+        bv_solver.params().engine = "spacer";
+        ChcSolveResult bvr = bv_solver.solve_problem(bv_prob);
+        CHECK(bvr.status == LBool::SAT);
+        std::string bv_mdl = bv_solver.format_last_model();
+        CHECK_MSG(bv_mdl.find("ubv_to_int") == std::string::npos, "BV model leaked ubv_to_int: " + bv_mdl);
+        CHECK_MSG(bv_mdl.find("divisible") == std::string::npos, "BV model leaked divisible: " + bv_mdl);
+        CHECK_MSG(ChcVerifier::verify_solution(bv_prob, bvr.solution, verr), verr);
+    }
+
+    std::cout << "[PASS] test_s2_adaptive_portfolio_and_cross_module_synergies\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -2272,6 +2612,8 @@ int run_chc_tests() {
     test_spacer_s1_prop_solver_and_generalization_and_nonlinear_mbp();
     // E4 tests
     test_e4_bv_arrays_bv_adts_and_preprocessor();
+    // S2 tests
+    test_s2_adaptive_portfolio_and_cross_module_synergies();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }

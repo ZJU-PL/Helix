@@ -1833,6 +1833,96 @@ private:
         return nullptr;
     }
 
+    // Translate `expr mod d == rem` (including `(_ divisible d) expr` when rem == 0) over pure
+    // BV-origin affine expressions into pure QF_BV without any `ubv_to_int` fallback.
+    Term* translate_pure_bv_divisible(const BigInt& d, Term* expr, const BigInt& rem) {
+        if (d <= BigInt(0)) return nullptr;
+        if (rem.is_negative() || rem >= d) return th_.false_term();
+        if (d == BigInt(1)) return th_.true_term();
+        if (!is_pure_bv_affine(expr)) return nullptr;
+
+        // Fast exact power-of-two case: d == 2^k => (expr mod 2^k) == rem in k-bit BV arithmetic!
+        uint32_t k = bigint_bit_length(d) - 1;
+        if (k >= 1 && k <= 256 && d == BigInt::pow2(k)) {
+            if (Term* bv_mod = try_translate_affine_to_bv(expr, k)) {
+                return th_.mk_eq(bv_mod, th_.bitvec_const(rem, k));
+            }
+        }
+
+        // General exact signed-remainder case (d > 1, rem == 0): widen past peak(|expr|, d) + 1 sign bit.
+        if (!rem.is_zero()) return nullptr;
+        SMTAffineTerm aff = SMTAffineTerm::from_term(expr);
+        if (!aff.constant().is_integral()) return nullptr;
+        std::vector<std::pair<Term*, BigInt>> pos_terms, neg_terms;
+        uint32_t max_orig_w = 1;
+        BigInt pos_max(0), neg_max(0);
+        for (const auto& entry : aff.summands()) {
+            Term* st = entry.key;
+            const Rational& coeff = entry.value;
+            if (!st || !coeff.is_integral()) return nullptr;
+            uint32_t lw = 0;
+            if (!is_bv_origin_int_leaf(st, lw)) return nullptr;
+            BigInt c = coeff.numerator();
+            if (c.is_zero()) continue;
+            bool oor = false;
+            Term* bv_leaf = translate_to_sort(st, th_.get_bitvec_sort(lw), oor);
+            if (oor || !bv_leaf || !bv_leaf->sort()->real_sort()->is_bitvec_sort()) return nullptr;
+            max_orig_w = std::max(max_orig_w, lw);
+            BigInt vmax = BigInt::pow2(lw) - BigInt(1);
+            if (!c.is_negative()) {
+                pos_terms.emplace_back(bv_leaf, c);
+                pos_max = pos_max + c * vmax;
+            } else {
+                BigInt ac = -c;
+                neg_terms.emplace_back(bv_leaf, ac);
+                neg_max = neg_max + ac * vmax;
+            }
+        }
+        BigInt cnst = aff.constant().numerator();
+        BigInt pos_c = (!cnst.is_zero() && !cnst.is_negative()) ? cnst : BigInt(0);
+        BigInt neg_c = cnst.is_negative() ? -cnst : BigInt(0);
+        pos_max = pos_max + pos_c;
+        neg_max = neg_max + neg_c;
+
+        BigInt peak = (pos_max > neg_max) ? pos_max : neg_max;
+        if (d > peak) peak = d;
+        uint32_t W = std::max(max_orig_w, bigint_bit_length(peak + BigInt(1)) + 1);
+        if (W > 256) return nullptr;
+
+        auto build_side = [&](const std::vector<std::pair<Term*, BigInt>>& terms,
+                              const BigInt& c) -> Term* {
+            std::vector<Term*> parts;
+            for (const auto& [bv, coeff] : terms) {
+                Term* z = resize_bv(bv, W);
+                if (coeff == BigInt(1)) {
+                    parts.push_back(z);
+                } else {
+                    Term* ma[2] = {th_.bitvec_const(coeff, W), z};
+                    parts.push_back(th_.term(smtlib::BVMUL, ma));
+                }
+            }
+            if (!c.is_zero() || parts.empty()) {
+                parts.push_back(th_.bitvec_const(c, W));
+            }
+            Term* acc = parts[0];
+            for (size_t i = 1; i < parts.size(); ++i) {
+                Term* aa[2] = {acc, parts[i]};
+                acc = th_.term(smtlib::BVADD, aa);
+            }
+            return acc;
+        };
+
+        Term* bv_pos = build_side(pos_terms, pos_c);
+        Term* bv_neg = build_side(neg_terms, neg_c);
+        Term* sub_args[2] = {bv_pos, bv_neg};
+        Term* bv_val = neg_terms.empty() && neg_c.is_zero()
+                           ? bv_pos
+                           : static_cast<Term*>(th_.term(smtlib::BVSUB, sub_args));
+        Term* rem_args[2] = {bv_val, th_.bitvec_const(d, W)};
+        Term* bv_rem = th_.term(smtlib::BVSREM, rem_args);
+        return th_.mk_eq(bv_rem, th_.bitvec_const(BigInt(0), W));
+    }
+
     // Translate any formula or non-lifted term bottom-up / structurally.
     Term* translate_node(Term* cur) {
         if (!cur) return nullptr;
@@ -1985,6 +2075,21 @@ private:
                     return res;
                 }
             }
+            if (fn == smtlib::DIVISIBLE && ps.size() == 1 && app->function()->indices().size() == 1 &&
+                ps[0]->sort()->real_sort()->is_int_sort()) {
+                std::string_view d_str = app->function()->indices()[0];
+                bool all_digits = !d_str.empty();
+                for (char ch : d_str) {
+                    if (ch < '0' || ch > '9') { all_digits = false; break; }
+                }
+                if (all_digits) {
+                    BigInt d{std::string(d_str)};
+                    if (Term* bv_div = translate_pure_bv_divisible(d, ps[0], BigInt(0))) {
+                        memo_[cur] = bv_div;
+                        return bv_div;
+                    }
+                }
+            }
             if (ps.size() == 2 && ps[0]->sort()->real_sort()->is_int_sort() &&
                 (fn == smtlib::LEQ || fn == smtlib::LT || fn == smtlib::GEQ ||
                  fn == smtlib::GT || fn == smtlib::EQUALS)) {
@@ -2002,29 +2107,34 @@ private:
                         BigInt m, rv;
                         uint32_t bw = 0;
                         if (extract_int_const(mod_side->as_app()->param(1), m) &&
-                            extract_int_const(rem_side, rv) &&
-                            is_bv_origin_int_leaf(mod_side->as_app()->param(0), bw)) {
-                            bool oor = false;
-                            Term* bv_leaf = translate_to_sort(mod_side->as_app()->param(0),
-                                                              th_.get_bitvec_sort(bw), oor);
-                            if (!oor) {
-                                for (uint32_t k = 1; k <= bw; ++k) {
-                                    if (m == BigInt::pow2(k)) {
-                                        if (rv.is_negative() || rv >= m) {
-                                            res = th_.false_term();
-                                        } else if (k == bw) {
-                                            res = th_.mk_eq(bv_leaf, th_.bitvec_const(rv, bw));
-                                        } else {
-                                            std::string hi_s = std::to_string(k - 1);
-                                            std::string_view idxs[2] = {hi_s, "0"};
-                                            Term* ea[1] = {bv_leaf};
-                                            Term* ex = th_.term(smtlib::EXTRACT, idxs, nullptr, ea);
-                                            res = th_.mk_eq(ex, th_.bitvec_const(rv, k));
+                            extract_int_const(rem_side, rv)) {
+                            if (is_bv_origin_int_leaf(mod_side->as_app()->param(0), bw)) {
+                                bool oor = false;
+                                Term* bv_leaf = translate_to_sort(mod_side->as_app()->param(0),
+                                                                  th_.get_bitvec_sort(bw), oor);
+                                if (!oor) {
+                                    for (uint32_t k = 1; k <= bw; ++k) {
+                                        if (m == BigInt::pow2(k)) {
+                                            if (rv.is_negative() || rv >= m) {
+                                                res = th_.false_term();
+                                            } else if (k == bw) {
+                                                res = th_.mk_eq(bv_leaf, th_.bitvec_const(rv, bw));
+                                            } else {
+                                                std::string hi_s = std::to_string(k - 1);
+                                                std::string_view idxs[2] = {hi_s, "0"};
+                                                Term* ea[1] = {bv_leaf};
+                                                Term* ex = th_.term(smtlib::EXTRACT, idxs, nullptr, ea);
+                                                res = th_.mk_eq(ex, th_.bitvec_const(rv, k));
+                                            }
+                                            memo_[cur] = res;
+                                            return res;
                                         }
-                                        memo_[cur] = res;
-                                        return res;
                                     }
                                 }
+                            }
+                            if (Term* bv_div = translate_pure_bv_divisible(m, mod_side->as_app()->param(0), rv)) {
+                                memo_[cur] = bv_div;
+                                return bv_div;
                             }
                         }
                     }

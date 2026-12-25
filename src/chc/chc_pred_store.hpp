@@ -69,8 +69,9 @@ public:
     };
 
     // Run interval propagation on `prob` and populate initial bound/guard predicates into `store`.
+    // Set `run_karr = false` if caller already seeded Karr affine predicates into `store`.
     // Returns number of predicates mined.
-    static uint32_t mine_predicates(const ChcProblem& prob, PredStore& store);
+    static uint32_t mine_predicates(const ChcProblem& prob, PredStore& store, bool run_karr = true);
 };
 
 } // namespace helix::chc

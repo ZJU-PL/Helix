@@ -447,7 +447,8 @@ bool refine_env_with_lit(const Term* lit, std::unordered_map<const TermVariable*
 
 } // namespace
 
-uint32_t IntervalPropagator::mine_predicates(const ChcProblem& prob, PredStore& store) {
+uint32_t IntervalPropagator::mine_predicates(const ChcProblem& prob, PredStore& store,
+                                             bool run_karr) {
     Theory& th = *prob.th;
     const uint32_t num_rels = static_cast<uint32_t>(prob.rels.size());
     if (num_rels == 0) return 0;
@@ -615,7 +616,9 @@ uint32_t IntervalPropagator::mine_predicates(const ChcProblem& prob, PredStore& 
     }
 
     // 5. Seed exact Karr-style affine equality invariants (handles self-loops & multi-rel SCCs)
-    mined += KarrAffineAnalyzer::mine_predicates(prob, store);
+    if (run_karr) {
+        mined += KarrAffineAnalyzer::mine_predicates(prob, store);
+    }
     return mined;
 }
 

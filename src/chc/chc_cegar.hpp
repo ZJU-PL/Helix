@@ -11,6 +11,8 @@
 
 namespace helix::chc {
 
+struct RelAffineInvariant;
+
 struct CegarConfig {
     bool use_template_interp = true;
     bool use_interval_mining = true;
@@ -27,6 +29,8 @@ struct CegarConfig {
     uint32_t max_states_per_rel = 256;
     std::string sat_solver = "auto";
     std::unordered_map<uint32_t, std::vector<Term*>> initial_preds;
+    // Optional precomputed Karr affine invariants (avoids recomputing across portfolio engines)
+    const std::vector<RelAffineInvariant>* precomputed_karr = nullptr;
 };
 
 struct CegarResult {
@@ -42,6 +46,8 @@ struct CegarResult {
     uint32_t multi_cex_refinements = 0;
     uint32_t accel_clauses_added = 0;
     std::string reason_unknown;
+    // Compact newly-refined predicates discovered during CEGAR (for cross-engine sharing)
+    std::unordered_map<uint32_t, std::vector<Term*>> discovered_preds;
 };
 
 class ChcCegar {

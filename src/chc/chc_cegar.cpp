@@ -198,14 +198,70 @@ CegarResult ChcCegar::solve(const ChcProblem& prob,
         return res;
     };
 
-    // 1. Initialize PredStore + seed initial predicates + Interval Mining (on original prob)
+    // 1. Initialize PredStore + seed initial predicates + shared Karr & Interval Mining
     PredStore store(work_prob);
     for (const auto& [rid, plist] : cfg.initial_preds) {
         for (Term* p : plist) store.add_predicate(rid, p);
     }
-    if (cfg.use_interval_mining && (prob.has_ints() || prob.has_reals())) {
-        IntervalPropagator::mine_predicates(prob, store);
+
+    std::vector<RelAffineInvariant> local_karr;
+    const std::vector<RelAffineInvariant>* karr_ptr = cfg.precomputed_karr;
+    if (!karr_ptr && (cfg.use_interval_mining || cfg.use_template_interp) &&
+        (prob.has_ints() || prob.has_reals()) && !prob.has_bv() && prob.rels.size() <= 256) {
+        local_karr = KarrAffineAnalyzer::analyze(prob, timeout);
+        karr_ptr = &local_karr;
     }
+    if (cfg.use_interval_mining && (prob.has_ints() || prob.has_reals())) {
+        IntervalPropagator::mine_predicates(prob, store, /*run_karr=*/(karr_ptr == nullptr));
+        if (karr_ptr) {
+            const size_t max_karr_per_rel = (prob.rels.size() > 48) ? 8u : 24u;
+            for (const RelAffineInvariant& inv : *karr_ptr) {
+                if (!inv.reachable || inv.rel_id >= num_rels) continue;
+                size_t cnt = 0;
+                for (const AffineEquality& eq : inv.equalities) {
+                    if (cnt >= max_karr_per_rel) break;
+                    if (eq.formula && store.add_predicate(inv.rel_id, eq.formula)) ++cnt;
+                }
+            }
+        }
+    }
+
+    std::vector<size_t> initial_pred_counts(num_rels, 0);
+    for (uint32_t r = 0; r < num_rels; ++r) {
+        initial_pred_counts[r] = store.num_preds(r);
+    }
+
+    auto harvest_discovered_preds = [&]() {
+        res.discovered_preds.clear();
+        for (uint32_t r = 0; r < num_rels; ++r) {
+            const auto& plist = store.preds(r);
+            size_t added = 0;
+            for (size_t i = initial_pred_counts[r]; i < plist.size() && added < 6u; ++i) {
+                Term* p = plist[i];
+                if (!p || dag_size(p) > 24 || term_has_leaked_aux_symbol(p)) continue;
+                // Skip trivial single-variable equalities `(= v c)` that typically reflect init constants
+                if (p->is_application() && p->as_app()->function()->name() == smtlib::EQUALS &&
+                    p->as_app()->num_params() == 2) {
+                    Term* a = p->as_app()->param(0);
+                    Term* b = p->as_app()->param(1);
+                    if ((a->is_variable() && b->is_constant()) ||
+                        (b->is_variable() && a->is_constant())) {
+                        continue;
+                    }
+                }
+                res.discovered_preds[r].push_back(p);
+                ++added;
+            }
+        }
+    };
+
+    auto finish_unknown = [&](std::string reason) -> CegarResult {
+        res.status = LBool::UNKNOWN;
+        res.reason_unknown = std::move(reason);
+        res.total_preds = static_cast<uint32_t>(store.total_preds());
+        harvest_discovered_preds();
+        return res;
+    };
 
     auto state_formula_lits = [&](uint32_t rel_id, const std::vector<uint32_t>& lits) -> Term* {
         if (lits.empty()) return th.true_term();
@@ -238,7 +294,8 @@ CegarResult ChcCegar::solve(const ChcProblem& prob,
     std::unique_ptr<TemplateInterpolator> template_interp;
     if (cfg.use_template_interp) {
         loop_info = LoopDetector::analyze(prob);
-        rel_templates = AbstractionBuilder::build(prob, loop_info);
+        rel_templates = karr_ptr ? AbstractionBuilder::build(prob, loop_info, *karr_ptr)
+                                 : AbstractionBuilder::build(prob, loop_info);
         template_interp = std::make_unique<TemplateInterpolator>(
             work_prob, loop_info, rel_templates, cfg.sat_solver);
     }
@@ -731,16 +788,10 @@ CegarResult ChcCegar::solve(const ChcProblem& prob,
     // 5. CEGAR outer refinement loop
     while (true) {
         if (timeout && timeout->is_termination_requested()) {
-            res.status = LBool::UNKNOWN;
-            res.reason_unknown = timeout->is_cancelled() ? "cancelled" : "timeout";
-            res.total_preds = static_cast<uint32_t>(store.total_preds());
-            return res;
+            return finish_unknown(timeout->is_cancelled() ? "cancelled" : "timeout");
         }
         if (cfg.max_iterations > 0 && res.refinements >= cfg.max_iterations) {
-            res.status = LBool::UNKNOWN;
-            res.reason_unknown = "max-iterations";
-            res.total_preds = static_cast<uint32_t>(store.total_preds());
-            return res;
+            return finish_unknown("max-iterations");
         }
 
         bool found_cex = false;
@@ -854,9 +905,7 @@ CegarResult ChcCegar::solve(const ChcProblem& prob,
         }
 
         if (aborted) {
-            res.status = LBool::UNKNOWN;
-            res.total_preds = static_cast<uint32_t>(store.total_preds());
-            return res;
+            return finish_unknown(res.reason_unknown.empty() ? "aborted" : res.reason_unknown);
         }
 
         if (!found_cex) {
@@ -1058,12 +1107,9 @@ CegarResult ChcCegar::solve(const ChcProblem& prob,
         }
 
         if (newly_added == 0 && !promoted_disj) {
-            res.status = LBool::UNKNOWN;
-            res.reason_unknown = !last_interp_error.empty()
-                                     ? ("interp-failed: " + last_interp_error)
-                                     : "refinement-stalled";
-            res.total_preds = static_cast<uint32_t>(store.total_preds());
-            return res;
+            return finish_unknown(!last_interp_error.empty()
+                                      ? ("interp-failed: " + last_interp_error)
+                                      : "refinement-stalled");
         }
 
         // Record primary DAG in rolling history for future multi-CEX joint refinement

@@ -18,6 +18,7 @@ struct ChcParams {
     std::string engine = "auto";      // "auto" | "cegar" | "symex" | "spacer" | "portfolio"
     bool preprocess = true;
     bool template_interp = true;
+    bool accel = true;
     std::string bv_encoding = "auto"; // "auto" | "int" | "native"
     bool verify_solution = true;
     uint32_t max_iterations = 0;      // 0 = unlimited
@@ -26,6 +27,7 @@ struct ChcParams {
     bool array_split = true;
     bool adt_expand = true;
     int64_t timeout_ms = 0;
+    int64_t resource_limit = 0;
     std::string sat_solver = "auto";
 
     static ChcParams from_option_map(const OptionMap& opts);
@@ -38,6 +40,7 @@ struct ChcStats {
     uint64_t symex_states = 0;
     uint64_t spacer_lemmas = 0;
     uint64_t spacer_max_level = 0;
+    uint64_t accel_clauses = 0;
     double last_time_sec = 0.0;
 };
 
@@ -124,7 +127,8 @@ private:
         const ChcProblem& prob,
         const std::unordered_map<uint32_t, std::vector<Term*>>& seed_preds,
         const std::unordered_map<uint32_t, std::vector<Term*>>& spacer_covers,
-        const TimeoutHandler* timeout);
+        const TimeoutHandler* timeout,
+        bool prefer_cegar = false);
 
     Theory& th_;
     ChcParams params_;

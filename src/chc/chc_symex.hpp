@@ -15,6 +15,7 @@ struct SymexConfig {
     int64_t timeout_ms = 500;
     bool use_dfs = false;
     bool enable_subsumption = true;
+    bool use_loop_acceleration = false; // Sound closed-form linear loop acceleration (with CEX back-expansion)
     std::string sat_solver = "auto";
 };
 
@@ -24,6 +25,7 @@ struct SymexResult {
     ChcCounterexample cex;
     uint32_t states_explored = 0;
     uint32_t max_depth_reached = 0;
+    uint32_t accel_clauses_added = 0;
 };
 
 class ChcSymex {
