@@ -125,6 +125,7 @@ public:
     LogProxy& logger() noexcept { return logger_; }
 
     // Direct propagation/conflict helpers for theories
+    void backtrack_all();
     bool is_true(Literal lit) const noexcept { return lit.get_atom()->is_true(lit); }
     bool is_false(Literal lit) const noexcept { return lit.get_atom()->is_false(lit); }
     bool is_undecided(Literal lit) const noexcept { return lit.get_atom()->is_undecided(); }
@@ -182,7 +183,6 @@ private:
 
     void decide(Literal lit);
     void backtrack_to(int target_level);
-    void backtrack_all();
     void backtrack_one_literal();
 
     // Conflict analysis (1-UIP + clause minimization + proof resolution DAG)

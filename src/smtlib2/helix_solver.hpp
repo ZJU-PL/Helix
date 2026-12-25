@@ -225,6 +225,7 @@ private:
     std::vector<std::pair<Term*, Term*>> core_elim_defs_;
     bool bv_model_active_ = false;
     bool dl_model_active_ = false;
+    bool dl_unsat_assump_active_ = false;
     bool ef_model_active_ = false;
     bool nia_bv_model_active_ = false;
     bool bv_quant_model_active_ = false;

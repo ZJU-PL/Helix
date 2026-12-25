@@ -148,6 +148,7 @@ void HelixSolver::init_engine() {
     core_elim_defs_.clear();
     bv_model_active_ = false;
     dl_model_active_ = false;
+    dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
     nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
@@ -481,6 +482,7 @@ void HelixSolver::push(uint32_t levels) {
         engine_->push();
         clausifier_->push();
         if (bv_theory_) bv_theory_->push();
+        if (dl_solver_) dl_solver_->push();
         if (opt_ctx_) opt_ctx_->push();
         assertion_marks_.push_back(assertions_.size());
         named_assertion_marks_.push_back(named_assertions_.size());
@@ -490,6 +492,7 @@ void HelixSolver::push(uint32_t levels) {
     model_valid_ = false;
     bv_model_active_ = false;
     dl_model_active_ = false;
+    dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
     nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
@@ -512,6 +515,7 @@ void HelixSolver::pop(uint32_t levels) {
         engine_->pop(1);
         theory_.pop();
         if (bv_theory_) bv_theory_->pop(1);
+        if (dl_solver_) dl_solver_->pop(1);
         if (opt_ctx_) opt_ctx_->pop(1);
         assertions_.resize(assertion_marks_.back());
         assertion_names_.resize(assertion_marks_.back());
@@ -533,6 +537,7 @@ void HelixSolver::pop(uint32_t levels) {
     model_valid_ = false;
     bv_model_active_ = false;
     dl_model_active_ = false;
+    dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
     nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
@@ -574,6 +579,7 @@ LBool HelixSolver::assert_term(Term* term) {
     model_valid_ = false;
     bv_model_active_ = false;
     dl_model_active_ = false;
+    dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
     nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
@@ -639,6 +645,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     model_valid_ = false;
     bv_model_active_ = false;
     dl_model_active_ = false;
+    dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
     nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
@@ -914,22 +921,29 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         }
     }
 
-    // Fast path: incremental Floyd-Warshall for pure QF_IDL / QF_RDL (non-proof/non-core/level-0).
+    // Fast path: incremental Floyd-Warshall for pure QF_IDL / QF_RDL
+    // (supports push/pop, check-sat-assuming, and unsat assumptions; falls back on proofs/cores/interpolants/on_clause).
     if (options_.diff_logic_fast() && dl_solver_ && dl::DiffLogicSolver::can_handle(theory_) &&
-        stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
+        !on_clause_cb_ &&
         !options_.produce_proofs() && !options_.proof_check_mode() &&
         !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
-        !options_.produce_unsat_assumptions() &&
         options_.effective_proof_mode() == ProofMode::NONE) {
+        dl_unsat_assump_active_ = false;
+        dl_solver_->set_random_seed(static_cast<uint64_t>(options_.random_seed()));
+        dl_solver_->set_resource_limit(options_.resource_limit() > 0
+                                           ? static_cast<uint64_t>(options_.resource_limit())
+                                           : 0ULL);
         bool is_int_dl = (theory_.logic().name() == "QF_IDL");
+        bool track_assumps = options_.produce_unsat_assumptions();
         dl::DlResult dlr;
         {
             auto st = stats_.scope_state(sid_.st_dl);
             auto tm = stats_.scope_timer(sid_.time_dl);
-            dlr = dl_solver_->solve(assertions_, is_int_dl);
+            dlr = dl_solver_->solve(assertions_, assertion_marks_, assumptions, is_int_dl);
         }
         if (dlr == dl::DlResult::UNSAT) {
             last_result_ = LBool::UNSAT;
+            dl_unsat_assump_active_ = track_assumps && has_assumptions && !assumptions.empty();
             return LBool::UNSAT;
         }
         if (dlr == dl::DlResult::SAT) {
@@ -942,6 +956,11 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
                 std::string err;
                 if (!dl_solver_->check_assertions(assertions_, err)) {
                     options_.logger().error(err);
+                } else if (has_assumptions && !assumptions.empty()) {
+                    std::vector<Term*> assump_vec(assumptions.begin(), assumptions.end());
+                    if (!dl_solver_->check_assertions(assump_vec, err)) {
+                        options_.logger().error(err);
+                    }
                 }
             }
             return LBool::SAT;
@@ -1490,6 +1509,8 @@ std::vector<Term*> HelixSolver::get_unsat_assumptions() {
         res = bv_quant_->unsat_assumptions();
     } else if (bv_unsat_assump_active_) {
         res = bv_theory_->unsat_assumptions();
+    } else if (dl_unsat_assump_active_) {
+        res = dl_solver_->unsat_assumptions();
     } else {
         for (Literal l : engine_->get_unsat_assumptions()) {
             auto it = assump_lit_to_term_.find(l);
@@ -1497,13 +1518,13 @@ std::vector<Term*> HelixSolver::get_unsat_assumptions() {
             else res.push_back(l.get_smt_formula(theory_));
         }
     }
-    if (options_.core_minimize() && res.size() > 1) {
+    if (options_.core_minimize() && !res.empty()) {
         std::vector<Term*> dedup;
         std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
         for (Term* a : res) {
             if (a && seen.insert(a).second) dedup.push_back(a);
         }
-        if (dedup.size() > 1) {
+        if (!dedup.empty()) {
             DefaultLogger silent;
             silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
             OptionMap opts(silent, false);

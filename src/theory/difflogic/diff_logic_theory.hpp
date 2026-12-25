@@ -1,16 +1,13 @@
 #pragma once
 
-#include "dpll/dpll_atom.hpp"
-#include "dpll/dpll_engine.hpp"
-#include "dpll/i_theory.hpp"
 #include "logic/rational.hpp"
 #include "logic/term.hpp"
 #include "logic/theory.hpp"
-#include "theory/linar/lin_var.hpp"
 #include "util/logger.hpp"
 #include "util/timeout.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -25,24 +22,41 @@ enum class DlResult : uint8_t {
     UNSUPPORTED = 3, // fallback to LinArSolve
 };
 
-// Standalone incremental Floyd-Warshall Difference Logic solver for QF_IDL and QF_RDL.
+// Incremental Floyd-Warshall Difference Logic solver for QF_IDL and QF_RDL.
 //
-// Implementation notes:
+// Features:
 //   - IDL uses checked 64-bit integer distances (int64_t + __builtin_add_overflow) and
-//     cleanly returns DlResult::UNSUPPORTED on overflow instead of risking wraparound.
-//   - RDL uses exact InfinitesimalNumber (Rational + int32_t eps) for strict inequalities.
-//   - Caps vertex count at kMaxDim (2048) to avoid O(V^2) memory blowup.
+//     cleanly falls back to LinArSolve (DlResult::UNSUPPORTED) on overflow.
+//   - RDL uses exact InfinitesimalNumber (Rational + checked int64_t eps) with overflow
+//     fallback (never clamps eps) and O(E) epsilon concretization.
+//   - Doubly-linked free-atom list with eager theory propagation & lazy path explanations.
+//   - Undo-suppression per decision/scope level and zero-allocation hot-path buffers.
+//   - Scoped axiom edge fast path (unconditional unit bounds never enter CDCL search).
+//   - Full incremental push()/pop(), check-sat-assuming, and unsat assumptions support.
+//   - Supports PB/cardinality operators (at-most, at-least, pble, pbge, pbeq).
 class DiffLogicSolver {
 public:
-    static constexpr uint32_t kMaxDim = 2048;
+    static constexpr uint32_t kMaxIdlDim = 4096;
+    static constexpr uint32_t kMaxRdlDim = 2048;
 
     DiffLogicSolver(Theory& th, LogProxy& logger, TerminationRequest* term_req = nullptr);
     ~DiffLogicSolver();
 
     static bool can_handle(const Theory& th);
 
+    void push();
+    void pop(uint32_t levels = 1);
+    void set_random_seed(uint64_t seed) noexcept { random_seed_ = seed; }
+    void set_resource_limit(uint64_t limit) noexcept { resource_limit_ = limit; }
+
+    DlResult solve(std::span<Term* const> assertions,
+                   std::span<const size_t> assertion_marks,
+                   std::span<Term* const> assumptions,
+                   bool is_int);
     DlResult solve(std::span<Term* const> assertions, bool is_int);
     void reset();
+
+    const std::vector<Term*>& unsat_assumptions() const noexcept { return unsat_assumptions_; }
 
     // Model value lookup after SAT (returns exact Rational/Bool constant Term*).
     Term* evaluate(Term* t);
@@ -53,12 +67,18 @@ public:
     }
 
 private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+
     Theory& th_;
     LogProxy& logger_;
     TerminationRequest* term_req_;
     bool is_int_ = true;
+    uint64_t random_seed_ = 0;
+    uint64_t resource_limit_ = 0;
     std::unordered_map<Term*, Rational, TermPtrHash, TermPtrEq> model_vals_;
     std::unordered_map<Term*, bool, TermPtrHash, TermPtrEq> bool_vals_;
+    std::vector<Term*> unsat_assumptions_;
 };
 
 } // namespace helix::dl

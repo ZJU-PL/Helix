@@ -474,8 +474,11 @@ void DPLLEngine::handle_unsat_clause(Clause* cls) {
     if (!unsat_) {
         unsat_ = true;
         unsat_clause_ = cls;
-        // Collect unsat assumptions if active (unless analyze_conflict already computed exact transitive set)
+        // Collect unsat assumptions if active (unless analyze_conflict already computed exact transitive set).
+        // At decide_level_ == 0 no assumptions have been asserted, so unsat_assumptions_ must remain empty.
         if (!assumptions_.empty() && !unsat_from_assumptions_) {
+            unsat_assumptions_.clear();
+            if (decide_level_ == 0) return;
             const uint32_t m_a = mark_assumptions_in_dedup();
             visited_clauses_buf_.clear();
             clause_stack_buf_.clear();
@@ -625,12 +628,8 @@ void DPLLEngine::pop(uint32_t levels) {
         for (ITheory* th : theories_) th->pop();
         --stack_level_;
 
-        // Detach and remove learnt clauses created at popped level (or referencing popped atoms)
-        const size_t lmark = learnt_marks_.back(); learnt_marks_.pop_back();
-        while (learnts_.size() > lmark) {
-            detach_clause(learnts_.back());
-            learnts_.pop_back();
-        }
+        // Detach and remove formula clauses and pending units created at popped level.
+        learnt_marks_.pop_back();
         const size_t cmark = clause_marks_.back(); clause_marks_.pop_back();
         while (clauses_.size() > cmark) {
             detach_clause(clauses_.back());
@@ -639,7 +638,9 @@ void DPLLEngine::pop(uint32_t levels) {
         const size_t pmark = pending_unit_marks_.back(); pending_unit_marks_.pop_back();
         pending_units_.resize(pmark);
 
-        // Also remove any surviving learnt clauses that contain atoms >= amark
+        // Detach and remove all learnt clauses created at popped level (> stack_level_)
+        // or referencing popped atoms (>= amark). Filtering the entire vector is required
+        // because reduce_learnts() may reorder/shrink learnts_ across learnt_marks_.
         const size_t amark = atom_marks_.back(); atom_marks_.pop_back();
         auto has_removed_atom = [amark](const Clause* cls) {
             for (Literal l : cls->literals()) {
@@ -649,7 +650,7 @@ void DPLLEngine::pop(uint32_t levels) {
         };
         size_t write = 0;
         for (size_t i = 0; i < learnts_.size(); ++i) {
-            if (has_removed_atom(learnts_[i])) {
+            if (learnts_[i]->stack_level() > stack_level_ || has_removed_atom(learnts_[i])) {
                 detach_clause(learnts_[i]);
             } else {
                 learnts_[write++] = learnts_[i];

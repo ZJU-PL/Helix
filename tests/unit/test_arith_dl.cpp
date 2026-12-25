@@ -174,6 +174,389 @@ static void test_diff_logic_and_transitive_prop() {
     ++g_passed;
 }
 
+static void test_diff_logic_yices_parity() {
+    // 1. Incremental push/pop with axiom edges, unsat_before_search_, negated comparison
+    //    fast paths, multi-level scopes, and vertex ID reuse with different variables.
+    const std::string idl_inc = R"(
+        (set-logic QF_IDL)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-const a Int) (declare-const b Int) (declare-const c Int)
+        (assert (<= (- a b) 2))
+        (assert (not (> (- b c) 3)))
+        (check-sat)
+        (push 1)
+        (declare-const d Int)
+        (assert (< (- c d) (- 5)))
+        (assert (<= (- d a) 0))
+        (check-sat)
+        (push 1)
+        (declare-const e Int)
+        (assert (= e a))
+        (check-sat)
+        (pop 1)
+        (pop 1)
+        (check-sat)
+        (push 1)
+        (declare-const f Int)
+        (declare-const g Int)
+        (assert (not (<= f g)))
+        (assert (<= (- f g) 0))
+        (check-sat)
+        (pop 1)
+        (push 1)
+        (declare-const h Int)
+        (assert (= (- h c) 1))
+        (assert (<= (- h a) 10))
+        (check-sat)
+        (pop 1)
+    )";
+    std::string r_inc_fw = trim(run_smt2(idl_inc, {{":diff-logic-fast", "true"}}));
+    std::string r_inc_la = trim(run_smt2(idl_inc, {{":diff-logic-fast", "false"}}));
+    CHECK(r_inc_fw == "sat\nunsat\nunsat\nsat\nunsat\nsat");
+    CHECK(r_inc_la == r_inc_fw);
+
+    // 2. RDL incremental push/pop with tight strict bounds & disconnected components.
+    const std::string rdl_inc = R"(
+        (set-logic QF_RDL)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-const x Real) (declare-const y Real)
+        (declare-const u Real) (declare-const v Real)
+        (assert (< (- x y) (/ 1.0 1000.0)))
+        (assert (<= (- y x) (- (/ 1.0 1001.0))))
+        (assert (< (- u v) (- (/ 3.0 7.0))))
+        (assert (> (- u v) (- (/ 1.0 2.0))))
+        (check-sat)
+        (push 1)
+        (assert (<= (- y x) (- (/ 1.0 1000.0))))
+        (check-sat)
+        (pop 1)
+        (push 1)
+        (declare-const w Real)
+        (assert (not (< x w)))
+        (assert (not (>= x w)))
+        (check-sat)
+        (pop 1)
+        (check-sat)
+    )";
+    std::string r_rdl_inc_fw = trim(run_smt2(rdl_inc, {{":diff-logic-fast", "true"}}));
+    std::string r_rdl_inc_la = trim(run_smt2(rdl_inc, {{":diff-logic-fast", "false"}}));
+    CHECK(r_rdl_inc_fw == "sat\nunsat\nunsat\nsat");
+    CHECK(r_rdl_inc_la == r_rdl_inc_fw);
+
+    // 3. check-sat-assuming + unsat assumptions + :core.minimize in QF_IDL & QF_RDL,
+    //    including unsat_before_search_, duplicate assumptions, equality assumptions,
+    //    new variable in assumption, and alternating UNSAT/SAT/pop.
+    const std::string idl_assump = R"(
+        (set-logic QF_IDL)
+        (set-option :produce-unsat-assumptions true)
+        (set-option :core.minimize true)
+        (set-option :model-check-mode true)
+        (declare-const x Int) (declare-const y Int) (declare-const z Int)
+        (declare-const w Int)
+        (declare-const p Bool)
+        (assert (<= (- x y) 1))
+        (assert (<= (- y z) 1))
+        (check-sat-assuming ((> (- x z) 2) (> (- x z) 2) p))
+        (get-unsat-assumptions)
+        (check-sat-assuming ((= x z) (= z (+ x 5))))
+        (get-unsat-assumptions)
+        (check-sat-assuming ((<= (- w x) 3) (<= (- x z) 2)))
+        (push 1)
+        (assert (< (- z x) (- 2)))
+        (check-sat-assuming ((= x y)))
+        (get-unsat-assumptions)
+        (pop 1)
+        (check-sat-assuming ((<= (- z x) 0)))
+    )";
+    std::string r_assump = trim(run_smt2(idl_assump, {{":diff-logic-fast", "true"}}));
+    CHECK(r_assump.find("error") == std::string::npos);
+    CHECK(r_assump.find("unsat\n((> (- x z) 2))\nunsat\n") != std::string::npos);
+    CHECK(r_assump.find("sat\nunsat\n()\nsat") != std::string::npos);
+
+    const std::string idl_const_unsat_assump = R"(
+        (set-logic QF_IDL)
+        (set-option :produce-unsat-assumptions true)
+        (declare-const x Int)
+        (assert (< 1 0))
+        (check-sat-assuming ((<= x 5)))
+        (get-unsat-assumptions)
+    )";
+    CHECK(trim(run_smt2(idl_const_unsat_assump, {{":diff-logic-fast", "true"}})) == "unsat\n()");
+
+    const std::string rdl_assump = R"(
+        (set-logic QF_RDL)
+        (set-option :produce-unsat-assumptions true)
+        (set-option :core.minimize true)
+        (set-option :model-check-mode true)
+        (declare-const a Real) (declare-const b Real) (declare-const c Real)
+        (assert (< (- a b) 0.5))
+        (assert (<= (- b c) 0.5))
+        (check-sat-assuming ((>= (- a c) 1.0) (> c 0.0)))
+        (get-unsat-assumptions)
+        (check-sat-assuming ((> (- a c) 0.75) (< (- a c) 0.9)))
+    )";
+    std::string r_rdl_assump = trim(run_smt2(rdl_assump, {{":diff-logic-fast", "true"}}));
+    CHECK(r_rdl_assump.find("error") == std::string::npos);
+    CHECK(r_rdl_assump.find("unsat\n((>= (- a c) 1.0))\nsat") != std::string::npos);
+
+    // 4. Theory propagation & undo-suppression stress: job-shop disjunctions, chained
+    //    comparisons, xor, ite, distinct, and PB/cardinality ops in QF_IDL and QF_RDL.
+    const std::string idl_sched_pb = R"(
+        (set-logic QF_IDL)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-const t0 Int) (declare-const t1 Int) (declare-const t2 Int)
+        (declare-const t3 Int) (declare-const t4 Int) (declare-const t5 Int)
+        (declare-const b0 Bool) (declare-const b1 Bool) (declare-const b2 Bool)
+        (assert (<= 0 t0 t1 t2))
+        (assert (<= 0 t3 t4 t5))
+        (assert (<= (- t5 t0) 8))
+        (assert (or (<= (- t0 t3) (- 2)) (<= (- t3 t0) (- 2))))
+        (assert (or (<= (- t1 t4) (- 2)) (<= (- t4 t1) (- 2))))
+        (assert (or (<= (- t2 t5) (- 2)) (<= (- t5 t2) (- 2))))
+        (assert (= b0 (< t0 t3)))
+        (assert (= b1 (< t1 t4)))
+        (assert (= b2 (< t2 t5)))
+        (assert ((_ at-most 2) b0 b1 b2))
+        (assert ((_ at-least 1) b0 b1 b2))
+        (assert ((_ pble 4 2 3 -1) b0 b1 b2))
+        (assert ((_ pbge 1 1 2 -1) b0 b1 b2))
+        (assert (ite (xor b0 b1) (distinct t0 t1 t2) (distinct t3 t4 t5)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(idl_sched_pb, {{":diff-logic-fast", "true"}})) == "sat");
+    CHECK(trim(run_smt2(idl_sched_pb, {{":diff-logic-fast", "false"}})) == "sat");
+
+    const std::string rdl_pb_unsat = R"(
+        (set-logic QF_RDL)
+        (declare-const x Real) (declare-const y Real) (declare-const z Real)
+        (declare-const p Bool) (declare-const q Bool) (declare-const r Bool)
+        (assert (= p (< x y)))
+        (assert (= q (< y z)))
+        (assert (= r (< z x)))
+        (assert ((_ pbeq 3 1 1 1) p q r))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(rdl_pb_unsat, {{":diff-logic-fast", "true"}})) == "unsat");
+    CHECK(trim(run_smt2(rdl_pb_unsat, {{":diff-logic-fast", "false"}})) == "unsat");
+
+    // 5. > 2048 vertices in QF_IDL (exercises dynamic resizing up to kMaxIdlDim = 4096).
+    {
+        std::string big_chain = "(set-logic QF_IDL)\n(set-option :model-check-mode true)\n";
+        const int n = 2500;
+        for (int i = 0; i < n; ++i) {
+            big_chain += "(declare-const v" + std::to_string(i) + " Int)\n";
+        }
+        for (int i = 0; i + 1 < n; ++i) {
+            big_chain += "(assert (<= (- v" + std::to_string(i) + " v" + std::to_string(i + 1) + ") 1))\n";
+        }
+        big_chain += "(assert (<= (- v2499 v0) (- 2500)))\n(check-sat)\n";
+        CHECK(trim(run_smt2(big_chain, {{":diff-logic-fast", "true"}})) == "unsat");
+    }
+
+    // 6. Clean fallback on INT64 overflow, > 4096 vars, non-DL terms, cores, and proofs.
+    const std::string idl_overflow = R"(
+        (set-logic QF_IDL)
+        (declare-const x Int) (declare-const y Int) (declare-const z Int)
+        (assert (<= (- x y) 9223372036854775807))
+        (assert (<= (- y z) 9223372036854775807))
+        (assert (< (- z x) (- 18446744073709551614)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(idl_overflow, {{":diff-logic-fast", "true"}})) == "unsat");
+
+    const std::string idl_int64_min_neg = R"(
+        (set-logic QF_IDL)
+        (set-option :model-check-mode true)
+        (declare-const x Int) (declare-const y Int)
+        (assert (or (not (<= (- x y) (- 9223372036854775808))) false))
+        (assert (= (- x y) (- 9223372036854775807)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(idl_int64_min_neg, {{":diff-logic-fast", "true"}})) == "sat");
+
+    const std::string idl_core_fallback = R"(
+        (set-logic QF_IDL)
+        (set-option :produce-unsat-cores true)
+        (declare-const x Int) (declare-const y Int)
+        (assert (! (< x y) :named a1))
+        (assert (! (< y x) :named a2))
+        (assert (! (> x 0) :named a3))
+        (check-sat)
+        (get-unsat-core)
+    )";
+    std::string r_core = trim(run_smt2(idl_core_fallback, {{":diff-logic-fast", "true"}}));
+    CHECK(r_core.find("unsat\n") == 0 && r_core.find("a1") != std::string::npos &&
+          r_core.find("a2") != std::string::npos);
+
+    const std::string idl_fallback_inc = R"(
+        (set-logic QF_IDL)
+        (set-option :model-check-mode true)
+        (declare-const x Int) (declare-const y Int) (declare-const z Int)
+        (assert (<= (- x y) 3))
+        (check-sat)
+        (push 1)
+        (assert (= (- y z) 9223372036854775807))
+        (assert (= (- x z) 9223372036854775808))
+        (assert (< (- x y) 1))
+        (check-sat)
+        (pop 1)
+        (assert (<= (- y x) (- 4)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(idl_fallback_inc, {{":diff-logic-fast", "true"}})) == "sat\nunsat\nunsat");
+
+    // Regression (fuzz_dl seed=42180, 42192): non-small axiom costs (e.g. INT64_MIN, -2^64)
+    // must set overflow_ and fall back cleanly to LinArSolve instead of being dropped.
+    const std::string idl_axiom_non_small = R"(
+        (set-logic QF_IDL)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-const x0 Int) (declare-const x3 Int) (declare-const x8 Int)
+        (assert (= (- x0 x8) 4611686018427387904))
+        (assert (not (>= (- x3 x8) (- 9223372036854775807))))
+        (assert (< (- x3 x8) (- 18446744073709551616)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(idl_axiom_non_small, {{":diff-logic-fast", "true"}})) == "sat");
+
+    // Regression (fuzz_dl seed=45562 & 42928): tautology assumption or redundant singleton
+    // assumption when base assertions are already unsat must return () under :core.minimize.
+    const std::string idl_base_unsat_taut_assump = R"(
+        (set-logic QF_IDL)
+        (set-option :produce-unsat-assumptions true)
+        (set-option :core.minimize true)
+        (declare-const x0 Int) (declare-const e0 Int)
+        (assert (not (= x0 x0)))
+        (check-sat-assuming ((< (- x0 x0) (- 2)) (= e0 e0 e0)))
+        (get-unsat-assumptions)
+    )";
+    CHECK(trim(run_smt2(idl_base_unsat_taut_assump, {{":diff-logic-fast", "true"}})) == "unsat\n()");
+
+    const std::string idl_base_unsat_singleton_min = R"(
+        (set-logic QF_IDL)
+        (set-option :produce-unsat-assumptions true)
+        (set-option :core.minimize true)
+        (declare-const x0 Int) (declare-const x1 Int)
+        (assert (> x0 (- 1)))
+        (assert (xor (not (= x0 x0)) (< x1 x1)))
+        (assert (not (< x1 x1)))
+        (check-sat-assuming ((< x0 (- 5))))
+        (get-unsat-assumptions)
+    )";
+    CHECK(trim(run_smt2(idl_base_unsat_singleton_min, {{":diff-logic-fast", "true"}})) == "unsat\n()");
+
+    // > kMaxIdlDim (4096) vertices falls back cleanly to LinArSolve.
+    {
+        std::string over_cap = "(set-logic QF_IDL)\n";
+        const int n = 4105;
+        for (int i = 0; i < n; ++i) {
+            over_cap += "(declare-const u" + std::to_string(i) + " Int)\n";
+        }
+        over_cap += "(assert (< u0 u1))\n(assert (< u1 u0))\n(assert (= u4104 0))\n(check-sat)\n";
+        CHECK(trim(run_smt2(over_cap, {{":diff-logic-fast", "true"}})) == "unsat");
+    }
+
+    // Notice: verify that QF_IDL rejects non-unit coefficients cleanly during parsing.
+    const std::string idl_reject_non_dl = R"(
+        (set-logic QF_IDL)
+        (declare-const x Int) (declare-const y Int)
+        (assert (<= (+ (* 2 x) y) 10))
+        (check-sat)
+    )";
+    std::string r_rej_dl = trim(run_smt2(idl_reject_non_dl, {{":diff-logic-fast", "true"}}));
+    CHECK(r_rej_dl.find("(error") != std::string::npos && r_rej_dl.find("unknown") != std::string::npos);
+
+    // Regression: numeric ITE inside comparisons must fall back cleanly to LinArSolve
+    // instead of treating (ite b x y) as an unconstrained opaque DL vertex.
+    const std::string idl_num_ite_unsat = R"(
+        (set-logic QF_IDL)
+        (declare-const b Bool) (declare-const x Int) (declare-const y Int)
+        (assert (= x 0)) (assert (= y 0))
+        (assert (= (ite b x y) 5))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(idl_num_ite_unsat, {{":diff-logic-fast", "true"}})) == "unsat");
+
+    const std::string rdl_num_ite_unsat = R"(
+        (set-logic QF_RDL)
+        (declare-const b Bool) (declare-const x Real) (declare-const y Real)
+        (assert (= x 1.0)) (assert (= y 2.0))
+        (assert (< (ite b x y) 0.5))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(rdl_num_ite_unsat, {{":diff-logic-fast", "true"}})) == "unsat");
+
+    // Regression: DiffLogicSolver::evaluate must handle numeric ITE in get-value.
+    const std::string rdl_get_value_ite = R"(
+        (set-logic QF_RDL)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-const x Real) (declare-const y Real)
+        (assert (= x 3.0)) (assert (= y 7.0))
+        (check-sat)
+        (get-value ((ite true x y) (ite false x y)))
+    )";
+    std::string r_gv_ite = trim(run_smt2(rdl_get_value_ite, {{":diff-logic-fast", "true"}}));
+    CHECK(r_gv_ite.find("3.0") != std::string::npos && r_gv_ite.find("7.0") != std::string::npos);
+
+    // Regression: rebuild_scopes + repeated push/pop must not leak popped vertex IDs
+    // (tested by pushing before first check-sat, then popping & reusing across scopes).
+    {
+        std::string rebuild_leak = "(set-logic QF_IDL)\n(set-option :model-check-mode true)\n";
+        rebuild_leak += "(declare-const base Int)\n(assert (= base 0))\n";
+        rebuild_leak += "(push 1)\n(declare-const first_sc Int)\n(assert (= first_sc 1))\n(check-sat)\n(pop 1)\n";
+        for (int i = 0; i < 60; ++i) {
+            rebuild_leak += "(push 1)\n(declare-const tmp" + std::to_string(i) + " Int)\n";
+            rebuild_leak += "(assert (= (- tmp" + std::to_string(i) + " base) " + std::to_string(i) + "))\n";
+            rebuild_leak += "(check-sat)\n(pop 1)\n";
+        }
+        std::string out = trim(run_smt2(rebuild_leak, {{":diff-logic-fast", "true"}}));
+        CHECK(out.find("error") == std::string::npos && out.find("unsat") == std::string::npos);
+    }
+
+    // Regression: axiom-driven level-0 propagation via start_check() + :unsat-assumptions-check-mode.
+    const std::string idl_axiom_prop_check = R"(
+        (set-logic QF_IDL)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (set-option :produce-unsat-assumptions true)
+        (set-option :unsat-assumptions-check-mode true)
+        (set-option :core.minimize true)
+        (declare-const x Int) (declare-const y Int) (declare-const z Int)
+        (assert (<= (- x y) 1))
+        (assert (<= (- y z) 1))
+        (assert (or (> (- x z) 2) (= z 7)))
+        (check-sat)
+        (check-sat-assuming ((> (- x z) 2) (< z 10)))
+        (get-unsat-assumptions)
+    )";
+    std::string r_ap = trim(run_smt2(idl_axiom_prop_check, {{":diff-logic-fast", "true"}}));
+    CHECK(r_ap == "sat\nunsat\n((> (- x z) 2))");
+
+    // Regression: define-fun whose body contains a let + get-assignment + get-model in QF_IDL.
+    const std::string idl_def_let = R"(
+        (set-logic QF_IDL)
+        (set-option :produce-models true)
+        (set-option :produce-assignments true)
+        (set-option :model-check-mode true)
+        (declare-const x Int) (declare-const y Int)
+        (define-fun diff_le ((a Int) (b Int) (k Int)) Bool (let ((d (- a b))) (<= d k)))
+        (assert (! (diff_le x y 3) :named c1))
+        (assert (! (diff_le y x (- 2)) :named c2))
+        (check-sat)
+        (get-assignment)
+    )";
+    std::string r_dl = trim(run_smt2(idl_def_let, {{":diff-logic-fast", "true"}}));
+    CHECK(r_dl.find("sat\n") == 0 && r_dl.find("(c1 true)") != std::string::npos &&
+          r_dl.find("(c2 true)") != std::string::npos);
+
+    std::cout << "[PASS] test_diff_logic_yices_parity\n";
+    ++g_passed;
+}
+
 static void test_nl_shared_terms_in_nelson_oppen() {
     // Regression (Iter 6 CHK_QF_AUFNIA): nonlinear terms only equated via CClosure/Arrays
     // (e.g. inside store(A, K, (* x x))) had no LA bounds/rows yet, so check_nelson_oppen()
@@ -355,6 +738,7 @@ int run_arith_dl_tests() {
     test_offset_equalities();
     test_diophantine_solver();
     test_diff_logic_and_transitive_prop();
+    test_diff_logic_yices_parity();
     test_nl_shared_terms_in_nelson_oppen();
     test_let_const_logic_validation_and_deep_define_fun();
     std::cout << "All " << g_passed << " arith/difflogic tests passed!\n";
