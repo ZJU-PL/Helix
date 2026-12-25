@@ -15,16 +15,12 @@ namespace helix::fp {
 
 namespace {
 
-inline bool get_bv_const(const Term* t, BigInt& val, uint32_t& width) noexcept {
+inline const ConstantTerm* as_bv_const(const Term* t) noexcept {
     if (t && t->kind() == TermKind::Constant) {
         auto* ct = static_cast<const ConstantTerm*>(t);
-        if (ct->is_bitvec()) {
-            val = ct->as_bigint();
-            width = ct->sort()->bitvec_width();
-            return true;
-        }
+        if (ct->is_bitvec()) return ct;
     }
-    return false;
+    return nullptr;
 }
 
 inline bool is_app_named(const Term* t, std::string_view name) noexcept {
@@ -48,15 +44,54 @@ inline Term* mk_fp_ternop(Theory& th, std::string_view name, Term* a, Term* b, T
     return th.term(name, args);
 }
 
+// Rewritten fp.neg without polluting Theory's hash-cons table with intermediate nodes.
+inline Term* mk_rewritten_fp_neg(Theory& th, Term* x) {
+    if (auto fx = try_get_fp_constant(x)) {
+        return mk_fp_constant(th, fx->fp_neg());
+    }
+    if (is_app_named(x, smtlib::FP_NEG)) {
+        return static_cast<ApplicationTerm*>(x)->parameters()[0];
+    }
+    return mk_fp_unop(th, smtlib::FP_NEG, x);
+}
+
+// Rewritten unary FP classification predicate without allocating temporary un-folded nodes.
+inline Term* mk_rewritten_fp_pred(Theory& th, std::string_view pname, Term* x) {
+    if (pname != smtlib::FP_IS_NEGATIVE && pname != smtlib::FP_IS_POSITIVE) {
+        while (is_app_named(x, smtlib::FP_ABS) || is_app_named(x, smtlib::FP_NEG)) {
+            x = static_cast<ApplicationTerm*>(x)->parameters()[0];
+        }
+    }
+    if (auto fx = try_get_fp_constant(x)) {
+        bool v = false;
+        if (pname == smtlib::FP_IS_NORMAL) v = fx->is_normal();
+        else if (pname == smtlib::FP_IS_SUBNORMAL) v = fx->is_subnormal();
+        else if (pname == smtlib::FP_IS_ZERO) v = fx->is_zero();
+        else if (pname == smtlib::FP_IS_INFINITE) v = fx->is_inf();
+        else if (pname == smtlib::FP_IS_NAN) v = fx->is_nan();
+        else if (pname == smtlib::FP_IS_NEGATIVE) v = fx->is_neg();
+        else v = fx->is_pos();
+        return v ? th.true_term() : th.false_term();
+    }
+    return mk_fp_unop(th, pname, x);
+}
+
 } // namespace
 
-bool get_fp_constant(const Term* t, FpValue& out) {
-    if (!t || t->kind() != TermKind::Constant) return false;
+std::optional<FpValue> try_get_fp_constant(const Term* t) {
+    if (!t || t->kind() != TermKind::Constant) return std::nullopt;
     auto* ct = static_cast<const ConstantTerm*>(t);
-    if (!ct->is_fp()) return false;
+    if (!ct->is_fp()) return std::nullopt;
     const Sort* s = ct->sort()->real_sort();
-    out = FpValue(s->fp_exp_width(), s->fp_sig_width(), ct->as_bigint());
-    return true;
+    return FpValue(s->fp_exp_width(), s->fp_sig_width(), ct->as_bigint());
+}
+
+bool get_fp_constant(const Term* t, FpValue& out) {
+    if (auto fv = try_get_fp_constant(t)) {
+        out = std::move(*fv);
+        return true;
+    }
+    return false;
 }
 
 Term* mk_fp_constant(Theory& th, const FpValue& v) {
@@ -67,6 +102,7 @@ namespace {
 
 using ConstVal = std::variant<Rational, bool, FpValue, RoundingMode>;
 using ConstEnv = std::unordered_map<const TermVariable*, ConstVal>;
+using ConstMemo = std::unordered_map<const Term*, std::optional<ConstVal>>;
 
 bool const_vals_equal(const ConstVal& a, const ConstVal& b) {
     if (a.index() != b.index()) return false;
@@ -81,12 +117,14 @@ bool eval_const_val_impl(
     ConstVal& out,
     ConstEnv& env,
     const std::unordered_map<TermVariable*, Term*>* term_env,
+    ConstMemo* closed_memo,
     uint32_t depth);
 
 bool eval_const_rat(const Term* t, Rational& out, ConstEnv& env,
-                    const std::unordered_map<TermVariable*, Term*>* term_env, uint32_t depth) {
+                    const std::unordered_map<TermVariable*, Term*>* term_env,
+                    ConstMemo* closed_memo, uint32_t depth) {
     ConstVal cv;
-    if (!eval_const_val_impl(t, cv, env, term_env, depth)) return false;
+    if (!eval_const_val_impl(t, cv, env, term_env, closed_memo, depth)) return false;
     if (auto* r = std::get_if<Rational>(&cv)) {
         out = std::move(*r);
         return true;
@@ -95,9 +133,10 @@ bool eval_const_rat(const Term* t, Rational& out, ConstEnv& env,
 }
 
 bool eval_const_bool(const Term* t, bool& out, ConstEnv& env,
-                     const std::unordered_map<TermVariable*, Term*>* term_env, uint32_t depth) {
+                     const std::unordered_map<TermVariable*, Term*>* term_env,
+                     ConstMemo* closed_memo, uint32_t depth) {
     ConstVal cv;
-    if (!eval_const_val_impl(t, cv, env, term_env, depth)) return false;
+    if (!eval_const_val_impl(t, cv, env, term_env, closed_memo, depth)) return false;
     if (auto* b = std::get_if<bool>(&cv)) {
         out = *b;
         return true;
@@ -106,9 +145,10 @@ bool eval_const_bool(const Term* t, bool& out, ConstEnv& env,
 }
 
 bool eval_const_fp(const Term* t, FpValue& out, ConstEnv& env,
-                   const std::unordered_map<TermVariable*, Term*>* term_env, uint32_t depth) {
+                   const std::unordered_map<TermVariable*, Term*>* term_env,
+                   ConstMemo* closed_memo, uint32_t depth) {
     ConstVal cv;
-    if (!eval_const_val_impl(t, cv, env, term_env, depth)) return false;
+    if (!eval_const_val_impl(t, cv, env, term_env, closed_memo, depth)) return false;
     if (auto* f = std::get_if<FpValue>(&cv)) {
         out = std::move(*f);
         return true;
@@ -117,9 +157,10 @@ bool eval_const_fp(const Term* t, FpValue& out, ConstEnv& env,
 }
 
 bool eval_const_rm(const Term* t, RoundingMode& out, ConstEnv& env,
-                   const std::unordered_map<TermVariable*, Term*>* term_env, uint32_t depth) {
+                   const std::unordered_map<TermVariable*, Term*>* term_env,
+                   ConstMemo* closed_memo, uint32_t depth) {
     ConstVal cv;
-    if (!eval_const_val_impl(t, cv, env, term_env, depth)) return false;
+    if (!eval_const_val_impl(t, cv, env, term_env, closed_memo, depth)) return false;
     if (auto* rm = std::get_if<RoundingMode>(&cv)) {
         out = *rm;
         return true;
@@ -127,15 +168,13 @@ bool eval_const_rm(const Term* t, RoundingMode& out, ConstEnv& env,
     return false;
 }
 
-bool eval_const_val_impl(
+bool eval_const_val_core(
     const Term* t,
     ConstVal& out,
     ConstEnv& env,
     const std::unordered_map<TermVariable*, Term*>* term_env,
+    ConstMemo* closed_memo,
     uint32_t depth) {
-    if (!t || depth > 256) return false;
-    while (t->is_annotated()) t = t->as_annot()->subterm();
-
     if (t->kind() == TermKind::Constant) {
         auto* ct = static_cast<const ConstantTerm*>(t);
         if (ct->is_numeral() || ct->is_decimal() || ct->const_kind() == ConstantKind::RationalVal) {
@@ -144,10 +183,11 @@ bool eval_const_val_impl(
             return true;
         }
         if (ct->is_fp()) {
-            FpValue fv(2, 2, BigInt::zero());
-            if (!get_fp_constant(t, fv)) return false;
-            out = std::move(fv);
-            return true;
+            if (auto fv = try_get_fp_constant(t)) {
+                out = std::move(*fv);
+                return true;
+            }
+            return false;
         }
         return false;
     }
@@ -157,9 +197,10 @@ bool eval_const_val_impl(
             out = it->second;
             return true;
         }
-        if (term_env) {
+        if (term_env && !term_env->empty()) {
+            // BvTheory::LetEnv uses non-const TermVariable* keys; lookup does not mutate tv.
             if (auto it = term_env->find(const_cast<TermVariable*>(tv)); it != term_env->end()) {
-                return eval_const_val_impl(it->second, out, env, term_env, depth + 1);
+                return eval_const_val_impl(it->second, out, env, term_env, closed_memo, depth + 1);
             }
         }
         return false;
@@ -171,7 +212,7 @@ bool eval_const_val_impl(
         std::vector<std::optional<ConstVal>> evals(vars.size());
         for (size_t i = 0; i < vars.size() && i < vals.size(); ++i) {
             ConstVal cv;
-            if (vals[i] && eval_const_val_impl(vals[i], cv, env, term_env, depth + 1)) {
+            if (vals[i] && eval_const_val_impl(vals[i], cv, env, term_env, closed_memo, depth + 1)) {
                 evals[i] = std::move(cv);
             }
         }
@@ -190,7 +231,7 @@ bool eval_const_val_impl(
                 env.erase(vars[i]);
             }
         }
-        bool ok = eval_const_val_impl(lt->subterm(), out, env, term_env, depth + 1);
+        bool ok = eval_const_val_impl(lt->subterm(), out, env, term_env, closed_memo, depth + 1);
         for (size_t i = saved.size(); i > 0; --i) {
             const auto& [v, prev] = saved[i - 1];
             if (prev.has_value()) env[v] = *prev;
@@ -208,11 +249,11 @@ bool eval_const_val_impl(
         auto dvars = fn->definition_vars();
         for (size_t i = 0; i < dvars.size() && i < params.size(); ++i) {
             ConstVal cv;
-            if (params[i] && eval_const_val_impl(params[i], cv, env, term_env, depth + 1)) {
+            if (params[i] && eval_const_val_impl(params[i], cv, env, term_env, closed_memo, depth + 1)) {
                 def_env.emplace(dvars[i], std::move(cv));
             }
         }
-        return eval_const_val_impl(fn->definition(), out, def_env, nullptr, depth + 1);
+        return eval_const_val_impl(fn->definition(), out, def_env, nullptr, closed_memo, depth + 1);
     }
 
     if (!fn->is_intern() || fn->is_uninterpreted_internal()) return false;
@@ -229,7 +270,7 @@ bool eval_const_val_impl(
     // Core Boolean & polymorphic operators
     if (name == smtlib::NOT && params.size() == 1) {
         bool b = false;
-        if (!eval_const_bool(params[0], b, env, term_env, depth + 1)) return false;
+        if (!eval_const_bool(params[0], b, env, term_env, closed_memo, depth + 1)) return false;
         out = !b;
         return true;
     }
@@ -237,7 +278,7 @@ bool eval_const_val_impl(
         bool acc = true;
         for (Term* p : params) {
             bool b = false;
-            if (!eval_const_bool(p, b, env, term_env, depth + 1)) return false;
+            if (!eval_const_bool(p, b, env, term_env, closed_memo, depth + 1)) return false;
             acc = acc && b;
         }
         out = acc;
@@ -247,7 +288,7 @@ bool eval_const_val_impl(
         bool acc = false;
         for (Term* p : params) {
             bool b = false;
-            if (!eval_const_bool(p, b, env, term_env, depth + 1)) return false;
+            if (!eval_const_bool(p, b, env, term_env, closed_memo, depth + 1)) return false;
             acc = acc || b;
         }
         out = acc;
@@ -258,7 +299,7 @@ bool eval_const_val_impl(
         bs.reserve(params.size());
         for (Term* p : params) {
             bool b = false;
-            if (!eval_const_bool(p, b, env, term_env, depth + 1)) return false;
+            if (!eval_const_bool(p, b, env, term_env, closed_memo, depth + 1)) return false;
             bs.push_back(b);
         }
         bool acc = bs.back();
@@ -272,7 +313,7 @@ bool eval_const_val_impl(
         bool acc = false;
         for (Term* p : params) {
             bool b = false;
-            if (!eval_const_bool(p, b, env, term_env, depth + 1)) return false;
+            if (!eval_const_bool(p, b, env, term_env, closed_memo, depth + 1)) return false;
             acc = acc != b;
         }
         out = acc;
@@ -280,15 +321,15 @@ bool eval_const_val_impl(
     }
     if (name == smtlib::ITE && params.size() == 3) {
         bool cond = false;
-        if (!eval_const_bool(params[0], cond, env, term_env, depth + 1)) return false;
-        return eval_const_val_impl(cond ? params[1] : params[2], out, env, term_env, depth + 1);
+        if (!eval_const_bool(params[0], cond, env, term_env, closed_memo, depth + 1)) return false;
+        return eval_const_val_impl(cond ? params[1] : params[2], out, env, term_env, closed_memo, depth + 1);
     }
     if ((name == smtlib::EQUALS || name == smtlib::DISTINCT) && params.size() >= 2) {
         std::vector<ConstVal> vals;
         vals.reserve(params.size());
         for (Term* p : params) {
             ConstVal cv;
-            if (!eval_const_val_impl(p, cv, env, term_env, depth + 1)) return false;
+            if (!eval_const_val_impl(p, cv, env, term_env, closed_memo, depth + 1)) return false;
             vals.push_back(std::move(cv));
         }
         if (name == smtlib::EQUALS) {
@@ -311,16 +352,16 @@ bool eval_const_val_impl(
     if (name == smtlib::MINUS) {
         if (params.size() == 1) {
             Rational a;
-            if (!eval_const_rat(params[0], a, env, term_env, depth + 1)) return false;
+            if (!eval_const_rat(params[0], a, env, term_env, closed_memo, depth + 1)) return false;
             out = -a;
             return true;
         }
         if (params.size() >= 2) {
             Rational acc;
-            if (!eval_const_rat(params[0], acc, env, term_env, depth + 1)) return false;
+            if (!eval_const_rat(params[0], acc, env, term_env, closed_memo, depth + 1)) return false;
             for (size_t i = 1; i < params.size(); ++i) {
                 Rational b;
-                if (!eval_const_rat(params[i], b, env, term_env, depth + 1)) return false;
+                if (!eval_const_rat(params[i], b, env, term_env, closed_memo, depth + 1)) return false;
                 acc = acc - b;
             }
             out = std::move(acc);
@@ -332,7 +373,7 @@ bool eval_const_val_impl(
         Rational acc = Rational::zero();
         for (Term* p : params) {
             Rational b;
-            if (!eval_const_rat(p, b, env, term_env, depth + 1)) return false;
+            if (!eval_const_rat(p, b, env, term_env, closed_memo, depth + 1)) return false;
             acc = acc + b;
         }
         out = std::move(acc);
@@ -342,7 +383,7 @@ bool eval_const_val_impl(
         Rational acc = Rational::one();
         for (Term* p : params) {
             Rational b;
-            if (!eval_const_rat(p, b, env, term_env, depth + 1)) return false;
+            if (!eval_const_rat(p, b, env, term_env, closed_memo, depth + 1)) return false;
             acc = acc * b;
         }
         out = std::move(acc);
@@ -350,10 +391,10 @@ bool eval_const_val_impl(
     }
     if (name == smtlib::DIVIDE && params.size() >= 2) {
         Rational acc;
-        if (!eval_const_rat(params[0], acc, env, term_env, depth + 1)) return false;
+        if (!eval_const_rat(params[0], acc, env, term_env, closed_memo, depth + 1)) return false;
         for (size_t i = 1; i < params.size(); ++i) {
             Rational b;
-            if (!eval_const_rat(params[i], b, env, term_env, depth + 1) || b.is_zero()) return false;
+            if (!eval_const_rat(params[i], b, env, term_env, closed_memo, depth + 1) || b.is_zero()) return false;
             acc = acc / b;
         }
         out = std::move(acc);
@@ -361,11 +402,11 @@ bool eval_const_val_impl(
     }
     if (name == smtlib::DIV && params.size() >= 2) {
         Rational acc_r;
-        if (!eval_const_rat(params[0], acc_r, env, term_env, depth + 1) || !acc_r.is_integral()) return false;
+        if (!eval_const_rat(params[0], acc_r, env, term_env, closed_memo, depth + 1) || !acc_r.is_integral()) return false;
         BigInt acc = acc_r.numerator();
         for (size_t i = 1; i < params.size(); ++i) {
             Rational br;
-            if (!eval_const_rat(params[i], br, env, term_env, depth + 1) ||
+            if (!eval_const_rat(params[i], br, env, term_env, closed_memo, depth + 1) ||
                 !br.is_integral() || br.is_zero()) return false;
             acc = BigInt::smt_div(acc, br.numerator());
         }
@@ -374,33 +415,33 @@ bool eval_const_val_impl(
     }
     if (name == smtlib::MOD && params.size() == 2) {
         Rational ar, br;
-        if (!eval_const_rat(params[0], ar, env, term_env, depth + 1) || !ar.is_integral()) return false;
-        if (!eval_const_rat(params[1], br, env, term_env, depth + 1) ||
+        if (!eval_const_rat(params[0], ar, env, term_env, closed_memo, depth + 1) || !ar.is_integral()) return false;
+        if (!eval_const_rat(params[1], br, env, term_env, closed_memo, depth + 1) ||
             !br.is_integral() || br.is_zero()) return false;
         out = Rational::value_of(BigInt::smt_mod(ar.numerator(), br.numerator()));
         return true;
     }
     if (name == smtlib::TO_REAL && params.size() == 1) {
         Rational a;
-        if (!eval_const_rat(params[0], a, env, term_env, depth + 1)) return false;
+        if (!eval_const_rat(params[0], a, env, term_env, closed_memo, depth + 1)) return false;
         out = std::move(a);
         return true;
     }
     if (name == smtlib::TO_INT && params.size() == 1) {
         Rational a;
-        if (!eval_const_rat(params[0], a, env, term_env, depth + 1)) return false;
+        if (!eval_const_rat(params[0], a, env, term_env, closed_memo, depth + 1)) return false;
         out = a.floor();
         return true;
     }
     if (name == smtlib::IS_INT && params.size() == 1) {
         Rational a;
-        if (!eval_const_rat(params[0], a, env, term_env, depth + 1)) return false;
+        if (!eval_const_rat(params[0], a, env, term_env, closed_memo, depth + 1)) return false;
         out = a.is_integral();
         return true;
     }
     if (name == smtlib::DIVISIBLE && params.size() == 1 && !fn->indices().empty()) {
         Rational a;
-        if (!eval_const_rat(params[0], a, env, term_env, depth + 1) || !a.is_integral()) return false;
+        if (!eval_const_rat(params[0], a, env, term_env, closed_memo, depth + 1) || !a.is_integral()) return false;
         BigInt k(std::string(fn->indices()[0]));
         if (k.is_zero()) { out = a.is_zero(); return true; }
         out = BigInt::smt_mod(a.numerator(), k).is_zero();
@@ -408,7 +449,7 @@ bool eval_const_val_impl(
     }
     if (name == smtlib::ABS && params.size() == 1) {
         Rational a;
-        if (!eval_const_rat(params[0], a, env, term_env, depth + 1)) return false;
+        if (!eval_const_rat(params[0], a, env, term_env, closed_memo, depth + 1)) return false;
         out = a.abs();
         return true;
     }
@@ -418,7 +459,7 @@ bool eval_const_val_impl(
         rs.reserve(params.size());
         for (Term* p : params) {
             Rational r;
-            if (!eval_const_rat(p, r, env, term_env, depth + 1)) return false;
+            if (!eval_const_rat(p, r, env, term_env, closed_memo, depth + 1)) return false;
             rs.push_back(std::move(r));
         }
         bool ok = true;
@@ -435,26 +476,28 @@ bool eval_const_val_impl(
 
     // FloatingPoint constant operators & predicates (preserving partiality)
     if (name == smtlib::FP_TO_REAL && params.size() == 1) {
-        FpValue fv(2, 2, BigInt::zero());
-        if (!eval_const_fp(params[0], fv, env, term_env, depth + 1)) return false;
+        FpValue fv = FpValue::pos_zero(2, 2);
+        if (!eval_const_fp(params[0], fv, env, term_env, closed_memo, depth + 1)) return false;
         auto q = fv.to_rational();
         if (!q.has_value()) return false;
         out = std::move(*q);
         return true;
     }
     if (name == smtlib::FP && params.size() == 3) {
-        BigInt sv, ev, mv;
-        uint32_t sw = 0, ew = 0, mw = 0;
-        if (get_bv_const(params[0], sv, sw) && get_bv_const(params[1], ev, ew) &&
-            get_bv_const(params[2], mv, mw)) {
-            out = FpValue::from_components(!sv.is_zero(), ew, ev, mw, mv);
+        const ConstantTerm* cs = as_bv_const(params[0]);
+        const ConstantTerm* ce = as_bv_const(params[1]);
+        const ConstantTerm* cm = as_bv_const(params[2]);
+        if (cs && ce && cm) {
+            out = FpValue::from_components(!cs->rational().is_zero(),
+                                           ce->sort()->bitvec_width(), ce->as_bigint(),
+                                           cm->sort()->bitvec_width(), cm->as_bigint());
             return true;
         }
         return false;
     }
     if ((name == smtlib::FP_ABS || name == smtlib::FP_NEG) && params.size() == 1) {
-        FpValue fa(2, 2, BigInt::zero());
-        if (!eval_const_fp(params[0], fa, env, term_env, depth + 1)) return false;
+        FpValue fa = FpValue::pos_zero(2, 2);
+        if (!eval_const_fp(params[0], fa, env, term_env, closed_memo, depth + 1)) return false;
         out = (name == smtlib::FP_ABS) ? fa.fp_abs() : fa.fp_neg();
         return true;
     }
@@ -463,8 +506,8 @@ bool eval_const_val_impl(
          name == smtlib::FP_IS_ZERO || name == smtlib::FP_IS_INFINITE ||
          name == smtlib::FP_IS_NAN || name == smtlib::FP_IS_NEGATIVE ||
          name == smtlib::FP_IS_POSITIVE)) {
-        FpValue fa(2, 2, BigInt::zero());
-        if (!eval_const_fp(params[0], fa, env, term_env, depth + 1)) return false;
+        FpValue fa = FpValue::pos_zero(2, 2);
+        if (!eval_const_fp(params[0], fa, env, term_env, closed_memo, depth + 1)) return false;
         if (name == smtlib::FP_IS_NORMAL) out = fa.is_normal();
         else if (name == smtlib::FP_IS_SUBNORMAL) out = fa.is_subnormal();
         else if (name == smtlib::FP_IS_ZERO) out = fa.is_zero();
@@ -479,8 +522,8 @@ bool eval_const_val_impl(
         std::vector<FpValue> fs;
         fs.reserve(params.size());
         for (Term* p : params) {
-            FpValue fv(2, 2, BigInt::zero());
-            if (!eval_const_fp(p, fv, env, term_env, depth + 1)) return false;
+            FpValue fv = FpValue::pos_zero(2, 2);
+            if (!eval_const_fp(p, fv, env, term_env, closed_memo, depth + 1)) return false;
             fs.push_back(std::move(fv));
         }
         bool ok = true;
@@ -497,9 +540,9 @@ bool eval_const_val_impl(
         return true;
     }
     if ((name == smtlib::FP_MIN || name == smtlib::FP_MAX) && params.size() == 2) {
-        FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
-        if (!eval_const_fp(params[0], fa, env, term_env, depth + 1) ||
-            !eval_const_fp(params[1], fb, env, term_env, depth + 1)) return false;
+        FpValue fa = FpValue::pos_zero(2, 2), fb = FpValue::pos_zero(2, 2);
+        if (!eval_const_fp(params[0], fa, env, term_env, closed_memo, depth + 1) ||
+            !eval_const_fp(params[1], fb, env, term_env, closed_memo, depth + 1)) return false;
         if (fa.eb() != fb.eb() || fa.sb() != fb.sb() || FpValue::is_min_max_unspecified(fa, fb)) {
             return false;
         }
@@ -509,10 +552,10 @@ bool eval_const_val_impl(
     if ((name == smtlib::FP_ADD || name == smtlib::FP_SUB ||
          name == smtlib::FP_MUL || name == smtlib::FP_DIV) && params.size() == 3) {
         RoundingMode rm;
-        FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
-        if (!eval_const_rm(params[0], rm, env, term_env, depth + 1) ||
-            !eval_const_fp(params[1], fa, env, term_env, depth + 1) ||
-            !eval_const_fp(params[2], fb, env, term_env, depth + 1)) return false;
+        FpValue fa = FpValue::pos_zero(2, 2), fb = FpValue::pos_zero(2, 2);
+        if (!eval_const_rm(params[0], rm, env, term_env, closed_memo, depth + 1) ||
+            !eval_const_fp(params[1], fa, env, term_env, closed_memo, depth + 1) ||
+            !eval_const_fp(params[2], fb, env, term_env, closed_memo, depth + 1)) return false;
         if (fa.eb() != fb.eb() || fa.sb() != fb.sb()) return false;
         if (name == smtlib::FP_ADD) out = fa.fp_add(rm, fb);
         else if (name == smtlib::FP_SUB) out = fa.fp_sub(rm, fb);
@@ -522,11 +565,11 @@ bool eval_const_val_impl(
     }
     if (name == smtlib::FP_FMA && params.size() == 4) {
         RoundingMode rm;
-        FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero()), fc(2, 2, BigInt::zero());
-        if (!eval_const_rm(params[0], rm, env, term_env, depth + 1) ||
-            !eval_const_fp(params[1], fa, env, term_env, depth + 1) ||
-            !eval_const_fp(params[2], fb, env, term_env, depth + 1) ||
-            !eval_const_fp(params[3], fc, env, term_env, depth + 1)) return false;
+        FpValue fa = FpValue::pos_zero(2, 2), fb = FpValue::pos_zero(2, 2), fc = FpValue::pos_zero(2, 2);
+        if (!eval_const_rm(params[0], rm, env, term_env, closed_memo, depth + 1) ||
+            !eval_const_fp(params[1], fa, env, term_env, closed_memo, depth + 1) ||
+            !eval_const_fp(params[2], fb, env, term_env, closed_memo, depth + 1) ||
+            !eval_const_fp(params[3], fc, env, term_env, closed_memo, depth + 1)) return false;
         if (fa.eb() != fb.eb() || fa.sb() != fb.sb() ||
             fa.eb() != fc.eb() || fa.sb() != fc.sb()) return false;
         out = fa.fp_fma(rm, fb, fc);
@@ -534,16 +577,16 @@ bool eval_const_val_impl(
     }
     if ((name == smtlib::FP_SQRT || name == smtlib::FP_RTI) && params.size() == 2) {
         RoundingMode rm;
-        FpValue fa(2, 2, BigInt::zero());
-        if (!eval_const_rm(params[0], rm, env, term_env, depth + 1) ||
-            !eval_const_fp(params[1], fa, env, term_env, depth + 1)) return false;
+        FpValue fa = FpValue::pos_zero(2, 2);
+        if (!eval_const_rm(params[0], rm, env, term_env, closed_memo, depth + 1) ||
+            !eval_const_fp(params[1], fa, env, term_env, closed_memo, depth + 1)) return false;
         out = (name == smtlib::FP_SQRT) ? fa.fp_sqrt(rm) : fa.fp_rti(rm);
         return true;
     }
     if (name == smtlib::FP_REM && params.size() == 2) {
-        FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
-        if (!eval_const_fp(params[0], fa, env, term_env, depth + 1) ||
-            !eval_const_fp(params[1], fb, env, term_env, depth + 1)) return false;
+        FpValue fa = FpValue::pos_zero(2, 2), fb = FpValue::pos_zero(2, 2);
+        if (!eval_const_fp(params[0], fa, env, term_env, closed_memo, depth + 1) ||
+            !eval_const_fp(params[1], fb, env, term_env, closed_memo, depth + 1)) return false;
         if (fa.eb() != fb.eb() || fa.sb() != fb.sb()) return false;
         out = fa.fp_rem(fb);
         return true;
@@ -554,32 +597,30 @@ bool eval_const_val_impl(
         uint32_t eb = ret->fp_exp_width();
         uint32_t sb = ret->fp_sig_width();
         if (params.size() == 1) {
-            BigInt bv;
-            uint32_t bw = 0;
-            if (!get_bv_const(params[0], bv, bw)) return false;
-            out = FpValue(eb, sb, bv);
+            const ConstantTerm* cbv = as_bv_const(params[0]);
+            if (!cbv) return false;
+            out = FpValue(eb, sb, cbv->as_bigint());
             return true;
         }
         if (params.size() == 2) {
             RoundingMode rm;
-            if (!eval_const_rm(params[0], rm, env, term_env, depth + 1)) return false;
+            if (!eval_const_rm(params[0], rm, env, term_env, closed_memo, depth + 1)) return false;
             const Sort* s1 = params[1]->sort()->real_sort();
             if (s1->is_fp_sort()) {
-                FpValue fa(2, 2, BigInt::zero());
-                if (!eval_const_fp(params[1], fa, env, term_env, depth + 1)) return false;
+                FpValue fa = FpValue::pos_zero(2, 2);
+                if (!eval_const_fp(params[1], fa, env, term_env, closed_memo, depth + 1)) return false;
                 out = FpValue::from_fp(eb, sb, rm, fa);
                 return true;
             }
             if (s1->is_bitvec_sort()) {
-                BigInt bv;
-                uint32_t bw = 0;
-                if (!get_bv_const(params[1], bv, bw)) return false;
-                out = FpValue::from_sbv(eb, sb, rm, bv, bw);
+                const ConstantTerm* cbv = as_bv_const(params[1]);
+                if (!cbv) return false;
+                out = FpValue::from_sbv(eb, sb, rm, cbv->as_bigint(), cbv->sort()->bitvec_width());
                 return true;
             }
             if (s1->is_real_sort() || s1->is_int_sort()) {
                 Rational r;
-                if (!eval_const_rat(params[1], r, env, term_env, depth + 1)) return false;
+                if (!eval_const_rat(params[1], r, env, term_env, closed_memo, depth + 1)) return false;
                 out = FpValue::from_rational(eb, sb, rm, r);
                 return true;
             }
@@ -590,21 +631,48 @@ bool eval_const_val_impl(
         const Sort* ret = app->sort()->real_sort();
         if (!ret->is_fp_sort()) return false;
         RoundingMode rm;
-        BigInt bv;
-        uint32_t bw = 0;
-        if (!eval_const_rm(params[0], rm, env, term_env, depth + 1) ||
-            !get_bv_const(params[1], bv, bw)) return false;
-        out = FpValue::from_ubv(ret->fp_exp_width(), ret->fp_sig_width(), rm, bv, bw);
+        const ConstantTerm* cbv = as_bv_const(params[1]);
+        if (!cbv || !eval_const_rm(params[0], rm, env, term_env, closed_memo, depth + 1)) return false;
+        out = FpValue::from_ubv(ret->fp_exp_width(), ret->fp_sig_width(), rm,
+                                cbv->as_bigint(), cbv->sort()->bitvec_width());
         return true;
     }
     return false;
+}
+
+bool eval_const_val_impl(
+    const Term* t,
+    ConstVal& out,
+    ConstEnv& env,
+    const std::unordered_map<TermVariable*, Term*>* term_env,
+    ConstMemo* closed_memo,
+    uint32_t depth) {
+    if (!t || depth > 256) return false;
+    while (t->is_annotated()) t = t->as_annot()->subterm();
+
+    const bool use_memo = closed_memo && env.empty() && (!term_env || term_env->empty())
+                          && t->kind() != TermKind::Constant && t->kind() != TermKind::Variable;
+    if (use_memo) {
+        if (auto it = closed_memo->find(t); it != closed_memo->end()) {
+            if (!it->second.has_value()) return false;
+            out = *it->second;
+            return true;
+        }
+    }
+    bool ok = eval_const_val_core(t, out, env, term_env, closed_memo, depth);
+    if (use_memo) {
+        if (ok) closed_memo->emplace(t, out);
+        else closed_memo->emplace(t, std::nullopt);
+    }
+    return ok;
 }
 
 } // namespace
 
 bool eval_const_rational(const Term* t, Rational& out) {
     ConstEnv env;
-    return eval_const_rat(t, out, env, nullptr, 0);
+    ConstMemo memo;
+    return eval_const_rat(t, out, env, nullptr, &memo, 0);
 }
 
 bool eval_const_rational(const Term* t, Rational& out,
@@ -612,13 +680,15 @@ bool eval_const_rational(const Term* t, Rational& out,
     ConstEnv cenv;
     cenv.reserve(env.size() * 2 + 1);
     for (const auto& [k, v] : env) cenv.emplace(k, v);
-    return eval_const_rat(t, out, cenv, nullptr, 0);
+    ConstMemo memo;
+    return eval_const_rat(t, out, cenv, nullptr, &memo, 0);
 }
 
 bool eval_const_rational(const Term* t, Rational& out,
                          const std::unordered_map<TermVariable*, Term*>& term_env) {
     ConstEnv env;
-    return eval_const_rat(t, out, env, &term_env, 0);
+    ConstMemo memo;
+    return eval_const_rat(t, out, env, &term_env, &memo, 0);
 }
 
 PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
@@ -672,31 +742,36 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
     };
 
     using VisSet = std::unordered_set<const Term*>;
+    using EntryVec = std::vector<std::pair<const TermVariable*, std::optional<ConstVal>>>;
 
     enum class FrameKind : uint8_t { Visit, ApplyLet, RestoreEnv, EnterDef, PopScope };
     struct Frame {
         FrameKind kind = FrameKind::Visit;
         const Term* term = nullptr;
-        std::vector<std::pair<const TermVariable*, std::optional<ConstVal>>> entries;
-        ConstEnv full_env;
     };
 
     ConstEnv const_env;
+    ConstMemo const_memo;
     std::vector<VisSet> vis_scopes(1);
     std::vector<Frame> stk;
+    std::vector<EntryVec> entry_stk;
+    std::vector<ConstEnv> env_stk;
     uint32_t def_depth = 0;
 
-    for (Term* t : roots_b) if (t) stk.push_back({FrameKind::Visit, t, {}, {}});
-    for (Term* t : roots_a) if (t) stk.push_back({FrameKind::Visit, t, {}, {}});
+    stk.reserve(roots_a.size() + roots_b.size() + 32);
+    for (Term* t : roots_b) if (t) stk.push_back({FrameKind::Visit, t});
+    for (Term* t : roots_a) if (t) stk.push_back({FrameKind::Visit, t});
 
     while (!stk.empty()) {
-        Frame f = std::move(stk.back());
+        Frame f = stk.back();
         stk.pop_back();
 
         if (f.kind == FrameKind::ApplyLet) {
-            std::vector<std::pair<const TermVariable*, std::optional<ConstVal>>> saved;
-            saved.reserve(f.entries.size());
-            for (const auto& [v, new_val] : f.entries) {
+            EntryVec entries = std::move(entry_stk.back());
+            entry_stk.pop_back();
+            EntryVec saved;
+            saved.reserve(entries.size());
+            for (const auto& [v, new_val] : entries) {
                 auto it = const_env.find(v);
                 if (it != const_env.end()) saved.emplace_back(v, it->second);
                 else saved.emplace_back(v, std::nullopt);
@@ -704,13 +779,16 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                 else const_env.erase(v);
             }
             vis_scopes.emplace_back();
-            stk.push_back({FrameKind::RestoreEnv, nullptr, std::move(saved), {}});
-            stk.push_back({FrameKind::Visit, f.term, {}, {}});
+            entry_stk.push_back(std::move(saved));
+            stk.push_back({FrameKind::RestoreEnv, nullptr});
+            stk.push_back({FrameKind::Visit, f.term});
             continue;
         }
         if (f.kind == FrameKind::RestoreEnv) {
-            for (size_t i = f.entries.size(); i > 0; --i) {
-                const auto& [v, prev] = f.entries[i - 1];
+            EntryVec saved = std::move(entry_stk.back());
+            entry_stk.pop_back();
+            for (size_t i = saved.size(); i > 0; --i) {
+                const auto& [v, prev] = saved[i - 1];
                 if (prev.has_value()) const_env[v] = *prev;
                 else const_env.erase(v);
             }
@@ -723,15 +801,19 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                 return res;
             }
             ++def_depth;
+            ConstEnv next_env = std::move(env_stk.back());
+            env_stk.pop_back();
             ConstEnv prev = std::move(const_env);
-            const_env = std::move(f.full_env);
+            const_env = std::move(next_env);
             vis_scopes.emplace_back();
-            stk.push_back({FrameKind::PopScope, nullptr, {}, std::move(prev)});
-            stk.push_back({FrameKind::Visit, f.term, {}, {}});
+            env_stk.push_back(std::move(prev));
+            stk.push_back({FrameKind::PopScope, nullptr});
+            stk.push_back({FrameKind::Visit, f.term});
             continue;
         }
         if (f.kind == FrameKind::PopScope) {
-            const_env = std::move(f.full_env);
+            const_env = std::move(env_stk.back());
+            env_stk.pop_back();
             if (def_depth > 0) --def_depth;
             if (vis_scopes.size() > 1) vis_scopes.pop_back();
             continue;
@@ -761,7 +843,7 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                     return res;
                 }
                 const auto* lm = t->as_lambda();
-                std::vector<std::pair<const TermVariable*, std::optional<ConstVal>>> shadow;
+                EntryVec shadow;
                 for (TermVariable* tv : lm->variables()) {
                     if (!check_sort(tv->sort())) {
                         res.supported = false;
@@ -770,9 +852,10 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                     if (const_env.count(tv)) shadow.emplace_back(tv, std::nullopt);
                 }
                 if (!shadow.empty()) {
-                    stk.push_back({FrameKind::ApplyLet, lm->subterm(), std::move(shadow), {}});
+                    entry_stk.push_back(std::move(shadow));
+                    stk.push_back({FrameKind::ApplyLet, lm->subterm()});
                 } else {
-                    stk.push_back({FrameKind::Visit, lm->subterm(), {}, {}});
+                    stk.push_back({FrameKind::Visit, lm->subterm()});
                 }
                 break;
             }
@@ -783,7 +866,7 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                 }
                 res.saw_quant = true;
                 const auto* q = t->as_quant();
-                std::vector<std::pair<const TermVariable*, std::optional<ConstVal>>> shadow;
+                EntryVec shadow;
                 for (TermVariable* tv : q->variables()) {
                     if (!check_sort(tv->sort())) {
                         res.supported = false;
@@ -792,9 +875,10 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                     if (const_env.count(tv)) shadow.emplace_back(tv, std::nullopt);
                 }
                 if (!shadow.empty()) {
-                    stk.push_back({FrameKind::ApplyLet, q->subformula(), std::move(shadow), {}});
+                    entry_stk.push_back(std::move(shadow));
+                    stk.push_back({FrameKind::ApplyLet, q->subformula()});
                 } else {
-                    stk.push_back({FrameKind::Visit, q->subformula(), {}, {}});
+                    stk.push_back({FrameKind::Visit, q->subformula()});
                 }
                 break;
             }
@@ -802,7 +886,7 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                 const auto* lt = t->as_let();
                 auto vars = lt->variables();
                 auto vals = lt->values();
-                std::vector<std::pair<const TermVariable*, std::optional<ConstVal>>> new_bindings;
+                EntryVec new_bindings;
                 std::vector<const Term*> non_num_vals;
                 non_num_vals.reserve(vals.size());
 
@@ -810,14 +894,14 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                     Term* v = vals[i];
                     if (v && v->sort()->real_sort()->is_numeric_sort()) {
                         Rational r;
-                        if (!eval_const_rat(v, r, const_env, nullptr, 0)) {
+                        if (!eval_const_rat(v, r, const_env, nullptr, &const_memo, 0)) {
                             res.supported = false;
                             return res;
                         }
                         new_bindings.emplace_back(vars[i], ConstVal(std::move(r)));
                     } else {
                         ConstVal cv;
-                        if (v && eval_const_val_impl(v, cv, const_env, nullptr, 0)) {
+                        if (v && eval_const_val_impl(v, cv, const_env, nullptr, &const_memo, 0)) {
                             new_bindings.emplace_back(vars[i], std::move(cv));
                         } else if (const_env.count(vars[i])) {
                             new_bindings.emplace_back(vars[i], std::nullopt);
@@ -829,12 +913,13 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                 // Push subterm (with ApplyLet if env changes) BEFORE non_num_vals so LIFO pops
                 // non_num_vals under the outer const_env first.
                 if (!new_bindings.empty()) {
-                    stk.push_back({FrameKind::ApplyLet, lt->subterm(), std::move(new_bindings), {}});
+                    entry_stk.push_back(std::move(new_bindings));
+                    stk.push_back({FrameKind::ApplyLet, lt->subterm()});
                 } else {
-                    stk.push_back({FrameKind::Visit, lt->subterm(), {}, {}});
+                    stk.push_back({FrameKind::Visit, lt->subterm()});
                 }
                 for (const Term* nv : non_num_vals) {
-                    stk.push_back({FrameKind::Visit, nv, {}, {}});
+                    stk.push_back({FrameKind::Visit, nv});
                 }
                 break;
             }
@@ -854,7 +939,7 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                                                             : (arg ? arg->sort()->real_sort() : nullptr);
                         if (ps && (ps->is_real_sort() || ps->is_int_sort())) {
                             Rational r;
-                            if (!eval_const_rat(arg, r, const_env, nullptr, 0)) {
+                            if (!eval_const_rat(arg, r, const_env, nullptr, &const_memo, 0)) {
                                 res.supported = false;
                                 return res;
                             }
@@ -866,19 +951,20 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                             }
                             ConstVal cv;
                             if (arg && i < dvars.size() &&
-                                eval_const_val_impl(arg, cv, const_env, nullptr, 0)) {
+                                eval_const_val_impl(arg, cv, const_env, nullptr, &const_memo, 0)) {
                                 def_env.emplace(dvars[i], std::move(cv));
                             }
                             if (arg) non_num_args.push_back(arg);
                         }
                     }
                     if (!def_env.empty() || !const_env.empty()) {
-                        stk.push_back({FrameKind::EnterDef, fn->definition(), {}, std::move(def_env)});
+                        env_stk.push_back(std::move(def_env));
+                        stk.push_back({FrameKind::EnterDef, fn->definition()});
                     } else {
-                        stk.push_back({FrameKind::Visit, fn->definition(), {}, {}});
+                        stk.push_back({FrameKind::Visit, fn->definition()});
                     }
                     for (const Term* na : non_num_args) {
-                        stk.push_back({FrameKind::Visit, na, {}, {}});
+                        stk.push_back({FrameKind::Visit, na});
                     }
                     break;
                 }
@@ -891,7 +977,7 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                     const Sort* s1 = app->param(1)->sort()->real_sort();
                     if (s1->is_real_sort() || s1->is_int_sort()) {
                         Rational tmp;
-                        if (!eval_const_rat(app->param(1), tmp, const_env, nullptr, 0)) {
+                        if (!eval_const_rat(app->param(1), tmp, const_env, nullptr, &const_memo, 0)) {
                             res.supported = false;
                             return res;
                         }
@@ -899,7 +985,7 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                             res.supported = false;
                             return res;
                         }
-                        stk.push_back({FrameKind::Visit, app->param(0), {}, {}});
+                        stk.push_back({FrameKind::Visit, app->param(0)});
                         break;
                     }
                 }
@@ -914,7 +1000,7 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                     }
                 }
                 for (Term* p : app->parameters()) {
-                    if (p) stk.push_back({FrameKind::Visit, p, {}, {}});
+                    if (p) stk.push_back({FrameKind::Visit, p});
                 }
                 break;
             }
@@ -924,36 +1010,42 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
 }
 
 bool is_fp_operator_name(std::string_view name) noexcept {
-    return name == smtlib::FP
-        || name == smtlib::FP_ABS
-        || name == smtlib::FP_NEG
-        || name == smtlib::FP_ADD
-        || name == smtlib::FP_SUB
-        || name == smtlib::FP_MUL
-        || name == smtlib::FP_DIV
-        || name == smtlib::FP_FMA
-        || name == smtlib::FP_SQRT
-        || name == smtlib::FP_REM
-        || name == smtlib::FP_RTI
-        || name == smtlib::FP_MIN
-        || name == smtlib::FP_MAX
-        || name == smtlib::FP_LEQ
-        || name == smtlib::FP_LT
-        || name == smtlib::FP_GEQ
-        || name == smtlib::FP_GT
-        || name == smtlib::FP_EQ
-        || name == smtlib::FP_IS_NORMAL
-        || name == smtlib::FP_IS_SUBNORMAL
-        || name == smtlib::FP_IS_ZERO
-        || name == smtlib::FP_IS_INFINITE
-        || name == smtlib::FP_IS_NAN
-        || name == smtlib::FP_IS_NEGATIVE
-        || name == smtlib::FP_IS_POSITIVE
-        || name == smtlib::TO_FP
-        || name == smtlib::TO_FP_UNSIGNED
-        || name == smtlib::FP_TO_UBV
-        || name == smtlib::FP_TO_SBV
-        || name == smtlib::FP_TO_REAL;
+    if (name.size() < 2) return false;
+    if (name[0] == 'f') {
+        if (name == smtlib::FP) return true;
+        if (!name.starts_with("fp.")) return false;
+        return name == smtlib::FP_ABS
+            || name == smtlib::FP_NEG
+            || name == smtlib::FP_ADD
+            || name == smtlib::FP_SUB
+            || name == smtlib::FP_MUL
+            || name == smtlib::FP_DIV
+            || name == smtlib::FP_FMA
+            || name == smtlib::FP_SQRT
+            || name == smtlib::FP_REM
+            || name == smtlib::FP_RTI
+            || name == smtlib::FP_MIN
+            || name == smtlib::FP_MAX
+            || name == smtlib::FP_LEQ
+            || name == smtlib::FP_LT
+            || name == smtlib::FP_GEQ
+            || name == smtlib::FP_GT
+            || name == smtlib::FP_EQ
+            || name == smtlib::FP_IS_NORMAL
+            || name == smtlib::FP_IS_SUBNORMAL
+            || name == smtlib::FP_IS_ZERO
+            || name == smtlib::FP_IS_INFINITE
+            || name == smtlib::FP_IS_NAN
+            || name == smtlib::FP_IS_NEGATIVE
+            || name == smtlib::FP_IS_POSITIVE
+            || name == smtlib::FP_TO_UBV
+            || name == smtlib::FP_TO_SBV
+            || name == smtlib::FP_TO_REAL;
+    }
+    if (name[0] == 't') {
+        return name == smtlib::TO_FP || name == smtlib::TO_FP_UNSIGNED;
+    }
+    return false;
 }
 
 Term* rewrite_fp_eq(Theory& th, Term* a, Term* b) {
@@ -968,30 +1060,28 @@ Term* rewrite_fp_eq(Theory& th, Term* a, Term* b) {
     }
     if (!sa->is_fp_sort()) return nullptr;
 
-    FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
-    bool ca = get_fp_constant(a, fa);
-    bool cb = get_fp_constant(b, fb);
-    if (ca && cb) {
-        return (fa == fb) ? th.true_term() : th.false_term();
+    while (is_app_named(a, smtlib::FP_NEG) && is_app_named(b, smtlib::FP_NEG)) {
+        a = static_cast<ApplicationTerm*>(a)->parameters()[0];
+        b = static_cast<ApplicationTerm*>(b)->parameters()[0];
+        if (a == b) return th.true_term();
     }
 
-    // (= (fp.neg x) (fp.neg y)) -> (= x y)
-    if (is_app_named(a, smtlib::FP_NEG) && is_app_named(b, smtlib::FP_NEG)) {
-        Term* x = static_cast<ApplicationTerm*>(a)->parameters()[0];
-        Term* y = static_cast<ApplicationTerm*>(b)->parameters()[0];
-        if (Term* r = rewrite_fp_eq(th, x, y)) return r;
-        return th.mk_eq(x, y);
+    auto fa = try_get_fp_constant(a);
+    auto fb = try_get_fp_constant(b);
+    if (fa && fb) {
+        return (*fa == *fb) ? th.true_term() : th.false_term();
     }
+
     // (= (fp.neg x) const) -> (= x (fp.neg const))
-    if (is_app_named(a, smtlib::FP_NEG) && cb) {
+    if (is_app_named(a, smtlib::FP_NEG) && fb) {
         Term* x = static_cast<ApplicationTerm*>(a)->parameters()[0];
-        Term* neg_b = mk_fp_constant(th, fb.fp_neg());
+        Term* neg_b = mk_fp_constant(th, fb->fp_neg());
         if (Term* r = rewrite_fp_eq(th, x, neg_b)) return r;
         return th.mk_eq(x, neg_b);
     }
-    if (ca && is_app_named(b, smtlib::FP_NEG)) {
+    if (fa && is_app_named(b, smtlib::FP_NEG)) {
         Term* y = static_cast<ApplicationTerm*>(b)->parameters()[0];
-        Term* neg_a = mk_fp_constant(th, fa.fp_neg());
+        Term* neg_a = mk_fp_constant(th, fa->fp_neg());
         if (Term* r = rewrite_fp_eq(th, neg_a, y)) return r;
         return th.mk_eq(neg_a, y);
     }
@@ -1009,12 +1099,14 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
 
     // (fp sign exp sig) -> ((_ to_fp eb sb) (concat sign (concat exp sig)))
     if (name == smtlib::FP && args.size() == 3) {
-        BigInt s_v, e_v, m_v;
-        uint32_t s_w = 0, e_w = 0, m_w = 0;
-        if (get_bv_const(args[0], s_v, s_w) && get_bv_const(args[1], e_v, e_w)
-            && get_bv_const(args[2], m_v, m_w)) {
+        const ConstantTerm* cs = as_bv_const(args[0]);
+        const ConstantTerm* ce = as_bv_const(args[1]);
+        const ConstantTerm* cm = as_bv_const(args[2]);
+        if (cs && ce && cm) {
             return mk_fp_constant(
-                th, FpValue::from_components(!s_v.is_zero(), e_w, e_v, m_w, m_v));
+                th, FpValue::from_components(!cs->rational().is_zero(),
+                                             ce->sort()->bitvec_width(), ce->as_bigint(),
+                                             cm->sort()->bitvec_width(), cm->as_bigint()));
         }
         uint32_t eb = args[1]->sort()->bitvec_width();
         uint32_t sb = args[2]->sort()->bitvec_width() + 1;
@@ -1031,28 +1123,20 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
 
     // (fp.abs a)
     if (name == smtlib::FP_ABS && args.size() == 1) {
-        FpValue fa(2, 2, BigInt::zero());
-        if (get_fp_constant(args[0], fa)) {
-            return mk_fp_constant(th, fa.fp_abs());
+        Term* cur = args[0];
+        while (is_app_named(cur, smtlib::FP_ABS) || is_app_named(cur, smtlib::FP_NEG)) {
+            cur = static_cast<ApplicationTerm*>(cur)->parameters()[0];
         }
-        if (is_app_named(args[0], smtlib::FP_ABS) || is_app_named(args[0], smtlib::FP_NEG)) {
-            Term* inner = static_cast<ApplicationTerm*>(args[0])->parameters()[0];
-            Term* r_args[1] = {inner};
-            return rewrite_fp_app(th, fn, r_args);
+        if (auto fa = try_get_fp_constant(cur)) {
+            return mk_fp_constant(th, fa->fp_abs());
         }
-        return th.term(fn, args);
+        Term* r_args[1] = {cur};
+        return th.term(fn, r_args);
     }
 
     // (fp.neg a)
     if (name == smtlib::FP_NEG && args.size() == 1) {
-        FpValue fa(2, 2, BigInt::zero());
-        if (get_fp_constant(args[0], fa)) {
-            return mk_fp_constant(th, fa.fp_neg());
-        }
-        if (is_app_named(args[0], smtlib::FP_NEG)) {
-            return static_cast<ApplicationTerm*>(args[0])->parameters()[0];
-        }
-        return th.term(fn, args);
+        return mk_rewritten_fp_neg(th, args[0]);
     }
 
     // Classification predicates
@@ -1061,78 +1145,51 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
             || name == smtlib::FP_IS_ZERO || name == smtlib::FP_IS_INFINITE
             || name == smtlib::FP_IS_NAN || name == smtlib::FP_IS_NEGATIVE
             || name == smtlib::FP_IS_POSITIVE)) {
-        FpValue fa(2, 2, BigInt::zero());
-        if (get_fp_constant(args[0], fa)) {
-            if (name == smtlib::FP_IS_NORMAL) return mk_bool(fa.is_normal());
-            if (name == smtlib::FP_IS_SUBNORMAL) return mk_bool(fa.is_subnormal());
-            if (name == smtlib::FP_IS_ZERO) return mk_bool(fa.is_zero());
-            if (name == smtlib::FP_IS_INFINITE) return mk_bool(fa.is_inf());
-            if (name == smtlib::FP_IS_NAN) return mk_bool(fa.is_nan());
-            if (name == smtlib::FP_IS_NEGATIVE) return mk_bool(fa.is_neg());
-            return mk_bool(fa.is_pos());
-        }
-        // Strip fp.abs / fp.neg for sign-invariant predicates
-        if (name != smtlib::FP_IS_NEGATIVE && name != smtlib::FP_IS_POSITIVE
-            && (is_app_named(args[0], smtlib::FP_ABS) || is_app_named(args[0], smtlib::FP_NEG))) {
-            Term* inner = static_cast<ApplicationTerm*>(args[0])->parameters()[0];
-            Term* r_args[1] = {inner};
-            return rewrite_fp_app(th, fn, r_args);
-        }
-        return th.term(fn, args);
+        return mk_rewritten_fp_pred(th, name, args[0]);
     }
 
-    // Helper for binary fp.leq / fp.lt
+    // Helper for binary fp.leq / fp.lt / fp.eq
     auto rewrite_binary_leq = [&](Term* a, Term* b) -> Term* {
-        FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
-        if (get_fp_constant(a, fa) && get_fp_constant(b, fb)) {
-            return mk_bool(fa.fp_leq(fb));
+        if (auto fa = try_get_fp_constant(a)) {
+            if (auto fb = try_get_fp_constant(b)) {
+                return mk_bool(fa->fp_leq(*fb));
+            }
         }
         if (a == b) {
-            Term* isnan = mk_fp_unop(th, smtlib::FP_IS_NAN, a);
-            if (isnan->kind() == TermKind::Application) {
-                auto* iapp = static_cast<ApplicationTerm*>(isnan);
-                isnan = rewrite_fp_app(th, iapp->function(), iapp->parameters());
-            }
-            return th.mk_not(isnan);
+            return th.mk_not(mk_rewritten_fp_pred(th, smtlib::FP_IS_NAN, a));
         }
         return mk_fp_binop(th, smtlib::FP_LEQ, a, b);
     };
 
     auto rewrite_binary_lt = [&](Term* a, Term* b) -> Term* {
         if (a == b) return th.false_term();
-        FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
-        if (get_fp_constant(a, fa) && get_fp_constant(b, fb)) {
-            return mk_bool(fa.fp_lt(fb));
+        if (auto fa = try_get_fp_constant(a)) {
+            if (auto fb = try_get_fp_constant(b)) {
+                return mk_bool(fa->fp_lt(*fb));
+            }
         }
         return mk_fp_binop(th, smtlib::FP_LT, a, b);
     };
 
     auto rewrite_binary_fpeq = [&](Term* a, Term* b) -> Term* {
         if (a->id() > b->id()) std::swap(a, b);
-        FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
-        if (get_fp_constant(a, fa) && get_fp_constant(b, fb)) {
-            return mk_bool(fa.fp_eq(fb));
-        }
-        auto mk_rewritten_pred = [&](std::string_view pname, Term* x) -> Term* {
-            Term* p = mk_fp_unop(th, pname, x);
-            if (p->kind() == TermKind::Application) {
-                auto* papp = static_cast<ApplicationTerm*>(p);
-                p = rewrite_fp_app(th, papp->function(), papp->parameters());
+        if (auto fa = try_get_fp_constant(a)) {
+            if (auto fb = try_get_fp_constant(b)) {
+                return mk_bool(fa->fp_eq(*fb));
             }
-            return p;
-        };
+        }
         if (a == b) {
-            return th.mk_not(mk_rewritten_pred(smtlib::FP_IS_NAN, a));
+            return th.mk_not(mk_rewritten_fp_pred(th, smtlib::FP_IS_NAN, a));
         }
         // Bitwuzla FP_EQUAL_ELIM:
         // (and (not (fp.isNaN a)) (not (fp.isNaN b))
         //      (or (= a b) (and (fp.isZero a) (fp.isZero b))))
-        Term* not_nan_a = th.mk_not(mk_rewritten_pred(smtlib::FP_IS_NAN, a));
-        Term* not_nan_b = th.mk_not(mk_rewritten_pred(smtlib::FP_IS_NAN, b));
+        Term* not_nan_a = th.mk_not(mk_rewritten_fp_pred(th, smtlib::FP_IS_NAN, a));
+        Term* not_nan_b = th.mk_not(mk_rewritten_fp_pred(th, smtlib::FP_IS_NAN, b));
         Term* eq_ab = rewrite_fp_eq(th, a, b);
         if (!eq_ab) eq_ab = th.mk_eq(a, b);
-        Term* both_zero = th.mk_and(mk_rewritten_pred(smtlib::FP_IS_ZERO, a),
-                                    mk_rewritten_pred(smtlib::FP_IS_ZERO, b));
+        Term* both_zero = th.mk_and(mk_rewritten_fp_pred(th, smtlib::FP_IS_ZERO, a),
+                                    mk_rewritten_fp_pred(th, smtlib::FP_IS_ZERO, b));
         return th.mk_and(th.mk_and(not_nan_a, not_nan_b), th.mk_or(eq_ab, both_zero));
     };
 
@@ -1183,20 +1240,20 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
         return th.mk_and(conj);
     }
 
-    // (fp.sub rm a b) -> (fp.add rm a (fp.neg b))
+    // (fp.sub rm a b) -> (fp.add rm a (fp.neg b)) without allocating an un-rewritten intermediate node.
     if (name == smtlib::FP_SUB && args.size() == 3) {
-        Term* neg_b_raw = mk_fp_unop(th, smtlib::FP_NEG, args[2]);
-        Term* neg_b = neg_b_raw;
-        if (neg_b_raw->kind() == TermKind::Application) {
-            auto* napp = static_cast<ApplicationTerm*>(neg_b_raw);
-            if (Term* r = rewrite_fp_app(th, napp->function(), napp->parameters())) neg_b = r;
+        Term* a = args[1];
+        Term* b = mk_rewritten_fp_neg(th, args[2]);
+        if (a->id() > b->id()) std::swap(a, b);
+        RoundingMode rm;
+        if (Theory::is_rm_const(args[0], &rm)) {
+            if (auto fa = try_get_fp_constant(a)) {
+                if (auto fb = try_get_fp_constant(b)) {
+                    return mk_fp_constant(th, fa->fp_add(rm, *fb));
+                }
+            }
         }
-        Term* add_raw = mk_fp_ternop(th, smtlib::FP_ADD, args[0], args[1], neg_b);
-        if (add_raw->kind() == TermKind::Application) {
-            auto* aapp = static_cast<ApplicationTerm*>(add_raw);
-            if (Term* r = rewrite_fp_app(th, aapp->function(), aapp->parameters())) return r;
-        }
-        return add_raw;
+        return mk_fp_ternop(th, smtlib::FP_ADD, args[0], a, b);
     }
 
     // (fp.add / fp.mul / fp.div rm a b)
@@ -1208,12 +1265,14 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
             std::swap(a, b);
         }
         RoundingMode rm;
-        FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
-        if (Theory::is_rm_const(args[0], &rm) && get_fp_constant(a, fa)
-            && get_fp_constant(b, fb)) {
-            if (name == smtlib::FP_ADD) return mk_fp_constant(th, fa.fp_add(rm, fb));
-            if (name == smtlib::FP_MUL) return mk_fp_constant(th, fa.fp_mul(rm, fb));
-            return mk_fp_constant(th, fa.fp_div(rm, fb));
+        if (Theory::is_rm_const(args[0], &rm)) {
+            if (auto fa = try_get_fp_constant(a)) {
+                if (auto fb = try_get_fp_constant(b)) {
+                    if (name == smtlib::FP_ADD) return mk_fp_constant(th, fa->fp_add(rm, *fb));
+                    if (name == smtlib::FP_MUL) return mk_fp_constant(th, fa->fp_mul(rm, *fb));
+                    return mk_fp_constant(th, fa->fp_div(rm, *fb));
+                }
+            }
         }
         Term* norm_args[3] = {args[0], a, b};
         return th.term(fn, norm_args);
@@ -1225,10 +1284,14 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
         Term* b = args[2];
         if (a->id() > b->id()) std::swap(a, b);
         RoundingMode rm;
-        FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero()), fc(2, 2, BigInt::zero());
-        if (Theory::is_rm_const(args[0], &rm) && get_fp_constant(a, fa)
-            && get_fp_constant(b, fb) && get_fp_constant(args[3], fc)) {
-            return mk_fp_constant(th, fa.fp_fma(rm, fb, fc));
+        if (Theory::is_rm_const(args[0], &rm)) {
+            if (auto fa = try_get_fp_constant(a)) {
+                if (auto fb = try_get_fp_constant(b)) {
+                    if (auto fc = try_get_fp_constant(args[3])) {
+                        return mk_fp_constant(th, fa->fp_fma(rm, *fb, *fc));
+                    }
+                }
+            }
         }
         Term* norm_args[4] = {args[0], a, b, args[3]};
         return th.term(fn, norm_args);
@@ -1237,10 +1300,11 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
     // (fp.sqrt rm a) / (fp.roundToIntegral rm a)
     if ((name == smtlib::FP_SQRT || name == smtlib::FP_RTI) && args.size() == 2) {
         RoundingMode rm;
-        FpValue fa(2, 2, BigInt::zero());
-        if (Theory::is_rm_const(args[0], &rm) && get_fp_constant(args[1], fa)) {
-            if (name == smtlib::FP_SQRT) return mk_fp_constant(th, fa.fp_sqrt(rm));
-            return mk_fp_constant(th, fa.fp_rti(rm));
+        if (Theory::is_rm_const(args[0], &rm)) {
+            if (auto fa = try_get_fp_constant(args[1])) {
+                if (name == smtlib::FP_SQRT) return mk_fp_constant(th, fa->fp_sqrt(rm));
+                return mk_fp_constant(th, fa->fp_rti(rm));
+            }
         }
         return th.term(fn, args);
     }
@@ -1248,11 +1312,12 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
     // (fp.min a b) / (fp.max a b) -- preserve partiality on (+0, -0) / (-0, +0)!
     if ((name == smtlib::FP_MIN || name == smtlib::FP_MAX) && args.size() == 2) {
         if (args[0] == args[1]) return args[0];
-        FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
-        if (get_fp_constant(args[0], fa) && get_fp_constant(args[1], fb)) {
-            if (!FpValue::is_min_max_unspecified(fa, fb)) {
-                return mk_fp_constant(
-                    th, (name == smtlib::FP_MIN) ? fa.fp_min(fb) : fa.fp_max(fb));
+        if (auto fa = try_get_fp_constant(args[0])) {
+            if (auto fb = try_get_fp_constant(args[1])) {
+                if (!FpValue::is_min_max_unspecified(*fa, *fb)) {
+                    return mk_fp_constant(
+                        th, (name == smtlib::FP_MIN) ? fa->fp_min(*fb) : fa->fp_max(*fb));
+                }
             }
         }
         return th.term(fn, args);
@@ -1260,36 +1325,34 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
 
     // (fp.rem a b)
     if (name == smtlib::FP_REM && args.size() == 2) {
-        FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
-        if (get_fp_constant(args[0], fa) && get_fp_constant(args[1], fb)) {
-            return mk_fp_constant(th, fa.fp_rem(fb));
-        }
-        // (fp.rem (fp.rem x y) y) -> (fp.rem x y)
-        if (is_app_named(args[0], smtlib::FP_REM)) {
-            auto* a0 = static_cast<ApplicationTerm*>(args[0]);
-            if (a0->parameters()[1] == args[1]) {
-                return args[0];
-            }
-        }
+        Term* a = args[0];
+        Term* b = args[1];
         // (fp.rem a (fp.abs/neg b)) -> (fp.rem a b)
-        if (is_app_named(args[1], smtlib::FP_ABS) || is_app_named(args[1], smtlib::FP_NEG)) {
-            Term* inner = static_cast<ApplicationTerm*>(args[1])->parameters()[0];
-            Term* r_args[2] = {args[0], inner};
-            return rewrite_fp_app(th, fn, r_args);
+        while (is_app_named(b, smtlib::FP_ABS) || is_app_named(b, smtlib::FP_NEG)) {
+            b = static_cast<ApplicationTerm*>(b)->parameters()[0];
         }
-        // (fp.rem (fp.neg a) b) -> (fp.neg (fp.rem a b))
-        if (is_app_named(args[0], smtlib::FP_NEG)) {
-            Term* inner_a = static_cast<ApplicationTerm*>(args[0])->parameters()[0];
-            Term* r_args[2] = {inner_a, args[1]};
-            Term* rem = rewrite_fp_app(th, fn, r_args);
-            Term* neg = mk_fp_unop(th, smtlib::FP_NEG, rem);
-            if (neg->kind() == TermKind::Application) {
-                auto* napp = static_cast<ApplicationTerm*>(neg);
-                if (Term* r = rewrite_fp_app(th, napp->function(), napp->parameters())) return r;
+        bool flip_sign = false;
+        while (is_app_named(a, smtlib::FP_NEG)) {
+            a = static_cast<ApplicationTerm*>(a)->parameters()[0];
+            flip_sign = !flip_sign;
+        }
+        Term* rem = nullptr;
+        if (auto fa = try_get_fp_constant(a)) {
+            if (auto fb = try_get_fp_constant(b)) {
+                rem = mk_fp_constant(th, fa->fp_rem(*fb));
             }
-            return neg;
         }
-        return th.term(fn, args);
+        if (!rem) {
+            // (fp.rem (fp.rem x y) y) -> (fp.rem x y)
+            if (is_app_named(a, smtlib::FP_REM) &&
+                static_cast<ApplicationTerm*>(a)->parameters()[1] == b) {
+                rem = a;
+            } else {
+                Term* r_args[2] = {a, b};
+                rem = th.term(fn, r_args);
+            }
+        }
+        return flip_sign ? mk_rewritten_fp_neg(th, rem) : rem;
     }
 
     // ((_ to_fp eb sb) ...)
@@ -1299,10 +1362,8 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
         uint32_t sb = ret->fp_sig_width();
 
         if (args.size() == 1 && args[0]->sort()->real_sort()->is_bitvec_sort()) {
-            BigInt bv_val;
-            uint32_t bv_w = 0;
-            if (get_bv_const(args[0], bv_val, bv_w)) {
-                return mk_fp_constant(th, FpValue(eb, sb, bv_val));
+            if (const ConstantTerm* cbv = as_bv_const(args[0])) {
+                return mk_fp_constant(th, FpValue(eb, sb, cbv->as_bigint()));
             }
             return th.term(fn, args);
         }
@@ -1315,17 +1376,20 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
                 if (s1->fp_exp_width() == eb && s1->fp_sig_width() == sb) {
                     return args[1];
                 }
-                FpValue f1(2, 2, BigInt::zero());
-                if (rm_is_const && get_fp_constant(args[1], f1)) {
-                    return mk_fp_constant(th, FpValue::from_fp(eb, sb, rm, f1));
+                if (rm_is_const) {
+                    if (auto f1 = try_get_fp_constant(args[1])) {
+                        return mk_fp_constant(th, FpValue::from_fp(eb, sb, rm, *f1));
+                    }
                 }
                 return th.term(fn, args);
             }
             if (s1->is_bitvec_sort()) {
-                BigInt bv_val;
-                uint32_t bv_w = 0;
-                if (rm_is_const && get_bv_const(args[1], bv_val, bv_w)) {
-                    return mk_fp_constant(th, FpValue::from_sbv(eb, sb, rm, bv_val, bv_w));
+                if (rm_is_const) {
+                    if (const ConstantTerm* cbv = as_bv_const(args[1])) {
+                        return mk_fp_constant(
+                            th, FpValue::from_sbv(eb, sb, rm, cbv->as_bigint(),
+                                                  cbv->sort()->bitvec_width()));
+                    }
                 }
                 return th.term(fn, args);
             }
@@ -1345,17 +1409,13 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
                         return c_rne;
                     }
                     Term* res = c_rtz;
-                    if (c_rtp != res) {
-                        res = th.mk_ite(th.mk_eq(args[0], th.rm_const(RoundingMode::RTP)), c_rtp, res);
-                    }
-                    if (c_rtn != res) {
-                        res = th.mk_ite(th.mk_eq(args[0], th.rm_const(RoundingMode::RTN)), c_rtn, res);
-                    }
-                    if (c_rne != res) {
-                        res = th.mk_ite(th.mk_eq(args[0], th.rm_const(RoundingMode::RNE)), c_rne, res);
-                    }
-                    if (c_rna != res) {
-                        res = th.mk_ite(th.mk_eq(args[0], th.rm_const(RoundingMode::RNA)), c_rna, res);
+                    for (auto [m, cv] : {std::pair{RoundingMode::RTP, c_rtp},
+                                         std::pair{RoundingMode::RTN, c_rtn},
+                                         std::pair{RoundingMode::RNE, c_rne},
+                                         std::pair{RoundingMode::RNA, c_rna}}) {
+                        if (cv != res) {
+                            res = th.mk_ite(th.mk_eq(args[0], th.rm_const(m)), cv, res);
+                        }
                     }
                     return res;
                 }
@@ -1371,10 +1431,12 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
         uint32_t eb = ret->fp_exp_width();
         uint32_t sb = ret->fp_sig_width();
         RoundingMode rm;
-        BigInt bv_val;
-        uint32_t bv_w = 0;
-        if (Theory::is_rm_const(args[0], &rm) && get_bv_const(args[1], bv_val, bv_w)) {
-            return mk_fp_constant(th, FpValue::from_ubv(eb, sb, rm, bv_val, bv_w));
+        if (Theory::is_rm_const(args[0], &rm)) {
+            if (const ConstantTerm* cbv = as_bv_const(args[1])) {
+                return mk_fp_constant(
+                    th, FpValue::from_ubv(eb, sb, rm, cbv->as_bigint(),
+                                          cbv->sort()->bitvec_width()));
+            }
         }
         return th.term(fn, args);
     }
@@ -1384,11 +1446,11 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
         uint32_t bv_w = fn->return_sort()->real_sort()->bitvec_width();
         bool is_signed = (name == smtlib::FP_TO_SBV);
         RoundingMode rm;
-        FpValue fa(2, 2, BigInt::zero());
-        if (Theory::is_rm_const(args[0], &rm) && get_fp_constant(args[1], fa)) {
-            auto bv_opt = fa.to_bv(rm, bv_w, is_signed);
-            if (bv_opt.has_value()) {
-                return th.bitvec_const(*bv_opt, bv_w);
+        if (Theory::is_rm_const(args[0], &rm)) {
+            if (auto fa = try_get_fp_constant(args[1])) {
+                if (auto bv_opt = fa->to_bv(rm, bv_w, is_signed)) {
+                    return th.bitvec_const(*bv_opt, bv_w);
+                }
             }
         }
         return th.term(fn, args);
@@ -1396,10 +1458,8 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
 
     // (fp.to_real fp) -- fold finite constants
     if (name == smtlib::FP_TO_REAL && args.size() == 1) {
-        FpValue fa(2, 2, BigInt::zero());
-        if (get_fp_constant(args[0], fa)) {
-            auto q = fa.to_rational();
-            if (q.has_value() && th.real_sort() != nullptr) {
+        if (auto fa = try_get_fp_constant(args[0])) {
+            if (auto q = fa->to_rational(); q.has_value() && th.real_sort() != nullptr) {
                 return th.constant(*q, th.real_sort());
             }
         }

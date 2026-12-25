@@ -3,39 +3,56 @@
 #include "logic/smtlib_constants.hpp"
 
 #include <cassert>
-#include <sstream>
+#include <optional>
+#include <stdexcept>
 
 namespace helix::fp {
 
 // ============================================================================
-// Thread-local Theory scope
+// SymFpuTypeInfo (Sort overload) & Thread-local Theory scope
 // ============================================================================
+
+SymFpuTypeInfo::SymFpuTypeInfo(const Sort* sort) noexcept
+    : eb_(sort->fp_exp_width()), sb_(sort->fp_sig_width()) {}
 
 namespace {
 
 thread_local Theory* tls_symfpu_theory = nullptr;
 
-inline bool is_bv_const(const Term* t, BigInt& val, uint32_t& width) noexcept {
+inline const ConstantTerm* as_bv_const(const Term* t) noexcept {
     if (t && t->kind() == TermKind::Constant) {
         auto* ct = static_cast<const ConstantTerm*>(t);
-        if (ct->is_bitvec()) {
-            val = ct->as_bigint();
-            width = ct->sort()->bitvec_width();
-            return true;
-        }
+        if (ct->is_bitvec()) return ct;
+    }
+    return nullptr;
+}
+
+inline bool is_bv1_const(const Term* t, bool& out) noexcept {
+    if (auto* ct = as_bv_const(t); ct && ct->sort()->bitvec_width() == 1) {
+        out = !ct->rational().is_zero();
+        return true;
     }
     return false;
 }
 
-inline bool is_bv1_const(const Term* t, bool& out) noexcept {
-    if (t && t->kind() == TermKind::Constant) {
-        auto* ct = static_cast<const ConstantTerm*>(t);
-        if (ct->is_bitvec() && ct->sort()->bitvec_width() == 1) {
-            out = !ct->as_bigint().is_zero();
-            return true;
-        }
+inline bool is_all_ones_ct(const ConstantTerm* ct) noexcept {
+    const uint32_t w = ct->sort()->bitvec_width();
+    const Rational& r = ct->rational();
+    if (w < 63 && r.is_small()) {
+        return r.small_num() == ((int64_t{1} << w) - 1);
     }
-    return false;
+    BigInt v = ct->as_bigint();
+    return mpz_scan0(v.raw(), 0) == static_cast<mp_bitcnt_t>(w);
+}
+
+inline bool ct_ge_width(const ConstantTerm* ct) noexcept {
+    const uint32_t w = ct->sort()->bitvec_width();
+    const Rational& r = ct->rational();
+    if (r.is_small()) {
+        return r.small_num() >= static_cast<int64_t>(w);
+    }
+    BigInt v = ct->as_bigint();
+    return !v.fits_u64() || v.to_u64() >= w;
 }
 
 inline Term* mk_bv1_const(Theory& th, bool v) {
@@ -71,6 +88,28 @@ inline Term* mk_bv_binop(Theory& th, std::string_view op, Term* a, Term* b) {
     return th.term(op, args);
 }
 
+template <bool is_signed, typename ConcreteOp>
+inline std::optional<SymFpuSymBV<is_signed>> try_fold_binop(
+    Term* a, Term* b, ConcreteOp&& op) {
+    const ConstantTerm* c1 = as_bv_const(a);
+    const ConstantTerm* c2 = as_bv_const(b);
+    if (!c1 || !c2) return std::nullopt;
+    return SymFpuSymBV<is_signed>(
+        op(SymFpuBv<is_signed>(c1->sort()->bitvec_width(), c1->as_bigint()),
+           SymFpuBv<is_signed>(c2->sort()->bitvec_width(), c2->as_bigint())));
+}
+
+template <bool is_signed, typename ConcreteCmp>
+inline std::optional<SymFpuSymProp> try_fold_cmp(
+    Term* a, Term* b, ConcreteCmp&& cmp) {
+    const ConstantTerm* c1 = as_bv_const(a);
+    const ConstantTerm* c2 = as_bv_const(b);
+    if (!c1 || !c2) return std::nullopt;
+    return SymFpuSymProp(
+        cmp(SymFpuBv<is_signed>(c1->sort()->bitvec_width(), c1->as_bigint()),
+            SymFpuBv<is_signed>(c2->sort()->bitvec_width(), c2->as_bigint())));
+}
+
 } // namespace
 
 SymFpuTheoryScope::SymFpuTheoryScope(Theory& theory) noexcept
@@ -82,8 +121,10 @@ SymFpuTheoryScope::~SymFpuTheoryScope() noexcept {
     tls_symfpu_theory = prev_;
 }
 
-Theory& SymFpuTheoryScope::get() noexcept {
-    assert(tls_symfpu_theory != nullptr);
+Theory& SymFpuTheoryScope::get() {
+    if (!tls_symfpu_theory) [[unlikely]] {
+        throw std::logic_error("SymFpuTheoryScope is not active on this thread");
+    }
     return *tls_symfpu_theory;
 }
 
@@ -167,12 +208,12 @@ SymFpuBv<is_signed> SymFpuBv<is_signed>::minValue(const uint64_t& bw) {
 }
 
 template <bool is_signed>
-bool SymFpuBv<is_signed>::isAllOnes() const {
+bool SymFpuBv<is_signed>::isAllOnes() const noexcept {
     return mpz_scan0(val_.raw(), 0) == static_cast<mp_bitcnt_t>(width_);
 }
 
 template <bool is_signed>
-bool SymFpuBv<is_signed>::isAllZeros() const {
+bool SymFpuBv<is_signed>::isAllZeros() const noexcept {
     return val_.is_zero();
 }
 
@@ -548,76 +589,170 @@ SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::minValue(const uint64_t& w) {
 
 template <bool is_signed>
 SymFpuSymProp SymFpuSymBV<is_signed>::isAllOnes() const {
+    if (const ConstantTerm* ct = as_bv_const(term_)) {
+        return SymFpuSymProp(is_all_ones_ct(ct));
+    }
     return *this == allOnes(getWidth());
 }
 
 template <bool is_signed>
 SymFpuSymProp SymFpuSymBV<is_signed>::isAllZeros() const {
+    if (const ConstantTerm* ct = as_bv_const(term_)) {
+        return SymFpuSymProp(ct->rational().is_zero());
+    }
     return *this == zero(getWidth());
 }
 
 template <bool is_signed>
 SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::operator<<(const SymFpuSymBV<is_signed>& op) const {
+    if (auto f = try_fold_binop<is_signed>(term_, op.term_,
+                                           [](const auto& a, const auto& b) { return a << b; })) {
+        return *f;
+    }
+    if (const ConstantTerm* c2 = as_bv_const(op.term_)) {
+        if (c2->rational().is_zero()) return *this;
+        if (ct_ge_width(c2)) return zero(c2->sort()->bitvec_width());
+    }
+    if (const ConstantTerm* c1 = as_bv_const(term_); c1 && c1->rational().is_zero()) {
+        return *this;
+    }
     return SymFpuSymBV<is_signed>(
         mk_bv_binop(SymFpuTheoryScope::get(), smtlib::BVSHL, term_, op.term_));
 }
 
 template <bool is_signed>
 SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::operator>>(const SymFpuSymBV<is_signed>& op) const {
+    if (auto f = try_fold_binop<is_signed>(term_, op.term_,
+                                           [](const auto& a, const auto& b) { return a >> b; })) {
+        return *f;
+    }
+    if (const ConstantTerm* c2 = as_bv_const(op.term_)) {
+        if (c2->rational().is_zero()) return *this;
+        if constexpr (!is_signed) {
+            if (ct_ge_width(c2)) return zero(c2->sort()->bitvec_width());
+        }
+    }
+    if (const ConstantTerm* c1 = as_bv_const(term_); c1 && c1->rational().is_zero()) {
+        return *this;
+    }
     return SymFpuSymBV<is_signed>(mk_bv_binop(
         SymFpuTheoryScope::get(), is_signed ? smtlib::BVASHR : smtlib::BVLSHR, term_, op.term_));
 }
 
 template <bool is_signed>
 SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::operator|(const SymFpuSymBV<is_signed>& op) const {
+    if (term_ == op.term_) return *this;
+    if (auto f = try_fold_binop<is_signed>(term_, op.term_,
+                                           [](const auto& a, const auto& b) { return a | b; })) {
+        return *f;
+    }
+    if (const ConstantTerm* c1 = as_bv_const(term_)) {
+        if (c1->rational().is_zero()) return op;
+        if (is_all_ones_ct(c1)) return *this;
+    }
+    if (const ConstantTerm* c2 = as_bv_const(op.term_)) {
+        if (c2->rational().is_zero()) return *this;
+        if (is_all_ones_ct(c2)) return op;
+    }
     return SymFpuSymBV<is_signed>(
         mk_bv_binop(SymFpuTheoryScope::get(), smtlib::BVOR, term_, op.term_));
 }
 
 template <bool is_signed>
 SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::operator&(const SymFpuSymBV<is_signed>& op) const {
+    if (term_ == op.term_) return *this;
+    if (auto f = try_fold_binop<is_signed>(term_, op.term_,
+                                           [](const auto& a, const auto& b) { return a & b; })) {
+        return *f;
+    }
+    if (const ConstantTerm* c1 = as_bv_const(term_)) {
+        if (c1->rational().is_zero()) return *this;
+        if (is_all_ones_ct(c1)) return op;
+    }
+    if (const ConstantTerm* c2 = as_bv_const(op.term_)) {
+        if (c2->rational().is_zero()) return op;
+        if (is_all_ones_ct(c2)) return *this;
+    }
     return SymFpuSymBV<is_signed>(
         mk_bv_binop(SymFpuTheoryScope::get(), smtlib::BVAND, term_, op.term_));
 }
 
 template <bool is_signed>
 SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::operator+(const SymFpuSymBV<is_signed>& op) const {
+    if (auto f = try_fold_binop<is_signed>(term_, op.term_,
+                                           [](const auto& a, const auto& b) { return a + b; })) {
+        return *f;
+    }
+    if (const ConstantTerm* c1 = as_bv_const(term_); c1 && c1->rational().is_zero()) return op;
+    if (const ConstantTerm* c2 = as_bv_const(op.term_); c2 && c2->rational().is_zero()) return *this;
     return SymFpuSymBV<is_signed>(
         mk_bv_binop(SymFpuTheoryScope::get(), smtlib::BVADD, term_, op.term_));
 }
 
 template <bool is_signed>
 SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::operator-(const SymFpuSymBV<is_signed>& op) const {
+    if (term_ == op.term_) return zero(getWidth());
+    if (auto f = try_fold_binop<is_signed>(term_, op.term_,
+                                           [](const auto& a, const auto& b) { return a - b; })) {
+        return *f;
+    }
+    if (const ConstantTerm* c2 = as_bv_const(op.term_); c2 && c2->rational().is_zero()) return *this;
     return SymFpuSymBV<is_signed>(
         mk_bv_binop(SymFpuTheoryScope::get(), smtlib::BVSUB, term_, op.term_));
 }
 
 template <bool is_signed>
 SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::operator*(const SymFpuSymBV<is_signed>& op) const {
+    if (auto f = try_fold_binop<is_signed>(term_, op.term_,
+                                           [](const auto& a, const auto& b) { return a * b; })) {
+        return *f;
+    }
+    if (const ConstantTerm* c1 = as_bv_const(term_)) {
+        if (c1->rational().is_zero()) return *this;
+        if (c1->rational().is_one()) return op;
+    }
+    if (const ConstantTerm* c2 = as_bv_const(op.term_)) {
+        if (c2->rational().is_zero()) return op;
+        if (c2->rational().is_one()) return *this;
+    }
     return SymFpuSymBV<is_signed>(
         mk_bv_binop(SymFpuTheoryScope::get(), smtlib::BVMUL, term_, op.term_));
 }
 
 template <bool is_signed>
 SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::operator/(const SymFpuSymBV<is_signed>& op) const {
+    if (auto f = try_fold_binop<is_signed>(term_, op.term_,
+                                           [](const auto& a, const auto& b) { return a / b; })) {
+        return *f;
+    }
     return SymFpuSymBV<is_signed>(mk_bv_binop(
         SymFpuTheoryScope::get(), is_signed ? smtlib::BVSDIV : smtlib::BVUDIV, term_, op.term_));
 }
 
 template <bool is_signed>
 SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::operator%(const SymFpuSymBV<is_signed>& op) const {
+    if (auto f = try_fold_binop<is_signed>(term_, op.term_,
+                                           [](const auto& a, const auto& b) { return a % b; })) {
+        return *f;
+    }
     return SymFpuSymBV<is_signed>(mk_bv_binop(
         SymFpuTheoryScope::get(), is_signed ? smtlib::BVSREM : smtlib::BVUREM, term_, op.term_));
 }
 
 template <bool is_signed>
 SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::operator-() const {
+    if (const ConstantTerm* ct = as_bv_const(term_)) {
+        return SymFpuSymBV<is_signed>(-SymFpuBv<is_signed>(ct->sort()->bitvec_width(), ct->as_bigint()));
+    }
     return SymFpuSymBV<is_signed>(
         mk_bv_unop(SymFpuTheoryScope::get(), smtlib::BVNEG, term_));
 }
 
 template <bool is_signed>
 SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::operator~() const {
+    if (const ConstantTerm* ct = as_bv_const(term_)) {
+        return SymFpuSymBV<is_signed>(~SymFpuBv<is_signed>(ct->sort()->bitvec_width(), ct->as_bigint()));
+    }
     return SymFpuSymBV<is_signed>(
         mk_bv_unop(SymFpuTheoryScope::get(), smtlib::BVNOT, term_));
 }
@@ -639,6 +774,13 @@ SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::signExtendRightShift(
     uint64_t bwop = op.getWidth();
     assert(bwop <= bw);
     Term* rhs = (bwop < bw) ? op.extend(bw - bwop).term_ : op.term_;
+    if (auto f = try_fold_binop<is_signed>(
+            term_, rhs, [](const auto& a, const auto& b) { return a.signExtendRightShift(b); })) {
+        return *f;
+    }
+    if (const ConstantTerm* cr = as_bv_const(rhs); cr && cr->rational().is_zero()) {
+        return *this;
+    }
     return SymFpuSymBV<is_signed>(
         mk_bv_binop(SymFpuTheoryScope::get(), smtlib::BVASHR, term_, rhs));
 }
@@ -666,10 +808,10 @@ SymFpuSymProp SymFpuSymBV<is_signed>::operator^(const SymFpuSymBV<is_signed>& op
 template <bool is_signed>
 SymFpuSymProp SymFpuSymBV<is_signed>::operator==(const SymFpuSymBV<is_signed>& op) const {
     if (term_ == op.term_) return SymFpuSymProp(true);
-    BigInt v1, v2;
-    uint32_t w1 = 0, w2 = 0;
-    if (is_bv_const(term_, v1, w1) && is_bv_const(op.term_, v2, w2)) {
-        return SymFpuSymProp(v1 == v2);
+    if (const ConstantTerm* c1 = as_bv_const(term_)) {
+        if (const ConstantTerm* c2 = as_bv_const(op.term_)) {
+            return SymFpuSymProp(c1->rational() == c2->rational());
+        }
     }
     return SymFpuSymProp(
         mk_bv_binop(SymFpuTheoryScope::get(), smtlib::BVCOMP, term_, op.term_));
@@ -678,6 +820,10 @@ SymFpuSymProp SymFpuSymBV<is_signed>::operator==(const SymFpuSymBV<is_signed>& o
 template <bool is_signed>
 SymFpuSymProp SymFpuSymBV<is_signed>::operator<=(const SymFpuSymBV<is_signed>& op) const {
     if (term_ == op.term_) return SymFpuSymProp(true);
+    if (auto f = try_fold_cmp<is_signed>(term_, op.term_,
+                                         [](const auto& a, const auto& b) { return a <= b; })) {
+        return *f;
+    }
     Theory& th = SymFpuTheoryScope::get();
     Term* cmp = mk_bv_binop(th, is_signed ? smtlib::BVSLE : smtlib::BVULE, term_, op.term_);
     return SymFpuSymProp(mk_bool_to_bv1(th, cmp));
@@ -686,6 +832,10 @@ SymFpuSymProp SymFpuSymBV<is_signed>::operator<=(const SymFpuSymBV<is_signed>& o
 template <bool is_signed>
 SymFpuSymProp SymFpuSymBV<is_signed>::operator>=(const SymFpuSymBV<is_signed>& op) const {
     if (term_ == op.term_) return SymFpuSymProp(true);
+    if (auto f = try_fold_cmp<is_signed>(term_, op.term_,
+                                         [](const auto& a, const auto& b) { return a >= b; })) {
+        return *f;
+    }
     Theory& th = SymFpuTheoryScope::get();
     Term* cmp = mk_bv_binop(th, is_signed ? smtlib::BVSGE : smtlib::BVUGE, term_, op.term_);
     return SymFpuSymProp(mk_bool_to_bv1(th, cmp));
@@ -694,6 +844,10 @@ SymFpuSymProp SymFpuSymBV<is_signed>::operator>=(const SymFpuSymBV<is_signed>& o
 template <bool is_signed>
 SymFpuSymProp SymFpuSymBV<is_signed>::operator<(const SymFpuSymBV<is_signed>& op) const {
     if (term_ == op.term_) return SymFpuSymProp(false);
+    if (auto f = try_fold_cmp<is_signed>(term_, op.term_,
+                                         [](const auto& a, const auto& b) { return a < b; })) {
+        return *f;
+    }
     Theory& th = SymFpuTheoryScope::get();
     Term* cmp = mk_bv_binop(th, is_signed ? smtlib::BVSLT : smtlib::BVULT, term_, op.term_);
     return SymFpuSymProp(mk_bool_to_bv1(th, cmp));
@@ -702,6 +856,10 @@ SymFpuSymProp SymFpuSymBV<is_signed>::operator<(const SymFpuSymBV<is_signed>& op
 template <bool is_signed>
 SymFpuSymProp SymFpuSymBV<is_signed>::operator>(const SymFpuSymBV<is_signed>& op) const {
     if (term_ == op.term_) return SymFpuSymProp(false);
+    if (auto f = try_fold_cmp<is_signed>(term_, op.term_,
+                                         [](const auto& a, const auto& b) { return a > b; })) {
+        return *f;
+    }
     Theory& th = SymFpuTheoryScope::get();
     Term* cmp = mk_bv_binop(th, is_signed ? smtlib::BVSGT : smtlib::BVUGT, term_, op.term_);
     return SymFpuSymProp(mk_bool_to_bv1(th, cmp));
@@ -710,10 +868,8 @@ SymFpuSymProp SymFpuSymBV<is_signed>::operator>(const SymFpuSymBV<is_signed>& op
 template <bool is_signed>
 SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::extend(uint64_t extension) const {
     if (extension == 0) return *this;
-    BigInt cval;
-    uint32_t cw = 0;
-    if (is_bv_const(term_, cval, cw)) {
-        SymFpuBv<is_signed> cbv(cw, cval);
+    if (const ConstantTerm* ct = as_bv_const(term_)) {
+        SymFpuBv<is_signed> cbv(ct->sort()->bitvec_width(), ct->as_bigint());
         return SymFpuSymBV<is_signed>(cbv.extend(extension));
     }
     std::string ext_s = std::to_string(extension);
@@ -748,11 +904,13 @@ SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::matchWidth(const SymFpuSymBV<is_s
 
 template <bool is_signed>
 SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::append(const SymFpuSymBV<is_signed>& op) const {
-    BigInt v1, v2;
-    uint32_t w1 = 0, w2 = 0;
-    if (is_bv_const(term_, v1, w1) && is_bv_const(op.term_, v2, w2)) {
-        return SymFpuSymBV<is_signed>(
-            SymFpuTheoryScope::get().bitvec_const((v1 << w2) | v2, w1 + w2));
+    if (const ConstantTerm* c1 = as_bv_const(term_)) {
+        if (const ConstantTerm* c2 = as_bv_const(op.term_)) {
+            uint32_t w1 = c1->sort()->bitvec_width();
+            uint32_t w2 = c2->sort()->bitvec_width();
+            return SymFpuSymBV<is_signed>(
+                SymFpuTheoryScope::get().bitvec_const((c1->as_bigint() << w2) | c2->as_bigint(), w1 + w2));
+        }
     }
     return SymFpuSymBV<is_signed>(
         mk_bv_binop(SymFpuTheoryScope::get(), smtlib::CONCAT, term_, op.term_));
@@ -763,10 +921,8 @@ SymFpuSymBV<is_signed> SymFpuSymBV<is_signed>::extract(uint64_t upper, uint64_t 
     uint64_t bw = getWidth();
     assert(upper >= lower && upper < bw);
     if (lower == 0 && upper == bw - 1) return *this;
-    BigInt cval;
-    uint32_t cw = 0;
-    if (is_bv_const(term_, cval, cw)) {
-        SymFpuBv<is_signed> cbv(cw, cval);
+    if (const ConstantTerm* ct = as_bv_const(term_)) {
+        SymFpuBv<is_signed> cbv(ct->sort()->bitvec_width(), ct->as_bigint());
         return SymFpuSymBV<is_signed>(cbv.extract(upper, lower));
     }
     std::string hi_s = std::to_string(upper);
@@ -797,6 +953,11 @@ SymFpuSymRM::SymFpuSymRM(RoundingMode rm)
 
 SymFpuSymProp SymFpuSymRM::valid() const {
     static_assert((1u << RM_BV_SIZE) >= SYMFPU_NUMBER_OF_ROUNDING_MODES);
+    if (const ConstantTerm* ct = as_bv_const(term_)) {
+        const Rational& r = ct->rational();
+        return SymFpuSymProp(r.is_small() && r.small_num() >= 0 &&
+                             r.small_num() < static_cast<int64_t>(RoundingMode::NUM_RM));
+    }
     Theory& th = SymFpuTheoryScope::get();
     Term* bound = th.bitvec_const(BigInt(static_cast<uint64_t>(RoundingMode::NUM_RM)), RM_BV_SIZE);
     return SymFpuSymProp(mk_bool_to_bv1(th, mk_bv_binop(th, smtlib::BVULT, term_, bound)));
@@ -804,10 +965,10 @@ SymFpuSymProp SymFpuSymRM::valid() const {
 
 SymFpuSymProp SymFpuSymRM::operator==(const SymFpuSymRM& other) const {
     if (term_ == other.term_) return SymFpuSymProp(true);
-    BigInt v1, v2;
-    uint32_t w1 = 0, w2 = 0;
-    if (is_bv_const(term_, v1, w1) && is_bv_const(other.term_, v2, w2)) {
-        return SymFpuSymProp(v1 == v2);
+    if (const ConstantTerm* c1 = as_bv_const(term_)) {
+        if (const ConstantTerm* c2 = as_bv_const(other.term_)) {
+            return SymFpuSymProp(c1->rational() == c2->rational());
+        }
     }
     return SymFpuSymProp(
         mk_bv_binop(SymFpuTheoryScope::get(), smtlib::BVCOMP, term_, other.term_));

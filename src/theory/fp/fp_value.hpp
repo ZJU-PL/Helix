@@ -56,23 +56,23 @@ public:
     }
     bool operator!=(const FpValue& o) const noexcept { return !(*this == o); }
 
-    // Classification predicates
-    bool is_zero() const;
-    bool is_normal() const;
-    bool is_subnormal() const;
-    bool is_nan() const;
-    bool is_inf() const;
-    bool is_neg() const;
-    bool is_pos() const;
+    // Classification predicates (zero-allocation in-place GMP bit scans)
+    bool is_zero() const noexcept;
+    bool is_normal() const noexcept;
+    bool is_subnormal() const noexcept;
+    bool is_nan() const noexcept;
+    bool is_inf() const noexcept;
+    bool is_neg() const noexcept;
+    bool is_pos() const noexcept;
 
-    // IEEE-754 comparisons
-    bool fp_eq(const FpValue& o) const;
-    bool fp_lt(const FpValue& o) const;
-    bool fp_leq(const FpValue& o) const;
-    bool fp_gt(const FpValue& o) const;
-    bool fp_geq(const FpValue& o) const;
+    // IEEE-754 comparisons (zero-allocation)
+    bool fp_eq(const FpValue& o) const noexcept;
+    bool fp_lt(const FpValue& o) const noexcept;
+    bool fp_leq(const FpValue& o) const noexcept;
+    bool fp_gt(const FpValue& o) const noexcept;
+    bool fp_geq(const FpValue& o) const noexcept;
 
-    static bool is_min_max_unspecified(const FpValue& a, const FpValue& b);
+    static bool is_min_max_unspecified(const FpValue& a, const FpValue& b) noexcept;
 
     // Arithmetic & unary/binary operations
     FpValue fp_abs() const;
@@ -114,6 +114,13 @@ public:
     std::optional<BigInt> symfpu_to_bv(RoundingMode rm, uint32_t bv_width, bool is_signed) const;
 
 private:
+    struct RawCanonicalTag {};
+    FpValue(uint32_t eb, uint32_t sb, BigInt&& canonical_bv, RawCanonicalTag) noexcept
+        : eb_(eb), sb_(sb), bv_(std::move(canonical_bv)) {}
+
+    bool sig_is_zero() const noexcept;
+    bool exp_is_zero() const noexcept;
+    bool exp_is_all_ones() const noexcept;
     BigInt exp_bits() const;
     BigInt sig_bits() const;
     BigInt magnitude_bits() const;

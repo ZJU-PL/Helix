@@ -17,7 +17,9 @@
 #include <symfpu/core/sqrt.h>
 #include <symfpu/core/unpackedFloat.h>
 
+#include <array>
 #include <cassert>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -157,8 +159,13 @@ Term* FpWordBlaster::try_get_rm(const Term* t) const noexcept {
 
 bool FpWordBlaster::is_word_blasted(const Term* t) const noexcept {
     t = strip_annot(t);
-    return unpacked_map_.count(t) || rm_map_.count(t) || bool_map_.count(t)
-        || bv_map_.count(t) || packed_map_.count(t);
+    if (!t) return false;
+    const Sort* rs = t->sort()->real_sort();
+    if (rs->is_fp_sort()) return unpacked_map_.count(t) != 0;
+    if (rs->is_rm_sort()) return rm_map_.count(t) != 0;
+    if (rs->is_bool_sort()) return bool_map_.count(t) != 0;
+    if (rs->is_bitvec_sort()) return bv_map_.count(t) != 0;
+    return false;
 }
 
 FunctionSymbol* FpWordBlaster::lookup_min_max_uf(bool is_min, uint32_t eb, uint32_t sb) const noexcept {
@@ -413,9 +420,20 @@ void FpWordBlaster::word_blast_node(Term* cur) {
     FunctionSymbol* fn = app->function();
     std::string_view name = fn->name();
     auto raw_params = app->parameters();
-    std::vector<Term*> params(raw_params.size());
-    for (size_t i = 0; i < raw_params.size(); ++i) {
-        params[i] = strip_annot(raw_params[i]);
+    std::array<Term*, 4> small_params{};
+    std::vector<Term*> big_params;
+    std::span<Term* const> params;
+    if (raw_params.size() <= small_params.size()) {
+        for (size_t i = 0; i < raw_params.size(); ++i) {
+            small_params[i] = strip_annot(raw_params[i]);
+        }
+        params = std::span<Term* const>(small_params.data(), raw_params.size());
+    } else {
+        big_params.resize(raw_params.size());
+        for (size_t i = 0; i < raw_params.size(); ++i) {
+            big_params[i] = strip_annot(raw_params[i]);
+        }
+        params = big_params;
     }
 
     // 4. ITE on RM / FP
@@ -731,7 +749,7 @@ void FpWordBlaster::word_blast_node(Term* cur) {
         return;
     }
 
-    assert(false && "Unhandled FP term in FpWordBlaster");
+    throw std::logic_error("Unhandled FP term in FpWordBlaster: " + cur->to_string());
 }
 
 } // namespace helix::fp

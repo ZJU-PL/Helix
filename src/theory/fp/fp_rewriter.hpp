@@ -5,6 +5,7 @@
 #include "logic/theory.hpp"
 #include "theory/fp/fp_value.hpp"
 
+#include <optional>
 #include <span>
 #include <unordered_map>
 
@@ -33,7 +34,10 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
                                    bool allow_quant,
                                    bool allow_lambda);
 
-// Extract FpValue from a ConstantTerm of FloatingPoint sort.
+// Extract FpValue from a ConstantTerm of FloatingPoint sort without dummy construction.
+std::optional<FpValue> try_get_fp_constant(const Term* t);
+
+// Legacy out-parameter wrapper around try_get_fp_constant.
 bool get_fp_constant(const Term* t, FpValue& out);
 
 // Create a Theory ConstantTerm from an FpValue.

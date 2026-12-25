@@ -1,6 +1,6 @@
 #include "theory/fp/fp_value.hpp"
 
-#include "theory/fp/symfpu_wrapper.hpp"
+#include "theory/fp/symfpu_concrete.hpp"
 
 #ifdef HELIX_HAS_MPFR
 #ifndef MPFR_USE_C99_FEATURE
@@ -23,9 +23,9 @@
 #include <symfpu/core/unpackedFloat.h>
 
 #include <cassert>
-#include <cstring>
 #include <mutex>
 #include <sstream>
+#include <utility>
 
 namespace helix::fp {
 
@@ -96,18 +96,6 @@ inline int64_t mpfr_fmt_emax(uint32_t eb) noexcept {
 
 inline int64_t mpfr_fmt_emin(uint32_t eb, uint32_t sb) noexcept {
     return ieee_exp_min(eb) - static_cast<int64_t>(sb) + 2;
-}
-
-inline mpfr_exp_t exp_to_mpfr(uint32_t eb, uint64_t exp) noexcept {
-    return static_cast<mpfr_exp_t>(static_cast<int64_t>(exp) - exp_bias(eb) + 1);
-}
-
-inline int64_t mpfr_to_exp(uint32_t eb, mpfr_exp_t exp) noexcept {
-    return static_cast<int64_t>(exp) + exp_bias(eb) - 1;
-}
-
-inline int64_t subnormal_threshold(uint32_t eb) noexcept {
-    return -(exp_bias(eb) - 1);
 }
 
 inline mpfr_rnd_t rm_to_mpfr(RoundingMode rm) noexcept {
@@ -182,77 +170,111 @@ struct LocalMpfr {
     LocalMpfr& operator=(const LocalMpfr&) = delete;
 };
 
-// Load canonical FpValue into mpfr_t (assumes full MPFR exponent range is active).
-void fp_to_mpfr(const FpValue& fp, mpfr_t dst) {
-    uint32_t eb = fp.eb();
-    uint32_t sb = fp.sb();
-    bool sign_bit = false;
-    BigInt bv_exp, bv_sig;
-    FpValue::split_ieee_bv(eb, sb, fp.as_ieee_bv(), sign_bit, bv_exp, bv_sig);
-    int sign = sign_bit ? -1 : 1;
+// RAII wrapper for a stack-local mpq_t.
+struct LocalMpq {
+    mpq_t q;
+    LocalMpq() { mpq_init(q); }
+    ~LocalMpq() { mpq_clear(q); }
+    LocalMpq(const LocalMpq&) = delete;
+    LocalMpq& operator=(const LocalMpq&) = delete;
+};
 
-    BigInt exp_ones = BigInt::pow2(eb) - BigInt::one();
-    if (bv_exp == exp_ones) {
-        if (bv_sig.is_zero()) {
-            mpfr_set_inf(dst, sign);
-        } else {
-            mpfr_set_nan(dst);
-        }
+// Load canonical FpValue directly into mpfr_t via GMP limbs (zero string allocation).
+// Assumes full MPFR exponent range is active and prec(dst) == fp.sb().
+void fp_to_mpfr(const FpValue& fp, mpfr_t dst) {
+    const uint32_t eb = fp.eb();
+    const uint32_t sb = fp.sb();
+    if (fp.is_nan()) {
+        mpfr_set_nan(dst);
         return;
     }
+    const int sign = fp.sign_bit() ? -1 : 1;
+    if (fp.is_inf()) {
+        mpfr_set_inf(dst, sign);
+        return;
+    }
+    if (fp.is_zero()) {
+        mpfr_set_zero(dst, sign);
+        return;
+    }
+    const uint32_t sig_w = sb - 1;
+    const int64_t bias = exp_bias(eb);
+    bool dummy_sign = false;
+    BigInt bv_exp, bv_sig;
+    FpValue::split_ieee_bv(eb, sb, fp.as_ieee_bv(), dummy_sign, bv_exp, bv_sig);
+
+    int64_t exp2 = 0;
     if (bv_exp.is_zero()) {
-        if (bv_sig.is_zero()) {
-            mpfr_set_zero(dst, sign);
-            return;
-        }
-        // Subnormal: (-1)^sign * 0.<sig> * 2^(1 - bias)
-        std::string s = (sign < 0 ? "-0." : "0.") + to_bin_str(bv_sig, sb - 1);
-        mpfr_set_str(dst, s.c_str(), 2, MPFR_RNDN);
-        mpfr_exp_t e = mpfr_get_exp(dst);
-        mpfr_set_exp(dst, e + exp_to_mpfr(eb, 0));
-        return;
+        // Subnormal: (-1)^sign * bv_sig * 2^(1 - bias - (sb - 1))
+        exp2 = (1 - bias) - static_cast<int64_t>(sig_w);
+    } else {
+        // Normal: (-1)^sign * (2^(sb - 1) + bv_sig) * 2^(bv_exp - bias - (sb - 1))
+        mpz_setbit(bv_sig.raw(), static_cast<mp_bitcnt_t>(sig_w));
+        exp2 = (static_cast<int64_t>(bv_exp.to_u64()) - bias) - static_cast<int64_t>(sig_w);
     }
-    // Normal: (-1)^sign * 1.<sig> * 2^(exp - bias)
-    std::string s = (sign < 0 ? "-1." : "1.") + to_bin_str(bv_sig, sb - 1);
-    mpfr_set_str(dst, s.c_str(), 2, MPFR_RNDN);
-    mpfr_set_exp(dst, exp_to_mpfr(eb, bv_exp.to_u64()));
+    int tern = mpfr_set_z_2exp(dst, bv_sig.raw(), static_cast<mpfr_exp_t>(exp2), MPFR_RNDN);
+    assert(tern == 0);
+    (void)tern;
+    if (sign < 0) {
+        mpfr_neg(dst, dst, MPFR_RNDN);
+    }
 }
 
-// Convert mpfr_t (already rounded & subnormalized for format (eb, sb)) to FpValue.
+// Convert mpfr_t (already rounded & subnormalized for format (eb, sb)) to FpValue
+// directly via mpfr_get_z_2exp (zero string allocation).
 FpValue mpfr_to_fp(uint32_t eb, uint32_t sb, const mpfr_t src) {
     if (mpfr_nan_p(src)) {
         return FpValue::nan(eb, sb);
     }
-    bool neg = (mpfr_signbit(src) != 0);
+    const bool neg = (mpfr_signbit(src) != 0);
     if (mpfr_zero_p(src)) {
         return FpValue::zero(eb, sb, neg);
     }
     if (mpfr_inf_p(src)) {
         return FpValue::inf(eb, sb, neg);
     }
-    mpfr_exp_t exp = 0;
-    char* str = mpfr_get_str(nullptr, &exp, 2, sb, src, MPFR_RNDN);
-    assert(str != nullptr);
-    const char* digits = (str[0] == '-') ? (str + 1) : str;
-    assert(std::strlen(digits) == sb);
+    const uint32_t sig_w = sb - 1;
+    BigInt mant;
+    // src == mant * 2^exp2, with 2^(sb - 1) <= |mant| < 2^sb.
+    const mpfr_exp_t exp2 = mpfr_get_z_2exp(mant.raw(), src);
+    mpz_abs(mant.raw(), mant.raw());
 
-    bool is_sub = (mpfr_get_exp(src) <= subnormal_threshold(eb));
-    BigInt bv_exp;
-    BigInt bv_sig;
-    if (!is_sub) {
-        int64_t biased = mpfr_to_exp(eb, exp);
-        assert(biased > 0);
-        bv_exp = BigInt(static_cast<uint64_t>(biased));
-        bv_sig = BigInt(std::string_view(digits + 1, sb - 1), 2);
-    } else {
-        bv_exp = BigInt::zero();
-        int64_t shift = -mpfr_to_exp(eb, exp);
-        assert(shift >= 0);
-        BigInt raw_sig(std::string_view(digits, sb - 1), 2);
-        bv_sig = raw_sig >> static_cast<uint64_t>(shift);
+    const int64_t biased = static_cast<int64_t>(exp2) + static_cast<int64_t>(sig_w) + exp_bias(eb);
+    if (biased > 0) {
+        // Normal: strip implicit leading 1 bit at sig_w and pack exponent.
+        mpz_clrbit(mant.raw(), static_cast<mp_bitcnt_t>(sig_w));
+        BigInt bv_exp(static_cast<uint64_t>(biased));
+        return FpValue::from_components(neg, eb, bv_exp, sig_w, mant);
     }
-    mpfr_free_str(str);
-    return FpValue::from_components(neg, eb, bv_exp, sb - 1, bv_sig);
+    // Subnormal: align mantissa to 2^(1 - bias - sig_w), shift = 1 - biased >= 1.
+    const uint64_t shift = static_cast<uint64_t>(1 - biased);
+    mpz_fdiv_q_2exp(mant.raw(), mant.raw(), static_cast<mp_bitcnt_t>(shift));
+    return FpValue::from_components(neg, eb, BigInt::zero(), sig_w, mant);
+}
+
+// Common MPFR finish sequence: optional range check + IEEE subnormalization + pack.
+inline FpValue mpfr_finish_and_pack(uint32_t eb, uint32_t sb, RoundingMode rm,
+                                    mpfr_t res, int ternary, bool check_range) {
+    const mpfr_rnd_t rm_m = rm_to_mpfr(rm);
+    if (check_range && mpfr_regular_p(res)) {
+        ternary = (rm == RoundingMode::RNA)
+                      ? mpfr_round_nearest_away(mpfr_check_range, res, ternary)
+                      : mpfr_check_range(res, ternary, rm_m);
+    }
+    mpfr_subnormalize(res, ternary, rm_m);
+    return mpfr_to_fp(eb, sb, res);
+}
+
+// Dispatch an MPFR operation that accepts (res, args..., rnd) under format (eb, sb).
+template <typename MpfrFn, typename... Args>
+inline FpValue mpfr_eval_rounded(uint32_t eb, uint32_t sb, RoundingMode rm,
+                                 bool check_range, MpfrFn fn, Args&&... args) {
+    MpfrRangeGuard::set_format(eb, sb);
+    LocalMpfr res(sb);
+    int i = (rm == RoundingMode::RNA)
+                ? mpfr_round_nearest_away(fn, res.v, std::forward<Args>(args)...)
+                : fn(res.v, std::forward<Args>(args)..., rm_to_mpfr(rm));
+    return mpfr_finish_and_pack(eb, sb, rm, res.v, i, check_range);
 }
 
 #endif // HELIX_HAS_MPFR
@@ -272,28 +294,30 @@ bool FpValue::has_mpfr() noexcept {
 }
 
 BigInt FpValue::canonicalize_ieee_bv(const BigInt& bv, uint32_t eb, uint32_t sb) {
-    uint32_t total = eb + sb;
+    const uint32_t total = eb + sb;
+    const uint32_t sig_w = sb - 1;
     BigInt masked = mask_bits(bv, total);
-    uint32_t sig_bits = sb - 1;
-    BigInt exp_mask = BigInt::pow2(eb) - BigInt::one();
-    BigInt sig_mask = BigInt::pow2(sig_bits) - BigInt::one();
-    BigInt exp_part = (masked >> sig_bits) & exp_mask;
-    BigInt sig_part = masked & sig_mask;
-    if (exp_part == exp_mask && !sig_part.is_zero()) {
+    const bool exp_all1 =
+        mpz_scan0(masked.raw(), static_cast<mp_bitcnt_t>(sig_w)) >= static_cast<mp_bitcnt_t>(total - 1);
+    const bool sig_nz =
+        mpz_scan1(masked.raw(), 0) < static_cast<mp_bitcnt_t>(sig_w);
+    if (exp_all1 && sig_nz) {
         // Canonical NaN: sign=0, exp=1^eb, sig=10^(sb-2)
-        return (exp_mask << sig_bits) | BigInt::pow2(sig_bits - 1);
+        BigInt exp_mask = BigInt::pow2(eb) - BigInt::one();
+        return (exp_mask << sig_w) | BigInt::pow2(sig_w - 1);
     }
     return masked;
 }
 
 void FpValue::split_ieee_bv(uint32_t eb, uint32_t sb, const BigInt& bv,
                             bool& sign, BigInt& exp, BigInt& sig) {
-    uint32_t total = eb + sb;
-    uint32_t sig_w = sb - 1;
+    const uint32_t total = eb + sb;
+    const uint32_t sig_w = sb - 1;
     BigInt masked = mask_bits(bv, total);
     sign = masked.test_bit(total - 1);
-    exp = (masked >> sig_w) & (BigInt::pow2(eb) - BigInt::one());
-    sig = masked & (BigInt::pow2(sig_w) - BigInt::one());
+    mpz_fdiv_r_2exp(sig.raw(), masked.raw(), static_cast<mp_bitcnt_t>(sig_w));
+    mpz_fdiv_q_2exp(exp.raw(), masked.raw(), static_cast<mp_bitcnt_t>(sig_w));
+    mpz_fdiv_r_2exp(exp.raw(), exp.raw(), static_cast<mp_bitcnt_t>(eb));
 }
 
 FpValue::FpValue(uint32_t eb, uint32_t sb, const BigInt& ieee_bv)
@@ -308,22 +332,27 @@ FpValue FpValue::from_ieee_bv(uint32_t eb, uint32_t sb, const BigInt& bv) {
 FpValue FpValue::from_components(bool sign, uint32_t eb, const BigInt& exp,
                                  uint32_t sig_w, const BigInt& sig) {
     assert(eb >= 2 && sig_w >= 1);
-    uint32_t sb = sig_w + 1;
-    BigInt e = mask_bits(exp, eb);
+    const uint32_t sb = sig_w + 1;
+    BigInt combined = mask_bits(exp, eb);
+    mpz_mul_2exp(combined.raw(), combined.raw(), static_cast<mp_bitcnt_t>(sig_w));
     BigInt s = mask_bits(sig, sig_w);
-    BigInt combined = (e << sig_w) | s;
+    mpz_ior(combined.raw(), combined.raw(), s.raw());
     if (sign) {
-        combined = combined | BigInt::pow2(eb + sig_w);
+        mpz_setbit(combined.raw(), static_cast<mp_bitcnt_t>(eb + sig_w));
     }
     return FpValue(eb, sb, combined);
 }
 
 FpValue FpValue::pos_zero(uint32_t eb, uint32_t sb) {
-    return FpValue(eb, sb, BigInt::zero());
+    assert(eb >= 2 && sb >= 2);
+    return FpValue(eb, sb, BigInt(), RawCanonicalTag{});
 }
 
 FpValue FpValue::neg_zero(uint32_t eb, uint32_t sb) {
-    return FpValue(eb, sb, BigInt::pow2(eb + sb - 1));
+    assert(eb >= 2 && sb >= 2);
+    BigInt v;
+    mpz_setbit(v.raw(), static_cast<mp_bitcnt_t>(eb + sb - 1));
+    return FpValue(eb, sb, std::move(v), RawCanonicalTag{});
 }
 
 FpValue FpValue::zero(uint32_t eb, uint32_t sb, bool sign) {
@@ -331,13 +360,16 @@ FpValue FpValue::zero(uint32_t eb, uint32_t sb, bool sign) {
 }
 
 FpValue FpValue::pos_inf(uint32_t eb, uint32_t sb) {
-    BigInt exp_ones = BigInt::pow2(eb) - BigInt::one();
-    return FpValue(eb, sb, exp_ones << (sb - 1));
+    assert(eb >= 2 && sb >= 2);
+    BigInt v = (BigInt::pow2(eb) - BigInt::one()) << (sb - 1);
+    return FpValue(eb, sb, std::move(v), RawCanonicalTag{});
 }
 
 FpValue FpValue::neg_inf(uint32_t eb, uint32_t sb) {
-    BigInt exp_ones = BigInt::pow2(eb) - BigInt::one();
-    return FpValue(eb, sb, BigInt::pow2(eb + sb - 1) | (exp_ones << (sb - 1)));
+    assert(eb >= 2 && sb >= 2);
+    BigInt v = (BigInt::pow2(eb) - BigInt::one()) << (sb - 1);
+    mpz_setbit(v.raw(), static_cast<mp_bitcnt_t>(eb + sb - 1));
+    return FpValue(eb, sb, std::move(v), RawCanonicalTag{});
 }
 
 FpValue FpValue::inf(uint32_t eb, uint32_t sb, bool sign) {
@@ -345,101 +377,124 @@ FpValue FpValue::inf(uint32_t eb, uint32_t sb, bool sign) {
 }
 
 FpValue FpValue::nan(uint32_t eb, uint32_t sb) {
-    uint32_t sig_w = sb - 1;
-    BigInt exp_ones = BigInt::pow2(eb) - BigInt::one();
-    return FpValue(eb, sb, (exp_ones << sig_w) | BigInt::pow2(sig_w - 1));
+    assert(eb >= 2 && sb >= 2);
+    const uint32_t sig_w = sb - 1;
+    BigInt v = (BigInt::pow2(eb) - BigInt::one()) << sig_w;
+    mpz_setbit(v.raw(), static_cast<mp_bitcnt_t>(sig_w - 1));
+    return FpValue(eb, sb, std::move(v), RawCanonicalTag{});
 }
 
 // ============================================================================
-// Pure-bit classification, comparisons, abs/neg/min/max
+// Pure-bit classification, comparisons, abs/neg/min/max (zero-allocation)
 // ============================================================================
 
+bool FpValue::sig_is_zero() const noexcept {
+    return mpz_scan1(bv_.raw(), 0) >= static_cast<mp_bitcnt_t>(sb_ - 1);
+}
+
+bool FpValue::exp_is_zero() const noexcept {
+    return mpz_scan1(bv_.raw(), static_cast<mp_bitcnt_t>(sb_ - 1)) >=
+           static_cast<mp_bitcnt_t>(eb_ + sb_ - 1);
+}
+
+bool FpValue::exp_is_all_ones() const noexcept {
+    return mpz_scan0(bv_.raw(), static_cast<mp_bitcnt_t>(sb_ - 1)) >=
+           static_cast<mp_bitcnt_t>(eb_ + sb_ - 1);
+}
+
 BigInt FpValue::exp_bits() const {
-    return (bv_ >> (sb_ - 1)) & (BigInt::pow2(eb_) - BigInt::one());
+    BigInt r;
+    mpz_fdiv_q_2exp(r.raw(), bv_.raw(), static_cast<mp_bitcnt_t>(sb_ - 1));
+    mpz_fdiv_r_2exp(r.raw(), r.raw(), static_cast<mp_bitcnt_t>(eb_));
+    return r;
 }
 
 BigInt FpValue::sig_bits() const {
-    return bv_ & (BigInt::pow2(sb_ - 1) - BigInt::one());
+    BigInt r;
+    mpz_fdiv_r_2exp(r.raw(), bv_.raw(), static_cast<mp_bitcnt_t>(sb_ - 1));
+    return r;
 }
 
 BigInt FpValue::magnitude_bits() const {
-    return bv_ & (BigInt::pow2(eb_ + sb_ - 1) - BigInt::one());
+    BigInt r = bv_;
+    mpz_clrbit(r.raw(), static_cast<mp_bitcnt_t>(eb_ + sb_ - 1));
+    return r;
 }
 
-bool FpValue::is_zero() const {
-    return magnitude_bits().is_zero();
+bool FpValue::is_zero() const noexcept {
+    return mpz_scan1(bv_.raw(), 0) >= static_cast<mp_bitcnt_t>(eb_ + sb_ - 1);
 }
 
-bool FpValue::is_nan() const {
-    BigInt exp_ones = BigInt::pow2(eb_) - BigInt::one();
-    return exp_bits() == exp_ones && !sig_bits().is_zero();
+bool FpValue::is_nan() const noexcept {
+    return exp_is_all_ones() && !sig_is_zero();
 }
 
-bool FpValue::is_inf() const {
-    BigInt exp_ones = BigInt::pow2(eb_) - BigInt::one();
-    return exp_bits() == exp_ones && sig_bits().is_zero();
+bool FpValue::is_inf() const noexcept {
+    return exp_is_all_ones() && sig_is_zero();
 }
 
-bool FpValue::is_subnormal() const {
-    return exp_bits().is_zero() && !sig_bits().is_zero();
+bool FpValue::is_subnormal() const noexcept {
+    return exp_is_zero() && !sig_is_zero();
 }
 
-bool FpValue::is_normal() const {
-    BigInt e = exp_bits();
-    return !e.is_zero() && e != (BigInt::pow2(eb_) - BigInt::one());
+bool FpValue::is_normal() const noexcept {
+    return !exp_is_zero() && !exp_is_all_ones();
 }
 
-bool FpValue::is_neg() const {
+bool FpValue::is_neg() const noexcept {
     return !is_nan() && sign_bit();
 }
 
-bool FpValue::is_pos() const {
+bool FpValue::is_pos() const noexcept {
     return !is_nan() && !sign_bit();
 }
 
-bool FpValue::fp_eq(const FpValue& o) const {
+bool FpValue::fp_eq(const FpValue& o) const noexcept {
     assert(eb_ == o.eb_ && sb_ == o.sb_);
     if (is_nan() || o.is_nan()) return false;
     if (is_zero() && o.is_zero()) return true;
     return bv_ == o.bv_;
 }
 
-bool FpValue::fp_lt(const FpValue& o) const {
+bool FpValue::fp_lt(const FpValue& o) const noexcept {
     assert(eb_ == o.eb_ && sb_ == o.sb_);
     if (is_nan() || o.is_nan()) return false;
     if (is_zero() && o.is_zero()) return false;
-    bool s1 = sign_bit();
-    bool s2 = o.sign_bit();
+    const bool s1 = sign_bit();
+    const bool s2 = o.sign_bit();
     if (s1 != s2) return s1; // negative < positive
-    BigInt m1 = magnitude_bits();
-    BigInt m2 = o.magnitude_bits();
-    return s1 ? (m1 > m2) : (m1 < m2);
+    // Same sign bit => comparing full unsigned bit-vectors compares magnitudes directly.
+    return s1 ? (bv_ > o.bv_) : (bv_ < o.bv_);
 }
 
-bool FpValue::fp_leq(const FpValue& o) const {
+bool FpValue::fp_leq(const FpValue& o) const noexcept {
     return fp_lt(o) || fp_eq(o);
 }
 
-bool FpValue::fp_gt(const FpValue& o) const {
+bool FpValue::fp_gt(const FpValue& o) const noexcept {
     return o.fp_lt(*this);
 }
 
-bool FpValue::fp_geq(const FpValue& o) const {
+bool FpValue::fp_geq(const FpValue& o) const noexcept {
     return o.fp_leq(*this);
 }
 
-bool FpValue::is_min_max_unspecified(const FpValue& a, const FpValue& b) {
+bool FpValue::is_min_max_unspecified(const FpValue& a, const FpValue& b) noexcept {
     return a.is_zero() && b.is_zero() && a.sign_bit() != b.sign_bit();
 }
 
 FpValue FpValue::fp_abs() const {
     if (is_nan()) return *this;
-    return FpValue(eb_, sb_, magnitude_bits());
+    BigInt r = bv_;
+    mpz_clrbit(r.raw(), static_cast<mp_bitcnt_t>(eb_ + sb_ - 1));
+    return FpValue(eb_, sb_, std::move(r), RawCanonicalTag{});
 }
 
 FpValue FpValue::fp_neg() const {
     if (is_nan()) return *this;
-    return FpValue(eb_, sb_, bv_ ^ BigInt::pow2(eb_ + sb_ - 1));
+    BigInt r = bv_;
+    mpz_combit(r.raw(), static_cast<mp_bitcnt_t>(eb_ + sb_ - 1));
+    return FpValue(eb_, sb_, std::move(r), RawCanonicalTag{});
 }
 
 FpValue FpValue::fp_min(const FpValue& o) const {
@@ -479,17 +534,18 @@ std::optional<Rational> FpValue::to_rational() const {
     BigInt pow2_exp;
     if (e.is_zero()) {
         // Subnormal: s * 2^(1 - bias - (sb - 1))
-        mantissa = s;
+        mantissa = std::move(s);
         pow2_exp = (BigInt::one() - bias) - BigInt(static_cast<uint64_t>(sb_ - 1));
     } else {
         // Normal: (2^(sb-1) + s) * 2^(e - bias - (sb - 1))
-        mantissa = BigInt::pow2(sb_ - 1) | s;
+        mantissa = std::move(s);
+        mpz_setbit(mantissa.raw(), static_cast<mp_bitcnt_t>(sb_ - 1));
         pow2_exp = (e - bias) - BigInt(static_cast<uint64_t>(sb_ - 1));
     }
     // Strip trailing zero bits from mantissa before checking shift magnitude.
     mp_bitcnt_t tz = mpz_scan1(mantissa.raw(), 0);
     if (tz > 0) {
-        mantissa = mantissa >> static_cast<uint64_t>(tz);
+        mpz_fdiv_q_2exp(mantissa.raw(), mantissa.raw(), tz);
         pow2_exp = pow2_exp + BigInt(static_cast<uint64_t>(tz));
     }
     // Guard against huge exponents (e.g. eb >= 32) that would overflow GMP bit shifts.
@@ -578,18 +634,21 @@ FpValue FpValue::symfpu_from_rational_pow2(uint32_t eb, uint32_t sb, RoundingMod
 
     // Build exact (sb + 2)-bit significand (sb + 1 magnitude bits + 1 sticky bit) from num/den.
     uint64_t n_sig_bits = static_cast<uint64_t>(sb) + 2;
-    int64_t shift = static_cast<int64_t>(sb) - iexp0;
+    BigInt shift_bi = BigInt(static_cast<uint64_t>(sb)) - BigInt(iexp0);
     BigInt quot, rem;
-    if (shift >= 0) {
-        BigInt scaled_num = num << static_cast<uint64_t>(shift);
+    if (shift_bi.signum() >= 0) {
+        assert(shift_bi.fits_u64());
+        BigInt scaled_num = num << shift_bi.to_u64();
         mpz_tdiv_qr(quot.raw(), rem.raw(), scaled_num.raw(), den.raw());
     } else {
-        BigInt scaled_den = den << static_cast<uint64_t>(-shift);
+        BigInt neg_sh = -shift_bi;
+        assert(neg_sh.fits_u64());
+        BigInt scaled_den = den << neg_sh.to_u64();
         mpz_tdiv_qr(quot.raw(), rem.raw(), num.raw(), scaled_den.raw());
     }
     BigInt sig_val = quot << 1;
     if (!rem.is_zero()) {
-        sig_val = sig_val | BigInt::one();
+        mpz_setbit(sig_val.raw(), 0);
     }
 
     // Determine exact_format exponent bit-width so iexp_bi is a normal exponent.
@@ -747,34 +806,23 @@ std::optional<BigInt> FpValue::symfpu_to_bv(RoundingMode rm, uint32_t bv_width,
             // Check if any low sh bits are non-zero
             bool exact = (mpz_scan1(m.raw(), 0) >= static_cast<mp_bitcnt_t>(sh));
             if (exact) {
-                mag = q;
+                mag = std::move(q);
             } else {
                 bool half_bit = m.test_bit(sh - 1);
                 bool sticky = (sh > 1) && (mpz_scan1(m.raw(), 0) < static_cast<mp_bitcnt_t>(sh - 1));
                 bool round_up = false;
                 switch (rm) {
-                    case RoundingMode::RTZ:
-                        round_up = false;
-                        break;
-                    case RoundingMode::RTP:
-                        round_up = !neg;
-                        break;
-                    case RoundingMode::RTN:
-                        round_up = neg;
-                        break;
-                    case RoundingMode::RNA:
-                        round_up = half_bit;
-                        break;
-                    case RoundingMode::RNE:
-                        round_up = half_bit && (sticky || q.is_odd());
-                        break;
-                    default:
-                        break;
+                    case RoundingMode::RTZ: round_up = false; break;
+                    case RoundingMode::RTP: round_up = !neg; break;
+                    case RoundingMode::RTN: round_up = neg; break;
+                    case RoundingMode::RNA: round_up = half_bit; break;
+                    case RoundingMode::RNE: round_up = half_bit && (sticky || q.is_odd()); break;
+                    default: break;
                 }
-                mag = round_up ? (q + BigInt::one()) : q;
+                mag = round_up ? (q + BigInt::one()) : std::move(q);
             }
         }
-        z = neg ? -mag : mag;
+        z = neg ? -mag : std::move(mag);
     }
 
     if (is_signed) {
@@ -800,30 +848,12 @@ FpValue FpValue::from_rational(uint32_t eb, uint32_t sb, RoundingMode rm, const 
 #ifdef HELIX_HAS_MPFR
     if (can_use_mpfr(eb, sb)) {
         MpfrRangeGuard guard;
-        MpfrRangeGuard::set_format(eb, sb);
-        LocalMpfr res(sb);
-        mpq_t q;
-        mpq_init(q);
+        LocalMpq lq;
         BigInt num = r.numerator();
         BigInt den = r.denominator();
-        mpz_set(mpq_numref(q), num.raw());
-        mpz_set(mpq_denref(q), den.raw());
-        mpfr_rnd_t rm_m = rm_to_mpfr(rm);
-        int i = 0;
-        if (rm == RoundingMode::RNA) {
-            i = mpfr_round_nearest_away(mpfr_set_q, res.v, q);
-            if (mpfr_regular_p(res.v)) {
-                i = mpfr_round_nearest_away(mpfr_check_range, res.v, i);
-            }
-        } else {
-            i = mpfr_set_q(res.v, q, rm_m);
-            if (mpfr_regular_p(res.v)) {
-                i = mpfr_check_range(res.v, i, rm_m);
-            }
-        }
-        mpfr_subnormalize(res.v, i, rm_m);
-        mpq_clear(q);
-        return mpfr_to_fp(eb, sb, res.v);
+        mpz_set(mpq_numref(lq.q), num.raw());
+        mpz_set(mpq_denref(lq.q), den.raw());
+        return mpfr_eval_rounded(eb, sb, rm, /*check_range=*/true, mpfr_set_q, lq.q);
     }
 #endif
     return symfpu_from_rational(eb, sb, rm, r);
@@ -848,24 +878,7 @@ FpValue FpValue::from_fp(uint32_t target_eb, uint32_t target_sb, RoundingMode rm
         MpfrRangeGuard::set_full_range();
         LocalMpfr src_m(src.sb_);
         fp_to_mpfr(src, src_m.v);
-
-        MpfrRangeGuard::set_format(target_eb, target_sb);
-        LocalMpfr dst_m(target_sb);
-        mpfr_rnd_t rm_m = rm_to_mpfr(rm);
-        int i = 0;
-        if (rm == RoundingMode::RNA) {
-            i = mpfr_round_nearest_away(mpfr_set, dst_m.v, src_m.v);
-            if (mpfr_regular_p(dst_m.v)) {
-                i = mpfr_round_nearest_away(mpfr_check_range, dst_m.v, i);
-            }
-        } else {
-            i = mpfr_set(dst_m.v, src_m.v, rm_m);
-            if (mpfr_regular_p(dst_m.v)) {
-                i = mpfr_check_range(dst_m.v, i, rm_m);
-            }
-        }
-        mpfr_subnormalize(dst_m.v, i, rm_m);
-        return mpfr_to_fp(target_eb, target_sb, dst_m.v);
+        return mpfr_eval_rounded(target_eb, target_sb, rm, /*check_range=*/true, mpfr_set, src_m.v);
     }
 #endif
     return symfpu_from_fp(target_eb, target_sb, rm, src);
@@ -879,24 +892,9 @@ FpValue FpValue::from_sbv(uint32_t eb, uint32_t sb, RoundingMode rm,
         BigInt masked = mask_bits(bv, bv_width);
         BigInt signed_val = masked.test_bit(bv_width - 1)
                                 ? (masked - BigInt::pow2(bv_width))
-                                : masked;
-        MpfrRangeGuard guard(eb, sb);
-        LocalMpfr res(sb);
-        mpfr_rnd_t rm_m = rm_to_mpfr(rm);
-        int i = 0;
-        if (rm == RoundingMode::RNA) {
-            i = mpfr_round_nearest_away(mpfr_set_z, res.v, signed_val.raw());
-            if (mpfr_regular_p(res.v)) {
-                i = mpfr_round_nearest_away(mpfr_check_range, res.v, i);
-            }
-        } else {
-            i = mpfr_set_z(res.v, signed_val.raw(), rm_m);
-            if (mpfr_regular_p(res.v)) {
-                i = mpfr_check_range(res.v, i, rm_m);
-            }
-        }
-        mpfr_subnormalize(res.v, i, rm_m);
-        return mpfr_to_fp(eb, sb, res.v);
+                                : std::move(masked);
+        MpfrRangeGuard guard;
+        return mpfr_eval_rounded(eb, sb, rm, /*check_range=*/true, mpfr_set_z, signed_val.raw());
     }
 #endif
     return symfpu_from_sbv(eb, sb, rm, bv, bv_width);
@@ -908,23 +906,8 @@ FpValue FpValue::from_ubv(uint32_t eb, uint32_t sb, RoundingMode rm,
 #ifdef HELIX_HAS_MPFR
     if (can_use_mpfr(eb, sb)) {
         BigInt masked = mask_bits(bv, bv_width);
-        MpfrRangeGuard guard(eb, sb);
-        LocalMpfr res(sb);
-        mpfr_rnd_t rm_m = rm_to_mpfr(rm);
-        int i = 0;
-        if (rm == RoundingMode::RNA) {
-            i = mpfr_round_nearest_away(mpfr_set_z, res.v, masked.raw());
-            if (mpfr_regular_p(res.v)) {
-                i = mpfr_round_nearest_away(mpfr_check_range, res.v, i);
-            }
-        } else {
-            i = mpfr_set_z(res.v, masked.raw(), rm_m);
-            if (mpfr_regular_p(res.v)) {
-                i = mpfr_check_range(res.v, i, rm_m);
-            }
-        }
-        mpfr_subnormalize(res.v, i, rm_m);
-        return mpfr_to_fp(eb, sb, res.v);
+        MpfrRangeGuard guard;
+        return mpfr_eval_rounded(eb, sb, rm, /*check_range=*/true, mpfr_set_z, masked.raw());
     }
 #endif
     return symfpu_from_ubv(eb, sb, rm, bv, bv_width);
@@ -936,16 +919,10 @@ FpValue FpValue::fp_add(RoundingMode rm, const FpValue& o) const {
     if (can_use_mpfr(eb_, sb_)) {
         MpfrRangeGuard guard;
         MpfrRangeGuard::set_full_range();
-        LocalMpfr a(sb_), b(sb_), res(sb_);
+        LocalMpfr a(sb_), b(sb_);
         fp_to_mpfr(*this, a.v);
         fp_to_mpfr(o, b.v);
-        MpfrRangeGuard::set_format(eb_, sb_);
-        mpfr_rnd_t rm_m = rm_to_mpfr(rm);
-        int i = (rm == RoundingMode::RNA)
-                    ? mpfr_round_nearest_away(mpfr_add, res.v, a.v, b.v)
-                    : mpfr_add(res.v, a.v, b.v, rm_m);
-        mpfr_subnormalize(res.v, i, rm_m);
-        return mpfr_to_fp(eb_, sb_, res.v);
+        return mpfr_eval_rounded(eb_, sb_, rm, /*check_range=*/false, mpfr_add, a.v, b.v);
     }
 #endif
     return symfpu_add(rm, o);
@@ -957,16 +934,10 @@ FpValue FpValue::fp_mul(RoundingMode rm, const FpValue& o) const {
     if (can_use_mpfr(eb_, sb_)) {
         MpfrRangeGuard guard;
         MpfrRangeGuard::set_full_range();
-        LocalMpfr a(sb_), b(sb_), res(sb_);
+        LocalMpfr a(sb_), b(sb_);
         fp_to_mpfr(*this, a.v);
         fp_to_mpfr(o, b.v);
-        MpfrRangeGuard::set_format(eb_, sb_);
-        mpfr_rnd_t rm_m = rm_to_mpfr(rm);
-        int i = (rm == RoundingMode::RNA)
-                    ? mpfr_round_nearest_away(mpfr_mul, res.v, a.v, b.v)
-                    : mpfr_mul(res.v, a.v, b.v, rm_m);
-        mpfr_subnormalize(res.v, i, rm_m);
-        return mpfr_to_fp(eb_, sb_, res.v);
+        return mpfr_eval_rounded(eb_, sb_, rm, /*check_range=*/false, mpfr_mul, a.v, b.v);
     }
 #endif
     return symfpu_mul(rm, o);
@@ -978,16 +949,10 @@ FpValue FpValue::fp_div(RoundingMode rm, const FpValue& o) const {
     if (can_use_mpfr(eb_, sb_)) {
         MpfrRangeGuard guard;
         MpfrRangeGuard::set_full_range();
-        LocalMpfr a(sb_), b(sb_), res(sb_);
+        LocalMpfr a(sb_), b(sb_);
         fp_to_mpfr(*this, a.v);
         fp_to_mpfr(o, b.v);
-        MpfrRangeGuard::set_format(eb_, sb_);
-        mpfr_rnd_t rm_m = rm_to_mpfr(rm);
-        int i = (rm == RoundingMode::RNA)
-                    ? mpfr_round_nearest_away(mpfr_div, res.v, a.v, b.v)
-                    : mpfr_div(res.v, a.v, b.v, rm_m);
-        mpfr_subnormalize(res.v, i, rm_m);
-        return mpfr_to_fp(eb_, sb_, res.v);
+        return mpfr_eval_rounded(eb_, sb_, rm, /*check_range=*/false, mpfr_div, a.v, b.v);
     }
 #endif
     return symfpu_div(rm, o);
@@ -999,17 +964,11 @@ FpValue FpValue::fp_fma(RoundingMode rm, const FpValue& b_fp, const FpValue& c_f
     if (can_use_mpfr(eb_, sb_)) {
         MpfrRangeGuard guard;
         MpfrRangeGuard::set_full_range();
-        LocalMpfr a(sb_), b(sb_), c(sb_), res(sb_);
+        LocalMpfr a(sb_), b(sb_), c(sb_);
         fp_to_mpfr(*this, a.v);
         fp_to_mpfr(b_fp, b.v);
         fp_to_mpfr(c_fp, c.v);
-        MpfrRangeGuard::set_format(eb_, sb_);
-        mpfr_rnd_t rm_m = rm_to_mpfr(rm);
-        int i = (rm == RoundingMode::RNA)
-                    ? mpfr_round_nearest_away(mpfr_fma, res.v, a.v, b.v, c.v)
-                    : mpfr_fma(res.v, a.v, b.v, c.v, rm_m);
-        mpfr_subnormalize(res.v, i, rm_m);
-        return mpfr_to_fp(eb_, sb_, res.v);
+        return mpfr_eval_rounded(eb_, sb_, rm, /*check_range=*/false, mpfr_fma, a.v, b.v, c.v);
     }
 #endif
     return symfpu_fma(rm, b_fp, c_fp);
@@ -1020,15 +979,9 @@ FpValue FpValue::fp_sqrt(RoundingMode rm) const {
     if (can_use_mpfr(eb_, sb_)) {
         MpfrRangeGuard guard;
         MpfrRangeGuard::set_full_range();
-        LocalMpfr a(sb_), res(sb_);
+        LocalMpfr a(sb_);
         fp_to_mpfr(*this, a.v);
-        MpfrRangeGuard::set_format(eb_, sb_);
-        mpfr_rnd_t rm_m = rm_to_mpfr(rm);
-        int i = (rm == RoundingMode::RNA)
-                    ? mpfr_round_nearest_away(mpfr_sqrt, res.v, a.v)
-                    : mpfr_sqrt(res.v, a.v, rm_m);
-        mpfr_subnormalize(res.v, i, rm_m);
-        return mpfr_to_fp(eb_, sb_, res.v);
+        return mpfr_eval_rounded(eb_, sb_, rm, /*check_range=*/false, mpfr_sqrt, a.v);
     }
 #endif
     return symfpu_sqrt(rm);
@@ -1042,12 +995,10 @@ FpValue FpValue::fp_rti(RoundingMode rm) const {
         LocalMpfr a(sb_), res(sb_);
         fp_to_mpfr(*this, a.v);
         MpfrRangeGuard::set_format(eb_, sb_);
-        mpfr_rnd_t rm_m = rm_to_mpfr(rm);
         int i = (rm == RoundingMode::RNA)
                     ? mpfr_round(res.v, a.v)
-                    : mpfr_rint(res.v, a.v, rm_m);
-        mpfr_subnormalize(res.v, i, rm_m);
-        return mpfr_to_fp(eb_, sb_, res.v);
+                    : mpfr_rint(res.v, a.v, rm_to_mpfr(rm));
+        return mpfr_finish_and_pack(eb_, sb_, rm, res.v, i, /*check_range=*/false);
     }
 #endif
     return symfpu_rti(rm);
@@ -1064,8 +1015,7 @@ FpValue FpValue::fp_rem(const FpValue& o) const {
         fp_to_mpfr(o, b.v);
         MpfrRangeGuard::set_format(eb_, sb_);
         int i = mpfr_remainder(res.v, a.v, b.v, MPFR_RNDN);
-        mpfr_subnormalize(res.v, i, MPFR_RNDN);
-        return mpfr_to_fp(eb_, sb_, res.v);
+        return mpfr_finish_and_pack(eb_, sb_, RoundingMode::RNE, res.v, i, /*check_range=*/false);
     }
 #endif
     return symfpu_rem(o);
