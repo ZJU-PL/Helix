@@ -6,6 +6,7 @@
 #include "chc/chc_bv_encoding.hpp"
 #include "chc/chc_cegar.hpp"
 #include "chc/chc_clause.hpp"
+#include "chc/chc_global_guide.hpp"
 #include "chc/chc_parser.hpp"
 #include "chc/chc_pred_store.hpp"
 #include "chc/chc_preprocessor.hpp"
@@ -3263,6 +3264,413 @@ void test_bit_ic3_native_engine() {
     ++g_passed;
 }
 
+// =========================================================================
+// GSpacer Global Guidance Tests (Anti-Unification, ConvexClosure, Subsume, Conjecture)
+// =========================================================================
+
+void test_gspacer_anti_unification_and_clustering() {
+    Theory th;
+    th.set_logic(Logics::all_logic());
+
+    TermVariable* x = th.create_term_variable("x", th.int_sort());
+    TermVariable* y = th.create_term_variable("y", th.int_sort());
+    TermVariable* g = th.create_term_variable("g", th.bool_sort());
+    TermVariable* rx = th.create_term_variable("rx", th.real_sort());
+    TermVariable* ry = th.create_term_variable("ry", th.real_sort());
+
+    Sort* i2[2] = {th.int_sort(), th.int_sort()};
+    Sort* r2[2] = {th.real_sort(), th.real_sort()};
+    FunctionSymbol* leq_i = th.get_function("<=", i2);
+    FunctionSymbol* lt_i = th.get_function("<", i2);
+    FunctionSymbol* lt_r = th.get_function("<", r2);
+    FunctionSymbol* leq_r = th.get_function("<=", r2);
+    FunctionSymbol* add_i = th.get_function("+", i2);
+    FunctionSymbol* mul_i = th.get_function("*", i2);
+
+    // 1. Structural anti-unification of guarded linear Int clauses:
+    //    (or g (<= (+ x (* 2 y)) 10)) vs (or g (<= (+ x (* 2 y)) 20))
+    {
+        Term* lhs = th.term(add_i, x, th.term(mul_i, th.numeral(2, th.int_sort()), y));
+        Term* c1 = th.mk_or(g, th.term(leq_i, lhs, th.numeral(10, th.int_sort())));
+        Term* c2 = th.mk_or(g, th.term(leq_i, lhs, th.numeral(20, th.int_sort())));
+        AntiUnifyResult au = anti_unify_terms(th, c1, c2);
+        CHECK(au.ok);
+        CHECK(au.placeholders.size() == 1);
+        CHECK(au.subst_a.size() == 1 && au.subst_a[0] == Rational::value_of(10));
+        CHECK(au.subst_b.size() == 1 && au.subst_b[0] == Rational::value_of(20));
+
+        // Shared differing constant pair reuses the same placeholder variable
+        Term* d1 = th.mk_and(th.term(leq_i, x, th.numeral(5, th.int_sort())),
+                             th.term(leq_i, y, th.numeral(5, th.int_sort())));
+        Term* d2 = th.mk_and(th.term(leq_i, x, th.numeral(7, th.int_sort())),
+                             th.term(leq_i, y, th.numeral(7, th.int_sort())));
+        AntiUnifyResult au_shared = anti_unify_terms(th, d1, d2);
+        CHECK(au_shared.ok);
+        CHECK(au_shared.placeholders.size() == 1);
+
+        // Structurally incompatible clauses must fail anti-unification
+        Term* bad = th.mk_and(g, th.term(leq_i, lhs, th.numeral(20, th.int_sort())));
+        AntiUnifyResult au_bad = anti_unify_terms(th, c1, bad);
+        CHECK(!au_bad.ok);
+    }
+
+    // 2. Structural anti-unification over Real rational constants (1/2 vs 1/4)
+    {
+        Term* r1 = th.mk_or(g, th.term(leq_r, rx, th.constant(Rational::value_of(1, 2), th.real_sort())));
+        Term* r2t = th.mk_or(g, th.term(leq_r, rx, th.constant(Rational::value_of(1, 4), th.real_sort())));
+        AntiUnifyResult au = anti_unify_terms(th, r1, r2t);
+        CHECK(au.ok);
+        CHECK(au.placeholders.size() == 1);
+        CHECK(au.subst_a[0] == Rational::value_of(1, 2));
+        CHECK(au.subst_b[0] == Rational::value_of(1, 4));
+    }
+
+    // 3. Canonical decomposition: Int strict tightening, Real strict `<`, duplicate-LHS tightening,
+    //    and static contradiction detection
+    {
+        // `2*x < 4` over Int => `x <= 1`; duplicate `x <= 5` is subsumed by `x <= 1`
+        Term* two_x = th.term(mul_i, th.numeral(2, th.int_sort()), x);
+        std::vector<Term*> lits{
+            th.term(lt_i, two_x, th.numeral(4, th.int_sort())),
+            th.term(leq_i, x, th.numeral(5, th.int_sort())),
+        };
+        std::vector<NormAtom> atoms;
+        CHECK(decompose_cube_atoms(lits, atoms));
+        CHECK(atoms.size() == 1);
+        CHECK(atoms[0].kind == GuideAtomKind::LinLeq);
+        CHECK(atoms[0].is_int);
+        CHECK(atoms[0].rhs == Rational::one());
+
+        // Real strict inequality `<` preserved as LinLt with exact rational RHS
+        std::vector<Term*> rlits{
+            th.term(lt_r, rx, th.constant(Rational::value_of(3, 4), th.real_sort())),
+            th.term(lt_r, ry, th.constant(Rational::value_of(1, 2), th.real_sort())),
+        };
+        std::vector<NormAtom> ratoms;
+        CHECK(decompose_cube_atoms(rlits, ratoms));
+        CHECK(ratoms.size() == 2);
+        CHECK(ratoms[0].kind == GuideAtomKind::LinLt && !ratoms[0].is_int);
+        CHECK(ratoms[1].kind == GuideAtomKind::LinLt && !ratoms[1].is_int);
+
+        // Static contradiction: `2*x = 1` over Int
+        std::vector<Term*> bad_eq{th.mk_eq(two_x, th.numeral(1, th.int_sort()))};
+        std::vector<NormAtom> bad_atoms;
+        CHECK(!decompose_cube_atoms(bad_eq, bad_atoms));
+
+        // Static contradiction: `x = 1 /\ x = 2`
+        std::vector<Term*> bad_eq2{
+            th.mk_eq(x, th.numeral(1, th.int_sort())),
+            th.mk_eq(x, th.numeral(2, th.int_sort())),
+        };
+        CHECK(!decompose_cube_atoms(bad_eq2, bad_atoms));
+    }
+
+    std::cout << "[PASS] test_gspacer_anti_unification_and_clustering\n";
+    ++g_passed;
+}
+
+void test_gspacer_convex_closure_and_subsume() {
+    // 1. Exact rational RREF affine hull on 1D collinear points in Q^3
+    {
+        std::vector<std::vector<Rational>> pts = {
+            {Rational::value_of(-1001), Rational::value_of(2000), Rational::value_of(5)},
+            {Rational::value_of(-1000), Rational::value_of(1998), Rational::value_of(5)},
+            {Rational::value_of(-999), Rational::value_of(1996), Rational::value_of(5)},
+        };
+        ConvexClosureResult cc = ConvexClosure::compute(pts);
+        CHECK(cc.valid);
+        CHECK(cc.dim == 3);
+        CHECK(cc.affine_dim == 1);
+        CHECK(cc.affine_eqs.size() == 2);
+        CHECK(cc.param_ray_cones.size() == 1);
+        // Verify every input point satisfies every discovered affine equality exactly!
+        for (const auto& eq : cc.affine_eqs) {
+            for (const auto& p : pts) {
+                Rational lhs = Rational::zero();
+                for (size_t j = 0; j < 3; ++j) lhs = lhs.add(eq.coeffs[j].mul(p[j]));
+                CHECK(lhs == eq.rhs);
+            }
+        }
+    }
+
+    // 2. Exact 2D planar affine hull + 2D convex hull + ray-filtered polyhedral cone in Q^3
+    {
+        // Points on plane v_0 + v_1 - v_2 = -1: (0,0,1), (1,0,2), (1,1,3), (2,1,4), (2,2,5)
+        std::vector<std::vector<Rational>> pts = {
+            {Rational::value_of(0), Rational::value_of(0), Rational::value_of(1)},
+            {Rational::value_of(1), Rational::value_of(0), Rational::value_of(2)},
+            {Rational::value_of(1), Rational::value_of(1), Rational::value_of(3)},
+            {Rational::value_of(2), Rational::value_of(1), Rational::value_of(4)},
+            {Rational::value_of(2), Rational::value_of(2), Rational::value_of(5)},
+        };
+        ConvexClosureResult cc = ConvexClosure::compute(pts);
+        CHECK(cc.valid);
+        CHECK(cc.affine_dim == 2);
+        CHECK(cc.affine_eqs.size() == 1);
+        for (const auto& p : pts) {
+            Rational val = cc.affine_eqs[0].coeffs[0].mul(p[0])
+                               .add(cc.affine_eqs[0].coeffs[1].mul(p[1]))
+                               .add(cc.affine_eqs[0].coeffs[2].mul(p[2]));
+            CHECK(val == cc.affine_eqs[0].rhs);
+        }
+        // 2D hull has bounding facets and ray cone filters out the advancing front walls!
+        CHECK(cc.param_hull_ineqs.size() >= 4);
+        CHECK(!cc.param_ray_cones.empty());
+        CHECK(cc.param_ray_cones[0].size() < cc.param_hull_ineqs.size());
+    }
+
+    // 3. Exact non-integer LRA rational affine hull: (1/2, 3/4), (1/4, 7/8), (1/8, 15/16)
+    //    Exact affine equality: v_0 + 2*v_1 = 2
+    {
+        std::vector<std::vector<Rational>> pts = {
+            {Rational::value_of(1, 2), Rational::value_of(3, 4)},
+            {Rational::value_of(1, 4), Rational::value_of(7, 8)},
+            {Rational::value_of(1, 8), Rational::value_of(15, 16)},
+        };
+        ConvexClosureResult cc = ConvexClosure::compute(pts);
+        CHECK(cc.valid);
+        CHECK(cc.affine_dim == 1);
+        CHECK(cc.affine_eqs.size() == 1);
+        CHECK(cc.affine_eqs[0].coeffs[0] == Rational::one());
+        CHECK(cc.affine_eqs[0].coeffs[1] == Rational::two());
+        CHECK(cc.affine_eqs[0].rhs == Rational::two());
+    }
+
+    // 4. End-to-end ChcGlobalGuide cluster -> Subsume (LIA opposite-drift, LRA zero-limit,
+    //    and coefficient-varying SupportCluster)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int) Bool)
+            (declare-fun RInv (Real Real) Bool)
+            (assert (Inv 0 5000))
+            (assert (RInv 0.0 1.0))
+            (assert (forall ((x Int) (y Int)) (=> (and (Inv x y) (< x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        ChcGlobalGuide guide(prob);
+        uint32_t inv_id = 0;
+        uint32_t rinv_id = 1;
+        for (const RelSym& r : prob.rels) {
+            if (r.name == "Inv") inv_id = r.id;
+            if (r.name == "RInv") rinv_id = r.id;
+        }
+        TermVariable* x = prob.rels[inv_id].canonical_params[0];
+        TermVariable* y = prob.rels[inv_id].canonical_params[1];
+        Sort* i2[2] = {th.int_sort(), th.int_sort()};
+        FunctionSymbol* leq_i = th.get_function("<=", i2);
+        FunctionSymbol* geq_i = th.get_function(">=", i2);
+        FunctionSymbol* add_i = th.get_function("+", i2);
+        FunctionSymbol* mul_i = th.get_function("*", i2);
+
+        // 4a. Opposite-drift cluster: (x <= 5001 /\ y >= 5002), (x <= 5002 /\ y >= 5003), (x <= 5003 /\ y >= 5004)
+        std::vector<GuidanceCandidate> cands;
+        for (int64_t k = 5001; k <= 5003; ++k) {
+            std::vector<Term*> cube{
+                th.term(leq_i, x, th.numeral(k, th.int_sort())),
+                th.term(geq_i, y, th.numeral(k + 1, th.int_sort())),
+            };
+            cands.clear();
+            guide.observe_lemma(inv_id, static_cast<uint32_t>(k - 5000), cube, cube, {}, cands);
+        }
+        CHECK(!cands.empty());
+        bool found_affine_diff = false;
+        for (const auto& c : cands) {
+            if (std::string(c.origin_tag) == "subsume-affine") {
+                // Must eliminate parameter and produce `x - y <= -1` (single relational lit!)
+                CHECK(c.cube_lits.size() == 1);
+                found_affine_diff = true;
+            }
+        }
+        CHECK(found_affine_diff);
+
+        // 4b. LRA shrinking-to-zero drift: (rx - ry > 1/2), (rx - ry > 1/4), (rx - ry > 1/8)
+        TermVariable* rx = prob.rels[rinv_id].canonical_params[0];
+        TermVariable* ry = prob.rels[rinv_id].canonical_params[1];
+        Sort* r2[2] = {th.real_sort(), th.real_sort()};
+        FunctionSymbol* gt_r = th.get_function(">", r2);
+        FunctionSymbol* sub_r = th.get_function("-", r2);
+        Term* diff_r = th.term(sub_r, rx, ry);
+        std::vector<GuidanceCandidate> rcands;
+        for (int64_t den : {2, 4, 8}) {
+            std::vector<Term*> rcube{
+                th.term(gt_r, diff_r, th.constant(Rational::value_of(1, den), th.real_sort())),
+            };
+            rcands.clear();
+            guide.observe_lemma(rinv_id, 1, rcube, rcube, {}, rcands);
+        }
+        bool found_zero_limit = false;
+        for (const auto& c : rcands) {
+            if (std::string(c.origin_tag) == "subsume-zero-limit") found_zero_limit = true;
+        }
+        CHECK(found_zero_limit);
+
+        // 4c. Coefficient-varying SupportCluster: x + y <= 10, x + 2*y <= 15, x + 3*y <= 20 => y <= 5
+        std::vector<GuidanceCandidate> scands;
+        for (int64_t k = 1; k <= 3; ++k) {
+            Term* lhs = th.term(add_i, x, th.term(mul_i, th.numeral(k, th.int_sort()), y));
+            std::vector<Term*> scube{
+                th.term(leq_i, lhs, th.numeral(5 + 5 * k, th.int_sort())),
+            };
+            scands.clear();
+            guide.observe_lemma(inv_id, static_cast<uint32_t>(k), scube, scube, {}, scands);
+        }
+        bool found_support_ray = false;
+        for (const auto& c : scands) {
+            if (std::string(c.origin_tag) == "support-ray-alone") found_support_ray = true;
+        }
+        CHECK(found_support_ray);
+    }
+
+    std::cout << "[PASS] test_gspacer_convex_closure_and_subsume\n";
+    ++g_passed;
+}
+
+void test_gspacer_spacer_ablation_lia_lra_and_soundness() {
+    auto solve_with_cfg = [](const std::string& smt2, bool use_gg, LBool expected, const std::string& label) {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, smt2, ok, err);
+        CHECK_MSG(ok, label + " parse: " + err);
+        SpacerConfig sc;
+        sc.use_global_guidance = use_gg;
+        sc.max_level = 32;
+        sc.max_pobs = 2000;
+        TimeoutHandler tmo;
+        tmo.set_timeout_ms(3000);
+        SpacerResult r = ChcSpacer::solve(prob, sc, &tmo);
+        CHECK_MSG(r.status == expected,
+                  label + " (gg=" + std::string(use_gg ? "on" : "off") + ") expected " +
+                      std::string(lbool_to_string(expected)) + " got " +
+                      std::string(lbool_to_string(r.status)) + " [" + r.reason_unknown + "]");
+        std::string verr;
+        if (expected == LBool::SAT) {
+            CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), label + " verify: " + verr);
+        } else if (expected == LBool::UNSAT) {
+            CHECK_MSG(ChcVerifier::verify_counterexample(prob, r.cex, verr), label + " cex: " + verr);
+        }
+    };
+
+    // 1. Multi-phase loop (s_split_01 pattern): ablation off => UNKNOWN, on => SAT!
+    const std::string multi_phase_smt = R"(
+        (set-logic HORN)
+        (declare-fun inv (Int Int) Bool)
+        (declare-fun fail () Bool)
+        (assert (forall ((a Int) (b Int)) (=> (and (= a 0) (= b 5000)) (inv a b))))
+        (assert (forall ((a Int) (b Int) (c Int) (d Int))
+            (=> (and (inv a b) (= c (+ a 1)) (= d (ite (>= a 5000) (+ b 1) b))) (inv c d))))
+        (assert (forall ((a Int) (b Int))
+            (=> (and (inv a b) (= a 10000) (not (= a b))) fail)))
+        (assert (=> fail false))
+    )";
+    solve_with_cfg(multi_phase_smt, /*use_gg=*/false, LBool::UNKNOWN, "gspacer_multi_phase_ablation_off");
+    solve_with_cfg(multi_phase_smt, /*use_gg=*/true, LBool::SAT, "gspacer_multi_phase_ablation_on");
+
+    // 2. Coupled-slope loop (s_mutants_05 pattern): ablation off => UNKNOWN, on => SAT!
+    const std::string coupled_slope_smt = R"(
+        (set-logic HORN)
+        (declare-fun itp (Int Int) Bool)
+        (assert (forall ((a Int) (b Int)) (=> (and (= a 0) (> b a)) (itp a b))))
+        (assert (forall ((a Int) (b Int) (c Int) (d Int))
+            (=> (and (itp a b) (= c (+ a 1)) (= d (+ b 2))) (itp c d))))
+        (assert (forall ((a Int) (b Int)) (=> (and (itp a b) (> a 1000) (<= b 2000)) false)))
+    )";
+    solve_with_cfg(coupled_slope_smt, /*use_gg=*/false, LBool::UNKNOWN, "gspacer_coupled_slope_off");
+    solve_with_cfg(coupled_slope_smt, /*use_gg=*/true, LBool::SAT, "gspacer_coupled_slope_on");
+
+    // 3. Multi-relation 3-phase sequential loop (FUN -> SAD -> WEE):
+    //    preprocessed + ChcSpacer ablation off => UNKNOWN, on => SAT (back-translated & verified)!
+    const std::string three_phase_smt = R"(
+        (set-logic HORN)
+        (declare-fun FUN (Int Int Int) Bool)
+        (declare-fun SAD (Int Int Int) Bool)
+        (declare-fun WEE (Int Int Int) Bool)
+        (assert (forall ((a Int) (b Int) (c Int)) (=> (and (= a 0) (= b 0) (> c 0)) (FUN a b c))))
+        (assert (forall ((a Int) (b Int) (c Int) (d Int) (e Int))
+            (=> (and (FUN a b e) (< b e) (= c (+ a 1)) (= d (+ b 1))) (FUN c d e))))
+        (assert (forall ((a Int) (b Int) (e Int))
+            (=> (and (FUN a b e) (>= b e)) (SAD a 0 e))))
+        (assert (forall ((a Int) (b Int) (c Int) (d Int) (e Int))
+            (=> (and (SAD a b e) (< b e) (= c (+ a 1)) (= d (+ b 1))) (SAD c d e))))
+        (assert (forall ((a Int) (b Int) (e Int))
+            (=> (and (SAD a b e) (>= b e)) (WEE a 0 e))))
+        (assert (forall ((a Int) (b Int) (c Int) (d Int) (e Int))
+            (=> (and (WEE a b e) (< b e) (= c (+ a 1)) (= d (+ b 1))) (WEE c d e))))
+        (assert (forall ((a Int) (b Int) (c Int))
+            (=> (and (WEE a b c) (< a (* 3 c)) (>= b c)) false)))
+    )";
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, three_phase_smt, ok, err);
+        CHECK_MSG(ok, err);
+        PreprocResult pr = ChcPreprocessor::run(prob);
+        CHECK(!pr.solved_trivially_sat && !pr.solved_trivially_unsat && pr.problem != nullptr);
+
+        SpacerConfig sc_on;
+        sc_on.use_global_guidance = true;
+        sc_on.max_level = 32;
+        sc_on.max_pobs = 2000;
+        TimeoutHandler tmo;
+        tmo.set_timeout_ms(3000);
+        SpacerResult r_on = ChcSpacer::solve(*pr.problem, sc_on, &tmo);
+        CHECK_MSG(r_on.status == LBool::SAT, "gspacer_three_phase_chain: " + r_on.reason_unknown);
+        ChcSolution orig_sol = pr.back_translators.translate_solution(th, std::move(r_on.solution));
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, orig_sol, verr), verr);
+    }
+
+    // 4. LRA-Lin rational-coefficient multi-phase loop (fractional step 1/2, threshold 500.0):
+    //    ablation off => UNKNOWN, on => SAT!
+    const std::string lra_multi_phase_smt = R"(
+        (set-logic HORN)
+        (declare-fun rinv (Real Real) Bool)
+        (assert (forall ((x Real) (y Real)) (=> (and (= x 0.0) (= y 500.5)) (rinv x y))))
+        (assert (forall ((x Real) (y Real) (nx Real) (ny Real))
+            (=> (and (rinv x y) (= nx (+ x 0.5)) (= ny (ite (>= x 500.0) (+ y 0.5) y)))
+                (rinv nx ny))))
+        (assert (forall ((x Real) (y Real))
+            (=> (and (rinv x y) (= x 1000.5) (or (< y x) (> y (+ x 0.5)))) false)))
+    )";
+    solve_with_cfg(lra_multi_phase_smt, /*use_gg=*/false, LBool::UNKNOWN, "gspacer_lra_multi_phase_off");
+    solve_with_cfg(lra_multi_phase_smt, /*use_gg=*/true, LBool::SAT, "gspacer_lra_multi_phase_on");
+
+    // 5. LRA-Lin rational averaging with strict `<` / `>` (x' = (x + y)/2, y' = y)
+    const std::string lra_avg_smt = R"(
+        (set-logic HORN)
+        (declare-fun avg (Real Real) Bool)
+        (assert (forall ((x Real) (y Real)) (=> (and (< x y) (= y 10.0)) (avg x y))))
+        (assert (forall ((x Real) (y Real) (nx Real))
+            (=> (and (avg x y) (= nx (* 0.5 (+ x y)))) (avg nx y))))
+        (assert (forall ((x Real) (y Real)) (=> (and (avg x y) (> x y)) false)))
+    )";
+    solve_with_cfg(lra_avg_smt, /*use_gg=*/true, LBool::SAT, "gspacer_lra_rational_averaging");
+
+    // 6. Soundness on UNSAT benchmark with Global Guidance active (may-POBs never hide or forge CEX)
+    const std::string unsat_loop_smt = R"(
+        (set-logic HORN)
+        (declare-fun bad (Int Int) Bool)
+        (assert (bad 0 0))
+        (assert (forall ((x Int) (y Int))
+            (=> (and (bad x y) (< x 6)) (bad (+ x 1) (+ y 2)))))
+        (assert (forall ((x Int) (y Int))
+            (=> (and (bad x y) (= x 6) (= y 12)) false)))
+    )";
+    solve_with_cfg(unsat_loop_smt, /*use_gg=*/true, LBool::UNSAT, "gspacer_unsat_soundness");
+
+    std::cout << "[PASS] test_gspacer_spacer_ablation_lia_lra_and_soundness\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -3294,6 +3702,10 @@ int run_chc_tests() {
     test_quant_array_verifier_and_quic3_engine();
     // Native Bit-Level IC3/PDR tests
     test_bit_ic3_native_engine();
+    // GSpacer Global Guidance tests
+    test_gspacer_anti_unification_and_clustering();
+    test_gspacer_convex_closure_and_subsume();
+    test_gspacer_spacer_ablation_lia_lra_and_soundness();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }

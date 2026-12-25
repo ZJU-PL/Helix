@@ -18,6 +18,10 @@ struct SpacerConfig {
     bool use_ctg = true;
     uint32_t max_ctg_depth = 2;
     bool use_drift_widening = true;
+    bool use_global_guidance = true;
+    uint32_t gg_cluster_threshold = 3;
+    uint32_t gg_max_clusters_per_rel = 64;
+    uint32_t gg_max_may_pobs = 48;
     bool use_karr_invariants = true;
     std::string sat_solver = "auto";
     // Optional pre-seeded cover lemmas (rel_id -> list of lemmas over canonical_params)

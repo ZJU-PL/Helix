@@ -94,6 +94,7 @@ add_library(helix_core STATIC
     chc/chc_bv_encoding.cpp
     chc/chc_bit_ic3.cpp
     chc/chc_prop_solver.cpp
+    chc/chc_global_guide.cpp
     chc/chc_spacer.cpp
     chc/chc_quant_array.cpp
     chc/chc_solver.cpp
