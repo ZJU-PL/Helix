@@ -1784,7 +1784,14 @@ Literal DPLLEngine::pick_branch_literal() {
         if (idx >= 0 && static_cast<size_t>(idx) < atoms_.size()) {
             DPLLAtom* a = atoms_[static_cast<size_t>(idx)];
             if (a->index_in_engine >= 0 && a->is_undecided()) {
-                return Literal(a, a->preferred_sign);
+                Literal chosen(a, a->preferred_sign);
+                if (theory_aware_branching_) {
+                    for (ITheory* th : theories_) {
+                        Literal p = th->select_polarity(chosen);
+                        if (!p.is_null() && p.get_atom() == a) chosen = p;
+                    }
+                }
+                return chosen;
             }
         }
     }

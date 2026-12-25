@@ -21,6 +21,9 @@ public:
     virtual Literal get_propagated_literal() { return Literal(); }
     virtual Clause* get_unit_clause(Literal /*lit*/) { return nullptr; }
     virtual Literal get_suggestion() { return Literal(); }
+    // Optional theory-guided polarity choice for a VSIDS-selected branch literal.
+    // Must return either `lit` or `lit.negate()`.
+    virtual Literal select_polarity(Literal lit) { return lit; }
     virtual int check_completeness() { return 0; } // DPLLEngine::COMPLETE
     virtual void print_statistics(LogProxy&) {}
     virtual void dump_model(LogProxy&) {}

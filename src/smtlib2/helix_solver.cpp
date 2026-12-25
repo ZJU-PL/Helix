@@ -120,6 +120,7 @@ void HelixSolver::init_engine() {
     engine_->set_check_type(static_cast<uint8_t>(options_.check_type()));
     engine_->set_simplify_check_type(static_cast<uint8_t>(options_.simplify_check_type()));
     engine_->set_partial_restarts(options_.partial_restarts());
+    engine_->set_theory_aware_branching(options_.theory_aware_branching());
     quant_->set_unknown_term_dawgs(options_.unknown_term_dawgs());
     quant_->set_propagate_unknown_terms(options_.propagate_unknown_terms());
     quant_->set_propagate_unknown_aux(options_.propagate_unknown_aux());
@@ -320,6 +321,8 @@ void HelixSolver::set_option(std::string_view opt, const OptionValue& value) {
         engine_->set_simplify_check_type(static_cast<uint8_t>(options_.simplify_check_type()));
     } else if (opt == ":partial-restarts" && engine_) {
         engine_->set_partial_restarts(options_.partial_restarts());
+    } else if (opt == ":theory-aware-branching" && engine_) {
+        engine_->set_theory_aware_branching(options_.theory_aware_branching());
     } else if (opt == ":ite-flattening" && clausifier_) {
         clausifier_->set_ite_flattening(options_.ite_flattening());
     } else if (opt == ":la-diophantine" && linar_) {
@@ -933,6 +936,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         dl_solver_->set_resource_limit(options_.resource_limit() > 0
                                            ? static_cast<uint64_t>(options_.resource_limit())
                                            : 0ULL);
+        dl_solver_->set_theory_aware_branching(options_.theory_aware_branching());
         bool is_int_dl = (theory_.logic().name() == "QF_IDL");
         bool track_assumps = options_.produce_unsat_assumptions();
         dl::DlResult dlr;

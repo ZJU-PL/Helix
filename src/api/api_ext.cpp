@@ -272,6 +272,7 @@ const OptionDoc kSolverOptions[] = {
     {":sat-solver", "SAT backend (auto, cadical, kissat, cms)"},
     {":sat-profile", "SAT backend tuning profile"},
     {":partial-restarts", "enable partial restarts in the CDCL(T) engine"},
+    {":theory-aware-branching", "use theory-guided branch polarity (Simplex / DiffLogic)"},
     {":core-preproc", "enable core preprocessing (factoring, variable elimination)"},
     {":ite-flattening", "flatten nested if-then-else terms"},
     {":symmetry-breaking", "add symmetry-breaking clauses during preprocessing"},

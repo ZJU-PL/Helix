@@ -57,6 +57,8 @@ public:
     uint8_t simplify_check_type() const noexcept { return simplify_check_type_; }
     void set_partial_restarts(bool enabled) noexcept { partial_restarts_ = enabled; }
     bool partial_restarts() const noexcept { return partial_restarts_; }
+    void set_theory_aware_branching(bool enabled) noexcept { theory_aware_branching_ = enabled; }
+    bool theory_aware_branching() const noexcept { return theory_aware_branching_; }
     std::vector<std::string> get_unsat_core_names() const;
     using OnClauseCallback = std::function<void(std::span<const Literal>, std::span<const uint32_t>)>;
     void set_on_clause_callback(OnClauseCallback cb) { on_clause_cb_ = std::move(cb); }
@@ -300,6 +302,7 @@ private:
 
     // Restarts & GC
     bool partial_restarts_ = true;
+    bool theory_aware_branching_ = false;
     uint32_t restart_idx_ = 1;
     uint64_t next_restart_ = RESTART_FACTOR;
     uint64_t max_learnts_ = 2000;

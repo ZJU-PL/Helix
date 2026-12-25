@@ -205,6 +205,7 @@ public:
     Literal get_propagated_literal() override;
     Clause* get_unit_clause(Literal lit) override;
     Literal get_suggestion() override;
+    Literal select_polarity(Literal lit) override;
     int check_completeness() override {
         return (nl_.has_constraints() && !nl_.all_satisfied())
             ? DPLLEngine::INCOMPLETE_THEORY

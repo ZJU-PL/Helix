@@ -3550,6 +3550,24 @@ Literal LinArSolve::get_suggestion() {
     return Literal();
 }
 
+Literal LinArSolve::select_polarity(Literal lit) {
+    if (simplex_dirty_ || !oob_rows_.empty()) return lit;
+    DPLLAtom* base = lit.get_atom();
+    if (base->kind() == AtomKind::BoundConstraint) {
+        auto* bc = static_cast<BoundConstraint*>(base);
+        const LinVar* v = bc->var();
+        return (v->value.compare_to(bc->bound()) <= 0) ? bc->get_pos_lit() : bc->get_neg_lit();
+    }
+    if (base->kind() == AtomKind::LAEquality) {
+        auto* eq = static_cast<LAEquality*>(base);
+        const LinVar* v = eq->var();
+        return (v->value.eps().is_zero() && v->value.real() == eq->value())
+            ? eq->get_pos_lit()
+            : eq->get_neg_lit();
+    }
+    return lit;
+}
+
 void LinArSolve::increased_decide_level(int) {}
 void LinArSolve::decreased_decide_level(int) {}
 

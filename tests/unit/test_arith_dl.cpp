@@ -622,6 +622,138 @@ static void test_diff_logic_yices_parity() {
     ++g_passed;
 }
 
+static void test_theory_aware_branching_option() {
+    // 0. :theory-aware-branching defaults to false and can be queried / toggled.
+    const std::string opt_default = R"(
+        (set-logic QF_LIA)
+        (get-option :theory-aware-branching)
+        (set-option :theory-aware-branching true)
+        (get-option :theory-aware-branching)
+        (set-option :theory-aware-branching false)
+        (get-option :theory-aware-branching)
+    )";
+    CHECK(trim(run_smt2(opt_default)) == "false\ntrue\nfalse");
+
+    // 1. LIA fractional relaxation patchable without B&B (2x + y = 5, 3y + 2z = 11, 0 <= x,y,z <= 5),
+    //    plus active disequality hit-avoidance / re-check.
+    //    Integer solutions: (1, 3, 1) and (2, 1, 4); excluding x = 2 leaves (1, 3, 1).
+    const std::string lia_patch_sat = R"(
+        (set-logic QF_LIA)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-const x Int) (declare-const y Int) (declare-const z Int)
+        (assert (= (+ (* 2 x) y) 5))
+        (assert (= (+ (* 3 y) (* 2 z)) 11))
+        (assert (<= 0 x)) (assert (<= x 5))
+        (assert (<= 0 y)) (assert (<= y 5))
+        (assert (<= 0 z)) (assert (<= z 5))
+        (assert (distinct x 2))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(lia_patch_sat, {{":theory-aware-branching", "false"}})) == "sat");
+    CHECK(trim(run_smt2(lia_patch_sat, {{":theory-aware-branching", "true"}})) == "sat");
+
+    // Unique integer solution (2, 1, 2) excluded by (distinct x 2) -> unsat.
+    const std::string lia_patch_unsat = R"(
+        (set-logic QF_LIA)
+        (declare-const x Int) (declare-const y Int) (declare-const z Int)
+        (assert (= (+ (* 2 x) y) 5))
+        (assert (= (+ (* 3 y) (* 2 z)) 7))
+        (assert (<= 0 x)) (assert (<= x 5))
+        (assert (<= 0 y)) (assert (<= y 5))
+        (assert (<= 0 z)) (assert (<= z 5))
+        (assert (distinct x 2))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(lia_patch_unsat, {{":theory-aware-branching", "false"}})) == "unsat");
+    CHECK(trim(run_smt2(lia_patch_unsat, {{":theory-aware-branching", "true"}})) == "unsat");
+
+    // 2. Mixed QF_LIRA patching (Int variable coupled to Real variable with strict bound).
+    const std::string lira_patch = R"(
+        (set-logic QF_LIRA)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-const n Int) (declare-const m Int)
+        (declare-const r Real)
+        (assert (< 0.25 r)) (assert (< r 3.75))
+        (assert (= (+ (* 2.0 (to_real n)) r) 5.5))
+        (assert (<= 0 n)) (assert (<= n 5))
+        (assert (<= m (+ n 1))) (assert (>= m (- n 1)))
+        (assert (distinct n 1))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(lira_patch, {{":theory-aware-branching", "false"}})) == "sat");
+    CHECK(trim(run_smt2(lira_patch, {{":theory-aware-branching", "true"}})) == "sat");
+
+    // 3. Eager static binary lemmas across push/pop and under proof mode.
+    const std::string lra_bin_inc = R"(
+        (set-logic QF_LRA)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-const x Real)
+        (assert (or (<= x 1.0) (<= x 5.0)))
+        (assert (or (not (<= x 5.0)) (<= x 3.0)))
+        (check-sat)
+        (push 1)
+        (assert (> x 3.0))
+        (assert (<= x 2.0))
+        (check-sat)
+        (pop 1)
+        (push 1)
+        (assert (> x 3.0))
+        (check-sat)
+        (pop 1)
+        (assert (>= x 2.0))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(lra_bin_inc, {{":theory-aware-branching", "false"}})) == "sat\nunsat\nunsat\nsat");
+    CHECK(trim(run_smt2(lra_bin_inc, {{":theory-aware-branching", "true"}})) == "sat\nunsat\nunsat\nsat");
+
+    // 4. DiffLogicSolver (QF_IDL & QF_RDL) with :theory-aware-branching true/false.
+    const std::string idl_tab = R"(
+        (set-logic QF_IDL)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-const a Int) (declare-const b Int) (declare-const c Int) (declare-const d Int)
+        (assert (or (<= (- a b) 2) (<= (- b c) 3)))
+        (assert (or (<= (- c d) 1) (<= (- d a) (- 2))))
+        (assert (or (<= (- b d) 0) (<= (- d b) (- 1))))
+        (assert (<= (- a c) 5))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(idl_tab, {{":diff-logic-fast", "true"}, {":theory-aware-branching", "false"}})) == "sat");
+    CHECK(trim(run_smt2(idl_tab, {{":diff-logic-fast", "true"}, {":theory-aware-branching", "true"}})) == "sat");
+
+    const std::string rdl_tab = R"(
+        (set-logic QF_RDL)
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-const a Real) (declare-const b Real) (declare-const c Real)
+        (assert (or (< (- a b) 1.5) (<= (- b c) 2.5)))
+        (assert (or (< (- c a) (- 1.0)) (<= (- a c) 0.5)))
+        (assert (<= (- b a) 3.0))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(rdl_tab, {{":diff-logic-fast", "true"}, {":theory-aware-branching", "false"}})) == "sat");
+    CHECK(trim(run_smt2(rdl_tab, {{":diff-logic-fast", "true"}, {":theory-aware-branching", "true"}})) == "sat");
+
+    const std::string lia_proof_mode = R"(
+        (set-logic QF_LIA)
+        (set-option :produce-proofs true)
+        (set-option :proof-check-mode true)
+        (declare-const x Int) (declare-const y Int)
+        (assert (<= x 1))
+        (assert (>= x 3))
+        (assert (or (<= y 0) (<= y 5)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(lia_proof_mode, {{":theory-aware-branching", "false"}})) == "unsat");
+    CHECK(trim(run_smt2(lia_proof_mode, {{":theory-aware-branching", "true"}})) == "unsat");
+
+    std::cout << "[PASS] test_theory_aware_branching_option\n";
+    ++g_passed;
+}
+
 static void test_nl_shared_terms_in_nelson_oppen() {
     // Regression (Iter 6 CHK_QF_AUFNIA): nonlinear terms only equated via CClosure/Arrays
     // (e.g. inside store(A, K, (* x x))) had no LA bounds/rows yet, so check_nelson_oppen()
@@ -804,6 +936,7 @@ int run_arith_dl_tests() {
     test_diophantine_solver();
     test_diff_logic_and_transitive_prop();
     test_diff_logic_yices_parity();
+    test_theory_aware_branching_option();
     test_nl_shared_terms_in_nelson_oppen();
     test_let_const_logic_validation_and_deep_define_fun();
     std::cout << "All " << g_passed << " arith/difflogic tests passed!\n";

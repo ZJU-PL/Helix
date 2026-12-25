@@ -296,6 +296,22 @@ public:
     Clause* checkpoint() override { return nullptr; }
     Clause* final_check() override { return nullptr; }
     Literal get_suggestion() override { return Literal(); }
+    Literal select_polarity(Literal lit) override {
+        if (overflow_ || unsat_before_search_) return lit;
+        DPLLAtom* base = lit.get_atom();
+        if (base->kind() != AtomKind::BoundConstraint) return lit;
+        auto* a = static_cast<DlAtom*>(base);
+        if (!a->idl_valid) return lit;
+        const Cell& cx = mat_[cell_idx(0, a->src)];
+        const Cell& cy = mat_[cell_idx(0, a->dst)];
+        if (cx.id >= 0 && cy.id >= 0) {
+            int64_t diff = 0;
+            if (!__builtin_sub_overflow(cy.dist, cx.dist, &diff)) {
+                return (diff <= a->idl_pos) ? a->get_pos_lit() : a->get_neg_lit();
+            }
+        }
+        return lit;
+    }
     std::string name() const override { return "IdlFW"; }
 
     // Exact potential function: pot(v) = min_u M[v, u].dist (using M[v,v]=0).
@@ -756,6 +772,23 @@ public:
     Clause* checkpoint() override { return nullptr; }
     Clause* final_check() override { return nullptr; }
     Literal get_suggestion() override { return Literal(); }
+    Literal select_polarity(Literal lit) override {
+        if (overflow_ || unsat_before_search_) return lit;
+        DPLLAtom* base = lit.get_atom();
+        if (base->kind() != AtomKind::BoundConstraint) return lit;
+        auto* a = static_cast<DlAtom*>(base);
+        const Cell& cx = mat_[cell_idx(0, a->src)];
+        const Cell& cy = mat_[cell_idx(0, a->dst)];
+        if (cx.id >= 0 && cy.id >= 0) {
+            int64_t de = 0;
+            if (!__builtin_sub_overflow(cy.dist.eps, cx.dist.eps, &de)) {
+                RdlConst diff(cy.dist.r.sub(cx.dist.r), de);
+                RdlConst bound(a->cost_r, a->cost_eps);
+                return (diff <= bound) ? a->get_pos_lit() : a->get_neg_lit();
+            }
+        }
+        return lit;
+    }
     std::string name() const override { return "RdlFW"; }
 
     // Symbolic potentials + O(E) exact epsilon concretization over active edges only
@@ -1988,6 +2021,7 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions,
     impl_->eng->set_completeness(DPLLEngine::COMPLETE);
     impl_->eng->set_random_seed(random_seed_);
     impl_->eng->set_resource_limit(resource_limit_);
+    impl_->eng->set_theory_aware_branching(theory_aware_branching_);
     impl_->eng->backtrack_all();
     impl_->eng->clear_assumptions();
     impl_->assump_lit_to_term.clear();

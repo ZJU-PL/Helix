@@ -128,6 +128,7 @@ public:
 
     // Solver heuristic & preprocessing feature flags
     bool partial_restarts() const noexcept { return partial_restarts_; }
+    bool theory_aware_branching() const noexcept { return theory_aware_branching_; }
     bool core_preproc() const noexcept { return core_preproc_; }
     bool ite_flattening() const noexcept { return ite_flattening_; }
     bool symmetry_breaking() const noexcept { return symmetry_breaking_; }
@@ -201,6 +202,7 @@ private:
     std::string sat_profile_ = "default";
     std::string proof_format_ = "resolute";
     bool partial_restarts_ = true;
+    bool theory_aware_branching_ = false;
     bool core_preproc_ = true;
     bool ite_flattening_ = true;
     bool symmetry_breaking_ = true;

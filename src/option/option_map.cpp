@@ -64,6 +64,7 @@ void OptionMap::init_defaults() {
     sat_profile_ = "default";
     proof_format_ = "resolute";
     partial_restarts_ = true;
+    theory_aware_branching_ = false;
     core_preproc_ = true;
     ite_flattening_ = true;
     symmetry_breaking_ = true;
@@ -147,6 +148,7 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":sat-profile" ||
            key == ":proof-format" ||
            key == ":partial-restarts" ||
+           key == ":theory-aware-branching" ||
            key == ":core-preproc" ||
            key == ":ite-flattening" ||
            key == ":symmetry-breaking" ||
@@ -316,6 +318,7 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
         return;
     }
     if (key == ":partial-restarts") { partial_restarts_ = as_bool(); return; }
+    if (key == ":theory-aware-branching") { theory_aware_branching_ = as_bool(); return; }
     if (key == ":core-preproc") { core_preproc_ = as_bool(); return; }
     if (key == ":ite-flattening") { ite_flattening_ = as_bool(); return; }
     if (key == ":symmetry-breaking") { symmetry_breaking_ = as_bool(); return; }
@@ -446,6 +449,7 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":sat-profile") return sat_profile_;
     if (key == ":proof-format") return proof_format_;
     if (key == ":partial-restarts") return partial_restarts_;
+    if (key == ":theory-aware-branching") return theory_aware_branching_;
     if (key == ":core-preproc") return core_preproc_;
     if (key == ":ite-flattening") return ite_flattening_;
     if (key == ":symmetry-breaking") return symmetry_breaking_;
