@@ -148,6 +148,36 @@ Term* to_rel_nnf(Theory& th, Term* f, bool negated,
                  const std::unordered_set<FunctionSymbol*>& rel_funs) {
     f = strip_annotations(f);
     if (!contains_any_rel(f, rel_funs)) {
+        // Soundly collapse vacuous universally-quantified background tautologies/contradictions
+        // (such as `(forall (...) (=> ... true))` or `(not (exists (...) (and ... false)))`)
+        // without stripping non-trivial quantified background axioms.
+        Term* cur = f;
+        bool cur_neg = negated;
+        bool peeled = false;
+        while (cur) {
+            cur = strip_annotations(cur);
+            if (cur->is_quantified()) {
+                auto* q = cur->as_quant();
+                if ((!cur_neg && q->is_forall()) || (cur_neg && q->is_exists())) {
+                    cur = alpha_freshen_quant(th, q);
+                    peeled = true;
+                    continue;
+                }
+            } else if (cur->is_application() && cur->as_app()->function()->name() == smtlib::NOT &&
+                       cur->as_app()->num_params() == 1) {
+                cur = cur->as_app()->param(0);
+                cur_neg = !cur_neg;
+                peeled = true;
+                continue;
+            }
+            break;
+        }
+        if (peeled) {
+            Term* simp = simplify_chc_term(th, cur_neg ? th.mk_not(cur) : cur);
+            if (simp == th.true_term() || simp == th.false_term()) {
+                return simp;
+            }
+        }
         return negated ? th.mk_not(f) : f;
     }
     if (f->is_quantified()) {

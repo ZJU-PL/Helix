@@ -855,6 +855,414 @@ void test_end_to_end_smtlib2_horn_routing() {
     ++g_passed;
 }
 
+// =========================================================================
+// E1 Tests: Whole-Tree Joint Template Interpolation, Karr Affine Analysis,
+//           3-Variable Relational Templates, and Vacuous Quantifier Peeling
+// =========================================================================
+
+void test_e1_karr_affine_preanalysis_and_export() {
+    // 1. Self-loop exact affine subspace: (0, 0, 5) with (x+1, y+2, z) -> 2*x - y = 0 and z = 5
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int Int) Bool)
+            (assert (Inv 0 0 5))
+            (assert (forall ((x Int) (y Int) (z Int))
+                (=> (Inv x y z) (Inv (+ x 1) (+ y 2) z))))
+            (assert (forall ((x Int) (y Int) (z Int))
+                (=> (and (Inv x y z) (distinct (+ (* 2 x) z) (+ y 5))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        auto invs = KarrAffineAnalyzer::analyze(prob);
+        CHECK(invs.size() == 1);
+        CHECK(invs[0].reachable);
+        CHECK(invs[0].equalities.size() == 2);
+
+        // Verify exported invariants satisfy Spacer and CEGAR soundness
+        auto exported = KarrAffineAnalyzer::export_invariants(prob, invs);
+        CHECK(exported[0].size() == 2);
+
+        SpacerConfig sc;
+        sc.initial_lemmas = exported;
+        SpacerResult sr = ChcSpacer::solve(prob, sc);
+        CHECK(sr.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
+
+        CegarConfig cc;
+        cc.initial_preds = exported;
+        CegarResult cr = ChcCegar::solve(prob, cc);
+        CHECK(cr.status == LBool::SAT);
+        CHECK_MSG(ChcVerifier::verify_solution(prob, cr.solution, verr), verr);
+    }
+
+    // 2. Multi-relation SCC (2-phase increment then decrement loop, Cousot pattern)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun L1a (Int Int) Bool)
+            (declare-fun L1b (Int Int) Bool)
+            (declare-fun L2a (Int Int) Bool)
+            (declare-fun L2b (Int Int) Bool)
+            (assert (L1a 0 0))
+            (assert (forall ((x Int) (y Int)) (=> (L1a x y) (L1b (+ x 1) y))))
+            (assert (forall ((x Int) (y Int)) (=> (L1b x y) (L1a x (+ y 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (L1a x y) (L2a x y))))
+            (assert (forall ((x Int) (y Int)) (=> (and (L2a x y) (> y 0)) (L2b (- x 1) y))))
+            (assert (forall ((x Int) (y Int)) (=> (L2b x y) (L2a x (- y 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (and (L2a x y) (<= y 0) (distinct x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        auto invs = KarrAffineAnalyzer::analyze(prob);
+        CHECK(invs.size() == 4);
+        for (const auto& ri : invs) {
+            CHECK(ri.reachable);
+            CHECK(ri.equalities.size() == 1);
+        }
+
+        ChcSolver solver(th);
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK(r.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    // 3. Unreachable relation + nonlinear opaque coordinate soundness
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int Int Int) Bool)
+            (declare-fun Dead (Int) Bool)
+            (assert (P 0 0 1))
+            (assert (forall ((x Int) (y Int) (z Int))
+                (=> (P x y z) (P (+ x 1) (+ y 1) (* x z)))))
+            (assert (forall ((x Int)) (=> (Dead x) (Dead (+ x 1)))))
+            (assert (forall ((x Int) (y Int) (z Int))
+                (=> (and (P x y z) (distinct x y)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        auto invs = KarrAffineAnalyzer::analyze(prob);
+        auto pid = prob.find_rel(prob.rels[0].fn);
+        CHECK(pid.has_value());
+        uint32_t p_idx = (prob.rels[0].name == "P") ? 0u : 1u;
+        uint32_t d_idx = 1u - p_idx;
+        CHECK(invs[p_idx].reachable);
+        CHECK(invs[p_idx].equalities.size() == 1); // x = y kept; nonlinear z soundly dropped
+        CHECK(!invs[d_idx].reachable);
+
+        auto exp_with_dead = KarrAffineAnalyzer::export_invariants(prob, invs, true);
+        CHECK(exp_with_dead[d_idx].size() == 1 && exp_with_dead[d_idx][0] == th.false_term());
+
+        ChcSolver solver(th);
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK(r.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    // 4. Real-sort affine invariant (0.0, 1.0) with (+0.5, +1.0) -> 2*x - y = -1
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun R (Real Real) Bool)
+            (assert (R 0.0 1.0))
+            (assert (forall ((x Real) (y Real))
+                (=> (R x y) (R (+ x 0.5) (+ y 1.0)))))
+            (assert (forall ((x Real) (y Real))
+                (=> (and (R x y) (distinct (- (* 2.0 x) y) (- 1.0))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        auto invs = KarrAffineAnalyzer::analyze(prob);
+        CHECK(invs.size() == 1 && invs[0].reachable && invs[0].equalities.size() == 1);
+        ChcSolver solver(th);
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK(r.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    std::cout << "[PASS] test_e1_karr_affine_preanalysis_and_export\n";
+    ++g_passed;
+}
+
+void test_e1_three_var_templates_and_loop_scoring() {
+    // 1. Verify AbstractionBuilder generates 3-variable relational templates with lower cost
+    //    than drifting single-variable loop counters.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Loop (Int Int Int) Bool)
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (and (>= a 0) (= c (+ a b))) (Loop a b c))))
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (and (Loop a b c) (< a 1000)) (Loop (+ a 1) (+ b 1) (+ c 2)))))
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (and (Loop a b c) (distinct (+ a b) c)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        auto li = LoopDetector::analyze(prob);
+        auto tpls = AbstractionBuilder::build(prob, li);
+        CHECK(tpls.size() == 1);
+        bool has_3var_low_cost = false;
+        uint32_t single_mod_cost = 0;
+        for (const NumericTemplate& nt : tpls[0].numeric) {
+            if (nt.expr->free_vars().size() == 3 && nt.cost <= 2u) {
+                has_3var_low_cost = true;
+            }
+            if (nt.expr->is_variable() && nt.expr == prob.rels[0].canonical_params[0]) {
+                single_mod_cost = nt.cost;
+            }
+        }
+        CHECK(has_3var_low_cost);
+        CHECK(single_mod_cost >= 4u);
+
+        ChcSolver solver(th);
+        solver.params().engine = "cegar";
+        solver.params().preprocess = false;
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK(r.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    // 2. Palindrome-style 3-variable recursive invariant: 2*d + lo - hi <= 3
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Pal (Int Int Int) Bool)
+            (assert (forall ((lo Int) (hi Int))
+                (=> (and (>= lo 0) (>= hi 0) (>= lo hi) (<= (- lo hi) 1))
+                    (Pal lo hi 1))))
+            (assert (forall ((lo Int) (hi Int) (d Int))
+                (=> (and (>= lo 0) (< lo hi) (Pal (+ lo 1) (- hi 1) d))
+                    (Pal lo hi (+ d 1)))))
+            (assert (forall ((lo Int) (hi Int) (d Int))
+                (=> (and (Pal lo hi d) (> d (+ 2 (div (- hi lo) 2)))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        ChcSolver solver(th);
+        solver.params().engine = "cegar";
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK(r.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    // 3. Conditional 3-variable relational equivalence (`n1 = n2 => r1 + s2 - r2 = 0`)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun EqRec (Int Int Int Int Int) Bool)
+            (assert (forall ((n1 Int) (n2 Int) (s2 Int))
+                (=> (and (<= n1 0) (<= n2 0)) (EqRec n1 0 n2 s2 s2))))
+            (assert (forall ((n1 Int) (r1 Int) (n2 Int) (s2 Int) (r2 Int))
+                (=> (and (> n1 0) (> n2 0)
+                         (EqRec (- n1 1) r1 (- n2 1) (+ n2 s2) r2))
+                    (EqRec n1 (+ n1 r1) n2 s2 r2))))
+            (assert (forall ((n1 Int) (r1 Int) (n2 Int) (r2 Int))
+                (=> (and (= n1 n2) (EqRec n1 r1 n2 0 r2) (distinct r1 r2)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        ChcSolver solver(th);
+        solver.params().engine = "cegar";
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK(r.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    // 4. Positive-scaling Real loop (`x' = x / 2` from `1.0`, safe against `0.0`)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun I (Real) Bool)
+            (assert (I 1.0))
+            (assert (forall ((x Real)) (=> (I x) (I (/ x 2.0)))))
+            (assert (not (I 0.0)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        ChcSolver solver(th);
+        solver.params().engine = "cegar";
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK(r.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    std::cout << "[PASS] test_e1_three_var_templates_and_loop_scoring\n";
+    ++g_passed;
+}
+
+void test_e1_whole_tree_joint_template_interp_and_parser() {
+    // 1. Direct test of TemplateInterpolator::interpolate_tree_joint over a 3-step unrolled loop tree
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int) Bool)
+            (assert (Inv 0 0))
+            (assert (forall ((x Int) (y Int)) (=> (Inv x y) (Inv (+ x 1) (+ y 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (and (Inv x y) (distinct x y)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK(prob.clauses.size() == 3);
+
+        // Build CEX DAG: fact (0) -> step (1) -> step (1) -> query (2)
+        CexDag dag;
+        dag.nodes.push_back(CexDagNode{0u, {}});
+        dag.nodes.push_back(CexDagNode{1u, {0u}});
+        dag.nodes.push_back(CexDagNode{1u, {1u}});
+        dag.nodes.push_back(CexDagNode{2u, {2u}});
+        dag.root = 3u;
+
+        ExpandedCexTree tree;
+        CHECK(ChcTreeInterpolator::cex_guided_expansion(prob, dag, tree));
+        CHECK(tree.nodes.size() == 4);
+
+        auto li = LoopDetector::analyze(prob);
+        auto tpls = AbstractionBuilder::build(prob, li);
+        TemplateInterpolator ti(prob, li, tpls);
+        TemplateInterpStats st;
+        TreeInterpResult ir = ti.interpolate_tree_joint(tree, nullptr, &st);
+        CHECK(ir.status == TreeInterpStatus::Interpolated);
+        CHECK(st.joint_tree_successes == 1u);
+        CHECK(ir.node_interpolants.size() == 3);
+
+        // Verify shared invariant selection & tree-inductiveness on every node
+        const auto& cparams = prob.rels[0].canonical_params;
+        std::unordered_set<TermVariable*> allowed(cparams.begin(), cparams.end());
+        for (const auto& [rid, itp] : ir.node_interpolants) {
+            CHECK(rid == 0u);
+            CHECK(itp != nullptr);
+            CHECK(ChcTreeInterpolator::is_pure_over(itp, allowed));
+        }
+        // All 3 unrolled nodes should agree on the same shared low-cost relational invariant!
+        CHECK(ir.node_interpolants[0].second == ir.node_interpolants[1].second);
+        CHECK(ir.node_interpolants[1].second == ir.node_interpolants[2].second);
+
+        // Verify inductive soundness of the synthesized invariant across the full problem
+        ChcSolution sol;
+        sol.set(0u, prob.rels[0].fn, prob.rels[0].canonical_params, ir.node_interpolants[0].second);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, sol, verr), verr);
+    }
+
+    // 2. Plain tree-interpolation fallback preserved when non-template array interpolants are required
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun AInv ((Array Int Int) Int) Bool)
+            (assert (forall ((a (Array Int Int)) (i Int))
+                (=> (= (select a i) 42) (AInv a i))))
+            (assert (forall ((a (Array Int Int)) (i Int))
+                (=> (AInv a i) (AInv (store a (+ i 1) 7) i))))
+            (assert (forall ((a (Array Int Int)) (i Int))
+                (=> (and (AInv a i) (distinct (select a i) 42)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        ChcSolver solver(th);
+        solver.params().engine = "cegar";
+        solver.params().template_interp = true;
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK(r.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    // 3. ChcParser peels vacuous universal tautologies without dropping genuine quantified axioms
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (forall ((x Int)) (=> (and (= x 1) true) true)))
+            (assert (not (exists ((x Int)) (and (= x 2) false))))
+            (assert (P 0))
+            (assert (forall ((x Int)) (=> (P x) (P (+ x 1)))))
+            (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK(!prob.has_quantifiers_in_constraints());
+
+        ChcSolver solver(th);
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK(r.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun f (Int) Int)
+            (declare-fun P (Int) Bool)
+            (assert (forall ((x Int)) (= (f x) (+ x 1))))
+            (assert (P 0))
+            (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        // Genuine non-tautological quantified background axiom MUST remain flagged as quantified!
+        CHECK(prob.has_quantifiers_in_constraints());
+    }
+
+    std::cout << "[PASS] test_e1_whole_tree_joint_template_interp_and_parser\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -868,6 +1276,10 @@ int run_chc_tests() {
     test_bv_chc_word_level_bitwise_and_nonlinear();
     test_spacer_pdr_and_portfolio_and_incremental();
     test_end_to_end_smtlib2_horn_routing();
+    // E1 tests
+    test_e1_karr_affine_preanalysis_and_export();
+    test_e1_three_var_templates_and_loop_scoring();
+    test_e1_whole_tree_joint_template_interp_and_parser();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }

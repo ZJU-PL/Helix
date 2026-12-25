@@ -1,5 +1,6 @@
 #include "chc/chc_pred_store.hpp"
 
+#include "chc/chc_abstraction.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 
@@ -612,6 +613,9 @@ uint32_t IntervalPropagator::mine_predicates(const ChcProblem& prob, PredStore& 
             }
         }
     }
+
+    // 5. Seed exact Karr-style affine equality invariants (handles self-loops & multi-rel SCCs)
+    mined += KarrAffineAnalyzer::mine_predicates(prob, store);
     return mined;
 }
 
