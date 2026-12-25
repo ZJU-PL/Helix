@@ -25,6 +25,28 @@ uint32_t Sort::bitvec_width() const noexcept {
     return w;
 }
 
+uint32_t Sort::fp_exp_width() const noexcept {
+    const Sort* rs = real_sort();
+    if (!rs->is_fp_sort()) return 0;
+    const auto& s = rs->indices_[0];
+    uint32_t w = 0;
+    for (char c : s) {
+        w = w * 10 + static_cast<uint32_t>(c - '0');
+    }
+    return w;
+}
+
+uint32_t Sort::fp_sig_width() const noexcept {
+    const Sort* rs = real_sort();
+    if (!rs->is_fp_sort()) return 0;
+    const auto& s = rs->indices_[1];
+    uint32_t w = 0;
+    for (char c : s) {
+        w = w * 10 + static_cast<uint32_t>(c - '0');
+    }
+    return w;
+}
+
 BigInt Sort::ff_order() const {
     const Sort* rs = real_sort();
     if (!rs->is_finite_field_sort()) return BigInt::zero();

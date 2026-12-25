@@ -40,6 +40,11 @@ add_library(helix_core STATIC
     theory/bv/bv_sls.cpp
     theory/bv/bv_theory.cpp
     theory/bv/bv_quant.cpp
+    # theory/fp (IEEE-754 floating-point: MPFR/SymFPU concrete engine, word-blaster, rewriter)
+    theory/fp/symfpu_wrapper.cpp
+    theory/fp/fp_value.cpp
+    theory/fp/fp_rewriter.cpp
+    theory/fp/fp_word_blaster.cpp
     # theory/cclosure
     theory/cclosure/cc_term.cpp
     theory/cclosure/cc_triggers.cpp
@@ -105,6 +110,10 @@ target_include_directories(helix_core
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/helix>
 )
+target_include_directories(helix_core SYSTEM
+    PRIVATE
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/third_party/symfpu>
+)
 target_link_libraries(helix_core
     PUBLIC
         GMP::GMP
@@ -112,6 +121,11 @@ target_link_libraries(helix_core
     PRIVATE
         helix_warnings
 )
+
+if(HELIX_HAS_MPFR)
+    target_compile_definitions(helix_core PRIVATE HELIX_HAS_MPFR MPFR_USE_C99_FEATURE=1)
+    target_link_libraries(helix_core PUBLIC MPFR::MPFR)
+endif()
 
 if(HELIX_HAS_LIBPOLY)
     target_sources(helix_core PRIVATE

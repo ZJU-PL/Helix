@@ -4,6 +4,7 @@
 #include "logic/logics.hpp"
 #include "logic/sort.hpp"
 #include "logic/term.hpp"
+#include "theory/fp/rounding_mode.hpp"
 #include "util/arena.hpp"
 #include "util/hash_utils.hpp"
 #include "util/linked_hash_map.hpp"
@@ -48,6 +49,7 @@ public:
     Sort* bool_sort() const noexcept { return bool_sort_; }
     Sort* int_sort() const noexcept { return int_sort_; }
     Sort* real_sort() const noexcept { return real_sort_; }
+    Sort* rm_sort() const noexcept { return rm_sort_; }
     Sort* string_sort() const noexcept { return string_sort_; }
     Sort* get_sort(std::string_view name, std::span<Sort* const> args = {});
     Sort* get_sort(std::string_view name, std::span<const std::string_view> indices,
@@ -56,6 +58,8 @@ public:
                    std::span<Sort* const> args);
     Sort* get_array_sort(Sort* index_sort, Sort* elem_sort);
     Sort* get_bitvec_sort(uint32_t width);
+    Sort* get_fp_sort(uint32_t eb, uint32_t sb);
+    Sort* get_rm_sort();
     Sort* get_finite_field_sort(const BigInt& order);
     Sort* create_sort_variable(std::string_view name, uint32_t pos);
     SortSymbol* lookup_sort_symbol(std::string_view name) const;
@@ -175,6 +179,15 @@ public:
     ConstantTerm* hexadecimal(std::string_view hex_str); // e.g. "#x0a"
     ConstantTerm* string_lit(std::string_view content);
     ConstantTerm* bitvec_const(const BigInt& val, uint32_t width);
+    ConstantTerm* fp_const(const BigInt& ieee_bv, uint32_t eb, uint32_t sb);
+    ConstantTerm* fp_pos_zero(uint32_t eb, uint32_t sb);
+    ConstantTerm* fp_neg_zero(uint32_t eb, uint32_t sb);
+    ConstantTerm* fp_pos_inf(uint32_t eb, uint32_t sb);
+    ConstantTerm* fp_neg_inf(uint32_t eb, uint32_t sb);
+    ConstantTerm* fp_nan(uint32_t eb, uint32_t sb);
+    ApplicationTerm* rm_const(fp::RoundingMode rm);
+    static bool is_rm_const(const Term* t, fp::RoundingMode* out = nullptr) noexcept;
+    static BigInt canonicalize_fp_ieee_bv(const BigInt& bv, uint32_t eb, uint32_t sb);
     ConstantTerm* ff_const(const BigInt& val, const BigInt& order);
 
     // Variables, binders, annotations
@@ -261,13 +274,20 @@ private:
     Sort* bool_sort_ = nullptr;
     Sort* int_sort_ = nullptr;
     Sort* real_sort_ = nullptr;
+    Sort* rm_sort_ = nullptr;
     Sort* string_sort_ = nullptr;
     SortSymbol* array_sym_ = nullptr;
     SortSymbol* bitvec_sym_ = nullptr;
+    SortSymbol* fp_sym_ = nullptr;
     SortSymbol* finite_field_sym_ = nullptr;
 
     ApplicationTerm* true_term_ = nullptr;
     ApplicationTerm* false_term_ = nullptr;
+    ApplicationTerm* rm_rne_term_ = nullptr;
+    ApplicationTerm* rm_rna_term_ = nullptr;
+    ApplicationTerm* rm_rtp_term_ = nullptr;
+    ApplicationTerm* rm_rtn_term_ = nullptr;
+    ApplicationTerm* rm_rtz_term_ = nullptr;
     FunctionSymbol* and_fun_ = nullptr;
     FunctionSymbol* or_fun_ = nullptr;
     FunctionSymbol* not_fun_ = nullptr;

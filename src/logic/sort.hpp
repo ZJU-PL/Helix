@@ -109,11 +109,16 @@ public:
     bool is_bool_sort() const noexcept { return real_sort()->name() == "Bool"; }
     bool is_array_sort() const noexcept { return real_sort()->name() == "Array" && real_sort()->num_args_ == 2; }
     bool is_bitvec_sort() const noexcept { return real_sort()->name() == "BitVec" && real_sort()->num_indices_ == 1; }
+    bool is_fp_sort() const noexcept { return real_sort()->name() == "FloatingPoint" && real_sort()->num_indices_ == 2; }
+    bool is_rm_sort() const noexcept { return real_sort()->name() == "RoundingMode"; }
     bool is_finite_field_sort() const noexcept { return real_sort()->name() == "FiniteField" && real_sort()->num_indices_ == 1; }
     bool is_datatype_sort() const noexcept { return real_sort()->sym_->is_datatype(); }
     bool is_parametric() const noexcept;
 
     uint32_t bitvec_width() const noexcept;
+    uint32_t fp_exp_width() const noexcept;
+    uint32_t fp_sig_width() const noexcept;
+    uint32_t fp_ieee_bv_width() const noexcept { return fp_exp_width() + fp_sig_width(); }
     BigInt ff_order() const;
 
     bool equals_sort(const Sort* other) const noexcept {

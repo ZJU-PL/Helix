@@ -244,6 +244,7 @@ struct model_ref final : public object {
     std::vector<std::pair<Sort*, std::vector<Term*>>> sort_universes;
     std::unordered_map<Sort*, std::vector<Term*>> sort_universe_map;
     std::vector<ModelBuilder::DivZeroEntry> div_zero_interps;
+    std::vector<ModelBuilder::FpPartialEntry> fp_partial_interps;
 
     explicit model_ref(context& c) : object(c) {}
     ~model_ref() override;

@@ -4,6 +4,7 @@
 int run_core_cc_quant_tests();
 int run_proof_interp_tests();
 int run_bv_tests();
+int run_fp_tests();
 int run_dpll_preproc_tests();
 int run_arith_dl_tests();
 int run_arrays_quant_tests();
@@ -24,6 +25,7 @@ constexpr TestSuite kSuites[] = {
     {"core_cc_quant", run_core_cc_quant_tests},
     {"proof_interp",  run_proof_interp_tests},
     {"bv",            run_bv_tests},
+    {"fp",            run_fp_tests},
     {"dpll_preproc",  run_dpll_preproc_tests},
     {"arith_dl",      run_arith_dl_tests},
     {"arrays_quant",  run_arrays_quant_tests},

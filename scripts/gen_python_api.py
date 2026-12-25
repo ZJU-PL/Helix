@@ -24,6 +24,7 @@ TYPE_MAP = {
     "unsigned int": "ctypes.c_uint",
     "int64_t": "ctypes.c_int64",
     "uint64_t": "ctypes.c_uint64",
+    "float": "ctypes.c_float",
     "double": "ctypes.c_double",
     "Helix_string": "ctypes.c_char_p",
     "Helix_char_ptr": "ctypes.c_char_p",

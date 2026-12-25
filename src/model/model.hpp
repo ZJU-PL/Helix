@@ -48,6 +48,26 @@ public:
     static Term* eval_bv_app(Theory& th, ApplicationTerm* app,
                              const std::function<Term*(Term*)>& eval_child);
 
+    struct FpPartialEntry {
+        enum class Op : uint8_t { Min, Max, ToSbv, ToUbv };
+        Op op = Op::Min;
+        uint32_t eb = 0;
+        uint32_t sb = 0;
+        uint32_t bv_width = 0;
+        BigInt arg0;
+        BigInt arg1;
+        BigInt result;
+    };
+
+    // Evaluate FloatingPoint operations, comparisons, predicates, and conversions
+    // given a callback evaluating child terms. Returns nullptr if `app` is not a handled FP op
+    // or if an operand does not evaluate to a concrete constant (or an unspecified partial op
+    // is encountered without a matching `fp_partials` entry and `default_on_unspecified == false`).
+    static Term* eval_fp_app(Theory& th, ApplicationTerm* app,
+                             const std::function<Term*(Term*)>& eval_child,
+                             bool default_on_unspecified = true,
+                             const std::vector<FpPartialEntry>* fp_partials = nullptr);
+
     // Build a compact Resolute model-proof term certifying assertions via ModelProver.
     Term* build_model_proof(const std::vector<Term*>& assertions);
 

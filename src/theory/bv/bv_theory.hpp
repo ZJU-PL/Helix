@@ -11,6 +11,7 @@
 #include "theory/bv/bv_rewriter.hpp"
 #include "theory/bv/bv_val_key.hpp"
 #include "theory/bv/merge_table.hpp"
+#include "theory/fp/fp_word_blaster.hpp"
 #include "util/logger.hpp"
 #include "util/timeout.hpp"
 
@@ -85,8 +86,12 @@ public:
     std::string_view active_backend() const noexcept { return sat_ ? sat_->name() : ""; }
     const std::unordered_set<Term*, TermPtrHash, TermPtrEq>& declared_consts() const noexcept { return declared_consts_; }
     const std::unordered_map<FunctionSymbol*, std::vector<std::pair<std::vector<Term*>, Term*>>>& model_uf_tables() const noexcept { return model_uf_tables_; }
+    const fp::FpWordBlaster& fp_word_blaster() const noexcept { return word_blaster_; }
     Term* default_value_for(Sort* s) { return default_value(s); }
+    const fp::FpWordBlaster& word_blaster() const noexcept { return word_blaster_; }
     size_t merge_table_count() const noexcept { return bv_merge_.merge_count(); }
+    uint32_t cur_level() const noexcept { return cur_level_; }
+    bool has_synced_state() const noexcept { return sat_ != nullptr || !synced_assertions_.empty(); }
     void set_elim_bvudiv(bool v) noexcept { elim_bvudiv_ = v; }
     bool elim_bvudiv() const noexcept { return elim_bvudiv_; }
     void set_sat_profile(std::string_view p) { sat_profile_ = std::string(p); }
@@ -133,6 +138,16 @@ private:
     // AIG construction (recursive with memoization on closed terms)
     AigLit encode_bool(Term* t, const LetEnv& env);
     Bits encode_bv(Term* t, const LetEnv& env);
+    void preencode_closed_dag(Term* root);
+    Term* expand_let_env(Term* p, const LetEnv& env);
+    void encode_fp_term(Term* t, const LetEnv& env);
+    void encode_rm_term(Term* t, const LetEnv& env);
+    void flush_fp_valid_lemmas();
+    void assert_deferred_fp_valid_lits();
+    void on_fp_leaf(Term* leaf);
+    Term* eval_fp_from_sat(Term* t);
+    Term* eval_rm_from_sat(Term* t);
+    Term* make_nth_finite_val(uint64_t idx, Sort* s);
     void cache_bool(Term* t, AigLit lit);
     void cache_bv(Term* t, const Bits& bits);
     void cache_opaque(Term* t, Term* can);
@@ -173,6 +188,9 @@ private:
     std::unique_ptr<BitBlaster> bb_;
     std::unique_ptr<AigCnfEncoder> enc_;
     BvRewriter rewriter_;
+    fp::FpWordBlaster word_blaster_;
+    std::vector<AigLit> deferred_fp_valid_lits_;
+    bool in_model_query_ = false;
 
     // Incremental assertion stack state
     uint32_t cur_level_ = 0;

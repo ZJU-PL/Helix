@@ -149,6 +149,8 @@ Sort* translator::translate_sort(Sort* s) {
     if (rs->is_int_sort()) return sort_map_[s] = dst_.int_sort();
     if (rs->is_real_sort()) return sort_map_[s] = dst_.real_sort();
     if (rs->is_bitvec_sort()) return sort_map_[s] = dst_.get_bitvec_sort(rs->bitvec_width());
+    if (rs->is_fp_sort()) return sort_map_[s] = dst_.get_fp_sort(rs->fp_exp_width(), rs->fp_sig_width());
+    if (rs->is_rm_sort()) return sort_map_[s] = dst_.get_rm_sort();
     if (rs->is_finite_field_sort()) return sort_map_[s] = dst_.get_finite_field_sort(rs->ff_order());
     if (rs->is_array_sort()) {
         Sort* ds = dst_.get_array_sort(translate_sort(rs->args()[0]), translate_sort(rs->args()[1]));
@@ -236,6 +238,8 @@ Term* translator::translate_term(Term* t) {
             Sort* ds = translate_sort(ct->sort());
             if (ct->is_bitvec()) {
                 res = dst_.bitvec_const(ct->as_bigint(), ds->bitvec_width());
+            } else if (ct->is_fp()) {
+                res = dst_.fp_const(ct->as_bigint(), ds->fp_exp_width(), ds->fp_sig_width());
             } else if (ct->is_finite_field()) {
                 res = dst_.ff_const(ct->as_bigint(), ds->ff_order());
             } else if (ct->is_string()) {

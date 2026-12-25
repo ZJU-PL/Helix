@@ -14,6 +14,7 @@
 #include "proof/proof_engine.hpp"
 #include "sat/lrat_proof.hpp"
 #include "sat/sat_solver_factory.hpp"
+#include "theory/fp/fp_rewriter.hpp"
 
 #include <limits>
 #include <sstream>
@@ -192,20 +193,27 @@ void HelixSolver::set_on_clause_callback(OnClauseCallback cb) {
 }
 
 bool HelixSolver::can_use_fast_bv() const {
-    if (!theory_.has_logic() || !theory_.logic().is_bit_vector()) return false;
+    if (!theory_.has_logic()) return false;
+    const Logics& l = theory_.logic();
+    if (!l.is_bit_vector() && !l.is_floating_point()) return false;
     const bool allow_lrat = (options_.proof_format() == "lrat") &&
                             !options_.produce_interpolants() &&
-                            theory_.logic().name() == "QF_BV" &&
+                            l.name() == "QF_BV" &&
                             has_cadical_backend();
     if (!allow_lrat && (options_.produce_proofs() || options_.proof_check_mode() ||
                         options_.produce_interpolants() || options_.proof_level() != ProofMode::NONE)) {
         return false;
     }
     if (allow_lrat && options_.produce_interpolants()) return false;
-    const Logics& l = theory_.logic();
     if (l.name() == "ALL") {
-        // Defer ALL-logic scripts until check_sat_internal() inspects whether assertions are pure BV
+        // Defer ALL-logic scripts until check_sat_internal() inspects whether assertions are pure BV/FP
         // (and rejects quantified ALL scripts when unsat cores/assumptions are requested).
+        return true;
+    }
+    if (l.is_floating_point()) {
+        // Defer FP logics (including QF_FPLRA where Reals may be constant literals inside to_fp)
+        // until check_sat_internal() inspects the assertions.
+        if (l.is_datatype()) return false;
         return true;
     }
     if (l.is_arithmetic() || l.is_datatype()) return false;
@@ -727,63 +735,18 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     }
 
     auto all_logic_is_pure_bv = [&]() -> bool {
-        if (theory_.logic().name() != "ALL") return true;
-        if (assertions_.empty() && (!has_assumptions || assumptions.empty())) return false;
-        bool saw_bv = false;
-        bool saw_quant = false;
-        bool bad = false;
-        std::unordered_set<const Sort*> visited_sorts;
-        auto check_sort = [&](auto&& self, const Sort* s) -> void {
-            if (!s || bad) return;
-            const Sort* rs = s->real_sort();
-            if (!visited_sorts.insert(rs).second) return;
-            if (rs->is_bitvec_sort()) { saw_bv = true; return; }
-            if (rs->is_int_sort() || rs->is_real_sort() || rs->is_datatype_sort()) {
-                bad = true;
-                return;
-            }
-            for (const Sort* arg : rs->args()) self(self, arg);
-        };
-        std::unordered_set<const Term*> visited;
-        std::vector<const Term*> stk;
-        for (Term* t : assertions_) stk.push_back(t);
-        if (has_assumptions) for (Term* t : assumptions) stk.push_back(t);
-        while (!stk.empty() && !bad) {
-            const Term* t = stk.back();
-            stk.pop_back();
-            if (!t || !visited.insert(t).second) continue;
-            check_sort(check_sort, t->sort());
-            if (bad) break;
-            if (t->is_annotated()) {
-                stk.push_back(t->as_annot()->subterm());
-            } else if (t->is_let()) {
-                for (Term* v : t->as_let()->values()) stk.push_back(v);
-                stk.push_back(t->as_let()->subterm());
-            } else if (t->is_quantified()) {
-                saw_quant = true;
-                for (TermVariable* tv : t->as_quant()->variables()) check_sort(check_sort, tv->sort());
-                stk.push_back(t->as_quant()->subformula());
-            } else if (t->is_application()) {
-                const auto* app = t->as_app();
-                const FunctionSymbol* fn = app->function();
-                std::string_view nm = fn->name();
-                if (nm == smtlib::BV2NAT || nm == smtlib::UBV_TO_INT ||
-                    nm == smtlib::SBV_TO_INT || nm == smtlib::NAT2BV ||
-                    nm == "int2bv" || nm == "int_to_bv") {
-                    bad = true;
-                    break;
-                }
-                check_sort(check_sort, fn->return_sort());
-                for (const Sort* ps : fn->param_sorts()) check_sort(check_sort, ps);
-                if (fn->is_defined() && fn->definition()) stk.push_back(fn->definition());
-                for (Term* p : app->parameters()) stk.push_back(p);
-            } else if (t->is_match() || t->is_lambda()) {
-                bad = true;
-                break;
-            }
+        const Logics& lg = theory_.logic();
+        const bool is_all = (lg.name() == "ALL");
+        const bool is_fp_arith = (!is_all && lg.is_floating_point() && lg.is_arithmetic());
+        if (!is_all && !is_fp_arith) return true;
+        if (assertions_.empty() && (!has_assumptions || assumptions.empty())) {
+            return is_fp_arith;
         }
-        if (bad || !saw_bv) return false;
-        if (saw_quant && (options_.produce_unsat_cores() || options_.produce_unsat_assumptions())) {
+        std::span<Term* const> assump_span = has_assumptions ? assumptions : std::span<Term* const>{};
+        auto scan = fp::scan_pure_bv_fp(assertions_, assump_span,
+                                        /*allow_quant=*/true, /*allow_lambda=*/false);
+        if (!scan.supported || !scan.saw_bv_or_fp) return false;
+        if (scan.saw_quant && (options_.produce_unsat_cores() || options_.produce_unsat_assumptions())) {
             return false;
         }
         return true;
@@ -795,8 +758,14 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         return false;
     };
 
-    if ((bv_deferred_ || (assertions_.empty() && has_assumptions && !assumptions.empty())) &&
-        can_use_fast_bv() && all_logic_is_pure_bv() && !any_lambda()) {
+    const bool pure_bv_or_fp = can_use_fast_bv() && all_logic_is_pure_bv() && !any_lambda();
+    if (pure_bv_or_fp &&
+        (bv_deferred_ || !assertions_.empty() ||
+         theory_.logic().is_floating_point() || (has_assumptions && !assumptions.empty()))) {
+        if (bv_theory_->cur_level() != assertion_marks_.size()) {
+            bv_theory_->reset();
+            for (size_t i = 0; i < assertion_marks_.size(); ++i) bv_theory_->push();
+        }
         bv_unsat_core_active_ = false;
         bv_unsat_assump_active_ = false;
         bv_lrat_active_ = false;
@@ -906,6 +875,60 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     } else if (bv_deferred_) {
         bv_theory_->reset();
         replay_bv_deferred_to_clausifier();
+    } else if (bv_theory_ && bv_theory_->has_synced_state()) {
+        bv_theory_->reset();
+    }
+
+    // Soundness guard: if a formula contains FloatingPoint / RoundingMode terms that could not
+    // be handled by BvTheory / BvQuantSolver (e.g. mixed FP + symbolic Real/Int/Datatypes,
+    // symbolic fp.to_real, lambdas over FP, or proofs/interpolants on FP), return UNKNOWN instead
+    // of falling through to DPLLEngine (which would treat FP operators as uninterpreted!).
+    {
+        bool saw_fp = false;
+        auto sort_has_fp = [](auto&& self, const Sort* s) -> bool {
+            if (!s) return false;
+            const Sort* rs = s->real_sort();
+            if (rs->is_fp_sort() || rs->is_rm_sort()) return true;
+            for (const Sort* arg : rs->args()) {
+                if (self(self, arg)) return true;
+            }
+            return false;
+        };
+        std::unordered_set<const Term*> vis_fp;
+        std::vector<const Term*> stk_fp(assertions_.begin(), assertions_.end());
+        if (has_assumptions) stk_fp.insert(stk_fp.end(), assumptions.begin(), assumptions.end());
+        while (!stk_fp.empty() && !saw_fp) {
+            const Term* t = stk_fp.back();
+            stk_fp.pop_back();
+            if (!t || !vis_fp.insert(t).second) continue;
+            if (sort_has_fp(sort_has_fp, t->sort())) { saw_fp = true; break; }
+            if (t->is_annotated()) stk_fp.push_back(t->as_annot()->subterm());
+            else if (t->is_let()) {
+                for (Term* v : t->as_let()->values()) stk_fp.push_back(v);
+                stk_fp.push_back(t->as_let()->subterm());
+            } else if (t->is_quantified()) {
+                for (TermVariable* tv : t->as_quant()->variables()) {
+                    if (sort_has_fp(sort_has_fp, tv->sort())) { saw_fp = true; break; }
+                }
+                stk_fp.push_back(t->as_quant()->subformula());
+            } else if (t->is_application()) {
+                const auto* app = t->as_app();
+                const FunctionSymbol* fn = app->function();
+                if (fn->is_intern() && fp::is_fp_operator_name(fn->name())) { saw_fp = true; break; }
+                if (fn->is_defined() && fn->definition()) stk_fp.push_back(fn->definition());
+                for (Term* p : app->parameters()) stk_fp.push_back(p);
+            } else if (t->is_lambda()) {
+                for (TermVariable* tv : t->as_lambda()->variables()) {
+                    if (sort_has_fp(sort_has_fp, tv->sort())) { saw_fp = true; break; }
+                }
+                stk_fp.push_back(t->as_lambda()->subterm());
+            }
+        }
+        if (saw_fp) {
+            last_result_ = LBool::UNKNOWN;
+            reason_unknown_ = ReasonUnknown::INCOMPLETE;
+            return LBool::UNKNOWN;
+        }
     }
 
     // QF_FF frontend syntax is retained, but the QF_FF backend has been removed.
@@ -1974,6 +1997,55 @@ std::vector<ModelBuilder::DivZeroEntry> HelixSolver::get_model_div_zero_interps(
     return model_->div_zero_table();
 }
 
+std::vector<ModelBuilder::FpPartialEntry> HelixSolver::get_model_fp_partial_interps() {
+    if (!options_.produce_models() && !options_.model_check_mode()) return {};
+    if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) return {};
+    if (opt_model_active_ && opt_ctx_) {
+        return opt_ctx_->get_model().fp_partial_interps;
+    }
+    auto from_bv = [](const bv::BvTheory* bv) {
+        std::vector<ModelBuilder::FpPartialEntry> out;
+        if (!bv) return out;
+        const auto& tables = bv->model_uf_tables();
+        auto emit = [&](ModelBuilder::FpPartialEntry::Op op,
+                        uint32_t eb, uint32_t sb, uint32_t bv_w,
+                        FunctionSymbol* fn) {
+            auto it = tables.find(fn);
+            if (it == tables.end()) return;
+            for (const auto& [args, rv] : it->second) {
+                if (args.size() != 2 || !args[0] || !args[1] || !rv ||
+                    !args[0]->is_constant() || !args[1]->is_constant() || !rv->is_constant()) {
+                    continue;
+                }
+                ModelBuilder::FpPartialEntry e;
+                e.op = op;
+                e.eb = eb;
+                e.sb = sb;
+                e.bv_width = bv_w;
+                e.arg0 = args[0]->as_const()->as_bigint();
+                e.arg1 = args[1]->as_const()->as_bigint();
+                e.result = rv->as_const()->as_bigint();
+                out.push_back(std::move(e));
+            }
+        };
+        bv->word_blaster().for_each_partial_uf(
+            [&](bool is_min, uint32_t eb, uint32_t sb, FunctionSymbol* fn) {
+                emit(is_min ? ModelBuilder::FpPartialEntry::Op::Min
+                            : ModelBuilder::FpPartialEntry::Op::Max,
+                     eb, sb, 0, fn);
+            },
+            [&](bool is_signed, uint32_t eb, uint32_t sb, uint32_t bv_w, FunctionSymbol* fn) {
+                emit(is_signed ? ModelBuilder::FpPartialEntry::Op::ToSbv
+                               : ModelBuilder::FpPartialEntry::Op::ToUbv,
+                     eb, sb, bv_w, fn);
+            });
+        return out;
+    };
+    if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
+    if (bv_model_active_) return from_bv(bv_theory_.get());
+    return {};
+}
+
 Term* HelixSolver::congruence_root(Term* t) const {
     if (!t || !cc_ || bv_model_active_ || bv_quant_model_active_) return t;
     CCTerm* ct = cc_->get_cc_term(t);
@@ -2290,7 +2362,16 @@ Term* HelixSolver::simplify_term_rec(Term* t) {
         if (fn == smtlib::OR) return theory_.mk_or(ps);
         if (fn == smtlib::IMPLIES && ps.size() == 2) return theory_.mk_implies(ps[0], ps[1]);
         if (fn == smtlib::ITE && ps.size() == 3) return theory_.mk_ite(ps[0], ps[1], ps[2]);
-        if (fn == smtlib::EQUALS && ps.size() == 2) return theory_.mk_eq(ps[0], ps[1]);
+        if (fn == smtlib::EQUALS && ps.size() == 2) {
+            const Sort* s0 = ps[0]->sort()->real_sort();
+            if (s0->is_fp_sort() || s0->is_rm_sort()) {
+                if (Term* r = fp::rewrite_fp_eq(theory_, ps[0], ps[1])) return r;
+            }
+            return theory_.mk_eq(ps[0], ps[1]);
+        }
+        if (app->function()->is_intern() && fp::is_fp_operator_name(fn)) {
+            if (Term* r = fp::rewrite_fp_app(theory_, app->function(), ps)) return r;
+        }
         if (fn == smtlib::PLUS || fn == smtlib::MINUS || fn == smtlib::MUL) {
             if (cur->sort()->is_numeric_sort()) {
                 SMTAffineTerm aff = SMTAffineTerm::from_term(cur);

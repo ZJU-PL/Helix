@@ -652,20 +652,40 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
             if (!t1->sort()->equals_sort(t2->sort())) return;
             if (ctx.term_equal_now(d1, d2)) return;
             Sort* idx_s = t1->sort()->real_sort()->args()[0]->real_sort();
-            bool has_free_idx = !idx_s->is_bitvec_sort() || idx_s->bitvec_width() >= 63 ||
-                                uniq.size() < (1ULL << idx_s->bitvec_width());
+            uint64_t finite_dom = 0; // 0 => infinite or > 2^20
+            bool has_free_idx = true;
+            if (idx_s->is_bool_sort()) {
+                finite_dom = 2;
+                has_free_idx = uniq.size() < 2;
+            } else if (idx_s->is_rm_sort()) {
+                finite_dom = 5;
+                has_free_idx = uniq.size() < 5;
+            } else if (idx_s->is_bitvec_sort()) {
+                uint32_t w = idx_s->bitvec_width();
+                has_free_idx = (w >= 63) || (uniq.size() < (1ULL << w));
+                if (!has_free_idx && w <= 20) finite_dom = 1ULL << w;
+            } else if (idx_s->is_fp_sort()) {
+                uint32_t eb = idx_s->fp_exp_width();
+                uint32_t sb = idx_s->fp_sig_width();
+                uint32_t tot = eb + sb;
+                if (tot < 63) {
+                    uint64_t card = (1ULL << tot) - (1ULL << sb) + 3ULL;
+                    has_free_idx = uniq.size() < card;
+                    if (!has_free_idx && tot <= 16) finite_dom = card;
+                }
+            }
             if (has_free_idx) {
                 std::vector<AigLit> cl = base_lits;
                 cl.push_back(ctx.mk_term_eq_encoded(d1, d2));
                 ctx.emit(cl);
-            } else if (idx_s->bitvec_width() <= 20 && ctx.mk_bv_const) {
+            } else if (finite_dom > 0 && idx_s->is_bitvec_sort() && ctx.mk_bv_const) {
                 // Coverage + DISTINCT_N missing-witness clause: instead of eagerly expanding
                 // 2^w select terms, find an uncovered domain value `miss` in the current model
                 // and emit O(|uniq|) clause: explain(path) => (d1 == d2 OR OR (idx == miss)).
                 // When all 2^w values are already covered by store indices, section 2 checks
                 // every written domain index directly.
                 uint32_t w = idx_s->bitvec_width();
-                uint64_t dom = 1ULL << w;
+                uint64_t dom = finite_dom;
                 const bool is_bijection = (uniq.size() == dom && dom <= 128);
                 std::unordered_set<uint64_t> covered;
                 covered.reserve(uniq.size() * 2 + 1);
@@ -709,6 +729,28 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                             cl.push_back(ctx.mk_term_eq_encoded(ix, mc));
                         }
                         ctx.emit(cl);
+                    }
+                }
+            } else if (finite_dom > 0 && ctx.mk_finite_val) {
+                // Finite non-BV domain (Bool: 2, RoundingMode: 5, small FloatingPoint):
+                // find an uncovered concrete domain element and emit missing-witness lemma.
+                std::unordered_set<BvValKey, BvValKeyHash> covered;
+                covered.reserve(uniq.size() * 2 + 1);
+                for (Term* ix : uniq) {
+                    covered.insert(ctx.val_key(ix));
+                }
+                if (covered.size() < finite_dom) {
+                    for (uint64_t k = 0; k < finite_dom; ++k) {
+                        Term* mc = ctx.mk_finite_val(k, idx_s);
+                        if (!mc) break;
+                        if (covered.count(ctx.val_key(mc))) continue;
+                        std::vector<AigLit> cl = base_lits;
+                        cl.push_back(ctx.mk_term_eq_encoded(d1, d2));
+                        for (Term* ix : uniq) {
+                            cl.push_back(ctx.mk_term_eq_encoded(ix, mc));
+                        }
+                        ctx.emit(cl);
+                        break;
                     }
                 }
             }

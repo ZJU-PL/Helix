@@ -252,6 +252,9 @@ public:
     sort int_sort();
     sort real_sort();
     sort bv_sort(unsigned sz);
+    sort fpa_sort(unsigned ebits, unsigned sbits);
+    template <unsigned N> sort fpa_sort();
+    sort fpa_rounding_mode();
     sort array_sort(const sort& dom, const sort& rng);
     sort set_sort(const sort& s);
     sort datatype(const symbol& name, const constructors& cs);
@@ -302,6 +305,10 @@ public:
     expr real_const(const std::string& name);
     expr bv_const(const char* name, unsigned sz);
     expr bv_const(const std::string& name, unsigned sz);
+    expr fpa_const(const char* name, unsigned ebits, unsigned sbits);
+    expr fpa_const(const std::string& name, unsigned ebits, unsigned sbits);
+    expr fpa_rm_const(const char* name);
+    expr fpa_rm_const(const std::string& name);
     expr fresh_const(const char* prefix, const sort& s);
 
     expr bool_val(bool b);
@@ -322,6 +329,11 @@ public:
     expr bv_val(uint64_t n, unsigned sz);
     expr bv_val(const char* n, unsigned sz);
     expr bv_val(unsigned sz, const bool* bits);
+    expr fpa_val(float v);
+    expr fpa_val(double v);
+    expr fpa_val(float v, const sort& s);
+    expr fpa_val(double v, const sort& s);
+    expr fpa_val(int v, const sort& s);
     expr num_val(int n, const sort& s);
     expr num_val(unsigned n, const sort& s);
     expr num_val(int64_t n, const sort& s);
@@ -545,10 +557,14 @@ public:
     bool is_real() const { return sort_kind() == HELIX_REAL_SORT; }
     bool is_arith() const { return is_int() || is_real(); }
     bool is_bv() const { return sort_kind() == HELIX_BV_SORT; }
+    bool is_fpa() const { return sort_kind() == HELIX_FLOATING_POINT_SORT; }
+    bool is_fpa_rm() const { return sort_kind() == HELIX_ROUNDING_MODE_SORT; }
     bool is_array() const { return sort_kind() == HELIX_ARRAY_SORT; }
     bool is_datatype() const { return sort_kind() == HELIX_DATATYPE_SORT; }
     bool is_finite_field() const { return sort_kind() == HELIX_FINITE_FIELD_SORT; }
     unsigned bv_size() const { unsigned r = Helix_get_bv_sort_size(ctx(), *this); check_error(); return r; }
+    unsigned fpa_ebits() const { unsigned r = Helix_fpa_get_ebits(ctx(), *this); check_error(); return r; }
+    unsigned fpa_sbits() const { unsigned r = Helix_fpa_get_sbits(ctx(), *this); check_error(); return r; }
     sort array_domain() const { sort r(ctx(), Helix_get_array_sort_domain(ctx(), *this)); check_error(); return r; }
     sort array_range() const { sort r(ctx(), Helix_get_array_sort_range(ctx(), *this)); check_error(); return r; }
     func_decl_vector constructors() const;
@@ -669,6 +685,8 @@ public:
     bool is_real() const { return get_sort().is_real(); }
     bool is_arith() const { return get_sort().is_arith(); }
     bool is_bv() const { return get_sort().is_bv(); }
+    bool is_fpa() const { return get_sort().is_fpa(); }
+    bool is_fpa_rm() const { return get_sort().is_fpa_rm(); }
     bool is_array() const { return get_sort().is_array(); }
     bool is_datatype() const { return get_sort().is_datatype(); }
     bool is_finite_field() const { return get_sort().is_finite_field(); }
@@ -828,6 +846,7 @@ public:
     int64_t as_int64() const { return get_numeral_int64(); }
     uint64_t as_uint64() const { return get_numeral_uint64(); }
     double as_double() const { double d = Helix_get_numeral_double(ctx(), ast_); check_error(); return d; }
+    double get_numeral_double() const { return as_double(); }
     std::string get_numeral_string() const {
         std::string s = Helix_get_numeral_string(ctx(), ast_);
         check_error();
@@ -2987,6 +3006,12 @@ inline sort context::bool_sort() { return sort(*this, Helix_mk_bool_sort(ctx_));
 inline sort context::int_sort() { return sort(*this, Helix_mk_int_sort(ctx_)); }
 inline sort context::real_sort() { return sort(*this, Helix_mk_real_sort(ctx_)); }
 inline sort context::bv_sort(unsigned sz) { sort r(*this, Helix_mk_bv_sort(ctx_, sz)); check_error(); return r; }
+inline sort context::fpa_sort(unsigned ebits, unsigned sbits) { sort r(*this, Helix_mk_fpa_sort(ctx_, ebits, sbits)); check_error(); return r; }
+template <> inline sort context::fpa_sort<16>() { sort r(*this, Helix_mk_fpa_sort_16(ctx_)); check_error(); return r; }
+template <> inline sort context::fpa_sort<32>() { sort r(*this, Helix_mk_fpa_sort_32(ctx_)); check_error(); return r; }
+template <> inline sort context::fpa_sort<64>() { sort r(*this, Helix_mk_fpa_sort_64(ctx_)); check_error(); return r; }
+template <> inline sort context::fpa_sort<128>() { sort r(*this, Helix_mk_fpa_sort_128(ctx_)); check_error(); return r; }
+inline sort context::fpa_rounding_mode() { sort r(*this, Helix_mk_fpa_rounding_mode_sort(ctx_)); check_error(); return r; }
 inline sort context::array_sort(const sort& dom, const sort& rng) { sort r(*this, Helix_mk_array_sort(ctx_, dom, rng)); check_error(); return r; }
 inline sort context::set_sort(const sort& s) { sort r(*this, Helix_mk_set_sort(ctx_, s)); check_error(); return r; }
 inline sort context::datatype(const symbol& name, const constructors& cs) {
@@ -3184,6 +3209,10 @@ inline expr context::real_const(const char* name) { return constant(name, real_s
 inline expr context::real_const(const std::string& name) { return real_const(name.c_str()); }
 inline expr context::bv_const(const char* name, unsigned sz) { return constant(name, bv_sort(sz)); }
 inline expr context::bv_const(const std::string& name, unsigned sz) { return bv_const(name.c_str(), sz); }
+inline expr context::fpa_const(const char* name, unsigned ebits, unsigned sbits) { return constant(name, fpa_sort(ebits, sbits)); }
+inline expr context::fpa_const(const std::string& name, unsigned ebits, unsigned sbits) { return fpa_const(name.c_str(), ebits, sbits); }
+inline expr context::fpa_rm_const(const char* name) { return constant(name, fpa_rounding_mode()); }
+inline expr context::fpa_rm_const(const std::string& name) { return fpa_rm_const(name.c_str()); }
 inline expr context::fresh_const(const char* prefix, const sort& s) { expr r(*this, Helix_mk_fresh_const(ctx_, prefix, s)); check_error(); return r; }
 
 inline expr context::bool_val(bool b) { return expr(*this, b ? Helix_mk_true(ctx_) : Helix_mk_false(ctx_)); }
@@ -3207,6 +3236,11 @@ inline expr context::bv_val(int64_t n, unsigned sz) { return expr(*this, Helix_m
 inline expr context::bv_val(uint64_t n, unsigned sz) { return expr(*this, Helix_mk_unsigned_int64(ctx_, n, bv_sort(sz))); }
 inline expr context::bv_val(const char* n, unsigned sz) { expr r(*this, Helix_mk_numeral(ctx_, n, bv_sort(sz))); check_error(); return r; }
 inline expr context::bv_val(unsigned sz, const bool* bits) { expr r(*this, Helix_mk_bv_numeral(ctx_, sz, bits)); check_error(); return r; }
+inline expr context::fpa_val(float v) { return fpa_val(v, fpa_sort<32>()); }
+inline expr context::fpa_val(double v) { return fpa_val(v, fpa_sort<64>()); }
+inline expr context::fpa_val(float v, const sort& s) { expr r(*this, Helix_mk_fpa_numeral_float(ctx_, v, s)); check_error(); return r; }
+inline expr context::fpa_val(double v, const sort& s) { expr r(*this, Helix_mk_fpa_numeral_double(ctx_, v, s)); check_error(); return r; }
+inline expr context::fpa_val(int v, const sort& s) { expr r(*this, Helix_mk_fpa_numeral_int(ctx_, v, s)); check_error(); return r; }
 inline expr context::num_val(int n, const sort& s) { expr r(*this, Helix_mk_int(ctx_, n, s)); check_error(); return r; }
 inline expr context::num_val(unsigned n, const sort& s) { expr r(*this, Helix_mk_unsigned_int(ctx_, n, s)); check_error(); return r; }
 inline expr context::num_val(int64_t n, const sort& s) { expr r(*this, Helix_mk_int64(ctx_, n, s)); check_error(); return r; }
@@ -3520,5 +3554,123 @@ inline expr expr::ext_rotate_right(const expr& n) const { return helix::ext_rota
 inline expr expr::operator[](const expr& i) const { return select(*this, i); }
 template <typename T, std::enable_if_t<is_non_bool_integral_v<T>, int>>
 inline expr expr::operator[](T i) const { return select(*this, i); }
+
+// Floating-point helpers
+inline expr fpa_rne(context& c) { expr r(c, Helix_mk_fpa_rne(c)); c.check_error(); return r; }
+inline expr fpa_rna(context& c) { expr r(c, Helix_mk_fpa_rna(c)); c.check_error(); return r; }
+inline expr fpa_rtp(context& c) { expr r(c, Helix_mk_fpa_rtp(c)); c.check_error(); return r; }
+inline expr fpa_rtn(context& c) { expr r(c, Helix_mk_fpa_rtn(c)); c.check_error(); return r; }
+inline expr fpa_rtz(context& c) { expr r(c, Helix_mk_fpa_rtz(c)); c.check_error(); return r; }
+inline expr fpa_nan(const sort& s) { expr r(s.ctx(), Helix_mk_fpa_nan(s.ctx(), s)); s.check_error(); return r; }
+inline expr fpa_pos_inf(const sort& s) { expr r(s.ctx(), Helix_mk_fpa_inf(s.ctx(), s, false)); s.check_error(); return r; }
+inline expr fpa_neg_inf(const sort& s) { expr r(s.ctx(), Helix_mk_fpa_inf(s.ctx(), s, true)); s.check_error(); return r; }
+inline expr fpa_pos_zero(const sort& s) { expr r(s.ctx(), Helix_mk_fpa_zero(s.ctx(), s, false)); s.check_error(); return r; }
+inline expr fpa_neg_zero(const sort& s) { expr r(s.ctx(), Helix_mk_fpa_zero(s.ctx(), s, true)); s.check_error(); return r; }
+inline expr fpa_fp(const expr& sgn, const expr& exp, const expr& sig) {
+    check_context(sgn, exp); check_context(sgn, sig);
+    expr r(sgn.ctx(), Helix_mk_fpa_fp(sgn.ctx(), sgn, exp, sig)); sgn.check_error(); return r;
+}
+inline expr fpa_abs(const expr& a) { expr r(a.ctx(), Helix_mk_fpa_abs(a.ctx(), a)); a.check_error(); return r; }
+inline expr fpa_neg(const expr& a) { expr r(a.ctx(), Helix_mk_fpa_neg(a.ctx(), a)); a.check_error(); return r; }
+inline expr fpa_add(const expr& rm, const expr& a, const expr& b) {
+    check_context(rm, a); check_context(rm, b);
+    expr r(rm.ctx(), Helix_mk_fpa_add(rm.ctx(), rm, a, b)); rm.check_error(); return r;
+}
+inline expr fpa_sub(const expr& rm, const expr& a, const expr& b) {
+    check_context(rm, a); check_context(rm, b);
+    expr r(rm.ctx(), Helix_mk_fpa_sub(rm.ctx(), rm, a, b)); rm.check_error(); return r;
+}
+inline expr fpa_mul(const expr& rm, const expr& a, const expr& b) {
+    check_context(rm, a); check_context(rm, b);
+    expr r(rm.ctx(), Helix_mk_fpa_mul(rm.ctx(), rm, a, b)); rm.check_error(); return r;
+}
+inline expr fpa_div(const expr& rm, const expr& a, const expr& b) {
+    check_context(rm, a); check_context(rm, b);
+    expr r(rm.ctx(), Helix_mk_fpa_div(rm.ctx(), rm, a, b)); rm.check_error(); return r;
+}
+inline expr fpa_fma(const expr& rm, const expr& a, const expr& b, const expr& c) {
+    check_context(rm, a); check_context(rm, b); check_context(rm, c);
+    expr r(rm.ctx(), Helix_mk_fpa_fma(rm.ctx(), rm, a, b, c)); rm.check_error(); return r;
+}
+inline expr fpa_sqrt(const expr& rm, const expr& a) {
+    check_context(rm, a);
+    expr r(rm.ctx(), Helix_mk_fpa_sqrt(rm.ctx(), rm, a)); rm.check_error(); return r;
+}
+inline expr fpa_rem(const expr& a, const expr& b) {
+    check_context(a, b);
+    expr r(a.ctx(), Helix_mk_fpa_rem(a.ctx(), a, b)); a.check_error(); return r;
+}
+inline expr fpa_round_to_integral(const expr& rm, const expr& a) {
+    check_context(rm, a);
+    expr r(rm.ctx(), Helix_mk_fpa_round_to_integral(rm.ctx(), rm, a)); rm.check_error(); return r;
+}
+inline expr fpa_min(const expr& a, const expr& b) {
+    check_context(a, b);
+    expr r(a.ctx(), Helix_mk_fpa_min(a.ctx(), a, b)); a.check_error(); return r;
+}
+inline expr fpa_max(const expr& a, const expr& b) {
+    check_context(a, b);
+    expr r(a.ctx(), Helix_mk_fpa_max(a.ctx(), a, b)); a.check_error(); return r;
+}
+inline expr fpa_eq(const expr& a, const expr& b) {
+    check_context(a, b);
+    expr r(a.ctx(), Helix_mk_fpa_eq(a.ctx(), a, b)); a.check_error(); return r;
+}
+inline expr fpa_lt(const expr& a, const expr& b) {
+    check_context(a, b);
+    expr r(a.ctx(), Helix_mk_fpa_lt(a.ctx(), a, b)); a.check_error(); return r;
+}
+inline expr fpa_le(const expr& a, const expr& b) {
+    check_context(a, b);
+    expr r(a.ctx(), Helix_mk_fpa_leq(a.ctx(), a, b)); a.check_error(); return r;
+}
+inline expr fpa_gt(const expr& a, const expr& b) {
+    check_context(a, b);
+    expr r(a.ctx(), Helix_mk_fpa_gt(a.ctx(), a, b)); a.check_error(); return r;
+}
+inline expr fpa_ge(const expr& a, const expr& b) {
+    check_context(a, b);
+    expr r(a.ctx(), Helix_mk_fpa_geq(a.ctx(), a, b)); a.check_error(); return r;
+}
+inline expr fpa_is_normal(const expr& a) { expr r(a.ctx(), Helix_mk_fpa_is_normal(a.ctx(), a)); a.check_error(); return r; }
+inline expr fpa_is_subnormal(const expr& a) { expr r(a.ctx(), Helix_mk_fpa_is_subnormal(a.ctx(), a)); a.check_error(); return r; }
+inline expr fpa_is_zero(const expr& a) { expr r(a.ctx(), Helix_mk_fpa_is_zero(a.ctx(), a)); a.check_error(); return r; }
+inline expr fpa_is_inf(const expr& a) { expr r(a.ctx(), Helix_mk_fpa_is_infinite(a.ctx(), a)); a.check_error(); return r; }
+inline expr fpa_is_nan(const expr& a) { expr r(a.ctx(), Helix_mk_fpa_is_nan(a.ctx(), a)); a.check_error(); return r; }
+inline expr fpa_is_negative(const expr& a) { expr r(a.ctx(), Helix_mk_fpa_is_negative(a.ctx(), a)); a.check_error(); return r; }
+inline expr fpa_is_positive(const expr& a) { expr r(a.ctx(), Helix_mk_fpa_is_positive(a.ctx(), a)); a.check_error(); return r; }
+inline expr fpa_to_fp_bv(const expr& bv, const sort& s) {
+    check_context(bv, s);
+    expr r(bv.ctx(), Helix_mk_fpa_to_fp_bv(bv.ctx(), bv, s)); bv.check_error(); return r;
+}
+inline expr fpa_to_fp(const expr& rm, const expr& t, const sort& s) {
+    check_context(rm, t); check_context(rm, s);
+    sort ts = t.get_sort();
+    Helix_ast raw = nullptr;
+    if (ts.is_fpa()) {
+        raw = Helix_mk_fpa_to_fp_float(rm.ctx(), rm, t, s);
+    } else if (ts.is_bv()) {
+        raw = Helix_mk_fpa_to_fp_signed(rm.ctx(), rm, t, s);
+    } else {
+        raw = Helix_mk_fpa_to_fp_real(rm.ctx(), rm, t, s);
+    }
+    rm.check_error();
+    return expr(rm.ctx(), raw);
+}
+inline expr fpa_to_fp_unsigned(const expr& rm, const expr& bv, const sort& s) {
+    check_context(rm, bv); check_context(rm, s);
+    expr r(rm.ctx(), Helix_mk_fpa_to_fp_unsigned(rm.ctx(), rm, bv, s)); rm.check_error(); return r;
+}
+inline expr fpa_to_ubv(const expr& rm, const expr& fp, unsigned sz) {
+    check_context(rm, fp);
+    expr r(rm.ctx(), Helix_mk_fpa_to_ubv(rm.ctx(), rm, fp, sz)); rm.check_error(); return r;
+}
+inline expr fpa_to_sbv(const expr& rm, const expr& fp, unsigned sz) {
+    check_context(rm, fp);
+    expr r(rm.ctx(), Helix_mk_fpa_to_sbv(rm.ctx(), rm, fp, sz)); rm.check_error(); return r;
+}
+inline expr fpa_to_real(const expr& fp) {
+    expr r(fp.ctx(), Helix_mk_fpa_to_real(fp.ctx(), fp)); fp.check_error(); return r;
+}
 
 } // namespace helix

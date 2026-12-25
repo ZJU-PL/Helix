@@ -13,6 +13,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 # ---------------------------------------------------------------------------
 option(HELIX_ENABLE_LTO "Enable interprocedural optimization (LTO) in Release builds" ON)
 option(HELIX_ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(HELIX_USE_MPFR "Use MPFR for fast concrete floating-point arithmetic (falls back to SymFPU+GMP when unavailable)" ON)
 option(HELIX_USE_LIBPOLY "Enable MCSAT nonlinear arithmetic solver using LibPoly" ON)
 option(HELIX_USE_CADICAL "Use CaDiCaL SAT backend (required when ON)" ON)
 option(HELIX_CADICAL_FALLBACK_DOWNLOAD "Automatically download and build bundled CaDiCaL when system CaDiCaL >= 3 is unavailable" ON)
@@ -51,6 +52,19 @@ endif()
 # Dependencies
 # ---------------------------------------------------------------------------
 find_package(GMP REQUIRED)
+
+set(HELIX_HAS_MPFR OFF)
+if(HELIX_USE_MPFR)
+    find_package(MPFR QUIET)
+    if(MPFR_FOUND)
+        set(HELIX_HAS_MPFR ON)
+        message(STATUS "Helix: Found MPFR ${MPFR_VERSION} (${MPFR_LIBRARY}, headers: ${MPFR_INCLUDE_DIR})")
+    else()
+        message(STATUS "Helix: MPFR not found; floating-point concrete evaluation will use SymFPU+GMP")
+    endif()
+else()
+    message(STATUS "Helix: MPFR disabled (HELIX_USE_MPFR=OFF); floating-point concrete evaluation will use SymFPU+GMP")
+endif()
 
 set(HELIX_HAS_LIBPOLY OFF)
 if(HELIX_USE_LIBPOLY)
@@ -208,6 +222,7 @@ install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/HelixConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/HelixConfigVersion.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindGMP.cmake"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindMPFR.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindLibPoly.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindCaDiCaL.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FetchCaDiCaL.cmake"

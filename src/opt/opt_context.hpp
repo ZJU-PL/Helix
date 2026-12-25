@@ -24,6 +24,7 @@ struct OptModelSnapshot {
     std::vector<ModelBuilder::FuncInterpData> func_interps;
     std::vector<std::pair<Sort*, std::vector<Term*>>> sort_universes;
     std::vector<ModelBuilder::DivZeroEntry> div_zero_interps;
+    std::vector<ModelBuilder::FpPartialEntry> fp_partial_interps;
 };
 
 struct OptStats {
@@ -141,7 +142,8 @@ private:
                          const std::string& wmodel_str,
                          const std::vector<ModelBuilder::FuncInterpData>& wfis,
                          const std::vector<std::pair<Sort*, std::vector<Term*>>>& wunivs,
-                         const std::vector<ModelBuilder::DivZeroEntry>& wdz);
+                         const std::vector<ModelBuilder::DivZeroEntry>& wdz,
+                         const std::vector<ModelBuilder::FpPartialEntry>& wfp);
     void reset_pareto();
     LBool execute_lex(WorkerState& ws, const std::vector<Term*>& assumptions);
     LBool execute_box(WorkerState& ws, const std::vector<Term*>& assumptions);

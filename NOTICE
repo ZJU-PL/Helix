@@ -16,33 +16,42 @@ Upstream Projects and Acknowledgements
 
 2. Bitwuzla (MIT)
    https://github.com/bitwuzla/bitwuzla
-   Helix's standalone bit-vector stack (AIG CNF encoding, BV/Core
-   rewriting, preprocessing, BV invertibility rules, local search,
-   quantifier preprocessing, and modular UF/Array refinement) draws
-   architectural and algorithmic inspiration from Bitwuzla.
+   Helix's standalone bit-vector and floating-point stacks (AIG CNF encoding,
+   BV/Core/FP rewriting, preprocessing, BV invertibility rules, local search,
+   quantifier preprocessing, SymFPU word-blasting, and modular UF/Array
+   refinement) draw architectural and algorithmic inspiration from Bitwuzla.
 
-3. CaDiCaL (MIT, optional external dependency)
+3. SymFPU (BSD-3-Clause / GPL-3.0, bundled in third_party/symfpu/)
+   https://github.com/martin-cs/symfpu
+   Used for bit-accurate IEEE-754 floating-point word-blasting and concrete
+   evaluation (including Bitwuzla's experimental-format patches).
+
+4. MPFR (LGPL-3.0, optional external dependency)
+   https://www.mpfr.org/
+   Optionally used for fast arbitrary-precision floating-point evaluation.
+
+5. CaDiCaL (MIT, optional external dependency)
    https://github.com/arminbiere/cadical
    Optionally linked via its C IPASIR/ccadical API when installed.
 
-4. GMP (LGPL-3.0 / GPL-2.0)
+6. GMP (LGPL-3.0 / GPL-2.0)
    https://gmplib.org/
    Used for exact arbitrary-precision integer and rational arithmetic.
 
-5. Yices 2 (GPL-3.0)
+7. Yices 2 (GPL-3.0)
    https://github.com/SRI-CSL/yices2
    Helix's independent MCSAT (Model-Constructing Satisfiability) engine for
    nonlinear real and integer arithmetic draws architectural and algorithmic
    inspiration from Yices 2's MCSAT framework, implemented independently in
    modern C++20.
 
-6. LibPoly (LGPL-3.0, optional external dependency)
+8. LibPoly (LGPL-3.0, optional external dependency)
    https://github.com/SRI-CSL/libpoly
    Optionally used for exact multivariate polynomial arithmetic, real algebraic
    numbers, feasibility sets, and cylindrical algebraic decomposition (CAD)
    projection in the MCSAT nonlinear arithmetic plugin.
 
-7. External Regression Test Cases (tests/regress/)
+9. External Regression Test Cases (tests/regress/)
    - Bitwuzla regression tests (`bitwuzla__*`, MIT License, see tests/regress/LICENSE.bitwuzla)
      https://github.com/bitwuzla/bitwuzla
    - cvc5 regression tests (`cvc5__*`, Modified BSD-3-Clause License, see tests/regress/LICENSE.cvc5)

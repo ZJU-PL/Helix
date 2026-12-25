@@ -28,6 +28,7 @@ struct MaxSmtResult {
     std::vector<ModelBuilder::FuncInterpData> func_interps;
     std::vector<std::pair<Sort*, std::vector<Term*>>> sort_universes;
     std::vector<ModelBuilder::DivZeroEntry> div_zero_interps;
+    std::vector<ModelBuilder::FpPartialEntry> fp_partial_interps;
 };
 
 struct MaxSmtConfig {
@@ -56,6 +57,18 @@ void capture_solver_model(HelixSolver& s,
                           std::string& out_model_str,
                           std::vector<ModelBuilder::FuncInterpData>& out_fis,
                           std::vector<std::pair<Sort*, std::vector<Term*>>>& out_univs,
-                          std::vector<ModelBuilder::DivZeroEntry>& out_dz);
+                          std::vector<ModelBuilder::DivZeroEntry>& out_dz,
+                          std::vector<ModelBuilder::FpPartialEntry>& out_fp_partials);
+
+// Returns true if `root` mentions any FloatingPoint/RoundingMode sort or FP operator.
+bool term_contains_fp(const Term* root);
+
+// Build an exact BitVec-encoded Boolean constraint equivalent to
+//   `sum_{i: !softs[i].formula} softs[i].weight <= bound` (if `!strict`)
+//   or `< bound` (if `strict`), avoiding Int/Real sorts for FP/BV compatibility.
+Term* build_bv_cost_bound(Theory& th,
+                          const std::vector<SoftConstraint>& softs,
+                          const Rational& bound,
+                          bool strict);
 
 } // namespace helix::opt

@@ -4,6 +4,8 @@
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "proof/model_prover.hpp"
+#include "theory/fp/fp_rewriter.hpp"
+#include "theory/fp/fp_value.hpp"
 
 #include <sstream>
 #include <unordered_set>
@@ -26,6 +28,8 @@ Term* ModelBuilder::get_default_value(Sort* sort, std::unordered_set<Sort*>& vis
     if (rs->is_int_sort()) return th_.numeral(0, rs);
     if (rs->is_real_sort()) return th_.constant(Rational::zero(), rs);
     if (rs->is_bitvec_sort()) return th_.bitvec_const(BigInt(0), rs->bitvec_width());
+    if (rs->is_fp_sort()) return th_.fp_pos_zero(rs->fp_exp_width(), rs->fp_sig_width());
+    if (rs->is_rm_sort()) return th_.rm_const(fp::RoundingMode::RNE);
     if (rs->is_finite_field_sort()) return th_.ff_const(BigInt(0), rs->ff_order());
     if (rs->is_array_sort()) {
         if (visiting.size() >= 16 || !visiting.insert(rs).second) {
@@ -179,6 +183,16 @@ Term* ModelBuilder::pick_distinct_value(Sort* sort, Term* avoid) {
         Term* z = th_.bitvec_const(BigInt(0), w);
         return avoid == z ? th_.bitvec_const(BigInt(1), w) : z;
     }
+    if (rs->is_fp_sort()) {
+        uint32_t eb = rs->fp_exp_width();
+        uint32_t sb = rs->fp_sig_width();
+        Term* pz = th_.fp_pos_zero(eb, sb);
+        return avoid == pz ? th_.fp_neg_zero(eb, sb) : pz;
+    }
+    if (rs->is_rm_sort()) {
+        Term* rne = th_.rm_const(fp::RoundingMode::RNE);
+        return avoid == rne ? th_.rm_const(fp::RoundingMode::RNA) : rne;
+    }
     if (rs->is_finite_field_sort()) {
         BigInt order = rs->ff_order();
         Term* z = th_.ff_const(BigInt(0), order);
@@ -235,6 +249,26 @@ Term* ModelBuilder::pick_fresh_value(Sort* sort, const std::unordered_set<Term*>
         uint64_t limit = (w < 16) ? (1ULL << w) : 65536ULL;
         for (uint64_t i = 0; i < limit; ++i) {
             Term* cand = th_.bitvec_const(BigInt(std::to_string(i)), w);
+            if (!forbidden.count(cand)) return cand;
+        }
+        return nullptr;
+    }
+    if (rs->is_fp_sort()) {
+        uint32_t eb = rs->fp_exp_width();
+        uint32_t sb = rs->fp_sig_width();
+        uint32_t tot = eb + sb;
+        uint64_t limit = (tot < 16) ? (1ULL << tot) : 65536ULL;
+        for (uint64_t i = 0; i < limit; ++i) {
+            Term* cand = th_.fp_const(BigInt(i), eb, sb);
+            if (!forbidden.count(cand)) return cand;
+        }
+        return nullptr;
+    }
+    if (rs->is_rm_sort()) {
+        for (fp::RoundingMode rm : {fp::RoundingMode::RNE, fp::RoundingMode::RNA,
+                                    fp::RoundingMode::RTP, fp::RoundingMode::RTN,
+                                    fp::RoundingMode::RTZ}) {
+            Term* cand = th_.rm_const(rm);
             if (!forbidden.count(cand)) return cand;
         }
         return nullptr;
@@ -352,6 +386,28 @@ Term* ModelBuilder::pick_fresh_value(Sort* sort, const std::unordered_set<Term*>
                         for (uint64_t k = 1; k <= max_tries && BigInt(std::to_string(k)).compare(order) < 0; ++k) {
                             std::vector<Term*> args = base_args;
                             args[i] = th_.ff_const(BigInt(std::to_string(k)), order);
+                            Term* cand = th_.term(cf, args);
+                            if (!forb.count(cand)) return cand;
+                        }
+                    } else if (s->is_fp_sort()) {
+                        uint32_t eb = s->fp_exp_width();
+                        uint32_t sb = s->fp_sig_width();
+                        uint32_t tot = eb + sb;
+                        uint64_t limit = (tot < 16) ? (1ULL << tot) : (max_tries + 1);
+                        for (uint64_t k = 1; k <= max_tries && k < limit; ++k) {
+                            std::vector<Term*> args = base_args;
+                            args[i] = th_.fp_const(BigInt(k), eb, sb);
+                            Term* cand = th_.term(cf, args);
+                            if (!forb.count(cand)) return cand;
+                        }
+                    } else if (s->is_rm_sort()) {
+                        for (fp::RoundingMode rm : {fp::RoundingMode::RNE, fp::RoundingMode::RNA,
+                                                    fp::RoundingMode::RTP, fp::RoundingMode::RTN,
+                                                    fp::RoundingMode::RTZ}) {
+                            Term* rv = th_.rm_const(rm);
+                            if (rv == base_args[i]) continue;
+                            std::vector<Term*> args = base_args;
+                            args[i] = rv;
                             Term* cand = th_.term(cf, args);
                             if (!forb.count(cand)) return cand;
                         }
@@ -1437,9 +1493,18 @@ void model_unwrap_array(Term* t, Term*& base_out, std::vector<std::pair<Term*, T
 bool model_values_equal_ext(Term* a, Term* b) {
     if (a == b) return true;
     if (!a || !b) return false;
-    if (a->is_constant() && b->is_constant() &&
-        a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
-        return a->as_const()->rational() == b->as_const()->rational();
+    if (a->is_constant() && b->is_constant()) {
+        if (a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
+            return a->as_const()->rational() == b->as_const()->rational();
+        }
+        if (a->as_const()->is_fp() && b->as_const()->is_fp()) {
+            return a->sort()->real_sort()->equals_sort(b->sort()->real_sort()) &&
+                   a->as_const()->as_bigint() == b->as_const()->as_bigint();
+        }
+    }
+    fp::RoundingMode rma, rmb;
+    if (Theory::is_rm_const(a, &rma) && Theory::is_rm_const(b, &rmb)) {
+        return rma == rmb;
     }
     if (a->is_application() && b->is_application()) {
         auto* aa = a->as_app();
@@ -1550,6 +1615,8 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
 
     if (name == smtlib::TRUE_SYM) return th_.true_term();
     if (name == smtlib::FALSE_SYM) return th_.false_term();
+    fp::RoundingMode rm_val;
+    if (Theory::is_rm_const(app, &rm_val)) return th_.rm_const(rm_val);
     if (name == smtlib::NOT) return evaluate(ps[0]) == th_.true_term() ? th_.false_term() : th_.true_term();
     if (name == smtlib::AND) {
         for (Term* p : ps) if (evaluate(p) == th_.false_term()) return th_.false_term();
@@ -1734,6 +1801,11 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
     // BV <-> Int conversions and BitVec operations (shared with snapshot model evaluator)
     if (Term* bv_res = eval_bv_app(th_, app, [this](Term* p) { return evaluate(p); })) {
         return bv_res;
+    }
+
+    // FloatingPoint operations, comparisons, predicates, and conversions
+    if (Term* fp_res = eval_fp_app(th_, app, [this](Term* p) { return evaluate(p); }, false)) {
+        return fp_res;
     }
 
     // Datatypes
@@ -1955,10 +2027,7 @@ Term* ModelBuilder::eval_checked(Term* term, bool& verifiable) {
                 bool oki = true;
                 Term* cur = eval_checked(ps[i], oki);
                 if (!oki) { verifiable = false; return th_.false_term(); }
-                if (prev->is_constant() && cur->is_constant() &&
-                    prev->sort()->is_numeric_sort() && cur->sort()->is_numeric_sort()) {
-                    if (prev->as_const()->rational() != cur->as_const()->rational()) return th_.false_term();
-                } else if (prev != cur) {
+                if (!model_values_equal_ext(prev, cur)) {
                     return th_.false_term();
                 }
                 prev = cur;
@@ -1976,10 +2045,7 @@ Term* ModelBuilder::eval_checked(Term* term, bool& verifiable) {
             }
             for (size_t i = 0; i < vals.size(); ++i) {
                 for (size_t j = i + 1; j < vals.size(); ++j) {
-                    if (vals[i]->is_constant() && vals[j]->is_constant() &&
-                        vals[i]->sort()->is_numeric_sort() && vals[j]->sort()->is_numeric_sort()) {
-                        if (vals[i]->as_const()->rational() == vals[j]->as_const()->rational()) return th_.false_term();
-                    } else if (vals[i] == vals[j]) {
+                    if (model_values_equal_ext(vals[i], vals[j])) {
                         return th_.false_term();
                     }
                 }
@@ -2505,6 +2571,231 @@ Term* ModelBuilder::eval_bv_app(Theory& th, ApplicationTerm* app,
             else r = (pw > 0 && va == half && vb == mod - BigInt(1));
             return r ? th.true_term() : th.false_term();
         }
+    }
+    return nullptr;
+}
+
+Term* ModelBuilder::eval_fp_app(Theory& th, ApplicationTerm* app,
+                                const std::function<Term*(Term*)>& eval_child,
+                                bool default_on_unspecified,
+                                const std::vector<FpPartialEntry>* fp_partials) {
+    FunctionSymbol* fn = app->function();
+    if (!fn->is_intern() || fn->is_uninterpreted_internal()) return nullptr;
+    std::string_view name = fn->name();
+    if (!fp::is_fp_operator_name(name)) return nullptr;
+    auto ps = app->parameters();
+
+    auto eval_fp_v = [&](Term* p, fp::FpValue& out) -> bool {
+        Term* v = eval_child(p);
+        return fp::get_fp_constant(v, out);
+    };
+    auto eval_rm_v = [&](Term* p, fp::RoundingMode& out) -> bool {
+        Term* v = eval_child(p);
+        return Theory::is_rm_const(v, &out);
+    };
+    auto eval_bv_v = [&](Term* p, BigInt& out) -> bool {
+        Term* v = eval_child(p);
+        if (!v || !v->is_constant() || !v->as_const()->is_bitvec()) return false;
+        out = v->as_const()->as_bigint();
+        return true;
+    };
+    auto eval_rat_v = [&](Term* p, Rational& out) -> bool {
+        Term* v = eval_child(p);
+        if (v && v->is_constant() && v->sort()->real_sort()->is_numeric_sort()) {
+            out = v->as_const()->rational();
+            if (out.is_rational()) return true;
+        }
+        return fp::eval_const_rational(p, out);
+    };
+
+    if (name == smtlib::FP && ps.size() == 3 &&
+        ps[0]->sort()->real_sort()->is_bitvec_sort() &&
+        ps[1]->sort()->real_sort()->is_bitvec_sort() &&
+        ps[2]->sort()->real_sort()->is_bitvec_sort()) {
+        BigInt s_v, e_v, m_v;
+        if (eval_bv_v(ps[0], s_v) && eval_bv_v(ps[1], e_v) && eval_bv_v(ps[2], m_v)) {
+            uint32_t eb = ps[1]->sort()->real_sort()->bitvec_width();
+            uint32_t mw = ps[2]->sort()->real_sort()->bitvec_width();
+            return fp::mk_fp_constant(th, fp::FpValue::from_components(!s_v.is_zero(), eb, e_v, mw, m_v));
+        }
+        return nullptr;
+    }
+    if ((name == smtlib::FP_ABS || name == smtlib::FP_NEG) && ps.size() == 1) {
+        fp::FpValue fa(2, 2, BigInt::zero());
+        if (!eval_fp_v(ps[0], fa)) return nullptr;
+        return fp::mk_fp_constant(th, name == smtlib::FP_ABS ? fa.fp_abs() : fa.fp_neg());
+    }
+    if (ps.size() == 1 &&
+        (name == smtlib::FP_IS_NORMAL || name == smtlib::FP_IS_SUBNORMAL ||
+         name == smtlib::FP_IS_ZERO || name == smtlib::FP_IS_INFINITE ||
+         name == smtlib::FP_IS_NAN || name == smtlib::FP_IS_NEGATIVE ||
+         name == smtlib::FP_IS_POSITIVE)) {
+        fp::FpValue fa(2, 2, BigInt::zero());
+        if (!eval_fp_v(ps[0], fa)) return nullptr;
+        bool r = false;
+        if (name == smtlib::FP_IS_NORMAL) r = fa.is_normal();
+        else if (name == smtlib::FP_IS_SUBNORMAL) r = fa.is_subnormal();
+        else if (name == smtlib::FP_IS_ZERO) r = fa.is_zero();
+        else if (name == smtlib::FP_IS_INFINITE) r = fa.is_inf();
+        else if (name == smtlib::FP_IS_NAN) r = fa.is_nan();
+        else if (name == smtlib::FP_IS_NEGATIVE) r = fa.is_neg();
+        else r = fa.is_pos();
+        return r ? th.true_term() : th.false_term();
+    }
+    if ((name == smtlib::FP_LEQ || name == smtlib::FP_LT || name == smtlib::FP_GEQ ||
+         name == smtlib::FP_GT || name == smtlib::FP_EQ) && ps.size() >= 2) {
+        std::vector<fp::FpValue> vals;
+        vals.reserve(ps.size());
+        for (Term* p : ps) {
+            fp::FpValue fv(2, 2, BigInt::zero());
+            if (!eval_fp_v(p, fv)) return nullptr;
+            vals.push_back(std::move(fv));
+        }
+        for (size_t i = 0; i + 1 < vals.size(); ++i) {
+            if (vals[i].eb() != vals[i + 1].eb() || vals[i].sb() != vals[i + 1].sb()) return nullptr;
+            bool ok = false;
+            if (name == smtlib::FP_LEQ) ok = vals[i].fp_leq(vals[i + 1]);
+            else if (name == smtlib::FP_LT) ok = vals[i].fp_lt(vals[i + 1]);
+            else if (name == smtlib::FP_GEQ) ok = vals[i].fp_geq(vals[i + 1]);
+            else if (name == smtlib::FP_GT) ok = vals[i].fp_gt(vals[i + 1]);
+            else ok = vals[i].fp_eq(vals[i + 1]);
+            if (!ok) return th.false_term();
+        }
+        return th.true_term();
+    }
+    if ((name == smtlib::FP_MIN || name == smtlib::FP_MAX) && ps.size() == 2) {
+        fp::FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
+        if (!eval_fp_v(ps[0], fa) || !eval_fp_v(ps[1], fb)) return nullptr;
+        if (fa.eb() != fb.eb() || fa.sb() != fb.sb()) return nullptr;
+        bool is_min = (name == smtlib::FP_MIN);
+        if (fp::FpValue::is_min_max_unspecified(fa, fb)) {
+            if (fp_partials) {
+                FpPartialEntry::Op target_op = is_min ? FpPartialEntry::Op::Min : FpPartialEntry::Op::Max;
+                BigInt a_bits = fa.as_ieee_bv();
+                BigInt b_bits = fb.as_ieee_bv();
+                for (const auto& e : *fp_partials) {
+                    if (e.op == target_op && e.eb == fa.eb() && e.sb == fa.sb() &&
+                        e.arg0 == a_bits && e.arg1 == b_bits) {
+                        bool zbit = !e.result.is_zero();
+                        return fp::mk_fp_constant(th, is_min ? (zbit ? fa : fb) : (zbit ? fb : fa));
+                    }
+                }
+            }
+            if (!default_on_unspecified) return nullptr;
+        }
+        return fp::mk_fp_constant(th, is_min ? fa.fp_min(fb) : fa.fp_max(fb));
+    }
+    if ((name == smtlib::FP_ADD || name == smtlib::FP_SUB ||
+         name == smtlib::FP_MUL || name == smtlib::FP_DIV) && ps.size() == 3) {
+        fp::RoundingMode rm;
+        fp::FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
+        if (!eval_rm_v(ps[0], rm) || !eval_fp_v(ps[1], fa) || !eval_fp_v(ps[2], fb)) return nullptr;
+        if (fa.eb() != fb.eb() || fa.sb() != fb.sb()) return nullptr;
+        if (name == smtlib::FP_ADD) return fp::mk_fp_constant(th, fa.fp_add(rm, fb));
+        if (name == smtlib::FP_SUB) return fp::mk_fp_constant(th, fa.fp_sub(rm, fb));
+        if (name == smtlib::FP_MUL) return fp::mk_fp_constant(th, fa.fp_mul(rm, fb));
+        return fp::mk_fp_constant(th, fa.fp_div(rm, fb));
+    }
+    if (name == smtlib::FP_FMA && ps.size() == 4) {
+        fp::RoundingMode rm;
+        fp::FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero()), fc(2, 2, BigInt::zero());
+        if (!eval_rm_v(ps[0], rm) || !eval_fp_v(ps[1], fa) ||
+            !eval_fp_v(ps[2], fb) || !eval_fp_v(ps[3], fc)) return nullptr;
+        if (fa.eb() != fb.eb() || fa.sb() != fb.sb() ||
+            fa.eb() != fc.eb() || fa.sb() != fc.sb()) return nullptr;
+        return fp::mk_fp_constant(th, fa.fp_fma(rm, fb, fc));
+    }
+    if ((name == smtlib::FP_SQRT || name == smtlib::FP_RTI) && ps.size() == 2) {
+        fp::RoundingMode rm;
+        fp::FpValue fa(2, 2, BigInt::zero());
+        if (!eval_rm_v(ps[0], rm) || !eval_fp_v(ps[1], fa)) return nullptr;
+        return fp::mk_fp_constant(th, name == smtlib::FP_SQRT ? fa.fp_sqrt(rm) : fa.fp_rti(rm));
+    }
+    if (name == smtlib::FP_REM && ps.size() == 2) {
+        fp::FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
+        if (!eval_fp_v(ps[0], fa) || !eval_fp_v(ps[1], fb)) return nullptr;
+        if (fa.eb() != fb.eb() || fa.sb() != fb.sb()) return nullptr;
+        return fp::mk_fp_constant(th, fa.fp_rem(fb));
+    }
+    if (name == smtlib::TO_FP) {
+        const Sort* ret = app->sort()->real_sort();
+        if (!ret->is_fp_sort()) return nullptr;
+        uint32_t eb = ret->fp_exp_width();
+        uint32_t sb = ret->fp_sig_width();
+        if (ps.size() == 1 && ps[0]->sort()->real_sort()->is_bitvec_sort()) {
+            BigInt bv;
+            if (eval_bv_v(ps[0], bv)) return fp::mk_fp_constant(th, fp::FpValue(eb, sb, bv));
+            return nullptr;
+        }
+        if (ps.size() == 2) {
+            fp::RoundingMode rm;
+            if (!eval_rm_v(ps[0], rm)) return nullptr;
+            const Sort* s1 = ps[1]->sort()->real_sort();
+            if (s1->is_fp_sort()) {
+                fp::FpValue fa(2, 2, BigInt::zero());
+                if (eval_fp_v(ps[1], fa)) return fp::mk_fp_constant(th, fp::FpValue::from_fp(eb, sb, rm, fa));
+                return nullptr;
+            }
+            if (s1->is_bitvec_sort()) {
+                BigInt bv;
+                if (eval_bv_v(ps[1], bv)) {
+                    return fp::mk_fp_constant(th, fp::FpValue::from_sbv(eb, sb, rm, bv, s1->bitvec_width()));
+                }
+                return nullptr;
+            }
+            if (s1->is_real_sort() || s1->is_int_sort()) {
+                Rational rat;
+                if (eval_rat_v(ps[1], rat)) {
+                    return fp::mk_fp_constant(th, fp::FpValue::from_rational(eb, sb, rm, rat));
+                }
+                return nullptr;
+            }
+        }
+        return nullptr;
+    }
+    if (name == smtlib::TO_FP_UNSIGNED && ps.size() == 2) {
+        const Sort* ret = app->sort()->real_sort();
+        const Sort* s1 = ps[1]->sort()->real_sort();
+        if (!ret->is_fp_sort() || !s1->is_bitvec_sort()) return nullptr;
+        fp::RoundingMode rm;
+        BigInt bv;
+        if (!eval_rm_v(ps[0], rm) || !eval_bv_v(ps[1], bv)) return nullptr;
+        return fp::mk_fp_constant(th, fp::FpValue::from_ubv(
+            ret->fp_exp_width(), ret->fp_sig_width(), rm, bv, s1->bitvec_width()));
+    }
+    if ((name == smtlib::FP_TO_SBV || name == smtlib::FP_TO_UBV) && ps.size() == 2) {
+        const Sort* ret = app->sort()->real_sort();
+        if (!ret->is_bitvec_sort()) return nullptr;
+        fp::RoundingMode rm;
+        fp::FpValue fa(2, 2, BigInt::zero());
+        if (!eval_rm_v(ps[0], rm) || !eval_fp_v(ps[1], fa)) return nullptr;
+        uint32_t bv_w = ret->bitvec_width();
+        bool is_signed = (name == smtlib::FP_TO_SBV);
+        if (auto res = fa.to_bv(rm, bv_w, is_signed); res.has_value()) {
+            return th.bitvec_const(*res, bv_w);
+        }
+        if (fp_partials) {
+            FpPartialEntry::Op target_op = is_signed ? FpPartialEntry::Op::ToSbv : FpPartialEntry::Op::ToUbv;
+            BigInt rm_bits(static_cast<uint64_t>(rm));
+            BigInt fp_bits = fa.as_ieee_bv();
+            for (const auto& e : *fp_partials) {
+                if (e.op == target_op && e.eb == fa.eb() && e.sb == fa.sb() &&
+                    e.bv_width == bv_w && e.arg0 == rm_bits && e.arg1 == fp_bits) {
+                    return th.bitvec_const(e.result, bv_w);
+                }
+            }
+        }
+        return default_on_unspecified ? th.bitvec_const(BigInt::zero(), bv_w) : nullptr;
+    }
+    if (name == smtlib::FP_TO_REAL && ps.size() == 1) {
+        fp::FpValue fa(2, 2, BigInt::zero());
+        if (!eval_fp_v(ps[0], fa)) return nullptr;
+        if (auto q = fa.to_rational(); q.has_value() && th.real_sort()) {
+            return th.constant(*q, th.real_sort());
+        }
+        return (default_on_unspecified && th.real_sort())
+            ? th.constant(Rational::zero(), th.real_sort())
+            : nullptr;
     }
     return nullptr;
 }

@@ -69,6 +69,81 @@ bool is_bv_unary_name(std::string_view name) {
     return name == smtlib::BVNOT || name == smtlib::BVNEG;
 }
 
+bool is_fp_unary_name(std::string_view name) {
+    return name == smtlib::FP_ABS || name == smtlib::FP_NEG;
+}
+
+bool is_fp_pred_unary_name(std::string_view name) {
+    return name == smtlib::FP_IS_NORMAL || name == smtlib::FP_IS_SUBNORMAL ||
+           name == smtlib::FP_IS_ZERO || name == smtlib::FP_IS_INFINITE ||
+           name == smtlib::FP_IS_NAN || name == smtlib::FP_IS_NEGATIVE ||
+           name == smtlib::FP_IS_POSITIVE;
+}
+
+bool is_fp_cmp_name(std::string_view name) {
+    return name == smtlib::FP_LEQ || name == smtlib::FP_LT ||
+           name == smtlib::FP_GEQ || name == smtlib::FP_GT ||
+           name == smtlib::FP_EQ;
+}
+
+bool is_fp_bin_no_rm_name(std::string_view name) {
+    return name == smtlib::FP_REM || name == smtlib::FP_MIN || name == smtlib::FP_MAX;
+}
+
+bool is_fp_bin_rm_name(std::string_view name) {
+    return name == smtlib::FP_ADD || name == smtlib::FP_SUB ||
+           name == smtlib::FP_MUL || name == smtlib::FP_DIV;
+}
+
+bool is_fp_unary_rm_name(std::string_view name) {
+    return name == smtlib::FP_SQRT || name == smtlib::FP_RTI;
+}
+
+bool is_fp_special_const_name(std::string_view name) {
+    return name == smtlib::FP_POS_ZERO || name == smtlib::FP_NEG_ZERO ||
+           name == smtlib::FP_POS_INF || name == smtlib::FP_NEG_INF ||
+           name == smtlib::FP_LIT_NAN;
+}
+
+uint32_t parse_positive_u32_index(std::string_view s, std::string_view ctx, uint32_t min_val = 1) {
+    if (s.empty()) {
+        throw SMTLIBException("Empty numeral index in " + std::string(ctx));
+    }
+    uint64_t val = 0;
+    for (unsigned char c : s) {
+        if (!std::isdigit(c)) {
+            throw SMTLIBException("Invalid numeral index '" + std::string(s) + "' in " + std::string(ctx));
+        }
+        val = val * 10 + static_cast<uint64_t>(c - '0');
+        if (val > UINT32_MAX) {
+            throw SMTLIBException("Index too large '" + std::string(s) + "' in " + std::string(ctx));
+        }
+    }
+    if (val < min_val) {
+        throw SMTLIBException("Index must be >= " + std::to_string(min_val) + ", got '" +
+                              std::string(s) + "' in " + std::string(ctx));
+    }
+    return static_cast<uint32_t>(val);
+}
+
+constexpr uint32_t kMaxFpExpSize = (sizeof(mp_limb_t) * 8u) - 2u; // 62 on 64-bit, 30 on 32-bit
+constexpr uint32_t kMaxFpSigSize = 1u << 24;
+
+void validate_fp_format(uint32_t eb, uint32_t sb) {
+    if (eb < 2 || sb < 2) {
+        throw SMTLIBException("FloatingPoint exponent and significand sizes must be >= 2, got (" +
+                              std::to_string(eb) + " " + std::to_string(sb) + ")");
+    }
+    if (eb > kMaxFpExpSize) {
+        throw SMTLIBException("FloatingPoint exponent size " + std::to_string(eb) +
+                              " exceeds maximum supported size " + std::to_string(kMaxFpExpSize));
+    }
+    if (sb > kMaxFpSigSize) {
+        throw SMTLIBException("FloatingPoint significand size " + std::to_string(sb) +
+                              " exceeds maximum supported size " + std::to_string(kMaxFpSigSize));
+    }
+}
+
 bool is_decimal_digits(std::string_view s) noexcept {
     if (s.empty()) return false;
     for (unsigned char c : s) {
@@ -190,7 +265,7 @@ void Theory::init_logic_symbols() {
         declare_internal_function(smtlib::GT,     i2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
     }
 
-    if (logic_.is_has_reals()) {
+    if (logic_.is_has_reals() || logic_.is_floating_point()) {
         if (!real_sort_) {
             SortSymbol* real_sym = declare_internal_sort(smtlib::REAL, 0,
                 SortSymbol::FLAG_INTERNAL | SortSymbol::FLAG_NUMERIC | SortSymbol::FLAG_INFINITE);
@@ -224,15 +299,34 @@ void Theory::init_logic_symbols() {
         }
     }
 
-    if (logic_.is_bit_vector()) {
+    if (logic_.is_bit_vector() || logic_.is_floating_point()) {
         if (!bitvec_sym_) {
             bitvec_sym_ = declare_internal_sort(smtlib::BITVEC, 0, SortSymbol::FLAG_INTERNAL);
         }
-        Sort* i1[1] = {int_sort_};
-        Sort* i2[2] = {int_sort_, int_sort_};
-        declare_internal_function(smtlib::INTAND, i2, int_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
-        declare_internal_function(smtlib::INTPOW2, i1, int_sort_, FunctionSymbol::INTERNAL);
-        declare_internal_function(smtlib::INTLOG2, i1, int_sort_, FunctionSymbol::INTERNAL);
+        if (logic_.is_bit_vector()) {
+            Sort* i1[1] = {int_sort_};
+            Sort* i2[2] = {int_sort_, int_sort_};
+            declare_internal_function(smtlib::INTAND, i2, int_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+            declare_internal_function(smtlib::INTPOW2, i1, int_sort_, FunctionSymbol::INTERNAL);
+            declare_internal_function(smtlib::INTLOG2, i1, int_sort_, FunctionSymbol::INTERNAL);
+        }
+    }
+
+    if (logic_.is_floating_point()) {
+        (void)get_rm_sort();
+        if (!fp_sym_) {
+            fp_sym_ = declare_internal_sort(smtlib::FLOATINGPOINT, 0, SortSymbol::FLAG_INTERNAL);
+        }
+        auto define_fp_alias = [&](std::string_view alias, uint32_t eb, uint32_t sb) {
+            if (!lookup_sort_symbol(alias)) {
+                SortSymbol* sym = declare_internal_sort(alias, 0, SortSymbol::FLAG_INTERNAL);
+                sym->set_definition(get_fp_sort(eb, sb));
+            }
+        };
+        define_fp_alias(smtlib::FLOAT16, 5, 11);
+        define_fp_alias(smtlib::FLOAT32, 8, 24);
+        define_fp_alias(smtlib::FLOAT64, 11, 53);
+        define_fp_alias(smtlib::FLOAT128, 15, 113);
     }
 
     if (logic_.is_finite_field()) {
@@ -305,9 +399,10 @@ void Theory::reset() {
     next_sort_sym_id_ = next_sort_id_ = next_fun_id_ = next_term_id_ = 0;
     next_fresh_var_id_ = next_fresh_fun_id_ = 0;
     has_logic_ = false;
-    bool_sort_ = int_sort_ = real_sort_ = string_sort_ = nullptr;
-    array_sym_ = bitvec_sym_ = finite_field_sym_ = nullptr;
+    bool_sort_ = int_sort_ = real_sort_ = rm_sort_ = string_sort_ = nullptr;
+    array_sym_ = bitvec_sym_ = fp_sym_ = finite_field_sym_ = nullptr;
     true_term_ = false_term_ = nullptr;
+    rm_rne_term_ = rm_rna_term_ = rm_rtp_term_ = rm_rtn_term_ = rm_rtz_term_ = nullptr;
     and_fun_ = or_fun_ = not_fun_ = implies_fun_ = xor_fun_ = nullptr;
     to_real_fun_ = to_int_fun_ = is_int_fun_ = nullptr;
     init_base_symbols();
@@ -430,6 +525,21 @@ Sort* Theory::get_sort(SortSymbol* sym, std::span<const std::string_view> indice
         }
         return get_finite_field_sort(parse_and_validate_ff_order(indices[0]));
     }
+    if (fp_sym_ && sym == fp_sym_) {
+        if (indices.size() != 2 || !args.empty()) {
+            throw SMTLIBException("FloatingPoint sort expects exactly two numeral indices (eb sb)");
+        }
+        uint32_t eb = parse_positive_u32_index(indices[0], "FloatingPoint sort", 2);
+        uint32_t sb = parse_positive_u32_index(indices[1], "FloatingPoint sort", 2);
+        return get_fp_sort(eb, sb);
+    }
+    if (bitvec_sym_ && sym == bitvec_sym_) {
+        if (indices.size() != 1 || !args.empty()) {
+            throw SMTLIBException("BitVec sort expects exactly one positive numeral index");
+        }
+        uint32_t w = parse_positive_u32_index(indices[0], "BitVec sort", 1);
+        return get_bitvec_sort(w);
+    }
     return make_sort_internal(sym, indices, args);
 }
 
@@ -461,6 +571,31 @@ Sort* Theory::get_bitvec_sort(uint32_t width) {
     std::string ws = std::to_string(width);
     std::string_view idx[1] = {ws};
     return make_sort_internal(bitvec_sym_, idx, {});
+}
+
+Sort* Theory::get_fp_sort(uint32_t eb, uint32_t sb) {
+    validate_fp_format(eb, sb);
+    if (!fp_sym_) {
+        fp_sym_ = declare_internal_sort(smtlib::FLOATINGPOINT, 0, SortSymbol::FLAG_INTERNAL);
+    }
+    std::string es = std::to_string(eb);
+    std::string ss = std::to_string(sb);
+    std::string_view idx[2] = {es, ss};
+    return make_sort_internal(fp_sym_, idx, {});
+}
+
+Sort* Theory::get_rm_sort() {
+    if (!rm_sort_) {
+        SortSymbol* rm_sym = declare_internal_sort(smtlib::ROUNDINGMODE, 0, SortSymbol::FLAG_INTERNAL);
+        rm_sym->set_cardinality(5);
+        rm_sort_ = get_sort(rm_sym, {}, {});
+        rm_rne_term_ = term(declare_internal_function(smtlib::RNE, {}, rm_sort_, FunctionSymbol::INTERNAL));
+        rm_rna_term_ = term(declare_internal_function(smtlib::RNA, {}, rm_sort_, FunctionSymbol::INTERNAL));
+        rm_rtp_term_ = term(declare_internal_function(smtlib::RTP, {}, rm_sort_, FunctionSymbol::INTERNAL));
+        rm_rtn_term_ = term(declare_internal_function(smtlib::RTN, {}, rm_sort_, FunctionSymbol::INTERNAL));
+        rm_rtz_term_ = term(declare_internal_function(smtlib::RTZ, {}, rm_sort_, FunctionSymbol::INTERNAL));
+    }
+    return rm_sort_;
 }
 
 Sort* Theory::get_finite_field_sort(const BigInt& order) {
@@ -884,6 +1019,56 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
             BigInt p = parse_and_validate_ff_order(indices[0]);
             return make_fun_symbol(name, indices, {}, get_finite_field_sort(p), {}, nullptr, FunctionSymbol::INTERNAL);
         }
+        // Indexed FloatingPoint constants & conversions
+        if (is_fp_special_const_name(name) && indices.size() == 2 && param_sorts.empty()) {
+            uint32_t eb = parse_positive_u32_index(indices[0], name, 2);
+            uint32_t sb = parse_positive_u32_index(indices[1], name, 2);
+            return make_fun_symbol(name, indices, {}, get_fp_sort(eb, sb), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (name == smtlib::TO_FP && indices.size() == 2) {
+            uint32_t eb = parse_positive_u32_index(indices[0], "to_fp", 2);
+            uint32_t sb = parse_positive_u32_index(indices[1], "to_fp", 2);
+            Sort* fp_s = get_fp_sort(eb, sb);
+            if (param_sorts.size() == 1) {
+                if (!param_sorts[0]->is_bitvec_sort() || param_sorts[0]->bitvec_width() != eb + sb) {
+                    throw SMTLIBException("Invalid BitVec width in '(_ to_fp " + std::to_string(eb) + " " +
+                                          std::to_string(sb) + ")'");
+                }
+                return make_fun_symbol(name, indices, param_sorts, fp_s, {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            if (param_sorts.size() == 2 && param_sorts[0]->is_rm_sort()) {
+                Sort* p1 = param_sorts[1]->real_sort();
+                if (p1->is_fp_sort() || p1->is_bitvec_sort()) {
+                    return make_fun_symbol(name, indices, param_sorts, fp_s, {}, nullptr, FunctionSymbol::INTERNAL);
+                }
+                if (p1->is_numeric_sort()) {
+                    if (!real_sort_) {
+                        SortSymbol* real_sym = declare_internal_sort(smtlib::REAL, 0,
+                            SortSymbol::FLAG_INTERNAL | SortSymbol::FLAG_NUMERIC | SortSymbol::FLAG_INFINITE);
+                        real_sort_ = get_sort(real_sym, {}, {});
+                    }
+                    Sort* p2[2] = {param_sorts[0]->real_sort(), real_sort_};
+                    return make_fun_symbol(name, indices, p2, fp_s, {}, nullptr, FunctionSymbol::INTERNAL);
+                }
+            }
+            throw SMTLIBException("Invalid operand sorts in '(_ to_fp " + std::to_string(eb) + " " +
+                                  std::to_string(sb) + ")'");
+        }
+        if (name == smtlib::TO_FP_UNSIGNED && indices.size() == 2) {
+            uint32_t eb = parse_positive_u32_index(indices[0], "to_fp_unsigned", 2);
+            uint32_t sb = parse_positive_u32_index(indices[1], "to_fp_unsigned", 2);
+            if (param_sorts.size() != 2 || !param_sorts[0]->is_rm_sort() || !param_sorts[1]->is_bitvec_sort()) {
+                throw SMTLIBException("Invalid operand sorts in 'to_fp_unsigned'");
+            }
+            return make_fun_symbol(name, indices, param_sorts, get_fp_sort(eb, sb), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if ((name == smtlib::FP_TO_UBV || name == smtlib::FP_TO_SBV) && indices.size() == 1) {
+            uint32_t m = parse_positive_u32_index(indices[0], name, 1);
+            if (param_sorts.size() != 2 || !param_sorts[0]->is_rm_sort() || !param_sorts[1]->is_fp_sort()) {
+                throw SMTLIBException("Invalid operand sorts in '" + std::string(name) + "'");
+            }
+            return make_fun_symbol(name, indices, param_sorts, get_bitvec_sort(m), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
         if ((name == smtlib::DIFF || name == "@diff") && param_sorts.size() == 2) {
             return get_diff_fun(param_sorts[0]);
         }
@@ -1122,7 +1307,74 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
             return make_fun_symbol(name, {}, param_sorts, int_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
         }
 
-        // 7b. Finite Fields
+        // 7b. FloatingPoint
+        if (param_sorts.empty()) {
+            fp::RoundingMode rm_val;
+            if (fp::parse_rm_name(name, rm_val) && !lookup_declared_fun(name)) {
+                return rm_const(rm_val)->function();
+            }
+        }
+        if (name == smtlib::FP && param_sorts.size() == 3 &&
+            param_sorts[0]->is_bitvec_sort() && param_sorts[1]->is_bitvec_sort() && param_sorts[2]->is_bitvec_sort()) {
+            uint32_t sw = param_sorts[0]->bitvec_width();
+            uint32_t eb = param_sorts[1]->bitvec_width();
+            uint32_t sbm1 = param_sorts[2]->bitvec_width();
+            if (sw != 1 || eb < 2 || sbm1 < 1) {
+                throw SMTLIBException("Invalid BitVec widths in 'fp' constructor");
+            }
+            return make_fun_symbol(name, {}, param_sorts, get_fp_sort(eb, sbm1 + 1), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (is_fp_unary_name(name) && param_sorts.size() == 1 && param_sorts[0]->is_fp_sort()) {
+            return make_fun_symbol(name, {}, param_sorts, param_sorts[0]->real_sort(), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (is_fp_pred_unary_name(name) && param_sorts.size() == 1 && param_sorts[0]->is_fp_sort()) {
+            return make_fun_symbol(name, {}, param_sorts, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (is_fp_unary_rm_name(name) && param_sorts.size() == 2 &&
+            param_sorts[0]->is_rm_sort() && param_sorts[1]->is_fp_sort()) {
+            return make_fun_symbol(name, {}, param_sorts, param_sorts[1]->real_sort(), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (is_fp_bin_no_rm_name(name) && param_sorts.size() == 2 && param_sorts[0]->is_fp_sort()) {
+            if (!param_sorts[1]->equals_sort(param_sorts[0])) {
+                throw SMTLIBException("FloatingPoint sort mismatch in '" + std::string(name) + "'");
+            }
+            return make_fun_symbol(name, {}, param_sorts, param_sorts[0]->real_sort(), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (is_fp_bin_rm_name(name) && param_sorts.size() == 3 &&
+            param_sorts[0]->is_rm_sort() && param_sorts[1]->is_fp_sort()) {
+            if (!param_sorts[2]->equals_sort(param_sorts[1])) {
+                throw SMTLIBException("FloatingPoint sort mismatch in '" + std::string(name) + "'");
+            }
+            return make_fun_symbol(name, {}, param_sorts, param_sorts[1]->real_sort(), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (name == smtlib::FP_FMA && param_sorts.size() == 4 &&
+            param_sorts[0]->is_rm_sort() && param_sorts[1]->is_fp_sort()) {
+            if (!param_sorts[2]->equals_sort(param_sorts[1]) || !param_sorts[3]->equals_sort(param_sorts[1])) {
+                throw SMTLIBException("FloatingPoint sort mismatch in 'fp.fma'");
+            }
+            return make_fun_symbol(name, {}, param_sorts, param_sorts[1]->real_sort(), {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (is_fp_cmp_name(name) && param_sorts.size() >= 2 && param_sorts[0]->is_fp_sort()) {
+            Sort* fp_s = param_sorts[0]->real_sort();
+            for (size_t i = 1; i < param_sorts.size(); ++i) {
+                if (!param_sorts[i]->equals_sort(fp_s)) {
+                    throw SMTLIBException("FloatingPoint sort mismatch in '" + std::string(name) + "'");
+                }
+            }
+            Sort* p2[2] = {fp_s, fp_s};
+            return make_fun_symbol(name, {}, p2, bool_sort_, {}, nullptr,
+                                   FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
+        }
+        if (name == smtlib::FP_TO_REAL && param_sorts.size() == 1 && param_sorts[0]->is_fp_sort()) {
+            if (!real_sort_) {
+                SortSymbol* real_sym = declare_internal_sort(smtlib::REAL, 0,
+                    SortSymbol::FLAG_INTERNAL | SortSymbol::FLAG_NUMERIC | SortSymbol::FLAG_INFINITE);
+                real_sort_ = get_sort(real_sym, {}, {});
+            }
+            return make_fun_symbol(name, {}, param_sorts, real_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+
+        // 7c. Finite Fields
         if (name == smtlib::FF_NEG && param_sorts.size() == 1 && param_sorts[0]->is_finite_field_sort()) {
             Sort* ff = param_sorts[0]->real_sort();
             Sort* p1[1] = {ff};
@@ -1313,6 +1565,37 @@ Term* Theory::term(std::string_view name, std::span<const std::string_view> indi
         return ff_const(val, p);
     }
 
+    // Handle indexed FloatingPoint special literals: (_ +zero eb sb), (_ -zero eb sb),
+    // (_ +oo eb sb), (_ -oo eb sb), (_ NaN eb sb)
+    if (indices.size() == 2 && params.empty() && is_fp_special_const_name(name)) {
+        uint32_t eb = parse_positive_u32_index(indices[0], name, 2);
+        uint32_t sb = parse_positive_u32_index(indices[1], name, 2);
+        if (name == smtlib::FP_POS_ZERO) return fp_pos_zero(eb, sb);
+        if (name == smtlib::FP_NEG_ZERO) return fp_neg_zero(eb, sb);
+        if (name == smtlib::FP_POS_INF) return fp_pos_inf(eb, sb);
+        if (name == smtlib::FP_NEG_INF) return fp_neg_inf(eb, sb);
+        return fp_nan(eb, sb);
+    }
+
+    // Fold concrete (fp #bS #bEEE #bMMM) directly into canonical FP ConstantTerm
+    if (name == smtlib::FP && indices.empty() && !return_sort && params.size() == 3 &&
+        !lookup_declared_fun(name) &&
+        params[0]->is_constant() && params[1]->is_constant() && params[2]->is_constant() &&
+        params[0]->sort()->is_bitvec_sort() && params[1]->sort()->is_bitvec_sort() &&
+        params[2]->sort()->is_bitvec_sort()) {
+        uint32_t sw = params[0]->sort()->bitvec_width();
+        uint32_t eb = params[1]->sort()->bitvec_width();
+        uint32_t sbm1 = params[2]->sort()->bitvec_width();
+        if (sw != 1 || eb < 2 || sbm1 < 1) {
+            throw SMTLIBException("Invalid BitVec widths in 'fp' constructor");
+        }
+        uint32_t sb = sbm1 + 1;
+        BigInt bv = (params[0]->as_const()->as_bigint() << (eb + sbm1)) +
+                    (params[1]->as_const()->as_bigint() << sbm1) +
+                    params[2]->as_const()->as_bigint();
+        return fp_const(bv, eb, sb);
+    }
+
     // Handle datatype field update: ((_ update sel) dt new_val)
     // Desugars to (ite ((_ is c) dt) (c (sel_0 dt) ... new_val ... (sel_{m-1} dt)) dt)
     if (name == "update" && indices.size() == 1 && params.size() == 2 && !lookup_declared_fun(name)) {
@@ -1415,6 +1698,10 @@ Term* Theory::term(std::string_view name, std::span<const std::string_view> indi
                     if (a->sort()->is_int_sort()) a = promote_to_real(a);
                 }
             }
+        } else if (name == smtlib::TO_FP && args.size() == 2 &&
+                   fs->param_sorts().size() == 2 && fs->param_sorts()[1]->is_real_sort() &&
+                   args[1]->sort()->is_int_sort()) {
+            args[1] = promote_to_real(args[1]);
         }
     } else if (is_ira()) {
         // User-declared/defined function taking Real parameter given Int argument
@@ -1675,6 +1962,90 @@ ConstantTerm* Theory::bitvec_const(const BigInt& val, uint32_t width) {
     ConstantTerm* c = &const_pool_.back();
     bucket.push_back(c);
     return c;
+}
+
+BigInt Theory::canonicalize_fp_ieee_bv(const BigInt& bv, uint32_t eb, uint32_t sb) {
+    uint32_t total = eb + sb;
+    uint32_t sbm1 = sb - 1;
+    BigInt masked;
+    mpz_fdiv_r_2exp(masked.raw(), bv.raw(), static_cast<mp_bitcnt_t>(total));
+    BigInt exp_mask = BigInt::pow2(eb) - BigInt(1);
+    BigInt sig_mask = BigInt::pow2(sbm1) - BigInt(1);
+    BigInt exp_bits = (masked >> sbm1) & exp_mask;
+    BigInt sig_bits = masked & sig_mask;
+    if (exp_bits == exp_mask && !sig_bits.is_zero()) {
+        // Canonical quiet NaN matching SymFPU / Bitwuzla: sign=0, exp=1..1, sig=10..0
+        return (exp_mask << sbm1) | BigInt::pow2(sbm1 - 1);
+    }
+    return masked;
+}
+
+ConstantTerm* Theory::fp_const(const BigInt& ieee_bv, uint32_t eb, uint32_t sb) {
+    Sort* s = get_fp_sort(eb, sb);
+    BigInt norm = canonicalize_fp_ieee_bv(ieee_bv, eb, sb);
+    Rational r = Rational::value_of(norm);
+    uint32_t h = hash_utils::hash_jenkins_pair(r.hash_code(), s->hash_code() ^ 0x4f50u);
+    auto& bucket = term_cache_[h];
+    for (Term* t : bucket) {
+        if (t->is_constant()) {
+            auto* c = t->as_const();
+            if (c->const_kind() == ConstantKind::FloatingPoint && c->sort() == s && c->rational() == r) {
+                return c;
+            }
+        }
+    }
+    std::string_view raw = intern_string(norm.to_string());
+    const_pool_.emplace_back(next_term_id_++, ConstantKind::FloatingPoint, std::move(r), raw, s, h);
+    ConstantTerm* c = &const_pool_.back();
+    bucket.push_back(c);
+    return c;
+}
+
+ConstantTerm* Theory::fp_pos_zero(uint32_t eb, uint32_t sb) {
+    return fp_const(BigInt(0), eb, sb);
+}
+
+ConstantTerm* Theory::fp_neg_zero(uint32_t eb, uint32_t sb) {
+    return fp_const(BigInt::pow2(eb + sb - 1), eb, sb);
+}
+
+ConstantTerm* Theory::fp_pos_inf(uint32_t eb, uint32_t sb) {
+    BigInt exp_ones = BigInt::pow2(eb) - BigInt(1);
+    return fp_const(exp_ones << (sb - 1), eb, sb);
+}
+
+ConstantTerm* Theory::fp_neg_inf(uint32_t eb, uint32_t sb) {
+    BigInt exp_ones = BigInt::pow2(eb) - BigInt(1);
+    return fp_const(BigInt::pow2(eb + sb - 1) | (exp_ones << (sb - 1)), eb, sb);
+}
+
+ConstantTerm* Theory::fp_nan(uint32_t eb, uint32_t sb) {
+    BigInt exp_ones = BigInt::pow2(eb) - BigInt(1);
+    return fp_const((exp_ones << (sb - 1)) | BigInt::pow2(sb - 2), eb, sb);
+}
+
+ApplicationTerm* Theory::rm_const(fp::RoundingMode rm) {
+    (void)get_rm_sort();
+    switch (rm) {
+        case fp::RoundingMode::RNE: return rm_rne_term_;
+        case fp::RoundingMode::RNA: return rm_rna_term_;
+        case fp::RoundingMode::RTP: return rm_rtp_term_;
+        case fp::RoundingMode::RTN: return rm_rtn_term_;
+        case fp::RoundingMode::RTZ: return rm_rtz_term_;
+        default: return rm_rne_term_;
+    }
+}
+
+bool Theory::is_rm_const(const Term* t, fp::RoundingMode* out) noexcept {
+    if (!t || !t->is_application()) return false;
+    const auto* app = t->as_app();
+    if (app->num_params() != 0 || !app->function()->is_intern() || !t->sort()->is_rm_sort()) {
+        return false;
+    }
+    fp::RoundingMode rm;
+    if (!fp::parse_rm_name(app->function()->name(), rm)) return false;
+    if (out) *out = rm;
+    return true;
 }
 
 ConstantTerm* Theory::ff_const(const BigInt& val, const BigInt& order) {
@@ -2048,9 +2419,16 @@ void validate_sort_impl(const Logics& l, Sort* s, std::string_view context,
     if (!seen.insert(s).second) return;
 
     std::string_view sname = s->name();
-    if (sname == "String" || sname == "RegLan" || sname == "FloatingPoint" || sname == "RoundingMode") {
+    if (sname == "String" || sname == "RegLan") {
         throw SMTLIBException("Unsupported sort '" + s->to_string() + "' in " + std::string(context) +
                               " (logic " + l.name() + ")");
+    }
+    if (s->is_fp_sort() || s->is_rm_sort()) {
+        if (!l.is_floating_point()) {
+            throw SMTLIBException("FloatingPoint sort '" + s->to_string() + "' is not allowed in logic " +
+                                  l.name() + " (" + std::string(context) + ")");
+        }
+        return;
     }
     if (allowed_dt_names && allowed_dt_names->count(sname)) {
         for (Sort* a : s->args()) {
@@ -2085,7 +2463,7 @@ void validate_sort_impl(const Logics& l, Sort* s, std::string_view context,
         return;
     }
     if (s->is_bitvec_sort()) {
-        if (!l.is_bit_vector()) {
+        if (!l.is_bit_vector() && !l.is_floating_point()) {
             throw SMTLIBException("BitVec sort '" + s->to_string() + "' is not allowed in logic " + l.name() +
                                   " (" + std::string(context) + ")");
         }
@@ -2423,9 +2801,26 @@ void Theory::validate_term_for_logic(Term* root) const {
                        fname == smtlib::BVNEGO || fname == smtlib::UBV_TO_INT ||
                        fname == smtlib::SBV_TO_INT || fname == smtlib::INT_TO_BV ||
                        fname == smtlib::NAT2BV || fname == smtlib::BV2NAT) {
-                if (!l.is_bit_vector()) {
+                if (!l.is_bit_vector() && !l.is_floating_point()) {
                     throw SMTLIBException("BitVec operator '" + std::string(fname) +
                                           "' is not allowed in logic " + l.name());
+                }
+            } else if (fname == smtlib::FP || is_fp_unary_name(fname) || is_fp_pred_unary_name(fname) ||
+                       is_fp_cmp_name(fname) || is_fp_bin_no_rm_name(fname) || is_fp_bin_rm_name(fname) ||
+                       is_fp_unary_rm_name(fname) || fname == smtlib::FP_FMA ||
+                       fname == smtlib::TO_FP || fname == smtlib::TO_FP_UNSIGNED ||
+                       fname == smtlib::FP_TO_UBV || fname == smtlib::FP_TO_SBV ||
+                       fname == smtlib::FP_TO_REAL || is_fp_special_const_name(fname)) {
+                if (!l.is_floating_point()) {
+                    throw SMTLIBException("FloatingPoint operator '" + std::string(fname) +
+                                          "' is not allowed in logic " + l.name());
+                }
+                if (fname == smtlib::TO_FP && params.size() == 2 &&
+                    params[1]->sort()->real_sort()->is_numeric_sort() &&
+                    !l.is_has_reals() && is_numeric_constant_term(params[1])) {
+                    // Constant real/rational literal inside ((_ to_fp eb sb) rm <real_const>) is valid in QF_FP!
+                    stack.push_back({FrameKind::Visit, params[0], 0, 0});
+                    continue;
                 }
             }
         }

@@ -4,6 +4,7 @@
 #include "api/api_context.hpp"
 #include "logic/term_utils.hpp"
 #include "model/mbp/lra_qe.hpp"
+#include "theory/fp/fp_rewriter.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -65,6 +66,7 @@ struct GoalMetrics {
     bool has_int = false;
     bool has_real = false;
     bool has_bv = false;
+    bool has_fp = false;
     bool has_nonlin = false;
     bool has_non_bool = false;
 };
@@ -74,14 +76,19 @@ GoalMetrics analyze_goal(const goal_ref& g) {
     std::unordered_set<const Term*> vis;
     std::unordered_set<FunctionSymbol*> consts;
     std::vector<const Term*> st(g.formulas.begin(), g.formulas.end());
-    auto inspect_sort = [&](const Sort* s) {
+    auto inspect_sort = [&](auto&& self, const Sort* s) -> void {
         if (!s) return;
         const Sort* rs = s->real_sort();
-        if (rs->is_array_sort()) { m.has_array = true; m.has_non_bool = true; }
+        if (rs->is_array_sort()) {
+            m.has_array = true;
+            m.has_non_bool = true;
+            for (const Sort* arg : rs->args()) self(self, arg);
+        }
         else if (rs->is_datatype_sort()) { m.has_dt = true; m.has_non_bool = true; }
         else if (rs->is_int_sort()) { m.has_int = true; m.has_non_bool = true; }
         else if (rs->is_real_sort()) { m.has_real = true; m.has_non_bool = true; }
         else if (rs->is_bitvec_sort()) { m.has_bv = true; m.has_non_bool = true; }
+        else if (rs->is_fp_sort() || rs->is_rm_sort()) { m.has_fp = true; m.has_non_bool = true; }
         else if (!rs->is_bool_sort()) { m.has_uf = true; m.has_non_bool = true; }
     };
     while (!st.empty()) {
@@ -89,7 +96,7 @@ GoalMetrics analyze_goal(const goal_ref& g) {
         st.pop_back();
         if (!t || !vis.insert(t).second) continue;
         ++m.num_exprs;
-        inspect_sort(t->sort());
+        inspect_sort(inspect_sort, t->sort());
         switch (t->kind()) {
             case TermKind::Application: {
                 const auto* app = t->as_app();
@@ -108,6 +115,14 @@ GoalMetrics analyze_goal(const goal_ref& g) {
                     }
                 } else {
                     std::string_view n = fn->name();
+                    if (fn->is_intern() && n == smtlib::TO_FP && app->num_params() == 2 &&
+                        app->param(1)->sort()->real_sort()->is_numeric_sort()) {
+                        Rational tmp;
+                        if (fp::eval_const_rational(app->param(1), tmp)) {
+                            st.push_back(app->param(0));
+                            break;
+                        }
+                    }
                     if (n == smtlib::MUL || n == smtlib::DIV || n == smtlib::MOD || n == smtlib::DIVIDE) {
                         int non_const = 0;
                         for (Term* p : app->parameters()) {
@@ -120,18 +135,22 @@ GoalMetrics analyze_goal(const goal_ref& g) {
                             m.has_nonlin = true;
                         }
                     }
+                    if (fn->is_defined() && fn->definition()) {
+                        st.push_back(fn->definition());
+                    }
                 }
                 for (Term* p : app->parameters()) st.push_back(p);
                 break;
             }
             case TermKind::Quantified:
                 m.has_quant = true;
-                for (TermVariable* v : t->as_quant()->variables()) inspect_sort(v->sort());
+                for (TermVariable* v : t->as_quant()->variables()) inspect_sort(inspect_sort, v->sort());
                 st.push_back(t->as_quant()->subformula());
                 break;
             case TermKind::Lambda:
                 m.has_array = true;
                 m.has_non_bool = true;
+                for (TermVariable* v : t->as_lambda()->variables()) inspect_sort(inspect_sort, v->sort());
                 st.push_back(t->as_lambda()->subterm());
                 break;
             case TermKind::Let:
@@ -179,9 +198,12 @@ const NamedDesc kProbes[] = {
     {"is-qfnra", "true if the goal is in QF_NRA"},
     {"is-qfaufbv", "true if the goal is in QF_AUFBV"},
     {"is-qfauflia", "true if the goal is in QF_AUFLIA"},
+    {"is-qffp", "true if the goal is in QF_FP"},
+    {"is-qfbvfp", "true if the goal is in QF_BVFP"},
     {"has-quantifiers", "true if the goal contains quantifiers"},
     {"has-arrays", "true if the goal contains arrays"},
     {"has-datatypes", "true if the goal contains algebraic datatypes"},
+    {"has-fp", "true if the goal contains floating-point expressions"},
     {"produce-proofs", "true if proof generation is enabled for the goal"},
     {"produce-model", "true if model generation is enabled for the goal"},
     {"produce-unsat-cores", "true if unsat-core generation is enabled for the goal"},
@@ -225,16 +247,19 @@ double eval_probe(const probe_node& p, const goal_ref& g) {
             if (n == "has-quantifiers") return m.has_quant ? 1.0 : 0.0;
             if (n == "has-arrays") return m.has_array ? 1.0 : 0.0;
             if (n == "has-datatypes") return m.has_dt ? 1.0 : 0.0;
+            if (n == "has-fp") return m.has_fp ? 1.0 : 0.0;
             if (n == "is-propositional") return (!m.has_quant && !m.has_non_bool && !m.has_uf) ? 1.0 : 0.0;
-            if (n == "is-qfbv") return (!m.has_quant && !m.has_int && !m.has_real && !m.has_array && !m.has_dt && !m.has_uf) ? 1.0 : 0.0;
-            if (n == "is-qflia") return (!m.has_quant && !m.has_real && !m.has_bv && !m.has_array && !m.has_dt && !m.has_uf && !m.has_nonlin) ? 1.0 : 0.0;
-            if (n == "is-qflra") return (!m.has_quant && !m.has_int && !m.has_bv && !m.has_array && !m.has_dt && !m.has_uf && !m.has_nonlin) ? 1.0 : 0.0;
-            if (n == "is-qflira") return (!m.has_quant && !m.has_bv && !m.has_array && !m.has_dt && !m.has_uf && !m.has_nonlin) ? 1.0 : 0.0;
-            if (n == "is-qfuf") return (!m.has_quant && !m.has_int && !m.has_real && !m.has_bv && !m.has_array && !m.has_dt) ? 1.0 : 0.0;
-            if (n == "is-qfnia") return (!m.has_quant && !m.has_real && !m.has_bv && !m.has_array && !m.has_dt && !m.has_uf) ? 1.0 : 0.0;
-            if (n == "is-qfnra") return (!m.has_quant && !m.has_int && !m.has_bv && !m.has_array && !m.has_dt && !m.has_uf) ? 1.0 : 0.0;
-            if (n == "is-qfaufbv") return (!m.has_quant && !m.has_int && !m.has_real && !m.has_dt) ? 1.0 : 0.0;
-            if (n == "is-qfauflia") return (!m.has_quant && !m.has_real && !m.has_bv && !m.has_dt && !m.has_nonlin) ? 1.0 : 0.0;
+            if (n == "is-qfbv") return (!m.has_quant && !m.has_int && !m.has_real && !m.has_array && !m.has_dt && !m.has_uf && !m.has_fp) ? 1.0 : 0.0;
+            if (n == "is-qflia") return (!m.has_quant && !m.has_real && !m.has_bv && !m.has_array && !m.has_dt && !m.has_uf && !m.has_fp && !m.has_nonlin) ? 1.0 : 0.0;
+            if (n == "is-qflra") return (!m.has_quant && !m.has_int && !m.has_bv && !m.has_array && !m.has_dt && !m.has_uf && !m.has_fp && !m.has_nonlin) ? 1.0 : 0.0;
+            if (n == "is-qflira") return (!m.has_quant && !m.has_bv && !m.has_array && !m.has_dt && !m.has_uf && !m.has_fp && !m.has_nonlin) ? 1.0 : 0.0;
+            if (n == "is-qfuf") return (!m.has_quant && !m.has_int && !m.has_real && !m.has_bv && !m.has_array && !m.has_dt && !m.has_fp) ? 1.0 : 0.0;
+            if (n == "is-qfnia") return (!m.has_quant && !m.has_real && !m.has_bv && !m.has_array && !m.has_dt && !m.has_uf && !m.has_fp) ? 1.0 : 0.0;
+            if (n == "is-qfnra") return (!m.has_quant && !m.has_int && !m.has_bv && !m.has_array && !m.has_dt && !m.has_uf && !m.has_fp) ? 1.0 : 0.0;
+            if (n == "is-qfaufbv") return (!m.has_quant && !m.has_int && !m.has_real && !m.has_dt && !m.has_fp) ? 1.0 : 0.0;
+            if (n == "is-qfauflia") return (!m.has_quant && !m.has_real && !m.has_bv && !m.has_dt && !m.has_fp && !m.has_nonlin) ? 1.0 : 0.0;
+            if (n == "is-qffp") return (!m.has_quant && !m.has_int && !m.has_real && !m.has_bv && !m.has_array && !m.has_dt && !m.has_uf) ? 1.0 : 0.0;
+            if (n == "is-qfbvfp") return (!m.has_quant && !m.has_int && !m.has_real && !m.has_array && !m.has_dt && !m.has_uf) ? 1.0 : 0.0;
             return 0.0;
         }
     }
@@ -261,6 +286,8 @@ const NamedDesc kTactics[] = {
     {"qfnra", "decide QF_NRA goals"},
     {"qfauflia", "decide QF_AUFLIA goals"},
     {"qfaufbv", "decide QF_AUFBV goals"},
+    {"qffp", "decide QF_FP goals"},
+    {"qfbvfp", "decide QF_BVFP goals"},
     {"lia", "decide LIA goals"},
     {"lra", "decide LRA goals"},
     {"auflia", "decide AUFLIA goals"},
@@ -425,6 +452,8 @@ TacticOut run_named_tactic(TacticExec& ex, const std::string& name, const goal_r
     if (name == "qfnra") return solve_goal_with_logic(ex, g, "QF_NRA");
     if (name == "qfauflia") return solve_goal_with_logic(ex, g, "QF_AUFLIA");
     if (name == "qfaufbv") return solve_goal_with_logic(ex, g, "QF_AUFBV");
+    if (name == "qffp") return solve_goal_with_logic(ex, g, "QF_FP");
+    if (name == "qfbvfp") return solve_goal_with_logic(ex, g, "QF_BVFP");
     if (name == "lia") return solve_goal_with_logic(ex, g, "LIA");
     if (name == "lra") return solve_goal_with_logic(ex, g, "LRA");
     if (name == "auflia") return solve_goal_with_logic(ex, g, "AUFLIA");

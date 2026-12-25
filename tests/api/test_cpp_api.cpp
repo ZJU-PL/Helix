@@ -307,6 +307,181 @@ static void test_multithreaded_contexts() {
     for (int v : ok) check(v == 1, "threaded context solved accurately");
 }
 
+static void test_fp_cpp_api() {
+    helix::context c;
+    helix::sort s16 = c.fpa_sort<16>();
+    helix::sort s32 = c.fpa_sort<32>();
+    helix::sort s64 = c.fpa_sort<64>();
+    helix::sort rm_s = c.fpa_rounding_mode();
+    check(s16.is_fpa() && s16.fpa_ebits() == 5 && s16.fpa_sbits() == 11, "cpp fp16 sort");
+    check(s32.is_fpa() && s32.fpa_ebits() == 8 && s32.fpa_sbits() == 24, "cpp fp32 sort");
+    check(s64.is_fpa() && s64.fpa_ebits() == 11 && s64.fpa_sbits() == 53, "cpp fp64 sort");
+    check(rm_s.is_fpa_rm(), "cpp rm sort");
+
+    helix::expr x = c.fpa_const("x", 5, 11);
+    helix::expr y = c.fpa_const("y", 5, 11);
+    helix::expr rm = c.fpa_rm_const("rm");
+    check(x.is_fpa() && rm.is_fpa_rm(), "cpp fp/rm expr predicates");
+
+    helix::expr rne = helix::fpa_rne(c);
+    helix::expr rtz = helix::fpa_rtz(c);
+    helix::expr f1 = c.fpa_val(3.5f);
+    helix::expr f2 = c.fpa_val(-1.25);
+    check(f1.is_fpa() && f1.get_sort().fpa_ebits() == 8, "cpp fpa_val(float)");
+    check(f2.is_fpa() && f2.get_sort().fpa_ebits() == 11, "cpp fpa_val(double)");
+
+    helix::solver s(c, "QF_BVFP");
+    helix::expr c2 = helix::fpa_to_fp(rne, c.real_val(2, 1), s16);
+    helix::expr c6 = helix::fpa_to_fp(rne, c.real_val(6, 1), s16);
+    s.add(helix::fpa_eq(helix::fpa_fma(rne, x, c2, y), c6));
+    s.add(helix::fpa_eq(y, c2));
+    s.add(helix::fpa_is_normal(x));
+    check(s.check() == helix::sat, "cpp fp fma SAT");
+    helix::model m = s.get_model();
+    helix::expr xv = m.eval(x, true);
+    check(xv.get_numeral_double() == 2.0, "cpp fp model x == 2.0");
+
+    // Partial op + conversion round-trip
+    helix::expr sbv = helix::fpa_to_sbv(rtz, x, 8);
+    s.push();
+    s.add(sbv == c.bv_val(2, 8));
+    check(s.check() == helix::sat, "cpp fp to_sbv SAT");
+    s.pop();
+
+    // Thread-safety across concurrent FP contexts (MPFR thread-local exponent range + SymFPU)
+    std::vector<std::thread> threads;
+    std::vector<int> ok(4, 0);
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([t, &ok]() {
+            helix::context tc;
+            helix::sort tfp = tc.fpa_sort(5, 11);
+            helix::solver ts(tc, "QF_FP");
+            helix::expr a = tc.fpa_const("a", 5, 11);
+            // Keep sum in [2.25, 3.0] so ULP(sum) == ULP(2.0) == 2^-9 and a == 2.0 is unique.
+            helix::expr b = helix::fpa_to_fp(helix::fpa_rne(tc), tc.real_val(t + 1, 4), tfp);
+            helix::expr sum = helix::fpa_to_fp(helix::fpa_rne(tc), tc.real_val(t + 9, 4), tfp);
+            helix::expr eq = helix::fpa_eq(helix::fpa_add(helix::fpa_rne(tc), a, b), sum);
+            ts.add(eq);
+            if (ts.check() == helix::sat) {
+                helix::model tm = ts.get_model();
+                if (tm.eval(a, true).get_numeral_double() == 2.0 && tm.eval(eq, true).is_true()) {
+                    ok[t] = 1;
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    for (int v : ok) check(v == 1, "threaded FP context solved accurately");
+
+    // ModelBuilder::evaluate() on FP operators under ALL logic (bv_model_active_ == false)
+    // plus snapshot model evaluation after translation.
+    {
+        helix::solver s_all(c);
+        s_all.add(c.bool_val(true));
+        check(s_all.check() == helix::sat, "cpp ALL BoolVal(true) SAT");
+        helix::model m_all = s_all.get_model();
+        helix::expr v15 = c.fpa_val(1.5f);
+        helix::expr v25 = c.fpa_val(2.5f);
+        helix::expr sum_e = helix::fpa_add(rne, v15, v25);
+        helix::expr lt_e = helix::fpa_lt(v15, v25);
+        check(m_all.eval(sum_e, true).get_numeral_double() == 4.0, "cpp ALL ModelBuilder fpAdd == 4.0");
+        check(m_all.eval(lt_e, true).is_true(), "cpp ALL ModelBuilder fpLT == true");
+
+        // Translate model to fresh context to force eval_snapshot() path
+        helix::context c2;
+        helix::model m_snap(m_all, c2, helix::model::translate{});
+        helix::expr s_sum = helix::fpa_add(helix::fpa_rne(c2), c2.fpa_val(1.5f), c2.fpa_val(2.5f));
+        helix::expr s_lt = helix::fpa_lt(c2.fpa_val(1.5f), c2.fpa_val(2.5f));
+        check(m_snap.eval(s_sum, true).get_numeral_double() == 4.0, "cpp snapshot eval fpAdd == 4.0");
+        check(m_snap.eval(s_lt, true).is_true(), "cpp snapshot eval fpLT == true");
+    }
+
+    // Optimize with FP+BV and MaxSMT with FP soft constraints
+    {
+        helix::optimize opt(c);
+        helix::expr b = c.bv_const("opt_b", 8);
+        helix::expr ten = helix::fpa_to_fp(rne, c.real_val(10, 1), s16);
+        helix::expr cond = helix::fpa_lt(helix::fpa_to_fp_unsigned(rne, b, s16), ten);
+        opt.add(cond);
+        auto h = opt.maximize(b);
+        check(opt.check() == helix::sat, "cpp Optimize FP+BV SAT");
+        check(opt.upper(h).get_numeral_int64() == 9, "cpp Optimize FP+BV max b == 9");
+        check(opt.get_model().eval(cond, true).is_true(), "cpp Optimize FP+BV model eval true");
+    }
+    for (const char* eng : {"maxres", "rc2", "linear"}) {
+        helix::context oc;
+        helix::optimize opt(oc);
+        helix::params p(oc);
+        p.set("maxsat_engine", eng);
+        opt.set(p);
+        helix::expr fx = oc.fpa_const("fx", 5, 11);
+        helix::expr fy = oc.fpa_const("fy", 5, 11);
+        opt.add(helix::fpa_is_normal(fx));
+        opt.add(helix::fpa_is_normal(fy));
+        auto h = opt.add_soft(helix::fpa_lt(fx, fy), "3", "c");
+        opt.add_soft(helix::fpa_gt(fx, fy), "5", "c");
+        check(opt.check() == helix::sat, "cpp Optimize FP MaxSMT SAT");
+        check(opt.upper(h).get_numeral_int64() == 3, "cpp Optimize FP MaxSMT cost == 3");
+    }
+
+    // GoalMetrics probes and tactics on pure FP goals (including const Real in to_fp)
+    {
+        helix::goal g(c);
+        g.add(helix::fpa_lt(x, y));
+        check(helix::probe(c, "is-qfuf")(g) == 0.0, "cpp probe is-qfuf == 0 on FP goal");
+        check(helix::probe(c, "is-qfbv")(g) == 0.0, "cpp probe is-qfbv == 0 on FP goal");
+        check(helix::probe(c, "is-qfaufbv")(g) == 0.0, "cpp probe is-qfaufbv == 0 on FP goal");
+        check(helix::probe(c, "is-qfauflia")(g) == 0.0, "cpp probe is-qfauflia == 0 on FP goal");
+        check(helix::probe(c, "is-qffp")(g) == 1.0, "cpp probe is-qffp == 1 on FP goal");
+        check(helix::probe(c, "is-qfbvfp")(g) == 1.0, "cpp probe is-qfbvfp == 1 on FP goal");
+        check(helix::probe(c, "has-fp")(g) == 1.0, "cpp probe has-fp == 1 on FP goal");
+
+        helix::goal g_tofp(c);
+        g_tofp.add(x == helix::fpa_to_fp(rne, c.real_val(3, 2), s16));
+        check(helix::probe(c, "is-qffp")(g_tofp) == 1.0, "cpp probe is-qffp == 1 on to_fp(const Real)");
+        check(helix::probe(c, "is-qfbvfp")(g_tofp) == 1.0, "cpp probe is-qfbvfp == 1 on to_fp(const Real)");
+        check(helix::probe(c, "is-qflra")(g_tofp) == 0.0, "cpp probe is-qflra == 0 on to_fp(const Real)");
+
+        helix::goal g_symr(c);
+        g_symr.add(x == helix::fpa_to_fp(rne, c.real_const("sym_r"), s16));
+        check(helix::probe(c, "is-qffp")(g_symr) == 0.0, "cpp probe is-qffp == 0 on to_fp(symbolic Real)");
+        check(helix::probe(c, "is-qfbvfp")(g_symr) == 0.0, "cpp probe is-qfbvfp == 0 on to_fp(symbolic Real)");
+
+        helix::tactic t_qffp(c, "qffp");
+        helix::apply_result ar = t_qffp(g);
+        check(ar.size() == 1 && !ar[0].inconsistent() && ar[0].size() == 0, "cpp tactic qffp decides SAT");
+    }
+
+    // Partial FP ops preserved across Optimize model & cross-context model translation
+    {
+        helix::optimize opt(c);
+        helix::expr bv = c.bv_const("p_bv", 8);
+        helix::expr pz = helix::fpa_pos_zero(s16);
+        helix::expr nz = helix::fpa_neg_zero(s16);
+        helix::expr nan16 = helix::fpa_nan(s16);
+        opt.add(helix::fpa_min(pz, nz) == pz);
+        opt.add(helix::fpa_to_ubv(rne, nan16, 8) == c.bv_val(5, 8));
+        opt.add(helix::ult(bv, c.bv_val(5, 8)));
+        auto h = opt.maximize(bv);
+        check(opt.check() == helix::sat, "cpp Optimize partial FP ops SAT");
+        check(opt.upper(h).get_numeral_int64() == 4, "cpp Optimize partial FP ops max bv == 4");
+        helix::model om = opt.get_model();
+        check(om.eval(helix::fpa_min(pz, nz) == pz, false).is_true(),
+              "cpp Optimize model preserves fp.min(+0,-0) == +0");
+        check(om.eval(helix::fpa_to_ubv(rne, nan16, 8), false).get_numeral_int64() == 5,
+              "cpp Optimize model preserves fp.to_ubv(RNE, NaN) == 5");
+
+        helix::context c2;
+        helix::model om2(om, c2, helix::model::translate{});
+        helix::sort s16_2 = c2.fpa_sort<16>();
+        check(om2.eval(helix::fpa_min(helix::fpa_pos_zero(s16_2), helix::fpa_neg_zero(s16_2)) ==
+                       helix::fpa_pos_zero(s16_2), false).is_true(),
+              "cpp translated model preserves fp.min(+0,-0) == +0");
+        check(om2.eval(helix::fpa_to_ubv(helix::fpa_rne(c2), helix::fpa_nan(s16_2), 8), false).get_numeral_int64() == 5,
+              "cpp translated model preserves fp.to_ubv(RNE, NaN) == 5");
+    }
+}
+
 static void test_mcsat_cpp_api() {
 #ifdef HELIX_HAS_LIBPOLY
     helix::context c;
@@ -503,6 +678,7 @@ int run_cpp_api_tests() {
     test_dt_quant_and_containers();
     test_exceptions_cores_proof_interp_parse();
     test_multithreaded_contexts();
+    test_fp_cpp_api();
     test_mcsat_cpp_api();
     std::cout << "All C++20 API tests passed!\n";
     return 0;

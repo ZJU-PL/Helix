@@ -712,6 +712,126 @@ static void test_optimize_c_api(void) {
     Helix_del_context(ctx);
 }
 
+static void test_fp_c_api(void) {
+    Helix_context ctx = Helix_mk_context(NULL);
+    Helix_set_error_handler(ctx, NULL);
+
+    // Sorts & width inspection
+    Helix_sort rm_s = Helix_mk_fpa_rounding_mode_sort(ctx);
+    Helix_sort fp16 = Helix_mk_fpa_sort_16(ctx);
+    Helix_sort fp32 = Helix_mk_fpa_sort_32(ctx);
+    Helix_sort fp64 = Helix_mk_fpa_sort_64(ctx);
+    Helix_sort fp128 = Helix_mk_fpa_sort_128(ctx);
+    Helix_sort fp_custom = Helix_mk_fpa_sort(ctx, 3, 5);
+    check(Helix_get_sort_kind(ctx, rm_s) == HELIX_ROUNDING_MODE_SORT, "rm sort kind");
+    check(Helix_get_sort_kind(ctx, fp16) == HELIX_FLOATING_POINT_SORT, "fp16 sort kind");
+    check(Helix_fpa_get_ebits(ctx, fp16) == 5 && Helix_fpa_get_sbits(ctx, fp16) == 11, "fp16 dims");
+    check(Helix_fpa_get_ebits(ctx, fp32) == 8 && Helix_fpa_get_sbits(ctx, fp32) == 24, "fp32 dims");
+    check(Helix_fpa_get_ebits(ctx, fp64) == 11 && Helix_fpa_get_sbits(ctx, fp64) == 53, "fp64 dims");
+    check(Helix_fpa_get_ebits(ctx, fp128) == 15 && Helix_fpa_get_sbits(ctx, fp128) == 113, "fp128 dims");
+    check(Helix_fpa_get_ebits(ctx, fp_custom) == 3 && Helix_fpa_get_sbits(ctx, fp_custom) == 5, "fp35 dims");
+
+    // Invalid sort rejected cleanly
+    check(Helix_mk_fpa_sort(ctx, 1, 5) == NULL && Helix_get_error_code(ctx) == HELIX_INVALID_ARG, "invalid eb=1 rejected");
+    Helix_context_reset_error_code(ctx);
+
+    // Rounding modes & special numerals
+    Helix_ast rne = Helix_mk_fpa_rne(ctx);
+    Helix_ast rtz = Helix_mk_fpa_rtz(ctx);
+    Helix_ast nan32 = Helix_mk_fpa_nan(ctx, fp32);
+    Helix_ast pinf32 = Helix_mk_fpa_inf(ctx, fp32, false);
+    Helix_ast ninf32 = Helix_mk_fpa_inf(ctx, fp32, true);
+    Helix_ast pz32 = Helix_mk_fpa_zero(ctx, fp32, false);
+    Helix_ast nz32 = Helix_mk_fpa_zero(ctx, fp32, true);
+    check(Helix_fpa_is_numeral_nan(ctx, nan32), "is_numeral_nan");
+    check(Helix_fpa_is_numeral_inf(ctx, pinf32) && Helix_fpa_is_numeral_positive(ctx, pinf32), "+oo");
+    check(Helix_fpa_is_numeral_inf(ctx, ninf32) && Helix_fpa_is_numeral_negative(ctx, ninf32), "-oo");
+    check(Helix_fpa_is_numeral_zero(ctx, pz32) && Helix_fpa_is_numeral_positive(ctx, pz32), "+zero");
+    check(Helix_fpa_is_numeral_zero(ctx, nz32) && Helix_fpa_is_numeral_negative(ctx, nz32), "-zero");
+
+    // Numeral creation & inspection
+    Helix_ast f_2_5 = Helix_mk_fpa_numeral_float(ctx, 2.5f, fp32);
+    check(Helix_fpa_is_numeral_normal(ctx, f_2_5) && Helix_fpa_is_numeral_positive(ctx, f_2_5), "2.5 normal+");
+    int sgn = -1;
+    int64_t uexp = 0, bexp = 0;
+    uint64_t sig_u = 0;
+    check(Helix_fpa_get_numeral_sign(ctx, f_2_5, &sgn) && sgn == 0, "2.5 sign == 0");
+    check(Helix_fpa_get_numeral_exponent_int64(ctx, f_2_5, &uexp, false) && uexp == 1, "2.5 unbiased exp == 1");
+    check(Helix_fpa_get_numeral_exponent_int64(ctx, f_2_5, &bexp, true) && bexp == 128, "2.5 biased exp == 128");
+    check(Helix_fpa_get_numeral_significand_uint64(ctx, f_2_5, &sig_u) && sig_u == (1ULL << 21), "2.5 sig == 2^21");
+    check(Helix_get_numeral_double(ctx, f_2_5) == 2.5, "get_numeral_double(2.5f) == 2.5");
+
+    Helix_ast ieee_bv = Helix_fpa_get_numeral_ieee_bv(ctx, f_2_5);
+    uint64_t bv_u64 = 0;
+    check(Helix_get_numeral_uint64(ctx, ieee_bv, &bv_u64) && bv_u64 == 0x40200000ULL, "2.5f IEEE bits == 0x40200000");
+
+    // Solve arithmetic, conversions, and evaluate model
+    Helix_solver s = Helix_mk_solver_for_logic(ctx, Helix_mk_string_symbol(ctx, "QF_BVFP"));
+    Helix_ast x = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "x"), fp16);
+    Helix_ast y = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "y"), fp16);
+    Helix_ast v1_5 = Helix_mk_fpa_numeral_double(ctx, 1.5, fp16);
+    Helix_ast v4_0 = Helix_mk_fpa_numeral_int(ctx, 4, fp16);
+    Helix_solver_assert(ctx, s, Helix_mk_fpa_eq(ctx, Helix_mk_fpa_add(ctx, rne, x, v1_5), v4_0));
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, y, Helix_mk_fpa_neg(ctx, x)));
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, Helix_mk_fpa_to_sbv(ctx, rtz, x, 8), Helix_mk_int(ctx, 2, Helix_mk_bv_sort(ctx, 8))));
+    check(Helix_solver_check(ctx, s) == HELIX_L_TRUE, "C API QF_BVFP SAT");
+
+    Helix_model m = Helix_solver_get_model(ctx, s);
+    check(m != NULL, "C API FP model non-null");
+    Helix_ast xv = NULL, yv = NULL;
+    check(Helix_model_eval(ctx, m, x, true, &xv) && xv != NULL, "eval x");
+    check(Helix_model_eval(ctx, m, y, true, &yv) && yv != NULL, "eval y");
+    check(Helix_get_numeral_double(ctx, xv) == 2.5, "model x == 2.5");
+    check(Helix_get_numeral_double(ctx, yv) == -2.5, "model y == -2.5");
+
+    // Cross-context translate of FP expression and numeral
+    Helix_context ctx2 = Helix_mk_context(NULL);
+    Helix_ast x_tr = Helix_translate(ctx, Helix_mk_fpa_add(ctx, rne, x, v1_5), ctx2);
+    check(x_tr != NULL && Helix_is_well_sorted(ctx2, x_tr), "translate FP expr across contexts");
+    Helix_ast xv_tr = Helix_translate(ctx, xv, ctx2);
+    check(xv_tr != NULL && Helix_get_numeral_double(ctx2, xv_tr) == 2.5, "translate FP numeral across contexts");
+    Helix_del_context(ctx2);
+
+    // Edge cases: subnormal/zero/NaN/Inf unbiased exponents, strict to_fp sort checks, extreme numerals
+    Helix_ast sub32 = Helix_mk_numeral(ctx, "1p-149", fp32);
+    check(sub32 != NULL && Helix_fpa_is_numeral_subnormal(ctx, sub32), "1p-149 is Float32 subnormal");
+    int64_t sub_uexp = 0, z_uexp = 99, nan_uexp = 99;
+    check(Helix_fpa_get_numeral_exponent_int64(ctx, sub32, &sub_uexp, false) && sub_uexp == -126,
+          "Float32 subnormal unbiased exp == -126");
+    check(Helix_fpa_get_numeral_exponent_int64(ctx, pz32, &z_uexp, false) && z_uexp == 0,
+          "Float32 zero unbiased exp == 0");
+    check(!Helix_fpa_get_numeral_exponent_int64(ctx, nan32, &nan_uexp, false),
+          "Float32 NaN unbiased exp returns false");
+    check(!Helix_fpa_get_numeral_exponent_int64(ctx, pinf32, &nan_uexp, false),
+          "Float32 +oo unbiased exp returns false");
+
+    // Wide-exponent format numeral & INT64_MIN exponent safety
+    Helix_sort fp58 = Helix_mk_fpa_sort(ctx, 58, 24);
+    Helix_ast big58 = Helix_mk_numeral(ctx, "1p2000000", fp58);
+    check(big58 != NULL && Helix_fpa_is_numeral_normal(ctx, big58), "1p2000000 is normal in FPSort(58,24)");
+    Helix_ast tiny32 = Helix_mk_numeral(ctx, "1p-9223372036854775808", fp32);
+    check(tiny32 != NULL && Helix_fpa_is_numeral_zero(ctx, tiny32), "INT64_MIN p-exp underflows safely");
+
+    // Strict sort checks on Helix_mk_fpa_to_fp_* & out-of-range Helix_mk_fpa_numeral_int64_uint64
+    Helix_ast bv32 = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "bv32"), Helix_mk_bv_sort(ctx, 32));
+    Helix_ast rvar = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "rvar"), Helix_mk_real_sort(ctx));
+    check(Helix_mk_fpa_to_fp_real(ctx, rne, bv32, fp32) == NULL && Helix_get_error_code(ctx) == HELIX_SORT_ERROR,
+          "to_fp_real rejects BitVec");
+    Helix_context_reset_error_code(ctx);
+    check(Helix_mk_fpa_to_fp_signed(ctx, rne, rvar, fp32) == NULL && Helix_get_error_code(ctx) == HELIX_SORT_ERROR,
+          "to_fp_signed rejects Real");
+    Helix_context_reset_error_code(ctx);
+    check(Helix_mk_fpa_to_fp_float(ctx, rne, rvar, fp32) == NULL && Helix_get_error_code(ctx) == HELIX_SORT_ERROR,
+          "to_fp_float rejects Real");
+    Helix_context_reset_error_code(ctx);
+    check(Helix_mk_fpa_numeral_int64_uint64(ctx, false, 9999, 0, fp32) == NULL &&
+          Helix_get_error_code(ctx) == HELIX_INVALID_ARG,
+          "out-of-range exp rejected in mk_fpa_numeral_int64_uint64");
+    Helix_context_reset_error_code(ctx);
+
+    Helix_del_context(ctx);
+}
+
 int main(void) {
     test_version_and_errors();
     test_symbols_params_containers();
@@ -720,6 +840,7 @@ int main(void) {
     test_datatypes_quantifiers_and_subst();
     test_cores_assumptions_proof_interp_parse();
     test_optimize_c_api();
+    test_fp_c_api();
     printf("All C11 API tests passed!\n");
     return 0;
 }

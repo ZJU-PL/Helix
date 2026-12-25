@@ -94,6 +94,27 @@ std::string format_constant(const ConstantTerm* c) {
             uint32_t w = c->sort()->bitvec_width();
             return "(_ bv" + c->rational().numerator().to_string() + " " + std::to_string(w) + ")";
         }
+        case ConstantKind::FloatingPoint: {
+            const Sort* rs = c->sort()->real_sort();
+            uint32_t eb = rs->fp_exp_width();
+            uint32_t sb = rs->fp_sig_width();
+            const BigInt& bv = c->rational().numerator();
+            uint32_t total = eb + sb;
+            std::string s;
+            s.reserve(10 + total);
+            s += "(fp #b";
+            s.push_back(bv.test_bit(total - 1) ? '1' : '0');
+            s += " #b";
+            for (uint32_t i = eb; i > 0; --i) {
+                s.push_back(bv.test_bit(sb - 1 + i - 1) ? '1' : '0');
+            }
+            s += " #b";
+            for (uint32_t i = sb - 1; i > 0; --i) {
+                s.push_back(bv.test_bit(i - 1) ? '1' : '0');
+            }
+            s.push_back(')');
+            return s;
+        }
         case ConstantKind::FiniteField: {
             return "(_ ff" + c->rational().numerator().to_string() + " " +
                    std::string(c->sort()->real_sort()->indices()[0]) + ")";

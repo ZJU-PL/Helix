@@ -21,6 +21,7 @@ struct OptSmtResult {
     std::vector<ModelBuilder::FuncInterpData> func_interps;
     std::vector<std::pair<Sort*, std::vector<Term*>>> sort_universes;
     std::vector<ModelBuilder::DivZeroEntry> div_zero_interps;
+    std::vector<ModelBuilder::FpPartialEntry> fp_partial_interps;
 };
 
 struct OptSmtConfig {
@@ -62,6 +63,7 @@ struct SymbaBoxResult {
     std::vector<ModelBuilder::FuncInterpData> func_interps;
     std::vector<std::pair<Sort*, std::vector<Term*>>> sort_universes;
     std::vector<ModelBuilder::DivZeroEntry> div_zero_interps;
+    std::vector<ModelBuilder::FpPartialEntry> fp_partial_interps;
 };
 
 // Symba-style cooperative multi-objective box optimizer (Li et al., POPL 2014).

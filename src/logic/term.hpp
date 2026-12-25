@@ -121,12 +121,13 @@ private:
 };
 
 enum class ConstantKind : uint8_t {
-    Numeral,    // Rational (integral) or BigInt from parser
-    Decimal,    // Rational (exact) + raw string
-    RationalVal,// Rational from model evaluation / solver
-    BitVec,      // BigInt value, width in sort
-    FiniteField, // BigInt value mod p, prime p in sort
-    String,      // std::string_view (unquoted content)
+    Numeral,       // Rational (integral) or BigInt from parser
+    Decimal,       // Rational (exact) + raw string
+    RationalVal,   // Rational from model evaluation / solver
+    BitVec,        // BigInt value, width in sort
+    FloatingPoint, // Canonical IEEE-754 BigInt bit-pattern, (eb, sb) in sort
+    FiniteField,   // BigInt value mod p, prime p in sort
+    String,        // std::string_view (unquoted content)
 };
 
 class ConstantTerm : public Term {
@@ -142,6 +143,7 @@ public:
     bool is_numeral() const noexcept { return ckind_ == ConstantKind::Numeral; }
     bool is_decimal() const noexcept { return ckind_ == ConstantKind::Decimal; }
     bool is_bitvec() const noexcept { return ckind_ == ConstantKind::BitVec; }
+    bool is_fp() const noexcept { return ckind_ == ConstantKind::FloatingPoint; }
     bool is_finite_field() const noexcept { return ckind_ == ConstantKind::FiniteField; }
     bool is_string() const noexcept { return ckind_ == ConstantKind::String; }
 

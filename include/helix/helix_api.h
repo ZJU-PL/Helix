@@ -102,6 +102,8 @@ typedef enum {
     HELIX_ARRAY_SORT,
     HELIX_DATATYPE_SORT,
     HELIX_FINITE_FIELD_SORT,
+    HELIX_FLOATING_POINT_SORT,
+    HELIX_ROUNDING_MODE_SORT,
     HELIX_TYPE_VAR,
     HELIX_UNKNOWN_SORT = 1000
 } Helix_sort_kind;
@@ -210,6 +212,49 @@ typedef enum {
     HELIX_OP_DT_CONSTRUCTOR = 0x500,
     HELIX_OP_DT_RECOGNISER,
     HELIX_OP_DT_ACCESSOR,
+
+    /* Floating-point arithmetic (IEEE-754) */
+    HELIX_OP_FPA_RM_NEAREST_TIES_TO_EVEN = 0x600,
+    HELIX_OP_FPA_RM_NEAREST_TIES_TO_AWAY,
+    HELIX_OP_FPA_RM_TOWARD_POSITIVE,
+    HELIX_OP_FPA_RM_TOWARD_NEGATIVE,
+    HELIX_OP_FPA_RM_TOWARD_ZERO,
+    HELIX_OP_FPA_NUM,
+    HELIX_OP_FPA_PLUS_INF,
+    HELIX_OP_FPA_MINUS_INF,
+    HELIX_OP_FPA_NAN,
+    HELIX_OP_FPA_PLUS_ZERO,
+    HELIX_OP_FPA_MINUS_ZERO,
+    HELIX_OP_FPA_ADD,
+    HELIX_OP_FPA_SUB,
+    HELIX_OP_FPA_NEG,
+    HELIX_OP_FPA_MUL,
+    HELIX_OP_FPA_DIV,
+    HELIX_OP_FPA_REM,
+    HELIX_OP_FPA_ABS,
+    HELIX_OP_FPA_MIN,
+    HELIX_OP_FPA_MAX,
+    HELIX_OP_FPA_FMA,
+    HELIX_OP_FPA_SQRT,
+    HELIX_OP_FPA_ROUND_TO_INTEGRAL,
+    HELIX_OP_FPA_EQ,
+    HELIX_OP_FPA_LT,
+    HELIX_OP_FPA_GT,
+    HELIX_OP_FPA_LE,
+    HELIX_OP_FPA_GE,
+    HELIX_OP_FPA_IS_NAN,
+    HELIX_OP_FPA_IS_INF,
+    HELIX_OP_FPA_IS_ZERO,
+    HELIX_OP_FPA_IS_NORMAL,
+    HELIX_OP_FPA_IS_SUBNORMAL,
+    HELIX_OP_FPA_IS_NEGATIVE,
+    HELIX_OP_FPA_IS_POSITIVE,
+    HELIX_OP_FPA_FP,
+    HELIX_OP_FPA_TO_FP,
+    HELIX_OP_FPA_TO_FP_UNSIGNED,
+    HELIX_OP_FPA_TO_UBV,
+    HELIX_OP_FPA_TO_SBV,
+    HELIX_OP_FPA_TO_REAL,
 
     /* Other */
     HELIX_OP_UNINTERPRETED = 0x1000,
@@ -518,6 +563,95 @@ HELIX_API Helix_ast Helix_mk_bvssubo(Helix_context c, Helix_ast t1, Helix_ast t2
 HELIX_API Helix_ast Helix_mk_bvumulo(Helix_context c, Helix_ast t1, Helix_ast t2);
 HELIX_API Helix_ast Helix_mk_bvsmulo(Helix_context c, Helix_ast t1, Helix_ast t2);
 HELIX_API Helix_ast Helix_mk_bvsdivo(Helix_context c, Helix_ast t1, Helix_ast t2);
+
+/* =========================================================================
+ * Floating-Point Arithmetic (IEEE-754 / SMT-LIB 2.6)
+ * ========================================================================= */
+
+HELIX_API Helix_sort Helix_mk_fpa_rounding_mode_sort(Helix_context c);
+HELIX_API Helix_sort Helix_mk_fpa_sort(Helix_context c, unsigned ebits, unsigned sbits);
+HELIX_API Helix_sort Helix_mk_fpa_sort_half(Helix_context c);
+HELIX_API Helix_sort Helix_mk_fpa_sort_16(Helix_context c);
+HELIX_API Helix_sort Helix_mk_fpa_sort_single(Helix_context c);
+HELIX_API Helix_sort Helix_mk_fpa_sort_32(Helix_context c);
+HELIX_API Helix_sort Helix_mk_fpa_sort_double(Helix_context c);
+HELIX_API Helix_sort Helix_mk_fpa_sort_64(Helix_context c);
+HELIX_API Helix_sort Helix_mk_fpa_sort_quadruple(Helix_context c);
+HELIX_API Helix_sort Helix_mk_fpa_sort_128(Helix_context c);
+HELIX_API unsigned Helix_fpa_get_ebits(Helix_context c, Helix_sort s);
+HELIX_API unsigned Helix_fpa_get_sbits(Helix_context c, Helix_sort s);
+
+HELIX_API Helix_ast Helix_mk_fpa_round_nearest_ties_to_even(Helix_context c);
+HELIX_API Helix_ast Helix_mk_fpa_rne(Helix_context c);
+HELIX_API Helix_ast Helix_mk_fpa_round_nearest_ties_to_away(Helix_context c);
+HELIX_API Helix_ast Helix_mk_fpa_rna(Helix_context c);
+HELIX_API Helix_ast Helix_mk_fpa_round_toward_positive(Helix_context c);
+HELIX_API Helix_ast Helix_mk_fpa_rtp(Helix_context c);
+HELIX_API Helix_ast Helix_mk_fpa_round_toward_negative(Helix_context c);
+HELIX_API Helix_ast Helix_mk_fpa_rtn(Helix_context c);
+HELIX_API Helix_ast Helix_mk_fpa_round_toward_zero(Helix_context c);
+HELIX_API Helix_ast Helix_mk_fpa_rtz(Helix_context c);
+
+HELIX_API Helix_ast Helix_mk_fpa_nan(Helix_context c, Helix_sort s);
+HELIX_API Helix_ast Helix_mk_fpa_inf(Helix_context c, Helix_sort s, bool negative);
+HELIX_API Helix_ast Helix_mk_fpa_zero(Helix_context c, Helix_sort s, bool negative);
+HELIX_API Helix_ast Helix_mk_fpa_fp(Helix_context c, Helix_ast sgn, Helix_ast exp, Helix_ast sig);
+HELIX_API Helix_ast Helix_mk_fpa_numeral_float(Helix_context c, float v, Helix_sort ty);
+HELIX_API Helix_ast Helix_mk_fpa_numeral_double(Helix_context c, double v, Helix_sort ty);
+HELIX_API Helix_ast Helix_mk_fpa_numeral_int(Helix_context c, int v, Helix_sort ty);
+HELIX_API Helix_ast Helix_mk_fpa_numeral_int_uint(Helix_context c, bool sgn, int exp, unsigned sig, Helix_sort ty);
+HELIX_API Helix_ast Helix_mk_fpa_numeral_int64_uint64(Helix_context c, bool sgn, int64_t exp, uint64_t sig, Helix_sort ty);
+
+HELIX_API Helix_ast Helix_mk_fpa_abs(Helix_context c, Helix_ast t);
+HELIX_API Helix_ast Helix_mk_fpa_neg(Helix_context c, Helix_ast t);
+HELIX_API Helix_ast Helix_mk_fpa_add(Helix_context c, Helix_ast rm, Helix_ast t1, Helix_ast t2);
+HELIX_API Helix_ast Helix_mk_fpa_sub(Helix_context c, Helix_ast rm, Helix_ast t1, Helix_ast t2);
+HELIX_API Helix_ast Helix_mk_fpa_mul(Helix_context c, Helix_ast rm, Helix_ast t1, Helix_ast t2);
+HELIX_API Helix_ast Helix_mk_fpa_div(Helix_context c, Helix_ast rm, Helix_ast t1, Helix_ast t2);
+HELIX_API Helix_ast Helix_mk_fpa_fma(Helix_context c, Helix_ast rm, Helix_ast t1, Helix_ast t2, Helix_ast t3);
+HELIX_API Helix_ast Helix_mk_fpa_sqrt(Helix_context c, Helix_ast rm, Helix_ast t);
+HELIX_API Helix_ast Helix_mk_fpa_rem(Helix_context c, Helix_ast t1, Helix_ast t2);
+HELIX_API Helix_ast Helix_mk_fpa_round_to_integral(Helix_context c, Helix_ast rm, Helix_ast t);
+HELIX_API Helix_ast Helix_mk_fpa_min(Helix_context c, Helix_ast t1, Helix_ast t2);
+HELIX_API Helix_ast Helix_mk_fpa_max(Helix_context c, Helix_ast t1, Helix_ast t2);
+HELIX_API Helix_ast Helix_mk_fpa_leq(Helix_context c, Helix_ast t1, Helix_ast t2);
+HELIX_API Helix_ast Helix_mk_fpa_lt(Helix_context c, Helix_ast t1, Helix_ast t2);
+HELIX_API Helix_ast Helix_mk_fpa_geq(Helix_context c, Helix_ast t1, Helix_ast t2);
+HELIX_API Helix_ast Helix_mk_fpa_gt(Helix_context c, Helix_ast t1, Helix_ast t2);
+HELIX_API Helix_ast Helix_mk_fpa_eq(Helix_context c, Helix_ast t1, Helix_ast t2);
+HELIX_API Helix_ast Helix_mk_fpa_is_normal(Helix_context c, Helix_ast t);
+HELIX_API Helix_ast Helix_mk_fpa_is_subnormal(Helix_context c, Helix_ast t);
+HELIX_API Helix_ast Helix_mk_fpa_is_zero(Helix_context c, Helix_ast t);
+HELIX_API Helix_ast Helix_mk_fpa_is_infinite(Helix_context c, Helix_ast t);
+HELIX_API Helix_ast Helix_mk_fpa_is_nan(Helix_context c, Helix_ast t);
+HELIX_API Helix_ast Helix_mk_fpa_is_negative(Helix_context c, Helix_ast t);
+HELIX_API Helix_ast Helix_mk_fpa_is_positive(Helix_context c, Helix_ast t);
+
+HELIX_API Helix_ast Helix_mk_fpa_to_fp_bv(Helix_context c, Helix_ast bv, Helix_sort s);
+HELIX_API Helix_ast Helix_mk_fpa_to_fp_float(Helix_context c, Helix_ast rm, Helix_ast t, Helix_sort s);
+HELIX_API Helix_ast Helix_mk_fpa_to_fp_real(Helix_context c, Helix_ast rm, Helix_ast t, Helix_sort s);
+HELIX_API Helix_ast Helix_mk_fpa_to_fp_signed(Helix_context c, Helix_ast rm, Helix_ast t, Helix_sort s);
+HELIX_API Helix_ast Helix_mk_fpa_to_fp_unsigned(Helix_context c, Helix_ast rm, Helix_ast t, Helix_sort s);
+HELIX_API Helix_ast Helix_mk_fpa_to_ubv(Helix_context c, Helix_ast rm, Helix_ast t, unsigned sz);
+HELIX_API Helix_ast Helix_mk_fpa_to_sbv(Helix_context c, Helix_ast rm, Helix_ast t, unsigned sz);
+HELIX_API Helix_ast Helix_mk_fpa_to_real(Helix_context c, Helix_ast t);
+
+HELIX_API bool Helix_fpa_is_numeral_nan(Helix_context c, Helix_ast t);
+HELIX_API bool Helix_fpa_is_numeral_inf(Helix_context c, Helix_ast t);
+HELIX_API bool Helix_fpa_is_numeral_zero(Helix_context c, Helix_ast t);
+HELIX_API bool Helix_fpa_is_numeral_normal(Helix_context c, Helix_ast t);
+HELIX_API bool Helix_fpa_is_numeral_subnormal(Helix_context c, Helix_ast t);
+HELIX_API bool Helix_fpa_is_numeral_positive(Helix_context c, Helix_ast t);
+HELIX_API bool Helix_fpa_is_numeral_negative(Helix_context c, Helix_ast t);
+HELIX_API bool Helix_fpa_get_numeral_sign(Helix_context c, Helix_ast t, int* sgn);
+HELIX_API Helix_ast Helix_fpa_get_numeral_sign_bv(Helix_context c, Helix_ast t);
+HELIX_API Helix_ast Helix_fpa_get_numeral_significand_bv(Helix_context c, Helix_ast t);
+HELIX_API Helix_ast Helix_fpa_get_numeral_exponent_bv(Helix_context c, Helix_ast t, bool biased);
+HELIX_API Helix_string Helix_fpa_get_numeral_significand_string(Helix_context c, Helix_ast t);
+HELIX_API Helix_string Helix_fpa_get_numeral_exponent_string(Helix_context c, Helix_ast t, bool biased);
+HELIX_API bool Helix_fpa_get_numeral_exponent_int64(Helix_context c, Helix_ast t, int64_t* n, bool biased);
+HELIX_API bool Helix_fpa_get_numeral_significand_uint64(Helix_context c, Helix_ast t, uint64_t* n);
+HELIX_API Helix_ast Helix_fpa_get_numeral_ieee_bv(Helix_context c, Helix_ast t);
 
 /* =========================================================================
  * Arrays

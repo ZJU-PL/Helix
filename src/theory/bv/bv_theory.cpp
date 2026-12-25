@@ -8,6 +8,8 @@
 #include "theory/bv/bv_normalize.hpp"
 #include "theory/bv/bv_preproc.hpp"
 #include "theory/bv/bv_sls.hpp"
+#include "theory/fp/fp_rewriter.hpp"
+#include "theory/fp/fp_value.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,12 +29,8 @@ int term_req_trampoline(void* state) {
 bool is_opaque_sort(const Sort* s) noexcept {
     if (!s) return false;
     const Sort* rs = s->real_sort();
-    return !rs->is_bool_sort() && !rs->is_bitvec_sort();
-}
-
-bool is_unsupported_bv_op(std::string_view fn) noexcept {
-    return fn == smtlib::UBV_TO_INT || fn == smtlib::SBV_TO_INT ||
-           fn == smtlib::INT_TO_BV || fn == smtlib::NAT2BV || fn == smtlib::BV2NAT;
+    return !rs->is_bool_sort() && !rs->is_bitvec_sort()
+        && !rs->is_fp_sort() && !rs->is_rm_sort();
 }
 
 uint32_t parse_index_u32(std::string_view s) {
@@ -75,7 +73,8 @@ std::vector<bool> filter_acyclic_substs(
     for (const auto& c : cands) cand_map.emplace(c.var, c.rhs);
 
     auto is_const_lit = [&](Term* t) noexcept {
-        return !t || t == th.true_term() || t == th.false_term() || t->is_constant();
+        return !t || t == th.true_term() || t == th.false_term() || t->is_constant() ||
+               Theory::is_rm_const(t);
     };
 
     std::unordered_map<Term*, uint32_t, TermPtrHash, TermPtrEq> node_id;
@@ -205,60 +204,20 @@ std::vector<bool> filter_acyclic_substs(
 } // namespace
 
 BvTheory::BvTheory(Theory& th, LogProxy& logger, TerminationRequest* term_req)
-    : th_(th), logger_(logger), term_req_(term_req), rewriter_(th) {}
+    : th_(th), logger_(logger), term_req_(term_req), rewriter_(th), word_blaster_(th) {
+    word_blaster_.set_leaf_callback([this](Term* leaf) { on_fp_leaf(leaf); });
+}
 
 BvTheory::~BvTheory() = default;
 
 bool BvTheory::can_handle(const Theory& th,
                           std::span<Term* const> assertions,
                           std::span<Term* const> assumptions) {
-    bool is_bv_logic = th.logic().is_bit_vector();
-    bool saw_bv = false;
-    std::unordered_set<const Term*> visited;
-    std::vector<const Term*> st;
-    for (Term* a : assertions) if (a) st.push_back(a);
-    for (Term* a : assumptions) if (a) st.push_back(a);
-
-    auto check_sort = [&](const Sort* s) -> bool {
-        if (!s) return false;
-        std::vector<const Sort*> sst{s};
-        while (!sst.empty()) {
-            const Sort* cur = sst.back()->real_sort();
-            sst.pop_back();
-            if (cur->is_int_sort() || cur->is_real_sort() || cur->is_datatype_sort()) return false;
-            if (cur->is_bitvec_sort()) { saw_bv = true; continue; }
-            if (cur->is_bool_sort()) continue;
-            if (cur->is_array_sort()) {
-                for (const Sort* arg : cur->args()) sst.push_back(arg);
-                continue;
-            }
-            if (cur->symbol()->is_internal()) return false;
-        }
-        return true;
-    };
-
-    while (!st.empty()) {
-        const Term* cur = st.back();
-        st.pop_back();
-        if (!cur || !visited.insert(cur).second) continue;
-        if (cur->is_quantified()) return false;
-        if (!check_sort(cur->sort())) return false;
-        if (cur->is_annotated()) {
-            st.push_back(cur->as_annot()->subterm());
-        } else if (cur->is_let()) {
-            st.push_back(cur->as_let()->subterm());
-            for (Term* v : cur->as_let()->values()) st.push_back(v);
-        } else if (cur->is_application()) {
-            const auto* app = cur->as_app();
-            FunctionSymbol* fn = app->function();
-            if (fn->is_defined()) {
-                st.push_back(fn->definition());
-            }
-            if (is_unsupported_bv_op(fn->name())) return false;
-            for (Term* p : app->parameters()) st.push_back(p);
-        }
-    }
-    return saw_bv || is_bv_logic;
+    bool is_bv_or_fp_logic = th.logic().is_bit_vector() || th.logic().is_floating_point();
+    auto scan = fp::scan_pure_bv_fp(assertions, assumptions,
+                                    /*allow_quant=*/false, /*allow_lambda=*/true);
+    if (!scan.supported) return false;
+    return scan.saw_bv_or_fp || is_bv_or_fp_logic;
 }
 
 void BvTheory::reset() {
@@ -269,6 +228,9 @@ void BvTheory::reset() {
     bb_.reset();
     aig_.reset();
     rewriter_.clear_cache();
+    word_blaster_.reset();
+    deferred_fp_valid_lits_.clear();
+    in_model_query_ = false;
     cur_level_ = 0;
     level_acts_.clear();
     synced_assertions_.clear();
@@ -520,9 +482,310 @@ AigLit BvTheory::mk_term_eq(Term* a, Term* b, const LetEnv& env) {
     if (rs->is_bitvec_sort()) {
         return bb_->bv_eq(encode_bv(a, env), encode_bv(b, env));
     }
+    if (rs->is_fp_sort() || rs->is_rm_sort()) {
+        Term* sa = expand_let_env(a, env);
+        Term* sb = expand_let_env(b, env);
+        if (sa == sb) return AIG_TRUE;
+        Term* eq_bool = word_blaster_.word_blast_eq(sa, sb);
+        flush_fp_valid_lemmas();
+        preencode_closed_dag(eq_bool);
+        LetEnv empty;
+        return encode_bool(eq_bool, empty);
+    }
     Term* ca = canonicalize_opaque(a, env);
     Term* cb = canonicalize_opaque(b, env);
     return mk_opaque_eq(ca, cb);
+}
+
+Term* BvTheory::expand_let_env(Term* p, const LetEnv& env) {
+    while (p && p->is_annotated()) p = p->as_annot()->subterm();
+    if (!p) return p;
+    std::function<Term*(Term*, const LetEnv&)> sub = [&](Term* x, const LetEnv& cur_env) -> Term* {
+        while (x && x->is_annotated()) x = x->as_annot()->subterm();
+        if (!x || x->is_constant()) return x;
+        if (x->is_variable()) {
+            auto it = cur_env.find(x->as_var());
+            return it != cur_env.end() ? sub(it->second, cur_env) : x;
+        }
+        if (x->is_let()) {
+            auto* lt = x->as_let();
+            LetEnv nenv = cur_env;
+            for (size_t i = 0; i < lt->variables().size(); ++i) {
+                nenv[lt->variables()[i]] = sub(lt->values()[i], cur_env);
+            }
+            return sub(lt->subterm(), nenv);
+        }
+        if (!x->is_application()) return x;
+        auto* xa = x->as_app();
+        std::vector<Term*> nps;
+        nps.reserve(xa->num_params());
+        bool ch = false;
+        for (Term* xp : xa->parameters()) {
+            Term* np = sub(xp, cur_env);
+            if (np != xp) ch = true;
+            nps.push_back(np);
+        }
+        return ch ? th_.term(xa->function(), nps) : x;
+    };
+    return sub(p, env);
+}
+
+void BvTheory::preencode_closed_dag(Term* root) {
+    if (!root) return;
+    std::vector<std::pair<Term*, bool>> stk;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
+    stk.emplace_back(root, false);
+    LetEnv empty;
+
+    while (!stk.empty()) {
+        check_timeout();
+        auto [cur, post] = stk.back();
+        stk.pop_back();
+        while (cur && cur->is_annotated()) cur = cur->as_annot()->subterm();
+        if (!cur || cur->is_constant() || cur->is_variable() ||
+            cur->is_let() || cur->is_quantified() || cur->is_lambda()) continue;
+        if (!cur->free_vars().empty()) continue;
+
+        Sort* rs = cur->sort()->real_sort();
+        const bool is_bv = rs->is_bitvec_sort();
+        const bool is_bool = rs->is_bool_sort();
+        if (!is_bv && !is_bool) continue;
+
+        if (Term* rep = bv_merge_.find(cur); rep && rep != cur) {
+            if (!vis.count(rep)) stk.emplace_back(rep, false);
+            continue;
+        }
+        if (is_bv && bv_cache_.count(cur)) continue;
+        if (is_bool && bool_cache_.count(cur)) continue;
+
+        if (!post) {
+            if (!vis.insert(cur).second) continue;
+            stk.emplace_back(cur, true);
+            if (cur->is_application()) {
+                auto* app = cur->as_app();
+                auto ps = app->parameters();
+                for (size_t i = ps.size(); i > 0; --i) {
+                    Term* ch = ps[i - 1];
+                    while (ch && ch->is_annotated()) ch = ch->as_annot()->subterm();
+                    if (!ch || ch->is_constant() || ch->is_variable() ||
+                        ch->is_let() || ch->is_quantified() || ch->is_lambda()) continue;
+                    if (!ch->free_vars().empty()) continue;
+                    Sort* crs = ch->sort()->real_sort();
+                    if (crs->is_bitvec_sort()) {
+                        if (!bv_cache_.count(ch) && !vis.count(ch)) stk.emplace_back(ch, false);
+                    } else if (crs->is_bool_sort()) {
+                        if (!bool_cache_.count(ch) && !vis.count(ch)) stk.emplace_back(ch, false);
+                    }
+                }
+            }
+        } else {
+            if (is_bv) (void)encode_bv(cur, empty);
+            else (void)encode_bool(cur, empty);
+        }
+    }
+}
+
+void BvTheory::flush_fp_valid_lemmas() {
+    auto lemmas = word_blaster_.drain_pending_valid_lemmas();
+    if (lemmas.empty()) return;
+    LetEnv empty;
+    for (Term* lem : lemmas) {
+        preencode_closed_dag(lem);
+        AigLit lit = encode_bool(lem, empty);
+        if (lit == AIG_TRUE) continue;
+        if (in_model_query_) {
+            deferred_fp_valid_lits_.push_back(lit);
+        } else {
+            enc_->assert_aig(lit, 0);
+        }
+    }
+}
+
+void BvTheory::assert_deferred_fp_valid_lits() {
+    if (deferred_fp_valid_lits_.empty()) return;
+    for (AigLit lit : deferred_fp_valid_lits_) {
+        enc_->assert_aig(lit, 0);
+    }
+    deferred_fp_valid_lits_.clear();
+}
+
+void BvTheory::encode_fp_term(Term* t, const LetEnv& env) {
+    Term* st = expand_let_env(t, env);
+    const auto& u = word_blaster_.word_blast_fp(st);
+    flush_fp_valid_lemmas();
+    LetEnv empty;
+    for (Term* f : {u.nan, u.inf, u.zero, u.sign, u.exp, u.sig}) {
+        preencode_closed_dag(f);
+        (void)encode_bv(f, empty);
+    }
+}
+
+void BvTheory::encode_rm_term(Term* t, const LetEnv& env) {
+    Term* st = expand_let_env(t, env);
+    Term* rbv = word_blaster_.word_blast_rm(st);
+    flush_fp_valid_lemmas();
+    preencode_closed_dag(rbv);
+    LetEnv empty;
+    (void)encode_bv(rbv, empty);
+}
+
+void BvTheory::on_fp_leaf(Term* leaf) {
+    if (!leaf || !leaf->is_application()) return;
+    auto* app = leaf->as_app();
+    FunctionSymbol* fn = app->function();
+    auto ps = app->parameters();
+    if (ps.empty() && fn->is_uninterpreted()) {
+        declared_consts_.insert(leaf);
+        return;
+    }
+    LetEnv empty;
+    if (fn->is_intern() && fn->name() == smtlib::SELECT && ps.size() == 2) {
+        Term* arr = canonicalize_opaque(ps[0], empty);
+        Term* idx = ps[1];
+        Sort* is = idx->sort()->real_sort();
+        if (is_opaque_sort(is)) idx = canonicalize_opaque(idx, empty);
+        else if (is->is_fp_sort()) encode_fp_term(idx, empty);
+        else if (is->is_rm_sort()) encode_rm_term(idx, empty);
+        else if (is->is_bitvec_sort()) (void)encode_bv(idx, empty);
+        else (void)encode_bool(idx, empty);
+        if (arr != ps[0] || idx != ps[1]) {
+            Term* can = th_.term(fn, arr, idx);
+            register_select(can, arr, idx);
+            if (can != leaf) {
+                AigLit eq = mk_term_eq_encoded(leaf, can);
+                if (eq != AIG_TRUE) {
+                    if (in_model_query_) deferred_fp_valid_lits_.push_back(eq);
+                    else enc_->assert_aig(eq, 0);
+                }
+            }
+        } else {
+            register_select(leaf, arr, idx);
+        }
+        return;
+    }
+    if (fn->is_uninterpreted() && !ps.empty()) {
+        std::vector<Term*> cargs;
+        cargs.reserve(ps.size());
+        bool ch = false;
+        for (Term* p : ps) {
+            Sort* psort = p->sort()->real_sort();
+            Term* np = p;
+            if (is_opaque_sort(psort)) {
+                np = canonicalize_opaque(p, empty);
+            } else if (psort->is_fp_sort()) {
+                encode_fp_term(p, empty);
+            } else if (psort->is_rm_sort()) {
+                encode_rm_term(p, empty);
+            } else if (psort->is_bitvec_sort()) {
+                (void)encode_bv(p, empty);
+            } else {
+                (void)encode_bool(p, empty);
+            }
+            if (np != p) ch = true;
+            cargs.push_back(np);
+        }
+        if (ch) {
+            Term* can = th_.term(fn, cargs);
+            register_uf_app(can, fn);
+            if (can != leaf) {
+                AigLit eq = mk_term_eq_encoded(leaf, can);
+                if (eq != AIG_TRUE) {
+                    if (in_model_query_) deferred_fp_valid_lits_.push_back(eq);
+                    else enc_->assert_aig(eq, 0);
+                }
+            }
+        } else {
+            register_uf_app(leaf, fn);
+        }
+    }
+}
+
+Term* BvTheory::eval_fp_from_sat(Term* t) {
+    if (!t) return nullptr;
+    if (t->is_constant()) return t;
+    const Sort* rs = t->sort()->real_sort();
+    const auto* u = word_blaster_.try_get_unpacked(t);
+    if (!u) return default_value(t->sort());
+    auto eval_bv_field = [&](Term* f) -> BigInt {
+        if (f->is_constant()) return f->as_const()->as_bigint();
+        Term* rep = bv_merge_.find(f);
+        if (!rep) rep = f;
+        if (rep->is_constant()) return rep->as_const()->as_bigint();
+        if (auto it = bv_cache_.find(rep); it != bv_cache_.end()) {
+            return bb_->eval_bits(it->second, *enc_);
+        }
+        return BigInt::zero();
+    };
+    bool nan = !eval_bv_field(u->nan).is_zero();
+    bool inf = !eval_bv_field(u->inf).is_zero();
+    bool zero = !eval_bv_field(u->zero).is_zero();
+    bool sign = !eval_bv_field(u->sign).is_zero();
+    BigInt exp = eval_bv_field(u->exp);
+    BigInt sig = eval_bv_field(u->sig);
+    fp::FpValue fv = fp::FpWordBlaster::pack_concrete_unpacked(
+        rs->fp_exp_width(), rs->fp_sig_width(), nan, inf, zero, sign, exp, sig);
+    return fp::mk_fp_constant(th_, fv);
+}
+
+Term* BvTheory::eval_rm_from_sat(Term* t) {
+    if (!t) return nullptr;
+    if (Theory::is_rm_const(t)) return t;
+    Term* rbv = word_blaster_.try_get_rm(t);
+    if (!rbv) return default_value(t->sort());
+    BigInt v;
+    if (rbv->is_constant()) {
+        v = rbv->as_const()->as_bigint();
+    } else {
+        Term* rep = bv_merge_.find(rbv);
+        if (!rep) rep = rbv;
+        if (auto it = bv_cache_.find(rep); it != bv_cache_.end()) {
+            v = bb_->eval_bits(it->second, *enc_);
+        } else {
+            v = BigInt(static_cast<uint64_t>(fp::RoundingMode::RNE));
+        }
+    }
+    uint64_t r = v.fits_u64() ? v.to_u64() : 1ULL;
+    if (r >= static_cast<uint64_t>(fp::RoundingMode::NUM_RM)) r = 1ULL;
+    return th_.rm_const(static_cast<fp::RoundingMode>(r));
+}
+
+Term* BvTheory::make_nth_finite_val(uint64_t idx, Sort* s) {
+    Sort* rs = s->real_sort();
+    if (rs->is_bool_sort()) {
+        return idx == 0 ? th_.false_term() : (idx == 1 ? th_.true_term() : nullptr);
+    }
+    if (rs->is_rm_sort()) {
+        if (idx >= static_cast<uint64_t>(fp::RoundingMode::NUM_RM)) return nullptr;
+        return th_.rm_const(static_cast<fp::RoundingMode>(idx));
+    }
+    if (rs->is_bitvec_sort()) {
+        uint32_t w = rs->bitvec_width();
+        if (w < 63 && idx >= (1ULL << w)) return nullptr;
+        return mk_bv_const(BigInt(idx), w);
+    }
+    if (rs->is_fp_sort()) {
+        uint32_t eb = rs->fp_exp_width();
+        uint32_t sb = rs->fp_sig_width();
+        if (idx == 0) return th_.fp_pos_zero(eb, sb);
+        if (idx == 1) return th_.fp_neg_zero(eb, sb);
+        if (idx == 2) return th_.fp_pos_inf(eb, sb);
+        if (idx == 3) return th_.fp_neg_inf(eb, sb);
+        if (idx == 4) return th_.fp_nan(eb, sb);
+        // Remaining finite non-zero values: iterate over magnitude patterns (sign=0 then sign=1),
+        // skipping exp=all-ones (Inf/NaN) and mag=0 (Zero).
+        uint32_t tot = eb + sb;
+        uint64_t half_non_special = (tot < 63)
+            ? ((1ULL << (tot - 1)) - (1ULL << (sb - 1)) - 1ULL)
+            : UINT64_MAX;
+        uint64_t rem = idx - 5;
+        if (tot < 63 && rem >= 2ULL * half_non_special) return nullptr;
+        bool neg = (rem >= half_non_special);
+        uint64_t mag = (neg ? (rem - half_non_special) : rem) + 1ULL; // 1 .. (2^(tot-1) - 2^(sb-1) - 1)
+        BigInt bv(mag);
+        if (neg) bv = bv | BigInt::pow2(tot - 1);
+        return th_.fp_const(bv, eb, sb);
+    }
+    return nullptr;
 }
 
 Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
@@ -593,10 +856,14 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         return sub(p);
     };
     auto resolve_arg = [&](Term* p) -> Term* {
-        if (is_opaque_sort(p->sort())) return canonicalize_opaque(p, env);
-        if (p->sort()->is_bitvec_sort()) (void)encode_bv(p, env);
+        Sort* ps = p->sort()->real_sort();
+        if (is_opaque_sort(ps)) return canonicalize_opaque(p, env);
+        Term* sp = sub_if_env(p);
+        if (ps->is_fp_sort()) encode_fp_term(sp, LetEnv{});
+        else if (ps->is_rm_sort()) encode_rm_term(sp, LetEnv{});
+        else if (ps->is_bitvec_sort()) (void)encode_bv(p, env);
         else (void)encode_bool(p, env);
-        return sub_if_env(p);
+        return sp;
     };
 
     Term* res = t;
@@ -629,18 +896,28 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
     } else if (name == smtlib::STORE && app->num_params() == 3) {
         Term* base = canonicalize_opaque(app->param(0), env);
         auto defer_store_arg = [&](Term* p) -> Term* {
-            if (is_opaque_sort(p->sort())) return canonicalize_opaque(p, env);
+            Sort* ps = p->sort()->real_sort();
+            if (is_opaque_sort(ps)) return canonicalize_opaque(p, env);
             Term* sp = sub_if_env(p);
             // Defer bit-blasting of constants and 0-arity BV/Bool symbols in STORE payloads
             // until referenced by an assertion or array conflict lemma (avoids eagerly blasting
             // thousands of unused wide store indices/values).
-            if (sp->is_constant() || sp == th_.true_term() || sp == th_.false_term()) return sp;
+            if (sp->is_constant() || sp == th_.true_term() || sp == th_.false_term() ||
+                Theory::is_rm_const(sp)) return sp;
+            if (ps->is_fp_sort()) {
+                encode_fp_term(sp, LetEnv{});
+                return sp;
+            }
+            if (ps->is_rm_sort()) {
+                encode_rm_term(sp, LetEnv{});
+                return sp;
+            }
             if (sp->is_application() && sp->as_app()->num_params() == 0 &&
                 sp->as_app()->function()->is_uninterpreted()) {
                 declared_consts_.insert(sp);
                 return sp;
             }
-            if (p->sort()->is_bitvec_sort()) (void)encode_bv(p, env);
+            if (ps->is_bitvec_sort()) (void)encode_bv(p, env);
             else (void)encode_bool(p, env);
             return sp;
         };
@@ -775,9 +1052,16 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
         bool ch = false;
         for (Term* p : ps) {
             Term* np;
-            if (is_opaque_sort(p->sort())) np = canonicalize_opaque(p, env);
-            else {
-                if (p->sort()->is_bitvec_sort()) (void)encode_bv(p, env);
+            Sort* prs = p->sort()->real_sort();
+            if (is_opaque_sort(prs)) np = canonicalize_opaque(p, env);
+            else if (prs->is_fp_sort()) {
+                np = sub_if_env(p);
+                encode_fp_term(np, LetEnv{});
+            } else if (prs->is_rm_sort()) {
+                np = sub_if_env(p);
+                encode_rm_term(np, LetEnv{});
+            } else {
+                if (prs->is_bitvec_sort()) (void)encode_bv(p, env);
                 else (void)encode_bool(p, env);
                 np = sub_if_env(p);
             }
@@ -897,9 +1181,16 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
     } else if (name == smtlib::SELECT && ps.size() == 2) {
         Term* arr = canonicalize_opaque(ps[0], env);
         Term* idx = ps[1];
-        if (is_opaque_sort(idx->sort())) idx = canonicalize_opaque(idx, env);
-        else {
-            if (idx->sort()->is_bitvec_sort()) (void)encode_bv(idx, env);
+        Sort* irs = idx->sort()->real_sort();
+        if (is_opaque_sort(irs)) idx = canonicalize_opaque(idx, env);
+        else if (irs->is_fp_sort()) {
+            idx = sub_if_env(idx);
+            encode_fp_term(idx, LetEnv{});
+        } else if (irs->is_rm_sort()) {
+            idx = sub_if_env(idx);
+            encode_rm_term(idx, LetEnv{});
+        } else {
+            if (irs->is_bitvec_sort()) (void)encode_bv(idx, env);
             else (void)encode_bool(idx, env);
             idx = sub_if_env(idx);
         }
@@ -913,6 +1204,12 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
         if (env.empty() && can != t) cache_bool(t, res);
         register_select(can, arr, idx);
         return res;
+    } else if (fn->is_intern() && fp::is_fp_operator_name(name)) {
+        Term* st = expand_let_env(t, env);
+        Term* wb = word_blaster_.word_blast_bool(st);
+        flush_fp_valid_lemmas();
+        preencode_closed_dag(wb);
+        res = encode_bool(wb, LetEnv{});
     } else {
         res = aig_->mk_var();
     }
@@ -976,9 +1273,16 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
         bool ch = false;
         for (Term* p : ps) {
             Term* np;
-            if (is_opaque_sort(p->sort())) np = canonicalize_opaque(p, env);
-            else {
-                if (p->sort()->is_bitvec_sort()) (void)encode_bv(p, env);
+            Sort* prs = p->sort()->real_sort();
+            if (is_opaque_sort(prs)) np = canonicalize_opaque(p, env);
+            else if (prs->is_fp_sort()) {
+                np = sub_if_env(p);
+                encode_fp_term(np, LetEnv{});
+            } else if (prs->is_rm_sort()) {
+                np = sub_if_env(p);
+                encode_rm_term(np, LetEnv{});
+            } else {
+                if (prs->is_bitvec_sort()) (void)encode_bv(p, env);
                 else (void)encode_bool(p, env);
                 np = sub_if_env(p);
             }
@@ -1156,12 +1460,25 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
         if (c == AIG_TRUE) res = encode_bv(ps[1], env);
         else if (c == AIG_FALSE) res = encode_bv(ps[2], env);
         else res = bb_->bv_ite(c, encode_bv(ps[1], env), encode_bv(ps[2], env));
+    } else if ((name == smtlib::FP_TO_SBV || name == smtlib::FP_TO_UBV) && ps.size() == 2) {
+        Term* st = expand_let_env(t, env);
+        Term* wb = word_blaster_.word_blast_bv(st);
+        flush_fp_valid_lemmas();
+        preencode_closed_dag(wb);
+        res = encode_bv(wb, LetEnv{});
     } else if (name == smtlib::SELECT && ps.size() == 2) {
         Term* arr = canonicalize_opaque(ps[0], env);
         Term* idx = ps[1];
-        if (is_opaque_sort(idx->sort())) idx = canonicalize_opaque(idx, env);
-        else {
-            if (idx->sort()->is_bitvec_sort()) (void)encode_bv(idx, env);
+        Sort* irs = idx->sort()->real_sort();
+        if (is_opaque_sort(irs)) idx = canonicalize_opaque(idx, env);
+        else if (irs->is_fp_sort()) {
+            idx = sub_if_env(idx);
+            encode_fp_term(idx, LetEnv{});
+        } else if (irs->is_rm_sort()) {
+            idx = sub_if_env(idx);
+            encode_rm_term(idx, LetEnv{});
+        } else {
+            if (irs->is_bitvec_sort()) (void)encode_bv(idx, env);
             else (void)encode_bool(idx, env);
             idx = sub_if_env(idx);
         }
@@ -1189,6 +1506,12 @@ AigLit BvTheory::mk_term_eq_encoded(Term* a, Term* b) {
     LetEnv empty;
     if (rs->is_bool_sort()) return aig_->mk_iff(encode_bool(a, empty), encode_bool(b, empty));
     if (rs->is_bitvec_sort()) return bb_->bv_eq(encode_bv(a, empty), encode_bv(b, empty));
+    if (rs->is_fp_sort() || rs->is_rm_sort()) {
+        Term* eq_bool = word_blaster_.word_blast_eq(a, b);
+        flush_fp_valid_lemmas();
+        preencode_closed_dag(eq_bool);
+        return encode_bool(eq_bool, empty);
+    }
     return mk_opaque_eq(a, b);
 }
 
@@ -1203,6 +1526,8 @@ Term* BvTheory::get_or_create_select_term(Term* arr_t, Term* idx_t) {
     LetEnv empty;
     if (es->is_bool_sort()) (void)encode_bool(st, empty);
     else if (es->is_bitvec_sort()) (void)encode_bv(st, empty);
+    else if (es->is_fp_sort()) encode_fp_term(st, empty);
+    else if (es->is_rm_sort()) encode_rm_term(st, empty);
     else (void)canonicalize_opaque(st, empty);
     return st;
 }
@@ -1227,6 +1552,12 @@ inline uint64_t unblasted_bv_const_val(const FunctionSymbol* fn, uint32_t w) noe
 } // namespace
 
 bool BvTheory::refine_model() {
+    struct ModelQueryGuard {
+        bool& flag;
+        explicit ModelQueryGuard(bool& f) noexcept : flag(f) { flag = true; }
+        ~ModelQueryGuard() noexcept { flag = false; }
+    } mq_guard(in_model_query_);
+
     bool added = false;
     ++round_val_gen_;
     if (round_val_gen_ == 0) {
@@ -1260,13 +1591,16 @@ bool BvTheory::refine_model() {
         return true;
     };
     auto flush_pending = [&]() {
-        if (pending_emit.empty()) return;
+        if (pending_emit.empty() && deferred_fp_valid_lits_.empty()) return;
         sat_->release_model();
         for (const auto& cl : pending_emit) {
             // Theory lemmas are globally valid tautologies -> permanent (guard = 0)!
             enc_->assert_or(cl, 0);
         }
         pending_emit.clear();
+        if (!deferred_fp_valid_lits_.empty()) {
+            assert_deferred_fp_valid_lits();
+        }
     };
 
     // 1. Union-find over opaque terms (Array and uninterpreted sorts) from TRUE equality vars
@@ -1380,6 +1714,24 @@ bool BvTheory::refine_model() {
                 LetEnv empty;
                 k = BvValKey::make_bv(bb_->eval_fast_bv(encode_bv(q, empty), *enc_));
             }
+        } else if (rs->is_rm_sort()) {
+            fp::RoundingMode rm_c;
+            if (Theory::is_rm_const(p, &rm_c)) {
+                k = BvValKey::make_rm(static_cast<uint64_t>(rm_c));
+            } else {
+                Term* rv = eval_rm_from_sat(p);
+                fp::RoundingMode rm_v = fp::RoundingMode::RNE;
+                Theory::is_rm_const(rv, &rm_v);
+                k = BvValKey::make_rm(static_cast<uint64_t>(rm_v));
+            }
+        } else if (rs->is_fp_sort()) {
+            uint32_t fw = rs->fp_ieee_bv_width();
+            if (p->is_constant()) {
+                k = BvValKey::make_fp(FastBv::from_bigint(p->as_const()->as_bigint(), fw));
+            } else {
+                Term* fv = eval_fp_from_sat(p);
+                k = BvValKey::make_fp(FastBv::from_bigint(fv->as_const()->as_bigint(), fw));
+            }
         } else {
             k = BvValKey::make_opaque(uf_find(opaque_id_.at(p)));
         }
@@ -1432,18 +1784,20 @@ bool BvTheory::refine_model() {
         return th_.term(df);
     };
     ctx.mk_bv_const = [this](const BigInt& v, uint32_t w) { return mk_bv_const(v, w); };
+    ctx.mk_finite_val = [this](uint64_t idx, Sort* s) { return make_nth_finite_val(idx, s); };
     ctx.eval_term = [this](Term* t) { LetEnv empty; return eval_term_rec(t, empty); };
     ctx.mark_added = [&]() { added = true; };
 
     fun_solver_.check(ctx);
     array_solver_.check(ctx);
-    if (added) {
+    if (added || !deferred_fp_valid_lits_.empty()) {
         flush_pending();
         return true;
     }
     bool lazy_added = refine_lazy_bv_ops(emit);
+    bool had_deferred = !deferred_fp_valid_lits_.empty();
     flush_pending();
-    return lazy_added;
+    return lazy_added || had_deferred;
 }
 
 namespace {
@@ -2567,13 +2921,8 @@ void BvTheory::build_model_tables() {
         // outside all selects/stores in that component, preserving every array equation.
         auto make_nth_val = [&](auto& self, Sort* s, uint64_t idx) -> Term* {
             Sort* rs = s->real_sort();
-            if (rs->is_bool_sort()) {
-                return idx == 0 ? th_.false_term() : (idx == 1 ? th_.true_term() : nullptr);
-            }
-            if (rs->is_bitvec_sort()) {
-                uint32_t w = rs->bitvec_width();
-                if (w < 63 && idx >= (1ULL << w)) return nullptr;
-                return mk_bv_const(BigInt(idx), w);
+            if (rs->is_bool_sort() || rs->is_rm_sort() || rs->is_bitvec_sort() || rs->is_fp_sort()) {
+                return make_nth_finite_val(idx, rs);
             }
             if (rs->is_array_sort()) {
                 Term* ev = self(self, rs->args()[1], idx);
@@ -2703,6 +3052,8 @@ void BvTheory::build_model_tables() {
             Sort* rs = t->sort()->real_sort();
             if (rs->is_bool_sort()) return enc_->value(encode_bool(t, empty)) ? th_.true_term() : th_.false_term();
             if (rs->is_bitvec_sort()) return mk_bv_const(bb_->eval_fast_bv(encode_bv(t, empty), *enc_).to_bigint(), rs->bitvec_width());
+            if (rs->is_fp_sort()) return eval_fp_from_sat(t);
+            if (rs->is_rm_sort()) return eval_rm_from_sat(t);
             return model_opaque_vals_[t];
         },
         model_uf_tables_);
@@ -2735,6 +3086,12 @@ bool BvTheory::resolve_model_collisions() {
         Sort* rs = t->sort()->real_sort();
         if (rs->is_bool_sort()) return enc_->value(encode_bool(t, empty)) ? th_.true_term() : th_.false_term();
         if (rs->is_bitvec_sort()) return mk_bv_const(bb_->eval_fast_bv(encode_bv(t, empty), *enc_).to_bigint(), rs->bitvec_width());
+        if (rs->is_fp_sort()) {
+            return fp::FpWordBlaster::is_leaf(t) ? eval_fp_from_sat(t) : eval_term_rec(t, empty);
+        }
+        if (rs->is_rm_sort()) {
+            return fp::FpWordBlaster::is_leaf(t) ? eval_rm_from_sat(t) : eval_term_rec(t, empty);
+        }
         auto it = model_opaque_vals_.find(t);
         return (it != model_opaque_vals_.end()) ? it->second : eval_term_rec(t, empty);
     };
@@ -2954,7 +3311,8 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     if (!lrat_mode_ && !track_cores && single_level_batch && !new_rewritten.empty()) {
         bool pass_changed = false;
         auto is_lit_term = [&](Term* t) noexcept {
-            return t == th_.true_term() || t == th_.false_term() || t->is_constant();
+            return t == th_.true_term() || t == th_.false_term() || t->is_constant() ||
+                   Theory::is_rm_const(t);
         };
         for (int pass = 0; pass < 12; ++pass) {
             const bool need_rewrite = (pass > 0);
@@ -3053,7 +3411,8 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
             if (is_subst_def.size() < new_rewritten.size()) is_subst_def.resize(new_rewritten.size(), false);
         };
         auto is_lit_term = [&](Term* t) noexcept {
-            return t == th_.true_term() || t == th_.false_term() || t->is_constant();
+            return t == th_.true_term() || t == th_.false_term() || t->is_constant() ||
+                   Theory::is_rm_const(t);
         };
         auto run_subst_loop = [&]() -> int {
             // Returns: 0 = no change, 1 = changed, 2 = UNSAT
@@ -3271,7 +3630,8 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     // Verified Bitwuzla-style propagation local search for pure QF_BV fresh level-0 solves:
     // Only returns SAT when no prior push/pop left stale AIG/opaque caches, and only after
     // independently verifying every original assertion via eval_term_rec()!
-    if (!track_cores && !track_assumptions && cur_level_ == 0 && assertion_marks.empty() &&
+    if (!th_.logic().is_floating_point() &&
+        !track_cores && !track_assumptions && cur_level_ == 0 && assertion_marks.empty() &&
         start_idx == 0 && assumptions.empty() && !new_rewritten.empty() &&
         bool_cache_.empty() && bv_cache_.empty() && opaque_id_.empty()) {
         std::vector<Term*> sls_asserts;
@@ -3559,6 +3919,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                 Sort* rs = t->sort()->real_sort();
                 if (rs->is_bitvec_sort()) return self.bv_cache_.count(t) > 0;
                 if (rs->is_bool_sort()) return self.bool_cache_.count(t) > 0;
+                if (rs->is_fp_sort() || rs->is_rm_sort()) return false;
                 return self.opaque_id_.count(t) > 0;
             };
 
@@ -3573,6 +3934,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                 tails.clear();
                 if (t == r) return false;
                 Sort* rs = t->sort()->real_sort();
+                if (rs->is_fp_sort() || rs->is_rm_sort()) return false;
                 if (rs->is_bitvec_sort()) {
                     auto it_t = self.bv_cache_.find(t);
                     auto it_r = self.bv_cache_.find(r);
@@ -3753,6 +4115,7 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
             sat_->set_lazy_checker(nullptr);
             return BvResult::UNKNOWN;
         }
+        assert_deferred_fp_valid_lits();
         // Re-apply active level & core & call assumptions before every solve()!
         last_sat_assumptions_.clear();
         if (track_cores) {
@@ -3827,6 +4190,8 @@ Term* BvTheory::default_value(Sort* s) {
     Sort* rs = s->real_sort();
     if (rs->is_bool_sort()) return th_.false_term();
     if (rs->is_bitvec_sort()) return th_.bitvec_const(BigInt(0), rs->bitvec_width());
+    if (rs->is_fp_sort()) return th_.fp_pos_zero(rs->fp_exp_width(), rs->fp_sig_width());
+    if (rs->is_rm_sort()) return th_.rm_const(fp::RoundingMode::RNE);
     if (rs->is_array_sort()) return th_.term(th_.get_const_array_fun(rs), default_value(rs->args()[1]));
     if (auto it = model_sort_defaults_.find(rs); it != model_sort_defaults_.end()) return it->second;
     FunctionSymbol* uf = th_.get_or_create_fresh_aux_fun("@bvdef_" + std::to_string(model_u_ctr_++), {}, rs);
@@ -3938,6 +4303,52 @@ bool values_equal_ext(Term* a, Term* b) {
         return values_equal_ext(lookup_bool(ea, da, false), lookup_bool(eb, db, false)) &&
                values_equal_ext(lookup_bool(ea, da, true), lookup_bool(eb, db, true));
     }
+    if (ca && cb && idx_s->is_rm_sort()) {
+        auto lookup_rm = [&](const std::vector<std::pair<Term*, Term*>>& es, Term* def,
+                             fp::RoundingMode target) -> Term* {
+            for (const auto& [k, v] : es) {
+                fp::RoundingMode kr;
+                if (Theory::is_rm_const(k, &kr) && kr == target) return v;
+            }
+            return def;
+        };
+        for (uint8_t r = 0; r < static_cast<uint8_t>(fp::RoundingMode::NUM_RM); ++r) {
+            auto rm = static_cast<fp::RoundingMode>(r);
+            if (!values_equal_ext(lookup_rm(ea, da, rm), lookup_rm(eb, db, rm))) return false;
+        }
+        return true;
+    }
+    if (ca && cb && idx_s->is_fp_sort()) {
+        uint32_t eb_w = idx_s->fp_exp_width();
+        uint32_t sb_w = idx_s->fp_sig_width();
+        if (eb_w + sb_w <= 8) {
+            uint64_t card = (1ULL << (eb_w + sb_w)) - (1ULL << sb_w) + 3ULL;
+            if (ea.size() + eb.size() >= card) {
+                auto lookup_fp_bv = [&](const std::vector<std::pair<Term*, Term*>>& es, Term* def,
+                                        const BigInt& bv) -> Term* {
+                    for (const auto& [k, v] : es) {
+                        if (k->is_constant() && k->as_const()->is_fp() && k->as_const()->as_bigint() == bv) {
+                            return v;
+                        }
+                    }
+                    return def;
+                };
+                uint64_t total_pats = 1ULL << (eb_w + sb_w);
+                bool checked_nan = false;
+                for (uint64_t p = 0; p < total_pats; ++p) {
+                    BigInt can = Theory::canonicalize_fp_ieee_bv(BigInt(p), eb_w, sb_w);
+                    if (can != BigInt(p)) {
+                        if (checked_nan) continue;
+                        checked_nan = true;
+                    }
+                    if (!values_equal_ext(lookup_fp_bv(ea, da, can), lookup_fp_bv(eb, db, can))) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+    }
     if (ca && cb) {
         if (!values_equal_ext(da, db)) return false;
     } else if (!values_equal_ext(ba, bb)) {
@@ -4039,7 +4450,7 @@ Term* BvTheory::eval_term_rec(Term* t, const LetEnv& env) {
 
 Term* BvTheory::eval_term_rec_uncached(Term* t, const LetEnv& env) {
     while (t->is_annotated()) t = t->as_annot()->subterm();
-    if (t == th_.true_term() || t == th_.false_term() || t->is_constant()) return t;
+    if (t == th_.true_term() || t == th_.false_term() || t->is_constant() || Theory::is_rm_const(t)) return t;
     if (t->is_variable()) {
         if (auto it = env.find(t->as_var()); it != env.end()) return eval_term_rec(it->second, env);
         return default_value(t->sort());
@@ -4047,7 +4458,17 @@ Term* BvTheory::eval_term_rec_uncached(Term* t, const LetEnv& env) {
     if (t->is_let()) {
         auto* lt = t->as_let();
         LetEnv nenv = env;
-        for (size_t i = 0; i < lt->variables().size(); ++i) nenv[lt->variables()[i]] = eval_term_rec(lt->values()[i], env);
+        for (size_t i = 0; i < lt->variables().size(); ++i) {
+            Term* lv = lt->values()[i];
+            if (lv && lv->sort()->real_sort()->is_numeric_sort()) {
+                Rational rat;
+                if (fp::eval_const_rational(lv, rat, env)) {
+                    nenv[lt->variables()[i]] = th_.constant(rat, lv->sort()->real_sort());
+                    continue;
+                }
+            }
+            nenv[lt->variables()[i]] = eval_term_rec(lv, env);
+        }
         return eval_term_rec(lt->subterm(), nenv);
     }
     const bool is_zero_app = t->is_application() && t->as_app()->num_params() == 0;
@@ -4069,6 +4490,15 @@ Term* BvTheory::eval_term_rec_uncached(Term* t, const LetEnv& env) {
             Term* rep = bv_merge_.find(t);
             if (rep && rep != t) return eval_term_rec(rep, env);
             if (auto it = bv_cache_.find(t); it != bv_cache_.end()) return mk_bv_const(bb_->eval_bits(it->second, *enc_), t->sort()->bitvec_width());
+            Sort* trs = t->sort()->real_sort();
+            if (trs->is_fp_sort() && fp::FpWordBlaster::is_leaf(t) &&
+                word_blaster_.try_get_unpacked(t) != nullptr) {
+                return eval_fp_from_sat(t);
+            }
+            if (trs->is_rm_sort() && fp::FpWordBlaster::is_leaf(t) &&
+                word_blaster_.try_get_rm(t) != nullptr) {
+                return eval_rm_from_sat(t);
+            }
             // Always evaluate compound `store`, `const`, and `ite` terms structurally from
             // their children rather than reading a partial/stale entry from model_opaque_vals_.
             bool is_structural = t->is_application() &&
@@ -4153,6 +4583,131 @@ Term* BvTheory::eval_term_rec_uncached(Term* t, const LetEnv& env) {
         Term* v = eval_term_rec(ps[0], env);
         if (v && v->is_constant()) {
             return mk_bv_const(v->as_const()->rational().numerator(), t->sort()->real_sort()->bitvec_width());
+        }
+    }
+    if (fn->is_intern() && fp::is_fp_operator_name(name)) {
+        auto eval_fp_v = [&](Term* p) -> fp::FpValue {
+            Term* v = eval_term_rec(p, env);
+            fp::FpValue out(2, 2, BigInt::zero());
+            if (fp::get_fp_constant(v, out)) return out;
+            const Sort* s = p->sort()->real_sort();
+            return fp::FpValue::pos_zero(s->fp_exp_width(), s->fp_sig_width());
+        };
+        auto eval_rm_v = [&](Term* p) -> fp::RoundingMode {
+            Term* v = eval_term_rec(p, env);
+            fp::RoundingMode out = fp::RoundingMode::RNE;
+            Theory::is_rm_const(v, &out);
+            return out;
+        };
+        if (name == smtlib::FP && ps.size() == 3) {
+            BigInt s_v = eval_term_rec(ps[0], env)->as_const()->as_bigint();
+            BigInt e_v = eval_term_rec(ps[1], env)->as_const()->as_bigint();
+            BigInt m_v = eval_term_rec(ps[2], env)->as_const()->as_bigint();
+            uint32_t eb = ps[1]->sort()->bitvec_width();
+            uint32_t mw = ps[2]->sort()->bitvec_width();
+            return fp::mk_fp_constant(th_, fp::FpValue::from_components(!s_v.is_zero(), eb, e_v, mw, m_v));
+        }
+        if (name == smtlib::FP_ABS && ps.size() == 1) return fp::mk_fp_constant(th_, eval_fp_v(ps[0]).fp_abs());
+        if (name == smtlib::FP_NEG && ps.size() == 1) return fp::mk_fp_constant(th_, eval_fp_v(ps[0]).fp_neg());
+        if (name == smtlib::FP_IS_NORMAL && ps.size() == 1) return eval_fp_v(ps[0]).is_normal() ? th_.true_term() : th_.false_term();
+        if (name == smtlib::FP_IS_SUBNORMAL && ps.size() == 1) return eval_fp_v(ps[0]).is_subnormal() ? th_.true_term() : th_.false_term();
+        if (name == smtlib::FP_IS_ZERO && ps.size() == 1) return eval_fp_v(ps[0]).is_zero() ? th_.true_term() : th_.false_term();
+        if (name == smtlib::FP_IS_INFINITE && ps.size() == 1) return eval_fp_v(ps[0]).is_inf() ? th_.true_term() : th_.false_term();
+        if (name == smtlib::FP_IS_NAN && ps.size() == 1) return eval_fp_v(ps[0]).is_nan() ? th_.true_term() : th_.false_term();
+        if (name == smtlib::FP_IS_NEGATIVE && ps.size() == 1) return eval_fp_v(ps[0]).is_neg() ? th_.true_term() : th_.false_term();
+        if (name == smtlib::FP_IS_POSITIVE && ps.size() == 1) return eval_fp_v(ps[0]).is_pos() ? th_.true_term() : th_.false_term();
+        if ((name == smtlib::FP_LEQ || name == smtlib::FP_LT || name == smtlib::FP_GEQ ||
+             name == smtlib::FP_GT || name == smtlib::FP_EQ) && ps.size() >= 2) {
+            fp::FpValue prev = eval_fp_v(ps[0]);
+            for (size_t i = 1; i < ps.size(); ++i) {
+                fp::FpValue cur = eval_fp_v(ps[i]);
+                bool ok = false;
+                if (name == smtlib::FP_LEQ) ok = prev.fp_leq(cur);
+                else if (name == smtlib::FP_LT) ok = prev.fp_lt(cur);
+                else if (name == smtlib::FP_GEQ) ok = prev.fp_geq(cur);
+                else if (name == smtlib::FP_GT) ok = prev.fp_gt(cur);
+                else ok = prev.fp_eq(cur);
+                if (!ok) return th_.false_term();
+                prev = cur;
+            }
+            return th_.true_term();
+        }
+        if ((name == smtlib::FP_MIN || name == smtlib::FP_MAX) && ps.size() == 2) {
+            bool is_min = (name == smtlib::FP_MIN);
+            fp::FpValue fa = eval_fp_v(ps[0]);
+            fp::FpValue fb = eval_fp_v(ps[1]);
+            if (fp::FpValue::is_min_max_unspecified(fa, fb)) {
+                if (FunctionSymbol* uf = word_blaster_.lookup_min_max_uf(is_min, fa.eb(), fa.sb())) {
+                    Term* pa = mk_bv_const(fa.as_ieee_bv(), fa.ieee_bv_width());
+                    Term* pb = mk_bv_const(fb.as_ieee_bv(), fb.ieee_bv_width());
+                    Term* z = eval_uf(uf, {pa, pb});
+                    bool zbit = z && z->is_constant() && !z->as_const()->as_bigint().is_zero();
+                    // SymFPU compare.h: min returns (z ? left : right), max returns (z ? right : left)
+                    if (is_min) return fp::mk_fp_constant(th_, zbit ? fa : fb);
+                    return fp::mk_fp_constant(th_, zbit ? fb : fa);
+                }
+            }
+            return fp::mk_fp_constant(th_, is_min ? fa.fp_min(fb) : fa.fp_max(fb));
+        }
+        if (name == smtlib::FP_ADD && ps.size() == 3) return fp::mk_fp_constant(th_, eval_fp_v(ps[1]).fp_add(eval_rm_v(ps[0]), eval_fp_v(ps[2])));
+        if (name == smtlib::FP_SUB && ps.size() == 3) return fp::mk_fp_constant(th_, eval_fp_v(ps[1]).fp_sub(eval_rm_v(ps[0]), eval_fp_v(ps[2])));
+        if (name == smtlib::FP_MUL && ps.size() == 3) return fp::mk_fp_constant(th_, eval_fp_v(ps[1]).fp_mul(eval_rm_v(ps[0]), eval_fp_v(ps[2])));
+        if (name == smtlib::FP_DIV && ps.size() == 3) return fp::mk_fp_constant(th_, eval_fp_v(ps[1]).fp_div(eval_rm_v(ps[0]), eval_fp_v(ps[2])));
+        if (name == smtlib::FP_FMA && ps.size() == 4) return fp::mk_fp_constant(th_, eval_fp_v(ps[1]).fp_fma(eval_rm_v(ps[0]), eval_fp_v(ps[2]), eval_fp_v(ps[3])));
+        if (name == smtlib::FP_SQRT && ps.size() == 2) return fp::mk_fp_constant(th_, eval_fp_v(ps[1]).fp_sqrt(eval_rm_v(ps[0])));
+        if (name == smtlib::FP_RTI && ps.size() == 2) return fp::mk_fp_constant(th_, eval_fp_v(ps[1]).fp_rti(eval_rm_v(ps[0])));
+        if (name == smtlib::FP_REM && ps.size() == 2) return fp::mk_fp_constant(th_, eval_fp_v(ps[0]).fp_rem(eval_fp_v(ps[1])));
+        if (name == smtlib::TO_FP) {
+            const Sort* ret = t->sort()->real_sort();
+            uint32_t eb = ret->fp_exp_width();
+            uint32_t sb = ret->fp_sig_width();
+            if (ps.size() == 1 && ps[0]->sort()->real_sort()->is_bitvec_sort()) {
+                BigInt bv = eval_term_rec(ps[0], env)->as_const()->as_bigint();
+                return fp::mk_fp_constant(th_, fp::FpValue(eb, sb, bv));
+            }
+            if (ps.size() == 2) {
+                fp::RoundingMode rm = eval_rm_v(ps[0]);
+                const Sort* s1 = ps[1]->sort()->real_sort();
+                if (s1->is_fp_sort()) return fp::mk_fp_constant(th_, fp::FpValue::from_fp(eb, sb, rm, eval_fp_v(ps[1])));
+                if (s1->is_bitvec_sort()) {
+                    BigInt bv = eval_term_rec(ps[1], env)->as_const()->as_bigint();
+                    return fp::mk_fp_constant(th_, fp::FpValue::from_sbv(eb, sb, rm, bv, s1->bitvec_width()));
+                }
+                if (s1->is_real_sort() || s1->is_int_sort()) {
+                    Rational rat;
+                    if (fp::eval_const_rational(ps[1], rat, env)) {
+                        return fp::mk_fp_constant(th_, fp::FpValue::from_rational(eb, sb, rm, rat));
+                    }
+                }
+            }
+        }
+        if (name == smtlib::TO_FP_UNSIGNED && ps.size() == 2) {
+            const Sort* ret = t->sort()->real_sort();
+            fp::RoundingMode rm = eval_rm_v(ps[0]);
+            BigInt bv = eval_term_rec(ps[1], env)->as_const()->as_bigint();
+            return fp::mk_fp_constant(th_, fp::FpValue::from_ubv(
+                ret->fp_exp_width(), ret->fp_sig_width(), rm, bv, ps[1]->sort()->real_sort()->bitvec_width()));
+        }
+        if ((name == smtlib::FP_TO_SBV || name == smtlib::FP_TO_UBV) && ps.size() == 2) {
+            bool is_signed = (name == smtlib::FP_TO_SBV);
+            uint32_t bv_w = t->sort()->real_sort()->bitvec_width();
+            fp::RoundingMode rm = eval_rm_v(ps[0]);
+            fp::FpValue fa = eval_fp_v(ps[1]);
+            if (auto res = fa.to_bv(rm, bv_w, is_signed); res.has_value()) {
+                return mk_bv_const(*res, bv_w);
+            }
+            if (FunctionSymbol* uf = word_blaster_.lookup_sbv_ubv_uf(is_signed, fa.eb(), fa.sb(), bv_w)) {
+                Term* rm_bv = mk_bv_const(BigInt(static_cast<uint64_t>(rm)), fp::RM_BV_SIZE);
+                Term* fp_bv = mk_bv_const(fa.as_ieee_bv(), fa.ieee_bv_width());
+                return eval_uf(uf, {rm_bv, fp_bv});
+            }
+            return default_value(t->sort());
+        }
+        if (name == smtlib::FP_TO_REAL && ps.size() == 1) {
+            fp::FpValue fa = eval_fp_v(ps[0]);
+            if (auto q = fa.to_rational(); q.has_value() && th_.real_sort()) {
+                return th_.constant(*q, th_.real_sort());
+            }
         }
     }
     if (t->sort()->is_bitvec_sort() && !ps.empty()) {
@@ -4377,12 +4932,12 @@ std::string BvTheory::format_model(std::span<Term* const>) {
         FunctionSymbol* fn = c->as_app()->function();
         if (fn->num_params() != 0) continue;
         std::string_view nm = fn->name();
-        if (fn->is_intern() || nm.rfind("@bv", 0) == 0 || nm.rfind("@bq", 0) == 0) continue;
+        if (fn->is_intern() || nm.rfind("@bv", 0) == 0 || nm.rfind("@bq", 0) == 0 || nm.rfind("@fp", 0) == 0) continue;
         emit_fun(fn);
     }
     for (const auto& [fn, tbl] : model_uf_tables_) {
         (void)tbl;
-        if (fn->num_params() == 0) continue;
+        if (fn->num_params() == 0 || fn->is_intern()) continue;
         emit_fun(fn);
     }
     os << ")";

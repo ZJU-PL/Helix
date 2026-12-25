@@ -5,6 +5,7 @@ import copy
 import ctypes
 from fractions import Fraction
 import io
+import math
 
 from . import helixcore
 from .helixconsts import *
@@ -476,6 +477,10 @@ def _to_sort_ref(s, ctx):
             return ArithSortRef(s, ctx)
         if k == HELIX_BV_SORT:
             return BitVecSortRef(s, ctx)
+        if k == HELIX_FLOATING_POINT_SORT:
+            return FPSortRef(s, ctx)
+        if k == HELIX_ROUNDING_MODE_SORT:
+            return FPRMSortRef(s, ctx)
         if k == HELIX_ARRAY_SORT:
             return ArraySortRef(s, ctx)
         if k == HELIX_DATATYPE_SORT:
@@ -785,6 +790,12 @@ def _to_expr_ref(a, ctx):
             if k == HELIX_NUMERAL_AST:
                 return BitVecNumRef(a, ctx)
             return BitVecRef(a, ctx)
+        if sk == HELIX_FLOATING_POINT_SORT:
+            if k == HELIX_NUMERAL_AST:
+                return FPNumRef(a, ctx)
+            return FPRef(a, ctx)
+        if sk == HELIX_ROUNDING_MODE_SORT:
+            return FPRMRef(a, ctx)
         if sk == HELIX_ARRAY_SORT:
             return ArrayRef(a, ctx)
         if sk == HELIX_DATATYPE_SORT:
@@ -2324,6 +2335,829 @@ def BVMulNoUnderflow(a, b):
     prod = SignExt(sz, a) * SignExt(sz, b)
     min_s = BitVecVal(-(1 << (sz - 1)), 2 * sz, a.ctx)
     return prod >= min_s
+
+
+# =========================================================================
+# Floating-Point Arithmetic (IEEE-754)
+# =========================================================================
+
+
+class FPRMSortRef(SortRef):
+    """Floating-point rounding mode sort (`RoundingMode`)."""
+
+    def subsort(self, other) -> bool:
+        return False
+
+    def cast(self, val):
+        _hx_assert(is_fprm(val), "Helix rounding mode expression expected")
+        _hx_assert(self.ctx == val.ctx, "Context mismatch")
+        return val
+
+
+def is_fprm_sort(s) -> bool:
+    """Return True if `s` is the floating-point rounding mode sort."""
+    return isinstance(s, FPRMSortRef)
+
+
+class FPRMRef(ExprRef):
+    """Floating-point rounding mode expression."""
+
+    def sort(self):
+        return FPRMSortRef(Helix_get_sort(self.ctx_ref(), self.as_ast()), self.ctx)
+
+    def as_string(self) -> str:
+        return Helix_ast_to_string(self.ctx_ref(), self.as_ast())
+
+
+def is_fprm(a) -> bool:
+    """Return True if `a` is a floating-point rounding mode expression."""
+    return isinstance(a, FPRMRef)
+
+
+_FPRM_VALUE_KINDS = frozenset(
+    {
+        HELIX_OP_FPA_RM_NEAREST_TIES_TO_EVEN,
+        HELIX_OP_FPA_RM_NEAREST_TIES_TO_AWAY,
+        HELIX_OP_FPA_RM_TOWARD_POSITIVE,
+        HELIX_OP_FPA_RM_TOWARD_NEGATIVE,
+        HELIX_OP_FPA_RM_TOWARD_ZERO,
+    }
+)
+
+
+def is_fprm_value(a) -> bool:
+    """Return True if `a` is a concrete floating-point rounding mode constant."""
+    return is_fprm(a) and is_app(a) and a.kind() in _FPRM_VALUE_KINDS
+
+
+def FPRMSort(ctx=None):
+    """Return the IEEE-754 `RoundingMode` sort."""
+    ctx = _get_ctx(ctx)
+    return FPRMSortRef(Helix_mk_fpa_rounding_mode_sort(ctx.ref()), ctx)
+
+
+RoundingModeSort = FPRMSort
+
+
+def FPRM(name, ctx=None):
+    """Create a rounding mode constant named `name`."""
+    ctx = _get_ctx(ctx)
+    s = FPRMSort(ctx)
+    return FPRMRef(Helix_mk_const(ctx.ref(), to_symbol(name, ctx), s.ast), ctx)
+
+
+def RNE(ctx=None):
+    """Rounding mode: roundNearestTiesToEven (`RNE`)."""
+    ctx = _get_ctx(ctx)
+    return FPRMRef(Helix_mk_fpa_rne(ctx.ref()), ctx)
+
+
+def RNA(ctx=None):
+    """Rounding mode: roundNearestTiesToAway (`RNA`)."""
+    ctx = _get_ctx(ctx)
+    return FPRMRef(Helix_mk_fpa_rna(ctx.ref()), ctx)
+
+
+def RTP(ctx=None):
+    """Rounding mode: roundTowardPositive (`RTP`)."""
+    ctx = _get_ctx(ctx)
+    return FPRMRef(Helix_mk_fpa_rtp(ctx.ref()), ctx)
+
+
+def RTN(ctx=None):
+    """Rounding mode: roundTowardNegative (`RTN`)."""
+    ctx = _get_ctx(ctx)
+    return FPRMRef(Helix_mk_fpa_rtn(ctx.ref()), ctx)
+
+
+def RTZ(ctx=None):
+    """Rounding mode: roundTowardZero (`RTZ`)."""
+    ctx = _get_ctx(ctx)
+    return FPRMRef(Helix_mk_fpa_rtz(ctx.ref()), ctx)
+
+
+RoundNearestTiesToEven = RNE
+RoundNearestTiesToAway = RNA
+RoundTowardPositive = RTP
+RoundTowardNegative = RTN
+RoundTowardZero = RTZ
+
+_FPRM_KIND_TO_CTOR = {
+    HELIX_OP_FPA_RM_NEAREST_TIES_TO_EVEN: RNE,
+    HELIX_OP_FPA_RM_NEAREST_TIES_TO_AWAY: RNA,
+    HELIX_OP_FPA_RM_TOWARD_POSITIVE: RTP,
+    HELIX_OP_FPA_RM_TOWARD_NEGATIVE: RTN,
+    HELIX_OP_FPA_RM_TOWARD_ZERO: RTZ,
+}
+
+
+def get_default_rounding_mode(ctx=None):
+    """Return the default floating-point rounding mode for `ctx` (defaults to `RNE`)."""
+    ctx = _get_ctx(ctx)
+    stored = getattr(ctx, "_default_rounding_mode", None)
+    if stored is None:
+        return RNE(ctx)
+    if isinstance(stored, int) and stored in _FPRM_KIND_TO_CTOR:
+        return _FPRM_KIND_TO_CTOR[stored](ctx)
+    return stored
+
+
+def set_default_rounding_mode(rm, ctx=None):
+    """Set the default floating-point rounding mode for `ctx`.
+
+    Accepts either an `FPRMRef` (e.g., `RTZ(ctx)`) or one of the
+    `HELIX_OP_FPA_RM_*` constants.
+    """
+    if isinstance(rm, int) and not isinstance(rm, bool) and rm in _FPRM_KIND_TO_CTOR:
+        ctx = _get_ctx(ctx)
+        ctx._default_rounding_mode = rm
+        return
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    if ctx is None:
+        ctx = rm.ctx
+    else:
+        _hx_assert(ctx == rm.ctx, "Context mismatch")
+    if is_fprm_value(rm) and rm.kind() in _FPRM_KIND_TO_CTOR:
+        ctx._default_rounding_mode = rm.kind()
+    else:
+        ctx._default_rounding_mode = rm
+
+
+class FPSortRef(SortRef):
+    """IEEE-754 floating-point sort `(_ FloatingPoint ebits sbits)`."""
+
+    def ebits(self) -> int:
+        return int(Helix_fpa_get_ebits(self.ctx_ref(), self.ast))
+
+    def sbits(self) -> int:
+        return int(Helix_fpa_get_sbits(self.ctx_ref(), self.ast))
+
+    def subsort(self, other) -> bool:
+        return False
+
+    def cast(self, val):
+        if is_expr(val):
+            _hx_assert(self.ctx == val.ctx, "Context mismatch")
+            _hx_assert(self.eq(val.sort()), f"FloatingPoint sort mismatch: expected {self}, got {val.sort()}")
+            return val
+        if not isinstance(val, bool) and isinstance(val, (int, float, Fraction, str)):
+            return FPVal(val, self)
+        raise HelixException(f"Cannot cast {type(val).__name__} to {self}")
+
+
+def is_fp_sort(s) -> bool:
+    """Return True if `s` is a floating-point sort."""
+    return isinstance(s, FPSortRef)
+
+
+def FPSort(ebits, sbits, ctx=None):
+    """Return a floating-point sort with `ebits` exponent bits and `sbits` significand bits."""
+    ctx = _get_ctx(ctx)
+    _hx_assert(_is_int(ebits) and ebits >= 2, "Exponent bit-width must be an integer >= 2")
+    _hx_assert(_is_int(sbits) and sbits >= 2, "Significand bit-width must be an integer >= 2")
+    return FPSortRef(Helix_mk_fpa_sort(ctx.ref(), ebits, sbits), ctx)
+
+
+def Float16(ctx=None):
+    """Return IEEE-754 binary16 (half precision) sort `FPSort(5, 11)`."""
+    ctx = _get_ctx(ctx)
+    return FPSortRef(Helix_mk_fpa_sort_16(ctx.ref()), ctx)
+
+
+FloatHalf = Float16
+
+
+def Float32(ctx=None):
+    """Return IEEE-754 binary32 (single precision) sort `FPSort(8, 24)`."""
+    ctx = _get_ctx(ctx)
+    return FPSortRef(Helix_mk_fpa_sort_32(ctx.ref()), ctx)
+
+
+FloatSingle = Float32
+
+
+def Float64(ctx=None):
+    """Return IEEE-754 binary64 (double precision) sort `FPSort(11, 53)`."""
+    ctx = _get_ctx(ctx)
+    return FPSortRef(Helix_mk_fpa_sort_64(ctx.ref()), ctx)
+
+
+FloatDouble = Float64
+
+
+def Float128(ctx=None):
+    """Return IEEE-754 binary128 (quadruple precision) sort `FPSort(15, 113)`."""
+    ctx = _get_ctx(ctx)
+    return FPSortRef(Helix_mk_fpa_sort_128(ctx.ref()), ctx)
+
+
+FloatQuadruple = Float128
+
+
+def get_default_fp_sort(ctx=None):
+    """Return the default floating-point sort for `ctx` (defaults to `Float64`)."""
+    ctx = _get_ctx(ctx)
+    dims = getattr(ctx, "_default_fp_sort_dims", None)
+    if dims is None:
+        return FloatDouble(ctx)
+    return FPSort(dims[0], dims[1], ctx)
+
+
+def set_default_fp_sort(ebits, sbits=None, ctx=None):
+    """Set the default floating-point sort for `ctx`.
+
+    Supports both `set_default_fp_sort(ebits, sbits, ctx=None)` (Z3 signature)
+    and `set_default_fp_sort(fpsort)`.
+    """
+    if is_fp_sort(ebits) and sbits is None:
+        _hx_assert(ctx is None or ctx == ebits.ctx, "Context mismatch")
+        ebits.ctx._default_fp_sort_dims = (ebits.ebits(), ebits.sbits())
+        return
+    ctx = _get_ctx(ctx)
+    _hx_assert(_is_int(ebits) and ebits >= 2, "Exponent bit-width must be an integer >= 2")
+    _hx_assert(_is_int(sbits) and sbits >= 2, "Significand bit-width must be an integer >= 2")
+    ctx._default_fp_sort_dims = (int(ebits), int(sbits))
+
+
+class FPRef(ExprRef):
+    """IEEE-754 floating-point expressions."""
+
+    def sort(self):
+        return FPSortRef(Helix_get_sort(self.ctx_ref(), self.as_ast()), self.ctx)
+
+    def ebits(self) -> int:
+        return self.sort().ebits()
+
+    def sbits(self) -> int:
+        return self.sort().sbits()
+
+    def as_string(self) -> str:
+        return Helix_ast_to_string(self.ctx_ref(), self.as_ast())
+
+    def __le__(self, other):
+        return fpLEQ(self, other)
+
+    def __lt__(self, other):
+        return fpLT(self, other)
+
+    def __ge__(self, other):
+        return fpGEQ(self, other)
+
+    def __gt__(self, other):
+        return fpGT(self, other)
+
+    def __pos__(self):
+        return self
+
+    def __neg__(self):
+        return fpNeg(self)
+
+    def __abs__(self):
+        return fpAbs(self)
+
+    def __add__(self, other):
+        a, b = _coerce_exprs(self, other)
+        return fpAdd(get_default_rounding_mode(self.ctx), a, b)
+
+    def __radd__(self, other):
+        a, b = _coerce_exprs(other, self)
+        return fpAdd(get_default_rounding_mode(self.ctx), a, b)
+
+    def __sub__(self, other):
+        a, b = _coerce_exprs(self, other)
+        return fpSub(get_default_rounding_mode(self.ctx), a, b)
+
+    def __rsub__(self, other):
+        a, b = _coerce_exprs(other, self)
+        return fpSub(get_default_rounding_mode(self.ctx), a, b)
+
+    def __mul__(self, other):
+        a, b = _coerce_exprs(self, other)
+        return fpMul(get_default_rounding_mode(self.ctx), a, b)
+
+    def __rmul__(self, other):
+        a, b = _coerce_exprs(other, self)
+        return fpMul(get_default_rounding_mode(self.ctx), a, b)
+
+    def __truediv__(self, other):
+        a, b = _coerce_exprs(self, other)
+        return fpDiv(get_default_rounding_mode(self.ctx), a, b)
+
+    def __rtruediv__(self, other):
+        a, b = _coerce_exprs(other, self)
+        return fpDiv(get_default_rounding_mode(self.ctx), a, b)
+
+    def __mod__(self, other):
+        a, b = _coerce_exprs(self, other)
+        return fpRem(a, b)
+
+    def __rmod__(self, other):
+        a, b = _coerce_exprs(other, self)
+        return fpRem(a, b)
+
+
+class FPNumRef(FPRef):
+    """Concrete floating-point numeral."""
+
+    def isNaN(self) -> bool:
+        return bool(Helix_fpa_is_numeral_nan(self.ctx_ref(), self.as_ast()))
+
+    def isInf(self) -> bool:
+        return bool(Helix_fpa_is_numeral_inf(self.ctx_ref(), self.as_ast()))
+
+    def isZero(self) -> bool:
+        return bool(Helix_fpa_is_numeral_zero(self.ctx_ref(), self.as_ast()))
+
+    def isNormal(self) -> bool:
+        return bool(Helix_fpa_is_numeral_normal(self.ctx_ref(), self.as_ast()))
+
+    def isSubnormal(self) -> bool:
+        return bool(Helix_fpa_is_numeral_subnormal(self.ctx_ref(), self.as_ast()))
+
+    def isPositive(self) -> bool:
+        return bool(Helix_fpa_is_numeral_positive(self.ctx_ref(), self.as_ast()))
+
+    def isNegative(self) -> bool:
+        return bool(Helix_fpa_is_numeral_negative(self.ctx_ref(), self.as_ast()))
+
+    def sign(self) -> bool:
+        s = ctypes.c_int(0)
+        if not Helix_fpa_get_numeral_sign(self.ctx_ref(), self.as_ast(), ctypes.byref(s)):
+            raise HelixException("error retrieving the sign of a floating-point numeral")
+        return s.value != 0
+
+    def sign_as_bv(self):
+        return BitVecNumRef(Helix_fpa_get_numeral_sign_bv(self.ctx_ref(), self.as_ast()), self.ctx)
+
+    def significand(self) -> str:
+        return Helix_fpa_get_numeral_significand_string(self.ctx_ref(), self.as_ast())
+
+    def significand_string(self) -> str:
+        return self.significand()
+
+    def significand_as_long(self) -> int:
+        val = ctypes.c_uint64(0)
+        if not Helix_fpa_get_numeral_significand_uint64(self.ctx_ref(), self.as_ast(), ctypes.byref(val)):
+            raise HelixException("error retrieving the significand of a floating-point numeral")
+        return int(val.value)
+
+    def significand_as_bv(self):
+        return BitVecNumRef(Helix_fpa_get_numeral_significand_bv(self.ctx_ref(), self.as_ast()), self.ctx)
+
+    def exponent(self, biased=True) -> str:
+        return Helix_fpa_get_numeral_exponent_string(self.ctx_ref(), self.as_ast(), bool(biased))
+
+    def exponent_string(self, biased=True) -> str:
+        return self.exponent(biased=biased)
+
+    def exponent_as_long(self, biased=True) -> int:
+        val = ctypes.c_int64(0)
+        if not Helix_fpa_get_numeral_exponent_int64(self.ctx_ref(), self.as_ast(), ctypes.byref(val), bool(biased)):
+            raise HelixException("error retrieving the exponent of a floating-point numeral")
+        return int(val.value)
+
+    def exponent_as_bv(self, biased=True):
+        return BitVecNumRef(Helix_fpa_get_numeral_exponent_bv(self.ctx_ref(), self.as_ast(), bool(biased)), self.ctx)
+
+    def as_ieee_bv(self):
+        return BitVecNumRef(Helix_fpa_get_numeral_ieee_bv(self.ctx_ref(), self.as_ast()), self.ctx)
+
+    def as_double(self) -> float:
+        return float(Helix_get_numeral_double(self.ctx_ref(), self.as_ast()))
+
+    def as_string(self) -> str:
+        return Helix_get_numeral_string(self.ctx_ref(), self.as_ast())
+
+    def py_value(self) -> float:
+        return self.as_double()
+
+
+def is_fp(a) -> bool:
+    """Return True if `a` is a floating-point expression."""
+    return isinstance(a, FPRef)
+
+
+def is_fp_value(a) -> bool:
+    """Return True if `a` is a concrete floating-point numeral."""
+    return is_fp(a) and _is_numeral(a.ctx, a.as_ast())
+
+
+def FP(name, fpsort, ctx=None):
+    """Create a floating-point constant named `name` with sort `fpsort`."""
+    _hx_assert(is_fp_sort(fpsort), "FloatingPoint sort expected")
+    ctx = fpsort.ctx if ctx is None else ctx
+    _hx_assert(ctx == fpsort.ctx, "Context mismatch")
+    return FPRef(Helix_mk_const(ctx.ref(), to_symbol(name, ctx), fpsort.ast), ctx)
+
+
+def FPs(names, fpsort, ctx=None):
+    """Create a list of floating-point constants."""
+    _hx_assert(is_fp_sort(fpsort), "FloatingPoint sort expected")
+    ctx = fpsort.ctx if ctx is None else ctx
+    if isinstance(names, str):
+        names = [n for n in names.split(" ") if n]
+    return [FP(name, fpsort, ctx) for name in names]
+
+
+def FPVector(prefix, sz, fpsort, ctx=None):
+    """Create `[FP(f'{prefix}__{i}', fpsort) for i in range(sz)]`."""
+    _hx_assert(is_fp_sort(fpsort), "FloatingPoint sort expected")
+    ctx = fpsort.ctx if ctx is None else ctx
+    return [FP(f"{prefix}__{i}", fpsort, ctx) for i in range(sz)]
+
+
+def FPVal(sig, exp=None, fpsort=None, ctx=None):
+    """Create a concrete floating-point numeral.
+
+    Supports:
+      - `FPVal(1.5, Float32())` / `FPVal(-0.0, Float64())`
+      - `FPVal(20, Float32())` / `FPVal("1.25", Float32())` / `FPVal(Fraction(1, 3), Float32())`
+      - `FPVal(sig, exp, Float32())` representing `sig * 2**exp`
+    """
+    if is_fp_sort(exp):
+        fpsort = exp
+        exp = None
+    if fpsort is not None:
+        _hx_assert(is_fp_sort(fpsort), "FloatingPoint sort expected")
+        ctx = fpsort.ctx if ctx is None else ctx
+        _hx_assert(ctx == fpsort.ctx, "Context mismatch")
+    else:
+        ctx = _get_ctx(ctx)
+        fpsort = get_default_fp_sort(ctx)
+
+    if exp is not None:
+        _hx_assert(_is_int(exp), "Integer binary exponent expected")
+        if isinstance(sig, float):
+            if math.isnan(sig):
+                return fpNaN(fpsort)
+            if math.isinf(sig):
+                return fpMinusInfinity(fpsort) if sig < 0 else fpPlusInfinity(fpsort)
+            if sig == 0.0:
+                return fpMinusZero(fpsort) if math.copysign(1.0, sig) < 0 else fpPlusZero(fpsort)
+            sig = Fraction(sig)
+        if isinstance(sig, Fraction):
+            s_str = f"{sig.numerator}/{sig.denominator}p{exp}"
+        else:
+            s_str = f"{sig}p{exp}"
+        return FPNumRef(Helix_mk_numeral(ctx.ref(), s_str, fpsort.ast), ctx)
+
+    if isinstance(sig, float):
+        return FPNumRef(Helix_mk_fpa_numeral_double(ctx.ref(), sig, fpsort.ast), ctx)
+    if _is_int(sig):
+        return FPNumRef(Helix_mk_numeral(ctx.ref(), str(sig), fpsort.ast), ctx)
+    if isinstance(sig, Fraction):
+        return FPNumRef(Helix_mk_numeral(ctx.ref(), f"{sig.numerator}/{sig.denominator}", fpsort.ast), ctx)
+    if isinstance(sig, str):
+        return FPNumRef(Helix_mk_numeral(ctx.ref(), sig, fpsort.ast), ctx)
+    raise HelixException(f"Cannot convert {type(sig).__name__} to FloatingPoint numeral")
+
+
+def fpNaN(s):
+    """Create canonical quiet NaN of sort `s`."""
+    _hx_assert(is_fp_sort(s), "FloatingPoint sort expected")
+    return FPNumRef(Helix_mk_fpa_nan(s.ctx_ref(), s.ast), s.ctx)
+
+
+def fpInfinity(s, negative):
+    """Create positive (`negative=False`) or negative (`negative=True`) infinity of sort `s`."""
+    _hx_assert(is_fp_sort(s), "FloatingPoint sort expected")
+    _hx_assert(isinstance(negative, bool), "expected Boolean flag")
+    return FPNumRef(Helix_mk_fpa_inf(s.ctx_ref(), s.ast, negative), s.ctx)
+
+
+def fpPlusInfinity(s):
+    """Create positive infinity `+oo` of sort `s`."""
+    return fpInfinity(s, False)
+
+
+def fpMinusInfinity(s):
+    """Create negative infinity `-oo` of sort `s`."""
+    return fpInfinity(s, True)
+
+
+def fpZero(s, negative):
+    """Create positive (`negative=False`) or negative (`negative=True`) zero of sort `s`."""
+    _hx_assert(is_fp_sort(s), "FloatingPoint sort expected")
+    _hx_assert(isinstance(negative, bool), "expected Boolean flag")
+    return FPNumRef(Helix_mk_fpa_zero(s.ctx_ref(), s.ast, negative), s.ctx)
+
+
+def fpPlusZero(s):
+    """Create positive zero `+zero` of sort `s`."""
+    return fpZero(s, False)
+
+
+def fpMinusZero(s):
+    """Create negative zero `-zero` of sort `s`."""
+    return fpZero(s, True)
+
+
+def fpFP(sgn, exp, sig):
+    """Construct floating-point expression `(fp sgn exp sig)` from bit-vectors."""
+    _hx_assert(is_bv(sgn) and is_bv(exp) and is_bv(sig), "BitVec expressions expected for fpFP")
+    _hx_assert(sgn.ctx == exp.ctx and sgn.ctx == sig.ctx, "Context mismatch")
+    return _to_expr_ref(Helix_mk_fpa_fp(sgn.ctx_ref(), sgn.as_ast(), exp.as_ast(), sig.as_ast()), sgn.ctx)
+
+
+def fpAbs(a):
+    """Floating-point absolute value `(fp.abs a)`."""
+    _hx_assert(is_fp(a), "FloatingPoint expression expected")
+    return FPRef(Helix_mk_fpa_abs(a.ctx_ref(), a.as_ast()), a.ctx)
+
+
+def fpNeg(a):
+    """Floating-point negation `(fp.neg a)`."""
+    _hx_assert(is_fp(a), "FloatingPoint expression expected")
+    return FPRef(Helix_mk_fpa_neg(a.ctx_ref(), a.as_ast()), a.ctx)
+
+
+def fpAdd(rm, a, b):
+    """Floating-point addition `(fp.add rm a b)`."""
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    a, b = _coerce_exprs(a, b, rm.ctx)
+    _hx_assert(is_fp(a) and is_fp(b), "FloatingPoint expressions expected")
+    _hx_assert(rm.ctx == a.ctx, "Context mismatch")
+    return FPRef(Helix_mk_fpa_add(rm.ctx_ref(), rm.as_ast(), a.as_ast(), b.as_ast()), rm.ctx)
+
+
+def fpSub(rm, a, b):
+    """Floating-point subtraction `(fp.sub rm a b)`."""
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    a, b = _coerce_exprs(a, b, rm.ctx)
+    _hx_assert(is_fp(a) and is_fp(b), "FloatingPoint expressions expected")
+    _hx_assert(rm.ctx == a.ctx, "Context mismatch")
+    return FPRef(Helix_mk_fpa_sub(rm.ctx_ref(), rm.as_ast(), a.as_ast(), b.as_ast()), rm.ctx)
+
+
+def fpMul(rm, a, b):
+    """Floating-point multiplication `(fp.mul rm a b)`."""
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    a, b = _coerce_exprs(a, b, rm.ctx)
+    _hx_assert(is_fp(a) and is_fp(b), "FloatingPoint expressions expected")
+    _hx_assert(rm.ctx == a.ctx, "Context mismatch")
+    return FPRef(Helix_mk_fpa_mul(rm.ctx_ref(), rm.as_ast(), a.as_ast(), b.as_ast()), rm.ctx)
+
+
+def fpDiv(rm, a, b):
+    """Floating-point division `(fp.div rm a b)`."""
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    a, b = _coerce_exprs(a, b, rm.ctx)
+    _hx_assert(is_fp(a) and is_fp(b), "FloatingPoint expressions expected")
+    _hx_assert(rm.ctx == a.ctx, "Context mismatch")
+    return FPRef(Helix_mk_fpa_div(rm.ctx_ref(), rm.as_ast(), a.as_ast(), b.as_ast()), rm.ctx)
+
+
+def fpFMA(rm, a, b, c):
+    """Floating-point fused multiply-add `(fp.fma rm a b c)`."""
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    a, b, c = _coerce_expr_list([a, b, c], rm.ctx)
+    _hx_assert(is_fp(a) and is_fp(b) and is_fp(c), "FloatingPoint expressions expected")
+    _hx_assert(rm.ctx == a.ctx, "Context mismatch")
+    return FPRef(Helix_mk_fpa_fma(rm.ctx_ref(), rm.as_ast(), a.as_ast(), b.as_ast(), c.as_ast()), rm.ctx)
+
+
+def fpSqrt(rm, a):
+    """Floating-point square root `(fp.sqrt rm a)`."""
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    _hx_assert(is_fp(a), "FloatingPoint expression expected")
+    _hx_assert(rm.ctx == a.ctx, "Context mismatch")
+    return FPRef(Helix_mk_fpa_sqrt(rm.ctx_ref(), rm.as_ast(), a.as_ast()), rm.ctx)
+
+
+def fpRem(a, b):
+    """Floating-point IEEE remainder `(fp.rem a b)`."""
+    a, b = _coerce_exprs(a, b)
+    _hx_assert(is_fp(a) and is_fp(b), "FloatingPoint expressions expected")
+    return FPRef(Helix_mk_fpa_rem(a.ctx_ref(), a.as_ast(), b.as_ast()), a.ctx)
+
+
+def fpRoundToIntegral(rm, a):
+    """Floating-point round to integral `(fp.roundToIntegral rm a)`."""
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    _hx_assert(is_fp(a), "FloatingPoint expression expected")
+    _hx_assert(rm.ctx == a.ctx, "Context mismatch")
+    return FPRef(Helix_mk_fpa_round_to_integral(rm.ctx_ref(), rm.as_ast(), a.as_ast()), rm.ctx)
+
+
+def fpMin(a, b):
+    """Floating-point minimum `(fp.min a b)`."""
+    a, b = _coerce_exprs(a, b)
+    _hx_assert(is_fp(a) and is_fp(b), "FloatingPoint expressions expected")
+    return FPRef(Helix_mk_fpa_min(a.ctx_ref(), a.as_ast(), b.as_ast()), a.ctx)
+
+
+def fpMax(a, b):
+    """Floating-point maximum `(fp.max a b)`."""
+    a, b = _coerce_exprs(a, b)
+    _hx_assert(is_fp(a) and is_fp(b), "FloatingPoint expressions expected")
+    return FPRef(Helix_mk_fpa_max(a.ctx_ref(), a.as_ast(), b.as_ast()), a.ctx)
+
+
+def fpLEQ(a, b):
+    """IEEE-754 floating-point less-than-or-equal `(fp.leq a b)`."""
+    a, b = _coerce_exprs(a, b)
+    _hx_assert(is_fp(a) and is_fp(b), "FloatingPoint expressions expected")
+    return BoolRef(Helix_mk_fpa_leq(a.ctx_ref(), a.as_ast(), b.as_ast()), a.ctx)
+
+
+def fpLT(a, b):
+    """IEEE-754 floating-point less-than `(fp.lt a b)`."""
+    a, b = _coerce_exprs(a, b)
+    _hx_assert(is_fp(a) and is_fp(b), "FloatingPoint expressions expected")
+    return BoolRef(Helix_mk_fpa_lt(a.ctx_ref(), a.as_ast(), b.as_ast()), a.ctx)
+
+
+def fpGEQ(a, b):
+    """IEEE-754 floating-point greater-than-or-equal `(fp.geq a b)`."""
+    a, b = _coerce_exprs(a, b)
+    _hx_assert(is_fp(a) and is_fp(b), "FloatingPoint expressions expected")
+    return BoolRef(Helix_mk_fpa_geq(a.ctx_ref(), a.as_ast(), b.as_ast()), a.ctx)
+
+
+def fpGT(a, b):
+    """IEEE-754 floating-point greater-than `(fp.gt a b)`."""
+    a, b = _coerce_exprs(a, b)
+    _hx_assert(is_fp(a) and is_fp(b), "FloatingPoint expressions expected")
+    return BoolRef(Helix_mk_fpa_gt(a.ctx_ref(), a.as_ast(), b.as_ast()), a.ctx)
+
+
+def fpEQ(a, b):
+    """IEEE-754 floating-point equality `(fp.eq a b)` (`+0 == -0`, `NaN != NaN`)."""
+    a, b = _coerce_exprs(a, b)
+    _hx_assert(is_fp(a) and is_fp(b), "FloatingPoint expressions expected")
+    return BoolRef(Helix_mk_fpa_eq(a.ctx_ref(), a.as_ast(), b.as_ast()), a.ctx)
+
+
+def fpNEQ(a, b):
+    """Negation of IEEE-754 floating-point equality `(not (fp.eq a b))`."""
+    return Not(fpEQ(a, b))
+
+
+def fpIsNormal(a):
+    """Floating-point classification `(fp.isNormal a)`."""
+    _hx_assert(is_fp(a), "FloatingPoint expression expected")
+    return BoolRef(Helix_mk_fpa_is_normal(a.ctx_ref(), a.as_ast()), a.ctx)
+
+
+def fpIsSubnormal(a):
+    """Floating-point classification `(fp.isSubnormal a)`."""
+    _hx_assert(is_fp(a), "FloatingPoint expression expected")
+    return BoolRef(Helix_mk_fpa_is_subnormal(a.ctx_ref(), a.as_ast()), a.ctx)
+
+
+def fpIsZero(a):
+    """Floating-point classification `(fp.isZero a)`."""
+    _hx_assert(is_fp(a), "FloatingPoint expression expected")
+    return BoolRef(Helix_mk_fpa_is_zero(a.ctx_ref(), a.as_ast()), a.ctx)
+
+
+def fpIsInf(a):
+    """Floating-point classification `(fp.isInfinite a)`."""
+    _hx_assert(is_fp(a), "FloatingPoint expression expected")
+    return BoolRef(Helix_mk_fpa_is_infinite(a.ctx_ref(), a.as_ast()), a.ctx)
+
+
+fpIsInfinite = fpIsInf
+
+
+def fpIsNaN(a):
+    """Floating-point classification `(fp.isNaN a)`."""
+    _hx_assert(is_fp(a), "FloatingPoint expression expected")
+    return BoolRef(Helix_mk_fpa_is_nan(a.ctx_ref(), a.as_ast()), a.ctx)
+
+
+def fpIsNegative(a):
+    """Floating-point classification `(fp.isNegative a)`."""
+    _hx_assert(is_fp(a), "FloatingPoint expression expected")
+    return BoolRef(Helix_mk_fpa_is_negative(a.ctx_ref(), a.as_ast()), a.ctx)
+
+
+def fpIsPositive(a):
+    """Floating-point classification `(fp.isPositive a)`."""
+    _hx_assert(is_fp(a), "FloatingPoint expression expected")
+    return BoolRef(Helix_mk_fpa_is_positive(a.ctx_ref(), a.as_ast()), a.ctx)
+
+
+def fpBVToFP(bv, s, ctx=None):
+    """Reinterpret IEEE-754 bit-vector `bv` as floating-point sort `s`."""
+    _hx_assert(is_bv(bv), "BitVec expression expected")
+    _hx_assert(is_fp_sort(s), "FloatingPoint sort expected")
+    ctx = s.ctx if ctx is None else ctx
+    _hx_assert(ctx == bv.ctx and ctx == s.ctx, "Context mismatch")
+    return FPRef(Helix_mk_fpa_to_fp_bv(ctx.ref(), bv.as_ast(), s.ast), ctx)
+
+
+def fpFPToFP(rm, v, sort, ctx=None):
+    """Convert floating-point expression `v` to floating-point sort `sort` under rounding mode `rm`."""
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    _hx_assert(is_fp(v), "FloatingPoint expression expected")
+    _hx_assert(is_fp_sort(sort), "FloatingPoint sort expected")
+    ctx = sort.ctx if ctx is None else ctx
+    _hx_assert(ctx == rm.ctx and ctx == v.ctx and ctx == sort.ctx, "Context mismatch")
+    return FPRef(Helix_mk_fpa_to_fp_float(ctx.ref(), rm.as_ast(), v.as_ast(), sort.ast), ctx)
+
+
+def fpRealToFP(rm, v, sort, ctx=None):
+    """Convert Real/Int expression (or Python number) `v` to FP sort `sort` under rounding mode `rm`."""
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    _hx_assert(is_fp_sort(sort), "FloatingPoint sort expected")
+    ctx = sort.ctx if ctx is None else ctx
+    _hx_assert(ctx == rm.ctx and ctx == sort.ctx, "Context mismatch")
+    if not is_expr(v):
+        v = RealVal(v, ctx)
+    _hx_assert(ctx == v.ctx, "Context mismatch")
+    _hx_assert(is_real(v) or is_int(v), "Real or Int expression expected")
+    return FPRef(Helix_mk_fpa_to_fp_real(ctx.ref(), rm.as_ast(), v.as_ast(), sort.ast), ctx)
+
+
+def fpSignedToFP(rm, v, sort, ctx=None):
+    """Convert signed bit-vector `v` to floating-point sort `sort` under rounding mode `rm`."""
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    _hx_assert(is_bv(v), "BitVec expression expected")
+    _hx_assert(is_fp_sort(sort), "FloatingPoint sort expected")
+    ctx = sort.ctx if ctx is None else ctx
+    _hx_assert(ctx == rm.ctx and ctx == v.ctx and ctx == sort.ctx, "Context mismatch")
+    return FPRef(Helix_mk_fpa_to_fp_signed(ctx.ref(), rm.as_ast(), v.as_ast(), sort.ast), ctx)
+
+
+def fpUnsignedToFP(rm, v, sort, ctx=None):
+    """Convert unsigned bit-vector `v` to floating-point sort `sort` under rounding mode `rm`."""
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    _hx_assert(is_bv(v), "BitVec expression expected")
+    _hx_assert(is_fp_sort(sort), "FloatingPoint sort expected")
+    ctx = sort.ctx if ctx is None else ctx
+    _hx_assert(ctx == rm.ctx and ctx == v.ctx and ctx == sort.ctx, "Context mismatch")
+    return FPRef(Helix_mk_fpa_to_fp_unsigned(ctx.ref(), rm.as_ast(), v.as_ast(), sort.ast), ctx)
+
+
+def fpToFP(a1, a2=None, a3=None, ctx=None):
+    """Convert to floating-point sort.
+
+    Supported signatures (matching Z3):
+      - `fpToFP(bv, fpsort)`: reinterpret IEEE-754 bit-vector as FP
+      - `fpToFP(rm, fp_expr, fpsort)`: convert between FP formats
+      - `fpToFP(rm, real_expr, fpsort)`: convert Real (or Python int/float/Fraction) to FP
+      - `fpToFP(rm, signed_bv, fpsort)`: convert signed BitVec to FP
+    """
+    if is_bv(a1) and is_fp_sort(a2) and a3 is None:
+        return fpBVToFP(a1, a2, ctx=ctx)
+    _hx_assert(is_fprm(a1) and is_fp_sort(a3), "Invalid arguments to fpToFP")
+    ctx = a1.ctx if ctx is None else ctx
+    _hx_assert(ctx == a1.ctx and ctx == a3.ctx, "Context mismatch")
+    if not is_expr(a2):
+        a2 = RealVal(a2, ctx)
+    _hx_assert(ctx == a2.ctx, "Context mismatch")
+    if is_fp(a2):
+        return FPRef(Helix_mk_fpa_to_fp_float(ctx.ref(), a1.as_ast(), a2.as_ast(), a3.ast), ctx)
+    if is_bv(a2):
+        return FPRef(Helix_mk_fpa_to_fp_signed(ctx.ref(), a1.as_ast(), a2.as_ast(), a3.ast), ctx)
+    if is_real(a2) or is_int(a2):
+        return FPRef(Helix_mk_fpa_to_fp_real(ctx.ref(), a1.as_ast(), a2.as_ast(), a3.ast), ctx)
+    raise HelixException("Unsupported operand sort for fpToFP")
+
+
+def fpToFPUnsigned(rm, bv, s, ctx=None):
+    """Convert unsigned bit-vector `bv` to floating-point sort `s` under rounding mode `rm`."""
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    _hx_assert(is_bv(bv), "BitVec expression expected")
+    _hx_assert(is_fp_sort(s), "FloatingPoint sort expected")
+    ctx = s.ctx if ctx is None else ctx
+    _hx_assert(ctx == rm.ctx and ctx == bv.ctx and ctx == s.ctx, "Context mismatch")
+    return FPRef(Helix_mk_fpa_to_fp_unsigned(ctx.ref(), rm.as_ast(), bv.as_ast(), s.ast), ctx)
+
+
+def fpToUBV(rm, fp_expr, s):
+    """Convert floating-point expression to unsigned bit-vector of width/sort `s`."""
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    _hx_assert(is_fp(fp_expr), "FloatingPoint expression expected")
+    _hx_assert(rm.ctx == fp_expr.ctx, "Context mismatch")
+    if is_bv_sort(s):
+        _hx_assert(s.ctx == rm.ctx, "Context mismatch")
+        sz = s.size()
+    else:
+        _hx_assert(_is_int(s) and s > 0, "BitVecSort or positive bit-width expected")
+        sz = s
+    return BitVecRef(Helix_mk_fpa_to_ubv(rm.ctx_ref(), rm.as_ast(), fp_expr.as_ast(), sz), rm.ctx)
+
+
+def fpToSBV(rm, fp_expr, s):
+    """Convert floating-point expression to signed bit-vector of width/sort `s`."""
+    _hx_assert(is_fprm(rm), "RoundingMode expression expected")
+    _hx_assert(is_fp(fp_expr), "FloatingPoint expression expected")
+    _hx_assert(rm.ctx == fp_expr.ctx, "Context mismatch")
+    if is_bv_sort(s):
+        _hx_assert(s.ctx == rm.ctx, "Context mismatch")
+        sz = s.size()
+    else:
+        _hx_assert(_is_int(s) and s > 0, "BitVecSort or positive bit-width expected")
+        sz = s
+    return BitVecRef(Helix_mk_fpa_to_sbv(rm.ctx_ref(), rm.as_ast(), fp_expr.as_ast(), sz), rm.ctx)
+
+
+def fpToReal(fp_expr):
+    """Convert floating-point expression to Real `(fp.to_real a)`."""
+    _hx_assert(is_fp(fp_expr), "FloatingPoint expression expected")
+    return ArithRef(Helix_mk_fpa_to_real(fp_expr.ctx_ref(), fp_expr.as_ast()), fp_expr.ctx)
 
 
 # =========================================================================

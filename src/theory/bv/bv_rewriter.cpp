@@ -1,5 +1,6 @@
 #include "theory/bv/bv_rewriter.hpp"
 #include "theory/bv/aig.hpp"
+#include "theory/fp/fp_rewriter.hpp"
 #include "logic/bigint.hpp"
 #include "logic/smtlib_constants.hpp"
 
@@ -613,7 +614,12 @@ void extract_bv_base_offset(Term* t, Term*& base, BigInt& offset, uint32_t w) {
 // Sound syntactic disequality check (handles constants, bvnot, and base+const1 != base+const2!).
 bool constants_equal(const Term* a, const Term* b) {
     if (a == b) return true;
-    if (!a || !b || !a->is_constant() || !b->is_constant()) return false;
+    if (!a || !b) return false;
+    fp::RoundingMode r1, r2;
+    if (Theory::is_rm_const(a, &r1) && Theory::is_rm_const(b, &r2)) {
+        return r1 == r2;
+    }
+    if (!a->is_constant() || !b->is_constant()) return false;
     const auto* ca = a->as_const();
     const auto* cb = b->as_const();
     if (a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
@@ -623,6 +629,10 @@ bool constants_equal(const Term* a, const Term* b) {
         a->sort()->bitvec_width() == b->sort()->bitvec_width()) {
         return ca->rational() == cb->rational();
     }
+    if (a->sort()->is_fp_sort() && b->sort()->is_fp_sort() &&
+        a->sort()->equals_sort(b->sort())) {
+        return ca->rational() == cb->rational();
+    }
     return false;
 }
 
@@ -630,6 +640,12 @@ bool are_bv_provably_distinct_rec(Term* a, Term* b, int depth, int& budget) {
     if (a == b || depth > 32 || budget <= 0) return false;
     --budget;
     if (a->is_constant() && b->is_constant()) return !constants_equal(a, b);
+    {
+        fp::RoundingMode r1, r2;
+        if (Theory::is_rm_const(a, &r1) && Theory::is_rm_const(b, &r2)) {
+            return r1 != r2;
+        }
+    }
     if (is_bv_not_of(a, b) || is_bool_not_of(a, b)) return true;
     if (a->sort()->is_bitvec_sort() && b->sort()->is_bitvec_sort() &&
         a->sort()->bitvec_width() == b->sort()->bitvec_width()) {
@@ -765,10 +781,10 @@ bool BvRewriter::extract_substitution_candidate(
             if (a == b) return false;
             bool a_var = is_const_var(a) && !cur_subst.count(a);
             bool b_var = is_const_var(b) && !cur_subst.count(b);
-            if (a_var && (b->is_constant() || b == th_.true_term() || b == th_.false_term())) {
+            if (a_var && (b->is_constant() || b == th_.true_term() || b == th_.false_term() || Theory::is_rm_const(b))) {
                 out_var = a; out_rhs = b; return true;
             }
-            if (b_var && (a->is_constant() || a == th_.true_term() || a == th_.false_term())) {
+            if (b_var && (a->is_constant() || a == th_.true_term() || a == th_.false_term() || Theory::is_rm_const(a))) {
                 out_var = b; out_rhs = a; return true;
             }
             if (a_var && b_var) {
@@ -1446,6 +1462,12 @@ Term* BvRewriter::rewrite_app(
     }
     std::string_view name = fn->name();
 
+    if (!name.empty() && (name[0] == 'f' || name[0] == 't')) {
+        if (Term* fp_r = fp::rewrite_fp_app(th_, fn, ps)) {
+            return fp_r;
+        }
+    }
+
     // ----- Core / Bool rewrites -----
     if (name == smtlib::NOT && ps.size() == 1) {
         if (ps[0] == th_.true_term()) return th_.false_term();
@@ -1831,6 +1853,9 @@ Term* BvRewriter::rewrite_app(
         if ((a == th_.true_term() || a == th_.false_term()) &&
             (b == th_.true_term() || b == th_.false_term())) {
             return (a == b) ? th_.true_term() : th_.false_term();
+        }
+        if (a->sort()->real_sort()->is_fp_sort() || a->sort()->real_sort()->is_rm_sort()) {
+            if (Term* fp_r = fp::rewrite_fp_eq(th_, a, b)) return fp_r;
         }
         if (are_bv_provably_distinct(a, b)) return th_.false_term();
         if (a->sort()->is_bitvec_sort()) {
@@ -2515,6 +2540,15 @@ Term* BvRewriter::rewrite_app(
         // DISTINCT_CARD: pigeonhole contradiction when arity exceeds sort cardinality.
         Sort* es = ps[0]->sort()->real_sort();
         if (es->is_bool_sort() && ps.size() > 2) return th_.false_term();
+        if (es->is_rm_sort() && ps.size() > 5) return th_.false_term();
+        if (es->is_fp_sort()) {
+            uint32_t eb = es->fp_exp_width();
+            uint32_t sb = es->fp_sig_width();
+            if (eb + sb < 63) {
+                uint64_t card = (uint64_t{1} << (eb + sb)) - (uint64_t{1} << sb) + 3ULL;
+                if (ps.size() > card) return th_.false_term();
+            }
+        }
         if (es->is_bitvec_sort()) {
             uint32_t ew = es->bitvec_width();
             if (ew < 63 && ps.size() > (uint64_t{1} << ew)) return th_.false_term();
@@ -2529,7 +2563,8 @@ Term* BvRewriter::rewrite_app(
                     if (constants_equal(prev, p)) return th_.false_term();
                 }
                 seen_num_consts.push_back(p);
-            } else if (!p->is_constant() && p != th_.true_term() && p != th_.false_term()) {
+            } else if (!p->is_constant() && p != th_.true_term() && p != th_.false_term() &&
+                       !Theory::is_rm_const(p)) {
                 all_const = false;
             }
         }

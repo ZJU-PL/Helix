@@ -745,6 +745,7 @@ Term* apply_expanded_defs(Theory& theory, Term* root,
                 Term* expanded_def = it->second;
                 auto dvars = fs->definition_vars();
                 if (dvars.empty()) return expanded_def;
+                if (app->num_params() < dvars.size()) return t;
                 std::unordered_map<TermVariable*, Term*> subst;
                 for (size_t i = 0; i < dvars.size(); ++i) {
                     subst[dvars[i]] = app->param(i);

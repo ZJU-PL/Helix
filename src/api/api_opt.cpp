@@ -73,6 +73,7 @@ model_ref* build_model_from_opt(context* ctx, const opt::OptModelSnapshot& snap)
         mr->sort_universes.emplace_back(s, u);
     }
     mr->div_zero_interps = snap.div_zero_interps;
+    mr->fp_partial_interps = snap.fp_partial_interps;
     return mr;
 }
 

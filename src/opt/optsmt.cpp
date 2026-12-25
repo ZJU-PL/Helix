@@ -89,7 +89,8 @@ OptValue adjust_result_val(const OptValue& v, bool is_max, bool is_bv, uint32_t 
 void save_model(HelixSolver& s, OptSmtResult& res) {
     res.have_model = true;
     capture_solver_model(s, res.const_model, res.model_string,
-                         res.func_interps, res.sort_universes, res.div_zero_interps);
+                         res.func_interps, res.sort_universes, res.div_zero_interps,
+                         res.fp_partial_interps);
 }
 
 // Checks whether a term tree is strictly linear arithmetic + Boolean (no quantifiers,
@@ -106,6 +107,7 @@ bool is_pure_linear_term(const Term* root) {
         const bool is_uninterp_atom_sort =
             !rs->is_bool_sort() && !rs->is_int_sort() && !rs->is_real_sort() &&
             !rs->is_internal() && !rs->is_array_sort() && !rs->is_bitvec_sort() &&
+            !rs->is_fp_sort() && !rs->is_rm_sort() &&
             !rs->is_datatype_sort() && !rs->is_finite_field_sort() && rs->num_args() == 0;
         if (!rs->is_bool_sort() && !rs->is_int_sort() && !rs->is_real_sort() && !is_uninterp_atom_sort) {
             return false;
@@ -1079,7 +1081,8 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
     auto capture_out_model = [&]() {
         out.have_model = true;
         capture_solver_model(s, out.const_model, out.model_string,
-                             out.func_interps, out.sort_universes, out.div_zero_interps);
+                             out.func_interps, out.sort_universes, out.div_zero_interps,
+                             out.fp_partial_interps);
     };
 
     auto finalize_item = [&](size_t i, LBool st, const OptValue& raw_lo, const OptValue& raw_hi,
@@ -1218,6 +1221,7 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
                         out.func_interps = std::move(single.func_interps);
                         out.sort_universes = std::move(single.sort_universes);
                         out.div_zero_interps = std::move(single.div_zero_interps);
+                        out.fp_partial_interps = std::move(single.fp_partial_interps);
                     }
                     if (single.status == LBool::UNSAT) {
                         out.overall = LBool::UNSAT;
@@ -1299,6 +1303,7 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
             out.func_interps = std::move(single.func_interps);
             out.sort_universes = std::move(single.sort_universes);
             out.div_zero_interps = std::move(single.div_zero_interps);
+            out.fp_partial_interps = std::move(single.fp_partial_interps);
         }
         if (single.status == LBool::UNSAT) {
             out.overall = LBool::UNSAT;

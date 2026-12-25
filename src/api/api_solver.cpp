@@ -2,11 +2,11 @@
 #include "convert/lambda_lift.hpp"
 #include "logic/bigint.hpp"
 #include "logic/term_utils.hpp"
-#include "model/mbp/mbp.hpp"
-#include "smtlib2/smtlib2_parser.hpp"
 #ifdef HELIX_HAS_LIBPOLY
 #include "mcsat/helix_mcsat_bridge.hpp"
 #endif
+#include "model/mbp/mbp.hpp"
+#include "smtlib2/smtlib2_parser.hpp"
 
 #include <cstdlib>
 #include <fstream>
@@ -174,12 +174,14 @@ model_ref* snapshot_model(context* ctx, HelixSolver& hs, bool translate) {
         Term* tv = e.value ? (translate ? tr.translate_term(e.value) : e.value) : nullptr;
         if (tv) dz_snaps.push_back({e.op, e.dividend, tv});
     }
+    auto fp_partial_snaps = hs.get_model_fp_partial_interps();
 
     auto* mr = new model_ref(*ctx);
     mr->model_string = std::move(model_str);
     mr->const_interps = std::move(interps);
     mr->const_interp_map = std::move(interp_map);
     mr->div_zero_interps = std::move(dz_snaps);
+    mr->fp_partial_interps = std::move(fp_partial_snaps);
     for (auto& sf : fi_snaps) {
         auto* fi = new func_interp_ref(*ctx);
         fi->owner_mutated = mr->mutated;
@@ -1478,6 +1480,8 @@ Term* default_val_for_sort_rec(Theory& th, Sort* sort, std::unordered_set<Sort*>
     if (rs->is_int_sort()) return th.numeral(0, rs);
     if (rs->is_real_sort()) return th.constant(Rational::zero(), rs);
     if (rs->is_bitvec_sort()) return th.bitvec_const(BigInt(0), rs->bitvec_width());
+    if (rs->is_fp_sort()) return th.fp_pos_zero(rs->fp_exp_width(), rs->fp_sig_width());
+    if (rs->is_rm_sort()) return th.rm_const(fp::RoundingMode::RNE);
     if (rs->is_finite_field_sort()) return th.ff_const(BigInt(0), rs->ff_order());
     if (rs->is_array_sort()) {
         if (visiting.size() >= 16 || !visiting.insert(rs).second) {
@@ -1571,9 +1575,18 @@ bool snapshot_values_equal(Term* a, Term* b) {
         return ok_a && ok_b && va == vb;
     }
 #endif
-    if (a->is_constant() && b->is_constant() &&
-        a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
-        return a->as_const()->rational() == b->as_const()->rational();
+    if (a->is_constant() && b->is_constant()) {
+        if (a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
+            return a->as_const()->rational() == b->as_const()->rational();
+        }
+        if (a->as_const()->is_fp() && b->as_const()->is_fp()) {
+            return a->sort()->real_sort()->equals_sort(b->sort()->real_sort()) &&
+                   a->as_const()->as_bigint() == b->as_const()->as_bigint();
+        }
+    }
+    fp::RoundingMode rma, rmb;
+    if (Theory::is_rm_const(a, &rma) && Theory::is_rm_const(b, &rmb)) {
+        return rma == rmb;
     }
     if (a->is_application() && b->is_application()) {
         auto* aa = a->as_app();
@@ -1805,6 +1818,8 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
     }
     if (name == smtlib::TRUE_SYM) return th.true_term();
     if (name == smtlib::FALSE_SYM) return th.false_term();
+    fp::RoundingMode rm_val;
+    if (Theory::is_rm_const(app, &rm_val)) return th.rm_const(rm_val);
     if (name == smtlib::NOT && ps.size() == 1) {
         Term* v = eval_snapshot(th, mr, ps[0], completion, ok);
         if (!ok) return nullptr;
@@ -2183,6 +2198,15 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
         })) {
         return ok ? bv_res : nullptr;
     }
+    // Full FloatingPoint ops, comparisons, predicates, and conversions (shared with ModelBuilder)
+    if (Term* fp_res = ModelBuilder::eval_fp_app(th, app, [&](Term* p) -> Term* {
+            bool cok = true;
+            Term* r = eval_snapshot(th, mr, p, completion, cok);
+            if (!cok) ok = false;
+            return r;
+        }, completion, &mr.fp_partial_interps)) {
+        return ok ? fp_res : nullptr;
+    }
     if (fn->is_uninterpreted()) {
         if (fn->num_params() == 0) {
             if (auto it = mr.const_interp_map.find(fn); it != mr.const_interp_map.end()) {
@@ -2532,6 +2556,7 @@ Helix_model HELIX_API Helix_model_translate(Helix_context c, Helix_model m, Heli
         for (const auto& e : src_mr->div_zero_interps) {
             if (e.value) dst_mr->div_zero_interps.push_back({e.op, e.dividend, tr.translate_term(e.value)});
         }
+        dst_mr->fp_partial_interps = src_mr->fp_partial_interps;
         return of_model(dst_mr);
     HELIX_API_CATCH(dst, nullptr)
 }

@@ -4,6 +4,7 @@
 #include "logic/term_utils.hpp"
 #include "theory/bv/aig.hpp"
 #include "theory/bv/fast_bv.hpp"
+#include "theory/fp/fp_rewriter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -128,6 +129,13 @@ bool is_bv_or_bool(const Sort* s) noexcept {
     return rs->is_bool_sort() || rs->is_bitvec_sort();
 }
 
+bool is_bitblasted_sort(const Sort* s) noexcept {
+    if (!s) return false;
+    const Sort* rs = s->real_sort();
+    return rs->is_bool_sort() || rs->is_bitvec_sort() ||
+           rs->is_fp_sort() || rs->is_rm_sort();
+}
+
 bool is_supported_sort(const Sort* s) {
     if (!s) return false;
     std::vector<const Sort*> st{s};
@@ -135,7 +143,8 @@ bool is_supported_sort(const Sort* s) {
         const Sort* cur = st.back()->real_sort();
         st.pop_back();
         if (cur->is_int_sort() || cur->is_real_sort() || cur->is_datatype_sort()) return false;
-        if (cur->is_bool_sort() || cur->is_bitvec_sort()) continue;
+        if (cur->is_bool_sort() || cur->is_bitvec_sort() ||
+            cur->is_fp_sort() || cur->is_rm_sort()) continue;
         if (cur->is_array_sort()) {
             for (const Sort* a : cur->args()) st.push_back(a);
             continue;
@@ -148,14 +157,9 @@ bool is_supported_sort(const Sort* s) {
 bool is_internal_bv_aux_name(std::string_view nm) noexcept {
     // Allow `@bqsk_*` Skolem constants into ground_terms_ (crucial for nested9 / soft_float!),
     // while excluding Bool proxies (`@bq_`), MBQI counterexample vars (`@bqic_`),
-    // Skolem functions (`@bqskf_`), and model tokens (`@bv*`).
+    // Skolem functions (`@bqskf_`), FP internal helpers (`@fp`), and model tokens (`@bv*`).
     if (nm.rfind("@bqsk_", 0) == 0) return false;
-    return nm.rfind("@bq", 0) == 0 || nm.rfind("@bv", 0) == 0;
-}
-
-bool is_unsupported_bv_op(std::string_view fn) noexcept {
-    return fn == smtlib::UBV_TO_INT || fn == smtlib::SBV_TO_INT ||
-           fn == smtlib::INT_TO_BV || fn == smtlib::NAT2BV || fn == smtlib::BV2NAT;
+    return nm.rfind("@bq", 0) == 0 || nm.rfind("@bv", 0) == 0 || nm.rfind("@fp", 0) == 0;
 }
 
 bool term_uses_var(Term* root, TermVariable* target) {
@@ -246,7 +250,8 @@ Term* bv_const_of(Theory& th, const BigInt& v, uint32_t w) {
 bool is_u_sort(const Sort* s) noexcept {
     if (!s) return false;
     const Sort* rs = s->real_sort();
-    return !rs->is_bool_sort() && !rs->is_bitvec_sort() && !rs->is_array_sort();
+    return !rs->is_bool_sort() && !rs->is_bitvec_sort() &&
+           !rs->is_array_sort() && !rs->is_fp_sort() && !rs->is_rm_sort();
 }
 
 void flatten_op(Term* root, std::string_view op, std::vector<Term*>& out) {
@@ -302,45 +307,10 @@ void BvQuantSolver::reset() {
 bool BvQuantSolver::can_handle(const Theory& th,
                                std::span<Term* const> assertions,
                                std::span<Term* const> assumptions) {
-    if (!th.logic().is_bit_vector()) return false;
-    bool saw_quant = false;
-    std::unordered_set<const Term*> vis;
-    std::vector<const Term*> st;
-    for (Term* a : assertions) if (a) st.push_back(a);
-    for (Term* a : assumptions) if (a) st.push_back(a);
-    while (!st.empty()) {
-        const Term* cur = st.back(); st.pop_back();
-        if (!cur || !vis.insert(cur).second) continue;
-        if (!is_supported_sort(cur->sort())) return false;
-        if (cur->is_quantified()) {
-            saw_quant = true;
-            auto* q = cur->as_quant();
-            for (TermVariable* v : q->variables()) {
-                if (!is_supported_sort(v->sort())) return false;
-            }
-            st.push_back(q->subformula());
-        } else if (cur->is_annotated()) {
-            st.push_back(cur->as_annot()->subterm());
-        } else if (cur->is_let()) {
-            st.push_back(cur->as_let()->subterm());
-            for (Term* v : cur->as_let()->values()) st.push_back(v);
-        } else if (cur->is_application()) {
-            const auto* app = cur->as_app();
-            FunctionSymbol* fn = app->function();
-            if (is_unsupported_bv_op(fn->name())) return false;
-            if (fn->is_defined()) st.push_back(fn->definition());
-            if (fn->is_uninterpreted()) {
-                if (!is_supported_sort(fn->return_sort())) return false;
-                for (Sort* ps : fn->param_sorts()) {
-                    if (!is_supported_sort(ps)) return false;
-                }
-            }
-            for (Term* p : app->parameters()) st.push_back(p);
-        } else if (cur->is_match() || cur->is_lambda()) {
-            return false;
-        }
-    }
-    return saw_quant;
+    if (!th.logic().is_bit_vector() && !th.logic().is_floating_point()) return false;
+    auto scan = fp::scan_pure_bv_fp(assertions, assumptions,
+                                    /*allow_quant=*/true, /*allow_lambda=*/false);
+    return scan.supported && scan.saw_quant;
 }
 
 void BvQuantSolver::ensure_boundary_terms(uint32_t w) {
@@ -382,10 +352,30 @@ void BvQuantSolver::collect_ground_terms(Term* root, bool skip_quant_subtrees) {
             is_aux = is_internal_bv_aux_name(t->as_app()->function()->name());
         }
         if (!t->is_constant() && t->free_vars().empty() && is_supported_sort(t->sort()) && !is_aux) {
-            if (t->sort()->is_bitvec_sort()) ensure_boundary_terms(t->sort()->bitvec_width());
+            Sort* ts = t->sort()->real_sort();
+            if (ts->is_bitvec_sort()) {
+                ensure_boundary_terms(ts->bitvec_width());
+            } else if (ts->is_fp_sort()) {
+                uint32_t eb = ts->fp_exp_width();
+                uint32_t sb = ts->fp_sig_width();
+                for (Term* bc : {static_cast<Term*>(th_.fp_pos_zero(eb, sb)),
+                                 static_cast<Term*>(th_.fp_neg_zero(eb, sb)),
+                                 static_cast<Term*>(th_.fp_pos_inf(eb, sb)),
+                                 static_cast<Term*>(th_.fp_neg_inf(eb, sb)),
+                                 static_cast<Term*>(th_.fp_nan(eb, sb))}) {
+                    if (ground_seen_.insert(bc).second) ground_terms_[ts].push_back(bc);
+                }
+            } else if (ts->is_rm_sort()) {
+                for (fp::RoundingMode rm : {fp::RoundingMode::RNE, fp::RoundingMode::RNA,
+                                            fp::RoundingMode::RTP, fp::RoundingMode::RTN,
+                                            fp::RoundingMode::RTZ}) {
+                    Term* rc = th_.rm_const(rm);
+                    if (ground_seen_.insert(rc).second) ground_terms_[ts].push_back(rc);
+                }
+            }
             bool is_proxy = quant_to_idx_.count(t) > 0;
             if (!is_proxy && ground_seen_.insert(t).second) {
-                ground_terms_[t->sort()->real_sort()].push_back(t);
+                ground_terms_[ts].push_back(t);
             }
             if (t->is_application() && t->as_app()->num_params() == 0 &&
                 t->as_app()->function()->is_uninterpreted() && !is_proxy) {
@@ -1714,7 +1704,7 @@ Term* BvQuantSolver::normalize_and_abstract(Term* root, bool allow_func_skolem) 
             for (TermVariable* v : vars) {
                 if (term_uses_var(body, v)) {
                     used.push_back(v);
-                    if (!is_bv_or_bool(v->sort())) has_opaque_bv = true;
+                    if (!is_bitblasted_sort(v->sort())) has_opaque_bv = true;
                 }
             }
             if (used.empty()) {
@@ -1969,6 +1959,87 @@ Term* BvQuantSolver::replace_model_terms(Term* root, BvTheory& parent_bv,
             memo[t] = acc;
             return acc;
         }
+        // Fix unspecified values of partial FP operators to parent_bv's model interpretation
+        // so child MBQI checks do not produce spurious counterexamples (e.g. fp.min(+0,-0),
+        // fp.to_sbv/fp.to_ubv on NaN/Inf/out-of-range).
+        if (fn->is_intern() && (fn->name() == smtlib::FP_MIN || fn->name() == smtlib::FP_MAX) &&
+            nps.size() == 2) {
+            Sort* fps = t->sort()->real_sort();
+            uint32_t eb = fps->fp_exp_width();
+            uint32_t sb = fps->fp_sig_width();
+            Term* pz = th_.fp_pos_zero(eb, sb);
+            Term* nz = th_.fp_neg_zero(eb, sb);
+            Term* v_pn = parent_bv.evaluate(th_.term(fn, pz, nz));
+            Term* v_np = parent_bv.evaluate(th_.term(fn, nz, pz));
+            Term* base = th_.term(fn, nps);
+            Term* acc = th_.mk_ite(
+                th_.mk_and(th_.mk_eq(nps[0], pz), th_.mk_eq(nps[1], nz)), v_pn,
+                th_.mk_ite(th_.mk_and(th_.mk_eq(nps[0], nz), th_.mk_eq(nps[1], pz)), v_np, base));
+            memo[t] = acc;
+            return acc;
+        }
+        if (fn->is_intern() && (fn->name() == smtlib::FP_TO_SBV || fn->name() == smtlib::FP_TO_UBV) &&
+            nps.size() == 2) {
+            bool is_signed = (fn->name() == smtlib::FP_TO_SBV);
+            Sort* fps = nps[1]->sort()->real_sort();
+            uint32_t eb = fps->fp_exp_width();
+            uint32_t sb = fps->fp_sig_width();
+            uint32_t bv_w = t->sort()->real_sort()->bitvec_width();
+            Term* base = th_.term(fn, nps);
+            Term* def_bv = parent_bv.default_value_for(t->sort());
+            Term* is_nan = th_.term(smtlib::FP_IS_NAN, std::span<Term* const>(&nps[1], 1));
+            Term* is_inf = th_.term(smtlib::FP_IS_INFINITE, std::span<Term* const>(&nps[1], 1));
+            std::vector<Term*> oob_disj{is_nan, is_inf};
+            // Exact SMT-LIB 2.6 unspecified condition for finite out-of-range inputs:
+            // let r = (fp.roundToIntegral rm x). Since r is an integer,
+            //   signed m-bit:   r < -2^(m-1) or r >= 2^(m-1)
+            //   unsigned m-bit: r < 0        or r >= 2^m
+            // Note that 2^k is an exact normal float iff k <= max_norm_exp = 2^(eb-1) - 1;
+            // if k > max_norm_exp then every finite float has |r| < 2^k.
+            Term* rti_args[2] = {nps[0], nps[1]};
+            Term* rti = th_.term(smtlib::FP_RTI, rti_args);
+            uint64_t k_exp = is_signed ? static_cast<uint64_t>(bv_w - 1) : static_cast<uint64_t>(bv_w);
+            uint64_t max_norm_exp = (eb <= 62) ? ((uint64_t{1} << (eb - 1)) - 1ULL) : UINT64_MAX;
+            if (!is_signed) {
+                Term* lt_args[2] = {rti, th_.fp_pos_zero(eb, sb)};
+                oob_disj.push_back(th_.term(smtlib::FP_LT, lt_args));
+            }
+            if (k_exp <= max_norm_exp) {
+                BigInt bias = BigInt::pow2(eb - 1) - BigInt::one();
+                BigInt biased = BigInt(k_exp) + bias;
+                Term* pos_lim = fp::mk_fp_constant(
+                    th_, fp::FpValue::from_components(false, eb, biased, sb - 1, BigInt::zero()));
+                Term* geq_args[2] = {rti, pos_lim};
+                oob_disj.push_back(th_.term(smtlib::FP_GEQ, geq_args));
+                if (is_signed) {
+                    Term* neg_lim = fp::mk_fp_constant(
+                        th_, fp::FpValue::from_components(true, eb, biased, sb - 1, BigInt::zero()));
+                    Term* lt_args[2] = {rti, neg_lim};
+                    oob_disj.push_back(th_.term(smtlib::FP_LT, lt_args));
+                }
+            }
+            Term* acc = th_.mk_ite(th_.mk_or(oob_disj), def_bv, base);
+            if (FunctionSymbol* uf = parent_bv.fp_word_blaster().lookup_sbv_ubv_uf(is_signed, eb, sb, bv_w)) {
+                const auto& uft = parent_bv.model_uf_tables();
+                if (auto uit = uft.find(uf); uit != uft.end()) {
+                    for (const auto& [uargs, rv] : uit->second) {
+                        if (uargs.size() != 2 || !uargs[0]->is_constant() || !uargs[1]->is_constant()) continue;
+                        uint64_t rcode = uargs[0]->as_const()->as_bigint().fits_u64()
+                                             ? uargs[0]->as_const()->as_bigint().to_u64() : 99ULL;
+                        if (rcode >= static_cast<uint64_t>(fp::RoundingMode::NUM_RM)) continue;
+                        auto rm_e = static_cast<fp::RoundingMode>(rcode);
+                        fp::FpValue fv(eb, sb, uargs[1]->as_const()->as_bigint());
+                        if (fv.to_bv(rm_e, bv_w, is_signed).has_value()) continue;
+                        Term* rm_c = th_.rm_const(rm_e);
+                        Term* fp_c = fp::mk_fp_constant(th_, fv);
+                        acc = th_.mk_ite(th_.mk_and(th_.mk_eq(nps[0], rm_c), th_.mk_eq(nps[1], fp_c)),
+                                         rv, acc);
+                    }
+                }
+            }
+            memo[t] = acc;
+            return acc;
+        }
         Term* res = (nps.empty()) ? t : th_.term(fn, nps);
         memo[t] = res;
         return res;
@@ -2005,10 +2076,17 @@ bool BvQuantSolver::try_finite_expand(size_t qi_idx) {
         Sort* rs = v->sort()->real_sort();
         uint64_t dom = 0;
         if (rs->is_bool_sort()) dom = 2;
+        else if (rs->is_rm_sort()) dom = 5;
         else if (rs->is_bitvec_sort()) {
             uint32_t w = rs->bitvec_width();
             if (w > 4) return false;
             dom = 1ULL << w;
+        } else if (rs->is_fp_sort()) {
+            uint32_t eb = rs->fp_exp_width();
+            uint32_t sb = rs->fp_sig_width();
+            if (eb + sb > 4) return false;
+            dom = (1ULL << (eb + sb)) - (1ULL << sb) + 3ULL;
+            if (dom > 16) return false;
         } else return false;
         if (prod > 16 / dom) return false;
         prod *= dom;
@@ -2024,6 +2102,23 @@ bool BvQuantSolver::try_finite_expand(size_t qi_idx) {
         std::vector<Term*> d;
         if (rs->is_bool_sort()) {
             d = {th_.false_term(), th_.true_term()};
+        } else if (rs->is_rm_sort()) {
+            d = {
+                th_.rm_const(fp::RoundingMode::RNA),
+                th_.rm_const(fp::RoundingMode::RNE),
+                th_.rm_const(fp::RoundingMode::RTN),
+                th_.rm_const(fp::RoundingMode::RTP),
+                th_.rm_const(fp::RoundingMode::RTZ),
+            };
+        } else if (rs->is_fp_sort()) {
+            uint32_t eb = rs->fp_exp_width();
+            uint32_t sb = rs->fp_sig_width();
+            uint64_t tot = 1ULL << (eb + sb);
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_fp;
+            for (uint64_t k = 0; k < tot; ++k) {
+                Term* fc = th_.fp_const(BigInt(k), eb, sb);
+                if (seen_fp.insert(fc).second) d.push_back(fc);
+            }
         } else {
             uint32_t w = rs->bitvec_width();
             uint64_t n = 1ULL << w;
@@ -2714,7 +2809,7 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                     ++num_satisfied;
                     continue;
                 }
-                if (!quants_[qi_idx].has_opaque_bound_var && !quants_[qi_idx].has_nested_quant) {
+                if (!quants_[qi_idx].has_opaque_bound_var) {
                     if (try_finite_expand(qi_idx)) {
                         added_lemma = true;
                         mbqi_complete = false;
@@ -2758,7 +2853,7 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                     } else if (t->is_application()) {
                         auto* a = t->as_app();
                         if (a->num_params() == 0 && a->function()->is_uninterpreted() &&
-                            is_bv_or_bool(t->sort())) {
+                            is_bitblasted_sort(t->sort())) {
                             Term* mv = parent_->evaluate(t);
                             mbqi_asserts.push_back(th_.mk_eq(t, mv));
                         } else {
@@ -2784,7 +2879,7 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                 std::unique_ptr<BvTheory> child_qf;
                 std::unique_ptr<BvQuantSolver> child_q;
                 if (qi.has_nested_quant) {
-                    if (depth_ < 2) {
+                    if (depth_ < 5) {
                         child_q = std::make_unique<BvQuantSolver>(th_, logger_, term_req_);
                         child_q->depth_ = depth_ + 1;
                         cres = child_q->solve(mbqi_asserts, {}, backend);
@@ -2820,7 +2915,7 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                 for (size_t k = 0; k < qi.vars.size(); ++k) {
                     Sort* vrs = qi.vars[k]->sort()->real_sort();
                     Term* mv = eval_child(ics[k]);
-                    if (!mv || (qi.has_opaque_bound_var && !is_bv_or_bool(vrs) &&
+                    if (!mv || (qi.has_opaque_bound_var && !is_bitblasted_sort(vrs) &&
                                 !is_safe_model_term(mv, u_tokens))) {
                         auto git = ground_terms_.find(vrs);
                         if (git != ground_terms_.end() && !git->second.empty()) {

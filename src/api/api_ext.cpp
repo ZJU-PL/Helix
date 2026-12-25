@@ -630,6 +630,7 @@ model_ref* copy_model(context* ctx, const model_ref& src) {
     m->sort_universes = src.sort_universes;
     m->sort_universe_map = src.sort_universe_map;
     m->div_zero_interps = src.div_zero_interps;
+    m->fp_partial_interps = src.fp_partial_interps;
     return m;
 }
 
@@ -688,6 +689,9 @@ void merge_model_into(context* ctx, model_ref& dst, const model_ref& src) {
             dst.sort_universes.emplace_back(s, univ);
             dst.sort_universe_map.emplace(s, univ);
         }
+    }
+    for (const auto& e : src.fp_partial_interps) {
+        dst.fp_partial_interps.push_back(e);
     }
 }
 

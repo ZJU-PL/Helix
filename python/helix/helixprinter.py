@@ -134,6 +134,46 @@ _OP_TO_STR = {
     HELIX_OP_BUMULO: "bvumulo",
     HELIX_OP_BSMULO: "bvsmulo",
     HELIX_OP_BSDIVO: "bvsdivo",
+    HELIX_OP_FPA_RM_NEAREST_TIES_TO_EVEN: "RNE",
+    HELIX_OP_FPA_RM_NEAREST_TIES_TO_AWAY: "RNA",
+    HELIX_OP_FPA_RM_TOWARD_POSITIVE: "RTP",
+    HELIX_OP_FPA_RM_TOWARD_NEGATIVE: "RTN",
+    HELIX_OP_FPA_RM_TOWARD_ZERO: "RTZ",
+    HELIX_OP_FPA_PLUS_INF: "+oo",
+    HELIX_OP_FPA_MINUS_INF: "-oo",
+    HELIX_OP_FPA_NAN: "NaN",
+    HELIX_OP_FPA_PLUS_ZERO: "+zero",
+    HELIX_OP_FPA_MINUS_ZERO: "-zero",
+    HELIX_OP_FPA_ADD: "fpAdd",
+    HELIX_OP_FPA_SUB: "fpSub",
+    HELIX_OP_FPA_NEG: "fpNeg",
+    HELIX_OP_FPA_MUL: "fpMul",
+    HELIX_OP_FPA_DIV: "fpDiv",
+    HELIX_OP_FPA_REM: "fpRem",
+    HELIX_OP_FPA_ABS: "fpAbs",
+    HELIX_OP_FPA_MIN: "fpMin",
+    HELIX_OP_FPA_MAX: "fpMax",
+    HELIX_OP_FPA_FMA: "fpFMA",
+    HELIX_OP_FPA_SQRT: "fpSqrt",
+    HELIX_OP_FPA_ROUND_TO_INTEGRAL: "fpRoundToIntegral",
+    HELIX_OP_FPA_EQ: "fpEQ",
+    HELIX_OP_FPA_LT: "fpLT",
+    HELIX_OP_FPA_GT: "fpGT",
+    HELIX_OP_FPA_LE: "fpLEQ",
+    HELIX_OP_FPA_GE: "fpGEQ",
+    HELIX_OP_FPA_IS_NAN: "fpIsNaN",
+    HELIX_OP_FPA_IS_INF: "fpIsInf",
+    HELIX_OP_FPA_IS_ZERO: "fpIsZero",
+    HELIX_OP_FPA_IS_NORMAL: "fpIsNormal",
+    HELIX_OP_FPA_IS_SUBNORMAL: "fpIsSubnormal",
+    HELIX_OP_FPA_IS_NEGATIVE: "fpIsNegative",
+    HELIX_OP_FPA_IS_POSITIVE: "fpIsPositive",
+    HELIX_OP_FPA_FP: "fpFP",
+    HELIX_OP_FPA_TO_FP: "fpToFP",
+    HELIX_OP_FPA_TO_FP_UNSIGNED: "fpToFPUnsigned",
+    HELIX_OP_FPA_TO_UBV: "fpToUBV",
+    HELIX_OP_FPA_TO_SBV: "fpToSBV",
+    HELIX_OP_FPA_TO_REAL: "fpToReal",
 }
 
 _INFIX_OPS = frozenset(
@@ -265,6 +305,10 @@ class Formatter:
             return "Real"
         if k == HELIX_BV_SORT:
             return f"BitVec({s.size()})"
+        if k == HELIX_FLOATING_POINT_SORT:
+            return f"FPSort({s.ebits()}, {s.sbits()})"
+        if k == HELIX_ROUNDING_MODE_SORT:
+            return "RoundingMode"
         if k == HELIX_ARRAY_SORT:
             return f"Array({self.pp_sort(s.domain())}, {self.pp_sort(s.range())})"
         return s.name()
@@ -283,6 +327,8 @@ class Formatter:
                 return a.as_decimal(self.precision)
             return a.as_string()
         if isinstance(a, _hx.BitVecNumRef):
+            return a.as_string()
+        if isinstance(a, _hx.FPNumRef):
             return a.as_string()
         return a.sexpr()
 
@@ -309,7 +355,7 @@ class Formatter:
         if self.bounded and (depth > self.max_depth or self.visited > self.max_visited):
             return self.ellipses
 
-        if _hx.is_int_value(a) or _hx.is_rational_value(a) or _hx.is_bv_value(a):
+        if _hx.is_int_value(a) or _hx.is_rational_value(a) or _hx.is_bv_value(a) or _hx.is_fp_value(a):
             return self.pp_numeral(a)
 
         if _hx.is_var(a):
