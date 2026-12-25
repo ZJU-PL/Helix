@@ -1108,6 +1108,7 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
     };
 
     auto rewrite_binary_fpeq = [&](Term* a, Term* b) -> Term* {
+        if (a->id() > b->id()) std::swap(a, b);
         FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
         if (get_fp_constant(a, fa) && get_fp_constant(b, fb)) {
             return mk_bool(fa.fp_eq(fb));
@@ -1201,26 +1202,36 @@ Term* rewrite_fp_app(Theory& th, FunctionSymbol* fn, std::span<Term* const> args
     // (fp.add / fp.mul / fp.div rm a b)
     if ((name == smtlib::FP_ADD || name == smtlib::FP_MUL || name == smtlib::FP_DIV)
         && args.size() == 3) {
+        Term* a = args[1];
+        Term* b = args[2];
+        if ((name == smtlib::FP_ADD || name == smtlib::FP_MUL) && a->id() > b->id()) {
+            std::swap(a, b);
+        }
         RoundingMode rm;
         FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero());
-        if (Theory::is_rm_const(args[0], &rm) && get_fp_constant(args[1], fa)
-            && get_fp_constant(args[2], fb)) {
+        if (Theory::is_rm_const(args[0], &rm) && get_fp_constant(a, fa)
+            && get_fp_constant(b, fb)) {
             if (name == smtlib::FP_ADD) return mk_fp_constant(th, fa.fp_add(rm, fb));
             if (name == smtlib::FP_MUL) return mk_fp_constant(th, fa.fp_mul(rm, fb));
             return mk_fp_constant(th, fa.fp_div(rm, fb));
         }
-        return th.term(fn, args);
+        Term* norm_args[3] = {args[0], a, b};
+        return th.term(fn, norm_args);
     }
 
     // (fp.fma rm a b c)
     if (name == smtlib::FP_FMA && args.size() == 4) {
+        Term* a = args[1];
+        Term* b = args[2];
+        if (a->id() > b->id()) std::swap(a, b);
         RoundingMode rm;
         FpValue fa(2, 2, BigInt::zero()), fb(2, 2, BigInt::zero()), fc(2, 2, BigInt::zero());
-        if (Theory::is_rm_const(args[0], &rm) && get_fp_constant(args[1], fa)
-            && get_fp_constant(args[2], fb) && get_fp_constant(args[3], fc)) {
+        if (Theory::is_rm_const(args[0], &rm) && get_fp_constant(a, fa)
+            && get_fp_constant(b, fb) && get_fp_constant(args[3], fc)) {
             return mk_fp_constant(th, fa.fp_fma(rm, fb, fc));
         }
-        return th.term(fn, args);
+        Term* norm_args[4] = {args[0], a, b, args[3]};
+        return th.term(fn, norm_args);
     }
 
     // (fp.sqrt rm a) / (fp.roundToIntegral rm a)

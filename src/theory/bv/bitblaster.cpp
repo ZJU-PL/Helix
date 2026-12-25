@@ -393,28 +393,36 @@ void BitBlaster::bv_udiv_urem(const Bits& a, const Bits& b, Bits& q, Bits& r) {
     size_t w = a.size();
     if (w == 0) { q.clear(); r.clear(); return; }
 
-    // Restoring binary long division (MSB to LSB):
-    // Naturally produces q = all-1s and r = a when b == 0!
-    // Check: when b = 0, every trial subtraction (rem - 0) has borrow=0 (ge=1),
-    // so q[i] = 1 for all i and rem stays equal to a. Exact SMT-LIB 2 semantics!
+    // Bitwuzla-style 2-stage restoring shift/subtract divider:
+    //   Stage 1: compute subtraction carries for rem + (~b) + 1; q[i] = carry[w].
+    //   Stage 2: rem[j] = rem[j] ^ (q[i] & (~b[j] ^ carry[j])) (skipped when q[i] == 0).
+    // Preserves exact SMT-LIB 2 division-by-zero semantics: when b == 0, d[j] == 1 and
+    // carry[j] == 1 for all j, so q = all-1s and rem stays equal to a.
+    Bits d(w);
+    for (size_t j = 0; j < w; ++j) d[j] = mgr_.mk_not(b[j]);
+
     q.assign(w, AIG_FALSE);
     Bits rem(w, AIG_FALSE);
-    for (int32_t i = static_cast<int32_t>(w) - 1; i >= 0; --i) {
+    std::vector<AigLit> carry(w + 1);
+
+    for (size_t step = 0; step < w; ++step) {
+        size_t i = w - 1 - step;
         // Shift rem left by 1 and bring down a[i]
         for (size_t j = w - 1; j >= 1; --j) rem[j] = rem[j - 1];
         rem[0] = a[i];
 
-        // Compute diff = rem - b with carry-out (ge = carry_out = (rem >= b))
-        Bits diff(w, AIG_FALSE);
-        AigLit carry = AIG_TRUE;
+        carry[0] = AIG_TRUE;
         for (size_t j = 0; j < w; ++j) {
-            AigLit nb = mgr_.mk_not(b[j]);
-            diff[j] = full_adder_sum(rem[j], nb, carry);
-            carry = full_adder_carry(rem[j], nb, carry);
+            carry[j + 1] = full_adder_carry(rem[j], d[j], carry[j]);
         }
-        q[i] = carry;
+        AigLit qi = carry[w];
+        q[i] = qi;
+
+        if (qi == AIG_FALSE) continue;
         for (size_t j = 0; j < w; ++j) {
-            rem[j] = mgr_.mk_ite(carry, diff[j], rem[j]);
+            AigLit x = mgr_.mk_xor(d[j], carry[j]);
+            AigLit sel = mgr_.mk_and(x, qi);
+            rem[j] = mgr_.mk_xor(sel, rem[j]);
         }
     }
     r = std::move(rem);

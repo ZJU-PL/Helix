@@ -1265,6 +1265,87 @@ void test_fp_omt_model_eval_and_let_define_fun() {
             "define-fun Bool+Real ite, let Bool+ite, let fp.to_real(const fp.add), and arith-cond ite in to_fp");
     }
 
+    // 8f. Deep shared let-DAG expansion, lexical shadowing, FP comm canonicalization, and 2-stage divider
+    {
+        // 35-level shared let DAG (tree size ~4^35) with array store/select + to_fp + fp.lt + ite:
+        // verifies iterative memoized expand_let_env finishes in milliseconds for both UNSAT & SAT.
+        std::ostringstream ss;
+        ss << "(set-logic QF_ABVFP)\n"
+           << "(declare-const arr (Array (_ BitVec 32) (_ BitVec 8)))\n"
+           << "(assert\n"
+           << "  (let ((a0 (store (store (store (store arr (_ bv0 32) (_ bv0 8)) (_ bv1 32) (_ bv0 8)) (_ bv2 32) (_ bv128 8)) (_ bv3 32) (_ bv63 8))))\n"
+           << "  (let ((x0 (_ bv0 32)))\n";
+        for (int i = 1; i <= 35; ++i) {
+            ss << "  (let ((x" << i << " (ite (fp.lt ((_ to_fp 8 24) (concat (select a0 (bvadd x" << (i - 1)
+               << " (_ bv3 32))) (concat (select a0 (bvadd x" << (i - 1) << " (_ bv2 32)))"
+               << " (concat (select a0 (bvadd x" << (i - 1) << " (_ bv1 32))) (select a0 x" << (i - 1) << ")))))"
+               << " ((_ to_fp 8 24) (_ bv1073741824 32))) (_ bv" << (i % 5) << " 32) x" << (i - 1) << ")))\n";
+        }
+        ss << "  (bvult x35 (_ bv10 32))";
+        for (int i = 0; i <= 36; ++i) ss << ")";
+        ss << ")\n(check-sat)\n";
+        chk(trim(run_smt(ss.str())) == "sat", "35-level shared let DAG QF_ABVFP SAT with --check-models");
+
+        std::string unsat_script = ss.str();
+        auto pos = unsat_script.find("(bvult x35 (_ bv10 32))");
+        unsat_script.replace(pos, std::string("(bvult x35 (_ bv10 32))").size(), "(not (bvult x35 (_ bv10 32)))");
+        chk(trim(run_smt(unsat_script)) == "unsat", "35-level shared let DAG QF_ABVFP UNSAT");
+    }
+    {
+        // Lexical shadowing across nested let scopes for FP & BV terms
+        std::string res = run_smt(
+            "(set-logic QF_ABVFP)\n"
+            "(declare-const x Float16)\n"
+            "(assert (let ((a ((_ to_fp 5 11) RNE 1.5)))\n"
+            "          (let ((b a))\n"
+            "            (let ((a ((_ to_fp 5 11) RNE 9.5)))\n"
+            "              (and (= x b) (fp.eq b ((_ to_fp 5 11) RNE 1.5)) (fp.eq a ((_ to_fp 5 11) RNE 9.5)))))))\n"
+            "(check-sat)\n"
+            "(push 1)\n"
+            "(assert (not (fp.eq x ((_ to_fp 5 11) RNE 1.5))))\n"
+            "(check-sat)\n"
+            "(pop 1)\n");
+        chk(res == "sat\nunsat\n", "nested let lexical shadowing in QF_ABVFP");
+    }
+    {
+        // Commutative canonicalization of fp.add / fp.mul / fp.fma (and non-commutativity of fp.min/max on +/-0)
+        std::string res = run_smt(
+            "(set-logic QF_FP)\n"
+            "(declare-const a Float16)\n"
+            "(declare-const b Float16)\n"
+            "(declare-const c Float16)\n"
+            "(declare-const rm RoundingMode)\n"
+            "(assert (or\n"
+            "  (distinct (fp.add rm a b) (fp.add rm b a))\n"
+            "  (distinct (fp.mul rm a b) (fp.mul rm b a))\n"
+            "  (distinct (fp.fma rm a b c) (fp.fma rm b a c))))\n"
+            "(check-sat)\n");
+        chk(trim(res) == "unsat", "fp.add/fp.mul/fp.fma strict SMT-LIB commutativity");
+
+        std::string minmax_noncomm = run_smt(
+            "(set-logic QF_FP)\n"
+            "(assert (distinct (fp.min (_ +zero 5 11) (_ -zero 5 11)) (fp.min (_ -zero 5 11) (_ +zero 5 11))))\n"
+            "(check-sat)\n");
+        chk(trim(minmax_noncomm) == "sat", "fp.min(+0,-0) vs fp.min(-0,+0) must remain independent");
+    }
+    {
+        // Float32 chained fp.div (exercises eager 2-stage 52-bit divider + shared udiv/urem cache)
+        std::string res = run_smt(
+            "(set-logic QF_FP)\n"
+            "(declare-const a Float32)\n"
+            "(declare-const b Float32)\n"
+            "(declare-const c Float32)\n"
+            "(assert (fp.gt a ((_ to_fp 8 24) RNE 1.0)))\n"
+            "(assert (fp.lt a ((_ to_fp 8 24) RNE 10.0)))\n"
+            "(assert (fp.gt b ((_ to_fp 8 24) RNE 1.0)))\n"
+            "(assert (fp.lt b ((_ to_fp 8 24) RNE 4.0)))\n"
+            "(assert (= c (fp.div RNE (fp.div RNE a b) b)))\n"
+            "(assert (fp.gt c ((_ to_fp 8 24) RNE 0.5)))\n"
+            "(assert (fp.lt c ((_ to_fp 8 24) RNE 2.0)))\n"
+            "(check-sat)\n");
+        chk(trim(res) == "sat", "Float32 chained fp.div SAT with --check-models");
+    }
+
     std::cout << "[PASS] test_fp_omt_model_eval_and_let_define_fun\n";
 }
 

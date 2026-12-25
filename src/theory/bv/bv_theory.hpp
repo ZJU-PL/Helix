@@ -191,6 +191,7 @@ private:
     fp::FpWordBlaster word_blaster_;
     std::vector<AigLit> deferred_fp_valid_lits_;
     bool in_model_query_ = false;
+    uint32_t fp_wb_depth_ = 0;
 
     // Incremental assertion stack state
     uint32_t cur_level_ = 0;
@@ -205,6 +206,7 @@ private:
     std::vector<Term*> unsat_assumptions_;
 
     // Caches (for closed terms, i.e., env.empty())
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> expanded_closed_cache_;
     std::unordered_map<Term*, AigLit, TermPtrHash, TermPtrEq> bool_cache_;
     std::unordered_map<Term*, Bits, TermPtrHash, TermPtrEq> bv_cache_;
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> opaque_cache_;

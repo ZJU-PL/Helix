@@ -231,6 +231,7 @@ void BvTheory::reset() {
     word_blaster_.reset();
     deferred_fp_valid_lits_.clear();
     in_model_query_ = false;
+    fp_wb_depth_ = 0;
     cur_level_ = 0;
     level_acts_.clear();
     synced_assertions_.clear();
@@ -241,6 +242,7 @@ void BvTheory::reset() {
     bv_merge_.clear();
     unsat_core_names_.clear();
     unsat_assumptions_.clear();
+    expanded_closed_cache_.clear();
     bool_cache_.clear();
     bv_cache_.clear();
     opaque_cache_.clear();
@@ -488,6 +490,7 @@ AigLit BvTheory::mk_term_eq(Term* a, Term* b, const LetEnv& env) {
         if (sa == sb) return AIG_TRUE;
         Term* eq_bool = word_blaster_.word_blast_eq(sa, sb);
         flush_fp_valid_lemmas();
+        struct DepthGuard { uint32_t& d; explicit DepthGuard(uint32_t& x) noexcept : d(x) { ++d; } ~DepthGuard() { --d; } } fg(fp_wb_depth_);
         preencode_closed_dag(eq_bool);
         LetEnv empty;
         return encode_bool(eq_bool, empty);
@@ -499,35 +502,187 @@ AigLit BvTheory::mk_term_eq(Term* a, Term* b, const LetEnv& env) {
 
 Term* BvTheory::expand_let_env(Term* p, const LetEnv& env) {
     while (p && p->is_annotated()) p = p->as_annot()->subterm();
-    if (!p) return p;
-    std::function<Term*(Term*, const LetEnv&)> sub = [&](Term* x, const LetEnv& cur_env) -> Term* {
-        while (x && x->is_annotated()) x = x->as_annot()->subterm();
-        if (!x || x->is_constant()) return x;
-        if (x->is_variable()) {
-            auto it = cur_env.find(x->as_var());
-            return it != cur_env.end() ? sub(it->second, cur_env) : x;
+    if (!p || p->is_constant()) return p;
+    if (p->is_application() && p->as_app()->num_params() == 0) return p;
+
+    const bool root_closed = env.empty() || p->free_vars().empty();
+    if (root_closed) {
+        if (auto it = expanded_closed_cache_.find(p); it != expanded_closed_cache_.end()) {
+            return it->second;
         }
-        if (x->is_let()) {
-            auto* lt = x->as_let();
-            LetEnv nenv = cur_env;
-            for (size_t i = 0; i < lt->variables().size(); ++i) {
-                nenv[lt->variables()[i]] = sub(lt->values()[i], cur_env);
-            }
-            return sub(lt->subterm(), nenv);
-        }
-        if (!x->is_application()) return x;
-        auto* xa = x->as_app();
-        std::vector<Term*> nps;
-        nps.reserve(xa->num_params());
-        bool ch = false;
-        for (Term* xp : xa->parameters()) {
-            Term* np = sub(xp, cur_env);
-            if (np != xp) ch = true;
-            nps.push_back(np);
-        }
-        return ch ? th_.term(xa->function(), nps) : x;
+    }
+
+    // Iterative DAG expansion with strict SMT-LIB lexical scoping, persistent closed-term
+    // memoization across calls (O(|DAG|) amortized), and per-scope memoization for open terms.
+    enum class Phase : uint8_t { Enter, AppExit, LetBind, LetExit };
+    struct Frame {
+        Term* t;
+        Phase phase;
+        bool outer_closed;
     };
-    return sub(p, env);
+    std::vector<Frame> st;
+    std::vector<Term*> rstack;
+    std::vector<uint8_t> dstack; // 1 if result depended on an enclosing active binding
+    std::unordered_map<TermVariable*, std::vector<Term*>> let_bindings;
+    std::vector<std::vector<TermVariable*>> scope_vars;
+    std::vector<uint32_t> env_stack;
+    std::unordered_map<Term*, std::pair<uint32_t, Term*>, TermPtrHash, TermPtrEq> let_cache;
+    uint32_t cur_env_id = 0;
+    uint32_t next_env_id = 0;
+    size_t active_bindings = 0;
+
+    if (!env.empty()) {
+        cur_env_id = ++next_env_id;
+        for (const auto& [v, val] : env) {
+            let_bindings[v].push_back(val);
+            ++active_bindings;
+        }
+    }
+
+    st.push_back({p, Phase::Enter, active_bindings == 0});
+    while (!st.empty()) {
+        check_timeout();
+        Frame fr = st.back();
+        st.pop_back();
+        Term* t = fr.t;
+
+        if (fr.phase == Phase::Enter) {
+            while (t && t->is_annotated()) t = t->as_annot()->subterm();
+            if (!t || t->is_constant()) {
+                rstack.push_back(t);
+                dstack.push_back(0);
+                continue;
+            }
+            if (t->is_variable()) {
+                auto it = let_bindings.find(t->as_var());
+                if (it != let_bindings.end() && !it->second.empty()) {
+                    rstack.push_back(it->second.back());
+                    dstack.push_back(1);
+                } else {
+                    rstack.push_back(t);
+                    dstack.push_back(0);
+                }
+                continue;
+            }
+            if (t->is_application() && t->as_app()->num_params() == 0) {
+                rstack.push_back(t);
+                dstack.push_back(0);
+                continue;
+            }
+            if (active_bindings == 0) {
+                if (auto cit = expanded_closed_cache_.find(t); cit != expanded_closed_cache_.end()) {
+                    rstack.push_back(cit->second);
+                    dstack.push_back(0);
+                    continue;
+                }
+            } else {
+                if (auto lit = let_cache.find(t); lit != let_cache.end() && lit->second.first == cur_env_id) {
+                    rstack.push_back(lit->second.second);
+                    dstack.push_back(1);
+                    continue;
+                }
+                if (t->free_vars().empty()) {
+                    if (auto cit = expanded_closed_cache_.find(t); cit != expanded_closed_cache_.end()) {
+                        rstack.push_back(cit->second);
+                        dstack.push_back(0);
+                        continue;
+                    }
+                }
+            }
+            if (t->is_let()) {
+                auto* lt = t->as_let();
+                bool outer_closed = t->free_vars().empty();
+                st.push_back({t, Phase::LetBind, outer_closed});
+                const auto& vals = lt->values();
+                for (size_t i = vals.size(); i > 0; --i) {
+                    st.push_back({vals[i - 1], Phase::Enter, false});
+                }
+                continue;
+            }
+            if (!t->is_application()) {
+                if (t->free_vars().empty()) {
+                    expanded_closed_cache_[t] = t;
+                }
+                rstack.push_back(t);
+                dstack.push_back(0);
+                continue;
+            }
+            auto* app = t->as_app();
+            size_t n = app->num_params();
+            st.push_back({t, Phase::AppExit, false});
+            for (size_t i = n; i > 0; --i) {
+                st.push_back({app->param(i - 1), Phase::Enter, false});
+            }
+        } else if (fr.phase == Phase::LetBind) {
+            auto* lt = t->as_let();
+            size_t n = lt->variables().size();
+            size_t base = rstack.size() - n;
+            scope_vars.emplace_back();
+            scope_vars.back().reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                TermVariable* v = lt->variables()[i];
+                let_bindings[v].push_back(rstack[base + i]);
+                scope_vars.back().push_back(v);
+                ++active_bindings;
+            }
+            env_stack.push_back(cur_env_id);
+            cur_env_id = ++next_env_id;
+            rstack.resize(base);
+            dstack.resize(base);
+            st.push_back({t, Phase::LetExit, fr.outer_closed});
+            st.push_back({lt->subterm(), Phase::Enter, false});
+        } else if (fr.phase == Phase::LetExit) {
+            auto& vars = scope_vars.back();
+            for (auto it = vars.rbegin(); it != vars.rend(); ++it) {
+                auto bit = let_bindings.find(*it);
+                if (bit != let_bindings.end()) {
+                    bit->second.pop_back();
+                    if (bit->second.empty()) let_bindings.erase(bit);
+                }
+                --active_bindings;
+            }
+            scope_vars.pop_back();
+            cur_env_id = env_stack.back();
+            env_stack.pop_back();
+            Term* res = rstack.back();
+            if (fr.outer_closed) {
+                expanded_closed_cache_[t] = res;
+                if (res && res != t && res->free_vars().empty()) {
+                    expanded_closed_cache_[res] = res;
+                }
+                dstack.back() = 0;
+            } else {
+                let_cache[t] = {cur_env_id, res};
+                dstack.back() = 1;
+            }
+        } else { // Phase::AppExit
+            auto* app = t->as_app();
+            size_t n = app->num_params();
+            size_t base = rstack.size() - n;
+            bool changed = false;
+            uint8_t any_dep = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (rstack[base + i] != app->param(i)) changed = true;
+                any_dep |= dstack[base + i];
+            }
+            Term* res = changed
+                ? th_.term(app->function(), std::span<Term* const>(rstack.data() + base, n))
+                : t;
+            rstack.resize(base);
+            dstack.resize(base);
+            if (!any_dep && t->free_vars().empty()) {
+                expanded_closed_cache_[t] = res;
+                if (res != t && res->free_vars().empty()) {
+                    expanded_closed_cache_[res] = res;
+                }
+            } else if (active_bindings > 0) {
+                let_cache[t] = {cur_env_id, res};
+            }
+            rstack.push_back(res);
+            dstack.push_back(any_dep);
+        }
+    }
+    return rstack.back();
 }
 
 void BvTheory::preencode_closed_dag(Term* root) {
@@ -588,6 +743,7 @@ void BvTheory::preencode_closed_dag(Term* root) {
 void BvTheory::flush_fp_valid_lemmas() {
     auto lemmas = word_blaster_.drain_pending_valid_lemmas();
     if (lemmas.empty()) return;
+    struct DepthGuard { uint32_t& d; explicit DepthGuard(uint32_t& x) noexcept : d(x) { ++d; } ~DepthGuard() { --d; } } fg(fp_wb_depth_);
     LetEnv empty;
     for (Term* lem : lemmas) {
         preencode_closed_dag(lem);
@@ -613,6 +769,7 @@ void BvTheory::encode_fp_term(Term* t, const LetEnv& env) {
     Term* st = expand_let_env(t, env);
     const auto& u = word_blaster_.word_blast_fp(st);
     flush_fp_valid_lemmas();
+    struct DepthGuard { uint32_t& d; explicit DepthGuard(uint32_t& x) noexcept : d(x) { ++d; } ~DepthGuard() { --d; } } fg(fp_wb_depth_);
     LetEnv empty;
     for (Term* f : {u.nan, u.inf, u.zero, u.sign, u.exp, u.sig}) {
         preencode_closed_dag(f);
@@ -624,6 +781,7 @@ void BvTheory::encode_rm_term(Term* t, const LetEnv& env) {
     Term* st = expand_let_env(t, env);
     Term* rbv = word_blaster_.word_blast_rm(st);
     flush_fp_valid_lemmas();
+    struct DepthGuard { uint32_t& d; explicit DepthGuard(uint32_t& x) noexcept : d(x) { ++d; } ~DepthGuard() { --d; } } fg(fp_wb_depth_);
     preencode_closed_dag(rbv);
     LetEnv empty;
     (void)encode_bv(rbv, empty);
@@ -805,12 +963,8 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         return t;
     }
     if (t->is_let()) {
-        auto* lt = t->as_let();
-        LetEnv nenv = env;
-        for (size_t i = 0; i < lt->variables().size(); ++i) {
-            nenv[lt->variables()[i]] = lt->values()[i];
-        }
-        Term* res = canonicalize_opaque(lt->subterm(), nenv);
+        Term* unlet = expand_let_env(t, env);
+        Term* res = canonicalize_opaque(unlet, LetEnv{});
         if (closed) cache_opaque(t, res);
         return res;
     }
@@ -830,30 +984,7 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         return t;
     }
     auto sub_if_env = [&](Term* p) -> Term* {
-        if (env.empty() || p->free_vars().empty()) return p;
-        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> sub_memo;
-        std::function<Term*(Term*)> sub = [&](Term* x) -> Term* {
-            while (x->is_annotated()) x = x->as_annot()->subterm();
-            if (x->is_variable()) {
-                auto it = env.find(x->as_var());
-                return (it != env.end()) ? sub(it->second) : x;
-            }
-            if (!x->is_application() || x->free_vars().empty()) return x;
-            if (auto sit = sub_memo.find(x); sit != sub_memo.end()) return sit->second;
-            auto* xa = x->as_app();
-            std::vector<Term*> nps;
-            bool ch = false;
-            nps.reserve(xa->num_params());
-            for (Term* xp : xa->parameters()) {
-                Term* np = sub(xp);
-                if (np != xp) ch = true;
-                nps.push_back(np);
-            }
-            Term* r = ch ? th_.term(xa->function(), nps) : x;
-            sub_memo.emplace(x, r);
-            return r;
-        };
-        return sub(p);
+        return expand_let_env(p, env);
     };
     auto resolve_arg = [&](Term* p) -> Term* {
         Sort* ps = p->sort()->real_sort();
@@ -1015,10 +1146,10 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
         return v;
     }
     if (t->is_let()) {
-        auto* lt = t->as_let();
-        LetEnv nenv = env;
-        for (size_t i = 0; i < lt->variables().size(); ++i) nenv[lt->variables()[i]] = lt->values()[i];
-        return encode_bool(lt->subterm(), nenv);
+        Term* unlet = expand_let_env(t, env);
+        AigLit res = encode_bool(unlet, LetEnv{});
+        if (closed) cache_bool(t, res);
+        return res;
     }
     if (!t->is_application()) {
         AigLit v = aig_->mk_var();
@@ -1033,16 +1164,7 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
     AigLit res = AIG_NULL;
 
     auto sub_if_env = [&](Term* p) -> Term* {
-        if (env.empty()) return p;
-        std::function<Term*(Term*)> sub = [&](Term* x) -> Term* {
-            while (x->is_annotated()) x = x->as_annot()->subterm();
-            if (x->is_variable()) { auto it = env.find(x->as_var()); return it != env.end() ? sub(it->second) : x; }
-            if (!x->is_application()) return x;
-            auto* xa = x->as_app(); std::vector<Term*> nps; bool ch = false;
-            for (Term* xp : xa->parameters()) { Term* np = sub(xp); if (np != xp) ch = true; nps.push_back(np); }
-            return ch ? th_.term(xa->function(), nps) : x;
-        };
-        return sub(p);
+        return expand_let_env(p, env);
     };
 
     if (fn->is_uninterpreted()) {
@@ -1208,6 +1330,7 @@ AigLit BvTheory::encode_bool(Term* t, const LetEnv& env) {
         Term* st = expand_let_env(t, env);
         Term* wb = word_blaster_.word_blast_bool(st);
         flush_fp_valid_lemmas();
+        struct DepthGuard { uint32_t& d; explicit DepthGuard(uint32_t& x) noexcept : d(x) { ++d; } ~DepthGuard() { --d; } } fg(fp_wb_depth_);
         preencode_closed_dag(wb);
         res = encode_bool(wb, LetEnv{});
     } else {
@@ -1236,10 +1359,10 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
         return v;
     }
     if (t->is_let()) {
-        auto* lt = t->as_let();
-        LetEnv nenv = env;
-        for (size_t i = 0; i < lt->variables().size(); ++i) nenv[lt->variables()[i]] = lt->values()[i];
-        return encode_bv(lt->subterm(), nenv);
+        Term* unlet = expand_let_env(t, env);
+        Bits res = encode_bv(unlet, LetEnv{});
+        if (closed) cache_bv(t, res);
+        return res;
     }
     if (!t->is_application()) {
         Bits v = bb_->bv_var(w);
@@ -1254,16 +1377,7 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
     Bits res;
 
     auto sub_if_env = [&](Term* p) -> Term* {
-        if (env.empty()) return p;
-        std::function<Term*(Term*)> sub = [&](Term* x) -> Term* {
-            while (x->is_annotated()) x = x->as_annot()->subterm();
-            if (x->is_variable()) { auto it = env.find(x->as_var()); return it != env.end() ? sub(it->second) : x; }
-            if (!x->is_application()) return x;
-            auto* xa = x->as_app(); std::vector<Term*> nps; bool ch = false;
-            for (Term* xp : xa->parameters()) { Term* np = sub(xp); if (np != xp) ch = true; nps.push_back(np); }
-            return ch ? th_.term(xa->function(), nps) : x;
-        };
-        return sub(p);
+        return expand_let_env(p, env);
     };
 
     if (fn->is_uninterpreted()) {
@@ -1330,16 +1444,40 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
     }
     else if (name == smtlib::BVSUB && ps.size() == 2) res = bb_->bv_sub(encode_bv(ps[0], env), encode_bv(ps[1], env));
     else if (name == smtlib::BVMUL) {
+        auto should_eager_mul = [&](const Bits& a, const Bits& b) noexcept -> bool {
+            if (w < 33 || (fp_wb_depth_ > 0 && w <= 128)) return true;
+            // Count active partial products (a[j] != 0 && b[i] != 0 && i + j < w).
+            // Full 32-bit multiply has 528; zero-extended 24x24->48 has 576.
+            size_t pp = 0;
+            for (size_t i = 0; i < w; ++i) {
+                if (b[i] == AIG_FALSE) continue;
+                for (size_t j = 0; i + j < w; ++j) {
+                    if (a[j] != AIG_FALSE && ++pp > 640) return false;
+                }
+            }
+            return true;
+        };
         res = encode_bv(ps[0], env);
         for (size_t i = 1; i < ps.size(); ++i) {
             Bits rhs = encode_bv(ps[i], env);
-            if (w >= 33) res = encode_lazy_bv_op(LazyBvOp::MUL, w, std::move(res), std::move(rhs));
-            else res = bb_->bv_mul(res, rhs);
+            if (should_eager_mul(res, rhs)) {
+                res = (res == rhs) ? bb_->bv_mul_square(res) : bb_->bv_mul(res, rhs);
+            } else {
+                res = encode_lazy_bv_op(LazyBvOp::MUL, w, std::move(res), std::move(rhs));
+            }
         }
     } else if ((name == smtlib::BVUDIV || name == smtlib::BVUREM) && ps.size() == 2) {
-        if (w >= 33) {
-            Bits a = encode_bv(ps[0], env);
-            Bits b = encode_bv(ps[1], env);
+        Bits a = encode_bv(ps[0], env);
+        Bits b = encode_bv(ps[1], env);
+        auto should_eager_udiv = [&]() noexcept -> bool {
+            if (w < 33 || (fp_wb_depth_ > 0 && w <= 128)) return true;
+            size_t nw = w;
+            while (nw > 0 && a[nw - 1] == AIG_FALSE) --nw;
+            size_t dw = w;
+            while (dw > 0 && b[dw - 1] == AIG_FALSE) --dw;
+            return nw <= 32 && dw <= 32;
+        };
+        if (!should_eager_udiv()) {
             res = encode_lazy_bv_op(name == smtlib::BVUDIV ? LazyBvOp::UDIV : LazyBvOp::UREM,
                                     w, std::move(a), std::move(b));
         } else {
@@ -1348,13 +1486,13 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
                     TermPairKey key{ps[0], ps[1]};
                     if (auto it = udiv_rem_cache_.find(key); it != udiv_rem_cache_.end()) return it->second;
                     Bits q, r;
-                    bb_->bv_udiv_urem(encode_bv(ps[0], env), encode_bv(ps[1], env), q, r);
+                    bb_->bv_udiv_urem(a, b, q, r);
                     auto [it2, ins2] = udiv_rem_cache_.emplace(key, std::make_pair(std::move(q), std::move(r)));
                     if (ins2 && has_scoped_bv_merge()) udiv_rem_undo_.push_back(key);
                     return it2->second;
                 }
                 Bits q, r;
-                bb_->bv_udiv_urem(encode_bv(ps[0], env), encode_bv(ps[1], env), q, r);
+                bb_->bv_udiv_urem(a, b, q, r);
                 return {std::move(q), std::move(r)};
             };
             auto [q, r] = get_udiv_rem();
@@ -1464,6 +1602,7 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
         Term* st = expand_let_env(t, env);
         Term* wb = word_blaster_.word_blast_bv(st);
         flush_fp_valid_lemmas();
+        struct DepthGuard { uint32_t& d; explicit DepthGuard(uint32_t& x) noexcept : d(x) { ++d; } ~DepthGuard() { --d; } } fg(fp_wb_depth_);
         preencode_closed_dag(wb);
         res = encode_bv(wb, LetEnv{});
     } else if (name == smtlib::SELECT && ps.size() == 2) {
@@ -1509,6 +1648,7 @@ AigLit BvTheory::mk_term_eq_encoded(Term* a, Term* b) {
     if (rs->is_fp_sort() || rs->is_rm_sort()) {
         Term* eq_bool = word_blaster_.word_blast_eq(a, b);
         flush_fp_valid_lemmas();
+        struct DepthGuard { uint32_t& d; explicit DepthGuard(uint32_t& x) noexcept : d(x) { ++d; } ~DepthGuard() { --d; } } fg(fp_wb_depth_);
         preencode_closed_dag(eq_bool);
         return encode_bool(eq_bool, empty);
     }
@@ -4439,7 +4579,7 @@ Term* BvTheory::eval_term_rec(Term* t, const LetEnv& env) {
     while (t->is_annotated()) t = t->as_annot()->subterm();
     if (t == th_.true_term() || t == th_.false_term() || t->is_constant()) return t;
     const bool is_zero_app = t->is_application() && t->as_app()->num_params() == 0;
-    const bool can_memo = env.empty() || is_zero_app || (env.size() <= 64 && t->free_vars().empty());
+    const bool can_memo = env.empty() || is_zero_app || t->free_vars().empty();
     if (can_memo) {
         if (auto mit = eval_memo_.find(t); mit != eval_memo_.end()) return mit->second;
     }
@@ -4472,7 +4612,7 @@ Term* BvTheory::eval_term_rec_uncached(Term* t, const LetEnv& env) {
         return eval_term_rec(lt->subterm(), nenv);
     }
     const bool is_zero_app = t->is_application() && t->as_app()->num_params() == 0;
-    if (env.empty() || is_zero_app || (env.size() <= 64 && t->free_vars().empty())) {
+    if (env.empty() || is_zero_app || t->free_vars().empty()) {
         if (auto sit = subst_map_.find(t); sit != subst_map_.end()) {
             Term* cur = sit->second;
             int guard = 0;
