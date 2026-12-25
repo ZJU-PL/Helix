@@ -1,4 +1,5 @@
 #include "theory/bv/bv_quant.hpp"
+#include "convert/lambda_lift.hpp"
 #include "logic/bigint.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
@@ -301,6 +302,9 @@ void BvQuantSolver::reset() {
     skolem_tried_count_.clear();
     pat_tried_.clear();
     alpha_var_pool_.clear();
+    lam_aliases_.clear();
+    fp_ieee_bv_map_.clear();
+    pending_fp_bv_axioms_.clear();
     fresh_ctr_ = 0;
 }
 
@@ -309,7 +313,7 @@ bool BvQuantSolver::can_handle(const Theory& th,
                                std::span<Term* const> assumptions) {
     if (!th.logic().is_bit_vector() && !th.logic().is_floating_point()) return false;
     auto scan = fp::scan_pure_bv_fp(assertions, assumptions,
-                                    /*allow_quant=*/true, /*allow_lambda=*/false);
+                                    /*allow_quant=*/true, /*allow_lambda=*/true);
     return scan.supported && scan.saw_quant;
 }
 
@@ -759,6 +763,55 @@ Term* BvQuantSolver::miniscope_forall(const std::vector<TermVariable*>& vars, Te
     return th_.quantified_formula(QuantifiedFormula::FORALL, used, body);
 }
 
+Term* BvQuantSolver::get_or_create_fp_ieee_bv(Term* fp_term) {
+    if (auto it = fp_ieee_bv_map_.find(fp_term); it != fp_ieee_bv_map_.end()) {
+        return it->second;
+    }
+    Sort* rs = fp_term->sort()->real_sort();
+    uint32_t eb = rs->fp_exp_width();
+    uint32_t sb = rs->fp_sig_width();
+    uint32_t w = eb + sb;
+    if (fp_term->is_constant()) {
+        Term* bv_c = th_.bitvec_const(fp_term->as_const()->as_bigint(), w);
+        fp_ieee_bv_map_.emplace(fp_term, bv_c);
+        return bv_c;
+    }
+    Sort* bv_s = th_.get_bitvec_sort(w);
+    FunctionSymbol* fn = th_.get_or_create_fresh_aux_fun(
+        "@bqfpbv_" + std::to_string(fresh_ctr_++), {}, bv_s);
+    Term* bv_x = th_.term(fn);
+    fp_ieee_bv_map_.emplace(fp_term, bv_x);
+
+    // Conservative definitional extension:
+    //   (=> (not (fp.isNaN X)) (= ((_ to_fp eb sb) bv_X) X))
+    // Every non-NaN FP value has a unique IEEE bit-vector representation, so this
+    // preserves SAT/UNSAT identically across all polarities.
+    std::string ebs = std::to_string(eb);
+    std::string sbs = std::to_string(sb);
+    std::string_view idx[2] = {ebs, sbs};
+    Term* bv_arg[1] = {bv_x};
+    Term* to_fp_bv = th_.term(smtlib::TO_FP, idx, nullptr, bv_arg);
+    Term* fp_arg[1] = {fp_term};
+    Term* is_nan = th_.term(smtlib::FP_IS_NAN, fp_arg);
+    Term* ax = th_.mk_or(is_nan, th_.mk_eq(to_fp_bv, fp_term));
+    pending_fp_bv_axioms_.push_back(ax);
+    return bv_x;
+}
+
+void BvQuantSolver::drain_fp_bv_axioms() {
+    while (!pending_fp_bv_axioms_.empty()) {
+        std::vector<Term*> batch;
+        batch.swap(pending_fp_bv_axioms_);
+        for (Term* ax : batch) {
+            if (emitted_lemmas_.insert(ax).second) {
+                lemmas_.push_back(ax);
+                source_lemmas_.push_back(ax);
+                lemma_names_.emplace_back();
+            }
+        }
+    }
+}
+
 Term* BvQuantSolver::preprocess_quant(Term* root, bool allow_func_skolem) {
     // Polarity-aware recursive preprocessor:
     //   - Converts `exists vars B` -> `(not (forall vars (not B)))`
@@ -768,6 +821,7 @@ Term* BvQuantSolver::preprocess_quant(Term* root, bool allow_func_skolem) {
     //   - Applies connected-component miniscoping (`and` / `ite` / `or`)
     std::vector<TermVariable*> outer_foralls;
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> closed_memo[3]; // indexed by pol + 1
+    int fp_split_budget = 16;
 
     std::function<Term*(Term*, int)> go = [&](Term* t, int pol) -> Term* {
         if (term_req_ && term_req_->is_termination_requested()) throw BvTimeout{};
@@ -1287,6 +1341,145 @@ Term* BvQuantSolver::preprocess_quant(Term* root, bool allow_func_skolem) {
                     }
                     cur_vars = std::move(next_vars);
                     pbody = push_negations(rewriter_.rewrite(pbody, {}, term_req_));
+                }
+            }
+
+            // Exact NaN-aware lowering of `(= X ((_ to_fp eb sb) U))` inside quantifier bodies
+            // when `X` is a closed FP term and `U` is a BV expression mentioning `cur_vars`:
+            //   (= X ((_ to_fp eb sb) U)) <=>
+            //     (ite (fp.isNaN X) (and (= exp(U) all1) (distinct sig(U) 0)) (= U bv_X))
+            // Splits a top-level negated `ite` disjunct into 2 conjunctive quantifiers so the
+            // non-NaN branch immediately triggers pure-BV DER `U = bv_X` while the NaN branch
+            // becomes pure BV (zero FP ops inside the quantifier!).
+            if (!cur_vars.empty()) {
+                std::unordered_set<TermVariable*> cur_vset(cur_vars.begin(), cur_vars.end());
+                auto match_to_fp_bv = [](Term* t, Term*& out_bv) -> bool {
+                    if (!t || !t->is_application()) return false;
+                    auto* a = t->as_app();
+                    if (a->function()->is_intern() && a->function()->name() == smtlib::TO_FP &&
+                        a->num_params() == 1 && a->param(0)->sort()->real_sort()->is_bitvec_sort()) {
+                        out_bv = a->param(0);
+                        return true;
+                    }
+                    return false;
+                };
+                bool fp_lowered = false;
+                Term* lowered = transform_term(th_, pbody, [&](Term* u) -> Term* {
+                    if (!u || !u->is_application()) return u;
+                    auto* a = u->as_app();
+                    if (a->function()->name() != smtlib::EQUALS || a->num_params() != 2) return u;
+                    Term* lhs = a->param(0);
+                    Term* rhs = a->param(1);
+                    if (!lhs->sort()->real_sort()->is_fp_sort()) return u;
+                    Term* fp_x = nullptr;
+                    Term* bv_u = nullptr;
+                    if (lhs->free_vars().empty() && match_to_fp_bv(rhs, bv_u) &&
+                        !collect_target_vars(bv_u, cur_vset).empty()) {
+                        fp_x = lhs;
+                    } else if (rhs->free_vars().empty() && match_to_fp_bv(lhs, bv_u) &&
+                               !collect_target_vars(bv_u, cur_vset).empty()) {
+                        fp_x = rhs;
+                    } else {
+                        return u;
+                    }
+                    Sort* frs = fp_x->sort()->real_sort();
+                    uint32_t eb = frs->fp_exp_width();
+                    uint32_t sb = frs->fp_sig_width();
+                    uint32_t w = eb + sb;
+                    if (bv_u->sort()->bitvec_width() != w || eb < 2 || sb < 2) return u;
+                    std::string e_hi = std::to_string(w - 2);
+                    std::string e_lo = std::to_string(sb - 1);
+                    std::string_view e_idx[2] = {e_hi, e_lo};
+                    std::string s_hi = std::to_string(sb - 2);
+                    std::string s_lo = "0";
+                    std::string_view s_idx[2] = {s_hi, s_lo};
+                    Term* all1_eb = th_.bitvec_const(BigInt::pow2(eb) - BigInt(1), eb);
+                    Term* zero_sig = th_.bitvec_const(BigInt(0), sb - 1);
+                    auto mk_bv_is_nan = [&](Term* bv) -> Term* {
+                        Term* arg[1] = {bv};
+                        Term* exp_b = th_.term(smtlib::EXTRACT, e_idx, nullptr, arg);
+                        Term* sig_b = th_.term(smtlib::EXTRACT, s_idx, nullptr, arg);
+                        return th_.mk_and(th_.mk_eq(exp_b, all1_eb),
+                                          th_.mk_not(th_.mk_eq(sig_b, zero_sig)));
+                    };
+                    Term* bv_x = nullptr;
+                    Term* is_nan = nullptr;
+                    Term* fp_x_bv = nullptr;
+                    if (match_to_fp_bv(fp_x, fp_x_bv) && fp_x_bv->sort()->bitvec_width() == w) {
+                        bv_x = fp_x_bv;
+                        is_nan = mk_bv_is_nan(fp_x_bv);
+                    } else {
+                        bv_x = get_or_create_fp_ieee_bv(fp_x);
+                        Term* fp_arg[1] = {fp_x};
+                        is_nan = th_.term(smtlib::FP_IS_NAN, fp_arg);
+                    }
+                    Term* nan_cond = mk_bv_is_nan(bv_u);
+                    fp_lowered = true;
+                    return th_.mk_ite(is_nan, nan_cond, th_.mk_eq(bv_u, bv_x));
+                }, [&]() { return term_req_ && term_req_->is_termination_requested(); });
+                if (fp_lowered && lowered) {
+                    pbody = push_negations(rewriter_.rewrite(lowered, {}, term_req_));
+                    // If `pbody` has a top-level disjunct `(ite c A' B')` or `(not (ite c A B))`
+                    // where `c` is closed (e.g. `(fp.isNaN X)`), and this is an actual universal
+                    // quantifier (`body_pol == 1`), split `(or (ite c A' B') Rest)` into
+                    // `(and (forall vars (or (not c) A' Rest)) (forall vars (or c B' Rest)))`
+                    // so the non-NaN branch immediately triggers DER on `B' = (not (= U bv_X))`.
+                    // Do NOT split negative polarity (`body_pol == -1`, existential), as splitting
+                    // `not (forall ...)` into `(or (not Q1) (not Q2))` creates a spurious active
+                    // universal branch.
+                    if (body_pol == 1 && fp_split_budget > 0) {
+                        std::vector<Term*> disjs;
+                        flatten_op(pbody, smtlib::OR, disjs);
+                        int split_di = -1;
+                        Term *sp_c = nullptr, *sp_a = nullptr, *sp_b = nullptr;
+                        for (size_t di = 0; di < disjs.size(); ++di) {
+                            Term* d = disjs[di];
+                            if (d->is_application() && d->as_app()->function()->name() == smtlib::ITE &&
+                                d->as_app()->num_params() == 3 &&
+                                d->as_app()->param(0)->free_vars().empty()) {
+                                sp_c = d->as_app()->param(0);
+                                sp_a = d->as_app()->param(1);
+                                sp_b = d->as_app()->param(2);
+                                split_di = static_cast<int>(di);
+                                break;
+                            }
+                            if (d->is_application() && d->as_app()->function()->name() == smtlib::NOT &&
+                                d->as_app()->num_params() == 1) {
+                                Term* inn = d->as_app()->param(0);
+                                if (inn->is_application() && inn->as_app()->function()->name() == smtlib::ITE &&
+                                    inn->as_app()->num_params() == 3 &&
+                                    inn->as_app()->param(0)->free_vars().empty()) {
+                                    sp_c = inn->as_app()->param(0);
+                                    sp_a = th_.mk_not(inn->as_app()->param(1));
+                                    sp_b = th_.mk_not(inn->as_app()->param(2));
+                                    split_di = static_cast<int>(di);
+                                    break;
+                                }
+                            }
+                        }
+                        if (split_di >= 0) {
+                            --fp_split_budget;
+                            std::vector<Term*> d1, d2;
+                            d1.reserve(disjs.size() + 1);
+                            d2.reserve(disjs.size() + 1);
+                            d1.push_back(th_.mk_not(sp_c));
+                            d1.push_back(sp_a);
+                            d2.push_back(sp_c);
+                            d2.push_back(sp_b);
+                            for (size_t di = 0; di < disjs.size(); ++di) {
+                                if (static_cast<int>(di) == split_di) continue;
+                                d1.push_back(disjs[di]);
+                                d2.push_back(disjs[di]);
+                            }
+                            Term* q1 = th_.quantified_formula(QuantifiedFormula::FORALL, cur_vars, th_.mk_or(d1));
+                            Term* q2 = th_.quantified_formula(QuantifiedFormula::FORALL, cur_vars, th_.mk_or(d2));
+                            Term* r1 = go(q1, body_pol);
+                            Term* r2 = go(q2, body_pol);
+                            Term* comb = th_.mk_and(r1, r2);
+                            if (q->is_exists()) comb = th_.mk_not(comb);
+                            return store_memo(comb);
+                        }
+                    }
                 }
             }
 
@@ -2054,6 +2247,7 @@ bool BvQuantSolver::emit_inst_lemma(size_t qi_idx,
     Term* body = quants_[qi_idx].body;
     Term* inst = substitute_term(th_, body, sm);
     Term* abs_inst = normalize_and_abstract(inst, /*allow_func_skolem=*/true);
+    drain_fp_bv_axioms();
     Term* lem = th_.mk_implies(proxy, abs_inst);
     if (!emitted_lemmas_.insert(lem).second) return false;
     for (Term* c : extra_conds) {
@@ -2596,10 +2790,84 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
     }
     reset();
     try {
-        for (size_t i = 0; i < assertions.size(); ++i) {
-            Term* a = assertions[i];
+        // Optional static alias substitution for top-level `(= a (lambda ...))` definitions
+        // when any assertion/assumption contains a lambda (disabled under track_cores).
+        auto should_cancel = [this]() -> bool {
+            return term_req_ && term_req_->is_termination_requested();
+        };
+        bool any_lam_in = false;
+        for (Term* a : assertions) if (a && term_contains_lambda(a)) { any_lam_in = true; break; }
+        if (!any_lam_in) {
+            for (Term* a : assumptions) if (a && term_contains_lambda(a)) { any_lam_in = true; break; }
+        }
+        std::vector<Term*> pre_asserts(assertions.begin(), assertions.end());
+        std::vector<bool> skip_pre(pre_asserts.size(), false);
+        std::vector<Term*> pre_assumps(assumptions.begin(), assumptions.end());
+        if (any_lam_in && !track_cores) {
+            auto subst_aliases_rec = [&](Term* root) -> Term* {
+                if (!root || lam_aliases_.empty()) return root;
+                return transform_term(th_, root, [&](Term* u) -> Term* {
+                    auto it = lam_aliases_.find(u);
+                    return (it != lam_aliases_.end()) ? it->second : u;
+                }, should_cancel);
+            };
+            for (size_t i = 0; i < pre_asserts.size(); ++i) {
+                if (!pre_asserts[i]) continue;
+                Term* ea = expand_definitions(th_, pre_asserts[i], should_cancel);
+                if (!ea) throw BvTimeout{};
+                pre_asserts[i] = strip_annotations(formula_unlet(ea));
+            }
+            for (int pass = 0; pass < 8; ++pass) {
+                bool ch = false;
+                for (size_t i = 0; i < pre_asserts.size(); ++i) {
+                    if (skip_pre[i] || !pre_asserts[i]) continue;
+                    Term* t = pre_asserts[i];
+                    while (t && t->is_annotated()) t = t->as_annot()->subterm();
+                    if (!t || !t->is_application() ||
+                        t->as_app()->function()->name() != smtlib::EQUALS ||
+                        t->as_app()->num_params() != 2) continue;
+                    Term* a = t->as_app()->param(0);
+                    Term* b = t->as_app()->param(1);
+                    auto is_arr_sym = [&](Term* x) {
+                        return x && x->is_application() && x->as_app()->num_params() == 0 &&
+                               x->as_app()->function()->is_uninterpreted() &&
+                               !x->as_app()->function()->is_defined() && !lam_aliases_.count(x);
+                    };
+                    Term *var = nullptr, *rhs = nullptr;
+                    if (is_arr_sym(a) && term_contains_lambda(b)) { var = a; rhs = b; }
+                    else if (is_arr_sym(b) && term_contains_lambda(a)) { var = b; rhs = a; }
+                    if (var && !BvRewriter::occurs_in_with_subst(var, rhs, lam_aliases_)) {
+                        lam_aliases_.emplace(var, rhs);
+                        skip_pre[i] = true;
+                        ch = true;
+                    }
+                }
+                if (!ch) break;
+                for (size_t i = 0; i < pre_asserts.size(); ++i) {
+                    if (!skip_pre[i] && pre_asserts[i]) {
+                        pre_asserts[i] = subst_aliases_rec(pre_asserts[i]);
+                        if (!pre_asserts[i]) throw BvTimeout{};
+                    }
+                }
+            }
+            if (!lam_aliases_.empty()) {
+                for (size_t i = 0; i < pre_assumps.size(); ++i) {
+                    if (pre_assumps[i]) {
+                        Term* ea = expand_definitions(th_, pre_assumps[i], should_cancel);
+                        if (!ea) throw BvTimeout{};
+                        pre_assumps[i] = subst_aliases_rec(strip_annotations(formula_unlet(ea)));
+                        if (!pre_assumps[i]) throw BvTimeout{};
+                    }
+                }
+            }
+        }
+
+        for (size_t i = 0; i < pre_asserts.size(); ++i) {
+            if (skip_pre[i]) continue;
+            Term* a = pre_asserts[i];
             if (!a) continue;
             Term* norm = normalize_and_abstract(a, /*allow_func_skolem=*/true);
+            if (term_contains_lambda(norm)) return BvResult::UNSUPPORTED;
             std::string nm = (i < assertion_names.size()) ? assertion_names[i] : std::string();
             if (!nm.empty() || emitted_lemmas_.insert(norm).second) {
                 emitted_lemmas_.insert(norm);
@@ -2611,16 +2879,19 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
 
         std::vector<Term*> norm_assumps;
         std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> norm_to_orig_assump;
-        norm_assumps.reserve(assumptions.size());
-        for (Term* a : assumptions) {
+        norm_assumps.reserve(pre_assumps.size());
+        for (size_t i = 0; i < pre_assumps.size(); ++i) {
+            Term* a = pre_assumps[i];
             if (!a) continue;
             Term* norm = normalize_and_abstract(a, /*allow_func_skolem=*/true);
+            if (term_contains_lambda(norm)) return BvResult::UNSUPPORTED;
             norm_assumps.push_back(norm);
-            norm_to_orig_assump[norm].push_back(a);
+            norm_to_orig_assump[norm].push_back(assumptions[i]);
         }
+        drain_fp_bv_axioms();
 
         parent_ = std::make_unique<BvTheory>(th_, logger_, term_req_);
-        const int max_rounds = 256;
+        const int max_rounds = 384;
 
         for (int round = 0; round < max_rounds; ++round) {
             if (term_req_ && term_req_->is_termination_requested()) return BvResult::UNKNOWN;
@@ -2666,6 +2937,7 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                     Term* sk_proxy = quants_[i].proxy;
                     Term* inst = substitute_term(th_, quants_[i].body, sm);
                     Term* abs_inst = normalize_and_abstract(inst, /*allow_func_skolem=*/false);
+                    drain_fp_bv_axioms();
                     std::unordered_set<Term*, TermPtrHash, TermPtrEq> dsyms;
                     collect_user_syms(abs_inst, dsyms, 32);
                     std::vector<Term*> dvec(dsyms.begin(), dsyms.end());
@@ -2802,6 +3074,18 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                 return true;
             };
 
+            // Reusable incremental MBQI child solver for all non-nested foralls without U-tokens
+            // in this round (fixes parent's model equalities at level 0 and passes each forall's
+            // negated body as a per-call assumption, avoiding per-forall solver re-initialization).
+            std::unique_ptr<BvTheory> shared_qf;
+            std::vector<Term*> shared_base_asserts;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> shared_base_seen;
+
+            auto is_partial_fp_op = [](std::string_view fn) noexcept {
+                return fn == smtlib::FP_MIN || fn == smtlib::FP_MAX ||
+                       fn == smtlib::FP_TO_SBV || fn == smtlib::FP_TO_UBV;
+            };
+
             for (size_t qi_idx : active_foralls) {
                 if (term_req_ && term_req_->is_termination_requested()) return BvResult::UNKNOWN;
 
@@ -2836,12 +3120,12 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                     continue;
                 }
 
-                std::vector<Term*> mbqi_asserts;
+                std::vector<Term*> base_model_asserts;
                 std::unordered_map<Sort*, std::vector<Term*>> u_by_sort;
                 for (Term* ut : u_tokens) u_by_sort[ut->sort()->real_sort()].push_back(ut);
                 for (const auto& [s, uts] : u_by_sort) {
                     (void)s;
-                    if (uts.size() >= 2) mbqi_asserts.push_back(th_.mk_distinct(uts));
+                    if (uts.size() >= 2) base_model_asserts.push_back(th_.mk_distinct(uts));
                 }
                 std::unordered_set<Term*> vis;
                 std::vector<Term*> st{body_model};
@@ -2855,8 +3139,13 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                         if (a->num_params() == 0 && a->function()->is_uninterpreted() &&
                             is_bitblasted_sort(t->sort())) {
                             Term* mv = parent_->evaluate(t);
-                            mbqi_asserts.push_back(th_.mk_eq(t, mv));
+                            base_model_asserts.push_back(th_.mk_eq(t, mv));
                         } else {
+                            if (a->function()->is_intern() && is_partial_fp_op(a->function()->name()) &&
+                                t->free_vars().empty()) {
+                                Term* mv = parent_->evaluate(t);
+                                if (mv) base_model_asserts.push_back(th_.mk_eq(t, mv));
+                            }
                             for (Term* p : a->parameters()) st.push_back(p);
                         }
                     }
@@ -2872,14 +3161,15 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                     ic_map[v] = ic;
                 }
                 Term* neg_inst = th_.mk_not(substitute_term(th_, body_model, ic_map));
-                mbqi_asserts.push_back(neg_inst);
 
                 BvResult cres = BvResult::UNKNOWN;
                 std::function<Term*(Term*)> eval_child;
                 std::unique_ptr<BvTheory> child_qf;
                 std::unique_ptr<BvQuantSolver> child_q;
                 if (qi.has_nested_quant) {
-                    if (depth_ < 5) {
+                    if (depth_ < 6) {
+                        std::vector<Term*> mbqi_asserts = std::move(base_model_asserts);
+                        mbqi_asserts.push_back(neg_inst);
                         child_q = std::make_unique<BvQuantSolver>(th_, logger_, term_req_);
                         child_q->depth_ = depth_ + 1;
                         cres = child_q->solve(mbqi_asserts, {}, backend);
@@ -2888,7 +3178,38 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                         mbqi_complete = false;
                         continue;
                     }
+                } else if (u_tokens.empty() && active_foralls.size() >= 2 &&
+                           !qi.has_opaque_bound_var &&
+                           term_dag_size(neg_inst, 256) < 256) {
+                    bool pure_bb_base = true;
+                    for (Term* ba : base_model_asserts) {
+                        if (ba->is_application() && ba->as_app()->num_params() == 2) {
+                            Sort* s0 = ba->as_app()->param(0)->sort()->real_sort();
+                            if (!s0->is_bool_sort() && !s0->is_bitvec_sort() &&
+                                !s0->is_fp_sort() && !s0->is_rm_sort()) {
+                                pure_bb_base = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (pure_bb_base) {
+                        if (!shared_qf) shared_qf = std::make_unique<BvTheory>(th_, logger_, term_req_);
+                        for (Term* ba : base_model_asserts) {
+                            if (shared_base_seen.insert(ba).second) shared_base_asserts.push_back(ba);
+                        }
+                        Term* assump_arr[1] = {neg_inst};
+                        cres = shared_qf->solve(shared_base_asserts, assump_arr, backend);
+                        eval_child = [&](Term* t) { return shared_qf->evaluate(t); };
+                    } else {
+                        std::vector<Term*> mbqi_asserts = std::move(base_model_asserts);
+                        mbqi_asserts.push_back(neg_inst);
+                        child_qf = std::make_unique<BvTheory>(th_, logger_, term_req_);
+                        cres = child_qf->solve(mbqi_asserts, {}, backend);
+                        eval_child = [&](Term* t) { return child_qf->evaluate(t); };
+                    }
                 } else {
+                    std::vector<Term*> mbqi_asserts = std::move(base_model_asserts);
+                    mbqi_asserts.push_back(neg_inst);
                     child_qf = std::make_unique<BvTheory>(th_, logger_, term_req_);
                     cres = child_qf->solve(mbqi_asserts, {}, backend);
                     eval_child = [&](Term* t) { return child_qf->evaluate(t); };
@@ -2947,7 +3268,10 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
                 }
 
                 // 1b) Direct Skolem constant instantiation (@bqsk_*) before derived terms
-                if (!qi.has_nested_quant && round >= 1 && !skolem_consts_.empty()) {
+                //     (skip for nested quantifiers with opaque/many vars so instantiating does not
+                //      multiply inner array/FP quantifiers across rounds).
+                if ((!qi.has_nested_quant || (!qi.has_opaque_bound_var && qi.vars.size() <= 2 && quants_.size() < 8)) &&
+                    round >= 1 && !skolem_consts_.empty()) {
                     if (emit_skolem_const_lemmas(qi_idx, qi, sym_vals)) {
                         this_added = true;
                     }
@@ -3057,6 +3381,13 @@ BvResult BvQuantSolver::solve(std::span<Term* const> assertions,
 
 Term* BvQuantSolver::evaluate(Term* term) {
     if (!parent_) return nullptr;
+    if (!lam_aliases_.empty() && term) {
+        Term* sub = transform_term(th_, term, [&](Term* u) -> Term* {
+            auto it = lam_aliases_.find(u);
+            return (it != lam_aliases_.end()) ? it->second : u;
+        });
+        if (sub) term = sub;
+    }
     return parent_->evaluate(term);
 }
 
@@ -3103,7 +3434,7 @@ bool BvQuantSolver::check_assertions(std::span<Term* const> assertions, std::str
             continue;
         }
         if (has_any_quant(cur)) continue;
-        if (parent_->evaluate(cur) != th_.true_term()) {
+        if (evaluate(cur) != th_.true_term()) {
             out_error = "BV quant model check failed on assertion: " + cur->to_string();
             return false;
         }

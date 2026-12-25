@@ -1,4 +1,5 @@
 #include "theory/bv/bv_theory.hpp"
+#include "convert/lambda_lift.hpp"
 #include "logic/pb_utils.hpp"
 #include "logic/exceptions.hpp"
 #include "logic/smtlib_constants.hpp"
@@ -31,6 +32,38 @@ bool is_opaque_sort(const Sort* s) noexcept {
     const Sort* rs = s->real_sort();
     return !rs->is_bool_sort() && !rs->is_bitvec_sort()
         && !rs->is_fp_sort() && !rs->is_rm_sort();
+}
+
+bool is_supported_array_lambda(const Term* t) {
+    if (!t || !t->is_lambda()) return false;
+    const auto* lm = t->as_lambda();
+    if (lm->variables().size() != 1) return false;
+    if (!t->sort() || !t->sort()->real_sort()->is_array_sort()) return false;
+    if (!t->free_vars().empty()) return false;
+    return !term_contains_lambda(lm->subterm());
+}
+
+bool has_unsupported_lambda(const Term* root) {
+    if (!root) return false;
+    std::unordered_set<const Term*> vis;
+    std::vector<const Term*> st{root};
+    while (!st.empty()) {
+        const Term* cur = st.back();
+        st.pop_back();
+        if (!cur || !vis.insert(cur).second) continue;
+        if (cur->is_lambda()) {
+            if (!is_supported_array_lambda(cur)) return true;
+            continue;
+        }
+        if (cur->is_annotated()) st.push_back(cur->as_annot()->subterm());
+        else if (cur->is_let()) {
+            st.push_back(cur->as_let()->subterm());
+            for (Term* v : cur->as_let()->values()) st.push_back(v);
+        } else if (cur->is_application()) {
+            for (Term* p : cur->as_app()->parameters()) st.push_back(p);
+        }
+    }
+    return false;
 }
 
 uint32_t parse_index_u32(std::string_view s) {
@@ -121,6 +154,9 @@ std::vector<bool> filter_acyclic_substs(
         }
         if (t->is_annotated()) {
             f.kind = 1; f.let_sub = t->as_annot()->subterm(); f.n_children = 1; return f;
+        }
+        if (t->is_lambda()) {
+            f.kind = 1; f.let_sub = t->as_lambda()->subterm(); f.n_children = 1; return f;
         }
         if (t->is_let()) {
             f.kind = 2; f.let_sub = t->as_let()->subterm();
@@ -442,6 +478,24 @@ void BvTheory::pop(uint32_t levels) {
     model_sls_vals_.clear();
     eval_memo_.clear();
     sls_active_ = false;
+    if (!array_solver_.lambdas().empty()) {
+        // Lambda terms and their opaque equality literals are not level-scoped in
+        // BvArraySolver; reset cleanly on pop while preserving cur_level_ so dead
+        // popped-level lambda equalities cannot leak into subsequent checks.
+        uint32_t saved_level = cur_level_;
+        reset();
+        cur_level_ = saved_level;
+        synced_marks_.assign(saved_level, 0);
+        subst_marks_.assign(saved_level, 0);
+        bv_merge_marks_.assign(saved_level, 0);
+        bool_cache_marks_.assign(saved_level, 0);
+        bv_cache_marks_.assign(saved_level, 0);
+        opaque_cache_marks_.assign(saved_level, 0);
+        udiv_rem_marks_.assign(saved_level, 0);
+        sdiv_rem_marks_.assign(saved_level, 0);
+        for (uint32_t i = 0; i < saved_level; ++i) bv_merge_.push();
+        level_acts_.assign(saved_level + 1, 0);
+    }
 }
 
 void BvTheory::register_opaque_term(Term* t) {
@@ -967,6 +1021,16 @@ Term* BvTheory::canonicalize_opaque(Term* t, const LetEnv& env) {
         Term* res = canonicalize_opaque(unlet, LetEnv{});
         if (closed) cache_opaque(t, res);
         return res;
+    }
+    if (t->is_lambda()) {
+        Term* unlet = expand_let_env(t, env);
+        register_opaque_term(unlet);
+        if (is_supported_array_lambda(unlet)) {
+            auto* lm = unlet->as_lambda();
+            array_solver_.register_lambda(unlet, lm->variables()[0], lm->subterm());
+        }
+        if (closed) cache_opaque(t, unlet);
+        return unlet;
     }
     if (!t->is_application()) {
         register_opaque_term(t);
@@ -1660,6 +1724,21 @@ AigLit BvTheory::mk_term_neq_encoded(Term* a, Term* b) {
 }
 
 Term* BvTheory::get_or_create_select_term(Term* arr_t, Term* idx_t) {
+    if (arr_t && arr_t->is_lambda() && arr_t->as_lambda()->variables().size() == 1) {
+        auto* lm = arr_t->as_lambda();
+        std::unordered_map<TermVariable*, Term*> vmap;
+        vmap.emplace(lm->variables()[0], idx_t);
+        Term* sub = substitute_term(th_, lm->subterm(), vmap);
+        Term* rw = rewriter_.rewrite(sub, subst_map_, term_req_);
+        Sort* es = rw->sort()->real_sort();
+        LetEnv empty;
+        if (es->is_bool_sort()) (void)encode_bool(rw, empty);
+        else if (es->is_bitvec_sort()) (void)encode_bv(rw, empty);
+        else if (es->is_fp_sort()) encode_fp_term(rw, empty);
+        else if (es->is_rm_sort()) encode_rm_term(rw, empty);
+        else rw = canonicalize_opaque(rw, empty);
+        return rw;
+    }
     Sort* ars = arr_t->sort()->real_sort();
     Term* st = th_.term(th_.get_select_fun(ars), arr_t, idx_t);
     Sort* es = st->sort()->real_sort();
@@ -1925,6 +2004,20 @@ bool BvTheory::refine_model() {
     };
     ctx.mk_bv_const = [this](const BigInt& v, uint32_t w) { return mk_bv_const(v, w); };
     ctx.mk_finite_val = [this](uint64_t idx, Sort* s) { return make_nth_finite_val(idx, s); };
+    ctx.instantiate_lambda = [this](Term* body, TermVariable* var, Term* idx_t) -> Term* {
+        std::unordered_map<TermVariable*, Term*> vmap;
+        vmap.emplace(var, idx_t);
+        Term* sub = substitute_term(th_, body, vmap);
+        Term* rw = rewriter_.rewrite(sub, subst_map_, term_req_);
+        Sort* es = rw->sort()->real_sort();
+        LetEnv empty;
+        if (es->is_bool_sort()) (void)encode_bool(rw, empty);
+        else if (es->is_bitvec_sort()) (void)encode_bv(rw, empty);
+        else if (es->is_fp_sort()) encode_fp_term(rw, empty);
+        else if (es->is_rm_sort()) encode_rm_term(rw, empty);
+        else rw = canonicalize_opaque(rw, empty);
+        return rw;
+    };
     ctx.eval_term = [this](Term* t) { LetEnv empty; return eval_term_rec(t, empty); };
     ctx.mark_added = [&]() { added = true; };
 
@@ -2864,6 +2957,12 @@ void BvTheory::build_model_tables() {
         if (d > max_arr_depth) max_arr_depth = d;
         consts_by_depth[d].push_back(ci);
     }
+    std::unordered_map<uint32_t, std::vector<size_t>> lambdas_by_depth;
+    for (size_t li = 0; li < array_solver_.lambdas().size(); ++li) {
+        uint32_t d = sort_arr_depth(sort_arr_depth, array_solver_.lambdas()[li].lam_term->sort());
+        if (d > max_arr_depth) max_arr_depth = d;
+        lambdas_by_depth[d].push_back(li);
+    }
     std::unordered_map<uint32_t, std::vector<size_t>> stores_by_depth;
     for (size_t ti = 0; ti < array_solver_.stores().size(); ++ti) {
         uint32_t d = sort_arr_depth(sort_arr_depth, array_solver_.stores()[ti].store_term->sort());
@@ -2931,6 +3030,20 @@ void BvTheory::build_model_tables() {
                 Sort* rs = ce.const_term->sort()->real_sort();
                 Term* c_arr = th_.term(th_.get_const_array_fun(rs), dv);
                 if (rep_exact.emplace(r, c_arr).second) {
+                    exact_q.push_back(r);
+                }
+            }
+        }
+        if (auto lit = lambdas_by_depth.find(d); lit != lambdas_by_depth.end()) {
+            for (size_t li : lit->second) {
+                const auto& le = array_solver_.lambdas()[li];
+                auto id_it = opaque_id_.find(le.lam_term);
+                if (id_it == opaque_id_.end()) continue;
+                uint32_t r = uf_find(id_it->second);
+                Sort* rs = le.lam_term->sort()->real_sort();
+                if (!rep_def.count(r)) rep_def[r] = default_value(rs->args()[1]);
+                Term* lv = eval_term_rec(le.lam_term, empty);
+                if (rep_exact.emplace(r, lv).second) {
                     exact_q.push_back(r);
                 }
             }
@@ -3363,8 +3476,18 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     try {
     // Sync only newly added assertions since the previous solve() (incremental level mode!)
     size_t start_idx = synced_assertions_.size();
+    const size_t saved_subst_undo_sz = subst_undo_.size();
+    const size_t saved_bv_merge_cnt = bv_merge_.merge_count();
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> prev_used_syms;
     const bool allow_global_preproc = !lrat_mode_ && !track_cores && !track_assumptions && cur_level_ == 0 &&
                                       assertion_marks.empty() && start_idx == 0;
+    if (!allow_global_preproc) {
+        prev_used_syms.reserve(declared_consts_.size() + opaque_id_.size() + bv_cache_.size() + bool_cache_.size() + 1);
+        for (Term* d : declared_consts_) prev_used_syms.insert(d);
+        for (const auto& [k, _] : opaque_id_) prev_used_syms.insert(k);
+        for (const auto& [k, _] : bv_cache_) prev_used_syms.insert(k);
+        for (const auto& [k, _] : bool_cache_) prev_used_syms.insert(k);
+    }
     std::vector<Term*> new_rewritten;
     new_rewritten.reserve(assertions.size() > start_idx ? assertions.size() - start_idx : 0);
     for (size_t i = start_idx; i < assertions.size(); ++i) {
@@ -3876,6 +3999,113 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
         }
     }
 
+    // Expand & rewrite assumptions before encoding anything so a surviving non-eliminable
+    // LambdaTerm in either assertions or assumptions can return UNSUPPORTED cleanly.
+    std::vector<std::pair<Term*, Term*>> rewritten_assumps;
+    rewritten_assumps.reserve(assumptions.size());
+    for (Term* a : assumptions) {
+        if (should_cancel()) return BvResult::UNKNOWN;
+        if (!a) continue;
+        Term* ea = expand_definitions(th_, a, should_cancel);
+        if (!ea) return BvResult::UNKNOWN;
+        Term* rw = rewriter_.rewrite(ea, track_cores ? std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>{} : subst_map_, term_req_);
+        rewritten_assumps.emplace_back(a, rw);
+    }
+
+    // In incremental mode, safely elide pure fresh lambda-alias definitions `(= v rhs)` (already
+    // installed in `subst_map_`) when `v` had no prior uses and does not occur in any remaining
+    // active assertion/assumption, so statically-eliminable `(= a (lambda ...))` works across push/pop.
+    if (!track_cores && !allow_global_preproc) {
+        auto subst_has_lambda = [&](Term* t) -> bool {
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
+            std::vector<Term*> st{t};
+            while (!st.empty()) {
+                Term* cur = st.back(); st.pop_back();
+                if (!cur || !vis.insert(cur).second) continue;
+                if (cur->is_lambda()) return true;
+                if (auto sit = subst_map_.find(cur); sit != subst_map_.end()) {
+                    st.push_back(sit->second);
+                    continue;
+                }
+                if (cur->is_annotated()) st.push_back(cur->as_annot()->subterm());
+                else if (cur->is_let()) {
+                    st.push_back(cur->as_let()->subterm());
+                    for (Term* lv : cur->as_let()->values()) st.push_back(lv);
+                } else if (cur->is_application()) {
+                    for (Term* p : cur->as_app()->parameters()) st.push_back(p);
+                }
+            }
+            return false;
+        };
+        bool elided_any = true;
+        while (elided_any) {
+            elided_any = false;
+            for (size_t k = 0; k < new_rewritten.size(); ++k) {
+                if (skip_assert[k] || !is_subst_def[k]) continue;
+                Term* rw = new_rewritten[k];
+                while (rw && rw->is_annotated()) rw = rw->as_annot()->subterm();
+                if (!rw || !rw->is_application() ||
+                    rw->as_app()->function()->name() != smtlib::EQUALS ||
+                    rw->as_app()->num_params() != 2) continue;
+                Term* a = rw->as_app()->param(0);
+                Term* b = rw->as_app()->param(1);
+                Term* var = nullptr;
+                Term* rhs = nullptr;
+                if (subst_map_.count(a) && !prev_used_syms.count(a)) { var = a; rhs = b; }
+                else if (subst_map_.count(b) && !prev_used_syms.count(b)) { var = b; rhs = a; }
+                if (!var || !subst_has_lambda(rhs)) continue;
+                bool used_elsewhere = false;
+                for (size_t j = 0; j < new_rewritten.size(); ++j) {
+                    if (j == k || skip_assert[j]) continue;
+                    if (BvRewriter::occurs_in(var, new_rewritten[j])) { used_elsewhere = true; break; }
+                }
+                if (!used_elsewhere) {
+                    for (Term* imp : preproc_implied) {
+                        if (BvRewriter::occurs_in(var, imp)) { used_elsewhere = true; break; }
+                    }
+                }
+                if (!used_elsewhere) {
+                    for (const auto& [_, ra] : rewritten_assumps) {
+                        if (BvRewriter::occurs_in(var, ra)) { used_elsewhere = true; break; }
+                    }
+                }
+                if (!used_elsewhere) {
+                    skip_assert[k] = true;
+                    elided_any = true;
+                }
+            }
+        }
+    }
+
+    // Soundness guard: BvTheory supports statically-eliminable lambdas plus flat closed
+    // single-variable array lambdas via BvArraySolver (Read-over-Lambda & distinct extensionality).
+    // Any other surviving LambdaTerm (multi-var, open, or nested lambda-in-lambda) rolls back and
+    // returns UNSUPPORTED so HelixSolver can fall back cleanly.
+    {
+        bool leftover_lambda = false;
+        for (size_t k = 0; k < new_rewritten.size() && !leftover_lambda; ++k) {
+            if (!skip_assert[k] && has_unsupported_lambda(new_rewritten[k])) leftover_lambda = true;
+        }
+        for (size_t k = 0; k < preproc_implied.size() && !leftover_lambda; ++k) {
+            if (has_unsupported_lambda(preproc_implied[k])) leftover_lambda = true;
+        }
+        for (const auto& [_, ra] : rewritten_assumps) {
+            if (leftover_lambda) break;
+            if (has_unsupported_lambda(ra)) leftover_lambda = true;
+        }
+        if (leftover_lambda) {
+            while (subst_undo_.size() > saved_subst_undo_sz) {
+                subst_map_.erase(subst_undo_.back());
+                subst_undo_.pop_back();
+            }
+            if (bv_merge_.merge_count() > saved_bv_merge_cnt) {
+                bv_merge_.clear();
+            }
+            rewriter_.clear_cache();
+            return BvResult::UNSUPPORTED;
+        }
+    }
+
     LetEnv empty;
     auto level_of_idx = [&](size_t idx) -> uint32_t {
         uint32_t lvl = 0;
@@ -3918,17 +4148,13 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
 
     // Encode per-call assumptions (never permanently asserted)
     std::vector<std::pair<int32_t, Term*>> call_assumps;
-    call_assumps.reserve(assumptions.size());
-    for (Term* a : assumptions) {
+    call_assumps.reserve(rewritten_assumps.size());
+    for (const auto& [orig_a, rw] : rewritten_assumps) {
         if (should_cancel()) return BvResult::UNKNOWN;
-        if (!a) continue;
-        Term* ea = expand_definitions(th_, a, should_cancel);
-        if (!ea) return BvResult::UNKNOWN;
-        Term* rw = rewriter_.rewrite(ea, track_cores ? std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>{} : subst_map_, term_req_);
         AigLit alit = encode_bool(rw, empty);
         int32_t aa = sat_->new_var();
         enc_->assert_aig(alit, aa);
-        call_assumps.emplace_back(aa, a);
+        call_assumps.emplace_back(aa, orig_a);
     }
 
     // Lightweight IPASIR-UP in-search checker: injects strictly falsified opaque transitivity
@@ -4311,6 +4537,9 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
         }
         enc_->clear_model_cache();
         if (!refine_model()) {
+            if (array_solver_.has_unverified_lambda_eq()) {
+                return BvResult::UNSUPPORTED;
+            }
             build_model_tables();
             if (resolve_model_collisions()) continue;
             return BvResult::SAT;
@@ -4491,8 +4720,9 @@ bool values_equal_ext(Term* a, Term* b) {
     }
     if (ca && cb) {
         if (!values_equal_ext(da, db)) return false;
-    } else if (!values_equal_ext(ba, bb)) {
-        return false;
+    } else if (ba != bb) {
+        if (ba == a && bb == b) return false;
+        if (!values_equal_ext(ba, bb)) return false;
     }
 
     auto find_entry = [](const std::vector<std::pair<Term*, Term*>>& es, Term* idx) -> Term* {
@@ -4562,15 +4792,25 @@ Term* canonicalize_array_store(Theory& th, FunctionSymbol* sto_f, Term* base_val
 } // namespace
 
 Term* BvTheory::eval_array_select(Term* arr_val, Term* idx_val) {
-    while (arr_val->is_application()) {
+    while (arr_val && arr_val->is_annotated()) arr_val = arr_val->as_annot()->subterm();
+    while (arr_val && arr_val->is_application()) {
         auto* app = arr_val->as_app();
         std::string_view fn = app->function()->name();
         if (fn == smtlib::STORE && app->num_params() == 3) {
             if (values_equal_ext(app->param(1), idx_val)) return app->param(2);
             arr_val = app->param(0);
+            while (arr_val && arr_val->is_annotated()) arr_val = arr_val->as_annot()->subterm();
         } else if (fn == smtlib::CONST_SYM && app->num_params() == 1) {
             return app->param(0);
         } else break;
+    }
+    if (arr_val && arr_val->is_lambda()) {
+        auto* lm = arr_val->as_lambda();
+        if (lm->variables().size() == 1) {
+            LetEnv lenv;
+            lenv[lm->variables()[0]] = idx_val;
+            return eval_term_rec(lm->subterm(), lenv);
+        }
     }
     return default_value(arr_val->sort()->real_sort()->args()[1]);
 }
@@ -4610,6 +4850,23 @@ Term* BvTheory::eval_term_rec_uncached(Term* t, const LetEnv& env) {
             nenv[lt->variables()[i]] = eval_term_rec(lv, env);
         }
         return eval_term_rec(lt->subterm(), nenv);
+    }
+    if (t->is_lambda()) {
+        auto* lm = t->as_lambda();
+        LetEnv filtered = env;
+        for (TermVariable* v : lm->variables()) filtered.erase(v);
+        Term* body = filtered.empty() ? lm->subterm() : substitute_term(th_, lm->subterm(), filtered);
+        Term* ev_body = transform_term(th_, body, [&](Term* u) -> Term* {
+            if (!u || u->is_constant() || u->is_variable() || u->is_lambda() || u->is_quantified()) return u;
+            if (!u->free_vars().empty()) return u;
+            if (u->is_application() && u->as_app()->num_params() == 0 &&
+                u->as_app()->function()->is_uninterpreted()) {
+                return eval_term_rec(u, LetEnv{});
+            }
+            return u;
+        });
+        if (ev_body && ev_body != lm->subterm()) return th_.lambda(lm->variables(), ev_body);
+        return t;
     }
     const bool is_zero_app = t->is_application() && t->as_app()->num_params() == 0;
     if (env.empty() || is_zero_app || t->free_vars().empty()) {
@@ -4684,7 +4941,18 @@ Term* BvTheory::eval_term_rec_uncached(Term* t, const LetEnv& env) {
     }
     if (name == smtlib::EQUALS && ps.size() >= 2) {
         Term* first = eval_term_rec(ps[0], env);
-        for (size_t i = 1; i < ps.size(); ++i) { Term* nxt = eval_term_rec(ps[i], env); if (!values_equal_ext(first, nxt)) return th_.false_term(); first = nxt; }
+        for (size_t i = 1; i < ps.size(); ++i) {
+            Term* nxt = eval_term_rec(ps[i], env);
+            if (!values_equal_ext(first, nxt)) {
+                if (first->is_lambda() && nxt->is_lambda() &&
+                    rewriter_.rewrite(first, subst_map_) == rewriter_.rewrite(nxt, subst_map_)) {
+                    first = nxt;
+                    continue;
+                }
+                return th_.false_term();
+            }
+            first = nxt;
+        }
         return th_.true_term();
     }
     if (name == smtlib::DISTINCT && ps.size() >= 2) {

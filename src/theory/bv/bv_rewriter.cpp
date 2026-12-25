@@ -3,6 +3,7 @@
 #include "theory/fp/fp_rewriter.hpp"
 #include "logic/bigint.hpp"
 #include "logic/smtlib_constants.hpp"
+#include "logic/term_utils.hpp"
 
 #include <algorithm>
 #include <array>
@@ -713,6 +714,8 @@ bool BvRewriter::occurs_in(Term* var, Term* t) {
         else if (cur->is_let()) {
             st.push_back(cur->as_let()->subterm());
             for (Term* v : cur->as_let()->values()) st.push_back(v);
+        } else if (cur->is_lambda()) {
+            st.push_back(cur->as_lambda()->subterm());
         } else if (cur->is_application()) {
             for (Term* p : cur->as_app()->parameters()) st.push_back(p);
         }
@@ -746,6 +749,8 @@ bool BvRewriter::occurs_in_with_subst(
         else if (cur->is_let()) {
             st.push_back(cur->as_let()->subterm());
             for (Term* v : cur->as_let()->values()) st.push_back(v);
+        } else if (cur->is_lambda()) {
+            st.push_back(cur->as_lambda()->subterm());
         } else if (cur->is_application()) {
             for (Term* p : cur->as_app()->parameters()) st.push_back(p);
         }
@@ -1097,7 +1102,7 @@ Term* BvRewriter::rewrite(Term* root,
     cur_term_req_ = term_req;
     extract_steps_ = 0;
     // Fully iterative rewriter with O(1) flat let-binding stack and let-safe closed-subterm caching.
-    enum class Phase : uint8_t { Enter, AppExit, LetBind, LetExit };
+    enum class Phase : uint8_t { Enter, AppExit, LetBind, LetExit, LambdaExit };
     struct Frame {
         Term* t;
         Phase phase;
@@ -1105,9 +1110,10 @@ Term* BvRewriter::rewrite(Term* root,
     };
     std::vector<Frame> st;
     std::vector<Term*> rstack;
-    std::vector<uint8_t> dstack; // 1 if result depended on an enclosing let binding
+    std::vector<uint8_t> dstack; // 1 if result depended on an enclosing let/lambda binding
     std::unordered_map<TermVariable*, std::vector<Term*>> let_bindings;
     std::vector<std::vector<TermVariable*>> scope_vars;
+    std::vector<std::vector<TermVariable*>> lambda_vars_stack;
     std::vector<uint32_t> env_stack;
     std::unordered_map<Term*, std::pair<uint32_t, Term*>, TermPtrHash, TermPtrEq> let_cache;
     uint32_t cur_env_id = 0;
@@ -1189,6 +1195,54 @@ Term* BvRewriter::rewrite(Term* root,
                     continue;
                 }
             }
+            if (t->is_lambda()) {
+                bool outer_empty = (active_bindings == 0);
+                if (outer_empty) {
+                    if (auto cit = cache_.find(t); cit != cache_.end()) {
+                        rstack.push_back(cit->second);
+                        dstack.push_back(0);
+                        continue;
+                    }
+                } else if (auto lit = let_cache.find(t); lit != let_cache.end() && lit->second.first == cur_env_id) {
+                    rstack.push_back(lit->second.second);
+                    dstack.push_back(1);
+                    continue;
+                }
+                auto* lm = t->as_lambda();
+                auto bvars = lm->variables();
+                std::unordered_set<TermVariable*> shadowed(bvars.begin(), bvars.end());
+                std::unordered_set<TermVariable*> forbidden;
+                if (active_bindings > 0) {
+                    for (TermVariable* fv : lm->subterm()->free_vars()) {
+                        if (shadowed.count(fv)) continue;
+                        auto bit = let_bindings.find(fv);
+                        if (bit != let_bindings.end() && !bit->second.empty()) {
+                            for (TermVariable* rfv : bit->second.back()->free_vars()) {
+                                forbidden.insert(rfv);
+                            }
+                        }
+                    }
+                }
+                scope_vars.emplace_back();
+                scope_vars.back().reserve(bvars.size());
+                std::vector<TermVariable*> new_vars;
+                new_vars.reserve(bvars.size());
+                for (TermVariable* v : bvars) {
+                    TermVariable* nv = forbidden.count(v)
+                        ? th_.create_fresh_term_variable(v->name(), v->sort())
+                        : v;
+                    let_bindings[v].push_back(nv);
+                    scope_vars.back().push_back(v);
+                    new_vars.push_back(nv);
+                    ++active_bindings;
+                }
+                lambda_vars_stack.push_back(std::move(new_vars));
+                env_stack.push_back(cur_env_id);
+                cur_env_id = ++next_env_id;
+                st.push_back({t, Phase::LambdaExit, outer_empty});
+                st.push_back({lm->subterm(), Phase::Enter, false});
+                continue;
+            }
             if (!t->is_application()) {
                 rstack.push_back(t);
                 dstack.push_back(0);
@@ -1232,6 +1286,40 @@ Term* BvRewriter::rewrite(Term* root,
             cur_env_id = env_stack.back();
             env_stack.pop_back();
             Term* res = rstack.back();
+            if (fr.outer_empty) {
+                cache_[t] = res;
+                dstack.back() = 0;
+            } else {
+                let_cache[t] = {cur_env_id, res};
+                dstack.back() = 1;
+            }
+        } else if (fr.phase == Phase::LambdaExit) {
+            auto& vars = scope_vars.back();
+            for (auto it = vars.rbegin(); it != vars.rend(); ++it) {
+                auto bit = let_bindings.find(*it);
+                if (bit != let_bindings.end()) {
+                    bit->second.pop_back();
+                    if (bit->second.empty()) let_bindings.erase(bit);
+                }
+                --active_bindings;
+            }
+            scope_vars.pop_back();
+            cur_env_id = env_stack.back();
+            env_stack.pop_back();
+            std::vector<TermVariable*> new_vars = std::move(lambda_vars_stack.back());
+            lambda_vars_stack.pop_back();
+            auto* lm = t->as_lambda();
+            Term* new_body = rstack.back();
+            bool vars_changed = (new_vars.size() != lm->variables().size());
+            if (!vars_changed) {
+                for (size_t i = 0; i < new_vars.size(); ++i) {
+                    if (new_vars[i] != lm->variables()[i]) { vars_changed = true; break; }
+                }
+            }
+            Term* res = (new_body != lm->subterm() || vars_changed)
+                ? th_.lambda(new_vars, new_body)
+                : t;
+            rstack.back() = res;
             if (fr.outer_empty) {
                 cache_[t] = res;
                 dstack.back() = 0;
@@ -1455,7 +1543,7 @@ Term* BvRewriter::rewrite_extract(FunctionSymbol* fn, Term* arg, uint32_t hi, ui
 Term* BvRewriter::rewrite_app(
     ApplicationTerm* app,
     std::vector<Term*>& ps,
-    const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>&) {
+    const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& subst) {
     FunctionSymbol* fn = app->function();
     if (fn->is_uninterpreted() && !fn->is_constructor() && !fn->is_selector() && !fn->is_tester()) {
         return th_.term(fn, ps);
@@ -2614,6 +2702,8 @@ Term* BvRewriter::rewrite_app(
             return (c1 + c2 > 0) && b1 == b2;
         };
         auto mk_ite_simp = [&](Term* c, Term* t, Term* e) -> Term* {
+            if (c == th_.true_term()) return t;
+            if (c == th_.false_term()) return e;
             for (int it = 0; it < 4; ++it) {
                 if (t == e) return t;
                 if (t->is_application() && t->as_app()->function()->name() == smtlib::ITE &&
@@ -2632,6 +2722,34 @@ Term* BvRewriter::rewrite_app(
             }
             return (t == e) ? t : th_.mk_ite(c, t, e);
         };
+        auto has_lambda_head = [](auto&& self, Term* x, int d) -> bool {
+            if (!x || d > 16) return false;
+            while (x && x->is_annotated()) x = x->as_annot()->subterm();
+            if (!x) return false;
+            if (x->is_lambda()) return x->as_lambda()->variables().size() == 1;
+            if (!x->is_application()) return false;
+            auto* xa = x->as_app();
+            std::string_view xn = xa->function()->name();
+            if (xn == smtlib::STORE && xa->num_params() == 3) {
+                return self(self, xa->param(0), d + 1);
+            }
+            if (xn == smtlib::ITE && xa->num_params() == 3) {
+                return self(self, xa->param(1), d + 1) || self(self, xa->param(2), d + 1);
+            }
+            return false;
+        };
+        auto beta_reduce_lambda = [&](Term* lam, Term* arg) -> Term* {
+            auto* lm = lam->as_lambda();
+            std::unordered_map<TermVariable*, Term*> vmap;
+            vmap.emplace(lm->variables()[0], arg);
+            Term* beta = substitute_term(th_, lm->subterm(), vmap);
+            struct BetaGuard {
+                uint32_t& d;
+                explicit BetaGuard(uint32_t& x) noexcept : d(x) { ++d; }
+                ~BetaGuard() { --d; }
+            } bg(beta_depth_);
+            return rewrite(beta, subst, cur_term_req_);
+        };
         auto is_unresolved_sel = [](Term* x) {
             return x && x->is_application() && x->as_app()->function()->name() == smtlib::SELECT &&
                    x->as_app()->param(0)->is_application() &&
@@ -2639,8 +2757,15 @@ Term* BvRewriter::rewrite_app(
                     x->as_app()->param(0)->as_app()->function()->name() == smtlib::ITE);
         };
         auto resolve_sel = [&](auto&& self, Term* a, Term* i, int depth) -> Term* {
+            while (a && a->is_annotated()) a = a->as_annot()->subterm();
             if (auto it = sel_memo.find({a, i}); it != sel_memo.end()) return it->second;
             if (depth > 256) return th_.term(fn, a, i);
+            // Direct beta-reduction of `(select (lambda ((x T)) body) i)`
+            if (a && a->is_lambda() && a->as_lambda()->variables().size() == 1 && beta_depth_ < 32) {
+                Term* r = beta_reduce_lambda(a, i);
+                sel_memo.emplace(std::pair{a, i}, r);
+                return r;
+            }
             // Lift select over ITE index when DAG budget permits and either both branches
             // resolve cleanly or the lifted select already appears inside `cond` (exposing
             // min/max without introducing new array reads).
@@ -2675,17 +2800,19 @@ Term* BvRewriter::rewrite_app(
                 }
             }
             // Lift select over conditional array update sharing a common store base,
-            // only when both branches resolve without creating unresolved select-over-store/ite terms.
+            // OR when either branch exposes a lambda head that beta-reduces away.
             if (lift_budget > 0 && a->is_application() &&
                 a->as_app()->function()->name() == smtlib::ITE &&
                 a->as_app()->num_params() == 3) {
                 auto* aa = a->as_app();
-                if (has_shared_store_base(aa->param(1), aa->param(2))) {
+                bool lam_branch = has_lambda_head(has_lambda_head, aa->param(1), 0) ||
+                                  has_lambda_head(has_lambda_head, aa->param(2), 0);
+                if (lam_branch || has_shared_store_base(aa->param(1), aa->param(2))) {
                     int saved_budget = lift_budget;
                     --lift_budget;
                     Term* s1 = self(self, aa->param(1), i, depth + 1);
                     Term* s2 = self(self, aa->param(2), i, depth + 1);
-                    if (s1 == s2 || (!is_unresolved_sel(s1) && !is_unresolved_sel(s2))) {
+                    if (lam_branch || s1 == s2 || (!is_unresolved_sel(s1) && !is_unresolved_sel(s2))) {
                         Term* r = mk_ite_simp(aa->param(0), s1, s2);
                         sel_memo.emplace(std::pair{a, i}, r);
                         return r;
@@ -2695,7 +2822,7 @@ Term* BvRewriter::rewrite_app(
             }
             Term* cur = a;
             Term* res = nullptr;
-            while (cur->is_application()) {
+            while (cur && cur->is_application()) {
                 auto* aa = cur->as_app();
                 if (aa->function()->name() == smtlib::CONST_SYM && aa->num_params() == 1) {
                     res = aa->param(0);
@@ -2730,10 +2857,42 @@ Term* BvRewriter::rewrite_app(
                     }
                     if (are_bv_provably_distinct(si, i)) {
                         cur = sa;
+                        while (cur && cur->is_annotated()) cur = cur->as_annot()->subterm();
                         continue;
+                    }
+                    // Expand `select(store(base, si, sv), i)` into `ite(= i si, sv, select(base, i))`
+                    // when `base` has a lambda head so the lambda can be statically beta-reduced away.
+                    if (lift_budget > 0 && beta_depth_ < 32 &&
+                        has_lambda_head(has_lambda_head, sa, 0)) {
+                        --lift_budget;
+                        Term* eq_cond = nullptr;
+                        {
+                            struct BetaGuard {
+                                uint32_t& d;
+                                explicit BetaGuard(uint32_t& x) noexcept : d(x) { ++d; }
+                                ~BetaGuard() { --d; }
+                            } bg(beta_depth_);
+                            eq_cond = rewrite(th_.mk_eq(i, si), subst, cur_term_req_);
+                        }
+                        if (eq_cond == th_.true_term()) {
+                            res = sv;
+                            break;
+                        }
+                        if (eq_cond == th_.false_term()) {
+                            cur = sa;
+                            while (cur && cur->is_annotated()) cur = cur->as_annot()->subterm();
+                            continue;
+                        }
+                        Term* rest = self(self, sa, i, depth + 1);
+                        res = mk_ite_simp(eq_cond, sv, rest);
+                        break;
                     }
                 }
                 break;
+            }
+            while (cur && cur->is_annotated()) cur = cur->as_annot()->subterm();
+            if (!res && cur && cur->is_lambda() && cur->as_lambda()->variables().size() == 1 && beta_depth_ < 32) {
+                res = beta_reduce_lambda(cur, i);
             }
             if (!res && cur != a && lift_budget > 0 && cur->is_application() &&
                 cur->as_app()->function()->name() == smtlib::ITE &&

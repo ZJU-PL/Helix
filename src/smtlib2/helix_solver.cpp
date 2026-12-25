@@ -744,7 +744,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         }
         std::span<Term* const> assump_span = has_assumptions ? assumptions : std::span<Term* const>{};
         auto scan = fp::scan_pure_bv_fp(assertions_, assump_span,
-                                        /*allow_quant=*/true, /*allow_lambda=*/false);
+                                        /*allow_quant=*/true, /*allow_lambda=*/true);
         if (!scan.supported || !scan.saw_bv_or_fp) return false;
         if (scan.saw_quant && (options_.produce_unsat_cores() || options_.produce_unsat_assumptions())) {
             return false;
@@ -752,13 +752,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         return true;
     };
 
-    auto any_lambda = [&]() -> bool {
-        for (Term* t : assertions_) if (term_contains_lambda(t)) return true;
-        if (has_assumptions) for (Term* t : assumptions) if (term_contains_lambda(t)) return true;
-        return false;
-    };
-
-    const bool pure_bv_or_fp = can_use_fast_bv() && all_logic_is_pure_bv() && !any_lambda();
+    const bool pure_bv_or_fp = can_use_fast_bv() && all_logic_is_pure_bv();
     if (pure_bv_or_fp &&
         (bv_deferred_ || !assertions_.empty() ||
          theory_.logic().is_floating_point() || (has_assumptions && !assumptions.empty()))) {
@@ -869,12 +863,8 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             reason_unknown_ = unknown_reason_from_timeout();
             return LBool::UNKNOWN;
         }
-        // UNSUPPORTED -> fall back cleanly to bv_to_int + DPLLEngine
+        // UNSUPPORTED -> fall back cleanly to bv_to_int + DPLLEngine (after FP soundness guard below)
         bv_theory_->reset();
-        replay_bv_deferred_to_clausifier();
-    } else if (bv_deferred_) {
-        bv_theory_->reset();
-        replay_bv_deferred_to_clausifier();
     } else if (bv_theory_ && bv_theory_->has_synced_state()) {
         bv_theory_->reset();
     }
@@ -929,6 +919,10 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             reason_unknown_ = ReasonUnknown::INCOMPLETE;
             return LBool::UNKNOWN;
         }
+    }
+
+    if (bv_deferred_) {
+        replay_bv_deferred_to_clausifier();
     }
 
     // QF_FF frontend syntax is retained, but the QF_FF backend has been removed.

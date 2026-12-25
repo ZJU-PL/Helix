@@ -14,12 +14,16 @@ void BvArraySolver::clear() {
     store_map_.clear();
     const_apps_.clear();
     const_map_.clear();
+    lambda_apps_.clear();
+    lambda_map_.clear();
+    lambda_inst_done_.clear();
     ite_apps_.clear();
     ite_map_.clear();
     last_model_reads_.clear();
     ext_witness_done_.clear();
     checked_gen_.clear();
     check_gen_ = 1;
+    saw_unverified_lambda_eq_ = false;
 }
 
 void BvArraySolver::register_select(Term* sel_t, Term* arr_t, Term* idx_t) {
@@ -40,6 +44,12 @@ void BvArraySolver::register_const(Term* const_t, Term* val_t) {
     }
 }
 
+void BvArraySolver::register_lambda(Term* lam_t, TermVariable* var, Term* body) {
+    if (lambda_map_.try_emplace(lam_t, lambda_apps_.size()).second) {
+        lambda_apps_.push_back({lam_t, var, body});
+    }
+}
+
 void BvArraySolver::register_ite(Term* ite_t, AigLit cond_lit, Term* then_t, Term* else_t) {
     if (ite_map_.try_emplace(ite_t, ite_apps_.size()).second) {
         ite_apps_.push_back({ite_t, cond_lit, then_t, else_t});
@@ -48,13 +58,15 @@ void BvArraySolver::register_ite(Term* ite_t, AigLit cond_lit, Term* then_t, Ter
 
 void BvArraySolver::check(BvRefinementCtx& ctx) {
     last_model_reads_.clear();
+    saw_unverified_lambda_eq_ = false;
     if (select_apps_.empty() && store_apps_.empty() && const_apps_.empty() &&
-        ite_apps_.empty() && ctx.opaque_eq_list().empty()) {
+        lambda_apps_.empty() && ite_apps_.empty() && ctx.opaque_eq_list().empty()) {
         return;
     }
 
     const auto& store_map = store_map_;
     const auto& const_map = const_map_;
+    const auto& lambda_map = lambda_map_;
     const auto& ite_map = ite_map_;
 
     // Build active parent adjacency restricted to array equalities and their store/ite subterms.
@@ -449,6 +461,23 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                     add_access_const_lemma(acc, ce);
                     break;
                 }
+            } else if (auto lit = lambda_map.find(cur); lit != lambda_map.end()) {
+                const LambdaEntry& le = lambda_apps_[lit->second];
+                if (ctx.instantiate_lambda) {
+                    Term* inst_val = ctx.instantiate_lambda(le.body, le.var, acc.idx_term);
+                    if (inst_val && inst_val != acc.elem_term) {
+                        bool first_inst = lambda_inst_done_.insert(
+                            TermTripleKey{acc.elem_term, le.lam_term, acc.idx_term}).second;
+                        if (first_inst || ctx.val_key(inst_val) != acc.elem_key) {
+                            std::vector<AigLit> cl;
+                            std::unordered_set<AigLit> seen;
+                            collect_path_conditions(acc, le.lam_term, cl, seen);
+                            cl.push_back(ctx.mk_term_eq_encoded(acc.elem_term, inst_val));
+                            emit_and_mark(cl);
+                            break;
+                        }
+                    }
+                }
             } else if (auto iit = ite_map.find(cur); iit != ite_map.end()) {
                 const IteEntry& ie = ite_apps_[iit->second];
                 visit.push_back(ctx.sat_value(ie.cond_lit) ? ie.then_term : ie.else_term);
@@ -531,8 +560,10 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
             Term* sa = ctx.get_or_create_select_term(pk.a, d);
             Term* sb = ctx.get_or_create_select_term(pk.b, d);
             emit_and_mark({el, ctx.mk_term_neq_encoded(sa, sb)});
-            check_access_obj(sa, pk.a, d, sa);
-            check_access_obj(sb, pk.b, d, sb);
+            if (sa != sb) {
+                check_access_obj(sa, pk.a, d, sa);
+                check_access_obj(sb, pk.b, d, sb);
+            }
         }
     }
 
@@ -891,11 +922,199 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
         size_t prev_sel = select_apps_.size();
         Term* bsel = ctx.get_or_create_select_term(st.base_term, st.idx_term);
         if (select_apps_.size() > prev_sel) ctx.mark_added();
-        if (!ctx.term_equal_now(bsel, st.val_term)) {
+        bool need_force_lam = st.base_term->is_lambda() && bsel != st.val_term &&
+                              lambda_inst_done_.insert(TermTripleKey{st.val_term, st.base_term, st.idx_term}).second;
+        if (need_force_lam || !ctx.term_equal_now(bsel, st.val_term)) {
             std::vector<AigLit> cl;
             ctx.explain_opaque_eq(st.store_term, st.base_term, cl);
             cl.push_back(ctx.mk_term_eq_encoded(bsel, st.val_term));
-            ctx.emit(cl);
+            emit_and_mark(cl);
+        }
+    }
+
+    // 4. Soundness guard for positive array equalities involving LambdaTerm(s):
+    //    Read-over-Lambda and negative-equality (`distinct`) extensionality are exact,
+    //    and equating unconstrained array symbols to a SINGLE lambda/store-over-lambda
+    //    source is exact. However, proving a positive equality between TWO distinct
+    //    extensional sources when a lambda is involved (e.g. `L1 = L2`, `L = (const v)`,
+    //    `(store L k v) = L`, `(store L1 k1 v1) = (store L2 k2 v2)`) requires a universal
+    //    quantifier check. Flag `saw_unverified_lambda_eq_` so BvTheory never claims
+    //    an unsound SAT when no conflict lemma was emitted.
+    if (!emitted_any && !lambda_apps_.empty()) {
+        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> eq_uf;
+        auto eq_find = [&](Term* t) -> Term* {
+            auto [it, ins] = eq_uf.emplace(t, t);
+            if (ins) return t;
+            Term* r = it->second;
+            while (true) {
+                auto jt = eq_uf.find(r);
+                if (jt == eq_uf.end() || jt->second == r) break;
+                r = jt->second;
+            }
+            for (Term* cur = t; cur != r;) {
+                Term* nxt = eq_uf[cur];
+                eq_uf[cur] = r;
+                cur = nxt;
+            }
+            return r;
+        };
+        auto eq_union = [&](Term* a, Term* b) {
+            Term* ra = eq_find(a);
+            Term* rb = eq_find(b);
+            if (ra != rb) eq_uf[ra] = rb;
+        };
+        for (size_t oi : arr_eq_indices) {
+            const TermPairKey pk = ctx.opaque_eq_list()[oi];
+            AigLit el = ctx.opaque_eq_lit(pk);
+            if (el == AIG_TRUE || ctx.sat_value(el)) {
+                eq_union(pk.a, pk.b);
+            }
+        }
+        for (const auto& ie : ite_apps_) {
+            Term* branch = ctx.sat_value(ie.cond_lit) ? ie.then_term : ie.else_term;
+            eq_union(ie.ite_term, branch);
+        }
+
+        // Propagate lambda reachability across store chains and active EQ/ITE classes.
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> lam_reps;
+        for (const auto& le : lambda_apps_) lam_reps.insert(eq_find(le.lam_term));
+        bool prop_ch = true;
+        while (prop_ch) {
+            prop_ch = false;
+            for (const auto& st : store_apps_) {
+                if (lam_reps.count(eq_find(st.base_term))) {
+                    if (lam_reps.insert(eq_find(st.store_term)).second) prop_ch = true;
+                }
+            }
+        }
+
+        std::unordered_map<Term*, std::unordered_set<Term*, TermPtrHash, TermPtrEq>,
+                           TermPtrHash, TermPtrEq> sources_by_rep;
+        for (const auto& le : lambda_apps_) {
+            Term* r = eq_find(le.lam_term);
+            sources_by_rep[r].insert(le.lam_term);
+        }
+        for (const auto& ce : const_apps_) {
+            Term* r = eq_find(ce.const_term);
+            if (lam_reps.count(r)) sources_by_rep[r].insert(ce.const_term);
+        }
+        for (const auto& st : store_apps_) {
+            Term* r = eq_find(st.store_term);
+            // A self-equal store `(store base k v) == base` was already verified by section 3b
+            // (`base[k] == v`), so it is extensionally identical to `base` and not a second source.
+            if (r == eq_find(st.base_term)) continue;
+            if (lam_reps.count(r)) sources_by_rep[r].insert(st.store_term);
+        }
+        for (const auto& [r, srcs] : sources_by_rep) {
+            if (!lam_reps.count(r) || srcs.size() < 2) continue;
+            std::vector<Term*> sorted_srcs(srcs.begin(), srcs.end());
+            std::sort(sorted_srcs.begin(), sorted_srcs.end(),
+                      [](Term* a, Term* b) { return a->id() < b->id(); });
+            bool probed_conflict = false;
+            for (size_t i = 0; i < sorted_srcs.size() && !probed_conflict; ++i) {
+                for (size_t j = i + 1; j < sorted_srcs.size() && !probed_conflict; ++j) {
+                    Term* s1 = sorted_srcs[i];
+                    Term* s2 = sorted_srcs[j];
+                    if (!s1->sort()->equals_sort(s2->sort())) continue;
+                    Sort* idx_s = s1->sort()->real_sort()->args()[0]->real_sort();
+                    std::vector<Term*> probes;
+                    if (ctx.mk_finite_val) {
+                        for (uint64_t k = 0; k < 2; ++k) {
+                            if (Term* pv = ctx.mk_finite_val(k, idx_s)) probes.push_back(pv);
+                        }
+                    }
+                    if (auto sit = store_map.find(s1); sit != store_map.end()) {
+                        probes.push_back(store_apps_[sit->second].idx_term);
+                    }
+                    if (auto sit = store_map.find(s2); sit != store_map.end()) {
+                        probes.push_back(store_apps_[sit->second].idx_term);
+                    }
+                    auto eval_src = [&](Term* s, Term* idx) -> Term* {
+                        if (auto cit = const_map.find(s); cit != const_map.end()) {
+                            return const_apps_[cit->second].val_term;
+                        }
+                        return ctx.get_or_create_select_term(s, idx);
+                    };
+                    for (Term* idx : probes) {
+                        if (!idx) continue;
+                        size_t prev_sel = select_apps_.size();
+                        Term* e1 = eval_src(s1, idx);
+                        Term* e2 = eval_src(s2, idx);
+                        if (select_apps_.size() > prev_sel) ctx.mark_added();
+                        if (e1 == e2) continue;
+                        bool first_probe = lambda_inst_done_.insert(TermTripleKey{s1, s2, idx}).second;
+                        if (first_probe || !ctx.term_equal_now(e1, e2)) {
+                            std::vector<AigLit> cl;
+                            ctx.explain_opaque_eq(s1, s2, cl);
+                            cl.push_back(ctx.mk_term_eq_encoded(e1, e2));
+                            emit_and_mark(cl);
+                            probed_conflict = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!probed_conflict) {
+                saw_unverified_lambda_eq_ = true;
+                break;
+            }
+        }
+        if (emitted_any) return;
+        // Also detect cyclic definitions through lambda bodies (e.g. `a = lambda i. f(select(a, i))`
+        // or mutual cycles `a -> b -> a`) where a single-source lambda equation imposes a fixed-point
+        // constraint over all indices rather than an unconstrained alias definition.
+        if (!saw_unverified_lambda_eq_) {
+            std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> dep_adj;
+            for (const auto& le : lambda_apps_) {
+                Term* r_lam = eq_find(le.lam_term);
+                std::unordered_set<const Term*> vis_b;
+                std::vector<const Term*> st_b{le.body};
+                while (!st_b.empty()) {
+                    const Term* u = st_b.back();
+                    st_b.pop_back();
+                    if (!u || !vis_b.insert(u).second) continue;
+                    if (u->sort() && u->sort()->real_sort()->is_array_sort()) {
+                        Term* um = const_cast<Term*>(u);
+                        if (eq_uf.count(um) || store_map.count(um) || lambda_map.count(um) || const_map.count(um)) {
+                            dep_adj[r_lam].push_back(eq_find(um));
+                        }
+                    }
+                    if (u->is_annotated()) st_b.push_back(u->as_annot()->subterm());
+                    else if (u->is_let()) {
+                        st_b.push_back(u->as_let()->subterm());
+                        for (Term* lv : u->as_let()->values()) st_b.push_back(lv);
+                    } else if (u->is_application()) {
+                        for (Term* p : u->as_app()->parameters()) st_b.push_back(p);
+                    } else if (u->is_lambda()) {
+                        st_b.push_back(u->as_lambda()->subterm());
+                    }
+                }
+            }
+            for (const auto& st : store_apps_) {
+                Term* r_st = eq_find(st.store_term);
+                Term* r_bs = eq_find(st.base_term);
+                if (r_st != r_bs) dep_adj[r_st].push_back(r_bs);
+            }
+            // 3-color DFS from every lambda-bearing class to detect any directed cycle.
+            std::unordered_map<Term*, uint8_t, TermPtrHash, TermPtrEq> color; // 0=unvisited, 1=visiting, 2=done
+            auto has_cycle = [&](auto&& self, Term* u) -> bool {
+                color[u] = 1;
+                if (auto dit = dep_adj.find(u); dit != dep_adj.end()) {
+                    for (Term* v : dit->second) {
+                        uint8_t cv = color[v];
+                        if (cv == 1) return true;
+                        if (cv == 0 && self(self, v)) return true;
+                    }
+                }
+                color[u] = 2;
+                return false;
+            };
+            for (Term* lr : lam_reps) {
+                if (color[lr] == 0 && has_cycle(has_cycle, lr)) {
+                    saw_unverified_lambda_eq_ = true;
+                    break;
+                }
+            }
         }
     }
 }

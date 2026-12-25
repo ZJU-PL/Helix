@@ -1346,6 +1346,251 @@ void test_fp_omt_model_eval_and_let_define_fun() {
         chk(trim(res) == "sat", "Float32 chained fp.div SAT with --check-models");
     }
 
+    // 8g. Statically-eliminable lambdas across QF_ABV, QF_ABVFP, incremental push/pop,
+    //     assumptions, unsat cores, store/ite/curried lambdas, let-shadowing, and quantified ABV/ABVFP
+    {
+        // Direct select(lambda), select(store(lambda)), select(ite(c, lam1, lam2)), curried 2D lambda
+        std::string res = run_smt(
+            "(set-logic QF_ABVFP)\n"
+            "(declare-const k (_ BitVec 8))\n"
+            "(declare-const i (_ BitVec 8))\n"
+            "(declare-const c Bool)\n"
+            "(declare-const v Float16)\n"
+            "(declare-const r1 Float16)\n"
+            "(declare-const r2 Float16)\n"
+            "(declare-const r3 (_ BitVec 8))\n"
+            "(assert (= v ((_ to_fp 5 11) RNE 3.5)))\n"
+            "(assert (= r1 (select (store (lambda ((x (_ BitVec 8))) ((_ to_fp_unsigned 5 11) RNE x)) k v) i)))\n"
+            "(assert (= r2 (select (ite c (lambda ((x (_ BitVec 8))) ((_ to_fp_unsigned 5 11) RNE x))\n"
+            "                             (lambda ((x (_ BitVec 8))) (fp.neg ((_ to_fp_unsigned 5 11) RNE x)))) i)))\n"
+            "(assert (= r3 (select (select (lambda ((a (_ BitVec 8))) (lambda ((b (_ BitVec 8))) (bvadd a b))) k) i)))\n"
+            "(assert (= i #x04))\n"
+            "(assert (= k #x04))\n"
+            "(assert (not c))\n"
+            "(assert (fp.eq r1 ((_ to_fp 5 11) RNE 3.5)))\n"
+            "(assert (fp.eq r2 ((_ to_fp 5 11) RNE (- 4.0))))\n"
+            "(assert (= r3 #x08))\n"
+            "(check-sat)\n"
+            "(push 1)\n"
+            "(assert (not (fp.eq r1 ((_ to_fp 5 11) RNE 3.5))))\n"
+            "(check-sat)\n"
+            "(pop 1)\n"
+            "(push 1)\n"
+            // Incremental top-level lambda alias + store chain + check-sat-assuming
+            "(declare-const a (Array (_ BitVec 8) Float16))\n"
+            "(declare-const b (Array (_ BitVec 8) Float16))\n"
+            "(declare-const z Float16)\n"
+            "(assert (= a (lambda ((x (_ BitVec 8))) (fp.add RNE ((_ to_fp_unsigned 5 11) RNE x) v))))\n"
+            "(assert (= b (store a #x01 ((_ to_fp 5 11) RNE 9.0))))\n"
+            "(assert (= z (select b #x02)))\n"
+            "(assert (fp.eq z ((_ to_fp 5 11) RNE 5.5)))\n"
+            "(check-sat)\n"
+            "(check-sat-assuming ((fp.eq (select b #x01) ((_ to_fp 5 11) RNE 9.0))))\n"
+            "(check-sat-assuming ((not (fp.eq (select b #x01) ((_ to_fp 5 11) RNE 9.0)))))\n"
+            "(pop 1)\n");
+        chk_s(res == "sat\nunsat\nsat\nsat\nunsat\n",
+              "QF_ABVFP static lambda (store/ite/curried/incremental/assuming), got: " + res);
+    }
+    {
+        // let-shadowing & capture-avoidance inside lambda + unsat-core tracking
+        std::string res = run_smt(
+            "(set-option :produce-unsat-cores true)\n"
+            "(set-logic QF_ABV)\n"
+            "(declare-const i (_ BitVec 8))\n"
+            "(assert (! (= i #x03) :named a_i))\n"
+            "(assert (! (= (let ((x #x07)) (select (lambda ((x (_ BitVec 8))) (bvadd x #x01)) i)) #x04) :named a_shad))\n"
+            "(assert (! (= (let ((y #x07)) (select (lambda ((x (_ BitVec 8))) (bvadd x y)) i)) #x0a) :named a_cap))\n"
+            "(assert (! (= (select (store (lambda ((x (_ BitVec 8))) (bvadd x #x01)) #x05 #x20) i) #x99) :named a_bad))\n"
+            "(check-sat)\n"
+            "(get-unsat-core)\n");
+        chk_s(res.find("unsat\n") == 0 && res.find("a_i") != std::string::npos &&
+              res.find("a_bad") != std::string::npos,
+              "QF_ABV lambda let-shadowing + unsat core, got: " + res);
+    }
+    {
+        // Quantified ABVFP with statically-eliminable lambda & top-level lambda alias
+        std::string res = run_smt(
+            "(set-logic ABVFP)\n"
+            "(declare-const a (Array (_ BitVec 4) Float16))\n"
+            "(assert (= a (lambda ((x (_ BitVec 4))) ((_ to_fp_unsigned 5 11) RNE x))))\n"
+            "(assert (forall ((x (_ BitVec 4))) (fp.geq (select a x) ((_ to_fp 5 11) RNE 0.0))))\n"
+            "(check-sat)\n"
+            "(push 1)\n"
+            "(assert (exists ((x (_ BitVec 4))) (fp.lt (select a x) ((_ to_fp 5 11) RNE 0.0))))\n"
+            "(check-sat)\n"
+            "(pop 1)\n");
+        chk_s(res == "sat\nunsat\n", "ABVFP quantified static lambda alias, got: " + res);
+    }
+    {
+        // Soundness guards: inequivalent FP lambda equality refuted by concrete probing,
+        // non-eliminable FP lambda equality agreeing on probes MUST return unknown (not unsound sat),
+        // cyclic lambda alias MUST NOT infinite loop, and cross-level incremental alias MUST be sound!
+        std::string ne_fp = run_smt(
+            "(set-logic QF_ABVFP)\n"
+            "(assert (= (lambda ((x (_ BitVec 8))) ((_ to_fp 5 11) RNE 1.0))\n"
+            "           (lambda ((x (_ BitVec 8))) ((_ to_fp 5 11) RNE 2.0))))\n"
+            "(check-sat)\n", false);
+        chk_s(trim(ne_fp) == "unsat", "distinct constant FP lambda eq must be unsat, got: " + ne_fp);
+
+        std::string ne_fp_guard = run_smt(
+            "(set-logic QF_ABVFP)\n"
+            "(assert (= (lambda ((x (_ BitVec 8))) (ite (= x #x55) ((_ to_fp 5 11) RNE 1.0) ((_ to_fp 5 11) RNE 2.0)))\n"
+            "           (lambda ((x (_ BitVec 8))) ((_ to_fp 5 11) RNE 2.0))))\n"
+            "(check-sat)\n", false);
+        chk_s(trim(ne_fp_guard) == "unknown" || trim(ne_fp_guard) == "unsat",
+              "non-eliminable FP lambda eq agreeing on probes must not return sat, got: " + ne_fp_guard);
+
+        std::string cyc = run_smt(
+            "(set-logic QF_ABVFP)\n"
+            "(declare-const a (Array (_ BitVec 8) Float16))\n"
+            "(assert (= a (lambda ((x (_ BitVec 8))) (select a x))))\n"
+            "(check-sat)\n", false);
+        chk_s(trim(cyc) == "unknown", "cyclic FP lambda alias must terminate and return unknown, got: " + cyc);
+
+        std::string xlevel = run_smt(
+            "(set-logic QF_ABV)\n"
+            "(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))\n"
+            "(assert (= (select a #x00) #x05))\n"
+            "(check-sat)\n"
+            "(push 1)\n"
+            "(assert (= a (lambda ((x (_ BitVec 8))) x)))\n"
+            "(check-sat)\n"
+            "(pop 1)\n");
+        chk_s(xlevel == "sat\nunsat\n", "cross-level incremental lambda alias must be unsat, got: " + xlevel);
+    }
+
+    // 8h. BvArraySolver Read-over-Lambda, distinct extensionality, and positive-eq soundness guard
+    {
+        // Disjunctive Read-over-Lambda (non-statically-eliminable): UNSAT & SAT with --check-models
+        std::string rol_unsat = run_smt(
+            "(set-logic QF_ABV)\n"
+            "(declare-const p Bool)\n"
+            "(declare-const k (_ BitVec 8))\n"
+            "(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))\n"
+            "(assert (or p (= a (lambda ((i (_ BitVec 8))) (bvadd i #x01)))))\n"
+            "(assert (not p))\n"
+            "(assert (= k #x05))\n"
+            "(assert (= (select a k) #x00))\n"
+            "(check-sat)\n");
+        chk_s(trim(rol_unsat) == "unsat", "Read-over-Lambda disjunctive UNSAT, got: " + rol_unsat);
+
+        // Disjunction of two different lambdas: probing refutes simultaneous equality -> clean SAT
+        std::string rol_disj_sat = run_smt(
+            "(set-logic QF_ABV)\n"
+            "(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))\n"
+            "(assert (or (= a (lambda ((i (_ BitVec 8))) (bvadd i #x01)))\n"
+            "            (= a (lambda ((i (_ BitVec 8))) (bvadd i #x02)))))\n"
+            "(assert (= (select a #x03) #x05))\n"
+            "(check-sat)\n");
+        chk_s(trim(rol_disj_sat) == "sat", "Read-over-Lambda disjunction of two lambdas SAT, got: " + rol_disj_sat);
+
+        std::string rol_sat = run_smt(
+            "(set-logic QF_ABVFP)\n"
+            "(declare-const p Bool)\n"
+            "(declare-const k (_ BitVec 8))\n"
+            "(declare-const a (Array (_ BitVec 8) Float16))\n"
+            "(assert (or p (= a (lambda ((i (_ BitVec 8))) ((_ to_fp_unsigned 5 11) RNE i)))))\n"
+            "(assert (not p))\n"
+            "(assert (= k #x03))\n"
+            "(assert (fp.eq (select (store a #x02 ((_ to_fp 5 11) RNE 9.0)) k) ((_ to_fp 5 11) RNE 3.0)))\n"
+            "(check-sat)\n"
+            "(push 1)\n"
+            "(assert (not (fp.eq (select a #x03) ((_ to_fp 5 11) RNE 3.0))))\n"
+            "(check-sat)\n"
+            "(pop 1)\n");
+        chk_s(rol_sat == "sat\nunsat\n", "Read-over-Lambda FP SAT+UNSAT with --check-models, got: " + rol_sat);
+
+        // Negative-equality (`distinct`) extensionality over lambdas & store-over-lambda
+        std::string dist_tests = run_smt(
+            "(set-logic QF_ABV)\n"
+            "(push 1)\n"
+            "(assert (distinct (lambda ((i (_ BitVec 8))) (bvadd i #x01))\n"
+            "                  (lambda ((i (_ BitVec 8))) (bvadd #x01 i))))\n"
+            "(check-sat)\n"
+            "(pop 1)\n"
+            "(push 1)\n"
+            "(assert (distinct (lambda ((i (_ BitVec 8))) i)\n"
+            "                  (lambda ((i (_ BitVec 8))) (bvadd i #x01))))\n"
+            "(check-sat)\n"
+            "(pop 1)\n"
+            "(push 1)\n"
+            "(assert (distinct (store (lambda ((i (_ BitVec 8))) i) #x05 #x05)\n"
+            "                  (lambda ((i (_ BitVec 8))) i)))\n"
+            "(check-sat)\n"
+            "(pop 1)\n"
+            "(push 1)\n"
+            "(assert (distinct (store (lambda ((i (_ BitVec 8))) i) #x05 #x06)\n"
+            "                  (lambda ((i (_ BitVec 8))) i)))\n"
+            "(check-sat)\n"
+            "(pop 1)\n");
+        chk_s(dist_tests == "unsat\nsat\nunsat\nsat\n",
+              "BvArraySolver distinct extensionality over lambdas, got: " + dist_tests);
+
+        // Positive-equality between two distinct FP lambdas: probing refutes 1.0 == 2.0 -> unsat;
+        // lambdas agreeing at probe points (#x00, #x01) but differing at #x55 MUST stay unknown!
+        std::string pos_refute = run_smt(
+            "(set-logic QF_ABVFP)\n"
+            "(declare-const a (Array (_ BitVec 8) Float16))\n"
+            "(assert (= a (lambda ((i (_ BitVec 8))) ((_ to_fp 5 11) RNE 1.0))))\n"
+            "(assert (= a (lambda ((i (_ BitVec 8))) ((_ to_fp 5 11) RNE 2.0))))\n"
+            "(check-sat)\n", false);
+        chk_s(trim(pos_refute) == "unsat", "positive eq between 1.0 and 2.0 FP lambdas must be unsat, got: " + pos_refute);
+
+        std::string pos_guard = run_smt(
+            "(set-logic QF_ABVFP)\n"
+            "(declare-const a (Array (_ BitVec 8) Float16))\n"
+            "(assert (= a (lambda ((i (_ BitVec 8))) (ite (= i #x55) ((_ to_fp 5 11) RNE 1.0) ((_ to_fp 5 11) RNE 2.0)))))\n"
+            "(assert (= a (lambda ((i (_ BitVec 8))) ((_ to_fp 5 11) RNE 2.0))))\n"
+            "(check-sat)\n", false);
+        chk_s(trim(pos_guard) == "unknown" || trim(pos_guard) == "unsat",
+              "positive eq between distinct FP lambdas agreeing on probes must not return sat, got: " + pos_guard);
+
+        // Cyclic unsatisfiable BV lambda fixed-point `a = lambda i. select(a, i) + 1` MUST NOT return sat!
+        std::string cyc_bv = run_smt(
+            "(set-logic ABV)\n"
+            "(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))\n"
+            "(assert (= a (lambda ((i (_ BitVec 8))) (bvadd (select a i) #x01))))\n"
+            "(check-sat)\n", false);
+        chk_s(trim(cyc_bv) == "unsat" || trim(cyc_bv) == "unknown",
+              "cyclic unsatisfiable BV lambda must not return sat, got: " + cyc_bv);
+    }
+
+    // 8i. BvQuantSolver NaN-aware to_fp/(fp ...) DER + alternating quantifiers + partial FP ops in MBQI
+    {
+        // NaN-aware soundness: x = NaN must satisfy `(exists v. (= x (fp ... v)) and exp(v) == all1 and sig(v) != 0)`
+        std::string nan_der = run_smt(
+            "(set-logic BVFP)\n"
+            "(declare-const x Float16)\n"
+            "(assert (forall ((v (_ BitVec 16)))\n"
+            "          (or (not (= x (fp ((_ extract 15 15) v) ((_ extract 14 10) v) ((_ extract 9 0) v))))\n"
+            "              (not (and (= ((_ extract 14 10) v) #b11111) (distinct ((_ extract 9 0) v) #b0000000000))))))\n"
+            "(check-sat)\n"
+            "(push 1)\n"
+            "(assert (fp.isNaN x))\n"
+            "(check-sat)\n"
+            "(pop 1)\n"
+            "(push 1)\n"
+            "(assert (= x ((_ to_fp 5 11) RNE 2.5)))\n"
+            "(check-sat)\n"
+            "(pop 1)\n");
+        chk_s(nan_der == "sat\nunsat\nsat\n",
+              "BVFP NaN-aware (fp ...) DER soundness, got: " + nan_der);
+
+        // Alternating forall/exists with (fp ...) bijection (mirrors SV-COMP BVFP benchmarks)
+        std::string alt_bvfp = run_smt(
+            "(set-logic BVFP)\n"
+            "(declare-const x Float32)\n"
+            "(declare-const y Float32)\n"
+            "(assert (not (exists ((v (_ BitVec 32)))\n"
+            "               (and (= x (fp ((_ extract 31 31) v) ((_ extract 30 23) v) ((_ extract 22 0) v)))\n"
+            "                    (bvugt (bvand v #x7fffffff) #x7f800000)))))\n"
+            "(assert (forall ((w (_ BitVec 32)))\n"
+            "          (or (not (= y (fp ((_ extract 31 31) w) ((_ extract 30 23) w) ((_ extract 22 0) w))))\n"
+            "              (exists ((u (_ BitVec 32))) (= (bvadd u #x00000001) w)))))\n"
+            "(check-sat)\n");
+        chk_s(trim(alt_bvfp) == "sat", "BVFP alternating quantifiers with (fp ...), got: " + alt_bvfp);
+    }
+
     std::cout << "[PASS] test_fp_omt_model_eval_and_let_define_fun\n";
 }
 

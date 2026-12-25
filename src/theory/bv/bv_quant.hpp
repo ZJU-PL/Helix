@@ -116,6 +116,8 @@ private:
     bool emit_inst_lemma(size_t qi_idx,
                          const std::unordered_map<TermVariable*, Term*>& sm,
                          const std::vector<Term*>& extra_conds = {});
+    Term* get_or_create_fp_ieee_bv(Term* fp_term);
+    void drain_fp_bv_axioms();
 
     Theory& th_;
     LogProxy& logger_;
@@ -147,6 +149,9 @@ private:
     std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> skolem_tried_count_;
     std::unordered_map<Term*, std::pair<uint32_t, size_t>, TermPtrHash, TermPtrEq> pat_tried_;
     std::unordered_map<Sort*, std::vector<TermVariable*>> alpha_var_pool_;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> lam_aliases_;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> fp_ieee_bv_map_;
+    std::vector<Term*> pending_fp_bv_axioms_;
     uint32_t fresh_ctr_ = 0;
     uint32_t depth_ = 0;
 };

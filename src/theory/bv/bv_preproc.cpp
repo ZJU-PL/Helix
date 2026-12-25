@@ -327,6 +327,20 @@ bool BvPreproc::apply_elim_lambda(Theory& th,
                 if (app->function()->name() == smtlib::SELECT && n == 2) {
                     Term* arr = nps[0];
                     while (arr && arr->is_annotated()) arr = arr->as_annot()->subterm();
+                    auto has_lam_head = [](auto&& self_h, Term* x, int d) -> bool {
+                        if (!x || d > 16) return false;
+                        while (x && x->is_annotated()) x = x->as_annot()->subterm();
+                        if (!x) return false;
+                        if (x->is_lambda()) return x->as_lambda()->variables().size() == 1;
+                        if (!x->is_application()) return false;
+                        auto* xa = x->as_app();
+                        std::string_view xn = xa->function()->name();
+                        if (xn == smtlib::STORE && xa->num_params() == 3) return self_h(self_h, xa->param(0), d + 1);
+                        if (xn == smtlib::ITE && xa->num_params() == 3) {
+                            return self_h(self_h, xa->param(1), d + 1) || self_h(self_h, xa->param(2), d + 1);
+                        }
+                        return false;
+                    };
                     if (arr && arr->is_lambda()) {
                         auto* lm = arr->as_lambda();
                         if (lm->variables().size() == 1) {
@@ -337,6 +351,27 @@ bool BvPreproc::apply_elim_lambda(Theory& th,
                             memo.emplace(t, res);
                             return res;
                         }
+                    } else if (arr && arr->is_application() &&
+                               arr->as_app()->function()->name() == smtlib::STORE &&
+                               arr->as_app()->num_params() == 3 &&
+                               has_lam_head(has_lam_head, arr->as_app()->param(0), 0)) {
+                        auto* sa = arr->as_app();
+                        Term* sel_base = th.term(app->function(), sa->param(0), nps[1]);
+                        Term* expanded = th.mk_ite(th.mk_eq(nps[1], sa->param(1)), sa->param(2), sel_base);
+                        res = self(self, expanded);
+                        memo.emplace(t, res);
+                        return res;
+                    } else if (arr && arr->is_application() &&
+                               arr->as_app()->function()->name() == smtlib::ITE &&
+                               arr->as_app()->num_params() == 3 &&
+                               (has_lam_head(has_lam_head, arr->as_app()->param(1), 0) ||
+                                has_lam_head(has_lam_head, arr->as_app()->param(2), 0))) {
+                        auto* ia = arr->as_app();
+                        Term* s1 = th.term(app->function(), ia->param(1), nps[1]);
+                        Term* s2 = th.term(app->function(), ia->param(2), nps[1]);
+                        res = self(self, th.mk_ite(ia->param(0), s1, s2));
+                        memo.emplace(t, res);
+                        return res;
                     }
                 }
                 if (ch) res = th.term(app->function(), nps);

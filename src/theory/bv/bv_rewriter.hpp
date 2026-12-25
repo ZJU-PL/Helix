@@ -112,6 +112,7 @@ private:
     std::unordered_map<ExtractFnKey, FunctionSymbol*, ExtractFnKeyHash> extract_fn_cache_;
     TerminationRequest* cur_term_req_ = nullptr;
     uint64_t extract_steps_ = 0;
+    uint32_t beta_depth_ = 0;
 };
 
 } // namespace helix::bv
