@@ -7,14 +7,15 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace helix::mbp {
 
 enum class GenMode : uint8_t {
-    DEFAULT = 0,   // substitution for discrete vars, local MBP for arithmetic
+    DEFAULT = 0,   // multi-theory MBP (DT -> Array -> BV -> LRA/LIA)
     SUBST = 1,     // replace all elim_vars by model values
-    PROJ_LOCAL = 2,// single model-true implicant cube + LRA/LIA MBP
+    PROJ_LOCAL = 2,// single model-true implicant cube + multi-theory MBP
     PROJ_WIDE = 3, // SAT-guided enumeration of model-true Boolean cubes + union of MBPs
 };
 
@@ -42,6 +43,50 @@ bool project_lia_cube(Theory& th,
                       const std::vector<Term*>& literals,
                       const std::vector<Term*>& elim_vars,
                       std::vector<Term*>& out_literals);
+
+// Projects a conjunction of literals true under `eval_fn` by eliminating Array variables
+// in `elim_vars` via read-over-write normalization with model-guided index equality /
+// disequality splits, store elimination, const-array evaluation, and Ackermann /
+// index-equality projection.
+//
+// When `out_fresh_vars` and `out_fresh_vals` are non-null, fresh non-Array variables
+// introduced during projection are returned there (with their model values) for downstream
+// projection stages; otherwise they are eliminated internally before returning.
+bool project_array_cube(
+    Theory& th,
+    const EvalFn& eval_fn,
+    const std::vector<Term*>& literals,
+    const std::vector<Term*>& elim_vars,
+    std::vector<Term*>& out_literals,
+    std::vector<Term*>* out_fresh_vars = nullptr,
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>* out_fresh_vals = nullptr);
+
+// Projects a conjunction of literals true under `eval_fn` by eliminating Datatype variables
+// in `elim_vars` via model-guided constructor expansion, tester & selector reduction, and
+// recursive elimination of fresh non-keep fields.
+//
+// When `out_fresh_vars` and `out_fresh_vals` are non-null, fresh non-Datatype field
+// variables introduced during expansion are returned there (with their model values) for
+// downstream projection stages; otherwise they are eliminated internally before returning.
+bool project_dt_cube(
+    Theory& th,
+    const EvalFn& eval_fn,
+    const std::vector<Term*>& literals,
+    const std::vector<Term*>& elim_vars,
+    std::vector<Term*>& out_literals,
+    std::vector<Term*>* out_fresh_vars = nullptr,
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>* out_fresh_vals = nullptr);
+
+// Projects a conjunction of literals true under `eval_fn` by eliminating BitVec variables
+// in `elim_vars` via word-level equality / bvadd / bvsub / bvnot / bvneg / bvxor / concat /
+// extract inversion & substitution and unsigned/signed bound projection, with sound
+// model-value fallback for nonlinear/bitwise ops.
+bool project_bv_cube(
+    Theory& th,
+    const EvalFn& eval_fn,
+    const std::vector<Term*>& literals,
+    const std::vector<Term*>& elim_vars,
+    std::vector<Term*>& out_literals);
 
 // Extracts a single model-true implicant cube from `formulas`.
 bool collect_implicant_cube(Theory& th,

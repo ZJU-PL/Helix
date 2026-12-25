@@ -3,21 +3,18 @@
 #include "dpll/dpll_engine.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
+#include "model/model.hpp"
 #include "util/logger.hpp"
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace helix::mbp {
 
 namespace {
-
-class SilentLog : public LogProxy {
-public:
-    void log(int, const std::string&) override {}
-};
 
 Term* strip_ann(Term* t) {
     while (t && t->is_annotated()) t = t->as_annot()->subterm();
@@ -29,6 +26,38 @@ bool is_bool_op(const Term* t, std::string_view op) noexcept {
            t->as_app()->function()->name() == op;
 }
 
+bool extract_rational(const Term* raw, Rational& out) {
+    const Term* t = raw;
+    while (t && t->is_annotated()) t = t->as_annot()->subterm();
+    if (!t) return false;
+    if (t->is_constant()) {
+        const auto* c = t->as_const();
+        if (c->is_numeral() || c->is_decimal() || c->const_kind() == ConstantKind::RationalVal) {
+            out = c->rational();
+            return true;
+        }
+        return false;
+    }
+    if (t->is_application()) {
+        const auto* app = t->as_app();
+        std::string_view nm = app->function()->name();
+        if (nm == smtlib::MINUS && app->num_params() == 1) {
+            Rational sub;
+            if (extract_rational(app->param(0), sub)) {
+                out = sub.negate();
+                return true;
+            }
+        } else if (nm == smtlib::DIVIDE && app->num_params() == 2) {
+            Rational a, b;
+            if (extract_rational(app->param(0), a) && extract_rational(app->param(1), b) && !b.is_zero()) {
+                out = a.div(b);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool eval_bool(Theory& th, const EvalFn& eval_fn, Term* f) {
     Term* v = eval_fn(f);
     return v == th.true_term();
@@ -36,7 +65,8 @@ bool eval_bool(Theory& th, const EvalFn& eval_fn, Term* f) {
 
 Rational eval_rat(const EvalFn& eval_fn, Term* t) {
     Term* v = eval_fn(t);
-    if (v && v->is_constant()) return v->as_const()->rational();
+    Rational r;
+    if (extract_rational(v, r)) return r;
     return Rational::zero();
 }
 
@@ -698,16 +728,699 @@ bool project_lia_cube(Theory& th,
     return true;
 }
 
-// ---------------------- collect_implicant_cube ----------------------
+// ---------------------- Multi-Theory Evaluation & Simplification ----------------------
 
 namespace {
 
-void collect_cube_rec(Theory& th,
-                      const EvalFn& eval_fn,
-                      Term* raw,
-                      bool polarity,
-                      std::unordered_set<Term*, TermPtrHash, TermPtrEq>& seen,
-                      std::vector<Term*>& out) {
+using TermMap = std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>;
+using TermSet = std::unordered_set<Term*, TermPtrHash, TermPtrEq>;
+
+bool is_bare_bool_sym(Theory& th, Term* t) {
+    if (!t || !t->sort()->is_bool_sort()) return false;
+    if (t == th.true_term() || t == th.false_term()) return false;
+    if (t->is_variable()) return true;
+    return t->is_application() && t->as_app()->num_params() == 0 &&
+           t->as_app()->function()->is_uninterpreted();
+}
+
+Term* mk_bv_un(Theory& th, std::string_view op, Term* a) {
+    Sort* s1[1] = {a->sort()};
+    return th.term(th.get_function(op, s1), a);
+}
+
+Term* mk_bv_bin(Theory& th, std::string_view op, Term* a, Term* b) {
+    Sort* s2[2] = {a->sort(), b->sort()};
+    return th.term(th.get_function(op, s2), a, b);
+}
+
+Term* mk_bv_extract(Theory& th, Term* a, uint32_t hi, uint32_t lo) {
+    uint32_t w = a->sort()->real_sort()->bitvec_width();
+    if (lo == 0 && hi + 1 == w) return a;
+    std::string s_hi = std::to_string(hi);
+    std::string s_lo = std::to_string(lo);
+    std::array<std::string_view, 2> idxs{s_hi, s_lo};
+    std::array<Sort*, 1> s1{a->sort()};
+    return th.term(th.get_function_with_result(smtlib::EXTRACT, idxs, nullptr, s1), a);
+}
+
+Term* mk_bv_concat(Theory& th, Term* hi, Term* lo) {
+    Sort* s2[2] = {hi->sort(), lo->sort()};
+    return th.term(th.get_function(smtlib::CONCAT, s2), hi, lo);
+}
+
+Term* mk_bv_rot(Theory& th, std::string_view op, uint32_t k, Term* a) {
+    uint32_t w = a->sort()->real_sort()->bitvec_width();
+    if (w == 0) return a;
+    k %= w;
+    if (k == 0) return a;
+    std::string ks = std::to_string(k);
+    std::array<std::string_view, 1> idxs{ks};
+    std::array<Sort*, 1> s1{a->sort()};
+    return th.term(th.get_function_with_result(op, idxs, nullptr, s1), a);
+}
+
+Term* mk_bv_repeat(Theory& th, uint32_t k, Term* a) {
+    if (k <= 1) return a;
+    std::string ks = std::to_string(k);
+    std::array<std::string_view, 1> idxs{ks};
+    std::array<Sort*, 1> s1{a->sort()};
+    return th.term(th.get_function_with_result(smtlib::REPEAT, idxs, nullptr, s1), a);
+}
+
+bool is_concrete_value_term(Theory& th, const Term* raw) {
+    const Term* t = raw;
+    while (t && t->is_annotated()) t = t->as_annot()->subterm();
+    if (!t) return false;
+    if (t == th.true_term() || t == th.false_term()) return true;
+    if (t->is_constant()) return true;
+    Rational r;
+    if (extract_rational(t, r)) return true;
+    if (t->is_application()) {
+        const auto* app = t->as_app();
+        FunctionSymbol* fn = app->function();
+        if (fn->is_constructor()) {
+            for (Term* p : app->parameters()) {
+                if (!is_concrete_value_term(th, p)) return false;
+            }
+            return true;
+        }
+        std::string_view nm = fn->name();
+        if (nm == smtlib::CONST_SYM && app->num_params() == 1 && app->sort()->real_sort()->is_array_sort()) {
+            return is_concrete_value_term(th, app->param(0));
+        }
+        if (nm == smtlib::STORE && app->num_params() == 3) {
+            return is_concrete_value_term(th, app->param(0)) &&
+                   is_concrete_value_term(th, app->param(1)) &&
+                   is_concrete_value_term(th, app->param(2));
+        }
+    }
+    return false;
+}
+
+bool values_equal(Theory& th, Term* raw_a, Term* raw_b);
+
+Term* lookup_array_model(Theory& th, Term* arr, Term* idx, bool& found_exact) {
+    found_exact = false;
+    Term* cur = strip_ann(arr);
+    while (cur && cur->is_application()) {
+        auto* app = cur->as_app();
+        std::string_view nm = app->function()->name();
+        if (nm == smtlib::STORE && app->num_params() == 3) {
+            if (values_equal(th, app->param(1), idx)) {
+                found_exact = true;
+                return strip_ann(app->param(2));
+            }
+            cur = strip_ann(app->param(0));
+        } else if (nm == smtlib::CONST_SYM && app->num_params() == 1) {
+            found_exact = true;
+            return strip_ann(app->param(0));
+        } else {
+            break;
+        }
+    }
+    return nullptr;
+}
+
+void decompose_array_model(Term* arr,
+                           std::vector<std::pair<Term*, Term*>>& entries,
+                           Term*& base) {
+    entries.clear();
+    Term* cur = strip_ann(arr);
+    while (cur && cur->is_application() && cur->as_app()->function()->name() == smtlib::STORE &&
+           cur->as_app()->num_params() == 3) {
+        auto* app = cur->as_app();
+        entries.emplace_back(strip_ann(app->param(1)), strip_ann(app->param(2)));
+        cur = strip_ann(app->param(0));
+    }
+    base = cur;
+}
+
+bool values_equal(Theory& th, Term* raw_a, Term* raw_b) {
+    Term* a = strip_ann(raw_a);
+    Term* b = strip_ann(raw_b);
+    if (!a || !b) return a == b;
+    if (a == b) return true;
+    if (a->sort()->real_sort()->is_numeric_sort() && b->sort()->real_sort()->is_numeric_sort()) {
+        Rational ra, rb;
+        if (extract_rational(a, ra) && extract_rational(b, rb)) return ra == rb;
+    }
+    if (a->is_constant() && b->is_constant() &&
+        a->as_const()->is_bitvec() && b->as_const()->is_bitvec()) {
+        return a->sort()->real_sort()->bitvec_width() == b->sort()->real_sort()->bitvec_width() &&
+               a->as_const()->as_bigint() == b->as_const()->as_bigint();
+    }
+    if (a->sort()->real_sort()->is_bool_sort() && b->sort()->real_sort()->is_bool_sort()) {
+        if ((a == th.true_term() || a == th.false_term()) &&
+            (b == th.true_term() || b == th.false_term())) {
+            return a == b;
+        }
+    }
+    if (a->is_application() && b->is_application() &&
+        a->as_app()->function()->is_constructor() && b->as_app()->function()->is_constructor()) {
+        auto* aa = a->as_app();
+        auto* ba = b->as_app();
+        if (aa->function()->name() != ba->function()->name() || aa->num_params() != ba->num_params()) {
+            return false;
+        }
+        for (size_t i = 0; i < aa->num_params(); ++i) {
+            if (!values_equal(th, aa->param(i), ba->param(i))) return false;
+        }
+        return true;
+    }
+    if (a->sort()->real_sort()->is_array_sort() && b->sort()->real_sort()->is_array_sort()) {
+        std::vector<std::pair<Term*, Term*>> ea, eb;
+        Term *ba = nullptr, *bb = nullptr;
+        decompose_array_model(a, ea, ba);
+        decompose_array_model(b, eb, bb);
+        std::vector<Term*> keys;
+        keys.reserve(ea.size() + eb.size());
+        for (const auto& [k, _] : ea) keys.push_back(k);
+        for (const auto& [k, _] : eb) keys.push_back(k);
+        for (Term* k : keys) {
+            bool fa = false, fb = false;
+            Term* va = lookup_array_model(th, a, k, fa);
+            Term* vb = lookup_array_model(th, b, k, fb);
+            if (!fa || !fb) return false;
+            if (!values_equal(th, va, vb)) return false;
+        }
+        Sort* idx_s = a->sort()->real_sort()->args()[0]->real_sort();
+        if (idx_s->is_bool_sort()) {
+            bool ft_a = false, ft_b = false, ff_a = false, ff_b = false;
+            Term* vt_a = lookup_array_model(th, a, th.true_term(), ft_a);
+            Term* vt_b = lookup_array_model(th, b, th.true_term(), ft_b);
+            Term* vf_a = lookup_array_model(th, a, th.false_term(), ff_a);
+            Term* vf_b = lookup_array_model(th, b, th.false_term(), ff_b);
+            if (ft_a && ft_b && ff_a && ff_b) {
+                return values_equal(th, vt_a, vt_b) && values_equal(th, vf_a, vf_b);
+            }
+        }
+        if (ba == bb) return true;
+        if (ba && bb && ba->is_application() && bb->is_application() &&
+            ba->as_app()->function()->name() == smtlib::CONST_SYM &&
+            bb->as_app()->function()->name() == smtlib::CONST_SYM &&
+            ba->as_app()->num_params() == 1 && bb->as_app()->num_params() == 1) {
+            return values_equal(th, ba->as_app()->param(0), bb->as_app()->param(0));
+        }
+        return false;
+    }
+    return false;
+}
+
+// Hybrid structural + callback model evaluator supporting fresh intermediate variables.
+class MbpEval {
+public:
+    MbpEval(Theory& th, const EvalFn& base_eval, const TermMap* initial_fresh = nullptr)
+        : th_(th), base_eval_(base_eval) {
+        if (initial_fresh) {
+            for (const auto& [k, v] : *initial_fresh) {
+                set_fresh(k, v);
+            }
+        }
+    }
+
+    void set_fresh(Term* var, Term* val) {
+        fresh_vals_[var] = val;
+        fresh_set_.insert(var);
+    }
+
+    const TermMap& fresh_vals() const noexcept { return fresh_vals_; }
+    bool has_fresh() const noexcept { return !fresh_set_.empty(); }
+
+    EvalFn as_fn() const {
+        return [this](Term* t) -> Term* { return eval(t); };
+    }
+
+    bool eval_bool(Term* f) const { return eval(f) == th_.true_term(); }
+
+    Term* eval(Term* raw) const {
+        Term* t = strip_ann(raw);
+        if (!t) return th_.false_term();
+        if (auto it = fresh_vals_.find(t); it != fresh_vals_.end()) return it->second;
+        if (t == th_.true_term() || t == th_.false_term() || t->is_constant()) return t;
+        if (t->is_variable()) {
+            Term* v = base_eval_(t);
+            return v ? strip_ann(v) : t;
+        }
+        if (t->is_let()) return eval(formula_unlet(t));
+        if (!t->is_application()) return base_eval_(t);
+
+        auto* app = t->as_app();
+        FunctionSymbol* fn = app->function();
+        std::string_view nm = fn->name();
+        auto ps = app->parameters();
+
+        if (ps.empty()) {
+            if (fn->is_constructor()) return t;
+            Term* v = base_eval_(t);
+            return v ? strip_ann(v) : t;
+        }
+
+        // Boolean connectives
+        if (nm == smtlib::NOT && ps.size() == 1) {
+            return eval_bool(ps[0]) ? th_.false_term() : th_.true_term();
+        }
+        if (nm == smtlib::AND) {
+            for (Term* p : ps) {
+                if (!eval_bool(p)) return th_.false_term();
+            }
+            return th_.true_term();
+        }
+        if (nm == smtlib::OR) {
+            for (Term* p : ps) {
+                if (eval_bool(p)) return th_.true_term();
+            }
+            return th_.false_term();
+        }
+        if (nm == smtlib::IMPLIES && ps.size() >= 2) {
+            for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                if (!eval_bool(ps[i])) return th_.true_term();
+            }
+            return eval_bool(ps.back()) ? th_.true_term() : th_.false_term();
+        }
+        if (nm == smtlib::XOR) {
+            bool acc = false;
+            for (Term* p : ps) {
+                if (eval_bool(p)) acc = !acc;
+            }
+            return acc ? th_.true_term() : th_.false_term();
+        }
+        if (nm == smtlib::ITE && ps.size() == 3) {
+            return eval_bool(ps[0]) ? eval(ps[1]) : eval(ps[2]);
+        }
+
+        // Equality & Distinct
+        if (nm == smtlib::EQUALS && ps.size() >= 2) {
+            std::vector<Term*> vs;
+            vs.reserve(ps.size());
+            bool all_concrete = true;
+            for (Term* p : ps) {
+                Term* v = eval(p);
+                vs.push_back(v);
+                if (!is_concrete_value_term(th_, v)) all_concrete = false;
+            }
+            if (all_concrete) {
+                for (size_t i = 1; i < vs.size(); ++i) {
+                    if (!values_equal(th_, vs[0], vs[i])) return th_.false_term();
+                }
+                return th_.true_term();
+            }
+            bool all_ptr_eq = true;
+            for (size_t i = 1; i < vs.size(); ++i) {
+                if (vs[0] != vs[i]) { all_ptr_eq = false; break; }
+            }
+            if (all_ptr_eq) return th_.true_term();
+            if (!contains_any(t, fresh_set_)) {
+                Term* fb = base_eval_(t);
+                if (fb == th_.true_term() || fb == th_.false_term()) return fb;
+            }
+            return th_.false_term();
+        }
+        if (nm == smtlib::DISTINCT && ps.size() >= 2) {
+            std::vector<Term*> vs;
+            vs.reserve(ps.size());
+            bool all_concrete = true;
+            for (Term* p : ps) {
+                Term* v = eval(p);
+                vs.push_back(v);
+                if (!is_concrete_value_term(th_, v)) all_concrete = false;
+            }
+            if (all_concrete) {
+                for (size_t i = 0; i < vs.size(); ++i) {
+                    for (size_t j = i + 1; j < vs.size(); ++j) {
+                        if (values_equal(th_, vs[i], vs[j])) return th_.false_term();
+                    }
+                }
+                return th_.true_term();
+            }
+            if (!contains_any(t, fresh_set_)) {
+                Term* fb = base_eval_(t);
+                if (fb == th_.true_term() || fb == th_.false_term()) return fb;
+            }
+            for (size_t i = 0; i < vs.size(); ++i) {
+                for (size_t j = i + 1; j < vs.size(); ++j) {
+                    if (vs[i] == vs[j]) return th_.false_term();
+                }
+            }
+            return th_.true_term();
+        }
+
+        // Numeric arithmetic & comparisons
+        if (t->sort()->real_sort()->is_numeric_sort()) {
+            if (nm == smtlib::PLUS) {
+                Rational acc = Rational::zero();
+                bool ok = true;
+                for (Term* p : ps) {
+                    Rational r;
+                    if (!extract_rational(eval(p), r)) { ok = false; break; }
+                    acc = acc.add(r);
+                }
+                if (ok) return th_.constant(acc, t->sort());
+            } else if (nm == smtlib::MINUS) {
+                Rational r0;
+                if (extract_rational(eval(ps[0]), r0)) {
+                    if (ps.size() == 1) return th_.constant(r0.negate(), t->sort());
+                    bool ok = true;
+                    for (size_t i = 1; i < ps.size(); ++i) {
+                        Rational ri;
+                        if (!extract_rational(eval(ps[i]), ri)) { ok = false; break; }
+                        r0 = r0.sub(ri);
+                    }
+                    if (ok) return th_.constant(r0, t->sort());
+                }
+            } else if (nm == smtlib::MUL) {
+                Rational acc = Rational::one();
+                bool ok = true;
+                for (Term* p : ps) {
+                    Rational r;
+                    if (!extract_rational(eval(p), r)) { ok = false; break; }
+                    acc = acc.mul(r);
+                }
+                if (ok) return th_.constant(acc, t->sort());
+            } else if (nm == smtlib::DIVIDE && ps.size() == 2) {
+                Rational a, b;
+                if (extract_rational(eval(ps[0]), a) && extract_rational(eval(ps[1]), b) && !b.is_zero()) {
+                    return th_.constant(a.div(b), t->sort());
+                }
+            } else if (nm == smtlib::DIV && ps.size() == 2) {
+                Rational a, b;
+                if (extract_rational(eval(ps[0]), a) && extract_rational(eval(ps[1]), b) &&
+                    a.is_integral() && b.is_integral() && !b.is_zero()) {
+                    return th_.numeral(BigInt::smt_div(a.numerator(), b.numerator()), t->sort());
+                }
+            } else if (nm == smtlib::MOD && ps.size() == 2) {
+                Rational a, b;
+                if (extract_rational(eval(ps[0]), a) && extract_rational(eval(ps[1]), b) &&
+                    a.is_integral() && b.is_integral() && !b.is_zero()) {
+                    return th_.numeral(BigInt::smt_mod(a.numerator(), b.numerator()), t->sort());
+                }
+            } else if (nm == smtlib::ABS && ps.size() == 1) {
+                Rational a;
+                if (extract_rational(eval(ps[0]), a)) return th_.constant(a.abs(), t->sort());
+            } else if (nm == smtlib::TO_REAL && ps.size() == 1) {
+                Rational a;
+                if (extract_rational(eval(ps[0]), a)) return th_.constant(a, th_.real_sort());
+            } else if (nm == smtlib::TO_INT && ps.size() == 1) {
+                Rational a;
+                if (extract_rational(eval(ps[0]), a)) {
+                    BigInt q = a.is_integral() ? a.numerator() : BigInt::smt_div(a.numerator(), a.denominator());
+                    return th_.numeral(q, th_.int_sort());
+                }
+            }
+        }
+        if ((nm == smtlib::LEQ || nm == smtlib::LT || nm == smtlib::GEQ || nm == smtlib::GT) &&
+            ps.size() >= 2 && ps[0]->sort()->real_sort()->is_numeric_sort()) {
+            std::vector<Rational> rs;
+            rs.reserve(ps.size());
+            bool ok = true;
+            for (Term* p : ps) {
+                Rational r;
+                if (!extract_rational(eval(p), r)) { ok = false; break; }
+                rs.push_back(std::move(r));
+            }
+            if (ok) {
+                for (size_t i = 0; i + 1 < rs.size(); ++i) {
+                    bool step = false;
+                    if (nm == smtlib::LEQ) step = (rs[i] <= rs[i + 1]);
+                    else if (nm == smtlib::LT) step = (rs[i] < rs[i + 1]);
+                    else if (nm == smtlib::GEQ) step = (rs[i] >= rs[i + 1]);
+                    else step = (rs[i] > rs[i + 1]);
+                    if (!step) return th_.false_term();
+                }
+                return th_.true_term();
+            }
+        }
+        if (nm == smtlib::DIVISIBLE && ps.size() == 1 && !fn->indices().empty()) {
+            BigInt d(std::string(fn->indices()[0]));
+            Rational a;
+            if (extract_rational(eval(ps[0]), a) && a.is_integral()) {
+                if (d.is_zero()) return a.is_zero() ? th_.true_term() : th_.false_term();
+                return BigInt::smt_mod(a.numerator(), d.abs()).is_zero() ? th_.true_term() : th_.false_term();
+            }
+        }
+
+        // Arrays
+        if (nm == smtlib::SELECT && ps.size() == 2) {
+            Term* av = eval(ps[0]);
+            Term* iv = eval(ps[1]);
+            bool found = false;
+            Term* val = lookup_array_model(th_, av, iv, found);
+            if (found && val) return val;
+            if (!contains_any(t, fresh_set_)) {
+                Term* fb = base_eval_(t);
+                if (fb) return strip_ann(fb);
+            }
+            Term* sub = subst_ground_terms(th_, t, fresh_vals_);
+            Term* fb = base_eval_(sub);
+            return fb ? strip_ann(fb) : t;
+        }
+        if (nm == smtlib::STORE && ps.size() == 3) {
+            return th_.term(fn, eval(ps[0]), eval(ps[1]), eval(ps[2]));
+        }
+        if (nm == smtlib::CONST_SYM && ps.size() == 1 && t->sort()->real_sort()->is_array_sort()) {
+            return th_.term(fn, eval(ps[0]));
+        }
+
+        // Datatypes
+        if (fn->is_constructor()) {
+            std::vector<Term*> evs;
+            evs.reserve(ps.size());
+            for (Term* p : ps) evs.push_back(eval(p));
+            return th_.term(fn, evs);
+        }
+        if (fn->is_selector() && ps.size() == 1) {
+            Term* dv = eval(ps[0]);
+            if (dv && dv->is_application() && dv->as_app()->function()->is_constructor()) {
+                Sort* ds = dv->sort()->real_sort();
+                if (ds->is_datatype_sort()) {
+                    for (const auto& c : ds->symbol()->dt_constructors()) {
+                        if (c.name == dv->as_app()->function()->name()) {
+                            for (size_t si = 0; si < c.selectors.size() && si < dv->as_app()->num_params(); ++si) {
+                                if (c.selectors[si] == nm) return dv->as_app()->param(si);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!contains_any(t, fresh_set_)) {
+                Term* fb = base_eval_(t);
+                if (fb) return strip_ann(fb);
+            }
+        }
+        if (fn->is_tester() && ps.size() == 1 && fn->indices().size() == 1) {
+            Term* dv = eval(ps[0]);
+            if (dv && dv->is_application() && dv->as_app()->function()->is_constructor()) {
+                return (dv->as_app()->function()->name() == fn->indices()[0]) ? th_.true_term() : th_.false_term();
+            }
+            if (!contains_any(t, fresh_set_)) {
+                Term* fb = base_eval_(t);
+                if (fb) return strip_ann(fb);
+            }
+        }
+
+        // BitVectors (via ModelBuilder::eval_bv_app)
+        if (Term* bv_res = ModelBuilder::eval_bv_app(th_, app, [this](Term* p) { return eval(p); })) {
+            return strip_ann(bv_res);
+        }
+
+        // Fallback (uninterpreted functions, etc.)
+        if (!contains_any(t, fresh_set_)) {
+            Term* fb = base_eval_(t);
+            if (fb) return strip_ann(fb);
+        }
+        Term* sub = subst_ground_terms(th_, t, fresh_vals_);
+        Term* fb = base_eval_(sub);
+        return fb ? strip_ann(fb) : sub;
+    }
+
+private:
+    Theory& th_;
+    EvalFn base_eval_;
+    TermMap fresh_vals_;
+    TermSet fresh_set_;
+};
+
+// Lightweight bottom-up simplification for MBP cubes (selectors, testers, const arrays,
+// identity select-of-store, trivial equalities, BV identities & constant folding).
+Term* simplify_mbp_term(Theory& th, Term* root) {
+    if (!root) return root;
+    Term* cur = strip_ann(root);
+    for (int pass = 0; pass < 4; ++pass) {
+        Term* next = transform_term(th, cur, [&](Term* t) -> Term* {
+            if (!t || !t->is_application()) return t;
+            auto* app = t->as_app();
+            FunctionSymbol* fn = app->function();
+            std::string_view nm = fn->name();
+            auto ps = app->parameters();
+
+            if (nm == smtlib::NOT && ps.size() == 1) {
+                if (ps[0] == th.true_term()) return th.false_term();
+                if (ps[0] == th.false_term()) return th.true_term();
+                if (is_bool_op(ps[0], smtlib::NOT) && ps[0]->as_app()->num_params() == 1) {
+                    return ps[0]->as_app()->param(0);
+                }
+                return t;
+            }
+            if (nm == smtlib::EQUALS && ps.size() == 2) {
+                if (ps[0] == ps[1]) return th.true_term();
+                if (ps[0]->sort()->is_bool_sort()) {
+                    if (ps[0] == th.true_term()) return ps[1];
+                    if (ps[1] == th.true_term()) return ps[0];
+                    if (ps[0] == th.false_term()) return th.mk_not(ps[1]);
+                    if (ps[1] == th.false_term()) return th.mk_not(ps[0]);
+                }
+                Rational r0, r1;
+                if (extract_rational(ps[0], r0) && extract_rational(ps[1], r1)) {
+                    return (r0 == r1) ? th.true_term() : th.false_term();
+                }
+                if (ps[0]->is_constant() && ps[1]->is_constant() &&
+                    ps[0]->as_const()->is_bitvec() && ps[1]->as_const()->is_bitvec()) {
+                    return (ps[0]->as_const()->as_bigint() == ps[1]->as_const()->as_bigint())
+                               ? th.true_term() : th.false_term();
+                }
+                if (ps[0]->is_application() && ps[1]->is_application() &&
+                    ps[0]->as_app()->function()->is_constructor() &&
+                    ps[1]->as_app()->function()->is_constructor() &&
+                    ps[0]->as_app()->function()->name() != ps[1]->as_app()->function()->name()) {
+                    return th.false_term();
+                }
+                return t;
+            }
+            if (nm == smtlib::ITE && ps.size() == 3) {
+                if (ps[0] == th.true_term()) return ps[1];
+                if (ps[0] == th.false_term()) return ps[2];
+                if (ps[1] == ps[2]) return ps[1];
+                return t;
+            }
+            // Datatype reductions
+            if (fn->is_selector() && ps.size() == 1 && ps[0]->is_application() &&
+                ps[0]->as_app()->function()->is_constructor()) {
+                Sort* ds = ps[0]->sort()->real_sort();
+                if (ds->is_datatype_sort()) {
+                    for (const auto& c : ds->symbol()->dt_constructors()) {
+                        if (c.name == ps[0]->as_app()->function()->name()) {
+                            for (size_t si = 0; si < c.selectors.size() && si < ps[0]->as_app()->num_params(); ++si) {
+                                if (c.selectors[si] == nm) return ps[0]->as_app()->param(si);
+                            }
+                        }
+                    }
+                }
+            }
+            if (fn->is_tester() && ps.size() == 1 && ps[0]->is_application() &&
+                ps[0]->as_app()->function()->is_constructor() && fn->indices().size() == 1) {
+                return (fn->indices()[0] == ps[0]->as_app()->function()->name())
+                           ? th.true_term() : th.false_term();
+            }
+            // Array reductions
+            if (nm == smtlib::SELECT && ps.size() == 2 && ps[0]->is_application()) {
+                auto* aa = ps[0]->as_app();
+                std::string_view anm = aa->function()->name();
+                if (anm == smtlib::CONST_SYM && aa->num_params() == 1) return aa->param(0);
+                if (anm == smtlib::STORE && aa->num_params() == 3) {
+                    if (aa->param(1) == ps[1]) return aa->param(2);
+                    if (is_concrete_value_term(th, aa->param(1)) && is_concrete_value_term(th, ps[1])) {
+                        if (values_equal(th, aa->param(1), ps[1])) return aa->param(2);
+                        return th.term(th.get_select_fun(aa->param(0)->sort()), aa->param(0), ps[1]);
+                    }
+                }
+            }
+            // BV algebraic identities & constant folding
+            if (t->sort()->real_sort()->is_bitvec_sort() ||
+                (!ps.empty() && ps[0]->sort()->real_sort()->is_bitvec_sort())) {
+                bool all_const = true;
+                for (Term* p : ps) {
+                    if (!p->is_constant() || !p->as_const()->is_bitvec()) { all_const = false; break; }
+                }
+                if (all_const) {
+                    if (Term* folded = ModelBuilder::eval_bv_app(th, app, [](Term* p) { return p; })) {
+                        return folded;
+                    }
+                }
+                if (nm == smtlib::BVNOT && ps.size() == 1 && ps[0]->is_application() &&
+                    ps[0]->as_app()->function()->name() == smtlib::BVNOT && ps[0]->as_app()->num_params() == 1) {
+                    return ps[0]->as_app()->param(0);
+                }
+                if (nm == smtlib::BVNEG && ps.size() == 1 && ps[0]->is_application() &&
+                    ps[0]->as_app()->function()->name() == smtlib::BVNEG && ps[0]->as_app()->num_params() == 1) {
+                    return ps[0]->as_app()->param(0);
+                }
+                if (nm == smtlib::BVADD && ps.size() == 2) {
+                    if (ps[0]->is_constant() && ps[0]->as_const()->is_bitvec() && ps[0]->as_const()->as_bigint().is_zero()) return ps[1];
+                    if (ps[1]->is_constant() && ps[1]->as_const()->is_bitvec() && ps[1]->as_const()->as_bigint().is_zero()) return ps[0];
+                }
+                if (nm == smtlib::BVSUB && ps.size() == 2) {
+                    if (ps[1]->is_constant() && ps[1]->as_const()->is_bitvec() && ps[1]->as_const()->as_bigint().is_zero()) return ps[0];
+                    if (ps[0] == ps[1]) return th.bitvec_const(BigInt(0), t->sort()->real_sort()->bitvec_width());
+                }
+                if (nm == smtlib::BVXOR && ps.size() == 2) {
+                    if (ps[0]->is_constant() && ps[0]->as_const()->is_bitvec() && ps[0]->as_const()->as_bigint().is_zero()) return ps[1];
+                    if (ps[1]->is_constant() && ps[1]->as_const()->is_bitvec() && ps[1]->as_const()->as_bigint().is_zero()) return ps[0];
+                    if (ps[0] == ps[1]) return th.bitvec_const(BigInt(0), t->sort()->real_sort()->bitvec_width());
+                }
+                if (nm == smtlib::EXTRACT && ps.size() == 1 && fn->indices().size() == 2) {
+                    uint32_t hi = static_cast<uint32_t>(std::stoul(std::string(fn->indices()[0])));
+                    uint32_t lo = static_cast<uint32_t>(std::stoul(std::string(fn->indices()[1])));
+                    uint32_t ws = ps[0]->sort()->real_sort()->bitvec_width();
+                    if (lo == 0 && hi + 1 == ws) return ps[0];
+                    if (ps[0]->is_application()) {
+                        auto* sub = ps[0]->as_app();
+                        std::string_view snm = sub->function()->name();
+                        if (snm == smtlib::EXTRACT && sub->num_params() == 1 && sub->function()->indices().size() == 2) {
+                            uint32_t lo2 = static_cast<uint32_t>(std::stoul(std::string(sub->function()->indices()[1])));
+                            return mk_bv_extract(th, sub->param(0), lo2 + hi, lo2 + lo);
+                        }
+                        if (snm == smtlib::CONCAT && sub->num_params() == 2) {
+                            Term* a_hi = sub->param(0);
+                            Term* b_lo = sub->param(1);
+                            uint32_t wb = b_lo->sort()->real_sort()->bitvec_width();
+                            if (hi < wb) return mk_bv_extract(th, b_lo, hi, lo);
+                            if (lo >= wb) return mk_bv_extract(th, a_hi, hi - wb, lo - wb);
+                            return mk_bv_concat(th, mk_bv_extract(th, a_hi, hi - wb, 0),
+                                                mk_bv_extract(th, b_lo, wb - 1, lo));
+                        }
+                    }
+                }
+            }
+            return t;
+        });
+        if (next == cur) break;
+        cur = next;
+    }
+    return cur;
+}
+
+void dedup_and_clean_lits(Theory& th, std::vector<Term*>& lits) {
+    TermSet seen;
+    std::vector<Term*> out;
+    out.reserve(lits.size());
+    for (Term* raw : lits) {
+        Term* t = simplify_mbp_term(th, raw);
+        if (!t || t == th.true_term()) continue;
+        if (is_bool_op(t, smtlib::AND)) {
+            std::vector<Term*> stk{t};
+            while (!stk.empty()) {
+                Term* c = strip_ann(stk.back());
+                stk.pop_back();
+                if (!c || c == th.true_term()) continue;
+                if (is_bool_op(c, smtlib::AND)) {
+                    auto ps = c->as_app()->parameters();
+                    for (size_t i = ps.size(); i-- > 0;) stk.push_back(ps[i]);
+                } else if (seen.insert(c).second) {
+                    out.push_back(c);
+                }
+            }
+        } else if (seen.insert(t).second) {
+            out.push_back(t);
+        }
+    }
+    lits.swap(out);
+}
+
+void collect_cube_rec_impl(Theory& th,
+                           const EvalFn& eval_fn,
+                           Term* raw,
+                           bool polarity,
+                           TermSet& seen,
+                           std::vector<Term*>& out) {
     Term* t = strip_ann(raw);
     if (!t) return;
     while (is_bool_op(t, smtlib::NOT) && t->as_app()->num_params() == 1) {
@@ -720,17 +1433,17 @@ void collect_cube_rec(Theory& th,
         std::string_view nm = app->function()->name();
         auto ps = app->parameters();
         if (nm == smtlib::AND && polarity) {
-            for (Term* p : ps) collect_cube_rec(th, eval_fn, p, true, seen, out);
+            for (Term* p : ps) collect_cube_rec_impl(th, eval_fn, p, true, seen, out);
             return;
         }
         if (nm == smtlib::OR && !polarity) {
-            for (Term* p : ps) collect_cube_rec(th, eval_fn, p, false, seen, out);
+            for (Term* p : ps) collect_cube_rec_impl(th, eval_fn, p, false, seen, out);
             return;
         }
         if (nm == smtlib::OR && polarity) {
             for (Term* p : ps) {
                 if (eval_bool(th, eval_fn, p)) {
-                    collect_cube_rec(th, eval_fn, p, true, seen, out);
+                    collect_cube_rec_impl(th, eval_fn, p, true, seen, out);
                     return;
                 }
             }
@@ -739,7 +1452,7 @@ void collect_cube_rec(Theory& th,
         if (nm == smtlib::AND && !polarity) {
             for (Term* p : ps) {
                 if (!eval_bool(th, eval_fn, p)) {
-                    collect_cube_rec(th, eval_fn, p, false, seen, out);
+                    collect_cube_rec_impl(th, eval_fn, p, false, seen, out);
                     return;
                 }
             }
@@ -749,23 +1462,79 @@ void collect_cube_rec(Theory& th,
             if (polarity) {
                 for (size_t i = 0; i + 1 < ps.size(); ++i) {
                     if (!eval_bool(th, eval_fn, ps[i])) {
-                        collect_cube_rec(th, eval_fn, ps[i], false, seen, out);
+                        collect_cube_rec_impl(th, eval_fn, ps[i], false, seen, out);
                         return;
                     }
                 }
-                collect_cube_rec(th, eval_fn, ps.back(), true, seen, out);
+                collect_cube_rec_impl(th, eval_fn, ps.back(), true, seen, out);
             } else {
                 for (size_t i = 0; i + 1 < ps.size(); ++i) {
-                    collect_cube_rec(th, eval_fn, ps[i], true, seen, out);
+                    collect_cube_rec_impl(th, eval_fn, ps[i], true, seen, out);
                 }
-                collect_cube_rec(th, eval_fn, ps.back(), false, seen, out);
+                collect_cube_rec_impl(th, eval_fn, ps.back(), false, seen, out);
             }
             return;
         }
         if (nm == smtlib::ITE && ps.size() == 3) {
             bool cval = eval_bool(th, eval_fn, ps[0]);
-            collect_cube_rec(th, eval_fn, ps[0], cval, seen, out);
-            collect_cube_rec(th, eval_fn, cval ? ps[1] : ps[2], polarity, seen, out);
+            collect_cube_rec_impl(th, eval_fn, ps[0], cval, seen, out);
+            collect_cube_rec_impl(th, eval_fn, cval ? ps[1] : ps[2], polarity, seen, out);
+            return;
+        }
+        // Decompose Bool equality / xor when at least one side is compound or true/false.
+        if (nm == smtlib::EQUALS && ps.size() == 2 && ps[0]->sort()->is_bool_sort()) {
+            Term* p0 = strip_ann(ps[0]);
+            Term* p1 = strip_ann(ps[1]);
+            if (!is_bare_bool_sym(th, p0) || !is_bare_bool_sym(th, p1)) {
+                bool v0 = eval_bool(th, eval_fn, p0);
+                bool v1 = eval_bool(th, eval_fn, p1);
+                collect_cube_rec_impl(th, eval_fn, p0, v0, seen, out);
+                collect_cube_rec_impl(th, eval_fn, p1, v1, seen, out);
+                return;
+            }
+        }
+        if (nm == smtlib::XOR && ps.size() >= 2 && ps[0]->sort()->is_bool_sort()) {
+            for (Term* p : ps) {
+                bool vp = eval_bool(th, eval_fn, p);
+                collect_cube_rec_impl(th, eval_fn, p, vp, seen, out);
+            }
+            return;
+        }
+        // Decompose chainable equality (= a b c ...) and pairwise (distinct a b ...)
+        if (nm == smtlib::EQUALS && ps.size() > 2) {
+            if (polarity) {
+                for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                    collect_cube_rec_impl(th, eval_fn, th.mk_eq(ps[i], ps[i + 1]), true, seen, out);
+                }
+            } else {
+                for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                    Term* eqi = th.mk_eq(ps[i], ps[i + 1]);
+                    if (!eval_bool(th, eval_fn, eqi)) {
+                        collect_cube_rec_impl(th, eval_fn, eqi, false, seen, out);
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        if (nm == smtlib::DISTINCT && ps.size() >= 2) {
+            if (polarity) {
+                for (size_t i = 0; i < ps.size(); ++i) {
+                    for (size_t j = i + 1; j < ps.size(); ++j) {
+                        collect_cube_rec_impl(th, eval_fn, th.mk_eq(ps[i], ps[j]), false, seen, out);
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < ps.size(); ++i) {
+                    for (size_t j = i + 1; j < ps.size(); ++j) {
+                        Term* eq = th.mk_eq(ps[i], ps[j]);
+                        if (eval_bool(th, eval_fn, eq)) {
+                            collect_cube_rec_impl(th, eval_fn, eq, true, seen, out);
+                            return;
+                        }
+                    }
+                }
+            }
             return;
         }
     }
@@ -773,63 +1542,1881 @@ void collect_cube_rec(Theory& th,
     if (seen.insert(lit).second) out.push_back(lit);
 }
 
+// Split non-Boolean ITE terms and multi-arity distinct/equals touching `elim_set`.
+void normalize_cube_for_elim(Theory& th,
+                             const MbpEval& meval,
+                             std::vector<Term*>& lits,
+                             const TermSet& elim_set) {
+    EvalFn efn = meval.as_fn();
+    bool changed = true;
+    int guard = 0;
+    while (changed && guard++ < 16) {
+        changed = false;
+        std::vector<Term*> next;
+        TermSet extra_seen;
+        std::vector<Term*> extra_conds;
+        for (Term* raw : lits) {
+            Term* lit = simplify_mbp_term(th, raw);
+            if (!lit || lit == th.true_term()) continue;
+            if (!contains_any(lit, elim_set)) {
+                next.push_back(lit);
+                continue;
+            }
+            // Strip negation for distinct / n-ary =
+            bool neg = false;
+            Term* atom = strip_ann(lit);
+            while (is_bool_op(atom, smtlib::NOT) && atom->as_app()->num_params() == 1) {
+                neg = !neg;
+                atom = strip_ann(atom->as_app()->param(0));
+            }
+            if (atom->is_application()) {
+                auto* app = atom->as_app();
+                std::string_view nm = app->function()->name();
+                auto ps = app->parameters();
+                if ((nm == smtlib::DISTINCT && ps.size() >= 2) ||
+                    (nm == smtlib::EQUALS && ps.size() > 2)) {
+                    collect_cube_rec_impl(th, efn, atom, !neg, extra_seen, extra_conds);
+                    changed = true;
+                    continue;
+                }
+            }
+            // Eliminate any ITE subterms inside this literal using model polarity.
+            bool had_ite = false;
+            Term* rewritten = transform_term(th, lit, [&](Term* sub) -> Term* {
+                if (!sub || !sub->is_application()) return sub;
+                auto* sapp = sub->as_app();
+                if (sapp->function()->name() == smtlib::ITE && sapp->num_params() == 3) {
+                    had_ite = true;
+                    bool cv = meval.eval_bool(sapp->param(0));
+                    collect_cube_rec_impl(th, efn, sapp->param(0), cv, extra_seen, extra_conds);
+                    return cv ? sapp->param(1) : sapp->param(2);
+                }
+                return sub;
+            });
+            if (had_ite) changed = true;
+            next.push_back(simplify_mbp_term(th, rewritten));
+        }
+        for (Term* ec : extra_conds) next.push_back(ec);
+        dedup_and_clean_lits(th, next);
+        lits.swap(next);
+    }
+}
+
+// Parse a literal as (neg, lhs, rhs) if it is `(= lhs rhs)` or `(not (= lhs rhs))`.
+bool parse_eq_lit(Term* lit, bool& is_neg, Term*& lhs, Term*& rhs) {
+    is_neg = false;
+    Term* t = strip_ann(lit);
+    while (is_bool_op(t, smtlib::NOT) && t->as_app()->num_params() == 1) {
+        is_neg = !is_neg;
+        t = strip_ann(t->as_app()->param(0));
+    }
+    if (t && t->is_application() && t->as_app()->function()->name() == smtlib::EQUALS &&
+        t->as_app()->num_params() == 2) {
+        lhs = strip_ann(t->as_app()->param(0));
+        rhs = strip_ann(t->as_app()->param(1));
+        return true;
+    }
+    return false;
+}
+
+// Count occurrences of `target` inside `root` (stops at 2).
+uint32_t count_occurrences(Term* root, Term* target) {
+    if (!root || !target) return 0;
+    uint32_t cnt = 0;
+    std::vector<Term*> stk{root};
+    while (!stk.empty() && cnt < 2) {
+        Term* t = strip_ann(stk.back());
+        stk.pop_back();
+        if (!t) continue;
+        if (t == target) {
+            ++cnt;
+            continue;
+        }
+        if (t->is_application()) {
+            for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+        } else if (t->is_let()) {
+            for (Term* v : t->as_let()->values()) stk.push_back(v);
+            stk.push_back(t->as_let()->subterm());
+        }
+    }
+    return cnt;
+}
+
+bool contains_term(Term* root, Term* target) {
+    return count_occurrences(root, target) > 0;
+}
+
+// Eliminate variables in `elim_set` that have an exact defining equality `(= v rhs)`
+// (or unit-coefficient linear equality over Int/Real) where `v` does not occur in `rhs`.
+void apply_exact_eq_substitutions(Theory& th,
+                                  std::vector<Term*>& lits,
+                                  TermSet& elim_set) {
+    bool progress = true;
+    while (progress && !elim_set.empty()) {
+        progress = false;
+        for (size_t i = 0; i < lits.size(); ++i) {
+            bool neg = false;
+            Term *lhs = nullptr, *rhs = nullptr;
+            if (!parse_eq_lit(lits[i], neg, lhs, rhs) || neg) continue;
+
+            Term* solved_var = nullptr;
+            Term* solved_rhs = nullptr;
+            if (elim_set.count(lhs) && !contains_term(rhs, lhs)) {
+                solved_var = lhs;
+                solved_rhs = rhs;
+            } else if (elim_set.count(rhs) && !contains_term(lhs, rhs)) {
+                solved_var = rhs;
+                solved_rhs = lhs;
+            } else if (lhs->sort()->real_sort()->is_numeric_sort() &&
+                       rhs->sort()->real_sort()->is_numeric_sort()) {
+                // Check unit-coefficient linear equality `(+/- 1) * v + rest = 0` for any numeric elim var v.
+                SMTAffineTerm diff = SMTAffineTerm::from_term(lhs);
+                diff.add(Rational::mone(), SMTAffineTerm::from_term(rhs));
+                for (const auto& se : diff.summands()) {
+                    Term* cand = se.key;
+                    if (!elim_set.count(cand)) continue;
+                    bool is_int = cand->sort()->real_sort()->is_int_sort();
+                    if (is_int && !(se.value == Rational::one() || se.value == Rational::mone())) {
+                        continue;
+                    }
+                    if (!is_int && se.value.is_zero()) continue;
+                    // Verify cand does not also occur nested inside another summand key
+                    bool nested = false;
+                    for (const auto& se2 : diff.summands()) {
+                        if (se2.key != cand && contains_term(se2.key, cand)) {
+                            nested = true;
+                            break;
+                        }
+                    }
+                    if (nested) continue;
+                    SMTAffineTerm rest = diff;
+                    rest.add(se.value.negate(), cand);
+                    rest.mul(Rational::mone().div(se.value));
+                    solved_var = cand;
+                    solved_rhs = rest.to_term(th, cand->sort());
+                    break;
+                }
+            }
+
+            if (solved_var && solved_rhs) {
+                TermMap sub{{solved_var, solved_rhs}};
+                std::vector<Term*> next;
+                next.reserve(lits.size());
+                for (size_t j = 0; j < lits.size(); ++j) {
+                    if (j == i) continue;
+                    next.push_back(simplify_mbp_term(th, subst_ground_terms(th, lits[j], sub)));
+                }
+                dedup_and_clean_lits(th, next);
+                lits.swap(next);
+                elim_set.erase(solved_var);
+                progress = true;
+                break;
+            }
+        }
+    }
+}
+
+// Forward declaration of the unified staged elimination pipeline.
+void eliminate_all_vars(Theory& th,
+                        MbpEval& meval,
+                        std::vector<Term*>& lits,
+                        std::vector<Term*> elim_vars);
+
+// ---------------------- Datatype MBP Helpers ----------------------
+
+bool find_dt_ctor_index(SortSymbol* dsym, std::string_view ctor_name, size_t& out_ci) {
+    const auto& ctors = dsym->dt_constructors();
+    for (size_t ci = 0; ci < ctors.size(); ++ci) {
+        if (ctors[ci].name == ctor_name) {
+            out_ci = ci;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Decompose constructor equalities & disequalities touching `elim_set`.
+bool decompose_dt_eqs(Theory& th,
+                      const MbpEval& meval,
+                      std::vector<Term*>& lits,
+                      const TermSet& elim_set) {
+    bool changed_any = false;
+    bool progress = true;
+    int guard = 0;
+    while (progress && guard++ < 32) {
+        progress = false;
+        std::vector<Term*> next;
+        next.reserve(lits.size());
+        for (Term* raw : lits) {
+            Term* lit = simplify_mbp_term(th, raw);
+            if (!lit || lit == th.true_term()) continue;
+            if (!contains_any(lit, elim_set)) {
+                next.push_back(lit);
+                continue;
+            }
+            bool neg = false;
+            Term *lhs = nullptr, *rhs = nullptr;
+            if (!parse_eq_lit(lit, neg, lhs, rhs) || !lhs->sort()->real_sort()->is_datatype_sort()) {
+                next.push_back(lit);
+                continue;
+            }
+            bool l_ctor = lhs->is_application() && lhs->as_app()->function()->is_constructor();
+            bool r_ctor = rhs->is_application() && rhs->as_app()->function()->is_constructor();
+
+            if (l_ctor && r_ctor) {
+                auto* la = lhs->as_app();
+                auto* ra = rhs->as_app();
+                if (la->function()->name() != ra->function()->name()) {
+                    if (neg) {
+                        // Distinct constructors: disequality is a tautology.
+                        progress = true;
+                        changed_any = true;
+                        continue;
+                    }
+                    // Impossible in a valid model.
+                    return false;
+                }
+                if (!neg) {
+                    // Constructor injectivity: C(a_1..a_k) = C(b_1..b_k) <=> /\ a_j = b_j
+                    for (size_t j = 0; j < la->num_params() && j < ra->num_params(); ++j) {
+                        next.push_back(simplify_mbp_term(th, th.mk_eq(la->param(j), ra->param(j))));
+                    }
+                    progress = true;
+                    changed_any = true;
+                    continue;
+                }
+                // Model-guided disequality split: pick j with M(a_j) != M(b_j) (preferring elim-free).
+                size_t best_j = la->num_params();
+                for (size_t j = 0; j < la->num_params() && j < ra->num_params(); ++j) {
+                    if (!values_equal(th, meval.eval(la->param(j)), meval.eval(ra->param(j)))) {
+                        best_j = j;
+                        if (!contains_any(la->param(j), elim_set) && !contains_any(ra->param(j), elim_set)) {
+                            break;
+                        }
+                    }
+                }
+                if (best_j >= la->num_params()) return false;
+                next.push_back(simplify_mbp_term(th, th.mk_not(th.mk_eq(la->param(best_j), ra->param(best_j)))));
+                progress = true;
+                changed_any = true;
+                continue;
+            }
+
+            if (l_ctor != r_ctor) {
+                Term* ct = l_ctor ? lhs : rhs;
+                Term* ot = l_ctor ? rhs : lhs;
+                auto* ca = ct->as_app();
+                Sort* ds = ct->sort()->real_sort();
+                SortSymbol* dsym = ds->symbol();
+                size_t ci = 0;
+                if (!find_dt_ctor_index(dsym, ca->function()->name(), ci)) {
+                    next.push_back(lit);
+                    continue;
+                }
+                if (!neg) {
+                    // C(a_1..a_k) = ot <=> ((_ is C) ot) /\ /\ a_j = (sel_j ot)
+                    // (Skip if ot is itself an elim var so exact equality substitution can eliminate ot directly.)
+                    if (elim_set.count(ot) && !contains_term(ct, ot)) {
+                        next.push_back(lit);
+                        continue;
+                    }
+                    FunctionSymbol* tester = th.instantiate_dt_tester(dsym, ca->function()->name(), ds);
+                    next.push_back(simplify_mbp_term(th, th.term(tester, ot)));
+                    for (size_t si = 0; si < ca->num_params(); ++si) {
+                        FunctionSymbol* sel = th.instantiate_dt_selector(dsym, ci, si, ds->args());
+                        next.push_back(simplify_mbp_term(th, th.mk_eq(ca->param(si), th.term(sel, ot))));
+                    }
+                    progress = true;
+                    changed_any = true;
+                    continue;
+                }
+                // Negated: C(a_1..a_k) != ot
+                Term* ot_val = meval.eval(ot);
+                if (ot_val && ot_val->is_application() && ot_val->as_app()->function()->is_constructor()) {
+                    if (ot_val->as_app()->function()->name() != ca->function()->name()) {
+                        // Different constructor in model: not((_ is C) ot) implies C(...) != ot!
+                        FunctionSymbol* tester = th.instantiate_dt_tester(dsym, ca->function()->name(), ds);
+                        next.push_back(simplify_mbp_term(th, th.mk_not(th.term(tester, ot))));
+                        progress = true;
+                        changed_any = true;
+                        continue;
+                    }
+                    // Same constructor in model: pick field j where M(a_j) != M(sel_j(ot)).
+                    // Sound unconditionally: a_j != sel_j(ot) => C(a_1..a_k) != ot.
+                    size_t best_j = ca->num_params();
+                    for (size_t si = 0; si < ca->num_params() && si < ot_val->as_app()->num_params(); ++si) {
+                        if (!values_equal(th, meval.eval(ca->param(si)), ot_val->as_app()->param(si))) {
+                            best_j = si;
+                            if (!contains_any(ca->param(si), elim_set)) break;
+                        }
+                    }
+                    if (best_j < ca->num_params()) {
+                        FunctionSymbol* sel = th.instantiate_dt_selector(dsym, ci, best_j, ds->args());
+                        next.push_back(simplify_mbp_term(th, th.mk_not(th.mk_eq(ca->param(best_j), th.term(sel, ot)))));
+                        progress = true;
+                        changed_any = true;
+                        continue;
+                    }
+                }
+            }
+            next.push_back(lit);
+        }
+        dedup_and_clean_lits(th, next);
+        lits.swap(next);
+    }
+    (void)changed_any;
+    return true;
+}
+
+// ---------------------- Array MBP Helpers ----------------------
+
+// Extract base array and (index, value) write chain from `store(... store(base, i_1, v_1) ..., i_k, v_k)`.
+// `writes` is ordered innermost-to-outermost.
+Term* peel_store_chain(Term* t, std::vector<std::pair<Term*, Term*>>& writes) {
+    writes.clear();
+    Term* cur = strip_ann(t);
+    while (cur && cur->is_application() && cur->as_app()->function()->name() == smtlib::STORE &&
+           cur->as_app()->num_params() == 3) {
+        auto* app = cur->as_app();
+        writes.emplace_back(strip_ann(app->param(1)), strip_ann(app->param(2)));
+        cur = strip_ann(app->param(0));
+    }
+    std::reverse(writes.begin(), writes.end());
+    return cur;
+}
+
+// Bottom-up read-over-write normalization on all terms in `lits` touching `elim_set`:
+// - `(select (const d) j)` -> `d`
+// - `(select (store arr i v) j)`:
+//     if M(i) == M(j): emit `(= i j)` and replace with `v`
+//     else:            emit `(not (= i j))` and replace with `(select arr j)`
+void normalize_array_row(Theory& th,
+                         const MbpEval& meval,
+                         std::vector<Term*>& lits,
+                         const TermSet& elim_set,
+                         bool normalize_all_stores = false) {
+    bool changed = true;
+    int guard = 0;
+    while (changed && guard++ < 64) {
+        changed = false;
+        std::vector<Term*> extra;
+        TermSet extra_seen;
+        for (Term*& lit : lits) {
+            if (!normalize_all_stores && !contains_any(lit, elim_set)) continue;
+            Term* nl = transform_term(th, lit, [&](Term* t) -> Term* {
+                if (!t || !t->is_application()) return t;
+                auto* app = t->as_app();
+                if (app->function()->name() != smtlib::SELECT || app->num_params() != 2) return t;
+                Term* arr = strip_ann(app->param(0));
+                Term* idx = strip_ann(app->param(1));
+                if (!arr->is_application()) return t;
+                auto* aa = arr->as_app();
+                std::string_view anm = aa->function()->name();
+                if (anm == smtlib::CONST_SYM && aa->num_params() == 1) {
+                    changed = true;
+                    return aa->param(0);
+                }
+                if (anm == smtlib::STORE && aa->num_params() == 3) {
+                    if (!normalize_all_stores && !contains_any(t, elim_set)) return t;
+                    Term* si = strip_ann(aa->param(1));
+                    Term* sv = strip_ann(aa->param(2));
+                    Term* inner = strip_ann(aa->param(0));
+                    changed = true;
+                    if (si == idx) return sv;
+                    Term* siv = meval.eval(si);
+                    Term* idxv = meval.eval(idx);
+                    if (values_equal(th, siv, idxv)) {
+                        Term* eq = simplify_mbp_term(th, th.mk_eq(si, idx));
+                        if (eq != th.true_term() && extra_seen.insert(eq).second) extra.push_back(eq);
+                        return sv;
+                    } else {
+                        Term* neq = simplify_mbp_term(th, th.mk_not(th.mk_eq(si, idx)));
+                        if (neq != th.true_term() && extra_seen.insert(neq).second) extra.push_back(neq);
+                        return th.term(th.get_select_fun(inner->sort()), inner, idx);
+                    }
+                }
+                return t;
+            });
+            lit = simplify_mbp_term(th, nl);
+        }
+        for (Term* e : extra) lits.push_back(e);
+        dedup_and_clean_lits(th, lits);
+    }
+}
+
+// Check if `target` ONLY occurs as `param(0)` of `(select target idx)` (and nowhere inside `idx` or elsewhere).
+bool occurs_only_as_select_base(Term* root, Term* target) {
+    if (!root || !target) return true;
+    std::vector<Term*> stk{root};
+    TermSet vis;
+    while (!stk.empty()) {
+        Term* t = strip_ann(stk.back());
+        stk.pop_back();
+        if (!t || !vis.insert(t).second) continue;
+        if (t == target) return false;
+        if (t->is_application()) {
+            auto* app = t->as_app();
+            if (app->function()->name() == smtlib::SELECT && app->num_params() == 2 &&
+                strip_ann(app->param(0)) == target) {
+                stk.push_back(app->param(1));
+                continue;
+            }
+            for (Term* p : app->parameters()) stk.push_back(p);
+        } else if (t->is_let()) {
+            for (Term* v : t->as_let()->values()) stk.push_back(v);
+            stk.push_back(t->as_let()->subterm());
+        }
+    }
+    return true;
+}
+
+// Find a witness index term (or concrete index value) where M(select(lhs, k)) != M(select(rhs, k)).
+// Sets `out_is_fresh_val = true` if the returned Term* is a concrete model constant that should
+// be wrapped in a fresh index variable rather than used as an existing symbolic cube term.
+Term* find_array_diff_witness(Theory& th,
+                              const MbpEval& meval,
+                              Term* lhs,
+                              Term* rhs,
+                              const std::vector<Term*>& lits,
+                              const TermSet& elim_set,
+                              bool& out_is_fresh_val) {
+    out_is_fresh_val = false;
+    Sort* arr_s = lhs->sort()->real_sort();
+    Sort* idx_s = arr_s->args()[0]->real_sort();
+    FunctionSymbol* sel_f = th.get_select_fun(arr_s);
+
+    auto differs_at = [&](Term* idx) -> bool {
+        Term* vl = meval.eval(th.term(sel_f, lhs, idx));
+        Term* vr = meval.eval(th.term(sel_f, rhs, idx));
+        return !values_equal(th, vl, vr);
+    };
+
+    // 1. Try existing index terms appearing in the cube (preferring elim-free terms).
+    std::vector<Term*> cand_clean, cand_other;
+    TermSet seen_cand;
+    {
+        TermSet vis;
+        std::vector<Term*> stk(lits.begin(), lits.end());
+        while (!stk.empty()) {
+            Term* t = strip_ann(stk.back());
+            stk.pop_back();
+            if (!t || !vis.insert(t).second) continue;
+            if (t->sort()->real_sort()->equals_sort(idx_s) && !t->sort()->is_bool_sort()) {
+                if (seen_cand.insert(t).second) {
+                    if (!contains_any(t, elim_set)) cand_clean.push_back(t);
+                    else cand_other.push_back(t);
+                }
+            }
+            if (t->is_application()) {
+                for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+            }
+        }
+    }
+    for (Term* c : cand_clean) {
+        if (differs_at(c)) return c;
+    }
+    for (Term* c : cand_other) {
+        if (differs_at(c)) return c;
+    }
+
+    // 2. Inspect concrete store keys in M(lhs) and M(rhs).
+    Term* ml = meval.eval(lhs);
+    Term* mr = meval.eval(rhs);
+    std::vector<std::pair<Term*, Term*>> el, er;
+    Term *bl = nullptr, *br = nullptr;
+    decompose_array_model(ml, el, bl);
+    decompose_array_model(mr, er, br);
+    std::vector<Term*> model_keys;
+    for (const auto& [k, _] : el) model_keys.push_back(k);
+    for (const auto& [k, _] : er) model_keys.push_back(k);
+    for (Term* k : model_keys) {
+        if (differs_at(k)) {
+            out_is_fresh_val = true;
+            return k;
+        }
+    }
+
+    // 3. Mint a fresh concrete index outside `model_keys` (when const defaults differ).
+    auto key_used = [&](Term* k) {
+        for (Term* mk : model_keys) {
+            if (values_equal(th, mk, k)) return true;
+        }
+        return false;
+    };
+    if (idx_s->is_int_sort() || idx_s->is_real_sort()) {
+        for (int64_t v = 0; v < 256; ++v) {
+            Term* kc = th.constant(Rational::value_of(v), idx_s);
+            if (!key_used(kc) && differs_at(kc)) {
+                out_is_fresh_val = true;
+                return kc;
+            }
+        }
+        Rational max_k = Rational::zero();
+        for (Term* mk : model_keys) {
+            Rational r;
+            if (extract_rational(mk, r) && r > max_k) max_k = r;
+        }
+        Term* kc = th.constant(max_k.add(Rational::one()), idx_s);
+        if (differs_at(kc)) {
+            out_is_fresh_val = true;
+            return kc;
+        }
+    } else if (idx_s->is_bitvec_sort()) {
+        uint32_t w = idx_s->bitvec_width();
+        uint64_t lim = (w >= 8) ? 256ULL : (1ULL << w);
+        for (uint64_t v = 0; v < lim; ++v) {
+            Term* kc = th.bitvec_const(BigInt(v), w);
+            if (!key_used(kc) && differs_at(kc)) {
+                out_is_fresh_val = true;
+                return kc;
+            }
+        }
+    } else if (idx_s->is_bool_sort()) {
+        for (Term* kc : {static_cast<Term*>(th.false_term()), static_cast<Term*>(th.true_term())}) {
+            if (differs_at(kc)) {
+                out_is_fresh_val = true;
+                return kc;
+            }
+        }
+    }
+    return nullptr;
+}
+
+// ---------------------- BitVec MBP Helpers ----------------------
+
+BigInt bv_norm(const BigInt& x, uint32_t w) {
+    BigInt m = BigInt::pow2(w);
+    BigInt r = BigInt::smt_mod(x, m);
+    if (r.is_negative()) r += m;
+    return r;
+}
+
+BigInt bv_to_signed(const BigInt& u, uint32_t w) {
+    BigInt half = BigInt::pow2(w - 1);
+    if (u >= half) return u - BigInt::pow2(w);
+    return u;
+}
+
+// Multiplicative inverse of an odd BigInt `a` modulo 2^w via quadratic Hensel lifting.
+bool bv_odd_inverse(const BigInt& a_in, uint32_t w, BigInt& out_inv) {
+    BigInt a = bv_norm(a_in, w);
+    if (BigInt::smt_mod(a, BigInt(2)).is_zero()) return false;
+    BigInt mod = BigInt::pow2(w);
+    BigInt inv(1);
+    for (uint32_t bits = 1; bits < w; bits *= 2) {
+        // inv = inv * (2 - a * inv) mod 2^w
+        inv = bv_norm(inv * (BigInt(2) - a * inv), w);
+    }
+    if (bv_norm(a * inv, w) != BigInt(1)) return false;
+    out_inv = inv;
+    return true;
+}
+
+// Collect linear BV sum over `bvadd` / `bvsub` / `bvneg` / `bvmul(const, _)` mod 2^w.
+void collect_bv_affine(Term* raw,
+                       const BigInt& sign_mult,
+                       uint32_t w,
+                       std::unordered_map<Term*, BigInt, TermPtrHash, TermPtrEq>& coeffs,
+                       BigInt& const_acc) {
+    Term* t = strip_ann(raw);
+    if (!t) return;
+    if (t->is_constant() && t->as_const()->is_bitvec()) {
+        const_acc = bv_norm(const_acc + sign_mult * t->as_const()->as_bigint(), w);
+        return;
+    }
+    if (t->is_application()) {
+        auto* app = t->as_app();
+        std::string_view nm = app->function()->name();
+        auto ps = app->parameters();
+        if (nm == smtlib::BVADD && ps.size() >= 2) {
+            for (Term* p : ps) collect_bv_affine(p, sign_mult, w, coeffs, const_acc);
+            return;
+        }
+        if (nm == smtlib::BVSUB && ps.size() == 2) {
+            collect_bv_affine(ps[0], sign_mult, w, coeffs, const_acc);
+            collect_bv_affine(ps[1], bv_norm(-sign_mult, w), w, coeffs, const_acc);
+            return;
+        }
+        if (nm == smtlib::BVNEG && ps.size() == 1) {
+            collect_bv_affine(ps[0], bv_norm(-sign_mult, w), w, coeffs, const_acc);
+            return;
+        }
+        if (nm == smtlib::BVMUL && ps.size() == 2) {
+            if (ps[0]->is_constant() && ps[0]->as_const()->is_bitvec()) {
+                collect_bv_affine(ps[1], bv_norm(sign_mult * ps[0]->as_const()->as_bigint(), w),
+                                  w, coeffs, const_acc);
+                return;
+            }
+            if (ps[1]->is_constant() && ps[1]->as_const()->is_bitvec()) {
+                collect_bv_affine(ps[0], bv_norm(sign_mult * ps[1]->as_const()->as_bigint(), w),
+                                  w, coeffs, const_acc);
+                return;
+            }
+        }
+    }
+    auto it = coeffs.find(t);
+    if (it == coeffs.end()) {
+        BigInt c = bv_norm(sign_mult, w);
+        if (!c.is_zero()) coeffs.emplace(t, std::move(c));
+    } else {
+        BigInt nc = bv_norm(it->second + sign_mult, w);
+        if (nc.is_zero()) coeffs.erase(it);
+        else it->second = std::move(nc);
+    }
+}
+
+Term* build_bv_affine_term(Theory& th,
+                           uint32_t w,
+                           const std::unordered_map<Term*, BigInt, TermPtrHash, TermPtrEq>& coeffs,
+                           const BigInt& const_acc) {
+    std::vector<Term*> vars;
+    vars.reserve(coeffs.size());
+    for (const auto& [v, _] : coeffs) vars.push_back(v);
+    std::sort(vars.begin(), vars.end());
+
+    BigInt mod = BigInt::pow2(w);
+    BigInt neg_one = mod - BigInt(1);
+    std::vector<Term*> parts;
+    for (Term* v : vars) {
+        const BigInt& c = coeffs.at(v);
+        if (c.is_zero()) continue;
+        if (c == BigInt(1)) {
+            parts.push_back(v);
+        } else if (c == neg_one) {
+            parts.push_back(mk_bv_un(th, smtlib::BVNEG, v));
+        } else {
+            parts.push_back(mk_bv_bin(th, smtlib::BVMUL, th.bitvec_const(c, w), v));
+        }
+    }
+    BigInt cn = bv_norm(const_acc, w);
+    if (!cn.is_zero() || parts.empty()) {
+        parts.push_back(th.bitvec_const(cn, w));
+    }
+    Term* acc = parts[0];
+    for (size_t i = 1; i < parts.size(); ++i) {
+        acc = mk_bv_bin(th, smtlib::BVADD, acc, parts[i]);
+    }
+    return simplify_mbp_term(th, acc);
+}
+
+// Try to solve `cur = target` for a single-occurrence BV variable `v` via word-level inversion.
+// May append exact side conditions to `side_conds` and smaller-width fresh BV vars to `fresh_bv_queue`.
+bool invert_bv_eq_for_var(Theory& th,
+                          MbpEval& meval,
+                          Term* cur,
+                          Term* target,
+                          Term* v,
+                          Term*& out_v_rhs,
+                          std::vector<Term*>& side_conds,
+                          std::deque<Term*>& fresh_bv_queue,
+                          TermSet& bv_elim_set) {
+    cur = strip_ann(cur);
+    target = strip_ann(target);
+    if (cur == v) {
+        out_v_rhs = simplify_mbp_term(th, target);
+        return true;
+    }
+    if (!cur->is_application()) return false;
+    auto* app = cur->as_app();
+    FunctionSymbol* fn = app->function();
+    std::string_view nm = fn->name();
+    auto ps = app->parameters();
+
+    if (nm == smtlib::BVNOT && ps.size() == 1) {
+        return invert_bv_eq_for_var(th, meval, ps[0], mk_bv_un(th, smtlib::BVNOT, target),
+                                    v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+    }
+    if (nm == smtlib::BVNEG && ps.size() == 1) {
+        return invert_bv_eq_for_var(th, meval, ps[0], mk_bv_un(th, smtlib::BVNEG, target),
+                                    v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+    }
+    if (nm == smtlib::BVADD && ps.size() >= 2) {
+        size_t hit = ps.size();
+        for (size_t i = 0; i < ps.size(); ++i) {
+            if (contains_term(ps[i], v)) {
+                if (hit != ps.size()) return false;
+                hit = i;
+            }
+        }
+        if (hit == ps.size()) return false;
+        Term* nt = target;
+        for (size_t i = 0; i < ps.size(); ++i) {
+            if (i != hit) nt = mk_bv_bin(th, smtlib::BVSUB, nt, ps[i]);
+        }
+        return invert_bv_eq_for_var(th, meval, ps[hit], nt, v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+    }
+    if (nm == smtlib::BVSUB && ps.size() == 2) {
+        bool in0 = contains_term(ps[0], v);
+        bool in1 = contains_term(ps[1], v);
+        if (in0 && !in1) {
+            return invert_bv_eq_for_var(th, meval, ps[0], mk_bv_bin(th, smtlib::BVADD, target, ps[1]),
+                                        v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+        }
+        if (!in0 && in1) {
+            return invert_bv_eq_for_var(th, meval, ps[1], mk_bv_bin(th, smtlib::BVSUB, ps[0], target),
+                                        v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+        }
+        return false;
+    }
+    if (nm == smtlib::BVXOR && ps.size() >= 2) {
+        size_t hit = ps.size();
+        for (size_t i = 0; i < ps.size(); ++i) {
+            if (contains_term(ps[i], v)) {
+                if (hit != ps.size()) return false;
+                hit = i;
+            }
+        }
+        if (hit == ps.size()) return false;
+        Term* nt = target;
+        for (size_t i = 0; i < ps.size(); ++i) {
+            if (i != hit) nt = mk_bv_bin(th, smtlib::BVXOR, nt, ps[i]);
+        }
+        return invert_bv_eq_for_var(th, meval, ps[hit], nt, v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+    }
+    if (nm == smtlib::BVMUL && ps.size() == 2) {
+        uint32_t w = cur->sort()->real_sort()->bitvec_width();
+        BigInt inv;
+        if (ps[0]->is_constant() && ps[0]->as_const()->is_bitvec() &&
+            !contains_term(ps[0], v) && bv_odd_inverse(ps[0]->as_const()->as_bigint(), w, inv)) {
+            return invert_bv_eq_for_var(th, meval, ps[1],
+                                        mk_bv_bin(th, smtlib::BVMUL, th.bitvec_const(inv, w), target),
+                                        v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+        }
+        if (ps[1]->is_constant() && ps[1]->as_const()->is_bitvec() &&
+            !contains_term(ps[1], v) && bv_odd_inverse(ps[1]->as_const()->as_bigint(), w, inv)) {
+            return invert_bv_eq_for_var(th, meval, ps[0],
+                                        mk_bv_bin(th, smtlib::BVMUL, th.bitvec_const(inv, w), target),
+                                        v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+        }
+        return false;
+    }
+    if (nm == smtlib::CONCAT && ps.size() == 2) {
+        uint32_t w_lo = ps[1]->sort()->real_sort()->bitvec_width();
+        uint32_t w_tot = target->sort()->real_sort()->bitvec_width();
+        bool in0 = contains_term(ps[0], v);
+        bool in1 = contains_term(ps[1], v);
+        if (in0 && !in1) {
+            side_conds.push_back(simplify_mbp_term(th, th.mk_eq(ps[1], mk_bv_extract(th, target, w_lo - 1, 0))));
+            return invert_bv_eq_for_var(th, meval, ps[0], mk_bv_extract(th, target, w_tot - 1, w_lo),
+                                        v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+        }
+        if (!in0 && in1) {
+            side_conds.push_back(simplify_mbp_term(th, th.mk_eq(ps[0], mk_bv_extract(th, target, w_tot - 1, w_lo))));
+            return invert_bv_eq_for_var(th, meval, ps[1], mk_bv_extract(th, target, w_lo - 1, 0),
+                                        v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+        }
+        return false;
+    }
+    if (nm == smtlib::EXTRACT && ps.size() == 1 && fn->indices().size() == 2) {
+        uint32_t hi = static_cast<uint32_t>(std::stoul(std::string(fn->indices()[0])));
+        uint32_t lo = static_cast<uint32_t>(std::stoul(std::string(fn->indices()[1])));
+        uint32_t w_sub = ps[0]->sort()->real_sort()->bitvec_width();
+        Term* sub_val = meval.eval(ps[0]);
+        if (!sub_val || !sub_val->is_constant() || !sub_val->as_const()->is_bitvec()) return false;
+        BigInt sval = sub_val->as_const()->as_bigint();
+
+        Term* recon = target;
+        // Introduce fresh smaller-width BV variables for unconstrained upper/lower slices
+        // (guaranteed termination because their widths are strictly smaller than w_sub).
+        if (hi + 1 < w_sub) {
+            uint32_t w_hi = w_sub - 1 - hi;
+            BigInt hi_bits = bv_norm(BigInt::smt_div(sval, BigInt::pow2(hi + 1)), w_hi);
+            Term* f_hi = th.create_fresh_term_variable("mbp_bv", th.get_bitvec_sort(w_hi));
+            meval.set_fresh(f_hi, th.bitvec_const(hi_bits, w_hi));
+            fresh_bv_queue.push_back(f_hi);
+            bv_elim_set.insert(f_hi);
+            recon = mk_bv_concat(th, f_hi, recon);
+        }
+        if (lo > 0) {
+            BigInt lo_bits = bv_norm(sval, lo);
+            Term* f_lo = th.create_fresh_term_variable("mbp_bv", th.get_bitvec_sort(lo));
+            meval.set_fresh(f_lo, th.bitvec_const(lo_bits, lo));
+            fresh_bv_queue.push_back(f_lo);
+            bv_elim_set.insert(f_lo);
+            recon = mk_bv_concat(th, recon, f_lo);
+        }
+        return invert_bv_eq_for_var(th, meval, ps[0], recon, v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+    }
+    if (nm == smtlib::ZERO_EXTEND && ps.size() == 1 && fn->indices().size() == 1) {
+        uint32_t k = static_cast<uint32_t>(std::stoul(std::string(fn->indices()[0])));
+        uint32_t w_sub = ps[0]->sort()->real_sort()->bitvec_width();
+        if (k > 0) {
+            side_conds.push_back(simplify_mbp_term(
+                th, th.mk_eq(mk_bv_extract(th, target, w_sub + k - 1, w_sub), th.bitvec_const(BigInt(0), k))));
+        }
+        return invert_bv_eq_for_var(th, meval, ps[0], mk_bv_extract(th, target, w_sub - 1, 0),
+                                    v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+    }
+    if (nm == smtlib::SIGN_EXTEND && ps.size() == 1 && fn->indices().size() == 1) {
+        uint32_t k = static_cast<uint32_t>(std::stoul(std::string(fn->indices()[0])));
+        uint32_t w_sub = ps[0]->sort()->real_sort()->bitvec_width();
+        if (k > 0) {
+            Term* sign_bit = mk_bv_extract(th, target, w_sub - 1, w_sub - 1);
+            Term* ext_expected = mk_bv_repeat(th, k, sign_bit);
+            side_conds.push_back(simplify_mbp_term(
+                th, th.mk_eq(mk_bv_extract(th, target, w_sub + k - 1, w_sub), ext_expected)));
+        }
+        return invert_bv_eq_for_var(th, meval, ps[0], mk_bv_extract(th, target, w_sub - 1, 0),
+                                    v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+    }
+    if (nm == smtlib::ROTATE_LEFT && ps.size() == 1 && fn->indices().size() == 1) {
+        uint32_t k = static_cast<uint32_t>(std::stoul(std::string(fn->indices()[0])));
+        return invert_bv_eq_for_var(th, meval, ps[0], mk_bv_rot(th, smtlib::ROTATE_RIGHT, k, target),
+                                    v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+    }
+    if (nm == smtlib::ROTATE_RIGHT && ps.size() == 1 && fn->indices().size() == 1) {
+        uint32_t k = static_cast<uint32_t>(std::stoul(std::string(fn->indices()[0])));
+        return invert_bv_eq_for_var(th, meval, ps[0], mk_bv_rot(th, smtlib::ROTATE_LEFT, k, target),
+                                    v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+    }
+    return false;
+}
+
+// Try pure unsigned or pure signed bound projection for BV variable `v`.
+// Succeeds when every literal mentioning `v` is a direct comparison (`bvult/ule/ugt/uge`
+// or `bvslt/sle/sgt/sge`, or `!=`) with `v` on one side and a `v`-free term on the other.
+bool try_project_bv_bounds(Theory& th,
+                           const MbpEval& meval,
+                           std::vector<Term*>& lits,
+                           Term* v) {
+    uint32_t w = v->sort()->real_sort()->bitvec_width();
+    Term* v_val_t = meval.eval(v);
+    if (!v_val_t || !v_val_t->is_constant() || !v_val_t->as_const()->is_bitvec()) return false;
+    BigInt v_u = v_val_t->as_const()->as_bigint();
+
+    struct BoundSpec {
+        bool is_signed = false;
+        bool is_lower = false; // true: bound <= v (or <); false: v <= bound (or <)
+        bool is_strict = false;
+        Term* bound = nullptr;
+    };
+
+    bool saw_unsigned = false;
+    bool saw_signed = false;
+    std::vector<BoundSpec> specs;
+    std::vector<Term*> kept;
+    std::vector<Term*> diseq_others;
+
+    for (Term* lit : lits) {
+        if (!contains_term(lit, v)) {
+            kept.push_back(lit);
+            continue;
+        }
+        bool neg = false;
+        Term* atom = strip_ann(lit);
+        while (is_bool_op(atom, smtlib::NOT) && atom->as_app()->num_params() == 1) {
+            neg = !neg;
+            atom = strip_ann(atom->as_app()->param(0));
+        }
+        if (!atom->is_application() || atom->as_app()->num_params() != 2) return false;
+        auto* app = atom->as_app();
+        std::string_view nm = app->function()->name();
+        Term* a = strip_ann(app->param(0));
+        Term* b = strip_ann(app->param(1));
+
+        bool a_is_v = (a == v && !contains_term(b, v));
+        bool b_is_v = (b == v && !contains_term(a, v));
+        if (!a_is_v && !b_is_v) return false;
+        Term* other = a_is_v ? b : a;
+
+        if (nm == smtlib::EQUALS) {
+            if (!neg) return false; // Positive equalities handled earlier
+            diseq_others.push_back(other);
+            continue;
+        }
+
+        // Canonicalize comparison with `v` vs `other`.
+        bool is_s = false;
+        bool v_is_left = a_is_v;
+        bool lt_dir = false; // true: left <(=) right; false: left >(=) right
+        bool strict = false;
+
+        if (nm == smtlib::BVULT)      { is_s = false; lt_dir = true;  strict = true;  }
+        else if (nm == smtlib::BVULE) { is_s = false; lt_dir = true;  strict = false; }
+        else if (nm == smtlib::BVUGT) { is_s = false; lt_dir = false; strict = true;  }
+        else if (nm == smtlib::BVUGE) { is_s = false; lt_dir = false; strict = false; }
+        else if (nm == smtlib::BVSLT) { is_s = true;  lt_dir = true;  strict = true;  }
+        else if (nm == smtlib::BVSLE) { is_s = true;  lt_dir = true;  strict = false; }
+        else if (nm == smtlib::BVSGT) { is_s = true;  lt_dir = false; strict = true;  }
+        else if (nm == smtlib::BVSGE) { is_s = true;  lt_dir = false; strict = false; }
+        else return false;
+
+        if (neg) {
+            lt_dir = !lt_dir;
+            strict = !strict;
+        }
+        // If `v` is on the right, flip comparison direction so it is `v <op> other`.
+        if (!v_is_left) lt_dir = !lt_dir;
+        // Now: lt_dir == true means `v < other` or `v <= other` (upper bound on v);
+        //      lt_dir == false means `v > other` or `v >= other` (lower bound on v).
+        if (is_s) saw_signed = true;
+        else saw_unsigned = true;
+        specs.push_back(BoundSpec{is_s, !lt_dir, strict, other});
+    }
+
+    if (saw_signed && saw_unsigned) return false;
+    bool use_signed = saw_signed;
+
+    auto ord_val = [&](const BigInt& u) -> BigInt {
+        return use_signed ? bv_to_signed(u, w) : u;
+    };
+    BigInt v_ord = ord_val(v_u);
+
+    // Split disequalities `v != other` into strict bounds using model ordering.
+    for (Term* other : diseq_others) {
+        Term* ov = meval.eval(other);
+        if (!ov || !ov->is_constant() || !ov->as_const()->is_bitvec()) return false;
+        BigInt o_ord = ord_val(ov->as_const()->as_bigint());
+        if (v_ord == o_ord) return false;
+        if (v_ord > o_ord) {
+            specs.push_back(BoundSpec{use_signed, true, true, other});  // other < v
+        } else {
+            specs.push_back(BoundSpec{use_signed, false, true, other}); // v < other
+        }
+    }
+
+    // Tighten strict bounds to non-strict bounds with overflow/underflow guards.
+    Term* one = th.bitvec_const(BigInt(1), w);
+    BigInt min_u = use_signed ? BigInt::pow2(w - 1) : BigInt(0);
+    BigInt max_u = use_signed ? (BigInt::pow2(w - 1) - BigInt(1)) : (BigInt::pow2(w) - BigInt(1));
+    Term* min_t = th.bitvec_const(min_u, w);
+    Term* max_t = th.bitvec_const(max_u, w);
+
+    std::vector<std::pair<Term*, BigInt>> lbs, ubs;
+    std::vector<Term*> guards;
+
+    for (const BoundSpec& sp : specs) {
+        Term* bv = meval.eval(sp.bound);
+        if (!bv || !bv->is_constant() || !bv->as_const()->is_bitvec()) return false;
+        BigInt b_ord = ord_val(bv->as_const()->as_bigint());
+        if (sp.is_lower) {
+            if (sp.is_strict) {
+                guards.push_back(simplify_mbp_term(th, th.mk_not(th.mk_eq(sp.bound, max_t))));
+                Term* tight = simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVADD, sp.bound, one));
+                lbs.emplace_back(tight, b_ord + BigInt(1));
+            } else {
+                lbs.emplace_back(sp.bound, b_ord);
+            }
+        } else {
+            if (sp.is_strict) {
+                guards.push_back(simplify_mbp_term(th, th.mk_not(th.mk_eq(sp.bound, min_t))));
+                Term* tight = simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVSUB, sp.bound, one));
+                ubs.emplace_back(tight, b_ord - BigInt(1));
+            } else {
+                ubs.emplace_back(sp.bound, b_ord);
+            }
+        }
+    }
+
+    std::string_view le_op = use_signed ? smtlib::BVSLE : smtlib::BVULE;
+    Term* witness = nullptr;
+    if (!lbs.empty()) {
+        size_t best = 0;
+        for (size_t i = 1; i < lbs.size(); ++i) {
+            if (lbs[i].second > lbs[best].second) best = i;
+        }
+        witness = lbs[best].first;
+    } else if (!ubs.empty()) {
+        size_t best = 0;
+        for (size_t i = 1; i < ubs.size(); ++i) {
+            if (ubs[i].second < ubs[best].second) best = i;
+        }
+        witness = ubs[best].first;
+    }
+
+    for (Term* g : guards) kept.push_back(g);
+    if (witness) {
+        for (const auto& [lb, _] : lbs) {
+            if (lb != witness) kept.push_back(simplify_mbp_term(th, mk_bv_bin(th, le_op, lb, witness)));
+        }
+        for (const auto& [ub, _] : ubs) {
+            if (ub != witness) kept.push_back(simplify_mbp_term(th, mk_bv_bin(th, le_op, witness, ub)));
+        }
+    }
+    dedup_and_clean_lits(th, kept);
+    lits.swap(kept);
+    return true;
+}
+
+// Check if `v` appears anywhere outside pure linear arithmetic literals (e.g. inside select/UF/DT/nonlinear).
+bool var_is_linear_in_cube(Term* v,
+                           const std::vector<Term*>& lits,
+                           const EvalFn& eval_fn,
+                           bool is_int) {
+    TermSet single{v};
+    for (Term* lit : lits) {
+        if (!contains_term(lit, v)) continue;
+        LinearConstraint lc;
+        if (!parse_linear_literal(lit, eval_fn, single, is_int, lc)) return false;
+    }
+    return true;
+}
+
 } // namespace
+
+// ---------------------- project_dt_cube ----------------------
+
+bool project_dt_cube(Theory& th,
+                     const EvalFn& eval_fn,
+                     const std::vector<Term*>& literals,
+                     const std::vector<Term*>& elim_vars,
+                     std::vector<Term*>& out_literals,
+                     std::vector<Term*>* out_fresh_vars,
+                     TermMap* out_fresh_vals) {
+    out_literals.clear();
+    MbpEval meval(th, eval_fn, out_fresh_vals);
+    std::vector<Term*> cur = literals;
+    dedup_and_clean_lits(th, cur);
+
+    std::deque<Term*> dt_queue;
+    TermSet dt_elim_set;
+    for (Term* v : elim_vars) {
+        if (v && v->sort()->real_sort()->is_datatype_sort() && dt_elim_set.insert(v).second) {
+            dt_queue.push_back(v);
+        }
+    }
+    if (dt_queue.empty()) {
+        out_literals = std::move(cur);
+        return true;
+    }
+
+    std::vector<Term*> local_fresh_vars;
+    size_t steps = 0;
+    constexpr size_t kMaxDtSteps = 256;
+
+    while (!dt_queue.empty() && steps++ < kMaxDtSteps) {
+        normalize_cube_for_elim(th, meval, cur, dt_elim_set);
+        if (!decompose_dt_eqs(th, meval, cur, dt_elim_set)) return false;
+        apply_exact_eq_substitutions(th, cur, dt_elim_set);
+
+        Term* v = dt_queue.front();
+        dt_queue.pop_front();
+        if (!dt_elim_set.count(v)) continue; // Already eliminated via equality substitution
+
+        bool still_present = false;
+        for (Term* l : cur) {
+            if (contains_term(l, v)) { still_present = true; break; }
+        }
+        if (!still_present) {
+            dt_elim_set.erase(v);
+            continue;
+        }
+
+        // Model-guided constructor expansion: v = Ctor(f_1, ..., f_k)
+        Term* mv = meval.eval(v);
+        Sort* ds = v->sort()->real_sort();
+        if (!mv || !mv->is_application() || !mv->as_app()->function()->is_constructor()) {
+            // Sound fallback: if model value isn't a constructor app, cannot expand cleanly.
+            return false;
+        }
+        auto* mapp = mv->as_app();
+        size_t ci = 0;
+        if (!find_dt_ctor_index(ds->symbol(), mapp->function()->name(), ci)) {
+            return false;
+        }
+        FunctionSymbol* ctor_fn = th.instantiate_dt_constructor(ds->symbol(), ci, ds->args());
+        const auto& cinfo = ds->symbol()->dt_constructors()[ci];
+
+        std::vector<Term*> field_vars;
+        field_vars.reserve(cinfo.selectors.size());
+        for (size_t si = 0; si < cinfo.selectors.size(); ++si) {
+            FunctionSymbol* sel_fn = th.instantiate_dt_selector(ds->symbol(), ci, si, ds->args());
+            Sort* fs = sel_fn->return_sort();
+            Term* fv = th.create_fresh_term_variable("mbp_dt", fs);
+            Term* fval = (si < mapp->num_params()) ? mapp->param(si) : meval.eval(th.term(sel_fn, v));
+            meval.set_fresh(fv, fval);
+            field_vars.push_back(fv);
+            if (fs->real_sort()->is_datatype_sort()) {
+                if (dt_elim_set.insert(fv).second) dt_queue.push_back(fv);
+            } else {
+                local_fresh_vars.push_back(fv);
+            }
+        }
+
+        Term* expanded = th.term(ctor_fn, field_vars);
+        TermMap sub{{v, expanded}};
+        for (Term*& l : cur) {
+            l = simplify_mbp_term(th, subst_ground_terms(th, l, sub));
+        }
+        dt_elim_set.erase(v);
+        dedup_and_clean_lits(th, cur);
+    }
+
+    if (!dt_queue.empty()) return false;
+    // Final decomposition for any remaining constructor constraints touching fresh vars
+    if (!local_fresh_vars.empty()) {
+        TermSet fset(local_fresh_vars.begin(), local_fresh_vars.end());
+        if (!decompose_dt_eqs(th, meval, cur, fset)) return false;
+    }
+
+    // Verify no DT elim vars remain.
+    for (Term* v : elim_vars) {
+        if (!v || !v->sort()->real_sort()->is_datatype_sort()) continue;
+        for (Term* l : cur) {
+            if (contains_term(l, v)) return false;
+        }
+    }
+
+    if (out_fresh_vars && out_fresh_vals) {
+        for (Term* fv : local_fresh_vars) {
+            out_fresh_vars->push_back(fv);
+            auto it = meval.fresh_vals().find(fv);
+            if (it != meval.fresh_vals().end()) (*out_fresh_vals)[fv] = it->second;
+        }
+    } else if (!local_fresh_vars.empty()) {
+        // Standalone call: eliminate all created fresh non-DT field variables before returning.
+        eliminate_all_vars(th, meval, cur, local_fresh_vars);
+    }
+
+    dedup_and_clean_lits(th, cur);
+    out_literals = std::move(cur);
+    return true;
+}
+
+// ---------------------- project_array_cube ----------------------
+
+bool project_array_cube(Theory& th,
+                        const EvalFn& eval_fn,
+                        const std::vector<Term*>& literals,
+                        const std::vector<Term*>& elim_vars,
+                        std::vector<Term*>& out_literals,
+                        std::vector<Term*>* out_fresh_vars,
+                        TermMap* out_fresh_vals) {
+    out_literals.clear();
+    MbpEval meval(th, eval_fn, out_fresh_vals);
+    std::vector<Term*> cur = literals;
+    dedup_and_clean_lits(th, cur);
+
+    std::deque<Term*> arr_queue;
+    TermSet arr_elim_set;
+    for (Term* v : elim_vars) {
+        if (v && v->sort()->real_sort()->is_array_sort() && arr_elim_set.insert(v).second) {
+            arr_queue.push_back(v);
+        }
+    }
+    if (arr_queue.empty()) {
+        out_literals = std::move(cur);
+        return true;
+    }
+
+    std::vector<Term*> local_fresh_vars;
+    auto register_fresh = [&](Term* fv, Term* fval) {
+        meval.set_fresh(fv, fval);
+        if (fv->sort()->real_sort()->is_array_sort()) {
+            if (arr_elim_set.insert(fv).second) arr_queue.push_back(fv);
+        } else {
+            local_fresh_vars.push_back(fv);
+        }
+    };
+
+    size_t steps = 0;
+    constexpr size_t kMaxArrSteps = 256;
+
+    while (!arr_queue.empty() && steps++ < kMaxArrSteps) {
+        normalize_cube_for_elim(th, meval, cur, arr_elim_set);
+        normalize_array_row(th, meval, cur, arr_elim_set, true);
+        apply_exact_eq_substitutions(th, cur, arr_elim_set);
+        normalize_array_row(th, meval, cur, arr_elim_set, true);
+
+        Term* a = arr_queue.front();
+        arr_queue.pop_front();
+        if (!arr_elim_set.count(a)) continue;
+
+        bool still_present = false;
+        for (Term* l : cur) {
+            if (contains_term(l, a)) { still_present = true; break; }
+        }
+        if (!still_present) {
+            arr_elim_set.erase(a);
+            continue;
+        }
+
+        Sort* arr_s = a->sort()->real_sort();
+        Sort* elem_s = arr_s->args()[1];
+        FunctionSymbol* sel_f = th.get_select_fun(arr_s);
+        FunctionSymbol* sto_f = th.get_store_fun(arr_s);
+
+        // Phase 1: Eliminate array equalities & disequalities involving `a`.
+        bool eliminated_a = false;
+        bool arr_eq_progress = true;
+        int eq_guard = 0;
+        while (arr_eq_progress && !eliminated_a && eq_guard++ < 32) {
+            arr_eq_progress = false;
+            normalize_array_row(th, meval, cur, arr_elim_set);
+
+            for (size_t i = 0; i < cur.size(); ++i) {
+                bool neg = false;
+                Term *lhs = nullptr, *rhs = nullptr;
+                if (!parse_eq_lit(cur[i], neg, lhs, rhs)) continue;
+                if (!lhs->sort()->real_sort()->is_array_sort()) continue;
+                if (!contains_term(lhs, a) && !contains_term(rhs, a)) continue;
+
+                if (!neg) {
+                    // Direct equality `a = other`
+                    if (lhs == a && !contains_term(rhs, a)) {
+                        TermMap sub{{a, rhs}};
+                        cur.erase(cur.begin() + static_cast<std::ptrdiff_t>(i));
+                        for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, sub));
+                        arr_elim_set.erase(a);
+                        normalize_array_row(th, meval, cur, arr_elim_set, true);
+                        eliminated_a = true;
+                        break;
+                    }
+                    if (rhs == a && !contains_term(lhs, a)) {
+                        TermMap sub{{a, lhs}};
+                        cur.erase(cur.begin() + static_cast<std::ptrdiff_t>(i));
+                        for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, sub));
+                        arr_elim_set.erase(a);
+                        normalize_array_row(th, meval, cur, arr_elim_set, true);
+                        eliminated_a = true;
+                        break;
+                    }
+
+                    std::vector<std::pair<Term*, Term*>> wl, wr;
+                    Term* bl = peel_store_chain(lhs, wl);
+                    Term* br = peel_store_chain(rhs, wr);
+
+                    // Same-base store equality: store(...a...) = store(...a...)
+                    if (bl == a && br == a) {
+                        std::vector<Term*> keys;
+                        TermSet seen_k;
+                        for (const auto& [k, _] : wl) {
+                            if (seen_k.insert(k).second) keys.push_back(k);
+                        }
+                        for (const auto& [k, _] : wr) {
+                            if (seen_k.insert(k).second) keys.push_back(k);
+                        }
+                        cur.erase(cur.begin() + static_cast<std::ptrdiff_t>(i));
+                        for (Term* k : keys) {
+                            cur.push_back(simplify_mbp_term(th, th.mk_eq(th.term(sel_f, lhs, k), th.term(sel_f, rhs, k))));
+                        }
+                        normalize_array_row(th, meval, cur, arr_elim_set);
+                        arr_eq_progress = true;
+                        break;
+                    }
+
+                    // Store-chain inversion: (= (store inner idx val) other) where `a` is the base
+                    // of `lhs` (or `rhs`) and `a` does not occur in `other`, `idx`, or `val`.
+                    auto try_invert_store_eq = [&](Term* s_side, Term* o_side) -> bool {
+                        if (!s_side->is_application() ||
+                            s_side->as_app()->function()->name() != smtlib::STORE ||
+                            s_side->as_app()->num_params() != 3) {
+                            return false;
+                        }
+                        std::vector<std::pair<Term*, Term*>> ws;
+                        if (peel_store_chain(s_side, ws) != a) return false;
+                        if (contains_term(o_side, a)) return false;
+                        Term* inner = strip_ann(s_side->as_app()->param(0));
+                        Term* idx = strip_ann(s_side->as_app()->param(1));
+                        Term* val = strip_ann(s_side->as_app()->param(2));
+                        if (contains_term(idx, a) || contains_term(val, a)) return false;
+
+                        // Exact equivalence:
+                        //   store(inner, idx, val) = o_side
+                        //   <=> select(o_side, idx) = val /\ exists w. inner = store(o_side, idx, w)
+                        Term* w = th.create_fresh_term_variable("mbp_arr", elem_s);
+                        Term* w_val = meval.eval(th.term(sel_f, inner, idx));
+                        register_fresh(w, w_val);
+                        cur[i] = simplify_mbp_term(th, th.mk_eq(inner, th.term(sto_f, o_side, idx, w)));
+                        cur.push_back(simplify_mbp_term(th, th.mk_eq(th.term(sel_f, o_side, idx), val)));
+                        return true;
+                    };
+                    if (try_invert_store_eq(lhs, rhs) || try_invert_store_eq(rhs, lhs)) {
+                        normalize_array_row(th, meval, cur, arr_elim_set);
+                        arr_eq_progress = true;
+                        break;
+                    }
+                } else {
+                    // Array disequality: (not (= lhs rhs)) -> (not (= (select lhs k) (select rhs k)))
+                    bool is_fresh_val = false;
+                    Term* wit = find_array_diff_witness(th, meval, lhs, rhs, cur, arr_elim_set, is_fresh_val);
+                    if (!wit) return false;
+                    Term* idx_term = wit;
+                    if (is_fresh_val) {
+                        Sort* idx_s = lhs->sort()->real_sort()->args()[0];
+                        Term* kv = th.create_fresh_term_variable("mbp_idx", idx_s);
+                        register_fresh(kv, wit);
+                        idx_term = kv;
+                    }
+                    FunctionSymbol* lsel = th.get_select_fun(lhs->sort());
+                    cur[i] = simplify_mbp_term(th, th.mk_not(th.mk_eq(th.term(lsel, lhs, idx_term),
+                                                                      th.term(lsel, rhs, idx_term))));
+                    normalize_array_row(th, meval, cur, arr_elim_set);
+                    arr_eq_progress = true;
+                    break;
+                }
+            }
+        }
+        if (eliminated_a) continue;
+
+        // Phase 2: Flatten nested selects `(select a (... (select a s) ...))` innermost-first.
+        bool flat_progress = true;
+        int flat_guard = 0;
+        while (flat_progress && flat_guard++ < 32) {
+            flat_progress = false;
+            Term* inner_sel = nullptr;
+            // Search for any `(select a s)` that appears INSIDE the index of another `(select a t)`.
+            auto find_nested = [&](Term* root) {
+                TermSet vis;
+                std::vector<std::pair<Term*, bool>> stk{{root, false}};
+                while (!stk.empty() && !inner_sel) {
+                    auto [t, in_a_idx] = stk.back();
+                    stk.pop_back();
+                    t = strip_ann(t);
+                    if (!t) continue;
+                    if (!in_a_idx && !vis.insert(t).second) continue;
+                    if (t->is_application()) {
+                        auto* app = t->as_app();
+                        if (app->function()->name() == smtlib::SELECT && app->num_params() == 2 &&
+                            strip_ann(app->param(0)) == a) {
+                            Term* idx = strip_ann(app->param(1));
+                            if (in_a_idx && !contains_term(idx, a)) {
+                                inner_sel = t;
+                                return;
+                            }
+                            stk.emplace_back(idx, true);
+                            continue;
+                        }
+                        for (Term* p : app->parameters()) stk.emplace_back(p, in_a_idx);
+                    }
+                }
+            };
+            for (Term* l : cur) {
+                find_nested(l);
+                if (inner_sel) break;
+            }
+            if (inner_sel) {
+                Term* e = th.create_fresh_term_variable("mbp_sel", elem_s);
+                register_fresh(e, meval.eval(inner_sel));
+                TermMap sub{{inner_sel, e}};
+                for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, sub));
+                cur.push_back(simplify_mbp_term(th, th.mk_eq(inner_sel, e)));
+                flat_progress = true;
+            }
+        }
+
+        // Phase 3: Check if `a` now occurs ONLY as base of `(select a t_k)`.
+        bool pure_selects = true;
+        for (Term* l : cur) {
+            if (!occurs_only_as_select_base(l, a)) {
+                pure_selects = false;
+                break;
+            }
+        }
+        if (!pure_selects) {
+            // Sound fallback when `a` is trapped inside an opaque UF or nested non-select context:
+            // substitute its concrete model value if available.
+            Term* ma = meval.eval(a);
+            if (ma && is_concrete_value_term(th, ma)) {
+                TermMap sub{{a, ma}};
+                for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, sub));
+                arr_elim_set.erase(a);
+                normalize_array_row(th, meval, cur, arr_elim_set);
+                continue;
+            }
+            return false;
+        }
+
+        // Phase 4: Ackermann / index-equality projection!
+        // Collect all distinct `(select a t_1), ..., (select a t_m)`.
+        std::vector<Term*> select_terms;
+        TermSet seen_sel;
+        {
+            TermSet vis;
+            std::vector<Term*> stk(cur.begin(), cur.end());
+            while (!stk.empty()) {
+                Term* t = strip_ann(stk.back());
+                stk.pop_back();
+                if (!t || !vis.insert(t).second) continue;
+                if (t->is_application()) {
+                    auto* app = t->as_app();
+                    if (app->function()->name() == smtlib::SELECT && app->num_params() == 2 &&
+                        strip_ann(app->param(0)) == a) {
+                        if (seen_sel.insert(t).second) select_terms.push_back(t);
+                    }
+                    for (Term* p : app->parameters()) stk.push_back(p);
+                }
+            }
+        }
+
+        // Partition selects into equivalence classes by M(index).
+        // Within each class, share ONE fresh element variable `e_c` (so t_p = t_q => e_c = e_c
+        // holds vacuously); between distinct classes, emit `(not (= t_p t_q))`.
+        struct IdxClass {
+            Term* rep_idx_val = nullptr;
+            Term* fresh_elem = nullptr;
+            std::vector<Term*> idx_terms;
+            std::vector<Term*> sel_terms;
+        };
+        std::vector<IdxClass> classes;
+        for (Term* st : select_terms) {
+            Term* idx = strip_ann(st->as_app()->param(1));
+            Term* idx_val = meval.eval(idx);
+            size_t found = classes.size();
+            for (size_t c = 0; c < classes.size(); ++c) {
+                if (values_equal(th, classes[c].rep_idx_val, idx_val)) {
+                    found = c;
+                    break;
+                }
+            }
+            if (found == classes.size()) {
+                Term* ev = th.create_fresh_term_variable("mbp_el", elem_s);
+                register_fresh(ev, meval.eval(st));
+                classes.push_back(IdxClass{idx_val, ev, {idx}, {st}});
+            } else {
+                classes[found].idx_terms.push_back(idx);
+                classes[found].sel_terms.push_back(st);
+            }
+        }
+
+        TermMap sel_sub;
+        for (const auto& cls : classes) {
+            for (Term* st : cls.sel_terms) sel_sub[st] = cls.fresh_elem;
+        }
+        for (Term*& l : cur) {
+            l = simplify_mbp_term(th, subst_ground_terms(th, l, sel_sub));
+        }
+        // Emit disequalities between indices in distinct classes.
+        for (size_t c1 = 0; c1 < classes.size(); ++c1) {
+            for (size_t c2 = c1 + 1; c2 < classes.size(); ++c2) {
+                for (Term* t1 : classes[c1].idx_terms) {
+                    for (Term* t2 : classes[c2].idx_terms) {
+                        Term* neq = simplify_mbp_term(th, th.mk_not(th.mk_eq(t1, t2)));
+                        if (neq != th.true_term()) cur.push_back(neq);
+                    }
+                }
+            }
+        }
+        arr_elim_set.erase(a);
+        dedup_and_clean_lits(th, cur);
+    }
+
+    if (!arr_queue.empty()) return false;
+    for (Term* v : elim_vars) {
+        if (!v || !v->sort()->real_sort()->is_array_sort()) continue;
+        for (Term* l : cur) {
+            if (contains_term(l, v)) return false;
+        }
+    }
+
+    if (out_fresh_vars && out_fresh_vals) {
+        for (Term* fv : local_fresh_vars) {
+            out_fresh_vars->push_back(fv);
+            auto it = meval.fresh_vals().find(fv);
+            if (it != meval.fresh_vals().end()) (*out_fresh_vals)[fv] = it->second;
+        }
+    } else if (!local_fresh_vars.empty()) {
+        eliminate_all_vars(th, meval, cur, local_fresh_vars);
+    }
+
+    dedup_and_clean_lits(th, cur);
+    out_literals = std::move(cur);
+    return true;
+}
+
+// ---------------------- project_bv_cube ----------------------
+
+bool project_bv_cube(Theory& th,
+                     const EvalFn& eval_fn,
+                     const std::vector<Term*>& literals,
+                     const std::vector<Term*>& elim_vars,
+                     std::vector<Term*>& out_literals) {
+    out_literals.clear();
+    MbpEval meval(th, eval_fn);
+    std::vector<Term*> cur = literals;
+    dedup_and_clean_lits(th, cur);
+
+    std::deque<Term*> bv_queue;
+    TermSet bv_elim_set;
+    for (Term* v : elim_vars) {
+        if (v && v->sort()->real_sort()->is_bitvec_sort() && bv_elim_set.insert(v).second) {
+            bv_queue.push_back(v);
+        }
+    }
+    if (bv_queue.empty()) {
+        out_literals = std::move(cur);
+        return true;
+    }
+
+    size_t steps = 0;
+    constexpr size_t kMaxBvSteps = 256;
+
+    while (!bv_queue.empty() && steps++ < kMaxBvSteps) {
+        normalize_cube_for_elim(th, meval, cur, bv_elim_set);
+        apply_exact_eq_substitutions(th, cur, bv_elim_set);
+
+        Term* v = bv_queue.front();
+        bv_queue.pop_front();
+        if (!bv_elim_set.count(v)) continue;
+
+        bool still_present = false;
+        for (Term* l : cur) {
+            if (contains_term(l, v)) { still_present = true; break; }
+        }
+        if (!still_present) {
+            bv_elim_set.erase(v);
+            continue;
+        }
+
+        // 1. Word-level equality inversion (affine BV equations OR single-occurrence invertible paths).
+        bool eliminated = false;
+        for (size_t i = 0; i < cur.size() && !eliminated; ++i) {
+            bool neg = false;
+            Term *lhs = nullptr, *rhs = nullptr;
+            if (!parse_eq_lit(cur[i], neg, lhs, rhs) || neg) continue;
+            if (!lhs->sort()->real_sort()->is_bitvec_sort()) continue;
+            if (!contains_term(lhs, v) && !contains_term(rhs, v)) continue;
+
+            uint32_t w = lhs->sort()->real_sort()->bitvec_width();
+
+            // 1a. Try affine BV equation solver over bvadd/bvsub/bvneg/bvmul(const, _).
+            if (w == v->sort()->real_sort()->bitvec_width()) {
+                std::unordered_map<Term*, BigInt, TermPtrHash, TermPtrEq> coeffs;
+                BigInt c_acc(0);
+                collect_bv_affine(lhs, BigInt(1), w, coeffs, c_acc);
+                collect_bv_affine(rhs, bv_norm(BigInt(-1), w), w, coeffs, c_acc);
+                bool nested_v = false;
+                for (const auto& [k, _] : coeffs) {
+                    if (k != v && contains_term(k, v)) { nested_v = true; break; }
+                }
+                if (!nested_v) {
+                    auto it = coeffs.find(v);
+                    if (it == coeffs.end()) {
+                        // v cancelled out completely! Replace equality with v-free affine equation.
+                        Term* zero = th.bitvec_const(BigInt(0), w);
+                        cur[i] = simplify_mbp_term(th, th.mk_eq(build_bv_affine_term(th, w, coeffs, c_acc), zero));
+                        dedup_and_clean_lits(th, cur);
+                        continue;
+                    }
+                    BigInt cv = it->second;
+                    BigInt inv;
+                    if (bv_odd_inverse(cv, w, inv)) {
+                        // cv * v + rest = 0 => v = (-inv) * rest (mod 2^w)
+                        BigInt scale = bv_norm(-inv, w);
+                        coeffs.erase(it);
+                        for (auto& [_, c] : coeffs) c = bv_norm(c * scale, w);
+                        c_acc = bv_norm(c_acc * scale, w);
+                        Term* v_rhs = build_bv_affine_term(th, w, coeffs, c_acc);
+                        TermMap sub{{v, v_rhs}};
+                        cur.erase(cur.begin() + static_cast<std::ptrdiff_t>(i));
+                        for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, sub));
+                        bv_elim_set.erase(v);
+                        dedup_and_clean_lits(th, cur);
+                        eliminated = true;
+                        break;
+                    }
+                }
+            }
+
+            // 1b. Single-occurrence word-level path inversion (bvnot, bvneg, bvadd, bvsub, bvxor,
+            //     bvmul(odd_const), concat, extract, zero_extend, sign_extend, rotate_left/right).
+            uint32_t cnt_l = count_occurrences(lhs, v);
+            uint32_t cnt_r = count_occurrences(rhs, v);
+            if ((cnt_l == 1 && cnt_r == 0) || (cnt_r == 1 && cnt_l == 0)) {
+                Term* v_side = (cnt_l == 1) ? lhs : rhs;
+                Term* o_side = (cnt_l == 1) ? rhs : lhs;
+                Term* v_rhs = nullptr;
+                std::vector<Term*> side_conds;
+                std::deque<Term*> added_fresh;
+                TermSet added_set;
+                if (invert_bv_eq_for_var(th, meval, v_side, o_side, v, v_rhs, side_conds, added_fresh, added_set) &&
+                    v_rhs && !contains_term(v_rhs, v)) {
+                    for (Term* fv : added_fresh) {
+                        if (bv_elim_set.insert(fv).second) bv_queue.push_back(fv);
+                    }
+                    TermMap sub{{v, v_rhs}};
+                    cur.erase(cur.begin() + static_cast<std::ptrdiff_t>(i));
+                    for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, sub));
+                    for (Term* sc : side_conds) {
+                        cur.push_back(simplify_mbp_term(th, subst_ground_terms(th, sc, sub)));
+                    }
+                    bv_elim_set.erase(v);
+                    dedup_and_clean_lits(th, cur);
+                    eliminated = true;
+                    break;
+                }
+            }
+        }
+        if (eliminated) continue;
+
+        // 2. Pure unsigned or pure signed bound projection for `v`.
+        if (try_project_bv_bounds(th, meval, cur, v)) {
+            bv_elim_set.erase(v);
+            continue;
+        }
+
+        // 3. Clean sound model-value fallback for nonlinear / bitwise / mixed-sign BV ops.
+        Term* mv = meval.eval(v);
+        if (!mv || !mv->is_constant() || !mv->as_const()->is_bitvec()) return false;
+        TermMap sub{{v, mv}};
+        for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, sub));
+        bv_elim_set.erase(v);
+        dedup_and_clean_lits(th, cur);
+    }
+
+    if (!bv_queue.empty()) return false;
+    for (Term* v : elim_vars) {
+        if (!v || !v->sort()->real_sort()->is_bitvec_sort()) continue;
+        for (Term* l : cur) {
+            if (contains_term(l, v)) return false;
+        }
+    }
+
+    dedup_and_clean_lits(th, cur);
+    out_literals = std::move(cur);
+    return true;
+}
+
+// ---------------------- collect_implicant_cube ----------------------
 
 bool collect_implicant_cube(Theory& th,
                             const EvalFn& eval_fn,
                             std::span<Term* const> formulas,
                             std::vector<Term*>& out_literals) {
     out_literals.clear();
-    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+    TermSet seen;
     for (Term* f : formulas) {
         if (!eval_bool(th, eval_fn, f)) return false;
-        collect_cube_rec(th, eval_fn, f, true, seen, out_literals);
+        collect_cube_rec_impl(th, eval_fn, f, true, seen, out_literals);
     }
     return true;
 }
 
-// ---------------------- generalize_model ----------------------
+// ---------------------- Staged Multi-Theory MBP & generalize_model ----------------------
 
 namespace {
+
+void eliminate_all_vars(Theory& th,
+                        MbpEval& meval,
+                        std::vector<Term*>& cur,
+                        std::vector<Term*> elim_vars) {
+    if (elim_vars.empty()) return;
+
+    std::vector<Term*> dt_elims, arr_elims, bv_elims, real_elims, int_elims, discrete_elims;
+    TermSet all_elims;
+
+    auto route_var = [&](Term* v) {
+        if (!v || !all_elims.insert(v).second) return;
+        Sort* rs = v->sort()->real_sort();
+        if (rs->is_datatype_sort()) dt_elims.push_back(v);
+        else if (rs->is_array_sort()) arr_elims.push_back(v);
+        else if (rs->is_bitvec_sort()) bv_elims.push_back(v);
+        else if (rs->is_real_sort()) real_elims.push_back(v);
+        else if (rs->is_int_sort()) int_elims.push_back(v);
+        else discrete_elims.push_back(v);
+    };
+    for (Term* v : elim_vars) route_var(v);
+
+    // Pre-pass: exact equality substitution across ALL sorts before theory projection.
+    const bool had_arr_elim = !arr_elims.empty();
+    const bool had_dt_elim = !dt_elims.empty();
+    normalize_cube_for_elim(th, meval, cur, all_elims);
+    apply_exact_eq_substitutions(th, cur, all_elims);
+    if (had_arr_elim) {
+        normalize_array_row(th, meval, cur, all_elims, true);
+        apply_exact_eq_substitutions(th, cur, all_elims);
+    }
+    if (had_dt_elim) {
+        (void)decompose_dt_eqs(th, meval, cur, all_elims);
+        apply_exact_eq_substitutions(th, cur, all_elims);
+    }
+
+    auto prune_eliminated = [&](std::vector<Term*>& vec) {
+        vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                 [&](Term* v) { return !all_elims.count(v); }),
+                  vec.end());
+    };
+    prune_eliminated(dt_elims);
+    prune_eliminated(arr_elims);
+    prune_eliminated(bv_elims);
+    prune_eliminated(real_elims);
+    prune_eliminated(int_elims);
+    prune_eliminated(discrete_elims);
+
+    // Helper: eliminate Bool / uninterpreted discrete variables via exact eq or model value.
+    auto elim_discrete = [&]() {
+        if (discrete_elims.empty()) return;
+        TermSet dset(discrete_elims.begin(), discrete_elims.end());
+        apply_exact_eq_substitutions(th, cur, dset);
+        TermMap dsub;
+        for (Term* v : discrete_elims) {
+            if (dset.count(v)) dsub[v] = meval.eval(v);
+            all_elims.erase(v);
+        }
+        if (!dsub.empty()) {
+            for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, dsub));
+            dedup_and_clean_lits(th, cur);
+        }
+        discrete_elims.clear();
+    };
+    elim_discrete();
+
+    // Stages 1 & 2: DT <-> Array fixpoint loop (handles nested DT-of-Array-of-DT!).
+    for (int iter = 0; iter < 16 && (!dt_elims.empty() || !arr_elims.empty()); ++iter) {
+        if (!dt_elims.empty()) {
+            std::vector<Term*> next;
+            std::vector<Term*> fresh_vars;
+            TermMap fresh_vals = meval.fresh_vals();
+            if (project_dt_cube(th, meval.as_fn(), cur, dt_elims, next, &fresh_vars, &fresh_vals)) {
+                cur.swap(next);
+                for (Term* v : dt_elims) all_elims.erase(v);
+                dt_elims.clear();
+                for (Term* fv : fresh_vars) {
+                    if (auto it = fresh_vals.find(fv); it != fresh_vals.end()) meval.set_fresh(fv, it->second);
+                    route_var(fv);
+                }
+            } else {
+                TermMap sub;
+                for (Term* v : dt_elims) {
+                    sub[v] = meval.eval(v);
+                    all_elims.erase(v);
+                }
+                for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, sub));
+                dedup_and_clean_lits(th, cur);
+                dt_elims.clear();
+            }
+            elim_discrete();
+        }
+        if (!arr_elims.empty()) {
+            std::vector<Term*> next;
+            std::vector<Term*> fresh_vars;
+            TermMap fresh_vals = meval.fresh_vals();
+            if (project_array_cube(th, meval.as_fn(), cur, arr_elims, next, &fresh_vars, &fresh_vals)) {
+                cur.swap(next);
+                for (Term* v : arr_elims) all_elims.erase(v);
+                arr_elims.clear();
+                for (Term* fv : fresh_vars) {
+                    if (auto it = fresh_vals.find(fv); it != fresh_vals.end()) meval.set_fresh(fv, it->second);
+                    route_var(fv);
+                }
+            } else {
+                TermMap sub;
+                for (Term* v : arr_elims) {
+                    sub[v] = meval.eval(v);
+                    all_elims.erase(v);
+                }
+                for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, sub));
+                dedup_and_clean_lits(th, cur);
+                arr_elims.clear();
+            }
+            elim_discrete();
+        }
+        if (!all_elims.empty()) {
+            apply_exact_eq_substitutions(th, cur, all_elims);
+            prune_eliminated(dt_elims);
+            prune_eliminated(arr_elims);
+            prune_eliminated(bv_elims);
+            prune_eliminated(real_elims);
+            prune_eliminated(int_elims);
+            prune_eliminated(discrete_elims);
+        }
+    }
+
+    // Stage 3: BitVec MBP
+    if (!bv_elims.empty()) {
+        std::vector<Term*> next;
+        if (project_bv_cube(th, meval.as_fn(), cur, bv_elims, next)) {
+            cur.swap(next);
+        } else {
+            TermMap sub;
+            for (Term* v : bv_elims) sub[v] = meval.eval(v);
+            for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, sub));
+            dedup_and_clean_lits(th, cur);
+        }
+        for (Term* v : bv_elims) all_elims.erase(v);
+        bv_elims.clear();
+    }
+
+    // Exact equality re-pass before arithmetic (fresh vars from DT/Array often have `f = expr`).
+    if (!real_elims.empty() || !int_elims.empty()) {
+        normalize_cube_for_elim(th, meval, cur, all_elims);
+        apply_exact_eq_substitutions(th, cur, all_elims);
+        prune_eliminated(real_elims);
+        prune_eliminated(int_elims);
+    }
+
+    // Stage 4: LRA MBP (with per-variable fallback for vars trapped in non-arithmetic terms).
+    if (!real_elims.empty()) {
+        EvalFn efn = meval.as_fn();
+        std::vector<Term*> clean_reals;
+        TermMap trapped_sub;
+        for (Term* v : real_elims) {
+            if (var_is_linear_in_cube(v, cur, efn, false)) clean_reals.push_back(v);
+            else trapped_sub[v] = meval.eval(v);
+        }
+        if (!trapped_sub.empty()) {
+            for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, trapped_sub));
+            dedup_and_clean_lits(th, cur);
+        }
+        if (!clean_reals.empty()) {
+            std::vector<Term*> next;
+            if (project_lra_cube(th, efn, cur, clean_reals, next)) {
+                cur.swap(next);
+            } else {
+                TermMap sub;
+                for (Term* v : clean_reals) sub[v] = meval.eval(v);
+                for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, sub));
+                dedup_and_clean_lits(th, cur);
+            }
+        }
+        for (Term* v : real_elims) all_elims.erase(v);
+        real_elims.clear();
+    }
+
+    // Stage 5: LIA MBP (with per-variable fallback for vars trapped in select/UF/nonlinear).
+    if (!int_elims.empty()) {
+        EvalFn efn = meval.as_fn();
+        std::vector<Term*> clean_ints;
+        TermMap trapped_sub;
+        for (Term* v : int_elims) {
+            if (var_is_linear_in_cube(v, cur, efn, true)) clean_ints.push_back(v);
+            else trapped_sub[v] = meval.eval(v);
+        }
+        if (!trapped_sub.empty()) {
+            for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, trapped_sub));
+            dedup_and_clean_lits(th, cur);
+        }
+        if (!clean_ints.empty()) {
+            std::vector<Term*> next;
+            if (project_lia_cube(th, efn, cur, clean_ints, next)) {
+                cur.swap(next);
+            } else {
+                TermMap sub;
+                for (Term* v : clean_ints) sub[v] = meval.eval(v);
+                for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, sub));
+                dedup_and_clean_lits(th, cur);
+            }
+        }
+        for (Term* v : int_elims) all_elims.erase(v);
+        int_elims.clear();
+    }
+
+    // Final safety guarantee: ensure NO eliminated or fresh variable leaks into `cur`.
+    TermMap leak_sub;
+    for (Term* v : elim_vars) {
+        for (Term* l : cur) {
+            if (contains_term(l, v)) { leak_sub[v] = meval.eval(v); break; }
+        }
+    }
+    for (const auto& [fv, fval] : meval.fresh_vals()) {
+        for (Term* l : cur) {
+            if (contains_term(l, fv)) { leak_sub[fv] = fval; break; }
+        }
+    }
+    if (!leak_sub.empty()) {
+        for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, leak_sub));
+    }
+    dedup_and_clean_lits(th, cur);
+}
 
 Term* project_cube_lits(Theory& th,
                         const EvalFn& eval_fn,
                         const std::vector<Term*>& cube,
                         std::span<Term* const> elim_vars) {
-    std::vector<Term*> real_elims, int_elims;
-    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> discrete_sub;
-    for (Term* v : elim_vars) {
-        Sort* rs = v->sort()->real_sort();
-        if (rs->is_real_sort()) real_elims.push_back(v);
-        else if (rs->is_int_sort()) int_elims.push_back(v);
-        else discrete_sub[v] = eval_fn(v);
-    }
-
-    std::vector<Term*> cur;
-    cur.reserve(cube.size());
-    for (Term* l : cube) cur.push_back(subst_ground_terms(th, l, discrete_sub));
-
-    if (!real_elims.empty()) {
-        std::vector<Term*> next;
-        if (!project_lra_cube(th, eval_fn, cur, real_elims, next)) {
-            // Sound fallback: substitute model values for eliminated Real vars.
-            std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> sub;
-            for (Term* v : real_elims) sub[v] = eval_fn(v);
-            next.clear();
-            for (Term* l : cur) next.push_back(subst_ground_terms(th, l, sub));
-        }
-        cur.swap(next);
-    }
-    if (!int_elims.empty()) {
-        std::vector<Term*> next;
-        if (!project_lia_cube(th, eval_fn, cur, int_elims, next)) {
-            std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> sub;
-            for (Term* v : int_elims) sub[v] = eval_fn(v);
-            next.clear();
-            for (Term* l : cur) next.push_back(subst_ground_terms(th, l, sub));
-        }
-        cur.swap(next);
-    }
+    MbpEval meval(th, eval_fn);
+    std::vector<Term*> cur = cube;
+    std::vector<Term*> ev(elim_vars.begin(), elim_vars.end());
+    eliminate_all_vars(th, meval, cur, std::move(ev));
     return mk_and_list(th, cur);
 }
 
@@ -839,109 +3426,12 @@ Term* gen_wide(Theory& th,
                std::span<Term* const> elim_vars,
                uint32_t cube_budget) {
     // Wide Boolean-cube generalization over model-true disjunctive branches.
-    // Build Boolean skeleton over leaf atoms; negate formula and block every
-    // model-true subset-minimal implicant cube up to cube_budget.
-    SilentLog log;
-    DPLLEngine eng(th, log);
-    std::unordered_map<Term*, Literal, TermPtrHash, TermPtrEq> atom_to_lit;
-    std::vector<std::pair<Term*, Literal>> leaf_list;
-    std::unordered_map<Term*, Literal, TermPtrHash, TermPtrEq> node_lit;
-
-    auto encode = [&](auto&& self, Term* raw) -> Literal {
-        Term* t = strip_ann(raw);
-        if (t == th.true_term()) {
-            auto* b = eng.create_bool_var(t);
-            eng.add_formula_clause({b->get_pos_lit()});
-            return b->get_pos_lit();
-        }
-        if (t == th.false_term()) {
-            auto* b = eng.create_bool_var(t);
-            eng.add_formula_clause({b->get_neg_lit()});
-            return b->get_pos_lit();
-        }
-        if (auto it = node_lit.find(t); it != node_lit.end()) return it->second;
-        if (t->is_application()) {
-            auto* app = t->as_app();
-            std::string_view nm = app->function()->name();
-            auto ps = app->parameters();
-            if (nm == smtlib::NOT && ps.size() == 1) return self(self, ps[0]).negate();
-            if (nm == smtlib::AND || nm == smtlib::OR || nm == smtlib::IMPLIES || nm == smtlib::ITE) {
-                Literal p = eng.create_bool_var(t)->get_pos_lit();
-                node_lit[t] = p;
-                if (nm == smtlib::AND) {
-                    std::vector<Literal> big{p};
-                    for (Term* c : ps) {
-                        Literal cl = self(self, c);
-                        eng.add_formula_clause({p.negate(), cl});
-                        big.push_back(cl.negate());
-                    }
-                    eng.add_formula_clause(std::move(big));
-                } else if (nm == smtlib::OR) {
-                    std::vector<Literal> big{p.negate()};
-                    for (Term* c : ps) {
-                        Literal cl = self(self, c);
-                        eng.add_formula_clause({p, cl.negate()});
-                        big.push_back(cl);
-                    }
-                    eng.add_formula_clause(std::move(big));
-                } else if (nm == smtlib::IMPLIES && ps.size() >= 2) {
-                    std::vector<Literal> big{p.negate()};
-                    for (size_t i = 0; i + 1 < ps.size(); ++i) {
-                        Literal al = self(self, ps[i]).negate();
-                        eng.add_formula_clause({p, al.negate()});
-                        big.push_back(al);
-                    }
-                    Literal cl = self(self, ps.back());
-                    eng.add_formula_clause({p, cl.negate()});
-                    big.push_back(cl);
-                    eng.add_formula_clause(std::move(big));
-                } else if (nm == smtlib::ITE && ps.size() == 3) {
-                    Literal c = self(self, ps[0]);
-                    Literal tl = self(self, ps[1]);
-                    Literal el = self(self, ps[2]);
-                    eng.add_formula_clause({p.negate(), c.negate(), tl});
-                    eng.add_formula_clause({p.negate(), c, el});
-                    eng.add_formula_clause({p, c.negate(), tl.negate()});
-                    eng.add_formula_clause({p, c, el.negate()});
-                }
-                return p;
-            }
-        }
-        auto it = atom_to_lit.find(t);
-        if (it != atom_to_lit.end()) return it->second;
-        Literal l = eng.create_bool_var(t)->get_pos_lit();
-        atom_to_lit[t] = l;
-        leaf_list.emplace_back(t, l);
-        return l;
-    };
-
-    for (Term* f : formulas) {
-        eng.add_formula_clause({encode(encode, f)});
-    }
-    // Restrict leaves to model-true polarities only so every SAT model corresponds to a model-true cube!
-    // Wait: we want ALL distinct implicant cubes satisfied by M, so fix each leaf polarity to M(leaf)
-    // and enumerate minimal subsets of leaves that force all root formulas to TRUE!
     std::vector<Term*> disj_projs;
     const uint32_t limit = cube_budget == 0 ? 64u : cube_budget;
-    // Collect first cube directly from M, then explore alternate cubes using a clean blocking SAT loop
-    // over a dual skeleton encoding `not (/\ formulas)`.
     std::vector<Term*> first_cube;
     if (!collect_implicant_cube(th, eval_fn, formulas, first_cube)) return th.false_term();
     disj_projs.push_back(project_cube_lits(th, eval_fn, first_cube, elim_vars));
 
-    // Block first cube's leaves to find distinct model-true implicants
-    std::vector<Literal> block;
-    for (Term* l : first_cube) {
-        bool neg = false;
-        Term* a = strip_ann(l);
-        if (is_bool_op(a, smtlib::NOT)) { neg = true; a = strip_ann(a->as_app()->param(0)); }
-        if (auto it = atom_to_lit.find(a); it != atom_to_lit.end()) {
-            block.push_back(neg ? it->second : it->second.negate());
-        }
-    }
-    // Restrict to truth assignments where every leaf matches M if used positively, OR simply solve
-    // over `formulas` with negated leaves allowed only when unused — approximate cleanly using
-    // per-root-disjunction cube enumeration!
     // Walk top-level OR disjunctions and union per-branch projections satisfied by M.
     for (Term* f : formulas) {
         Term* sf = strip_ann(f);
@@ -963,7 +3453,6 @@ Term* gen_wide(Theory& th,
             }
         }
     }
-    (void)block;
     return mk_or_list(th, disj_projs);
 }
 
@@ -982,27 +3471,33 @@ Term* generalize_model(Theory& th,
     }
 
     if (mode == GenMode::SUBST) {
-        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> sub;
-        for (Term* v : elim_vars) sub[v] = eval_fn(v);
+        MbpEval meval(th, eval_fn);
+        TermMap sub;
+        for (Term* v : elim_vars) sub[v] = meval.eval(v);
         std::vector<Term*> res;
         res.reserve(formulas.size());
         for (Term* f : formulas) res.push_back(subst_ground_terms(th, f, sub));
         return mk_and_list(th, res);
     }
 
-    bool has_arith = false;
+    bool has_mbp_sort = false;
     for (Term* v : elim_vars) {
-        if (v->sort()->is_numeric_sort()) { has_arith = true; break; }
+        Sort* rs = v->sort()->real_sort();
+        if (rs->is_numeric_sort() || rs->is_array_sort() || rs->is_datatype_sort() || rs->is_bitvec_sort()) {
+            has_mbp_sort = true;
+            break;
+        }
     }
-    if (mode == GenMode::DEFAULT && !has_arith) {
+    if (mode == GenMode::DEFAULT && !has_mbp_sort) {
         return generalize_model(th, eval_fn, formulas, elim_vars, GenMode::SUBST, cube_budget);
     }
     if (mode == GenMode::PROJ_WIDE) {
         return gen_wide(th, eval_fn, formulas, elim_vars, cube_budget);
     }
 
+    MbpEval meval(th, eval_fn);
     std::vector<Term*> cube;
-    if (!collect_implicant_cube(th, eval_fn, formulas, cube)) {
+    if (!collect_implicant_cube(th, meval.as_fn(), formulas, cube)) {
         return th.false_term();
     }
     return project_cube_lits(th, eval_fn, cube, elim_vars);

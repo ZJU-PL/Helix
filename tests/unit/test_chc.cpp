@@ -9,12 +9,14 @@
 #include "chc/chc_pred_store.hpp"
 #include "chc/chc_preprocessor.hpp"
 #include "chc/chc_prop_solver.hpp"
+#include "chc/chc_quant_array.hpp"
 #include "chc/chc_solver.hpp"
 #include "chc/chc_spacer.hpp"
 #include "chc/chc_symex.hpp"
 #include "chc/chc_template_interp.hpp"
 #include "chc/chc_tree_interp.hpp"
 #include "chc/chc_verifier.hpp"
+#include "logic/smtlib_constants.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 
@@ -2587,6 +2589,320 @@ void test_s2_adaptive_portfolio_and_cross_module_synergies() {
     ++g_passed;
 }
 
+// =========================================================================
+// Quic3-Style Quantified Array Invariant Engine & Quantified Verifier Tests
+// =========================================================================
+
+void test_quant_array_verifier_and_quic3_engine() {
+    // 1. ChcVerifier::verify_solution on VALID and INVALID quantified array invariants
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun inv ((Array Int Int) (Array Int Int) Int) Bool)
+            (assert (inv ((as const (Array Int Int)) 10) ((as const (Array Int Int)) 11) 0))
+            (assert (forall ((f (Array Int Int)) (g (Array Int Int)) (x Int))
+                (=> (inv f g x) (inv (store f x 1) (store g x 2) (+ x 1)))))
+            (assert (forall ((f (Array Int Int)) (g (Array Int Int)) (x Int) (i Int))
+                (=> (inv f g x) (> (select g i) 0))))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        Sort* is = th.int_sort();
+        Sort* i2[2] = {is, is};
+        const auto& cp = prob.rels[0].canonical_params;
+        TermVariable* g_p = cp[1];
+        TermVariable* x_p = cp[2];
+        TermVariable* q = th.create_term_variable("q", is);
+        std::array<TermVariable*, 1> qv{q};
+        Term* sel_gq = th.term(th.get_select_fun(g_p->sort()), g_p, q);
+
+        // 1a. Valid quantified invariant: (forall ((q Int)) (> (select g q) 0))
+        {
+            ChcSolution sol;
+            Term* inv_body = th.forall(qv, th.term(th.get_function(smtlib::GT, i2), sel_gq, th.numeral(0, is)));
+            sol.set(0, prob.rels[0].fn, cp, inv_body);
+            std::string verr;
+            CHECK_MSG(ChcVerifier::verify_solution(prob, sol, verr),
+                      "Valid quantified array invariant must pass ChcVerifier: " + verr);
+        }
+
+        // 1b. Invalid quantified invariant (fails transition store g x 2): (> (select g q) 5)
+        {
+            ChcSolution sol;
+            Term* bad_trans = th.forall(qv, th.term(th.get_function(smtlib::GT, i2), sel_gq, th.numeral(5, is)));
+            sol.set(0, prob.rels[0].fn, cp, bad_trans);
+            std::string verr;
+            CHECK(!ChcVerifier::verify_solution(prob, sol, verr));
+        }
+
+        // 1c. Invalid quantified invariant (fails base const 11): (> (select g q) 15)
+        {
+            ChcSolution sol;
+            Term* bad_base = th.forall(qv, th.term(th.get_function(smtlib::GT, i2), sel_gq, th.numeral(15, is)));
+            sol.set(0, prob.rels[0].fn, cp, bad_base);
+            std::string verr;
+            CHECK(!ChcVerifier::verify_solution(prob, sol, verr));
+        }
+
+        // 1d. Invalid quantified invariant (fails query for arbitrary i): (forall q. q < x => g[q] > 0)
+        {
+            ChcSolution sol;
+            Term* bad_query = th.forall(
+                qv, th.mk_implies(th.term(th.get_function(smtlib::LT, i2), q, x_p),
+                                  th.term(th.get_function(smtlib::GT, i2), sel_gq, th.numeral(0, is))));
+            sol.set(0, prob.rels[0].fn, cp, bad_query);
+            std::string verr;
+            CHECK(!ChcVerifier::verify_solution(prob, sol, verr));
+        }
+    }
+
+    // 2. Bounded range quantified invariant verifier check (valid vs off-by-one invalid)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Loop (Int Int (Array Int Int) Int Int) Bool)
+            (assert (forall ((L Int) (A (Array Int Int)) (c Int) (n Int))
+                (=> (and (> L 0) (> n 0)) (Loop L 0 A c n))))
+            (assert (forall ((L Int) (i Int) (A (Array Int Int)) (c Int) (n Int))
+                (=> (and (Loop L i A c n) (< i n))
+                    (Loop L (+ i 1) (store A (+ L i) c) c n))))
+            (assert (forall ((L Int) (i Int) (A (Array Int Int)) (c Int) (n Int) (k Int))
+                (=> (and (Loop L i A c n) (<= 0 k) (< k i) (< (select A (+ L k)) c)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        Sort* is = th.int_sort();
+        Sort* i2[2] = {is, is};
+        const auto& cp = prob.rels[0].canonical_params; // L, i, A, c, n
+        TermVariable* q = th.create_term_variable("q", is);
+        std::array<TermVariable*, 1> qv{q};
+        Term* leq_f_t = th.term(th.get_function(smtlib::LEQ, i2), cp[0], q);
+        Term* plus_li = th.term(th.get_function(smtlib::PLUS, i2), cp[0], cp[1]);
+        Term* lt_f_t = th.term(th.get_function(smtlib::LT, i2), q, plus_li);
+        Term* sel_aq = th.term(th.get_select_fun(cp[2]->sort()), cp[2], q);
+        Term* ge_c = th.term(th.get_function(smtlib::GEQ, i2), sel_aq, cp[3]);
+        Term* ge_i0 = th.term(th.get_function(smtlib::GEQ, i2), cp[1], th.numeral(0, is));
+
+        // 2a. Valid bounded quantified invariant
+        {
+            ChcSolution sol;
+            Term* valid_inv = th.mk_and(ge_i0, th.forall(qv, th.mk_implies(th.mk_and(leq_f_t, lt_f_t), ge_c)));
+            sol.set(0, prob.rels[0].fn, cp, valid_inv);
+            std::string verr;
+            CHECK_MSG(ChcVerifier::verify_solution(prob, sol, verr),
+                      "Valid bounded quantified invariant must verify: " + verr);
+        }
+
+        // 2b. Off-by-one invalid bounded quantified invariant: q <= L + i fails base i = 0!
+        {
+            ChcSolution sol;
+            Term* bad_hi = th.term(th.get_function(smtlib::LEQ, i2), q, plus_li);
+            Term* bad_inv = th.mk_and(ge_i0, th.forall(qv, th.mk_implies(th.mk_and(leq_f_t, bad_hi), ge_c)));
+            sol.set(0, prob.rels[0].fn, cp, bad_inv);
+            std::string verr;
+            CHECK(!ChcVerifier::verify_solution(prob, sol, verr));
+        }
+    }
+
+    // Helper for running ChcQuantArray and verifying SAT/UNSAT soundly
+    auto run_qa = [](const std::string& smt2, LBool expected, bool expect_quant, const std::string& label) {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, smt2, ok, err);
+        CHECK_MSG(ok, label + " parse failed: " + err);
+
+        QuantArrayConfig cfg;
+        QuantArrayResult r = ChcQuantArray::solve(prob, cfg);
+        CHECK_MSG(r.status == expected,
+                  label + " expected " + std::string(lbool_to_string(expected)) +
+                  ", got " + std::string(lbool_to_string(r.status)) +
+                  " (" + r.reason_unknown + ")");
+        if (expected == LBool::SAT) {
+            if (expect_quant) {
+                CHECK_MSG(r.quant_lemmas_learned >= 1, label + " expected quantified lemma");
+            }
+            std::string verr;
+            CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr),
+                      label + " ChcVerifier failed: " + verr);
+        } else if (expected == LBool::UNSAT) {
+            std::string verr;
+            CHECK_MSG(ChcVerifier::verify_counterexample(prob, r.cex, verr),
+                      label + " CEX verifier failed: " + verr);
+        }
+    };
+
+    // 3. horn-arrays/splitting3 & splitting4 & splitting5 & splitting2 & splitting (UNSAT)
+    run_qa(R"(
+        (set-logic HORN)
+        (declare-fun inv ((Array Int Int) (Array Int Int) Int) Bool)
+        (assert (forall ((f (Array Int Int)) (g (Array Int Int)))
+            (inv ((as const (Array Int Int)) 10) ((as const (Array Int Int)) 11) 0)))
+        (assert (forall ((f (Array Int Int)) (g (Array Int Int)) (x Int))
+            (=> (inv f g x) (inv (store f x 1) (store g x 2) (+ x 1)))))
+        (assert (forall ((f (Array Int Int)) (g (Array Int Int)) (x Int) (i Int))
+            (=> (inv f g x) (> (select g i) 0))))
+    )", LBool::SAT, true, "splitting3");
+
+    run_qa(R"(
+        (set-logic HORN)
+        (declare-fun inv ((Array Int Int) (Array Int Int) Int) Bool)
+        (assert (forall ((f (Array Int Int)) (g (Array Int Int)))
+            (inv ((as const (Array Int Int)) 10) ((as const (Array Int Int)) 10) 0)))
+        (assert (forall ((f (Array Int Int)) (g (Array Int Int)) (x Int))
+            (=> (inv f g x) (inv (store f x 1) (store g x 2) (+ x 1)))))
+        (assert (forall ((f (Array Int Int)) (g (Array Int Int)) (x Int) (i Int))
+            (=> (inv f g x) (> (select g i) 0))))
+    )", LBool::SAT, true, "splitting4");
+
+    run_qa(R"(
+        (declare-datatypes ((k 0)) (((k (y Int)))))
+        (declare-datatypes ((e 0)) (((e (f (Array Int k))))))
+        (declare-datatypes ((g 0)) (((g (h (Array Int e))))))
+        (declare-fun j (g) Bool)
+        (assert (forall ((r g)) (=> (> (y (select (f (select (h r) 0)) 0)) 0) (j r))))
+        (assert (forall ((r g)) (= (> (y (select (f (select (h r) 0)) 0)) 0) (j r))))
+    )", LBool::SAT, false, "splitting5");
+
+    run_qa(R"(
+        (set-logic HORN)
+        (declare-fun inv ((Array Int Int) (Array Int Int) Int) Bool)
+        (assert (forall ((f (Array Int Int)) (g (Array Int Int))) (inv f g 0)))
+        (assert (forall ((f (Array Int Int)) (g (Array Int Int)) (x Int))
+            (=> (inv f g x) (inv (store f x 1) (store g x 2) (+ x 1)))))
+        (assert (forall ((f (Array Int Int)) (g (Array Int Int)) (x Int))
+            (=> (inv f g x) (or (<= x 0) (> (select g 0) (select f 0))))))
+    )", LBool::SAT, true, "splitting2");
+
+    run_qa(R"(
+        (set-logic HORN)
+        (declare-fun inv ((Array Int Int) (Array Int Int) Int Int) Bool)
+        (assert (forall ((f (Array Int Int)) (g (Array Int Int))) (inv f g 0 0)))
+        (assert (forall ((f (Array Int Int)) (g (Array Int Int)) (x Int) (y Int))
+            (=> (inv f g x y) (inv f g (select f x) (select g y)))))
+        (assert (forall ((f (Array Int Int)) (g (Array Int Int)) (x Int) (y Int))
+            (=> (inv f g x y) (= x y))))
+    )", LBool::UNSAT, false, "splitting_unsat");
+
+    // 4. Quic3-style multi-phase array init + check (base pointer + counter + exit bound)
+    run_qa(R"(
+        (set-logic HORN)
+        (declare-fun entry () Bool)
+        (declare-fun init_loop (Int Int (Array Int Int) Int Int) Bool)
+        (declare-fun check_loop (Int (Array Int Int) Int Int Int) Bool)
+        (declare-fun err () Bool)
+        (assert entry)
+        (assert (forall ((base Int) (a (Array Int Int)) (c Int) (n Int))
+            (=> (and entry (> base 0) (> n 0)) (init_loop base 0 a c n))))
+        (assert (forall ((base Int) (i Int) (a (Array Int Int)) (c Int) (n Int))
+            (=> (and (init_loop base i a c n) (< i n))
+                (init_loop base (+ i 1) (store a (+ base i) c) c n))))
+        (assert (forall ((base Int) (i Int) (a (Array Int Int)) (c Int) (n Int))
+            (=> (and (init_loop base i a c n) (>= i n))
+                (check_loop base a c 0 n))))
+        (assert (forall ((base Int) (a (Array Int Int)) (c Int) (j Int) (n Int))
+            (=> (and (check_loop base a c j n) (< j n) (>= (select a (+ base j)) c))
+                (check_loop base a c (+ j 1) n))))
+        (assert (forall ((base Int) (a (Array Int Int)) (c Int) (j Int) (n Int))
+            (=> (and (check_loop base a c j n) (< j n) (< (select a (+ base j)) c)) err)))
+        (assert (=> err false))
+    )", LBool::SAT, true, "quic3_array_init_const");
+
+    // 5. Quic3-style chained 2-stage array copy (`a1 -> a2 -> a3`, check `a1[q] = a3[q]`)
+    run_qa(R"(
+        (set-logic HORN)
+        (declare-fun copy1 (Int (Array Int Int) Int (Array Int Int) Int Int (Array Int Int) Int) Bool)
+        (declare-fun copy2 (Int (Array Int Int) Int (Array Int Int) Int Int (Array Int Int) Int) Bool)
+        (declare-fun chk (Int (Array Int Int) Int (Array Int Int) Int Int) Bool)
+        (assert (forall ((l1 Int) (a1 (Array Int Int)) (l2 Int) (a2 (Array Int Int))
+                         (l3 Int) (a3 (Array Int Int)) (n Int))
+            (=> (and (> l1 0) (> l2 0) (> l3 0) (> n 0))
+                (copy1 l1 a1 l2 a2 0 l3 a3 n))))
+        (assert (forall ((l1 Int) (a1 (Array Int Int)) (l2 Int) (a2 (Array Int Int))
+                         (i Int) (l3 Int) (a3 (Array Int Int)) (n Int) (v Int))
+            (=> (and (copy1 l1 a1 l2 a2 i l3 a3 n) (< i n))
+                (copy1 l1 (store a1 (+ l1 i) v) l2 (store a2 (+ l2 i) v) (+ i 1) l3 a3 n))))
+        (assert (forall ((l1 Int) (a1 (Array Int Int)) (l2 Int) (a2 (Array Int Int))
+                         (i Int) (l3 Int) (a3 (Array Int Int)) (n Int))
+            (=> (and (copy1 l1 a1 l2 a2 i l3 a3 n) (>= i n))
+                (copy2 l1 a1 l2 a2 0 l3 a3 n))))
+        (assert (forall ((l1 Int) (a1 (Array Int Int)) (l2 Int) (a2 (Array Int Int))
+                         (i Int) (l3 Int) (a3 (Array Int Int)) (n Int))
+            (=> (and (copy2 l1 a1 l2 a2 i l3 a3 n) (< i n))
+                (copy2 l1 a1 l2 a2 (+ i 1) l3 (store a3 (+ l3 i) (select a2 (+ l2 i))) n))))
+        (assert (forall ((l1 Int) (a1 (Array Int Int)) (l2 Int) (a2 (Array Int Int))
+                         (i Int) (l3 Int) (a3 (Array Int Int)) (n Int))
+            (=> (and (copy2 l1 a1 l2 a2 i l3 a3 n) (>= i n))
+                (chk l1 a1 l3 a3 0 n))))
+        (assert (forall ((l1 Int) (a1 (Array Int Int)) (l3 Int) (a3 (Array Int Int)) (j Int) (n Int))
+            (=> (and (chk l1 a1 l3 a3 j n) (< j n) (= (select a1 (+ l1 j)) (select a3 (+ l3 j))))
+                (chk l1 a1 l3 a3 (+ j 1) n))))
+        (assert (forall ((l1 Int) (a1 (Array Int Int)) (l3 Int) (a3 (Array Int Int)) (j Int) (n Int))
+            (=> (and (chk l1 a1 l3 a3 j n) (< j n) (distinct (select a1 (+ l1 j)) (select a3 (+ l3 j))))
+                false)))
+    )", LBool::SAT, true, "quic3_chained_copy2");
+
+    // 6. Quic3-style running maximum over an array (`a[q] <= max_v` for `0 <= q < i`)
+    run_qa(R"(
+        (set-logic HORN)
+        (declare-fun max_loop (Int (Array Int Int) Int Int Int) Bool)
+        (assert (forall ((a (Array Int Int)) (n Int))
+            (=> (> n 0) (max_loop 0 a (select a 0) 0 n))))
+        (assert (forall ((l Int) (a (Array Int Int)) (m Int) (i Int) (n Int))
+            (=> (and (max_loop l a m i n) (< i n))
+                (max_loop l a (ite (> (select a (+ l i)) m) (select a (+ l i)) m) (+ i 1) n))))
+        (assert (forall ((l Int) (a (Array Int Int)) (m Int) (i Int) (n Int) (k Int))
+            (=> (and (max_loop l a m i n) (>= i n) (<= 0 k) (< k n) (> (select a (+ l k)) m))
+                false)))
+    )", LBool::SAT, true, "quic3_max_in_array");
+
+    // 7. UNSAT array loop with concrete bug on step 2 (verifies counterexample soundness)
+    run_qa(R"(
+        (set-logic HORN)
+        (declare-fun L ((Array Int Int) Int) Bool)
+        (assert (L ((as const (Array Int Int)) 1) 0))
+        (assert (forall ((a (Array Int Int)) (i Int))
+            (=> (and (L a i) (< i 5))
+                (L (store a i (ite (= i 2) (- 1) 1)) (+ i 1)))))
+        (assert (forall ((a (Array Int Int)) (i Int) (k Int))
+            (=> (and (L a i) (<= 0 k) (< k i) (< (select a k) 0)) false)))
+    )", LBool::UNSAT, false, "quic3_buggy_array_unsat");
+
+    // 8. Cancellation safety on ChcQuantArray
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P ((Array Int Int) Int) Bool)
+            (assert (P ((as const (Array Int Int)) 0) 0))
+            (assert (forall ((a (Array Int Int)) (i Int))
+                (=> (P a i) (P (store a i 1) (+ i 1)))))
+            (assert (forall ((a (Array Int Int)) (i Int))
+                (=> (and (P a i) (< (select a 0) 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        TimeoutHandler cancelled;
+        cancelled.request_cancel();
+        QuantArrayResult r = ChcQuantArray::solve(prob, {}, &cancelled);
+        CHECK(r.status == LBool::UNKNOWN);
+    }
+
+    std::cout << "[PASS] test_quant_array_verifier_and_quic3_engine\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -2614,6 +2930,8 @@ int run_chc_tests() {
     test_e4_bv_arrays_bv_adts_and_preprocessor();
     // S2 tests
     test_s2_adaptive_portfolio_and_cross_module_synergies();
+    // Quic3 + Quantified Verifier tests
+    test_quant_array_verifier_and_quic3_engine();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }
