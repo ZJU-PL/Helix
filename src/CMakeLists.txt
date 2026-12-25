@@ -97,6 +97,7 @@ add_library(helix_core STATIC
     chc/chc_global_guide.cpp
     chc/chc_spacer.cpp
     chc/chc_quant_array.cpp
+    chc/chc_tpa.cpp
     chc/chc_solver.cpp
     # proof
     proof/resolute_rules.cpp

@@ -16,6 +16,7 @@
 #include "chc/chc_spacer.hpp"
 #include "chc/chc_symex.hpp"
 #include "chc/chc_template_interp.hpp"
+#include "chc/chc_tpa.hpp"
 #include "chc/chc_tree_interp.hpp"
 #include "chc/chc_verifier.hpp"
 #include "logic/smtlib_constants.hpp"
@@ -3772,6 +3773,472 @@ void test_gspacer_spacer_ablation_lia_lra_and_soundness() {
     ++g_passed;
 }
 
+// =========================================================================
+// k-Induction (ChcKind) and Transition Power Abstraction (ChcTpa) Tests
+// =========================================================================
+
+void test_tpa_and_kind_engines() {
+    // 1. ChcKind: LIA 1-inductive safe (without aux invariants) & Karr/interval strengthened safe
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int) Bool)
+            (assert (Inv 1))
+            (assert (forall ((x Int)) (=> (Inv x) (Inv (+ x 2)))))
+            (assert (forall ((x Int)) (=> (and (Inv x) (<= x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindConfig cfg;
+        cfg.use_karr_invariants = false;
+        cfg.use_interval_bounds = false;
+        KindResult kr = ChcKind::solve(prob, cfg);
+        CHECK_MSG(kr.status == LBool::SAT, "ChcKind LIA 1-inductive failed: " + kr.reason_unknown);
+        CHECK(kr.k_reached == 1);
+        CHECK_MSG(ChcVerifier::verify_solution(prob, kr.solution, verr), verr);
+    }
+
+    // 2. ChcKind: LIA strictly k=2 deterministic functional invariant synthesis (Method 1 W_{k-1})
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int) Bool)
+            (assert (Inv 0 0))
+            (assert (forall ((s Int) (x Int)) (=> (Inv s x) (Inv 1 s))))
+            (assert (forall ((s Int) (x Int)) (=> (and (Inv s x) (< x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindConfig cfg;
+        cfg.use_karr_invariants = false;
+        cfg.use_interval_bounds = false;
+        KindResult kr = ChcKind::solve(prob, cfg);
+        CHECK_MSG(kr.status == LBool::SAT, "ChcKind LIA k=2 functional failed: " + kr.reason_unknown);
+        CHECK(kr.k_reached == 2);
+        CHECK_MSG(ChcVerifier::verify_solution(prob, kr.solution, verr), verr);
+    }
+
+    // 3. ChcKind: LIA strictly k=2 NON-DETERMINISTIC synthesis (Method 2 sequential Craig interp)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int) Bool)
+            (assert (Inv 0 0))
+            (assert (forall ((s Int) (x Int) (sp Int) (xp Int))
+                (=> (and (Inv s x) (>= sp 1) (>= xp s)) (Inv sp xp))))
+            (assert (forall ((s Int) (x Int)) (=> (and (Inv s x) (< x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindConfig cfg;
+        cfg.use_karr_invariants = false;
+        cfg.use_interval_bounds = false;
+        KindResult kr = ChcKind::solve(prob, cfg);
+        CHECK_MSG(kr.status == LBool::SAT, "ChcKind LIA k=2 non-det failed: " + kr.reason_unknown);
+        CHECK(kr.k_reached == 2);
+        CHECK_MSG(ChcVerifier::verify_solution(prob, kr.solution, verr), verr);
+    }
+
+    // 4. ChcKind: LRA safe (Karr + k-induction) and LRA unsafe (verified CEX)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem safe_lra = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Real Real) Bool)
+            (assert (Inv 0.0 1.0))
+            (assert (forall ((x Real) (y Real))
+                (=> (Inv x y) (Inv (+ x 0.5) (+ y 0.5)))))
+            (assert (forall ((x Real) (y Real))
+                (=> (and (Inv x y) (<= y x)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindResult kr = ChcKind::solve(safe_lra);
+        CHECK_MSG(kr.status == LBool::SAT, "ChcKind LRA safe failed: " + kr.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(safe_lra, kr.solution, verr), verr);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem unsafe_lra = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun InvU (Real) Bool)
+            (assert (InvU 0.0))
+            (assert (forall ((x Real)) (=> (InvU x) (InvU (+ x 0.5)))))
+            (assert (forall ((x Real)) (=> (and (InvU x) (>= x 2.0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindResult ur = ChcKind::solve(unsafe_lra);
+        CHECK_MSG(ur.status == LBool::UNSAT, "ChcKind LRA unsafe failed: " + ur.reason_unknown);
+        CHECK(ur.k_reached == 4);
+        CHECK_MSG(ChcVerifier::verify_counterexample(unsafe_lra, ur.cex, verr), verr);
+    }
+
+    // 5. ChcKind: BV8 safe (k=1 and strictly k=2 functional W_{k-1}) and BV8 unsafe
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem bv_k1 = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun InvBv1 ((_ BitVec 8)) Bool)
+            (assert (InvBv1 (_ bv0 8)))
+            (assert (forall ((x (_ BitVec 8)))
+                (=> (InvBv1 x) (InvBv1 (bvand (bvadd x (_ bv2 8)) (_ bv254 8))))))
+            (assert (forall ((x (_ BitVec 8)))
+                (=> (and (InvBv1 x) (= (bvand x (_ bv1 8)) (_ bv1 8))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindResult kr1 = ChcKind::solve(bv_k1);
+        CHECK_MSG(kr1.status == LBool::SAT, "ChcKind BV8 k=1 failed: " + kr1.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(bv_k1, kr1.solution, verr), verr);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem bv_k2 = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun InvBv2 ((_ BitVec 8) (_ BitVec 8)) Bool)
+            (assert (InvBv2 (_ bv0 8) (_ bv0 8)))
+            (assert (forall ((s (_ BitVec 8)) (x (_ BitVec 8)))
+                (=> (InvBv2 s x) (InvBv2 (_ bv1 8) s))))
+            (assert (forall ((s (_ BitVec 8)) (x (_ BitVec 8)))
+                (=> (and (InvBv2 s x) (= x (_ bv255 8))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindConfig cfg2;
+        cfg2.use_karr_invariants = false;
+        cfg2.use_interval_bounds = false;
+        KindResult kr2 = ChcKind::solve(bv_k2, cfg2);
+        CHECK_MSG(kr2.status == LBool::SAT, "ChcKind BV8 k=2 failed: " + kr2.reason_unknown);
+        CHECK(kr2.k_reached == 2);
+        CHECK_MSG(ChcVerifier::verify_solution(bv_k2, kr2.solution, verr), verr);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem bv_unsafe = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun InvBvU ((_ BitVec 8)) Bool)
+            (assert (InvBvU (_ bv0 8)))
+            (assert (forall ((x (_ BitVec 8)))
+                (=> (InvBvU x) (InvBvU (bvadd x (_ bv1 8))))))
+            (assert (forall ((x (_ BitVec 8)))
+                (=> (and (InvBvU x) (= x (_ bv5 8))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindResult bu = ChcKind::solve(bv_unsafe);
+        CHECK_MSG(bu.status == LBool::UNSAT, "ChcKind BV8 unsafe failed: " + bu.reason_unknown);
+        CHECK(bu.k_reached == 5);
+        CHECK_MSG(ChcVerifier::verify_counterexample(bv_unsafe, bu.cex, verr), verr);
+    }
+
+    // 6. ChcKind: Pure Bool safe & unsafe
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem bool_safe = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun SB (Bool Bool) Bool)
+            (assert (SB true false))
+            (assert (forall ((a Bool) (b Bool)) (=> (SB a b) (SB (not a) (not b)))))
+            (assert (forall ((a Bool) (b Bool)) (=> (and (SB a b) (= a b)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindResult bs = ChcKind::solve(bool_safe);
+        CHECK_MSG(bs.status == LBool::SAT, "ChcKind Bool safe failed: " + bs.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(bool_safe, bs.solution, verr), verr);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem bool_unsafe = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun SU (Bool Bool) Bool)
+            (assert (SU false false))
+            (assert (forall ((a Bool) (b Bool)) (=> (SU a b) (SU true a))))
+            (assert (forall ((a Bool) (b Bool)) (=> (and (SU a b) a b) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindResult bu = ChcKind::solve(bool_unsafe);
+        CHECK_MSG(bu.status == LBool::UNSAT, "ChcKind Bool unsafe failed: " + bu.reason_unknown);
+        CHECK(bu.k_reached == 2);
+        CHECK_MSG(ChcVerifier::verify_counterexample(bool_unsafe, bu.cex, verr), verr);
+    }
+
+    // 7. Multi-relation linear chains & cycles + 0-ary `fail` sink in BOTH ChcKind and ChcTpa
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem chain_safe = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (declare-fun Q (Int) Bool)
+            (declare-fun fail () Bool)
+            (assert (P 0))
+            (assert (forall ((x Int)) (=> (P x) (Q (+ x 1)))))
+            (assert (forall ((x Int)) (=> (Q x) (P (+ x 1)))))
+            (assert (forall ((x Int)) (=> (and (Q x) (<= x 0)) fail)))
+            (assert (=> fail false))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindResult kr = ChcKind::solve(chain_safe);
+        CHECK_MSG(kr.status == LBool::SAT, "ChcKind multi-rel cycle safe failed: " + kr.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(chain_safe, kr.solution, verr), verr);
+
+        TpaResult tr = ChcTpa::solve(chain_safe);
+        CHECK_MSG(tr.status == LBool::SAT, "ChcTpa multi-rel cycle safe failed: " + tr.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(chain_safe, tr.solution, verr), verr);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem chain_unsafe = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P2 (Int) Bool)
+            (declare-fun Q2 (Int) Bool)
+            (assert (P2 0))
+            (assert (forall ((x Int)) (=> (P2 x) (Q2 (+ x 1)))))
+            (assert (forall ((x Int)) (=> (Q2 x) (P2 (+ x 1)))))
+            (assert (forall ((x Int)) (=> (and (Q2 x) (= x 5)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindResult ku = ChcKind::solve(chain_unsafe);
+        CHECK_MSG(ku.status == LBool::UNSAT, "ChcKind multi-rel cycle unsafe failed: " + ku.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_counterexample(chain_unsafe, ku.cex, verr), verr);
+
+        TpaResult tu = ChcTpa::solve(chain_unsafe);
+        CHECK_MSG(tu.status == LBool::UNSAT, "ChcTpa multi-rel cycle unsafe failed: " + tu.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_counterexample(chain_unsafe, tu.cex, verr), verr);
+    }
+
+    // 8. ChcTpa: LIA two-phase safe (with 0-ary `fail` sink), LIA pure power interpolation safe & unsafe
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem two_phase = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun inv (Int Int Int) Bool)
+            (declare-fun fail () Bool)
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (and (> a 0) (< b 0) (= c 1)) (inv a b c))))
+            (assert (forall ((a Int) (b Int) (c Int) (ap Int) (bp Int) (cp Int))
+                (=> (and (inv a b c)
+                         (= ap (+ a 1))
+                         (= bp (+ b 2))
+                         (= cp (ite (>= b 0) (* 2 c) c)))
+                    (inv ap bp cp))))
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (and (inv a b c) (<= c 1) (>= b a)) fail)))
+            (assert (=> fail false))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        TpaResult tr = ChcTpa::solve(two_phase);
+        CHECK_MSG(tr.status == LBool::SAT, "ChcTpa two-phase safe failed: " + tr.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(two_phase, tr.solution, verr), verr);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        // Pure TPA transition-power synthesis with Karr disabled (forces power interpolation!)
+        ChcProblem lia_pow = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun InvPow (Int Int) Bool)
+            (assert (InvPow 0 0))
+            (assert (forall ((x Int) (y Int))
+                (=> (InvPow x y) (InvPow (+ x 1) (+ y 2)))))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (InvPow x y) (< y x)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        TpaConfig tcfg;
+        tcfg.use_karr_invariants = false;
+        TpaResult tr2 = ChcTpa::solve(lia_pow, tcfg);
+        CHECK_MSG(tr2.status == LBool::SAT, "ChcTpa LIA power safe failed: " + tr2.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(lia_pow, tr2.solution, verr), verr);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        // Multi-step LIA unsafe through TPA levels 0..3 (Karr disabled)
+        ChcProblem lia_unsafe = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun InvU (Int) Bool)
+            (assert (InvU 0))
+            (assert (forall ((x Int)) (=> (InvU x) (InvU (+ x 1)))))
+            (assert (forall ((x Int)) (=> (and (InvU x) (= x 6)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        TpaConfig tcfg;
+        tcfg.use_karr_invariants = false;
+        TpaResult tu = ChcTpa::solve(lia_unsafe, tcfg);
+        CHECK_MSG(tu.status == LBool::UNSAT, "ChcTpa LIA multi-step unsafe failed: " + tu.reason_unknown);
+        CHECK(tu.max_level_reached >= 2);
+        CHECK_MSG(ChcVerifier::verify_counterexample(lia_unsafe, tu.cex, verr), verr);
+    }
+
+    // 9. ChcTpa: LRA safe (with Karr disabled to exercise LRA interpolation) & LRA unsafe
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem lra_safe = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun InvR (Real Real) Bool)
+            (assert (InvR 0.0 0.0))
+            (assert (forall ((x Real) (y Real))
+                (=> (InvR x y) (InvR (+ x 1.5) (+ y 0.5)))))
+            (assert (forall ((x Real) (y Real))
+                (=> (and (InvR x y) (< x y)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        TpaConfig tcfg;
+        tcfg.use_karr_invariants = false;
+        TpaResult tr = ChcTpa::solve(lra_safe, tcfg);
+        CHECK_MSG(tr.status == LBool::SAT, "ChcTpa LRA safe failed: " + tr.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_solution(lra_safe, tr.solution, verr), verr);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem lra_unsafe = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun InvRU (Real) Bool)
+            (assert (InvRU 0.0))
+            (assert (forall ((x Real)) (=> (InvRU x) (InvRU (+ x 0.5)))))
+            (assert (forall ((x Real)) (=> (and (InvRU x) (>= x 2.0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        TpaConfig tcfg;
+        tcfg.use_karr_invariants = false;
+        TpaResult tu = ChcTpa::solve(lra_unsafe, tcfg);
+        CHECK_MSG(tu.status == LBool::UNSAT, "ChcTpa LRA unsafe failed: " + tu.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_counterexample(lra_unsafe, tu.cex, verr), verr);
+    }
+
+    // 10. Clean rejections & edge cases (nonlinear, BV in TPA, no queries, 0-body query, timeout)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem nonlin = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (P 0))
+            (assert (forall ((x Int) (y Int)) (=> (and (P x) (P y)) (P (+ x y)))))
+            (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindResult kr_nl = ChcKind::solve(nonlin);
+        CHECK(kr_nl.status == LBool::UNKNOWN);
+        CHECK(kr_nl.reason_unknown == "nonlinear-chc");
+        TpaResult tr_nl = ChcTpa::solve(nonlin);
+        CHECK(tr_nl.status == LBool::UNKNOWN);
+        CHECK(tr_nl.reason_unknown == "nonlinear-chc");
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem bv_only = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun B ((_ BitVec 8)) Bool)
+            (assert (B (_ bv0 8)))
+            (assert (forall ((x (_ BitVec 8))) (=> (and (B x) (= x (_ bv1 8))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        TpaResult tr_bv = ChcTpa::solve(bv_only);
+        CHECK(tr_bv.status == LBool::UNKNOWN);
+        CHECK(tr_bv.reason_unknown == "bv-not-supported");
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem no_query = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun PNQ (Int) Bool)
+            (assert (PNQ 0))
+            (assert (forall ((x Int)) (=> (PNQ x) (PNQ (+ x 1)))))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindResult kr_nq = ChcKind::solve(no_query);
+        CHECK(kr_nq.status == LBool::SAT);
+        CHECK_MSG(ChcVerifier::verify_solution(no_query, kr_nq.solution, verr), verr);
+        TpaResult tr_nq = ChcTpa::solve(no_query);
+        CHECK(tr_nq.status == LBool::SAT);
+        CHECK_MSG(ChcVerifier::verify_solution(no_query, tr_nq.solution, verr), verr);
+
+        // Pre-cancelled timeout returns UNKNOWN cleanly
+        TimeoutHandler cancelled;
+        cancelled.request_cancel();
+        KindResult kr_c = ChcKind::solve(no_query, {}, &cancelled);
+        CHECK(kr_c.status == LBool::UNKNOWN);
+        TpaResult tr_c = ChcTpa::solve(no_query, {}, &cancelled);
+        CHECK(tr_c.status == LBool::UNKNOWN);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err, verr;
+        ChcProblem nullary_q = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun PZ (Int) Bool)
+            (assert (PZ 0))
+            (assert (not (= 42 42)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        KindResult kr_z = ChcKind::solve(nullary_q);
+        CHECK_MSG(kr_z.status == LBool::UNSAT, "ChcKind nullary query failed: " + kr_z.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_counterexample(nullary_q, kr_z.cex, verr), verr);
+        TpaResult tr_z = ChcTpa::solve(nullary_q);
+        CHECK_MSG(tr_z.status == LBool::UNSAT, "ChcTpa nullary query failed: " + tr_z.reason_unknown);
+        CHECK_MSG(ChcVerifier::verify_counterexample(nullary_q, tr_z.cex, verr), verr);
+    }
+
+    std::cout << "[PASS] test_tpa_and_kind_engines\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -3807,6 +4274,8 @@ int run_chc_tests() {
     test_gspacer_anti_unification_and_clustering();
     test_gspacer_convex_closure_and_subsume();
     test_gspacer_spacer_ablation_lia_lra_and_soundness();
+    // TPA + k-Induction tests
+    test_tpa_and_kind_engines();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }
