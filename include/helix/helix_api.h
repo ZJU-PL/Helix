@@ -1109,6 +1109,11 @@ HELIX_API Helix_ast_vector Helix_optimize_get_assertions(Helix_context c, Helix_
 HELIX_API Helix_ast_vector Helix_optimize_get_objectives(Helix_context c, Helix_optimize o);
 HELIX_API void Helix_optimize_set_initial_value(Helix_context c, Helix_optimize o, Helix_ast v, Helix_ast val);
 HELIX_API Helix_optimize Helix_optimize_translate(Helix_context c, Helix_optimize o, Helix_context target);
+typedef void (*Helix_model_eh)(void* ctx);
+HELIX_API void Helix_optimize_register_model_eh(Helix_context c, Helix_optimize o,
+                                                Helix_model m, void* ctx,
+                                                Helix_model_eh model_eh);
+HELIX_API Helix_model Helix_optimize_get_box_model(Helix_context c, Helix_optimize o, unsigned idx);
 
 #ifdef __cplusplus
 }

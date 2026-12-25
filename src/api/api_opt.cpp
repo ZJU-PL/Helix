@@ -1,4 +1,6 @@
 #include "api/api_context.hpp"
+#include "logic/smtlib_constants.hpp"
+#include "opt/opt_parse.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 
 #include <cctype>
@@ -17,19 +19,32 @@ param_descrs_ref* mk_opt_param_descrs(context* ctx) {
     auto* d = new param_descrs_ref(*ctx);
     d->entries = {
         {"priority", HELIX_PK_SYMBOL, "multi-objective priority: 'lex' (default), 'box', or 'pareto'"},
-        {"maxsat_engine", HELIX_PK_SYMBOL, "MaxSMT engine: 'maxres' (default), 'rc2', or 'linear'"},
+        {"maxsat_engine", HELIX_PK_SYMBOL, "MaxSMT engine: 'maxres' (default), 'rc2', 'linear', 'maxresw', 'pd-maxres', 'maxres-bin', or 'rc2bin'"},
         {"optsmt_engine", HELIX_PK_SYMBOL, "OMT engine: 'basic' (default) or 'symba'"},
         {"optsmt_bisect_rounds", HELIX_PK_UINT, "max bisection rounds for non-linear Real objectives (default 64)"},
         {"elim_quantifiers", HELIX_PK_BOOL, "eliminate LRA quantifiers on hard constraints before optimizing (default true)"},
         {"maxlex_enable", HELIX_PK_BOOL, "use lexicographic weight decomposition for super-increasing MaxSMT weights (default true)"},
         {"enable_core_rotate", HELIX_PK_BOOL, "enable core rotation / model tightening in core-guided MaxSMT (default true)"},
-        {"maxres_lp_relaxation", HELIX_PK_BOOL, "compute LP relaxation lower bound for pure propositional MaxSMT (default true)"},
-        {"elim_01", HELIX_PK_BOOL, "fold constant and complementary soft constraints before MaxSMT (default true)"},
+        {"maxres_lp_relaxation", HELIX_PK_BOOL, "compute LP relaxation lower bound in core-guided MaxSMT (default true)"},
+        {"maxres_lp_relaxation_rlimit", HELIX_PK_UINT, "resource limit for generalized LP relaxation (default 1000000)"},
+        {"elim_01", HELIX_PK_BOOL, "fold constant/complementary softs and rewrite 0-1 LIA/min-max objectives to MaxSAT (default true)"},
         {"pareto_cone_step", HELIX_PK_BOOL, "maximize objectives sequentially inside the dominating cone for continuous Real Pareto fronts (default true)"},
+        {"enable_sat", HELIX_PK_BOOL, "route pure propositional / PB MaxSAT to external SAT backends (default true)"},
+        {"enable_lns", HELIX_PK_BOOL, "enable Large Neighborhood Search upper-bound improvement in MaxSMT (default false)"},
+        {"lns_conflicts", HELIX_PK_UINT, "per-iteration conflict budget for LNS (default 1000)"},
+        {"enable_sls", HELIX_PK_BOOL, "enable stochastic local search seeding for pure propositional MaxSAT (default false)"},
+        {"optsmt_lex_after_unbounded", HELIX_PK_BOOL, "compute limit of later lex objectives after an unbounded objective (default true)"},
+        {"dump_models", HELIX_PK_BOOL, "dump improving models to stdout during optimization (default false)"},
+        {"dump_benchmarks", HELIX_PK_BOOL, "dump optimization benchmarks as SMT-LIB2 files on check() (default false)"},
+        {"solution_prefix", HELIX_PK_STRING, "filename prefix for dumping improving model files (empty = disabled)"},
+        {"incremental", HELIX_PK_BOOL, "enable incremental-safe mode (disables destructive preprocessing/hardening; default false)"},
         {"timeout", HELIX_PK_UINT, "timeout in milliseconds (0 = no timeout)"},
         {"rlimit", HELIX_PK_UINT, "reproducible resource limit (0 = no limit)"},
         {"random_seed", HELIX_PK_UINT, "random seed"},
         {"logic", HELIX_PK_SYMBOL, "explicit SMT-LIB logic name"},
+        {"sat_solver", HELIX_PK_SYMBOL, "external SAT backend: 'auto' (default), 'cadical', 'kissat', or 'cms'"},
+        {"sat_profile", HELIX_PK_SYMBOL, "SAT backend profile: 'default', 'sat', or 'unsat'"},
+        {"core_minimize", HELIX_PK_BOOL, "minimize UNSAT cores extracted from failed optimization checks (default false)"},
     };
     return d;
 }
@@ -44,13 +59,20 @@ std::string param_val_as_string(context* ctx, const param_val& v) {
     return "";
 }
 
-model_ref* build_model_from_opt(context* ctx, const opt::OptModelSnapshot& snap) {
-    auto* mr = new model_ref(*ctx);
+void populate_model_from_opt(context* ctx, model_ref* mr, const opt::OptModelSnapshot& snap) {
+    for (auto& [_, fi] : mr->func_interps) ctx->release(fi);
+    ctx->release(mr->src_solver);
+    mr->src_solver = nullptr;
+    mr->epoch = 0;
+    mr->mutated = std::make_shared<bool>(false);
     mr->model_string = snap.model_string;
     mr->const_interps = snap.const_interps;
+    mr->const_interp_map.clear();
     for (const auto& [fn, val] : snap.const_interps) {
         mr->const_interp_map[fn] = val;
     }
+    mr->func_interps.clear();
+    mr->func_interp_map.clear();
     for (const auto& rf : snap.func_interps) {
         auto* fi = new func_interp_ref(*ctx);
         fi->owner_mutated = mr->mutated;
@@ -68,12 +90,19 @@ model_ref* build_model_from_opt(context* ctx, const opt::OptModelSnapshot& snap)
         mr->func_interps.emplace_back(rf.fun, fi);
         mr->func_interp_map.emplace(rf.fun, fi);
     }
+    mr->sort_universes.clear();
+    mr->sort_universe_map.clear();
     for (const auto& [s, u] : snap.sort_universes) {
         mr->sort_universe_map[s] = u;
         mr->sort_universes.emplace_back(s, u);
     }
     mr->div_zero_interps = snap.div_zero_interps;
     mr->fp_partial_interps = snap.fp_partial_interps;
+}
+
+model_ref* build_model_from_opt(context* ctx, const opt::OptModelSnapshot& snap) {
+    auto* mr = new model_ref(*ctx);
+    populate_model_from_opt(ctx, mr, snap);
     return mr;
 }
 
@@ -286,7 +315,11 @@ public:
 
     Theory& theory() override { return inner_.theory(); }
     void set_logic(const std::string& logic) override { inner_.set_logic(logic); }
-    void set_option(std::string_view opt, const OptionValue& value) override { inner_.set_option(opt, value); }
+    void set_option(std::string_view opt, const OptionValue& value) override {
+        inner_.set_option(opt, value);
+        set_options_.emplace_back(opt);
+    }
+    const std::vector<std::string>& set_options() const noexcept { return set_options_; }
     OptionValue get_option(std::string_view opt) const override { return inner_.get_option(opt); }
     void set_info(std::string_view info, const std::string& value) override { inner_.set_info(info, value); }
     std::string get_info(std::string_view info) const override { return inner_.get_info(info); }
@@ -396,7 +429,141 @@ private:
     HelixSolver& inner_;
     std::unordered_set<std::string> script_sorts_;
     std::unordered_set<std::string> script_funs_;
+    std::vector<std::string> set_options_;
 };
+
+void apply_selected_options_to_opt(opt::OptContext* opt_ptr,
+                                   const OptionMap& src,
+                                   const std::vector<std::string>& keys) {
+    auto& p = opt_ptr->params();
+    for (const std::string& k : keys) {
+        if (k == ":opt.priority") p.priority = src.opt_priority();
+        else if (k == ":opt.maxsat_engine") p.maxsat_engine = src.opt_maxsat_engine();
+        else if (k == ":opt.optsmt_engine") p.optsmt_engine = src.opt_optsmt_engine();
+        else if (k == ":opt.optsmt_bisect_rounds") p.bisect_rounds = static_cast<uint32_t>(src.opt_bisect_rounds());
+        else if (k == ":opt.elim_quantifiers") p.elim_quantifiers = src.opt_elim_quantifiers();
+        else if (k == ":opt.maxlex_enable") p.maxlex_enable = src.opt_maxlex_enable();
+        else if (k == ":opt.enable_core_rotate") p.enable_core_rotate = src.opt_enable_core_rotate();
+        else if (k == ":opt.maxres_lp_relaxation") p.maxres_lp_relaxation = src.opt_maxres_lp_relaxation();
+        else if (k == ":opt.maxres_lp_relaxation_rlimit") p.lp_relaxation_rlimit = src.opt_maxres_lp_relaxation_rlimit();
+        else if (k == ":opt.elim_01") p.elim_01 = src.opt_elim_01();
+        else if (k == ":opt.pareto_cone_step") p.pareto_cone_step = src.opt_pareto_cone_step();
+        else if (k == ":opt.enable_sat") p.enable_sat = src.opt_enable_sat();
+        else if (k == ":opt.enable_lns") p.enable_lns = src.opt_enable_lns();
+        else if (k == ":opt.lns_conflicts") p.lns_conflicts = src.opt_lns_conflicts();
+        else if (k == ":opt.enable_sls") p.enable_sls = src.opt_enable_sls();
+        else if (k == ":opt.optsmt_lex_after_unbounded") p.lex_after_unbounded = src.opt_lex_after_unbounded();
+        else if (k == ":opt.dump_models") p.dump_models = src.opt_dump_models();
+        else if (k == ":opt.dump_benchmarks") p.dump_benchmarks = src.opt_dump_benchmarks();
+        else if (k == ":opt.solution_prefix") p.solution_prefix = src.opt_solution_prefix();
+        else if (k == ":opt.incremental") p.incremental = src.opt_incremental();
+        else if (k == smtlib::TIMEOUT) p.timeout_ms = src.timeout_ms();
+        else if (k == smtlib::REPRODUCIBLE_RESOURCE_LIMIT) p.rlimit = src.resource_limit();
+        else if (k == smtlib::RANDOM_SEED) p.random_seed = src.random_seed();
+        else if (k == ":sat-solver") p.sat_solver = src.sat_solver();
+        else if (k == ":sat-profile") p.sat_profile = src.sat_profile();
+        else if (k == ":mcsat") p.mcsat_mode = src.mcsat_mode();
+        else if (k == ":mcsat-na-mgcd") p.mcsat_na_mgcd = src.mcsat_na_mgcd();
+        else if (k == ":mcsat-na-nlsat") p.mcsat_na_nlsat = src.mcsat_na_nlsat();
+        else if (k == ":mcsat-na-bound") p.mcsat_na_bound = src.mcsat_na_bound();
+        else if (k == ":mcsat-na-bound-min") p.mcsat_na_bound_min = src.mcsat_na_bound_min();
+        else if (k == ":mcsat-na-bound-max") p.mcsat_na_bound_max = src.mcsat_na_bound_max();
+        else if (k == ":mcsat-l2o") p.mcsat_l2o = src.mcsat_l2o();
+        else if (k == ":mcsat-partial-restart") p.mcsat_partial_restart = src.mcsat_partial_restart();
+        else if (k == smtlib::CORE_MINIMIZE) p.core_minimize = src.core_minimize();
+    }
+}
+
+void import_opt_content(context* ctx,
+                        opt::OptContext* opt_ptr,
+                        const std::string& content,
+                        std::string_view filename) {
+    auto fmt = opt::detect_opt_format(content, filename);
+    if (fmt == opt::OptInputFormat::WCNF) {
+        std::istringstream iss(content);
+        std::string err;
+        if (!opt::parse_wcnf_into(*opt_ptr, iss, &err)) {
+            ctx->set_error(HELIX_PARSER_ERROR,
+                           err.empty() ? "failed to parse WCNF into optimize" : err);
+        }
+        return;
+    }
+    if (fmt == opt::OptInputFormat::OPB) {
+        std::istringstream iss(content);
+        std::string err;
+        if (!opt::parse_opb_into(*opt_ptr, iss, &err)) {
+            ctx->set_error(HELIX_PARSER_ERROR,
+                           err.empty() ? "failed to parse OPB into optimize" : err);
+        }
+        return;
+    }
+    if (fmt == opt::OptInputFormat::LP) {
+        std::istringstream iss(content);
+        std::string err;
+        if (!opt::parse_lp_into(*opt_ptr, iss, &err)) {
+            ctx->set_error(HELIX_PARSER_ERROR,
+                           err.empty() ? "failed to parse LP into optimize" : err);
+        }
+        return;
+    }
+
+    HelixSolver tmp;
+    tmp.set_option(":print-success", false);
+    tmp.set_option(":continue-on-error", false);
+    tmp.set_option(":produce-assertions", true);
+    tmp.theory().set_logic(Logics::all_logic());
+
+    // Pre-seed tmp with existing declarations in ctx so scripts can reference existing symbols.
+    translator tr_in(ctx->theory(), tmp.theory());
+    tr_in.clone_declarations();
+    std::unordered_set<std::string> preseeded_dts;
+    for (const auto& e : tmp.theory().declared_sorts()) {
+        SortSymbol* ss = e.value;
+        if (ss && !ss->is_internal() && ss->is_datatype()) {
+            preseeded_dts.emplace(ss->name());
+        }
+    }
+
+    std::ostringstream out;
+    OptImportScript import_script(tmp);
+    SMTLIB2Parser parser(import_script, tmp.options(), out);
+    parser.set_ignore_check(true);
+    parser.set_preseeded_datatypes(&preseeded_dts);
+    std::string src_name = filename.empty() ? "<api-optimize-string>" : std::string(filename);
+    int rc = parser.parse_string(content, src_name);
+    if (rc != 0) {
+        std::string err = out.str();
+        while (!err.empty() && (err.back() == '\n' || err.back() == '\r')) err.pop_back();
+        ctx->set_error(HELIX_PARSER_ERROR,
+                       err.empty() ? "failed to parse SMT-LIB2 string into optimize"
+                                   : "failed to parse SMT-LIB2 string into optimize: " + err);
+        return;
+    }
+    apply_selected_options_to_opt(opt_ptr, tmp.options(), import_script.set_options());
+    if (tmp.theory().has_logic() && tmp.theory().logic().name() != "ALL") {
+        opt_ptr->params().logic = std::string(tmp.theory().logic().name());
+    }
+    translator tr_out(tmp.theory(), ctx->theory());
+    tr_out.clone_declarations();
+    for (Term* a : tmp.get_assertions()) {
+        opt_ptr->add_hard(tr_out.translate_term(a));
+    }
+    if (tmp.has_objectives()) {
+        if (auto* sub = tmp.opt_context()) {
+            for (unsigned i = 0; i < sub->num_objectives(); ++i) {
+                const auto& so = sub->objective(i);
+                if (so.kind == opt::OptContext::ObjKind::MaxSmt) {
+                    for (const auto& sc : so.softs) {
+                        opt_ptr->add_soft(tr_out.translate_term(sc.formula), sc.weight, so.soft_id);
+                    }
+                } else {
+                    opt_ptr->add_objective(tr_out.translate_term(so.term),
+                                           so.kind == opt::OptContext::ObjKind::Maximize);
+                }
+            }
+        }
+    }
+}
 
 Rational parse_weight_string(const char* s) {
     if (!s || *s == '\0') throw SMTLIBException("null or empty soft constraint weight");
@@ -589,9 +756,11 @@ void HELIX_API Helix_optimize_set_params(Helix_context c, Helix_optimize o, Heli
                 next.priority = std::move(l);
             } else if (k == "maxsat_engine") {
                 std::string l = to_lower_ascii(param_val_as_string(ctx, v));
-                if (l != "maxres" && l != "rc2" && l != "linear") {
+                if (l != "maxres" && l != "rc2" && l != "linear" &&
+                    l != "maxresw" && l != "pd-maxres" && l != "maxres-bin" && l != "rc2bin") {
                     ctx->set_error(HELIX_INVALID_ARG,
-                                   "Invalid maxsat_engine: " + l + " (expected maxres, rc2, or linear)");
+                                   "Invalid maxsat_engine: " + l +
+                                   " (expected maxres, rc2, linear, maxresw, pd-maxres, maxres-bin, or rc2bin)");
                     return;
                 }
                 next.maxsat_engine = std::move(l);
@@ -613,10 +782,30 @@ void HELIX_API Helix_optimize_set_params(Helix_context c, Helix_optimize o, Heli
                 if (std::holds_alternative<bool>(v)) next.enable_core_rotate = std::get<bool>(v);
             } else if (k == "maxres_lp_relaxation") {
                 if (std::holds_alternative<bool>(v)) next.maxres_lp_relaxation = std::get<bool>(v);
+            } else if (k == "maxres_lp_relaxation_rlimit") {
+                if (std::holds_alternative<uint32_t>(v)) next.lp_relaxation_rlimit = std::get<uint32_t>(v);
             } else if (k == "elim_01") {
                 if (std::holds_alternative<bool>(v)) next.elim_01 = std::get<bool>(v);
             } else if (k == "pareto_cone_step") {
                 if (std::holds_alternative<bool>(v)) next.pareto_cone_step = std::get<bool>(v);
+            } else if (k == "enable_sat") {
+                if (std::holds_alternative<bool>(v)) next.enable_sat = std::get<bool>(v);
+            } else if (k == "enable_lns") {
+                if (std::holds_alternative<bool>(v)) next.enable_lns = std::get<bool>(v);
+            } else if (k == "lns_conflicts") {
+                if (std::holds_alternative<uint32_t>(v)) next.lns_conflicts = std::get<uint32_t>(v);
+            } else if (k == "enable_sls") {
+                if (std::holds_alternative<bool>(v)) next.enable_sls = std::get<bool>(v);
+            } else if (k == "optsmt_lex_after_unbounded") {
+                if (std::holds_alternative<bool>(v)) next.lex_after_unbounded = std::get<bool>(v);
+            } else if (k == "dump_models") {
+                if (std::holds_alternative<bool>(v)) next.dump_models = std::get<bool>(v);
+            } else if (k == "dump_benchmarks") {
+                if (std::holds_alternative<bool>(v)) next.dump_benchmarks = std::get<bool>(v);
+            } else if (k == "solution_prefix") {
+                next.solution_prefix = param_val_as_string(ctx, v);
+            } else if (k == "incremental") {
+                if (std::holds_alternative<bool>(v)) next.incremental = std::get<bool>(v);
             } else if (k == "timeout") {
                 if (std::holds_alternative<uint32_t>(v)) next.timeout_ms = static_cast<int64_t>(std::get<uint32_t>(v));
             } else if (k == "rlimit") {
@@ -625,6 +814,25 @@ void HELIX_API Helix_optimize_set_params(Helix_context c, Helix_optimize o, Heli
                 if (std::holds_alternative<uint32_t>(v)) next.random_seed = static_cast<int64_t>(std::get<uint32_t>(v));
             } else if (k == "logic") {
                 next.logic = param_val_as_string(ctx, v);
+            } else if (k == "sat_solver") {
+                std::string l = to_lower_ascii(param_val_as_string(ctx, v));
+                if (l == "cryptominisat") l = "cms";
+                if (l != "auto" && l != "cadical" && l != "kissat" && l != "cms") {
+                    ctx->set_error(HELIX_INVALID_ARG,
+                                   "Invalid sat_solver: " + l + " (expected auto, cadical, kissat, or cms)");
+                    return;
+                }
+                next.sat_solver = std::move(l);
+            } else if (k == "sat_profile") {
+                std::string l = to_lower_ascii(param_val_as_string(ctx, v));
+                if (l != "default" && l != "sat" && l != "unsat") {
+                    ctx->set_error(HELIX_INVALID_ARG,
+                                   "Invalid sat_profile: " + l + " (expected default, sat, or unsat)");
+                    return;
+                }
+                next.sat_profile = std::move(l);
+            } else if (k == "core_minimize") {
+                if (std::holds_alternative<bool>(v)) next.core_minimize = std::get<bool>(v);
             }
         }
         op = std::move(next);
@@ -720,63 +928,7 @@ void HELIX_API Helix_optimize_from_string(Helix_context c, Helix_optimize o, Hel
     HELIX_RESET_ERR(c);
     if (!o || !s) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null optimize handle or string"); return; }
     HELIX_API_TRY
-        auto* ctx = to_ctx(c);
-        auto* opt_ptr = to_opt(o)->opt.get();
-        HelixSolver tmp;
-        tmp.set_option(":print-success", false);
-        tmp.set_option(":continue-on-error", false);
-        tmp.set_option(":produce-assertions", true);
-        tmp.theory().set_logic(Logics::all_logic());
-
-        // Pre-seed tmp with existing declarations in ctx so scripts can reference existing symbols.
-        translator tr_in(ctx->theory(), tmp.theory());
-        tr_in.clone_declarations();
-        std::unordered_set<std::string> preseeded_dts;
-        for (const auto& e : tmp.theory().declared_sorts()) {
-            SortSymbol* ss = e.value;
-            if (ss && !ss->is_internal() && ss->is_datatype()) {
-                preseeded_dts.emplace(ss->name());
-            }
-        }
-
-        std::ostringstream out;
-        OptImportScript import_script(tmp);
-        SMTLIB2Parser parser(import_script, tmp.options(), out);
-        parser.set_ignore_check(true);
-        parser.set_preseeded_datatypes(&preseeded_dts);
-        int rc = parser.parse_string(s, "<api-optimize-string>");
-        if (rc != 0) {
-            std::string err = out.str();
-            while (!err.empty() && (err.back() == '\n' || err.back() == '\r')) err.pop_back();
-            ctx->set_error(HELIX_PARSER_ERROR,
-                           err.empty() ? "failed to parse SMT-LIB2 string into optimize"
-                                       : "failed to parse SMT-LIB2 string into optimize: " + err);
-            return;
-        }
-        if (tmp.theory().has_logic() && tmp.theory().logic().name() != "ALL") {
-            opt_ptr->params().logic = std::string(tmp.theory().logic().name());
-        }
-        translator tr_out(tmp.theory(), ctx->theory());
-        tr_out.clone_declarations();
-        for (Term* a : tmp.get_assertions()) {
-            opt_ptr->add_hard(tr_out.translate_term(a));
-        }
-        if (tmp.has_objectives()) {
-            // Pull parsed maximize/minimize/assert-soft objectives from tmp's internal OptContext.
-            if (auto* sub = tmp.opt_context()) {
-                for (unsigned i = 0; i < sub->num_objectives(); ++i) {
-                    const auto& so = sub->objective(i);
-                    if (so.kind == opt::OptContext::ObjKind::MaxSmt) {
-                        for (const auto& sc : so.softs) {
-                            opt_ptr->add_soft(tr_out.translate_term(sc.formula), sc.weight, so.soft_id);
-                        }
-                    } else {
-                        opt_ptr->add_objective(tr_out.translate_term(so.term),
-                                               so.kind == opt::OptContext::ObjKind::Maximize);
-                    }
-                }
-            }
-        }
+        import_opt_content(to_ctx(c), to_opt(o)->opt.get(), std::string(s), "");
     HELIX_API_CATCH_VOID(c)
 }
 
@@ -791,7 +943,7 @@ void HELIX_API Helix_optimize_from_file(Helix_context c, Helix_optimize o, Helix
         }
         std::ostringstream buf;
         buf << ifs.rdbuf();
-        Helix_optimize_from_string(c, o, buf.str().c_str());
+        import_opt_content(to_ctx(c), to_opt(o)->opt.get(), buf.str(), file_name);
     HELIX_API_CATCH_VOID(c)
 }
 
@@ -848,6 +1000,55 @@ Helix_optimize HELIX_API Helix_optimize_translate(Helix_context c, Helix_optimiz
             [&](Sort* s) { return tr.translate_sort(s); });
         return of_opt(dst_o);
     HELIX_API_CATCH(target, nullptr)
+}
+
+void HELIX_API Helix_optimize_register_model_eh(Helix_context c, Helix_optimize o,
+                                                Helix_model m, void* user_ctx,
+                                                Helix_model_eh model_eh) {
+    HELIX_RESET_ERR(c);
+    if (!o) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null optimize handle"); return; }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        auto* oref = to_opt(o);
+        model_ref* new_target = (model_eh && m) ? to_model(m) : nullptr;
+        ctx->hold(new_target);
+        ctx->release(oref->on_model_target);
+        oref->on_model_target = new_target;
+        oref->on_model_user_ctx = model_eh ? user_ctx : nullptr;
+        oref->on_model_eh = model_eh;
+        if (!new_target || !model_eh) {
+            oref->opt->set_on_model(nullptr);
+            return;
+        }
+        oref->opt->set_on_model([ctx, oref](const opt::OptModelSnapshot& snap) {
+            Helix_model_eh eh = oref->on_model_eh;
+            void* uctx = oref->on_model_user_ctx;
+            model_ref* target = oref->on_model_target;
+            if (!eh || !target) return;
+            ctx->hold(target);
+            struct ReleaseGuard {
+                context* c;
+                model_ref* m;
+                ~ReleaseGuard() { c->release(m); }
+            } guard{ctx, target};
+            populate_model_from_opt(ctx, target, snap);
+            eh(uctx);
+        });
+    HELIX_API_CATCH_VOID(c)
+}
+
+Helix_model HELIX_API Helix_optimize_get_box_model(Helix_context c, Helix_optimize o, unsigned idx) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!o) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null optimize handle"); return nullptr; }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        const auto& snap = to_opt(o)->opt->get_box_model(idx);
+        if (!snap.available) {
+            ctx->set_error(HELIX_INVALID_USAGE, "box model is not available");
+            return nullptr;
+        }
+        return of_model(build_model_from_opt(ctx, snap));
+    HELIX_API_CATCH(c, nullptr)
 }
 
 } // extern "C"

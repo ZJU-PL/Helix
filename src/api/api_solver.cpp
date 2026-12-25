@@ -1,6 +1,7 @@
 #include "api/api_context.hpp"
 #include "convert/lambda_lift.hpp"
 #include "logic/bigint.hpp"
+#include "logic/pb_utils.hpp"
 #include "logic/term_utils.hpp"
 #ifdef HELIX_HAS_LIBPOLY
 #include "mcsat/helix_mcsat_bridge.hpp"
@@ -1862,6 +1863,18 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
         Term* c = eval_snapshot(th, mr, ps[0], completion, ok);
         if (!ok) return nullptr;
         return eval_snapshot(th, mr, c == th.true_term() ? ps[1] : ps[2], completion, ok);
+    }
+    if (pb::is_pb_op(name)) {
+        std::vector<uint8_t> bvals;
+        bvals.reserve(ps.size());
+        for (Term* p : ps) {
+            Term* v = eval_snapshot(th, mr, p, completion, ok);
+            if (!ok) return nullptr;
+            if (v == th.true_term()) bvals.push_back(1);
+            else if (v == th.false_term()) bvals.push_back(0);
+            else { ok = false; return nullptr; }
+        }
+        return pb::eval_pb(name, fn->indices(), bvals) ? th.true_term() : th.false_term();
     }
     if (name == smtlib::EQUALS) {
         Term* prev = eval_snapshot(th, mr, ps[0], completion, ok);

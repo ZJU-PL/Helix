@@ -91,6 +91,11 @@ model_ref::~model_ref() {
     ctx().release(src_solver);
 }
 
+optimize_ref::~optimize_ref() {
+    if (opt) opt->set_on_model(nullptr);
+    if (on_model_target) ctx().release(on_model_target);
+}
+
 // =========================================================================
 // Memoized Translator between two Theory arenas
 // =========================================================================

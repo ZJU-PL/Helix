@@ -1793,6 +1793,24 @@ public:
         check_error();
         return model(ctx(), m);
     }
+    model get_box_model(handle h) const {
+        Helix_model m = Helix_optimize_get_box_model(ctx(), o_, h);
+        check_error();
+        return model(ctx(), m);
+    }
+    model get_box_model(unsigned idx) const {
+        Helix_model m = Helix_optimize_get_box_model(ctx(), o_, idx);
+        check_error();
+        return model(ctx(), m);
+    }
+    void register_on_model(model& m, void* user_ctx, Helix_model_eh eh) {
+        Helix_optimize_register_model_eh(ctx(), o_, m, user_ctx, eh);
+        check_error();
+    }
+    void clear_on_model() {
+        Helix_optimize_register_model_eh(ctx(), o_, nullptr, nullptr, nullptr);
+        check_error();
+    }
     expr_vector unsat_core() const {
         expr_vector r(ctx(), Helix_optimize_get_unsat_core(ctx(), o_));
         check_error();
@@ -1807,10 +1825,14 @@ public:
     expr upper(handle h) const { expr r(ctx(), Helix_optimize_get_upper(ctx(), o_, h)); check_error(); return r; }
     expr_vector lower_values(handle h) const { expr_vector r(ctx(), Helix_optimize_get_lower_as_vector(ctx(), o_, h)); check_error(); return r; }
     expr_vector upper_values(handle h) const { expr_vector r(ctx(), Helix_optimize_get_upper_as_vector(ctx(), o_, h)); check_error(); return r; }
+    expr_vector lower_as_vector(handle h) const { return lower_values(h); }
+    expr_vector upper_as_vector(handle h) const { return upper_values(h); }
     expr_vector assertions() const { expr_vector r(ctx(), Helix_optimize_get_assertions(ctx(), o_)); check_error(); return r; }
     expr_vector objectives() const { expr_vector r(ctx(), Helix_optimize_get_objectives(ctx(), o_)); check_error(); return r; }
     stats statistics() const { stats r(ctx(), Helix_optimize_get_statistics(ctx(), o_)); check_error(); return r; }
     param_descrs get_param_descrs() const { param_descrs r(ctx(), Helix_optimize_get_param_descrs(ctx(), o_)); check_error(); return r; }
+    std::string get_help() const { std::string r = Helix_optimize_get_help(ctx(), o_); check_error(); return r; }
+    std::string help() const { return get_help(); }
     void set_initial_value(const expr& v, const expr& val) { Helix_optimize_set_initial_value(ctx(), o_, v, val); check_error(); }
     void from_string(const char* s) { Helix_optimize_from_string(ctx(), o_, s); check_error(); }
     void from_file(const char* f) { Helix_optimize_from_file(ctx(), o_, f); check_error(); }

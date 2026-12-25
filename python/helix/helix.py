@@ -6,6 +6,8 @@ import ctypes
 from fractions import Fraction
 import io
 import math
+import threading
+import weakref
 
 from . import helixcore
 from .helixconsts import *
@@ -5461,22 +5463,131 @@ class OptimizeObjective:
         return f"{self._idx}:{self._is_max}"
 
 
+class _OptOnModelState:
+    __slots__ = ("__weakref__", "on_model", "mdl")
+
+    def __init__(self, on_model, mdl):
+        self.on_model = on_model
+        self.mdl = mdl
+
+
+_OPT_ON_MODEL_LOCK = threading.Lock()
+_OPT_ON_MODEL_PTR_MASK = (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1
+_OPT_ON_MODEL_NEXT_TOKEN = 1
+_OPT_ON_MODEL_REGISTRY = {}
+_OPT_ON_MODEL_CB = None
+
+
+def _make_opt_on_model_cleanup(tok, reg, lock):
+    def _cleanup(ref):
+        with lock:
+            if reg.get(tok) is ref:
+                reg.pop(tok, None)
+
+    return _cleanup
+
+
+def _register_opt_on_model_state(state):
+    global _OPT_ON_MODEL_NEXT_TOKEN
+    with _OPT_ON_MODEL_LOCK:
+        token = _OPT_ON_MODEL_NEXT_TOKEN
+        while token == 0 or token in _OPT_ON_MODEL_REGISTRY:
+            token = (token + 1) & _OPT_ON_MODEL_PTR_MASK
+        next_tok = (token + 1) & _OPT_ON_MODEL_PTR_MASK
+        _OPT_ON_MODEL_NEXT_TOKEN = 1 if next_tok == 0 else next_tok
+        ref = weakref.ref(
+            state,
+            _make_opt_on_model_cleanup(token, _OPT_ON_MODEL_REGISTRY, _OPT_ON_MODEL_LOCK),
+        )
+        _OPT_ON_MODEL_REGISTRY[token] = ref
+        return token, ref
+
+
+def _unregister_opt_on_model_token(token, ref):
+    if token is None:
+        return
+    reg = _OPT_ON_MODEL_REGISTRY
+    lock = _OPT_ON_MODEL_LOCK
+    if reg is None:
+        return
+    if lock is not None:
+        with lock:
+            if reg.get(token) is ref:
+                reg.pop(token, None)
+    elif reg.get(token) is ref:
+        reg.pop(token, None)
+
+
+def _opt_on_model_dispatch(user_ctx):
+    if user_ctx is None:
+        return
+    reg = _OPT_ON_MODEL_REGISTRY
+    lock = _OPT_ON_MODEL_LOCK
+    if reg is None:
+        return
+    if lock is not None:
+        with lock:
+            ref = reg.get(user_ctx)
+            state = ref() if ref is not None else None
+    else:
+        ref = reg.get(user_ctx)
+        state = ref() if ref is not None else None
+    if state is not None:
+        state.on_model(state.mdl)
+
+
+def _get_opt_on_model_cb():
+    global _OPT_ON_MODEL_CB
+    cb = _OPT_ON_MODEL_CB
+    if cb is None:
+        with _OPT_ON_MODEL_LOCK:
+            cb = _OPT_ON_MODEL_CB
+            if cb is None:
+                cb = MODEL_EH_CB(_opt_on_model_dispatch)
+                _OPT_ON_MODEL_CB = cb
+    return cb
+
+
 class Optimize(HelixPPObject):
     """OMT / MaxSMT optimizer supporting `maximize`, `minimize`, `add_soft`, and lex/box/pareto."""
 
     def __init__(self, optimize=None, ctx=None):
         self.ctx = _get_ctx(ctx)
+        self.optimize = None
+        self._on_model_token = None
+        self._on_model_ref = None
+        self._on_model_state = None
         self.optimize = Helix_mk_optimize(self.ctx.ref()) if optimize is None else optimize
         Helix_optimize_inc_ref(self.ctx.ref(), self.optimize)
 
     def __del__(self):
+        old_token = getattr(self, "_on_model_token", None)
+        old_ref = getattr(self, "_on_model_ref", None)
+        self._on_model_token = None
+        self._on_model_ref = None
+        if old_token is not None:
+            reg = _OPT_ON_MODEL_REGISTRY
+            lock = _OPT_ON_MODEL_LOCK
+            if reg is not None:
+                if lock is not None:
+                    with lock:
+                        if reg.get(old_token) is old_ref:
+                            reg.pop(old_token, None)
+                elif reg.get(old_token) is old_ref:
+                    reg.pop(old_token, None)
+        self._on_model_state = None
+        # Only call Helix_optimize_dec_ref from __del__ so concurrent GC on
+        # another thread remains protected by Helix_enable_concurrent_dec_ref;
+        # the C++ optimize_ref destructor clears the handler on the owner thread.
+        ctx = getattr(self, "ctx", None)
+        opt = getattr(self, "optimize", None)
         if (
-            getattr(self, "ctx", None) is not None
-            and self.ctx.ref() is not None
-            and self.optimize is not None
+            ctx is not None
+            and ctx.ref() is not None
+            and opt is not None
             and Helix_optimize_dec_ref is not None
         ):
-            Helix_optimize_dec_ref(self.ctx.ref(), self.optimize)
+            Helix_optimize_dec_ref(ctx.ref(), opt)
             self.optimize = None
 
     def __copy__(self):
@@ -5582,6 +5693,44 @@ class Optimize(HelixPPObject):
         if not raw or raw.value is None:
             raise HelixException("model is not available")
         return ModelRef(raw, self.ctx)
+
+    def box_model(self, obj):
+        """Return the per-objective optimal witness model from the last `box` `check()`."""
+        idx = obj._idx if isinstance(obj, OptimizeObjective) else int(obj)
+        raw = Helix_optimize_get_box_model(self.ctx.ref(), self.optimize, idx)
+        if not raw or raw.value is None:
+            raise HelixException("box model is not available")
+        return ModelRef(raw, self.ctx)
+
+    def set_on_model(self, on_model):
+        """Register a callback `on_model(model)` invoked on each improving model (or `None` to clear)."""
+        if on_model is None:
+            Helix_optimize_register_model_eh(self.ctx.ref(), self.optimize, None, None, None)
+            old_token = self._on_model_token
+            old_ref = self._on_model_ref
+            self._on_model_token = None
+            self._on_model_ref = None
+            _unregister_opt_on_model_token(old_token, old_ref)
+            self._on_model_state = None
+            return
+        _hx_assert(callable(on_model), "callable expected")
+        mdl = ModelRef(Helix_mk_model(self.ctx.ref()), self.ctx)
+        state = _OptOnModelState(on_model, mdl)
+        cb = _get_opt_on_model_cb()
+        token, ref = _register_opt_on_model_state(state)
+        try:
+            Helix_optimize_register_model_eh(
+                self.ctx.ref(), self.optimize, mdl.model, ctypes.c_void_p(token), cb
+            )
+        except BaseException:
+            _unregister_opt_on_model_token(token, ref)
+            raise
+        old_token = self._on_model_token
+        old_ref = self._on_model_ref
+        self._on_model_token = token
+        self._on_model_ref = ref
+        _unregister_opt_on_model_token(old_token, old_ref)
+        self._on_model_state = state
 
     def unsat_core(self):
         return AstVector(Helix_optimize_get_unsat_core(self.ctx.ref(), self.optimize), self.ctx)

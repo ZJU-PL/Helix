@@ -27,6 +27,8 @@ struct OptSmtResult {
 struct OptSmtConfig {
     uint32_t bisect_rounds = 64;
     std::string engine = "basic"; // "basic" | "symba"
+    OptOnModelCallback on_model;
+    OptDrainExtraHardCallback drain_extra_hard;
 };
 
 // Optimizes a single Int, Real, or BitVec objective term against `s` (which already
@@ -40,6 +42,17 @@ OptSmtResult optimize_objective(HelixSolver& s,
                                 bool commit_optimal = false,
                                 bool pure_linear_safe = false);
 
+// Optimizes `obj` (`is_max`) lexicographically AFTER an earlier objective `unbounded_obj`
+// (`unbounded_is_max`) was proven unbounded (+oo if max, -oo if min):
+//   L = lim_{c -> +-oo} opt { obj : F and unbounded_obj > c (or < -c) }.
+OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
+                                          Term* unbounded_obj,
+                                          bool unbounded_is_max,
+                                          Term* obj,
+                                          bool is_max,
+                                          const OptSmtConfig& cfg = {},
+                                          bool commit_optimal = false);
+
 struct BoxObjectiveSpec {
     Term* term = nullptr;
     bool is_max = true;
@@ -51,6 +64,7 @@ struct BoxObjectiveResult {
     OptValue lower = OptValue::neg_inf();
     OptValue upper = OptValue::pos_inf();
     std::string reason_unknown;
+    OptModelSnapshot model; // per-objective optimal witness model
 };
 
 struct SymbaBoxResult {

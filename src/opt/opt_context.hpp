@@ -17,16 +17,6 @@
 
 namespace helix::opt {
 
-struct OptModelSnapshot {
-    bool available = false;
-    std::vector<std::pair<FunctionSymbol*, Term*>> const_interps;
-    std::string model_string;
-    std::vector<ModelBuilder::FuncInterpData> func_interps;
-    std::vector<std::pair<Sort*, std::vector<Term*>>> sort_universes;
-    std::vector<ModelBuilder::DivZeroEntry> div_zero_interps;
-    std::vector<ModelBuilder::FpPartialEntry> fp_partial_interps;
-};
-
 struct OptStats {
     uint64_t check_calls = 0;
     uint64_t solver_checks = 0;
@@ -36,20 +26,43 @@ struct OptStats {
 };
 
 struct OptParams {
-    std::string priority = "lex";       // "lex" | "box" | "pareto"
-    std::string maxsat_engine = "maxres"; // "maxres" | "rc2" | "linear"
+    std::string priority = "lex";         // "lex" | "box" | "pareto"
+    std::string maxsat_engine = "maxres"; // "maxres" | "rc2" | "linear" | "maxresw" | "pd-maxres" | "maxres-bin" | "rc2bin"
     std::string optsmt_engine = "basic";  // "basic" | "symba"
     uint32_t bisect_rounds = 64;
     bool elim_quantifiers = true;
     bool maxlex_enable = true;
     bool enable_core_rotate = true;
     bool maxres_lp_relaxation = true;
+    uint64_t lp_relaxation_rlimit = 1000000;
     bool elim_01 = true;
     bool pareto_cone_step = true;
+    bool enable_sat = true;
+    bool enable_lns = false;
+    uint32_t lns_conflicts = 1000;
+    bool enable_sls = false;
+    bool lex_after_unbounded = true;
+    bool dump_models = false;
+    bool dump_benchmarks = false;
+    std::string solution_prefix;
+    bool incremental = false;
     int64_t timeout_ms = 0;
     int64_t rlimit = 0;
     int64_t random_seed = 0;
     std::string logic;
+
+    // Worker solver forwarding options.
+    std::string sat_solver = "auto";
+    std::string sat_profile = "default";
+    std::string mcsat_mode = "auto";
+    bool mcsat_na_mgcd = false;
+    bool mcsat_na_nlsat = false;
+    bool mcsat_na_bound = false;
+    int64_t mcsat_na_bound_min = -1;
+    int64_t mcsat_na_bound_max = -1;
+    bool mcsat_l2o = false;
+    bool mcsat_partial_restart = true;
+    bool core_minimize = false;
 };
 
 // Optimization Modulo Theories context (inspired by Z3's opt::context).
@@ -94,6 +107,11 @@ public:
     unsigned add_objective(Term* obj, bool is_max);
     void set_initial_value(Term* var, Term* val);
 
+    // Register a callback invoked whenever an improving model is found during optimize().
+    // Inside the callback, add_hard() may be called to dynamically strengthen constraints.
+    void set_on_model(OptOnModelCallback cb);
+    bool has_on_model() const noexcept { return static_cast<bool>(on_model_cb_); }
+
     LBool optimize(const std::vector<Term*>& assumptions = {});
 
     unsigned num_objectives() const noexcept { return static_cast<unsigned>(objectives_.size()); }
@@ -111,6 +129,8 @@ public:
     const std::vector<std::pair<Term*, Term*>>& get_initial_values() const noexcept { return init_vals_; }
     const std::vector<Term*>& get_unsat_core() const noexcept { return unsat_core_; }
     const OptModelSnapshot& get_model() const noexcept { return model_; }
+    const OptModelSnapshot& get_box_model(unsigned idx) const;
+    size_t num_box_models() const noexcept { return box_models_.size(); }
     const std::string& reason_unknown() const noexcept { return reason_unknown_; }
     const OptStats& stats() const noexcept { return stats_; }
     LBool last_result() const noexcept { return last_result_; }
@@ -137,6 +157,14 @@ private:
     WorkerState& ensure_worker(bool pure_linear_mode, bool has_maxsmt);
     void unwind_worker_pareto();
     void reset_worker();
+    OptModelSnapshot translate_model_from(HelixSolver& worker,
+                                          const std::vector<std::pair<FunctionSymbol*, Term*>>& wconsts,
+                                          const std::string& wmodel_str,
+                                          const std::vector<ModelBuilder::FuncInterpData>& wfis,
+                                          const std::vector<std::pair<Sort*, std::vector<Term*>>>& wunivs,
+                                          const std::vector<ModelBuilder::DivZeroEntry>& wdz,
+                                          const std::vector<ModelBuilder::FpPartialEntry>& wfp);
+    OptModelSnapshot translate_model_snapshot(HelixSolver& worker, const OptModelSnapshot& wsnap);
     void copy_model_from(HelixSolver& worker,
                          const std::vector<std::pair<FunctionSymbol*, Term*>>& wconsts,
                          const std::string& wmodel_str,
@@ -144,7 +172,11 @@ private:
                          const std::vector<std::pair<Sort*, std::vector<Term*>>>& wunivs,
                          const std::vector<ModelBuilder::DivZeroEntry>& wdz,
                          const std::vector<ModelBuilder::FpPartialEntry>& wfp);
+    void emit_model_hooks(const OptModelSnapshot& snap);
     void reset_pareto();
+    void reset_box();
+    MaxSmtConfig make_maxsmt_cfg(WorkerState& ws, bool enable_hooks);
+    OptSmtConfig make_optsmt_cfg(WorkerState& ws, bool enable_hooks);
     LBool execute_lex(WorkerState& ws, const std::vector<Term*>& assumptions);
     LBool execute_box(WorkerState& ws, const std::vector<Term*>& assumptions);
     LBool execute_pareto(WorkerState& ws, const std::vector<Term*>& assumptions);
@@ -176,10 +208,24 @@ private:
     OptModelSnapshot model_;
     std::vector<Term*> unsat_core_;
 
+    // Per-objective box model storage (get_box_model + cross-check iteration).
+    bool box_active_ = false;
+    size_t box_index_ = 0;
+    std::vector<OptModelSnapshot> box_models_;
+    std::vector<LBool> box_statuses_;
+    std::vector<Term*> box_assumps_;
+
     // Pareto GIA state (blocked dominated region across successive check() calls)
     bool pareto_active_ = false;
     std::vector<std::vector<OptValue>> pareto_points_;
     uint64_t pareto_epoch_ = 0;
+
+    // Model callback & dumping state
+    OptOnModelCallback on_model_cb_;
+    bool calling_on_model_ = false;
+    std::vector<Term*> callback_extra_hard_;
+    uint64_t model_dump_counter_ = 0;
+    uint64_t bench_dump_counter_ = 0;
 
     // Reusable incremental worker solver (lazily created, scope-synced with push/pop).
     std::unique_ptr<WorkerState> worker_;

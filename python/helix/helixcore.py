@@ -1042,6 +1042,10 @@ def _bind_signatures(library):
     library.Helix_optimize_set_initial_value.argtypes = [ContextObj, OptimizeObj, Ast, Ast]
     library.Helix_optimize_translate.restype = OptimizeObj
     library.Helix_optimize_translate.argtypes = [ContextObj, OptimizeObj, ContextObj]
+    library.Helix_optimize_register_model_eh.restype = None
+    library.Helix_optimize_register_model_eh.argtypes = [ContextObj, OptimizeObj, ModelObj, ctypes.c_void_p, ctypes.c_void_p]
+    library.Helix_optimize_get_box_model.restype = ModelObj
+    library.Helix_optimize_get_box_model.argtypes = [ContextObj, OptimizeObj, ctypes.c_uint]
     library.Helix_mk_ast_vector.restype = AstVectorObj
     library.Helix_mk_ast_vector.argtypes = [ContextObj]
     library.Helix_ast_vector_inc_ref.restype = None
@@ -3337,6 +3341,18 @@ def Helix_optimize_translate(a0, a1, a2):
     r = _lib.Helix_optimize_translate(a0, a1, a2)
     _check_error(a0)
     _check_error(a2)
+    return r
+
+MODEL_EH_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+def Helix_optimize_register_model_eh(a0, a1, a2, a3, a4):
+    cb = ctypes.cast(a4, ctypes.c_void_p) if a4 is not None else None
+    _lib.Helix_optimize_register_model_eh(a0, a1, a2, a3, cb)
+    _check_error(a0)
+
+def Helix_optimize_get_box_model(a0, a1, a2):
+    r = _lib.Helix_optimize_get_box_model(a0, a1, a2)
+    _check_error(a0)
     return r
 
 def Helix_mk_ast_vector(a0):

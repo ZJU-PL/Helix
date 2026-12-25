@@ -73,6 +73,8 @@ add_library(helix_core STATIC
     exists_forall/ef_solver.cpp
     # opt (OMT / MaxSMT)
     opt/opt_value.cpp
+    opt/lp_relaxation.cpp
+    opt/sat_maxsat.cpp
     opt/maxsmt.cpp
     opt/optsmt.cpp
     opt/opt_context.cpp

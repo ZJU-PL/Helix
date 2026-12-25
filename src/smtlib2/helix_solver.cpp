@@ -9,6 +9,7 @@
 #include "logic/term_utils.hpp"
 #include "model/mbp/lra_qe.hpp"
 #include "opt/opt_context.hpp"
+#include "opt/opt_parse.hpp"
 #include "proof/model_prover.hpp"
 #include "proof/alethe_proof.hpp"
 #include "proof/proof_engine.hpp"
@@ -166,6 +167,9 @@ void HelixSolver::init_engine() {
     bv_unsat_core_active_ = false;
     bv_unsat_assump_active_ = false;
     bv_lrat_active_ = false;
+    opt_model_active_ = false;
+    opt_unsat_core_active_ = false;
+    opt_unsat_assump_active_ = false;
     attach_on_clause_to_engine();
 }
 
@@ -526,6 +530,7 @@ void HelixSolver::push(uint32_t levels) {
     bv_lrat_active_ = false;
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
+    opt_unsat_assump_active_ = false;
     last_result_ = LBool::UNKNOWN;
 }
 
@@ -569,6 +574,14 @@ void HelixSolver::pop(uint32_t levels) {
     mcsat_unsat_assump_active_ = false;
     nia_bv_model_active_ = false;
     bv_quant_model_active_ = false;
+    bv_quant_unsat_core_active_ = false;
+    bv_quant_unsat_assump_active_ = false;
+    bv_unsat_core_active_ = false;
+    bv_unsat_assump_active_ = false;
+    bv_lrat_active_ = false;
+    opt_model_active_ = false;
+    opt_unsat_core_active_ = false;
+    opt_unsat_assump_active_ = false;
     last_result_ = LBool::UNKNOWN;
 }
 
@@ -620,6 +633,7 @@ LBool HelixSolver::assert_term(Term* term) {
     bv_lrat_active_ = false;
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
+    opt_unsat_assump_active_ = false;
     last_result_ = LBool::UNKNOWN;
     if (theory_.logic().name() == "QF_FF") {
         return LBool::UNKNOWN;
@@ -683,6 +697,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     bv_quant_model_active_ = false;
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
+    opt_unsat_assump_active_ = false;
     reason_unknown_ = ReasonUnknown::NONE;
     engine_->clear_assumptions();
     assump_lit_to_term_.clear();
@@ -692,20 +707,8 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     timeout_.set_timeout_ms(options_.timeout_ms());
 
     if (opt_ctx_ && opt_ctx_->num_objectives() > 0) {
+        opt::apply_option_map_to_opt(*opt_ctx_, options_);
         auto& p = opt_ctx_->params();
-        p.priority = options_.opt_priority();
-        p.maxsat_engine = options_.opt_maxsat_engine();
-        p.optsmt_engine = options_.opt_optsmt_engine();
-        p.bisect_rounds = static_cast<uint32_t>(options_.opt_bisect_rounds());
-        p.elim_quantifiers = options_.opt_elim_quantifiers();
-        p.maxlex_enable = options_.opt_maxlex_enable();
-        p.enable_core_rotate = options_.opt_enable_core_rotate();
-        p.maxres_lp_relaxation = options_.opt_maxres_lp_relaxation();
-        p.elim_01 = options_.opt_elim_01();
-        p.pareto_cone_step = options_.opt_pareto_cone_step();
-        p.timeout_ms = options_.timeout_ms();
-        p.rlimit = options_.resource_limit();
-        p.random_seed = options_.random_seed();
         if (theory_.has_logic() && theory_.logic().name() != "ALL") {
             p.logic = theory_.logic().name();
         } else {
@@ -728,8 +731,31 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             }
         } else if (r == LBool::UNSAT) {
             opt_unsat_core_active_ = track_opt_cores;
+            opt_unsat_assump_active_ = has_assumptions && options_.produce_unsat_assumptions();
         } else if (r == LBool::UNKNOWN) {
-            reason_unknown_ = ReasonUnknown::INCOMPLETE;
+            const std::string& ru = opt_ctx_->reason_unknown();
+            if (ru.find("rlimit") != std::string::npos ||
+                ru.find("resource") != std::string::npos) {
+                reason_unknown_ = ReasonUnknown::RESOURCE_OUT;
+            } else if (ru.find("timeout") != std::string::npos) {
+                reason_unknown_ = (options_.resource_limit() > 0 &&
+                                   options_.timeout_ms() <= 0 &&
+                                   !timeout_.is_termination_requested())
+                                      ? ReasonUnknown::RESOURCE_OUT
+                                      : ReasonUnknown::TIMEOUT;
+            } else if (ru.find("cancel") != std::string::npos) {
+                reason_unknown_ = ReasonUnknown::CANCELLED;
+            } else if (ru.find("memout") != std::string::npos) {
+                reason_unknown_ = ReasonUnknown::MEMOUT;
+            } else if (ru.find("crash") != std::string::npos) {
+                reason_unknown_ = ReasonUnknown::CRASHED;
+            } else if (timeout_.is_cancelled()) {
+                reason_unknown_ = ReasonUnknown::CANCELLED;
+            } else if (timeout_.is_termination_requested()) {
+                reason_unknown_ = unknown_reason_from_timeout();
+            } else {
+                reason_unknown_ = ReasonUnknown::INCOMPLETE;
+            }
         }
         return r;
     }
@@ -1528,7 +1554,17 @@ std::vector<Term*> HelixSolver::get_unsat_core() {
         throw SMTLIBException("No unsat core available (formula is not unsat)");
     }
     if (opt_unsat_core_active_ && opt_ctx_) {
-        return opt_ctx_->get_unsat_core();
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> tracked_labels;
+        tracked_labels.reserve(named_assertions_.size() * 2 + 1);
+        for (const auto& [lbl, _] : named_assertions_) {
+            tracked_labels.insert(theory_.term(
+                theory_.get_or_create_instantiated_fun(lbl, {}, {}, theory_.bool_sort(), 0)));
+        }
+        std::vector<Term*> core;
+        for (Term* c : opt_ctx_->get_unsat_core()) {
+            if (tracked_labels.count(c)) core.push_back(c);
+        }
+        return core;
     }
     std::vector<std::string> names = bv_quant_unsat_core_active_
         ? bv_quant_->unsat_core_names()
@@ -1649,7 +1685,13 @@ std::vector<Term*> HelixSolver::get_unsat_assumptions() {
         throw SMTLIBException("No unsat assumptions available");
     }
     std::vector<Term*> res;
-    if (bv_quant_unsat_assump_active_) {
+    if (opt_unsat_assump_active_ && opt_ctx_) {
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> assump_set(
+            last_assumptions_.begin(), last_assumptions_.end());
+        for (Term* c : opt_ctx_->get_unsat_core()) {
+            if (assump_set.count(c)) res.push_back(c);
+        }
+    } else if (bv_quant_unsat_assump_active_) {
         res = bv_quant_->unsat_assumptions();
     } else if (bv_unsat_assump_active_) {
         res = bv_theory_->unsat_assumptions();
@@ -1968,6 +2010,9 @@ std::vector<ModelBuilder::FuncInterpData> HelixSolver::get_model_func_interps() 
         }
         return out;
     };
+    if (opt_model_active_ && opt_ctx_) {
+        return opt_ctx_->get_model().func_interps;
+    }
     if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
     if (bv_model_active_) return from_bv(bv_theory_.get());
     if (ef_model_active_ || mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
@@ -2018,6 +2063,9 @@ std::vector<std::pair<Sort*, std::vector<Term*>>> HelixSolver::get_model_sort_un
         }
         return out;
     };
+    if (opt_model_active_ && opt_ctx_) {
+        return opt_ctx_->get_model().sort_universes;
+    }
     if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
     if (bv_model_active_) return from_bv(bv_theory_.get());
     if (ef_model_active_ || mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
@@ -2028,6 +2076,9 @@ std::vector<std::pair<Sort*, std::vector<Term*>>> HelixSolver::get_model_sort_un
 std::vector<ModelBuilder::DivZeroEntry> HelixSolver::get_model_div_zero_interps() {
     if (!options_.produce_models() && !options_.model_check_mode()) return {};
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) return {};
+    if (opt_model_active_ && opt_ctx_) {
+        return opt_ctx_->get_model().div_zero_interps;
+    }
     if (bv_quant_model_active_ || bv_model_active_ || ef_model_active_ ||
         mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
     ensure_model_built();
@@ -2505,6 +2556,7 @@ void HelixSolver::reset() {
     opt_ctx_.reset();
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
+    opt_unsat_assump_active_ = false;
     theory_.reset();
     options_.reset();
     stats_.reset_values();
@@ -2527,6 +2579,7 @@ void HelixSolver::reset_assertions() {
     opt_ctx_.reset();
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
+    opt_unsat_assump_active_ = false;
     init_engine();
 }
 
@@ -2560,6 +2613,7 @@ void HelixSolver::assert_soft(Term* term, const Rational& weight, std::string_vi
     opt_ctx_->add_soft(term, weight, id);
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
+    opt_unsat_assump_active_ = false;
     last_result_ = LBool::UNKNOWN;
 }
 
@@ -2568,6 +2622,7 @@ unsigned HelixSolver::maximize(Term* term) {
     ensure_opt_ctx();
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
+    opt_unsat_assump_active_ = false;
     last_result_ = LBool::UNKNOWN;
     return opt_ctx_->add_objective(term, true);
 }
@@ -2577,6 +2632,7 @@ unsigned HelixSolver::minimize(Term* term) {
     ensure_opt_ctx();
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
+    opt_unsat_assump_active_ = false;
     last_result_ = LBool::UNKNOWN;
     return opt_ctx_->add_objective(term, false);
 }

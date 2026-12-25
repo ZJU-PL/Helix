@@ -84,6 +84,26 @@ void OptionMap::init_defaults() {
     mcsat_na_bound_max_ = -1;
     mcsat_l2o_ = false;
     mcsat_partial_restart_ = true;
+    opt_priority_ = "lex";
+    opt_maxsat_engine_ = "maxres";
+    opt_optsmt_engine_ = "basic";
+    opt_bisect_rounds_ = 64;
+    opt_elim_quantifiers_ = true;
+    opt_maxlex_enable_ = true;
+    opt_enable_core_rotate_ = true;
+    opt_maxres_lp_relaxation_ = true;
+    opt_maxres_lp_relaxation_rlimit_ = 1000000;
+    opt_elim_01_ = true;
+    opt_pareto_cone_step_ = true;
+    opt_enable_sat_ = true;
+    opt_enable_lns_ = false;
+    opt_lns_conflicts_ = 1000;
+    opt_enable_sls_ = false;
+    opt_lex_after_unbounded_ = true;
+    opt_dump_models_ = false;
+    opt_dump_benchmarks_ = false;
+    opt_solution_prefix_.clear();
+    opt_incremental_ = false;
     logger_.set_loglevel(verbosity_);
     check_type_ = CheckType::FULL;
     simplify_check_type_ = CheckType::QUICK;
@@ -184,15 +204,27 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":opt.maxlex_enable" ||
            key == ":opt.enable_core_rotate" ||
            key == ":opt.maxres_lp_relaxation" ||
+           key == ":opt.maxres_lp_relaxation_rlimit" ||
            key == ":opt.elim_01" ||
-           key == ":opt.pareto_cone_step";
+           key == ":opt.pareto_cone_step" ||
+           key == ":opt.enable_sat" ||
+           key == ":opt.enable_lns" ||
+           key == ":opt.lns_conflicts" ||
+           key == ":opt.enable_sls" ||
+           key == ":opt.optsmt_lex_after_unbounded" ||
+           key == ":opt.dump_models" ||
+           key == ":opt.dump_benchmarks" ||
+           key == ":opt.solution_prefix" ||
+           key == ":opt.incremental";
 }
 
 void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
     if (key == smtlib::VERBOSITY || key == smtlib::TIMEOUT ||
         key == smtlib::REPRODUCIBLE_RESOURCE_LIMIT || key == smtlib::RANDOM_SEED ||
         key == ":mcsat-na-bound-min" || key == ":mcsat-na-bound-max" ||
-        key == ":opt.optsmt_bisect_rounds") {
+        key == ":opt.optsmt_bisect_rounds" ||
+        key == ":opt.maxres_lp_relaxation_rlimit" ||
+        key == ":opt.lns_conflicts") {
         set(key, static_cast<int64_t>(std::stoll(std::string(raw))));
     } else if (key == smtlib::REGULAR_OUTPUT_CHANNEL || key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL ||
                key == smtlib::PROOF_TRANSFORMATION || key == smtlib::PROOF_LEVEL ||
@@ -202,7 +234,8 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
                key == ":proof-format" ||
                key == ":ef-solver" || key == ":ef-gen-mode" ||
                key == ":mcsat" ||
-               key == ":opt.priority" || key == ":opt.maxsat_engine" || key == ":opt.optsmt_engine") {
+               key == ":opt.priority" || key == ":opt.maxsat_engine" ||
+               key == ":opt.optsmt_engine" || key == ":opt.solution_prefix") {
         set(key, std::string(raw));
     } else if (has_option(key)) {
         set(key, parse_bool(raw));
@@ -401,8 +434,10 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     }
     if (key == ":opt.maxsat_engine") {
         std::string l = to_lower_copy(as_str());
-        if (l != "maxres" && l != "rc2" && l != "linear") {
-            throw SMTLIBException("Invalid opt.maxsat_engine: " + l + " (expected maxres, rc2, or linear)");
+        if (l != "maxres" && l != "rc2" && l != "linear" &&
+            l != "maxresw" && l != "pd-maxres" && l != "maxres-bin" && l != "rc2bin") {
+            throw SMTLIBException("Invalid opt.maxsat_engine: " + l +
+                                  " (expected maxres, rc2, linear, maxresw, pd-maxres, maxres-bin, or rc2bin)");
         }
         opt_maxsat_engine_ = l;
         return;
@@ -420,8 +455,28 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     if (key == ":opt.maxlex_enable") { opt_maxlex_enable_ = as_bool(); return; }
     if (key == ":opt.enable_core_rotate") { opt_enable_core_rotate_ = as_bool(); return; }
     if (key == ":opt.maxres_lp_relaxation") { opt_maxres_lp_relaxation_ = as_bool(); return; }
+    if (key == ":opt.maxres_lp_relaxation_rlimit") {
+        const int64_t v = as_i64();
+        if (v < 0) throw SMTLIBException("Invalid opt.maxres_lp_relaxation_rlimit: must be non-negative");
+        opt_maxres_lp_relaxation_rlimit_ = v;
+        return;
+    }
     if (key == ":opt.elim_01") { opt_elim_01_ = as_bool(); return; }
     if (key == ":opt.pareto_cone_step") { opt_pareto_cone_step_ = as_bool(); return; }
+    if (key == ":opt.enable_sat") { opt_enable_sat_ = as_bool(); return; }
+    if (key == ":opt.enable_lns") { opt_enable_lns_ = as_bool(); return; }
+    if (key == ":opt.lns_conflicts") {
+        const int64_t v = as_i64();
+        if (v < 0) throw SMTLIBException("Invalid opt.lns_conflicts: must be non-negative");
+        opt_lns_conflicts_ = v;
+        return;
+    }
+    if (key == ":opt.enable_sls") { opt_enable_sls_ = as_bool(); return; }
+    if (key == ":opt.optsmt_lex_after_unbounded") { opt_lex_after_unbounded_ = as_bool(); return; }
+    if (key == ":opt.dump_models") { opt_dump_models_ = as_bool(); return; }
+    if (key == ":opt.dump_benchmarks") { opt_dump_benchmarks_ = as_bool(); return; }
+    if (key == ":opt.solution_prefix") { opt_solution_prefix_ = as_str(); return; }
+    if (key == ":opt.incremental") { opt_incremental_ = as_bool(); return; }
 
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
@@ -524,8 +579,18 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":opt.maxlex_enable") return opt_maxlex_enable_;
     if (key == ":opt.enable_core_rotate") return opt_enable_core_rotate_;
     if (key == ":opt.maxres_lp_relaxation") return opt_maxres_lp_relaxation_;
+    if (key == ":opt.maxres_lp_relaxation_rlimit") return opt_maxres_lp_relaxation_rlimit_;
     if (key == ":opt.elim_01") return opt_elim_01_;
     if (key == ":opt.pareto_cone_step") return opt_pareto_cone_step_;
+    if (key == ":opt.enable_sat") return opt_enable_sat_;
+    if (key == ":opt.enable_lns") return opt_enable_lns_;
+    if (key == ":opt.lns_conflicts") return opt_lns_conflicts_;
+    if (key == ":opt.enable_sls") return opt_enable_sls_;
+    if (key == ":opt.optsmt_lex_after_unbounded") return opt_lex_after_unbounded_;
+    if (key == ":opt.dump_models") return opt_dump_models_;
+    if (key == ":opt.dump_benchmarks") return opt_dump_benchmarks_;
+    if (key == ":opt.solution_prefix") return opt_solution_prefix_;
+    if (key == ":opt.incremental") return opt_incremental_;
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
 

@@ -603,6 +603,26 @@ static void test_cores_assumptions_proof_interp_parse(void) {
     Helix_del_context(ctx);
 }
 
+typedef struct {
+    Helix_context ctx;
+    Helix_optimize opt;
+    Helix_model model;
+    Helix_ast var;
+    Helix_ast cap;
+    int calls;
+} CModelCbState;
+
+static void c_opt_model_eh(void* p) {
+    CModelCbState* st = (CModelCbState*)p;
+    st->calls++;
+    Helix_ast ev = NULL;
+    int64_t val = 0;
+    if (Helix_model_eval(st->ctx, st->model, st->var, true, &ev) &&
+        Helix_get_numeral_int64(st->ctx, ev, &val) && val > 5) {
+        Helix_optimize_assert(st->ctx, st->opt, Helix_mk_le(st->ctx, st->var, st->cap));
+    }
+}
+
 static void test_optimize_c_api(void) {
     Helix_context ctx = Helix_mk_context_rc(NULL);
     Helix_set_error_handler(ctx, NULL);
@@ -702,6 +722,92 @@ static void test_optimize_c_api(void) {
     int64_t kv = 0;
     check(Helix_get_numeral_int64(dst, Helix_optimize_get_upper(dst, opt_str, 0), &kv) && kv == 7, "opt from_string max 7");
     Helix_optimize_dec_ref(dst, opt_str);
+
+    // Box per-objective model + from_string (set-option :opt.priority box)
+    Helix_optimize opt_box = Helix_mk_optimize(dst);
+    Helix_optimize_inc_ref(dst, opt_box);
+    Helix_optimize_from_string(dst, opt_box,
+        "(set-option :opt.priority box)\n"
+        "(declare-const bx Int) (declare-const by Int)\n"
+        "(assert (>= bx 0)) (assert (>= by 0)) (assert (<= (+ bx by) 8))\n"
+        "(maximize bx) (maximize by)\n");
+    check(Helix_get_error_code(dst) == HELIX_OK, "opt box from_string OK");
+    check(Helix_optimize_check(dst, opt_box, 0, NULL) == HELIX_L_TRUE, "opt box SAT");
+    Helix_model bm0 = Helix_optimize_get_box_model(dst, opt_box, 0);
+    Helix_model bm1 = Helix_optimize_get_box_model(dst, opt_box, 1);
+    Helix_model_inc_ref(dst, bm0);
+    Helix_model_inc_ref(dst, bm1);
+    Helix_ast bx = Helix_mk_const(dst, Helix_mk_string_symbol(dst, "bx"), Helix_mk_int_sort(dst));
+    Helix_ast by = Helix_mk_const(dst, Helix_mk_string_symbol(dst, "by"), Helix_mk_int_sort(dst));
+    Helix_inc_ref(dst, bx);
+    Helix_inc_ref(dst, by);
+    Helix_ast ev0 = NULL, ev1 = NULL;
+    int64_t bvx = 0, bvy = 0;
+    check(Helix_model_eval(dst, bm0, bx, true, &ev0) && Helix_get_numeral_int64(dst, ev0, &bvx) && bvx == 8,
+          "opt box_model(0) bx == 8");
+    check(Helix_model_eval(dst, bm1, by, true, &ev1) && Helix_get_numeral_int64(dst, ev1, &bvy) && bvy == 8,
+          "opt box_model(1) by == 8");
+    Helix_dec_ref(dst, by);
+    Helix_dec_ref(dst, bx);
+    Helix_model_dec_ref(dst, bm1);
+    Helix_model_dec_ref(dst, bm0);
+    Helix_optimize_dec_ref(dst, opt_box);
+
+    // from_string auto-detecting WCNF, OPB, and LP
+    Helix_optimize opt_lp = Helix_mk_optimize(dst);
+    Helix_optimize_inc_ref(dst, opt_lp);
+    Helix_optimize_from_string(dst, opt_lp,
+        "Maximize\n 2 lx + ly\nSubject To\n lx + ly <= 5\nBounds\n lx <= 3\nGenerals\n lx\nEnd\n");
+    check(Helix_get_error_code(dst) == HELIX_OK, "opt LP from_string OK");
+    check(Helix_optimize_check(dst, opt_lp, 0, NULL) == HELIX_L_TRUE, "opt LP SAT");
+    int64_t lpv = 0;
+    check(Helix_get_numeral_int64(dst, Helix_optimize_get_upper(dst, opt_lp, 0), &lpv) && lpv == 8,
+          "opt LP max == 8");
+    Helix_optimize_dec_ref(dst, opt_lp);
+
+    Helix_optimize opt_opb = Helix_mk_optimize(dst);
+    Helix_optimize_inc_ref(dst, opt_opb);
+    Helix_optimize_from_string(dst, opt_opb,
+        "min: 3 ox1 +5 ox2 ;\n1 ox1 +1 ox2 >= 1 ;\n");
+    check(Helix_get_error_code(dst) == HELIX_OK, "opt OPB from_string OK");
+    check(Helix_optimize_check(dst, opt_opb, 0, NULL) == HELIX_L_TRUE, "opt OPB SAT");
+    int64_t opbv = 0;
+    check(Helix_get_numeral_int64(dst, Helix_optimize_get_lower(dst, opt_opb, 0), &opbv) && opbv == 3,
+          "opt OPB min == 3");
+    Helix_optimize_dec_ref(dst, opt_opb);
+
+    // Helix_optimize_register_model_eh with dynamic constraint injection
+    Helix_optimize opt_cb = Helix_mk_optimize(dst);
+    Helix_optimize_inc_ref(dst, opt_cb);
+    Helix_sort di = Helix_mk_int_sort(dst);
+    Helix_ast cbv = Helix_mk_const(dst, Helix_mk_string_symbol(dst, "c_cbv"), di);
+    Helix_ast c0 = Helix_mk_int(dst, 0, di);
+    Helix_ast c5 = Helix_mk_int(dst, 5, di);
+    Helix_ast c9 = Helix_mk_int(dst, 9, di);
+    Helix_inc_ref(dst, cbv);
+    Helix_inc_ref(dst, c0);
+    Helix_inc_ref(dst, c5);
+    Helix_inc_ref(dst, c9);
+    Helix_optimize_assert(dst, opt_cb, Helix_mk_ge(dst, cbv, c0));
+    Helix_optimize_assert(dst, opt_cb, Helix_mk_le(dst, cbv, c9));
+    unsigned hcb = Helix_optimize_maximize(dst, opt_cb, cbv);
+    Helix_model cb_mdl = Helix_mk_model(dst);
+    Helix_model_inc_ref(dst, cb_mdl);
+    CModelCbState cbst = {dst, opt_cb, cb_mdl, cbv, c5, 0};
+    Helix_optimize_register_model_eh(dst, opt_cb, cb_mdl, &cbst, c_opt_model_eh);
+    check(Helix_optimize_check(dst, opt_cb, 0, NULL) == HELIX_L_TRUE, "opt C model_eh SAT");
+    int64_t cb_opt = 0;
+    check(cbst.calls >= 1 &&
+          Helix_get_numeral_int64(dst, Helix_optimize_get_upper(dst, opt_cb, hcb), &cb_opt) &&
+          cb_opt == 5, "opt C model_eh dynamic cut == 5");
+    Helix_optimize_register_model_eh(dst, opt_cb, NULL, NULL, NULL);
+    Helix_model_dec_ref(dst, cb_mdl);
+    Helix_dec_ref(dst, c9);
+    Helix_dec_ref(dst, c5);
+    Helix_dec_ref(dst, c0);
+    Helix_dec_ref(dst, cbv);
+    Helix_optimize_dec_ref(dst, opt_cb);
+
     Helix_del_context(dst);
 
     Helix_optimize_dec_ref(ctx, opt);

@@ -480,6 +480,58 @@ static void test_fp_cpp_api() {
         check(om2.eval(helix::fpa_to_ubv(helix::fpa_rne(c2), helix::fpa_nan(s16_2), 8), false).get_numeral_int64() == 5,
               "cpp translated model preserves fp.to_ubv(RNE, NaN) == 5");
     }
+
+    // Optimize C++ wrapper: get_help / help, get_box_model, register_on_model + dynamic add()
+    {
+        helix::context oc;
+        helix::optimize opt(oc);
+        std::string h1 = opt.get_help();
+        std::string h2 = opt.help();
+        check(!h1.empty() && h1 == h2 && h1.find("maxsat_engine") != std::string::npos,
+              "cpp optimize get_help/help");
+
+        // Box model per objective
+        helix::params bp(oc);
+        bp.set("priority", "box");
+        opt.set(bp);
+        helix::expr x = oc.int_const("bx");
+        helix::expr y = oc.int_const("by");
+        opt.add(x >= 0);
+        opt.add(y >= 0);
+        opt.add(x + y <= 7);
+        auto hx = opt.maximize(x);
+        auto hy = opt.maximize(y);
+        check(opt.check() == helix::sat, "cpp optimize box SAT");
+        check(opt.get_box_model(hx).eval(x, true).get_numeral_int64() == 7, "cpp get_box_model(hx) == 7");
+        check(opt.get_box_model(hy).eval(y, true).get_numeral_int64() == 7, "cpp get_box_model(hy) == 7");
+
+        // register_on_model + dynamic constraint addition inside callback
+        helix::optimize opt_cb(oc);
+        helix::expr z = oc.int_const("cbz");
+        opt_cb.add(z >= 0);
+        opt_cb.add(z <= 10);
+        auto hz = opt_cb.maximize(z);
+        helix::model cb_m(oc);
+        struct CbState {
+            helix::optimize* opt;
+            helix::model* m;
+            helix::expr z;
+            int calls = 0;
+        } st{&opt_cb, &cb_m, z, 0};
+        auto eh = [](void* p) {
+            auto* s = static_cast<CbState*>(p);
+            ++s->calls;
+            int64_t v = s->m->eval(s->z, true).get_numeral_int64();
+            if (v >= 5) {
+                s->opt->add(s->z <= 4);
+            }
+        };
+        opt_cb.register_on_model(cb_m, &st, eh);
+        check(opt_cb.check() == helix::sat, "cpp register_on_model SAT");
+        check(st.calls >= 1 && opt_cb.upper(hz).get_numeral_int64() == 4,
+              "cpp register_on_model dynamic cut == 4");
+        opt_cb.clear_on_model();
+    }
 }
 
 static void test_mcsat_cpp_api() {

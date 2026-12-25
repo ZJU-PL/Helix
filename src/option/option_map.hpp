@@ -156,8 +156,18 @@ public:
     bool opt_maxlex_enable() const noexcept { return opt_maxlex_enable_; }
     bool opt_enable_core_rotate() const noexcept { return opt_enable_core_rotate_; }
     bool opt_maxres_lp_relaxation() const noexcept { return opt_maxres_lp_relaxation_; }
+    int64_t opt_maxres_lp_relaxation_rlimit() const noexcept { return opt_maxres_lp_relaxation_rlimit_; }
     bool opt_elim_01() const noexcept { return opt_elim_01_; }
     bool opt_pareto_cone_step() const noexcept { return opt_pareto_cone_step_; }
+    bool opt_enable_sat() const noexcept { return opt_enable_sat_; }
+    bool opt_enable_lns() const noexcept { return opt_enable_lns_; }
+    int64_t opt_lns_conflicts() const noexcept { return opt_lns_conflicts_; }
+    bool opt_enable_sls() const noexcept { return opt_enable_sls_; }
+    bool opt_lex_after_unbounded() const noexcept { return opt_lex_after_unbounded_; }
+    bool opt_dump_models() const noexcept { return opt_dump_models_; }
+    bool opt_dump_benchmarks() const noexcept { return opt_dump_benchmarks_; }
+    const std::string& opt_solution_prefix() const noexcept { return opt_solution_prefix_; }
+    bool opt_incremental() const noexcept { return opt_incremental_; }
 
     LogProxy& logger() noexcept { return logger_; }
 
@@ -238,8 +248,18 @@ private:
     bool opt_maxlex_enable_ = true;
     bool opt_enable_core_rotate_ = true;
     bool opt_maxres_lp_relaxation_ = true;
+    int64_t opt_maxres_lp_relaxation_rlimit_ = 1000000;
     bool opt_elim_01_ = true;
     bool opt_pareto_cone_step_ = true;
+    bool opt_enable_sat_ = true;
+    bool opt_enable_lns_ = false;
+    int64_t opt_lns_conflicts_ = 1000;
+    bool opt_enable_sls_ = false;
+    bool opt_lex_after_unbounded_ = true;
+    bool opt_dump_models_ = false;
+    bool opt_dump_benchmarks_ = false;
+    std::string opt_solution_prefix_;
+    bool opt_incremental_ = false;
 };
 
 } // namespace helix

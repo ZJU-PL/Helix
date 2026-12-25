@@ -2,12 +2,16 @@
 
 import copy
 from fractions import Fraction
+import gc
 import io
 import os
 import random
+import sys
 import tempfile
+import threading
 import unittest
-from contextlib import redirect_stdout
+import weakref
+from contextlib import redirect_stderr, redirect_stdout
 
 import helix
 
@@ -670,6 +674,562 @@ class TestPythonOptimizeAPI(unittest.TestCase):
         )
         self.assertEqual(pd2.check(), helix.sat)
         self.assertEqual(helix.OptimizeObjective(pd2, 0, True).value().as_long(), 8)
+
+    def test_gap_closure_engines_formats_box_and_on_model(self):
+        # 1. All 7 MaxSAT engines x enable_sat + LNS + SLS + PB constraints & PB model eval.
+        engines = ("maxres", "rc2", "linear", "maxresw", "pd-maxres", "maxres-bin", "rc2bin")
+        for eng in engines:
+            for esat in (True, False):
+                c = helix.Context()
+                bs = [helix.Bool(f"pb{i}", c) for i in range(4)]
+                o = helix.Optimize(ctx=c)
+                o.set(maxsat_engine=eng, enable_sat=esat, enable_lns=True, lns_conflicts=100, enable_sls=esat)
+                pbc = helix.PbLe([(bs[0], 3), (bs[1], 2), (bs[2], 2), (bs[3], 1)], 4)
+                o.add(pbc)
+                o.add(helix.AtLeast(*bs, 2))
+                hs = o.add_soft(bs[0], 5)
+                o.add_soft(bs[1], 4)
+                o.add_soft(bs[2], 3)
+                o.add_soft(bs[3], 2)
+                self.assertEqual(o.check(), helix.sat, f"PB MaxSAT failed for {eng}/{esat}")
+                # Best: b0=1 (w=3) + b3=1 (w=1) = 4 <= 4, count=2 -> violates b1(4)+b2(3)=7;
+                # or b1=1(2) + b2=1(2) = 4 <= 4, count=2 -> violates b0(5)+b3(2)=7! Both have cost 7!
+                self.assertEqual(hs.upper().as_long(), 7, f"PB MaxSAT cost mismatch {eng}/{esat}")
+                m = o.model()
+                self.assertTrue(helix.is_true(m.eval(pbc, True)))
+
+        # 2. from_string auto-detecting WCNF, nonlinear OPB, CPLEX LP, and SMT2 set-option.
+        c = helix.Context()
+        ow = helix.Optimize(ctx=c)
+        ow.from_string("h 1 2 0\nh -1 -2 0\n5 1 0\n3 2 0\n")
+        self.assertEqual(ow.check(), helix.sat)
+        self.assertEqual(helix.OptimizeObjective(ow, 0, False).upper().as_long(), 3)
+
+        c2 = helix.Context()
+        oo = helix.Optimize(ctx=c2)
+        oo.from_string("min: -5 x1 x2 +3 ~x2 x3 +2 x1 ;\n+2 x1 x2 +1 x3 >= 2 ;\n+1 x1 +1 x2 +1 x3 <= 2 ;\n")
+        self.assertEqual(oo.check(), helix.sat)
+        self.assertEqual(helix.OptimizeObjective(oo, 0, False).lower().as_long(), -3)
+
+        c3 = helix.Context()
+        olp = helix.Optimize(ctx=c3)
+        olp.from_string(
+            "Maximize\n 3 x + 2 y - z\nSubject To\n x + y <= 10\n b = 1 -> x <= 4\n b = 0 -> y <= 3\n z >= -2\n"
+            "Bounds\n -inf <= z <= 5\n x <= 8\nGenerals\n x\nBinary\n b\nEnd\n"
+        )
+        self.assertEqual(olp.check(), helix.sat)
+        self.assertEqual(helix.OptimizeObjective(olp, 0, True).upper().as_long(), 30)
+
+        # 3. box_model + cross-check iteration (basic & symba) and (set-option :opt.priority box)
+        for eng in ("basic", "symba"):
+            cb = helix.Context()
+            x, y = helix.Int("x", cb), helix.Int("y", cb)
+            ob = helix.Optimize(ctx=cb)
+            ob.set(priority="box", optsmt_engine=eng)
+            ob.add(x >= 0, y >= 0, x + y <= 9)
+            hx = ob.maximize(x)
+            hy = ob.maximize(y)
+            self.assertEqual(ob.check(), helix.sat)
+            self.assertEqual(ob.box_model(hx).eval(x, True).as_long(), 9)
+            self.assertEqual(ob.box_model(hy).eval(y, True).as_long(), 9)
+            self.assertEqual(ob.model().eval(x, True).as_long(), 9)
+            self.assertEqual(ob.check(), helix.sat)
+            self.assertEqual(ob.model().eval(y, True).as_long(), 9)
+            self.assertEqual(ob.check(), helix.unsat)
+
+        # 4. lex_after_unbounded (Int, BV, MaxSMT)
+        cu = helix.Context()
+        ux = helix.Int("ux", cu)
+        bv = helix.BitVec("bv", 4, cu)
+        ou = helix.Optimize(ctx=cu)
+        ou.add(helix.Or(helix.And(ux <= 10, bv == 15), helix.And(ux >= 0, helix.ULE(bv, 7))))
+        hux = ou.maximize(ux)
+        hbv = ou.maximize(bv)
+        self.assertEqual(ou.check(), helix.sat)
+        self.assertEqual(str(hux.upper()), "oo")
+        self.assertEqual(hbv.upper().as_long(), 7)
+
+        # 5. set_on_model + dynamic add() (OMT cut, SAT->SMT fallback, clear callback)
+        cm = helix.Context()
+        mx = helix.Int("mx", cm)
+        om = helix.Optimize(ctx=cm)
+        om.add(mx >= 0, mx <= 10)
+        hmx = om.maximize(mx)
+        cb_vals = []
+
+        def on_m(m):
+            v = m.eval(mx, True).as_long()
+            cb_vals.append(v)
+            if v >= 7:
+                om.add(mx <= 6)
+
+        om.set_on_model(on_m)
+        self.assertEqual(om.check(), helix.sat)
+        self.assertTrue(len(cb_vals) >= 1)
+        self.assertEqual(hmx.upper().as_long(), 6)
+        om.set_on_model(None)
+
+        # Pure prop MaxSAT callback injecting non-propositional Int constraint (SMT fallback)
+        cs = helix.Context()
+        sa, sb = helix.Bool("sa", cs), helix.Bool("sb", cs)
+        sk = helix.Int("sk", cs)
+        osat = helix.Optimize(ctx=cs)
+        osat.add(helix.Or(sa, sb))
+        hsa = osat.add_soft(sa, 5)
+        osat.add_soft(sb, 3)
+
+        def on_sat_m(m):
+            if helix.is_true(m.eval(sa, True)) and helix.is_true(m.eval(sb, True)):
+                osat.add(helix.Implies(helix.And(sa, sb), sk > sk))
+
+        osat.set_on_model(on_sat_m)
+        self.assertEqual(osat.check(), helix.sat)
+        self.assertEqual(hsa.upper().as_long(), 3)
+        osat.set_on_model(None)
+
+        # 6. Regression tests: linear+on_model, self-clearing callback, box+on_model,
+        #    box->lex->box switch, LP colons, from_file formats, lex_after_unbounded (+oo/-oo/eps)
+        for esat in (True, False):
+            cl = helix.Context()
+            ol = helix.Optimize(ctx=cl)
+            ol.set(maxsat_engine="linear", enable_sat=esat)
+            hv = helix.Bool("hv", cl)
+            xs = [helix.Bool(f"lx{i}", cl) for i in range(6)]
+            ol.add(helix.Not(helix.And(*xs)))
+            hl = None
+            for i, x in enumerate(xs):
+                hl = ol.add_soft(x, 1 << i)
+            ol.add_soft(helix.Not(hv), 1000)
+            st = {"n": 0, "cut": False}
+
+            def on_lin(m, st=st, ol=ol, hv=hv):
+                if not helix.is_true(m.eval(hv, True)):
+                    st["n"] += 1
+                    if st["n"] == 2 and not st["cut"]:
+                        ol.add(hv)
+                        st["cut"] = True
+
+            ol.set_on_model(on_lin)
+            self.assertEqual(ol.check(), helix.sat)
+            self.assertTrue(st["cut"])
+            self.assertEqual(hl.upper().as_long(), 1001)
+
+            # Self-clearing callback from inside callback
+            cc = helix.Context()
+            oc = helix.Optimize(ctx=cc)
+            oc.set(enable_sat=esat)
+            ca, cb_v = helix.Bool("ca", cc), helix.Bool("cb", cc)
+            oc.add(helix.Or(helix.Not(ca), helix.Not(cb_v)))
+            oc.add_soft(ca, 3)
+            oc.add_soft(cb_v, 5)
+            oc.set_on_model(lambda m, oc=oc: oc.set_on_model(None))
+            self.assertEqual(oc.check(), helix.sat)
+
+        # box + on_model invalidating earlier objective (basic & symba) + box->lex->box switch
+        for eng in ("basic", "symba"):
+            cb2 = helix.Context()
+            bx, by = helix.Int("bx", cb2), helix.Int("by", cb2)
+            ob2 = helix.Optimize(ctx=cb2)
+            ob2.set(priority="box", optsmt_engine=eng)
+            ob2.add(bx >= 0, bx <= 10, by >= 0, by <= 10)
+            hbx, hby = ob2.maximize(bx), ob2.maximize(by)
+            cut_b = [False]
+
+            def on_box(m, cut_b=cut_b, ob2=ob2, bx=bx, by=by):
+                if not cut_b[0] and m.eval(by, True).as_long() >= 5:
+                    cut_b[0] = True
+                    ob2.add(bx <= 2)
+
+            ob2.set_on_model(on_box)
+            self.assertEqual(ob2.check(), helix.sat)
+            self.assertTrue(cut_b[0])
+            self.assertEqual(hbx.upper().as_long(), 2)
+            self.assertEqual(ob2.box_model(hbx).eval(bx, True).as_long(), 2)
+            ob2.set_on_model(None)
+            ob2.set(priority="lex")
+            self.assertEqual(ob2.check(), helix.sat)
+            ob2.set(priority="box")
+            self.assertEqual(ob2.check(), helix.sat)
+            self.assertEqual(ob2.model().eval(bx, True).as_long(), 2)
+
+        # from_file auto-detection (.wcnf, .opb, .lp) + LP section colons
+        for ext, txt, is_max, expect in [
+            (".wcnf", "p wcnf 2 3 10\n10 1 2 0\n3 -1 0\n5 -2 0\n", False, 3),
+            (".opb", "min: +3 x1 +5 x2 ;\n+1 x1 +1 x2 >= 1 ;\n", False, 3),
+            (".lp", "Minimize:\n 2 x + 3 y\nSubject To:\n x + y >= 4\nBounds:\n x >= 1\n y >= 1\nEnd\n", False, 9),
+        ]:
+            with tempfile.NamedTemporaryFile("w", suffix=ext, delete=False) as tf:
+                tf.write(txt)
+                fp = tf.name
+            try:
+                cf = helix.Context()
+                of = helix.Optimize(ctx=cf)
+                of.from_file(fp)
+                self.assertEqual(of.check(), helix.sat)
+                val = helix.OptimizeObjective(of, 0, is_max).upper() if ext == ".wcnf" else helix.OptimizeObjective(of, 0, is_max).value()
+                self.assertEqual(val.as_long(), expect)
+            finally:
+                os.unlink(fp)
+
+        # Invalid sat_solver rejected cleanly
+        ce = helix.Context()
+        oe = helix.Optimize(ctx=ce)
+        with self.assertRaises(helix.HelixException):
+            oe.set(sat_solver="nonexistent_backend")
+
+    def test_on_model_callback_lifetime_and_reentrancy(self):
+        # 1. Self-clearing callback with gc.collect() inside callback (MaxSAT SAT & SMT)
+        for esat in (True, False):
+            for _ in range(10):
+                c = helix.Context()
+                o = helix.Optimize(ctx=c)
+                o.set(enable_sat=esat)
+                a, b = helix.Bool("a", c), helix.Bool("b", c)
+                o.add(helix.Or(helix.Not(a), helix.Not(b)))
+                o.add_soft(a, 3)
+                o.add_soft(b, 5)
+                seen = []
+
+                def on_clear(m, o=o, a=a, seen=seen):
+                    o.set_on_model(None)
+                    gc.collect()
+                    # Model must remain valid even after clearing callback + GC.
+                    seen.append(helix.is_true(m.eval(a, True)))
+
+                o.set_on_model(on_clear)
+                self.assertEqual(o.check(), helix.sat)
+                self.assertEqual(len(seen), 1)
+
+        # 2. Self-replacing callback (cb1 -> cb2 -> None) with gc.collect() inside callbacks
+        c = helix.Context()
+        x = helix.Int("x", c)
+        o = helix.Optimize(ctx=c)
+        o.add(x >= 0, x <= 10)
+        hx = o.maximize(x)
+        events = []
+
+        def cb2(m):
+            o.set_on_model(None)
+            gc.collect()
+            v = m.eval(x, True).as_long()
+            events.append(("cb2", v))
+            o.add(x != v)
+
+        def cb1(m):
+            o.set_on_model(cb2)
+            gc.collect()
+            v = m.eval(x, True).as_long()
+            events.append(("cb1", v))
+            o.add(x != v)
+
+        o.set_on_model(cb1)
+        self.assertEqual(o.check(), helix.sat)
+        self.assertEqual([tag for tag, _ in events], ["cb1", "cb2"])
+        self.assertNotEqual(events[0][1], events[1][1])
+        final_val = o.model().eval(x, True).as_long()
+        self.assertNotIn(final_val, {events[0][1], events[1][1]})
+        self.assertEqual(hx.upper().as_long(), final_val)
+
+        # 3. Nested Optimize callbacks with self-clearing and gc.collect()
+        cn = helix.Context()
+        nx = helix.Int("nx", cn)
+        outer = helix.Optimize(ctx=cn)
+        outer.add(nx >= 0, nx <= 5)
+        outer.maximize(nx)
+        nested_hits = []
+
+        def outer_cb(m):
+            ci = helix.Context()
+            iy = helix.Int("iy", ci)
+            inner = helix.Optimize(ctx=ci)
+            inner.add(iy >= 0, iy <= 4)
+            inner.maximize(iy)
+
+            def inner_cb(im):
+                inner.set_on_model(None)
+                gc.collect()
+                nested_hits.append(("inner", im.eval(iy, True).as_long()))
+
+            inner.set_on_model(inner_cb)
+            self.assertEqual(inner.check(), helix.sat)
+            outer.set_on_model(None)
+            gc.collect()
+            nested_hits.append(("outer", m.eval(nx, True).as_long()))
+
+        outer.set_on_model(outer_cb)
+        self.assertEqual(outer.check(), helix.sat)
+        self.assertEqual([t for t, _ in nested_hits], ["inner", "outer"])
+
+        # 4. No reference cycles on Optimize and no leaked registry entries
+        gc.collect()
+        base_reg_len = len(helix.helix._OPT_ON_MODEL_REGISTRY)
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            # Non-capturing callback: Optimize must be freed immediately without GC.
+            c_nc = helix.Context()
+            o_nc = helix.Optimize(ctx=c_nc)
+            ref_nc = weakref.ref(o_nc)
+            o_nc.set_on_model(lambda m: None)
+            self.assertEqual(len(helix.helix._OPT_ON_MODEL_REGISTRY), base_reg_len + 1)
+            del o_nc
+            self.assertIsNone(ref_nc())
+            self.assertEqual(len(helix.helix._OPT_ON_MODEL_REGISTRY), base_reg_len)
+
+            # Capturing callback cleared via set_on_model(None): cycle broken immediately.
+            c_cap = helix.Context()
+            o_cap = helix.Optimize(ctx=c_cap)
+            ref_cap = weakref.ref(o_cap)
+            o_cap.set_on_model(lambda m, o=o_cap: o.set_on_model(None))
+            o_cap.set_on_model(None)
+            del o_cap
+            self.assertIsNone(ref_cap())
+            self.assertEqual(len(helix.helix._OPT_ON_MODEL_REGISTRY), base_reg_len)
+        finally:
+            if was_enabled:
+                gc.enable()
+
+        # Capturing callback never explicitly cleared: cyclic GC still tears down cleanly.
+        c_cyc = helix.Context()
+        o_cyc = helix.Optimize(ctx=c_cyc)
+        ref_cyc = weakref.ref(o_cyc)
+        o_cyc.set_on_model(lambda m, o=o_cyc: None)
+        del c_cyc
+        del o_cyc
+        gc.collect()
+        self.assertIsNone(ref_cyc())
+        self.assertEqual(len(helix.helix._OPT_ON_MODEL_REGISTRY), base_reg_len)
+
+        # 5. Clearing unset/repeated None, re-registering across checks, and rejecting non-callable
+        ce = helix.Context()
+        ex = helix.Int("ex", ce)
+        oe = helix.Optimize(ctx=ce)
+        oe.set_on_model(None)
+        oe.set_on_model(None)
+        oe.add(ex >= 0, ex <= 3)
+        oe.maximize(ex)
+        called1 = []
+        oe.set_on_model(lambda m: called1.append(m.eval(ex, True).as_long()))
+        with self.assertRaises(helix.HelixException):
+            oe.set_on_model(123)
+        self.assertEqual(oe.check(), helix.sat)
+        self.assertGreaterEqual(len(called1), 1)
+        oe.set_on_model(None)
+        n1 = len(called1)
+        self.assertEqual(oe.check(), helix.sat)
+        self.assertEqual(len(called1), n1)
+        called2 = []
+        oe.set_on_model(lambda m: called2.append(m.eval(ex, True).as_long()))
+        self.assertEqual(oe.check(), helix.sat)
+        self.assertGreaterEqual(len(called2), 1)
+        oe.set_on_model(None)
+
+        # 6. Ordering & rollback: C unregister runs before dropping Python state, and errors roll back
+        co = helix.Context()
+        oo = helix.Optimize(ctx=co)
+        oo.set_on_model(lambda m: None)
+        orig_reg = helix.helix.Helix_optimize_register_model_eh
+        observed = []
+
+        def spy_reg(c_ref, o_ref, m_ref, uctx, cb):
+            if cb is None:
+                observed.append(
+                    (
+                        oo._on_model_state is not None,
+                        oo._on_model_token in helix.helix._OPT_ON_MODEL_REGISTRY,
+                    )
+                )
+            return orig_reg(c_ref, o_ref, m_ref, uctx, cb)
+
+        try:
+            helix.helix.Helix_optimize_register_model_eh = spy_reg
+            oo.set_on_model(None)
+        finally:
+            helix.helix.Helix_optimize_register_model_eh = orig_reg
+        self.assertEqual(observed, [(True, True)])
+        self.assertIsNone(oo._on_model_state)
+        self.assertIsNone(oo._on_model_token)
+
+        # Simulated C registration failure rolls back without leaking registry entries or losing state
+        oo.set_on_model(lambda m: None)
+        active_tok = oo._on_model_token
+        active_state = oo._on_model_state
+        reg_before = len(helix.helix._OPT_ON_MODEL_REGISTRY)
+
+        def fail_reg(*args):
+            raise helix.HelixException("injected register failure")
+
+        try:
+            helix.helix.Helix_optimize_register_model_eh = fail_reg
+            with self.assertRaises(helix.HelixException):
+                oo.set_on_model(lambda m: None)
+            self.assertEqual(len(helix.helix._OPT_ON_MODEL_REGISTRY), reg_before)
+            self.assertEqual(oo._on_model_token, active_tok)
+            self.assertIs(oo._on_model_state, active_state)
+            with self.assertRaises(helix.HelixException):
+                oo.set_on_model(None)
+            self.assertEqual(oo._on_model_token, active_tok)
+            self.assertIs(oo._on_model_state, active_state)
+        finally:
+            helix.helix.Helix_optimize_register_model_eh = orig_reg
+        oo.set_on_model(None)
+
+        # 7. Exception raised inside self-clearing callback + gc.collect() returns cleanly
+        unraisable = []
+        old_hook = sys.unraisablehook
+        sys.unraisablehook = lambda args: unraisable.append(args.exc_value)
+        try:
+            cx = helix.Context()
+            xx = helix.Int("xx", cx)
+            ox = helix.Optimize(ctx=cx)
+            ox.add(xx >= 0, xx <= 5)
+            ox.maximize(xx)
+
+            def raising_cb(m):
+                ox.set_on_model(None)
+                gc.collect()
+                raise RuntimeError("expected callback error")
+
+            ox.set_on_model(raising_cb)
+            self.assertEqual(ox.check(), helix.sat)
+            self.assertEqual(len(unraisable), 1)
+            self.assertIsInstance(unraisable[0], RuntimeError)
+        finally:
+            sys.unraisablehook = old_hook
+
+        # 8. Saved ModelRef survives set_on_model(None) + gc.collect() + del Optimize
+        cs = helix.Context()
+        sx = helix.Int("sx", cs)
+        osv = helix.Optimize(ctx=cs)
+        osv.add(sx >= 0, sx <= 7)
+        osv.maximize(sx)
+        saved_models = []
+
+        def save_cb(m):
+            saved_models.append(m)
+            osv.set_on_model(None)
+            gc.collect()
+
+        osv.set_on_model(save_cb)
+        self.assertEqual(osv.check(), helix.sat)
+        del osv
+        gc.collect()
+        self.assertEqual(len(saved_models), 1)
+        sv = saved_models[0].eval(sx, True).as_long()
+        self.assertGreaterEqual(sv, 0)
+        self.assertLessEqual(sv, 7)
+
+        # 9. Partial Optimize.__init__ and post-Context.__del__ cleanup
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            o_partial = helix.Optimize.__new__(helix.Optimize)
+            o_partial.ctx = helix.Context()
+            del o_partial
+            gc.collect()
+        self.assertEqual(err_buf.getvalue(), "")
+
+        gc.collect()
+        reg_before_post = len(helix.helix._OPT_ON_MODEL_REGISTRY)
+        c_dead = helix.Context()
+        o_dead = helix.Optimize(ctx=c_dead)
+        o_dead.set_on_model(lambda m: None)
+        self.assertEqual(len(helix.helix._OPT_ON_MODEL_REGISTRY), reg_before_post + 1)
+        c_dead.__del__()
+        self.assertIsNone(c_dead.ref())
+        o_dead.__del__()
+        self.assertEqual(len(helix.helix._OPT_ON_MODEL_REGISTRY), reg_before_post)
+
+        # 10. Pointer-width token wraparound skips 0 and dispatches cleanly
+        saved_next = helix.helix._OPT_ON_MODEL_NEXT_TOKEN
+        try:
+            mask = helix.helix._OPT_ON_MODEL_PTR_MASK
+            helix.helix._OPT_ON_MODEL_NEXT_TOKEN = mask
+            for expected_tok in (mask, 1):
+                cw = helix.Context()
+                xw = helix.Int("xw", cw)
+                ow = helix.Optimize(ctx=cw)
+                ow.add(xw >= 0, xw <= 5)
+                ow.maximize(xw)
+                hits = []
+                ow.set_on_model(lambda m, hits=hits, xw=xw: hits.append(m.eval(xw, True).as_long()))
+                self.assertEqual(ow._on_model_token, expected_tok)
+                self.assertEqual(ow.check(), helix.sat)
+                self.assertGreaterEqual(len(hits), 1)
+                ow.set_on_model(None)
+        finally:
+            helix.helix._OPT_ON_MODEL_NEXT_TOKEN = saved_next
+
+        # 11. Concurrent GC finalization on another thread must not race with owner Context
+        was_enabled2 = gc.isenabled()
+        gc.disable()
+        try:
+            c_owner = helix.Context()
+            o_live = helix.Optimize(ctx=c_owner)
+            for _ in range(500):
+                ot = helix.Optimize(ctx=c_owner)
+                ot.set_on_model(lambda m, ot=ot: None)
+                del ot
+            barrier = threading.Barrier(2)
+            clobbered = 0
+
+            def gc_worker():
+                barrier.wait()
+                gc.collect()
+
+            th = threading.Thread(target=gc_worker)
+            th.start()
+            barrier.wait()
+            for _ in range(500):
+                try:
+                    o_live.set(priority="bogus_" + "x" * 64)
+                    clobbered += 1
+                except helix.HelixException as exc:
+                    self.assertIn("Invalid priority", str(exc))
+            th.join()
+            self.assertEqual(clobbered, 0)
+        finally:
+            if was_enabled2:
+                gc.enable()
+
+        # 12. Multi-threaded concurrent set_on_model + check across independent Contexts
+        mt_errors = []
+
+        def mt_worker(tid):
+            try:
+                for _ in range(10):
+                    tc = helix.Context()
+                    tx = helix.Int("tx", tc)
+                    to = helix.Optimize(ctx=tc)
+                    to.add(tx >= 0, tx <= 8)
+                    to.maximize(tx)
+                    ev = []
+
+                    def mt_cb2(m, to=to, tx=tx, ev=ev):
+                        to.set_on_model(None)
+                        ev.append(("cb2", m.eval(tx, True).as_long()))
+
+                    def mt_cb1(m, to=to, tx=tx, ev=ev, mt_cb2=mt_cb2):
+                        to.set_on_model(mt_cb2)
+                        v = m.eval(tx, True).as_long()
+                        ev.append(("cb1", v))
+                        to.add(tx != v)
+
+                    to.set_on_model(mt_cb1)
+                    if to.check() != helix.sat:
+                        raise AssertionError("expected sat")
+                    if [t for t, _ in ev] != ["cb1", "cb2"]:
+                        raise AssertionError(f"unexpected events: {ev}")
+            except BaseException as exc:
+                mt_errors.append((tid, exc))
+
+        workers = [threading.Thread(target=mt_worker, args=(i,)) for i in range(6)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        self.assertEqual(mt_errors, [])
+        gc.collect()
+        self.assertEqual(len(helix.helix._OPT_ON_MODEL_REGISTRY), base_reg_len)
 
 
 if __name__ == "__main__":

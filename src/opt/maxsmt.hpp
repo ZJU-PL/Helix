@@ -6,10 +6,28 @@
 #include "opt/opt_value.hpp"
 #include "smtlib2/helix_solver.hpp"
 
+#include <cstdint>
+#include <functional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace helix::opt {
+
+struct OptModelSnapshot {
+    bool available = false;
+    std::vector<std::pair<FunctionSymbol*, Term*>> const_interps;
+    std::string model_string;
+    std::vector<ModelBuilder::FuncInterpData> func_interps;
+    std::vector<std::pair<Sort*, std::vector<Term*>>> sort_universes;
+    std::vector<ModelBuilder::DivZeroEntry> div_zero_interps;
+    std::vector<ModelBuilder::FpPartialEntry> fp_partial_interps;
+};
+
+using OptOnModelCallback = std::function<void(const OptModelSnapshot&)>;
+using OptDrainExtraHardCallback = std::function<std::vector<Term*>()>;
 
 struct SoftConstraint {
     Term* formula = nullptr;
@@ -35,13 +53,30 @@ struct MaxSmtConfig {
     bool maxlex_enable = true;
     bool enable_core_rotate = true;
     bool lp_relaxation = true;
+    uint64_t lp_relaxation_rlimit = 1000000;
     bool elim_01 = true;
+    bool enable_sat = true;
+    bool enable_lns = false;
+    uint32_t lns_conflicts = 1000;
+    bool enable_sls = false;
+    bool incremental = false;
+    std::string sat_solver = "auto";
+    std::string sat_profile = "default";
+    int64_t timeout_ms = 0;
+    int64_t rlimit = 0;
+    int64_t random_seed = 0;
+    OptOnModelCallback on_model;
+    OptDrainExtraHardCallback drain_extra_hard;
 };
 
 // Solves weighted partial MaxSMT on `base_solver` (assumed to already contain all hard
 // constraints at its current scope; this function manages its own push/pop).
 // `engine`: "maxres" (default stratified core-guided MaxRes with disjoint cores),
-//           "rc2"    (stratified core-guided RC2 with lazy balanced Totalizers),
+//           "rc2"    (stratified core-guided RC2 with lazy balanced Totalizers + core exhaustion),
+//           "maxresw" (weighted MaxRes without weight splitting duplication),
+//           "maxres-bin" (binary core encoding MaxRes),
+//           "rc2bin" (hybrid binary MaxRes + Totalizer),
+//           "pd-maxres" (primal-dual MaxRes with correction-set pivoting),
 //        or "linear" (exact linear cost search).
 // Evaluates violation cost on original `softs` so every reported model is verified.
 MaxSmtResult solve_maxsmt(HelixSolver& base_solver,
@@ -60,12 +95,20 @@ void capture_solver_model(HelixSolver& s,
                           std::vector<ModelBuilder::DivZeroEntry>& out_dz,
                           std::vector<ModelBuilder::FpPartialEntry>& out_fp_partials);
 
+OptModelSnapshot capture_solver_model_snapshot(HelixSolver& s);
+
 // Returns true if `root` mentions any FloatingPoint/RoundingMode sort or FP operator.
 bool term_contains_fp(const Term* root);
 
+// Returns true if the assertions + softs are pure BV/FP/Bool (so BitVec cost encoding
+// keeps solving inside BvTheory instead of introducing Int/Real and kicking out to DPLLEngine).
+bool terms_use_bv_cost(const Theory& th,
+                       std::span<Term* const> assertions,
+                       const std::vector<SoftConstraint>& softs);
+
 // Build an exact BitVec-encoded Boolean constraint equivalent to
 //   `sum_{i: !softs[i].formula} softs[i].weight <= bound` (if `!strict`)
-//   or `< bound` (if `strict`), avoiding Int/Real sorts for FP/BV compatibility.
+//   or `< bound` (if `strict`), avoiding Int/Real sorts for BV/FP compatibility.
 Term* build_bv_cost_bound(Theory& th,
                           const std::vector<SoftConstraint>& softs,
                           const Rational& bound,

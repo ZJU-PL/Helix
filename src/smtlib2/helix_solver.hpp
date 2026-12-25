@@ -248,6 +248,7 @@ private:
     bool bv_lrat_active_ = false;
     bool opt_model_active_ = false;
     bool opt_unsat_core_active_ = false;
+    bool opt_unsat_assump_active_ = false;
     bool model_valid_ = false;
     LBool last_result_ = LBool::UNKNOWN;
     ReasonUnknown reason_unknown_ = ReasonUnknown::NONE;

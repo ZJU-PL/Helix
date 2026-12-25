@@ -32,6 +32,7 @@ static void usage() {
         << "  -d                   Parse input as DIMACS benchmark.\n"
         << "  -wcnf                Parse input as MaxSAT WCNF benchmark.\n"
         << "  -opb                 Parse input as Pseudo-Boolean OPB benchmark.\n"
+        << "  -lp                  Parse input as CPLEX LP optimization benchmark.\n"
         << "  -ddfriendly          Exit with error code indicating problems.\n"
         << "  --check-models       Enable internal model construction and assertion checking.\n"
         << "  --stats              Print statistics and phase timings to stderr on exit.\n"
@@ -42,7 +43,7 @@ int main(int argc, char** argv) {
     DefaultLogger logger;
     OptionMap options(logger, true);
 
-    enum class Mode { SMT2, DIMACS, WCNF, OPB };
+    enum class Mode { SMT2, DIMACS, WCNF, OPB, LP };
     Mode mode = Mode::SMT2;
     std::vector<std::pair<std::string, std::string>> pending_opts;
     bool ddfriendly = false;
@@ -88,6 +89,9 @@ int main(int argc, char** argv) {
             pending_opts.emplace_back(smtlib::PRODUCE_MODELS, "true");
         } else if (arg == "-opb") {
             mode = Mode::OPB;
+            pending_opts.emplace_back(smtlib::PRODUCE_MODELS, "true");
+        } else if (arg == "-lp") {
+            mode = Mode::LP;
             pending_opts.emplace_back(smtlib::PRODUCE_MODELS, "true");
         } else if (arg == "-ddfriendly") {
             ddfriendly = true;
@@ -139,6 +143,9 @@ int main(int argc, char** argv) {
         rc = filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
     } else if (mode == Mode::OPB) {
         opt::OPBParser parser(options, std::cout);
+        rc = filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
+    } else if (mode == Mode::LP) {
+        opt::LPParser parser(options, std::cout);
         rc = filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
     } else {
         SMTLIB2Parser parser(solver, options, std::cout);

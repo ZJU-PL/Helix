@@ -295,8 +295,12 @@ struct probe_ref final : public object {
 
 struct optimize_ref final : public object {
     std::unique_ptr<opt::OptContext> opt;
+    model_ref* on_model_target = nullptr; // ref held when user_ref_count() is enabled
+    void* on_model_user_ctx = nullptr;
+    Helix_model_eh on_model_eh = nullptr;
     explicit optimize_ref(context& c, Theory& th)
         : object(c), opt(std::make_unique<opt::OptContext>(th)) {}
+    ~optimize_ref() override;
 };
 
 // Recursive function definition registered with Helix_add_rec_def (ctx terms).
