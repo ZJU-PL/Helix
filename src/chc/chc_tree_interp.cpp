@@ -567,8 +567,7 @@ TreeInterpResult ChcTreeInterpolator::interpolate_tree(const ChcProblem& prob,
             if (!raw_itps[i] || !is_pure_over(raw_itps[i], allowed)) {
                 tree_inductive = false;
                 if (res.error.empty()) {
-                    res.error = "impure-tree-itp@" + std::to_string(i) + "=" +
-                                (raw_itps[i] ? raw_itps[i]->to_string() : "null");
+                    res.error = "impure-tree-itp@" + std::to_string(i);
                 }
                 break;
             }
@@ -580,6 +579,11 @@ TreeInterpResult ChcTreeInterpolator::interpolate_tree(const ChcProblem& prob,
     //   (/\_{c in children(i)} final_raw[c]) /\ node[i].formula => (i < N-1 ? final_raw[i] : false)
     if (tree_inductive) {
         for (size_t i = 0; i < N; ++i) {
+            if (timeout && timeout->is_termination_requested()) {
+                res.status = TreeInterpStatus::Failed;
+                if (res.error.empty()) res.error = "timeout";
+                return res;
+            }
             const ExpandedTreeNode& node = tree.nodes[i];
             ChcWorkerSolver chk(th, WorkerMode::Standard, 150, timeout, sat_solver);
             chk.assert_formula(node.formula);
@@ -612,6 +616,11 @@ TreeInterpResult ChcTreeInterpolator::interpolate_tree(const ChcProblem& prob,
 
         bool seq_ok = true;
         for (size_t i = 0; i + 1 < N; ++i) {
+            if (timeout && timeout->is_termination_requested()) {
+                seq_ok = false;
+                if (res.error.empty()) res.error = "timeout";
+                break;
+            }
             const ExpandedTreeNode& node = tree.nodes[i];
             std::vector<Term*> a_parts;
             a_parts.push_back(node.formula);
