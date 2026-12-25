@@ -34,6 +34,11 @@ public:
     bool failed(int32_t lit) const override;
     int simplify() override;
     int fixed(int32_t lit) const override;
+    bool supports_propagate() const noexcept override { return true; }
+    int propagate(std::vector<int32_t>& implied_lits) override;
+    void set_phase(int32_t lit) override;
+    void unphase(int32_t lit) override;
+    void set_conflict_limit(int64_t limit) override;
     bool supports_lrat_tracing() const noexcept override { return true; }
     bool enable_lrat_tracing() override;
     bool lrat_tracing_enabled() const noexcept override { return lrat_enabled_; }

@@ -192,6 +192,9 @@ private:
     std::vector<AigLit> deferred_fp_valid_lits_;
     bool in_model_query_ = false;
     uint32_t fp_wb_depth_ = 0;
+    bool eager_fp_probe_ = false;
+    bool fp_probe_exhausted_ = false;
+    uint32_t eager_fp_wide_cnt_ = 0;
 
     // Incremental assertion stack state
     uint32_t cur_level_ = 0;
@@ -264,9 +267,9 @@ private:
         Bits out_bits;
         uint64_t word_lemma_mask = 0;
         uint32_t core_lemma_mask = 0;
+        uint16_t val_inst_cnt = 0;
+        uint16_t val_inst_sq_cnt = 0;
         uint8_t cheap_rounds = 0;
-        uint8_t val_inst_cnt = 0;
-        uint8_t val_inst_sq_cnt = 0;
         bool sq_blasted = false;
         bool blasted = false;
     };

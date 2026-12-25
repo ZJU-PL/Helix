@@ -1591,6 +1591,52 @@ void test_fp_omt_model_eval_and_let_define_fun() {
         chk_s(trim(alt_bvfp) == "sat", "BVFP alternating quantifiers with (fp ...), got: " + alt_bvfp);
     }
 
+    // 8j. Float32/Float64 wide mul/div 2-tier lazy BV abstraction + eager-probe fallback + push/pop
+    {
+        // Incremental push/pop with Float32 chained fp.mul & fp.div (exercises lazy path on level >= 1)
+        std::string inc_mul_div = run_smt(
+            "(set-logic QF_FP)\n"
+            "(declare-const a Float32)\n"
+            "(declare-const b Float32)\n"
+            "(declare-const c Float32)\n"
+            "(assert (fp.gt a ((_ to_fp 8 24) RNE 1.5)))\n"
+            "(assert (fp.lt a ((_ to_fp 8 24) RNE 4.0)))\n"
+            "(assert (fp.gt b ((_ to_fp 8 24) RNE 2.0)))\n"
+            "(assert (fp.lt b ((_ to_fp 8 24) RNE 5.0)))\n"
+            "(check-sat)\n"
+            "(push 1)\n"
+            "(assert (= c (fp.div RNE (fp.mul RNE a b) b)))\n"
+            "(assert (fp.gt c ((_ to_fp 8 24) RNE 1.0)))\n"
+            "(assert (fp.lt c ((_ to_fp 8 24) RNE 5.0)))\n"
+            "(check-sat)\n"
+            "(pop 1)\n"
+            "(push 1)\n"
+            "(assert (= c (fp.mul RNE a b)))\n"
+            "(assert (fp.lt c ((_ to_fp 8 24) RNE 2.5)))\n"
+            "(check-sat)\n"
+            "(pop 1)\n"
+            "(push 1)\n"
+            "(assert (fp.gt (fp.mul RNE a b) ((_ to_fp 8 24) RNE 3.0)))\n"
+            "(check-sat)\n"
+            "(pop 1)\n");
+        chk_s(inc_mul_div == "sat\nsat\nunsat\nsat\n",
+              "incremental push/pop with lazy Float32 mul/div, got: " + inc_mul_div);
+
+        // Single-query Float32 UNSAT chain with many fp.mul/fp.div (exercises eager probe -> lazy CEGAR fallback)
+        std::string unsat_chain = run_smt(
+            "(set-logic QF_FP)\n"
+            "(declare-const x Float32)\n"
+            "(declare-const y Float32)\n"
+            "(assert (fp.geq x ((_ to_fp 8 24) RNE 2.0)))\n"
+            "(assert (fp.leq x ((_ to_fp 8 24) RNE 3.0)))\n"
+            "(assert (fp.geq y ((_ to_fp 8 24) RNE 2.0)))\n"
+            "(assert (fp.leq y ((_ to_fp 8 24) RNE 3.0)))\n"
+            "(assert (fp.lt (fp.mul RNE (fp.mul RNE x y) (fp.div RNE x y)) ((_ to_fp 8 24) RNE 3.5)))\n"
+            "(check-sat)\n");
+        chk_s(trim(unsat_chain) == "unsat",
+              "Float32 mul/div UNSAT chain, got: " + unsat_chain);
+    }
+
     std::cout << "[PASS] test_fp_omt_model_eval_and_let_define_fun\n";
 }
 

@@ -4706,12 +4706,23 @@ static void test_bv_bitwuzla_parity_rewrites() {
         chk(emit_violated_udiv_lemmas(aig, bb, w, x, s, t, BigInt(5), BigInt(255), BigInt(7), udiv_mask,
                                       [&](const std::vector<AigLit>&) { ++udiv_cnt; return true; }),
             "udiv lemma emitted");
-        chk(udiv_cnt >= 1, "emit_violated_udiv_lemmas emits violated lemmas in batch");
-        udiv_cnt = 0;
-        chk(!emit_violated_udiv_lemmas(aig, bb, w, x, s, t, BigInt(5), BigInt(255), BigInt(7), udiv_mask,
-                                       [&](const std::vector<AigLit>&) { ++udiv_cnt; return true; }) &&
-                udiv_cnt == 0,
-            "emit_violated_udiv_lemmas deduplicates via mask");
+        chk(udiv_cnt == 1, "emit_violated_udiv_lemmas emits at most 1 lemma per round");
+        uint64_t prev_udiv_mask = udiv_mask;
+        size_t udiv_rounds = 1;
+        while (udiv_rounds < 64) {
+            udiv_cnt = 0;
+            bool more = emit_violated_udiv_lemmas(aig, bb, w, x, s, t, BigInt(5), BigInt(255), BigInt(7), udiv_mask,
+                                                  [&](const std::vector<AigLit>&) { ++udiv_cnt; return true; });
+            if (!more) {
+                chk(udiv_cnt == 0, "emit_violated_udiv_lemmas deduplicates via mask");
+                break;
+            }
+            chk(udiv_cnt == 1 && (udiv_mask & ~prev_udiv_mask) != 0,
+                "emit_violated_udiv_lemmas advances mask by a fresh single lemma");
+            prev_udiv_mask = udiv_mask;
+            ++udiv_rounds;
+        }
+        chk(udiv_rounds < 64, "emit_violated_udiv_lemmas terminates");
 
         size_t urem_cnt = 0;
         uint64_t urem_mask = 0;

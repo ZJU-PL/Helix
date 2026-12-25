@@ -268,6 +268,8 @@ void BvTheory::reset() {
     deferred_fp_valid_lits_.clear();
     in_model_query_ = false;
     fp_wb_depth_ = 0;
+    eager_fp_probe_ = false;
+    eager_fp_wide_cnt_ = 0;
     cur_level_ = 0;
     level_acts_.clear();
     synced_assertions_.clear();
@@ -1508,43 +1510,28 @@ Bits BvTheory::encode_bv(Term* t, const LetEnv& env) {
     }
     else if (name == smtlib::BVSUB && ps.size() == 2) res = bb_->bv_sub(encode_bv(ps[0], env), encode_bv(ps[1], env));
     else if (name == smtlib::BVMUL) {
-        auto should_eager_mul = [&](const Bits& a, const Bits& b) noexcept -> bool {
-            if (w < 33 || (fp_wb_depth_ > 0 && w <= 128)) return true;
-            // Count active partial products (a[j] != 0 && b[i] != 0 && i + j < w).
-            // Full 32-bit multiply has 528; zero-extended 24x24->48 has 576.
-            size_t pp = 0;
-            for (size_t i = 0; i < w; ++i) {
-                if (b[i] == AIG_FALSE) continue;
-                for (size_t j = 0; i + j < w; ++j) {
-                    if (a[j] != AIG_FALSE && ++pp > 640) return false;
-                }
-            }
-            return true;
-        };
+        const bool eager_mul = (w < 33) ||
+            (eager_fp_probe_ && fp_wb_depth_ > 0 && w <= 128 && eager_fp_wide_cnt_ < 400);
         res = encode_bv(ps[0], env);
         for (size_t i = 1; i < ps.size(); ++i) {
             Bits rhs = encode_bv(ps[i], env);
-            if (should_eager_mul(res, rhs)) {
-                res = (res == rhs) ? bb_->bv_mul_square(res) : bb_->bv_mul(res, rhs);
-            } else {
+            if (!eager_mul) {
                 res = encode_lazy_bv_op(LazyBvOp::MUL, w, std::move(res), std::move(rhs));
+            } else {
+                if (eager_fp_probe_ && fp_wb_depth_ > 0 && w >= 33) ++eager_fp_wide_cnt_;
+                res = (res == rhs) ? bb_->bv_mul_square(res) : bb_->bv_mul(res, rhs);
             }
         }
     } else if ((name == smtlib::BVUDIV || name == smtlib::BVUREM) && ps.size() == 2) {
         Bits a = encode_bv(ps[0], env);
         Bits b = encode_bv(ps[1], env);
-        auto should_eager_udiv = [&]() noexcept -> bool {
-            if (w < 33 || (fp_wb_depth_ > 0 && w <= 128)) return true;
-            size_t nw = w;
-            while (nw > 0 && a[nw - 1] == AIG_FALSE) --nw;
-            size_t dw = w;
-            while (dw > 0 && b[dw - 1] == AIG_FALSE) --dw;
-            return nw <= 32 && dw <= 32;
-        };
-        if (!should_eager_udiv()) {
+        const bool eager_udiv = (w < 33) ||
+            (eager_fp_probe_ && fp_wb_depth_ > 0 && w <= 128 && eager_fp_wide_cnt_ < 400);
+        if (!eager_udiv) {
             res = encode_lazy_bv_op(name == smtlib::BVUDIV ? LazyBvOp::UDIV : LazyBvOp::UREM,
                                     w, std::move(a), std::move(b));
         } else {
+            if (eager_fp_probe_ && fp_wb_depth_ > 0 && w >= 33) ++eager_fp_wide_cnt_;
             auto get_udiv_rem = [&]() -> std::pair<Bits, Bits> {
                 if (env.empty()) {
                     TermPairKey key{ps[0], ps[1]};
@@ -2060,12 +2047,6 @@ bool is_exact_pow2(const BigInt& v, uint32_t w, uint32_t& out_k) {
     return false;
 }
 
-uint32_t count_trailing_zeros(const BigInt& v, uint32_t w) {
-    uint32_t c = 0;
-    while (c < w && !v.test_bit(c)) ++c;
-    return c;
-}
-
 Bits shl_const_bits(const Bits& a, uint32_t k) {
     size_t w = a.size();
     Bits res(w, AIG_FALSE);
@@ -2228,7 +2209,7 @@ Bits BvTheory::encode_lazy_bv_op(LazyBvOp op, uint32_t w, Bits a_bits, Bits b_bi
     uint32_t ow = (op == LazyBvOp::UMULO || op == LazyBvOp::SMULO) ? 1u : w;
     Bits out_bits = bb_->bv_var(ow);
     size_t idx = lazy_bv_ops_.size();
-    lazy_bv_ops_.push_back({op, w, std::move(a_bits), std::move(b_bits), out_bits, 0, 0, 0, false});
+    lazy_bv_ops_.push_back({op, w, std::move(a_bits), std::move(b_bits), out_bits});
     lazy_bv_op_map_.emplace(std::move(key), idx);
     return out_bits;
 }
@@ -2414,13 +2395,363 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
     }
     if (violated.empty()) return false;
 
-    bool added = false;
-    auto emit_track = [&](const std::vector<AigLit>& cl) {
-        if (emit(cl)) added = true;
+    enum class Tier2Kind : uint8_t { ValueInst, BlastMulSquare, BlastFull };
+    struct Tier2Item {
+        size_t vpos;
+        Tier2Kind kind;
+    };
+    std::vector<Tier2Item> tier2_buf;
+    tier2_buf.reserve(violated.size());
+
+    bool tier1_added = false;
+    auto mk_or_all = [&](const std::vector<AigLit>& lits) -> AigLit {
+        AigLit acc = AIG_FALSE;
+        for (AigLit l : lits) acc = aig_->mk_or(acc, l);
+        return acc;
     };
 
-    // Pass 0: pure UF congruence across unblasted entries sharing (op, width)
-    // (closes benchmarks whose UF skeleton is already UNSAT without touching AIG multipliers/dividers).
+    // Tier 1 (Bitwuzla-style): for each violated op, emit at most ONE violated word-level
+    // abstraction lemma in priority order (POW2 -> NEG_POW2 -> MUL3_IC -> MUL4_ODD -> MUL5..19,
+    // UDIV1_POW2 -> UDIV2..5 -> UDIV6..36, UREM1_POW2 -> UREM2..6 -> UREM8..15).
+    // If no word-level lemma is violated for an op, queue its Tier-2 action (VALUE / MUL_SQUARE /
+    // BITBLAST) into tier2_buf, which is flushed in batch only when Tier 1 emits nothing.
+    constexpr uint8_t kMaxCheapRounds = 16;
+    for (size_t vi = 0; vi < violated.size(); ++vi) {
+        const auto& v = violated[vi];
+        auto& e = lazy_bv_ops_[v.idx];
+        uint32_t w = e.width;
+        BigInt mod = BigInt::pow2(w);
+        BigInt ones = mod - BigInt(1);
+        BigInt half = BigInt::pow2(w - 1);
+        Bits zero(w, AIG_FALSE);
+        Bits all1(w, AIG_TRUE);
+        uint32_t pk = 0;
+        bool op_added = false;
+
+        auto emit_op = [&](const std::vector<AigLit>& cl) -> bool {
+            if (emit(cl)) {
+                tier1_added = true;
+                op_added = true;
+                return true;
+            }
+            return false;
+        };
+        auto try_core_op = [&](unsigned bit, bool cond, auto&& build_clause) -> bool {
+            if (op_added || !cond) return false;
+            uint32_t mask_bit = 1u << bit;
+            if (e.core_lemma_mask & mask_bit) return false;
+            e.core_lemma_mask |= mask_bit;
+            return emit_op(build_clause());
+        };
+        auto bv_neg_val = [&](const BigInt& x) -> BigInt {
+            return x.is_zero() ? BigInt(0) : (mod - x);
+        };
+        auto is_exact_neg_pow2 = [&](const BigInt& x, uint32_t& out_k) -> bool {
+            if (x.is_zero() || x == half) return false;
+            return is_exact_pow2(mod - x, w, out_k);
+        };
+
+        if (e.op == LazyBvOp::MUL) {
+            // Fast 0-factor guards (O(w))
+            try_core_op(0, v.va.is_zero(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.out_bits, zero)};
+            });
+            try_core_op(1, v.vb.is_zero(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, zero)};
+            });
+            // MUL1_POW2: (a == 2^k) => (out == b << k)  [includes k == 0, i.e., a == 1 => out == b]
+            if (!op_added && is_exact_pow2(v.va, w, pk)) {
+                emit_op({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, w))),
+                         bb_->bv_eq(e.out_bits, pk == 0 ? e.b_bits : shl_const_bits(e.b_bits, pk))});
+            }
+            if (!op_added && is_exact_pow2(v.vb, w, pk)) {
+                emit_op({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
+                         bb_->bv_eq(e.out_bits, pk == 0 ? e.a_bits : shl_const_bits(e.a_bits, pk))});
+            }
+            // MUL2_NEG_POW2: (a == -2^k) => (out == (-b) << k)  [includes k == 0, i.e., a == ~0 => out == -b]
+            if (!op_added && is_exact_neg_pow2(v.va, pk)) {
+                Bits nb = bb_->bv_neg(e.b_bits);
+                emit_op({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, w))),
+                         bb_->bv_eq(e.out_bits, pk == 0 ? nb : shl_const_bits(nb, pk))});
+            }
+            if (!op_added && is_exact_neg_pow2(v.vb, pk)) {
+                Bits na = bb_->bv_neg(e.a_bits);
+                emit_op({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
+                         bb_->bv_eq(e.out_bits, pk == 0 ? na : shl_const_bits(na, pk))});
+            }
+            // MUL3_IC: (= (bvand (bvor (bvneg b) b) out) out)  [both directions]
+            try_core_op(2, ((bv_neg_val(v.vb) | v.vb) & v.vo) != v.vo, [&]() {
+                return std::vector<AigLit>{
+                    bb_->bv_eq(bb_->bv_and(bb_->bv_or(bb_->bv_neg(e.b_bits), e.b_bits), e.out_bits), e.out_bits)};
+            });
+            if (e.a_bits != e.b_bits) {
+                try_core_op(3, ((bv_neg_val(v.va) | v.va) & v.vo) != v.vo, [&]() {
+                    return std::vector<AigLit>{
+                        bb_->bv_eq(bb_->bv_and(bb_->bv_or(bb_->bv_neg(e.a_bits), e.a_bits), e.out_bits), e.out_bits)};
+                });
+            }
+            // MUL4_ODD: out[0] <=> (a[0] & b[0])
+            try_core_op(4, (v.va.is_odd() && v.vb.is_odd()) != v.vo.is_odd(), [&]() {
+                return std::vector<AigLit>{aig_->mk_iff(aig_->mk_and(e.a_bits[0], e.b_bits[0]), e.out_bits[0])};
+            });
+            // MUL5..MUL19 (at most one violated lemma)
+            if (!op_added && w >= 3) {
+                emit_violated_mul_lemmas(*aig_, *bb_, w, e.a_bits, e.b_bits, e.out_bits,
+                                         v.va, v.vb, v.vo, e.word_lemma_mask, emit_op);
+            }
+        } else if (e.op == LazyBvOp::UDIV) {
+            // UDIV1_POW2 / UDIV37: (b == 2^k) => (out == a >> k)
+            if (!op_added && is_exact_pow2(v.vb, w, pk)) {
+                emit_op({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
+                         bb_->bv_eq(e.out_bits, pk == 0 ? e.a_bits : lshr_const_bits(e.a_bits, pk))});
+            }
+            // UDIV2: (a == b && b != 0) => out == 1
+            try_core_op(0, v.va == v.vb && !v.vb.is_zero() && !v.vo.is_one(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.b_bits, zero),
+                                           bb_->bv_eq(e.out_bits, bb_->bv_const(BigInt(1), w))};
+            });
+            // UDIV3: b == 0 => out == ~0
+            try_core_op(1, v.vb.is_zero() && v.vo != ones, [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, all1)};
+            });
+            // UDIV4: (a == 0 && b != 0) => out == 0
+            try_core_op(2, v.va.is_zero() && !v.vb.is_zero() && !v.vo.is_zero(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.b_bits, zero),
+                                           bb_->bv_eq(e.out_bits, zero)};
+            });
+            // UDIV5: b != 0 => out <=u a
+            try_core_op(3, !v.vb.is_zero() && v.vo > v.va, [&]() {
+                return std::vector<AigLit>{bb_->bv_eq(e.b_bits, zero), bb_->bv_ule(e.out_bits, e.a_bits)};
+            });
+            // Cheap O(w) monotonicity / boundary lemmas
+            try_core_op(4, v.vb > v.va && !v.vo.is_zero(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_ult(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, zero)};
+            });
+            try_core_op(5, v.va >= v.vb && v.vo.is_zero(), [&]() {
+                return std::vector<AigLit>{bb_->bv_ult(e.a_bits, e.b_bits), aig_->mk_not(bb_->bv_eq(e.out_bits, zero))};
+            });
+            try_core_op(6, v.vb > BigInt(1) && !v.va.is_zero() && v.vo >= v.va, [&]() {
+                return std::vector<AigLit>{bb_->bv_ule(e.b_bits, bb_->bv_const(BigInt(1), w)),
+                                           bb_->bv_eq(e.a_bits, zero),
+                                           bb_->bv_ult(e.out_bits, e.a_bits)};
+            });
+            try_core_op(7, v.vb >= half && v.va >= v.vb && !v.vo.is_one(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(e.b_bits.back()),
+                                           bb_->bv_ult(e.a_bits, e.b_bits),
+                                           bb_->bv_eq(e.out_bits, bb_->bv_const(BigInt(1), w))};
+            });
+            // For very wide (> 128-bit) dividers, keep O(w) constant-shift sandwich bounds
+            if (!op_added && w > 128 && e.cheap_rounds < kMaxCheapRounds && !v.vb.is_zero() && v.va >= v.vb) {
+                uint32_t q = static_cast<uint32_t>(v.vb.bit_length());
+                if (q >= 2 && v.vo > (v.va >> (q - 1))) {
+                    if (emit_op({aig_->mk_not(e.b_bits[q - 1]),
+                                 bb_->bv_ule(e.out_bits, lshr_const_bits(e.a_bits, q - 1))})) {
+                        ++e.cheap_rounds;
+                    }
+                }
+                if (!op_added && q >= 1 && q < w && v.vo < (v.va >> q)) {
+                    std::vector<AigLit> hi_b;
+                    for (uint32_t t = q; t < w; ++t) hi_b.push_back(e.b_bits[t]);
+                    if (emit_op({bb_->bv_eq(e.b_bits, zero), mk_or_all(hi_b),
+                                 bb_->bv_ule(lshr_const_bits(e.a_bits, q), e.out_bits)})) {
+                        ++e.cheap_rounds;
+                    }
+                }
+            }
+            // UDIV6..UDIV36 (at most one violated lemma)
+            if (!op_added && w >= 3) {
+                emit_violated_udiv_lemmas(*aig_, *bb_, w, e.a_bits, e.b_bits, e.out_bits,
+                                          v.va, v.vb, v.vo, e.word_lemma_mask, emit_op);
+            }
+        } else if (e.op == LazyBvOp::UREM) {
+            // UREM1_POW2: (b == 2^k) => (out == low_mask(a, k))  [k == 0 => out == 0]
+            if (!op_added && is_exact_pow2(v.vb, w, pk)) {
+                emit_op({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
+                         bb_->bv_eq(e.out_bits, pk == 0 ? zero : low_mask_bits(e.a_bits, pk))});
+            }
+            // UREM2: b != 0 => out <u b
+            try_core_op(0, !v.vb.is_zero() && v.vo >= v.vb, [&]() {
+                return std::vector<AigLit>{bb_->bv_eq(e.b_bits, zero), bb_->bv_ult(e.out_bits, e.b_bits)};
+            });
+            // UREM3: a == 0 => out == 0
+            try_core_op(1, v.va.is_zero() && !v.vo.is_zero(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.out_bits, zero)};
+            });
+            // UREM4: b == 0 => out == a
+            try_core_op(2, v.vb.is_zero() && v.vo != v.va, [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, e.a_bits)};
+            });
+            // UREM5: a == b => out == 0
+            try_core_op(3, v.va == v.vb && !v.vo.is_zero(), [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, zero)};
+            });
+            // UREM6: a <u b => out == a
+            try_core_op(4, v.vb > v.va && v.vo != v.va, [&]() {
+                return std::vector<AigLit>{aig_->mk_not(bb_->bv_ult(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, e.a_bits)};
+            });
+            // out <=u a (holds unconditionally including b == 0)
+            try_core_op(5, v.vo > v.va, [&]() {
+                return std::vector<AigLit>{bb_->bv_ule(e.out_bits, e.a_bits)};
+            });
+            // UREM8..UREM15 (at most one violated lemma)
+            if (!op_added && w >= 3) {
+                emit_violated_urem_lemmas(*aig_, *bb_, w, e.a_bits, e.b_bits, e.out_bits,
+                                          v.va, v.vb, v.vo, e.word_lemma_mask, emit_op);
+            }
+        } else if (e.op == LazyBvOp::SDIV) {
+            if (e.cheap_rounds < kMaxCheapRounds) {
+                if (v.vb.is_zero()) {
+                    if (v.va >= half) {
+                        emit_op({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), aig_->mk_not(e.a_bits.back()),
+                                 bb_->bv_eq(e.out_bits, bb_->bv_const(BigInt(1), w))});
+                    } else {
+                        emit_op({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), e.a_bits.back(),
+                                 bb_->bv_eq(e.out_bits, all1)});
+                    }
+                } else if (v.vb.is_one()) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
+                             bb_->bv_eq(e.out_bits, e.a_bits)});
+                } else if (v.vb == ones) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.b_bits, all1)),
+                             bb_->bv_eq(e.out_bits, bb_->bv_neg(e.a_bits))});
+                } else if (v.va.is_zero()) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.b_bits, zero),
+                             bb_->bv_eq(e.out_bits, zero)});
+                } else if (v.va == v.vb) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.b_bits, zero),
+                             bb_->bv_eq(e.out_bits, bb_->bv_const(BigInt(1), w))});
+                } else if (v.va == BigInt::smt_mod(mod - v.vb, mod) && v.va != half) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_neg(e.b_bits))),
+                             bb_->bv_eq(e.b_bits, zero),
+                             bb_->bv_eq(e.a_bits, bb_->bv_const(half, w)),
+                             bb_->bv_eq(e.out_bits, all1)});
+                }
+                if (op_added) ++e.cheap_rounds;
+            }
+        } else if (e.op == LazyBvOp::UMULO) {
+            if (e.cheap_rounds < kMaxCheapRounds) {
+                AigLit ol = e.out_bits[0];
+                if (v.va.is_zero() || v.va.is_one()) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, w))), aig_->mk_not(ol)});
+                } else if (v.vb.is_zero() || v.vb.is_one()) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))), aig_->mk_not(ol)});
+                } else {
+                    uint32_t p = static_cast<uint32_t>(v.va.bit_length());
+                    uint32_t q = static_cast<uint32_t>(v.vb.bit_length());
+                    if (!v.vo.is_zero() && p + q <= w) {
+                        std::vector<AigLit> cl;
+                        for (uint32_t t = p; t < w; ++t) cl.push_back(e.a_bits[t]);
+                        for (uint32_t t = q; t < w; ++t) cl.push_back(e.b_bits[t]);
+                        cl.push_back(aig_->mk_not(ol));
+                        emit_op(cl);
+                    } else if (v.vo.is_zero() && p >= 1 && q >= 1 && p + q - 2 >= w) {
+                        emit_op({aig_->mk_not(e.a_bits[p - 1]), aig_->mk_not(e.b_bits[q - 1]), ol});
+                    }
+                }
+                if (op_added) ++e.cheap_rounds;
+            }
+        } else if (e.op == LazyBvOp::SMULO) {
+            if (e.cheap_rounds < kMaxCheapRounds) {
+                AigLit ol = e.out_bits[0];
+                if (v.va.is_zero() || v.va.is_one()) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, w))), aig_->mk_not(ol)});
+                } else if (v.vb.is_zero() || v.vb.is_one()) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))), aig_->mk_not(ol)});
+                } else if (v.va == ones) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.a_bits, all1)),
+                             aig_->mk_iff(ol, bb_->bv_eq(e.b_bits, bb_->bv_const(half, w)))});
+                } else if (v.vb == ones) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.b_bits, all1)),
+                             aig_->mk_iff(ol, bb_->bv_eq(e.a_bits, bb_->bv_const(half, w)))});
+                } else {
+                    bool sa = v.va >= half, sb = v.vb >= half;
+                    BigInt ma = sa ? (mod - v.va) : v.va;
+                    BigInt mb = sb ? (mod - v.vb) : v.vb;
+                    uint32_t p = static_cast<uint32_t>(ma.bit_length());
+                    uint32_t q = static_cast<uint32_t>(mb.bit_length());
+                    if (!v.vo.is_zero() && p + q <= w - 2) {
+                        std::vector<AigLit> cl;
+                        for (uint32_t t = p; t < w; ++t) cl.push_back(sa ? aig_->mk_not(e.a_bits[t]) : e.a_bits[t]);
+                        for (uint32_t t = q; t < w; ++t) cl.push_back(sb ? aig_->mk_not(e.b_bits[t]) : e.b_bits[t]);
+                        cl.push_back(aig_->mk_not(ol));
+                        emit_op(cl);
+                    } else if (v.vo.is_zero() && !sa && !sb && p >= 1 && q >= 1 && p + q - 2 >= w - 1) {
+                        emit_op({e.a_bits.back(), e.b_bits.back(),
+                                 aig_->mk_not(e.a_bits[p - 1]), aig_->mk_not(e.b_bits[q - 1]), ol});
+                    }
+                }
+                if (op_added) ++e.cheap_rounds;
+            }
+        } else { // SREM / SMOD
+            if (e.cheap_rounds < kMaxCheapRounds) {
+                if (v.vb.is_zero()) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, e.a_bits)});
+                } else if (v.vb.is_one()) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
+                             bb_->bv_eq(e.out_bits, zero)});
+                } else if (v.vb == ones) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.b_bits, all1)), bb_->bv_eq(e.out_bits, zero)});
+                } else if (v.va.is_zero()) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.out_bits, zero)});
+                } else if (v.va == v.vb) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, zero)});
+                } else if (v.va == BigInt::smt_mod(mod - v.vb, mod)) {
+                    emit_op({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_neg(e.b_bits))),
+                             bb_->bv_eq(e.out_bits, zero)});
+                } else if (e.op == LazyBvOp::SREM) {
+                    if (v.va < half && v.vo > v.va) {
+                        emit_op({e.a_bits.back(), bb_->bv_ule(e.out_bits, e.a_bits)});
+                    } else if (v.va >= half && (v.vo < half ? !v.vo.is_zero() : v.vo < v.va)) {
+                        bool a1 = emit_op({aig_->mk_not(e.a_bits.back()), bb_->bv_sle(e.a_bits, e.out_bits)});
+                        bool a2 = emit_op({aig_->mk_not(e.a_bits.back()), bb_->bv_sle(e.out_bits, zero)});
+                        op_added = a1 || a2;
+                    }
+                } else if (e.op == LazyBvOp::SMOD) {
+                    BigInt sa = (v.va >= half) ? (v.va - mod) : v.va;
+                    BigInt sb = (v.vb >= half) ? (v.vb - mod) : v.vb;
+                    BigInt so = (v.vo >= half) ? (v.vo - mod) : v.vo;
+                    if (sa.is_negative() && so < sa) {
+                        emit_op({aig_->mk_not(e.a_bits.back()), bb_->bv_sle(e.a_bits, e.out_bits)});
+                    }
+                    if (!op_added && !sb.is_zero() && !sb.is_negative()) {
+                        if (so.is_negative() || so >= sb) {
+                            bool a1 = emit_op({bb_->bv_eq(e.b_bits, zero), e.b_bits.back(), bb_->bv_sle(zero, e.out_bits)});
+                            bool a2 = emit_op({bb_->bv_eq(e.b_bits, zero), e.b_bits.back(), bb_->bv_slt(e.out_bits, e.b_bits)});
+                            op_added = a1 || a2;
+                        }
+                        if (!op_added && !sa.is_negative() && so > sa) {
+                            emit_op({bb_->bv_eq(e.b_bits, zero), e.b_bits.back(), e.a_bits.back(),
+                                     bb_->bv_ule(e.out_bits, e.a_bits)});
+                        }
+                    } else if (!op_added && sb.is_negative() && (so <= sb || so > BigInt(0))) {
+                        bool a1 = emit_op({aig_->mk_not(e.b_bits.back()), bb_->bv_slt(e.b_bits, e.out_bits)});
+                        bool a2 = emit_op({aig_->mk_not(e.b_bits.back()), bb_->bv_sle(e.out_bits, zero)});
+                        op_added = a1 || a2;
+                    }
+                }
+                if (op_added) ++e.cheap_rounds;
+            }
+        }
+
+        // If no Tier-1 word-level lemma was violated for this op, queue its Tier-2 fallback.
+        if (!op_added) {
+            uint32_t val_limit = std::min<uint32_t>(256u, std::max<uint32_t>(1u, e.width / 8u));
+            if (e.val_inst_cnt < val_limit) {
+                tier2_buf.push_back({vi, Tier2Kind::ValueInst});
+            } else if (e.op == LazyBvOp::MUL && !e.sq_blasted && e.a_bits != e.b_bits &&
+                       e.val_inst_sq_cnt > 0 && e.val_inst_sq_cnt >= e.val_inst_cnt && v.va == v.vb) {
+                tier2_buf.push_back({vi, Tier2Kind::BlastMulSquare});
+            } else {
+                tier2_buf.push_back({vi, Tier2Kind::BlastFull});
+            }
+        }
+    }
+
+    if (tier1_added) return true;
+
+    // Tier 1.5: pure UF congruence across unblasted entries sharing (op, width).
+    // Runs after Tier-1 word lemmas converge so trivial (0,0)/(1,1) assignments do not spam
+    // quadratic congruence clauses while pure congruence UNSAT formulas close without blasting.
     {
         struct OpValKey {
             uint8_t op;
@@ -2439,6 +2770,7 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
                 return h;
             }
         };
+        bool cong_added = false;
         std::unordered_map<OpValKey, std::vector<std::pair<size_t, BigInt>>, OpValKeyHash> groups;
         for (size_t i = 0; i < lazy_bv_ops_.size(); ++i) {
             const auto& e = lazy_bv_ops_[i];
@@ -2455,434 +2787,87 @@ bool BvTheory::refine_lazy_bv_ops(const std::function<bool(const std::vector<Aig
                     if (pe.a_bits != e.a_bits) cl.push_back(aig_->mk_not(bb_->bv_eq(pe.a_bits, e.a_bits)));
                     if (pe.b_bits != e.b_bits) cl.push_back(aig_->mk_not(bb_->bv_eq(pe.b_bits, e.b_bits)));
                     cl.push_back(bb_->bv_eq(pe.out_bits, e.out_bits));
-                    emit_track(cl);
+                    if (emit(cl)) cong_added = true;
                 }
             }
             bucket.emplace_back(i, std::move(vo));
         }
-        if (added) return true;
+        if (cong_added) return true;
     }
 
-    // Pass 1: cheap algebraic / bit-level / boundary lemmas (no multipliers or dividers!)
-    // Core structural lemmas (e.g. b==0, b==1, a<b, a==b, out<=a) are emitted independently
-    // and tracked in core_lemma_mask so they are never blocked by parameterized pow2/bitlen budgets.
-    constexpr uint8_t kMaxCheapRounds = 16;
-    auto try_core = [&](LazyBvOpEntry& e, unsigned bit, bool cond, auto&& build_clause) {
-        if (!cond) return;
-        uint32_t mask_bit = 1u << bit;
-        if (e.core_lemma_mask & mask_bit) return;
-        e.core_lemma_mask |= mask_bit;
-        emit_track(build_clause());
-    };
-    for (const auto& v : violated) {
+    // Tier 2 (batched flush): emit all VALUE & MUL_SQUARE lemmas while the SAT model is live,
+    // then release the model once and batch-blast all violated BlastFull ops with width <= 128
+    // (or a single narrowest op when only ultra-wide > 128-bit ops remain).
+    bool tier2_added = false;
+    std::vector<size_t> narrow_blasts;
+    std::vector<size_t> wide_blasts;
+    for (const auto& item : tier2_buf) {
+        const auto& v = violated[item.vpos];
         auto& e = lazy_bv_ops_[v.idx];
-        uint32_t w = e.width;
-        BigInt mod = BigInt::pow2(w);
-        BigInt ones = mod - BigInt(1);
-        BigInt half = BigInt::pow2(w - 1);
-        Bits zero(w, AIG_FALSE);
-        Bits all1(w, AIG_TRUE);
-        uint32_t pk = 0;
-        auto mk_or_all = [&](const std::vector<AigLit>& lits) -> AigLit {
-            AigLit acc = AIG_FALSE;
-            for (AigLit l : lits) acc = aig_->mk_or(acc, l);
-            return acc;
-        };
-
-        if (e.op == LazyBvOp::MUL) {
-            try_core(e, 0, v.va.is_zero(), [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.out_bits, zero)};
-            });
-            try_core(e, 1, v.vb.is_zero(), [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, zero)};
-            });
-            try_core(e, 2, v.va.is_one(), [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(BigInt(1), w))),
-                                           bb_->bv_eq(e.out_bits, e.b_bits)};
-            });
-            try_core(e, 3, v.vb.is_one(), [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
-                                           bb_->bv_eq(e.out_bits, e.a_bits)};
-            });
-            try_core(e, 4, v.va == ones, [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, all1)),
-                                           bb_->bv_eq(e.out_bits, bb_->bv_neg(e.b_bits))};
-            });
-            try_core(e, 5, v.vb == ones, [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, all1)),
-                                           bb_->bv_eq(e.out_bits, bb_->bv_neg(e.a_bits))};
-            });
-            try_core(e, 6, (v.va.is_odd() && v.vb.is_odd()) != v.vo.is_odd(), [&]() {
-                return std::vector<AigLit>{aig_->mk_iff(aig_->mk_and(e.a_bits[0], e.b_bits[0]), e.out_bits[0])};
-            });
-            if (e.cheap_rounds < kMaxCheapRounds) {
-                bool param_added = false;
-                auto emit_param = [&](const std::vector<AigLit>& cl) {
-                    if (emit(cl)) { added = true; param_added = true; }
-                };
-                if (!v.va.is_one() && is_exact_pow2(v.va, w, pk)) {
-                    emit_param({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, w))),
-                                bb_->bv_eq(e.out_bits, shl_const_bits(e.b_bits, pk))});
+        if (item.kind == Tier2Kind::ValueInst) {
+            uint32_t ow = static_cast<uint32_t>(e.out_bits.size());
+            if (emit({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, e.width))),
+                      aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, e.width))),
+                      bb_->bv_eq(e.out_bits, bb_->bv_const(v.target, ow))})) {
+                ++e.val_inst_cnt;
+                if (e.op == LazyBvOp::MUL && v.va == v.vb) {
+                    ++e.val_inst_sq_cnt;
                 }
-                if (!v.vb.is_one() && is_exact_pow2(v.vb, w, pk)) {
-                    emit_param({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
-                                bb_->bv_eq(e.out_bits, shl_const_bits(e.a_bits, pk))});
-                }
-                if (!param_added && !v.va.is_zero() && !v.vb.is_zero()) {
-                    // Trailing zero bits propagation (all violated bits in one round)
-                    uint32_t ctz_a = count_trailing_zeros(v.va, w);
-                    uint32_t ctz_b = count_trailing_zeros(v.vb, w);
-                    if (ctz_a > 0) {
-                        std::vector<AigLit> gl;
-                        for (uint32_t t = 0; t < ctz_a; ++t) gl.push_back(e.a_bits[t]);
-                        AigLit guard = AIG_NULL;
-                        for (uint32_t j = 0; j < ctz_a; ++j) {
-                            if (v.vo.test_bit(j)) {
-                                if (guard == AIG_NULL) guard = mk_or_all(gl);
-                                emit_param({guard, aig_->mk_not(e.out_bits[j])});
-                            }
-                        }
-                    }
-                    if (ctz_b > 0) {
-                        std::vector<AigLit> gl;
-                        for (uint32_t t = 0; t < ctz_b; ++t) gl.push_back(e.b_bits[t]);
-                        AigLit guard = AIG_NULL;
-                        for (uint32_t j = 0; j < ctz_b; ++j) {
-                            if (v.vo.test_bit(j)) {
-                                if (guard == AIG_NULL) guard = mk_or_all(gl);
-                                emit_param({guard, aig_->mk_not(e.out_bits[j])});
-                            }
-                        }
-                    }
-                    // No-overflow upper bit-length bound: a < 2^p && b < 2^q && p + q <= w => out < 2^(p+q)
-                    uint32_t p = static_cast<uint32_t>(v.va.bit_length());
-                    uint32_t q = static_cast<uint32_t>(v.vb.bit_length());
-                    if (p + q < w) {
-                        std::vector<AigLit> gl;
-                        for (uint32_t t = p; t < w; ++t) gl.push_back(e.a_bits[t]);
-                        for (uint32_t t = q; t < w; ++t) gl.push_back(e.b_bits[t]);
-                        AigLit guard = AIG_NULL;
-                        for (uint32_t j = p + q; j < w; ++j) {
-                            if (v.vo.test_bit(j)) {
-                                if (guard == AIG_NULL) guard = mk_or_all(gl);
-                                emit_param({guard, aig_->mk_not(e.out_bits[j])});
-                            }
-                        }
-                    }
-                }
-                if (param_added) ++e.cheap_rounds;
-            }
-        } else if (e.op == LazyBvOp::UDIV) {
-            try_core(e, 0, v.vb.is_zero(), [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, all1)};
-            });
-            try_core(e, 1, v.vb.is_one(), [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
-                                           bb_->bv_eq(e.out_bits, e.a_bits)};
-            });
-            try_core(e, 2, v.va.is_zero() && !v.vb.is_zero(), [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.b_bits, zero),
-                                           bb_->bv_eq(e.out_bits, zero)};
-            });
-            try_core(e, 3, v.vb > v.va && !v.vo.is_zero(), [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_ult(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, zero)};
-            });
-            try_core(e, 4, v.va == v.vb && !v.vb.is_zero(), [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.b_bits, zero),
-                                           bb_->bv_eq(e.out_bits, bb_->bv_const(BigInt(1), w))};
-            });
-            try_core(e, 5, !v.vb.is_zero() && v.vo > v.va, [&]() {
-                return std::vector<AigLit>{bb_->bv_eq(e.b_bits, zero), bb_->bv_ule(e.out_bits, e.a_bits)};
-            });
-            // Unconditional converse of UDIV4: (a >= b) => udiv(a, b) != 0 (also holds for b == 0 since ~0 != 0).
-            try_core(e, 6, v.va >= v.vb && v.vo.is_zero(), [&]() {
-                return std::vector<AigLit>{bb_->bv_ult(e.a_bits, e.b_bits), aig_->mk_not(bb_->bv_eq(e.out_bits, zero))};
-            });
-            // Strict decrease for b >= 2 and a >= 1: (b > 1 && a != 0) => udiv(a, b) < a.
-            try_core(e, 7, v.vb > BigInt(1) && !v.va.is_zero() && v.vo >= v.va, [&]() {
-                return std::vector<AigLit>{bb_->bv_ule(e.b_bits, bb_->bv_const(BigInt(1), w)),
-                                           bb_->bv_eq(e.a_bits, zero),
-                                           bb_->bv_ult(e.out_bits, e.a_bits)};
-            });
-            // Top-bit divisor exact quotient: (b >= 2^(w-1) && a >= b) => udiv(a, b) == 1.
-            try_core(e, 8, v.vb >= half && v.va >= v.vb && !v.vo.is_one(), [&]() {
-                return std::vector<AigLit>{aig_->mk_not(e.b_bits.back()),
-                                           bb_->bv_ult(e.a_bits, e.b_bits),
-                                           bb_->bv_eq(e.out_bits, bb_->bv_const(BigInt(1), w))};
-            });
-            if (e.cheap_rounds < kMaxCheapRounds && !v.vb.is_zero()) {
-                bool param_added = false;
-                auto emit_param = [&](const std::vector<AigLit>& cl) {
-                    if (emit(cl)) { added = true; param_added = true; }
-                };
-                if (!v.vb.is_one() && is_exact_pow2(v.vb, w, pk)) {
-                    emit_param({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
-                                bb_->bv_eq(e.out_bits, lshr_const_bits(e.a_bits, pk))});
-                } else if (v.va >= v.vb) {
-                    uint32_t q = static_cast<uint32_t>(v.vb.bit_length());
-                    // O(w) constant-shift sandwich: 2^(q-1) <= b < 2^q => (a >> q) <= udiv(a, b) <= (a >> (q-1)).
-                    if (q >= 2) {
-                        BigInt a_shr_qm1 = v.va >> (q - 1);
-                        if (v.vo > a_shr_qm1) {
-                            // b[q-1] == 1 => b >= 2^(q-1) => udiv(a, b) <= (a >> (q-1))
-                            emit_param({aig_->mk_not(e.b_bits[q - 1]),
-                                        bb_->bv_ule(e.out_bits, lshr_const_bits(e.a_bits, q - 1))});
-                        }
-                    }
-                    if (q >= 1 && q < w) {
-                        BigInt a_shr_q = v.va >> q;
-                        if (v.vo < a_shr_q) {
-                            std::vector<AigLit> hi_b;
-                            for (uint32_t t = q; t < w; ++t) hi_b.push_back(e.b_bits[t]);
-                            emit_param({bb_->bv_eq(e.b_bits, zero), mk_or_all(hi_b),
-                                        bb_->bv_ule(lshr_const_bits(e.a_bits, q), e.out_bits)});
-                        }
-                    }
-                }
-                if (param_added) ++e.cheap_rounds;
-            }
-        } else if (e.op == LazyBvOp::UREM) {
-            try_core(e, 0, v.vb.is_zero(), [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, e.a_bits)};
-            });
-            try_core(e, 1, v.vb.is_one(), [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
-                                           bb_->bv_eq(e.out_bits, zero)};
-            });
-            try_core(e, 2, v.vb > v.va && v.vo != v.va, [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_ult(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, e.a_bits)};
-            });
-            try_core(e, 3, v.va == v.vb && !v.vo.is_zero(), [&]() {
-                return std::vector<AigLit>{aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, zero)};
-            });
-            try_core(e, 4, !v.vb.is_zero() && v.vo >= v.vb, [&]() {
-                return std::vector<AigLit>{bb_->bv_eq(e.b_bits, zero), bb_->bv_ult(e.out_bits, e.b_bits)};
-            });
-            try_core(e, 5, v.vo > v.va, [&]() {
-                return std::vector<AigLit>{bb_->bv_ule(e.out_bits, e.a_bits)};
-            });
-            if (e.cheap_rounds < kMaxCheapRounds && !v.vb.is_zero() && !v.vb.is_one() && is_exact_pow2(v.vb, w, pk)) {
-                if (emit({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))),
-                          bb_->bv_eq(e.out_bits, low_mask_bits(e.a_bits, pk))})) {
-                    added = true;
-                    ++e.cheap_rounds;
-                }
-            }
-        } else if (e.op == LazyBvOp::SDIV) {
-            if (e.cheap_rounds >= kMaxCheapRounds) continue;
-            bool prev_added = added;
-            if (v.vb.is_zero()) {
-                if (v.va >= half) {
-                    emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), aig_->mk_not(e.a_bits.back()),
-                                bb_->bv_eq(e.out_bits, bb_->bv_const(BigInt(1), w))});
-                } else {
-                    emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), e.a_bits.back(),
-                                bb_->bv_eq(e.out_bits, all1)});
-                }
-            } else if (v.vb.is_one()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
-                            bb_->bv_eq(e.out_bits, e.a_bits)});
-            } else if (v.vb == ones) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, all1)),
-                            bb_->bv_eq(e.out_bits, bb_->bv_neg(e.a_bits))});
-            } else if (v.va.is_zero()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.b_bits, zero),
-                            bb_->bv_eq(e.out_bits, zero)});
-            } else if (v.va == v.vb) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.b_bits, zero),
-                            bb_->bv_eq(e.out_bits, bb_->bv_const(BigInt(1), w))});
-            } else if (v.va == BigInt::smt_mod(mod - v.vb, mod) && v.va != half) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_neg(e.b_bits))),
-                            bb_->bv_eq(e.b_bits, zero),
-                            bb_->bv_eq(e.a_bits, bb_->bv_const(half, w)),
-                            bb_->bv_eq(e.out_bits, all1)});
-            }
-            if (added != prev_added) ++e.cheap_rounds;
-        } else if (e.op == LazyBvOp::UMULO) {
-            if (e.cheap_rounds >= kMaxCheapRounds) continue;
-            bool prev_added = added;
-            AigLit ol = e.out_bits[0];
-            if (v.va.is_zero() || v.va.is_one()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, w))), aig_->mk_not(ol)});
-            } else if (v.vb.is_zero() || v.vb.is_one()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))), aig_->mk_not(ol)});
+                tier2_added = true;
             } else {
-                uint32_t p = static_cast<uint32_t>(v.va.bit_length());
-                uint32_t q = static_cast<uint32_t>(v.vb.bit_length());
-                if (!v.vo.is_zero() && p + q <= w) {
-                    std::vector<AigLit> cl;
-                    for (uint32_t t = p; t < w; ++t) cl.push_back(e.a_bits[t]);
-                    for (uint32_t t = q; t < w; ++t) cl.push_back(e.b_bits[t]);
-                    cl.push_back(aig_->mk_not(ol));
-                    emit_track(cl);
-                } else if (v.vo.is_zero() && p >= 1 && q >= 1 && p + q - 2 >= w) {
-                    emit_track({aig_->mk_not(e.a_bits[p - 1]), aig_->mk_not(e.b_bits[q - 1]), ol});
-                }
+                // Defensive fallback: never leave a violated op unrefined if emit skipped.
+                if (e.width <= 128) narrow_blasts.push_back(item.vpos);
+                else wide_blasts.push_back(item.vpos);
             }
-            if (added != prev_added) ++e.cheap_rounds;
-        } else if (e.op == LazyBvOp::SMULO) {
-            if (e.cheap_rounds >= kMaxCheapRounds) continue;
-            bool prev_added = added;
-            AigLit ol = e.out_bits[0];
-            if (v.va.is_zero() || v.va.is_one()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, w))), aig_->mk_not(ol)});
-            } else if (v.vb.is_zero() || v.vb.is_one()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, w))), aig_->mk_not(ol)});
-            } else if (v.va == ones) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, all1)),
-                            aig_->mk_iff(ol, bb_->bv_eq(e.b_bits, bb_->bv_const(half, w)))});
-            } else if (v.vb == ones) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, all1)),
-                            aig_->mk_iff(ol, bb_->bv_eq(e.a_bits, bb_->bv_const(half, w)))});
+        } else if (item.kind == Tier2Kind::BlastMulSquare) {
+            Bits sq_bits = bb_->bv_mul_square(e.a_bits);
+            e.sq_blasted = true;
+            if (emit({aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)),
+                      bb_->bv_eq(e.out_bits, sq_bits)})) {
+                tier2_added = true;
             } else {
-                bool sa = v.va >= half, sb = v.vb >= half;
-                BigInt ma = sa ? (mod - v.va) : v.va;
-                BigInt mb = sb ? (mod - v.vb) : v.vb;
-                uint32_t p = static_cast<uint32_t>(ma.bit_length());
-                uint32_t q = static_cast<uint32_t>(mb.bit_length());
-                if (!v.vo.is_zero() && p + q <= w - 2) {
-                    std::vector<AigLit> cl;
-                    for (uint32_t t = p; t < w; ++t) cl.push_back(sa ? aig_->mk_not(e.a_bits[t]) : e.a_bits[t]);
-                    for (uint32_t t = q; t < w; ++t) cl.push_back(sb ? aig_->mk_not(e.b_bits[t]) : e.b_bits[t]);
-                    cl.push_back(aig_->mk_not(ol));
-                    emit_track(cl);
-                } else if (v.vo.is_zero() && !sa && !sb && p >= 1 && q >= 1 && p + q - 2 >= w - 1) {
-                    emit_track({e.a_bits.back(), e.b_bits.back(),
-                                aig_->mk_not(e.a_bits[p - 1]), aig_->mk_not(e.b_bits[q - 1]), ol});
-                }
+                // Square lemma already emitted or satisfied; fall back to full blast.
+                if (e.width <= 128) narrow_blasts.push_back(item.vpos);
+                else wide_blasts.push_back(item.vpos);
             }
-            if (added != prev_added) ++e.cheap_rounds;
-        } else { // SREM / SMOD
-            if (e.cheap_rounds >= kMaxCheapRounds) continue;
-            bool prev_added = added;
-            if (v.vb.is_zero()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, zero)), bb_->bv_eq(e.out_bits, e.a_bits)});
-            } else if (v.vb.is_one()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(BigInt(1), w))),
-                            bb_->bv_eq(e.out_bits, zero)});
-            } else if (v.vb == ones) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.b_bits, all1)), bb_->bv_eq(e.out_bits, zero)});
-            } else if (v.va.is_zero()) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, zero)), bb_->bv_eq(e.out_bits, zero)});
-            } else if (v.va == v.vb) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)), bb_->bv_eq(e.out_bits, zero)});
-            } else if (v.va == BigInt::smt_mod(mod - v.vb, mod)) {
-                emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_neg(e.b_bits))),
-                            bb_->bv_eq(e.out_bits, zero)});
-            } else if (e.op == LazyBvOp::SREM) {
-                if (v.va < half && v.vo > v.va) {
-                    emit_track({e.a_bits.back(), bb_->bv_ule(e.out_bits, e.a_bits)});
-                } else if (v.va >= half && (v.vo < half ? !v.vo.is_zero() : v.vo < v.va)) {
-                    emit_track({aig_->mk_not(e.a_bits.back()), bb_->bv_sle(e.a_bits, e.out_bits)});
-                    emit_track({aig_->mk_not(e.a_bits.back()), bb_->bv_sle(e.out_bits, zero)});
-                }
-            } else if (e.op == LazyBvOp::SMOD) {
-                BigInt sa = (v.va >= half) ? (v.va - mod) : v.va;
-                BigInt sb = (v.vb >= half) ? (v.vb - mod) : v.vb;
-                BigInt so = (v.vo >= half) ? (v.vo - mod) : v.vo;
-                if (sa.is_negative() && so < sa) {
-                    emit_track({aig_->mk_not(e.a_bits.back()), bb_->bv_sle(e.a_bits, e.out_bits)});
-                }
-                if (!sb.is_zero() && !sb.is_negative()) {
-                    if (so.is_negative() || so >= sb) {
-                        emit_track({bb_->bv_eq(e.b_bits, zero), e.b_bits.back(), bb_->bv_sle(zero, e.out_bits)});
-                        emit_track({bb_->bv_eq(e.b_bits, zero), e.b_bits.back(), bb_->bv_slt(e.out_bits, e.b_bits)});
-                    }
-                    if (!sa.is_negative() && so > sa) {
-                        emit_track({bb_->bv_eq(e.b_bits, zero), e.b_bits.back(), e.a_bits.back(),
-                                    bb_->bv_ule(e.out_bits, e.a_bits)});
-                    }
-                } else if (sb.is_negative() && (so <= sb || so > BigInt(0))) {
-                    emit_track({aig_->mk_not(e.b_bits.back()), bb_->bv_slt(e.b_bits, e.out_bits)});
-                    emit_track({aig_->mk_not(e.b_bits.back()), bb_->bv_sle(e.out_bits, zero)});
-                }
+        } else {
+            if (e.width <= 128) narrow_blasts.push_back(item.vpos);
+            else wide_blasts.push_back(item.vpos);
+        }
+    }
+
+    if (!narrow_blasts.empty()) {
+        sat_->release_model();
+        for (size_t vp : narrow_blasts) {
+            auto& e = lazy_bv_ops_[violated[vp].idx];
+            if (e.blasted) continue;
+            Bits exact_bits = blast_lazy_bv_op(e);
+            AigLit eq_lit = bb_->bv_eq(e.out_bits, exact_bits);
+            enc_->assert_aig(eq_lit, 0);
+            e.blasted = true;
+            tier2_added = true;
+        }
+    } else if (!tier2_added && !wide_blasts.empty()) {
+        size_t best_vp = wide_blasts[0];
+        for (size_t i = 1; i < wide_blasts.size(); ++i) {
+            const auto& ea = lazy_bv_ops_[violated[best_vp].idx];
+            const auto& eb = lazy_bv_ops_[violated[wide_blasts[i]].idx];
+            bool a_mul = (ea.op == LazyBvOp::MUL);
+            bool b_mul = (eb.op == LazyBvOp::MUL);
+            if ((b_mul && !a_mul) || (a_mul == b_mul && eb.width < ea.width)) {
+                best_vp = wide_blasts[i];
             }
-            if (added != prev_added) ++e.cheap_rounds;
         }
+        auto& e = lazy_bv_ops_[violated[best_vp].idx];
+        sat_->release_model();
+        Bits exact_bits = blast_lazy_bv_op(e);
+        AigLit eq_lit = bb_->bv_eq(e.out_bits, exact_bits);
+        enc_->assert_aig(eq_lit, 0);
+        e.blasted = true;
+        tier2_added = true;
     }
 
-    if (added) return true;
-
-    // Pass 1b: verified word-level abstraction lemmas (MUL3_IC, MUL5..MUL19, UDIV6..36, UREM7..15).
-    // Run only after cheap Pass 1 boundary/pow2 lemmas have converged so wide ops (e.g. 1024-bit UDIV)
-    // do not eagerly construct O(w log w) barrel-shifter lemmas when simple UDIV1..4 already suffice.
-    for (const auto& v : violated) {
-        auto& e = lazy_bv_ops_[v.idx];
-        if (e.width < 3) continue;
-        if (e.op == LazyBvOp::MUL) {
-            emit_violated_mul_lemmas(*aig_, *bb_, e.width, e.a_bits, e.b_bits, e.out_bits,
-                                     v.va, v.vb, v.vo, e.word_lemma_mask, [&](const std::vector<AigLit>& cl) {
-                                         bool r = emit(cl);
-                                         if (r) added = true;
-                                         return r;
-                                     });
-        } else if (e.op == LazyBvOp::UDIV) {
-            emit_violated_udiv_lemmas(*aig_, *bb_, e.width, e.a_bits, e.b_bits, e.out_bits,
-                                      v.va, v.vb, v.vo, e.word_lemma_mask, [&](const std::vector<AigLit>& cl) {
-                                          bool r = emit(cl);
-                                          if (r) added = true;
-                                          return r;
-                                      });
-        } else if (e.op == LazyBvOp::UREM) {
-            emit_violated_urem_lemmas(*aig_, *bb_, e.width, e.a_bits, e.b_bits, e.out_bits,
-                                      v.va, v.vb, v.vo, e.word_lemma_mask, [&](const std::vector<AigLit>& cl) {
-                                          bool r = emit(cl);
-                                          if (r) added = true;
-                                          return r;
-                                      });
-        }
-    }
-    if (added) return true;
-
-    // Pass 2: adaptive model-driven point instantiation lemmas (budget scales with width,
-    // giving wide div/rem extra headroom before blasting O(w^2) divider circuits).
-    for (const auto& v : violated) {
-        auto& e = lazy_bv_ops_[v.idx];
-        bool is_div_rem = (e.op == LazyBvOp::UDIV || e.op == LazyBvOp::UREM ||
-                           e.op == LazyBvOp::SDIV || e.op == LazyBvOp::SREM || e.op == LazyBvOp::SMOD);
-        uint32_t max_lim = (is_div_rem && e.width >= 256) ? 96u : 32u;
-        uint32_t val_limit = std::min<uint32_t>(max_lim, std::max<uint32_t>(2u, e.width / 8u));
-        if (e.val_inst_cnt >= val_limit) continue;
-        ++e.val_inst_cnt;
-        if (e.op == LazyBvOp::MUL && v.va == v.vb) {
-            ++e.val_inst_sq_cnt;
-        }
-        uint32_t ow = static_cast<uint32_t>(e.out_bits.size());
-        emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, bb_->bv_const(v.va, e.width))),
-                    aig_->mk_not(bb_->bv_eq(e.b_bits, bb_->bv_const(v.vb, e.width))),
-                    bb_->bv_eq(e.out_bits, bb_->bv_const(v.target, ow))});
-    }
-    if (added) return true;
-
-    // Pass 3: lazily bit-blast ONE violated op (prefer MUL before div/rem/mod, narrowest first).
-    // When all value instantiations on a MUL were squares, emit a conditional square-multiplier
-    // lemma before falling back to the full general multiplier.
-    size_t best_pos = 0;
-    for (size_t i = 1; i < violated.size(); ++i) {
-        const auto& ea = lazy_bv_ops_[violated[best_pos].idx];
-        const auto& eb = lazy_bv_ops_[violated[i].idx];
-        bool a_mul = (ea.op == LazyBvOp::MUL);
-        bool b_mul = (eb.op == LazyBvOp::MUL);
-        if ((b_mul && !a_mul) || (a_mul == b_mul && eb.width < ea.width)) {
-            best_pos = i;
-        }
-    }
-    const auto& bv = violated[best_pos];
-    auto& e = lazy_bv_ops_[bv.idx];
-    if (e.op == LazyBvOp::MUL && !e.sq_blasted && e.a_bits != e.b_bits &&
-        e.val_inst_sq_cnt > 0 && e.val_inst_sq_cnt >= e.val_inst_cnt && bv.va == bv.vb) {
-        Bits sq_bits = bb_->bv_mul_square(e.a_bits);
-        emit_track({aig_->mk_not(bb_->bv_eq(e.a_bits, e.b_bits)),
-                    bb_->bv_eq(e.out_bits, sq_bits)});
-        e.sq_blasted = true;
-        if (added) return true;
-    }
-    sat_->release_model();
-    Bits exact_bits = blast_lazy_bv_op(e);
-    AigLit eq_lit = bb_->bv_eq(e.out_bits, exact_bits);
-    enc_->assert_aig(eq_lit, 0);
-    e.blasted = true;
-    return true;
+    return tier2_added;
 }
 
 namespace {
@@ -3481,6 +3466,16 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> prev_used_syms;
     const bool allow_global_preproc = !lrat_mode_ && !track_cores && !track_assumptions && cur_level_ == 0 &&
                                       assertion_marks.empty() && start_idx == 0;
+    // On fresh single-query FP solves, run a bounded-conflict eager probe first so SAT FP chains
+    // (Float32/Float64 mul+div) solve immediately without CEGAR clause pollution; if the probe
+    // hits its conflict limit, cleanly reset and fall back to full 2-tier lazy BV abstraction.
+    eager_fp_probe_ = allow_global_preproc && th_.logic().is_floating_point() && !fp_probe_exhausted_;
+    eager_fp_wide_cnt_ = 0;
+    struct EagerProbeGuard {
+        bool& flag;
+        explicit EagerProbeGuard(bool& f) noexcept : flag(f) {}
+        ~EagerProbeGuard() noexcept { flag = false; }
+    } eager_probe_guard(eager_fp_probe_);
     if (!allow_global_preproc) {
         prev_used_syms.reserve(declared_consts_.size() + opaque_id_.size() + bv_cache_.size() + bool_cache_.size() + 1);
         for (Term* d : declared_consts_) prev_used_syms.insert(d);
@@ -4475,6 +4470,8 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     };
 
     InSearchOpaqueChecker in_search_checker(*this);
+    constexpr int64_t kFpEagerProbeConflicts = 2000;
+    uint32_t probe_rounds = 0;
 
     while (true) {
         if (should_cancel()) {
@@ -4511,6 +4508,10 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
         } else {
             sat_->set_lazy_checker(nullptr);
         }
+        const bool use_fp_probe_limit = eager_fp_probe_ && eager_fp_wide_cnt_ > 0;
+        if (use_fp_probe_limit) {
+            sat_->set_conflict_limit(kFpEagerProbeConflicts);
+        }
         int res = sat_->solve();
         sat_->set_lazy_checker(nullptr);
         if (res == SatSolver::UNSAT) {
@@ -4533,7 +4534,29 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
             return BvResult::UNSAT;
         }
         if (res != SatSolver::SAT) {
+            if (use_fp_probe_limit && !should_cancel()) {
+                reset();
+                fp_probe_exhausted_ = true;
+                struct ExhaustReset {
+                    bool& f;
+                    explicit ExhaustReset(bool& x) noexcept : f(x) {}
+                    ~ExhaustReset() noexcept { f = false; }
+                } ex_guard(fp_probe_exhausted_);
+                return solve(assertions, assertion_marks, assertion_names, assumptions,
+                             backend, track_cores, track_assumptions);
+            }
             return BvResult::UNKNOWN;
+        }
+        if (use_fp_probe_limit && ++probe_rounds > 8 && !should_cancel()) {
+            reset();
+            fp_probe_exhausted_ = true;
+            struct ExhaustReset {
+                bool& f;
+                explicit ExhaustReset(bool& x) noexcept : f(x) {}
+                ~ExhaustReset() noexcept { f = false; }
+            } ex_guard(fp_probe_exhausted_);
+            return solve(assertions, assertion_marks, assertion_names, assumptions,
+                         backend, track_cores, track_assumptions);
         }
         enc_->clear_model_cache();
         if (!refine_model()) {

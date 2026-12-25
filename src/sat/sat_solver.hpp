@@ -76,6 +76,20 @@ public:
     virtual int simplify() { return 0; }
     virtual int fixed(int32_t lit) const { (void)lit; return 0; }
 
+    // Optional unit propagation under current assumptions (implemented by CaDiCaL 3.x).
+    // Returns UNSAT (20) on conflict, SAT (10) if complete model, UNKNOWN (0) otherwise
+    // (populating `implied_lits` with unit-propagated literals on UNKNOWN).
+    virtual bool supports_propagate() const noexcept { return false; }
+    virtual int propagate(std::vector<int32_t>& implied_lits) {
+        implied_lits.clear();
+        return UNKNOWN;
+    }
+
+    // Optional phase-saving hints and per-solve conflict limit (implemented by CaDiCaL).
+    virtual void set_phase(int32_t lit) { (void)lit; }
+    virtual void unphase(int32_t lit) { (void)lit; }
+    virtual void set_conflict_limit(int64_t limit) { (void)limit; }
+
     // Optional ASCII LRAT proof tracing (implemented by CaDiCaL 3.x backend).
     // Call enable_lrat_tracing() BEFORE adding any clauses or solving.
     virtual bool supports_lrat_tracing() const noexcept { return false; }

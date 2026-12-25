@@ -6,6 +6,7 @@
 
 #include <cassert>
 #include <cstdlib>
+#include <limits>
 #include <string>
 
 namespace helix {
@@ -336,6 +337,57 @@ int CadicalSolver::simplify() {
 
 int CadicalSolver::fixed(int32_t lit) const {
     return solver_->fixed(lit);
+}
+
+int CadicalSolver::propagate(std::vector<int32_t>& implied_lits) {
+    implied_lits.clear();
+    sat_model_live_ = false;
+    solved_max_var_ = 0;
+    disconnect_prop();
+    lrat_concluded_ = false;
+    for (int32_t a : pending_assumptions_) {
+        solver_->assume(a);
+    }
+    pending_assumptions_.clear();
+    model_snap_.clear();
+    int res = solver_->propagate();
+    dirty_vars_ = true;
+    if (lrat_enabled_) lrat_dirty_id_ = true;
+    if (res == 0 || res == 10) {
+        std::vector<int> raw;
+        solver_->implied(raw);
+        implied_lits.reserve(raw.size());
+        for (int l : raw) implied_lits.push_back(static_cast<int32_t>(l));
+    }
+    solver_->reset_assumptions();
+    if (res == 20) return UNSAT;
+    if (res == 10) return SAT;
+    return UNKNOWN;
+}
+
+void CadicalSolver::set_phase(int32_t lit) {
+    if (lit != 0 && std::abs(lit) <= max_var_) {
+        snapshot_model_if_live();
+        solver_->phase(lit);
+    }
+}
+
+void CadicalSolver::unphase(int32_t lit) {
+    if (lit != 0 && std::abs(lit) <= max_var_) {
+        snapshot_model_if_live();
+        solver_->unphase(lit);
+    }
+}
+
+void CadicalSolver::set_conflict_limit(int64_t limit) {
+    snapshot_model_if_live();
+    int clamped = -1;
+    if (limit >= 0) {
+        clamped = (limit > std::numeric_limits<int>::max())
+                      ? std::numeric_limits<int>::max()
+                      : static_cast<int>(limit);
+    }
+    solver_->limit("conflicts", clamped);
 }
 
 void CadicalSolver::set_terminate(void* state, int (*cb)(void* state)) {
