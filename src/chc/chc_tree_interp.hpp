@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -52,6 +53,16 @@ struct TreeInterpResult {
     std::string error;
 };
 
+struct MultiCexInterpResult {
+    TreeInterpStatus status = TreeInterpStatus::Failed;
+    // Joint shared-relation interpolants computed simultaneously across multiple CEX trees
+    std::vector<std::pair<uint32_t, Term*>> joint_interpolants;
+    // Combined interpolants (joint + per-tree inductive interpolants) over canonical_params
+    std::vector<std::pair<uint32_t, Term*>> rel_interpolants;
+    ChcCounterexample cex;
+    std::string error;
+};
+
 class ChcTreeInterpolator {
 public:
     // Expand a counterexample DAG into a post-order tree with fresh local variables and
@@ -72,6 +83,16 @@ public:
                                         const CexDag& dag,
                                         const TimeoutHandler* timeout = nullptr,
                                         const std::string& sat_solver = "auto");
+
+    // Multi-CEX joint refinement: jointly interpolates across multiple counterexample DAGs
+    // (producing shared-relation disjunctive/joint predicates that prevent alternating-path
+    // oscillation, and detecting genuine cross-spliced counterexamples when prefixes and
+    // suffixes across distinct DAGs are mutually satisfiable).
+    static MultiCexInterpResult interpolate_multi(const ChcProblem& prob,
+                                                  std::span<const CexDag> dags,
+                                                  const TimeoutHandler* timeout = nullptr,
+                                                  const std::string& sat_solver = "auto",
+                                                  uint32_t max_nodes_per_tree = 2048);
 
     // Helper: check if `itp` contains only free variables from `allowed_vars`.
     static bool is_pure_over(const Term* itp,
@@ -94,6 +115,16 @@ public:
                                                 const std::vector<TermVariable*>& iface,
                                                 const TimeoutHandler* timeout = nullptr,
                                                 const std::string& sat_solver = "auto");
+
+    // Extract a disjunctive / DNF-split binary cut interpolant for (A, B) over `iface`
+    // (handles disjunctive prefixes A = A_1 \/ ... \/ A_k and suffixes B = B_1 \/ ... \/ B_m,
+    // plus MBP disjunctive cube covering when Cartesian conjunction cannot separate A from B).
+    static Term* compute_disjunctive_cut_interpolant(Theory& th,
+                                                     Term* formula_a,
+                                                     Term* formula_b,
+                                                     const std::vector<TermVariable*>& iface,
+                                                     const TimeoutHandler* timeout = nullptr,
+                                                     const std::string& sat_solver = "auto");
 };
 
 } // namespace helix::chc

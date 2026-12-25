@@ -89,6 +89,7 @@ add_library(helix_core STATIC
     chc/chc_tree_interp.cpp
     chc/chc_abstraction.cpp
     chc/chc_template_interp.cpp
+    chc/chc_accel.cpp
     chc/chc_cegar.cpp
     chc/chc_bv_encoding.cpp
     chc/chc_spacer.cpp

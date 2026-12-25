@@ -1,6 +1,7 @@
 #include "test_helpers.hpp"
 
 #include "chc/chc_abstraction.hpp"
+#include "chc/chc_accel.hpp"
 #include "chc/chc_bv_encoding.hpp"
 #include "chc/chc_cegar.hpp"
 #include "chc/chc_clause.hpp"
@@ -1290,6 +1291,422 @@ void test_e1_whole_tree_joint_template_interp_and_parser() {
     ++g_passed;
 }
 
+// =========================================================================
+// E2 + E3 Tests: Disjunctive CEGAR / Multi-CEX Joint Refinement,
+//                Incremental ARG Local Invalidation, and Loop Acceleration
+// =========================================================================
+
+void test_e2a_disjunctive_cegar_and_multi_cex_refinement() {
+    // 1. Multi-CEX joint interpolation: shared relation across two alternating paths
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int Int) Bool)
+            (assert (P 0 0))
+            (assert (P 5 5))
+            (assert (forall ((x Int) (y Int)) (=> (and (P x y) (< x y)) false)))
+            (assert (forall ((x Int) (y Int)) (=> (and (P x y) (> x y)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK(prob.clauses.size() == 4);
+
+        // Two individually spurious CEX DAGs: Fact0 -> Query0 and Fact1 -> Query1
+        CexDag dag1;
+        dag1.nodes.push_back(CexDagNode{0, {}});
+        dag1.nodes.push_back(CexDagNode{2, {0}});
+        dag1.root = 1;
+
+        CexDag dag2;
+        dag2.nodes.push_back(CexDagNode{1, {}});
+        dag2.nodes.push_back(CexDagNode{3, {0}});
+        dag2.root = 1;
+
+        std::vector<CexDag> batch{dag1, dag2};
+        MultiCexInterpResult mir = ChcTreeInterpolator::interpolate_multi(prob, batch);
+        CHECK(mir.status == TreeInterpStatus::Interpolated);
+        CHECK(!mir.joint_interpolants.empty());
+
+        // Verify the joint interpolant separates BOTH facts from BOTH queries simultaneously!
+        Term* jitp = mir.joint_interpolants[0].second;
+        CHECK(jitp != nullptr);
+        const auto& cp = prob.rels[0].canonical_params;
+        std::unordered_set<TermVariable*> allowed(cp.begin(), cp.end());
+        CHECK(ChcTreeInterpolator::is_pure_over(jitp, allowed));
+
+        ChcSolution sol;
+        sol.set(0, prob.rels[0].fn, cp, jitp);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, sol, verr),
+                  "Joint multi-CEX interpolant should satisfy all 4 clauses: " + verr);
+    }
+
+    // 2. Cross-CEX splicing detects genuine RealCex from two individually spurious DAGs!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (P 0))
+            (assert (P 1))
+            (assert (forall ((x Int)) (=> (and (P x) (= x 1)) false)))
+            (assert (forall ((x Int)) (=> (and (P x) (= x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        // dag1: P(0) -> (x = 1 => false) [spurious!]
+        CexDag dag1;
+        dag1.nodes.push_back(CexDagNode{0, {}});
+        dag1.nodes.push_back(CexDagNode{2, {0}});
+        dag1.root = 1;
+        // dag2: P(1) -> (x = 0 => false) [spurious!]
+        CexDag dag2;
+        dag2.nodes.push_back(CexDagNode{1, {}});
+        dag2.nodes.push_back(CexDagNode{3, {0}});
+        dag2.root = 1;
+
+        std::vector<CexDag> batch{dag1, dag2};
+        MultiCexInterpResult mir = ChcTreeInterpolator::interpolate_multi(prob, batch);
+        CHECK(mir.status == TreeInterpStatus::RealCex);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_counterexample(prob, mir.cex, verr),
+                  "Cross-spliced RealCex must verify: " + verr);
+    }
+
+    // 3. Disjunctive binary cut interpolant on explicitly disjunctive A and B
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Sort* is = th.int_sort();
+        TermVariable* x = th.create_term_variable("x", is);
+        TermVariable* z = th.create_term_variable("z", is);
+        Term* a = th.mk_or(
+            th.mk_and(th.mk_eq(x, th.numeral(0, is)), th.mk_eq(z, th.numeral(1, is))),
+            th.mk_and(th.mk_eq(x, th.numeral(2, is)), th.mk_eq(z, th.numeral(3, is))));
+        Term* b = th.mk_or(th.mk_eq(x, th.numeral(1, is)), th.mk_eq(x, th.numeral(3, is)));
+        std::vector<TermVariable*> iface{x};
+        Term* itp = ChcTreeInterpolator::compute_disjunctive_cut_interpolant(th, a, b, iface);
+        CHECK(itp != nullptr);
+        std::unordered_set<TermVariable*> allowed{x};
+        CHECK(ChcTreeInterpolator::is_pure_over(itp, allowed));
+        ChcWorkerSolver w1(th);
+        w1.assert_formula(a);
+        w1.assert_formula(th.mk_not(itp));
+        CHECK(w1.check_sat() == LBool::UNSAT);
+        ChcWorkerSolver w2(th);
+        w2.assert_formula(itp);
+        w2.assert_formula(b);
+        CHECK(w2.check_sat() == LBool::UNSAT);
+    }
+
+    // 4. Bounded disjunctive abstract states in ChcCegar break Cartesian precision loss!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (forall ((x Int)) (=> (or (<= x 0) (>= x 10)) (P x))))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (P x) (or (and (<= x 0) (= y (- x 1)))
+                                   (and (>= x 10) (= y (+ x 1)))))
+                    (P y))))
+            (assert (forall ((x Int)) (=> (and (P x) (= x 5)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        Sort* is = th.int_sort();
+        Sort* i2[2] = {is, is};
+        TermVariable* p0 = prob.rels[0].canonical_params[0];
+        Term* le0 = th.term(th.get_function("<=", i2), p0, th.numeral(0, is));
+        Term* ge10 = th.term(th.get_function(">=", i2), p0, th.numeral(10, is));
+
+        CegarConfig cfg;
+        cfg.use_template_interp = false;
+        cfg.use_interval_mining = false;
+        cfg.use_loop_acceleration = false;
+        cfg.force_disjunctive_abstraction = true;
+        cfg.initial_preds[0] = {le0, ge10};
+
+        CegarResult cr = ChcCegar::solve(prob, cfg);
+        CHECK(cr.status == LBool::SAT);
+        CHECK(cr.disjunctive_splits >= 1);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, cr.solution, verr),
+                  "Disjunctive CEGAR solution must verify: " + verr);
+    }
+
+    std::cout << "[PASS] test_e2a_disjunctive_cegar_and_multi_cex_refinement\n";
+    ++g_passed;
+}
+
+void test_e2b_incremental_arg_local_invalidation() {
+    // 1. Disconnected unaffected subgraph U0 -> U1 -> U2 survives refinements in R0 -> R1!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun U0 (Int) Bool)
+            (declare-fun U1 (Int) Bool)
+            (declare-fun U2 (Int) Bool)
+            (declare-fun R0 (Int Int) Bool)
+            (declare-fun R1 (Int Int) Bool)
+            (assert (U0 0))
+            (assert (forall ((a Int)) (=> (U0 a) (U1 (+ a 1)))))
+            (assert (forall ((a Int)) (=> (U1 a) (U2 (+ a 2)))))
+            (assert (R0 0 0))
+            (assert (forall ((x Int) (y Int)) (=> (and (R0 x y) (< x 5)) (R0 (+ x 1) (+ y 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (R0 x y) (R1 x y))))
+            (assert (forall ((x Int) (y Int)) (=> (and (R1 x y) (distinct x y)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        CegarConfig inc_cfg;
+        inc_cfg.use_incremental_arg = true;
+        inc_cfg.use_interval_mining = false;
+        inc_cfg.use_loop_acceleration = false;
+        CegarResult inc_res = ChcCegar::solve(prob, inc_cfg);
+        CHECK(inc_res.status == LBool::SAT);
+        CHECK(inc_res.incremental_invalidations >= 1);
+        CHECK(inc_res.states_preserved > 0);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, inc_res.solution, verr), verr);
+
+        CegarConfig full_cfg = inc_cfg;
+        full_cfg.use_incremental_arg = false;
+        CegarResult full_res = ChcCegar::solve(prob, full_cfg);
+        CHECK(full_res.status == LBool::SAT);
+        CHECK(inc_res.states_explored <= full_res.states_explored);
+    }
+
+    // 2. Forward-subsumed edge soundness under local invalidation (must never drop Fact 2!)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (P 0))
+            (assert (P 1))
+            (assert (forall ((x Int)) (=> (and (P x) (= x 1)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        CegarConfig cfg;
+        cfg.use_incremental_arg = true;
+        cfg.use_interval_mining = false;
+        cfg.use_loop_acceleration = false;
+        CegarResult cr = ChcCegar::solve(prob, cfg);
+        CHECK(cr.status == LBool::UNSAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_counterexample(prob, cr.cex, verr), verr);
+    }
+
+    // 3. Backward-subsumed cyclic intermediate state soundness (P -> Q -> P cycle)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (declare-fun Q (Int) Bool)
+            (assert (P 0))
+            (assert (forall ((x Int)) (=> (and (P x) (< x 3)) (Q (+ x 1)))))
+            (assert (forall ((x Int)) (=> (Q x) (P x))))
+            (assert (forall ((x Int)) (=> (and (P x) (> x 5)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        CegarConfig cfg;
+        cfg.use_incremental_arg = true;
+        cfg.use_interval_mining = false;
+        cfg.use_loop_acceleration = false;
+        CegarResult cr = ChcCegar::solve(prob, cfg);
+        CHECK(cr.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, cr.solution, verr), verr);
+    }
+
+    std::cout << "[PASS] test_e2b_incremental_arg_local_invalidation\n";
+    ++g_passed;
+}
+
+void test_e3_linear_loop_acceleration_and_soundness() {
+    // 1. Deep 500-iteration linear counting loop UNSAT solved in <10 refinements + exact CEX expansion
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun L (Int) Bool)
+            (assert (L 0))
+            (assert (forall ((x Int)) (=> (and (L x) (< x 500)) (L (+ x 1)))))
+            (assert (forall ((x Int)) (=> (and (L x) (= x 500)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        AccelResult acc = ChcAccelerator::accelerate(prob);
+        CHECK(acc.num_accelerated == 1);
+
+        CegarConfig cfg;
+        cfg.use_loop_acceleration = true;
+        CegarResult cr = ChcCegar::solve(prob, cfg);
+        CHECK(cr.status == LBool::UNSAT);
+        CHECK(cr.accel_clauses_added == 1);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_counterexample(prob, cr.cex, verr),
+                  "Expanded 500-step accelerated CEX must verify on original clauses: " + verr);
+    }
+
+    // 2. Coupled 2-variable linear loop SAT (x += 2, y += 1, y < n)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int Int) Bool)
+            (assert (forall ((n Int)) (=> (>= n 0) (Inv 0 0 n))))
+            (assert (forall ((x Int) (y Int) (n Int))
+                (=> (and (Inv x y n) (< y n)) (Inv (+ x 2) (+ y 1) n))))
+            (assert (forall ((x Int) (y Int) (n Int))
+                (=> (and (Inv x y n) (> x (* 2 n))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        CegarConfig cfg;
+        cfg.use_loop_acceleration = true;
+        cfg.use_template_interp = false; // prove acceleration alone finds relational invariant!
+        CegarResult cr = ChcCegar::solve(prob, cfg);
+        CHECK(cr.status == LBool::SAT);
+        CHECK(cr.accel_clauses_added >= 1);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, cr.solution, verr), verr);
+    }
+
+    // 3. 2-step linear cycle composition (P -> Q -> P, total step +3, 100 repetitions UNSAT)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (declare-fun Q (Int) Bool)
+            (assert (P 0))
+            (assert (forall ((x Int)) (=> (and (P x) (< x 300)) (Q (+ x 1)))))
+            (assert (forall ((y Int)) (=> (Q y) (P (+ y 2)))))
+            (assert (forall ((x Int)) (=> (and (P x) (= x 300)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        AccelResult acc = ChcAccelerator::accelerate(prob);
+        CHECK(acc.num_accelerated >= 1);
+
+        CegarConfig cfg;
+        cfg.use_loop_acceleration = true;
+        CegarResult cr = ChcCegar::solve(prob, cfg);
+        CHECK(cr.status == LBool::UNSAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_counterexample(prob, cr.cex, verr),
+                  "Expanded 2-step cycle CEX must verify on original clauses: " + verr);
+    }
+
+    // 4. Adversarial soundness: non-convex disequality guard `x != 5` MUST NOT jump over 5!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (P 0))
+            (assert (forall ((x Int)) (=> (and (P x) (distinct x 5)) (P (+ x 1)))))
+            (assert (forall ((x Int)) (=> (and (P x) (= x 6)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        AccelResult acc = ChcAccelerator::accelerate(prob);
+        CHECK(acc.num_accelerated == 0);
+
+        CegarConfig cfg;
+        cfg.use_loop_acceleration = true;
+        CegarResult cr = ChcCegar::solve(prob, cfg);
+        CHECK(cr.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, cr.solution, verr), verr);
+    }
+
+    // 5. Adversarial soundness: non-convex disjunctive guard `(x <= 2 \/ x >= 8)` MUST NOT jump gap!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (P 0))
+            (assert (forall ((x Int)) (=> (and (P x) (or (<= x 2) (>= x 8))) (P (+ x 1)))))
+            (assert (forall ((x Int)) (=> (and (P x) (= x 9)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        CegarConfig cfg;
+        cfg.use_loop_acceleration = true;
+        CegarResult cr = ChcCegar::solve(prob, cfg);
+        CHECK(cr.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, cr.solution, verr), verr);
+    }
+
+    // 6. Adversarial soundness: ResetConst variable in guard (`y` resets to 5, guard requires `y >= 8`)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int Int) Bool)
+            (assert (P 0 10))
+            (assert (forall ((x Int) (y Int)) (=> (and (P x y) (< x 50) (>= y 8)) (P (+ x 1) 5))))
+            (assert (forall ((x Int) (y Int)) (=> (and (P x y) (= x 2)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        CegarConfig cfg;
+        cfg.use_loop_acceleration = true;
+        CegarResult cr = ChcCegar::solve(prob, cfg);
+        CHECK(cr.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, cr.solution, verr), verr);
+    }
+
+    std::cout << "[PASS] test_e3_linear_loop_acceleration_and_soundness\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -1307,6 +1724,10 @@ int run_chc_tests() {
     test_e1_karr_affine_preanalysis_and_export();
     test_e1_three_var_templates_and_loop_scoring();
     test_e1_whole_tree_joint_template_interp_and_parser();
+    // E2 + E3 tests
+    test_e2a_disjunctive_cegar_and_multi_cex_refinement();
+    test_e2b_incremental_arg_local_invalidation();
+    test_e3_linear_loop_acceleration_and_soundness();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }
