@@ -337,7 +337,7 @@ Term* compute_binary_cut_impl(Theory& th,
             LBool ra = wa.check_sat();
             if (ra == LBool::UNSAT) {
                 Term* cand = simplify_chc_term(th, mk_disj(th, disjuncts));
-                if (ChcTreeInterpolator::is_pure_over(cand, allowed)) return cand;
+                if (verify_bin_itp(cand)) return cand;
                 break;
             }
             if (ra != LBool::SAT) break;
@@ -366,9 +366,17 @@ Term* compute_binary_cut_impl(Theory& th,
             }
 
             // Generalize `cube` via UNSAT core against B!
+            std::vector<Term*> raw_lits;
+            flatten_conjunction(cube, raw_lits);
             std::vector<Term*> lits;
-            flatten_conjunction(cube, lits);
-            if (!lits.empty()) {
+            lits.reserve(raw_lits.size());
+            for (Term* lit : raw_lits) {
+                if (lit && lit != th.true_term()) lits.push_back(lit);
+            }
+            if (lits.empty()) {
+                // `cube` is vacuously `true`: only sound if `formula_b` itself is UNSAT.
+                if (wb.check_sat() != LBool::UNSAT) break;
+            } else {
                 wb.push(1);
                 std::vector<Term*> w_assumps;
                 std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> w_to_orig;

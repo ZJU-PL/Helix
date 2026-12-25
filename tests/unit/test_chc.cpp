@@ -1403,6 +1403,14 @@ void test_e2a_disjunctive_cegar_and_multi_cex_refinement() {
         w2.assert_formula(itp);
         w2.assert_formula(b);
         CHECK(w2.check_sat() == LBool::UNSAT);
+
+        // Soundness regression: SAT (A /\ B) with existential local var projecting to `true`
+        // must NEVER return an invalid `true` interpolant from the MBP fallback!
+        Sort* i2[2] = {is, is};
+        Term* sat_a = th.term(th.get_function(">=", i2), z, th.numeral(0, is));
+        Term* sat_b = th.term(th.get_function("<=", i2), x, th.numeral(5, is));
+        Term* bad_itp = ChcTreeInterpolator::compute_binary_cut_interpolant(th, sat_a, sat_b, iface);
+        CHECK(bad_itp == nullptr);
     }
 
     // 4. Bounded disjunctive abstract states in ChcCegar break Cartesian precision loss!
