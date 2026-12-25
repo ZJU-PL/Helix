@@ -3230,17 +3230,141 @@ void test_bit_ic3_native_engine() {
         CHECK_MSG(ok, err);
         CHECK(!ChcBitIc3::is_applicable(prob_int));
 
-        // 4c. Nonlinear BV CHC rejected cleanly
-        ChcProblem prob_nl = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun N ((_ BitVec 8)) Bool)
-            (assert (N #x00))
-            (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
-                (=> (and (N x) (N y)) (N (bvadd x y)))))
-            (assert (forall ((x (_ BitVec 8))) (=> (and (N x) (= x #x01)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        CHECK(!ChcBitIc3::is_applicable(prob_nl));
+        // 4c. Nonlinear BV CHC supported (both SAT inductive invariant and UNSAT tree CEX)
+        {
+            Theory th_nl;
+            th_nl.set_logic(Logics::all_logic());
+            ChcProblem prob_nl = parse_horn_script(th_nl, R"(
+                (set-logic HORN)
+                (declare-fun N ((_ BitVec 8)) Bool)
+                (assert (N #x00))
+                (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+                    (=> (and (N x) (N y)) (N (bvadd x y)))))
+                (assert (forall ((x (_ BitVec 8))) (=> (and (N x) (= x #x01)) false)))
+            )", ok, err);
+            CHECK_MSG(ok, err);
+            CHECK(ChcBitIc3::is_applicable(prob_nl));
+
+            BitIc3Result r_nl = ChcBitIc3::solve(prob_nl);
+            CHECK_MSG(r_nl.status == LBool::SAT, "4c nl sat expected sat, got " + r_nl.reason_unknown);
+            CHECK_MSG(ChcVerifier::verify_solution(prob_nl, r_nl.solution, verr), verr);
+
+            // Also verify nonlinear IC3 core with Houdini disabled
+            BitIc3Config no_h;
+            no_h.use_unit_houdini = false;
+            no_h.use_word_houdini = false;
+            BitIc3Result r_nl_noh = ChcBitIc3::solve(prob_nl, no_h);
+            CHECK_MSG(r_nl_noh.status == LBool::SAT, "4c nl (no houdini) expected sat, got " + r_nl_noh.reason_unknown);
+            CHECK_MSG(ChcVerifier::verify_solution(prob_nl, r_nl_noh.solution, verr), verr);
+
+            // 4c-ii. Nonlinear BV CHC UNSAT with tree counterexample (1 + (1 + 1) = 3)
+            Theory th_nlu;
+            th_nlu.set_logic(Logics::all_logic());
+            ChcProblem prob_nl_unsat = parse_horn_script(th_nlu, R"(
+                (set-logic HORN)
+                (declare-fun U ((_ BitVec 8)) Bool)
+                (assert (U #x01))
+                (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+                    (=> (and (U x) (U y)) (U (bvadd x y)))))
+                (assert (forall ((x (_ BitVec 8))) (=> (and (U x) (= x #x03)) false)))
+            )", ok, err);
+            CHECK_MSG(ok, err);
+            CHECK(ChcBitIc3::is_applicable(prob_nl_unsat));
+            BitIc3Result r_nlu = ChcBitIc3::solve(prob_nl_unsat);
+            CHECK_MSG(r_nlu.status == LBool::UNSAT, "4c nl unsat expected unsat, got " + r_nlu.reason_unknown);
+            CHECK(r_nlu.cex.valid);
+            CHECK_MSG(ChcVerifier::verify_counterexample(prob_nl_unsat, r_nlu.cex, verr), verr);
+
+            // 4c-iii. Multi-body query BV CHC (SAT)
+            Theory th_mq;
+            th_mq.set_logic(Logics::all_logic());
+            ChcProblem prob_mq = parse_horn_script(th_mq, R"(
+                (set-logic HORN)
+                (declare-fun P ((_ BitVec 8)) Bool)
+                (declare-fun Q ((_ BitVec 8)) Bool)
+                (assert (P #x02))
+                (assert (Q #x04))
+                (assert (forall ((x (_ BitVec 8))) (=> (P x) (P (bvadd x #x02)))))
+                (assert (forall ((y (_ BitVec 8))) (=> (Q y) (Q (bvadd y #x04)))))
+                (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+                    (=> (and (P x) (Q y) (= (bvadd x y) #x07)) false)))
+            )", ok, err);
+            CHECK_MSG(ok, err);
+            BitIc3Result r_mq = ChcBitIc3::solve(prob_mq);
+            CHECK_MSG(r_mq.status == LBool::SAT, "4c multi-body query expected sat, got " + r_mq.reason_unknown);
+            CHECK_MSG(ChcVerifier::verify_solution(prob_mq, r_mq.solution, verr), verr);
+
+            // 4c-iv. COI dead state-bit pruning drops unused 32-bit param so small max_state_bits passes
+            Theory th_coi;
+            th_coi.set_logic(Logics::all_logic());
+            ChcProblem prob_coi = parse_horn_script(th_coi, R"(
+                (set-logic HORN)
+                (declare-fun S ((_ BitVec 8) (_ BitVec 32)) Bool)
+                (assert (forall ((d (_ BitVec 32))) (S #x00 d)))
+                (assert (forall ((x (_ BitVec 8)) (d (_ BitVec 32)) (d1 (_ BitVec 32)))
+                    (=> (and (S x d) (= d1 d)) (S (bvadd x #x02) d1))))
+                (assert (forall ((x (_ BitVec 8)) (d (_ BitVec 32)))
+                    (=> (and (S x d) (= (bvand x #x01) #x01)) false)))
+            )", ok, err);
+            CHECK_MSG(ok, err);
+            BitIc3Config coi_cfg;
+            coi_cfg.max_state_bits = 16;
+            CHECK(ChcBitIc3::is_applicable(prob_coi, coi_cfg));
+            BitIc3Result r_coi = ChcBitIc3::solve(prob_coi, coi_cfg);
+            CHECK_MSG(r_coi.status == LBool::SAT, "4c coi expected sat, got " + r_coi.reason_unknown);
+            CHECK(r_coi.pruned_state_bits >= 32);
+            CHECK_MSG(ChcVerifier::verify_solution(prob_coi, r_coi.solution, verr), verr);
+
+            // 4c-v. VMT-style PC-mode BV counter (free BV Init + bad-PC sink) -> per-PC-mode word Houdini
+            Theory th_pc;
+            th_pc.set_logic(Logics::all_logic());
+            ChcProblem prob_pc = parse_horn_script(th_pc, R"(
+                (set-logic HORN)
+                (declare-fun State (Bool Bool (_ BitVec 32) (_ BitVec 32)) Bool)
+                ; Init fixes PC=(false, false) and leaves x, n completely free
+                (assert (forall ((x (_ BitVec 32)) (n (_ BitVec 32)))
+                    (State false false x n)))
+                ; Enter loop mode PC=(true, false) with 0 <=s n and x = n
+                (assert (forall ((x (_ BitVec 32)) (n (_ BitVec 32)) (x1 (_ BitVec 32)) (n1 (_ BitVec 32)))
+                    (=> (and (State false false x n) (bvsle #x00000000 n1) (= x1 n1))
+                        (State true false x1 n1))))
+                ; Loop step decrements x while x >s 0
+                (assert (forall ((x (_ BitVec 32)) (n (_ BitVec 32)))
+                    (=> (and (State true false x n) (bvslt #x00000000 x))
+                        (State true false (bvsub x #x00000001) n))))
+                ; Bad transition if x <s 0 in loop mode -> error sink PC=(true, true)
+                (assert (forall ((x (_ BitVec 32)) (n (_ BitVec 32)) (x1 (_ BitVec 32)) (n1 (_ BitVec 32)))
+                    (=> (and (State true false x n) (bvslt x #x00000000))
+                        (State true true x1 n1))))
+                ; Error sink self-loop leaves BV registers unconstrained
+                (assert (forall ((x (_ BitVec 32)) (n (_ BitVec 32)) (x1 (_ BitVec 32)) (n1 (_ BitVec 32)))
+                    (=> (State true true x n) (State true true x1 n1))))
+                (assert (forall ((x (_ BitVec 32)) (n (_ BitVec 32)))
+                    (=> (State true true x n) false)))
+            )", ok, err);
+            CHECK_MSG(ok, err);
+            BitIc3Result r_pc = ChcBitIc3::solve(prob_pc);
+            CHECK_MSG(r_pc.status == LBool::SAT, "4c pc-mode expected sat, got " + r_pc.reason_unknown);
+            CHECK(r_pc.word_lemmas_learned > 0);
+            CHECK_MSG(ChcVerifier::verify_solution(prob_pc, r_pc.solution, verr), verr);
+
+            // 4c-vi. Relational 2-bit / word equality invariant (x == y) + compact reconstruction
+            Theory th_eq;
+            th_eq.set_logic(Logics::all_logic());
+            ChcProblem prob_eq = parse_horn_script(th_eq, R"(
+                (set-logic HORN)
+                (declare-fun E ((_ BitVec 16) (_ BitVec 16)) Bool)
+                (assert (forall ((a (_ BitVec 16))) (E a a)))
+                (assert (forall ((x (_ BitVec 16)) (y (_ BitVec 16)) (d (_ BitVec 16)))
+                    (=> (E x y) (E (bvadd x d) (bvadd y d)))))
+                (assert (forall ((x (_ BitVec 16)) (y (_ BitVec 16)))
+                    (=> (and (E x y) (not (= x y))) false)))
+            )", ok, err);
+            CHECK_MSG(ok, err);
+            BitIc3Result r_eq = ChcBitIc3::solve(prob_eq);
+            CHECK_MSG(r_eq.status == LBool::SAT, "4c word-eq expected sat, got " + r_eq.reason_unknown);
+            CHECK_MSG(ChcVerifier::verify_solution(prob_eq, r_eq.solution, verr), verr);
+        }
 
         // 4d. Global uninterpreted constant rejected cleanly
         ChcProblem prob_bg = parse_horn_script(th, R"(
