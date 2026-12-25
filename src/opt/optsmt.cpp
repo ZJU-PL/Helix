@@ -453,10 +453,85 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
     OptSmtResult res;
     Theory& th = s.theory();
     Sort* real_s = th.real_sort();
+    Sort* int_s = th.int_sort();
 
     static uint64_t aux_ctr = 0;
     std::string nm = "@opt_r_" + std::to_string(aux_ctr++);
     Term* obj_var = th.term(th.get_or_create_fresh_aux_fun(nm, {}, real_s));
+
+    auto capture_cur_int_vals = [&]() -> std::vector<std::pair<Term*, BigInt>> {
+        std::vector<std::pair<Term*, BigInt>> vals;
+        if (!s.has_simplex_model()) return vals;
+        for (LinVar* v : s.linar()->vars()) {
+            if (v->is_slack || !v->is_int || !v->term) continue;
+            Rational rv = s.linar()->get_var_value(v);
+            if (!rv.is_integral()) return {};
+            vals.emplace_back(v->term, rv.numerator());
+        }
+        return vals;
+    };
+
+    enum class SliceStatus : uint8_t { FAILED = 0, OPTIMAL = 1, UNBOUNDED = 2 };
+    auto optimize_on_fixed_int_slice = [&](const std::vector<std::pair<Term*, BigInt>>& int_vals,
+                                           OptValue& best_bound) -> SliceStatus {
+        if (int_vals.empty() || !pure_linear_safe) return SliceStatus::FAILED;
+        ScopedPop slice_sc(s);
+        for (const auto& [t, iv] : int_vals) {
+            s.assert_term(th.mk_eq(t, th.numeral(iv, int_s)));
+        }
+        if (s.check_sat() != LBool::SAT || !s.has_simplex_model()) return SliceStatus::FAILED;
+        LinVar* slv = s.linar()->find_base_var(obj_var);
+        if (!slv) return SliceStatus::FAILED;
+        auto opt_r = s.linar()->optimize_var_max(slv);
+        if (opt_r.status == LinArSolve::OptResult::UNBOUNDED) {
+            return SliceStatus::UNBOUNDED;
+        }
+        if (opt_r.status != LinArSolve::OptResult::OPTIMAL) return SliceStatus::FAILED;
+        s.invalidate_model();
+        if (s.linar()->has_fractional_or_eps_int_var()) return SliceStatus::FAILED;
+
+        Rational rval = opt_r.value.real();
+        int8_t eps = opt_r.value.eps().is_negative() ? -1 : 0;
+        OptValue cand = OptValue::from_rational(rval, eps);
+        bool violated_diseq = s.linar()->has_violated_active_diseq();
+        if (eps == 0 && !violated_diseq) {
+            if (cand > best_bound) {
+                best_bound = cand;
+                save_model(s, res);
+            }
+            return SliceStatus::OPTIMAL;
+        }
+        if (eps < 0) {
+            if (cand > best_bound) {
+                best_bound = cand;
+                if (!violated_diseq) {
+                    save_model(s, res);
+                }
+            }
+            return SliceStatus::OPTIMAL;
+        }
+        // eps == 0 with a violated real disequality on this fixed-Int slice: verify attainability.
+        s.push(1);
+        s.assert_term(th.mk_eq(obj_var, th.constant(rval, real_s)));
+        LBool eqr = s.check_sat();
+        if (eqr == LBool::SAT) {
+            if (cand > best_bound) {
+                best_bound = cand;
+                save_model(s, res);
+            }
+            s.pop(1);
+            return SliceStatus::OPTIMAL;
+        }
+        s.pop(1);
+        if (eqr == LBool::UNSAT) {
+            OptValue open_c = OptValue::from_rational(rval, -1);
+            if (open_c > best_bound) {
+                best_bound = open_c;
+            }
+            return SliceStatus::OPTIMAL;
+        }
+        return SliceStatus::FAILED;
+    };
 
     {
         ScopedPop sc(s);
@@ -483,6 +558,9 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
         }
         save_model(s, res);
         OptValue best_bound = OptValue::from_rational(best_model_val, 0);
+        bool has_proven_upper = false;
+        Rational proven_upper = Rational::zero();
+        bool saw_mixed_lira = false;
 
         // Fast exact path: Simplex-in-the-loop across Boolean branches (handles strict bounds,
         // disequalities, and unbounded rays with zero bisection error!).
@@ -497,6 +575,7 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
                     }
                 };
                 bool solved_exact = false;
+                auto cur_int_vals = capture_cur_int_vals();
                 while (true) {
                     LinVar* cur_lv = s.linar()->find_base_var(obj_var);
                     if (!cur_lv) break;
@@ -515,23 +594,69 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
                     Rational rval = opt_r.value.real();
                     int8_t eps = opt_r.value.eps().is_negative() ? -1 : 0;
                     OptValue cand = OptValue::from_rational(rval, eps);
-                    bool has_diseq = s.linar()->has_active_diseqs();
 
-                    if (eps == 0 && !has_diseq) {
+                    // Mixed QF_LIRA guard: Simplex LP relaxation may assign fractional values
+                    // to Int variables or move Int variables onto a forbidden `distinct`
+                    // hyperplane (which cannot be avoided by infinitesimal real perturbation).
+                    // Never treat such an LP vertex as an attained/open optimum or build a
+                    // model from it; jump on the current fixed-Int slice and use `cand` purely
+                    // as a sound LP upper bound on this branch.
+                    const bool violated_diseq = s.linar()->has_violated_active_diseq();
+                    if (s.linar()->has_fractional_or_eps_int_var() ||
+                        (s.linar()->has_int_vars() && violated_diseq)) {
+                        saw_mixed_lira = true;
+                        SliceStatus sst = optimize_on_fixed_int_slice(cur_int_vals, best_bound);
+                        if (sst == SliceStatus::UNBOUNDED) {
+                            pop_all();
+                            res.status = LBool::SAT;
+                            res.lower = OptValue::pos_inf();
+                            res.upper = OptValue::pos_inf();
+                            return res;
+                        }
+                        // Check whether any other Boolean branch beats this branch's LP bound.
+                        s.push(1);
+                        ++pushed;
+                        s.assert_term(mk_cmp(th,
+                                             cand.eps_coeff < 0 ? smtlib::GEQ : smtlib::GT,
+                                             obj_var,
+                                             th.constant(cand.finite, real_s)));
+                        LBool next_r = s.check_sat();
+                        if (next_r == LBool::SAT) {
+                            Rational mv = cand.finite;
+                            if (term_to_rational(eval_term(s, obj), mv)) {
+                                OptValue mc = OptValue::from_rational(mv, 0);
+                                if (mc > best_bound) {
+                                    best_bound = mc;
+                                    save_model(s, res);
+                                }
+                            }
+                            cur_int_vals = capture_cur_int_vals();
+                            continue;
+                        }
+                        pop_all();
+                        if (next_r == LBool::UNSAT) {
+                            has_proven_upper = true;
+                            proven_upper = cand.finite;
+                        }
+                        break;
+                    }
+
+                    if (eps == 0 && !violated_diseq) {
                         // Attained exact optimum on this Boolean branch!
                         if (cand > best_bound) {
                             best_bound = cand;
                             save_model(s, res);
                         }
                     } else if (eps < 0) {
-                        // Open supremum r - eps; witness model from check_sat() stays strictly < r.
+                        // Open supremum r - eps; only capture model if no active diseq is hit.
                         if (cand > best_bound) {
                             best_bound = cand;
-                            // Capture valid model strictly below r (already verified by check_sat).
-                            save_model(s, res);
+                            if (!violated_diseq) {
+                                save_model(s, res);
+                            }
                         }
                     } else {
-                        // eps == 0 with active disequalities: verify whether obj == r is truly attainable!
+                        // eps == 0 with a violated real disequality (pure LRA): verify attainability!
                         s.push(1);
                         s.assert_term(th.mk_eq(obj_var, th.constant(rval, real_s)));
                         LBool eqr = s.check_sat();
@@ -577,7 +702,15 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
                         return res;
                     }
                     // Save witness model from the newly discovered strictly better branch.
-                    save_model(s, res);
+                    Rational mv = cand.finite;
+                    if (term_to_rational(eval_term(s, obj), mv)) {
+                        OptValue mc = OptValue::from_rational(mv, 0);
+                        if (mc > best_bound) {
+                            best_bound = mc;
+                            save_model(s, res);
+                        }
+                    }
+                    cur_int_vals = capture_cur_int_vals();
                 }
                 pop_all();
                 if (solved_exact) {
@@ -589,10 +722,174 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
             }
         }
 
+        // Exact mixed-LIRA refinement (fixed-Int slice jumps + LP-bounded binary search).
+        // Solves both attained rationals and strict open suprema (r - eps) exactly without
+        // bisection stalls on fractional Int relaxations.
+        if (saw_mixed_lira && pure_linear_safe) {
+            auto probe_strictly_better = [&]() -> LBool {
+                s.push(1);
+                s.assert_term(mk_cmp(th,
+                                     best_bound.eps_coeff < 0 ? smtlib::GEQ : smtlib::GT,
+                                     obj_var,
+                                     th.constant(best_bound.finite, real_s)));
+                LBool pr = s.check_sat();
+                if (pr == LBool::SAT) {
+                    Rational mv = best_bound.finite;
+                    if (term_to_rational(eval_term(s, obj), mv)) {
+                        OptValue mc = OptValue::from_rational(mv, 0);
+                        if (mc > best_bound) {
+                            best_bound = mc;
+                            save_model(s, res);
+                        }
+                    }
+                    auto ivs = capture_cur_int_vals();
+                    s.pop(1);
+                    SliceStatus sst = optimize_on_fixed_int_slice(ivs, best_bound);
+                    if (sst == SliceStatus::UNBOUNDED) {
+                        res.status = LBool::SAT;
+                        res.lower = OptValue::pos_inf();
+                        res.upper = OptValue::pos_inf();
+                        return LBool::SAT; // signaled via res.upper.is_pos_inf()
+                    }
+                    return LBool::SAT;
+                }
+                s.pop(1);
+                return pr;
+            };
+
+            // Phase 1: direct slice jumps (closes small/medium mixed-LIRA in 1-6 calls).
+            for (uint32_t j = 0; j < 8; ++j) {
+                LBool pr = probe_strictly_better();
+                if (res.upper.is_pos_inf() && res.status == LBool::SAT) return res;
+                if (pr == LBool::UNSAT) {
+                    res.status = LBool::SAT;
+                    res.lower = best_bound;
+                    res.upper = best_bound;
+                    return res;
+                }
+                if (pr != LBool::SAT) {
+                    res.status = LBool::UNKNOWN;
+                    res.lower = best_bound;
+                    res.upper = has_proven_upper ? OptValue::from_rational(proven_upper) : OptValue::pos_inf();
+                    res.reason_unknown = opt_reason_str(s.reason_unknown());
+                    return res;
+                }
+            }
+
+            // Phase 2: geometric climb (if no LP upper bound yet) + binary search with slice jumps.
+            Rational hi = proven_upper;
+            bool has_hi = has_proven_upper;
+            Rational step = Rational::one();
+            for (uint32_t i = 0; i < cfg.bisect_rounds && !has_hi; ++i) {
+                Rational target = best_bound.finite.add(step);
+                s.push(1);
+                s.assert_term(mk_cmp(th, smtlib::GEQ, obj_var, th.constant(target, real_s)));
+                LBool mr = s.check_sat();
+                if (mr == LBool::SAT) {
+                    Rational mv = target;
+                    if (term_to_rational(eval_term(s, obj), mv)) {
+                        OptValue mc = OptValue::from_rational(mv, 0);
+                        if (mc > best_bound) {
+                            best_bound = mc;
+                            save_model(s, res);
+                        }
+                    }
+                    auto ivs = capture_cur_int_vals();
+                    if (s.has_simplex_model()) {
+                        if (LinVar* lv = s.linar()->find_base_var(obj_var)) {
+                            auto opt_r = s.linar()->optimize_var_max(lv);
+                            if (opt_r.status == LinArSolve::OptResult::UNBOUNDED) {
+                                s.pop(1);
+                                res.status = LBool::SAT;
+                                res.lower = OptValue::pos_inf();
+                                res.upper = OptValue::pos_inf();
+                                return res;
+                            }
+                            s.invalidate_model();
+                        }
+                    }
+                    s.pop(1);
+                    if (optimize_on_fixed_int_slice(ivs, best_bound) == SliceStatus::UNBOUNDED) {
+                        res.status = LBool::SAT;
+                        res.lower = OptValue::pos_inf();
+                        res.upper = OptValue::pos_inf();
+                        return res;
+                    }
+                    step = step.mul(Rational::two());
+                } else if (mr == LBool::UNSAT) {
+                    has_hi = true;
+                    hi = target;
+                    s.pop(1);
+                } else {
+                    s.pop(1);
+                    break;
+                }
+            }
+
+            if (has_hi) {
+                for (uint32_t i = 0; i < cfg.bisect_rounds && best_bound.finite < hi; ++i) {
+                    if (hi.sub(best_bound.finite) <= Rational::one()) {
+                        LBool pr = probe_strictly_better();
+                        if (res.upper.is_pos_inf() && res.status == LBool::SAT) return res;
+                        if (pr == LBool::UNSAT) {
+                            res.status = LBool::SAT;
+                            res.lower = best_bound;
+                            res.upper = best_bound;
+                            return res;
+                        }
+                        if (pr != LBool::SAT) break;
+                        continue;
+                    }
+                    Rational mid = best_bound.finite.add(hi).mul(Rational::value_of(1, 2));
+                    s.push(1);
+                    s.assert_term(mk_cmp(th, smtlib::GEQ, obj_var, th.constant(mid, real_s)));
+                    LBool mr = s.check_sat();
+                    if (mr == LBool::SAT) {
+                        Rational mv = mid;
+                        if (term_to_rational(eval_term(s, obj), mv)) {
+                            OptValue mc = OptValue::from_rational(mv, 0);
+                            if (mc > best_bound) {
+                                best_bound = mc;
+                                save_model(s, res);
+                            }
+                        }
+                        auto ivs = capture_cur_int_vals();
+                        s.pop(1);
+                        if (optimize_on_fixed_int_slice(ivs, best_bound) == SliceStatus::UNBOUNDED) {
+                            res.status = LBool::SAT;
+                            res.lower = OptValue::pos_inf();
+                            res.upper = OptValue::pos_inf();
+                            return res;
+                        }
+                    } else if (mr == LBool::UNSAT) {
+                        hi = mid;
+                        s.pop(1);
+                    } else {
+                        s.pop(1);
+                        break;
+                    }
+                }
+                // Final exact closure check at best_bound.
+                LBool pr = probe_strictly_better();
+                if (res.upper.is_pos_inf() && res.status == LBool::SAT) return res;
+                if (pr == LBool::UNSAT) {
+                    res.status = LBool::SAT;
+                    res.lower = best_bound;
+                    res.upper = best_bound;
+                    return res;
+                }
+            }
+            res.status = LBool::UNKNOWN;
+            res.lower = best_bound;
+            res.upper = has_hi ? OptValue::from_rational(hi) : OptValue::pos_inf();
+            res.reason_unknown = "mixed LIRA objective refinement limit reached";
+            return res;
+        }
+
         // Fallback (nonlinear / mixed theory): geometric climbing + bounded bisection.
         Rational lo = best_bound.finite;
-        bool has_upper = false;
-        Rational hi = Rational::zero();
+        bool has_upper = has_proven_upper;
+        Rational hi = proven_upper;
         Rational step = Rational::one();
         for (uint32_t i = 0; i < cfg.bisect_rounds && !has_upper; ++i) {
             Rational target = lo.add(step);
@@ -713,6 +1010,11 @@ OptSmtResult optimize_objective(HelixSolver& s,
             } else {
                 s.assert_term(th.mk_eq(obj, th.constant(opt_v.finite, rs)));
             }
+        } else if (opt_v.has_eps()) {
+            // A later lexicographic objective cannot be optimized soundly by fixing an
+            // earlier objective to an unattainable open bound (r +- eps).
+            raw.status = LBool::UNKNOWN;
+            raw.reason_unknown = "later lexicographic objectives after an unattained open optimum are not supported";
         }
     }
     return raw;
@@ -853,11 +1155,13 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
             }
             if (opt_r.status == LinArSolve::OptResult::OPTIMAL) {
                 s.invalidate_model();
-                if (it.is_real) {
+                const bool violated_diseq = s.linar()->has_violated_active_diseq();
+                if (it.is_real && !s.linar()->has_fractional_or_eps_int_var() &&
+                    !(s.linar()->has_int_vars() && violated_diseq)) {
                     Rational rval = opt_r.value.real();
                     int8_t eps = opt_r.value.eps().is_negative() ? -1 : 0;
                     OptValue cand = OptValue::from_rational(rval, eps);
-                    if (eps == 0 && s.linar()->has_active_diseqs()) {
+                    if (eps == 0 && violated_diseq) {
                         s.push(1);
                         s.assert_term(th.mk_eq(it.proxy_var, th.constant(rval, th.real_sort())));
                         LBool eqr = s.check_sat();
@@ -878,7 +1182,7 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
                     }
                     if (cand > it.best) {
                         it.best = cand;
-                        if (eps == 0) capture_out_model();
+                        if (eps == 0 && !violated_diseq) capture_out_model();
                     }
                 }
             }
@@ -967,10 +1271,11 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
                 if (items[i].best == prev) ++items[i].stagnant_steps;
             }
             if (improved_any) capture_out_model();
+            const bool has_int_vars = s.has_simplex_model() && s.linar()->has_int_vars();
             for (size_t i : unclosed) {
                 OptValue prev = items[i].best;
                 probe_simplex_on_branch(i);
-                if (!items[i].closed && items[i].best == prev && items[i].is_int) {
+                if (!items[i].closed && items[i].best == prev && (items[i].is_int || has_int_vars)) {
                     ++items[i].stagnant_steps;
                 }
             }

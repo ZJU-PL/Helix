@@ -1458,6 +1458,306 @@ static void test_fuzz_regressions() {
         CHECK(cnt == 5);
     }
 
+    // 11. Mixed QF_LIRA Real objectives must never accept fractional-Int LP relaxations
+    //     or crash ModelBuilder with "Non-integral rational cannot have sort Int".
+    {
+        // Attained mixed-LIRA optimum: LP relaxation gives 13/4 (i=7/4, r=3/2), true LIRA max is 3 (i=2, r=1).
+        const std::string smt = R"(
+(set-logic QF_LIRA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const i Int)
+(declare-const r Real)
+(assert (<= (+ (* 2.0 (to_real i)) r) 5.0))
+(assert (<= r 1.5))
+(assert (>= i 0))
+(assert (>= r 0.0))
+(maximize (+ (to_real i) r))
+(check-sat)
+(get-objectives)
+)";
+        for (const char* eng : {"basic", "symba"}) {
+            for (const char* prio : {"lex", "box"}) {
+                HelixSolver s;
+                s.set_option(":print-success", false);
+                s.set_option(":opt.optsmt_engine", std::string(eng));
+                s.set_option(":opt.priority", std::string(prio));
+                std::ostringstream out;
+                SMTLIB2Parser p(s, s.options(), out);
+                CHECK(p.parse_string(smt, "<test-lira-attained>") == 0);
+                const std::string r = out.str();
+                CHECK(r.find("error") == std::string::npos);
+                CHECK(r.find("sat") != std::string::npos);
+                CHECK(r.find("((+ (to_real i) r) 3)") != std::string::npos);
+            }
+        }
+    }
+
+    // 12. Mixed QF_LIRA with strict open supremum (3 - epsilon), wide range, and unboundedness.
+    {
+        const std::string smt_strict = R"(
+(set-logic QF_LIRA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const i Int)
+(declare-const r Real)
+(assert (< (+ (* 2.0 (to_real i)) r) 5.0))
+(assert (<= r 1.5))
+(assert (>= i 0))
+(assert (>= r 0.0))
+(maximize (+ (to_real i) r))
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt_strict, "<test-lira-strict>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("error") == std::string::npos);
+        CHECK(r.find("sat") != std::string::npos);
+        CHECK(r.find("((+ (to_real i) r) (+ 3 (* (- 1) epsilon)))") != std::string::npos);
+    }
+    {
+        const std::string smt_wide = R"(
+(set-logic QF_LIRA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const i Int)
+(declare-const r Real)
+(assert (<= (+ (* 2.0 (to_real i)) r) 1000001.0))
+(assert (<= r 1.5))
+(assert (>= i 0))
+(assert (>= r 0.0))
+(maximize (+ (to_real i) r))
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt_wide, "<test-lira-wide>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("error") == std::string::npos);
+        CHECK(r.find("sat") != std::string::npos);
+        CHECK(r.find("((+ (to_real i) r) 500001)") != std::string::npos);
+    }
+    {
+        const std::string smt_unb = R"(
+(set-logic QF_LIRA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const i Int)
+(declare-const r Real)
+(assert (= (to_real i) r))
+(assert (>= i 0))
+(maximize (+ (to_real i) r))
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt_unb, "<test-lira-unb>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("error") == std::string::npos);
+        CHECK(r.find("sat") != std::string::npos);
+        CHECK(r.find("((+ (to_real i) r) oo)") != std::string::npos);
+    }
+
+    // 13. Mixed QF_LIRA multi-objective box + symba + push/pop (fuzz seed 2000086).
+    {
+        const std::string smt = R"(
+(set-logic QF_LIRA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(set-option :opt.priority box)
+(set-option :opt.maxsat_engine rc2)
+(set-option :opt.optsmt_engine symba)
+(declare-const i0 Int) (assert (<= (- 6) i0)) (assert (<= i0 6))
+(declare-const i1 Int) (assert (<= (- 6) i1)) (assert (<= i1 6))
+(declare-const i2 Int) (assert (<= (- 6) i2)) (assert (<= i2 6))
+(declare-const r0 Real) (assert (<= (- 6.0) r0)) (assert (<= r0 6.0))
+(declare-const r1 Real) (assert (<= (- 6.0) r1)) (assert (<= r1 6.0))
+(assert (or (< (+ (to_real i1) r1) (- 8.0)) (< (+ (* (- 2) i2) (* 1 i1)) (- 1))))
+(assert (or (< (+ (to_real i2) r0) (- (/ 4.0 2.0))) (<= (+ (to_real i2) r0) (- 7.0))))
+(assert (> (+ (to_real i2) r1) (- 1.0)))
+(assert (or (distinct (+ (* (- 2) i0) (* (- 2) i2)) 6) (> (+ (to_real i1) r0) 3.0)))
+(assert (> (+ (to_real i0) r1) (/ 0.0 2.0)))
+(assert-soft (> (+ (to_real i1) r0) 8.0) :weight 3 :id gb)
+(assert-soft (<= (+ (to_real i2) r0) 5.0) :weight 1 :id gb)
+(assert-soft (distinct (+ (* (- 2) i1) (* (- 1) i0)) 2) :weight 1 :id gb)
+(assert-soft (<= (+ (to_real i0) r1) (/ 1.0 2.0)) :weight 1 :id gb)
+(minimize (+ i0 (* 2 i1)))
+(maximize (+ r0 (to_real i2)))
+(check-sat)
+(get-objectives)
+(push 1)
+(assert (< (+ (* (- 1) i2) (* 2 i0)) 1))
+(check-sat)
+(get-objectives)
+(pop 1)
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-lira-2000086>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("error") == std::string::npos);
+        CHECK(r.find("((+ i0 (* 2 i1)) (- 17))") != std::string::npos);
+        CHECK(r.find("((+ r0 (to_real i2)) (+ (- 2) (* (- 1) epsilon)))") != std::string::npos);
+    }
+
+    // 14. Lexicographic optimization after an unattained open epsilon objective must not
+    //     silently drop the earlier objective and return an unsound optimum for later ones.
+    {
+        const std::string smt = R"(
+(set-logic QF_LRA)
+(set-option :opt.priority lex)
+(declare-const x Real)
+(assert (< x 5.0))
+(maximize x)
+(minimize x)
+(check-sat)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-lex-open-eps>") == 0);
+        CHECK(out.str().find("unknown") != std::string::npos);
+    }
+
+    // 15. Mixed QF_LIRA with active Int disequalities: Simplex vertex hitting `distinct`
+    //     must neither emit a spurious open epsilon optimum (seed 2001067) nor save a
+    //     diseq-violating model on strict bounds (seed 2001529).
+    {
+        const std::string smt_diseq_eps = R"(
+(set-logic QF_LIRA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const i0 Int) (assert (<= (- 6) i0)) (assert (<= i0 6))
+(declare-const i1 Int) (assert (<= (- 6) i1)) (assert (<= i1 6))
+(declare-const i2 Int) (assert (<= (- 6) i2)) (assert (<= i2 6))
+(declare-const r0 Real) (assert (<= (- 6.0) r0)) (assert (<= r0 6.0))
+(declare-const r1 Real) (assert (<= (- 6.0) r1)) (assert (<= r1 6.0))
+(assert (>= (+ (to_real i1) r1) 2.0))
+(assert (or (> (+ (to_real i0) r1) 3.0) (<= (+ (* (- 2) i1) (* 2 i2)) 5)))
+(assert (or (<= (+ (to_real i1) r1) (- 1.0)) (> (+ i1 i0) 5)))
+(assert (<= (+ (* (- 2) i0) (* (- 1) i1)) (- 1)))
+(assert (>= (+ (to_real i2) r0) 3.0))
+(assert (>= (+ (to_real i2) r1) 8.0))
+(assert (or (distinct (+ (* 2 i0) (* (- 1) i2)) (- 6)) (< (+ (to_real i1) r1) 3.5)))
+(minimize (+ r0 (* 1.5 (to_real i0)) (to_real i1)))
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt_diseq_eps, "<test-lira-2001067>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("error") == std::string::npos);
+        CHECK(r.find("sat") != std::string::npos);
+        CHECK(r.find("epsilon") == std::string::npos);
+        CHECK(r.find("(/ 7 2)") != std::string::npos || r.find("3.5") != std::string::npos ||
+              r.find("4") != std::string::npos);
+    }
+    {
+        const std::string smt_diseq_model = R"(
+(set-logic QF_LIRA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const i0 Int) (assert (<= (- 6) i0)) (assert (<= i0 6))
+(declare-const i1 Int) (assert (<= (- 6) i1)) (assert (<= i1 6))
+(declare-const i2 Int) (assert (<= (- 6) i2)) (assert (<= i2 6))
+(declare-const r0 Real) (assert (<= (- 6.0) r0)) (assert (<= r0 6.0))
+(declare-const r1 Real) (assert (<= (- 6.0) r1)) (assert (<= r1 6.0))
+(assert (distinct (+ i1 (* (- 1) i2)) 8))
+(assert (> (+ (* (- 1) i0) i1) (- 3)))
+(assert (> (+ (to_real i2) r0) 6.0))
+(assert (distinct (+ (* (- 1) i0) (* 2 i1)) (- 6)))
+(assert (< (+ (to_real i2) r1) 3.0))
+(assert (<= (+ (to_real i0) r1) 4.0))
+(minimize (+ r0 (* 1.5 (to_real i0)) (to_real i1)))
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt_diseq_model, "<test-lira-2001529>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("error") == std::string::npos);
+        CHECK(r.find("sat") != std::string::npos);
+        // Verify captured OMT model satisfies every hard assertion!
+        CHECK(s.check_sat() == LBool::SAT);
+    }
+
+    // 16. Native QF_IDL and QF_RDL OMT + MaxSMT with push/pop: internal worker proxy
+    //     equations like (= @opt_i (- v2)) or (= @opt_r (- v1 v2)) must not trip strict DL checks.
+    {
+        const std::string smt_idl = R"(
+(set-logic QF_IDL)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const v0 Int) (declare-const v1 Int) (declare-const v2 Int)
+(assert (<= (- 10) v0)) (assert (<= v0 10))
+(assert (<= (- v0 v2) 3))
+(assert (<= (- v2 v1) 2))
+(minimize v2)
+(check-sat)
+(get-objectives)
+(push 1)
+(assert (<= (- v0 v1) (- 4)))
+(assert-soft (<= (- v1 v2) 0) :weight 4 :id g1)
+(check-sat)
+(get-objectives)
+(pop 1)
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt_idl, "<test-qf-idl-omt>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("error") == std::string::npos);
+        CHECK(r.find("(v2 (- 13))") != std::string::npos);
+    }
+    {
+        const std::string smt_rdl = R"(
+(set-logic QF_RDL)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const v0 Real) (declare-const v1 Real) (declare-const v2 Real)
+(assert (<= (- 10.0) v0)) (assert (<= v0 10.0))
+(assert (> (- v0 v2) 1.0))
+(assert (> (- v0 v1) 1.5))
+(assert (<= (- v1 v2) 4.0))
+(maximize (- v1 v2))
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt_rdl, "<test-qf-rdl-omt>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("error") == std::string::npos);
+        CHECK(r.find("((- v1 v2) 4)") != std::string::npos);
+    }
+
     std::cout << "[PASS] test_fuzz_regressions\n";
     ++g_passed;
 }

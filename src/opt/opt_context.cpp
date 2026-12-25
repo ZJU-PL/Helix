@@ -760,6 +760,10 @@ OptContext::WorkerState& OptContext::ensure_worker(bool pure_linear_mode, bool h
     s->set_option(":produce-models", true);
     s->set_option(":produce-assertions", true);
     s->set_option(":produce-unsat-assumptions", true);
+    // User assertions were already validated against the declared logic; the internal
+    // worker synthesizes auxiliary proxy equations (e.g. (= @opt_i (- v1 v2))) and
+    // MaxSMT cost sums that must not be rejected under strict QF_IDL/QF_RDL checks.
+    s->set_option(":strict-logic-check", false);
     if (params_.timeout_ms > 0) s->set_option(":timeout", params_.timeout_ms);
     if (params_.rlimit > 0) s->set_option(":reproducible-resource-limit", params_.rlimit);
     if (params_.random_seed != 0) s->set_option(":random-seed", params_.random_seed);

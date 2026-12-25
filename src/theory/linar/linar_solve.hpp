@@ -180,7 +180,31 @@ public:
         return !suggested_lit_.is_null() || prop_head_ < prop_queue_.size();
     }
     bool has_non_integral_int_var();
+    bool has_int_vars() const noexcept {
+        for (const LinVar* v : vars_) {
+            if (v->is_int) return true;
+        }
+        return false;
+    }
+    bool has_fractional_or_eps_int_var() const noexcept {
+        for (const LinVar* v : vars_) {
+            if (v->is_int && (!v->value.eps().is_zero() || !v->value.real().is_integral())) {
+                return true;
+            }
+        }
+        return false;
+    }
     bool has_active_diseqs() const noexcept { return !active_diseqs_.empty(); }
+    bool has_violated_active_diseq() const noexcept {
+        for (Literal dlit : active_diseqs_) {
+            const auto* eq = static_cast<const LAEquality*>(dlit.get_atom());
+            const LinVar* v = eq->var();
+            if (v->value.eps().is_zero() && v->value.real() == eq->value()) {
+                return true;
+            }
+        }
+        return false;
+    }
     LinVar* find_base_var(Term* t) const {
         auto it = base_var_map_.find(t);
         return it == base_var_map_.end() ? nullptr : it->second;
