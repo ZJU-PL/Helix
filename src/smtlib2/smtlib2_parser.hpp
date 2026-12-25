@@ -33,6 +33,7 @@ public:
     // When true, query/check commands (check-sat, check-sat-assuming, get-model, etc.)
     // are parsed for syntax validity and ignored without invoking solving (Z3 from_string parity).
     void set_ignore_check(bool v) noexcept { ignore_check_ = v; }
+    bool had_error() const noexcept { return had_error_; }
 
     // Optional set of datatype names pre-seeded from a caller's Theory (e.g. Optimize::from_string).
     // Re-declaring one of these names with an identical definition is accepted once per script.

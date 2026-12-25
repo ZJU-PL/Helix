@@ -139,13 +139,17 @@ bool import_fixedpoint_content(context* ctx,
     parser.set_ignore_check(true);
     parser.set_preseeded_datatypes(&preseeded_dts);
     int rc = parser.parse_string(content, "<fixedpoint-string>");
-    if (rc != 0) {
-        std::string err = sink.str();
-        while (!err.empty() && (err.back() == '\n' || err.back() == '\r')) err.pop_back();
-        ctx->set_error(HELIX_PARSER_ERROR, err.empty() ? "fixedpoint parse error" : err);
+    std::string sink_str = sink.str();
+    if (rc != 0 || parser.had_error() || sink_str.find("(error ") != std::string::npos) {
+        while (!sink_str.empty() && (sink_str.back() == '\n' || sink_str.back() == '\r')) {
+            sink_str.pop_back();
+        }
+        ctx->set_error(HELIX_PARSER_ERROR, sink_str.empty() ? "fixedpoint parse error" : sink_str);
         return false;
     }
 
+    // Re-enable :produce-assertions in case the script executed `(set-option :produce-assertions false)`.
+    tmp.set_option(":produce-assertions", true);
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> rec_ax_set(
         tmp.rec_fun_axioms().begin(), tmp.rec_fun_axioms().end());
     std::vector<Term*> extra_axioms;

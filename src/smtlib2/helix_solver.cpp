@@ -646,10 +646,19 @@ LBool HelixSolver::fp_query(Term* query_term) {
         }
     }
     if (query_term) {
-        std::vector<TermVariable*> fvs;
-        chc::collect_free_vars_ordered(query_term, fvs);
-        Term* q_clause = theory_.mk_implies(query_term, theory_.false_term());
-        if (!fvs.empty()) q_clause = theory_.forall(fvs, q_clause);
+        // Peel top-level existential quantifiers (alpha-freshening their bound vars) so both
+        // relational and relation-free existential queries lower to quantifier-free Horn query clauses.
+        Term* q_body = strip_annotations(query_term);
+        while (q_body && q_body->is_quantified() && q_body->as_quant()->is_exists()) {
+            auto* ex = q_body->as_quant();
+            std::unordered_map<TermVariable*, Term*> subst;
+            subst.reserve(ex->variables().size() * 2 + 1);
+            for (TermVariable* v : ex->variables()) {
+                subst[v] = theory_.create_fresh_term_variable(v->name(), v->sort());
+            }
+            q_body = strip_annotations(substitute_term(theory_, ex->subformula(), subst));
+        }
+        Term* q_clause = theory_.mk_implies(q_body, theory_.false_term());
         all_assertions.push_back(q_clause);
     }
 

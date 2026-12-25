@@ -713,7 +713,51 @@ static void test_native_fixedpoint_syntax() {
         CHECK(out.rfind("\nsat") == out.size() - 4);
     }
 
-    // 8. HORN polarity (sat=safe, unsat=unsafe) remains unchanged
+    // 8. Relation-free existential formula queries (both satisfiable/reachable and unsatisfiable)
+    {
+        std::string rel_free_sat = R"(
+            (declare-rel P (Int))
+            (declare-var x Int)
+            (rule (P 0))
+            (query (= x 0))
+        )";
+        CHECK(trim(run_smt2(rel_free_sat)) == "sat");
+
+        std::string rel_free_unsat = R"(
+            (declare-rel P (Int))
+            (declare-var x Int)
+            (rule (P 0))
+            (query (and (= x 0) (= x 1)))
+        )";
+        CHECK(trim(run_smt2(rel_free_unsat)) == "unsat");
+
+        std::string rel_free_nested_ex = R"(
+            (declare-rel P (Int))
+            (declare-var x Int)
+            (rule (P 0))
+            (query (exists ((y Int)) (and (= x 2) (= y (+ x 1)))))
+        )";
+        CHECK(trim(run_smt2(rel_free_nested_ex)) == "sat");
+    }
+
+    // 9. SMTLIB2Parser::had_error() tracks errors even under :continue-on-error true
+    {
+        SilentLogger log;
+        helix::OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        helix::HelixSolver hs(opts);
+        std::ostringstream out;
+        helix::SMTLIB2Parser parser(hs, opts, out);
+        parser.set_ignore_check(true);
+        int rc = parser.parse_string(
+            "(set-option :continue-on-error true)\n"
+            "(declare-rel P (Int))\n"
+            "(rule (P unknown_var))\n");
+        CHECK(rc == 0);
+        CHECK(parser.had_error());
+    }
+
+    // 10. HORN polarity (sat=safe, unsat=unsafe) remains unchanged
     {
         std::string horn_safe = R"(
             (set-logic HORN)
