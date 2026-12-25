@@ -1001,6 +1001,33 @@ void test_e1_karr_affine_preanalysis_and_export() {
         CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
     }
 
+    // 5. INT64_MIN boundary safety (no signed-overflow UB in std::abs / std::gcd; respects kMaxCoeff)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int Int) Bool)
+            (assert (P 0 (- 9223372036854775808)))
+            (assert (forall ((x Int) (y Int))
+                (=> (P x y) (P (+ x (- 9223372036854775808)) y))))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (P x y) (> y 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        // Must skip emitting INT64_MIN equality (> kMaxCoeff) and trigger zero UBSan errors
+        auto invs = KarrAffineAnalyzer::analyze(prob);
+        CHECK(invs.size() == 1 && invs[0].reachable);
+        CHECK(invs[0].equalities.empty());
+
+        auto li = LoopDetector::analyze(prob);
+        auto tpls = AbstractionBuilder::build(prob, li, invs);
+        CHECK(tpls.size() == 1);
+    }
+
     std::cout << "[PASS] test_e1_karr_affine_preanalysis_and_export\n";
     ++g_passed;
 }

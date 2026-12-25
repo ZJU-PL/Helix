@@ -325,7 +325,7 @@ Term* build_canonical_linear_expr(Theory& th,
     for (auto& [idx, n] : int_terms) {
         n = n / g;
         if (flip) n = -n;
-        if (!n.fits_i64() || std::abs(n.to_i64()) > max_abs_coeff) return nullptr;
+        if (!n.fits_i64_abs_safe() || std::abs(n.to_i64()) > max_abs_coeff) return nullptr;
     }
 
     Sort* target_sort = has_real ? th.real_sort() : th.int_sort();
@@ -408,11 +408,11 @@ bool build_affine_equality(Theory& th,
     for (auto& [idx, n] : int_lhs) {
         n = n / g;
         if (flip) n = -n;
-        if (!n.fits_i64() || std::abs(n.to_i64()) > kMaxCoeff) return false;
+        if (!n.fits_i64_abs_safe() || std::abs(n.to_i64()) > kMaxCoeff) return false;
     }
     int_rhs = int_rhs / g;
     if (flip) int_rhs = -int_rhs;
-    if (!int_rhs.fits_i64() || std::abs(int_rhs.to_i64()) > kMaxCoeff) return false;
+    if (!int_rhs.fits_i64_abs_safe() || std::abs(int_rhs.to_i64()) > kMaxCoeff) return false;
 
     Sort* target_sort = has_real ? th.real_sort() : th.int_sort();
     Sort* s2[2] = {target_sort, target_sort};
@@ -710,7 +710,7 @@ bool extract_div_cleared_affine(Term* t, SMTAffineTerm& out_aff, int64_t& out_sc
         }
         if (fn == smtlib::DIV && ps.size() == 2) {
             Rational kv;
-            if (is_const_rational_term(ps[1], kv) && kv.is_integral() && kv.numerator().fits_i64()) {
+            if (is_const_rational_term(ps[1], kv) && kv.is_integral() && kv.numerator().fits_i64_abs_safe()) {
                 int64_t k = std::abs(kv.numerator().to_i64());
                 if (k >= 2 && k <= 8) {
                     div_lcm = std::lcm(div_lcm, k);
@@ -2111,7 +2111,7 @@ std::vector<RelTemplates> AbstractionBuilder::build(
                     Term* dterm = th.term(th.get_function(smtlib::MINUS, i2), ha, ba);
                     SMTAffineTerm aff = SMTAffineTerm::from_term(dterm);
                     if (aff.is_constant() && aff.constant().is_integral() && !aff.constant().is_zero() &&
-                        aff.constant().numerator().fits_i64()) {
+                        aff.constant().numerator().fits_i64_abs_safe()) {
                         int64_t d = std::abs(aff.constant().numerator().to_i64());
                         step_gcd = found_step ? std::gcd(step_gcd, d) : d;
                         found_step = true;
@@ -2134,7 +2134,7 @@ std::vector<RelTemplates> AbstractionBuilder::build(
                                 Term* dt2 = th.term(th.get_function(smtlib::MINUS, i2), rhs, ba);
                                 SMTAffineTerm aff2 = SMTAffineTerm::from_term(dt2);
                                 if (aff2.is_constant() && aff2.constant().is_integral() &&
-                                    !aff2.constant().is_zero() && aff2.constant().numerator().fits_i64()) {
+                                    !aff2.constant().is_zero() && aff2.constant().numerator().fits_i64_abs_safe()) {
                                     int64_t d = std::abs(aff2.constant().numerator().to_i64());
                                     step_gcd = found_step ? std::gcd(step_gcd, d) : d;
                                     found_step = true;
