@@ -5668,7 +5668,8 @@ private:
             for (uint32_t m = k + 1; m < reach_levels_.size() && !is_timed_out(timeout_); ++m) {
                 if (m - 1 >= exact_levels_.size()) break;
                 ReachLevel& ml = *reach_levels_[m];
-                if (ml.lemma_set.count(c) || ml.lemmas.size() >= rcap) continue;
+                if (ml.lemma_set.count(c)) continue;
+                if (ml.lemmas.size() >= rcap) break;
                 sync_reach_step_solver(m);
                 ChcWorkerSolver& sw = *ml.step_solver;
                 sw.push(1);
@@ -5729,9 +5730,8 @@ private:
             } else {
                 for (uint32_t m = k + 1; m < exact_levels_.size() && !is_timed_out(timeout_); ++m) {
                     ExactLevel& ml = *exact_levels_[m];
-                    if (ml.lemma_set.count(c) || ml.lemmas.size() >= ecap) {
-                        continue;
-                    }
+                    if (ml.lemma_set.count(c)) continue;
+                    if (ml.lemmas.size() >= ecap) break;
                     sync_exact_comp_solver(m);
                     ChcWorkerSolver& cw = *ml.comp_solver;
                     cw.push(1);
@@ -6772,7 +6772,8 @@ private:
                 pdr_ = std::make_unique<BoundedPdrStrengthener>(
                     ts_, aux_inv_, timeout_, cfg_.sat_solver, 12u);
             }
-            pdr_->seed_frame_lemmas(std::min<uint32_t>(k + 1, 4u), reach_levels_[k]->lemmas);
+            const uint32_t max_seed_frame = (1u << k) - 1u; // U_k covers <= 2^k - 1 steps
+            pdr_->seed_frame_lemmas(max_seed_frame, reach_levels_[k]->lemmas);
             int64_t burst_ms = (k == 1) ? (large_ts_ ? 160 : 120) : (large_ts_ ? 240 : 160);
             uint32_t tdepth = (k == 1) ? 4u : 8u;
             PdrBurstResult pr = pdr_->run_burst(tdepth, burst_ms, /*max_blocks=*/48, false);

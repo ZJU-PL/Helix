@@ -55,7 +55,6 @@ struct TpaConfig {
     uint32_t max_refinements = 512;     // Cap total abstraction refinements
     uint32_t max_lemmas_per_level = 96; // Cap learned conjuncts per level
     uint32_t max_cex_steps = 4094;      // Max concrete CEX steps (within verifier node cap)
-    bool use_split_tpa = true;          // Split-TPA: unary reachability R_k + exact powers E_k
     bool inline_chains = true;          // Prune dead relations and inline acyclic helpers / linear chains
     bool use_karr_invariants = true;    // Seed Houdini-verified affine/interval invariants
     bool use_mbp = true;                // Generalize intermediate states via MBP
