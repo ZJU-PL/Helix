@@ -18,6 +18,9 @@ struct KindConfig {
     bool use_interval_bounds = true;
     bool use_simple_path = false;
     bool use_inductive_strengthening = true;
+    bool use_cti_strengthening = true; // Incremental CTI 1-step relative-induction lemmas (PD-KIND)
+    bool use_mbp_synthesis = true;     // MBP/QE-assisted k-step 1-inductive invariant synthesis
+    bool inline_chains = true;         // Prune dead relations and inline acyclic helpers / linear chains
     bool verify_solution = true;
     std::string sat_solver = "auto";
 };
@@ -50,8 +53,10 @@ public:
 struct TpaConfig {
     uint32_t max_level = 30;            // Covers transition depths up to 2^max_level
     uint32_t max_refinements = 512;     // Cap total abstraction refinements
-    uint32_t max_lemmas_per_level = 64; // Cap learned relational conjuncts per level
+    uint32_t max_lemmas_per_level = 96; // Cap learned conjuncts per level
     uint32_t max_cex_steps = 4094;      // Max concrete CEX steps (within verifier node cap)
+    bool use_split_tpa = true;          // Split-TPA: unary reachability R_k + exact powers E_k
+    bool inline_chains = true;          // Prune dead relations and inline acyclic helpers / linear chains
     bool use_karr_invariants = true;    // Seed Houdini-verified affine/interval invariants
     bool use_mbp = true;                // Generalize intermediate states via MBP
     bool verify_solution = true;        // Independently verify SAT/UNSAT via ChcVerifier
