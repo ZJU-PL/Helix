@@ -15,7 +15,9 @@ struct QuantArrayConfig {
     uint32_t max_quant_lemmas_per_rel = 64;
     uint32_t max_inst_per_quant = 32;
     bool use_quant_gen = true;
+    bool use_two_var_quant = true;
     bool use_range_widening = true;
+    bool use_incremental_solvers = true;
     bool verify_final = true;
     std::string sat_solver = "auto";
 };

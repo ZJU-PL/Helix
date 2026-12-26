@@ -672,8 +672,14 @@ bool project_lia_cube(Theory& th,
         }
 
         // Step 3: Cooper witness substitution preserving ALL inequalities and divisibilities mod delta.
+        // When only lower bounds (ubs.empty()) OR only upper bounds (lbs.empty()) exist, Cooper's
+        // +inf / -inf witness satisfies every bound automatically, leaving only mod-delta constraints!
         LinExpr witness;
-        if (!lbs.empty()) {
+        bool drop_bounds = lbs.empty() || ubs.empty();
+        if (drop_bounds) {
+            BigInt r = rat_mod_pos(yp0, delta);
+            witness.k = Rational::value_of(r);
+        } else {
             size_t best_i = 0;
             BigInt best_v = lbs[0].eval(eval_fn).numerator();
             for (size_t i = 1; i < lbs.size(); ++i) {
@@ -683,31 +689,20 @@ bool project_lia_cube(Theory& th,
             BigInt r = rat_mod_pos(yp0 - best_v, delta);
             witness = lbs[best_i];
             witness.k = witness.k.add(Rational::value_of(r));
-        } else if (!ubs.empty()) {
-            size_t best_i = 0;
-            BigInt best_v = ubs[0].eval(eval_fn).numerator();
-            for (size_t i = 1; i < ubs.size(); ++i) {
-                BigInt v = ubs[i].eval(eval_fn).numerator();
-                if (v < best_v) { best_v = v; best_i = i; }
-            }
-            BigInt r = rat_mod_pos(best_v - yp0, delta);
-            witness = ubs[best_i];
-            witness.k = witness.k.sub(Rational::value_of(r));
-        } else {
-            BigInt r = rat_mod_pos(yp0, delta);
-            witness.k = Rational::value_of(r);
         }
 
-        // Substitute y' := witness into all bounds and divisibilities.
-        for (const auto& lb : lbs) {
-            LinExpr diff = witness;
-            diff.add_scaled(lb, Rational::mone());
-            if (!diff.is_const()) next.push_back({LinearConstraint::GE, std::move(diff), BigInt(1)});
-        }
-        for (const auto& ub : ubs) {
-            LinExpr diff = ub;
-            diff.add_scaled(witness, Rational::mone());
-            if (!diff.is_const()) next.push_back({LinearConstraint::GE, std::move(diff), BigInt(1)});
+        // Substitute y' := witness into all bounds (when two-sided) and divisibilities.
+        if (!drop_bounds) {
+            for (const auto& lb : lbs) {
+                LinExpr diff = witness;
+                diff.add_scaled(lb, Rational::mone());
+                if (!diff.is_const()) next.push_back({LinearConstraint::GE, std::move(diff), BigInt(1)});
+            }
+            for (const auto& ub : ubs) {
+                LinExpr diff = ub;
+                diff.add_scaled(witness, Rational::mone());
+                if (!diff.is_const()) next.push_back({LinearConstraint::GE, std::move(diff), BigInt(1)});
+            }
         }
         for (const auto& [d, off] : pos_divs) {
             LinExpr sum = witness;
@@ -1367,9 +1362,16 @@ Term* simplify_mbp_term(Theory& th, Term* root) {
                         return folded;
                     }
                 }
-                if (nm == smtlib::BVNOT && ps.size() == 1 && ps[0]->is_application() &&
-                    ps[0]->as_app()->function()->name() == smtlib::BVNOT && ps[0]->as_app()->num_params() == 1) {
-                    return ps[0]->as_app()->param(0);
+                if (nm == smtlib::BVNOT && ps.size() == 1 && ps[0]->is_application()) {
+                    auto* sub = ps[0]->as_app();
+                    std::string_view snm = sub->function()->name();
+                    if (snm == smtlib::BVNOT && sub->num_params() == 1) {
+                        return sub->param(0);
+                    }
+                    if (snm == smtlib::CONCAT && sub->num_params() == 2) {
+                        return mk_bv_concat(th, mk_bv_un(th, smtlib::BVNOT, sub->param(0)),
+                                            mk_bv_un(th, smtlib::BVNOT, sub->param(1)));
+                    }
                 }
                 if (nm == smtlib::BVNEG && ps.size() == 1 && ps[0]->is_application() &&
                     ps[0]->as_app()->function()->name() == smtlib::BVNEG && ps[0]->as_app()->num_params() == 1) {
@@ -1383,10 +1385,100 @@ Term* simplify_mbp_term(Theory& th, Term* root) {
                     if (ps[1]->is_constant() && ps[1]->as_const()->is_bitvec() && ps[1]->as_const()->as_bigint().is_zero()) return ps[0];
                     if (ps[0] == ps[1]) return th.bitvec_const(BigInt(0), t->sort()->real_sort()->bitvec_width());
                 }
-                if (nm == smtlib::BVXOR && ps.size() == 2) {
-                    if (ps[0]->is_constant() && ps[0]->as_const()->is_bitvec() && ps[0]->as_const()->as_bigint().is_zero()) return ps[1];
-                    if (ps[1]->is_constant() && ps[1]->as_const()->is_bitvec() && ps[1]->as_const()->as_bigint().is_zero()) return ps[0];
-                    if (ps[0] == ps[1]) return th.bitvec_const(BigInt(0), t->sort()->real_sort()->bitvec_width());
+                if (nm == smtlib::BVMUL && ps.size() == 2) {
+                    uint32_t w = t->sort()->real_sort()->bitvec_width();
+                    if (ps[0]->is_constant() && ps[0]->as_const()->is_bitvec()) {
+                        const BigInt& c = ps[0]->as_const()->as_bigint();
+                        if (c.is_zero()) return th.bitvec_const(BigInt(0), w);
+                        if (c.is_one()) return ps[1];
+                    }
+                    if (ps[1]->is_constant() && ps[1]->as_const()->is_bitvec()) {
+                        const BigInt& c = ps[1]->as_const()->as_bigint();
+                        if (c.is_zero()) return th.bitvec_const(BigInt(0), w);
+                        if (c.is_one()) return ps[0];
+                    }
+                }
+                if ((nm == smtlib::BVAND || nm == smtlib::BVOR || nm == smtlib::BVXOR) && ps.size() == 2) {
+                    uint32_t w = t->sort()->real_sort()->bitvec_width();
+                    BigInt all1 = BigInt::pow2(w) - BigInt(1);
+                    if (ps[0] == ps[1]) {
+                        return (nm == smtlib::BVXOR) ? th.bitvec_const(BigInt(0), w) : ps[0];
+                    }
+                    for (int ci = 0; ci < 2; ++ci) {
+                        Term* ct = ps[ci];
+                        Term* ot = ps[1 - ci];
+                        if (!ct->is_constant() || !ct->as_const()->is_bitvec()) continue;
+                        const BigInt& c = ct->as_const()->as_bigint();
+                        if (nm == smtlib::BVAND) {
+                            if (c.is_zero()) return th.bitvec_const(BigInt(0), w);
+                            if (c == all1) return ot;
+                        } else if (nm == smtlib::BVOR) {
+                            if (c.is_zero()) return ot;
+                            if (c == all1) return th.bitvec_const(all1, w);
+                        } else {
+                            if (c.is_zero()) return ot;
+                            if (c == all1) return mk_bv_un(th, smtlib::BVNOT, ot);
+                        }
+                        if (ot->is_application() && ot->as_app()->function()->name() == smtlib::CONCAT &&
+                            ot->as_app()->num_params() == 2) {
+                            Term* a_hi = ot->as_app()->param(0);
+                            Term* b_lo = ot->as_app()->param(1);
+                            uint32_t w_hi = a_hi->sort()->real_sort()->bitvec_width();
+                            uint32_t w_lo = b_lo->sort()->real_sort()->bitvec_width();
+                            BigInt c_hi = (c >> w_lo) & (BigInt::pow2(w_hi) - BigInt(1));
+                            BigInt c_lo = c & (BigInt::pow2(w_lo) - BigInt(1));
+                            return mk_bv_concat(
+                                th,
+                                mk_bv_bin(th, nm, th.bitvec_const(c_hi, w_hi), a_hi),
+                                mk_bv_bin(th, nm, th.bitvec_const(c_lo, w_lo), b_lo));
+                        }
+                    }
+                }
+                if ((nm == smtlib::BVSHL || nm == smtlib::BVLSHR || nm == smtlib::BVASHR) && ps.size() == 2) {
+                    if (ps[1]->is_constant() && ps[1]->as_const()->is_bitvec()) {
+                        uint32_t w = t->sort()->real_sort()->bitvec_width();
+                        const BigInt& sh = ps[1]->as_const()->as_bigint();
+                        if (sh.is_zero()) return ps[0];
+                        if (sh >= BigInt(w) && (nm == smtlib::BVSHL || nm == smtlib::BVLSHR)) {
+                            return th.bitvec_const(BigInt(0), w);
+                        }
+                    }
+                }
+                if (ps.size() == 2 && t->sort()->is_bool_sort() && ps[0]->sort()->real_sort()->is_bitvec_sort()) {
+                    uint32_t w = ps[0]->sort()->real_sort()->bitvec_width();
+                    BigInt all1 = BigInt::pow2(w) - BigInt(1);
+                    BigInt min_s = BigInt::pow2(w - 1);
+                    BigInt max_s = min_s - BigInt(1);
+                    if (ps[0] == ps[1]) {
+                        if (nm == smtlib::BVULE || nm == smtlib::BVUGE ||
+                            nm == smtlib::BVSLE || nm == smtlib::BVSGE) return th.true_term();
+                        if (nm == smtlib::BVULT || nm == smtlib::BVUGT ||
+                            nm == smtlib::BVSLT || nm == smtlib::BVSGT) return th.false_term();
+                    }
+                    bool c0 = ps[0]->is_constant() && ps[0]->as_const()->is_bitvec();
+                    bool c1 = ps[1]->is_constant() && ps[1]->as_const()->is_bitvec();
+                    if (c0) {
+                        const BigInt& v0 = ps[0]->as_const()->as_bigint();
+                        if (nm == smtlib::BVULE && v0.is_zero()) return th.true_term();
+                        if (nm == smtlib::BVUGE && v0 == all1) return th.true_term();
+                        if (nm == smtlib::BVULT && v0 == all1) return th.false_term();
+                        if (nm == smtlib::BVUGT && v0.is_zero()) return th.false_term();
+                        if (nm == smtlib::BVSLE && v0 == min_s) return th.true_term();
+                        if (nm == smtlib::BVSGE && v0 == max_s) return th.true_term();
+                        if (nm == smtlib::BVSLT && v0 == max_s) return th.false_term();
+                        if (nm == smtlib::BVSGT && v0 == min_s) return th.false_term();
+                    }
+                    if (c1) {
+                        const BigInt& v1 = ps[1]->as_const()->as_bigint();
+                        if (nm == smtlib::BVULE && v1 == all1) return th.true_term();
+                        if (nm == smtlib::BVUGE && v1.is_zero()) return th.true_term();
+                        if (nm == smtlib::BVULT && v1.is_zero()) return th.false_term();
+                        if (nm == smtlib::BVUGT && v1 == all1) return th.false_term();
+                        if (nm == smtlib::BVSLE && v1 == max_s) return th.true_term();
+                        if (nm == smtlib::BVSGE && v1 == min_s) return th.true_term();
+                        if (nm == smtlib::BVSLT && v1 == min_s) return th.false_term();
+                        if (nm == smtlib::BVSGT && v1 == max_s) return th.false_term();
+                    }
                 }
                 if (nm == smtlib::EXTRACT && ps.size() == 1 && fn->indices().size() == 2) {
                     uint32_t hi = static_cast<uint32_t>(std::stoul(std::string(fn->indices()[0])));
@@ -1893,6 +1985,32 @@ bool decompose_dt_eqs(Theory& th,
                     }
                 }
             }
+            if (!l_ctor && !r_ctor && neg) {
+                // Shallow constructor-mismatch split for `(not (= v other))` when M(v) and M(other)
+                // have different top constructors, avoiding unnecessary subfield expansion.
+                Term* lv = meval.eval(lhs);
+                Term* rv = meval.eval(rhs);
+                if (lv && rv && lv->is_application() && rv->is_application() &&
+                    lv->as_app()->function()->is_constructor() &&
+                    rv->as_app()->function()->is_constructor() &&
+                    lv->as_app()->function()->name() != rv->as_app()->function()->name()) {
+                    Sort* ds = lhs->sort()->real_sort();
+                    SortSymbol* dsym = ds->symbol();
+                    bool l_elim = elim_set.count(lhs) && !contains_term(rhs, lhs);
+                    bool r_elim = elim_set.count(rhs) && !contains_term(lhs, rhs);
+                    if (l_elim || r_elim) {
+                        Term* ev = l_elim ? lhs : rhs;
+                        Term* ov = l_elim ? rhs : lhs;
+                        std::string_view ev_ctor = (l_elim ? lv : rv)->as_app()->function()->name();
+                        FunctionSymbol* tester = th.instantiate_dt_tester(dsym, ev_ctor, ds);
+                        next.push_back(simplify_mbp_term(th, th.term(tester, ev)));
+                        next.push_back(simplify_mbp_term(th, th.mk_not(th.term(tester, ov))));
+                        progress = true;
+                        changed_any = true;
+                        continue;
+                    }
+                }
+            }
             next.push_back(lit);
         }
         dedup_and_clean_lits(th, next);
@@ -1900,6 +2018,128 @@ bool decompose_dt_eqs(Theory& th,
     }
     (void)changed_any;
     return true;
+}
+
+bool is_infinite_sort(Sort* raw_s, std::unordered_set<SortSymbol*>& vis) {
+    if (!raw_s) return false;
+    Sort* s = raw_s->real_sort();
+    if (s->is_int_sort() || s->is_real_sort()) return true;
+    if (s->is_array_sort()) {
+        Sort* ks = s->args()[0]->real_sort();
+        Sort* vs = s->args()[1]->real_sort();
+        if (is_infinite_sort(vs, vis)) return true;
+        if (is_infinite_sort(ks, vis) && !vs->is_datatype_sort()) return true;
+        return false;
+    }
+    if (s->is_datatype_sort()) {
+        SortSymbol* sym = s->symbol();
+        if (!vis.insert(sym).second) return true; // Recursive datatype (every valid SMT DT is inhabited)
+        for (const auto& c : sym->dt_constructors()) {
+            for (Sort* fs : c.selector_sorts) {
+                if (is_infinite_sort(fs, vis)) return true;
+            }
+        }
+        vis.erase(sym);
+    }
+    return false;
+}
+
+bool dt_ctor_is_infinite(Theory& th, Sort* ds, size_t ci) {
+    SortSymbol* dsym = ds->symbol();
+    const auto& ctors = dsym->dt_constructors();
+    if (ci >= ctors.size()) return false;
+    for (size_t si = 0; si < ctors[ci].selectors.size(); ++si) {
+        FunctionSymbol* sel = th.instantiate_dt_selector(dsym, ci, si, ds->args());
+        std::unordered_set<SortSymbol*> vis;
+        if (is_infinite_sort(sel->return_sort(), vis)) return true;
+    }
+    return false;
+}
+
+bool dt_enum_cardinality(Sort* ds, size_t& out_card) {
+    if (!ds || !ds->is_datatype_sort()) return false;
+    const auto& ctors = ds->symbol()->dt_constructors();
+    if (ctors.empty()) return false;
+    for (const auto& c : ctors) {
+        if (!c.selectors.empty()) return false;
+    }
+    out_card = ctors.size();
+    return true;
+}
+
+// Bounded ground constructor term enumerator for Datatype index witness search.
+std::vector<Term*> enumerate_dt_ground_values(Theory& th, Sort* raw_ds, size_t budget) {
+    Sort* ds = raw_ds->real_sort();
+    std::vector<Term*> results;
+    if (!ds->is_datatype_sort() || budget == 0) return results;
+    TermSet seen;
+    auto push_res = [&](Term* t) {
+        if (t && results.size() < budget && seen.insert(t).second) results.push_back(t);
+    };
+
+    SortSymbol* dsym = ds->symbol();
+    const auto& ctors = dsym->dt_constructors();
+    auto sample_for_sort = [&](Sort* fs_raw, const std::vector<Term*>& self_vals) -> std::vector<Term*> {
+        Sort* fs = fs_raw->real_sort();
+        if (fs->equals_sort(ds)) return self_vals;
+        if (fs->is_bool_sort()) return {th.false_term(), th.true_term()};
+        if (fs->is_int_sort() || fs->is_real_sort()) {
+            return {th.constant(Rational::value_of(0), fs),
+                    th.constant(Rational::value_of(1), fs),
+                    th.constant(Rational::value_of(-1), fs),
+                    th.constant(Rational::value_of(2), fs)};
+        }
+        if (fs->is_bitvec_sort()) {
+            uint32_t w = fs->bitvec_width();
+            std::vector<Term*> v{th.bitvec_const(BigInt(0), w), th.bitvec_const(BigInt(1), w)};
+            if (w >= 2) v.push_back(th.bitvec_const(BigInt(2), w));
+            return v;
+        }
+        if (fs->is_datatype_sort()) {
+            return enumerate_dt_ground_values(th, fs, 4);
+        }
+        return {};
+    };
+
+    // Pass 0: nullary constructors
+    for (size_t ci = 0; ci < ctors.size() && results.size() < budget; ++ci) {
+        if (ctors[ci].selectors.empty()) {
+            FunctionSymbol* cfn = th.instantiate_dt_constructor(dsym, ci, ds->args());
+            push_res(th.term(cfn));
+        }
+    }
+    // Passes 1..3: constructors of increasing nesting depth
+    for (int depth = 0; depth < 3 && results.size() < budget; ++depth) {
+        std::vector<Term*> prev_self = results;
+        for (size_t ci = 0; ci < ctors.size() && results.size() < budget; ++ci) {
+            if (ctors[ci].selectors.empty()) continue;
+            FunctionSymbol* cfn = th.instantiate_dt_constructor(dsym, ci, ds->args());
+            std::vector<std::vector<Term*>> field_cands;
+            bool ok = true;
+            for (size_t si = 0; si < ctors[ci].selectors.size(); ++si) {
+                FunctionSymbol* sel = th.instantiate_dt_selector(dsym, ci, si, ds->args());
+                auto fc = sample_for_sort(sel->return_sort(), prev_self);
+                if (fc.empty()) { ok = false; break; }
+                field_cands.push_back(std::move(fc));
+            }
+            if (!ok) continue;
+            std::vector<Term*> args(field_cands.size(), nullptr);
+            std::function<void(size_t)> build = [&](size_t idx) {
+                if (results.size() >= budget) return;
+                if (idx == field_cands.size()) {
+                    push_res(th.term(cfn, args));
+                    return;
+                }
+                for (Term* c : field_cands[idx]) {
+                    args[idx] = c;
+                    build(idx + 1);
+                    if (results.size() >= budget) return;
+                }
+            };
+            build(0);
+        }
+    }
+    return results;
 }
 
 // ---------------------- Array MBP Helpers ----------------------
@@ -2112,6 +2352,89 @@ Term* find_array_diff_witness(Theory& th,
                 return kc;
             }
         }
+    } else if (idx_s->is_datatype_sort()) {
+        // Enumerate concrete constructor terms of `idx_s` to find a witness distinct from `model_keys`.
+        for (Term* kc : enumerate_dt_ground_values(th, idx_s, 64)) {
+            if (!key_used(kc) && differs_at(kc)) {
+                out_is_fresh_val = true;
+                return kc;
+            }
+        }
+        // For recursive/numeric DTs where all small terms were in `model_keys`, build a deeper/larger witness.
+        SortSymbol* dsym = idx_s->symbol();
+        const auto& ctors = dsym->dt_constructors();
+        for (size_t ci = 0; ci < ctors.size(); ++ci) {
+            if (ctors[ci].selectors.empty()) continue;
+            FunctionSymbol* cfn = th.instantiate_dt_constructor(dsym, ci, idx_s->args());
+            std::vector<Term*> args;
+            bool built_larger = false;
+            bool ok = true;
+            for (size_t si = 0; si < ctors[ci].selectors.size(); ++si) {
+                FunctionSymbol* sel = th.instantiate_dt_selector(dsym, ci, si, idx_s->args());
+                Sort* fs = sel->return_sort()->real_sort();
+                if ((fs->is_int_sort() || fs->is_real_sort()) && !built_larger) {
+                    Rational max_f = Rational::zero();
+                    for (Term* mk : model_keys) {
+                        if (mk && mk->is_application() && mk->as_app()->function()->name() == ctors[ci].name &&
+                            si < mk->as_app()->num_params()) {
+                            Rational r;
+                            if (extract_rational(mk->as_app()->param(si), r) && r > max_f) max_f = r;
+                        }
+                    }
+                    args.push_back(th.constant(max_f.add(Rational::one()), fs));
+                    built_larger = true;
+                } else if (fs->equals_sort(idx_s) && !model_keys.empty()) {
+                    // Wrap the largest existing DT key (by DAG size) to strictly exceed all model keys!
+                    Term* deepest = model_keys[0];
+                    size_t best_sz = dag_size(deepest);
+                    for (Term* mk : model_keys) {
+                        size_t sz = dag_size(mk);
+                        if (sz > best_sz) { best_sz = sz; deepest = mk; }
+                    }
+                    args.push_back(deepest);
+                    built_larger = true;
+                } else if (fs->is_bool_sort()) {
+                    args.push_back(th.false_term());
+                } else if (fs->is_int_sort() || fs->is_real_sort()) {
+                    args.push_back(th.constant(Rational::zero(), fs));
+                } else if (fs->is_bitvec_sort()) {
+                    args.push_back(th.bitvec_const(BigInt(0), fs->bitvec_width()));
+                } else if (fs->is_datatype_sort()) {
+                    auto sub_vals = enumerate_dt_ground_values(th, fs, 1);
+                    if (sub_vals.empty()) { ok = false; break; }
+                    args.push_back(sub_vals[0]);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && built_larger) {
+                Term* kc = th.term(cfn, args);
+                if (!key_used(kc) && differs_at(kc)) {
+                    out_is_fresh_val = true;
+                    return kc;
+                }
+            }
+        }
+    }
+
+    // 4. General fallback for uninterpreted-sort (or complex DT/Array) index sorts:
+    //    when base const-array defaults differ, emit a fresh model witness distinct from all
+    //    model keys so `project_array_cube` introduces a fresh symbolic index variable instead of failing.
+    if (bl && br && bl->is_application() && br->is_application() &&
+        bl->as_app()->function()->name() == smtlib::CONST_SYM &&
+        br->as_app()->function()->name() == smtlib::CONST_SYM &&
+        bl->as_app()->num_params() == 1 && br->as_app()->num_params() == 1 &&
+        !values_equal(th, bl->as_app()->param(0), br->as_app()->param(0))) {
+        static uint64_t s_arr_diff_uid = 0;
+        for (int tries = 0; tries < 16; ++tries) {
+            std::string nm = "@mbp_idx_w_" + std::to_string(++s_arr_diff_uid);
+            Term* kc = th.term(th.get_or_create_model_value(nm, idx_s));
+            if (!key_used(kc) && differs_at(kc)) {
+                out_is_fresh_val = true;
+                return kc;
+            }
+        }
     }
     return nullptr;
 }
@@ -2233,6 +2556,47 @@ Term* build_bv_affine_term(Theory& th,
     return simplify_mbp_term(th, acc);
 }
 
+// Factor a nonzero BV constant `c` mod 2^w as `2^k * odd` with `0 <= k < w` and `odd` odd.
+bool bv_factor_pow2(const BigInt& c_in, uint32_t w, uint32_t& out_k, BigInt& out_odd) {
+    BigInt c = bv_norm(c_in, w);
+    if (c.is_zero()) return false;
+    uint32_t k = 0;
+    while (k < w && c.is_even()) {
+        c = c >> 1;
+        ++k;
+    }
+    out_k = k;
+    out_odd = c;
+    return true;
+}
+
+// Extract unit-coefficient affine BV offset `expr = v + offset` (mod 2^w) where `offset` is `v`-free.
+bool extract_bv_unit_offset(Theory& th,
+                            Term* expr,
+                            Term* v,
+                            uint32_t w,
+                            Term*& out_offset,
+                            bool& out_is_zero_offset) {
+    expr = strip_ann(expr);
+    if (expr == v) {
+        out_offset = th.bitvec_const(BigInt(0), w);
+        out_is_zero_offset = true;
+        return true;
+    }
+    std::unordered_map<Term*, BigInt, TermPtrHash, TermPtrEq> coeffs;
+    BigInt c_acc(0);
+    collect_bv_affine(expr, BigInt(1), w, coeffs, c_acc);
+    auto it = coeffs.find(v);
+    if (it == coeffs.end() || it->second != BigInt(1)) return false;
+    for (const auto& [k, _] : coeffs) {
+        if (k != v && contains_term(k, v)) return false;
+    }
+    coeffs.erase(it);
+    out_is_zero_offset = coeffs.empty() && c_acc.is_zero();
+    out_offset = build_bv_affine_term(th, w, coeffs, c_acc);
+    return true;
+}
+
 // Try to solve `cur = target` for a single-occurrence BV variable `v` via word-level inversion.
 // May append exact side conditions to `side_conds` and smaller-width fresh BV vars to `fresh_bv_queue`.
 bool invert_bv_eq_for_var(Theory& th,
@@ -2309,18 +2673,196 @@ bool invert_bv_eq_for_var(Theory& th,
     }
     if (nm == smtlib::BVMUL && ps.size() == 2) {
         uint32_t w = cur->sort()->real_sort()->bitvec_width();
-        BigInt inv;
-        if (ps[0]->is_constant() && ps[0]->as_const()->is_bitvec() &&
-            !contains_term(ps[0], v) && bv_odd_inverse(ps[0]->as_const()->as_bigint(), w, inv)) {
-            return invert_bv_eq_for_var(th, meval, ps[1],
-                                        mk_bv_bin(th, smtlib::BVMUL, th.bitvec_const(inv, w), target),
-                                        v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+        int cidx = -1;
+        if (ps[0]->is_constant() && ps[0]->as_const()->is_bitvec() && !contains_term(ps[0], v)) {
+            cidx = 0;
+        } else if (ps[1]->is_constant() && ps[1]->as_const()->is_bitvec() && !contains_term(ps[1], v)) {
+            cidx = 1;
         }
-        if (ps[1]->is_constant() && ps[1]->as_const()->is_bitvec() &&
-            !contains_term(ps[1], v) && bv_odd_inverse(ps[1]->as_const()->as_bigint(), w, inv)) {
-            return invert_bv_eq_for_var(th, meval, ps[0],
-                                        mk_bv_bin(th, smtlib::BVMUL, th.bitvec_const(inv, w), target),
-                                        v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+        if (cidx >= 0) {
+            Term* sub = ps[1 - cidx];
+            BigInt coeff = ps[cidx]->as_const()->as_bigint();
+            uint32_t k = 0;
+            BigInt odd;
+            if (!bv_factor_pow2(coeff, w, k, odd)) return false;
+            if (k == 0) {
+                BigInt inv;
+                if (bv_odd_inverse(odd, w, inv)) {
+                    return invert_bv_eq_for_var(th, meval, sub,
+                                                mk_bv_bin(th, smtlib::BVMUL, th.bitvec_const(inv, w), target),
+                                                v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+                }
+            } else if (k < w) {
+                // Exact decomposition for even-coefficient multiplication:
+                //   (2^k * odd) * sub = target (mod 2^w)
+                //   <=> target[k-1:0] = 0 /\ exists f_hi:BV(k). sub = concat(f_hi, odd^{-1} * target[w-1:k])
+                uint32_t w_lo = w - k;
+                BigInt inv_lo;
+                if (!bv_odd_inverse(odd, w_lo, inv_lo)) return false;
+                Term* sub_val = meval.eval(sub);
+                if (!sub_val || !sub_val->is_constant() || !sub_val->as_const()->is_bitvec()) return false;
+                BigInt sval = sub_val->as_const()->as_bigint();
+                side_conds.push_back(simplify_mbp_term(
+                    th, th.mk_eq(mk_bv_extract(th, target, k - 1, 0), th.bitvec_const(BigInt(0), k))));
+                BigInt hi_bits = bv_norm(sval >> w_lo, k);
+                Term* f_hi = th.create_fresh_term_variable("mbp_bv", th.get_bitvec_sort(k));
+                meval.set_fresh(f_hi, th.bitvec_const(hi_bits, k));
+                fresh_bv_queue.push_back(f_hi);
+                bv_elim_set.insert(f_hi);
+                Term* tgt_hi = mk_bv_extract(th, target, w - 1, k);
+                Term* sub_lo = inv_lo.is_one()
+                                   ? tgt_hi
+                                   : mk_bv_bin(th, smtlib::BVMUL, th.bitvec_const(inv_lo, w_lo), tgt_hi);
+                Term* recon = mk_bv_concat(th, f_hi, sub_lo);
+                return invert_bv_eq_for_var(th, meval, sub, recon, v, out_v_rhs,
+                                            side_conds, fresh_bv_queue, bv_elim_set);
+            }
+        }
+        return false;
+    }
+    if ((nm == smtlib::BVSHL || nm == smtlib::BVLSHR || nm == smtlib::BVASHR) && ps.size() == 2) {
+        if (contains_term(ps[0], v) && ps[1]->is_constant() && ps[1]->as_const()->is_bitvec()) {
+            uint32_t w = cur->sort()->real_sort()->bitvec_width();
+            const BigInt& sh = ps[1]->as_const()->as_bigint();
+            if (sh.is_zero()) {
+                return invert_bv_eq_for_var(th, meval, ps[0], target, v, out_v_rhs,
+                                            side_conds, fresh_bv_queue, bv_elim_set);
+            }
+            Term* sub_val = meval.eval(ps[0]);
+            if (!sub_val || !sub_val->is_constant() || !sub_val->as_const()->is_bitvec()) return false;
+            BigInt sval = sub_val->as_const()->as_bigint();
+            if (sh >= BigInt(w)) {
+                if (nm != smtlib::BVASHR) return false;
+                if (w == 1) {
+                    return invert_bv_eq_for_var(th, meval, ps[0], target, v, out_v_rhs,
+                                                side_conds, fresh_bv_queue, bv_elim_set);
+                }
+                Term* sbit = mk_bv_extract(th, target, 0, 0);
+                side_conds.push_back(simplify_mbp_term(th, th.mk_eq(target, mk_bv_repeat(th, w, sbit))));
+                BigInt lo_bits = bv_norm(sval, w - 1);
+                Term* f_lo = th.create_fresh_term_variable("mbp_bv", th.get_bitvec_sort(w - 1));
+                meval.set_fresh(f_lo, th.bitvec_const(lo_bits, w - 1));
+                fresh_bv_queue.push_back(f_lo);
+                bv_elim_set.insert(f_lo);
+                return invert_bv_eq_for_var(th, meval, ps[0], mk_bv_concat(th, sbit, f_lo),
+                                            v, out_v_rhs, side_conds, fresh_bv_queue, bv_elim_set);
+            }
+            uint32_t k = static_cast<uint32_t>(sh.to_u64());
+            if (nm == smtlib::BVSHL) {
+                side_conds.push_back(simplify_mbp_term(
+                    th, th.mk_eq(mk_bv_extract(th, target, k - 1, 0), th.bitvec_const(BigInt(0), k))));
+                BigInt hi_bits = bv_norm(sval >> (w - k), k);
+                Term* f_hi = th.create_fresh_term_variable("mbp_bv", th.get_bitvec_sort(k));
+                meval.set_fresh(f_hi, th.bitvec_const(hi_bits, k));
+                fresh_bv_queue.push_back(f_hi);
+                bv_elim_set.insert(f_hi);
+                Term* recon = mk_bv_concat(th, f_hi, mk_bv_extract(th, target, w - 1, k));
+                return invert_bv_eq_for_var(th, meval, ps[0], recon, v, out_v_rhs,
+                                            side_conds, fresh_bv_queue, bv_elim_set);
+            }
+            if (nm == smtlib::BVLSHR) {
+                side_conds.push_back(simplify_mbp_term(
+                    th, th.mk_eq(mk_bv_extract(th, target, w - 1, w - k), th.bitvec_const(BigInt(0), k))));
+                BigInt lo_bits = bv_norm(sval, k);
+                Term* f_lo = th.create_fresh_term_variable("mbp_bv", th.get_bitvec_sort(k));
+                meval.set_fresh(f_lo, th.bitvec_const(lo_bits, k));
+                fresh_bv_queue.push_back(f_lo);
+                bv_elim_set.insert(f_lo);
+                Term* recon = mk_bv_concat(th, mk_bv_extract(th, target, w - 1 - k, 0), f_lo);
+                return invert_bv_eq_for_var(th, meval, ps[0], recon, v, out_v_rhs,
+                                            side_conds, fresh_bv_queue, bv_elim_set);
+            }
+            // BVASHR with 1 <= k < w: top k bits of target must match bit (w - 1 - k)
+            Term* sign_bit = mk_bv_extract(th, target, w - 1 - k, w - 1 - k);
+            side_conds.push_back(simplify_mbp_term(
+                th, th.mk_eq(mk_bv_extract(th, target, w - 1, w - k), mk_bv_repeat(th, k, sign_bit))));
+            BigInt lo_bits = bv_norm(sval, k);
+            Term* f_lo = th.create_fresh_term_variable("mbp_bv", th.get_bitvec_sort(k));
+            meval.set_fresh(f_lo, th.bitvec_const(lo_bits, k));
+            fresh_bv_queue.push_back(f_lo);
+            bv_elim_set.insert(f_lo);
+            Term* recon = mk_bv_concat(th, mk_bv_extract(th, target, w - 1 - k, 0), f_lo);
+            return invert_bv_eq_for_var(th, meval, ps[0], recon, v, out_v_rhs,
+                                        side_conds, fresh_bv_queue, bv_elim_set);
+        }
+        return false;
+    }
+    if ((nm == smtlib::BVAND || nm == smtlib::BVOR) && ps.size() >= 2) {
+        size_t hit = ps.size();
+        uint32_t w = cur->sort()->real_sort()->bitvec_width();
+        bool is_and = (nm == smtlib::BVAND);
+        BigInt all1 = BigInt::pow2(w) - BigInt(1);
+        BigInt mask = is_and ? all1 : BigInt(0);
+        bool all_other_const = true;
+        for (size_t i = 0; i < ps.size(); ++i) {
+            if (contains_term(ps[i], v)) {
+                if (hit != ps.size()) return false;
+                hit = i;
+            } else if (ps[i]->is_constant() && ps[i]->as_const()->is_bitvec()) {
+                BigInt cm = bv_norm(ps[i]->as_const()->as_bigint(), w);
+                mask = is_and ? (mask & cm) : (mask | cm);
+            } else {
+                all_other_const = false;
+                break;
+            }
+        }
+        if (hit != ps.size() && all_other_const) {
+            if ((is_and && mask == all1) || (!is_and && mask.is_zero())) {
+                return invert_bv_eq_for_var(th, meval, ps[hit], target, v, out_v_rhs,
+                                            side_conds, fresh_bv_queue, bv_elim_set);
+            }
+            if ((is_and && mask.is_zero()) || (!is_and && mask == all1)) {
+                return false;
+            }
+            Term* sub_val = meval.eval(ps[hit]);
+            if (!sub_val || !sub_val->is_constant() || !sub_val->as_const()->is_bitvec()) return false;
+            BigInt sval = sub_val->as_const()->as_bigint();
+
+            struct BitRun {
+                uint32_t lo = 0;
+                uint32_t hi = 0;
+                bool forced = false;
+            };
+            std::vector<BitRun> runs;
+            uint32_t forced_cnt = 0;
+            for (uint32_t b = 0; b < w;) {
+                bool bit_is_one = mask.test_bit(b);
+                bool forced = is_and ? !bit_is_one : bit_is_one;
+                uint32_t e = b;
+                while (e + 1 < w) {
+                    bool nb = mask.test_bit(e + 1);
+                    if ((is_and ? !nb : nb) != forced) break;
+                    ++e;
+                }
+                runs.push_back(BitRun{b, e, forced});
+                if (forced) ++forced_cnt;
+                b = e + 1;
+            }
+            if (forced_cnt > 16) return false;
+
+            Term* recon = nullptr;
+            for (size_t ri = runs.size(); ri-- > 0;) {
+                const BitRun& run = runs[ri];
+                uint32_t rw = run.hi - run.lo + 1;
+                Term* piece = nullptr;
+                if (run.forced) {
+                    BigInt exp_val = is_and ? BigInt(0) : (BigInt::pow2(rw) - BigInt(1));
+                    side_conds.push_back(simplify_mbp_term(
+                        th, th.mk_eq(mk_bv_extract(th, target, run.hi, run.lo),
+                                     th.bitvec_const(exp_val, rw))));
+                    BigInt slice_v = bv_norm(sval >> run.lo, rw);
+                    Term* fr = th.create_fresh_term_variable("mbp_bv", th.get_bitvec_sort(rw));
+                    meval.set_fresh(fr, th.bitvec_const(slice_v, rw));
+                    fresh_bv_queue.push_back(fr);
+                    bv_elim_set.insert(fr);
+                    piece = fr;
+                } else {
+                    piece = mk_bv_extract(th, target, run.hi, run.lo);
+                }
+                recon = recon ? mk_bv_concat(th, recon, piece) : piece;
+            }
+            return invert_bv_eq_for_var(th, meval, ps[hit], recon, v, out_v_rhs,
+                                        side_conds, fresh_bv_queue, bv_elim_set);
         }
         return false;
     }
@@ -2406,9 +2948,11 @@ bool invert_bv_eq_for_var(Theory& th,
     return false;
 }
 
-// Try pure unsigned or pure signed bound projection for BV variable `v`.
-// Succeeds when every literal mentioning `v` is a direct comparison (`bvult/ule/ugt/uge`
-// or `bvslt/sle/sgt/sge`, or `!=`) with `v` on one side and a `v`-free term on the other.
+// Bound projection for BV variable `v`, supporting:
+//  - pure unsigned or pure signed bounds on `v`
+//  - mixed signed + unsigned bounds on `v` (via model sign-bit half-range split)
+//  - affine-offset bounds (`bvadd(v, c) <op> b`, `bvsub(v, c) <op> b`, and `!=`) via
+//    exact modular wraparound interval splitting!
 bool try_project_bv_bounds(Theory& th,
                            const MbpEval& meval,
                            std::vector<Term*>& lits,
@@ -2416,18 +2960,21 @@ bool try_project_bv_bounds(Theory& th,
     uint32_t w = v->sort()->real_sort()->bitvec_width();
     Term* v_val_t = meval.eval(v);
     if (!v_val_t || !v_val_t->is_constant() || !v_val_t->as_const()->is_bitvec()) return false;
-    BigInt v_u = v_val_t->as_const()->as_bigint();
+    BigInt v_u = bv_norm(v_val_t->as_const()->as_bigint(), w);
 
-    struct BoundSpec {
+    struct RawBound {
         bool is_signed = false;
-        bool is_lower = false; // true: bound <= v (or <); false: v <= bound (or <)
+        bool is_lower = false; // true: bound <(=) v + offset; false: v + offset <(=) bound
         bool is_strict = false;
+        Term* offset = nullptr;
+        bool zero_offset = true;
         Term* bound = nullptr;
     };
 
     bool saw_unsigned = false;
     bool saw_signed = false;
-    std::vector<BoundSpec> specs;
+    bool saw_nonzero_offset = false;
+    std::vector<RawBound> raw_specs;
     std::vector<Term*> kept;
     std::vector<Term*> diseq_others;
 
@@ -2447,21 +2994,46 @@ bool try_project_bv_bounds(Theory& th,
         std::string_view nm = app->function()->name();
         Term* a = strip_ann(app->param(0));
         Term* b = strip_ann(app->param(1));
-
-        bool a_is_v = (a == v && !contains_term(b, v));
-        bool b_is_v = (b == v && !contains_term(a, v));
-        if (!a_is_v && !b_is_v) return false;
-        Term* other = a_is_v ? b : a;
+        if (!a->sort()->real_sort()->is_bitvec_sort() ||
+            a->sort()->real_sort()->bitvec_width() != w) {
+            return false;
+        }
 
         if (nm == smtlib::EQUALS) {
             if (!neg) return false; // Positive equalities handled earlier
-            diseq_others.push_back(other);
+            // Support affine disequalities `(v + c != b)` -> `(v != b - c)` and `(c - v != b)` -> `(v != c - b)`.
+            std::unordered_map<Term*, BigInt, TermPtrHash, TermPtrEq> coeffs;
+            BigInt c_acc(0);
+            collect_bv_affine(a, BigInt(1), w, coeffs, c_acc);
+            collect_bv_affine(b, bv_norm(BigInt(-1), w), w, coeffs, c_acc);
+            auto it = coeffs.find(v);
+            if (it == coeffs.end()) return false;
+            for (const auto& [k, _] : coeffs) {
+                if (k != v && contains_term(k, v)) return false;
+            }
+            BigInt inv;
+            if (!bv_odd_inverse(it->second, w, inv)) return false;
+            BigInt scale = bv_norm(-inv, w);
+            coeffs.erase(it);
+            for (auto& [_, c] : coeffs) c = bv_norm(c * scale, w);
+            c_acc = bv_norm(c_acc * scale, w);
+            diseq_others.push_back(build_bv_affine_term(th, w, coeffs, c_acc));
             continue;
         }
 
-        // Canonicalize comparison with `v` vs `other`.
+        bool a_has_v = contains_term(a, v);
+        bool b_has_v = contains_term(b, v);
+        if (a_has_v == b_has_v) return false;
+
+        Term* v_side = a_has_v ? a : b;
+        Term* other = a_has_v ? b : a;
+        Term* offset = nullptr;
+        bool zero_off = true;
+        if (!extract_bv_unit_offset(th, v_side, v, w, offset, zero_off)) return false;
+
+        // Canonicalize comparison with `v + offset` vs `other`.
         bool is_s = false;
-        bool v_is_left = a_is_v;
+        bool v_is_left = a_has_v;
         bool lt_dir = false; // true: left <(=) right; false: left >(=) right
         bool strict = false;
 
@@ -2479,17 +3051,162 @@ bool try_project_bv_bounds(Theory& th,
             lt_dir = !lt_dir;
             strict = !strict;
         }
-        // If `v` is on the right, flip comparison direction so it is `v <op> other`.
         if (!v_is_left) lt_dir = !lt_dir;
-        // Now: lt_dir == true means `v < other` or `v <= other` (upper bound on v);
-        //      lt_dir == false means `v > other` or `v >= other` (lower bound on v).
         if (is_s) saw_signed = true;
         else saw_unsigned = true;
-        specs.push_back(BoundSpec{is_s, !lt_dir, strict, other});
+        if (!zero_off) saw_nonzero_offset = true;
+        raw_specs.push_back(RawBound{is_s, !lt_dir, strict, offset, zero_off, other});
     }
 
-    if (saw_signed && saw_unsigned) return false;
-    bool use_signed = saw_signed;
+    struct PlainBound {
+        bool is_lower = false;
+        bool is_strict = false;
+        Term* bound = nullptr;
+    };
+
+    const bool pure_signed = saw_signed && !saw_unsigned && !saw_nonzero_offset;
+    const bool use_signed = pure_signed;
+    std::vector<PlainBound> specs;
+    std::vector<Term*> guards;
+
+    BigInt mod_w = BigInt::pow2(w);
+    BigInt half_u = BigInt::pow2(w - 1);
+    BigInt max_pos_u = half_u - BigInt(1);
+    Term* half_t = th.bitvec_const(half_u, w);
+    Term* max_pos_t = th.bitvec_const(max_pos_u, w);
+
+    if (pure_signed || (!saw_signed && !saw_nonzero_offset)) {
+        // Fast path: all bounds are plain `v <op> other` in one unified ordering (signed or unsigned).
+        for (const RawBound& rb : raw_specs) {
+            specs.push_back(PlainBound{rb.is_lower, rb.is_strict, rb.bound});
+        }
+    } else {
+        // Unified unsigned reduction:
+        //  1) Plain signed bounds (zero_offset && is_signed): condition on v's model sign bit so
+        //     signed and unsigned orders coincide on that half-range.
+        //  2) Affine-offset bounds (signed or unsigned): convert signed via `x <=_s y <=> x + 2^(w-1) <=_u y + 2^(w-1)`,
+        //     then split each `v + c'` on its model wraparound status (`v <=_u ~c'` vs `v >_u ~c'`).
+        bool added_sign_half = false;
+        bool v_is_neg = (v_u >= half_u);
+
+        auto ensure_sign_half = [&]() {
+            if (added_sign_half) return;
+            added_sign_half = true;
+            if (v_is_neg) {
+                specs.push_back(PlainBound{true, false, half_t});     // half_u <=_u v
+            } else {
+                specs.push_back(PlainBound{false, false, max_pos_t}); // v <=_u max_pos_u
+            }
+        };
+
+        for (const RawBound& rb : raw_specs) {
+            if (rb.zero_offset && !rb.is_signed) {
+                specs.push_back(PlainBound{rb.is_lower, rb.is_strict, rb.bound});
+                continue;
+            }
+            if (rb.zero_offset && rb.is_signed) {
+                ensure_sign_half();
+                Term* ov = meval.eval(rb.bound);
+                if (!ov || !ov->is_constant() || !ov->as_const()->is_bitvec()) return false;
+                BigInt o_u = bv_norm(ov->as_const()->as_bigint(), w);
+                bool o_neg = (o_u >= half_u);
+                if (!v_is_neg) {
+                    // v in [0, MAX_POS]
+                    if (rb.is_lower) {
+                        if (o_neg) {
+                            // other <_s 0 <=_s v holds automatically when other >=_u HALF
+                            guards.push_back(simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVUGE, rb.bound, half_t)));
+                        } else {
+                            guards.push_back(simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVULE, rb.bound, max_pos_t)));
+                            specs.push_back(PlainBound{true, rb.is_strict, rb.bound});
+                        }
+                    } else {
+                        if (o_neg) return false; // Impossible in valid model
+                        guards.push_back(simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVULE, rb.bound, max_pos_t)));
+                        specs.push_back(PlainBound{false, rb.is_strict, rb.bound});
+                    }
+                } else {
+                    // v in [HALF, MAX_U] (negative)
+                    if (rb.is_lower) {
+                        if (!o_neg) return false; // Impossible in valid model
+                        guards.push_back(simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVUGE, rb.bound, half_t)));
+                        specs.push_back(PlainBound{true, rb.is_strict, rb.bound});
+                    } else {
+                        if (!o_neg) {
+                            // v <_s 0 <=_s other holds automatically when other <_u HALF
+                            guards.push_back(simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVULT, rb.bound, half_t)));
+                        } else {
+                            guards.push_back(simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVUGE, rb.bound, half_t)));
+                            specs.push_back(PlainBound{false, rb.is_strict, rb.bound});
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Nonzero affine offset: `v + c <op> b` (reduce signed to unsigned via +HALF).
+            Term* c_term = rb.is_signed
+                               ? simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVADD, rb.offset, half_t))
+                               : rb.offset;
+            Term* b_term = rb.is_signed
+                               ? simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVADD, rb.bound, half_t))
+                               : rb.bound;
+            Term* cv = meval.eval(c_term);
+            Term* bv = meval.eval(b_term);
+            if (!cv || !cv->is_constant() || !cv->as_const()->is_bitvec()) return false;
+            if (!bv || !bv->is_constant() || !bv->as_const()->is_bitvec()) return false;
+            BigInt c_u = bv_norm(cv->as_const()->as_bigint(), w);
+            BigInt b_u = bv_norm(bv->as_const()->as_bigint(), w);
+
+            if (c_u.is_zero() && c_term->is_constant()) {
+                specs.push_back(PlainBound{rb.is_lower, rb.is_strict, b_term});
+                continue;
+            }
+
+            Term* not_c = simplify_mbp_term(th, mk_bv_un(th, smtlib::BVNOT, c_term));
+            Term* b_sub_c = simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVSUB, b_term, c_term));
+            bool wraps = (v_u + c_u >= mod_w);
+
+            if (!wraps) {
+                // No unsigned overflow: v <=_u (~c), so (v + c) = v +_Z c in [c, 2^w - 1].
+                specs.push_back(PlainBound{false, false, not_c}); // v <=_u ~c
+                if (!rb.is_lower) {
+                    // v + c <=_u b (or <_u b) -> requires c <=_u b and v <=_u (b - c) (or <_u)
+                    if (c_u > b_u) return false;
+                    guards.push_back(simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVULE, c_term, b_term)));
+                    specs.push_back(PlainBound{false, rb.is_strict, b_sub_c});
+                } else {
+                    // b <=_u v + c (or <_u v + c)
+                    if (!rb.is_strict && b_u <= c_u) {
+                        guards.push_back(simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVULE, b_term, c_term)));
+                    } else if (rb.is_strict && b_u < c_u) {
+                        guards.push_back(simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVULT, b_term, c_term)));
+                    } else {
+                        guards.push_back(simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVULE, c_term, b_term)));
+                        specs.push_back(PlainBound{true, rb.is_strict, b_sub_c});
+                    }
+                }
+            } else {
+                // Unsigned wraparound: v >_u (~c), so (v + c) = v -_Z (2^w - c) in [0, c - 1].
+                specs.push_back(PlainBound{true, true, not_c}); // ~c <_u v
+                if (!rb.is_lower) {
+                    // v + c <=_u b (or <_u b)
+                    if (b_u >= c_u) {
+                        // Since v + c <_u c <=_u b, holds automatically!
+                        guards.push_back(simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVULE, c_term, b_term)));
+                    } else {
+                        guards.push_back(simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVULT, b_term, c_term)));
+                        specs.push_back(PlainBound{false, rb.is_strict, b_sub_c});
+                    }
+                } else {
+                    // b <=_u v + c (or <_u v + c) -> requires b <_u c and (b - c) <=_u v (or <_u)
+                    if (b_u >= c_u) return false;
+                    guards.push_back(simplify_mbp_term(th, mk_bv_bin(th, smtlib::BVULT, b_term, c_term)));
+                    specs.push_back(PlainBound{true, rb.is_strict, b_sub_c});
+                }
+            }
+        }
+    }
 
     auto ord_val = [&](const BigInt& u) -> BigInt {
         return use_signed ? bv_to_signed(u, w) : u;
@@ -2500,29 +3217,28 @@ bool try_project_bv_bounds(Theory& th,
     for (Term* other : diseq_others) {
         Term* ov = meval.eval(other);
         if (!ov || !ov->is_constant() || !ov->as_const()->is_bitvec()) return false;
-        BigInt o_ord = ord_val(ov->as_const()->as_bigint());
+        BigInt o_ord = ord_val(bv_norm(ov->as_const()->as_bigint(), w));
         if (v_ord == o_ord) return false;
         if (v_ord > o_ord) {
-            specs.push_back(BoundSpec{use_signed, true, true, other});  // other < v
+            specs.push_back(PlainBound{true, true, other});  // other < v
         } else {
-            specs.push_back(BoundSpec{use_signed, false, true, other}); // v < other
+            specs.push_back(PlainBound{false, true, other}); // v < other
         }
     }
 
     // Tighten strict bounds to non-strict bounds with overflow/underflow guards.
     Term* one = th.bitvec_const(BigInt(1), w);
-    BigInt min_u = use_signed ? BigInt::pow2(w - 1) : BigInt(0);
-    BigInt max_u = use_signed ? (BigInt::pow2(w - 1) - BigInt(1)) : (BigInt::pow2(w) - BigInt(1));
+    BigInt min_u = use_signed ? half_u : BigInt(0);
+    BigInt max_u = use_signed ? max_pos_u : (mod_w - BigInt(1));
     Term* min_t = th.bitvec_const(min_u, w);
     Term* max_t = th.bitvec_const(max_u, w);
 
     std::vector<std::pair<Term*, BigInt>> lbs, ubs;
-    std::vector<Term*> guards;
 
-    for (const BoundSpec& sp : specs) {
+    for (const PlainBound& sp : specs) {
         Term* bv = meval.eval(sp.bound);
         if (!bv || !bv->is_constant() || !bv->as_const()->is_bitvec()) return false;
-        BigInt b_ord = ord_val(bv->as_const()->as_bigint());
+        BigInt b_ord = ord_val(bv_norm(bv->as_const()->as_bigint(), w));
         if (sp.is_lower) {
             if (sp.is_strict) {
                 guards.push_back(simplify_mbp_term(th, th.mk_not(th.mk_eq(sp.bound, max_t))));
@@ -2636,7 +3352,7 @@ bool project_dt_cube(Theory& th,
             continue;
         }
 
-        // Model-guided constructor expansion: v = Ctor(f_1, ..., f_k)
+        // Model-guided shallow DT projection before full constructor expansion:
         Term* mv = meval.eval(v);
         Sort* ds = v->sort()->real_sort();
         if (!mv || !mv->is_application() || !mv->as_app()->function()->is_constructor()) {
@@ -2648,8 +3364,145 @@ bool project_dt_cube(Theory& th,
         if (!find_dt_ctor_index(ds->symbol(), mapp->function()->name(), ci)) {
             return false;
         }
-        FunctionSymbol* ctor_fn = th.instantiate_dt_constructor(ds->symbol(), ci, ds->args());
         const auto& cinfo = ds->symbol()->dt_constructors()[ci];
+
+        // Shallow Case 1: `v` appears ONLY in top-level testers and/or disequalities `v != other`
+        // (no selectors, no equalities, no nested occurrences). Eliminate without expanding!
+        {
+            bool only_testers_and_diseqs = true;
+            bool has_pos_tester = false;
+            size_t diseq_count = 0;
+            for (Term* l : cur) {
+                if (!contains_term(l, v)) continue;
+                bool neg = false;
+                Term* atom = strip_ann(l);
+                while (is_bool_op(atom, smtlib::NOT) && atom->as_app()->num_params() == 1) {
+                    neg = !neg;
+                    atom = strip_ann(atom->as_app()->param(0));
+                }
+                if (!atom->is_application()) { only_testers_and_diseqs = false; break; }
+                auto* aa = atom->as_app();
+                if (aa->function()->is_tester() && aa->num_params() == 1 &&
+                    strip_ann(aa->param(0)) == v) {
+                    if (!neg) has_pos_tester = true;
+                    continue;
+                }
+                if (neg && aa->function()->name() == smtlib::EQUALS && aa->num_params() == 2) {
+                    Term* a = strip_ann(aa->param(0));
+                    Term* b = strip_ann(aa->param(1));
+                    if ((a == v && !contains_term(b, v)) || (b == v && !contains_term(a, v))) {
+                        ++diseq_count;
+                        continue;
+                    }
+                }
+                only_testers_and_diseqs = false;
+                break;
+            }
+            if (only_testers_and_diseqs) {
+                bool can_drop = (diseq_count == 0);
+                if (!can_drop) {
+                    if (has_pos_tester) {
+                        can_drop = dt_ctor_is_infinite(th, ds, ci);
+                    } else {
+                        std::unordered_set<SortSymbol*> vis;
+                        if (is_infinite_sort(ds, vis)) {
+                            can_drop = true;
+                        } else {
+                            size_t card = 0;
+                            if (dt_enum_cardinality(ds, card) && diseq_count < card) can_drop = true;
+                        }
+                    }
+                }
+                if (can_drop) {
+                    std::vector<Term*> next;
+                    next.reserve(cur.size());
+                    for (Term* l : cur) {
+                        if (!contains_term(l, v)) next.push_back(l);
+                    }
+                    dt_elim_set.erase(v);
+                    cur.swap(next);
+                    dedup_and_clean_lits(th, cur);
+                    continue;
+                }
+            }
+        }
+
+        // Shallow Case 2: Every occurrence of `v` in `cur` is directly inside a tester `((_ is C') v)`
+        // or a selector `(sel_si v)` belonging to `M(v)`'s constructor `C_v`.
+        // Replace ONLY the referenced selectors with fresh field vars, avoiding untouched DT subfields!
+        {
+            bool shallow_ok = true;
+            std::unordered_map<size_t, Term*> used_sel_terms;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
+            std::vector<Term*> stk(cur.begin(), cur.end());
+            while (!stk.empty() && shallow_ok) {
+                Term* t = strip_ann(stk.back());
+                stk.pop_back();
+                if (!t || !vis.insert(t).second) continue;
+                if (t == v) { shallow_ok = false; break; }
+                if (t->is_application()) {
+                    auto* aa = t->as_app();
+                    FunctionSymbol* fn = aa->function();
+                    if (fn->is_tester() && aa->num_params() == 1 && strip_ann(aa->param(0)) == v) {
+                        continue;
+                    }
+                    if (fn->is_selector() && aa->num_params() == 1 && strip_ann(aa->param(0)) == v) {
+                        bool matched_sel = false;
+                        for (size_t si = 0; si < cinfo.selectors.size(); ++si) {
+                            if (cinfo.selectors[si] == fn->name()) {
+                                used_sel_terms[si] = t;
+                                matched_sel = true;
+                                break;
+                            }
+                        }
+                        if (!matched_sel) { shallow_ok = false; break; }
+                        continue;
+                    }
+                    for (Term* p : aa->parameters()) stk.push_back(p);
+                } else if (t->is_let()) {
+                    for (Term* lv : t->as_let()->values()) stk.push_back(lv);
+                    stk.push_back(t->as_let()->subterm());
+                }
+            }
+            if (shallow_ok) {
+                TermMap shallow_sub;
+                for (const auto& [si, sel_term] : used_sel_terms) {
+                    FunctionSymbol* sel_fn = th.instantiate_dt_selector(ds->symbol(), ci, si, ds->args());
+                    Sort* fs = sel_fn->return_sort();
+                    Term* fv = th.create_fresh_term_variable("mbp_dt", fs);
+                    Term* fval = (si < mapp->num_params()) ? mapp->param(si) : meval.eval(sel_term);
+                    meval.set_fresh(fv, fval);
+                    shallow_sub[sel_term] = fv;
+                    if (fs->real_sort()->is_datatype_sort()) {
+                        if (dt_elim_set.insert(fv).second) dt_queue.push_back(fv);
+                    } else {
+                        local_fresh_vars.push_back(fv);
+                    }
+                }
+                for (Term*& l : cur) {
+                    Term* rewritten = transform_term(th, l, [&](Term* sub) -> Term* {
+                        if (!sub) return sub;
+                        if (auto it = shallow_sub.find(sub); it != shallow_sub.end()) return it->second;
+                        if (sub->is_application()) {
+                            auto* aa = sub->as_app();
+                            if (aa->function()->is_tester() && aa->num_params() == 1 &&
+                                strip_ann(aa->param(0)) == v && aa->function()->indices().size() == 1) {
+                                return (aa->function()->indices()[0] == cinfo.name)
+                                           ? th.true_term() : th.false_term();
+                            }
+                        }
+                        return sub;
+                    });
+                    l = simplify_mbp_term(th, rewritten);
+                }
+                dt_elim_set.erase(v);
+                dedup_and_clean_lits(th, cur);
+                continue;
+            }
+        }
+
+        // Full constructor expansion fallback: v = Ctor(f_1, ..., f_k)
+        FunctionSymbol* ctor_fn = th.instantiate_dt_constructor(ds->symbol(), ci, ds->args());
 
         std::vector<Term*> field_vars;
         field_vars.reserve(cinfo.selectors.size());
@@ -2843,7 +3696,7 @@ bool project_array_cube(Theory& th,
                         Term* inner = strip_ann(s_side->as_app()->param(0));
                         Term* idx = strip_ann(s_side->as_app()->param(1));
                         Term* val = strip_ann(s_side->as_app()->param(2));
-                        if (contains_term(idx, a) || contains_term(val, a)) return false;
+                        if (contains_term(idx, a) || !occurs_only_as_select_base(val, a)) return false;
 
                         // Exact equivalence:
                         //   store(inner, idx, val) = o_side
@@ -3139,6 +3992,42 @@ bool project_bv_cube(Theory& th,
                         eliminated = true;
                         break;
                     }
+                    uint32_t k = 0;
+                    BigInt odd;
+                    if (bv_factor_pow2(cv, w, k, odd) && k > 0 && k < w) {
+                        // Even coefficient: (2^k * odd) * v = -rest (mod 2^w)
+                        uint32_t w_lo = w - k;
+                        BigInt inv_lo;
+                        Term* v_val = meval.eval(v);
+                        if (bv_odd_inverse(odd, w_lo, inv_lo) &&
+                            v_val && v_val->is_constant() && v_val->as_const()->is_bitvec()) {
+                            coeffs.erase(it);
+                            for (auto& [_, c] : coeffs) c = bv_norm(-c, w);
+                            c_acc = bv_norm(-c_acc, w);
+                            Term* target = build_bv_affine_term(th, w, coeffs, c_acc);
+                            Term* low_cond = simplify_mbp_term(
+                                th, th.mk_eq(mk_bv_extract(th, target, k - 1, 0),
+                                             th.bitvec_const(BigInt(0), k)));
+                            BigInt sval = v_val->as_const()->as_bigint();
+                            BigInt hi_bits = bv_norm(sval >> w_lo, k);
+                            Term* f_hi = th.create_fresh_term_variable("mbp_bv", th.get_bitvec_sort(k));
+                            meval.set_fresh(f_hi, th.bitvec_const(hi_bits, k));
+                            if (bv_elim_set.insert(f_hi).second) bv_queue.push_back(f_hi);
+                            Term* tgt_hi = mk_bv_extract(th, target, w - 1, k);
+                            Term* sub_lo = inv_lo.is_one()
+                                               ? tgt_hi
+                                               : mk_bv_bin(th, smtlib::BVMUL, th.bitvec_const(inv_lo, w_lo), tgt_hi);
+                            Term* v_rhs = simplify_mbp_term(th, mk_bv_concat(th, f_hi, sub_lo));
+                            TermMap sub{{v, v_rhs}};
+                            cur.erase(cur.begin() + static_cast<std::ptrdiff_t>(i));
+                            for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, sub));
+                            cur.push_back(low_cond);
+                            bv_elim_set.erase(v);
+                            dedup_and_clean_lits(th, cur);
+                            eliminated = true;
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -3222,13 +4111,133 @@ bool collect_implicant_cube(Theory& th,
 
 namespace {
 
+// Normalize store-on-keep-array-with-elim-index patterns:
+//  - read-over-write `(select (store a i v) j)` even when `a` is kept and `i`/`v` is eliminated
+//  - redundant overwrite `(store (store a i1 v1) i2 v2)` when M(i1) == M(i2)
+//  - same-base kept-array store equalities `(= (store a i v) a)` -> `(= v (select a i))`
+//  - kept-array store equality propagation `(= b (store a i v))` into `(select b j)`
+void normalize_kept_array_stores(Theory& th,
+                                 const MbpEval& meval,
+                                 std::vector<Term*>& lits,
+                                 const TermSet& elim_set) {
+    bool changed = true;
+    int guard = 0;
+    TermSet propagated_selects;
+    while (changed && guard++ < 16) {
+        changed = false;
+        normalize_array_row(th, meval, lits, elim_set, false);
+
+        // 1. Redundant store-over-store overwrite when indices match in model.
+        std::vector<Term*> extra;
+        TermSet extra_seen;
+        for (Term*& lit : lits) {
+            if (!contains_any(lit, elim_set)) continue;
+            Term* nl = transform_term(th, lit, [&](Term* t) -> Term* {
+                if (!t || !t->is_application()) return t;
+                auto* app = t->as_app();
+                if (app->function()->name() != smtlib::STORE || app->num_params() != 3) return t;
+                Term* inner = strip_ann(app->param(0));
+                if (!inner->is_application() || inner->as_app()->function()->name() != smtlib::STORE ||
+                    inner->as_app()->num_params() != 3) return t;
+                if (!contains_any(t, elim_set)) return t;
+                Term* i2 = strip_ann(app->param(1));
+                Term* v2 = strip_ann(app->param(2));
+                Term* i1 = strip_ann(inner->as_app()->param(1));
+                Term* base = strip_ann(inner->as_app()->param(0));
+                if (values_equal(th, meval.eval(i1), meval.eval(i2))) {
+                    changed = true;
+                    Term* eq = simplify_mbp_term(th, th.mk_eq(i1, i2));
+                    if (eq != th.true_term() && extra_seen.insert(eq).second) extra.push_back(eq);
+                    return th.term(app->function(), base, i2, v2);
+                }
+                return t;
+            });
+            lit = simplify_mbp_term(th, nl);
+        }
+        for (Term* e : extra) lits.push_back(e);
+        if (!extra.empty()) dedup_and_clean_lits(th, lits);
+
+        // 2. Same-base store equalities on kept arrays touching elim_set:
+        //    (= (store ... base ...) (store ... base ...)) <=> /\_{k in keys} (= (select lhs k) (select rhs k))
+        for (size_t i = 0; i < lits.size(); ++i) {
+            if (!contains_any(lits[i], elim_set)) continue;
+            bool neg = false;
+            Term *lhs = nullptr, *rhs = nullptr;
+            if (!parse_eq_lit(lits[i], neg, lhs, rhs) || neg) continue;
+            if (!lhs->sort()->real_sort()->is_array_sort()) continue;
+            std::vector<std::pair<Term*, Term*>> wl, wr;
+            Term* bl = peel_store_chain(lhs, wl);
+            Term* br = peel_store_chain(rhs, wr);
+            if (bl == br && (!wl.empty() || !wr.empty())) {
+                FunctionSymbol* sel_f = th.get_select_fun(lhs->sort());
+                std::vector<Term*> keys;
+                TermSet seen_k;
+                for (const auto& [k, _] : wl) {
+                    if (seen_k.insert(k).second) keys.push_back(k);
+                }
+                for (const auto& [k, _] : wr) {
+                    if (seen_k.insert(k).second) keys.push_back(k);
+                }
+                lits.erase(lits.begin() + static_cast<std::ptrdiff_t>(i));
+                for (Term* k : keys) {
+                    lits.push_back(simplify_mbp_term(th, th.mk_eq(th.term(sel_f, lhs, k), th.term(sel_f, rhs, k))));
+                }
+                normalize_array_row(th, meval, lits, elim_set, false);
+                changed = true;
+                break;
+            }
+        }
+        if (changed) continue;
+
+        // 3. Propagate `(= kept_arr (store base i v))` (touching elim_set) into `(select kept_arr j)`
+        //    so ROW exposes `i = j` / `i != j` splits and eliminates `i` / `v` cleanly!
+        std::vector<std::pair<Term*, Term*>> kept_store_defs;
+        for (Term* lit : lits) {
+            if (!contains_any(lit, elim_set)) continue;
+            bool neg = false;
+            Term *lhs = nullptr, *rhs = nullptr;
+            if (!parse_eq_lit(lit, neg, lhs, rhs) || neg) continue;
+            if (!lhs->sort()->real_sort()->is_array_sort()) continue;
+            auto is_store_app = [](Term* t) {
+                return t && t->is_application() && t->as_app()->function()->name() == smtlib::STORE &&
+                       t->as_app()->num_params() == 3;
+            };
+            if (!is_store_app(lhs) && is_store_app(rhs) && !elim_set.count(lhs) && !contains_term(rhs, lhs)) {
+                kept_store_defs.emplace_back(lhs, rhs);
+            } else if (!is_store_app(rhs) && is_store_app(lhs) && !elim_set.count(rhs) && !contains_term(lhs, rhs)) {
+                kept_store_defs.emplace_back(rhs, lhs);
+            }
+        }
+        if (!kept_store_defs.empty()) {
+            for (Term*& lit : lits) {
+                Term* nl = transform_term(th, lit, [&](Term* t) -> Term* {
+                    if (!t || !t->is_application()) return t;
+                    auto* app = t->as_app();
+                    if (app->function()->name() != smtlib::SELECT || app->num_params() != 2) return t;
+                    if (!propagated_selects.insert(t).second) return t;
+                    Term* arr = strip_ann(app->param(0));
+                    for (const auto& [karr, sdef] : kept_store_defs) {
+                        if (arr == karr) {
+                            changed = true;
+                            return th.term(app->function(), sdef, app->param(1));
+                        }
+                    }
+                    return t;
+                });
+                lit = simplify_mbp_term(th, nl);
+            }
+            if (changed) normalize_array_row(th, meval, lits, elim_set, false);
+        }
+    }
+}
+
 void eliminate_all_vars(Theory& th,
                         MbpEval& meval,
                         std::vector<Term*>& cur,
                         std::vector<Term*> elim_vars) {
     if (elim_vars.empty()) return;
 
-    std::vector<Term*> dt_elims, arr_elims, bv_elims, real_elims, int_elims, discrete_elims;
+    std::vector<Term*> dt_elims, arr_elims, bv_elims, real_elims, int_elims, bool_elims, uninterp_elims;
     TermSet all_elims;
 
     auto route_var = [&](Term* v) {
@@ -3239,7 +4248,8 @@ void eliminate_all_vars(Theory& th,
         else if (rs->is_bitvec_sort()) bv_elims.push_back(v);
         else if (rs->is_real_sort()) real_elims.push_back(v);
         else if (rs->is_int_sort()) int_elims.push_back(v);
-        else discrete_elims.push_back(v);
+        else if (rs->is_bool_sort()) bool_elims.push_back(v);
+        else uninterp_elims.push_back(v);
     };
     for (Term* v : elim_vars) route_var(v);
 
@@ -3267,25 +4277,26 @@ void eliminate_all_vars(Theory& th,
     prune_eliminated(bv_elims);
     prune_eliminated(real_elims);
     prune_eliminated(int_elims);
-    prune_eliminated(discrete_elims);
+    prune_eliminated(bool_elims);
+    prune_eliminated(uninterp_elims);
 
-    // Helper: eliminate Bool / uninterpreted discrete variables via exact eq or model value.
-    auto elim_discrete = [&]() {
-        if (discrete_elims.empty()) return;
-        TermSet dset(discrete_elims.begin(), discrete_elims.end());
-        apply_exact_eq_substitutions(th, cur, dset);
-        TermMap dsub;
-        for (Term* v : discrete_elims) {
-            if (dset.count(v)) dsub[v] = meval.eval(v);
+    // Helper: eliminate Bool variables eagerly (true/false never leak aux symbols).
+    auto elim_bools = [&]() {
+        if (bool_elims.empty()) return;
+        TermSet bset(bool_elims.begin(), bool_elims.end());
+        apply_exact_eq_substitutions(th, cur, bset);
+        TermMap bsub;
+        for (Term* v : bool_elims) {
+            if (bset.count(v)) bsub[v] = meval.eval(v);
             all_elims.erase(v);
         }
-        if (!dsub.empty()) {
-            for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, dsub));
+        if (!bsub.empty()) {
+            for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, bsub));
             dedup_and_clean_lits(th, cur);
         }
-        discrete_elims.clear();
+        bool_elims.clear();
     };
-    elim_discrete();
+    elim_bools();
 
     // Stages 1 & 2: DT <-> Array fixpoint loop (handles nested DT-of-Array-of-DT!).
     for (int iter = 0; iter < 16 && (!dt_elims.empty() || !arr_elims.empty()); ++iter) {
@@ -3311,7 +4322,7 @@ void eliminate_all_vars(Theory& th,
                 dedup_and_clean_lits(th, cur);
                 dt_elims.clear();
             }
-            elim_discrete();
+            elim_bools();
         }
         if (!arr_elims.empty()) {
             std::vector<Term*> next;
@@ -3335,7 +4346,7 @@ void eliminate_all_vars(Theory& th,
                 dedup_and_clean_lits(th, cur);
                 arr_elims.clear();
             }
-            elim_discrete();
+            elim_bools();
         }
         if (!all_elims.empty()) {
             apply_exact_eq_substitutions(th, cur, all_elims);
@@ -3344,8 +4355,21 @@ void eliminate_all_vars(Theory& th,
             prune_eliminated(bv_elims);
             prune_eliminated(real_elims);
             prune_eliminated(int_elims);
-            prune_eliminated(discrete_elims);
+            prune_eliminated(bool_elims);
+            prune_eliminated(uninterp_elims);
         }
+    }
+
+    // Store-on-keep-array-with-elim-index normalization BEFORE BV/Real/Int stages!
+    if (!all_elims.empty()) {
+        normalize_kept_array_stores(th, meval, cur, all_elims);
+        apply_exact_eq_substitutions(th, cur, all_elims);
+        prune_eliminated(bv_elims);
+        prune_eliminated(real_elims);
+        prune_eliminated(int_elims);
+        prune_eliminated(bool_elims);
+        prune_eliminated(uninterp_elims);
+        elim_bools();
     }
 
     // Stage 3: BitVec MBP
@@ -3369,6 +4393,7 @@ void eliminate_all_vars(Theory& th,
         apply_exact_eq_substitutions(th, cur, all_elims);
         prune_eliminated(real_elims);
         prune_eliminated(int_elims);
+        prune_eliminated(uninterp_elims);
     }
 
     // Stage 4: LRA MBP (with per-variable fallback for vars trapped in non-arithmetic terms).
@@ -3427,6 +4452,60 @@ void eliminate_all_vars(Theory& th,
         int_elims.clear();
     }
 
+    // Stage 6: Deferred uninterpreted-sort elimination (after BV/LRA/LIA so fresh diff-witness
+    // index variables whose element values were already projected away disappear cleanly!).
+    if (!uninterp_elims.empty()) {
+        TermSet uset(uninterp_elims.begin(), uninterp_elims.end());
+        apply_exact_eq_substitutions(th, cur, uset);
+        for (Term* v : uninterp_elims) {
+            if (!uset.count(v)) { all_elims.erase(v); continue; }
+            bool present = false;
+            for (Term* l : cur) {
+                if (contains_term(l, v)) { present = true; break; }
+            }
+            if (!present) { all_elims.erase(v); continue; }
+
+            Term* repl = meval.eval(v);
+            // Avoid leaking synthetic model values when an existing kept term of the same sort
+            // satisfies all literals mentioning `v` under `meval`!
+            if (repl && repl->is_application() && repl->as_app()->function()->is_model_value()) {
+                Sort* vs = v->sort()->real_sort();
+                TermSet vis;
+                std::vector<Term*> stk(cur.begin(), cur.end());
+                std::vector<Term*> kept_cands;
+                while (!stk.empty()) {
+                    Term* t = strip_ann(stk.back());
+                    stk.pop_back();
+                    if (!t || !vis.insert(t).second) continue;
+                    if (t->sort()->real_sort()->equals_sort(vs) && !contains_any(t, all_elims) &&
+                        !(t->is_application() && t->as_app()->function()->is_model_value())) {
+                        kept_cands.push_back(t);
+                    }
+                    if (t->is_application()) {
+                        for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+                    }
+                }
+                for (Term* cand : kept_cands) {
+                    TermMap csub{{v, cand}};
+                    bool all_sat = true;
+                    for (Term* l : cur) {
+                        if (!contains_term(l, v)) continue;
+                        if (!meval.eval_bool(subst_ground_terms(th, l, csub))) {
+                            all_sat = false;
+                            break;
+                        }
+                    }
+                    if (all_sat) { repl = cand; break; }
+                }
+            }
+            TermMap vsub{{v, repl}};
+            for (Term*& l : cur) l = simplify_mbp_term(th, subst_ground_terms(th, l, vsub));
+            dedup_and_clean_lits(th, cur);
+            all_elims.erase(v);
+        }
+        uninterp_elims.clear();
+    }
+
     // Final safety guarantee: ensure NO eliminated or fresh variable leaks into `cur`.
     TermMap leak_sub;
     for (Term* v : elim_vars) {
@@ -3461,35 +4540,263 @@ Term* gen_wide(Theory& th,
                std::span<Term* const> formulas,
                std::span<Term* const> elim_vars,
                uint32_t cube_budget) {
-    // Wide Boolean-cube generalization over model-true disjunctive branches.
+    // Genuine recursive disjunctive implicant-cube enumeration with cube blocking
+    // and diversity-guided branch ordering up to `cube_budget`.
     MbpEval meval(th, eval_fn);
     EvalFn efn = meval.as_fn();
-    std::vector<Term*> disj_projs;
-    const uint32_t limit = cube_budget == 0 ? 64u : cube_budget;
-    std::vector<Term*> first_cube;
-    if (!collect_implicant_cube(th, efn, formulas, first_cube)) return th.false_term();
-    disj_projs.push_back(project_cube_lits(th, eval_fn, first_cube, elim_vars));
 
-    // Walk top-level OR disjunctions and union per-branch projections satisfied by M.
+    std::vector<std::pair<Term*, bool>> init_tasks;
+    init_tasks.reserve(formulas.size());
     for (Term* f : formulas) {
-        Term* sf = strip_ann(formula_unlet(f));
-        if (!is_bool_op(sf, smtlib::OR)) continue;
-        for (Term* br : sf->as_app()->parameters()) {
-            if (disj_projs.size() >= limit) break;
-            if (!eval_bool(th, efn, br)) continue;
-            std::vector<Term*> others;
-            others.push_back(br);
-            for (Term* g : formulas) {
-                if (g != f) others.push_back(g);
+        if (!f) continue;
+        Term* uf = strip_ann(formula_unlet(f));
+        if (!eval_bool(th, efn, uf)) return th.false_term();
+        init_tasks.emplace_back(uf, true);
+    }
+
+    const uint32_t limit = cube_budget == 0 ? 64u : cube_budget;
+    std::vector<std::vector<Term*>> blocked_cubes;
+    std::unordered_map<Term*, uint32_t, TermPtrHash, TermPtrEq> lit_freq;
+    std::vector<Term*> disj_projs;
+    TermSet seen_projs;
+
+    auto is_subsumed_by_blocked = [&](const TermSet& cur_set) -> bool {
+        for (const auto& b : blocked_cubes) {
+            if (b.size() > cur_set.size()) continue;
+            bool all_in = true;
+            for (Term* bl : b) {
+                if (!cur_set.count(bl)) { all_in = false; break; }
             }
-            std::vector<Term*> br_cube;
-            if (collect_implicant_cube(th, efn, others, br_cube)) {
-                Term* p = project_cube_lits(th, eval_fn, br_cube, elim_vars);
-                if (std::find(disj_projs.begin(), disj_projs.end(), p) == disj_projs.end()) {
-                    disj_projs.push_back(p);
+            if (all_in) return true;
+        }
+        return false;
+    };
+
+    auto branch_score = [&](Term* t, bool pol) -> uint32_t {
+        Term* s = strip_ann(t);
+        while (is_bool_op(s, smtlib::NOT) && s->as_app()->num_params() == 1) {
+            pol = !pol;
+            s = strip_ann(s->as_app()->param(0));
+        }
+        Term* lit = pol ? s : th.mk_not(s);
+        auto it = lit_freq.find(lit);
+        return it == lit_freq.end() ? 0u : it->second;
+    };
+
+    for (uint32_t iter = 0; iter < limit; ++iter) {
+        std::vector<Term*> found_cube;
+        TermSet cur_set;
+        std::vector<Term*> cur_lits;
+        uint32_t node_budget = 4096;
+
+        auto search = [&](auto&& self, std::vector<std::pair<Term*, bool>> tasks) -> bool {
+            if (node_budget == 0) return false;
+            --node_budget;
+
+            while (!tasks.empty()) {
+                auto [raw, pol] = tasks.back();
+                tasks.pop_back();
+                Term* t = strip_ann(raw);
+                if (!t) continue;
+                if (t->is_let()) t = strip_ann(formula_unlet(t));
+                while (is_bool_op(t, smtlib::NOT) && t->as_app()->num_params() == 1) {
+                    pol = !pol;
+                    t = strip_ann(t->as_app()->param(0));
+                    if (t && t->is_let()) t = strip_ann(formula_unlet(t));
+                }
+                if (t == th.true_term() || t == th.false_term()) continue;
+
+                if (t->is_application()) {
+                    auto* app = t->as_app();
+                    std::string_view nm = app->function()->name();
+                    auto ps = app->parameters();
+
+                    if ((nm == smtlib::AND && pol) || (nm == smtlib::OR && !pol)) {
+                        for (size_t i = ps.size(); i-- > 0;) tasks.emplace_back(ps[i], pol);
+                        continue;
+                    }
+                    if ((nm == smtlib::OR && pol) || (nm == smtlib::AND && !pol)) {
+                        std::vector<std::pair<Term*, bool>> cands;
+                        for (Term* p : ps) {
+                            if (eval_bool(th, efn, p) == pol) cands.emplace_back(p, pol);
+                        }
+                        if (cands.empty()) return false;
+                        std::stable_sort(cands.begin(), cands.end(), [&](const auto& a, const auto& b) {
+                            return branch_score(a.first, a.second) < branch_score(b.first, b.second);
+                        });
+                        for (const auto& br : cands) {
+                            auto next_tasks = tasks;
+                            next_tasks.push_back(br);
+                            size_t saved_sz = cur_lits.size();
+                            if (self(self, std::move(next_tasks))) return true;
+                            while (cur_lits.size() > saved_sz) {
+                                cur_set.erase(cur_lits.back());
+                                cur_lits.pop_back();
+                            }
+                            if (node_budget == 0) return false;
+                        }
+                        return false;
+                    }
+                    if (nm == smtlib::IMPLIES && ps.size() >= 2) {
+                        if (!pol) {
+                            tasks.emplace_back(ps.back(), false);
+                            for (size_t i = ps.size() - 1; i-- > 0;) tasks.emplace_back(ps[i], true);
+                            continue;
+                        }
+                        std::vector<std::pair<Term*, bool>> cands;
+                        for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                            if (!eval_bool(th, efn, ps[i])) cands.emplace_back(ps[i], false);
+                        }
+                        if (eval_bool(th, efn, ps.back())) cands.emplace_back(ps.back(), true);
+                        if (cands.empty()) return false;
+                        std::stable_sort(cands.begin(), cands.end(), [&](const auto& a, const auto& b) {
+                            return branch_score(a.first, a.second) < branch_score(b.first, b.second);
+                        });
+                        for (const auto& br : cands) {
+                            auto next_tasks = tasks;
+                            next_tasks.push_back(br);
+                            size_t saved_sz = cur_lits.size();
+                            if (self(self, std::move(next_tasks))) return true;
+                            while (cur_lits.size() > saved_sz) {
+                                cur_set.erase(cur_lits.back());
+                                cur_lits.pop_back();
+                            }
+                            if (node_budget == 0) return false;
+                        }
+                        return false;
+                    }
+                    if (nm == smtlib::ITE && ps.size() == 3) {
+                        bool cval = eval_bool(th, efn, ps[0]);
+                        bool both_match = (eval_bool(th, efn, ps[1]) == pol) &&
+                                          (eval_bool(th, efn, ps[2]) == pol);
+                        if (!both_match) {
+                            tasks.emplace_back(cval ? ps[1] : ps[2], pol);
+                            tasks.emplace_back(ps[0], cval);
+                            continue;
+                        }
+                        // Try active branch first, then condition-free `t /\ e` branch!
+                        for (int mode = 0; mode < 2; ++mode) {
+                            auto next_tasks = tasks;
+                            if (mode == 0) {
+                                next_tasks.emplace_back(cval ? ps[1] : ps[2], pol);
+                                next_tasks.emplace_back(ps[0], cval);
+                            } else {
+                                next_tasks.emplace_back(ps[2], pol);
+                                next_tasks.emplace_back(ps[1], pol);
+                            }
+                            size_t saved_sz = cur_lits.size();
+                            if (self(self, std::move(next_tasks))) return true;
+                            while (cur_lits.size() > saved_sz) {
+                                cur_set.erase(cur_lits.back());
+                                cur_lits.pop_back();
+                            }
+                            if (node_budget == 0) return false;
+                        }
+                        return false;
+                    }
+                    if (nm == smtlib::EQUALS && ps.size() == 2 && ps[0]->sort()->is_bool_sort()) {
+                        Term* p0 = strip_ann(ps[0]);
+                        Term* p1 = strip_ann(ps[1]);
+                        if (!is_bare_bool_sym(th, p0) || !is_bare_bool_sym(th, p1)) {
+                            tasks.emplace_back(p1, eval_bool(th, efn, p1));
+                            tasks.emplace_back(p0, eval_bool(th, efn, p0));
+                            continue;
+                        }
+                    }
+                    if (nm == smtlib::XOR && ps.size() >= 2 && ps[0]->sort()->is_bool_sort()) {
+                        for (size_t i = ps.size(); i-- > 0;) {
+                            tasks.emplace_back(ps[i], eval_bool(th, efn, ps[i]));
+                        }
+                        continue;
+                    }
+                    if (nm == smtlib::EQUALS && ps.size() > 2) {
+                        if (pol) {
+                            for (size_t i = ps.size() - 1; i-- > 0;) {
+                                tasks.emplace_back(th.mk_eq(ps[i], ps[i + 1]), true);
+                            }
+                            continue;
+                        }
+                        std::vector<std::pair<Term*, bool>> cands;
+                        for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                            Term* eqi = th.mk_eq(ps[i], ps[i + 1]);
+                            if (!eval_bool(th, efn, eqi)) cands.emplace_back(eqi, false);
+                        }
+                        if (cands.empty()) return false;
+                        for (const auto& br : cands) {
+                            auto next_tasks = tasks;
+                            next_tasks.push_back(br);
+                            size_t saved_sz = cur_lits.size();
+                            if (self(self, std::move(next_tasks))) return true;
+                            while (cur_lits.size() > saved_sz) {
+                                cur_set.erase(cur_lits.back());
+                                cur_lits.pop_back();
+                            }
+                            if (node_budget == 0) return false;
+                        }
+                        return false;
+                    }
+                    if (nm == smtlib::DISTINCT && ps.size() >= 2) {
+                        if (pol) {
+                            for (size_t i = 0; i < ps.size(); ++i) {
+                                for (size_t j = i + 1; j < ps.size(); ++j) {
+                                    tasks.emplace_back(th.mk_eq(ps[i], ps[j]), false);
+                                }
+                            }
+                            continue;
+                        }
+                        std::vector<std::pair<Term*, bool>> cands;
+                        for (size_t i = 0; i < ps.size(); ++i) {
+                            for (size_t j = i + 1; j < ps.size(); ++j) {
+                                Term* eq = th.mk_eq(ps[i], ps[j]);
+                                if (eval_bool(th, efn, eq)) cands.emplace_back(eq, true);
+                            }
+                        }
+                        if (cands.empty()) return false;
+                        for (const auto& br : cands) {
+                            auto next_tasks = tasks;
+                            next_tasks.push_back(br);
+                            size_t saved_sz = cur_lits.size();
+                            if (self(self, std::move(next_tasks))) return true;
+                            while (cur_lits.size() > saved_sz) {
+                                cur_set.erase(cur_lits.back());
+                                cur_lits.pop_back();
+                            }
+                            if (node_budget == 0) return false;
+                        }
+                        return false;
+                    }
+                }
+
+                // Atomic literal leaf
+                Term* lit = pol ? t : th.mk_not(t);
+                if (cur_set.insert(lit).second) {
+                    cur_lits.push_back(lit);
+                    if (is_subsumed_by_blocked(cur_set)) return false;
                 }
             }
+
+            if (is_subsumed_by_blocked(cur_set)) return false;
+            found_cube = cur_lits;
+            return true;
+        };
+
+        if (!search(search, init_tasks)) break;
+        std::vector<Term*> sorted_c = found_cube;
+        std::sort(sorted_c.begin(), sorted_c.end());
+        blocked_cubes.push_back(std::move(sorted_c));
+        for (Term* l : found_cube) ++lit_freq[l];
+
+        Term* p = project_cube_lits(th, eval_fn, found_cube, elim_vars);
+        if (p == th.true_term()) return th.true_term();
+        if (p && p != th.false_term() && seen_projs.insert(p).second) {
+            disj_projs.push_back(p);
         }
+    }
+
+    if (disj_projs.empty()) {
+        std::vector<Term*> fallback_cube;
+        if (!collect_implicant_cube(th, efn, formulas, fallback_cube)) return th.false_term();
+        return project_cube_lits(th, eval_fn, fallback_cube, elim_vars);
     }
     return mk_or_list(th, disj_projs);
 }

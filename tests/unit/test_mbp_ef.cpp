@@ -3,6 +3,7 @@
 #include "exists_forall/ef_solver.hpp"
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
+#include "logic/term_utils.hpp"
 #include "logic/theory.hpp"
 #include "model/mbp/mbp.hpp"
 
@@ -866,6 +867,934 @@ static void test_multitheory_generalize_model() {
     ++g_passed;
 }
 
+// =========================================================================
+// Rigorous SMT-Backed MBP Soundness & Model-Preservation Property Tests
+// =========================================================================
+
+static bool term_has_mbp_leak(const Term* root) {
+    if (!root) return false;
+    std::vector<const Term*> stk{root};
+    while (!stk.empty()) {
+        const Term* t = stk.back();
+        stk.pop_back();
+        if (!t) continue;
+        if (t->is_variable()) {
+            std::string_view nm = t->as_var()->name();
+            if (nm.starts_with("mbp_")) return true;
+        } else if (t->is_annotated()) {
+            stk.push_back(t->as_annot()->subterm());
+        } else if (t->is_let()) {
+            for (Term* v : t->as_let()->values()) stk.push_back(v);
+            stk.push_back(t->as_let()->subterm());
+        } else if (t->is_application()) {
+            const FunctionSymbol* fn = t->as_app()->function();
+            if (fn->is_model_value()) return true;
+            for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+        }
+    }
+    return false;
+}
+
+// Verify BOTH `M |= G` (SAT) AND `G => qe_formula` (UNSAT of `G /\ !qe_formula`).
+static void check_mbp_sound_and_model_true(const std::string& decls,
+                                           const std::string& model_asserts,
+                                           const std::string& proj_str,
+                                           const std::string& qe_str,
+                                           const std::string& logic = "ALL") {
+    {
+        std::ostringstream smt;
+        smt << "(set-logic " << logic << ")\n"
+            << decls << "\n"
+            << model_asserts << "\n"
+            << "(assert " << proj_str << ")\n(check-sat)\n";
+        std::string r = trim(run_smt2(smt.str(), {{":ef-solver", "off"}}));
+        if (r != "sat") {
+            std::cerr << "MODEL PRESERVATION FAILED (got " << r << "):\n" << smt.str() << "\nQE: " << qe_str << "\n";
+        }
+        CHECK(r == "sat");
+    }
+    {
+        std::ostringstream smt;
+        smt << "(set-logic " << logic << ")\n"
+            << decls << "\n"
+            << "(assert " << proj_str << ")\n"
+            << "(assert (not " << qe_str << "))\n(check-sat)\n";
+        std::string ef_opt = (qe_str.rfind("(exists", 0) == 0) ? "on" : "off";
+        std::string r = trim(run_smt2(smt.str(), {{":ef-solver", ef_opt}}));
+        if (r != "unsat") {
+            std::cerr << "IMPLICATION SOUNDNESS FAILED (got " << r << "):\n" << smt.str() << "\n";
+        }
+        CHECK(r == "unsat");
+    }
+}
+
+static void test_bv_mbp_advanced_soundness() {
+    Theory th;
+    th.set_logic(Logics::all_logic());
+    Sort* bv8 = th.get_bitvec_sort(8);
+    Sort* bv4 = th.get_bitvec_sort(4);
+    Sort* s2[2] = {bv8, bv8};
+    Sort* s2_4[2] = {bv4, bv4};
+
+    Term* v = th.term(th.declare_fun("v", {}, bv8));
+    Term* x = th.term(th.declare_fun("x", {}, bv8));
+    Term* y = th.term(th.declare_fun("y", {}, bv8));
+    Term* z = th.term(th.declare_fun("z", {}, bv8));
+
+    const std::string decl8 =
+        "(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8)) (declare-const z (_ BitVec 8))";
+
+    // 1. Even-coefficient BV multiplication: (= (bvmul #x06 v) y) /\ (= (extract 0 0 v) #b1)
+    //    6 = 2 * 3, 3^{-1} mod 128 = 43 (0x2b).
+    //    M(v) = 0x53 (83), M(y) = (6 * 83) mod 256 = 0xf2 (242).
+    //    Even mul must keep `y` symbolic (not pin `v = 0x53`!) while enforcing low-bit divisibility `y[0]=0`!
+    {
+        std::array<std::string_view, 2> i00{"0", "0"};
+        Sort* s1[1] = {bv8};
+        Term* lsb_v = th.term(th.get_function_with_result(smtlib::EXTRACT, i00, nullptr, s1), v);
+        std::vector<Term*> lits = {
+            th.mk_eq(th.term(th.get_function(smtlib::BVMUL, s2), th.bitvec_const(BigInt(6), 8), v), y),
+            th.mk_eq(lsb_v, th.bitvec_const(BigInt(1), 1)),
+        };
+        auto eval = [&](Term* t) -> Term* {
+            if (t == v) return th.bitvec_const(BigInt(0x53), 8);
+            if (t == y) return th.bitvec_const(BigInt(0xf2), 8);
+            return t;
+        };
+        std::vector<Term*> out;
+        CHECK(mbp::project_bv_cube(th, eval, lits, {v}, out));
+        for (Term* l : out) { CHECK(!term_contains_symbol(l, v)); CHECK(!term_has_mbp_leak(l)); }
+        std::string ps = format_cube_conj(out);
+        // Exact QE: y[0:0] = 0 /\ (43 * y[7:1])[0:0] = 1 (which equals y[1:1] = 1!)
+        std::string qe = "(and (= ((_ extract 0 0) y) #b0) (= ((_ extract 0 0) (bvmul (_ bv43 7) ((_ extract 7 1) y))) #b1))";
+        check_mbp_sound_and_model_true(decl8, "(assert (= y #xf2))", ps, qe, "QF_BV");
+        // Verify symbolic generality: y = #x06 (v = 1) must ALSO satisfy `ps` (would fail if v were pinned to 0x53)!
+        std::ostringstream gen_chk;
+        gen_chk << "(set-logic QF_BV)\n" << decl8 << "\n(assert (= y #x06))\n(assert " << ps << ")\n(check-sat)\n";
+        CHECK(trim(run_smt2(gen_chk.str())) == "sat");
+    }
+
+    // 2. Affine even-coefficient BV equation: (= (bvadd (bvmul #x04 v) x) y)
+    //    M(v) = 0x25, M(x) = 0x10, M(y) = (4*0x25 + 0x10) mod 256 = 0xa4.
+    {
+        std::vector<Term*> lits = {
+            th.mk_eq(th.term(th.get_function(smtlib::BVADD, s2),
+                             th.term(th.get_function(smtlib::BVMUL, s2), th.bitvec_const(BigInt(4), 8), v), x),
+                     y),
+        };
+        auto eval = [&](Term* t) -> Term* {
+            if (t == v) return th.bitvec_const(BigInt(0x25), 8);
+            if (t == x) return th.bitvec_const(BigInt(0x10), 8);
+            if (t == y) return th.bitvec_const(BigInt(0xa4), 8);
+            return t;
+        };
+        std::vector<Term*> out;
+        CHECK(mbp::project_bv_cube(th, eval, lits, {v}, out));
+        for (Term* l : out) { CHECK(!term_contains_symbol(l, v)); CHECK(!term_has_mbp_leak(l)); }
+        std::string ps = format_cube_conj(out);
+        // Exact QE: (y - x) divisible by 4, i.e., ((_ extract 1 0) (bvsub y x)) = #b00
+        std::string qe = "(= ((_ extract 1 0) (bvsub y x)) #b00)";
+        check_mbp_sound_and_model_true(decl8, "(assert (= x #x10)) (assert (= y #xa4))", ps, qe, "QF_BV");
+        // Symbolic generality: x = #x03, y = #x07 also satisfies ps!
+        std::ostringstream gen_chk;
+        gen_chk << "(set-logic QF_BV)\n" << decl8 << "\n(assert (= x #x03)) (assert (= y #x07))\n(assert " << ps << ")\n(check-sat)\n";
+        CHECK(trim(run_smt2(gen_chk.str())) == "sat");
+    }
+
+    // 3. Constant shifts: bvshl, bvlshr, bvashr
+    // 3a. (= (bvshl v #x02) x) /\ (= (bvlshr v #x02) y)
+    //     M(v) = 0x5c (0101_1100): bvshl=0x70, bvlshr=0x17
+    {
+        std::vector<Term*> lits = {
+            th.mk_eq(th.term(th.get_function(smtlib::BVSHL, s2), v, th.bitvec_const(BigInt(2), 8)), x),
+            th.mk_eq(th.term(th.get_function(smtlib::BVLSHR, s2), v, th.bitvec_const(BigInt(2), 8)), y),
+        };
+        auto eval = [&](Term* t) -> Term* {
+            if (t == v) return th.bitvec_const(BigInt(0x5c), 8);
+            if (t == x) return th.bitvec_const(BigInt(0x70), 8);
+            if (t == y) return th.bitvec_const(BigInt(0x17), 8);
+            return t;
+        };
+        std::vector<Term*> out;
+        CHECK(mbp::project_bv_cube(th, eval, lits, {v}, out));
+        for (Term* l : out) { CHECK(!term_contains_symbol(l, v)); CHECK(!term_has_mbp_leak(l)); }
+        std::string ps = format_cube_conj(out);
+        // Exact QE: x[1:0]=0 /\ y[7:6]=0 /\ x[7:4]=y[3:0] (overlap bits v[5:2]!)
+        std::string qe = "(and (= ((_ extract 1 0) x) #b00) (= ((_ extract 7 6) y) #b00) (= ((_ extract 7 4) x) ((_ extract 3 0) y)))";
+        check_mbp_sound_and_model_true(decl8, "(assert (= x #x70)) (assert (= y #x17))", ps, qe, "QF_BV");
+    }
+    // 3b. (= (bvashr v #x03) x) with negative M(v) = 0x95 -> M(x) = 0xf2 (1111_0010)
+    {
+        std::vector<Term*> lits = {
+            th.mk_eq(th.term(th.get_function(smtlib::BVASHR, s2), v, th.bitvec_const(BigInt(3), 8)), x),
+        };
+        auto eval = [&](Term* t) -> Term* {
+            if (t == v) return th.bitvec_const(BigInt(0x95), 8);
+            if (t == x) return th.bitvec_const(BigInt(0xf2), 8);
+            return t;
+        };
+        std::vector<Term*> out;
+        CHECK(mbp::project_bv_cube(th, eval, lits, {v}, out));
+        for (Term* l : out) { CHECK(!term_contains_symbol(l, v)); CHECK(!term_has_mbp_leak(l)); }
+        std::string ps = format_cube_conj(out);
+        // Exact QE: top 3 bits of x equal bit 4 of x!
+        std::string qe = "(= ((_ extract 7 5) x) ((_ repeat 3) ((_ extract 4 4) x)))";
+        check_mbp_sound_and_model_true(decl8, "(assert (= x #xf2))", ps, qe, "QF_BV");
+        // Also positive x = #x05 must satisfy ps!
+        std::ostringstream gen_chk;
+        gen_chk << "(set-logic QF_BV)\n" << decl8 << "\n(assert (= x #x05))\n(assert " << ps << ")\n(check-sat)\n";
+        CHECK(trim(run_smt2(gen_chk.str())) == "sat");
+    }
+
+    // 4. Constant-mask bitwise equations: (= (bvand #x0f v) x) /\ (= (bvand #xf0 v) y) /\ (= (bvor #x3c v) z)
+    //    M(v) = 0xab -> x = 0x0b, y = 0xa0, z = 0xbf
+    {
+        std::vector<Term*> lits = {
+            th.mk_eq(th.term(th.get_function(smtlib::BVAND, s2), th.bitvec_const(BigInt(0x0f), 8), v), x),
+            th.mk_eq(th.term(th.get_function(smtlib::BVAND, s2), th.bitvec_const(BigInt(0xf0), 8), v), y),
+            th.mk_eq(th.term(th.get_function(smtlib::BVOR, s2), th.bitvec_const(BigInt(0x3c), 8), v), z),
+        };
+        auto eval = [&](Term* t) -> Term* {
+            if (t == v) return th.bitvec_const(BigInt(0xab), 8);
+            if (t == x) return th.bitvec_const(BigInt(0x0b), 8);
+            if (t == y) return th.bitvec_const(BigInt(0xa0), 8);
+            if (t == z) return th.bitvec_const(BigInt(0xbf), 8);
+            return t;
+        };
+        std::vector<Term*> out;
+        CHECK(mbp::project_bv_cube(th, eval, lits, {v}, out));
+        for (Term* l : out) { CHECK(!term_contains_symbol(l, v)); CHECK(!term_has_mbp_leak(l)); }
+        std::string ps = format_cube_conj(out);
+        // Exact QE: v is uniquely determined as (bvor x y), so x[7:4]=0 /\ y[3:0]=0 /\ (bvor #x3c (bvor x y)) = z
+        std::string qe = "(and (= ((_ extract 7 4) x) #x0) (= ((_ extract 3 0) y) #x0) (= (bvor #x3c (bvor x y)) z))";
+        check_mbp_sound_and_model_true(decl8, "(assert (= x #x0b)) (assert (= y #xa0)) (assert (= z #xbf))", ps, qe, "QF_BV");
+        // Verify symbolic generality: v = 0x41 -> x = 0x01, y = 0x40, z = 0x7d must also satisfy ps!
+        std::ostringstream gen_chk;
+        gen_chk << "(set-logic QF_BV)\n" << decl8
+                << "\n(assert (= x #x01)) (assert (= y #x40)) (assert (= z #x7d))\n(assert " << ps << ")\n(check-sat)\n";
+        CHECK(trim(run_smt2(gen_chk.str())) == "sat");
+    }
+
+    // 5. Mixed signed + unsigned bounds on the same `v` (both non-negative and negative model sign bit!)
+    //    5a. Non-negative M(v)=5: (bvslt x v) /\ (bvule v y) /\ (bvsle v z) with M(x)=-3 (0xfd), M(y)=20, M(z)=10
+    {
+        std::vector<Term*> lits = {
+            th.term(th.get_function(smtlib::BVSLT, s2), x, v),
+            th.term(th.get_function(smtlib::BVULE, s2), v, y),
+            th.term(th.get_function(smtlib::BVSLE, s2), v, z),
+        };
+        auto eval = [&](Term* t) -> Term* {
+            if (t == x) return th.bitvec_const(BigInt(0xfd), 8);
+            if (t == v) return th.bitvec_const(BigInt(5), 8);
+            if (t == y) return th.bitvec_const(BigInt(20), 8);
+            if (t == z) return th.bitvec_const(BigInt(10), 8);
+            return t;
+        };
+        std::vector<Term*> out;
+        CHECK(mbp::project_bv_cube(th, eval, lits, {v}, out));
+        for (Term* l : out) { CHECK(!term_contains_symbol(l, v)); CHECK(!term_has_mbp_leak(l)); }
+        std::string ps = format_cube_conj(out);
+        // Verify using witness v = #x00 (since x <s 0 <=u y,z whenever x is neg and z >=s 0!)
+        // Even stronger: check against exact 4-bit version below + witness here:
+        std::string qe_wit = "(and (bvslt x #x00) (bvule #x00 y) (bvsle #x00 z))";
+        check_mbp_sound_and_model_true(decl8, "(assert (= x #xfd)) (assert (= y #x14)) (assert (= z #x0a))",
+                                       ps, qe_wit, "QF_BV");
+    }
+    //    5b. Negative M(v)=0xf0 (-16): (bvuge v x) /\ (bvslt v y) /\ (bvsle z v)
+    //        with M(x)=0xe0, M(y)=0x05 (+5), M(z)=0xd0 (-48)
+    {
+        std::vector<Term*> lits = {
+            th.term(th.get_function(smtlib::BVUGE, s2), v, x),
+            th.term(th.get_function(smtlib::BVSLT, s2), v, y),
+            th.term(th.get_function(smtlib::BVSLE, s2), z, v),
+        };
+        auto eval = [&](Term* t) -> Term* {
+            if (t == v) return th.bitvec_const(BigInt(0xf0), 8);
+            if (t == x) return th.bitvec_const(BigInt(0xe0), 8);
+            if (t == y) return th.bitvec_const(BigInt(0x05), 8);
+            if (t == z) return th.bitvec_const(BigInt(0xd0), 8);
+            return t;
+        };
+        std::vector<Term*> out;
+        CHECK(mbp::project_bv_cube(th, eval, lits, {v}, out));
+        for (Term* l : out) { CHECK(!term_contains_symbol(l, v)); CHECK(!term_has_mbp_leak(l)); }
+        std::string ps = format_cube_conj(out);
+        // Exact witness: v = max_u(x, z, #x80) = x (since M(x)=0xe0 >= M(z)=0xd0 >= 0x80)
+        std::string qe_wit = "(and (bvuge x x) (bvslt x y) (bvsle z x))";
+        check_mbp_sound_and_model_true(decl8, "(assert (= x #xe0)) (assert (= y #x05)) (assert (= z #xd0))",
+                                       ps, qe_wit, "QF_BV");
+    }
+
+    // 6. Affine-offset BV bounds (both no-overflow AND wraparound!) on 4-bit BV with EXACT 16-way QE check!
+    {
+        Term* v4 = th.term(th.declare_fun("v4", {}, bv4));
+        Term* a4 = th.term(th.declare_fun("a4", {}, bv4));
+        Term* b4 = th.term(th.declare_fun("b4", {}, bv4));
+        Term* c4 = th.term(th.declare_fun("c4", {}, bv4));
+        const std::string decl4 =
+            "(declare-const a4 (_ BitVec 4)) (declare-const b4 (_ BitVec 4)) (declare-const c4 (_ BitVec 4))";
+
+        auto exact_qe_4bit = [&](const std::vector<Term*>& lits) -> std::string {
+            std::ostringstream oss;
+            oss << "(or";
+            for (uint64_t val = 0; val < 16; ++val) {
+                std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> sub{{v4, th.bitvec_const(BigInt(val), 4)}};
+                oss << " (and";
+                for (Term* l : lits) {
+                    Term* sl = transform_term(th, l, [&](Term* t) { return t == v4 ? sub[v4] : t; });
+                    oss << " " << print_term::format_term(sl, false);
+                }
+                oss << ")";
+            }
+            oss << ")";
+            return oss.str();
+        };
+
+        // 6a. No-overflow affine unsigned + signed: (bvule (bvadd v4 c4) b4) /\ (bvuge v4 a4) /\ (bvsle (bvsub v4 #x1) b4)
+        std::vector<Term*> lits_no_ov = {
+            th.term(th.get_function(smtlib::BVULE, s2_4),
+                    th.term(th.get_function(smtlib::BVADD, s2_4), v4, c4), b4),
+            th.term(th.get_function(smtlib::BVUGE, s2_4), v4, a4),
+            th.term(th.get_function(smtlib::BVSLE, s2_4),
+                    th.term(th.get_function(smtlib::BVSUB, s2_4), v4, th.bitvec_const(BigInt(1), 4)), b4),
+        };
+        // Model 1 (no wrap): v4=3, c4=2, a4=1, b4=6
+        {
+            auto eval = [&](Term* t) -> Term* {
+                if (t == v4) return th.bitvec_const(BigInt(3), 4);
+                if (t == c4) return th.bitvec_const(BigInt(2), 4);
+                if (t == a4) return th.bitvec_const(BigInt(1), 4);
+                if (t == b4) return th.bitvec_const(BigInt(6), 4);
+                return t;
+            };
+            std::vector<Term*> out;
+            CHECK(mbp::project_bv_cube(th, eval, lits_no_ov, {v4}, out));
+            for (Term* l : out) { CHECK(!term_contains_symbol(l, v4)); CHECK(!term_has_mbp_leak(l)); }
+            check_mbp_sound_and_model_true(
+                decl4, "(assert (= a4 #x1)) (assert (= b4 #x6)) (assert (= c4 #x2))",
+                format_cube_conj(out), exact_qe_4bit(lits_no_ov), "QF_BV");
+        }
+        // Model 2 (unsigned wraparound!): v4=14 (0xe), c4=5 -> v4+c4 = 3 <=u b4=4, a4=12 (0xc), v4-1=13 (-3) <=s 4!
+        {
+            auto eval = [&](Term* t) -> Term* {
+                if (t == v4) return th.bitvec_const(BigInt(14), 4);
+                if (t == c4) return th.bitvec_const(BigInt(5), 4);
+                if (t == a4) return th.bitvec_const(BigInt(12), 4);
+                if (t == b4) return th.bitvec_const(BigInt(4), 4);
+                return t;
+            };
+            std::vector<Term*> out;
+            CHECK(mbp::project_bv_cube(th, eval, lits_no_ov, {v4}, out));
+            for (Term* l : out) { CHECK(!term_contains_symbol(l, v4)); CHECK(!term_has_mbp_leak(l)); }
+            check_mbp_sound_and_model_true(
+                decl4, "(assert (= a4 #xc)) (assert (= b4 #x4)) (assert (= c4 #x5))",
+                format_cube_conj(out), exact_qe_4bit(lits_no_ov), "QF_BV");
+        }
+    }
+
+    std::cout << "[PASS] test_bv_mbp_advanced_soundness\n";
+    ++g_passed;
+}
+
+static void test_array_dt_mbp_advanced_soundness() {
+    // 1. Uninterpreted-sort index diff witness: (not (= a b)) over (Array U Int) with differing const defaults
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Sort* u_s = th.get_sort(th.declare_sort("U", 0), {}, {});
+        Sort* is = th.int_sort();
+        Sort* aus = th.get_array_sort(u_s, is);
+        Term* a = th.term(th.declare_fun("a", {}, aus));
+        Term* b = th.term(th.declare_fun("b", {}, aus));
+        Term* u0 = th.term(th.declare_fun("u0", {}, u_s));
+        Term* ma = th.term(th.get_store_fun(aus), th.term(th.get_const_array_fun(aus), th.numeral(0, is)),
+                           u0, th.numeral(5, is));
+        Term* mb = th.term(th.get_store_fun(aus), th.term(th.get_const_array_fun(aus), th.numeral(1, is)),
+                           u0, th.numeral(5, is));
+        auto eval = [&](Term* t) -> Term* {
+            if (t == a) return ma;
+            if (t == b) return mb;
+            if (t == u0) return u0;
+            return t;
+        };
+        std::vector<Term*> lits = {th.mk_not(th.mk_eq(a, b))};
+        std::vector<Term*> out;
+        CHECK(mbp::project_array_cube(th, eval, lits, {a}, out));
+        for (Term* l : out) { CHECK(!term_contains_symbol(l, a)); CHECK(!term_has_mbp_leak(l)); }
+        // Exists a : (Array U Int). a != b is identically true!
+        std::string ps = format_cube_conj(out);
+        check_mbp_sound_and_model_true(
+            "(declare-sort U 0) (declare-const b (Array U Int)) (declare-const u0 U)",
+            "(assert (= b (store ((as const (Array U Int)) 1) u0 5)))",
+            ps, "true", "ALL");
+    }
+
+    // 2. Datatype-sort index diff witness: (not (= a b)) /\ (= (select a nil) x) over (Array List Int)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Sort* is = th.int_sort();
+        SortSymbol* lsym = th.declare_datatype_symbol("List", 0);
+        Sort* ls = th.get_sort(lsym, {}, {});
+        std::vector<DataTypeConstructor> ctors(2);
+        ctors[0].name = "nil";
+        ctors[1].name = "cons";
+        ctors[1].selectors = {"hd", "tl"};
+        ctors[1].selector_sorts = {is, ls};
+        th.register_datatype_constructors(lsym, {}, std::move(ctors));
+        FunctionSymbol* nil_f = th.instantiate_dt_constructor(lsym, 0, {});
+
+        Sort* als = th.get_array_sort(ls, is);
+        Term* a = th.term(th.declare_fun("a", {}, als));
+        Term* b = th.term(th.declare_fun("b", {}, als));
+        Term* x = th.term(th.declare_fun("x", {}, is));
+        Term* nil_t = th.term(nil_f);
+
+        Term* ma = th.term(th.get_store_fun(als), th.term(th.get_const_array_fun(als), th.numeral(0, is)),
+                           nil_t, th.numeral(7, is));
+        Term* mb = th.term(th.get_store_fun(als), th.term(th.get_const_array_fun(als), th.numeral(1, is)),
+                           nil_t, th.numeral(7, is));
+        auto eval = [&](Term* t) -> Term* {
+            if (t == a) return ma;
+            if (t == b) return mb;
+            if (t == x) return th.numeral(7, is);
+            return t;
+        };
+        std::vector<Term*> lits = {
+            th.mk_not(th.mk_eq(a, b)),
+            th.mk_eq(th.term(th.get_select_fun(als), a, nil_t), x),
+        };
+        std::vector<Term*> out;
+        CHECK(mbp::project_array_cube(th, eval, lits, {a}, out));
+        for (Term* l : out) { CHECK(!term_contains_symbol(l, a)); CHECK(!term_has_mbp_leak(l)); }
+        // Because List is infinite, for any b, x there exists a with a[nil]=x and a != b!
+        check_mbp_sound_and_model_true(
+            "(declare-datatypes ((List 0)) (((nil) (cons (hd Int) (tl List)))))\n"
+            "(declare-const b (Array List Int)) (declare-const x Int)",
+            "(assert (= b (store ((as const (Array List Int)) 1) nil 7))) (assert (= x 7))",
+            format_cube_conj(out), "true", "ALL");
+    }
+
+    // 3. Nested 2D array update store-chain inversion:
+    //    (= m2 (store m i (store (select m i) j v))) /\ (= (select (select m i2) j2) x)
+    //    Eliminate `m` keeping `m2, i, j, v, i2, j2, x` (with M(i) != M(i2))!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Sort* is = th.int_sort();
+        Sort* a1 = th.get_array_sort(is, is);
+        Sort* a2 = th.get_array_sort(is, a1);
+        auto* sel1 = th.get_select_fun(a1);
+        auto* sto1 = th.get_store_fun(a1);
+        auto* sel2 = th.get_select_fun(a2);
+        auto* sto2 = th.get_store_fun(a2);
+
+        Term* m = th.term(th.declare_fun("m", {}, a2));
+        Term* m2 = th.term(th.declare_fun("m2", {}, a2));
+        Term* i = th.term(th.declare_fun("i", {}, is));
+        Term* j = th.term(th.declare_fun("j", {}, is));
+        Term* v = th.term(th.declare_fun("v", {}, is));
+        Term* i2 = th.term(th.declare_fun("i2", {}, is));
+        Term* j2 = th.term(th.declare_fun("j2", {}, is));
+        Term* x = th.term(th.declare_fun("x", {}, is));
+
+        Term* row0 = th.term(th.get_const_array_fun(a1), th.numeral(3, is));
+        Term* mm = th.term(th.get_const_array_fun(a2), row0);
+        Term* row_upd = th.term(sto1, row0, th.numeral(2, is), th.numeral(9, is));
+        Term* mm2 = th.term(sto2, mm, th.numeral(1, is), row_upd);
+
+        auto eval = [&](Term* t) -> Term* {
+            if (t == m) return mm;
+            if (t == m2) return mm2;
+            if (t == i) return th.numeral(1, is);
+            if (t == j) return th.numeral(2, is);
+            if (t == v) return th.numeral(9, is);
+            if (t == i2) return th.numeral(4, is);
+            if (t == j2) return th.numeral(5, is);
+            if (t == x) return th.numeral(3, is);
+            return t;
+        };
+        std::vector<Term*> lits = {
+            th.mk_eq(m2, th.term(sto2, m, i, th.term(sto1, th.term(sel2, m, i), j, v))),
+            th.mk_eq(th.term(sel1, th.term(sel2, m, i2), j2), x),
+        };
+        std::vector<Term*> out;
+        CHECK(mbp::project_array_cube(th, eval, lits, {m}, out));
+        for (Term* l : out) { CHECK(!term_contains_symbol(l, m)); CHECK(!term_has_mbp_leak(l)); }
+        std::string ps = format_cube_conj(out);
+        // Must preserve symbolic relation: m2[i][j] = v /\ (i != i2 => m2[i2][j2] = x)!
+        std::string decls =
+            "(declare-const m2 (Array Int (Array Int Int)))\n"
+            "(declare-const i Int) (declare-const j Int) (declare-const v Int)\n"
+            "(declare-const i2 Int) (declare-const j2 Int) (declare-const x Int)";
+        std::string m_ass =
+            "(assert (= i 1)) (assert (= j 2)) (assert (= v 9)) (assert (= i2 4)) (assert (= j2 5)) (assert (= x 3))\n"
+            "(assert (= m2 (store ((as const (Array Int (Array Int Int))) ((as const (Array Int Int)) 3)) 1 "
+            "(store ((as const (Array Int Int)) 3) 2 9))))";
+        std::string qe = "(and (= (select (select m2 i) j) v) (distinct i i2) (= (select (select m2 i2) j2) x))";
+        check_mbp_sound_and_model_true(decls, m_ass, ps, qe, "ALL");
+    }
+
+    // 4. Store-on-keep-array-with-elim-index (no array eliminated — only Int index `k` eliminated!)
+    //    (= (select (store a k v) j) x) /\ (>= k 0) with M(k) = M(j) = 4, M(v) = M(x) = 11
+    //    Must project symbolically to `(>= j 0) /\ (= v x)` instead of pinning `k = 4`!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Sort* is = th.int_sort();
+        Sort* as = th.get_array_sort(is, is);
+        Sort* i2[2] = {is, is};
+        Term* a = th.term(th.declare_fun("a", {}, as));
+        Term* k = th.term(th.declare_fun("k", {}, is));
+        Term* j = th.term(th.declare_fun("j", {}, is));
+        Term* v = th.term(th.declare_fun("v", {}, is));
+        Term* x = th.term(th.declare_fun("x", {}, is));
+        Term* ma = th.term(th.get_const_array_fun(as), th.numeral(0, is));
+        auto eval = [&](Term* t) -> Term* {
+            if (t == a) return ma;
+            if (t == k || t == j) return th.numeral(4, is);
+            if (t == v || t == x) return th.numeral(11, is);
+            return t;
+        };
+        std::vector<Term*> fs = {
+            th.mk_eq(th.term(th.get_select_fun(as), th.term(th.get_store_fun(as), a, k, v), j), x),
+            th.term(th.get_function(smtlib::GEQ, i2), k, th.numeral(0, is)),
+        };
+        Term* g = mbp::generalize_model(th, eval, fs, std::array<Term*, 1>{k}, mbp::GenMode::PROJ_LOCAL);
+        CHECK(g && g != th.false_term());
+        CHECK(!term_contains_symbol(g, k));
+        CHECK(!term_has_mbp_leak(g));
+        std::string gs = print_term::format_term(g, false);
+        std::string decls = "(declare-const a (Array Int Int)) (declare-const j Int) (declare-const v Int) (declare-const x Int)";
+        // Witness k = j: (>= j 0) /\ (= v x)
+        check_mbp_sound_and_model_true(
+            decls,
+            "(assert (= a ((as const (Array Int Int)) 0))) (assert (= j 4)) (assert (= v 11)) (assert (= x 11))",
+            gs, "(and (>= j 0) (= (select (store a j v) j) x))", "ALL");
+        // Verify symbolic generality: j = 99, v = 5, x = 5 must ALSO satisfy `gs`!
+        std::ostringstream gen_chk;
+        gen_chk << "(set-logic ALL)\n" << decls
+                << "\n(assert (= j 99)) (assert (= v 5)) (assert (= x 5))\n(assert " << gs << ")\n(check-sat)\n";
+        CHECK(trim(run_smt2(gen_chk.str())) == "sat");
+    }
+
+    // 5. Shallow DT projection (untouched deep recursive DT subfield NOT expanded!) + DT+LIA
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Sort* is = th.int_sort();
+        Sort* i2[2] = {is, is};
+        SortSymbol* lsym = th.declare_datatype_symbol("List", 0);
+        Sort* ls = th.get_sort(lsym, {}, {});
+        std::vector<DataTypeConstructor> ctors(2);
+        ctors[0].name = "nil";
+        ctors[1].name = "cons";
+        ctors[1].selectors = {"hd", "tl"};
+        ctors[1].selector_sorts = {is, ls};
+        th.register_datatype_constructors(lsym, {}, std::move(ctors));
+        FunctionSymbol* nil_f = th.instantiate_dt_constructor(lsym, 0, {});
+        FunctionSymbol* cons_f = th.instantiate_dt_constructor(lsym, 1, {});
+        FunctionSymbol* hd_f = th.instantiate_dt_selector(lsym, 1, 0, {});
+        FunctionSymbol* is_cons_f = th.instantiate_dt_tester(lsym, "cons", ls);
+
+        Term* v = th.term(th.declare_fun("v", {}, ls));
+        Term* l = th.term(th.declare_fun("l", {}, ls));
+        Term* x = th.term(th.declare_fun("x", {}, is));
+        Term* y = th.term(th.declare_fun("y", {}, is));
+        // Build a very deep model value for `v`'s untouched tail!
+        Term* deep_v = th.term(nil_f);
+        for (int d = 0; d < 40; ++d) deep_v = th.term(cons_f, th.numeral(d, is), deep_v);
+        deep_v = th.term(cons_f, th.numeral(5, is), deep_v);
+
+        auto eval = [&](Term* t) -> Term* {
+            if (t == v) return deep_v;
+            if (t == l) return th.term(nil_f);
+            if (t == x) return th.numeral(3, is);
+            if (t == y) return th.numeral(9, is);
+            return t;
+        };
+        // ((_ is cons) v) /\ (< x (hd v)) /\ (< (hd v) y) /\ (not (= v l))
+        std::vector<Term*> fs = {
+            th.term(is_cons_f, v),
+            th.term(th.get_function(smtlib::LT, i2), x, th.term(hd_f, v)),
+            th.term(th.get_function(smtlib::LT, i2), th.term(hd_f, v), y),
+            th.mk_not(th.mk_eq(v, l)),
+        };
+        Term* g = mbp::generalize_model(th, eval, fs, std::array<Term*, 1>{v}, mbp::GenMode::DEFAULT);
+        CHECK(g && g != th.false_term());
+        CHECK(!term_contains_symbol(g, v));
+        CHECK(!term_has_mbp_leak(g));
+        // Exact QE over Int+List: (<= (+ x 2) y) /\ (not ((_ is cons) l)) (from shallow ctor mismatch split!)
+        check_mbp_sound_and_model_true(
+            "(declare-datatypes ((List 0)) (((nil) (cons (hd Int) (tl List)))))\n"
+            "(declare-const l List) (declare-const x Int) (declare-const y Int)",
+            "(assert (= l nil)) (assert (= x 3)) (assert (= y 9))",
+            print_term::format_term(g, false),
+            "(and (< x (+ x 1)) (< (+ x 1) y) (not (= (cons (+ x 1) nil) l)))", "ALL");
+    }
+
+    // 6. BV + Array combined projection: (= a2 (store a1 idx val)) /\ (= (bvshl idx #x01) y) /\ (= (select a2 z) out_v)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Sort* as = th.get_array_sort(bv8, bv8);
+        Sort* bv2[2] = {bv8, bv8};
+        Term* a1 = th.term(th.declare_fun("a1", {}, as));
+        Term* a2 = th.term(th.declare_fun("a2", {}, as));
+        Term* idx = th.term(th.declare_fun("idx", {}, bv8));
+        Term* val = th.term(th.declare_fun("val", {}, bv8));
+        Term* y = th.term(th.declare_fun("y", {}, bv8));
+        Term* z = th.term(th.declare_fun("z", {}, bv8));
+        Term* out_v = th.term(th.declare_fun("out_v", {}, bv8));
+
+        Term* ma1 = th.term(th.get_const_array_fun(as), th.bitvec_const(BigInt(1), 8));
+        Term* ma2 = th.term(th.get_store_fun(as), ma1, th.bitvec_const(BigInt(3), 8), th.bitvec_const(BigInt(9), 8));
+        auto eval = [&](Term* t) -> Term* {
+            if (t == a1) return ma1;
+            if (t == a2) return ma2;
+            if (t == idx || t == z) return th.bitvec_const(BigInt(3), 8);
+            if (t == val || t == out_v) return th.bitvec_const(BigInt(9), 8);
+            if (t == y) return th.bitvec_const(BigInt(6), 8);
+            return t;
+        };
+        std::vector<Term*> fs = {
+            th.mk_eq(a2, th.term(th.get_store_fun(as), a1, idx, val)),
+            th.mk_eq(th.term(th.get_function(smtlib::BVSHL, bv2), idx, th.bitvec_const(BigInt(1), 8)), y),
+            th.mk_eq(th.term(th.get_select_fun(as), a2, z), out_v),
+        };
+        Term* g = mbp::generalize_model(th, eval, fs, std::array<Term*, 2>{a2, idx}, mbp::GenMode::PROJ_LOCAL);
+        CHECK(g && g != th.false_term());
+        CHECK(!term_contains_symbol(g, a2));
+        CHECK(!term_contains_symbol(g, idx));
+        CHECK(!term_has_mbp_leak(g));
+        // Witness idx = z, a2 = (store a1 z val)
+        check_mbp_sound_and_model_true(
+            "(declare-const a1 (Array (_ BitVec 8) (_ BitVec 8))) (declare-const val (_ BitVec 8))\n"
+            "(declare-const y (_ BitVec 8)) (declare-const z (_ BitVec 8)) (declare-const out_v (_ BitVec 8))",
+            "(assert (= a1 ((as const (Array (_ BitVec 8) (_ BitVec 8))) #x01)))"
+            "(assert (= val #x09)) (assert (= out_v #x09)) (assert (= z #x03)) (assert (= y #x06))",
+            print_term::format_term(g, false),
+            "(and (= (bvshl z #x01) y) (= (select (store a1 z val) z) out_v))", "ALL");
+    }
+
+    std::cout << "[PASS] test_array_dt_mbp_advanced_soundness\n";
+    ++g_passed;
+}
+
+static void test_proj_wide_enumeration() {
+    Theory th;
+    th.set_logic(Logics::value_of("LIA"));
+    Sort* is = th.int_sort();
+    Sort* i2[2] = {is, is};
+    auto* leq_f = th.get_function(smtlib::LEQ, i2);
+    auto* geq_f = th.get_function(smtlib::GEQ, i2);
+
+    Term* x = th.term(th.declare_fun("x", {}, is));
+    Term* y = th.term(th.declare_fun("y", {}, is));
+    Term* e = th.term(th.declare_fun("e", {}, is));
+
+    // Nested disjunction inside conjunction:
+    //   (and (or (<= x e) (<= y e)) (or (<= e 10) (<= e (+ x 5))))
+    // Model: x = 2, y = 4, e = 5 (ALL 4 disjuncts true in M!)
+    // - PROJ_LOCAL takes only branch 1+1: (<= x 10)
+    // - PROJ_WIDE MUST enumerate all 4 branches and union them:
+    //   (or (<= x 10) (<= y 10) (<= y (+ x 5)) true)!
+    //   Wait: branch (<= x e) /\ (<= e (+ x 5)) projects to `true`!
+    //   Let's test BOTH a formula that projects to non-trivial strict union AND one that hits `true`!
+    {
+        Term* f = th.mk_and(
+            th.mk_or(th.term(leq_f, x, e), th.term(leq_f, y, e)),
+            th.mk_or(th.term(leq_f, e, th.numeral(10, is)), th.term(geq_f, e, th.numeral(0, is))));
+        // Wait: (<= x e) /\ (<= e 10) -> (<= x 10)
+        //       (<= y e) /\ (<= e 10) -> (<= y 10)
+        //       (<= x e) /\ (>= e 0)  -> true!
+        auto eval = [&](Term* t) -> Term* {
+            if (t == x) return th.numeral(2, is);
+            if (t == y) return th.numeral(4, is);
+            if (t == e) return th.numeral(5, is);
+            return t;
+        };
+        Term* g_wide = mbp::generalize_model(th, eval, std::array<Term*, 1>{f},
+                                             std::array<Term*, 1>{e}, mbp::GenMode::PROJ_WIDE, 16);
+        CHECK(g_wide == th.true_term());
+    }
+    // Non-trivial nested conjunction of disjunctions + IMPLIES where NO branch is `true`:
+    //   (and (or (<= x e) (<= y e)) (=> (>= e 0) (<= e 10)) (<= e 20))
+    // Wait: if e=5, x=2, y=4:
+    //   Branch 1: x<=e /\ e<=10 /\ e<=20 -> x <= 10
+    //   Branch 2: y<=e /\ e<=10 /\ e<=20 -> y <= 10
+    //   Under x=15, y=4: Branch 1 is FALSE, Branch 2 is TRUE!
+    {
+        Term* f = th.mk_and(
+            th.mk_or(th.term(leq_f, x, e), th.term(leq_f, y, e)),
+            th.mk_implies(th.term(geq_f, e, th.numeral(0, is)), th.term(leq_f, e, th.numeral(10, is))));
+        auto eval = [&](Term* t) -> Term* {
+            if (t == x) return th.numeral(2, is);
+            if (t == y) return th.numeral(4, is);
+            if (t == e) return th.numeral(5, is);
+            return t;
+        };
+        Term* g_loc = mbp::generalize_model(th, eval, std::array<Term*, 1>{f},
+                                            std::array<Term*, 1>{e}, mbp::GenMode::PROJ_LOCAL);
+        Term* g_wide = mbp::generalize_model(th, eval, std::array<Term*, 1>{f},
+                                             std::array<Term*, 1>{e}, mbp::GenMode::PROJ_WIDE, 16);
+        CHECK(g_loc && g_wide && !term_contains_symbol(g_wide, e));
+        std::string decls = "(declare-const x Int) (declare-const y Int)";
+        // Check soundness of PROJ_WIDE: G_wide => exists e. f
+        check_mbp_sound_and_model_true(
+            decls, "(assert (= x 2)) (assert (= y 4))",
+            print_term::format_term(g_wide, false),
+            "(exists ((e Int)) (and (or (<= x e) (<= y e)) (=> (>= e 0) (<= e 10))))", "LIA");
+        // Check strictly wider than PROJ_LOCAL: point (x=15, y=4) satisfies G_wide (via branch y<=e<=10)
+        // while failing G_local (branch x<=e<=10)!
+        std::ostringstream wide_chk;
+        wide_chk << "(set-logic LIA)\n" << decls
+                 << "\n(assert (= x 15)) (assert (= y 4))\n(assert "
+                 << print_term::format_term(g_wide, false) << ")\n(check-sat)\n";
+        CHECK(trim(run_smt2(wide_chk.str())) == "sat");
+    }
+
+    std::cout << "[PASS] test_proj_wide_enumeration\n";
+    ++g_passed;
+}
+
+static void test_randomized_mbp_property_soundness() {
+    // Deterministic xorshift64 PRNG testing 30 randomized 4-bit BV cubes (even/odd mul,
+    // shifts, masks, mixed signed/unsigned bounds, affine-offset bounds, disequalities)
+    // and 20 randomized LIA cubes with EXACT SMT soundness & model-preservation checks!
+    uint64_t rng = 0x9e3779b97f4a7c15ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+
+    // --- 30 Randomized 4-bit BV cubes ---
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Sort* bv4 = th.get_bitvec_sort(4);
+        Sort* s2[2] = {bv4, bv4};
+        Term* v = th.term(th.declare_fun("v", {}, bv4));
+        Term* x = th.term(th.declare_fun("x", {}, bv4));
+        Term* y = th.term(th.declare_fun("y", {}, bv4));
+        Term* z = th.term(th.declare_fun("z", {}, bv4));
+        const std::string decl4 =
+            "(declare-const x (_ BitVec 4)) (declare-const y (_ BitVec 4)) (declare-const z (_ BitVec 4))";
+
+        auto to_s4 = [](uint64_t u) -> int { return u >= 8 ? static_cast<int>(u) - 16 : static_cast<int>(u); };
+
+        for (int trial = 0; trial < 30; ++trial) {
+            uint64_t mv = next_u64() & 15ULL;
+            uint64_t mx = next_u64() & 15ULL;
+            uint64_t my = next_u64() & 15ULL;
+            uint64_t mz = next_u64() & 15ULL;
+            auto eval = [&](Term* t) -> Term* {
+                if (t == v) return th.bitvec_const(BigInt(mv), 4);
+                if (t == x) return th.bitvec_const(BigInt(mx), 4);
+                if (t == y) return th.bitvec_const(BigInt(my), 4);
+                if (t == z) return th.bitvec_const(BigInt(mz), 4);
+                return t;
+            };
+
+            std::vector<Term*> lits;
+            int mode = trial % 5;
+            if (mode == 0) {
+                // Even/odd mul + bound
+                uint64_t c = ((next_u64() % 14ULL) + 2ULL); // 2..15
+                my = (c * mv) & 15ULL;
+                lits.push_back(th.mk_eq(
+                    th.term(th.get_function(smtlib::BVMUL, s2), th.bitvec_const(BigInt(c), 4), v), y));
+            } else if (mode == 1) {
+                // Constant shift (bvshl / bvlshr / bvashr)
+                uint64_t sh = (next_u64() % 3ULL) + 1ULL; // 1..3
+                int kind = static_cast<int>(next_u64() % 3ULL);
+                if (kind == 0) {
+                    my = (mv << sh) & 15ULL;
+                    lits.push_back(th.mk_eq(
+                        th.term(th.get_function(smtlib::BVSHL, s2), v, th.bitvec_const(BigInt(sh), 4)), y));
+                } else if (kind == 1) {
+                    my = mv >> sh;
+                    lits.push_back(th.mk_eq(
+                        th.term(th.get_function(smtlib::BVLSHR, s2), v, th.bitvec_const(BigInt(sh), 4)), y));
+                } else {
+                    int sv = to_s4(mv);
+                    my = static_cast<uint64_t>(sv >> sh) & 15ULL;
+                    lits.push_back(th.mk_eq(
+                        th.term(th.get_function(smtlib::BVASHR, s2), v, th.bitvec_const(BigInt(sh), 4)), y));
+                }
+            } else if (mode == 2) {
+                // Constant mask bvand / bvor
+                uint64_t mask = (next_u64() % 14ULL) + 1ULL; // 1..14
+                if (next_u64() & 1ULL) {
+                    my = mv & mask;
+                    lits.push_back(th.mk_eq(
+                        th.term(th.get_function(smtlib::BVAND, s2), th.bitvec_const(BigInt(mask), 4), v), y));
+                } else {
+                    my = mv | mask;
+                    lits.push_back(th.mk_eq(
+                        th.term(th.get_function(smtlib::BVOR, s2), th.bitvec_const(BigInt(mask), 4), v), y));
+                }
+            } else if (mode == 3) {
+                // Mixed signed + unsigned bounds + disequality
+                if (mx <= mv) lits.push_back(th.term(th.get_function(smtlib::BVULE, s2), x, v));
+                else          lits.push_back(th.term(th.get_function(smtlib::BVULT, s2), v, x));
+                if (to_s4(my) <= to_s4(mv)) lits.push_back(th.term(th.get_function(smtlib::BVSLE, s2), y, v));
+                else                        lits.push_back(th.term(th.get_function(smtlib::BVSLT, s2), v, y));
+                if (mv != mz) lits.push_back(th.mk_not(th.mk_eq(v, z)));
+            } else {
+                // Affine-offset unsigned + signed bounds
+                uint64_t off = (next_u64() % 15ULL) + 1ULL;
+                Term* v_off = th.term(th.get_function(smtlib::BVADD, s2), v, th.bitvec_const(BigInt(off), 4));
+                uint64_t lhs_u = (mv + off) & 15ULL;
+                if (lhs_u <= mx) lits.push_back(th.term(th.get_function(smtlib::BVULE, s2), v_off, x));
+                else             lits.push_back(th.term(th.get_function(smtlib::BVULT, s2), x, v_off));
+                if (to_s4(lhs_u) <= to_s4(my)) lits.push_back(th.term(th.get_function(smtlib::BVSLE, s2), v_off, y));
+                else                           lits.push_back(th.term(th.get_function(smtlib::BVSLT, s2), y, v_off));
+            }
+            // Add an extra true bound on `v` vs `z` for coupling!
+            if (trial % 2 == 0) {
+                if (mv <= mz) lits.push_back(th.term(th.get_function(smtlib::BVULE, s2), v, z));
+                else          lits.push_back(th.term(th.get_function(smtlib::BVUGT, s2), v, z));
+            } else {
+                if (to_s4(mv) <= to_s4(mz)) lits.push_back(th.term(th.get_function(smtlib::BVSLE, s2), v, z));
+                else                        lits.push_back(th.term(th.get_function(smtlib::BVSGT, s2), v, z));
+            }
+
+            std::vector<Term*> out;
+            CHECK(mbp::project_bv_cube(th, eval, lits, {v}, out));
+            for (Term* l : out) { CHECK(!term_contains_symbol(l, v)); CHECK(!term_has_mbp_leak(l)); }
+
+            // Exact 16-way QE over 4-bit BV!
+            std::ostringstream qe;
+            qe << "(or";
+            for (uint64_t val = 0; val < 16; ++val) {
+                Term* vc = th.bitvec_const(BigInt(val), 4);
+                qe << " (and";
+                for (Term* l : lits) {
+                    Term* sl = transform_term(th, l, [&](Term* t) { return t == v ? vc : t; });
+                    qe << " " << print_term::format_term(sl, false);
+                }
+                qe << ")";
+            }
+            qe << ")";
+
+            std::ostringstream mass;
+            mass << "(assert (= x (_ bv" << mx << " 4))) (assert (= y (_ bv" << my
+                 << " 4))) (assert (= z (_ bv" << mz << " 4)))";
+            check_mbp_sound_and_model_true(decl4, mass.str(), format_cube_conj(out), qe.str(), "QF_BV");
+        }
+    }
+
+    // --- 20 Randomized LIA cubes ---
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("LIA"));
+        Sort* is = th.int_sort();
+        Sort* i2[2] = {is, is};
+        Term* x = th.term(th.declare_fun("x", {}, is));
+        Term* y = th.term(th.declare_fun("y", {}, is));
+        Term* e = th.term(th.declare_fun("e", {}, is));
+        const std::string decl_lia = "(declare-const x Int) (declare-const y Int)";
+
+        for (int trial = 0; trial < 20; ++trial) {
+            int64_t mx = static_cast<int64_t>(next_u64() % 11ULL) - 5;
+            int64_t my = static_cast<int64_t>(next_u64() % 11ULL) - 5;
+            int64_t me = static_cast<int64_t>(next_u64() % 11ULL) - 5;
+            auto eval = [&](Term* t) -> Term* {
+                if (t == x) return th.numeral(mx, is);
+                if (t == y) return th.numeral(my, is);
+                if (t == e) return th.numeral(me, is);
+                return t;
+            };
+            std::vector<Term*> lits;
+            struct LiaIneq { int64_t ce, cx, cy, rhs; };
+            std::vector<LiaIneq> ineqs;
+            int64_t L = 1;
+            auto gcd64 = [](int64_t a, int64_t b) {
+                a = a < 0 ? -a : a;
+                b = b < 0 ? -b : b;
+                while (b != 0) { int64_t t = a % b; a = b; b = t; }
+                return a;
+            };
+            for (int k = 0; k < 4; ++k) {
+                int64_t ce = static_cast<int64_t>((next_u64() % 3ULL) + 1ULL);
+                if (next_u64() & 1ULL) ce = -ce;
+                int64_t cx = static_cast<int64_t>(next_u64() % 5ULL) - 2;
+                int64_t cy = static_cast<int64_t>(next_u64() % 5ULL) - 2;
+                int64_t val = ce * me + cx * mx + cy * my;
+                int64_t rhs = val + static_cast<int64_t>(next_u64() % 4ULL);
+                ineqs.push_back(LiaIneq{ce, cx, cy, rhs});
+                int64_t ace = ce < 0 ? -ce : ce;
+                L = (L / gcd64(L, ace)) * ace;
+                Term* lhs = th.term(th.get_function(smtlib::PLUS, i2),
+                                    th.term(th.get_function(smtlib::MUL, i2), th.numeral(ce, is), e),
+                                    th.term(th.get_function(smtlib::PLUS, i2),
+                                            th.term(th.get_function(smtlib::MUL, i2), th.numeral(cx, is), x),
+                                            th.term(th.get_function(smtlib::MUL, i2), th.numeral(cy, is), y)));
+                lits.push_back(th.term(th.get_function(smtlib::LEQ, i2), lhs, th.numeral(rhs, is)));
+            }
+            std::vector<Term*> out;
+            CHECK(mbp::project_lia_cube(th, eval, lits, {e}, out));
+            for (Term* l : out) { CHECK(!term_contains_symbol(l, e)); CHECK(!term_has_mbp_leak(l)); }
+
+            // Build exact quantifier-free Cooper QE formula over (x, y) for `exists e in Z. /\ ineqs`!
+            auto fmt_lin = [&](int64_t ax, int64_t ay, int64_t c) -> std::string {
+                Term* t = th.term(th.get_function(smtlib::PLUS, i2),
+                                  th.term(th.get_function(smtlib::MUL, i2), th.numeral(ax, is), x),
+                                  th.term(th.get_function(smtlib::PLUS, i2),
+                                          th.term(th.get_function(smtlib::MUL, i2), th.numeral(ay, is), y),
+                                          th.numeral(c, is)));
+                return print_term::format_term(t, false);
+            };
+            std::vector<std::tuple<int64_t, int64_t, int64_t>> lbs, ubs;
+            for (const auto& iq : ineqs) {
+                int64_t ace = iq.ce < 0 ? -iq.ce : iq.ce;
+                int64_t m = L / ace;
+                if (iq.ce > 0) {
+                    // L*e <= m*(rhs - cx*x - cy*y)
+                    ubs.emplace_back(-m * iq.cx, -m * iq.cy, m * iq.rhs);
+                } else {
+                    // L*e >= m*(cx*x + cy*y - rhs)
+                    lbs.emplace_back(m * iq.cx, m * iq.cy, -m * iq.rhs);
+                }
+            }
+            std::string qe_str;
+            if (lbs.empty() || ubs.empty()) {
+                qe_str = "true";
+            } else {
+                std::ostringstream qe;
+                qe << "(or";
+                for (const auto& [lx, ly, lc] : lbs) {
+                    for (int64_t r = 0; r < L; ++r) {
+                        std::string w_s = fmt_lin(lx, ly, lc + r);
+                        qe << " (and";
+                        if (L > 1) qe << " ((_ divisible " << L << ") " << w_s << ")";
+                        for (const auto& [lx2, ly2, lc2] : lbs) {
+                            qe << " (<= " << fmt_lin(lx2, ly2, lc2) << " " << w_s << ")";
+                        }
+                        for (const auto& [ux, uy, uc] : ubs) {
+                            qe << " (<= " << w_s << " " << fmt_lin(ux, uy, uc) << ")";
+                        }
+                        qe << ")";
+                    }
+                }
+                qe << ")";
+                qe_str = qe.str();
+            }
+            std::ostringstream mass;
+            mass << "(assert (= x " << print_term::format_term(th.numeral(mx, is), false)
+                 << ")) (assert (= y " << print_term::format_term(th.numeral(my, is), false) << "))";
+            check_mbp_sound_and_model_true(decl_lia, mass.str(), format_cube_conj(out), qe_str, "QF_LIA");
+        }
+    }
+
+    std::cout << "[PASS] test_randomized_mbp_property_soundness\n";
+    ++g_passed;
+}
+
 int run_mbp_ef_tests() {
     test_lra_mbp();
     test_lia_mbp();
@@ -874,6 +1803,10 @@ int run_mbp_ef_tests() {
     test_dt_mbp();
     test_bv_mbp();
     test_multitheory_generalize_model();
+    test_bv_mbp_advanced_soundness();
+    test_array_dt_mbp_advanced_soundness();
+    test_proj_wide_enumeration();
+    test_randomized_mbp_property_soundness();
     std::cout << "All " << g_passed << " mbp/ef tests passed!\n";
     return 0;
 }

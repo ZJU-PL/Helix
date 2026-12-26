@@ -105,9 +105,65 @@ void ChcVerifier::collect_dt_size_axioms(Theory& th,
 
 namespace {
 
-void collect_array_index_terms(Term* root,
-                               std::vector<Term*>& out,
-                               std::unordered_set<Term*, TermPtrHash, TermPtrEq>& seen) {
+Term* unwrap_store_base_v(Term* arr) {
+    Term* cur = strip_annotations(arr);
+    while (cur && cur->is_application() && cur->as_app()->function()->name() == smtlib::STORE &&
+           cur->as_app()->num_params() == 3) {
+        cur = strip_annotations(cur->as_app()->param(0));
+    }
+    return cur;
+}
+
+struct VerifierIndexPool {
+    std::vector<Term*> all;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_all;
+    std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> by_arr;
+    std::vector<std::pair<Term*, Term*>> arr_aliases;
+
+    void add_global(Term* idx) {
+        if (!idx) return;
+        if (seen_all.insert(idx).second) all.push_back(idx);
+    }
+
+    void add_for_arr(Term* arr, Term* idx) {
+        if (!idx) return;
+        if (seen_all.insert(idx).second) all.push_back(idx);
+        if (arr) {
+            auto& vec = by_arr[arr];
+            if (std::find(vec.begin(), vec.end(), idx) == vec.end()) vec.push_back(idx);
+        }
+    }
+
+    void add_alias(Term* a, Term* b) {
+        if (a && b && a != b) arr_aliases.emplace_back(a, b);
+    }
+
+    void propagate_aliases() {
+        if (arr_aliases.empty()) return;
+        bool changed = true;
+        for (int pass = 0; pass < 8 && changed; ++pass) {
+            changed = false;
+            for (const auto& [a, b] : arr_aliases) {
+                auto sync_dir = [&](Term* src, Term* dst) {
+                    auto it = by_arr.find(src);
+                    if (it == by_arr.end() || it->second.empty()) return;
+                    auto copy = it->second;
+                    auto& dst_vec = by_arr[dst];
+                    for (Term* idx : copy) {
+                        if (std::find(dst_vec.begin(), dst_vec.end(), idx) == dst_vec.end()) {
+                            dst_vec.push_back(idx);
+                            changed = true;
+                        }
+                    }
+                };
+                sync_dir(a, b);
+                sync_dir(b, a);
+            }
+        }
+    }
+};
+
+void collect_verifier_index_pool(Term* root, VerifierIndexPool& pool) {
     if (!root) return;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
     std::vector<Term*> stk{root};
@@ -120,8 +176,30 @@ void collect_array_index_terms(Term* root,
             std::string_view nm = app->function()->name();
             if ((nm == smtlib::SELECT && app->num_params() == 2) ||
                 (nm == smtlib::STORE && app->num_params() == 3)) {
+                Term* base_arr = unwrap_store_base_v(app->param(0));
                 Term* idx = strip_annotations(app->param(1));
-                if (idx && seen.insert(idx).second) out.push_back(idx);
+                pool.add_for_arr(base_arr, idx);
+            } else if (nm == smtlib::EQUALS && app->num_params() == 2 &&
+                       app->param(0)->sort()->real_sort()->is_array_sort()) {
+                Term* a0 = strip_annotations(app->param(0));
+                Term* a1 = strip_annotations(app->param(1));
+                Term* b0 = unwrap_store_base_v(a0);
+                Term* b1 = unwrap_store_base_v(a1);
+                if (b0->is_variable() && b1->is_variable() && b0 != b1) {
+                    pool.add_alias(b0, b1);
+                }
+                auto bind_store_lhs = [&](Term* lhs, Term* rhs) {
+                    if (!lhs->is_variable()) return;
+                    Term* cur = rhs;
+                    while (cur && cur->is_application() &&
+                           cur->as_app()->function()->name() == smtlib::STORE &&
+                           cur->as_app()->num_params() == 3) {
+                        pool.add_for_arr(lhs, strip_annotations(cur->as_app()->param(1)));
+                        cur = strip_annotations(cur->as_app()->param(0));
+                    }
+                };
+                bind_store_lhs(a0, a1);
+                bind_store_lhs(a1, a0);
             }
             for (Term* p : app->parameters()) stk.push_back(p);
         } else if (t->is_let()) {
@@ -133,9 +211,8 @@ void collect_array_index_terms(Term* root,
 
 void collect_quant_select_patterns(Term* body,
                                    TermVariable* qv,
-                                   std::vector<Term*>& out_idx_pats) {
+                                   std::vector<std::pair<Term*, Term*>>& out_pats) {
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
-    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
     std::vector<Term*> stk{body};
     while (!stk.empty()) {
         Term* t = strip_annotations(stk.back());
@@ -145,9 +222,14 @@ void collect_quant_select_patterns(Term* body,
         if (t->is_application()) {
             auto* app = t->as_app();
             if (app->function()->name() == smtlib::SELECT && app->num_params() == 2) {
+                Term* arr = unwrap_store_base_v(app->param(0));
                 Term* idx = strip_annotations(app->param(1));
-                if (idx && term_contains_var(idx, qv) && seen.insert(idx).second) {
-                    out_idx_pats.push_back(idx);
+                if (idx && term_contains_var(idx, qv)) {
+                    bool dup = false;
+                    for (const auto& [ea, ei] : out_pats) {
+                        if (ea == arr && ei == idx) { dup = true; break; }
+                    }
+                    if (!dup) out_pats.emplace_back(arr, idx);
                 }
             }
             for (Term* p : app->parameters()) stk.push_back(p);
@@ -235,14 +317,13 @@ bool verify_quantified_clause(Theory& th,
 
         if (neg_hi == th.false_term()) continue;
 
-        // Gather ground instantiation terms: Skolem vars + select/store index terms.
-        std::vector<Term*> ground_indices;
-        std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_idx;
-        for (Term* sk : skolem_vars) {
-            if (seen_idx.insert(sk).second) ground_indices.push_back(sk);
-        }
-        for (Term* gb : ground_body) collect_array_index_terms(gb, ground_indices, seen_idx);
-        collect_array_index_terms(neg_hi, ground_indices, seen_idx);
+        // Gather ground instantiation terms grouped by array + equality aliases.
+        VerifierIndexPool idx_pool;
+        for (Term* sk : skolem_vars) idx_pool.add_global(sk);
+        for (Term* gb : ground_body) collect_verifier_index_pool(gb, idx_pool);
+        collect_verifier_index_pool(neg_hi, idx_pool);
+        idx_pool.propagate_aliases();
+        const std::vector<Term*>& ground_indices = idx_pool.all;
 
         // Build sound ground instantiations of positive universal body conjuncts.
         std::vector<Term*> inst_formulas;
@@ -259,95 +340,139 @@ bool verify_quantified_clause(Theory& th,
             }
         };
 
-        for (QuantifiedFormula* q : univ_body) {
-            if (q->variables().size() == 1) {
-                TermVariable* qv = q->variables()[0];
-                Sort* qs = qv->sort()->real_sort();
-                std::vector<Term*> cands;
-                std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_c;
-                auto push_cand = [&](Term* t) {
-                    if (!t || !t->sort()->real_sort()->equals_sort(qs)) return;
-                    if (cands.size() >= 64) return;
-                    if (seen_c.insert(t).second) cands.push_back(t);
-                };
+        auto add_inst_2 = [&](QuantifiedFormula* q, Term* c0, Term* c1) {
+            if (!c0 || !c1 || q->variables().size() != 2) return;
+            TermVariable* q0 = q->variables()[0];
+            TermVariable* q1 = q->variables()[1];
+            if (!c0->sort()->real_sort()->equals_sort(q0->sort()->real_sort())) return;
+            if (!c1->sort()->real_sort()->equals_sort(q1->sort()->real_sort())) return;
+            std::unordered_map<TermVariable*, Term*> sub{{q0, c0}, {q1, c1}};
+            Term* inst = simplify_chc_term(th, substitute_term(th, q->subformula(), sub));
+            if (inst && inst != th.true_term() && seen_inst.insert(inst).second) {
+                inst_formulas.push_back(inst);
+            }
+        };
 
-                for (Term* gi : ground_indices) push_cand(gi);
+        auto collect_affine_cands = [&](QuantifiedFormula* q,
+                                        TermVariable* qv,
+                                        TermVariable* other_qv,
+                                        const std::vector<Term*>& src_indices,
+                                        size_t max_cands,
+                                        std::vector<Term*>& out_cands,
+                                        const VerifierIndexPool* pool = nullptr) {
+            Sort* qs = qv->sort()->real_sort();
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_c;
+            auto push_cand = [&](Term* t) {
+                if (!t || !t->sort()->real_sort()->equals_sort(qs)) return;
+                if (out_cands.size() >= max_cands) return;
+                if (seen_c.insert(t).second) out_cands.push_back(t);
+            };
+            std::vector<std::pair<Term*, Term*>> pats;
+            collect_quant_select_patterns(q->subformula(), qv, pats);
+            if (!pool) {
+                for (Term* gi : src_indices) push_cand(gi);
+            } else if (pats.empty()) {
+                for (Term* gi : pool->all) push_cand(gi);
+                return;
+            }
 
-                // Affine index matching for Int quantifiers: match `select(arr, c*q + rest)` against `g_idx`.
-                if (qs->is_int_sort()) {
-                    std::vector<Term*> pats;
-                    collect_quant_select_patterns(q->subformula(), qv, pats);
-                    for (Term* pat : pats) {
-                        SMTAffineTerm paff = SMTAffineTerm::from_term(pat);
-                        Rational cq = Rational::zero();
-                        for (const auto& se : paff.summands()) {
-                            if (se.key == qv) { cq = se.value; break; }
-                        }
-                        if (cq.is_zero() || !cq.is_integral()) continue;
-                        bool nested_qv = false;
-                        for (const auto& se : paff.summands()) {
-                            if (se.key != qv && term_contains_var(se.key, qv)) {
-                                nested_qv = true;
+            for (const auto& [pat_arr, pat] : pats) {
+                if (other_qv && term_contains_var(pat, other_qv)) continue;
+                const std::vector<Term*>* src = &src_indices;
+                if (pool) {
+                    if (!pat_arr->is_variable()) {
+                        src = &pool->all;
+                    } else {
+                        auto it = pool->by_arr.find(pat_arr);
+                        if (it == pool->by_arr.end() || it->second.empty()) continue;
+                        src = &it->second;
+                    }
+                }
+                if (!qs->is_int_sort()) {
+                    if (pat == qv) {
+                        for (Term* gi : *src) push_cand(gi);
+                    }
+                    continue;
+                }
+                SMTAffineTerm paff = SMTAffineTerm::from_term(pat);
+                Rational cq = Rational::zero();
+                for (const auto& se : paff.summands()) {
+                    if (se.key == qv) { cq = se.value; break; }
+                }
+                if (cq.is_zero() || !cq.is_integral()) continue;
+                bool nested_qv = false;
+                for (const auto& se : paff.summands()) {
+                    if (se.key != qv && term_contains_var(se.key, qv)) {
+                        nested_qv = true;
+                        break;
+                    }
+                }
+                if (nested_qv) continue;
+                SMTAffineTerm rest = paff;
+                rest.add(cq.negate(), qv);
+                BigInt ci = cq.numerator();
+
+                for (Term* gi : *src) {
+                    if (!gi->sort()->real_sort()->is_int_sort()) continue;
+                    SMTAffineTerm diff = SMTAffineTerm::from_term(gi);
+                    diff.add(Rational::mone(), rest);
+                    if (ci == BigInt(1)) {
+                        push_cand(simplify_chc_term(th, diff.to_term(th, th.int_sort())));
+                    } else if (ci == BigInt(-1)) {
+                        diff.negate();
+                        push_cand(simplify_chc_term(th, diff.to_term(th, th.int_sort())));
+                    } else {
+                        BigInt abs_c = ci.abs();
+                        bool all_div = diff.constant().is_integral() &&
+                                       BigInt::smt_mod(diff.constant().numerator(), abs_c).is_zero();
+                        for (const auto& se : diff.summands()) {
+                            if (!se.value.is_integral() ||
+                                !BigInt::smt_mod(se.value.numerator(), abs_c).is_zero()) {
+                                all_div = false;
                                 break;
                             }
                         }
-                        if (nested_qv) continue;
-                        SMTAffineTerm rest = paff;
-                        rest.add(cq.negate(), qv);
-                        BigInt ci = cq.numerator();
-
-                        for (Term* gi : ground_indices) {
-                            if (!gi->sort()->real_sort()->is_int_sort()) continue;
-                            SMTAffineTerm diff = SMTAffineTerm::from_term(gi);
-                            diff.add(Rational::mone(), rest);
-                            if (ci == BigInt(1)) {
-                                push_cand(simplify_chc_term(th, diff.to_term(th, th.int_sort())));
-                            } else if (ci == BigInt(-1)) {
-                                diff.negate();
-                                push_cand(simplify_chc_term(th, diff.to_term(th, th.int_sort())));
-                            } else {
-                                BigInt abs_c = ci.abs();
-                                bool all_div = diff.constant().is_integral() &&
-                                               BigInt::smt_mod(diff.constant().numerator(), abs_c).is_zero();
-                                for (const auto& se : diff.summands()) {
-                                    if (!se.value.is_integral() ||
-                                        !BigInt::smt_mod(se.value.numerator(), abs_c).is_zero()) {
-                                        all_div = false;
-                                        break;
-                                    }
-                                }
-                                if (all_div) {
-                                    diff.mul(Rational::one().div(cq));
-                                    push_cand(simplify_chc_term(th, diff.to_term(th, th.int_sort())));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                for (Term* c : cands) add_inst_1(q, c);
-            } else if (q->variables().size() == 2) {
-                TermVariable* q0 = q->variables()[0];
-                TermVariable* q1 = q->variables()[1];
-                std::vector<Term*> c0, c1;
-                for (Term* gi : ground_indices) {
-                    if (gi->sort()->real_sort()->equals_sort(q0->sort()->real_sort()) && c0.size() < 8) {
-                        c0.push_back(gi);
-                    }
-                    if (gi->sort()->real_sort()->equals_sort(q1->sort()->real_sort()) && c1.size() < 8) {
-                        c1.push_back(gi);
-                    }
-                }
-                for (Term* a : c0) {
-                    for (Term* b : c1) {
-                        std::unordered_map<TermVariable*, Term*> sub{{q0, a}, {q1, b}};
-                        Term* inst = simplify_chc_term(th, substitute_term(th, q->subformula(), sub));
-                        if (inst && inst != th.true_term() && seen_inst.insert(inst).second) {
-                            inst_formulas.push_back(inst);
+                        if (all_div) {
+                            diff.mul(Rational::one().div(cq));
+                            push_cand(simplify_chc_term(th, diff.to_term(th, th.int_sort())));
                         }
                     }
                 }
             }
+        };
+
+        auto instantiate_round = [&]() {
+            for (QuantifiedFormula* q : univ_body) {
+                if (q->variables().size() == 1) {
+                    std::vector<Term*> cands;
+                    collect_affine_cands(q, q->variables()[0], nullptr, ground_indices, 32, cands, &idx_pool);
+                    for (Term* c : cands) add_inst_1(q, c);
+                } else if (q->variables().size() == 2) {
+                    TermVariable* q0 = q->variables()[0];
+                    TermVariable* q1 = q->variables()[1];
+                    std::vector<Term*> c0, c1;
+                    collect_affine_cands(q, q0, q1, ground_indices, 16, c0, &idx_pool);
+                    collect_affine_cands(q, q1, q0, ground_indices, 16, c1, &idx_pool);
+                    size_t emitted = 0;
+                    for (Term* a : c0) {
+                        for (Term* b : c1) {
+                            if (emitted >= 96) break;
+                            size_t prev_sz = inst_formulas.size();
+                            add_inst_2(q, a, b);
+                            if (inst_formulas.size() > prev_sz) ++emitted;
+                        }
+                        if (emitted >= 96) break;
+                    }
+                }
+            }
+        };
+        instantiate_round();
+        // 1-hop E-matching saturation for transitive array relations
+        if (!inst_formulas.empty() && inst_formulas.size() <= 32) {
+            size_t prev_sz = inst_formulas.size();
+            for (size_t k = 0; k < prev_sz; ++k) collect_verifier_index_pool(inst_formulas[k], idx_pool);
+            idx_pool.propagate_aliases();
+            instantiate_round();
         }
 
         // First check: ground body + Skolemized negated head + sound ground instantiations.
@@ -366,7 +491,7 @@ bool verify_quantified_clause(Theory& th,
         LBool r = worker.check_sat();
         if (r == LBool::UNSAT) continue;
 
-        // Sound model-guided instantiation refinement (up to 2 rounds) if SAT due to a missing key.
+        // Sound model-guided instantiation refinement (up to 3 rounds) if SAT due to a missing key.
         if (r == LBool::SAT && !univ_body.empty()) {
             // Collect array terms occurring inside univ_body so we can read their concrete store keys.
             std::vector<Term*> q_arrays;
@@ -386,17 +511,73 @@ bool verify_quantified_clause(Theory& th,
                     }
                 }
             }
-            for (int round = 0; round < 2 && r == LBool::SAT; ++round) {
+            std::vector<Term*> all_known = ground_indices;
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_known(all_known.begin(), all_known.end());
+            auto is_viol = [&](Term* inst) -> bool {
+                if (!inst || inst == th.true_term()) return false;
+                Term* s = strip_annotations(inst);
+                if (s->is_application() && s->as_app()->function()->name() == smtlib::IMPLIES &&
+                    s->as_app()->num_params() == 2) {
+                    if (worker.eval(s->as_app()->param(0)) == th.false_term()) return false;
+                    return worker.eval(s->as_app()->param(1)) != th.true_term();
+                }
+                return worker.eval(inst) != th.true_term();
+            };
+            for (int round = 0; round < 3 && r == LBool::SAT; ++round) {
                 std::vector<Term*> new_cands;
+                std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_nc;
+                auto push_nc = [&](Term* t) {
+                    if (!t || !t->free_vars().empty() || term_has_leaked_aux_symbol(t)) return;
+                    if (seen_nc.insert(t).second) new_cands.push_back(t);
+                    if (seen_known.insert(t).second) all_known.push_back(t);
+                };
                 for (Term* sk : skolem_vars) {
-                    if (Term* ev = worker.eval(sk)) new_cands.push_back(ev);
+                    if (Term* ev = worker.eval(sk)) push_nc(ev);
                 }
                 for (Term* arr : q_arrays) {
-                    if (Term* av = worker.eval(arr)) collect_store_keys_from_model_val(av, new_cands);
+                    if (Term* av = worker.eval(arr)) {
+                        std::vector<Term*> keys;
+                        collect_store_keys_from_model_val(av, keys);
+                        for (Term* k : keys) push_nc(k);
+                    }
                 }
                 size_t before = inst_formulas.size();
+                constexpr size_t kMaxViol = 24;
                 for (QuantifiedFormula* q : univ_body) {
-                    for (Term* nc : new_cands) add_inst_1(q, nc);
+                    if (inst_formulas.size() - before >= kMaxViol) break;
+                    if (q->variables().size() == 1) {
+                        TermVariable* qv = q->variables()[0];
+                        std::vector<Term*> cands;
+                        collect_affine_cands(q, qv, nullptr, new_cands, 24, cands);
+                        for (Term* c : cands) {
+                            if (inst_formulas.size() - before >= kMaxViol) break;
+                            std::unordered_map<TermVariable*, Term*> sub{{qv, c}};
+                            Term* inst = simplify_chc_term(th, substitute_term(th, q->subformula(), sub));
+                            if (inst && inst != th.true_term() && !seen_inst.count(inst) && is_viol(inst)) {
+                                seen_inst.insert(inst);
+                                inst_formulas.push_back(inst);
+                            }
+                        }
+                    } else if (q->variables().size() == 2) {
+                        TermVariable* q0 = q->variables()[0];
+                        TermVariable* q1 = q->variables()[1];
+                        std::vector<Term*> nc0, nc1, ac0, ac1;
+                        collect_affine_cands(q, q0, q1, new_cands, 12, nc0);
+                        collect_affine_cands(q, q1, q0, new_cands, 12, nc1);
+                        collect_affine_cands(q, q0, q1, all_known, 16, ac0);
+                        collect_affine_cands(q, q1, q0, all_known, 16, ac1);
+                        auto try_pair = [&](Term* a, Term* b) {
+                            if (inst_formulas.size() - before >= kMaxViol) return;
+                            std::unordered_map<TermVariable*, Term*> sub{{q0, a}, {q1, b}};
+                            Term* inst = simplify_chc_term(th, substitute_term(th, q->subformula(), sub));
+                            if (inst && inst != th.true_term() && !seen_inst.count(inst) && is_viol(inst)) {
+                                seen_inst.insert(inst);
+                                inst_formulas.push_back(inst);
+                            }
+                        };
+                        for (Term* a : nc0) for (Term* b : ac1) try_pair(a, b);
+                        for (Term* a : ac0) for (Term* b : nc1) try_pair(a, b);
+                    }
                 }
                 if (inst_formulas.size() == before) break;
                 for (size_t k = before; k < inst_formulas.size(); ++k) {
