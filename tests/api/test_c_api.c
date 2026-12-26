@@ -1107,7 +1107,8 @@ static void test_fixedpoint_c_api(void) {
         Helix_fixedpoint_add_cover(ctx, fp3, 1, B, bad_cov);
         check(Helix_fixedpoint_query(ctx, fp3, b1) == HELIX_L_TRUE,
               "fp invalid add_cover never breaks soundness");
-        check(Helix_fixedpoint_get_num_levels(ctx, fp3, A) >= 0, "fp get_num_levels works");
+        (void)Helix_fixedpoint_get_num_levels(ctx, fp3, A);
+        check(Helix_get_error_code(ctx) == HELIX_OK, "fp get_num_levels works");
         Helix_params_dec_ref(ctx, sp_prm);
         Helix_dec_ref(ctx, bad_cov);
         Helix_dec_ref(ctx, c10);
