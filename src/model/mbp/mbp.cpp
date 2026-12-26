@@ -2020,6 +2020,17 @@ bool decompose_dt_eqs(Theory& th,
     return true;
 }
 
+bool dt_enum_cardinality(Sort* ds, size_t& out_card) {
+    if (!ds || !ds->is_datatype_sort()) return false;
+    const auto& ctors = ds->symbol()->dt_constructors();
+    if (ctors.empty()) return false;
+    for (const auto& c : ctors) {
+        if (!c.selectors.empty()) return false;
+    }
+    out_card = ctors.size();
+    return true;
+}
+
 bool is_infinite_sort(Sort* raw_s, std::unordered_set<SortSymbol*>& vis) {
     if (!raw_s) return false;
     Sort* s = raw_s->real_sort();
@@ -2028,7 +2039,11 @@ bool is_infinite_sort(Sort* raw_s, std::unordered_set<SortSymbol*>& vis) {
         Sort* ks = s->args()[0]->real_sort();
         Sort* vs = s->args()[1]->real_sort();
         if (is_infinite_sort(vs, vis)) return true;
-        if (is_infinite_sort(ks, vis) && !vs->is_datatype_sort()) return true;
+        if (is_infinite_sort(ks, vis)) {
+            if (vs->is_bool_sort() || vs->is_bitvec_sort()) return true;
+            size_t vcard = 0;
+            if (dt_enum_cardinality(vs, vcard) && vcard >= 2) return true;
+        }
         return false;
     }
     if (s->is_datatype_sort()) {
@@ -2054,17 +2069,6 @@ bool dt_ctor_is_infinite(Theory& th, Sort* ds, size_t ci) {
         if (is_infinite_sort(sel->return_sort(), vis)) return true;
     }
     return false;
-}
-
-bool dt_enum_cardinality(Sort* ds, size_t& out_card) {
-    if (!ds || !ds->is_datatype_sort()) return false;
-    const auto& ctors = ds->symbol()->dt_constructors();
-    if (ctors.empty()) return false;
-    for (const auto& c : ctors) {
-        if (!c.selectors.empty()) return false;
-    }
-    out_card = ctors.size();
-    return true;
 }
 
 // Bounded ground constructor term enumerator for Datatype index witness search.
@@ -3367,10 +3371,12 @@ bool project_dt_cube(Theory& th,
         const auto& cinfo = ds->symbol()->dt_constructors()[ci];
 
         // Shallow Case 1: `v` appears ONLY in top-level testers and/or disequalities `v != other`
-        // (no selectors, no equalities, no nested occurrences). Eliminate without expanding!
+        // (no selectors, no equalities, no nested occurrences). Eliminate without expanding when
+        // guaranteed inhabited after accounting for all positive/negative testers and disequalities!
         {
             bool only_testers_and_diseqs = true;
             bool has_pos_tester = false;
+            std::unordered_set<std::string_view> neg_ctors;
             size_t diseq_count = 0;
             for (Term* l : cur) {
                 if (!contains_term(l, v)) continue;
@@ -3383,8 +3389,15 @@ bool project_dt_cube(Theory& th,
                 if (!atom->is_application()) { only_testers_and_diseqs = false; break; }
                 auto* aa = atom->as_app();
                 if (aa->function()->is_tester() && aa->num_params() == 1 &&
-                    strip_ann(aa->param(0)) == v) {
-                    if (!neg) has_pos_tester = true;
+                    strip_ann(aa->param(0)) == v && aa->function()->indices().size() == 1) {
+                    if (!neg) {
+                        has_pos_tester = true;
+                    } else {
+                        size_t nci = 0;
+                        if (find_dt_ctor_index(ds->symbol(), aa->function()->indices()[0], nci)) {
+                            neg_ctors.insert(ds->symbol()->dt_constructors()[nci].name);
+                        }
+                    }
                     continue;
                 }
                 if (neg && aa->function()->name() == smtlib::EQUALS && aa->num_params() == 2) {
@@ -3401,15 +3414,16 @@ bool project_dt_cube(Theory& th,
             if (only_testers_and_diseqs) {
                 bool can_drop = (diseq_count == 0);
                 if (!can_drop) {
-                    if (has_pos_tester) {
-                        can_drop = dt_ctor_is_infinite(th, ds, ci);
-                    } else {
-                        std::unordered_set<SortSymbol*> vis;
-                        if (is_infinite_sort(ds, vis)) {
+                    if (dt_ctor_is_infinite(th, ds, ci)) {
+                        // M(v)'s constructor `ci` already satisfies every positive & negative tester
+                        // in `cur` and has infinitely many distinct values -> avoids any finite set
+                        // of disequalities!
+                        can_drop = true;
+                    } else if (!has_pos_tester) {
+                        size_t card = 0;
+                        if (dt_enum_cardinality(ds, card) &&
+                            diseq_count + neg_ctors.size() < card) {
                             can_drop = true;
-                        } else {
-                            size_t card = 0;
-                            if (dt_enum_cardinality(ds, card) && diseq_count < card) can_drop = true;
                         }
                     }
                 }
@@ -3432,7 +3446,7 @@ bool project_dt_cube(Theory& th,
         // Replace ONLY the referenced selectors with fresh field vars, avoiding untouched DT subfields!
         {
             bool shallow_ok = true;
-            std::unordered_map<size_t, Term*> used_sel_terms;
+            std::unordered_map<size_t, Term*> used_sel_sample;
             std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
             std::vector<Term*> stk(cur.begin(), cur.end());
             while (!stk.empty() && shallow_ok) {
@@ -3450,7 +3464,7 @@ bool project_dt_cube(Theory& th,
                         bool matched_sel = false;
                         for (size_t si = 0; si < cinfo.selectors.size(); ++si) {
                             if (cinfo.selectors[si] == fn->name()) {
-                                used_sel_terms[si] = t;
+                                used_sel_sample.emplace(si, t);
                                 matched_sel = true;
                                 break;
                             }
@@ -3465,14 +3479,14 @@ bool project_dt_cube(Theory& th,
                 }
             }
             if (shallow_ok) {
-                TermMap shallow_sub;
-                for (const auto& [si, sel_term] : used_sel_terms) {
+                std::unordered_map<std::string_view, Term*> sel_name_to_fv;
+                for (const auto& [si, sel_sample] : used_sel_sample) {
                     FunctionSymbol* sel_fn = th.instantiate_dt_selector(ds->symbol(), ci, si, ds->args());
                     Sort* fs = sel_fn->return_sort();
                     Term* fv = th.create_fresh_term_variable("mbp_dt", fs);
-                    Term* fval = (si < mapp->num_params()) ? mapp->param(si) : meval.eval(sel_term);
+                    Term* fval = (si < mapp->num_params()) ? mapp->param(si) : meval.eval(sel_sample);
                     meval.set_fresh(fv, fval);
-                    shallow_sub[sel_term] = fv;
+                    sel_name_to_fv[cinfo.selectors[si]] = fv;
                     if (fs->real_sort()->is_datatype_sort()) {
                         if (dt_elim_set.insert(fv).second) dt_queue.push_back(fv);
                     } else {
@@ -3481,15 +3495,18 @@ bool project_dt_cube(Theory& th,
                 }
                 for (Term*& l : cur) {
                     Term* rewritten = transform_term(th, l, [&](Term* sub) -> Term* {
-                        if (!sub) return sub;
-                        if (auto it = shallow_sub.find(sub); it != shallow_sub.end()) return it->second;
-                        if (sub->is_application()) {
-                            auto* aa = sub->as_app();
-                            if (aa->function()->is_tester() && aa->num_params() == 1 &&
-                                strip_ann(aa->param(0)) == v && aa->function()->indices().size() == 1) {
-                                return (aa->function()->indices()[0] == cinfo.name)
-                                           ? th.true_term() : th.false_term();
+                        if (!sub || !sub->is_application()) return sub;
+                        auto* aa = sub->as_app();
+                        FunctionSymbol* fn = aa->function();
+                        if (fn->is_selector() && aa->num_params() == 1 && strip_ann(aa->param(0)) == v) {
+                            if (auto it = sel_name_to_fv.find(fn->name()); it != sel_name_to_fv.end()) {
+                                return it->second;
                             }
+                        }
+                        if (fn->is_tester() && aa->num_params() == 1 &&
+                            strip_ann(aa->param(0)) == v && fn->indices().size() == 1) {
+                            return (fn->indices()[0] == cinfo.name)
+                                       ? th.true_term() : th.false_term();
                         }
                         return sub;
                     });

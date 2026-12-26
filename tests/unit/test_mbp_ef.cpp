@@ -1433,6 +1433,158 @@ static void test_array_dt_mbp_advanced_soundness() {
             "(and (< x (+ x 1)) (< (+ x 1) y) (not (= (cons (+ x 1) nil) l)))", "ALL");
     }
 
+    // 5b. DT MBP soundness regression: mixed finite/infinite DT with negative tester + 2 disequalities
+    //     OptPair = pair(a: Bool) | big(x: Int); phi = !(is-big v) /\ v != x /\ v != y
+    //     M(v) = pair(true), M(x) = pair(false), M(y) = pair(false).
+    //     Must NOT drop to `true` because at x = pair(true), y = pair(false) no valid `v` exists!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Sort* is = th.int_sort();
+        Sort* bs = th.bool_sort();
+        SortSymbol* osym = th.declare_datatype_symbol("OptPair", 0);
+        Sort* os = th.get_sort(osym, {}, {});
+        std::vector<DataTypeConstructor> ctors(2);
+        ctors[0].name = "pair";
+        ctors[0].selectors = {"pa"};
+        ctors[0].selector_sorts = {bs};
+        ctors[1].name = "big";
+        ctors[1].selectors = {"bx"};
+        ctors[1].selector_sorts = {is};
+        th.register_datatype_constructors(osym, {}, std::move(ctors));
+        FunctionSymbol* pair_f = th.instantiate_dt_constructor(osym, 0, {});
+        FunctionSymbol* is_big_f = th.instantiate_dt_tester(osym, "big", os);
+
+        Term* v = th.term(th.declare_fun("v", {}, os));
+        Term* x = th.term(th.declare_fun("x", {}, os));
+        Term* y = th.term(th.declare_fun("y", {}, os));
+        Term* pt = th.term(pair_f, th.true_term());
+        Term* pf = th.term(pair_f, th.false_term());
+
+        auto eval = [&](Term* t) -> Term* {
+            if (t == v) return pt;
+            if (t == x || t == y) return pf;
+            return t;
+        };
+        std::vector<Term*> fs = {
+            th.mk_not(th.term(is_big_f, v)),
+            th.mk_not(th.mk_eq(v, x)),
+            th.mk_not(th.mk_eq(v, y)),
+        };
+        Term* g = mbp::generalize_model(th, eval, fs, std::array<Term*, 1>{v}, mbp::GenMode::DEFAULT);
+        CHECK(g && g != th.false_term());
+        CHECK(!term_contains_symbol(g, v));
+        CHECK(!term_has_mbp_leak(g));
+        // Exact QE of `exists v. !(is-big v) /\ v != x /\ v != y`:
+        //   (pair true != x /\ pair true != y) \/ (pair false != x /\ pair false != y)
+        std::string decls =
+            "(declare-datatypes ((OptPair 0)) (((pair (pa Bool)) (big (bx Int)))))\n"
+            "(declare-const x OptPair) (declare-const y OptPair)";
+        std::string exact_qe =
+            "(or (and (not (= (pair true) x)) (not (= (pair true) y))) "
+            "    (and (not (= (pair false) x)) (not (= (pair false) y))))";
+        std::string gs = print_term::format_term(g, false);
+        check_mbp_sound_and_model_true(
+            decls,
+            "(assert (= x (pair false))) (assert (= y (pair false)))",
+            gs, exact_qe, "ALL");
+        // Explicitly check that the counterexample x = pair(true), y = pair(false) is rejected by G!
+        std::ostringstream ce_chk;
+        ce_chk << "(set-logic ALL)\n" << decls
+               << "\n(assert (= x (pair true))) (assert (= y (pair false)))\n(assert " << gs << ")\n(check-sat)\n";
+        CHECK(trim(run_smt2(ce_chk.str())) == "unsat");
+    }
+
+    // 5c. DT MBP soundness regression: finite 3-element enum with 1 negative tester + 2 disequalities
+    //     Color = R | G | B; phi = !(is-R v) /\ v != x /\ v != y
+    //     M(v) = G, M(x) = B, M(y) = B. Only 2 non-R values remain, so 2 disequalities can exhaust them!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        SortSymbol* csym = th.declare_datatype_symbol("Color", 0);
+        Sort* cs = th.get_sort(csym, {}, {});
+        std::vector<DataTypeConstructor> ctors(3);
+        ctors[0].name = "R";
+        ctors[1].name = "G";
+        ctors[2].name = "B";
+        th.register_datatype_constructors(csym, {}, std::move(ctors));
+        FunctionSymbol* g_f = th.instantiate_dt_constructor(csym, 1, {});
+        FunctionSymbol* b_f = th.instantiate_dt_constructor(csym, 2, {});
+        FunctionSymbol* is_r_f = th.instantiate_dt_tester(csym, "R", cs);
+
+        Term* v = th.term(th.declare_fun("v", {}, cs));
+        Term* x = th.term(th.declare_fun("x", {}, cs));
+        Term* y = th.term(th.declare_fun("y", {}, cs));
+        auto eval = [&](Term* t) -> Term* {
+            if (t == v) return th.term(g_f);
+            if (t == x || t == y) return th.term(b_f);
+            return t;
+        };
+        std::vector<Term*> fs = {
+            th.mk_not(th.term(is_r_f, v)),
+            th.mk_not(th.mk_eq(v, x)),
+            th.mk_not(th.mk_eq(v, y)),
+        };
+        Term* g = mbp::generalize_model(th, eval, fs, std::array<Term*, 1>{v}, mbp::GenMode::DEFAULT);
+        CHECK(g && g != th.false_term());
+        CHECK(!term_contains_symbol(g, v));
+        CHECK(!term_has_mbp_leak(g));
+        std::string decls =
+            "(declare-datatypes ((Color 0)) (((R) (G) (B))))\n"
+            "(declare-const x Color) (declare-const y Color)";
+        std::string exact_qe =
+            "(or (and (not (= G x)) (not (= G y))) (and (not (= B x)) (not (= B y))))";
+        std::string gs = print_term::format_term(g, false);
+        check_mbp_sound_and_model_true(
+            decls, "(assert (= x B)) (assert (= y B))", gs, exact_qe, "ALL");
+        std::ostringstream ce_chk;
+        ce_chk << "(set-logic ALL)\n" << decls
+               << "\n(assert (= x G)) (assert (= y B))\n(assert " << gs << ")\n(check-sat)\n";
+        CHECK(trim(run_smt2(ce_chk.str())) == "unsat");
+    }
+
+    // 5d. DT MBP soundness regression: DT wrapping `(Array Int U)` (uninterpreted value sort U may have |U|=1!)
+    //     WrapU = wu(arr: (Array Int U)); phi = (not (= v x)) with M(v) = wu(a1), M(x) = wu(a2)
+    //     Must NOT drop to `true` because when |U| = 1, |(Array Int U)| = 1 so no distinct `v` exists!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Sort* is = th.int_sort();
+        Sort* us = th.get_sort(th.declare_sort("U", 0), {}, {});
+        Sort* aus = th.get_array_sort(is, us);
+        SortSymbol* wsym = th.declare_datatype_symbol("WrapU", 0);
+        Sort* ws = th.get_sort(wsym, {}, {});
+        std::vector<DataTypeConstructor> ctors(1);
+        ctors[0].name = "wu";
+        ctors[0].selectors = {"arr"};
+        ctors[0].selector_sorts = {aus};
+        th.register_datatype_constructors(wsym, {}, std::move(ctors));
+        FunctionSymbol* wu_f = th.instantiate_dt_constructor(wsym, 0, {});
+
+        Term* v = th.term(th.declare_fun("v", {}, ws));
+        Term* x = th.term(th.declare_fun("x", {}, ws));
+        Term* u1 = th.term(th.declare_fun("u1", {}, us));
+        Term* u2 = th.term(th.declare_fun("u2", {}, us));
+        Term* a1 = th.term(th.get_const_array_fun(aus), u1);
+        Term* a2 = th.term(th.get_const_array_fun(aus), u2);
+        auto eval = [&](Term* t) -> Term* {
+            if (t == v) return th.term(wu_f, a1);
+            if (t == x) return th.term(wu_f, a2);
+            if (t == u1) return u1;
+            if (t == u2) return u2;
+            return t;
+        };
+        std::vector<Term*> fs = {th.mk_not(th.mk_eq(v, x))};
+        Term* g = mbp::generalize_model(th, eval, fs, std::array<Term*, 1>{v}, mbp::GenMode::DEFAULT);
+        CHECK(g && g != th.false_term());
+        CHECK(!term_contains_symbol(g, v));
+        CHECK(!term_has_mbp_leak(g));
+        // If `g` had dropped to `true`, `(assert (forall ((u U) (w U)) (= u w))) /\ g /\ !(exists v. v != x)`
+        // would fail soundness! Check `g` is NOT `true` (actually, in SMT, `exists v. v != x` is equivalent to
+        // `exists u1 u2. u1 != u2`, so `g` must not be identically `true` unless `|U| >= 2` is implied!).
+        CHECK(g != th.true_term());
+    }
+
     // 6. BV + Array combined projection: (= a2 (store a1 idx val)) /\ (= (bvshl idx #x01) y) /\ (= (select a2 z) out_v)
     {
         Theory th;
