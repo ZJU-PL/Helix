@@ -1,0 +1,7 @@
+(set-logic ALL)
+(set-info :status unsat)
+(declare-fun x () String)
+(declare-fun y () String)
+(assert (= x (str.++ "abcd" y)))
+(assert (= (str.at x 0) (str.at x 2)))
+(check-sat)

@@ -1,0 +1,327 @@
+#include "theory/strings/base_solver.hpp"
+
+#include "logic/smtlib_constants.hpp"
+#include "theory/strings/unicode_string.hpp"
+
+#include <unordered_map>
+#include <unordered_set>
+
+namespace helix::strings {
+
+BaseSolver::BaseSolver(StringState& state) : state_(state) {}
+
+Clause* BaseSolver::check_const_conflict_fast() {
+    std::unordered_map<CCTerm*, CCTerm*> rep_to_const;
+    for (CCTerm* ct : state_.string_terms()) {
+        if (!ct || !StringState::is_string_const(ct->flat_term())) continue;
+        CCTerm* rep = ct->rep();
+        auto it = rep_to_const.find(rep);
+        if (it == rep_to_const.end()) {
+            rep_to_const[rep] = ct;
+        } else if (it->second->flat_term()->as_const()->raw_string() !=
+                   ct->flat_term()->as_const()->raw_string()) {
+            std::vector<Literal> exp;
+            state_.explain_eq(it->second, ct, exp);
+            return state_.emit_conflict(exp);
+        }
+    }
+    return nullptr;
+}
+
+Clause* BaseSolver::flush_pending_length_axioms() {
+    auto& pending = state_.pending_len_intro();
+    if (pending.empty()) return nullptr;
+
+    // Drain current batch into a local vector since emitting lemmas can register new terms.
+    std::vector<CCTerm*> batch;
+    batch.swap(pending);
+
+    Term* emp = state_.mk_empty_string();
+    Term* zero = state_.mk_int(0);
+
+    for (CCTerm* ct : batch) {
+        if (!ct || !ct->flat_term()) continue;
+        Term* t = ct->flat_term();
+        if (state_.is_len_intro_done(t)) continue;
+        state_.mark_len_intro_done(t);
+
+        if (StringState::is_string_const(t)) continue;
+
+        if (ct->is_app() && !ct->as_app()->func()->is_uninterpreted() &&
+            ct->as_app()->func()->name() == smtlib::STR_CONCAT) {
+            CCAppTerm* app = ct->as_app();
+            std::vector<Term*> sum_args;
+            sum_args.reserve(app->num_args());
+            for (CCTerm* a : app->args()) {
+                Term* af = a->flat_term();
+                if (StringState::is_string_const(af)) {
+                    size_t n = StringState::utf8_codepoint_len(af->as_const()->raw_string());
+                    if (n > 0) sum_args.push_back(state_.mk_int(static_cast<int64_t>(n)));
+                } else {
+                    sum_args.push_back(state_.mk_len(af));
+                }
+            }
+            Term* len_t = state_.mk_len(t);
+            Term* rhs = sum_args.empty() ? zero : state_.mk_int_add(sum_args);
+            state_.emit_global_lemma(state_.th().mk_eq(len_t, rhs));
+            if (state_.has_conflict()) return state_.take_conflict();
+        } else {
+            Term* len_t = state_.mk_len(t);
+            Term* ge0 = state_.mk_int_ge(len_t, zero);
+            Term* emp_iff = state_.th().mk_eq(
+                state_.mk_int_le(len_t, zero),
+                state_.th().mk_eq(t, emp));
+            state_.emit_global_lemma(ge0);
+            if (state_.has_conflict()) return state_.take_conflict();
+            state_.emit_global_lemma(emp_iff);
+            if (state_.has_conflict()) return state_.take_conflict();
+        }
+    }
+    return nullptr;
+}
+
+Clause* BaseSolver::check_init() {
+    state_.rebuild_eqc_info();
+
+    // 1. Check for two distinct String constants in the same EQC.
+    for (CCTerm* rep : state_.string_eqcs()) {
+        CCTerm* first_const = nullptr;
+        for (CCTerm* m : rep->members) {
+            if (!StringState::is_string_const(m->flat_term())) continue;
+            if (!first_const) {
+                first_const = m;
+            } else if (first_const->flat_term()->as_const()->raw_string() !=
+                       m->flat_term()->as_const()->raw_string()) {
+                std::vector<Literal> exp;
+                state_.explain_eq(first_const, m, exp);
+                return state_.emit_conflict(exp);
+            }
+        }
+    }
+
+    // 2. Flush length introduction axioms for newly registered string terms.
+    if (Clause* c = flush_pending_length_axioms()) return c;
+    return nullptr;
+}
+
+Clause* BaseSolver::check_const_eqc() {
+    Term* emp = state_.mk_empty_string();
+
+    // 1. Fixpoint propagation of constant EQCs across str.++ terms.
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (CCAppTerm* app : state_.concat_terms()) {
+            bool all_const = true;
+            std::string merged_utf8;
+            std::vector<Literal> exp;
+            for (CCTerm* a : app->args()) {
+                Term* ac = state_.explain_const_eqc(a, exp);
+                if (!ac) {
+                    all_const = false;
+                    break;
+                }
+                merged_utf8.append(ac->as_const()->raw_string());
+            }
+            if (!all_const) continue;
+
+            Term* folded = state_.mk_string_const_utf8(merged_utf8);
+            EqcInfo* info = state_.get_eqc_info(app);
+            if (!info) continue;
+
+            if (info->inferred_const) {
+                if (info->inferred_const->as_const()->raw_string() != merged_utf8) {
+                    if (info->inferred_const_base && info->inferred_const_base != app) {
+                        state_.explain_eq(app, info->inferred_const_base, exp);
+                    }
+                    exp.insert(exp.end(), info->inferred_const_exp.begin(), info->inferred_const_exp.end());
+                    return state_.emit_conflict(exp);
+                }
+            } else {
+                info->inferred_const = folded;
+                info->inferred_const_base = app;
+                info->inferred_const_exp = exp;
+                changed = true;
+
+                // If the folded constant already exists in CClosure (or is ""), merge it!
+                if (CCTerm* fc = state_.cc().get_cc_term(folded)) {
+                    if (!state_.are_equal(app, fc)) {
+                        if (state_.are_disequal(app, fc)) {
+                            state_.explain_diseq(app, fc, exp);
+                            return state_.emit_conflict(exp);
+                        }
+                        state_.emit_lemma(exp, state_.th().mk_eq(app->flat_term(), folded));
+                        if (state_.has_conflict()) return state_.take_conflict();
+                        if (state_.sent_lemma()) return nullptr;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Collapse singular concats: (str.++ "" x "") == x.
+    for (CCAppTerm* app : state_.concat_terms()) {
+        CCTerm* single_nonempty = nullptr;
+        bool more_than_one = false;
+        std::vector<Literal> exp;
+        for (CCTerm* a : app->args()) {
+            if (state_.explain_empty(a, exp)) {
+                continue;
+            }
+            if (!single_nonempty) {
+                single_nonempty = a;
+            } else {
+                more_than_one = true;
+                break;
+            }
+        }
+        if (more_than_one) continue;
+
+        Term* target = single_nonempty ? single_nonempty->flat_term() : emp;
+        CCTerm* target_cc = single_nonempty ? single_nonempty : state_.cc().get_cc_term(emp);
+        if (target_cc && state_.are_equal(app, target_cc)) continue;
+        if (target_cc && state_.are_disequal(app, target_cc)) {
+            state_.explain_diseq(app, target_cc, exp);
+            return state_.emit_conflict(exp);
+        }
+        state_.emit_lemma(exp, state_.th().mk_eq(app->flat_term(), target));
+        if (state_.has_conflict()) return state_.take_conflict();
+        if (state_.sent_lemma()) return nullptr;
+    }
+
+    // 3. Enforce constant <-> length agreement and len(x) = 0 => x = "".
+    for (CCTerm* rep : state_.string_eqcs()) {
+        EqcInfo* info = state_.get_eqc_info(rep);
+        if (!info) continue;
+
+        if (info->inferred_const) {
+            BigInt clen(static_cast<int64_t>(
+                StringState::utf8_codepoint_len(info->inferred_const->as_const()->raw_string())));
+            if (info->length_term) {
+                // Check if length_term has an inconsistent constant or LinAr bound.
+                BigInt lval;
+                Term* clen_t = state_.mk_int(clen);
+                bool need_eq = !state_.are_equal(info->length_term->flat_term(), clen_t);
+                if (need_eq && state_.get_int_model_value(info->length_term->flat_term(), lval) &&
+                    lval == clen) {
+                    // Check if bounds already pin length_term == clen; if not, still sync CC/LA.
+                    need_eq = true;
+                }
+                if (need_eq) {
+                    std::vector<Literal> exp = info->inferred_const_exp;
+                    if (info->inferred_const_base && info->length_arg &&
+                        info->inferred_const_base != info->length_arg) {
+                        state_.explain_eq(info->inferred_const_base, info->length_arg, exp);
+                    }
+                    state_.emit_lemma(exp, state_.th().mk_eq(info->length_term->flat_term(), clen_t));
+                    if (state_.has_conflict()) return state_.take_conflict();
+                    if (state_.sent_lemma()) return nullptr;
+                }
+            }
+        } else {
+            // Check if length is provably 0 => force rep == "".
+            LenBounds b = state_.get_len_bounds(rep);
+            if (b.has_ub && b.ub.is_zero()) {
+                if (CCTerm* emp_cc = state_.cc().get_cc_term(emp)) {
+                    if (state_.are_disequal(rep, emp_cc)) {
+                        std::vector<Literal> exp = b.ub_reasons;
+                        state_.explain_diseq(rep, emp_cc, exp);
+                        return state_.emit_conflict(exp);
+                    }
+                }
+                state_.emit_lemma(b.ub_reasons, state_.th().mk_eq(rep->flat_term(), emp));
+                if (state_.has_conflict()) return state_.take_conflict();
+                if (state_.sent_lemma()) return nullptr;
+            }
+        }
+    }
+
+    return nullptr;
+}
+
+Clause* BaseSolver::check_cardinality() {
+    // Partition String EQCs by their length model value (or provably equal length classes).
+    // For Unicode alphabet |Sigma| = 196,608:
+    //   length 0 -> at most 1 distinct EQC ("")
+    //   length 1 -> at most 196,608 distinct EQCs
+    //   length L -> at most 196,608^L distinct EQCs
+    std::unordered_map<int64_t, std::vector<CCTerm*>> by_fixed_len;
+    for (CCTerm* rep : state_.string_eqcs()) {
+        BigInt lval;
+        if (!state_.get_len_model_value(rep, lval)) continue;
+        if (lval.is_negative() || lval > BigInt(4)) continue;
+        by_fixed_len[lval.to_i64()].push_back(rep);
+    }
+
+    for (const auto& [len_val, group] : by_fixed_len) {
+        const size_t m = group.size();
+        if (m <= 1) continue;
+
+        // Compute minimal required length len_need such that kAlphabetSize^len_need >= m.
+        int64_t len_need = 0;
+        uint64_t cap = 1;
+        while (cap < m) {
+            if (cap > UINT64_MAX / kAlphabetSize) {
+                len_need = 100;
+                break;
+            }
+            cap *= kAlphabetSize;
+            ++len_need;
+        }
+        if (len_val >= len_need) continue;
+
+        // First, try to merge any pair in `group` that is not yet known disequal.
+        for (size_t i = 0; i < m; ++i) {
+            for (size_t j = i + 1; j < m; ++j) {
+                if (!state_.are_disequal(group[i], group[j])) {
+                    Term* eq = state_.th().mk_eq(group[i]->flat_term(), group[j]->flat_term());
+                    Term* split = state_.th().mk_or(eq, state_.th().mk_not(eq));
+                    if (state_.emit_global_lemma(split, /*is_split=*/true)) {
+                        if (state_.has_conflict()) return state_.take_conflict();
+                        return nullptr;
+                    }
+                }
+            }
+        }
+
+        // All pairs in `group` are pairwise disequal: enforce len >= len_need!
+        // Special case len_val == 0: two distinct EQCs both have len == 0.
+        std::vector<Literal> exp;
+        bool all_bounds_proven = true;
+        for (size_t i = 0; i < m; ++i) {
+            LenBounds b = state_.get_len_bounds(group[i]);
+            if (b.has_ub && b.ub < BigInt(len_need)) {
+                exp.insert(exp.end(), b.ub_reasons.begin(), b.ub_reasons.end());
+            } else {
+                all_bounds_proven = false;
+            }
+            for (size_t j = i + 1; j < m; ++j) {
+                state_.explain_diseq(group[i], group[j], exp);
+            }
+        }
+        if (all_bounds_proven) {
+            return state_.emit_conflict(exp);
+        }
+
+        // Otherwise emit guarded cardinality lemma:
+        //   (and (distinct g_0 ... g_{m-1}) (= len(g_i) len(g_0)) ...) => (>= len(g_0) len_need)
+        std::vector<Term*> prem;
+        std::vector<Term*> gterms;
+        gterms.reserve(m);
+        for (CCTerm* r : group) gterms.push_back(r->flat_term());
+        prem.push_back(state_.th().mk_distinct(gterms));
+        Term* l0 = state_.mk_len(gterms[0]);
+        for (size_t i = 1; i < m; ++i) {
+            prem.push_back(state_.th().mk_eq(state_.mk_len(gterms[i]), l0));
+        }
+        Term* concl = state_.mk_int_ge(l0, state_.mk_int(len_need));
+        Term* lem = state_.th().mk_implies(state_.th().mk_and(prem), concl);
+        if (state_.emit_global_lemma(lem)) {
+            if (state_.has_conflict()) return state_.take_conflict();
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace helix::strings

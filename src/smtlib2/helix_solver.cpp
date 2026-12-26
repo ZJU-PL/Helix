@@ -18,6 +18,7 @@
 #include "sat/lrat_proof.hpp"
 #include "sat/sat_solver_factory.hpp"
 #include "theory/fp/fp_rewriter.hpp"
+#include "theory/strings/string_rewriter.hpp"
 
 #include <limits>
 #include <sstream>
@@ -125,6 +126,17 @@ void HelixSolver::init_engine() {
     linar_->set_transitive_prop(options_.la_transitive_prop());
     if (record_farkas_) linar_->set_record_farkas(true);
     clausifier_ = std::make_unique<Clausifier>(*engine_, *cc_, *arr_, *dt_, *linar_);
+    strings_ = std::make_unique<strings::StringTheory>(*engine_, *cc_, *linar_, *clausifier_);
+    {
+        strings::StringConfig scfg;
+        scfg.strings_exp = options_.strings_exp();
+        scfg.strings_parikh = options_.strings_parikh();
+        scfg.strings_periodic = options_.strings_periodic();
+        scfg.strings_len_abs = options_.strings_len_abs();
+        scfg.split_limit = options_.strings_split_limit();
+        strings_->set_config(scfg);
+    }
+    clausifier_->set_string_theory(strings_.get());
     quant_ = std::make_unique<QuantifierTheory>(*engine_, *cc_, *linar_, *clausifier_);
     cc_->set_offset_equalities(options_.offset_equalities());
     engine_->set_check_type(static_cast<uint8_t>(options_.check_type()));
@@ -148,11 +160,12 @@ void HelixSolver::init_engine() {
     clausifier_->set_pattern_map(&pattern_map_);
     clausifier_->set_ite_flattening(options_.ite_flattening());
 
-    // Theory order matters: CC, LinAr, Array, DataType, Quantifier
+    // Theory order matters: CC, LinAr, Array, DataType, String, Quantifier
     engine_->add_theory(cc_.get());
     engine_->add_theory(linar_.get());
     engine_->add_theory(arr_.get());
     engine_->add_theory(dt_.get());
+    engine_->add_theory(strings_.get());
     engine_->add_theory(quant_.get());
     model_.reset();
     model_valid_ = false;
@@ -231,14 +244,71 @@ bool HelixSolver::can_use_fast_bv() const {
         return true;
     }
     if (l.is_arithmetic() || l.is_datatype()) return false;
+    if (l.is_string() && l.name() != "ALL" && l.name() != "HORN") return false;
     // Defer quantified BV logics with unsat-core/assumption tracking until check_sat_internal()
     // inspects whether any quantifier actually appears in assertions (saw_quant).
     return true;
 }
 
+bool HelixSolver::assertions_contain_strings(bool has_assumptions,
+                                             std::span<Term* const> assumptions) const {
+    auto sort_has_str = [](auto&& self, const Sort* s) -> bool {
+        if (!s) return false;
+        const Sort* rs = s->real_sort();
+        if (rs->is_string_sort() || rs->is_reglan_sort()) return true;
+        for (const Sort* a : rs->args()) {
+            if (self(self, a)) return true;
+        }
+        return false;
+    };
+    std::unordered_set<const Term*> vis;
+    std::vector<const Term*> stk(assertions_.begin(), assertions_.end());
+    if (has_assumptions) stk.insert(stk.end(), assumptions.begin(), assumptions.end());
+    while (!stk.empty()) {
+        const Term* t = stk.back();
+        stk.pop_back();
+        if (!t || !vis.insert(t).second) continue;
+        if (sort_has_str(sort_has_str, t->sort())) return true;
+        if (t->is_constant() && t->as_const()->is_string()) return true;
+        if (t->is_annotated()) stk.push_back(t->as_annot()->subterm());
+        else if (t->is_let()) {
+            for (Term* v : t->as_let()->values()) stk.push_back(v);
+            stk.push_back(t->as_let()->subterm());
+        } else if (t->is_quantified()) {
+            for (TermVariable* tv : t->as_quant()->variables()) {
+                if (sort_has_str(sort_has_str, tv->sort())) return true;
+            }
+            stk.push_back(t->as_quant()->subformula());
+        } else if (t->is_application()) {
+            const auto* app = t->as_app();
+            const FunctionSymbol* fn = app->function();
+            if (!fn->is_uninterpreted() && strings::StringState::is_string_or_regex_op_name(fn->name())) {
+                return true;
+            }
+            if (fn->is_defined() && fn->definition()) stk.push_back(fn->definition());
+            for (Term* p : app->parameters()) stk.push_back(p);
+        } else if (t->is_lambda()) {
+            for (TermVariable* tv : t->as_lambda()->variables()) {
+                if (sort_has_str(sort_has_str, tv->sort())) return true;
+            }
+            stk.push_back(t->as_lambda()->subterm());
+        } else if (t->is_match()) {
+            stk.push_back(t->as_match()->data_term());
+            for (const auto& mc : t->as_match()->cases()) stk.push_back(mc.body);
+        }
+    }
+    return false;
+}
+
 bool HelixSolver::can_use_core_preproc() const {
     if (!options_.core_preproc()) return false;
     if (theory_.has_logic() && theory_.logic().name() == "HORN") return false;
+    // Skip core_preproc variable substitution for String logics to avoid exponential
+    // blowup on chained str.++ definitions.
+    if (theory_.has_logic() && theory_.logic().is_string() &&
+        theory_.logic().name() != "ALL" && theory_.logic().name() != "HORN") {
+        return false;
+    }
     if (options_.produce_proofs() || options_.proof_check_mode() ||
         options_.produce_interpolants() || options_.produce_unsat_cores() ||
         options_.produce_unsat_assumptions() ||
@@ -307,7 +377,7 @@ void HelixSolver::flush_core_deferred(bool apply_preproc) {
     core_elim_defs_.clear();
     core_preproc_applied_ = false;
     SharedTermMap shared_map;
-    if (apply_preproc && can_use_core_preproc() && !work.empty()) {
+    if (apply_preproc && can_use_core_preproc() && !work.empty() && !assertions_contain_strings()) {
         auto st = stats_.scope_state(sid_.st_core_preproc);
         auto tm = stats_.scope_timer(sid_.time_core_preproc);
         CorePreprocStats pst = run_core_preproc(theory_, work, core_elim_defs_, options_.symmetry_breaking());
@@ -422,6 +492,16 @@ void HelixSolver::set_option(std::string_view opt, const OptionValue& value) {
         quant_->set_propagate_unknown_terms(options_.propagate_unknown_terms());
     } else if (opt == smtlib::PROPAGATE_UNKNOWN_AUX && quant_) {
         quant_->set_propagate_unknown_aux(options_.propagate_unknown_aux());
+    } else if ((opt == smtlib::STRINGS_EXP || opt == smtlib::STRINGS_PARIKH ||
+                opt == smtlib::STRINGS_PERIODIC || opt == smtlib::STRINGS_LEN_ABS ||
+                opt == smtlib::STRINGS_SPLIT_LIMIT) && strings_) {
+        strings::StringConfig scfg;
+        scfg.strings_exp = options_.strings_exp();
+        scfg.strings_parikh = options_.strings_parikh();
+        scfg.strings_periodic = options_.strings_periodic();
+        scfg.strings_len_abs = options_.strings_len_abs();
+        scfg.split_limit = options_.strings_split_limit();
+        strings_->set_config(scfg);
     } else if (opt == smtlib::PRODUCE_PROOFS || opt == smtlib::PRODUCE_INTERPOLANTS ||
                opt == smtlib::PRODUCE_UNSAT_CORES ||
                opt == smtlib::PROOF_LEVEL || opt == smtlib::PROOF_CHECK_MODE) {
@@ -990,6 +1070,22 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 
     timeout_.reset_cancel();
     timeout_.set_timeout_ms(options_.timeout_ms());
+
+    // Reject proof / interpolant generation when String / RegLan theory is used,
+    // and enable theory-aware branching so StringTheory::select_polarity() runs
+    // without perturbing non-string logics.
+    {
+        const bool has_strings = (theory_.has_logic() && theory_.logic().is_string() &&
+                                  theory_.logic().name() != "ALL" &&
+                                  theory_.logic().name() != "HORN") ||
+                                 assertions_contain_strings(has_assumptions, assumptions);
+        if (has_strings && (options_.produce_proofs() || options_.produce_interpolants() ||
+                            options_.proof_check_mode() ||
+                            options_.effective_proof_mode() != ProofMode::NONE)) {
+            throw SMTLIBException("Proof/interpolant generation is not supported for String theory");
+        }
+        engine_->set_theory_aware_branching(has_strings ? true : options_.theory_aware_branching());
+    }
 
     // Native CHC solver route for `(set-logic HORN)`
     if (can_use_chc() && (!opt_ctx_ || opt_ctx_->num_objectives() == 0)) {
@@ -2172,6 +2268,9 @@ void HelixSolver::ensure_model_built() {
     if (model_valid_ && model_) return;
     model_ = std::make_unique<ModelBuilder>(theory_, *engine_, *cc_, *linar_, *clausifier_,
                                             options_.models_partial());
+    if (strings_) {
+        model_->set_string_theory(strings_.get());
+    }
     if (!core_elim_defs_.empty()) {
         model_->set_elim_defs(core_elim_defs_);
     }
@@ -2826,6 +2925,42 @@ Term* HelixSolver::simplify_term_rec(Term* t) {
     t = expand_definitions(theory_, t);
     t = formula_unlet(t);
     t = strip_annotations(t);
+    if (theory_.has_logic() && theory_.logic().is_string()) {
+        bool run_str_rw = (theory_.logic().name() != "ALL" && theory_.logic().name() != "HORN");
+        if (!run_str_rw) {
+            std::unordered_set<const Term*> vis;
+            std::vector<const Term*> stk{t};
+            while (!stk.empty() && !run_str_rw) {
+                const Term* cur = stk.back();
+                stk.pop_back();
+                if (!cur || !vis.insert(cur).second) continue;
+                const Sort* rs = cur->sort()->real_sort();
+                if (rs->is_string_sort() || rs->is_reglan_sort() ||
+                    (cur->is_constant() && cur->as_const()->is_string())) {
+                    run_str_rw = true;
+                    break;
+                }
+                if (cur->is_application()) {
+                    auto* a = cur->as_app();
+                    if (!a->function()->is_uninterpreted() &&
+                        strings::StringState::is_string_or_regex_op_name(a->function()->name())) {
+                        run_str_rw = true;
+                        break;
+                    }
+                    for (Term* p : a->parameters()) stk.push_back(p);
+                } else if (cur->is_annotated()) {
+                    stk.push_back(cur->as_annot()->subterm());
+                } else if (cur->is_quantified()) {
+                    stk.push_back(cur->as_quant()->subformula());
+                }
+            }
+        }
+        if (run_str_rw) {
+            strings::RegexMatchFn rfn = strings_ ? strings_->regex_match_fn() : nullptr;
+            strings::StringRewriter rw(theory_, std::move(rfn));
+            t = rw.rewrite(t);
+        }
+    }
     return transform_term(theory_, t, [&](Term* cur) -> Term* {
         if (!cur->is_application()) return cur;
         auto* app = cur->as_app();

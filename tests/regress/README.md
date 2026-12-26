@@ -4,7 +4,7 @@
 
 ## Layout (Theory + Feature)
 
-- **By theory/logic**: `bv/`, `abv/`, `ufbv/`, `aufbv/`, `bv_arith/`, `arith/`, `arrays/`, `datatypes/`, `quant/`, `ff/`, `uf_core/`
+- **By theory/logic**: `bv/`, `abv/`, `ufbv/`, `aufbv/`, `bv_arith/`, `arith/`, `arrays/`, `datatypes/`, `quant/`, `ff/`, `strings/`, `uf_core/`
 - **By feature**: `backtrack/`, `get-model/`, `get-unsat-core/` (and future `get-unsat-assumptions/`, `get-interpolant/`, `proof/`, `parser/`)
 
 `CMakeLists.txt` automatically discovers all `*.smt2` files recursively via `CONFIGURE_DEPENDS` and registers each one with CTest labels `regress` and `regress.<subdir>`.

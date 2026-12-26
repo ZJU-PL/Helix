@@ -45,6 +45,21 @@ add_library(helix_core STATIC
     theory/fp/fp_value.cpp
     theory/fp/fp_rewriter.cpp
     theory/fp/fp_word_blaster.cpp
+    # theory/strings (SMT-LIB 2.6 Strings & RegLan)
+    theory/strings/unicode_string.cpp
+    theory/strings/string_rewriter.cpp
+    theory/strings/string_reductions.cpp
+    theory/strings/string_state.cpp
+    theory/strings/base_solver.cpp
+    theory/strings/core_solver.cpp
+    theory/strings/parikh_refuter.cpp
+    theory/strings/periodic_rewriter.cpp
+    theory/strings/extf_solver.cpp
+    theory/strings/symbolic_derive.cpp
+    theory/strings/regex_length_abs.cpp
+    theory/strings/regexp_solver.cpp
+    theory/strings/string_model.cpp
+    theory/strings/string_theory.cpp
     # theory/cclosure
     theory/cclosure/cc_term.cpp
     theory/cclosure/cc_triggers.cpp

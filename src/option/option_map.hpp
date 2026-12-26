@@ -188,6 +188,13 @@ public:
     bool chc_kind() const noexcept { return chc_kind_; }
     int64_t chc_portfolio_max_rounds() const noexcept { return chc_portfolio_max_rounds_; }
 
+    // String theory options
+    bool strings_exp() const noexcept { return strings_exp_; }
+    bool strings_parikh() const noexcept { return strings_parikh_; }
+    bool strings_periodic() const noexcept { return strings_periodic_; }
+    bool strings_len_abs() const noexcept { return strings_len_abs_; }
+    int64_t strings_split_limit() const noexcept { return strings_split_limit_; }
+
     LogProxy& logger() const noexcept { return logger_; }
 
 private:
@@ -296,6 +303,11 @@ private:
     bool chc_tpa_ = true;
     bool chc_kind_ = true;
     int64_t chc_portfolio_max_rounds_ = 6;
+    bool strings_exp_ = true;
+    bool strings_parikh_ = true;
+    bool strings_periodic_ = true;
+    bool strings_len_abs_ = true;
+    int64_t strings_split_limit_ = 5000;
 };
 
 } // namespace helix

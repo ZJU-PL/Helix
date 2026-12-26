@@ -1,6 +1,7 @@
 #include "logic/print_term.hpp"
 #include "logic/formula_let.hpp"
 #include "logic/smtlib_constants.hpp"
+#include "theory/strings/unicode_string.hpp"
 
 #include <cctype>
 #include <vector>
@@ -120,7 +121,7 @@ std::string format_constant(const ConstantTerm* c) {
                    std::string(c->sort()->real_sort()->indices()[0]) + ")";
         }
         case ConstantKind::String: {
-            return quote_string(c->raw_string());
+            return strings::encode_smtlib_string(strings::from_utf8(c->raw_string()));
         }
     }
     return "";

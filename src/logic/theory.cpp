@@ -4,6 +4,7 @@
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
+#include "theory/strings/unicode_string.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -103,6 +104,29 @@ bool is_fp_special_const_name(std::string_view name) {
     return name == smtlib::FP_POS_ZERO || name == smtlib::FP_NEG_ZERO ||
            name == smtlib::FP_POS_INF || name == smtlib::FP_NEG_INF ||
            name == smtlib::FP_LIT_NAN;
+}
+
+bool is_string_or_regex_op_name(std::string_view name) {
+    return name == smtlib::STR_CONCAT || name == smtlib::STR_LEN ||
+           name == smtlib::STR_LT || name == smtlib::STR_LEQ ||
+           name == smtlib::STR_AT || name == smtlib::STR_SUBSTR ||
+           name == smtlib::STR_PREFIXOF || name == smtlib::STR_SUFFIXOF ||
+           name == smtlib::STR_CONTAINS || name == smtlib::STR_INDEXOF ||
+           name == smtlib::STR_REPLACE || name == smtlib::STR_REPLACE_ALL ||
+           name == smtlib::STR_REPLACE_RE || name == smtlib::STR_REPLACE_RE_ALL ||
+           name == smtlib::STR_IS_DIGIT || name == smtlib::STR_TO_CODE ||
+           name == smtlib::STR_FROM_CODE || name == smtlib::STR_TO_INT ||
+           name == smtlib::STR_FROM_INT || name == smtlib::STR_IN_RE ||
+           name == smtlib::STR_TO_RE || name == smtlib::RE_NONE ||
+           name == smtlib::RE_ALL || name == smtlib::RE_ALLCHAR ||
+           name == smtlib::RE_CONCAT || name == smtlib::RE_UNION ||
+           name == smtlib::RE_INTER || name == smtlib::RE_DIFF ||
+           name == smtlib::RE_STAR || name == smtlib::RE_PLUS ||
+           name == smtlib::RE_OPT || name == smtlib::RE_COMP ||
+           name == smtlib::RE_RANGE || name == smtlib::RE_POWER ||
+           name == smtlib::RE_LOOP || name == smtlib::STR_IN_RE_LEGACY ||
+           name == smtlib::STR_TO_RE_LEGACY || name == smtlib::STR_TO_INT_LEGACY ||
+           name == smtlib::STR_FROM_INT_LEGACY || name == smtlib::RE_NOSTR_LEGACY;
 }
 
 uint32_t parse_positive_u32_index(std::string_view s, std::string_view ctx, uint32_t min_val = 1) {
@@ -233,8 +257,9 @@ void Theory::init_base_symbols() {
     implies_fun_ = declare_internal_function(smtlib::IMPLIES, b2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::RIGHTASSOC);
     xor_fun_ = declare_internal_function(smtlib::XOR, b2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
 
-    // Register string sort placeholder only if requested later
+    // Register string / reglan sort placeholders only if requested later
     string_sort_ = nullptr;
+    reglan_sort_ = nullptr;
 }
 
 void Theory::set_logic(const Logics& logic) {
@@ -244,7 +269,7 @@ void Theory::set_logic(const Logics& logic) {
 }
 
 void Theory::init_logic_symbols() {
-    if (logic_.is_has_integers() || logic_.is_bit_vector()) {
+    if (logic_.is_has_integers() || logic_.is_bit_vector() || logic_.is_string()) {
         if (!int_sort_) {
             SortSymbol* int_sym = declare_internal_sort(smtlib::INT, 0,
                 SortSymbol::FLAG_INTERNAL | SortSymbol::FLAG_NUMERIC | SortSymbol::FLAG_INFINITE);
@@ -334,6 +359,109 @@ void Theory::init_logic_symbols() {
             finite_field_sym_ = declare_internal_sort(smtlib::FINITE_FIELD, 0, SortSymbol::FLAG_INTERNAL);
         }
     }
+
+    if (logic_.is_string()) {
+        Sort* s_sort = get_string_sort();
+        Sort* r_sort = get_reglan_sort();
+        if (!int_sort_) {
+            SortSymbol* int_sym = declare_internal_sort(smtlib::INT, 0,
+                SortSymbol::FLAG_INTERNAL | SortSymbol::FLAG_NUMERIC | SortSymbol::FLAG_INFINITE);
+            int_sort_ = get_sort(int_sym, {}, {});
+        }
+        Sort* i_sort = int_sort_;
+
+        Sort* s1[1] = {s_sort};
+        Sort* s2[2] = {s_sort, s_sort};
+        Sort* s3[3] = {s_sort, s_sort, s_sort};
+        Sort* si[2] = {s_sort, i_sort};
+        Sort* sii[3] = {s_sort, i_sort, i_sort};
+        Sort* ssi[3] = {s_sort, s_sort, i_sort};
+        Sort* sr[2] = {s_sort, r_sort};
+        Sort* srs[3] = {s_sort, r_sort, s_sort};
+        Sort* i1[1] = {i_sort};
+        Sort* r1[1] = {r_sort};
+        Sort* r2[2] = {r_sort, r_sort};
+
+        // SMT-LIB 2.6 String operators
+        declare_internal_function(smtlib::STR_CONCAT, s2, s_sort, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::STR_LEN, s1, i_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_LT, s2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
+        declare_internal_function(smtlib::STR_LEQ, s2, bool_sort_, FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
+        declare_internal_function(smtlib::STR_AT, si, s_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_SUBSTR, sii, s_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_PREFIXOF, s2, bool_sort_, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_SUFFIXOF, s2, bool_sort_, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_CONTAINS, s2, bool_sort_, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_INDEXOF, ssi, i_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_REPLACE, s3, s_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_REPLACE_ALL, s3, s_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_REPLACE_RE, srs, s_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_REPLACE_RE_ALL, srs, s_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_IS_DIGIT, s1, bool_sort_, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_TO_CODE, s1, i_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_FROM_CODE, i1, s_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_TO_INT, s1, i_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_FROM_INT, i1, s_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_IN_RE, sr, bool_sort_, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_TO_RE, s1, r_sort, FunctionSymbol::INTERNAL);
+
+        // SMT-LIB 2.6 RegLan operators
+        declare_internal_function(smtlib::RE_NONE, {}, r_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::RE_ALL, {}, r_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::RE_ALLCHAR, {}, r_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::RE_CONCAT, r2, r_sort, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::RE_UNION, r2, r_sort, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::RE_INTER, r2, r_sort, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::RE_DIFF, r2, r_sort, FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+        declare_internal_function(smtlib::RE_STAR, r1, r_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::RE_PLUS, r1, r_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::RE_OPT, r1, r_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::RE_COMP, r1, r_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::RE_RANGE, s2, r_sort, FunctionSymbol::INTERNAL);
+
+        // Legacy SMT-LIB aliases
+        declare_internal_function(smtlib::STR_IN_RE_LEGACY, sr, bool_sort_, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_TO_RE_LEGACY, s1, r_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_TO_INT_LEGACY, s1, i_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::STR_FROM_INT_LEGACY, i1, s_sort, FunctionSymbol::INTERNAL);
+        declare_internal_function(smtlib::RE_NOSTR_LEGACY, {}, r_sort, FunctionSymbol::INTERNAL);
+
+        // Indexed regex factories: (_ re.^ n) and (_ re.loop n1 n2)
+        register_fun_factory(smtlib::RE_POWER,
+            [](Theory& th, std::string_view /*name*/,
+               std::span<const std::string_view> indices,
+               std::span<Sort* const> param_sorts,
+               Sort* /*ret_sort*/) -> FunctionSymbol* {
+                if (indices.size() != 1) {
+                    throw SMTLIBException("'re.^' expects exactly one numeral index");
+                }
+                (void)parse_positive_u32_index(indices[0], "re.^", 0);
+                if (param_sorts.size() != 1 || !param_sorts[0]->is_reglan_sort()) {
+                    throw SMTLIBException("'re.^' expects one RegLan argument");
+                }
+                Sort* r = th.get_reglan_sort();
+                Sort* p1[1] = {r};
+                return th.declare_internal_function(smtlib::RE_POWER, indices, p1, r, FunctionSymbol::INTERNAL);
+            });
+
+        register_fun_factory(smtlib::RE_LOOP,
+            [](Theory& th, std::string_view /*name*/,
+               std::span<const std::string_view> indices,
+               std::span<Sort* const> param_sorts,
+               Sort* /*ret_sort*/) -> FunctionSymbol* {
+                if (indices.size() != 2) {
+                    throw SMTLIBException("'re.loop' expects exactly two numeral indices");
+                }
+                (void)parse_positive_u32_index(indices[0], "re.loop", 0);
+                (void)parse_positive_u32_index(indices[1], "re.loop", 0);
+                if (param_sorts.size() != 1 || !param_sorts[0]->is_reglan_sort()) {
+                    throw SMTLIBException("'re.loop' expects one RegLan argument");
+                }
+                Sort* r = th.get_reglan_sort();
+                Sort* p1[1] = {r};
+                return th.declare_internal_function(smtlib::RE_LOOP, indices, p1, r, FunctionSymbol::INTERNAL);
+            });
+    }
 }
 
 void Theory::push() {
@@ -399,7 +527,7 @@ void Theory::reset() {
     next_sort_sym_id_ = next_sort_id_ = next_fun_id_ = next_term_id_ = 0;
     next_fresh_var_id_ = next_fresh_fun_id_ = 0;
     has_logic_ = false;
-    bool_sort_ = int_sort_ = real_sort_ = rm_sort_ = string_sort_ = nullptr;
+    bool_sort_ = int_sort_ = real_sort_ = rm_sort_ = string_sort_ = reglan_sort_ = nullptr;
     array_sym_ = bitvec_sym_ = fp_sym_ = finite_field_sym_ = nullptr;
     true_term_ = false_term_ = nullptr;
     rm_rne_term_ = rm_rna_term_ = rm_rtp_term_ = rm_rtn_term_ = rm_rtz_term_ = nullptr;
@@ -596,6 +724,24 @@ Sort* Theory::get_rm_sort() {
         rm_rtz_term_ = term(declare_internal_function(smtlib::RTZ, {}, rm_sort_, FunctionSymbol::INTERNAL));
     }
     return rm_sort_;
+}
+
+Sort* Theory::get_string_sort() {
+    if (!string_sort_) {
+        SortSymbol* ssym = declare_internal_sort(smtlib::STRING, 0,
+            SortSymbol::FLAG_INTERNAL | SortSymbol::FLAG_INFINITE);
+        string_sort_ = get_sort(ssym, {}, {});
+    }
+    return string_sort_;
+}
+
+Sort* Theory::get_reglan_sort() {
+    if (!reglan_sort_) {
+        SortSymbol* rsym = declare_internal_sort(smtlib::REGLAN, 0,
+            SortSymbol::FLAG_INTERNAL | SortSymbol::FLAG_INFINITE);
+        reglan_sort_ = get_sort(rsym, {}, {});
+    }
+    return reglan_sort_;
 }
 
 Sort* Theory::get_finite_field_sort(const BigInt& order) {
@@ -1072,6 +1218,32 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
         if ((name == smtlib::DIFF || name == "@diff") && param_sorts.size() == 2) {
             return get_diff_fun(param_sorts[0]);
         }
+        // Fallback indexed regex operators (when Theory is used without set_logic)
+        if (name == smtlib::RE_POWER) {
+            if (indices.size() != 1) {
+                throw SMTLIBException("'re.^' expects exactly one numeral index");
+            }
+            (void)parse_positive_u32_index(indices[0], "re.^", 0);
+            if (param_sorts.size() != 1 || !param_sorts[0]->is_reglan_sort()) {
+                throw SMTLIBException("'re.^' expects one RegLan argument");
+            }
+            Sort* r = get_reglan_sort();
+            Sort* p1[1] = {r};
+            return make_fun_symbol(smtlib::RE_POWER, indices, p1, r, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
+        if (name == smtlib::RE_LOOP) {
+            if (indices.size() != 2) {
+                throw SMTLIBException("'re.loop' expects exactly two numeral indices");
+            }
+            (void)parse_positive_u32_index(indices[0], "re.loop", 0);
+            (void)parse_positive_u32_index(indices[1], "re.loop", 0);
+            if (param_sorts.size() != 1 || !param_sorts[0]->is_reglan_sort()) {
+                throw SMTLIBException("'re.loop' expects one RegLan argument");
+            }
+            Sort* r = get_reglan_sort();
+            Sort* p1[1] = {r};
+            return make_fun_symbol(smtlib::RE_LOOP, indices, p1, r, {}, nullptr, FunctionSymbol::INTERNAL);
+        }
         // Check parametric datatype constructor / selector
         if (ret_sort && ret_sort->is_datatype_sort()) {
             // handled below if needed
@@ -1403,6 +1575,160 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
             return make_fun_symbol(name, {}, param_sorts, ff, {}, nullptr, FunctionSymbol::INTERNAL);
         }
 
+        // 7d. Strings & Regular Languages (SMT-LIB 2.6 + legacy aliases)
+        if (!lookup_declared_fun(name)) {
+            auto ensure_int_sort = [&]() -> Sort* {
+                if (!int_sort_) {
+                    SortSymbol* int_sym = declare_internal_sort(smtlib::INT, 0,
+                        SortSymbol::FLAG_INTERNAL | SortSymbol::FLAG_NUMERIC | SortSymbol::FLAG_INFINITE);
+                    int_sort_ = get_sort(int_sym, {}, {});
+                }
+                return int_sort_;
+            };
+            const bool allow_nullary_or_int_str = logic_.is_string() || !has_logic_ ||
+                                                  string_sort_ != nullptr || reglan_sort_ != nullptr;
+
+            // 0-arity regex constants
+            if (allow_nullary_or_int_str && param_sorts.empty() &&
+                (name == smtlib::RE_NONE || name == smtlib::RE_ALL ||
+                 name == smtlib::RE_ALLCHAR || name == smtlib::RE_NOSTR_LEGACY)) {
+                return make_fun_symbol(name, {}, {}, get_reglan_sort(), {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            // Variadic left-associative string concat
+            if (name == smtlib::STR_CONCAT && param_sorts.size() >= 2 && param_sorts[0]->is_string_sort()) {
+                for (Sort* ps : param_sorts) {
+                    if (!ps->is_string_sort()) {
+                        throw SMTLIBException("Sort mismatch in 'str.++' (expected String)");
+                    }
+                }
+                Sort* s = get_string_sort();
+                Sort* s2[2] = {s, s};
+                return make_fun_symbol(name, {}, s2, s, {}, nullptr,
+                                       FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+            }
+            // Chainable string lexicographical comparisons
+            if ((name == smtlib::STR_LT || name == smtlib::STR_LEQ) &&
+                param_sorts.size() >= 2 && param_sorts[0]->is_string_sort()) {
+                for (Sort* ps : param_sorts) {
+                    if (!ps->is_string_sort()) {
+                        throw SMTLIBException("Sort mismatch in '" + std::string(name) + "' (expected String)");
+                    }
+                }
+                Sort* s = get_string_sort();
+                Sort* s2[2] = {s, s};
+                return make_fun_symbol(name, {}, s2, bool_sort_, {}, nullptr,
+                                       FunctionSymbol::INTERNAL | FunctionSymbol::CHAINABLE);
+            }
+            // Unary String -> Int
+            if ((name == smtlib::STR_LEN || name == smtlib::STR_TO_CODE ||
+                 name == smtlib::STR_TO_INT || name == smtlib::STR_TO_INT_LEGACY) &&
+                param_sorts.size() == 1 && param_sorts[0]->is_string_sort()) {
+                Sort* s1[1] = {get_string_sort()};
+                return make_fun_symbol(name, {}, s1, ensure_int_sort(), {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            // Unary String -> Bool
+            if (name == smtlib::STR_IS_DIGIT && param_sorts.size() == 1 && param_sorts[0]->is_string_sort()) {
+                Sort* s1[1] = {get_string_sort()};
+                return make_fun_symbol(name, {}, s1, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            // Unary Int -> String
+            if (allow_nullary_or_int_str &&
+                (name == smtlib::STR_FROM_CODE || name == smtlib::STR_FROM_INT ||
+                 name == smtlib::STR_FROM_INT_LEGACY) &&
+                param_sorts.size() == 1 && param_sorts[0]->is_int_sort()) {
+                Sort* i1[1] = {ensure_int_sort()};
+                return make_fun_symbol(name, {}, i1, get_string_sort(), {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            // Unary String -> RegLan
+            if ((name == smtlib::STR_TO_RE || name == smtlib::STR_TO_RE_LEGACY) &&
+                param_sorts.size() == 1 && param_sorts[0]->is_string_sort()) {
+                Sort* s1[1] = {get_string_sort()};
+                return make_fun_symbol(name, {}, s1, get_reglan_sort(), {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            // Binary String x Int -> String
+            if (name == smtlib::STR_AT && param_sorts.size() == 2 &&
+                param_sorts[0]->is_string_sort() && param_sorts[1]->is_int_sort()) {
+                Sort* si[2] = {get_string_sort(), ensure_int_sort()};
+                return make_fun_symbol(name, {}, si, get_string_sort(), {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            // Ternary String x Int x Int -> String
+            if (name == smtlib::STR_SUBSTR && param_sorts.size() == 3 &&
+                param_sorts[0]->is_string_sort() && param_sorts[1]->is_int_sort() && param_sorts[2]->is_int_sort()) {
+                Sort* sii[3] = {get_string_sort(), ensure_int_sort(), ensure_int_sort()};
+                return make_fun_symbol(name, {}, sii, get_string_sort(), {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            // Binary String x String -> Bool
+            if ((name == smtlib::STR_PREFIXOF || name == smtlib::STR_SUFFIXOF || name == smtlib::STR_CONTAINS) &&
+                param_sorts.size() == 2 && param_sorts[0]->is_string_sort() && param_sorts[1]->is_string_sort()) {
+                Sort* s = get_string_sort();
+                Sort* s2[2] = {s, s};
+                return make_fun_symbol(name, {}, s2, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            // Ternary String x String x Int -> Int
+            if (name == smtlib::STR_INDEXOF && param_sorts.size() == 3 &&
+                param_sorts[0]->is_string_sort() && param_sorts[1]->is_string_sort() && param_sorts[2]->is_int_sort()) {
+                Sort* s = get_string_sort();
+                Sort* i = ensure_int_sort();
+                Sort* ssi[3] = {s, s, i};
+                return make_fun_symbol(name, {}, ssi, i, {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            // Ternary String x String x String -> String
+            if ((name == smtlib::STR_REPLACE || name == smtlib::STR_REPLACE_ALL) &&
+                param_sorts.size() == 3 && param_sorts[0]->is_string_sort() &&
+                param_sorts[1]->is_string_sort() && param_sorts[2]->is_string_sort()) {
+                Sort* s = get_string_sort();
+                Sort* s3[3] = {s, s, s};
+                return make_fun_symbol(name, {}, s3, s, {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            // Ternary String x RegLan x String -> String
+            if ((name == smtlib::STR_REPLACE_RE || name == smtlib::STR_REPLACE_RE_ALL) &&
+                param_sorts.size() == 3 && param_sorts[0]->is_string_sort() &&
+                param_sorts[1]->is_reglan_sort() && param_sorts[2]->is_string_sort()) {
+                Sort* s = get_string_sort();
+                Sort* srs[3] = {s, get_reglan_sort(), s};
+                return make_fun_symbol(name, {}, srs, s, {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            // Binary String x RegLan -> Bool
+            if ((name == smtlib::STR_IN_RE || name == smtlib::STR_IN_RE_LEGACY) &&
+                param_sorts.size() == 2 && param_sorts[0]->is_string_sort() && param_sorts[1]->is_reglan_sort()) {
+                Sort* sr[2] = {get_string_sort(), get_reglan_sort()};
+                return make_fun_symbol(name, {}, sr, bool_sort_, {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            // Binary String x String -> RegLan
+            if (name == smtlib::RE_RANGE && param_sorts.size() == 2 &&
+                param_sorts[0]->is_string_sort() && param_sorts[1]->is_string_sort()) {
+                Sort* s = get_string_sort();
+                Sort* s2[2] = {s, s};
+                return make_fun_symbol(name, {}, s2, get_reglan_sort(), {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            // Unary RegLan -> RegLan
+            if ((name == smtlib::RE_STAR || name == smtlib::RE_PLUS ||
+                 name == smtlib::RE_OPT || name == smtlib::RE_COMP) &&
+                param_sorts.size() == 1 && param_sorts[0]->is_reglan_sort()) {
+                Sort* r = get_reglan_sort();
+                Sort* r1[1] = {r};
+                return make_fun_symbol(name, {}, r1, r, {}, nullptr, FunctionSymbol::INTERNAL);
+            }
+            // Variadic left-associative RegLan operators
+            if ((name == smtlib::RE_CONCAT || name == smtlib::RE_UNION ||
+                 name == smtlib::RE_INTER || name == smtlib::RE_DIFF) &&
+                param_sorts.size() >= 2 && param_sorts[0]->is_reglan_sort()) {
+                for (Sort* ps : param_sorts) {
+                    if (!ps->is_reglan_sort()) {
+                        throw SMTLIBException("Sort mismatch in '" + std::string(name) + "' (expected RegLan)");
+                    }
+                }
+                Sort* r = get_reglan_sort();
+                Sort* r2[2] = {r, r};
+                return make_fun_symbol(name, {}, r2, r, {}, nullptr,
+                                       FunctionSymbol::INTERNAL | FunctionSymbol::LEFTASSOC);
+            }
+            // Explicit sort-error diagnostics for known string/regex operators
+            if (allow_nullary_or_int_str && is_string_or_regex_op_name(name)) {
+                throw SMTLIBException("Invalid arguments/sorts for string/regex operator '" + std::string(name) + "'");
+            }
+        }
+
         // 8. User-declared function symbols
         if (FunctionSymbol* fs = lookup_declared_fun(name)) {
             if (fs->num_params() == param_sorts.size() &&
@@ -1581,6 +1907,36 @@ Term* Theory::term(std::string_view name, std::span<const std::string_view> indi
         BigInt p = parse_and_validate_ff_order(indices[0]);
         BigInt val(name.substr(2));
         return ff_const(val, p);
+    }
+
+    // Handle SMT-LIB 2.6 indexed character literal: (_ char #xH), 0 <= H <= 0x2FFFF
+    if (name == "char" && indices.size() == 1 && params.empty() &&
+        (!return_sort || return_sort->real_sort()->is_string_sort()) &&
+        !lookup_declared_fun(name)) {
+        std::string_view hx = indices[0];
+        if (hx.size() < 3 || hx[0] != '#' || (hx[1] != 'x' && hx[1] != 'X')) {
+            throw SMTLIBException("'(_ char ...)' expects a hexadecimal index #xH, got '" +
+                                  std::string(hx) + "'");
+        }
+        std::string_view digits = hx.substr(2);
+        uint32_t cp = 0;
+        for (char c : digits) {
+            int d = -1;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+            else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+            if (d < 0) {
+                throw SMTLIBException("Invalid hexadecimal digit in '(_ char " + std::string(hx) + ")'");
+            }
+            if (cp > (strings::kMaxCodePoint >> 4)) {
+                throw SMTLIBException("Code point out of range in '(_ char " + std::string(hx) + ")'");
+            }
+            cp = (cp << 4) | static_cast<uint32_t>(d);
+            if (cp > strings::kMaxCodePoint) {
+                throw SMTLIBException("Code point out of range in '(_ char " + std::string(hx) + ")'");
+            }
+        }
+        return string_lit(strings::to_utf8(strings::UString::from_char(cp)));
     }
 
     // Handle indexed FloatingPoint special literals: (_ +zero eb sb), (_ -zero eb sb),
@@ -2109,12 +2465,9 @@ ConstantTerm* Theory::hexadecimal(std::string_view hex_str) {
 }
 
 ConstantTerm* Theory::string_lit(std::string_view content) {
-    if (!string_sort_) {
-        SortSymbol* ssym = declare_internal_sort("String", 0, SortSymbol::FLAG_INTERNAL | SortSymbol::FLAG_INFINITE);
-        string_sort_ = get_sort(ssym, {}, {});
-    }
+    Sort* s = get_string_sort();
     std::string_view raw = intern_string(content);
-    uint32_t h = hash_utils::hash_jenkins_pair(hash_utils::hash_string(raw), string_sort_->hash_code() ^ 0x5555u);
+    uint32_t h = hash_utils::hash_jenkins_pair(hash_utils::hash_string(raw), s->hash_code() ^ 0x5555u);
     auto& bucket = term_cache_[h];
     for (Term* t : bucket) {
         if (t->is_constant()) {
@@ -2124,10 +2477,15 @@ ConstantTerm* Theory::string_lit(std::string_view content) {
             }
         }
     }
-    const_pool_.emplace_back(next_term_id_++, ConstantKind::String, Rational::zero(), raw, string_sort_, h);
+    const_pool_.emplace_back(next_term_id_++, ConstantKind::String, Rational::zero(), raw, s, h);
     ConstantTerm* c = &const_pool_.back();
     bucket.push_back(c);
     return c;
+}
+
+ConstantTerm* Theory::string_lit_from_smtlib(std::string_view smtlib_raw) {
+    strings::UString u = strings::decode_smtlib_string(smtlib_raw);
+    return string_lit(strings::to_utf8(u));
 }
 
 TermVariable* Theory::create_term_variable(std::string_view name, Sort* sort) {
@@ -2443,8 +2801,11 @@ void validate_sort_impl(const Logics& l, Sort* s, std::string_view context,
 
     std::string_view sname = s->name();
     if (sname == "String" || sname == "RegLan") {
-        throw SMTLIBException("Unsupported sort '" + s->to_string() + "' in " + std::string(context) +
-                              " (logic " + l.name() + ")");
+        if (!l.is_string()) {
+            throw SMTLIBException("Sort '" + s->to_string() + "' is not allowed in logic " +
+                                  l.name() + " (" + std::string(context) + ")");
+        }
+        return;
     }
     if (s->is_fp_sort() || s->is_rm_sort()) {
         if (!l.is_floating_point()) {
@@ -2462,7 +2823,7 @@ void validate_sort_impl(const Logics& l, Sort* s, std::string_view context,
 
     if (s->is_bool_sort() && s->symbol()->is_internal()) return;
     if (s->is_int_sort() && s->symbol()->is_internal()) {
-        if (!l.is_has_integers()) {
+        if (!l.is_has_integers() && !l.is_string()) {
             throw SMTLIBException("Sort 'Int' is not allowed in logic " + l.name() +
                                   " (" + std::string(context) + ")");
         }
@@ -2845,6 +3206,11 @@ void Theory::validate_term_for_logic(Term* root) const {
                     // Constant real/rational literal inside ((_ to_fp eb sb) rm <real_const>) is valid in QF_FP!
                     stack.push_back({FrameKind::Visit, params[0], 0, 0});
                     continue;
+                }
+            } else if (is_string_or_regex_op_name(fname)) {
+                if (!l.is_string()) {
+                    throw SMTLIBException("String/RegLan operator '" + std::string(fname) +
+                                          "' is not allowed in logic " + l.name());
                 }
             }
         }

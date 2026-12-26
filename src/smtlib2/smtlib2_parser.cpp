@@ -1821,8 +1821,8 @@ void SMTLIB2Parser::parse_identifier(Lexer& lex, std::string& name, std::vector<
         name = expect_symbol(lex, "indexed symbol name");
         while (lex.peek().kind != TokKind::RParen) {
             const Token& idx = lex.next();
-            if (idx.kind != TokKind::Numeral && idx.kind != TokKind::Symbol) {
-                throw SMTLIBException("Expected index numeral or symbol at line " + std::to_string(idx.line));
+            if (idx.kind != TokKind::Numeral && idx.kind != TokKind::Symbol && idx.kind != TokKind::Hex) {
+                throw SMTLIBException("Expected index numeral, symbol, or hexadecimal at line " + std::to_string(idx.line));
             }
             indices.push_back(idx.text);
         }
@@ -1844,8 +1844,8 @@ void SMTLIB2Parser::parse_identifier_to_stack(Lexer& lex, std::string_view& name
         name = th.intern_string(expect_symbol_view(lex, "indexed symbol name"));
         while (lex.peek().kind != TokKind::RParen) {
             const Token& idx = lex.next();
-            if (idx.kind != TokKind::Numeral && idx.kind != TokKind::Symbol) {
-                throw SMTLIBException("Expected index numeral or symbol at line " + std::to_string(idx.line));
+            if (idx.kind != TokKind::Numeral && idx.kind != TokKind::Symbol && idx.kind != TokKind::Hex) {
+                throw SMTLIBException("Expected index numeral, symbol, or hexadecimal at line " + std::to_string(idx.line));
             }
             term_indices_stack_.push_back(idx.text);
         }
@@ -1921,8 +1921,8 @@ Sort* SMTLIB2Parser::parse_sort(Lexer& lex, const std::unordered_map<std::string
                 size_t ipos = idx_buf.size();
                 while (lex.peek().kind != TokKind::RParen) {
                     const Token& idx = lex.next();
-                    if (idx.kind != TokKind::Numeral && idx.kind != TokKind::Symbol) {
-                        throw SMTLIBException("Expected index numeral or symbol at line " + std::to_string(idx.line));
+                    if (idx.kind != TokKind::Numeral && idx.kind != TokKind::Symbol && idx.kind != TokKind::Hex) {
+                        throw SMTLIBException("Expected index numeral, symbol, or hexadecimal at line " + std::to_string(idx.line));
                     }
                     idx_buf.push_back(idx.text);
                 }
@@ -1943,8 +1943,8 @@ Sort* SMTLIB2Parser::parse_sort(Lexer& lex, const std::unordered_map<std::string
                     f.name = expect_symbol(lex, "indexed symbol name");
                     while (lex.peek().kind != TokKind::RParen) {
                         const Token& idx = lex.next();
-                        if (idx.kind != TokKind::Numeral && idx.kind != TokKind::Symbol) {
-                            throw SMTLIBException("Expected index numeral or symbol at line " + std::to_string(idx.line));
+                        if (idx.kind != TokKind::Numeral && idx.kind != TokKind::Symbol && idx.kind != TokKind::Hex) {
+                            throw SMTLIBException("Expected index numeral, symbol, or hexadecimal at line " + std::to_string(idx.line));
                         }
                         idx_buf.push_back(idx.text);
                     }
@@ -2065,8 +2065,8 @@ Term* SMTLIB2Parser::parse_standalone_qualified_term(Lexer& lex, bool is_as) {
         size_t ipos = term_indices_stack_.size();
         while (lex.peek().kind != TokKind::RParen) {
             const Token& idx = lex.next();
-            if (idx.kind != TokKind::Numeral && idx.kind != TokKind::Symbol) {
-                throw SMTLIBException("Expected index numeral or symbol at line " + std::to_string(idx.line));
+            if (idx.kind != TokKind::Numeral && idx.kind != TokKind::Symbol && idx.kind != TokKind::Hex) {
+                throw SMTLIBException("Expected index numeral, symbol, or hexadecimal at line " + std::to_string(idx.line));
             }
             term_indices_stack_.push_back(idx.text);
         }
@@ -2456,7 +2456,7 @@ Term* SMTLIB2Parser::parse_term(Lexer& lex) {
             BigInt p(sv.substr(mpos + 1));
             leaf = th.ff_const(val, p);
         } else if (t.kind == TokKind::String) {
-            leaf = th.string_lit(lex.next().text);
+            leaf = th.string_lit_from_smtlib(lex.next().text);
         } else if (t.kind == TokKind::Symbol) {
             const Token& sym = lex.next();
             std::string_view sv = sym.text;

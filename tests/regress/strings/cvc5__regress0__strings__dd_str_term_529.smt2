@@ -1,0 +1,5 @@
+(set-logic ALL)
+(set-info :status unsat)
+(declare-fun x () String)
+(assert (distinct (str.replace x (str.at x 0) "") (str.substr x 1 (str.len x))))
+(check-sat)

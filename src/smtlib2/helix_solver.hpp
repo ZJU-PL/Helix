@@ -16,6 +16,7 @@
 #include "theory/linar/linar_solve.hpp"
 #include "theory/linar/nia_bv_approx.hpp"
 #include "theory/quant/quantifier_theory.hpp"
+#include "theory/strings/string_theory.hpp"
 #ifdef HELIX_HAS_LIBPOLY
 #include "mcsat/helix_mcsat_bridge.hpp"
 #endif
@@ -154,6 +155,7 @@ public:
     const StatsRegistry& stats() const noexcept { return stats_; }
     bv::BvTheory* bv_theory() const noexcept { return bv_theory_.get(); }
     LinArSolve* linar() const noexcept { return linar_.get(); }
+    strings::StringTheory* string_theory() const noexcept { return strings_.get(); }
     bool has_simplex_model() const noexcept {
         return last_result_ == LBool::SAT && linar_ &&
                !bv_model_active_ && !dl_model_active_ && !ef_model_active_ &&
@@ -227,6 +229,8 @@ private:
     bool can_use_fast_bv() const;
     bool can_use_core_preproc() const;
     bool can_use_chc() const;
+    bool assertions_contain_strings(bool has_assumptions = false,
+                                    std::span<Term* const> assumptions = {}) const;
     void replay_bv_deferred_to_clausifier();
     void replay_chc_deferred_to_clausifier();
     void flush_core_deferred(bool apply_preproc);
@@ -254,6 +258,7 @@ private:
     std::unique_ptr<DataTypeTheory> dt_;
     std::unique_ptr<LinArSolve> linar_;
     std::unique_ptr<Clausifier> clausifier_;
+    std::unique_ptr<strings::StringTheory> strings_;
     std::unique_ptr<QuantifierTheory> quant_;
     std::unique_ptr<bv::BvTheory> bv_theory_;
     std::unique_ptr<bv::BvQuantSolver> bv_quant_;

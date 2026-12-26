@@ -113,6 +113,8 @@ public:
     bool is_rm_sort() const noexcept { return real_sort()->name() == "RoundingMode"; }
     bool is_finite_field_sort() const noexcept { return real_sort()->name() == "FiniteField" && real_sort()->num_indices_ == 1; }
     bool is_datatype_sort() const noexcept { return real_sort()->sym_->is_datatype(); }
+    bool is_string_sort() const noexcept { return real_sort()->name() == "String"; }
+    bool is_reglan_sort() const noexcept { return real_sort()->name() == "RegLan"; }
     bool is_parametric() const noexcept;
 
     uint32_t bitvec_width() const noexcept;

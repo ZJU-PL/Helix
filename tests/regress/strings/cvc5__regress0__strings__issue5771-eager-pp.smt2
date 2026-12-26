@@ -1,0 +1,5 @@
+(set-logic ALL)
+(set-info :status sat)
+(declare-fun a () Int)
+(assert (str.suffixof "B" (str.from_code a)))
+(check-sat)

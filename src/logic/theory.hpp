@@ -51,6 +51,7 @@ public:
     Sort* real_sort() const noexcept { return real_sort_; }
     Sort* rm_sort() const noexcept { return rm_sort_; }
     Sort* string_sort() const noexcept { return string_sort_; }
+    Sort* reglan_sort() const noexcept { return reglan_sort_; }
     Sort* get_sort(std::string_view name, std::span<Sort* const> args = {});
     Sort* get_sort(std::string_view name, std::span<const std::string_view> indices,
                    std::span<Sort* const> args = {});
@@ -60,6 +61,8 @@ public:
     Sort* get_bitvec_sort(uint32_t width);
     Sort* get_fp_sort(uint32_t eb, uint32_t sb);
     Sort* get_rm_sort();
+    Sort* get_string_sort();
+    Sort* get_reglan_sort();
     Sort* get_finite_field_sort(const BigInt& order);
     Sort* create_sort_variable(std::string_view name, uint32_t pos);
     SortSymbol* lookup_sort_symbol(std::string_view name) const;
@@ -177,7 +180,8 @@ public:
     ConstantTerm* constant(const Rational& val, Sort* sort);
     ConstantTerm* binary(std::string_view bin_str);      // e.g. "#b1010"
     ConstantTerm* hexadecimal(std::string_view hex_str); // e.g. "#x0a"
-    ConstantTerm* string_lit(std::string_view content);
+    ConstantTerm* string_lit(std::string_view content);  // canonical UTF-8 bytes
+    ConstantTerm* string_lit_from_smtlib(std::string_view smtlib_raw); // decodes SMT-LIB 2.6 \u escapes
     ConstantTerm* bitvec_const(const BigInt& val, uint32_t width);
     ConstantTerm* fp_const(const BigInt& ieee_bv, uint32_t eb, uint32_t sb);
     ConstantTerm* fp_pos_zero(uint32_t eb, uint32_t sb);
@@ -276,6 +280,7 @@ private:
     Sort* real_sort_ = nullptr;
     Sort* rm_sort_ = nullptr;
     Sort* string_sort_ = nullptr;
+    Sort* reglan_sort_ = nullptr;
     SortSymbol* array_sym_ = nullptr;
     SortSymbol* bitvec_sym_ = nullptr;
     SortSymbol* fp_sym_ = nullptr;

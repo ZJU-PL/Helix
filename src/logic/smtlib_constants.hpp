@@ -165,6 +165,54 @@ inline constexpr const char* FP_TO_UBV = "fp.to_ubv";
 inline constexpr const char* FP_TO_SBV = "fp.to_sbv";
 inline constexpr const char* FP_TO_REAL = "fp.to_real";
 
+// Strings & Regular Languages (SMT-LIB 2.6)
+inline constexpr const char* STRING = "String";
+inline constexpr const char* REGLAN = "RegLan";
+inline constexpr const char* STR_CONCAT = "str.++";
+inline constexpr const char* STR_LEN = "str.len";
+inline constexpr const char* STR_LT = "str.<";
+inline constexpr const char* STR_LEQ = "str.<=";
+inline constexpr const char* STR_AT = "str.at";
+inline constexpr const char* STR_SUBSTR = "str.substr";
+inline constexpr const char* STR_PREFIXOF = "str.prefixof";
+inline constexpr const char* STR_SUFFIXOF = "str.suffixof";
+inline constexpr const char* STR_CONTAINS = "str.contains";
+inline constexpr const char* STR_INDEXOF = "str.indexof";
+inline constexpr const char* STR_REPLACE = "str.replace";
+inline constexpr const char* STR_REPLACE_ALL = "str.replace_all";
+inline constexpr const char* STR_REPLACE_RE = "str.replace_re";
+inline constexpr const char* STR_REPLACE_RE_ALL = "str.replace_re_all";
+inline constexpr const char* STR_IS_DIGIT = "str.is_digit";
+inline constexpr const char* STR_TO_CODE = "str.to_code";
+inline constexpr const char* STR_FROM_CODE = "str.from_code";
+inline constexpr const char* STR_TO_INT = "str.to_int";
+inline constexpr const char* STR_FROM_INT = "str.from_int";
+inline constexpr const char* STR_IN_RE = "str.in_re";
+inline constexpr const char* STR_TO_RE = "str.to_re";
+
+// Regular expression operators (SMT-LIB 2.6)
+inline constexpr const char* RE_NONE = "re.none";
+inline constexpr const char* RE_ALL = "re.all";
+inline constexpr const char* RE_ALLCHAR = "re.allchar";
+inline constexpr const char* RE_CONCAT = "re.++";
+inline constexpr const char* RE_UNION = "re.union";
+inline constexpr const char* RE_INTER = "re.inter";
+inline constexpr const char* RE_DIFF = "re.diff";
+inline constexpr const char* RE_STAR = "re.*";
+inline constexpr const char* RE_PLUS = "re.+";
+inline constexpr const char* RE_OPT = "re.opt";
+inline constexpr const char* RE_COMP = "re.comp";
+inline constexpr const char* RE_RANGE = "re.range";
+inline constexpr const char* RE_POWER = "re.^";
+inline constexpr const char* RE_LOOP = "re.loop";
+
+// Legacy SMT-LIB string/regex aliases
+inline constexpr const char* STR_IN_RE_LEGACY = "str.in.re";
+inline constexpr const char* STR_TO_RE_LEGACY = "str.to.re";
+inline constexpr const char* STR_TO_INT_LEGACY = "str.to.int";
+inline constexpr const char* STR_FROM_INT_LEGACY = "int.to.str";
+inline constexpr const char* RE_NOSTR_LEGACY = "re.nostr";
+
 // Attributes
 inline constexpr const char* NAMED = ":named";
 inline constexpr const char* PATTERN = ":pattern";
@@ -233,5 +281,10 @@ inline constexpr const char* PROPAGATE_UNKNOWN_AUX = ":propagate-unknown-aux";
 inline constexpr const char* SIMPLIFY_REPEATEDLY = ":simplify-repeatedly";
 inline constexpr const char* OFFSET_EQUALITIES = ":offset-equalities";
 inline constexpr const char* STRICT_LOGIC_CHECK = ":strict-logic-check";
+inline constexpr const char* STRINGS_EXP = ":strings-exp";
+inline constexpr const char* STRINGS_PARIKH = ":strings-parikh";
+inline constexpr const char* STRINGS_PERIODIC = ":strings-periodic";
+inline constexpr const char* STRINGS_LEN_ABS = ":strings-len-abs";
+inline constexpr const char* STRINGS_SPLIT_LIMIT = ":strings-split-limit";
 
 } // namespace helix::smtlib

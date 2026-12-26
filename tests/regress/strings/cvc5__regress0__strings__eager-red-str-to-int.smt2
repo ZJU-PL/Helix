@@ -1,0 +1,5 @@
+(set-logic ALL)
+(set-info :status unsat)
+(declare-fun x () String)
+(assert (< (str.to_int x) (- 2)))
+(check-sat)

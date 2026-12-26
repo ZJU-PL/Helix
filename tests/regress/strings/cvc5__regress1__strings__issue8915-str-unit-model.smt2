@@ -1,0 +1,7 @@
+(set-logic ALL)
+(set-info :status sat)
+(declare-fun a () String)
+(declare-fun e () String)
+(declare-fun v () String)
+(assert (exists ((E String)) (and (distinct v e) (distinct e a) (distinct v "A") (> (str.to_code a) 65))))
+(check-sat)

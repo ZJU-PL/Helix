@@ -14,7 +14,9 @@
 
 namespace helix {
 
-// Builds satisfying models from DPLLEngine + CClosure + LinArSolve + Arrays + Datatypes
+namespace strings { class StringTheory; }
+
+// Builds satisfying models from DPLLEngine + CClosure + LinArSolve + Arrays + Datatypes + Strings
 // and provides exact recursive term evaluation (for get-value, get-model, model-check-mode).
 class ModelBuilder {
 public:
@@ -26,6 +28,7 @@ public:
 
     // Register variables eliminated by level-0 preprocessing so evaluate()/format_model() recover them.
     void set_elim_defs(const std::vector<std::pair<Term*, Term*>>& defs) { elim_defs_ = defs; }
+    void set_string_theory(strings::StringTheory* st) noexcept { strings_ = st; }
 
     // Evaluate an arbitrary ground SMT-LIB term in the built model.
     Term* evaluate(Term* term);
@@ -68,6 +71,11 @@ public:
                              bool default_on_unspecified = true,
                              const std::vector<FpPartialEntry>* fp_partials = nullptr);
 
+    // Evaluate SMT-LIB 2.6 String & RegLan operations given a child evaluator and optional regex matcher.
+    static Term* eval_string_app(Theory& th, ApplicationTerm* app,
+                                 const std::function<Term*(Term*)>& eval_child,
+                                 const std::function<std::optional<bool>(std::string_view, Term*)>& re_match = nullptr);
+
     // Build a compact Resolute model-proof term certifying assertions via ModelProver.
     Term* build_model_proof(const std::vector<Term*>& assertions);
 
@@ -95,6 +103,10 @@ private:
     Term* get_default_value(Sort* sort);
     Term* get_default_value(Sort* sort, std::unordered_set<Sort*>& visiting);
     Term* build_dt_value(CCTerm* rep, std::unordered_set<CCTerm*>& visiting);
+    Term* build_reglan_value(CCTerm* rep,
+                             std::unordered_set<CCTerm*>& visiting,
+                             std::vector<Term*>& used_reglans);
+    Term* make_reglan_candidate(uint64_t idx, Sort* rs);
     Term* build_array_value(CCTerm* rep);
     void build_arrays_bottom_up();
     Term* canonical_store(Term* base, Term* idx, Term* val);
@@ -104,6 +116,12 @@ private:
     Term* eval_app(ApplicationTerm* app);
     Term* eval_uf(FunctionSymbol* fn, const std::vector<Term*>& arg_vals);
     Term* eval_checked(Term* term, bool& verifiable);
+    void model_unwrap_array(Term* t, Term*& base_out,
+                            std::vector<std::pair<Term*, Term*>>& entries,
+                            bool& verifiable);
+    bool model_values_equal_checked(Term* a, Term* b, bool& verifiable);
+    bool model_values_equal(Term* a, Term* b);
+    bool term_has_unmaterialized_string(Term* t) const;
     Term* lookup_div_zero_value(ApplicationTerm* app, Sort* rs);
     Term* mk_bv_const(const BigInt& val, uint32_t width);
     Term* eval_lowered_int_term(Term* int_term);
@@ -115,6 +133,7 @@ private:
     CClosure& cc_;
     LinArSolve& linar_;
     Clausifier& clausifier_;
+    strings::StringTheory* strings_ = nullptr;
     [[maybe_unused]] bool partial_;
 
     uint32_t fresh_val_ctr_ = 0;
@@ -132,6 +151,7 @@ private:
     std::unordered_map<Term*, Term*> elim_map_;
     std::unordered_map<Term*, Term*> eval_memo_;
     std::vector<DivZeroEntry> div_zero_table_;
+    std::unordered_set<FunctionSymbol*> unmaterialized_string_funs_;
 };
 
 } // namespace helix

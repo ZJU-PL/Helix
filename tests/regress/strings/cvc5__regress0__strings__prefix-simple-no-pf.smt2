@@ -1,0 +1,7 @@
+(set-logic ALL)
+(set-info :status unsat)
+(declare-const x Int)
+(declare-const y String)
+(assert (str.prefixof "a" (str.substr y 0 x)))
+(assert (not (str.prefixof "a" y)))
+(check-sat)

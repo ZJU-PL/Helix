@@ -85,9 +85,8 @@ Logics Logics::value_of(std::string_view logic) {
 }
 
 bool Logics::is_supported_by_helix() const noexcept {
-    // Helix supports QF_ and quantified combinations of UF, AX, DT, BV, FP, LA/DL/IA/RA (and NIA/NRA/HORN/ALL).
-    if (name_ == "ALL" || name_ == "HORN" || name_ == "CORE") return true;
-    return !is_string();
+    // Helix supports QF_ and quantified combinations of UF, AX, DT, BV, FP, S, FF, LA/DL/IA/RA (and NIA/NRA/HORN/ALL).
+    return true;
 }
 
 } // namespace helix

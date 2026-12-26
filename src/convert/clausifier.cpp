@@ -9,6 +9,9 @@
 #include "proof/proof_tracker.hpp"
 #include "proof/resolute_rules.hpp"
 #include "theory/quant/quantifier_theory.hpp"
+#include "theory/strings/string_rewriter.hpp"
+#include "theory/strings/string_state.hpp"
+#include "theory/strings/string_theory.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -1451,6 +1454,41 @@ Term* Clausifier::preprocess(Term* t) {
     if (term_contains_datatype(t)) {
         t = lower_match(t);
     }
+    if (th_.logic().is_string() && !skip_string_rewrite_) {
+        bool has_str = false;
+        std::unordered_set<const Term*> vis_s;
+        std::vector<const Term*> stk_s{t};
+        while (!stk_s.empty() && !has_str) {
+            const Term* cur = stk_s.back();
+            stk_s.pop_back();
+            if (!cur || !vis_s.insert(cur).second) continue;
+            Sort* rs = cur->sort()->real_sort();
+            if (rs->is_string_sort() || rs->is_reglan_sort()) { has_str = true; break; }
+            if (cur->is_constant() && cur->as_const()->is_string()) { has_str = true; break; }
+            if (cur->is_application()) {
+                auto* a = cur->as_app();
+                if (!a->function()->is_uninterpreted() &&
+                    strings::StringState::is_string_or_regex_op_name(a->function()->name())) {
+                    has_str = true;
+                    break;
+                }
+                for (Term* p : a->parameters()) stk_s.push_back(p);
+            } else if (cur->is_quantified()) {
+                for (TermVariable* tv : cur->as_quant()->variables()) {
+                    Sort* ts = tv->sort()->real_sort();
+                    if (ts->is_string_sort() || ts->is_reglan_sort()) { has_str = true; break; }
+                }
+                stk_s.push_back(cur->as_quant()->subformula());
+            } else if (cur->is_annotated()) {
+                stk_s.push_back(cur->as_annot()->subterm());
+            }
+        }
+        if (has_str) {
+            strings::RegexMatchFn rfn = strings_ ? strings_->regex_match_fn() : nullptr;
+            strings::StringRewriter rw(th_, std::move(rfn));
+            t = rw.rewrite(t);
+        }
+    }
     if (th_.logic().is_bit_vector()) {
         bv2int_.clear_axioms();
         // Top-down BV lowering so BvToIntUtils always sees original BitVec sorts!
@@ -2073,6 +2111,9 @@ CCTerm* Clausifier::create_cc_term(Term* t, const SourceAnnotation* source) {
         if (t->sort()->is_numeric_sort()) {
             linar_.add_shared_term(c, SMTAffineTerm::from_term(t));
         }
+        if (strings_ && t->sort()->real_sort()->is_string_sort()) {
+            strings_->register_term(t, c);
+        }
         return c;
     }
     if (t->is_application()) {
@@ -2082,7 +2123,9 @@ CCTerm* Clausifier::create_cc_term(Term* t, const SourceAnnotation* source) {
 
         // Boolean formulas used as arguments to uninterpreted functions / arrays / datatypes
         if (t->sort()->is_bool_sort() && !fn->is_uninterpreted() &&
-            name != smtlib::IS && name != smtlib::SELECT && !fn->is_constructor() && !fn->is_selector()) {
+            name != smtlib::IS && name != smtlib::SELECT &&
+            !strings::StringState::is_string_predicate_name(name) &&
+            !fn->is_constructor() && !fn->is_selector()) {
             CCTerm* c = cc_.create_base_term(t);
             Literal flit = get_literal(t, true, true, source);
             CCEquality* eq_t = cc_.create_equality(c, cc_.true_cc());
@@ -2126,6 +2169,10 @@ CCTerm* Clausifier::create_cc_term(Term* t, const SourceAnnotation* source) {
             if (t->sort()->is_datatype_sort()) {
                 dt_.register_dt_term(c);
             }
+            if (strings_ && (t->sort()->real_sort()->is_string_sort() ||
+                             t->sort()->real_sort()->is_reglan_sort())) {
+                strings_->register_term(t, c);
+            }
             return c;
         }
 
@@ -2158,10 +2205,14 @@ CCTerm* Clausifier::create_cc_term(Term* t, const SourceAnnotation* source) {
         else if (fn->is_tester() && !fn->indices().empty()) dt_.register_tester(c, fn->indices()[0]);
 
         if (flat->sort()->is_bool_sort()) {
-            CCEquality* eq_t = cc_.create_equality(c, cc_.true_cc());
+            CCEquality* eq_t = cc_.create_equality(c, cc_.true_cc(), flat);
             CCEquality* eq_f = cc_.create_equality(c, cc_.false_cc());
             if (eq_t && eq_f) {
                 add_taut_clause({eq_t->get_pos_lit(), eq_f->get_pos_lit()}, source, flat, "not+");
+            }
+            if (strings_ && eq_t && !fn->is_uninterpreted() &&
+                strings::StringState::is_string_predicate_name(name) && flat->is_application()) {
+                strings_->register_predicate(eq_t->get_pos_lit(), c, flat->as_app());
             }
         }
         if (flat->sort()->is_array_sort()) arr_.register_array_term(c);
@@ -2169,12 +2220,22 @@ CCTerm* Clausifier::create_cc_term(Term* t, const SourceAnnotation* source) {
         if (flat->sort()->is_numeric_sort()) {
             linar_.add_shared_term(c, SMTAffineTerm(flat));
         }
+        if (strings_ && (flat->sort()->real_sort()->is_string_sort() ||
+                         flat->sort()->real_sort()->is_reglan_sort() ||
+                         (!fn->is_uninterpreted() &&
+                          strings::StringState::is_string_or_regex_op_name(name)))) {
+            strings_->register_term(flat, c);
+        }
         return c;
     }
 
     CCTerm* c = cc_.create_base_term(t);
     if (t->sort()->is_numeric_sort()) {
         linar_.add_shared_term(c, SMTAffineTerm(t));
+    }
+    if (strings_ && (t->sort()->real_sort()->is_string_sort() ||
+                     t->sort()->real_sort()->is_reglan_sort())) {
+        strings_->register_term(t, c);
     }
     return c;
 }
@@ -2278,7 +2339,14 @@ Literal Clausifier::encode_eq(Term* a, Term* b, const SourceAnnotation* source) 
         return leq->get_pos_lit();
     }
 
-    // EUF / Array / Datatype equality
+    // String constant fast-path inequality
+    if (s->is_string_sort() && !engine_.is_proof_generation_enabled() &&
+        a->is_constant() && b->is_constant() &&
+        a->as_const()->is_string() && b->as_const()->is_string()) {
+        return make_bool_const(a->as_const()->raw_string() == b->as_const()->raw_string());
+    }
+
+    // EUF / Array / Datatype / String equality
     CCTerm* ca = create_cc_term(a, source);
     CCTerm* cb = create_cc_term(b, source);
     if (ca == cb) return true_lit_;
@@ -2532,6 +2600,13 @@ Literal Clausifier::encode_is_tester(Term* app_t, const SourceAnnotation* source
 Literal Clausifier::encode_predicate_app(Term* app_t, const SourceAnnotation* source) {
     CCTerm* c = create_cc_term(app_t, source);
     CCEquality* eq = cc_.create_equality(c, cc_.true_cc(), c->flat_term());
+    if (strings_ && eq && c->is_app() && c->flat_term() && c->flat_term()->is_application()) {
+        auto* fa = c->flat_term()->as_app();
+        if (!fa->function()->is_uninterpreted() &&
+            strings::StringState::is_string_predicate_name(fa->function()->name())) {
+            strings_->register_predicate(eq->get_pos_lit(), c->as_app(), fa);
+        }
+    }
     return eq ? eq->get_pos_lit() : true_lit_;
 }
 
@@ -3114,6 +3189,15 @@ Literal Clausifier::get_literal(Term* f, bool need_pos, bool need_neg, const Sou
         lit_cache_[f] = lit;
         lit_cache_order_.push_back(f);
         return lit;
+    }
+    // Expand chained SMT-LIB 2.6 string comparisons `(str.< a b c)` -> `(and (str.< a b) (str.< b c))`
+    if ((name == smtlib::STR_LT || name == smtlib::STR_LEQ) && ps.size() > 2) {
+        std::vector<Term*> pairs;
+        pairs.reserve(ps.size() - 1);
+        for (size_t i = 0; i + 1 < ps.size(); ++i) {
+            pairs.push_back(th_.term(app->function(), ps[i], ps[i + 1]));
+        }
+        return get_literal(th_.mk_and(pairs), need_pos, need_neg, source);
     }
     // Uninterpreted boolean predicate / constant / array-of-bool select
     if (auto it = lit_cache_.find(f); it != lit_cache_.end()) return it->second;

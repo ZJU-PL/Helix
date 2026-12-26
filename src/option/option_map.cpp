@@ -121,6 +121,11 @@ void OptionMap::init_defaults() {
     chc_tpa_ = true;
     chc_kind_ = true;
     chc_portfolio_max_rounds_ = 6;
+    strings_exp_ = true;
+    strings_parikh_ = true;
+    strings_periodic_ = true;
+    strings_len_abs_ = true;
+    strings_split_limit_ = 5000;
     logger_.set_loglevel(verbosity_);
     check_type_ = CheckType::FULL;
     simplify_check_type_ = CheckType::QUICK;
@@ -249,7 +254,12 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":chc.quic3" ||
            key == ":chc.tpa" ||
            key == ":chc.kind" ||
-           key == ":chc.portfolio-max-rounds";
+           key == ":chc.portfolio-max-rounds" ||
+           key == smtlib::STRINGS_EXP ||
+           key == smtlib::STRINGS_PARIKH ||
+           key == smtlib::STRINGS_PERIODIC ||
+           key == smtlib::STRINGS_LEN_ABS ||
+           key == smtlib::STRINGS_SPLIT_LIMIT;
 }
 
 void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
@@ -262,7 +272,8 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
         key == ":chc.max-iterations" ||
         key == ":chc.symex-max-depth" ||
         key == ":chc.symex-timeout-ms" ||
-        key == ":chc.portfolio-max-rounds") {
+        key == ":chc.portfolio-max-rounds" ||
+        key == smtlib::STRINGS_SPLIT_LIMIT) {
         set(key, static_cast<int64_t>(std::stoll(std::string(raw))));
     } else if (key == smtlib::REGULAR_OUTPUT_CHANNEL || key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL ||
                key == smtlib::PROOF_TRANSFORMATION || key == smtlib::PROOF_LEVEL ||
@@ -572,6 +583,16 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
         chc_portfolio_max_rounds_ = v;
         return;
     }
+    if (key == smtlib::STRINGS_EXP) { strings_exp_ = as_bool(); return; }
+    if (key == smtlib::STRINGS_PARIKH) { strings_parikh_ = as_bool(); return; }
+    if (key == smtlib::STRINGS_PERIODIC) { strings_periodic_ = as_bool(); return; }
+    if (key == smtlib::STRINGS_LEN_ABS) { strings_len_abs_ = as_bool(); return; }
+    if (key == smtlib::STRINGS_SPLIT_LIMIT) {
+        const int64_t v = as_i64();
+        if (v < 0) throw SMTLIBException("Invalid strings-split-limit: must be non-negative");
+        strings_split_limit_ = v;
+        return;
+    }
 
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
@@ -703,6 +724,11 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":chc.tpa") return chc_tpa_;
     if (key == ":chc.kind") return chc_kind_;
     if (key == ":chc.portfolio-max-rounds") return chc_portfolio_max_rounds_;
+    if (key == smtlib::STRINGS_EXP) return strings_exp_;
+    if (key == smtlib::STRINGS_PARIKH) return strings_parikh_;
+    if (key == smtlib::STRINGS_PERIODIC) return strings_periodic_;
+    if (key == smtlib::STRINGS_LEN_ABS) return strings_len_abs_;
+    if (key == smtlib::STRINGS_SPLIT_LIMIT) return strings_split_limit_;
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
 

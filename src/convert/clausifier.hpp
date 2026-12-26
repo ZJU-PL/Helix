@@ -15,6 +15,7 @@
 namespace helix {
 
 class QuantifierTheory;
+namespace strings { class StringTheory; }
 enum class ResoluteRule : uint8_t;
 
 // Converts arbitrary SMT-LIB 2 formulas into CNF clauses + theory atoms,
@@ -25,6 +26,10 @@ public:
                DataTypeTheory& dt, LinArSolve& linar);
 
     void set_quantifier_theory(QuantifierTheory* qt) noexcept { quant_ = qt; }
+    void set_string_theory(strings::StringTheory* st) noexcept { strings_ = st; }
+    strings::StringTheory* string_theory() const noexcept { return strings_; }
+    void set_skip_string_rewrite(bool skip) noexcept { skip_string_rewrite_ = skip; }
+    bool skip_string_rewrite() const noexcept { return skip_string_rewrite_; }
     void set_pattern_map(const std::unordered_map<Term*, std::vector<std::vector<Term*>>>* pm) noexcept {
         pattern_map_ = pm;
     }
@@ -168,6 +173,7 @@ private:
     DataTypeTheory& dt_;
     LinArSolve& linar_;
     QuantifierTheory* quant_ = nullptr;
+    strings::StringTheory* strings_ = nullptr;
     BvToIntUtils bv2int_;
     std::vector<Term*> lambda_axioms_;
     const std::unordered_map<Term*, std::vector<std::vector<Term*>>>* pattern_map_ = nullptr;
@@ -180,6 +186,7 @@ private:
     bool saw_nonquant_incomplete_ = false;
     std::vector<std::pair<bool, bool>> incomplete_marks_;
     bool ite_flattening_ = true;
+    bool skip_string_rewrite_ = false;
     const std::unordered_set<Term*, TermPtrHash, TermPtrEq>* shared_terms_ = nullptr;
     uint32_t skolem_ctr_ = 0;
     uint32_t ite_ctr_ = 0;

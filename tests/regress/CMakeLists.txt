@@ -29,9 +29,14 @@ foreach(_rel IN LISTS _helix_regress_files)
         set(_labels "regress;regress.${_dir_label}")
     endif()
 
+    set(_test_extra_opts ${_helix_regress_extra_opts})
+    if(_dir STREQUAL "strings" OR _dir MATCHES "^strings/")
+        list(APPEND _test_extra_opts "--check-models")
+    endif()
+
     add_test(
         NAME "${_test_name}"
-        COMMAND helix_run_regress "$<TARGET_FILE:helix>" "${CMAKE_CURRENT_SOURCE_DIR}/${_rel}" ${_helix_regress_extra_opts}
+        COMMAND helix_run_regress "$<TARGET_FILE:helix>" "${CMAKE_CURRENT_SOURCE_DIR}/${_rel}" ${_test_extra_opts}
     )
     set_tests_properties("${_test_name}" PROPERTIES
         LABELS "${_labels}"

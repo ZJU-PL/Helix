@@ -6,6 +6,10 @@
 #include "proof/model_prover.hpp"
 #include "theory/fp/fp_rewriter.hpp"
 #include "theory/fp/fp_value.hpp"
+#include "theory/strings/string_model.hpp"
+#include "theory/strings/string_rewriter.hpp"
+#include "theory/strings/string_theory.hpp"
+#include "theory/strings/unicode_string.hpp"
 
 #include <sstream>
 #include <unordered_set>
@@ -31,6 +35,11 @@ Term* ModelBuilder::get_default_value(Sort* sort, std::unordered_set<Sort*>& vis
     if (rs->is_fp_sort()) return th_.fp_pos_zero(rs->fp_exp_width(), rs->fp_sig_width());
     if (rs->is_rm_sort()) return th_.rm_const(fp::RoundingMode::RNE);
     if (rs->is_finite_field_sort()) return th_.ff_const(BigInt(0), rs->ff_order());
+    if (rs->is_string_sort()) return th_.string_lit("");
+    if (rs->is_reglan_sort()) {
+        if (FunctionSymbol* rn = th_.get_function(smtlib::RE_NONE)) return th_.term(rn);
+        return th_.term(th_.get_or_create_model_value("@re0", rs));
+    }
     if (rs->is_array_sort()) {
         if (visiting.size() >= 16 || !visiting.insert(rs).second) {
             return th_.term(th_.get_or_create_model_value("@0", rs));
@@ -140,7 +149,7 @@ Term* ModelBuilder::canonical_store(Term* base, Term* idx, Term* val) {
         Term* sv = sa->param(2);
         bool seen = false;
         for (const auto& [k, _] : entries) {
-            if (k == si) { seen = true; break; }
+            if (model_values_equal(k, si)) { seen = true; break; }
         }
         if (!seen) entries.emplace_back(si, sv);
         cur = sa->param(0);
@@ -151,7 +160,7 @@ Term* ModelBuilder::canonical_store(Term* base, Term* idx, Term* val) {
     }
     std::vector<std::pair<Term*, Term*>> filtered;
     for (auto& [k, v] : entries) {
-        if (base_default && v == base_default) continue;
+        if (base_default && model_values_equal(v, base_default)) continue;
         filtered.emplace_back(k, v);
     }
     std::sort(filtered.begin(), filtered.end(), [](const auto& a, const auto& b) {
@@ -163,6 +172,124 @@ Term* ModelBuilder::canonical_store(Term* base, Term* idx, Term* val) {
         res = th_.term(store_f, res, k, v);
     }
     return res;
+}
+
+Term* ModelBuilder::make_reglan_candidate(uint64_t idx, Sort* rs) {
+    if (idx == 0) {
+        if (FunctionSymbol* rn = th_.get_function(smtlib::RE_NONE)) return th_.term(rn);
+    }
+    Sort* ss = th_.get_string_sort();
+    Sort* p1[1] = {ss};
+    FunctionSymbol* to_re = ss ? th_.get_function(smtlib::STR_TO_RE, p1) : nullptr;
+    if (!to_re) {
+        return th_.term(th_.get_or_create_model_value("@re" + std::to_string(idx), rs));
+    }
+    if (idx == 1) return th_.term(to_re, th_.string_lit(""));
+    uint64_t n = idx - 2;
+    std::string s;
+    do {
+        s.push_back(static_cast<char>('a' + (n % 26ULL)));
+        n /= 26ULL;
+    } while (n > 0);
+    return th_.term(to_re, th_.string_lit(s));
+}
+
+Term* ModelBuilder::build_reglan_value(CCTerm* rep,
+                                       std::unordered_set<CCTerm*>& visiting,
+                                       std::vector<Term*>& used_reglans) {
+    if (!rep) return get_default_value(th_.get_reglan_sort());
+    rep = rep->rep();
+    if (auto it = class_vals_.find(rep); it != class_vals_.end()) return it->second;
+    if (!visiting.insert(rep).second) return get_default_value(rep->sort());
+
+    // 1. Prefer resolving a built-in RegLan constructor/constant member in this EQC.
+    for (CCTerm* m : rep->members) {
+        Term* ft = m->flat_term();
+        if (!ft || !ft->is_application()) continue;
+        auto* app = ft->as_app();
+        FunctionSymbol* fn = app->function();
+        if (fn->is_uninterpreted() || !strings::StringState::is_string_or_regex_op_name(fn->name())) {
+            continue;
+        }
+        if (app->num_params() == 0) {
+            class_vals_[rep] = ft;
+            used_reglans.push_back(ft);
+            visiting.erase(rep);
+            return ft;
+        }
+        if (m->is_app()) {
+            CCAppTerm* ca = m->as_app();
+            bool has_cycle = false;
+            for (CCTerm* a : ca->args()) {
+                if (a->sort()->real_sort()->is_reglan_sort() && visiting.count(a->rep())) {
+                    has_cycle = true;
+                    break;
+                }
+            }
+            if (has_cycle) continue;
+            std::vector<Term*> args;
+            args.reserve(ca->num_args());
+            for (CCTerm* a : ca->args()) {
+                if (a->sort()->real_sort()->is_reglan_sort()) {
+                    args.push_back(build_reglan_value(a->rep(), visiting, used_reglans));
+                } else {
+                    args.push_back(get_class_value(a->rep()));
+                }
+            }
+            Term* v = th_.term(ca->func(), args);
+            class_vals_[rep] = v;
+            used_reglans.push_back(v);
+            visiting.erase(rep);
+            return v;
+        }
+    }
+
+    // 2. Leaf RegLan EQC (variable / UF / selector): pick a fresh concrete ground RegLan value
+    // avoiding hard-disequal EQCs and softly avoiding already-used RegLan values.
+    std::vector<Term*> forbidden;
+    for (const auto& d : cc_.diseq_stack()) {
+        if (!d.a || !d.b || !d.a->sort()->real_sort()->is_reglan_sort()) continue;
+        CCTerm* ra = d.a->rep();
+        CCTerm* rb = d.b->rep();
+        CCTerm* other = (ra == rep && rb != rep) ? rb : ((rb == rep && ra != rep) ? ra : nullptr);
+        if (!other) continue;
+        if (auto it = class_vals_.find(other); it != class_vals_.end()) {
+            forbidden.push_back(it->second);
+        }
+    }
+    auto conflicts_with = [&](Term* cand, const std::vector<Term*>& avoid) -> bool {
+        for (Term* av : avoid) {
+            if (model_values_equal(cand, av)) return true;
+        }
+        return false;
+    };
+
+    Sort* rs = rep->sort()->real_sort();
+    Term* chosen = nullptr;
+    const uint64_t soft_limit = static_cast<uint64_t>(used_reglans.size() + forbidden.size() + 32);
+    for (uint64_t i = 0; i < soft_limit; ++i) {
+        Term* cand = make_reglan_candidate(i, rs);
+        if (!conflicts_with(cand, forbidden) && !conflicts_with(cand, used_reglans)) {
+            chosen = cand;
+            break;
+        }
+    }
+    if (!chosen) {
+        const uint64_t hard_limit = static_cast<uint64_t>(forbidden.size() + 32);
+        for (uint64_t i = 0; i < hard_limit; ++i) {
+            Term* cand = make_reglan_candidate(i, rs);
+            if (!conflicts_with(cand, forbidden)) {
+                chosen = cand;
+                break;
+            }
+        }
+    }
+    if (!chosen) chosen = get_default_value(rs);
+
+    class_vals_[rep] = chosen;
+    used_reglans.push_back(chosen);
+    visiting.erase(rep);
+    return chosen;
 }
 
 Term* ModelBuilder::pick_distinct_value(Sort* sort, Term* avoid) {
@@ -197,6 +324,17 @@ Term* ModelBuilder::pick_distinct_value(Sort* sort, Term* avoid) {
         BigInt order = rs->ff_order();
         Term* z = th_.ff_const(BigInt(0), order);
         return avoid == z ? th_.ff_const(BigInt(1), order) : z;
+    }
+    if (rs->is_string_sort()) {
+        Term* emp = th_.string_lit("");
+        return avoid == emp ? th_.string_lit("a") : emp;
+    }
+    if (rs->is_reglan_sort()) {
+        for (uint64_t i = 0; i < 64; ++i) {
+            Term* cand = make_reglan_candidate(i, rs);
+            if (!avoid || !model_values_equal(cand, avoid)) return cand;
+        }
+        return make_reglan_candidate(1, rs);
     }
     if (rs->is_array_sort()) {
         std::unordered_set<Term*> forb;
@@ -279,6 +417,28 @@ Term* ModelBuilder::pick_fresh_value(Sort* sort, const std::unordered_set<Term*>
         for (uint64_t i = 0; i < limit && BigInt(std::to_string(i)).compare(order) < 0; ++i) {
             Term* cand = th_.ff_const(BigInt(std::to_string(i)), order);
             if (!forbidden.count(cand)) return cand;
+        }
+        return nullptr;
+    }
+    if (rs->is_string_sort()) {
+        std::unordered_set<strings::UString, strings::UStringHash> forb_u;
+        for (Term* f : forbidden) {
+            if (f && f->is_constant() && f->as_const()->is_string()) {
+                forb_u.insert(strings::from_utf8(f->as_const()->raw_string()));
+            }
+        }
+        strings::UString s = strings::StringModelBuilder::synthesize_string(std::nullopt, forb_u, {});
+        return th_.string_lit(s.to_utf8());
+    }
+    if (rs->is_reglan_sort()) {
+        const uint64_t limit = static_cast<uint64_t>(forbidden.size() + 64);
+        for (uint64_t i = 0; i < limit; ++i) {
+            Term* cand = make_reglan_candidate(i, rs);
+            bool conflict = false;
+            for (Term* f : forbidden) {
+                if (model_values_equal(cand, f)) { conflict = true; break; }
+            }
+            if (!conflict) return cand;
         }
         return nullptr;
     }
@@ -410,6 +570,26 @@ Term* ModelBuilder::pick_fresh_value(Sort* sort, const std::unordered_set<Term*>
                             args[i] = rv;
                             Term* cand = th_.term(cf, args);
                             if (!forb.count(cand)) return cand;
+                        }
+                    } else if (s->is_string_sort()) {
+                        for (size_t k = 1; k <= max_tries; ++k) {
+                            std::vector<Term*> args = base_args;
+                            args[i] = th_.string_lit(std::string(k, 'a'));
+                            Term* cand = th_.term(cf, args);
+                            if (!forb.count(cand)) return cand;
+                        }
+                    } else if (s->is_reglan_sort()) {
+                        for (size_t k = 0; k <= max_tries; ++k) {
+                            std::vector<Term*> args = base_args;
+                            args[i] = make_reglan_candidate(k, s);
+                            Term* cand = th_.term(cf, args);
+                            bool conflict = forb.count(cand) > 0;
+                            if (!conflict && strings_) {
+                                for (Term* f : forb) {
+                                    if (model_values_equal(cand, f)) { conflict = true; break; }
+                                }
+                            }
+                            if (!conflict) return cand;
                         }
                     } else if (!s->is_array_sort()) {
                         for (size_t k = 1; k <= max_tries; ++k) {
@@ -598,14 +778,14 @@ void ModelBuilder::build_arrays_bottom_up() {
                     Term* vv = get_class_value(e.val_rep);
                     bool found = false;
                     for (auto& [k, v] : nov) {
-                        if (k == iv) { v = vv; found = true; break; }
+                        if (model_values_equal(k, iv)) { v = vv; found = true; break; }
                     }
                     if (!found) nov.emplace_back(iv, vv);
                     store_ov_of[e.to_rep] = std::move(nov);
                     cbfs.push_front(e.to_rep);
                 } else {
                     nov.erase(std::remove_if(nov.begin(), nov.end(),
-                                             [&](const auto& kv) { return kv.first == iv; }),
+                                             [&](const auto& kv) { return model_values_equal(kv.first, iv); }),
                               nov.end());
                     store_ov_of[e.to_rep] = std::move(nov);
                     cbfs.push_back(e.to_rep);
@@ -629,15 +809,24 @@ void ModelBuilder::build_arrays_bottom_up() {
             for (const auto& [dk, dv] : direct_overrides[rep]) {
                 bool found = false;
                 for (auto& [k, v] : overrides) {
-                    if (k == dk) { v = dv; found = true; break; }
+                    if (model_values_equal(k, dk)) { v = dv; found = true; break; }
                 }
                 if (!found) overrides.emplace_back(dk, dv);
             }
             const auto& didxs = direct_idx_set[rep];
+            auto is_direct_idx = [&](Term* iv) -> bool {
+                if (didxs.count(iv)) return true;
+                if (ks->is_reglan_sort() || ks->is_datatype_sort() || ks->is_array_sort()) {
+                    for (Term* d : didxs) {
+                        if (model_values_equal(d, iv)) return true;
+                    }
+                }
+                return false;
+            };
             auto record_prop = [&](Term* iv, Term* vv) {
-                if (didxs.count(iv)) return;
+                if (is_direct_idx(iv)) return;
                 for (auto& [k, v] : overrides) {
-                    if (k == iv) { v = vv; return; }
+                    if (model_values_equal(k, iv)) { v = vv; return; }
                 }
                 overrides.emplace_back(iv, vv);
             };
@@ -646,7 +835,7 @@ void ModelBuilder::build_arrays_bottom_up() {
                     CCTerm* start = sel->arg(0)->rep();
                     if (start == rep) continue;
                     Term* idx_val = get_class_value(sel->arg(1)->rep());
-                    if (didxs.count(idx_val)) continue;
+                    if (is_direct_idx(idx_val)) continue;
                     std::vector<CCTerm*> work{start};
                     std::unordered_set<CCTerm*> seen{start};
                     bool hit = false;
@@ -655,7 +844,7 @@ void ModelBuilder::build_arrays_bottom_up() {
                         auto ait = store_adj.find(cur);
                         if (ait == store_adj.end()) continue;
                         for (const StoreAdj& e : ait->second) {
-                            if (get_class_value(e.idx_rep) == idx_val) continue;
+                            if (model_values_equal(get_class_value(e.idx_rep), idx_val)) continue;
                             if (e.to_rep == rep) {
                                 record_prop(idx_val, get_class_value(sel->rep()));
                                 hit = true;
@@ -672,7 +861,7 @@ void ModelBuilder::build_arrays_bottom_up() {
             }
             std::vector<std::pair<Term*, Term*>> filtered;
             for (auto& [iv, vv] : overrides) {
-                if (base_default && vv == base_default) continue;
+                if (base_default && model_values_equal(vv, base_default)) continue;
                 filtered.emplace_back(iv, vv);
             }
             std::sort(filtered.begin(), filtered.end(), [](const auto& a, const auto& b) {
@@ -832,14 +1021,14 @@ Term* ModelBuilder::build_array_value(CCTerm* rep) {
                         Term* vv = get_class_value(e.val_rep);
                         bool found = false;
                         for (auto& [k, v] : nov) {
-                            if (k == iv) { v = vv; found = true; break; }
+                            if (model_values_equal(k, iv)) { v = vv; found = true; break; }
                         }
                         if (!found) nov.emplace_back(iv, vv);
                         path_ov[e.to_rep] = std::move(nov);
                         cbfs.push_front(e.to_rep);
                     } else {
                         nov.erase(std::remove_if(nov.begin(), nov.end(),
-                                                 [&](const auto& kv) { return kv.first == iv; }),
+                                                 [&](const auto& kv) { return model_values_equal(kv.first, iv); }),
                                   nov.end());
                         path_ov[e.to_rep] = std::move(nov);
                         cbfs.push_back(e.to_rep);
@@ -852,12 +1041,22 @@ Term* ModelBuilder::build_array_value(CCTerm* rep) {
 
     // Gather all select(a, i) where a->rep() == rep OR propagates through bidirectional
     // store chains (store(b, k, v) <-> b) with val(k) != val(i) (weak-i equivalence class!).
+    Sort* idx_sort = rs->args()[0]->real_sort();
     std::unordered_set<Term*> direct_idxs;
+    auto is_direct_idx = [&](Term* iv) -> bool {
+        if (direct_idxs.count(iv)) return true;
+        if (idx_sort->is_reglan_sort() || idx_sort->is_datatype_sort() || idx_sort->is_array_sort()) {
+            for (Term* d : direct_idxs) {
+                if (model_values_equal(d, iv)) return true;
+            }
+        }
+        return false;
+    };
     auto record_override = [&](Term* iv, Term* vv, bool is_direct) {
-        if (!is_direct && direct_idxs.count(iv)) return;
+        if (!is_direct && is_direct_idx(iv)) return;
         if (is_direct) direct_idxs.insert(iv);
         for (auto& [k, v] : overrides) {
-            if (k == iv) { v = vv; return; }
+            if (model_values_equal(k, iv)) { v = vv; return; }
         }
         overrides.emplace_back(iv, vv);
     };
@@ -877,7 +1076,7 @@ Term* ModelBuilder::build_array_value(CCTerm* rep) {
             CCTerm* start = sel->arg(0)->rep();
             if (start == rep) continue;
             Term* idx_val = get_class_value(sel->arg(1)->rep());
-            if (direct_idxs.count(idx_val)) continue;
+            if (is_direct_idx(idx_val)) continue;
             std::vector<CCTerm*> work{start};
             std::unordered_set<CCTerm*> seen{start};
             bool hit = false;
@@ -886,7 +1085,7 @@ Term* ModelBuilder::build_array_value(CCTerm* rep) {
                 auto ait = store_adj.find(cur);
                 if (ait == store_adj.end()) continue;
                 for (const StoreAdj& e : ait->second) {
-                    if (get_class_value(e.idx_rep) == idx_val) continue;
+                    if (model_values_equal(get_class_value(e.idx_rep), idx_val)) continue;
                     if (e.to_rep == rep) {
                         record_override(idx_val, get_class_value(sel->rep()), false);
                         hit = true;
@@ -903,7 +1102,7 @@ Term* ModelBuilder::build_array_value(CCTerm* rep) {
     }
     std::vector<std::pair<Term*, Term*>> filtered;
     for (auto& [iv, vv] : overrides) {
-        if (base_default && vv == base_default) continue;
+        if (base_default && model_values_equal(vv, base_default)) continue;
         filtered.emplace_back(iv, vv);
     }
     std::sort(filtered.begin(), filtered.end(), [](const auto& a, const auto& b) {
@@ -1045,6 +1244,22 @@ Term* ModelBuilder::get_class_value(CCTerm* rep) {
     if (rs->is_array_sort()) {
         return build_array_value(rep);
     }
+    if (rs->is_string_sort()) {
+        for (CCTerm* m : rep->members) {
+            if (m->flat_term() && m->flat_term()->is_constant() && m->flat_term()->as_const()->is_string()) {
+                class_vals_[rep] = m->flat_term();
+                return m->flat_term();
+            }
+        }
+        Term* v = get_default_value(rs);
+        class_vals_[rep] = v;
+        return v;
+    }
+    if (rs->is_reglan_sort()) {
+        std::unordered_set<CCTerm*> visiting;
+        std::vector<Term*> used;
+        return build_reglan_value(rep, visiting, used);
+    }
     // Uninterpreted sort: fresh distinct model value @k
     std::string mv_name = "@" + std::to_string(fresh_val_ctr_++);
     FunctionSymbol* mv = th_.get_or_create_model_value(mv_name, rs);
@@ -1059,6 +1274,7 @@ void ModelBuilder::build() {
     fun_defaults_.clear();
     eval_memo_.clear();
     div_zero_table_.clear();
+    unmaterialized_string_funs_.clear();
     used_int_vals_.clear();
     used_real_vals_.clear();
     used_arr_vals_by_sort_.clear();
@@ -1151,8 +1367,47 @@ void ModelBuilder::build() {
     // 1b. Seed booleans, remaining unconstrained numeric classes, and uninterpreted equivalence classes
     for (CCTerm* rep : cc_.representatives()) {
         Sort* rs = rep->sort()->real_sort();
-        if (rs->is_bool_sort() || rs->is_numeric_sort() || (!rs->is_array_sort() && !rs->is_datatype_sort())) {
+        if (rs->is_bool_sort() || rs->is_numeric_sort() ||
+            (!rs->is_array_sort() && !rs->is_datatype_sort() && !rs->is_string_sort() && !rs->is_reglan_sort())) {
             get_class_value(rep);
+        }
+    }
+    // 1c. Build concrete String models topologically (using assigned Int lengths + NormalForms + regex witnesses),
+    // then resolve RegLan EQCs (built-in regex expressions first, then leaf RegLan variables avoiding collisions).
+    if (strings_) {
+        strings_->build_model(class_vals_);
+    }
+    for (CCTerm* rep : cc_.representatives()) {
+        Sort* rs = rep->sort()->real_sort();
+        if (rs->is_string_sort() && !class_vals_.count(rep)) {
+            get_class_value(rep);
+        }
+    }
+    {
+        std::unordered_set<CCTerm*> rl_visiting;
+        std::vector<Term*> used_reglans;
+        auto has_builtin_reglan = [](CCTerm* rep) -> bool {
+            for (CCTerm* m : rep->members) {
+                Term* ft = m->flat_term();
+                if (!ft || !ft->is_application()) continue;
+                FunctionSymbol* fn = ft->as_app()->function();
+                if (!fn->is_uninterpreted() &&
+                    strings::StringState::is_string_or_regex_op_name(fn->name())) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (CCTerm* rep : cc_.representatives()) {
+            if (rep->sort()->real_sort()->is_reglan_sort() && !class_vals_.count(rep) &&
+                has_builtin_reglan(rep)) {
+                build_reglan_value(rep, rl_visiting, used_reglans);
+            }
+        }
+        for (CCTerm* rep : cc_.representatives()) {
+            if (rep->sort()->real_sort()->is_reglan_sort() && !class_vals_.count(rep)) {
+                build_reglan_value(rep, rl_visiting, used_reglans);
+            }
         }
     }
     // 2. Datatypes: assign ground/ready constructor classes bottom-up first,
@@ -1265,7 +1520,7 @@ void ModelBuilder::build() {
                 CCTerm* ra = d.a->rep();
                 CCTerm* rb = d.b->rep();
                 if (ra == rb || !ra->sort()->real_sort()->is_datatype_sort()) continue;
-                if (class_vals_[ra] != class_vals_[rb]) continue;
+                if (!model_values_equal(class_vals_[ra], class_vals_[rb])) continue;
                 CCTerm* bad = !ctor_of.count(ra) ? ra : (!ctor_of.count(rb) ? rb : nullptr);
                 if (!bad) continue;
                 Sort* rs = bad->sort()->real_sort();
@@ -1299,10 +1554,18 @@ void ModelBuilder::build() {
         args.reserve(app->num_args());
         for (CCTerm* a : app->args()) args.push_back(get_class_value(a->rep()));
         Term* ret = get_class_value(app->rep());
+        if (strings_ && strings_->is_unmaterialized_string_rep(app->rep())) {
+            unmaterialized_string_funs_.insert(fn);
+        }
         auto& tbl = fun_tables_[fn];
         bool exists = false;
         for (const auto& e : tbl) {
-            if (e.args == args) { exists = true; break; }
+            if (e.args.size() != args.size()) continue;
+            bool match = true;
+            for (size_t i = 0; i < args.size(); ++i) {
+                if (!model_values_equal(e.args[i], args[i])) { match = false; break; }
+            }
+            if (match) { exists = true; break; }
         }
         if (!exists) tbl.push_back({std::move(args), ret});
     }
@@ -1313,6 +1576,9 @@ void ModelBuilder::build() {
         if (fn->num_params() == 0) {
             CCTerm* ct = cc_.get_cc_term(th_.term(fn));
             if (ct) {
+                if (strings_ && strings_->is_unmaterialized_string_rep(ct->rep())) {
+                    unmaterialized_string_funs_.insert(fn);
+                }
                 fun_defaults_[fn] = get_class_value(ct->rep());
             } else if (auto fit = forced_to_real_consts.find(fn); fit != forced_to_real_consts.end()) {
                 fun_defaults_[fn] = fit->second;
@@ -1380,9 +1646,36 @@ void ModelBuilder::build() {
     for (const auto& [var, rhs] : elim_defs_) {
         if (var && rhs) elim_map_[var] = rhs;
         if (var && var->is_application() && var->as_app()->num_params() == 0) {
+            if (strings_ && term_has_unmaterialized_string(rhs)) {
+                unmaterialized_string_funs_.insert(var->as_app()->function());
+            }
             fun_defaults_[var->as_app()->function()] = evaluate(rhs);
         }
     }
+}
+
+bool ModelBuilder::term_has_unmaterialized_string(Term* t) const {
+    if (!t || !strings_) return false;
+    std::vector<Term*> work{t};
+    std::unordered_set<Term*> seen;
+    while (!work.empty()) {
+        Term* cur = work.back();
+        work.pop_back();
+        if (!cur || !seen.insert(cur).second) continue;
+        while (cur->is_annotated()) cur = cur->as_annot()->subterm();
+        if (cur->sort()->real_sort()->is_string_sort()) {
+            if (CCTerm* ct = cc_.get_cc_term(cur);
+                ct && strings_->is_unmaterialized_string_rep(ct->rep())) {
+                return true;
+            }
+        }
+        if (cur->is_application()) {
+            auto* app = cur->as_app();
+            if (unmaterialized_string_funs_.count(app->function())) return true;
+            for (Term* p : app->parameters()) work.push_back(p);
+        }
+    }
+    return false;
 }
 
 Term* ModelBuilder::lookup_div_zero_value(ApplicationTerm* app, Sort* rs) {
@@ -1463,17 +1756,24 @@ Term* ModelBuilder::eval_uf(FunctionSymbol* fn, const std::vector<Term*>& arg_va
     }
     if (auto it = fun_tables_.find(fn); it != fun_tables_.end()) {
         for (const auto& e : it->second) {
-            if (e.args == arg_vals) return e.ret;
+            if (e.args.size() != arg_vals.size()) continue;
+            bool match = true;
+            for (size_t i = 0; i < arg_vals.size(); ++i) {
+                if (!model_values_equal(e.args[i], arg_vals[i])) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return e.ret;
         }
     }
     if (auto it = fun_defaults_.find(fn); it != fun_defaults_.end()) return it->second;
     return get_default_value(fn->return_sort());
 }
 
-namespace {
-bool model_values_equal_ext(Term* a, Term* b);
-
-void model_unwrap_array(Term* t, Term*& base_out, std::vector<std::pair<Term*, Term*>>& entries) {
+void ModelBuilder::model_unwrap_array(Term* t, Term*& base_out,
+                                      std::vector<std::pair<Term*, Term*>>& entries,
+                                      bool& verifiable) {
     Term* cur = t;
     while (cur && cur->is_application()) {
         auto* app = cur->as_app();
@@ -1482,7 +1782,9 @@ void model_unwrap_array(Term* t, Term*& base_out, std::vector<std::pair<Term*, T
         Term* v = app->param(2);
         bool seen = false;
         for (const auto& [ek, _] : entries) {
-            if (model_values_equal_ext(ek, k)) { seen = true; break; }
+            bool ok = true;
+            if (model_values_equal_checked(ek, k, ok)) { seen = true; break; }
+            if (!ok) verifiable = false;
         }
         if (!seen) entries.emplace_back(k, v);
         cur = app->param(0);
@@ -1490,16 +1792,35 @@ void model_unwrap_array(Term* t, Term*& base_out, std::vector<std::pair<Term*, T
     base_out = cur;
 }
 
-bool model_values_equal_ext(Term* a, Term* b) {
+bool ModelBuilder::model_values_equal(Term* a, Term* b) {
+    bool ok = true;
+    return model_values_equal_checked(a, b, ok);
+}
+
+bool ModelBuilder::model_values_equal_checked(Term* a, Term* b, bool& verifiable) {
     if (a == b) return true;
     if (!a || !b) return false;
+    Sort* sa = a->sort()->real_sort();
+    Sort* sb = b->sort()->real_sort();
+    if (sa->is_reglan_sort() && sb->is_reglan_sort()) {
+        if (strings_) {
+            if (auto eq = strings_->check_regex_equiv(a, b); eq.has_value()) {
+                return *eq;
+            }
+        }
+        verifiable = false;
+        return false;
+    }
     if (a->is_constant() && b->is_constant()) {
-        if (a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
+        if (sa->is_numeric_sort() && sb->is_numeric_sort()) {
             return a->as_const()->rational() == b->as_const()->rational();
         }
         if (a->as_const()->is_fp() && b->as_const()->is_fp()) {
-            return a->sort()->real_sort()->equals_sort(b->sort()->real_sort()) &&
+            return sa->equals_sort(sb) &&
                    a->as_const()->as_bigint() == b->as_const()->as_bigint();
+        }
+        if (a->as_const()->is_string() && b->as_const()->is_string()) {
+            return a->as_const()->raw_string() == b->as_const()->raw_string();
         }
     }
     fp::RoundingMode rma, rmb;
@@ -1512,20 +1833,18 @@ bool model_values_equal_ext(Term* a, Term* b) {
         if (aa->function()->is_constructor() && ab->function()->is_constructor()) {
             if (aa->function() != ab->function() || aa->num_params() != ab->num_params()) return false;
             for (size_t i = 0; i < aa->num_params(); ++i) {
-                if (!model_values_equal_ext(aa->param(i), ab->param(i))) return false;
+                if (!model_values_equal_checked(aa->param(i), ab->param(i), verifiable)) return false;
             }
             return true;
         }
     }
-    Sort* sa = a->sort()->real_sort();
-    Sort* sb = b->sort()->real_sort();
     if (!sa->is_array_sort() || !sb->is_array_sort() || !sa->equals_sort(sb)) return false;
 
     Term* ba = nullptr;
     Term* bb = nullptr;
     std::vector<std::pair<Term*, Term*>> ea, eb;
-    model_unwrap_array(a, ba, ea);
-    model_unwrap_array(b, bb, eb);
+    model_unwrap_array(a, ba, ea, verifiable);
+    model_unwrap_array(b, bb, eb, verifiable);
 
     auto is_const_arr = [](Term* t, Term*& def_out) -> bool {
         if (t && t->is_application() && t->as_app()->function()->name() == smtlib::CONST_SYM &&
@@ -1540,9 +1859,11 @@ bool model_values_equal_ext(Term* a, Term* b) {
     bool ca = is_const_arr(ba, da);
     bool cb = is_const_arr(bb, db);
 
-    auto find_entry = [](const std::vector<std::pair<Term*, Term*>>& es, Term* idx) -> Term* {
+    auto find_entry = [&](const std::vector<std::pair<Term*, Term*>>& es, Term* idx) -> Term* {
         for (const auto& [k, v] : es) {
-            if (model_values_equal_ext(k, idx)) return v;
+            bool ok = true;
+            if (model_values_equal_checked(k, idx, ok)) return v;
+            if (!ok) verifiable = false;
         }
         return nullptr;
     };
@@ -1558,21 +1879,21 @@ bool model_values_equal_ext(Term* a, Term* b) {
             }
             return def;
         };
-        return model_values_equal_ext(lookup_bool(ea, da, false), lookup_bool(eb, db, false)) &&
-               model_values_equal_ext(lookup_bool(ea, da, true), lookup_bool(eb, db, true));
+        return model_values_equal_checked(lookup_bool(ea, da, false), lookup_bool(eb, db, false), verifiable) &&
+               model_values_equal_checked(lookup_bool(ea, da, true), lookup_bool(eb, db, true), verifiable);
     }
 
     if (ca && cb) {
-        if (!model_values_equal_ext(da, db)) return false;
-    } else if (!model_values_equal_ext(ba, bb)) {
+        if (!model_values_equal_checked(da, db, verifiable)) return false;
+    } else if (!model_values_equal_checked(ba, bb, verifiable)) {
         return false;
     }
     for (const auto& [k, va] : ea) {
         Term* vb = find_entry(eb, k);
         if (vb) {
-            if (!model_values_equal_ext(va, vb)) return false;
+            if (!model_values_equal_checked(va, vb, verifiable)) return false;
         } else if (cb) {
-            if (!model_values_equal_ext(va, db)) return false;
+            if (!model_values_equal_checked(va, db, verifiable)) return false;
         } else {
             return false;
         }
@@ -1580,14 +1901,13 @@ bool model_values_equal_ext(Term* a, Term* b) {
     for (const auto& [k, vb] : eb) {
         if (find_entry(ea, k)) continue;
         if (ca) {
-            if (!model_values_equal_ext(vb, da)) return false;
+            if (!model_values_equal_checked(vb, da, verifiable)) return false;
         } else {
             return false;
         }
     }
     return true;
 }
-} // namespace
 
 Term* ModelBuilder::eval_app(ApplicationTerm* app) {
     FunctionSymbol* fn = app->function();
@@ -1644,7 +1964,8 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         Term* prev = evaluate(ps[0]);
         for (size_t i = 1; i < ps.size(); ++i) {
             Term* cur = evaluate(ps[i]);
-            if (!model_values_equal_ext(prev, cur)) return th_.false_term();
+            bool eq_ok = true;
+            if (!model_values_equal_checked(prev, cur, eq_ok)) return th_.false_term();
             prev = cur;
         }
         return th_.true_term();
@@ -1654,7 +1975,8 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         for (Term* p : ps) vals.push_back(evaluate(p));
         for (size_t i = 0; i < vals.size(); ++i) {
             for (size_t j = i + 1; j < vals.size(); ++j) {
-                if (model_values_equal_ext(vals[i], vals[j])) return th_.false_term();
+                bool eq_ok = true;
+                if (model_values_equal_checked(vals[i], vals[j], eq_ok)) return th_.false_term();
             }
         }
         return th_.true_term();
@@ -1747,7 +2069,7 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         while (arr->is_application()) {
             auto* aa = arr->as_app();
             if (aa->function()->name() == smtlib::STORE) {
-                if (model_values_equal_ext(evaluate(aa->param(1)), idx)) return evaluate(aa->param(2));
+                if (model_values_equal(evaluate(aa->param(1)), idx)) return evaluate(aa->param(2));
                 arr = aa->param(0);
             } else if (aa->function()->name() == smtlib::CONST_SYM) {
                 return evaluate(aa->param(0));
@@ -1771,7 +2093,7 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
             Term* sv = sa->param(2);
             bool seen = false;
             for (const auto& [k, _] : entries) {
-                if (k == si) { seen = true; break; }
+                if (model_values_equal(k, si)) { seen = true; break; }
             }
             if (!seen) entries.emplace_back(si, sv);
             cur = sa->param(0);
@@ -1782,7 +2104,7 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         }
         std::vector<std::pair<Term*, Term*>> filtered;
         for (auto& [k, v] : entries) {
-            if (base_default && v == base_default) continue;
+            if (base_default && model_values_equal(v, base_default)) continue;
             filtered.emplace_back(k, v);
         }
         std::sort(filtered.begin(), filtered.end(), [](const auto& a, const auto& b) {
@@ -1806,6 +2128,22 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
     // FloatingPoint operations, comparisons, predicates, and conversions
     if (Term* fp_res = eval_fp_app(th_, app, [this](Term* p) { return evaluate(p); }, false)) {
         return fp_res;
+    }
+
+    // String & RegLan operations (SMT-LIB 2.6)
+    {
+        std::function<std::optional<bool>(std::string_view, Term*)> re_cb;
+        if (strings_) {
+            auto rfn = strings_->regex_match_fn();
+            if (rfn) {
+                re_cb = [rfn = std::move(rfn)](std::string_view utf8, Term* re_t) {
+                    return rfn(strings::from_utf8(utf8), re_t);
+                };
+            }
+        }
+        if (Term* str_res = eval_string_app(th_, app, [this](Term* p) { return evaluate(p); }, re_cb)) {
+            return str_res;
+        }
     }
 
     // Datatypes
@@ -1836,7 +2174,8 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         for (CCTerm* t : cc_.all_terms()) {
             if (!t->is_app()) continue;
             CCAppTerm* ca = t->as_app();
-            if (ca->func() == fn && ca->num_args() == 1 && get_class_value(ca->args()[0]->rep()) == dv) {
+            if (ca->func() == fn && ca->num_args() == 1 &&
+                model_values_equal(get_class_value(ca->args()[0]->rep()), dv)) {
                 return get_class_value(ca->rep());
             }
         }
@@ -1869,6 +2208,19 @@ Term* ModelBuilder::eval_checked(Term* term, bool& verifiable) {
     if (!term) return th_.false_term();
     if (term->is_annotated()) return eval_checked(term->as_annot()->subterm(), verifiable);
     if (term->is_let()) return eval_checked(formula_unlet(term), verifiable);
+    if (strings_) {
+        if (term->sort()->real_sort()->is_string_sort()) {
+            if (CCTerm* ct = cc_.get_cc_term(term);
+                ct && strings_->is_unmaterialized_string_rep(ct->rep())) {
+                verifiable = false;
+                return get_default_value(term->sort());
+            }
+        }
+        if (term->is_application() && unmaterialized_string_funs_.count(term->as_app()->function())) {
+            verifiable = false;
+            return get_default_value(term->sort());
+        }
+    }
     if (term->is_lambda()) {
         // Lambdas denote (possibly infinite) arrays that have no finite model value here.
         verifiable = false;
@@ -2027,7 +2379,10 @@ Term* ModelBuilder::eval_checked(Term* term, bool& verifiable) {
                 bool oki = true;
                 Term* cur = eval_checked(ps[i], oki);
                 if (!oki) { verifiable = false; return th_.false_term(); }
-                if (!model_values_equal_ext(prev, cur)) {
+                bool eq_ok = true;
+                bool eq_res = model_values_equal_checked(prev, cur, eq_ok);
+                if (!eq_ok) { verifiable = false; return th_.false_term(); }
+                if (!eq_res) {
                     return th_.false_term();
                 }
                 prev = cur;
@@ -2045,7 +2400,10 @@ Term* ModelBuilder::eval_checked(Term* term, bool& verifiable) {
             }
             for (size_t i = 0; i < vals.size(); ++i) {
                 for (size_t j = i + 1; j < vals.size(); ++j) {
-                    if (model_values_equal_ext(vals[i], vals[j])) {
+                    bool eq_ok = true;
+                    bool eq_res = model_values_equal_checked(vals[i], vals[j], eq_ok);
+                    if (!eq_ok) { verifiable = false; return th_.false_term(); }
+                    if (eq_res) {
                         return th_.false_term();
                     }
                 }
@@ -2796,6 +3154,68 @@ Term* ModelBuilder::eval_fp_app(Theory& th, ApplicationTerm* app,
         return (default_on_unspecified && th.real_sort())
             ? th.constant(Rational::zero(), th.real_sort())
             : nullptr;
+    }
+    return nullptr;
+}
+
+Term* ModelBuilder::eval_string_app(
+    Theory& th, ApplicationTerm* app,
+    const std::function<Term*(Term*)>& eval_child,
+    const std::function<std::optional<bool>(std::string_view, Term*)>& re_match) {
+    FunctionSymbol* fn = app->function();
+    if (!fn->is_intern() || fn->is_uninterpreted_internal()) return nullptr;
+    std::string_view name = fn->name();
+    if (!strings::StringState::is_string_or_regex_op_name(name)) return nullptr;
+
+    // Evaluate RegLan terms by recursively evaluating String-sorted subterms (e.g. str.to_re(x))
+    // while keeping RegLan constructors intact.
+    std::function<Term*(Term*)> eval_arg = [&](Term* t) -> Term* {
+        if (!t) return nullptr;
+        Sort* rs = t->sort()->real_sort();
+        if (rs->is_reglan_sort()) {
+            if (!t->is_application()) return eval_child(t);
+            auto* ra = t->as_app();
+            if (ra->function()->is_uninterpreted() ||
+                !strings::StringState::is_string_or_regex_op_name(ra->function()->name())) {
+                return eval_child(t);
+            }
+            std::vector<Term*> nps;
+            nps.reserve(ra->num_params());
+            bool changed = false;
+            for (Term* p : ra->parameters()) {
+                Term* np = eval_arg(p);
+                if (!np) return nullptr;
+                if (np != p) changed = true;
+                nps.push_back(np);
+            }
+            return changed ? th.term(ra->function(), nps) : t;
+        }
+        return eval_child(t);
+    };
+
+    std::vector<Term*> eval_ps;
+    eval_ps.reserve(app->num_params());
+    for (Term* p : app->parameters()) {
+        Term* ep = eval_arg(p);
+        if (!ep) return nullptr;
+        eval_ps.push_back(ep);
+    }
+
+    // Return evaluated RegLan term directly if this application constructs a RegLan value.
+    if (app->sort()->real_sort()->is_reglan_sort()) {
+        return th.term(fn, eval_ps);
+    }
+
+    Term* ground_app = th.term(fn, eval_ps);
+    strings::RegexMatchFn rw_re_cb;
+    if (re_match) {
+        rw_re_cb = [&re_match](const strings::UString& u, Term* r) -> std::optional<bool> {
+            return re_match(u.to_utf8(), r);
+        };
+    }
+    strings::StringRewriter rw(th, std::move(rw_re_cb));
+    if (Term* res = rw.eval_ground(ground_app)) {
+        return res;
     }
     return nullptr;
 }
