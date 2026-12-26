@@ -2,8 +2,10 @@
 
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
+#include "model/mbp/mbp.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <map>
 #include <numeric>
@@ -16,8 +18,10 @@ namespace helix::chc {
 namespace {
 
 constexpr size_t MAX_RATIONAL_BITS = 160;
-constexpr size_t MAX_FM_PAIRS = 24;
+constexpr size_t MAX_FM_PAIRS = 64;
 constexpr size_t MAX_SUBSUME_LITS = 12;
+constexpr size_t MAX_DD_POINTS = 48;
+constexpr size_t MAX_DD_FACETS = 96;
 
 bool rational_too_large(const Rational& r) noexcept {
     if (!r.is_rational()) return true;
@@ -291,6 +295,258 @@ std::vector<LinearConstraint> filter_ray_cone(const std::vector<LinearConstraint
     return cone;
 }
 
+// Positive-only integer canonicalization of a homogenized cone ray/facet vector.
+bool canonicalize_cone_ray(std::vector<Rational>& h) {
+    BigInt lcm_den(1);
+    bool any_nz = false;
+    for (const Rational& c : h) {
+        if (rational_too_large(c)) return false;
+        if (!c.is_zero()) {
+            any_nz = true;
+            if (!c.is_integral()) lcm_den = BigInt::lcm(lcm_den, c.denominator());
+        }
+    }
+    if (!any_nz) return false;
+    if (!lcm_den.is_one()) {
+        Rational sc = Rational::value_of(lcm_den);
+        for (Rational& c : h) c = c.mul(sc);
+    }
+    BigInt g(0);
+    for (const Rational& c : h) {
+        if (!c.is_zero()) {
+            BigInt a = c.numerator().abs();
+            g = g.is_zero() ? a : BigInt::gcd(g, a);
+        }
+    }
+    if (!g.is_zero() && !g.is_one()) {
+        Rational inv_g = Rational::value_of(BigInt::one(), g);
+        for (Rational& c : h) c = c.mul(inv_g);
+    }
+    for (const Rational& c : h) {
+        if (rational_too_large(c)) return false;
+    }
+    return true;
+}
+
+// Exact rational Double Description (Motzkin-Burger / Fukuda-Prodon) vertex-to-facet hull
+// for full-dimensional point sets in Q^rank (3 <= rank <= 6).
+// Returns false cleanly if caps (MAX_DD_POINTS, MAX_DD_FACETS, MAX_RATIONAL_BITS) are exceeded.
+bool compute_dd_hull_ineqs(const std::vector<std::vector<Rational>>& param_pts,
+                           uint32_t rank,
+                           std::vector<LinearConstraint>& out_ineqs) {
+    out_ineqs.clear();
+    const uint32_t D = rank + 1;
+    const size_t m = param_pts.size();
+    if (rank < 3 || rank > 6 || m < D || m > MAX_DD_POINTS) return false;
+
+    // 1. Homogenize points: v_i = (1, t^{(i)}_0, ..., t^{(i)}_{rank-1}) in Q^D.
+    std::vector<std::vector<Rational>> V(m, std::vector<Rational>(D, Rational::zero()));
+    for (size_t i = 0; i < m; ++i) {
+        V[i][0] = Rational::one();
+        for (uint32_t q = 0; q < rank; ++q) {
+            if (rational_too_large(param_pts[i][q])) return false;
+            V[i][q + 1] = param_pts[i][q];
+        }
+    }
+
+    // 2. Select D affinely independent vertices via incremental row-echelon elimination.
+    std::vector<std::vector<Rational>> echelon;
+    std::vector<uint32_t> echelon_piv;
+    std::vector<size_t> sel_idx;
+    std::vector<bool> is_sel(m, false);
+    echelon.reserve(D);
+    echelon_piv.reserve(D);
+    sel_idx.reserve(D);
+
+    for (size_t i = 0; i < m && sel_idx.size() < D; ++i) {
+        std::vector<Rational> row = V[i];
+        for (size_t e = 0; e < echelon.size(); ++e) {
+            uint32_t pc = echelon_piv[e];
+            if (row[pc].is_zero()) continue;
+            Rational f = row[pc];
+            for (uint32_t c = pc; c < D; ++c) {
+                if (!echelon[e][c].is_zero()) {
+                    row[c] = row[c].sub(f.mul(echelon[e][c]));
+                    if (rational_too_large(row[c])) return false;
+                }
+            }
+        }
+        uint32_t new_piv = D;
+        for (uint32_t c = 0; c < D; ++c) {
+            if (!row[c].is_zero()) { new_piv = c; break; }
+        }
+        if (new_piv == D) continue;
+        if (!row[new_piv].is_one()) {
+            Rational inv = row[new_piv].inverse();
+            for (uint32_t c = new_piv; c < D; ++c) {
+                if (!row[c].is_zero()) {
+                    row[c] = row[c].mul(inv);
+                    if (rational_too_large(row[c])) return false;
+                }
+            }
+        }
+        echelon.push_back(std::move(row));
+        echelon_piv.push_back(new_piv);
+        sel_idx.push_back(i);
+        is_sel[i] = true;
+    }
+    if (sel_idx.size() != D) return false;
+
+    std::vector<std::vector<Rational>> ordered_v;
+    ordered_v.reserve(m);
+    for (size_t idx : sel_idx) ordered_v.push_back(V[idx]);
+    for (size_t i = 0; i < m; ++i) {
+        if (!is_sel[i]) ordered_v.push_back(V[i]);
+    }
+
+    // 3. Exact rational Gauss-Jordan inversion of M (rows = ordered_v[0..D-1]).
+    std::vector<std::vector<Rational>> aug(D, std::vector<Rational>(2 * D, Rational::zero()));
+    for (uint32_t r = 0; r < D; ++r) {
+        for (uint32_t c = 0; c < D; ++c) aug[r][c] = ordered_v[r][c];
+        aug[r][D + r] = Rational::one();
+    }
+    for (uint32_t col = 0; col < D; ++col) {
+        uint32_t piv = D;
+        for (uint32_t r = col; r < D; ++r) {
+            if (aug[r][col].is_zero()) continue;
+            if (piv == D || aug[r][col].is_one() || aug[r][col].is_mone()) {
+                piv = r;
+                if (aug[r][col].is_one() || aug[r][col].is_mone()) break;
+            }
+        }
+        if (piv == D) return false;
+        if (piv != col) std::swap(aug[col], aug[piv]);
+        if (!aug[col][col].is_one()) {
+            Rational inv = aug[col][col].inverse();
+            for (uint32_t c = col; c < 2 * D; ++c) {
+                if (!aug[col][c].is_zero()) {
+                    aug[col][c] = aug[col][c].mul(inv);
+                    if (rational_too_large(aug[col][c])) return false;
+                }
+            }
+        }
+        for (uint32_t r = 0; r < D; ++r) {
+            if (r == col || aug[r][col].is_zero()) continue;
+            Rational f = aug[r][col];
+            for (uint32_t c = col; c < 2 * D; ++c) {
+                if (!aug[col][c].is_zero()) {
+                    aug[r][c] = aug[r][c].sub(f.mul(aug[col][c]));
+                    if (rational_too_large(aug[r][c])) return false;
+                }
+            }
+        }
+    }
+
+    // Columns of M^{-1} form the initial exact simplex facets h_0 .. h_{D-1}.
+    struct DdFacet {
+        std::vector<Rational> h; // Length D: h . v >= 0
+        uint64_t zmask = 0;      // Bit i set iff h . ordered_v[i] == 0
+    };
+    std::vector<DdFacet> facets;
+    facets.reserve(MAX_DD_FACETS);
+    const uint64_t init_all = (uint64_t(1) << D) - uint64_t(1);
+    for (uint32_t a = 0; a < D; ++a) {
+        std::vector<Rational> h(D, Rational::zero());
+        for (uint32_t c = 0; c < D; ++c) h[c] = aug[c][D + a];
+        if (!canonicalize_cone_ray(h)) return false;
+        uint64_t zm = init_all ^ (uint64_t(1) << a);
+        facets.push_back(DdFacet{std::move(h), zm});
+    }
+
+    // 4. Incremental Double Description: insert remaining vertices ordered_v[D..m-1].
+    std::vector<Rational> evals;
+    std::vector<size_t> pos_idx, zero_idx, neg_idx;
+    for (size_t k = D; k < m; ++k) {
+        const size_t nf = facets.size();
+        evals.resize(nf);
+        pos_idx.clear();
+        zero_idx.clear();
+        neg_idx.clear();
+        for (size_t j = 0; j < nf; ++j) {
+            if (!dot_product(facets[j].h, ordered_v[k], evals[j])) return false;
+            int sg = evals[j].signum();
+            if (sg > 0) pos_idx.push_back(j);
+            else if (sg == 0) zero_idx.push_back(j);
+            else neg_idx.push_back(j);
+        }
+
+        const uint64_t kbit = uint64_t(1) << k;
+        if (neg_idx.empty()) {
+            for (size_t z : zero_idx) facets[z].zmask |= kbit;
+            continue;
+        }
+
+        std::vector<DdFacet> next_facets;
+        next_facets.reserve(std::min<size_t>(MAX_DD_FACETS, pos_idx.size() + zero_idx.size() + 16));
+        for (size_t p : pos_idx) next_facets.push_back(facets[p]);
+        for (size_t z : zero_idx) {
+            DdFacet f = facets[z];
+            f.zmask |= kbit;
+            next_facets.push_back(std::move(f));
+        }
+        if (next_facets.size() > MAX_DD_FACETS) return false;
+
+        const int min_shared = static_cast<int>(rank - 1); // D - 2
+        for (size_t p : pos_idx) {
+            const uint64_t zp = facets[p].zmask;
+            const Rational& sp = evals[p]; // > 0
+            for (size_t n : neg_idx) {
+                const uint64_t common = zp & facets[n].zmask;
+                if (std::popcount(common) < min_shared) continue;
+
+                // Combinatorial adjacency test (Fukuda-Prodon) on pointed full-dim cone:
+                // adjacent iff no third existing facet's zero-set contains `common`.
+                bool adjacent = true;
+                for (size_t w = 0; w < nf; ++w) {
+                    if (w == p || w == n) continue;
+                    if ((common & facets[w].zmask) == common) {
+                        adjacent = false;
+                        break;
+                    }
+                }
+                if (!adjacent) continue;
+
+                const Rational wp = evals[n].negate(); // > 0
+                std::vector<Rational> h_new(D, Rational::zero());
+                for (uint32_t c = 0; c < D; ++c) {
+                    h_new[c] = wp.mul(facets[p].h[c]).add(sp.mul(facets[n].h[c]));
+                    if (rational_too_large(h_new[c])) return false;
+                }
+                if (!canonicalize_cone_ray(h_new)) return false;
+                if (next_facets.size() >= MAX_DD_FACETS) return false;
+                next_facets.push_back(DdFacet{std::move(h_new), common | kbit});
+            }
+        }
+        facets = std::move(next_facets);
+    }
+
+    // 5. Convert dual extreme rays h = (h_0, h_1..h_r) into exact inequalities:
+    //    (-h_1, ..., -h_r) . t <= h_0
+    out_ineqs.reserve(facets.size());
+    for (const auto& f : facets) {
+        std::vector<Rational> coeffs(rank, Rational::zero());
+        for (uint32_t q = 0; q < rank; ++q) coeffs[q] = f.h[q + 1].negate();
+        if (all_zero_vec(coeffs)) continue;
+        Rational rhs = f.h[0];
+        if (!canonicalize_linear_row(coeffs, rhs, /*canonical_sign=*/false)) return false;
+
+        // Soundness check: every input parameter point must satisfy coeffs . p <= rhs.
+        for (const auto& pt : param_pts) {
+            Rational val;
+            if (!dot_product(coeffs, pt, val) || val > rhs) return false;
+        }
+
+        bool dup = false;
+        for (const auto& ex : out_ineqs) {
+            if (ex.rhs == rhs && ex.coeffs == coeffs) { dup = true; break; }
+        }
+        if (!dup) {
+            out_ineqs.push_back(LinearConstraint{std::move(coeffs), rhs, false, false});
+        }
+    }
+    return !out_ineqs.empty();
+}
+
 // Check if all free variables in `t` belong to `allowed`.
 bool term_vars_in_set(const Term* t, const std::unordered_set<TermVariable*>& allowed) {
     if (!t) return false;
@@ -300,13 +556,64 @@ bool term_vars_in_set(const Term* t, const std::unordered_set<TermVariable*>& al
     return true;
 }
 
-// Collect simple linear/atomic guard conditions from ITEs and branch conditions in a term.
-void collect_branch_guards(Term* root,
+// Collect simple linear/atomic guard conditions from ITEs, OR-branches, and clause guards.
+// For integer linear thresholds (e.g. `x >= 8000`, `x < 200`), also records the
+// boundary-inclusive partner (`x <= 8000`, `x <= 200`) so phase-handoff invariants are exact.
+void collect_branch_guards(Theory& th,
+                           Term* root,
                            const std::unordered_set<TermVariable*>& allowed_vars,
                            std::vector<Term*>& out_guards,
                            std::unordered_set<Term*, TermPtrHash, TermPtrEq>& seen,
                            size_t limit) {
     if (!root || out_guards.size() >= limit) return;
+    auto push_raw = [&](Term* g) {
+        if (!g || out_guards.size() >= limit) return;
+        g = strip_annotations(g);
+        if (!g || !g->sort()->is_bool_sort() || g->free_vars().empty() ||
+            dag_size(g) > 16 || term_has_leaked_aux_symbol(g) ||
+            !term_vars_in_set(g, allowed_vars)) {
+            return;
+        }
+        if (seen.insert(g).second) out_guards.push_back(g);
+    };
+    // Put all original clause/ITE guards first, then append boundary-inclusive partners
+    // (`lhs >= rhs`, `lhs <= rhs + 1`, `lhs >= rhs + 1`) so original phase conditions always
+    // have priority within fixed probe budgets (e.g. s_split_51, s_split_54).
+    std::vector<Term*> extra_boundary;
+    auto try_add_guard = [&](Term* g) {
+        size_t before = out_guards.size();
+        push_raw(g);
+        if (!g || out_guards.size() == before) return;
+        std::vector<NormAtom> nas;
+        Term* one[1] = {g};
+        if (decompose_cube_atoms(one, nas) && nas.size() == 1 &&
+            nas[0].kind == GuideAtomKind::LinLeq && nas[0].is_int &&
+            nas[0].lhs.num_summands() <= 2) {
+            NormAtom opp = nas[0];
+            opp.lhs.negate();
+            opp.rhs = opp.rhs.negate(); // lhs >= rhs
+            if (Term* ot = norm_atom_to_term(th, opp)) extra_boundary.push_back(ot);
+            NormAtom inc = nas[0];
+            inc.rhs = inc.rhs.add(Rational::one());
+            if (Term* it = norm_atom_to_term(th, inc)) extra_boundary.push_back(it);
+            NormAtom opp_inc = inc;
+            opp_inc.lhs.negate();
+            opp_inc.rhs = opp_inc.rhs.negate();
+            if (Term* oit = norm_atom_to_term(th, opp_inc)) extra_boundary.push_back(oit);
+        }
+    };
+    auto is_simple_cmp = [](const Term* t) -> bool {
+        if (!t || !t->is_application()) return false;
+        std::string_view nm = t->as_app()->function()->name();
+        if (nm == smtlib::NOT && t->as_app()->num_params() == 1) {
+            t = strip_annotations(t->as_app()->param(0));
+            if (!t || !t->is_application()) return false;
+            nm = t->as_app()->function()->name();
+        }
+        return (nm == smtlib::LEQ || nm == smtlib::LT || nm == smtlib::GEQ || nm == smtlib::GT) &&
+               t->as_app()->num_params() == 2 && t->as_app()->param(0)->sort()->is_numeric_sort();
+    };
+
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
     std::vector<Term*> stk{root};
     while (!stk.empty() && out_guards.size() < limit) {
@@ -318,13 +625,33 @@ void collect_branch_guards(Term* root,
         std::string_view nm = app->function()->name();
         if (nm == smtlib::ITE && app->num_params() == 3) {
             Term* cond = strip_annotations(app->param(0));
-            if (cond && cond->sort()->is_bool_sort() && !cond->free_vars().empty() &&
-                dag_size(cond) <= 16 && !term_has_leaked_aux_symbol(cond) &&
-                term_vars_in_set(cond, allowed_vars)) {
-                if (seen.insert(cond).second) out_guards.push_back(cond);
+            try_add_guard(cond);
+            // If ITE condition is a Boolean combination of comparisons (e.g. s_split_49),
+            // also extract its atomic linear comparisons as phase guards!
+            if (cond && cond->is_application() &&
+                (cond->as_app()->function()->name() == smtlib::OR ||
+                 cond->as_app()->function()->name() == smtlib::AND)) {
+                std::vector<Term*> cstk{cond};
+                std::unordered_set<Term*, TermPtrHash, TermPtrEq> cvis;
+                while (!cstk.empty() && out_guards.size() < limit) {
+                    Term* ct = strip_annotations(cstk.back());
+                    cstk.pop_back();
+                    if (!ct || !cvis.insert(ct).second) continue;
+                    if (is_simple_cmp(ct)) {
+                        try_add_guard(ct);
+                    } else if (ct->is_application()) {
+                        for (Term* cp : ct->as_app()->parameters()) cstk.push_back(cp);
+                    }
+                }
             }
+        } else if (is_simple_cmp(t) && dag_size(t) <= 10) {
+            try_add_guard(t);
         }
         for (Term* p : app->parameters()) stk.push_back(p);
+    }
+    for (Term* eb : extra_boundary) {
+        if (out_guards.size() >= limit) break;
+        push_raw(eb);
     }
 }
 
@@ -765,7 +1092,97 @@ bool decompose_cube_atoms(std::span<Term* const> cube_lits, std::vector<NormAtom
             auto* app = t->as_app();
             std::string_view nm = app->function()->name();
             auto ps = app->parameters();
-            if (ps.size() == 2 && ps[0]->sort()->is_numeric_sort() && ps[1]->sort()->is_numeric_sort()) {
+
+            // Canonicalize modular congruence literals `(mod aff m) = r`, `(mod aff m) != r`,
+            // and `((_ divisible m) aff)` for small positive integer `m` so shifting offsets like
+            // `(mod (+ 1 (+ 1 x)) 2) != 0` vs `(mod x 2) != 0` produce identical cluster keys!
+            auto try_parse_mod_atom = [&](Term* expr, const BigInt& mod_k, const BigInt& rem_val,
+                                          bool is_eq_polarity) -> bool {
+                if (!expr || !expr->sort()->is_int_sort() || mod_k < BigInt(2) || mod_k > BigInt(64)) {
+                    return false;
+                }
+                SMTAffineTerm aff = SMTAffineTerm::from_term(expr);
+                if (!aff.constant().is_integral()) return false;
+                std::vector<std::pair<uint32_t, BigInt>> red_terms;
+                for (const auto& se : aff.summands()) {
+                    if (!se.key || !se.key->is_variable() || !se.value.is_integral()) return false;
+                    BigInt c = BigInt::smt_mod(se.value.numerator(), mod_k);
+                    if (!c.is_zero()) red_terms.emplace_back(se.key->id(), std::move(c));
+                }
+                BigInt eff_rem = BigInt::smt_mod(rem_val - aff.constant().numerator(), mod_k);
+                if (red_terms.empty()) {
+                    bool holds = is_eq_polarity ? eff_rem.is_zero() : !eff_rem.is_zero();
+                    if (!holds) return false;
+                    // Tautological congruence -> handled by caller? Emit nothing by marking parsed!
+                    return true;
+                }
+                std::sort(red_terms.begin(), red_terms.end(),
+                          [](const auto& a, const auto& b) { return a.first < b.first; });
+                std::string mkey = is_eq_polarity ? "MOD:" : "NMOD:";
+                mkey += mod_k.to_string();
+                mkey += ":";
+                for (const auto& [vid, coeff] : red_terms) {
+                    mkey += std::to_string(vid);
+                    mkey += "*";
+                    mkey += coeff.to_string();
+                    mkey += "+";
+                }
+                mkey += "=";
+                mkey += eff_rem.to_string();
+                NormAtom ma;
+                ma.kind = GuideAtomKind::Opaque;
+                ma.orig_lit = raw;
+                ma.lhs_key = mkey;
+                ma.support_key = std::move(mkey);
+                out.push_back(std::move(ma));
+                return true;
+            };
+
+            if (nm == smtlib::DIVISIBLE && ps.size() == 1 && app->function()->indices().size() == 1) {
+                std::string_view idx_sv = app->function()->indices()[0];
+                bool all_dig = !idx_sv.empty() && idx_sv.size() <= 4;
+                for (char ch : idx_sv) {
+                    if (ch < '0' || ch > '9') { all_dig = false; break; }
+                }
+                if (all_dig) {
+                    BigInt mk(idx_sv);
+                    if (try_parse_mod_atom(ps[0], mk, BigInt(0), !neg)) {
+                        parsed = true;
+                    }
+                }
+            } else if ((nm == smtlib::EQUALS || nm == smtlib::DISTINCT) && ps.size() == 2 &&
+                       ps[0]->sort()->is_int_sort() && ps[1]->sort()->is_int_sort()) {
+                Term* mod_side = nullptr;
+                Rational rem_r;
+                if (ps[0]->is_application() && ps[0]->as_app()->function()->name() == smtlib::MOD &&
+                    ps[0]->as_app()->num_params() == 2 && extract_rational_const(ps[1], rem_r) &&
+                    rem_r.is_integral()) {
+                    mod_side = ps[0];
+                } else if (ps[1]->is_application() && ps[1]->as_app()->function()->name() == smtlib::MOD &&
+                           ps[1]->as_app()->num_params() == 2 && extract_rational_const(ps[0], rem_r) &&
+                           rem_r.is_integral()) {
+                    mod_side = ps[1];
+                }
+                if (mod_side) {
+                    Rational mod_r;
+                    if (extract_rational_const(mod_side->as_app()->param(1), mod_r) &&
+                        mod_r.is_integral() && mod_r.numerator() >= BigInt(2) &&
+                        mod_r.numerator() <= BigInt(64)) {
+                        bool is_eq = (nm == smtlib::EQUALS) ? !neg : neg;
+                        if (rem_r.signum() < 0 || rem_r >= mod_r) {
+                            // `(mod x m)` is always in `[0, m-1]`!
+                            if (is_eq) return false;
+                            parsed = true; // Tautological `!=` -> drop
+                        } else if (try_parse_mod_atom(mod_side->as_app()->param(0),
+                                                      mod_r.numerator(), rem_r.numerator(), is_eq)) {
+                            parsed = true;
+                        }
+                    }
+                }
+            }
+
+            if (!parsed && ps.size() == 2 && ps[0]->sort()->is_numeric_sort() &&
+                ps[1]->sort()->is_numeric_sort()) {
                 bool is_int = ps[0]->sort()->is_int_sort() && ps[1]->sort()->is_int_sort();
                 SMTAffineTerm diff = SMTAffineTerm::from_term(ps[0]);
                 diff.add(Rational::mone(), SMTAffineTerm::from_term(ps[1]));
@@ -1171,29 +1588,37 @@ ConvexClosureResult ConvexClosure::compute(const std::vector<std::vector<Rationa
             }
         }
     } else if (rank <= 8) {
-        // Box + octagonal bounds in Q^rank, plus pairwise 2D hull projections (capped).
-        for (uint32_t q = 0; q < rank; ++q) {
-            Rational lo = res.param_points[0][q];
-            Rational hi = res.param_points[0][q];
-            for (size_t i = 1; i < n_pts; ++i) {
-                if (res.param_points[i][q] < lo) lo = res.param_points[i][q];
-                if (res.param_points[i][q] > hi) hi = res.param_points[i][q];
-            }
-            std::vector<Rational> c_lo(rank, Rational::zero()), c_hi(rank, Rational::zero());
-            c_lo[q] = Rational::mone();
-            c_hi[q] = Rational::one();
-            res.param_hull_ineqs.push_back(LinearConstraint{std::move(c_lo), lo.negate(), false, false});
-            res.param_hull_ineqs.push_back(LinearConstraint{std::move(c_hi), hi, false, false});
+        // Exact rational Double Description (Motzkin-Burger) hull for 3 <= rank <= 6,
+        // with clean fallback to box + pairwise 2D projections if rank > 6 or caps exceeded.
+        bool dd_ok = false;
+        if (rank <= 6 && n_pts >= rank + 1 && n_pts <= MAX_DD_POINTS) {
+            dd_ok = compute_dd_hull_ineqs(res.param_points, rank, res.param_hull_ineqs);
         }
-        uint32_t pairs_done = 0;
-        for (uint32_t p = 0; p < rank && pairs_done < 10; ++p) {
-            for (uint32_t q = p + 1; q < rank && pairs_done < 10; ++q) {
-                ++pairs_done;
-                std::vector<RatPt2> proj;
-                proj.reserve(n_pts);
-                for (const auto& tp : res.param_points) proj.push_back(RatPt2{tp[p], tp[q]});
-                auto h2 = compute_2d_hull_ineqs(proj, rank, p, q);
-                for (auto& lc : h2) res.param_hull_ineqs.push_back(std::move(lc));
+        if (!dd_ok) {
+            res.param_hull_ineqs.clear();
+            for (uint32_t q = 0; q < rank; ++q) {
+                Rational lo = res.param_points[0][q];
+                Rational hi = res.param_points[0][q];
+                for (size_t i = 1; i < n_pts; ++i) {
+                    if (res.param_points[i][q] < lo) lo = res.param_points[i][q];
+                    if (res.param_points[i][q] > hi) hi = res.param_points[i][q];
+                }
+                std::vector<Rational> c_lo(rank, Rational::zero()), c_hi(rank, Rational::zero());
+                c_lo[q] = Rational::mone();
+                c_hi[q] = Rational::one();
+                res.param_hull_ineqs.push_back(LinearConstraint{std::move(c_lo), lo.negate(), false, false});
+                res.param_hull_ineqs.push_back(LinearConstraint{std::move(c_hi), hi, false, false});
+            }
+            uint32_t pairs_done = 0;
+            for (uint32_t p = 0; p < rank && pairs_done < 10; ++p) {
+                for (uint32_t q = p + 1; q < rank && pairs_done < 10; ++q) {
+                    ++pairs_done;
+                    std::vector<RatPt2> proj;
+                    proj.reserve(n_pts);
+                    for (const auto& tp : res.param_points) proj.push_back(RatPt2{tp[p], tp[q]});
+                    auto h2 = compute_2d_hull_ineqs(proj, rank, p, q);
+                    for (auto& lc : h2) res.param_hull_ineqs.push_back(std::move(lc));
+                }
             }
         }
         std::vector<Rational> dir_net(rank, Rational::zero());
@@ -1203,6 +1628,19 @@ ConvexClosureResult ConvexClosure::compute(const std::vector<std::vector<Rationa
         if (!all_zero_vec(dir_net)) {
             auto cone = filter_ray_cone(res.param_hull_ineqs, dir_net);
             if (!cone.empty()) res.param_ray_cones.push_back(std::move(cone));
+        }
+        if (n_pts >= 3) {
+            std::vector<Rational> dir_step(rank, Rational::zero());
+            for (uint32_t q = 0; q < rank; ++q) {
+                dir_step[q] = res.param_points[n_pts - 1][q].sub(res.param_points[n_pts - 2][q]);
+            }
+            if (!all_zero_vec(dir_step) && dir_step != dir_net) {
+                auto cone = filter_ray_cone(res.param_hull_ineqs, dir_step);
+                if (!cone.empty() &&
+                    (res.param_ray_cones.empty() || cone.size() != res.param_ray_cones[0].size())) {
+                    res.param_ray_cones.push_back(std::move(cone));
+                }
+            }
         }
     }
 
@@ -1259,7 +1697,7 @@ void ChcGlobalGuide::init_relation_metadata() {
         if (!c.head.has_value() || !c.constraint || c.body.empty()) continue;
         uint32_t hrel = c.head->rel_id;
         auto& info = rel_info_[hrel];
-        if (info.phase_guards.size() >= 12) continue;
+        if (info.phase_guards.size() >= 24) continue;
 
         const auto& cparams = prob_.rels[hrel].canonical_params;
         std::unordered_set<TermVariable*> allowed(cparams.begin(), cparams.end());
@@ -1279,7 +1717,7 @@ void ChcGlobalGuide::init_relation_metadata() {
             }
             if (!ok || var_to_param.empty()) continue;
             Term* mapped = substitute_term(th_, c.constraint, var_to_param);
-            collect_branch_guards(mapped, allowed, info.phase_guards, seen, 12);
+            collect_branch_guards(th_, mapped, allowed, info.phase_guards, seen, 24);
         }
     }
 }
@@ -1331,7 +1769,7 @@ bool ChcGlobalGuide::eliminate_params_subsume(const LemmaCluster& cluster,
                                               const std::vector<LinearConstraint>& param_ineqs,
                                               std::vector<Term*>& out_cube_lits) const {
     out_cube_lits.clear();
-    if (!cc.valid || cc.affine_dim == 0 || cc.affine_dim > 4) return false;
+    if (!cc.valid || cc.affine_dim == 0 || cc.affine_dim > 6) return false;
     const uint32_t rank = cc.affine_dim;
 
     std::vector<Term*> stationary;
@@ -1403,31 +1841,38 @@ bool ChcGlobalGuide::eliminate_params_subsume(const LemmaCluster& cluster,
         else ineqs.push_back(std::move(pc));
     }
 
-    // 2. Eliminate t_0 .. t_{rank-1} by exact Gaussian substitution (for eqs) + Fourier-Motzkin.
-    for (uint32_t q = 0; q < rank; ++q) {
-        // 2a. Look for an equality containing t_q (prefer smallest x_part size & unit coeff).
+    // 2. Eliminate t_0 .. t_{rank-1} by smart-ordered exact Gaussian substitution + Fourier-Motzkin.
+    std::vector<bool> eliminated(rank, false);
+    for (uint32_t step = 0; step < rank; ++step) {
+        // 2a. Prefer any un-eliminated parameter that appears in an equality (smallest x_part & unit coeff).
+        uint32_t chosen_q = rank;
         size_t piv_eq = eqs.size();
-        for (size_t i = 0; i < eqs.size(); ++i) {
-            if (eqs[i].t_part[q].is_zero()) continue;
-            if (piv_eq == eqs.size() ||
-                eqs[i].x_part.num_summands() < eqs[piv_eq].x_part.num_summands() ||
-                (eqs[i].x_part.num_summands() == eqs[piv_eq].x_part.num_summands() &&
-                 (eqs[i].t_part[q].is_one() || eqs[i].t_part[q].is_mone()))) {
-                piv_eq = i;
+        for (uint32_t q = 0; q < rank; ++q) {
+            if (eliminated[q]) continue;
+            for (size_t i = 0; i < eqs.size(); ++i) {
+                if (eqs[i].t_part[q].is_zero()) continue;
+                if (piv_eq == eqs.size() ||
+                    eqs[i].x_part.num_summands() < eqs[piv_eq].x_part.num_summands() ||
+                    (eqs[i].x_part.num_summands() == eqs[piv_eq].x_part.num_summands() &&
+                     (eqs[i].t_part[q].is_one() || eqs[i].t_part[q].is_mone()))) {
+                    chosen_q = q;
+                    piv_eq = i;
+                }
             }
         }
 
-        if (piv_eq < eqs.size()) {
+        if (piv_eq < eqs.size() && chosen_q < rank) {
+            eliminated[chosen_q] = true;
             ParamLinConstr pivot = std::move(eqs[piv_eq]);
             eqs.erase(eqs.begin() + static_cast<std::ptrdiff_t>(piv_eq));
-            Rational inv_a = pivot.t_part[q].inverse();
+            Rational inv_a = pivot.t_part[chosen_q].inverse();
 
             auto subst_into = [&](ParamLinConstr& c) -> bool {
-                if (c.t_part[q].is_zero()) return true;
-                Rational factor = c.t_part[q].mul(inv_a).negate();
+                if (c.t_part[chosen_q].is_zero()) return true;
+                Rational factor = c.t_part[chosen_q].mul(inv_a).negate();
                 c.x_part.add(factor, pivot.x_part);
                 for (uint32_t j = 0; j < rank; ++j) {
-                    if (j == q) c.t_part[j] = Rational::zero();
+                    if (j == chosen_q) c.t_part[j] = Rational::zero();
                     else if (!pivot.t_part[j].is_zero()) {
                         c.t_part[j] = c.t_part[j].add(factor.mul(pivot.t_part[j]));
                     }
@@ -1449,10 +1894,28 @@ bool ChcGlobalGuide::eliminate_params_subsume(const LemmaCluster& cluster,
             continue;
         }
 
-        // 2b. Fourier-Motzkin elimination of t_q across inequalities.
+        // 2b. Pick the un-eliminated parameter minimizing Fourier-Motzkin pair blowup |pos| * |neg|.
+        size_t best_prod = SIZE_MAX;
+        for (uint32_t q = 0; q < rank; ++q) {
+            if (eliminated[q]) continue;
+            size_t pc = 0, nc = 0;
+            for (const auto& in : ineqs) {
+                int s = in.t_part[q].signum();
+                if (s > 0) ++pc;
+                else if (s < 0) ++nc;
+            }
+            size_t prod = pc * nc;
+            if (prod < best_prod) {
+                best_prod = prod;
+                chosen_q = q;
+            }
+        }
+        if (chosen_q >= rank) break;
+        eliminated[chosen_q] = true;
+
         std::vector<ParamLinConstr> pos, neg, rest;
         for (auto& in : ineqs) {
-            int s = in.t_part[q].signum();
+            int s = in.t_part[chosen_q].signum();
             if (s > 0) pos.push_back(std::move(in));
             else if (s < 0) neg.push_back(std::move(in));
             else rest.push_back(std::move(in));
@@ -1462,15 +1925,15 @@ bool ChcGlobalGuide::eliminate_params_subsume(const LemmaCluster& cluster,
         for (const auto& p : pos) {
             for (const auto& n : neg) {
                 if (++pairs > MAX_FM_PAIRS) return false;
-                Rational wp = n.t_part[q].negate(); // > 0
-                Rational wn = p.t_part[q];          // > 0
+                Rational wp = n.t_part[chosen_q].negate(); // > 0
+                Rational wn = p.t_part[chosen_q];          // > 0
                 ParamLinConstr comb;
                 comb.x_part = p.x_part;
                 comb.x_part.mul(wp);
                 comb.x_part.add(wn, n.x_part);
                 comb.t_part.resize(rank, Rational::zero());
                 for (uint32_t j = 0; j < rank; ++j) {
-                    if (j == q) continue;
+                    if (j == chosen_q) continue;
                     comb.t_part[j] = wp.mul(p.t_part[j]).add(wn.mul(n.t_part[j]));
                 }
                 comb.rhs = wp.mul(p.rhs).add(wn.mul(n.rhs));
@@ -1712,6 +2175,71 @@ std::vector<GuidanceCandidate> ChcGlobalGuide::synthesize_subsume_candidates(
         }
     }
 
+    // 3b. Exact integer lattice congruence extraction (step-GCD parity/modulus invariants):
+    //     e.g., observations stepping by 2 (`x = 77, 75, 73` or `A - B = 1, -1, -3`) yield
+    //     `(= (mod lhs 2) 1)`, directly capturing count_by_2 / phases_m / s_mutants_22!
+    if (cc.affine_dim == 1 && pts.size() >= 3) {
+        std::vector<Term*> stat_lits;
+        {
+            size_t li_s = 0;
+            for (const NormAtom& tpl : cluster.template_atoms) {
+                if (!tpl.is_linear()) {
+                    if (tpl.orig_lit) stat_lits.push_back(tpl.orig_lit);
+                    continue;
+                }
+                if (cc.basis[0][li_s].is_zero()) {
+                    NormAtom fa = tpl;
+                    fa.rhs = cc.origin[li_s];
+                    if (Term* ft = norm_atom_to_term(th_, fa)) stat_lits.push_back(ft);
+                }
+                ++li_s;
+            }
+        }
+        Sort* i2[2] = {th_.int_sort(), th_.int_sort()};
+        FunctionSymbol* mod_f = th_.get_function(smtlib::MOD, i2);
+        size_t li = 0;
+        uint32_t mod_emitted = 0;
+        for (const NormAtom& tpl : cluster.template_atoms) {
+            if (!tpl.is_linear()) continue;
+            const size_t cur_li = li++;
+            if (mod_emitted >= 3) break;
+            if (!tpl.is_int || tpl.lhs.num_summands() == 0 || tpl.lhs.num_summands() > 2) continue;
+            if (tpl.kind != GuideAtomKind::LinEq && tpl.kind != GuideAtomKind::LinLeq) continue;
+            if (cc.basis[0][cur_li].is_zero()) continue;
+            bool all_int_keys = true;
+            for (const auto& se : tpl.lhs.summands()) {
+                if (!se.key || !se.key->sort()->is_int_sort()) { all_int_keys = false; break; }
+            }
+            if (!all_int_keys) continue;
+
+            BigInt step_gcd(0);
+            bool all_int_rhs = true;
+            for (size_t i = 0; i < pts.size(); ++i) {
+                if (!pts[i][cur_li].is_integral()) { all_int_rhs = false; break; }
+                if (i > 0) {
+                    BigInt d = (pts[i][cur_li].numerator() - pts[0][cur_li].numerator()).abs();
+                    if (!d.is_zero()) {
+                        step_gcd = step_gcd.is_zero() ? d : BigInt::gcd(step_gcd, d);
+                    }
+                }
+            }
+            if (!all_int_rhs || step_gcd < BigInt(2) || step_gcd > BigInt(16)) continue;
+            BigInt rem = BigInt::smt_mod(pts[0][cur_li].numerator(), step_gcd);
+            Term* lhs_t = tpl.lhs.to_term(th_, th_.int_sort());
+            Term* mod_eq = simplify_chc_term(
+                th_, th_.mk_eq(th_.term(mod_f, lhs_t, th_.constant(Rational::value_of(step_gcd), th_.int_sort())),
+                               th_.constant(Rational::value_of(rem), th_.int_sort())));
+            if (!mod_eq || mod_eq == th_.true_term() || mod_eq == th_.false_term()) continue;
+            push_cand(std::vector<Term*>{mod_eq}, /*may_pob=*/false, /*prio=*/1, "subsume-mod-congruence");
+            if (!stat_lits.empty() && stat_lits.size() <= 2) {
+                std::vector<Term*> guarded = stat_lits;
+                guarded.push_back(mod_eq);
+                push_cand(std::move(guarded), /*may_pob=*/false, /*prio=*/1, "subsume-mod-guarded");
+            }
+            ++mod_emitted;
+        }
+    }
+
     // 4. Individual-literal drift drop fallback when 2..3 linear atoms drifted without cancellation.
     if (out.empty() && cluster.linear_indices.size() >= 2 && cluster.linear_indices.size() <= 4) {
         std::vector<size_t> drifting_lis;
@@ -1760,7 +2288,7 @@ void ChcGlobalGuide::append_model_affine_candidates(
     if (d < 2 || d > 16) return;
 
     ConvexClosureResult cc = ConvexClosure::compute(model_pts);
-    if (!cc.valid || cc.affine_eqs.empty()) return;
+    if (!cc.valid) return;
 
     std::unordered_set<std::string> seen;
     for (const auto& g : out) seen.insert(cube_lits_key(g.cube_lits));
@@ -1830,6 +2358,54 @@ void ChcGlobalGuide::append_model_affine_candidates(
                         out.push_back(GuidanceCandidate{std::move(c_gt), false, 3, "conjecture-model-gt"});
                     }
                 }
+            }
+        }
+    }
+
+    // Exact 2D-6D polyhedral ambient facets (filtered by net model drift ray) capture coupled
+    // multi-variable half-space invariants such as `a + b <= c + d` or `D + 2*A >= 3*C + 1`!
+    if (cc.affine_dim >= 2 && cc.affine_dim <= 6 && !cc.ambient_ineqs.empty()) {
+        std::vector<Rational> dir_net(d, Rational::zero());
+        for (uint32_t j = 0; j < d; ++j) {
+            dir_net[j] = model_pts.back()[j].sub(model_pts.front()[j]);
+        }
+        std::vector<LinearConstraint> ray_facets =
+            all_zero_vec(dir_net) ? cc.ambient_ineqs : filter_ray_cone(cc.ambient_ineqs, dir_net);
+        const Rational max_fc = Rational::value_of(8);
+        const Rational max_rhs = Rational::value_of(10000);
+        std::vector<Term*> poly_terms;
+        for (const auto& fc : ray_facets) {
+            if (poly_terms.size() >= 4) break;
+            if (fc.rhs.abs() > max_rhs) continue;
+            uint32_t nz = 0;
+            bool all_int = true;
+            bool coeff_ok = true;
+            SMTAffineTerm lhs;
+            for (uint32_t j = 0; j < d; ++j) {
+                if (fc.coeffs[j].is_zero()) continue;
+                if (fc.coeffs[j].abs() > max_fc) { coeff_ok = false; break; }
+                ++nz;
+                if (!info.numeric_param_is_int[j]) all_int = false;
+                lhs.add(fc.coeffs[j], params[info.numeric_param_indices[j]]);
+            }
+            if (!coeff_ok || nz < 2 || nz > 5) continue;
+            SMTAffineTerm aff = lhs;
+            aff.set_constant(fc.rhs.negate());
+            NormAtom na;
+            if (!normalize_linear_atom(std::move(aff), GuideAtomKind::LinLeq, all_int, false, na)) {
+                continue;
+            }
+            if (Term* t = norm_atom_to_term(th_, na)) {
+                poly_terms.push_back(t);
+                std::vector<Term*> c_one{t};
+                if (seen.insert(cube_lits_key(c_one)).second) {
+                    out.push_back(GuidanceCandidate{std::move(c_one), true, 2, "conjecture-model-poly"});
+                }
+            }
+        }
+        if (poly_terms.size() >= 2 && poly_terms.size() <= 3) {
+            if (seen.insert(cube_lits_key(poly_terms)).second) {
+                out.push_back(GuidanceCandidate{std::move(poly_terms), true, 2, "conjecture-model-poly-cone"});
             }
         }
     }
@@ -2057,6 +2633,236 @@ std::vector<GuidanceCandidate> ChcGlobalGuide::synthesize_conjecture_candidates(
     }
     if (model_pts.size() >= 3) {
         append_model_affine_candidates(cluster.rel_id, model_pts, orig_pob_lits, out);
+        // Check single-variable integer parity/step-GCD congruence on collected model points!
+        const auto& info = rel_info_[cluster.rel_id];
+        const auto& params = prob_.rels[cluster.rel_id].canonical_params;
+        Sort* i2[2] = {th_.int_sort(), th_.int_sort()};
+        FunctionSymbol* mod_f = th_.get_function(smtlib::MOD, i2);
+        uint32_t m_mod_cnt = 0;
+        for (size_t j = 0; j < info.numeric_param_indices.size() && m_mod_cnt < 2; ++j) {
+            if (!info.numeric_param_is_int[j]) continue;
+            BigInt g(0);
+            bool all_int_v = true;
+            for (size_t i = 0; i < model_pts.size(); ++i) {
+                if (!model_pts[i][j].is_integral()) { all_int_v = false; break; }
+                if (i > 0) {
+                    BigInt d = (model_pts[i][j].numerator() - model_pts[0][j].numerator()).abs();
+                    if (!d.is_zero()) g = g.is_zero() ? d : BigInt::gcd(g, d);
+                }
+            }
+            if (!all_int_v || g < BigInt(2) || g > BigInt(16)) continue;
+            BigInt rem = BigInt::smt_mod(model_pts[0][j].numerator(), g);
+            Term* pv = params[info.numeric_param_indices[j]];
+            Term* mod_eq = simplify_chc_term(
+                th_, th_.mk_eq(th_.term(mod_f, pv, th_.constant(Rational::value_of(g), th_.int_sort())),
+                               th_.constant(Rational::value_of(rem), th_.int_sort())));
+            if (mod_eq && mod_eq != th_.true_term() && mod_eq != th_.false_term()) {
+                push_cand(std::vector<Term*>{mod_eq}, /*may_pob=*/false, /*prio=*/2, "conjecture-mod-parity");
+                ++m_mod_cnt;
+            }
+        }
+    }
+
+    return out;
+}
+
+// =========================================================================
+// GSpacer `Project` Rule: MBP + Phase-Guard Global POB Generalization
+// =========================================================================
+
+std::vector<GuidanceCandidate> ChcGlobalGuide::synthesize_project_pobs(
+    uint32_t rel_id,
+    std::span<Term* const> cube_lits,
+    std::span<Term* const> model_vals,
+    const std::string& cluster_key) const {
+    std::vector<GuidanceCandidate> out;
+    if (rel_id >= rel_info_.size() || cube_lits.empty() || cube_lits.size() > 12) return out;
+    const auto& params = prob_.rels[rel_id].canonical_params;
+    const auto& info = rel_info_[rel_id];
+    if (params.empty()) return out;
+
+    std::unordered_set<std::string> seen;
+    seen.insert(cube_lits_key(std::vector<Term*>(cube_lits.begin(), cube_lits.end())));
+
+    auto push_proj = [&](std::vector<Term*> lits, uint8_t prio, const char* tag) {
+        if (lits.empty() || lits.size() > 8) return;
+        std::unordered_set<TermVariable*> allowed(params.begin(), params.end());
+        std::vector<Term*> clean;
+        clean.reserve(lits.size());
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> lseen;
+        for (Term* t : lits) {
+            if (!t) continue;
+            t = simplify_chc_term(th_, t);
+            if (!t || t == th_.true_term()) continue;
+            if (t == th_.false_term() || term_has_leaked_aux_symbol(t)) return;
+            for (TermVariable* fv : t->free_vars()) {
+                if (!allowed.count(fv)) return;
+            }
+            if (lseen.insert(t).second) clean.push_back(t);
+        }
+        if (clean.empty() || clean.size() > 8) return;
+        std::string k = cube_lits_key(clean);
+        if (seen.insert(k).second) {
+            out.push_back(GuidanceCandidate{std::move(clean), /*allow_may_pob=*/true, prio, tag});
+        }
+    };
+
+    // 1. Cluster ray-cone projection (if a triggering cluster has >= 3 observations).
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> drift_vars;
+    if (!cluster_key.empty() && rel_id < clusters_.size()) {
+        if (auto it = clusters_[rel_id].find(cluster_key); it != clusters_[rel_id].end()) {
+            const LemmaCluster& cl = it->second;
+            if (cl.obs.size() >= 2) {
+                const auto& v0 = cl.obs.front().rhs_vec;
+                const auto& v1 = cl.obs.back().rhs_vec;
+                for (size_t li = 0; li < cl.linear_indices.size() && li < v0.size() && li < v1.size(); ++li) {
+                    if (v0[li] == v1[li]) continue;
+                    const NormAtom& na = cl.template_atoms[cl.linear_indices[li]];
+                    for (const auto& se : na.lhs.summands()) {
+                        if (se.key && se.key->is_variable()) drift_vars.insert(se.key);
+                    }
+                }
+            }
+            if (cl.obs.size() >= 3) {
+                std::vector<std::vector<Rational>> pts;
+                pts.reserve(cl.obs.size());
+                for (const auto& ob : cl.obs) pts.push_back(ob.rhs_vec);
+                ConvexClosureResult cc = ConvexClosure::compute(pts);
+                if (cc.valid) {
+                    for (const auto& cone : cc.param_ray_cones) {
+                        std::vector<Term*> plits;
+                        if (eliminate_params_subsume(cl, cc, cone, plits)) {
+                            push_proj(std::move(plits), /*prio=*/1, "project-ray-cone");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. MBP variable projection over `cube_lits` guided by `model_vals`!
+    //    Projecting out drifting/counter variables yields strictly more general Global POBs
+    //    that preserve `M |= P_proj` and `C => P_proj` while leaping across loop iterations.
+    if (model_vals.size() < params.size()) return out;
+
+    std::unordered_map<TermVariable*, Term*> var_sub;
+    var_sub.reserve(params.size() * 2 + 1);
+    for (size_t i = 0; i < params.size(); ++i) {
+        if (model_vals[i] && model_vals[i]->free_vars().empty() &&
+            !term_has_leaked_aux_symbol(model_vals[i])) {
+            var_sub[params[i]] = model_vals[i];
+        }
+    }
+    if (var_sub.empty()) return out;
+
+    // Verify all cube literals are satisfied under `model_vals` before running MBP.
+    std::vector<Term*> raw_lits(cube_lits.begin(), cube_lits.end());
+    for (Term* l : raw_lits) {
+        if (eval_lit_at_point(th_, params, model_vals, l) != 1) return out;
+    }
+
+    // Build an exact closed evaluator for MBP over `canonical_params -> model_vals`.
+    mbp::EvalFn eval_fn = [&](Term* t) -> Term* {
+        if (!t) return nullptr;
+        Term* st = substitute_term(th_, t, var_sub);
+        if (!st) return nullptr;
+        if (st->sort()->is_bool_sort()) {
+            if (auto bv = eval_closed_bool(st)) return *bv ? th_.true_term() : th_.false_term();
+        } else if (st->sort()->is_numeric_sort()) {
+            Rational rv;
+            if (eval_closed_rational_rec(st, rv, 0)) {
+                return th_.constant(rv, st->sort()->real_sort());
+            }
+        }
+        return simplify_chc_term(th_, st);
+    };
+
+    // Collect active phase guards satisfied at `model_vals`.
+    std::vector<Term*> active_guards;
+    for (Term* g : info.phase_guards) {
+        if (active_guards.size() >= 4) break;
+        int ev = eval_lit_at_point(th_, params, model_vals, g);
+        if (ev == 1) active_guards.push_back(g);
+        else if (ev == -1) active_guards.push_back(simplify_chc_term(th_, th_.mk_not(g)));
+    }
+
+    // Gather prioritized numeric variables to project out:
+    //  (a) variables in drifting cluster atoms
+    //  (b) variables with large-constant single-variable bounds in `cube_lits`
+    //  (c) variables occurring in phase guards
+    std::vector<Term*> proj_vars;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_pv;
+    auto add_pv = [&](Term* v) {
+        if (!v || !v->is_variable()) return;
+        Sort* rs = v->sort()->real_sort();
+        if (!rs->is_int_sort() && !rs->is_real_sort()) return;
+        if (!var_sub.count(v->as_var())) return;
+        if (seen_pv.insert(v).second) proj_vars.push_back(v);
+    };
+
+    for (Term* dv : drift_vars) add_pv(dv);
+    std::vector<NormAtom> natoms;
+    if (decompose_cube_atoms(cube_lits, natoms)) {
+        for (const NormAtom& na : natoms) {
+            if (na.is_linear() && na.lhs.num_summands() == 1 && na.rhs.abs() >= Rational::value_of(8)) {
+                add_pv(na.lhs.summands().begin()->key);
+            }
+        }
+    }
+    for (Term* g : info.phase_guards) {
+        for (TermVariable* fv : g->free_vars()) add_pv(fv);
+    }
+
+    // Collect variables occurring in `cube_lits` so we only project variables actually present.
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> cube_vars;
+    for (Term* l : raw_lits) {
+        for (TermVariable* fv : l->free_vars()) cube_vars.insert(fv);
+    }
+    proj_vars.erase(std::remove_if(proj_vars.begin(), proj_vars.end(),
+                                   [&](Term* v) { return !cube_vars.count(v); }),
+                    proj_vars.end());
+    if (proj_vars.empty() || cube_vars.size() < 2) return out;
+    if (proj_vars.size() > 4) proj_vars.resize(4);
+
+    auto run_mbp_subset = [&](const std::vector<Term*>& elim) {
+        if (elim.empty()) return;
+        bool is_int = elim[0]->sort()->real_sort()->is_int_sort();
+        for (Term* v : elim) {
+            if (v->sort()->real_sort()->is_int_sort() != is_int) return;
+        }
+        std::vector<Term*> projected;
+        bool ok = is_int ? mbp::project_lia_cube(th_, eval_fn, raw_lits, elim, projected)
+                         : mbp::project_lra_cube(th_, eval_fn, raw_lits, elim, projected);
+        if (!ok || projected.empty()) return;
+        push_proj(projected, /*prio=*/1, "project-mbp");
+
+        // Pair MBP projection with an active phase guard mentioning the eliminated counter
+        // (scopes the global POB cleanly to the current loop phase!).
+        for (Term* ag : active_guards) {
+            bool touches_elim = false;
+            auto ag_fvs = ag->free_vars();
+            for (Term* ev : elim) {
+                if (ev->is_variable() &&
+                    std::find(ag_fvs.begin(), ag_fvs.end(), ev->as_var()) != ag_fvs.end()) {
+                    touches_elim = true;
+                    break;
+                }
+            }
+            if (!touches_elim) continue;
+            std::vector<Term*> scoped = projected;
+            scoped.push_back(ag);
+            push_proj(std::move(scoped), /*prio=*/1, "project-phase-mbp");
+            break;
+        }
+    };
+
+    // Single-variable projections (strongest & cleanest).
+    for (Term* v : proj_vars) {
+        run_mbp_subset({v});
+    }
+    // Pair projection when >= 3 variables are present in the cube (leaps coupled 2-counter phases).
+    if (cube_vars.size() >= 3 && proj_vars.size() >= 2) {
+        run_mbp_subset({proj_vars[0], proj_vars[1]});
     }
 
     return out;
@@ -2308,11 +3114,12 @@ void ChcGlobalGuide::observe_cluster_impl(uint32_t rel_id,
     if (out_triggered_cluster_key) *out_triggered_cluster_key = sig;
 
     auto sub_cands = synthesize_subsume_candidates(cluster);
-    auto conj_cands = synthesize_conjecture_candidates(
-        cluster,
+    std::span<Term* const> eff_pob =
         !orig_pob_lits.empty() ? orig_pob_lits
-                               : std::span<Term* const>(cluster.obs.back().orig_pob_lits),
-        model_vals);
+                               : std::span<Term* const>(cluster.obs.back().orig_pob_lits);
+    auto conj_cands = synthesize_conjecture_candidates(cluster, eff_pob, model_vals);
+    auto proj_cands = synthesize_project_pobs(rel_id, eff_pob.empty() ? cube_lits : eff_pob,
+                                              model_vals, sig);
 
     std::unordered_set<std::string> seen;
     for (const auto& c : out_candidates) seen.insert(cube_lits_key(c.cube_lits));
@@ -2322,6 +3129,11 @@ void ChcGlobalGuide::observe_cluster_impl(uint32_t rel_id,
         }
     }
     for (auto& c : conj_cands) {
+        if (seen.insert(cube_lits_key(c.cube_lits)).second) {
+            out_candidates.push_back(std::move(c));
+        }
+    }
+    for (auto& c : proj_cands) {
         if (seen.insert(cube_lits_key(c.cube_lits)).second) {
             out_candidates.push_back(std::move(c));
         }
@@ -2377,6 +3189,75 @@ std::vector<Term*> ChcGlobalGuide::refine_against_init(uint32_t rel_id,
         if (!s || existing.count(s) || !seen.insert(s).second) return;
         seps.push_back(s);
     };
+
+    // 0. Boundary-tightening for multi-variable linear inequalities/disequalities in `cand_lits`:
+    //    If `cand_lits` has `lhs <= rhs` and `init_vals` sits on or inside `lhs(init) <= rhs`
+    //    (e.g. `p_0 - p_1 <= -200` with `init=(0, 200)`), emit `lhs <= lhs(init) - 1` (Int) or
+    //    `lhs < lhs(init)` (Real), which immediately yields globally self-inductive bounds!
+    {
+        std::unordered_map<Term*, Rational, TermPtrHash, TermPtrEq> init_rat, bad_rat;
+        for (size_t i = 0; i < params.size(); ++i) {
+            Rational r;
+            if (init_vals[i] && extract_rational_const(init_vals[i], r) && !rational_too_large(r)) {
+                init_rat[params[i]] = r;
+            }
+            if (i < bad_model_vals.size() && bad_model_vals[i] &&
+                extract_rational_const(bad_model_vals[i], r) && !rational_too_large(r)) {
+                bad_rat[params[i]] = r;
+            }
+        }
+        auto eval_aff_map = [](const SMTAffineTerm& aff,
+                               const std::unordered_map<Term*, Rational, TermPtrHash, TermPtrEq>& mp,
+                               Rational& out) -> bool {
+            out = aff.constant();
+            for (const auto& se : aff.summands()) {
+                auto it = mp.find(se.key);
+                if (it == mp.end()) return false;
+                out = out.add(se.value.mul(it->second));
+                if (rational_too_large(out)) return false;
+            }
+            return true;
+        };
+        std::vector<NormAtom> cnas;
+        if (decompose_cube_atoms(cand_lits, cnas)) {
+            for (const NormAtom& na : cnas) {
+                if (seps.size() >= 3) break;
+                if (!na.is_linear() || na.lhs.num_summands() < 2) continue;
+                Rational vi;
+                if (!eval_aff_map(na.lhs, init_rat, vi)) continue;
+                Rational vb;
+                bool has_vb = eval_aff_map(na.lhs, bad_rat, vb);
+                if (na.kind == GuideAtomKind::LinLeq || na.kind == GuideAtomKind::LinLt) {
+                    if (vi <= na.rhs && (!has_vb || vb < vi || vi == na.rhs)) {
+                        NormAtom tight = na;
+                        if (na.is_int) {
+                            tight.kind = GuideAtomKind::LinLeq;
+                            tight.rhs = floor_rational_exact(vi).sub(Rational::one());
+                        } else {
+                            tight.kind = GuideAtomKind::LinLt;
+                            tight.rhs = vi;
+                        }
+                        if (!rational_too_large(tight.rhs)) {
+                            if (Term* t = norm_atom_to_term(th_, tight)) add_sep(t);
+                        }
+                    }
+                } else if (na.kind == GuideAtomKind::LinNeq && has_vb && vb != vi) {
+                    NormAtom side;
+                    SMTAffineTerm aff = na.lhs;
+                    if (vb < vi) {
+                        aff.set_constant(vi.negate());
+                    } else {
+                        aff.negate();
+                        aff.set_constant(vi);
+                    }
+                    GuideAtomKind lk = na.is_int ? GuideAtomKind::LinLeq : GuideAtomKind::LinLt;
+                    if (normalize_linear_atom(std::move(aff), lk, na.is_int, true, side)) {
+                        if (Term* t = norm_atom_to_term(th_, side)) add_sep(t);
+                    }
+                }
+            }
+        }
+    }
 
     // 1. Prefer extracted transition phase guards that are FALSE at `init_vals` and TRUE at `bad_model_vals`!
     for (Term* g : rel_info_[rel_id].phase_guards) {

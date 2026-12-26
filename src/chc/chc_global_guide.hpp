@@ -238,6 +238,16 @@ public:
         std::span<Term* const> orig_pob_lits,
         std::span<Term* const> model_vals) const;
 
+    // GSpacer `Project` rule: given a triggering cube `cube_lits` (from a cluster or a
+    // Trans-SAT conjecture) with concrete `model_vals` and optional `cluster_key`, use
+    // MBP variable projection and phase-guard scoping to synthesize generalized Global POBs
+    // that leap across loop phases instead of stepping one iteration at a time.
+    std::vector<GuidanceCandidate> synthesize_project_pobs(
+        uint32_t rel_id,
+        std::span<Term* const> cube_lits,
+        std::span<Term* const> model_vals,
+        const std::string& cluster_key = "") const;
+
     // Direct helper for coefficient-drifting SupportClusters.
     std::vector<GuidanceCandidate> synthesize_support_candidates(
         const SupportCluster& scluster) const;

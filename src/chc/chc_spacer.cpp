@@ -11,6 +11,7 @@
 #include "model/mbp/mbp.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <queue>
@@ -23,13 +24,16 @@ namespace {
 
 struct Pob {
     uint32_t id = 0;
+    uint32_t parent_id = UINT32_MAX;
     uint32_t rel_id = 0;
     uint32_t level = 0;
     uint32_t depth = 0;
     Term* cube = nullptr; // Over prob.rels[rel_id].canonical_params
     bool closed = false;
-    bool is_conjecture = false;    // May-POB from Global Guidance (never triggers query UNSAT)
-    std::vector<Term*> model_vals; // Optional concrete model values over canonical_params
+    bool is_conjecture = false;        // May-POB from Global Guidance (never triggers query UNSAT)
+    uint8_t conj_gen = 0;              // Conjecture nesting generation (0 = real POB)
+    uint64_t last_must_rf_epoch = UINT64_MAX;
+    std::vector<Term*> model_vals;     // Optional concrete model values over canonical_params
 };
 
 struct PobCmp {
@@ -309,15 +313,429 @@ void model_resolve_ites(Theory& th,
     }
 }
 
+// Fast memoizing + local Bool/DT/equality wrapper over an active model EvalFn.
+// Uses a non-cyclic shared state so ASan/LSan sees zero reference-cycle leaks.
+struct CachedEvalState {
+    Theory& th;
+    mbp::EvalFn base_eval;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> cache;
+
+    CachedEvalState(Theory& t, mbp::EvalFn be) : th(t), base_eval(std::move(be)) {
+        cache.reserve(64);
+    }
+
+    Term* eval(Term* raw) {
+        if (!raw) return nullptr;
+        Term* t = strip_annotations(raw);
+        if (!t) return nullptr;
+        if (t == th.true_term() || t == th.false_term() || t->is_constant()) return t;
+        if (auto it = cache.find(t); it != cache.end()) return it->second;
+
+        Term* res = nullptr;
+        if (t->is_application()) {
+            auto* app = t->as_app();
+            FunctionSymbol* fn = app->function();
+            std::string_view nm = fn->name();
+            auto ps = app->parameters();
+            if (nm == smtlib::NOT && ps.size() == 1) {
+                Term* v = eval(ps[0]);
+                if (v == th.true_term()) res = th.false_term();
+                else if (v == th.false_term()) res = th.true_term();
+            } else if (nm == smtlib::AND && !ps.empty()) {
+                bool all_t = true;
+                for (Term* p : ps) {
+                    Term* v = eval(p);
+                    if (v == th.false_term()) { res = th.false_term(); all_t = false; break; }
+                    if (v != th.true_term()) all_t = false;
+                }
+                if (!res && all_t) res = th.true_term();
+            } else if (nm == smtlib::OR && !ps.empty()) {
+                bool all_f = true;
+                for (Term* p : ps) {
+                    Term* v = eval(p);
+                    if (v == th.true_term()) { res = th.true_term(); all_f = false; break; }
+                    if (v != th.false_term()) all_f = false;
+                }
+                if (!res && all_f) res = th.false_term();
+            } else if (nm == smtlib::ITE && ps.size() == 3) {
+                Term* cv = eval(ps[0]);
+                if (cv == th.true_term()) res = eval(ps[1]);
+                else if (cv == th.false_term()) res = eval(ps[2]);
+            } else if (fn->is_tester() && ps.size() == 1 && !fn->indices().empty()) {
+                Term* av = eval(ps[0]);
+                if (av && av->is_application() && av->as_app()->function()->is_constructor()) {
+                    res = (av->as_app()->function()->name() == fn->indices()[0])
+                              ? th.true_term()
+                              : th.false_term();
+                }
+            } else if (fn->is_selector() && ps.size() == 1) {
+                Term* av = eval(ps[0]);
+                if (av && av->is_application() && av->as_app()->function()->is_constructor()) {
+                    Sort* ds = av->sort()->real_sort();
+                    const auto& ctors = ds->symbol()->dt_constructors();
+                    for (const auto& ci : ctors) {
+                        if (ci.name != av->as_app()->function()->name()) continue;
+                        for (size_t si = 0; si < ci.selectors.size() && si < av->as_app()->num_params(); ++si) {
+                            if (ci.selectors[si] == nm) {
+                                res = av->as_app()->param(si);
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            } else if (nm == smtlib::EQUALS && ps.size() == 2) {
+                Term* a = eval(ps[0]);
+                Term* b = eval(ps[1]);
+                if (a && b) {
+                    if (a == b) {
+                        res = th.true_term();
+                    } else if (a->sort()->is_bool_sort() &&
+                               (a == th.true_term() || a == th.false_term()) &&
+                               (b == th.true_term() || b == th.false_term())) {
+                        res = th.false_term();
+                    } else if (a->sort()->is_numeric_sort()) {
+                        Rational ra, rb;
+                        if (term_to_rational(a, ra) && term_to_rational(b, rb)) {
+                            res = (ra == rb) ? th.true_term() : th.false_term();
+                        }
+                    } else if (a->sort()->real_sort()->is_datatype_sort() &&
+                               a->is_application() && a->as_app()->function()->is_constructor() &&
+                               b->is_application() && b->as_app()->function()->is_constructor()) {
+                        if (a->as_app()->function()->name() != b->as_app()->function()->name()) {
+                            res = th.false_term();
+                        }
+                    }
+                }
+            }
+        }
+        if (!res) res = base_eval(t);
+        cache[t] = res;
+        return res;
+    }
+};
+
+mbp::EvalFn make_cached_eval(Theory& th, const mbp::EvalFn& base_eval) {
+    auto state = std::make_shared<CachedEvalState>(th, base_eval);
+    return [state](Term* t) -> Term* { return state->eval(t); };
+}
+
+// Canonicalize nested affine sums inside a cube literal (e.g., `(+ 1 (+ 1 (+ 1 x)))` -> `(+ 3 x)`
+// and `(mod (+ 2 x) 2)` -> `(mod x 2)`) so backward unrolling keeps O(1) AST depth and clean keys!
+Term* fold_cube_literal_arith(Theory& th, Term* raw) {
+    if (!raw) return raw;
+    // Fast path: rewrite `(mod aff m)` / `((_ divisible m) aff)` arguments by reducing coeffs & const mod m.
+    Term* t = strip_annotations(raw);
+    if (!t) return raw;
+    bool neg = false;
+    while (t && t->is_application() && t->as_app()->function()->name() == smtlib::NOT &&
+           t->as_app()->num_params() == 1) {
+        neg = !neg;
+        t = strip_annotations(t->as_app()->param(0));
+    }
+    if (!t || !t->is_application()) return raw;
+    auto* app = t->as_app();
+    std::string_view nm = app->function()->name();
+    auto ps = app->parameters();
+
+    auto rebuild_mod_expr = [&](Term* expr, const BigInt& mod_k) -> Term* {
+        if (!expr || !expr->sort()->is_int_sort() || mod_k < BigInt(2) || mod_k > BigInt(64)) {
+            return nullptr;
+        }
+        SMTAffineTerm aff = SMTAffineTerm::from_term(expr);
+        if (!aff.constant().is_integral()) return nullptr;
+        SMTAffineTerm red;
+        for (const auto& se : aff.summands()) {
+            if (!se.key || !se.key->is_variable() || !se.value.is_integral()) return nullptr;
+            BigInt c = BigInt::smt_mod(se.value.numerator(), mod_k);
+            if (!c.is_zero()) red.add(Rational::value_of(c), se.key);
+        }
+        BigInt c0 = BigInt::smt_mod(aff.constant().numerator(), mod_k);
+        if (!c0.is_zero()) red.set_constant(Rational::value_of(c0));
+        return red.to_term(th, th.int_sort());
+    };
+
+    if (nm == smtlib::DIVISIBLE && ps.size() == 1 && app->function()->indices().size() == 1) {
+        std::string_view idx_sv = app->function()->indices()[0];
+        bool all_dig = !idx_sv.empty() && idx_sv.size() <= 4;
+        for (char ch : idx_sv) {
+            if (ch < '0' || ch > '9') { all_dig = false; break; }
+        }
+        if (all_dig) {
+            BigInt mk(idx_sv);
+            if (Term* re = rebuild_mod_expr(ps[0], mk); re && re != ps[0]) {
+                Term* nt = th.term(app->function(), re);
+                return simplify_chc_term(th, neg ? th.mk_not(nt) : nt);
+            }
+        }
+        return raw;
+    }
+
+    if ((nm == smtlib::EQUALS || nm == smtlib::DISTINCT) && ps.size() == 2 &&
+        ps[0]->sort()->is_int_sort() && ps[1]->sort()->is_int_sort()) {
+        for (int side = 0; side < 2; ++side) {
+            Term* ms = ps[side];
+            Term* os = ps[1 - side];
+            Rational rem_r, mod_r;
+            if (ms->is_application() && ms->as_app()->function()->name() == smtlib::MOD &&
+                ms->as_app()->num_params() == 2 &&
+                term_to_rational(os, rem_r) && rem_r.is_integral() &&
+                term_to_rational(ms->as_app()->param(1), mod_r) && mod_r.is_integral() &&
+                mod_r.numerator() >= BigInt(2) && mod_r.numerator() <= BigInt(64)) {
+                BigInt mk = mod_r.numerator();
+                SMTAffineTerm aff = SMTAffineTerm::from_term(ms->as_app()->param(0));
+                if (aff.constant().is_integral()) {
+                    SMTAffineTerm red;
+                    bool ok = true;
+                    for (const auto& se : aff.summands()) {
+                        if (!se.key || !se.key->is_variable() || !se.value.is_integral()) { ok = false; break; }
+                        BigInt c = BigInt::smt_mod(se.value.numerator(), mk);
+                        if (!c.is_zero()) red.add(Rational::value_of(c), se.key);
+                    }
+                    if (ok && !red.summands().empty()) {
+                        BigInt eff_rem = BigInt::smt_mod(rem_r.numerator() - aff.constant().numerator(), mk);
+                        Term* red_t = red.to_term(th, th.int_sort());
+                        Sort* i2[2] = {th.int_sort(), th.int_sort()};
+                        Term* mod_t = th.term(th.get_function(smtlib::MOD, i2), red_t,
+                                              th.constant(Rational::value_of(mk), th.int_sort()));
+                        Term* eq_t = th.mk_eq(mod_t, th.constant(Rational::value_of(eff_rem), th.int_sort()));
+                        bool is_eq = (nm == smtlib::EQUALS) ? !neg : neg;
+                        return simplify_chc_term(th, is_eq ? eq_t : th.mk_not(eq_t));
+                    }
+                }
+            }
+        }
+    }
+
+    // Only fold deeply nested affine chains (e.g. `(+ 1 (+ 1 ... (+ 1 x)))` with dag >= 36)
+    // so normal clause-shaped atoms preserve exact SAT-literal sharing in RelSolver!
+    if (dag_size(raw) >= 36) {
+        std::vector<NormAtom> nas;
+        Term* one[1] = {raw};
+        if (decompose_cube_atoms(one, nas) && nas.size() == 1 && nas[0].is_linear()) {
+            if (Term* nt = norm_atom_to_term(th, nas[0]); nt && dag_size(nt) * 2 < dag_size(raw)) {
+                return nt;
+            }
+        }
+    }
+    return raw;
+}
+
+// Compute selector nesting depth of a term (0 for plain variables).
+uint32_t dt_selector_depth(const Term* t) {
+    uint32_t d = 0;
+    while (t && t->is_application() && t->as_app()->function()->is_selector() &&
+           t->as_app()->num_params() == 1) {
+        ++d;
+        t = strip_annotations(t->as_app()->param(0));
+    }
+    return d;
+}
+
+// Match `(= lhs (C a_1 ... a_k))` or `(= (C a_1 ... a_k) lhs)` where `C` is a DT constructor
+// with `k >= 1` arguments and `lhs` is a non-constructor DT term of shallow selector depth.
+bool match_dt_ctor_eq(Term* lit, Term*& out_lhs, ApplicationTerm*& out_ctor_app) {
+    if (!lit) return false;
+    Term* t = strip_annotations(lit);
+    if (!t || !t->is_application() || t->as_app()->function()->name() != smtlib::EQUALS ||
+        t->as_app()->num_params() != 2) {
+        return false;
+    }
+    Term* a = strip_annotations(t->as_app()->param(0));
+    Term* b = strip_annotations(t->as_app()->param(1));
+    if (!a || !b || !a->sort()->real_sort()->is_datatype_sort()) return false;
+    auto is_pos_ctor = [](Term* x) -> bool {
+        return x && x->is_application() && x->as_app()->function()->is_constructor() &&
+               x->as_app()->num_params() >= 1;
+    };
+    auto is_any_ctor = [](Term* x) -> bool {
+        return x && x->is_application() && x->as_app()->function()->is_constructor();
+    };
+    if (!is_any_ctor(a) && is_pos_ctor(b) && dt_selector_depth(a) <= 2) {
+        out_lhs = a;
+        out_ctor_app = b->as_app();
+        return true;
+    }
+    if (!is_any_ctor(b) && is_pos_ctor(a) && dt_selector_depth(b) <= 2) {
+        out_lhs = b;
+        out_ctor_app = a->as_app();
+        return true;
+    }
+    return false;
+}
+
+// Fast ground evaluation of a term under `params -> vals` (used for fast ReachFact filtering).
+// Returns nullptr if indeterminate (e.g. selector on mismatched constructor or exotic theory op).
+Term* eval_term_at_ground(Theory& th,
+                          Term* raw,
+                          const std::unordered_map<TermVariable*, Term*>& sub,
+                          std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& memo) {
+    if (!raw) return nullptr;
+    Term* t = strip_annotations(raw);
+    if (!t) return nullptr;
+    if (t == th.true_term() || t == th.false_term() || t->is_constant()) return t;
+    if (auto it = memo.find(t); it != memo.end()) return it->second;
+
+    Term* res = nullptr;
+    if (t->is_variable()) {
+        if (auto it = sub.find(t->as_var()); it != sub.end()) res = it->second;
+    } else if (t->is_application()) {
+        auto* app = t->as_app();
+        FunctionSymbol* fn = app->function();
+        std::string_view nm = fn->name();
+        auto ps = app->parameters();
+        if (nm == smtlib::NOT && ps.size() == 1) {
+            Term* v = eval_term_at_ground(th, ps[0], sub, memo);
+            if (v == th.true_term()) res = th.false_term();
+            else if (v == th.false_term()) res = th.true_term();
+        } else if (nm == smtlib::AND && !ps.empty()) {
+            bool all_t = true;
+            for (Term* p : ps) {
+                Term* v = eval_term_at_ground(th, p, sub, memo);
+                if (v == th.false_term()) { res = th.false_term(); all_t = false; break; }
+                if (v != th.true_term()) all_t = false;
+            }
+            if (!res && all_t) res = th.true_term();
+        } else if (nm == smtlib::OR && !ps.empty()) {
+            bool all_f = true;
+            for (Term* p : ps) {
+                Term* v = eval_term_at_ground(th, p, sub, memo);
+                if (v == th.true_term()) { res = th.true_term(); all_f = false; break; }
+                if (v != th.false_term()) all_f = false;
+            }
+            if (!res && all_f) res = th.false_term();
+        } else if (nm == smtlib::ITE && ps.size() == 3) {
+            Term* cv = eval_term_at_ground(th, ps[0], sub, memo);
+            if (cv == th.true_term()) res = eval_term_at_ground(th, ps[1], sub, memo);
+            else if (cv == th.false_term()) res = eval_term_at_ground(th, ps[2], sub, memo);
+        } else if (fn->is_tester() && ps.size() == 1 && !fn->indices().empty()) {
+            Term* av = eval_term_at_ground(th, ps[0], sub, memo);
+            if (av && av->is_application() && av->as_app()->function()->is_constructor()) {
+                res = (av->as_app()->function()->name() == fn->indices()[0])
+                          ? th.true_term()
+                          : th.false_term();
+            }
+        } else if (fn->is_selector() && ps.size() == 1) {
+            Term* av = eval_term_at_ground(th, ps[0], sub, memo);
+            if (av && av->is_application() && av->as_app()->function()->is_constructor()) {
+                Sort* ds = av->sort()->real_sort();
+                for (const auto& ci : ds->symbol()->dt_constructors()) {
+                    if (ci.name != av->as_app()->function()->name()) continue;
+                    for (size_t si = 0; si < ci.selectors.size() && si < av->as_app()->num_params(); ++si) {
+                        if (ci.selectors[si] == nm) {
+                            res = av->as_app()->param(si);
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        } else if (fn->is_constructor()) {
+            bool ch = false;
+            std::vector<Term*> nps;
+            nps.reserve(ps.size());
+            bool ok = true;
+            for (Term* p : ps) {
+                Term* np = eval_term_at_ground(th, p, sub, memo);
+                if (!np) { ok = false; break; }
+                if (np != p) ch = true;
+                nps.push_back(np);
+            }
+            if (ok) res = ch ? th.term(fn, nps) : t;
+        } else if ((nm == smtlib::PLUS || nm == smtlib::MINUS || nm == smtlib::MUL) && !ps.empty() &&
+                   t->sort()->is_numeric_sort()) {
+            std::vector<Rational> vals;
+            vals.reserve(ps.size());
+            bool ok = true;
+            for (Term* p : ps) {
+                Term* v = eval_term_at_ground(th, p, sub, memo);
+                Rational r;
+                if (!v || !term_to_rational(v, r)) { ok = false; break; }
+                vals.push_back(std::move(r));
+            }
+            if (ok) {
+                Rational acc = vals[0];
+                if (nm == smtlib::PLUS) {
+                    for (size_t i = 1; i < vals.size(); ++i) acc = acc.add(vals[i]);
+                } else if (nm == smtlib::MINUS) {
+                    if (vals.size() == 1) acc = acc.negate();
+                    else for (size_t i = 1; i < vals.size(); ++i) acc = acc.sub(vals[i]);
+                } else {
+                    for (size_t i = 1; i < vals.size(); ++i) acc = acc.mul(vals[i]);
+                }
+                res = th.constant(acc, t->sort()->real_sort());
+            }
+        } else if ((nm == smtlib::LEQ || nm == smtlib::LT || nm == smtlib::GEQ || nm == smtlib::GT) &&
+                   ps.size() == 2 && ps[0]->sort()->is_numeric_sort()) {
+            Term* a = eval_term_at_ground(th, ps[0], sub, memo);
+            Term* b = eval_term_at_ground(th, ps[1], sub, memo);
+            Rational ra, rb;
+            if (a && b && term_to_rational(a, ra) && term_to_rational(b, rb)) {
+                bool ok = false;
+                if (nm == smtlib::LEQ) ok = (ra <= rb);
+                else if (nm == smtlib::LT) ok = (ra < rb);
+                else if (nm == smtlib::GEQ) ok = (ra >= rb);
+                else ok = (ra > rb);
+                res = ok ? th.true_term() : th.false_term();
+            }
+        } else if (nm == smtlib::EQUALS && ps.size() == 2) {
+            Term* a = eval_term_at_ground(th, ps[0], sub, memo);
+            Term* b = eval_term_at_ground(th, ps[1], sub, memo);
+            if (a && b) {
+                if (a == b) {
+                    res = th.true_term();
+                } else if (a->sort()->is_numeric_sort()) {
+                    Rational ra, rb;
+                    if (term_to_rational(a, ra) && term_to_rational(b, rb)) {
+                        res = (ra == rb) ? th.true_term() : th.false_term();
+                    }
+                } else if (a->sort()->is_bool_sort() &&
+                           (a == th.true_term() || a == th.false_term()) &&
+                           (b == th.true_term() || b == th.false_term())) {
+                    res = th.false_term();
+                } else if (a->sort()->real_sort()->is_datatype_sort() &&
+                           a->is_application() && a->as_app()->function()->is_constructor() &&
+                           b->is_application() && b->as_app()->function()->is_constructor()) {
+                    if (a->as_app()->function()->name() != b->as_app()->function()->name()) {
+                        res = th.false_term();
+                    } else {
+                        bool eq_all = true;
+                        for (size_t k = 0; k < a->as_app()->num_params() && k < b->as_app()->num_params(); ++k) {
+                            Term* ce = eval_term_at_ground(th, th.mk_eq(a->as_app()->param(k), b->as_app()->param(k)), sub, memo);
+                            if (ce == th.false_term()) { res = th.false_term(); eq_all = false; break; }
+                            if (ce != th.true_term()) { eq_all = false; break; }
+                        }
+                        if (!res && eq_all) res = th.true_term();
+                    }
+                }
+            }
+        }
+    }
+    memo[t] = res;
+    return res;
+}
+
+bool find_dt_ctor_idx(SortSymbol* dsym, std::string_view ctor_name, size_t& out_ci) {
+    const auto& ctors = dsym->dt_constructors();
+    for (size_t ci = 0; ci < ctors.size(); ++ci) {
+        if (ctors[ci].name == ctor_name) {
+            out_ci = ci;
+            return true;
+        }
+    }
+    return false;
+}
+
 // Project a SAT model of `formulas` onto `keep_params` (eliminating `elim_vars`) using
 // Helix's multi-theory MBP (DT <-> Array -> BV -> LRA/LIA + Bool) with clean EUF-safe
 // fallback for uninterpreted / unprojected vars.
 Term* project_cube_mbp(Theory& th,
-                       const mbp::EvalFn& eval_fn,
+                       const mbp::EvalFn& raw_eval_fn,
                        const std::vector<Term*>& formulas,
                        const std::vector<TermVariable*>& keep_params,
                        const std::vector<TermVariable*>& elim_vars,
                        bool use_mbp) {
+    mbp::EvalFn eval_fn = make_cached_eval(th, raw_eval_fn);
     std::unordered_set<TermVariable*> keep_set(keep_params.begin(), keep_params.end());
     std::vector<Term*> elim_terms;
     elim_terms.reserve(elim_vars.size());
@@ -370,6 +788,15 @@ Term* project_cube_mbp(Theory& th,
                                     if (*cv) continue;
                                     has_closed_false = true;
                                     break;
+                                }
+                                // Soundness guard: every projected literal must hold in M!
+                                if (eval_fn(pl) == th.false_term()) {
+                                    has_closed_false = true;
+                                    break;
+                                }
+                                Term* folded = fold_cube_literal_arith(th, pl);
+                                if (folded && folded != pl && eval_fn(folded) != th.false_term()) {
+                                    pl = folded;
                                 }
                                 kept_lits.push_back(pl);
                             }
@@ -461,8 +888,10 @@ Term* project_cube_mbp(Theory& th,
     return simplify_chc_term(th, mk_conj(th, eqs));
 }
 
-// Refine `pred_cube` (true under `eval_fn`) so it excludes every already-discovered ReachFact
-// of `rel_id` using general half-space separators (guaranteeing strict progress on nonlinear clauses).
+// Fast, general ReachFact separator: refines `pred_cube` (true under `eval_fn`) to exclude
+// every already-discovered ReachFact of `rel_id` using maximally general Bool / Int-Real
+// half-space / Datatype constructor tester & nested selector separators (avoiding O(N^2)
+// AST simplification and concrete disequality blowup on nonlinear DT/LIA clauses!).
 Term* separate_from_reach_facts(Theory& th,
                                 const ChcProblem& prob,
                                 const ChcPropSolver& prop,
@@ -475,76 +904,303 @@ Term* separate_from_reach_facts(Theory& th,
     if (params.empty()) return pred_cube;
 
     std::vector<Term*> model_vals(params.size(), nullptr);
+    std::vector<bool> model_has_rat(params.size(), false);
+    std::vector<Rational> model_rats(params.size(), Rational::zero());
     for (size_t i = 0; i < params.size(); ++i) {
         model_vals[i] = eval_fn(params[i]);
+        if (model_vals[i] && params[i]->sort()->real_sort()->is_numeric_sort()) {
+            model_has_rat[i] = term_to_rational(model_vals[i], model_rats[i]);
+        }
     }
 
     const auto& all_rf = prop.all_reach_facts();
-    std::vector<Term*> extra_lits;
-    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_extra;
-
-    for (uint32_t rid : rids) {
-        const ReachFact& rf = all_rf[rid];
-        if (rf.concrete_args.size() != params.size()) continue;
-
-        // Check if rf satisfies pred_cube /\ extra_lits
+    auto eval_lit_on_rf = [&](Term* lit, const ReachFact& rf) -> Term* {
         std::unordered_map<TermVariable*, Term*> sub;
         sub.reserve(params.size() * 2 + 1);
         for (size_t i = 0; i < params.size(); ++i) sub[params[i]] = rf.concrete_args[i];
+        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> memo;
+        Term* ev = eval_term_at_ground(th, lit, sub, memo);
+        if (ev == th.true_term() || ev == th.false_term()) return ev;
+        return simplify_chc_term(th, substitute_term(th, lit, sub));
+    };
 
-        Term* ev_base = simplify_chc_term(th, substitute_term(th, pred_cube, sub));
-        if (ev_base == th.false_term()) continue;
-        bool already_excluded = false;
-        for (Term* ex : extra_lits) {
-            if (simplify_chc_term(th, substitute_term(th, ex, sub)) == th.false_term()) {
-                already_excluded = true;
-                break;
-            }
+    // 1. Filter down to only ReachFacts that currently satisfy `pred_cube`.
+    std::vector<uint32_t> surviving;
+    surviving.reserve(std::min<size_t>(rids.size(), 64));
+    for (uint32_t rid : rids) {
+        const ReachFact& rf = all_rf[rid];
+        if (rf.concrete_args.size() != params.size()) continue;
+        if (eval_lit_on_rf(pred_cube, rf) != th.false_term()) {
+            surviving.push_back(rid);
         }
-        if (already_excluded) continue;
+    }
+    if (surviving.empty()) return pred_cube;
 
-        // Find a parameter where model value differs from rf and emit a general separator!
-        Term* sep = nullptr;
+    std::vector<Term*> extra_lits;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_extra;
+    constexpr size_t MAX_SEP_LITS = 16;
+
+    // Helper: find a nested DT selector separator (depth 1..3) between matching-constructor `mv` and `rv`.
+    auto find_dt_nested_sep = [&](Term* base_term, Term* mv, Term* rv,
+                                  std::vector<Term*>& out_seps) -> bool {
+        Term* cur_t = base_term;
+        Term* cur_m = mv;
+        Term* cur_r = rv;
+        std::vector<Term*> guards;
+        for (int depth = 0; depth < 3; ++depth) {
+            if (!cur_m || !cur_r || cur_m == cur_r) return false;
+            if (!cur_m->is_application() || !cur_m->as_app()->function()->is_constructor() ||
+                !cur_r->is_application() || !cur_r->as_app()->function()->is_constructor()) {
+                return false;
+            }
+            auto* ma = cur_m->as_app();
+            auto* ra = cur_r->as_app();
+            Sort* ds = cur_t->sort()->real_sort();
+            SortSymbol* dsym = ds->symbol();
+            if (ma->function()->name() != ra->function()->name()) {
+                FunctionSymbol* tst = th.instantiate_dt_tester(dsym, ma->function()->name(), ds);
+                guards.push_back(th.term(tst, cur_t));
+                out_seps = std::move(guards);
+                return true;
+            }
+            size_t ci = 0;
+            if (!find_dt_ctor_idx(dsym, ma->function()->name(), ci)) return false;
+            FunctionSymbol* tst = th.instantiate_dt_tester(dsym, ma->function()->name(), ds);
+            guards.push_back(th.term(tst, cur_t));
+            // Find first child argument where `ma` and `ra` differ (preferring Bool/Int/Real first!).
+            size_t diff_si = ma->num_params();
+            for (size_t si = 0; si < ma->num_params() && si < ra->num_params(); ++si) {
+                if (ma->param(si) == ra->param(si)) continue;
+                Sort* fs = ma->param(si)->sort()->real_sort();
+                if (fs->is_bool_sort() || fs->is_int_sort() || fs->is_real_sort()) {
+                    diff_si = si;
+                    break;
+                }
+                if (diff_si == ma->num_params()) diff_si = si;
+            }
+            if (diff_si >= ma->num_params()) return false;
+            FunctionSymbol* sel = th.instantiate_dt_selector(dsym, ci, diff_si, ds->args());
+            Term* next_t = th.term(sel, cur_t);
+            Term* next_m = ma->param(diff_si);
+            Term* next_r = ra->param(diff_si);
+            Sort* fs = next_t->sort()->real_sort();
+            if (fs->is_bool_sort()) {
+                guards.push_back(next_m == th.true_term() ? next_t : th.mk_not(next_t));
+                out_seps = std::move(guards);
+                return true;
+            }
+            if (fs->is_int_sort()) {
+                Rational mr, rr;
+                if (term_to_rational(next_m, mr) && term_to_rational(next_r, rr) && mr != rr) {
+                    Sort* i2[2] = {th.int_sort(), th.int_sort()};
+                    Term* hs = (mr > rr)
+                                   ? th.term(th.get_function(smtlib::GEQ, i2), next_t,
+                                             th.constant(rr.add(Rational::one()), th.int_sort()))
+                                   : th.term(th.get_function(smtlib::LEQ, i2), next_t,
+                                             th.constant(rr.sub(Rational::one()), th.int_sort()));
+                    guards.push_back(hs);
+                    out_seps = std::move(guards);
+                    return true;
+                }
+            }
+            if (fs->is_real_sort()) {
+                Rational mr, rr;
+                if (term_to_rational(next_m, mr) && term_to_rational(next_r, rr) && mr != rr) {
+                    Sort* r2[2] = {th.real_sort(), th.real_sort()};
+                    Term* hs = (mr > rr)
+                                   ? th.term(th.get_function(smtlib::GT, r2), next_t, next_r)
+                                   : th.term(th.get_function(smtlib::LT, r2), next_t, next_r);
+                    guards.push_back(hs);
+                    out_seps = std::move(guards);
+                    return true;
+                }
+            }
+            if (fs->is_datatype_sort()) {
+                cur_t = next_t;
+                cur_m = next_m;
+                cur_r = next_r;
+                continue;
+            }
+            return false;
+        }
+        return false;
+    };
+
+    auto filter_surviving = [&](const std::vector<Term*>& added) -> size_t {
+        size_t before = surviving.size();
+        std::vector<uint32_t> next_s;
+        next_s.reserve(surviving.size());
+        for (uint32_t rid : surviving) {
+            const ReachFact& rf = all_rf[rid];
+            bool excl = false;
+            for (Term* sl : added) {
+                if (eval_lit_on_rf(sl, rf) == th.false_term()) {
+                    excl = true;
+                    break;
+                }
+            }
+            if (!excl) next_s.push_back(rid);
+        }
+        surviving.swap(next_s);
+        return before - surviving.size();
+    };
+
+    while (!surviving.empty() && extra_lits.size() < MAX_SEP_LITS) {
+        std::vector<Term*> best_seps;
+        size_t best_elim = 0;
+
+        // Priority 1: Bool parameter splitting the most surviving ReachFacts.
         for (size_t i = 0; i < params.size(); ++i) {
             Term* mv = model_vals[i];
-            Term* rv = rf.concrete_args[i];
-            if (!mv || !rv || mv == rv || term_has_leaked_aux_symbol(mv)) continue;
-            Sort* rs = params[i]->sort()->real_sort();
-            if (rs->is_int_sort()) {
-                Rational mr, rr;
-                if (term_to_rational(mv, mr) && term_to_rational(rv, rr) && mr != rr) {
-                    Sort* i2[2] = {th.int_sort(), th.int_sort()};
-                    if (mr > rr) {
-                        sep = th.term(th.get_function(smtlib::GEQ, i2), params[i],
-                                      th.constant(rr.add(Rational::one()), th.int_sort()));
+            if (!mv || !params[i]->sort()->real_sort()->is_bool_sort()) continue;
+            if (mv != th.true_term() && mv != th.false_term()) continue;
+            size_t cnt = 0;
+            for (uint32_t rid : surviving) {
+                if (all_rf[rid].concrete_args[i] != mv) ++cnt;
+            }
+            if (cnt > best_elim) {
+                best_elim = cnt;
+                best_seps = {mv == th.true_term() ? static_cast<Term*>(params[i])
+                                                  : th.mk_not(params[i])};
+            }
+        }
+
+        // Priority 2: Tightest general Int/Real half-space eliminating the most surviving ReachFacts!
+        if (best_elim == 0) {
+            for (size_t i = 0; i < params.size(); ++i) {
+                if (!model_has_rat[i]) continue;
+                Sort* rs = params[i]->sort()->real_sort();
+                const Rational& mr = model_rats[i];
+                size_t below_cnt = 0, above_cnt = 0;
+                Rational max_below = Rational::zero();
+                Rational min_above = Rational::zero();
+                Term* max_below_t = nullptr;
+                Term* min_above_t = nullptr;
+                for (uint32_t rid : surviving) {
+                    Term* rv = all_rf[rid].concrete_args[i];
+                    Rational rr;
+                    if (!rv || !term_to_rational(rv, rr) || rr == mr) continue;
+                    if (rr < mr) {
+                        if (below_cnt == 0 || rr > max_below) { max_below = rr; max_below_t = rv; }
+                        ++below_cnt;
                     } else {
-                        sep = th.term(th.get_function(smtlib::LEQ, i2), params[i],
-                                      th.constant(rr.sub(Rational::one()), th.int_sort()));
+                        if (above_cnt == 0 || rr < min_above) { min_above = rr; min_above_t = rv; }
+                        ++above_cnt;
                     }
+                }
+                if (below_cnt > best_elim) {
+                    best_elim = below_cnt;
+                    if (rs->is_int_sort()) {
+                        Sort* i2[2] = {th.int_sort(), th.int_sort()};
+                        best_seps = {th.term(th.get_function(smtlib::GEQ, i2), params[i],
+                                             th.constant(max_below.add(Rational::one()), th.int_sort()))};
+                    } else {
+                        Sort* r2[2] = {th.real_sort(), th.real_sort()};
+                        best_seps = {th.term(th.get_function(smtlib::GT, r2), params[i], max_below_t)};
+                    }
+                }
+                if (above_cnt > best_elim) {
+                    best_elim = above_cnt;
+                    if (rs->is_int_sort()) {
+                        Sort* i2[2] = {th.int_sort(), th.int_sort()};
+                        best_seps = {th.term(th.get_function(smtlib::LEQ, i2), params[i],
+                                             th.constant(min_above.sub(Rational::one()), th.int_sort()))};
+                    } else {
+                        Sort* r2[2] = {th.real_sort(), th.real_sort()};
+                        best_seps = {th.term(th.get_function(smtlib::LT, r2), params[i], min_above_t)};
+                    }
+                }
+            }
+        }
+
+        // Priority 3: Datatype top-level constructor tester `((_ is C) params[i])`!
+        if (best_elim == 0) {
+            for (size_t i = 0; i < params.size(); ++i) {
+                Term* mv = model_vals[i];
+                Sort* rs = params[i]->sort()->real_sort();
+                if (!mv || !rs->is_datatype_sort() || !mv->is_application() ||
+                    !mv->as_app()->function()->is_constructor()) {
+                    continue;
+                }
+                std::string_view mctor = mv->as_app()->function()->name();
+                size_t cnt = 0;
+                for (uint32_t rid : surviving) {
+                    Term* rv = all_rf[rid].concrete_args[i];
+                    if (rv && rv->is_application() && rv->as_app()->function()->is_constructor() &&
+                        rv->as_app()->function()->name() != mctor) {
+                        ++cnt;
+                    }
+                }
+                if (cnt > best_elim) {
+                    best_elim = cnt;
+                    FunctionSymbol* tst = th.instantiate_dt_tester(rs->symbol(), mctor, rs);
+                    best_seps = {th.term(tst, params[i])};
+                }
+            }
+        }
+
+        // Priority 4: Datatype nested selector path (tester or Int/Real/Bool sub-field bound)!
+        if (best_elim == 0) {
+            const ReachFact& rf0 = all_rf[surviving[0]];
+            for (size_t i = 0; i < params.size(); ++i) {
+                Term* mv = model_vals[i];
+                Term* rv = rf0.concrete_args[i];
+                if (!mv || !rv || mv == rv || !params[i]->sort()->real_sort()->is_datatype_sort()) {
+                    continue;
+                }
+                std::vector<Term*> nseps;
+                if (find_dt_nested_sep(params[i], mv, rv, nseps) && !nseps.empty()) {
+                    best_seps = std::move(nseps);
+                    best_elim = 1;
                     break;
                 }
-            } else if (rs->is_real_sort()) {
-                Rational mr, rr;
-                if (term_to_rational(mv, mr) && term_to_rational(rv, rr) && mr != rr) {
-                    Sort* r2[2] = {th.real_sort(), th.real_sort()};
-                    if (mr > rr) {
-                        sep = th.term(th.get_function(smtlib::GT, r2), params[i], rv);
-                    } else {
-                        sep = th.term(th.get_function(smtlib::LT, r2), params[i], rv);
-                    }
-                    break;
+            }
+        }
+
+        // Priority 5: Direct disequality fallback on first differing parameter.
+        if (best_elim == 0) {
+            const ReachFact& rf0 = all_rf[surviving[0]];
+            for (size_t i = 0; i < params.size(); ++i) {
+                Term* mv = model_vals[i];
+                Term* rv = rf0.concrete_args[i];
+                if (!mv || !rv || mv == rv || term_has_leaked_aux_symbol(mv) ||
+                    term_has_leaked_aux_symbol(rv)) {
+                    continue;
                 }
-            } else if (rs->is_bool_sort()) {
-                sep = (mv == th.true_term()) ? static_cast<Term*>(params[i])
-                                             : th.mk_not(params[i]);
-                break;
-            } else if (!term_has_leaked_aux_symbol(rv)) {
-                sep = th.mk_not(th.mk_eq(params[i], rv));
+                best_seps = {th.mk_not(th.mk_eq(params[i], rv))};
+                best_elim = 1;
                 break;
             }
         }
-        if (sep && seen_extra.insert(sep).second) {
-            extra_lits.push_back(sep);
+
+        if (best_seps.empty()) break;
+        std::vector<Term*> newly_added;
+        for (Term* sl : best_seps) {
+            Term* simp_sl = simplify_chc_term(th, sl);
+            if (simp_sl && simp_sl != th.true_term() && seen_extra.insert(simp_sl).second) {
+                extra_lits.push_back(simp_sl);
+                newly_added.push_back(simp_sl);
+            }
+        }
+        if (newly_added.empty() || filter_surviving(newly_added) == 0) break;
+    }
+
+    // If many surviving ReachFacts remain after MAX_SEP_LITS (e.g. exotic Array/UF values),
+    // pin 1-2 differing parameters to their exact model value to guarantee strict progress cleanly.
+    if (!surviving.empty()) {
+        const ReachFact& rf0 = all_rf[surviving[0]];
+        for (size_t i = 0; i < params.size() && !surviving.empty(); ++i) {
+            Term* mv = model_vals[i];
+            Term* rv = rf0.concrete_args[i];
+            if (!mv || !rv || mv == rv || !mv->free_vars().empty() ||
+                term_has_leaked_aux_symbol(mv)) {
+                continue;
+            }
+            Term* eq = simplify_chc_term(th, th.mk_eq(params[i], mv));
+            if (eq && eq != th.true_term() && seen_extra.insert(eq).second) {
+                extra_lits.push_back(eq);
+                filter_surviving({eq});
+            }
         }
     }
 
@@ -625,7 +1281,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
 
     // Per-relation sliding history for constant-drift widening (ablation fallback).
     std::vector<std::unordered_map<std::string, DriftBucket>> drift_buckets(num_rels);
-    // Global Guidance engine (LemmaCluster, ConvexClosure, Subsume, Conjecture).
+    // Global Guidance engine (LemmaCluster, ConvexClosure, Subsume, Conjecture, Project).
     const bool gg_enabled =
         cfg.use_global_guidance && (prob.has_ints() || prob.has_reals()) && !prob.has_bv();
     const bool prob_is_linear = prob.is_linear();
@@ -635,11 +1291,115 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
     ChcGlobalGuide guide(prob, gg_cfg);
     uint32_t gg_may_pobs_spawned = 0;
     uint32_t gg_verifications = 0;
-    const uint32_t gg_max_verifications = 256u;
+    uint64_t gg_clause_checks = 0;
+    int64_t gg_elapsed_us = 0;
+    uint32_t gg_lemmas_absorbed = 0;
     uint32_t init_inf_checks = 0;
+
+    // Precompute per-relation structural complexity & body-relation metadata once.
+    std::vector<size_t> rel_max_clause_dag(num_rels, 0);
+    std::vector<size_t> rel_total_clause_dag(num_rels, 0);
+    std::vector<bool> rel_has_body_clause(num_rels, false);
+    std::vector<std::vector<uint32_t>> rel_nonfact_clauses(num_rels);
+    std::vector<std::vector<uint32_t>> rel_body_rels_uniq(num_rels);
+    size_t max_problem_rel_dag = 0;
+    size_t max_problem_arity = 0;
+    for (uint32_t r = 0; r < num_rels; ++r) {
+        std::unordered_set<uint32_t> brels;
+        max_problem_arity = std::max<size_t>(max_problem_arity, prob.rels[r].arity());
+        for (uint32_t ci : prop.head_clauses(r)) {
+            const HornClause& c = prob.clauses[ci];
+            size_t d = c.constraint ? dag_size(c.constraint) : 1u;
+            rel_max_clause_dag[r] = std::max(rel_max_clause_dag[r], d);
+            rel_total_clause_dag[r] += d;
+            if (!c.body.empty()) {
+                rel_has_body_clause[r] = true;
+                rel_nonfact_clauses[r].push_back(ci);
+                for (const RelApp& b : c.body) brels.insert(b.rel_id);
+            }
+        }
+        max_problem_rel_dag = std::max(max_problem_rel_dag, rel_total_clause_dag[r]);
+        rel_body_rels_uniq[r].assign(brels.begin(), brels.end());
+    }
+    const bool compact_linear =
+        prob_is_linear && max_problem_rel_dag <= 150 && max_problem_arity <= 8;
+
+    auto can_fire_nonfact_must = [&](uint32_t r) -> bool {
+        for (uint32_t ci : rel_nonfact_clauses[r]) {
+            const HornClause& c = prob.clauses[ci];
+            bool ok = true;
+            for (const RelApp& b : c.body) {
+                if (prop.reach_facts_for(b.rel_id).empty()) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
+        }
+        return false;
+    };
+
+    auto rel_body_rf_epoch = [&](uint32_t r) -> uint64_t {
+        uint64_t sum = 0;
+        for (uint32_t br : rel_body_rels_uniq[r]) {
+            sum += static_cast<uint64_t>(prop.reach_facts_for(br).size());
+        }
+        return sum;
+    };
+
+    // Tier classification for budgeted Global Guidance (lifts hard head_clauses > 6 cutoff
+    // while keeping nonlinear & huge-DAG state machines like kind2/DRAGON lean and fast).
+    // Returns 0 (full), 1 (medium), 2 (light), or 3 (skip).
+    auto gg_rel_tier = [&](uint32_t r) -> uint8_t {
+        size_t nhc = prop.head_clauses(r).size();
+        size_t cost = rel_total_clause_dag[r];
+        size_t maxd = rel_max_clause_dag[r];
+        size_t ar = prob.rels[r].arity();
+        if (nhc == 0 || ar == 0 || ar > 24) return 3;
+        if (!prob_is_linear) {
+            if (nhc <= 6 && maxd <= 80 && cost <= 200 && ar <= 6) return 0;
+            return 3;
+        }
+        if (nhc <= 6 && cost <= 400 && ar <= 12) return 0;
+        if (nhc <= 24 && cost <= 1200 && ar <= 16) return 1;
+        if (nhc <= 64 && cost <= 3000 && ar <= 20) return 2;
+        return 3;
+    };
+
+    auto gg_budget_ok = [&]() -> bool {
+        uint32_t dyn_max_ver =
+            compact_linear
+                ? (480u + 48u * std::min<uint32_t>(gg_lemmas_absorbed, 12u))
+                : (prob_is_linear ? 256u : (96u + 24u * std::min<uint32_t>(gg_lemmas_absorbed, 6u)));
+        uint64_t dyn_max_cc = compact_linear ? 4096u : (prob_is_linear ? 1536u : 1024u);
+        if (gg_verifications >= dyn_max_ver || gg_clause_checks >= dyn_max_cc) {
+            return false;
+        }
+        if (!prob_is_linear) {
+            int64_t nl_cap = (gg_lemmas_absorbed >= 2) ? 250000 : 80000;
+            return gg_elapsed_us < nl_cap;
+        }
+        if (!compact_linear) {
+            // Large-arity / large-DAG linear state machines (e.g. VMT Lustre): strict cap so
+            // GG never steals time from core PDR while still capturing quick Subsume/Conjecture wins.
+            if (gg_elapsed_us >= 120000 && gg_lemmas_absorbed == 0) return false;
+            int64_t max_big_us = 250000;
+            if (timeout && timeout->has_timeout()) {
+                max_big_us = std::min<int64_t>(max_big_us, std::max<int64_t>(120000, timeout->remaining_ms() * 120));
+            }
+            return gg_elapsed_us < max_big_us;
+        }
+        int64_t max_gg_us = (gg_lemmas_absorbed > 0 || max_problem_rel_dag <= 120) ? 1800000 : 900000;
+        if (timeout && timeout->has_timeout()) {
+            max_gg_us = std::min<int64_t>(max_gg_us, std::max<int64_t>(300000, timeout->remaining_ms() * 600));
+        }
+        return gg_elapsed_us < max_gg_us;
+    };
+
     // Track recently failed candidate cubes per relation to avoid redundant probes:
     // key -> res.lemmas_learned count when last rejected.
     std::vector<std::unordered_map<std::string, uint32_t>> gg_failed_cache(num_rels);
+    std::vector<bool> rel_nonneg_seeded(num_rels, false);
     // Active POB loop context pointers for optional targeted may-POB spawning.
     std::vector<Pob>* active_pobs_ptr = nullptr;
     std::priority_queue<uint32_t, std::vector<uint32_t>, PobCmp>* active_pq_ptr = nullptr;
@@ -768,7 +1528,8 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
         if (cr.status != LBool::UNSAT) return;
         uint32_t seed_lvl = cr.block_level > 0 ? cr.block_level : 1u;
         if (seed_lvl != ChcPropSolver::INF_LEVEL && gg_enabled && prob_is_linear &&
-            init_inf_checks < 20u && prop.head_clauses(rid).size() <= 4 && cparams.size() <= 8) {
+            init_inf_checks < 24u && prop.head_clauses(rid).size() <= 6 &&
+            cparams.size() <= 10 && rel_total_clause_dag[rid] <= 400) {
             ++init_inf_checks;
             PropCheckResult ir = prop.check_rel_transition(
                 rid, ChcPropSolver::INF_LEVEL, neg_lits, /*use_self_inductive=*/true);
@@ -829,14 +1590,17 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
 
     // Project a predecessor cube for body slot `target_bi` of clause `c`, given an active SAT model
     // on either a RelSolver or QuerySolver. Supports both linear (body.size()==1) and multi-body
-    // nonlinear clauses (with concrete ReachFacts on MUST slots and frame constraints on MAY slots).
+    // nonlinear clauses (with concrete ReachFacts on MUST slots and lean, variable-relevant
+    // model-true frame literals on MAY slots).
     auto project_clause_slot_mbp = [&](const HornClause& c,
                                        size_t target_bi,
                                        uint32_t body_lvl,
                                        Term* head_cube,
                                        std::span<const int8_t> slot_modes,
                                        std::span<const uint32_t> must_rids,
-                                       const mbp::EvalFn& eval_fn) -> Term* {
+                                       const mbp::EvalFn& raw_eval_fn,
+                                       bool force_no_mbp = false) -> Term* {
+        mbp::EvalFn eval_fn = make_cached_eval(th, raw_eval_fn);
         const RelApp& tb = c.body[target_bi];
         const auto& bparams = prob.rels[tb.rel_id].canonical_params;
         std::vector<Term*> pforms;
@@ -853,8 +1617,17 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
             pforms.push_back(substitute_term(th, head_cube, hsub));
         }
 
-        // Constrain all OTHER body slots (MUST -> exact concrete ReachFact; MAY -> F[body_lvl]).
+        // Constrain all OTHER body slots (MUST -> exact concrete ReachFact; MAY -> lean relevant F[body_lvl]).
         const auto& all_rf = prop.all_reach_facts();
+        std::unordered_set<TermVariable*> connected_vars;
+        if (c.body.size() > 1 && body_lvl > 0) {
+            for (Term* a : tb.args) {
+                for (TermVariable* fv : a->free_vars()) connected_vars.insert(fv);
+            }
+            for (Term* pf : pforms) {
+                for (TermVariable* fv : pf->free_vars()) connected_vars.insert(fv);
+            }
+        }
         for (size_t j = 0; j < c.body.size(); ++j) {
             if (j == target_bi) continue;
             int8_t mode = (j < slot_modes.size()) ? slot_modes[j] : ChcPropSolver::SLOT_MAY;
@@ -862,19 +1635,80 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 must_rids[j] < all_rf.size()) {
                 const ReachFact& rf = all_rf[must_rids[j]];
                 for (size_t a = 0; a < c.body[j].args.size() && a < rf.concrete_args.size(); ++a) {
-                    pforms.push_back(th.mk_eq(c.body[j].args[a], rf.concrete_args[a]));
+                    Term* eq = th.mk_eq(c.body[j].args[a], rf.concrete_args[a]);
+                    pforms.push_back(eq);
+                    for (TermVariable* fv : c.body[j].args[a]->free_vars()) connected_vars.insert(fv);
                 }
-            } else if (body_lvl > 0) {
-                Term* ff = frame_formula(c.body[j].rel_id, body_lvl, c.body[j].args);
-                if (ff && ff != th.true_term()) pforms.push_back(ff);
             }
+        }
+        for (size_t j = 0; j < c.body.size(); ++j) {
+            if (j == target_bi) continue;
+            int8_t mode = (j < slot_modes.size()) ? slot_modes[j] : ChcPropSolver::SLOT_MAY;
+            if (mode == ChcPropSolver::SLOT_MUST) continue;
+            if (body_lvl == 0) continue;
+
+            uint32_t jrel = c.body[j].rel_id;
+            auto ls = active_lemmas_at(jrel, body_lvl);
+            if (ls.empty()) continue;
+
+            // Keep full F[body_lvl](B_j) on compact frames (preserves complete MBP guidance!);
+            // only compress into model-true implicants when a relation accumulates > 48 lemmas.
+            if (ls.size() <= 48) {
+                Term* ff = frame_formula(jrel, body_lvl, c.body[j].args);
+                if (ff && ff != th.true_term()) pforms.push_back(ff);
+                continue;
+            }
+
+            const auto& jparams = prob.rels[jrel].canonical_params;
+            std::unordered_map<TermVariable*, Term*> jsub;
+            jsub.reserve(jparams.size() * 2 + 1);
+            for (size_t i = 0; i < jparams.size() && i < c.body[j].args.size(); ++i) {
+                jsub[jparams[i]] = c.body[j].args[i];
+            }
+
+            std::vector<std::pair<size_t, Term*>> picked;
+            picked.reserve(std::min<size_t>(ls.size(), 48));
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_imp;
+            for (Term* lem : ls) {
+                if (!lem || lem == th.true_term() || dag_size(lem) > 96) continue;
+                Term* inst = jsub.empty() ? lem : substitute_term(th, lem, jsub);
+                if (!inst || inst == th.true_term()) continue;
+
+                std::vector<Term*> disjs;
+                flatten_disjunction(inst, disjs);
+                Term* chosen = nullptr;
+                if (disjs.size() == 1) {
+                    if (eval_fn(disjs[0]) != th.false_term()) chosen = disjs[0];
+                } else {
+                    size_t best_sz = SIZE_MAX;
+                    for (Term* d : disjs) {
+                        size_t dsz = dag_size(d);
+                        if (dsz >= best_sz) continue;
+                        if (eval_fn(d) == th.true_term()) {
+                            best_sz = dsz;
+                            chosen = d;
+                        }
+                    }
+                    if (!chosen && dag_size(inst) <= 48) chosen = inst;
+                }
+                if (chosen && seen_imp.insert(chosen).second) {
+                    picked.emplace_back(dag_size(chosen), chosen);
+                }
+            }
+            if (picked.size() > 48) {
+                std::nth_element(picked.begin(), picked.begin() + 48, picked.end(),
+                                 [](const auto& a, const auto& b) { return a.first < b.first; });
+                picked.resize(48);
+            }
+            for (const auto& [_, t] : picked) pforms.push_back(t);
         }
 
         for (size_t a = 0; a < bparams.size() && a < tb.args.size(); ++a) {
             pforms.push_back(th.mk_eq(bparams[a], tb.args[a]));
         }
 
-        Term* cube = project_cube_mbp(th, eval_fn, pforms, bparams, c.vars, cfg.use_mbp);
+        Term* cube = project_cube_mbp(th, eval_fn, pforms, bparams, c.vars,
+                                      cfg.use_mbp && !force_no_mbp);
         if (c.body.size() > 1) {
             cube = separate_from_reach_facts(th, prob, prop, tb.rel_id, cube, eval_fn);
         }
@@ -1144,7 +1978,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
     };
 
     // =========================================================================
-    // Global Guidance Verification, Refinement, Absorption & Targeted May-POBs
+    // Global Guidance Verification, Refinement, Project Phase-Leap & May-POBs
     // =========================================================================
     auto run_global_guidance = [&](uint32_t rel_id,
                                    uint32_t body_lvl,
@@ -1152,13 +1986,102 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                                    const std::vector<GuidanceCandidate>& candidates,
                                    const std::string& triggered_key,
                                    std::span<Term* const> bad_cube_lits,
-                                   std::span<Term* const> bad_model_vals) -> bool {
-        if (candidates.empty() || gg_verifications >= gg_max_verifications) return false;
+                                   std::span<Term* const> bad_model_vals,
+                                   uint8_t source_conj_gen = 0) -> bool {
+        if (candidates.empty() || !gg_budget_ok()) return false;
         if (timeout && timeout->is_termination_requested()) return false;
-        const bool compact_rel = prob_is_linear && prop.head_clauses(rel_id).size() <= 6;
-        if (!compact_rel && prop.head_clauses(rel_id).size() > 6) return false;
-        const uint32_t max_cands_here = compact_rel ? 10u : 6u;
-        const uint32_t max_refine_here = compact_rel ? 3u : 1u;
+        const uint8_t tier = gg_rel_tier(rel_id);
+        if (tier >= 3) return false;
+        const uint32_t max_cands_here = (tier == 0) ? 10u : ((tier == 1) ? 4u : 2u);
+        const uint32_t max_refine_here = (tier == 0) ? 3u : ((tier == 1) ? 2u : 1u);
+        const uint8_t max_prio_here = (tier == 0) ? 3u : ((tier == 1) ? 1u : 0u);
+        const uint32_t max_leap_depth = (tier == 0) ? 1u : 0u;
+        const bool allow_may_pob_tier =
+            compact_linear && (tier == 0) && (source_conj_gen < 2);
+
+        const auto gg_t0 = std::chrono::steady_clock::now();
+        struct GgTimerGuard {
+            std::chrono::steady_clock::time_point t0;
+            int64_t& acc;
+            ~GgTimerGuard() {
+                acc += std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+            }
+        } gg_timer{gg_t0, gg_elapsed_us};
+
+        auto charge_rel_check = [&](uint32_t r) {
+            ++gg_verifications;
+            gg_clause_checks += std::max<uint64_t>(1u, prop.head_clauses(r).size());
+        };
+
+        // Helper: cascade-probe coordinate non-negativity (`v >= 0`, i.e., `not(v <= -1)`) at
+        // INF_LEVEL once per compact Tier-0 linear relation (captures chains like `A>=0 => B>=0 => C>=0 => D>=0`).
+        auto try_seed_nonneg_once = [&]() -> bool {
+            if (!prob_is_linear || tier != 0 || rel_nonneg_seeded[rel_id] || !gg_budget_ok()) {
+                return false;
+            }
+            rel_nonneg_seeded[rel_id] = true;
+            const auto& cparams = prob.rels[rel_id].canonical_params;
+            Sort* i2[2] = {th.int_sort(), th.int_sort()};
+            FunctionSymbol* leq_i = th.get_function(smtlib::LEQ, i2);
+            Term* neg_one = th.constant(Rational::mone(), th.int_sort());
+            std::vector<Term*> neg_probes;
+            for (TermVariable* p : cparams) {
+                if (p->sort()->real_sort()->is_int_sort() && neg_probes.size() < 6) {
+                    neg_probes.push_back(th.term(leq_i, p, neg_one));
+                }
+            }
+            if (neg_probes.empty()) return false;
+            bool seeded_any = false;
+            std::vector<bool> done(neg_probes.size(), false);
+            for (uint32_t pass = 0; pass < neg_probes.size() && gg_budget_ok(); ++pass) {
+                bool learned_any = false;
+                for (size_t pi = 0; pi < neg_probes.size() && gg_budget_ok(); ++pi) {
+                    if (done[pi]) continue;
+                    if (timeout && timeout->is_termination_requested()) break;
+                    Term* one[1] = {neg_probes[pi]};
+                    if (prop.is_blocked_in_frame(rel_id, ChcPropSolver::INF_LEVEL, one) == LBool::UNSAT) {
+                        done[pi] = true;
+                        continue;
+                    }
+                    charge_rel_check(rel_id);
+                    PropCheckResult nr = prop.check_rel_transition(
+                        rel_id, ChcPropSolver::INF_LEVEL, one, /*use_self_inductive=*/true);
+                    if (nr.status == LBool::UNSAT) {
+                        done[pi] = true;
+                        if (add_lemma_up_to(rel_id, ChcPropSolver::INF_LEVEL,
+                                            simplify_chc_term(th, th.mk_not(neg_probes[pi])))) {
+                            ++gg_lemmas_absorbed;
+                            learned_any = true;
+                            seeded_any = true;
+                        }
+                    }
+                }
+                if (!learned_any) break;
+            }
+            return seeded_any;
+        };
+
+        // Eagerly seed non-negativity ONLY if `bad_cube_lits` explicitly involves a small negative-RHS
+        // positive-sum bound (e.g., `D <= -1` or `A+B+C+D <= -2`); otherwise defer until needed!
+        if (prob_is_linear && tier == 0 && !rel_nonneg_seeded[rel_id] && !bad_cube_lits.empty()) {
+            std::vector<NormAtom> bnas;
+            if (decompose_cube_atoms(bad_cube_lits, bnas)) {
+                bool wants_nonneg = false;
+                for (const NormAtom& na : bnas) {
+                    if (na.kind == GuideAtomKind::LinLeq && na.is_int &&
+                        na.rhs.signum() < 0 && na.rhs >= Rational::value_of(-64)) {
+                        bool all_pos = true;
+                        for (const auto& se : na.lhs.summands()) {
+                            if (se.value.signum() <= 0) { all_pos = false; break; }
+                        }
+                        if (all_pos) { wants_nonneg = true; break; }
+                    }
+                }
+                if (wants_nonneg) (void)try_seed_nonneg_once();
+            }
+        }
 
         auto make_cand_key = [](const std::vector<Term*>& lits, uint32_t plvl) -> std::string {
             std::vector<uint32_t> ids;
@@ -1248,15 +2171,24 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                     ++i;
                 }
             }
-            Term* wlem = simplify_chc_term(th, th.mk_not(mk_conj(th, cur)));
             uint32_t eff_lvl = (cur_lvl == ChcPropSolver::INF_LEVEL ||
                                 probe_lvl == ChcPropSolver::INF_LEVEL)
                                    ? ChcPropSolver::INF_LEVEL
                                    : std::max<uint32_t>(cur_lvl, probe_lvl + 1);
-            return add_lemma_up_to(target_rel, eff_lvl, wlem);
+            // Reject tautological/contradictory cubes and lemmas already implied by F[eff_lvl]!
+            if (!cur.empty() &&
+                prop.is_blocked_in_frame(target_rel, eff_lvl, cur) == LBool::UNSAT) {
+                return false;
+            }
+            Term* wlem = simplify_chc_term(th, th.mk_not(mk_conj(th, cur)));
+            if (add_lemma_up_to(target_rel, eff_lvl, wlem)) {
+                ++gg_lemmas_absorbed;
+                return true;
+            }
+            return false;
         };
 
-        // Cycle-free cross-relation CTG propagation (up to 6 hops across multi-phase chains).
+        // Cycle-free cross-relation CTG propagation across linear AND multi-body nonlinear clauses!
         std::unordered_set<uint32_t> active_rels;
         std::function<bool(uint32_t, const std::vector<Term*>&, uint32_t, uint32_t, PropCheckResult&)>
             probe_cross_rel = [&](uint32_t cur_rel,
@@ -1268,8 +2200,8 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
             bool ok = false;
             for (uint32_t tries = 0; tries < 2; ++tries) {
                 if (timeout && timeout->is_termination_requested()) break;
-                if (gg_verifications >= gg_max_verifications) break;
-                ++gg_verifications;
+                if (!gg_budget_ok()) break;
+                charge_rel_check(cur_rel);
                 out_pr = prop.check_rel_transition(
                     cur_rel, probe_lvl, cur_cand, /*use_self_inductive=*/true);
                 if (out_pr.status == LBool::UNSAT) {
@@ -1278,50 +2210,124 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 }
                 if (out_pr.status != LBool::SAT || hop_depth == 0) break;
                 const HornClause& sc = prob.clauses[out_pr.sat_clause_id];
-                if (sc.body.size() != 1) break;
-                uint32_t b_rel = sc.body[0].rel_id;
-                if (b_rel == cur_rel) {
-                    // Self-loop fired on an intermediate relation (e.g. `inv2` in a multi-phase chain):
-                    // check if a single literal of its MBP predecessor is self-inductive at INF_LEVEL
-                    // (e.g. `A >= C` guard on `inv2` enabling `B >= A`!).
-                    mbp::EvalFn sev = prop.make_rel_model_eval(cur_rel, out_pr.sat_clause_local_idx, 0);
-                    std::vector<int8_t> one_may{ChcPropSolver::SLOT_MAY};
-                    Term* pre_c = project_clause_slot_mbp(
-                        sc, 0, probe_lvl, mk_conj(th, cur_cand), one_may, {}, sev);
-                    std::vector<Term*> pre_ls;
-                    flatten_conjunction(pre_c, pre_ls);
-                    bool helped = false;
-                    for (Term* pl : pre_ls) {
-                        if (timeout && timeout->is_termination_requested()) break;
-                        if (gg_verifications >= gg_max_verifications) break;
-                        if (std::find(cur_cand.begin(), cur_cand.end(), pl) != cur_cand.end()) continue;
-                        Term* one[1] = {pl};
-                        ++gg_verifications;
-                        PropCheckResult hr = prop.check_rel_transition(
-                            cur_rel, ChcPropSolver::INF_LEVEL, one, /*use_self_inductive=*/true);
-                        if (hr.status == LBool::UNSAT) {
-                            if (add_lemma_up_to(cur_rel, ChcPropSolver::INF_LEVEL,
-                                                simplify_chc_term(th, th.mk_not(pl)))) {
-                                helped = true;
+                if (sc.body.empty()) break;
+
+                // Extract ALL body-slot MBP projections FIRST while `cur_rel`'s SAT model is active!
+                const size_t nslots = std::min<size_t>(sc.body.size(), 4u);
+                std::vector<int8_t> all_may(sc.body.size(), ChcPropSolver::SLOT_MAY);
+                Term* cur_conj = mk_conj(th, cur_cand);
+                std::vector<std::pair<uint32_t, std::vector<Term*>>> upstream_slots;
+                std::vector<std::vector<Term*>> self_slots;
+                for (size_t bi = 0; bi < nslots; ++bi) {
+                    uint32_t b_rel = sc.body[bi].rel_id;
+                    mbp::EvalFn pev = prop.make_rel_model_eval(
+                        cur_rel, out_pr.sat_clause_local_idx, static_cast<int>(bi));
+                    Term* up_cube = project_clause_slot_mbp(
+                        sc, bi, probe_lvl, cur_conj, all_may, {}, pev);
+                    std::vector<Term*> up_lits;
+                    flatten_conjunction(up_cube, up_lits);
+                    if (up_lits.empty() || up_lits.size() > 8) continue;
+                    if (b_rel == cur_rel) {
+                        self_slots.push_back(std::move(up_lits));
+                    } else if (!active_rels.count(b_rel) && gg_rel_tier(b_rel) < 3 &&
+                               rel_has_body_clause[b_rel]) {
+                        upstream_slots.emplace_back(b_rel, std::move(up_lits));
+                    }
+                }
+
+                // Prefer upstream non-self slots first (blocking ANY one slot blocks the multi-body clause!).
+                bool helped = false;
+                for (const auto& [b_rel, up_lits] : upstream_slots) {
+                    if (timeout && timeout->is_termination_requested()) break;
+                    if (!gg_budget_ok()) break;
+                    PropCheckResult up_pr;
+                    if (probe_cross_rel(b_rel, up_lits, probe_lvl, hop_depth - 1, up_pr)) {
+                        if (shrink_and_absorb(b_rel, probe_lvl, up_lits, up_pr)) {
+                            helped = true;
+                            break;
+                        }
+                    }
+                }
+                if (helped) continue;
+
+                // If self-loop slot(s) fired on an intermediate relation, check single-literal INF
+                // helpers from `pre_ls` & `cur_cand` (plus strict-side splits of `!=` and
+                // phase-guard scoping!) so sequential loops like `FUN -> SAD -> WEE` close cleanly!
+                std::vector<Term*> up_helpers;
+                std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_uh;
+                auto add_uh = [&](Term* t) {
+                    if (t && seen_uh.insert(t).second) up_helpers.push_back(t);
+                };
+                for (const auto& pre_ls : self_slots) {
+                    for (Term* pl : pre_ls) add_uh(pl);
+                }
+                {
+                    std::vector<NormAtom> cnas;
+                    if (decompose_cube_atoms(cur_cand, cnas)) {
+                        for (const NormAtom& na : cnas) {
+                            if (na.kind == GuideAtomKind::LinLeq && na.is_int) {
+                                // Also try tightened strict bound `lhs <= rhs - 1` (e.g. `a >= c /\ a != c` -> `a >= c + 1`!)
+                                NormAtom strict_na = na;
+                                strict_na.rhs = strict_na.rhs.sub(Rational::one());
+                                if (Term* st = norm_atom_to_term(th, strict_na)) add_uh(st);
+                            } else if (na.kind == GuideAtomKind::LinNeq && na.is_int) {
+                                NormAtom lt_a = na;
+                                lt_a.kind = GuideAtomKind::LinLeq;
+                                lt_a.rhs = lt_a.rhs.sub(Rational::one());
+                                if (Term* t1 = norm_atom_to_term(th, lt_a)) add_uh(t1);
+                                NormAtom gt_a = na;
+                                gt_a.kind = GuideAtomKind::LinLeq;
+                                gt_a.lhs.negate();
+                                gt_a.rhs = gt_a.rhs.negate().sub(Rational::one());
+                                if (Term* t2 = norm_atom_to_term(th, gt_a)) add_uh(t2);
                             }
                         }
                     }
-                    if (helped) continue;
-                    break;
                 }
-                if (active_rels.count(b_rel)) break;
-
-                mbp::EvalFn pev = prop.make_rel_model_eval(cur_rel, out_pr.sat_clause_local_idx, 0);
-                std::vector<int8_t> one_may{ChcPropSolver::SLOT_MAY};
-                Term* up_cube = project_clause_slot_mbp(
-                    sc, 0, probe_lvl, mk_conj(th, cur_cand), one_may, {}, pev);
-                std::vector<Term*> up_lits;
-                flatten_conjunction(up_cube, up_lits);
-                if (up_lits.empty()) break;
-
-                PropCheckResult up_pr;
-                if (!probe_cross_rel(b_rel, up_lits, probe_lvl, hop_depth - 1, up_pr)) break;
-                if (!shrink_and_absorb(b_rel, probe_lvl, up_lits, up_pr)) break;
+                for (Term* pl : up_helpers) {
+                    if (timeout && timeout->is_termination_requested()) break;
+                    if (!gg_budget_ok()) break;
+                    if (std::find(cur_cand.begin(), cur_cand.end(), pl) != cur_cand.end()) continue;
+                    Term* one[1] = {pl};
+                    if (prop.is_blocked_in_frame(cur_rel, ChcPropSolver::INF_LEVEL, one) == LBool::UNSAT) {
+                        continue;
+                    }
+                    charge_rel_check(cur_rel);
+                    PropCheckResult hr = prop.check_rel_transition(
+                        cur_rel, ChcPropSolver::INF_LEVEL, one, /*use_self_inductive=*/true);
+                    if (hr.status == LBool::UNSAT) {
+                        if (add_lemma_up_to(cur_rel, ChcPropSolver::INF_LEVEL,
+                                            simplify_chc_term(th, th.mk_not(pl)))) {
+                            ++gg_lemmas_absorbed;
+                            helped = true;
+                        }
+                    }
+                }
+                if (helped) continue;
+                // Also try scoping `cur_cand` with a non-contradictory phase guard of `cur_rel` at INF_LEVEL!
+                if (!self_slots.empty() && cur_cand.size() <= 4 && gg_budget_ok()) {
+                    uint32_t g_tried = 0;
+                    for (Term* pg : guide.phase_guards(cur_rel)) {
+                        if (g_tried >= 4 || !gg_budget_ok()) break;
+                        if (std::find(cur_cand.begin(), cur_cand.end(), pg) != cur_cand.end()) continue;
+                        std::vector<Term*> ext = cur_cand;
+                        ext.push_back(pg);
+                        if (prop.is_blocked_in_frame(cur_rel, ChcPropSolver::INF_LEVEL, ext) == LBool::UNSAT) {
+                            continue;
+                        }
+                        ++g_tried;
+                        charge_rel_check(cur_rel);
+                        PropCheckResult gr = prop.check_rel_transition(
+                            cur_rel, ChcPropSolver::INF_LEVEL, ext, /*use_self_inductive=*/true);
+                        if (gr.status == LBool::UNSAT &&
+                            shrink_and_absorb(cur_rel, ChcPropSolver::INF_LEVEL, ext, gr)) {
+                            helped = true;
+                            break;
+                        }
+                    }
+                }
+                if (helped) continue;
+                break;
             }
             active_rels.erase(cur_rel);
             return ok;
@@ -1329,12 +2335,15 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
 
         // Try verifying a single candidate cube at `probe_lvl` with bounded CEG refinement:
         //  (1) Init counterexample separation (phase guards + variable bounds)
-        //  (2) Self-loop single-literal INF helper + 2-clause mutual inductiveness
-        //  (3) Cross-relation CTG propagation
-        auto verify_cand_at_level = [&](const std::vector<Term*>& init_cand,
-                                        uint32_t probe_lvl,
-                                        bool& out_passed_init,
-                                        std::vector<Term*>& out_best_init_safe) -> bool {
+        //  (2) Upstream multi-body cross-relation CTG propagation
+        //  (3) Self-loop single-literal INF helpers + 2-clause mutual inductiveness +
+        //      GSpacer Phase-Leap `Project` (backward 3..4-step self-loop unroll -> ConvexClosure -> recurse!)
+        std::function<bool(const std::vector<Term*>&, uint32_t, bool&, std::vector<Term*>&, uint32_t)>
+            verify_cand_at_level = [&](const std::vector<Term*>& init_cand,
+                                       uint32_t probe_lvl,
+                                       bool& out_passed_init,
+                                       std::vector<Term*>& out_best_init_safe,
+                                       uint32_t leap_depth) -> bool {
             out_passed_init = false;
             std::string ck = make_cand_key(init_cand, probe_lvl);
             auto& fcache = gg_failed_cache[rel_id];
@@ -1357,8 +2366,8 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
             std::vector<Term*> cur = init_cand;
             for (uint32_t refine_iter = 0; refine_iter < max_refine_here; ++refine_iter) {
                 if (timeout && timeout->is_termination_requested()) return false;
-                if (gg_verifications >= gg_max_verifications) return false;
-                ++gg_verifications;
+                if (!gg_budget_ok()) return false;
+                charge_rel_check(rel_id);
 
                 PropCheckResult pr = prop.check_rel_transition(
                     rel_id, probe_lvl, cur, /*use_self_inductive=*/true);
@@ -1385,15 +2394,18 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                     bool adopted_next = false;
                     for (Term* sep : seps) {
                         if (timeout && timeout->is_termination_requested()) return false;
-                        if (gg_verifications >= gg_max_verifications) return false;
+                        if (!gg_budget_ok()) return false;
                         std::vector<Term*> ext = base_cur;
                         ext.push_back(sep);
-                        ++gg_verifications;
+                        if (prop.is_blocked_in_frame(rel_id, check_lvl, ext) == LBool::UNSAT) {
+                            continue;
+                        }
+                        charge_rel_check(rel_id);
                         PropCheckResult er = prop.check_rel_transition(
                             rel_id, probe_lvl, ext, /*use_self_inductive=*/true);
                         if (er.status == LBool::UNSAT) {
                             if (shrink_and_absorb(rel_id, probe_lvl, ext, er)) return true;
-                            return false;
+                            continue;
                         }
                         if (er.status == LBool::SAT && !adopted_next &&
                             !prob.clauses[er.sat_clause_id].body.empty()) {
@@ -1413,42 +2425,112 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 out_passed_init = true;
                 if (out_best_init_safe.empty()) out_best_init_safe = cur;
 
-                if (sc.body.size() != 1) break;
-                uint32_t b_rel = sc.body[0].rel_id;
-
-                // Case B: Upstream relation in multi-phase chain -> cross-relation CTG propagation!
-                if (b_rel != rel_id) {
-                    PropCheckResult cr;
-                    if (probe_cross_rel(rel_id, cur, probe_lvl, 6, cr)) {
-                        if (shrink_and_absorb(rel_id, probe_lvl, cur, cr)) return true;
+                // Extract head-state ground values AND all body-slot projections while
+                // `rel_id`'s SAT model is active (handles linear & nonlinear clauses!).
+                std::vector<Term*> self_head_mvals;
+                (void)prop.eval_rel_head_ground(rel_id, pr.sat_clause_local_idx, self_head_mvals);
+                const size_t nslots = std::min<size_t>(sc.body.size(), 4u);
+                std::vector<int8_t> all_may(sc.body.size(), ChcPropSolver::SLOT_MAY);
+                Term* cur_conj = mk_conj(th, cur);
+                std::vector<std::pair<uint32_t, std::vector<Term*>>> upstream_slots;
+                std::vector<std::pair<size_t, std::vector<Term*>>> self_slots;
+                std::vector<Term*> first_self_mvals;
+                for (size_t bi = 0; bi < nslots; ++bi) {
+                    mbp::EvalFn pev = prop.make_rel_model_eval(
+                        rel_id, pr.sat_clause_local_idx, static_cast<int>(bi));
+                    Term* pre_cube = project_clause_slot_mbp(
+                        sc, bi, probe_lvl, cur_conj, all_may, {}, pev);
+                    std::vector<Term*> pre_ls;
+                    flatten_conjunction(pre_cube, pre_ls);
+                    if (pre_ls.empty() || pre_ls.size() > 8) continue;
+                    if (sc.body[bi].rel_id == rel_id) {
+                        if (first_self_mvals.empty()) {
+                            first_self_mvals = extract_rel_model_vals(prob, rel_id, pev);
+                        }
+                        self_slots.emplace_back(bi, std::move(pre_ls));
+                    } else if (gg_rel_tier(sc.body[bi].rel_id) < 3 &&
+                               rel_has_body_clause[sc.body[bi].rel_id]) {
+                        upstream_slots.emplace_back(sc.body[bi].rel_id, std::move(pre_ls));
                     }
-                    break;
                 }
 
-                // Case C: Self-loop counterexample -> extract predecessor cube `pre_lits` via MBP!
-                mbp::EvalFn pev = prop.make_rel_model_eval(rel_id, pr.sat_clause_local_idx, 0);
-                std::vector<int8_t> one_may{ChcPropSolver::SLOT_MAY};
-                Term* pre_cube = project_clause_slot_mbp(
-                    sc, 0, probe_lvl, mk_conj(th, cur), one_may, {}, pev);
-                std::vector<Term*> pre_lits;
-                flatten_conjunction(pre_cube, pre_lits);
-                if (pre_lits.empty() || pre_lits.size() > 8) break;
+                // Case B: Upstream relation slot(s) (linear chain OR nonlinear helper call) -> cross-rel CTG!
+                if (!upstream_slots.empty()) {
+                    bool blocked_upstream = false;
+                    for (const auto& [b_rel, up_lits] : upstream_slots) {
+                        if (timeout && timeout->is_termination_requested()) return false;
+                        if (!gg_budget_ok()) break;
+                        PropCheckResult up_pr;
+                        if (probe_cross_rel(b_rel, up_lits, probe_lvl, 6, up_pr)) {
+                            if (shrink_and_absorb(b_rel, probe_lvl, up_lits, up_pr)) {
+                                blocked_upstream = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (blocked_upstream) continue; // Retry `cur` immediately with new upstream lemma!
+                    if (self_slots.empty()) break;
+                }
+
+                // Case C: Self-loop counterexample(s) -> extract predecessor cube `pre_lits`!
+                if (self_slots.empty()) break;
+                const std::vector<Term*>& pre_lits = self_slots[0].second;
+
+                // C0 (Phase-Guard Scoping): If `cur` passed Init and failed a self-loop in ONE
+                //     phase branch (e.g. `c < a` in s_split_54 failing at head `a' = 8001`, or `c != 400`
+                //     in s_split_02 failing at head `a' = 201`), try scoping `cur` with a non-contradictory
+                //     transition phase guard `pg` that is FALSE on the failing HEAD state `self_head_mvals`!
+                if (tier == 0 && cur.size() <= 4 && !self_head_mvals.empty() && gg_budget_ok()) {
+                    const auto& cparams = prob.rels[rel_id].canonical_params;
+                    std::unordered_map<TermVariable*, Term*> smap;
+                    smap.reserve(cparams.size() * 2 + 1);
+                    for (size_t i = 0; i < cparams.size() && i < self_head_mvals.size(); ++i) {
+                        if (self_head_mvals[i]) smap[cparams[i]] = self_head_mvals[i];
+                    }
+                    if (!smap.empty()) {
+                        uint32_t g_tried = 0;
+                        bool scoped_ok = false;
+                        for (Term* pg : guide.phase_guards(rel_id)) {
+                            if (g_tried >= 6 || !gg_budget_ok()) break;
+                            if (timeout && timeout->is_termination_requested()) return false;
+                            if (std::find(cur.begin(), cur.end(), pg) != cur.end()) continue;
+                            std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> gmemo;
+                            Term* ev_head = eval_term_at_ground(th, pg, smap, gmemo);
+                            if (ev_head != th.false_term()) continue;
+                            std::vector<Term*> ext = cur;
+                            ext.push_back(pg);
+                            // Never emit tautologies or already-implied scoped cubes!
+                            if (prop.is_blocked_in_frame(rel_id, check_lvl, ext) == LBool::UNSAT) {
+                                continue;
+                            }
+                            ++g_tried;
+                            charge_rel_check(rel_id);
+                            PropCheckResult gr = prop.check_rel_transition(
+                                rel_id, probe_lvl, ext, /*use_self_inductive=*/true);
+                            if (gr.status == LBool::UNSAT) {
+                                if (shrink_and_absorb(rel_id, probe_lvl, ext, gr)) {
+                                    scoped_ok = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (scoped_ok) continue; // Learned phase-scoped invariant -> retry `cur`!
+                    }
+                }
 
                 // C1: Check if any single literal of `pre_lits` (or a 1-step FM/transitivity
-                //     consequence of two linear literals in `pre_lits`, e.g. `a <= 4999 /\ b <= a => b <= 4999`)
-                //     is independently self-inductive at INF_LEVEL!
+                //     consequence of two linear literals in `pre_lits`) is self-inductive at INF_LEVEL!
                 std::vector<Term*> helper_cands = pre_lits;
-                if (compact_rel && pre_lits.size() >= 2 && pre_lits.size() <= 5) {
+                if (tier == 0 && pre_lits.size() >= 2 && pre_lits.size() <= 5) {
+                    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_h(
+                        helper_cands.begin(), helper_cands.end());
                     std::vector<NormAtom> pnas;
                     if (decompose_cube_atoms(pre_lits, pnas)) {
-                        std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_h(
-                            helper_cands.begin(), helper_cands.end());
                         for (size_t i = 0; i < pnas.size(); ++i) {
                             if (pnas[i].kind != GuideAtomKind::LinLeq && pnas[i].kind != GuideAtomKind::LinLt) continue;
                             for (size_t j = i + 1; j < pnas.size(); ++j) {
                                 if (pnas[j].kind != GuideAtomKind::LinLeq && pnas[j].kind != GuideAtomKind::LinLt) continue;
                                 if (pnas[i].is_int != pnas[j].is_int) continue;
-                                // Find a shared variable with opposite-sign coefficients to cancel.
                                 for (const auto& se : pnas[i].lhs.summands()) {
                                     const Rational* cj = pnas[j].lhs.summands().find_ptr(se.key);
                                     if (!cj || se.value.signum() == cj->signum()) continue;
@@ -1462,11 +2544,11 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                                     comb.set_constant(crhs.negate());
                                     bool is_strict = (pnas[i].kind == GuideAtomKind::LinLt ||
                                                       pnas[j].kind == GuideAtomKind::LinLt);
-                                    GuideAtomKind ck = (!pnas[i].is_int && is_strict)
-                                                           ? GuideAtomKind::LinLt
-                                                           : GuideAtomKind::LinLeq;
+                                    GuideAtomKind ck_k = (!pnas[i].is_int && is_strict)
+                                                             ? GuideAtomKind::LinLt
+                                                             : GuideAtomKind::LinLeq;
                                     NormAtom cna;
-                                    if (normalize_linear_atom(std::move(comb), ck, pnas[i].is_int, false, cna)) {
+                                    if (normalize_linear_atom(std::move(comb), ck_k, pnas[i].is_int, false, cna)) {
                                         if (Term* ct = norm_atom_to_term(th, cna);
                                             ct && seen_h.insert(ct).second) {
                                             helper_cands.push_back(ct);
@@ -1481,30 +2563,32 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 bool learned_helper = false;
                 for (Term* pl : helper_cands) {
                     if (timeout && timeout->is_termination_requested()) return false;
-                    if (gg_verifications >= gg_max_verifications) break;
+                    if (!gg_budget_ok()) break;
                     if (std::find(cur.begin(), cur.end(), pl) != cur.end()) continue;
                     Term* one[1] = {pl};
-                    ++gg_verifications;
+                    if (prop.is_blocked_in_frame(rel_id, ChcPropSolver::INF_LEVEL, one) == LBool::UNSAT) {
+                        continue;
+                    }
+                    charge_rel_check(rel_id);
                     PropCheckResult hr = prop.check_rel_transition(
                         rel_id, ChcPropSolver::INF_LEVEL, one, /*use_self_inductive=*/true);
                     if (hr.status == LBool::UNSAT) {
                         Term* hlem = simplify_chc_term(th, th.mk_not(pl));
                         if (add_lemma_up_to(rel_id, ChcPropSolver::INF_LEVEL, hlem)) {
+                            ++gg_lemmas_absorbed;
                             learned_helper = true;
                         }
                     }
                 }
-                if (learned_helper) continue; // Retry `cur` immediately with the new helper invariant!
+                if (learned_helper) continue;
 
                 // C2: 2-clause Mutual Inductiveness check `not(cur \/ pre_cube)`!
-                //     (Handles alternating-phase loops like `A=1 => C<=B` <-> `A=-1 => C<=B-1`!)
-                if (compact_rel && cur.size() <= 4 && pre_lits.size() <= 4 &&
-                    gg_verifications < gg_max_verifications) {
+                if (tier == 0 && cur.size() <= 4 && pre_lits.size() <= 4 && gg_budget_ok()) {
                     Term* disj_bad = simplify_chc_term(
                         th, th.mk_or(mk_conj(th, cur), mk_conj(th, pre_lits)));
                     if (disj_bad && disj_bad != th.true_term() && disj_bad != th.false_term()) {
                         Term* one_disj[1] = {disj_bad};
-                        ++gg_verifications;
+                        charge_rel_check(rel_id);
                         PropCheckResult mr = prop.check_rel_transition(
                             rel_id, probe_lvl, one_disj, /*use_self_inductive=*/true);
                         if (mr.status == LBool::UNSAT) {
@@ -1516,15 +2600,130 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                                                       simplify_chc_term(th, th.mk_not(mk_conj(th, cur))));
                             bool a2 = add_lemma_up_to(rel_id, eff_lvl,
                                                       simplify_chc_term(th, th.mk_not(mk_conj(th, pre_lits))));
-                            if (a1 || a2) return true;
+                            if (a1 || a2) {
+                                ++gg_lemmas_absorbed;
+                                return true;
+                            }
                         }
                     }
                 }
 
-                // C3: If probing at finite level `body_lvl >= 1`, try blocking `pre_lits` at `body_lvl - 1`!
-                if (compact_rel && probe_lvl != ChcPropSolver::INF_LEVEL && probe_lvl >= 1 &&
-                    gg_verifications < gg_max_verifications) {
-                    ++gg_verifications;
+                // C3 (True GSpacer Phase-Leap `Project` Rule):
+                // When `cur` passed Init and failed a self-loop with predecessor `pre_1`, unroll
+                // up to 3 additional backward MBP steps `pre_1 -> pre_2 -> pre_3 -> pre_4` along
+                // the failing self-loop, cluster them via exact ConvexClosure + Project, and prove
+                // the earlier-phase invariant recursively (`leap_depth < max_leap_depth`)!
+                if (leap_depth < max_leap_depth && sc.body.size() <= 2 &&
+                    pre_lits.size() <= 6 && gg_budget_ok()) {
+                    LemmaCluster leap_cl;
+                    leap_cl.rel_id = rel_id;
+                    leap_cl.source = ClusterSource::Pob;
+                    std::string leap_sig;
+                    bool leap_absorbed = false;
+
+                    auto record_leap_step = [&](const std::vector<Term*>& step_lits,
+                                                std::span<Term* const> step_mvals) -> bool {
+                        std::vector<NormAtom> nas;
+                        if (!decompose_cube_atoms(step_lits, nas) || nas.empty() || nas.size() > 8) {
+                            return false;
+                        }
+                        std::vector<size_t> lin_idx;
+                        std::vector<Rational> rhs_v;
+                        std::string sig;
+                        for (size_t i = 0; i < nas.size(); ++i) {
+                            sig += nas[i].lhs_key;
+                            sig += "|";
+                            if (nas[i].is_linear()) {
+                                lin_idx.push_back(i);
+                                rhs_v.push_back(nas[i].rhs);
+                            }
+                        }
+                        if (lin_idx.empty()) return false;
+                        if (leap_cl.template_atoms.empty()) {
+                            leap_sig = sig;
+                            leap_cl.template_atoms = std::move(nas);
+                            leap_cl.linear_indices = std::move(lin_idx);
+                        } else if (sig != leap_sig) {
+                            return false;
+                        }
+                        for (const auto& ob : leap_cl.obs) {
+                            if (ob.rhs_vec == rhs_v) return false;
+                        }
+                        ClusterObservation ob;
+                        ob.level = probe_lvl;
+                        ob.rhs_vec = std::move(rhs_v);
+                        ob.model_point = guide.extract_model_point(rel_id, step_mvals);
+                        ob.orig_pob_lits = step_lits;
+                        leap_cl.obs.push_back(std::move(ob));
+                        return true;
+                    };
+
+                    std::vector<Term*> step_cur = pre_lits;
+                    std::vector<Term*> last_step_mvals = first_self_mvals;
+                    (void)record_leap_step(step_cur, last_step_mvals);
+
+                    for (uint32_t unroll = 0; unroll < 3 && gg_budget_ok(); ++unroll) {
+                        if (timeout && timeout->is_termination_requested()) return false;
+                        charge_rel_check(rel_id);
+                        PropCheckResult ur = prop.check_rel_transition(
+                            rel_id, probe_lvl, step_cur, /*use_self_inductive=*/true);
+                        if (ur.status == LBool::UNSAT) {
+                            if (shrink_and_absorb(rel_id, probe_lvl, step_cur, ur)) {
+                                leap_absorbed = true;
+                            }
+                            break;
+                        }
+                        if (ur.status != LBool::SAT) break;
+                        const HornClause& usc = prob.clauses[ur.sat_clause_id];
+                        if (usc.body.empty()) break; // Reached base fact: stop phase leap!
+                        size_t self_bi = usc.body.size();
+                        for (size_t bi = 0; bi < usc.body.size(); ++bi) {
+                            if (usc.body[bi].rel_id == rel_id) { self_bi = bi; break; }
+                        }
+                        if (self_bi >= usc.body.size()) break;
+
+                        mbp::EvalFn uev = prop.make_rel_model_eval(
+                            rel_id, ur.sat_clause_local_idx, static_cast<int>(self_bi));
+                        std::vector<int8_t> umay(usc.body.size(), ChcPropSolver::SLOT_MAY);
+                        Term* next_cube = project_clause_slot_mbp(
+                            usc, self_bi, probe_lvl, mk_conj(th, step_cur), umay, {}, uev);
+                        std::vector<Term*> next_lits;
+                        flatten_conjunction(next_cube, next_lits);
+                        if (next_lits.empty() || next_lits.size() > 6) break;
+                        last_step_mvals = extract_rel_model_vals(prob, rel_id, uev);
+                        if (!record_leap_step(next_lits, last_step_mvals)) break;
+                        step_cur = std::move(next_lits);
+                    }
+
+                    if (!leap_absorbed && leap_cl.obs.size() >= 3 && gg_budget_ok()) {
+                        auto leap_cands = guide.synthesize_subsume_candidates(leap_cl);
+                        auto leap_proj = guide.synthesize_project_pobs(rel_id, step_cur, last_step_mvals);
+                        for (auto& pc : leap_proj) leap_cands.push_back(std::move(pc));
+                        std::stable_sort(leap_cands.begin(), leap_cands.end(),
+                                         [](const GuidanceCandidate& a, const GuidanceCandidate& b) {
+                                             return a.priority < b.priority;
+                                         });
+                        uint32_t leap_tried = 0;
+                        for (const GuidanceCandidate& lc : leap_cands) {
+                            if (leap_tried >= 4 || !gg_budget_ok()) break;
+                            if (lc.priority > 1) continue;
+                            if (timeout && timeout->is_termination_requested()) return false;
+                            ++leap_tried;
+                            bool l_init = false;
+                            std::vector<Term*> l_safe;
+                            if (verify_cand_at_level(lc.cube_lits, probe_lvl, l_init, l_safe, leap_depth + 1)) {
+                                leap_absorbed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (leap_absorbed) continue; // Earlier-phase invariant learned -> retry `cur`!
+                }
+
+                // C4: If probing at finite level `body_lvl >= 1`, try blocking `pre_lits` at `body_lvl - 1`!
+                if (tier == 0 && probe_lvl != ChcPropSolver::INF_LEVEL && probe_lvl >= 1 &&
+                    gg_budget_ok()) {
+                    charge_rel_check(rel_id);
                     PropCheckResult br = prop.check_rel_transition(
                         rel_id, probe_lvl - 1, pre_lits, /*use_self_inductive=*/true);
                     if (br.status == LBool::UNSAT) {
@@ -1540,22 +2739,41 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
             return false;
         };
 
+        auto enqueue_may_pob = [&](const std::vector<Term*>& spawn_vec, uint32_t spawn_lvl) {
+            if (!allow_may_pob_tier || active_pobs_ptr == nullptr || active_pq_ptr == nullptr ||
+                active_total_pobs_ptr == nullptr ||
+                gg_may_pobs_spawned >= cfg.gg_max_may_pobs ||
+                *active_total_pobs_ptr >= cfg.max_pobs || spawn_vec.empty()) {
+                return;
+            }
+            Term* spawn_cube = simplify_chc_term(th, mk_conj(th, spawn_vec));
+            if (spawn_cube && spawn_cube != th.true_term() && spawn_cube != th.false_term() &&
+                prop.is_blocked_in_frame(rel_id, spawn_lvl, spawn_vec) != LBool::UNSAT) {
+                uint32_t mpid = static_cast<uint32_t>(active_pobs_ptr->size());
+                std::vector<Term*> mvals(bad_model_vals.begin(), bad_model_vals.end());
+                active_pobs_ptr->push_back(
+                    Pob{mpid, UINT32_MAX, rel_id, spawn_lvl, 1, spawn_cube, false, /*is_conjecture=*/true,
+                        static_cast<uint8_t>(source_conj_gen + 1), UINT64_MAX, std::move(mvals)});
+                active_pq_ptr->push(mpid);
+                ++(*active_total_pobs_ptr);
+                ++gg_may_pobs_spawned;
+            }
+        };
+
         bool any_absorbed = false;
         uint32_t cands_tried = 0;
         const uint32_t primary_probe_lvl =
-            (compact_rel || learned_lvl == ChcPropSolver::INF_LEVEL) ? ChcPropSolver::INF_LEVEL
-                                                                     : body_lvl;
+            (tier == 0 || learned_lvl == ChcPropSolver::INF_LEVEL) ? ChcPropSolver::INF_LEVEL
+                                                                   : body_lvl;
         for (const GuidanceCandidate& gc : candidates) {
-            if (cands_tried >= max_cands_here || gg_verifications >= gg_max_verifications) break;
+            if (cands_tried >= max_cands_here || !gg_budget_ok()) break;
+            if (gc.priority > max_prio_here) continue;
             if (timeout && timeout->is_termination_requested()) break;
             ++cands_tried;
 
             bool passed_init = false;
             std::vector<Term*> best_init_safe;
-            // On compact linear relations, try global INF_LEVEL inductiveness first;
-            // on nonlinear / multi-clause relations, probe at `primary_probe_lvl` so we never
-            // instantiate dozens of unused clause solvers at body_lvl == 0!
-            if (verify_cand_at_level(gc.cube_lits, primary_probe_lvl, passed_init, best_init_safe)) {
+            if (verify_cand_at_level(gc.cube_lits, primary_probe_lvl, passed_init, best_init_safe, 0)) {
                 any_absorbed = true;
                 if (!triggered_key.empty()) guide.mark_cluster_subsumed(rel_id, triggered_key);
                 uint32_t blk_check_lvl = (primary_probe_lvl == ChcPropSolver::INF_LEVEL)
@@ -1568,13 +2786,13 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 continue;
             }
 
-            // If INF_LEVEL passed Init but failed Trans, try absorbing at finite `body_lvl` (when >= 1).
-            if (primary_probe_lvl == ChcPropSolver::INF_LEVEL && passed_init &&
-                body_lvl >= 1 && body_lvl != ChcPropSolver::INF_LEVEL) {
+            // If INF_LEVEL passed Init but failed Trans, try absorbing at finite `body_lvl` on linear problems.
+            if (prob_is_linear && primary_probe_lvl == ChcPropSolver::INF_LEVEL && passed_init &&
+                body_lvl >= 1 && body_lvl != ChcPropSolver::INF_LEVEL && gg_budget_ok()) {
                 const auto& probe_vec = best_init_safe.empty() ? gc.cube_lits : best_init_safe;
                 bool dummy_init = false;
                 std::vector<Term*> dummy_safe;
-                if (verify_cand_at_level(probe_vec, body_lvl, dummy_init, dummy_safe)) {
+                if (verify_cand_at_level(probe_vec, body_lvl, dummy_init, dummy_safe, 0)) {
                     any_absorbed = true;
                     if (!triggered_key.empty()) guide.mark_cluster_subsumed(rel_id, triggered_key);
                     if (bad_cube_lits.empty() ||
@@ -1585,30 +2803,36 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 }
             }
 
-            // Targeted May-POB fallback: if a high-priority conjecture passed Init cleanly on a
-            // compact linear relation but needs multi-step backward refinement, enqueue it as a
-            // bounded conjecture may-POB!
-            if (compact_rel && passed_init && gc.allow_may_pob && gc.priority <= 1 &&
-                active_pobs_ptr != nullptr && active_pq_ptr != nullptr &&
-                active_total_pobs_ptr != nullptr &&
-                gg_may_pobs_spawned < cfg.gg_max_may_pobs &&
-                *active_total_pobs_ptr < cfg.max_pobs) {
+            // Targeted GSpacer Conjecture / Project May-POB fallback:
+            // If a high-priority conjecture passed Init cleanly but needs multi-step backward
+            // refinement, enqueue it (and any Init-safe MBP-projected Global POB) as a bounded May-POB!
+            if (allow_may_pob_tier && passed_init && gc.allow_may_pob && gc.priority <= 1 &&
+                gg_may_pobs_spawned < cfg.gg_max_may_pobs) {
                 const auto& spawn_vec = best_init_safe.empty() ? gc.cube_lits : best_init_safe;
-                Term* spawn_cube = simplify_chc_term(th, mk_conj(th, spawn_vec));
                 uint32_t spawn_lvl = std::min<uint32_t>(
                     std::max<uint32_t>(1u, active_frontier_N),
                     std::max<uint32_t>(1u, body_lvl + 1));
-                if (spawn_cube && spawn_cube != th.true_term() && spawn_cube != th.false_term() &&
-                    prop.is_blocked_in_frame(rel_id, spawn_lvl, spawn_vec) != LBool::UNSAT) {
-                    uint32_t mpid = static_cast<uint32_t>(active_pobs_ptr->size());
-                    std::vector<Term*> mvals(bad_model_vals.begin(), bad_model_vals.end());
-                    active_pobs_ptr->push_back(
-                        Pob{mpid, rel_id, spawn_lvl, 1, spawn_cube, false, /*is_conjecture=*/true, std::move(mvals)});
-                    active_pq_ptr->push(mpid);
-                    ++(*active_total_pobs_ptr);
-                    ++gg_may_pobs_spawned;
+                enqueue_may_pob(spawn_vec, spawn_lvl);
+
+                if (tier == 0 && !bad_model_vals.empty() && gg_budget_ok() &&
+                    gg_may_pobs_spawned < cfg.gg_max_may_pobs) {
+                    auto proj_pobs = guide.synthesize_project_pobs(
+                        rel_id, spawn_vec, bad_model_vals, triggered_key);
+                    for (const auto& pp : proj_pobs) {
+                        if (gg_may_pobs_spawned >= cfg.gg_max_may_pobs || !gg_budget_ok()) break;
+                        charge_rel_check(rel_id);
+                        PropCheckResult p_init = prop.check_rel_transition(rel_id, 0, pp.cube_lits, false);
+                        if (p_init.status == LBool::UNSAT) {
+                            enqueue_may_pob(pp.cube_lits, spawn_lvl);
+                            break;
+                        }
+                    }
                 }
             }
+        }
+        // Deferred non-negativity seeding if standard candidates could not absorb yet!
+        if (!any_absorbed && try_seed_nonneg_once()) {
+            any_absorbed = true;
         }
         return any_absorbed;
     };
@@ -1634,7 +2858,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
         uint32_t cur_lvl = (init_block_lvl == 0) ? (body_lvl + 1) : init_block_lvl;
         bool found_single_ind = false;
         if (ctg_depth == 0 && body_lvl == 0 && orig_lits.size() >= 2 && orig_lits.size() <= 6 &&
-            init_block_lvl != ChcPropSolver::INF_LEVEL) {
+            init_block_lvl != ChcPropSolver::INF_LEVEL && rel_max_clause_dag[rel_id] <= 256) {
             std::vector<Term*> sorted_single = orig_lits;
             std::stable_sort(sorted_single.begin(), sorted_single.end(),
                              [](const Term* a, const Term* b) {
@@ -1660,13 +2884,34 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
             for (size_t idx : init_core_indices) {
                 if (idx < orig_lits.size()) lits.push_back(orig_lits[idx]);
             }
+            // Order literals so concrete/single-var/large-DAG literals are tried for dropping FIRST,
+            // preserving compact multi-variable relational & DT tester literals in the core!
+            if (lits.size() >= 2) {
+                auto drop_priority = [](const Term* t) -> int {
+                    if (!t) return 0;
+                    const size_t nv = t->free_vars().size();
+                    const size_t sz = dag_size(t);
+                    int sc = 0;
+                    if (nv <= 1) sc += 40;
+                    if (t->is_application() && t->as_app()->function()->name() == smtlib::EQUALS) sc += 20;
+                    if (t->is_application() && t->as_app()->function()->is_tester()) sc -= 25;
+                    sc += static_cast<int>(std::min<size_t>(sz, 32));
+                    return sc;
+                };
+                std::stable_sort(lits.begin(), lits.end(), [&](const Term* a, const Term* b) {
+                    return drop_priority(a) > drop_priority(b);
+                });
+            }
         }
         if (lits.empty()) {
             return {th.false_term(), cur_lvl};
         }
 
         // 2. MIC + CTG literal dropping with relative-inductiveness checks
-        constexpr uint32_t MAX_CTGS_PER_LIT = 3;
+        const bool heavy_rel = (rel_max_clause_dag[rel_id] > 256 || prob.rels[rel_id].arity() > 12);
+        const uint32_t eff_max_ctgs = heavy_rel ? 1u : (prob.has_datatypes() ? 2u : 3u);
+        const uint32_t eff_max_ctg_depth =
+            heavy_rel ? std::min<uint32_t>(cfg.max_ctg_depth, 1u) : cfg.max_ctg_depth;
         for (size_t i = 0; !found_single_ind && i < lits.size();) {
             if (timeout && timeout->is_termination_requested()) break;
             std::vector<Term*> cand;
@@ -1694,28 +2939,41 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 if (dr.status != LBool::SAT) break;
 
                 // CTG: try blocking the counterexample predecessor at `body_lvl - 1`!
-                if (!cfg.use_ctg || ctg_depth >= cfg.max_ctg_depth ||
-                    body_lvl == 0 || ctg_tries >= MAX_CTGS_PER_LIT) {
+                if (!cfg.use_ctg || ctg_depth >= eff_max_ctg_depth ||
+                    body_lvl == 0 || ctg_tries >= eff_max_ctgs) {
                     break;
                 }
                 const HornClause& sc = prob.clauses[dr.sat_clause_id];
                 if (sc.body.empty()) break; // Fact counterexample cannot be blocked
 
                 // Extract ALL CTG predecessor cubes FIRST while `rel_id`'s SAT model is still active!
-                // (Checking `b_rel` when `b_rel == rel_id` overwrites `rel_id`'s solver model.)
+                // Prioritize non-self / smaller-arity slots on nonlinear clauses.
                 Term* cand_cube = mk_conj(th, cand);
-                size_t slots_to_try = (sc.body.size() == 1) ? 1u : std::min<size_t>(sc.body.size(), 2u);
+                std::vector<size_t> slot_order(sc.body.size());
+                for (size_t bi = 0; bi < sc.body.size(); ++bi) slot_order[bi] = bi;
+                if (sc.body.size() > 1) {
+                    std::stable_sort(slot_order.begin(), slot_order.end(), [&](size_t a, size_t b) {
+                        bool sa = (sc.body[a].rel_id != rel_id);
+                        bool sb = (sc.body[b].rel_id != rel_id);
+                        if (sa != sb) return sa;
+                        return prob.rels[sc.body[a].rel_id].arity() < prob.rels[sc.body[b].rel_id].arity();
+                    });
+                }
+                size_t slots_to_try = (sc.body.size() == 1) ? 1u : std::min<size_t>(sc.body.size(), 3u);
                 std::vector<std::pair<uint32_t, std::vector<Term*>>> ctg_candidates;
                 ctg_candidates.reserve(slots_to_try);
                 std::vector<int8_t> all_may(sc.body.size(), ChcPropSolver::SLOT_MAY);
-                for (size_t bi = 0; bi < slots_to_try; ++bi) {
+                for (size_t si = 0; si < slots_to_try; ++si) {
+                    size_t bi = slot_order[si];
                     mbp::EvalFn ctg_eval = prop.make_rel_model_eval(
                         rel_id, dr.sat_clause_local_idx, static_cast<int>(bi));
                     Term* ctg_cube = project_clause_slot_mbp(
                         sc, bi, body_lvl, cand_cube, all_may, {}, ctg_eval);
                     std::vector<Term*> ctg_lits;
                     flatten_conjunction(ctg_cube, ctg_lits);
-                    ctg_candidates.emplace_back(sc.body[bi].rel_id, std::move(ctg_lits));
+                    if (!ctg_lits.empty()) {
+                        ctg_candidates.emplace_back(sc.body[bi].rel_id, std::move(ctg_lits));
+                    }
                 }
 
                 bool blocked_any_ctg = false;
@@ -1744,17 +3002,153 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
             if (dropped && i > lits.size()) i = lits.size();
         }
 
+        // 2b. Datatype Constructor Generalization (ADT-LIA / ADT-Spacer):
+        //     Weaken concrete constructor equalities `(= x (C a_1 ... a_k))` (k >= 1) to:
+        //       (a) just constructor tester `((_ is C) x)` if already blocked (blocks ALL `C(...)` at once!)
+        //       (b) tester + selector unfolding `((_ is C) x) /\ (= (sel_j x) a_j)` with MIC literal
+        //           dropping of irrelevant payload fields (e.g. drops `(= (head x) 2)` while keeping
+        //           `((_ is cons) x) /\ (= (tail x) nil)`, preventing infinite payload enumeration!).
+        if (prob.has_datatypes() && ctg_depth == 0 && !lits.empty() && lits.size() <= 8) {
+            uint32_t dt_gen_steps = 0;
+            for (size_t i = 0; i < lits.size() && dt_gen_steps < 6;) {
+                if (timeout && timeout->is_termination_requested()) break;
+                Term* lhs = nullptr;
+                ApplicationTerm* ctor_app = nullptr;
+                if (!match_dt_ctor_eq(lits[i], lhs, ctor_app)) {
+                    ++i;
+                    continue;
+                }
+                Sort* ds = lhs->sort()->real_sort();
+                SortSymbol* dsym = ds->symbol();
+                if (dsym->dt_constructors().size() < 2) {
+                    ++i;
+                    continue;
+                }
+                size_t ci = 0;
+                if (!find_dt_ctor_idx(dsym, ctor_app->function()->name(), ci)) {
+                    ++i;
+                    continue;
+                }
+                ++dt_gen_steps;
+                FunctionSymbol* tst_fn = th.instantiate_dt_tester(dsym, ctor_app->function()->name(), ds);
+                Term* tst_lit = simplify_chc_term(th, th.term(tst_fn, lhs));
+
+                // (a) Direct tester weakening `(= lhs (C ...))` -> `((_ is C) lhs)` for payloaded ADTs
+                //     (e.g. `conslistOfInt(Int, list)`, `node(Int, tree, tree)`) so irrelevant concrete
+                //     payloads are generalized immediately without slowing pure unary Peano `Nat` UNSAT.
+                bool has_non_dt_payload = false;
+                for (Term* p : ctor_app->parameters()) {
+                    if (!p->sort()->real_sort()->is_datatype_sort()) {
+                        has_non_dt_payload = true;
+                        break;
+                    }
+                }
+                if (has_non_dt_payload) {
+                    std::vector<Term*> cand = lits;
+                    cand[i] = tst_lit;
+                    PropCheckResult tr = prop.check_rel_transition(
+                        rel_id, body_lvl, cand, /*use_self_inductive=*/true);
+                    if (tr.status == LBool::UNSAT) {
+                        std::vector<Term*> shrunk;
+                        shrunk.reserve(tr.core_indices.size());
+                        for (size_t idx : tr.core_indices) {
+                            if (idx < cand.size()) shrunk.push_back(cand[idx]);
+                        }
+                        lits = std::move(shrunk);
+                        cur_lvl = (tr.block_level == 0) ? (body_lvl + 1) : tr.block_level;
+                        if (i > lits.size()) i = lits.size();
+                        continue;
+                    }
+                }
+
+                // (b) 1-level selector unfolding ONLY for payloaded constructors (e.g. `cons(Int, list)`,
+                //     `node(Int, tree, tree)`) so irrelevant concrete payloads like `head = 2` are dropped
+                //     without injecting nested selectors on pure unary Peano `Nat` terms!
+                const size_t ar = ctor_app->num_params();
+                if (has_non_dt_payload && ar >= 2 && ar <= 4 && lits.size() + ar <= 12) {
+                    std::vector<Term*> unfolded;
+                    unfolded.reserve(lits.size() + ar);
+                    for (size_t j = 0; j < lits.size(); ++j) {
+                        if (j != i) unfolded.push_back(lits[j]);
+                    }
+                    unfolded.push_back(tst_lit);
+                    // Put non-datatype payload fields (Int/Bool/Real) FIRST so they are tried for dropping first!
+                    std::vector<size_t> sel_order(ar);
+                    for (size_t s = 0; s < ar; ++s) sel_order[s] = s;
+                    std::stable_sort(sel_order.begin(), sel_order.end(), [&](size_t a, size_t b) {
+                        bool da = ctor_app->param(a)->sort()->real_sort()->is_datatype_sort();
+                        bool db = ctor_app->param(b)->sort()->real_sort()->is_datatype_sort();
+                        return !da && db;
+                    });
+                    size_t sel_start = unfolded.size();
+                    for (size_t s : sel_order) {
+                        FunctionSymbol* sel_fn = th.instantiate_dt_selector(dsym, ci, s, ds->args());
+                        Term* sel_eq = simplify_chc_term(
+                            th, th.mk_eq(th.term(sel_fn, lhs), ctor_app->param(s)));
+                        unfolded.push_back(sel_eq);
+                    }
+
+                    bool any_sel_generalized = false;
+                    uint32_t uf_lvl = cur_lvl;
+                    for (size_t k = sel_start; k < unfolded.size();) {
+                        if (timeout && timeout->is_termination_requested()) break;
+                        // Try dropping selector equality `unfolded[k]` completely.
+                        std::vector<Term*> drop_cand;
+                        drop_cand.reserve(unfolded.size() - 1);
+                        for (size_t j = 0; j < unfolded.size(); ++j) {
+                            if (j != k) drop_cand.push_back(unfolded[j]);
+                        }
+                        PropCheckResult dr = prop.check_rel_transition(
+                            rel_id, body_lvl, drop_cand, /*use_self_inductive=*/true);
+                        if (dr.status == LBool::UNSAT) {
+                            unfolded.erase(unfolded.begin() + static_cast<std::ptrdiff_t>(k));
+                            uf_lvl = (dr.block_level == 0) ? (body_lvl + 1) : dr.block_level;
+                            any_sel_generalized = true;
+                            continue;
+                        }
+                        // Otherwise, if `unfolded[k]` is itself `(= (sel lhs) (C2 ...))`, try weakening to tester!
+                        Term* sub_lhs = nullptr;
+                        ApplicationTerm* sub_ctor = nullptr;
+                        if (match_dt_ctor_eq(unfolded[k], sub_lhs, sub_ctor)) {
+                            Sort* sds = sub_lhs->sort()->real_sort();
+                            FunctionSymbol* stst = th.instantiate_dt_tester(
+                                sds->symbol(), sub_ctor->function()->name(), sds);
+                            Term* stst_lit = simplify_chc_term(th, th.term(stst, sub_lhs));
+                            std::vector<Term*> weak_cand = unfolded;
+                            weak_cand[k] = stst_lit;
+                            PropCheckResult wr = prop.check_rel_transition(
+                                rel_id, body_lvl, weak_cand, /*use_self_inductive=*/true);
+                            if (wr.status == LBool::UNSAT) {
+                                unfolded[k] = stst_lit;
+                                uf_lvl = (wr.block_level == 0) ? (body_lvl + 1) : wr.block_level;
+                                any_sel_generalized = true;
+                            }
+                        }
+                        ++k;
+                    }
+                    if (any_sel_generalized) {
+                        lits = std::move(unfolded);
+                        cur_lvl = uf_lvl;
+                        continue; // Re-scan from `i` in case more DT equalities can be generalized!
+                    }
+                }
+                ++i;
+            }
+        }
+
         Term* mic_lemma = simplify_chc_term(th, th.mk_not(mk_conj(th, lits)));
 
         // 3. Optional IUC / Craig interpolation over ALL defining clauses of `rel_id` at `body_lvl`
         //    to synthesize linear-combination lemmas (e.g. a*x + b*y >= c) when MIC left >= 2 literals.
-        //    Rate-limited with exponential backoff on misses so failed proof calls never stall Spacer.
+        //    Skipped on DT/Array/BV and rate-limited with exponential backoff so misses never stall Spacer.
         bool try_interp = cfg.use_interp_gen && ctg_depth == 0 && lits.size() >= 2 &&
-                          cur_lvl != ChcPropSolver::INF_LEVEL && !prob.has_bv() &&
+                          cur_lvl != ChcPropSolver::INF_LEVEL &&
+                          !prob.has_bv() && !prob.has_datatypes() && !prob.has_arrays() &&
                           (prob.has_ints() || prob.has_reals()) &&
-                          prob.rels[rel_id].arity() <= 16 &&
+                          prob.rels[rel_id].arity() <= 10 &&
                           prop.head_clauses(rel_id).size() <= 6 &&
-                          interp_calls_total < 40;
+                          rel_max_clause_dag[rel_id] <= 180 &&
+                          interp_calls_total < 24;
         if (try_interp && interp_skip_countdown > 0) {
             --interp_skip_countdown;
             try_interp = false;
@@ -1770,7 +3164,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
             for (uint32_t ci : hcs) {
                 const HornClause& c = prob.clauses[ci];
                 if (body_lvl == 0 && !c.body.empty()) continue;
-                if (c.constraint && dag_size(c.constraint) > 256) {
+                if (c.constraint && dag_size(c.constraint) > 180) {
                     branches.clear();
                     break;
                 }
@@ -1799,13 +3193,13 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 branches.push_back(br);
             }
 
-            if (!branches.empty() && total_frame_lits <= 24 && total_branch_nodes <= 320 &&
+            if (!branches.empty() && total_frame_lits <= 20 && total_branch_nodes <= 240 &&
                 (!timeout || !timeout->is_termination_requested())) {
                 ++interp_calls_total;
                 TimeoutHandler itp_to;
-                int64_t budget_ms = 25;
+                int64_t budget_ms = 15;
                 if (timeout && timeout->has_timeout()) {
-                    budget_ms = std::min<int64_t>(budget_ms, std::max<int64_t>(1, timeout->remaining_ms() / 8));
+                    budget_ms = std::min<int64_t>(budget_ms, std::max<int64_t>(1, timeout->remaining_ms() / 10));
                 }
                 itp_to.set_timeout_ms(budget_ms);
 
@@ -1830,26 +3224,34 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                     }
                 }
                 ++interp_fail_streak;
-                interp_skip_countdown = std::min<uint32_t>(16u, 1u << std::min<uint32_t>(interp_fail_streak, 4u));
+                interp_skip_countdown = std::min<uint32_t>(24u, 1u << std::min<uint32_t>(interp_fail_streak, 4u));
             }
         }
 
-        // Record for Global Guidance (or legacy constant-drift widening when ablated).
+        // Record for Global Guidance (with lightweight constant-drift fallback when GG skips
+        // a Tier-3 relation, exhausts budget, or does not absorb on a nonlinear relation!).
         if (ctg_depth == 0) {
             uint32_t eff_lvl = (cur_lvl == ChcPropSolver::INF_LEVEL)
                                    ? ChcPropSolver::INF_LEVEL
                                    : std::max<uint32_t>(cur_lvl, body_lvl + 1);
             add_lemma_up_to(rel_id, eff_lvl, mic_lemma);
-            if (cfg.use_global_guidance && (prob.has_ints() || prob.has_reals()) && !prob.has_bv()) {
+            bool gg_absorbed_here = false;
+            if (gg_enabled && gg_budget_ok() && gg_rel_tier(rel_id) < 3) {
+                const auto obs_t0 = std::chrono::steady_clock::now();
                 std::vector<GuidanceCandidate> gg_cands;
                 std::string trig_key;
                 guide.observe_lemma(rel_id, eff_lvl, lits, orig_lits, pob_model_vals,
                                     gg_cands, &trig_key);
+                gg_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - obs_t0)
+                                     .count();
                 if (!gg_cands.empty()) {
-                    run_global_guidance(rel_id, body_lvl, eff_lvl, gg_cands, trig_key,
-                                        orig_lits, pob_model_vals);
+                    gg_absorbed_here = run_global_guidance(
+                        rel_id, body_lvl, eff_lvl, gg_cands, trig_key, orig_lits, pob_model_vals);
                 }
-            } else {
+            }
+            if (!gg_absorbed_here &&
+                (!gg_enabled || (!prob_is_linear && rel_max_clause_dag[rel_id] <= 256))) {
                 try_constant_drift_widening(rel_id, body_lvl, eff_lvl, lits);
             }
         }
@@ -1866,8 +3268,10 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                                             uint32_t body_lvl,
                                             Term* head_cube,
                                             const std::vector<Term*>& head_cube_lits,
+                                            uint32_t parent_pob_id,
                                             uint32_t child_depth,
                                             bool child_is_conjecture,
+                                            uint8_t child_conj_gen,
                                             std::vector<Pob>& pobs,
                                             std::priority_queue<uint32_t, std::vector<uint32_t>, PobCmp>& pq,
                                             uint32_t& total_pobs_created) -> bool {
@@ -1885,23 +3289,51 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
         auto push_for_slot = [&](size_t target_k,
                                  const std::vector<int8_t>& modes,
                                  const std::vector<uint32_t>& must_rids) {
+            uint32_t target_rel = c.body[target_k].rel_id;
             mbp::EvalFn ev = is_query
                                  ? prop.make_query_model_eval(rel_or_qidx, static_cast<int>(target_k))
                                  : prop.make_rel_model_eval(rel_or_qidx, clause_local_idx, static_cast<int>(target_k));
             Term* pred_cube = project_clause_slot_mbp(
                 c, target_k, body_lvl, head_cube, modes, must_rids, ev);
-            std::vector<Term*> mvals = (gg_enabled && prob_is_linear)
-                                           ? extract_rel_model_vals(prob, c.body[target_k].rel_id, ev)
+            // Safeguard against any MBP corner case producing an over-strong cube already blocked
+            // in F[body_lvl]: cleanly fall back to the exact model-value cube!
+            if (body_lvl > 0 && pred_cube && pred_cube != th.true_term()) {
+                std::vector<Term*> plits;
+                flatten_conjunction(pred_cube, plits);
+                if (!plits.empty() &&
+                    prop.is_blocked_in_frame(target_rel, body_lvl, plits) == LBool::UNSAT) {
+                    pred_cube = project_clause_slot_mbp(
+                        c, target_k, body_lvl, head_cube, modes, must_rids, ev, /*force_no_mbp=*/true);
+                }
+            }
+            std::vector<Term*> mvals = (gg_enabled && gg_budget_ok() && gg_rel_tier(target_rel) < 3)
+                                           ? extract_rel_model_vals(prob, target_rel, ev)
                                            : std::vector<Term*>{};
             uint32_t npid = static_cast<uint32_t>(pobs.size());
-            pobs.push_back(Pob{npid, c.body[target_k].rel_id, body_lvl, child_depth, pred_cube,
-                               false, child_is_conjecture, std::move(mvals)});
+            pobs.push_back(Pob{npid, parent_pob_id, target_rel, body_lvl, child_depth, pred_cube,
+                               false, child_is_conjecture, child_conj_gen, UINT64_MAX, std::move(mvals)});
             pq.push(npid);
             ++total_pobs_created;
         };
 
         // Pass 1: Prefer (m - 1) MUST slots + 1 (MAY & !MUST) slot so MBP fixes m-1 slots to ReachFacts!
+        // Preserves natural clause order `0..m-1` by default, switching to ascending ReachFact
+        // count ONLY on severe starvation (`max_rf >= 8 && max_rf >= 4 * min_rf`).
+        std::vector<size_t> pass1_order(m);
+        size_t min_rf = SIZE_MAX, max_rf = 0;
         for (size_t k = 0; k < m; ++k) {
+            pass1_order[k] = k;
+            size_t rfs = prop.reach_facts_for(c.body[k].rel_id).size();
+            if (rfs < min_rf) min_rf = rfs;
+            if (rfs > max_rf) max_rf = rfs;
+        }
+        if (max_rf >= 8 && max_rf >= 4 * std::max<size_t>(1u, min_rf)) {
+            std::stable_sort(pass1_order.begin(), pass1_order.end(), [&](size_t a, size_t b) {
+                return prop.reach_facts_for(c.body[a].rel_id).size() <
+                       prop.reach_facts_for(c.body[b].rel_id).size();
+            });
+        }
+        for (size_t k : pass1_order) {
             if (timeout && timeout->is_termination_requested()) return false;
             bool others_have_rf = true;
             for (size_t j = 0; j < m; ++j) {
@@ -1920,8 +3352,8 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
             }
         }
 
-        // Pass 2: Complete partition scan: prefix [0..k-1] MUST, slot k (MAY & !MUST), suffix [k+1..m-1] MAY.
-        // Try largest k first to reuse as many existing ReachFacts as possible.
+        // Pass 2: Complete deterministic partition scan: prefix [0..k-1] MUST, slot k (MAY & !MUST),
+        // suffix [k+1..m-1] MAY. Try largest k first to maximize ReachFact reuse in clause order.
         for (size_t k = m; k-- > 0;) {
             if (timeout && timeout->is_termination_requested()) return false;
             bool prefix_ok = true;
@@ -1943,6 +3375,26 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
         }
 
         return false;
+    };
+
+    // Sound UNSAT return helper: when background uninterpreted symbols exist, ReachFacts
+    // derived across independent per-clause solvers may pick inconsistent interpretations
+    // of shared background constants, so always verify the full counterexample tree via
+    // ChcVerifier before committing to UNSAT!
+    auto try_commit_unsat = [&](uint32_t qci,
+                                const std::vector<uint32_t>& body_rids,
+                                uint32_t cur_N) -> bool {
+        ChcCounterexample cand_cex = build_cex_from_reach(qci, body_rids);
+        if (!prob.bg_funs.empty()) {
+            std::string verr;
+            if (!ChcVerifier::verify_counterexample(prob, cand_cex, verr)) {
+                return false;
+            }
+        }
+        res.status = LBool::UNSAT;
+        res.cex = std::move(cand_cex);
+        res.frames = export_frames(cur_N);
+        return true;
     };
 
     // 1. Main Spacer/PDR frontier loop: N = 0, 1, 2, ...
@@ -1980,10 +3432,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
 
                 // Fast incremental concrete reachability check (MUST) first!
                 std::vector<uint32_t> r_children;
-                if (prop.check_query_must(qi, r_children)) {
-                    res.status = LBool::UNSAT;
-                    res.cex = build_cex_from_reach(qci, r_children);
-                    res.frames = export_frames(N);
+                if (prop.check_query_must(qi, r_children) && try_commit_unsat(qci, r_children, N)) {
                     return res;
                 }
 
@@ -2017,22 +3466,42 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                     mbp::EvalFn qev = prop.make_query_model_eval(qi, 0);
                     std::vector<int8_t> one_may{ChcPropSolver::SLOT_MAY};
                     Term* cube = project_clause_slot_mbp(qc, 0, N, nullptr, one_may, {}, qev);
-                    std::vector<Term*> qmvals = (gg_enabled && prob_is_linear)
-                                                    ? extract_rel_model_vals(prob, qc.body[0].rel_id, qev)
+                    uint32_t qrel = qc.body[0].rel_id;
+                    if (N > 0 && cube && cube != th.true_term()) {
+                        std::vector<Term*> qlits;
+                        flatten_conjunction(cube, qlits);
+                        if (!qlits.empty() &&
+                            prop.is_blocked_in_frame(qrel, N, qlits) == LBool::UNSAT) {
+                            cube = project_clause_slot_mbp(
+                                qc, 0, N, nullptr, one_may, {}, qev, /*force_no_mbp=*/true);
+                        }
+                    }
+                    std::vector<Term*> qmvals = (gg_enabled && gg_budget_ok() && gg_rel_tier(qrel) < 3)
+                                                    ? extract_rel_model_vals(prob, qrel, qev)
                                                     : std::vector<Term*>{};
                     uint32_t pid = static_cast<uint32_t>(pobs.size());
-                    pobs.push_back(Pob{pid, qc.body[0].rel_id, N, 1, cube, false, false, std::move(qmvals)});
+                    pobs.push_back(Pob{pid, UINT32_MAX, qrel, N, 1, cube, false, false, 0, UINT64_MAX, std::move(qmvals)});
                     pq.push(pid);
                     ++total_pobs_created;
                 } else {
                     if (!expand_nonlinear_predecessor(
-                            true, qi, 0, qci, N, nullptr, {}, 1, false, pobs, pq, total_pobs_created)) {
+                            true, qi, 0, qci, N, nullptr, {}, UINT32_MAX, 1, false, 0, pobs, pq, total_pobs_created)) {
                         res.status = LBool::UNKNOWN;
                         res.reason_unknown = "nonlinear-query-split-failed";
                         res.frames = export_frames(N);
                         return res;
                     }
                 }
+
+                // Close a speculative conjecture POB and all conjecture ancestors waiting on it
+                // so aborting a conjecture branch never causes its parent to re-expand in a loop!
+                auto abort_conj_chain = [&](uint32_t start_pid) {
+                    uint32_t cur_id = start_pid;
+                    while (cur_id != UINT32_MAX && cur_id < pobs.size() && pobs[cur_id].is_conjecture) {
+                        pobs[cur_id].closed = true;
+                        cur_id = pobs[cur_id].parent_id;
+                    }
+                };
 
                 bool progressed = false;
                 while (!pq.empty()) {
@@ -2058,6 +3527,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                     Term* cube = pobs[pid].cube;
                     const uint32_t depth = pobs[pid].depth;
                     const bool is_conj = pobs[pid].is_conjecture;
+                    const uint8_t conj_gen = pobs[pid].conj_gen;
                     const std::vector<Term*> pob_mvals = pobs[pid].model_vals;
 
                     if (lvl == 0) {
@@ -2076,16 +3546,23 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                     }
 
                     // Global Guidance POB observation: detect drifting backward POB chains
-                    // on compact linear relations before local UNSAT cores strip multi-var relations!
-                    if (gg_enabled && prob_is_linear && !is_conj &&
-                        prop.head_clauses(rel_id).size() <= 6) {
+                    // on linear relations (including bounded conjecture POB chains!) before
+                    // local UNSAT cores strip multi-variable relations. On nonlinear CHCs,
+                    // GG triggers from verified learned-lemma clusters (`observe_lemma`) cleanly.
+                    if (gg_enabled && prob_is_linear && gg_budget_ok() &&
+                        gg_rel_tier(rel_id) <= 1u &&
+                        (!is_conj || (conj_gen < 2 && depth <= 5))) {
+                        const auto pob_t0 = std::chrono::steady_clock::now();
                         std::vector<GuidanceCandidate> pob_cands;
                         std::string pob_trig_key;
                         guide.observe_pob(rel_id, lvl, cube_lits, pob_mvals,
                                           pob_cands, &pob_trig_key);
+                        gg_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                             std::chrono::steady_clock::now() - pob_t0)
+                                             .count();
                         if (!pob_cands.empty()) {
                             run_global_guidance(rel_id, lvl > 0 ? lvl - 1 : 0u, lvl, pob_cands,
-                                                pob_trig_key, cube_lits, pob_mvals);
+                                                pob_trig_key, cube_lits, pob_mvals, conj_gen);
                             // Check if Global Guidance already blocked this POB!
                             if (prop.is_blocked_in_frame(rel_id, lvl, cube_lits, &frame_blk_lvl) == LBool::UNSAT) {
                                 pobs[pid].closed = true;
@@ -2095,24 +3572,29 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                         }
                     }
 
-                    // Incremental concrete MUST check (facts or discovered ReachFacts)
-                    uint32_t reached_cid = UINT32_MAX;
-                    std::vector<uint32_t> ch_rids;
-                    std::vector<Term*> hvals;
-                    if (prop.check_rel_must(rel_id, cube_lits, reached_cid, ch_rids, hvals)) {
-                        prop.add_reach_fact(rel_id, reached_cid, std::move(hvals), std::move(ch_rids));
-                        pobs[pid].closed = true;
-                        if (!is_conj) progressed = true;
+                    // Incremental concrete MUST check: skip if no non-fact clause can fire on ReachFacts
+                    // (fact clauses are checked first inside check_rel_transition!) or epoch unchanged.
+                    // Never harvest ReachFacts from speculative conjecture POBs when background symbols exist.
+                    if ((!is_conj || prob.bg_funs.empty()) && can_fire_nonfact_must(rel_id)) {
+                        uint64_t rf_epoch = rel_body_rf_epoch(rel_id);
+                        if (pobs[pid].last_must_rf_epoch != rf_epoch) {
+                            pobs[pid].last_must_rf_epoch = rf_epoch;
+                            uint32_t reached_cid = UINT32_MAX;
+                            std::vector<uint32_t> ch_rids;
+                            std::vector<Term*> hvals;
+                            if (prop.check_rel_must(rel_id, cube_lits, reached_cid, ch_rids, hvals)) {
+                                prop.add_reach_fact(rel_id, reached_cid, std::move(hvals), std::move(ch_rids));
+                                pobs[pid].closed = true;
+                                if (!is_conj) progressed = true;
 
-                        // Immediately check if REAL query is now concretely reachable!
-                        std::vector<uint32_t> qr_ch;
-                        if (prop.check_query_must(qi, qr_ch)) {
-                            res.status = LBool::UNSAT;
-                            res.cex = build_cex_from_reach(qci, qr_ch);
-                            res.frames = export_frames(N);
-                            return res;
+                                // Immediately check if REAL query is now concretely reachable!
+                                std::vector<uint32_t> qr_ch;
+                                if (prop.check_query_must(qi, qr_ch) && try_commit_unsat(qci, qr_ch, N)) {
+                                    return res;
+                                }
+                                continue;
+                            }
                         }
-                        continue;
                     }
 
                     // Persistent per-relation transition check across ALL defining clauses at `lvl - 1`
@@ -2120,7 +3602,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                         rel_id, lvl - 1, cube_lits, /*use_self_inductive=*/false);
                     if (tr.status == LBool::UNKNOWN) {
                         if (is_conj) {
-                            pobs[pid].closed = true;
+                            abort_conj_chain(pid);
                             continue;
                         }
                         res.status = LBool::UNKNOWN;
@@ -2144,7 +3626,8 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                         if (!is_conj && eff_lvl != ChcPropSolver::INF_LEVEL && eff_lvl < N) {
                             uint32_t next_lvl = eff_lvl + 1;
                             uint32_t npid = static_cast<uint32_t>(pobs.size());
-                            pobs.push_back(Pob{npid, rel_id, next_lvl, depth, cube, false, false, pob_mvals});
+                            pobs.push_back(Pob{npid, pobs[pid].parent_id, rel_id, next_lvl, depth, cube,
+                                               false, false, 0, UINT64_MAX, pob_mvals});
                             pq.push(npid);
                             ++total_pobs_created;
                         }
@@ -2152,22 +3635,23 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                         // Defining clause `tr.sat_clause_id` fired at `lvl - 1`!
                         const HornClause& hc = prob.clauses[tr.sat_clause_id];
                         if (hc.body.empty()) {
+                            if (is_conj && !prob.bg_funs.empty()) {
+                                abort_conj_chain(pid);
+                                continue;
+                            }
                             std::vector<Term*> fvals;
                             if (prop.eval_rel_head_ground(rel_id, tr.sat_clause_local_idx, fvals)) {
                                 prop.add_reach_fact(rel_id, tr.sat_clause_id, std::move(fvals), {});
                                 pobs[pid].closed = true;
                                 if (!is_conj) progressed = true;
                                 std::vector<uint32_t> qr_ch;
-                                if (prop.check_query_must(qi, qr_ch)) {
-                                    res.status = LBool::UNSAT;
-                                    res.cex = build_cex_from_reach(qci, qr_ch);
-                                    res.frames = export_frames(N);
+                                if (prop.check_query_must(qi, qr_ch) && try_commit_unsat(qci, qr_ch, N)) {
                                     return res;
                                 }
                                 continue;
                             }
                             if (is_conj) {
-                                pobs[pid].closed = true;
+                                abort_conj_chain(pid);
                                 continue;
                             }
                             res.status = LBool::UNKNOWN;
@@ -2176,9 +3660,11 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                             return res;
                         }
 
-                        // Bound conjecture may-POB expansion depth so speculative POBs never dominate.
-                        if (is_conj && depth >= 3) {
-                            pobs[pid].closed = true;
+                        // Bound conjecture may-POB expansion depth (deep enough to trigger 3-step clusters
+                        // across phase boundaries, aborting the whole speculative chain on cutoff so
+                        // parents never spin re-spawning children!).
+                        if (is_conj && depth >= 6) {
+                            abort_conj_chain(pid);
                             continue;
                         }
 
@@ -2188,22 +3674,33 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                         if (hc.body.size() == 1) {
                             mbp::EvalFn hev = prop.make_rel_model_eval(rel_id, tr.sat_clause_local_idx, 0);
                             std::vector<int8_t> one_may{ChcPropSolver::SLOT_MAY};
+                            uint32_t brel = hc.body[0].rel_id;
                             Term* pred_cube = project_clause_slot_mbp(
                                 hc, 0, lvl - 1, cube, one_may, {}, hev);
-                            std::vector<Term*> pmvals = (gg_enabled && prob_is_linear)
-                                                            ? extract_rel_model_vals(prob, hc.body[0].rel_id, hev)
+                            if (lvl > 1 && pred_cube && pred_cube != th.true_term()) {
+                                std::vector<Term*> plits;
+                                flatten_conjunction(pred_cube, plits);
+                                if (!plits.empty() &&
+                                    prop.is_blocked_in_frame(brel, lvl - 1, plits) == LBool::UNSAT) {
+                                    pred_cube = project_clause_slot_mbp(
+                                        hc, 0, lvl - 1, cube, one_may, {}, hev, /*force_no_mbp=*/true);
+                                }
+                            }
+                            std::vector<Term*> pmvals = (gg_enabled && gg_budget_ok() && gg_rel_tier(brel) < 3)
+                                                            ? extract_rel_model_vals(prob, brel, hev)
                                                             : std::vector<Term*>{};
                             uint32_t npid = static_cast<uint32_t>(pobs.size());
-                            pobs.push_back(Pob{npid, hc.body[0].rel_id, lvl - 1, depth + 1, pred_cube,
-                                               false, is_conj, std::move(pmvals)});
+                            pobs.push_back(Pob{npid, pid, brel, lvl - 1, depth + 1, pred_cube,
+                                               false, is_conj, conj_gen, UINT64_MAX, std::move(pmvals)});
                             pq.push(npid);
                             ++total_pobs_created;
                         } else {
                             if (!expand_nonlinear_predecessor(
                                     false, rel_id, tr.sat_clause_local_idx, tr.sat_clause_id,
-                                    lvl - 1, cube, cube_lits, depth + 1, is_conj, pobs, pq, total_pobs_created)) {
+                                    lvl - 1, cube, cube_lits, pid, depth + 1, is_conj, conj_gen,
+                                    pobs, pq, total_pobs_created)) {
                                 if (is_conj) {
-                                    pobs[pid].closed = true;
+                                    abort_conj_chain(pid);
                                     continue;
                                 }
                                 res.status = LBool::UNKNOWN;
@@ -2231,37 +3728,37 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
         }
 
         // Fast INF_LEVEL fixed-point check: whenever any new INF_LEVEL lemma was learned,
-        // cascade-promote any downstream lemmas (e.g., 0-ary `fail = false` or sequential phases)
-        // that are now inductive modulo F[INF_LEVEL], then check if F[INF_LEVEL] blocks all queries!
+        // cascade-promote any downstream lemmas (e.g., 0-ary `fail = false`, sequential phases,
+        // or compact nonlinear relations) that are now inductive modulo F[INF_LEVEL], then check
+        // if F[INF_LEVEL] blocks all queries!
         auto check_inf_fixed_point = [&]() -> bool {
             if (!has_new_inf_lemma) return false;
             has_new_inf_lemma = false;
-            // Bounded fixed-point promotion pass at INF_LEVEL for compact linear relations / 0-ary `fail`.
-            if (prob_is_linear) {
-                for (uint32_t pass = 0; pass < std::min<uint32_t>(num_rels + 1, 6u); ++pass) {
-                    bool promoted = false;
-                    for (uint32_t r = 0; r < num_rels; ++r) {
-                        if (prob.rels[r].arity() > 0 &&
-                            (prop.head_clauses(r).size() > 4 || prob.rels[r].arity() > 8)) {
-                            continue;
-                        }
-                        for (LemmaEntry& le : rel_lemmas[r]) {
-                            if (le.max_level == ChcPropSolver::INF_LEVEL) continue;
-                            if (timeout && timeout->is_termination_requested()) return false;
-                            if (prob.rels[r].arity() > 0 && le.max_level < N) continue;
-                            std::vector<Term*> neg_lits;
-                            negate_lemma_to_cube_lits(th, le.formula, neg_lits);
-                            PropCheckResult pr = prop.check_rel_transition(
-                                r, ChcPropSolver::INF_LEVEL, neg_lits, /*use_self_inductive=*/true);
-                            if (pr.status == LBool::UNSAT) {
-                                le.max_level = ChcPropSolver::INF_LEVEL;
-                                prop.add_lemma(r, ChcPropSolver::INF_LEVEL, le.formula);
-                                promoted = true;
-                            }
+            // Bounded fixed-point promotion pass at INF_LEVEL for compact relations / 0-ary `fail`.
+            for (uint32_t pass = 0; pass < std::min<uint32_t>(num_rels + 1, 6u); ++pass) {
+                bool promoted = false;
+                for (uint32_t r = 0; r < num_rels; ++r) {
+                    if (prob.rels[r].arity() > 0 &&
+                        (prop.head_clauses(r).size() > 6 || prob.rels[r].arity() > 12 ||
+                         rel_total_clause_dag[r] > 400)) {
+                        continue;
+                    }
+                    for (LemmaEntry& le : rel_lemmas[r]) {
+                        if (le.max_level == ChcPropSolver::INF_LEVEL) continue;
+                        if (timeout && timeout->is_termination_requested()) return false;
+                        if (prob.rels[r].arity() > 0 && le.max_level < N) continue;
+                        std::vector<Term*> neg_lits;
+                        negate_lemma_to_cube_lits(th, le.formula, neg_lits);
+                        PropCheckResult pr = prop.check_rel_transition(
+                            r, ChcPropSolver::INF_LEVEL, neg_lits, /*use_self_inductive=*/true);
+                        if (pr.status == LBool::UNSAT) {
+                            le.max_level = ChcPropSolver::INF_LEVEL;
+                            prop.add_lemma(r, ChcPropSolver::INF_LEVEL, le.formula);
+                            promoted = true;
                         }
                     }
-                    if (!promoted) break;
                 }
+                if (!promoted) break;
             }
             for (uint32_t qi = 0; qi < qclauses.size(); ++qi) {
                 if (timeout && timeout->is_termination_requested()) return false;
