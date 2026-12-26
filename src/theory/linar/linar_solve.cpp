@@ -66,9 +66,23 @@ uint32_t LinArSolve::next_soi_gen() {
 }
 
 LAAnnotation* LinArSolve::make_la_annot(std::string_view rule) {
-    return engine_.is_proof_generation_enabled()
+    return (engine_.is_proof_generation_enabled() || engine_.is_record_la_annots())
         ? engine_.own_annotation<LAAnnotation>(rule)
         : nullptr;
+}
+
+LAAnnotation* LinArSolve::make_conflict_la_annot(std::string_view rule) {
+    LAAnnotation* ann = nullptr;
+    if (engine_.is_proof_generation_enabled() || engine_.is_record_la_annots()) {
+        ann = engine_.own_annotation<LAAnnotation>(rule);
+    } else if (record_farkas_ && recent_farkas_.size() < 48u) {
+        recent_farkas_.push_back(std::make_unique<LAAnnotation>(rule));
+        ann = recent_farkas_.back().get();
+    }
+    if (ann && record_farkas_ && recent_farkas_ptrs_.size() < 48u) {
+        recent_farkas_ptrs_.push_back(ann);
+    }
+    return ann;
 }
 
 const TautologyAnnotation* LinArSolve::taut_eq() const noexcept {
@@ -737,7 +751,7 @@ Clause* LinArSolve::make_row_conflict(const TableauRow& row, bool violated_lower
     //   violated_lower: b >= L, each a_j > 0 has x_j <= U_j, each a_j < 0 has x_j >= L_j.
     //   violated_upper: b <= U, each a_j > 0 has x_j >= L_j, each a_j < 0 has x_j <= U_j.
     LinVar* b = vars_[row.basic_var];
-    auto* ann = make_la_annot("Farkas");
+    auto* ann = make_conflict_la_annot("Farkas");
     std::vector<Literal> lits;
     lits.reserve(row.idx.size() + 1);
     const uint32_t gen = next_lit_stamp();
@@ -765,7 +779,8 @@ Clause* LinArSolve::make_row_conflict(const TableauRow& row, bool violated_lower
             else add_reason(x->lower_reason, c, true);
         }
     }
-    return engine_.make_theory_clause(std::move(lits), ann);
+    const bool keep_annot = engine_.is_proof_generation_enabled() || engine_.is_record_la_annots();
+    return engine_.make_theory_clause(std::move(lits), keep_annot ? ann : nullptr);
 }
 
 Clause* LinArSolve::try_soi_step(bool& out_pivoted) {
@@ -986,7 +1001,7 @@ Clause* LinArSolve::solve_simplex() {
 Clause* LinArSolve::assert_lower(LinVar* v, const InfinitesimalNumber& bound, Literal reason, bool strict) {
     InfinitesimalNumber nb = v->is_int ? bound.ceil() : bound;
     if (v->upper.is_finite() && nb > v->upper) {
-        auto* ann = make_la_annot("Bounds");
+        auto* ann = make_conflict_la_annot("Bounds");
         std::vector<Literal> lits;
         if (!reason.is_null()) {
             if (ann) ann->add(reason, la_signed_coeff(reason, Rational::one(), true));
@@ -996,7 +1011,8 @@ Clause* LinArSolve::assert_lower(LinVar* v, const InfinitesimalNumber& bound, Li
             if (ann) ann->add(v->upper_reason, la_signed_coeff(v->upper_reason, Rational::one(), false));
             lits.push_back(v->upper_reason.negate());
         }
-        return engine_.make_theory_clause(std::move(lits), ann);
+        const bool keep_annot = engine_.is_proof_generation_enabled() || engine_.is_record_la_annots();
+        return engine_.make_theory_clause(std::move(lits), keep_annot ? ann : nullptr);
     }
     if (!v->lower.is_finite() || nb > v->lower) {
         InfinitesimalNumber old_lower = v->lower;
@@ -1023,7 +1039,7 @@ Clause* LinArSolve::assert_lower(LinVar* v, const InfinitesimalNumber& bound, Li
 Clause* LinArSolve::assert_upper(LinVar* v, const InfinitesimalNumber& bound, Literal reason, bool strict) {
     InfinitesimalNumber nb = v->is_int ? bound.floor() : bound;
     if (v->lower.is_finite() && nb < v->lower) {
-        auto* ann = make_la_annot("Bounds");
+        auto* ann = make_conflict_la_annot("Bounds");
         std::vector<Literal> lits;
         if (!reason.is_null()) {
             if (ann) ann->add(reason, la_signed_coeff(reason, Rational::one(), false));
@@ -1033,7 +1049,8 @@ Clause* LinArSolve::assert_upper(LinVar* v, const InfinitesimalNumber& bound, Li
             if (ann) ann->add(v->lower_reason, la_signed_coeff(v->lower_reason, Rational::one(), true));
             lits.push_back(v->lower_reason.negate());
         }
-        return engine_.make_theory_clause(std::move(lits), ann);
+        const bool keep_annot = engine_.is_proof_generation_enabled() || engine_.is_record_la_annots();
+        return engine_.make_theory_clause(std::move(lits), keep_annot ? ann : nullptr);
     }
     if (!v->upper.is_finite() || nb < v->upper) {
         InfinitesimalNumber old_upper = v->upper;
@@ -1061,7 +1078,7 @@ void LinArSolve::propagate_bounds_for_var(LinVar* v, bool is_lower, const Infini
     // v->bounds is sorted ascending by bound():
     //   lower tightened old_bound -> v->lower: bc.bound < v->lower => bc is FALSE
     //   upper tightened old_bound -> v->upper: bc.bound >= v->upper => bc is TRUE
-    const bool gen_proof = engine_.is_proof_generation_enabled();
+    const bool gen_proof = engine_.is_proof_generation_enabled() || engine_.is_record_la_annots();
     if (!v->bounds.empty()) {
         auto cmp_bc = [](const BoundConstraint* bc, const InfinitesimalNumber& b) {
             return bc->bound() < b;

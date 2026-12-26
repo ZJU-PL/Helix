@@ -2861,11 +2861,11 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
         return any_absorbed;
     };
 
-    // Inductive generalization: UNSAT-core shrink -> MIC + CTG -> optional IUC/interpolation!
+    // Inductive generalization: Proof-based Farkas IUC -> UNSAT-core shrink -> MIC + CTG -> optional IUC/interpolation!
     // Returns (generalized lemma, valid max level).
     std::function<std::pair<Term*, uint32_t>(uint32_t, uint32_t, const std::vector<Term*>&,
                                              const std::vector<size_t>&, uint32_t, uint32_t,
-                                             std::span<Term* const>)>
+                                             std::span<Term* const>, std::span<Term* const>)>
         generalize_blocked_cube =
             [&](uint32_t rel_id,
                 uint32_t body_lvl,
@@ -2873,7 +2873,8 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 const std::vector<size_t>& init_core_indices,
                 uint32_t init_block_lvl,
                 uint32_t ctg_depth,
-                std::span<Term* const> pob_model_vals) -> std::pair<Term*, uint32_t> {
+                std::span<Term* const> pob_model_vals,
+                std::span<Term* const> proof_farkas_lits) -> std::pair<Term*, uint32_t> {
         // 0. Fast inductive-literal check at body_lvl == 0: before Init's arbitrary UNSAT core
         //    discards a multi-variable relational literal in favor of a transient loop-bound literal
         //    (e.g. `D >= 2*E` vs `A + B < D`), test whether any single literal in `orig_lits` is
@@ -2908,22 +2909,67 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
         //    (`x > c` or `x < c`) in a single step instead of enumerating disequalities `x != c`!
         const bool pure_arith_rel = !prob.has_bv() && !prob.has_datatypes() && !prob.has_arrays() &&
                                     (prob.has_ints() || prob.has_reals());
+        bool proof_farkas_used = false;
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> proof_farkas_set;
         if (!found_single_ind) {
             lits.reserve(init_core_indices.size());
             for (size_t idx : init_core_indices) {
                 if (idx < orig_lits.size()) lits.push_back(orig_lits[idx]);
             }
-            if (pure_arith_rel && lits.size() <= 32) {
+            // 1a. Native Simplex Proof-Based Farkas IUC: test exact Farkas half-spaces extracted
+            //     directly from LAAnnotation conflict proofs before running MIC!
+            if (pure_arith_rel && !proof_farkas_lits.empty() &&
+                !(timeout && timeout->is_termination_requested())) {
+                std::vector<Term*> pf_vec;
+                pf_vec.reserve(proof_farkas_lits.size());
+                for (Term* fl : proof_farkas_lits) {
+                    if (fl && proof_farkas_set.insert(fl).second) pf_vec.push_back(fl);
+                }
+                if (!pf_vec.empty()) {
+                    PropCheckResult pfr = prop.check_rel_transition(
+                        rel_id, body_lvl, pf_vec, /*use_self_inductive=*/true);
+                    if (pfr.status == LBool::UNSAT && !pfr.core_indices.empty()) {
+                        uint32_t pf_lvl = (pfr.block_level == 0) ? (body_lvl + 1) : pfr.block_level;
+                        bool lvl_ok = (pf_lvl == ChcPropSolver::INF_LEVEL) ||
+                                      (cur_lvl != ChcPropSolver::INF_LEVEL && pf_lvl >= cur_lvl);
+                        if (lvl_ok || pfr.core_indices.size() <= lits.size()) {
+                            std::vector<Term*> shrunk;
+                            shrunk.reserve(pfr.core_indices.size());
+                            for (size_t idx : pfr.core_indices) {
+                                if (idx < pf_vec.size()) shrunk.push_back(pf_vec[idx]);
+                            }
+                            if (!shrunk.empty()) {
+                                lits = std::move(shrunk);
+                                // Soundness: a generalized cube `pf_vec` is ONLY proven up to `pf_lvl`,
+                                // never inherit `orig_lits`'s higher `cur_lvl`!
+                                cur_lvl = pf_lvl;
+                                proof_farkas_used = true;
+                            }
+                        }
+                    }
+                    // Mixed/multi-clause fallback: append exact proof Farkas half-spaces to `lits`
+                    // with lowest drop priority so MIC immediately drops redundant point bounds
+                    // while retaining the exact Simplex-derived thresholds/differences!
+                    if (!proof_farkas_used && pf_vec.size() <= 8 && lits.size() + pf_vec.size() <= 24) {
+                        std::unordered_set<Term*, TermPtrHash, TermPtrEq> cur_set(lits.begin(), lits.end());
+                        for (Term* fl : pf_vec) {
+                            if (cur_set.insert(fl).second) lits.push_back(fl);
+                        }
+                    }
+                }
+            }
+            if (!proof_farkas_used && pure_arith_rel && lits.size() <= 32) {
                 lits = split_arith_equalities_for_mic(th, lits);
             }
             // Order literals so concrete/single-var/large-DAG literals are tried for dropping FIRST,
-            // preserving compact multi-variable relational & DT tester literals in the core!
+            // preserving proof-derived Farkas half-spaces and compact relational & DT tester literals!
             if (lits.size() >= 2) {
-                auto drop_priority = [](const Term* t) -> int {
+                auto drop_priority = [&](const Term* t) -> int {
                     if (!t) return 0;
                     const size_t nv = t->free_vars().size();
                     const size_t sz = dag_size(t);
                     int sc = 0;
+                    if (proof_farkas_set.count(const_cast<Term*>(t))) sc -= 60;
                     if (nv <= 1) sc += 40;
                     if (t->is_application() && t->as_app()->function()->name() == smtlib::EQUALS) sc += 20;
                     if (t->is_application() && t->as_app()->function()->is_tester()) sc -= 25;
@@ -3011,11 +3057,11 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 bool blocked_any_ctg = false;
                 for (const auto& [b_rel, ctg_lits] : ctg_candidates) {
                     PropCheckResult cr = prop.check_rel_transition(
-                        b_rel, body_lvl - 1, ctg_lits, /*use_self_inductive=*/true);
+                        b_rel, body_lvl - 1, ctg_lits, /*use_self_inductive=*/true, /*extract_farkas=*/true);
                     if (cr.status == LBool::UNSAT) {
                         auto [ctg_lem, ctg_lvl] = generalize_blocked_cube(
                             b_rel, body_lvl - 1, ctg_lits, cr.core_indices, cr.block_level,
-                            ctg_depth + 1, {});
+                            ctg_depth + 1, {}, cr.farkas_lits);
                         uint32_t eff_ctg_lvl = (ctg_lvl == ChcPropSolver::INF_LEVEL)
                                                    ? ChcPropSolver::INF_LEVEL
                                                    : std::max<uint32_t>(ctg_lvl, body_lvl);
@@ -3171,12 +3217,12 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
         if (pure_arith_rel) {
             remerge_arith_equalities_after_mic(th, lits);
             // 2c. Fast algebraic Farkas linear-combination + problem-constant bound weakening (IUC):
-            //     works for arbitrary arity and large clauses without proof-tree overhead!
+            //     skip heuristic Farkas enumeration when native proof-based Farkas already succeeded!
             if (ctg_depth == 0 && !found_single_ind && !lits.empty() && lits.size() <= 14 &&
                 !(timeout && timeout->is_termination_requested())) {
                 FarkasIucOutcome iuc = generalize_farkas_and_weaken(
                     th, prop, prob, rel_id, body_lvl, lits, cur_lvl, timeout,
-                    &problem_int_consts, /*enable_farkas=*/true);
+                    &problem_int_consts, /*enable_farkas=*/!proof_farkas_used);
                 if (iuc.improved && !iuc.lits.empty()) {
                     lits = std::move(iuc.lits);
                     cur_lvl = iuc.block_level;
@@ -3754,7 +3800,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
 
                     // Persistent per-relation transition check across ALL defining clauses at `lvl - 1`
                     PropCheckResult tr = prop.check_rel_transition(
-                        rel_id, lvl - 1, cube_lits, /*use_self_inductive=*/false);
+                        rel_id, lvl - 1, cube_lits, /*use_self_inductive=*/false, /*extract_farkas=*/true);
                     if (tr.status == LBool::UNKNOWN) {
                         if (is_conj) {
                             abort_conj_chain(pid);
@@ -3771,7 +3817,8 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
 
                     if (tr.status == LBool::UNSAT) {
                         auto [lemma, block_lvl] = generalize_blocked_cube(
-                            rel_id, lvl - 1, cube_lits, tr.core_indices, tr.block_level, 0, pob_mvals);
+                            rel_id, lvl - 1, cube_lits, tr.core_indices, tr.block_level, 0,
+                            pob_mvals, tr.farkas_lits);
                         uint32_t eff_lvl = (block_lvl == ChcPropSolver::INF_LEVEL)
                                                ? ChcPropSolver::INF_LEVEL
                                                : std::max<uint32_t>(block_lvl, lvl);
@@ -3976,10 +4023,11 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 for (uint32_t attempt = 0; attempt < 2u; ++attempt) {
                     if (timeout && timeout->is_termination_requested()) return false;
                     PropCheckResult cpr = prop.check_rel_transition(
-                        target_rel, target_lvl - 1, ctp_lits, /*use_self_inductive=*/true);
+                        target_rel, target_lvl - 1, ctp_lits, /*use_self_inductive=*/true, /*extract_farkas=*/true);
                     if (cpr.status == LBool::UNSAT) {
                         auto [ctp_lem, ctp_lvl] = generalize_blocked_cube(
-                            target_rel, target_lvl - 1, ctp_lits, cpr.core_indices, cpr.block_level, 1, {});
+                            target_rel, target_lvl - 1, ctp_lits, cpr.core_indices, cpr.block_level,
+                            1, {}, cpr.farkas_lits);
                         uint32_t eff_ctp_lvl = (ctp_lvl == ChcPropSolver::INF_LEVEL)
                                                    ? ChcPropSolver::INF_LEVEL
                                                    : std::max<uint32_t>(ctp_lvl, target_lvl);

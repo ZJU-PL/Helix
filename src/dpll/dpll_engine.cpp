@@ -1061,12 +1061,13 @@ void DPLLEngine::rescale_clause_activities() {
 Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
     for (ITheory* th : theories_) th->backtrack_start();
     ++num_conflicts_;
+    record_clause_la(conflict);
 
     // Handle conflict at level 0
     if (decide_level_ == 0) {
         out_bt_level = -1;
-        // Resolve remaining level-0 units for complete proof DAG and/or sparse unsat-core tracking
-        if (produce_proofs_ || produce_unsat_cores_) {
+        // Resolve remaining level-0 units for complete proof DAG, sparse unsat-core, or Farkas LA tracking
+        if (produce_proofs_ || produce_unsat_cores_ || record_la_annots_) {
             steps_buf_.clear();
             if (produce_unsat_cores_) {
                 reset_core_acc();
@@ -1086,6 +1087,7 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
                 const Literal tlit = trail_[static_cast<size_t>(i)];
                 DPLLAtom* a = tlit.get_atom();
                 if (a->mark == m && a->explanation) {
+                    record_clause_la(a->explanation);
                     if (produce_proofs_) steps_buf_.push_back({tlit, a->explanation});
                     if (produce_unsat_cores_) acc_core_ids(core_ids_of(a->explanation));
                     for (Literal rl : a->explanation->literals()) {
@@ -1135,8 +1137,8 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
         max_level = highest;
         if (max_level == 0) {
             out_bt_level = -1;
-            // Walk level-0 trail for proof and/or sparse unsat-core tracking
-            if (produce_proofs_ || produce_unsat_cores_) {
+            // Walk level-0 trail for proof, sparse unsat-core, or Farkas LA tracking
+            if (produce_proofs_ || produce_unsat_cores_ || record_la_annots_) {
                 const uint32_t m0 = next_mark();
                 int max_l0_pos = -1;
                 for (Literal l : conflict->literals()) {
@@ -1150,6 +1152,7 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
                     const Literal tlit = trail_[static_cast<size_t>(i)];
                     DPLLAtom* a = tlit.get_atom();
                     if (a->mark == m0 && a->explanation) {
+                        record_clause_la(a->explanation);
                         if (produce_proofs_) steps_buf_.push_back({tlit, a->explanation});
                         if (produce_unsat_cores_) acc_core_ids(core_ids_of(a->explanation));
                         for (Literal rl : a->explanation->literals()) {
@@ -1182,6 +1185,7 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
     ptrdiff_t trail_idx = static_cast<ptrdiff_t>(level_end) - 1;
     while (true) {
         if (current) {
+            record_clause_la(current);
             bump_clause_activity(current);
             if (current->is_learnt() && current->used_times < 3) {
                 ++current->used_times;
@@ -1653,7 +1657,7 @@ bool DPLLEngine::apply_assumptions() {
             // Assumption conflicts with level-0 assignment or earlier assumption!
             DPLLAtom* a = assump.get_atom();
             Clause* reason = a->explanation;
-            if (produce_proofs_ || produce_unsat_cores_) {
+            if (produce_proofs_ || produce_unsat_cores_ || record_la_annots_) {
                 steps_buf_.clear();
                 if (produce_unsat_cores_) reset_core_acc();
                 Clause* ac = produce_proofs_
@@ -1661,6 +1665,7 @@ bool DPLLEngine::apply_assumptions() {
                                    make_leaf(LeafNode::ASSUMPTION, nullptr, {assump}))
                     : nullptr;
                 if (reason) {
+                    record_clause_la(reason);
                     if (produce_proofs_) steps_buf_.push_back({assump.negate(), reason});
                     if (produce_unsat_cores_) acc_core_ids(core_ids_of(reason));
                 }
@@ -1681,6 +1686,7 @@ bool DPLLEngine::apply_assumptions() {
                     DPLLAtom* ta = tlit.get_atom();
                     if (ta->mark != m) continue;
                     if (ta->explanation) {
+                        record_clause_la(ta->explanation);
                         if (produce_proofs_) steps_buf_.push_back({tlit, ta->explanation});
                         if (produce_unsat_cores_) acc_core_ids(core_ids_of(ta->explanation));
                         for (Literal rl : ta->explanation->literals()) {

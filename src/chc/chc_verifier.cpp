@@ -754,101 +754,136 @@ bool ChcVerifier::verify_counterexample(const ChcProblem& prob,
         return false;
     }
 
-    // 2. Semantic validation: unfold derivation tree with fresh variables per visit and check SAT.
+    // 2. Semantic validation: first check the acyclic DAG with per-node memoization (O(|V|)
+    // variables & constraints — sound because any satisfying assignment of an acyclic DAG
+    // induces a valid ground derivation tree by assigning identical values to every copy of a
+    // shared node). If the DAG has shared nodes and the shared-valuation formula is UNSAT
+    // (e.g., an engine structurally shared a clause node with distinct argument tuples),
+    // fall back to bounded tree unfolding.
     Theory& th = *prob.th;
-    std::vector<Term*> tree_constraints;
-    size_t visit_count = 0;
-    const size_t kMaxTreeNodes = 4096;
-    // Track one representative head-arg term vector per DAG node ID so we can populate ground instances.
-    std::unordered_map<uint32_t, std::pair<uint32_t, std::vector<Term*>>> node_head_terms;
+    const bool pure_bv = prob.has_bv() && !prob.has_ints() && !prob.has_reals() && !prob.has_datatypes();
 
-    std::function<bool(uint32_t, std::vector<Term*>&)> unfold =
-        [&](uint32_t nid, std::vector<Term*>& out_head_args) -> bool {
-        if (++visit_count > kMaxTreeNodes) {
-            out_error = "Counterexample unfolding exceeded node limit";
-            return false;
-        }
-        const CexNode& n = cex.nodes[nid];
-        const HornClause& c = prob.clauses[n.clause_id];
-        std::unordered_map<TermVariable*, Term*> rename;
-        for (TermVariable* v : c.vars) {
-            rename[v] = th.create_fresh_term_variable("cx", v->sort());
-        }
-        if (c.constraint && c.constraint != th.true_term()) {
-            tree_constraints.push_back(substitute_term(th, c.constraint, rename));
-        }
-        for (size_t k = 0; k < c.body.size(); ++k) {
-            std::vector<Term*> child_head;
-            if (!unfold(n.children[k], child_head)) return false;
-            if (child_head.size() != c.body[k].args.size()) {
-                out_error = "Counterexample arity mismatch on edge";
+    auto run_semantic_check = [&](bool memoize_dag, bool& out_had_shared) -> bool {
+        out_had_shared = false;
+        std::vector<Term*> constraints;
+        size_t visit_count = 0;
+        const size_t kMaxNodes = memoize_dag ? 65536u : 4096u;
+        std::unordered_map<uint32_t, std::vector<Term*>> memo_head;
+        std::unordered_map<uint32_t, std::pair<uint32_t, std::vector<Term*>>> node_head_terms;
+
+        std::function<bool(uint32_t, std::vector<Term*>&)> unfold =
+            [&](uint32_t nid, std::vector<Term*>& out_head_args) -> bool {
+            if (memoize_dag) {
+                auto mit = memo_head.find(nid);
+                if (mit != memo_head.end()) {
+                    out_had_shared = true;
+                    out_head_args = mit->second;
+                    return true;
+                }
+            }
+            if (++visit_count > kMaxNodes) {
+                out_error = "Counterexample unfolding exceeded node limit";
                 return false;
             }
-            for (size_t j = 0; j < child_head.size(); ++j) {
-                Term* b_arg = substitute_term(th, c.body[k].args[j], rename);
-                tree_constraints.push_back(th.mk_eq(b_arg, child_head[j]));
+            const CexNode& n = cex.nodes[nid];
+            const HornClause& c = prob.clauses[n.clause_id];
+            std::unordered_map<TermVariable*, Term*> rename;
+            for (TermVariable* v : c.vars) {
+                rename[v] = th.create_fresh_term_variable("cx", v->sort());
             }
+            if (c.constraint && c.constraint != th.true_term()) {
+                constraints.push_back(substitute_term(th, c.constraint, rename));
+            }
+            for (size_t k = 0; k < c.body.size(); ++k) {
+                std::vector<Term*> child_head;
+                if (!unfold(n.children[k], child_head)) return false;
+                if (child_head.size() != c.body[k].args.size()) {
+                    out_error = "Counterexample arity mismatch on edge";
+                    return false;
+                }
+                for (size_t j = 0; j < child_head.size(); ++j) {
+                    Term* b_arg = substitute_term(th, c.body[k].args[j], rename);
+                    constraints.push_back(th.mk_eq(b_arg, child_head[j]));
+                }
+            }
+            out_head_args.clear();
+            if (c.head.has_value()) {
+                out_head_args.reserve(c.head->args.size());
+                for (Term* ha : c.head->args) {
+                    out_head_args.push_back(substitute_term(th, ha, rename));
+                }
+                if (populate_instances && !node_head_terms.count(nid)) {
+                    node_head_terms.emplace(nid, std::make_pair(c.head->rel_id, out_head_args));
+                }
+            }
+            if (memoize_dag) {
+                memo_head.emplace(nid, out_head_args);
+            }
+            return true;
+        };
+
+        std::vector<Term*> root_head;
+        if (!unfold(cex.root, root_head)) return false;
+
+        std::vector<Term*> size_axioms;
+        collect_dt_size_axioms(th, constraints, size_axioms);
+
+        ChcWorkerSolver worker(th, pure_bv ? WorkerMode::NativeBv : WorkerMode::Standard,
+                               0, timeout, sat_solver);
+        for (Term* f : constraints) worker.assert_formula(f);
+        for (Term* ax : size_axioms) worker.assert_formula(ax);
+
+        LBool r = worker.check_sat();
+        if (r != LBool::SAT) {
+            out_error = "Counterexample semantic check failed (expected sat, got " +
+                        std::string(lbool_to_string(r)) + ")";
+            return false;
         }
-        out_head_args.clear();
-        if (c.head.has_value()) {
-            out_head_args.reserve(c.head->args.size());
-            for (Term* ha : c.head->args) {
-                out_head_args.push_back(substitute_term(th, ha, rename));
+
+        if (populate_instances) {
+            for (CexNode& pn : populate_instances->nodes) {
+                pn.head_instance.reset();
             }
-            if (populate_instances && !node_head_terms.count(nid)) {
-                node_head_terms.emplace(nid, std::make_pair(c.head->rel_id, out_head_args));
+            for (const auto& [nid, r_args] : node_head_terms) {
+                if (nid >= populate_instances->nodes.size()) continue;
+                const uint32_t rid = r_args.first;
+                if (rid >= prob.rels.size()) continue;
+                const auto& expected_sorts = prob.rels[rid].arg_sorts;
+                if (r_args.second.size() != expected_sorts.size()) continue;
+                std::vector<Term*> ground_args;
+                ground_args.reserve(r_args.second.size());
+                bool all_ok = true;
+                for (size_t j = 0; j < r_args.second.size(); ++j) {
+                    Term* ev = worker.eval(r_args.second[j]);
+                    if (!ev || !ev->free_vars().empty() ||
+                        !ev->sort()->real_sort()->equals_sort(expected_sorts[j]->real_sort())) {
+                        all_ok = false;
+                        break;
+                    }
+                    ground_args.push_back(ev);
+                }
+                if (all_ok) {
+                    populate_instances->nodes[nid].head_instance = RelApp{rid, std::move(ground_args)};
+                }
             }
         }
         return true;
     };
 
-    std::vector<Term*> root_head;
-    if (!unfold(cex.root, root_head)) return false;
-
-    std::vector<Term*> size_axioms;
-    collect_dt_size_axioms(th, tree_constraints, size_axioms);
-
-    const bool pure_bv = prob.has_bv() && !prob.has_ints() && !prob.has_reals() && !prob.has_datatypes();
-    ChcWorkerSolver worker(th, pure_bv ? WorkerMode::NativeBv : WorkerMode::Standard,
-                           0, timeout, sat_solver);
-    for (Term* f : tree_constraints) worker.assert_formula(f);
-    for (Term* ax : size_axioms) worker.assert_formula(ax);
-
-    LBool r = worker.check_sat();
-    if (r != LBool::SAT) {
-        out_error = "Counterexample semantic check failed (expected sat, got " +
-                    std::string(lbool_to_string(r)) + ")";
-        return false;
+    bool had_shared = false;
+    if (run_semantic_check(/*memoize_dag=*/true, had_shared)) {
+        return true;
     }
-
-    if (populate_instances) {
-        for (CexNode& pn : populate_instances->nodes) {
-            pn.head_instance.reset();
+    if (had_shared && !(timeout && timeout->is_termination_requested())) {
+        std::string dag_err = out_error;
+        out_error.clear();
+        bool dummy = false;
+        if (run_semantic_check(/*memoize_dag=*/false, dummy)) {
+            return true;
         }
-        for (const auto& [nid, r_args] : node_head_terms) {
-            if (nid >= populate_instances->nodes.size()) continue;
-            const uint32_t rid = r_args.first;
-            if (rid >= prob.rels.size()) continue;
-            const auto& expected_sorts = prob.rels[rid].arg_sorts;
-            if (r_args.second.size() != expected_sorts.size()) continue;
-            std::vector<Term*> ground_args;
-            ground_args.reserve(r_args.second.size());
-            bool all_ok = true;
-            for (size_t j = 0; j < r_args.second.size(); ++j) {
-                Term* ev = worker.eval(r_args.second[j]);
-                if (!ev || !ev->free_vars().empty() ||
-                    !ev->sort()->real_sort()->equals_sort(expected_sorts[j]->real_sort())) {
-                    all_ok = false;
-                    break;
-                }
-                ground_args.push_back(ev);
-            }
-            if (all_ok) {
-                populate_instances->nodes[nid].head_instance = RelApp{rid, std::move(ground_args)};
-            }
-        }
+        if (out_error.empty()) out_error = std::move(dag_err);
     }
-    return true;
+    return false;
 }
 
 } // namespace helix::chc

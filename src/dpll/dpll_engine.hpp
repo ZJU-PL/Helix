@@ -49,6 +49,14 @@ public:
 
     void set_produce_proofs(bool p) noexcept { produce_proofs_ = p; }
     bool is_proof_generation_enabled() const noexcept { return produce_proofs_; }
+    void set_record_la_annots(bool e) noexcept {
+        record_la_annots_ = e;
+        if (e) conflict_la_annots_.clear();
+    }
+    bool is_record_la_annots() const noexcept { return record_la_annots_; }
+    const std::vector<const IAnnotation*>& conflict_la_annots() const noexcept {
+        return conflict_la_annots_;
+    }
     void set_produce_unsat_cores(bool c) noexcept { produce_unsat_cores_ = c; }
     bool is_unsat_core_enabled() const noexcept { return produce_unsat_cores_; }
     void set_check_type(uint8_t ct) noexcept { check_type_ = ct; }
@@ -216,11 +224,20 @@ private:
     void acc_core_ids(std::span<const uint32_t> ids);
     void finalize_core_ids(Clause* c);
 
+    void record_clause_la(const Clause* c) {
+        if (record_la_annots_ && c && c->annotation && c->annotation->is_la() &&
+            conflict_la_annots_.size() < 64u) {
+            conflict_la_annots_.push_back(c->annotation);
+        }
+    }
+
     Theory& smt_theory_;
     LogProxy& logger_;
     TerminationRequest* term_req_ = nullptr;
     bool produce_proofs_ = false;
     bool produce_unsat_cores_ = false;
+    bool record_la_annots_ = false;
+    std::vector<const IAnnotation*> conflict_la_annots_;
     uint8_t check_type_ = CHECK_FULL;
     uint8_t simplify_check_type_ = CHECK_QUICK;
     bool stop_requested_ = false;

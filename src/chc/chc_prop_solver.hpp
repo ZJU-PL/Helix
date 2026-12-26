@@ -32,6 +32,9 @@ struct PropCheckResult {
     std::vector<size_t> core_indices;
     // Highest level at which `not(core)` is guaranteed valid (INF_LEVEL if inductive).
     uint32_t block_level = 0;
+    // Optional proof-derived Farkas half-spaces over `rel_id`'s canonical_params extracted
+    // directly from Simplex LAAnnotation conflict proofs (populated when `extract_farkas == true`).
+    std::vector<Term*> farkas_lits;
 
     // Populated when status == LBool::SAT:
     uint32_t sat_clause_id = UINT32_MAX;
@@ -102,7 +105,8 @@ public:
     PropCheckResult check_rel_transition(uint32_t rel_id,
                                          uint32_t body_lvl,
                                          std::span<Term* const> cube_lits,
-                                         bool use_self_inductive = false);
+                                         bool use_self_inductive = false,
+                                         bool extract_farkas = false);
 
     // Check if ANY defining clause of `rel_id` can reach `cube_lits` using ONLY discovered ReachFacts
     // (or directly from a fact clause). On true, returns the firing clause, child ReachFact IDs,
@@ -165,6 +169,9 @@ private:
     std::string sat_solver_;
     bool pure_bv_ = false;
     bool has_nl_arith_ = false;
+    bool has_datatypes_ = false;
+    bool need_clone_decls_ = false;
+    bool enable_farkas_proofs_ = false;
 
     std::vector<std::vector<uint32_t>> head_clauses_;
     std::vector<uint32_t> query_clauses_;

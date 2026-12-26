@@ -109,6 +109,12 @@ public:
     std::vector<Term*> get_assertions() const override;
     Term* get_proof() override;
     std::string get_proof_string() override;
+    const Clause* last_unsat_proof_clause() const noexcept;
+    void set_record_farkas(bool enable) noexcept;
+    const std::vector<std::unique_ptr<LAAnnotation>>& recent_farkas() const noexcept;
+    const std::vector<const LAAnnotation*>& recent_farkas_ptrs() const noexcept;
+    const std::vector<const IAnnotation*>& conflict_la_annots() const noexcept;
+    SMTAffineTerm linvar_to_affine(const LinVar* v) const;
     AletheExportContext alethe_export_context() const;
     std::vector<Term*> get_unsat_core() override;
     std::vector<Term*> get_unsat_assumptions() override;
@@ -285,6 +291,7 @@ private:
     bool opt_unsat_assump_active_ = false;
     bool chc_model_active_ = false;
     bool last_was_chc_query_ = false;
+    bool record_farkas_ = false;
     bool model_valid_ = false;
     LBool last_result_ = LBool::UNKNOWN;
     ReasonUnknown reason_unknown_ = ReasonUnknown::NONE;

@@ -532,8 +532,8 @@ FarkasIucOutcome generalize_farkas_and_weaken(Theory& th,
                     }
                     if (!shrunk.empty()) {
                         out.lits = std::move(shrunk);
-                        out.block_level = std::max(out.block_level, n_lvl);
-                        if (n_lvl == ChcPropSolver::INF_LEVEL) out.block_level = ChcPropSolver::INF_LEVEL;
+                        // Soundness: the new combined cube is ONLY proven up to `n_lvl`!
+                        out.block_level = n_lvl;
                         out.improved = true;
                         ++out.farkas_hits;
                         round_hit = true;

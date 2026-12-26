@@ -558,22 +558,6 @@ CegarResult ChcCegar::solve(const ChcProblem& prob,
         }
     };
 
-    auto deactivate_subtree = [&](uint32_t root_sid) {
-        std::vector<uint32_t> stk{root_sid};
-        while (!stk.empty()) {
-            uint32_t sid = stk.back();
-            stk.pop_back();
-            if (!states[sid].active) continue;
-            states[sid].active = false;
-            --active_state_count;
-            auto& act = active_states[states[sid].rel_id];
-            act.erase(std::remove(act.begin(), act.end(), sid), act.end());
-            for (uint32_t child : children_of[sid]) {
-                if (states[child].active) stk.push_back(child);
-            }
-        }
-    };
-
     auto enqueue_successors = [&](uint32_t new_sid) {
         const uint32_t rid = states[new_sid].rel_id;
         const uint32_t d = states[new_sid].depth;
@@ -873,7 +857,11 @@ CegarResult ChcCegar::solve(const ChcProblem& prob,
                 }
                 if (subsumed) continue;
 
-                // Backward subsumption: deactivate strictly more-specific active states
+                // Backward subsumption: deactivate strictly more-specific active states in-place.
+                // Do NOT deactivate their descendants: `new` strictly generalizes `old`, so
+                // descendants remain valid over-approximations and any sibling edge they
+                // forward-subsumed is never orphaned! (Full invalidation walks all historical
+                // states via `children_of` regardless of `.active`.)
                 std::vector<uint32_t> to_deactivate;
                 for (uint32_t osid : active_states[head_rel]) {
                     const AbstractState& old = states[osid];
@@ -882,7 +870,12 @@ CegarResult ChcCegar::solve(const ChcProblem& prob,
                     }
                 }
                 for (uint32_t osid : to_deactivate) {
-                    deactivate_subtree(osid);
+                    if (states[osid].active) {
+                        states[osid].active = false;
+                        --active_state_count;
+                        auto& act = active_states[head_rel];
+                        act.erase(std::remove(act.begin(), act.end(), osid), act.end());
+                    }
                 }
 
                 // Activate new state

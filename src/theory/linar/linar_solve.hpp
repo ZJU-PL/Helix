@@ -152,6 +152,33 @@ public:
     void set_cclosure(CClosure* cc) noexcept { cc_ = cc; }
     void set_diophantine_enabled(bool e) noexcept { diophantine_enabled_ = e; }
     void set_transitive_prop(bool e) noexcept { transitive_prop_ = e; }
+    void set_record_farkas(bool enable) noexcept {
+        record_farkas_ = enable;
+        if (enable) {
+            recent_farkas_.clear();
+            recent_farkas_ptrs_.clear();
+        }
+    }
+    const std::vector<std::unique_ptr<LAAnnotation>>& recent_farkas() const noexcept {
+        return recent_farkas_;
+    }
+    const std::vector<const LAAnnotation*>& recent_farkas_ptrs() const noexcept {
+        return recent_farkas_ptrs_;
+    }
+    SMTAffineTerm linvar_to_affine(const LinVar* v) const {
+        SMTAffineTerm out;
+        if (!v) return out;
+        if (v->term) {
+            out.add(Rational::one(), v->term);
+            return out;
+        }
+        for (const auto& [vid, coeff] : v->def) {
+            if (vid < vars_.size() && vars_[vid]->term) {
+                out.add(coeff, vars_[vid]->term);
+            }
+        }
+        return out;
+    }
 
     // Build / retrieve variables and constraints from normalized SMTAffineTerm
     LinVar* get_or_create_base_var(Term* t);
@@ -322,6 +349,7 @@ private:
     void remove_col_entry(uint32_t var_id, uint32_t row_idx, uint32_t col_pos);
     void sync_row_oob(uint32_t row_idx);
     LAAnnotation* make_la_annot(std::string_view rule);
+    LAAnnotation* make_conflict_la_annot(std::string_view rule);
     const TautologyAnnotation* taut_eq() const noexcept;
     const TautologyAnnotation* taut_em() const noexcept;
     const TautologyAnnotation* taut_share() const noexcept;
@@ -476,6 +504,9 @@ private:
     // Extended simplex solvers & propagation flags
     bool diophantine_enabled_ = true;
     bool transitive_prop_ = false;
+    bool record_farkas_ = false;
+    std::vector<std::unique_ptr<LAAnnotation>> recent_farkas_;
+    std::vector<const LAAnnotation*> recent_farkas_ptrs_;
     OffsetEqualityTable offset_eq_;
     std::vector<Literal> offset_reason_lits_;
     std::vector<size_t> offset_reason_marks_;

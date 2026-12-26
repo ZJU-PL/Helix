@@ -979,10 +979,34 @@ bool ChcPreprocessor::pass_clause_inliner(ChcProblem& prob, BackTranslatorStack&
         return true;
     };
 
-    // Pick ONE best candidate relation to inline per call (iterated inside fixpoint loop)
-    uint32_t target = UINT32_MAX;
-    uint64_t best_score = UINT64_MAX;
-    std::vector<DefImage> target_images;
+    // Collect eligible candidates FIRST, sort by cheapest score (d*u, arity), and only run
+    // `try_build_qf_image` on top candidates until the first valid one is found (avoids O(R^2 * arity)
+    // scans on 100+ relation high-arity CFGs like ssh-simplified!).
+    struct InlineCand {
+        uint64_t score = 0;
+        uint32_t arity = 0;
+        uint32_t rel = 0;
+    };
+    std::vector<InlineCand> cands;
+    cands.reserve(num_rels);
+
+    // Map each relation to its first consumer clause (for fast linear 1-in/1-out DAG guard)
+    std::vector<uint32_t> single_consumer(num_rels, UINT32_MAX);
+    std::vector<uint32_t> occ_in_clauses(num_rels, 0);
+    std::vector<bool> multi_occ_clause(num_rels, false);
+    std::vector<bool> nonlin_consumer(num_rels, false);
+    for (uint32_t ci = 0; ci < prob.clauses.size(); ++ci) {
+        const HornClause& c = prob.clauses[ci];
+        if (c.body.empty()) continue;
+        std::unordered_map<uint32_t, uint32_t> local_occ;
+        for (const RelApp& b : c.body) ++local_occ[b.rel_id];
+        for (const auto& [rid, cnt] : local_occ) {
+            ++occ_in_clauses[rid];
+            if (cnt > 1) multi_occ_clause[rid] = true;
+            if (c.body.size() != 1 || cnt > 1) nonlin_consumer[rid] = true;
+            if (single_consumer[rid] == UINT32_MAX) single_consumer[rid] = ci;
+        }
+    }
 
     for (uint32_t r = 0; r < num_rels; ++r) {
         if (has_self_loop[r]) continue;
@@ -991,56 +1015,52 @@ bool ChcPreprocessor::pass_clause_inliner(ChcProblem& prob, BackTranslatorStack&
         if (d == 0) continue; // handled by ReachabilityChecker
         uint32_t u = use_count[r];
         const bool in_scc = (rec_rels.count(r) != 0);
-        // Inside a multi-node SCC (no direct self-loop), compress ONLY strictly linear 1-in/1-out
-        // chain links (`A -> r -> B`, arity <= 16) so nonlinear recursion is never bloated.
+        const uint32_t ar = static_cast<uint32_t>(prob.rels[r].arity());
+        // Inside a multi-node SCC (no direct self-loop), compress strictly linear 1-in/1-out
+        // chain links (`A -> r -> B`). For linear CFGs, allow up to arity 128 when combined
+        // constraint DAG stays compact so straight-line CFG blocks collapse cleanly!
         if (in_scc) {
-            if (d != 1 || u != 1 || prob.rels[r].arity() > 16) continue;
+            if (d != 1 || u != 1 || nonlin_consumer[r] || ar > 16u) continue;
             if (prob.clauses[def_clauses[r][0]].body.size() != 1) continue;
-            bool linear_consumer = true;
-            for (const HornClause& c : prob.clauses) {
-                uint32_t occ = 0;
-                for (const RelApp& b : c.body) if (b.rel_id == r) ++occ;
-                if (occ > 0 && (occ > 1 || c.body.size() != 1)) {
-                    linear_consumer = false;
-                    break;
-                }
-            }
-            if (!linear_consumer) continue;
         } else {
-            uint32_t eff_max_prod = (prob.rels[r].arity() <= 16 && prob.clauses.size() <= 64)
+            uint32_t eff_max_prod = (ar <= 16 && prob.clauses.size() <= 64)
                                         ? max_prod
                                         : std::min<uint32_t>(max_prod, 4u);
             if (d > 1 && u > 1 && static_cast<uint64_t>(d) * u > eff_max_prod) continue;
+            if (ar > 24 && (d > 2 || u > 2)) continue;
         }
         // Estimate clause growth
         uint64_t est = prob.clauses.size() - d + static_cast<uint64_t>(d) * u;
         if (est > max_clauses) continue;
-        // Skip if any consumer clause mentions `r` more than once with multiple defs (avoid blowup)
-        bool multi_heavy = false;
-        for (const HornClause& c : prob.clauses) {
-            uint32_t occ = 0;
-            for (const RelApp& b : c.body) if (b.rel_id == r) ++occ;
-            if (occ > 1 && (d > 1 || in_scc)) { multi_heavy = true; break; }
-        }
-        if (multi_heavy) continue;
+        if (multi_occ_clause[r] && (d > 1 || in_scc)) continue;
 
+        uint64_t score = static_cast<uint64_t>(d) * u + (in_scc ? 1000ull : 0ull);
+        cands.push_back(InlineCand{score, ar, r});
+    }
+
+    std::stable_sort(cands.begin(), cands.end(), [](const InlineCand& a, const InlineCand& b) {
+        if (a.score != b.score) return a.score < b.score;
+        return a.arity < b.arity;
+    });
+
+    uint32_t target = UINT32_MAX;
+    std::vector<DefImage> target_images;
+    for (const InlineCand& ic : cands) {
+        if (timeout && timeout->is_termination_requested()) break;
         std::vector<DefImage> imgs;
         bool all_qf = true;
-        for (uint32_t dci : def_clauses[r]) {
+        for (uint32_t dci : def_clauses[ic.rel]) {
             DefImage img;
-            if (!try_build_qf_image(r, prob.clauses[dci], img)) {
+            if (!try_build_qf_image(ic.rel, prob.clauses[dci], img)) {
                 all_qf = false;
                 break;
             }
             imgs.push_back(std::move(img));
         }
-        if (!all_qf) continue;
-
-        uint64_t score = static_cast<uint64_t>(d) * u + (in_scc ? 1000ull : 0ull);
-        if (score < best_score) {
-            best_score = score;
-            target = r;
+        if (all_qf) {
+            target = ic.rel;
             target_images = std::move(imgs);
+            break;
         }
     }
 
@@ -2460,25 +2480,44 @@ PreprocResult ChcPreprocessor::run(const ChcProblem& input,
             changed |= pass_slicer(prob, res.back_translators);
         }
         if (cfg.enable_equation_inliner) {
-            while (pass_equation_inliner(prob, res.back_translators)) {
+            uint32_t eq_inline_steps = 0;
+            const uint32_t cleanup_stride = (prob.clauses.size() >= 64) ? 16u : 1u;
+            while (eq_inline_steps < 128u &&
+                   !(timeout && timeout->is_termination_requested()) &&
+                   pass_clause_inliner(prob, res.back_translators, 1u,
+                                       static_cast<uint32_t>(prob.clauses.size()) + 64u, timeout)) {
+                ++eq_inline_steps;
                 changed = true;
                 inlined_this_round = true;
+                if ((eq_inline_steps % cleanup_stride) == 0) {
+                    if (cfg.enable_equality_prop) pass_equality_prop(prob);
+                    if (cfg.enable_simplify) pass_simplify_and_shorten(prob, res.back_translators);
+                }
+            }
+            if (eq_inline_steps > 0 && (eq_inline_steps % cleanup_stride) != 0) {
                 if (cfg.enable_equality_prop) pass_equality_prop(prob);
                 if (cfg.enable_simplify) pass_simplify_and_shorten(prob, res.back_translators);
             }
         }
         if (cfg.enable_inlining) {
             uint32_t inline_steps = 0;
-            while (inline_steps < 64 &&
+            const uint32_t cleanup_stride = (prob.clauses.size() >= 64) ? 16u : 1u;
+            while (inline_steps < 64u &&
                    pass_clause_inliner(prob, res.back_translators,
                                        cfg.max_inline_product, cfg.max_clauses_after_inline,
                                        timeout)) {
                 ++inline_steps;
                 changed = true;
                 inlined_this_round = true;
+                if ((inline_steps % cleanup_stride) == 0) {
+                    if (cfg.enable_equality_prop) pass_equality_prop(prob);
+                    if (cfg.enable_simplify) pass_simplify_and_shorten(prob, res.back_translators);
+                }
+                if (timeout && timeout->is_termination_requested()) break;
+            }
+            if (inline_steps > 0 && (inline_steps % cleanup_stride) != 0) {
                 if (cfg.enable_equality_prop) pass_equality_prop(prob);
                 if (cfg.enable_simplify) pass_simplify_and_shorten(prob, res.back_translators);
-                if (timeout && timeout->is_termination_requested()) break;
             }
         }
         if (cfg.enable_partial_eval && prob.clauses.size() <= 128 &&

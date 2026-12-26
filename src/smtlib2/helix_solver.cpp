@@ -115,6 +115,7 @@ void HelixSolver::init_engine() {
                       options_.produce_interpolants();
     engine_->set_produce_proofs(need_proof);
     engine_->set_produce_unsat_cores(options_.produce_unsat_cores());
+    if (record_farkas_) engine_->set_record_la_annots(true);
 
     cc_ = std::make_unique<CClosure>(*engine_);
     arr_ = std::make_unique<ArrayTheory>(*cc_);
@@ -122,6 +123,7 @@ void HelixSolver::init_engine() {
     linar_ = std::make_unique<LinArSolve>(*engine_, cc_.get());
     linar_->set_diophantine_enabled(options_.la_diophantine());
     linar_->set_transitive_prop(options_.la_transitive_prop());
+    if (record_farkas_) linar_->set_record_farkas(true);
     clausifier_ = std::make_unique<Clausifier>(*engine_, *cc_, *arr_, *dt_, *linar_);
     quant_ = std::make_unique<QuantifierTheory>(*engine_, *cc_, *linar_, *clausifier_);
     cc_->set_offset_equalities(options_.offset_equalities());
@@ -1801,6 +1803,35 @@ Term* HelixSolver::get_proof() {
     return ProofEngine::build_proof_term(theory_, engine_->get_proof(),
                                          options_.proof_transformation(),
                                          options_.effective_proof_mode());
+}
+
+const Clause* HelixSolver::last_unsat_proof_clause() const noexcept {
+    return (last_result_ == LBool::UNSAT && engine_) ? engine_->get_proof() : nullptr;
+}
+
+void HelixSolver::set_record_farkas(bool enable) noexcept {
+    record_farkas_ = enable;
+    if (engine_) engine_->set_record_la_annots(enable);
+    if (linar_) linar_->set_record_farkas(enable);
+}
+
+const std::vector<std::unique_ptr<LAAnnotation>>& HelixSolver::recent_farkas() const noexcept {
+    static const std::vector<std::unique_ptr<LAAnnotation>> kEmpty;
+    return linar_ ? linar_->recent_farkas() : kEmpty;
+}
+
+const std::vector<const LAAnnotation*>& HelixSolver::recent_farkas_ptrs() const noexcept {
+    static const std::vector<const LAAnnotation*> kEmpty;
+    return linar_ ? linar_->recent_farkas_ptrs() : kEmpty;
+}
+
+const std::vector<const IAnnotation*>& HelixSolver::conflict_la_annots() const noexcept {
+    static const std::vector<const IAnnotation*> kEmpty;
+    return engine_ ? engine_->conflict_la_annots() : kEmpty;
+}
+
+SMTAffineTerm HelixSolver::linvar_to_affine(const LinVar* v) const {
+    return linar_ ? linar_->linvar_to_affine(v) : SMTAffineTerm{};
 }
 
 AletheExportContext HelixSolver::alethe_export_context() const {

@@ -399,10 +399,11 @@ std::string classify_stage_outcome(LBool status,
                                    bool inapplicable = false) {
     if (status == LBool::SAT) return "sat";
     if (status == LBool::UNSAT) return "unsat";
-    if (inapplicable || is_inapplicable_reason(reason)) return "inapplicable";
+    if (inapplicable) return "inapplicable";
     if (timed_out || reason == "timeout" || reason == "cancelled" || reason == "resource-out") {
         return "timeout";
     }
+    if (is_inapplicable_reason(reason)) return "inapplicable";
     return "unknown";
 }
 
@@ -562,6 +563,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     bool karr_computed = false;
     std::unordered_map<uint32_t, std::vector<Term*>> local_cegar_preds = seed_preds;
     std::unordered_map<uint32_t, std::vector<Term*>> local_spacer_lemmas = spacer_covers;
+    std::unordered_map<uint32_t, std::vector<Term*>> cegar_spacer_hints;
     auto& shared_cegar_preds = opts.shared_cegar_inout ? *opts.shared_cegar_inout : local_cegar_preds;
     auto& shared_spacer_lemmas = opts.shared_spacer_inout ? *opts.shared_spacer_inout : local_spacer_lemmas;
 
@@ -660,10 +662,14 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             out.stats.winning_engine = "cegar";
             return true;
         }
-        // Share compact newly-refined predicates into Spacer (verified on base facts) & future CEGAR
+        // Keep CEGAR predicate hints separate from clean Karr/cover Spacer lemmas so noisy
+        // CEGAR predicates (especially on ADT/Array or high-arity LRA) never poison Spacer's
+        // clean trajectory on Round 1 or Round 3+.
         if (!cr.discovered_preds.empty()) {
-            merge_term_hints(shared_spacer_lemmas, cr.discovered_preds, 32u, 24u,
-                             /*allow_false=*/false, th_);
+            if (!prob.has_datatypes() && !prob.has_arrays() && !prob.has_bv()) {
+                merge_term_hints(cegar_spacer_hints, cr.discovered_preds, 8u, 14u,
+                                 /*allow_false=*/false, th_);
+            }
             merge_term_hints(shared_cegar_preds, cr.discovered_preds, 32u, 32u,
                              /*allow_false=*/false, th_);
         }
@@ -684,8 +690,13 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         sc.use_global_guidance = params_.use_global_guidance;
         sc.use_karr_invariants = !karr_computed;
         sc.sat_solver = params_.sat_solver;
-        // Pass verified Karr invariants, user covers, and CEGAR relational hints
+        // Pass verified Karr invariants & user covers; only try compact CEGAR hints on Round 2
+        // (never poisoning Round 1 or Round 3+ clean Spacer runs!).
         sc.initial_lemmas = shared_spacer_lemmas;
+        if (round == 2u && !cegar_spacer_hints.empty() && !prob.has_datatypes() && !prob.has_arrays()) {
+            merge_term_hints(sc.initial_lemmas, cegar_spacer_hints, 12u, 14u,
+                             /*allow_false=*/false, th_);
+        }
         SpacerResult sr = ChcSpacer::solve(prob, sc, eff);
         out.stats.spacer_lemmas += sr.lemmas_learned;
         out.stats.spacer_max_level = std::max<uint64_t>(out.stats.spacer_max_level, sr.max_level_reached);
@@ -880,8 +891,11 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
                                         (prob.has_ints() || prob.has_reals()) &&
                                         !prob.has_bv() && !prob.has_arrays() && !prob.has_datatypes() &&
                                         (profile.num_clauses >= 20 || profile.max_arity >= 8);
+        // Alternate Spacer/CEGAR leadership across escalation rounds (r=2 Spacer-first, r=3 CEGAR-first, ...)
+        // so both engines receive primary slices inside BV-to-Int escalation without starving either.
         const bool spacer_lead =
-            !opts.prefer_cegar && (profile.spacer_first || profile.pure_lia_lin || large_nl_arith_esc);
+            !opts.prefer_cegar && (r % 2u == 0u) &&
+            (profile.spacer_first || profile.pure_lia_lin || large_nl_arith_esc);
         const bool try_lin_ts = !opts.prefer_cegar && (profile.pure_lia_lin || profile.linear_modulo_helpers);
         const uint32_t n_slots = try_lin_ts ? 3u : 2u;
 
@@ -1012,9 +1026,13 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         }
         ensure_karr_analyzed();
         {
-            int64_t spacer_s1 = compute_slice_ms(42, 140, 700, 700);
+            const bool complex_lra = (profile.max_arity >= 10 || profile.num_rels >= 3);
+            int64_t spacer_s1 = compute_slice_ms(
+                complex_lra ? 50 : 42, 140,
+                complex_lra ? 1200 : 700,
+                complex_lra ? 1200 : 700);
             uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : 64u;
-            if (run_spacer(sp_lvls, 3000u, spacer_s1, 1u)) return out;
+            if (run_spacer(sp_lvls, complex_lra ? 6000u : 3000u, spacer_s1, 1u)) return out;
             if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
         }
         {
@@ -1109,8 +1127,10 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
                                     (prob.has_ints() || prob.has_reals()) &&
                                     !prob.has_bv() && !prob.has_arrays() && !prob.has_datatypes() &&
                                     (profile.num_clauses >= 20 || profile.max_arity >= 8);
-        if (large_nl_arith) {
-            const int64_t spacer_unb = portfolio ? 1400 : 1800;
+        const bool adt_spacer_first = !opts.prefer_cegar && prob.has_datatypes() && !prob.has_bv();
+        const bool spacer_lead_general = large_nl_arith || adt_spacer_first;
+        if (spacer_lead_general) {
+            const int64_t spacer_unb = portfolio ? 1500 : 1800;
             int64_t spacer_s1 = compute_slice_ms(
                 65, 180, can_escalate ? spacer_unb : 0, spacer_unb);
             uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : 64u;
@@ -1127,7 +1147,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
 
         const int64_t cegar_unb = opts.prefer_cegar ? 2000 : (portfolio ? 1000 : 1400);
         int64_t cegar_s1 = compute_slice_ms(
-            opts.prefer_cegar ? 62 : (large_nl_arith ? 80 : (portfolio ? 40 : 42)),
+            opts.prefer_cegar ? 62 : (spacer_lead_general ? 80 : (portfolio ? 40 : 42)),
             150,
             can_escalate ? cegar_unb : 0,
             cegar_unb);
@@ -1140,7 +1160,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             return out;
         }
 
-        if (!large_nl_arith) {
+        if (!spacer_lead_general) {
             const int64_t spacer_unb = portfolio ? 1200 : 1500;
             int64_t spacer_s1 = compute_slice_ms(
                 portfolio ? 58 : 62,
@@ -1173,6 +1193,12 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             ExtraHook,
             Symex,
         };
+        const bool general_spacer_lead =
+            !opts.prefer_cegar &&
+            ((prob.has_datatypes() && !prob.has_bv()) ||
+             ((prob.has_ints() || prob.has_reals()) &&
+              !prob.has_bv() && !prob.has_arrays() && !prob.has_datatypes() &&
+              (profile.num_clauses >= 20 || profile.max_arity >= 8)));
         for (uint32_t r = 2u; r <= eff_max_rounds && !terminated(); ++r) {
             const int64_t round_rem = remaining_ms_or_unbounded(timeout);
             if (round_rem >= 0 && round_rem <= 25) break;
@@ -1186,9 +1212,13 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
                 if (opts.extra_round_hook) plan.push_back(EscEngine::ExtraHook);
                 plan.push_back(EscEngine::Symex);
             } else if (branch == ProfileBranch::PureLraLin) {
-                if (params_.enable_tpa && !tpa_inapplicable) plan.push_back(EscEngine::Tpa);
-                if (params_.enable_kind && !kind_inapplicable) plan.push_back(EscEngine::Kind);
                 plan.push_back(EscEngine::Spacer);
+                // High-arity LRA protocols (e.g. 20-60+ state vars) already probed Kind & TPA in Round 1;
+                // focus Round 2+ escalation on Spacer + CEGAR so Spacer reaches multi-second budgets cleanly.
+                if (profile.max_arity < 16u) {
+                    if (params_.enable_tpa && !tpa_inapplicable) plan.push_back(EscEngine::Tpa);
+                    if (params_.enable_kind && !kind_inapplicable) plan.push_back(EscEngine::Kind);
+                }
                 plan.push_back(EscEngine::Cegar);
                 if (opts.extra_round_hook) plan.push_back(EscEngine::ExtraHook);
                 plan.push_back(EscEngine::Symex);
@@ -1206,8 +1236,13 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
                 if (opts.extra_round_hook) plan.push_back(EscEngine::ExtraHook);
                 plan.push_back(EscEngine::Symex);
             } else {
-                plan.push_back(EscEngine::Cegar);
-                plan.push_back(EscEngine::Spacer);
+                if (general_spacer_lead) {
+                    plan.push_back(EscEngine::Spacer);
+                    plan.push_back(EscEngine::Cegar);
+                } else {
+                    plan.push_back(EscEngine::Cegar);
+                    plan.push_back(EscEngine::Spacer);
+                }
                 if (opts.extra_round_hook) plan.push_back(EscEngine::ExtraHook);
                 if (!opts.prefer_cegar && profile.pure_lia_lin && params_.enable_kind && !kind_inapplicable) {
                     plan.push_back(EscEngine::Kind);
@@ -2006,12 +2041,15 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
                 std::vector<BvEscEngine> plan;
                 if (wide_signed_word_first) {
                     plan.push_back(BvEscEngine::BvInt);
-                    // On very wide word-level signed arithmetic (>128 relation bits), Round 1 already
-                    // probed Bit-IC3 for COI-reducible cases; concentrate Round 2+ budget on word-level LIA!
-                    if (bit_ic3_ok && bv_signed_pf.max_rel_bv_bits <= 128u) {
+                    // On wide word-level signed arithmetic (>64 relation bits, e.g. multi-var
+                    // 32/64-bit C loops), Round 1 already probed Bit-IC3 & BV k-induction for
+                    // COI-reducible / shallow cases; concentrate Round 2+ budget on word-level LIA!
+                    if (bit_ic3_ok && bv_signed_pf.max_rel_bv_bits <= 64u) {
                         plan.push_back(BvEscEngine::BitIc3);
                     }
-                    if (bv_kind_ok && !bv_kind_inapplicable) plan.push_back(BvEscEngine::Kind);
+                    if (bv_kind_ok && !bv_kind_inapplicable && bv_signed_pf.max_rel_bv_bits <= 64u) {
+                        plan.push_back(BvEscEngine::Kind);
+                    }
                     plan.push_back(BvEscEngine::Symex);
                 } else if (bv_pf.has_nonlinear_bv_op) {
                     // For nonlinear BV ops (bvmul/bvudiv/bvsrem), prioritize native-BV Symex & BV-Int
@@ -2152,6 +2190,16 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
                     ChcVerifier::verify_solution(prob, raw_r.solution, verr, eff_timeout, params_.sat_solver)) {
                     res.status = LBool::SAT;
                     res.solution = std::move(raw_r.solution);
+                    res.stats.winning_engine = raw_r.stats.winning_engine;
+                    return finish(std::move(res));
+                }
+            } else if (raw_r.status == LBool::UNSAT) {
+                std::string verr;
+                if (!params_.verify_solution ||
+                    ChcVerifier::verify_counterexample(prob, raw_r.cex, verr, eff_timeout,
+                                                       params_.sat_solver, &raw_r.cex)) {
+                    res.status = LBool::UNSAT;
+                    res.cex = std::move(raw_r.cex);
                     res.stats.winning_engine = raw_r.stats.winning_engine;
                     return finish(std::move(res));
                 }

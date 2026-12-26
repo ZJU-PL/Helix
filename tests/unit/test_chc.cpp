@@ -5562,6 +5562,85 @@ void test_spacer_farkas_iuc_persistent_pob_and_ctp() {
         CHECK_MSG(ChcVerifier::verify_counterexample(prob, r.cex, verr), verr);
     }
 
+    // 5. Zero-overhead native Simplex Farkas extraction (`extract_farkas=true`) & CEGAR diamond backward-subsumption soundness
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int) Bool)
+            (assert (forall ((x Int) (y Int)) (=> (and (<= x y) (<= x 8640)) (Inv x y))))
+            (assert (forall ((x Int) (y Int)) (=> (and (Inv x y) (< x 8640)) (Inv (+ x 1) (+ y 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (and (Inv x y) (> x y)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        ChcPropSolver prop(prob);
+        TermVariable* x = prob.rels[0].canonical_params[0];
+        TermVariable* y = prob.rels[0].canonical_params[1];
+        Sort* i2[2] = {th.int_sort(), th.int_sort()};
+        Term* lx = th.term(th.get_function(smtlib::GEQ, i2), x, th.numeral(10, th.int_sort()));
+        Term* ly = th.term(th.get_function(smtlib::LEQ, i2), y, th.numeral(9, th.int_sort()));
+        std::array<Term*, 2> cl{lx, ly};
+        PropCheckResult pr = prop.check_rel_transition(0, 0, cl, false, /*extract_farkas=*/true);
+        CHECK_MSG(pr.status == LBool::UNSAT, "expected UNSAT on base clause");
+        CHECK_MSG(!pr.farkas_lits.empty(), "expected zero-overhead Simplex Farkas extraction to return exact half-spaces");
+
+        // Diamond CFG verifying CEGAR backward subsumption never drops sibling incoming edges
+        ChcProblem dprob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun S0 (Int) Bool)
+            (declare-fun S1 (Int) Bool)
+            (declare-fun S2 (Int) Bool)
+            (declare-fun S3 (Int) Bool)
+            (assert (S0 0))
+            (assert (forall ((x Int)) (=> (and (S0 x) (< x 5)) (S0 (+ x 1)))))
+            (assert (forall ((x Int)) (=> (S0 x) (S1 x))))
+            (assert (forall ((x Int)) (=> (and (S0 x) (>= x 2)) (S2 x))))
+            (assert (forall ((x Int)) (=> (S1 x) (S3 x))))
+            (assert (forall ((x Int)) (=> (S2 x) (S3 x))))
+            (assert (forall ((x Int)) (=> (and (S3 x) (< x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        ChcSolver csolver(th);
+        csolver.params().engine = "cegar";
+        csolver.params().template_interp = false;
+        csolver.params().timeout_ms = 5000;
+        ChcSolveResult cr = csolver.solve_problem(dprob);
+        CHECK_MSG(cr.status == LBool::SAT, "CEGAR diamond CFG expected SAT: " + cr.reason_unknown);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(dprob, cr.solution, verr), verr);
+    }
+
+    // 6. Sound DAG-memoized nonlinear counterexample verification (fib(16): >10000 tree nodes, <40 DAG nodes)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem fib_prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Fib (Int Int) Bool)
+            (assert (Fib 0 0))
+            (assert (Fib 1 1))
+            (assert (forall ((n Int) (r1 Int) (r2 Int))
+                (=> (and (>= n 2) (Fib (- n 1) r1) (Fib (- n 2) r2))
+                    (Fib n (+ r1 r2)))))
+            (assert (forall ((r Int)) (=> (and (Fib 16 r) (= r 987)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        ChcSolver solver(th);
+        solver.params().engine = "spacer";
+        solver.params().preprocess = false;
+        solver.params().timeout_ms = 5000;
+        ChcSolveResult fr = solver.solve_problem(fib_prob);
+        CHECK_MSG(fr.status == LBool::UNSAT, "Fib(16) expected UNSAT: " + fr.reason_unknown);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_counterexample(fib_prob, fr.cex, verr, nullptr, "auto", &fr.cex), verr);
+        CHECK_MSG(fr.cex.nodes.size() <= 64u, "Expected compact DAG counterexample for Fib(16)");
+    }
+
     std::cout << "[PASS] test_spacer_farkas_iuc_persistent_pob_and_ctp\n";
     ++g_passed;
 }

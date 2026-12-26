@@ -1,13 +1,20 @@
 #include "chc/chc_prop_solver.hpp"
 
 #include "chc/chc_verifier.hpp"
+#include "convert/smt_affine_term.hpp"
+#include "dpll/dpll_atom.hpp"
+#include "logic/bigint.hpp"
+#include "logic/rational.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "option/option_map.hpp"
+#include "proof/proof_engine.hpp"
 #include "smtlib2/helix_solver.hpp"
+#include "theory/linar/linar_solve.hpp"
 #include "util/logger.hpp"
 
 #include <algorithm>
+#include <map>
 #include <unordered_set>
 
 namespace helix::chc {
@@ -100,22 +107,31 @@ struct PersistentHelixBase {
 
     // Track already-asserted _size axioms to avoid duplicates.
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> asserted_size_axioms;
+    bool has_datatypes = false;
+    bool proofs_enabled = false;
 
     PersistentHelixBase(Theory& pth,
                         const TimeoutHandler* pto,
                         const std::string& sat_solver,
                         bool pure_bv,
-                        bool has_nl_arith)
+                        bool has_nl_arith,
+                        bool has_dt = false,
+                        bool enable_proofs = false)
         : parent_th(pth),
           parent_timeout(pto),
           logger(std::make_unique<NullLogger>()),
           opts(std::make_unique<OptionMap>(*logger, false)),
           solver(std::make_unique<HelixSolver>(*opts)),
-          from_worker(solver->theory(), pth) {
+          from_worker(solver->theory(), pth),
+          has_datatypes(has_dt),
+          proofs_enabled(enable_proofs) {
         solver->set_option(smtlib::STRICT_LOGIC_CHECK, false);
         solver->set_option(smtlib::GLOBAL_DECLARATIONS, true);
         solver->set_option(smtlib::PRODUCE_MODELS, true);
         solver->set_option(smtlib::PRODUCE_UNSAT_ASSUMPTIONS, true);
+        if (enable_proofs) {
+            solver->set_option(smtlib::PRODUCE_PROOFS, true);
+        }
         solver->set_option(":core-preproc", false);
         solver->set_option(":ef-solver", std::string("off"));
         solver->set_option(":diff-logic-fast", false);
@@ -189,7 +205,7 @@ struct PersistentHelixBase {
     }
 
     void assert_dt_size_axioms_for(Term* wterm) {
-        if (!wterm) return;
+        if (!has_datatypes || !wterm) return;
         std::vector<Term*> axs;
         Term* arr[1] = {wterm};
         ChcVerifier::collect_dt_size_axioms(wth(), arr, axs);
@@ -418,10 +434,12 @@ struct ChcPropSolver::FrameSolver {
                 const TimeoutHandler* timeout,
                 const std::string& sat_solver,
                 bool pure_bv,
-                bool has_nl_arith)
-        : base(*prob.th, timeout, sat_solver, pure_bv, has_nl_arith),
+                bool has_nl_arith,
+                bool has_dt,
+                bool need_clone_decls)
+        : base(*prob.th, timeout, sat_solver, pure_bv, has_nl_arith, has_dt, /*enable_proofs=*/false),
           to_worker(*prob.th, base.wth()) {
-        to_worker.clone_declarations();
+        if (need_clone_decls) to_worker.clone_declarations();
         const auto& params = prob.rels[rel_id].canonical_params;
         for (size_t i = 0; i < params.size(); ++i) {
             Sort* ws = to_worker.translate_sort(params[i]->sort());
@@ -457,6 +475,7 @@ struct PerClauseSolver {
     ChcTermTranslator self_to_worker;
     ChcTermTranslator cl_tr;
     std::vector<Term*> head_sk;
+    std::unordered_map<Term*, TermVariable*, TermPtrHash, TermPtrEq> head_sk_to_parent;
     std::vector<TermVariable*> self_w_params;
     std::vector<Term*> cvar_sk_vec;
     std::vector<std::vector<Term*>> body_args_w;
@@ -470,16 +489,20 @@ struct PerClauseSolver {
                     const TimeoutHandler* timeout,
                     const std::string& sat_solver,
                     bool pure_bv,
-                    bool has_nl_arith)
+                    bool has_nl_arith,
+                    bool has_dt,
+                    bool need_clone_decls,
+                    bool enable_farkas_proofs)
         : rel_id(rid),
           clause_id(ci),
           is_fact(prob.clauses[ci].body.empty()),
-          base(*prob.th, timeout, sat_solver, pure_bv, has_nl_arith),
+          base(*prob.th, timeout, sat_solver, pure_bv, has_nl_arith, has_dt, /*enable_proofs=*/false),
           head_to_worker(*prob.th, base.wth()),
           self_to_worker(*prob.th, base.wth()),
           cl_tr(*prob.th, base.wth()) {
+        (void)enable_farkas_proofs;
         Theory& wth = base.wth();
-        head_to_worker.clone_declarations();
+        if (need_clone_decls) head_to_worker.clone_declarations();
 
         const auto& hparams = prob.rels[rid].canonical_params;
         head_sk.reserve(hparams.size());
@@ -488,6 +511,7 @@ struct PerClauseSolver {
             Sort* ws = head_to_worker.translate_sort(hparams[i]->sort());
             Term* sk = base.mk_fresh_const("@hp_" + std::to_string(i), ws);
             head_sk.push_back(sk);
+            head_sk_to_parent[sk] = hparams[i];
             head_to_worker.bind_var(hparams[i], sk);
 
             TermVariable* sv = wth.create_fresh_term_variable("@sp_" + std::to_string(i), ws);
@@ -572,6 +596,9 @@ struct ChcPropSolver::RelSolver {
     std::string sat_solver_str;
     bool pure_bv_flag = false;
     bool has_nl_flag = false;
+    bool has_dt_flag = false;
+    bool need_clone_flag = false;
+    bool enable_farkas_flag = false;
 
     RelSolver(const ChcProblem& prob,
               uint32_t rid,
@@ -579,7 +606,10 @@ struct ChcPropSolver::RelSolver {
               const TimeoutHandler* timeout,
               const std::string& sat_solver,
               bool pure_bv,
-              bool has_nl_arith)
+              bool has_nl_arith,
+              bool has_dt,
+              bool need_clone,
+              bool enable_farkas)
         : rel_id(rid),
           clause_ids(hclauses),
           clause_solvers(hclauses.size()),
@@ -587,17 +617,401 @@ struct ChcPropSolver::RelSolver {
           timeout_ptr(timeout),
           sat_solver_str(sat_solver),
           pure_bv_flag(pure_bv),
-          has_nl_flag(has_nl_arith) {}
+          has_nl_flag(has_nl_arith),
+          has_dt_flag(has_dt),
+          need_clone_flag(need_clone),
+          enable_farkas_flag(enable_farkas) {}
 
     PerClauseSolver& ensure_clause(size_t idx) {
         if (!clause_solvers[idx]) {
             clause_solvers[idx] = std::make_unique<PerClauseSolver>(
                 *prob_ptr, rel_id, clause_ids[idx], timeout_ptr,
-                sat_solver_str, pure_bv_flag, has_nl_flag);
+                sat_solver_str, pure_bv_flag, has_nl_flag,
+                has_dt_flag, need_clone_flag, enable_farkas_flag);
         }
         return *clause_solvers[idx];
     }
 };
+
+// =========================================================================
+// Native Simplex LAAnnotation Proof-Based Farkas IUC Extractor
+// =========================================================================
+
+namespace {
+
+struct NormHsKey {
+    std::vector<std::pair<Term*, BigInt>> coeffs;
+    BigInt rhs = BigInt(0);
+    bool strict = false;
+    bool is_int = true;
+
+    bool operator==(const NormHsKey& o) const noexcept {
+        return strict == o.strict && is_int == o.is_int && rhs == o.rhs && coeffs == o.coeffs;
+    }
+};
+
+struct NormHsKeyHash {
+    size_t operator()(const NormHsKey& k) const noexcept {
+        size_t h = (static_cast<size_t>(k.is_int) << 1) | static_cast<size_t>(k.strict);
+        h ^= static_cast<size_t>(k.rhs.hash_code()) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        for (const auto& [t, c] : k.coeffs) {
+            h ^= std::hash<const Term*>{}(t) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= static_cast<size_t>(c.hash_code()) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        }
+        return h;
+    }
+};
+
+BigInt prop_bigint_abs(const BigInt& x) { return x.is_negative() ? -x : x; }
+
+// Normalize `aff <= 0` (or `< 0` if `strict`) into canonical unit-GCD integer form.
+bool normalize_affine_halfspace(const SMTAffineTerm& aff,
+                                bool is_int,
+                                bool strict,
+                                NormHsKey& out) {
+    if (aff.summands().empty() || aff.summands().size() > 16) return false;
+    BigInt lcm_den(1);
+    auto upd = [&](const BigInt& d) {
+        if (d <= BigInt(1)) return;
+        BigInt g = BigInt::gcd(lcm_den, d);
+        lcm_den = BigInt::smt_div(lcm_den, g) * d;
+    };
+    upd(aff.constant().denominator());
+    for (const auto& e : aff.summands()) {
+        if (!e.key) return false;
+        upd(e.value.denominator());
+    }
+    if (lcm_den > BigInt(1024)) return false;
+
+    std::map<Term*, BigInt> cmap;
+    for (const auto& e : aff.summands()) {
+        BigInt sc = BigInt::smt_div(lcm_den, e.value.denominator());
+        BigInt c = e.value.numerator() * sc;
+        if (!c.is_zero()) cmap[e.key] = c;
+    }
+    if (cmap.empty()) return false;
+    BigInt c_sc = BigInt::smt_div(lcm_den, aff.constant().denominator());
+    BigInt rhs = -(aff.constant().numerator() * c_sc);
+    if (is_int && strict) {
+        rhs = rhs - BigInt(1);
+        strict = false;
+    }
+    BigInt g(0);
+    for (const auto& [k, c] : cmap) {
+        BigInt ac = prop_bigint_abs(c);
+        g = g.is_zero() ? ac : BigInt::gcd(g, ac);
+    }
+    if (g > BigInt(1)) {
+        if (is_int) {
+            for (auto& [k, c] : cmap) c = BigInt::smt_div(c, g);
+            rhs = BigInt::smt_div(rhs, g);
+        } else if (BigInt::smt_mod(rhs, g).is_zero()) {
+            for (auto& [k, c] : cmap) c = BigInt::smt_div(c, g);
+            rhs = BigInt::smt_div(rhs, g);
+        }
+    }
+    out.coeffs.assign(cmap.begin(), cmap.end());
+    out.rhs = rhs;
+    out.strict = strict;
+    out.is_int = is_int;
+    return true;
+}
+
+// Register a B-side worker cube literal (including both directions of `=`) into `b_keys`.
+void register_b_halfspace_keys(Theory& wth,
+                               Term* wlit,
+                               std::unordered_set<NormHsKey, NormHsKeyHash>& b_keys) {
+    if (!wlit) return;
+    bool neg = false;
+    Term* atom = wlit;
+    while (atom->is_application() && atom->as_app()->function()->name() == smtlib::NOT &&
+           atom->as_app()->num_params() == 1) {
+        neg = !neg;
+        atom = atom->as_app()->param(0);
+    }
+    if (!atom->is_application() || atom->as_app()->num_params() != 2) return;
+    std::string_view fn = atom->as_app()->function()->name();
+    Term* lhs = atom->as_app()->param(0);
+    Term* rhs = atom->as_app()->param(1);
+    if (!lhs->sort() || !rhs->sort()) return;
+    const Sort* rs = lhs->sort()->real_sort();
+    if (!rs->is_int_sort() && !rs->is_real_sort()) return;
+    const bool is_int = rs->is_int_sort() && rhs->sort()->real_sort()->is_int_sort();
+
+    auto insert_aff = [&](const SMTAffineTerm& aff, bool strict) {
+        NormHsKey k;
+        if (normalize_affine_halfspace(aff, is_int, strict, k)) {
+            b_keys.insert(std::move(k));
+        }
+    };
+
+    SMTAffineTerm diff = SMTAffineTerm::from_term(lhs);
+    diff.add(Rational::mone(), SMTAffineTerm::from_term(rhs));
+
+    if (fn == smtlib::EQUALS && !neg) {
+        insert_aff(diff, false);
+        SMTAffineTerm ndiff = diff;
+        ndiff.negate();
+        insert_aff(ndiff, false);
+    } else if (fn == smtlib::LEQ) {
+        if (!neg) insert_aff(diff, false);
+        else { diff.negate(); insert_aff(diff, true); }
+    } else if (fn == smtlib::LT) {
+        if (!neg) insert_aff(diff, true);
+        else { diff.negate(); insert_aff(diff, false); }
+    } else if (fn == smtlib::GEQ) {
+        if (!neg) { diff.negate(); insert_aff(diff, false); }
+        else insert_aff(diff, true);
+    } else if (fn == smtlib::GT) {
+        if (!neg) { diff.negate(); insert_aff(diff, true); }
+        else insert_aff(diff, false);
+    }
+    (void)wth;
+}
+
+// Convert a single LAAnnotation entry into its exact Simplex affine form `vaff <= 0` (or `< 0`).
+// Uses `solver.linvar_to_affine(v)` directly so slack variable signs/scales match Simplex's
+// internal tableau rows and `la_signed_coeff` with 100% exactness!
+bool la_entry_to_affine(const HelixSolver& solver,
+                        const LAAnnotation::Entry& entry,
+                        SMTAffineTerm& out_aff,
+                        bool& out_is_int,
+                        bool& out_strict) {
+    Literal lit = entry.lit;
+    DPLLAtom* a = lit.get_atom();
+    if (!a) return false;
+    out_aff = SMTAffineTerm();
+    out_strict = false;
+    if (a->kind() == AtomKind::BoundConstraint) {
+        auto* bc = static_cast<BoundConstraint*>(a);
+        LinVar* v = bc->var();
+        out_is_int = v->is_int;
+        out_aff = solver.linvar_to_affine(v);
+        if (out_aff.summands().empty()) return false;
+        if (lit.is_positive()) {
+            out_aff.add(bc->bound().real().negate());
+            if (bc->bound().eps() < 0) out_strict = true;
+        } else {
+            out_aff.negate();
+            InfinitesimalNumber lb = bc->neg_lower_bound();
+            out_aff.add(lb.real());
+            if (lb.eps() > 0) out_strict = true;
+        }
+        return true;
+    }
+    if (a->kind() == AtomKind::LAEquality && lit.is_positive()) {
+        auto* eq = static_cast<LAEquality*>(a);
+        LinVar* v = eq->var();
+        out_is_int = v->is_int;
+        out_aff = solver.linvar_to_affine(v);
+        if (out_aff.summands().empty()) return false;
+        out_aff.add(eq->value().negate());
+        return true;
+    }
+    return false;
+}
+
+// Extract exact pure-head Farkas cube half-spaces `!I_A` directly from the zero-overhead
+// Simplex LAAnnotation conflicts recorded during `pcs`'s latest UNSAT check!
+void extract_farkas_lits_from_proof(PerClauseSolver& pcs,
+                                    Theory& parent_th,
+                                    const std::unordered_set<NormHsKey, NormHsKeyHash>& b_keys,
+                                    std::unordered_set<Term*, TermPtrHash, TermPtrEq>& seen_out,
+                                    std::vector<Term*>& out_farkas) {
+    if (b_keys.empty() || out_farkas.size() >= 20u) return;
+    std::vector<const LAAnnotation*> la_list;
+    const auto& conflict_annots = pcs.base.solver->conflict_la_annots();
+    const auto& recent_ptrs = pcs.base.solver->recent_farkas_ptrs();
+    const auto& recent = pcs.base.solver->recent_farkas();
+    la_list.reserve(conflict_annots.size() + recent_ptrs.size() + recent.size());
+    std::unordered_set<const LAAnnotation*> seen_la;
+    for (const IAnnotation* ia : conflict_annots) {
+        if (ia && ia->is_la()) {
+            const auto* la = static_cast<const LAAnnotation*>(ia);
+            if (seen_la.insert(la).second) la_list.push_back(la);
+        }
+    }
+    for (const LAAnnotation* la : recent_ptrs) {
+        if (la && seen_la.insert(la).second) la_list.push_back(la);
+    }
+    for (const auto& up : recent) {
+        if (up && seen_la.insert(up.get()).second) la_list.push_back(up.get());
+    }
+    if (la_list.empty()) return;
+
+    for (const LAAnnotation* la : la_list) {
+        if (out_farkas.size() >= 20u) break;
+        if (la && !la->entries().empty()) {
+            SMTAffineTerm sum_a;
+            SMTAffineTerm sum_b;
+            bool strict_a = false;
+            bool strict_b = false;
+            bool has_a = false;
+            bool has_b = false;
+            bool is_real = false;
+            bool parse_ok = true;
+
+            for (const auto& entry : la->entries()) {
+                SMTAffineTerm vaff;
+                bool e_is_int = true;
+                bool e_strict = false;
+                if (!la_entry_to_affine(*pcs.base.solver, entry, vaff, e_is_int, e_strict)) {
+                    parse_ok = false;
+                    break;
+                }
+                if (!e_is_int) is_real = true;
+
+                // Match against normalized B-assumptions (`cube_lits`).
+                // For LAEquality, entry.coeff sign determines the inequality orientation;
+                // for BoundConstraint, entry.coeff must be strictly positive.
+                SMTAffineTerm oriented = vaff;
+                if (entry.coeff.is_negative()) oriented.negate();
+                NormHsKey ek;
+                if (normalize_affine_halfspace(oriented, e_is_int, e_strict, ek) &&
+                    b_keys.count(ek)) {
+                    has_b = true;
+                    if (e_strict) strict_b = true;
+                    sum_b.add(entry.coeff, vaff);
+                    continue;
+                }
+                has_a = true;
+                if (e_strict) strict_a = true;
+                sum_a.add(entry.coeff, vaff);
+            }
+
+            // Mathematical soundness proof that `cube_lits => !I_A`:
+            // Every summand in `sum_b` is a positive multiple of an exact conjunct of `cube_lits`,
+            // so `cube_lits => (sum_b <= 0)`. Thus `sum_a + sum_b` MUST be a constant (exact
+            // variable cancellation: zero leaked B-split variables!), and the tightened RHS of `!I_A`
+            // must be >= the RHS implied by `sum_b <= 0`!
+            SMTAffineTerm total = sum_a;
+            total.add(Rational::one(), sum_b);
+
+            if (parse_ok && has_a && has_b && total.is_constant() &&
+                !sum_a.is_constant() && !sum_a.summands().empty() && sum_a.summands().size() <= 8) {
+                // Ensure ALL clause-local variables canceled out and ONLY head_sk symbols remain!
+                bool all_head = true;
+                BigInt lcm_den(1);
+                auto upd = [&](const BigInt& d) {
+                    if (d <= BigInt(1)) return;
+                    BigInt g = BigInt::gcd(lcm_den, d);
+                    lcm_den = BigInt::smt_div(lcm_den, g) * d;
+                };
+                upd(sum_a.constant().denominator());
+                upd(sum_b.constant().denominator());
+                for (const auto& se : sum_a.summands()) {
+                    if (!se.key || pcs.head_sk_to_parent.find(se.key) == pcs.head_sk_to_parent.end()) {
+                        all_head = false;
+                        break;
+                    }
+                    upd(se.value.denominator());
+                }
+
+                if (all_head && lcm_den <= BigInt(64)) {
+                    // `I_A`: sum_i (A_i * p_i) + c0 <= 0  (or < 0 if strict_a)
+                    // `B`:   sum_i (-A_i * p_i) + cb <= 0 (or < 0 if strict_b)
+                    // Negate `I_A` to obtain the exact Farkas cube half-space `F = !I_A`!
+                    std::map<TermVariable*, BigInt> pcoeffs;
+                    for (const auto& se : sum_a.summands()) {
+                        TermVariable* pv = pcs.head_sk_to_parent.at(se.key);
+                        BigInt sc = BigInt::smt_div(lcm_den, se.value.denominator());
+                        BigInt c = se.value.numerator() * sc;
+                        if (!c.is_zero()) pcoeffs[pv] = pcoeffs[pv] + c;
+                    }
+                    for (auto it = pcoeffs.begin(); it != pcoeffs.end();) {
+                        if (it->second.is_zero()) it = pcoeffs.erase(it);
+                        else ++it;
+                    }
+                    if (!pcoeffs.empty()) {
+                        BigInt c_sc = BigInt::smt_div(lcm_den, sum_a.constant().denominator());
+                        BigInt c0 = sum_a.constant().numerator() * c_sc;
+                        BigInt cb_sc = BigInt::smt_div(lcm_den, sum_b.constant().denominator());
+                        BigInt cb = sum_b.constant().numerator() * cb_sc;
+
+                        BigInt g(0);
+                        for (const auto& [pv, c] : pcoeffs) {
+                            BigInt ac = prop_bigint_abs(c);
+                            g = g.is_zero() ? ac : BigInt::gcd(g, ac);
+                        }
+
+                        bool coeff_ok = true;
+                        bool implied_by_b = false;
+                        bool neg_strict = false;
+                        BigInt neg_rhs(0);
+                        std::map<TermVariable*, BigInt> neg_coeffs;
+
+                        if (!is_real) {
+                            // Int: `I_A` is sum (A_i/g)*p_i <= floor(-c0_eff / g) = R
+                            // `!I_A` is sum (-A_i/g)*p_i <= -(R + 1) = neg_rhs
+                            // `sum_b <= 0` gives sum (-A_i/g)*p_i <= floor(-cb_eff / g) = R_b
+                            if (strict_a) c0 = c0 + BigInt(1);
+                            if (strict_b) cb = cb + BigInt(1);
+                            BigInt R = (g > BigInt(1)) ? BigInt::smt_div(-c0, g) : (-c0);
+                            BigInt R_b = (g > BigInt(1)) ? BigInt::smt_div(-cb, g) : (-cb);
+                            neg_rhs = -(R + BigInt(1));
+                            neg_strict = false;
+                            // `cube_lits => (E_b <= R_b) => (E_b <= neg_rhs)` iff `neg_rhs >= R_b`!
+                            implied_by_b = (neg_rhs >= R_b);
+                            for (const auto& [pv, c] : pcoeffs) {
+                                BigInt nc = -((g > BigInt(1)) ? BigInt::smt_div(c, g) : c);
+                                if (prop_bigint_abs(nc) > BigInt(32)) { coeff_ok = false; break; }
+                                neg_coeffs[pv] = nc;
+                            }
+                        } else {
+                            // Real: `I_A` is sum A_i*p_i + c0 <= 0 (or < 0 if strict_a)
+                            // `!I_A` is sum (-A_i)*p_i < c0 (if !strict_a) or <= c0 (if strict_a)
+                            // `sum_b` is sum (-A_i)*p_i <= -cb (or < -cb if strict_b)
+                            neg_strict = !strict_a;
+                            const BigInt sum_const = c0 + cb;
+                            if (sum_const > BigInt(0)) {
+                                implied_by_b = true;
+                            } else if (sum_const.is_zero()) {
+                                implied_by_b = !neg_strict || strict_b;
+                            }
+                            bool div_ok = (g > BigInt(1) && BigInt::smt_mod(c0, g).is_zero());
+                            neg_rhs = div_ok ? BigInt::smt_div(c0, g) : c0;
+                            for (const auto& [pv, c] : pcoeffs) {
+                                BigInt nc = -(div_ok ? BigInt::smt_div(c, g) : c);
+                                if (prop_bigint_abs(nc) > BigInt(32)) { coeff_ok = false; break; }
+                                neg_coeffs[pv] = nc;
+                            }
+                        }
+
+                        if (coeff_ok && implied_by_b && !neg_coeffs.empty()) {
+                            Sort* s = is_real ? parent_th.real_sort() : parent_th.int_sort();
+                            Sort* s2[2] = {s, s};
+                            FunctionSymbol* plus_f = parent_th.get_function(smtlib::PLUS, s2);
+                            FunctionSymbol* minus_f = parent_th.get_function(smtlib::MINUS, s2);
+                            FunctionSymbol* mul_f = parent_th.get_function(smtlib::MUL, s2);
+                            Term* lhs_t = nullptr;
+                            for (const auto& [pv, nc] : neg_coeffs) {
+                                if (nc == BigInt(1)) {
+                                    lhs_t = lhs_t ? parent_th.term(plus_f, lhs_t, pv) : static_cast<Term*>(pv);
+                                } else if (nc == BigInt(-1)) {
+                                    lhs_t = lhs_t ? parent_th.term(minus_f, lhs_t, pv)
+                                                  : parent_th.term(mul_f, parent_th.numeral(-1, s), pv);
+                                } else {
+                                    Term* p = parent_th.term(mul_f, parent_th.numeral(nc, s), pv);
+                                    lhs_t = lhs_t ? parent_th.term(plus_f, lhs_t, p) : p;
+                                }
+                            }
+                            Term* rhs_t = parent_th.numeral(neg_rhs, s);
+                            FunctionSymbol* cmp_f = parent_th.get_function(
+                                neg_strict ? smtlib::LT : smtlib::LEQ, s2);
+                            Term* flit = simplify_chc_term(parent_th, parent_th.term(cmp_f, lhs_t, rhs_t));
+                            if (flit && flit != parent_th.true_term() && flit != parent_th.false_term() &&
+                                seen_out.insert(flit).second) {
+                                out_farkas.push_back(flit);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+} // namespace
 
 // =========================================================================
 // Persistent Per-Query Clause Solver
@@ -618,12 +1032,14 @@ struct ChcPropSolver::QuerySolver {
                 const TimeoutHandler* timeout,
                 const std::string& sat_solver,
                 bool pure_bv,
-                bool has_nl_arith)
+                bool has_nl_arith,
+                bool has_dt,
+                bool need_clone_decls)
         : clause_id(qci),
-          base(*prob.th, timeout, sat_solver, pure_bv, has_nl_arith),
+          base(*prob.th, timeout, sat_solver, pure_bv, has_nl_arith, has_dt, /*enable_proofs=*/false),
           cl_tr(*prob.th, base.wth()) {
         Theory& wth = base.wth();
-        cl_tr.clone_declarations();
+        if (need_clone_decls) cl_tr.clone_declarations();
 
         const HornClause& c = prob.clauses[qci];
         cvar_sk_vec.reserve(c.vars.size());
@@ -694,6 +1110,10 @@ ChcPropSolver::ChcPropSolver(const ChcProblem& prob,
     const uint32_t num_rels = static_cast<uint32_t>(prob_.rels.size());
     pure_bv_ = prob_.has_bv() && !prob_.has_ints() && !prob_.has_reals() && !prob_.has_datatypes();
     has_nl_arith_ = problem_has_nonlinear_arith(prob_);
+    has_datatypes_ = prob_.has_datatypes();
+    need_clone_decls_ = has_datatypes_ || !prob_.bg_funs.empty();
+    enable_farkas_proofs_ = !pure_bv_ && !has_nl_arith_ && !has_datatypes_ && !prob_.has_arrays() &&
+                            prob_.bg_funs.empty() && (prob_.has_ints() || prob_.has_reals());
 
     head_clauses_.resize(num_rels);
     for (uint32_t ci = 0; ci < prob_.clauses.size(); ++ci) {
@@ -735,7 +1155,8 @@ uint32_t ChcPropSolver::add_reach_fact(uint32_t rel_id,
 ChcPropSolver::FrameSolver& ChcPropSolver::ensure_frame_solver(uint32_t rel_id) {
     if (!frame_solvers_[rel_id]) {
         frame_solvers_[rel_id] = std::make_unique<FrameSolver>(
-            prob_, rel_id, timeout_, sat_solver_, pure_bv_, has_nl_arith_);
+            prob_, rel_id, timeout_, sat_solver_, pure_bv_, has_nl_arith_,
+            has_datatypes_, need_clone_decls_);
     }
     return *frame_solvers_[rel_id];
 }
@@ -743,7 +1164,8 @@ ChcPropSolver::FrameSolver& ChcPropSolver::ensure_frame_solver(uint32_t rel_id) 
 ChcPropSolver::RelSolver& ChcPropSolver::ensure_rel_solver(uint32_t rel_id) {
     if (!rel_solvers_[rel_id]) {
         rel_solvers_[rel_id] = std::make_unique<RelSolver>(
-            prob_, rel_id, head_clauses_[rel_id], timeout_, sat_solver_, pure_bv_, has_nl_arith_);
+            prob_, rel_id, head_clauses_[rel_id], timeout_, sat_solver_,
+            pure_bv_, has_nl_arith_, has_datatypes_, need_clone_decls_, enable_farkas_proofs_);
     }
     return *rel_solvers_[rel_id];
 }
@@ -751,7 +1173,8 @@ ChcPropSolver::RelSolver& ChcPropSolver::ensure_rel_solver(uint32_t rel_id) {
 ChcPropSolver::QuerySolver& ChcPropSolver::ensure_query_solver(uint32_t query_idx) {
     if (!query_solvers_[query_idx]) {
         query_solvers_[query_idx] = std::make_unique<QuerySolver>(
-            prob_, query_clauses_[query_idx], timeout_, sat_solver_, pure_bv_, has_nl_arith_);
+            prob_, query_clauses_[query_idx], timeout_, sat_solver_,
+            pure_bv_, has_nl_arith_, has_datatypes_, need_clone_decls_);
     }
     return *query_solvers_[query_idx];
 }
@@ -813,7 +1236,8 @@ LBool ChcPropSolver::is_blocked_in_frame(uint32_t rel_id,
 PropCheckResult ChcPropSolver::check_rel_transition(uint32_t rel_id,
                                                     uint32_t body_lvl,
                                                     std::span<Term* const> cube_lits,
-                                                    bool use_self_inductive) {
+                                                    bool use_self_inductive,
+                                                    bool extract_farkas) {
     PropCheckResult res;
 
     // Fast checks: contradictory literal or relation with zero defining clauses.
@@ -869,6 +1293,7 @@ PropCheckResult ChcPropSolver::check_rel_transition(uint32_t rel_id,
     std::vector<bool> union_core(cube_lits.size(), false);
     uint32_t min_block_lvl = INF_LEVEL;
     bool skipped_non_fact = false;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_farkas;
 
     for (size_t idx : order) {
         if (timeout_ && timeout_->is_termination_requested()) {
@@ -945,8 +1370,11 @@ PropCheckResult ChcPropSolver::check_rel_transition(uint32_t rel_id,
             }
         }
 
+        const bool rec_farkas = extract_farkas && enable_farkas_proofs_ && !wlit_to_idx.empty();
+        if (rec_farkas) pcs.base.solver->set_record_farkas(true);
         LBool cr = assumps.empty() ? pcs.base.solver->check_sat()
                                    : pcs.base.solver->check_sat_assuming(assumps);
+        if (rec_farkas) pcs.base.solver->set_record_farkas(false);
         if (cr == LBool::SAT) {
             rs.last_sat_idx = static_cast<uint32_t>(idx);
             res.status = LBool::SAT;
@@ -983,6 +1411,15 @@ PropCheckResult ChcPropSolver::check_rel_transition(uint32_t rel_id,
             for (size_t ci_idx : cl_core) union_core[ci_idx] = true;
             uint32_t bl = (cl_min_k == INF_LEVEL) ? INF_LEVEL : (cl_min_k + 1);
             if (bl < min_block_lvl) min_block_lvl = bl;
+        }
+
+        if (rec_farkas && res.farkas_lits.size() < 20u) {
+            std::unordered_set<NormHsKey, NormHsKeyHash> b_keys;
+            b_keys.reserve(wlit_to_idx.size() * 2 + 1);
+            for (const auto& [wl, _] : wlit_to_idx) {
+                register_b_halfspace_keys(wth, wl, b_keys);
+            }
+            extract_farkas_lits_from_proof(pcs, th_, b_keys, seen_farkas, res.farkas_lits);
         }
     }
 
