@@ -5,6 +5,7 @@
 #include "util/timeout.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -31,12 +32,47 @@ struct ChcParams {
     bool enable_quic3 = true;
     bool enable_tpa = true;
     bool enable_kind = true;
+    uint32_t portfolio_max_rounds = 6; // 0 = single round only
     int64_t timeout_ms = 0;
     int64_t resource_limit = 0;
     std::string sat_solver = "auto";
+    LogProxy* logger = nullptr;
 
     static ChcParams from_option_map(const OptionMap& opts);
 };
+
+struct ChcStageTrace {
+    std::string engine;
+    uint32_t round = 0;
+    int64_t slice_ms = 0;
+    double elapsed_ms = 0.0;
+    std::string outcome; // "sat" | "unsat" | "unknown" | "timeout" | "inapplicable"
+};
+
+struct ChcRoundBudget {
+    uint32_t round = 1;
+    int64_t base_slice_ms = 0;
+    int64_t symex_slice_ms = 0;
+    uint32_t spacer_max_level = 64;
+    uint32_t spacer_max_pobs = 3000;
+    uint32_t kind_max_k = 32;
+    uint32_t tpa_max_level = 18;
+    uint32_t tpa_max_refinements = 320;
+    uint32_t cegar_max_iterations = 0;
+    uint32_t bit_ic3_max_level = 128;
+    uint32_t bit_ic3_max_pobs = 15000;
+    uint32_t quic3_max_level = 40;
+    uint32_t quic3_max_pobs = 2500;
+    uint32_t symex_max_depth = 16;
+    uint32_t symex_max_states = 512;
+};
+
+// Compute geometric escalation parameters and per-engine slice budget for Round `round >= 2`.
+// `remaining_ms` < 0 means unbounded (no timeout); `remaining_ms` >= 0 clamps slices cleanly.
+ChcRoundBudget compute_escalation_round_budget(uint32_t round,
+                                               uint32_t max_rounds,
+                                               int64_t remaining_ms,
+                                               uint32_t engines_left);
 
 struct ChcStats {
     uint64_t solve_calls = 0;
@@ -50,7 +86,11 @@ struct ChcStats {
     uint64_t tpa_refinements = 0;
     uint64_t bit_ic3_lemmas = 0;
     uint64_t quic3_quant_lemmas = 0;
+    uint64_t portfolio_rounds = 0;
+    uint64_t portfolio_stages = 0;
     double last_time_sec = 0.0;
+    std::string winning_engine;
+    std::vector<ChcStageTrace> stage_trace;
 };
 
 struct ChcSolveResult {
@@ -75,6 +115,7 @@ public:
     ChcParams& params() noexcept { return params_; }
     const ChcParams& params() const noexcept { return params_; }
     const ChcStats& stats() const noexcept { return stats_; }
+    const ChcStats& last_stats() const noexcept { return last_stats_; }
 
     // -----------------------------------------------------------------
     // One-shot solving (used by HelixSolver in `(set-logic HORN)` mode)
@@ -132,16 +173,27 @@ public:
     std::string to_string(std::span<Term* const> queries = {}) const;
 
 private:
+    struct CoreNonBvOptions {
+        bool prefer_cegar = false;
+        // 0 = normal (use params_.portfolio_max_rounds);
+        // 1 = Round 1 only;
+        // >= 2 = execute a single escalated round at this exact round scale (used inside BV-Int).
+        uint32_t fixed_round_scale = 0;
+        std::function<bool(uint32_t round, const ChcRoundBudget& rb, int64_t slice_ms)> extra_round_hook;
+        std::vector<ChcStageTrace>* trace_sink = nullptr;
+    };
+
     ChcSolveResult solve_core_non_bv(
         const ChcProblem& prob,
         const std::unordered_map<uint32_t, std::vector<Term*>>& seed_preds,
         const std::unordered_map<uint32_t, std::vector<Term*>>& spacer_covers,
         const TimeoutHandler* timeout,
-        bool prefer_cegar = false);
+        const CoreNonBvOptions& opts);
 
     Theory& th_;
     ChcParams params_;
     ChcStats stats_;
+    ChcStats last_stats_;
 
     // Last one-shot or query result state
     std::unique_ptr<ChcProblem> last_problem_;

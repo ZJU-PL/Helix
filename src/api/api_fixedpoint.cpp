@@ -35,6 +35,7 @@ param_descrs_ref* mk_fp_param_descrs(context* ctx) {
         {"quic3", HELIX_PK_BOOL, "enable Quic3 quantified array invariant slice for Array CHCs (default true)"},
         {"tpa", HELIX_PK_BOOL, "enable Transition Power Abstraction slice for linear arithmetic CHCs (default true)"},
         {"kind", HELIX_PK_BOOL, "enable k-induction slice for linear transition CHCs (default true)"},
+        {"portfolio_max_rounds", HELIX_PK_UINT, "maximum geometric escalation rounds in auto/portfolio mode (default 6; 0 = single round only)"},
         {"timeout", HELIX_PK_UINT, "timeout in milliseconds (0 = no timeout)"},
         {"sat_solver", HELIX_PK_SYMBOL, "external SAT backend: 'auto' (default), 'cadical', 'kissat', or 'cms'"},
     };
@@ -590,6 +591,8 @@ void HELIX_API Helix_fixedpoint_set_params(Helix_context c, Helix_fixedpoint d, 
                 if (param_val_to_bool(ctx, val, bv)) cp.enable_tpa = bv;
             } else if (k == "kind" || k == "enable_kind") {
                 if (param_val_to_bool(ctx, val, bv)) cp.enable_kind = bv;
+            } else if (k == "portfolio_max_rounds") {
+                if (param_val_to_uint(val, uv)) cp.portfolio_max_rounds = static_cast<uint32_t>(uv);
             } else if (k == "timeout") {
                 if (param_val_to_uint(val, uv)) cp.timeout_ms = static_cast<int64_t>(uv);
             } else if (k == "sat_solver") {
@@ -636,12 +639,20 @@ Helix_stats HELIX_API Helix_fixedpoint_get_statistics(Helix_context c, Helix_fix
         st->entries.push_back({"symex_states", true, cs.symex_states, 0.0});
         st->entries.push_back({"spacer_lemmas", true, cs.spacer_lemmas, 0.0});
         st->entries.push_back({"spacer_max_level", true, cs.spacer_max_level, 0.0});
+        st->entries.push_back({"chc.portfolio_rounds", true, cs.portfolio_rounds, 0.0});
+        st->entries.push_back({"chc.portfolio_stages", true, cs.portfolio_stages, 0.0});
         st->entries.push_back({"time", false, 0, cs.last_time_sec});
         st->raw_text = "(:solve_calls " + std::to_string(cs.solve_calls) +
                        " :cegar_refinements " + std::to_string(cs.cegar_refinements) +
                        " :cegar_preds " + std::to_string(cs.cegar_preds) +
                        " :symex_states " + std::to_string(cs.symex_states) +
-                       " :spacer_lemmas " + std::to_string(cs.spacer_lemmas) + ")";
+                       " :spacer_lemmas " + std::to_string(cs.spacer_lemmas) +
+                       " :chc.portfolio_rounds " + std::to_string(cs.portfolio_rounds) +
+                       " :chc.portfolio_stages " + std::to_string(cs.portfolio_stages) +
+                       (!cs.winning_engine.empty()
+                            ? (" :chc.winning_engine \"" + cs.winning_engine + "\"")
+                            : "") +
+                       ")";
         return of_stats(st);
     HELIX_API_CATCH(c, nullptr)
 }

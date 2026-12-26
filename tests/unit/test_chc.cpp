@@ -6,6 +6,7 @@
 #include "chc/chc_bv_encoding.hpp"
 #include "chc/chc_cegar.hpp"
 #include "chc/chc_clause.hpp"
+#include "chc/chc_convex_closure.hpp"
 #include "chc/chc_global_guide.hpp"
 #include "chc/chc_parser.hpp"
 #include "chc/chc_pred_store.hpp"
@@ -5012,6 +5013,286 @@ void test_v4_integration_and_portfolio() {
     ++g_passed;
 }
 
+void test_v45_portfolio_observability_and_escalation() {
+    // 1. Extracted chc_convex_closure.hpp standalone & ray-cone helper check
+    {
+        std::vector<std::vector<Rational>> tetra = {
+            {Rational::value_of(0), Rational::value_of(0), Rational::value_of(0)},
+            {Rational::value_of(2), Rational::value_of(0), Rational::value_of(0)},
+            {Rational::value_of(0), Rational::value_of(2), Rational::value_of(0)},
+            {Rational::value_of(0), Rational::value_of(0), Rational::value_of(2)},
+        };
+        ConvexClosureResult cc = ConvexClosure::compute(tetra);
+        CHECK_MSG(cc.valid && cc.affine_dim == 3 && cc.param_hull_ineqs.size() == 4,
+                  "3D simplex ConvexClosure via chc_convex_closure.hpp");
+        auto cone = ConvexClosure::filter_ray_cone(
+            cc.param_hull_ineqs,
+            {Rational::value_of(1), Rational::value_of(1), Rational::value_of(1)});
+        CHECK_MSG(cone.size() == 3, "3D simplex ray cone keeps the 3 non-negativity facets");
+    }
+
+    // 2. OptionMap & ChcParams round-trip for :chc.portfolio-max-rounds
+    {
+        DefaultLogger logger;
+        OptionMap opts(logger, false);
+        CHECK(opts.has_option(":chc.portfolio-max-rounds"));
+        CHECK(opts.chc_portfolio_max_rounds() == 6);
+        ChcParams def_p = ChcParams::from_option_map(opts);
+        CHECK(def_p.portfolio_max_rounds == 6u);
+        CHECK(def_p.logger == &logger);
+
+        opts.set_from_string(":chc.portfolio-max-rounds", "0");
+        CHECK(opts.chc_portfolio_max_rounds() == 0);
+        CHECK(ChcParams::from_option_map(opts).portfolio_max_rounds == 0u);
+
+        opts.set(":chc.portfolio-max-rounds", int64_t{4});
+        CHECK(std::get<int64_t>(opts.get(":chc.portfolio-max-rounds")) == 4);
+        CHECK(ChcParams::from_option_map(opts).portfolio_max_rounds == 4u);
+
+        bool threw = false;
+        try {
+            opts.set(":chc.portfolio-max-rounds", int64_t{-1});
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    // 3. Geometric escalation budget helper: unbounded, bounded, final-round, overflow safety
+    {
+        // Unbounded: r=2..6 -> 2s, 6s, 18s, 54s, 162s
+        const int64_t expected_ms[] = {2000, 6000, 18000, 54000, 162000};
+        ChcRoundBudget prev;
+        for (uint32_t r = 2; r <= 6; ++r) {
+            ChcRoundBudget rb = compute_escalation_round_budget(r, 6u, -1, 4u);
+            CHECK_MSG(rb.round == r, "round index");
+            CHECK_MSG(rb.base_slice_ms == expected_ms[r - 2],
+                      "unbounded geo slice r=" + std::to_string(r) + " got " + std::to_string(rb.base_slice_ms));
+            CHECK_MSG(rb.symex_slice_ms > 0 && rb.symex_slice_ms <= rb.base_slice_ms,
+                      "symex slice bounded by base slice");
+            if (r > 2) {
+                CHECK(rb.spacer_max_pobs > prev.spacer_max_pobs);
+                CHECK(rb.spacer_max_level > prev.spacer_max_level);
+                CHECK(rb.kind_max_k > prev.kind_max_k);
+                CHECK(rb.tpa_max_level > prev.tpa_max_level);
+                CHECK(rb.tpa_max_refinements > prev.tpa_max_refinements);
+                CHECK(rb.cegar_max_iterations > prev.cegar_max_iterations);
+                CHECK(rb.bit_ic3_max_pobs > prev.bit_ic3_max_pobs);
+                CHECK(rb.quic3_max_pobs > prev.quic3_max_pobs);
+                CHECK(rb.symex_max_depth > prev.symex_max_depth);
+                CHECK(rb.symex_max_states > prev.symex_max_states);
+            }
+            prev = rb;
+        }
+
+        // Bounded fair sharing & clamping
+        ChcRoundBudget b2 = compute_escalation_round_budget(2u, 6u, 20000, 4u);
+        CHECK(b2.base_slice_ms == 2000); // min(2000, 20000/4)
+        ChcRoundBudget b3 = compute_escalation_round_budget(3u, 6u, 20000, 4u);
+        CHECK(b3.base_slice_ms == 5000); // min(6000, 20000/4)
+        ChcRoundBudget b_final = compute_escalation_round_budget(6u, 6u, 15000, 1u);
+        CHECK(b_final.base_slice_ms == 15000); // final round, last engine gets full remainder
+        ChcRoundBudget b_zero = compute_escalation_round_budget(3u, 6u, 0, 2u);
+        CHECK(b_zero.base_slice_ms == 0 && b_zero.symex_slice_ms == 0);
+
+        // High round number must never overflow
+        ChcRoundBudget b_high = compute_escalation_round_budget(20u, 20u, -1, 2u);
+        CHECK(b_high.base_slice_ms == 600000);
+    }
+
+    // 4. winning_engine + stage_trace + strict single-engine modes
+    {
+        const std::string lia_safe = R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (P 0))
+            (assert (forall ((x Int)) (=> (and (P x) (< x 50)) (P (+ x 1)))))
+            (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
+        )";
+        for (const char* eng : {"cegar", "spacer", "kind", "tpa"}) {
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            bool ok = false;
+            std::string err;
+            ChcProblem prob = parse_horn_script(th, lia_safe, ok, err);
+            CHECK_MSG(ok, err);
+            ChcSolver solver(th);
+            solver.params().engine = eng;
+            solver.params().preprocess = false;
+            solver.params().timeout_ms = 5000;
+            ChcSolveResult r = solver.solve_problem(prob);
+            CHECK_MSG(r.status == LBool::SAT, std::string("single-engine ") + eng);
+            CHECK_MSG(r.stats.winning_engine == eng,
+                      std::string("winning_engine expected ") + eng + " got " + r.stats.winning_engine);
+            CHECK_MSG(solver.last_stats().winning_engine == eng, "last_stats() winning_engine");
+            CHECK_MSG(r.stats.stage_trace.size() == 1u &&
+                          r.stats.stage_trace[0].engine == eng &&
+                          r.stats.stage_trace[0].round == 1u &&
+                          r.stats.stage_trace[0].outcome == "sat",
+                      std::string("strict single-engine stage_trace for ") + eng);
+            CHECK(r.stats.portfolio_stages == 1u && r.stats.portfolio_rounds == 1u);
+        }
+
+        // Explicit bit-ic3 on pure LIA must record inapplicable and NEVER switch engines
+        {
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            bool ok = false;
+            std::string err;
+            ChcProblem prob = parse_horn_script(th, lia_safe, ok, err);
+            CHECK_MSG(ok, err);
+            ChcSolver solver(th);
+            solver.params().engine = "bit-ic3";
+            solver.params().preprocess = false;
+            ChcSolveResult r = solver.solve_problem(prob);
+            CHECK(r.status == LBool::UNKNOWN);
+            CHECK(r.stats.winning_engine.empty());
+            CHECK(!r.stats.stage_trace.empty());
+            for (const auto& st : r.stats.stage_trace) {
+                CHECK_MSG(st.engine == "bit-ic3" && st.outcome == "inapplicable",
+                          "inapplicable bit-ic3 trace");
+            }
+        }
+
+        // Explicit cegar on BV must stay strictly single-engine (never silently run symex!)
+        {
+            const std::string bv_hard = R"(
+                (set-logic HORN)
+                (declare-fun B ((_ BitVec 8)) Bool)
+                (assert (B #x00))
+                (assert (forall ((x (_ BitVec 8))) (=> (B x) (B (bvadd x #x01)))))
+                (assert (forall ((x (_ BitVec 8))) (=> (and (B x) (= x #x03)) false)))
+            )";
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            bool ok = false;
+            std::string err;
+            ChcProblem prob = parse_horn_script(th, bv_hard, ok, err);
+            CHECK_MSG(ok, err);
+            ChcSolver solver(th);
+            solver.params().engine = "cegar";
+            solver.params().preprocess = false;
+            solver.params().max_iterations = 1; // Force cegar to stop early without solving
+            ChcSolveResult r = solver.solve_problem(prob);
+            for (const auto& st : r.stats.stage_trace) {
+                CHECK_MSG(st.engine != "symex" && st.engine != "bit-ic3" && st.engine != "kind",
+                          "explicit cegar on BV must never switch to " + st.engine);
+            }
+        }
+
+        // Trivial preprocess SAT sets winning_engine = "preprocess"
+        {
+            const std::string trivial_sat = R"(
+                (set-logic HORN)
+                (declare-fun P (Int) Bool)
+                (assert (P 0))
+            )";
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            bool ok = false;
+            std::string err;
+            ChcProblem prob = parse_horn_script(th, trivial_sat, ok, err);
+            CHECK_MSG(ok, err);
+            ChcSolver solver(th);
+            ChcSolveResult r = solver.solve_problem(prob);
+            CHECK(r.status == LBool::SAT);
+            CHECK_MSG(r.stats.winning_engine == "preprocess", "trivial winning_engine");
+            CHECK(!r.stats.stage_trace.empty() && r.stats.stage_trace[0].engine == "preprocess");
+        }
+    }
+
+    // 5. Portfolio observability, verbose LogProxy output, and :chc.portfolio-max-rounds = 0
+    {
+        struct CaptureLogger final : public LogProxy {
+            std::vector<std::string> lines;
+            CaptureLogger() { level_ = LOGLEVEL_DEBUG; }
+            void log(int /*lvl*/, const std::string& msg) override { lines.push_back(msg); }
+        };
+        const std::string lia_port = R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int) Bool)
+            (assert (Inv 0 0))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (Inv x y) (< x 100)) (Inv (+ x 1) (+ y 1)))))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (Inv x y) (distinct x y)) false)))
+        )";
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, lia_port, ok, err);
+        CHECK_MSG(ok, err);
+
+        CaptureLogger cap;
+        ChcSolver solver(th);
+        solver.params().engine = "portfolio";
+        solver.params().portfolio_max_rounds = 0; // Single round only
+        solver.params().logger = &cap;
+        solver.params().timeout_ms = 5000;
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK(r.status == LBool::SAT);
+        CHECK_MSG(!r.stats.winning_engine.empty(), "portfolio winning_engine populated");
+        CHECK_MSG(!r.stats.stage_trace.empty(), "portfolio stage_trace populated");
+        for (const auto& st : r.stats.stage_trace) {
+            CHECK_MSG(st.round <= 1u, "portfolio_max_rounds=0 must stay in round <= 1");
+        }
+        bool logged_trace = false;
+        for (const auto& line : cap.lines) {
+            if (line.find("winning_engine=" + r.stats.winning_engine) != std::string::npos &&
+                line.find("trace=[") != std::string::npos) {
+                logged_trace = true;
+                break;
+            }
+        }
+        CHECK_MSG(logged_trace, "verbose logger must emit winning_engine and stage trace");
+    }
+
+    // 6. portfolio_max_rounds = 0 vs >= 2 on a hard unsolved problem with tight timeout
+    {
+        const std::string hard_div = R"(
+            (set-logic HORN)
+            (declare-fun P (Int Int Int) Bool)
+            (assert (forall ((x Int) (y Int) (z Int))
+                (=> (and (= x 1) (= y 1) (= z 0)) (P x y z))))
+            (assert (forall ((x Int) (y Int) (z Int))
+                (=> (P x y z) (P (+ (* x 3) y) (+ x (* y 2)) (+ z 1)))))
+            (assert (forall ((x Int) (y Int) (z Int))
+                (=> (and (P x y z) (< (+ (* x x) (* y y)) (- 1))) false)))
+        )";
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, hard_div, ok, err);
+        CHECK_MSG(ok, err);
+
+        ChcSolver s_single(th);
+        s_single.params().engine = "auto";
+        s_single.params().portfolio_max_rounds = 0;
+        s_single.params().timeout_ms = 1200;
+        ChcSolveResult r0 = s_single.solve_problem(prob);
+        for (const auto& st : r0.stats.stage_trace) {
+            CHECK_MSG(st.round <= 1u, "max_rounds=0 must never enter round >= 2");
+        }
+
+        ChcSolver s_esc(th);
+        s_esc.params().engine = "auto";
+        s_esc.params().portfolio_max_rounds = 3;
+        s_esc.params().timeout_ms = 1500;
+        ChcSolveResult r3 = s_esc.solve_problem(prob);
+        CHECK_MSG(!r3.stats.stage_trace.empty(), "escalated trace non-empty");
+        if (r3.status == LBool::UNKNOWN) {
+            CHECK(r3.stats.winning_engine.empty());
+        } else {
+            CHECK(!r3.stats.winning_engine.empty());
+        }
+    }
+
+    std::cout << "[PASS] test_v45_portfolio_observability_and_escalation\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -5053,6 +5334,8 @@ int run_chc_tests() {
     test_v3_integration_engines_and_portfolio();
     // CHC v4 Integration tests
     test_v4_integration_and_portfolio();
+    // CHC v4.5 Portfolio Observability & Geometric Escalation tests
+    test_v45_portfolio_observability_and_escalation();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }

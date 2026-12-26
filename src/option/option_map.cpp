@@ -120,6 +120,7 @@ void OptionMap::init_defaults() {
     chc_quic3_ = true;
     chc_tpa_ = true;
     chc_kind_ = true;
+    chc_portfolio_max_rounds_ = 6;
     logger_.set_loglevel(verbosity_);
     check_type_ = CheckType::FULL;
     simplify_check_type_ = CheckType::QUICK;
@@ -247,7 +248,8 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":chc.bit-ic3" ||
            key == ":chc.quic3" ||
            key == ":chc.tpa" ||
-           key == ":chc.kind";
+           key == ":chc.kind" ||
+           key == ":chc.portfolio-max-rounds";
 }
 
 void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
@@ -259,7 +261,8 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
         key == ":opt.lns_conflicts" ||
         key == ":chc.max-iterations" ||
         key == ":chc.symex-max-depth" ||
-        key == ":chc.symex-timeout-ms") {
+        key == ":chc.symex-timeout-ms" ||
+        key == ":chc.portfolio-max-rounds") {
         set(key, static_cast<int64_t>(std::stoll(std::string(raw))));
     } else if (key == smtlib::REGULAR_OUTPUT_CHANNEL || key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL ||
                key == smtlib::PROOF_TRANSFORMATION || key == smtlib::PROOF_LEVEL ||
@@ -563,6 +566,12 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     if (key == ":chc.quic3") { chc_quic3_ = as_bool(); return; }
     if (key == ":chc.tpa") { chc_tpa_ = as_bool(); return; }
     if (key == ":chc.kind") { chc_kind_ = as_bool(); return; }
+    if (key == ":chc.portfolio-max-rounds") {
+        const int64_t v = as_i64();
+        if (v < 0) throw SMTLIBException("Invalid chc.portfolio-max-rounds: must be non-negative");
+        chc_portfolio_max_rounds_ = v;
+        return;
+    }
 
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
@@ -693,6 +702,7 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":chc.quic3") return chc_quic3_;
     if (key == ":chc.tpa") return chc_tpa_;
     if (key == ":chc.kind") return chc_kind_;
+    if (key == ":chc.portfolio-max-rounds") return chc_portfolio_max_rounds_;
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
 

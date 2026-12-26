@@ -101,6 +101,7 @@ add_library(helix_core STATIC
     chc/chc_bit_ic3_houdini.cpp
     chc/chc_bit_ic3_reconstruct.cpp
     chc/chc_prop_solver.cpp
+    chc/chc_convex_closure.cpp
     chc/chc_global_guide.cpp
     chc/chc_spacer.cpp
     chc/chc_quant_array.cpp

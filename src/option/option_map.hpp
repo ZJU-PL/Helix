@@ -186,8 +186,9 @@ public:
     bool chc_quic3() const noexcept { return chc_quic3_; }
     bool chc_tpa() const noexcept { return chc_tpa_; }
     bool chc_kind() const noexcept { return chc_kind_; }
+    int64_t chc_portfolio_max_rounds() const noexcept { return chc_portfolio_max_rounds_; }
 
-    LogProxy& logger() noexcept { return logger_; }
+    LogProxy& logger() const noexcept { return logger_; }
 
 private:
     void init_defaults();
@@ -294,6 +295,7 @@ private:
     bool chc_quic3_ = true;
     bool chc_tpa_ = true;
     bool chc_kind_ = true;
+    int64_t chc_portfolio_max_rounds_ = 6;
 };
 
 } // namespace helix
