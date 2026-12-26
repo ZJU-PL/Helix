@@ -1829,11 +1829,11 @@ std::tuple<LBool, ChcSolution, ChcCounterexample> ChcBvSigned::solve_with_refine
     // -----------------------------------------------------------------
     if (profile.no_overflow_eligible && !sess.nof_failed_verify &&
         !(timeout && timeout->is_termination_requested())) {
-        // Reserve ~25% of the slice for ExactModulo fallback if wrap-around is needed.
+        // Reserve ~15% of the slice for ExactModulo fallback if wrap-around is needed.
         int64_t fast_slice_ms = 0;
         if (timeout && timeout->has_timeout()) {
             int64_t rem = timeout->remaining_ms();
-            if (rem > 200) fast_slice_ms = std::max<int64_t>(150, (rem * 75) / 100);
+            if (rem > 200) fast_slice_ms = std::max<int64_t>(150, (rem * 85) / 100);
         }
         LocalSliceTimeout fast_tmo(timeout, fast_slice_ms);
         const TimeoutHandler* eff_fast = (fast_slice_ms > 0)

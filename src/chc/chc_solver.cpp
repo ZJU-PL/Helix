@@ -876,21 +876,36 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         const uint32_t r = opts.fixed_round_scale;
         const uint32_t max_r = std::max<uint32_t>(r, params_.portfolio_max_rounds);
         const bool use_tmpl = (r == 2u || r % 2u == 1u) ? params_.template_interp : false;
-        const bool spacer_lead = !opts.prefer_cegar && (profile.spacer_first || profile.pure_lia_lin);
+        const bool large_nl_arith_esc = !opts.prefer_cegar &&
+                                        (prob.has_ints() || prob.has_reals()) &&
+                                        !prob.has_bv() && !prob.has_arrays() && !prob.has_datatypes() &&
+                                        (profile.num_clauses >= 20 || profile.max_arity >= 8);
+        const bool spacer_lead =
+            !opts.prefer_cegar && (profile.spacer_first || profile.pure_lia_lin || large_nl_arith_esc);
         const bool try_lin_ts = !opts.prefer_cegar && (profile.pure_lia_lin || profile.linear_modulo_helpers);
         const uint32_t n_slots = try_lin_ts ? 3u : 2u;
 
+        auto inner_slice_ms = [&](uint32_t slots_left, int64_t rb_base) -> int64_t {
+            const int64_t rem = remaining_ms_or_unbounded(timeout);
+            if (rem < 0) return rb_base;
+            // The outer BV escalation loop has already sliced `timeout`; use the full
+            // proportional share of `rem` instead of doubly-capping via `rb_base`!
+            if (slots_left <= 1u) return rem;
+            return std::max<int64_t>(rb_base, (rem * 65) / 100);
+        };
         auto run_esc_spacer = [&](uint32_t slots_left) -> bool {
             const int64_t rem = remaining_ms_or_unbounded(timeout);
             const ChcRoundBudget rb = compute_escalation_round_budget(r, max_r, rem, slots_left);
             const uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : rb.spacer_max_level;
-            return run_spacer(sp_lvls, rb.spacer_max_pobs, rb.base_slice_ms, r);
+            const int64_t slice = inner_slice_ms(slots_left, rb.base_slice_ms);
+            return run_spacer(sp_lvls, rb.spacer_max_pobs, slice, r);
         };
         auto run_esc_cegar = [&](uint32_t slots_left) -> bool {
             const int64_t rem = remaining_ms_or_unbounded(timeout);
             const ChcRoundBudget rb = compute_escalation_round_budget(r, max_r, rem, slots_left);
             const uint32_t c_iters = params_.max_iterations > 0 ? params_.max_iterations : rb.cegar_max_iterations;
-            return run_cegar(use_tmpl, c_iters, rb.base_slice_ms, r);
+            const int64_t slice = inner_slice_ms(slots_left, rb.base_slice_ms);
+            return run_cegar(use_tmpl, c_iters, slice, r);
         };
 
         if (spacer_lead) {
@@ -1097,7 +1112,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         if (large_nl_arith) {
             const int64_t spacer_unb = portfolio ? 1400 : 1800;
             int64_t spacer_s1 = compute_slice_ms(
-                52, 180, can_escalate ? spacer_unb : 0, spacer_unb);
+                65, 180, can_escalate ? spacer_unb : 0, spacer_unb);
             uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : 64u;
             uint32_t sp_pobs = (profile.num_rels >= 12 || profile.max_arity >= 12) ? 8000u : 4000u;
             if (run_spacer(sp_lvls, sp_pobs, spacer_s1, 1u)) {
@@ -1960,10 +1975,14 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         {
             int64_t bv_int_slice_ms = 0;
             if (bit_ic3_ok) {
-                bv_int_slice_ms = compute_bounded_slice_ms(
-                    eff_timeout, wide_signed_word_first ? 65 : (bv_pf.is_linear ? 72 : 50), 220, 3500, 3500);
+                bv_int_slice_ms = wide_signed_word_first
+                                      ? compute_bounded_slice_ms(eff_timeout, 55, 250, 8000, 6000)
+                                      : compute_bounded_slice_ms(
+                                            eff_timeout, bv_pf.is_linear ? 72 : 50, 220, 3500, 3500);
             } else if (bv_can_escalate) {
-                bv_int_slice_ms = compute_bounded_slice_ms(eff_timeout, 75, 220, 3500, 3500);
+                bv_int_slice_ms = wide_signed_word_first
+                                      ? compute_bounded_slice_ms(eff_timeout, 65, 250, 8000, 6000)
+                                      : compute_bounded_slice_ms(eff_timeout, 75, 220, 3500, 3500);
             }
             const uint32_t inner_scale = bv_can_escalate ? 1u : 0u;
             if (run_bv_int(bv_int_slice_ms, 1u, inner_scale)) {
@@ -1987,7 +2006,11 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
                 std::vector<BvEscEngine> plan;
                 if (wide_signed_word_first) {
                     plan.push_back(BvEscEngine::BvInt);
-                    if (bit_ic3_ok) plan.push_back(BvEscEngine::BitIc3);
+                    // On very wide word-level signed arithmetic (>128 relation bits), Round 1 already
+                    // probed Bit-IC3 for COI-reducible cases; concentrate Round 2+ budget on word-level LIA!
+                    if (bit_ic3_ok && bv_signed_pf.max_rel_bv_bits <= 128u) {
+                        plan.push_back(BvEscEngine::BitIc3);
+                    }
                     if (bv_kind_ok && !bv_kind_inapplicable) plan.push_back(BvEscEngine::Kind);
                     plan.push_back(BvEscEngine::Symex);
                 } else if (bv_pf.has_nonlinear_bv_op) {

@@ -16,6 +16,7 @@
 #include "chc/chc_quant_array.hpp"
 #include "chc/chc_solver.hpp"
 #include "chc/chc_spacer.hpp"
+#include "chc/chc_spacer_iuc.hpp"
 #include "chc/chc_symex.hpp"
 #include "chc/chc_template_interp.hpp"
 #include "chc/chc_tpa.hpp"
@@ -5424,6 +5425,147 @@ void test_bv_signed_and_horn_mode() {
     ++g_passed;
 }
 
+void test_spacer_farkas_iuc_persistent_pob_and_ctp() {
+    // 1. Direct unit check: equality splitting, re-merging, problem constant extraction,
+    //    and Farkas linear combination + inductive bound weakening (`generalize_farkas_and_weaken`).
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int) Bool)
+            (assert (forall ((x Int) (y Int)) (=> (and (<= x y) (>= x 8512)) (Inv x y))))
+            (assert (forall ((x Int) (y Int)) (=> (Inv x y) (Inv (+ x 1) (+ y 1)))))
+            (assert (forall ((x Int) (y Int)) (=> (and (Inv x y) (> x y)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        // Problem constant extraction picks up 8512 and 1 cleanly
+        std::vector<BigInt> pconsts = collect_problem_int_constants(prob);
+        CHECK(std::binary_search(pconsts.begin(), pconsts.end(), BigInt(8512)));
+        CHECK(std::binary_search(pconsts.begin(), pconsts.end(), BigInt(1)));
+
+        // Equality splitting -> half-spaces -> re-merge roundtrip
+        TermVariable* x = prob.rels[0].canonical_params[0];
+        TermVariable* y = prob.rels[0].canonical_params[1];
+        Term* eq_x = th.mk_eq(x, th.numeral(10, th.int_sort()));
+        std::vector<Term*> split = split_arith_equalities_for_mic(th, {eq_x});
+        CHECK_MSG(split.size() == 2, "expected equality to split into 2 half-spaces");
+        remerge_arith_equalities_after_mic(th, split);
+        CHECK_MSG(split.size() == 1, "expected opposite half-spaces to re-merge into 1 equality");
+
+        // Farkas combination: point bounds `x >= 5 /\ y <= 4` blocked at body_lvl=1 (checking both
+        // fact and transition clauses with self-inductiveness) collapse into `y - x <= -1` at INF_LEVEL!
+        ChcPropSolver prop(prob);
+        Sort* i2[2] = {th.int_sort(), th.int_sort()};
+        Term* lit_x = th.term(th.get_function(smtlib::GEQ, i2), x, th.numeral(5, th.int_sort()));
+        Term* lit_y = th.term(th.get_function(smtlib::LEQ, i2), y, th.numeral(4, th.int_sort()));
+        FarkasIucOutcome iuc = generalize_farkas_and_weaken(
+            th, prop, prob, 0, 1, {lit_x, lit_y}, 2, nullptr, &pconsts, /*enable_farkas=*/true);
+        CHECK_MSG(iuc.improved && iuc.farkas_hits >= 1u && iuc.lits.size() == 1u,
+                  "expected Farkas combination to compress 2 point bounds into 1 difference literal");
+        CHECK_MSG(iuc.block_level == ChcPropSolver::INF_LEVEL,
+                  "expected combined difference literal `y - x <= -1` to be self-inductive at INF_LEVEL");
+    }
+
+    // 2. Nonlinear 2-body difference-invariant CHC solved by Spacer (Farkas + Persistent POB)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Step (Int Int Int) Bool)
+            (declare-fun Comb (Int Int Int) Bool)
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (and (<= a b) (<= b c)) (Step a b c))))
+            (assert (forall ((a Int) (b Int) (c Int) (d Int))
+                (=> (and (Step a b c) (<= c d)) (Step a b d))))
+            (assert (forall ((a Int) (b Int) (c Int) (d Int) (e Int))
+                (=> (and (Step a b c) (Step c d e)) (Comb a b e))))
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (and (Comb a b c) (> a c)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        ChcSolver solver(th);
+        solver.params().engine = "spacer";
+        solver.params().timeout_ms = 5000;
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK_MSG(r.status == LBool::SAT, "nonlinear diff CHC expected SAT: " + r.reason_unknown);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    // 3. Multi-location CFG (5 locations + state-machine thresholds) exercising recursive CTP & persistent POB
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun L0 (Int Int) Bool)
+            (declare-fun L1 (Int Int) Bool)
+            (declare-fun L2 (Int Int) Bool)
+            (declare-fun L3 (Int Int) Bool)
+            (declare-fun L4 (Int Int) Bool)
+            (assert (L0 8512 0))
+            (assert (forall ((s Int) (k Int)) (=> (and (L0 s k) (<= s 8512)) (L1 8560 (+ k 1)))))
+            (assert (forall ((s Int) (k Int)) (=> (and (L1 s k) (<= s 8560)) (L2 8576 (+ k 1)))))
+            (assert (forall ((s Int) (k Int)) (=> (and (L2 s k) (<= s 8576)) (L3 8641 (+ k 1)))))
+            (assert (forall ((s Int) (k Int)) (=> (and (L3 s k) (<= s 8641)) (L4 8656 (+ k 1)))))
+            (assert (forall ((s Int) (k Int)) (=> (and (L4 s k) (< k 10)) (L0 8512 k))))
+            (assert (forall ((s Int) (k Int)) (=> (and (L4 s k) (< s 8656)) false)))
+            (assert (forall ((s Int) (k Int)) (=> (and (L3 s k) (< k 3)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        ChcSolver solver(th);
+        solver.params().engine = "spacer";
+        solver.params().preprocess = false;
+        solver.params().timeout_ms = 5000;
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK_MSG(r.status == LBool::SAT, "5-loc CFG SAT failed: " + r.reason_unknown);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    // 4. Multi-location UNSAT soundness check under persistent POB + multi-step CTP
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun S0 (Int Int) Bool)
+            (declare-fun S1 (Int Int) Bool)
+            (declare-fun S2 (Int Int) Bool)
+            (declare-fun S3 (Int Int) Bool)
+            (assert (S0 0 0))
+            (assert (forall ((x Int) (y Int)) (=> (S0 x y) (S1 (+ x 1) (+ y 2)))))
+            (assert (forall ((x Int) (y Int)) (=> (S1 x y) (S2 (+ x 1) (+ y 2)))))
+            (assert (forall ((x Int) (y Int)) (=> (S2 x y) (S3 (+ x 1) (+ y 2)))))
+            (assert (forall ((x Int) (y Int)) (=> (S3 x y) (S0 x y))))
+            (assert (forall ((x Int) (y Int)) (=> (and (S3 x y) (= x 6) (= y 12)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        ChcSolver solver(th);
+        solver.params().engine = "spacer";
+        solver.params().preprocess = false;
+        solver.params().timeout_ms = 5000;
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK_MSG(r.status == LBool::UNSAT, "4-loc CFG UNSAT failed: " + r.reason_unknown);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_counterexample(prob, r.cex, verr), verr);
+    }
+
+    std::cout << "[PASS] test_spacer_farkas_iuc_persistent_pob_and_ctp\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -5469,6 +5611,8 @@ int run_chc_tests() {
     test_v45_portfolio_observability_and_escalation();
     // CHC v4.6 Signed BV-to-LIA (Phase 1+2) & -horn CLI Mode tests
     test_bv_signed_and_horn_mode();
+    // CHC v4.7 Spacer Farkas/IUC Generalization, Persistent POB Tree & Multi-Step CTP tests
+    test_spacer_farkas_iuc_persistent_pob_and_ctp();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }
