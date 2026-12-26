@@ -68,6 +68,10 @@ add_library(helix_core STATIC
     # model
     model/mbp/lra_qe.cpp
     model/mbp/mbp.cpp
+    model/mbp/mbp_arith.cpp
+    model/mbp/mbp_array.cpp
+    model/mbp/mbp_dt.cpp
+    model/mbp/mbp_bv.cpp
     model/model.cpp
     # exists_forall
     exists_forall/ef_solver.cpp
@@ -97,6 +101,7 @@ add_library(helix_core STATIC
     chc/chc_global_guide.cpp
     chc/chc_spacer.cpp
     chc/chc_quant_array.cpp
+    chc/chc_quant_array_analysis.cpp
     chc/chc_tpa.cpp
     chc/chc_solver.cpp
     # proof
