@@ -3,6 +3,7 @@
 #include "chc/chc_abstraction.hpp"
 #include "chc/chc_bit_ic3.hpp"
 #include "chc/chc_bv_encoding.hpp"
+#include "chc/chc_bv_signed.hpp"
 #include "chc/chc_cegar.hpp"
 #include "chc/chc_parser.hpp"
 #include "chc/chc_preprocessor.hpp"
@@ -184,10 +185,21 @@ ProblemProfile analyze_problem_profile(const ChcProblem& prob) {
                     if (non_const >= 2) pf.has_nonlinear_arith = true;
                 } else if (fn == smtlib::DIVIDE && ps.size() == 2 && !is_const_num(ps[1])) {
                     pf.has_nonlinear_arith = true;
-                } else if (fn == smtlib::BVMUL || fn == smtlib::BVUDIV || fn == smtlib::BVUREM ||
+                } else if (fn == smtlib::BVMUL) {
+                    uint32_t non_const = 0;
+                    for (Term* p : ps) {
+                        if (!is_const_num(p)) ++non_const;
+                    }
+                    if (non_const >= 2) {
+                        pf.has_nonlinear_bv_op = true;
+                        pf.has_nonlinear_bv_or_let = true;
+                    }
+                } else if (fn == smtlib::BVUDIV || fn == smtlib::BVUREM ||
                            fn == smtlib::BVSDIV || fn == smtlib::BVSREM || fn == smtlib::BVSMOD) {
-                    pf.has_nonlinear_bv_op = true;
-                    pf.has_nonlinear_bv_or_let = true;
+                    if (ps.size() != 2 || !is_const_num(ps[1])) {
+                        pf.has_nonlinear_bv_op = true;
+                        pf.has_nonlinear_bv_or_let = true;
+                    }
                 }
                 for (Term* p : ps) stk.push_back(p);
             } else if (cur->is_annotated()) {
@@ -548,8 +560,10 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     // Shared Karr affine pre-analysis (computed at most once across all engines in this call!)
     std::vector<RelAffineInvariant> karr_invs;
     bool karr_computed = false;
-    std::unordered_map<uint32_t, std::vector<Term*>> shared_cegar_preds = seed_preds;
-    std::unordered_map<uint32_t, std::vector<Term*>> shared_spacer_lemmas = spacer_covers;
+    std::unordered_map<uint32_t, std::vector<Term*>> local_cegar_preds = seed_preds;
+    std::unordered_map<uint32_t, std::vector<Term*>> local_spacer_lemmas = spacer_covers;
+    auto& shared_cegar_preds = opts.shared_cegar_inout ? *opts.shared_cegar_inout : local_cegar_preds;
+    auto& shared_spacer_lemmas = opts.shared_spacer_inout ? *opts.shared_spacer_inout : local_spacer_lemmas;
 
     auto ensure_karr_analyzed = [&]() {
         if (karr_computed || terminated()) return;
@@ -830,8 +844,9 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     }
 
     if (params_.engine == "spacer") {
-        uint32_t ml = params_.max_iterations > 0 ? params_.max_iterations : 64u;
-        if (!run_spacer(ml, 4000u, 0, 1u)) {
+        uint32_t ml = params_.max_iterations > 0 ? params_.max_iterations : 96u;
+        uint32_t mp = (profile.num_rels >= 12 || profile.max_arity >= 12) ? 20000u : 12000u;
+        if (!run_spacer(ml, mp, 0, 1u)) {
             out.status = LBool::UNKNOWN;
             if (terminated()) set_term_reason();
         }
@@ -860,17 +875,45 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     if (opts.fixed_round_scale >= 2u) {
         const uint32_t r = opts.fixed_round_scale;
         const uint32_t max_r = std::max<uint32_t>(r, params_.portfolio_max_rounds);
-        const int64_t rem1 = remaining_ms_or_unbounded(timeout);
-        const ChcRoundBudget rb1 = compute_escalation_round_budget(r, max_r, rem1, 2u);
-        const bool use_tmpl = (r % 2u == 1u) ? params_.template_interp : false;
-        const uint32_t c_iters = params_.max_iterations > 0 ? params_.max_iterations : rb1.cegar_max_iterations;
-        if (run_cegar(use_tmpl, c_iters, rb1.base_slice_ms, r)) return out;
-        if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
+        const bool use_tmpl = (r == 2u || r % 2u == 1u) ? params_.template_interp : false;
+        const bool spacer_lead = !opts.prefer_cegar && (profile.spacer_first || profile.pure_lia_lin);
+        const bool try_lin_ts = !opts.prefer_cegar && (profile.pure_lia_lin || profile.linear_modulo_helpers);
+        const uint32_t n_slots = try_lin_ts ? 3u : 2u;
 
-        const int64_t rem2 = remaining_ms_or_unbounded(timeout);
-        const ChcRoundBudget rb2 = compute_escalation_round_budget(r, max_r, rem2, 1u);
-        const uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : rb2.spacer_max_level;
-        if (run_spacer(sp_lvls, rb2.spacer_max_pobs, rb2.base_slice_ms, r)) return out;
+        auto run_esc_spacer = [&](uint32_t slots_left) -> bool {
+            const int64_t rem = remaining_ms_or_unbounded(timeout);
+            const ChcRoundBudget rb = compute_escalation_round_budget(r, max_r, rem, slots_left);
+            const uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : rb.spacer_max_level;
+            return run_spacer(sp_lvls, rb.spacer_max_pobs, rb.base_slice_ms, r);
+        };
+        auto run_esc_cegar = [&](uint32_t slots_left) -> bool {
+            const int64_t rem = remaining_ms_or_unbounded(timeout);
+            const ChcRoundBudget rb = compute_escalation_round_budget(r, max_r, rem, slots_left);
+            const uint32_t c_iters = params_.max_iterations > 0 ? params_.max_iterations : rb.cegar_max_iterations;
+            return run_cegar(use_tmpl, c_iters, rb.base_slice_ms, r);
+        };
+
+        if (spacer_lead) {
+            if (run_esc_spacer(n_slots)) return out;
+            if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
+            if (try_lin_ts && params_.enable_tpa && !tpa_inapplicable) {
+                const int64_t rem = remaining_ms_or_unbounded(timeout);
+                const ChcRoundBudget rb = compute_escalation_round_budget(r, max_r, rem, 2u);
+                if (run_tpa(rb.tpa_max_level, rb.tpa_max_refinements, rb.base_slice_ms, r)) return out;
+                if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
+            }
+            if (run_esc_cegar(1u)) return out;
+        } else {
+            if (run_esc_cegar(n_slots)) return out;
+            if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
+            if (run_esc_spacer(try_lin_ts ? 2u : 1u)) return out;
+            if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
+            if (try_lin_ts && params_.enable_kind && !kind_inapplicable) {
+                const int64_t rem = remaining_ms_or_unbounded(timeout);
+                const ChcRoundBudget rb = compute_escalation_round_budget(r, max_r, rem, 1u);
+                if (run_kind(rb.kind_max_k, rb.base_slice_ms, r)) return out;
+            }
+        }
         out.status = LBool::UNKNOWN;
         if (terminated()) set_term_reason();
         else if (out.reason_unknown.empty()) out.reason_unknown = "incomplete";
@@ -1047,9 +1090,29 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             }
         }
 
+        const bool large_nl_arith = !opts.prefer_cegar &&
+                                    (prob.has_ints() || prob.has_reals()) &&
+                                    !prob.has_bv() && !prob.has_arrays() && !prob.has_datatypes() &&
+                                    (profile.num_clauses >= 20 || profile.max_arity >= 8);
+        if (large_nl_arith) {
+            const int64_t spacer_unb = portfolio ? 1400 : 1800;
+            int64_t spacer_s1 = compute_slice_ms(
+                52, 180, can_escalate ? spacer_unb : 0, spacer_unb);
+            uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : 64u;
+            uint32_t sp_pobs = (profile.num_rels >= 12 || profile.max_arity >= 12) ? 8000u : 4000u;
+            if (run_spacer(sp_lvls, sp_pobs, spacer_s1, 1u)) {
+                return out;
+            }
+            if (terminated()) {
+                out.status = LBool::UNKNOWN;
+                set_term_reason();
+                return out;
+            }
+        }
+
         const int64_t cegar_unb = opts.prefer_cegar ? 2000 : (portfolio ? 1000 : 1400);
         int64_t cegar_s1 = compute_slice_ms(
-            opts.prefer_cegar ? 62 : (portfolio ? 40 : 42),
+            opts.prefer_cegar ? 62 : (large_nl_arith ? 80 : (portfolio ? 40 : 42)),
             150,
             can_escalate ? cegar_unb : 0,
             cegar_unb);
@@ -1062,20 +1125,22 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             return out;
         }
 
-        const int64_t spacer_unb = portfolio ? 1200 : 1500;
-        int64_t spacer_s1 = compute_slice_ms(
-            portfolio ? 58 : 62,
-            150,
-            can_escalate ? spacer_unb : 0,
-            spacer_unb);
-        uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : 64u;
-        if (run_spacer(sp_lvls, 2500u, spacer_s1, 1u)) {
-            return out;
-        }
-        if (terminated()) {
-            out.status = LBool::UNKNOWN;
-            set_term_reason();
-            return out;
+        if (!large_nl_arith) {
+            const int64_t spacer_unb = portfolio ? 1200 : 1500;
+            int64_t spacer_s1 = compute_slice_ms(
+                portfolio ? 58 : 62,
+                150,
+                can_escalate ? spacer_unb : 0,
+                spacer_unb);
+            uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : 64u;
+            if (run_spacer(sp_lvls, 2500u, spacer_s1, 1u)) {
+                return out;
+            }
+            if (terminated()) {
+                out.status = LBool::UNKNOWN;
+                set_term_reason();
+                return out;
+            }
         }
     }
 
@@ -1678,6 +1743,13 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         const ChcProblem& bit_ic3_prob = bit_ic3_work_ok ? *work_prob : prob;
         const bool bit_ic3_needs_bt = bit_ic3_work_ok && (work_prob != &prob);
         ProblemProfile bv_pf = auto_or_port ? analyze_problem_profile(*work_prob) : ProblemProfile{};
+        BvSignedProfile bv_signed_pf = ChcBvSigned::analyze_profile(*work_prob);
+        // For wide signed-arithmetic BV CHCs (e.g. 32/64-bit C/program verification), word-level
+        // signed BV-to-LIA dominates bit-blasting on state-space size and relational invariants.
+        const bool wide_signed_word_first =
+            bv_signed_pf.signed_dominant &&
+            (bv_signed_pf.no_overflow_eligible || bv_signed_pf.max_rel_bv_bits > 64u) &&
+            bv_signed_pf.max_bv_width >= 16u;
         // Guard BV k-induction in auto/portfolio against nonlinear BV ops (bvmul/bvudiv/bvsrem)
         // and huge/nested-let DAGs to keep native-BV transition assertion fast.
         const bool bv_kind_ok = auto_or_port && params_.enable_kind &&
@@ -1744,6 +1816,7 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
             return false;
         };
 
+        BvSignedSession bv_signed_session;
         auto run_bv_int = [&](int64_t bv_int_slice_ms, uint32_t round, uint32_t inner_round_scale) -> bool {
             if (budget.is_termination_requested()) return false;
             const auto t_start = Clock::now();
@@ -1751,12 +1824,18 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
             const TimeoutHandler* bv_int_tmo =
                 (bv_int_slice_ms > 0) ? static_cast<const TimeoutHandler*>(&bv_int_slice) : eff_timeout;
 
-            auto int_solver_cb = [&](const ChcProblem& int_prob)
+            auto run_int_core = [&](const ChcProblem& int_prob,
+                                    bool prefer_cegar,
+                                    const TimeoutHandler* cb_tmo,
+                                    std::unordered_map<uint32_t, std::vector<Term*>>& sh_cegar,
+                                    std::unordered_map<uint32_t, std::vector<Term*>>& sh_spacer)
                 -> std::tuple<LBool, ChcSolution, ChcCounterexample> {
                 CoreNonBvOptions inner_opts;
-                inner_opts.prefer_cegar = true;
+                inner_opts.prefer_cegar = prefer_cegar;
                 inner_opts.fixed_round_scale = inner_round_scale;
-                ChcSolveResult ir = solve_core_non_bv(int_prob, {}, {}, bv_int_tmo, inner_opts);
+                inner_opts.shared_cegar_inout = &sh_cegar;
+                inner_opts.shared_spacer_inout = &sh_spacer;
+                ChcSolveResult ir = solve_core_non_bv(int_prob, {}, {}, cb_tmo, inner_opts);
                 res.stats.cegar_refinements += ir.stats.cegar_refinements;
                 res.stats.cegar_preds = std::max(res.stats.cegar_preds, ir.stats.cegar_preds);
                 res.stats.symex_states += ir.stats.symex_states;
@@ -1769,8 +1848,21 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
                 return {ir.status, std::move(ir.solution), std::move(ir.cex)};
             };
 
-            auto [bstatus, bsol, bcex] = ChcBvEncoding::solve_with_refinement(
-                *work_prob, int_solver_cb, bv_int_tmo, params_.sat_solver);
+            LBool bstatus = LBool::UNKNOWN;
+            ChcSolution bsol;
+            ChcCounterexample bcex;
+            if (bv_signed_pf.signed_dominant) {
+                std::tie(bstatus, bsol, bcex) = ChcBvSigned::solve_with_refinement(
+                    *work_prob, bv_signed_pf, run_int_core, params_.preprocess,
+                    bv_int_tmo, params_.sat_solver, 24u, &bv_signed_session);
+            } else {
+                std::unordered_map<uint32_t, std::vector<Term*>> tmp_c, tmp_s;
+                auto int_solver_cb = [&](const ChcProblem& int_prob) {
+                    return run_int_core(int_prob, /*prefer_cegar=*/true, bv_int_tmo, tmp_c, tmp_s);
+                };
+                std::tie(bstatus, bsol, bcex) = ChcBvEncoding::solve_with_refinement(
+                    *work_prob, int_solver_cb, bv_int_tmo, params_.sat_solver);
+            }
             const bool timed_out =
                 (bv_int_slice_ms > 0 && bv_int_slice.is_termination_requested()) || budget.is_termination_requested();
             const std::string win_name = auto_or_port ? std::string("bv-int") : params_.engine;
@@ -1814,7 +1906,8 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
             return finish(std::move(res));
         }
 
-        // Round 1 (auto/portfolio BV fast probes, preserved verbatim for 1.5s-5s non-regression):
+        // Round 1 (auto/portfolio BV fast probes — preserve fast Bit-IC3/Kind/Symex probes for
+        // zero regression on COI-reducible BV benchmarks, followed by cached Signed/Unsigned BV-Int):
         // BV-1: Fast native bit-level IC3/PDR v2 slice when applicable (linear AND nonlinear pure BV/Bool)
         if (bit_ic3_ok && !budget.is_termination_requested()) {
             int64_t bic_s1 = bv_pf.is_linear
@@ -1863,11 +1956,12 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
             }
         }
 
-        // BV-4: Word-level BV-to-Int Round 1 slice
+        // BV-4: Word-level BV-to-Int Round 1 slice (uses cached Signed NoOverflow/ExactModulo when signed-dominant)
         {
             int64_t bv_int_slice_ms = 0;
             if (bit_ic3_ok) {
-                bv_int_slice_ms = compute_bounded_slice_ms(eff_timeout, bv_pf.is_linear ? 72 : 50, 220, 3500, 3500);
+                bv_int_slice_ms = compute_bounded_slice_ms(
+                    eff_timeout, wide_signed_word_first ? 65 : (bv_pf.is_linear ? 72 : 50), 220, 3500, 3500);
             } else if (bv_can_escalate) {
                 bv_int_slice_ms = compute_bounded_slice_ms(eff_timeout, 75, 220, 3500, 3500);
             }
@@ -1891,7 +1985,12 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
                 if (round_rem >= 0 && round_rem <= 25) break;
 
                 std::vector<BvEscEngine> plan;
-                if (bv_pf.has_nonlinear_bv_op) {
+                if (wide_signed_word_first) {
+                    plan.push_back(BvEscEngine::BvInt);
+                    if (bit_ic3_ok) plan.push_back(BvEscEngine::BitIc3);
+                    if (bv_kind_ok && !bv_kind_inapplicable) plan.push_back(BvEscEngine::Kind);
+                    plan.push_back(BvEscEngine::Symex);
+                } else if (bv_pf.has_nonlinear_bv_op) {
                     // For nonlinear BV ops (bvmul/bvudiv/bvsrem), prioritize native-BV Symex & BV-Int
                     // ahead of retrying bit-blasted Bit-IC3.
                     plan.push_back(BvEscEngine::Symex);

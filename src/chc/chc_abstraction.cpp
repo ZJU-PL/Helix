@@ -1943,6 +1943,7 @@ std::vector<RelTemplates> AbstractionBuilder::build(
             if (i == j) return;
             if (i > j) std::swap(i, j);
             if (!rs.arg_sorts[i]->real_sort()->equals_sort(rs.arg_sorts[j]->real_sort())) return;
+            add_bool(th.mk_eq(rs.canonical_params[i], rs.canonical_params[j]), base_cost);
             Term* diff = build_canonical_linear_expr(
                 th, rs, {{i, Rational::one()}, {j, Rational::mone()}}, 4);
             if (diff) {
@@ -1964,7 +1965,7 @@ std::vector<RelTemplates> AbstractionBuilder::build(
         for (const auto& [i, j] : li.coupled_pairs) {
             add_octagon(i, j, 1u, true);
         }
-        if (li.is_cyclic && active_args.size() <= 10) {
+        if (li.is_cyclic && active_args.size() <= 14) {
             for (size_t a = 0; a < active_args.size(); ++a) {
                 for (size_t b = a + 1; b < active_args.size(); ++b) {
                     uint32_t i = active_args[a], j = active_args[b];

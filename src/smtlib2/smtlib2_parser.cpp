@@ -846,7 +846,11 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 print_success();
             } else if (c == "check-sat") {
                 expect(lex, TokKind::RParen, "')'");
+                had_check_sat_ = true;
                 if (!ignore_check_) {
+                    if (horn_mode_ && !script_.theory().has_logic()) {
+                        script_.set_logic("HORN");
+                    }
                     LBool res = script_.check_sat();
                     out_stream() << lbool_to_string(res) << "\n";
                     out_stream().flush();
@@ -877,6 +881,7 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 }
                 expect(lex, TokKind::RParen, "')'");
                 expect(lex, TokKind::RParen, "')'");
+                had_check_sat_ = true;
                 if (!ignore_check_) {
                     LBool res = script_.check_sat_assuming(assump);
                     out_stream() << lbool_to_string(res) << "\n";
@@ -1381,6 +1386,7 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 }
                 print_success();
             } else if (c == "query") {
+                had_check_sat_ = true;
                 Theory& th = script_.theory();
                 auto* hs = dynamic_cast<HelixSolver*>(&script_);
                 Term* query_term = nullptr;
@@ -1657,6 +1663,15 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
             } else if (c == "get-model") {
                 expect(lex, TokKind::RParen, "')'");
                 if (!ignore_check_) {
+                    if (horn_mode_ && !had_check_sat_) {
+                        if (!script_.theory().has_logic()) {
+                            script_.set_logic("HORN");
+                        }
+                        LBool res = script_.check_sat();
+                        out_stream() << lbool_to_string(res) << "\n";
+                        out_stream().flush();
+                        had_check_sat_ = true;
+                    }
                     out_stream() << script_.get_model_string() << "\n";
                     out_stream().flush();
                 }
@@ -1698,12 +1713,15 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 if (ip.is_relative() && !current_dir_.empty()) {
                     ip = std::filesystem::path(current_dir_) / ip;
                 }
+                ++include_depth_;
                 parse_file(ip.string());
+                --include_depth_;
             } else if (c == "reset") {
                 expect(lex, TokKind::RParen, "')'");
                 script_.reset();
                 script_dts_.clear();
                 preseeded_dts_ = nullptr;
+                had_check_sat_ = false;
                 reset_fp_vars();
                 print_success();
             } else if (c == "reset-assertions") {
@@ -1739,6 +1757,19 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
             print_error(ex.what());
             if (!options_.continue_on_error()) break;
             lex.skip_to_sync();
+        }
+    }
+    if (horn_mode_ && include_depth_ == 0 && !exited_ && !had_error_ && !ignore_check_ && !had_check_sat_) {
+        try {
+            if (!script_.theory().has_logic()) {
+                script_.set_logic("HORN");
+            }
+            LBool res = script_.check_sat();
+            out_stream() << lbool_to_string(res) << "\n";
+            out_stream().flush();
+            had_check_sat_ = true;
+        } catch (const std::exception& ex) {
+            print_error(ex.what());
         }
     }
 }

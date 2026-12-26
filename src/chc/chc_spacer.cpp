@@ -3508,6 +3508,31 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                     }
                 };
 
+                // Deduplicate active (rel_id, level, cube) POBs within this query wave to avoid
+                // exponential diamond-CFG POB blowup while preserving exact completeness.
+                struct PobKey {
+                    uint32_t rel_id;
+                    uint32_t level;
+                    Term* cube;
+                    bool operator==(const PobKey& o) const noexcept {
+                        return rel_id == o.rel_id && level == o.level && cube == o.cube;
+                    }
+                };
+                struct PobKeyHash {
+                    size_t operator()(const PobKey& k) const noexcept {
+                        size_t h = std::hash<uint32_t>{}(k.rel_id) ^ (std::hash<uint32_t>{}(k.level) * 2654435761u);
+                        return h ^ (std::hash<const void*>{}(k.cube) << 1);
+                    }
+                };
+                std::unordered_map<PobKey, uint32_t, PobKeyHash> active_pob_dedup;
+                std::unordered_set<uint32_t> active_in_pq;
+                for (const Pob& p : pobs) {
+                    if (!p.closed) {
+                        active_in_pq.insert(p.id);
+                        if (!p.is_conjecture) active_pob_dedup[PobKey{p.rel_id, p.level, p.cube}] = p.id;
+                    }
+                }
+
                 bool progressed = false;
                 while (!pq.empty()) {
                     if (timeout && timeout->is_termination_requested()) {
@@ -3525,6 +3550,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
 
                     uint32_t pid = pq.top();
                     pq.pop();
+                    active_in_pq.erase(pid);
                     if (pobs[pid].closed) continue;
 
                     const uint32_t rel_id = pobs[pid].rel_id;
@@ -3630,11 +3656,16 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
 
                         if (!is_conj && eff_lvl != ChcPropSolver::INF_LEVEL && eff_lvl < N) {
                             uint32_t next_lvl = eff_lvl + 1;
-                            uint32_t npid = static_cast<uint32_t>(pobs.size());
-                            pobs.push_back(Pob{npid, pobs[pid].parent_id, rel_id, next_lvl, depth, cube,
-                                               false, false, 0, UINT64_MAX, pob_mvals});
-                            pq.push(npid);
-                            ++total_pobs_created;
+                            PobKey nk{rel_id, next_lvl, cube};
+                            auto dit = active_pob_dedup.find(nk);
+                            if (dit == active_pob_dedup.end() || pobs[dit->second].closed) {
+                                uint32_t npid = static_cast<uint32_t>(pobs.size());
+                                pobs.push_back(Pob{npid, pobs[pid].parent_id, rel_id, next_lvl, depth, cube,
+                                                   false, false, 0, UINT64_MAX, pob_mvals});
+                                active_pob_dedup[nk] = npid;
+                                pq.push(npid);
+                                ++total_pobs_created;
+                            }
                         }
                     } else {
                         // Defining clause `tr.sat_clause_id` fired at `lvl - 1`!
@@ -3674,6 +3705,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                         }
 
                         // Re-enqueue current POB after predecessor(s) are processed.
+                        active_in_pq.insert(pid);
                         pq.push(pid);
 
                         if (hc.body.size() == 1) {
@@ -3691,14 +3723,27 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                                         hc, 0, lvl - 1, cube, one_may, {}, hev, /*force_no_mbp=*/true);
                                 }
                             }
-                            std::vector<Term*> pmvals = (gg_enabled && gg_budget_ok() && gg_rel_tier(brel) < 3)
-                                                            ? extract_rel_model_vals(prob, brel, hev)
-                                                            : std::vector<Term*>{};
-                            uint32_t npid = static_cast<uint32_t>(pobs.size());
-                            pobs.push_back(Pob{npid, pid, brel, lvl - 1, depth + 1, pred_cube,
-                                               false, is_conj, conj_gen, UINT64_MAX, std::move(pmvals)});
-                            pq.push(npid);
-                            ++total_pobs_created;
+                            // Only deduplicate if `existing` has strictly lower level than `pid` AND
+                            // is still queued (preventing any infinite re-pop if `existing` wasn't queued).
+                            PobKey pk{brel, lvl - 1, pred_cube};
+                            auto dit = active_pob_dedup.find(pk);
+                            bool dup_queued = (!is_conj && dit != active_pob_dedup.end() &&
+                                               !pobs[dit->second].closed &&
+                                               active_in_pq.count(dit->second) > 0);
+                            if (!dup_queued) {
+                                std::vector<Term*> pmvals = (gg_enabled && gg_budget_ok() && gg_rel_tier(brel) < 3)
+                                                                ? extract_rel_model_vals(prob, brel, hev)
+                                                                : std::vector<Term*>{};
+                                uint32_t npid = static_cast<uint32_t>(pobs.size());
+                                pobs.push_back(Pob{npid, pid, brel, lvl - 1, depth + 1, pred_cube,
+                                                   false, is_conj, conj_gen, UINT64_MAX, std::move(pmvals)});
+                                if (!is_conj) active_pob_dedup[pk] = npid;
+                                active_in_pq.insert(npid);
+                                pq.push(npid);
+                                ++total_pobs_created;
+                            } else {
+                                ++total_pobs_created;
+                            }
                         } else {
                             if (!expand_nonlinear_predecessor(
                                     false, rel_id, tr.sat_clause_local_idx, tr.sat_clause_id,
@@ -3787,7 +3832,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
 
         if (check_inf_fixed_point()) return res;
 
-        // 2. Incremental frame propagation & inductive fixed-point detection!
+        // 2. Incremental frame propagation with bounded 1-step CTP & inductive fixed-point detection!
         for (uint32_t k = 1; k <= N; ++k) {
             if (timeout && timeout->is_termination_requested()) {
                 res.status = LBool::UNKNOWN;
@@ -3796,21 +3841,74 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 return res;
             }
             bool all_pushed = true;
+            uint32_t ctp_budget_level = 64u;
             for (uint32_t r = 0; r < num_rels; ++r) {
-                for (LemmaEntry& le : rel_lemmas[r]) {
-                    if (le.max_level != k) continue; // Already pushed to >= k+1 or INF_LEVEL!
+                const size_t orig_lem_cnt = rel_lemmas[r].size();
+                for (size_t li = 0; li < orig_lem_cnt; ++li) {
+                    if (rel_lemmas[r][li].max_level != k) continue; // Already pushed to >= k+1 or INF_LEVEL!
+                    if (timeout && timeout->is_termination_requested()) {
+                        res.status = LBool::UNKNOWN;
+                        res.reason_unknown = timeout->is_cancelled() ? "cancelled" : "timeout";
+                        res.frames = export_frames(N);
+                        return res;
+                    }
+                    Term* lem_form = rel_lemmas[r][li].formula;
                     std::vector<Term*> neg_lits;
-                    negate_lemma_to_cube_lits(th, le.formula, neg_lits);
-                    PropCheckResult pr = prop.check_rel_transition(
-                        r, k, neg_lits, /*use_self_inductive=*/true);
-                    if (pr.status == LBool::UNSAT) {
-                        uint32_t new_lvl = (pr.block_level == ChcPropSolver::INF_LEVEL)
-                                               ? ChcPropSolver::INF_LEVEL
-                                               : std::max<uint32_t>(pr.block_level, k + 1);
-                        le.max_level = new_lvl;
-                        prop.add_lemma(r, new_lvl, le.formula);
-                        if (new_lvl == ChcPropSolver::INF_LEVEL) has_new_inf_lemma = true;
-                    } else {
+                    negate_lemma_to_cube_lits(th, lem_form, neg_lits);
+                    bool pushed = false;
+                    uint32_t ctp_tries = 0;
+                    while (true) {
+                        PropCheckResult pr = prop.check_rel_transition(
+                            r, k, neg_lits, /*use_self_inductive=*/true);
+                        if (pr.status == LBool::UNSAT) {
+                            uint32_t new_lvl = (pr.block_level == ChcPropSolver::INF_LEVEL)
+                                                   ? ChcPropSolver::INF_LEVEL
+                                                   : std::max<uint32_t>(pr.block_level, k + 1);
+                            rel_lemmas[r][li].max_level = new_lvl;
+                            prop.add_lemma(r, new_lvl, lem_form);
+                            if (new_lvl == ChcPropSolver::INF_LEVEL) has_new_inf_lemma = true;
+                            pushed = true;
+                            break;
+                        }
+                        // Bounded 1-step Counterexample-To-Pushing (CTP) on cross-location CFG edges
+                        if (pr.status == LBool::SAT && ctp_tries < 2u && ctp_budget_level > 0u &&
+                            num_rels >= 4u && pr.sat_clause_id < prob.clauses.size()) {
+                            const HornClause& ctp_c = prob.clauses[pr.sat_clause_id];
+                            if (ctp_c.body.size() == 1 && ctp_c.body[0].rel_id != r) {
+                                --ctp_budget_level;
+                                ++ctp_tries;
+                                uint32_t brel = ctp_c.body[0].rel_id;
+                                mbp::EvalFn ctp_ev = prop.make_rel_model_eval(r, pr.sat_clause_local_idx, 0);
+                                std::vector<int8_t> one_may{ChcPropSolver::SLOT_MAY};
+                                Term* neg_cube = mk_conj(th, neg_lits);
+                                Term* ctp_cube = project_clause_slot_mbp(
+                                    ctp_c, 0, k, neg_cube, one_may, {}, ctp_ev);
+                                if (ctp_cube && ctp_cube != th.true_term() && ctp_cube != th.false_term()) {
+                                    std::vector<Term*> ctp_lits;
+                                    flatten_conjunction(ctp_cube, ctp_lits);
+                                    if (!ctp_lits.empty()) {
+                                        PropCheckResult cpr = prop.check_rel_transition(
+                                            brel, k - 1, ctp_lits, /*use_self_inductive=*/true);
+                                        if (cpr.status == LBool::UNSAT) {
+                                            auto [ctp_lem, ctp_lvl] = generalize_blocked_cube(
+                                                brel, k - 1, ctp_lits, cpr.core_indices, cpr.block_level, 1, {});
+                                            uint32_t eff_ctp_lvl = (ctp_lvl == ChcPropSolver::INF_LEVEL)
+                                                                       ? ChcPropSolver::INF_LEVEL
+                                                                       : std::max<uint32_t>(ctp_lvl, k);
+                                            if (add_lemma_up_to(brel, eff_ctp_lvl, ctp_lem)) {
+                                                if (eff_ctp_lvl != ChcPropSolver::INF_LEVEL && eff_ctp_lvl <= k) {
+                                                    all_pushed = false;
+                                                }
+                                                continue; // Retry pushing `lem_form` to k + 1!
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if (!pushed) {
                         all_pushed = false;
                     }
                 }

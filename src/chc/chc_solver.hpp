@@ -180,6 +180,8 @@ private:
         // >= 2 = execute a single escalated round at this exact round scale (used inside BV-Int).
         uint32_t fixed_round_scale = 0;
         std::function<bool(uint32_t round, const ChcRoundBudget& rb, int64_t slice_ms)> extra_round_hook;
+        std::unordered_map<uint32_t, std::vector<Term*>>* shared_cegar_inout = nullptr;
+        std::unordered_map<uint32_t, std::vector<Term*>>* shared_spacer_inout = nullptr;
         std::vector<ChcStageTrace>* trace_sink = nullptr;
     };
 

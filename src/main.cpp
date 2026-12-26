@@ -29,6 +29,7 @@ static void usage() {
         << "  -l <num>             Set the reproducible resource limit per check-sat call to <num>.\n"
         << "  -r <num>             Use a different random seed.\n"
         << "  -smt2                Parse input as SMTLIB 2 script.\n"
+        << "  -horn                Parse input as CHC/Horn SMTLIB 2 (implicit HORN logic & EOF check-sat).\n"
         << "  -d                   Parse input as DIMACS benchmark.\n"
         << "  -wcnf                Parse input as MaxSAT WCNF benchmark.\n"
         << "  -opb                 Parse input as Pseudo-Boolean OPB benchmark.\n"
@@ -45,6 +46,7 @@ int main(int argc, char** argv) {
 
     enum class Mode { SMT2, DIMACS, WCNF, OPB, LP };
     Mode mode = Mode::SMT2;
+    bool horn_mode = false;
     std::vector<std::pair<std::string, std::string>> pending_opts;
     bool ddfriendly = false;
     bool print_stats = false;
@@ -82,6 +84,9 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "-smt2") {
             mode = Mode::SMT2;
+        } else if (arg == "-horn" || arg == "--horn" || arg == "--chc") {
+            mode = Mode::SMT2;
+            horn_mode = true;
         } else if (arg == "-d") {
             mode = Mode::DIMACS;
         } else if (arg == "-wcnf") {
@@ -149,6 +154,7 @@ int main(int argc, char** argv) {
         rc = filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
     } else {
         SMTLIB2Parser parser(solver, options, std::cout);
+        if (horn_mode) parser.set_horn_mode(true);
         rc = filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
     }
     if (print_stats) {

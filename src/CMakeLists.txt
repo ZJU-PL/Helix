@@ -96,6 +96,7 @@ add_library(helix_core STATIC
     chc/chc_accel.cpp
     chc/chc_cegar.cpp
     chc/chc_bv_encoding.cpp
+    chc/chc_bv_signed.cpp
     chc/chc_bit_ic3.cpp
     chc/chc_bit_ic3_encode.cpp
     chc/chc_bit_ic3_houdini.cpp

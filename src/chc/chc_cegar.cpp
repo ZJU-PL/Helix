@@ -211,10 +211,15 @@ CegarResult ChcCegar::solve(const ChcProblem& prob,
         local_karr = KarrAffineAnalyzer::analyze(prob, timeout);
         karr_ptr = &local_karr;
     }
+    size_t total_arity_sum = 0;
+    for (const RelSym& r : prob.rels) total_arity_sum += r.arity();
     if (cfg.use_interval_mining && (prob.has_ints() || prob.has_reals())) {
-        IntervalPropagator::mine_predicates(prob, store, /*run_karr=*/(karr_ptr == nullptr));
+        // Avoid flooding PredStore with thousands of upfront predicates on huge-arity CFGs
+        if (total_arity_sum <= 384) {
+            IntervalPropagator::mine_predicates(prob, store, /*run_karr=*/(karr_ptr == nullptr));
+        }
         if (karr_ptr) {
-            const size_t max_karr_per_rel = (prob.rels.size() > 48) ? 8u : 24u;
+            const size_t max_karr_per_rel = (total_arity_sum > 384) ? 6u : ((prob.rels.size() > 48) ? 8u : 24u);
             for (const RelAffineInvariant& inv : *karr_ptr) {
                 if (!inv.reachable || inv.rel_id >= num_rels) continue;
                 size_t cnt = 0;

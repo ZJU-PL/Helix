@@ -33,6 +33,8 @@ public:
     // When true, query/check commands (check-sat, check-sat-assuming, get-model, etc.)
     // are parsed for syntax validity and ignored without invoking solving (Z3 from_string parity).
     void set_ignore_check(bool v) noexcept { ignore_check_ = v; }
+    // When true (-horn mode), default to HORN logic and implicitly run check-sat on EOF if omitted.
+    void set_horn_mode(bool v) noexcept { horn_mode_ = v; }
     bool had_error() const noexcept { return had_error_; }
 
     // Optional set of datatype names pre-seeded from a caller's Theory (e.g. Optimize::from_string).
@@ -193,6 +195,9 @@ private:
     std::vector<Sort*> sort_args_stack_;
     std::vector<std::string_view> sort_idx_sv_scratch_;
     bool ignore_check_ = false;
+    bool horn_mode_ = false;
+    bool had_check_sat_ = false;
+    int include_depth_ = 0;
     const std::unordered_set<std::string>* preseeded_dts_ = nullptr;
     std::unordered_set<std::string> script_dts_;
 };

@@ -4,6 +4,7 @@
 #include "chc/chc_accel.hpp"
 #include "chc/chc_bit_ic3.hpp"
 #include "chc/chc_bv_encoding.hpp"
+#include "chc/chc_bv_signed.hpp"
 #include "chc/chc_cegar.hpp"
 #include "chc/chc_clause.hpp"
 #include "chc/chc_convex_closure.hpp"
@@ -5293,6 +5294,136 @@ void test_v45_portfolio_observability_and_escalation() {
     ++g_passed;
 }
 
+void test_bv_signed_and_horn_mode() {
+    // 1. SMTLIB2Parser -horn mode: empty script and header-only `(set-logic HORN)` implicitly return `sat`
+    {
+        DefaultLogger logger;
+        OptionMap opts(logger, true);
+        HelixSolver solver(opts);
+        std::ostringstream oss;
+        SMTLIB2Parser parser(solver, opts, oss);
+        parser.set_horn_mode(true);
+        CHECK(parser.parse_string("", "<empty>") == 0);
+        CHECK_MSG(oss.str() == "sat\n", "Expected implicit sat on empty -horn script, got: " + oss.str());
+    }
+    {
+        DefaultLogger logger;
+        OptionMap opts(logger, true);
+        HelixSolver solver(opts);
+        std::ostringstream oss;
+        SMTLIB2Parser parser(solver, opts, oss);
+        parser.set_horn_mode(true);
+        CHECK(parser.parse_string("(set-logic HORN)\n", "<header-only>") == 0);
+        CHECK_MSG(oss.str() == "sat\n", "Expected implicit sat on header-only -horn script, got: " + oss.str());
+    }
+    // Standard SMT2 mode (horn_mode=false) stays silent when no check-sat is present
+    {
+        DefaultLogger logger;
+        OptionMap opts(logger, true);
+        HelixSolver solver(opts);
+        std::ostringstream oss;
+        SMTLIB2Parser parser(solver, opts, oss);
+        CHECK(parser.parse_string("(set-logic HORN)\n", "<smt2-silent>") == 0);
+        CHECK_MSG(oss.str().empty(), "Standard SMT2 must stay silent without check-sat, got: " + oss.str());
+    }
+
+    // 2. Signed word-level BV-to-LIA fast path: 32-bit signed relational invariant (bvsle + bvadd + const bvmul)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv ((_ BitVec 32) (_ BitVec 32)) Bool)
+            (assert (forall ((x (_ BitVec 32)) (y (_ BitVec 32)))
+                (=> (and (bvsle #x00000000 x) (bvsle x #x00000064) (= y (bvadd x #x00000002)))
+                    (Inv x y))))
+            (assert (forall ((x (_ BitVec 32)) (y (_ BitVec 32)))
+                (=> (and (Inv x y) (bvsle x #x00000064))
+                    (Inv (bvadd x #x00000001) (bvadd y #x00000001)))))
+            (assert (forall ((x (_ BitVec 32)) (y (_ BitVec 32)))
+                (=> (and (Inv x y) (bvsle (bvadd y (bvmul #xffffffff x)) #x00000001))
+                    false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        BvSignedProfile spf = ChcBvSigned::analyze_profile(prob);
+        CHECK(spf.signed_dominant);
+        CHECK(spf.no_overflow_eligible);
+
+        ChcSolver solver(th);
+        solver.params().engine = "auto";
+        solver.params().timeout_ms = 5000;
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK(r.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+        std::string mdl = solver.format_last_model();
+        CHECK_MSG(mdl.find("ubv_to_int") == std::string::npos, mdl);
+    }
+
+    // 3. Signed wrap-around soundness: 8-bit signed overflow makes x reach negative (-128)!
+    //    NoOverflow would think x >= 120 is inductive (SAT), so mandatory BV verification MUST reject
+    //    NoOverflow and ExactModulo MUST soundly return UNSAT with a valid exact-BV counterexample!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P ((_ BitVec 8)) Bool)
+            (assert (P #x7e))
+            (assert (forall ((x (_ BitVec 8))) (=> (P x) (P (bvadd x #x01)))))
+            (assert (forall ((x (_ BitVec 8))) (=> (and (P x) (bvslt x #x00)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        ChcSolver solver(th);
+        solver.params().engine = "spacer";
+        solver.params().timeout_ms = 5000;
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK_MSG(r.status == LBool::UNSAT, "Wrap-around overflow must be UNSAT, never unsound SAT!");
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_counterexample(prob, r.cex, verr), verr);
+    }
+
+    // 4. Phase 2 extended ops in signed domain: sign_extend, zero_extend, extract, bvult, bvashr, bvnot
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun S ((_ BitVec 16) (_ BitVec 16)) Bool)
+            (assert (forall ((a (_ BitVec 8)))
+                (=> (bvsle #x00 a)
+                    (S ((_ sign_extend 8) a) ((_ zero_extend 8) a)))))
+            (assert (forall ((x (_ BitVec 16)) (y (_ BitVec 16)))
+                (=> (and (S x y) (bvult x #x0010))
+                    (S (bvashr x #x0001) (bvashr y #x0001)))))
+            (assert (forall ((x (_ BitVec 16)) (y (_ BitVec 16)))
+                (=> (and (S x y) (not (= ((_ extract 7 0) x) ((_ extract 7 0) y))))
+                    false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        BvSignedProfile spf = ChcBvSigned::analyze_profile(prob);
+        CHECK(spf.signed_dominant);
+        CHECK(!spf.no_overflow_eligible);
+
+        ChcSolver solver(th);
+        solver.params().engine = "spacer";
+        solver.params().timeout_ms = 5000;
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK(r.status == LBool::SAT);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    std::cout << "[PASS] test_bv_signed_and_horn_mode\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -5336,6 +5467,8 @@ int run_chc_tests() {
     test_v4_integration_and_portfolio();
     // CHC v4.5 Portfolio Observability & Geometric Escalation tests
     test_v45_portfolio_observability_and_escalation();
+    // CHC v4.6 Signed BV-to-LIA (Phase 1+2) & -horn CLI Mode tests
+    test_bv_signed_and_horn_mode();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }
