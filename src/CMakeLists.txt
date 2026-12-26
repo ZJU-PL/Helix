@@ -97,11 +97,16 @@ add_library(helix_core STATIC
     chc/chc_cegar.cpp
     chc/chc_bv_encoding.cpp
     chc/chc_bit_ic3.cpp
+    chc/chc_bit_ic3_encode.cpp
+    chc/chc_bit_ic3_houdini.cpp
+    chc/chc_bit_ic3_reconstruct.cpp
     chc/chc_prop_solver.cpp
     chc/chc_global_guide.cpp
     chc/chc_spacer.cpp
     chc/chc_quant_array.cpp
     chc/chc_quant_array_analysis.cpp
+    chc/chc_linear_ts.cpp
+    chc/chc_kind.cpp
     chc/chc_tpa.cpp
     chc/chc_solver.cpp
     # proof
