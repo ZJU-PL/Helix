@@ -482,6 +482,12 @@ Term* fold_cube_literal_arith(Theory& th, Term* raw) {
                 term_to_rational(os, rem_r) && rem_r.is_integral() &&
                 term_to_rational(ms->as_app()->param(1), mod_r) && mod_r.is_integral() &&
                 mod_r.numerator() >= BigInt(2) && mod_r.numerator() <= BigInt(64)) {
+                bool is_eq = (nm == smtlib::EQUALS) ? !neg : neg;
+                // `(mod _ mk)` always lies in `[0, mk - 1]`, so any out-of-range constant `rem_r`
+                // makes `(= (mod _ mk) rem_r)` identically false and `(not =)`/`distinct` identically true!
+                if (rem_r.signum() < 0 || rem_r >= mod_r) {
+                    return is_eq ? th.false_term() : th.true_term();
+                }
                 BigInt mk = mod_r.numerator();
                 SMTAffineTerm aff = SMTAffineTerm::from_term(ms->as_app()->param(0));
                 if (aff.constant().is_integral()) {
@@ -499,7 +505,6 @@ Term* fold_cube_literal_arith(Theory& th, Term* raw) {
                         Term* mod_t = th.term(th.get_function(smtlib::MOD, i2), red_t,
                                               th.constant(Rational::value_of(mk), th.int_sort()));
                         Term* eq_t = th.mk_eq(mod_t, th.constant(Rational::value_of(eff_rem), th.int_sort()));
-                        bool is_eq = (nm == smtlib::EQUALS) ? !neg : neg;
                         return simplify_chc_term(th, is_eq ? eq_t : th.mk_not(eq_t));
                     }
                 }
@@ -782,6 +787,7 @@ Term* project_cube_mbp(Theory& th,
                             std::vector<Term*> kept_lits;
                             kept_lits.reserve(plits.size());
                             bool has_closed_false = false;
+                            bool folded_any = false;
                             for (Term* pl : plits) {
                                 if (!pl) continue;
                                 if (auto cv = eval_closed_bool(pl)) {
@@ -795,8 +801,17 @@ Term* project_cube_mbp(Theory& th,
                                     break;
                                 }
                                 Term* folded = fold_cube_literal_arith(th, pl);
+                                if (folded == th.false_term()) {
+                                    has_closed_false = true;
+                                    break;
+                                }
+                                if (folded == th.true_term()) {
+                                    folded_any = true;
+                                    continue;
+                                }
                                 if (folded && folded != pl && eval_fn(folded) != th.false_term()) {
                                     pl = folded;
+                                    folded_any = true;
                                 }
                                 kept_lits.push_back(pl);
                             }
@@ -805,7 +820,7 @@ Term* project_cube_mbp(Theory& th,
                             } else if (kept_lits.empty()) {
                                 simp = keep_params.empty() ? th.true_term() : nullptr;
                             } else {
-                                bool changed = (kept_lits.size() < plits.size());
+                                bool changed = folded_any || (kept_lits.size() < plits.size());
                                 if (changed) plits = std::move(kept_lits);
 
                                 std::vector<NormAtom> natoms;
@@ -985,6 +1000,7 @@ Term* separate_from_reach_facts(Theory& th,
             Term* next_r = ra->param(diff_si);
             Sort* fs = next_t->sort()->real_sort();
             if (fs->is_bool_sort()) {
+                if (next_m != th.true_term() && next_m != th.false_term()) return false;
                 guards.push_back(next_m == th.true_term() ? next_t : th.mk_not(next_t));
                 out_seps = std::move(guards);
                 return true;
@@ -1617,17 +1633,8 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
             pforms.push_back(substitute_term(th, head_cube, hsub));
         }
 
-        // Constrain all OTHER body slots (MUST -> exact concrete ReachFact; MAY -> lean relevant F[body_lvl]).
+        // Constrain all OTHER body slots (MUST -> exact concrete ReachFact; MAY -> F[body_lvl]).
         const auto& all_rf = prop.all_reach_facts();
-        std::unordered_set<TermVariable*> connected_vars;
-        if (c.body.size() > 1 && body_lvl > 0) {
-            for (Term* a : tb.args) {
-                for (TermVariable* fv : a->free_vars()) connected_vars.insert(fv);
-            }
-            for (Term* pf : pforms) {
-                for (TermVariable* fv : pf->free_vars()) connected_vars.insert(fv);
-            }
-        }
         for (size_t j = 0; j < c.body.size(); ++j) {
             if (j == target_bi) continue;
             int8_t mode = (j < slot_modes.size()) ? slot_modes[j] : ChcPropSolver::SLOT_MAY;
@@ -1635,9 +1642,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 must_rids[j] < all_rf.size()) {
                 const ReachFact& rf = all_rf[must_rids[j]];
                 for (size_t a = 0; a < c.body[j].args.size() && a < rf.concrete_args.size(); ++a) {
-                    Term* eq = th.mk_eq(c.body[j].args[a], rf.concrete_args[a]);
-                    pforms.push_back(eq);
-                    for (TermVariable* fv : c.body[j].args[a]->free_vars()) connected_vars.insert(fv);
+                    pforms.push_back(th.mk_eq(c.body[j].args[a], rf.concrete_args[a]));
                 }
             }
         }
