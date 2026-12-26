@@ -508,6 +508,7 @@ bool term_has_leaked_aux_symbol(const Term* root) {
             if (nm != "_size" &&
                 (fs->is_model_value() ||
                  (fs->is_intern() && fs->is_uninterpreted()) ||
+                 nm == smtlib::DIFF || nm.starts_with("@diff") ||
                  nm.starts_with("@ite") || nm.starts_with("@aux") ||
                  nm.starts_with("@sk") || nm.starts_with("@chc_") ||
                  nm.starts_with("@uc_") ||

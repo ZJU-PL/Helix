@@ -4995,6 +4995,19 @@ void test_v4_integration_and_portfolio() {
         CHECK_MSG(elapsed_ms < 1500, "template-interp box timeout overran: " + std::to_string(elapsed_ms) + "ms");
     }
 
+    // 7. Regression guard: internal @diff witness must be detected as a leaked aux symbol
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Sort* arr_s = th.get_array_sort(th.int_sort(), th.int_sort());
+        Term* a = th.term(th.declare_fun("a", {}, arr_s));
+        Term* b = th.term(th.declare_fun("b", {}, arr_s));
+        Sort* ps[2] = {arr_s, arr_s};
+        FunctionSymbol* diff_fn = th.get_function(smtlib::DIFF, ps);
+        Term* dt = th.term(diff_fn, a, b);
+        CHECK_MSG(term_has_leaked_aux_symbol(dt), "@diff must be flagged by term_has_leaked_aux_symbol");
+    }
+
     std::cout << "[PASS] test_v4_integration_and_portfolio\n";
     ++g_passed;
 }
