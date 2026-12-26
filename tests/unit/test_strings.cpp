@@ -1589,6 +1589,32 @@ void test_phase5_combined_logics_and_models() {
             "(assert (= (_ char #x2FFFF) \"\\u{2ffff}\"))\n"
             "(check-sat)\n");
         chk_s(trim(r5) == "sat", "#51.5 (_ char #xH) SAT, got: " + r5);
+
+        // #61: Incremental push/pop pending_len_intro_ & distinct model regressions (smtfuzz s101970, s102978)
+        std::string r6a = run_smt(
+            "(set-logic QF_S)\n"
+            "(declare-fun v0 () Bool)(declare-fun v1 () Bool)(declare-fun v5 () Bool)\n"
+            "(declare-fun str2 () String)(declare-fun str3 () String)(declare-fun str7 () String)\n"
+            "(declare-fun str8 () String)(declare-fun str13 () String)(declare-fun str16 () String)(declare-fun str17 () String)\n"
+            "(assert (distinct str7 str2 str13 str17 str8))\n"
+            "(assert (or (=> v1 (str.prefixof str3 str16)) v5 v0 v0 v0))\n"
+            "(push 1)(check-sat)(pop 1)\n"
+            "(check-sat)(check-sat)\n"
+            "(push 1)(pop 1)\n"
+            "(check-sat)\n");
+        chk_s(r6a == "sat\nsat\nsat\nsat\n", "#61a incremental push/pop distinct s101970, got: " + r6a);
+
+        std::string r6b = run_smt(
+            "(set-logic QF_S)\n"
+            "(declare-fun v2 () Bool)\n"
+            "(declare-fun str2 () String)(declare-fun str8 () String)(declare-fun str9 () String)\n"
+            "(declare-fun str10 () String)(declare-fun str12 () String)(declare-fun str13 () String)\n"
+            "(assert (=> v2 (str.in_re str12 (str.to_re str10))))\n"
+            "(assert (distinct str8 (str.++ str9 str2)))\n"
+            "(push 1)(check-sat)(pop 1)\n"
+            "(assert (=> (str.in_re str13 (str.to_re str10)) (str.in_re str8 re.all)))\n"
+            "(check-sat)\n");
+        chk_s(r6b == "sat\nsat\n", "#61b incremental push/pop distinct s102978, got: " + r6b);
     }
 
     std::cout << "[PASS] test_phase5_combined_logics_and_models\n";

@@ -104,7 +104,6 @@ void StringState::push() {
     code_term_marks_.push_back(code_terms_.size());
     extf_term_marks_.push_back(extf_terms_.size());
     reg_cc_marks_.push_back(registered_cc_order_.size());
-    pending_len_marks_.push_back(pending_len_intro_.size());
     len_intro_marks_.push_back(len_intro_order_.size());
     pred_reg_marks_.push_back(atom_to_pred_order_.size());
     reduced_global_marks_.push_back(reduced_global_order_.size());
@@ -149,16 +148,21 @@ void StringState::pop() {
             registered_cc_order_.pop_back();
         }
     }
-    if (!pending_len_marks_.empty()) {
-        pending_len_intro_.resize(pending_len_marks_.back());
-        pending_len_marks_.pop_back();
-    }
     if (!len_intro_marks_.empty()) {
         size_t m = len_intro_marks_.back();
         len_intro_marks_.pop_back();
         while (len_intro_order_.size() > m) {
             len_intro_seen_.erase(len_intro_order_.back());
             len_intro_order_.pop_back();
+        }
+    }
+    // Rebuild pending_len_intro_ cleanly from surviving string_terms_ whose length axioms
+    // were either never flushed or flushed inside the popped scope (never resize a drained queue!).
+    pending_len_intro_.clear();
+    for (CCTerm* ct : string_terms_) {
+        if (ct && ct->flat_term() && !is_string_const(ct->flat_term()) &&
+            !is_len_intro_done(ct->flat_term())) {
+            pending_len_intro_.push_back(ct);
         }
     }
     if (!pred_reg_marks_.empty()) {
@@ -708,7 +712,7 @@ bool StringState::get_len_model_value(CCTerm* str_term, BigInt& out) const {
     const EqcInfo* info = get_eqc_info(str_term);
     if (info && info->length_term) {
         if (get_int_model_value(info->length_term->flat_term(), out)) {
-            if (out.is_negative()) out = BigInt(0);
+            if (out.is_negative()) return false;
             return true;
         }
     }

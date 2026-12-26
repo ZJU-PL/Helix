@@ -39,13 +39,22 @@ Clause* BaseSolver::flush_pending_length_axioms() {
     Term* emp = state_.mk_empty_string();
     Term* zero = state_.mk_int(0);
 
-    for (CCTerm* ct : batch) {
+    auto requeue_from = [&](size_t start_idx) {
+        for (size_t j = start_idx; j < batch.size(); ++j) {
+            if (batch[j]) pending.push_back(batch[j]);
+        }
+    };
+
+    for (size_t i = 0; i < batch.size(); ++i) {
+        CCTerm* ct = batch[i];
         if (!ct || !ct->flat_term()) continue;
         Term* t = ct->flat_term();
         if (state_.is_len_intro_done(t)) continue;
-        state_.mark_len_intro_done(t);
 
-        if (StringState::is_string_const(t)) continue;
+        if (StringState::is_string_const(t)) {
+            state_.mark_len_intro_done(t);
+            continue;
+        }
 
         if (ct->is_app() && !ct->as_app()->func()->is_uninterpreted() &&
             ct->as_app()->func()->name() == smtlib::STR_CONCAT) {
@@ -64,7 +73,11 @@ Clause* BaseSolver::flush_pending_length_axioms() {
             Term* len_t = state_.mk_len(t);
             Term* rhs = sum_args.empty() ? zero : state_.mk_int_add(sum_args);
             state_.emit_global_lemma(state_.th().mk_eq(len_t, rhs));
-            if (state_.has_conflict()) return state_.take_conflict();
+            state_.mark_len_intro_done(t);
+            if (state_.has_conflict()) {
+                requeue_from(i + 1);
+                return state_.take_conflict();
+            }
         } else {
             Term* len_t = state_.mk_len(t);
             Term* ge0 = state_.mk_int_ge(len_t, zero);
@@ -72,9 +85,16 @@ Clause* BaseSolver::flush_pending_length_axioms() {
                 state_.mk_int_le(len_t, zero),
                 state_.th().mk_eq(t, emp));
             state_.emit_global_lemma(ge0);
-            if (state_.has_conflict()) return state_.take_conflict();
+            if (state_.has_conflict()) {
+                requeue_from(i);
+                return state_.take_conflict();
+            }
             state_.emit_global_lemma(emp_iff);
-            if (state_.has_conflict()) return state_.take_conflict();
+            state_.mark_len_intro_done(t);
+            if (state_.has_conflict()) {
+                requeue_from(i + 1);
+                return state_.take_conflict();
+            }
         }
     }
     return nullptr;
@@ -219,6 +239,17 @@ Clause* BaseSolver::check_const_eqc() {
                 }
             }
         } else {
+            // Defensive guard: if LinAr assigns a negative model value to str.len(rep), enforce >= 0.
+            if (info->length_term) {
+                BigInt lv;
+                if (state_.get_int_model_value(info->length_term->flat_term(), lv) && lv.is_negative()) {
+                    Term* ge0 = state_.mk_int_ge(info->length_term->flat_term(), state_.mk_int(0));
+                    if (state_.emit_global_lemma(ge0)) {
+                        if (state_.has_conflict()) return state_.take_conflict();
+                        return nullptr;
+                    }
+                }
+            }
             // Check if length is provably 0 => force rep == "".
             LenBounds b = state_.get_len_bounds(rep);
             if (b.has_ub && b.ub.is_zero()) {

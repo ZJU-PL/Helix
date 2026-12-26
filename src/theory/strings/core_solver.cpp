@@ -32,6 +32,7 @@ void CoreSolver::push() {
 }
 
 void CoreSolver::pop() {
+    backtrack_all();
     if (!pair_split_marks_.empty()) {
         size_t m = pair_split_marks_.back();
         pair_split_marks_.pop_back();

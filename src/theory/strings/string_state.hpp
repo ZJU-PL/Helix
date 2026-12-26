@@ -412,7 +412,6 @@ private:
     std::vector<size_t> code_term_marks_;
     std::vector<size_t> extf_term_marks_;
     std::vector<size_t> reg_cc_marks_;
-    std::vector<size_t> pending_len_marks_;
     std::vector<size_t> len_intro_marks_;
     std::vector<size_t> pred_reg_marks_;
     std::vector<size_t> reduced_global_marks_;
