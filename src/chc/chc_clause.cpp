@@ -1393,7 +1393,8 @@ std::string ChcSolution::format_model(Theory& th, const ChcProblem& prob) const 
             os << "(" << print_term::quote_identifier(clean_params[i]->name()) << " "
                << clean_params[i]->sort()->to_string() << ")";
         }
-        os << ") Bool " << print_term::format_term(body, false) << ")\n";
+        const bool use_let = (dag_size(body) > 32);
+        os << ") Bool " << print_term::format_term(body, use_let) << ")\n";
     }
     os << ")";
     return os.str();

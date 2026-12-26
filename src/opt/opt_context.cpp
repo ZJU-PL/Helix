@@ -1685,6 +1685,7 @@ MaxSmtConfig OptContext::make_maxsmt_cfg(WorkerState& ws, bool enable_hooks) {
 OptSmtConfig OptContext::make_optsmt_cfg(WorkerState& ws, bool enable_hooks) {
     OptSmtConfig cfg;
     cfg.bisect_rounds = params_.bisect_rounds;
+    cfg.timeout_ms = params_.timeout_ms;
     cfg.engine = params_.optsmt_engine;
     if (enable_hooks && (on_model_cb_ || params_.dump_models || !params_.solution_prefix.empty())) {
         cfg.on_model = [this, &ws](const OptModelSnapshot& wsnap) {
@@ -2367,6 +2368,28 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
 
     OptSmtConfig cfg = make_optsmt_cfg(ws, true);
     MaxSmtConfig ms_cfg = make_maxsmt_cfg(ws, true);
+    const auto box_start = std::chrono::steady_clock::now();
+    struct ScopedBoxTimeoutRestore {
+        HelixSolver& s;
+        int64_t orig_ms = 0;
+        bool active = false;
+        ScopedBoxTimeoutRestore(HelixSolver& solver, int64_t orig) : s(solver), orig_ms(orig) {}
+        ~ScopedBoxTimeoutRestore() {
+            if (active) s.set_option(":timeout", orig_ms);
+        }
+    } box_tmo_restore(w, params_.timeout_ms);
+    auto clamp_box_budget = [&]() -> bool {
+        if (params_.timeout_ms <= 0) return true;
+        int64_t elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - box_start).count();
+        int64_t rem = params_.timeout_ms - elapsed;
+        if (rem <= 0) return false;
+        cfg.timeout_ms = rem;
+        ms_cfg.timeout_ms = rem;
+        w.set_option(":timeout", rem);
+        box_tmo_restore.active = true;
+        return true;
+    };
 
     const size_t n_obj = objectives_.size();
     box_models_.assign(n_obj, OptModelSnapshot{});
@@ -2438,6 +2461,11 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
             for (size_t i = 0; i < n_obj; ++i) {
                 auto& obj = objectives_[i];
                 if (obj.kind != ObjKind::MaxSmt) continue;
+                if (!clamp_box_budget()) {
+                    overall = LBool::UNKNOWN;
+                    reason_unknown_ = "timeout";
+                    break;
+                }
                 const size_t hard_before = hard_.size();
                 {
                     ScopedWorkerPop obj_sc(w);
@@ -2477,6 +2505,11 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
         reason_unknown_.clear();
         bool need_restart = false;
         for (size_t i = 0; i < n_obj; ++i) {
+            if (!clamp_box_budget()) {
+                overall = LBool::UNKNOWN;
+                reason_unknown_ = "timeout";
+                break;
+            }
             auto& obj = objectives_[i];
             const size_t hard_before = hard_.size();
             {

@@ -5,6 +5,7 @@
 #include "opt/opt_context.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <map>
 #include <memory>
@@ -96,6 +97,13 @@ LBool run_box_numeric_templates(Theory& th,
     if (inst_templates.empty() || term_contains_quantifier(formula_a)) return LBool::UNKNOWN;
     if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
 
+    int64_t eff_timeout_ms = opt_timeout_ms;
+    if (timeout && timeout->has_timeout()) {
+        int64_t rem = timeout->remaining_ms();
+        if (rem <= 10) return LBool::UNKNOWN;
+        eff_timeout_ms = (eff_timeout_ms > 0) ? std::min<int64_t>(eff_timeout_ms, rem) : rem;
+    }
+
     try {
         Theory opt_th(Logics::all_logic());
         ChcTermTranslator to_opt(th, opt_th);
@@ -112,19 +120,28 @@ LBool run_box_numeric_templates(Theory& th,
             to_opt.bind_var(v, opt_th.term(fs));
         }
 
+        if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
         Term* wa = to_opt.translate_term(formula_a);
         opt::OptContext octx(opt_th);
         octx.params().priority = "box";
         octx.params().optsmt_engine = "basic";
-        octx.params().timeout_ms = opt_timeout_ms;
+        octx.params().timeout_ms = eff_timeout_ms;
         if (timeout && timeout->has_timeout()) {
-            octx.params().timeout_ms = std::min<int64_t>(opt_timeout_ms, timeout->remaining_ms());
-            if (octx.params().timeout_ms <= 0) return LBool::UNKNOWN;
+            octx.params().timeout_ms = std::min<int64_t>(eff_timeout_ms, timeout->remaining_ms());
+            if (octx.params().timeout_ms <= 5) return LBool::UNKNOWN;
         }
         if (!sat_solver.empty() && sat_solver != "auto") {
             octx.params().sat_solver = sat_solver;
         }
         octx.add_hard(wa);
+
+        // Order templates by cost ascending so cheapest (cost 1) bounds are computed first
+        // even if the shared box timeout stops later objectives early.
+        std::vector<size_t> order(inst_templates.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return inst_templates[a].second.cost < inst_templates[b].second.cost;
+        });
 
         struct SlotMeta {
             Term* parent_expr = nullptr;
@@ -134,7 +151,8 @@ LBool run_box_numeric_templates(Theory& th,
         };
         std::vector<SlotMeta> slots;
         slots.reserve(inst_templates.size());
-        for (const auto& [pe, nt] : inst_templates) {
+        for (size_t idx : order) {
+            const auto& [pe, nt] = inst_templates[idx];
             if (!pe || !pe->sort()->real_sort()->is_numeric_sort()) continue;
             Term* we = to_opt.translate_term(pe);
             if (!we || !we->sort()->is_numeric_sort()) continue;
@@ -149,7 +167,8 @@ LBool run_box_numeric_templates(Theory& th,
 
         LBool r = octx.optimize();
         if (r == LBool::UNSAT) return LBool::UNSAT;
-        if (r != LBool::SAT) return LBool::UNKNOWN;
+        const bool partial_timeout = (r == LBool::UNKNOWN && octx.reason_unknown() == "timeout");
+        if (r != LBool::SAT && !partial_timeout) return LBool::UNKNOWN;
 
         out_bounds.reserve(slots.size());
         for (const SlotMeta& sm : slots) {
@@ -165,7 +184,10 @@ LBool run_box_numeric_templates(Theory& th,
 
             if (sm.max_idx >= 0) {
                 opt::OptValue ub = octx.get_upper_value(static_cast<unsigned>(sm.max_idx));
-                if (ub.is_finite()) {
+                bool ub_exact_or_full =
+                    (r == LBool::SAT) ||
+                    (ub.is_finite() && ub == octx.get_lower_value(static_cast<unsigned>(sm.max_idx)));
+                if (ub_exact_or_full && ub.is_finite()) {
                     if (s->is_int_sort()) {
                         Rational b = ub.finite;
                         if (ub.eps_coeff < 0) b = b - Rational::one();
@@ -187,7 +209,10 @@ LBool run_box_numeric_templates(Theory& th,
             }
             if (sm.min_idx >= 0) {
                 opt::OptValue lb = octx.get_lower_value(static_cast<unsigned>(sm.min_idx));
-                if (lb.is_finite()) {
+                bool lb_exact_or_full =
+                    (r == LBool::SAT) ||
+                    (lb.is_finite() && lb == octx.get_upper_value(static_cast<unsigned>(sm.min_idx)));
+                if (lb_exact_or_full && lb.is_finite()) {
                     if (s->is_int_sort()) {
                         Rational b = lb.finite;
                         if (lb.eps_coeff > 0) b = b + Rational::one();
@@ -214,7 +239,7 @@ LBool run_box_numeric_templates(Theory& th,
                 out_bounds.push_back(br);
             }
         }
-        return LBool::SAT;
+        return out_bounds.empty() && r != LBool::SAT ? LBool::UNKNOWN : LBool::SAT;
     } catch (const std::exception&) {
         return LBool::UNKNOWN;
     }
@@ -293,6 +318,7 @@ TemplateInterpolator::NodeCandSet TemplateInterpolator::collect_node_candidates(
     }
 
     // 2. Boolean / equality / Karr / tester templates via SAT-model filtering on `formula_a`
+    if (timeout && timeout->is_termination_requested()) return out;
     std::unique_ptr<ChcWorkerSolver> wa_solver;
     bool wa_sat = false;
     if (!rt.boolean.empty() || formula_b_opt != nullptr) {
@@ -687,6 +713,9 @@ TreeInterpResult TemplateInterpolator::interpolate_tree_joint(
         octx.params().timeout_ms = 150;
         if (timeout && timeout->has_timeout()) {
             octx.params().timeout_ms = std::min<int64_t>(150, timeout->remaining_ms());
+            if (octx.params().timeout_ms <= 5) {
+                throw std::runtime_error("timeout-before-maxsmt");
+            }
         }
         if (!sat_solver_.empty() && sat_solver_ != "auto") {
             octx.params().sat_solver = sat_solver_;
@@ -1007,6 +1036,11 @@ TreeInterpResult TemplateInterpolator::interpolate_tree(const ExpandedCexTree& t
             return res;
         }
         if (r == LBool::UNKNOWN) {
+            if (timeout && timeout->is_termination_requested()) {
+                TreeInterpResult res;
+                res.status = TreeInterpStatus::Failed;
+                return res;
+            }
             ++stats_.plain_tree_fallbacks;
             return ChcTreeInterpolator::interpolate_tree(prob_, tree, timeout, sat_solver_);
         }
@@ -1016,6 +1050,9 @@ TreeInterpResult TemplateInterpolator::interpolate_tree(const ExpandedCexTree& t
     if (N >= 2 && N <= 36) {
         TreeInterpResult joint = interpolate_tree_joint(tree, timeout, &stats_);
         if (joint.status == TreeInterpStatus::Interpolated) {
+            return joint;
+        }
+        if (timeout && timeout->is_termination_requested()) {
             return joint;
         }
     }
@@ -1072,6 +1109,11 @@ TreeInterpResult TemplateInterpolator::interpolate_tree(const ExpandedCexTree& t
     }
 
     if (!all_ok) {
+        if (timeout && timeout->is_termination_requested()) {
+            TreeInterpResult res;
+            res.status = TreeInterpStatus::Failed;
+            return res;
+        }
         ++stats_.plain_tree_fallbacks;
         return ChcTreeInterpolator::interpolate_tree(prob_, tree, timeout, sat_solver_);
     }

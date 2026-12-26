@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
@@ -30,6 +31,40 @@ struct ScopedPop {
     HelixSolver& s;
     explicit ScopedPop(HelixSolver& solver) : s(solver) { s.push(1); }
     ~ScopedPop() { s.pop(1); }
+};
+
+class ScopedOptBudget {
+public:
+    ScopedOptBudget(HelixSolver& s, int64_t budget_ms)
+        : s_(s),
+          budget_ms_(budget_ms),
+          orig_ms_(s.options().timeout_ms()),
+          start_(std::chrono::steady_clock::now()) {}
+
+    ~ScopedOptBudget() {
+        if (modified_) {
+            s_.set_option(":timeout", orig_ms_);
+        }
+    }
+
+    bool expired_or_clamp() {
+        if (budget_ms_ <= 0) return false;
+        int64_t elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start_).count();
+        int64_t rem = budget_ms_ - elapsed;
+        if (rem <= 0) return true;
+        int64_t eff = (orig_ms_ > 0) ? std::min(orig_ms_, rem) : rem;
+        s_.set_option(":timeout", eff);
+        modified_ = true;
+        return false;
+    }
+
+private:
+    HelixSolver& s_;
+    int64_t budget_ms_ = 0;
+    int64_t orig_ms_ = 0;
+    std::chrono::steady_clock::time_point start_;
+    bool modified_ = false;
 };
 
 Term* mk_cmp(Theory& th, std::string_view op, Term* a, Term* b) {
@@ -226,9 +261,15 @@ OptSmtResult optimize_bv_max(HelixSolver& s, Term* obj, const OptSmtConfig& cfg,
 
     BigInt cur(0);
     BigInt hi = BigInt::pow2(w) - BigInt(1);
+    ScopedOptBudget budget(s, cfg.timeout_ms);
 
     {
         ScopedPop sc(s);
+        if (budget.expired_or_clamp()) {
+            res.status = LBool::UNKNOWN;
+            res.reason_unknown = "timeout";
+            return res;
+        }
         LBool r = s.check_sat();
         if (r == LBool::UNSAT) {
             res.status = LBool::UNSAT;
@@ -257,6 +298,13 @@ OptSmtResult optimize_bv_max(HelixSolver& s, Term* obj, const OptSmtConfig& cfg,
             if (mpz_tstbit(cur.raw(), bit) != 0) {
                 fixed_assumps.push_back(mk_bv_bit_eq(th, obj, bit, true));
                 continue;
+            }
+            if (budget.expired_or_clamp()) {
+                res.status = LBool::UNKNOWN;
+                res.lower = OptValue::from_rational(Rational::value_of(cur));
+                res.upper = OptValue::from_rational(Rational::value_of(hi));
+                res.reason_unknown = "timeout";
+                return res;
             }
 
             Term* bit_eq_1 = mk_bv_bit_eq(th, obj, bit, true);
@@ -307,6 +355,7 @@ OptSmtResult optimize_int_max_search(HelixSolver& s, Term* obj, const OptSmtConf
     bool has_upper = false;
     BigInt upper(0);
     bool have_model = false;
+    ScopedOptBudget budget(s, cfg.timeout_ms);
 
     {
         ScopedPop sc(s);
@@ -314,6 +363,11 @@ OptSmtResult optimize_int_max_search(HelixSolver& s, Term* obj, const OptSmtConf
             s.assert_term(th.mk_eq(obj_var, obj));
         }
 
+        if (budget.expired_or_clamp()) {
+            res.status = LBool::UNKNOWN;
+            res.reason_unknown = "timeout";
+            return res;
+        }
         LBool r0 = s.check_sat();
         if (r0 == LBool::UNSAT) {
             res.status = LBool::UNSAT;
@@ -346,6 +400,14 @@ OptSmtResult optimize_int_max_search(HelixSolver& s, Term* obj, const OptSmtConf
                 };
                 BigInt branch_lo = best;
                 while (true) {
+                    if (budget.expired_or_clamp()) {
+                        pop_all();
+                        res.status = LBool::UNKNOWN;
+                        res.lower = OptValue::from_rational(Rational::value_of(best));
+                        res.upper = OptValue::pos_inf();
+                        res.reason_unknown = "timeout";
+                        return res;
+                    }
                     LinVar* cur_lv = s.linar()->find_base_var(obj_var);
                     if (!cur_lv) break;
                     auto opt_r = s.linar()->optimize_var_max(cur_lv);
@@ -397,6 +459,13 @@ OptSmtResult optimize_int_max_search(HelixSolver& s, Term* obj, const OptSmtConf
         BigInt step(1);
         uint32_t climb_rounds = 0;
         while (!has_upper) {
+            if (budget.expired_or_clamp()) {
+                res.status = LBool::UNKNOWN;
+                res.lower = OptValue::from_rational(Rational::value_of(best));
+                res.upper = OptValue::pos_inf();
+                res.reason_unknown = "timeout";
+                return res;
+            }
             BigInt target = best + step;
             s.push(1);
             s.assert_term(mk_cmp(th, smtlib::GEQ, obj, th.numeral(target, int_s)));
@@ -448,6 +517,13 @@ OptSmtResult optimize_int_max_search(HelixSolver& s, Term* obj, const OptSmtConf
 
         // Phase 2: Exact binary search over [best, upper].
         while (best < upper) {
+            if (budget.expired_or_clamp()) {
+                res.status = LBool::UNKNOWN;
+                res.lower = OptValue::from_rational(Rational::value_of(best));
+                res.upper = OptValue::from_rational(Rational::value_of(upper));
+                res.reason_unknown = "timeout";
+                return res;
+            }
             BigInt diff = upper - best;
             BigInt mid = best + ((diff + BigInt(1)) >> 1);
             s.push(1);
@@ -566,12 +642,19 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
         return SliceStatus::FAILED;
     };
 
+    ScopedOptBudget budget(s, cfg.timeout_ms);
+
     {
         ScopedPop sc(s);
         if (pure_linear_safe) {
             s.assert_term(th.mk_eq(obj_var, obj));
         }
 
+        if (budget.expired_or_clamp()) {
+            res.status = LBool::UNKNOWN;
+            res.reason_unknown = "timeout";
+            return res;
+        }
         LBool r0 = s.check_sat();
         if (r0 == LBool::UNSAT) {
             res.status = LBool::UNSAT;
@@ -610,6 +693,14 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
                 bool solved_exact = false;
                 auto cur_int_vals = capture_cur_int_vals();
                 while (true) {
+                    if (budget.expired_or_clamp()) {
+                        pop_all();
+                        res.status = LBool::UNKNOWN;
+                        res.lower = best_bound;
+                        res.upper = has_proven_upper ? OptValue::from_rational(proven_upper) : OptValue::pos_inf();
+                        res.reason_unknown = "timeout";
+                        return res;
+                    }
                     LinVar* cur_lv = s.linar()->find_base_var(obj_var);
                     if (!cur_lv) break;
                     auto opt_r = s.linar()->optimize_var_max(cur_lv);
@@ -792,6 +883,13 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
 
             // Phase 1: direct slice jumps (closes small/medium mixed-LIRA in 1-6 calls).
             for (uint32_t j = 0; j < 8; ++j) {
+                if (budget.expired_or_clamp()) {
+                    res.status = LBool::UNKNOWN;
+                    res.lower = best_bound;
+                    res.upper = has_proven_upper ? OptValue::from_rational(proven_upper) : OptValue::pos_inf();
+                    res.reason_unknown = "timeout";
+                    return res;
+                }
                 LBool pr = probe_strictly_better();
                 if (res.upper.is_pos_inf() && res.status == LBool::SAT) return res;
                 if (pr == LBool::UNSAT) {
@@ -814,6 +912,13 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
             bool has_hi = has_proven_upper;
             Rational step = Rational::one();
             for (uint32_t i = 0; i < cfg.bisect_rounds && !has_hi; ++i) {
+                if (budget.expired_or_clamp()) {
+                    res.status = LBool::UNKNOWN;
+                    res.lower = best_bound;
+                    res.upper = OptValue::pos_inf();
+                    res.reason_unknown = "timeout";
+                    return res;
+                }
                 Rational target = best_bound.finite.add(step);
                 s.push(1);
                 s.assert_term(mk_cmp(th, smtlib::GEQ, obj_var, th.constant(target, real_s)));
@@ -861,6 +966,13 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
 
             if (has_hi) {
                 for (uint32_t i = 0; i < cfg.bisect_rounds && best_bound.finite < hi; ++i) {
+                    if (budget.expired_or_clamp()) {
+                        res.status = LBool::UNKNOWN;
+                        res.lower = best_bound;
+                        res.upper = OptValue::from_rational(hi);
+                        res.reason_unknown = "timeout";
+                        return res;
+                    }
                     if (hi.sub(best_bound.finite) <= Rational::one()) {
                         LBool pr = probe_strictly_better();
                         if (res.upper.is_pos_inf() && res.status == LBool::SAT) return res;
@@ -925,6 +1037,13 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
         Rational hi = proven_upper;
         Rational step = Rational::one();
         for (uint32_t i = 0; i < cfg.bisect_rounds && !has_upper; ++i) {
+            if (budget.expired_or_clamp()) {
+                res.status = LBool::UNKNOWN;
+                res.lower = OptValue::from_rational(lo);
+                res.upper = OptValue::pos_inf();
+                res.reason_unknown = "timeout";
+                return res;
+            }
             Rational target = lo.add(step);
             s.push(1);
             s.assert_term(mk_cmp(th, smtlib::GEQ, obj, th.constant(target, real_s)));
@@ -956,6 +1075,13 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
 
         // Bisection refinement.
         for (uint32_t i = 0; i < cfg.bisect_rounds && lo < hi; ++i) {
+            if (budget.expired_or_clamp()) {
+                res.status = LBool::UNKNOWN;
+                res.lower = OptValue::from_rational(lo);
+                res.upper = OptValue::from_rational(hi);
+                res.reason_unknown = "timeout";
+                return res;
+            }
             Rational mid = lo.add(hi).mul(Rational::value_of(1, 2));
             s.push(1);
             s.assert_term(mk_cmp(th, smtlib::GEQ, obj, th.constant(mid, real_s)));

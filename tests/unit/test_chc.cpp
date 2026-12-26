@@ -4804,6 +4804,201 @@ void test_v3_integration_engines_and_portfolio() {
     ++g_passed;
 }
 
+void test_v4_integration_and_portfolio() {
+    auto solve_and_verify = [](const std::string& script,
+                               const std::string& engine,
+                               LBool expected,
+                               const std::string& label,
+                               int64_t timeout_ms = 5000) {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, script, ok, err);
+        CHECK_MSG(ok, label + " parse: " + err);
+        ChcSolver solver(th);
+        solver.params().engine = engine;
+        solver.params().timeout_ms = timeout_ms;
+        solver.params().verify_solution = true;
+        ChcSolveResult res = solver.solve_problem(prob);
+        CHECK_MSG(res.status == expected,
+                  label + " (" + engine + ") expected=" + std::to_string(static_cast<int>(expected)) +
+                  " got=" + std::to_string(static_cast<int>(res.status)) +
+                  " reason=" + res.reason_unknown);
+        std::string verr;
+        if (expected == LBool::SAT) {
+            CHECK_MSG(ChcVerifier::verify_solution(prob, res.solution, verr),
+                      label + " verify_solution: " + verr);
+        } else if (expected == LBool::UNSAT) {
+            CHECK_MSG(ChcVerifier::verify_counterexample(prob, res.cex, verr),
+                      label + " verify_cex: " + verr);
+        }
+    };
+
+    auto run_smt2_script = [](const std::string& script) -> std::string {
+        DefaultLogger logger;
+        OptionMap opts(logger, true);
+        HelixSolver solver(opts);
+        std::ostringstream oss;
+        SMTLIB2Parser parser(solver, opts, oss);
+        std::istringstream iss(script);
+        parser.parse_stream(iss);
+        return oss.str();
+    };
+
+    // 1. 2-variable sorted array CHC via auto & portfolio (Quic3 v2)
+    {
+        const std::string sorted_arr = R"(
+            (set-logic HORN)
+            (declare-fun Inv ((Array Int Int) Int Int) Bool)
+            (assert (forall ((a (Array Int Int)) (n Int))
+                (=> (and (>= n 0) (= a ((as const (Array Int Int)) 0)))
+                    (Inv a 0 n))))
+            (assert (forall ((a (Array Int Int)) (i Int) (n Int))
+                (=> (and (Inv a i n) (< i n))
+                    (Inv (store a i i) (+ i 1) n))))
+            (assert (forall ((a (Array Int Int)) (i Int) (n Int) (j Int) (k Int))
+                (=> (and (Inv a i n) (>= i n) (<= 0 j) (< j k) (< k n)
+                         (> (select a j) (select a k)))
+                    false)))
+        )";
+        solve_and_verify(sorted_arr, "auto", LBool::SAT, "v4_2var_sorted_arr_auto");
+        solve_and_verify(sorted_arr, "portfolio", LBool::SAT, "v4_2var_sorted_arr_port");
+    }
+
+    // 2. Nonlinear multi-body BV CHC (SAT & UNSAT) via auto & portfolio (ChcBitIc3 v2)
+    {
+        const std::string nonlin_bv_sat = R"(
+            (set-logic HORN)
+            (declare-fun Even ((_ BitVec 8)) Bool)
+            (assert (Even #x00))
+            (assert (Even #x02))
+            (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+                (=> (and (Even x) (Even y)) (Even (bvadd x y)))))
+            (assert (forall ((x (_ BitVec 8)))
+                (=> (and (Even x) (= (bvand x #x01) #x01)) false)))
+        )";
+        solve_and_verify(nonlin_bv_sat, "auto", LBool::SAT, "v4_nonlin_bv_sat_auto");
+        solve_and_verify(nonlin_bv_sat, "portfolio", LBool::SAT, "v4_nonlin_bv_sat_port");
+
+        const std::string nonlin_bv_unsat = R"(
+            (set-logic HORN)
+            (declare-fun Reach ((_ BitVec 8)) Bool)
+            (assert (Reach #x01))
+            (assert (Reach #x02))
+            (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+                (=> (and (Reach x) (Reach y)) (Reach (bvadd x y)))))
+            (assert (forall ((x (_ BitVec 8)))
+                (=> (and (Reach x) (= x #x05)) false)))
+        )";
+        solve_and_verify(nonlin_bv_unsat, "auto", LBool::UNSAT, "v4_nonlin_bv_unsat_auto");
+        solve_and_verify(nonlin_bv_unsat, "portfolio", LBool::UNSAT, "v4_nonlin_bv_unsat_port");
+    }
+
+    // 3. Split-TPA / LRA-Lin deep multi-step transition system via tpa & auto
+    {
+        const std::string lra_tpa = R"(
+            (set-logic HORN)
+            (declare-fun Inv (Real Real) Bool)
+            (assert (Inv 0.0 0.0))
+            (assert (forall ((x Real) (y Real))
+                (=> (and (Inv x y) (< x 200.0))
+                    (Inv (+ x 0.5) (+ y 1.0)))))
+            (assert (forall ((x Real) (y Real))
+                (=> (and (Inv x y) (>= x 200.0) (< y 400.0))
+                    false)))
+        )";
+        solve_and_verify(lra_tpa, "tpa", LBool::SAT, "v4_lra_lin_tpa");
+        solve_and_verify(lra_tpa, "auto", LBool::SAT, "v4_lra_lin_auto");
+    }
+
+    // 4. 3D multi-phase GSpacer CHC (ite phase transition) via spacer & portfolio
+    {
+        const std::string gspacer_3d = R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int Int) Bool)
+            (assert (Inv 0 200 400))
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (Inv a b c)
+                    (Inv (+ a 1)
+                         (ite (<= 200 a) b (+ b 1))
+                         (ite (<= 200 a) (+ c 2) c)))))
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (and (Inv a b c) (>= b 400) (not (= c (* 2 a))))
+                    false)))
+        )";
+        solve_and_verify(gspacer_3d, "spacer", LBool::SAT, "v4_gspacer_3d_spacer");
+        solve_and_verify(gspacer_3d, "portfolio", LBool::SAT, "v4_gspacer_3d_port");
+    }
+
+    // 5. define-fun-rec + native declare-rel/declare-var/rule/query through portfolio
+    {
+        std::string o_rec = run_smt2_script(R"(
+            (set-option :chc.engine portfolio)
+            (set-logic HORN)
+            (define-fun-rec sum_up ((n Int)) Int
+                (ite (<= n 0) 0 (+ n (sum_up (- n 1)))))
+            (declare-fun Inv (Int) Bool)
+            (assert (forall ((n Int)) (=> (>= n 0) (Inv n))))
+            (assert (forall ((n Int)) (=> (and (Inv n) (< (sum_up n) 0)) false)))
+            (check-sat)
+        )");
+        CHECK_MSG(o_rec.find("sat") != std::string::npos && o_rec.find("unsat") == std::string::npos,
+                  "v4_define_fun_rec: " + o_rec);
+
+        std::string o_fp = run_smt2_script(R"(
+            (set-option :chc.engine portfolio)
+            (declare-rel P (Int Int))
+            (declare-var x Int)
+            (declare-var y Int)
+            (rule (P 0 0))
+            (rule (=> (P x y) (P (+ x 1) (+ y 1))))
+            (query (and (P x y) (distinct x y)))
+            (query (and (P x y) (= x 3) (= y 3)))
+        )");
+        auto p1 = o_fp.find("unsat");
+        auto p2 = o_fp.find("sat", p1 == std::string::npos ? 0 : p1 + 5);
+        CHECK_MSG(p1 != std::string::npos && p2 != std::string::npos,
+                  "v4_native_fp_syntax: " + o_fp);
+    }
+
+    // 6. Tight timeout adherence in template interpolation with mod (no box-opt overrun)
+    {
+        const std::string mod_split = R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int Int Int) Bool)
+            (assert (Inv 0 0 0 500))
+            (assert (forall ((a Int) (b Int) (c Int) (d Int) (e Int) (f Int) (g Int) (h Int))
+                (=> (and (Inv c a b d)
+                         (= f (+ 1 a))
+                         (= g (ite (<= 500 c) (+ (- 1) b) (+ 1 b)))
+                         (= h (ite (>= c 500) (+ 1 d) (+ (- 1) d)))
+                         (= e (mod (+ 1 c) 1000)))
+                    (Inv e f g h))))
+            (assert (forall ((a Int) (b Int) (c Int) (d Int))
+                (=> (and (Inv a b c d) (not (= c d)) (= b 2250)) false)))
+        )";
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, mod_split, ok, err);
+        CHECK_MSG(ok, err);
+        ChcSolver solver(th);
+        solver.params().engine = "cegar";
+        solver.params().timeout_ms = 250;
+        auto t0 = std::chrono::steady_clock::now();
+        ChcSolveResult res = solver.solve_problem(prob);
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK_MSG(res.status != LBool::UNSAT, "mod_split must not report spurious UNSAT");
+        CHECK_MSG(elapsed_ms < 1500, "template-interp box timeout overran: " + std::to_string(elapsed_ms) + "ms");
+    }
+
+    std::cout << "[PASS] test_v4_integration_and_portfolio\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -4843,6 +5038,8 @@ int run_chc_tests() {
     test_tpa_and_kind_engines();
     // CHC v3 Integration tests
     test_v3_integration_engines_and_portfolio();
+    // CHC v4 Integration tests
+    test_v4_integration_and_portfolio();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }

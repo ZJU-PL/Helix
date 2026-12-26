@@ -101,10 +101,12 @@ struct ProblemProfile {
     bool has_uninterp_sort = false;
     bool has_div_mod = false;
     bool has_nonlinear_arith = false;
+    bool has_nonlinear_bv_op = false;
     bool has_nonlinear_bv_or_let = false;
     bool pure_bool = false;
     bool pure_lia_lin = false;
     bool pure_lra_lin = false;
+    bool linear_modulo_helpers = false;
     bool large_lia_lin = false;
     bool spacer_first = false;
     uint32_t num_rels = 0;
@@ -183,6 +185,7 @@ ProblemProfile analyze_problem_profile(const ChcProblem& prob) {
                     pf.has_nonlinear_arith = true;
                 } else if (fn == smtlib::BVMUL || fn == smtlib::BVUDIV || fn == smtlib::BVUREM ||
                            fn == smtlib::BVSDIV || fn == smtlib::BVSREM || fn == smtlib::BVSMOD) {
+                    pf.has_nonlinear_bv_op = true;
                     pf.has_nonlinear_bv_or_let = true;
                 }
                 for (Term* p : ps) stk.push_back(p);
@@ -209,6 +212,80 @@ ProblemProfile analyze_problem_profile(const ChcProblem& prob) {
                       !pf.has_reals && !pf.has_nonlinear_arith;
     pf.pure_lra_lin = pure_theory_clean && pf.is_linear && pf.has_reals &&
                       !pf.has_nonlinear_arith;
+    if (pure_theory_clean && !pf.is_linear && !pf.has_nonlinear_arith &&
+        pf.num_rels > 0 && pf.num_rels <= 512) {
+        // Detect transition systems factored with acyclic non-recursive helper predicates
+        // (e.g. Lustre/Kind2-style CHCs): Tarjan SCC finds cyclic relations; if every clause
+        // has at most 1 cyclic body relation, ChcKind and ChcTpa inline the acyclic helpers
+        // into a clean LinearTS.
+        const uint32_t R = pf.num_rels;
+        std::vector<std::vector<uint32_t>> adj(R);
+        std::vector<bool> self_loop(R, false);
+        for (const HornClause& c : prob.clauses) {
+            if (!c.head.has_value()) continue;
+            uint32_t h = c.head->rel_id;
+            for (const RelApp& b : c.body) {
+                if (b.rel_id == h) self_loop[h] = true;
+                else adj[b.rel_id].push_back(h);
+            }
+        }
+        std::vector<int> idx(R, -1), low(R, 0), scc_id(R, -1);
+        std::vector<bool> on_stk(R, false);
+        std::vector<uint32_t> stk;
+        std::vector<uint32_t> scc_size;
+        int cur_idx = 0;
+        auto dfs = [&](auto&& self, uint32_t u) -> void {
+            idx[u] = low[u] = cur_idx++;
+            stk.push_back(u);
+            on_stk[u] = true;
+            for (uint32_t v : adj[u]) {
+                if (idx[v] < 0) {
+                    self(self, v);
+                    low[u] = std::min(low[u], low[v]);
+                } else if (on_stk[v]) {
+                    low[u] = std::min(low[u], idx[v]);
+                }
+            }
+            if (low[u] == idx[u]) {
+                int sid = static_cast<int>(scc_size.size());
+                uint32_t sz = 0;
+                while (true) {
+                    uint32_t w = stk.back();
+                    stk.pop_back();
+                    on_stk[w] = false;
+                    scc_id[w] = sid;
+                    ++sz;
+                    if (w == u) break;
+                }
+                scc_size.push_back(sz);
+            }
+        };
+        for (uint32_t r = 0; r < R; ++r) {
+            if (idx[r] < 0) dfs(dfs, r);
+        }
+        std::vector<bool> is_cyclic(R, false);
+        bool any_cyclic = false;
+        for (uint32_t r = 0; r < R; ++r) {
+            if (self_loop[r] || (scc_id[r] >= 0 && scc_size[static_cast<size_t>(scc_id[r])] > 1)) {
+                is_cyclic[r] = true;
+                any_cyclic = true;
+            }
+        }
+        bool all_at_most_one_cyclic = any_cyclic;
+        if (all_at_most_one_cyclic) {
+            for (const HornClause& c : prob.clauses) {
+                uint32_t cyc = 0;
+                for (const RelApp& b : c.body) {
+                    if (is_cyclic[b.rel_id]) ++cyc;
+                }
+                if (cyc > 1) {
+                    all_at_most_one_cyclic = false;
+                    break;
+                }
+            }
+        }
+        pf.linear_modulo_helpers = all_at_most_one_cyclic;
+    }
     pf.large_lia_lin = pf.pure_lia_lin && !pf.has_div_mod &&
                        (pf.max_arity >= 5 || pf.num_clauses >= 10 || pf.num_rels >= 4);
     pf.spacer_first = pf.pure_bool || (pf.pure_lia_lin && !pf.has_div_mod);
@@ -336,18 +413,24 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     std::unordered_map<uint32_t, std::vector<Term*>> shared_cegar_preds = seed_preds;
     std::unordered_map<uint32_t, std::vector<Term*>> shared_spacer_lemmas = spacer_covers;
 
-    if (params_.engine != "symex" && params_.engine != "kind" && params_.engine != "tpa" &&
-        params_.engine != "bit-ic3" && params_.engine != "quic3" &&
-        (prob.has_ints() || prob.has_reals()) && !prob.has_bv() &&
-        prob.rels.size() <= 256 && !terminated()) {
-        ScopedSliceTimeout karr_tmo(timeout, 150);
-        karr_invs = KarrAffineAnalyzer::analyze(prob, &karr_tmo);
-        karr_computed = true;
-        auto karr_exported = KarrAffineAnalyzer::export_invariants(
-            prob, karr_invs, /*include_unreachable_false=*/true);
-        const size_t max_karr = (prob.rels.size() > 48) ? 8u : 24u;
-        merge_term_hints(shared_spacer_lemmas, karr_exported, max_karr + 16u, 64u,
-                         /*allow_false=*/true, th_);
+    auto ensure_karr_analyzed = [&]() {
+        if (karr_computed || terminated()) return;
+        if (params_.engine != "symex" && params_.engine != "kind" && params_.engine != "tpa" &&
+            params_.engine != "bit-ic3" && params_.engine != "quic3" &&
+            (prob.has_ints() || prob.has_reals()) && !prob.has_bv() &&
+            prob.rels.size() <= 256) {
+            ScopedSliceTimeout karr_tmo(timeout, 150);
+            karr_invs = KarrAffineAnalyzer::analyze(prob, &karr_tmo);
+            karr_computed = true;
+            auto karr_exported = KarrAffineAnalyzer::export_invariants(
+                prob, karr_invs, /*include_unreachable_false=*/true);
+            const size_t max_karr = (prob.rels.size() > 48) ? 8u : 24u;
+            merge_term_hints(shared_spacer_lemmas, karr_exported, max_karr + 16u, 64u,
+                             /*allow_false=*/true, th_);
+        }
+    };
+    if (!profile.linear_modulo_helpers && !profile.pure_lra_lin) {
+        ensure_karr_analyzed();
     }
 
     auto compute_slice_ms = [&](int pct_of_rem, int64_t min_ms, int64_t max_ms, int64_t unbounded_ms) -> int64_t {
@@ -460,6 +543,9 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         kc.use_karr_invariants = true;
         kc.use_interval_bounds = true;
         kc.use_inductive_strengthening = true;
+        kc.use_cti_strengthening = true;
+        kc.use_mbp_synthesis = true;
+        kc.inline_chains = true;
         kc.verify_solution = params_.verify_solution;
         kc.sat_solver = params_.sat_solver;
         KindResult kr = ChcKind::solve(prob, kc, eff);
@@ -485,6 +571,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         TpaConfig tc;
         tc.max_level = max_lvl;
         tc.max_refinements = max_refs;
+        tc.inline_chains = true;
         tc.use_karr_invariants = true;
         tc.use_mbp = true;
         tc.verify_solution = params_.verify_solution;
@@ -583,14 +670,15 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
 
     // Stage 1: Fast shallow BFS Symex (with sound loop acceleration for deep counting loops)
     if (params_.symex_max_depth > 0 && params_.symex_timeout_ms > 0 && !terminated()) {
-        int64_t symex_cap = profile.pure_lra_lin ? 50 : (profile.spacer_first ? 100 : 170);
+        const bool fast_ts_mode = profile.pure_lra_lin || profile.linear_modulo_helpers;
+        int64_t symex_cap = fast_ts_mode ? 50 : (profile.spacer_first ? 100 : 170);
         int64_t quick_ms = std::min<int64_t>(params_.symex_timeout_ms, symex_cap);
-        int symex_pct = profile.pure_lra_lin ? 4 : (profile.spacer_first ? 6 : 9);
+        int symex_pct = fast_ts_mode ? 4 : (profile.spacer_first ? 6 : 9);
         quick_ms = compute_slice_ms(symex_pct, 25, symex_cap, quick_ms);
-        uint32_t quick_depth = profile.pure_lra_lin
+        uint32_t quick_depth = fast_ts_mode
                                    ? std::min<uint32_t>(params_.symex_max_depth, 6u)
                                    : std::min<uint32_t>(params_.symex_max_depth, 10u);
-        uint32_t quick_states = (profile.spacer_first || profile.pure_lra_lin) ? 256u : 512u;
+        uint32_t quick_states = (profile.spacer_first || fast_ts_mode) ? 256u : 512u;
         if (run_symex(quick_depth, quick_states, quick_ms, false)) {
             return out;
         }
@@ -601,35 +689,80 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         return out;
     }
 
-    // Stage 2 & Stage 3: Feature-routed time-sliced cooperation across GSpacer, k-Induction,
-    // TPA, Bit-IC3 (for pure Bool), and Eldarica-style CEGAR.
-    if (profile.pure_lra_lin && !prefer_cegar) {
-        // Pure LRA-Lin / mixed linear LIA+LRA:
-        // Fast k-induction + TPA slices alongside GSpacer and template/Karr CEGAR!
+    // Stage 2 & Stage 3: Feature-routed time-sliced cooperation across GSpacer v2,
+    // PD-KIND, Split-TPA, native Bit-IC3 v2 (for linear & nonlinear pure Bool), and CEGAR.
+    if (profile.linear_modulo_helpers && !profile.pure_bool && !prefer_cegar) {
+        // Linear transition systems factored with acyclic non-recursive helper predicates
+        // (e.g. Lustre/Kind2 multi-component CHCs): PD-KIND & Split-TPA inline acyclic helpers
+        // into a compact LinearTS and solve them directly, backed by GSpacer v2 & CEGAR.
         if (params_.enable_kind) {
-            int64_t kind_s1 = compute_slice_ms(35, 140, 650, 650);
+            int64_t kind_s1 = compute_slice_ms(44, 200, 800, 800);
             if (run_kind(32u, kind_s1)) return out;
             if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
         }
         if (params_.enable_tpa) {
-            int64_t tpa_s1 = compute_slice_ms(24, 100, 420, 420);
-            if (run_tpa(16u, 256u, tpa_s1)) return out;
+            int64_t tpa_s1 = compute_slice_ms(34, 150, 550, 550);
+            if (run_tpa(18u, 320u, tpa_s1)) return out;
+            if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
+        }
+        ensure_karr_analyzed();
+        {
+            int64_t spacer_s1 = compute_slice_ms(45, 140, 650, 650);
+            uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : 64u;
+            if (run_spacer(sp_lvls, 2500u, spacer_s1)) return out;
             if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
         }
         {
-            int64_t spacer_s1 = compute_slice_ms(38, 140, 700, 700);
+            int64_t cegar_s1 = compute_slice_ms(65, 140, 0, 1400);
+            if (run_cegar(params_.template_interp, params_.max_iterations, cegar_s1)) return out;
+            if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
+        }
+        if (params_.max_iterations == 0) {
+            if (params_.enable_kind && !terminated()) {
+                if (run_kind(64u, compute_slice_ms(45, 150, 1500, 1500))) return out;
+            }
+            if (params_.enable_tpa && !terminated()) {
+                if (run_tpa(24u, 512u, compute_slice_ms(40, 150, 1500, 1500))) return out;
+            }
+            if (!terminated()) {
+                if (run_spacer(96u, 6000u, compute_slice_ms(55, 150, 0, 2500))) return out;
+            }
+            if (!terminated()) {
+                if (run_cegar(false, 128u, compute_slice_ms(70, 150, 0, 3000))) return out;
+            }
+            if (!terminated()) {
+                int64_t symex_s2 = compute_slice_ms(100, 100, 0, std::max<int64_t>(params_.symex_timeout_ms, 1000));
+                if (run_symex(48u, 1024u, symex_s2, true)) return out;
+            }
+        }
+    } else if (profile.pure_lra_lin && !prefer_cegar) {
+        // Pure LRA-Lin / mixed linear LIA+LRA:
+        // PD-KIND + Split-TPA slices alongside GSpacer v2 and template/Karr CEGAR!
+        if (params_.enable_kind) {
+            int64_t kind_s1 = compute_slice_ms(45, 200, 780, 780);
+            if (run_kind(32u, kind_s1)) return out;
+            if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
+        }
+        if (params_.enable_tpa) {
+            int64_t tpa_s1 = compute_slice_ms(38, 160, 560, 560);
+            if (run_tpa(18u, 320u, tpa_s1)) return out;
+            if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
+        }
+        ensure_karr_analyzed();
+        {
+            int64_t spacer_s1 = compute_slice_ms(42, 140, 700, 700);
             uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : 64u;
             if (run_spacer(sp_lvls, 3000u, spacer_s1)) return out;
             if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
         }
         {
-            int64_t cegar_s1 = compute_slice_ms(65, 150, 0, 1500);
+            int64_t cegar_s1 = compute_slice_ms(60, 140, 0, 1500);
             if (run_cegar(params_.template_interp, params_.max_iterations, cegar_s1)) return out;
             if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
         }
         if (params_.max_iterations == 0) {
             if (params_.enable_tpa && !terminated()) {
-                if (run_tpa(24u, 512u, compute_slice_ms(35, 150, 1500, 1500))) return out;
+                if (run_tpa(24u, 512u, compute_slice_ms(38, 150, 1500, 1500))) return out;
             }
             if (params_.enable_kind && !terminated()) {
                 if (run_kind(48u, compute_slice_ms(35, 120, 1200, 1200))) return out;
@@ -646,15 +779,27 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             }
         }
     } else if (profile.spacer_first) {
-        // Pure LIA-Lin (without div/mod) & Pure BOOL:
-        // Give GSpacer (Global Guidance + Karr invariants) the first slice, then fast
-        // k-induction + TPA (or Bit-IC3 for pure Bool), then CEGAR with harvested frames!
+        // Pure BOOL (linear & nonlinear) & Pure LIA-Lin (without div/mod):
+        // For pure Bool, native Bit-IC3 v2 solves both linear and nonlinear circuits
+        // in milliseconds; run it first before GSpacer + CEGAR.
+        if (profile.pure_bool && params_.enable_bit_ic3) {
+            int64_t bic_s1 = compute_slice_ms(28, 100, 400, 400);
+            if (run_bit_ic3(128u, 15000u, bic_s1)) return out;
+            if (terminated()) {
+                out.status = LBool::UNKNOWN;
+                set_term_reason();
+                return out;
+            }
+        }
+
+        // Give GSpacer v2 (3D-6D ConvexClosure + Project + Karr) the first arithmetic slice,
+        // then PD-KIND + Split-TPA, then CEGAR with harvested frames!
         const bool big_or_bool = profile.large_lia_lin || profile.pure_bool;
         int64_t spacer_s1 = compute_slice_ms(
-            big_or_bool ? (portfolio ? 28 : 32) : (portfolio ? 24 : 26),
+            big_or_bool ? (portfolio ? 28 : 30) : (portfolio ? 25 : 28),
             120,
-            big_or_bool ? 800 : 550,
-            big_or_bool ? (portfolio ? 800 : 900) : (portfolio ? 550 : 600));
+            big_or_bool ? 750 : 550,
+            big_or_bool ? (portfolio ? 750 : 850) : (portfolio ? 550 : 600));
         uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : 64u;
         if (run_spacer(sp_lvls, 3000u, spacer_s1)) {
             return out;
@@ -666,7 +811,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         }
 
         if (params_.enable_kind) {
-            int64_t kind_s1 = compute_slice_ms(16, 80, 260, 280);
+            int64_t kind_s1 = compute_slice_ms(profile.large_lia_lin ? 20 : 18, 90, 320, 320);
             if (run_kind(24u, kind_s1)) return out;
             if (terminated()) {
                 out.status = LBool::UNKNOWN;
@@ -675,19 +820,9 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             }
         }
 
-        if (profile.pure_bool) {
-            if (params_.enable_bit_ic3) {
-                int64_t bic_s1 = compute_slice_ms(18, 80, 250, 280);
-                if (run_bit_ic3(128u, 12000u, bic_s1)) return out;
-                if (terminated()) {
-                    out.status = LBool::UNKNOWN;
-                    set_term_reason();
-                    return out;
-                }
-            }
-        } else if (params_.enable_tpa) {
-            int64_t tpa_s1 = compute_slice_ms(18, 100, 300, 320);
-            if (run_tpa(16u, 256u, tpa_s1)) return out;
+        if (!profile.pure_bool && params_.enable_tpa) {
+            int64_t tpa_s1 = compute_slice_ms(profile.large_lia_lin ? 22 : 20, 100, 360, 360);
+            if (run_tpa(18u, 320u, tpa_s1)) return out;
             if (terminated()) {
                 out.status = LBool::UNKNOWN;
                 set_term_reason();
@@ -696,7 +831,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         }
 
         int64_t cegar_s1 = compute_slice_ms(
-            big_or_bool ? 65 : 68,
+            big_or_bool ? 64 : 66,
             150,
             0,
             big_or_bool ? (portfolio ? 1200 : 1500) : 2000);
@@ -709,14 +844,18 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             return out;
         }
 
-        // Stage 4: Extended cooperative rounds (deeper GSpacer -> deeper TPA -> plain CEGAR -> deep DFS Symex)
+        // Stage 4: Extended cooperative rounds (deeper GSpacer -> deeper Split-TPA/Bit-IC3 -> plain CEGAR -> deep DFS Symex)
         if (params_.max_iterations == 0) {
             int64_t spacer_s2 = compute_slice_ms(45, 150, 0, 3500);
             if (run_spacer(96u, 8000u, spacer_s2)) {
                 return out;
             }
-            if (!profile.pure_bool && params_.enable_tpa && !terminated()) {
-                if (run_tpa(24u, 512u, compute_slice_ms(35, 120, 1500, 1500))) {
+            if (profile.pure_bool && params_.enable_bit_ic3 && !terminated()) {
+                if (run_bit_ic3(256u, 25000u, compute_slice_ms(45, 120, 1200, 1200))) {
+                    return out;
+                }
+            } else if (!profile.pure_bool && params_.enable_tpa && !terminated()) {
+                if (run_tpa(24u, 512u, compute_slice_ms(38, 120, 1500, 1500))) {
                     return out;
                 }
             }
@@ -735,8 +874,8 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         }
     } else {
         // Nonlinear CHC, Arrays, ADTs, div/mod LIA, EUF, BV-lifted Int:
-        // Prioritize Eldarica-style CEGAR (whole-tree templates + Karr + Disjunctive + accel),
-        // then guarantee GSpacer (with multi-theory DT/Array/BV MBP + Karr + CEGAR hints) a slice!
+        // Fast PD-KIND + Split-TPA probes for linear div/mod LIA, then balanced Eldarica-style
+        // CEGAR and GSpacer v2 (multi-theory DT/Array/BV MBP + nonlinear Global Guidance)!
         if (!prefer_cegar && profile.pure_lia_lin && params_.enable_kind) {
             int64_t kind_s1 = compute_slice_ms(12, 60, 200, 200);
             if (run_kind(16u, kind_s1)) return out;
@@ -746,12 +885,21 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
                 return out;
             }
         }
+        if (!prefer_cegar && profile.pure_lia_lin && params_.enable_tpa) {
+            int64_t tpa_s1 = compute_slice_ms(14, 70, 220, 220);
+            if (run_tpa(16u, 256u, tpa_s1)) return out;
+            if (terminated()) {
+                out.status = LBool::UNKNOWN;
+                set_term_reason();
+                return out;
+            }
+        }
 
         int64_t cegar_s1 = compute_slice_ms(
-            portfolio ? 42 : 48,
+            prefer_cegar ? 62 : (portfolio ? 40 : 42),
             150,
             0,
-            portfolio ? 1000 : 1500);
+            prefer_cegar ? 2000 : (portfolio ? 1000 : 1400));
         if (run_cegar(params_.template_interp, params_.max_iterations, cegar_s1)) {
             return out;
         }
@@ -762,7 +910,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         }
 
         int64_t spacer_s1 = compute_slice_ms(
-            portfolio ? 55 : 62,
+            portfolio ? 58 : 62,
             150,
             0,
             portfolio ? 1200 : 1500);
@@ -1074,7 +1222,9 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         qc.max_level = max_lvl;
         qc.max_pobs = max_pobs;
         qc.use_quant_gen = true;
+        qc.use_two_var_quant = true;
         qc.use_range_widening = true;
+        qc.use_incremental_solvers = true;
         qc.verify_final = false; // Verified once below via verify_orig_sat/unsat
         qc.sat_solver = params_.sat_solver;
         QuantArrayResult qr = ChcQuantArray::solve(prob, qc, eff);
@@ -1197,8 +1347,14 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         }
 
         const bool auto_or_port = (params_.engine == "auto" || params_.engine == "portfolio");
-        const bool bit_ic3_ok = auto_or_port && params_.enable_bit_ic3 &&
-                                ChcBitIc3::is_applicable(*work_prob);
+        const bool bit_ic3_work_ok = auto_or_port && params_.enable_bit_ic3 &&
+                                     ChcBitIc3::is_applicable(*work_prob);
+        const bool bit_ic3_orig_ok = auto_or_port && params_.enable_bit_ic3 &&
+                                     !bit_ic3_work_ok && (work_prob != &prob) &&
+                                     ChcBitIc3::is_applicable(prob);
+        const bool bit_ic3_ok = bit_ic3_work_ok || bit_ic3_orig_ok;
+        const ChcProblem& bit_ic3_prob = bit_ic3_work_ok ? *work_prob : prob;
+        const bool bit_ic3_needs_bt = bit_ic3_work_ok && (work_prob != &prob);
         ProblemProfile bv_pf = auto_or_port ? analyze_problem_profile(*work_prob) : ProblemProfile{};
         // Guard BV k-induction in auto/portfolio against nonlinear BV ops (bvmul/bvudiv/bvsrem)
         // and huge/nested-let DAGs to keep native-BV transition assertion fast.
@@ -1207,11 +1363,12 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
                                 !bv_pf.has_bg_funs && !bv_pf.has_uninterp_sort &&
                                 !bv_pf.has_nonlinear_bv_or_let && bv_pf.total_dag_nodes <= 1500;
 
-        // BV-1: Fast native bit-level IC3/PDR slice when applicable (pure linear BV/Bool)
+        // BV-1: Fast native bit-level IC3/PDR v2 slice when applicable (linear AND nonlinear pure BV/Bool)
         if (bit_ic3_ok && !budget.is_termination_requested()) {
-            int64_t bic_s1 = compute_bounded_slice_ms(eff_timeout, 26, 150, 450, 400);
-            if (run_bit_ic3_on(*work_prob, /*needs_back_trans=*/(work_prob != &prob),
-                               128u, 15000u, bic_s1)) {
+            int64_t bic_s1 = bv_pf.is_linear
+                                 ? compute_bounded_slice_ms(eff_timeout, 30, 160, 520, 480)
+                                 : compute_bounded_slice_ms(eff_timeout, 38, 200, 700, 650);
+            if (run_bit_ic3_on(bit_ic3_prob, bit_ic3_needs_bt, 128u, 15000u, bic_s1)) {
                 return finish(std::move(res));
             }
             if (budget.is_termination_requested()) {
@@ -1286,10 +1443,12 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         }
 
         // BV-4: Word-level BV-to-Int solving with lazy UF refinement & native BV CEX verification!
-        // When Bit-IC3 is also applicable, cap BV-to-Int to 65% of remaining budget so hard bit-level
+        // When Bit-IC3 is also applicable, reserve budget so hard bit-level (especially nonlinear BV)
         // problems still get a deeper Bit-IC3 round if word-level abstraction stalls.
         const int64_t bv_int_slice_ms =
-            bit_ic3_ok ? compute_bounded_slice_ms(eff_timeout, 65, 250, 2500, 2500) : 0;
+            bit_ic3_ok
+                ? compute_bounded_slice_ms(eff_timeout, bv_pf.is_linear ? 72 : 50, 220, 3500, 3500)
+                : 0;
         ScopedSliceTimeout bv_int_slice(eff_timeout, bv_int_slice_ms);
         const TimeoutHandler* bv_int_tmo =
             (bv_int_slice_ms > 0) ? static_cast<const TimeoutHandler*>(&bv_int_slice) : eff_timeout;
@@ -1334,22 +1493,24 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
             return sr.status == LBool::UNSAT && verify_and_return_unsat(std::move(sr.cex), res);
         };
 
-        if (bit_ic3_ok && !bv_pf.has_nonlinear_bv_or_let && !budget.is_termination_requested()) {
-            int64_t bic_s2 = compute_bounded_slice_ms(eff_timeout, 55, 200, 1200, 1800);
-            if (run_bit_ic3_on(*work_prob, /*needs_back_trans=*/(work_prob != &prob),
-                               256u, 25000u, bic_s2)) {
+        if (bit_ic3_ok && !bv_pf.has_nonlinear_bv_op && !budget.is_termination_requested()) {
+            int64_t bic_s2 = compute_bounded_slice_ms(eff_timeout, 58, 200, 1200, 1800);
+            if (run_bit_ic3_on(bit_ic3_prob, bit_ic3_needs_bt, 256u, 25000u, bic_s2)) {
                 return finish(std::move(res));
             }
         }
 
-        if (run_bv_dfs_symex(compute_bounded_slice_ms(eff_timeout, 100, 200, 0, 1800))) {
+        const int64_t dfs_sym_ms =
+            (bit_ic3_ok && bv_pf.has_nonlinear_bv_op)
+                ? compute_bounded_slice_ms(eff_timeout, 45, 150, 500, 800)
+                : compute_bounded_slice_ms(eff_timeout, 100, 200, 0, 1800);
+        if (run_bv_dfs_symex(dfs_sym_ms)) {
             return finish(std::move(res));
         }
 
-        if (bit_ic3_ok && bv_pf.has_nonlinear_bv_or_let && !budget.is_termination_requested()) {
+        if (bit_ic3_ok && bv_pf.has_nonlinear_bv_op && !budget.is_termination_requested()) {
             int64_t bic_s2 = compute_bounded_slice_ms(eff_timeout, 100, 200, 0, 1500);
-            if (run_bit_ic3_on(*work_prob, /*needs_back_trans=*/(work_prob != &prob),
-                               256u, 25000u, bic_s2)) {
+            if (run_bit_ic3_on(bit_ic3_prob, bit_ic3_needs_bt, 256u, 25000u, bic_s2)) {
                 return finish(std::move(res));
             }
         }
@@ -1359,17 +1520,22 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         return finish(std::move(res));
     }
 
-    // 2b. Fast Quic3 quantified array invariant slice for Array CHCs in auto/portfolio mode
+    // 2b. Quantified array invariant slice (Quic3 v2: 2-var/2D + incremental + nonlinear tree CEX)
+    //     for both linear and nonlinear Array+LIA CHCs in auto/portfolio mode
     const bool try_quic3_slice =
         (params_.engine == "auto" || params_.engine == "portfolio") &&
         params_.enable_quic3 && prob.has_arrays() && !prob.has_bv();
     if (try_quic3_slice && !budget.is_termination_requested()) {
-        const bool lin_small_arr = prob.is_linear() && prob.rels.size() <= 32;
-        int64_t q_s1 = lin_small_arr
-                           ? compute_bounded_slice_ms(eff_timeout, 38, 160, 700, 600)
-                           : compute_bounded_slice_ms(eff_timeout, 10, 60, 140, 160);
-        uint32_t q_pobs = lin_small_arr ? 2000u : 600u;
-        if (run_quic3_orig(32u, q_pobs, q_s1)) {
+        const bool lin_arr = prob.is_linear() && prob.rels.size() <= 64;
+        const bool nonlin_arr = !prob.is_linear() && prob.rels.size() <= 64;
+        int64_t q_s1 = lin_arr
+                           ? compute_bounded_slice_ms(eff_timeout, 42, 180, 750, 700)
+                           : (nonlin_arr
+                                  ? compute_bounded_slice_ms(eff_timeout, 26, 120, 420, 420)
+                                  : compute_bounded_slice_ms(eff_timeout, 12, 70, 180, 180));
+        uint32_t q_lvls = lin_arr ? 40u : 32u;
+        uint32_t q_pobs = lin_arr ? 2500u : (nonlin_arr ? 1500u : 800u);
+        if (run_quic3_orig(q_lvls, q_pobs, q_s1)) {
             return finish(std::move(res));
         }
         if (budget.is_termination_requested()) {
