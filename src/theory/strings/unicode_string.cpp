@@ -212,21 +212,75 @@ bool UString::contains(const UString& sub) const noexcept {
 }
 
 std::optional<size_t> UString::find(const UString& sub, size_t start) const noexcept {
-    if (start > cps_.size()) return std::nullopt;
-    if (sub.empty()) return start;
-    if (sub.cps_.size() > cps_.size() - start) return std::nullopt;
-    auto it = std::search(cps_.begin() + static_cast<std::ptrdiff_t>(start), cps_.end(),
-                          sub.cps_.begin(), sub.cps_.end());
-    if (it == cps_.end()) return std::nullopt;
-    return static_cast<size_t>(it - cps_.begin());
+    const size_t n = cps_.size();
+    const size_t m = sub.cps_.size();
+    if (start > n) return std::nullopt;
+    if (m == 0) return start;
+    if (m > n - start) return std::nullopt;
+    if (m == 1) {
+        const uint32_t c = sub.cps_[0];
+        for (size_t i = start; i < n; ++i) {
+            if (cps_[i] == c) return i;
+        }
+        return std::nullopt;
+    }
+    if (m < 8) {
+        auto it = std::search(cps_.begin() + static_cast<std::ptrdiff_t>(start), cps_.end(),
+                              sub.cps_.begin(), sub.cps_.end());
+        if (it == cps_.end()) return std::nullopt;
+        return static_cast<size_t>(it - cps_.begin());
+    }
+    // O(n + m) KMP substring search (avoids quadratic blowup on repetitive strings).
+    std::vector<size_t> pi(m, 0);
+    for (size_t i = 1, j = 0; i < m; ++i) {
+        while (j > 0 && sub.cps_[i] != sub.cps_[j]) j = pi[j - 1];
+        if (sub.cps_[i] == sub.cps_[j]) ++j;
+        pi[i] = j;
+    }
+    for (size_t i = start, j = 0; i < n; ++i) {
+        while (j > 0 && cps_[i] != sub.cps_[j]) j = pi[j - 1];
+        if (cps_[i] == sub.cps_[j]) {
+            ++j;
+            if (j == m) return i + 1 - m;
+        }
+    }
+    return std::nullopt;
 }
 
 std::optional<size_t> UString::rfind(const UString& sub) const noexcept {
-    if (sub.empty()) return cps_.size();
-    if (sub.cps_.size() > cps_.size()) return std::nullopt;
-    auto it = std::find_end(cps_.begin(), cps_.end(), sub.cps_.begin(), sub.cps_.end());
-    if (it == cps_.end()) return std::nullopt;
-    return static_cast<size_t>(it - cps_.begin());
+    const size_t n = cps_.size();
+    const size_t m = sub.cps_.size();
+    if (m == 0) return n;
+    if (m > n) return std::nullopt;
+    if (m == 1) {
+        const uint32_t c = sub.cps_[0];
+        for (size_t i = n; i-- > 0;) {
+            if (cps_[i] == c) return i;
+        }
+        return std::nullopt;
+    }
+    if (m < 8) {
+        auto it = std::find_end(cps_.begin(), cps_.end(), sub.cps_.begin(), sub.cps_.end());
+        if (it == cps_.end()) return std::nullopt;
+        return static_cast<size_t>(it - cps_.begin());
+    }
+    // O(n + m) reverse KMP search.
+    std::vector<size_t> pi(m, 0);
+    for (size_t i = 1, j = 0; i < m; ++i) {
+        const uint32_t ci = sub.cps_[m - 1 - i];
+        while (j > 0 && ci != sub.cps_[m - 1 - j]) j = pi[j - 1];
+        if (ci == sub.cps_[m - 1 - j]) ++j;
+        pi[i] = j;
+    }
+    for (size_t i = 0, j = 0; i < n; ++i) {
+        const uint32_t ci = cps_[n - 1 - i];
+        while (j > 0 && ci != sub.cps_[m - 1 - j]) j = pi[j - 1];
+        if (ci == sub.cps_[m - 1 - j]) {
+            ++j;
+            if (j == m) return n - 1 - i;
+        }
+    }
+    return std::nullopt;
 }
 
 UString UString::replace_first(const UString& from, const UString& to) const {

@@ -54,6 +54,47 @@ LengthAbsInfo RegexLengthAbs::compute_info(ReId r) {
         return info;
     }
 
+    // Fast O(1) structural abstraction for large bounded loops Loop(lo, hi, sub)
+    // so patterns like ((_ re.loop 10000 10000) R) never hit kMaxDfaStates.
+    {
+        const ReNode& root_nd = derive_.node(r);
+        if (root_nd.kind == ReKind::Loop && root_nd.lo >= 1 && root_nd.hi > 4) {
+            const LengthAbsInfo sub = analyze(root_nd.a); // copy by value (cache may rehash)
+            if (sub.complete) {
+                if (sub.is_empty) {
+                    info.complete = true;
+                    info.is_empty = true;
+                    return info;
+                }
+                const uint64_t min_p = static_cast<uint64_t>(root_nd.lo) * static_cast<uint64_t>(sub.min_len);
+                if (min_p <= 1000000000ULL) {
+                    if (!sub.is_finite) {
+                        info.complete = true;
+                        info.is_empty = false;
+                        info.is_finite = false;
+                        info.min_len = static_cast<uint32_t>(min_p);
+                        info.period = sub.period;
+                        return info;
+                    }
+                    if (sub.min_len == sub.max_len) {
+                        const uint64_t max_p = static_cast<uint64_t>(root_nd.hi) * static_cast<uint64_t>(sub.max_len);
+                        if (max_p <= 1000000000ULL) {
+                            info.complete = true;
+                            info.is_empty = false;
+                            info.is_finite = true;
+                            info.min_len = static_cast<uint32_t>(min_p);
+                            info.max_len = static_cast<uint32_t>(max_p);
+                            if (root_nd.lo == root_nd.hi) {
+                                info.finite_lengths = {info.min_len};
+                            }
+                            return info;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Step 1: Explore reachable derivative DFA states up to kMaxDfaStates (omitting kReNone).
     std::unordered_map<ReId, uint32_t> state_to_idx;
     std::vector<ReId> idx_to_state;
@@ -500,7 +541,27 @@ Clause* RegexLengthAbs::check_eqc(CCTerm* eqc_rep, ReId r, const std::vector<Lit
 
     // 2. General semilinear length abstraction (when derivative DFA <= 256 states).
     const LengthAbsInfo& info = analyze(r);
-    if (!info.complete) return nullptr;
+    if (!info.complete) {
+        // Fast O(AST) syntactic min_len lower bound when DFA exceeds kMaxDfaStates
+        // (avoids blocking len != 0, 1, 2, ... one-by-one on large regexes).
+        const uint32_t syn_min = derive_.syntactic_min_len(r);
+        if (syn_min == std::numeric_limits<uint32_t>::max()) {
+            return state_.emit_conflict(re_exp);
+        }
+        if (syn_min > 0) {
+            if (bounds.has_ub && bounds.ub < BigInt(syn_min)) {
+                std::vector<Literal> conf = re_exp;
+                conf.insert(conf.end(), bounds.ub_reasons.begin(), bounds.ub_reasons.end());
+                return state_.emit_conflict(conf);
+            }
+            if (!bounds.has_lb || bounds.lb < BigInt(syn_min)) {
+                Term* len_x = state_.mk_len(x_term);
+                Term* lb_concl = state_.mk_int_ge(len_x, state_.mk_int(static_cast<int64_t>(syn_min)));
+                state_.emit_lemma(lemma_exp, lb_concl, /*is_split=*/false);
+            }
+        }
+        return nullptr;
+    }
 
     if (info.is_empty) {
         return state_.emit_conflict(re_exp);

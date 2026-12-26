@@ -90,7 +90,7 @@ private:
                          std::vector<Literal>& exp, uint32_t depth = 0);
     Term* substitute_string_arg(int effort, Term* arg, CCTerm* cc_arg,
                                 std::vector<Literal>& exp, uint32_t depth);
-    Term* substitute_int_arg(Term* arg, CCTerm* cc_arg,
+    Term* substitute_int_arg(int effort, Term* arg, CCTerm* cc_arg,
                              std::vector<Literal>& exp, uint32_t depth);
     Term* substitute_regex_arg(int effort, Term* arg,
                                std::vector<Literal>& exp, uint32_t depth);

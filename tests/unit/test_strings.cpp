@@ -1615,6 +1615,69 @@ void test_phase5_combined_logics_and_models() {
             "(assert (=> (str.in_re str13 (str.to_re str10)) (str.in_re str8 re.all)))\n"
             "(check-sat)\n");
         chk_s(r6b == "sat\nsat\n", "#61b incremental push/pop distinct s102978, got: " + r6b);
+
+        // #62a: Soundness regression for emit_guarded_concl preserving all AND conjuncts on conflict
+        //       (previously dropped trailing conjuncts permanently after lemma_seen_ recorded them).
+        std::string r62a = run_smt(
+            "(set-logic QF_SLIA)\n"
+            "(declare-fun x () String)\n"
+            "(assert (not (= (let ((a (re.* re.allchar))) "
+            "  (str.in_re x (re.++ re.allchar a (str.to_re \"AC\") a (str.to_re \"CA\") a)))\n"
+            "  (let ((i (str.indexof x \"AC\" 1))) "
+            "  (and (not (= i (- 1))) (not (= (str.indexof x \"CA\" (+ i 2)) (- 1))))))))\n"
+            "(assert (<= (str.len x) 6))\n"
+            "(check-sat)\n");
+        chk_s(trim(r62a) == "unsat", "#62a emit_guarded_concl soundness UNSAT, got: " + r62a);
+
+        // #62b: Deeply nested (- (- ... (str.len x) 1) ... 1) affine cancellation soundness (> 32 deep)
+        {
+            std::string expr = "(str.len x)";
+            for (int k = 0; k < 40; ++k) expr = "(- " + expr + " 1)";
+            std::string r62b = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x () String)\n"
+                "(assert (= " + expr + " 0))\n"
+                "(assert (= (str.len x) 40))\n"
+                "(check-sat)\n");
+            chk_s(trim(r62b) == "sat", "#62b deep nested minus SAT, got: " + r62b);
+        }
+
+        // #62c: Large bounded regex loop (ReDoS attack template) with --check-models structural match
+        std::string r62c = run_smt(
+            "(set-logic QF_SLIA)\n"
+            "(declare-fun x1 () RegLan)(declare-fun x2 () RegLan)(declare-fun x3 () RegLan)\n"
+            "(declare-fun s1 () String)(declare-fun s2 () String)(declare-fun s3 () String)\n"
+            "(assert (= x1 (re.++ (re.* re.allchar) (str.to_re \"Mobile\") (re.* re.allchar))))\n"
+            "(assert (= x2 (re.++ (str.to_re \"Mozilla\") "
+            "  (re.union (str.to_re \" \") (re.inter re.allchar (re.comp (str.to_re \" \")))) re.all)))\n"
+            "(assert (= x3 (str.to_re \"!!\")))\n"
+            "(assert (str.in_re s1 (re.++ x2 ((_ re.loop 5000 5000) x1) x3)))\n"
+            "(assert (str.in_re s2 x3))\n"
+            "(assert (= s3 (str.++ s1 s2)))\n"
+            "(assert (<= 1 (str.len s2)))\n"
+            "(check-sat)\n");
+        chk_s(trim(r62c) == "sat", "#62c large re.loop 5000 SAT+model, got: " + r62c);
+
+        // #62d: Subsequence-intersection non-emptiness & re.all/re.allchar commutation
+        std::string r62d = run_smt(
+            "(set-logic QF_S)\n"
+            "(assert (= (re.inter "
+            "  (re.++ re.all re.allchar re.all (str.to_re \"ab\") re.all (str.to_re \"cd\") re.all) "
+            "  (re.++ re.all (str.to_re \"xy\") re.all re.allchar re.all (str.to_re \"z\"))) re.none))\n"
+            "(check-sat)\n");
+        chk_s(trim(r62d) == "unsat", "#62d subsequence intersection non-empty => UNSAT, got: " + r62d);
+
+        // #62e: Commuted (+) canonicalization & indexof/substr split collapse
+        std::string r62e = run_smt(
+            "(set-logic QF_SLIA)\n"
+            "(declare-fun s () String)\n"
+            "(assert (str.contains s \"@\"))\n"
+            "(assert (= (str.substr s 0 (str.indexof s \"@\" 0)) \"alice\"))\n"
+            "(assert (= (str.substr s (+ 1 (str.indexof s \"@\" 0)) "
+            "           (- (str.len s) (+ (str.indexof s \"@\" 0) 1))) \"example.com\"))\n"
+            "(assert (not (= s \"alice@example.com\")))\n"
+            "(check-sat)\n");
+        chk_s(trim(r62e) == "unsat", "#62e indexof/substr split collapse UNSAT, got: " + r62e);
     }
 
     std::cout << "[PASS] test_phase5_combined_logics_and_models\n";

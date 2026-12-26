@@ -307,6 +307,7 @@ void QuantifierTheory::register_quantified(Literal guard_lit, QuantifiedFormula*
                                            const std::vector<std::vector<Term*>>& user_patterns,
                                            const SourceAnnotation* source,
                                            Term* guard_pf) {
+    engine_.set_has_quantifiers();
     QuantEntry qe;
     qe.guard_lit = guard_lit;
     qe.formula = q;

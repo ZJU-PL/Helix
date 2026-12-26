@@ -289,6 +289,7 @@ void StringState::register_term(Term* t, CCTerm* cc_term) {
 
     Sort* rs = t->sort()->real_sort();
     if (rs->is_string_sort()) {
+        engine_.set_has_strings();
         string_terms_.push_back(cc_term);
         if (!is_string_const(t) && !is_len_intro_done(t)) {
             pending_len_intro_.push_back(cc_term);
@@ -862,7 +863,7 @@ void StringState::emit_guarded_concl(const std::vector<Literal>& neg_exp, Term* 
         if (nm == smtlib::AND) {
             for (Term* sub : app->parameters()) {
                 emit_guarded_concl(neg_exp, sub);
-                if (engine_.has_conflict() || engine_.is_unsat()) return;
+                if (engine_.is_unsat()) return;
             }
             return;
         }

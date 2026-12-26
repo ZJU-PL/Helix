@@ -80,9 +80,12 @@ private:
         std::vector<Literal> re_exp;
     };
 
-    // Resolves non-constant string subterms inside str.to_re / re.range using known
-    // constant EQCs (or CoreSolver normal forms when `use_nf` is true).
+    // Resolves non-constant string subterms inside str.to_re / re.range AND RegLan EQC
+    // variables (e.g. `(= R (re.inter ...))`) using known CClosure equalities / normal forms.
     Term* resolve_regex_term(Term* r, std::vector<Literal>& out_exp, bool use_nf);
+    Term* resolve_regex_term_rec(Term* r, std::vector<Literal>& out_exp, bool use_nf,
+                                 std::unordered_set<CCTerm*>& visiting_reglan,
+                                 uint32_t depth);
 
     // Builds the LIA codepoint constraint `to_code(ch_term) in cs` (with explicit [0, kMaxCodePoint] bounds).
     Term* mk_charset_constraint(Term* ch_term, const CharSet& cs);

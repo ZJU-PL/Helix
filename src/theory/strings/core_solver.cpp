@@ -670,11 +670,73 @@ Clause* CoreSolver::process_normal_forms_pair(NormalForm& nfi, NormalForm& nfj,
                         if (a_nf.components[lp] != v) state_.explain_eq(a_nf.components[lp], v, exp);
                         return state_.emit_conflict(exp);
                     }
+                    // Lyndon-Schutzenberger exact reduction for `t ++ X = X ++ s`:
+                    // Let p be the primitive root of t (t = p^k, |p| = d) and let r in [0, d)
+                    // be the unique cyclic shift with q = p[r..] ++ p[..r] and s = q^k.
+                    // Then `t ++ X = X ++ s`  <=>  `X in p[..r] ++ q*`!
+                    // Once this regex membership is asserted on X, the equation is entailed
+                    // and we MUST stop peeling `t` / `s` infinitely!
+                    size_t d = ut.size();
+                    for (size_t cand_d = 1; cand_d <= ut.size() / 2; ++cand_d) {
+                        if (ut.size() % cand_d != 0) continue;
+                        bool ok_p = true;
+                        for (size_t j = cand_d; j < ut.size(); ++j) {
+                            if (ut[j] != ut[j % cand_d]) { ok_p = false; break; }
+                        }
+                        if (ok_p) { d = cand_d; break; }
+                    }
+                    UString p = ut.prefix(d);
+                    size_t rot = d;
+                    for (size_t r = 0; r < d; ++r) {
+                        bool ok_r = true;
+                        for (size_t j = 0; j < us.size(); ++j) {
+                            if (us[j] != p[(j + r) % d]) { ok_r = false; break; }
+                        }
+                        if (ok_r) { rot = r; break; }
+                    }
+                    if (rot < d) {
+                        UString q = p.substr(rot, d - rot) + p.prefix(rot);
+                        Term* q_to_re_arg[1] = {state_.mk_string_const_utf8(q.to_utf8())};
+                        Term* q_re = state_.th().term(smtlib::STR_TO_RE, q_to_re_arg);
+                        Term* q_star_arg[1] = {q_re};
+                        Term* reg = state_.th().term(smtlib::RE_STAR, q_star_arg);
+                        if (rot > 0) {
+                            UString u = p.prefix(rot);
+                            Term* u_to_re_arg[1] = {state_.mk_string_const_utf8(u.to_utf8())};
+                            Term* u_re = state_.th().term(smtlib::STR_TO_RE, u_to_re_arg);
+                            Term* cat_args[2] = {u_re, reg};
+                            reg = state_.th().term(smtlib::RE_CONCAT, cat_args);
+                        }
+                        Term* in_re = state_.mk_in_re(v, reg);
+                        CCTerm* in_re_cc = state_.cc().get_cc_term(in_re);
+                        if (in_re_cc && in_re_cc->rep() == state_.cc().true_cc()->rep()) {
+                            out_equal = true;
+                            return nullptr;
+                        }
+                        std::vector<Literal> exp;
+                        collect_prefix_exp(-1, -1, exp);
+                        if (a_nf.components[lp] != v) state_.explain_eq(a_nf.components[lp], v, exp);
+                        if (in_re_cc && in_re_cc->rep() == state_.cc().false_cc()->rep()) {
+                            state_.explain_eq(in_re_cc, state_.cc().false_cc(), exp);
+                            return state_.emit_conflict(exp);
+                        }
+                        if (state_.emit_lemma(exp, in_re, /*is_split=*/false)) {
+                            return state_.has_conflict() ? state_.take_conflict() : nullptr;
+                        }
+                        if (CCTerm* in_re_cc2 = state_.cc().get_cc_term(in_re);
+                            in_re_cc2 && in_re_cc2->rep() == state_.cc().true_cc()->rep()) {
+                            out_equal = true;
+                            return nullptr;
+                        }
+                        return nullptr;
+                    }
                 }
                 return nullptr;
             };
             if (Clause* c = check_loop_side(nfi, nfj, len_i, len_j)) return c;
+            if (out_equal) return nullptr;
             if (Clause* c = check_loop_side(nfj, nfi, len_j, len_i)) return c;
+            if (out_equal) return nullptr;
         }
 
         // Check ancestor loop or high split count -> feed ParikhRefuter!
@@ -700,6 +762,90 @@ Clause* CoreSolver::process_normal_forms_pair(NormalForm& nfi, NormalForm& nfj,
                 weq.split_count = sc;
                 weq.is_looping = anc_loop;
                 state_.record_hard_equation(std::move(weq));
+            }
+        }
+
+        // Multi-component equal-length prefix split (tautological multiset + constant length match):
+        // E.g. `x1 ++ "bcd" ++ x6 ++ ... = x6 ++ "dtb" ++ x1 ++ ...` => `x1 ++ "bcd" ++ x6 = x6 ++ "dtb" ++ x1`!
+        if (index + 1 < len_i && index + 1 < len_j) {
+            const size_t max_pi = std::min<size_t>(8, len_i - index);
+            const size_t max_pj = std::min<size_t>(8, len_j - index);
+            bool emitted_prefix_split = false;
+            for (size_t pi = 1; pi <= max_pi && !emitted_prefix_split; ++pi) {
+                for (size_t pj = 1; pj <= max_pj && !emitted_prefix_split; ++pj) {
+                    if (pi == 1 && pj == 1) continue;
+                    if (index + pi == len_i && index + pj == len_j) continue;
+                    size_t const_i = 0, const_j = 0;
+                    std::vector<std::pair<CCTerm*, Term*>> vars_i, vars_j;
+                    bool ok_side = true;
+                    for (size_t k = 0; k < pi; ++k) {
+                        Term* tk = nfi.components[index + k];
+                        if (StringState::is_string_const(tk)) {
+                            const_i += StringState::utf8_codepoint_len(tk->as_const()->raw_string());
+                        } else if (CCTerm* ctk = state_.cc().get_cc_term(tk)) {
+                            vars_i.emplace_back(ctk->rep(), tk);
+                        } else {
+                            ok_side = false;
+                            break;
+                        }
+                    }
+                    if (!ok_side) continue;
+                    for (size_t k = 0; k < pj; ++k) {
+                        Term* tk = nfj.components[index + k];
+                        if (StringState::is_string_const(tk)) {
+                            const_j += StringState::utf8_codepoint_len(tk->as_const()->raw_string());
+                        } else if (CCTerm* ctk = state_.cc().get_cc_term(tk)) {
+                            vars_j.emplace_back(ctk->rep(), tk);
+                        } else {
+                            ok_side = false;
+                            break;
+                        }
+                    }
+                    if (!ok_side || const_i != const_j || vars_i.size() != vars_j.size()) continue;
+                    auto cmp_rep = [](const std::pair<CCTerm*, Term*>& a, const std::pair<CCTerm*, Term*>& b) {
+                        return a.first->id() < b.first->id();
+                    };
+                    std::sort(vars_i.begin(), vars_i.end(), cmp_rep);
+                    std::sort(vars_j.begin(), vars_j.end(), cmp_rep);
+                    bool same_multiset = true;
+                    for (size_t k = 0; k < vars_i.size(); ++k) {
+                        if (vars_i[k].first != vars_j[k].first) { same_multiset = false; break; }
+                    }
+                    if (!same_multiset) continue;
+
+                    std::vector<Term*> pref_i, pref_j;
+                    pref_i.reserve(pi);
+                    pref_j.reserve(pj);
+                    for (size_t k = 0; k < pi; ++k) {
+                        if (is_rev) pref_i.insert(pref_i.begin(), nfi.components[index + k]);
+                        else pref_i.push_back(nfi.components[index + k]);
+                    }
+                    for (size_t k = 0; k < pj; ++k) {
+                        if (is_rev) pref_j.insert(pref_j.begin(), nfj.components[index + k]);
+                        else pref_j.push_back(nfj.components[index + k]);
+                    }
+                    Term* ti = state_.mk_concat(pref_i);
+                    Term* tj = state_.mk_concat(pref_j);
+                    if (ti == tj || state_.are_equal(ti, tj)) continue;
+
+                    std::vector<Literal> exp;
+                    collect_prefix_exp(static_cast<int>(index + pi - 1),
+                                       static_cast<int>(index + pj - 1), exp);
+                    for (size_t k = 0; k < vars_i.size(); ++k) {
+                        if (vars_i[k].second != vars_j[k].second) {
+                            state_.explain_eq(vars_i[k].second, vars_j[k].second, exp);
+                        }
+                    }
+                    if (state_.are_disequal(ti, tj)) {
+                        state_.explain_diseq(ti, tj, exp);
+                        return state_.emit_conflict(exp);
+                    }
+                    if (state_.emit_lemma(exp, state_.th().mk_eq(ti, tj), /*is_split=*/false)) {
+                        if (state_.has_conflict()) return state_.take_conflict();
+                        return nullptr;
+                    }
+                    emitted_prefix_split = true;
+                }
             }
         }
 
@@ -736,16 +882,51 @@ Clause* CoreSolver::process_normal_forms_pair(NormalForm& nfi, NormalForm& nfj,
             }
 
             // v != "" is provable: first (or last if is_rev) character of v MUST match c!
-            // If LinAr bounds already prove len(v) >= |c|, consume the entire constant `c`
-            // in one step instead of peeling 1 character per split.
+            // 1. If LinAr bounds already prove len(v) >= |c|, consume all of `c` in one step.
+            // 2. cvc5 STRINGS_SSPLIT_CST_PROP: if `v` is immediately followed by a constant
+            //    `c_next` in its normal form, jump past ALL leading (or trailing) characters of
+            //    `c` that cannot overlap `c_next` in a single step!
             UString uc = from_utf8(c->as_const()->raw_string());
             assert(!uc.empty());
             LenBounds bv = cv ? state_.get_len_bounds(cv) : LenBounds{};
             bool consume_full = uc.size() >= 2 && bv.has_lb &&
                                 bv.lb >= BigInt(static_cast<int64_t>(uc.size()));
+            size_t overlap_jump = 1;
+            bool used_overlap_prop = false;
+            if (!consume_full && uc.size() >= 2) {
+                const NormalForm& nfv = x_const ? nfj : nfi;
+                const size_t len_v = x_const ? len_j : len_i;
+                if (index + 1 < len_v && StringState::is_string_const(nfv.components[index + 1])) {
+                    UString unext = from_utf8(nfv.components[index + 1]->as_const()->raw_string());
+                    if (!unext.empty()) {
+                        size_t pos = uc.size();
+                        for (size_t p = 1; p < uc.size(); ++p) {
+                            if (!is_rev) {
+                                UString rem = uc.substr(p, uc.size() - p);
+                                if (rem.starts_with(unext) || unext.starts_with(rem)) {
+                                    pos = p;
+                                    break;
+                                }
+                            } else {
+                                UString rem = uc.prefix(uc.size() - p);
+                                if (rem.ends_with(unext) || unext.ends_with(rem)) {
+                                    pos = p;
+                                    break;
+                                }
+                            }
+                        }
+                        if (pos > 1) {
+                            overlap_jump = pos;
+                            used_overlap_prop = true;
+                        }
+                    }
+                }
+            }
+
             Term* ch_t = consume_full
                 ? c
-                : state_.mk_string_const_utf8((is_rev ? uc.suffix(1) : uc.prefix(1)).to_utf8());
+                : state_.mk_string_const_utf8(
+                      (is_rev ? uc.suffix(overlap_jump) : uc.prefix(overlap_jump)).to_utf8());
             Term* key_args[2] = {v, ch_t};
             Term* sk = state_.get_or_create_skolem(
                 is_rev ? "csplit_r" : "csplit_f", key_args, state_.string_sort());
@@ -756,7 +937,9 @@ Clause* CoreSolver::process_normal_forms_pair(NormalForm& nfi, NormalForm& nfj,
             cand.index = static_cast<uint32_t>(index);
             cand.depth = cv ? state_.skolem_depth(cv) : 0u;
             cand.is_rev = is_rev;
-            collect_prefix_exp(static_cast<int>(index), static_cast<int>(index), cand.exp);
+            int exp_idx_i = static_cast<int>(index) + ((used_overlap_prop && !x_const) ? 1 : 0);
+            int exp_idx_j = static_cast<int>(index) + ((used_overlap_prop && x_const) ? 1 : 0);
+            collect_prefix_exp(exp_idx_i, exp_idx_j, cand.exp);
             if (consume_full) append_unique_lits(cand.exp, bv.lb_reasons);
             else append_unique_lits(cand.exp, ne_exp);
             cand.concl = state_.th().mk_eq(v, rhs);

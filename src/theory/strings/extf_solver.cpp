@@ -210,7 +210,7 @@ Term* ExtfSolver::substitute_string_arg(int effort, Term* arg, CCTerm* cc_arg,
     return arg;
 }
 
-Term* ExtfSolver::substitute_int_arg(Term* arg, CCTerm* cc_arg,
+Term* ExtfSolver::substitute_int_arg(int effort, Term* arg, CCTerm* cc_arg,
                                      std::vector<Literal>& exp, uint32_t depth) {
     if (!arg || depth > kMaxSubstDepth) return arg;
     BigInt iv;
@@ -265,7 +265,7 @@ Term* ExtfSolver::substitute_int_arg(Term* arg, CCTerm* cc_arg,
         }
     }
 
-    // 2. Fold (str.len s) if s has a constant EQC, or small linear combos like (- (str.len s) 1).
+    // 2. Fold (str.len s) via constant EQC or NormalForm, and propagate substitutions inside +/-/*.
     if (arg->is_application()) {
         const auto* app = arg->as_app();
         if (app->function()->is_intern()) {
@@ -278,45 +278,75 @@ Term* ExtfSolver::substitute_int_arg(Term* arg, CCTerm* cc_arg,
                     return state_.mk_int(
                         static_cast<int64_t>(StringState::utf8_codepoint_len(c->as_const()->raw_string())));
                 }
+                if (effort >= 1 && cs && state_.has_normal_form(cs)) {
+                    std::vector<Literal> nf_exp;
+                    Term* ns = state_.get_normal_string(cs, nf_exp);
+                    if (ns && ns != app->param(0)) {
+                        append_lits(exp, nf_exp);
+                        return state_.mk_len(ns);
+                    }
+                }
             } else if (fn == smtlib::PLUS && app->num_params() >= 2) {
                 BigInt sum(0);
                 std::vector<Literal> sub_exp;
+                std::vector<Term*> new_ch;
+                new_ch.reserve(app->num_params());
                 bool all_const = true;
+                bool any_changed = false;
                 for (Term* ch : app->parameters()) {
-                    Term* sch = substitute_int_arg(ch, nullptr, sub_exp, depth + 1);
+                    Term* sch = substitute_int_arg(effort, ch, nullptr, sub_exp, depth + 1);
+                    if (sch != ch) any_changed = true;
+                    new_ch.push_back(sch);
                     BigInt cv;
-                    if (!StringRewriter::extract_int_const(sch, cv)) {
-                        all_const = false;
-                        break;
+                    if (all_const) {
+                        if (StringRewriter::extract_int_const(sch, cv)) sum = sum + cv;
+                        else all_const = false;
                     }
-                    sum = sum + cv;
                 }
                 if (all_const) {
                     append_lits(exp, sub_exp);
                     return state_.mk_int(sum);
                 }
+                if (any_changed) {
+                    append_lits(exp, sub_exp);
+                    return state_.th().term(app->function(), new_ch);
+                }
             } else if (fn == smtlib::MINUS && app->num_params() >= 1) {
                 std::vector<Literal> sub_exp;
-                Term* s0 = substitute_int_arg(app->param(0), nullptr, sub_exp, depth + 1);
+                std::vector<Term*> new_ch;
+                new_ch.reserve(app->num_params());
+                Term* s0 = substitute_int_arg(effort, app->param(0), nullptr, sub_exp, depth + 1);
+                new_ch.push_back(s0);
+                bool any_changed = (s0 != app->param(0));
                 BigInt acc;
-                if (StringRewriter::extract_int_const(s0, acc)) {
-                    if (app->num_params() == 1) {
+                bool all_const = StringRewriter::extract_int_const(s0, acc);
+                if (app->num_params() == 1) {
+                    if (all_const) {
                         append_lits(exp, sub_exp);
                         return state_.mk_int(-acc);
                     }
-                    bool all_const = true;
+                    if (any_changed) {
+                        append_lits(exp, sub_exp);
+                        return state_.th().term(app->function(), new_ch);
+                    }
+                } else {
                     for (uint32_t i = 1; i < app->num_params(); ++i) {
-                        Term* si = substitute_int_arg(app->param(i), nullptr, sub_exp, depth + 1);
+                        Term* si = substitute_int_arg(effort, app->param(i), nullptr, sub_exp, depth + 1);
+                        if (si != app->param(i)) any_changed = true;
+                        new_ch.push_back(si);
                         BigInt cv;
-                        if (!StringRewriter::extract_int_const(si, cv)) {
-                            all_const = false;
-                            break;
+                        if (all_const) {
+                            if (StringRewriter::extract_int_const(si, cv)) acc = acc - cv;
+                            else all_const = false;
                         }
-                        acc = acc - cv;
                     }
                     if (all_const) {
                         append_lits(exp, sub_exp);
                         return state_.mk_int(acc);
+                    }
+                    if (any_changed) {
+                        append_lits(exp, sub_exp);
+                        return state_.th().term(app->function(), new_ch);
                     }
                 }
             } else if (fn == smtlib::MUL && app->num_params() >= 2) {
@@ -324,7 +354,7 @@ Term* ExtfSolver::substitute_int_arg(Term* arg, CCTerm* cc_arg,
                 std::vector<Literal> sub_exp;
                 bool all_const = true;
                 for (Term* ch : app->parameters()) {
-                    Term* sch = substitute_int_arg(ch, nullptr, sub_exp, depth + 1);
+                    Term* sch = substitute_int_arg(effort, ch, nullptr, sub_exp, depth + 1);
                     BigInt cv;
                     if (!StringRewriter::extract_int_const(sch, cv)) {
                         all_const = false;
@@ -340,8 +370,24 @@ Term* ExtfSolver::substitute_int_arg(Term* arg, CCTerm* cc_arg,
         }
     }
 
-    // 3. Fall back to EQC representative normalization for Int terms.
+    // 3. Prefer a simple `(str.len x)` member in the EQC (e.g. `idx == str.len(io_pre)`)
+    //    so downstream `str.substr(io_pre ++ c ++ io_post, ...)` collapses without Skolems!
     if (ct) {
+        auto is_simple_len = [](const Term* t) -> bool {
+            return t && t->is_application() && t->as_app()->function()->is_intern() &&
+                   t->as_app()->function()->name() == smtlib::STR_LEN &&
+                   t->as_app()->num_params() == 1 &&
+                   !contains_extf_op(t->as_app()->param(0));
+        };
+        if (effort >= 1 && !is_simple_len(arg)) {
+            for (CCTerm* m : ct->rep()->members) {
+                Term* ft = m->flat_term();
+                if (ft && ft != arg && is_simple_len(ft)) {
+                    state_.explain_eq(ct, m, exp);
+                    return ft;
+                }
+            }
+        }
         CCTerm* rep = ct->rep();
         if (rep && rep != ct && rep->flat_term() && rep->flat_term() != arg) {
             state_.explain_eq(ct, rep, exp);
@@ -399,7 +445,7 @@ Term* ExtfSolver::substitute_arg(int effort, Term* arg, CCTerm* cc_arg,
         return substitute_string_arg(effort, arg, cc_arg, exp, depth);
     }
     if (rs->is_int_sort()) {
-        return substitute_int_arg(arg, cc_arg, exp, depth);
+        return substitute_int_arg(effort, arg, cc_arg, exp, depth);
     }
     if (rs->is_reglan_sort()) {
         return substitute_regex_arg(effort, arg, exp, depth);
@@ -1835,6 +1881,21 @@ Clause* ExtfSolver::check_extf_reduction() {
     std::vector<RedCandidate> candidates;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_keys;
 
+    // Track haystack EQCs that have an active, unreduced str.indexof so we only defer
+    // positive str.contains on those haystacks (avoiding duplicate ctn_pre/ctn_suf splits
+    // when indexof will already produce `io_pre ++ c ++ io_post`).
+    std::unordered_set<CCTerm*> indexof_haystacks;
+    for (CCAppTerm* cc_app : state_.extf_terms()) {
+        if (!cc_app || !cc_app->flat_term() || !cc_app->flat_term()->is_application()) continue;
+        ApplicationTerm* app = cc_app->flat_term()->as_app();
+        if (StringRewriter::canonical_op_name(app->function()->name()) != smtlib::STR_INDEXOF) continue;
+        if (state_.is_simplified_this_check(app) || is_guarded_term_dead(app) ||
+            state_.is_reduced_global(app) || state_.is_reduced_sat(app)) continue;
+        if (cc_app->num_args() >= 1 && cc_app->arg(0)) {
+            indexof_haystacks.insert(cc_app->arg(0)->rep());
+        }
+    }
+
     // 1. Collect active, unsimplified, unreduced Boolean extended predicates.
     for (const ActivePred& ap : state_.active_preds()) {
         if (!ap.term) continue;
@@ -1853,12 +1914,18 @@ Clause* ExtfSolver::check_extf_reduction() {
 
         int tier = 1;
         bool is_rec = false;
-        if (op == smtlib::STR_CONTAINS && !ap.polarity &&
-            ap.term->num_params() == 2 && !StringState::is_string_const(ap.term->param(1))) {
-            // Symbolic negative contains peels 1 character recursively: defer until after
-            // non-recursive Tier 1 & Tier 2 ops so lengths / PeriodicRewriter can kill it first.
-            tier = 3;
-            is_rec = true;
+        if (op == smtlib::STR_CONTAINS) {
+            if (!ap.polarity && ap.term->num_params() == 2 &&
+                !StringState::is_string_const(ap.term->param(1))) {
+                // Symbolic negative contains peels 1 character recursively.
+                tier = 5;
+                is_rec = true;
+            } else if (ap.polarity && ap.cc_app && ap.cc_app->num_args() >= 1 &&
+                       ap.cc_app->arg(0) && indexof_haystacks.count(ap.cc_app->arg(0)->rep())) {
+                // Defer positive str.contains until after str.indexof (tier 2) on the same
+                // haystack so `indexof` decomposes `s = io_pre ++ c ++ io_post` ONCE!
+                tier = 3;
+            }
         }
         candidates.push_back(RedCandidate{ap.term, ap.polarity, red_key, tier, is_rec});
     }
@@ -1877,16 +1944,20 @@ Clause* ExtfSolver::check_extf_reduction() {
         if (state_.is_reduced_global(app) || state_.is_reduced_sat(app)) continue;
         if (!seen_keys.insert(app).second) continue;
 
-        int tier = 2;
+        int tier = 4;
         bool is_rec = false;
         if (op == smtlib::STR_FROM_CODE) {
             tier = 1;
-        } else if (op == smtlib::STR_AT || op == smtlib::STR_SUBSTR ||
-                   op == smtlib::STR_INDEXOF || op == smtlib::STR_REPLACE) {
+        } else if (op == smtlib::STR_INDEXOF) {
+            // Reduce str.indexof BEFORE positive str.contains (tier 3) and str.substr (tier 4)
+            // so `indexof` produces `io_pre ++ c ++ io_post` once and both `contains` and
+            // `substr(s, 0, idx)` / `substr(s, idx+|c|, len-idx-|c|)` collapse with 0 Skolems!
             tier = 2;
-        } else {
-            // Tier 3: replace_all, replace_re, replace_re_all, to_int, from_int
+        } else if (op == smtlib::STR_AT || op == smtlib::STR_SUBSTR || op == smtlib::STR_REPLACE) {
             tier = 4;
+        } else {
+            // Tier 6: replace_all, replace_re, replace_re_all, to_int, from_int
+            tier = 6;
             is_rec = true;
         }
         candidates.push_back(RedCandidate{app, std::nullopt, app, tier, is_rec});
@@ -1894,10 +1965,14 @@ Clause* ExtfSolver::check_extf_reduction() {
 
     if (candidates.empty()) return nullptr;
 
-    // Process stratified tiers in order: Tier 1 -> Tier 2 -> sym ~contains -> Tier 3.
-    // Stop as soon as one reduction emits new clauses/atoms so DPLL + ExtfEval can
-    // propagate and simplify downstream terms before spawning further Skolems.
-    for (int target_tier = 1; target_tier <= 4; ++target_tier) {
+    // Process stratified tiers in order:
+    //   Tier 1: non-contains predicates (prefixof/suffixof/~contains-const), from_code
+    //   Tier 2: str.indexof
+    //   Tier 3: positive str.contains (skipped if indexof already exposed needle in NF!)
+    //   Tier 4: at, substr, replace (skipped if indexof already collapsed split substr!)
+    //   Tier 5: symbolic negative str.contains
+    //   Tier 6: recursive ops (replace_all, replace_re*, to_int, from_int)
+    for (int target_tier = 1; target_tier <= 6; ++target_tier) {
         for (const RedCandidate& cand : candidates) {
             if (cand.tier != target_tier) continue;
             if (Clause* c = emit_reduction(cand)) {

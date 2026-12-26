@@ -378,9 +378,13 @@ Clause* DPLLEngine::add_formula_clause_deduped(std::span<const Literal> lits, co
         pending_units_.push_back(cls);
         const Literal ulit = (*cls)[0];
         if (decide_level_ > 0) pending_units_needs_sync_ = true;
-        if (!set_literal_internal(ulit, cls)) {
+        if (!conflict_clause_) {
+            if (!set_literal_internal(ulit, cls)) {
+                pending_units_needs_sync_ = true;
+                conflict_clause_ = cls;
+            }
+        } else {
             pending_units_needs_sync_ = true;
-            if (!conflict_clause_) conflict_clause_ = cls;
         }
         return cls;
     }
@@ -443,7 +447,7 @@ Clause* DPLLEngine::add_formula_clause_deduped(std::span<const Literal> lits, co
                 if (best1 == 0) best1 = best0;
                 if (best1 != 1) cls->swap_lits(1, best1);
                 attach_clause(cls);
-                conflict_clause_ = cls;
+                if (!conflict_clause_) conflict_clause_ = cls;
                 return cls;
             }
             if (unassigned_count == 1) {
@@ -457,7 +461,7 @@ Clause* DPLLEngine::add_formula_clause_deduped(std::span<const Literal> lits, co
                 }
                 if (hi_idx != 1) cls->swap_lits(1, hi_idx);
                 attach_clause(cls);
-                set_literal_internal((*cls)[0], cls);
+                if (!conflict_clause_) set_literal_internal((*cls)[0], cls);
                 return cls;
             }
             if (best1 == best0) best1 = (best0 == 0) ? 1 : 0;

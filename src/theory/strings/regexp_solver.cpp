@@ -459,8 +459,60 @@ bool RegExpSolver::simple_regexp_consume(std::vector<Term*>& str_parts,
 // ---------------------------------------------------------------------------
 
 Term* RegExpSolver::resolve_regex_term(Term* r, std::vector<Literal>& out_exp, bool use_nf) {
+    std::unordered_set<CCTerm*> visiting_reglan;
+    return resolve_regex_term_rec(r, out_exp, use_nf, visiting_reglan, 0);
+}
+
+Term* RegExpSolver::resolve_regex_term_rec(Term* r, std::vector<Literal>& out_exp, bool use_nf,
+                                           std::unordered_set<CCTerm*>& visiting_reglan,
+                                           uint32_t depth) {
     r = strip_annots(r);
-    if (!r || !r->is_application()) return r;
+    if (!r || depth > 64) return r;
+
+    auto is_builtin_re_app = [](Term* t) noexcept -> bool {
+        if (!t || !t->is_application()) return false;
+        FunctionSymbol* f = t->as_app()->function();
+        if (f->is_uninterpreted()) return false;
+        std::string_view n = f->name();
+        return n == smtlib::RE_NONE || n == smtlib::RE_NOSTR_LEGACY ||
+               n == smtlib::RE_ALL || n == smtlib::RE_ALLCHAR ||
+               n == smtlib::STR_TO_RE || n == smtlib::STR_TO_RE_LEGACY ||
+               n == smtlib::RE_RANGE || n == smtlib::RE_CONCAT ||
+               n == smtlib::RE_UNION || n == smtlib::RE_INTER ||
+               n == smtlib::RE_DIFF || n == smtlib::RE_STAR ||
+               n == smtlib::RE_PLUS || n == smtlib::RE_OPT ||
+               n == smtlib::RE_COMP || n == smtlib::RE_POWER ||
+               n == smtlib::RE_LOOP;
+    };
+
+    // Resolve RegLan variables / uninterpreted terms via their CClosure EQC!
+    // Crucial for benchmarks declaring `(declare-fun r () RegLan) (assert (= r (re.++ ...)))`.
+    if (!is_builtin_re_app(r)) {
+        if (r->sort()->real_sort()->is_reglan_sort()) {
+            if (CCTerm* cr = state_.cc().get_cc_term(r)) {
+                CCTerm* rep = cr->rep();
+                if (visiting_reglan.insert(rep).second) {
+                    CCTerm* def_m = nullptr;
+                    for (CCTerm* m : rep->members) {
+                        Term* mt = strip_annots(m->flat_term());
+                        if (is_builtin_re_app(mt)) {
+                            def_m = m;
+                            break;
+                        }
+                    }
+                    if (def_m) {
+                        if (cr != def_m) state_.explain_eq(cr, def_m, out_exp);
+                        Term* resolved = resolve_regex_term_rec(
+                            def_m->flat_term(), out_exp, use_nf, visiting_reglan, depth + 1);
+                        visiting_reglan.erase(rep);
+                        return resolved;
+                    }
+                    visiting_reglan.erase(rep);
+                }
+            }
+        }
+        return r;
+    }
 
     ApplicationTerm* app = r->as_app();
     FunctionSymbol* fs = app->function();
@@ -519,7 +571,7 @@ Term* RegExpSolver::resolve_regex_term(Term* r, std::vector<Literal>& out_exp, b
     std::vector<Term*> new_params;
     new_params.reserve(params.size());
     for (Term* p : params) {
-        Term* np = resolve_regex_term(p, out_exp, use_nf);
+        Term* np = resolve_regex_term_rec(p, out_exp, use_nf, visiting_reglan, depth + 1);
         if (np != p) changed = true;
         new_params.push_back(np);
     }
@@ -1157,8 +1209,10 @@ Clause* RegExpSolver::check_concat_regex_conflicts(bool use_nf) {
 
             for (const auto& cm : cmems) {
                 if (cm.eff_rid == kInvalidRe || cm.eff_rid == kReAll) continue;
+                const bool already_red =
+                    state_.is_reduced_sat(cm.mem->term) || state_.is_reduced_global(cm.mem->term);
                 ReId inter = derive_.mk_inter(r_nf, cm.eff_rid);
-                if (derive_.is_empty(inter, 2048) == true) {
+                if (derive_.is_empty(inter, already_red ? 128 : 2048) == true) {
                     std::vector<Literal> conf = {cm.mem->lit};
                     conf.insert(conf.end(), cm.re_exp.begin(), cm.re_exp.end());
                     if (base_term && cm.mem->str_term != base_term) {
@@ -1210,6 +1264,99 @@ Clause* RegExpSolver::unfold_ground_eqc(
         state_.emit_lemma(all_exp, th.mk_eq(x_term, lit_t), /*is_split=*/false);
         for (const auto* m : to_mark) state_.mark_reduced_sat(m->term);
         return state_.has_conflict() ? state_.take_conflict() : nullptr;
+    }
+
+    // Structural Concat unfolding (cvc5 RE_UNFOLD_POS_CONCAT):
+    // When r_all is a positive Concat containing Sigma*, a non-tail Star, a large Loop,
+    // or a multi-char literal (e.g. `.* ++ "<SCRIPT" ++ .*`, `(a|z)* ++ "b"`), decompose
+    // directly into `x = seg_0 ++ ... ++ seg_{k-1}` instead of 1-char self-loop peeling!
+    if (derive_.node(r_all).kind == ReKind::Concat) {
+        std::vector<ReId> spine;
+        ReId cur = r_all;
+        while (derive_.node(cur).kind == ReKind::Concat) {
+            spine.push_back(derive_.node(cur).a);
+            cur = derive_.node(cur).b;
+        }
+        spine.push_back(cur);
+
+        struct Seg {
+            bool is_lit = false;
+            UString lit;
+            ReId re = kInvalidRe;
+        };
+        std::vector<Seg> segs;
+        UString pending_lit;
+        auto flush_lit = [&]() {
+            if (!pending_lit.empty()) {
+                segs.push_back({true, std::move(pending_lit), kInvalidRe});
+                pending_lit = UString{};
+            }
+        };
+        for (ReId f : spine) {
+            const ReNode& fnd = derive_.node(f);
+            if (f == kReEps) continue;
+            if (fnd.kind == ReKind::CharClass && fnd.chars.is_singleton()) {
+                pending_lit.push_back(*fnd.chars.min_char());
+            } else {
+                flush_lit();
+                segs.push_back({false, {}, f});
+            }
+        }
+        flush_lit();
+
+        bool worth_concat_unfold = false;
+        bool has_large_loop = false;
+        if (segs.size() >= 2) {
+            for (size_t i = 0; i < segs.size(); ++i) {
+                if (segs[i].is_lit) {
+                    if (segs[i].lit.size() >= 2) { worth_concat_unfold = true; }
+                } else {
+                    const ReNode& snd = derive_.node(segs[i].re);
+                    if (snd.kind == ReKind::Loop && snd.hi > 4) {
+                        worth_concat_unfold = true;
+                        has_large_loop = true;
+                    } else if (segs[i].re == kReAll ||
+                               (snd.kind == ReKind::Star && i + 1 < segs.size())) {
+                        worth_concat_unfold = true;
+                    }
+                }
+            }
+        }
+
+        // Guard: on tiny length-bounded EQCs (e.g. len(x) <= 16 with 4+ segments
+        // and indexof constraints), 1-char derivative unfolding avoids multi-Skolem Nielsen blowup.
+        if (worth_concat_unfold && !has_large_loop && segs.size() >= 4) {
+            LenBounds lb = state_.get_len_bounds(rep);
+            if (lb.has_ub && lb.ub <= BigInt(16)) {
+                worth_concat_unfold = false;
+            }
+        }
+
+        if (worth_concat_unfold) {
+            std::vector<Term*> cat_parts;
+            std::vector<Term*> conjs;
+            cat_parts.reserve(segs.size());
+            conjs.reserve(segs.size() + 1);
+            Term* r_id_t = state_.mk_int(static_cast<int64_t>(r_all));
+            for (size_t i = 0; i < segs.size(); ++i) {
+                if (segs[i].is_lit) {
+                    cat_parts.push_back(state_.mk_string_const_utf8(to_utf8(segs[i].lit)));
+                } else {
+                    Term* key[3] = {x_term, r_id_t, state_.mk_int(static_cast<int64_t>(i))};
+                    Term* sk = state_.get_or_create_skolem("re_gcat", key, state_.string_sort());
+                    state_.register_skolem_parent(sk, rep);
+                    cat_parts.push_back(sk);
+                    if (segs[i].re != kReAll) {
+                        conjs.push_back(state_.mk_in_re(sk, derive_.to_term(segs[i].re, th)));
+                    }
+                }
+            }
+            conjs.insert(conjs.begin(), th.mk_eq(x_term, state_.mk_concat(cat_parts)));
+            Term* concl = conjs.size() == 1 ? conjs[0] : th.mk_and(conjs);
+            state_.emit_lemma(all_exp, concl, /*is_split=*/true);
+            for (const auto* m : to_mark) state_.mark_reduced_sat(m->term);
+            return state_.has_conflict() ? state_.take_conflict() : nullptr;
+        }
     }
 
     ReTransitionListPtr trs = derive_.transitions_shared(r_all);
@@ -1691,9 +1838,18 @@ Clause* RegExpSolver::check_memberships() {
         }
     }
 
+    std::unordered_map<CCTerm*, std::vector<CCTerm*>> diseq_peers;
     for (const auto& de : state_.active_string_diseqs()) {
         if (de.a) has_active_diseq.insert(de.a->rep());
         if (de.b) has_active_diseq.insert(de.b->rep());
+        if (de.a && de.b && de.a->rep() != de.b->rep()) {
+            CCTerm* ra = de.a->rep();
+            CCTerm* rb = de.b->rep();
+            auto& pa = diseq_peers[ra];
+            if (std::find(pa.begin(), pa.end(), rb) == pa.end()) pa.push_back(rb);
+            auto& pb = diseq_peers[rb];
+            if (std::find(pb.begin(), pb.end(), ra) == pb.end()) pb.push_back(ra);
+        }
     }
 
     for (CCAppTerm* ext : state_.extf_terms()) {
@@ -1734,6 +1890,20 @@ Clause* RegExpSolver::check_memberships() {
             }
         }
         // Verify no ancestor concat EQC imposes additional value constraints that could collide.
+        auto has_colliding_diseq = [&](CCTerm* eqc) -> bool {
+            auto it = diseq_peers.find(eqc);
+            if (it == diseq_peers.end() || it->second.empty()) return false;
+            BigInt my_len;
+            const bool have_my_len = state_.get_len_model_value(eqc, my_len);
+            for (CCTerm* peer : it->second) {
+                BigInt plen;
+                if (have_my_len && state_.get_len_model_value(peer, plen) && plen != my_len) {
+                    continue; // Different model lengths cannot collide (e.g. p != "" when len(p) > 0)!
+                }
+                return true;
+            }
+            return false;
+        };
         auto pit = concat_parents.find(rep);
         if (pit != concat_parents.end()) {
             std::unordered_set<CCTerm*> visited;
@@ -1749,7 +1919,8 @@ Clause* RegExpSolver::check_memberships() {
                 if (pinfo->const_term || pinfo->inferred_const ||
                     pinfo->concat_terms.size() > 1 ||
                     !pinfo->memberships.empty() || pinfo->code_term ||
-                    has_active_diseq.count(p) || has_external_parent.count(p) ||
+                    (pinfo->length_term && !info->length_term) ||
+                    has_colliding_diseq(p) || has_external_parent.count(p) ||
                     in_sym_regex.count(p) || in_unreduced_extf.count(p)) {
                     return false;
                 }
@@ -1767,6 +1938,7 @@ Clause* RegExpSolver::check_memberships() {
     struct PendingGroundEqc {
         CCTerm* rep = nullptr;
         uint32_t depth = 0;
+        bool is_composite = false;
         ReId r_all = kReAll;
         std::vector<Literal> all_exp;
         std::vector<const ActiveMembership*> unreduced;
@@ -1835,11 +2007,31 @@ Clause* RegExpSolver::check_memberships() {
 
         // Check leaf witness shortcut & model-length feasibility (only when no symbolic regexes on same EQC).
         const bool safe_leaf = !has_any_unreduced_sym && is_safe_witness_leaf(rep);
+        const auto dp_it = diseq_peers.find(rep);
+        const size_t total_diseq_peers = (dp_it != diseq_peers.end()) ? dp_it->second.size() : 0u;
+        const uint64_t need_for_leaf = has_external_parent.count(rep)
+            ? static_cast<uint64_t>(total_string_eqcs)
+            : static_cast<uint64_t>(1u + total_diseq_peers);
         BigInt model_len;
         if (state_.get_len_model_value(rep, model_len)) {
+            // Only disequal peers that could also have length `model_len` can collide!
+            uint64_t need_at_L = static_cast<uint64_t>(total_string_eqcs);
+            if (!has_external_parent.count(rep)) {
+                size_t same_len_peers = 0;
+                if (dp_it != diseq_peers.end()) {
+                    for (CCTerm* peer : dp_it->second) {
+                        BigInt plen;
+                        if (state_.get_len_model_value(peer, plen) && plen != model_len) {
+                            continue; // Different model lengths cannot collide!
+                        }
+                        ++same_len_peers;
+                    }
+                }
+                need_at_L = static_cast<uint64_t>(1u + same_len_peers);
+            }
             if (model_len >= BigInt(0) && model_len <= BigInt(2048)) {
                 const size_t L = static_cast<size_t>(model_len.to_u64());
-                const uint64_t need_cap = std::max<uint64_t>(total_string_eqcs, 5u);
+                const uint64_t need_cap = std::max<uint64_t>(need_at_L, 5u);
                 auto cnt = derive_.count_strings_of_len(r_all, L, need_cap, 4096);
                 if (cnt.has_value()) {
                     LenBounds bounds = state_.get_len_bounds(rep);
@@ -1857,8 +2049,8 @@ Clause* RegExpSolver::check_memberships() {
                         if (state_.has_conflict()) return state_.take_conflict();
                         if (emitted) continue;
                     }
-                    if (safe_leaf && *cnt >= total_string_eqcs) {
-                        // Guaranteed length-compatible witness avoiding ALL other EQCs!
+                    if (safe_leaf && *cnt >= need_at_L) {
+                        // Guaranteed length-compatible witness avoiding all colliding EQCs!
                         // Skip unnecessary star-unrolling!
                         continue;
                     }
@@ -1881,29 +2073,58 @@ Clause* RegExpSolver::check_memberships() {
                         }
                     }
                 }
+            } else if (safe_leaf && model_len > BigInt(2048) && model_len <= BigInt(500000)) {
+                // Huge model length on a safe leaf (e.g. re.loop 10000): verify witness directly!
+                const size_t L = static_cast<size_t>(model_len.to_u64());
+                static const std::unordered_set<UString> kEmptyForb;
+                if (need_at_L == 1 && derive_.find_witness(r_all, L, kEmptyForb, 2048).found()) {
+                    continue;
+                }
             }
         } else if (safe_leaf) {
             // No length term registered for `rep`: StringModelBuilder is free to pick any length.
-            const LengthAbsInfo& linfo = len_abs_.analyze(r_all);
             bool enough = false;
-            if (linfo.complete && !linfo.is_empty && !linfo.is_finite) {
-                enough = true; // Infinite language has > total_string_eqcs distinct strings!
-            } else {
-                uint64_t total_cnt = 0;
-                for (size_t l = 0; l <= 16 && total_cnt < total_string_eqcs; ++l) {
-                    auto c = derive_.count_strings_of_len(r_all, l, total_string_eqcs, 2048);
-                    if (!c.has_value()) break;
-                    total_cnt += *c;
+            if (need_for_leaf == 1) {
+                // Zero disequalities, zero external parents, unconstrained length:
+                // any witness in L(r_all) is valid!
+                auto emp = derive_.is_empty(r_all, 4096);
+                if (emp == false) {
+                    enough = true;
                 }
-                enough = (total_cnt >= total_string_eqcs);
+            }
+            if (!enough) {
+                const LengthAbsInfo& linfo = len_abs_.analyze(r_all);
+                if (linfo.complete && !linfo.is_empty && !linfo.is_finite) {
+                    enough = true;
+                } else {
+                    uint64_t total_cnt = 0;
+                    for (size_t l = 0; l <= 16 && total_cnt < need_for_leaf; ++l) {
+                        auto c = derive_.count_strings_of_len(r_all, l, need_for_leaf, 2048);
+                        if (!c.has_value()) break;
+                        total_cnt += *c;
+                    }
+                    enough = (total_cnt >= need_for_leaf);
+                }
             }
             if (enough) {
-                continue; // Guaranteed witness avoiding all other EQCs without unfolding!
+                continue; // Guaranteed witness avoiding conflicting EQCs without unfolding!
             }
         }
 
+        uint32_t eff_depth = state_.skolem_depth(rep);
+        bool is_comp = !info->concat_terms.empty();
+        if (const NormalForm* nf = state_.get_normal_form(rep)) {
+            if (nf->components.size() >= 2) {
+                is_comp = true;
+                for (Term* comp : nf->components) {
+                    if (CCTerm* cc = state_.cc().get_cc_term(comp)) {
+                        eff_depth = std::max(eff_depth, state_.skolem_depth(cc->rep()));
+                    }
+                }
+            }
+        }
         pending_ground.push_back({
-            rep, state_.skolem_depth(rep), r_all,
+            rep, eff_depth, is_comp, r_all,
             std::move(all_ground_exp), std::move(unreduced_ground)
         });
     }
@@ -1912,11 +2133,13 @@ Clause* RegExpSolver::check_memberships() {
         return nullptr;
     }
 
-    // 4. Depth-fair symbolic unfolding: prioritize lowest skolem_depth first.
+    // 4. Depth-fair symbolic unfolding: prioritize lowest effective skolem_depth, then leaf EQCs
+    //    before composite concat EQCs (avoids unfolding `tl ++ "ba"` before leaf `tl`).
     if (!pending_ground.empty()) {
         std::sort(pending_ground.begin(), pending_ground.end(),
                   [](const PendingGroundEqc& a, const PendingGroundEqc& b) {
                       if (a.depth != b.depth) return a.depth < b.depth;
+                      if (a.is_composite != b.is_composite) return !a.is_composite;
                       return a.rep->id() < b.rep->id();
                   });
 

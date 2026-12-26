@@ -108,13 +108,40 @@ bool StringRewriter::extract_int_const(const Term* t, BigInt& out) {
     }
     if (t->is_application()) {
         const auto* app = t->as_app();
-        if (app->function()->is_intern() && app->function()->name() == smtlib::MINUS &&
-            app->num_params() == 1) {
+        if (!app->function()->is_intern()) return false;
+        std::string_view fn = app->function()->name();
+        const auto params = app->parameters();
+        if (fn == smtlib::MINUS && params.size() == 1) {
             BigInt inner;
-            if (extract_int_const(app->param(0), inner)) {
+            if (extract_int_const(params[0], inner)) {
                 out = -inner;
                 return true;
             }
+        } else if (fn == smtlib::MINUS && params.size() >= 2) {
+            BigInt acc, cur;
+            if (!extract_int_const(params[0], acc)) return false;
+            for (size_t i = 1; i < params.size(); ++i) {
+                if (!extract_int_const(params[i], cur)) return false;
+                acc -= cur;
+            }
+            out = std::move(acc);
+            return true;
+        } else if (fn == smtlib::PLUS && params.size() >= 2) {
+            BigInt acc(0), cur;
+            for (Term* p : params) {
+                if (!extract_int_const(p, cur)) return false;
+                acc += cur;
+            }
+            out = std::move(acc);
+            return true;
+        } else if (fn == smtlib::MUL && params.size() >= 2) {
+            BigInt acc(1), cur;
+            for (Term* p : params) {
+                if (!extract_int_const(p, cur)) return false;
+                acc *= cur;
+            }
+            out = std::move(acc);
+            return true;
         }
     }
     return false;
@@ -858,31 +885,97 @@ Term* StringRewriter::rewrite_app_head(ApplicationTerm* app) {
         return th_.mk_not(params[0]);
     }
     if (op == smtlib::AND && params.size() >= 2) {
+        bool need_fold = false;
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> pos_seen;
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> neg_seen;
         for (Term* p : params) {
-            if (p == th_.true_term() || p == th_.false_term()) {
-                return th_.mk_and(params);
+            if (p == th_.false_term()) return th_.false_term();
+            if (p == th_.true_term()) { need_fold = true; continue; }
+            if (p->is_application() && p->as_app()->function()->is_intern() &&
+                p->as_app()->function()->name() == smtlib::NOT &&
+                p->as_app()->num_params() == 1) {
+                Term* inner = p->as_app()->param(0);
+                if (pos_seen.count(inner)) return th_.false_term();
+                if (!neg_seen.insert(inner).second) need_fold = true;
+            } else {
+                if (neg_seen.count(p)) return th_.false_term();
+                if (!pos_seen.insert(p).second) need_fold = true;
             }
+        }
+        if (need_fold) {
+            std::vector<Term*> kept;
+            kept.reserve(params.size());
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> emitted;
+            for (Term* p : params) {
+                if (p == th_.true_term()) continue;
+                if (emitted.insert(p).second) kept.push_back(p);
+            }
+            if (kept.empty()) return th_.true_term();
+            if (kept.size() == 1) return kept[0];
+            return th_.mk_and(kept);
         }
         return app;
     }
     if (op == smtlib::OR && params.size() >= 2) {
+        bool need_fold = false;
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> pos_seen;
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> neg_seen;
         for (Term* p : params) {
-            if (p == th_.true_term() || p == th_.false_term()) {
-                return th_.mk_or(params);
+            if (p == th_.true_term()) return th_.true_term();
+            if (p == th_.false_term()) { need_fold = true; continue; }
+            if (p->is_application() && p->as_app()->function()->is_intern() &&
+                p->as_app()->function()->name() == smtlib::NOT &&
+                p->as_app()->num_params() == 1) {
+                Term* inner = p->as_app()->param(0);
+                if (pos_seen.count(inner)) return th_.true_term();
+                if (!neg_seen.insert(inner).second) need_fold = true;
+            } else {
+                if (neg_seen.count(p)) return th_.true_term();
+                if (!pos_seen.insert(p).second) need_fold = true;
             }
+        }
+        if (need_fold) {
+            std::vector<Term*> kept;
+            kept.reserve(params.size());
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> emitted;
+            for (Term* p : params) {
+                if (p == th_.false_term()) continue;
+                if (emitted.insert(p).second) kept.push_back(p);
+            }
+            if (kept.empty()) return th_.false_term();
+            if (kept.size() == 1) return kept[0];
+            return th_.mk_or(kept);
         }
         return app;
     }
     if (op == smtlib::ITE && params.size() == 3) {
-        if (params[0] == th_.true_term()) return params[1];
-        if (params[0] == th_.false_term()) return params[2];
-        if (params[1] == params[2]) return params[1];
+        Term* cond = params[0];
+        Term* tbr = params[1];
+        Term* fbr = params[2];
+        if (cond == th_.true_term()) return tbr;
+        if (cond == th_.false_term()) return fbr;
+        if (tbr == fbr) return tbr;
+        if (tbr->sort()->is_bool_sort()) {
+            if (tbr == th_.true_term() && fbr == th_.false_term()) return cond;
+            if (tbr == th_.false_term() && fbr == th_.true_term()) return th_.mk_not(cond);
+            if (tbr == th_.true_term()) return th_.mk_or(cond, fbr);
+            if (tbr == th_.false_term()) return th_.mk_and(th_.mk_not(cond), fbr);
+            if (fbr == th_.true_term()) return th_.mk_or(th_.mk_not(cond), tbr);
+            if (fbr == th_.false_term()) return th_.mk_and(cond, tbr);
+        }
         return app;
     }
 
     // Equality & arithmetic comparisons involving string ops
     if (op == smtlib::EQUALS && params.size() == 2) {
         if (params[0] == params[1]) return th_.true_term();
+        if (params[0]->sort()->is_bool_sort() && params[1]->sort()->is_bool_sort()) {
+            if (params[0] == th_.true_term()) return params[1];
+            if (params[1] == th_.true_term()) return params[0];
+            if (params[0] == th_.false_term()) return th_.mk_not(params[1]);
+            if (params[1] == th_.false_term()) return th_.mk_not(params[0]);
+            return app;
+        }
         if (params[0]->sort()->is_string_sort() && params[1]->sort()->is_string_sort()) {
             return rewrite_str_eq(params[0], params[1]);
         }
@@ -895,6 +988,138 @@ Term* StringRewriter::rewrite_app_head(ApplicationTerm* app) {
         params.size() == 2 &&
         params[0]->sort()->is_int_sort() && params[1]->sort()->is_int_sort()) {
         return rewrite_arith_cmp(op, params[0], params[1]);
+    }
+    if (op == smtlib::MINUS && params.size() == 2 &&
+        params[0]->sort()->is_int_sort() && params[1]->sort()->is_int_sort()) {
+        if (params[0] == params[1]) return mk_int(0);
+        BigInt v1;
+        if (extract_int_const(params[1], v1) && v1.is_zero()) {
+            return params[0];
+        }
+        BigInt v0;
+        if (extract_int_const(params[0], v0) && extract_int_const(params[1], v1)) {
+            return mk_int(v0 - v1);
+        }
+        // Affine cancellation for (- A B): e.g. (- (+ len(a) len(b) 1) (+ len(a) 1)) -> len(b).
+        BigInt csum(0);
+        std::unordered_map<Term*, int64_t, TermPtrHash, TermPtrEq> coeffs;
+        size_t pos_orig = 0, neg_orig = 0;
+        auto collect_lin = [&](auto&& self, Term* x, int64_t sign, uint32_t d) -> void {
+            if (!x) return;
+            if (d > 32) {
+                coeffs[x] += sign;
+                if (sign > 0) ++pos_orig;
+                else ++neg_orig;
+                return;
+            }
+            BigInt cv;
+            if (extract_int_const(x, cv)) {
+                csum = (sign > 0) ? (csum + cv) : (csum - cv);
+                return;
+            }
+            if (x->is_application() && x->as_app()->function()->is_intern() &&
+                x->as_app()->num_params() >= 1 &&
+                x->as_app()->param(0)->sort()->is_int_sort()) {
+                std::string_view fn = x->as_app()->function()->name();
+                if (fn == smtlib::PLUS && x->as_app()->num_params() >= 2) {
+                    for (Term* ch : x->as_app()->parameters()) self(self, ch, sign, d + 1);
+                    return;
+                }
+                if (fn == smtlib::MINUS && x->as_app()->num_params() == 1) {
+                    self(self, x->as_app()->param(0), -sign, d + 1);
+                    return;
+                }
+                if (fn == smtlib::MINUS && x->as_app()->num_params() >= 2) {
+                    self(self, x->as_app()->param(0), sign, d + 1);
+                    for (uint32_t i = 1; i < x->as_app()->num_params(); ++i) {
+                        self(self, x->as_app()->param(i), -sign, d + 1);
+                    }
+                    return;
+                }
+            }
+            coeffs[x] += sign;
+            if (sign > 0) ++pos_orig;
+            else ++neg_orig;
+        };
+        collect_lin(collect_lin, params[0], +1, 0);
+        collect_lin(collect_lin, params[1], -1, 0);
+        std::vector<Term*> pos_terms, neg_terms;
+        size_t rem_nonconst = 0;
+        for (const auto& [tm, cf] : coeffs) {
+            if (cf > 0) {
+                for (int64_t k = 0; k < cf; ++k) pos_terms.push_back(tm);
+                rem_nonconst += static_cast<size_t>(cf);
+            } else if (cf < 0) {
+                for (int64_t k = 0; k < -cf; ++k) neg_terms.push_back(tm);
+                rem_nonconst += static_cast<size_t>(-cf);
+            }
+        }
+        if (rem_nonconst == 0) {
+            return mk_int(csum);
+        }
+        if (rem_nonconst < pos_orig + neg_orig) {
+            auto cmp_id = [](const Term* a, const Term* b) { return a->id() < b->id(); };
+            std::sort(pos_terms.begin(), pos_terms.end(), cmp_id);
+            std::sort(neg_terms.begin(), neg_terms.end(), cmp_id);
+            if (neg_terms.empty()) {
+                if (!csum.is_zero()) pos_terms.push_back(mk_int(csum));
+                return mk_int_add(pos_terms);
+            }
+            if (pos_terms.empty() && csum.is_zero()) {
+                Term* p[1] = {mk_int_add(neg_terms)};
+                return th_.term(smtlib::MINUS, p);
+            }
+            if (csum > BigInt(0)) pos_terms.push_back(mk_int(csum));
+            else if (csum < BigInt(0)) neg_terms.push_back(mk_int(-csum));
+            Term* p[2] = {mk_int_add(pos_terms), mk_int_add(neg_terms)};
+            return th_.term(smtlib::MINUS, p);
+        }
+        return app;
+    }
+    if (op == smtlib::PLUS && params.size() >= 2 && params[0]->sort()->is_int_sort()) {
+        // Canonicalize integer `+`: flatten nested `+`, combine all constants, sort non-constant
+        // summands by Term::id(), and place any non-zero constant last. Eliminates 2^depth
+        // DAG duplication from commuted summands like (+ 1 (str.indexof ...)) vs (+ (str.indexof ...) 1).
+        BigInt csum(0), v;
+        std::vector<Term*> non_const;
+        non_const.reserve(params.size());
+        bool flattened = false;
+        size_t const_cnt = 0;
+        std::vector<Term*> work(params.rbegin(), params.rend());
+        while (!work.empty()) {
+            Term* p = work.back();
+            work.pop_back();
+            if (extract_int_const(p, v)) {
+                csum += v;
+                ++const_cnt;
+            } else if (p->is_application() && p->as_app()->function()->is_intern() &&
+                       p->as_app()->function()->name() == smtlib::PLUS &&
+                       p->as_app()->num_params() >= 2 &&
+                       p->as_app()->param(0)->sort()->is_int_sort()) {
+                flattened = true;
+                auto sub = p->as_app()->parameters();
+                for (size_t i = sub.size(); i-- > 0;) work.push_back(sub[i]);
+            } else {
+                non_const.push_back(p);
+            }
+        }
+        if (non_const.empty()) return mk_int(csum);
+        std::sort(non_const.begin(), non_const.end(), [](const Term* a, const Term* b) {
+            return a->id() < b->id();
+        });
+        if (!csum.is_zero()) {
+            non_const.push_back(mk_int(csum));
+        }
+        bool changed = flattened || (non_const.size() != params.size()) || (const_cnt >= 2);
+        if (!changed) {
+            for (size_t i = 0; i < params.size(); ++i) {
+                if (non_const[i] != params[i]) { changed = true; break; }
+            }
+        }
+        if (changed) {
+            return mk_int_add(non_const);
+        }
+        return app;
     }
 
     // Regex operators
@@ -1165,6 +1390,20 @@ Term* StringRewriter::rewrite_int_eq(Term* lhs, Term* rhs) {
     auto try_oriented = [&](Term* a, Term* b) -> Term* {
         BigInt val;
         if (!extract_int_const(b, val)) return nullptr;
+        // Fold (= (ite c k1 k2) k) when k1, k2, k are integer constants (huge win on PyEx/Leetcode).
+        if (a->is_application() && a->as_app()->function()->is_intern() &&
+            a->as_app()->function()->name() == smtlib::ITE && a->as_app()->num_params() == 3) {
+            BigInt k1, k2;
+            if (extract_int_const(a->as_app()->param(1), k1) &&
+                extract_int_const(a->as_app()->param(2), k2)) {
+                const bool m1 = (k1 == val);
+                const bool m2 = (k2 == val);
+                if (m1 && m2) return th_.true_term();
+                if (m1 && !m2) return a->as_app()->param(0);
+                if (!m1 && m2) return th_.mk_not(a->as_app()->param(0));
+                return th_.false_term();
+            }
+        }
         Term* s = nullptr;
         Term* sub = nullptr;
         if (is_indexof_zero(a, s, sub) && val == BigInt(-1)) {
@@ -1178,6 +1417,10 @@ Term* StringRewriter::rewrite_int_eq(Term* lhs, Term* rhs) {
             if (op == smtlib::STR_LEN) {
                 if (val.is_negative()) return th_.false_term();
                 if (val.is_zero()) return th_.mk_eq(arg, mk_empty_string());
+                if (val >= BigInt(2) && arg->is_application() && arg->as_app()->function()->is_intern() &&
+                    arg->as_app()->function()->name() == smtlib::STR_AT) {
+                    return th_.false_term();
+                }
             } else if (op == smtlib::STR_TO_CODE) {
                 if (val < BigInt(-1) || val > BigInt(static_cast<uint64_t>(kMaxCodePoint))) {
                     return th_.false_term();
@@ -1216,6 +1459,17 @@ Term* StringRewriter::rewrite_int_eq(Term* lhs, Term* rhs) {
 }
 
 Term* StringRewriter::rewrite_arith_cmp(std::string_view op, Term* lhs, Term* rhs) {
+    // Constant-constant integer comparison folding (cleans up trivial (<= 0 0) / (>= 0 0) guards).
+    BigInt cl, cr;
+    if (extract_int_const(lhs, cl) && extract_int_const(rhs, cr)) {
+        bool ok = false;
+        if (op == smtlib::LT) ok = (cl < cr);
+        else if (op == smtlib::LEQ) ok = (cl <= cr);
+        else if (op == smtlib::GT) ok = (cl > cr);
+        else if (op == smtlib::GEQ) ok = (cl >= cr);
+        return ok ? th_.true_term() : th_.false_term();
+    }
+
     // (>= (str.indexof s t 0) 0) <=> (str.contains s t)
     // (<  (str.indexof s t 0) 0) <=> (not (str.contains s t))
     // (<= 0 (str.indexof s t 0)) <=> (str.contains s t)
@@ -1248,28 +1502,51 @@ Term* StringRewriter::rewrite_arith_cmp(std::string_view op, Term* lhs, Term* rh
         return x->is_application() && x->as_app()->function()->is_intern() &&
                x->as_app()->function()->name() == smtlib::STR_LEN && x->as_app()->num_params() == 1;
     };
+    auto is_str_at = [](const Term* x) {
+        return x && x->is_application() && x->as_app()->function()->is_intern() &&
+               x->as_app()->function()->name() == smtlib::STR_AT;
+    };
     if (is_len(lhs) && extract_int_const(rhs, c)) {
+        Term* sarg = lhs->as_app()->param(0);
         if (op == smtlib::GEQ && c <= BigInt(0)) return th_.true_term();
         if (op == smtlib::GT && c < BigInt(0)) return th_.true_term();
         if (op == smtlib::LT && c <= BigInt(0)) return th_.false_term();
         if (op == smtlib::LEQ && c < BigInt(0)) return th_.false_term();
+        if (is_str_at(sarg)) {
+            // 0 <= len(str.at(s, i)) <= 1 always holds!
+            if ((op == smtlib::GT && c >= BigInt(1)) || (op == smtlib::GEQ && c >= BigInt(2))) {
+                return th_.false_term();
+            }
+            if ((op == smtlib::LEQ && c >= BigInt(1)) || (op == smtlib::LT && c >= BigInt(2))) {
+                return th_.true_term();
+            }
+        }
         if (op == smtlib::LEQ && c.is_zero()) {
-            return th_.mk_eq(lhs->as_app()->param(0), mk_empty_string());
+            return th_.mk_eq(sarg, mk_empty_string());
         }
         if (op == smtlib::GT && c.is_zero()) {
-            return th_.mk_not(th_.mk_eq(lhs->as_app()->param(0), mk_empty_string()));
+            return th_.mk_not(th_.mk_eq(sarg, mk_empty_string()));
         }
     }
     if (is_len(rhs) && extract_int_const(lhs, c)) {
+        Term* sarg = rhs->as_app()->param(0);
         if (op == smtlib::LEQ && c <= BigInt(0)) return th_.true_term();
         if (op == smtlib::LT && c < BigInt(0)) return th_.true_term();
         if (op == smtlib::GT && c <= BigInt(0)) return th_.false_term();
         if (op == smtlib::GEQ && c < BigInt(0)) return th_.false_term();
+        if (is_str_at(sarg)) {
+            if ((op == smtlib::LT && c >= BigInt(1)) || (op == smtlib::LEQ && c >= BigInt(2))) {
+                return th_.false_term();
+            }
+            if ((op == smtlib::GEQ && c >= BigInt(1)) || (op == smtlib::GT && c >= BigInt(2))) {
+                return th_.true_term();
+            }
+        }
         if (op == smtlib::GEQ && c.is_zero()) {
-            return th_.mk_eq(rhs->as_app()->param(0), mk_empty_string());
+            return th_.mk_eq(sarg, mk_empty_string());
         }
         if (op == smtlib::LT && c.is_zero()) {
-            return th_.mk_not(th_.mk_eq(rhs->as_app()->param(0), mk_empty_string()));
+            return th_.mk_not(th_.mk_eq(sarg, mk_empty_string()));
         }
     }
 
@@ -1555,6 +1832,32 @@ Term* StringRewriter::rewrite_at(Term* s, Term* idx) {
     }
 
     if (has_idx && iv.fits_u64()) {
+        // str.at(str.substr(s0, i0, n0), iv) -> str.at(s0, i0 + iv) when i0 >= 0 and (iv < n0 or n0 == len(s0) - i0)
+        if (s->is_application() && s->as_app()->function()->is_intern() &&
+            s->as_app()->function()->name() == smtlib::STR_SUBSTR &&
+            s->as_app()->num_params() == 3) {
+            Term* s0 = s->as_app()->param(0);
+            Term* i0_t = s->as_app()->param(1);
+            Term* n0_t = s->as_app()->param(2);
+            BigInt i0, n0;
+            if (extract_int_const(i0_t, i0) && !i0.is_negative()) {
+                if (extract_int_const(n0_t, n0) && !n0.is_negative()) {
+                    if (iv >= n0) return mk_empty_string();
+                    Term* args[2] = {s0, mk_int(i0 + iv)};
+                    return th_.term(smtlib::STR_AT, args);
+                }
+                if (n0_t->is_application() && n0_t->as_app()->function()->is_intern() &&
+                    n0_t->as_app()->function()->name() == smtlib::MINUS &&
+                    n0_t->as_app()->num_params() == 2 &&
+                    is_len_of(n0_t->as_app()->param(0), s0)) {
+                    BigInt sub_c;
+                    if (extract_int_const(n0_t->as_app()->param(1), sub_c) && sub_c == i0) {
+                        Term* args[2] = {s0, mk_int(i0 + iv)};
+                        return th_.term(smtlib::STR_AT, args);
+                    }
+                }
+            }
+        }
         std::vector<Term*> comps;
         flatten_concat(s, comps);
         uint64_t pos = iv.to_u64();
@@ -1604,15 +1907,111 @@ Term* StringRewriter::rewrite_substr(Term* s, Term* idx, Term* len) {
     // str.substr(s, 0, len(s)) -> s
     if (has_i && iv.is_zero() && is_len_of(len, s)) return s;
 
-    // str.substr(str.substr(s0, i0, n0), 0, n) -> str.substr(s0, i0, n) when 0 <= n <= n0
-    if (has_i && iv.is_zero() && has_l && s->is_application() &&
+    // Nested str.substr composition:
+    //   1) str.substr(str.substr(s0, i0, n0), i1, n1) with const i0,i1,n0,n1 >= 0
+    //      -> "" if i1 >= n0 else str.substr(s0, i0 + i1, min(n1, n0 - i1))
+    //   2) str.substr(str.substr(s0, i0, (- (str.len s0) i0)), i1, len) with const i0, i1 >= 0
+    //      -> str.substr(s0, i0 + i1, len)
+    if (has_i && !iv.is_negative() && s->is_application() &&
         s->as_app()->function()->is_intern() &&
         s->as_app()->function()->name() == smtlib::STR_SUBSTR &&
         s->as_app()->num_params() == 3) {
-        BigInt n0;
-        if (extract_int_const(s->as_app()->param(2), n0) && lv <= n0) {
-            Term* args[3] = {s->as_app()->param(0), s->as_app()->param(1), len};
+        Term* s0 = s->as_app()->param(0);
+        Term* i0_t = s->as_app()->param(1);
+        Term* n0_t = s->as_app()->param(2);
+        BigInt i0, n0;
+        if (extract_int_const(i0_t, i0) && !i0.is_negative()) {
+            if (extract_int_const(n0_t, n0) && !n0.is_negative()) {
+                if (iv >= n0) return mk_empty_string();
+                if (has_l) {
+                    BigInt rem = n0 - iv;
+                    BigInt eff = (lv < rem) ? lv : rem;
+                    Term* args[3] = {s0, mk_int(i0 + iv), mk_int(eff)};
+                    return th_.term(smtlib::STR_SUBSTR, args);
+                }
+            } else if (n0_t->is_application() && n0_t->as_app()->function()->is_intern() &&
+                       n0_t->as_app()->function()->name() == smtlib::MINUS &&
+                       n0_t->as_app()->num_params() == 2 &&
+                       is_len_of(n0_t->as_app()->param(0), s0)) {
+                BigInt sub_c;
+                if (extract_int_const(n0_t->as_app()->param(1), sub_c) && sub_c == i0) {
+                    Term* args[3] = {s0, mk_int(i0 + iv), len};
+                    return th_.term(smtlib::STR_SUBSTR, args);
+                }
+            }
+        }
+        // Keep symbolic i0 == 0, iv == 0, lv <= n0 shortcut too
+        if (iv.is_zero() && has_l && extract_int_const(n0_t, n0) && lv <= n0) {
+            Term* args[3] = {s0, i0_t, len};
             return th_.term(smtlib::STR_SUBSTR, args);
+        }
+    }
+
+    // Symbolic prefix-length matching over flattened concat components of `s`:
+    //   - str.substr(a_0 ++ ... ++ a_{m-1} ++ rest, 0, len(a_0)+...+len(a_{m-1})) -> a_0 ++ ... ++ a_{m-1}
+    //   - str.substr(a_0 ++ ... ++ a_{m-1} ++ rest, len(a_0)+...+len(a_{m-1}), n) -> str.substr(rest, 0, n)
+    {
+        std::vector<Term*> comps;
+        flatten_concat(s, comps);
+        if (comps.size() >= 2) {
+            auto match_prefix_len_sum = [&](Term* expr, size_t& out_m) -> bool {
+                BigInt target_c(0);
+                std::unordered_map<Term*, int64_t, TermPtrHash, TermPtrEq> target_vars;
+                auto parse_len_sum = [&](auto&& self, Term* e, uint32_t d) -> bool {
+                    if (!e || d > 12) return false;
+                    BigInt cv;
+                    if (extract_int_const(e, cv)) {
+                        target_c += cv;
+                        return true;
+                    }
+                    if (!e->is_application() || !e->as_app()->function()->is_intern()) return false;
+                    std::string_view fn = e->as_app()->function()->name();
+                    if (fn == smtlib::STR_LEN && e->as_app()->num_params() == 1) {
+                        ++target_vars[e->as_app()->param(0)];
+                        return true;
+                    }
+                    if (fn == smtlib::PLUS && e->as_app()->num_params() >= 2) {
+                        for (Term* ch : e->as_app()->parameters()) {
+                            if (!self(self, ch, d + 1)) return false;
+                        }
+                        return true;
+                    }
+                    return false;
+                };
+                if (!parse_len_sum(parse_len_sum, expr, 0) || target_c.is_negative()) return false;
+                if (target_vars.empty() && target_c.is_zero()) return false;
+
+                BigInt cur_c(0);
+                std::unordered_map<Term*, int64_t, TermPtrHash, TermPtrEq> cur_vars;
+                for (size_t m = 1; m <= comps.size(); ++m) {
+                    UString cu;
+                    if (extract_string_const(comps[m - 1], cu)) {
+                        cur_c += BigInt(static_cast<uint64_t>(cu.size()));
+                    } else {
+                        ++cur_vars[comps[m - 1]];
+                    }
+                    if (cur_c == target_c && cur_vars == target_vars) {
+                        out_m = m;
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            size_t m = 0;
+            if (has_i && iv.is_zero()) {
+                if (match_prefix_len_sum(len, m)) {
+                    std::vector<Term*> pref(comps.begin(), comps.begin() + static_cast<std::ptrdiff_t>(m));
+                    return mk_concat_norm(pref);
+                }
+            } else if (!has_i || !iv.is_zero()) {
+                if (match_prefix_len_sum(idx, m)) {
+                    if (m >= comps.size()) return mk_empty_string();
+                    std::vector<Term*> rest(comps.begin() + static_cast<std::ptrdiff_t>(m), comps.end());
+                    Term* args[3] = {mk_concat_norm(rest), mk_int(0), len};
+                    return th_.term(smtlib::STR_SUBSTR, args);
+                }
+            }
         }
     }
 
@@ -2120,6 +2519,13 @@ Term* StringRewriter::mk_re_concat_norm(std::vector<Term*> parts) {
         if (!out.empty()) {
             // Merge adjacent re.all
             if (is_re_all(out.back()) && is_re_all(x)) continue;
+            // Commute re.all ++ re.allchar -> re.allchar ++ re.all so alternating
+            // (.* . .* . .*) chains collapse to (. . .*).
+            if (is_re_all(out.back()) && is_re_allchar(x)) {
+                out.back() = x;
+                out.push_back(mk_re_all());
+                continue;
+            }
             // Merge adjacent identical re.*(R)
             if (out.back() == x && x->is_application() && x->as_app()->function()->is_intern() &&
                 x->as_app()->function()->name() == smtlib::RE_STAR) {

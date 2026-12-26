@@ -255,7 +255,13 @@ ReId SymbolicDerive::mk_concat_atom(ReId a, ReId b) {
     if (b == kReEps) return a;
     if (a == kReAll) {
         if (b == kReAll) return kReAll;
-        if (nodes_[b].kind == ReKind::Concat && nodes_[b].a == kReAll) return b;
+        if (b == kReAllChar) return mk_concat_atom(kReAllChar, kReAll);
+        if (nodes_[b].kind == ReKind::Concat) {
+            if (nodes_[b].a == kReAll) return b;
+            if (nodes_[b].a == kReAllChar) {
+                return mk_concat_atom(kReAllChar, mk_concat_atom(kReAll, nodes_[b].b));
+            }
+        }
     }
     if (nodes_[a].kind == ReKind::Star) {
         if (b == a) return a;
@@ -437,6 +443,9 @@ ReId SymbolicDerive::mk_inter(std::span<const ReId> parts) {
     std::vector<ReId> work(parts.rbegin(), parts.rend());
     CharSet merged_cc = CharSet::full();
     bool has_cc = false;
+    CharSet merged_star_cc = CharSet::full();
+    bool has_star_cc = false;
+    bool star_cc_empty = false;
 
     while (!work.empty()) {
         ReId r = work.back();
@@ -456,12 +465,50 @@ ReId SymbolicDerive::mk_inter(std::span<const ReId> parts) {
                 merged_cc = merged_cc.intersect(nd.chars);
             }
             if (merged_cc.empty()) return kReNone;
+        } else if (nd.kind == ReKind::Star && nd.a != kReAllChar &&
+                   nodes_[nd.a].kind == ReKind::CharClass) {
+            // A* \cap B* == (A \cap B)* (collapses N negative single-char contains in O(N)!)
+            if (!star_cc_empty) {
+                if (!has_star_cc) {
+                    merged_star_cc = nodes_[nd.a].chars;
+                    has_star_cc = true;
+                } else {
+                    merged_star_cc = merged_star_cc.intersect(nodes_[nd.a].chars);
+                }
+                if (merged_star_cc.empty()) {
+                    star_cc_empty = true;
+                }
+            }
         } else {
             flat.push_back(r);
         }
     }
 
+    if (star_cc_empty) {
+        if (has_cc) return kReNone;
+        flat.push_back(kReEps);
+    } else if (has_star_cc) {
+        if (has_cc) {
+            merged_cc = merged_cc.intersect(merged_star_cc);
+            if (merged_cc.empty()) return kReNone;
+        } else {
+            flat.push_back(mk_star(mk_char_class(merged_star_cc)));
+        }
+    }
     if (has_cc) {
+        // Exact simplification: CharClass(C) \cap ~CharClass(D) == CharClass(C \ D).
+        std::vector<ReId> kept;
+        kept.reserve(flat.size());
+        for (ReId r : flat) {
+            const ReNode& rnd = nodes_[r];
+            if (rnd.kind == ReKind::Comp && nodes_[rnd.a].kind == ReKind::CharClass) {
+                merged_cc = merged_cc.intersect(nodes_[rnd.a].chars.complement());
+                if (merged_cc.empty()) return kReNone;
+            } else {
+                kept.push_back(r);
+            }
+        }
+        flat.swap(kept);
         flat.push_back(mk_char_class(merged_cc));
     }
     if (flat.empty()) return kReAll;
@@ -490,7 +537,8 @@ ReId SymbolicDerive::mk_inter(std::span<const ReId> parts) {
     }
 
     // Filter redundant ~eps ONLY when some *other* conjunct is already non-nullable,
-    // and drop Star(x) when x is also present (x <= x*).
+    // drop Star(x) when x is also present (x <= x*), and absorb (.* ++ S) or (P ++ .*)
+    // when another conjunct ends with suffix S or starts with prefix P!
     std::vector<ReId> filtered;
     filtered.reserve(flat.size());
     for (ReId r : flat) {
@@ -502,6 +550,51 @@ ReId SymbolicDerive::mk_inter(std::span<const ReId> parts) {
             continue;
         }
         filtered.push_back(r);
+    }
+
+    if (filtered.size() >= 2 && filtered.size() <= 32) {
+        std::vector<std::vector<ReId>> spines(filtered.size());
+        for (size_t i = 0; i < filtered.size(); ++i) {
+            flatten_concat_spine(filtered[i], spines[i]);
+        }
+        std::vector<bool> drop(filtered.size(), false);
+        for (size_t i = 0; i < filtered.size(); ++i) {
+            const auto& si = spines[i];
+            if (si.size() < 2) continue;
+            // Case 1: si == [kReAll, s_1, ..., s_k] (i.e. .* ++ S) -> absorbed by any sj ending in [s_1, ..., s_k].
+            if (si.front() == kReAll) {
+                const size_t suff_len = si.size() - 1;
+                for (size_t j = 0; j < filtered.size(); ++j) {
+                    if (i == j || drop[j]) continue;
+                    const auto& sj = spines[j];
+                    if (sj.size() >= suff_len &&
+                        std::equal(si.begin() + 1, si.end(), sj.end() - static_cast<std::ptrdiff_t>(suff_len))) {
+                        drop[i] = true;
+                        break;
+                    }
+                }
+            }
+            if (drop[i]) continue;
+            // Case 2: si == [p_1, ..., p_k, kReAll] (i.e. P ++ .*) -> absorbed by any sj starting with [p_1, ..., p_k].
+            if (si.back() == kReAll) {
+                const size_t pref_len = si.size() - 1;
+                for (size_t j = 0; j < filtered.size(); ++j) {
+                    if (i == j || drop[j]) continue;
+                    const auto& sj = spines[j];
+                    if (sj.size() >= pref_len &&
+                        std::equal(si.begin(), si.end() - 1, sj.begin())) {
+                        drop[i] = true;
+                        break;
+                    }
+                }
+            }
+        }
+        std::vector<ReId> kept;
+        kept.reserve(filtered.size());
+        for (size_t i = 0; i < filtered.size(); ++i) {
+            if (!drop[i]) kept.push_back(filtered[i]);
+        }
+        filtered.swap(kept);
     }
 
     if (filtered.empty()) return kReAll;
@@ -527,6 +620,14 @@ ReId SymbolicDerive::mk_comp(ReId a) {
     if (a == kReAll) return kReNone;
     const ReNode& nd = nodes_[a];
     if (nd.kind == ReKind::Comp) return nd.a;
+    // Exact identity: ~(Sigma* C Sigma*) == (~C)* (turns ~str.contains(s, "c") into 1-state CharClass*!)
+    if (nd.kind == ReKind::Concat && nd.a == kReAll &&
+        nodes_[nd.b].kind == ReKind::Concat &&
+        nodes_[nodes_[nd.b].a].kind == ReKind::CharClass &&
+        nodes_[nd.b].b == kReAll) {
+        CharSet comp_cs = nodes_[nodes_[nd.b].a].chars.complement();
+        return mk_star(mk_char_class(comp_cs));
+    }
     // Push complement through Union/Inter (De Morgan NNF) so complemented leaves stay canonical.
     if (nd.kind == ReKind::Union) {
         std::vector<ReId> kids = nd.kids; // copy before interning may reallocate nodes_
@@ -1236,7 +1337,169 @@ ReId SymbolicDerive::derive_word(ReId r, const UString& w) {
     return cur;
 }
 
+bool SymbolicDerive::try_structural_match(const UString& s, size_t pos, size_t len,
+                                          ReId r, uint32_t depth) {
+    if (r >= nodes_.size() || depth > 32) return false;
+    if (r == kReNone) return false;
+    if (r == kReAll) return true;
+    if (r == kReEps) return len == 0;
+    const ReNode& nd = nodes_[r];
+    if (nd.kind == ReKind::CharClass) {
+        return len == 1 && nd.chars.contains(s[pos]);
+    }
+    if (nd.kind == ReKind::Loop) {
+        const uint32_t lo = nd.lo;
+        const uint32_t hi = nd.hi;
+        const ReId sub = nd.a;
+        if (lo > hi) return false;
+        if (len == 0) return lo == 0 || is_nullable(sub);
+        if (hi <= 16) {
+            return is_nullable(derive_word(r, s.substr(pos, len)));
+        }
+        // Fast exact period check: if s[pos..pos+len) == p^k with lo <= k <= hi and p in L(sub).
+        for (uint32_t k : {lo, hi}) {
+            if (k == 0 || len % k != 0) continue;
+            const size_t plen = len / k;
+            bool periodic = true;
+            for (size_t i = plen; i < len; ++i) {
+                if (s[pos + i] != s[pos + (i % plen)]) { periodic = false; break; }
+            }
+            if (periodic && matches(s.substr(pos, plen), sub)) {
+                return true;
+            }
+        }
+        // Greedy minimal match of `sub` repeated `lo..hi` times (sound certificate when it succeeds!).
+        size_t cur_pos = pos;
+        const size_t end_pos = pos + len;
+        uint32_t reps = 0;
+        while (cur_pos < end_pos && reps < hi) {
+            // Find shortest non-empty prefix of s[cur_pos..end_pos) matching `sub`
+            ReId st = sub;
+            size_t scan = cur_pos;
+            bool matched = false;
+            const size_t limit = std::min(end_pos, cur_pos + 1024u);
+            while (scan < limit) {
+                st = derive_char(st, s[scan]);
+                ++scan;
+                if (st == kReNone) break;
+                if (is_nullable(st)) {
+                    // On the last needed copy (or when reps >= lo - 1), check if remaining suffix matches `sub`
+                    if (reps + 1 == lo && scan < end_pos && end_pos - cur_pos <= 4096u) {
+                        if (matches(s.substr(cur_pos, end_pos - cur_pos), sub)) {
+                            cur_pos = end_pos;
+                            ++reps;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    cur_pos = scan;
+                    ++reps;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+        if (cur_pos == end_pos && reps >= lo && reps <= hi) return true;
+        if (cur_pos == end_pos && reps < lo && is_nullable(sub)) return true;
+        return false;
+    }
+    if (nd.kind == ReKind::Concat) {
+        std::vector<ReId> spine;
+        flatten_concat_spine(r, spine);
+        size_t s_lo = 0, s_hi = spine.size();
+        size_t p_lo = pos, p_hi = pos + len;
+        // Strip leading fixed CharClasses
+        while (s_lo < s_hi && nodes_[spine[s_lo]].kind == ReKind::CharClass) {
+            if (p_lo >= p_hi || !nodes_[spine[s_lo]].chars.contains(s[p_lo])) return false;
+            ++p_lo;
+            ++s_lo;
+        }
+        // Strip trailing fixed CharClasses
+        while (s_lo < s_hi && nodes_[spine[s_hi - 1]].kind == ReKind::CharClass) {
+            if (p_lo >= p_hi || !nodes_[spine[s_hi - 1]].chars.contains(s[p_hi - 1])) return false;
+            --p_hi;
+            --s_hi;
+        }
+        if (s_lo == s_hi) return p_lo == p_hi;
+        if (s_hi - s_lo == 1) {
+            return try_structural_match(s, p_lo, p_hi - p_lo, spine[s_lo], depth + 1);
+        }
+        // Leading kReAll followed by remainder: try empty prefix first (exact for minimal witnesses!),
+        // then short prefixes up to 128 chars.
+        if (spine[s_lo] == kReAll) {
+            ReId rem_re = (s_hi - s_lo == 2)
+                ? spine[s_lo + 1]
+                : mk_concat(std::span<const ReId>(spine.data() + s_lo + 1, s_hi - s_lo - 1));
+            if (try_structural_match(s, p_lo, p_hi - p_lo, rem_re, depth + 1)) return true;
+            for (size_t skip = 1; skip <= 128 && p_lo + skip <= p_hi; ++skip) {
+                if (try_structural_match(s, p_lo + skip, p_hi - (p_lo + skip), rem_re, depth + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Trailing kReAll preceded by prefix:
+        if (spine[s_hi - 1] == kReAll) {
+            ReId pfx_re = (s_hi - s_lo == 2)
+                ? spine[s_lo]
+                : mk_concat(std::span<const ReId>(spine.data() + s_lo, s_hi - s_lo - 1));
+            if (try_structural_match(s, p_lo, p_hi - p_lo, pfx_re, depth + 1)) return true;
+            for (size_t skip = 1; skip <= 128 && p_lo + skip <= p_hi; ++skip) {
+                if (try_structural_match(s, p_lo, p_hi - p_lo - skip, pfx_re, depth + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // General: peel a non-huge-Loop head (e.g. Star/Union/small Loop) via shortest matches.
+        {
+            ReId hd = spine[s_lo];
+            if (hd != kReAll && !(nodes_[hd].kind == ReKind::Loop && nodes_[hd].hi > 16)) {
+                ReId tail_re = mk_concat(std::span<const ReId>(spine.data() + s_lo + 1, s_hi - s_lo - 1));
+                if (is_nullable(hd) && try_structural_match(s, p_lo, p_hi - p_lo, tail_re, depth + 1)) {
+                    return true;
+                }
+                ReId st = hd;
+                const size_t limit = std::min(p_hi, p_lo + 256u);
+                for (size_t scan = p_lo; scan < limit; ++scan) {
+                    st = derive_char(st, s[scan]);
+                    if (st == kReNone) break;
+                    if (is_nullable(st)) {
+                        if (try_structural_match(s, scan + 1, p_hi - (scan + 1), tail_re, depth + 1)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if (nd.kind == ReKind::Union) {
+        std::vector<ReId> kids = nd.kids;
+        for (ReId k : kids) {
+            if (try_structural_match(s, pos, len, k, depth + 1)) return true;
+        }
+        return false;
+    }
+    if (nd.kind == ReKind::Inter) {
+        std::vector<ReId> kids = nd.kids;
+        for (ReId k : kids) {
+            if (!try_structural_match(s, pos, len, k, depth + 1)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 bool SymbolicDerive::matches(const UString& s, ReId r) {
+    if (s.size() > 64 && r < nodes_.size() &&
+        (nodes_[r].kind == ReKind::Concat || nodes_[r].kind == ReKind::Loop ||
+         nodes_[r].kind == ReKind::Union || nodes_[r].kind == ReKind::Inter)) {
+        if (try_structural_match(s, 0, s.size(), r, 0)) {
+            return true;
+        }
+    }
     ReId cur = derive_word(r, s);
     return is_nullable(cur);
 }
@@ -1251,13 +1514,358 @@ std::optional<bool> SymbolicDerive::matches(const UString& s, Term* re_term) {
 // Emptiness, Inclusion, Bisimulation Equivalence
 // ---------------------------------------------------------------------------
 
+uint32_t SymbolicDerive::syntactic_min_len(ReId r) const {
+    constexpr uint32_t kInf = std::numeric_limits<uint32_t>::max();
+    constexpr uint32_t kCap = 1000000000u;
+    if (r >= nodes_.size() || r == kReNone) return kInf;
+    std::unordered_map<ReId, uint32_t> memo;
+    auto rec = [&](auto&& self, ReId id, uint32_t depth) -> uint32_t {
+        if (id >= nodes_.size() || id == kReNone) return kInf;
+        if (nodes_[id].nullable) return 0u;
+        if (depth > 96) return 1u; // non-nullable => length >= 1
+        if (auto it = memo.find(id); it != memo.end()) return it->second;
+        const ReNode& nd = nodes_[id];
+        uint32_t res = 1u;
+        switch (nd.kind) {
+            case ReKind::None:
+                res = kInf;
+                break;
+            case ReKind::Eps:
+            case ReKind::Star:
+                res = 0u;
+                break;
+            case ReKind::CharClass:
+                res = 1u;
+                break;
+            case ReKind::Concat: {
+                uint32_t la = self(self, nd.a, depth + 1);
+                if (la == kInf) { res = kInf; break; }
+                uint32_t lb = self(self, nd.b, depth + 1);
+                if (lb == kInf) { res = kInf; break; }
+                uint64_t s = static_cast<uint64_t>(la) + static_cast<uint64_t>(lb);
+                res = s > kCap ? kCap : static_cast<uint32_t>(s);
+                break;
+            }
+            case ReKind::Union: {
+                uint32_t best = kInf;
+                for (ReId k : nd.kids) {
+                    uint32_t lk = self(self, k, depth + 1);
+                    if (lk < best) best = lk;
+                    if (best == 0u) break;
+                }
+                res = best;
+                break;
+            }
+            case ReKind::Inter: {
+                uint32_t worst = 0u;
+                for (ReId k : nd.kids) {
+                    uint32_t lk = self(self, k, depth + 1);
+                    if (lk == kInf) { worst = kInf; break; }
+                    if (lk > worst) worst = lk;
+                }
+                res = worst;
+                break;
+            }
+            case ReKind::Comp:
+                res = nd.nullable ? 0u : 1u;
+                break;
+            case ReKind::Loop: {
+                if (nd.lo > nd.hi) { res = kInf; break; }
+                if (nd.lo == 0) { res = 0u; break; }
+                uint32_t la = self(self, nd.a, depth + 1);
+                if (la == kInf) { res = kInf; break; }
+                uint64_t p = static_cast<uint64_t>(la) * static_cast<uint64_t>(nd.lo);
+                res = p > kCap ? kCap : static_cast<uint32_t>(p);
+                break;
+            }
+        }
+        memo.emplace(id, res);
+        return res;
+    };
+    return rec(rec, r, 0);
+}
+
+void SymbolicDerive::flatten_concat_spine(ReId r, std::vector<ReId>& out) const {
+    out.clear();
+    if (r >= nodes_.size()) return;
+    ReId cur = r;
+    while (nodes_[cur].kind == ReKind::Concat) {
+        out.push_back(nodes_[cur].a);
+        cur = nodes_[cur].b;
+    }
+    out.push_back(cur);
+}
+
+bool SymbolicDerive::starts_with_all(ReId r) const noexcept {
+    if (r >= nodes_.size()) return false;
+    // Closed under arbitrary prefix prepension: Sigma* ++ L(r) <= L(r)
+    // Holds for kReAll and for kReAllChar^k ++ kReAll ++ X (since |p ++ v| >= |v| >= k).
+    ReId cur = r;
+    while (true) {
+        if (cur == kReAll) return true;
+        if (nodes_[cur].kind == ReKind::Concat) {
+            ReId hd = nodes_[cur].a;
+            if (hd == kReAll) return true;
+            if (hd == kReAllChar ||
+                (nodes_[hd].kind == ReKind::Loop && nodes_[hd].a == kReAllChar)) {
+                cur = nodes_[cur].b;
+                continue;
+            }
+        }
+        return false;
+    }
+}
+
+bool SymbolicDerive::ends_with_all(ReId r) const noexcept {
+    if (r >= nodes_.size()) return false;
+    // Closed under arbitrary suffix appension: L(r) ++ Sigma* <= L(r)
+    // Holds for kReAll and for X ++ kReAll ++ kReAllChar^k.
+    std::vector<ReId> spine;
+    flatten_concat_spine(r, spine);
+    for (size_t i = spine.size(); i-- > 0;) {
+        ReId el = spine[i];
+        if (el == kReAll) return true;
+        if (el == kReAllChar ||
+            (nodes_[el].kind == ReKind::Loop && nodes_[el].a == kReAllChar)) {
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
 std::optional<bool> SymbolicDerive::is_empty(ReId r, uint32_t state_budget) {
+    return is_empty_impl(r, state_budget, 0);
+}
+
+std::optional<bool> SymbolicDerive::is_empty_impl(ReId r, uint32_t state_budget, uint32_t depth) {
     if (r >= nodes_.size() || r == kReNone) return true;
     if (nodes_[r].nullable) return false;
     if (r == kReAll || r == kReAllChar || nodes_[r].kind == ReKind::CharClass) return false;
 
     if (auto it = empty_cache_.find(r); it != empty_cache_.end()) {
         return it->second;
+    }
+
+    auto record = [&](ReId id, bool val) {
+        if (empty_cache_.size() > kDefaultMaxEmptyCache) {
+            empty_cache_.clear();
+        }
+        empty_cache_[id] = val;
+    };
+
+    // Exact structural decomposition for Loop / Concat / Union before derivative DFS!
+    // Handles huge loops like ((_ re.loop 20000 20000) R) in O(1) without unrolling.
+    if (depth < 64) {
+        const ReKind kind = nodes_[r].kind;
+        if (kind == ReKind::Loop) {
+            const uint32_t lo = nodes_[r].lo;
+            const uint32_t hi = nodes_[r].hi;
+            const ReId sub = nodes_[r].a;
+            if (lo > hi) { record(r, true); return true; }
+            if (lo == 0) { record(r, false); return false; }
+            auto res = is_empty_impl(sub, state_budget, depth + 1);
+            if (res.has_value()) record(r, *res);
+            return res;
+        }
+        if (kind == ReKind::Concat) {
+            std::vector<ReId> spine;
+            ReId cur = r;
+            while (nodes_[cur].kind == ReKind::Concat) {
+                spine.push_back(nodes_[cur].a);
+                cur = nodes_[cur].b;
+            }
+            spine.push_back(cur);
+            bool any_unknown = false;
+            for (ReId f : spine) {
+                auto res = is_empty_impl(f, state_budget, depth + 1);
+                if (res == true) {
+                    record(r, true);
+                    return true;
+                }
+                if (!res.has_value()) any_unknown = true;
+            }
+            if (!any_unknown) {
+                record(r, false);
+                return false;
+            }
+            return std::nullopt;
+        }
+        if (kind == ReKind::Union) {
+            std::vector<ReId> kids = nodes_[r].kids;
+            bool any_unknown = false;
+            for (ReId k : kids) {
+                auto res = is_empty_impl(k, state_budget, depth + 1);
+                if (res == false) {
+                    record(r, false);
+                    return false;
+                }
+                if (!res.has_value()) any_unknown = true;
+            }
+            if (!any_unknown) {
+                record(r, true);
+                return true;
+            }
+            return std::nullopt;
+        }
+        if (kind == ReKind::Inter) {
+            std::vector<ReId> kids = nodes_[r].kids;
+            for (ReId k : kids) {
+                if (auto it = empty_cache_.find(k); it != empty_cache_.end() && it->second) {
+                    record(r, true);
+                    return true;
+                }
+            }
+            // Fast O(|kids|) first-char and last-char class disjointness check, plus exact
+            // common leading/trailing fixed-length CharClass stripping.
+            {
+                CharSet first_cc = CharSet::full();
+                CharSet last_cc = CharSet::full();
+                bool have_first = false, have_last = false;
+                std::vector<std::vector<ReId>> spines(kids.size());
+                for (size_t i = 0; i < kids.size(); ++i) {
+                    flatten_concat_spine(kids[i], spines[i]);
+                    if (!spines[i].empty()) {
+                        ReId hd = spines[i].front();
+                        if (nodes_[hd].kind == ReKind::CharClass) {
+                            first_cc = have_first ? first_cc.intersect(nodes_[hd].chars) : nodes_[hd].chars;
+                            have_first = true;
+                            if (first_cc.empty()) { record(r, true); return true; }
+                        }
+                        ReId tl = spines[i].back();
+                        if (nodes_[tl].kind == ReKind::CharClass) {
+                            last_cc = have_last ? last_cc.intersect(nodes_[tl].chars) : nodes_[tl].chars;
+                            have_last = true;
+                            if (last_cc.empty()) { record(r, true); return true; }
+                        }
+                    }
+                }
+                // If ALL kids end with a fixed-length CharClass, intersect last CharClasses
+                // and recurse on the stripped prefixes: L(A1 C1) & L(A2 C2) == (L(A1) & L(A2)) (C1 & C2)!
+                bool all_end_cc = true;
+                for (const auto& sp : spines) {
+                    if (sp.empty() || nodes_[sp.back()].kind != ReKind::CharClass) {
+                        all_end_cc = false;
+                        break;
+                    }
+                }
+                if (all_end_cc && !last_cc.empty()) {
+                    std::vector<ReId> stripped;
+                    stripped.reserve(kids.size());
+                    for (const auto& sp : spines) {
+                        if (sp.size() == 1) stripped.push_back(kReEps);
+                        else stripped.push_back(mk_concat(std::span<const ReId>(sp.data(), sp.size() - 1)));
+                    }
+                    ReId sub_inter = mk_inter(stripped);
+                    if (sub_inter != r) {
+                        auto res = is_empty_impl(sub_inter, state_budget, depth + 1);
+                        if (res.has_value()) record(r, *res);
+                        return res;
+                    }
+                }
+                // Symmetrically, if ALL kids start with a fixed-length CharClass:
+                bool all_start_cc = true;
+                for (const auto& sp : spines) {
+                    if (sp.empty() || nodes_[sp.front()].kind != ReKind::CharClass) {
+                        all_start_cc = false;
+                        break;
+                    }
+                }
+                if (all_start_cc && !first_cc.empty()) {
+                    std::vector<ReId> stripped;
+                    stripped.reserve(kids.size());
+                    for (const auto& sp : spines) {
+                        if (sp.size() == 1) stripped.push_back(kReEps);
+                        else stripped.push_back(mk_concat(std::span<const ReId>(sp.data() + 1, sp.size() - 1)));
+                    }
+                    ReId sub_inter = mk_inter(stripped);
+                    if (sub_inter != r) {
+                        auto res = is_empty_impl(sub_inter, state_budget, depth + 1);
+                        if (res.has_value()) record(r, *res);
+                        return res;
+                    }
+                }
+                // Common identical trailing/leading element (e.g. Loop(5000, 5000, R)):
+                // L(A1 S) & L(A2 S) >= (L(A1) & L(A2)) S -> non-empty if both parts are non-empty!
+                if (!spines.empty() && !spines[0].empty()) {
+                    ReId common_tl = spines[0].back();
+                    bool all_same_tl = (common_tl != kReAll && common_tl != kReEps);
+                    for (size_t i = 1; i < spines.size() && all_same_tl; ++i) {
+                        if (spines[i].empty() || spines[i].back() != common_tl) all_same_tl = false;
+                    }
+                    if (all_same_tl) {
+                        auto tl_emp = is_empty_impl(common_tl, state_budget, depth + 1);
+                        if (tl_emp == true) { record(r, true); return true; }
+                        if (tl_emp == false) {
+                            std::vector<ReId> stripped;
+                            stripped.reserve(kids.size());
+                            for (const auto& sp : spines) {
+                                if (sp.size() == 1) stripped.push_back(kReEps);
+                                else stripped.push_back(mk_concat(std::span<const ReId>(sp.data(), sp.size() - 1)));
+                            }
+                            ReId sub_inter = mk_inter(stripped);
+                            if (sub_inter != r && is_empty_impl(sub_inter, state_budget, depth + 1) == false) {
+                                record(r, false);
+                                return false;
+                            }
+                        }
+                    }
+                    ReId common_hd = spines[0].front();
+                    bool all_same_hd = (common_hd != kReAll && common_hd != kReEps);
+                    for (size_t i = 1; i < spines.size() && all_same_hd; ++i) {
+                        if (spines[i].empty() || spines[i].front() != common_hd) all_same_hd = false;
+                    }
+                    if (all_same_hd) {
+                        auto hd_emp = is_empty_impl(common_hd, state_budget, depth + 1);
+                        if (hd_emp == true) { record(r, true); return true; }
+                        if (hd_emp == false) {
+                            std::vector<ReId> stripped;
+                            stripped.reserve(kids.size());
+                            for (const auto& sp : spines) {
+                                if (sp.size() == 1) stripped.push_back(kReEps);
+                                else stripped.push_back(mk_concat(std::span<const ReId>(sp.data() + 1, sp.size() - 1)));
+                            }
+                            ReId sub_inter = mk_inter(stripped);
+                            if (sub_inter != r && is_empty_impl(sub_inter, state_budget, depth + 1) == false) {
+                                record(r, false);
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            // Subsequence-intersection non-emptiness theorem:
+            // If every factor is prefix-closed (.* / .^k .*) and/or suffix-closed (.* / .* .^k)
+            // with at most one suffix-only-closed (P ++ .*) and at most one prefix-only-closed
+            // (.* ++ S), and every factor is non-empty, then w_P ++ w_M1 ++ ... ++ w_Mt ++ w_S
+            // witnesses L(r) != empty in O(sum |K_i|) without product-automaton blowup!
+            size_t cnt_prefix = 0, cnt_suffix = 0, cnt_neither = 0;
+            for (ReId k : kids) {
+                const bool sa = starts_with_all(k);
+                const bool ea = ends_with_all(k);
+                if (!sa && !ea) { ++cnt_neither; break; }
+                if (!sa && ea) ++cnt_prefix;
+                else if (sa && !ea) ++cnt_suffix;
+            }
+            if (cnt_neither == 0 && cnt_prefix <= 1 && cnt_suffix <= 1) {
+                bool all_nonempty = true;
+                for (ReId k : kids) {
+                    auto res = is_empty_impl(k, state_budget, depth + 1);
+                    if (res == true) {
+                        record(r, true);
+                        return true;
+                    }
+                    if (!res.has_value()) {
+                        all_nonempty = false;
+                        break;
+                    }
+                }
+                if (all_nonempty) {
+                    record(r, false);
+                    return false;
+                }
+            }
+        }
     }
 
     // Progress-biased DFS over derivative states:
@@ -1269,22 +1877,27 @@ std::optional<bool> SymbolicDerive::is_empty(ReId r, uint32_t state_budget) {
     std::vector<ReId> stack;
     visited.insert(r);
     stack.push_back(r);
-
-    auto record = [&](ReId id, bool val) {
-        if (empty_cache_.size() > kDefaultMaxEmptyCache) {
-            empty_cache_.clear();
-        }
-        empty_cache_[id] = val;
-    };
+    const size_t nodes_start = nodes_.size();
+    const size_t max_new_nodes = std::max<size_t>(static_cast<size_t>(state_budget) * 8u, 16384u);
+    size_t work_ops = 0;
+    const size_t max_work_ops = std::max<size_t>(static_cast<size_t>(state_budget) * 16u, 32768u);
 
     std::vector<std::pair<uint64_t, ReId>> next_cands;
     while (!stack.empty()) {
         ReId cur = stack.back();
         stack.pop_back();
-        if (visited.size() > state_budget) {
+        if (visited.size() > state_budget ||
+            (nodes_.size() - nodes_start) > max_new_nodes ||
+            work_ops > max_work_ops) {
             return std::nullopt;
         }
+        if (nodes_[cur].kind == ReKind::Union) {
+            work_ops += nodes_[cur].kids.size();
+        } else {
+            ++work_ops;
+        }
         ReTransitionListPtr trs = transitions_shared(cur);
+        work_ops += trs->size();
         next_cands.clear();
         for (const auto& tr : *trs) {
             ReId nxt = tr.target;
@@ -1797,11 +2410,96 @@ WitnessResult SymbolicDerive::find_witness_exact_len(
         return find_uniform_witness(nodes_[r].chars, 1, forbidden);
     }
 
+    // Fast structural exact-length witness for large Loop(lo, hi, sub) without unrolling DFA.
+    if (nodes_[r].kind == ReKind::Loop && nodes_[r].lo >= 1 && len > 64) {
+        const uint32_t lo = nodes_[r].lo;
+        const uint32_t hi = nodes_[r].hi;
+        const ReId sub = nodes_[r].a;
+        WitnessResult sw = find_structural_witness(sub, std::min<size_t>(len, 4096u), 2048, 0);
+        if (sw.impossible()) return {WitnessResult::Status::NoWitness, {}};
+        if (sw.found() && !sw.witness.empty()) {
+            const size_t wlen = sw.witness.size();
+            if (len % wlen == 0) {
+                const size_t k = len / wlen;
+                if (k >= lo && k <= hi) {
+                    UString out;
+                    out.reserve(len);
+                    for (size_t i = 0; i < k; ++i) out.append(sw.witness);
+                    if (!forbidden.count(out)) {
+                        return {WitnessResult::Status::Found, std::move(out)};
+                    }
+                }
+            }
+            const size_t base_len = static_cast<size_t>(lo - 1u) * wlen;
+            if (len >= base_len) {
+                const size_t rem = len - base_len;
+                static const std::unordered_set<UString> kEmptyForb;
+                WitnessResult rw = find_witness_exact_len(sub, rem, kEmptyForb, 2048);
+                if (rw.found()) {
+                    UString out;
+                    out.reserve(len);
+                    for (uint32_t i = 1; i < lo; ++i) out.append(sw.witness);
+                    out.append(rw.witness);
+                    if (!forbidden.count(out)) {
+                        return {WitnessResult::Status::Found, std::move(out)};
+                    }
+                }
+            }
+        }
+    }
+
+    // Fast structural exact-length witness for large Concat containing kReAll / Star / large Loop.
+    if (nodes_[r].kind == ReKind::Concat && len > 64) {
+        std::vector<ReId> spine;
+        flatten_concat_spine(r, spine);
+        // Prefer kReAll or Star(CharClass) first (O(1) arbitrary padding), else large Loop, else Star.
+        size_t flex_idx = spine.size();
+        int flex_prio = 0;
+        for (size_t i = 0; i < spine.size(); ++i) {
+            const ReNode& fnd = nodes_[spine[i]];
+            int prio = 0;
+            if (spine[i] == kReAll) prio = 4;
+            else if (fnd.kind == ReKind::Star && nodes_[fnd.a].kind == ReKind::CharClass) prio = 3;
+            else if (fnd.kind == ReKind::Loop && fnd.hi > 16) prio = 2;
+            else if (fnd.kind == ReKind::Star) prio = 1;
+            if (prio > flex_prio) {
+                flex_prio = prio;
+                flex_idx = i;
+            }
+        }
+        if (flex_idx < spine.size()) {
+            std::vector<UString> parts(spine.size());
+            size_t fixed_len = 0;
+            bool ok = true;
+            for (size_t i = 0; i < spine.size(); ++i) {
+                if (i == flex_idx) continue;
+                WitnessResult fw = find_structural_witness(spine[i], len - fixed_len, 2048, 0);
+                if (fw.impossible()) return {WitnessResult::Status::NoWitness, {}};
+                if (!fw.found() || fixed_len + fw.witness.size() > len) { ok = false; break; }
+                fixed_len += fw.witness.size();
+                parts[i] = std::move(fw.witness);
+            }
+            if (ok) {
+                static const std::unordered_set<UString> kEmptyForb;
+                WitnessResult mw = find_witness_exact_len(spine[flex_idx], len - fixed_len, kEmptyForb, 2048);
+                if (mw.found()) {
+                    parts[flex_idx] = std::move(mw.witness);
+                    UString out;
+                    out.reserve(len);
+                    for (const auto& p : parts) out.append(p);
+                    if (!forbidden.count(out)) {
+                        return {WitnessResult::Status::Found, std::move(out)};
+                    }
+                }
+            }
+        }
+    }
+
     // Forward layered reachability DP: layers[0..len]
     std::vector<std::vector<ReId>> layers(len + 1);
     layers[0].push_back(r);
     size_t total_layer_states = 1;
-    const size_t max_visits = static_cast<size_t>(state_budget) * 8u;
+    const size_t max_visits = std::min<size_t>(static_cast<size_t>(state_budget) * 4u, 32768u);
 
     for (size_t step = 0; step < len; ++step) {
         std::unordered_set<ReId> seen;
@@ -1825,6 +2523,158 @@ WitnessResult SymbolicDerive::find_witness_exact_len(
     return search_layers_for_witness(layers, forbidden);
 }
 
+WitnessResult SymbolicDerive::find_witness_bfs_empty_forb(ReId r, uint32_t state_budget) {
+    if (r >= nodes_.size() || r == kReNone) {
+        return {WitnessResult::Status::NoWitness, {}};
+    }
+    if (nodes_[r].nullable) {
+        return {WitnessResult::Status::Found, UString{}};
+    }
+    std::unordered_set<ReId> visited;
+    std::unordered_map<ReId, std::pair<ReId, uint32_t>> parent;
+    std::deque<ReId> queue;
+    visited.insert(r);
+    queue.push_back(r);
+
+    while (!queue.empty()) {
+        if (visited.size() > state_budget) {
+            return {WitnessResult::Status::Unknown, {}};
+        }
+        ReId cur = queue.front();
+        queue.pop_front();
+        ReTransitionListPtr trs = transitions_shared(cur);
+        for (const auto& tr : *trs) {
+            ReId nxt = tr.target;
+            if (nxt == kReNone) continue;
+            if (visited.insert(nxt).second) {
+                uint32_t ch = pick_nice_char(tr.chars);
+                parent.emplace(nxt, std::make_pair(cur, ch));
+                if (nodes_[nxt].nullable) {
+                    std::vector<uint32_t> rev;
+                    ReId s = nxt;
+                    while (s != r) {
+                        auto [p, c] = parent.at(s);
+                        rev.push_back(c);
+                        s = p;
+                    }
+                    std::reverse(rev.begin(), rev.end());
+                    return {WitnessResult::Status::Found, UString(std::move(rev))};
+                }
+                queue.push_back(nxt);
+            }
+        }
+    }
+    return {WitnessResult::Status::NoWitness, {}};
+}
+
+WitnessResult SymbolicDerive::find_structural_witness(
+    ReId r, size_t max_len, uint32_t state_budget, uint32_t depth) {
+    if (r >= nodes_.size() || r == kReNone) {
+        return {WitnessResult::Status::NoWitness, {}};
+    }
+    if (nodes_[r].nullable) {
+        return {WitnessResult::Status::Found, UString{}};
+    }
+    if (nodes_[r].kind == ReKind::CharClass) {
+        if (max_len < 1) return {WitnessResult::Status::Unknown, {}};
+        return {WitnessResult::Status::Found, UString::from_char(pick_nice_char(nodes_[r].chars))};
+    }
+    if (depth >= 64) {
+        return find_witness_bfs_empty_forb(r, state_budget);
+    }
+    const ReKind kind = nodes_[r].kind;
+    if (kind == ReKind::Loop) {
+        const uint32_t lo = nodes_[r].lo;
+        const uint32_t hi = nodes_[r].hi;
+        const ReId sub = nodes_[r].a;
+        if (lo > hi) return {WitnessResult::Status::NoWitness, {}};
+        if (lo == 0) return {WitnessResult::Status::Found, UString{}};
+        WitnessResult sw = find_structural_witness(sub, max_len / lo, state_budget, depth + 1);
+        if (!sw.found()) return sw;
+        if (sw.witness.empty()) return {WitnessResult::Status::Found, UString{}};
+        if (sw.witness.size() > max_len / lo) {
+            return {WitnessResult::Status::Unknown, {}};
+        }
+        UString out;
+        out.reserve(sw.witness.size() * lo);
+        for (uint32_t i = 0; i < lo; ++i) out.append(sw.witness);
+        return {WitnessResult::Status::Found, std::move(out)};
+    }
+    if (kind == ReKind::Concat) {
+        std::vector<ReId> spine;
+        ReId cur = r;
+        while (nodes_[cur].kind == ReKind::Concat) {
+            spine.push_back(nodes_[cur].a);
+            cur = nodes_[cur].b;
+        }
+        spine.push_back(cur);
+        UString acc;
+        for (ReId f : spine) {
+            size_t rem = (acc.size() < max_len) ? (max_len - acc.size()) : 0;
+            WitnessResult fw = find_structural_witness(f, rem, state_budget, depth + 1);
+            if (!fw.found()) return fw;
+            if (acc.size() + fw.witness.size() > max_len) {
+                return {WitnessResult::Status::Unknown, {}};
+            }
+            acc.append(fw.witness);
+        }
+        return {WitnessResult::Status::Found, std::move(acc)};
+    }
+    if (kind == ReKind::Union) {
+        std::vector<ReId> kids = nodes_[r].kids;
+        bool any_unknown = false;
+        for (ReId k : kids) {
+            WitnessResult kw = find_structural_witness(k, max_len, state_budget, depth + 1);
+            if (kw.found()) return kw;
+            if (kw.status == WitnessResult::Status::Unknown) any_unknown = true;
+        }
+        return {any_unknown ? WitnessResult::Status::Unknown : WitnessResult::Status::NoWitness, {}};
+    }
+    if (kind == ReKind::Inter) {
+        std::vector<ReId> kids = nodes_[r].kids;
+        ReId pref = kInvalidRe, suff = kInvalidRe;
+        std::vector<ReId> mids;
+        bool can_chain = true;
+        for (ReId k : kids) {
+            const bool sa = starts_with_all(k);
+            const bool ea = ends_with_all(k);
+            if (!sa && !ea) { can_chain = false; break; }
+            if (!sa && ea) {
+                if (pref != kInvalidRe) { can_chain = false; break; }
+                pref = k;
+            } else if (sa && !ea) {
+                if (suff != kInvalidRe) { can_chain = false; break; }
+                suff = k;
+            } else {
+                mids.push_back(k);
+            }
+        }
+        if (can_chain) {
+            std::vector<ReId> ordered;
+            ordered.reserve(kids.size());
+            if (pref != kInvalidRe) ordered.push_back(pref);
+            for (ReId m : mids) ordered.push_back(m);
+            if (suff != kInvalidRe) ordered.push_back(suff);
+            UString acc;
+            bool ok = true;
+            for (ReId f : ordered) {
+                size_t rem = (acc.size() < max_len) ? (max_len - acc.size()) : 0;
+                WitnessResult fw = find_structural_witness(f, rem, state_budget, depth + 1);
+                if (fw.impossible()) return fw;
+                if (!fw.found() || acc.size() + fw.witness.size() > max_len) {
+                    ok = false;
+                    break;
+                }
+                acc.append(fw.witness);
+            }
+            if (ok) {
+                return {WitnessResult::Status::Found, std::move(acc)};
+            }
+        }
+    }
+    return find_witness_bfs_empty_forb(r, state_budget);
+}
+
 WitnessResult SymbolicDerive::find_witness(
     ReId r,
     std::optional<size_t> exact_len,
@@ -1838,47 +2688,15 @@ WitnessResult SymbolicDerive::find_witness(
         return find_witness_exact_len(r, *exact_len, forbidden, state_budget);
     }
 
-    // Arbitrary shortest witness:
-    if (forbidden.empty()) {
-        // Fast standard BFS over derivative states
-        if (nodes_[r].nullable) {
-            return {WitnessResult::Status::Found, UString{}};
+    // Always try structural witness first: handles large Concat/Loop/Inter in O(|AST|)
+    // without blowing up layered BFS even when `forbidden` (e.g. model soft_forb) is non-empty!
+    {
+        WitnessResult sr = find_structural_witness(r, 200000u, state_budget, 0);
+        if (sr.impossible()) return sr;
+        if (sr.found() && !forbidden.count(sr.witness)) return sr;
+        if (forbidden.empty()) {
+            return find_witness_bfs_empty_forb(r, state_budget);
         }
-        std::unordered_set<ReId> visited;
-        std::unordered_map<ReId, std::pair<ReId, uint32_t>> parent;
-        std::deque<ReId> queue;
-        visited.insert(r);
-        queue.push_back(r);
-
-        while (!queue.empty()) {
-            if (visited.size() > state_budget) {
-                return {WitnessResult::Status::Unknown, {}};
-            }
-            ReId cur = queue.front();
-            queue.pop_front();
-            ReTransitionListPtr trs = transitions_shared(cur);
-            for (const auto& tr : *trs) {
-                ReId nxt = tr.target;
-                if (nxt == kReNone) continue;
-                if (visited.insert(nxt).second) {
-                    uint32_t ch = pick_nice_char(tr.chars);
-                    parent.emplace(nxt, std::make_pair(cur, ch));
-                    if (nodes_[nxt].nullable) {
-                        std::vector<uint32_t> rev;
-                        ReId s = nxt;
-                        while (s != r) {
-                            auto [p, c] = parent.at(s);
-                            rev.push_back(c);
-                            s = p;
-                        }
-                        std::reverse(rev.begin(), rev.end());
-                        return {WitnessResult::Status::Found, UString(std::move(rev))};
-                    }
-                    queue.push_back(nxt);
-                }
-            }
-        }
-        return {WitnessResult::Status::NoWitness, {}};
     }
 
     // Shortest witness avoiding `forbidden`: iterative-length BFS + pruned-DAG search.

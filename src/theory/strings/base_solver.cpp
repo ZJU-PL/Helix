@@ -121,6 +121,53 @@ Clause* BaseSolver::check_init() {
 
     // 2. Flush length introduction axioms for newly registered string terms.
     if (Clause* c = flush_pending_length_axioms()) return c;
+
+    // 3. At level 0, immediately batch-sync constant-EQC lengths and concat-EQC length links
+    // before returning to DPLL so non-empty strings (e.g. `x = "abc"` or `x = y ++ ";"`)
+    // unit-propagate `x != ""` at decision level 0 instead of letting DPLL guess `x = ""`.
+    if (state_.sent_lemma() && state_.engine().get_decide_level() == 0) {
+        state_.rebuild_eqc_info();
+        Term* emp = state_.mk_empty_string();
+        for (CCTerm* rep : state_.string_eqcs()) {
+            EqcInfo* info = state_.get_eqc_info(rep);
+            if (!info || !info->inferred_const) continue;
+            size_t clen = StringState::utf8_codepoint_len(
+                info->inferred_const->as_const()->raw_string());
+            if (info->length_term) {
+                Term* clen_t = state_.mk_int(static_cast<int64_t>(clen));
+                if (!state_.are_equal(info->length_term->flat_term(), clen_t)) {
+                    std::vector<Literal> exp = info->inferred_const_exp;
+                    if (info->inferred_const_base && info->length_arg &&
+                        info->inferred_const_base != info->length_arg) {
+                        state_.explain_eq(info->inferred_const_base, info->length_arg, exp);
+                    }
+                    state_.emit_lemma(exp, state_.th().mk_eq(info->length_term->flat_term(), clen_t));
+                    if (state_.has_conflict()) return state_.take_conflict();
+                }
+            }
+            if (clen > 0 && info->length_arg && info->inferred_const_base) {
+                std::vector<Literal> exp = info->inferred_const_exp;
+                if (info->inferred_const_base != info->length_arg) {
+                    state_.explain_eq(info->inferred_const_base, info->length_arg, exp);
+                }
+                state_.emit_lemma(exp, state_.th().mk_not(
+                    state_.th().mk_eq(info->length_arg->flat_term(), emp)));
+                if (state_.has_conflict()) return state_.take_conflict();
+            }
+        }
+        for (CCAppTerm* app : state_.concat_terms()) {
+            EqcInfo* info = state_.get_eqc_info(app);
+            if (!info || !info->length_term || !info->length_arg || info->length_arg == app) {
+                continue;
+            }
+            Term* app_len = state_.mk_len(app->flat_term());
+            if (state_.are_equal(info->length_term->flat_term(), app_len)) continue;
+            std::vector<Literal> exp;
+            state_.explain_eq(info->length_arg, app, exp);
+            state_.emit_lemma(exp, state_.th().mk_eq(info->length_term->flat_term(), app_len));
+            if (state_.has_conflict()) return state_.take_conflict();
+        }
+    }
     return nullptr;
 }
 
@@ -209,7 +256,8 @@ Clause* BaseSolver::check_const_eqc() {
         if (state_.sent_lemma()) return nullptr;
     }
 
-    // 3. Enforce constant <-> length agreement and len(x) = 0 => x = "".
+    // 3. Enforce constant <-> length agreement and len(x) = 0 => x = "" (batched across EQCs).
+    bool emitted_const_len = false;
     for (CCTerm* rep : state_.string_eqcs()) {
         EqcInfo* info = state_.get_eqc_info(rep);
         if (!info) continue;
@@ -218,24 +266,17 @@ Clause* BaseSolver::check_const_eqc() {
             BigInt clen(static_cast<int64_t>(
                 StringState::utf8_codepoint_len(info->inferred_const->as_const()->raw_string())));
             if (info->length_term) {
-                // Check if length_term has an inconsistent constant or LinAr bound.
-                BigInt lval;
                 Term* clen_t = state_.mk_int(clen);
-                bool need_eq = !state_.are_equal(info->length_term->flat_term(), clen_t);
-                if (need_eq && state_.get_int_model_value(info->length_term->flat_term(), lval) &&
-                    lval == clen) {
-                    // Check if bounds already pin length_term == clen; if not, still sync CC/LA.
-                    need_eq = true;
-                }
-                if (need_eq) {
+                if (!state_.are_equal(info->length_term->flat_term(), clen_t)) {
                     std::vector<Literal> exp = info->inferred_const_exp;
                     if (info->inferred_const_base && info->length_arg &&
                         info->inferred_const_base != info->length_arg) {
                         state_.explain_eq(info->inferred_const_base, info->length_arg, exp);
                     }
-                    state_.emit_lemma(exp, state_.th().mk_eq(info->length_term->flat_term(), clen_t));
+                    if (state_.emit_lemma(exp, state_.th().mk_eq(info->length_term->flat_term(), clen_t))) {
+                        emitted_const_len = true;
+                    }
                     if (state_.has_conflict()) return state_.take_conflict();
-                    if (state_.sent_lemma()) return nullptr;
                 }
             }
         } else {
@@ -246,7 +287,7 @@ Clause* BaseSolver::check_const_eqc() {
                     Term* ge0 = state_.mk_int_ge(info->length_term->flat_term(), state_.mk_int(0));
                     if (state_.emit_global_lemma(ge0)) {
                         if (state_.has_conflict()) return state_.take_conflict();
-                        return nullptr;
+                        emitted_const_len = true;
                     }
                 }
             }
@@ -260,12 +301,14 @@ Clause* BaseSolver::check_const_eqc() {
                         return state_.emit_conflict(exp);
                     }
                 }
-                state_.emit_lemma(b.ub_reasons, state_.th().mk_eq(rep->flat_term(), emp));
+                if (state_.emit_lemma(b.ub_reasons, state_.th().mk_eq(rep->flat_term(), emp))) {
+                    emitted_const_len = true;
+                }
                 if (state_.has_conflict()) return state_.take_conflict();
-                if (state_.sent_lemma()) return nullptr;
             }
         }
     }
+    if (emitted_const_len) return nullptr;
 
     return nullptr;
 }

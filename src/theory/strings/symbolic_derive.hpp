@@ -122,6 +122,10 @@ public:
     // O(1) exact nullability (precomputed on hash-consed node creation).
     bool is_nullable(ReId r) const noexcept { return r < nodes_.size() && nodes_[r].nullable; }
 
+    // Sound O(AST) lower bound on minimum string length in L(r).
+    // Returns UINT32_MAX iff L(r) is provably empty; otherwise a sound lower bound <= 10^9.
+    uint32_t syntactic_min_len(ReId r) const;
+
     // If L(r) is syntactically a single concrete string {w} (chain of singleton CharClasses / Eps),
     // returns w; otherwise std::nullopt.
     std::optional<UString> as_singleton_string(ReId r) const;
@@ -234,6 +238,16 @@ private:
     ReTransitionListPtr combine_transitions(const ReTransitionList& t1,
                                             const ReTransitionList& t2,
                                             bool is_union);
+
+    // Structural helpers for fast emptiness & witness synthesis on Concat/Union/Loop/Inter.
+    bool starts_with_all(ReId r) const noexcept;
+    bool ends_with_all(ReId r) const noexcept;
+    void flatten_concat_spine(ReId r, std::vector<ReId>& out) const;
+    bool try_structural_match(const UString& s, size_t pos, size_t len, ReId r, uint32_t depth);
+    std::optional<bool> is_empty_impl(ReId r, uint32_t state_budget, uint32_t depth);
+    WitnessResult find_witness_bfs_empty_forb(ReId r, uint32_t state_budget);
+    WitnessResult find_structural_witness(ReId r, size_t max_len,
+                                          uint32_t state_budget, uint32_t depth);
 
     // Exact-length witness synthesis helper (fast paths + layered DAG backtracking).
     WitnessResult find_witness_exact_len(

@@ -128,6 +128,10 @@ public:
     int get_base_level() const noexcept { return base_level_; }
     int get_num_solved_atoms() const noexcept { return num_solved_atoms_; }
     bool has_conflict() const noexcept { return conflict_clause_ != nullptr; }
+    bool has_quantifiers() const noexcept { return has_quantifiers_; }
+    void set_has_quantifiers() noexcept { has_quantifiers_ = true; }
+    bool has_strings() const noexcept { return has_strings_; }
+    void set_has_strings() noexcept { has_strings_ = true; }
     const std::vector<Literal>& trail() const noexcept { return trail_; }
     const std::vector<Clause*>& clauses() const noexcept { return clauses_; }
     const std::vector<Clause*>& learnts() const noexcept { return learnts_; }
@@ -244,6 +248,8 @@ private:
     bool unsat_ = false;
     bool unsat_from_assumptions_ = false;
     bool pending_units_needs_sync_ = false;
+    bool has_quantifiers_ = false;
+    bool has_strings_ = false;
     int completeness_ = COMPLETE;
 
     std::vector<ITheory*> theories_;

@@ -1984,6 +1984,20 @@ void LinArSolve::notify_offset_eq_tight(LinVar* v, const Rational& val, Literal 
         CCTerm* t1 = shared_entries_[eq.term1_tag].cc_term;
         CCTerm* t2 = shared_entries_[eq.term2_tag].cc_term;
         if (!t1 || !t2 || t1->rep() == t2->rep() || !t1->sort()->equals_sort(t2->sort())) continue;
+        CCTerm* r1 = t1->rep();
+        CCTerm* r2 = t2->rep();
+        // In quantifier-free string problems, propagate variable-to-constant implied equalities
+        // (e.g. str.len(x) = 0) unconditionally, while avoiding creating brand-new
+        // variable-variable CCEquality atoms between parentless numeric terms (O(N^2) str.len
+        // atom explosion in QF_S/QF_SLIA). Non-string logics stay 100% untouched.
+        const bool any_const = (shared_entries_[eq.term1_tag].var == nullptr) ||
+                               (shared_entries_[eq.term2_tag].var == nullptr);
+        if (engine_.has_strings() && !engine_.has_quantifiers() && !any_const &&
+            (r1->parents.empty() || r2->parents.empty()) &&
+            !cc_->are_disequal(r1, r2) &&
+            !cc_->find_equality(t1, t2)) {
+            continue;
+        }
         CCEquality* ceq = cc_->create_equality(t1, t2);
         if (!ceq || !ceq->is_undecided()) continue;
         std::vector<Literal> reasons;
@@ -3360,9 +3374,36 @@ Clause* LinArSolve::check_nelson_oppen() {
     }
     std::sort(by_rep.begin(), by_rep.end());
 
-    // Perturb free non-basic variables away from shared-term value collisions
-    // before grouping active entries by LA value for Pass 1b & Pass 2b.
-    mutate_shared_collisions(active);
+    // Relevant Model-Based Theory Combination (de Moura & Bjorner) for quantifier-free
+    // string problems: when strings are present and no quantifiers exist, skip parentless
+    // numeric shared terms not involved in a numeric CC disequality (preventing O(N^2)
+    // str.len/arithmetic collision & atom explosion in QF_S/QF_SLIA while keeping all
+    // non-string logics 100% identical to standard Nelson-Oppen).
+    const bool string_rel_mbtc = engine_.has_strings() && !engine_.has_quantifiers();
+    std::unordered_set<uint32_t> numeric_diseq_reps;
+    if (string_rel_mbtc) {
+        for (const auto& d : cc_->diseq_stack()) {
+            if (d.a && d.b && d.a->sort()->is_numeric_sort()) {
+                numeric_diseq_reps.insert(d.a->rep()->id());
+                numeric_diseq_reps.insert(d.b->rep()->id());
+            }
+        }
+    }
+    if (!string_rel_mbtc) {
+        mutate_shared_collisions(active);
+    } else {
+        std::vector<size_t> no_rel_active;
+        no_rel_active.reserve(active.size());
+        for (size_t idx : active) {
+            CCTerm* r = shared_entries_[idx].cc_term->rep();
+            if (!r->parents.empty() || numeric_diseq_reps.count(r->id()) > 0) {
+                no_rel_active.push_back(idx);
+            }
+        }
+        if (no_rel_active.size() >= 2) {
+            mutate_shared_collisions(no_rel_active);
+        }
+    }
 
     // Pass 1b: group active entries by current LA value using a flat sorted buffer (zero per-bucket allocs).
     auto& by_val = no_by_val_buf_;
@@ -3391,48 +3432,101 @@ Clause* LinArSolve::check_nelson_oppen() {
         });
     }
     // Check constant-zero conflicts/merges across pairs sharing the same LA value
-    // (also check explicit disequalities in case values drifted)
+    // (also check explicit disequalities in case values drifted).
+    // Avoid O(K^2) scans over distinct simple base variables (e.g. hundreds of str.len terms
+    // sharing value 0) which can never cancel to constant zero.
+    auto check_pass1b_pair = [&](size_t idx_a, size_t idx_b) -> Clause* {
+        const auto& a = shared_entries_[idx_a];
+        const auto& b = shared_entries_[idx_b];
+        if (!a.cc_term->sort()->equals_sort(b.cc_term->sort())) return nullptr;
+        if (a.cc_term->rep() == b.cc_term->rep()) return nullptr;
+        bool const_zero = false;
+        if (a.var == b.var) {
+            const_zero = (a.offset == b.offset);
+        } else if (a.var && b.var && !a.var->is_slack && !b.var->is_slack &&
+                   !a.is_def_affine && !b.is_def_affine) {
+            return nullptr;
+        } else {
+            Rational cdiff;
+            const_zero = affine_const_diff(a, b, cdiff) && cdiff.is_zero();
+        }
+        if (!const_zero) return nullptr;
+        std::vector<Literal> reasons;
+        if (cc_->explain_diseq(a.cc_term, b.cc_term, reasons)) {
+            return cc_->make_conflict_from_reasons(reasons, taut_eq());
+        }
+        CCEquality* ceq = cc_->create_equality(a.cc_term, b.cc_term);
+        if (ceq) {
+            engine_.add_formula_clause({ceq->get_pos_lit()}, taut_eq());
+            return reinterpret_cast<Clause*>(1);
+        }
+        return nullptr;
+    };
+    std::vector<std::pair<uint32_t, size_t>> p1b_simple;
+    std::vector<size_t> p1b_complex;
     for (const auto& [s, e] : val_groups) {
+        if (e - s <= 16) {
+            for (size_t gi = s; gi < e; ++gi) {
+                for (size_t gj = gi + 1; gj < e; ++gj) {
+                    Clause* r = check_pass1b_pair(by_val[gi].second, by_val[gj].second);
+                    if (r == reinterpret_cast<Clause*>(1)) return nullptr;
+                    if (r) return r;
+                }
+            }
+            continue;
+        }
+        p1b_simple.clear();
+        p1b_complex.clear();
         for (size_t gi = s; gi < e; ++gi) {
-            for (size_t gj = gi + 1; gj < e; ++gj) {
-                const auto& a = shared_entries_[by_val[gi].second];
-                const auto& b = shared_entries_[by_val[gj].second];
-                if (!a.cc_term->sort()->equals_sort(b.cc_term->sort())) continue;
-                if (a.cc_term->rep() == b.cc_term->rep()) continue;
-                bool const_zero = false;
-                if (a.var == b.var) {
-                    const_zero = (a.offset == b.offset);
-                } else if (a.var && b.var && !a.var->is_slack && !b.var->is_slack &&
-                           !a.is_def_affine && !b.is_def_affine) {
-                    // Distinct non-alias base variables cannot cancel to constant zero.
-                    continue;
-                } else {
-                    Rational cdiff;
-                    const_zero = affine_const_diff(a, b, cdiff) && cdiff.is_zero();
+            size_t idx = by_val[gi].second;
+            const auto& ent = shared_entries_[idx];
+            if (ent.var && !ent.var->is_slack && !ent.is_def_affine) {
+                p1b_simple.emplace_back(ent.var->id, idx);
+            } else {
+                p1b_complex.push_back(idx);
+            }
+        }
+        if (p1b_simple.size() >= 2) {
+            std::sort(p1b_simple.begin(), p1b_simple.end());
+            for (size_t i = 0; i < p1b_simple.size(); ) {
+                size_t j = i + 1;
+                while (j < p1b_simple.size() && p1b_simple[j].first == p1b_simple[i].first) ++j;
+                for (size_t a = i; a < j; ++a) {
+                    for (size_t b = a + 1; b < j; ++b) {
+                        Clause* r = check_pass1b_pair(p1b_simple[a].second, p1b_simple[b].second);
+                        if (r == reinterpret_cast<Clause*>(1)) return nullptr;
+                        if (r) return r;
+                    }
                 }
-                if (!const_zero) continue;
-                std::vector<Literal> reasons;
-                if (cc_->explain_diseq(a.cc_term, b.cc_term, reasons)) {
-                    return cc_->make_conflict_from_reasons(reasons, taut_eq());
-                }
-                CCEquality* ceq = cc_->create_equality(a.cc_term, b.cc_term);
-                if (ceq) {
-                    engine_.add_formula_clause({ceq->get_pos_lit()}, taut_eq());
-                    return nullptr;
-                }
+                i = j;
+            }
+        }
+        for (size_t i = 0; i < p1b_complex.size(); ++i) {
+            for (size_t j = i + 1; j < p1b_complex.size(); ++j) {
+                Clause* r = check_pass1b_pair(p1b_complex[i], p1b_complex[j]);
+                if (r == reinterpret_cast<Clause*>(1)) return nullptr;
+                if (r) return r;
+            }
+            for (const auto& [vid, sidx] : p1b_simple) {
+                Clause* r = check_pass1b_pair(p1b_complex[i], sidx);
+                if (r == reinterpret_cast<Clause*>(1)) return nullptr;
+                if (r) return r;
             }
         }
     }
 
-    // Pass 2a: CC-equal pairs with differing LA values (forced equivalences: ceq is already true,
-    // so batching up to 32 avoids redundant simplex/integer/array final_check passes without adding splits).
+    // Pass 2a: CC-equal pairs with differing LA values.
+    // For non-string logics, keep exact pairwise linking (kMaxBatchedForced = 32);
+    // for string problems, use O(K) direct bound-separation conflicts and per-sort
+    // single-anchor linking without creating spurious CCEquality atoms when proofs are off.
     size_t batched_forced = 0;
-    constexpr size_t kMaxBatchedForced = 32;
+    const size_t kMaxBatchedForced = engine_.has_strings() ? 16 : 32;
+    const bool proofs_on = engine_.is_proof_generation_enabled();
     for (size_t s = 0; s < by_rep.size(); ) {
         uint32_t rep = by_rep[s].first;
         size_t e = s + 1;
         while (e < by_rep.size() && by_rep[e].first == rep) ++e;
-        if (e - s >= 2) {
+        if (e - s >= 2 && !engine_.has_strings()) {
             for (size_t gi = s; gi < e; ++gi) {
                 for (size_t gj = gi + 1; gj < e; ++gj) {
                     const auto& a = shared_entries_[by_rep[gi].second];
@@ -3457,13 +3551,179 @@ Clause* LinArSolve::check_nelson_oppen() {
                     }
                 }
             }
+        } else if (e - s >= 2) {
+            // 2a-i: Direct zero-atom bound-separation conflict within this CC class.
+            if (!proofs_on) {
+                for (int sort_pass = 0; sort_pass < 2; ++sort_pass) {
+                    const bool want_int = (sort_pass == 0);
+                    size_t best_lb_idx = SIZE_MAX;
+                    size_t best_ub_idx = SIZE_MAX;
+                    InfinitesimalNumber best_lb;
+                    InfinitesimalNumber best_ub;
+                    for (size_t gi = s; gi < e; ++gi) {
+                        size_t idx = by_rep[gi].second;
+                        const auto& entry = shared_entries_[idx];
+                        if (entry.cc_term->sort()->is_int_sort() != want_int) continue;
+                        if (!entry.var) {
+                            InfinitesimalNumber c(entry.offset, 0);
+                            if (best_lb_idx == SIZE_MAX || c > best_lb) {
+                                best_lb = c;
+                                best_lb_idx = idx;
+                            }
+                            if (best_ub_idx == SIZE_MAX || c < best_ub) {
+                                best_ub = c;
+                                best_ub_idx = idx;
+                            }
+                        } else if (entry.offset.is_zero()) {
+                            if (entry.var->lower.is_finite() &&
+                                !entry.var->lower_reason.is_null() &&
+                                engine_.is_true(entry.var->lower_reason)) {
+                                if (best_lb_idx == SIZE_MAX || entry.var->lower > best_lb) {
+                                    best_lb = entry.var->lower;
+                                    best_lb_idx = idx;
+                                }
+                            }
+                            if (entry.var->upper.is_finite() &&
+                                !entry.var->upper_reason.is_null() &&
+                                engine_.is_true(entry.var->upper_reason)) {
+                                if (best_ub_idx == SIZE_MAX || entry.var->upper < best_ub) {
+                                    best_ub = entry.var->upper;
+                                    best_ub_idx = idx;
+                                }
+                            }
+                        }
+                    }
+                    if (best_lb_idx != SIZE_MAX && best_ub_idx != SIZE_MAX && best_ub < best_lb) {
+                        const auto& ea = shared_entries_[best_lb_idx];
+                        const auto& eb = shared_entries_[best_ub_idx];
+                        if (ea.cc_term->sort()->equals_sort(eb.cc_term->sort())) {
+                            std::vector<Literal> reasons;
+                            cc_->explain_eq(ea.cc_term, eb.cc_term, reasons);
+                            if (ea.var && !ea.var->lower_reason.is_null()) {
+                                reasons.push_back(ea.var->lower_reason);
+                            }
+                            if (eb.var && !eb.var->upper_reason.is_null()) {
+                                reasons.push_back(eb.var->upper_reason);
+                            }
+                            return cc_->make_conflict_from_reasons(reasons, taut_eq());
+                        }
+                    }
+                }
+            }
+
+            // 2a-ii: Per-sort single anchor (prefer constant, then fixed var) to link differing LA values.
+            for (int sort_pass = 0; sort_pass < 2; ++sort_pass) {
+                const bool want_int = (sort_pass == 0);
+                size_t anchor_pos = e;
+                bool anchor_fixed = false;
+                for (size_t gi = s; gi < e; ++gi) {
+                    const auto& cand = shared_entries_[by_rep[gi].second];
+                    if (cand.cc_term->sort()->is_int_sort() != want_int) continue;
+                    if (!cand.var) {
+                        anchor_pos = gi;
+                        break;
+                    }
+                    bool is_fixed = cand.var->lower.is_finite() && cand.var->lower == cand.var->upper;
+                    if (anchor_pos == e || (!anchor_fixed && is_fixed)) {
+                        anchor_pos = gi;
+                        anchor_fixed = is_fixed;
+                    }
+                }
+                if (anchor_pos == e) continue;
+                const auto& anchor = shared_entries_[by_rep[anchor_pos].second];
+                Rational va = anchor.var ? get_var_value(anchor.var) : anchor.offset;
+                for (size_t gi = s; gi < e; ++gi) {
+                    if (gi == anchor_pos) continue;
+                    const auto& b = shared_entries_[by_rep[gi].second];
+                    if (!anchor.cc_term->sort()->equals_sort(b.cc_term->sort())) continue;
+                    Rational vb = b.var ? get_var_value(b.var) : b.offset;
+                    if (va == vb) continue;
+                    SMTAffineTerm diff = compute_diff(anchor, b);
+                    if (diff.is_constant()) {
+                        std::vector<Literal> reasons;
+                        cc_->explain_eq(anchor.cc_term, b.cc_term, reasons);
+                        return cc_->make_conflict_from_reasons(reasons, taut_eq());
+                    }
+                    bool is_int = anchor.cc_term->sort()->is_int_sort();
+                    LAEquality* leq = create_equality(diff, is_int,
+                        engine_.smt_theory().mk_eq(anchor.cc_term->flat_term(), b.cc_term->flat_term()));
+                    if (!leq) continue;
+                    const auto* ann = taut_eq();
+                    CCEquality* existing_ceq = cc_->find_equality(anchor.cc_term, b.cc_term);
+                    if (!proofs_on && !existing_ceq) {
+                        std::vector<Literal> reasons;
+                        cc_->explain_eq(anchor.cc_term, b.cc_term, reasons);
+                        std::vector<Literal> cl;
+                        cl.reserve(reasons.size() + 1);
+                        for (Literal r : reasons) {
+                            if (!r.is_null()) cl.push_back(r.negate());
+                        }
+                        cl.push_back(leq->get_pos_lit());
+                        Clause* c = engine_.add_formula_clause(std::move(cl), ann);
+                        if (c && (c->empty() || engine_.has_conflict())) return c;
+                        if (++batched_forced >= kMaxBatchedForced) return nullptr;
+                    } else {
+                        CCEquality* ceq = existing_ceq ? existing_ceq
+                                                       : cc_->create_equality(anchor.cc_term, b.cc_term);
+                        if (ceq) {
+                            Clause* c1 = engine_.add_formula_clause({ceq->get_neg_lit(), leq->get_pos_lit()}, ann);
+                            if (c1 && (c1->empty() || engine_.has_conflict())) return c1;
+                            Clause* c2 = engine_.add_formula_clause({ceq->get_pos_lit(), leq->get_neg_lit()}, ann);
+                            if (c2 && (c2->empty() || engine_.has_conflict())) return c2;
+                            if (++batched_forced >= kMaxBatchedForced) return nullptr;
+                        }
+                    }
+                }
+            }
         }
         s = e;
     }
     if (batched_forced > 0) return nullptr;
 
     // Pass 2b: LA-equal pairs with differing CC reps (including explicitly disequal pairs!)
+    std::vector<size_t> p2b_rel;
     for (const auto& [s, e] : val_groups) {
+        if (string_rel_mbtc) {
+            p2b_rel.clear();
+            for (size_t gi = s; gi < e; ++gi) {
+                size_t idx = by_val[gi].second;
+                CCTerm* r = shared_entries_[idx].cc_term->rep();
+                if (!r->parents.empty() || numeric_diseq_reps.count(r->id()) > 0) {
+                    p2b_rel.push_back(idx);
+                }
+            }
+            if (p2b_rel.size() < 2) continue;
+            for (size_t i = 0; i < p2b_rel.size(); ++i) {
+                const auto& a = shared_entries_[p2b_rel[i]];
+                CCTerm* ra = a.cc_term->rep();
+                for (size_t j = i + 1; j < p2b_rel.size(); ++j) {
+                    const auto& b = shared_entries_[p2b_rel[j]];
+                    if (!a.cc_term->sort()->equals_sort(b.cc_term->sort())) continue;
+                    CCTerm* rb = b.cc_term->rep();
+                    if (ra == rb) continue;
+                    if ((ra->parents.empty() || rb->parents.empty()) &&
+                        !cc_->are_disequal(ra, rb) &&
+                        !cc_->find_equality(a.cc_term, b.cc_term)) {
+                        continue;
+                    }
+                    uint64_t key = unordered_pair_key(a.cc_term->id(), b.cc_term->id());
+                    if (!no_split_seen_.insert(key).second) continue;
+                    SMTAffineTerm diff = compute_diff(a, b);
+                    if (diff.is_constant()) continue;
+                    CCEquality* ceq = cc_->create_equality(a.cc_term, b.cc_term);
+                    bool is_int = a.cc_term->sort()->is_int_sort();
+                    LAEquality* leq = create_equality(diff, is_int,
+                        engine_.smt_theory().mk_eq(a.cc_term->flat_term(), b.cc_term->flat_term()));
+                    if (ceq && leq) {
+                        const auto* ann = taut_eq();
+                        engine_.add_formula_clause({ceq->get_neg_lit(), leq->get_pos_lit()}, ann);
+                        engine_.add_formula_clause({ceq->get_pos_lit(), leq->get_neg_lit()}, ann);
+                        return nullptr;
+                    }
+                }
+            }
+            continue;
+        }
         for (size_t gi = s; gi < e; ++gi) {
             for (size_t gj = gi + 1; gj < e; ++gj) {
                 const auto& a = shared_entries_[by_val[gi].second];
