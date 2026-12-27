@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# SMT-COMP Model Validation Track launcher for Helix.
+# Winning portfolio worker executes trailing (get-model) directly in-process.
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+HELIX="${HELIX_BIN:-$SCRIPT_DIR/helix}"
+if [ ! -x "$HELIX" ] && [ -x "$SCRIPT_DIR/../../../build/release/src/helix" ]; then
+  HELIX="$SCRIPT_DIR/../../../build/release/src/helix"
+fi
+
+bench="$1"
+exec "$HELIX" -smt2 -no-success --use-portfolio "$bench"

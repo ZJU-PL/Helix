@@ -776,7 +776,7 @@ Term* SMTLIB2Parser::parse_term_from_string(const std::string& content) {
     return parse_term(lex);
 }
 
-void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
+void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& filename) {
     std::string cmd_name;
     while (!exited_) {
         try {
@@ -846,10 +846,19 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                 print_success();
             } else if (c == "check-sat") {
                 expect(lex, TokKind::RParen, "')'");
+                const bool first_check = !had_check_sat_;
                 had_check_sat_ = true;
                 if (!ignore_check_) {
                     if (horn_mode_ && !script_.theory().has_logic()) {
                         script_.set_logic("HORN");
+                    }
+                    if (first_check && !had_push_pop_ && portfolio_hook_) {
+                        auto hook = std::move(portfolio_hook_);
+                        auto cont = [&]() { run_lexer(lex, filename); };
+                        if (hook(cont)) {
+                            exited_ = true;
+                            return;
+                        }
                     }
                     LBool res = script_.check_sat();
                     out_stream() << lbool_to_string(res) << "\n";
@@ -861,6 +870,7 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                     levels = static_cast<uint32_t>(std::stoul(lex.next().text));
                 }
                 expect(lex, TokKind::RParen, "')'");
+                had_push_pop_ = true;
                 script_.push(levels);
                 for (uint32_t li = 0; li < levels; ++li) push_fp_var_scope();
                 print_success();
@@ -870,6 +880,7 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& /*filename*/) {
                     levels = static_cast<uint32_t>(std::stoul(lex.next().text));
                 }
                 expect(lex, TokKind::RParen, "')'");
+                had_push_pop_ = true;
                 script_.pop(levels);
                 for (uint32_t li = 0; li < levels; ++li) pop_fp_var_scope();
                 print_success();

@@ -1,7 +1,9 @@
 #include "theory/strings/string_theory.hpp"
 
 #include "logic/smtlib_constants.hpp"
+#include "theory/strings/bounded_sat_weq.hpp"
 #include "theory/strings/extf_solver.hpp"
+#include "theory/strings/morphism_solver.hpp"
 #include "theory/strings/periodic_rewriter.hpp"
 #include "theory/strings/regexp_solver.hpp"
 
@@ -13,8 +15,10 @@ StringTheory::StringTheory(DPLLEngine& engine, CClosure& cc, LinArSolve& linar, 
       core_(state_),
       parikh_(state_),
       model_builder_(state_, core_) {
+    sat_weq_ = std::make_unique<BoundedSatWeqSolver>(state_);
     regexp_ = std::make_unique<RegExpSolver>(state_);
     extf_ = std::make_unique<ExtfSolver>(state_);
+    morphism_ = std::make_unique<MorphismSolver>(state_);
     periodic_ = std::make_unique<PeriodicRewriter>(state_);
 
     extf_->set_regex_matcher(regex_match_fn());
@@ -54,6 +58,8 @@ std::optional<bool> StringTheory::check_regex_equiv(Term* r1, Term* r2) const {
 Clause* StringTheory::start_check() {
     state_.reset_check_sat_counters();
     parikh_.reset_check_sat_counters();
+    if (sat_weq_) sat_weq_->reset_check_sat_counters();
+    reset_fmf_state();
     return nullptr;
 }
 
@@ -116,22 +122,126 @@ void StringTheory::backtrack_literal(Literal lit) {
     state_.on_backtrack_literal(lit);
 }
 
+Literal StringTheory::get_suggestion() {
+    return state_.pop_suggestion();
+}
+
 void StringTheory::backtrack_all() {
     state_.backtrack_all();
     core_.backtrack_all();
     parikh_.backtrack_all();
+    if (morphism_) morphism_->backtrack_all();
+    if (sat_weq_) sat_weq_->backtrack_all();
 }
 
 void StringTheory::push() {
     state_.push();
     core_.push();
     parikh_.push();
+    if (morphism_) morphism_->push();
+    if (sat_weq_) sat_weq_->push();
 }
 
 void StringTheory::pop() {
+    if (sat_weq_) sat_weq_->pop();
+    if (morphism_) morphism_->pop();
     parikh_.pop();
     core_.pop();
     state_.pop();
+    reset_fmf_state();
+}
+
+void StringTheory::reset_fmf_state() {
+    fmf_initialized_ = false;
+    fmf_vars_.clear();
+    fmf_sum_term_ = nullptr;
+    fmf_guards_.clear();
+}
+
+bool StringTheory::check_fmf() {
+    if (!state_.config().strings_fmf) return false;
+
+    if (!fmf_initialized_) {
+        fmf_initialized_ = true;
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+        std::vector<Term*> len_terms;
+        for (CCTerm* ct : state_.string_terms()) {
+            if (!ct || !ct->flat_term()) continue;
+            Term* t = ct->flat_term();
+            if (StringState::is_string_const(t)) continue;
+            if (!t->is_application()) continue;
+            FunctionSymbol* fn = t->as_app()->function();
+            if (!fn || !fn->is_uninterpreted()) continue;
+            std::string_view nm = fn->name();
+            if (!nm.empty() && nm[0] == '@') continue;
+            if (seen.insert(t).second) {
+                fmf_vars_.push_back(ct);
+                len_terms.push_back(state_.mk_len(t));
+            }
+        }
+        if (!len_terms.empty()) {
+            fmf_sum_term_ = state_.mk_int_add(len_terms);
+        }
+    }
+
+    if (!fmf_sum_term_ || fmf_vars_.empty()) return false;
+
+    // Sum current LinArSolve lower bounds to skip trivially unsatisfiable budgets.
+    int64_t sum_lb = 0;
+    for (CCTerm* ct : fmf_vars_) {
+        LenBounds lb = state_.get_len_bounds(ct);
+        if (lb.has_lb && lb.lb > BigInt(0) && lb.lb.fits_i64()) {
+            int64_t v = lb.lb.to_i64();
+            if (v > 0 && sum_lb <= 1000000 - v) sum_lb += v;
+        }
+    }
+
+    static constexpr int64_t kFmfLadder[] = {0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512};
+    for (int64_t K : kFmfLadder) {
+        auto it = fmf_guards_.find(K);
+        if (it != fmf_guards_.end()) {
+            Term* bound = it->second;
+            Literal b_lit = state_.clausifier().find_literal(bound);
+            if (b_lit.is_null()) continue;
+            if (state_.engine().is_true(b_lit)) {
+                return false; // Already searching within sum(len) <= K!
+            }
+            if (state_.engine().is_false(b_lit)) {
+                continue; // Budget K refuted (sum >= K+1 learned!); try next K.
+            }
+            // Undecided existing bound atom: prioritize (sum <= K) = true immediately.
+            state_.engine().set_preferred_sign(b_lit.get_atom(), b_lit.is_negated());
+            state_.engine().bump_atom_activity(b_lit.get_atom());
+            state_.suggest_decision_term(bound);
+            return true;
+        }
+
+        if (K < sum_lb) continue;
+
+        Term* k_term = state_.mk_int(K);
+        Term* bound = state_.mk_int_le(fmf_sum_term_, k_term);
+        fmf_guards_.emplace(K, bound);
+
+        // Emit exact tautology `(sum <= K) \/ ~(sum <= K)` and prioritize `(sum <= K)`.
+        // Refuting `(sum <= K)` automatically learns `sum >= K + 1` in LinArSolve!
+        Term* taut = state_.th().mk_or(bound, state_.th().mk_not(bound));
+        state_.emit_global_lemma(taut, /*is_split=*/false);
+        if (state_.has_conflict()) return true;
+
+        Literal b_lit = state_.clausifier().find_literal(bound);
+        if (!b_lit.is_null()) {
+            if (state_.engine().is_true(b_lit)) return false;
+            if (state_.engine().is_false(b_lit)) continue;
+            state_.engine().set_preferred_sign(b_lit.get_atom(), b_lit.is_negated());
+            state_.engine().bump_atom_activity(b_lit.get_atom());
+            state_.suggest_decision_term(bound);
+            return true;
+        }
+        if (state_.sent_lemma()) return true;
+    }
+
+    // All ladder bounds refuted: continue unbounded so UNSAT/large-model solving completes.
+    return false;
 }
 
 Clause* StringTheory::checkpoint() {
@@ -177,11 +287,41 @@ Clause* StringTheory::final_check() {
         return {false, nullptr};
     };
 
+    // 0. Early MorphismSolver check at pristine EQCs (before BaseSolver::check_init introduces
+    //    empty-string decisions `x = ""` that could collapse intermediate replace_all chains).
+    bool rebuilt_early = false;
+    if (morphism_ && morphism_->has_replace_all()) {
+        state_.rebuild_eqc_info();
+        rebuilt_early = true;
+        if (auto [stop, c] = done_or_conflict(morphism_->check_morphisms()); stop) return c;
+    }
+
+    // 0b. Early BoundedSatWeqSolver check at pristine EQCs (before BaseSolver::check_init
+    //     creates `x = ""` atoms that empty-first polarity would collapse prematurely!).
+    if (sat_weq_ && !state_.concat_terms().empty() &&
+        (state_.config().strings_sat_bmc ||
+         (state_.extf_terms().empty() && state_.active_memberships().empty()))) {
+        if (!rebuilt_early) {
+            state_.rebuild_eqc_info();
+            rebuilt_early = true;
+        }
+        if (sat_weq_->check_bounded_sat(state_.config().strings_sat_bmc)) {
+            return state_.has_conflict() ? state_.take_conflict() : nullptr;
+        }
+    }
+
     // 1. BaseSolver::check_init (EQC tables, duplicate const conflicts, length axiom intro)
     if (auto [stop, c] = done_or_conflict(base_.check_init()); stop) return c;
 
     // 2. BaseSolver::check_const_eqc (constant concat folding, len=0 <=> x="", singular concat)
     if (auto [stop, c] = done_or_conflict(base_.check_const_eqc()); stop) return c;
+
+    // 2b. Finite Model Finding (`--strings-fmf`): bound sum(len(input_vars)) <= K before splitting.
+    if (state_.config().strings_fmf) {
+        if (check_fmf()) {
+            return state_.has_conflict() ? state_.take_conflict() : nullptr;
+        }
+    }
 
     // 3. ExtfSolver::check_extf_eval(0) (constant substitution)
     if (extf_ && state_.config().strings_exp) {
@@ -222,6 +362,14 @@ Clause* StringTheory::final_check() {
         if (auto [stop, c] = done_or_conflict(parikh_.check_parikh()); stop) return c;
     }
 
+    // 9b. BoundedSatWeqSolver (CaDiCaL bounded SAT word-equation witness finder + periodic pumping)
+    if (sat_weq_) {
+        const bool eager = state_.config().strings_sat_bmc;
+        if (sat_weq_->check_bounded_sat(eager)) {
+            return state_.has_conflict() ? state_.take_conflict() : nullptr;
+        }
+    }
+
     // 10. CoreSolver::check_normal_forms_eq (emit buffered length/const/Nielsen split)
     if (auto [stop, c] = done_or_conflict(core_.check_normal_forms_eq()); stop) return c;
     if (split_limit_hit()) return nullptr;
@@ -229,6 +377,11 @@ Clause* StringTheory::final_check() {
     // 11. ExtfSolver::check_extf_eval(1) (normal form substitution + containment transitivity)
     if (extf_ && state_.config().strings_exp) {
         if (auto [stop, c] = done_or_conflict(extf_->check_extf_eval(1)); stop) return c;
+    }
+
+    // 11b. MorphismSolver: replace_all pre-image, equal-length, str.at char-map, and PCP homomorphisms
+    if (morphism_ && state_.config().strings_exp) {
+        if (auto [stop, c] = done_or_conflict(morphism_->check_morphisms()); stop) return c;
     }
 
     // 12. CoreSolver::check_normal_forms_deq (disequality splitting)

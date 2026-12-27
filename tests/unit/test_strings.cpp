@@ -5,6 +5,7 @@
 #include "logic/theory.hpp"
 #include "option/option_map.hpp"
 #include "smtlib2/helix_solver.hpp"
+#include "smtlib2/portfolio_driver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "theory/strings/periodic_rewriter.hpp"
 #include "theory/strings/string_reductions.hpp"
@@ -1769,6 +1770,273 @@ void test_phase5_combined_logics_and_models() {
             smt += "\"1\")))\n(check-sat)\n";
             std::string r63i = run_smt(smt);
             chk_s(trim(r63i) == "sat", "#63i Wave 5C large ground concat SAT, got: " + r63i);
+        }
+
+        // #64a: MorphismSolver — 1-char replace_all pre-image SAT (RNA-style 4-step chain)
+        {
+            std::string r64a = run_smt(
+                "(set-logic QF_S)\n"
+                "(declare-fun x0 () String)(declare-fun x1 () String)\n"
+                "(declare-fun x2 () String)(declare-fun x3 () String)(declare-fun x4 () String)\n"
+                "(assert (= x1 (str.replace_all x0 \"u\" \"A\")))\n"
+                "(assert (= x2 (str.replace_all x1 \"a\" \"T\")))\n"
+                "(assert (= x3 (str.replace_all x2 \"g\" \"C\")))\n"
+                "(assert (= x4 (str.replace_all x3 \"c\" \"G\")))\n"
+                "(assert (= x4 \"ACGTACGTACGTACGT\"))\n"
+                "(assert (str.contains x0 \"ugca\"))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64a) == "sat", "#64a MorphismSolver RNA pre-image SAT+model, got: " + r64a);
+        }
+
+        // #64b: MorphismSolver — 1-char replace_all pre-image UNSAT (impossible contains)
+        {
+            std::string r64b = run_smt(
+                "(set-logic QF_S)\n"
+                "(declare-fun x0 () String)(declare-fun x1 () String)\n"
+                "(declare-fun x2 () String)(declare-fun x3 () String)(declare-fun x4 () String)\n"
+                "(assert (= x1 (str.replace_all x0 \"u\" \"A\")))\n"
+                "(assert (= x2 (str.replace_all x1 \"a\" \"T\")))\n"
+                "(assert (= x3 (str.replace_all x2 \"g\" \"C\")))\n"
+                "(assert (= x4 (str.replace_all x3 \"c\" \"G\")))\n"
+                "(assert (= x4 \"ACGTACGTACGTACGT\"))\n"
+                "(assert (str.contains x0 \"gggg\"))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64b) == "unsat", "#64b MorphismSolver RNA pre-image UNSAT, got: " + r64b);
+        }
+
+        // #64c: MorphismSolver — equal-length chain & str.at char-map projection (transducer-plus)
+        {
+            std::string r64c = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun s () String)(declare-fun t1 () String)(declare-fun t2 () String)\n"
+                "(declare-fun i () Int)\n"
+                "(assert (= t1 (str.replace_all s \"a\" \"A\")))\n"
+                "(assert (= t2 (str.replace_all t1 \"b\" \"B\")))\n"
+                "(assert (= (str.at s i) \"a\"))\n"
+                "(assert (not (= (str.at t2 i) \"A\")))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64c) == "unsat", "#64c MorphismSolver str.at char-map projection UNSAT, got: " + r64c);
+        }
+
+        // #64d: MorphismSolver — PCP homomorphism equality SAT & M-gram UNSAT
+        {
+            // Classic SAT PCP instance: 2->(1, 111), 3->(10111, 10), 4->(10, 0) => witness "3224"
+            std::string r64d_sat = run_smt(
+                "(set-logic QF_S)\n"
+                "(declare-fun x () String)\n"
+                "(declare-fun a1 () String)(declare-fun a2 () String)(declare-fun a3 () String)\n"
+                "(declare-fun b1 () String)(declare-fun b2 () String)(declare-fun b3 () String)\n"
+                "(assert (str.in_re x (re.+ (re.union (str.to_re \"2\") (str.to_re \"3\") (str.to_re \"4\")))))\n"
+                "(assert (= a1 (str.replace_all x \"2\" \"1\")))\n"
+                "(assert (= a2 (str.replace_all a1 \"3\" \"10111\")))\n"
+                "(assert (= a3 (str.replace_all a2 \"4\" \"10\")))\n"
+                "(assert (= b1 (str.replace_all x \"2\" \"111\")))\n"
+                "(assert (= b2 (str.replace_all b1 \"3\" \"10\")))\n"
+                "(assert (= b3 (str.replace_all b2 \"4\" \"0\")))\n"
+                "(assert (= a3 b3))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64d_sat) == "sat", "#64d MorphismSolver PCP SAT+model, got: " + r64d_sat);
+
+            // Infinite-state PCP(3,4) UNSAT instance (from pcp-3-4-hard) refuted by M-gram abstraction:
+            // 2->(1111, 111), 3->(0000, 110), 4->(00, 0000)
+            std::string r64d_unsat = run_smt(
+                "(set-logic QF_S)\n"
+                "(declare-fun x () String)\n"
+                "(declare-fun a1 () String)(declare-fun a2 () String)(declare-fun a3 () String)\n"
+                "(declare-fun b1 () String)(declare-fun b2 () String)(declare-fun b3 () String)\n"
+                "(assert (str.in_re x (re.+ (re.union (str.to_re \"2\") (str.to_re \"3\") (str.to_re \"4\")))))\n"
+                "(assert (= a1 (str.replace_all x \"2\" \"1111\")))\n"
+                "(assert (= a2 (str.replace_all a1 \"3\" \"0000\")))\n"
+                "(assert (= a3 (str.replace_all a2 \"4\" \"00\")))\n"
+                "(assert (= b1 (str.replace_all x \"2\" \"111\")))\n"
+                "(assert (= b2 (str.replace_all b1 \"3\" \"110\")))\n"
+                "(assert (= b3 (str.replace_all b2 \"4\" \"0000\")))\n"
+                "(assert (= a3 b3))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64d_unsat) == "unsat", "#64d MorphismSolver PCP(3,4) M-gram UNSAT, got: " + r64d_unsat);
+        }
+
+        // #64e: :strings-fmf Finite Model Finding SAT & UNSAT completeness
+        {
+            std::string r64e_sat = run_smt(
+                "(set-option :strings-fmf true)\n"
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x () String)(declare-fun y () String)\n"
+                "(assert (= (str.++ x \"ab\") (str.++ \"ab\" y)))\n"
+                "(assert (str.contains x \"c\"))\n"
+                "(assert (>= (str.len y) 3))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64e_sat) == "sat", "#64e :strings-fmf SAT+model, got: " + r64e_sat);
+
+            std::string r64e_unsat = run_smt(
+                "(set-option :strings-fmf true)\n"
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x () String)\n"
+                "(assert (= (str.++ \"a\" x) (str.++ x \"b\")))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64e_unsat) == "unsat", "#64e :strings-fmf UNSAT completeness, got: " + r64e_unsat);
+        }
+
+        // #64f: CharClass* eager substring inheritance + C*++D++C* multi-component decomposition
+        {
+            std::string r64f_unsat = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x () String)\n"
+                "(assert (str.in_re x (re.+ (re.range \"0\" \"9\"))))\n"
+                "(assert (str.prefixof \"-\" (str.substr x 2 3)))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64f_unsat) == "unsat", "#64f CharClass* eager substr prefixof conflict UNSAT, got: " + r64f_unsat);
+
+            std::string r64f_sat = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x () String)(declare-fun y () String)\n"
+                "(assert (>= (str.len x) 3))(assert (>= (str.len y) 3))\n"
+                "(assert (str.in_re x (re.+ (re.range \"0\" \"9\"))))\n"
+                "(assert (str.in_re x (re.++ (re.* (re.range \"0\" \"9\")) (re.range \"1\" \"9\") (re.* (re.range \"0\" \"9\")))))\n"
+                "(assert (str.in_re y (re.+ (re.range \"0\" \"9\"))))\n"
+                "(assert (>= (+ (str.to_int (str.at x (- (str.len x) 1))) (str.to_int (str.at y (- (str.len y) 1)))) 10))\n"
+                "(assert (>= (+ (str.to_int (str.at x (- (str.len x) 2))) (str.to_int (str.at y (- (str.len y) 2)))) 10))\n"
+                "(assert (>= (+ (str.to_int (str.at x (- (str.len x) 3))) (str.to_int (str.at y (- (str.len y) 3)))) 10))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64f_sat) == "sat", "#64f C*++D++C* multi-component digit-sum SAT+model, got: " + r64f_sat);
+        }
+
+        // #64g: BoundedSatWeqSolver — quadratic Kepler word equation SAT
+        {
+            std::string r64g = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x1 () String)(declare-fun x2 () String)\n"
+                "(declare-fun x3 () String)(declare-fun x4 () String)(declare-fun x5 () String)\n"
+                "(assert (= (str.++ x1 \"cbba\" x4 \"ab\" x2) (str.++ x4 \"abbc\" x1 x3 x5)))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64g) == "sat", "#64g BoundedSatWeqSolver Kepler quad SAT+model, got: " + r64g);
+        }
+
+        // #64h: BoundedSatWeqSolver — periodic single & joint pumping on large lower bounds
+        {
+            std::string r64h_1 = run_smt(
+                "(set-option :strings-sat-bmc true)\n"
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x1 () String)(declare-fun x2 () String)(declare-fun x3 () String)\n"
+                "(declare-fun x4 () String)(declare-fun x5 () String)(declare-fun x6 () String)\n"
+                "(declare-fun x7 () String)\n"
+                "(assert (= (str.++ x3 \"dcab\" x7 x2 \"fe\" x4 x6 x1) "
+                "           (str.++ x7 \"abdc\" x3 x4 \"ef\" x2 x5 x6)))\n"
+                "(assert (> (str.len x7) 16000))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64h_1) == "sat", "#64h BoundedSatWeqSolver single-var pumping len>16000 SAT+model, got: " + r64h_1);
+
+            std::string r64h_2 = run_smt(
+                "(set-option :strings-sat-bmc true)\n"
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x1 () String)(declare-fun x2 () String)(declare-fun x3 () String)\n"
+                "(assert (> (str.len x2) 5000))\n"
+                "(assert (= (str.++ x2 \"ba\" x1 \"ba\" x3) (str.++ x1 \"ab\" x2 x3 \"ab\")))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64h_2) == "sat", "#64h BoundedSatWeqSolver joint-var pumping len>5000 SAT+model, got: " + r64h_2);
+        }
+
+        // #64i: Incremental push/pop safety across MorphismSolver, :strings-fmf, and :strings-sat-bmc
+        {
+            std::string r64i = run_smt(
+                "(set-option :strings-fmf true)\n"
+                "(set-option :strings-sat-bmc true)\n"
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x () String)(declare-fun y () String)\n"
+                "(push 1)\n"
+                "(assert (= (str.replace_all x \"a\" \"b\") \"bb\"))\n"
+                "(assert (str.contains x \"c\"))\n"
+                "(check-sat)\n"
+                "(pop 1)\n"
+                "(push 1)\n"
+                "(assert (= (str.++ x \"ab\" y) (str.++ y \"ba\" x)))\n"
+                "(assert (>= (str.len x) 2))\n"
+                "(check-sat)\n"
+                "(pop 1)\n"
+                "(assert (= (str.len x) 1))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64i) == "unsat\nsat\nsat", "#64i incremental push/pop safety, got: " + r64i);
+        }
+
+        // #64j: C++ PortfolioDriver — dry-run, SAT+(get-model), UNSAT+(get-unsat-core),
+        //       parallel max_jobs=2, and incremental push/pop auto-detection
+        {
+            auto run_port = [](const std::string& smt, PortfolioConfig pcfg, int64_t timeout_ms = 5000) {
+                NullLogger nlog;
+                OptionMap opts(nlog, true);
+                opts.set_from_string(smtlib::PRINT_SUCCESS, "false");
+                opts.set_from_string(smtlib::TIMEOUT, std::to_string(timeout_ms));
+                HelixSolver slv(opts);
+                slv.set_option(smtlib::PRINT_SUCCESS, opts.get(smtlib::PRINT_SUCCESS));
+                slv.set_option(smtlib::TIMEOUT, opts.get(smtlib::TIMEOUT));
+                opts.started();
+                std::ostringstream oss;
+                PortfolioDriver drv(slv, opts, oss, pcfg);
+                int rc = drv.run_script(smt, "<test>");
+                chk_s(rc == 0, "#64j PortfolioDriver non-zero rc");
+                return oss.str();
+            };
+
+            // 1. Dry-run prints 4 stages for QF_SLIA
+            {
+                PortfolioConfig cfg;
+                cfg.dry_run = true;
+                std::string dr = run_port("(set-logic QF_SLIA)\n(declare-fun x () String)\n(check-sat)\n", cfg);
+                chk_s(dr.find("strings-default-fast") != std::string::npos &&
+                      dr.find("strings-fmf") != std::string::npos &&
+                      dr.find("strings-sat-bmc") != std::string::npos,
+                      "#64j portfolio dry-run QF_SLIA stages, got: " + dr);
+            }
+
+            // 2. SAT + trailing (get-model) forwarded cleanly from winning worker
+            {
+                PortfolioConfig cfg;
+                cfg.max_jobs = 1;
+                std::string out = run_port(
+                    "(set-option :produce-models true)\n"
+                    "(set-logic QF_SLIA)\n"
+                    "(declare-fun x () String)\n"
+                    "(assert (= (str.++ x \"ab\") (str.++ \"ab\" x)))\n"
+                    "(assert (= (str.len x) 4))\n"
+                    "(check-sat)\n"
+                    "(get-model)\n", cfg);
+                chk_s(out.find("sat\n") == 0 && out.find("define-fun x") != std::string::npos &&
+                      out.find("\"abab\"") != std::string::npos,
+                      "#64j portfolio SAT + get-model, got: " + out);
+            }
+
+            // 3. UNSAT + trailing (get-unsat-core) forwarded cleanly from winning worker (max_jobs=2)
+            {
+                PortfolioConfig cfg;
+                cfg.max_jobs = 2;
+                std::string out = run_port(
+                    "(set-option :produce-unsat-cores true)\n"
+                    "(set-logic QF_S)\n"
+                    "(declare-fun x () String)\n"
+                    "(assert (! (= x \"abc\") :named a1))\n"
+                    "(assert (! (= x \"def\") :named a2))\n"
+                    "(check-sat)\n"
+                    "(get-unsat-core)\n", cfg);
+                chk_s(out.find("unsat\n") == 0 && out.find("a1") != std::string::npos &&
+                      out.find("a2") != std::string::npos,
+                      "#64j portfolio parallel UNSAT + get-unsat-core, got: " + out);
+            }
+
+            // 4. Incremental push/pop auto-detected (runs single-process without forking)
+            {
+                PortfolioConfig cfg;
+                cfg.max_jobs = 1;
+                std::string out = run_port(
+                    "(set-logic QF_S)\n"
+                    "(declare-fun x () String)\n"
+                    "(push 1)\n"
+                    "(assert (= x \"a\"))\n"
+                    "(check-sat)\n"
+                    "(pop 1)\n"
+                    "(assert (and (= x \"a\") (= x \"b\")))\n"
+                    "(check-sat)\n", cfg);
+                chk_s(trim(out) == "sat\nunsat", "#64j portfolio incremental auto-detect, got: " + out);
+            }
         }
     }
 

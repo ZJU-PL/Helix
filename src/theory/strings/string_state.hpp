@@ -27,6 +27,8 @@ struct StringConfig {
     bool strings_periodic = true;
     bool strings_len_abs = true;
     int64_t split_limit = 5000;
+    bool strings_fmf = false;
+    bool strings_sat_bmc = false;
 };
 
 // Active Boolean string predicate asserted on the current DPLL trail
@@ -227,6 +229,12 @@ public:
         return emit_lemma({}, formula, is_split);
     }
 
+    // Suggest a newly created (or existing) Boolean term for immediate DPLL branching
+    // via StringTheory::get_suggestion(). Stores arena-owned Term* so pop()/backtrack_all()
+    // cannot dangle on reclaimed DPLLAtom*.
+    void suggest_decision_term(Term* bool_term);
+    Literal pop_suggestion();
+
     bool has_conflict() const noexcept {
         return pending_conflict_ != nullptr || engine_.has_conflict() || engine_.is_unsat();
     }
@@ -425,6 +433,7 @@ private:
     std::unordered_map<CCTerm*, NormalForm> normal_forms_;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> simplified_this_check_;
     std::vector<WordEquation> hard_equations_;
+    std::vector<Term*> suggested_terms_;
 
     Clause* pending_conflict_ = nullptr;
     bool sent_lemma_ = false;

@@ -3,12 +3,15 @@
 #include "opt/opt_parse.hpp"
 #include "option/option_map.hpp"
 #include "smtlib2/helix_solver.hpp"
+#include "smtlib2/portfolio_driver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "util/logger.hpp"
 #include "util/signal_handler.hpp"
 
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,6 +39,12 @@ static void usage() {
         << "  -lp                  Parse input as CPLEX LP optimization benchmark.\n"
         << "  -ddfriendly          Exit with error code indicating problems.\n"
         << "  --check-models       Enable internal model construction and assertion checking.\n"
+        << "  --strings-fmf        Enable finite model finding for strings (length-bounded search).\n"
+        << "  --strings-sat-bmc    Enable CaDiCaL bounded SAT solver for word equations.\n"
+        << "  --use-portfolio      Enable built-in C++ staged portfolio driver (parse once, fork COW).\n"
+        << "  --portfolio-dry-run  Print portfolio strategy stages for the input logic and exit.\n"
+        << "  --portfolio-jobs <N> Max concurrent portfolio worker processes (default: 1).\n"
+        << "  --incremental        Hint incremental mode for portfolio driver (single-process).\n"
         << "  --stats              Print statistics and phase timings to stderr on exit.\n"
         << "  -version             Print version and exit.\n";
 }
@@ -50,6 +59,8 @@ int main(int argc, char** argv) {
     std::vector<std::pair<std::string, std::string>> pending_opts;
     bool ddfriendly = false;
     bool print_stats = false;
+    bool use_portfolio = false;
+    PortfolioConfig portfolio_cfg;
 
     int i = 1;
     while (i < argc && argv[i][0] == '-') {
@@ -103,6 +114,26 @@ int main(int argc, char** argv) {
         } else if (arg == "--check-models") {
             pending_opts.emplace_back(smtlib::PRODUCE_MODELS, "true");
             pending_opts.emplace_back(smtlib::MODEL_CHECK_MODE, "true");
+        } else if (arg == "--strings-fmf") {
+            pending_opts.emplace_back(smtlib::STRINGS_FMF, "true");
+        } else if (arg == "--strings-sat-bmc") {
+            pending_opts.emplace_back(smtlib::STRINGS_SAT_BMC, "true");
+        } else if (arg == "--use-portfolio") {
+            use_portfolio = true;
+        } else if (arg == "--portfolio-dry-run") {
+            use_portfolio = true;
+            portfolio_cfg.dry_run = true;
+        } else if (arg == "--portfolio-jobs" && i + 1 < argc) {
+            try {
+                int j = std::stoi(argv[++i]);
+                if (j < 1) { usage(); return 1; }
+                portfolio_cfg.max_jobs = static_cast<uint32_t>(j);
+            } catch (...) {
+                usage();
+                return 1;
+            }
+        } else if (arg == "--incremental") {
+            portfolio_cfg.incremental = true;
         } else if (arg == "--stats" || arg == "-stats") {
             print_stats = true;
         } else if (arg == "-version") {
@@ -152,6 +183,33 @@ int main(int argc, char** argv) {
     } else if (mode == Mode::LP) {
         opt::LPParser parser(options, std::cout);
         rc = filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
+    } else if (use_portfolio && !horn_mode && !portfolio_cfg.incremental) {
+        std::string content;
+        std::string src_name = filename.empty() ? "<stdin>" : filename;
+        if (filename.empty()) {
+            std::ostringstream ss;
+            ss << std::cin.rdbuf();
+            content = ss.str();
+        } else {
+            std::ifstream ifs(filename, std::ios::binary);
+            if (!ifs.is_open()) {
+                std::cerr << "(error \"Cannot open file: " << filename << "\")\n";
+                return 1;
+            }
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            content = ss.str();
+        }
+        portfolio_cfg.print_stats = print_stats;
+        PortfolioDriver driver(solver, options, std::cout, portfolio_cfg);
+        rc = driver.run_script(content, src_name);
+        // Stats are printed by the winning child (when forked); avoid duplicate parent stats.
+        print_stats = false;
+    } else if (use_portfolio && portfolio_cfg.incremental && portfolio_cfg.dry_run) {
+        std::cout << "; portfolio mode=incremental (streaming single-process, no fork)\n";
+        std::cout.flush();
+        rc = 0;
+        print_stats = false;
     } else {
         SMTLIB2Parser parser(solver, options, std::cout);
         if (horn_mode) parser.set_horn_mode(true);

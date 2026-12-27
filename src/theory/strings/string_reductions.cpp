@@ -1189,11 +1189,14 @@ ReductionResult StringReductions::reduce_to_int(ApplicationTerm* t) {
     Term* c57 = mk_int(57);
     Term* ten = mk_int(10);
 
-    // Regex for valid non-empty ASCII decimal strings (leading zeros allowed): [0-9]+
+    // Regex for valid non-empty ASCII decimal strings (leading zeros allowed): [0-9] ++ [0-9]*
+    // (canonical form matching StringRewriter::rewrite_regex so terms hash-cons cleanly)
     Term* range_args[2] = {th_.string_lit("0"), th_.string_lit("9")};
     Term* digit_re = th_.term(smtlib::RE_RANGE, range_args);
-    Term* plus_p[1] = {digit_re};
-    Term* digits_plus = th_.term(smtlib::RE_PLUS, plus_p);
+    Term* star_p[1] = {digit_re};
+    Term* digit_star = th_.term(smtlib::RE_STAR, star_p);
+    Term* cat_p[2] = {digit_re, digit_star};
+    Term* digits_plus = th_.term(smtlib::RE_CONCAT, cat_p);
     Term* is_valid = mk_in_re(s, digits_plus);
 
     Term* key[1] = {s};

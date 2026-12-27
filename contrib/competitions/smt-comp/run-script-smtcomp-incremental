@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# SMT-COMP Incremental Track launcher for Helix (single-process, zero per-query fork).
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+HELIX="${HELIX_BIN:-$SCRIPT_DIR/helix}"
+if [ ! -x "$HELIX" ] && [ -x "$SCRIPT_DIR/../../../build/release/src/helix" ]; then
+  HELIX="$SCRIPT_DIR/../../../build/release/src/helix"
+fi
+
+exec "$HELIX" -smt2 -no-success --use-portfolio --incremental "$@"

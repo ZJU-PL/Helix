@@ -51,10 +51,12 @@ add_library(helix_core STATIC
     theory/strings/string_reductions.cpp
     theory/strings/string_state.cpp
     theory/strings/base_solver.cpp
+    theory/strings/bounded_sat_weq.cpp
     theory/strings/core_solver.cpp
     theory/strings/parikh_refuter.cpp
     theory/strings/periodic_rewriter.cpp
     theory/strings/extf_solver.cpp
+    theory/strings/morphism_solver.cpp
     theory/strings/symbolic_derive.cpp
     theory/strings/regex_length_abs.cpp
     theory/strings/regexp_solver.cpp
@@ -149,6 +151,7 @@ add_library(helix_core STATIC
     # smtlib2 & solver
     smtlib2/smtlib2_parser.cpp
     smtlib2/helix_solver.cpp
+    smtlib2/portfolio_driver.cpp
     # dimacs
     dimacs/dimacs_parser.cpp
 )

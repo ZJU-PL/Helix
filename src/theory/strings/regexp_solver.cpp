@@ -991,6 +991,10 @@ Clause* RegExpSolver::check_concat_regex_conflicts(bool use_nf) {
     std::deque<StarProj> star_work;
     std::unordered_set<uint64_t> star_seen;
 
+    auto is_subset_charset = [](const CharSet& sub, const CharSet& sup) -> bool {
+        return sub.intersect(sup.complement()).empty();
+    };
+
     auto extract_charclass_star = [&](ReId rid) -> ReId {
         if (rid == kInvalidRe || rid == kReAll || rid >= derive_.num_nodes()) return kInvalidRe;
         const ReNode& nd = derive_.node(rid);
@@ -1006,8 +1010,40 @@ Clause* RegExpSolver::check_concat_regex_conflicts(bool use_nf) {
             derive_.node(nd.b).a == nd.a) {
             return nd.b;
         }
+        // C* ++ D ++ C* with D subset C (e.g. [0-9]* [1-9] [0-9]* from str.to_int(s) > 0)
+        // implies every factor is in C*.
+        if (nd.kind == ReKind::Concat) {
+            ReId s1 = nd.a, rest = nd.b;
+            if (s1 != kReAll && s1 < derive_.num_nodes() &&
+                derive_.node(s1).kind == ReKind::Star &&
+                derive_.node(s1).a != kReAllChar &&
+                derive_.node(derive_.node(s1).a).kind == ReKind::CharClass &&
+                rest < derive_.num_nodes() &&
+                derive_.node(rest).kind == ReKind::Concat &&
+                derive_.node(rest).b == s1 &&
+                derive_.node(rest).a < derive_.num_nodes() &&
+                derive_.node(derive_.node(rest).a).kind == ReKind::CharClass) {
+                const CharSet& cs_c = derive_.node(derive_.node(s1).a).chars;
+                const CharSet& cs_d = derive_.node(derive_.node(rest).a).chars;
+                if (is_subset_charset(cs_d, cs_c)) return s1;
+            }
+        }
         return kInvalidRe;
     };
+
+    // Pre-index str.substr / str.at applications by their base string EQC so factor-closed
+    // CharClass* facts propagate onto substrings BEFORE str.substr/str.at are even reduced!
+    std::unordered_map<CCTerm*, std::vector<CCAppTerm*>> substr_children;
+    for (CCAppTerm* app : state_.extf_terms()) {
+        if (!app || !app->flat_term() || !app->flat_term()->is_application()) continue;
+        std::string_view fn = app->func()->name();
+        if ((fn == smtlib::STR_SUBSTR && app->num_args() == 3) ||
+            (fn == smtlib::STR_AT && app->num_args() == 2)) {
+            if (app->arg(0)) {
+                substr_children[app->arg(0)->rep()].push_back(app);
+            }
+        }
+    }
 
     auto push_star = [&](CCTerm* rep, ReId star_rid, std::vector<Literal> exp) {
         uint64_t key = (static_cast<uint64_t>(rep->id()) << 32) | star_rid;
@@ -1106,6 +1142,16 @@ Clause* RegExpSolver::check_concat_regex_conflicts(bool use_nf) {
                 if (Clause* conf = project_component(arg, cexp)) return conf;
             }
         }
+        // Every str.substr(s, i, n) and str.at(s, i) is a factor of `s`, so s in C* => sub in C*!
+        if (auto sit = substr_children.find(sp.rep); sit != substr_children.end()) {
+            for (CCAppTerm* sub_app : sit->second) {
+                std::vector<Literal> sexp = sp.exp;
+                if (sub_app->arg(0) != sp.rep) {
+                    state_.explain_eq(sp.rep, sub_app->arg(0), sexp);
+                }
+                if (Clause* conf = project_component(sub_app, sexp)) return conf;
+            }
+        }
         if (use_nf) {
             if (const NormalForm* nf = state_.get_normal_form(sp.rep)) {
                 std::vector<Literal> nf_exp = sp.exp;
@@ -1121,6 +1167,47 @@ Clause* RegExpSolver::check_concat_regex_conflicts(bool use_nf) {
                         if (Clause* conf = project_component(cc, nf_exp)) return conf;
                     }
                 }
+            }
+        }
+    }
+
+    // 2a. Eager CharClass* predicate refutation:
+    //     If `s in C*` (including projected onto str.substr / str.at) and an active positive
+    //     str.prefixof(p, s) / str.suffixof(p, s) / str.contains(s, p) has constant `p`
+    //     containing any character outside C, emit an immediate conflict!
+    for (const ActivePred& ap : state_.active_preds()) {
+        if (!ap.polarity || !ap.term || !ap.cc_app || ap.cc_app->num_args() != 2) continue;
+        std::string_view fn = ap.term->function()->name();
+        CCTerm* str_arg = nullptr;
+        CCTerm* pat_arg = nullptr;
+        if (fn == smtlib::STR_PREFIXOF || fn == smtlib::STR_SUFFIXOF) {
+            pat_arg = ap.cc_app->arg(0);
+            str_arg = ap.cc_app->arg(1);
+        } else if (fn == smtlib::STR_CONTAINS) {
+            str_arg = ap.cc_app->arg(0);
+            pat_arg = ap.cc_app->arg(1);
+        } else {
+            continue;
+        }
+        auto fit = eqc_facts.find(str_arg->rep());
+        if (fit == eqc_facts.end()) continue;
+        std::vector<Literal> pexp;
+        Term* pc = state_.explain_const_eqc(pat_arg, pexp);
+        if (!pc) continue;
+        UString up = from_utf8(pc->as_const()->raw_string());
+        if (up.empty()) continue;
+
+        for (const auto& f : fit->second) {
+            ReId star_rid = extract_charclass_star(f.rid);
+            if (star_rid == kInvalidRe) continue;
+            if (!derive_.matches(up, star_rid)) {
+                std::vector<Literal> conf = f.exp;
+                conf.push_back(ap.lit);
+                conf.insert(conf.end(), pexp.begin(), pexp.end());
+                if (str_arg != str_arg->rep()) {
+                    state_.explain_eq(str_arg, str_arg->rep(), conf);
+                }
+                return state_.emit_conflict(conf);
             }
         }
     }

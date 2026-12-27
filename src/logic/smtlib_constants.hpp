@@ -286,5 +286,7 @@ inline constexpr const char* STRINGS_PARIKH = ":strings-parikh";
 inline constexpr const char* STRINGS_PERIODIC = ":strings-periodic";
 inline constexpr const char* STRINGS_LEN_ABS = ":strings-len-abs";
 inline constexpr const char* STRINGS_SPLIT_LIMIT = ":strings-split-limit";
+inline constexpr const char* STRINGS_FMF = ":strings-fmf";
+inline constexpr const char* STRINGS_SAT_BMC = ":strings-sat-bmc";
 
 } // namespace helix::smtlib

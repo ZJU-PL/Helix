@@ -1,0 +1,548 @@
+#include "smtlib2/portfolio_driver.hpp"
+
+#include "logic/smtlib_constants.hpp"
+#include "smtlib2/smtlib2_parser.hpp"
+#include "util/signal_handler.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <sstream>
+
+#if defined(__unix__) || defined(__APPLE__)
+#define HELIX_HAS_POSIX_FORK 1
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace helix {
+
+namespace {
+
+constexpr uint64_t kDefaultPortfolioTimeoutMs = 1200000ULL; // 1200s (SMT-COMP)
+
+template <typename... T>
+bool is_one_of(std::string_view v, T... list) {
+    return ((v == list) || ...);
+}
+
+#ifdef HELIX_HAS_POSIX_FORK
+struct PipePair {
+    int rfd = -1;
+    int wfd = -1;
+
+    PipePair() = default;
+    PipePair(const PipePair&) = delete;
+    PipePair& operator=(const PipePair&) = delete;
+    PipePair(PipePair&& o) noexcept : rfd(o.rfd), wfd(o.wfd) { o.rfd = -1; o.wfd = -1; }
+    PipePair& operator=(PipePair&& o) noexcept {
+        if (this != &o) {
+            close_all();
+            rfd = o.rfd;
+            wfd = o.wfd;
+            o.rfd = -1;
+            o.wfd = -1;
+        }
+        return *this;
+    }
+    ~PipePair() { close_all(); }
+
+    bool open() {
+        int fds[2] = {-1, -1};
+        if (::pipe(fds) != 0) return false;
+        rfd = fds[0];
+        wfd = fds[1];
+        return true;
+    }
+    void set_read_nonblock() {
+        if (rfd >= 0) {
+            int fl = ::fcntl(rfd, F_GETFL, 0);
+            if (fl >= 0) ::fcntl(rfd, F_SETFL, fl | O_NONBLOCK);
+        }
+    }
+    void close_read() {
+        if (rfd >= 0) { ::close(rfd); rfd = -1; }
+    }
+    void close_write() {
+        if (wfd >= 0) { ::close(wfd); wfd = -1; }
+    }
+    void close_all() {
+        close_read();
+        close_write();
+    }
+    // Drain all currently available bytes without blocking. Returns false on EOF.
+    bool drain_into(std::string& dst) {
+        if (rfd < 0) return false;
+        char buf[8192];
+        while (true) {
+            ssize_t n = ::read(rfd, buf, sizeof(buf));
+            if (n > 0) {
+                dst.append(buf, static_cast<size_t>(n));
+            } else if (n == 0) {
+                close_read();
+                return false;
+            } else {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
+                close_read();
+                return false;
+            }
+        }
+    }
+};
+#endif
+
+} // namespace
+
+std::string PortfolioStage::describe() const {
+    std::ostringstream os;
+    if (!label.empty()) os << "[" << label << "] ";
+    os << "timeout_frac=" << timeout_fraction;
+    for (const auto& [k, v] : options) {
+        os << " " << k << "=" << v;
+    }
+    return os.str();
+}
+
+PortfolioDriver::PortfolioDriver(HelixSolver& solver,
+                                 OptionMap& options,
+                                 std::ostream& out,
+                                 PortfolioConfig cfg)
+    : solver_(solver), options_(options), out_(out), cfg_(cfg) {
+    if (cfg_.max_jobs == 0) cfg_.max_jobs = 1;
+}
+
+PortfolioStrategy PortfolioDriver::get_strategy(bool incremental,
+                                                std::string_view logic,
+                                                bool has_strings) {
+    PortfolioStrategy s;
+    if (incremental) {
+        // Incremental track: single in-process configuration (never fork per check-sat).
+        s.add(0.0, "incremental-default");
+        return s;
+    }
+
+    // String logics (QF_S, QF_SLIA, QF_SNIA, or ALL containing strings):
+    //   Stage 1 (10%): fast default (solves ~95% in ms; MorphismSolver + BoundedSatWeq auto)
+    //   Stage 2 (25%): --strings-fmf (pyex / py-conbyte / kaluza / transducer-plus / slent SAT)
+    //   Stage 3 (15%): --strings-sat-bmc (deep Kepler / woorpje word equations)
+    //   Stage 4 (50%): unbounded default with expanded split budget for hard UNSAT/large models
+    if (is_one_of(logic, "QF_S", "QF_SLIA", "QF_SNIA") ||
+        (logic == "ALL" && has_strings)) {
+        s.add(0.10, "strings-default-fast")
+            .set(smtlib::STRINGS_FMF, "false")
+            .set(smtlib::STRINGS_SAT_BMC, "false");
+        s.add(0.25, "strings-fmf")
+            .set(smtlib::STRINGS_FMF, "true")
+            .set(smtlib::STRINGS_SAT_BMC, "false");
+        s.add(0.15, "strings-sat-bmc")
+            .set(smtlib::STRINGS_FMF, "false")
+            .set(smtlib::STRINGS_SAT_BMC, "true");
+        s.add(0.0, "strings-default-deep")
+            .set(smtlib::STRINGS_FMF, "false")
+            .set(smtlib::STRINGS_SAT_BMC, "false")
+            .set(smtlib::STRINGS_SPLIT_LIMIT, "50000");
+        return s;
+    }
+
+    // Nonlinear arithmetic (MCSAT + BV under-approx + diversified search)
+    if (is_one_of(logic, "QF_NIA", "QF_NRA", "QF_NIRA")) {
+        s.add(0.40, "nl-default");
+        s.add(0.30, "nl-tab-seed7")
+            .set(":theory-aware-branching", "true")
+            .set(smtlib::RANDOM_SEED, "7");
+        s.add(0.0, "nl-nodioph")
+            .set(":la-diophantine", "false")
+            .set(smtlib::RANDOM_SEED, "19");
+        return s;
+    }
+
+    // Linear integer arithmetic
+    if (logic == "QF_LIA") {
+        s.add(0.50, "lia-default");
+        s.add(0.0, "lia-tab-seed11")
+            .set(":theory-aware-branching", "true")
+            .set(smtlib::RANDOM_SEED, "11");
+        return s;
+    }
+
+    // Quantified logics (non-HORN)
+    if (logic != "HORN" && !logic.empty() &&
+        !logic.starts_with("QF_") && logic != "ALL") {
+        s.add(0.40, "quant-default");
+        s.add(0.30, "quant-tab-seed13")
+            .set(":theory-aware-branching", "true")
+            .set(smtlib::RANDOM_SEED, "13");
+        s.add(0.0, "quant-prop-unknown")
+            .set(smtlib::PROPAGATE_UNKNOWN_TERMS, "true");
+        return s;
+    }
+
+    // Fast single-engine logics (QF_BV, QF_FP, QF_BVFP, QF_ABV, QF_IDL, QF_LRA, HORN, etc.):
+    // Single stage => runs directly in-process with zero fork overhead.
+    s.add(0.0, "default");
+    return s;
+}
+
+bool PortfolioDriver::script_looks_incremental(std::string_view content) {
+    // Fast single-pass scan (ignoring SMT-LIB line comments and string literals)
+    // to detect `(push`, `(pop`, or >1 `(check-sat` commands.
+    size_t check_count = 0;
+    const size_t n = content.size();
+    bool in_str = false;
+    bool in_quote = false;
+    for (size_t i = 0; i < n; ++i) {
+        char c = content[i];
+        if (in_str) {
+            if (c == '"') {
+                if (i + 1 < n && content[i + 1] == '"') { ++i; continue; }
+                in_str = false;
+            }
+            continue;
+        }
+        if (in_quote) {
+            if (c == '|') in_quote = false;
+            continue;
+        }
+        if (c == ';') {
+            while (i < n && content[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '"') { in_str = true; continue; }
+        if (c == '|') { in_quote = true; continue; }
+        if (c == '(') {
+            size_t j = i + 1;
+            while (j < n && (content[j] == ' ' || content[j] == '\t' ||
+                             content[j] == '\r' || content[j] == '\n')) {
+                ++j;
+            }
+            size_t k = j;
+            while (k < n && content[k] != ' ' && content[k] != '\t' &&
+                   content[k] != '\r' && content[k] != '\n' &&
+                   content[k] != ')' && content[k] != '(' && content[k] != ';') {
+                ++k;
+            }
+            std::string_view cmd = content.substr(j, k - j);
+            if (cmd == "push" || cmd == "pop" || cmd == "reset" || cmd == "reset-assertions") {
+                return true;
+            }
+            if (cmd == "check-sat" || cmd == "check-sat-assuming") {
+                if (++check_count > 1) return true;
+            }
+        }
+    }
+    return false;
+}
+
+uint64_t PortfolioDriver::resolve_total_timeout_ms() const {
+    if (options_.timeout_ms() > 0) {
+        return static_cast<uint64_t>(options_.timeout_ms());
+    }
+    if (const char* env = std::getenv("STAREXEC_WALLCLOCK_LIMIT")) {
+        try {
+            long long secs = std::stoll(env);
+            if (secs > 5) return static_cast<uint64_t>(secs - 2) * 1000ULL;
+            if (secs > 0) return static_cast<uint64_t>(secs) * 1000ULL;
+        } catch (...) {
+        }
+    }
+    return kDefaultPortfolioTimeoutMs;
+}
+
+int PortfolioDriver::run_script(const std::string& content, const std::string& filename) {
+    const bool effective_inc = cfg_.incremental || script_looks_incremental(content);
+
+    SMTLIB2Parser parser(solver_, options_, out_);
+    if (!effective_inc) {
+        parser.set_portfolio_hook(
+            [&](const std::function<void()>& continue_trailing) -> bool {
+                std::string logic =
+                    solver_.theory().has_logic() ? solver_.theory().logic().name() : "ALL";
+                bool has_strings =
+                    solver_.theory().has_logic() && solver_.theory().logic().is_string();
+                PortfolioStrategy strat = get_strategy(/*incremental=*/false, logic, has_strings);
+                if (strat.stages.empty()) return false;
+
+                if (cfg_.dry_run) {
+                    out_ << "; portfolio logic=" << logic
+                         << " total_timeout_ms=" << resolve_total_timeout_ms()
+                         << " max_jobs=" << cfg_.max_jobs << "\n";
+                    for (size_t idx = 0; idx < strat.stages.size(); ++idx) {
+                        out_ << "; stage " << idx << ": " << strat.stages[idx].describe() << "\n";
+                    }
+                    out_.flush();
+                    return true;
+                }
+
+                // Single-stage strategy: apply options in-process with zero fork overhead!
+                if (strat.stages.size() == 1) {
+                    for (const auto& [k, v] : strat.stages[0].options) {
+                        options_.set_from_string(k, v);
+                        solver_.set_option(k, options_.get(k));
+                    }
+                    return false;
+                }
+
+                return run_pool(strat, continue_trailing);
+            });
+    } else if (cfg_.dry_run) {
+        out_ << "; portfolio mode=incremental (single-process, no fork)\n";
+        out_.flush();
+        return 0;
+    }
+
+    return parser.parse_string(content, filename);
+}
+
+bool PortfolioDriver::run_pool(const PortfolioStrategy& strategy,
+                               const std::function<void()>& continue_trailing) {
+#ifndef HELIX_HAS_POSIX_FORK
+    (void)strategy;
+    (void)continue_trailing;
+    return false;
+#else
+    using Clock = std::chrono::steady_clock;
+
+    const uint64_t total_ms = resolve_total_timeout_ms();
+    const auto global_start = Clock::now();
+    const auto global_deadline =
+        global_start + std::chrono::milliseconds(total_ms);
+
+    enum class JobState : uint8_t { Pending, Running, Done };
+    struct Job {
+        PortfolioStage stage;
+        JobState state = JobState::Pending;
+        pid_t pid = -1;
+        PipePair out_pipe;
+        PipePair err_pipe;
+        std::string out_buf;
+        std::string err_buf;
+        Clock::time_point hard_deadline;
+    };
+
+    std::vector<Job> jobs;
+    jobs.reserve(strategy.stages.size());
+    for (const auto& st : strategy.stages) {
+        Job j;
+        j.stage = st;
+        jobs.push_back(std::move(j));
+    }
+
+    size_t next_job = 0;
+    size_t running = 0;
+
+    auto kill_all_running = [&]() {
+        for (auto& j : jobs) {
+            if (j.state == JobState::Running && j.pid > 0) {
+                ::kill(j.pid, SIGKILL);
+                int wst = 0;
+                while (::waitpid(j.pid, &wst, 0) < 0 && errno == EINTR) {}
+                j.pid = -1;
+                j.out_pipe.close_all();
+                j.err_pipe.close_all();
+                j.state = JobState::Done;
+                if (running > 0) --running;
+            }
+        }
+    };
+
+    auto start_next = [&]() -> bool {
+        if (next_job >= jobs.size()) return false;
+        const auto now = Clock::now();
+        if (now >= global_deadline) return false;
+        const uint64_t rem_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(global_deadline - now).count());
+        if (rem_ms == 0) return false;
+
+        Job& job = jobs[next_job];
+        uint64_t stage_ms = rem_ms;
+        if (job.stage.timeout_fraction > 0.0) {
+            uint64_t frac_ms = static_cast<uint64_t>(
+                std::llround(static_cast<double>(total_ms) * job.stage.timeout_fraction));
+            stage_ms = std::min(rem_ms, std::max<uint64_t>(200ULL, frac_ms));
+        }
+
+        if (!job.out_pipe.open()) return false;
+        if (!job.err_pipe.open()) {
+            job.out_pipe.close_all();
+            return false;
+        }
+
+        // Flush stdio/iostreams before fork so buffered bytes are never duplicated.
+        out_.flush();
+        std::cout.flush();
+        std::cerr.flush();
+        size_t pre_fork_oss_len = 0;
+        if (auto* oss = dynamic_cast<std::ostringstream*>(&out_)) {
+            pre_fork_oss_len = oss->str().size();
+        }
+
+        pid_t pid = ::fork();
+        if (pid < 0) {
+            job.out_pipe.close_all();
+            job.err_pipe.close_all();
+            return false;
+        }
+        if (pid == 0) {
+            // Child process: redirect stdout/stderr to pipes, apply stage options,
+            // execute check_sat() + trailing commands, and exit via _exit().
+            int rc = 1;
+            try {
+                if (::dup2(job.out_pipe.wfd, STDOUT_FILENO) < 0) ::_exit(1);
+                if (::dup2(job.err_pipe.wfd, STDERR_FILENO) < 0) ::_exit(1);
+                job.out_pipe.close_all();
+                job.err_pipe.close_all();
+                // Close any inherited sibling pipe fds.
+                for (size_t k = 0; k < next_job; ++k) {
+                    jobs[k].out_pipe.close_all();
+                    jobs[k].err_pipe.close_all();
+                }
+
+                for (const auto& [k, v] : job.stage.options) {
+                    options_.set_from_string(k, v);
+                    solver_.set_option(k, options_.get(k));
+                }
+                // Apply per-stage soft timeout so solver stops cleanly if needed.
+                options_.set_from_string(smtlib::TIMEOUT, std::to_string(stage_ms));
+                solver_.set_option(smtlib::TIMEOUT, options_.get(smtlib::TIMEOUT));
+
+                LBool res = solver_.check_sat();
+                if (res == LBool::SAT || res == LBool::UNSAT) {
+                    out_ << lbool_to_string(res) << "\n";
+                    out_.flush();
+                    rc = 0;
+                    // Run trailing commands ((get-model), (get-unsat-core), (exit), etc.)
+                    // in the winning child so Model Validation & Unsat Core tracks work seamlessly!
+                    if (continue_trailing) {
+                        continue_trailing();
+                    }
+                    if (cfg_.print_stats) {
+                        std::cerr << solver_.statistics_report();
+                        std::cerr.flush();
+                    }
+                    out_.flush();
+                    // If caller supplied an in-memory ostringstream (e.g. unit tests),
+                    // forward newly appended bytes through the stdout pipe.
+                    if (auto* oss = dynamic_cast<std::ostringstream*>(&out_)) {
+                        std::string s = oss->str();
+                        if (s.size() > pre_fork_oss_len) {
+                            const char* p = s.data() + pre_fork_oss_len;
+                            size_t rem = s.size() - pre_fork_oss_len;
+                            while (rem > 0) {
+                                ssize_t w = ::write(STDOUT_FILENO, p, rem);
+                                if (w <= 0) break;
+                                p += w;
+                                rem -= static_cast<size_t>(w);
+                            }
+                        }
+                    }
+                    std::cout.flush();
+                    std::cerr.flush();
+                }
+            } catch (...) {
+                rc = 1;
+            }
+            ::_exit(rc);
+        }
+
+        // Parent process
+        job.pid = pid;
+        job.out_pipe.close_write();
+        job.err_pipe.close_write();
+        job.out_pipe.set_read_nonblock();
+        job.err_pipe.set_read_nonblock();
+        // Allow a brief grace window beyond soft stage_ms for trailing (get-model) printing,
+        // strictly clamped by global_deadline.
+        const auto grace_deadline = now + std::chrono::milliseconds(stage_ms + 200ULL);
+        job.hard_deadline = std::min(global_deadline, grace_deadline);
+        job.state = JobState::Running;
+        ++next_job;
+        ++running;
+        return true;
+    };
+
+    while (next_job < jobs.size() || running > 0) {
+        if (SignalHandler::received_signal() != 0) {
+            kill_all_running();
+            return true;
+        }
+        while (next_job < jobs.size() && running < cfg_.max_jobs) {
+            if (!start_next()) break;
+        }
+        if (running == 0) break;
+
+        // Non-blocking poll on all open read pipes (10ms tick) to prevent 64KB pipe deadlock
+        // and react immediately when a worker finishes.
+        std::vector<struct pollfd> pfds;
+        pfds.reserve(running * 2);
+        for (const auto& j : jobs) {
+            if (j.state != JobState::Running) continue;
+            if (j.out_pipe.rfd >= 0) pfds.push_back(pollfd{j.out_pipe.rfd, POLLIN, 0});
+            if (j.err_pipe.rfd >= 0) pfds.push_back(pollfd{j.err_pipe.rfd, POLLIN, 0});
+        }
+        if (!pfds.empty()) {
+            (void)::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 10);
+        } else {
+            ::usleep(5000);
+        }
+
+        const auto now = Clock::now();
+        for (auto& j : jobs) {
+            if (j.state != JobState::Running) continue;
+            j.out_pipe.drain_into(j.out_buf);
+            j.err_pipe.drain_into(j.err_buf);
+
+            int wst = 0;
+            pid_t r = ::waitpid(j.pid, &wst, WNOHANG);
+            if (r == j.pid) {
+                j.out_pipe.drain_into(j.out_buf);
+                j.err_pipe.drain_into(j.err_buf);
+                j.out_pipe.close_all();
+                j.err_pipe.close_all();
+                j.pid = -1;
+                j.state = JobState::Done;
+                --running;
+
+                if (WIFEXITED(wst) && WEXITSTATUS(wst) == 0) {
+                    kill_all_running();
+                    if (!j.err_buf.empty()) {
+                        std::cerr.write(j.err_buf.data(), static_cast<std::streamsize>(j.err_buf.size()));
+                        std::cerr.flush();
+                    }
+                    if (!j.out_buf.empty()) {
+                        out_.write(j.out_buf.data(), static_cast<std::streamsize>(j.out_buf.size()));
+                        out_.flush();
+                    }
+                    return true;
+                }
+            } else if (now >= j.hard_deadline || now >= global_deadline) {
+                ::kill(j.pid, SIGKILL);
+                while (::waitpid(j.pid, &wst, 0) < 0 && errno == EINTR) {}
+                j.pid = -1;
+                j.out_pipe.close_all();
+                j.err_pipe.close_all();
+                j.state = JobState::Done;
+                --running;
+            }
+        }
+        if (now >= global_deadline) {
+            kill_all_running();
+            break;
+        }
+    }
+
+    if (SignalHandler::received_signal() == 0) {
+        out_ << "unknown\n";
+        out_.flush();
+    }
+    return true;
+#endif
+}
+
+} // namespace helix

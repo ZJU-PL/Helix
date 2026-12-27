@@ -126,6 +126,8 @@ void OptionMap::init_defaults() {
     strings_periodic_ = true;
     strings_len_abs_ = true;
     strings_split_limit_ = 5000;
+    strings_fmf_ = false;
+    strings_sat_bmc_ = false;
     logger_.set_loglevel(verbosity_);
     check_type_ = CheckType::FULL;
     simplify_check_type_ = CheckType::QUICK;
@@ -259,7 +261,9 @@ bool OptionMap::has_option(std::string_view key) const {
            key == smtlib::STRINGS_PARIKH ||
            key == smtlib::STRINGS_PERIODIC ||
            key == smtlib::STRINGS_LEN_ABS ||
-           key == smtlib::STRINGS_SPLIT_LIMIT;
+           key == smtlib::STRINGS_SPLIT_LIMIT ||
+           key == smtlib::STRINGS_FMF ||
+           key == smtlib::STRINGS_SAT_BMC;
 }
 
 void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
@@ -593,6 +597,8 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
         strings_split_limit_ = v;
         return;
     }
+    if (key == smtlib::STRINGS_FMF) { strings_fmf_ = as_bool(); return; }
+    if (key == smtlib::STRINGS_SAT_BMC) { strings_sat_bmc_ = as_bool(); return; }
 
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
@@ -729,6 +735,8 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == smtlib::STRINGS_PERIODIC) return strings_periodic_;
     if (key == smtlib::STRINGS_LEN_ABS) return strings_len_abs_;
     if (key == smtlib::STRINGS_SPLIT_LIMIT) return strings_split_limit_;
+    if (key == smtlib::STRINGS_FMF) return strings_fmf_;
+    if (key == smtlib::STRINGS_SAT_BMC) return strings_sat_bmc_;
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
 

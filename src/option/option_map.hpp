@@ -194,6 +194,8 @@ public:
     bool strings_periodic() const noexcept { return strings_periodic_; }
     bool strings_len_abs() const noexcept { return strings_len_abs_; }
     int64_t strings_split_limit() const noexcept { return strings_split_limit_; }
+    bool strings_fmf() const noexcept { return strings_fmf_; }
+    bool strings_sat_bmc() const noexcept { return strings_sat_bmc_; }
 
     LogProxy& logger() const noexcept { return logger_; }
 
@@ -308,6 +310,8 @@ private:
     bool strings_periodic_ = true;
     bool strings_len_abs_ = true;
     int64_t strings_split_limit_ = 5000;
+    bool strings_fmf_ = false;
+    bool strings_sat_bmc_ = false;
 };
 
 } // namespace helix

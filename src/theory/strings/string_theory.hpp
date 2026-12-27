@@ -13,7 +13,9 @@
 
 namespace helix::strings {
 
+class BoundedSatWeqSolver;
 class ExtfSolver;
+class MorphismSolver;
 class PeriodicRewriter;
 class RegExpSolver;
 
@@ -59,7 +61,7 @@ public:
     Clause* final_check() override;
     Literal get_propagated_literal() override { return Literal(); }
     Clause* get_unit_clause(Literal) override { return nullptr; }
-    Literal get_suggestion() override { return Literal(); }
+    Literal get_suggestion() override;
     Literal select_polarity(Literal lit) override;
     int check_completeness() override;
     void backtrack_all() override;
@@ -69,6 +71,11 @@ public:
 
 private:
     bool has_unhandled_constraints() const;
+    // Finite Model Finding (`--strings-fmf`): enforces a backtrack-safe geometric
+    // upper bound `B_K => sum(len(input_vars)) <= K` (K = 0,1,2,4,...,512).
+    // Returns true if a new FMF guard decision was queued or a conflict occurred.
+    bool check_fmf();
+    void reset_fmf_state();
 
     StringState state_;
     BaseSolver base_;
@@ -77,9 +84,17 @@ private:
     StringModelBuilder model_builder_;
 
     // Sub-solvers plugged in when Phase 3 (extf) and Phase 4 (regex) are linked.
+    std::unique_ptr<BoundedSatWeqSolver> sat_weq_;
     std::unique_ptr<ExtfSolver> extf_;
+    std::unique_ptr<MorphismSolver> morphism_;
     std::unique_ptr<PeriodicRewriter> periodic_;
     std::unique_ptr<RegExpSolver> regexp_;
+
+    // FMF state (reset on start_check() and pop())
+    bool fmf_initialized_ = false;
+    std::vector<CCTerm*> fmf_vars_;
+    Term* fmf_sum_term_ = nullptr;
+    std::unordered_map<int64_t, Term*> fmf_guards_;
 };
 
 } // namespace helix::strings

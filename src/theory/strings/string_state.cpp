@@ -215,6 +215,7 @@ void StringState::backtrack_all() {
     reduced_sat_.clear();
     reduced_sat_order_.clear();
     lit_reduced_sat_marks_.clear();
+    suggested_terms_.clear();
     pending_conflict_ = nullptr;
     sent_lemma_ = false;
 }
@@ -278,8 +279,29 @@ void StringState::reset_check_state() {
 void StringState::reset_check_sat_counters() {
     splits_used_ = 0;
     incomplete_ = false;
+    suggested_terms_.clear();
     pending_conflict_ = nullptr;
     sent_lemma_ = false;
+}
+
+void StringState::suggest_decision_term(Term* bool_term) {
+    if (!bool_term) return;
+    if (suggested_terms_.size() >= 64) return;
+    if (!suggested_terms_.empty() && suggested_terms_.back() == bool_term) return;
+    suggested_terms_.push_back(bool_term);
+}
+
+Literal StringState::pop_suggestion() {
+    while (!suggested_terms_.empty()) {
+        Term* t = suggested_terms_.back();
+        suggested_terms_.pop_back();
+        if (!t) continue;
+        Literal lit = clausifier_.find_literal(t);
+        if (!lit.is_null() && engine_.is_undecided(lit)) {
+            return lit;
+        }
+    }
+    return Literal{};
 }
 
 void StringState::register_term(Term* t, CCTerm* cc_term) {

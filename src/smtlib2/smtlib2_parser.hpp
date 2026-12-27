@@ -35,6 +35,12 @@ public:
     void set_ignore_check(bool v) noexcept { ignore_check_ = v; }
     // When true (-horn mode), default to HORN logic and implicitly run check-sat on EOF if omitted.
     void set_horn_mode(bool v) noexcept { horn_mode_ = v; }
+    // Optional portfolio hook invoked right before the first top-level (check-sat) when
+    // no push/pop has been seen. Receives a callback that executes any trailing commands
+    // (such as get-model / get-unsat-core / exit) in the winning worker.
+    // Returns true if the portfolio handled solving and trailing commands.
+    using PortfolioHook = std::function<bool(const std::function<void()>&)>;
+    void set_portfolio_hook(PortfolioHook hook) { portfolio_hook_ = std::move(hook); }
     bool had_error() const noexcept { return had_error_; }
 
     // Optional set of datatype names pre-seeded from a caller's Theory (e.g. Optimize::from_string).
@@ -197,6 +203,8 @@ private:
     bool ignore_check_ = false;
     bool horn_mode_ = false;
     bool had_check_sat_ = false;
+    bool had_push_pop_ = false;
+    PortfolioHook portfolio_hook_;
     int include_depth_ = 0;
     const std::unordered_set<std::string>* preseeded_dts_ = nullptr;
     std::unordered_set<std::string> script_dts_;

@@ -134,6 +134,8 @@ void HelixSolver::init_engine() {
         scfg.strings_periodic = options_.strings_periodic();
         scfg.strings_len_abs = options_.strings_len_abs();
         scfg.split_limit = options_.strings_split_limit();
+        scfg.strings_fmf = options_.strings_fmf();
+        scfg.strings_sat_bmc = options_.strings_sat_bmc();
         strings_->set_config(scfg);
     }
     clausifier_->set_string_theory(strings_.get());
@@ -494,13 +496,16 @@ void HelixSolver::set_option(std::string_view opt, const OptionValue& value) {
         quant_->set_propagate_unknown_aux(options_.propagate_unknown_aux());
     } else if ((opt == smtlib::STRINGS_EXP || opt == smtlib::STRINGS_PARIKH ||
                 opt == smtlib::STRINGS_PERIODIC || opt == smtlib::STRINGS_LEN_ABS ||
-                opt == smtlib::STRINGS_SPLIT_LIMIT) && strings_) {
+                opt == smtlib::STRINGS_SPLIT_LIMIT || opt == smtlib::STRINGS_FMF ||
+                opt == smtlib::STRINGS_SAT_BMC) && strings_) {
         strings::StringConfig scfg;
         scfg.strings_exp = options_.strings_exp();
         scfg.strings_parikh = options_.strings_parikh();
         scfg.strings_periodic = options_.strings_periodic();
         scfg.strings_len_abs = options_.strings_len_abs();
         scfg.split_limit = options_.strings_split_limit();
+        scfg.strings_fmf = options_.strings_fmf();
+        scfg.strings_sat_bmc = options_.strings_sat_bmc();
         strings_->set_config(scfg);
     } else if (opt == smtlib::PRODUCE_PROOFS || opt == smtlib::PRODUCE_INTERPOLANTS ||
                opt == smtlib::PRODUCE_UNSAT_CORES ||
