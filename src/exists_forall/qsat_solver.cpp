@@ -103,9 +103,19 @@ bool matrix_supported(Term* root,
             } else if (app->num_params() > 0 && fn->is_uninterpreted() &&
                        !fn->is_defined() && !fn->is_constructor() &&
                        !fn->is_selector() && !fn->is_tester()) {
-                // Reject any n-ary uninterpreted function (both over bound vars and ground UF
-                // terms) so multi-level solvers never diverge on UF interpretations.
-                return false;
+                // Disallow UF applied to quantified variables; ground UF terms over MBP-supported
+                // sorts are Ackermannized into level-0 variables + congruence axioms below!
+                for (TermVariable* fv : app->free_vars()) {
+                    if (qvars.count(fv)) return false;
+                }
+                if (!sort_supported_for_qsat(app->sort(), has_bv, has_arith, has_dt, has_arr)) {
+                    return false;
+                }
+                for (Term* p : app->parameters()) {
+                    if (!sort_supported_for_qsat(p->sort(), has_bv, has_arith, has_dt, has_arr)) {
+                        return false;
+                    }
+                }
             }
             // Disallow nonlinear multiplication/division on quantified arithmetic variables
             std::string_view nm = fn->name();
@@ -592,9 +602,85 @@ bool qsat_analyze(Theory& th, std::span<Term* const> assertions, QsatProblem& ou
         return false;
     }
 
+    // Step 2: Bottom-up Ackermannization of any ground n-ary UF applications (e.g. `f(a)`, `f(g(a))`).
+    // Replaces each distinct ground UF app with a fresh level-0 TermVariable* and records pairwise
+    // congruence axioms `(and (= a1 b1) ...) => (= v_a v_b)` on `out_prob.level0_axioms`.
+    std::vector<TermVariable*> ack_level0_vars;
+    {
+        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> memo;
+        std::unordered_map<FunctionSymbol*, std::vector<size_t>> by_fn;
+        uint32_t ack_ctr = 0;
+        bool ack_overflow = false;
+
+        auto ack_rewrite = [&](auto&& self, Term* raw) -> Term* {
+            if (!raw || ack_overflow) return nullptr;
+            if (auto it = memo.find(raw); it != memo.end()) return it->second;
+            if (raw->is_annotated()) return memo[raw] = self(self, raw->as_annot()->subterm());
+            if (!raw->is_application()) return memo[raw] = raw;
+
+            auto* app = raw->as_app();
+            FunctionSymbol* fn = app->function();
+            std::vector<Term*> new_args;
+            new_args.reserve(app->num_params());
+            bool changed = false;
+            for (Term* p : app->parameters()) {
+                Term* np = self(self, p);
+                if (!np) return nullptr;
+                if (np != p) changed = true;
+                new_args.push_back(np);
+            }
+
+            if (app->num_params() > 0 && fn->is_uninterpreted() &&
+                !fn->is_defined() && !fn->is_constructor() &&
+                !fn->is_selector() && !fn->is_tester() && !fn->is_model_value()) {
+                auto& bucket = by_fn[fn];
+                for (size_t ei : bucket) {
+                    if (out_prob.ack_entries[ei].ack_args == new_args) {
+                        return memo[raw] = out_prob.ack_entries[ei].ack_var;
+                    }
+                }
+                if (bucket.size() >= 24u) {
+                    ack_overflow = true;
+                    return nullptr;
+                }
+                TermVariable* av = th.create_fresh_term_variable(
+                    "ack_" + std::to_string(ack_ctr++), app->sort());
+                size_t ei = out_prob.ack_entries.size();
+                out_prob.ack_entries.push_back(QsatAckEntry{fn, std::move(new_args), av, raw});
+                bucket.push_back(ei);
+                ack_level0_vars.push_back(av);
+                return memo[raw] = av;
+            }
+
+            Term* res = changed ? th.term(fn, new_args) : raw;
+            return memo[raw] = res;
+        };
+
+        Term* ack_mat = ack_rewrite(ack_rewrite, matrix);
+        if (ack_overflow || !ack_mat) return false;
+        matrix = ack_mat;
+
+        for (const auto& [fn, idxs] : by_fn) {
+            for (size_t i = 0; i < idxs.size(); ++i) {
+                for (size_t j = i + 1; j < idxs.size(); ++j) {
+                    const auto& ei = out_prob.ack_entries[idxs[i]];
+                    const auto& ej = out_prob.ack_entries[idxs[j]];
+                    std::vector<Term*> eqs;
+                    eqs.reserve(ei.ack_args.size());
+                    for (size_t k = 0; k < ei.ack_args.size(); ++k) {
+                        eqs.push_back(th.mk_eq(ei.ack_args[k], ej.ack_args[k]));
+                    }
+                    Term* lhs = mk_conj_clean(th, eqs);
+                    Term* rhs = th.mk_eq(ei.ack_var, ej.ack_var);
+                    out_prob.level0_axioms.push_back(th.mk_implies(lhs, rhs));
+                }
+            }
+        }
+    }
+
     // Build strictly alternating blocks starting at level 0 = Existential
     out_prob.blocks.clear();
-    out_prob.blocks.push_back(QsatBlock{/*is_exists=*/true, {}, std::move(free_consts)});
+    out_prob.blocks.push_back(QsatBlock{/*is_exists=*/true, std::move(ack_level0_vars), std::move(free_consts)});
     for (const QEntry& qe : prefix) {
         if (out_prob.blocks.back().is_exists == qe.is_exists) {
             out_prob.blocks.back().bound_vars.push_back(qe.var);
@@ -675,6 +761,7 @@ bool QsatSolver::can_handle(const Theory& th) {
 void QsatSolver::reset() {
     model_vals_.clear();
     orig_free_order_.clear();
+    ack_fn_models_.clear();
 }
 
 QsatResult QsatSolver::solve(std::span<Term* const> assertions,
@@ -717,6 +804,14 @@ QsatResult QsatSolver::solve(std::span<Term* const> assertions,
         if (!wg) return QsatResult::UNSUPPORTED;
         ls->solver->assert_term(wg);
         level_assertions[i].push_back(g);
+        if (i == 0) {
+            for (Term* ax : prob.level0_axioms) {
+                Term* wax = ls->to_worker(ax);
+                if (!wax) return QsatResult::UNSUPPORTED;
+                ls->solver->assert_term(wax);
+                level_assertions[0].push_back(ax);
+            }
+        }
         solvers.push_back(std::move(ls));
     }
 
@@ -883,9 +978,36 @@ QsatResult QsatSolver::solve(std::span<Term* const> assertions,
         if (lvl == 1) {
             // Universal player has NO counterexample to level-0 choice -> SAT!
             model_vals_.clear();
+            ack_fn_models_.clear();
             for (Term* fc : orig_free_order_) {
                 if (auto it = level_vals[0].find(fc); it != level_vals[0].end()) {
                     model_vals_[fc] = it->second;
+                }
+            }
+            if (!prob.ack_entries.empty()) {
+                std::unordered_map<FunctionSymbol*, size_t> fn_to_idx;
+                for (const QsatAckEntry& ae : prob.ack_entries) {
+                    auto vit = level_vals[0].find(ae.ack_var);
+                    if (vit == level_vals[0].end() || !vit->second) continue;
+                    Term* ret_v = vit->second;
+                    if (ae.orig_app) model_vals_[ae.orig_app] = ret_v;
+                    std::vector<Term*> arg_vs;
+                    arg_vs.reserve(ae.ack_args.size());
+                    bool ok = true;
+                    for (Term* a : ae.ack_args) {
+                        Term* av = solvers[0]->eval_parent(a);
+                        if (!av || !av->free_vars().empty()) { ok = false; break; }
+                        arg_vs.push_back(av);
+                    }
+                    if (!ok) continue;
+                    auto [fit, ins] = fn_to_idx.emplace(ae.fn, ack_fn_models_.size());
+                    if (ins) ack_fn_models_.push_back(AckFnModel{ae.fn, {}});
+                    auto& entries = ack_fn_models_[fit->second].entries;
+                    bool dup = false;
+                    for (const auto& [ea, _] : entries) {
+                        if (ea == arg_vs) { dup = true; break; }
+                    }
+                    if (!dup) entries.emplace_back(std::move(arg_vs), ret_v);
                 }
             }
             return QsatResult::SAT;
@@ -1057,6 +1179,34 @@ std::string QsatSolver::format_model() const {
         oss << "  (define-fun " << print_term::quote_identifier(fn->name())
             << " () " << fn->return_sort()->to_string() << "\n    "
             << print_term::format_term(it->second, false) << ")\n";
+    }
+    for (const AckFnModel& fm : ack_fn_models_) {
+        if (!fm.fn || fm.entries.empty()) continue;
+        oss << "  (define-fun " << print_term::quote_identifier(fm.fn->name()) << " (";
+        const auto& ps = fm.fn->param_sorts();
+        for (size_t i = 0; i < ps.size(); ++i) {
+            if (i > 0) oss << " ";
+            oss << "(x!" << i << " " << ps[i]->to_string() << ")";
+        }
+        oss << ") " << fm.fn->return_sort()->to_string() << "\n    ";
+        // Build right-nested ITE chain ending in the last entry's return value as default
+        for (size_t i = 0; i + 1 < fm.entries.size(); ++i) {
+            const auto& [args, ret] = fm.entries[i];
+            oss << "(ite ";
+            if (args.size() == 1) {
+                oss << "(= x!0 " << print_term::format_term(args[0], false) << ")";
+            } else {
+                oss << "(and";
+                for (size_t k = 0; k < args.size(); ++k) {
+                    oss << " (= x!" << k << " " << print_term::format_term(args[k], false) << ")";
+                }
+                oss << ")";
+            }
+            oss << " " << print_term::format_term(ret, false) << " ";
+        }
+        oss << print_term::format_term(fm.entries.back().second, false);
+        for (size_t i = 0; i + 1 < fm.entries.size(); ++i) oss << ")";
+        oss << ")\n";
     }
     oss << ")";
     return oss.str();

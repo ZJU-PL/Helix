@@ -27,9 +27,18 @@ struct QsatBlock {
     std::vector<Term*> free_consts;        // level-0 original free 0-ary constants only
 };
 
+struct QsatAckEntry {
+    FunctionSymbol* fn = nullptr;
+    std::vector<Term*> ack_args;     // Ackermannized ground arguments (over level-0 symbols)
+    TermVariable* ack_var = nullptr; // Fresh level-0 variable representing this UF application
+    Term* orig_app = nullptr;        // Original ground UF application in parent Theory
+};
+
 struct QsatProblem {
     std::vector<QsatBlock> blocks; // strictly alternating: blocks[0]=EX, blocks[1]=FA, blocks[2]=EX, ...
     Term* matrix = nullptr;        // quantifier-free matrix over blocks[i].bound_vars & blocks[0].free_consts
+    std::vector<Term*> level0_axioms;        // Ackermann congruence axioms over level-0 symbols
+    std::vector<QsatAckEntry> ack_entries;   // Ground UF Ackermannization table (bottom-up order)
     bool has_bv = false;
     bool has_arith = false;
     bool has_dt = false;
@@ -63,11 +72,17 @@ public:
     }
 
 private:
+    struct AckFnModel {
+        FunctionSymbol* fn = nullptr;
+        std::vector<std::pair<std::vector<Term*>, Term*>> entries;
+    };
+
     Theory& th_;
     [[maybe_unused]] LogProxy& logger_;
     TerminationRequest* term_req_;
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> model_vals_;
     std::vector<Term*> orig_free_order_;
+    std::vector<AckFnModel> ack_fn_models_;
 };
 
 } // namespace helix::ef

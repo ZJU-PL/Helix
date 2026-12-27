@@ -2132,7 +2132,7 @@ static void test_qsat_solver() {
         CHECK(trim(run_smt2(dt_unsat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "unsat");
     }
 
-    // 6. Direct QsatSolver API + graceful UNSUPPORTED fallback on UF (both bound & ground UF)
+    // 6. Direct QsatSolver API: bound UF rejected, ground UF Ackermannized (flat + nested + congruence + model!)
     {
         Theory th;
         th.set_logic(Logics::value_of("UFLIA"));
@@ -2146,12 +2146,72 @@ static void test_qsat_solver() {
         Term* arr[1] = {qf};
         CHECK(qs.solve(arr) == ef::QsatResult::UNSUPPORTED);
 
-        // Ground UF `f(a)` inside quantified matrix must also be rejected cleanly
-        Term* a = th.term(th.declare_fun("uf_a", {}, is));
-        Term* qf_ground = th.forall(std::span<TermVariable* const>(&xv, 1),
-                                    th.mk_eq(th.term(f, a), xv));
-        Term* arr2[1] = {qf_ground};
-        CHECK(qs.solve(arr2) == ef::QsatResult::UNSUPPORTED);
+        // Ground UF SAT with 3-alternation + model extraction `(get-value ((f a)))` & `(get-model)`
+        const std::string guf_sat = R"(
+            (set-logic UFLIA)
+            (set-option :produce-models true)
+            (declare-fun f (Int) Int)
+            (declare-const a Int)
+            (assert (= a 2))
+            (assert (= (f a) 7))
+            (assert (forall ((x Int)) (exists ((y Int)) (= (+ x y) (f a)))))
+            (check-sat)
+            (get-value (a (f a)))
+            (get-model)
+        )";
+        std::string out = trim(run_smt2(guf_sat, {{":qsat-solver", "on"}, {":ef-solver", "off"}}));
+        CHECK(out.find("sat") != std::string::npos);
+        CHECK(out.find("((f a) 7)") != std::string::npos);
+        CHECK(out.find("define-fun f") != std::string::npos);
+
+        // Ground UF Ackermann congruence UNSAT: a = b => f(a) = f(b), contradicting y + f(a) = x /\ y + f(b) = x + 1
+        const std::string guf_cong_unsat = R"(
+            (set-logic UFLIA)
+            (declare-fun f (Int) Int)
+            (declare-const a Int)
+            (declare-const b Int)
+            (assert (= a b))
+            (assert (forall ((x Int))
+                      (exists ((y Int))
+                        (and (= (+ y (f a)) x) (= (+ y (f b)) (+ x 1))))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(guf_cong_unsat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "unsat");
+
+        // Nested ground UF Ackermann congruence UNSAT: g(a) = b => f(g(a)) = f(b)
+        const std::string guf_nested_unsat = R"(
+            (set-logic UFLIA)
+            (declare-fun f (Int) Int)
+            (declare-fun g (Int) Int)
+            (declare-const a Int)
+            (declare-const b Int)
+            (assert (= (g a) b))
+            (assert (forall ((x Int))
+                      (exists ((y Int))
+                        (and (= (+ y (f (g a))) x) (= (+ y (f b)) (+ x 1))))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(guf_nested_unsat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "unsat");
+
+        // Nested ground UF SAT when g(a) != b is allowed (distinct f(g(a)) and f(b)!)
+        const std::string guf_nested_sat = R"(
+            (set-logic UFLIA)
+            (set-option :produce-models true)
+            (declare-fun f (Int) Int)
+            (declare-fun g (Int) Int)
+            (declare-const a Int)
+            (declare-const b Int)
+            (assert (forall ((x Int))
+                      (exists ((y Int))
+                        (and (= (+ y (f (g a))) x) (= (+ y (f b)) (+ x 1))))))
+            (check-sat)
+            (get-value (a b (g a) (f (g a)) (f b)))
+            (get-model)
+        )";
+        std::string nout = trim(run_smt2(guf_nested_sat, {{":qsat-solver", "on"}, {":ef-solver", "off"}}));
+        CHECK(nout.find("sat") != std::string::npos);
+        CHECK(nout.find("define-fun f") != std::string::npos);
+        CHECK(nout.find("define-fun g") != std::string::npos);
     }
 
     std::cout << "[PASS] test_qsat_solver\n";
