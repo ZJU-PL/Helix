@@ -1074,6 +1074,23 @@ Clause* RegExpSolver::check_concat_regex_conflicts(bool use_nf) {
             }
             std::vector<Literal> cexp = base_exp;
             if (comp_cc != crep) state_.explain_eq(comp_cc, crep, cexp);
+            // Check immediate conflict between projected C* and any active membership on `crep`
+            // (e.g. `x in [0-9]+` projected onto `substr(x, 1, 3)` conflicts with `prefixof("-", substr)`!).
+            if (auto mit = eqc_mems.find(crep); mit != eqc_mems.end()) {
+                for (const auto& cm : mit->second) {
+                    if (cm.eff_rid == kInvalidRe || cm.eff_rid == kReAll) continue;
+                    ReId inter = derive_.mk_inter(sp.star_rid, cm.eff_rid);
+                    if (derive_.is_empty(inter, 512) == true) {
+                        std::vector<Literal> conf = cexp;
+                        conf.push_back(cm.mem->lit);
+                        if (cm.mem->str_term && cm.mem->str_term != crep) {
+                            state_.explain_eq(cm.mem->str_term, crep, conf);
+                        }
+                        conf.insert(conf.end(), cm.re_exp.begin(), cm.re_exp.end());
+                        return state_.emit_conflict(conf);
+                    }
+                }
+            }
             uint64_t key = (static_cast<uint64_t>(crep->id()) << 32) | sp.star_rid;
             if (star_seen.insert(key).second) {
                 eqc_facts[crep].push_back({sp.star_rid, cexp});
@@ -1105,6 +1122,42 @@ Clause* RegExpSolver::check_concat_regex_conflicts(bool use_nf) {
                     }
                 }
             }
+        }
+    }
+
+    // 2b. Propagate CharClass* character-code LIA bounds to any EQC that has an active
+    //     str.to_code term: `crep in C* /\ len(crep) == 1 => to_code(crep) in C`!
+    //     (E.g. `x in [0-1]+`, `A = str.at(x, i)` => `48 <= to_code(A) <= 49`, immediately
+    //      pruning impossible digit values in add_binary / addStrings / restoreIpAddresses!)
+    for (CCTerm* crep : state_.string_eqcs()) {
+        const EqcInfo* info = state_.get_eqc_info(crep);
+        if (!info || !info->code_term || !info->code_arg) continue;
+        auto fit = eqc_facts.find(crep);
+        if (fit == eqc_facts.end()) continue;
+        for (const auto& f : fit->second) {
+            ReId star_rid = extract_charclass_star(f.rid);
+            if (star_rid == kInvalidRe) continue;
+            const ReNode& snd = derive_.node(star_rid);
+            if (snd.kind != ReKind::Star || derive_.node(snd.a).kind != ReKind::CharClass) continue;
+            const CharSet& cs = derive_.node(snd.a).chars;
+            if (cs.empty() || cs.is_full() || cs.intervals().size() > 4) continue;
+            Term* arg_t = info->code_arg->flat_term();
+            Term* cs_c = mk_charset_constraint(arg_t, cs);
+            if (cs_c == state_.th().true_term()) continue;
+            std::vector<Literal> lexp = f.exp;
+            if (info->code_arg != crep) state_.explain_eq(crep, info->code_arg, lexp);
+            LenBounds lb = state_.get_len_bounds(crep);
+            Term* concl = nullptr;
+            if (lb.has_lb && lb.has_ub && lb.lb == BigInt(1) && lb.ub == BigInt(1)) {
+                lexp.insert(lexp.end(), lb.lb_reasons.begin(), lb.lb_reasons.end());
+                lexp.insert(lexp.end(), lb.ub_reasons.begin(), lb.ub_reasons.end());
+                concl = cs_c;
+            } else {
+                Term* len1 = state_.th().mk_eq(state_.mk_len(arg_t), state_.mk_int(1));
+                concl = state_.th().mk_implies(len1, cs_c);
+            }
+            state_.emit_lemma(lexp, concl, /*is_split=*/false);
+            if (state_.has_conflict()) return state_.take_conflict();
         }
     }
 
@@ -1696,6 +1749,176 @@ Clause* RegExpSolver::check_memberships() {
         const NormalForm* nf = state_.get_normal_form(rep);
         if (!nf) continue;
 
+        // Batched Case 1b-star: for a multi-component NormalForm `c_0 ++ ... ++ c_{k-1}`,
+        // factor-closed `CharClass*` (and `CharClass+`) memberships decompose EXACTLY across
+        // components WITHOUT character-by-character derivative unfolding!
+        //   c_0 ++ ... ++ c_{k-1} in C*  <=>  /\_{i} (c_i in C*)
+        //   c_0 ++ ... ++ c_{k-1} in C+  <=>  (len >= 1) /\ /\_{i} (c_i in C*)
+        // Intersecting all such memberships on `rep` first collapses N negative single-char
+        // `~contains` constraints into ONE single `CharClass*` membership per component!
+        if (nf->components.size() >= 2) {
+            struct StarItem {
+                const ActiveMembership* mem = nullptr;
+                ReId star_rid = kInvalidRe;
+                bool needs_nonempty = false;
+                std::vector<Literal> re_exp;
+            };
+            std::vector<StarItem> star_items;
+            for (const auto& m : info->memberships) {
+                if (state_.is_reduced_global(m.term) || state_.is_reduced_sat(m.term)) continue;
+                std::vector<Literal> re_exp;
+                Term* res_re = resolve_regex_term(m.re_term, re_exp, /*use_nf=*/true);
+                ReId raw_rid = derive_.compile(res_re);
+                if (raw_rid == kInvalidRe) continue;
+                ReId eff_rid = m.polarity ? raw_rid : derive_.mk_comp(raw_rid);
+                if (eff_rid == kReAll || eff_rid == kReNone || eff_rid >= derive_.num_nodes()) continue;
+                const ReNode& nd = derive_.node(eff_rid);
+                ReId srid = kInvalidRe;
+                bool need_ne = false;
+                if (nd.kind == ReKind::Star && nd.a != kReAllChar &&
+                    derive_.node(nd.a).kind == ReKind::CharClass) {
+                    srid = eff_rid;
+                } else if (nd.kind == ReKind::Concat && nd.a != kReAllChar &&
+                           derive_.node(nd.a).kind == ReKind::CharClass &&
+                           derive_.node(nd.b).kind == ReKind::Star &&
+                           derive_.node(nd.b).a == nd.a) {
+                    srid = nd.b;
+                    need_ne = true;
+                }
+                if (srid != kInvalidRe) {
+                    star_items.push_back({&m, srid, need_ne, std::move(re_exp)});
+                }
+            }
+            if (!star_items.empty()) {
+                std::vector<ReId> sids;
+                sids.reserve(star_items.size());
+                std::vector<Literal> sexps;
+                bool any_need_ne = false;
+                for (const auto& si : star_items) {
+                    sids.push_back(si.star_rid);
+                    if (si.needs_nonempty) any_need_ne = true;
+                    sexps.push_back(si.mem->lit);
+                    sexps.insert(sexps.end(), si.re_exp.begin(), si.re_exp.end());
+                    if (nf->base && si.mem->str_term != nf->base) {
+                        state_.explain_eq(si.mem->str_term, nf->base, sexps);
+                    }
+                }
+                sexps.insert(sexps.end(), nf->exp.begin(), nf->exp.end());
+                ReId combined_star = derive_.mk_inter(sids);
+                // Check all constant components first (catches immediate conflicts cleanly).
+                bool has_nonempty_const = false;
+                for (Term* comp : nf->components) {
+                    if (StringState::is_string_const(comp)) {
+                        UString uc = from_utf8(comp->as_const()->raw_string());
+                        if (!uc.empty()) has_nonempty_const = true;
+                        if (!derive_.matches(uc, combined_star)) {
+                            return state_.emit_conflict(sexps);
+                        }
+                    }
+                }
+                std::vector<Term*> conjs;
+                if (any_need_ne && !has_nonempty_const) {
+                    conjs.push_back(state_.mk_int_ge(state_.mk_len(rep->flat_term()), state_.mk_int(1)));
+                }
+                if (combined_star == kReEps) {
+                    Term* emp = state_.mk_empty_string();
+                    for (Term* comp : nf->components) {
+                        if (!StringState::is_string_const(comp)) {
+                            conjs.push_back(state_.th().mk_eq(comp, emp));
+                        }
+                    }
+                } else if (combined_star != kReAll) {
+                    Term* star_term = derive_.to_term(combined_star, state_.th());
+                    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_comp;
+                    for (Term* comp : nf->components) {
+                        if (!StringState::is_string_const(comp) && seen_comp.insert(comp).second) {
+                            conjs.push_back(state_.mk_in_re(comp, star_term));
+                        }
+                    }
+                }
+                if (!conjs.empty()) {
+                    Term* concl = (conjs.size() == 1) ? conjs[0] : state_.th().mk_and(conjs);
+                    state_.emit_lemma(sexps, concl, /*is_split=*/false);
+                    if (state_.has_conflict()) return state_.take_conflict();
+                }
+                for (const auto& si : star_items) {
+                    state_.mark_reduced_sat(si.mem->term);
+                }
+            }
+        }
+
+        // Batched Case 1b: when `nf` has >= 2 components starting with a concrete constant
+        // prefix `s_head`, intersect all unreduced ground memberships on `rep`, differentiate
+        // ONCE by `s_head`, and emit a single combined membership on `tail` instead of
+        // duplicating N separate negative-contains memberships on every tail step!
+        if (nf->components.size() >= 2 && StringState::is_string_const(nf->components[0])) {
+            UString s_head = from_utf8(nf->components[0]->as_const()->raw_string());
+            struct BatchItem {
+                const ActiveMembership* mem = nullptr;
+                ReId eff_rid = kInvalidRe;
+                std::vector<Literal> re_exp;
+            };
+            std::vector<BatchItem> batch;
+            batch.reserve(info->memberships.size());
+            for (const auto& m : info->memberships) {
+                if (state_.is_reduced_global(m.term) || state_.is_reduced_sat(m.term)) continue;
+                std::vector<Literal> re_exp;
+                Term* res_re = resolve_regex_term(m.re_term, re_exp, /*use_nf=*/true);
+                ReId raw_rid = derive_.compile(res_re);
+                if (raw_rid == kInvalidRe) continue;
+                ReId eff_rid = m.polarity ? raw_rid : derive_.mk_comp(raw_rid);
+                // First check single-membership derivative for minimal conflict / instant entailment.
+                ReId d_single = derive_.derive_word(eff_rid, s_head);
+                if (d_single == kReNone || derive_.is_empty(d_single, 2048) == true) {
+                    std::vector<Literal> exp = {m.lit};
+                    exp.insert(exp.end(), re_exp.begin(), re_exp.end());
+                    if (nf->base && m.str_term != nf->base) {
+                        state_.explain_eq(m.str_term, nf->base, exp);
+                    }
+                    exp.insert(exp.end(), nf->exp.begin(), nf->exp.end());
+                    return state_.emit_conflict(exp);
+                }
+                if (d_single == kReAll) {
+                    state_.mark_reduced_sat(m.term);
+                    continue;
+                }
+                batch.push_back({&m, eff_rid, std::move(re_exp)});
+            }
+            if (batch.size() >= 2) {
+                std::vector<ReId> effs;
+                effs.reserve(batch.size());
+                std::vector<Literal> batch_exp;
+                for (const auto& b : batch) {
+                    effs.push_back(b.eff_rid);
+                    batch_exp.push_back(b.mem->lit);
+                    batch_exp.insert(batch_exp.end(), b.re_exp.begin(), b.re_exp.end());
+                    if (nf->base && b.mem->str_term != nf->base) {
+                        state_.explain_eq(b.mem->str_term, nf->base, batch_exp);
+                    }
+                }
+                batch_exp.insert(batch_exp.end(), nf->exp.begin(), nf->exp.end());
+                ReId r_all = derive_.mk_inter(effs);
+                ReId d_all = derive_.derive_word(r_all, s_head);
+                if (d_all == kReNone || derive_.is_empty(d_all, 2048) == true) {
+                    return state_.emit_conflict(batch_exp);
+                }
+                if (d_all != kReAll) {
+                    std::span<Term* const> tail_span(nf->components.data() + 1,
+                                                     nf->components.size() - 1);
+                    Term* tail = state_.mk_concat(tail_span);
+                    Term* next_mem = (derive_.node(d_all).kind == ReKind::Comp)
+                        ? state_.th().mk_not(
+                              state_.mk_in_re(tail, derive_.to_term(derive_.node(d_all).a, state_.th())))
+                        : state_.mk_in_re(tail, derive_.to_term(d_all, state_.th()));
+                    state_.emit_lemma(batch_exp, next_mem, /*is_split=*/false);
+                    if (state_.has_conflict()) return state_.take_conflict();
+                }
+                for (const auto& b : batch) {
+                    state_.mark_reduced_sat(b.mem->term);
+                }
+            }
+        }
+
         for (const auto& m : info->memberships) {
             if (state_.is_reduced_global(m.term) || state_.is_reduced_sat(m.term)) continue;
 
@@ -1854,7 +2077,8 @@ Clause* RegExpSolver::check_memberships() {
 
     for (CCAppTerm* ext : state_.extf_terms()) {
         if (!ext || state_.is_reduced_global(ext->flat_term()) ||
-            state_.is_reduced_sat(ext->flat_term())) {
+            state_.is_reduced_sat(ext->flat_term()) ||
+            state_.is_simplified_this_check(ext->flat_term())) {
             continue;
         }
         in_unreduced_extf.insert(ext->rep());
@@ -1869,7 +2093,8 @@ Clause* RegExpSolver::check_memberships() {
         if (!pred.term || !pred.cc_app) continue;
         std::string_view pname = pred.term->function()->name();
         if (pname == smtlib::STR_IN_RE || pname == smtlib::STR_IN_RE_LEGACY) continue;
-        if (state_.is_reduced_global(pred.term) || state_.is_reduced_sat(pred.term)) continue;
+        if (state_.is_reduced_global(pred.term) || state_.is_reduced_sat(pred.term) ||
+            state_.is_simplified_this_check(pred.term)) continue;
         for (CCTerm* arg : pred.cc_app->args()) {
             if (arg && arg->sort()->is_string_sort()) {
                 in_unreduced_extf.insert(arg->rep());
@@ -1881,8 +2106,24 @@ Clause* RegExpSolver::check_memberships() {
         const EqcInfo* info = state_.get_eqc_info(rep);
         if (!info) return false;
         if (info->const_term || info->inferred_const) return false;
-        if (!info->concat_terms.empty()) return false;
-        if (info->code_term) return false;
+        // Allow trivial singular concats (e.g. `"" ++ x ++ ""`) whose only non-empty arg is `rep`.
+        for (CCAppTerm* cat : info->concat_terms) {
+            CCTerm* non_empty_arg = nullptr;
+            for (CCTerm* arg : cat->args()) {
+                if (!arg || state_.is_equal_empty(arg)) continue;
+                if (non_empty_arg || arg->rep() != rep) return false;
+                non_empty_arg = arg;
+            }
+        }
+        if (info->code_term) {
+            // str.to_code(x) ONLY constrains x's character value when len(x) == 1!
+            // When the current LIA length model assigns len(x) != 1 (0 or >= 2),
+            // CoreSolver::check_codes enforces str.to_code(x) == -1 for EVERY string of that length.
+            BigInt mlen;
+            if (!state_.get_len_model_value(rep, mlen) || mlen == BigInt(1)) {
+                return false;
+            }
+        }
         if (in_sym_regex.count(rep) || in_unreduced_extf.count(rep)) return false;
         if (const NormalForm* nf = state_.get_normal_form(rep)) {
             if (nf->components.size() != 1 || state_.rep_of(nf->components[0]) != rep) {
@@ -2029,6 +2270,15 @@ Clause* RegExpSolver::check_memberships() {
                 }
                 need_at_L = static_cast<uint64_t>(1u + same_len_peers);
             }
+            if (safe_leaf && need_at_L == 1 && model_len > BigInt(64) && model_len <= BigInt(500000)) {
+                // Fast O(|AST|) exact-length witness check for large lengths (e.g. re.loop 500..10000)
+                // before attempting layered DFA counting!
+                const size_t L = static_cast<size_t>(model_len.to_u64());
+                static const std::unordered_set<UString> kEmptyForb;
+                if (derive_.find_witness(r_all, L, kEmptyForb, 2048).found()) {
+                    continue;
+                }
+            }
             if (model_len >= BigInt(0) && model_len <= BigInt(2048)) {
                 const size_t L = static_cast<size_t>(model_len.to_u64());
                 const uint64_t need_cap = std::max<uint64_t>(need_at_L, 5u);
@@ -2072,13 +2322,6 @@ Clause* RegExpSolver::check_memberships() {
                             if (emitted || state_.is_incomplete()) continue;
                         }
                     }
-                }
-            } else if (safe_leaf && model_len > BigInt(2048) && model_len <= BigInt(500000)) {
-                // Huge model length on a safe leaf (e.g. re.loop 10000): verify witness directly!
-                const size_t L = static_cast<size_t>(model_len.to_u64());
-                static const std::unordered_set<UString> kEmptyForb;
-                if (need_at_L == 1 && derive_.find_witness(r_all, L, kEmptyForb, 2048).found()) {
-                    continue;
                 }
             }
         } else if (safe_leaf) {

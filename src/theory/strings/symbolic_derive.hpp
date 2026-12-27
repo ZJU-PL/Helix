@@ -243,7 +243,8 @@ private:
     bool starts_with_all(ReId r) const noexcept;
     bool ends_with_all(ReId r) const noexcept;
     void flatten_concat_spine(ReId r, std::vector<ReId>& out) const;
-    bool try_structural_match(const UString& s, size_t pos, size_t len, ReId r, uint32_t depth);
+    bool try_structural_match(const UString& s, size_t pos, size_t len,
+                              ReId r, uint32_t depth, uint32_t& budget);
     std::optional<bool> is_empty_impl(ReId r, uint32_t state_budget, uint32_t depth);
     WitnessResult find_witness_bfs_empty_forb(ReId r, uint32_t state_budget);
     WitnessResult find_structural_witness(ReId r, size_t max_len,
@@ -279,6 +280,10 @@ private:
 
     // Recursion depth counter for safe cache eviction & guard
     uint32_t trans_depth_ = 0;
+
+    // Optional node-allocation cap for bounded transitions_shared() inside is_empty_impl()
+    size_t trans_node_limit_ = 0;
+    bool trans_budget_exceeded_ = false;
 };
 
 } // namespace helix::strings

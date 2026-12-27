@@ -1112,6 +1112,57 @@ Clause* ExtfSolver::eval_predicate(int effort,
     std::vector<Literal> full_exp = exp;
     full_exp.push_back(ap.lit);
     dedup_lits(full_exp);
+
+    // Positive 1-char constant contains over a concat:
+    //   contains(a_0 ++ ... ++ a_{k-1}, ch)  <=>  \/_i contains(a_i, ch)
+    // Strip any component `a_i` already proven ~contains(a_i, ch) on the trail (or constant
+    // without `ch`). When <= 1 component remains (e.g. `P = P6 ++ suf6`, `~contains(P6, "@")`,
+    // `contains(P, "@")` -> `contains(suf6, "@")`), directly eliminate `ap.term` with 0 splits!
+    if (effort >= 1 && ap.polarity && nr && nr->is_application() &&
+        nr->as_app()->function()->is_intern() && nr->as_app()->num_params() == 2 &&
+        StringRewriter::canonical_op_name(nr->as_app()->function()->name()) == smtlib::STR_CONTAINS) {
+        Term* hs = nr->as_app()->param(0);
+        Term* nd = nr->as_app()->param(1);
+        if (StringState::is_string_const(nd) &&
+            StringState::utf8_codepoint_len(nd->as_const()->raw_string()) == 1) {
+            std::vector<Term*> comps;
+            StringRewriter::flatten_concat(hs, comps);
+            if (comps.size() >= 2) {
+                std::vector<Term*> kept;
+                std::vector<Literal> strip_exp;
+                for (Term* ci : comps) {
+                    if (!explain_not_contains_const(ci, nd, strip_exp)) {
+                        kept.push_back(ci);
+                    }
+                }
+                if (kept.size() < comps.size()) {
+                    std::vector<Literal> lexp = full_exp;
+                    append_lits(lexp, strip_exp);
+                    dedup_lits(lexp);
+                    if (kept.empty()) {
+                        return state_.emit_conflict(lexp);
+                    }
+                    Term* new_hs = state_.mk_concat(kept);
+                    Term* new_ctn = state_.mk_contains(new_hs, nd);
+                    Literal nl = state_.clausifier().find_literal(new_ctn);
+                    if (!nl.is_null() && state_.engine().is_false(nl)) {
+                        lexp.push_back(nl.negate());
+                        dedup_lits(lexp);
+                        return state_.emit_conflict(lexp);
+                    }
+                    if (!nl.is_null() && state_.engine().is_true(nl)) {
+                        state_.mark_simplified_this_check(n);
+                        return nullptr;
+                    }
+                    state_.emit_lemma(lexp, new_ctn, /*is_split=*/false);
+                    state_.mark_simplified_this_check(n);
+                    if (state_.has_conflict()) return state_.take_conflict();
+                    return nullptr;
+                }
+            }
+        }
+    }
+
     CCTerm* orig_haystack_cc = nullptr;
     if (nr == sn && ap.cc_app && ap.cc_app->num_args() == 2) {
         std::string_view orig_op = StringRewriter::canonical_op_name(n->function()->name());
@@ -1142,6 +1193,19 @@ Clause* ExtfSolver::eval_term(int effort, CCAppTerm* cc_app, OrigMap& orig_map) 
 
     Term* sn = changed ? state_.th().term(n->function(), schildren) : static_cast<Term*>(n);
     Term* nr = rewriter_.rewrite(sn);
+
+    // Context-aware leftmost str.replace collapse:
+    //   str.replace(p0 ++ ... ++ p_{k-1} ++ c ++ rest, c, to) -> p0 ++ ... ++ p_{k-1} ++ to ++ rest
+    // whenever every p_j is already proven not to contain `c` on the trail (kills Python .lower()
+    // duplicate rp_pre/rp_post Skolems after str.indexof!).
+    if (effort >= 1) {
+        std::vector<Literal> rep_exp;
+        if (Term* collapsed = try_collapse_leftmost_replace(nr, rep_exp)) {
+            append_lits(exp, rep_exp);
+            dedup_lits(exp);
+            nr = collapsed;
+        }
+    }
 
     // Case 1: Rewrote to a constant (String or Int).
     if (is_const_term(nr, state_.th())) {
@@ -1736,8 +1800,176 @@ void ExtfSolver::record_ite_branch_guards(
 }
 
 // ============================================================================
-// Stratified Lazy Reduction (check_extf_reduction)
+// Leftmost str.replace collapse & Stratified Lazy Reduction
 // ============================================================================
+
+bool ExtfSolver::explain_not_contains_const(Term* haystack, Term* needle,
+                                            std::vector<Literal>& out_exp) const {
+    if (!haystack || !needle || !StringState::is_string_const(needle)) return false;
+    UString un = from_utf8(needle->as_const()->raw_string());
+    if (un.empty()) return false;
+    if (StringState::is_string_const(haystack)) {
+        return !from_utf8(haystack->as_const()->raw_string()).contains(un);
+    }
+    CCTerm* h_cc = state_.cc().get_cc_term(haystack);
+    if (!h_cc) return false;
+    CCTerm* h_rep = h_cc->rep();
+
+    // 1. Check active negative str.contains(h, needle) on the trail.
+    for (const ActivePred& ap : state_.active_preds()) {
+        if (ap.polarity || !ap.term || ap.term->num_params() != 2) continue;
+        if (StringRewriter::canonical_op_name(ap.term->function()->name()) != smtlib::STR_CONTAINS) {
+            continue;
+        }
+        Term* pn = ap.term->param(1);
+        if (!StringState::is_string_const(pn) ||
+            pn->as_const()->raw_string() != needle->as_const()->raw_string()) {
+            continue;
+        }
+        CCTerm* ph_cc = (ap.cc_app && ap.cc_app->num_args() >= 1)
+                            ? ap.cc_app->arg(0)
+                            : state_.cc().get_cc_term(ap.term->param(0));
+        if (ph_cc && ph_cc->rep() == h_rep) {
+            out_exp.push_back(ap.lit);
+            if (ph_cc != h_cc) state_.explain_eq(ph_cc, h_cc, out_exp);
+            return true;
+        }
+    }
+
+    // 2. Check active negative regex `~(h in (re.++ re.all (str.to_re needle) re.all))`.
+    for (const ActiveMembership& am : state_.active_memberships()) {
+        if (am.polarity || !am.str_term || !am.re_term) continue;
+        if (am.str_term->rep() != h_rep) continue;
+        Term* r = am.re_term;
+        while (r && r->is_annotated()) r = r->as_annot()->subterm();
+        if (!r || !r->is_application() || !r->as_app()->function()->is_intern()) continue;
+        if (r->as_app()->function()->name() != smtlib::RE_CONCAT || r->as_app()->num_params() != 3) {
+            continue;
+        }
+        auto is_re_all = [](const Term* x) -> bool {
+            return x && x->is_application() && x->as_app()->function()->is_intern() &&
+                   x->as_app()->function()->name() == smtlib::RE_ALL &&
+                   x->as_app()->num_params() == 0;
+        };
+        Term* mid = r->as_app()->param(1);
+        if (!is_re_all(r->as_app()->param(0)) || !is_re_all(r->as_app()->param(2))) continue;
+        if (!mid || !mid->is_application() || !mid->as_app()->function()->is_intern()) continue;
+        if (StringRewriter::canonical_op_name(mid->as_app()->function()->name()) != smtlib::STR_TO_RE ||
+            mid->as_app()->num_params() != 1) {
+            continue;
+        }
+        Term* ms = mid->as_app()->param(0);
+        if (StringState::is_string_const(ms) &&
+            ms->as_const()->raw_string() == needle->as_const()->raw_string()) {
+            out_exp.push_back(am.lit);
+            if (am.str_term != h_cc) state_.explain_eq(am.str_term, h_cc, out_exp);
+            return true;
+        }
+    }
+    return false;
+}
+
+Term* ExtfSolver::try_collapse_leftmost_replace(Term* nr, std::vector<Literal>& out_exp) const {
+    if (!nr || !nr->is_application() || !nr->as_app()->function()->is_intern()) return nullptr;
+    const auto* app = nr->as_app();
+    if (StringRewriter::canonical_op_name(app->function()->name()) != smtlib::STR_REPLACE ||
+        app->num_params() != 3) {
+        return nullptr;
+    }
+    Term* s = app->param(0);
+    Term* from = app->param(1);
+    Term* to = app->param(2);
+    if (!StringState::is_string_const(from) || StringState::is_empty_string_const(from)) return nullptr;
+
+    UString ufrom = from_utf8(from->as_const()->raw_string());
+    std::vector<Term*> comps;
+    StringRewriter::flatten_concat(s, comps);
+    if (comps.size() < 2) return nullptr;
+
+    // Locate first component containing `ufrom` as an exact match or substring of a constant.
+    size_t match_idx = comps.size();
+    size_t match_pos = 0;
+    for (size_t i = 0; i < comps.size(); ++i) {
+        if (StringState::is_string_const(comps[i])) {
+            UString uc = from_utf8(comps[i]->as_const()->raw_string());
+            if (auto pos = uc.find(ufrom, 0); pos.has_value()) {
+                match_idx = i;
+                match_pos = *pos;
+                break;
+            }
+        }
+    }
+    if (match_idx == comps.size() || match_idx == 0) return nullptr;
+
+    std::vector<Literal> local_exp;
+    if (ufrom.size() == 1) {
+        // Single-character needle cannot straddle component boundaries: checking each prefix
+        // component individually is 100% exact!
+        for (size_t i = 0; i < match_idx; ++i) {
+            if (!explain_not_contains_const(comps[i], from, local_exp)) return nullptr;
+        }
+    } else if (match_idx == 1 && match_pos == 0) {
+        // Multi-char needle at start of comps[1]: check the exact leftmost condition emitted by
+        // reduce_indexof: ~contains(comps[0] ++ from[0..|from|-2], from).
+        Term* pfx_c = state_.mk_string_const_utf8(to_utf8(ufrom.prefix(ufrom.size() - 1)));
+        Term* lhs_cat = state_.mk_concat(comps[0], pfx_c);
+        if (!explain_not_contains_const(lhs_cat, from, local_exp)) return nullptr;
+    } else {
+        return nullptr;
+    }
+
+    UString uc = from_utf8(comps[match_idx]->as_const()->raw_string());
+    std::vector<Term*> out_parts;
+    out_parts.reserve(comps.size() + 2);
+    for (size_t i = 0; i < match_idx; ++i) out_parts.push_back(comps[i]);
+    if (match_pos > 0) {
+        out_parts.push_back(state_.mk_string_const_utf8(to_utf8(uc.prefix(match_pos))));
+    }
+    out_parts.push_back(to);
+    const size_t after = match_pos + ufrom.size();
+    if (after < uc.size()) {
+        out_parts.push_back(state_.mk_string_const_utf8(to_utf8(uc.substr(after, uc.size() - after))));
+    }
+    for (size_t i = match_idx + 1; i < comps.size(); ++i) out_parts.push_back(comps[i]);
+
+    append_lits(out_exp, local_exp);
+    return state_.mk_concat(out_parts);
+}
+
+void ExtfSolver::prefer_guard_false(Term* guard, uint32_t depth) {
+    if (!guard || depth > 8) return;
+    while (guard->is_annotated()) guard = guard->as_annot()->subterm();
+    if (guard->is_application() && guard->as_app()->function()->is_intern()) {
+        const auto* app = guard->as_app();
+        if (app->function()->name() == smtlib::AND) {
+            for (Term* ch : app->parameters()) prefer_guard_false(ch, depth + 1);
+            return;
+        }
+    }
+    Literal gl = state_.clausifier().find_literal(guard);
+    if (!gl.is_null() && state_.engine().is_undecided(gl)) {
+        // Set preferred_sign so DPLL branches on `gl.negate()` (the non-recursive base case) first!
+        state_.engine().set_preferred_sign(gl.get_atom(), !gl.is_negated());
+    }
+}
+
+uint32_t ExtfSolver::extf_nesting_depth(const Term* t, uint32_t depth) {
+    if (!t || depth >= kMaxExtfCheckDepth || !t->is_application()) return 0;
+    const auto* app = t->as_app();
+    uint32_t max_sub = 0;
+    for (Term* p : app->parameters()) {
+        uint32_t d = extf_nesting_depth(p, depth + 1);
+        if (d > max_sub) max_sub = d;
+    }
+    if (app->function()->is_intern()) {
+        std::string_view nm = app->function()->name();
+        if (StringState::is_string_extf_name(nm) ||
+            (StringState::is_string_predicate_name(nm) && !is_in_re_op(nm))) {
+            return max_sub + 1;
+        }
+    }
+    return max_sub;
+}
 
 Clause* ExtfSolver::emit_reduction(const RedCandidate& cand) {
     const std::string_view op = StringRewriter::canonical_op_name(cand.app->function()->name());
@@ -1754,15 +1986,25 @@ Clause* ExtfSolver::emit_reduction(const RedCandidate& cand) {
                 if (state_.has_conflict()) return state_.take_conflict();
             }
             if (state_.sent_lemma()) {
+                // Bias DPLL polarity toward the non-recursive base case on newly created guard atoms!
+                if (sr.step_guard && sr.step_guard != state_.th().false_term()) {
+                    prefer_guard_false(sr.step_guard);
+                }
                 // Let DPLL + LinAr + CoreSolver decide base cases before spawning recursive Skolems!
                 return nullptr;
             }
             // 2. Base axioms already emitted and decided: check if step_guard is FALSE (base case suffices).
             if (sr.step_guard) {
+                if (sr.step_guard == state_.th().false_term()) {
+                    state_.mark_reduced_global(cand.red_key);
+                    return nullptr;
+                }
                 auto guard_val = eval_cond_term(sr.step_guard);
                 if (guard_val.has_value() && !*guard_val) {
-                    // Recursive step is dead on this SAT branch (do NOT mark global reduced
-                    // so backtracking into the recursive branch will still unfold it!).
+                    // Recursive step is dead on this SAT branch: mark backtrack-safe reduced_sat
+                    // so RegExpSolver knows this extf is already satisfied on this branch
+                    // (automatically undone on backtrack if DPLL later enters the recursive branch!).
+                    state_.mark_reduced_sat(cand.app);
                     return nullptr;
                 }
             }
@@ -1844,6 +2086,14 @@ Clause* ExtfSolver::emit_reduction(const RedCandidate& cand) {
         }
     }
 
+    // For str.replace(s, from, to) with a CONSTANT `from`, prefer the zero-Skolem
+    // `~contains(s, from)` (`t = s`) branch first whenever `contains(s, from)` is undecided!
+    // (For symbolic `from`, `~contains` is recursive Tier 6 and should NOT be forced first.)
+    if (op == smtlib::STR_REPLACE && cand.app->num_params() == 3 &&
+        StringState::is_string_const(cand.app->param(1))) {
+        prefer_guard_false(state_.mk_contains(cand.app->param(0), cand.app->param(1)));
+    }
+
     const auto& all_extfs = state_.extf_terms();
     for (size_t i = prev_extf_count; i < all_extfs.size(); ++i) {
         if (all_extfs[i] && all_extfs[i]->flat_term() &&
@@ -1863,10 +2113,12 @@ Clause* ExtfSolver::emit_reduction(const RedCandidate& cand) {
     state_.mark_reduced_global(cand.red_key);
 
     if (cand.polarity.has_value() && !*cand.polarity &&
-        op == smtlib::STR_CONTAINS &&
-        cand.app->num_params() == 2 &&
-        StringState::is_string_const(cand.app->param(1))) {
-        state_.mark_reduced_global(cand.app);
+        cand.app->num_params() == 2) {
+        if ((op == smtlib::STR_CONTAINS && StringState::is_string_const(cand.app->param(1))) ||
+            ((op == smtlib::STR_PREFIXOF || op == smtlib::STR_SUFFIXOF) &&
+             StringState::is_string_const(cand.app->param(0)))) {
+            state_.mark_reduced_global(cand.app);
+        }
     }
 
     return nullptr;
@@ -1881,18 +2133,22 @@ Clause* ExtfSolver::check_extf_reduction() {
     std::vector<RedCandidate> candidates;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_keys;
 
-    // Track haystack EQCs that have an active, unreduced str.indexof so we only defer
-    // positive str.contains on those haystacks (avoiding duplicate ctn_pre/ctn_suf splits
-    // when indexof will already produce `io_pre ++ c ++ io_post`).
-    std::unordered_set<CCTerm*> indexof_haystacks;
+    // Track (haystack_rep, needle_rep) pairs of active unreduced str.replace / str.replace_all
+    // so positive str.contains(s, from) defers until AFTER replace/replace_all splits `s` once
+    // (avoiding competing `ctn_pre ++ from ++ ctn_suf = rpa_pre ++ from ++ rpa_post` splits!).
+    auto pair_key = [](uint32_t a, uint32_t b) noexcept -> uint64_t {
+        return (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b);
+    };
+    std::unordered_set<uint64_t> replace_pairs;
     for (CCAppTerm* cc_app : state_.extf_terms()) {
         if (!cc_app || !cc_app->flat_term() || !cc_app->flat_term()->is_application()) continue;
         ApplicationTerm* app = cc_app->flat_term()->as_app();
-        if (StringRewriter::canonical_op_name(app->function()->name()) != smtlib::STR_INDEXOF) continue;
+        std::string_view op = StringRewriter::canonical_op_name(app->function()->name());
+        if (op != smtlib::STR_REPLACE && op != smtlib::STR_REPLACE_ALL) continue;
         if (state_.is_simplified_this_check(app) || is_guarded_term_dead(app) ||
             state_.is_reduced_global(app) || state_.is_reduced_sat(app)) continue;
-        if (cc_app->num_args() >= 1 && cc_app->arg(0)) {
-            indexof_haystacks.insert(cc_app->arg(0)->rep());
+        if (cc_app->num_args() >= 2 && cc_app->arg(0) && cc_app->arg(1)) {
+            replace_pairs.insert(pair_key(cc_app->arg(0)->rep()->id(), cc_app->arg(1)->rep()->id()));
         }
     }
 
@@ -1904,8 +2160,13 @@ Clause* ExtfSolver::check_extf_reduction() {
         if (state_.is_simplified_this_check(ap.term)) continue;
         if (is_guarded_term_dead(ap.term)) continue;
 
-        // Polarity-aware key for str.contains; biconditional ops key on ap.term directly.
-        Term* red_key = (op == smtlib::STR_CONTAINS)
+        const bool is_const_fix =
+            (op == smtlib::STR_PREFIXOF || op == smtlib::STR_SUFFIXOF) &&
+            ap.term->num_params() == 2 &&
+            StringState::is_string_const(ap.term->param(0));
+
+        // Polarity-aware key for str.contains & const-pattern prefixof/suffixof.
+        Term* red_key = (op == smtlib::STR_CONTAINS || is_const_fix)
             ? (ap.polarity ? static_cast<Term*>(ap.term) : state_.th().mk_not(ap.term))
             : static_cast<Term*>(ap.term);
 
@@ -1915,19 +2176,31 @@ Clause* ExtfSolver::check_extf_reduction() {
         int tier = 1;
         bool is_rec = false;
         if (op == smtlib::STR_CONTAINS) {
-            if (!ap.polarity && ap.term->num_params() == 2 &&
-                !StringState::is_string_const(ap.term->param(1))) {
-                // Symbolic negative contains peels 1 character recursively.
-                tier = 5;
-                is_rec = true;
-            } else if (ap.polarity && ap.cc_app && ap.cc_app->num_args() >= 1 &&
-                       ap.cc_app->arg(0) && indexof_haystacks.count(ap.cc_app->arg(0)->rep())) {
-                // Defer positive str.contains until after str.indexof (tier 2) on the same
-                // haystack so `indexof` decomposes `s = io_pre ++ c ++ io_post` ONCE!
-                tier = 3;
+            if (!ap.polarity) {
+                if (ap.term->num_params() == 2 && StringState::is_string_const(ap.term->param(1))) {
+                    // Negative constant contains -> zero-Skolem regex!
+                    tier = 1;
+                } else {
+                    // Symbolic negative contains peels 1 character recursively.
+                    tier = 6;
+                    is_rec = true;
+                }
+            } else {
+                // Positive str.contains: defer AFTER prefixof/suffixof (1), indexof (2),
+                // at/substr (3), replace (4) — and if matching an active replace_all pair,
+                // defer AFTER replace_all (7) so we never create duplicate ctn_pre/rpa_pre splits!
+                if (ap.cc_app && ap.cc_app->num_args() >= 2 &&
+                    ap.cc_app->arg(0) && ap.cc_app->arg(1) &&
+                    replace_pairs.count(pair_key(ap.cc_app->arg(0)->rep()->id(),
+                                                 ap.cc_app->arg(1)->rep()->id()))) {
+                    tier = 8;
+                } else {
+                    tier = 5;
+                }
             }
         }
-        candidates.push_back(RedCandidate{ap.term, ap.polarity, red_key, tier, is_rec});
+        uint32_t d = extf_nesting_depth(ap.term);
+        candidates.push_back(RedCandidate{ap.term, ap.polarity, red_key, tier, d, is_rec});
     }
 
     // 2. Collect active, unsimplified, unreduced non-Boolean extended functions.
@@ -1949,38 +2222,73 @@ Clause* ExtfSolver::check_extf_reduction() {
         if (op == smtlib::STR_FROM_CODE) {
             tier = 1;
         } else if (op == smtlib::STR_INDEXOF) {
-            // Reduce str.indexof BEFORE positive str.contains (tier 3) and str.substr (tier 4)
-            // so `indexof` produces `io_pre ++ c ++ io_post` once and both `contains` and
-            // `substr(s, 0, idx)` / `substr(s, idx+|c|, len-idx-|c|)` collapse with 0 Skolems!
             tier = 2;
-        } else if (op == smtlib::STR_AT || op == smtlib::STR_SUBSTR || op == smtlib::STR_REPLACE) {
+        } else if (op == smtlib::STR_AT) {
+            tier = 3;
+        } else if (op == smtlib::STR_SUBSTR) {
+            // Keep `substr(s, 0, len(s) - 1)` (e.g. symbolic `from_pfx` emitted by reduce_replace)
+            // at tier 4 alongside str.replace so unguarded symbolic prefixes don't preempt sibling replaces.
+            bool is_proper_pfx_substr = false;
+            if (app->num_params() == 3) {
+                BigInt i0;
+                Term* len_arg = app->param(2);
+                if (StringRewriter::extract_int_const(app->param(1), i0) && i0.is_zero() &&
+                    len_arg->is_application() && len_arg->as_app()->function()->is_intern() &&
+                    len_arg->as_app()->function()->name() == smtlib::MINUS &&
+                    len_arg->as_app()->num_params() == 2) {
+                    Term* lhs_l = len_arg->as_app()->param(0);
+                    BigInt c1;
+                    if (lhs_l->is_application() && lhs_l->as_app()->function()->is_intern() &&
+                        lhs_l->as_app()->function()->name() == smtlib::STR_LEN &&
+                        lhs_l->as_app()->num_params() == 1 &&
+                        lhs_l->as_app()->param(0) == app->param(0) &&
+                        StringRewriter::extract_int_const(len_arg->as_app()->param(1), c1) &&
+                        c1 == BigInt(1)) {
+                        is_proper_pfx_substr = true;
+                    }
+                }
+            }
+            tier = is_proper_pfx_substr ? 4 : 3;
+        } else if (op == smtlib::STR_REPLACE) {
             tier = 4;
+        } else if (op == smtlib::STR_TO_INT && app->num_params() == 1 &&
+                   app->param(0)->is_application() &&
+                   app->param(0)->as_app()->function()->is_intern() &&
+                   (app->param(0)->as_app()->function()->name() == smtlib::STR_AT ||
+                    (app->param(0)->as_app()->function()->name() == smtlib::STR_SUBSTR &&
+                     app->param(0)->as_app()->num_params() == 3 && [&]() {
+                         BigInt lv;
+                         return StringRewriter::extract_int_const(app->param(0)->as_app()->param(2), lv) &&
+                                lv <= BigInt(1);
+                     }()))) {
+            // Syntactically bounded len <= 1 str.to_int is completely non-recursive!
+            // Reduce ahead of recursive str.from_int/replace_all (tier 7) so bounds propagate first.
+            tier = 3;
         } else {
-            // Tier 6: replace_all, replace_re, replace_re_all, to_int, from_int
-            tier = 6;
+            // Tier 7: replace_all, replace_re, replace_re_all, to_int, from_int
+            tier = 7;
             is_rec = true;
         }
-        candidates.push_back(RedCandidate{app, std::nullopt, app, tier, is_rec});
+        uint32_t d = extf_nesting_depth(app);
+        candidates.push_back(RedCandidate{app, std::nullopt, app, tier, d, is_rec});
     }
 
     if (candidates.empty()) return nullptr;
 
-    // Process stratified tiers in order:
-    //   Tier 1: non-contains predicates (prefixof/suffixof/~contains-const), from_code
-    //   Tier 2: str.indexof
-    //   Tier 3: positive str.contains (skipped if indexof already exposed needle in NF!)
-    //   Tier 4: at, substr, replace (skipped if indexof already collapsed split substr!)
-    //   Tier 5: symbolic negative str.contains
-    //   Tier 6: recursive ops (replace_all, replace_re*, to_int, from_int)
-    for (int target_tier = 1; target_tier <= 6; ++target_tier) {
-        for (const RedCandidate& cand : candidates) {
-            if (cand.tier != target_tier) continue;
-            if (Clause* c = emit_reduction(cand)) {
-                return c;
-            }
-            if (state_.has_conflict()) return state_.take_conflict();
-            if (state_.sent_lemma()) return nullptr;
+    // Sort by (tier, shallowest extf nesting depth) preserving registration order on ties,
+    // so e.g. `indexof(x6, ":", 0)` ALWAYS reduces before `indexof(substr(x6, ...), ":", 0)`.
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const RedCandidate& a, const RedCandidate& b) noexcept {
+                         if (a.tier != b.tier) return a.tier < b.tier;
+                         return a.depth < b.depth;
+                     });
+
+    for (const RedCandidate& cand : candidates) {
+        if (Clause* c = emit_reduction(cand)) {
+            return c;
         }
+        if (state_.has_conflict()) return state_.take_conflict();
+        if (state_.sent_lemma()) return nullptr;
     }
 
     return nullptr;

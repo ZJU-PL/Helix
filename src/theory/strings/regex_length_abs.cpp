@@ -54,8 +54,9 @@ LengthAbsInfo RegexLengthAbs::compute_info(ReId r) {
         return info;
     }
 
-    // Fast O(1) structural abstraction for large bounded loops Loop(lo, hi, sub)
-    // so patterns like ((_ re.loop 10000 10000) R) never hit kMaxDfaStates.
+    // Fast O(|spine|) structural abstraction for large bounded loops Loop(lo, hi, sub)
+    // and Concat chains containing a large loop so patterns like
+    // `Prefix ++ ((_ re.loop 10000 10000) R) ++ Suffix` never hit DFA state explosion.
     {
         const ReNode& root_nd = derive_.node(r);
         if (root_nd.kind == ReKind::Loop && root_nd.lo >= 1 && root_nd.hi > 4) {
@@ -89,6 +90,73 @@ LengthAbsInfo RegexLengthAbs::compute_info(ReId r) {
                             }
                             return info;
                         }
+                    }
+                }
+            }
+        } else if (root_nd.kind == ReKind::Concat) {
+            std::vector<ReId> spine;
+            ReId cur = r;
+            bool has_large_loop = false;
+            while (derive_.node(cur).kind == ReKind::Concat) {
+                ReId fa = derive_.node(cur).a;
+                if (derive_.node(fa).kind == ReKind::Loop && derive_.node(fa).hi > 4) {
+                    has_large_loop = true;
+                }
+                spine.push_back(fa);
+                cur = derive_.node(cur).b;
+            }
+            if (derive_.node(cur).kind == ReKind::Loop && derive_.node(cur).hi > 4) {
+                has_large_loop = true;
+            }
+            spine.push_back(cur);
+            if (has_large_loop) {
+                uint64_t sum_min = 0;
+                uint64_t sum_max = 0;
+                bool all_complete = true;
+                bool any_infinite = false;
+                bool all_inf_period1 = true;
+                bool all_fin_exact = true;
+                for (ReId f : spine) {
+                    const LengthAbsInfo sub = analyze(f); // copy by value
+                    if (!sub.complete) {
+                        all_complete = false;
+                        break;
+                    }
+                    if (sub.is_empty) {
+                        info.complete = true;
+                        info.is_empty = true;
+                        return info;
+                    }
+                    sum_min += sub.min_len;
+                    if (sum_min > 1000000000ULL) {
+                        all_complete = false;
+                        break;
+                    }
+                    if (!sub.is_finite) {
+                        any_infinite = true;
+                        if (sub.period != 1) all_inf_period1 = false;
+                    } else {
+                        sum_max += sub.max_len;
+                        if (sub.min_len != sub.max_len) all_fin_exact = false;
+                    }
+                }
+                if (all_complete) {
+                    if (any_infinite && all_inf_period1) {
+                        info.complete = true;
+                        info.is_empty = false;
+                        info.is_finite = false;
+                        info.min_len = static_cast<uint32_t>(sum_min);
+                        info.period = 1;
+                        return info;
+                    }
+                    if (!any_infinite && all_fin_exact && sum_max <= 1000000000ULL) {
+                        info.complete = true;
+                        info.is_empty = false;
+                        info.is_finite = true;
+                        info.min_len = static_cast<uint32_t>(sum_min);
+                        info.max_len = static_cast<uint32_t>(sum_max);
+                        info.finite_lengths = {info.min_len};
+                        return info;
                     }
                 }
             }

@@ -64,8 +64,8 @@ public:
     ReductionResult reduce_substr(ApplicationTerm* t);
     ReductionResult reduce_at(ApplicationTerm* t);
     ReductionResult reduce_contains(ApplicationTerm* t, std::optional<bool> polarity = std::nullopt);
-    ReductionResult reduce_prefixof(ApplicationTerm* t);
-    ReductionResult reduce_suffixof(ApplicationTerm* t);
+    ReductionResult reduce_prefixof(ApplicationTerm* t, std::optional<bool> polarity = std::nullopt);
+    ReductionResult reduce_suffixof(ApplicationTerm* t, std::optional<bool> polarity = std::nullopt);
     ReductionResult reduce_indexof(ApplicationTerm* t);
     ReductionResult reduce_replace(ApplicationTerm* t);
     ReductionResult reduce_replace_all(ApplicationTerm* t);

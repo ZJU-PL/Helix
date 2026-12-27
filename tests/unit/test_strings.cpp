@@ -1678,6 +1678,98 @@ void test_phase5_combined_logics_and_models() {
             "(assert (not (= s \"alice@example.com\")))\n"
             "(check-sat)\n");
         chk_s(trim(r62e) == "unsat", "#62e indexof/substr split collapse UNSAT, got: " + r62e);
+
+        // #63a: Wave 5A — Star(C) \cap .+ == C+, (C+)^{lo,hi} == C^{lo,lo} ++ C*, ReDoS loop 5000
+        std::string r63a = run_smt(
+            "(set-logic QF_SLIA)\n"
+            "(declare-fun s () String)\n"
+            "(assert (str.in_re s (re.++ (str.to_re \"/\") "
+            "  ((_ re.loop 5000 5000) (re.inter (re.* (re.range \"a\" \"z\")) (re.++ re.allchar re.all))) "
+            "  (str.to_re \"!\"))))\n"
+            "(assert (= (str.len s) 5002))\n"
+            "(check-sat)\n");
+        chk_s(trim(r63a) == "sat", "#63a Wave 5A ReDoS loop 5000 SAT+model, got: " + r63a);
+
+        // #63b: Wave 5B — str.at/substr/prefixof/contains rewrites & CharClass* -> to_code propagation
+        std::string r63b = run_smt(
+            "(set-logic QF_SLIA)\n"
+            "(declare-fun x () String)\n"
+            "(assert (str.in_re x (re.+ (re.range \"0\" \"1\"))))\n"
+            "(assert (>= (str.len x) 2))\n"
+            "(assert (>= (ite (str.prefixof \"-\" (str.at x (- (str.len x) 2))) "
+            "  (- (str.to_int (str.substr (str.at x (- (str.len x) 2)) 1 (- (str.len (str.at x (- (str.len x) 2))) 1)))) "
+            "  (str.to_int (str.at x (- (str.len x) 2)))) 3))\n"
+            "(check-sat)\n");
+        chk_s(trim(r63b) == "unsat", "#63b Wave 5B binary-digit to_code bound UNSAT, got: " + r63b);
+
+        // #63c: Wave 5B — str.contains(const, str.at(x, i)) -> regex + nested substr collapse
+        std::string r63c = run_smt(
+            "(set-logic QF_SLIA)\n"
+            "(declare-fun x () String)\n"
+            "(assert (str.contains \"0123456789ABCDEFabcdef\" (str.at x 2)))\n"
+            "(assert (= (str.at x 2) \"g\"))\n"
+            "(check-sat)\n");
+        chk_s(trim(r63c) == "unsat", "#63c Wave 5B hex contains(const, str.at) UNSAT, got: " + r63c);
+
+        // #63d: Wave 5B — str.to_int(x) > 0 <=> [0-9]* [1-9] [0-9]* + ite comparison push
+        std::string r63d = run_smt(
+            "(set-logic QF_SLIA)\n"
+            "(declare-fun x () String)\n"
+            "(assert (str.in_re x (re.+ (str.to_re \"0\"))))\n"
+            "(assert (> (ite (str.prefixof \"-\" x) (- (str.to_int (str.substr x 1 (- (str.len x) 1)))) (str.to_int x)) 0))\n"
+            "(check-sat)\n");
+        chk_s(trim(r63d) == "unsat", "#63d Wave 5B to_int > 0 regex rewrite UNSAT, got: " + r63d);
+
+        // #63e: Wave 5B — str.replace_re_all(x, re.allchar, "") -> ""
+        std::string r63e = run_smt(
+            "(set-logic QF_SLIA)\n"
+            "(declare-fun x () String)\n"
+            "(assert (= (str.replace_re_all x (re.inter re.allchar (re.* re.allchar)) \"\") \"a\"))\n"
+            "(check-sat)\n");
+        chk_s(trim(r63e) == "unsat", "#63e Wave 5B replace_re_all(x, allchar, \"\") UNSAT, got: " + r63e);
+
+        // #63f: Wave 5B — leftmost str.replace collapse after str.indexof (Python .lower())
+        std::string r63f = run_smt(
+            "(set-logic QF_SLIA)\n"
+            "(declare-fun x () String)\n"
+            "(assert (str.contains x \"V\"))\n"
+            "(assert (let ((i (+ (str.indexof x \"V\" 0) 1))) "
+            "  (let ((y (str.++ (str.replace (str.substr x 0 i) \"V\" \"v\") (str.substr x i (- (str.len x) i))))) "
+            "    (and (not (str.contains (str.substr x i (- (str.len x) i)) \"V\")) (str.contains y \"V\")))))\n"
+            "(check-sat)\n");
+        chk_s(trim(r63f) == "unsat", "#63f Wave 5B leftmost str.replace collapse UNSAT, got: " + r63f);
+
+        // #63g: Wave 5B — staged replace_all base-case polarity & singular-concat safe witness leaf
+        std::string r63g = run_smt(
+            "(set-logic QF_SLIA)\n"
+            "(declare-fun x () String)(declare-fun y () String)(declare-fun z () String)\n"
+            "(declare-fun p () String)(declare-fun q () String)\n"
+            "(assert (= y (str.replace_all x \"\\\\r\" \"\")))\n"
+            "(assert (= z (str.replace_all y \"\\\\n\" \"\")))\n"
+            "(assert (= z (str.++ p z q)))\n"
+            "(assert (str.in_re z (re.++ (str.to_re \"exec\") (re.+ (re.union (str.to_re \"s\") (str.to_re \"+\"))) (str.to_re \"p\"))))\n"
+            "(assert (> (+ (str.len x) (str.len z)) 50))\n"
+            "(check-sat)\n");
+        chk_s(trim(r63g) == "sat", "#63g Wave 5B staged replace_all + safe leaf SAT+model, got: " + r63g);
+
+        // #63h: Wave 5C — Parikh character-histogram refutation on balanced-var prefix (Kepler)
+        std::string r63h = run_smt(
+            "(set-logic QF_SLIA)\n"
+            "(declare-fun x1 () String)(declare-fun x2 () String)(declare-fun x3 () String)(declare-fun x4 () String)\n"
+            "(assert (= (str.++ x2 \"abbcd\" x3 x1) (str.++ x3 \"cbbaa\" x2 \"ab\" x4)))\n"
+            "(check-sat)\n");
+        chk_s(trim(r63h) == "unsat", "#63h Wave 5C Parikh histogram prefix refutation UNSAT, got: " + r63h);
+
+        // #63i: Wave 5C — multi-component Star(CharClass) NF decomposition & linear-time large concat
+        {
+            std::string smt = "(set-logic QF_S)\n(declare-fun a () String)\n(assert (= a \"FFFFFFFFFF\"))\n(assert (str.contains (str.++ ";
+            for (int k = 0; k < 400; ++k) smt += "a ";
+            smt += "\"1\" a) (str.++ ";
+            for (int k = 0; k < 50; ++k) smt += "a ";
+            smt += "\"1\")))\n(check-sat)\n";
+            std::string r63i = run_smt(smt);
+            chk_s(trim(r63i) == "sat", "#63i Wave 5C large ground concat SAT, got: " + r63i);
+        }
     }
 
     std::cout << "[PASS] test_phase5_combined_logics_and_models\n";

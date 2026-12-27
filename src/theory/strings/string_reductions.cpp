@@ -155,8 +155,8 @@ ReductionResult StringReductions::reduce(ApplicationTerm* t, std::optional<bool>
     if (op == smtlib::STR_SUBSTR) return reduce_substr(t);
     if (op == smtlib::STR_AT) return reduce_at(t);
     if (op == smtlib::STR_CONTAINS) return reduce_contains(t, polarity);
-    if (op == smtlib::STR_PREFIXOF) return reduce_prefixof(t);
-    if (op == smtlib::STR_SUFFIXOF) return reduce_suffixof(t);
+    if (op == smtlib::STR_PREFIXOF) return reduce_prefixof(t, polarity);
+    if (op == smtlib::STR_SUFFIXOF) return reduce_suffixof(t, polarity);
     if (op == smtlib::STR_INDEXOF) return reduce_indexof(t);
     if (op == smtlib::STR_REPLACE) return reduce_replace(t);
     if (op == smtlib::STR_REPLACE_ALL) return reduce_replace_all(t);
@@ -222,18 +222,41 @@ StagedReduction StringReductions::reduce_base(ApplicationTerm* t) {
         Term* neg_one = mk_int(-1);
         Term* c48 = mk_int(48);
         Term* c57 = mk_int(57);
+        Term* len_s = mk_len(s);
+        Term* code_s = mk_to_code(s);
+
+        // If `s` is syntactically bounded to length <= 1 (str.at or str.substr(..., k <= 1)),
+        // str.to_int(s) is completely non-recursive: 48 <= to_code(s) <= 57 <=> t = to_code(s) - 48!
+        bool max_len_1 = false;
+        if (s->is_application() && s->as_app()->function()->is_intern()) {
+            std::string_view sn = s->as_app()->function()->name();
+            if (sn == smtlib::STR_AT) {
+                max_len_1 = true;
+            } else if (sn == smtlib::STR_SUBSTR && s->as_app()->num_params() == 3) {
+                BigInt lv;
+                if (StringRewriter::extract_int_const(s->as_app()->param(2), lv) && lv <= BigInt(1)) {
+                    max_len_1 = true;
+                }
+            }
+        }
+        if (max_len_1) {
+            sr.step_guard = th_.false_term();
+            Term* is_dig = th_.mk_and(mk_ge(code_s, c48), mk_le(code_s, c57));
+            sr.base_axioms.push_back(th_.mk_ite(
+                is_dig, th_.mk_eq(t, mk_sub(code_s, c48)), th_.mk_eq(t, neg_one)));
+            sr.base_axioms.push_back(th_.mk_implies(is_dig, th_.mk_eq(len_s, one)));
+            return sr;
+        }
 
         Term* range_args[2] = {th_.string_lit("0"), th_.string_lit("9")};
         Term* digit_re = th_.term(smtlib::RE_RANGE, range_args);
         Term* plus_p[1] = {digit_re};
         Term* digits_plus = th_.term(smtlib::RE_PLUS, plus_p);
         Term* is_valid = mk_in_re(s, digits_plus);
-        Term* len_s = mk_len(s);
 
         Term* guard = th_.mk_and(is_valid, mk_gt(len_s, one));
         sr.step_guard = guard;
 
-        Term* code_s = mk_to_code(s);
         Term* len1_args[3] = {
             mk_ge(code_s, c48),
             mk_le(code_s, c57),
@@ -243,6 +266,10 @@ StagedReduction StringReductions::reduce_base(ApplicationTerm* t) {
         sr.base_axioms.push_back(th_.mk_implies(is_valid, th_.mk_and(mk_ge(t, zero), mk_ge(len_s, one))));
         sr.base_axioms.push_back(th_.mk_implies(
             th_.mk_and(is_valid, th_.mk_eq(len_s, one)), th_.mk_and(len1_args)));
+        // Sound LIA upper-bound lemmas by string length (even with leading zeros or invalid => -1).
+        sr.base_axioms.push_back(th_.mk_implies(mk_le(len_s, one), mk_le(t, mk_int(9))));
+        sr.base_axioms.push_back(th_.mk_implies(mk_le(len_s, mk_int(2)), mk_le(t, mk_int(99))));
+        sr.base_axioms.push_back(th_.mk_implies(mk_le(len_s, mk_int(3)), mk_le(t, mk_int(999))));
         // Ensure guard atoms exist in DPLL so ExtfSolver can inspect step_guard cleanly
         sr.base_axioms.push_back(th_.mk_implies(guard, mk_ge(t, zero)));
         return sr;
@@ -251,12 +278,17 @@ StagedReduction StringReductions::reduce_base(ApplicationTerm* t) {
     if (op == smtlib::STR_REPLACE_ALL && t->num_params() == 3) {
         Term* s = t->param(0);
         Term* from = t->param(1);
-        Term* from_ne = th_.mk_not(th_.mk_eq(from, mk_empty()));
         Term* ctn = mk_contains(s, from);
-        sr.step_guard = th_.mk_and(from_ne, ctn);
-        sr.base_axioms.push_back(th_.mk_implies(
-            th_.mk_or(th_.mk_eq(from, mk_empty()), th_.mk_not(ctn)),
-            th_.mk_eq(t, s)));
+        if (StringRewriter::is_string_const(from) && !StringRewriter::is_empty_string(from)) {
+            sr.step_guard = ctn;
+            sr.base_axioms.push_back(th_.mk_implies(th_.mk_not(ctn), th_.mk_eq(t, s)));
+        } else {
+            Term* from_ne = th_.mk_not(th_.mk_eq(from, mk_empty()));
+            sr.step_guard = th_.mk_and(from_ne, ctn);
+            sr.base_axioms.push_back(th_.mk_implies(
+                th_.mk_or(th_.mk_eq(from, mk_empty()), th_.mk_not(ctn)),
+                th_.mk_eq(t, s)));
+        }
         return sr;
     }
 
@@ -396,14 +428,32 @@ ReductionResult StringReductions::reduce_recursive_step(ApplicationTerm* t) {
         Term* rp_pre = mk_skolem("rpa_pre", key, s_sort);
         Term* rp_post = mk_skolem("rpa_post", key, s_sort);
 
-        Term* guard = th_.mk_and(th_.mk_not(th_.mk_eq(from, mk_empty())), mk_contains(s, from));
-        Term* from_pfx = mk_substr(from, mk_int(0), mk_sub(mk_len(from), mk_int(1)));
+        const bool from_nonempty_const =
+            StringRewriter::is_string_const(from) && !StringRewriter::is_empty_string(from);
+        Term* guard = from_nonempty_const
+            ? mk_contains(s, from)
+            : th_.mk_and(th_.mk_not(th_.mk_eq(from, mk_empty())), mk_contains(s, from));
+        Term* leftmost_haystack = nullptr;
+        if (from_nonempty_const) {
+            UString uf = from_utf8(from->as_const()->raw_string());
+            if (uf.size() <= 1) {
+                leftmost_haystack = rp_pre;
+            } else {
+                leftmost_haystack = mk_concat(rp_pre, th_.string_lit(to_utf8(uf.prefix(uf.size() - 1))));
+            }
+        } else {
+            Term* from_pfx = mk_substr(from, mk_int(0), mk_sub(mk_len(from), mk_int(1)));
+            leftmost_haystack = mk_concat(rp_pre, from_pfx);
+        }
         Term* rec_args[3] = {rp_post, from, to};
         Term* rec_call = th_.term(smtlib::STR_REPLACE_ALL, rec_args);
+        Term* rhs_cat = StringRewriter::is_empty_string(to)
+            ? mk_concat(rp_pre, rec_call)
+            : mk_concat(rp_pre, to, rec_call);
         Term* step_args[3] = {
             th_.mk_eq(s, mk_concat(rp_pre, from, rp_post)),
-            th_.mk_not(mk_contains(mk_concat(rp_pre, from_pfx), from)),
-            th_.mk_eq(t, mk_concat(rp_pre, to, rec_call))
+            th_.mk_not(mk_contains(leftmost_haystack, from)),
+            th_.mk_eq(t, rhs_cat)
         };
         res.reduced = true;
         res.target = t;
@@ -532,14 +582,46 @@ ReductionResult StringReductions::reduce_at(ApplicationTerm* t) {
     return res;
 }
 
-ReductionResult StringReductions::reduce_prefixof(ApplicationTerm* t) {
+ReductionResult StringReductions::reduce_prefixof(ApplicationTerm* t, std::optional<bool> polarity) {
     ReductionResult res;
     if (!t || t->num_params() != 2) return res;
     Term* p = t->param(0);
     Term* s = t->param(1);
     Sort* s_sort = th_.get_string_sort();
 
-    Term* len_p = mk_len(p);
+    if (StringRewriter::is_string_const(p)) {
+        UString up = from_utf8(p->as_const()->raw_string());
+        if (up.empty()) {
+            res.reduced = true;
+            res.target = t;
+            res.axioms.push_back(th_.mk_eq(t, th_.true_term()));
+            return res;
+        }
+        if (polarity.has_value() && *polarity) {
+            Term* key[2] = {p, s};
+            Term* k_suf = mk_skolem("pfx_suf", key, s_sort);
+            res.reduced = true;
+            res.target = t;
+            res.axioms.push_back(th_.mk_implies(t, th_.mk_eq(s, mk_concat(p, k_suf))));
+            // Pin fresh Skolem to "" when `t` is false so backtracking never leaves a dead
+            // symbolic concat disequality `s != p ++ k_suf` for check_normal_forms_deq!
+            res.axioms.push_back(th_.mk_implies(th_.mk_not(t), th_.mk_eq(k_suf, mk_empty())));
+            return res;
+        }
+        if (polarity.has_value() && !*polarity) {
+            Term* re_all = th_.term(smtlib::RE_ALL);
+            Term* re_parts[2] = {mk_to_re(p), re_all};
+            Term* re_pfx = th_.term(smtlib::RE_CONCAT, re_parts);
+            res.reduced = true;
+            res.target = t;
+            res.axioms.push_back(th_.mk_eq(t, mk_in_re(s, re_pfx)));
+            return res;
+        }
+    }
+
+    Term* len_p = StringRewriter::is_string_const(p)
+        ? mk_int(static_cast<int64_t>(from_utf8(p->as_const()->raw_string()).size()))
+        : mk_len(p);
     Term* len_s = mk_len(s);
     Term* len_ok = mk_le(len_p, len_s);
 
@@ -562,14 +644,46 @@ ReductionResult StringReductions::reduce_prefixof(ApplicationTerm* t) {
     return res;
 }
 
-ReductionResult StringReductions::reduce_suffixof(ApplicationTerm* t) {
+ReductionResult StringReductions::reduce_suffixof(ApplicationTerm* t, std::optional<bool> polarity) {
     ReductionResult res;
     if (!t || t->num_params() != 2) return res;
     Term* p = t->param(0);
     Term* s = t->param(1);
     Sort* s_sort = th_.get_string_sort();
 
-    Term* len_p = mk_len(p);
+    if (StringRewriter::is_string_const(p)) {
+        UString up = from_utf8(p->as_const()->raw_string());
+        if (up.empty()) {
+            res.reduced = true;
+            res.target = t;
+            res.axioms.push_back(th_.mk_eq(t, th_.true_term()));
+            return res;
+        }
+        if (polarity.has_value() && *polarity) {
+            Term* key[2] = {p, s};
+            Term* k_pre = mk_skolem("sfx_pre", key, s_sort);
+            res.reduced = true;
+            res.target = t;
+            res.axioms.push_back(th_.mk_implies(t, th_.mk_eq(s, mk_concat(k_pre, p))));
+            // Pin fresh Skolem to "" when `t` is false so backtracking never leaves a dead
+            // symbolic concat disequality `s != k_pre ++ p` for check_normal_forms_deq!
+            res.axioms.push_back(th_.mk_implies(th_.mk_not(t), th_.mk_eq(k_pre, mk_empty())));
+            return res;
+        }
+        if (polarity.has_value() && !*polarity) {
+            Term* re_all = th_.term(smtlib::RE_ALL);
+            Term* re_parts[2] = {re_all, mk_to_re(p)};
+            Term* re_sfx = th_.term(smtlib::RE_CONCAT, re_parts);
+            res.reduced = true;
+            res.target = t;
+            res.axioms.push_back(th_.mk_eq(t, mk_in_re(s, re_sfx)));
+            return res;
+        }
+    }
+
+    Term* len_p = StringRewriter::is_string_const(p)
+        ? mk_int(static_cast<int64_t>(from_utf8(p->as_const()->raw_string()).size()))
+        : mk_len(p);
     Term* len_s = mk_len(s);
     Term* len_ok = mk_le(len_p, len_s);
 
@@ -703,8 +817,17 @@ ReductionResult StringReductions::reduce_indexof(ApplicationTerm* t) {
     //   st = io_pre ++ sub ++ io_post /\
     //   ~contains(io_pre ++ substr(sub, 0, len(sub) - 1), sub) /\
     //   t = idx + len(io_pre)
-    Term* sub_proper_pfx = mk_substr(sub, zero, mk_sub(mk_len(sub), one));
-    Term* leftmost = th_.mk_not(mk_contains(mk_concat(io_pre, sub_proper_pfx), sub));
+    const bool sub_nonempty_const =
+        StringRewriter::is_string_const(sub) && !StringRewriter::is_empty_string(sub);
+    Term* leftmost_haystack = nullptr;
+    if (sub_nonempty_const &&
+        from_utf8(sub->as_const()->raw_string()).size() == 1) {
+        leftmost_haystack = io_pre;
+    } else {
+        Term* sub_proper_pfx = mk_substr(sub, zero, mk_sub(mk_len(sub), one));
+        leftmost_haystack = mk_concat(io_pre, sub_proper_pfx);
+    }
+    Term* leftmost = th_.mk_not(mk_contains(leftmost_haystack, sub));
     Term* pos_eq = th_.mk_eq(t, idx_is_zero ? mk_len(io_pre) : mk_add(idx, mk_len(io_pre)));
     Term* br3_args[3] = {
         th_.mk_eq(st, mk_concat(io_pre, sub, io_post)),
@@ -715,7 +838,11 @@ ReductionResult StringReductions::reduce_indexof(ApplicationTerm* t) {
 
     res.reduced = true;
     res.target = t;
-    res.axioms.push_back(th_.mk_ite(cond1, br1, th_.mk_ite(cond2, br2, br3)));
+    if (sub_nonempty_const) {
+        res.axioms.push_back(th_.mk_ite(cond1, br1, br3));
+    } else {
+        res.axioms.push_back(th_.mk_ite(cond1, br1, th_.mk_ite(cond2, br2, br3)));
+    }
     return res;
 }
 
@@ -733,22 +860,40 @@ ReductionResult StringReductions::reduce_replace(ApplicationTerm* t) {
     Term* rp_pre = mk_skolem("rp_pre", key, s_sort);
     Term* rp_post = mk_skolem("rp_post", key, s_sort);
 
+    const bool from_nonempty_const =
+        StringRewriter::is_string_const(from) && !StringRewriter::is_empty_string(from);
     Term* cond1 = th_.mk_eq(from, mk_empty());
     Term* br1 = th_.mk_eq(t, mk_concat(to, s));
 
     Term* cond2 = mk_contains(s, from);
-    Term* from_pfx = mk_substr(from, zero, mk_sub(mk_len(from), one));
+    Term* leftmost_haystack = nullptr;
+    if (from_nonempty_const) {
+        UString uf = from_utf8(from->as_const()->raw_string());
+        leftmost_haystack = (uf.size() <= 1)
+            ? rp_pre
+            : mk_concat(rp_pre, th_.string_lit(to_utf8(uf.prefix(uf.size() - 1))));
+    } else {
+        Term* from_pfx = mk_substr(from, zero, mk_sub(mk_len(from), one));
+        leftmost_haystack = mk_concat(rp_pre, from_pfx);
+    }
+    Term* rhs_cat = StringRewriter::is_empty_string(to)
+        ? mk_concat(rp_pre, rp_post)
+        : mk_concat(rp_pre, to, rp_post);
     Term* br2_args[3] = {
         th_.mk_eq(s, mk_concat(rp_pre, from, rp_post)),
-        th_.mk_eq(t, mk_concat(rp_pre, to, rp_post)),
-        th_.mk_not(mk_contains(mk_concat(rp_pre, from_pfx), from))
+        th_.mk_eq(t, rhs_cat),
+        th_.mk_not(mk_contains(leftmost_haystack, from))
     };
     Term* br2 = th_.mk_and(br2_args);
     Term* br3 = th_.mk_eq(t, s);
 
     res.reduced = true;
     res.target = t;
-    res.axioms.push_back(th_.mk_ite(cond1, br1, th_.mk_ite(cond2, br2, br3)));
+    if (from_nonempty_const) {
+        res.axioms.push_back(th_.mk_ite(cond2, br2, br3));
+    } else {
+        res.axioms.push_back(th_.mk_ite(cond1, br1, th_.mk_ite(cond2, br2, br3)));
+    }
     return res;
 }
 
@@ -766,22 +911,32 @@ ReductionResult StringReductions::reduce_replace_all(ApplicationTerm* t) {
     Term* rp_pre = mk_skolem("rpa_pre", key, s_sort);
     Term* rp_post = mk_skolem("rpa_post", key, s_sort);
 
-    // Quantifier-free exact inductive step:
-    //   ite(from = "" \/ ~contains(s, from),
-    //       t = s,
-    //       s = rp_pre ++ from ++ rp_post /\
-    //       ~contains(rp_pre ++ substr(from, 0, len(from) - 1), from) /\
-    //       t = rp_pre ++ to ++ replace_all(rp_post, from, to))
-    Term* base_cond = th_.mk_or(th_.mk_eq(from, mk_empty()), th_.mk_not(mk_contains(s, from)));
+    const bool from_nonempty_const =
+        StringRewriter::is_string_const(from) && !StringRewriter::is_empty_string(from);
+    Term* base_cond = from_nonempty_const
+        ? th_.mk_not(mk_contains(s, from))
+        : th_.mk_or(th_.mk_eq(from, mk_empty()), th_.mk_not(mk_contains(s, from)));
     Term* base_br = th_.mk_eq(t, s);
 
-    Term* from_pfx = mk_substr(from, zero, mk_sub(mk_len(from), one));
+    Term* leftmost_haystack = nullptr;
+    if (from_nonempty_const) {
+        UString uf = from_utf8(from->as_const()->raw_string());
+        leftmost_haystack = (uf.size() <= 1)
+            ? rp_pre
+            : mk_concat(rp_pre, th_.string_lit(to_utf8(uf.prefix(uf.size() - 1))));
+    } else {
+        Term* from_pfx = mk_substr(from, zero, mk_sub(mk_len(from), one));
+        leftmost_haystack = mk_concat(rp_pre, from_pfx);
+    }
     Term* rec_args[3] = {rp_post, from, to};
     Term* rec_call = th_.term(smtlib::STR_REPLACE_ALL, rec_args);
+    Term* rhs_cat = StringRewriter::is_empty_string(to)
+        ? mk_concat(rp_pre, rec_call)
+        : mk_concat(rp_pre, to, rec_call);
     Term* step_args[3] = {
         th_.mk_eq(s, mk_concat(rp_pre, from, rp_post)),
-        th_.mk_not(mk_contains(mk_concat(rp_pre, from_pfx), from)),
-        th_.mk_eq(t, mk_concat(rp_pre, to, rec_call))
+        th_.mk_not(mk_contains(leftmost_haystack, from)),
+        th_.mk_eq(t, rhs_cat)
     };
     Term* step_br = th_.mk_and(step_args);
 

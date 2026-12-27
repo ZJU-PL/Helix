@@ -1139,16 +1139,30 @@ Term* StringState::mk_len(Term* s) {
 Term* StringState::mk_concat(std::span<Term* const> parts) {
     std::vector<Term*> non_empty;
     non_empty.reserve(parts.size());
+    std::string pending_const;
+    bool has_pending = false;
+    auto flush_pending = [&]() {
+        if (has_pending) {
+            non_empty.push_back(th_.string_lit(pending_const));
+            pending_const.clear();
+            has_pending = false;
+        }
+    };
     for (Term* p : parts) {
         if (!p || is_empty_string_const(p)) continue;
-        if (!non_empty.empty() && is_string_const(non_empty.back()) && is_string_const(p)) {
-            std::string merged(non_empty.back()->as_const()->raw_string());
-            merged.append(p->as_const()->raw_string());
-            non_empty.back() = th_.string_lit(merged);
+        if (is_string_const(p)) {
+            if (!has_pending) {
+                pending_const.assign(p->as_const()->raw_string());
+                has_pending = true;
+            } else {
+                pending_const.append(p->as_const()->raw_string());
+            }
         } else {
+            flush_pending();
             non_empty.push_back(p);
         }
     }
+    flush_pending();
     if (non_empty.empty()) return mk_empty_string();
     if (non_empty.size() == 1) return non_empty[0];
     Sort* s2[2] = {string_sort(), string_sort()};

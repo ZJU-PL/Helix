@@ -256,16 +256,31 @@ ReId SymbolicDerive::mk_concat_atom(ReId a, ReId b) {
     if (a == kReAll) {
         if (b == kReAll) return kReAll;
         if (b == kReAllChar) return mk_concat_atom(kReAllChar, kReAll);
+        if (nodes_[b].kind == ReKind::Star) return kReAll;
+        if (nodes_[b].kind == ReKind::Loop && nodes_[b].lo == 0) return kReAll;
         if (nodes_[b].kind == ReKind::Concat) {
-            if (nodes_[b].a == kReAll) return b;
-            if (nodes_[b].a == kReAllChar) {
-                return mk_concat_atom(kReAllChar, mk_concat_atom(kReAll, nodes_[b].b));
+            ReId ba = nodes_[b].a;
+            ReId bb = nodes_[b].b;
+            if (ba == kReAll) return b;
+            if (ba == kReAllChar) {
+                return mk_concat_atom(kReAllChar, mk_concat_atom(kReAll, bb));
+            }
+            if (nodes_[ba].kind == ReKind::Star ||
+                (nodes_[ba].kind == ReKind::Loop && nodes_[ba].lo == 0)) {
+                return mk_concat_atom(kReAll, bb);
             }
         }
     }
     if (nodes_[a].kind == ReKind::Star) {
         if (b == a) return a;
-        if (nodes_[b].kind == ReKind::Concat && nodes_[b].a == a) return b;
+        if (b == kReAll) return kReAll;
+        if (nodes_[b].kind == ReKind::Concat) {
+            if (nodes_[b].a == a || nodes_[b].a == kReAll) return b;
+        }
+    }
+    if (nodes_[a].kind == ReKind::Loop && nodes_[a].lo == 0) {
+        if (b == kReAll) return kReAll;
+        if (nodes_[b].kind == ReKind::Concat && nodes_[b].a == kReAll) return b;
     }
     ReNode n;
     n.kind = ReKind::Concat;
@@ -526,23 +541,50 @@ ReId SymbolicDerive::mk_inter(std::span<const ReId> parts) {
         return kReEps;
     }
 
+    auto is_sigma_plus = [&](ReId id) -> bool {
+        const ReNode& rnd = nodes_[id];
+        return (rnd.kind == ReKind::Comp && rnd.a == kReEps) ||
+               (rnd.kind == ReKind::Concat && rnd.a == kReAllChar && rnd.b == kReAll);
+    };
+
     bool any_other_non_nullable = false;
+    bool has_sigma_plus = false;
     for (ReId r : flat) {
-        const bool is_comp_eps = (nodes_[r].kind == ReKind::Comp && nodes_[r].a == kReEps);
-        if (!is_comp_eps && !nodes_[r].nullable) any_other_non_nullable = true;
+        const bool is_sp = is_sigma_plus(r);
+        if (is_sp) has_sigma_plus = true;
+        else if (!nodes_[r].nullable) any_other_non_nullable = true;
         if (nodes_[r].kind == ReKind::Comp &&
             std::binary_search(flat.begin(), flat.end(), nodes_[r].a)) {
             return kReNone;
         }
     }
 
-    // Filter redundant ~eps ONLY when some *other* conjunct is already non-nullable,
+    // Exact simplification: C* \cap Sigma+ == C+ (when no other conjunct already guarantees non-empty).
+    bool promoted_star_to_plus = false;
+    if (has_sigma_plus && !any_other_non_nullable) {
+        for (ReId& r : flat) {
+            if (nodes_[r].kind == ReKind::Star && nodes_[r].a != kReAllChar &&
+                nodes_[nodes_[r].a].kind == ReKind::CharClass) {
+                ReId cc = nodes_[r].a;
+                r = mk_concat(cc, r);
+                promoted_star_to_plus = true;
+                any_other_non_nullable = true;
+                break;
+            }
+        }
+        if (promoted_star_to_plus) {
+            std::sort(flat.begin(), flat.end());
+            flat.erase(std::unique(flat.begin(), flat.end()), flat.end());
+        }
+    }
+
+    // Filter redundant ~eps / .+ ONLY when some *other* conjunct is already non-nullable,
     // drop Star(x) when x is also present (x <= x*), and absorb (.* ++ S) or (P ++ .*)
     // when another conjunct ends with suffix S or starts with prefix P!
     std::vector<ReId> filtered;
     filtered.reserve(flat.size());
     for (ReId r : flat) {
-        if (any_other_non_nullable && nodes_[r].kind == ReKind::Comp && nodes_[r].a == kReEps) {
+        if (any_other_non_nullable && is_sigma_plus(r)) {
             continue;
         }
         if (nodes_[r].kind == ReKind::Star &&
@@ -708,6 +750,15 @@ ReId SymbolicDerive::mk_loop(ReId a, uint32_t lo, uint32_t hi) {
     if (nodes_[a].nullable) lo = 0;
     if (lo == 1 && hi == 1) return a;
     if (lo == 0 && hi == 1) return mk_opt(a);
+    // Exact identity: (C+)^{lo, hi} == C^{lo} ++ C* for any 1 <= lo <= hi!
+    if (lo >= 1 && nodes_[a].kind == ReKind::Concat) {
+        ReId ca = nodes_[a].a;
+        ReId cb = nodes_[a].b;
+        if (nodes_[ca].kind == ReKind::CharClass &&
+            nodes_[cb].kind == ReKind::Star && nodes_[cb].a == ca) {
+            return mk_concat(mk_loop(ca, lo, lo), cb);
+        }
+    }
     ReNode n;
     n.kind = ReKind::Loop;
     n.nullable = (lo == 0) || nodes_[a].nullable;
@@ -1176,6 +1227,10 @@ ReTransitionListPtr SymbolicDerive::combine_transitions(
 }
 
 ReTransitionListPtr SymbolicDerive::compute_transitions(ReId r) {
+    if (trans_node_limit_ > 0 && nodes_.size() > trans_node_limit_) {
+        trans_budget_exceeded_ = true;
+        return nullptr;
+    }
     if (auto it = trans_cache_.find(r); it != trans_cache_.end()) {
         return it->second;
     }
@@ -1213,14 +1268,20 @@ ReTransitionListPtr SymbolicDerive::compute_transitions(ReId r) {
             ReId cur = r;
             ReTransitionListPtr acc;
             while (true) {
+                if (trans_node_limit_ > 0 && nodes_.size() > trans_node_limit_) {
+                    trans_budget_exceeded_ = true;
+                    return nullptr;
+                }
                 if (nodes_[cur].kind != ReKind::Concat) {
                     ReTransitionListPtr tail_tr = compute_transitions(cur);
+                    if (!tail_tr) return nullptr;
                     acc = acc ? combine_transitions(*acc, *tail_tr, /*is_union=*/true) : tail_tr;
                     break;
                 }
                 ReId hd = nodes_[cur].a;
                 ReId tl = nodes_[cur].b;
                 ReTransitionListPtr hd_tr = compute_transitions(hd);
+                if (!hd_tr) return nullptr;
                 ReTransitionListPtr hd_tl = map_concat_tail(*hd_tr, tl);
                 acc = acc ? combine_transitions(*acc, *hd_tl, /*is_union=*/true) : hd_tl;
                 if (!nodes_[hd].nullable) {
@@ -1234,8 +1295,10 @@ ReTransitionListPtr SymbolicDerive::compute_transitions(ReId r) {
         case ReKind::Union: {
             std::vector<ReId> kids = nodes_[r].kids;
             ReTransitionListPtr acc = compute_transitions(kids[0]);
+            if (!acc) return nullptr;
             for (size_t i = 1; i < kids.size(); ++i) {
                 ReTransitionListPtr next = compute_transitions(kids[i]);
+                if (!next) return nullptr;
                 acc = combine_transitions(*acc, *next, /*is_union=*/true);
             }
             result = std::move(acc);
@@ -1244,8 +1307,10 @@ ReTransitionListPtr SymbolicDerive::compute_transitions(ReId r) {
         case ReKind::Inter: {
             std::vector<ReId> kids = nodes_[r].kids;
             ReTransitionListPtr acc = compute_transitions(kids[0]);
+            if (!acc) return nullptr;
             for (size_t i = 1; i < kids.size(); ++i) {
                 ReTransitionListPtr next = compute_transitions(kids[i]);
+                if (!next) return nullptr;
                 acc = combine_transitions(*acc, *next, /*is_union=*/false);
             }
             result = std::move(acc);
@@ -1253,6 +1318,7 @@ ReTransitionListPtr SymbolicDerive::compute_transitions(ReId r) {
         }
         case ReKind::Comp: {
             ReTransitionListPtr sub = compute_transitions(child_a);
+            if (!sub) return nullptr;
             std::unordered_map<ReId, std::vector<CharSet::Interval>> by_target;
             for (const auto& tr : *sub) {
                 ReId ct = mk_comp(tr.target);
@@ -1270,6 +1336,7 @@ ReTransitionListPtr SymbolicDerive::compute_transitions(ReId r) {
                 result = std::move(v);
             } else {
                 ReTransitionListPtr sub = compute_transitions(child_a);
+                if (!sub) return nullptr;
                 result = map_concat_tail(*sub, r);
             }
             break;
@@ -1282,12 +1349,14 @@ ReTransitionListPtr SymbolicDerive::compute_transitions(ReId r) {
             } else {
                 ReId tail = mk_loop(child_a, loop_lo > 0 ? loop_lo - 1 : 0, loop_hi - 1);
                 ReTransitionListPtr sub = compute_transitions(child_a);
+                if (!sub) return nullptr;
                 result = map_concat_tail(*sub, tail);
             }
             break;
         }
     }
 
+    if (trans_budget_exceeded_) return nullptr;
     trans_cache_.emplace(r, result);
     return result;
 }
@@ -1338,14 +1407,33 @@ ReId SymbolicDerive::derive_word(ReId r, const UString& w) {
 }
 
 bool SymbolicDerive::try_structural_match(const UString& s, size_t pos, size_t len,
-                                          ReId r, uint32_t depth) {
-    if (r >= nodes_.size() || depth > 32) return false;
+                                          ReId r, uint32_t depth, uint32_t& budget) {
+    if (r >= nodes_.size() || depth > 32 || budget == 0) return false;
+    --budget;
     if (r == kReNone) return false;
     if (r == kReAll) return true;
     if (r == kReEps) return len == 0;
     const ReNode& nd = nodes_[r];
     if (nd.kind == ReKind::CharClass) {
         return len == 1 && nd.chars.contains(s[pos]);
+    }
+    if (nd.kind == ReKind::Star && nodes_[nd.a].kind == ReKind::CharClass) {
+        const CharSet& cs = nodes_[nd.a].chars;
+        for (size_t i = 0; i < len; ++i) {
+            if (!cs.contains(s[pos + i])) return false;
+        }
+        return true;
+    }
+    if (nd.kind == ReKind::Loop && nodes_[nd.a].kind == ReKind::CharClass) {
+        if (len < nd.lo || len > nd.hi) return false;
+        const CharSet& cs = nodes_[nd.a].chars;
+        for (size_t i = 0; i < len; ++i) {
+            if (!cs.contains(s[pos + i])) return false;
+        }
+        return true;
+    }
+    if (len <= 64 && nd.kind != ReKind::Loop) {
+        return is_nullable(derive_word(r, s.substr(pos, len)));
     }
     if (nd.kind == ReKind::Loop) {
         const uint32_t lo = nd.lo;
@@ -1423,7 +1511,7 @@ bool SymbolicDerive::try_structural_match(const UString& s, size_t pos, size_t l
         }
         if (s_lo == s_hi) return p_lo == p_hi;
         if (s_hi - s_lo == 1) {
-            return try_structural_match(s, p_lo, p_hi - p_lo, spine[s_lo], depth + 1);
+            return try_structural_match(s, p_lo, p_hi - p_lo, spine[s_lo], depth + 1, budget);
         }
         // Leading kReAll followed by remainder: try empty prefix first (exact for minimal witnesses!),
         // then short prefixes up to 128 chars.
@@ -1431,9 +1519,9 @@ bool SymbolicDerive::try_structural_match(const UString& s, size_t pos, size_t l
             ReId rem_re = (s_hi - s_lo == 2)
                 ? spine[s_lo + 1]
                 : mk_concat(std::span<const ReId>(spine.data() + s_lo + 1, s_hi - s_lo - 1));
-            if (try_structural_match(s, p_lo, p_hi - p_lo, rem_re, depth + 1)) return true;
-            for (size_t skip = 1; skip <= 128 && p_lo + skip <= p_hi; ++skip) {
-                if (try_structural_match(s, p_lo + skip, p_hi - (p_lo + skip), rem_re, depth + 1)) {
+            if (try_structural_match(s, p_lo, p_hi - p_lo, rem_re, depth + 1, budget)) return true;
+            for (size_t skip = 1; skip <= 128 && p_lo + skip <= p_hi && budget > 0; ++skip) {
+                if (try_structural_match(s, p_lo + skip, p_hi - (p_lo + skip), rem_re, depth + 1, budget)) {
                     return true;
                 }
             }
@@ -1444,31 +1532,43 @@ bool SymbolicDerive::try_structural_match(const UString& s, size_t pos, size_t l
             ReId pfx_re = (s_hi - s_lo == 2)
                 ? spine[s_lo]
                 : mk_concat(std::span<const ReId>(spine.data() + s_lo, s_hi - s_lo - 1));
-            if (try_structural_match(s, p_lo, p_hi - p_lo, pfx_re, depth + 1)) return true;
-            for (size_t skip = 1; skip <= 128 && p_lo + skip <= p_hi; ++skip) {
-                if (try_structural_match(s, p_lo, p_hi - p_lo - skip, pfx_re, depth + 1)) {
+            if (try_structural_match(s, p_lo, p_hi - p_lo, pfx_re, depth + 1, budget)) return true;
+            for (size_t skip = 1; skip <= 128 && p_lo + skip <= p_hi && budget > 0; ++skip) {
+                if (try_structural_match(s, p_lo, p_hi - p_lo - skip, pfx_re, depth + 1, budget)) {
                     return true;
                 }
             }
             return false;
         }
-        // General: peel a non-huge-Loop head (e.g. Star/Union/small Loop) via shortest matches.
+        // General: peel a non-huge-Loop head (e.g. Star/Union/small Loop) via shortest matches,
+        // or (only if head is unpeelable: kReAll or huge Loop) peel a non-huge-Loop tail from
+        // the right (e.g. Loop(5000, 5000, x6) ++ Inter(...)).
         {
             ReId hd = spine[s_lo];
+            ReId tl = spine[s_hi - 1];
             if (hd != kReAll && !(nodes_[hd].kind == ReKind::Loop && nodes_[hd].hi > 16)) {
                 ReId tail_re = mk_concat(std::span<const ReId>(spine.data() + s_lo + 1, s_hi - s_lo - 1));
-                if (is_nullable(hd) && try_structural_match(s, p_lo, p_hi - p_lo, tail_re, depth + 1)) {
+                if (is_nullable(hd) && try_structural_match(s, p_lo, p_hi - p_lo, tail_re, depth + 1, budget)) {
                     return true;
                 }
                 ReId st = hd;
                 const size_t limit = std::min(p_hi, p_lo + 256u);
-                for (size_t scan = p_lo; scan < limit; ++scan) {
+                for (size_t scan = p_lo; scan < limit && budget > 0; ++scan) {
                     st = derive_char(st, s[scan]);
                     if (st == kReNone) break;
                     if (is_nullable(st)) {
-                        if (try_structural_match(s, scan + 1, p_hi - (scan + 1), tail_re, depth + 1)) {
+                        if (try_structural_match(s, scan + 1, p_hi - (scan + 1), tail_re, depth + 1, budget)) {
                             return true;
                         }
+                    }
+                }
+            } else if (tl != kReAll && !(nodes_[tl].kind == ReKind::Loop && nodes_[tl].hi > 16)) {
+                ReId head_re = mk_concat(std::span<const ReId>(spine.data() + s_lo, s_hi - s_lo - 1));
+                const size_t max_tail = std::min<size_t>(p_hi - p_lo, 128u);
+                for (size_t tlen = 0; tlen <= max_tail && budget > 0; ++tlen) {
+                    if (try_structural_match(s, p_hi - tlen, tlen, tl, depth + 1, budget) &&
+                        try_structural_match(s, p_lo, (p_hi - p_lo) - tlen, head_re, depth + 1, budget)) {
+                        return true;
                     }
                 }
             }
@@ -1478,14 +1578,16 @@ bool SymbolicDerive::try_structural_match(const UString& s, size_t pos, size_t l
     if (nd.kind == ReKind::Union) {
         std::vector<ReId> kids = nd.kids;
         for (ReId k : kids) {
-            if (try_structural_match(s, pos, len, k, depth + 1)) return true;
+            if (budget == 0) return false;
+            if (try_structural_match(s, pos, len, k, depth + 1, budget)) return true;
         }
         return false;
     }
     if (nd.kind == ReKind::Inter) {
         std::vector<ReId> kids = nd.kids;
         for (ReId k : kids) {
-            if (!try_structural_match(s, pos, len, k, depth + 1)) return false;
+            if (budget == 0) return false;
+            if (!try_structural_match(s, pos, len, k, depth + 1, budget)) return false;
         }
         return true;
     }
@@ -1496,7 +1598,8 @@ bool SymbolicDerive::matches(const UString& s, ReId r) {
     if (s.size() > 64 && r < nodes_.size() &&
         (nodes_[r].kind == ReKind::Concat || nodes_[r].kind == ReKind::Loop ||
          nodes_[r].kind == ReKind::Union || nodes_[r].kind == ReKind::Inter)) {
-        if (try_structural_match(s, 0, s.size(), r, 0)) {
+        uint32_t budget = 256;
+        if (try_structural_match(s, 0, s.size(), r, 0, budget)) {
             return true;
         }
     }
@@ -1882,6 +1985,20 @@ std::optional<bool> SymbolicDerive::is_empty_impl(ReId r, uint32_t state_budget,
     size_t work_ops = 0;
     const size_t max_work_ops = std::max<size_t>(static_cast<size_t>(state_budget) * 16u, 32768u);
 
+    // Enforce hard node-allocation cap even inside a single compute_transitions() call!
+    const size_t prev_limit = trans_node_limit_;
+    const bool prev_exceeded = trans_budget_exceeded_;
+    const size_t this_limit = nodes_start + max_new_nodes;
+    trans_node_limit_ = (prev_limit > 0) ? std::min(prev_limit, this_limit) : this_limit;
+    trans_budget_exceeded_ = false;
+    struct LimitGuard {
+        size_t& lim;
+        bool& exc;
+        size_t old_lim;
+        bool old_exc;
+        ~LimitGuard() { lim = old_lim; exc = old_exc; }
+    } limit_guard{trans_node_limit_, trans_budget_exceeded_, prev_limit, prev_exceeded};
+
     std::vector<std::pair<uint64_t, ReId>> next_cands;
     while (!stack.empty()) {
         ReId cur = stack.back();
@@ -1897,6 +2014,9 @@ std::optional<bool> SymbolicDerive::is_empty_impl(ReId r, uint32_t state_budget,
             ++work_ops;
         }
         ReTransitionListPtr trs = transitions_shared(cur);
+        if (!trs || trans_budget_exceeded_) {
+            return std::nullopt;
+        }
         work_ops += trs->size();
         next_cands.clear();
         for (const auto& tr : *trs) {
@@ -2452,9 +2572,8 @@ WitnessResult SymbolicDerive::find_witness_exact_len(
     if (nodes_[r].kind == ReKind::Concat && len > 64) {
         std::vector<ReId> spine;
         flatten_concat_spine(r, spine);
-        // Prefer kReAll or Star(CharClass) first (O(1) arbitrary padding), else large Loop, else Star.
-        size_t flex_idx = spine.size();
-        int flex_prio = 0;
+        // Try flex candidates in priority order: kReAll > Star(CharClass) > large Loop > Star.
+        std::vector<std::pair<int, size_t>> flex_cands;
         for (size_t i = 0; i < spine.size(); ++i) {
             const ReNode& fnd = nodes_[spine[i]];
             int prio = 0;
@@ -2462,12 +2581,12 @@ WitnessResult SymbolicDerive::find_witness_exact_len(
             else if (fnd.kind == ReKind::Star && nodes_[fnd.a].kind == ReKind::CharClass) prio = 3;
             else if (fnd.kind == ReKind::Loop && fnd.hi > 16) prio = 2;
             else if (fnd.kind == ReKind::Star) prio = 1;
-            if (prio > flex_prio) {
-                flex_prio = prio;
-                flex_idx = i;
-            }
+            if (prio > 0) flex_cands.push_back({-prio, i});
         }
-        if (flex_idx < spine.size()) {
+        std::sort(flex_cands.begin(), flex_cands.end());
+        size_t star_trials = 0;
+        for (const auto& [neg_p, flex_idx] : flex_cands) {
+            if (neg_p == -1 && ++star_trials > 2) break;
             std::vector<UString> parts(spine.size());
             size_t fixed_len = 0;
             bool ok = true;
@@ -2583,6 +2702,24 @@ WitnessResult SymbolicDerive::find_structural_witness(
         return find_witness_bfs_empty_forb(r, state_budget);
     }
     const ReKind kind = nodes_[r].kind;
+    if (kind == ReKind::Union) {
+        std::vector<ReId> kids = nodes_[r].kids;
+        WitnessResult best{WitnessResult::Status::NoWitness, {}};
+        bool any_unknown = false;
+        for (ReId k : kids) {
+            WitnessResult kw = find_structural_witness(k, max_len, state_budget, depth + 1);
+            if (kw.found()) {
+                if (!best.found() || kw.witness.size() < best.witness.size()) {
+                    best = std::move(kw);
+                    if (best.witness.size() <= 1) return best;
+                }
+            } else if (!kw.impossible()) {
+                any_unknown = true;
+            }
+        }
+        if (best.found()) return best;
+        return any_unknown ? WitnessResult{WitnessResult::Status::Unknown, {}} : best;
+    }
     if (kind == ReKind::Loop) {
         const uint32_t lo = nodes_[r].lo;
         const uint32_t hi = nodes_[r].hi;

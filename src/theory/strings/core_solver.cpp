@@ -765,9 +765,159 @@ Clause* CoreSolver::process_normal_forms_pair(NormalForm& nfi, NormalForm& nfj,
             }
         }
 
+        // Fast O(N) Parikh character-histogram refutation for balanced or variable-dominated
+        // word equations (e.g. Kepler `x2 ++ "abbcd" ++ x3 = x3 ++ "cbbaa" ++ x2`):
+        //   - If count(v, LHS) >= count(v, RHS) for all vars v, then for every char ch,
+        //     const_count(ch, LHS) <= const_count(ch, RHS) must hold!
+        //   - Symmetrically if count(v, RHS) >= count(v, LHS) for all vars v.
+        //   - When both hold (balanced variable multiset), character histograms must match!
+        {
+            std::unordered_map<CCTerm*, int64_t> var_diff;
+            std::unordered_map<CCTerm*, std::vector<Term*>> rep_terms;
+            std::unordered_map<uint32_t, int64_t> char_diff;
+            bool ok_parikh = true;
+            for (size_t k = index; k < len_i; ++k) {
+                Term* tk = nfi.components[k];
+                if (StringState::is_string_const(tk)) {
+                    for (uint32_t cp : from_utf8(tk->as_const()->raw_string())) ++char_diff[cp];
+                } else if (CCTerm* ctk = state_.cc().get_cc_term(tk)) {
+                    CCTerm* r = ctk->rep();
+                    ++var_diff[r];
+                    rep_terms[r].push_back(tk);
+                } else {
+                    ok_parikh = false;
+                    break;
+                }
+            }
+            if (ok_parikh) {
+                for (size_t k = index; k < len_j; ++k) {
+                    Term* tk = nfj.components[k];
+                    if (StringState::is_string_const(tk)) {
+                        for (uint32_t cp : from_utf8(tk->as_const()->raw_string())) --char_diff[cp];
+                    } else if (CCTerm* ctk = state_.cc().get_cc_term(tk)) {
+                        CCTerm* r = ctk->rep();
+                        --var_diff[r];
+                        rep_terms[r].push_back(tk);
+                    } else {
+                        ok_parikh = false;
+                        break;
+                    }
+                }
+            }
+            if (ok_parikh) {
+                bool lhs_dom = true;
+                bool rhs_dom = true;
+                for (const auto& [r, d] : var_diff) {
+                    if (d < 0) lhs_dom = false;
+                    if (d > 0) rhs_dom = false;
+                }
+                bool char_conflict = false;
+                if (lhs_dom) {
+                    for (const auto& [cp, d] : char_diff) {
+                        if (d > 0) { char_conflict = true; break; }
+                    }
+                }
+                if (!char_conflict && rhs_dom) {
+                    for (const auto& [cp, d] : char_diff) {
+                        if (d < 0) { char_conflict = true; break; }
+                    }
+                }
+                if (char_conflict) {
+                    std::vector<Literal> exp;
+                    collect_prefix_exp(-1, -1, exp);
+                    for (const auto& [r, terms] : rep_terms) {
+                        if (terms.size() >= 2) {
+                            Term* base_t = terms[0];
+                            for (size_t t = 1; t < terms.size(); ++t) {
+                                if (terms[t] != base_t) state_.explain_eq(base_t, terms[t], exp);
+                            }
+                        }
+                    }
+                    return state_.emit_conflict(exp);
+                }
+            }
+        }
+
         // Multi-component equal-length prefix split (tautological multiset + constant length match):
-        // E.g. `x1 ++ "bcd" ++ x6 ++ ... = x6 ++ "dtb" ++ x1 ++ ...` => `x1 ++ "bcd" ++ x6 = x6 ++ "dtb" ++ x1`!
+        // Pass 1 (zero new terms): scan prefixes up to length 16 for an instant Parikh
+        // character-histogram conflict (e.g. Kepler `x2 "ba" x1 "dcca" x3` vs `"ab" x2 x3 "abdc" x1`).
+        // Pass 2: emit `(= ti tj)` for the first non-equal matched prefix up to length 8.
         if (index + 1 < len_i && index + 1 < len_j) {
+            const size_t max_scan_i = std::min<size_t>(16, len_i - index);
+            const size_t max_scan_j = std::min<size_t>(16, len_j - index);
+            auto cmp_rep = [](const std::pair<CCTerm*, Term*>& a, const std::pair<CCTerm*, Term*>& b) {
+                return a.first->id() < b.first->id();
+            };
+            for (size_t pi = 1; pi <= max_scan_i; ++pi) {
+                for (size_t pj = 1; pj <= max_scan_j; ++pj) {
+                    if (pi == 1 && pj == 1) continue;
+                    if (index + pi == len_i && index + pj == len_j) continue;
+                    size_t const_i = 0, const_j = 0;
+                    std::vector<std::pair<CCTerm*, Term*>> vars_i, vars_j;
+                    bool ok_side = true;
+                    for (size_t k = 0; k < pi; ++k) {
+                        Term* tk = nfi.components[index + k];
+                        if (StringState::is_string_const(tk)) {
+                            const_i += StringState::utf8_codepoint_len(tk->as_const()->raw_string());
+                        } else if (CCTerm* ctk = state_.cc().get_cc_term(tk)) {
+                            vars_i.emplace_back(ctk->rep(), tk);
+                        } else {
+                            ok_side = false;
+                            break;
+                        }
+                    }
+                    if (!ok_side) continue;
+                    for (size_t k = 0; k < pj; ++k) {
+                        Term* tk = nfj.components[index + k];
+                        if (StringState::is_string_const(tk)) {
+                            const_j += StringState::utf8_codepoint_len(tk->as_const()->raw_string());
+                        } else if (CCTerm* ctk = state_.cc().get_cc_term(tk)) {
+                            vars_j.emplace_back(ctk->rep(), tk);
+                        } else {
+                            ok_side = false;
+                            break;
+                        }
+                    }
+                    if (!ok_side || const_i != const_j || vars_i.size() != vars_j.size()) continue;
+                    std::sort(vars_i.begin(), vars_i.end(), cmp_rep);
+                    std::sort(vars_j.begin(), vars_j.end(), cmp_rep);
+                    bool same_multiset = true;
+                    for (size_t k = 0; k < vars_i.size(); ++k) {
+                        if (vars_i[k].first != vars_j[k].first) { same_multiset = false; break; }
+                    }
+                    if (!same_multiset) continue;
+
+                    std::unordered_map<uint32_t, int64_t> pref_chars;
+                    for (size_t k = 0; k < pi; ++k) {
+                        Term* tk = nfi.components[index + k];
+                        if (StringState::is_string_const(tk)) {
+                            for (uint32_t cp : from_utf8(tk->as_const()->raw_string())) ++pref_chars[cp];
+                        }
+                    }
+                    for (size_t k = 0; k < pj; ++k) {
+                        Term* tk = nfj.components[index + k];
+                        if (StringState::is_string_const(tk)) {
+                            for (uint32_t cp : from_utf8(tk->as_const()->raw_string())) --pref_chars[cp];
+                        }
+                    }
+                    bool pref_conflict = false;
+                    for (const auto& [cp, d] : pref_chars) {
+                        if (d != 0) { pref_conflict = true; break; }
+                    }
+                    if (pref_conflict) {
+                        std::vector<Literal> exp;
+                        collect_prefix_exp(static_cast<int>(index + pi - 1),
+                                           static_cast<int>(index + pj - 1), exp);
+                        for (size_t k = 0; k < vars_i.size(); ++k) {
+                            if (vars_i[k].second != vars_j[k].second) {
+                                state_.explain_eq(vars_i[k].second, vars_j[k].second, exp);
+                            }
+                        }
+                        return state_.emit_conflict(exp);
+                    }
+                }
+            }
+
             const size_t max_pi = std::min<size_t>(8, len_i - index);
             const size_t max_pj = std::min<size_t>(8, len_j - index);
             bool emitted_prefix_split = false;
@@ -802,9 +952,6 @@ Clause* CoreSolver::process_normal_forms_pair(NormalForm& nfi, NormalForm& nfj,
                         }
                     }
                     if (!ok_side || const_i != const_j || vars_i.size() != vars_j.size()) continue;
-                    auto cmp_rep = [](const std::pair<CCTerm*, Term*>& a, const std::pair<CCTerm*, Term*>& b) {
-                        return a.first->id() < b.first->id();
-                    };
                     std::sort(vars_i.begin(), vars_i.end(), cmp_rep);
                     std::sort(vars_j.begin(), vars_j.end(), cmp_rep);
                     bool same_multiset = true;
@@ -1103,6 +1250,18 @@ Clause* CoreSolver::normalize_eqc(CCTerm* rep) {
                 }
             };
 
+            // Buffer consecutive constant components into a single string to avoid O(N^2)
+            // repeated string_lit() interning/hashing on 1,000+ element ground concats!
+            std::string pending_const;
+            bool has_pending_const = false;
+            auto flush_pending_const = [&]() {
+                if (has_pending_const) {
+                    nf.components.back() = state_.mk_string_const_utf8(pending_const);
+                    pending_const.clear();
+                    has_pending_const = false;
+                }
+            };
+
             for (size_t i = 0; i < app->num_args(); ++i) {
                 CCTerm* arg = app->arg(i);
                 const NormalForm* child_nf = state_.get_normal_form(arg);
@@ -1111,6 +1270,7 @@ Clause* CoreSolver::normalize_eqc(CCTerm* rep) {
                 if (!child_nf) {
                     // Fallback if arg wasn't normalized yet (should not happen in acyclic order)
                     if (!state_.is_equal_empty(arg)) {
+                        flush_pending_const();
                         nf.components.push_back(arg->rep()->flat_term());
                         std::vector<Literal> eq_exp;
                         state_.explain_eq(arg, arg->rep(), eq_exp);
@@ -1130,14 +1290,17 @@ Clause* CoreSolver::normalize_eqc(CCTerm* rep) {
                 for (size_t cidx = 0; cidx < child_nf->components.size(); ++cidx) {
                     Term* comp = child_nf->components[cidx];
                     if (cidx == 0 && !nf.components.empty() &&
-                        StringState::is_string_const(nf.components.back()) &&
+                        (has_pending_const || StringState::is_string_const(nf.components.back())) &&
                         StringState::is_string_const(comp)) {
-                        std::string merged(nf.components.back()->as_const()->raw_string());
-                        merged.append(comp->as_const()->raw_string());
-                        nf.components.back() = state_.mk_string_const_utf8(merged);
+                        if (!has_pending_const) {
+                            pending_const.assign(nf.components.back()->as_const()->raw_string());
+                            has_pending_const = true;
+                        }
+                        pending_const.append(comp->as_const()->raw_string());
                         span_start = orig_sz - 1;
                         merged_first = true;
                     } else {
+                        flush_pending_const();
                         nf.components.push_back(comp);
                     }
                 }
@@ -1181,6 +1344,7 @@ Clause* CoreSolver::normalize_eqc(CCTerm* rep) {
                     for (Literal l : eq_exp) record_span(l, span_start, span_end);
                 }
             }
+            flush_pending_const();
 
             const uint32_t total_sz = static_cast<uint32_t>(nf.components.size());
             for (Literal l : span_order) {

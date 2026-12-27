@@ -122,15 +122,25 @@ Clause* BaseSolver::check_init() {
     // 2. Flush length introduction axioms for newly registered string terms.
     if (Clause* c = flush_pending_length_axioms()) return c;
 
-    // 3. At level 0, immediately batch-sync constant-EQC lengths and concat-EQC length links
-    // before returning to DPLL so non-empty strings (e.g. `x = "abc"` or `x = y ++ ";"`)
-    // unit-propagate `x != ""` at decision level 0 instead of letting DPLL guess `x = ""`.
-    if (state_.sent_lemma() && state_.engine().get_decide_level() == 0) {
+    // 3. Whenever new length axioms were just introduced, immediately batch-sync LEVEL-0
+    // constant-EQC lengths, non-empty constant/concat disequalities (`x != ""`), and
+    // concat-EQC length links (`len(x) = len(a ++ b)`) whose explanations are all at
+    // decision level 0 so non-empty level-0 strings unit-propagate `x != ""` at level 0
+    // instead of letting DPLL guess `x = ""` (guarded by `all_level_0(exp)` so speculative
+    // splits at deep decision levels are untouched).
+    if (state_.sent_lemma()) {
+        auto all_level_0 = [](const std::vector<Literal>& lits) noexcept -> bool {
+            for (Literal l : lits) {
+                if (!l.is_null() && l.get_atom()->decide_level > 0) return false;
+            }
+            return true;
+        };
         state_.rebuild_eqc_info();
         Term* emp = state_.mk_empty_string();
-        for (CCTerm* rep : state_.string_eqcs()) {
+        std::vector<CCTerm*> eqcs_snap = state_.string_eqcs();
+        for (CCTerm* rep : eqcs_snap) {
             EqcInfo* info = state_.get_eqc_info(rep);
-            if (!info || !info->inferred_const) continue;
+            if (!info || !info->inferred_const || !all_level_0(info->inferred_const_exp)) continue;
             size_t clen = StringState::utf8_codepoint_len(
                 info->inferred_const->as_const()->raw_string());
             if (info->length_term) {
@@ -141,8 +151,10 @@ Clause* BaseSolver::check_init() {
                         info->inferred_const_base != info->length_arg) {
                         state_.explain_eq(info->inferred_const_base, info->length_arg, exp);
                     }
-                    state_.emit_lemma(exp, state_.th().mk_eq(info->length_term->flat_term(), clen_t));
-                    if (state_.has_conflict()) return state_.take_conflict();
+                    if (all_level_0(exp)) {
+                        state_.emit_lemma(exp, state_.th().mk_eq(info->length_term->flat_term(), clen_t));
+                        if (state_.has_conflict()) return state_.take_conflict();
+                    }
                 }
             }
             if (clen > 0 && info->length_arg && info->inferred_const_base) {
@@ -150,22 +162,53 @@ Clause* BaseSolver::check_init() {
                 if (info->inferred_const_base != info->length_arg) {
                     state_.explain_eq(info->inferred_const_base, info->length_arg, exp);
                 }
-                state_.emit_lemma(exp, state_.th().mk_not(
-                    state_.th().mk_eq(info->length_arg->flat_term(), emp)));
-                if (state_.has_conflict()) return state_.take_conflict();
+                if (all_level_0(exp)) {
+                    state_.emit_lemma(exp, state_.th().mk_not(
+                        state_.th().mk_eq(info->length_arg->flat_term(), emp)));
+                    if (state_.has_conflict()) return state_.take_conflict();
+                }
             }
         }
-        for (CCAppTerm* app : state_.concat_terms()) {
+        std::vector<CCAppTerm*> cats_snap = state_.concat_terms();
+        for (CCAppTerm* app : cats_snap) {
             EqcInfo* info = state_.get_eqc_info(app);
             if (!info || !info->length_term || !info->length_arg || info->length_arg == app) {
                 continue;
             }
-            Term* app_len = state_.mk_len(app->flat_term());
-            if (state_.are_equal(info->length_term->flat_term(), app_len)) continue;
             std::vector<Literal> exp;
             state_.explain_eq(info->length_arg, app, exp);
-            state_.emit_lemma(exp, state_.th().mk_eq(info->length_term->flat_term(), app_len));
-            if (state_.has_conflict()) return state_.take_conflict();
+            if (!all_level_0(exp)) continue;
+            Term* app_len = state_.mk_len(app->flat_term());
+            if (!state_.are_equal(info->length_term->flat_term(), app_len)) {
+                state_.emit_lemma(exp, state_.th().mk_eq(info->length_term->flat_term(), app_len));
+                if (state_.has_conflict()) return state_.take_conflict();
+            }
+            // If `app` has a level-0 non-empty constant argument (e.g. `x = y ++ ";"`),
+            // propagate `x != ""` at level 0!
+            CCTerm* emp_cc = state_.cc().get_cc_term(emp);
+            if (!emp_cc || !state_.are_disequal(info->length_arg, emp_cc)) {
+                std::vector<Literal> cexp = exp;
+                bool has_nonempty = false;
+                for (CCTerm* a : app->args()) {
+                    if (StringState::is_string_const(a->flat_term()) &&
+                        !StringState::is_empty_string_const(a->flat_term())) {
+                        has_nonempty = true;
+                        break;
+                    }
+                    std::vector<Literal> tmp;
+                    if (Term* ac = state_.explain_const_eqc(a, tmp);
+                        ac && !StringState::is_empty_string_const(ac) && all_level_0(tmp)) {
+                        has_nonempty = true;
+                        cexp.insert(cexp.end(), tmp.begin(), tmp.end());
+                        break;
+                    }
+                }
+                if (has_nonempty) {
+                    state_.emit_lemma(cexp, state_.th().mk_not(
+                        state_.th().mk_eq(info->length_arg->flat_term(), emp)));
+                    if (state_.has_conflict()) return state_.take_conflict();
+                }
+            }
         }
     }
     return nullptr;

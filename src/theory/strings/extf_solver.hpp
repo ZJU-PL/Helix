@@ -154,9 +154,15 @@ private:
         ApplicationTerm* app = nullptr;
         std::optional<bool> polarity; // set for Boolean predicates
         Term* red_key = nullptr;      // key in StringState::reduced_global_
-        int tier = 0;                 // 1 = Tier 1, 2 = Tier 2, 3 = sym ~contains, 4 = Tier 3
+        int tier = 0;                 // lower tier reduces first
+        uint32_t depth = 0;           // shallowest extf nesting depth reduces first within a tier
         bool is_recursive = false;
     };
+
+    Term* try_collapse_leftmost_replace(Term* nr, std::vector<Literal>& out_exp) const;
+    bool explain_not_contains_const(Term* haystack, Term* needle, std::vector<Literal>& out_exp) const;
+    void prefer_guard_false(Term* guard, uint32_t depth = 0);
+    static uint32_t extf_nesting_depth(const Term* t, uint32_t depth = 0);
 
     Clause* emit_reduction(const RedCandidate& cand);
 
