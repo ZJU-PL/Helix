@@ -36,6 +36,10 @@ void remerge_arith_equalities_after_mic(Theory& th, std::vector<Term*>& lits);
 // to guide inductive bound weakening on state-machine / protocol CHCs (e.g. exact thresholds).
 std::vector<BigInt> collect_problem_int_constants(const ChcProblem& prob, size_t max_consts = 256);
 
+// Collect sorted unique Rational constants (Int + Real) appearing in `prob` (capped at `max_consts`)
+// to guide full Spacer `expand_bnd` generalization over Int & Real inequalities.
+std::vector<Rational> collect_problem_rational_constants(const ChcProblem& prob, size_t max_consts = 128);
+
 // Attempt Farkas linear-combination compression and inductive bound weakening on MIC-reduced
 // cube literals `mic_lits` blocked at `body_lvl` with current block level `cur_lvl`.
 FarkasIucOutcome generalize_farkas_and_weaken(Theory& th,
@@ -47,6 +51,8 @@ FarkasIucOutcome generalize_farkas_and_weaken(Theory& th,
                                               uint32_t cur_lvl,
                                               const TimeoutHandler* timeout = nullptr,
                                               const std::vector<BigInt>* problem_consts = nullptr,
-                                              bool enable_farkas = true);
+                                              bool enable_farkas = true,
+                                              const std::vector<Rational>* expand_bnd_consts = nullptr,
+                                              bool enable_expand_bnd = false);
 
 } // namespace helix::chc

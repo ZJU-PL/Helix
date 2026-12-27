@@ -388,6 +388,86 @@ void remerge_arith_equalities_after_mic(Theory& th, std::vector<Term*>& lits) {
     lits = std::move(rebuilt);
 }
 
+std::vector<Rational> collect_problem_rational_constants(const ChcProblem& prob, size_t max_consts) {
+    std::vector<Rational> vals;
+    vals.reserve(64);
+    vals.push_back(Rational::zero());
+    vals.push_back(Rational::one());
+    vals.push_back(Rational::mone());
+    std::unordered_set<const Term*> vis;
+    auto scan = [&](const Term* root) {
+        if (!root) return;
+        std::vector<const Term*> stk{root};
+        while (!stk.empty()) {
+            const Term* t = stk.back();
+            stk.pop_back();
+            if (!t || !vis.insert(t).second) continue;
+            if (t->is_constant()) {
+                const auto* ct = t->as_const();
+                if ((ct->is_numeral() || ct->is_decimal() ||
+                     ct->const_kind() == ConstantKind::RationalVal) &&
+                    ct->rational().is_rational()) {
+                    const Rational& r = ct->rational();
+                    if (r.numerator().bit_length() <= 64 && r.denominator().bit_length() <= 32) {
+                        vals.push_back(r);
+                    }
+                }
+            } else if (t->is_application()) {
+                const auto* app = t->as_app();
+                std::string_view nm = app->function()->name();
+                if (nm == smtlib::MINUS && app->num_params() == 1 && app->param(0)->is_constant()) {
+                    const auto* ct = app->param(0)->as_const();
+                    if ((ct->is_numeral() || ct->is_decimal() ||
+                         ct->const_kind() == ConstantKind::RationalVal) &&
+                        ct->rational().is_rational()) {
+                        Rational r = ct->rational().negate();
+                        if (r.numerator().bit_length() <= 64 && r.denominator().bit_length() <= 32) {
+                            vals.push_back(r);
+                        }
+                    }
+                } else if (nm == smtlib::DIVIDE && app->num_params() == 2 &&
+                           app->param(0)->is_constant() && app->param(1)->is_constant()) {
+                    const Rational& a = app->param(0)->as_const()->rational();
+                    const Rational& b = app->param(1)->as_const()->rational();
+                    if (a.is_rational() && b.is_rational() && !b.is_zero()) {
+                        Rational r = a.div(b);
+                        if (r.numerator().bit_length() <= 64 && r.denominator().bit_length() <= 32) {
+                            vals.push_back(r);
+                        }
+                    }
+                }
+                for (Term* p : app->parameters()) stk.push_back(p);
+            } else if (t->is_let()) {
+                for (Term* v : t->as_let()->values()) stk.push_back(v);
+                stk.push_back(t->as_let()->subterm());
+            } else if (t->is_annotated()) {
+                stk.push_back(t->as_annot()->subterm());
+            }
+        }
+    };
+    for (const HornClause& c : prob.clauses) {
+        scan(c.constraint);
+        if (c.head.has_value()) {
+            for (Term* a : c.head->args) scan(a);
+        }
+        for (const RelApp& b : c.body) {
+            for (Term* a : b.args) scan(a);
+        }
+    }
+    std::sort(vals.begin(), vals.end());
+    vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
+    if (vals.size() > max_consts) {
+        std::vector<Rational> kept;
+        kept.reserve(max_consts);
+        size_t stride = std::max<size_t>(1, vals.size() / max_consts);
+        for (size_t i = 0; i < vals.size() && kept.size() < max_consts; i += stride) {
+            kept.push_back(vals[i]);
+        }
+        vals = std::move(kept);
+    }
+    return vals;
+}
+
 FarkasIucOutcome generalize_farkas_and_weaken(Theory& th,
                                               ChcPropSolver& prop,
                                               const ChcProblem& prob,
@@ -397,7 +477,9 @@ FarkasIucOutcome generalize_farkas_and_weaken(Theory& th,
                                               uint32_t cur_lvl,
                                               const TimeoutHandler* timeout,
                                               const std::vector<BigInt>* problem_consts,
-                                              bool enable_farkas) {
+                                              bool enable_farkas,
+                                              const std::vector<Rational>* expand_bnd_consts,
+                                              bool enable_expand_bnd) {
     FarkasIucOutcome out;
     out.lits = mic_lits;
     out.block_level = cur_lvl;
@@ -665,6 +747,171 @@ FarkasIucOutcome generalize_farkas_and_weaken(Theory& th,
 
         for (const BigInt& nr : cand_rhss) {
             if (try_rhs(nr)) break;
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Phase C: General Spacer `expand_bnd` over Int & Real comparisons (`lhs op num`)
+    // Weakens numeric RHS bounds to problem constants (both single-var and multi-var,
+    // Int and Real, strict and non-strict) and shrinks the cube via UNSAT core when an
+    // expanded bound makes sibling literals redundant. Guarded per-POB by `enable_expand_bnd`
+    // and capped to avoid hurting large CFGs or GSpacer constant-drift clustering.
+    // -----------------------------------------------------------------
+    if (enable_expand_bnd && expand_bnd_consts && !expand_bnd_consts->empty() &&
+        !out.lits.empty() && out.lits.size() <= 8u && prob.rels[rel_id].arity() <= 24u) {
+        auto parse_arith_cmp = [&](Term* raw, Term*& lhs_out, Rational& rhs_out,
+                                   bool& is_int_out, std::string_view& op_out, bool& neg_out) -> bool {
+            neg_out = false;
+            Term* cur = raw;
+            while (cur && cur->is_application() && cur->as_app()->function()->name() == smtlib::NOT &&
+                   cur->as_app()->num_params() == 1) {
+                neg_out = !neg_out;
+                cur = cur->as_app()->param(0);
+            }
+            if (!cur || !cur->is_application() || cur->as_app()->num_params() != 2) return false;
+            std::string_view fn = cur->as_app()->function()->name();
+            if (fn != smtlib::LEQ && fn != smtlib::LT && fn != smtlib::GEQ && fn != smtlib::GT) {
+                return false;
+            }
+            Term* a0 = cur->as_app()->param(0);
+            Term* a1 = cur->as_app()->param(1);
+            if (!is_arith_sort(a0->sort()) || !is_arith_sort(a1->sort())) return false;
+            auto get_const = [](const Term* ct, Rational& r) -> bool {
+                if (!ct) return false;
+                if (ct->is_constant() && ct->as_const()->rational().is_rational()) {
+                    r = ct->as_const()->rational();
+                    return true;
+                }
+                if (ct->is_application()) {
+                    const auto* ap = ct->as_app();
+                    if (ap->function()->name() == smtlib::MINUS && ap->num_params() == 1 &&
+                        ap->param(0)->is_constant() && ap->param(0)->as_const()->rational().is_rational()) {
+                        r = ap->param(0)->as_const()->rational().negate();
+                        return true;
+                    }
+                    if (ap->function()->name() == smtlib::DIVIDE && ap->num_params() == 2 &&
+                        ap->param(0)->is_constant() && ap->param(1)->is_constant()) {
+                        const Rational& x = ap->param(0)->as_const()->rational();
+                        const Rational& y = ap->param(1)->as_const()->rational();
+                        if (x.is_rational() && y.is_rational() && !y.is_zero()) {
+                            r = x.div(y);
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            if (!get_const(a1, rhs_out)) return false;
+            lhs_out = a0;
+            is_int_out = a0->sort()->real_sort()->is_int_sort() && a1->sort()->real_sort()->is_int_sort();
+            op_out = fn;
+            return true;
+        };
+
+        // True iff replacing `val` with `new_val` weakens the literal (enlarges the blocked cube).
+        auto is_weakening = [](std::string_view op, bool neg, const Rational& val, const Rational& nv) -> bool {
+            if (val == nv) return false;
+            bool upper = (op == smtlib::LEQ || op == smtlib::LT);
+            if (neg) upper = !upper;
+            return upper ? (nv > val) : (nv < val);
+        };
+
+        uint32_t probes_left = large_cfg ? 4u : 12u;
+        for (size_t li = 0; li < out.lits.size() && probes_left > 0; ++li) {
+            if (timeout && timeout->is_termination_requested()) break;
+            Term* orig_lit = out.lits[li];
+            if (!orig_lit || orig_lit == th.true_term()) continue;
+            Term* lhs = nullptr;
+            Rational cur_val = Rational::zero();
+            bool is_int = true;
+            std::string_view op;
+            bool neg = false;
+            if (!parse_arith_cmp(orig_lit, lhs, cur_val, is_int, op, neg)) continue;
+
+            // For mono-var Int bounds, expand aggressively on inductive (`INF_LEVEL`) and
+            // Init (`body_lvl == 0`) lemmas where stronger bounds land directly in F_inf / F_1,
+            // while skipping transient intermediate mono-var Int POBs to avoid churning and
+            // preserve GSpacer constant-drift clustering!
+            if (is_int && lhs && lhs->is_variable() &&
+                out.block_level != ChcPropSolver::INF_LEVEL && body_lvl > 0u) {
+                continue;
+            }
+            bool is_upper = (op == smtlib::LEQ || op == smtlib::LT);
+            if (neg) is_upper = !is_upper;
+
+            std::vector<Rational> cands;
+            for (const Rational& n : *expand_bnd_consts) {
+                if (is_int && !n.is_integral()) continue;
+                if (is_weakening(op, neg, cur_val, n)) cands.push_back(n);
+            }
+            if (cands.empty()) continue;
+
+            // Try strongest (furthest) bound expansions first (biggest jump -> fewest checks!).
+            if (is_upper) {
+                std::sort(cands.begin(), cands.end(), [](const Rational& a, const Rational& b) { return a > b; });
+            } else {
+                std::sort(cands.begin(), cands.end(), [](const Rational& a, const Rational& b) { return a < b; });
+            }
+            if (cands.size() > 6u) {
+                // Keep top 2 extremes + evenly sampled intermediates + closest threshold
+                std::vector<Rational> picked;
+                picked.push_back(cands.front());
+                picked.push_back(cands[cands.size() / 4]);
+                picked.push_back(cands[cands.size() / 2]);
+                picked.push_back(cands[(cands.size() * 3) / 4]);
+                picked.push_back(cands.back());
+                picked.erase(std::unique(picked.begin(), picked.end()), picked.end());
+                cands = std::move(picked);
+            }
+
+            Sort* s = is_int ? th.int_sort() : th.real_sort();
+            Sort* s2[2] = {s, s};
+            FunctionSymbol* cmp_fn = th.get_function(op, s2);
+            if (!cmp_fn) continue;
+
+            for (const Rational& nv : cands) {
+                if (probes_left == 0 || (timeout && timeout->is_termination_requested())) break;
+                if (!is_weakening(op, neg, cur_val, nv)) continue;
+                --probes_left;
+
+                Term* rhs_t = is_int ? th.numeral(nv.numerator(), s) : th.constant(nv, s);
+                Term* new_lit = th.term(cmp_fn, lhs, rhs_t);
+                if (neg) new_lit = th.mk_not(new_lit);
+                new_lit = simplify_chc_term(th, new_lit);
+                if (!new_lit || new_lit == th.true_term() || new_lit == th.false_term() ||
+                    new_lit == out.lits[li]) {
+                    continue;
+                }
+
+                std::vector<Term*> trial = out.lits;
+                trial[li] = new_lit;
+                PropCheckResult pr = prop.check_rel_transition(
+                    rel_id, body_lvl, trial, /*use_self_inductive=*/true);
+                if (pr.status == LBool::UNSAT) {
+                    uint32_t n_lvl = (pr.block_level == 0) ? (body_lvl + 1) : pr.block_level;
+                    if (lvl_at_least(n_lvl, out.block_level)) {
+                        // Shrink using UNSAT core so absorbed sibling literals are dropped immediately!
+                        std::vector<Term*> shrunk;
+                        shrunk.reserve(pr.core_indices.size());
+                        bool kept_new = false;
+                        for (size_t ci : pr.core_indices) {
+                            if (ci < trial.size() && trial[ci] && trial[ci] != th.true_term()) {
+                                if (ci == li) kept_new = true;
+                                shrunk.push_back(trial[ci]);
+                            }
+                        }
+                        if (!shrunk.empty()) {
+                            out.lits = std::move(shrunk);
+                            out.block_level = n_lvl;
+                            out.improved = true;
+                            ++out.weaken_hits;
+                            if (!kept_new || li >= out.lits.size()) break;
+                            cur_val = nv;
+                            break; // Accepted strongest weakening for this literal!
+                        }
+                    }
+                }
+            }
         }
     }
 

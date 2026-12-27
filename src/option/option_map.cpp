@@ -76,6 +76,7 @@ void OptionMap::init_defaults() {
     pp_elim_bvudiv_ = false;
     ef_solver_ = "auto";
     ef_gen_mode_ = "auto";
+    qsat_solver_ = "auto";
     mcsat_mode_ = "auto";
     mcsat_na_mgcd_ = false;
     mcsat_na_nlsat_ = false;
@@ -212,6 +213,7 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":pp-elim-bvudiv" ||
            key == ":ef-solver" ||
            key == ":ef-gen-mode" ||
+           key == ":qsat-solver" ||
            key == ":mcsat" ||
            key == ":mcsat-na-mgcd" ||
            key == ":mcsat-na-nlsat" ||
@@ -286,6 +288,7 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
                key == ":sat-profile" ||
                key == ":proof-format" ||
                key == ":ef-solver" || key == ":ef-gen-mode" ||
+               key == ":qsat-solver" ||
                key == ":mcsat" ||
                key == ":opt.priority" || key == ":opt.maxsat_engine" ||
                key == ":opt.optsmt_engine" || key == ":opt.solution_prefix" ||
@@ -447,6 +450,14 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
             throw SMTLIBException("Invalid ef-gen-mode: " + l);
         }
         ef_gen_mode_ = l;
+        return;
+    }
+    if (key == ":qsat-solver") {
+        std::string l = to_lower_copy(as_str());
+        if (l != "auto" && l != "on" && l != "off") {
+            throw SMTLIBException("Invalid qsat-solver mode: " + l);
+        }
+        qsat_solver_ = l;
         return;
     }
     if (key == ":mcsat") {
@@ -685,6 +696,7 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":pp-elim-bvudiv") return pp_elim_bvudiv_;
     if (key == ":ef-solver") return ef_solver_;
     if (key == ":ef-gen-mode") return ef_gen_mode_;
+    if (key == ":qsat-solver") return qsat_solver_;
     if (key == ":mcsat") return mcsat_mode_;
     if (key == ":mcsat-na-mgcd") return mcsat_na_mgcd_;
     if (key == ":mcsat-na-nlsat") return mcsat_na_nlsat_;

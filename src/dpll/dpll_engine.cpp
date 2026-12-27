@@ -1801,6 +1801,16 @@ Literal DPLLEngine::pick_branch_literal() {
                         if (!p.is_null() && p.get_atom() == a) chosen = p;
                     }
                 }
+                for (ITheory* th : theories_) {
+                    Literal orig = chosen;
+                    if (th->select_decision(chosen) && !chosen.is_null()) {
+                        if (chosen.get_atom()->index_in_engine < 0) [[unlikely]] {
+                            add_atom(chosen.get_atom());
+                        }
+                        if (is_undecided(chosen)) return chosen;
+                        chosen = orig;
+                    }
+                }
                 return chosen;
             }
         }

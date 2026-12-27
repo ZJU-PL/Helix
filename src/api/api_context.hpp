@@ -211,6 +211,24 @@ struct solver_ref final : public object {
     void* on_clause_user_ctx = nullptr;
     Helix_on_clause_eh on_clause_eh = nullptr;
 
+    // User Propagator API bridge (owned by solver_ref; passed as Helix_solver_callback)
+    struct user_prop_bridge {
+        context* ctx = nullptr;
+        solver_ref* sr = nullptr;
+        void* user_ctx = nullptr;
+        Helix_push_eh push_eh = nullptr;
+        Helix_pop_eh pop_eh = nullptr;
+        Helix_fresh_eh fresh_eh = nullptr;
+        Helix_fixed_eh fixed_eh = nullptr;
+        Helix_final_eh final_eh = nullptr;
+        Helix_eq_eh eq_eh = nullptr;
+        Helix_eq_eh diseq_eh = nullptr;
+        Helix_created_eh created_eh = nullptr;
+        Helix_decide_eh decide_eh = nullptr;
+        size_t synced_funs = 0;
+    };
+    std::unique_ptr<user_prop_bridge> uprop;
+
     bool is_pp() const noexcept { return static_cast<bool>(pp_tactic); }
 
     solver_ref(context& c, HelixSolver* borrowed);
@@ -471,6 +489,8 @@ public:
     // Holds a reference on `o` for the lifetime of a borrowed raw pointer when user RC is on.
     void hold(object* o) { if (o && user_rc_) o->inc_ref(); }
     void release(object* o) noexcept { if (o && user_rc_ && !is_destroying()) o->dec_ref_immediate(); }
+
+    std::vector<FunctionSymbol*> user_prop_funs_;
 
 private:
     std::unordered_map<FunctionSymbol*, rec_def> rec_defs_;

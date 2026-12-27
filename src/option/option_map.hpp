@@ -140,6 +140,7 @@ public:
     bool pp_elim_bvudiv() const noexcept { return pp_elim_bvudiv_; }
     const std::string& ef_solver() const noexcept { return ef_solver_; }
     const std::string& ef_gen_mode() const noexcept { return ef_gen_mode_; }
+    const std::string& qsat_solver() const noexcept { return qsat_solver_; }
     const std::string& mcsat_mode() const noexcept { return mcsat_mode_; }
     bool mcsat_na_mgcd() const noexcept { return mcsat_na_mgcd_; }
     bool mcsat_na_nlsat() const noexcept { return mcsat_na_nlsat_; }
@@ -260,6 +261,7 @@ private:
     bool pp_elim_bvudiv_ = false;
     std::string ef_solver_ = "auto";
     std::string ef_gen_mode_ = "auto";
+    std::string qsat_solver_ = "auto";
     std::string mcsat_mode_ = "auto";
     bool mcsat_na_mgcd_ = false;
     bool mcsat_na_nlsat_ = false;

@@ -1741,16 +1741,21 @@ std::vector<GuidanceCandidate> ChcGlobalGuide::synthesize_conjecture_candidates(
     std::vector<GuidanceCandidate> out;
     std::unordered_set<std::string> seen;
 
-    auto push_cand = [&](std::vector<Term*> lits, bool may_pob, uint8_t prio, const char* tag) {
+    auto push_cand = [&](std::vector<Term*> lits, bool may_pob, uint8_t prio, const char* tag,
+                         std::vector<TermVariable*> svars = {}) {
         if (lits.empty() || lits.size() > MAX_SUBSUME_LITS) return;
         std::string k = cube_lits_key(lits);
         if (seen.insert(k).second) {
-            out.push_back(GuidanceCandidate{std::move(lits), may_pob, prio, tag});
+            out.push_back(GuidanceCandidate{std::move(lits), may_pob, prio, tag, std::move(svars)});
         }
     };
 
-    // Collect variables occurring in drifting linear atoms of the cluster.
+    // Collect variables occurring in drifting linear atoms of the cluster, and check if the
+    // cluster pattern identifies a unique drifting mono-variable inequality (GSpacer Conjecture).
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> drifting_terms;
+    std::vector<TermVariable*> mono_drifting_vars;
+    std::string unique_mono_lhs_key;
+    uint32_t mono_drift_count = 0;
     if (cluster.obs.size() >= 2) {
         const auto& v0 = cluster.obs.front().rhs_vec;
         const auto& v1 = cluster.obs.back().rhs_vec;
@@ -1759,6 +1764,19 @@ std::vector<GuidanceCandidate> ChcGlobalGuide::synthesize_conjecture_candidates(
             const NormAtom& na = cluster.template_atoms[cluster.linear_indices[li]];
             for (const auto& se : na.lhs.summands()) {
                 drifting_terms.insert(se.key);
+            }
+            if (na.lhs.num_summands() == 1 &&
+                (na.kind == GuideAtomKind::LinLeq || na.kind == GuideAtomKind::LinLt)) {
+                ++mono_drift_count;
+                unique_mono_lhs_key = na.lhs_key;
+                Term* vt = na.lhs.summands().begin()->key;
+                if (vt && vt->is_variable()) {
+                    TermVariable* tv = vt->as_var();
+                    if (std::find(mono_drifting_vars.begin(), mono_drifting_vars.end(), tv) ==
+                        mono_drifting_vars.end()) {
+                        mono_drifting_vars.push_back(tv);
+                    }
+                }
             }
         }
     }
@@ -1779,13 +1797,39 @@ std::vector<GuidanceCandidate> ChcGlobalGuide::synthesize_conjecture_candidates(
         std::vector<NormAtom> pob_atoms;
         if (!decompose_cube_atoms(src_pob, pob_atoms) || pob_atoms.empty()) continue;
 
+        // 1a-0. Exact unique mono-var pattern filtering (GSpacer Conjecture rule):
+        //       if the cluster has a unique drifting single-var inequality, drop matching
+        //       instances from the POB and record its variable in `split_vars` for Concretize!
+        if (mono_drift_count == 1 && !unique_mono_lhs_key.empty() && !mono_drifting_vars.empty()) {
+            std::vector<Term*> filtered;
+            bool dropped_any = false;
+            for (const NormAtom& pa : pob_atoms) {
+                if (pa.is_linear() && pa.lhs_key == unique_mono_lhs_key) {
+                    dropped_any = true;
+                    continue;
+                }
+                if (pa.orig_lit) filtered.push_back(pa.orig_lit);
+            }
+            if (dropped_any && !filtered.empty()) {
+                push_cand(std::move(filtered), /*may_pob=*/true, /*prio=*/1,
+                          "conjecture-filter-mono", mono_drifting_vars);
+            }
+        }
+
         // 1a. Drop single-variable bounds on drifting variables (keeps multi-var relational lits!).
         std::vector<Term*> non_drift_lits;
         std::vector<Term*> relational_lits;
+        std::vector<TermVariable*> dropped_vars;
         for (const NormAtom& pa : pob_atoms) {
             if (pa.is_linear() && pa.lhs.num_summands() == 1) {
                 Term* var_t = pa.lhs.summands().begin()->key;
-                if (drifting_terms.count(var_t)) continue;
+                if (drifting_terms.count(var_t)) {
+                    if (var_t && var_t->is_variable() &&
+                        std::find(dropped_vars.begin(), dropped_vars.end(), var_t->as_var()) == dropped_vars.end()) {
+                        dropped_vars.push_back(var_t->as_var());
+                    }
+                    continue;
+                }
             }
             if (pa.orig_lit) {
                 non_drift_lits.push_back(pa.orig_lit);
@@ -1797,7 +1841,7 @@ std::vector<GuidanceCandidate> ChcGlobalGuide::synthesize_conjecture_candidates(
         if (!non_drift_lits.empty() && non_drift_lits.size() < pob_atoms.size()) {
             // Prioritize multi-variable relational drops above single-variable constant drops.
             uint8_t drop_prio = relational_lits.empty() ? 2 : 1;
-            push_cand(non_drift_lits, /*may_pob=*/true, drop_prio, "conjecture-drop-drift");
+            push_cand(non_drift_lits, /*may_pob=*/true, drop_prio, "conjecture-drop-drift", dropped_vars);
         }
         // Try up to 3 simplest multi-variable relational literals standalone (avoids crowding out subsume!).
         // If a relational literal is a disequality `lhs != rhs` (e.g. `a != b`), split it into its
@@ -2658,6 +2702,121 @@ std::vector<Term*> ChcGlobalGuide::refine_against_init(uint32_t rel_id,
     }
 
     return seps;
+}
+
+bool ChcGlobalGuide::concretize_pob_cube(uint32_t rel_id,
+                                         std::span<Term* const> cube_lits,
+                                         std::span<TermVariable* const> split_vars,
+                                         std::span<Term* const> model_vals,
+                                         std::vector<Term*>& out_lits) const {
+    out_lits.clear();
+    if (rel_id >= prob_.rels.size() || cube_lits.empty() || split_vars.empty()) return false;
+    const auto& params = prob_.rels[rel_id].canonical_params;
+    if (model_vals.size() < params.size()) return false;
+
+    std::unordered_map<const Term*, Rational> val_rat;
+    for (size_t i = 0; i < params.size(); ++i) {
+        Rational rv;
+        if (model_vals[i] && extract_rational_const(model_vals[i], rv) && !rational_too_large(rv)) {
+            val_rat[params[i]] = rv;
+        }
+    }
+    if (val_rat.empty()) return false;
+
+    std::unordered_set<const Term*> split_set;
+    for (TermVariable* sv : split_vars) {
+        if (sv && val_rat.count(sv)) split_set.insert(sv);
+    }
+    if (split_set.empty()) return false;
+
+    std::vector<NormAtom> atoms;
+    if (!decompose_cube_atoms(cube_lits, atoms) || atoms.empty()) return false;
+
+    bool any_split = false;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
+    auto push_lit = [&](Term* t) {
+        if (t && t != th_.true_term() && t != th_.false_term() && seen.insert(t).second) {
+            out_lits.push_back(t);
+        }
+    };
+
+    for (const NormAtom& na : atoms) {
+        if (!na.is_linear() || na.lhs.num_summands() < 2 ||
+            (na.kind != GuideAtomKind::LinLeq && na.kind != GuideAtomKind::LinLt)) {
+            if (na.orig_lit) push_lit(na.orig_lit);
+            continue;
+        }
+
+        // Check if this multi-var inequality `sum a_k * x_k <= rhs` (or `< rhs`) touches a split var
+        // and evaluate all summands at `val_rat` to guarantee exact mathematical soundness:
+        //   if sum_{s in split} a_s * x_s <= sum a_s * M(x_s) AND
+        //      sum_{r in rest}  a_r * x_r <= sum a_r * M(x_r),
+        //   and M |= orig_ineq (so M(lhs) <= rhs, or < rhs for strict Real),
+        //   then the split literals imply `orig_ineq` AND hold at M!
+        bool has_split = false;
+        bool all_eval = true;
+        Rational eval_total = Rational::zero();
+        Rational eval_rest = Rational::zero();
+        SMTAffineTerm rest_aff;
+        std::vector<std::pair<Term*, bool>> split_bounds; // (var, is_upper_le)
+
+        for (const auto& se : na.lhs.summands()) {
+            auto vit = val_rat.find(se.key);
+            if (vit == val_rat.end()) {
+                all_eval = false;
+                break;
+            }
+            Rational contrib = se.value.mul(vit->second);
+            eval_total = eval_total.add(contrib);
+            if (split_set.count(se.key)) {
+                has_split = true;
+                // a_s * x_s <= a_s * M(x_s)  <=>  x_s <= M(x_s) if a_s > 0, else x_s >= M(x_s)
+                split_bounds.emplace_back(se.key, !se.value.is_negative());
+            } else {
+                rest_aff.add(se.value, se.key);
+                eval_rest = eval_rest.add(contrib);
+            }
+        }
+
+        bool model_satisfies = all_eval &&
+            ((na.kind == GuideAtomKind::LinLt) ? (eval_total < na.rhs) : (eval_total <= na.rhs));
+        if (!has_split || !model_satisfies || rest_aff.summands().empty() ||
+            rational_too_large(eval_rest)) {
+            if (na.orig_lit) push_lit(na.orig_lit);
+            continue;
+        }
+
+        // Emit split-variable bounds `x_s <= M(x_s)` / `x_s >= M(x_s)`
+        Sort* s = na.is_int ? th_.int_sort() : th_.real_sort();
+        Sort* s2[2] = {s, s};
+        FunctionSymbol* le_fn = th_.get_function(smtlib::LEQ, s2);
+        FunctionSymbol* ge_fn = th_.get_function(smtlib::GEQ, s2);
+        if (!le_fn || !ge_fn) {
+            if (na.orig_lit) push_lit(na.orig_lit);
+            continue;
+        }
+        for (const auto& [sv, is_le] : split_bounds) {
+            const Rational& mv = val_rat[sv];
+            Term* mt = na.is_int ? th_.numeral(mv.numerator(), s) : th_.constant(mv, s);
+            Term* bl = simplify_chc_term(th_, th_.term(is_le ? le_fn : ge_fn, sv, mt));
+            push_lit(bl);
+        }
+
+        // Emit leftover linear inequality `rest_aff <= eval_rest`
+        rest_aff.set_constant(eval_rest.negate());
+        NormAtom rest_na;
+        if (normalize_linear_atom(std::move(rest_aff), GuideAtomKind::LinLeq, na.is_int, false, rest_na)) {
+            if (Term* rt = norm_atom_to_term(th_, rest_na)) {
+                push_lit(rt);
+                any_split = true;
+                continue;
+            }
+        }
+        // Fallback: retain original literal if rest failed normalization
+        if (na.orig_lit) push_lit(na.orig_lit);
+    }
+
+    return any_split && !out_lits.empty() && out_lits.size() <= cfg_.max_cube_lits;
 }
 
 } // namespace helix::chc

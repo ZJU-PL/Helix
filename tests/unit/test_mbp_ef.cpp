@@ -1,6 +1,7 @@
 #include "test_helpers.hpp"
 
 #include "exists_forall/ef_solver.hpp"
+#include "exists_forall/qsat_solver.hpp"
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
@@ -1947,10 +1948,214 @@ static void test_randomized_mbp_property_soundness() {
     ++g_passed;
 }
 
+static void test_qsat_solver() {
+    // 1. Closed ForAll-Exists LIA (SAT & UNSAT) via HelixSolver (:qsat-solver on and auto)
+    {
+        const std::string fa_ex_sat = R"(
+            (set-logic LIA)
+            (assert (forall ((x Int)) (exists ((y Int)) (> y x))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(fa_ex_sat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "sat");
+        CHECK(trim(run_smt2(fa_ex_sat, {{":qsat-solver", "auto"}})) == "sat");
+
+        const std::string fa_ex_unsat = R"(
+            (set-logic LIA)
+            (assert (forall ((x Int)) (exists ((y Int)) (and (> y x) (< y (+ x 1))))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(fa_ex_unsat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "unsat");
+
+        // Divisibility-sensitive ForAll-Exists LIA:
+        // forall x. exists y. 9 <= x + 2y <= 10 is SAT (always hits 9 or 10),
+        // while forall x. exists y. x + 2y = 10 is UNSAT (odd x fails).
+        const std::string div_sat = R"(
+            (set-logic LIA)
+            (assert (forall ((x Int)) (exists ((y Int)) (and (<= (+ x (* 2 y)) 10) (>= (+ x (* 2 y)) 9)))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(div_sat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "sat");
+
+        const std::string div_unsat = R"(
+            (set-logic LIA)
+            (assert (forall ((x Int)) (exists ((y Int)) (= (+ x (* 2 y)) 10))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(div_unsat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "unsat");
+    }
+
+    // 2. 3-alternation Exists-ForAll-Exists LIA with free constant + model verification
+    {
+        const std::string eae_sat = R"(
+            (set-logic LIA)
+            (set-option :produce-models true)
+            (declare-const a Int)
+            (assert (forall ((x Int)) (exists ((y Int)) (and (<= x y) (<= y (+ x a))))))
+            (assert (<= a 0))
+            (check-sat)
+            (get-value (a))
+        )";
+        std::string out = trim(run_smt2(eae_sat, {{":qsat-solver", "on"}, {":ef-solver", "off"}}));
+        CHECK(out.find("sat") != std::string::npos);
+        CHECK(out.find("(a 0)") != std::string::npos);
+
+        const std::string eae_unsat = R"(
+            (set-logic LIA)
+            (declare-const a Int)
+            (assert (forall ((x Int)) (exists ((y Int)) (and (<= x y) (<= y (+ x a))))))
+            (assert (< a 0))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(eae_unsat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "unsat");
+    }
+
+    // 3. 3-alternation ForAll-Exists-ForAll LRA & 4-alternation Exists-ForAll-Exists-ForAll LIA
+    {
+        const std::string fef_lra_sat = R"(
+            (set-logic LRA)
+            (assert (forall ((x Real))
+                      (exists ((y Real))
+                        (forall ((z Real))
+                          (=> (and (>= z 0.0) (<= z 1.0)) (> (+ y z) x))))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(fef_lra_sat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "sat");
+
+        const std::string fef_lra_unsat = R"(
+            (set-logic LRA)
+            (assert (forall ((x Real))
+                      (exists ((y Real))
+                        (forall ((z Real))
+                          (=> (and (>= z 0.0) (<= z 1.0))
+                              (and (> (+ y z) x) (< (+ y z) (+ x 0.5))))))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(fef_lra_unsat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "unsat");
+
+        // 4-alternation: exists k. forall x. exists y. forall z. (0<=z<=2 => x+k <= y+z <= x+5)
+        // True iff k <= 3 (witness y = x + 3).
+        const std::string efef_lia_sat = R"(
+            (set-logic LIA)
+            (set-option :produce-models true)
+            (declare-const k Int)
+            (assert (>= k 3))
+            (assert (forall ((x Int))
+                      (exists ((y Int))
+                        (forall ((z Int))
+                          (=> (and (<= 0 z) (<= z 2))
+                              (and (<= (+ x k) (+ y z)) (<= (+ y z) (+ x 5))))))))
+            (check-sat)
+            (get-value (k))
+        )";
+        std::string out = trim(run_smt2(efef_lia_sat, {{":qsat-solver", "on"}, {":ef-solver", "off"}}));
+        CHECK(out.find("sat") != std::string::npos);
+        CHECK(out.find("(k 3)") != std::string::npos);
+
+        const std::string efef_lia_unsat = R"(
+            (set-logic LIA)
+            (declare-const k Int)
+            (assert (>= k 4))
+            (assert (forall ((x Int))
+                      (exists ((y Int))
+                        (forall ((z Int))
+                          (=> (and (<= 0 z) (<= z 2))
+                              (and (<= (+ x k) (+ y z)) (<= (+ y z) (+ x 5))))))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(efef_lia_unsat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "unsat");
+    }
+
+    // 4. BitVec ForAll-Exists & Exists-ForAll-Exists via QSAT
+    {
+        const std::string bv_sat = R"(
+            (set-logic ALL)
+            (set-option :produce-models true)
+            (declare-const c (_ BitVec 8))
+            (assert (= c #x5a))
+            (assert (forall ((x (_ BitVec 8))) (exists ((y (_ BitVec 8))) (= (bvadd x y) c))))
+            (check-sat)
+            (get-value (c))
+        )";
+        std::string out = trim(run_smt2(bv_sat, {{":qsat-solver", "on"}, {":ef-solver", "off"}}));
+        CHECK(out.find("sat") != std::string::npos);
+        CHECK(out.find("#x5a") != std::string::npos ||
+              out.find("bv90") != std::string::npos ||
+              out.find("#b01011010") != std::string::npos);
+
+        const std::string bv_unsat = R"(
+            (set-logic ALL)
+            (assert (forall ((x (_ BitVec 4))) (exists ((y (_ BitVec 4))) (bvult y x))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(bv_unsat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "unsat");
+    }
+
+    // 5. Array+LIA and Datatype+LIA ForAll-Exists via QSAT
+    {
+        const std::string arr_sat = R"(
+            (set-logic ALL)
+            (assert (forall ((a (Array Int Int)) (i Int))
+                      (exists ((b (Array Int Int)))
+                        (and (= (select b i) (+ (select a i) 1))
+                             (= (select b (+ i 1)) (select a (+ i 1)))))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(arr_sat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "sat");
+
+        const std::string arr_unsat = R"(
+            (set-logic ALL)
+            (assert (forall ((a (Array Int Int)) (i Int))
+                      (exists ((b (Array Int Int)))
+                        (and (= b a) (= (select b i) (+ (select a i) 1))))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(arr_unsat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "unsat");
+
+        const std::string dt_sat = R"(
+            (set-logic ALL)
+            (declare-datatypes ((Pair 0)) (((mkp (fst Int) (snd Int)))))
+            (assert (forall ((p Pair))
+                      (exists ((q Pair))
+                        (and (> (fst q) (fst p)) (= (snd q) (snd p))))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(dt_sat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "sat");
+
+        const std::string dt_unsat = R"(
+            (set-logic ALL)
+            (declare-datatypes ((List 0)) (((nil) (cons (hd Int) (tl List)))))
+            (assert (forall ((l List))
+                      (exists ((k Int))
+                        (and ((_ is cons) l) (= (hd l) k)))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(dt_unsat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "unsat");
+    }
+
+    // 6. Direct QsatSolver API + graceful UNSUPPORTED fallback on UF over bound var
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("UFLIA"));
+        Sort* is = th.int_sort();
+        FunctionSymbol* f = th.declare_fun("uf_f", std::span<Sort* const>(&is, 1), is);
+        TermVariable* xv = th.create_term_variable("x", is);
+        Term* qf = th.forall(std::span<TermVariable* const>(&xv, 1),
+                             th.mk_eq(th.term(f, xv), xv));
+        DefaultLogger log;
+        ef::QsatSolver qs(th, log);
+        Term* arr[1] = {qf};
+        CHECK(qs.solve(arr) == ef::QsatResult::UNSUPPORTED);
+    }
+
+    std::cout << "[PASS] test_qsat_solver\n";
+    ++g_passed;
+}
+
 int run_mbp_ef_tests() {
     test_lra_mbp();
     test_lia_mbp();
     test_ef_solver();
+    test_qsat_solver();
     test_array_mbp();
     test_dt_mbp();
     test_bv_mbp();

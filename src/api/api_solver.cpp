@@ -646,6 +646,16 @@ void HELIX_API Helix_solver_assert(Helix_context c, Helix_solver s, Helix_ast a)
         if (!t) return;
         auto* sr = to_solver(s);
         sync_logic_if_needed(sr);
+        if (sr->uprop && to_ctx(c)->user_prop_funs_.size() > sr->uprop->synced_funs) {
+            auto* ctx = to_ctx(c);
+            translator tr(ctx->theory(), sr->solver->theory());
+            for (size_t i = sr->uprop->synced_funs; i < ctx->user_prop_funs_.size(); ++i) {
+                FunctionSymbol* fn = ctx->user_prop_funs_[i];
+                FunctionSymbol* sfn = sr->owns_solver ? tr.translate_fun(fn) : fn;
+                if (sfn) sr->solver->register_user_prop_created_fun(sfn);
+            }
+            sr->uprop->synced_funs = ctx->user_prop_funs_.size();
+        }
         ensure_rec_axioms(to_ctx(c), sr, t);
         Term* st = ctx_to_solver_term(to_ctx(c), sr, t);
         sr->solver->assert_term(st);
@@ -3041,6 +3051,301 @@ Helix_string HELIX_API Helix_stats_to_string(Helix_context c, Helix_stats s) {
     HELIX_RESET_ERR_RET(c, "");
     if (!s) return "";
     return to_ctx(c)->mk_external_string(to_stats(s)->raw_text);
+}
+
+// =========================================================================
+// User Propagator C API
+// =========================================================================
+
+void HELIX_API Helix_solver_propagate_init(Helix_context c, Helix_solver s,
+                                           void* user_ctx,
+                                           Helix_push_eh push_eh,
+                                           Helix_pop_eh pop_eh,
+                                           Helix_fresh_eh fresh_eh) {
+    HELIX_RESET_ERR(c);
+    HELIX_API_TRY
+        if (!s) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null solver"); return; }
+        context* ctx = to_ctx(c);
+        solver_ref* sr = to_solver(s);
+        sync_logic_if_needed(sr);
+        sr->uprop = std::make_unique<solver_ref::user_prop_bridge>();
+        auto* br = sr->uprop.get();
+        br->ctx = ctx;
+        br->sr = sr;
+        br->user_ctx = user_ctx;
+        br->push_eh = push_eh;
+        br->pop_eh = pop_eh;
+        br->fresh_eh = fresh_eh;
+
+        UserPropagatorTheory::PushCallback psh;
+        if (push_eh) {
+            psh = [push_eh](void* uctx, void* cb) { push_eh(uctx, cb); };
+        }
+        UserPropagatorTheory::PopCallback ppop;
+        if (pop_eh) {
+            ppop = [pop_eh](void* uctx, void* cb, unsigned n) { pop_eh(uctx, cb, n); };
+        }
+        sr->solver->init_user_propagator(user_ctx, static_cast<void*>(br),
+                                         std::move(psh), std::move(ppop));
+        // Register any custom user-propagator function declarations already declared on `ctx`
+        if (!ctx->user_prop_funs_.empty()) {
+            translator tr(ctx->theory(), sr->solver->theory());
+            for (FunctionSymbol* fn : ctx->user_prop_funs_) {
+                FunctionSymbol* sfn = sr->owns_solver ? tr.translate_fun(fn) : fn;
+                if (sfn) sr->solver->register_user_prop_created_fun(sfn);
+            }
+            br->synced_funs = ctx->user_prop_funs_.size();
+        }
+    HELIX_API_CATCH_VOID(c)
+}
+
+void HELIX_API Helix_solver_propagate_fixed(Helix_context c, Helix_solver s, Helix_fixed_eh fixed_eh) {
+    HELIX_RESET_ERR(c);
+    HELIX_API_TRY
+        if (!s || !to_solver(s)->uprop) {
+            to_ctx(c)->set_error(HELIX_INVALID_ARG, "user propagator not initialized");
+            return;
+        }
+        auto* br = to_solver(s)->uprop.get();
+        br->fixed_eh = fixed_eh;
+        if (!fixed_eh) {
+            br->sr->solver->set_user_prop_fixed(nullptr);
+            return;
+        }
+        br->sr->solver->set_user_prop_fixed(
+            [br, fixed_eh](void* uctx, void* cb, Term* expr, Term* val) {
+                Term* ce = solver_to_ctx_term(br->ctx, br->sr, expr);
+                Term* cv = solver_to_ctx_term(br->ctx, br->sr, val);
+                fixed_eh(uctx, cb, of_ast_ref(br->ctx->wrap_term(ce)),
+                         of_ast_ref(br->ctx->wrap_term(cv)));
+            });
+    HELIX_API_CATCH_VOID(c)
+}
+
+void HELIX_API Helix_solver_propagate_final(Helix_context c, Helix_solver s, Helix_final_eh final_eh) {
+    HELIX_RESET_ERR(c);
+    HELIX_API_TRY
+        if (!s || !to_solver(s)->uprop) {
+            to_ctx(c)->set_error(HELIX_INVALID_ARG, "user propagator not initialized");
+            return;
+        }
+        auto* br = to_solver(s)->uprop.get();
+        br->final_eh = final_eh;
+        if (!final_eh) {
+            br->sr->solver->set_user_prop_final(nullptr);
+            return;
+        }
+        br->sr->solver->set_user_prop_final(
+            [final_eh](void* uctx, void* cb) { final_eh(uctx, cb); });
+    HELIX_API_CATCH_VOID(c)
+}
+
+void HELIX_API Helix_solver_propagate_eq(Helix_context c, Helix_solver s, Helix_eq_eh eq_eh) {
+    HELIX_RESET_ERR(c);
+    HELIX_API_TRY
+        if (!s || !to_solver(s)->uprop) {
+            to_ctx(c)->set_error(HELIX_INVALID_ARG, "user propagator not initialized");
+            return;
+        }
+        auto* br = to_solver(s)->uprop.get();
+        br->eq_eh = eq_eh;
+        if (!eq_eh) {
+            br->sr->solver->set_user_prop_eq(nullptr);
+            return;
+        }
+        br->sr->solver->set_user_prop_eq(
+            [br, eq_eh](void* uctx, void* cb, Term* lx, Term* ly) {
+                Term* cx = solver_to_ctx_term(br->ctx, br->sr, lx);
+                Term* cy = solver_to_ctx_term(br->ctx, br->sr, ly);
+                eq_eh(uctx, cb, of_ast_ref(br->ctx->wrap_term(cx)),
+                      of_ast_ref(br->ctx->wrap_term(cy)));
+            });
+    HELIX_API_CATCH_VOID(c)
+}
+
+void HELIX_API Helix_solver_propagate_diseq(Helix_context c, Helix_solver s, Helix_eq_eh diseq_eh) {
+    HELIX_RESET_ERR(c);
+    HELIX_API_TRY
+        if (!s || !to_solver(s)->uprop) {
+            to_ctx(c)->set_error(HELIX_INVALID_ARG, "user propagator not initialized");
+            return;
+        }
+        auto* br = to_solver(s)->uprop.get();
+        br->diseq_eh = diseq_eh;
+        if (!diseq_eh) {
+            br->sr->solver->set_user_prop_diseq(nullptr);
+            return;
+        }
+        br->sr->solver->set_user_prop_diseq(
+            [br, diseq_eh](void* uctx, void* cb, Term* lx, Term* ly) {
+                Term* cx = solver_to_ctx_term(br->ctx, br->sr, lx);
+                Term* cy = solver_to_ctx_term(br->ctx, br->sr, ly);
+                diseq_eh(uctx, cb, of_ast_ref(br->ctx->wrap_term(cx)),
+                         of_ast_ref(br->ctx->wrap_term(cy)));
+            });
+    HELIX_API_CATCH_VOID(c)
+}
+
+void HELIX_API Helix_solver_propagate_created(Helix_context c, Helix_solver s, Helix_created_eh created_eh) {
+    HELIX_RESET_ERR(c);
+    HELIX_API_TRY
+        if (!s || !to_solver(s)->uprop) {
+            to_ctx(c)->set_error(HELIX_INVALID_ARG, "user propagator not initialized");
+            return;
+        }
+        auto* br = to_solver(s)->uprop.get();
+        br->created_eh = created_eh;
+        if (br->ctx->user_prop_funs_.size() > br->synced_funs) {
+            translator tr(br->ctx->theory(), br->sr->solver->theory());
+            for (size_t i = br->synced_funs; i < br->ctx->user_prop_funs_.size(); ++i) {
+                FunctionSymbol* fn = br->ctx->user_prop_funs_[i];
+                FunctionSymbol* sfn = br->sr->owns_solver ? tr.translate_fun(fn) : fn;
+                if (sfn) br->sr->solver->register_user_prop_created_fun(sfn);
+            }
+            br->synced_funs = br->ctx->user_prop_funs_.size();
+        }
+        if (!created_eh) {
+            br->sr->solver->set_user_prop_created(nullptr);
+            return;
+        }
+        br->sr->solver->set_user_prop_created(
+            [br, created_eh](void* uctx, void* cb, Term* app) {
+                Term* ca = solver_to_ctx_term(br->ctx, br->sr, app);
+                created_eh(uctx, cb, of_ast_ref(br->ctx->wrap_term(ca)));
+            });
+    HELIX_API_CATCH_VOID(c)
+}
+
+void HELIX_API Helix_solver_propagate_decide(Helix_context c, Helix_solver s, Helix_decide_eh decide_eh) {
+    HELIX_RESET_ERR(c);
+    HELIX_API_TRY
+        if (!s || !to_solver(s)->uprop) {
+            to_ctx(c)->set_error(HELIX_INVALID_ARG, "user propagator not initialized");
+            return;
+        }
+        auto* br = to_solver(s)->uprop.get();
+        br->decide_eh = decide_eh;
+        if (!decide_eh) {
+            br->sr->solver->set_user_prop_decide(nullptr);
+            return;
+        }
+        br->sr->solver->set_user_prop_decide(
+            [br, decide_eh](void* uctx, void* cb, Term* t, unsigned bit, bool is_pos) {
+                Term* ct = solver_to_ctx_term(br->ctx, br->sr, t);
+                decide_eh(uctx, cb, of_ast_ref(br->ctx->wrap_term(ct)), bit, is_pos);
+            });
+    HELIX_API_CATCH_VOID(c)
+}
+
+void HELIX_API Helix_solver_propagate_register(Helix_context c, Helix_solver s, Helix_ast e) {
+    HELIX_RESET_ERR(c);
+    HELIX_API_TRY
+        Term* te = get_term(c, e);
+        if (!s || !te) {
+            if (!s) to_ctx(c)->set_error(HELIX_INVALID_ARG, "null solver");
+            return;
+        }
+        solver_ref* sr = to_solver(s);
+        sync_logic_if_needed(sr);
+        Term* se = ctx_to_solver_term(to_ctx(c), sr, te);
+        sr->solver->register_user_prop_expr(se);
+    HELIX_API_CATCH_VOID(c)
+}
+
+void HELIX_API Helix_solver_propagate_register_cb(Helix_context c, Helix_solver_callback cb, Helix_ast e) {
+    HELIX_RESET_ERR(c);
+    HELIX_API_TRY
+        Term* te = get_term(c, e);
+        if (!cb || !te) {
+            if (!cb) to_ctx(c)->set_error(HELIX_INVALID_ARG, "null callback handle");
+            return;
+        }
+        auto* br = static_cast<solver_ref::user_prop_bridge*>(cb);
+        Term* se = ctx_to_solver_term(br->ctx, br->sr, te);
+        br->sr->solver->register_user_prop_expr(se);
+    HELIX_API_CATCH_VOID(c)
+}
+
+bool HELIX_API Helix_solver_propagate_consequence(Helix_context c, Helix_solver_callback cb,
+                                                  unsigned num_fixed, Helix_ast const* fixed,
+                                                  unsigned num_eqs, Helix_ast const* eq_lhs,
+                                                  Helix_ast const* eq_rhs, Helix_ast conseq) {
+    HELIX_RESET_ERR_RET(c, false);
+    HELIX_API_TRY
+        if (!cb) {
+            to_ctx(c)->set_error(HELIX_INVALID_ARG, "null callback handle");
+            return false;
+        }
+        auto* br = static_cast<solver_ref::user_prop_bridge*>(cb);
+        UserPropagatorTheory* up = br->sr->solver->user_propagator();
+        if (!up) return false;
+
+        std::vector<Term*> s_fixed;
+        s_fixed.reserve(num_fixed);
+        for (unsigned i = 0; i < num_fixed; ++i) {
+            if (fixed && fixed[i]) {
+                Term* tf = get_term(c, fixed[i]);
+                if (!tf) return false;
+                s_fixed.push_back(ctx_to_solver_term(br->ctx, br->sr, tf));
+            }
+        }
+        std::vector<std::pair<Term*, Term*>> s_eqs;
+        s_eqs.reserve(num_eqs);
+        for (unsigned i = 0; i < num_eqs; ++i) {
+            if (eq_lhs && eq_rhs && eq_lhs[i] && eq_rhs[i]) {
+                Term* tl = get_term(c, eq_lhs[i]);
+                Term* tr = get_term(c, eq_rhs[i]);
+                if (!tl || !tr) return false;
+                s_eqs.emplace_back(ctx_to_solver_term(br->ctx, br->sr, tl),
+                                   ctx_to_solver_term(br->ctx, br->sr, tr));
+            }
+        }
+        Term* s_conseq = nullptr;
+        if (conseq) {
+            Term* tc = get_term(c, conseq);
+            if (!tc) return false;
+            s_conseq = ctx_to_solver_term(br->ctx, br->sr, tc);
+        }
+        return up->propagate_consequence(s_fixed, s_eqs, s_conseq);
+    HELIX_API_CATCH(c, false)
+}
+
+bool HELIX_API Helix_solver_next_split(Helix_context c, Helix_solver_callback cb,
+                                       Helix_ast t, unsigned idx, Helix_lbool phase) {
+    HELIX_RESET_ERR_RET(c, false);
+    HELIX_API_TRY
+        if (!cb) {
+            to_ctx(c)->set_error(HELIX_INVALID_ARG, "null callback handle");
+            return false;
+        }
+        auto* br = static_cast<solver_ref::user_prop_bridge*>(cb);
+        UserPropagatorTheory* up = br->sr->solver->user_propagator();
+        if (!up) return false;
+        Term* st = nullptr;
+        if (t) {
+            Term* tt = get_term(c, t);
+            if (!tt) return false;
+            st = ctx_to_solver_term(br->ctx, br->sr, tt);
+        }
+        int ph = (phase == HELIX_L_TRUE) ? 1 : ((phase == HELIX_L_FALSE) ? -1 : 0);
+        return up->next_split(st, idx, ph);
+    HELIX_API_CATCH(c, false)
+}
+
+Helix_func_decl HELIX_API Helix_solver_propagate_declare(Helix_context c, Helix_symbol name,
+                                                         unsigned n, Helix_sort const* domain,
+                                                         Helix_sort range) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        context* ctx = to_ctx(c);
+        Helix_func_decl fd = Helix_mk_func_decl(c, name, n, domain, range);
+        if (!fd) return nullptr;
+        FunctionSymbol* fn = get_fun(c, fd);
+        if (fn) {
+            ctx->user_prop_funs_.push_back(fn);
+        }
+        return fd;
+    HELIX_API_CATCH(c, nullptr)
 }
 
 } // extern "C"

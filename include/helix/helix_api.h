@@ -1009,6 +1009,43 @@ HELIX_API void Helix_solver_register_on_clause(Helix_context c, Helix_solver s,
                                                Helix_on_clause_eh on_clause_eh);
 
 /* =========================================================================
+ * User Propagator API
+ * ========================================================================= */
+
+typedef void* Helix_solver_callback;
+typedef void (*Helix_push_eh)(void* user_ctx, Helix_solver_callback cb);
+typedef void (*Helix_pop_eh)(void* user_ctx, Helix_solver_callback cb, unsigned num_scopes);
+typedef void* (*Helix_fresh_eh)(void* user_ctx, Helix_context new_context);
+typedef void (*Helix_fixed_eh)(void* user_ctx, Helix_solver_callback cb, Helix_ast t, Helix_ast value);
+typedef void (*Helix_final_eh)(void* user_ctx, Helix_solver_callback cb);
+typedef void (*Helix_eq_eh)(void* user_ctx, Helix_solver_callback cb, Helix_ast lx, Helix_ast ly);
+typedef void (*Helix_created_eh)(void* user_ctx, Helix_solver_callback cb, Helix_ast t);
+typedef void (*Helix_decide_eh)(void* user_ctx, Helix_solver_callback cb, Helix_ast t, unsigned idx, bool phase);
+
+HELIX_API void Helix_solver_propagate_init(Helix_context c, Helix_solver s,
+                                           void* user_ctx,
+                                           Helix_push_eh push_eh,
+                                           Helix_pop_eh pop_eh,
+                                           Helix_fresh_eh fresh_eh);
+HELIX_API void Helix_solver_propagate_fixed(Helix_context c, Helix_solver s, Helix_fixed_eh fixed_eh);
+HELIX_API void Helix_solver_propagate_final(Helix_context c, Helix_solver s, Helix_final_eh final_eh);
+HELIX_API void Helix_solver_propagate_eq(Helix_context c, Helix_solver s, Helix_eq_eh eq_eh);
+HELIX_API void Helix_solver_propagate_diseq(Helix_context c, Helix_solver s, Helix_eq_eh diseq_eh);
+HELIX_API void Helix_solver_propagate_created(Helix_context c, Helix_solver s, Helix_created_eh created_eh);
+HELIX_API void Helix_solver_propagate_decide(Helix_context c, Helix_solver s, Helix_decide_eh decide_eh);
+HELIX_API void Helix_solver_propagate_register(Helix_context c, Helix_solver s, Helix_ast e);
+HELIX_API void Helix_solver_propagate_register_cb(Helix_context c, Helix_solver_callback cb, Helix_ast e);
+HELIX_API bool Helix_solver_propagate_consequence(Helix_context c, Helix_solver_callback cb,
+                                                  unsigned num_fixed, Helix_ast const* fixed,
+                                                  unsigned num_eqs, Helix_ast const* eq_lhs,
+                                                  Helix_ast const* eq_rhs, Helix_ast conseq);
+HELIX_API bool Helix_solver_next_split(Helix_context c, Helix_solver_callback cb,
+                                       Helix_ast t, unsigned idx, Helix_lbool phase);
+HELIX_API Helix_func_decl Helix_solver_propagate_declare(Helix_context c, Helix_symbol name,
+                                                         unsigned n, Helix_sort const* domain,
+                                                         Helix_sort range);
+
+/* =========================================================================
  * Goals, tactics & probes
  * ========================================================================= */
 

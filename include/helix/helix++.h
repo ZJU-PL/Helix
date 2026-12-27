@@ -1711,6 +1711,170 @@ public:
     friend std::ostream& operator<<(std::ostream& out, const solver& s) { return out << s.to_smt2(); }
 };
 
+class user_propagator_base {
+    solver* s_ = nullptr;
+    context* c_ = nullptr;
+    Helix_solver_callback cb_ = nullptr;
+    bool split_called_ = false;
+
+    static void push_cb(void* ctx, Helix_solver_callback cb) {
+        auto* self = static_cast<user_propagator_base*>(ctx);
+        self->cb_ = cb;
+        self->push();
+    }
+    static void pop_cb(void* ctx, Helix_solver_callback cb, unsigned num_scopes) {
+        auto* self = static_cast<user_propagator_base*>(ctx);
+        self->cb_ = cb;
+        self->pop(num_scopes);
+    }
+    static void* fresh_cb(void* ctx, Helix_context new_ctx) {
+        auto* self = static_cast<user_propagator_base*>(ctx);
+        (void)new_ctx;
+        return self;
+    }
+    static void fixed_cb(void* ctx, Helix_solver_callback cb, Helix_ast t, Helix_ast val) {
+        auto* self = static_cast<user_propagator_base*>(ctx);
+        self->cb_ = cb;
+        expr et(*self->c_, t);
+        expr ev(*self->c_, val);
+        self->fixed(et, ev);
+    }
+    static void final_cb(void* ctx, Helix_solver_callback cb) {
+        auto* self = static_cast<user_propagator_base*>(ctx);
+        self->cb_ = cb;
+        self->final();
+    }
+    static void eq_cb(void* ctx, Helix_solver_callback cb, Helix_ast lx, Helix_ast ly) {
+        auto* self = static_cast<user_propagator_base*>(ctx);
+        self->cb_ = cb;
+        expr ex(*self->c_, lx);
+        expr ey(*self->c_, ly);
+        self->eq(ex, ey);
+    }
+    static void diseq_cb(void* ctx, Helix_solver_callback cb, Helix_ast lx, Helix_ast ly) {
+        auto* self = static_cast<user_propagator_base*>(ctx);
+        self->cb_ = cb;
+        expr ex(*self->c_, lx);
+        expr ey(*self->c_, ly);
+        self->diseq(ex, ey);
+    }
+    static void created_cb(void* ctx, Helix_solver_callback cb, Helix_ast t) {
+        auto* self = static_cast<user_propagator_base*>(ctx);
+        self->cb_ = cb;
+        expr et(*self->c_, t);
+        self->created(et);
+    }
+    static void decide_cb(void* ctx, Helix_solver_callback cb, Helix_ast t, unsigned idx, bool phase) {
+        auto* self = static_cast<user_propagator_base*>(ctx);
+        self->cb_ = cb;
+        self->split_called_ = false;
+        expr et(*self->c_, t);
+        unsigned orig_idx = idx;
+        bool orig_phase = phase;
+        self->decide(et, idx, phase);
+        if (!self->split_called_ &&
+            (static_cast<Helix_ast>(et) != t || idx != orig_idx || phase != orig_phase)) {
+            self->next_split(et, idx, phase ? HELIX_L_TRUE : HELIX_L_FALSE);
+        }
+    }
+
+public:
+    explicit user_propagator_base(solver* s) : s_(s), c_(&s->ctx()) {
+        Helix_solver_propagate_init(*c_, *s_, this, push_cb, pop_cb, fresh_cb);
+    }
+    explicit user_propagator_base(context& c) : s_(nullptr), c_(&c) {}
+    virtual ~user_propagator_base() = default;
+
+    context& ctx() const noexcept { return *c_; }
+
+    virtual void push() = 0;
+    virtual void pop(unsigned num_scopes) = 0;
+    virtual user_propagator_base* fresh(context&) { return this; }
+    virtual void fixed(expr const&, expr const&) {}
+    virtual void final() {}
+    virtual void eq(expr const&, expr const&) {}
+    virtual void diseq(expr const&, expr const&) {}
+    virtual void created(expr const&) {}
+    virtual void decide(expr&, unsigned&, bool&) {}
+
+    void register_fixed() {
+        if (s_) Helix_solver_propagate_fixed(*c_, *s_, fixed_cb);
+    }
+    void register_final() {
+        if (s_) Helix_solver_propagate_final(*c_, *s_, final_cb);
+    }
+    void register_eq() {
+        if (s_) Helix_solver_propagate_eq(*c_, *s_, eq_cb);
+    }
+    void register_diseq() {
+        if (s_) Helix_solver_propagate_diseq(*c_, *s_, diseq_cb);
+    }
+    void register_created() {
+        if (s_) Helix_solver_propagate_created(*c_, *s_, created_cb);
+    }
+    void register_decide() {
+        if (s_) Helix_solver_propagate_decide(*c_, *s_, decide_cb);
+    }
+
+    void add(expr const& e) {
+        if (cb_) Helix_solver_propagate_register_cb(*c_, cb_, e);
+        else if (s_) Helix_solver_propagate_register(*c_, *s_, e);
+    }
+
+    bool propagate(expr_vector const& fixed_deps, expr const& conseq) {
+        std::vector<Helix_ast> fs;
+        fs.reserve(fixed_deps.size());
+        for (unsigned i = 0; i < fixed_deps.size(); ++i) fs.push_back(fixed_deps[i]);
+        return Helix_solver_propagate_consequence(
+            *c_, cb_, static_cast<unsigned>(fs.size()), fs.data(),
+            0u, nullptr, nullptr, conseq);
+    }
+
+    bool propagate(expr_vector const& fixed_deps,
+                   expr_vector const& eq_lhs,
+                   expr_vector const& eq_rhs,
+                   expr const& conseq) {
+        std::vector<Helix_ast> fs, ls, rs;
+        fs.reserve(fixed_deps.size());
+        for (unsigned i = 0; i < fixed_deps.size(); ++i) fs.push_back(fixed_deps[i]);
+        unsigned neq = std::min(eq_lhs.size(), eq_rhs.size());
+        ls.reserve(neq);
+        rs.reserve(neq);
+        for (unsigned i = 0; i < neq; ++i) {
+            ls.push_back(eq_lhs[i]);
+            rs.push_back(eq_rhs[i]);
+        }
+        return Helix_solver_propagate_consequence(
+            *c_, cb_, static_cast<unsigned>(fs.size()), fs.data(),
+            neq, ls.data(), rs.data(), conseq);
+    }
+
+    bool conflict(expr_vector const& fixed_deps) {
+        return propagate(fixed_deps, c_->bool_val(false));
+    }
+
+    bool conflict(expr_vector const& fixed_deps,
+                  expr_vector const& eq_lhs,
+                  expr_vector const& eq_rhs) {
+        return propagate(fixed_deps, eq_lhs, eq_rhs, c_->bool_val(false));
+    }
+
+    bool next_split(expr const& e, unsigned idx = 0, Helix_lbool phase = HELIX_L_UNDEF) {
+        split_called_ = true;
+        return Helix_solver_next_split(*c_, cb_, e, idx, phase);
+    }
+
+    func_decl declare_fun(const char* name, sort_vector const& domain, sort const& range) {
+        std::vector<Helix_sort> dom;
+        dom.reserve(domain.size());
+        for (unsigned i = 0; i < domain.size(); ++i) dom.push_back(domain[i]);
+        Helix_symbol sym = Helix_mk_string_symbol(*c_, name);
+        Helix_func_decl fd = Helix_solver_propagate_declare(
+            *c_, sym, static_cast<unsigned>(dom.size()), dom.data(), range);
+        return func_decl(*c_, fd);
+    }
+};
+
 class optimize : public object {
     Helix_optimize o_ = nullptr;
     void init(Helix_optimize o) {

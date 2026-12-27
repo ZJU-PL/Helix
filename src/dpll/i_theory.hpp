@@ -24,6 +24,9 @@ public:
     // Optional theory-guided polarity choice for a VSIDS-selected branch literal.
     // Must return either `lit` or `lit.negate()`.
     virtual Literal select_polarity(Literal lit) { return lit; }
+    // Optional theory decision interception (e.g. UserPropagator `decide_eh` / `next_split`).
+    // If overridden and returns true, `in_out_lit` replaces the solver's chosen branch literal.
+    virtual bool select_decision(Literal& /*in_out_lit*/) { return false; }
     virtual int check_completeness() { return 0; } // DPLLEngine::COMPLETE
     virtual void print_statistics(LogProxy&) {}
     virtual void dump_model(LogProxy&) {}

@@ -140,6 +140,7 @@ void HelixSolver::init_engine() {
     }
     clausifier_->set_string_theory(strings_.get());
     quant_ = std::make_unique<QuantifierTheory>(*engine_, *cc_, *linar_, *clausifier_);
+    user_prop_ = std::make_unique<UserPropagatorTheory>(*engine_, *cc_, *linar_, *clausifier_);
     cc_->set_offset_equalities(options_.offset_equalities());
     engine_->set_check_type(static_cast<uint8_t>(options_.check_type()));
     engine_->set_simplify_check_type(static_cast<uint8_t>(options_.simplify_check_type()));
@@ -155,6 +156,7 @@ void HelixSolver::init_engine() {
     bv_quant_ = std::make_unique<bv::BvQuantSolver>(theory_, options_.logger(), &timeout_);
     dl_solver_ = std::make_unique<dl::DiffLogicSolver>(theory_, options_.logger(), &timeout_);
     ef_solver_ = std::make_unique<ef::EfSolver>(theory_, options_.logger(), &timeout_);
+    qsat_solver_ = std::make_unique<ef::QsatSolver>(theory_, options_.logger(), &timeout_);
     nia_bv_solver_ = std::make_unique<nia::NiaBvApproxSolver>(theory_, options_.logger(), &timeout_);
 #ifdef HELIX_HAS_LIBPOLY
     mcsat_bridge_ = std::make_unique<mcsat::HelixMcsatBridge>(theory_, options_.logger(), &timeout_);
@@ -162,13 +164,14 @@ void HelixSolver::init_engine() {
     clausifier_->set_pattern_map(&pattern_map_);
     clausifier_->set_ite_flattening(options_.ite_flattening());
 
-    // Theory order matters: CC, LinAr, Array, DataType, String, Quantifier
+    // Theory order matters: CC, LinAr, Array, DataType, String, Quantifier, UserPropagator
     engine_->add_theory(cc_.get());
     engine_->add_theory(linar_.get());
     engine_->add_theory(arr_.get());
     engine_->add_theory(dt_.get());
     engine_->add_theory(strings_.get());
     engine_->add_theory(quant_.get());
+    engine_->add_theory(user_prop_.get());
     model_.reset();
     model_valid_ = false;
     bv_deferred_ = false;
@@ -180,6 +183,7 @@ void HelixSolver::init_engine() {
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
+    qsat_model_active_ = false;
     mcsat_model_active_ = false;
     mcsat_unsat_assump_active_ = false;
     nia_bv_model_active_ = false;
@@ -195,6 +199,84 @@ void HelixSolver::init_engine() {
     chc_model_active_ = false;
     last_was_chc_query_ = false;
     attach_on_clause_to_engine();
+    reapply_user_prop_to_engine();
+}
+
+void HelixSolver::reapply_user_prop_to_engine() {
+    if (!user_prop_ || !saved_uprop_.active) return;
+    user_prop_->init(saved_uprop_.user_ctx, saved_uprop_.cb_handle,
+                     saved_uprop_.push_eh, saved_uprop_.pop_eh);
+    if (saved_uprop_.fixed_eh) user_prop_->set_fixed_cb(saved_uprop_.fixed_eh);
+    if (saved_uprop_.final_eh) user_prop_->set_final_cb(saved_uprop_.final_eh);
+    if (saved_uprop_.eq_eh) user_prop_->set_eq_cb(saved_uprop_.eq_eh);
+    if (saved_uprop_.diseq_eh) user_prop_->set_diseq_cb(saved_uprop_.diseq_eh);
+    if (saved_uprop_.created_eh) user_prop_->set_created_cb(saved_uprop_.created_eh);
+    if (saved_uprop_.decide_eh) user_prop_->set_decide_cb(saved_uprop_.decide_eh);
+    for (FunctionSymbol* fn : saved_uprop_.created_funs) user_prop_->register_created_fun(fn);
+    for (Term* e : saved_uprop_.watched_exprs) user_prop_->register_expr(e);
+}
+
+void HelixSolver::init_user_propagator(void* user_ctx,
+                                       void* cb_handle,
+                                       UserPropagatorTheory::PushCallback push_eh,
+                                       UserPropagatorTheory::PopCallback pop_eh) {
+    if (chc_deferred_) replay_chc_deferred_to_clausifier();
+    if (bv_deferred_) replay_bv_deferred_to_clausifier();
+    if (core_deferred_) flush_core_deferred(false);
+    saved_uprop_.active = true;
+    saved_uprop_.user_ctx = user_ctx;
+    saved_uprop_.cb_handle = cb_handle;
+    saved_uprop_.push_eh = std::move(push_eh);
+    saved_uprop_.pop_eh = std::move(pop_eh);
+    if (user_prop_) {
+        user_prop_->init(saved_uprop_.user_ctx, saved_uprop_.cb_handle,
+                         saved_uprop_.push_eh, saved_uprop_.pop_eh);
+    }
+}
+
+void HelixSolver::set_user_prop_fixed(UserPropagatorTheory::FixedCallback cb) {
+    saved_uprop_.fixed_eh = std::move(cb);
+    if (user_prop_) user_prop_->set_fixed_cb(saved_uprop_.fixed_eh);
+}
+
+void HelixSolver::set_user_prop_final(UserPropagatorTheory::FinalCallback cb) {
+    saved_uprop_.final_eh = std::move(cb);
+    if (user_prop_) user_prop_->set_final_cb(saved_uprop_.final_eh);
+}
+
+void HelixSolver::set_user_prop_eq(UserPropagatorTheory::EqCallback cb) {
+    saved_uprop_.eq_eh = std::move(cb);
+    if (user_prop_) user_prop_->set_eq_cb(saved_uprop_.eq_eh);
+}
+
+void HelixSolver::set_user_prop_diseq(UserPropagatorTheory::DiseqCallback cb) {
+    saved_uprop_.diseq_eh = std::move(cb);
+    if (user_prop_) user_prop_->set_diseq_cb(saved_uprop_.diseq_eh);
+}
+
+void HelixSolver::set_user_prop_created(UserPropagatorTheory::CreatedCallback cb) {
+    saved_uprop_.created_eh = std::move(cb);
+    if (user_prop_) user_prop_->set_created_cb(saved_uprop_.created_eh);
+}
+
+void HelixSolver::set_user_prop_decide(UserPropagatorTheory::DecideCallback cb) {
+    saved_uprop_.decide_eh = std::move(cb);
+    if (user_prop_) user_prop_->set_decide_cb(saved_uprop_.decide_eh);
+}
+
+void HelixSolver::register_user_prop_expr(Term* e) {
+    if (!e) return;
+    if (chc_deferred_) replay_chc_deferred_to_clausifier();
+    if (bv_deferred_) replay_bv_deferred_to_clausifier();
+    if (core_deferred_) flush_core_deferred(false);
+    saved_uprop_.watched_exprs.push_back(e);
+    if (user_prop_) user_prop_->register_expr(e);
+}
+
+void HelixSolver::register_user_prop_created_fun(FunctionSymbol* fn) {
+    if (!fn) return;
+    saved_uprop_.created_funs.push_back(fn);
+    if (user_prop_) user_prop_->register_created_fun(fn);
 }
 
 void HelixSolver::attach_on_clause_to_engine() {
@@ -221,6 +303,7 @@ void HelixSolver::set_on_clause_callback(OnClauseCallback cb) {
 }
 
 bool HelixSolver::can_use_fast_bv() const {
+    if (has_user_propagator()) return false;
     if (!theory_.has_logic()) return false;
     const Logics& l = theory_.logic();
     if (l.name() == "HORN") return false;
@@ -303,6 +386,7 @@ bool HelixSolver::assertions_contain_strings(bool has_assumptions,
 }
 
 bool HelixSolver::can_use_core_preproc() const {
+    if (has_user_propagator()) return false;
     if (!options_.core_preproc()) return false;
     if (theory_.has_logic() && theory_.logic().name() == "HORN") return false;
     // Skip core_preproc variable substitution for String logics to avoid exponential
@@ -321,6 +405,7 @@ bool HelixSolver::can_use_core_preproc() const {
 }
 
 bool HelixSolver::can_use_chc() const {
+    if (has_user_propagator()) return false;
     if (!theory_.has_logic() || theory_.logic().name() != "HORN") return false;
     if (options_.produce_proofs() || options_.proof_check_mode() ||
         options_.produce_interpolants() || options_.produce_unsat_cores() ||
@@ -675,6 +760,7 @@ LBool HelixSolver::fp_query(Term* query_term) {
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
+    qsat_model_active_ = false;
     mcsat_model_active_ = false;
     mcsat_unsat_assump_active_ = false;
     nia_bv_model_active_ = false;
@@ -854,6 +940,7 @@ void HelixSolver::push(uint32_t levels) {
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
+    qsat_model_active_ = false;
     mcsat_model_active_ = false;
     mcsat_unsat_assump_active_ = false;
     nia_bv_model_active_ = false;
@@ -926,6 +1013,7 @@ void HelixSolver::pop(uint32_t levels) {
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
+    qsat_model_active_ = false;
     mcsat_model_active_ = false;
     mcsat_unsat_assump_active_ = false;
     nia_bv_model_active_ = false;
@@ -980,6 +1068,7 @@ LBool HelixSolver::assert_term(Term* term) {
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
+    qsat_model_active_ = false;
     mcsat_model_active_ = false;
     mcsat_unsat_assump_active_ = false;
     nia_bv_model_active_ = false;
@@ -1059,6 +1148,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
     ef_model_active_ = false;
+    qsat_model_active_ = false;
     mcsat_model_active_ = false;
     mcsat_unsat_assump_active_ = false;
     nia_bv_model_active_ = false;
@@ -1442,7 +1532,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     // Fast path: incremental Floyd-Warshall for pure QF_IDL / QF_RDL
     // (supports push/pop, check-sat-assuming, and unsat assumptions; falls back on proofs/cores/interpolants/on_clause).
     if (options_.diff_logic_fast() && dl_solver_ && dl::DiffLogicSolver::can_handle(theory_) &&
-        !on_clause_cb_ &&
+        !on_clause_cb_ && !has_user_propagator() &&
         !options_.produce_proofs() && !options_.proof_check_mode() &&
         !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
         options_.effective_proof_mode() == ProofMode::NONE) {
@@ -1494,6 +1584,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 
     // Tier 2 fast path: Exists-Forall CEGAR solver with MBP generalization (non-proof/non-core/level-0).
     if (options_.ef_solver() != "off" && ef_solver_ && ef::EfSolver::can_handle(theory_) &&
+        !has_user_propagator() &&
         stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
         !options_.produce_proofs() && !options_.proof_check_mode() &&
         !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
@@ -1533,9 +1624,44 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         ef_solver_->reset();
     }
 
+    // Tier 2B: Game-theoretic arbitrary-alternation QSAT solver powered by multi-theory MBP!
+    if (options_.qsat_solver() != "off" && qsat_solver_ && ef::QsatSolver::can_handle(theory_) &&
+        !has_user_propagator() &&
+        stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
+        !options_.produce_proofs() && !options_.proof_check_mode() &&
+        !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
+        !options_.produce_unsat_assumptions() &&
+        options_.effective_proof_mode() == ProofMode::NONE) {
+        ef::QsatResult qr;
+        {
+            auto st = stats_.scope_state(sid_.st_ef);
+            auto tm = stats_.scope_timer(sid_.time_ef);
+            const uint32_t qsat_iters = (options_.qsat_solver() == "on") ? 256u : 64u;
+            qr = qsat_solver_->solve(assertions_, qsat_iters, options_.sat_solver());
+        }
+        if (qr == ef::QsatResult::UNSAT) {
+            last_result_ = LBool::UNSAT;
+            return LBool::UNSAT;
+        }
+        if (qr == ef::QsatResult::SAT) {
+            last_result_ = LBool::SAT;
+            qsat_model_active_ = true;
+            model_valid_ = true;
+            return LBool::SAT;
+        }
+        if (qr == ef::QsatResult::UNKNOWN && options_.qsat_solver() == "on") {
+            last_result_ = LBool::UNKNOWN;
+            reason_unknown_ = timeout_.is_cancelled() ? ReasonUnknown::CANCELLED
+                              : (timeout_.is_termination_requested() ? ReasonUnknown::TIMEOUT
+                                                                     : ReasonUnknown::INCOMPLETE);
+            return LBool::UNKNOWN;
+        }
+        qsat_solver_->reset();
+    }
+
     // Exact LRA quantifier elimination (handles nested/alternating ForAll/Exists in LRA/ALL).
     // Safe even when :produce-unsat-assumptions is enabled as long as no assumptions are passed.
-    if (stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
+    if (!has_user_propagator() && stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
         !options_.produce_proofs() && !options_.proof_check_mode() &&
         !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
         options_.effective_proof_mode() == ProofMode::NONE) {
@@ -1598,7 +1724,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     // under-approximates to QF_BV with exact BigInt verification before invoking MCSAT.
     if (options_.mcsat_mode() == "auto" && options_.resource_limit() == 0 && nia_bv_solver_ &&
         stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
-        !on_clause_cb_ &&
+        !on_clause_cb_ && !has_user_propagator() &&
         !options_.produce_proofs() && !options_.proof_check_mode() &&
         !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
         !options_.produce_unsat_assumptions() &&
@@ -1634,7 +1760,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 
     // Independent MCSAT engine for QF_NRA, QF_NIA, QF_NIRA (and pure Bool/Int/Real ALL).
     if (options_.mcsat_mode() != "off" && mcsat_bridge_ &&
-        !on_clause_cb_ &&
+        !on_clause_cb_ && !has_user_propagator() &&
         !options_.produce_proofs() && !options_.proof_check_mode() &&
         !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
         options_.effective_proof_mode() == ProofMode::NONE &&
@@ -2328,6 +2454,14 @@ std::vector<GetValueResult> HelixSolver::get_value_impl(std::span<Term* const> t
         }
         return res;
     }
+    if (qsat_model_active_) {
+        std::vector<GetValueResult> res;
+        res.reserve(terms.size());
+        for (Term* t : terms) {
+            res.push_back({t, qsat_solver_->evaluate(t)});
+        }
+        return res;
+    }
 #ifdef HELIX_HAS_LIBPOLY
     if (mcsat_model_active_ && mcsat_bridge_) {
         std::vector<GetValueResult> res;
@@ -2374,7 +2508,7 @@ std::vector<GetValueResult> HelixSolver::get_value_impl(std::span<Term* const> t
 bool HelixSolver::is_verified_true(Term* term) {
     if (!term) return false;
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) return false;
-    if (opt_model_active_ || bv_quant_model_active_ || ef_model_active_ ||
+    if (opt_model_active_ || bv_quant_model_active_ || ef_model_active_ || qsat_model_active_ ||
         mcsat_model_active_ ||
         nia_bv_model_active_ || dl_model_active_ || bv_model_active_) {
         Term* arr[1] = {term};
@@ -2435,6 +2569,9 @@ std::string HelixSolver::get_model_string() {
     }
     if (ef_model_active_) {
         return ef_solver_->format_model();
+    }
+    if (qsat_model_active_) {
+        return qsat_solver_->format_model();
     }
 #ifdef HELIX_HAS_LIBPOLY
     if (mcsat_model_active_ && mcsat_bridge_) {
@@ -2505,7 +2642,7 @@ std::vector<ModelBuilder::FuncInterpData> HelixSolver::get_model_func_interps() 
     if (chc_model_active_) return {};
     if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
     if (bv_model_active_) return from_bv(bv_theory_.get());
-    if (ef_model_active_ || mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
+    if (ef_model_active_ || qsat_model_active_ || mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
     ensure_model_built();
     return model_->get_func_interps();
 }
@@ -2559,7 +2696,7 @@ std::vector<std::pair<Sort*, std::vector<Term*>>> HelixSolver::get_model_sort_un
     if (chc_model_active_) return {};
     if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
     if (bv_model_active_) return from_bv(bv_theory_.get());
-    if (ef_model_active_ || mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
+    if (ef_model_active_ || qsat_model_active_ || mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
     ensure_model_built();
     return model_->get_sort_universes();
 }
@@ -2570,7 +2707,7 @@ std::vector<ModelBuilder::DivZeroEntry> HelixSolver::get_model_div_zero_interps(
     if (opt_model_active_ && opt_ctx_) {
         return opt_ctx_->get_model().div_zero_interps;
     }
-    if (bv_quant_model_active_ || bv_model_active_ || ef_model_active_ ||
+    if (bv_quant_model_active_ || bv_model_active_ || ef_model_active_ || qsat_model_active_ ||
         mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
     ensure_model_built();
     return model_->div_zero_table();

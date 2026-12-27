@@ -123,10 +123,23 @@ struct SupportCluster {
 };
 
 struct GuidanceCandidate {
-    std::vector<Term*> cube_lits; // Candidate blocked cube C (lemma is not(C))
-    bool allow_may_pob = false;   // Eligible for targeted may-POB spawning if Trans-SAT
-    uint8_t priority = 0;         // Lower = tried earlier
+    std::vector<Term*> cube_lits;          // Candidate blocked cube C (lemma is not(C))
+    bool allow_may_pob = false;            // Eligible for targeted may-POB spawning if Trans-SAT
+    uint8_t priority = 0;                  // Lower = tried earlier
     const char* origin_tag = "";
+    std::vector<TermVariable*> split_vars; // Drifting pattern variables for Concretize on refutation
+
+    GuidanceCandidate() = default;
+    GuidanceCandidate(std::vector<Term*> lits,
+                      bool may_pob,
+                      uint8_t prio,
+                      const char* tag,
+                      std::vector<TermVariable*> svars = {})
+        : cube_lits(std::move(lits)),
+          allow_may_pob(may_pob),
+          priority(prio),
+          origin_tag(tag),
+          split_vars(std::move(svars)) {}
 };
 
 struct GuidanceConfig {
@@ -203,6 +216,16 @@ public:
         std::span<Term* const> cube_lits,
         std::span<Term* const> model_vals,
         const std::string& cluster_key = "") const;
+
+    // GSpacer `Concretize` rule: when a speculative Conjecture POB over multi-variable linear
+    // inequalities is refuted by a concrete model `model_vals`, split out the marked `split_vars`
+    // (using their exact model values) from multi-variable linear inequalities so each emitted
+    // literal holds at `model_vals` and their conjunction implies the original inequality.
+    bool concretize_pob_cube(uint32_t rel_id,
+                             std::span<Term* const> cube_lits,
+                             std::span<TermVariable* const> split_vars,
+                             std::span<Term* const> model_vals,
+                             std::vector<Term*>& out_lits) const;
 
     // Direct helper for coefficient-drifting SupportClusters.
     std::vector<GuidanceCandidate> synthesize_support_candidates(

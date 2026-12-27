@@ -10,6 +10,7 @@
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "model/mbp/mbp.hpp"
+#include "model/mbp/mbi.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -37,6 +38,9 @@ struct Pob {
     std::vector<Term*> model_vals;     // Optional concrete model values over canonical_params
     uint32_t blocked_level = 0;        // Highest level at which this persistent POB is proven blocked
     bool in_queue = false;             // True while this POB ID is currently sitting in `pq`
+    bool expand_bnd_enabled = true;    // Allow one round of Spacer `expand_bnd` per POB
+    uint8_t concretize_count = 0;      // Bounded GSpacer `Concretize` splits on speculative POBs
+    std::vector<TermVariable*> split_vars; // Pattern variables for GSpacer `Concretize`
 };
 
 struct PersistentPobKey {
@@ -1308,6 +1312,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
 
     ChcPropSolver prop(prob, timeout, cfg.sat_solver);
     const std::vector<BigInt> problem_int_consts = collect_problem_int_constants(prob);
+    const std::vector<Rational> problem_rat_consts = collect_problem_rational_constants(prob, 96u);
 
     // Compact delta-style lemma store per relation (each lemma stored once with its max_level).
     std::vector<std::vector<LemmaEntry>> rel_lemmas(num_rels);
@@ -2762,7 +2767,8 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
             return false;
         };
 
-        auto enqueue_may_pob = [&](const std::vector<Term*>& spawn_vec, uint32_t spawn_lvl) {
+        auto enqueue_may_pob = [&](const std::vector<Term*>& spawn_vec, uint32_t spawn_lvl,
+                                   const std::vector<TermVariable*>& svars = {}) {
             if (!allow_may_pob_tier || active_pobs_ptr == nullptr || active_pq_ptr == nullptr ||
                 active_total_pobs_ptr == nullptr ||
                 gg_may_pobs_spawned >= cfg.gg_max_may_pobs ||
@@ -2774,10 +2780,24 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 prop.is_blocked_in_frame(rel_id, spawn_lvl, spawn_vec) != LBool::UNSAT) {
                 uint32_t mpid = static_cast<uint32_t>(active_pobs_ptr->size());
                 std::vector<Term*> mvals(bad_model_vals.begin(), bad_model_vals.end());
-                active_pobs_ptr->push_back(
-                    Pob{mpid, UINT32_MAX, rel_id, spawn_lvl, 1, spawn_cube, false, /*is_conjecture=*/true,
-                        static_cast<uint8_t>(source_conj_gen + 1), UINT64_MAX, std::move(mvals),
-                        0u, /*in_queue=*/true});
+                Pob mp;
+                mp.id = mpid;
+                mp.parent_id = UINT32_MAX;
+                mp.rel_id = rel_id;
+                mp.level = spawn_lvl;
+                mp.depth = 1;
+                mp.cube = spawn_cube;
+                mp.closed = false;
+                mp.is_conjecture = true;
+                mp.conj_gen = static_cast<uint8_t>(source_conj_gen + 1);
+                mp.last_must_rf_epoch = UINT64_MAX;
+                mp.model_vals = std::move(mvals);
+                mp.blocked_level = 0u;
+                mp.in_queue = true;
+                mp.expand_bnd_enabled = true;
+                mp.concretize_count = 0u;
+                mp.split_vars = svars;
+                active_pobs_ptr->push_back(std::move(mp));
                 active_pq_ptr->push(mpid);
                 ++(*active_total_pobs_ptr);
                 ++gg_may_pobs_spawned;
@@ -2836,7 +2856,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 uint32_t spawn_lvl = std::min<uint32_t>(
                     std::max<uint32_t>(1u, active_frontier_N),
                     std::max<uint32_t>(1u, body_lvl + 1));
-                enqueue_may_pob(spawn_vec, spawn_lvl);
+                enqueue_may_pob(spawn_vec, spawn_lvl, gc.split_vars);
 
                 if (tier == 0 && !bad_model_vals.empty() && gg_budget_ok() &&
                     gg_may_pobs_spawned < cfg.gg_max_may_pobs) {
@@ -2865,7 +2885,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
     // Returns (generalized lemma, valid max level).
     std::function<std::pair<Term*, uint32_t>(uint32_t, uint32_t, const std::vector<Term*>&,
                                              const std::vector<size_t>&, uint32_t, uint32_t,
-                                             std::span<Term* const>, std::span<Term* const>)>
+                                             std::span<Term* const>, std::span<Term* const>, bool)>
         generalize_blocked_cube =
             [&](uint32_t rel_id,
                 uint32_t body_lvl,
@@ -2874,7 +2894,8 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 uint32_t init_block_lvl,
                 uint32_t ctg_depth,
                 std::span<Term* const> pob_model_vals,
-                std::span<Term* const> proof_farkas_lits) -> std::pair<Term*, uint32_t> {
+                std::span<Term* const> proof_farkas_lits,
+                bool allow_expand_bnd) -> std::pair<Term*, uint32_t> {
         // 0. Fast inductive-literal check at body_lvl == 0: before Init's arbitrary UNSAT core
         //    discards a multi-variable relational literal in favor of a transient loop-bound literal
         //    (e.g. `D >= 2*E` vs `A + B < D`), test whether any single literal in `orig_lits` is
@@ -3061,7 +3082,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                     if (cr.status == LBool::UNSAT) {
                         auto [ctg_lem, ctg_lvl] = generalize_blocked_cube(
                             b_rel, body_lvl - 1, ctg_lits, cr.core_indices, cr.block_level,
-                            ctg_depth + 1, {}, cr.farkas_lits);
+                            ctg_depth + 1, {}, cr.farkas_lits, /*allow_expand_bnd=*/false);
                         uint32_t eff_ctg_lvl = (ctg_lvl == ChcPropSolver::INF_LEVEL)
                                                    ? ChcPropSolver::INF_LEVEL
                                                    : std::max<uint32_t>(ctg_lvl, body_lvl);
@@ -3222,7 +3243,8 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 !(timeout && timeout->is_termination_requested())) {
                 FarkasIucOutcome iuc = generalize_farkas_and_weaken(
                     th, prop, prob, rel_id, body_lvl, lits, cur_lvl, timeout,
-                    &problem_int_consts, /*enable_farkas=*/!proof_farkas_used);
+                    &problem_int_consts, /*enable_farkas=*/!proof_farkas_used,
+                    &problem_rat_consts, /*enable_expand_bnd=*/allow_expand_bnd);
                 if (iuc.improved && !iuc.lits.empty()) {
                     lits = std::move(iuc.lits);
                     cur_lvl = iuc.block_level;
@@ -3232,14 +3254,17 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
 
         Term* mic_lemma = simplify_chc_term(th, th.mk_not(mk_conj(th, lits)));
 
-        // 3. Optional IUC / Craig interpolation over ALL defining clauses of `rel_id` at `body_lvl`
-        //    to synthesize linear-combination lemmas (e.g. a*x + b*y >= c) when MIC left >= 2 literals.
-        //    Skipped on DT/Array/BV and rate-limited with exponential backoff so misses never stall Spacer.
+        // 3. Optional IUC / Craig + Model-Based Interpolation (MBI) over ALL defining clauses of
+        //    `rel_id` at `body_lvl` when MIC left >= 2 literals.
+        //    Uses proof-based Craig interpolation + MBI fallback on LIA/LRA, and direct MBI
+        //    (multi-theory MBP over DT/Array/LIA) on ADT/Array relations! Rate-limited with
+        //    exponential backoff so misses never stall Spacer.
+        const bool mbi_dt_arr_mode = !prob.has_bv() && (prob.has_datatypes() || prob.has_arrays());
         bool try_interp = cfg.use_interp_gen && ctg_depth == 0 && lits.size() >= 2 &&
                           cur_lvl != ChcPropSolver::INF_LEVEL &&
-                          !prob.has_bv() && !prob.has_datatypes() && !prob.has_arrays() &&
-                          (prob.has_ints() || prob.has_reals()) &&
-                          prob.rels[rel_id].arity() <= 10 &&
+                          !prob.has_bv() &&
+                          (prob.has_ints() || prob.has_reals() || mbi_dt_arr_mode) &&
+                          prob.rels[rel_id].arity() <= (mbi_dt_arr_mode ? 8u : 10u) &&
                           prop.head_clauses(rel_id).size() <= 6 &&
                           rel_max_clause_dag[rel_id] <= 180 &&
                           interp_calls_total < 24;
@@ -3291,14 +3316,34 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                 (!timeout || !timeout->is_termination_requested())) {
                 ++interp_calls_total;
                 TimeoutHandler itp_to;
-                int64_t budget_ms = 15;
+                int64_t budget_ms = mbi_dt_arr_mode ? 20 : 15;
                 if (timeout && timeout->has_timeout()) {
                     budget_ms = std::min<int64_t>(budget_ms, std::max<int64_t>(1, timeout->remaining_ms() / 10));
                 }
                 itp_to.set_timeout_ms(budget_ms);
 
-                Term* itp = ChcTreeInterpolator::compute_binary_cut_interpolant(
-                    th, mk_disj(th, branches), mk_conj(th, lits), params, &itp_to, cfg.sat_solver);
+                Term* fa = mk_disj(th, branches);
+                Term* fb = mk_conj(th, lits);
+                Term* itp = nullptr;
+                if (!mbi_dt_arr_mode) {
+                    itp = ChcTreeInterpolator::compute_binary_cut_interpolant(
+                        th, fa, fb, params, &itp_to, cfg.sat_solver);
+                }
+                // Model-Based Interpolation (MBI) on ADT/Array or when proof interpolation fails!
+                // Reverse polarity (`B` vs `A`, negated) yields CNF clauses directly suited for Spacer.
+                if (!itp && !itp_to.is_termination_requested()) {
+                    mbp::MbiConfig mcfg;
+                    mcfg.max_iters = 8;
+                    mcfg.max_disjuncts = 6;
+                    mcfg.use_dual_implicant = true;
+                    mcfg.reverse_polarity = true;
+                    mcfg.sat_solver = cfg.sat_solver;
+                    mbp::MbiResult mr = mbp::compute_mbi_interpolant(
+                        th, fa, fb, params, {}, mcfg, &itp_to);
+                    if (mr.status == mbp::MbiStatus::INTERPOLATED && mr.interpolant) {
+                        itp = mr.interpolant;
+                    }
+                }
                 if (itp && itp != th.true_term() && itp != th.false_term() &&
                     !term_has_leaked_aux_symbol(itp) && dag_size(itp) <= 48) {
                     Term* simp_itp = simplify_chc_term(th, itp);
@@ -3816,9 +3861,11 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                     }
 
                     if (tr.status == LBool::UNSAT) {
+                        const bool do_expand_bnd = pobs[pid].expand_bnd_enabled;
+                        pobs[pid].expand_bnd_enabled = false;
                         auto [lemma, block_lvl] = generalize_blocked_cube(
                             rel_id, lvl - 1, cube_lits, tr.core_indices, tr.block_level, 0,
-                            pob_mvals, tr.farkas_lits);
+                            pob_mvals, tr.farkas_lits, do_expand_bnd);
                         uint32_t eff_lvl = (block_lvl == ChcPropSolver::INF_LEVEL)
                                                ? ChcPropSolver::INF_LEVEL
                                                : std::max<uint32_t>(block_lvl, lvl);
@@ -3846,13 +3893,56 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                     } else {
                         // Defining clause `tr.sat_clause_id` fired at `lvl - 1`!
                         const HornClause& hc = prob.clauses[tr.sat_clause_id];
+                        auto try_concretize_conj = [&](std::span<Term* const> ref_mvals) {
+                            if (!is_conj || !gg_enabled || pobs[pid].split_vars.empty() ||
+                                pobs[pid].concretize_count >= 2u ||
+                                gg_may_pobs_spawned >= cfg.gg_max_may_pobs ||
+                                total_pobs_created >= cfg.max_pobs || ref_mvals.empty()) {
+                                return;
+                            }
+                            std::vector<Term*> conc_lits;
+                            if (!guide.concretize_pob_cube(rel_id, cube_lits, pobs[pid].split_vars,
+                                                           ref_mvals, conc_lits)) {
+                                return;
+                            }
+                            Term* conc_cube = simplify_chc_term(th, mk_conj(th, conc_lits));
+                            if (!conc_cube || conc_cube == th.true_term() || conc_cube == th.false_term() ||
+                                conc_cube == cube) {
+                                return;
+                            }
+                            if (prop.is_blocked_in_frame(rel_id, lvl, conc_lits) == LBool::UNSAT) return;
+                            uint32_t cid = static_cast<uint32_t>(pobs.size());
+                            Pob cp;
+                            cp.id = cid;
+                            cp.parent_id = UINT32_MAX;
+                            cp.rel_id = rel_id;
+                            cp.level = lvl;
+                            cp.depth = 1u;
+                            cp.cube = conc_cube;
+                            cp.closed = false;
+                            cp.is_conjecture = true;
+                            cp.conj_gen = conj_gen;
+                            cp.last_must_rf_epoch = UINT64_MAX;
+                            cp.model_vals.assign(ref_mvals.begin(), ref_mvals.end());
+                            cp.blocked_level = 0u;
+                            cp.in_queue = true;
+                            cp.expand_bnd_enabled = true;
+                            cp.concretize_count = static_cast<uint8_t>(pobs[pid].concretize_count + 1u);
+                            cp.split_vars = pobs[pid].split_vars;
+                            pobs.push_back(std::move(cp));
+                            pq.push(cid);
+                            ++total_pobs_created;
+                            ++gg_may_pobs_spawned;
+                        };
                         if (hc.body.empty()) {
                             if (is_conj && !prob.bg_funs.empty()) {
+                                try_concretize_conj(pob_mvals);
                                 abort_conj_chain(pid);
                                 continue;
                             }
                             std::vector<Term*> fvals;
                             if (prop.eval_rel_head_ground(rel_id, tr.sat_clause_local_idx, fvals)) {
+                                if (is_conj) try_concretize_conj(fvals);
                                 prop.add_reach_fact(rel_id, tr.sat_clause_id, std::move(fvals), {});
                                 pobs[pid].closed = true;
                                 if (!is_conj) progressed = true;
@@ -3864,6 +3954,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                                 continue;
                             }
                             if (is_conj) {
+                                try_concretize_conj(pob_mvals);
                                 abort_conj_chain(pid);
                                 continue;
                             }
@@ -3875,9 +3966,10 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                         }
 
                         // Bound conjecture may-POB expansion depth (deep enough to trigger 3-step clusters
-                        // across phase boundaries, aborting the whole speculative chain on cutoff so
-                        // parents never spin re-spawning children!).
+                        // across phase boundaries, concretizing multi-var inequalities on cutoff before
+                        // aborting the speculative chain!).
                         if (is_conj && depth >= 6) {
+                            try_concretize_conj(pob_mvals);
                             abort_conj_chain(pid);
                             continue;
                         }
@@ -4027,7 +4119,7 @@ SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                     if (cpr.status == LBool::UNSAT) {
                         auto [ctp_lem, ctp_lvl] = generalize_blocked_cube(
                             target_rel, target_lvl - 1, ctp_lits, cpr.core_indices, cpr.block_level,
-                            1, {}, cpr.farkas_lits);
+                            1, {}, cpr.farkas_lits, /*allow_expand_bnd=*/false);
                         uint32_t eff_ctp_lvl = (ctp_lvl == ChcPropSolver::INF_LEVEL)
                                                    ? ChcPropSolver::INF_LEVEL
                                                    : std::max<uint32_t>(ctp_lvl, target_lvl);

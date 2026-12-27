@@ -5,6 +5,7 @@
 #include "logic/term_utils.hpp"
 #include "model/mbp/lra_qe.hpp"
 #include "model/mbp/mbp.hpp"
+#include "model/mbp/mbi.hpp"
 
 #include <functional>
 #include <unordered_set>
@@ -298,15 +299,11 @@ Term* compute_binary_cut_impl(Theory& th,
     // 4. Pure fallback 2: LRA quantifier elimination over A-local Real variables
     std::vector<TermVariable*> a_local;
     bool all_real = true;
-    bool all_mbp_ok = true;
     for (TermVariable* fv : formula_a->free_vars()) {
         if (!allowed.count(fv)) {
             a_local.push_back(fv);
             Sort* rs = fv->sort()->real_sort();
             if (!rs->is_real_sort()) all_real = false;
-            if (!rs->is_int_sort() && !rs->is_real_sort() && !rs->is_bool_sort()) {
-                all_mbp_ok = false;
-            }
         }
     }
     if (!a_local.empty() && all_real && !term_contains_quantifier(formula_a)) {
@@ -319,91 +316,19 @@ Term* compute_binary_cut_impl(Theory& th,
         }
     }
 
-    // 5. Pure fallback 3: Model-Based Projection (MBP) + UNSAT-core iterative disjunctive cover!
-    // Covers A with finitely many MBP-projected cubes C_k(iface) generalized via UNSAT core against B.
-    if (all_mbp_ok && !term_contains_quantifier(formula_a) && !iface.empty()) {
-        ChcWorkerSolver wa(th, WorkerMode::Standard, 0, timeout, sat_solver);
-        wa.assert_formula(formula_a);
-        ChcWorkerSolver wb(th, WorkerMode::Standard, 0, timeout, sat_solver);
-        wb.assert_formula(formula_b);
-
-        std::vector<Term*> a_conjs;
-        flatten_conjunction(formula_a, a_conjs);
-        std::vector<Term*> elim_terms(a_local.begin(), a_local.end());
-        std::vector<Term*> disjuncts;
-
-        for (uint32_t iter = 0; iter < 16; ++iter) {
-            if (timeout && timeout->is_termination_requested()) break;
-            LBool ra = wa.check_sat();
-            if (ra == LBool::UNSAT) {
-                Term* cand = simplify_chc_term(th, mk_disj(th, disjuncts));
-                if (verify_bin_itp(cand)) return cand;
-                break;
-            }
-            if (ra != LBool::SAT) break;
-
-            mbp::EvalFn eval_fn = [&](Term* t) -> Term* { return wa.eval(t); };
-            Term* cube = nullptr;
-            if (!elim_terms.empty()) {
-                try {
-                    Term* mp = mbp::generalize_model(th, eval_fn, a_conjs, elim_terms,
-                                                     mbp::GenMode::PROJ_LOCAL, 8);
-                    if (mp && mp != th.false_term() &&
-                        ChcTreeInterpolator::is_pure_over(mp, allowed)) {
-                        cube = simplify_chc_term(th, mp);
-                    }
-                } catch (const std::exception&) {
-                    cube = nullptr;
-                }
-            }
-            if (!cube) {
-                std::vector<Term*> eqs;
-                for (TermVariable* iv : iface) {
-                    Term* v = wa.eval(iv);
-                    if (v) eqs.push_back(th.mk_eq(iv, v));
-                }
-                cube = simplify_chc_term(th, mk_conj(th, eqs));
-            }
-
-            // Generalize `cube` via UNSAT core against B!
-            std::vector<Term*> raw_lits;
-            flatten_conjunction(cube, raw_lits);
-            std::vector<Term*> lits;
-            lits.reserve(raw_lits.size());
-            for (Term* lit : raw_lits) {
-                if (lit && lit != th.true_term()) lits.push_back(lit);
-            }
-            if (lits.empty()) {
-                // `cube` is vacuously `true`: only sound if `formula_b` itself is UNSAT.
-                if (wb.check_sat() != LBool::UNSAT) break;
-            } else {
-                wb.push(1);
-                std::vector<Term*> w_assumps;
-                std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> w_to_orig;
-                for (Term* lit : lits) {
-                    Term* wl = wb.to_worker(lit);
-                    w_assumps.push_back(wl);
-                    w_to_orig[wl] = lit;
-                }
-                LBool rb = wb.check_sat_assuming_worker(w_assumps);
-                if (rb == LBool::UNSAT) {
-                    auto core = wb.get_unsat_assumptions_worker();
-                    wb.pop(1);
-                    std::vector<Term*> shrunk;
-                    for (Term* wc : core) {
-                        if (auto it = w_to_orig.find(wc); it != w_to_orig.end()) {
-                            shrunk.push_back(it->second);
-                        }
-                    }
-                    if (!shrunk.empty()) cube = simplify_chc_term(th, mk_conj(th, shrunk));
-                } else {
-                    wb.pop(1);
-                    break;
-                }
-            }
-
-            disjuncts.push_back(cube);
-            wa.assert_formula(th.mk_not(cube));
+    // 5. Pure fallback 3: Multi-theory Model-Based Interpolation (MBI over LIA/LRA/BV/Array/DT/Bool)
+    // Uses dual-solver implicant minimization + multi-theory MBP + greedy UNSAT core minimization.
+    if (!term_contains_quantifier(formula_a) && !term_contains_quantifier(formula_b) && !iface.empty()) {
+        mbp::MbiConfig mcfg;
+        mcfg.max_iters = 16;
+        mcfg.max_disjuncts = 10;
+        mcfg.use_dual_implicant = true;
+        mcfg.sat_solver = sat_solver;
+        mbp::MbiResult mr = mbp::compute_mbi_interpolant(
+            th, formula_a, formula_b, iface, {}, mcfg, timeout);
+        if (mr.status == mbp::MbiStatus::INTERPOLATED && mr.interpolant) {
+            Term* cand = simplify_chc_term(th, mr.interpolant);
+            if (verify_bin_itp(cand)) return cand;
         }
     }
 

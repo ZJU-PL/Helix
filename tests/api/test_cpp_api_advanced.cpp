@@ -10,6 +10,8 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -673,6 +675,291 @@ void test_randomized_advanced_fuzz() {
     std::cout << "[PASS] test_randomized_advanced_fuzz\n";
 }
 
+void test_user_propagator() {
+    // 1. N-Queens (N=4 -> 2 solutions, N=5 -> 10 solutions) using fixed + final + push/pop + conflict
+    auto solve_nqueens = [](int N) -> int {
+        helix::context c;
+        helix::solver s(c, "QF_UF");
+
+        struct QueenProp : helix::user_propagator_base {
+            int N;
+            std::vector<std::vector<helix::expr>> grid;
+            std::unordered_map<unsigned, std::pair<int, int>> id_to_rc;
+            std::vector<std::tuple<int, int, helix::expr>> placed;
+            std::vector<size_t> marks;
+            int solutions = 0;
+            int push_cnt = 0;
+            int pop_cnt = 0;
+
+            QueenProp(helix::solver* s, int n, const std::vector<std::vector<helix::expr>>& g)
+                : user_propagator_base(s), N(n), grid(g) {
+                register_fixed();
+                register_final();
+                for (int r = 0; r < N; ++r) {
+                    for (int col = 0; col < N; ++col) {
+                        id_to_rc[grid[r][col].id()] = {r, col};
+                        add(grid[r][col]);
+                    }
+                }
+            }
+
+            void push() override {
+                marks.push_back(placed.size());
+                ++push_cnt;
+            }
+            void pop(unsigned num_scopes) override {
+                for (unsigned i = 0; i < num_scopes; ++i) {
+                    if (!marks.empty()) {
+                        placed.resize(marks.back());
+                        marks.pop_back();
+                    }
+                    ++pop_cnt;
+                }
+            }
+            void fixed(helix::expr const& e, helix::expr const& v) override {
+                if (!v.is_true()) return;
+                auto it = id_to_rc.find(e.id());
+                if (it == id_to_rc.end()) return;
+                auto [r, col] = it->second;
+                for (const auto& [pr, pc, pe] : placed) {
+                    if (pr == r || pc == col || std::abs(pr - r) == std::abs(pc - col)) {
+                        helix::expr_vector conf(ctx());
+                        conf.push_back(pe);
+                        conf.push_back(e);
+                        conflict(conf);
+                        return;
+                    }
+                }
+                placed.emplace_back(r, col, e);
+            }
+            void final() override {
+                if (static_cast<int>(placed.size()) == N) {
+                    // Verify solution independently
+                    for (size_t i = 0; i < placed.size(); ++i) {
+                        for (size_t j = i + 1; j < placed.size(); ++j) {
+                            int r1 = std::get<0>(placed[i]), c1 = std::get<1>(placed[i]);
+                            int r2 = std::get<0>(placed[j]), c2 = std::get<1>(placed[j]);
+                            check(r1 != r2 && c1 != c2 && std::abs(r1 - r2) != std::abs(c1 - c2),
+                                  "nqueens valid placement");
+                        }
+                    }
+                    ++solutions;
+                    // Block this solution to enumerate ALL solutions in one check()!
+                    helix::expr_vector blk(ctx());
+                    for (const auto& [pr, pc, pe] : placed) {
+                        (void)pr; (void)pc;
+                        blk.push_back(pe);
+                    }
+                    conflict(blk);
+                }
+            }
+        };
+
+        std::vector<std::vector<helix::expr>> grid(N);
+        for (int r = 0; r < N; ++r) {
+            helix::expr_vector row(c);
+            for (int col = 0; col < N; ++col) {
+                helix::expr q = c.bool_const(("q_" + std::to_string(r) + "_" + std::to_string(col)).c_str());
+                grid[r].push_back(q);
+                row.push_back(q);
+            }
+            s.add(helix::mk_or(row));
+        }
+
+        QueenProp prop(&s, N, grid);
+        check(s.check() == helix::unsat, "nqueens all-solution enumeration terminates unsat");
+        check(prop.push_cnt >= prop.pop_cnt, "nqueens push/pop balanced");
+        return prop.solutions;
+    };
+    check(solve_nqueens(4) == 2, "4-Queens exact solution count == 2");
+    check(solve_nqueens(5) == 10, "5-Queens exact solution count == 10");
+
+    // 2. Unit consequence propagation via propagate(deps, conseq) + push/pop
+    {
+        helix::context c;
+        helix::solver s(c, "QF_UF");
+        helix::expr a = c.bool_const("up_a");
+        helix::expr b = c.bool_const("up_b");
+        helix::expr target = c.bool_const("up_c");
+
+        struct ImpProp : helix::user_propagator_base {
+            helix::expr a, target;
+            int fired = 0;
+            ImpProp(helix::solver* s, helix::expr a_, helix::expr t_)
+                : user_propagator_base(s), a(a_), target(t_) {
+                register_fixed();
+                add(a);
+            }
+            void push() override {}
+            void pop(unsigned) override {}
+            void fixed(helix::expr const& e, helix::expr const& v) override {
+                if (helix::eq(e, a) && v.is_true()) {
+                    ++fired;
+                    helix::expr_vector deps(ctx());
+                    deps.push_back(e);
+                    propagate(deps, target);
+                }
+            }
+        };
+
+        ImpProp prop(&s, a, target);
+        s.add(a || b);
+        s.add(a);
+        check(s.check() == helix::sat, "uprop propagate sat");
+        check(prop.fired >= 1, "uprop fixed fired");
+        helix::model m = s.get_model();
+        check(m.eval(target, true).is_true(), "uprop propagated consequence target=true");
+
+        s.push();
+        s.add(!target);
+        check(s.check() == helix::unsat, "uprop propagated consequence contradicts !target");
+        s.pop();
+        check(s.check() == helix::sat, "uprop sat again after pop");
+    }
+
+    // 3. eq & diseq callbacks with congruence-justified conflict(fixed, eq_lhs, eq_rhs)
+    {
+        helix::context c;
+        helix::solver s(c, "QF_UF");
+        helix::sort U = c.uninterpreted_sort("UP_U");
+        helix::func_decl f = c.function("up_f", U, U);
+        helix::expr x = c.constant("up_x", U);
+        helix::expr y = c.constant("up_y", U);
+        helix::expr z = c.constant("up_z", U);
+        helix::expr fx = f(x);
+        helix::expr fy = f(y);
+
+        struct EqProp : helix::user_propagator_base {
+            helix::expr fx, fy;
+            int eq_hits = 0;
+            int diseq_hits = 0;
+            EqProp(helix::solver* s, helix::expr x_, helix::expr y_, helix::expr z_,
+                   helix::expr fx_, helix::expr fy_)
+                : user_propagator_base(s), fx(fx_), fy(fy_) {
+                register_eq();
+                register_diseq();
+                add(x_); add(y_); add(z_); add(fx_); add(fy_);
+            }
+            void push() override {}
+            void pop(unsigned) override {}
+            void eq(helix::expr const& lhs, helix::expr const& rhs) override {
+                ++eq_hits;
+                if ((helix::eq(lhs, fx) && helix::eq(rhs, fy)) ||
+                    (helix::eq(lhs, fy) && helix::eq(rhs, fx))) {
+                    helix::expr_vector empty_f(ctx()), ls(ctx()), rs(ctx());
+                    ls.push_back(lhs);
+                    rs.push_back(rhs);
+                    conflict(empty_f, ls, rs);
+                }
+            }
+            void diseq(helix::expr const&, helix::expr const&) override {
+                ++diseq_hits;
+            }
+        };
+
+        EqProp prop(&s, x, y, z, fx, fy);
+        s.add(x == z);
+        s.add((z == y) || (x != y));
+        check(s.check() == helix::sat, "uprop eq/diseq backtrack sat");
+        check(prop.diseq_hits >= 1 || prop.eq_hits >= 1, "uprop eq/diseq callbacks invoked");
+        // Now force z == y -> must cause f(x) == f(y) -> user conflict -> UNSAT!
+        s.add(z == y);
+        check(s.check() == helix::unsat, "uprop eq congruence conflict unsat");
+        check(prop.eq_hits >= 1, "uprop eq callback fired for congruence");
+    }
+
+    // 4. decide + next_split custom branching polarity
+    {
+        auto run_guided = [](bool prefer_q) -> bool {
+            helix::context c;
+            helix::solver s(c, "QF_UF");
+            helix::expr p = c.bool_const("dp");
+            helix::expr q = c.bool_const("dq");
+
+            struct DecideProp : helix::user_propagator_base {
+                helix::expr q;
+                bool prefer_q;
+                int calls = 0;
+                DecideProp(helix::solver* s, helix::expr q_, bool pref)
+                    : user_propagator_base(s), q(q_), prefer_q(pref) {
+                    register_decide();
+                }
+                void push() override {}
+                void pop(unsigned) override {}
+                void decide(helix::expr&, unsigned&, bool&) override {
+                    ++calls;
+                    next_split(q, 0, prefer_q ? HELIX_L_TRUE : HELIX_L_FALSE);
+                }
+            };
+
+            DecideProp prop(&s, q, prefer_q);
+            s.add(p || q);
+            check(s.check() == helix::sat, "uprop decide sat");
+            check(prop.calls >= 1, "uprop decide called");
+            return s.get_model().eval(q, true).is_true();
+        };
+        check(run_guided(true) == true, "uprop decide next_split(q, true) yields q=true");
+        check(run_guided(false) == false, "uprop decide next_split(q, false) yields q=false");
+    }
+
+    // 5. created + declare_fun custom term creation callback
+    {
+        helix::context c;
+        helix::solver s(c, "QF_UFLIA");
+        struct CreatedProp : helix::user_propagator_base {
+            int created_calls = 0;
+            CreatedProp(helix::solver* s) : user_propagator_base(s) {
+                register_created();
+            }
+            void push() override {}
+            void pop(unsigned) override {}
+            void created(helix::expr const&) override {
+                ++created_calls;
+            }
+        };
+        CreatedProp prop(&s);
+        helix::sort_vector dom(c);
+        dom.push_back(c.int_sort());
+        helix::func_decl tag = prop.declare_fun("up_tag", dom, c.int_sort());
+        helix::expr a = c.int_const("ta");
+        s.add(tag(a) == 42);
+        check(s.check() == helix::sat, "uprop created sat");
+        check(prop.created_calls >= 1, "uprop created callback fired");
+    }
+
+    // 6. Integer watched expression fixed-value filtering
+    {
+        helix::context c;
+        helix::solver s(c, "QF_LIA");
+        helix::expr x = c.int_const("ix_up");
+
+        struct IntFilterProp : helix::user_propagator_base {
+            helix::expr x;
+            IntFilterProp(helix::solver* s, helix::expr x_) : user_propagator_base(s), x(x_) {
+                register_fixed();
+                add(x);
+            }
+            void push() override {}
+            void pop(unsigned) override {}
+            void fixed(helix::expr const& e, helix::expr const& v) override {
+                int val = 0;
+                if (helix::eq(e, x) && v.is_numeral_i(val) && (val == 1 || val == 2)) {
+                    helix::expr_vector deps(ctx());
+                    deps.push_back(e);
+                    conflict(deps);
+                }
+            }
+        };
+
+        IntFilterProp prop(&s, x);
+        s.add(x == 1 || x == 2 || x == 3);
+        check(s.check() == helix::sat, "uprop int fixed filter sat");
+        check(s.get_model().eval(x, true).get_numeral_int() == 3, "uprop int fixed filtered out 1 and 2 -> 3");
+    }
+
+    std::cout << "[PASS] test_user_propagator\n";
+}
+
 } // namespace
 
 int run_cpp_api_advanced_tests() {
@@ -684,6 +971,7 @@ int run_cpp_api_advanced_tests() {
     test_qe_model_project();
     test_concurrent_context_interrupt_stress();
     test_randomized_advanced_fuzz();
+    test_user_propagator();
     std::cout << "All advanced C++20 API tests passed!\n";
     return 0;
 }

@@ -22,6 +22,7 @@
 #include "chc/chc_tpa.hpp"
 #include "chc/chc_tree_interp.hpp"
 #include "chc/chc_verifier.hpp"
+#include "model/mbp/mbi.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
@@ -5645,6 +5646,167 @@ void test_spacer_farkas_iuc_persistent_pob_and_ctp() {
     ++g_passed;
 }
 
+void test_spacer_expand_bnd_concretize_and_mbi() {
+    // 1. Multi-theory Model-Based Interpolation (MBI): LIA (forward & reverse CNF), Array+LIA, and DT+LIA
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Sort* i_s = th.int_sort();
+        Sort* i2[2] = {i_s, i_s};
+        TermVariable* x = th.create_term_variable("x", i_s);
+        TermVariable* y = th.create_term_variable("y", i_s);
+        TermVariable* a_loc = th.create_term_variable("a_loc", i_s);
+        TermVariable* b_loc = th.create_term_variable("b_loc", i_s);
+
+        // A: a_loc >= 0 /\ x = a_loc + 5 /\ y = a_loc + 2  (implies x - y = 3 /\ x >= 5)
+        // B: b_loc >= 0 /\ x + b_loc <= 4                  (implies x <= 4)
+        std::array<Term*, 3> fa_arr3{
+            th.term(th.get_function(smtlib::GEQ, i2), a_loc, th.numeral(0, i_s)),
+            th.mk_eq(x, th.term(th.get_function(smtlib::PLUS, i2), a_loc, th.numeral(5, i_s))),
+            th.mk_eq(y, th.term(th.get_function(smtlib::PLUS, i2), a_loc, th.numeral(2, i_s))),
+        };
+        Term* fa = th.mk_and(fa_arr3);
+        Term* fb = th.mk_and(
+            th.term(th.get_function(smtlib::GEQ, i2), b_loc, th.numeral(0, i_s)),
+            th.term(th.get_function(smtlib::LEQ, i2),
+                    th.term(th.get_function(smtlib::PLUS, i2), x, b_loc),
+                    th.numeral(4, i_s)));
+        std::vector<TermVariable*> shared{x, y};
+        mbp::MbiConfig cfg;
+        cfg.verify_interpolant = true;
+        mbp::MbiResult mr = mbp::compute_mbi_interpolant(th, fa, fb, shared, {}, cfg);
+        CHECK_MSG(mr.status == mbp::MbiStatus::INTERPOLATED && mr.interpolant != nullptr,
+                  "MBI LIA forward interpolation failed");
+
+        cfg.reverse_polarity = true;
+        mbp::MbiResult mr_rev = mbp::compute_mbi_interpolant(th, fa, fb, shared, {}, cfg);
+        CHECK_MSG(mr_rev.status == mbp::MbiStatus::INTERPOLATED && mr_rev.interpolant != nullptr,
+                  "MBI LIA reverse CNF interpolation failed");
+
+        // Array + LIA MBI: A: a_arr = store(a0, 0, 7) /\ v = select(a_arr, 0), B: v < 5
+        Sort* arr_s = th.get_array_sort(i_s, i_s);
+        TermVariable* a0 = th.create_term_variable("a0", arr_s);
+        TermVariable* a1 = th.create_term_variable("a1", arr_s);
+        TermVariable* v = th.create_term_variable("v", i_s);
+        Sort* st_ps[3] = {arr_s, i_s, i_s};
+        Sort* sel_ps[2] = {arr_s, i_s};
+        Term* fa_arr = th.mk_and(
+            th.mk_eq(a1, th.term(th.get_function(smtlib::STORE, st_ps), a0, th.numeral(0, i_s), th.numeral(7, i_s))),
+            th.mk_eq(v, th.term(th.get_function(smtlib::SELECT, sel_ps), a1, th.numeral(0, i_s))));
+        Term* fb_arr = th.term(th.get_function(smtlib::LT, i2), v, th.numeral(5, i_s));
+        std::vector<TermVariable*> sh_arr{v};
+        cfg.reverse_polarity = false;
+        mbp::MbiResult mr_arr = mbp::compute_mbi_interpolant(th, fa_arr, fb_arr, sh_arr, {}, cfg);
+        CHECK_MSG(mr_arr.status == mbp::MbiStatus::INTERPOLATED && mr_arr.interpolant != nullptr,
+                  "MBI Array+LIA interpolation failed");
+
+        // Datatype + LIA MBI: A: lst = Cons(hd_loc, Nil) /\ hd_loc >= 10, B: is-Nil(lst) \/ head(lst) < 5
+        SortSymbol* dt_sym = th.declare_datatype_symbol("MbiList", 0);
+        Sort* dt_s = th.get_sort("MbiList", {}, {});
+        DataTypeConstructor d_nil;
+        d_nil.name = th.intern_string("MbiNil");
+        DataTypeConstructor d_cons;
+        d_cons.name = th.intern_string("MbiCons");
+        d_cons.selectors = {th.intern_string("mbi_hd"), th.intern_string("mbi_tl")};
+        d_cons.selector_sorts = {i_s, dt_s};
+        th.register_datatype_constructors(dt_sym, {}, {d_nil, d_cons});
+
+        TermVariable* lst = th.create_term_variable("lst", dt_s);
+        TermVariable* hd_loc = th.create_term_variable("hd_loc", i_s);
+        FunctionSymbol* f_nil = th.get_function_with_result("MbiNil", {}, dt_s, {});
+        Sort* cons_ps[2] = {i_s, dt_s};
+        FunctionSymbol* f_cons = th.get_function_with_result("MbiCons", {}, dt_s, cons_ps);
+        Sort* dt1[1] = {dt_s};
+        FunctionSymbol* f_hd = th.get_function_with_result("mbi_hd", {}, i_s, dt1);
+        std::string_view idx_nil[1] = {"MbiNil"};
+        FunctionSymbol* f_is_nil = th.get_function_with_result(smtlib::IS, idx_nil, th.bool_sort(), dt1);
+
+        Term* fa_dt = th.mk_and(
+            th.mk_eq(lst, th.term(f_cons, hd_loc, th.term(f_nil))),
+            th.term(th.get_function(smtlib::GEQ, i2), hd_loc, th.numeral(10, i_s)));
+        Term* fb_dt = th.mk_or(
+            th.term(f_is_nil, lst),
+            th.term(th.get_function(smtlib::LT, i2), th.term(f_hd, lst), th.numeral(5, i_s)));
+        std::vector<TermVariable*> sh_dt{lst};
+        mbp::MbiResult mr_dt = mbp::compute_mbi_interpolant(th, fa_dt, fb_dt, sh_dt, {}, cfg);
+        CHECK_MSG(mr_dt.status == mbp::MbiStatus::INTERPOLATED && mr_dt.interpolant != nullptr,
+                  "MBI Datatype+LIA interpolation failed");
+    }
+
+    // 2. Spacer `expand_bnd` generalizer over Real & Int inequalities with UNSAT-core shrinking
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun R (Real Real) Bool)
+            (assert (forall ((x Real) (y Real)) (=> (and (>= x 0.0) (>= y 0.0) (<= (- x y) 0.0)) (R x y))))
+            (assert (forall ((x Real) (y Real)) (=> (and (R x y) (<= y 100.0)) (R (+ x 0.5) (+ y 1.0)))))
+            (assert (forall ((x Real) (y Real)) (=> (and (R x y) (> (- x y) 10.0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        ChcPropSolver prop(prob);
+        auto rconsts = collect_problem_rational_constants(prob, 64u);
+        TermVariable* x = prob.rels[0].canonical_params[0];
+        TermVariable* y = prob.rels[0].canonical_params[1];
+        Sort* r_s = th.real_sort();
+        Sort* r2[2] = {r_s, r_s};
+        // Blocked cube at base: (x - y >= 10.0) /\ (y >= 5.0) -> expand_bnd should weaken (x - y >= 10.0) -> (x - y >= 0.5) or (> 0) / shrink!
+        Term* l1 = th.term(th.get_function(smtlib::GEQ, r2),
+                           th.term(th.get_function(smtlib::MINUS, r2), x, y),
+                           th.constant(Rational::value_of(10, 1), r_s));
+        Term* l2 = th.term(th.get_function(smtlib::GEQ, r2), y, th.constant(Rational::value_of(5, 1), r_s));
+        std::vector<Term*> cube{l1, l2};
+        FarkasIucOutcome out = generalize_farkas_and_weaken(
+            th, prop, prob, 0, 0, cube, 1, nullptr, nullptr, /*enable_farkas=*/false,
+            &rconsts, /*enable_expand_bnd=*/true);
+        CHECK_MSG(out.improved && out.weaken_hits > 0 && !out.lits.empty(),
+                  "Expected Real expand_bnd to weaken/shrink cube over problem rational constants");
+    }
+
+    // 3. GSpacer `Concretize`: exact sound splitting of multi-variable linear inequality at model values
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int) Bool)
+            (assert (Inv 0 0))
+            (assert (forall ((x Int) (y Int)) (=> (and (Inv x y) (< x 50)) (Inv (+ x 1) (+ y 2)))))
+            (assert (forall ((x Int) (y Int)) (=> (and (Inv x y) (> x y)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        ChcGlobalGuide guide(prob);
+        TermVariable* x = prob.rels[0].canonical_params[0];
+        TermVariable* y = prob.rels[0].canonical_params[1];
+        Sort* i_s = th.int_sort();
+        Sort* i2[2] = {i_s, i_s};
+        // Inequality `x + y <= 10`, split_var = {x}, model = (x=3, y=6) -> expects `x <= 3` and `y <= 6`!
+        Term* ineq = th.term(th.get_function(smtlib::LEQ, i2),
+                             th.term(th.get_function(smtlib::PLUS, i2), x, y),
+                             th.numeral(10, i_s));
+        std::vector<Term*> cube{ineq};
+        std::vector<TermVariable*> svars{x};
+        std::vector<Term*> mvals{th.numeral(3, i_s), th.numeral(6, i_s)};
+        std::vector<Term*> conc;
+        bool did_split = guide.concretize_pob_cube(0, cube, svars, mvals, conc);
+        CHECK_MSG(did_split && conc.size() == 2u, "Expected concretize_pob_cube to split x + y <= 10 into 2 bounds");
+
+        // Verify soundness via SMT: (/\ conc) => (x + y <= 10)
+        ChcWorkerSolver w(th, WorkerMode::Standard);
+        for (Term* c : conc) w.assert_formula(c);
+        w.assert_formula(th.mk_not(ineq));
+        CHECK_MSG(w.check_sat() == LBool::UNSAT, "Concretized cube must strictly imply original inequality");
+    }
+
+    std::cout << "[PASS] test_spacer_expand_bnd_concretize_and_mbi\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_chc_tests() {
@@ -5692,6 +5854,8 @@ int run_chc_tests() {
     test_bv_signed_and_horn_mode();
     // CHC v4.7 Spacer Farkas/IUC Generalization, Persistent POB Tree & Multi-Step CTP tests
     test_spacer_farkas_iuc_persistent_pob_and_ctp();
+    // CHC v4.8 Spacer expand_bnd, GSpacer Conjecture/Concretize & Multi-Theory MBI tests
+    test_spacer_expand_bnd_concretize_and_mbi();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }

@@ -13,6 +13,8 @@
 #include "theory/cclosure/datatype_theory.hpp"
 #include "theory/difflogic/diff_logic_theory.hpp"
 #include "exists_forall/ef_solver.hpp"
+#include "exists_forall/qsat_solver.hpp"
+#include "theory/user_propagator.hpp"
 #include "theory/linar/linar_solve.hpp"
 #include "theory/linar/nia_bv_approx.hpp"
 #include "theory/quant/quantifier_theory.hpp"
@@ -121,6 +123,21 @@ public:
     std::vector<Term*> get_unsat_assumptions() override;
     using OnClauseCallback = std::function<void(std::span<Term* const>, std::span<const uint32_t>)>;
     void set_on_clause_callback(OnClauseCallback cb);
+    // User Propagator theory plugin (API-level custom theory callbacks).
+    UserPropagatorTheory* user_propagator() noexcept { return user_prop_.get(); }
+    bool has_user_propagator() const noexcept { return user_prop_ && user_prop_->is_active(); }
+    void init_user_propagator(void* user_ctx,
+                              void* cb_handle,
+                              UserPropagatorTheory::PushCallback push_eh,
+                              UserPropagatorTheory::PopCallback pop_eh);
+    void set_user_prop_fixed(UserPropagatorTheory::FixedCallback cb);
+    void set_user_prop_final(UserPropagatorTheory::FinalCallback cb);
+    void set_user_prop_eq(UserPropagatorTheory::EqCallback cb);
+    void set_user_prop_diseq(UserPropagatorTheory::DiseqCallback cb);
+    void set_user_prop_created(UserPropagatorTheory::CreatedCallback cb);
+    void set_user_prop_decide(UserPropagatorTheory::DecideCallback cb);
+    void register_user_prop_expr(Term* e);
+    void register_user_prop_created_fun(FunctionSymbol* fn);
     std::vector<GetValueResult> get_value(std::span<Term* const> terms) override;
     bool is_verified_true(Term* term);
     std::vector<std::pair<std::string, bool>> get_assignment() override;
@@ -158,7 +175,7 @@ public:
     strings::StringTheory* string_theory() const noexcept { return strings_.get(); }
     bool has_simplex_model() const noexcept {
         return last_result_ == LBool::SAT && linar_ &&
-               !bv_model_active_ && !dl_model_active_ && !ef_model_active_ &&
+               !bv_model_active_ && !dl_model_active_ && !ef_model_active_ && !qsat_model_active_ &&
                !nia_bv_model_active_ && !bv_quant_model_active_ &&
                !mcsat_model_active_ &&
                (!quant_ || !quant_->has_active_quantifiers()) &&
@@ -260,10 +277,12 @@ private:
     std::unique_ptr<Clausifier> clausifier_;
     std::unique_ptr<strings::StringTheory> strings_;
     std::unique_ptr<QuantifierTheory> quant_;
+    std::unique_ptr<UserPropagatorTheory> user_prop_;
     std::unique_ptr<bv::BvTheory> bv_theory_;
     std::unique_ptr<bv::BvQuantSolver> bv_quant_;
     std::unique_ptr<dl::DiffLogicSolver> dl_solver_;
     std::unique_ptr<ef::EfSolver> ef_solver_;
+    std::unique_ptr<ef::QsatSolver> qsat_solver_;
     std::unique_ptr<nia::NiaBvApproxSolver> nia_bv_solver_;
 #ifdef HELIX_HAS_LIBPOLY
     std::unique_ptr<mcsat::HelixMcsatBridge> mcsat_bridge_;
@@ -282,6 +301,7 @@ private:
     bool dl_model_active_ = false;
     bool dl_unsat_assump_active_ = false;
     bool ef_model_active_ = false;
+    bool qsat_model_active_ = false;
     bool mcsat_model_active_ = false;
     bool mcsat_unsat_assump_active_ = false;
     bool nia_bv_model_active_ = false;
@@ -313,6 +333,25 @@ private:
     std::vector<std::string> named_term_order_;
     std::vector<size_t> named_term_marks_;
     std::unordered_map<Term*, std::vector<std::vector<Term*>>> pattern_map_;
+
+    // Saved UserPropagator config so it survives deferred replay / init_engine()
+    struct SavedUserPropConfig {
+        bool active = false;
+        void* user_ctx = nullptr;
+        void* cb_handle = nullptr;
+        UserPropagatorTheory::PushCallback push_eh;
+        UserPropagatorTheory::PopCallback pop_eh;
+        UserPropagatorTheory::FixedCallback fixed_eh;
+        UserPropagatorTheory::FinalCallback final_eh;
+        UserPropagatorTheory::EqCallback eq_eh;
+        UserPropagatorTheory::DiseqCallback diseq_eh;
+        UserPropagatorTheory::CreatedCallback created_eh;
+        UserPropagatorTheory::DecideCallback decide_eh;
+        std::vector<Term*> watched_exprs;
+        std::vector<FunctionSymbol*> created_funs;
+    };
+    SavedUserPropConfig saved_uprop_;
+    void reapply_user_prop_to_engine();
     std::vector<Term*> last_assumptions_;
     std::unordered_map<Literal, Term*, LiteralHash> assump_lit_to_term_;
     std::vector<std::pair<Term*, Term*>> initial_values_;

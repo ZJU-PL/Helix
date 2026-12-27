@@ -1164,6 +1164,94 @@ static void test_fixedpoint_c_api(void) {
     Helix_del_context(ctx);
 }
 
+typedef struct {
+    Helix_context ctx;
+    Helix_ast p;
+    Helix_ast q;
+    Helix_ast r;
+    int pushes;
+    int pops;
+    int fixed_calls;
+    int final_calls;
+    int decide_calls;
+    int created_calls;
+} CUPropState;
+
+static void c_uprop_push(void* u, Helix_solver_callback cb) {
+    (void)cb;
+    ((CUPropState*)u)->pushes++;
+}
+static void c_uprop_pop(void* u, Helix_solver_callback cb, unsigned n) {
+    (void)cb;
+    ((CUPropState*)u)->pops += (int)n;
+}
+static void c_uprop_fixed(void* u, Helix_solver_callback cb, Helix_ast t, Helix_ast v) {
+    CUPropState* st = (CUPropState*)u;
+    st->fixed_calls++;
+    if (Helix_is_eq_ast(st->ctx, t, st->p) && Helix_get_bool_value(st->ctx, v) == HELIX_L_TRUE) {
+        Helix_ast deps[1] = {t};
+        Helix_solver_propagate_consequence(st->ctx, cb, 1, deps, 0, NULL, NULL, st->r);
+    }
+}
+static void c_uprop_final(void* u, Helix_solver_callback cb) {
+    (void)cb;
+    ((CUPropState*)u)->final_calls++;
+}
+static void c_uprop_created(void* u, Helix_solver_callback cb, Helix_ast t) {
+    CUPropState* st = (CUPropState*)u;
+    st->created_calls++;
+    Helix_solver_propagate_register_cb(st->ctx, cb, t);
+}
+static void c_uprop_decide(void* u, Helix_solver_callback cb, Helix_ast t, unsigned idx, bool phase) {
+    (void)t; (void)idx; (void)phase;
+    CUPropState* st = (CUPropState*)u;
+    st->decide_calls++;
+    Helix_solver_next_split(st->ctx, cb, st->p, 0, HELIX_L_TRUE);
+}
+
+static void test_user_propagator_c_api(void) {
+    Helix_context ctx = Helix_mk_context(NULL);
+    Helix_solver s = Helix_mk_solver_for_logic(ctx, Helix_mk_string_symbol(ctx, "QF_UFLIA"));
+    Helix_solver_inc_ref(ctx, s);
+
+    Helix_sort bs = Helix_mk_bool_sort(ctx);
+    Helix_sort is = Helix_mk_int_sort(ctx);
+    Helix_ast p = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "cup_p"), bs);
+    Helix_ast q = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "cup_q"), bs);
+    Helix_ast r = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "cup_r"), bs);
+    Helix_ast a = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "cup_a"), is);
+
+    CUPropState st = {ctx, p, q, r, 0, 0, 0, 0, 0, 0};
+    Helix_solver_propagate_init(ctx, s, &st, c_uprop_push, c_uprop_pop, NULL);
+    Helix_solver_propagate_fixed(ctx, s, c_uprop_fixed);
+    Helix_solver_propagate_final(ctx, s, c_uprop_final);
+    Helix_solver_propagate_created(ctx, s, c_uprop_created);
+    Helix_solver_propagate_decide(ctx, s, c_uprop_decide);
+    Helix_solver_propagate_register(ctx, s, p);
+
+    Helix_func_decl tag = Helix_solver_propagate_declare(
+        ctx, Helix_mk_string_symbol(ctx, "cup_tag"), 1, &is, is);
+    Helix_ast tag_a = Helix_mk_app(ctx, tag, 1, &a);
+    Helix_ast disj[2] = {p, q};
+    Helix_solver_assert(ctx, s, Helix_mk_or(ctx, 2, disj));
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, tag_a, Helix_mk_int(ctx, 7, is)));
+
+    check(Helix_solver_check(ctx, s) == HELIX_L_TRUE, "C API uprop SAT");
+    check(st.fixed_calls >= 1 && st.final_calls >= 1 && st.created_calls >= 1,
+          "C API uprop callbacks fired");
+    Helix_model m = Helix_solver_get_model(ctx, s);
+    Helix_model_inc_ref(ctx, m);
+    Helix_ast pv = NULL, rv = NULL;
+    check(Helix_model_eval(ctx, m, p, true, &pv) && Helix_get_bool_value(ctx, pv) == HELIX_L_TRUE,
+          "C API uprop decide forced p=true");
+    check(Helix_model_eval(ctx, m, r, true, &rv) && Helix_get_bool_value(ctx, rv) == HELIX_L_TRUE,
+          "C API uprop propagate forced r=true");
+    Helix_model_dec_ref(ctx, m);
+
+    Helix_solver_dec_ref(ctx, s);
+    Helix_del_context(ctx);
+}
+
 int main(void) {
     test_version_and_errors();
     test_symbols_params_containers();
@@ -1174,6 +1262,7 @@ int main(void) {
     test_optimize_c_api();
     test_fp_c_api();
     test_fixedpoint_c_api();
+    test_user_propagator_c_api();
     printf("All C11 API tests passed!\n");
     return 0;
 }

@@ -82,6 +82,7 @@ add_library(helix_core STATIC
     # theory/quant
     theory/quant/ematching.cpp
     theory/quant/quantifier_theory.cpp
+    theory/user_propagator.cpp
     # model
     model/mbp/lra_qe.cpp
     model/mbp/mbp.cpp
@@ -89,9 +90,11 @@ add_library(helix_core STATIC
     model/mbp/mbp_array.cpp
     model/mbp/mbp_dt.cpp
     model/mbp/mbp_bv.cpp
+    model/mbp/mbi.cpp
     model/model.cpp
     # exists_forall
     exists_forall/ef_solver.cpp
+    exists_forall/qsat_solver.cpp
     # opt (OMT / MaxSMT)
     opt/opt_value.cpp
     opt/lp_relaxation.cpp
