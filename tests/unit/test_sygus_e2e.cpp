@@ -486,6 +486,159 @@ void test_e2e_find_synth() {
     }
 }
 
+// =========================================================================
+// 6. End-to-End :sygus-inference (off | try | on) with Models & get-value
+// =========================================================================
+
+void test_e2e_sygus_inference() {
+    // 6a. Quantified UFLIA SAT with :sygus-inference "on": (forall ((x Int)) (> (f x) x))
+    //     + get-model contains (define-fun f ...) + get-value ((f 5)) returns int > 5!
+    {
+        auto r = run_script(R"(
+            (set-logic UFLIA)
+            (set-option :produce-models true)
+            (set-option :sygus-inference "on")
+            (declare-fun f (Int) Int)
+            (assert (forall ((x Int)) (> (f x) x)))
+            (check-sat)
+            (get-model)
+            (get-value ((f 5)))
+        )");
+        CHECK(r.rc == 0 && !r.had_error);
+        auto lines = split_nonempty_lines(r.output);
+        CHECK(!lines.empty() && lines[0] == "sat");
+        CHECK(r.output.find("(define-fun f ") != std::string::npos);
+        // Extract value from `(((f 5) <val>))`
+        size_t pos = r.output.find("(((f 5) ");
+        CHECK(pos != std::string::npos);
+        size_t vstart = pos + 8;
+        size_t vend = r.output.find(')', vstart);
+        CHECK(vend != std::string::npos);
+        int val = std::stoi(r.output.substr(vstart, vend - vstart));
+        CHECK(val > 5);
+    }
+
+    // 6b. Quantified UFLIA 2-arg UF SAT with :sygus-inference "on":
+    //     (forall ((x Int) (y Int)) (and (>= (g x y) x) (>= (g x y) y)))
+    {
+        auto r = run_script(R"(
+            (set-logic UFLIA)
+            (set-option :produce-models true)
+            (set-option :sygus-inference "on")
+            (declare-fun g (Int Int) Int)
+            (assert (forall ((x Int) (y Int)) (and (>= (g x y) x) (>= (g x y) y))))
+            (check-sat)
+            (get-model)
+            (get-value ((g 3 9)))
+        )");
+        CHECK(r.rc == 0 && !r.had_error);
+        auto lines = split_nonempty_lines(r.output);
+        CHECK(!lines.empty() && lines[0] == "sat");
+        CHECK(r.output.find("(define-fun g ") != std::string::npos);
+        size_t pos = r.output.find("(((g 3 9) ");
+        CHECK(pos != std::string::npos);
+        size_t vstart = pos + 10;
+        size_t vend = r.output.find(')', vstart);
+        CHECK(vend != std::string::npos);
+        int val = std::stoi(r.output.substr(vstart, vend - vstart));
+        CHECK(val >= 9);
+    }
+
+    // 6c. Quantified UFBV SAT with :sygus-inference "try" + valid model + get-value
+    {
+        auto r = run_script(R"(
+            (set-logic UFBV)
+            (set-option :produce-models true)
+            (set-option :sygus-inference "try")
+            (declare-fun h ((_ BitVec 8)) (_ BitVec 8))
+            (assert (forall ((x (_ BitVec 8))) (= (h (bvnot x)) (bvnot (h x)))))
+            (check-sat)
+            (get-model)
+            (get-value ((= (h (bvnot #x0f)) (bvnot (h #x0f)))))
+        )");
+        CHECK(r.rc == 0 && !r.had_error);
+        auto lines = split_nonempty_lines(r.output);
+        CHECK(!lines.empty() && lines[0] == "sat");
+        CHECK(r.output.find("(define-fun h ") != std::string::npos);
+        CHECK(r.output.find("true))") != std::string::npos);
+    }
+
+    // 6d. Quantified UFLIA UNSAT with :sygus-inference "on" MUST return unsat (never unsound sat!)
+    {
+        auto r = run_script(R"(
+            (set-logic UFLIA)
+            (set-option :sygus-inference "on")
+            (declare-fun f (Int) Int)
+            (assert (forall ((x Int)) (and (> (f x) x) (< (f x) x))))
+            (check-sat)
+        )");
+        CHECK(r.rc == 0 && !r.had_error);
+        CHECK(r.output == "unsat\n");
+    }
+
+    // 6e. Incremental push/pop clears cached inference model and subsequent check-sat behaves cleanly
+    {
+        auto r = run_script(R"(
+            (set-logic UFLIA)
+            (set-option :produce-models true)
+            (set-option :sygus-inference "on")
+            (declare-fun f (Int) Int)
+            (push 1)
+            (assert (forall ((x Int)) (> (f x) x)))
+            (check-sat)
+            (get-value ((f 2)))
+            (pop 1)
+            (push 1)
+            (assert (forall ((x Int)) (and (> (f x) x) (< (f x) x))))
+            (check-sat)
+            (pop 1)
+            (assert (forall ((x Int)) (< (f x) x)))
+            (check-sat)
+            (get-value ((f 10)))
+        )");
+        CHECK(r.rc == 0 && !r.had_error);
+        auto lines = split_nonempty_lines(r.output);
+        CHECK(lines.size() == 5);
+        CHECK(lines[0] == "sat");
+        CHECK(lines[1].find("(((f 2) ") == 0);
+        CHECK(lines[2] == "unsat");
+        CHECK(lines[3] == "sat");
+        CHECK(lines[4].find("(((f 10) ") == 0);
+    }
+
+    // 6f. check-sat-assuming with :sygus-inference "on"
+    {
+        auto r = run_script(R"(
+            (set-logic UFLIA)
+            (set-option :produce-models true)
+            (set-option :sygus-inference "on")
+            (declare-fun f (Int) Int)
+            (declare-const p Bool)
+            (assert (=> p (forall ((x Int)) (> (f x) x))))
+            (check-sat-assuming (p))
+            (get-value ((> (f 7) 7)))
+        )");
+        CHECK(r.rc == 0 && !r.had_error);
+        auto lines = split_nonempty_lines(r.output);
+        CHECK(lines.size() == 2);
+        CHECK(lines[0] == "sat");
+        CHECK(lines[1].find("true))") != std::string::npos);
+    }
+
+    // 6g. Default :sygus-inference "off" does not regress existing UFLIA UNSAT / QF_LIA SAT
+    {
+        auto r = run_script(R"(
+            (set-logic UFLIA)
+            (set-option :sygus-inference "off")
+            (declare-fun f (Int) Int)
+            (assert (forall ((x Int)) (and (> (f x) x) (< (f x) x))))
+            (check-sat)
+        )");
+        CHECK(r.rc == 0 && !r.had_error);
+        CHECK(r.output == "unsat\n");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -494,6 +647,7 @@ int main() {
     test_e2e_sygus_inv_next_compat();
     test_e2e_abduction();
     test_e2e_find_synth();
+    test_e2e_sygus_inference();
     std::cout << "test_sygus_e2e: ALL PASSED\n";
     return 0;
 }

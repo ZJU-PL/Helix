@@ -212,7 +212,7 @@ public:
         return last_result_ == LBool::SAT && linar_ &&
                !bv_model_active_ && !dl_model_active_ && !ef_model_active_ && !qsat_model_active_ &&
                !nia_bv_model_active_ && !bv_quant_model_active_ &&
-               !mcsat_model_active_ &&
+               !mcsat_model_active_ && !sygus_inf_model_active_ &&
                (!quant_ || !quant_->has_active_quantifiers()) &&
                !linar_->nl_has_constraints();
     }
@@ -296,6 +296,10 @@ private:
     Term* simplify_term_rec(Term* t);
     sygus::SygusSolver& ensure_sygus_solver();
     void invalidate_abduct_and_find_synth() noexcept;
+    void clear_sygus_inf_model() noexcept;
+    bool try_sygus_inference(std::span<Term* const> all_assertions, int64_t budget_ms);
+    Term* eval_in_sygus_inf_model(Term* term);
+    std::string format_sygus_inf_model() const;
 
     std::unique_ptr<LogProxy> owned_logger_;
     std::unique_ptr<OptionMap> owned_options_;
@@ -356,6 +360,12 @@ private:
     bool opt_unsat_core_active_ = false;
     bool opt_unsat_assump_active_ = false;
     bool chc_model_active_ = false;
+    bool sygus_inf_model_active_ = false;
+    struct SygusInfModelEntry {
+        FunctionSymbol* fn = nullptr;
+        SynthFunSolution solution;
+    };
+    std::vector<SygusInfModelEntry> sygus_inf_model_;
     bool last_was_chc_query_ = false;
     bool record_farkas_ = false;
     bool model_valid_ = false;

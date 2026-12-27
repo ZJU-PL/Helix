@@ -20,7 +20,11 @@
 #include "sat/sat_solver_factory.hpp"
 #include "sygus/find_synth.hpp"
 #include "sygus/sygus_abduct.hpp"
+#include "sygus/sygus_eval.hpp"
+#include "sygus/sygus_inference.hpp"
+#include "sygus/sygus_rewriter.hpp"
 #include "sygus/sygus_solver.hpp"
+#include "sygus/sygus_verifier.hpp"
 #include "theory/fp/fp_rewriter.hpp"
 #include "theory/strings/string_rewriter.hpp"
 
@@ -208,6 +212,7 @@ void HelixSolver::init_engine() {
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    clear_sygus_inf_model();
     last_was_chc_query_ = false;
     attach_on_clause_to_engine();
     reapply_user_prop_to_engine();
@@ -553,6 +558,7 @@ void HelixSolver::set_logic(const std::string& logic) {
         throw SMTLIBException("Unsupported logic: " + logic);
     }
     invalidate_abduct_and_find_synth();
+    clear_sygus_inf_model();
     theory_.set_logic(l);
 }
 
@@ -739,6 +745,7 @@ void HelixSolver::define_fun_rec(FunctionSymbol* fn, std::span<TermVariable* con
         rec_fun_axioms_.push_back(ax);
     } else {
         chc_model_active_ = false;
+    clear_sygus_inf_model();
         model_valid_ = false;
         model_available_ = false;
         timeout_core_model_solver_.reset();
@@ -771,6 +778,7 @@ void HelixSolver::add_fp_rule(Term* rule, std::string_view name) {
     }
     fp_rules_.push_back(FpRuleEntry{rule, std::string(name)});
     chc_model_active_ = false;
+    clear_sygus_inf_model();
     model_valid_ = false;
     model_available_ = false;
     invalidate_abduct_and_find_synth();
@@ -810,6 +818,7 @@ LBool HelixSolver::fp_query(Term* query_term) {
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    clear_sygus_inf_model();
     last_was_chc_query_ = true;
     reason_unknown_ = ReasonUnknown::NONE;
 
@@ -999,6 +1008,7 @@ void HelixSolver::push(uint32_t levels) {
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    clear_sygus_inf_model();
     last_was_chc_query_ = false;
     last_result_ = LBool::UNKNOWN;
 }
@@ -1076,6 +1086,7 @@ void HelixSolver::pop(uint32_t levels) {
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    clear_sygus_inf_model();
     last_was_chc_query_ = false;
     last_result_ = LBool::UNKNOWN;
 }
@@ -1134,6 +1145,7 @@ LBool HelixSolver::assert_term(Term* term) {
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    clear_sygus_inf_model();
     last_was_chc_query_ = false;
     last_result_ = LBool::UNKNOWN;
     if (theory_.logic().is_finite_field() && !theory_.logic().is_quantified() &&
@@ -1212,6 +1224,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    clear_sygus_inf_model();
     last_was_chc_query_ = false;
     reason_unknown_ = ReasonUnknown::NONE;
     engine_->clear_assumptions();
@@ -1442,6 +1455,30 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         (sygus_inst_setting == SygusInstSetting::ON) ||
         sygus_inst_only ||
         (sygus_inst_setting == SygusInstSetting::AUTO && (auto_quant_nia || auto_quant_fp));
+
+    // SyGuS Inference (:sygus-inference = off|try|on):
+    // Prove SAT for quantified formulas containing free uninterpreted functions by
+    // synthesizing and strictly verifying closed-form definitions.
+    const SygusInferenceMode sygus_inf_mode = options_.sygus_inference();
+    std::vector<Term*> sygus_inf_assertions;
+    if (sygus_inf_mode != SygusInferenceMode::OFF && formula_has_quant) {
+        sygus_inf_assertions = assertions_;
+        if (has_assumptions && !assumptions.empty()) {
+            for (Term* a : assumptions) {
+                if (options_.strict_logic_check()) {
+                    theory_.validate_term_for_logic(a);
+                }
+                sygus_inf_assertions.push_back(a);
+            }
+        }
+        int64_t pre_budget_ms = (sygus_inf_mode == SygusInferenceMode::ON) ? 2500 : 600;
+        if (options_.timeout_ms() > 0) {
+            pre_budget_ms = std::min<int64_t>(pre_budget_ms, std::max<int64_t>(50, timeout_.remaining_ms()));
+        }
+        if (try_sygus_inference(sygus_inf_assertions, pre_budget_ms)) {
+            return LBool::SAT;
+        }
+    }
 
     auto all_logic_is_pure_bv = [&]() -> bool {
         const Logics& lg = theory_.logic();
@@ -2098,6 +2135,18 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     }
 
     if (comp != DPLLEngine::COMPLETE) {
+        // Fallback SyGuS inference attempt in :sygus-inference=try mode when normal solving
+        // returned UNKNOWN (and timeout/cancellation was not triggered).
+        if (sygus_inf_mode == SygusInferenceMode::TRY && formula_has_quant &&
+            !sygus_inf_assertions.empty() && !timeout_.is_termination_requested()) {
+            int64_t fb_budget_ms = 2000;
+            if (options_.timeout_ms() > 0) {
+                fb_budget_ms = std::min<int64_t>(fb_budget_ms, std::max<int64_t>(50, timeout_.remaining_ms()));
+            }
+            if (try_sygus_inference(sygus_inf_assertions, fb_budget_ms)) {
+                return LBool::SAT;
+            }
+        }
         last_result_ = LBool::UNKNOWN;
         if (comp == DPLLEngine::INCOMPLETE_TIMEOUT) reason_unknown_ = ReasonUnknown::TIMEOUT;
         else if (comp == DPLLEngine::INCOMPLETE_MEMOUT) reason_unknown_ = ReasonUnknown::MEMOUT;
@@ -2615,6 +2664,14 @@ std::vector<GetValueResult> HelixSolver::get_value_impl(std::span<Term* const> t
         }
         return res;
     }
+    if (sygus_inf_model_active_) {
+        std::vector<GetValueResult> res;
+        res.reserve(terms.size());
+        for (Term* t : terms) {
+            res.push_back({t, eval_in_sygus_inf_model(t)});
+        }
+        return res;
+    }
     if (bv_quant_model_active_) {
         std::vector<GetValueResult> res;
         res.reserve(terms.size());
@@ -2685,8 +2742,8 @@ std::vector<GetValueResult> HelixSolver::get_value_impl(std::span<Term* const> t
 bool HelixSolver::is_verified_true(Term* term) {
     if (!term) return false;
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) return false;
-    if (opt_model_active_ || bv_quant_model_active_ || ef_model_active_ || qsat_model_active_ ||
-        mcsat_model_active_ ||
+    if (opt_model_active_ || sygus_inf_model_active_ || bv_quant_model_active_ || ef_model_active_ ||
+        qsat_model_active_ || mcsat_model_active_ ||
         nia_bv_model_active_ || dl_model_active_ || bv_model_active_) {
         Term* arr[1] = {term};
         return get_value(arr)[0].value == theory_.true_term();
@@ -2702,12 +2759,13 @@ std::vector<std::pair<std::string, bool>> HelixSolver::get_assignment() {
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
         throw SMTLIBException("No assignment available");
     }
-    if (!opt_model_active_ && !bv_model_active_ && !bv_quant_model_active_ && !dl_model_active_ &&
-        !mcsat_model_active_ && !nia_bv_model_active_) ensure_model_built();
+    if (!opt_model_active_ && !sygus_inf_model_active_ && !bv_model_active_ && !bv_quant_model_active_ &&
+        !dl_model_active_ && !mcsat_model_active_ && !nia_bv_model_active_) ensure_model_built();
     std::vector<std::pair<std::string, bool>> res;
     for (const auto& [name, term] : named_assertions_) {
         if (term->sort()->is_bool_sort()) {
-            Term* v = opt_model_active_ && opt_ctx_ ? opt_ctx_->evaluate_in_model(term)
+            Term* v = sygus_inf_model_active_ ? eval_in_sygus_inf_model(term)
+                    : (opt_model_active_ && opt_ctx_ ? opt_ctx_->evaluate_in_model(term)
                     : (bv_quant_model_active_ ? bv_quant_->evaluate(term)
                     : (dl_model_active_ ? dl_solver_->evaluate(term)
 #ifdef HELIX_HAS_LIBPOLY
@@ -2718,7 +2776,7 @@ std::vector<std::pair<std::string, bool>> HelixSolver::get_assignment() {
 #ifdef HELIX_HAS_LIBPOLY
                     )
 #endif
-                    ));
+                    )));
             res.emplace_back(name, v == theory_.true_term());
         }
     }
@@ -2737,6 +2795,9 @@ std::string HelixSolver::get_model_string() {
     }
     if (!model_available_ || (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN)) {
         throw SMTLIBException("No model available");
+    }
+    if (sygus_inf_model_active_) {
+        return format_sygus_inf_model();
     }
     if (options_.model_cores_mode() != ModelCoresMode::NONE) {
         return format_model_core_string(*this, assertions_, last_assumptions_, options_.model_cores_mode());
@@ -2846,6 +2907,7 @@ TimeoutCoreResult HelixSolver::get_timeout_core(std::span<Term* const> assumptio
     bv_quant_model_active_ = false;
     opt_model_active_ = false;
     chc_model_active_ = false;
+    clear_sygus_inf_model();
     last_was_chc_query_ = false;
     last_assumptions_.assign(assumptions.begin(), assumptions.end());
 
@@ -2929,7 +2991,7 @@ std::vector<ModelBuilder::FuncInterpData> HelixSolver::get_model_func_interps() 
     if (opt_model_active_ && opt_ctx_) {
         return opt_ctx_->get_model().func_interps;
     }
-    if (chc_model_active_) return {};
+    if (chc_model_active_ || sygus_inf_model_active_) return {};
     if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
     if (bv_model_active_) return from_bv(bv_theory_.get());
 #ifdef HELIX_HAS_LIBPOLY
@@ -2986,7 +3048,7 @@ std::vector<std::pair<Sort*, std::vector<Term*>>> HelixSolver::get_model_sort_un
     if (opt_model_active_ && opt_ctx_) {
         return opt_ctx_->get_model().sort_universes;
     }
-    if (chc_model_active_) return {};
+    if (chc_model_active_ || sygus_inf_model_active_) return {};
     if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
     if (bv_model_active_) return from_bv(bv_theory_.get());
 #ifdef HELIX_HAS_LIBPOLY
@@ -3007,7 +3069,8 @@ std::vector<ModelBuilder::DivZeroEntry> HelixSolver::get_model_div_zero_interps(
     if (mcsat_model_active_ && mcsat_bridge_) return mcsat_bridge_->get_model_div_zero_interps();
 #endif
     if (bv_quant_model_active_ || bv_model_active_ || ef_model_active_ || qsat_model_active_ ||
-        mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
+        mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_ ||
+        sygus_inf_model_active_ || chc_model_active_) return {};
     ensure_model_built();
     return model_->div_zero_table();
 }
@@ -3524,6 +3587,7 @@ void HelixSolver::reset() {
     opt_unsat_assump_active_ = false;
     chc_solver_.reset();
     chc_model_active_ = false;
+    clear_sygus_inf_model();
     last_was_chc_query_ = false;
     sygus_solver_.reset();
     invalidate_abduct_and_find_synth();
@@ -3567,6 +3631,7 @@ void HelixSolver::reset_assertions() {
     opt_unsat_assump_active_ = false;
     chc_solver_.reset();
     chc_model_active_ = false;
+    clear_sygus_inf_model();
     last_was_chc_query_ = false;
     if (sygus_solver_) sygus_solver_->reset();
     invalidate_abduct_and_find_synth();
@@ -3715,6 +3780,133 @@ sygus::RewriteLevel map_sygus_rewriter_mode(SygusRewriterMode mode) noexcept {
 void HelixSolver::invalidate_abduct_and_find_synth() noexcept {
     abduct_solver_.reset();
     find_synth_solver_.reset();
+}
+
+void HelixSolver::clear_sygus_inf_model() noexcept {
+    sygus_inf_model_active_ = false;
+    sygus_inf_model_.clear();
+}
+
+bool HelixSolver::try_sygus_inference(std::span<Term* const> all_assertions, int64_t budget_ms) {
+    if (all_assertions.empty()) return false;
+    if (timeout_.is_termination_requested()) return false;
+
+    sygus::SygusInferenceOptions iopts;
+    iopts.mode = options_.sygus_inference();
+    iopts.timeout_ms = budget_ms;
+    iopts.rewrite_level = map_sygus_rewriter_mode(options_.sygus_rewriter());
+    iopts.sat_solver = options_.sat_solver();
+    iopts.timeout = &timeout_;
+
+    sygus::SygusInferenceSolver inf_solver(theory_, std::move(iopts));
+    if (!inf_solver.is_applicable(all_assertions)) {
+        return false;
+    }
+
+    sygus::SygusInferenceResult res = inf_solver.infer(all_assertions, rec_fun_axioms_);
+    if (res.status != LBool::SAT || res.functions.size() != res.solutions.size()) {
+        return false;
+    }
+
+    sygus_inf_model_.clear();
+    sygus_inf_model_.reserve(res.functions.size());
+    for (size_t i = 0; i < res.functions.size(); ++i) {
+        sygus_inf_model_.push_back(SygusInfModelEntry{res.functions[i], std::move(res.solutions[i])});
+    }
+    sygus_inf_model_active_ = true;
+    last_result_ = LBool::SAT;
+    model_valid_ = true;
+    return true;
+}
+
+Term* HelixSolver::eval_in_sygus_inf_model(Term* term) {
+    if (!term) return nullptr;
+    Term* norm = formula_unlet(term);
+    if (theory_.has_defined_funs()) {
+        norm = expand_definitions(theory_, norm);
+    }
+
+    std::unordered_map<FunctionSymbol*, std::pair<std::vector<TermVariable*>, Term*>> defs;
+    defs.reserve(sygus_inf_model_.size() * 2 + 8);
+    for (const auto& entry : sygus_inf_model_) {
+        if (entry.fn && entry.solution.body) {
+            defs.emplace(entry.fn, std::make_pair(entry.solution.params, entry.solution.body));
+        }
+    }
+    // Provide default values for any other declared uninterpreted symbols not synthesized.
+    for (FunctionSymbol* fn : theory_.all_declared_funs_order()) {
+        if (!fn || !fn->is_uninterpreted() || fn->is_defined() ||
+            fn->is_constructor() || fn->is_selector() || fn->is_tester() ||
+            defs.count(fn)) {
+            continue;
+        }
+        std::vector<TermVariable*> dummy_params;
+        dummy_params.reserve(fn->num_params());
+        for (size_t i = 0; i < fn->num_params(); ++i) {
+            dummy_params.push_back(theory_.create_term_variable(
+                "__inf_u_" + std::to_string(i), fn->param_sorts()[i]));
+        }
+        Term* def_val = sygus::default_term_value_for_sort(theory_, fn->return_sort());
+        if (def_val) {
+            defs.emplace(fn, std::make_pair(std::move(dummy_params), def_val));
+        }
+    }
+
+    Term* substituted = sygus::substitute_synth_funs(theory_, norm, defs);
+
+    sygus::SygusEvaluator ev(theory_);
+    sygus::ConcreteValue cv = ev.eval_ground(substituted);
+    if (cv.is_valid()) {
+        if (Term* val = ev.to_term(cv, substituted->sort())) {
+            return val;
+        }
+    }
+
+    sygus::SygusRewriter rw(theory_, sygus::RewriteLevel::EXTENDED);
+    Term* simp = rw.rewrite(substituted);
+    return simp ? simplify(simp) : substituted;
+}
+
+std::string HelixSolver::format_sygus_inf_model() const {
+    std::ostringstream os;
+    os << "(\n";
+    std::unordered_set<const FunctionSymbol*> emitted;
+    for (const auto& entry : sygus_inf_model_) {
+        if (!entry.fn) continue;
+        emitted.insert(entry.fn);
+        const auto& sol = entry.solution;
+        os << "  (define-fun " << print_term::quote_identifier(entry.fn->name()) << " (";
+        for (size_t i = 0; i < sol.params.size(); ++i) {
+            if (i > 0) os << " ";
+            os << "(" << print_term::quote_identifier(sol.params[i]->name()) << " "
+               << sol.params[i]->sort()->to_string() << ")";
+        }
+        os << ") "
+           << (sol.ret_sort ? sol.ret_sort->to_string() : entry.fn->return_sort()->to_string())
+           << " "
+           << (sol.body ? print_term::format_term(sol.body, options_.print_terms_cse()) : "true")
+           << ")\n";
+    }
+    // Emit default definitions for any declared uninterpreted symbols unused in the assertions.
+    for (FunctionSymbol* fn : theory_.all_declared_funs_order()) {
+        if (!fn || !fn->is_uninterpreted() || fn->is_defined() ||
+            fn->is_constructor() || fn->is_selector() || fn->is_tester() ||
+            emitted.count(fn)) {
+            continue;
+        }
+        Term* def_val = sygus::default_term_value_for_sort(
+            const_cast<Theory&>(theory_), fn->return_sort());
+        if (!def_val) continue;
+        os << "  (define-fun " << print_term::quote_identifier(fn->name()) << " (";
+        for (size_t i = 0; i < fn->num_params(); ++i) {
+            if (i > 0) os << " ";
+            os << "(x!" << i << " " << fn->param_sorts()[i]->to_string() << ")";
+        }
+        os << ") " << fn->return_sort()->to_string() << " "
+           << print_term::format_term(def_val, false) << ")\n";
+    }
+    os << ")";
+    return os.str();
 }
 
 sygus::SygusSolver& HelixSolver::ensure_sygus_solver() {
