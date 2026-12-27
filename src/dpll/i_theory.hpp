@@ -20,6 +20,10 @@ public:
     virtual Clause* final_check() { return nullptr; }
     virtual Literal get_propagated_literal() { return Literal(); }
     virtual Clause* get_unit_clause(Literal /*lit*/) { return nullptr; }
+    // Optional lazy explanation support: when true and is_lazy_propagation(lit) returns true,
+    // DPLLEngine defers calling get_unit_clause(lit) until conflict analysis needs the reason.
+    virtual bool supports_lazy_explanation() const noexcept { return false; }
+    virtual bool is_lazy_propagation(Literal /*lit*/) const noexcept { return false; }
     virtual Literal get_suggestion() { return Literal(); }
     // Optional theory-guided polarity choice for a VSIDS-selected branch literal.
     // Must return either `lit` or `lit.negate()`.

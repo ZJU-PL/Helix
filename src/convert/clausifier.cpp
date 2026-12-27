@@ -3390,6 +3390,42 @@ void Clausifier::assert_worklist(Term* root, bool root_pos, const SourceAnnotati
                     continue;
                 }
                 if (name == smtlib::DISTINCT && ps.size() >= 2) {
+                    // O(k) first-class DistinctGroup fast path for large top-level (distinct ...)
+                    // over uninterpreted sorts (avoids O(k^2) pairwise equality atoms & clauses).
+                    if (!pf && !engine_.is_proof_generation_enabled() &&
+                        !engine_.is_unsat_core_enabled() &&
+                        (!source || source->name().empty()) && ps.size() >= 8) {
+                        Sort* rs = ps[0]->sort()->real_sort();
+                        const bool is_uninterpreted = rs && !rs->is_internal() &&
+                            !rs->is_datatype_sort() && !rs->is_numeric_sort() &&
+                            !rs->is_bool_sort() && !rs->is_array_sort() &&
+                            !rs->is_bitvec_sort() && !rs->is_fp_sort() && !rs->is_rm_sort() &&
+                            !rs->is_finite_field_sort() && !rs->is_string_sort() &&
+                            !rs->is_reglan_sort() && rs->symbol()->cardinality() < 0;
+                        if (is_uninterpreted) {
+                            bool has_up = false;
+                            for (ITheory* th : engine_.theories()) {
+                                if (th->name() == "UserPropagator") {
+                                    has_up = true;
+                                    break;
+                                }
+                            }
+                            if (!has_up) {
+                                std::vector<CCTerm*> members;
+                                members.reserve(ps.size());
+                                for (Term* p : ps) {
+                                    Term* lifted = lift_term_ites_and_aux(p, source);
+                                    members.push_back(create_cc_term(lifted, source));
+                                }
+                                if (Clause* conflict = cc_.add_distinct_group(std::move(members))) {
+                                    std::vector<Literal> clits(conflict->literals().begin(),
+                                                               conflict->literals().end());
+                                    add_clause(std::move(clits), source, f);
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     for (size_t i = 0; i < ps.size(); ++i) {
                         for (size_t j = i + 1; j < ps.size(); ++j) {
                             if (pf) {

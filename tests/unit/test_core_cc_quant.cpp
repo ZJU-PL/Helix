@@ -734,6 +734,240 @@ static void test_pb_mus_and_on_clause() {
 }
 
 
+static void test_uf_cclosure_optimizations() {
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) { std::cerr << "FAIL [uf_cclosure_opt]: " << msg << "\n"; std::abort(); }
+    };
+    struct ErrLog : LogProxy {
+        std::string errs;
+        void log(int level, const std::string& msg) override {
+            if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
+        }
+    };
+    auto run_smt = [&chk](const std::string& smt) {
+        ErrLog log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt);
+        chk(log.errs.empty(), ("SMT error: " + log.errs).c_str());
+        return out.str();
+    };
+
+    // 1. Deep congruence chain (depth 300) with proof checking: verifies iterative explain_eq
+    //    (zero recursion stack overflow) + lazy positive/negative explanation under proof-check-mode.
+    {
+        std::ostringstream smt;
+        smt << "(set-option :produce-proofs true)\n"
+            << "(set-option :proof-check-mode true)\n"
+            << "(set-logic QF_UF)\n"
+            << "(declare-sort U 0)\n"
+            << "(declare-fun f (U) U)\n"
+            << "(declare-const a U)\n"
+            << "(declare-const b U)\n"
+            << "(assert (= a b))\n";
+        std::string lhs = "a", rhs = "b";
+        for (int i = 0; i < 300; ++i) {
+            lhs = "(f " + lhs + ")";
+            rhs = "(f " + rhs + ")";
+        }
+        smt << "(assert (not (= " << lhs << " " << rhs << ")))\n"
+            << "(check-sat)\n(get-proof)\n";
+        std::string res = run_smt(smt.str());
+        chk(res.rfind("unsat\n", 0) == 0, ("Deep congruence expected unsat, got: " + res.substr(0, 64)).c_str());
+    }
+
+    // 2. Negative equality propagation + Lazy Explanation across plain, proof-check,
+    //    unsat-core-check, and check-sat-assuming modes.
+    {
+        const std::string base = R"(
+            (set-logic QF_UF)
+            (declare-sort U 0)
+            (declare-fun f (U) U)
+            (declare-fun g (U U) U)
+            (declare-const a U)(declare-const b U)(declare-const c U)
+            (declare-const d U)(declare-const e U)(declare-const h U)
+            (declare-const p Bool)(declare-const q Bool)
+            (assert (= (f a) (f b)))
+            (assert (or (not (= a b)) (= (g (f a) c) (g (f b) d))))
+            (assert (or p (= a b)))
+            (assert (or (not p) (= a b)))
+            (assert (= c e))
+            (assert (= d h))
+            (assert (not (= (g (f a) e) (g (f b) h))))
+            (assert (or q (= (g (f a) c) (g (f b) d))))
+            (assert (not q))
+            (check-sat)
+        )";
+        // Plain (exercises clause minimization with lazy explanations)
+        chk(run_smt(base) == "unsat\n", "Neg-prop plain expected unsat");
+        // Proof check mode
+        {
+            std::string smt = "(set-option :produce-proofs true)\n(set-option :proof-check-mode true)\n" + base + "(get-proof)\n";
+            std::string res = run_smt(smt);
+            chk(res.rfind("unsat\n", 0) == 0, "Neg-prop proof-check expected unsat");
+        }
+        // Unsat core check mode
+        {
+            std::string smt = R"(
+                (set-option :produce-unsat-cores true)
+                (set-option :unsat-core-check-mode true)
+                (set-logic QF_UF)
+                (declare-sort U 0)
+                (declare-fun f (U) U)
+                (declare-const a U)(declare-const b U)(declare-const c U)(declare-const d U)
+                (assert (! (= a b) :named c1))
+                (assert (! (= c d) :named c2))
+                (assert (! (not (= (f b) (f d))) :named c3))
+                (assert (! (or (= (f a) (f c)) (= b d)) :named c4))
+                (assert (! (not (= a c)) :named c5))
+                (check-sat)
+                (get-unsat-core)
+            )";
+            std::string res = run_smt(smt);
+            chk(res.rfind("unsat\n", 0) == 0, ("Neg-prop unsat-core got: " + res).c_str());
+        }
+        // Assumptions + lazy explanation
+        {
+            std::string smt = R"(
+                (set-option :produce-unsat-assumptions true)
+                (set-option :unsat-assumptions-check-mode true)
+                (set-logic QF_UF)
+                (declare-sort U 0)
+                (declare-fun f (U) U)
+                (declare-const a U)(declare-const b U)(declare-const c U)(declare-const d U)
+                (declare-const k1 Bool)(declare-const k2 Bool)(declare-const k3 Bool)(declare-const k4 Bool)
+                (assert (=> k1 (= a b)))
+                (assert (=> k2 (= c d)))
+                (assert (=> k3 (not (= (f b) (f d)))))
+                (assert (=> k4 (= (f a) (f c))))
+                (check-sat-assuming (k1 k2 k3 k4))
+                (get-unsat-assumptions)
+            )";
+            std::string res = run_smt(smt);
+            chk(res.rfind("unsat\n", 0) == 0, ("Assumptions lazy got: " + res).c_str());
+            chk(res.find("k1") != std::string::npos && res.find("k2") != std::string::npos &&
+                res.find("k3") != std::string::npos && res.find("k4") != std::string::npos,
+                ("Assumptions core incomplete: " + res).c_str());
+        }
+    }
+
+    // 3. Large first-class DistinctGroup (k = 100): SAT with model-check, UNSAT via congruence,
+    //    duplicate collision, and incremental push/pop across level-0 merges.
+    {
+        std::ostringstream smt;
+        smt << "(set-option :produce-models true)\n"
+            << "(set-option :model-check-mode true)\n"
+            << "(set-logic QF_UF)\n"
+            << "(declare-sort U 0)\n"
+            << "(declare-fun f (U) U)\n";
+        for (int i = 0; i < 100; ++i) smt << "(declare-const x" << i << " U)\n";
+        smt << "(assert (distinct";
+        for (int i = 0; i < 100; ++i) smt << " x" << i;
+        smt << "))\n"
+            << "(assert (= (f x0) (f x99)))\n"
+            << "(check-sat)\n"
+            // Push UNSAT branch via congruence + disjunction
+            << "(push 1)\n"
+            << "(declare-const y U)\n"
+            << "(assert (or (= x0 y) (= x1 x2)))\n"
+            << "(assert (or (= y x99) (= x3 x4)))\n"
+            << "(check-sat)\n"
+            << "(pop 1)\n"
+            // Back to SAT after pop
+            << "(check-sat)\n";
+        chk(run_smt(smt.str()) == "sat\nunsat\nsat\n", "Large DistinctGroup SAT/UNSAT/pop failed");
+    }
+
+    // 4. Incremental push/pop with pre-existing level-0 merge colliding with DistinctGroup
+    {
+        std::ostringstream smt;
+        smt << "(set-option :produce-models true)\n"
+            << "(set-option :model-check-mode true)\n"
+            << "(set-logic QF_UF)\n"
+            << "(declare-sort U 0)\n";
+        for (int i = 0; i < 12; ++i) smt << "(declare-const u" << i << " U)\n";
+        smt << "(assert (= u0 u1))\n"
+            << "(check-sat)\n"
+            << "(push 1)\n"
+            << "(assert (distinct u0 u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11))\n"
+            << "(check-sat)\n"
+            << "(pop 1)\n"
+            << "(check-sat)\n"
+            << "(push 1)\n"
+            << "(assert (distinct u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u2))\n"
+            << "(check-sat)\n"
+            << "(pop 1)\n"
+            << "(check-sat)\n";
+        chk(run_smt(smt.str()) == "sat\nunsat\nsat\nunsat\nsat\n",
+            "Incremental push/pop DistinctGroup failed");
+    }
+
+    // 5. Direct CClosure incremental FlatSigTable + mid-search app/eq + backtrack stress
+    {
+        Theory th(Logics::value_of("QF_UF"));
+        Sort* us = th.get_sort(th.declare_sort("U", 0), {}, {});
+        Sort* u1[1] = {us};
+        Sort* u2[2] = {us, us};
+        FunctionSymbol* f = th.declare_fun("f", u1, us);
+        FunctionSymbol* g = th.declare_fun("g", u2, us);
+        DefaultLogger log;
+        log.set_loglevel(LogProxy::LOGLEVEL_OFF);
+        DPLLEngine eng(th, log);
+        CClosure cc(eng);
+
+        std::vector<CCTerm*> xs;
+        for (int i = 0; i < 16; ++i) {
+            xs.push_back(cc.create_base_term(th.term(th.declare_fun("x" + std::to_string(i), {}, us))));
+        }
+        std::vector<CCAppTerm*> fs;
+        for (int i = 0; i < 16; ++i) {
+            Term* ft = th.term(f, xs[i]->flat_term());
+            fs.push_back(cc.create_app_term(ft, f, {xs[i]}));
+        }
+        CCAppTerm* g01 = cc.create_app_term(th.term(g, xs[0]->flat_term(), xs[1]->flat_term()), g, {xs[0], xs[1]});
+        CCAppTerm* g23 = cc.create_app_term(th.term(g, xs[2]->flat_term(), xs[3]->flat_term()), g, {xs[2], xs[3]});
+
+        CCEquality* e02 = cc.create_equality(xs[0], xs[2]);
+        CCEquality* e13 = cc.create_equality(xs[1], xs[3]);
+        CCEquality* e24 = cc.create_equality(xs[2], xs[4]);
+        CCEquality* eg = cc.create_equality(g01, g23);
+        CCEquality* ef04 = cc.create_equality(fs[0], fs[4]);
+
+        // Repeated merge + congruence + O(Δ) backtrack cycles
+        for (int round = 0; round < 5; ++round) {
+            chk(!cc.set_literal(e02->get_pos_lit()), "e02 conflict");
+            chk(!cc.set_literal(e13->get_pos_lit()), "e13 conflict");
+            chk(cc.are_equal(g01, g23), "g01 == g23 after e02 & e13");
+            chk(cc.are_equal(fs[0], fs[2]), "f(x0) == f(x2)");
+            chk(!cc.set_literal(e24->get_pos_lit()), "e24 conflict");
+            chk(cc.are_equal(fs[0], fs[4]), "f(x0) == f(x4)");
+            chk(cc.set_literal(ef04->get_neg_lit()) != nullptr, "ef04 neg should conflict");
+            cc.backtrack_literal(ef04->get_neg_lit());
+            cc.backtrack_literal(e24->get_pos_lit());
+            chk(!cc.are_equal(fs[0], fs[4]), "f(x0) != f(x4) after backtrack e24");
+            chk(cc.are_equal(g01, g23), "g01 == g23 still holds");
+            // Trigger mid-search app creation on round 2 to exercise fallback + recovery
+            if (round == 2) {
+                Term* g03t = th.term(g, xs[0]->flat_term(), xs[3]->flat_term());
+                CCAppTerm* g03 = cc.create_app_term(g03t, g, {xs[0], xs[3]});
+                chk(!cc.drain_merges(), "drain_merges after mid-search app");
+                chk(cc.are_equal(g03, g01), "mid-search app congruent immediately");
+            }
+            cc.backtrack_literal(e13->get_pos_lit());
+            cc.backtrack_literal(e02->get_pos_lit());
+            chk(!cc.are_equal(g01, g23), "g01 != g23 after full backtrack");
+            chk(!cc.are_equal(fs[0], fs[2]), "f(x0) != f(x2) after full backtrack");
+            (void)eg;
+        }
+    }
+
+    std::cout << "[PASS] test_uf_cclosure_optimizations\n";
+}
+
+
 int run_core_cc_quant_tests() {
     test_rational();
     test_linked_hash_map();
@@ -743,6 +977,7 @@ int run_core_cc_quant_tests() {
     test_cc_trigger_network();
     test_quant_enum_inst();
     test_pb_mus_and_on_clause();
+    test_uf_cclosure_optimizations();
     std::cout << "All core/cc/quant tests passed!\n";
     return 0;
 }

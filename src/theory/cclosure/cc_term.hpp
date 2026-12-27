@@ -16,15 +16,17 @@ class CCEquality;
 class CClosure;
 class LASharedTerm;
 
-// Explanation edge in the proof forest of congruence closure.
+// Explanation edge in the proof forest of congruence closure (trivially copyable POD).
+// External reasons (LinAr, Array, DT) are stored in CClosure's flat ext_reasons_arena_.
 struct CCProofEdge {
-    CCTerm* target = nullptr;          // next node toward root in proof tree
-    Literal reason_lit;                // direct equality literal (null if congruence or external lemma)
-    bool is_congruence = false;        // true if justified by congruence of two CCAppTerms
+    CCTerm* target = nullptr;     // next node toward root in proof tree
+    Literal reason_lit;           // direct equality literal (null if congruence or external lemma)
     CCTerm* cong_a = nullptr;
     CCTerm* cong_b = nullptr;
-    std::vector<Literal> ext_reasons;  // non-empty for external reasons (LinAr, Array, DT)
+    uint32_t ext_begin = 0;       // start offset in CClosure::ext_reasons_arena_
+    uint32_t ext_len = 0;         // count in CClosure::ext_reasons_arena_
     uint32_t decide_level = 0;
+    bool is_congruence = false;   // true if justified by congruence of two CCAppTerms
 };
 
 // Base node in the congruence closure graph (Nieuwenhuis-Oliveras proof-producing CC).
@@ -43,10 +45,7 @@ public:
     CCTerm* rep() const noexcept { return rep_; }
     void set_rep(CCTerm* r) noexcept { rep_ = r; }
 
-    CCTerm* next_member() const noexcept { return next_member_; }
-    uint32_t class_size() const noexcept { return class_size_; }
-
-    // Congruence closure members list (circularly linked list or singly linked head/tail)
+    // Congruence closure members & parent lists
     std::vector<CCAppTerm*> parents;   // parent applications containing this term (or in its class)
 
     // Proof forest parent (directed edge toward proof root)
@@ -61,8 +60,8 @@ public:
     CCTerm* affine_base = nullptr;
     Rational affine_offset = Rational::zero();
 
-    // Disequality table / merge tracking
-    std::vector<CCTerm*> members; // valid on representative only
+    // Equivalence class members (valid on representative only)
+    std::vector<CCTerm*> members;
 
     // For array/datatype/model
     Term* model_val = nullptr;
@@ -77,10 +76,7 @@ public:
     inline CCAppTerm* as_app() noexcept;
     inline const CCAppTerm* as_app() const noexcept;
 
-    uint32_t merge_time = 0;
     uint32_t mark = 0;
-    CCTerm* next_member_ = nullptr;
-    uint32_t class_size_ = 1;
     CCTerm* rep_;
 
 protected:
@@ -137,6 +133,12 @@ public:
 
     // Optional LinAr twin equality (for Nelson-Oppen equality propagation)
     DPLLAtom* la_eq = nullptr;
+
+    // Lazy negative propagation metadata (valid while neg lit is live on DPLL trail)
+    uint32_t prop_diseq_idx = UINT32_MAX;
+    bool prop_diseq_swapped = false;
+    CCTerm* prop_distinct_a = nullptr;
+    CCTerm* prop_distinct_b = nullptr;
 
 private:
     CCTerm* lhs_;

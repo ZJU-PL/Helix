@@ -636,6 +636,22 @@ void UserPropagatorTheory::backtrack_all() {
     if (scope_stack_.size() > solver_push_depth_) {
         pop_internal_frames(scope_stack_.size() - solver_push_depth_);
     }
+    // DPLLEngine::backtrack_all() unwinds ALL trail literals including level 0,
+    // and CClosure::backtrack_all() unwinds ALL merges and disequalities.
+    // Reset trail-derived notification caches so re-asserted level-0 facts re-notify.
+    fixed_reasons_.clear();
+    fixed_trail_.clear();
+    reported_eqs_.clear();
+    eq_trail_.clear();
+    reported_diseqs_.clear();
+    diseq_trail_.clear();
+    diseq_scan_pos_ = 0;
+    for (auto& sf : scope_stack_) {
+        sf.fixed_mark = 0;
+        sf.eq_mark = 0;
+        sf.diseq_mark = 0;
+        sf.diseq_scan_mark = 0;
+    }
     prop_queue_.clear();
     prop_reasons_.clear();
     pending_conflicts_.clear();

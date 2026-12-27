@@ -16,6 +16,7 @@ namespace helix {
 
 class Clause;
 class DPLLAtom;
+class ITheory;
 class ProofNode;
 class IAnnotation;
 
@@ -98,7 +99,8 @@ public:
     virtual std::string to_string() const;
 
     // DPLL state (owned/mutated by DPLLEngine), packed hot-first with zero internal padding.
-    Clause* explanation = nullptr;     // unit/reason clause (nullptr if decision)
+    Clause* explanation = nullptr;     // unit/reason clause (nullptr if decision or lazy theory prop)
+    ITheory* lazy_theory = nullptr;    // non-null if propagated lazily by a theory (explain on demand)
     double activity = 0.0;
     int32_t decide_level = -1;         // decision level when assigned
     int32_t stack_position = -1;       // index on trail

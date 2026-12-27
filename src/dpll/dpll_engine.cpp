@@ -184,6 +184,7 @@ void DPLLEngine::add_atom(DPLLAtom* atom) {
     atom->decide_level = -1;
     atom->stack_position = -1;
     atom->explanation = nullptr;
+    atom->lazy_theory = nullptr;
     atoms_.push_back(atom);
     bin_watches_.emplace_back();
     bin_watches_.emplace_back();
@@ -730,14 +731,37 @@ void DPLLEngine::pop(uint32_t levels) {
     }
 }
 
-void DPLLEngine::assign_undecided_unchecked(Literal lit, DPLLAtom* a, Clause* reason) noexcept {
+Clause* DPLLEngine::resolve_explanation(DPLLAtom* a) {
+    if (a->explanation) return a->explanation;
+    if (!a->lazy_theory) return nullptr;
+    ITheory* th = a->lazy_theory;
+    a->lazy_theory = nullptr;
+    const Literal prop(a, a->decide_status < 0);
+    Clause* unit = th->get_unit_clause(prop);
+    if (unit) {
+        Literal* const ulits = unit->data();
+        const size_t usz = unit->size();
+        for (size_t k = 0; k < usz; ++k) {
+            if (ulits[k] == prop) {
+                if (k != 0) std::swap(ulits[0], ulits[k]);
+                break;
+            }
+        }
+        a->explanation = unit;
+    }
+    return a->explanation;
+}
+
+void DPLLEngine::assign_undecided_unchecked(Literal lit, DPLLAtom* a, Clause* reason,
+                                            ITheory* lazy_th) noexcept {
     const bool neg = (lit.raw() & 1ULL) != 0;
     a->decide_status = neg ? int8_t{-1} : int8_t{1};
     a->decide_level = decide_level_;
     a->stack_position = static_cast<int32_t>(trail_.size());
     a->explanation = reason;
+    a->lazy_theory = lazy_th;
     a->preferred_sign = neg;
-    if (!reason) a->has_saved_phase = true;
+    if (!reason && !lazy_th) a->has_saved_phase = true;
     trail_.push_back(lit);
     ++num_propagations_;
     if (decide_level_ <= base_level_) {
@@ -745,7 +769,7 @@ void DPLLEngine::assign_undecided_unchecked(Literal lit, DPLLAtom* a, Clause* re
     }
 }
 
-bool DPLLEngine::set_literal_internal(Literal lit, Clause* reason) {
+bool DPLLEngine::set_literal_internal(Literal lit, Clause* reason, ITheory* lazy_th) {
     DPLLAtom* a = lit.get_atom();
     if (a->decide_status != 0) {
         if (a->is_true(lit)) return true;
@@ -761,7 +785,7 @@ bool DPLLEngine::set_literal_internal(Literal lit, Clause* reason) {
         }
         return false;
     }
-    assign_undecided_unchecked(lit, a, reason);
+    assign_undecided_unchecked(lit, a, reason, lazy_th);
     return true;
 }
 
@@ -788,6 +812,7 @@ void DPLLEngine::backtrack_one_literal() {
     a->decide_level = -1;
     a->stack_position = -1;
     a->explanation = nullptr;
+    a->lazy_theory = nullptr;
     atom_queue_.add(a->index_in_engine, a->activity);
 }
 
@@ -805,6 +830,7 @@ void DPLLEngine::backtrack_to(int target_level) {
                 a->decide_level = -1;
                 a->stack_position = -1;
                 a->explanation = nullptr;
+                a->lazy_theory = nullptr;
                 atom_queue_.add(a->index_in_engine, a->activity);
             }
             if (trail_.size() < theory_prop_head_) theory_prop_head_ = trail_.size();
@@ -1016,6 +1042,12 @@ Clause* DPLLEngine::query_theories_for_propagations() {
                 if (prop.is_null()) break;
                 if (prop.get_atom()->index_in_engine < 0) [[unlikely]] add_atom(prop.get_atom());
                 if (is_true(prop)) continue;
+                if (th->supports_lazy_explanation() && th->is_lazy_propagation(prop) && !is_false(prop)) {
+                    ++num_theory_props_;
+                    set_literal_internal(prop, nullptr, th);
+                    any = true;
+                    return nullptr; // re-run BCP immediately on the newly propagated literal
+                }
                 Clause* unit = th->get_unit_clause(prop);
                 if (!unit) continue;
                 ++num_theory_props_;
@@ -1191,7 +1223,7 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
             int max_l0_pos = -1;
             for (Literal l : conflict->literals()) {
                 DPLLAtom* a = l.get_atom();
-                if (a->mark != m && a->explanation) {
+                if (a->mark != m && has_explanation(a)) {
                     a->mark = m;
                     if (a->stack_position > max_l0_pos) max_l0_pos = a->stack_position;
                 }
@@ -1200,13 +1232,15 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
             for (int i = max_l0_pos; i >= 0; --i) {
                 const Literal tlit = trail_[static_cast<size_t>(i)];
                 DPLLAtom* a = tlit.get_atom();
-                if (a->mark == m && a->explanation) {
-                    record_clause_la(a->explanation);
-                    if (produce_proofs_) steps_buf_.push_back({tlit, a->explanation});
-                    if (produce_unsat_cores_) acc_core_ids(core_ids_of(a->explanation));
-                    for (Literal rl : a->explanation->literals()) {
+                if (a->mark == m && has_explanation(a)) {
+                    Clause* exp = resolve_explanation(a);
+                    if (!exp) continue;
+                    record_clause_la(exp);
+                    if (produce_proofs_) steps_buf_.push_back({tlit, exp});
+                    if (produce_unsat_cores_) acc_core_ids(core_ids_of(exp));
+                    for (Literal rl : exp->literals()) {
                         DPLLAtom* ra = rl.get_atom();
-                        if (ra != a && ra->mark != m && ra->explanation) {
+                        if (ra != a && ra->mark != m && has_explanation(ra)) {
                             ra->mark = m;
                         }
                     }
@@ -1257,7 +1291,7 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
                 int max_l0_pos = -1;
                 for (Literal l : conflict->literals()) {
                     DPLLAtom* a = l.get_atom();
-                    if (a->explanation) {
+                    if (has_explanation(a)) {
                         a->mark = m0;
                         if (a->stack_position > max_l0_pos) max_l0_pos = a->stack_position;
                     }
@@ -1265,13 +1299,15 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
                 for (int i = max_l0_pos; i >= 0; --i) {
                     const Literal tlit = trail_[static_cast<size_t>(i)];
                     DPLLAtom* a = tlit.get_atom();
-                    if (a->mark == m0 && a->explanation) {
-                        record_clause_la(a->explanation);
-                        if (produce_proofs_) steps_buf_.push_back({tlit, a->explanation});
-                        if (produce_unsat_cores_) acc_core_ids(core_ids_of(a->explanation));
-                        for (Literal rl : a->explanation->literals()) {
+                    if (a->mark == m0 && has_explanation(a)) {
+                        Clause* exp = resolve_explanation(a);
+                        if (!exp) continue;
+                        record_clause_la(exp);
+                        if (produce_proofs_) steps_buf_.push_back({tlit, exp});
+                        if (produce_unsat_cores_) acc_core_ids(core_ids_of(exp));
+                        for (Literal rl : exp->literals()) {
                             DPLLAtom* ra = rl.get_atom();
-                            if (ra != a && ra->explanation) {
+                            if (ra != a && has_explanation(ra)) {
                                 ra->mark = m0;
                             }
                         }
@@ -1312,7 +1348,7 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
                 bump_atom_activity(a);
                 const int lv = a->decide_level;
                 if (lv == 0) {
-                    if ((produce_proofs_ || produce_unsat_cores_) && a->explanation) {
+                    if ((produce_proofs_ || produce_unsat_cores_) && has_explanation(a)) {
                         if (a->stack_position > max_l0_pos) max_l0_pos = a->stack_position;
                     }
                 } else if (lv == max_level) {
@@ -1340,7 +1376,7 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
             learnt_buf_[0] = pivot.negate();
             break;
         }
-        current = pa->explanation;
+        current = resolve_explanation(pa);
         if (!current) {
             learnt_buf_[0] = pivot.negate();
             break;
@@ -1376,8 +1412,8 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
                 const Literal tlit = trail_[i - 1];
                 DPLLAtom* ta = tlit.get_atom();
                 if (ta->mark == m_ua && ta->decide_level > 0 && ta->decide_level <= base_level_) {
-                    if (ta->explanation) {
-                        for (Literal rl : ta->explanation->literals()) {
+                    if (Clause* exp = resolve_explanation(ta)) {
+                        for (Literal rl : exp->literals()) {
                             DPLLAtom* ra = rl.get_atom();
                             if (ra != ta && ra->decide_level > 0 && ra->decide_level <= base_level_) {
                                 ra->mark = m_ua;
@@ -1409,10 +1445,10 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
                 const Literal tlit = trail_[i - 1];
                 DPLLAtom* a = tlit.get_atom();
                 if (a->mark != m) continue;
-                if (a->explanation) {
-                    if (produce_proofs_) steps_buf_.push_back({tlit, a->explanation});
-                    if (produce_unsat_cores_) acc_core_ids(core_ids_of(a->explanation));
-                    for (Literal rl : a->explanation->literals()) {
+                if (Clause* exp = resolve_explanation(a)) {
+                    if (produce_proofs_) steps_buf_.push_back({tlit, exp});
+                    if (produce_unsat_cores_) acc_core_ids(core_ids_of(exp));
+                    for (Literal rl : exp->literals()) {
                         if (rl.get_atom() != a && rl.get_atom()->mark != m) {
                             rl.get_atom()->mark = m;
                         }
@@ -1447,12 +1483,14 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
         for (int i = max_l0_pos; i >= 0; --i) {
             const Literal tlit = trail_[static_cast<size_t>(i)];
             DPLLAtom* a = tlit.get_atom();
-            if (a->mark == m && a->decide_level == 0 && a->explanation) {
-                if (produce_proofs_) steps_buf_.push_back({tlit, a->explanation});
-                if (produce_unsat_cores_) acc_core_ids(core_ids_of(a->explanation));
-                for (Literal rl : a->explanation->literals()) {
+            if (a->mark == m && a->decide_level == 0 && has_explanation(a)) {
+                Clause* exp = resolve_explanation(a);
+                if (!exp) continue;
+                if (produce_proofs_) steps_buf_.push_back({tlit, exp});
+                if (produce_unsat_cores_) acc_core_ids(core_ids_of(exp));
+                for (Literal rl : exp->literals()) {
                     DPLLAtom* ra = rl.get_atom();
-                    if (ra != a && ra->mark != m && ra->decide_level == 0 && ra->explanation) {
+                    if (ra != a && ra->mark != m && ra->decide_level == 0 && has_explanation(ra)) {
                         ra->mark = m;
                     }
                 }
@@ -1494,7 +1532,7 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
         auto is_redundant = [&](DPLLAtom* root) -> bool {
             const uint32_t rs = get_state(root->index_in_engine);
             if (rs != 0u) return rs == kRedundant;
-            if (!root->explanation || root->decide_level == 0) {
+            if (!has_explanation(root) || root->decide_level == 0) {
                 set_state(root->index_in_engine, kKept);
                 return false;
             }
@@ -1504,7 +1542,11 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
             min_dfs_buf_.push_back({root, 0, 0});
             while (!min_dfs_buf_.empty()) {
                 MinFrame& cur = min_dfs_buf_.back();
-                Clause* const reason = cur.atom->explanation;
+                Clause* const reason = resolve_explanation(cur.atom);
+                if (!reason) {
+                    fail_stack();
+                    return false;
+                }
                 const Literal* const rlits = reason->data();
                 const size_t rsz = reason->size();
                 if (cur.next_idx >= rsz) {
@@ -1527,7 +1569,7 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
                 DPLLAtom* const ra = rlits[cur.next_idx++].get_atom();
                 if (ra == cur.atom) continue;
                 if (ra->decide_level == 0) {
-                    if (produce_unsat_cores_ && ra->explanation && ra->mark != m) {
+                    if (produce_unsat_cores_ && has_explanation(ra) && ra->mark != m) {
                         min_local_l0_buf_.push_back(ra);
                     }
                     continue;
@@ -1540,7 +1582,7 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
                     fail_stack();
                     return false;
                 }
-                if (!ra->explanation) {
+                if (!has_explanation(ra)) {
                     set_state(ra->index_in_engine, kKept);
                     fail_stack();
                     return false;
@@ -1556,7 +1598,7 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
         for (size_t i = 1; i < lsz; ++i) {
             DPLLAtom* const la = learnt_buf_[i].get_atom();
             bool drop = false;
-            if (la->explanation && la->decide_level > 0) {
+            if (has_explanation(la) && la->decide_level > 0) {
                 drop = is_redundant(la);
             }
             if (!drop) {
@@ -1571,7 +1613,7 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
                     const uint32_t m_l0 = next_mark();
                     int min_max_l0_pos = -1;
                     for (DPLLAtom* la0 : min_extra_l0_buf_) {
-                        if (la0->explanation) {
+                        if (has_explanation(la0)) {
                             la0->mark = m_l0;
                             if (la0->stack_position > min_max_l0_pos) {
                                 min_max_l0_pos = la0->stack_position;
@@ -1580,11 +1622,13 @@ Clause* DPLLEngine::analyze_conflict(Clause* conflict, int& out_bt_level) {
                     }
                     for (int i = min_max_l0_pos; i >= 0; --i) {
                         DPLLAtom* a = trail_[static_cast<size_t>(i)].get_atom();
-                        if (a->mark == m_l0 && a->decide_level == 0 && a->explanation) {
-                            acc_core_ids(core_ids_of(a->explanation));
-                            for (Literal rl : a->explanation->literals()) {
+                        if (a->mark == m_l0 && a->decide_level == 0 && has_explanation(a)) {
+                            Clause* exp = resolve_explanation(a);
+                            if (!exp) continue;
+                            acc_core_ids(core_ids_of(exp));
+                            for (Literal rl : exp->literals()) {
                                 DPLLAtom* ra = rl.get_atom();
-                                if (ra != a && ra->mark != m_l0 && ra->decide_level == 0 && ra->explanation) {
+                                if (ra != a && ra->mark != m_l0 && ra->decide_level == 0 && has_explanation(ra)) {
                                     ra->mark = m_l0;
                                 }
                             }
@@ -1770,7 +1814,7 @@ bool DPLLEngine::apply_assumptions() {
         if (is_false(assump)) {
             // Assumption conflicts with level-0 assignment or earlier assumption!
             DPLLAtom* a = assump.get_atom();
-            Clause* reason = a->explanation;
+            Clause* reason = resolve_explanation(a);
             if (produce_proofs_ || produce_unsat_cores_ || record_la_annots_) {
                 steps_buf_.clear();
                 if (produce_unsat_cores_) reset_core_acc();
@@ -1799,11 +1843,11 @@ bool DPLLEngine::apply_assumptions() {
                     const Literal tlit = trail_[static_cast<size_t>(i)];
                     DPLLAtom* ta = tlit.get_atom();
                     if (ta->mark != m) continue;
-                    if (ta->explanation) {
-                        record_clause_la(ta->explanation);
-                        if (produce_proofs_) steps_buf_.push_back({tlit, ta->explanation});
-                        if (produce_unsat_cores_) acc_core_ids(core_ids_of(ta->explanation));
-                        for (Literal rl : ta->explanation->literals()) {
+                    if (Clause* exp = resolve_explanation(ta)) {
+                        record_clause_la(exp);
+                        if (produce_proofs_) steps_buf_.push_back({tlit, exp});
+                        if (produce_unsat_cores_) acc_core_ids(core_ids_of(exp));
+                        for (Literal rl : exp->literals()) {
                             if (rl.get_atom() != ta) {
                                 rl.get_atom()->mark = m;
                             }
@@ -1851,8 +1895,8 @@ bool DPLLEngine::apply_assumptions() {
                         const Literal tlit = trail_[static_cast<size_t>(i)];
                         DPLLAtom* ta = tlit.get_atom();
                         if (ta->mark == m_ua && ta->decide_level > 0) {
-                            if (ta->explanation) {
-                                for (Literal rl : ta->explanation->literals()) {
+                            if (Clause* exp = resolve_explanation(ta)) {
+                                for (Literal rl : exp->literals()) {
                                     DPLLAtom* ra = rl.get_atom();
                                     if (ra != ta && ra->decide_level > 0) {
                                         ra->mark = m_ua;
@@ -2143,6 +2187,17 @@ bool DPLLEngine::solve() {
         for (ITheory* th : theories_) {
             Literal p = th->get_propagated_literal();
             if (!p.is_null()) {
+                if (p.get_atom()->index_in_engine < 0) [[unlikely]] add_atom(p.get_atom());
+                if (is_true(p)) {
+                    more = true;
+                    break;
+                }
+                if (th->supports_lazy_explanation() && th->is_lazy_propagation(p) && !is_false(p)) {
+                    ++num_theory_props_;
+                    set_literal_internal(p, nullptr, th);
+                    more = true;
+                    break;
+                }
                 Clause* u = th->get_unit_clause(p);
                 if (u) {
                     if (is_false(p)) {

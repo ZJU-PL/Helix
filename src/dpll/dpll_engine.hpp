@@ -187,8 +187,14 @@ private:
     bool dedup_and_register_lits(std::vector<Literal>& lits);
     Clause* add_formula_clause_deduped(std::span<const Literal> lits, const ProofNode* proof);
 
-    void assign_undecided_unchecked(Literal lit, DPLLAtom* atom, Clause* reason) noexcept;
-    bool set_literal_internal(Literal lit, Clause* reason);
+    static bool has_explanation(const DPLLAtom* a) noexcept {
+        return a->explanation != nullptr || a->lazy_theory != nullptr;
+    }
+    Clause* resolve_explanation(DPLLAtom* a);
+
+    void assign_undecided_unchecked(Literal lit, DPLLAtom* atom, Clause* reason,
+                                    ITheory* lazy_th = nullptr) noexcept;
+    bool set_literal_internal(Literal lit, Clause* reason, ITheory* lazy_th = nullptr);
     Clause* propagate_all();
     Clause* propagate_unit_watches(Literal false_lit);
     Clause* query_theories_for_propagations();
