@@ -960,6 +960,93 @@ void test_user_propagator() {
     std::cout << "[PASS] test_user_propagator\n";
 }
 
+void test_model_diagnostics_api() {
+    // 1. block_model + block_model_values enumeration
+    {
+        helix::context c;
+        helix::solver s(c, "QF_LIA");
+        helix::expr x = c.int_const("x");
+        s.add(x == 1 || x == 2 || x == 3);
+        int cnt = 0;
+        std::unordered_set<int> seen;
+        while (s.check() == helix::sat) {
+            int v = s.get_model().eval(x, true).get_numeral_int();
+            check(seen.insert(v).second, "block_model produced distinct value");
+            ++cnt;
+            if (cnt == 1) s.block_model(HELIX_BLOCK_MODELS_LITERALS);
+            else if (cnt == 2) {
+                helix::expr_vector tv(c);
+                tv.push_back(x + 10);
+                s.block_model_values(tv);
+            } else {
+                s.block_model(HELIX_BLOCK_MODELS_VALUES);
+            }
+        }
+        check(cnt == 3, "block_model enumerated all 3 solutions");
+    }
+
+    // 2. model_core_string (simple vs non-implied)
+    {
+        helix::context c;
+        helix::solver s(c, "QF_LIA");
+        helix::expr x = c.int_const("mc_x");
+        helix::expr y = c.int_const("mc_y");
+        helix::expr z = c.int_const("mc_z");
+        helix::expr unused = c.int_const("mc_unused");
+        s.add(x == y && y == z);
+        check(s.check() == helix::sat, "model core sat");
+        std::string simple_mc = s.model_core_string(HELIX_MODEL_CORES_SIMPLE);
+        std::string ni_mc = s.model_core_string(HELIX_MODEL_CORES_NON_IMPLIED);
+        check(simple_mc.find("mc_unused") == std::string::npos, "simple model core drops unused");
+        auto count_df = [](const std::string& str) {
+            size_t n = 0, pos = 0;
+            while ((pos = str.find("(define-fun ", pos)) != std::string::npos) { ++n; pos += 12; }
+            return n;
+        };
+        check(count_df(simple_mc) == 3, "simple model core keeps 3 eq vars");
+        check(count_df(ni_mc) == 1, "non-implied model core reduces 3 eq vars to 1");
+    }
+
+    // 3. timeout_core (SAT + follow-up get_model, UNSAT minimal core, and real timeout)
+    {
+        helix::context c;
+        helix::solver s(c, "QF_LIA");
+        helix::expr a = c.int_const("tc_a");
+        helix::expr b = c.int_const("tc_b");
+        s.add(a > 0);
+        s.add(b < 10);
+        helix::expr_vector core(c);
+        check(s.timeout_core(core) == helix::sat, "timeout_core sat");
+        check(core.empty(), "timeout_core sat core empty");
+        check(s.get_model().eval(a, true).get_numeral_int() > 0, "timeout_core sat model valid");
+
+        // Now with contradictory assumption
+        helix::expr_vector assumps(c);
+        assumps.push_back(b > 0);
+        assumps.push_back(a < 0);
+        check(s.timeout_core(assumps, core) == helix::unsat, "timeout_core assuming unsat");
+        check(core.size() == 1, "timeout_core assuming isolates single contradictory assumption");
+    }
+
+    {
+        helix::context c;
+        helix::solver s(c, "QF_NIA");
+        helix::params p(c);
+        p.set("timeout_core_timeout", static_cast<unsigned>(120));
+        s.set(p);
+        helix::expr a = c.int_const("to_a");
+        helix::expr p1 = c.int_const("to_p");
+        helix::expr q1 = c.int_const("to_q");
+        s.add(a > 0);
+        s.add(p1 > 1 && q1 > 1 && p1 * q1 == 1000000007);
+        helix::expr_vector core(c);
+        check(s.timeout_core(core) == helix::unknown, "timeout_core hard NIA unknown");
+        check(core.size() == 1, "timeout_core isolates only hard NIA assertion");
+    }
+
+    std::cout << "[PASS] test_model_diagnostics_api\n";
+}
+
 } // namespace
 
 int run_cpp_api_advanced_tests() {
@@ -972,6 +1059,7 @@ int run_cpp_api_advanced_tests() {
     test_concurrent_context_interrupt_stress();
     test_randomized_advanced_fuzz();
     test_user_propagator();
+    test_model_diagnostics_api();
     std::cout << "All advanced C++20 API tests passed!\n";
     return 0;
 }

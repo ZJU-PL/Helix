@@ -142,6 +142,11 @@ public:
     bool is_verified_true(Term* term);
     std::vector<std::pair<std::string, bool>> get_assignment() override;
     std::string get_model_string() override;
+    std::string get_model_core_string(ModelCoresMode mode_override = ModelCoresMode::NONE) override;
+    void block_model(BlockModelsMode mode) override;
+    void block_model_values(std::span<Term* const> terms) override;
+    TimeoutCoreResult get_timeout_core(std::span<Term* const> assumptions = {}) override;
+    void clone_declarations_to(HelixSolver& checker);
     std::vector<ModelBuilder::FuncInterpData> get_model_func_interps();
     std::vector<std::pair<Sort*, std::vector<Term*>>> get_model_sort_universes();
     std::vector<ModelBuilder::DivZeroEntry> get_model_div_zero_interps();
@@ -187,6 +192,7 @@ public:
         timeout_.set_external_flags(cancel_flag, timeout_flag);
     }
     void request_cancel() noexcept { timeout_.request_cancel(); }
+    bool is_cancelled() const noexcept { return timeout_.is_cancelled(); }
     uint32_t stack_level() const override { return stack_level_; }
 
 private:
@@ -251,7 +257,6 @@ private:
     void replay_bv_deferred_to_clausifier();
     void replay_chc_deferred_to_clausifier();
     void flush_core_deferred(bool apply_preproc);
-    void clone_declarations_to(HelixSolver& checker);
     bool verify_interpolants(std::span<Term* const> partition,
                              std::span<const int> start_of_subtree,
                              std::span<Term* const> unpartitioned,
@@ -290,6 +295,7 @@ private:
     std::unique_ptr<opt::OptContext> opt_ctx_;
     std::unique_ptr<chc::ChcSolver> chc_solver_;
     std::unique_ptr<ModelBuilder> model_;
+    std::unique_ptr<HelixSolver> timeout_core_model_solver_;
     OnClauseCallback on_clause_cb_;
 
     bool bv_deferred_ = false;
@@ -318,6 +324,7 @@ private:
     bool last_was_chc_query_ = false;
     bool record_farkas_ = false;
     bool model_valid_ = false;
+    bool model_available_ = false;
     LBool last_result_ = LBool::UNKNOWN;
     ReasonUnknown reason_unknown_ = ReasonUnknown::NONE;
     uint32_t stack_level_ = 0;

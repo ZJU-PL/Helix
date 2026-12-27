@@ -1115,5 +1115,64 @@ class TestUserPropagator(unittest.TestCase):
         self.assertEqual(si.model().eval(ix, True).as_long(), 3)
 
 
+class TestModelDiagnostics(unittest.TestCase):
+    def test_block_model_and_values(self):
+        c = hx.Context()
+        s = hx.SolverFor("QF_LIA", ctx=c)
+        x = hx.Int("bm_x", ctx=c)
+        s.add(hx.Or(x == 10, x == 20, x == 30))
+        seen = set()
+        modes = ["literals", "values", "expr"]
+        idx = 0
+        while s.check() == hx.sat:
+            v = s.model().eval(x, True).as_long()
+            self.assertNotIn(v, seen)
+            seen.add(v)
+            m = modes[idx] if idx < len(modes) else "values"
+            idx += 1
+            if m == "expr":
+                s.block_model_values([x + 1])
+            else:
+                s.block_model(m)
+        self.assertEqual(seen, {10, 20, 30})
+
+    def test_model_core_simple_and_non_implied(self):
+        c = hx.Context()
+        s = hx.SolverFor("QF_LIA", ctx=c)
+        x, y, z, unused = hx.Ints("pmc_x pmc_y pmc_z pmc_unused", ctx=c)
+        s.add(x == y, y == z)
+        self.assertEqual(s.check(), hx.sat)
+        s_mc = s.model_core_string("simple")
+        ni_mc = s.model_core_string("non-implied")
+        self.assertNotIn("pmc_unused", s_mc)
+        self.assertEqual(s_mc.count("(define-fun "), 3)
+        self.assertEqual(ni_mc.count("(define-fun "), 1)
+
+    def test_timeout_core_sat_unsat_and_timeout(self):
+        c = hx.Context()
+        s = hx.SolverFor("QF_LIA", ctx=c)
+        a, b = hx.Ints("ptc_a ptc_b", ctx=c)
+        s.add(a > 0, b < 5)
+        st, core = s.timeout_core()
+        self.assertEqual(st, hx.sat)
+        self.assertEqual(len(core), 0)
+        self.assertGreater(s.model().eval(a, True).as_long(), 0)
+
+        st2, core2 = s.timeout_core(b > 0, a < 0)
+        self.assertEqual(st2, hx.unsat)
+        self.assertEqual(len(core2), 1)
+
+        c2 = hx.Context()
+        s2 = hx.SolverFor("QF_NIA", ctx=c2)
+        s2.set(timeout_core_timeout=120)
+        ea = hx.Int("pto_a", ctx=c2)
+        p, q = hx.Ints("pto_p pto_q", ctx=c2)
+        s2.add(ea > 0)
+        s2.add(hx.And(p > 1, q > 1, p * q == 1000000007))
+        st3, core3 = s2.timeout_core()
+        self.assertEqual(st3, hx.unknown)
+        self.assertEqual(len(core3), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

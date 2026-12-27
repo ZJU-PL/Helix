@@ -1686,6 +1686,77 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& filename) {
                     out_stream() << script_.get_model_string() << "\n";
                     out_stream().flush();
                 }
+            } else if (c == "get-model-core") {
+                ModelCoresMode mode_override = ModelCoresMode::NONE;
+                if (lex.peek().kind == TokKind::Keyword) {
+                    std::string kw = lex.next().text;
+                    if (kw == ":simple") mode_override = ModelCoresMode::SIMPLE;
+                    else if (kw == ":non-implied") mode_override = ModelCoresMode::NON_IMPLIED;
+                    else throw SMTLIBException("Invalid get-model-core mode: " + kw);
+                }
+                expect(lex, TokKind::RParen, "')'");
+                if (!ignore_check_) {
+                    out_stream() << script_.get_model_core_string(mode_override) << "\n";
+                    out_stream().flush();
+                }
+            } else if (c == "block-model") {
+                const Token& mtok = lex.next();
+                if (mtok.kind != TokKind::Keyword) {
+                    throw SMTLIBException("Expected :literals or :values in block-model at line " +
+                                          std::to_string(mtok.line));
+                }
+                BlockModelsMode bmode;
+                if (mtok.text == ":literals") bmode = BlockModelsMode::LITERALS;
+                else if (mtok.text == ":values") bmode = BlockModelsMode::VALUES;
+                else throw SMTLIBException("Invalid block-model mode: " + mtok.text +
+                                           " (expected :literals or :values)");
+                expect(lex, TokKind::RParen, "')'");
+                if (!ignore_check_) {
+                    script_.block_model(bmode);
+                    print_success();
+                }
+            } else if (c == "block-model-values") {
+                expect(lex, TokKind::LParen, "'('");
+                std::vector<Term*> ts;
+                while (lex.peek().kind != TokKind::RParen) {
+                    ts.push_back(parse_term(lex));
+                }
+                expect(lex, TokKind::RParen, "')'");
+                expect(lex, TokKind::RParen, "')'");
+                if (!ignore_check_) {
+                    script_.block_model_values(ts);
+                    print_success();
+                }
+            } else if (c == "get-timeout-core" || c == "get-timeout-core-assuming") {
+                std::vector<Term*> assumps;
+                if (c == "get-timeout-core-assuming") {
+                    expect(lex, TokKind::LParen, "'('");
+                    while (lex.peek().kind != TokKind::RParen) {
+                        assumps.push_back(parse_term(lex));
+                    }
+                    expect(lex, TokKind::RParen, "')'");
+                }
+                expect(lex, TokKind::RParen, "')'");
+                if (!ignore_check_) {
+                    TimeoutCoreResult tc = script_.get_timeout_core(assumps);
+                    out_stream() << lbool_to_string(tc.status) << "\n";
+                    if (tc.status == LBool::UNSAT ||
+                        (tc.status == LBool::UNKNOWN && tc.reason == ReasonUnknown::TIMEOUT)) {
+                        out_stream() << "(\n";
+                        const bool print_full = options_.print_cores_full();
+                        for (size_t i = 0; i < tc.core.size(); ++i) {
+                            if (!print_full && i < tc.core_names.size() && !tc.core_names[i].empty()) {
+                                out_stream() << print_term::quote_identifier(tc.core_names[i]) << "\n";
+                            } else {
+                                Term* item = tc.core[i];
+                                while (item && item->is_annotated()) item = item->as_annot()->subterm();
+                                out_stream() << print_term::format_term(item ? item : tc.core[i], false) << "\n";
+                            }
+                        }
+                        out_stream() << ")\n";
+                    }
+                    out_stream().flush();
+                }
             } else if (c == "get-interpolants") {
                 std::vector<Term*> partition;
                 std::vector<int> start_of_subtree;

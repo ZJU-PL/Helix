@@ -42,6 +42,10 @@ void OptionMap::init_defaults() {
     produce_unsat_cores_ = false;
     produce_unsat_assumptions_ = false;
     models_partial_ = false;
+    model_cores_mode_ = ModelCoresMode::NONE;
+    model_cores_ = "none";
+    timeout_core_timeout_ms_ = 1000;
+    print_cores_full_ = false;
     model_check_mode_ = false;
     proof_check_mode_ = false;
     interpolant_check_mode_ = false;
@@ -167,6 +171,9 @@ bool OptionMap::has_option(std::string_view key) const {
            key == smtlib::INTERACTIVE_MODE ||
            key == smtlib::PRODUCE_MODELS ||
            key == smtlib::MODELS_PARTIAL ||
+           key == smtlib::MODEL_CORES ||
+           key == smtlib::TIMEOUT_CORE_TIMEOUT ||
+           key == smtlib::PRINT_CORES_FULL ||
            key == smtlib::MODEL_CHECK_MODE ||
            key == smtlib::PRODUCE_ASSIGNMENTS ||
            key == smtlib::PRODUCE_PROOFS ||
@@ -270,6 +277,7 @@ bool OptionMap::has_option(std::string_view key) const {
 
 void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
     if (key == smtlib::VERBOSITY || key == smtlib::TIMEOUT ||
+        key == smtlib::TIMEOUT_CORE_TIMEOUT ||
         key == smtlib::REPRODUCIBLE_RESOURCE_LIMIT || key == smtlib::RANDOM_SEED ||
         key == ":mcsat-na-bound-min" || key == ":mcsat-na-bound-max" ||
         key == ":opt.optsmt_bisect_rounds" ||
@@ -284,6 +292,7 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
     } else if (key == smtlib::REGULAR_OUTPUT_CHANNEL || key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL ||
                key == smtlib::PROOF_TRANSFORMATION || key == smtlib::PROOF_LEVEL ||
                key == smtlib::CHECK_TYPE || key == smtlib::SIMPLIFY_CHECK_TYPE ||
+               key == smtlib::MODEL_CORES ||
                key == smtlib::INSTANTIATION_METHOD || key == ":sat-solver" ||
                key == ":sat-profile" ||
                key == ":proof-format" ||
@@ -339,6 +348,21 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     if (key == smtlib::PRODUCE_ASSERTIONS || key == smtlib::INTERACTIVE_MODE) { produce_assertions_ = as_bool(); return; }
     if (key == smtlib::PRODUCE_MODELS) { produce_models_ = as_bool(); return; }
     if (key == smtlib::MODELS_PARTIAL) { models_partial_ = as_bool(); return; }
+    if (key == smtlib::MODEL_CORES) {
+        std::string l = to_lower_copy(as_str());
+        if (l == "none") { model_cores_mode_ = ModelCoresMode::NONE; model_cores_ = "none"; }
+        else if (l == "simple") { model_cores_mode_ = ModelCoresMode::SIMPLE; model_cores_ = "simple"; }
+        else if (l == "non-implied") { model_cores_mode_ = ModelCoresMode::NON_IMPLIED; model_cores_ = "non-implied"; }
+        else throw SMTLIBException("Invalid :model-cores mode: " + l + " (expected none, simple, or non-implied)");
+        return;
+    }
+    if (key == smtlib::TIMEOUT_CORE_TIMEOUT) {
+        int64_t v = as_i64();
+        if (v < 0) throw SMTLIBException("Invalid :timeout-core-timeout: must be non-negative");
+        timeout_core_timeout_ms_ = v;
+        return;
+    }
+    if (key == smtlib::PRINT_CORES_FULL) { print_cores_full_ = as_bool(); return; }
     if (key == smtlib::MODEL_CHECK_MODE) { model_check_mode_ = as_bool(); return; }
     if (key == smtlib::PRODUCE_ASSIGNMENTS) { produce_assignments_ = as_bool(); return; }
     if (key == smtlib::PRODUCE_PROOFS) { produce_proofs_ = as_bool(); return; }
@@ -627,6 +651,9 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == smtlib::PRODUCE_ASSERTIONS || key == smtlib::INTERACTIVE_MODE) return produce_assertions_;
     if (key == smtlib::PRODUCE_MODELS) return produce_models_;
     if (key == smtlib::MODELS_PARTIAL) return models_partial_;
+    if (key == smtlib::MODEL_CORES) return model_cores_;
+    if (key == smtlib::TIMEOUT_CORE_TIMEOUT) return timeout_core_timeout_ms_;
+    if (key == smtlib::PRINT_CORES_FULL) return print_cores_full_;
     if (key == smtlib::MODEL_CHECK_MODE) return model_check_mode_;
     if (key == smtlib::PRODUCE_ASSIGNMENTS) return produce_assignments_;
     if (key == smtlib::PRODUCE_PROOFS) return produce_proofs_;

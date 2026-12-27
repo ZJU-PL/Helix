@@ -70,6 +70,17 @@ enum class ReasonUnknown : uint8_t {
     RESOURCE_OUT = 6,
 };
 
+enum class BlockModelsMode : uint8_t {
+    LITERALS = 0,
+    VALUES = 1,
+};
+
+enum class ModelCoresMode : uint8_t {
+    NONE = 0,
+    SIMPLE = 1,
+    NON_IMPLIED = 2,
+};
+
 using OptionValue = std::variant<bool, int64_t, double, std::string>;
 
 class OptionMap {
@@ -98,6 +109,10 @@ public:
     bool produce_unsat_cores() const noexcept { return produce_unsat_cores_; }
     bool produce_unsat_assumptions() const noexcept { return produce_unsat_assumptions_; }
     bool models_partial() const noexcept { return models_partial_; }
+    ModelCoresMode model_cores_mode() const noexcept { return model_cores_mode_; }
+    const std::string& model_cores() const noexcept { return model_cores_; }
+    int64_t timeout_core_timeout_ms() const noexcept { return timeout_core_timeout_ms_; }
+    bool print_cores_full() const noexcept { return print_cores_full_; }
     bool model_check_mode() const noexcept { return model_check_mode_; }
     bool proof_check_mode() const noexcept { return proof_check_mode_; }
     bool interpolant_check_mode() const noexcept { return interpolant_check_mode_; }
@@ -222,6 +237,10 @@ private:
     bool produce_unsat_cores_ = false;
     bool produce_unsat_assumptions_ = false;
     bool models_partial_ = false;
+    ModelCoresMode model_cores_mode_ = ModelCoresMode::NONE;
+    std::string model_cores_ = "none";
+    int64_t timeout_core_timeout_ms_ = 1000;
+    bool print_cores_full_ = false;
     bool model_check_mode_ = false;
     bool proof_check_mode_ = false;
     bool interpolant_check_mode_ = false;

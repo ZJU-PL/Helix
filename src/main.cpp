@@ -39,6 +39,9 @@ static void usage() {
         << "  -lp                  Parse input as CPLEX LP optimization benchmark.\n"
         << "  -ddfriendly          Exit with error code indicating problems.\n"
         << "  --check-models       Enable internal model construction and assertion checking.\n"
+        << "  --model-cores=<m>    Restrict get-model output to a model core (none|simple|non-implied).\n"
+        << "  --timeout-core-timeout=<ms> Per-subsolver timeout for get-timeout-core (default: 1000).\n"
+        << "  --print-cores-full   Print full assertion terms instead of :named labels in timeout cores.\n"
         << "  --strings-fmf        Enable finite model finding for strings (length-bounded search).\n"
         << "  --strings-sat-bmc    Enable CaDiCaL bounded SAT solver for word equations.\n"
         << "  --use-portfolio      Enable built-in C++ staged portfolio driver (parse once, fork COW).\n"
@@ -114,6 +117,18 @@ int main(int argc, char** argv) {
         } else if (arg == "--check-models") {
             pending_opts.emplace_back(smtlib::PRODUCE_MODELS, "true");
             pending_opts.emplace_back(smtlib::MODEL_CHECK_MODE, "true");
+        } else if (arg == "--produce-models") {
+            pending_opts.emplace_back(smtlib::PRODUCE_MODELS, "true");
+        } else if (arg.rfind("--model-cores=", 0) == 0) {
+            pending_opts.emplace_back(smtlib::MODEL_CORES, arg.substr(14));
+        } else if (arg == "--model-cores" && i + 1 < argc) {
+            pending_opts.emplace_back(smtlib::MODEL_CORES, argv[++i]);
+        } else if (arg.rfind("--timeout-core-timeout=", 0) == 0) {
+            pending_opts.emplace_back(smtlib::TIMEOUT_CORE_TIMEOUT, arg.substr(23));
+        } else if (arg == "--timeout-core-timeout" && i + 1 < argc) {
+            pending_opts.emplace_back(smtlib::TIMEOUT_CORE_TIMEOUT, argv[++i]);
+        } else if (arg == "--print-cores-full") {
+            pending_opts.emplace_back(smtlib::PRINT_CORES_FULL, "true");
         } else if (arg == "--strings-fmf") {
             pending_opts.emplace_back(smtlib::STRINGS_FMF, "true");
         } else if (arg == "--strings-sat-bmc") {

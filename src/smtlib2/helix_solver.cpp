@@ -1,4 +1,5 @@
 #include "smtlib2/helix_solver.hpp"
+#include "model/model_diagnostics.hpp"
 #include "chc/chc_parser.hpp"
 #include "chc/chc_solver.hpp"
 #include "convert/core_preproc.hpp"
@@ -98,6 +99,7 @@ ReasonUnknown HelixSolver::unknown_reason_from_timeout() const noexcept {
 }
 
 LBool HelixSolver::record_check_sat_result(LBool r) {
+    model_available_ = (last_result_ == LBool::SAT || last_result_ == LBool::UNKNOWN);
     if (r == LBool::SAT) stats_.inc(sid_.sat_results);
     else if (r == LBool::UNSAT) stats_.inc(sid_.unsat_results);
     else stats_.inc(sid_.unknown_results);
@@ -173,7 +175,9 @@ void HelixSolver::init_engine() {
     engine_->add_theory(quant_.get());
     engine_->add_theory(user_prop_.get());
     model_.reset();
+    timeout_core_model_solver_.reset();
     model_valid_ = false;
+    model_available_ = false;
     bv_deferred_ = false;
     chc_deferred_ = false;
     core_deferred_ = false;
@@ -708,6 +712,8 @@ void HelixSolver::define_fun_rec(FunctionSymbol* fn, std::span<TermVariable* con
     } else {
         chc_model_active_ = false;
         model_valid_ = false;
+        model_available_ = false;
+        timeout_core_model_solver_.reset();
         last_result_ = LBool::UNKNOWN;
         last_was_chc_query_ = false;
     }
@@ -738,6 +744,8 @@ void HelixSolver::add_fp_rule(Term* rule, std::string_view name) {
     fp_rules_.push_back(FpRuleEntry{rule, std::string(name)});
     chc_model_active_ = false;
     model_valid_ = false;
+    model_available_ = false;
+    timeout_core_model_solver_.reset();
     last_result_ = LBool::UNKNOWN;
     last_was_chc_query_ = false;
 }
@@ -758,6 +766,8 @@ LBool HelixSolver::fp_query(Term* query_term) {
 
     model_.reset();
     model_valid_ = false;
+    model_available_ = false;
+    timeout_core_model_solver_.reset();
     bv_model_active_ = false;
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
@@ -938,6 +948,8 @@ void HelixSolver::push(uint32_t levels) {
         ++stack_level_;
     }
     model_valid_ = false;
+    model_available_ = false;
+    timeout_core_model_solver_.reset();
     bv_model_active_ = false;
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
@@ -1011,6 +1023,8 @@ void HelixSolver::pop(uint32_t levels) {
         fp_query_marks_.pop_back();
     }
     model_valid_ = false;
+    model_available_ = false;
+    timeout_core_model_solver_.reset();
     bv_model_active_ = false;
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
@@ -1066,6 +1080,8 @@ LBool HelixSolver::assert_term(Term* term) {
         }
     }
     model_valid_ = false;
+    model_available_ = false;
+    timeout_core_model_solver_.reset();
     bv_model_active_ = false;
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
@@ -1147,6 +1163,8 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     ensure_logic();
     model_.reset();
     model_valid_ = false;
+    model_available_ = false;
+    timeout_core_model_solver_.reset();
     bv_model_active_ = false;
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
@@ -2111,17 +2129,22 @@ std::string HelixSolver::get_proof_string() {
 }
 
 void HelixSolver::clone_declarations_to(HelixSolver& checker) {
+    ensure_logic();
     checker.set_logic(theory_.logic().name());
     std::unordered_map<SortSymbol*, SortSymbol*> dt_sym_map;
     std::unordered_map<SortSymbol*, Sort*> dt_var_map;
+    std::vector<SortSymbol*> defined_sorts;
     for (const auto& e : theory_.declared_sorts()) {
         SortSymbol* ss = e.value;
-        if (!ss->is_internal()) {
-            if (ss->is_datatype()) {
-                dt_sym_map[ss] = checker.theory().declare_datatype_symbol(ss->name(), ss->num_params());
-            } else {
-                checker.declare_sort(ss->name(), ss->num_params());
-            }
+        if (ss->is_internal()) continue;
+        if (ss->is_defined()) {
+            defined_sorts.push_back(ss);
+            continue;
+        }
+        if (ss->is_datatype()) {
+            dt_sym_map[ss] = checker.theory().declare_datatype_symbol(ss->name(), ss->num_params());
+        } else {
+            checker.declare_sort(ss->name(), ss->num_params());
         }
     }
     std::function<Sort*(Sort*)> clone_sort = [&](Sort* s) -> Sort* {
@@ -2156,6 +2179,11 @@ void HelixSolver::clone_declarations_to(HelixSolver& checker) {
         checker.theory().register_datatype_constructors(new_sym, new_params, new_ctors);
     }
     dt_var_map.clear();
+    for (SortSymbol* ds : defined_sorts) {
+        if (ds->num_params() == 0 && ds->definition()) {
+            checker.define_sort(ds->name(), {}, clone_sort(ds->definition()));
+        }
+    }
     for (FunctionSymbol* fsym : theory_.all_declared_funs_order()) {
         if (!fsym->is_uninterpreted() || fsym->is_defined() ||
             fsym->is_constructor() || fsym->is_selector() || fsym->is_tester()) continue;
@@ -2440,8 +2468,30 @@ std::vector<GetValueResult> HelixSolver::get_value_impl(std::span<Term* const> t
     if (!options_.produce_models() && !options_.model_check_mode()) {
         throw SMTLIBException("Option :produce-models is not enabled");
     }
-    if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
+    if (!model_available_ || (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN)) {
         throw SMTLIBException("No model available");
+    }
+    if (timeout_core_model_solver_) {
+        SMTLIB2Parser sub_parser(*timeout_core_model_solver_, timeout_core_model_solver_->options(), std::cerr);
+        std::vector<Term*> sub_terms;
+        sub_terms.reserve(terms.size());
+        for (Term* t : terms) {
+            Term* norm = theory_.has_defined_funs() ? expand_definitions(theory_, formula_unlet(t)) : formula_unlet(t);
+            sub_terms.push_back(sub_parser.parse_term_from_string(print_term::format_term(norm, false)));
+        }
+        auto sub_vals = timeout_core_model_solver_->get_value(sub_terms);
+        SMTLIB2Parser local_parser(*this, options_, std::cerr);
+        std::vector<GetValueResult> res;
+        res.reserve(terms.size());
+        for (size_t i = 0; i < terms.size(); ++i) {
+            Term* sv = sub_vals[i].value;
+            Term* lv = clone_value_term(theory_, sv);
+            if (!lv) {
+                lv = local_parser.parse_term_from_string(print_term::format_term(sv, false));
+            }
+            res.push_back({terms[i], lv});
+        }
+        return res;
     }
     if (opt_model_active_ && opt_ctx_) {
         std::vector<GetValueResult> res;
@@ -2571,8 +2621,14 @@ std::string HelixSolver::get_model_string() {
     if (!options_.produce_models() && !options_.model_check_mode()) {
         throw SMTLIBException("Option :produce-models is not enabled");
     }
-    if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
+    if (!model_available_ || (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN)) {
         throw SMTLIBException("No model available");
+    }
+    if (options_.model_cores_mode() != ModelCoresMode::NONE) {
+        return format_model_core_string(*this, assertions_, last_assumptions_, options_.model_cores_mode());
+    }
+    if (timeout_core_model_solver_) {
+        return timeout_core_model_solver_->get_model_string();
     }
     if (opt_model_active_ && opt_ctx_) {
         return opt_ctx_->get_model().model_string;
@@ -2617,12 +2673,119 @@ std::string HelixSolver::get_model_string() {
     return model_->format_model();
 }
 
+std::string HelixSolver::get_model_core_string(ModelCoresMode mode_override) {
+    if (last_was_chc_query_) {
+        throw SMTLIBException("No model available");
+    }
+    if (!options_.produce_models() && !options_.model_check_mode()) {
+        throw SMTLIBException("Option :produce-models is not enabled");
+    }
+    if (!model_available_ || (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN)) {
+        throw SMTLIBException("No model available");
+    }
+    ModelCoresMode eff = (mode_override != ModelCoresMode::NONE)
+        ? mode_override
+        : ((options_.model_cores_mode() != ModelCoresMode::NONE)
+               ? options_.model_cores_mode()
+               : ModelCoresMode::SIMPLE);
+    return format_model_core_string(*this, assertions_, last_assumptions_, eff);
+}
+
+void HelixSolver::block_model(BlockModelsMode mode) {
+    if (!options_.produce_models() && !options_.model_check_mode()) {
+        throw SMTLIBException("Option :produce-models is not enabled");
+    }
+    if (!model_available_ || (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN)) {
+        throw SMTLIBException("No model available");
+    }
+    Term* blocker = compute_model_blocker(*this, assertions_, last_assumptions_, mode, {});
+    assert_term(blocker);
+}
+
+void HelixSolver::block_model_values(std::span<Term* const> terms) {
+    if (!options_.produce_models() && !options_.model_check_mode()) {
+        throw SMTLIBException("Option :produce-models is not enabled");
+    }
+    if (!model_available_ || (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN)) {
+        throw SMTLIBException("No model available");
+    }
+    if (terms.empty()) {
+        throw SMTLIBException("block-model-values requires at least one term");
+    }
+    Term* blocker = compute_model_blocker(*this, assertions_, last_assumptions_,
+                                          BlockModelsMode::VALUES, terms);
+    assert_term(blocker);
+}
+
+TimeoutCoreResult HelixSolver::get_timeout_core(std::span<Term* const> assumptions) {
+    ensure_logic();
+    model_.reset();
+    timeout_core_model_solver_.reset();
+    model_valid_ = false;
+    model_available_ = false;
+    bv_model_active_ = false;
+    dl_model_active_ = false;
+    ef_model_active_ = false;
+    qsat_model_active_ = false;
+    mcsat_model_active_ = false;
+    nia_bv_model_active_ = false;
+    bv_quant_model_active_ = false;
+    opt_model_active_ = false;
+    chc_model_active_ = false;
+    last_was_chc_query_ = false;
+    last_assumptions_.assign(assumptions.begin(), assumptions.end());
+
+    std::unique_ptr<HelixSolver> sat_sub;
+    TimeoutCoreResult res = compute_timeout_core(
+        *this, assertions_, assertion_names_, assumptions, sat_sub);
+
+    last_result_ = res.status;
+    reason_unknown_ = res.reason;
+    if (res.status == LBool::SAT && sat_sub) {
+        timeout_core_model_solver_ = std::move(sat_sub);
+        model_available_ = true;
+    }
+    return res;
+}
+
 std::vector<ModelBuilder::FuncInterpData> HelixSolver::get_model_func_interps() {
     if (!options_.produce_models() && !options_.model_check_mode()) {
         throw SMTLIBException("Option :produce-models is not enabled");
     }
-    if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
+    if (!model_available_ || (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN)) {
         throw SMTLIBException("No model available");
+    }
+    if (timeout_core_model_solver_) {
+        std::vector<ModelBuilder::FuncInterpData> out;
+        auto sub_fis = timeout_core_model_solver_->get_model_func_interps();
+        std::unordered_map<std::string_view, FunctionSymbol*> by_name;
+        for (FunctionSymbol* fn : theory_.all_declared_funs_order()) {
+            if (fn->is_uninterpreted() && !fn->is_defined() && fn->num_params() > 0) {
+                by_name[fn->name()] = fn;
+            }
+        }
+        for (const auto& sfi : sub_fis) {
+            if (!sfi.fun) continue;
+            auto it = by_name.find(sfi.fun->name());
+            if (it == by_name.end()) continue;
+            ModelBuilder::FuncInterpData d;
+            d.fun = it->second;
+            d.else_val = sfi.else_val ? clone_value_term(theory_, sfi.else_val) : nullptr;
+            for (const auto& e : sfi.entries) {
+                std::vector<Term*> args;
+                args.reserve(e.args.size());
+                bool ok = true;
+                for (Term* a : e.args) {
+                    Term* ca = clone_value_term(theory_, a);
+                    if (!ca) { ok = false; break; }
+                    args.push_back(ca);
+                }
+                Term* cr = clone_value_term(theory_, e.ret);
+                if (ok && cr) d.entries.push_back({std::move(args), cr});
+            }
+            out.push_back(std::move(d));
+        }
+        return out;
     }
     auto from_bv = [&](bv::BvTheory* bv) {
         std::vector<ModelBuilder::FuncInterpData> out;
@@ -3238,6 +3401,8 @@ void HelixSolver::reset() {
     stack_level_ = 0;
     assertion_error_level_ = -1;
     last_result_ = LBool::UNKNOWN;
+    model_available_ = false;
+    timeout_core_model_solver_.reset();
     reason_unknown_ = ReasonUnknown::NONE;
     opt_ctx_.reset();
     opt_model_active_ = false;
@@ -3275,6 +3440,8 @@ void HelixSolver::reset_assertions() {
     stack_level_ = 0;
     assertion_error_level_ = -1;
     last_result_ = LBool::UNKNOWN;
+    model_available_ = false;
+    timeout_core_model_solver_.reset();
     reason_unknown_ = ReasonUnknown::NONE;
     opt_ctx_.reset();
     opt_model_active_ = false;
@@ -3325,6 +3492,8 @@ void HelixSolver::assert_soft(Term* term, const Rational& weight, std::string_vi
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
+    model_available_ = false;
+    timeout_core_model_solver_.reset();
     last_result_ = LBool::UNKNOWN;
 }
 
@@ -3334,6 +3503,8 @@ unsigned HelixSolver::maximize(Term* term) {
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
+    model_available_ = false;
+    timeout_core_model_solver_.reset();
     last_result_ = LBool::UNKNOWN;
     return opt_ctx_->add_objective(term, true);
 }
@@ -3344,6 +3515,8 @@ unsigned HelixSolver::minimize(Term* term) {
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
+    model_available_ = false;
+    timeout_core_model_solver_.reset();
     last_result_ = LBool::UNKNOWN;
     return opt_ctx_->add_objective(term, false);
 }

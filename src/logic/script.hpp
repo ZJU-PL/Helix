@@ -24,6 +24,13 @@ struct AssignmentsResult {
     std::vector<std::pair<std::string, bool>> assignments;
 };
 
+struct TimeoutCoreResult {
+    LBool status = LBool::UNKNOWN;
+    ReasonUnknown reason = ReasonUnknown::NONE;
+    std::vector<Term*> core;
+    std::vector<std::string> core_names;
+};
+
 class Script {
 public:
     virtual ~Script() = default;
@@ -60,6 +67,22 @@ public:
     virtual std::vector<GetValueResult> get_value(std::span<Term* const> terms) = 0;
     virtual std::vector<std::pair<std::string, bool>> get_assignment() = 0;
     virtual std::string get_model_string() = 0;
+    virtual std::string get_model_core_string(ModelCoresMode mode_override = ModelCoresMode::NONE) {
+        (void)mode_override;
+        throw UnsupportedOperationException("get-model-core is not supported");
+    }
+    virtual void block_model(BlockModelsMode mode) {
+        (void)mode;
+        throw UnsupportedOperationException("block-model is not supported");
+    }
+    virtual void block_model_values(std::span<Term* const> terms) {
+        (void)terms;
+        throw UnsupportedOperationException("block-model-values is not supported");
+    }
+    virtual TimeoutCoreResult get_timeout_core(std::span<Term* const> assumptions = {}) {
+        (void)assumptions;
+        throw UnsupportedOperationException("get-timeout-core is not supported");
+    }
     virtual std::vector<Term*> get_interpolants(std::span<Term* const> partition,
                                                 std::span<const int> start_of_subtree) = 0;
     virtual Term* simplify(Term* term) = 0;

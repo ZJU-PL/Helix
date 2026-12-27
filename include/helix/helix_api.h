@@ -80,6 +80,17 @@ typedef enum {
 } Helix_lbool;
 
 typedef enum {
+    HELIX_BLOCK_MODELS_LITERALS = 0,
+    HELIX_BLOCK_MODELS_VALUES   = 1
+} Helix_block_models_mode;
+
+typedef enum {
+    HELIX_MODEL_CORES_NONE        = 0,
+    HELIX_MODEL_CORES_SIMPLE      = 1,
+    HELIX_MODEL_CORES_NON_IMPLIED = 2
+} Helix_model_cores_mode;
+
+typedef enum {
     HELIX_INT_SYMBOL,
     HELIX_STRING_SYMBOL
 } Helix_symbol_kind;
@@ -841,6 +852,17 @@ HELIX_API Helix_ast Helix_solver_get_proof(Helix_context c, Helix_solver s);
 HELIX_API Helix_string Helix_solver_get_proof_string(Helix_context c, Helix_solver s);
 HELIX_API Helix_ast_vector Helix_solver_get_unsat_core(Helix_context c, Helix_solver s);
 HELIX_API Helix_ast_vector Helix_solver_get_unsat_assumptions(Helix_context c, Helix_solver s);
+HELIX_API void Helix_solver_block_model(Helix_context c, Helix_solver s,
+                                        Helix_block_models_mode mode);
+HELIX_API void Helix_solver_block_model_values(Helix_context c, Helix_solver s,
+                                               unsigned num_terms,
+                                               Helix_ast const terms[]);
+HELIX_API Helix_string Helix_solver_get_model_core_string(Helix_context c, Helix_solver s,
+                                                          Helix_model_cores_mode mode);
+HELIX_API Helix_lbool Helix_solver_get_timeout_core(Helix_context c, Helix_solver s,
+                                                    unsigned num_assumptions,
+                                                    Helix_ast const assumptions[],
+                                                    Helix_ast_vector* out_core);
 HELIX_API Helix_ast_vector Helix_solver_get_interpolants(Helix_context c, Helix_solver s,
                                                          unsigned num_partitions,
                                                          Helix_ast const partitions[],

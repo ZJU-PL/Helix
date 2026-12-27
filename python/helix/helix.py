@@ -4706,6 +4706,54 @@ class Solver(HelixPPObject):
         """Return an `AstVector` of failed assumptions from the last `check(*assumptions)`."""
         return AstVector(Helix_solver_get_unsat_assumptions(self.ctx.ref(), self.solver), self.ctx)
 
+    def block_model(self, mode="values"):
+        """Assert a formula blocking the current model (`mode`: `'values'` or `'literals'`)."""
+        m = mode.lower() if isinstance(mode, str) else mode
+        if m in ("literals", 0):
+            code = 0
+        elif m in ("values", 1):
+            code = 1
+        else:
+            raise HelixException(f"invalid block_model mode: {mode!r} (expected 'literals' or 'values')")
+        Helix_solver_block_model(self.ctx.ref(), self.solver, code)
+
+    def block_model_values(self, terms):
+        """Assert a formula blocking the current model's concrete values on `terms`."""
+        ts = list(_get_args_ast_list(terms))
+        _hx_assert(len(ts) > 0, "block_model_values requires at least one term")
+        arr = (Ast * len(ts))(*[t.as_ast() for t in ts])
+        Helix_solver_block_model_values(self.ctx.ref(), self.solver, len(ts), arr)
+
+    def model_core_string(self, mode="simple") -> str:
+        """Return an SMT-LIB 2 model restricted to a minimal model core (`'simple'` or `'non-implied'`)."""
+        m = mode.lower() if isinstance(mode, str) else mode
+        if m in ("none", 0):
+            code = 0
+        elif m in ("simple", 1):
+            code = 1
+        elif m in ("non-implied", "non_implied", 2):
+            code = 2
+        else:
+            raise HelixException(f"invalid model_core_string mode: {mode!r}")
+        return Helix_solver_get_model_core_string(self.ctx.ref(), self.solver, code)
+
+    def timeout_core(self, *assumptions):
+        """Compute a model-guided hitting-set timeout core.
+
+        Returns `(CheckSatResult, AstVector)` where the core is non-empty when the
+        status is `unsat` or `unknown` (due to timeout).
+        """
+        if len(assumptions) == 1 and isinstance(assumptions[0], (list, tuple, AstVector)):
+            assumptions = list(assumptions[0])
+        bs = BoolSort(self.ctx)
+        casted = [bs.cast(a) for a in assumptions]
+        num = len(casted)
+        arr = (Ast * num)(*[a.as_ast() for a in casted]) if num > 0 else None
+        out_core = AstVectorObj()
+        r = Helix_solver_get_timeout_core(self.ctx.ref(), self.solver, num, arr, ctypes.byref(out_core))
+        core_vec = AstVector(out_core, self.ctx) if out_core else AstVector(ctx=self.ctx)
+        return CheckSatResult(r), core_vec
+
     def register_on_clause(self, user_eh):
         """Register a callback `user_eh(proof_hint, deps, literals)` invoked on each learned clause."""
         if user_eh is None:

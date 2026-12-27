@@ -834,6 +834,258 @@ static void test_legacy_declare_datatypes() {
     ++g_passed;
 }
 
+static void test_model_diagnostics() {
+    auto count_substr = [](const std::string& s, const std::string& needle) -> size_t {
+        size_t n = 0, pos = 0;
+        while ((pos = s.find(needle, pos)) != std::string::npos) {
+            ++n;
+            pos += needle.size();
+        }
+        return n;
+    };
+
+    // 1. block-model (:literals, :values) and block-model-values full LIA enumeration
+    {
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_LIA)
+            (declare-const x Int)
+            (assert (or (= x 4) (= x 5) (= x 6) (= x 7)))
+            (check-sat)
+            (block-model :literals)
+            (check-sat)
+            (block-model :values)
+            (check-sat)
+            (block-model-values ((+ x 1)))
+            (check-sat)
+            (block-model :values)
+            (check-sat)
+        )";
+        std::string out = trim(run_smt2(smt));
+        CHECK(out == "sat\nsat\nsat\nsat\nunsat");
+    }
+
+    // 2. block-model :literals on compound Bool connectives (ite, xor, =>, distinct)
+    //    plus push/pop scoping and model invalidation after block-model
+    {
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-logic QF_LIA)
+            (declare-const a Bool)
+            (declare-const b Bool)
+            (declare-const x Int)
+            (assert (ite a (= x 1) (= x 2)))
+            (assert (=> b (= x 1)))
+            (assert (xor a b))
+            (push 1)
+            (check-sat)
+            (block-model :literals)
+            (check-sat)
+            (pop 1)
+            (check-sat)
+        )";
+        // Only (a=true, b=false, x=1) satisfies all 3: (a=false, b=true) demands both x=2 and x=1.
+        // Inside push: blocking its literals yields unsat; after pop: blocker is removed -> sat!
+        std::string out = trim(run_smt2(smt));
+        CHECK(out == "sat\nunsat\nsat");
+    }
+
+    // 3. block-model invalidates current model (subsequent get-value / get-model must error)
+    {
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :continue-on-error true)
+            (set-logic QF_LIA)
+            (declare-const x Int)
+            (assert (= x 0))
+            (check-sat)
+            (block-model :values)
+            (get-value (x))
+        )";
+        std::string out = run_smt2(smt);
+        CHECK(out.find("sat\n") != std::string::npos);
+        CHECK(out.find("error") != std::string::npos);
+    }
+
+    // 4. block-model :values on QF_UF uninterpreted sort (non-closed @k domain elements)
+    //    3 elements have exactly Bell(3) = 5 equivalence-class partitions!
+    {
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_UF)
+            (declare-sort U 0)
+            (declare-const a U)
+            (declare-const b U)
+            (declare-const c U)
+            (assert (or (= a b) (not (= a b))))
+            (assert (or (= b c) (not (= b c))))
+            (check-sat) (block-model :values)
+            (check-sat) (block-model :values)
+            (check-sat) (block-model :values)
+            (check-sat) (block-model :values)
+            (check-sat) (block-model :values)
+            (check-sat)
+        )";
+        std::string out = trim(run_smt2(smt));
+        CHECK(out == "sat\nsat\nsat\nsat\nsat\nunsat");
+    }
+
+    // 5. block-model-values on QF_BV and QF_S
+    {
+        std::string smt_bv = R"(
+            (set-option :produce-models true)
+            (set-logic QF_BV)
+            (declare-const x (_ BitVec 2))
+            (assert (bvule x #b01))
+            (check-sat) (block-model-values (x))
+            (check-sat) (block-model-values (x))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(smt_bv)) == "sat\nsat\nunsat");
+
+        std::string smt_str = R"(
+            (set-option :produce-models true)
+            (set-logic QF_S)
+            (declare-const s String)
+            (assert (or (= s "a") (= s "b")))
+            (check-sat) (block-model-values (s))
+            (check-sat) (block-model-values (s))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(smt_str)) == "sat\nsat\nunsat");
+    }
+
+    // 6. :model-cores simple (disjunctive relevance + constant UF + singular/absorbing args)
+    {
+        std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-cores simple)
+            (set-logic QF_UFLIA)
+            (declare-fun x () Int)
+            (declare-fun y () Int)
+            (declare-fun z () Int)
+            (declare-fun w () Int)
+            (declare-fun f (Int) Int)
+            (assert (= (f x) 0))
+            (assert (or (> z 5) (> y 5)))
+            (assert (= (* 0 w) 0))
+            (check-sat)
+            (get-model)
+        )";
+        std::string out = run_smt2(smt);
+        CHECK(out.find("sat\n") == 0);
+        // Constant f(x)=0 drops x, disjunctive (or (> z 5) (> y 5)) drops one of y/z, (* 0 w) drops w!
+        CHECK(count_substr(out, "(define-fun ") == 2);
+        CHECK(out.find("define-fun w ") == std::string::npos);
+        CHECK(out.find("define-fun x ") == std::string::npos);
+    }
+
+    // 7. :model-cores non-implied on linear & BV chains + explicit (get-model-core)
+    {
+        std::string smt_lia = R"(
+            (set-option :produce-models true)
+            (set-logic QF_LIA)
+            (declare-fun x () Int)
+            (declare-fun y () Int)
+            (declare-fun z () Int)
+            (declare-fun w () Int)
+            (declare-fun u () Int)
+            (declare-fun v () Int)
+            (assert (and (= x y) (= y z) (= y w) (= (+ u 1) w)))
+            (check-sat)
+            (get-model-core :simple)
+            (get-model-core :non-implied)
+        )";
+        std::string out = run_smt2(smt_lia);
+        CHECK(out.find("sat\n") == 0);
+        // simple keeps 5 (drops unused v); non-implied keeps only 1! Total = 6 define-funs.
+        CHECK(count_substr(out, "(define-fun ") == 6);
+
+        std::string smt_bv = R"(
+            (set-option :produce-models true)
+            (set-option :model-cores non-implied)
+            (set-logic QF_BV)
+            (declare-const a (_ BitVec 8))
+            (declare-const b (_ BitVec 8))
+            (declare-const c (_ BitVec 8))
+            (declare-const unused (_ BitVec 8))
+            (assert (= (bvadd a #x01) b))
+            (assert (= (bvxor b #x0f) c))
+            (check-sat)
+            (get-model)
+        )";
+        std::string out_bv = run_smt2(smt_bv);
+        CHECK(out_bv.find("sat\n") == 0);
+        CHECK(count_substr(out_bv, "(define-fun ") == 1);
+    }
+
+    // 8. get-timeout-core: empty -> sat, satisfiable -> sat + follow-up get-model,
+    //    unsat -> minimal core (:named and :print-cores-full), assuming mode, and real timeout!
+    {
+        // 8a. Empty assertions -> sat
+        CHECK(trim(run_smt2("(set-logic ALL)\n(get-timeout-core)\n")) == "sat");
+
+        // 8b. Satisfiable + immediate get-model & get-value
+        std::string tc_sat = R"(
+            (set-option :produce-models true)
+            (set-logic QF_LIA)
+            (declare-const x Int)
+            (assert (> x 10))
+            (get-timeout-core)
+            (get-model)
+            (get-value ((> x 10)))
+        )";
+        std::string out_sat = run_smt2(tc_sat);
+        CHECK(out_sat.find("sat\n") == 0);
+        CHECK(out_sat.find("define-fun x") != std::string::npos);
+        CHECK(out_sat.find("true)") != std::string::npos);
+
+        // 8c. Unsat with irrelevant assertions -> isolates minimal :named core
+        std::string tc_unsat = R"(
+            (set-logic QF_LIA)
+            (declare-const x Int)
+            (declare-const y Int)
+            (assert (! (> x 0) :named a1))
+            (assert (! (< y 0) :named a2))
+            (assert (! false :named a3))
+            (get-timeout-core)
+        )";
+        CHECK(trim(run_smt2(tc_unsat)) == "unsat\n(\na3\n)");
+
+        // 8d. get-timeout-core-assuming with :print-cores-full true
+        std::string tc_assump = R"(
+            (set-option :print-cores-full true)
+            (set-logic QF_UF)
+            (declare-const A Bool)
+            (declare-const B Bool)
+            (assert A)
+            (get-timeout-core-assuming (B (not A)))
+        )";
+        CHECK(trim(run_smt2(tc_assump)) == "unsat\n(\n(not A)\n)");
+
+        // 8e. Genuine hard NIA timeout isolated from irrelevant easy assertions
+        std::string tc_to = R"(
+            (set-option :timeout-core-timeout 120)
+            (set-logic QF_NIA)
+            (declare-const a Int)
+            (declare-const b Int)
+            (declare-const p Int)
+            (declare-const q Int)
+            (assert (! (> a 0) :named easy1))
+            (assert (! (< b 10) :named easy2))
+            (assert (! (and (> p 1) (> q 1) (= (* p q) 1000000007)) :named hard_prime))
+            (get-timeout-core)
+        )";
+        std::string out_to = trim(run_smt2(tc_to));
+        CHECK(out_to == "unknown\n(\nhard_prime\n)");
+    }
+
+    std::cout << "[PASS] test_model_diagnostics\n";
+    ++g_passed;
+}
+
 int run_parser_tests() {
     test_stream_chunk_boundaries();
     test_interactive_stream_mode();
@@ -843,6 +1095,7 @@ int run_parser_tests() {
     test_chc_define_fun_rec();
     test_native_fixedpoint_syntax();
     test_legacy_declare_datatypes();
+    test_model_diagnostics();
     std::cout << "All " << g_passed << " parser tests passed!\n";
     return 0;
 }

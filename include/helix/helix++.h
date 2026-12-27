@@ -1569,6 +1569,40 @@ public:
     }
     expr_vector unsat_core() const { expr_vector r(ctx(), Helix_solver_get_unsat_core(ctx(), s_)); check_error(); return r; }
     expr_vector unsat_assumptions() const { expr_vector r(ctx(), Helix_solver_get_unsat_assumptions(ctx(), s_)); check_error(); return r; }
+    void block_model(Helix_block_models_mode mode = HELIX_BLOCK_MODELS_VALUES) {
+        Helix_solver_block_model(ctx(), s_, mode);
+        check_error();
+    }
+    void block_model_values(const expr_vector& terms) {
+        std::vector<Helix_ast> raw;
+        raw.reserve(terms.size());
+        for (unsigned i = 0; i < terms.size(); ++i) raw.push_back(terms[i]);
+        Helix_solver_block_model_values(ctx(), s_, static_cast<unsigned>(raw.size()), raw.data());
+        check_error();
+    }
+    std::string model_core_string(Helix_model_cores_mode mode = HELIX_MODEL_CORES_SIMPLE) const {
+        std::string r = Helix_solver_get_model_core_string(ctx(), s_, mode);
+        check_error();
+        return r;
+    }
+    check_result timeout_core(expr_vector& out_core) {
+        Helix_ast_vector raw_core = nullptr;
+        Helix_lbool r = Helix_solver_get_timeout_core(ctx(), s_, 0, nullptr, &raw_core);
+        check_error();
+        if (raw_core) out_core = expr_vector(ctx(), raw_core);
+        return to_check_result(r);
+    }
+    check_result timeout_core(const expr_vector& assumptions, expr_vector& out_core) {
+        std::vector<Helix_ast> raw;
+        raw.reserve(assumptions.size());
+        for (unsigned i = 0; i < assumptions.size(); ++i) raw.push_back(assumptions[i]);
+        Helix_ast_vector raw_core = nullptr;
+        Helix_lbool r = Helix_solver_get_timeout_core(
+            ctx(), s_, static_cast<unsigned>(raw.size()), raw.data(), &raw_core);
+        check_error();
+        if (raw_core) out_core = expr_vector(ctx(), raw_core);
+        return to_check_result(r);
+    }
     expr_vector interpolants(const expr_vector& partitions, const std::vector<int>& start_of_subtree) const {
         std::vector<Helix_ast> raw;
         raw.reserve(partitions.size());

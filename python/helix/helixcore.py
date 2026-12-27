@@ -840,6 +840,14 @@ def _bind_signatures(library):
     library.Helix_solver_get_unsat_core.argtypes = [ContextObj, SolverObj]
     library.Helix_solver_get_unsat_assumptions.restype = AstVectorObj
     library.Helix_solver_get_unsat_assumptions.argtypes = [ContextObj, SolverObj]
+    library.Helix_solver_block_model.restype = None
+    library.Helix_solver_block_model.argtypes = [ContextObj, SolverObj, ctypes.c_int]
+    library.Helix_solver_block_model_values.restype = None
+    library.Helix_solver_block_model_values.argtypes = [ContextObj, SolverObj, ctypes.c_uint, ctypes.POINTER(Ast)]
+    library.Helix_solver_get_model_core_string.restype = ctypes.c_char_p
+    library.Helix_solver_get_model_core_string.argtypes = [ContextObj, SolverObj, ctypes.c_int]
+    library.Helix_solver_get_timeout_core.restype = ctypes.c_int
+    library.Helix_solver_get_timeout_core.argtypes = [ContextObj, SolverObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.POINTER(AstVectorObj)]
     library.Helix_solver_get_interpolants.restype = AstVectorObj
     library.Helix_solver_get_interpolants.argtypes = [ContextObj, SolverObj, ctypes.c_uint, ctypes.POINTER(Ast), ctypes.POINTER(ctypes.c_int)]
     library.Helix_solver_get_reason_unknown.restype = ctypes.c_char_p
@@ -2995,6 +3003,24 @@ def Helix_solver_get_unsat_core(a0, a1):
 
 def Helix_solver_get_unsat_assumptions(a0, a1):
     r = _lib.Helix_solver_get_unsat_assumptions(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_solver_block_model(a0, a1, a2):
+    _lib.Helix_solver_block_model(a0, a1, a2)
+    _check_error(a0)
+
+def Helix_solver_block_model_values(a0, a1, a2, a3):
+    _lib.Helix_solver_block_model_values(a0, a1, a2, a3)
+    _check_error(a0)
+
+def Helix_solver_get_model_core_string(a0, a1, a2):
+    r = _lib.Helix_solver_get_model_core_string(a0, a1, a2)
+    _check_error(a0)
+    return _to_pystr(r)
+
+def Helix_solver_get_timeout_core(a0, a1, a2, a3, a4):
+    r = _lib.Helix_solver_get_timeout_core(a0, a1, a2, a3, a4)
     _check_error(a0)
     return r
 

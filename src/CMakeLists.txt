@@ -94,6 +94,7 @@ add_library(helix_core STATIC
     model/mbp/mbp_bv.cpp
     model/mbp/mbi.cpp
     model/model.cpp
+    model/model_diagnostics.cpp
     # exists_forall
     exists_forall/ef_solver.cpp
     exists_forall/qsat_solver.cpp

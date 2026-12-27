@@ -926,6 +926,102 @@ Helix_ast_vector HELIX_API Helix_solver_get_unsat_assumptions(Helix_context c, H
     HELIX_API_CATCH(c, nullptr)
 }
 
+void HELIX_API Helix_solver_block_model(Helix_context c, Helix_solver s,
+                                        Helix_block_models_mode mode) {
+    HELIX_RESET_ERR(c);
+    if (!s) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null solver"); return; }
+    HELIX_API_TRY
+        auto* sr = to_solver(s);
+        sync_logic_if_needed(sr);
+        BlockModelsMode bm = (mode == HELIX_BLOCK_MODELS_LITERALS)
+            ? BlockModelsMode::LITERALS
+            : BlockModelsMode::VALUES;
+        sr->solver->block_model(bm);
+        ++sr->model_epoch;
+    HELIX_API_CATCH_VOID(c)
+}
+
+void HELIX_API Helix_solver_block_model_values(Helix_context c, Helix_solver s,
+                                               unsigned num_terms,
+                                               Helix_ast const terms[]) {
+    HELIX_RESET_ERR(c);
+    if (!s) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null solver"); return; }
+    if (num_terms == 0 || !terms) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "block_model_values requires at least one term");
+        return;
+    }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        auto* sr = to_solver(s);
+        sync_logic_if_needed(sr);
+        std::vector<Term*> st;
+        st.reserve(num_terms);
+        for (unsigned i = 0; i < num_terms; ++i) {
+            if (!terms[i] || !to_ast_ref(terms[i])->term) {
+                ctx->set_error(HELIX_INVALID_ARG, "null term in block_model_values");
+                return;
+            }
+            st.push_back(ctx_to_solver_term(ctx, sr, to_ast_ref(terms[i])->term));
+        }
+        sr->solver->block_model_values(st);
+        ++sr->model_epoch;
+    HELIX_API_CATCH_VOID(c)
+}
+
+Helix_string HELIX_API Helix_solver_get_model_core_string(Helix_context c, Helix_solver s,
+                                                          Helix_model_cores_mode mode) {
+    HELIX_RESET_ERR_RET(c, "");
+    if (!s) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null solver"); return ""; }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        auto* sr = to_solver(s);
+        ModelCoresMode mc = ModelCoresMode::NONE;
+        if (mode == HELIX_MODEL_CORES_SIMPLE) mc = ModelCoresMode::SIMPLE;
+        else if (mode == HELIX_MODEL_CORES_NON_IMPLIED) mc = ModelCoresMode::NON_IMPLIED;
+        return ctx->mk_external_string(sr->solver->get_model_core_string(mc));
+    HELIX_API_CATCH(c, "")
+}
+
+Helix_lbool HELIX_API Helix_solver_get_timeout_core(Helix_context c, Helix_solver s,
+                                                    unsigned num_assumptions,
+                                                    Helix_ast const assumptions[],
+                                                    Helix_ast_vector* out_core) {
+    HELIX_RESET_ERR_RET(c, HELIX_L_UNDEF);
+    if (!s) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null solver"); return HELIX_L_UNDEF; }
+    if (num_assumptions > 0 && !assumptions) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "null assumptions array");
+        return HELIX_L_UNDEF;
+    }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        auto* sr = to_solver(s);
+        sync_logic_if_needed(sr);
+        std::vector<Term*> sa;
+        sa.reserve(num_assumptions);
+        for (unsigned i = 0; i < num_assumptions; ++i) {
+            if (!assumptions[i] || !to_ast_ref(assumptions[i])->term) {
+                ctx->set_error(HELIX_INVALID_ARG, "null assumption in get_timeout_core");
+                return HELIX_L_UNDEF;
+            }
+            sa.push_back(ctx_to_solver_term(ctx, sr, to_ast_ref(assumptions[i])->term));
+        }
+        TimeoutCoreResult tc = sr->solver->get_timeout_core(sa);
+        ++sr->model_epoch;
+        if (out_core) {
+            std::vector<Term*> ctx_core;
+            ctx_core.reserve(tc.core.size());
+            for (Term* t : tc.core) {
+                Term* stripped = strip_annotations(t);
+                ctx_core.push_back(solver_to_ctx_term(ctx, sr, stripped ? stripped : t));
+            }
+            *out_core = of_ast_vec(wrap_term_vec(ctx, ctx_core));
+        }
+        if (tc.status == LBool::SAT) return HELIX_L_TRUE;
+        if (tc.status == LBool::UNSAT) return HELIX_L_FALSE;
+        return HELIX_L_UNDEF;
+    HELIX_API_CATCH(c, HELIX_L_UNDEF)
+}
+
 void HELIX_API Helix_solver_register_on_clause(Helix_context c, Helix_solver s,
                                                void* user_ctx,
                                                Helix_on_clause_eh on_clause_eh) {
