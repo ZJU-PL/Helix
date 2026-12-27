@@ -26,7 +26,7 @@ bool FfFeasibleSet::is_point(const BigInt& p, BigInt& out_val) const {
         out_val = values[0];
         return true;
     }
-    if (BigInt(static_cast<uint64_t>(values.size()) + 1ULL) != p) {
+    if (BigInt(static_cast<uint64_t>(values.size()) + uint64_t{1}) != p) {
         return false;
     }
     // Exactly one value in [0, p-1] is not in `values` (which is sorted ascending).

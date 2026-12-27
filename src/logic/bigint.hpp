@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace helix {
 
@@ -15,6 +16,16 @@ public:
     BigInt(uint32_t v) : BigInt(static_cast<uint64_t>(v)) {}
     BigInt(int64_t v);
     BigInt(uint64_t v);
+    // Cover the alternate 64-bit integer type across Linux LP64 (long long != int64_t)
+    // and macOS LP64 (long != int64_t) so literals like 1ULL/1LL and size_t never collide.
+    template <typename T>
+        requires ((std::is_same_v<T, long> || std::is_same_v<T, long long>) &&
+                  !std::is_same_v<T, int64_t>)
+    BigInt(T v) : BigInt(static_cast<int64_t>(v)) {}
+    template <typename T>
+        requires ((std::is_same_v<T, unsigned long> || std::is_same_v<T, unsigned long long>) &&
+                  !std::is_same_v<T, uint64_t>)
+    BigInt(T v) : BigInt(static_cast<uint64_t>(v)) {}
     explicit BigInt(const char* s, int base = 10) : BigInt(std::string_view(s), base) {}
     explicit BigInt(const std::string& s, int base = 10);
     explicit BigInt(std::string_view sv, int base = 10);

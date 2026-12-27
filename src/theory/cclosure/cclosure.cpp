@@ -168,16 +168,18 @@ CCEquality* CClosure::create_equality(CCTerm* lhs, CCTerm* rhs, Term* smt_term) 
         if (rl == rr) {
             enqueue_lazy_pos_prop(raw);
         } else {
-            const uint32_t di = find_diseq_index(rl, rr);
-            if (di != UINT32_MAX) {
-                const bool swapped = (diseq_stack_[di].a->rep() != rl);
-                enqueue_lazy_neg_prop_diseq(raw, di, swapped);
-            } else {
-                CCTerm* da = nullptr;
-                CCTerm* db = nullptr;
-                if (find_distinct_conflict(rl, rr, da, db)) {
-                    enqueue_lazy_neg_prop_distinct(raw, da, db);
+            if (!engine_.has_strings()) {
+                const uint32_t di = find_diseq_index(rl, rr);
+                if (di != UINT32_MAX) {
+                    const bool swapped = (diseq_stack_[di].a->rep() != rl);
+                    enqueue_lazy_neg_prop_diseq(raw, di, swapped);
+                    return raw;
                 }
+            }
+            CCTerm* da = nullptr;
+            CCTerm* db = nullptr;
+            if (find_distinct_conflict(rl, rr, da, db)) {
+                enqueue_lazy_neg_prop_distinct(raw, da, db);
             }
         }
     }
@@ -629,8 +631,10 @@ void CClosure::enqueue_lazy_pos_prop(CCEquality* eq) {
 
 void CClosure::enqueue_lazy_neg_prop_diseq(CCEquality* eq, uint32_t diseq_idx, bool swapped) {
     if (!eq->is_undecided()) return;
-    // Skip String/RegLan sorts to preserve StringTheory's split heuristics and avoid
-    // triggering redundant length-disequality lemmas in PeriodicRewriter.
+    // Skip when StringTheory is active (str.len equalities have Int sort and string
+    // predicates have Bool sort) or on String/RegLan sorts to preserve StringTheory's
+    // split heuristics and avoid triggering redundant length-disequality lemmas.
+    if (engine_.has_strings()) return;
     Sort* rs = eq->lhs()->sort()->real_sort();
     if (rs->is_string_sort() || rs->is_reglan_sort()) return;
     PendingProp pp;
@@ -930,6 +934,8 @@ void CClosure::check_equality_propagations(CCTerm* old_rep, CCTerm* new_rep,
     }
 
     // 2. Bounded O(1)-lookup negative equality propagation via diseq_watches_:
+    //    Skip when StringTheory is active to avoid disrupting string split/length heuristics.
+    if (!engine_.has_strings()) {
     //    (a) old_rep's eq_watches vs new_rep's pre-existing diseq_watches
     if (!old_eqs.empty() && old_new_diseq_size > 0 &&
         old_new_diseq_size <= kNegPropDiseqWatchCap && old_eqs.size() <= kNegPropEqWatchCap) {
@@ -1007,6 +1013,7 @@ void CClosure::check_equality_propagations(CCTerm* old_rep, CCTerm* new_rep,
             }
         }
     }
+    } // !engine_.has_strings()
 
     // 3. Bounded negative equality propagation via distinct_watches_
     if (!distinct_groups_.empty()) {
@@ -1044,6 +1051,7 @@ void CClosure::check_equality_propagations(CCTerm* old_rep, CCTerm* new_rep,
 }
 
 void CClosure::check_neg_prop_for_diseq(uint32_t diseq_idx, CCTerm* ra, CCTerm* rb) {
+    if (engine_.has_strings()) return;
     ensure_eq_watches();
     const auto& wa = eq_watches_[ra->id()];
     const auto& wb = eq_watches_[rb->id()];
@@ -1439,7 +1447,11 @@ Clause* CClosure::get_unit_clause(Literal lit) {
 }
 
 Clause* CClosure::checkpoint() {
-    if (sig_dirty_ || !merge_queue_.empty()) {
+    // Only eagerly rebuild sig_table_ at checkpoint when no mid-search CCAppTerms
+    // exist (e.g., pure UF/UFLIA after push/pop); when mid-search terms exist,
+    // backtrack sets sig_dirty_ on every merge undo, so deferring rebuild until
+    // the next CC merge or final_check avoids O(|terms|) thrash per conflict.
+    if ((!has_midsearch_apps_ && sig_dirty_) || !merge_queue_.empty()) {
         if (Clause* c = process_merge_queue()) return c;
     }
     if (eq_atoms_.size() < last_cp_eq_atoms_) last_cp_eq_atoms_ = 0;
