@@ -2,10 +2,14 @@
 
 **Helix** is a fast, modern C++20 SMT solver combining:
 
-- A full **CDCL(T)** engine with congruence closure, lazy two-level trigger networks, linear/nonlinear arithmetic (`LIA`/`LRA`/`LIRA`/`NIA`/`NRA`), arrays (weak equivalence paths), algebraic datatypes, and quantifier reasoning (conflict-driven DAWG E-matching + multi-sort MBQI/CEGAR).
+- A full **CDCL(T)** engine with congruence closure, lazy two-level trigger networks, linear/difference/nonlinear arithmetic (`LIA`/`LRA`/`LIRA`/`IDL`/`RDL`/`NIA`/`NRA`), arrays (weak equivalence paths), algebraic datatypes, strings & regular languages (`String`/`RegLan`), quantifier reasoning (conflict-driven DAWG E-matching + multi-sort MBQI/CEGAR), Exists-Forall CEGAR (`EF`), and custom user propagators.
+- An independent **LibPoly-backed MCSAT** nonlinear arithmetic engine (`QF_NRA`/`QF_NIA`/`QF_NIRA`, controllable via `:mcsat`).
 - **Craig Interpolation** across `UF`, `LIA`/`LRA`/`LIRA`, `Array`, and `DataType` with built-in symbol and satisfiability self-checking.
-- **Resolute Proofs** (`helix_proofcheck`) with exact algebraic checking (`:poly*`, `:divisible-lcm`, `:to_int`, `:div`, `:mod`) and `RecyclePivots` proof simplification.
-- An **independent Bit-Vector stack** (`BV`, `QF_BV`, `QF_ABV`, `QF_UFBV`, `QF_AUFBV`, `UFBV`) featuring an inline 64-bit `FastBv` representation, compact linear-probing AIG bit-blasting, multi-pass BV/Core rewriting and preprocessing, native SMT-LIB 2.6 overflow predicates (`bv*o`), `BvInverter`, verified propagation local search (`BvSls`), modular `BvFunSolver`/`BvArraySolver`, quantifier DER/miniscoping/functional Skolemization/UF macro synthesis, and pluggable external SAT backends (**CaDiCaL**, or optional Kissat/CryptoMiniSat).
+- **Proofs** (`helix_proofcheck`): native **Resolute** proofs with exact algebraic checking (`:poly*`, `:divisible-lcm`, `:to_int`, `:div`, `:mod`) and `RecyclePivots` simplification, **Alethe** export/checking, and **LRAT** checking for `QF_BV` + CaDiCaL.
+- An **independent Bit-Vector & Floating-Point stack** (`BV`, `QF_BV`, `QF_ABV`, `QF_UFBV`, `QF_AUFBV`, `UFBV`, `QF_FP`, `QF_BVFP`) featuring inline 64-bit `FastBv`, linear-probing AIG bit-blasting, native SMT-LIB 2.6 overflow predicates (`bv*o`), `BvSls`, **SymFPU** IEEE-754 word-blasting (with optional **MPFR** concrete evaluation), BV quantifier preprocessing/MBQI, and pluggable external SAT backends (**CaDiCaL**, or optional Kissat/CryptoMiniSat).
+- **Optimization Modulo Theories** (`maximize`/`minimize`/`assert-soft`, `lex`/`box`/`pareto`, plus `-wcnf`, `-opb`, and `-lp` parsers) and **Constrained Horn Clauses** (`HORN` / `-horn`, `Fixedpoint` API, Spacer/CEGAR/SymEx/k-Ind/TPA/Bit-IC3/QuIC3 portfolio).
+
+See the full **[Helix Documentation](docs/index.rst)** for installation, CLI usage, APIs, options, proofs, theories, and examples.
 
 ## Requirements
 
@@ -102,7 +106,7 @@ python/helix/        Z3-compatible Python API (ctypes over libhelix)
 scripts/             Code generation scripts (gen_python_api.py)
 src/                 Core library (Helix::core), C API (Helix::api / libhelix), CLI, proof checker
 tests/               Unit tests (unit/), C/C++/Python API tests (api/), SMT-LIB 2 regressions (regress/)
-docs/                Architecture notes
+docs/                Full user & reference documentation in reStructuredText (see docs/index.rst)
 ```
 
 ## License & Acknowledgements

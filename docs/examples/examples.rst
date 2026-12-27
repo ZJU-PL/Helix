@@ -1,0 +1,172 @@
+Examples
+========
+
+Self-contained examples covering Helix's main input languages, APIs, and theories.
+
+SMT-LIB 2 Examples
+------------------
+
+Hello World (Linear Arithmetic)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: lisp
+
+   (set-logic QF_LIA)
+   (set-option :produce-models true)
+   (declare-const x Int)
+   (declare-const y Int)
+   (assert (> x 0))
+   (assert (= y (+ (* 2 x) 1)))
+   (assert (< y 10))
+   (check-sat)
+   (get-model)
+
+Bit-Vectors & Overflow Predicates
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: lisp
+
+   (set-logic QF_BV)
+   (set-option :produce-models true)
+   (declare-const a (_ BitVec 8))
+   (declare-const b (_ BitVec 8))
+   (assert (= a #xfa))
+   (assert (= (bvadd a b) #x04))
+   (assert (bvuaddo a b))
+   (check-sat)
+   (get-value (a b))
+
+Strings & Regular Expressions
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: lisp
+
+   (set-logic QF_SLIA)
+   (set-option :produce-models true)
+   (declare-const s String)
+   (assert (str.in_re s (re.++ (str.to_re "hx-") (re.+ (re.range "0" "9")))))
+   (assert (= (str.len s) 6))
+   (check-sat)
+   (get-value (s))
+
+Run with ``--use-portfolio`` or ``--strings-fmf`` on harder word equations.
+
+Floating-Point (IEEE-754)
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: lisp
+
+   (set-logic QF_FP)
+   (set-option :produce-models true)
+   (declare-const x Float32)
+   (declare-const y Float32)
+   (assert (not (fp.isNaN x)))
+   (assert (not (fp.isInfinite x)))
+   (assert (fp.eq (fp.add RNE x y) (fp.add RNE y x)))
+   (check-sat)
+
+Nonlinear Real Arithmetic (MCSAT)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: lisp
+
+   (set-logic QF_NRA)
+   (set-option :produce-models true)
+   (declare-const x Real)
+   (declare-const y Real)
+   (assert (= (+ (* x x) (* y y)) 2))
+   (assert (= x y))
+   (assert (> x 0))
+   (check-sat)
+   (get-value (x y))
+
+When LibPoly is enabled, Helix's MCSAT engine handles irrational algebraic values using ``(root-obj ...)`` formatting.
+
+Arrays & Uninterpreted Functions
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: lisp
+
+   (set-logic QF_AUFLIA)
+   (declare-sort U 0)
+   (declare-fun f (U) U)
+   (declare-const a (Array Int U))
+   (declare-const i Int)
+   (declare-const u U)
+   (assert (= (f (select (store a i u) i)) u))
+   (assert (not (= (f u) u)))
+   (check-sat) ; unsat
+
+Algebraic Datatypes
+^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: lisp
+
+   (set-logic QF_DTLIA)
+   (declare-datatype Pair ((mk-pair (fst Int) (snd Int))))
+   (declare-const p Pair)
+   (assert (= (fst p) 3))
+   (assert (= (snd p) 4))
+   (assert (not (= p (mk-pair 3 4))))
+   (check-sat) ; unsat
+
+Optimization (MaxSMT / OMT)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: lisp
+
+   (set-logic QF_LIA)
+   (set-option :produce-models true)
+   (declare-const x Int)
+   (declare-const y Int)
+   (assert (<= (+ x y) 10))
+   (assert (>= x 0))
+   (assert (>= y 0))
+   (maximize (+ (* 2 x) y))
+   (check-sat)
+   (get-objectives)
+   (get-model)
+
+Constrained Horn Clauses (CHC)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: lisp
+
+   (set-logic HORN)
+   (declare-fun Inv (Int) Bool)
+   (assert (forall ((x Int)) (=> (= x 0) (Inv x))))
+   (assert (forall ((x Int)) (=> (and (Inv x) (< x 10)) (Inv (+ x 1)))))
+   (assert (forall ((x Int)) (=> (and (Inv x) (> x 10)) false)))
+   (check-sat)
+
+Run with ``./build/release/src/helix -horn chc.smt2`` or ``-o chc.engine=spacer``.
+
+Craig Interpolation & Proofs
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: lisp
+
+   (set-logic QF_LIA)
+   (set-option :produce-interpolants true)
+   (set-option :interpolant-check-mode true)
+   (declare-const a Int)
+   (declare-const b Int)
+   (assert (! (and (>= a 10) (= b (+ a 1))) :named p1))
+   (assert (! (<= b 5) :named p2))
+   (check-sat)
+   (get-interpolants p1 p2)
+
+Verify proofs using ``helix_proofcheck``:
+
+.. code-block:: bash
+
+   ./build/release/src/helix_proofcheck --resolute --no-oracle problem.smt2
+   ./build/release/src/helix_proofcheck --alethe problem.smt2
+   ./build/release/src/helix_proofcheck --lrat bv_unsat.smt2
+
+API Examples
+------------
+
+* **C++ API**: :doc:`docs/api/cpp.md </api/cpp>` and ``tests/api/test_cpp_api.cpp``
+* **C API**: :doc:`docs/api/c.md </api/c>` and ``tests/api/test_c_api.c``
+* **Python API**: :doc:`docs/api/python.md </api/python>` and ``tests/api/test_python_api_*.py``
