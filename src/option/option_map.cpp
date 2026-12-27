@@ -133,6 +133,26 @@ void OptionMap::init_defaults() {
     strings_split_limit_ = 5000;
     strings_fmf_ = false;
     strings_sat_bmc_ = false;
+    sygus_add_const_grammar_ = true;
+    sygus_min_grammar_ = true;
+    sygus_rewriter_ = SygusRewriterMode::EXTENDED;
+    sygus_repair_const_ = true;
+    sygus_stream_ = false;
+    sygus_max_size_ = 0;
+    sygus_pbe_ = true;
+    sygus_unif_ = true;
+    sygus_si_ = true;
+    sygus_inv_chc_ = true;
+    sygus_grammar_use_disj_ = true;
+    sygus_filter_sol_ = SygusFilterSolMode::NONE;
+    check_synth_sol_ = false;
+    produce_abducts_ = false;
+    check_abducts_ = false;
+    sygus_inst_ = SygusInstSetting::AUTO;
+    sygus_inst_mode_ = SygusInstMode::PRIORITY_INST;
+    sygus_inst_scope_ = SygusInstScope::IN;
+    sygus_inst_term_sel_ = SygusInstTermSel::MIN;
+    sygus_inference_ = SygusInferenceMode::OFF;
     logger_.set_loglevel(verbosity_);
     check_type_ = CheckType::FULL;
     simplify_check_type_ = CheckType::QUICK;
@@ -272,7 +292,27 @@ bool OptionMap::has_option(std::string_view key) const {
            key == smtlib::STRINGS_LEN_ABS ||
            key == smtlib::STRINGS_SPLIT_LIMIT ||
            key == smtlib::STRINGS_FMF ||
-           key == smtlib::STRINGS_SAT_BMC;
+           key == smtlib::STRINGS_SAT_BMC ||
+           key == smtlib::SYGUS_ADD_CONST_GRAMMAR ||
+           key == smtlib::SYGUS_MIN_GRAMMAR ||
+           key == smtlib::SYGUS_REWRITER ||
+           key == smtlib::SYGUS_REPAIR_CONST ||
+           key == smtlib::SYGUS_STREAM ||
+           key == smtlib::SYGUS_MAX_SIZE ||
+           key == smtlib::SYGUS_PBE ||
+           key == smtlib::SYGUS_UNIF ||
+           key == smtlib::SYGUS_SI ||
+           key == smtlib::SYGUS_INV_CHC ||
+           key == smtlib::SYGUS_GRAMMAR_USE_DISJ ||
+           key == smtlib::SYGUS_FILTER_SOL ||
+           key == smtlib::CHECK_SYNTH_SOL ||
+           key == smtlib::PRODUCE_ABDUCTS ||
+           key == smtlib::CHECK_ABDUCTS ||
+           key == smtlib::SYGUS_INST ||
+           key == smtlib::SYGUS_INST_MODE ||
+           key == smtlib::SYGUS_INST_SCOPE ||
+           key == smtlib::SYGUS_INST_TERM_SEL ||
+           key == smtlib::SYGUS_INFERENCE;
 }
 
 void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
@@ -287,7 +327,8 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
         key == ":chc.symex-max-depth" ||
         key == ":chc.symex-timeout-ms" ||
         key == ":chc.portfolio-max-rounds" ||
-        key == smtlib::STRINGS_SPLIT_LIMIT) {
+        key == smtlib::STRINGS_SPLIT_LIMIT ||
+        key == smtlib::SYGUS_MAX_SIZE) {
         set(key, static_cast<int64_t>(std::stoll(std::string(raw))));
     } else if (key == smtlib::REGULAR_OUTPUT_CHANNEL || key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL ||
                key == smtlib::PROOF_TRANSFORMATION || key == smtlib::PROOF_LEVEL ||
@@ -301,7 +342,14 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
                key == ":mcsat" ||
                key == ":opt.priority" || key == ":opt.maxsat_engine" ||
                key == ":opt.optsmt_engine" || key == ":opt.solution_prefix" ||
-               key == ":chc.engine" || key == ":chc.bv-encoding") {
+               key == ":chc.engine" || key == ":chc.bv-encoding" ||
+               key == smtlib::SYGUS_REWRITER ||
+               key == smtlib::SYGUS_FILTER_SOL ||
+               key == smtlib::SYGUS_INST ||
+               key == smtlib::SYGUS_INST_MODE ||
+               key == smtlib::SYGUS_INST_SCOPE ||
+               key == smtlib::SYGUS_INST_TERM_SEL ||
+               key == smtlib::SYGUS_INFERENCE) {
         set(key, std::string(raw));
     } else if (has_option(key)) {
         set(key, parse_bool(raw));
@@ -634,6 +682,88 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     }
     if (key == smtlib::STRINGS_FMF) { strings_fmf_ = as_bool(); return; }
     if (key == smtlib::STRINGS_SAT_BMC) { strings_sat_bmc_ = as_bool(); return; }
+    if (key == smtlib::SYGUS_ADD_CONST_GRAMMAR) { sygus_add_const_grammar_ = as_bool(); return; }
+    if (key == smtlib::SYGUS_MIN_GRAMMAR) { sygus_min_grammar_ = as_bool(); return; }
+    if (key == smtlib::SYGUS_REWRITER) {
+        std::string l = to_lower_copy(as_str());
+        if (l == "extended") sygus_rewriter_ = SygusRewriterMode::EXTENDED;
+        else if (l == "basic") sygus_rewriter_ = SygusRewriterMode::BASIC;
+        else if (l == "none") sygus_rewriter_ = SygusRewriterMode::NONE;
+        else throw SMTLIBException("Invalid :sygus-rewriter mode: " + l +
+                                   " (expected extended, basic, or none)");
+        return;
+    }
+    if (key == smtlib::SYGUS_REPAIR_CONST) { sygus_repair_const_ = as_bool(); return; }
+    if (key == smtlib::SYGUS_STREAM) { sygus_stream_ = as_bool(); return; }
+    if (key == smtlib::SYGUS_MAX_SIZE) {
+        const int64_t v = as_i64();
+        if (v < 0) throw SMTLIBException("Invalid :sygus-max-size: must be non-negative");
+        sygus_max_size_ = v;
+        return;
+    }
+    if (key == smtlib::SYGUS_PBE) { sygus_pbe_ = as_bool(); return; }
+    if (key == smtlib::SYGUS_UNIF) { sygus_unif_ = as_bool(); return; }
+    if (key == smtlib::SYGUS_SI) { sygus_si_ = as_bool(); return; }
+    if (key == smtlib::SYGUS_INV_CHC) { sygus_inv_chc_ = as_bool(); return; }
+    if (key == smtlib::SYGUS_GRAMMAR_USE_DISJ) { sygus_grammar_use_disj_ = as_bool(); return; }
+    if (key == smtlib::SYGUS_FILTER_SOL) {
+        std::string l = to_lower_copy(as_str());
+        if (l == "none") sygus_filter_sol_ = SygusFilterSolMode::NONE;
+        else if (l == "strong") sygus_filter_sol_ = SygusFilterSolMode::STRONG;
+        else if (l == "weak") sygus_filter_sol_ = SygusFilterSolMode::WEAK;
+        else throw SMTLIBException("Invalid :sygus-filter-sol mode: " + l +
+                                   " (expected none, strong, or weak)");
+        return;
+    }
+    if (key == smtlib::CHECK_SYNTH_SOL) { check_synth_sol_ = as_bool(); return; }
+    if (key == smtlib::PRODUCE_ABDUCTS) { produce_abducts_ = as_bool(); return; }
+    if (key == smtlib::CHECK_ABDUCTS) { check_abducts_ = as_bool(); return; }
+    if (key == smtlib::SYGUS_INST) {
+        std::string l = to_lower_copy(as_str());
+        if (l == "off") sygus_inst_ = SygusInstSetting::OFF;
+        else if (l == "auto") sygus_inst_ = SygusInstSetting::AUTO;
+        else if (l == "on") sygus_inst_ = SygusInstSetting::ON;
+        else if (l == "only") sygus_inst_ = SygusInstSetting::ONLY;
+        else throw SMTLIBException("Invalid :sygus-inst setting: " + l +
+                                   " (expected off, auto, on, or only)");
+        return;
+    }
+    if (key == smtlib::SYGUS_INST_MODE) {
+        std::string l = to_lower_copy(as_str());
+        if (l == "priority-inst") sygus_inst_mode_ = SygusInstMode::PRIORITY_INST;
+        else if (l == "priority-eval") sygus_inst_mode_ = SygusInstMode::PRIORITY_EVAL;
+        else if (l == "interleave") sygus_inst_mode_ = SygusInstMode::INTERLEAVE;
+        else throw SMTLIBException("Invalid :sygus-inst-mode: " + l +
+                                   " (expected priority-inst, priority-eval, or interleave)");
+        return;
+    }
+    if (key == smtlib::SYGUS_INST_SCOPE) {
+        std::string l = to_lower_copy(as_str());
+        if (l == "in") sygus_inst_scope_ = SygusInstScope::IN;
+        else if (l == "out") sygus_inst_scope_ = SygusInstScope::OUT;
+        else if (l == "both") sygus_inst_scope_ = SygusInstScope::BOTH;
+        else throw SMTLIBException("Invalid :sygus-inst-scope: " + l +
+                                   " (expected in, out, or both)");
+        return;
+    }
+    if (key == smtlib::SYGUS_INST_TERM_SEL) {
+        std::string l = to_lower_copy(as_str());
+        if (l == "min") sygus_inst_term_sel_ = SygusInstTermSel::MIN;
+        else if (l == "max") sygus_inst_term_sel_ = SygusInstTermSel::MAX;
+        else if (l == "both") sygus_inst_term_sel_ = SygusInstTermSel::BOTH;
+        else throw SMTLIBException("Invalid :sygus-inst-term-sel: " + l +
+                                   " (expected min, max, or both)");
+        return;
+    }
+    if (key == smtlib::SYGUS_INFERENCE) {
+        std::string l = to_lower_copy(as_str());
+        if (l == "off") sygus_inference_ = SygusInferenceMode::OFF;
+        else if (l == "try") sygus_inference_ = SygusInferenceMode::TRY;
+        else if (l == "on") sygus_inference_ = SygusInferenceMode::ON;
+        else throw SMTLIBException("Invalid :sygus-inference mode: " + l +
+                                   " (expected off, try, or on)");
+        return;
+    }
 
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
@@ -776,6 +906,76 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == smtlib::STRINGS_SPLIT_LIMIT) return strings_split_limit_;
     if (key == smtlib::STRINGS_FMF) return strings_fmf_;
     if (key == smtlib::STRINGS_SAT_BMC) return strings_sat_bmc_;
+    if (key == smtlib::SYGUS_ADD_CONST_GRAMMAR) return sygus_add_const_grammar_;
+    if (key == smtlib::SYGUS_MIN_GRAMMAR) return sygus_min_grammar_;
+    if (key == smtlib::SYGUS_REWRITER) {
+        switch (sygus_rewriter_) {
+            case SygusRewriterMode::NONE: return std::string("none");
+            case SygusRewriterMode::BASIC: return std::string("basic");
+            case SygusRewriterMode::EXTENDED: return std::string("extended");
+        }
+        return std::string("extended");
+    }
+    if (key == smtlib::SYGUS_REPAIR_CONST) return sygus_repair_const_;
+    if (key == smtlib::SYGUS_STREAM) return sygus_stream_;
+    if (key == smtlib::SYGUS_MAX_SIZE) return sygus_max_size_;
+    if (key == smtlib::SYGUS_PBE) return sygus_pbe_;
+    if (key == smtlib::SYGUS_UNIF) return sygus_unif_;
+    if (key == smtlib::SYGUS_SI) return sygus_si_;
+    if (key == smtlib::SYGUS_INV_CHC) return sygus_inv_chc_;
+    if (key == smtlib::SYGUS_GRAMMAR_USE_DISJ) return sygus_grammar_use_disj_;
+    if (key == smtlib::SYGUS_FILTER_SOL) {
+        switch (sygus_filter_sol_) {
+            case SygusFilterSolMode::NONE: return std::string("none");
+            case SygusFilterSolMode::STRONG: return std::string("strong");
+            case SygusFilterSolMode::WEAK: return std::string("weak");
+        }
+        return std::string("none");
+    }
+    if (key == smtlib::CHECK_SYNTH_SOL) return check_synth_sol_;
+    if (key == smtlib::PRODUCE_ABDUCTS) return produce_abducts_;
+    if (key == smtlib::CHECK_ABDUCTS) return check_abducts_;
+    if (key == smtlib::SYGUS_INST) {
+        switch (sygus_inst_) {
+            case SygusInstSetting::OFF: return std::string("off");
+            case SygusInstSetting::AUTO: return std::string("auto");
+            case SygusInstSetting::ON: return std::string("on");
+            case SygusInstSetting::ONLY: return std::string("only");
+        }
+        return std::string("auto");
+    }
+    if (key == smtlib::SYGUS_INST_MODE) {
+        switch (sygus_inst_mode_) {
+            case SygusInstMode::PRIORITY_INST: return std::string("priority-inst");
+            case SygusInstMode::PRIORITY_EVAL: return std::string("priority-eval");
+            case SygusInstMode::INTERLEAVE: return std::string("interleave");
+        }
+        return std::string("priority-inst");
+    }
+    if (key == smtlib::SYGUS_INST_SCOPE) {
+        switch (sygus_inst_scope_) {
+            case SygusInstScope::IN: return std::string("in");
+            case SygusInstScope::OUT: return std::string("out");
+            case SygusInstScope::BOTH: return std::string("both");
+        }
+        return std::string("in");
+    }
+    if (key == smtlib::SYGUS_INST_TERM_SEL) {
+        switch (sygus_inst_term_sel_) {
+            case SygusInstTermSel::MIN: return std::string("min");
+            case SygusInstTermSel::MAX: return std::string("max");
+            case SygusInstTermSel::BOTH: return std::string("both");
+        }
+        return std::string("min");
+    }
+    if (key == smtlib::SYGUS_INFERENCE) {
+        switch (sygus_inference_) {
+            case SygusInferenceMode::OFF: return std::string("off");
+            case SygusInferenceMode::TRY: return std::string("try");
+            case SygusInferenceMode::ON: return std::string("on");
+        }
+        return std::string("off");
+    }
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
 

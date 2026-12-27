@@ -32,6 +32,71 @@ bool is_one_of(std::string_view v, T... list) {
     return ((v == list) || ...);
 }
 
+enum class ScriptKind : uint8_t {
+    SingleCheckSat = 0,
+    Incremental = 1,
+    SygusOrAbduct = 2,
+};
+
+// Fast single-pass scan (ignoring SMT-LIB line comments, string literals, and
+// quoted symbols) to detect incremental commands (`push`, `pop`, `reset`,
+// `reset-assertions`, >1 `check-sat`) or SyGuS / abduction commands
+// (`synth-fun`, `synth-inv`, `check-synth`, `check-synth-next`,
+// `inv-constraint`, `get-abduct`, `get-abduct-next`, `find-synth`,
+// `find-synth-next`) that must run single-process without forking workers.
+ScriptKind classify_script(std::string_view content) {
+    size_t check_count = 0;
+    const size_t n = content.size();
+    bool in_str = false;
+    bool in_quote = false;
+    for (size_t i = 0; i < n; ++i) {
+        char c = content[i];
+        if (in_str) {
+            if (c == '"') {
+                if (i + 1 < n && content[i + 1] == '"') { ++i; continue; }
+                in_str = false;
+            }
+            continue;
+        }
+        if (in_quote) {
+            if (c == '|') in_quote = false;
+            continue;
+        }
+        if (c == ';') {
+            while (i < n && content[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '"') { in_str = true; continue; }
+        if (c == '|') { in_quote = true; continue; }
+        if (c == '(') {
+            size_t j = i + 1;
+            while (j < n && (content[j] == ' ' || content[j] == '\t' ||
+                             content[j] == '\r' || content[j] == '\n')) {
+                ++j;
+            }
+            size_t k = j;
+            while (k < n && content[k] != ' ' && content[k] != '\t' &&
+                   content[k] != '\r' && content[k] != '\n' &&
+                   content[k] != ')' && content[k] != '(' && content[k] != ';') {
+                ++k;
+            }
+            std::string_view cmd = content.substr(j, k - j);
+            if (is_one_of(cmd, "synth-fun", "synth-inv", "check-synth", "check-synth-next",
+                          "inv-constraint", "get-abduct", "get-abduct-next",
+                          "find-synth", "find-synth-next")) {
+                return ScriptKind::SygusOrAbduct;
+            }
+            if (cmd == "push" || cmd == "pop" || cmd == "reset" || cmd == "reset-assertions") {
+                return ScriptKind::Incremental;
+            }
+            if (cmd == "check-sat" || cmd == "check-sat-assuming") {
+                if (++check_count > 1) return ScriptKind::Incremental;
+            }
+        }
+    }
+    return ScriptKind::SingleCheckSat;
+}
+
 #ifdef HELIX_HAS_POSIX_FORK
 struct PipePair {
     int rfd = -1;
@@ -203,53 +268,7 @@ PortfolioStrategy PortfolioDriver::get_strategy(bool incremental,
 }
 
 bool PortfolioDriver::script_looks_incremental(std::string_view content) {
-    // Fast single-pass scan (ignoring SMT-LIB line comments and string literals)
-    // to detect `(push`, `(pop`, or >1 `(check-sat` commands.
-    size_t check_count = 0;
-    const size_t n = content.size();
-    bool in_str = false;
-    bool in_quote = false;
-    for (size_t i = 0; i < n; ++i) {
-        char c = content[i];
-        if (in_str) {
-            if (c == '"') {
-                if (i + 1 < n && content[i + 1] == '"') { ++i; continue; }
-                in_str = false;
-            }
-            continue;
-        }
-        if (in_quote) {
-            if (c == '|') in_quote = false;
-            continue;
-        }
-        if (c == ';') {
-            while (i < n && content[i] != '\n') ++i;
-            continue;
-        }
-        if (c == '"') { in_str = true; continue; }
-        if (c == '|') { in_quote = true; continue; }
-        if (c == '(') {
-            size_t j = i + 1;
-            while (j < n && (content[j] == ' ' || content[j] == '\t' ||
-                             content[j] == '\r' || content[j] == '\n')) {
-                ++j;
-            }
-            size_t k = j;
-            while (k < n && content[k] != ' ' && content[k] != '\t' &&
-                   content[k] != '\r' && content[k] != '\n' &&
-                   content[k] != ')' && content[k] != '(' && content[k] != ';') {
-                ++k;
-            }
-            std::string_view cmd = content.substr(j, k - j);
-            if (cmd == "push" || cmd == "pop" || cmd == "reset" || cmd == "reset-assertions") {
-                return true;
-            }
-            if (cmd == "check-sat" || cmd == "check-sat-assuming") {
-                if (++check_count > 1) return true;
-            }
-        }
-    }
-    return false;
+    return classify_script(content) != ScriptKind::SingleCheckSat;
 }
 
 uint64_t PortfolioDriver::resolve_total_timeout_ms() const {
@@ -268,10 +287,11 @@ uint64_t PortfolioDriver::resolve_total_timeout_ms() const {
 }
 
 int PortfolioDriver::run_script(const std::string& content, const std::string& filename) {
-    const bool effective_inc = cfg_.incremental || script_looks_incremental(content);
+    const ScriptKind kind = cfg_.incremental ? ScriptKind::Incremental : classify_script(content);
+    const bool single_process = (kind != ScriptKind::SingleCheckSat);
 
     SMTLIB2Parser parser(solver_, options_, out_);
-    if (!effective_inc) {
+    if (!single_process) {
         parser.set_portfolio_hook(
             [&](const std::function<void()>& continue_trailing) -> bool {
                 std::string logic =
@@ -304,7 +324,11 @@ int PortfolioDriver::run_script(const std::string& content, const std::string& f
                 return run_pool(strat, continue_trailing);
             });
     } else if (cfg_.dry_run) {
-        out_ << "; portfolio mode=incremental (single-process, no fork)\n";
+        if (kind == ScriptKind::SygusOrAbduct) {
+            out_ << "; portfolio mode=sygus (single-process, no fork)\n";
+        } else {
+            out_ << "; portfolio mode=incremental (single-process, no fork)\n";
+        }
         out_.flush();
         return 0;
     }

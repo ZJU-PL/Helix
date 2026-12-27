@@ -8,11 +8,13 @@
 #include "util/logger.hpp"
 #include "util/signal_handler.hpp"
 
+#include <cctype>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -33,6 +35,7 @@ static void usage() {
         << "  -r <num>             Use a different random seed.\n"
         << "  -smt2                Parse input as SMTLIB 2 script.\n"
         << "  -horn                Parse input as CHC/Horn SMTLIB 2 (implicit HORN logic & EOF check-sat).\n"
+        << "  -sygus, --sygus      Parse input as SyGuS-IF synthesis script (auto-enabled for .sl/.sy).\n"
         << "  -d                   Parse input as DIMACS benchmark.\n"
         << "  -wcnf                Parse input as MaxSAT WCNF benchmark.\n"
         << "  -opb                 Parse input as Pseudo-Boolean OPB benchmark.\n"
@@ -44,6 +47,12 @@ static void usage() {
         << "  --print-cores-full   Print full assertion terms instead of :named labels in timeout cores.\n"
         << "  --strings-fmf        Enable finite model finding for strings (length-bounded search).\n"
         << "  --strings-sat-bmc    Enable CaDiCaL bounded SAT solver for word equations.\n"
+        << "  --check-synth-sol    Independently verify every synthesized SyGuS solution.\n"
+        << "  --produce-abducts    Enable abduction generation (get-abduct / get-abduct-next).\n"
+        << "  --check-abducts      Enable and independently verify every produced abduct.\n"
+        << "  --sygus-inst[=mode]  Set SyGuS quantifier instantiation mode (off|auto|on|only; default if bare: on).\n"
+        << "  --sygus-inference[=mode] Set SyGuS function inference mode (off|try|on; default if bare: on).\n"
+        << "  --sygus-stream       Stream multiple SyGuS solutions.\n"
         << "  --use-portfolio      Enable built-in C++ staged portfolio driver (parse once, fork COW).\n"
         << "  --portfolio-dry-run  Print portfolio strategy stages for the input logic and exit.\n"
         << "  --portfolio-jobs <N> Max concurrent portfolio worker processes (default: 1).\n"
@@ -59,6 +68,7 @@ int main(int argc, char** argv) {
     enum class Mode { SMT2, DIMACS, WCNF, OPB, LP };
     Mode mode = Mode::SMT2;
     bool horn_mode = false;
+    bool sygus_mode = false;
     std::vector<std::pair<std::string, std::string>> pending_opts;
     bool ddfriendly = false;
     bool print_stats = false;
@@ -101,6 +111,9 @@ int main(int argc, char** argv) {
         } else if (arg == "-horn" || arg == "--horn" || arg == "--chc") {
             mode = Mode::SMT2;
             horn_mode = true;
+        } else if (arg == "-sygus" || arg == "--sygus") {
+            mode = Mode::SMT2;
+            sygus_mode = true;
         } else if (arg == "-d") {
             mode = Mode::DIMACS;
         } else if (arg == "-wcnf") {
@@ -133,6 +146,23 @@ int main(int argc, char** argv) {
             pending_opts.emplace_back(smtlib::STRINGS_FMF, "true");
         } else if (arg == "--strings-sat-bmc") {
             pending_opts.emplace_back(smtlib::STRINGS_SAT_BMC, "true");
+        } else if (arg == "--check-synth-sol") {
+            pending_opts.emplace_back(smtlib::CHECK_SYNTH_SOL, "true");
+        } else if (arg == "--produce-abducts") {
+            pending_opts.emplace_back(smtlib::PRODUCE_ABDUCTS, "true");
+        } else if (arg == "--check-abducts") {
+            pending_opts.emplace_back(smtlib::PRODUCE_ABDUCTS, "true");
+            pending_opts.emplace_back(smtlib::CHECK_ABDUCTS, "true");
+        } else if (arg == "--sygus-inst") {
+            pending_opts.emplace_back(smtlib::SYGUS_INST, "on");
+        } else if (constexpr std::string_view pfx = "--sygus-inst="; arg.rfind(pfx, 0) == 0) {
+            pending_opts.emplace_back(smtlib::SYGUS_INST, arg.substr(pfx.size()));
+        } else if (arg == "--sygus-inference") {
+            pending_opts.emplace_back(smtlib::SYGUS_INFERENCE, "on");
+        } else if (constexpr std::string_view pfx = "--sygus-inference="; arg.rfind(pfx, 0) == 0) {
+            pending_opts.emplace_back(smtlib::SYGUS_INFERENCE, arg.substr(pfx.size()));
+        } else if (arg == "--sygus-stream") {
+            pending_opts.emplace_back(smtlib::SYGUS_STREAM, "true");
         } else if (arg == "--use-portfolio") {
             use_portfolio = true;
         } else if (arg == "--portfolio-dry-run") {
@@ -170,6 +200,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    auto has_sygus_extension = [](std::string_view path) -> bool {
+        auto ends_ci = [&](std::string_view suffix) {
+            if (path.size() < suffix.size()) return false;
+            const size_t off = path.size() - suffix.size();
+            for (size_t j = 0; j < suffix.size(); ++j) {
+                const auto a = static_cast<unsigned char>(path[off + j]);
+                const auto b = static_cast<unsigned char>(suffix[j]);
+                if (std::tolower(a) != std::tolower(b)) return false;
+            }
+            return true;
+        };
+        return ends_ci(".sl") || ends_ci(".sy");
+    };
+    if (mode == Mode::SMT2 && !filename.empty() && has_sygus_extension(filename)) {
+        sygus_mode = true;
+    }
+
     SignalGuard signal_guard;
     HelixSolver solver(options);
     solver.attach_signal_flags(SignalHandler::cancel_flag(), SignalHandler::timeout_flag());
@@ -198,7 +245,7 @@ int main(int argc, char** argv) {
     } else if (mode == Mode::LP) {
         opt::LPParser parser(options, std::cout);
         rc = filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
-    } else if (use_portfolio && !horn_mode && !portfolio_cfg.incremental) {
+    } else if (use_portfolio && !horn_mode && !sygus_mode && !portfolio_cfg.incremental) {
         std::string content;
         std::string src_name = filename.empty() ? "<stdin>" : filename;
         if (filename.empty()) {

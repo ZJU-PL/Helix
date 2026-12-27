@@ -224,6 +224,7 @@ inline constexpr const char* SUCCESS = "success";
 inline constexpr const char* SAT = "sat";
 inline constexpr const char* UNKNOWN = "unknown";
 inline constexpr const char* UNSAT = "unsat";
+inline constexpr const char* INFEASIBLE = "infeasible";
 
 // Info keys
 inline constexpr const char* SMT_LIB_VERSION = ":smt-lib-version";
@@ -291,5 +292,27 @@ inline constexpr const char* STRINGS_LEN_ABS = ":strings-len-abs";
 inline constexpr const char* STRINGS_SPLIT_LIMIT = ":strings-split-limit";
 inline constexpr const char* STRINGS_FMF = ":strings-fmf";
 inline constexpr const char* STRINGS_SAT_BMC = ":strings-sat-bmc";
+
+// SyGuS, abduction, and SyGuS-based quantifier instantiation options
+inline constexpr const char* SYGUS_ADD_CONST_GRAMMAR = ":sygus-add-const-grammar";
+inline constexpr const char* SYGUS_MIN_GRAMMAR = ":sygus-min-grammar";
+inline constexpr const char* SYGUS_REWRITER = ":sygus-rewriter";
+inline constexpr const char* SYGUS_REPAIR_CONST = ":sygus-repair-const";
+inline constexpr const char* SYGUS_STREAM = ":sygus-stream";
+inline constexpr const char* SYGUS_MAX_SIZE = ":sygus-max-size";
+inline constexpr const char* SYGUS_PBE = ":sygus-pbe";
+inline constexpr const char* SYGUS_UNIF = ":sygus-unif";
+inline constexpr const char* SYGUS_SI = ":sygus-si";
+inline constexpr const char* SYGUS_INV_CHC = ":sygus-inv-chc";
+inline constexpr const char* SYGUS_GRAMMAR_USE_DISJ = ":sygus-grammar-use-disj";
+inline constexpr const char* SYGUS_FILTER_SOL = ":sygus-filter-sol";
+inline constexpr const char* CHECK_SYNTH_SOL = ":check-synth-sol";
+inline constexpr const char* PRODUCE_ABDUCTS = ":produce-abducts";
+inline constexpr const char* CHECK_ABDUCTS = ":check-abducts";
+inline constexpr const char* SYGUS_INST = ":sygus-inst";
+inline constexpr const char* SYGUS_INST_MODE = ":sygus-inst-mode";
+inline constexpr const char* SYGUS_INST_SCOPE = ":sygus-inst-scope";
+inline constexpr const char* SYGUS_INST_TERM_SEL = ":sygus-inst-term-sel";
+inline constexpr const char* SYGUS_INFERENCE = ":sygus-inference";
 
 } // namespace helix::smtlib

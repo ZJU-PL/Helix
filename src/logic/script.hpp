@@ -15,6 +15,10 @@ namespace helix {
 
 class ModelBase;
 
+namespace sygus {
+struct SygusGrammar;
+} // namespace sygus
+
 struct GetValueResult {
     Term* term;
     Term* value;
@@ -29,6 +33,24 @@ struct TimeoutCoreResult {
     ReasonUnknown reason = ReasonUnknown::NONE;
     std::vector<Term*> core;
     std::vector<std::string> core_names;
+};
+
+struct SynthFunSolution {
+    std::string name;
+    std::vector<TermVariable*> params;
+    Sort* ret_sort = nullptr;
+    Term* body = nullptr;
+};
+
+struct SynthResult {
+    SynthStatus status = SynthStatus::UNKNOWN;
+    std::vector<SynthFunSolution> solutions;
+};
+
+struct AbductResult {
+    LBool status = LBool::UNKNOWN;
+    std::string name;
+    Term* abduct = nullptr;
 };
 
 class Script {
@@ -82,6 +104,80 @@ public:
     virtual TimeoutCoreResult get_timeout_core(std::span<Term* const> assumptions = {}) {
         (void)assumptions;
         throw UnsupportedOperationException("get-timeout-core is not supported");
+    }
+
+    // SyGuS, abduction, and syntax-guided term synthesis commands
+    virtual void synth_fun(std::string_view name,
+                           std::span<TermVariable* const> params,
+                           Sort* ret_sort,
+                           const sygus::SygusGrammar* grammar = nullptr) {
+        (void)name;
+        (void)params;
+        (void)ret_sort;
+        (void)grammar;
+        throw UnsupportedOperationException("synth-fun is not supported");
+    }
+    virtual void synth_inv(std::string_view name,
+                           std::span<TermVariable* const> params,
+                           const sygus::SygusGrammar* grammar = nullptr) {
+        (void)name;
+        (void)params;
+        (void)grammar;
+        throw UnsupportedOperationException("synth-inv is not supported");
+    }
+    virtual TermVariable* declare_sygus_var(std::string_view name, Sort* sort) {
+        (void)name;
+        (void)sort;
+        throw UnsupportedOperationException("declare-var is not supported");
+    }
+    virtual void add_sygus_constraint(Term* constraint) {
+        (void)constraint;
+        throw UnsupportedOperationException("constraint is not supported");
+    }
+    virtual void add_sygus_assume(Term* assumption) {
+        (void)assumption;
+        throw UnsupportedOperationException("assume is not supported");
+    }
+    virtual void add_inv_constraint(std::string_view inv_fn,
+                                    std::string_view pre_fn,
+                                    std::string_view trans_fn,
+                                    std::string_view post_fn) {
+        (void)inv_fn;
+        (void)pre_fn;
+        (void)trans_fn;
+        (void)post_fn;
+        throw UnsupportedOperationException("inv-constraint is not supported");
+    }
+    virtual SynthResult check_synth() {
+        throw UnsupportedOperationException("check-synth is not supported");
+    }
+    virtual SynthResult check_synth_next() {
+        throw UnsupportedOperationException("check-synth-next is not supported");
+    }
+    virtual void set_sygus_feature(std::string_view feature, bool enabled) {
+        (void)feature;
+        (void)enabled;
+        throw UnsupportedOperationException("set-feature is not supported");
+    }
+    virtual AbductResult get_abduct(std::string_view name,
+                                    Term* goal,
+                                    const sygus::SygusGrammar* grammar = nullptr) {
+        (void)name;
+        (void)goal;
+        (void)grammar;
+        throw UnsupportedOperationException("get-abduct is not supported");
+    }
+    virtual AbductResult get_abduct_next() {
+        throw UnsupportedOperationException("get-abduct-next is not supported");
+    }
+    virtual Term* find_synth(std::string_view target,
+                             const sygus::SygusGrammar* grammar = nullptr) {
+        (void)target;
+        (void)grammar;
+        throw UnsupportedOperationException("find-synth is not supported");
+    }
+    virtual Term* find_synth_next() {
+        throw UnsupportedOperationException("find-synth-next is not supported");
     }
     virtual std::vector<Term*> get_interpolants(std::span<Term* const> partition,
                                                 std::span<const int> start_of_subtree) = 0;

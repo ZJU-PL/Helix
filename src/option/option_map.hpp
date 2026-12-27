@@ -81,6 +81,64 @@ enum class ModelCoresMode : uint8_t {
     NON_IMPLIED = 2,
 };
 
+enum class SygusRewriterMode : uint8_t {
+    NONE = 0,
+    BASIC = 1,
+    EXTENDED = 2,
+};
+
+enum class SygusFilterSolMode : uint8_t {
+    NONE = 0,
+    STRONG = 1,
+    WEAK = 2,
+};
+
+enum class SygusInstSetting : uint8_t {
+    OFF = 0,
+    AUTO = 1,
+    ON = 2,
+    ONLY = 3,
+};
+
+enum class SygusInstMode : uint8_t {
+    PRIORITY_INST = 0,
+    PRIORITY_EVAL = 1,
+    INTERLEAVE = 2,
+};
+
+enum class SygusInstScope : uint8_t {
+    IN = 0,
+    OUT = 1,
+    BOTH = 2,
+};
+
+enum class SygusInstTermSel : uint8_t {
+    MIN = 0,
+    MAX = 1,
+    BOTH = 2,
+};
+
+enum class SygusInferenceMode : uint8_t {
+    OFF = 0,
+    TRY = 1,
+    ON = 2,
+};
+
+enum class SynthStatus : uint8_t {
+    SOLUTION = 0,
+    NO_SOLUTION = 1,
+    UNKNOWN = 2,
+};
+
+inline const char* synth_status_to_string(SynthStatus s) noexcept {
+    switch (s) {
+        case SynthStatus::SOLUTION: return "solution";
+        case SynthStatus::NO_SOLUTION: return "infeasible";
+        case SynthStatus::UNKNOWN: return "unknown";
+    }
+    return "unknown";
+}
+
 using OptionValue = std::variant<bool, int64_t, double, std::string>;
 
 class OptionMap {
@@ -213,6 +271,28 @@ public:
     bool strings_fmf() const noexcept { return strings_fmf_; }
     bool strings_sat_bmc() const noexcept { return strings_sat_bmc_; }
 
+    // SyGuS, abduction, and SyGuS-based quantifier instantiation options
+    bool sygus_add_const_grammar() const noexcept { return sygus_add_const_grammar_; }
+    bool sygus_min_grammar() const noexcept { return sygus_min_grammar_; }
+    SygusRewriterMode sygus_rewriter() const noexcept { return sygus_rewriter_; }
+    bool sygus_repair_const() const noexcept { return sygus_repair_const_; }
+    bool sygus_stream() const noexcept { return sygus_stream_; }
+    int64_t sygus_max_size() const noexcept { return sygus_max_size_; }
+    bool sygus_pbe() const noexcept { return sygus_pbe_; }
+    bool sygus_unif() const noexcept { return sygus_unif_; }
+    bool sygus_si() const noexcept { return sygus_si_; }
+    bool sygus_inv_chc() const noexcept { return sygus_inv_chc_; }
+    bool sygus_grammar_use_disj() const noexcept { return sygus_grammar_use_disj_; }
+    SygusFilterSolMode sygus_filter_sol() const noexcept { return sygus_filter_sol_; }
+    bool check_synth_sol() const noexcept { return check_synth_sol_; }
+    bool produce_abducts() const noexcept { return produce_abducts_; }
+    bool check_abducts() const noexcept { return check_abducts_; }
+    SygusInstSetting sygus_inst() const noexcept { return sygus_inst_; }
+    SygusInstMode sygus_inst_mode() const noexcept { return sygus_inst_mode_; }
+    SygusInstScope sygus_inst_scope() const noexcept { return sygus_inst_scope_; }
+    SygusInstTermSel sygus_inst_term_sel() const noexcept { return sygus_inst_term_sel_; }
+    SygusInferenceMode sygus_inference() const noexcept { return sygus_inference_; }
+
     LogProxy& logger() const noexcept { return logger_; }
 
 private:
@@ -333,6 +413,26 @@ private:
     int64_t strings_split_limit_ = 5000;
     bool strings_fmf_ = false;
     bool strings_sat_bmc_ = false;
+    bool sygus_add_const_grammar_ = true;
+    bool sygus_min_grammar_ = true;
+    SygusRewriterMode sygus_rewriter_ = SygusRewriterMode::EXTENDED;
+    bool sygus_repair_const_ = true;
+    bool sygus_stream_ = false;
+    int64_t sygus_max_size_ = 0;
+    bool sygus_pbe_ = true;
+    bool sygus_unif_ = true;
+    bool sygus_si_ = true;
+    bool sygus_inv_chc_ = true;
+    bool sygus_grammar_use_disj_ = true;
+    SygusFilterSolMode sygus_filter_sol_ = SygusFilterSolMode::NONE;
+    bool check_synth_sol_ = false;
+    bool produce_abducts_ = false;
+    bool check_abducts_ = false;
+    SygusInstSetting sygus_inst_ = SygusInstSetting::AUTO;
+    SygusInstMode sygus_inst_mode_ = SygusInstMode::PRIORITY_INST;
+    SygusInstScope sygus_inst_scope_ = SygusInstScope::IN;
+    SygusInstTermSel sygus_inst_term_sel_ = SygusInstTermSel::MIN;
+    SygusInferenceMode sygus_inference_ = SygusInferenceMode::OFF;
 };
 
 } // namespace helix
