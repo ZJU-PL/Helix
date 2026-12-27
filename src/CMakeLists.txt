@@ -9,6 +9,7 @@ add_library(helix_core STATIC
     logic/print_term.cpp
     logic/term_utils.cpp
     logic/formula_let.cpp
+    logic/term_translator.cpp
     # option
     option/option_map.cpp
     # dpll
@@ -135,6 +136,9 @@ add_library(helix_core STATIC
     chc/chc_kind.cpp
     chc/chc_tpa.cpp
     chc/chc_solver.cpp
+    # sygus (Syntax-Guided Synthesis engine)
+    sygus/sygus_rewriter.cpp
+    sygus/sygus_eval.cpp
     # proof
     proof/resolute_rules.cpp
     proof/proof_tracker.cpp

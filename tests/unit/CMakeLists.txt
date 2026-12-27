@@ -39,3 +39,11 @@ foreach(suite IN ITEMS
     add_test(NAME "helix.${suite}" COMMAND helix_unit_tests "${suite}")
     set_tests_properties("helix.${suite}" PROPERTIES LABELS "unit")
 endforeach()
+
+add_executable(test_sygus_wave1_infra test_sygus_wave1_infra.cpp)
+target_link_libraries(test_sygus_wave1_infra PRIVATE Helix::core Helix::warnings)
+if(HELIX_IPO_ENABLED)
+    set_property(TARGET test_sygus_wave1_infra PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+endif()
+add_test(NAME "helix.sygus_wave1_infra" COMMAND test_sygus_wave1_infra)
+set_tests_properties("helix.sygus_wave1_infra" PROPERTIES LABELS "unit")
