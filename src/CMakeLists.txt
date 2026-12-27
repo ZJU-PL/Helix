@@ -326,6 +326,7 @@ set(HELIX_API_SOURCES
     api/api_tactic.cpp
     api/api_opt.cpp
     api/api_fixedpoint.cpp
+    api/api_sygus.cpp
     util/library_info.cpp
 )
 

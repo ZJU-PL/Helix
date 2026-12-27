@@ -1047,6 +1047,198 @@ void test_model_diagnostics_api() {
     std::cout << "[PASS] test_model_diagnostics_api\n";
 }
 
+void test_sygus_and_abduct_cpp_api() {
+    // 1. LIA max2 with :check-synth-sol true
+    {
+        helix::context c;
+        helix::sygus sy(c, "LIA");
+        helix::params p(c);
+        p.set("check_synth_sol", true);
+        sy.set(p);
+
+        helix::expr x = sy.declare_var("x", c.int_sort());
+        helix::expr y = sy.declare_var("y", c.int_sort());
+        helix::func_decl f = sy.synth_fun("max2", {c.int_sort(), c.int_sort()}, c.int_sort());
+        sy.add_constraint(f(x, y) >= x);
+        sy.add_constraint(f(x, y) >= y);
+        sy.add_constraint(f(x, y) == x || f(x, y) == y);
+
+        check(sy.check_synth() == helix::synth_solution, "C++ API max2 solution");
+        check(sy.num_solutions() == 1, "C++ API max2 num_solutions == 1");
+        check(sy.solution_string().find("(define-fun max2") != std::string::npos,
+              "C++ API max2 solution_string");
+        helix::expr body = sy.solution(0);
+        check(body.is_int(), "C++ API max2 body sort Int");
+    }
+
+    // 2. PBE-BV8 synthesis + PBE-Strings synthesis
+    {
+        helix::context c;
+        helix::sygus sy(c, "BV");
+        helix::params p(c);
+        p.set("check_synth_sol", true);
+        sy.set(p);
+
+        helix::sort bv8 = c.bv_sort(8);
+        helix::func_decl f = sy.synth_fun("clear_lsb", {bv8}, bv8);
+        sy.add_constraint(f(c.bv_val(0x01, 8)) == c.bv_val(0x00, 8));
+        sy.add_constraint(f(c.bv_val(0x03, 8)) == c.bv_val(0x02, 8));
+        sy.add_constraint(f(c.bv_val(0x05, 8)) == c.bv_val(0x04, 8));
+        sy.add_constraint(f(c.bv_val(0xFE, 8)) == c.bv_val(0xFE, 8));
+        check(sy.check_synth() == helix::synth_solution, "C++ API PBE-BV8 solution");
+        check(sy.solution_string().find("(define-fun clear_lsb") != std::string::npos,
+              "C++ API PBE-BV8 define-fun");
+    }
+
+    {
+        helix::context c;
+        helix::expr_vector parsed = c.parse_string(
+            "(declare-fun s_ex () String)\n"
+            "(assert (= s_ex \"hi\"))\n");
+        helix::sort str_s = parsed[0].arg(0).get_sort();
+        helix::sygus sy(c, "SLIA");
+        helix::params p(c);
+        p.set("check_synth_sol", true);
+        sy.set(p);
+
+        helix::func_decl f = sy.synth_fun("concat2", {str_s, str_s}, str_s);
+        helix::sort_vector sv(c);
+        helix::func_decl_vector dv(c);
+        dv.push_back(f);
+        helix::expr_vector exs = c.parse_string(
+            "(assert (= (concat2 \"hi\" \"!\") \"hi!\"))\n"
+            "(assert (= (concat2 \"ok\" \"?\") \"ok?\"))\n"
+            "(assert (= (concat2 \"a\" \"b\") \"ab\"))\n",
+            sv, dv);
+        for (unsigned i = 0; i < exs.size(); ++i) sy.add_constraint(exs[i]);
+        check(sy.check_synth() == helix::synth_solution, "C++ API PBE-Strings solution");
+        check(sy.solution_string().find("str.++") != std::string::npos,
+              "C++ API PBE-Strings uses str.++");
+    }
+
+    // 3. Restricted grammar (including add_op_rule for ite) + check_synth_next + NO_SOLUTION
+    {
+        helix::context c;
+        helix::expr px = c.int_const("rx");
+        helix::expr py = c.int_const("ry");
+        helix::expr Start = c.int_const("Start");
+        helix::expr Cond = c.bool_const("Cond");
+        helix::sygus_grammar gm(c, {px, py});
+        gm.add_nt(Start);
+        gm.add_nt(Cond);
+        gm.add_any_variable(Start);
+        gm.add_op_rule(Start, "ite", {Cond, Start, Start});
+        gm.add_rule(Cond, Start >= Start);
+        helix::sygus sym(c, "LIA");
+        helix::expr vx0 = sym.declare_var("vx0", c.int_sort());
+        helix::expr vy0 = sym.declare_var("vy0", c.int_sort());
+        helix::func_decl fm = sym.synth_fun("max2_g", {c.int_sort(), c.int_sort()}, c.int_sort(), gm);
+        sym.add_constraint(fm(vx0, vy0) >= vx0 && fm(vx0, vy0) >= vy0 &&
+                           (fm(vx0, vy0) == vx0 || fm(vx0, vy0) == vy0));
+        check(sym.check_synth() == helix::synth_solution, "C++ API restricted ite max2 solution");
+        check(sym.solution_string().find(">=") != std::string::npos,
+              "C++ API restricted ite max2 preserves >=");
+
+        helix::sygus_grammar g(c, {px});
+        g.add_nt(Start);
+        g.add_any_variable(Start);
+        g.add_rule(Start, c.int_val(1));
+        g.add_rule(Start, Start + Start);
+
+        helix::sygus sy(c, "LIA");
+        helix::expr vx = sy.declare_var("vx", c.int_sort());
+        helix::func_decl f = sy.synth_fun("inc", {c.int_sort()}, c.int_sort(), g);
+        sy.add_constraint(f(vx) > vx);
+
+        check(sy.check_synth() == helix::synth_solution, "C++ API restricted sol 1");
+        std::string s1 = sy.solution_string();
+        check(sy.check_synth_next() == helix::synth_solution, "C++ API restricted sol 2");
+        std::string s2 = sy.solution_string();
+        check(s1 != s2, "C++ API check_synth_next distinct");
+
+        // Finite grammar infeasible
+        helix::sygus_grammar gf(c, {px});
+        gf.add_nt(Start);
+        gf.add_rule(Start, c.int_val(0));
+        gf.add_rule(Start, c.int_val(2));
+        helix::sygus sy2(c, "LIA");
+        helix::expr vx2 = sy2.declare_var("vx2", c.int_sort());
+        helix::func_decl f2 = sy2.synth_fun("imposs", {c.int_sort()}, c.int_sort(), gf);
+        sy2.add_constraint(f2(vx2) == c.int_val(1));
+        check(sy2.check_synth() == helix::synth_no_solution, "C++ API finite grammar NO_SOLUTION");
+    }
+
+    // 4. synth_inv + inv_constraint (CHC bridge)
+    {
+        helix::context c;
+        helix::sygus sy(c, "LIA");
+        helix::params p(c);
+        p.set("check_synth_sol", true);
+        sy.set(p);
+
+        helix::expr i = c.int_const("ci");
+        helix::expr ip = c.int_const("cip");
+        helix::func_decl inv = sy.synth_inv("loop_inv", {c.int_sort()});
+        helix::func_decl pre = sy.define_fun("pre", {i}, c.bool_sort(), i == 0);
+        helix::func_decl trans = sy.define_fun("trans", {i, ip}, c.bool_sort(), ip == i + 1);
+        helix::func_decl post = sy.define_fun("post", {i}, c.bool_sort(), i >= 0);
+        sy.add_inv_constraint(inv, pre, trans, post);
+
+        check(sy.check_synth() == helix::synth_solution, "C++ API synth_inv solution");
+        check(sy.solution_string().find("(define-fun loop_inv") != std::string::npos,
+              "C++ API synth_inv define-fun");
+    }
+
+    // 5. Solver get_abduct + get_abduct_next (default & user grammar)
+    {
+        helix::context c;
+        helix::solver s(c, "QF_LIA");
+        helix::params p(c);
+        p.set("check_abducts", true);
+        s.set(p);
+
+        helix::expr x = c.int_const("ab_x");
+        helix::expr y = c.int_const("ab_y");
+        s.add(x >= 0);
+        helix::expr goal = (x + y >= 2);
+
+        helix::expr a1(c), a2(c);
+        check(s.get_abduct("A", goal, a1) == helix::sat, "C++ API get_abduct default sat");
+        check(s.get_abduct_next(a2) == helix::sat, "C++ API get_abduct_next sat");
+        check(!helix::eq(a1, a2), "C++ API get_abduct_next distinct");
+
+        // Restricted grammar with >= only
+        helix::expr B = c.bool_const("B");
+        helix::expr I = c.int_const("I");
+        helix::sygus_grammar ga(c);
+        ga.add_nt(B);
+        ga.add_nt(I);
+        ga.add_rule(B, I >= I);
+        ga.add_rule(I, x);
+        ga.add_rule(I, y);
+        ga.add_rule(I, c.int_val(0));
+        ga.add_rule(I, c.int_val(2));
+        helix::expr a3(c);
+        check(s.get_abduct("AR", goal, ga, a3) == helix::sat, "C++ API get_abduct grammar sat");
+        check(a3.to_string().find(">=") != std::string::npos,
+              "C++ API get_abduct grammar preserves >=");
+    }
+
+    // 6. Solver sygus_inst="only" on quantified NIA (UNSAT + bounded SAT)
+    {
+        helix::context c;
+        helix::solver s(c, "NIA");
+        helix::params p(c);
+        p.set("sygus_inst", "only");
+        s.set(p);
+        helix::expr x = c.int_const("nx");
+        s.add(helix::forall(x, x * x > 0));
+        check(s.check() == helix::unsat, "C++ API sygus_inst=only NIA UNSAT");
+    }
+
+    std::cout << "[PASS] test_sygus_and_abduct_cpp_api\n";
+}
+
 } // namespace
 
 int run_cpp_api_advanced_tests() {
@@ -1060,6 +1252,7 @@ int run_cpp_api_advanced_tests() {
     test_randomized_advanced_fuzz();
     test_user_propagator();
     test_model_diagnostics_api();
+    test_sygus_and_abduct_cpp_api();
     std::cout << "All advanced C++20 API tests passed!\n";
     return 0;
 }

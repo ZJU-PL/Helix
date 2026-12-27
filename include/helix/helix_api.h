@@ -65,6 +65,8 @@ HELIX_DEFINE_TYPE(Helix_probe);
 HELIX_DEFINE_TYPE(Helix_apply_result);
 HELIX_DEFINE_TYPE(Helix_optimize);
 HELIX_DEFINE_TYPE(Helix_fixedpoint);
+HELIX_DEFINE_TYPE(Helix_sygus);
+HELIX_DEFINE_TYPE(Helix_sygus_grammar);
 
 typedef const char* Helix_string;
 typedef const char* Helix_char_ptr;
@@ -78,6 +80,12 @@ typedef enum {
     HELIX_L_UNDEF =  0,
     HELIX_L_TRUE  =  1
 } Helix_lbool;
+
+typedef enum {
+    HELIX_SYNTH_UNKNOWN     = 0,
+    HELIX_SYNTH_SOLUTION    = 1,
+    HELIX_SYNTH_NO_SOLUTION = 2
+} Helix_synth_status;
 
 typedef enum {
     HELIX_BLOCK_MODELS_LITERALS = 0,
@@ -1244,6 +1252,76 @@ HELIX_API Helix_ast_vector Helix_fixedpoint_from_file(Helix_context c, Helix_fix
                                                       Helix_string s);
 HELIX_API void Helix_fixedpoint_push(Helix_context c, Helix_fixedpoint d);
 HELIX_API void Helix_fixedpoint_pop(Helix_context c, Helix_fixedpoint d);
+
+/* =========================================================================
+ * Syntax-Guided Synthesis (SyGuS) & Abduction API
+ * ========================================================================= */
+
+HELIX_API Helix_sygus_grammar Helix_mk_sygus_grammar(Helix_context c,
+                                                     unsigned num_bound_vars,
+                                                     Helix_ast const bound_vars[]);
+HELIX_API void Helix_sygus_grammar_inc_ref(Helix_context c, Helix_sygus_grammar g);
+HELIX_API void Helix_sygus_grammar_dec_ref(Helix_context c, Helix_sygus_grammar g);
+HELIX_API unsigned Helix_sygus_grammar_add_nt(Helix_context c, Helix_sygus_grammar g,
+                                              Helix_ast nt);
+HELIX_API void Helix_sygus_grammar_add_rule(Helix_context c, Helix_sygus_grammar g,
+                                            Helix_ast nt, Helix_ast rule);
+HELIX_API void Helix_sygus_grammar_add_op_rule(Helix_context c, Helix_sygus_grammar g,
+                                               Helix_ast nt, Helix_string op_name,
+                                               unsigned num_args, Helix_ast const arg_nts[]);
+HELIX_API void Helix_sygus_grammar_add_any_constant(Helix_context c, Helix_sygus_grammar g,
+                                                    Helix_ast nt);
+HELIX_API void Helix_sygus_grammar_add_any_variable(Helix_context c, Helix_sygus_grammar g,
+                                                    Helix_ast nt);
+HELIX_API Helix_string Helix_sygus_grammar_to_string(Helix_context c, Helix_sygus_grammar g);
+
+HELIX_API Helix_sygus Helix_mk_sygus(Helix_context c);
+HELIX_API Helix_sygus Helix_mk_sygus_for_logic(Helix_context c, Helix_string logic);
+HELIX_API void Helix_sygus_inc_ref(Helix_context c, Helix_sygus sy);
+HELIX_API void Helix_sygus_dec_ref(Helix_context c, Helix_sygus sy);
+HELIX_API void Helix_sygus_set_params(Helix_context c, Helix_sygus sy, Helix_params p);
+HELIX_API Helix_ast Helix_sygus_declare_var(Helix_context c, Helix_sygus sy,
+                                            Helix_string name, Helix_sort sort);
+HELIX_API void Helix_sygus_declare_var_ast(Helix_context c, Helix_sygus sy, Helix_ast var);
+HELIX_API Helix_func_decl Helix_sygus_synth_fun(Helix_context c, Helix_sygus sy,
+                                                Helix_string name,
+                                                unsigned num_params,
+                                                Helix_sort const param_sorts[],
+                                                Helix_sort ret_sort,
+                                                Helix_sygus_grammar opt_grammar);
+HELIX_API Helix_func_decl Helix_sygus_synth_inv(Helix_context c, Helix_sygus sy,
+                                                Helix_string name,
+                                                unsigned num_params,
+                                                Helix_sort const param_sorts[],
+                                                Helix_sygus_grammar opt_grammar);
+HELIX_API Helix_func_decl Helix_sygus_define_fun(Helix_context c, Helix_sygus sy,
+                                                 Helix_string name,
+                                                 unsigned num_params,
+                                                 Helix_ast const params[],
+                                                 Helix_sort ret_sort,
+                                                 Helix_ast body);
+HELIX_API void Helix_sygus_add_constraint(Helix_context c, Helix_sygus sy, Helix_ast fml);
+HELIX_API void Helix_sygus_add_assume(Helix_context c, Helix_sygus sy, Helix_ast fml);
+HELIX_API void Helix_sygus_add_inv_constraint(Helix_context c, Helix_sygus sy,
+                                              Helix_func_decl inv,
+                                              Helix_func_decl pre,
+                                              Helix_func_decl trans,
+                                              Helix_func_decl post);
+HELIX_API void Helix_sygus_push(Helix_context c, Helix_sygus sy);
+HELIX_API void Helix_sygus_pop(Helix_context c, Helix_sygus sy, unsigned n);
+HELIX_API void Helix_sygus_reset(Helix_context c, Helix_sygus sy);
+HELIX_API Helix_synth_status Helix_sygus_check_synth(Helix_context c, Helix_sygus sy);
+HELIX_API Helix_synth_status Helix_sygus_check_synth_next(Helix_context c, Helix_sygus sy);
+HELIX_API unsigned Helix_sygus_get_num_solutions(Helix_context c, Helix_sygus sy);
+HELIX_API Helix_ast Helix_sygus_get_solution(Helix_context c, Helix_sygus sy, unsigned idx);
+HELIX_API Helix_string Helix_sygus_get_solution_string(Helix_context c, Helix_sygus sy);
+
+HELIX_API Helix_lbool Helix_solver_get_abduct(Helix_context c, Helix_solver s,
+                                              Helix_string name, Helix_ast goal,
+                                              Helix_sygus_grammar opt_grammar,
+                                              Helix_ast* out_abduct);
+HELIX_API Helix_lbool Helix_solver_get_abduct_next(Helix_context c, Helix_solver s,
+                                                   Helix_ast* out_abduct);
 
 #ifdef __cplusplus
 }

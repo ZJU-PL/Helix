@@ -70,6 +70,8 @@ class stats;
 class solver;
 class optimize;
 class fixedpoint;
+class sygus_grammar;
+class sygus;
 class goal;
 class apply_result;
 class tactic;
@@ -1763,6 +1765,24 @@ public:
     cube_generator cubes() { return cube_generator(*this); }
     cube_generator cubes(expr_vector& vars) { return cube_generator(*this, vars); }
 
+    check_result get_abduct(const char* name, const expr& goal, expr& out_abduct) {
+        check_context(*this, goal);
+        Helix_ast raw = nullptr;
+        Helix_lbool r = Helix_solver_get_abduct(ctx(), s_, name, goal, nullptr, &raw);
+        check_error();
+        if (r == HELIX_L_TRUE && raw) out_abduct = expr(ctx(), raw);
+        return to_check_result(r);
+    }
+    check_result get_abduct(const char* name, const expr& goal,
+                            const sygus_grammar& g, expr& out_abduct);
+    check_result get_abduct_next(expr& out_abduct) {
+        Helix_ast raw = nullptr;
+        Helix_lbool r = Helix_solver_get_abduct_next(ctx(), s_, &raw);
+        check_error();
+        if (r == HELIX_L_TRUE && raw) out_abduct = expr(ctx(), raw);
+        return to_check_result(r);
+    }
+
     friend std::ostream& operator<<(std::ostream& out, const solver& s) { return out << s.to_smt2(); }
 };
 
@@ -2216,6 +2236,319 @@ public:
     }
 
     friend std::ostream& operator<<(std::ostream& out, const fixedpoint& fp) { return out << fp.to_string(); }
+};
+
+enum synth_status {
+    synth_unknown     = HELIX_SYNTH_UNKNOWN,
+    synth_solution    = HELIX_SYNTH_SOLUTION,
+    synth_no_solution = HELIX_SYNTH_NO_SOLUTION
+};
+
+inline synth_status to_synth_status(Helix_synth_status s) noexcept {
+    switch (s) {
+        case HELIX_SYNTH_SOLUTION:    return synth_solution;
+        case HELIX_SYNTH_NO_SOLUTION: return synth_no_solution;
+        default:                      return synth_unknown;
+    }
+}
+
+class sygus_grammar : public object {
+    Helix_sygus_grammar g_ = nullptr;
+    void init(Helix_sygus_grammar g) {
+        g_ = g;
+        if (g_) Helix_sygus_grammar_inc_ref(ctx(), g_);
+    }
+public:
+    explicit sygus_grammar(context& c) : object(c) {
+        init(Helix_mk_sygus_grammar(c, 0, nullptr));
+        check_error();
+    }
+    sygus_grammar(context& c, const expr_vector& bound_vars) : object(c) {
+        std::vector<Helix_ast> raw;
+        raw.reserve(bound_vars.size());
+        for (unsigned i = 0; i < bound_vars.size(); ++i) {
+            check_context(*this, bound_vars[i]);
+            raw.push_back(bound_vars[i]);
+        }
+        init(Helix_mk_sygus_grammar(c, static_cast<unsigned>(raw.size()), raw.data()));
+        check_error();
+    }
+    sygus_grammar(context& c, std::initializer_list<expr> bound_vars) : object(c) {
+        std::vector<Helix_ast> raw;
+        raw.reserve(bound_vars.size());
+        for (const expr& e : bound_vars) {
+            check_context(*this, e);
+            raw.push_back(e);
+        }
+        init(Helix_mk_sygus_grammar(c, static_cast<unsigned>(raw.size()), raw.data()));
+        check_error();
+    }
+    sygus_grammar(context& c, Helix_sygus_grammar g) : object(c) { init(g); }
+    sygus_grammar(const sygus_grammar& o) : object(o) { init(o.g_); }
+    sygus_grammar(sygus_grammar&& o) noexcept : object(o), g_(o.g_) { o.g_ = nullptr; }
+    ~sygus_grammar() override { if (g_) Helix_sygus_grammar_dec_ref(ctx(), g_); }
+    sygus_grammar& operator=(const sygus_grammar& o) {
+        if (this != &o) {
+            if (o.g_) Helix_sygus_grammar_inc_ref(o.ctx(), o.g_);
+            if (g_) Helix_sygus_grammar_dec_ref(ctx(), g_);
+            ctx_ = o.ctx_;
+            g_ = o.g_;
+        }
+        return *this;
+    }
+    operator Helix_sygus_grammar() const noexcept { return g_; }
+
+    unsigned add_nt(const expr& nt) {
+        check_context(*this, nt);
+        unsigned id = Helix_sygus_grammar_add_nt(ctx(), g_, nt);
+        check_error();
+        return id;
+    }
+    void add_rule(const expr& nt, const expr& rule) {
+        check_context(*this, nt);
+        check_context(*this, rule);
+        Helix_sygus_grammar_add_rule(ctx(), g_, nt, rule);
+        check_error();
+    }
+    void add_op_rule(const expr& nt, const char* op_name, const expr_vector& arg_nts) {
+        check_context(*this, nt);
+        std::vector<Helix_ast> raw;
+        raw.reserve(arg_nts.size());
+        for (unsigned i = 0; i < arg_nts.size(); ++i) {
+            check_context(*this, arg_nts[i]);
+            raw.push_back(arg_nts[i]);
+        }
+        Helix_sygus_grammar_add_op_rule(
+            ctx(), g_, nt, op_name, static_cast<unsigned>(raw.size()), raw.data());
+        check_error();
+    }
+    void add_op_rule(const expr& nt, const char* op_name, std::initializer_list<expr> arg_nts) {
+        expr_vector ev(ctx());
+        for (const expr& e : arg_nts) ev.push_back(e);
+        add_op_rule(nt, op_name, ev);
+    }
+    void add_any_constant(const expr& nt) {
+        check_context(*this, nt);
+        Helix_sygus_grammar_add_any_constant(ctx(), g_, nt);
+        check_error();
+    }
+    void add_any_variable(const expr& nt) {
+        check_context(*this, nt);
+        Helix_sygus_grammar_add_any_variable(ctx(), g_, nt);
+        check_error();
+    }
+    std::string to_string() const {
+        std::string r = Helix_sygus_grammar_to_string(ctx(), g_);
+        check_error();
+        return r;
+    }
+    friend std::ostream& operator<<(std::ostream& out, const sygus_grammar& g) {
+        return out << g.to_string();
+    }
+};
+
+inline check_result solver::get_abduct(const char* name, const expr& goal,
+                                       const sygus_grammar& g, expr& out_abduct) {
+    check_context(*this, goal);
+    check_context(*this, g);
+    Helix_ast raw = nullptr;
+    Helix_lbool r = Helix_solver_get_abduct(ctx(), s_, name, goal, g, &raw);
+    check_error();
+    if (r == HELIX_L_TRUE && raw) out_abduct = expr(ctx(), raw);
+    return to_check_result(r);
+}
+
+class sygus : public object {
+    Helix_sygus sy_ = nullptr;
+    void init(Helix_sygus sy) {
+        sy_ = sy;
+        if (sy_) Helix_sygus_inc_ref(ctx(), sy_);
+    }
+public:
+    explicit sygus(context& c) : object(c) {
+        init(Helix_mk_sygus(c));
+        check_error();
+    }
+    sygus(context& c, const char* logic) : object(c) {
+        init(Helix_mk_sygus_for_logic(c, logic));
+        check_error();
+    }
+    sygus(context& c, Helix_sygus sy) : object(c) { init(sy); }
+    sygus(const sygus& o) : object(o) { init(o.sy_); }
+    sygus(sygus&& o) noexcept : object(o), sy_(o.sy_) { o.sy_ = nullptr; }
+    ~sygus() override { if (sy_) Helix_sygus_dec_ref(ctx(), sy_); }
+    sygus& operator=(const sygus& o) {
+        if (this != &o) {
+            if (o.sy_) Helix_sygus_inc_ref(o.ctx(), o.sy_);
+            if (sy_) Helix_sygus_dec_ref(ctx(), sy_);
+            ctx_ = o.ctx_;
+            sy_ = o.sy_;
+        }
+        return *this;
+    }
+    operator Helix_sygus() const noexcept { return sy_; }
+
+    void set(const params& p) {
+        check_context(*this, p);
+        Helix_sygus_set_params(ctx(), sy_, p);
+        check_error();
+    }
+    expr declare_var(const char* name, const sort& s) {
+        check_context(*this, s);
+        Helix_ast raw = Helix_sygus_declare_var(ctx(), sy_, name, s);
+        check_error();
+        return expr(ctx(), raw);
+    }
+    void declare_var(const expr& var) {
+        check_context(*this, var);
+        Helix_sygus_declare_var_ast(ctx(), sy_, var);
+        check_error();
+    }
+    func_decl synth_fun(const char* name, const sort_vector& param_sorts, const sort& ret_sort) {
+        check_context(*this, ret_sort);
+        std::vector<Helix_sort> raw;
+        raw.reserve(param_sorts.size());
+        for (unsigned i = 0; i < param_sorts.size(); ++i) {
+            check_context(*this, param_sorts[i]);
+            raw.push_back(param_sorts[i]);
+        }
+        Helix_func_decl fd = Helix_sygus_synth_fun(
+            ctx(), sy_, name, static_cast<unsigned>(raw.size()), raw.data(), ret_sort, nullptr);
+        check_error();
+        return func_decl(ctx(), fd);
+    }
+    func_decl synth_fun(const char* name, const sort_vector& param_sorts, const sort& ret_sort,
+                        const sygus_grammar& g) {
+        check_context(*this, ret_sort);
+        check_context(*this, g);
+        std::vector<Helix_sort> raw;
+        raw.reserve(param_sorts.size());
+        for (unsigned i = 0; i < param_sorts.size(); ++i) {
+            check_context(*this, param_sorts[i]);
+            raw.push_back(param_sorts[i]);
+        }
+        Helix_func_decl fd = Helix_sygus_synth_fun(
+            ctx(), sy_, name, static_cast<unsigned>(raw.size()), raw.data(), ret_sort, g);
+        check_error();
+        return func_decl(ctx(), fd);
+    }
+    func_decl synth_fun(const char* name, std::initializer_list<sort> param_sorts,
+                        const sort& ret_sort) {
+        sort_vector sv(ctx());
+        for (const sort& s : param_sorts) sv.push_back(s);
+        return synth_fun(name, sv, ret_sort);
+    }
+    func_decl synth_fun(const char* name, std::initializer_list<sort> param_sorts,
+                        const sort& ret_sort, const sygus_grammar& g) {
+        sort_vector sv(ctx());
+        for (const sort& s : param_sorts) sv.push_back(s);
+        return synth_fun(name, sv, ret_sort, g);
+    }
+    func_decl synth_inv(const char* name, const sort_vector& param_sorts) {
+        std::vector<Helix_sort> raw;
+        raw.reserve(param_sorts.size());
+        for (unsigned i = 0; i < param_sorts.size(); ++i) {
+            check_context(*this, param_sorts[i]);
+            raw.push_back(param_sorts[i]);
+        }
+        Helix_func_decl fd = Helix_sygus_synth_inv(
+            ctx(), sy_, name, static_cast<unsigned>(raw.size()), raw.data(), nullptr);
+        check_error();
+        return func_decl(ctx(), fd);
+    }
+    func_decl synth_inv(const char* name, const sort_vector& param_sorts, const sygus_grammar& g) {
+        check_context(*this, g);
+        std::vector<Helix_sort> raw;
+        raw.reserve(param_sorts.size());
+        for (unsigned i = 0; i < param_sorts.size(); ++i) {
+            check_context(*this, param_sorts[i]);
+            raw.push_back(param_sorts[i]);
+        }
+        Helix_func_decl fd = Helix_sygus_synth_inv(
+            ctx(), sy_, name, static_cast<unsigned>(raw.size()), raw.data(), g);
+        check_error();
+        return func_decl(ctx(), fd);
+    }
+    func_decl synth_inv(const char* name, std::initializer_list<sort> param_sorts) {
+        sort_vector sv(ctx());
+        for (const sort& s : param_sorts) sv.push_back(s);
+        return synth_inv(name, sv);
+    }
+    func_decl synth_inv(const char* name, std::initializer_list<sort> param_sorts,
+                        const sygus_grammar& g) {
+        sort_vector sv(ctx());
+        for (const sort& s : param_sorts) sv.push_back(s);
+        return synth_inv(name, sv, g);
+    }
+    func_decl define_fun(const char* name, const expr_vector& formal_params,
+                         const sort& ret_sort, const expr& body) {
+        check_context(*this, ret_sort);
+        check_context(*this, body);
+        std::vector<Helix_ast> raw;
+        raw.reserve(formal_params.size());
+        for (unsigned i = 0; i < formal_params.size(); ++i) {
+            check_context(*this, formal_params[i]);
+            raw.push_back(formal_params[i]);
+        }
+        Helix_func_decl fd = Helix_sygus_define_fun(
+            ctx(), sy_, name, static_cast<unsigned>(raw.size()), raw.data(), ret_sort, body);
+        check_error();
+        return func_decl(ctx(), fd);
+    }
+    func_decl define_fun(const char* name, std::initializer_list<expr> formal_params,
+                         const sort& ret_sort, const expr& body) {
+        expr_vector ev(ctx());
+        for (const expr& e : formal_params) ev.push_back(e);
+        return define_fun(name, ev, ret_sort, body);
+    }
+    void add_constraint(const expr& fml) {
+        check_context(*this, fml);
+        Helix_sygus_add_constraint(ctx(), sy_, fml);
+        check_error();
+    }
+    void add_assume(const expr& fml) {
+        check_context(*this, fml);
+        Helix_sygus_add_assume(ctx(), sy_, fml);
+        check_error();
+    }
+    void add_inv_constraint(const func_decl& inv, const func_decl& pre,
+                            const func_decl& trans, const func_decl& post) {
+        check_context(*this, inv);
+        check_context(*this, pre);
+        check_context(*this, trans);
+        check_context(*this, post);
+        Helix_sygus_add_inv_constraint(ctx(), sy_, inv, pre, trans, post);
+        check_error();
+    }
+    void push() { Helix_sygus_push(ctx(), sy_); check_error(); }
+    void pop(unsigned n = 1) { Helix_sygus_pop(ctx(), sy_, n); check_error(); }
+    void reset() { Helix_sygus_reset(ctx(), sy_); check_error(); }
+
+    synth_status check_synth() {
+        Helix_synth_status r = Helix_sygus_check_synth(ctx(), sy_);
+        check_error();
+        return to_synth_status(r);
+    }
+    synth_status check_synth_next() {
+        Helix_synth_status r = Helix_sygus_check_synth_next(ctx(), sy_);
+        check_error();
+        return to_synth_status(r);
+    }
+    unsigned num_solutions() const {
+        unsigned n = Helix_sygus_get_num_solutions(ctx(), sy_);
+        check_error();
+        return n;
+    }
+    expr solution(unsigned idx = 0) const {
+        Helix_ast raw = Helix_sygus_get_solution(ctx(), sy_, idx);
+        check_error();
+        return expr(ctx(), raw);
+    }
+    std::string solution_string() const {
+        std::string r = Helix_sygus_get_solution_string(ctx(), sy_);
+        check_error();
+        return r;
+    }
 };
 
 class goal : public object {

@@ -1173,6 +1173,150 @@ class TestModelDiagnostics(unittest.TestCase):
         self.assertEqual(st3, hx.unknown)
         self.assertEqual(len(core3), 1)
 
+    def test_sygus_lia_max2_and_check_synth_next(self):
+        c = hx.Context()
+        sy = hx.SyGuS("LIA", ctx=c)
+        sy.set(check_synth_sol=True)
+        x = sy.declare_var("x", hx.IntSort(ctx=c))
+        y = sy.declare_var("y", hx.IntSort(ctx=c))
+        f = sy.synth_fun("max2", [hx.IntSort(ctx=c), hx.IntSort(ctx=c)], hx.IntSort(ctx=c))
+        sy.add_constraint(f(x, y) >= x, f(x, y) >= y, hx.Or(f(x, y) == x, f(x, y) == y))
+        self.assertEqual(sy.check_synth(), hx.synth_solution)
+        self.assertEqual(sy.num_solutions(), 1)
+        self.assertIn("(define-fun max2", sy.solution_string())
+        sol = sy.solution(0)
+        self.assertIsNotNone(sol)
+
+        # check_synth_next on under-constrained problem produces distinct solutions
+        sy2 = hx.SyGuS("LIA", ctx=c)
+        z = sy2.declare_var("z", hx.IntSort(ctx=c))
+        g_fn = sy2.synth_fun("gt_z", [hx.IntSort(ctx=c)], hx.IntSort(ctx=c))
+        sy2.add_constraint(g_fn(z) > z)
+        self.assertEqual(sy2.check_synth(), hx.synth_solution)
+        s1 = sy2.solution_string()
+        self.assertEqual(sy2.check_synth_next(), hx.synth_solution)
+        s2 = sy2.solution_string()
+        self.assertNotEqual(s1, s2)
+
+    def test_sygus_restricted_grammar_and_infeasible(self):
+        c = hx.Context()
+        px, py = hx.Ints("px py", ctx=c)
+        Start = hx.Int("Start", ctx=c)
+        Cond = hx.Bool("Cond", ctx=c)
+        g = hx.SyGuSGrammar([px, py], [Start, Cond], ctx=c)
+        g.add_any_variable(Start)
+        g.add_op_rule(Start, "ite", [Cond, Start, Start])
+        g.add_rule(Cond, Start >= Start)
+        self.assertIn("Start", g.sexpr())
+
+        sy = hx.SyGuS("LIA", ctx=c)
+        sy.set(check_synth_sol=True)
+        x, y = hx.Ints("vx vy", ctx=c)
+        sy.declare_var(x, y)
+        f = sy.synth_fun("max2_g", [px, py], hx.IntSort(ctx=c), grammar=g)
+        sy.add_constraint(f(x, y) >= x, f(x, y) >= y, hx.Or(f(x, y) == x, f(x, y) == y))
+        self.assertEqual(sy.check_synth(), hx.synth_solution)
+        self.assertIn(">=", sy.solution_string())
+        sol_expr = sy.solution(0)
+        self.assertIsNotNone(sol_expr)
+
+        # Finite grammar infeasibility -> synth_no_solution
+        gf = hx.SyGuSGrammar([px], [Start], ctx=c)
+        gf.add_rules(Start, [0, 1])
+        sy_inf = hx.SyGuS("LIA", ctx=c)
+        vx = sy_inf.declare_var("vx_i", hx.IntSort(ctx=c))
+        f_inf = sy_inf.synth_fun("imp", [px], hx.IntSort(ctx=c), grammar=gf)
+        sy_inf.add_constraint(f_inf(vx) == 7)
+        self.assertEqual(sy_inf.check_synth(), hx.synth_no_solution)
+
+    def test_sygus_pbe_strings_and_bv(self):
+        c = hx.Context()
+        # PBE-BV8
+        bv8 = hx.BitVecSort(8, ctx=c)
+        sy_bv = hx.SyGuS("BV", ctx=c)
+        sy_bv.set(check_synth_sol=True)
+        fbv = sy_bv.synth_fun("clear_lsb", [bv8], bv8)
+        sy_bv.add_constraint(
+            fbv(hx.BitVecVal(0x01, 8, ctx=c)) == hx.BitVecVal(0x00, 8, ctx=c),
+            fbv(hx.BitVecVal(0x03, 8, ctx=c)) == hx.BitVecVal(0x02, 8, ctx=c),
+            fbv(hx.BitVecVal(0x05, 8, ctx=c)) == hx.BitVecVal(0x04, 8, ctx=c),
+            fbv(hx.BitVecVal(0xFE, 8, ctx=c)) == hx.BitVecVal(0xFE, 8, ctx=c),
+        )
+        self.assertEqual(sy_bv.check_synth(), hx.synth_solution)
+        self.assertIn("(define-fun clear_lsb", sy_bv.solution_string())
+
+        # PBE-Strings (using parse_smt2_string for String sort/literals)
+        parsed = hx.parse_smt2_string('(declare-fun s0 () String)(assert (= s0 "hi"))', ctx=c)
+        str_s = parsed[0].arg(0).sort()
+        sy_str = hx.SyGuS("SLIA", ctx=c)
+        sy_str.set(check_synth_sol=True)
+        fstr = sy_str.synth_fun("concat2", [str_s, str_s], str_s)
+        exs = hx.parse_smt2_string(
+            '(assert (= (concat2 "hi" "!") "hi!"))\n'
+            '(assert (= (concat2 "ok" "?") "ok?"))\n'
+            '(assert (= (concat2 "a" "b") "ab"))\n',
+            decls={"concat2": fstr},
+            ctx=c,
+        )
+        for ex in exs:
+            sy_str.add_constraint(ex)
+        self.assertEqual(sy_str.check_synth(), hx.synth_solution)
+        self.assertIn("str.++", sy_str.solution_string())
+
+    def test_sygus_synth_inv_chc(self):
+        c = hx.Context()
+        sy = hx.SyGuS("LIA", ctx=c)
+        sy.set(check_synth_sol=True)
+        i, ip = hx.Ints("py_i py_ip", ctx=c)
+        inv = sy.synth_inv("inv", [hx.IntSort(ctx=c)])
+        pre = sy.define_fun("pre", [i], i == 0)
+        trans = sy.define_fun("trans", [i, ip], ip == i + 1)
+        post = sy.define_fun("post", [i], i >= 0)
+        sy.add_inv_constraint(inv, pre, trans, post)
+        self.assertEqual(sy.check_synth(), hx.synth_solution)
+        self.assertIn("(define-fun inv", sy.solution_string())
+
+    def test_solver_abduct_and_abduct_next(self):
+        c = hx.Context()
+        s = hx.SolverFor("QF_LIA", ctx=c)
+        s.set(check_abducts=True)
+        x, y = hx.Ints("pab_x pab_y", ctx=c)
+        s.add(x >= 0)
+        goal = x + y >= 2
+
+        st1, a1 = s.abduct(goal, name="A")
+        self.assertEqual(st1, hx.sat)
+        self.assertIsNotNone(a1)
+        st2, a2 = s.abduct_next()
+        self.assertEqual(st2, hx.sat)
+        self.assertIsNotNone(a2)
+        self.assertFalse(a1.eq(a2))
+
+        # Restricted grammar abduction
+        B = hx.Bool("B", ctx=c)
+        I = hx.Int("I", ctx=c)
+        ga = hx.SyGuSGrammar([], [B, I], ctx=c)
+        ga.add_rule(B, I >= I)
+        ga.add_rules(I, [x, y, 0, 2])
+        st3, a3 = s.abduct(goal, name="AR", grammar=ga)
+        self.assertEqual(st3, hx.sat)
+        self.assertIsNotNone(a3)
+        self.assertIn(">=", a3.sexpr())
+
+    def test_solver_sygus_inst_nia(self):
+        c = hx.Context()
+        s = hx.SolverFor("NIA", ctx=c)
+        s.set(sygus_inst="only")
+        x = hx.Int("pnia_x", ctx=c)
+        s.add(hx.ForAll([x], x * x > 0))
+        self.assertEqual(s.check(), hx.unsat)
+
+        s2 = hx.SolverFor("NIA", ctx=c)
+        s2.set(sygus_inst="only", sygus_inst_mode="priority-eval")
+        y = hx.Int("pnia_y", ctx=c)
+        s2.add(hx.ForAll([y], hx.Implies(hx.And(y >= 0, y <= 2), y * y < 5)))
+        self.assertEqual(s2.check(), hx.sat)
+
 
 if __name__ == "__main__":
     unittest.main()

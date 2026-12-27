@@ -4948,6 +4948,35 @@ class Solver(HelixPPObject):
                 yield res
                 s.add(Or([x != v for x, v in zip(ts, res)]))
 
+    def abduct(self, goal, name="A", grammar=None):
+        """Synthesize an abduct `C` such that `assertions /\\ C` is SAT and `assertions /\\ C => goal`.
+
+        Returns `(status, abduct_expr_or_None)`.
+        """
+        bs = BoolSort(self.ctx)
+        g_expr = bs.cast(goal)
+        gram_ref = None
+        if grammar is not None:
+            _hx_assert(isinstance(grammar, SyGuSGrammar), "SyGuSGrammar expected")
+            _hx_assert(grammar.ctx == self.ctx, "Context mismatch")
+            gram_ref = grammar.grammar
+        out = Ast()
+        r = Helix_solver_get_abduct(
+            self.ctx.ref(), self.solver, str(name), g_expr.as_ast(), gram_ref, ctypes.byref(out)
+        )
+        ab = _to_expr_ref(out, self.ctx) if (r == HELIX_L_TRUE and out.value) else None
+        return CheckSatResult(r), ab
+
+    def abduct_next(self):
+        """Enumerate the next abduct for the most recent `abduct()` query.
+
+        Returns `(status, abduct_expr_or_None)`.
+        """
+        out = Ast()
+        r = Helix_solver_get_abduct_next(self.ctx.ref(), self.solver, ctypes.byref(out))
+        ab = _to_expr_ref(out, self.ctx) if (r == HELIX_L_TRUE and out.value) else None
+        return CheckSatResult(r), ab
+
 
 def SolverFor(logic, ctx=None, logFile=None):
     """Create a `Solver` specialized for SMT-LIB2 `logic` (e.g. 'QF_LIA', 'QF_BV')."""
@@ -6528,3 +6557,288 @@ class UserPropagateBase:
         sym = to_symbol(name, self.ctx)
         fd = Helix_solver_propagate_declare(self.ctx.ref(), sym, n, dom_arr, rng.ast)
         return FuncDeclRef(fd, self.ctx)
+
+
+# =========================================================================
+# Syntax-Guided Synthesis (SyGuS) API
+# =========================================================================
+
+
+class SynthResult:
+    """Result of `SyGuS.check_synth()`: `synth_solution`, `synth_no_solution`, or `synth_unknown`."""
+
+    def __init__(self, r):
+        self.r = int(r)
+
+    def __deepcopy__(self, memo=None):
+        return SynthResult(self.r)
+
+    def __eq__(self, other):
+        return isinstance(other, SynthResult) and self.r == other.r
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __hash__(self):
+        return hash(("SynthResult", self.r))
+
+    def __repr__(self):
+        if self.r == HELIX_SYNTH_SOLUTION:
+            return "solution"
+        if self.r == HELIX_SYNTH_NO_SOLUTION:
+            return "infeasible"
+        return "unknown"
+
+
+synth_unknown = SynthResult(HELIX_SYNTH_UNKNOWN)
+synth_solution = SynthResult(HELIX_SYNTH_SOLUTION)
+synth_no_solution = SynthResult(HELIX_SYNTH_NO_SOLUTION)
+
+
+class SyGuSGrammar(HelixPPObject):
+    """Context-free grammar specification for `SyGuS` synthesis and `Solver.abduct()`."""
+
+    def __init__(self, bound_vars=None, nts=None, ctx=None):
+        bvars = list(bound_vars) if bound_vars is not None else []
+        nt_list = list(nts) if nts is not None else []
+        if ctx is None:
+            if bvars and isinstance(bvars[0], ExprRef):
+                ctx = bvars[0].ctx
+            elif nt_list and isinstance(nt_list[0], ExprRef):
+                ctx = nt_list[0].ctx
+        self.ctx = _get_ctx(ctx)
+        self.grammar = None
+        for v in bvars:
+            _hx_assert(isinstance(v, ExprRef), "ExprRef expected in bound_vars")
+            _hx_assert(v.ctx == self.ctx, "Context mismatch")
+        n = len(bvars)
+        arr = (Ast * n)(*[v.as_ast() for v in bvars]) if n > 0 else None
+        self.grammar = Helix_mk_sygus_grammar(self.ctx.ref(), n, arr)
+        Helix_sygus_grammar_inc_ref(self.ctx.ref(), self.grammar)
+        for nt in nt_list:
+            self.add_nt(nt)
+
+    def __del__(self):
+        ctx = getattr(self, "ctx", None)
+        g = getattr(self, "grammar", None)
+        if (
+            ctx is not None
+            and ctx.ref() is not None
+            and g is not None
+            and Helix_sygus_grammar_dec_ref is not None
+        ):
+            Helix_sygus_grammar_dec_ref(ctx.ref(), g)
+            self.grammar = None
+
+    def add_nt(self, nt):
+        """Register nonterminal placeholder expression `nt` (first added is start NT)."""
+        _hx_assert(isinstance(nt, ExprRef), "ExprRef expected for nonterminal")
+        _hx_assert(nt.ctx == self.ctx, "Context mismatch")
+        return Helix_sygus_grammar_add_nt(self.ctx.ref(), self.grammar, nt.as_ast())
+
+    def add_rule(self, nt, rule):
+        """Add production rule `rule` to nonterminal `nt`."""
+        _hx_assert(isinstance(nt, ExprRef), "ExprRef expected for nonterminal")
+        _hx_assert(nt.ctx == self.ctx, "Context mismatch")
+        r_expr = nt.sort().cast(rule)
+        Helix_sygus_grammar_add_rule(self.ctx.ref(), self.grammar, nt.as_ast(), r_expr.as_ast())
+
+    def add_rules(self, nt, rules):
+        """Add multiple production rules to nonterminal `nt`."""
+        for r in rules:
+            self.add_rule(nt, r)
+
+    def add_op_rule(self, nt, op_name, arg_nts):
+        """Add an operator production rule `nt -> (op_name arg_nts...)` without eager simplification."""
+        _hx_assert(isinstance(nt, ExprRef), "ExprRef expected for nonterminal")
+        _hx_assert(nt.ctx == self.ctx, "Context mismatch")
+        alist = list(arg_nts)
+        for a in alist:
+            _hx_assert(isinstance(a, ExprRef), "ExprRef expected for child nonterminal")
+            _hx_assert(a.ctx == self.ctx, "Context mismatch")
+        n = len(alist)
+        arr = (Ast * n)(*[a.as_ast() for a in alist]) if n > 0 else None
+        Helix_sygus_grammar_add_op_rule(self.ctx.ref(), self.grammar, nt.as_ast(), str(op_name), n, arr)
+
+    def add_any_constant(self, nt):
+        """Add `(Constant <sort>)` production rule to nonterminal `nt`."""
+        _hx_assert(isinstance(nt, ExprRef), "ExprRef expected for nonterminal")
+        _hx_assert(nt.ctx == self.ctx, "Context mismatch")
+        Helix_sygus_grammar_add_any_constant(self.ctx.ref(), self.grammar, nt.as_ast())
+
+    def add_any_variable(self, nt):
+        """Add `(Variable <sort>)` production rule to nonterminal `nt`."""
+        _hx_assert(isinstance(nt, ExprRef), "ExprRef expected for nonterminal")
+        _hx_assert(nt.ctx == self.ctx, "Context mismatch")
+        Helix_sygus_grammar_add_any_variable(self.ctx.ref(), self.grammar, nt.as_ast())
+
+    def sexpr(self) -> str:
+        return Helix_sygus_grammar_to_string(self.ctx.ref(), self.grammar)
+
+    def __repr__(self):
+        return self.sexpr()
+
+
+class SyGuS(HelixPPObject):
+    """Syntax-Guided Synthesis (SyGuS-IF 2.1) solver supporting CEGIS, PBE, Unification, and CHC invariants."""
+
+    def __init__(self, logic=None, ctx=None):
+        self.ctx = _get_ctx(ctx)
+        self.sygus = None
+        if logic is not None:
+            self.sygus = Helix_mk_sygus_for_logic(self.ctx.ref(), str(logic))
+        else:
+            self.sygus = Helix_mk_sygus(self.ctx.ref())
+        Helix_sygus_inc_ref(self.ctx.ref(), self.sygus)
+
+    def __del__(self):
+        ctx = getattr(self, "ctx", None)
+        sy = getattr(self, "sygus", None)
+        if (
+            ctx is not None
+            and ctx.ref() is not None
+            and sy is not None
+            and Helix_sygus_dec_ref is not None
+        ):
+            Helix_sygus_dec_ref(ctx.ref(), sy)
+            self.sygus = None
+
+    def __enter__(self):
+        self.push()
+        return self
+
+    def __exit__(self, *exc_info):
+        self.pop()
+
+    def set(self, *args, **keys):
+        """Set SyGuS parameters (e.g. `check_synth_sol=True`, `sygus_max_size=6`, `timeout=5000`)."""
+        p = args2params(args, keys, self.ctx)
+        Helix_sygus_set_params(self.ctx.ref(), self.sygus, p.params)
+
+    def declare_var(self, *args):
+        """Declare universally quantified SyGuS variable(s).
+
+        Accepts either `(name, sort)` returning a fresh `ExprRef`, or one or more
+        existing `ExprRef` constants `declare_var(x, y)`.
+        """
+        if len(args) == 2 and isinstance(args[0], str) and isinstance(args[1], SortRef):
+            _hx_assert(args[1].ctx == self.ctx, "Context mismatch")
+            raw = Helix_sygus_declare_var(self.ctx.ref(), self.sygus, args[0], args[1].ast)
+            return _to_expr_ref(raw, self.ctx)
+        vs = _get_args(args)
+        for v in vs:
+            _hx_assert(isinstance(v, ExprRef), "ExprRef expected")
+            _hx_assert(v.ctx == self.ctx, "Context mismatch")
+            Helix_sygus_declare_var_ast(self.ctx.ref(), self.sygus, v.as_ast())
+        return vs[0] if len(vs) == 1 else tuple(vs)
+
+    def _extract_param_sorts(self, params):
+        sorts = []
+        for p in params:
+            if isinstance(p, SortRef):
+                _hx_assert(p.ctx == self.ctx, "Context mismatch")
+                sorts.append(p)
+            elif isinstance(p, ExprRef):
+                _hx_assert(p.ctx == self.ctx, "Context mismatch")
+                sorts.append(p.sort())
+            else:
+                raise HelixException("SortRef or ExprRef expected in params")
+        return sorts
+
+    def synth_fun(self, name, params, ret_sort, grammar=None):
+        """Declare a function `name` to synthesize and return its `FuncDeclRef`."""
+        _hx_assert(isinstance(ret_sort, SortRef), "SortRef expected for ret_sort")
+        _hx_assert(ret_sort.ctx == self.ctx, "Context mismatch")
+        sorts = self._extract_param_sorts(params)
+        n = len(sorts)
+        sarr = (Sort * n)(*[s.ast for s in sorts]) if n > 0 else None
+        gram_ref = None
+        if grammar is not None:
+            _hx_assert(isinstance(grammar, SyGuSGrammar), "SyGuSGrammar expected")
+            _hx_assert(grammar.ctx == self.ctx, "Context mismatch")
+            gram_ref = grammar.grammar
+        fd = Helix_sygus_synth_fun(
+            self.ctx.ref(), self.sygus, str(name), n, sarr, ret_sort.ast, gram_ref
+        )
+        return FuncDeclRef(fd, self.ctx)
+
+    def synth_inv(self, name, params, grammar=None):
+        """Declare a Boolean invariant predicate `name` to synthesize and return its `FuncDeclRef`."""
+        sorts = self._extract_param_sorts(params)
+        n = len(sorts)
+        sarr = (Sort * n)(*[s.ast for s in sorts]) if n > 0 else None
+        gram_ref = None
+        if grammar is not None:
+            _hx_assert(isinstance(grammar, SyGuSGrammar), "SyGuSGrammar expected")
+            _hx_assert(grammar.ctx == self.ctx, "Context mismatch")
+            gram_ref = grammar.grammar
+        fd = Helix_sygus_synth_inv(self.ctx.ref(), self.sygus, str(name), n, sarr, gram_ref)
+        return FuncDeclRef(fd, self.ctx)
+
+    def define_fun(self, name, params, body, ret_sort=None):
+        """Define a helper/transition function (e.g. `pre`, `trans`, `post` for `add_inv_constraint`)."""
+        plist = list(params)
+        for p in plist:
+            _hx_assert(isinstance(p, ExprRef), "ExprRef expected in define_fun params")
+            _hx_assert(p.ctx == self.ctx, "Context mismatch")
+        b_expr = ret_sort.cast(body) if ret_sort is not None else _py2expr(body, self.ctx)
+        rs = ret_sort if ret_sort is not None else b_expr.sort()
+        _hx_assert(rs.ctx == self.ctx, "Context mismatch")
+        n = len(plist)
+        parr = (Ast * n)(*[p.as_ast() for p in plist]) if n > 0 else None
+        fd = Helix_sygus_define_fun(
+            self.ctx.ref(), self.sygus, str(name), n, parr, rs.ast, b_expr.as_ast()
+        )
+        return FuncDeclRef(fd, self.ctx)
+
+    def add_constraint(self, *args):
+        """Add one or more Boolean synthesis constraints."""
+        bs = BoolSort(self.ctx)
+        for f in _get_args(args):
+            e = bs.cast(f)
+            Helix_sygus_add_constraint(self.ctx.ref(), self.sygus, e.as_ast())
+
+    def add_assume(self, *args):
+        """Add one or more Boolean synthesis assumptions."""
+        bs = BoolSort(self.ctx)
+        for f in _get_args(args):
+            e = bs.cast(f)
+            Helix_sygus_add_assume(self.ctx.ref(), self.sygus, e.as_ast())
+
+    def add_inv_constraint(self, inv, pre, trans, post):
+        """Add an invariant synthesis constraint `(inv-constraint inv pre trans post)`."""
+        for fn in (inv, pre, trans, post):
+            _hx_assert(isinstance(fn, FuncDeclRef), "FuncDeclRef expected")
+            _hx_assert(fn.ctx == self.ctx, "Context mismatch")
+        Helix_sygus_add_inv_constraint(
+            self.ctx.ref(), self.sygus, inv.ast, pre.ast, trans.ast, post.ast
+        )
+
+    def push(self):
+        Helix_sygus_push(self.ctx.ref(), self.sygus)
+
+    def pop(self, num=1):
+        Helix_sygus_pop(self.ctx.ref(), self.sygus, int(num))
+
+    def reset(self):
+        Helix_sygus_reset(self.ctx.ref(), self.sygus)
+
+    def check_synth(self):
+        """Run syntax-guided synthesis; returns `synth_solution`, `synth_no_solution`, or `synth_unknown`."""
+        return SynthResult(Helix_sygus_check_synth(self.ctx.ref(), self.sygus))
+
+    def check_synth_next(self):
+        """Synthesize the next semantically distinct solution."""
+        return SynthResult(Helix_sygus_check_synth_next(self.ctx.ref(), self.sygus))
+
+    def num_solutions(self) -> int:
+        return Helix_sygus_get_num_solutions(self.ctx.ref(), self.sygus)
+
+    def solution(self, idx=0):
+        """Return the synthesized body expression for solution `idx`."""
+        raw = Helix_sygus_get_solution(self.ctx.ref(), self.sygus, int(idx))
+        return _to_expr_ref(raw, self.ctx) if raw and raw.value else None
+
+    def solution_string(self) -> str:
+        """Return formatted `(define-fun ...)` solution string(s)."""
+        return Helix_sygus_get_solution_string(self.ctx.ref(), self.sygus)

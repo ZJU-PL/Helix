@@ -9,6 +9,30 @@ import sys
 from .helixconsts import *
 from .helixtypes import *
 
+HELIX_SYNTH_UNKNOWN = 0
+HELIX_SYNTH_SOLUTION = 1
+HELIX_SYNTH_NO_SOLUTION = 2
+
+
+class SygusObj(ctypes.c_void_p):
+    def __init__(self, value=None):
+        super().__init__(value)
+        self._as_parameter_ = self
+
+    @classmethod
+    def from_param(cls, obj):
+        return obj
+
+
+class SygusGrammarObj(ctypes.c_void_p):
+    def __init__(self, value=None):
+        super().__init__(value)
+        self._as_parameter_ = self
+
+    @classmethod
+    def from_param(cls, obj):
+        return obj
+
 _ext = (
     "dll"
     if sys.platform in ("win32", "cygwin")
@@ -1351,6 +1375,71 @@ def _bind_signatures(library):
     library.Helix_ast_map_keys.argtypes = [ContextObj, AstMapObj]
     library.Helix_ast_map_to_string.restype = ctypes.c_char_p
     library.Helix_ast_map_to_string.argtypes = [ContextObj, AstMapObj]
+    # SyGuS & Abduction API
+    library.Helix_mk_sygus_grammar.restype = SygusGrammarObj
+    library.Helix_mk_sygus_grammar.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast)]
+    library.Helix_sygus_grammar_inc_ref.restype = None
+    library.Helix_sygus_grammar_inc_ref.argtypes = [ContextObj, SygusGrammarObj]
+    library.Helix_sygus_grammar_dec_ref.restype = None
+    library.Helix_sygus_grammar_dec_ref.argtypes = [ContextObj, SygusGrammarObj]
+    library.Helix_sygus_grammar_add_nt.restype = ctypes.c_uint
+    library.Helix_sygus_grammar_add_nt.argtypes = [ContextObj, SygusGrammarObj, Ast]
+    library.Helix_sygus_grammar_add_rule.restype = None
+    library.Helix_sygus_grammar_add_rule.argtypes = [ContextObj, SygusGrammarObj, Ast, Ast]
+    library.Helix_sygus_grammar_add_op_rule.restype = None
+    library.Helix_sygus_grammar_add_op_rule.argtypes = [ContextObj, SygusGrammarObj, Ast, ctypes.c_char_p, ctypes.c_uint, ctypes.POINTER(Ast)]
+    library.Helix_sygus_grammar_add_any_constant.restype = None
+    library.Helix_sygus_grammar_add_any_constant.argtypes = [ContextObj, SygusGrammarObj, Ast]
+    library.Helix_sygus_grammar_add_any_variable.restype = None
+    library.Helix_sygus_grammar_add_any_variable.argtypes = [ContextObj, SygusGrammarObj, Ast]
+    library.Helix_sygus_grammar_to_string.restype = ctypes.c_char_p
+    library.Helix_sygus_grammar_to_string.argtypes = [ContextObj, SygusGrammarObj]
+    library.Helix_mk_sygus.restype = SygusObj
+    library.Helix_mk_sygus.argtypes = [ContextObj]
+    library.Helix_mk_sygus_for_logic.restype = SygusObj
+    library.Helix_mk_sygus_for_logic.argtypes = [ContextObj, ctypes.c_char_p]
+    library.Helix_sygus_inc_ref.restype = None
+    library.Helix_sygus_inc_ref.argtypes = [ContextObj, SygusObj]
+    library.Helix_sygus_dec_ref.restype = None
+    library.Helix_sygus_dec_ref.argtypes = [ContextObj, SygusObj]
+    library.Helix_sygus_set_params.restype = None
+    library.Helix_sygus_set_params.argtypes = [ContextObj, SygusObj, Params]
+    library.Helix_sygus_declare_var.restype = Ast
+    library.Helix_sygus_declare_var.argtypes = [ContextObj, SygusObj, ctypes.c_char_p, Sort]
+    library.Helix_sygus_declare_var_ast.restype = None
+    library.Helix_sygus_declare_var_ast.argtypes = [ContextObj, SygusObj, Ast]
+    library.Helix_sygus_synth_fun.restype = FuncDecl
+    library.Helix_sygus_synth_fun.argtypes = [ContextObj, SygusObj, ctypes.c_char_p, ctypes.c_uint, ctypes.POINTER(Sort), Sort, SygusGrammarObj]
+    library.Helix_sygus_synth_inv.restype = FuncDecl
+    library.Helix_sygus_synth_inv.argtypes = [ContextObj, SygusObj, ctypes.c_char_p, ctypes.c_uint, ctypes.POINTER(Sort), SygusGrammarObj]
+    library.Helix_sygus_define_fun.restype = FuncDecl
+    library.Helix_sygus_define_fun.argtypes = [ContextObj, SygusObj, ctypes.c_char_p, ctypes.c_uint, ctypes.POINTER(Ast), Sort, Ast]
+    library.Helix_sygus_add_constraint.restype = None
+    library.Helix_sygus_add_constraint.argtypes = [ContextObj, SygusObj, Ast]
+    library.Helix_sygus_add_assume.restype = None
+    library.Helix_sygus_add_assume.argtypes = [ContextObj, SygusObj, Ast]
+    library.Helix_sygus_add_inv_constraint.restype = None
+    library.Helix_sygus_add_inv_constraint.argtypes = [ContextObj, SygusObj, FuncDecl, FuncDecl, FuncDecl, FuncDecl]
+    library.Helix_sygus_push.restype = None
+    library.Helix_sygus_push.argtypes = [ContextObj, SygusObj]
+    library.Helix_sygus_pop.restype = None
+    library.Helix_sygus_pop.argtypes = [ContextObj, SygusObj, ctypes.c_uint]
+    library.Helix_sygus_reset.restype = None
+    library.Helix_sygus_reset.argtypes = [ContextObj, SygusObj]
+    library.Helix_sygus_check_synth.restype = ctypes.c_int
+    library.Helix_sygus_check_synth.argtypes = [ContextObj, SygusObj]
+    library.Helix_sygus_check_synth_next.restype = ctypes.c_int
+    library.Helix_sygus_check_synth_next.argtypes = [ContextObj, SygusObj]
+    library.Helix_sygus_get_num_solutions.restype = ctypes.c_uint
+    library.Helix_sygus_get_num_solutions.argtypes = [ContextObj, SygusObj]
+    library.Helix_sygus_get_solution.restype = Ast
+    library.Helix_sygus_get_solution.argtypes = [ContextObj, SygusObj, ctypes.c_uint]
+    library.Helix_sygus_get_solution_string.restype = ctypes.c_char_p
+    library.Helix_sygus_get_solution_string.argtypes = [ContextObj, SygusObj]
+    library.Helix_solver_get_abduct.restype = ctypes.c_int
+    library.Helix_solver_get_abduct.argtypes = [ContextObj, SolverObj, ctypes.c_char_p, Ast, SygusGrammarObj, ctypes.POINTER(Ast)]
+    library.Helix_solver_get_abduct_next.restype = ctypes.c_int
+    library.Helix_solver_get_abduct_next.argtypes = [ContextObj, SolverObj, ctypes.POINTER(Ast)]
 
 _load_library()
 
@@ -4189,3 +4278,175 @@ def Helix_ast_map_to_string(a0, a1):
     r = _lib.Helix_ast_map_to_string(a0, a1)
     _check_error(a0)
     return _to_pystr(r)
+
+
+def Helix_mk_sygus_grammar(a0, a1, a2):
+    r = _lib.Helix_mk_sygus_grammar(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+
+def Helix_sygus_grammar_inc_ref(a0, a1):
+    _lib.Helix_sygus_grammar_inc_ref(a0, a1)
+
+
+def Helix_sygus_grammar_dec_ref(a0, a1):
+    _lib.Helix_sygus_grammar_dec_ref(a0, a1)
+
+
+def Helix_sygus_grammar_add_nt(a0, a1, a2):
+    r = _lib.Helix_sygus_grammar_add_nt(a0, a1, a2)
+    _check_error(a0)
+    return int(r)
+
+
+def Helix_sygus_grammar_add_rule(a0, a1, a2, a3):
+    _lib.Helix_sygus_grammar_add_rule(a0, a1, a2, a3)
+    _check_error(a0)
+
+
+def Helix_sygus_grammar_add_op_rule(a0, a1, a2, a3, a4, a5):
+    _lib.Helix_sygus_grammar_add_op_rule(a0, a1, a2, _str_to_bytes(a3), a4, a5)
+    _check_error(a0)
+
+
+def Helix_sygus_grammar_add_any_constant(a0, a1, a2):
+    _lib.Helix_sygus_grammar_add_any_constant(a0, a1, a2)
+    _check_error(a0)
+
+
+def Helix_sygus_grammar_add_any_variable(a0, a1, a2):
+    _lib.Helix_sygus_grammar_add_any_variable(a0, a1, a2)
+    _check_error(a0)
+
+
+def Helix_sygus_grammar_to_string(a0, a1):
+    r = _lib.Helix_sygus_grammar_to_string(a0, a1)
+    _check_error(a0)
+    return _to_pystr(r)
+
+
+def Helix_mk_sygus(a0):
+    r = _lib.Helix_mk_sygus(a0)
+    _check_error(a0)
+    return r
+
+
+def Helix_mk_sygus_for_logic(a0, a1):
+    r = _lib.Helix_mk_sygus_for_logic(a0, _str_to_bytes(a1))
+    _check_error(a0)
+    return r
+
+
+def Helix_sygus_inc_ref(a0, a1):
+    _lib.Helix_sygus_inc_ref(a0, a1)
+
+
+def Helix_sygus_dec_ref(a0, a1):
+    _lib.Helix_sygus_dec_ref(a0, a1)
+
+
+def Helix_sygus_set_params(a0, a1, a2):
+    _lib.Helix_sygus_set_params(a0, a1, a2)
+    _check_error(a0)
+
+
+def Helix_sygus_declare_var(a0, a1, a2, a3):
+    r = _lib.Helix_sygus_declare_var(a0, a1, _str_to_bytes(a2), a3)
+    _check_error(a0)
+    return r
+
+
+def Helix_sygus_declare_var_ast(a0, a1, a2):
+    _lib.Helix_sygus_declare_var_ast(a0, a1, a2)
+    _check_error(a0)
+
+
+def Helix_sygus_synth_fun(a0, a1, a2, a3, a4, a5, a6):
+    r = _lib.Helix_sygus_synth_fun(a0, a1, _str_to_bytes(a2), a3, a4, a5, a6)
+    _check_error(a0)
+    return r
+
+
+def Helix_sygus_synth_inv(a0, a1, a2, a3, a4, a5):
+    r = _lib.Helix_sygus_synth_inv(a0, a1, _str_to_bytes(a2), a3, a4, a5)
+    _check_error(a0)
+    return r
+
+
+def Helix_sygus_define_fun(a0, a1, a2, a3, a4, a5, a6):
+    r = _lib.Helix_sygus_define_fun(a0, a1, _str_to_bytes(a2), a3, a4, a5, a6)
+    _check_error(a0)
+    return r
+
+
+def Helix_sygus_add_constraint(a0, a1, a2):
+    _lib.Helix_sygus_add_constraint(a0, a1, a2)
+    _check_error(a0)
+
+
+def Helix_sygus_add_assume(a0, a1, a2):
+    _lib.Helix_sygus_add_assume(a0, a1, a2)
+    _check_error(a0)
+
+
+def Helix_sygus_add_inv_constraint(a0, a1, a2, a3, a4, a5):
+    _lib.Helix_sygus_add_inv_constraint(a0, a1, a2, a3, a4, a5)
+    _check_error(a0)
+
+
+def Helix_sygus_push(a0, a1):
+    _lib.Helix_sygus_push(a0, a1)
+    _check_error(a0)
+
+
+def Helix_sygus_pop(a0, a1, a2):
+    _lib.Helix_sygus_pop(a0, a1, a2)
+    _check_error(a0)
+
+
+def Helix_sygus_reset(a0, a1):
+    _lib.Helix_sygus_reset(a0, a1)
+    _check_error(a0)
+
+
+def Helix_sygus_check_synth(a0, a1):
+    r = _lib.Helix_sygus_check_synth(a0, a1)
+    _check_error(a0)
+    return int(r)
+
+
+def Helix_sygus_check_synth_next(a0, a1):
+    r = _lib.Helix_sygus_check_synth_next(a0, a1)
+    _check_error(a0)
+    return int(r)
+
+
+def Helix_sygus_get_num_solutions(a0, a1):
+    r = _lib.Helix_sygus_get_num_solutions(a0, a1)
+    _check_error(a0)
+    return int(r)
+
+
+def Helix_sygus_get_solution(a0, a1, a2):
+    r = _lib.Helix_sygus_get_solution(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+
+def Helix_sygus_get_solution_string(a0, a1):
+    r = _lib.Helix_sygus_get_solution_string(a0, a1)
+    _check_error(a0)
+    return _to_pystr(r)
+
+
+def Helix_solver_get_abduct(a0, a1, a2, a3, a4, a5):
+    r = _lib.Helix_solver_get_abduct(a0, a1, _str_to_bytes(a2), a3, a4, a5)
+    _check_error(a0)
+    return int(r)
+
+
+def Helix_solver_get_abduct_next(a0, a1, a2):
+    r = _lib.Helix_solver_get_abduct_next(a0, a1, a2)
+    _check_error(a0)
+    return int(r)

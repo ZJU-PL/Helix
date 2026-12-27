@@ -1358,6 +1358,240 @@ static void test_ff_c_api(void) {
     Helix_del_context(ctx);
 }
 
+static void test_sygus_and_abduct_c_api(void) {
+    Helix_context ctx = Helix_mk_context_rc(NULL);
+    Helix_set_error_handler(ctx, NULL);
+
+    Helix_sort int_s = Helix_mk_int_sort(ctx);
+    Helix_sort bool_s = Helix_mk_bool_sort(ctx);
+
+    /* 1. Default-grammar LIA max2 with :check-synth-sol true */
+    {
+        Helix_sygus sy = Helix_mk_sygus_for_logic(ctx, "LIA");
+        Helix_sygus_inc_ref(ctx, sy);
+        check(Helix_get_error_code(ctx) == HELIX_OK && sy != NULL, "mk_sygus_for_logic OK");
+
+        Helix_params p = Helix_mk_params(ctx);
+        Helix_params_inc_ref(ctx, p);
+        Helix_params_set_bool(ctx, p, Helix_mk_string_symbol(ctx, "check_synth_sol"), true);
+        Helix_sygus_set_params(ctx, sy, p);
+        Helix_params_dec_ref(ctx, p);
+        check(Helix_get_error_code(ctx) == HELIX_OK, "sygus set_params OK");
+
+        Helix_ast x = Helix_sygus_declare_var(ctx, sy, "x", int_s);
+        Helix_ast y = Helix_sygus_declare_var(ctx, sy, "y", int_s);
+        Helix_inc_ref(ctx, x);
+        Helix_inc_ref(ctx, y);
+
+        Helix_sort psorts[2] = {int_s, int_s};
+        Helix_func_decl f = Helix_sygus_synth_fun(ctx, sy, "max2", 2, psorts, int_s, NULL);
+        Helix_inc_ref(ctx, Helix_func_decl_to_ast(ctx, f));
+        check(Helix_get_error_code(ctx) == HELIX_OK && f != NULL, "sygus synth_fun OK");
+
+        Helix_ast fargs[2] = {x, y};
+        Helix_ast fxy = Helix_mk_app(ctx, f, 2, fargs);
+        Helix_inc_ref(ctx, fxy);
+        Helix_sygus_add_constraint(ctx, sy, Helix_mk_ge(ctx, fxy, x));
+        Helix_sygus_add_constraint(ctx, sy, Helix_mk_ge(ctx, fxy, y));
+        Helix_ast disj[2] = {Helix_mk_eq(ctx, fxy, x), Helix_mk_eq(ctx, fxy, y)};
+        Helix_sygus_add_constraint(ctx, sy, Helix_mk_or(ctx, 2, disj));
+
+        check(Helix_sygus_check_synth(ctx, sy) == HELIX_SYNTH_SOLUTION, "C API max2 SOLUTION");
+        check(Helix_sygus_get_num_solutions(ctx, sy) == 1, "C API max2 1 solution");
+        Helix_ast sol = Helix_sygus_get_solution(ctx, sy, 0);
+        Helix_inc_ref(ctx, sol);
+        check(sol != NULL && Helix_get_error_code(ctx) == HELIX_OK, "C API get_solution OK");
+        const char* sol_str = Helix_sygus_get_solution_string(ctx, sy);
+        check(sol_str != NULL && strstr(sol_str, "(define-fun max2") != NULL,
+              "C API get_solution_string contains define-fun max2");
+
+        Helix_dec_ref(ctx, sol);
+        Helix_dec_ref(ctx, fxy);
+        Helix_dec_ref(ctx, Helix_func_decl_to_ast(ctx, f));
+        Helix_dec_ref(ctx, x);
+        Helix_dec_ref(ctx, y);
+        Helix_sygus_dec_ref(ctx, sy);
+    }
+
+    /* 2. Restricted SyGuS grammar + check_synth_next + finite-grammar NO_SOLUTION */
+    {
+        Helix_ast px = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "g_x"), int_s);
+        Helix_ast nt_s = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "Start"), int_s);
+        Helix_inc_ref(ctx, px);
+        Helix_inc_ref(ctx, nt_s);
+
+        Helix_sygus_grammar g = Helix_mk_sygus_grammar(ctx, 1, &px);
+        Helix_sygus_grammar_inc_ref(ctx, g);
+        check(Helix_sygus_grammar_add_nt(ctx, g, nt_s) == 0, "grammar add_nt returns 0");
+        Helix_sygus_grammar_add_any_variable(ctx, g, nt_s);
+        Helix_sygus_grammar_add_rule(ctx, g, nt_s, Helix_mk_int(ctx, 0, int_s));
+        Helix_sygus_grammar_add_rule(ctx, g, nt_s, Helix_mk_int(ctx, 1, int_s));
+        Helix_ast add_args[2] = {nt_s, nt_s};
+        Helix_sygus_grammar_add_rule(ctx, g, nt_s, Helix_mk_add(ctx, 2, add_args));
+        const char* gstr = Helix_sygus_grammar_to_string(ctx, g);
+        check(gstr != NULL && strstr(gstr, "Start") != NULL, "grammar to_string contains Start");
+
+        Helix_sygus sy = Helix_mk_sygus_for_logic(ctx, "LIA");
+        Helix_sygus_inc_ref(ctx, sy);
+        Helix_ast vx = Helix_sygus_declare_var(ctx, sy, "vx", int_s);
+        Helix_inc_ref(ctx, vx);
+        Helix_func_decl f = Helix_sygus_synth_fun(ctx, sy, "gt_x", 1, &int_s, int_s, g);
+        Helix_inc_ref(ctx, Helix_func_decl_to_ast(ctx, f));
+        Helix_ast fx = Helix_mk_app(ctx, f, 1, &vx);
+        Helix_inc_ref(ctx, fx);
+        Helix_sygus_add_constraint(ctx, sy, Helix_mk_gt(ctx, fx, vx));
+
+        check(Helix_sygus_check_synth(ctx, sy) == HELIX_SYNTH_SOLUTION, "C API gt_x sol 1");
+        char s1[256];
+        snprintf(s1, sizeof(s1), "%s", Helix_sygus_get_solution_string(ctx, sy));
+        check(Helix_sygus_check_synth_next(ctx, sy) == HELIX_SYNTH_SOLUTION, "C API gt_x sol 2");
+        const char* s2 = Helix_sygus_get_solution_string(ctx, sy);
+        check(strcmp(s1, s2) != 0, "C API check_synth_next produces distinct solution");
+
+        Helix_dec_ref(ctx, fx);
+        Helix_dec_ref(ctx, Helix_func_decl_to_ast(ctx, f));
+        Helix_dec_ref(ctx, vx);
+        Helix_sygus_dec_ref(ctx, sy);
+        Helix_sygus_grammar_dec_ref(ctx, g);
+
+        /* Finite grammar infeasible: only {0, 1}, require f(x) > 5 -> NO_SOLUTION */
+        Helix_sygus_grammar gf = Helix_mk_sygus_grammar(ctx, 1, &px);
+        Helix_sygus_grammar_inc_ref(ctx, gf);
+        Helix_sygus_grammar_add_nt(ctx, gf, nt_s);
+        Helix_sygus_grammar_add_rule(ctx, gf, nt_s, Helix_mk_int(ctx, 0, int_s));
+        Helix_sygus_grammar_add_rule(ctx, gf, nt_s, Helix_mk_int(ctx, 1, int_s));
+
+        Helix_sygus sy2 = Helix_mk_sygus_for_logic(ctx, "LIA");
+        Helix_sygus_inc_ref(ctx, sy2);
+        Helix_ast vx2 = Helix_sygus_declare_var(ctx, sy2, "vx2", int_s);
+        Helix_inc_ref(ctx, vx2);
+        Helix_func_decl f2 = Helix_sygus_synth_fun(ctx, sy2, "imp", 1, &int_s, int_s, gf);
+        Helix_inc_ref(ctx, Helix_func_decl_to_ast(ctx, f2));
+        Helix_ast f2x = Helix_mk_app(ctx, f2, 1, &vx2);
+        Helix_inc_ref(ctx, f2x);
+        Helix_sygus_add_constraint(ctx, sy2, Helix_mk_gt(ctx, f2x, Helix_mk_int(ctx, 5, int_s)));
+        check(Helix_sygus_check_synth(ctx, sy2) == HELIX_SYNTH_NO_SOLUTION,
+              "C API finite grammar NO_SOLUTION");
+
+        Helix_dec_ref(ctx, f2x);
+        Helix_dec_ref(ctx, Helix_func_decl_to_ast(ctx, f2));
+        Helix_dec_ref(ctx, vx2);
+        Helix_sygus_dec_ref(ctx, sy2);
+        Helix_sygus_grammar_dec_ref(ctx, gf);
+        Helix_dec_ref(ctx, nt_s);
+        Helix_dec_ref(ctx, px);
+    }
+
+    /* 3. synth_inv + inv_constraint (CHC invariant synthesis) */
+    {
+        Helix_sygus sy = Helix_mk_sygus_for_logic(ctx, "LIA");
+        Helix_sygus_inc_ref(ctx, sy);
+        Helix_params p = Helix_mk_params(ctx);
+        Helix_params_inc_ref(ctx, p);
+        Helix_params_set_bool(ctx, p, Helix_mk_string_symbol(ctx, "check_synth_sol"), true);
+        Helix_sygus_set_params(ctx, sy, p);
+        Helix_params_dec_ref(ctx, p);
+
+        Helix_ast i = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "inv_i"), int_s);
+        Helix_ast ip = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "inv_ip"), int_s);
+        Helix_inc_ref(ctx, i);
+        Helix_inc_ref(ctx, ip);
+
+        Helix_func_decl inv = Helix_sygus_synth_inv(ctx, sy, "inv", 1, &int_s, NULL);
+        Helix_func_decl pre = Helix_sygus_define_fun(
+            ctx, sy, "pre", 1, &i, bool_s, Helix_mk_eq(ctx, i, Helix_mk_int(ctx, 0, int_s)));
+        Helix_ast ip_args[2] = {i, Helix_mk_int(ctx, 1, int_s)};
+        Helix_ast tr_params[2] = {i, ip};
+        Helix_func_decl trans = Helix_sygus_define_fun(
+            ctx, sy, "trans", 2, tr_params, bool_s,
+            Helix_mk_eq(ctx, ip, Helix_mk_add(ctx, 2, ip_args)));
+        Helix_func_decl post = Helix_sygus_define_fun(
+            ctx, sy, "post", 1, &i, bool_s, Helix_mk_ge(ctx, i, Helix_mk_int(ctx, 0, int_s)));
+        Helix_inc_ref(ctx, Helix_func_decl_to_ast(ctx, inv));
+        Helix_inc_ref(ctx, Helix_func_decl_to_ast(ctx, pre));
+        Helix_inc_ref(ctx, Helix_func_decl_to_ast(ctx, trans));
+        Helix_inc_ref(ctx, Helix_func_decl_to_ast(ctx, post));
+
+        Helix_sygus_add_inv_constraint(ctx, sy, inv, pre, trans, post);
+        check(Helix_sygus_check_synth(ctx, sy) == HELIX_SYNTH_SOLUTION, "C API synth_inv SOLUTION");
+        check(strstr(Helix_sygus_get_solution_string(ctx, sy), "(define-fun inv") != NULL,
+              "C API synth_inv solution string");
+
+        Helix_dec_ref(ctx, Helix_func_decl_to_ast(ctx, post));
+        Helix_dec_ref(ctx, Helix_func_decl_to_ast(ctx, trans));
+        Helix_dec_ref(ctx, Helix_func_decl_to_ast(ctx, pre));
+        Helix_dec_ref(ctx, Helix_func_decl_to_ast(ctx, inv));
+        Helix_dec_ref(ctx, ip);
+        Helix_dec_ref(ctx, i);
+        Helix_sygus_dec_ref(ctx, sy);
+    }
+
+    /* 4. Solver Abduction (get_abduct + get_abduct_next) & sygus_inst=only on quantified NIA */
+    {
+        Helix_solver s = Helix_mk_solver_for_logic(ctx, Helix_mk_string_symbol(ctx, "QF_LIA"));
+        Helix_solver_inc_ref(ctx, s);
+        Helix_params p = Helix_mk_params(ctx);
+        Helix_params_inc_ref(ctx, p);
+        Helix_params_set_bool(ctx, p, Helix_mk_string_symbol(ctx, "check_abducts"), true);
+        Helix_solver_set_params(ctx, s, p);
+        Helix_params_dec_ref(ctx, p);
+
+        Helix_ast ax = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "abd_x"), int_s);
+        Helix_ast ay = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "abd_y"), int_s);
+        Helix_inc_ref(ctx, ax);
+        Helix_inc_ref(ctx, ay);
+
+        Helix_solver_assert(ctx, s, Helix_mk_ge(ctx, ax, Helix_mk_int(ctx, 0, int_s)));
+        Helix_ast sum_args[2] = {ax, ay};
+        Helix_ast goal = Helix_mk_ge(ctx, Helix_mk_add(ctx, 2, sum_args), Helix_mk_int(ctx, 1, int_s));
+        Helix_inc_ref(ctx, goal);
+
+        Helix_ast abd1 = NULL;
+        check(Helix_solver_get_abduct(ctx, s, "A", goal, NULL, &abd1) == HELIX_L_TRUE && abd1 != NULL,
+              "C API get_abduct SAT");
+        Helix_inc_ref(ctx, abd1);
+
+        Helix_ast abd2 = NULL;
+        check(Helix_solver_get_abduct_next(ctx, s, &abd2) == HELIX_L_TRUE && abd2 != NULL,
+              "C API get_abduct_next SAT");
+        Helix_inc_ref(ctx, abd2);
+        check(!Helix_is_eq_ast(ctx, abd1, abd2), "C API get_abduct_next distinct");
+
+        Helix_dec_ref(ctx, abd2);
+        Helix_dec_ref(ctx, abd1);
+        Helix_dec_ref(ctx, goal);
+        Helix_dec_ref(ctx, ay);
+        Helix_dec_ref(ctx, ax);
+        Helix_solver_dec_ref(ctx, s);
+
+        /* Quantified NIA refuted via sygus_inst=only */
+        Helix_solver sq = Helix_mk_solver_for_logic(ctx, Helix_mk_string_symbol(ctx, "NIA"));
+        Helix_solver_inc_ref(ctx, sq);
+        Helix_params pq = Helix_mk_params(ctx);
+        Helix_params_inc_ref(ctx, pq);
+        Helix_params_set_symbol(ctx, pq, Helix_mk_string_symbol(ctx, "sygus_inst"),
+                                Helix_mk_string_symbol(ctx, "only"));
+        Helix_solver_set_params(ctx, sq, pq);
+        Helix_params_dec_ref(ctx, pq);
+
+        Helix_ast qx = Helix_mk_bound(ctx, 0, int_s);
+        Helix_inc_ref(ctx, qx);
+        Helix_ast margs[2] = {qx, qx};
+        Helix_ast body = Helix_mk_gt(ctx, Helix_mk_mul(ctx, 2, margs), Helix_mk_int(ctx, 0, int_s));
+        Helix_symbol qsym = Helix_mk_string_symbol(ctx, "qx");
+        Helix_ast fa = Helix_mk_forall(ctx, 0, 0, NULL, 1, &int_s, &qsym, body);
+        Helix_inc_ref(ctx, fa);
+        Helix_solver_assert(ctx, sq, fa);
+        check(Helix_solver_check(ctx, sq) == HELIX_L_FALSE, "C API sygus_inst=only NIA UNSAT");
+
+        Helix_dec_ref(ctx, fa);
+        Helix_dec_ref(ctx, qx);
+        Helix_solver_dec_ref(ctx, sq);
+    }
+
+    Helix_del_context(ctx);
+}
+
 int main(void) {
     test_version_and_errors();
     test_symbols_params_containers();
@@ -1370,6 +1604,7 @@ int main(void) {
     test_fixedpoint_c_api();
     test_user_propagator_c_api();
     test_ff_c_api();
+    test_sygus_and_abduct_c_api();
     printf("All C11 API tests passed!\n");
     return 0;
 }
