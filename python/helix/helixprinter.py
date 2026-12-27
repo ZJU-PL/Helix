@@ -174,6 +174,11 @@ _OP_TO_STR = {
     HELIX_OP_FPA_TO_UBV: "fpToUBV",
     HELIX_OP_FPA_TO_SBV: "fpToSBV",
     HELIX_OP_FPA_TO_REAL: "fpToReal",
+    HELIX_OP_FF_ADD: "+",
+    HELIX_OP_FF_SUB: "-",
+    HELIX_OP_FF_NEG: "-",
+    HELIX_OP_FF_MUL: "*",
+    HELIX_OP_FF_BITSUM: "FFBitsum",
 }
 
 _INFIX_OPS = frozenset(
@@ -204,10 +209,13 @@ _INFIX_OPS = frozenset(
         HELIX_OP_SGT,
         HELIX_OP_BASHR,
         HELIX_OP_BSHL,
+        HELIX_OP_FF_ADD,
+        HELIX_OP_FF_SUB,
+        HELIX_OP_FF_MUL,
     }
 )
 
-_UNARY_OPS = frozenset({HELIX_OP_UMINUS, HELIX_OP_BNOT, HELIX_OP_BNEG})
+_UNARY_OPS = frozenset({HELIX_OP_UMINUS, HELIX_OP_BNOT, HELIX_OP_BNEG, HELIX_OP_FF_NEG})
 
 _TIGHT_INFIX = frozenset(
     {
@@ -218,6 +226,7 @@ _TIGHT_INFIX = frozenset(
         HELIX_OP_BMUL,
         HELIX_OP_BSDIV,
         HELIX_OP_BSMOD,
+        HELIX_OP_FF_MUL,
     }
 )
 
@@ -225,6 +234,7 @@ _PRECEDENCE = {
     HELIX_OP_UMINUS: 1,
     HELIX_OP_BNEG: 1,
     HELIX_OP_BNOT: 1,
+    HELIX_OP_FF_NEG: 1,
     HELIX_OP_MUL: 2,
     HELIX_OP_DIV: 2,
     HELIX_OP_IDIV: 2,
@@ -232,10 +242,13 @@ _PRECEDENCE = {
     HELIX_OP_BMUL: 2,
     HELIX_OP_BSDIV: 2,
     HELIX_OP_BSMOD: 2,
+    HELIX_OP_FF_MUL: 2,
     HELIX_OP_ADD: 3,
     HELIX_OP_SUB: 3,
     HELIX_OP_BADD: 3,
     HELIX_OP_BSUB: 3,
+    HELIX_OP_FF_ADD: 3,
+    HELIX_OP_FF_SUB: 3,
     HELIX_OP_BASHR: 4,
     HELIX_OP_BSHL: 4,
     HELIX_OP_BAND: 5,
@@ -262,6 +275,8 @@ _ASSOC_OPS = frozenset(
         HELIX_OP_BADD,
         HELIX_OP_MUL,
         HELIX_OP_BMUL,
+        HELIX_OP_FF_ADD,
+        HELIX_OP_FF_MUL,
     }
 )
 
@@ -271,7 +286,7 @@ def _prec(k):
 
 
 def _is_left_assoc(k):
-    return k in _ASSOC_OPS or k in (HELIX_OP_SUB, HELIX_OP_BSUB)
+    return k in _ASSOC_OPS or k in (HELIX_OP_SUB, HELIX_OP_BSUB, HELIX_OP_FF_SUB)
 
 
 class Formatter:
@@ -305,6 +320,8 @@ class Formatter:
             return "Real"
         if k == HELIX_BV_SORT:
             return f"BitVec({s.size()})"
+        if k == HELIX_FINITE_FIELD_SORT:
+            return f"FiniteField({s.size()})"
         if k == HELIX_FLOATING_POINT_SORT:
             return f"FPSort({s.ebits()}, {s.sbits()})"
         if k == HELIX_ROUNDING_MODE_SORT:
@@ -327,6 +344,8 @@ class Formatter:
                 return a.as_decimal(self.precision)
             return a.as_string()
         if isinstance(a, _hx.BitVecNumRef):
+            return a.as_string()
+        if isinstance(a, _hx.FiniteFieldNumRef):
             return a.as_string()
         if isinstance(a, _hx.FPNumRef):
             return a.as_string()
@@ -355,7 +374,7 @@ class Formatter:
         if self.bounded and (depth > self.max_depth or self.visited > self.max_visited):
             return self.ellipses
 
-        if _hx.is_int_value(a) or _hx.is_rational_value(a) or _hx.is_bv_value(a) or _hx.is_fp_value(a):
+        if _hx.is_int_value(a) or _hx.is_rational_value(a) or _hx.is_bv_value(a) or _hx.is_fp_value(a) or _hx.is_ff_value(a):
             return self.pp_numeral(a)
 
         if _hx.is_var(a):

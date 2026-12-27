@@ -86,6 +86,7 @@ Helix_decl_kind classify_decl(FunctionSymbol* f) {
     if (!f) return HELIX_OP_INTERNAL;
     if ((f->flags() & FunctionSymbol::NUMERALDECL) != 0) {
         if (f->return_sort()->is_fp_sort()) return HELIX_OP_FPA_NUM;
+        if (f->return_sort()->is_finite_field_sort()) return HELIX_OP_FF_NUM;
         return f->return_sort()->is_bitvec_sort() ? HELIX_OP_BNUM : HELIX_OP_ANUM;
     }
     if (f->is_constructor()) return HELIX_OP_DT_CONSTRUCTOR;
@@ -209,6 +210,12 @@ Helix_decl_kind classify_decl(FunctionSymbol* f) {
     if (n == smtlib::FP_TO_UBV) return HELIX_OP_FPA_TO_UBV;
     if (n == smtlib::FP_TO_SBV) return HELIX_OP_FPA_TO_SBV;
     if (n == smtlib::FP_TO_REAL) return HELIX_OP_FPA_TO_REAL;
+    // Finite fields
+    if (n == smtlib::FF_ADD) return HELIX_OP_FF_ADD;
+    if (n == smtlib::FF_SUB) return HELIX_OP_FF_SUB;
+    if (n == smtlib::FF_NEG) return HELIX_OP_FF_NEG;
+    if (n == smtlib::FF_MUL) return HELIX_OP_FF_MUL;
+    if (n == smtlib::FF_BITSUM) return HELIX_OP_FF_BITSUM;
     return HELIX_OP_INTERNAL;
 }
 
@@ -547,7 +554,7 @@ bool extract_u64(Helix_context c, Helix_ast a, uint64_t& out) {
     while (t->is_annotated()) t = t->as_annot()->subterm();
     if (!t->is_constant()) return false;
     const auto* ct = t->as_const();
-    if (ct->is_string() || ct->is_finite_field() || !ct->rational().is_integral()) return false;
+    if (ct->is_string() || (!(ct->is_bitvec() || ct->is_finite_field()) && !ct->rational().is_integral())) return false;
     BigInt bi = ct->as_bigint();
     if (bi.signum() < 0 || !bi.fits_u64()) return false;
     out = bi.to_u64();
@@ -560,7 +567,7 @@ bool extract_i64(Helix_context c, Helix_ast a, int64_t& out) {
     while (t->is_annotated()) t = t->as_annot()->subterm();
     if (!t->is_constant()) return false;
     const auto* ct = t->as_const();
-    if (ct->is_string() || ct->is_finite_field() || !ct->rational().is_integral()) return false;
+    if (ct->is_string() || (!(ct->is_bitvec() || ct->is_finite_field()) && !ct->rational().is_integral())) return false;
     BigInt bi = ct->as_bigint();
     if (!bi.fits_i64()) return false;
     out = bi.to_i64();
@@ -2443,6 +2450,122 @@ Helix_ast HELIX_API Helix_fpa_get_numeral_ieee_bv(Helix_context c, Helix_ast t) 
 }
 
 // =========================================================================
+// Finite Fields
+// =========================================================================
+
+Helix_sort HELIX_API Helix_mk_finite_field_sort(Helix_context c, Helix_string size) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!size || size[0] == '\0') {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "empty finite-field size string");
+        return nullptr;
+    }
+    for (const char* p = size; *p; ++p) {
+        if (*p < '0' || *p > '9') {
+            to_ctx(c)->set_error(HELIX_INVALID_ARG, "finite-field size must be a positive decimal prime");
+            return nullptr;
+        }
+    }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        std::string_view sv(size);
+        BigInt order(sv);
+        if (order < BigInt(2) || mpz_probab_prime_p(order.raw(), 25) == 0) {
+            ctx->set_error(HELIX_INVALID_ARG, "finite-field size must be prime");
+            return nullptr;
+        }
+        return of_sort_ref(ctx->wrap_sort(ctx->theory().get_finite_field_sort(order)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_string HELIX_API Helix_get_finite_field_sort_size(Helix_context c, Helix_sort t) {
+    HELIX_RESET_ERR_RET(c, "");
+    Sort* s = get_sort(c, t);
+    if (!s || !s->is_finite_field_sort()) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "sort is not a FiniteField sort");
+        return "";
+    }
+    HELIX_API_TRY
+        return to_ctx(c)->mk_external_string(s->real_sort()->ff_order().to_string());
+    HELIX_API_CATCH(c, "")
+}
+
+Helix_ast HELIX_API Helix_mk_ff_numeral(Helix_context c, Helix_string val, Helix_sort ty) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    Sort* s = get_sort(c, ty);
+    if (!s || !s->is_finite_field_sort()) {
+        to_ctx(c)->set_error(HELIX_SORT_ERROR, "sort is not a FiniteField sort");
+        return nullptr;
+    }
+    return Helix_mk_numeral(c, val, ty);
+}
+
+Helix_ast HELIX_API Helix_mk_ff_neg(Helix_context c, Helix_ast t) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Term* a = get_term(c, t);
+        if (!a) return nullptr;
+        if (!a->sort()->real_sort()->is_finite_field_sort()) {
+            ctx->set_error(HELIX_SORT_ERROR, "ff.neg expects a FiniteField argument");
+            return nullptr;
+        }
+        Term* args[1] = {a};
+        return of_ast_ref(ctx->wrap_term(ctx->theory().term(smtlib::FF_NEG, args)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+static Helix_ast mk_nary_ff_term(Helix_context c, const char* op, bool allow_unary_identity,
+                                 unsigned num_args, Helix_ast const args[]) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (num_args == 0 || !args) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, std::string(op) + " requires at least one argument");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        std::vector<Term*> ts;
+        ts.reserve(num_args);
+        Sort* ff_sort = nullptr;
+        for (unsigned i = 0; i < num_args; ++i) {
+            Term* t = get_term(c, args[i]);
+            if (!t) return nullptr;
+            Sort* rs = t->sort()->real_sort();
+            if (!rs->is_finite_field_sort()) {
+                ctx->set_error(HELIX_SORT_ERROR, std::string(op) + " expects FiniteField arguments");
+                return nullptr;
+            }
+            if (!ff_sort) {
+                ff_sort = rs;
+            } else if (!rs->equals_sort(ff_sort)) {
+                ctx->set_error(HELIX_SORT_ERROR, std::string(op) + " arguments must have the same FiniteField sort");
+                return nullptr;
+            }
+            ts.push_back(t);
+        }
+        if (allow_unary_identity && num_args == 1) {
+            return of_ast_ref(ctx->wrap_term(ts[0]));
+        }
+        return of_ast_ref(ctx->wrap_term(ctx->theory().term(op, ts)));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_mk_ff_add(Helix_context c, unsigned num_args, Helix_ast const args[]) {
+    return mk_nary_ff_term(c, smtlib::FF_ADD, true, num_args, args);
+}
+
+Helix_ast HELIX_API Helix_mk_ff_sub(Helix_context c, unsigned num_args, Helix_ast const args[]) {
+    return mk_nary_ff_term(c, smtlib::FF_SUB, true, num_args, args);
+}
+
+Helix_ast HELIX_API Helix_mk_ff_mul(Helix_context c, unsigned num_args, Helix_ast const args[]) {
+    return mk_nary_ff_term(c, smtlib::FF_MUL, true, num_args, args);
+}
+
+Helix_ast HELIX_API Helix_mk_ff_bitsum(Helix_context c, unsigned num_args, Helix_ast const args[]) {
+    return mk_nary_ff_term(c, smtlib::FF_BITSUM, false, num_args, args);
+}
+
+// =========================================================================
 // Arrays
 // =========================================================================
 
@@ -2655,6 +2778,16 @@ Helix_ast HELIX_API Helix_mk_numeral(Helix_context c, Helix_string numeral, Heli
             fp::FpValue fv = fp::FpValue::from_rational(eb, sb, fp::RoundingMode::RNE, r);
             return of_ast_ref(ctx->wrap_term(th.fp_const(fv.as_ieee_bv(), eb, sb)));
         }
+        if (s->is_finite_field_sort()) {
+            if (!is_valid_int_numeral(sv)) {
+                ctx->set_error(HELIX_INVALID_ARG, "invalid finite-field numeral string");
+                return nullptr;
+            }
+            bool neg = sv[0] == '-';
+            BigInt bi(neg ? sv.substr(1) : sv);
+            if (neg) bi = -bi;
+            return of_ast_ref(ctx->wrap_term(th.ff_const(bi, s->real_sort()->ff_order())));
+        }
         if (s->is_int_sort()) {
             if (!is_valid_int_numeral(sv)) {
                 ctx->set_error(HELIX_INVALID_ARG, "invalid integer numeral string");
@@ -2698,6 +2831,9 @@ Helix_ast HELIX_API Helix_mk_int64(Helix_context c, int64_t v, Helix_sort ty) {
         if (s->is_bitvec_sort()) {
             return of_ast_ref(ctx->wrap_term(th.bitvec_const(BigInt(v), s->bitvec_width())));
         }
+        if (s->is_finite_field_sort()) {
+            return of_ast_ref(ctx->wrap_term(th.ff_const(BigInt(v), s->real_sort()->ff_order())));
+        }
         if (s->is_int_sort()) {
             return of_ast_ref(ctx->wrap_term(th.numeral(v, s)));
         }
@@ -2725,6 +2861,9 @@ Helix_ast HELIX_API Helix_mk_unsigned_int64(Helix_context c, uint64_t v, Helix_s
         BigInt bi(v);
         if (s->is_bitvec_sort()) {
             return of_ast_ref(ctx->wrap_term(th.bitvec_const(bi, s->bitvec_width())));
+        }
+        if (s->is_finite_field_sort()) {
+            return of_ast_ref(ctx->wrap_term(th.ff_const(bi, s->real_sort()->ff_order())));
         }
         if (s->is_int_sort()) {
             return of_ast_ref(ctx->wrap_term(th.numeral(bi, s)));
@@ -2833,7 +2972,9 @@ Helix_string HELIX_API Helix_get_numeral_binary_string(Helix_context c, Helix_as
         Term* t = get_term(c, a);
         if (!t) return "";
         while (t->is_annotated()) t = t->as_annot()->subterm();
-        if (!t->is_constant() || t->as_const()->is_string() || !t->as_const()->rational().is_integral()) {
+        if (!t->is_constant() || t->as_const()->is_string() ||
+            (!(t->as_const()->is_bitvec() || t->as_const()->is_finite_field()) &&
+             !t->as_const()->rational().is_integral())) {
             to_ctx(c)->set_error(HELIX_INVALID_ARG, "AST is not an integral numeral");
             return "";
         }
@@ -2864,6 +3005,9 @@ double HELIX_API Helix_get_numeral_double(Helix_context c, Helix_ast a) {
             double out = 0.0;
             std::memcpy(&out, &bits, sizeof(out));
             return out;
+        }
+        if (t->as_const()->is_finite_field()) {
+            return Rational::value_of(t->as_const()->as_bigint()).to_double();
         }
         return t->as_const()->rational().to_double();
     HELIX_API_CATCH(c, 0.0)

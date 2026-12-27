@@ -845,6 +845,83 @@ static void test_fixedpoint_cpp_api() {
     }
 }
 
+static void test_ff_cpp_api() {
+    helix::context c;
+
+    // 1. Sorts, size inspection, invalid prime exception
+    helix::sort f7 = c.ff_sort(7);
+    helix::sort f13 = c.ff_sort("13");
+    const std::string bn254 = "21888242871839275222246405745257275088548364400416034343698204186575808495617";
+    helix::sort fbig = c.ff_sort(bn254);
+
+    check(f7.is_finite_field() && f7.ff_size() == "7", "cpp ff_sort(7)");
+    check(f13.is_finite_field() && f13.ff_size() == "13", "cpp ff_sort(13)");
+    check(fbig.is_finite_field() && fbig.ff_size() == bn254, "cpp ff_sort(bn254)");
+    check(f7 != f13, "cpp distinct FF sorts");
+
+    bool caught_composite = false;
+    try { (void)c.ff_sort(15); } catch (const helix::exception&) { caught_composite = true; }
+    check(caught_composite, "cpp ff_sort(15) throws");
+
+    // 2. Overloaded operators +, -, unary -, *, ==, !=, sum(), ff_bitsum
+    helix::expr x = c.ff_const("x", f7);
+    helix::expr y = c.ff_const("y", f7);
+    helix::expr b0 = c.ff_const("b0", f7);
+    helix::expr b1 = c.ff_const("b1", f7);
+    helix::expr b2 = c.ff_const("b2", f7);
+
+    helix::solver s(c);
+    s.add(x * x == 2);
+    s.add(x + y == 0);
+    s.add(-x == y);
+    s.add(b0 * (b0 - 1) == 0);
+    s.add(b1 * (b1 - 1) == 0);
+    s.add(b2 * (b2 - 1) == 0);
+    helix::expr_vector bits(c);
+    bits.push_back(b0);
+    bits.push_back(b1);
+    bits.push_back(b2);
+    s.add(helix::ff_bitsum(bits) == 5); // 5 = 1 + 0*2 + 1*4 => b0=1, b1=0, b2=1
+
+    check(s.check() == helix::sat, "cpp FF system SAT");
+    helix::model m = s.get_model();
+    int64_t xv = m.eval(x, true).as_int64();
+    int64_t yv = m.eval(y, true).as_int64();
+    check((xv * xv) % 7 == 2 && (xv + yv) % 7 == 0, "cpp FF model x,y exact");
+    check(m.eval(b0, true).as_int64() == 1 &&
+          m.eval(b1, true).as_int64() == 0 &&
+          m.eval(b2, true).as_int64() == 1, "cpp FF bitsum model exact");
+
+    // 3. Simultaneous multi-field + UF + Arrays + push/pop
+    helix::expr u = c.ff_const("u", f13);
+    helix::func_decl h = c.function("h", f7, f13);
+    helix::expr arr = c.constant("arr", c.array_sort(f7, f13));
+    s.push();
+    s.add(u * u == 3); // 4^2 = 16 = 3 mod 13, 9^2 = 81 = 3 mod 13
+    s.add(h(x) == u);
+    s.add(helix::select(helix::store(arr, x, u), x) == h(x));
+    check(s.check() == helix::sat, "cpp multi-field UF+Array SAT");
+    helix::model m2 = s.get_model();
+    int64_t uv = m2.eval(u, true).as_int64();
+    check((uv * uv) % 13 == 3, "cpp multi-field u^2 == 3 mod 13");
+
+    s.push();
+    s.add(x == y); // x == -x with x != 0 is UNSAT in F_7
+    check(s.check() == helix::unsat, "cpp multi-field pushed UNSAT");
+    s.pop();
+    check(s.check() == helix::sat, "cpp multi-field popped back to SAT");
+    s.pop();
+
+    // 4. 254-bit BN254 prime field equation: 2*k == 1 => k == (p+1)/2
+    helix::solver sbig(c);
+    helix::expr k = c.ff_const("k", fbig);
+    sbig.add(2 * k == 1);
+    check(sbig.check() == helix::sat, "cpp BN254 2*k==1 SAT");
+    std::string kv = sbig.get_model().eval(k, true).get_numeral_string();
+    check(kv == "10944121435919637611123202872628637544274182200208017171849102093287904247809",
+          "cpp BN254 exact 254-bit inverse of 2");
+}
+
 int run_cpp_api_tests() {
     test_qf_lia_lra_and_reset();
     test_bv_abv_uf_and_multi_solver();
@@ -854,6 +931,7 @@ int run_cpp_api_tests() {
     test_fp_cpp_api();
     test_mcsat_cpp_api();
     test_fixedpoint_cpp_api();
+    test_ff_cpp_api();
     std::cout << "All C++20 API tests passed!\n";
     return 0;
 }

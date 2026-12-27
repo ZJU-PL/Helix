@@ -253,6 +253,9 @@ public:
     sort int_sort();
     sort real_sort();
     sort bv_sort(unsigned sz);
+    sort ff_sort(const char* size);
+    sort ff_sort(const std::string& size);
+    sort ff_sort(uint64_t size);
     sort fpa_sort(unsigned ebits, unsigned sbits);
     template <unsigned N> sort fpa_sort();
     sort fpa_rounding_mode();
@@ -306,6 +309,11 @@ public:
     expr real_const(const std::string& name);
     expr bv_const(const char* name, unsigned sz);
     expr bv_const(const std::string& name, unsigned sz);
+    expr ff_const(const char* name, const sort& s);
+    expr ff_const(const std::string& name, const sort& s);
+    expr ff_const(const char* name, const char* size);
+    expr ff_const(const std::string& name, const std::string& size);
+    expr ff_const(const char* name, uint64_t size);
     expr fpa_const(const char* name, unsigned ebits, unsigned sbits);
     expr fpa_const(const std::string& name, unsigned ebits, unsigned sbits);
     expr fpa_rm_const(const char* name);
@@ -330,6 +338,14 @@ public:
     expr bv_val(uint64_t n, unsigned sz);
     expr bv_val(const char* n, unsigned sz);
     expr bv_val(unsigned sz, const bool* bits);
+    expr ff_val(int n, const sort& s);
+    expr ff_val(unsigned n, const sort& s);
+    expr ff_val(int64_t n, const sort& s);
+    expr ff_val(uint64_t n, const sort& s);
+    expr ff_val(const char* n, const sort& s);
+    expr ff_val(const std::string& n, const sort& s);
+    expr ff_val(int64_t n, uint64_t size);
+    expr ff_val(const char* n, const char* size);
     expr fpa_val(float v);
     expr fpa_val(double v);
     expr fpa_val(float v, const sort& s);
@@ -564,6 +580,11 @@ public:
     bool is_datatype() const { return sort_kind() == HELIX_DATATYPE_SORT; }
     bool is_finite_field() const { return sort_kind() == HELIX_FINITE_FIELD_SORT; }
     unsigned bv_size() const { unsigned r = Helix_get_bv_sort_size(ctx(), *this); check_error(); return r; }
+    std::string ff_size() const {
+        const char* r = Helix_get_finite_field_sort_size(ctx(), *this);
+        check_error();
+        return r ? r : "";
+    }
     unsigned fpa_ebits() const { unsigned r = Helix_fpa_get_ebits(ctx(), *this); check_error(); return r; }
     unsigned fpa_sbits() const { unsigned r = Helix_fpa_get_sbits(ctx(), *this); check_error(); return r; }
     sort array_domain() const { sort r(ctx(), Helix_get_array_sort_domain(ctx(), *this)); check_error(); return r; }
@@ -2578,7 +2599,9 @@ inline expr mk_xor(const expr_vector& args) {
 // =========================================================================
 
 inline expr operator-(const expr& a) {
-    Helix_ast r = a.is_bv() ? Helix_mk_bvneg(a.ctx(), a) : Helix_mk_unary_minus(a.ctx(), a);
+    Helix_ast r = a.is_bv()             ? Helix_mk_bvneg(a.ctx(), a)
+                : a.is_finite_field()   ? Helix_mk_ff_neg(a.ctx(), a)
+                                        : Helix_mk_unary_minus(a.ctx(), a);
     a.check_error();
     return expr(a.ctx(), r);
 }
@@ -2587,6 +2610,7 @@ inline expr operator+(const expr& a, const expr& b) {
     check_context(a, b);
     Helix_ast r = nullptr;
     if (a.is_bv()) r = Helix_mk_bvadd(a.ctx(), a, b);
+    else if (a.is_finite_field()) { Helix_ast args[2] = {a, b}; r = Helix_mk_ff_add(a.ctx(), 2, args); }
     else { Helix_ast args[2] = {a, b}; r = Helix_mk_add(a.ctx(), 2, args); }
     a.check_error();
     return expr(a.ctx(), r);
@@ -2607,7 +2631,9 @@ inline expr sum(const expr_vector& args) {
     std::vector<Helix_ast> raw;
     raw.reserve(args.size());
     for (unsigned i = 0; i < args.size(); ++i) raw.push_back(args[i]);
-    Helix_ast r = Helix_mk_add(args.ctx(), static_cast<unsigned>(raw.size()), raw.data());
+    Helix_ast r = args[0].is_finite_field()
+                      ? Helix_mk_ff_add(args.ctx(), static_cast<unsigned>(raw.size()), raw.data())
+                      : Helix_mk_add(args.ctx(), static_cast<unsigned>(raw.size()), raw.data());
     args.check_error();
     return expr(args.ctx(), r);
 }
@@ -2616,6 +2642,7 @@ inline expr operator-(const expr& a, const expr& b) {
     check_context(a, b);
     Helix_ast r = nullptr;
     if (a.is_bv()) r = Helix_mk_bvsub(a.ctx(), a, b);
+    else if (a.is_finite_field()) { Helix_ast args[2] = {a, b}; r = Helix_mk_ff_sub(a.ctx(), 2, args); }
     else { Helix_ast args[2] = {a, b}; r = Helix_mk_sub(a.ctx(), 2, args); }
     a.check_error();
     return expr(a.ctx(), r);
@@ -2629,6 +2656,7 @@ inline expr operator*(const expr& a, const expr& b) {
     check_context(a, b);
     Helix_ast r = nullptr;
     if (a.is_bv()) r = Helix_mk_bvmul(a.ctx(), a, b);
+    else if (a.is_finite_field()) { Helix_ast args[2] = {a, b}; r = Helix_mk_ff_mul(a.ctx(), 2, args); }
     else { Helix_ast args[2] = {a, b}; r = Helix_mk_mul(a.ctx(), 2, args); }
     a.check_error();
     return expr(a.ctx(), r);
@@ -3022,6 +3050,70 @@ inline expr atleast(const expr_vector& es, unsigned bound) {
     return expr(es.ctx(), r);
 }
 
+// Finite-field helpers
+inline expr ff_neg(const expr& a) {
+    expr r(a.ctx(), Helix_mk_ff_neg(a.ctx(), a));
+    a.check_error();
+    return r;
+}
+inline expr ff_add(const expr& a, const expr& b) {
+    check_context(a, b);
+    Helix_ast args[2] = {a, b};
+    expr r(a.ctx(), Helix_mk_ff_add(a.ctx(), 2, args));
+    a.check_error();
+    return r;
+}
+inline expr ff_add(const expr_vector& args) {
+    std::vector<Helix_ast> raw;
+    raw.reserve(args.size());
+    for (unsigned i = 0; i < args.size(); ++i) raw.push_back(args[i]);
+    expr r(args.ctx(), Helix_mk_ff_add(args.ctx(), static_cast<unsigned>(raw.size()),
+                                       raw.empty() ? nullptr : raw.data()));
+    args.check_error();
+    return r;
+}
+inline expr ff_sub(const expr& a, const expr& b) {
+    check_context(a, b);
+    Helix_ast args[2] = {a, b};
+    expr r(a.ctx(), Helix_mk_ff_sub(a.ctx(), 2, args));
+    a.check_error();
+    return r;
+}
+inline expr ff_sub(const expr_vector& args) {
+    std::vector<Helix_ast> raw;
+    raw.reserve(args.size());
+    for (unsigned i = 0; i < args.size(); ++i) raw.push_back(args[i]);
+    expr r(args.ctx(), Helix_mk_ff_sub(args.ctx(), static_cast<unsigned>(raw.size()),
+                                       raw.empty() ? nullptr : raw.data()));
+    args.check_error();
+    return r;
+}
+inline expr ff_mul(const expr& a, const expr& b) {
+    check_context(a, b);
+    Helix_ast args[2] = {a, b};
+    expr r(a.ctx(), Helix_mk_ff_mul(a.ctx(), 2, args));
+    a.check_error();
+    return r;
+}
+inline expr ff_mul(const expr_vector& args) {
+    std::vector<Helix_ast> raw;
+    raw.reserve(args.size());
+    for (unsigned i = 0; i < args.size(); ++i) raw.push_back(args[i]);
+    expr r(args.ctx(), Helix_mk_ff_mul(args.ctx(), static_cast<unsigned>(raw.size()),
+                                       raw.empty() ? nullptr : raw.data()));
+    args.check_error();
+    return r;
+}
+inline expr ff_bitsum(const expr_vector& args) {
+    std::vector<Helix_ast> raw;
+    raw.reserve(args.size());
+    for (unsigned i = 0; i < args.size(); ++i) raw.push_back(args[i]);
+    expr r(args.ctx(), Helix_mk_ff_bitsum(args.ctx(), static_cast<unsigned>(raw.size()),
+                                          raw.empty() ? nullptr : raw.data()));
+    args.check_error();
+    return r;
+}
+
 // Arithmetic helpers
 inline expr abs(const expr& a) { expr r(a.ctx(), Helix_mk_abs(a.ctx(), a)); a.check_error(); return r; }
 inline expr to_real(const expr& a) { expr r(a.ctx(), Helix_mk_int2real(a.ctx(), a)); a.check_error(); return r; }
@@ -3349,6 +3441,9 @@ inline sort context::bool_sort() { return sort(*this, Helix_mk_bool_sort(ctx_));
 inline sort context::int_sort() { return sort(*this, Helix_mk_int_sort(ctx_)); }
 inline sort context::real_sort() { return sort(*this, Helix_mk_real_sort(ctx_)); }
 inline sort context::bv_sort(unsigned sz) { sort r(*this, Helix_mk_bv_sort(ctx_, sz)); check_error(); return r; }
+inline sort context::ff_sort(const char* size) { sort r(*this, Helix_mk_finite_field_sort(ctx_, size)); check_error(); return r; }
+inline sort context::ff_sort(const std::string& size) { return ff_sort(size.c_str()); }
+inline sort context::ff_sort(uint64_t size) { return ff_sort(std::to_string(size).c_str()); }
 inline sort context::fpa_sort(unsigned ebits, unsigned sbits) { sort r(*this, Helix_mk_fpa_sort(ctx_, ebits, sbits)); check_error(); return r; }
 template <> inline sort context::fpa_sort<16>() { sort r(*this, Helix_mk_fpa_sort_16(ctx_)); check_error(); return r; }
 template <> inline sort context::fpa_sort<32>() { sort r(*this, Helix_mk_fpa_sort_32(ctx_)); check_error(); return r; }
@@ -3552,6 +3647,11 @@ inline expr context::real_const(const char* name) { return constant(name, real_s
 inline expr context::real_const(const std::string& name) { return real_const(name.c_str()); }
 inline expr context::bv_const(const char* name, unsigned sz) { return constant(name, bv_sort(sz)); }
 inline expr context::bv_const(const std::string& name, unsigned sz) { return bv_const(name.c_str(), sz); }
+inline expr context::ff_const(const char* name, const sort& s) { return constant(name, s); }
+inline expr context::ff_const(const std::string& name, const sort& s) { return constant(name.c_str(), s); }
+inline expr context::ff_const(const char* name, const char* size) { return constant(name, ff_sort(size)); }
+inline expr context::ff_const(const std::string& name, const std::string& size) { return constant(name.c_str(), ff_sort(size)); }
+inline expr context::ff_const(const char* name, uint64_t size) { return constant(name, ff_sort(size)); }
 inline expr context::fpa_const(const char* name, unsigned ebits, unsigned sbits) { return constant(name, fpa_sort(ebits, sbits)); }
 inline expr context::fpa_const(const std::string& name, unsigned ebits, unsigned sbits) { return fpa_const(name.c_str(), ebits, sbits); }
 inline expr context::fpa_rm_const(const char* name) { return constant(name, fpa_rounding_mode()); }
@@ -3579,6 +3679,14 @@ inline expr context::bv_val(int64_t n, unsigned sz) { return expr(*this, Helix_m
 inline expr context::bv_val(uint64_t n, unsigned sz) { return expr(*this, Helix_mk_unsigned_int64(ctx_, n, bv_sort(sz))); }
 inline expr context::bv_val(const char* n, unsigned sz) { expr r(*this, Helix_mk_numeral(ctx_, n, bv_sort(sz))); check_error(); return r; }
 inline expr context::bv_val(unsigned sz, const bool* bits) { expr r(*this, Helix_mk_bv_numeral(ctx_, sz, bits)); check_error(); return r; }
+inline expr context::ff_val(int n, const sort& s) { expr r(*this, Helix_mk_int(ctx_, n, s)); check_error(); return r; }
+inline expr context::ff_val(unsigned n, const sort& s) { expr r(*this, Helix_mk_unsigned_int(ctx_, n, s)); check_error(); return r; }
+inline expr context::ff_val(int64_t n, const sort& s) { expr r(*this, Helix_mk_int64(ctx_, n, s)); check_error(); return r; }
+inline expr context::ff_val(uint64_t n, const sort& s) { expr r(*this, Helix_mk_unsigned_int64(ctx_, n, s)); check_error(); return r; }
+inline expr context::ff_val(const char* n, const sort& s) { expr r(*this, Helix_mk_ff_numeral(ctx_, n, s)); check_error(); return r; }
+inline expr context::ff_val(const std::string& n, const sort& s) { return ff_val(n.c_str(), s); }
+inline expr context::ff_val(int64_t n, uint64_t size) { return ff_val(n, ff_sort(size)); }
+inline expr context::ff_val(const char* n, const char* size) { return ff_val(n, ff_sort(size)); }
 inline expr context::fpa_val(float v) { return fpa_val(v, fpa_sort<32>()); }
 inline expr context::fpa_val(double v) { return fpa_val(v, fpa_sort<64>()); }
 inline expr context::fpa_val(float v, const sort& s) { expr r(*this, Helix_mk_fpa_numeral_float(ctx_, v, s)); check_error(); return r; }

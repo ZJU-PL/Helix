@@ -1252,6 +1252,112 @@ static void test_user_propagator_c_api(void) {
     Helix_del_context(ctx);
 }
 
+static void test_ff_c_api(void) {
+    Helix_context ctx = Helix_mk_context(NULL);
+    Helix_set_error_handler(ctx, NULL);
+
+    /* Sort creation & validation */
+    Helix_sort f7 = Helix_mk_finite_field_sort(ctx, "7");
+    check(f7 != NULL, "C API mk_finite_field_sort(7)");
+    check(Helix_get_sort_kind(ctx, f7) == HELIX_FINITE_FIELD_SORT, "C API FF sort kind");
+    check(strcmp(Helix_get_finite_field_sort_size(ctx, f7), "7") == 0, "C API FF sort size 7");
+
+    const char* bn254 = "21888242871839275222246405745257275088548364400416034343698204186575808495617";
+    Helix_sort fbig = Helix_mk_finite_field_sort(ctx, bn254);
+    check(fbig != NULL, "C API mk_finite_field_sort(bn254)");
+    check(strcmp(Helix_get_finite_field_sort_size(ctx, fbig), bn254) == 0, "C API FF sort size bn254");
+
+    /* Non-prime and malformed sizes must fail */
+    check(Helix_mk_finite_field_sort(ctx, "9") == NULL &&
+          Helix_get_error_code(ctx) == HELIX_INVALID_ARG, "C API FF composite rejected");
+    Helix_context_reset_error_code(ctx);
+    check(Helix_mk_finite_field_sort(ctx, "abc") == NULL &&
+          Helix_get_error_code(ctx) == HELIX_INVALID_ARG, "C API FF non-numeric rejected");
+    Helix_context_reset_error_code(ctx);
+
+    /* Numerals & inspection */
+    Helix_ast n_neg1 = Helix_mk_ff_numeral(ctx, "-1", f7);
+    check(n_neg1 != NULL && Helix_is_numeral_ast(ctx, n_neg1), "C API FF numeral -1");
+    check(strcmp(Helix_get_numeral_string(ctx, n_neg1), "6") == 0, "C API -1 mod 7 == 6");
+    int64_t i64v = 0;
+    uint64_t u64v = 0;
+    check(Helix_get_numeral_int64(ctx, n_neg1, &i64v) && i64v == 6, "C API FF numeral int64");
+    check(Helix_get_numeral_uint64(ctx, n_neg1, &u64v) && u64v == 6, "C API FF numeral uint64");
+    check(strcmp(Helix_get_numeral_binary_string(ctx, n_neg1), "110") == 0, "C API FF binary string");
+
+    Helix_ast n3 = Helix_mk_int(ctx, 3, f7);
+    Helix_ast n2 = Helix_mk_unsigned_int64(ctx, 2, f7);
+    check(strcmp(Helix_get_numeral_string(ctx, n3), "3") == 0, "C API mk_int FF");
+    check(strcmp(Helix_get_numeral_string(ctx, n2), "2") == 0, "C API mk_uint64 FF");
+
+    /* Operations & decl_kind classification */
+    Helix_ast x = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "ff_x"), f7);
+    Helix_ast y = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "ff_y"), f7);
+    Helix_ast mul_args[2] = {x, x};
+    Helix_ast x2 = Helix_mk_ff_mul(ctx, 2, mul_args);
+    Helix_ast add_args[2] = {x, y};
+    Helix_ast xpy = Helix_mk_ff_add(ctx, 2, add_args);
+    Helix_ast sub_args[2] = {x, y};
+    Helix_ast xmy = Helix_mk_ff_sub(ctx, 2, sub_args);
+    Helix_ast negx = Helix_mk_ff_neg(ctx, x);
+    Helix_ast bsum_args[2] = {x, y};
+    Helix_ast bsum = Helix_mk_ff_bitsum(ctx, 2, bsum_args);
+
+    check(Helix_get_decl_kind(ctx, Helix_get_app_decl(ctx, Helix_to_app(ctx, x2))) == HELIX_OP_FF_MUL, "C API OP_FF_MUL");
+    check(Helix_get_decl_kind(ctx, Helix_get_app_decl(ctx, Helix_to_app(ctx, xpy))) == HELIX_OP_FF_ADD, "C API OP_FF_ADD");
+    check(Helix_get_decl_kind(ctx, Helix_get_app_decl(ctx, Helix_to_app(ctx, xmy))) == HELIX_OP_FF_SUB, "C API OP_FF_SUB");
+    check(Helix_get_decl_kind(ctx, Helix_get_app_decl(ctx, Helix_to_app(ctx, negx))) == HELIX_OP_FF_NEG, "C API OP_FF_NEG");
+    check(Helix_get_decl_kind(ctx, Helix_get_app_decl(ctx, Helix_to_app(ctx, bsum))) == HELIX_OP_FF_BITSUM, "C API OP_FF_BITSUM");
+
+    /* Cross-field sort mismatch must error */
+    Helix_ast bx = Helix_mk_const(ctx, Helix_mk_string_symbol(ctx, "ff_bx"), fbig);
+    Helix_ast bad_args[2] = {x, bx};
+    check(Helix_mk_ff_add(ctx, 2, bad_args) == NULL &&
+          Helix_get_error_code(ctx) == HELIX_SORT_ERROR, "C API cross-field ff.add rejected");
+    Helix_context_reset_error_code(ctx);
+
+    /* Solve x^2 == 2 (mod 7) /\ x + y == 0 (mod 7) -> x in {3, 4}, y == -x */
+    Helix_solver s = Helix_mk_solver(ctx);
+    Helix_solver_inc_ref(ctx, s);
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, x2, n2));
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, xpy, Helix_mk_int(ctx, 0, f7)));
+    check(Helix_solver_check(ctx, s) == HELIX_L_TRUE, "C API FF SAT");
+
+    Helix_model m = Helix_solver_get_model(ctx, s);
+    Helix_model_inc_ref(ctx, m);
+    Helix_ast xv = NULL, yv = NULL;
+    check(Helix_model_eval(ctx, m, x, true, &xv) && Helix_model_eval(ctx, m, y, true, &yv),
+          "C API FF model eval");
+    int64_t xi = -1, yi = -1;
+    check(Helix_get_numeral_int64(ctx, xv, &xi) && Helix_get_numeral_int64(ctx, yv, &yi),
+          "C API FF model values int64");
+    check((xi * xi) % 7 == 2 && (xi + yi) % 7 == 0, "C API FF model satisfies equations");
+    Helix_model_dec_ref(ctx, m);
+
+    /* x^2 == 3 (mod 7) is UNSAT (3 is quadratic non-residue mod 7) */
+    Helix_solver_push(ctx, s);
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, x2, n3));
+    check(Helix_solver_check(ctx, s) == HELIX_L_FALSE, "C API FF UNSAT");
+    Helix_solver_pop(ctx, s, 1);
+
+    /* 254-bit BN254 prime: bx + 1 == 0 => bx == p - 1 */
+    Helix_ast big_add[2] = {bx, Helix_mk_ff_numeral(ctx, "1", fbig)};
+    Helix_solver_assert(ctx, s, Helix_mk_eq(ctx, Helix_mk_ff_add(ctx, 2, big_add),
+                                            Helix_mk_ff_numeral(ctx, "0", fbig)));
+    check(Helix_solver_check(ctx, s) == HELIX_L_TRUE, "C API BN254 FF SAT");
+    Helix_model mb = Helix_solver_get_model(ctx, s);
+    Helix_model_inc_ref(ctx, mb);
+    Helix_ast bxv = NULL;
+    check(Helix_model_eval(ctx, mb, bx, true, &bxv), "C API BN254 eval");
+    check(strcmp(Helix_get_numeral_string(ctx, bxv),
+                 "21888242871839275222246405745257275088548364400416034343698204186575808495616") == 0,
+          "C API BN254 bx == p - 1");
+    Helix_model_dec_ref(ctx, mb);
+
+    Helix_solver_dec_ref(ctx, s);
+    Helix_del_context(ctx);
+}
+
 int main(void) {
     test_version_and_errors();
     test_symbols_params_containers();
@@ -1263,6 +1369,7 @@ int main(void) {
     test_fp_c_api();
     test_fixedpoint_c_api();
     test_user_propagator_c_api();
+    test_ff_c_api();
     printf("All C11 API tests passed!\n");
     return 0;
 }

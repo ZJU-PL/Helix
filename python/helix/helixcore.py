@@ -638,6 +638,22 @@ def _bind_signatures(library):
     library.Helix_fpa_get_numeral_significand_uint64.argtypes = [ContextObj, Ast, ctypes.POINTER(ctypes.c_uint64)]
     library.Helix_fpa_get_numeral_ieee_bv.restype = Ast
     library.Helix_fpa_get_numeral_ieee_bv.argtypes = [ContextObj, Ast]
+    library.Helix_mk_finite_field_sort.restype = Sort
+    library.Helix_mk_finite_field_sort.argtypes = [ContextObj, ctypes.c_char_p]
+    library.Helix_get_finite_field_sort_size.restype = ctypes.c_char_p
+    library.Helix_get_finite_field_sort_size.argtypes = [ContextObj, Sort]
+    library.Helix_mk_ff_numeral.restype = Ast
+    library.Helix_mk_ff_numeral.argtypes = [ContextObj, ctypes.c_char_p, Sort]
+    library.Helix_mk_ff_neg.restype = Ast
+    library.Helix_mk_ff_neg.argtypes = [ContextObj, Ast]
+    library.Helix_mk_ff_add.restype = Ast
+    library.Helix_mk_ff_add.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast)]
+    library.Helix_mk_ff_sub.restype = Ast
+    library.Helix_mk_ff_sub.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast)]
+    library.Helix_mk_ff_mul.restype = Ast
+    library.Helix_mk_ff_mul.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast)]
+    library.Helix_mk_ff_bitsum.restype = Ast
+    library.Helix_mk_ff_bitsum.argtypes = [ContextObj, ctypes.c_uint, ctypes.POINTER(Ast)]
     library.Helix_mk_select.restype = Ast
     library.Helix_mk_select.argtypes = [ContextObj, Ast, Ast]
     library.Helix_mk_store.restype = Ast
@@ -2488,6 +2504,46 @@ def Helix_fpa_get_numeral_significand_uint64(a0, a1, a2):
 
 def Helix_fpa_get_numeral_ieee_bv(a0, a1):
     r = _lib.Helix_fpa_get_numeral_ieee_bv(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_mk_finite_field_sort(a0, a1):
+    r = _lib.Helix_mk_finite_field_sort(a0, _str_to_bytes(a1))
+    _check_error(a0)
+    return r
+
+def Helix_get_finite_field_sort_size(a0, a1):
+    r = _lib.Helix_get_finite_field_sort_size(a0, a1)
+    _check_error(a0)
+    return _to_pystr(r)
+
+def Helix_mk_ff_numeral(a0, a1, a2):
+    r = _lib.Helix_mk_ff_numeral(a0, _str_to_bytes(a1), a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_ff_neg(a0, a1):
+    r = _lib.Helix_mk_ff_neg(a0, a1)
+    _check_error(a0)
+    return r
+
+def Helix_mk_ff_add(a0, a1, a2):
+    r = _lib.Helix_mk_ff_add(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_ff_sub(a0, a1, a2):
+    r = _lib.Helix_mk_ff_sub(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_ff_mul(a0, a1, a2):
+    r = _lib.Helix_mk_ff_mul(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+def Helix_mk_ff_bitsum(a0, a1, a2):
+    r = _lib.Helix_mk_ff_bitsum(a0, a1, a2)
     _check_error(a0)
     return r
 

@@ -479,6 +479,8 @@ def _to_sort_ref(s, ctx):
             return ArithSortRef(s, ctx)
         if k == HELIX_BV_SORT:
             return BitVecSortRef(s, ctx)
+        if k == HELIX_FINITE_FIELD_SORT:
+            return FiniteFieldSortRef(s, ctx)
         if k == HELIX_FLOATING_POINT_SORT:
             return FPSortRef(s, ctx)
         if k == HELIX_ROUNDING_MODE_SORT:
@@ -792,6 +794,10 @@ def _to_expr_ref(a, ctx):
             if k == HELIX_NUMERAL_AST:
                 return BitVecNumRef(a, ctx)
             return BitVecRef(a, ctx)
+        if sk == HELIX_FINITE_FIELD_SORT:
+            if k == HELIX_NUMERAL_AST:
+                return FiniteFieldNumRef(a, ctx)
+            return FiniteFieldRef(a, ctx)
         if sk == HELIX_FLOATING_POINT_SORT:
             if k == HELIX_NUMERAL_AST:
                 return FPNumRef(a, ctx)
@@ -1810,11 +1816,13 @@ def Sum(*args):
     if len(args) == 1:
         return args[0]
     _args, sz = _to_ast_array(args)
+    if is_ff(args[0]):
+        return FiniteFieldRef(Helix_mk_ff_add(ctx.ref(), sz, _args), ctx)
     return _to_expr_ref(Helix_mk_add(ctx.ref(), sz, _args), ctx)
 
 
 def Product(*args):
-    """Create the product of arithmetic or bit-vector expressions."""
+    """Create the product of arithmetic, bit-vector, or finite-field expressions."""
     args = _get_args(args)
     if len(args) == 0:
         return 1
@@ -1833,6 +1841,8 @@ def Product(*args):
     if len(args) == 1:
         return args[0]
     _args, sz = _to_ast_array(args)
+    if is_ff(args[0]):
+        return FiniteFieldRef(Helix_mk_ff_mul(ctx.ref(), sz, _args), ctx)
     return _to_expr_ref(Helix_mk_mul(ctx.ref(), sz, _args), ctx)
 
 
@@ -3160,6 +3170,239 @@ def fpToReal(fp_expr):
     """Convert floating-point expression to Real `(fp.to_real a)`."""
     _hx_assert(is_fp(fp_expr), "FloatingPoint expression expected")
     return ArithRef(Helix_mk_fpa_to_real(fp_expr.ctx_ref(), fp_expr.as_ast()), fp_expr.ctx)
+
+
+# =========================================================================
+# Finite Fields
+# =========================================================================
+
+
+class FiniteFieldSortRef(SortRef):
+    """Prime finite-field sort `(_ FiniteField p)`."""
+
+    def size(self) -> int:
+        return int(self.size_string())
+
+    def size_string(self) -> str:
+        return Helix_get_finite_field_sort_size(self.ctx_ref(), self.ast)
+
+    def subsort(self, other) -> bool:
+        return False
+
+    def cast(self, val):
+        if is_expr(val):
+            _hx_assert(self.ctx == val.ctx, "Context mismatch")
+            _hx_assert(
+                self.eq(val.sort()),
+                f"FiniteField sort mismatch: expected {self}, got {val.sort()}",
+            )
+            return val
+        if _is_int(val) or isinstance(val, str):
+            return FiniteFieldVal(val, self)
+        raise HelixException(f"Cannot cast {type(val).__name__} to {self}")
+
+
+def is_ff_sort(s) -> bool:
+    """Return True if `s` is a Helix finite-field sort."""
+    return isinstance(s, FiniteFieldSortRef)
+
+
+class FiniteFieldRef(ExprRef):
+    """Finite-field expressions over `(_ FiniteField p)`."""
+
+    def sort(self):
+        return FiniteFieldSortRef(Helix_get_sort(self.ctx_ref(), self.as_ast()), self.ctx)
+
+    def size(self) -> int:
+        return self.sort().size()
+
+    def __add__(self, other):
+        a, b = _coerce_exprs(self, other)
+        _args, sz = _to_ast_array((a, b))
+        return FiniteFieldRef(Helix_mk_ff_add(self.ctx_ref(), sz, _args), self.ctx)
+
+    def __radd__(self, other):
+        a, b = _coerce_exprs(self, other)
+        _args, sz = _to_ast_array((b, a))
+        return FiniteFieldRef(Helix_mk_ff_add(self.ctx_ref(), sz, _args), self.ctx)
+
+    def __sub__(self, other):
+        a, b = _coerce_exprs(self, other)
+        _args, sz = _to_ast_array((a, b))
+        return FiniteFieldRef(Helix_mk_ff_sub(self.ctx_ref(), sz, _args), self.ctx)
+
+    def __rsub__(self, other):
+        a, b = _coerce_exprs(self, other)
+        _args, sz = _to_ast_array((b, a))
+        return FiniteFieldRef(Helix_mk_ff_sub(self.ctx_ref(), sz, _args), self.ctx)
+
+    def __mul__(self, other):
+        a, b = _coerce_exprs(self, other)
+        _args, sz = _to_ast_array((a, b))
+        return FiniteFieldRef(Helix_mk_ff_mul(self.ctx_ref(), sz, _args), self.ctx)
+
+    def __rmul__(self, other):
+        a, b = _coerce_exprs(self, other)
+        _args, sz = _to_ast_array((b, a))
+        return FiniteFieldRef(Helix_mk_ff_mul(self.ctx_ref(), sz, _args), self.ctx)
+
+    def __pos__(self):
+        return self
+
+    def __neg__(self):
+        return FiniteFieldRef(Helix_mk_ff_neg(self.ctx_ref(), self.as_ast()), self.ctx)
+
+    def __pow__(self, exponent):
+        if not _is_int(exponent) or exponent < 0:
+            raise HelixException("FiniteField exponent must be a non-negative integer")
+        if exponent == 0:
+            return FiniteFieldVal(1, self.sort())
+        if exponent == 1:
+            return self
+        res = None
+        base = self
+        e = int(exponent)
+        while e > 0:
+            if e & 1:
+                res = base if res is None else (res * base)
+            e >>= 1
+            if e > 0:
+                base = base * base
+        return res
+
+
+class FiniteFieldNumRef(FiniteFieldRef):
+    """Concrete finite-field numeral."""
+
+    def as_long(self) -> int:
+        return int(self.as_string())
+
+    def as_string(self) -> str:
+        return Helix_get_numeral_string(self.ctx_ref(), self.as_ast())
+
+    def py_value(self) -> int:
+        return self.as_long()
+
+
+def is_ff(a) -> bool:
+    """Return True if `a` is a Helix finite-field expression."""
+    return isinstance(a, FiniteFieldRef)
+
+
+def is_ff_value(a) -> bool:
+    """Return True if `a` is a concrete finite-field numeral."""
+    return is_ff(a) and _is_numeral(a.ctx, a.as_ast())
+
+
+def FiniteFieldSort(size, ctx=None):
+    """Return a prime finite-field sort `(_ FiniteField size)`."""
+    ctx = _get_ctx(ctx)
+    if _is_int(size):
+        _hx_assert(size >= 2, "FiniteField order must be a prime >= 2")
+        size_str = str(size)
+    elif isinstance(size, str):
+        size_str = size
+    else:
+        raise HelixException("Prime integer or decimal string expected for FiniteFieldSort")
+    return FiniteFieldSortRef(Helix_mk_finite_field_sort(ctx.ref(), size_str), ctx)
+
+
+def FiniteFieldVal(val, ff, ctx=None):
+    """Create a concrete finite-field value in sort/order `ff`."""
+    if is_ff_sort(ff):
+        ctx = ff.ctx
+        s = ff
+    else:
+        ctx = _get_ctx(ctx)
+        s = FiniteFieldSort(ff, ctx)
+    if isinstance(val, bool):
+        val = 1 if val else 0
+    return FiniteFieldNumRef(Helix_mk_ff_numeral(ctx.ref(), str(val), s.ast), ctx)
+
+
+def FiniteField(name, ff, ctx=None):
+    """Create a finite-field constant named `name` with sort/order `ff`."""
+    if is_ff_sort(ff):
+        ctx = ff.ctx
+        s = ff
+    else:
+        ctx = _get_ctx(ctx)
+        s = FiniteFieldSort(ff, ctx)
+    return FiniteFieldRef(Helix_mk_const(ctx.ref(), to_symbol(name, ctx), s.ast), ctx)
+
+
+def FiniteFields(names, ff, ctx=None):
+    """Create a list of finite-field constants."""
+    if is_ff_sort(ff):
+        ctx = ff.ctx
+    else:
+        ctx = _get_ctx(ctx)
+    if isinstance(names, str):
+        names = [n for n in names.split(" ") if n]
+    return [FiniteField(name, ff, ctx) for name in names]
+
+
+def FiniteFieldVector(prefix, sz, ff, ctx=None):
+    """Create `[FiniteField(f'{prefix}__{i}', ff) for i in range(sz)]`."""
+    if is_ff_sort(ff):
+        ctx = ff.ctx
+    else:
+        ctx = _get_ctx(ctx)
+    return [FiniteField(f"{prefix}__{i}", ff, ctx) for i in range(sz)]
+
+
+def FFNeg(a):
+    """Create finite-field negation `(ff.neg a)`."""
+    _hx_assert(is_ff(a), "Helix finite-field expression expected")
+    return FiniteFieldRef(Helix_mk_ff_neg(a.ctx_ref(), a.as_ast()), a.ctx)
+
+
+def FFAdd(*args):
+    """Create finite-field sum `(ff.add a_1 ... a_n)`."""
+    args = _get_args(args)
+    _hx_assert(len(args) > 0, "At least one finite-field argument expected")
+    ctx = _ctx_from_ast_arg_list(args)
+    _hx_assert(ctx is not None, "At least one Helix finite-field expression expected")
+    args = _coerce_expr_list(args, ctx)
+    _hx_assert(all(is_ff(a) for a in args), "Helix finite-field expressions expected")
+    _args, sz = _to_ast_array(args)
+    return FiniteFieldRef(Helix_mk_ff_add(ctx.ref(), sz, _args), ctx)
+
+
+def FFSub(*args):
+    """Create finite-field subtraction `(ff.sub a_1 ... a_n)`."""
+    args = _get_args(args)
+    _hx_assert(len(args) > 0, "At least one finite-field argument expected")
+    ctx = _ctx_from_ast_arg_list(args)
+    _hx_assert(ctx is not None, "At least one Helix finite-field expression expected")
+    args = _coerce_expr_list(args, ctx)
+    _hx_assert(all(is_ff(a) for a in args), "Helix finite-field expressions expected")
+    _args, sz = _to_ast_array(args)
+    return FiniteFieldRef(Helix_mk_ff_sub(ctx.ref(), sz, _args), ctx)
+
+
+def FFMul(*args):
+    """Create finite-field product `(ff.mul a_1 ... a_n)`."""
+    args = _get_args(args)
+    _hx_assert(len(args) > 0, "At least one finite-field argument expected")
+    ctx = _ctx_from_ast_arg_list(args)
+    _hx_assert(ctx is not None, "At least one Helix finite-field expression expected")
+    args = _coerce_expr_list(args, ctx)
+    _hx_assert(all(is_ff(a) for a in args), "Helix finite-field expressions expected")
+    _args, sz = _to_ast_array(args)
+    return FiniteFieldRef(Helix_mk_ff_mul(ctx.ref(), sz, _args), ctx)
+
+
+def FFBitsum(*args):
+    """Create finite-field bit-weighted sum `(ff.bitsum b_0 ... b_{n-1})`."""
+    args = _get_args(args)
+    _hx_assert(len(args) > 0, "At least one finite-field argument expected")
+    ctx = _ctx_from_ast_arg_list(args)
+    _hx_assert(ctx is not None, "At least one Helix finite-field expression expected")
+    args = _coerce_expr_list(args, ctx)
+    _hx_assert(all(is_ff(a) for a in args), "Helix finite-field expressions expected")
+    _args, sz = _to_ast_array(args)
+    return FiniteFieldRef(Helix_mk_ff_bitsum(ctx.ref(), sz, _args), ctx)
 
 
 # =========================================================================

@@ -257,6 +257,14 @@ typedef enum {
     HELIX_OP_FPA_TO_SBV,
     HELIX_OP_FPA_TO_REAL,
 
+    /* Finite Fields */
+    HELIX_OP_FF_NUM = 0x700,
+    HELIX_OP_FF_ADD,
+    HELIX_OP_FF_SUB,
+    HELIX_OP_FF_NEG,
+    HELIX_OP_FF_MUL,
+    HELIX_OP_FF_BITSUM,
+
     /* Other */
     HELIX_OP_UNINTERPRETED = 0x1000,
     HELIX_OP_INTERNAL
@@ -653,6 +661,20 @@ HELIX_API Helix_string Helix_fpa_get_numeral_exponent_string(Helix_context c, He
 HELIX_API bool Helix_fpa_get_numeral_exponent_int64(Helix_context c, Helix_ast t, int64_t* n, bool biased);
 HELIX_API bool Helix_fpa_get_numeral_significand_uint64(Helix_context c, Helix_ast t, uint64_t* n);
 HELIX_API Helix_ast Helix_fpa_get_numeral_ieee_bv(Helix_context c, Helix_ast t);
+
+/* =========================================================================
+ * Finite Fields (SMT-LIB FiniteField theory)
+ * ========================================================================= */
+
+HELIX_API Helix_sort Helix_mk_finite_field_sort(Helix_context c, Helix_string size);
+HELIX_API Helix_string Helix_get_finite_field_sort_size(Helix_context c, Helix_sort t);
+
+HELIX_API Helix_ast Helix_mk_ff_numeral(Helix_context c, Helix_string val, Helix_sort ty);
+HELIX_API Helix_ast Helix_mk_ff_neg(Helix_context c, Helix_ast t);
+HELIX_API Helix_ast Helix_mk_ff_add(Helix_context c, unsigned num_args, Helix_ast const args[]);
+HELIX_API Helix_ast Helix_mk_ff_sub(Helix_context c, unsigned num_args, Helix_ast const args[]);
+HELIX_API Helix_ast Helix_mk_ff_mul(Helix_context c, unsigned num_args, Helix_ast const args[]);
+HELIX_API Helix_ast Helix_mk_ff_bitsum(Helix_context c, unsigned num_args, Helix_ast const args[]);
 
 /* =========================================================================
  * Arrays
