@@ -2,12 +2,14 @@
 
 #include "dpll/dpll_engine.hpp"
 #include "dpll/i_theory.hpp"
+#include "option/option_map.hpp"
 #include "theory/cclosure/cclosure.hpp"
 #include "theory/linar/linar_solve.hpp"
 #include "theory/quant/dawg.hpp"
 #include "theory/quant/ematching.hpp"
 #include "util/uint_learner.hpp"
 
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -15,12 +17,14 @@
 namespace helix {
 
 class Clausifier;
+class SygusInstEngine;
 
 // Quantifier instantiation theory using E-matching over CClosure equivalence classes
 // with explicit :pattern support, automatic trigger synthesis, and bounded instantiation rounds.
 class QuantifierTheory : public ITheory {
 public:
     QuantifierTheory(DPLLEngine& engine, CClosure& cc, LinArSolve& linar, Clausifier& clausifier);
+    ~QuantifierTheory() override;
 
     void register_quantified(Literal guard_lit, QuantifiedFormula* q, bool positive,
                              const std::vector<std::vector<Term*>>& user_patterns,
@@ -43,6 +47,17 @@ public:
     void set_enum_inst(bool enabled) noexcept { enum_inst_ = enabled; }
     bool enum_inst() const noexcept { return enum_inst_; }
     void set_enum_inst_limit(uint32_t limit) noexcept { enum_inst_limit_ = limit; }
+    void set_sygus_inst_setting(SygusInstSetting setting);
+    void set_sygus_inst_mode(SygusInstMode mode);
+    void set_sygus_inst_scope(SygusInstScope scope);
+    void set_sygus_inst_term_sel(SygusInstTermSel sel);
+    void set_sygus_inst_active(bool active);
+    void set_sygus_inst_only(bool only);
+    bool is_sygus_inst_active() const noexcept;
+    bool is_sygus_inst_only() const noexcept;
+    bool is_sygus_inst_verified() const noexcept;
+    bool is_sygus_inst_skolem(const FunctionSymbol* fn) const noexcept;
+    bool term_contains_sygus_inst_skolem(const Term* t) const;
     const UintLearner& cnstr_learner() const noexcept { return cnstr_learner_; }
     const UintLearner& term_learner() const noexcept { return term_learner_; }
 
@@ -68,7 +83,7 @@ public:
     Clause* final_check() override;
     Literal get_propagated_literal() override { return Literal(); }
     Clause* get_unit_clause(Literal) override { return nullptr; }
-    Literal get_suggestion() override { return Literal(); }
+    Literal get_suggestion() override;
     int check_completeness() override;
     void increased_decide_level(int level) override { last_decide_level_ = level; }
     void decreased_decide_level(int level) override {
@@ -89,8 +104,10 @@ public:
 
     bool has_active_quantifiers() const noexcept;
     bool is_mbqi_verified() const noexcept { return mbqi_verified_; }
+    bool is_verified() const noexcept { return mbqi_verified_ || is_sygus_inst_verified(); }
 
 private:
+    friend class SygusInstEngine;
     // Quantified linear bound constraint: `c * var + rest <= 0` (or `< 0`).
     struct QuantBoundConstraint {
         TermVariable* var = nullptr;
@@ -176,11 +193,7 @@ private:
     bool propagate_unknown_aux_ = false;
     uint8_t inst_method_ = INST_EMATCHING_CONFLICT;
     bool hit_incomplete_ = false;
-    void invalidate_mbqi() noexcept {
-        mbqi_verified_ = false;
-        mbqi_rounds_ = 0;
-        mbqi_verified_epoch_ = UINT64_MAX;
-    }
+    void invalidate_mbqi() noexcept;
     bool mbqi_verified_ = false;
     size_t mbqi_verified_trail_ = 0;
     size_t mbqi_verified_atoms_ = 0;
@@ -194,6 +207,7 @@ private:
     UintLearner cnstr_learner_;
     UintLearner term_learner_{0x13579bdfu};
     int32_t last_decide_level_ = 0;
+    std::unique_ptr<SygusInstEngine> sygus_inst_;
 };
 
 } // namespace helix

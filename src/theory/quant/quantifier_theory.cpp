@@ -1,6 +1,7 @@
 #include "theory/quant/quantifier_theory.hpp"
 #include "convert/clausifier.hpp"
 #include "theory/cclosure/cc_triggers.hpp"
+#include "theory/quant/sygus_inst.hpp"
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
@@ -16,7 +17,12 @@ namespace helix {
 
 QuantifierTheory::QuantifierTheory(DPLLEngine& engine, CClosure& cc,
                                    LinArSolve& linar, Clausifier& clausifier)
-    : engine_(engine), th_(engine.smt_theory()), cc_(cc), linar_(linar), clausifier_(clausifier) {
+    : engine_(engine),
+      th_(engine.smt_theory()),
+      cc_(cc),
+      linar_(linar),
+      clausifier_(clausifier),
+      sygus_inst_(std::make_unique<SygusInstEngine>(*this, engine, cc, linar, clausifier)) {
     clausifier_.set_quantifier_theory(this);
     // Wire quantifier activation to CClosure's two-level lazy CCTriggerNetwork
     // (FindTrigger / MasterReverseTrigger / ReverseTrigger / DTReverseTrigger / CompareTrigger / CongruenceTrigger).
@@ -29,6 +35,66 @@ QuantifierTheory::QuantifierTheory(DPLLEngine& engine, CClosure& cc,
             if (qi < quants_.size()) dirty_quants_.insert(qi);
         }
     });
+}
+
+QuantifierTheory::~QuantifierTheory() = default;
+
+void QuantifierTheory::invalidate_mbqi() noexcept {
+    mbqi_verified_ = false;
+    mbqi_rounds_ = 0;
+    mbqi_verified_epoch_ = UINT64_MAX;
+    if (sygus_inst_) sygus_inst_->invalidate_verified();
+}
+
+void QuantifierTheory::set_sygus_inst_setting(SygusInstSetting setting) {
+    if (sygus_inst_) {
+        sygus_inst_->config().setting = setting;
+        sygus_inst_->config().only = (setting == SygusInstSetting::ONLY);
+    }
+}
+
+void QuantifierTheory::set_sygus_inst_mode(SygusInstMode mode) {
+    if (sygus_inst_) sygus_inst_->config().mode = mode;
+}
+
+void QuantifierTheory::set_sygus_inst_scope(SygusInstScope scope) {
+    if (sygus_inst_) sygus_inst_->config().scope = scope;
+}
+
+void QuantifierTheory::set_sygus_inst_term_sel(SygusInstTermSel sel) {
+    if (sygus_inst_) sygus_inst_->config().term_sel = sel;
+}
+
+void QuantifierTheory::set_sygus_inst_active(bool active) {
+    if (sygus_inst_) sygus_inst_->config().active = active;
+}
+
+void QuantifierTheory::set_sygus_inst_only(bool only) {
+    if (sygus_inst_) sygus_inst_->config().only = only;
+}
+
+bool QuantifierTheory::is_sygus_inst_active() const noexcept {
+    return sygus_inst_ && sygus_inst_->is_active();
+}
+
+bool QuantifierTheory::is_sygus_inst_only() const noexcept {
+    return sygus_inst_ && sygus_inst_->is_only();
+}
+
+bool QuantifierTheory::is_sygus_inst_verified() const noexcept {
+    return sygus_inst_ && sygus_inst_->is_verified();
+}
+
+bool QuantifierTheory::is_sygus_inst_skolem(const FunctionSymbol* fn) const noexcept {
+    return sygus_inst_ && sygus_inst_->is_sygus_inst_skolem(fn);
+}
+
+bool QuantifierTheory::term_contains_sygus_inst_skolem(const Term* t) const {
+    return sygus_inst_ && sygus_inst_->term_contains_sygus_inst_skolem(t);
+}
+
+Literal QuantifierTheory::get_suggestion() {
+    return sygus_inst_ ? sygus_inst_->get_suggestion() : Literal();
 }
 
 void QuantifierTheory::mark_func_dirty(FunctionSymbol* fn) {
@@ -200,6 +266,7 @@ void QuantifierTheory::extract_quant_equalities(QuantEntry& qe) {
 }
 
 Clause* QuantifierTheory::checkpoint() {
+    if (is_sygus_inst_only()) return nullptr;
     if (inst_method_ != INST_EMATCHING_EAGER || quants_.empty()) return nullptr;
     if (rounds_ >= max_rounds_) return nullptr;
     uint64_t cur_epoch = cc_.merge_epoch();
@@ -429,7 +496,7 @@ void QuantifierTheory::register_quantified(Literal guard_lit, QuantifiedFormula*
         }
     }
 
-    if (qe.patterns.empty()) {
+    if (qe.patterns.empty() && !is_sygus_inst_only()) {
         synthesize_patterns(qe);
     }
     extract_bound_constraints(qe);
@@ -466,9 +533,11 @@ void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
                nm == smtlib::ITE;
     };
 
+    std::unordered_set<Term*> visited_top;
     std::function<void(Term*, std::unordered_set<TermVariable*>&)> collect =
         [&](Term* t, std::unordered_set<TermVariable*>& shadowed) {
             if (!t) return;
+            if (shadowed.empty() && !visited_top.insert(t).second) return;
             if (t->is_quantified()) {
                 auto* qf = t->as_quant();
                 std::vector<TermVariable*> added;
@@ -751,6 +820,7 @@ void QuantifierTheory::match_multi_pattern(const QuantEntry& qe, size_t pat_idx,
     for (CCTerm* t : cc_.all_terms()) {
         if (mp_aborted || results.size() >= max_results) break;
         if (!t->sort()->equals_sort(pat->sort())) continue;
+        if (term_contains_sygus_inst_skolem(t->flat_term())) continue;
         if (pat->is_application() && !t->is_app()) continue;
         if (pat->is_application() && t->as_app()->func() != pat->as_app()->function()) continue;
         auto saved = subst;
@@ -766,6 +836,7 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
     // may call register_quantified() and reallocate quants_!
     if (qidx >= quants_.size()) return false;
     if (!engine_.is_true(quants_[qidx].guard_lit)) return false;
+    if (term_contains_sygus_inst_skolem(quants_[qidx].body)) return false;
     if (quants_[qidx].inst_count >= max_inst_per_quant_) {
         hit_incomplete_ = true;
         return false;
@@ -835,6 +906,15 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
             }
         }
         for (auto& er : em_matches) {
+            bool uses_sygus_skolem = false;
+            for (const auto& [sv, st] : er.subst) {
+                (void)sv;
+                if (term_contains_sygus_inst_skolem(st)) {
+                    uses_sygus_skolem = true;
+                    break;
+                }
+            }
+            if (uses_sygus_skolem) continue;
             Term* inst = substitute_term(th_, body, er.subst);
             if (inst_seen_.count(inst) || !cand_inst_seen.insert(inst).second) continue;
             if (inst_method_ == INST_EMATCHING_LAZY) {
@@ -934,6 +1014,7 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
             }
             for (Term* ct : cands) {
                 if (quants_[qidx].inst_count >= max_inst_per_quant_) break;
+                if (term_contains_sygus_inst_skolem(ct)) continue;
                 if (!seen_qe_cands.insert(ct).second) continue;
                 std::unordered_map<TermVariable*, Term*> subst{{v, ct}};
                 Term* inst = substitute_term(th_, body, subst);
@@ -956,6 +1037,7 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
         std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_bc;
         auto push_bc = [&](Term* cand) {
             if (!cand || !cand->sort()->equals_sort(v->sort()) || b_cands.size() >= 8) return;
+            if (term_contains_sygus_inst_skolem(cand)) return;
             if (seen_bc.insert(cand).second) b_cands.push_back(cand);
         };
         const auto bcs_copy = quants_[qidx].bound_constraints;
@@ -1005,6 +1087,7 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
             std::unordered_set<CCTerm*> seen_reps;
             for (CCTerm* t : cc_.all_terms()) {
                 if (!t->sort()->equals_sort(v->sort()) || t->flat_term()->is_quantified()) continue;
+                if (term_contains_sygus_inst_skolem(t->flat_term())) continue;
                 if (t->flat_term()->is_application() &&
                     t->flat_term()->as_app()->function()->name().rfind("@", 0) == 0) continue;
                 if (seen_reps.insert(t->rep()).second) {
@@ -1016,6 +1099,7 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
                 // Allow internal terms if no user ground terms exist
                 for (CCTerm* t : cc_.all_terms()) {
                     if (t->sort()->equals_sort(v->sort()) && !t->flat_term()->is_quantified() &&
+                        !term_contains_sygus_inst_skolem(t->flat_term()) &&
                         seen_reps.insert(t->rep()).second) {
                         cands[vi].push_back(t->flat_term());
                         if (cands[vi].size() >= 2) break;
@@ -1126,7 +1210,9 @@ int QuantifierTheory::eval_ground_status(Term* term) {
 
 bool QuantifierTheory::has_active_quantifiers() const noexcept {
     for (const auto& qe : quants_) {
-        if (engine_.is_true(qe.guard_lit)) return true;
+        if (engine_.is_true(qe.guard_lit) && !term_contains_sygus_inst_skolem(qe.body)) {
+            return true;
+        }
     }
     return false;
 }
@@ -1135,6 +1221,7 @@ bool QuantifierTheory::try_enum_inst() {
     std::vector<size_t> active_indices;
     for (size_t i = 0; i < quants_.size(); ++i) {
         if (engine_.is_true(quants_[i].guard_lit) &&
+            !term_contains_sygus_inst_skolem(quants_[i].body) &&
             quants_[i].inst_count < max_inst_per_quant_ &&
             !quants_[i].vars.empty() &&
             quants_[i].body != th_.true_term()) {
@@ -1199,6 +1286,7 @@ bool QuantifierTheory::try_enum_inst() {
     for (CCTerm* t : cc_.all_terms()) {
         if (!t || !t->flat_term() || t->flat_term()->is_quantified()) continue;
         Term* ft = t->flat_term();
+        if (term_contains_sygus_inst_skolem(ft)) continue;
         bool is_int = ft->is_application() &&
                       ft->as_app()->function()->name().rfind("@", 0) == 0;
         uint32_t sz = term_size(ft);
@@ -1332,7 +1420,10 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
     out_added_inst = false;
     std::vector<size_t> active_indices;
     for (size_t i = 0; i < quants_.size(); ++i) {
-        if (engine_.is_true(quants_[i].guard_lit)) active_indices.push_back(i);
+        if (engine_.is_true(quants_[i].guard_lit) &&
+            !term_contains_sygus_inst_skolem(quants_[i].body)) {
+            active_indices.push_back(i);
+        }
     }
     if (active_indices.empty()) return true;
 
@@ -2005,10 +2096,32 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
 }
 
 Clause* QuantifierTheory::final_check() {
-    if (quants_.empty()) { mbqi_verified_ = false; return nullptr; }
+    if (quants_.empty()) {
+        mbqi_verified_ = false;
+        if ((is_sygus_inst_active() || is_sygus_inst_only()) && sygus_inst_) {
+            bool sygus_added = false;
+            sygus_inst_->final_check(sygus_added);
+            if (engine_.is_unsat()) return engine_.get_proof();
+        }
+        return nullptr;
+    }
+
+    // Dedicated SyGuS-Inst-only mode: bypass E-matching, MBQI, and enum-inst.
+    if (is_sygus_inst_only() && sygus_inst_) {
+        bool sygus_added = false;
+        sygus_inst_->final_check(sygus_added);
+        if (engine_.is_unsat()) return engine_.get_proof();
+        return nullptr;
+    }
+
     if (rounds_ >= max_rounds_) {
         hit_incomplete_ = true;
         mbqi_verified_ = false;
+        if (is_sygus_inst_active() && sygus_inst_) {
+            bool sygus_added = false;
+            sygus_inst_->final_check(sygus_added);
+            if (engine_.is_unsat()) return engine_.get_proof();
+        }
         return nullptr;
     }
     size_t trail_before = engine_.trail().size();
@@ -2101,7 +2214,13 @@ Clause* QuantifierTheory::final_check() {
                 ++rounds_;
             }
         }
-        if (!mbqi_verified_ && !cegar_added && enum_inst_ && enum_inst_rounds_ < enum_inst_limit_) {
+        bool sygus_added = false;
+        if (!mbqi_verified_ && !cegar_added && is_sygus_inst_active() && sygus_inst_) {
+            sygus_inst_->final_check(sygus_added);
+            if (engine_.is_unsat()) return engine_.get_proof();
+        }
+        if (!mbqi_verified_ && !cegar_added && !sygus_added &&
+            !is_sygus_inst_verified() && enum_inst_ && enum_inst_rounds_ < enum_inst_limit_) {
             if (try_enum_inst()) {
                 ++enum_inst_rounds_;
                 ++rounds_;
@@ -2109,6 +2228,7 @@ Clause* QuantifierTheory::final_check() {
             }
         }
     }
+    if (engine_.is_unsat()) return engine_.get_proof();
     return nullptr;
 }
 
@@ -2121,6 +2241,9 @@ int QuantifierTheory::check_completeness() {
         !linar_.has_pending_suggestion() &&
         !linar_.has_non_integral_int_var() &&
         (!linar_.nl_has_constraints() || linar_.nl_all_satisfied())) {
+        return DPLLEngine::COMPLETE;
+    }
+    if (is_sygus_inst_verified()) {
         return DPLLEngine::COMPLETE;
     }
     return DPLLEngine::INCOMPLETE_QUANTIFIER;
@@ -2136,17 +2259,20 @@ void QuantifierTheory::backtrack_all() {
     }
     last_decide_level_ = 0;
     invalidate_mbqi();
+    if (sygus_inst_) sygus_inst_->backtrack_all();
     for (size_t i = 0; i < quants_.size(); ++i) dirty_quants_.insert(i);
 }
 
 void QuantifierTheory::push() {
     quant_marks_.push_back(quants_.size());
+    if (sygus_inst_) sygus_inst_->push();
     invalidate_mbqi();
 }
 
 void QuantifierTheory::pop() {
     quants_.resize(quant_marks_.back());
     quant_marks_.pop_back();
+    if (sygus_inst_) sygus_inst_->pop(quants_.size());
     cnstr_learner_.resize(quants_.size());
     term_learner_.resize(cc_.all_terms().size());
     trigger_watchers_.clear();

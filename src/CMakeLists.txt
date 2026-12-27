@@ -85,6 +85,7 @@ add_library(helix_core STATIC
     # theory/quant
     theory/quant/ematching.cpp
     theory/quant/quantifier_theory.cpp
+    theory/quant/sygus_inst.cpp
     theory/user_propagator.cpp
     # model
     model/mbp/lra_qe.cpp

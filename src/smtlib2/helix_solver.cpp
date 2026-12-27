@@ -154,6 +154,10 @@ void HelixSolver::init_engine() {
     quant_->set_instantiation_method(static_cast<uint8_t>(options_.instantiation_method()));
     quant_->set_rl_order(options_.quant_rl_order());
     quant_->set_enum_inst(options_.quant_enum_inst());
+    quant_->set_sygus_inst_setting(options_.sygus_inst());
+    quant_->set_sygus_inst_mode(options_.sygus_inst_mode());
+    quant_->set_sygus_inst_scope(options_.sygus_inst_scope());
+    quant_->set_sygus_inst_term_sel(options_.sygus_inst_term_sel());
     bv_theory_ = std::make_unique<bv::BvTheory>(theory_, options_.logger(), &timeout_);
     bv_quant_ = std::make_unique<bv::BvQuantSolver>(theory_, options_.logger(), &timeout_);
     dl_solver_ = std::make_unique<dl::DiffLogicSolver>(theory_, options_.logger(), &timeout_);
@@ -585,6 +589,14 @@ void HelixSolver::set_option(std::string_view opt, const OptionValue& value) {
         quant_->set_propagate_unknown_terms(options_.propagate_unknown_terms());
     } else if (opt == smtlib::PROPAGATE_UNKNOWN_AUX && quant_) {
         quant_->set_propagate_unknown_aux(options_.propagate_unknown_aux());
+    } else if (opt == smtlib::SYGUS_INST && quant_) {
+        quant_->set_sygus_inst_setting(options_.sygus_inst());
+    } else if (opt == smtlib::SYGUS_INST_MODE && quant_) {
+        quant_->set_sygus_inst_mode(options_.sygus_inst_mode());
+    } else if (opt == smtlib::SYGUS_INST_SCOPE && quant_) {
+        quant_->set_sygus_inst_scope(options_.sygus_inst_scope());
+    } else if (opt == smtlib::SYGUS_INST_TERM_SEL && quant_) {
+        quant_->set_sygus_inst_term_sel(options_.sygus_inst_term_sel());
     } else if ((opt == smtlib::STRINGS_EXP || opt == smtlib::STRINGS_PARIKH ||
                 opt == smtlib::STRINGS_PERIODIC || opt == smtlib::STRINGS_LEN_ABS ||
                 opt == smtlib::STRINGS_SPLIT_LIMIT || opt == smtlib::STRINGS_FMF ||
@@ -1322,6 +1334,93 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         return r;
     }
 
+    // Classify quantified assertions for :sygus-inst dispatch coordination.
+    const SygusInstSetting sygus_inst_setting = options_.sygus_inst();
+    const bool sygus_inst_only = (sygus_inst_setting == SygusInstSetting::ONLY);
+    bool formula_has_quant = false;
+    bool formula_has_nia = false;
+    bool formula_has_fp_term = false;
+    {
+        auto sort_has_fp_local = [](auto&& self, const Sort* s) -> bool {
+            if (!s) return false;
+            const Sort* rs = s->real_sort();
+            if (rs->is_fp_sort() || rs->is_rm_sort()) return true;
+            for (const Sort* arg : rs->args()) {
+                if (self(self, arg)) return true;
+            }
+            return false;
+        };
+        std::unordered_set<const Term*> vis_si;
+        std::vector<const Term*> stk_si(assertions_.begin(), assertions_.end());
+        if (has_assumptions) stk_si.insert(stk_si.end(), assumptions.begin(), assumptions.end());
+        while (!stk_si.empty()) {
+            const Term* t = stk_si.back();
+            stk_si.pop_back();
+            if (!t || !vis_si.insert(t).second) continue;
+            if (!formula_has_fp_term && sort_has_fp_local(sort_has_fp_local, t->sort())) {
+                formula_has_fp_term = true;
+            }
+            if (t->is_quantified()) {
+                formula_has_quant = true;
+                for (TermVariable* tv : t->as_quant()->variables()) {
+                    if (!formula_has_fp_term && sort_has_fp_local(sort_has_fp_local, tv->sort())) {
+                        formula_has_fp_term = true;
+                    }
+                }
+                stk_si.push_back(t->as_quant()->subformula());
+            } else if (t->is_annotated()) {
+                stk_si.push_back(t->as_annot()->subterm());
+            } else if (t->is_let()) {
+                for (Term* v : t->as_let()->values()) stk_si.push_back(v);
+                stk_si.push_back(t->as_let()->subterm());
+            } else if (t->is_application()) {
+                const auto* app = t->as_app();
+                const FunctionSymbol* fn = app->function();
+                if (!formula_has_fp_term && fn->is_intern() && fp::is_fp_operator_name(fn->name())) {
+                    formula_has_fp_term = true;
+                }
+                if (!formula_has_nia && fn->is_intern() &&
+                    (fn->name() == smtlib::MUL || fn->name() == smtlib::DIV ||
+                     fn->name() == smtlib::MOD) &&
+                    app->sort()->real_sort()->is_int_sort()) {
+                    size_t non_const_args = 0;
+                    for (Term* p : app->parameters()) {
+                        if (!p->is_constant()) ++non_const_args;
+                    }
+                    if (non_const_args >= 2 || fn->name() == smtlib::DIV ||
+                        fn->name() == smtlib::MOD) {
+                        formula_has_nia = true;
+                    }
+                }
+                if (fn->is_defined() && fn->definition()) stk_si.push_back(fn->definition());
+                for (Term* p : app->parameters()) stk_si.push_back(p);
+            } else if (t->is_lambda()) {
+                for (TermVariable* tv : t->as_lambda()->variables()) {
+                    if (!formula_has_fp_term && sort_has_fp_local(sort_has_fp_local, tv->sort())) {
+                        formula_has_fp_term = true;
+                    }
+                }
+                stk_si.push_back(t->as_lambda()->subterm());
+            }
+        }
+    }
+    const bool bypass_quant_pre_engines = sygus_inst_only && formula_has_quant;
+    const Logics& cur_lg = theory_.logic();
+    const bool is_all_lg = (cur_lg.name() == "ALL");
+    const bool auto_quant_nia =
+        formula_has_quant &&
+        ((!is_all_lg && cur_lg.is_quantified() && cur_lg.is_nonlinear_arithmetic() &&
+          cur_lg.is_has_integers()) ||
+         (is_all_lg && formula_has_nia));
+    const bool auto_quant_fp =
+        formula_has_quant &&
+        ((!is_all_lg && cur_lg.is_quantified() && cur_lg.is_floating_point()) ||
+         (is_all_lg && formula_has_fp_term));
+    bool activate_sygus_inst =
+        (sygus_inst_setting == SygusInstSetting::ON) ||
+        sygus_inst_only ||
+        (sygus_inst_setting == SygusInstSetting::AUTO && (auto_quant_nia || auto_quant_fp));
+
     auto all_logic_is_pure_bv = [&]() -> bool {
         const Logics& lg = theory_.logic();
         const bool is_all = (lg.name() == "ALL");
@@ -1340,7 +1439,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         return true;
     };
 
-    const bool pure_bv_or_fp = can_use_fast_bv() && all_logic_is_pure_bv();
+    const bool pure_bv_or_fp = !bypass_quant_pre_engines && can_use_fast_bv() && all_logic_is_pure_bv();
     if (pure_bv_or_fp &&
         (bv_deferred_ || !assertions_.empty() ||
          theory_.logic().is_floating_point() || (has_assumptions && !assumptions.empty()))) {
@@ -1355,6 +1454,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         bv_quant_unsat_assump_active_ = false;
         bool track_cores = options_.produce_unsat_cores();
         bool track_assumps = options_.produce_unsat_assumptions();
+        bool fell_back_to_sygus_inst = false;
         if (theory_.logic().is_quantified() &&
             bv::BvQuantSolver::can_handle(theory_, assertions_, assumptions)) {
             bv::BvResult bqr;
@@ -1389,12 +1489,23 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
                 return LBool::SAT;
             }
             if (bqr == bv::BvResult::UNKNOWN) {
-                last_result_ = LBool::UNKNOWN;
-                reason_unknown_ = unknown_reason_from_timeout();
-                return LBool::UNKNOWN;
+                if (!timeout_.is_termination_requested() &&
+                    (sygus_inst_setting == SygusInstSetting::AUTO ||
+                     sygus_inst_setting == SygusInstSetting::ON)) {
+                    bv_quant_->reset();
+                    bv_theory_->reset();
+                    activate_sygus_inst = true;
+                    fell_back_to_sygus_inst = true;
+                } else {
+                    last_result_ = LBool::UNKNOWN;
+                    reason_unknown_ = unknown_reason_from_timeout();
+                    return LBool::UNKNOWN;
+                }
+            } else {
+                bv_quant_->reset();
             }
-            bv_quant_->reset();
         }
+        if (!fell_back_to_sygus_inst) {
         bv_theory_->set_elim_bvudiv(options_.pp_elim_bvudiv());
         bv_theory_->set_sat_profile(options_.sat_profile());
         const bool want_lrat = (options_.proof_format() == "lrat") &&
@@ -1453,6 +1564,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         }
         // UNSUPPORTED -> fall back cleanly to bv_to_int + DPLLEngine (after FP soundness guard below)
         bv_theory_->reset();
+        }
     } else if (bv_theory_ && bv_theory_->has_synced_state()) {
         bv_theory_->reset();
     }
@@ -1461,51 +1573,19 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     // be handled by BvTheory / BvQuantSolver (e.g. mixed FP + symbolic Real/Int/Datatypes,
     // symbolic fp.to_real, lambdas over FP, or proofs/interpolants on FP), return UNKNOWN instead
     // of falling through to DPLLEngine (which would treat FP operators as uninterpreted!).
+    // When SyGuS-Inst is active on quantified FP, allow DPLLEngine in UNSAT-only mode so exact
+    // rewritten ground FP counterexamples can prove UNSAT while never claiming unsound SAT.
+    bool fp_dpll_unsat_only = false;
     {
-        bool saw_fp = false;
-        auto sort_has_fp = [](auto&& self, const Sort* s) -> bool {
-            if (!s) return false;
-            const Sort* rs = s->real_sort();
-            if (rs->is_fp_sort() || rs->is_rm_sort()) return true;
-            for (const Sort* arg : rs->args()) {
-                if (self(self, arg)) return true;
-            }
-            return false;
-        };
-        std::unordered_set<const Term*> vis_fp;
-        std::vector<const Term*> stk_fp(assertions_.begin(), assertions_.end());
-        if (has_assumptions) stk_fp.insert(stk_fp.end(), assumptions.begin(), assumptions.end());
-        while (!stk_fp.empty() && !saw_fp) {
-            const Term* t = stk_fp.back();
-            stk_fp.pop_back();
-            if (!t || !vis_fp.insert(t).second) continue;
-            if (sort_has_fp(sort_has_fp, t->sort())) { saw_fp = true; break; }
-            if (t->is_annotated()) stk_fp.push_back(t->as_annot()->subterm());
-            else if (t->is_let()) {
-                for (Term* v : t->as_let()->values()) stk_fp.push_back(v);
-                stk_fp.push_back(t->as_let()->subterm());
-            } else if (t->is_quantified()) {
-                for (TermVariable* tv : t->as_quant()->variables()) {
-                    if (sort_has_fp(sort_has_fp, tv->sort())) { saw_fp = true; break; }
-                }
-                stk_fp.push_back(t->as_quant()->subformula());
-            } else if (t->is_application()) {
-                const auto* app = t->as_app();
-                const FunctionSymbol* fn = app->function();
-                if (fn->is_intern() && fp::is_fp_operator_name(fn->name())) { saw_fp = true; break; }
-                if (fn->is_defined() && fn->definition()) stk_fp.push_back(fn->definition());
-                for (Term* p : app->parameters()) stk_fp.push_back(p);
-            } else if (t->is_lambda()) {
-                for (TermVariable* tv : t->as_lambda()->variables()) {
-                    if (sort_has_fp(sort_has_fp, tv->sort())) { saw_fp = true; break; }
-                }
-                stk_fp.push_back(t->as_lambda()->subterm());
-            }
-        }
+        bool saw_fp = formula_has_fp_term;
         if (saw_fp) {
-            last_result_ = LBool::UNKNOWN;
-            reason_unknown_ = ReasonUnknown::INCOMPLETE;
-            return LBool::UNKNOWN;
+            if (formula_has_quant && activate_sygus_inst) {
+                fp_dpll_unsat_only = true;
+            } else {
+                last_result_ = LBool::UNKNOWN;
+                reason_unknown_ = ReasonUnknown::INCOMPLETE;
+                return LBool::UNKNOWN;
+            }
         }
     }
 
@@ -1567,7 +1647,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     }
 
     // Tier 2 fast path: Exists-Forall CEGAR solver with MBP generalization (non-proof/non-core/level-0).
-    if (options_.ef_solver() != "off" && ef_solver_ && ef::EfSolver::can_handle(theory_) &&
+    if (!bypass_quant_pre_engines && options_.ef_solver() != "off" && ef_solver_ && ef::EfSolver::can_handle(theory_) &&
         !has_user_propagator() &&
         stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
         !options_.produce_proofs() && !options_.proof_check_mode() &&
@@ -1605,11 +1685,16 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
                                                                      : ReasonUnknown::INCOMPLETE);
             return LBool::UNKNOWN;
         }
+        if (efr == ef::EfResult::UNKNOWN && !timeout_.is_termination_requested() &&
+            (sygus_inst_setting == SygusInstSetting::AUTO ||
+             sygus_inst_setting == SygusInstSetting::ON)) {
+            activate_sygus_inst = true;
+        }
         ef_solver_->reset();
     }
 
     // Tier 2B: Game-theoretic arbitrary-alternation QSAT solver powered by multi-theory MBP!
-    if (options_.qsat_solver() != "off" && qsat_solver_ && ef::QsatSolver::can_handle(theory_) &&
+    if (!bypass_quant_pre_engines && options_.qsat_solver() != "off" && qsat_solver_ && ef::QsatSolver::can_handle(theory_) &&
         !has_user_propagator() &&
         stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
         !options_.produce_proofs() && !options_.proof_check_mode() &&
@@ -1645,7 +1730,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 
     // Exact LRA quantifier elimination (handles nested/alternating ForAll/Exists in LRA/ALL).
     // Safe even when :produce-unsat-assumptions is enabled as long as no assumptions are passed.
-    if (!has_user_propagator() && stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
+    if (!bypass_quant_pre_engines && !has_user_propagator() && stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
         !options_.produce_proofs() && !options_.proof_check_mode() &&
         !options_.produce_interpolants() && !options_.produce_unsat_cores() &&
         options_.effective_proof_mode() == ProofMode::NONE) {
@@ -1925,6 +2010,11 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         engine_->set_preferred_sign(l.get_atom(), want_true ? l.is_negated() : !l.is_negated());
     }
 
+    if (quant_) {
+        quant_->set_sygus_inst_active(activate_sygus_inst);
+        quant_->set_sygus_inst_only(sygus_inst_only);
+    }
+
     engine_->set_completeness(DPLLEngine::COMPLETE);
 
     bool sat;
@@ -1975,11 +2065,13 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     }
 
     int comp = engine_->get_completeness();
-    if (quant_->has_active_quantifiers() && !quant_->is_mbqi_verified()) {
+    if (fp_dpll_unsat_only) {
+        comp = DPLLEngine::INCOMPLETE_THEORY;
+    } else if (quant_->has_active_quantifiers() && !quant_->is_verified()) {
         comp = DPLLEngine::INCOMPLETE_QUANTIFIER;
     } else if (clausifier_->saw_nonquant_incomplete() && comp == DPLLEngine::COMPLETE) {
         comp = DPLLEngine::INCOMPLETE_THEORY;
-    } else if (clausifier_->saw_incomplete() && !quant_->is_mbqi_verified() && comp == DPLLEngine::COMPLETE) {
+    } else if (clausifier_->saw_incomplete() && !quant_->is_verified() && comp == DPLLEngine::COMPLETE) {
         comp = DPLLEngine::INCOMPLETE_THEORY;
     }
 
