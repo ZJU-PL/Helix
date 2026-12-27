@@ -148,6 +148,8 @@ add_library(helix_core STATIC
     sygus/find_synth.cpp
     sygus/sygus_verifier.cpp
     sygus/sygus_cegis.cpp
+    sygus/sygus_unif.cpp
+    sygus/sygus_pbe.cpp
     sygus/sygus_solver.cpp
     sygus/cegis_core_connective.cpp
     sygus/sygus_abduct.cpp
