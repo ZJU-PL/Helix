@@ -153,6 +153,9 @@ add_library(helix_core STATIC
     sygus/sygus_solver.cpp
     sygus/cegis_core_connective.cpp
     sygus/sygus_abduct.cpp
+    sygus/sygus_reconstruct.cpp
+    sygus/sygus_single_inv.cpp
+    sygus/sygus_inference.cpp
     # proof
     proof/resolute_rules.cpp
     proof/proof_tracker.cpp
