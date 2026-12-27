@@ -535,7 +535,10 @@ SynthConjecture SygusSolver::build_conjecture() const {
 }
 
 std::optional<SynthResult> SygusSolver::try_solve_inv_via_chc(const SynthConjecture& full_conj) {
-    if (inv_constraints_.empty() || !opts_.sygus_inv_chc()) {
+    if (inv_constraints_.empty() || !opts_.sygus_inv_chc() || !rec_fun_axioms_.empty()) {
+        return std::nullopt;
+    }
+    if (timeout_ && timeout_->is_termination_requested()) {
         return std::nullopt;
     }
 
@@ -588,12 +591,13 @@ std::optional<SynthResult> SygusSolver::try_solve_inv_via_chc(const SynthConject
         prob.add_clause(std::move(safe_c));
     }
 
-    bool all_covered = constraints_.empty() && assumes_.empty();
+    bool all_synth_funs_covered = true;
     bool all_unrestricted = true;
     for (const auto& sf : synth_funs_) {
-        if (!covered_invs.count(sf.fn)) all_covered = false;
+        if (!covered_invs.count(sf.fn)) all_synth_funs_covered = false;
         if (sf.has_user_grammar) all_unrestricted = false;
     }
+    bool all_covered = all_synth_funs_covered && constraints_.empty() && assumes_.empty();
 
     chc::ChcSolver chc_solver(th_);
     chc_solver.params() = chc::ChcParams::from_option_map(opts_);
@@ -613,9 +617,11 @@ std::optional<SynthResult> SygusSolver::try_solve_inv_via_chc(const SynthConject
 
     chc::ChcSolveResult chc_res = chc_solver.solve_problem(prob, eff_to);
 
-    // If CHC proved UNSAT (counterexample trace exists), no invariant can satisfy inv-constraint!
+    // If CHC proved UNSAT (counterexample trace exists), no invariant can satisfy inv-constraint
+    // provided there are no assumptions, no recursive-function axioms (guarded above), and every
+    // synth-fun is covered by the CHC system (so no existential synth-fun is treated as UF).
     if (chc_res.status == LBool::UNSAT) {
-        if (assumes_.empty()) {
+        if (assumes_.empty() && all_synth_funs_covered) {
             return SynthResult{SynthStatus::NO_SOLUTION, {}};
         }
         return std::nullopt;

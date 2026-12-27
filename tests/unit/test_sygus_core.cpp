@@ -430,6 +430,117 @@ void test_finite_infeasible_and_syntax_preservation() {
         CHECK(SygusSolver::term_matches_grammar(th, g, res.solutions[0].body));
         CHECK(res.solutions[0].body == th.term(smtlib::PLUS, std::array<Term*, 2>{px, px}));
     }
+
+    // Soundness: finite grammar capped by :sygus-max-size MUST return UNKNOWN, not NO_SOLUTION.
+    {
+        Theory th(Logics::all_logic());
+        OptionMap cap_opts = make_sygus_opts(log, true);
+        cap_opts.set(smtlib::SYGUS_MAX_SIZE, int64_t{2});
+        SygusSolver solver(th, cap_opts);
+        TermVariable* px = th.create_term_variable("x", th.int_sort());
+
+        // Finite acyclic grammar: Start -> x | (+ Leaf Leaf), Leaf -> x | 1.
+        // Feasible solution `(+ x 1)` has size 3, cut off by max_size = 2.
+        SygusGrammar g;
+        g.formal_params = {px};
+        NtId nt_s = g.add_nonterminal("Start", th.int_sort());
+        NtId nt_l = g.add_nonterminal("Leaf", th.int_sort());
+        g.start_nt = nt_s;
+        g.add_rule(nt_s, GrammarRule::make_var(px));
+        g.add_rule(nt_s, GrammarRule::make_op(smtlib::PLUS, {nt_l, nt_l}));
+        g.add_rule(nt_l, GrammarRule::make_var(px));
+        g.add_rule(nt_l, GrammarRule::make_constant(th.numeral(1, th.int_sort())));
+        CHECK(g.is_finite());
+
+        FunctionSymbol* f = solver.synth_fun("f", std::array<TermVariable*, 1>{px}, th.int_sort(), &g);
+        TermVariable* vx = solver.declare_sygus_var("vx", th.int_sort());
+        solver.add_constraint(th.mk_eq(
+            th.term(f, vx),
+            th.term(smtlib::PLUS, std::array<Term*, 2>{vx, th.numeral(1, th.int_sort())})));
+
+        SynthResult res = solver.check_synth();
+        CHECK(res.status == SynthStatus::UNKNOWN);
+    }
+
+    // Soundness: multi-function finite grammar capped by :sygus-max-size MUST return UNKNOWN.
+    {
+        Theory th(Logics::all_logic());
+        OptionMap cap_opts = make_sygus_opts(log, true);
+        cap_opts.set(smtlib::SYGUS_MAX_SIZE, int64_t{2});
+        SygusSolver solver(th, cap_opts);
+        TermVariable* px = th.create_term_variable("x", th.int_sort());
+
+        SygusGrammar g;
+        g.formal_params = {px};
+        NtId nt_s = g.add_nonterminal("Start", th.int_sort());
+        NtId nt_l = g.add_nonterminal("Leaf", th.int_sort());
+        g.start_nt = nt_s;
+        g.add_rule(nt_s, GrammarRule::make_var(px));
+        g.add_rule(nt_s, GrammarRule::make_op(smtlib::PLUS, {nt_l, nt_l}));
+        g.add_rule(nt_l, GrammarRule::make_var(px));
+        g.add_rule(nt_l, GrammarRule::make_constant(th.numeral(1, th.int_sort())));
+
+        FunctionSymbol* f = solver.synth_fun("f", std::array<TermVariable*, 1>{px}, th.int_sort(), &g);
+        FunctionSymbol* h = solver.synth_fun("h", std::array<TermVariable*, 1>{px}, th.int_sort(), &g);
+        TermVariable* vx = solver.declare_sygus_var("vx", th.int_sort());
+        solver.add_constraint(th.mk_eq(
+            th.term(smtlib::PLUS, std::array<Term*, 2>{th.term(f, vx), th.term(h, vx)}),
+            th.term(smtlib::PLUS, std::array<Term*, 2>{
+                                      th.term(smtlib::MUL, std::array<Term*, 2>{th.numeral(2, th.int_sort()), vx}),
+                                      th.numeral(2, th.int_sort())})));
+
+        SynthResult res = solver.check_synth();
+        CHECK(res.status == SynthStatus::UNKNOWN);
+    }
+
+    // Soundness: acyclic 4-hole AnyConstant skeleton (>3 holes skipped) MUST return UNKNOWN.
+    {
+        Theory th(Logics::all_logic());
+        SygusSolver solver(th, opts);
+        TermVariable* px = th.create_term_variable("x", th.int_sort());
+
+        SygusGrammar g;
+        g.formal_params = {px};
+        NtId nt_s = g.add_nonterminal("Start", th.int_sort());
+        NtId nt_p = g.add_nonterminal("Pair", th.int_sort());
+        NtId nt_c = g.add_nonterminal("C", th.int_sort());
+        g.start_nt = nt_s;
+        g.add_rule(nt_s, GrammarRule::make_op(smtlib::PLUS, {nt_p, nt_p}));
+        g.add_rule(nt_p, GrammarRule::make_op(smtlib::PLUS, {nt_c, nt_c}));
+        g.add_rule(nt_c, GrammarRule::make_any_constant());
+
+        FunctionSymbol* f = solver.synth_fun("f4", std::array<TermVariable*, 1>{px}, th.int_sort(), &g);
+        TermVariable* vx = solver.declare_sygus_var("vx", th.int_sort());
+        solver.add_constraint(th.mk_eq(th.term(f, vx), th.numeral(42, th.int_sort())));
+
+        SynthResult res = solver.check_synth();
+        CHECK(res.status == SynthStatus::UNKNOWN);
+    }
+
+    // Soundness: multi-function 2+2 = 4-hole AnyConstant tuple MUST return UNKNOWN.
+    {
+        Theory th(Logics::all_logic());
+        SygusSolver solver(th, opts);
+        TermVariable* px = th.create_term_variable("x", th.int_sort());
+
+        SygusGrammar g;
+        g.formal_params = {px};
+        NtId nt_s = g.add_nonterminal("Start", th.int_sort());
+        NtId nt_c = g.add_nonterminal("C", th.int_sort());
+        g.start_nt = nt_s;
+        g.add_rule(nt_s, GrammarRule::make_op(smtlib::PLUS, {nt_c, nt_c}));
+        g.add_rule(nt_c, GrammarRule::make_any_constant());
+
+        FunctionSymbol* f1 = solver.synth_fun("f1", std::array<TermVariable*, 1>{px}, th.int_sort(), &g);
+        FunctionSymbol* f2 = solver.synth_fun("f2", std::array<TermVariable*, 1>{px}, th.int_sort(), &g);
+        TermVariable* vx = solver.declare_sygus_var("vx", th.int_sort());
+        solver.add_constraint(th.mk_eq(
+            th.term(smtlib::PLUS, std::array<Term*, 2>{th.term(f1, vx), th.term(f2, vx)}),
+            th.numeral(10, th.int_sort())));
+
+        SynthResult res = solver.check_synth();
+        CHECK(res.status == SynthStatus::UNKNOWN);
+    }
 }
 
 // =========================================================================
@@ -582,6 +693,51 @@ void test_inv_constraint_chc_bridge() {
         CHECK(res.status == SynthStatus::SOLUTION);
         CHECK(res.solutions.size() == 1);
         CHECK(SygusSolver::term_matches_grammar(th, g, res.solutions[0].body));
+    }
+
+    // 9d. CHC bridge soundness: inv-constraint referencing an uncovered synth-fun `g`
+    // MUST NOT produce a spurious UNSAT -> NO_SOLUTION from CHC; falls back to CEGIS and solves!
+    {
+        Theory th(Logics::all_logic());
+        SygusSolver solver(th, opts);
+
+        TermVariable* x = th.create_term_variable("x", th.int_sort());
+        TermVariable* xp = th.create_term_variable("x!", th.int_sort());
+        Term* zero = th.numeral(0, th.int_sort());
+        Term* one = th.numeral(1, th.int_sort());
+
+        SygusGrammar g_gram;
+        g_gram.formal_params = {x};
+        NtId nt_gi = g_gram.add_nonterminal("I", th.int_sort());
+        g_gram.start_nt = nt_gi;
+        g_gram.add_rule(nt_gi, GrammarRule::make_constant(zero));
+        g_gram.add_rule(nt_gi, GrammarRule::make_constant(one));
+        FunctionSymbol* g = solver.synth_fun("g", std::array<TermVariable*, 1>{x}, th.int_sort(), &g_gram);
+
+        SygusGrammar inv_gram;
+        inv_gram.formal_params = {x};
+        NtId nt_b = inv_gram.add_nonterminal("B", th.bool_sort());
+        NtId nt_i = inv_gram.add_nonterminal("I", th.int_sort());
+        inv_gram.start_nt = nt_b;
+        inv_gram.add_rule(nt_b, GrammarRule::make_op(smtlib::GEQ, {nt_i, nt_i}));
+        inv_gram.add_rule(nt_i, GrammarRule::make_var(x));
+        inv_gram.add_rule(nt_i, GrammarRule::make_constant(zero));
+        FunctionSymbol* inv = solver.synth_inv("inv", std::array<TermVariable*, 1>{x}, &inv_gram);
+
+        FunctionSymbol* pre = th.define_fun(
+            "pre", std::array<TermVariable*, 1>{x}, th.bool_sort(), th.mk_eq(x, th.term(g, x)));
+        FunctionSymbol* trans = th.define_fun(
+            "trans", std::array<TermVariable*, 2>{x, xp}, th.bool_sort(),
+            th.mk_eq(xp, th.term(smtlib::PLUS, std::array<Term*, 2>{x, one})));
+        FunctionSymbol* post = th.define_fun(
+            "post", std::array<TermVariable*, 1>{x}, th.bool_sort(),
+            th.term(smtlib::GEQ, std::array<Term*, 2>{x, zero}));
+
+        solver.add_inv_constraint(inv, pre, trans, post);
+
+        SynthResult res = solver.check_synth();
+        CHECK(res.status == SynthStatus::SOLUTION);
+        CHECK(res.solutions.size() == 2);
     }
 }
 

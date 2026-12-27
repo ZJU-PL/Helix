@@ -96,11 +96,10 @@ bool term_has_only_ef_theories(const Term* root,
 }
 
 // Canonicalize `AnyConstant` hole variables in appearance order so `(+ x c_4)` and `(+ x c_9)`
-// hash to the same key in grammar-preserving rewriter deduplication.
-Term* canonicalize_holes_for_dedup(
-    Theory& th, Term* t, const SygusEnumerator& enumerator,
+// hash to the same key in grammar-preserving rewriter deduplication and `rejected_cands`.
+Term* canonicalize_holes_with_list(
+    Theory& th, Term* t, std::span<TermVariable* const> holes,
     std::unordered_map<uint64_t, TermVariable*>& canon_vars) {
-    std::vector<TermVariable*> holes = enumerator.collect_any_const_holes(t);
     if (holes.empty()) return t;
     std::unordered_map<TermVariable*, Term*> subst;
     subst.reserve(holes.size() * 2 + 1);
@@ -120,6 +119,13 @@ Term* canonicalize_holes_for_dedup(
         subst[h] = cv;
     }
     return substitute_term(th, t, subst);
+}
+
+Term* canonicalize_holes_for_dedup(
+    Theory& th, Term* t, const SygusEnumerator& enumerator,
+    std::unordered_map<uint64_t, TermVariable*>& canon_vars) {
+    std::vector<TermVariable*> holes = enumerator.collect_any_const_holes(t);
+    return canonicalize_holes_with_list(th, t, holes, canon_vars);
 }
 
 SamplePoint make_seed_point(Theory& th, std::span<TermVariable* const> vars, int64_t seed_val) {
@@ -1073,10 +1079,7 @@ SynthResult CegisEngine::solve_single(SynthVerifier& verifier,
             if (auto ite_res = maybe_try_ite_tree(); ite_res.has_value()) {
                 return *ite_res;
             }
-            if (saw_incomplete || is_timed_out()) {
-                return SynthResult{SynthStatus::UNKNOWN, {}};
-            }
-            if (opts_.max_size > 0 && !sf.grammar.is_finite()) {
+            if (saw_incomplete || is_timed_out() || opts_.max_size > 0) {
                 return SynthResult{SynthStatus::UNKNOWN, {}};
             }
             return SynthResult{SynthStatus::NO_SOLUTION, {}};
@@ -1093,13 +1096,19 @@ SynthResult CegisEngine::solve_single(SynthVerifier& verifier,
             }
         }
 
-        if (rejected_cands.count(cand)) continue;
+        // Canonicalize hole variables for `rejected_cands` so refuted skeletons are skipped
+        // even after `reset_for_new_examples()` allocates fresh hole variables.
+        std::vector<TermVariable*> holes = enumerator.collect_any_const_holes(cand);
+        Term* cand_key = holes.empty()
+                             ? cand
+                             : canonicalize_holes_with_list(th_, cand, holes, syntax_hole_canon);
+        if (rejected_cands.count(cand_key)) continue;
 
         // Check for AnyConstant holes -> route to SygusRepairConst.
-        std::vector<TermVariable*> holes = enumerator.collect_any_const_holes(cand);
         if (!holes.empty()) {
             if (!opts_.repair_const || holes.size() > 3) {
-                rejected_cands.insert(cand);
+                saw_incomplete = true;
+                rejected_cands.insert(cand_key);
                 continue;
             }
             ++stats_.repair_calls;
@@ -1114,7 +1123,7 @@ SynthResult CegisEngine::solve_single(SynthVerifier& verifier,
             if (rres.status == SygusRepairConst::RepairResult::Status::UNKNOWN) {
                 saw_incomplete = true;
             }
-            rejected_cands.insert(cand);
+            rejected_cands.insert(cand_key);
             bool any_new_sample = false;
             for (const auto& nvr : rres.new_cexes) {
                 if (ingest_cex(nvr)) any_new_sample = true;
@@ -1130,14 +1139,14 @@ SynthResult CegisEngine::solve_single(SynthVerifier& verifier,
         // Fast arena-free counterexample pre-filter.
         if (!passes_counterexamples(cand_arr, cex_points_)) {
             ++stats_.prefilter_rejected;
-            rejected_cands.insert(cand);
+            rejected_cands.insert(cand_key);
             continue;
         }
 
         // Check semantic distinctness for `check-synth-next`.
         if (!blocked_solutions.empty() &&
             !is_distinct_from_blocked(cand_arr, blocked_solutions, verifier)) {
-            rejected_cands.insert(cand);
+            rejected_cands.insert(cand_key);
             continue;
         }
 
@@ -1147,7 +1156,7 @@ SynthResult CegisEngine::solve_single(SynthVerifier& verifier,
             return finalize_solution(cand_arr, verifier);
         }
         if (vr.status == LBool::SAT) {
-            rejected_cands.insert(cand);
+            rejected_cands.insert(cand_key);
             bool added_sample = ingest_cex(vr);
             // If we got our 2nd+ counterexample and already have cond/val terms, try ITE tree!
             if (ite_cond_nt != kInvalidNt && cex_points_.size() >= 2 &&
@@ -1164,7 +1173,7 @@ SynthResult CegisEngine::solve_single(SynthVerifier& verifier,
 
         // Verifier returned UNKNOWN.
         saw_incomplete = true;
-        rejected_cands.insert(cand);
+        rejected_cands.insert(cand_key);
     }
 }
 
@@ -1294,6 +1303,9 @@ SynthResult CegisEngine::solve_multi(SynthVerifier& verifier,
     for (size_t i = 0; i < n_funs; ++i) {
         Term* first = enums[i]->next();
         if (!first) {
+            if (opts_.max_size > 0 || is_timed_out()) {
+                return SynthResult{SynthStatus::UNKNOWN, {}};
+            }
             return SynthResult{SynthStatus::NO_SOLUTION, {}};
         }
         uint32_t sz = enums[i]->current_size();
@@ -1330,13 +1342,7 @@ SynthResult CegisEngine::solve_multi(SynthVerifier& verifier,
             sum_max += max_loaded_size[i];
         }
         if (all_exhausted && total_budget > sum_max) {
-            bool any_infinite_capped = false;
-            if (opts_.max_size > 0) {
-                for (const auto& sf : conj_.synth_funs) {
-                    if (!sf.grammar.is_finite()) { any_infinite_capped = true; break; }
-                }
-            }
-            if (saw_incomplete || is_timed_out() || any_infinite_capped) {
+            if (saw_incomplete || is_timed_out() || opts_.max_size > 0) {
                 return SynthResult{SynthStatus::UNKNOWN, {}};
             }
             return SynthResult{SynthStatus::NO_SOLUTION, {}};
@@ -1364,6 +1370,7 @@ SynthResult CegisEngine::solve_multi(SynthVerifier& verifier,
 
                 if (total_holes > 0) {
                     if (!opts_.repair_const || total_holes > 3) {
+                        saw_incomplete = true;
                         rejected_tuples.insert(cur_tuple);
                         return;
                     }
