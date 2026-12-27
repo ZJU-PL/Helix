@@ -2158,6 +2158,9 @@ CCTerm* Clausifier::create_cc_term(Term* t, const SourceAnnotation* source) {
                 CCEquality* eq_f = cc_.create_equality(c, cc_.false_cc());
                 if (eq_t && eq_f) {
                     add_taut_clause({eq_t->get_pos_lit(), eq_f->get_pos_lit()}, source, t, "not+");
+                    if (!engine_.is_proof_generation_enabled()) {
+                        add_taut_clause({eq_t->get_neg_lit(), eq_f->get_neg_lit()}, source, t, "not+");
+                    }
                 }
             }
             if (t->sort()->is_numeric_sort()) {
@@ -2285,10 +2288,13 @@ Literal Clausifier::encode_eq(Term* a, Term* b, const SourceAnnotation* source) 
             add_taut_clause({p, la, lb}, source, eq_t, "=+1");
             add_taut_clause({p, la.negate(), lb.negate()}, source, eq_t, "=+2");
         }
-        // If either side is a select/uninterpreted bool app, also bridge to CCEquality
-        bool a_cc = a->is_application() && (a->as_app()->function()->name() == smtlib::SELECT || a->as_app()->function()->is_uninterpreted());
-        bool b_cc = b->is_application() && (b->as_app()->function()->name() == smtlib::SELECT || b->as_app()->function()->is_uninterpreted());
-        if (a_cc || b_cc) {
+        // If either side is a non-nullary select/uninterpreted bool app, also bridge to CCEquality
+        auto is_compound_cc_bool = [](Term* u) noexcept {
+            return u->is_application() && u->as_app()->num_params() > 0 &&
+                   (u->as_app()->function()->name() == smtlib::SELECT ||
+                    u->as_app()->function()->is_uninterpreted());
+        };
+        if (is_compound_cc_bool(a) || is_compound_cc_bool(b)) {
             CCTerm* ca = create_cc_term(a, source);
             CCTerm* cb = create_cc_term(b, source);
             CCEquality* ceq = cc_.create_equality(ca, cb, th_.mk_eq(ca->flat_term(), cb->flat_term()));
@@ -3075,7 +3081,7 @@ Literal Clausifier::get_literal(Term* f, bool need_pos, bool need_neg, const Sou
         if (n == smtlib::ITE && ap.size() == 3) return true;
         if (n == smtlib::EQUALS && ap.size() == 2 && ap[0]->sort()->is_bool_sort()) {
             auto is_cc_b = [](Term* u) noexcept {
-                return u->is_application() &&
+                return u->is_application() && u->as_app()->num_params() > 0 &&
                        (u->as_app()->function()->name() == smtlib::SELECT ||
                         u->as_app()->function()->is_uninterpreted());
             };
@@ -3357,8 +3363,8 @@ void Clausifier::assert_worklist(Term* root, bool root_pos, const SourceAnnotati
                             add_clause({la.negate(), lb}, source, f);
                             add_clause({la, lb.negate()}, source, f);
                         }
-                        bool a_cc = ps[i]->is_application() && (ps[i]->as_app()->function()->name() == smtlib::SELECT || ps[i]->as_app()->function()->is_uninterpreted());
-                        bool b_cc = ps[i + 1]->is_application() && (ps[i + 1]->as_app()->function()->name() == smtlib::SELECT || ps[i + 1]->as_app()->function()->is_uninterpreted());
+                        bool a_cc = ps[i]->is_application() && ps[i]->as_app()->num_params() > 0 && (ps[i]->as_app()->function()->name() == smtlib::SELECT || ps[i]->as_app()->function()->is_uninterpreted());
+                        bool b_cc = ps[i + 1]->is_application() && ps[i + 1]->as_app()->num_params() > 0 && (ps[i + 1]->as_app()->function()->name() == smtlib::SELECT || ps[i + 1]->as_app()->function()->is_uninterpreted());
                         if (a_cc || b_cc) {
                             CCTerm* ca = create_cc_term(ps[i], source);
                             CCTerm* cb = create_cc_term(ps[i + 1], source);
@@ -4276,7 +4282,7 @@ bool Clausifier::try_encode_cached_gate(Term* f, bool need_pos, bool need_neg,
     auto ps = app->parameters();
 
     auto is_cc_bool = [](Term* t) noexcept {
-        return t->is_application() &&
+        return t->is_application() && t->as_app()->num_params() > 0 &&
                (t->as_app()->function()->name() == smtlib::SELECT ||
                 t->as_app()->function()->is_uninterpreted());
     };

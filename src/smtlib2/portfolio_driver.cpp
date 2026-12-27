@@ -104,6 +104,7 @@ std::string PortfolioStage::describe() const {
     std::ostringstream os;
     if (!label.empty()) os << "[" << label << "] ";
     os << "timeout_frac=" << timeout_fraction;
+    if (max_timeout_ms > 0) os << " cap_ms=" << max_timeout_ms;
     for (const auto& [k, v] : options) {
         os << " " << k << "=" << v;
     }
@@ -129,25 +130,36 @@ PortfolioStrategy PortfolioDriver::get_strategy(bool incremental,
     }
 
     // String logics (QF_S, QF_SLIA, QF_SNIA, or ALL containing strings):
-    //   Stage 1 (10%): fast default (solves ~95% in ms; MorphismSolver + BoundedSatWeq auto)
-    //   Stage 2 (25%): --strings-fmf (pyex / py-conbyte / kaluza / transducer-plus / slent SAT)
-    //   Stage 3 (15%): --strings-sat-bmc (deep Kepler / woorpje word equations)
-    //   Stage 4 (50%): unbounded default with expanded split budget for hard UNSAT/large models
+    // Two-round geometric schedule (fast probe round ~3.3% @ 1200s + deep-dive round ~96.7%):
+    //   Round 1 (fast probe, capped so 1200s never starves later engines):
+    //     Stage 0: default-fast  min(10%, 15s) — solves ~95%+ in ms-seconds
+    //     Stage 1: fmf-fast      min(10%, 15s) — fast finite-model SATs (pyex/py-conbyte/slent)
+    //     Stage 2: sat-bmc-fast  min(10%, 10s) — fast CaDiCaL word-equation SATs (transducer/Kepler)
+    //   Round 2 (deep dive):
+    //     Stage 3: fmf-deep      min(32%, 300s) — full cvc5-grade FMF budget for hard multi-var SATs
+    //     Stage 4: sat-bmc-deep  min(12%, 120s) — deep CaDiCaL BMC word equations
+    //     Stage 5: default-deep  remaining (~740s @ 1200s), expanded split limit for hard UNSAT/models
     if (is_one_of(logic, "QF_S", "QF_SLIA", "QF_SNIA") ||
         (logic == "ALL" && has_strings)) {
-        s.add(0.10, "strings-default-fast")
+        s.add(0.10, "strings-default-fast", 15000ULL)
             .set(smtlib::STRINGS_FMF, "false")
             .set(smtlib::STRINGS_SAT_BMC, "false");
-        s.add(0.25, "strings-fmf")
+        s.add(0.10, "strings-fmf-fast", 15000ULL)
             .set(smtlib::STRINGS_FMF, "true")
             .set(smtlib::STRINGS_SAT_BMC, "false");
-        s.add(0.15, "strings-sat-bmc")
+        s.add(0.10, "strings-sat-bmc-fast", 10000ULL)
+            .set(smtlib::STRINGS_FMF, "false")
+            .set(smtlib::STRINGS_SAT_BMC, "true");
+        s.add(0.32, "strings-fmf-deep", 300000ULL)
+            .set(smtlib::STRINGS_FMF, "true")
+            .set(smtlib::STRINGS_SAT_BMC, "false");
+        s.add(0.12, "strings-sat-bmc-deep", 120000ULL)
             .set(smtlib::STRINGS_FMF, "false")
             .set(smtlib::STRINGS_SAT_BMC, "true");
         s.add(0.0, "strings-default-deep")
             .set(smtlib::STRINGS_FMF, "false")
             .set(smtlib::STRINGS_SAT_BMC, "false")
-            .set(smtlib::STRINGS_SPLIT_LIMIT, "50000");
+            .set(smtlib::STRINGS_SPLIT_LIMIT, "100000");
         return s;
     }
 
@@ -365,7 +377,12 @@ bool PortfolioDriver::run_pool(const PortfolioStrategy& strategy,
         if (job.stage.timeout_fraction > 0.0) {
             uint64_t frac_ms = static_cast<uint64_t>(
                 std::llround(static_cast<double>(total_ms) * job.stage.timeout_fraction));
+            if (job.stage.max_timeout_ms > 0) {
+                frac_ms = std::min(frac_ms, job.stage.max_timeout_ms);
+            }
             stage_ms = std::min(rem_ms, std::max<uint64_t>(200ULL, frac_ms));
+        } else if (job.stage.max_timeout_ms > 0) {
+            stage_ms = std::min(rem_ms, std::max<uint64_t>(200ULL, job.stage.max_timeout_ms));
         }
 
         if (!job.out_pipe.open()) return false;

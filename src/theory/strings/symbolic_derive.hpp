@@ -130,6 +130,11 @@ public:
     // returns w; otherwise std::nullopt.
     std::optional<UString> as_singleton_string(ReId r) const;
 
+    // If L(r) is syntactically a finite set of at most `max_count` concrete strings
+    // (built from Eps, small CharClass, Concat, Union, small Loop), returns all unique
+    // strings in L(r); otherwise std::nullopt.
+    std::optional<std::vector<UString>> as_finite_strings(ReId r, size_t max_count = 8) const;
+
     // ---- Symbolic & Concrete Derivatives ----
     // Returns a complete, pairwise-disjoint, target-merged minterm partition over [0, 0x2FFFF].
     // Each reachable target ReId (including kReNone when applicable) appears at most once.

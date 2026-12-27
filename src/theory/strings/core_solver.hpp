@@ -46,11 +46,12 @@ public:
 
 private:
     enum class SplitKind : uint8_t {
-        LEN_SPLIT = 0,       // len(x) = len(y) \/ len(x) != len(y)
-        EMP_SPLIT = 1,       // x = "" \/ x != ""
-        CONST_SPLIT = 2,     // x = "c" ++ k  (single-branch when x != "")
-        VAR_PROP = 3,        // x = y ++ k    (single-branch when len(x) > len(y))
-        VAR_SPLIT = 4,       // (x = y ++ k \/ y = x ++ k) /\ k != ""
+        CONST_PROP = 0,      // x = "c_1..c_p" ++ k (multi-char overlap/lower-bound jump, zero branching)
+        VAR_PROP = 1,        // x = y ++ k          (single-branch when len(x) > len(y))
+        LEN_SPLIT = 2,       // len(x) = len(y) \/ len(x) != len(y)
+        EMP_SPLIT = 3,       // x = "" \/ x != ""
+        CONST_SPLIT = 4,     // x = "c" ++ k        (single-char when x != "")
+        VAR_SPLIT = 5,       // (x = y ++ k \/ y = x ++ k) /\ k != ""
     };
 
     struct SplitCandidate {

@@ -98,6 +98,7 @@ StringState::StringState(DPLLEngine& engine, CClosure& cc, LinArSolve& linar, Cl
 
 void StringState::push() {
     string_term_marks_.push_back(string_terms_.size());
+    const_string_term_marks_.push_back(const_string_terms_.size());
     reglan_term_marks_.push_back(reglan_terms_.size());
     concat_term_marks_.push_back(concat_terms_.size());
     len_term_marks_.push_back(len_terms_.size());
@@ -119,6 +120,10 @@ void StringState::pop() {
     if (!string_term_marks_.empty()) {
         string_terms_.resize(string_term_marks_.back());
         string_term_marks_.pop_back();
+    }
+    if (!const_string_term_marks_.empty()) {
+        const_string_terms_.resize(const_string_term_marks_.back());
+        const_string_term_marks_.pop_back();
     }
     if (!reglan_term_marks_.empty()) {
         reglan_terms_.resize(reglan_term_marks_.back());
@@ -313,7 +318,9 @@ void StringState::register_term(Term* t, CCTerm* cc_term) {
     if (rs->is_string_sort()) {
         engine_.set_has_strings();
         string_terms_.push_back(cc_term);
-        if (!is_string_const(t) && !is_len_intro_done(t)) {
+        if (is_string_const(t)) {
+            const_string_terms_.push_back(cc_term);
+        } else if (!is_len_intro_done(t)) {
             pending_len_intro_.push_back(cc_term);
         }
     } else if (rs->is_reglan_sort()) {

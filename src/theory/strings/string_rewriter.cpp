@@ -2050,6 +2050,11 @@ Term* StringRewriter::rewrite_substr(Term* s, Term* idx, Term* len) {
     if (has_i && iv.is_negative()) return mk_empty_string();
     if (has_l && lv <= BigInt(0)) return mk_empty_string();
 
+    // Exact SMT-LIB 2.6 identity: str.substr(s, idx, 1) === str.at(s, idx) for ALL s, idx.
+    if (has_l && lv == BigInt(1)) {
+        return rewrite_at(s, idx);
+    }
+
     UString us;
     if (extract_string_const(s, us) && has_i && has_l) {
         if (!iv.fits_u64() || iv.to_u64() >= us.size()) return mk_empty_string();

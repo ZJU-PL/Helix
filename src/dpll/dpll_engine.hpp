@@ -266,7 +266,10 @@ private:
 
     std::vector<Clause*> clauses_;
     std::vector<Clause*> learnts_;
-    std::vector<Clause*> pending_units_; // unit clauses added before solve
+    std::vector<Clause*> pending_units_; // unit and effective-L0-unit clauses
+    // Dynamically added asserting clauses with 0 < hi_lv < decide_level_;
+    // promoted strictly when decide_level_ == hi_lv (exact implication level, preserving 1UIP backjumps).
+    std::vector<std::pair<int, Clause*>> deferred_asserting_;
     Clause* conflict_clause_ = nullptr;
     Clause* unsat_clause_ = nullptr;
 

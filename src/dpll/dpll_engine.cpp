@@ -421,16 +421,26 @@ Clause* DPLLEngine::add_formula_clause_deduped(std::span<const Literal> lits, co
             if (best_true != 0) cls->swap_lits(0, best_true);
             size_t slot1 = 1;
             int hi_lv = -1;
+            bool other_non_false = false;
             for (size_t i = 1; i < sz; ++i) {
                 const Literal l = (*cls)[i];
                 if (is_true(l) || is_undecided(l)) {
                     slot1 = i;
+                    other_non_false = true;
                     break;
                 }
                 const int lv = l.get_atom()->decide_level;
                 if (lv > hi_lv) { hi_lv = lv; slot1 = i; }
             }
             if (slot1 != 1) cls->swap_lits(1, slot1);
+            if (!other_non_false && hi_lv >= 0 && hi_lv < best_true_lvl) {
+                if (hi_lv == 0) {
+                    pending_units_.push_back(cls);
+                    pending_units_needs_sync_ = true;
+                } else {
+                    deferred_asserting_.emplace_back(hi_lv, cls);
+                }
+            }
         } else {
             if (unassigned_count == 0) {
                 // Find two highest-level false literals
@@ -447,6 +457,14 @@ Clause* DPLLEngine::add_formula_clause_deduped(std::span<const Literal> lits, co
                 if (best1 == 0) best1 = best0;
                 if (best1 != 1) cls->swap_lits(1, best1);
                 attach_clause(cls);
+                if (lvl1 >= 0 && lvl1 < lvl0) {
+                    if (lvl1 == 0) {
+                        pending_units_.push_back(cls);
+                        pending_units_needs_sync_ = true;
+                    } else {
+                        deferred_asserting_.emplace_back(lvl1, cls);
+                    }
+                }
                 if (!conflict_clause_) conflict_clause_ = cls;
                 return cls;
             }
@@ -461,6 +479,14 @@ Clause* DPLLEngine::add_formula_clause_deduped(std::span<const Literal> lits, co
                 }
                 if (hi_idx != 1) cls->swap_lits(1, hi_idx);
                 attach_clause(cls);
+                if (hi_lv >= 0 && hi_lv < decide_level_) {
+                    if (hi_lv == 0) {
+                        pending_units_.push_back(cls);
+                        pending_units_needs_sync_ = true;
+                    } else {
+                        deferred_asserting_.emplace_back(hi_lv, cls);
+                    }
+                }
                 if (!conflict_clause_) set_literal_internal((*cls)[0], cls);
                 return cls;
             }
@@ -589,19 +615,23 @@ void DPLLEngine::clear_assumptions() {
     if (!conflict_clause_) {
         bool had_conflict = false;
         for (Clause* u : pending_units_) {
-            if (!u->is_deleted() && u->size() == 1) {
-                const Literal l = (*u)[0];
-                if (is_undecided(l)) {
-                    if (!set_literal_internal(l, u)) {
-                        had_conflict = true;
-                        if (!conflict_clause_) conflict_clause_ = u;
-                        break;
-                    }
-                } else if (is_false(l)) {
+            if (u->is_deleted() || u->empty()) continue;
+            bool all_rest_false = true;
+            for (size_t j = 1; j < u->size(); ++j) {
+                if (!is_false((*u)[j])) { all_rest_false = false; break; }
+            }
+            if (!all_rest_false) continue;
+            const Literal l = (*u)[0];
+            if (is_undecided(l)) {
+                if (!set_literal_internal(l, u)) {
                     had_conflict = true;
-                    conflict_clause_ = u;
+                    if (!conflict_clause_) conflict_clause_ = u;
                     break;
                 }
+            } else if (is_false(l)) {
+                had_conflict = true;
+                conflict_clause_ = u;
+                break;
             }
         }
         pending_units_needs_sync_ = had_conflict;
@@ -683,13 +713,17 @@ void DPLLEngine::pop(uint32_t levels) {
         // Re-assert level-0 pending units
         bool had_conflict = false;
         for (Clause* u : pending_units_) {
-            if (!u->is_deleted() && u->size() == 1) {
-                const Literal l = (*u)[0];
-                if (is_undecided(l)) {
-                    if (!set_literal_internal(l, u)) had_conflict = true;
-                } else if (is_false(l)) {
-                    had_conflict = true;
-                }
+            if (u->is_deleted() || u->empty()) continue;
+            bool all_rest_false = true;
+            for (size_t j = 1; j < u->size(); ++j) {
+                if (!is_false((*u)[j])) { all_rest_false = false; break; }
+            }
+            if (!all_rest_false) continue;
+            const Literal l = (*u)[0];
+            if (is_undecided(l)) {
+                if (!set_literal_internal(l, u)) had_conflict = true;
+            } else if (is_false(l)) {
+                had_conflict = true;
             }
         }
         pending_units_needs_sync_ = had_conflict;
@@ -703,6 +737,7 @@ void DPLLEngine::assign_undecided_unchecked(Literal lit, DPLLAtom* a, Clause* re
     a->stack_position = static_cast<int32_t>(trail_.size());
     a->explanation = reason;
     a->preferred_sign = neg;
+    if (!reason) a->has_saved_phase = true;
     trail_.push_back(lit);
     ++num_propagations_;
     if (decide_level_ <= base_level_) {
@@ -784,11 +819,18 @@ void DPLLEngine::backtrack_to(int target_level) {
     if (trail_.size() < prop_head_) prop_head_ = trail_.size();
     num_solved_atoms_ = std::min<int>(num_solved_atoms_, static_cast<int>(trail_.size()));
     conflict_clause_ = nullptr;
-    // Only scan pending_units_ when a unit clause may have been added above level 0 or left unsynced.
+    // Only scan pending_units_ when a unit (or effective level-0 unit) clause may have been added
+    // above level 0 or left unsynced.
+    // Note: size >= 2 effective level-0 units are ONLY promoted at level <= base_level_ so we
+    // never assign a level-0 implied literal at an intermediate level bt > 0 (which would fool
+    // 1UIP conflict analysis into thinking it depends on decision level bt and ruin backjumping!).
     if (pending_units_needs_sync_) [[unlikely]] {
         bool had_conflict = false;
+        bool any_unsynced = false;
+        const bool at_base = (decide_level_ <= base_level_);
         for (Clause* u : pending_units_) {
-            if (!u->is_deleted() && u->size() == 1) {
+            if (u->is_deleted() || u->empty()) continue;
+            if (u->size() == 1) {
                 const Literal ul = (*u)[0];
                 if (is_undecided(ul)) {
                     if (!set_literal_internal(ul, u)) {
@@ -800,11 +842,78 @@ void DPLLEngine::backtrack_to(int target_level) {
                     had_conflict = true;
                     break;
                 }
+                continue;
+            }
+            if (!at_base) {
+                any_unsynced = true;
+                continue;
+            }
+            size_t non_false_cnt = 0;
+            size_t non_false_idx = 0;
+            bool already_true = false;
+            for (size_t j = 0; j < u->size(); ++j) {
+                const Literal lj = (*u)[j];
+                if (is_true(lj)) { already_true = true; break; }
+                if (is_undecided(lj)) {
+                    non_false_idx = j;
+                    if (++non_false_cnt > 1) break;
+                }
+            }
+            if (already_true) continue;
+            if (non_false_cnt > 1) { any_unsynced = true; continue; }
+            if (non_false_cnt == 0) {
+                conflict_clause_ = u;
+                had_conflict = true;
+                break;
+            }
+            const Literal ul = (*u)[non_false_idx];
+            if (!set_literal_internal(ul, u)) {
+                had_conflict = true;
+                break;
             }
         }
-        if (decide_level_ == 0 && !had_conflict) {
+        if (decide_level_ == 0 && !had_conflict && !any_unsynced) {
             pending_units_needs_sync_ = false;
         }
+    }
+    // Promote dynamically added asserting clauses strictly when decide_level_ == hi_lv
+    // (their exact true implication level — never at decide_level_ > hi_lv, which would
+    // poison 1UIP conflict analysis with a stale decision level!).
+    if (!deferred_asserting_.empty()) [[unlikely]] {
+        size_t write = 0;
+        for (size_t i = 0; i < deferred_asserting_.size(); ++i) {
+            const int hi_lv = deferred_asserting_[i].first;
+            Clause* cls = deferred_asserting_[i].second;
+            if (cls->is_deleted() || hi_lv > decide_level_) {
+                continue; // Backtracked below hi_lv: watched literal cls[1] is undecided, 2WL restored!
+            }
+            if (hi_lv < decide_level_) {
+                // Assert at decide_level_ while keeping pending until we return to hi_lv.
+            }
+            size_t non_false_cnt = 0;
+            size_t non_false_idx = 0;
+            bool already_true = false;
+            for (size_t j = 0; j < cls->size(); ++j) {
+                const Literal lj = (*cls)[j];
+                if (is_true(lj)) { already_true = true; break; }
+                if (is_undecided(lj)) {
+                    non_false_idx = j;
+                    if (++non_false_cnt > 1) break;
+                }
+            }
+            if (already_true || non_false_cnt > 1) continue;
+            if (!conflict_clause_) {
+                if (non_false_cnt == 0) {
+                    conflict_clause_ = cls;
+                } else {
+                    set_literal_internal((*cls)[non_false_idx], cls);
+                }
+            }
+            if (conflict_clause_ || decide_level_ > hi_lv) {
+                deferred_asserting_[write++] = {hi_lv, cls};
+            }
+        }
+        deferred_asserting_.resize(write);
     }
 }
 
@@ -813,6 +922,7 @@ void DPLLEngine::backtrack_all() {
         backtrack_one_literal();
     }
     level_limits_.clear();
+    deferred_asserting_.clear();
     decide_level_ = 0;
     base_level_ = 0;
     prop_head_ = 0;
@@ -1863,21 +1973,26 @@ bool DPLLEngine::solve() {
     }
 
     // 2. Ensure level-0 pending units are asserted
+    bool any_unsynced_l0 = false;
     for (Clause* u : pending_units_) {
-        if (!u->is_deleted() && u->size() == 1) {
-            const Literal l = (*u)[0];
-            if (is_undecided(l)) {
-                set_literal_internal(l, u);
-            } else if (is_false(l)) {
-                int bt = -1;
-                Clause* learnt = analyze_conflict(u, bt);
-                handle_unsat_clause(learnt);
-                for (ITheory* t2 : theories_) t2->end_check();
-                return false;
-            }
+        if (u->is_deleted() || u->empty()) continue;
+        bool all_rest_false = true;
+        for (size_t j = 1; j < u->size(); ++j) {
+            if (!is_false((*u)[j])) { all_rest_false = false; break; }
+        }
+        if (!all_rest_false) { any_unsynced_l0 = true; continue; }
+        const Literal l = (*u)[0];
+        if (is_undecided(l)) {
+            set_literal_internal(l, u);
+        } else if (is_false(l)) {
+            int bt = -1;
+            Clause* learnt = analyze_conflict(u, bt);
+            handle_unsat_clause(learnt);
+            for (ITheory* t2 : theories_) t2->end_check();
+            return false;
         }
     }
-    if (decide_level_ == 0) pending_units_needs_sync_ = false;
+    if (decide_level_ == 0 && !any_unsynced_l0) pending_units_needs_sync_ = false;
 
     // 3. Initial level-0 propagation (or conflict discovered during add_formula_clause)
     if (Clause* c = conflict_clause_ ? conflict_clause_ : propagate_all()) {
@@ -1966,9 +2081,9 @@ bool DPLLEngine::solve() {
             if (!pending_conflict && bt_conflict) {
                 pending_conflict = bt_conflict;
             }
-            // Restart policy (never restart while pending_conflict is active at bt,
+            // Restart policy (never restart while pending_conflict or conflict_clause_ is active at bt,
             // since backtracking below bt turns its false literals back to undecided!)
-            if (!pending_conflict && num_conflicts_ >= next_restart_) {
+            if (!pending_conflict && !conflict_clause_ && num_conflicts_ >= next_restart_) {
                 ++num_restarts_;
                 ++restart_idx_;
                 next_restart_ = num_conflicts_ + static_cast<uint64_t>(luby(restart_idx_)) * RESTART_FACTOR;

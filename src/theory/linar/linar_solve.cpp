@@ -1030,7 +1030,7 @@ Clause* LinArSolve::assert_lower(LinVar* v, const InfinitesimalNumber& bound, Li
         simplex_dirty_ = true;
         propagate_bounds_for_var(v, true, old_lower);
         if (v->upper.is_finite() && nb == v->upper && nb.eps() == 0) {
-            notify_offset_eq_tight(v, nb.real(), reason);
+            if (Clause* c = notify_offset_eq_tight(v, nb.real(), reason)) return c;
         }
     }
     return nullptr;
@@ -1068,7 +1068,7 @@ Clause* LinArSolve::assert_upper(LinVar* v, const InfinitesimalNumber& bound, Li
         simplex_dirty_ = true;
         propagate_bounds_for_var(v, false, old_upper);
         if (v->lower.is_finite() && nb == v->lower && nb.eps() == 0) {
-            notify_offset_eq_tight(v, nb.real(), reason);
+            if (Clause* c = notify_offset_eq_tight(v, nb.real(), reason)) return c;
         }
     }
     return nullptr;
@@ -1944,12 +1944,12 @@ Clause* LinArSolve::check_diophantine_system() {
     return engine_.make_theory_clause(std::move(lits), nullptr);
 }
 
-void LinArSolve::notify_offset_eq_tight(LinVar* v, const Rational& val, Literal reason) {
-    if (!cc_ || engine_.is_proof_generation_enabled()) return;
+Clause* LinArSolve::notify_offset_eq_tight(LinVar* v, const Rational& val, Literal reason) {
+    if (!cc_ || engine_.is_proof_generation_enabled()) return nullptr;
     bool is_diff_slack = false;
     uint32_t diff_lhs = 0, diff_rhs = 0;
     if (v->is_slack) {
-        if (v->def.size() != 2) return;
+        if (v->def.size() != 2) return nullptr;
         const auto& [v0, c0] = v->def[0];
         const auto& [v1, c1] = v->def[1];
         if (c0.is_one() && c1 == Rational::mone()) {
@@ -1961,7 +1961,7 @@ void LinArSolve::notify_offset_eq_tight(LinVar* v, const Rational& val, Literal 
             diff_lhs = v1 + 1;
             diff_rhs = v0 + 1;
         } else {
-            return;
+            return nullptr;
         }
     }
     std::vector<OffsetEqualityTable::ImpliedEq> implied;
@@ -1977,7 +1977,7 @@ void LinArSolve::notify_offset_eq_tight(LinVar* v, const Rational& val, Literal 
     if (!merged) {
         offset_reason_lits_.pop_back();
         offset_reason_lits_.pop_back();
-        return;
+        return nullptr;
     }
     for (const auto& eq : implied) {
         if (eq.term1_tag >= shared_entries_.size() || eq.term2_tag >= shared_entries_.size()) continue;
@@ -1986,6 +1986,27 @@ void LinArSolve::notify_offset_eq_tight(LinVar* v, const Rational& val, Literal 
         if (!t1 || !t2 || t1->rep() == t2->rep() || !t1->sort()->equals_sort(t2->sort())) continue;
         CCTerm* r1 = t1->rep();
         CCTerm* r2 = t2->rep();
+        CCEquality* existing_ceq = cc_->find_equality(t1, t2);
+        const bool is_cc_diseq = cc_->are_disequal(r1, r2);
+        // Zero-atom direct conflict when offset equality contradicts an existing CC disequality
+        // without creating a permanent spurious CCEquality atom (critical in QF_SLIA where
+        // hundreds of str.len Skolems would otherwise pollute DPLLEngine with dead length eqs!).
+        if (is_cc_diseq && (!existing_ceq || engine_.is_false(existing_ceq->get_pos_lit()))) {
+            std::vector<Literal> reasons;
+            const uint32_t gen = next_lit_stamp();
+            for (uint32_t eidx : eq.edge_indices) {
+                uint32_t rtag = offset_eq_.edge(eidx).reason_tag;
+                if (static_cast<size_t>(rtag) * 2 + 1 < offset_reason_lits_.size()) {
+                    Literal la = offset_reason_lits_[static_cast<size_t>(rtag) * 2];
+                    Literal lb = offset_reason_lits_[static_cast<size_t>(rtag) * 2 + 1];
+                    if (!la.is_null() && mark_seen_lit(la, gen)) reasons.push_back(la);
+                    if (!lb.is_null() && mark_seen_lit(lb, gen)) reasons.push_back(lb);
+                }
+            }
+            if (cc_->explain_diseq(t1, t2, reasons)) {
+                return cc_->make_conflict_from_reasons(reasons, taut_eq());
+            }
+        }
         // In quantifier-free string problems, propagate variable-to-constant implied equalities
         // (e.g. str.len(x) = 0) unconditionally, while avoiding creating brand-new
         // variable-variable CCEquality atoms between parentless numeric terms (O(N^2) str.len
@@ -1994,11 +2015,10 @@ void LinArSolve::notify_offset_eq_tight(LinVar* v, const Rational& val, Literal 
                                (shared_entries_[eq.term2_tag].var == nullptr);
         if (engine_.has_strings() && !engine_.has_quantifiers() && !any_const &&
             (r1->parents.empty() || r2->parents.empty()) &&
-            !cc_->are_disequal(r1, r2) &&
-            !cc_->find_equality(t1, t2)) {
+            !is_cc_diseq && !existing_ceq) {
             continue;
         }
-        CCEquality* ceq = cc_->create_equality(t1, t2);
+        CCEquality* ceq = existing_ceq ? existing_ceq : cc_->create_equality(t1, t2);
         if (!ceq || !ceq->is_undecided()) continue;
         std::vector<Literal> reasons;
         const uint32_t gen = next_lit_stamp();
@@ -2013,6 +2033,7 @@ void LinArSolve::notify_offset_eq_tight(LinVar* v, const Rational& val, Literal 
         }
         cc_->enqueue_propagation(ceq->get_pos_lit(), std::move(reasons), taut_eq());
     }
+    return nullptr;
 }
 
 Clause* LinArSolve::make_gomory_or_branch_cut(LinVar* basic_v, const TableauRow& row) {
@@ -3701,21 +3722,37 @@ Clause* LinArSolve::check_nelson_oppen() {
                     if (!a.cc_term->sort()->equals_sort(b.cc_term->sort())) continue;
                     CCTerm* rb = b.cc_term->rep();
                     if (ra == rb) continue;
+                    const bool is_cc_diseq = cc_->are_disequal(ra, rb);
+                    CCEquality* existing_ceq = cc_->find_equality(a.cc_term, b.cc_term);
                     if ((ra->parents.empty() || rb->parents.empty()) &&
-                        !cc_->are_disequal(ra, rb) &&
-                        !cc_->find_equality(a.cc_term, b.cc_term)) {
+                        !is_cc_diseq && !existing_ceq) {
                         continue;
                     }
                     uint64_t key = unordered_pair_key(a.cc_term->id(), b.cc_term->id());
                     if (!no_split_seen_.insert(key).second) continue;
                     SMTAffineTerm diff = compute_diff(a, b);
                     if (diff.is_constant()) continue;
-                    CCEquality* ceq = cc_->create_equality(a.cc_term, b.cc_term);
                     bool is_int = a.cc_term->sort()->is_int_sort();
                     LAEquality* leq = create_equality(diff, is_int,
                         engine_.smt_theory().mk_eq(a.cc_term->flat_term(), b.cc_term->flat_term()));
-                    if (ceq && leq) {
-                        const auto* ann = taut_eq();
+                    if (!leq) continue;
+                    const auto* ann = taut_eq();
+                    if (!proofs_on && is_cc_diseq && !existing_ceq) {
+                        std::vector<Literal> reasons;
+                        if (cc_->explain_diseq(a.cc_term, b.cc_term, reasons)) {
+                            std::vector<Literal> cl;
+                            cl.reserve(reasons.size() + 1);
+                            for (Literal r : reasons) {
+                                if (!r.is_null()) cl.push_back(r.negate());
+                            }
+                            cl.push_back(leq->get_neg_lit());
+                            Clause* c = engine_.add_formula_clause(std::move(cl), ann);
+                            if (c && (c->empty() || engine_.has_conflict())) return c;
+                            return nullptr;
+                        }
+                    }
+                    CCEquality* ceq = existing_ceq ? existing_ceq : cc_->create_equality(a.cc_term, b.cc_term);
+                    if (ceq) {
                         engine_.add_formula_clause({ceq->get_neg_lit(), leq->get_pos_lit()}, ann);
                         engine_.add_formula_clause({ceq->get_pos_lit(), leq->get_neg_lit()}, ann);
                         return nullptr;

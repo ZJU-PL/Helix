@@ -1977,15 +1977,19 @@ void test_phase5_combined_logics_and_models() {
                 return oss.str();
             };
 
-            // 1. Dry-run prints 4 stages for QF_SLIA
+            // 1. Dry-run prints 6 two-round geometric stages for QF_SLIA
             {
                 PortfolioConfig cfg;
                 cfg.dry_run = true;
                 std::string dr = run_port("(set-logic QF_SLIA)\n(declare-fun x () String)\n(check-sat)\n", cfg);
                 chk_s(dr.find("strings-default-fast") != std::string::npos &&
-                      dr.find("strings-fmf") != std::string::npos &&
-                      dr.find("strings-sat-bmc") != std::string::npos,
-                      "#64j portfolio dry-run QF_SLIA stages, got: " + dr);
+                      dr.find("strings-fmf-fast") != std::string::npos &&
+                      dr.find("strings-sat-bmc-fast") != std::string::npos &&
+                      dr.find("strings-fmf-deep") != std::string::npos &&
+                      dr.find("strings-sat-bmc-deep") != std::string::npos &&
+                      dr.find("strings-default-deep") != std::string::npos &&
+                      dr.find("cap_ms=15000") != std::string::npos,
+                      "#64j portfolio dry-run QF_SLIA 6-stage two-round schedule, got: " + dr);
             }
 
             // 2. SAT + trailing (get-model) forwarded cleanly from winning worker
@@ -2037,6 +2041,121 @@ void test_phase5_combined_logics_and_models() {
                     "(check-sat)\n", cfg);
                 chk_s(trim(out) == "sat\nunsat", "#64j portfolio incremental auto-detect, got: " + out);
             }
+        }
+
+        // #64k: RegExpSolver finite-language disjunction inside concat (webapp/str-rep pattern)
+        {
+            std::string r64k_sat = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun a () String)\n"
+                "(declare-fun x () String)\n"
+                "(declare-fun b () String)\n"
+                "(assert (str.in_re x (re.++ (re.union (str.to_re \"%27\") (str.to_re \"'\")) (str.to_re \"union\"))))\n"
+                "(assert (= (str.++ a x b) \"prefix'union!suffix\"))\n"
+                "(assert (= (str.len a) 6))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64k_sat) == "sat", "#64k finite-language regex SAT+model, got: " + r64k_sat);
+
+            std::string r64k_unsat = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun a () String)\n"
+                "(declare-fun x () String)\n"
+                "(declare-fun b () String)\n"
+                "(assert (str.in_re x (re.++ (re.union (str.to_re \"%27\") (str.to_re \"'\")) (str.to_re \"union\"))))\n"
+                "(assert (= (str.++ a x b) \"no_match_here\"))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64k_unsat) == "unsat", "#64k finite-language regex UNSAT, got: " + r64k_unsat);
+        }
+
+        // #64l: RegExpSolver mandatory literal prefix/suffix extraction inside concat
+        {
+            std::string r64l_sat = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun p () String)\n"
+                "(declare-fun x () String)\n"
+                "(declare-fun q () String)\n"
+                "(assert (str.in_re x (re.++ (str.to_re \"exec\") (re.+ (re.union (str.to_re \"s\") (str.to_re \"+\"))) (str.to_re \"p\"))))\n"
+                "(assert (= (str.++ p x q) \"__exec+s+p__\"))\n"
+                "(assert (= (str.len p) 2))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64l_sat) == "sat", "#64l mandatory literal prefix/suffix SAT+model, got: " + r64l_sat);
+
+            std::string r64l_unsat = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun p () String)\n"
+                "(declare-fun x () String)\n"
+                "(declare-fun q () String)\n"
+                "(assert (str.in_re x (re.++ (str.to_re \"exec\") (re.+ (re.union (str.to_re \"s\") (str.to_re \"+\"))) (str.to_re \"p\"))))\n"
+                "(assert (= (str.++ p x q) \"__exec+s+q__\"))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64l_unsat) == "unsat", "#64l mandatory literal prefix/suffix UNSAT, got: " + r64l_unsat);
+        }
+
+        // #64m: substr(s, i, 1) -> str.at(s, i) + eager str.to_int & str.substr LIA length bounds
+        {
+            std::string r64m_sat = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun s () String)\n"
+                "(assert (>= (str.to_int s) 1000))\n"
+                "(assert (= (str.to_int (str.substr s 0 1)) 2))\n"
+                "(assert (= (str.to_int (str.substr s 1 1)) 0))\n"
+                "(assert (= (str.to_int (str.substr s 2 1)) 2))\n"
+                "(assert (= (str.to_int (str.substr s 3 1)) 6))\n"
+                "(assert (= (str.len s) 4))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64m_sat) == "sat", "#64m substr1 + str.to_int LIA bounds SAT+model, got: " + r64m_sat);
+
+            std::string r64m_unsat = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun s () String)\n"
+                "(assert (<= (str.len s) 2))\n"
+                "(assert (>= (str.to_int s) 100))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64m_unsat) == "unsat", "#64m str.to_int length upper bound UNSAT, got: " + r64m_unsat);
+        }
+
+        // #64n: 0-ary Bool equality Clausifier non-CC-pollution & UF congruence soundness
+        {
+            std::string r64n_uf = run_smt(
+                "(set-logic QF_UFLIA)\n"
+                "(declare-fun b () Bool)\n"
+                "(declare-fun c () Bool)\n"
+                "(declare-fun f (Bool) Int)\n"
+                "(assert (= b (not c)))\n"
+                "(assert (not (= (f b) (f (not c)))))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64n_uf) == "unsat", "#64n 0-ary Bool UF congruence UNSAT, got: " + r64n_uf);
+
+            std::string r64n_str = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun b () Bool)\n"
+                "(declare-fun c () Bool)\n"
+                "(declare-fun x () String)\n"
+                "(assert (= b (= x \"\")))\n"
+                "(assert (= c (not b)))\n"
+                "(assert c)\n"
+                "(assert (= (str.len x) 3))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64n_str) == "sat", "#64n 0-ary Bool string eq SAT+model, got: " + r64n_str);
+        }
+
+        // #64o: Multi-alias concat class & backtrackable 2WL asserting lemma soundness
+        {
+            std::string r64o = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x () String)\n"
+                "(declare-fun y1 () String)\n"
+                "(declare-fun y2 () String)\n"
+                "(declare-fun z1 () String)\n"
+                "(declare-fun z2 () String)\n"
+                "(declare-fun b () Bool)\n"
+                "(assert (= y1 (str.++ \"ab\" x \";\")))\n"
+                "(assert (= y2 (str.++ \"ab\" x \";\")))\n"
+                "(assert (= y1 (str.++ z1 \"cd\" z2)))\n"
+                "(assert (or (and b (= z1 \"\") (= (str.len x) 2))\n"
+                "            (and (not b) (= (str.len y2) 7) (not (= z1 \"\")))))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64o) == "sat", "#64o multi-alias backtrackable 2WL SAT+model, got: " + r64o);
         }
     }
 

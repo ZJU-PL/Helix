@@ -153,6 +153,7 @@ public:
     void register_predicate(Literal pos_lit, CCAppTerm* cc_app, ApplicationTerm* term);
 
     const std::vector<CCTerm*>& string_terms() const noexcept { return string_terms_; }
+    const std::vector<CCTerm*>& const_string_terms() const noexcept { return const_string_terms_; }
     const std::vector<CCTerm*>& reglan_terms() const noexcept { return reglan_terms_; }
     const std::vector<CCAppTerm*>& concat_terms() const noexcept { return concat_terms_; }
     const std::vector<CCAppTerm*>& len_terms() const noexcept { return len_terms_; }
@@ -369,6 +370,7 @@ private:
 
     // Push/pop-scoped registered terms
     std::vector<CCTerm*> string_terms_;
+    std::vector<CCTerm*> const_string_terms_;
     std::vector<CCTerm*> reglan_terms_;
     std::vector<CCAppTerm*> concat_terms_;
     std::vector<CCAppTerm*> len_terms_;
@@ -414,6 +416,7 @@ private:
 
     // Push/pop marks
     std::vector<size_t> string_term_marks_;
+    std::vector<size_t> const_string_term_marks_;
     std::vector<size_t> reglan_term_marks_;
     std::vector<size_t> concat_term_marks_;
     std::vector<size_t> len_term_marks_;

@@ -1150,6 +1150,114 @@ std::optional<UString> SymbolicDerive::as_singleton_string(ReId r) const {
     }
 }
 
+std::optional<std::vector<UString>> SymbolicDerive::as_finite_strings(ReId r, size_t max_count) const {
+    if (r >= nodes_.size() || max_count == 0) return std::nullopt;
+
+    auto rec = [&](auto&& self, ReId cur, uint32_t depth) -> std::optional<std::vector<UString>> {
+        if (cur >= nodes_.size() || depth > 48) return std::nullopt;
+        const ReNode& nd = nodes_[cur];
+        switch (nd.kind) {
+            case ReKind::None:
+                return std::vector<UString>{};
+            case ReKind::Eps:
+                return std::vector<UString>{UString{}};
+            case ReKind::CharClass: {
+                uint64_t sz = 0;
+                for (const auto& iv : nd.chars.intervals()) {
+                    sz += static_cast<uint64_t>(iv.second) - static_cast<uint64_t>(iv.first) + 1ULL;
+                    if (sz > max_count) return std::nullopt;
+                }
+                std::vector<UString> out;
+                out.reserve(static_cast<size_t>(sz));
+                for (const auto& iv : nd.chars.intervals()) {
+                    for (uint32_t cp = iv.first; cp <= iv.second; ++cp) {
+                        out.push_back(UString::from_char(cp));
+                    }
+                }
+                return out;
+            }
+            case ReKind::Union: {
+                std::vector<UString> out;
+                std::unordered_set<UString, UStringHash> seen;
+                for (ReId kid : nd.kids) {
+                    auto sub = self(self, kid, depth + 1);
+                    if (!sub.has_value()) return std::nullopt;
+                    for (auto& w : *sub) {
+                        if (seen.insert(w).second) {
+                            if (out.size() >= max_count) return std::nullopt;
+                            out.push_back(std::move(w));
+                        }
+                    }
+                }
+                return out;
+            }
+            case ReKind::Concat: {
+                auto lhs = self(self, nd.a, depth + 1);
+                if (!lhs.has_value()) return std::nullopt;
+                if (lhs->empty()) return std::vector<UString>{};
+                auto rhs = self(self, nd.b, depth + 1);
+                if (!rhs.has_value()) return std::nullopt;
+                if (rhs->empty()) return std::vector<UString>{};
+                if (lhs->size() > max_count / rhs->size()) return std::nullopt;
+                std::vector<UString> out;
+                std::unordered_set<UString, UStringHash> seen;
+                for (const auto& a : *lhs) {
+                    for (const auto& b : *rhs) {
+                        UString w = a + b;
+                        if (seen.insert(w).second) {
+                            if (out.size() >= max_count) return std::nullopt;
+                            out.push_back(std::move(w));
+                        }
+                    }
+                }
+                return out;
+            }
+            case ReKind::Loop: {
+                if (nd.lo > nd.hi) return std::vector<UString>{};
+                if (nd.hi == 0) return std::vector<UString>{UString{}};
+                if (nd.hi > 8) return std::nullopt;
+                auto body = self(self, nd.a, depth + 1);
+                if (!body.has_value()) return std::nullopt;
+                if (body->empty()) {
+                    return nd.lo == 0 ? std::vector<UString>{UString{}} : std::vector<UString>{};
+                }
+                std::vector<UString> cur_pow{UString{}};
+                std::vector<UString> out;
+                std::unordered_set<UString, UStringHash> seen;
+                for (uint32_t k = 0; k <= nd.hi; ++k) {
+                    if (k >= nd.lo) {
+                        for (const auto& w : cur_pow) {
+                            if (seen.insert(w).second) {
+                                if (out.size() >= max_count) return std::nullopt;
+                                out.push_back(w);
+                            }
+                        }
+                    }
+                    if (k == nd.hi) break;
+                    if (cur_pow.size() > max_count / body->size()) return std::nullopt;
+                    std::vector<UString> next_pow;
+                    std::unordered_set<UString, UStringHash> next_seen;
+                    for (const auto& a : cur_pow) {
+                        for (const auto& b : *body) {
+                            UString w = a + b;
+                            if (next_seen.insert(w).second) {
+                                if (next_pow.size() >= max_count) return std::nullopt;
+                                next_pow.push_back(std::move(w));
+                            }
+                        }
+                    }
+                    cur_pow = std::move(next_pow);
+                }
+                return out;
+            }
+            default:
+                return std::nullopt;
+        }
+    };
+
+    return rec(rec, r, 0);
+}
+
 // ---------------------------------------------------------------------------
 // Symbolic Derivatives (complete disjoint minterm transition partitions)
 // ---------------------------------------------------------------------------

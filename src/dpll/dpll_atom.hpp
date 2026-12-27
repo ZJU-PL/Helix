@@ -107,6 +107,7 @@ public:
     uint32_t dedup_mark = 0;           // dedicated mark for clause deduplication
     int8_t decide_status = 0;          // 0 = undecided, +1 = pos true, -1 = neg true
     bool preferred_sign = false;       // false => pos, true => neg
+    bool has_saved_phase = false;      // true once assigned at least once (enables phase saving)
 
     // Helper: is lit currently true / false / undecided? (branchless)
     bool is_true(Literal lit) const noexcept {

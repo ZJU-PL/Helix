@@ -780,6 +780,44 @@ Clause* ExtfSolver::check_extf_const_inversion(ApplicationTerm* n, CCAppTerm* cc
     //    - k = 0  <=> arg in "0"+
     //    - k > 0  <=> arg in ("0"* ++ decimal(k))
     if (op == smtlib::STR_TO_INT) {
+        // Eager zero-Skolem pure-LIA length-magnitude bounds (demand-driven on LinArSolve bounds):
+        //   - Always emit `t >= -1` and `len(arg) <= 0 => t = -1` (reuses BaseSolver's len <= 0 atom).
+        //   - Emit `len(arg) <= k => t <= 10^k - 1` (k=1..3) ONLY when LinArSolve has a lower bound
+        //     `t >= 10^k` (or `len(arg) <= k` is already known), so we immediately unit-propagate
+        //     `len(arg) >= k+1` / `t <= 10^k - 1` without introducing spurious undecided length atoms
+        //     on unconstrained `str.to_int` terms (like `str.from_int(str.to_int(s))`)!
+        Term* neg1_t = state_.mk_int(-1);
+        Term* ge_neg1 = state_.mk_int_ge(n, neg1_t);
+        if (state_.clausifier().find_literal(ge_neg1).is_null()) {
+            Term* len_arg = state_.mk_len(arg);
+            Term* zero = state_.mk_int(0);
+            state_.emit_global_lemma(ge_neg1, /*is_split=*/false);
+            if (state_.has_conflict()) return state_.take_conflict();
+            state_.emit_global_lemma(
+                state_.th().mk_implies(state_.mk_int_le(len_arg, zero), state_.th().mk_eq(n, neg1_t)),
+                /*is_split=*/false);
+            if (state_.has_conflict()) return state_.take_conflict();
+        }
+        // Check demand-driven decimal length bounds for k = 1, 2, 3 (10, 100, 1000).
+        {
+            static constexpr int64_t kPow10[3] = {10, 100, 1000};
+            CCTerm* arg_cc = state_.cc().get_cc_term(arg);
+            LenBounds lb_arg = arg_cc ? state_.get_len_bounds(arg_cc) : LenBounds{};
+            for (int k = 1; k <= 3; ++k) {
+                const int64_t max_val = kPow10[k - 1] - 1;
+                auto lt_next = eval_int_lt_const_linar(n, cc_app, BigInt(max_val + 1));
+                const bool have_ub_k = lb_arg.has_ub && lb_arg.ub <= BigInt(k);
+                if ((lt_next.has_value() && !*lt_next) || have_ub_k) {
+                    Term* len_arg = state_.mk_len(arg);
+                    Term* imp = state_.th().mk_implies(
+                        state_.mk_int_le(len_arg, state_.mk_int(k)),
+                        state_.mk_int_le(n, state_.mk_int(max_val)));
+                    state_.emit_global_lemma(imp, /*is_split=*/false);
+                    if (state_.has_conflict()) return state_.take_conflict();
+                }
+            }
+        }
+
         std::vector<Literal> lt_neg1_r;
         auto lt_neg1 = eval_int_lt_const_linar(n, cc_app, BigInt(-1), &lt_neg1_r);
         if (lt_neg1.has_value() && *lt_neg1) {

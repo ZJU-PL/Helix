@@ -333,7 +333,7 @@ private:
     Clause* check_integer_gcd(LinVar* v);
     bool try_period_phase_tighten();
     Clause* check_diophantine_system();
-    void notify_offset_eq_tight(LinVar* v, const Rational& val, Literal reason);
+    Clause* notify_offset_eq_tight(LinVar* v, const Rational& val, Literal reason);
     bool generate_hnf_cut();
     Clause* check_integer_feasibility();
     Clause* check_disequalities();

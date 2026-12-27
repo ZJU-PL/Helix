@@ -818,6 +818,36 @@ Clause* RegExpSolver::check_memberships_eager() {
     }
     if (state_.active_memberships().empty()) return nullptr;
 
+    // Precompute which String EQCs participate as arguments of a CONSTRAINED active str.++ term
+    // (one whose EQC faces a constant, another concat, a regex membership, or nests inside a
+    // parent concat — skipping unconstrained output concats like `s3 = s1 ++ s2` on ReDoS loops).
+    std::unordered_set<CCTerm*> eqcs_in_concat;
+    for (CCAppTerm* cat : state_.concat_terms()) {
+        if (!cat) continue;
+        CCTerm* crep = cat->rep();
+        const EqcInfo* cinfo = state_.get_eqc_info(crep);
+        bool constrained = cinfo && (cinfo->const_term != nullptr ||
+                                     cinfo->inferred_const != nullptr ||
+                                     cinfo->concat_terms.size() >= 2 ||
+                                     !cinfo->memberships.empty());
+        if (!constrained) {
+            for (CCTerm* m : crep->members) {
+                for (CCAppTerm* papp : m->parents) {
+                    if (papp && !papp->func()->is_uninterpreted() &&
+                        papp->func()->name() == smtlib::STR_CONCAT) {
+                        constrained = true;
+                        break;
+                    }
+                }
+                if (constrained) break;
+            }
+        }
+        if (!constrained) continue;
+        for (CCTerm* a : cat->args()) {
+            if (a) eqcs_in_concat.insert(a->rep());
+        }
+    }
+
     for (CCTerm* rep : state_.string_eqcs()) {
         EqcInfo* info = state_.get_eqc_info(rep);
         if (!info || info->memberships.empty()) continue;
@@ -865,9 +895,49 @@ Clause* RegExpSolver::check_memberships_eager() {
             continue; // Constant EQC fully evaluated for ground regexes
         }
 
-        // 2. Single-membership emptiness / tautology check.
+        // 2. Single-membership emptiness / tautology check & symbolic mandatory-factor length bound.
         for (const auto& cm : compiled) {
-            if (cm.eff_rid == kInvalidRe) continue;
+            if (cm.eff_rid == kInvalidRe) {
+                if (cm.mem->polarity) {
+                    Term* rr = strip_annots(cm.resolved_re);
+                    std::vector<Term*> mandatory_strs;
+                    auto collect_mandatory = [&](Term* node) {
+                        node = strip_annots(node);
+                        if (app_name(node) == smtlib::RE_PLUS && node->as_app()->num_params() == 1) {
+                            node = strip_annots(node->as_app()->param(0));
+                        }
+                        if (is_to_re_term(node) && node->as_app()->num_params() == 1) {
+                            mandatory_strs.push_back(strip_annots(node->as_app()->param(0)));
+                        }
+                    };
+                    if (app_name(rr) == smtlib::RE_CONCAT) {
+                        std::vector<Term*> rparts;
+                        flatten_re_concat(rr, rparts);
+                        for (Term* rp : rparts) collect_mandatory(rp);
+                    } else {
+                        collect_mandatory(rr);
+                    }
+                    if (!mandatory_strs.empty()) {
+                        std::vector<Term*> len_parts;
+                        len_parts.reserve(mandatory_strs.size());
+                        for (Term* ms : mandatory_strs) {
+                            len_parts.push_back(state_.mk_len(ms));
+                        }
+                        Term* min_len = (len_parts.size() == 1)
+                            ? len_parts[0]
+                            : state_.mk_int_add(len_parts);
+                        Term* x_t = cm.mem->str_term->flat_term();
+                        std::vector<Literal> exp = {cm.mem->lit};
+                        exp.insert(exp.end(), cm.re_exp.begin(), cm.re_exp.end());
+                        Term* ge_len = state_.mk_int_ge(state_.mk_len(x_t), min_len);
+                        if (state_.emit_lemma(exp, ge_len, /*is_split=*/false)) {
+                            if (state_.has_conflict()) return state_.take_conflict();
+                            return nullptr;
+                        }
+                    }
+                }
+                continue;
+            }
             if (cm.eff_rid == kReAll) {
                 state_.mark_reduced_sat(cm.mem->term);
                 continue;
@@ -955,6 +1025,110 @@ Clause* RegExpSolver::check_memberships_eager() {
             }
             if (state_.has_conflict()) return state_.take_conflict();
             continue;
+        }
+
+        // 5b. Small finite-language expansion for variables participating in concatenations
+        //     (e.g. x83 in (("%27" | "'") ++ "union") => x83 = "%27union" \/ x83 = "'union").
+        //     Exposing concrete constants BEFORE CoreSolver lets STRINGS_SSPLIT_CST_PROP
+        //     skip entire 50-char prefixes in one step instead of single-char peeling!
+        const bool rep_in_cat = eqcs_in_concat.count(rep) != 0;
+        if (rep_in_cat) {
+            if (auto fin = derive_.as_finite_strings(r_all, 8); fin.has_value() && fin->size() >= 2) {
+                std::vector<Term*> disj;
+                disj.reserve(fin->size());
+                for (const UString& w : *fin) {
+                    disj.push_back(state_.th().mk_eq(rep->flat_term(), state_.mk_string_const_utf8(to_utf8(w))));
+                }
+                if (state_.emit_lemma(all_exp, state_.th().mk_or(disj), /*is_split=*/true)) {
+                    for (size_t idx : ground_idxs) {
+                        state_.mark_reduced_sat(compiled[idx].mem->term);
+                    }
+                    if (state_.has_conflict()) return state_.take_conflict();
+                    return nullptr;
+                }
+            }
+        }
+
+        // 5c. Mandatory constant prefix/suffix extraction for positive re.++ on variables
+        //     participating in concatenations (e.g. x23 in ("exec" ++ ("s"|"+")+ ++ ("s"|"x") ++ "p")
+        //     => x23 = "exec" ++ sk ++ "p" /\ sk in (("s"|"+")+ ++ ("s"|"x"))).
+        //     Zero branching, deterministic Skolem, terminates in 1 step!
+        if (rep_in_cat) {
+            auto has_large_re_loop = [](auto&& self, Term* t, uint32_t depth) -> bool {
+                if (!t || depth > 32) return false;
+                t = strip_annots(t);
+                if (!t->is_application() || t->as_app()->function()->is_uninterpreted()) return false;
+                auto* app = t->as_app();
+                std::string_view nm = app->function()->name();
+                if (nm == smtlib::RE_LOOP || nm == smtlib::RE_POWER) {
+                    for (std::string_view idx_sv : app->function()->indices()) {
+                        uint32_t v = 0;
+                        if (parse_u32(idx_sv, v) && v > 16) return true;
+                    }
+                }
+                for (Term* p : app->parameters()) {
+                    if (self(self, p, depth + 1)) return true;
+                }
+                return false;
+            };
+            for (const auto& cm : compiled) {
+                if (!cm.mem->polarity || state_.is_reduced_sat(cm.mem->term)) continue;
+                Term* rr = strip_annots(cm.resolved_re);
+                if (app_name(rr) != smtlib::RE_CONCAT) continue;
+                if (has_large_re_loop(has_large_re_loop, rr, 0)) continue;
+                std::vector<Term*> rparts;
+                flatten_re_concat(rr, rparts);
+                if (rparts.size() < 2) continue;
+
+                auto extract_nonempty_to_re = [&](Term* rp, std::string& out_utf8) -> bool {
+                    rp = strip_annots(rp);
+                    if (!is_to_re_term(rp) || rp->as_app()->num_params() != 1) return false;
+                    Term* s = strip_annots(rp->as_app()->param(0));
+                    if (!StringState::is_string_const(s)) return false;
+                    std::string_view raw = s->as_const()->raw_string();
+                    if (raw.empty()) return false;
+                    out_utf8.append(raw);
+                    return true;
+                };
+
+                size_t lo = 0, hi = rparts.size();
+                std::string pre_utf8, suf_utf8;
+                while (lo < hi && extract_nonempty_to_re(rparts[lo], pre_utf8)) ++lo;
+                std::vector<std::string> suf_chunks;
+                while (hi > lo) {
+                    std::string chunk;
+                    if (!extract_nonempty_to_re(rparts[hi - 1], chunk)) break;
+                    suf_chunks.push_back(std::move(chunk));
+                    --hi;
+                }
+                for (size_t k = suf_chunks.size(); k-- > 0;) suf_utf8.append(suf_chunks[k]);
+
+                if ((pre_utf8.empty() && suf_utf8.empty()) || lo >= hi) continue;
+
+                Term* mid_re = (hi - lo == 1)
+                    ? rparts[lo]
+                    : state_.th().term(smtlib::RE_CONCAT,
+                                       std::span<Term* const>(rparts.data() + lo, hi - lo));
+                Term* x_term = cm.mem->str_term->flat_term();
+                Term* key[2] = {x_term, mid_re};
+                Term* sk_mid = state_.get_or_create_skolem("re_ps_mid", key, state_.string_sort());
+                state_.register_skolem_parent(sk_mid, rep);
+
+                std::vector<Term*> cat_parts;
+                if (!pre_utf8.empty()) cat_parts.push_back(state_.mk_string_const_utf8(pre_utf8));
+                cat_parts.push_back(sk_mid);
+                if (!suf_utf8.empty()) cat_parts.push_back(state_.mk_string_const_utf8(suf_utf8));
+
+                std::vector<Literal> exp = {cm.mem->lit};
+                exp.insert(exp.end(), cm.re_exp.begin(), cm.re_exp.end());
+                Term* eq_t = state_.th().mk_eq(x_term, state_.mk_concat(cat_parts));
+                Term* mid_in = state_.mk_in_re(sk_mid, mid_re);
+                if (state_.emit_lemma(exp, state_.th().mk_and(eq_t, mid_in), /*is_split=*/false)) {
+                    state_.mark_reduced_sat(cm.mem->term);
+                    if (state_.has_conflict()) return state_.take_conflict();
+                    return nullptr;
+                }
+            }
         }
 
         // 6. Ostrich RegexLengthAbs (narrow-range conflict + general semilinear LIA lemmas).

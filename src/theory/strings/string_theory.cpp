@@ -84,8 +84,45 @@ Literal StringTheory::select_polarity(Literal lit) {
                 if (StringState::is_empty_string_const(lf) || StringState::is_empty_string_const(rf)) {
                     return a->get_pos_lit();
                 }
+                auto is_concat_cc = [](CCTerm* ct) noexcept {
+                    return ct->is_app() && !ct->as_app()->func()->is_uninterpreted() &&
+                           ct->as_app()->func()->name() == smtlib::STR_CONCAT;
+                };
+                auto has_const_in_concat = [&](auto&& self, CCTerm* ct, int depth) noexcept -> bool {
+                    if (!ct || depth > 4 || !is_concat_cc(ct)) return false;
+                    for (CCTerm* arg : ct->as_app()->args()) {
+                        if (!arg) continue;
+                        if (StringState::is_string_const(arg->flat_term())) return true;
+                        if (self(self, arg, depth + 1)) return true;
+                    }
+                    return false;
+                };
+                auto has_skolem_prefix = [&](CCTerm* ct, std::string_view pfx) noexcept {
+                    if (!is_concat_cc(ct)) return false;
+                    for (CCTerm* arg : ct->as_app()->args()) {
+                        if (arg && arg->flat_term() && arg->flat_term()->is_application()) {
+                            if (arg->flat_term()->as_app()->function()->name().starts_with(pfx)) return true;
+                        }
+                    }
+                    return false;
+                };
                 if (!StringState::is_string_const(lf) && !StringState::is_string_const(rf)) {
-                    return a->get_pos_lit();
+                    const bool const_cat = has_const_in_concat(has_const_in_concat, l, 0) ||
+                                           has_const_in_concat(has_const_in_concat, r, 0);
+                    const bool is_csplit = has_skolem_prefix(l, "@str_sk_csplit") ||
+                                           has_skolem_prefix(r, "@str_sk_csplit");
+                    const bool is_vsplit = has_skolem_prefix(l, "@str_sk_vsplit") ||
+                                           has_skolem_prefix(r, "@str_sk_vsplit");
+                    const bool is_rp_cat = has_skolem_prefix(l, "@str_sk_rp") ||
+                                           has_skolem_prefix(r, "@str_sk_rp");
+                    const bool is_rpa = has_skolem_prefix(l, "@str_sk_rpa") ||
+                                        has_skolem_prefix(r, "@str_sk_rpa") ||
+                                        has_skolem_prefix(l, "@str_sk_rprea") ||
+                                        has_skolem_prefix(r, "@str_sk_rprea");
+                    const bool respect_phase = const_cat || is_csplit || is_vsplit || is_rp_cat;
+                    if (!respect_phase || (!a->has_saved_phase && !is_csplit && !is_rpa)) {
+                        return a->get_pos_lit();
+                    }
                 }
             } else if (ls->is_int_sort()) {
                 auto is_len_cc = [](CCTerm* ct) noexcept {
@@ -107,6 +144,18 @@ Literal StringTheory::select_polarity(Literal lit) {
                 bc->bound().real().is_zero() && bc->bound().eps() == 0) {
                 // BoundConstraint represents (str.len s) <= 0 => prefer pos (`s = ""`)!
                 return a->get_pos_lit();
+            }
+        }
+    } else if (a->kind() == AtomKind::NamedAtom && !a->has_saved_phase) {
+        Term* t = static_cast<NamedAtom*>(a)->smt_term();
+        if (t && t->is_application()) {
+            auto* app = t->as_app();
+            if (!app->function()->is_uninterpreted() &&
+                app->function()->name() == smtlib::STR_CONTAINS &&
+                app->num_params() == 2) {
+                // Prefer the terminating no-op base case (~contains) on first try
+                // (prevents infinite recursive unfolding of str.replace_all / str.replace).
+                return a->get_neg_lit();
             }
         }
     }

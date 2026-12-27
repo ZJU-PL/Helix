@@ -1029,18 +1029,21 @@ Clause* CoreSolver::process_normal_forms_pair(NormalForm& nfi, NormalForm& nfj,
             }
 
             // v != "" is provable: first (or last if is_rev) character of v MUST match c!
-            // 1. If LinAr bounds already prove len(v) >= |c|, consume all of `c` in one step.
+            // 1. If LinAr bounds prove len(v) >= k (k >= 2), consume min(k, |c|) chars in one step!
             // 2. cvc5 STRINGS_SSPLIT_CST_PROP: if `v` is immediately followed by a constant
             //    `c_next` in its normal form, jump past ALL leading (or trailing) characters of
             //    `c` that cannot overlap `c_next` in a single step!
             UString uc = from_utf8(c->as_const()->raw_string());
             assert(!uc.empty());
             LenBounds bv = cv ? state_.get_len_bounds(cv) : LenBounds{};
-            bool consume_full = uc.size() >= 2 && bv.has_lb &&
-                                bv.lb >= BigInt(static_cast<int64_t>(uc.size()));
+            size_t lb_jump = 1;
+            if (uc.size() >= 2 && bv.has_lb && bv.lb >= BigInt(2)) {
+                lb_jump = bv.lb >= BigInt(static_cast<int64_t>(uc.size()))
+                              ? uc.size()
+                              : static_cast<size_t>(bv.lb.to_u64());
+            }
             size_t overlap_jump = 1;
-            bool used_overlap_prop = false;
-            if (!consume_full && uc.size() >= 2) {
+            if (lb_jump < uc.size() && uc.size() >= 2) {
                 const NormalForm& nfv = x_const ? nfj : nfi;
                 const size_t len_v = x_const ? len_j : len_i;
                 if (index + 1 < len_v && StringState::is_string_const(nfv.components[index + 1])) {
@@ -1064,32 +1067,40 @@ Clause* CoreSolver::process_normal_forms_pair(NormalForm& nfi, NormalForm& nfj,
                         }
                         if (pos > 1) {
                             overlap_jump = pos;
-                            used_overlap_prop = true;
                         }
                     }
                 }
             }
+            const bool used_lb_prop = (lb_jump > 1 && lb_jump >= overlap_jump);
+            const bool used_overlap_prop = (!used_lb_prop && overlap_jump > 1);
+            const size_t jump = used_lb_prop ? lb_jump : overlap_jump;
 
-            Term* ch_t = consume_full
+            Term* ch_t = (jump == uc.size())
                 ? c
                 : state_.mk_string_const_utf8(
-                      (is_rev ? uc.suffix(overlap_jump) : uc.prefix(overlap_jump)).to_utf8());
+                      (is_rev ? uc.suffix(jump) : uc.prefix(jump)).to_utf8());
             Term* key_args[2] = {v, ch_t};
             Term* sk = state_.get_or_create_skolem(
                 is_rev ? "csplit_r" : "csplit_f", key_args, state_.string_sort());
             Term* rhs = is_rev ? state_.mk_concat(sk, ch_t) : state_.mk_concat(ch_t, sk);
 
             SplitCandidate cand;
-            cand.kind = SplitKind::CONST_SPLIT;
+            cand.kind = (used_lb_prop || used_overlap_prop) ? SplitKind::CONST_PROP
+                                                            : SplitKind::CONST_SPLIT;
             cand.index = static_cast<uint32_t>(index);
             cand.depth = cv ? state_.skolem_depth(cv) : 0u;
             cand.is_rev = is_rev;
             int exp_idx_i = static_cast<int>(index) + ((used_overlap_prop && !x_const) ? 1 : 0);
             int exp_idx_j = static_cast<int>(index) + ((used_overlap_prop && x_const) ? 1 : 0);
             collect_prefix_exp(exp_idx_i, exp_idx_j, cand.exp);
-            if (consume_full) append_unique_lits(cand.exp, bv.lb_reasons);
+            if (used_lb_prop) append_unique_lits(cand.exp, bv.lb_reasons);
             else append_unique_lits(cand.exp, ne_exp);
-            cand.concl = state_.th().mk_eq(v, rhs);
+            Term* len_link = state_.th().mk_eq(
+                state_.mk_len(v),
+                state_.mk_int_add(std::array<Term*, 2>{
+                    state_.mk_int(static_cast<int64_t>(jump)),
+                    state_.mk_len(sk)}));
+            cand.concl = state_.th().mk_and(state_.th().mk_eq(v, rhs), len_link);
             cand.skolem = sk;
             cand.parent1 = cv ? cv->rep() : nullptr;
             cand.counts_as_split = true;
@@ -1473,16 +1484,15 @@ Clause* CoreSolver::check_normal_forms_eq_prop() {
 Clause* CoreSolver::check_normal_forms_eq() {
     if (pending_splits_.empty()) return nullptr;
 
-    // Pick highest-priority candidate:
-    //   1. Non-Skolem splits (LEN_SPLIT / EMP_SPLIT) before Skolem-introducing splits,
-    //   2. Among Skolem splits, smallest Skolem depth (breadth-first fairness across equations),
-    //   3. Smaller SplitKind, then larger index.
+    // Pick highest-priority candidate (matching cvc5 InferenceId order):
+    //   1. Smaller SplitKind: CONST_PROP < VAR_PROP < LEN_SPLIT < EMP_SPLIT < CONST_SPLIT < VAR_SPLIT
+    //   2. For VAR_SPLIT (potentially non-terminating Nielsen splits), smallest Skolem depth
+    //      first (breadth-first fairness across equations).
+    //   3. For CONST_SPLIT / other kinds, larger index first so a constant match finishes
+    //      peeling in depth-first order instead of interleaving multiple variables lockstep!
     auto is_better = [](const SplitCandidate& a, const SplitCandidate& b) noexcept {
-        const bool a_sk = static_cast<uint8_t>(a.kind) >= static_cast<uint8_t>(SplitKind::CONST_SPLIT);
-        const bool b_sk = static_cast<uint8_t>(b.kind) >= static_cast<uint8_t>(SplitKind::CONST_SPLIT);
-        if (a_sk != b_sk) return !a_sk;
-        if (a_sk && a.depth != b.depth) return a.depth < b.depth;
         if (a.kind != b.kind) return static_cast<uint8_t>(a.kind) < static_cast<uint8_t>(b.kind);
+        if (a.kind == SplitKind::VAR_SPLIT && a.depth != b.depth) return a.depth < b.depth;
         return a.index > b.index;
     };
     size_t best = 0;

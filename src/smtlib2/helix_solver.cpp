@@ -506,7 +506,9 @@ void HelixSolver::replay_bv_deferred_to_clausifier() {
     std::vector<size_t> saved_marks = assertion_marks_;
     std::vector<std::pair<std::string, Term*>> saved_named = named_assertions_;
     // Reset engine/clausifier cleanly without touching Theory declarations or assertion stacks
+    const bool prev_tab = engine_ ? engine_->theory_aware_branching() : options_.theory_aware_branching();
     init_engine();
+    if (prev_tab) engine_->set_theory_aware_branching(true);
     size_t pos = 0;
     size_t named_pos = 0;
     for (size_t lvl = 0; lvl <= saved_marks.size(); ++lvl) {

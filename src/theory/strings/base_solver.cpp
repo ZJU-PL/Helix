@@ -1,8 +1,10 @@
 #include "theory/strings/base_solver.hpp"
 
 #include "logic/smtlib_constants.hpp"
+#include "theory/strings/string_rewriter.hpp"
 #include "theory/strings/unicode_string.hpp"
 
+#include <array>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -11,9 +13,39 @@ namespace helix::strings {
 BaseSolver::BaseSolver(StringState& state) : state_(state) {}
 
 Clause* BaseSolver::check_const_conflict_fast() {
+    const auto& consts = state_.const_string_terms();
+    const size_t n = consts.size();
+    if (n <= 1) return nullptr;
+
+    // Fast zero-allocation path for the common case (<= 32 distinct string constants).
+    if (n <= 32) {
+        std::array<std::pair<CCTerm*, CCTerm*>, 32> seen;
+        size_t m = 0;
+        for (CCTerm* ct : consts) {
+            if (!ct) continue;
+            CCTerm* rep = ct->rep();
+            bool found = false;
+            for (size_t i = 0; i < m; ++i) {
+                if (seen[i].first == rep) {
+                    if (seen[i].second->flat_term()->as_const()->raw_string() !=
+                        ct->flat_term()->as_const()->raw_string()) {
+                        std::vector<Literal> exp;
+                        state_.explain_eq(seen[i].second, ct, exp);
+                        return state_.emit_conflict(exp);
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) seen[m++] = {rep, ct};
+        }
+        return nullptr;
+    }
+
     std::unordered_map<CCTerm*, CCTerm*> rep_to_const;
-    for (CCTerm* ct : state_.string_terms()) {
-        if (!ct || !StringState::is_string_const(ct->flat_term())) continue;
+    rep_to_const.reserve(n);
+    for (CCTerm* ct : consts) {
+        if (!ct) continue;
         CCTerm* rep = ct->rep();
         auto it = rep_to_const.find(rep);
         if (it == rep_to_const.end()) {
@@ -94,6 +126,49 @@ Clause* BaseSolver::flush_pending_length_axioms() {
             if (state_.has_conflict()) {
                 requeue_from(i + 1);
                 return state_.take_conflict();
+            }
+            // Eager zero-Skolem pure-LIA length bounds for constant-arg str.at / str.substr:
+            //   len(t) <= n  /\  (len(t) > 0 => i + len(t) <= len(s))
+            // Enables level-0 length propagation (e.g. from str.to_int(substr(x, 8, 2)) >= 10
+            // => len(substr) >= 2 => len(x) >= 10) BEFORE any Nielsen splitting!
+            if (t->is_application() && t->as_app()->function()->is_intern()) {
+                auto* app = t->as_app();
+                std::string_view fn = app->function()->name();
+                Term* base_s = nullptr;
+                BigInt idx_v, len_v;
+                bool emit_sub_bounds = false;
+                if (fn == smtlib::STR_AT && app->num_params() == 2) {
+                    if (StringRewriter::extract_int_const(app->param(1), idx_v) && !idx_v.is_negative()) {
+                        base_s = app->param(0);
+                        len_v = BigInt(1);
+                        emit_sub_bounds = true;
+                    }
+                } else if (fn == smtlib::STR_SUBSTR && app->num_params() == 3) {
+                    if (StringRewriter::extract_int_const(app->param(1), idx_v) && !idx_v.is_negative() &&
+                        StringRewriter::extract_int_const(app->param(2), len_v) && len_v > BigInt(0)) {
+                        base_s = app->param(0);
+                        emit_sub_bounds = true;
+                    }
+                }
+                if (emit_sub_bounds && base_s) {
+                    Term* ub = state_.mk_int_le(len_t, state_.mk_int(len_v));
+                    Term* end_pos = idx_v.is_zero()
+                        ? len_t
+                        : state_.mk_int_add(state_.mk_int(idx_v), len_t);
+                    Term* pos_imp = state_.th().mk_implies(
+                        state_.mk_int_gt(len_t, zero),
+                        state_.mk_int_le(end_pos, state_.mk_len(base_s)));
+                    state_.emit_global_lemma(ub);
+                    if (state_.has_conflict()) {
+                        requeue_from(i + 1);
+                        return state_.take_conflict();
+                    }
+                    state_.emit_global_lemma(pos_imp);
+                    if (state_.has_conflict()) {
+                        requeue_from(i + 1);
+                        return state_.take_conflict();
+                    }
+                }
             }
         }
     }
@@ -207,6 +282,22 @@ Clause* BaseSolver::check_init() {
                     state_.emit_lemma(cexp, state_.th().mk_not(
                         state_.th().mk_eq(info->length_arg->flat_term(), emp)));
                     if (state_.has_conflict()) return state_.take_conflict();
+                    // Also propagate `m != ""` for any level-0 equal member `m` in `app->rep()`
+                    // that already has a `(= m "")` atom (prevents empty-first decisions on
+                    // provably non-empty aliases like `x143 = x287 = x334 ++ ";"`).
+                    for (CCTerm* m : app->rep()->members) {
+                        if (!m || m == info->length_arg || !m->flat_term() ||
+                            StringState::is_string_const(m->flat_term())) continue;
+                        if (emp_cc && state_.are_disequal(m, emp_cc)) continue;
+                        Term* eq_m_emp = state_.th().mk_eq(m->flat_term(), emp);
+                        Literal lit = state_.clausifier().find_literal(eq_m_emp);
+                        if (lit.is_null() || state_.engine().is_false(lit)) continue;
+                        std::vector<Literal> mexp = cexp;
+                        if (m != info->length_arg) state_.explain_eq(m, info->length_arg, mexp);
+                        if (!all_level_0(mexp)) continue;
+                        state_.emit_lemma(mexp, state_.th().mk_not(eq_m_emp));
+                        if (state_.has_conflict()) return state_.take_conflict();
+                    }
                 }
             }
         }
@@ -223,6 +314,14 @@ Clause* BaseSolver::check_const_eqc() {
         changed = false;
         for (CCAppTerm* app : state_.concat_terms()) {
             bool all_const = true;
+            for (CCTerm* a : app->args()) {
+                if (!state_.get_const_eqc(a)) {
+                    all_const = false;
+                    break;
+                }
+            }
+            if (!all_const) continue;
+
             std::string merged_utf8;
             std::vector<Literal> exp;
             for (CCTerm* a : app->args()) {

@@ -15,11 +15,17 @@ namespace helix {
 
 struct PortfolioStage {
     double timeout_fraction = 0.0; // 0.0 => consume all remaining budget
+    uint64_t max_timeout_ms = 0;   // 0 => no cap; else min(frac * total, max_timeout_ms)
     std::vector<std::pair<std::string, std::string>> options;
     std::string label;
 
     PortfolioStage& set(std::string opt, std::string val = "true") {
         options.emplace_back(std::move(opt), std::move(val));
+        return *this;
+    }
+
+    PortfolioStage& cap_ms(uint64_t ms) {
+        max_timeout_ms = ms;
         return *this;
     }
 
@@ -29,8 +35,8 @@ struct PortfolioStage {
 struct PortfolioStrategy {
     std::vector<PortfolioStage> stages;
 
-    PortfolioStage& add(double frac = 0.0, std::string label = "") {
-        stages.push_back(PortfolioStage{frac, {}, std::move(label)});
+    PortfolioStage& add(double frac = 0.0, std::string label = "", uint64_t max_ms = 0) {
+        stages.push_back(PortfolioStage{frac, max_ms, {}, std::move(label)});
         return stages.back();
     }
 };
