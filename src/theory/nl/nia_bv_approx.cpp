@@ -1,4 +1,4 @@
-#include "theory/linar/nia_bv_approx.hpp"
+#include "theory/nl/nia_bv_approx.hpp"
 
 #include "logic/bigint.hpp"
 #include "logic/logics.hpp"

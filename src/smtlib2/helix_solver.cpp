@@ -1775,14 +1775,23 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             return LBool::SAT;
         }
         if (mr == mcsat::BridgeResult::UNKNOWN) {
-            last_result_ = LBool::UNKNOWN;
-            reason_unknown_ = timeout_.is_cancelled() ? ReasonUnknown::CANCELLED
-                              : (timeout_.is_termination_requested() ? ReasonUnknown::TIMEOUT
-                                 : (options_.resource_limit() > 0 ? ReasonUnknown::RESOURCE_OUT
-                                                                  : ReasonUnknown::INCOMPLETE));
-            return LBool::UNKNOWN;
+            // In auto mode, if MCSAT aborted due to CAD projection complexity (not timeout/cancel/rlimit),
+            // fall through to the CDCL(T) nonlinear solver (which combines Simplex, Groebner, ICP, and GCD).
+            if (options_.mcsat_mode() == "auto" &&
+                !timeout_.is_cancelled() && !timeout_.is_termination_requested() &&
+                options_.resource_limit() == 0) {
+                mcsat_bridge_->reset();
+            } else {
+                last_result_ = LBool::UNKNOWN;
+                reason_unknown_ = timeout_.is_cancelled() ? ReasonUnknown::CANCELLED
+                                  : (timeout_.is_termination_requested() ? ReasonUnknown::TIMEOUT
+                                     : (options_.resource_limit() > 0 ? ReasonUnknown::RESOURCE_OUT
+                                                                      : ReasonUnknown::INCOMPLETE));
+                return LBool::UNKNOWN;
+            }
+        } else {
+            mcsat_bridge_->reset();
         }
-        mcsat_bridge_->reset();
     }
 #endif
 

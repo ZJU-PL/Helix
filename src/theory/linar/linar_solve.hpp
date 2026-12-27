@@ -7,7 +7,7 @@
 #include "theory/linar/diophantine_systems.hpp"
 #include "theory/linar/integrality_constraints.hpp"
 #include "theory/linar/lin_var.hpp"
-#include "theory/linar/nonlinear_solve.hpp"
+#include "theory/nl/nonlinear_solve.hpp"
 #include "theory/linar/offset_equalities.hpp"
 
 #include <algorithm>
@@ -244,6 +244,11 @@ public:
     // Exact Phase II Simplex maximization of `obj_var` over the current feasible tableau.
     // Preserves all active bounds and tableau feasibility invariant (lower <= value <= upper).
     OptResult optimize_var_max(LinVar* obj_var);
+    // Attempts to shift a single non-basic variable so that `target` takes exact value `desired_val`,
+    // while strictly preserving all Simplex bounds, integrality, active disequalities, Nelson-Oppen
+    // shared terms, and all variables in `protected_vars` (except `target` itself).
+    bool try_patch_var_value(LinVar* target, const Rational& desired_val,
+                             const std::unordered_set<uint32_t>& protected_vars);
     const std::vector<LinVar*>& vars() const noexcept { return vars_; }
 
     // ITheory interface

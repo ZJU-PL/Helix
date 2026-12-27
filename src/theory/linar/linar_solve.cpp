@@ -589,6 +589,146 @@ void LinArSolve::update_nonbasic_value(LinVar* v, const ExactInfinitesimalNumber
     model_delta_valid_ = false;
 }
 
+bool LinArSolve::try_patch_var_value(LinVar* target, const Rational& desired_val,
+                                     const std::unordered_set<uint32_t>& protected_vars) {
+    if (!target || !target->value.eps().is_zero()) return false;
+    if (target->is_int && !desired_val.is_integral()) return false;
+
+    Rational diff = desired_val.sub(target->value.real());
+    if (diff.is_zero()) return true;
+
+    const Logics& lg = engine_.smt_theory().logic();
+    const bool need_strict_no =
+        lg.is_uf() || lg.is_array() || lg.is_datatype() || lg.is_string() ||
+        lg.is_bit_vector() || lg.is_quantified() || lg.is_floating_point() || lg.is_finite_field();
+
+    auto try_shift_nonbasic = [&](LinVar* nb, const Rational& delta) -> bool {
+        if (!nb || nb->is_basic || delta.is_zero()) return false;
+        if (nb != target && protected_vars.count(nb->id)) return false;
+
+        ExactInfinitesimalNumber d_inf(delta);
+        ExactInfinitesimalNumber nb_new = nb->value.add(d_inf);
+        if (nb->is_int && (!nb_new.eps().is_zero() || !nb_new.real().is_integral())) return false;
+        if (nb->lower.is_finite() && nb_new.compare_to(nb->lower) < 0) return false;
+        if (nb->upper.is_finite() && nb_new.compare_to(nb->upper) > 0) return false;
+
+        for (const auto& ce : nb->col_rows) {
+            const TableauRow& row = rows_[ce.row_idx];
+            const LinVar* bv = vars_[row.basic_var];
+            if (bv != target && protected_vars.count(bv->id)) return false;
+
+            ExactInfinitesimalNumber bv_new = bv->value;
+            bv_new.add_mul(row.coeff[ce.pos], d_inf);
+            if (bv->is_int && (!bv_new.eps().is_zero() || !bv_new.real().is_integral())) return false;
+            if (bv->lower.is_finite() && bv_new.compare_to(bv->lower) < 0) return false;
+            if (bv->upper.is_finite() && bv_new.compare_to(bv->upper) > 0) return false;
+        }
+
+        // Verify no active disequality is violated by shifting `nb` and its dependent basic rows.
+        for (Literal dlit : active_diseqs_) {
+            const auto* eq = static_cast<const LAEquality*>(dlit.get_atom());
+            const LinVar* dv = eq->var();
+            if (dv == nb) {
+                if (nb_new.eps().is_zero() && nb_new.real() == eq->value()) return false;
+            } else if (dv->is_basic && dv->basic_row >= 0) {
+                const TableauRow& drow = rows_[static_cast<size_t>(dv->basic_row)];
+                if (const Rational* cp = drow.find_ptr(nb->id)) {
+                    ExactInfinitesimalNumber dv_new = dv->value;
+                    dv_new.add_mul(*cp, d_inf);
+                    if (dv_new.eps().is_zero() && dv_new.real() == eq->value()) return false;
+                }
+            }
+        }
+
+        // Verify CClosure / Nelson-Oppen agreement and disequalities on shared entries.
+        if (cc_ && !shared_entries_.empty()) {
+            if (shared_entries_.size() > 512) {
+                if (nb->cc_term != nullptr) return false;
+                for (const auto& ce : nb->col_rows) {
+                    if (vars_[rows_[ce.row_idx].basic_var]->cc_term != nullptr) return false;
+                }
+            } else {
+                const size_t ns = shared_entries_.size();
+                std::vector<ExactInfinitesimalNumber> new_vals(ns);
+                std::vector<uint8_t> changed(ns, 0);
+                bool any_changed = false;
+                for (size_t i = 0; i < ns; ++i) {
+                    const SharedEntry& se = shared_entries_[i];
+                    ExactInfinitesimalNumber v(se.offset, Rational::zero());
+                    if (se.var == nullptr) {
+                        new_vals[i] = v;
+                        continue;
+                    }
+                    if (se.var == nb) {
+                        new_vals[i] = nb_new.add(v);
+                        changed[i] = 1;
+                        any_changed = true;
+                    } else if (se.var->is_basic && se.var->basic_row >= 0) {
+                        const TableauRow& srow = rows_[static_cast<size_t>(se.var->basic_row)];
+                        if (const Rational* cp = srow.find_ptr(nb->id)) {
+                            ExactInfinitesimalNumber sv = se.var->value;
+                            sv.add_mul(*cp, d_inf);
+                            new_vals[i] = sv.add(v);
+                            changed[i] = 1;
+                            any_changed = true;
+                        } else {
+                            new_vals[i] = se.var->value.add(v);
+                        }
+                    } else {
+                        new_vals[i] = se.var->value.add(v);
+                    }
+                    if (changed[i] && !new_vals[i].eps().is_zero()) return false;
+                }
+                if (any_changed) {
+                    for (size_t i = 0; i < ns; ++i) {
+                        if (!changed[i]) continue;
+                        const SharedEntry& se = shared_entries_[i];
+                        const bool se_int = se.cc_term->sort()->is_int_sort();
+                        CCTerm* se_rep = se.cc_term->rep();
+                        for (size_t j = 0; j < ns; ++j) {
+                            if (i == j) continue;
+                            const SharedEntry& oe = shared_entries_[j];
+                            if (oe.cc_term->sort()->is_int_sort() != se_int) continue;
+                            const bool same_rep = (se_rep == oe.cc_term->rep());
+                            const bool exact_eq = (new_vals[i].compare_to(new_vals[j]) == 0);
+                            const bool real_coll = !oe.var ? exact_eq
+                                                           : (new_vals[i].real() == new_vals[j].real());
+                            if (same_rep) {
+                                if (!exact_eq) return false;
+                            } else if (exact_eq || (!new_vals[j].eps().is_zero() && real_coll)) {
+                                if (need_strict_no || cc_->are_disequal(se.cc_term, oe.cc_term)) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        update_nonbasic_value(nb, nb_new);
+        return true;
+    };
+
+    if (!target->is_basic) {
+        return try_shift_nonbasic(target, diff);
+    }
+
+    if (target->basic_row < 0) return false;
+    const TableauRow& row = rows_[static_cast<size_t>(target->basic_row)];
+    if (row.size() > 32) return false;
+    for (size_t k = 0; k < row.size(); ++k) {
+        LinVar* nb = vars_[row.idx[k]];
+        const Rational& a = row.coeff[k];
+        if (a.is_zero()) continue;
+        Rational delta = diff.div(a);
+        if (try_shift_nonbasic(nb, delta)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void LinArSolve::pivot(uint32_t row_idx, uint32_t entering_id, size_t epos) {
     ++num_pivots_;
     TableauRow& row = rows_[row_idx];

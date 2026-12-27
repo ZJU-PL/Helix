@@ -135,11 +135,20 @@ public:
     virtual const Evaluator* evaluator() const noexcept { return nullptr; }
 
     virtual void bump_variable(VariableId x, uint32_t n = 1) = 0;
+    virtual double variable_activity(VariableId x) const noexcept {
+        (void)x;
+        return 0.0;
+    }
+    virtual void set_variable_activity(VariableId x, double act) {
+        (void)x;
+        (void)act;
+    }
     virtual void request_top_decision(VariableId x) = 0;
     virtual void hint_next_decision(VariableId x) = 0;
     virtual void hint_value(VariableId x, const McsatValue& val) = 0;
     virtual void request_restart() = 0;
     virtual void request_gc() = 0;
+    virtual bool is_termination_requested() const noexcept { return false; }
     virtual bool type_is_equality_sensitive(McsatSortId sort_id) {
         (void)sort_id;
         return true;

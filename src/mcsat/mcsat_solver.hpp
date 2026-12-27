@@ -83,6 +83,7 @@ public:
     uint64_t num_l2o_runs() const noexcept { return l2o_.num_runs(); }
     uint64_t num_l2o_solutions() const noexcept { return l2o_.num_solutions(); }
     uint64_t num_fm_resolutions() const noexcept { return na_plugin_ ? na_plugin_->num_fm_resolutions() : 0ULL; }
+    uint64_t num_icp_contractions() const noexcept { return na_plugin_ ? na_plugin_->num_icp_contractions() : 0ULL; }
     uint64_t num_gc_runs() const noexcept { return stats_.gc_runs; }
     uint64_t num_gc_vars_reclaimed() const noexcept { return stats_.gc_vars_reclaimed; }
     uint64_t num_ext_skipped() const noexcept { return uf_plugin_ ? uf_plugin_->num_ext_skipped() : 0ULL; }

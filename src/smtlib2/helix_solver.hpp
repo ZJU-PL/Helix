@@ -16,7 +16,7 @@
 #include "exists_forall/qsat_solver.hpp"
 #include "theory/user_propagator.hpp"
 #include "theory/linar/linar_solve.hpp"
-#include "theory/linar/nia_bv_approx.hpp"
+#include "theory/nl/nia_bv_approx.hpp"
 #include "theory/quant/quantifier_theory.hpp"
 #include "theory/strings/string_theory.hpp"
 #ifdef HELIX_HAS_LIBPOLY

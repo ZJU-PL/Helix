@@ -75,8 +75,10 @@ add_library(helix_core STATIC
     theory/linar/offset_equalities.cpp
     theory/linar/diophantine_systems.cpp
     theory/linar/linar_solve.cpp
-    theory/linar/nonlinear_solve.cpp
-    theory/linar/nia_bv_approx.cpp
+    # theory/nl
+    theory/nl/nl_icp.cpp
+    theory/nl/nonlinear_solve.cpp
+    theory/nl/nia_bv_approx.cpp
     # theory/difflogic
     theory/difflogic/diff_logic_theory.cpp
     # theory/quant

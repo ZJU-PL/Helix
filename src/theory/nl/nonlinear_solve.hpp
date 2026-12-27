@@ -77,8 +77,10 @@ private:
     bool refine_product(const Product& p, int& budget, Clause*& out_conflict);
     bool refine_divmod(const DivMod& dm, int& budget, Clause*& out_conflict);
     bool refine_divide(const Divide& dv, int& budget, Clause*& out_conflict);
+    bool try_patch_monomials();
     bool check_common_factors(int& budget, Clause*& out_conflict);
     bool run_icp(int& budget, Clause*& out_conflict);
+    bool run_candidate_icp(int& budget, Clause*& out_conflict);
     bool check_modular_unsat(int& budget, Clause*& out_conflict);
     bool check_hyperbolic_factoring(int& budget, Clause*& out_conflict);
     bool check_univariate_sturm(int& budget, Clause*& out_conflict);

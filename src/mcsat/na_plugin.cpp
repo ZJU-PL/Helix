@@ -1,4 +1,5 @@
 #include "mcsat/na_plugin.hpp"
+#include "theory/nl/nl_icp.hpp"
 
 #include <poly/upolynomial.h>
 
@@ -45,6 +46,11 @@ int lp_poly_qsort_cmp(const void* a, const void* b) {
 
 class ProjectionMap {
 public:
+    static constexpr size_t kMaxProjPolys = 256;
+    static constexpr size_t kMaxProjFactorDeg = 12;
+    static constexpr size_t kMaxProjPscDeg = 10;
+    static constexpr size_t kMaxProjPscDegProd = 36;
+
     ProjectionMap(McsatTermTable& terms,
                   const lp_polynomial_context_t* lp_ctx,
                   const lp_variable_order_t* lp_var_order,
@@ -52,7 +58,8 @@ public:
                   const std::vector<TermId>& lp_to_term,
                   bool use_mgcd,
                   bool use_nlsat,
-                  bool use_root_constraints)
+                  bool use_root_constraints,
+                  const PluginContext* plugin_ctx = nullptr)
         : terms_(terms),
           lp_ctx_(lp_ctx),
           lp_var_order_(lp_var_order),
@@ -60,14 +67,31 @@ public:
           lp_to_term_(lp_to_term),
           use_mgcd_(use_mgcd),
           use_nlsat_(use_nlsat),
-          use_root_constraints_(use_root_constraints) {}
+          use_root_constraints_(use_root_constraints),
+          plugin_ctx_(plugin_ctx) {}
 
     ~ProjectionMap() = default;
 
     ProjectionMap(const ProjectionMap&) = delete;
     ProjectionMap& operator=(const ProjectionMap&) = delete;
 
+    bool aborted() const noexcept { return aborted_; }
+
+    bool check_abort() noexcept {
+        if (aborted_) return true;
+        if (plugin_ctx_ && plugin_ctx_->is_termination_requested()) {
+            aborted_ = true;
+            return true;
+        }
+        if (all_polys_.ptr()->size > kMaxProjPolys) {
+            aborted_ = true;
+            return true;
+        }
+        return false;
+    }
+
     void add(const lp_polynomial_t* p) {
+        if (check_abort()) return;
         if (!p || lp_polynomial_is_constant(p) || lp_polynomial_hash_set_contains(all_polys_.ptr(), p)) {
             return;
         }
@@ -75,12 +99,18 @@ public:
         const lp_variable_t x = lp_polynomial_top_variable(p);
         LpPolyPtr p_r(lp_polynomial_new(lp_ctx_));
         reduce(x, p, p_r.get());
+        if (aborted_) return;
 
         if (lp_polynomial_is_constant(p_r.get()) ||
             lp_polynomial_hash_set_contains(all_polys_.ptr(), p_r.get())) {
             return;
         }
         if (lp_polynomial_top_variable(p_r.get()) != x) {
+            return;
+        }
+        // Guard against multivariate square-free factorization blowup inside LibPoly.
+        if (!lp_polynomial_is_univariate(p_r.get()) && is_poly_too_complex(p_r.get())) {
+            aborted_ = true;
             return;
         }
 
@@ -121,7 +151,8 @@ public:
         std::free(mults);
     }
 
-    void project(std::vector<TermId>& out) {
+    bool project(std::vector<TermId>& out) {
+        if (check_abort()) return false;
         LpPolyPtr p_r(lp_polynomial_new(lp_ctx_));
         LpPolyPtr q_r(lp_polynomial_new(lp_ctx_));
         LpPolyPtr p_r_d(lp_polynomial_new(lp_ctx_));
@@ -131,7 +162,7 @@ public:
         lp_variable_list_order(all_vars_.ptr(), lp_var_order_);
         lp_variable_list_order(unprojected_vars_.ptr(), lp_var_order_);
 
-        while (true) {
+        while (!check_abort()) {
             lp_variable_t x = pop_top_unprojected_var();
             if (x == lp_variable_null) break;
 
@@ -144,16 +175,19 @@ public:
 
             if (!is_top) {
                 construct_cell(x, x_set, out, cell_a_p, cell_b_p);
+                if (aborted_) return false;
                 if (cell_a_p != nullptr) reduce(x, cell_a_p, cell_a_r.get());
                 if (cell_b_p != nullptr) reduce(x, cell_b_p, cell_b_r.get());
+                if (aborted_) return false;
             }
 
             const size_t x_sz = x_set->size;
-            for (size_t i = 0; i < x_sz; ++i) {
+            for (size_t i = 0; i < x_sz && !check_abort(); ++i) {
                 const lp_polynomial_t* p = x_set->data[i];
                 assert(lp_polynomial_top_variable(p) == x);
 
                 reduce(x, p, p_r.get());
+                if (aborted_) return false;
                 const size_t p_r_deg =
                     (lp_polynomial_top_variable(p_r.get()) == x) ? lp_polynomial_degree(p_r.get()) : 0;
                 const bool p_r_univ = lp_polynomial_is_univariate(p_r.get()) != 0;
@@ -162,6 +196,7 @@ public:
                     lp_polynomial_derivative(p_r_d.get(), p_r.get());
                     lp_polynomial_pp(p_r_d.get(), p_r_d.get());
                     add_pair_projection(x, p_r.get(), p_r_d.get());
+                    if (aborted_) return false;
                 }
 
                 if (p_r_deg > 0) {
@@ -173,6 +208,7 @@ public:
                                                      : 0;
                             if (a_deg > 0 && (!p_r_univ || !lp_polynomial_is_univariate(cell_a_r.get()))) {
                                 add_pair_projection(x, p_r.get(), cell_a_r.get());
+                                if (aborted_) return false;
                             }
                         }
                         if (cell_b_p != nullptr && p != cell_b_p) {
@@ -181,11 +217,12 @@ public:
                                                      : 0;
                             if (b_deg > 0 && (!p_r_univ || !lp_polynomial_is_univariate(cell_b_r.get()))) {
                                 add_pair_projection(x, p_r.get(), cell_b_r.get());
+                                if (aborted_) return false;
                             }
                         }
                     } else {
                         // Top conflict level (or full NLSAT mode): project all pairs.
-                        for (size_t j = i + 1; j < x_sz; ++j) {
+                        for (size_t j = i + 1; j < x_sz && !check_abort(); ++j) {
                             const lp_polynomial_t* q = x_set->data[j];
                             lp_polynomial_reductum_m(q_r.get(), q, lp_assignment_);
                             const size_t q_r_deg = (lp_polynomial_top_variable(q_r.get()) == x)
@@ -194,11 +231,13 @@ public:
                             if (q_r_deg == 0) continue;
                             if (p_r_univ && lp_polynomial_is_univariate(q_r.get())) continue;
                             add_pair_projection(x, p_r.get(), q_r.get());
+                            if (aborted_) return false;
                         }
                     }
                 }
             }
         }
+        return !aborted_;
     }
 
 private:
@@ -239,17 +278,43 @@ private:
         return top;
     }
 
+    static bool is_poly_too_complex(const lp_polynomial_t* p) {
+        if (lp_polynomial_degree(p) > kMaxProjFactorDeg) return true;
+        struct ComplexityCtx {
+            size_t terms = 0;
+            size_t max_tdeg = 0;
+            size_t max_bits = 0;
+            bool exceeded = false;
+        } cctx;
+        auto cb = [](const lp_polynomial_context_t*, lp_monomial_t* m, void* data) {
+            auto* c = static_cast<ComplexityCtx*>(data);
+            if (c->exceeded) return;
+            if (++c->terms > 128) { c->exceeded = true; return; }
+            size_t td = 0;
+            for (size_t i = 0; i < m->n; ++i) td += m->p[i].d;
+            if (td > c->max_tdeg) c->max_tdeg = td;
+            if (td > 14) { c->exceeded = true; return; }
+            const size_t bits = mpz_sizeinbase(&m->a, 2);
+            if (bits > c->max_bits) c->max_bits = bits;
+            if (bits > 256) { c->exceeded = true; return; }
+        };
+        lp_polynomial_traverse(p, cb, &cctx);
+        return cctx.exceeded;
+    }
+
     void reduce(lp_variable_t x, const lp_polynomial_t* p, lp_polynomial_t* p_r) {
+        if (check_abort()) return;
         LpPolyPtr coeff(lp_polynomial_new(lp_ctx_));
         const size_t p_deg = lp_polynomial_degree(p);
         lp_polynomial_reductum_m(p_r, p, lp_assignment_);
         const size_t p_r_deg =
             (lp_polynomial_top_variable(p_r) == x) ? lp_polynomial_degree(p_r) : 0;
 
-        for (size_t d = p_r_deg; d <= p_deg; ++d) {
+        for (size_t d = p_r_deg; d <= p_deg && !aborted_; ++d) {
             lp_polynomial_get_coefficient(coeff.get(), p, d);
             add(coeff.get());
         }
+        if (aborted_) return;
         lp_polynomial_pp(p_r, p_r);
     }
 
@@ -261,28 +326,39 @@ private:
     }
 
     void add_pair_projection(lp_variable_t x, const lp_polynomial_t* p, const lp_polynomial_t* q) {
+        if (check_abort()) return;
         assert(lp_polynomial_top_variable(p) == x);
         assert(lp_polynomial_top_variable(q) == x);
         (void)x;
 
+        const size_t p_deg = lp_polynomial_degree(p);
+        const size_t q_deg = lp_polynomial_degree(q);
+        const bool both_multivar =
+            !lp_polynomial_is_univariate(p) && !lp_polynomial_is_univariate(q);
+        if (both_multivar &&
+            (p_deg > kMaxProjPscDeg || q_deg > kMaxProjPscDeg ||
+             p_deg * q_deg > kMaxProjPscDegProd)) {
+            aborted_ = true;
+            return;
+        }
+
         if (use_mgcd_) {
             LpPolyVecPtr assumptions(lp_polynomial_mgcd(p, q, lp_assignment_));
             const size_t n = lp_polynomial_vector_size(assumptions.get());
-            for (size_t i = 0; i < n; ++i) {
+            for (size_t i = 0; i < n && !aborted_; ++i) {
                 LpPolyPtr a(lp_polynomial_vector_at(assumptions.get(), i));
                 add(a.get());
             }
             return;
         }
 
-        const size_t p_deg = lp_polynomial_degree(p);
-        const size_t q_deg = lp_polynomial_degree(q);
         const size_t psc_size = std::min(p_deg, q_deg) + 1;
         ensure_psc_buf(psc_size);
 
         lp_polynomial_psc(psc_raw_.data(), p, q);
-        for (size_t i = 0; i < psc_size; ++i) {
+        for (size_t i = 0; i < psc_size && !aborted_; ++i) {
             add(psc_raw_[i]);
+            if (aborted_) return;
             if (lp_polynomial_sgn(psc_raw_[i], lp_assignment_) != 0) {
                 break;
             }
@@ -500,6 +576,8 @@ private:
     bool use_mgcd_;
     bool use_nlsat_;
     bool use_root_constraints_;
+    const PluginContext* plugin_ctx_ = nullptr;
+    bool aborted_ = false;
 
     LpPolyHashSet all_polys_;
     std::vector<std::unique_ptr<LpPolyHashSet>> sets_;
@@ -528,6 +606,7 @@ void NaPlugin::construct(PluginContext* ctx) {
     lp_assignment_.reset(lp_assignment_new(lp_var_db_.get()));
     lp_interval_assignment_.reset(lp_interval_assignment_new(lp_var_db_.get()));
     lp_var_order_size_ = 0;
+    brown_order_initialized_ = false;
 }
 
 const lp_feasibility_set_t* NaPlugin::get_feasible_set_for_term(TermId pos_term) const noexcept {
@@ -1386,6 +1465,141 @@ void NaPlugin::learn(TrailToken& prop) {
         }
     }
 
+    // Pass 1.5: Multi-round LibPoly Candidate ICP at base level (linear/quadratic isolation + sign check).
+    // Only run when at least one active base-level constraint is genuinely nonlinear (total degree >= 2);
+    // on purely linear systems, native FM and unit propagation avoid adding redundant bound lemmas.
+    bool has_nonlinear_base = false;
+    if (trail.is_consistent() && !all_constraint_vars_.empty() && all_constraint_vars_.size() <= 128) {
+        const VariableDB& vdb_chk = ctx_->var_db();
+        for (VariableId cstr_var : all_constraint_vars_) {
+            if (!trail.has_value(cstr_var)) continue;
+            const TermNode& n = ctx_->terms().node(vdb_chk.get_term(cstr_var));
+            if (n.kind != TermKind::POLY_EQ0 && n.kind != TermKind::POLY_GE0) continue;
+            for (const auto& m : n.poly.terms) {
+                uint32_t td = 0;
+                for (const auto& [_, e] : m.vars) td += e;
+                if (td >= 2) { has_nonlinear_base = true; break; }
+            }
+            if (has_nonlinear_base) break;
+        }
+    }
+    if (has_nonlinear_base) {
+        nl_icp::IcpConfig icp_cfg;
+        icp_cfg.max_rounds = 8;
+        icp_cfg.max_contractions = 128;
+        icp_cfg.max_endpoint_bits = 48;
+        nl_icp::CandidateIcp icp(icp_cfg);
+
+        std::unordered_map<VariableId, uint32_t> var_to_icp;
+        std::vector<VariableId> icp_to_var;
+        const VariableDB& vdb = ctx_->var_db();
+
+        auto get_icp_var = [&](VariableId vid) -> uint32_t {
+            if (auto it = var_to_icp.find(vid); it != var_to_icp.end()) return it->second;
+            const uint32_t iv = icp.add_var(vdb.is_int(vid));
+            var_to_icp.emplace(vid, iv);
+            icp_to_var.push_back(vid);
+
+            // Seed from current base-level trail value or feasible set interval.
+            if (trail.has_value(vid) && trail.get_value(vid).is_rational()) {
+                const Rational rv = trail.get_value(vid).to_rational();
+                icp.set_initial_lower(iv, rv, false, -1);
+                icp.set_initial_upper(iv, rv, false, -1);
+            } else if (feasible_set_db_.get(vid) != nullptr) {
+                feasible_set_db_.approximate_value(vid, &var_iv);
+                if (var_iv.is_point && lp_value_is_rational(&var_iv.a)) {
+                    LpRational q;
+                    lp_value_get_rational(&var_iv.a, q.ptr());
+                    const Rational rv = lp_rational_to_rational(q.ref());
+                    icp.set_initial_lower(iv, rv, false, -1);
+                    icp.set_initial_upper(iv, rv, false, -1);
+                } else {
+                    if (var_iv.a.type != LP_VALUE_MINUS_INFINITY && lp_value_is_rational(&var_iv.a)) {
+                        LpRational q;
+                        lp_value_get_rational(&var_iv.a, q.ptr());
+                        icp.set_initial_lower(iv, lp_rational_to_rational(q.ref()), var_iv.a_open != 0, -1);
+                    }
+                    if (var_iv.b.type != LP_VALUE_PLUS_INFINITY && lp_value_is_rational(&var_iv.b)) {
+                        LpRational q;
+                        lp_value_get_rational(&var_iv.b, q.ptr());
+                        icp.set_initial_upper(iv, lp_rational_to_rational(q.ref()), var_iv.b_open != 0, -1);
+                    }
+                }
+            }
+            return iv;
+        };
+
+        bool icp_conflict = false;
+        for (VariableId cstr_var : all_constraint_vars_) {
+            if (icp_conflict || !trail.has_value(cstr_var)) continue;
+            const TermId pos_t = vdb.get_term(cstr_var);
+            const TermNode& n = ctx_->terms().node(pos_t);
+            const bool val = trail.get_bool_value(cstr_var);
+            nl_icp::IcpRel rel = nl_icp::IcpRel::EQ;
+            if (n.kind == TermKind::POLY_EQ0) {
+                if (!val) continue; // disequality not useful for ICP
+                rel = nl_icp::IcpRel::EQ;
+            } else if (n.kind == TermKind::POLY_GE0) {
+                rel = val ? nl_icp::IcpRel::GE : nl_icp::IcpRel::LT;
+            } else {
+                continue;
+            }
+            if (n.poly.terms.size() > 64) continue;
+
+            nl_icp::IcpPoly ip;
+            ip.terms.reserve(n.poly.terms.size());
+            bool ok = true;
+            for (const auto& m : n.poly.terms) {
+                nl_icp::IcpMono im;
+                im.coeff = m.coeff;
+                im.vars.reserve(m.vars.size());
+                for (const auto& [vt, e] : m.vars) {
+                    const VariableId vid = vdb.find_var(vt);
+                    if (vid == kNullVar) { ok = false; break; }
+                    im.vars.emplace_back(get_icp_var(vid), e);
+                }
+                if (!ok) break;
+                ip.terms.push_back(std::move(im));
+            }
+            if (!ok) continue;
+            if (!icp.add_constraint(ip, rel, static_cast<int32_t>(cstr_var))) {
+                icp_conflict = true;
+                break;
+            }
+        }
+
+        if (icp_conflict || (icp.propagate() && icp.has_conflict())) {
+            stat_icp_contractions_ += std::max<uint32_t>(1u, icp.num_contractions());
+            report_real_conflict(prop, kNullVar);
+        } else if (icp.num_contractions() > 0) {
+            stat_icp_contractions_ += icp.num_contractions();
+            for (uint32_t iv = 0; iv < icp.num_vars() && trail.is_consistent(); ++iv) {
+                const VariableId vid = icp_to_var[iv];
+                if (trail.has_value(vid)) continue;
+                const TermId vt = vdb.get_term(vid);
+                if (ctx_->terms().kind(vt) == TermKind::ARITH_CONST) continue;
+                const auto& bnd = icp.interval(iv);
+                const RationalPoly xp = RationalPoly::from_var(vt);
+                if (bnd.is_point() && (icp.lo_improved(iv) || icp.hi_improved(iv))) {
+                    emit_base_lemma(ctx_->terms().mk_rpoly_eq(xp, RationalPoly::from_rational(bnd.lo)));
+                } else {
+                    if (icp.lo_improved(iv) && bnd.has_lo) {
+                        TermId lem = bnd.lo_open
+                                         ? ctx_->terms().mk_rpoly_gt(xp, RationalPoly::from_rational(bnd.lo))
+                                         : ctx_->terms().mk_rpoly_ge(xp, RationalPoly::from_rational(bnd.lo));
+                        emit_base_lemma(lem);
+                    }
+                    if (icp.hi_improved(iv) && bnd.has_hi) {
+                        TermId lem = bnd.hi_open
+                                         ? ctx_->terms().mk_rpoly_lt(xp, RationalPoly::from_rational(bnd.hi))
+                                         : ctx_->terms().mk_rpoly_le(xp, RationalPoly::from_rational(bnd.hi));
+                        emit_base_lemma(lem);
+                    }
+                }
+            }
+        }
+    }
+
     // Pass 2: Standard LibPoly interval evaluation of polynomial constraints at base level.
     for (VariableId cstr_var : all_constraint_vars_) {
         if (!trail.is_consistent()) break;
@@ -2031,22 +2245,24 @@ bool NaPlugin::try_explain_fm(VariableId conflict_var,
     return true;
 }
 
-void NaPlugin::explain_conflict_core(VariableId conflict_var,
+bool NaPlugin::explain_conflict_core(VariableId conflict_var,
                                      const std::vector<int32_t>& core,
                                      const std::vector<int32_t>& lemma_reasons,
                                      std::vector<TermId>& out_conflict) {
     // Fast path: 2-constraint Fourier-Motzkin resolution avoids full CAD/PSC projection & root atoms.
     if (core.size() == 2 && lemma_reasons.empty() &&
         try_explain_fm(conflict_var, core[0], core[1], out_conflict)) {
-        return;
+        return true;
     }
 
     ProjectionMap proj(ctx_->terms(), lp_ctx_.get(), lp_var_order_.get(), lp_assignment_.get(),
-                       lp_var_to_term_, ctx_->options().na_mgcd, ctx_->options().na_nlsat, true);
+                       lp_var_to_term_, ctx_->options().na_mgcd, ctx_->options().na_nlsat, true,
+                       ctx_);
 
     const Trail& trail = ctx_->trail();
 
     for (int32_t r : core) {
+        if (proj.aborted()) return false;
         if (r < 0) {
             const size_t spec_idx = static_cast<size_t>(-(r + 1));
             proj.add(speculated_bounds_[spec_idx].poly.get());
@@ -2071,12 +2287,16 @@ void NaPlugin::explain_conflict_core(VariableId conflict_var,
     }
 
     for (int32_t r : lemma_reasons) {
+        if (proj.aborted()) return false;
         if (r >= 0) {
             proj.add(find_constraint(static_cast<VariableId>(r))->poly.get());
         }
     }
 
-    proj.project(out_conflict);
+    if (!proj.project(out_conflict)) {
+        out_conflict.clear();
+        return false;
+    }
 
     for (int32_t r : core) {
         if (r < 0) continue; // Speculated split bounds are resolved away!
@@ -2087,16 +2307,17 @@ void NaPlugin::explain_conflict_core(VariableId conflict_var,
         }
         out_conflict.push_back(lit);
     }
+    return true;
 }
 
-void NaPlugin::explain_real_conflict(VariableId x, std::vector<TermId>& out_conflict) {
+bool NaPlugin::explain_real_conflict(VariableId x, std::vector<TermId>& out_conflict) {
     std::vector<int32_t> core;
     std::vector<int32_t> lemma_reasons;
     feasible_set_db_.get_conflict_reasons(
         x, nullptr,
         [this](const std::vector<int32_t>& rs) { return reason_priority(rs); },
         core, lemma_reasons);
-    explain_conflict_core(x, core, lemma_reasons, out_conflict);
+    return explain_conflict_core(x, core, lemma_reasons, out_conflict);
 }
 
 void NaPlugin::explain_int_conflict(VariableId x, std::vector<TermId>& out_conflict) {
@@ -2167,8 +2388,14 @@ void NaPlugin::explain_int_conflict(VariableId x, std::vector<TermId>& out_confl
             const bool still_feas = feasible_set_db_.update(x, std::move(fs_le), {spec_id});
             assert(!still_feas);
             (void)still_feas;
-            explain_real_conflict(x, out_conflict);
+            const bool ok = explain_real_conflict(x, out_conflict);
             feasible_set_db_.pop();
+            if (!ok) {
+                feasible_set_db_.pop();
+                speculated_bounds_.resize(saved_spec_size);
+                out_conflict.clear();
+                return;
+            }
         }
 
         // Right branch: x >= ceil(v) (accumulated into feasible_set_db_)
@@ -2183,7 +2410,12 @@ void NaPlugin::explain_int_conflict(VariableId x, std::vector<TermId>& out_confl
 
         const bool still_feas = feasible_set_db_.update(x, std::move(fs_ge), {spec_id});
         if (!still_feas) {
-            explain_real_conflict(x, out_conflict);
+            if (!explain_real_conflict(x, out_conflict)) {
+                feasible_set_db_.pop();
+                speculated_bounds_.resize(saved_spec_size);
+                out_conflict.clear();
+                return;
+            }
             break;
         }
     }
@@ -2265,7 +2497,9 @@ void NaPlugin::get_conflict(std::vector<TermId>& out_conflict) {
         return;
     }
     if (conflict_var_ != kNullVar) {
-        explain_real_conflict(conflict_var_, out_conflict);
+        if (!explain_real_conflict(conflict_var_, out_conflict)) {
+            out_conflict.clear();
+        }
     } else if (conflict_var_int_ != kNullVar) {
         explain_int_conflict(conflict_var_int_, out_conflict);
     } else if (conflict_var_assumption_ != kNullVar) {
@@ -2685,8 +2919,99 @@ void NaPlugin::pop() {
     lp_value_assign_raw(conflict_assumption_value_.ptr(), LP_VALUE_NONE, nullptr);
 }
 
+void NaPlugin::initialize_brown_var_order() {
+    if (brown_order_initialized_ || all_constraint_vars_.size() < 2) return;
+    brown_order_initialized_ = true;
+
+    struct BrownInfo {
+        VariableId var = kNullVar;
+        uint32_t max_deg = 0;
+        uint32_t max_terms_tdeg = 0;
+        uint32_t max_lc_deg = 0;
+        uint32_t num_terms = 0;
+        uint32_t num_polys = 0;
+        double cur_activity = 0.0;
+    };
+
+    const McsatTermTable& terms = ctx_->terms();
+    const VariableDB& vdb = ctx_->var_db();
+    const Trail& trail = ctx_->trail();
+
+    std::unordered_map<VariableId, BrownInfo> stats;
+    stats.reserve(lp_var_to_term_.size() * 2 + 1);
+
+    uint32_t max_var_deg = 0;
+    for (VariableId cv : all_constraint_vars_) {
+        if (find_constraint(cv) == nullptr) continue;
+        const TermId pos_t = vdb.get_term(cv);
+        const TermNode& n = terms.node(pos_t);
+        if (n.kind != TermKind::POLY_EQ0 && n.kind != TermKind::POLY_GE0) continue;
+
+        std::unordered_map<VariableId, uint32_t> poly_max_deg;
+        for (const auto& mono : n.poly.terms) {
+            uint32_t m_tdeg = 0;
+            for (const auto& [vt, e] : mono.vars) m_tdeg += e;
+            for (const auto& [vt, e] : mono.vars) {
+                if (vt == global_bound_term_ || terms.kind(vt) == TermKind::ARITH_CONST) continue;
+                const VariableId vid = vdb.find_var(vt);
+                if (vid == kNullVar || trail.has_value(vid)) continue;
+                auto& bi = stats[vid];
+                bi.var = vid;
+                if (e > bi.max_deg) bi.max_deg = e;
+                if (e > max_var_deg) max_var_deg = e;
+                if (m_tdeg > bi.max_terms_tdeg) bi.max_terms_tdeg = m_tdeg;
+                const uint32_t lc_deg = m_tdeg - e;
+                if (lc_deg > bi.max_lc_deg) bi.max_lc_deg = lc_deg;
+                ++bi.num_terms;
+                auto& pmd = poly_max_deg[vid];
+                if (e > pmd) pmd = e;
+            }
+        }
+        for (const auto& [vid, _] : poly_max_deg) {
+            ++stats[vid].num_polys;
+        }
+    }
+
+    // Brown/triangular CAD ordering is only beneficial when at least one variable has
+    // individual degree >= 2 (putting high-degree variables at lower CAD levels and linear
+    // variables at the top for FM). On purely linear or multilinear (max_deg == 1) systems,
+    // preserve the natural VSIDS/registration activity order.
+    if (stats.size() < 2 || max_var_deg < 2) return;
+
+    std::vector<BrownInfo> ordered;
+    ordered.reserve(stats.size());
+    double max_existing = 2.0;
+    for (auto& [_, bi] : stats) {
+        bi.cur_activity = ctx_->variable_activity(bi.var);
+        if (bi.cur_activity > max_existing) max_existing = bi.cur_activity;
+        ordered.push_back(bi);
+    }
+
+    // Brown / Triangular CAD ordering: higher-degree variables are decided earlier (lower CAD
+    // levels), keeping linear/low-degree variables at the top where FM and low-degree projection
+    // are cheapest.
+    std::sort(ordered.begin(), ordered.end(), [](const BrownInfo& a, const BrownInfo& b) {
+        if (a.max_deg != b.max_deg) return a.max_deg > b.max_deg;
+        if (a.max_terms_tdeg != b.max_terms_tdeg) return a.max_terms_tdeg > b.max_terms_tdeg;
+        if (a.max_lc_deg != b.max_lc_deg) return a.max_lc_deg > b.max_lc_deg;
+        if (a.num_terms != b.num_terms) return a.num_terms > b.num_terms;
+        if (a.num_polys != b.num_polys) return a.num_polys > b.num_polys;
+        return a.var < b.var;
+    });
+
+    const double hi = std::min(max_existing, 32.0);
+    const double lo = 1.0;
+    const size_t n = ordered.size();
+    for (size_t i = 0; i < n; ++i) {
+        const double frac = (n > 1) ? static_cast<double>(n - 1 - i) / static_cast<double>(n - 1) : 1.0;
+        ctx_->set_variable_activity(ordered[i].var, lo + (hi - lo) * frac);
+    }
+}
+
 void NaPlugin::event_notify(PluginEvent ev) {
-    if (ev == PluginEvent::SOLVER_RESTART) {
+    if (ev == PluginEvent::SOLVER_START) {
+        initialize_brown_var_order();
+    } else if (ev == PluginEvent::SOLVER_RESTART) {
         ++restarts_;
         ++restarts_since_l2o_;
     }

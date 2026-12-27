@@ -5,7 +5,7 @@
 #include "dpll/bool_gate.hpp"
 #include "dpll/dpll_engine.hpp"
 #include "logic/smtlib_constants.hpp"
-#include "theory/linar/nia_bv_approx.hpp"
+#include "theory/nl/nia_bv_approx.hpp"
 
 #include <iostream>
 #include <sstream>

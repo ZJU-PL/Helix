@@ -1,7 +1,8 @@
-#include "theory/linar/nonlinear_solve.hpp"
+#include "theory/nl/nonlinear_solve.hpp"
 #include "logic/bigint.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "theory/linar/linar_solve.hpp"
+#include "theory/nl/nl_icp.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1521,6 +1522,275 @@ bool NonlinearSolve::run_icp(int& budget, Clause*& out_conflict) {
     return added;
 }
 
+bool NonlinearSolve::run_candidate_icp(int& budget, Clause*& out_conflict) {
+#ifdef HELIX_HAS_LIBPOLY
+    if (products_.empty()) return false;
+
+    // 1. Expand products into multivariate polynomials over non-product LinVar IDs.
+    std::unordered_map<Term*, MPoly, TermPtrHash, TermPtrEq> tpoly;
+    auto resolve_term_mpoly = [&](Term* t, MPoly& out) -> bool {
+        SMTAffineTerm aff = SMTAffineTerm::from_term(t);
+        if (aff.is_constant()) {
+            out = mpoly_const(aff.constant());
+            return true;
+        }
+        if (auto it = tpoly.find(t); it != tpoly.end()) {
+            out = it->second;
+            return true;
+        }
+        MPoly acc = mpoly_const(aff.constant());
+        for (const auto& ent : aff.summands()) {
+            Term* st = ent.key;
+            const Rational& sc = ent.value;
+            auto jt = tpoly.find(st);
+            if (jt != tpoly.end()) {
+                acc = mpoly_add_scaled(acc, sc, jt->second);
+            } else {
+                Rational o, s;
+                LinVar* lv = linar_.find_existing_affine_var(SMTAffineTerm::from_term(st), o, s);
+                if (!lv) return false;
+                // st = o + s * lv
+                if (!o.is_zero()) acc = mpoly_add_scaled(acc, sc, mpoly_const(o));
+                if (!s.is_zero()) acc = mpoly_add_scaled(acc, sc.mul(s), mpoly_var(lv->id));
+            }
+        }
+        out = std::move(acc);
+        return true;
+    };
+
+    for (const LinVar* v : linar_.vars()) {
+        if (!v->is_slack && v->term) {
+            SMTAffineTerm aff = SMTAffineTerm::from_term(v->term);
+            if (aff.is_constant()) tpoly[v->term] = mpoly_const(aff.constant());
+        }
+    }
+    for (int pass = 0; pass < 4; ++pass) {
+        bool prog = false;
+        for (const auto& p : products_) {
+            if (tpoly.count(p.prod)) continue;
+            MPoly mx, my;
+            if (!resolve_term_mpoly(p.x, mx) || !resolve_term_mpoly(p.y, my)) continue;
+            bool ok = false;
+            MPoly mp = mpoly_mul(mx, my, ok, 6, 48);
+            if (ok) {
+                tpoly.emplace(p.prod, std::move(mp));
+                prog = true;
+            }
+        }
+        if (!prog) break;
+    }
+
+    // 2. Map active LinVar IDs to dense CandidateIcp variables & Literal origins to dense IDs.
+    nl_icp::CandidateIcp icp;
+    std::unordered_map<uint32_t, uint32_t> lv_to_icp;
+    std::vector<LinVar*> icp_to_lv;
+
+    auto get_icp_var = [&](uint32_t lvid) -> uint32_t {
+        if (auto it = lv_to_icp.find(lvid); it != lv_to_icp.end()) return it->second;
+        LinVar* lv = linar_.vars()[lvid];
+        const uint32_t iv = icp.add_var(lv->is_int);
+        lv_to_icp.emplace(lvid, iv);
+        icp_to_lv.push_back(lv);
+        return iv;
+    };
+
+    std::vector<Literal> origin_lits;
+    std::unordered_map<Literal, int32_t, LiteralHash> lit_to_origin;
+    auto reg_origin = [&](Literal lit) -> int32_t {
+        if (lit.is_null()) return -1;
+        if (auto it = lit_to_origin.find(lit); it != lit_to_origin.end()) return it->second;
+        const int32_t id = static_cast<int32_t>(origin_lits.size());
+        origin_lits.push_back(lit);
+        lit_to_origin.emplace(lit, id);
+        return id;
+    };
+
+    auto mpoly_to_icp_poly = [&](const MPoly& mp, nl_icp::IcpPoly& out) -> bool {
+        if (mp.size() > 64) return false;
+        BigInt lcm_den = BigInt::one();
+        for (const auto& [_, c] : mp) {
+            if (!c.is_rational()) return false;
+            if (!c.denominator().is_one()) {
+                BigInt g = BigInt::gcd(lcm_den, c.denominator());
+                lcm_den = (lcm_den / g) * c.denominator();
+                if (lcm_den.bit_length() > 128) return false;
+            }
+        }
+        out.terms.clear();
+        out.terms.reserve(mp.size());
+        for (const auto& [mon, c] : mp) {
+            if (c.is_zero()) continue;
+            BigInt scaled = c.numerator() * (lcm_den / c.denominator());
+            if (scaled.is_zero()) continue;
+            nl_icp::IcpMono im;
+            im.coeff = std::move(scaled);
+            im.vars.reserve(mon.vars.size());
+            for (const auto& [lvid, exp] : mon.vars) {
+                im.vars.emplace_back(get_icp_var(lvid), static_cast<uint32_t>(exp));
+            }
+            out.terms.push_back(std::move(im));
+        }
+        return true;
+    };
+
+    auto emit_icp_conflict = [&]() -> bool {
+        std::vector<Literal> clause;
+        for (int32_t oid : icp.conflict_origins()) {
+            if (oid >= 0 && static_cast<size_t>(oid) < origin_lits.size()) {
+                push_unique_lit(clause, origin_lits[static_cast<size_t>(oid)].negate());
+            }
+        }
+        if (clause.empty()) return false;
+        std::ostringstream ks;
+        ks << "cicp_c";
+        for (Literal l : clause) ks << "_" << l.raw();
+        emit_clause(std::move(clause), ks.str(), budget, out_conflict);
+        return out_conflict != nullptr;
+    };
+
+    // 3. Seed direct base variable bounds first so multi-var constraints start with tight boxes.
+    const auto& lvars = linar_.vars();
+    for (LinVar* v : lvars) {
+        if (v->is_slack || !v->term) continue;
+        if (tpoly.count(v->term)) continue; // expanded product var: handled as polynomial constraint below
+        if (!v->lower.is_finite() && !v->upper.is_finite()) continue;
+        const uint32_t iv = get_icp_var(v->id);
+        if (v->lower.is_finite() && !v->lower_reason.is_null()) {
+            const int32_t oid = reg_origin(v->lower_reason);
+            if (!icp.set_initial_lower(iv, v->lower.real(), v->lower.eps() != 0, oid)) {
+                return emit_icp_conflict();
+            }
+        }
+        if (v->upper.is_finite() && !v->upper_reason.is_null()) {
+            const int32_t oid = reg_origin(v->upper_reason);
+            if (!icp.set_initial_upper(iv, v->upper.real(), v->upper.eps() != 0, oid)) {
+                return emit_icp_conflict();
+            }
+        }
+    }
+
+    // 4. Add bounded slack vars and bounded expanded product vars as multivariate polynomial constraints.
+    size_t added_cstrs = 0;
+    for (LinVar* v : lvars) {
+        if (added_cstrs >= 128) break;
+        const bool has_lo = v->lower.is_finite() && !v->lower_reason.is_null();
+        const bool has_hi = v->upper.is_finite() && !v->upper_reason.is_null();
+        if (!has_lo && !has_hi) continue;
+
+        MPoly vp;
+        bool is_interesting = false;
+        if (!v->is_slack && v->term) {
+            auto it = tpoly.find(v->term);
+            if (it == tpoly.end()) continue; // already seeded above
+            vp = it->second;
+            is_interesting = true;
+        } else if (v->is_slack && !v->def.empty() && v->def.size() <= 16) {
+            bool ok = true;
+            for (const auto& [cid, coeff] : v->def) {
+                LinVar* cv = lvars[cid];
+                if (!cv->is_slack && cv->term) {
+                    auto it = tpoly.find(cv->term);
+                    if (it != tpoly.end()) {
+                        vp = mpoly_add_scaled(vp, coeff, it->second);
+                        is_interesting = true;
+                        continue;
+                    }
+                }
+                vp = mpoly_add_scaled(vp, coeff, mpoly_var(cid));
+                if (vp.size() > 64) { ok = false; break; }
+            }
+            if (!ok) continue;
+        }
+        if (!is_interesting && (!v->is_slack || v->def.size() < 2)) continue;
+
+        // Equal lower & upper bound with same or two reasons: emit both inequalities (or EQ if same reason).
+        if (has_lo && has_hi && v->lower.eps() == 0 && v->upper.eps() == 0 &&
+            v->lower.real() == v->upper.real() && v->lower_reason == v->upper_reason) {
+            MPoly diff = mpoly_add_scaled(vp, Rational::mone(), mpoly_const(v->lower.real()));
+            nl_icp::IcpPoly ip;
+            if (mpoly_to_icp_poly(diff, ip)) {
+                ++added_cstrs;
+                if (!icp.add_constraint(ip, nl_icp::IcpRel::EQ, reg_origin(v->lower_reason))) {
+                    return emit_icp_conflict();
+                }
+            }
+            continue;
+        }
+
+        if (has_lo) {
+            MPoly diff = mpoly_add_scaled(vp, Rational::mone(), mpoly_const(v->lower.real()));
+            nl_icp::IcpPoly ip;
+            if (mpoly_to_icp_poly(diff, ip)) {
+                ++added_cstrs;
+                const nl_icp::IcpRel rel = (v->lower.eps() != 0) ? nl_icp::IcpRel::GT : nl_icp::IcpRel::GE;
+                if (!icp.add_constraint(ip, rel, reg_origin(v->lower_reason))) {
+                    return emit_icp_conflict();
+                }
+            }
+        }
+        if (has_hi) {
+            MPoly diff = mpoly_add_scaled(vp, Rational::mone(), mpoly_const(v->upper.real()));
+            nl_icp::IcpPoly ip;
+            if (mpoly_to_icp_poly(diff, ip)) {
+                ++added_cstrs;
+                const nl_icp::IcpRel rel = (v->upper.eps() != 0) ? nl_icp::IcpRel::LT : nl_icp::IcpRel::LE;
+                if (!icp.add_constraint(ip, rel, reg_origin(v->upper_reason))) {
+                    return emit_icp_conflict();
+                }
+            }
+        }
+    }
+
+    // 5. Run fixpoint contraction rounds.
+    if (!icp.propagate()) return false;
+    if (icp.has_conflict()) {
+        return emit_icp_conflict();
+    }
+
+    // 6. Emit tightened bound lemmas that refute the current Simplex model value.
+    bool added = false;
+    std::vector<int32_t> orig_ids;
+    for (uint32_t iv = 0; iv < icp.num_vars() && budget > 0 && !out_conflict; ++iv) {
+        LinVar* lv = icp_to_lv[iv];
+        if (!lv || lv->is_slack || !lv->term) continue;
+        const auto& bound = icp.interval(iv);
+        const Rational mv = linar_.get_model_value(lv->term);
+
+        if (icp.lo_improved(iv) && bound.has_lo &&
+            (mv < bound.lo || (mv == bound.lo && bound.lo_open))) {
+            if (icp.collect_lo_origins(iv, orig_ids, 10) && !orig_ids.empty()) {
+                std::vector<Literal> clause;
+                for (int32_t oid : orig_ids) {
+                    push_unique_lit(clause, origin_lits[static_cast<size_t>(oid)].negate());
+                }
+                clause.push_back(mk_var_ge(lv->term, bound.lo, bound.lo_open, lv->is_int));
+                added |= emit_clause(std::move(clause), key_lit("cicp_lo", lv->term, nullptr, &bound.lo),
+                                     budget, out_conflict);
+                if (out_conflict) return true;
+            }
+        }
+        if (icp.hi_improved(iv) && bound.has_hi &&
+            (mv > bound.hi || (mv == bound.hi && bound.hi_open))) {
+            if (icp.collect_hi_origins(iv, orig_ids, 10) && !orig_ids.empty()) {
+                std::vector<Literal> clause;
+                for (int32_t oid : orig_ids) {
+                    push_unique_lit(clause, origin_lits[static_cast<size_t>(oid)].negate());
+                }
+                clause.push_back(mk_var_le(lv->term, bound.hi, bound.hi_open, lv->is_int));
+                added |= emit_clause(std::move(clause), key_lit("cicp_hi", lv->term, nullptr, &bound.hi),
+                                     budget, out_conflict);
+                if (out_conflict) return true;
+            }
+        }
+    }
+    return added;
+#else
+    (void)budget;
+    (void)out_conflict;
+    return false;
+#endif
+}
+
 bool NonlinearSolve::check_modular_unsat(int& budget, Clause*& out_conflict) {
     if (products_.empty()) return false;
     // Key polynomial maps by Term* so intermediate chain terms (e.g. x*x*x inside x*x*x*x)
@@ -2176,6 +2446,213 @@ bool NonlinearSolve::check_univariate_sturm(int& budget, Clause*& out_conflict) 
     return added;
 }
 
+bool NonlinearSolve::try_patch_monomials() {
+    if (products_.empty()) return false;
+
+    std::unordered_set<uint32_t> protected_vars;
+    auto protect_term = [&](Term* t) {
+        if (!t) return;
+        if (LinVar* v = linar_.find_base_var(t)) {
+            protected_vars.insert(v->id);
+        }
+    };
+
+    // Protect all divmod/divide operands so patching never breaks non-product constraints.
+    for (const auto& dm : divmods_) {
+        protect_term(dm.a);
+        protect_term(dm.b);
+        protect_term(dm.div_t);
+        protect_term(dm.mod_t);
+    }
+    for (const auto& dv : divides_) {
+        protect_term(dv.a);
+        protect_term(dv.b);
+        protect_term(dv.q_t);
+    }
+    // Protect variables of already-satisfied products.
+    for (size_t i = 0; i < products_.size(); ++i) {
+        if (!prod_vals_buf_[i].violated) {
+            protect_term(products_[i].prod);
+            protect_term(products_[i].x);
+            protect_term(products_[i].y);
+        }
+    }
+
+    bool any_patched = false;
+    std::vector<size_t> patched_squares;
+    std::vector<size_t> failed_indices;
+
+    auto try_patch_one = [&](size_t i) -> bool {
+        const auto& p = products_[i];
+        LinVar* v_prod = linar_.find_base_var(p.prod);
+        LinVar* v_x = linar_.find_base_var(p.x);
+        LinVar* v_y = linar_.find_base_var(p.y);
+        if (!v_prod || !v_x || !v_y) return false;
+
+        const Rational mv = linar_.get_model_value(p.prod);
+        const Rational xv = linar_.get_model_value(p.x);
+        const Rational yv = linar_.get_model_value(p.y);
+        if (mv == xv.mul(yv)) {
+            protect_term(p.prod);
+            protect_term(p.x);
+            protect_term(p.y);
+            return true;
+        }
+
+        auto try_with_extra_protect = [&](LinVar* target, const Rational& desired,
+                                          LinVar* p1, LinVar* p2) -> bool {
+            if (!target) return false;
+            const bool had1 = p1 && protected_vars.count(p1->id) > 0;
+            const bool had2 = p2 && protected_vars.count(p2->id) > 0;
+            if (p1 && p1 != target) protected_vars.insert(p1->id);
+            if (p2 && p2 != target) protected_vars.insert(p2->id);
+            const bool ok = linar_.try_patch_var_value(target, desired, protected_vars);
+            if (!had1 && p1 && p1 != target) protected_vars.erase(p1->id);
+            if (!had2 && p2 && p2 != target) protected_vars.erase(p2->id);
+            return ok;
+        };
+
+        bool patched = false;
+        // 1. Try shifting `prod` directly to `xv * yv`.
+        if (!protected_vars.count(v_prod->id)) {
+            patched = try_with_extra_protect(v_prod, xv.mul(yv), v_x, v_y);
+        }
+        // 2. Try shifting `x` to `mv / yv` (when x != y and yv != 0).
+        if (!patched && p.x != p.y && !yv.is_zero() && !protected_vars.count(v_x->id)) {
+            Rational cand = mv.div(yv);
+            if (!p.is_int || cand.is_integral()) {
+                patched = try_with_extra_protect(v_x, cand, v_prod, v_y);
+            }
+        }
+        // 3. Try shifting `y` to `mv / xv` (when x != y and xv != 0).
+        if (!patched && p.x != p.y && !xv.is_zero() && !protected_vars.count(v_y->id)) {
+            Rational cand = mv.div(xv);
+            if (!p.is_int || cand.is_integral()) {
+                patched = try_with_extra_protect(v_y, cand, v_prod, v_x);
+            }
+        }
+        // 4. For square `prod = x * x`, if `mv` is an exact rational square `r^2`, try `x = +r` or `-r`.
+        if (!patched && p.x == p.y && mv.signum() >= 0 && !protected_vars.count(v_x->id)) {
+            BigInt sn, sd;
+            if (is_exact_int_sqrt(mv.numerator(), sn) && is_exact_int_sqrt(mv.denominator(), sd)) {
+                Rational r = Rational::value_of(sn, sd);
+                if (!p.is_int || r.is_integral()) {
+                    patched = try_with_extra_protect(v_x, r, v_prod, nullptr);
+                    if (!patched && !r.is_zero()) {
+                        patched = try_with_extra_protect(v_x, r.negate(), v_prod, nullptr);
+                    }
+                }
+            }
+        }
+        // 5. Joint 2-step patch for non-basic square `(x, x*x)` when `x*x` exceeds a coupled bound
+        //    (e.g. `x^2 + y^2 <= 4` after Simplex pushed `x` onto the boundary). Exact rollback if
+        //    shifting `prod` fails because `!v_x->is_basic` makes `v_x -> old_x` an exact inverse.
+        if (!patched && p.x == p.y && !v_x->is_basic && v_x->value.eps().is_zero() &&
+            !protected_vars.count(v_x->id) && !protected_vars.count(v_prod->id)) {
+            const Rational old_x = v_x->value.real();
+            std::vector<Rational> cands;
+            if (v_x->lower.is_finite() && v_x->lower.eps() == 0) {
+                cands.push_back(v_x->lower.real());
+                if (!p.is_int) cands.push_back(v_x->lower.real().add(old_x).div(Rational::two()));
+            }
+            if (v_x->upper.is_finite() && v_x->upper.eps() == 0) {
+                cands.push_back(v_x->upper.real());
+                if (!p.is_int) cands.push_back(v_x->upper.real().add(old_x).div(Rational::two()));
+            }
+            cands.push_back(Rational::zero());
+            cands.push_back(Rational::one());
+            cands.push_back(Rational::mone());
+            cands.push_back(old_x.floor());
+            for (const Rational& r : cands) {
+                if (r == old_x) continue;
+                if (p.is_int && !r.is_integral()) continue;
+                if (try_with_extra_protect(v_x, r, v_prod, nullptr)) {
+                    if (try_with_extra_protect(v_prod, r.mul(r), v_x, nullptr)) {
+                        patched = true;
+                        break;
+                    }
+                    try_with_extra_protect(v_x, old_x, v_prod, nullptr);
+                }
+            }
+        }
+
+        if (patched) {
+            any_patched = true;
+            protect_term(p.prod);
+            protect_term(p.x);
+            protect_term(p.y);
+            if (p.x == p.y) patched_squares.push_back(i);
+        }
+        return patched;
+    };
+
+    for (size_t i = 0; i < products_.size(); ++i) {
+        if (!prod_vals_buf_[i].violated) continue;
+        if (!try_patch_one(i)) {
+            failed_indices.push_back(i);
+        }
+    }
+
+    // Pass 2: If an earlier square patch consumed shared slack (e.g. `x^2 = 4` leaving no room
+    // for `y^2 = 1` in `x^2 + y^2 <= 4`), shrink independent non-basic squares strictly toward
+    // smaller magnitude and retry the remaining violated products.
+    if (!failed_indices.empty() && !patched_squares.empty()) {
+        std::unordered_map<uint32_t, uint32_t> prod_ref_count;
+        for (const auto& pr : products_) {
+            if (LinVar* vp = linar_.find_base_var(pr.prod)) ++prod_ref_count[vp->id];
+            if (LinVar* vx = linar_.find_base_var(pr.x)) ++prod_ref_count[vx->id];
+            if (pr.y != pr.x) {
+                if (LinVar* vy = linar_.find_base_var(pr.y)) ++prod_ref_count[vy->id];
+            }
+        }
+        bool shrank_any = false;
+        for (size_t si : patched_squares) {
+            const auto& p = products_[si];
+            LinVar* v_prod = linar_.find_base_var(p.prod);
+            LinVar* v_x = linar_.find_base_var(p.x);
+            if (!v_prod || !v_x || v_x->is_basic || !v_x->value.eps().is_zero()) continue;
+            if (prod_ref_count[v_prod->id] != 1 || prod_ref_count[v_x->id] != 1) continue;
+            const Rational old_x = v_x->value.real();
+            const Rational old_sq = old_x.mul(old_x);
+            std::vector<Rational> cands;
+            cands.push_back(Rational::zero());
+            if (v_x->lower.is_finite() && v_x->lower.eps() == 0) {
+                cands.push_back(v_x->lower.real());
+                if (!p.is_int) cands.push_back(v_x->lower.real().add(old_x).div(Rational::two()));
+            }
+            if (v_x->upper.is_finite() && v_x->upper.eps() == 0) {
+                cands.push_back(v_x->upper.real());
+                if (!p.is_int) cands.push_back(v_x->upper.real().add(old_x).div(Rational::two()));
+            }
+            for (const Rational& r : cands) {
+                if (p.is_int && !r.is_integral()) continue;
+                Rational r_sq = r.mul(r);
+                if (r_sq >= old_sq) continue;
+                protected_vars.erase(v_x->id);
+                protected_vars.erase(v_prod->id);
+                if (linar_.try_patch_var_value(v_x, r, protected_vars)) {
+                    protected_vars.insert(v_x->id);
+                    if (linar_.try_patch_var_value(v_prod, r_sq, protected_vars)) {
+                        protected_vars.insert(v_prod->id);
+                        shrank_any = true;
+                        break;
+                    }
+                    protected_vars.erase(v_x->id);
+                    linar_.try_patch_var_value(v_x, old_x, protected_vars);
+                }
+                protected_vars.insert(v_x->id);
+                protected_vars.insert(v_prod->id);
+            }
+        }
+        if (shrank_any) {
+            for (size_t fi : failed_indices) {
+                try_patch_one(fi);
+            }
+        }
+    }
+    return any_patched;
+}
+
 Clause* NonlinearSolve::check_and_refine() {
     if (!has_constraints()) {
         all_satisfied_ = true;
@@ -2227,6 +2704,48 @@ Clause* NonlinearSolve::check_and_refine() {
         return nullptr;
     }
 
+    // Fast SAT path: try local feasible Simplex patching to fix violated products without lemmas.
+    if (try_patch_monomials()) {
+        any_violated = false;
+        for (size_t i = 0; i < products_.size(); ++i) {
+            const auto& p = products_[i];
+            Rational mv = linar_.get_model_value(p.prod);
+            Rational xv = linar_.get_model_value(p.x);
+            Rational yv = linar_.get_model_value(p.y);
+            bool viol = (mv != xv.mul(yv));
+            prod_vals_buf_[i] = {std::move(mv), std::move(xv), std::move(yv), viol};
+            if (viol) any_violated = true;
+        }
+        if (!any_violated) {
+            for (const auto& dm : divmods_) {
+                Rational bv = linar_.get_model_value(dm.b);
+                if (bv.is_zero()) continue;
+                Rational av = linar_.get_model_value(dm.a);
+                Rational dv = linar_.get_model_value(dm.div_t);
+                bool ok = av.is_integral() && bv.is_integral() && dv.is_integral() &&
+                          dv.numerator() == BigInt::smt_div(av.numerator(), bv.numerator());
+                if (ok && dm.mod_t) {
+                    Rational rv = linar_.get_model_value(dm.mod_t);
+                    ok = rv.is_integral() && rv.numerator() == BigInt::smt_mod(av.numerator(), bv.numerator());
+                }
+                if (!ok) { any_violated = true; break; }
+            }
+        }
+        if (!any_violated) {
+            for (const auto& dv : divides_) {
+                Rational bv = linar_.get_model_value(dv.b);
+                if (bv.is_zero()) continue;
+                Rational av = linar_.get_model_value(dv.a);
+                Rational qv = linar_.get_model_value(dv.q_t);
+                if (bv.mul(qv) != av) { any_violated = true; break; }
+            }
+        }
+        if (!any_violated) {
+            all_satisfied_ = true;
+            return nullptr;
+        }
+    }
+
     // Incrementally maintain var_id -> 2-var slack indices for O(deg) lookup in refine_product()
     const auto& lvars = linar_.vars();
     if (lvars.size() < slack_index_var_count_) {
@@ -2254,6 +2773,8 @@ Clause* NonlinearSolve::check_and_refine() {
         any_added |= check_univariate_sturm(budget, conflict);
         if (conflict) return conflict;
         any_added |= run_icp(budget, conflict);
+        if (conflict) return conflict;
+        any_added |= run_candidate_icp(budget, conflict);
         if (conflict) return conflict;
         any_added |= check_common_factors(budget, conflict);
         if (conflict) return conflict;

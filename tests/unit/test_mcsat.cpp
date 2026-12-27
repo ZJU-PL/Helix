@@ -2552,6 +2552,145 @@ static void test_mcsat_finite_fields() {
     std::cout << "[PASS] test_mcsat_finite_fields\n";
     ++g_passed;
 }
+
+static void test_mcsat_brown_ordering_and_icp() {
+    // 1. Static Brown/triangular ordering: cubic variable vs frequent linear variables.
+    {
+        McsatSolver solver;
+        auto& t = solver.terms();
+        TermId x = t.mk_arith_var("x", false);
+        TermId y = t.mk_arith_var("y", false);
+        TermId z = t.mk_arith_var("z", false);
+        RationalPoly xp = RationalPoly::from_var(x);
+        RationalPoly yp = RationalPoly::from_var(y);
+        RationalPoly zp = RationalPoly::from_var(z);
+        RationalPoly x3 = RationalPoly::mul(RationalPoly::mul(xp, xp), xp);
+        RationalPoly two_x = RationalPoly::mul(RationalPoly::from_bigint(BigInt(2)), xp);
+        // x^3 - 2*x + y = 0, y + z >= 1, y - z <= 5, 2*y + z >= 0, z <= 4
+        solver.assert_formulas({
+            t.mk_rpoly_eq(RationalPoly::add(RationalPoly::sub(x3, two_x), yp), RationalPoly::zero()),
+            t.mk_rpoly_ge(RationalPoly::add(yp, zp), RationalPoly::from_bigint(BigInt(1))),
+            t.mk_rpoly_le(RationalPoly::sub(yp, zp), RationalPoly::from_bigint(BigInt(5))),
+            t.mk_rpoly_ge(RationalPoly::add(RationalPoly::mul(RationalPoly::from_bigint(BigInt(2)), yp), zp),
+                          RationalPoly::zero()),
+            t.mk_rpoly_le(zp, RationalPoly::from_bigint(BigInt(4))),
+        });
+        CHECK(solver.solve() == McsatStatus::SAT);
+        McsatValue vx, vy, vz;
+        CHECK(solver.get_value(x, vx) && solver.get_value(y, vy) && solver.get_value(z, vz));
+        CHECK(vx.is_lp() && vy.is_lp() && vz.is_lp());
+    }
+
+    // SMT-LIB cubic + linear chain SAT/UNSAT with model verification.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real) (declare-const y Real) (declare-const z Real) (declare-const w Real)
+        (assert (= (+ (* x x x) y) 1.0))
+        (assert (= (+ y z) 2.0))
+        (assert (= (+ z w) 3.0))
+        (assert (>= w 0.0))
+        (assert (<= w 2.0))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+
+    // 2. Base-level Candidate ICP in NaPlugin::learn():
+    //    (a) Multi-round chained inequality contraction (beyond single-constraint infer_bounds & Pass 1):
+    //        1 <= x <= 2 /\ y >= 2*x + 1 /\ z >= y^2 + 1 /\ z <= 20 -> SAT with y >= 3, z >= 10!
+    {
+        McsatSolver solver;
+        auto& t = solver.terms();
+        TermId x = t.mk_arith_var("x", false);
+        TermId y = t.mk_arith_var("y", false);
+        TermId z = t.mk_arith_var("z", false);
+        RationalPoly xp = RationalPoly::from_var(x);
+        RationalPoly yp = RationalPoly::from_var(y);
+        RationalPoly zp = RationalPoly::from_var(z);
+        RationalPoly two_x_p1 = RationalPoly::add(
+            RationalPoly::mul(RationalPoly::from_bigint(BigInt(2)), xp),
+            RationalPoly::from_bigint(BigInt(1)));
+        RationalPoly y2_p1 = RationalPoly::add(
+            RationalPoly::mul(yp, yp), RationalPoly::from_bigint(BigInt(1)));
+        solver.assert_formulas({
+            t.mk_rpoly_ge(xp, RationalPoly::from_bigint(BigInt(1))),
+            t.mk_rpoly_le(xp, RationalPoly::from_bigint(BigInt(2))),
+            t.mk_rpoly_ge(yp, two_x_p1),
+            t.mk_rpoly_ge(zp, y2_p1),
+            t.mk_rpoly_le(zp, RationalPoly::from_bigint(BigInt(20))),
+        });
+        CHECK(solver.solve() == McsatStatus::SAT);
+        CHECK(solver.num_icp_contractions() >= 1);
+    }
+
+    //    (b) Multi-round chained polynomial UNSAT (beyond preprocessor & Pass 1):
+    //        1 <= x <= 2 /\ y >= 2*x + 1 /\ z >= y^2 + 1 /\ z <= 9 -> y >= 3 -> z >= 10 vs z <= 9!
+    {
+        McsatSolver solver;
+        auto& t = solver.terms();
+        TermId x = t.mk_arith_var("x", false);
+        TermId y = t.mk_arith_var("y", false);
+        TermId z = t.mk_arith_var("z", false);
+        RationalPoly xp = RationalPoly::from_var(x);
+        RationalPoly yp = RationalPoly::from_var(y);
+        RationalPoly zp = RationalPoly::from_var(z);
+        RationalPoly two_x_p1 = RationalPoly::add(
+            RationalPoly::mul(RationalPoly::from_bigint(BigInt(2)), xp),
+            RationalPoly::from_bigint(BigInt(1)));
+        RationalPoly y2_p1 = RationalPoly::add(
+            RationalPoly::mul(yp, yp), RationalPoly::from_bigint(BigInt(1)));
+        solver.assert_formulas({
+            t.mk_rpoly_ge(xp, RationalPoly::from_bigint(BigInt(1))),
+            t.mk_rpoly_le(xp, RationalPoly::from_bigint(BigInt(2))),
+            t.mk_rpoly_ge(yp, two_x_p1),
+            t.mk_rpoly_ge(zp, y2_p1),
+            t.mk_rpoly_le(zp, RationalPoly::from_bigint(BigInt(9))),
+        });
+        CHECK(solver.solve() == McsatStatus::UNSAT);
+        CHECK(solver.num_icp_contractions() >= 1);
+    }
+
+    //    (c) Integer chained quadratic contradiction: x >= 1 /\ y >= x + 1 /\ y^2 + z^2 <= 3 -> UNSAT via ICP!
+    {
+        McsatSolver solver;
+        auto& t = solver.terms();
+        TermId x = t.mk_arith_var("x", true);
+        TermId y = t.mk_arith_var("y", true);
+        TermId z = t.mk_arith_var("z", true);
+        RationalPoly xp = RationalPoly::from_var(x);
+        RationalPoly yp = RationalPoly::from_var(y);
+        RationalPoly zp = RationalPoly::from_var(z);
+        RationalPoly y2_z2 = RationalPoly::add(RationalPoly::mul(yp, yp), RationalPoly::mul(zp, zp));
+        solver.assert_formulas({
+            t.mk_rpoly_ge(xp, RationalPoly::from_bigint(BigInt(1))),
+            t.mk_rpoly_ge(yp, RationalPoly::add(xp, RationalPoly::from_bigint(BigInt(1)))),
+            t.mk_rpoly_le(y2_z2, RationalPoly::from_bigint(BigInt(3))),
+        });
+        CHECK(solver.solve() == McsatStatus::UNSAT);
+        CHECK(solver.num_icp_contractions() >= 1);
+    }
+
+    //    (d) Incremental push/pop + assumptions soundness with Candidate ICP.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real) (declare-const y Real)
+        (declare-const p Bool)
+        (assert (<= (+ (* x x) (* y y)) 4.0))
+        (push 1)
+        (assert (>= x 3.0))
+        (check-sat)
+        (pop 1)
+        (push 1)
+        (assert (>= x 1.0))
+        (assert (>= y 1.0))
+        (check-sat)
+        (pop 1)
+        (assert (=> p (<= (+ (* x x) (* y y) 1.0) 0.0)))
+        (check-sat-assuming (p))
+        (check-sat-assuming ((not p)))
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat\nsat\nunsat\nsat");
+
+    std::cout << "[PASS] test_mcsat_brown_ordering_and_icp\n";
+    ++g_passed;
+}
 #endif // HELIX_HAS_LIBPOLY
 
 int run_mcsat_tests() {
@@ -2580,6 +2719,7 @@ int run_mcsat_tests() {
     test_mcsat_gc_mark_sweep();
     test_mcsat_equality_sensitivity();
     test_mcsat_finite_fields();
+    test_mcsat_brown_ordering_and_icp();
     std::cout << "\nAll " << g_passed << " MCSAT unit tests passed!\n";
 #else
     std::cout << "[SKIP] MCSAT tests skipped (HELIX_HAS_LIBPOLY not defined)\n";

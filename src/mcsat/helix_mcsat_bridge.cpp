@@ -89,9 +89,12 @@ bool is_numeric_const_term(const Term* t,
         if (nm == smtlib::TO_REAL && app->num_params() == 1) {
             return is_numeric_const_term(app->param(0), const_vars, depth + 1);
         }
-        if (nm == smtlib::DIVIDE && app->num_params() == 2) {
-            return is_numeric_const_term(app->param(0), const_vars, depth + 1) &&
-                   is_numeric_const_term(app->param(1), const_vars, depth + 1);
+        if ((nm == smtlib::DIVIDE || nm == smtlib::PLUS || nm == smtlib::MINUS || nm == smtlib::MUL) &&
+            app->num_params() >= 2) {
+            for (Term* p : app->parameters()) {
+                if (!is_numeric_const_term(p, const_vars, depth + 1)) return false;
+            }
+            return true;
         }
     }
     return false;
@@ -143,18 +146,14 @@ bool HelixMcsatBridge::can_handle(const Theory& th,
         return false;
     }
 
-    bool saw_nonlinear = false;
     bool saw_arith = false;
     bool saw_ff = false;
     std::unordered_set<const Term*> visited;
-    std::unordered_set<const TermVariable*> non_const_vars;
-    std::unordered_set<const TermVariable*> seen_const_vars;
     std::vector<const Term*> stk;
     for (Term* t : assertions) stk.push_back(t);
     for (Term* t : assumptions) stk.push_back(t);
 
-    // First pass: check all symbols/sorts and record which defined-function params are ever non-const.
-    std::vector<const Term*> def_bodies;
+    // First pass: validate all reachable symbols and sorts (including defined-function bodies).
     while (!stk.empty()) {
         const Term* t = stk.back();
         stk.pop_back();
@@ -173,16 +172,7 @@ bool HelixMcsatBridge::can_handle(const Theory& th,
             stk.push_back(t->as_annot()->subterm());
         } else if (t->is_let()) {
             const auto* lt = t->as_let();
-            auto vars = lt->variables();
-            auto vals = lt->values();
-            for (size_t i = 0; i < vars.size(); ++i) {
-                if (is_numeric_const_term(vals[i], &seen_const_vars)) {
-                    seen_const_vars.insert(vars[i]);
-                } else {
-                    non_const_vars.insert(vars[i]);
-                }
-                stk.push_back(vals[i]);
-            }
+            for (Term* v : lt->values()) stk.push_back(v);
             stk.push_back(lt->subterm());
         } else if (t->is_application()) {
             const auto* app = t->as_app();
@@ -193,53 +183,159 @@ bool HelixMcsatBridge::can_handle(const Theory& th,
                 if (!is_supported_sort(ps)) return false;
             }
             if (fn->is_defined() && fn->definition()) {
-                auto dvars = fn->definition_vars();
-                for (size_t i = 0; i < dvars.size() && i < app->num_params(); ++i) {
-                    if (is_numeric_const_term(app->param(i), &seen_const_vars)) {
-                        seen_const_vars.insert(dvars[i]);
-                    } else {
-                        non_const_vars.insert(dvars[i]);
-                    }
-                }
-                def_bodies.push_back(fn->definition());
                 stk.push_back(fn->definition());
             }
             for (Term* p : app->parameters()) stk.push_back(p);
         }
     }
 
-    // Remove any variable that was ever bound to a non-constant argument.
-    for (const TermVariable* nv : non_const_vars) {
-        seen_const_vars.erase(nv);
-    }
-
     const bool is_int_nl_logic =
         (lname == "QF_NIA" || lname == "QF_UFNIA" || lname == "QF_ANIA" || lname == "QF_AUFNIA");
     if (mode == "auto" && (is_all_logic || is_int_nl_logic)) {
-        for (const Term* t : visited) {
-            if (!t->is_application()) continue;
-            const auto* app = t->as_app();
-            FunctionSymbol* fn = app->function();
-            if (fn->is_defined()) continue;
-            std::string_view nm = fn->name();
-            if (nm == smtlib::MUL && app->num_params() >= 2) {
-                int non_const_args = 0;
-                for (Term* p : app->parameters()) {
-                    if (!is_numeric_const_term(p, &seen_const_vars)) ++non_const_args;
+        if (saw_ff) return true;
+        if (!saw_arith) return false;
+
+        // Second pass: lexically scoped linearity check that tracks constant arguments per
+        // (define-fun, const_param_mask) and per let-scope so identically named formal
+        // parameters across distinct define-funs (e.g. `add(x, y)` vs `mul(x, y)`) never collide.
+        struct FnMaskKey {
+            const FunctionSymbol* fn;
+            uint64_t mask;
+            bool operator==(const FnMaskKey& o) const noexcept { return fn == o.fn && mask == o.mask; }
+        };
+        struct FnMaskHash {
+            size_t operator()(const FnMaskKey& k) const noexcept {
+                uint64_t h = reinterpret_cast<uintptr_t>(k.fn) * 0x9e3779b97f4a7c15ULL;
+                return static_cast<size_t>(h ^ (k.mask + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2)));
+            }
+        };
+
+        struct ScopeWork {
+            const Term* root;
+            std::unordered_set<const TermVariable*> const_vars;
+        };
+        std::vector<ScopeWork> fn_queue;
+        std::unordered_set<FnMaskKey, FnMaskHash> seen_fn_masks;
+
+        bool saw_nonlinear = false;
+        size_t budget = 200000;
+
+        auto scan_scope = [&](const Term* root, std::unordered_set<const TermVariable*> env_const) {
+            struct Frame {
+                const Term* term = nullptr;
+                bool is_restore = false;
+                std::vector<std::pair<const TermVariable*, bool>> saved_vars;
+            };
+            std::vector<Frame> work;
+            work.push_back(Frame{root, false, {}});
+            // Deduplicate visited terms at the base environment of this scope (no active let overrides).
+            std::unordered_set<const Term*> vis_base;
+            uint32_t let_depth = 0;
+
+            while (!work.empty() && !saw_nonlinear) {
+                if (budget == 0) { saw_nonlinear = true; break; }
+                --budget;
+
+                Frame fr = std::move(work.back());
+                work.pop_back();
+                if (fr.is_restore) {
+                    --let_depth;
+                    for (const auto& [tv, had] : fr.saved_vars) {
+                        if (had) env_const.insert(tv);
+                        else env_const.erase(tv);
+                    }
+                    continue;
                 }
-                if (non_const_args >= 2) { saw_nonlinear = true; break; }
-            } else if ((nm == smtlib::DIVIDE || nm == smtlib::DIV || nm == smtlib::MOD) &&
-                       app->num_params() >= 2) {
-                for (size_t i = 1; i < app->num_params(); ++i) {
-                    if (!is_numeric_const_term(app->param(i), &seen_const_vars)) {
-                        saw_nonlinear = true;
-                        break;
+                const Term* t = fr.term;
+                if (!t) continue;
+                if (let_depth == 0 && !vis_base.insert(t).second) continue;
+
+                if (t->is_annotated()) {
+                    work.push_back(Frame{t->as_annot()->subterm(), false, {}});
+                } else if (t->is_let()) {
+                    const auto* lt = t->as_let();
+                    auto vars = lt->variables();
+                    auto vals = lt->values();
+                    std::vector<uint8_t> val_is_const(vars.size(), 0);
+                    for (size_t i = 0; i < vars.size(); ++i) {
+                        val_is_const[i] = is_numeric_const_term(vals[i], &env_const) ? 1 : 0;
+                    }
+                    // Push restore frame, then subterm (runs under updated env), then values (run under outer env).
+                    // Wait: LIFO stack -> push subterm + restore FIRST, then values LAST so values evaluate
+                    // BEFORE env_const is mutated? Better: evaluate values before mutating via an EnterLet frame.
+                    Frame restore;
+                    restore.is_restore = true;
+                    restore.saved_vars.reserve(vars.size());
+                    for (size_t i = 0; i < vars.size(); ++i) {
+                        restore.saved_vars.emplace_back(vars[i], env_const.count(vars[i]) > 0);
+                    }
+                    // Queue value expressions in outer env via fn_queue if let_depth == 0, else inline check:
+                    // Actually push restore, then subterm, and scan vals right now in outer env using fn_queue?
+                    // Even simpler: scan vals in outer env via recursive lambda ONLY for let values? No, push to
+                    // fn_queue with a copy of env_const so we remain 100% iterative and stack-safe!
+                    for (size_t i = 0; i < vals.size(); ++i) {
+                        if (!val_is_const[i]) {
+                            fn_queue.push_back(ScopeWork{vals[i], env_const});
+                        }
+                    }
+                    for (size_t i = 0; i < vars.size(); ++i) {
+                        if (val_is_const[i]) env_const.insert(vars[i]);
+                        else env_const.erase(vars[i]);
+                    }
+                    ++let_depth;
+                    work.push_back(std::move(restore));
+                    work.push_back(Frame{lt->subterm(), false, {}});
+                } else if (t->is_application()) {
+                    const auto* app = t->as_app();
+                    FunctionSymbol* fn = app->function();
+                    if (fn->is_defined() && fn->definition()) {
+                        auto dvars = fn->definition_vars();
+                        uint64_t mask = 0;
+                        std::unordered_set<const TermVariable*> fn_env;
+                        for (size_t i = 0; i < dvars.size() && i < app->num_params(); ++i) {
+                            if (i < 64 && is_numeric_const_term(app->param(i), &env_const)) {
+                                mask |= (1ULL << i);
+                                fn_env.insert(dvars[i]);
+                            }
+                        }
+                        if (seen_fn_masks.insert(FnMaskKey{fn, mask}).second) {
+                            fn_queue.push_back(ScopeWork{fn->definition(), std::move(fn_env)});
+                        }
+                    } else {
+                        std::string_view nm = fn->name();
+                        if (nm == smtlib::MUL && app->num_params() >= 2) {
+                            int non_const_args = 0;
+                            for (Term* p : app->parameters()) {
+                                if (!is_numeric_const_term(p, &env_const)) ++non_const_args;
+                            }
+                            if (non_const_args >= 2) { saw_nonlinear = true; break; }
+                        } else if ((nm == smtlib::DIVIDE || nm == smtlib::DIV || nm == smtlib::MOD) &&
+                                   app->num_params() >= 2) {
+                            for (size_t i = 1; i < app->num_params(); ++i) {
+                                if (!is_numeric_const_term(app->param(i), &env_const)) {
+                                    saw_nonlinear = true;
+                                    break;
+                                }
+                            }
+                            if (saw_nonlinear) break;
+                        }
+                    }
+                    for (Term* p : app->parameters()) {
+                        work.push_back(Frame{p, false, {}});
                     }
                 }
-                if (saw_nonlinear) break;
             }
+        };
+
+        for (Term* t : assertions) fn_queue.push_back(ScopeWork{t, {}});
+        for (Term* t : assumptions) fn_queue.push_back(ScopeWork{t, {}});
+
+        size_t qhead = 0;
+        while (qhead < fn_queue.size() && !saw_nonlinear) {
+            ScopeWork sw = std::move(fn_queue[qhead++]);
+            scan_scope(sw.root, std::move(sw.const_vars));
         }
-        return saw_ff || (saw_arith && saw_nonlinear);
+        return saw_nonlinear;
     }
     return true;
 }

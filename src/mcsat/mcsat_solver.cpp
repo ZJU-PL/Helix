@@ -53,6 +53,12 @@ public:
     void bump_variable(VariableId x, uint32_t n) override {
         solver_.var_queue_.bump(x, n);
     }
+    double variable_activity(VariableId x) const noexcept override {
+        return solver_.var_queue_.activity(x);
+    }
+    void set_variable_activity(VariableId x, double act) override {
+        solver_.var_queue_.set_activity(x, act);
+    }
     void request_top_decision(VariableId x) override {
         solver_.top_decision_vars_.push_back(x);
     }
@@ -64,6 +70,9 @@ public:
     }
     void request_restart() override { solver_.req_.restart = true; }
     void request_gc() override { solver_.req_.gc = true; }
+    bool is_termination_requested() const noexcept override {
+        return solver_.check_termination();
+    }
     bool type_is_equality_sensitive(McsatSortId sort_id) override {
         return solver_.eq_sens_.is_type_sensitive(sort_id);
     }
@@ -433,8 +442,11 @@ bool McsatSolver::propagate(bool run_learning) {
     process_registration_queue();
     bool any_propagated = false;
     bool round_progress = false;
+    uint32_t learning_rounds = 0;
+    static constexpr uint32_t kMaxLearningRounds = 4;
 
     do {
+        if (check_termination()) break;
         round_progress = false;
         for (uint32_t i = 0; trail_.is_consistent() && i < plugins_.size(); ++i) {
             SolverTrailToken tok(*this, i);
@@ -451,8 +463,11 @@ bool McsatSolver::propagate(bool run_learning) {
             }
         }
 
-        if (run_learning && !round_progress && trail_.is_consistent() && trail_.is_at_base_level()) {
+        if (run_learning && learning_rounds < kMaxLearningRounds &&
+            !round_progress && trail_.is_consistent() && trail_.is_at_base_level()) {
+            ++learning_rounds;
             for (uint32_t i = 0; trail_.is_consistent() && i < plugins_.size(); ++i) {
+                if (check_termination()) break;
                 SolverTrailToken tok(*this, i);
                 plugins_[i]->learn(tok);
                 if (tok.used()) {
@@ -964,6 +979,14 @@ void McsatSolver::analyze_conflict(uint32_t& restart_resource) {
     assert(plugin_in_conflict_ < plugins_.size());
     std::vector<TermId> reason;
     plugins_[plugin_in_conflict_]->get_conflict(reason);
+    if (reason.empty()) {
+        // Plugin aborted conflict explanation (timeout or CAD projection complexity limit).
+        backtrack_to(trail_.decision_level_base(), false);
+        assumptions_decided_level_ = -1;
+        level_to_assump_idx_.clear();
+        status_ = McsatStatus::UNKNOWN;
+        return;
+    }
 
     Conflict conflict(reason, true, *evaluator_, var_db_, trail_, terms_);
 
@@ -1260,7 +1283,7 @@ McsatStatus McsatSolver::solve_with_assumptions(std::span<const TermId> assumpti
         }
 
         analyze_conflict(restart_resource);
-        if (status_ == McsatStatus::UNSAT) {
+        if (status_ == McsatStatus::UNSAT || status_ == McsatStatus::UNKNOWN) {
             return status_;
         }
 

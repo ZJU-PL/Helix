@@ -3,7 +3,10 @@
 #include "theory/difflogic/diff_logic_theory.hpp"
 #include "theory/linar/diophantine_systems.hpp"
 #include "theory/linar/integrality_constraints.hpp"
+#include "theory/nl/nl_icp.hpp"
 #include "theory/linar/offset_equalities.hpp"
+
+#include <algorithm>
 
 #include <iostream>
 #include <string>
@@ -930,6 +933,215 @@ static void test_let_const_logic_validation_and_deep_define_fun() {
     ++g_passed;
 }
 
+static void test_nl_patching_and_candidate_icp() {
+#ifdef HELIX_HAS_LIBPOLY
+    // 1. Standalone CandidateIcp: linear + quadratic chain contraction + minimal DAG origins.
+    {
+        using namespace helix::nl_icp;
+        CandidateIcp icp;
+        uint32_t x = icp.add_var(false);
+        uint32_t y = icp.add_var(false);
+        uint32_t z = icp.add_var(false);
+        uint32_t w = icp.add_var(false);
+
+        CHECK(icp.set_initial_lower(x, Rational::value_of(1, 1), false, 10));
+        CHECK(icp.set_initial_upper(x, Rational::value_of(2, 1), false, 11));
+        CHECK(icp.set_initial_lower(w, Rational::zero(), false, 99)); // unrelated
+
+        // y - 2*x - 1 = 0  (origin 12)
+        IcpPoly p_y;
+        p_y.terms.push_back({BigInt(1), {{y, 1}}});
+        p_y.terms.push_back({BigInt(-2), {{x, 1}}});
+        p_y.terms.push_back({BigInt(-1), {}});
+        CHECK(icp.add_constraint(p_y, IcpRel::EQ, 12));
+
+        // z - y^2 - 1 = 0  (origin 13)
+        IcpPoly p_z;
+        p_z.terms.push_back({BigInt(1), {{z, 1}}});
+        p_z.terms.push_back({BigInt(-1), {{y, 2}}});
+        p_z.terms.push_back({BigInt(-1), {}});
+        CHECK(icp.add_constraint(p_z, IcpRel::EQ, 13));
+
+        CHECK(icp.propagate());
+        CHECK(!icp.has_conflict());
+        CHECK(icp.lo_improved(y) && icp.hi_improved(y));
+        CHECK(icp.interval(y).lo == Rational::value_of(3, 1));
+        CHECK(icp.interval(y).hi == Rational::value_of(5, 1));
+        CHECK(icp.lo_improved(z) && icp.hi_improved(z));
+        CHECK(icp.interval(z).lo == Rational::value_of(10, 1));
+        CHECK(icp.interval(z).hi == Rational::value_of(26, 1));
+
+        std::vector<int32_t> z_lo_origins;
+        CHECK(icp.collect_lo_origins(z, z_lo_origins, 16));
+        auto has_origin = [&](int32_t id) {
+            return std::find(z_lo_origins.begin(), z_lo_origins.end(), id) != z_lo_origins.end();
+        };
+        CHECK(has_origin(10) && has_origin(12) && has_origin(13));
+        CHECK(!has_origin(99)); // unrelated constraint excluded!
+    }
+
+    // 2. Standalone CandidateIcp: unbounded even-power refutation on round 0 with exact origin.
+    {
+        using namespace helix::nl_icp;
+        CandidateIcp icp;
+        uint32_t x = icp.add_var(false);
+        uint32_t y = icp.add_var(false);
+        uint32_t z = icp.add_var(false);
+        CHECK(icp.set_initial_lower(z, Rational::value_of(5, 1), false, 77));
+
+        IcpPoly p;
+        p.terms.push_back({BigInt(1), {{x, 2}}});
+        p.terms.push_back({BigInt(1), {{y, 2}}});
+        p.terms.push_back({BigInt(1), {}});
+        bool ok = icp.add_constraint(p, IcpRel::LE, 42);
+        if (ok) icp.propagate();
+        CHECK(icp.has_conflict());
+        CHECK(icp.conflict_origins().size() == 1 && icp.conflict_origins()[0] == 42);
+    }
+
+    // 3. Standalone CandidateIcp: quadratic circle contraction x^2 + y^2 - 4 <= 0 -> x,y in [-2, 2].
+    {
+        using namespace helix::nl_icp;
+        CandidateIcp icp;
+        uint32_t x = icp.add_var(false);
+        uint32_t y = icp.add_var(false);
+        IcpPoly p;
+        p.terms.push_back({BigInt(1), {{x, 2}}});
+        p.terms.push_back({BigInt(1), {{y, 2}}});
+        p.terms.push_back({BigInt(-4), {}});
+        CHECK(icp.add_constraint(p, IcpRel::LE, 20));
+        CHECK(icp.propagate());
+        CHECK(!icp.has_conflict());
+        CHECK(icp.interval(x).has_lo && icp.interval(x).lo == Rational::value_of(-2, 1));
+        CHECK(icp.interval(x).has_hi && icp.interval(x).hi == Rational::value_of(2, 1));
+        CHECK(icp.interval(y).has_lo && icp.interval(y).lo == Rational::value_of(-2, 1));
+        CHECK(icp.interval(y).has_hi && icp.interval(y).hi == Rational::value_of(2, 1));
+    }
+
+    // 4. Standalone CandidateIcp: integer tightening (x > 0, x^2 <= 2 -> x == 1) & strict emptiness.
+    {
+        using namespace helix::nl_icp;
+        CandidateIcp icp;
+        uint32_t x = icp.add_var(true);
+        CHECK(icp.set_initial_lower(x, Rational::zero(), true, 1));
+        IcpPoly p;
+        p.terms.push_back({BigInt(1), {{x, 2}}});
+        p.terms.push_back({BigInt(-2), {}});
+        CHECK(icp.add_constraint(p, IcpRel::LE, 2));
+        icp.propagate();
+        CHECK(!icp.has_conflict());
+        CHECK(icp.interval(x).is_point() && icp.interval(x).lo == Rational::one());
+
+        CandidateIcp icp2;
+        uint32_t a = icp2.add_var(false);
+        CHECK(icp2.set_initial_lower(a, Rational::value_of(2, 1), false, 5));
+        CHECK(!icp2.set_initial_upper(a, Rational::value_of(2, 1), true, 6));
+        CHECK(icp2.has_conflict());
+        CHECK(icp2.conflict_origins().size() == 2);
+    }
+#endif // HELIX_HAS_LIBPOLY
+
+    // 5. End-to-end CDCL(T) model patching SAT tests (:mcsat off, :model-check-mode true).
+    const std::vector<std::pair<std::string, std::string>> cdclt_opts = {
+        {":mcsat", "off"}, {":produce-models", "true"}, {":model-check-mode", "true"}};
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real) (declare-const y Real) (declare-const z Real)
+        (assert (= (* x y) z))
+        (assert (>= x 2.0)) (assert (>= y 3.0)) (assert (>= z 10.0))
+        (check-sat)
+    )", cdclt_opts)) == "sat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real)
+        (assert (= (* x x) 4.0))
+        (assert (< x 0.0))
+        (check-sat)
+    )", cdclt_opts)) == "sat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NIA)
+        (declare-const x Int) (declare-const y Int) (declare-const z Int)
+        (assert (= (* x y) z))
+        (assert (= (* x x) 9))
+        (assert (not (= x 0)))
+        (assert (>= y 2))
+        (check-sat)
+    )", cdclt_opts)) == "sat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UFNRA)
+        (declare-fun f (Real) Real)
+        (declare-const x Real) (declare-const y Real) (declare-const z Real)
+        (assert (= (* x y) z))
+        (assert (= (f x) 1.0))
+        (assert (not (= (f y) 1.0)))
+        (check-sat)
+    )", cdclt_opts)) == "sat");
+
+    // 6. End-to-end CDCL(T) Candidate ICP UNSAT & incremental tests (:mcsat off).
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real) (declare-const y Real)
+        (assert (<= (+ (* x x) (* y y) 1.0) 0.0))
+        (check-sat)
+    )", cdclt_opts)) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real) (declare-const y Real) (declare-const z Real)
+        (assert (= y (+ (* x x) 1.0)))
+        (assert (= z (+ (* y y) 1.0)))
+        (assert (<= z 1.0))
+        (check-sat)
+    )", cdclt_opts)) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real) (declare-const y Real)
+        (assert (<= (+ (* x x) (* y y)) 4.0))
+        (assert (>= x 3.0))
+        (check-sat)
+    )", cdclt_opts)) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NIA)
+        (declare-const x Int) (declare-const y Int)
+        (assert (<= (+ (* x x) (* y y)) 2))
+        (assert (>= x 2))
+        (check-sat)
+    )", cdclt_opts)) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UFNRA)
+        (declare-fun f (Real) Real)
+        (declare-const a Real) (declare-const b Real)
+        (assert (<= (+ (* (f a) (f a)) (* b b)) 4.0))
+        (assert (>= (f a) 3.0))
+        (check-sat)
+    )", cdclt_opts)) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real) (declare-const y Real)
+        (assert (<= (+ (* x x) (* y y)) 4.0))
+        (push 1)
+        (assert (>= x 3.0))
+        (check-sat)
+        (pop 1)
+        (push 1)
+        (assert (>= x 1.0))
+        (assert (>= y 1.0))
+        (check-sat)
+        (pop 1)
+    )", cdclt_opts)) == "unsat\nsat");
+
+    std::cout << "[PASS] test_nl_patching_and_candidate_icp\n";
+    ++g_passed;
+}
+
 int run_arith_dl_tests() {
     test_integrality_constraints();
     test_offset_equalities();
@@ -939,6 +1151,7 @@ int run_arith_dl_tests() {
     test_theory_aware_branching_option();
     test_nl_shared_terms_in_nelson_oppen();
     test_let_const_logic_validation_and_deep_define_fun();
+    test_nl_patching_and_candidate_icp();
     std::cout << "All " << g_passed << " arith/difflogic tests passed!\n";
     return 0;
 }
