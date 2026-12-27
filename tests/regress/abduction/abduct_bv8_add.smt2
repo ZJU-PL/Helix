@@ -1,0 +1,6 @@
+(set-logic QF_BV)
+(set-option :produce-abducts true)
+(declare-const x (_ BitVec 8))
+(declare-const y (_ BitVec 8))
+(assert (= x #x01))
+(get-abduct A_bv (= (bvadd x y) #x02))

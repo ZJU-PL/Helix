@@ -1,0 +1,6 @@
+(set-logic QF_SLIA)
+(set-option :produce-abducts true)
+(declare-const s String)
+(declare-const t String)
+(assert (>= (str.len s) 2))
+(get-abduct A_str (= (str.++ s t) (str.++ s "a")))

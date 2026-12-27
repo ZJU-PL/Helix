@@ -1,0 +1,9 @@
+(set-logic SLIA)
+(synth-fun initials ((x String)) String
+  ((S String) (I Int))
+  ((S String (x " " "." (str.++ S S) (str.at S I) (str.substr S I I)))
+   (I Int (0 1 (+ I I) (str.indexof S S I) (str.len S)))))
+(constraint (= (initials "First Last") "F.L."))
+(constraint (= (initials "John Doe") "J.D."))
+(constraint (= (initials "Ada Lovelace") "A.L."))
+(check-synth)
