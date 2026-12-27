@@ -145,6 +145,7 @@ void OptionMap::init_defaults() {
     sygus_inv_chc_ = true;
     sygus_grammar_use_disj_ = true;
     sygus_filter_sol_ = SygusFilterSolMode::NONE;
+    sygus_enum_ = SygusEnumMode::AUTO;
     check_synth_sol_ = false;
     produce_abducts_ = false;
     check_abducts_ = false;
@@ -305,6 +306,7 @@ bool OptionMap::has_option(std::string_view key) const {
            key == smtlib::SYGUS_INV_CHC ||
            key == smtlib::SYGUS_GRAMMAR_USE_DISJ ||
            key == smtlib::SYGUS_FILTER_SOL ||
+           key == smtlib::OPT_SYGUS_ENUM ||
            key == smtlib::CHECK_SYNTH_SOL ||
            key == smtlib::PRODUCE_ABDUCTS ||
            key == smtlib::CHECK_ABDUCTS ||
@@ -345,6 +347,7 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
                key == ":chc.engine" || key == ":chc.bv-encoding" ||
                key == smtlib::SYGUS_REWRITER ||
                key == smtlib::SYGUS_FILTER_SOL ||
+               key == smtlib::OPT_SYGUS_ENUM ||
                key == smtlib::SYGUS_INST ||
                key == smtlib::SYGUS_INST_MODE ||
                key == smtlib::SYGUS_INST_SCOPE ||
@@ -715,6 +718,15 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
                                    " (expected none, strong, or weak)");
         return;
     }
+    if (key == smtlib::OPT_SYGUS_ENUM) {
+        std::string l = to_lower_copy(as_str());
+        if (l == "auto") sygus_enum_ = SygusEnumMode::AUTO;
+        else if (l == "fast") sygus_enum_ = SygusEnumMode::FAST;
+        else if (l == "smart") sygus_enum_ = SygusEnumMode::SMART;
+        else throw SMTLIBException("Invalid :sygus-enum mode: " + l +
+                                   " (expected auto, fast, or smart)");
+        return;
+    }
     if (key == smtlib::CHECK_SYNTH_SOL) { check_synth_sol_ = as_bool(); return; }
     if (key == smtlib::PRODUCE_ABDUCTS) { produce_abducts_ = as_bool(); return; }
     if (key == smtlib::CHECK_ABDUCTS) { check_abducts_ = as_bool(); return; }
@@ -931,6 +943,14 @@ OptionValue OptionMap::get(std::string_view key) const {
             case SygusFilterSolMode::WEAK: return std::string("weak");
         }
         return std::string("none");
+    }
+    if (key == smtlib::OPT_SYGUS_ENUM) {
+        switch (sygus_enum_) {
+            case SygusEnumMode::AUTO: return std::string("auto");
+            case SygusEnumMode::FAST: return std::string("fast");
+            case SygusEnumMode::SMART: return std::string("smart");
+        }
+        return std::string("auto");
     }
     if (key == smtlib::CHECK_SYNTH_SOL) return check_synth_sol_;
     if (key == smtlib::PRODUCE_ABDUCTS) return produce_abducts_;

@@ -339,7 +339,9 @@ void SygusSolver::reset() {
     scope_marks_.clear();
     last_result_ = SynthResult{};
     last_cegis_stats_ = CegisStats{};
+    last_smart_enum_stats_ = SmartEnumStats{};
     last_unif_stats_ = UnifStats{};
+    last_si_stats_ = SingleInvStats{};
 }
 
 Term* SygusSolver::expand_fun_call(FunctionSymbol* fn, std::span<Term* const> args) const {
@@ -693,6 +695,7 @@ SynthResult SygusSolver::run_synthesis(bool is_next) {
     SynthConjecture conj = build_conjecture();
     last_unif_stats_ = UnifStats{};
     last_si_stats_ = SingleInvStats{};
+    last_smart_enum_stats_ = SmartEnumStats{};
 
     auto record_solution = [&](SynthResult res) -> SynthResult {
         last_result_ = std::move(res);
@@ -705,79 +708,125 @@ SynthResult SygusSolver::run_synthesis(bool is_next) {
         return last_result_;
     };
 
-    // Fast path 1: Thin CHC Invariant Bridge for `inv-constraint` / `synth-inv`.
-    if (!is_next && !inv_constraints_.empty()) {
-        if (auto chc_sol = try_solve_inv_via_chc(conj); chc_sol.has_value()) {
-            return record_solution(std::move(*chc_sol));
-        }
-    }
-
     const uint32_t max_sz =
         opts_.sygus_max_size() > 0 ? static_cast<uint32_t>(opts_.sygus_max_size()) : 0u;
+    const SygusEnumMode enum_mode = opts_.sygus_enum();
+    const std::vector<std::vector<Term*>>& blocked =
+        is_next ? prev_solution_bodies_ : std::vector<std::vector<Term*>>{};
 
-    // Fast path 1b: Single-Invocation synthesis (`SingleInvSolver` + `SygusReconstruct`).
-    // Skipped on `check-synth-next`, streaming mode, or size-bounded runs (`max_sz > 0`).
-    if (!is_next && opts_.sygus_si() && max_sz == 0 && !opts_.sygus_stream() &&
-        conj.synth_funs.size() == 1 && conj.rec_fun_axioms.empty()) {
-        SingleInvOptions si_opts;
-        si_opts.rewrite_level = to_rewrite_level(opts_.sygus_rewriter());
-        si_opts.minimize_grammar = opts_.sygus_min_grammar();
-        si_opts.check_synth_sol = opts_.check_synth_sol();
-        si_opts.sat_solver = opts_.sat_solver();
-        si_opts.timeout = timeout_;
+    // Explicit `:sygus-enum smart`: route directly to SmartAstEnumerator, falling back to
+    // CegisEngine only if SmartAstEnumerator reports the conjecture unsupported.
+    if (enum_mode == SygusEnumMode::SMART) {
+        SmartEnumOptions sopts;
+        sopts.rewrite_level = to_rewrite_level(opts_.sygus_rewriter());
+        sopts.minimize_grammar = opts_.sygus_min_grammar();
+        sopts.check_synth_sol = opts_.check_synth_sol();
+        sopts.max_size = max_sz;
+        sopts.sat_solver = opts_.sat_solver();
 
-        SingleInvSolver si_solver(th_, std::move(si_opts));
-        auto si_res = si_solver.solve(conj);
-        last_si_stats_ = si_solver.stats();
-        if (si_res.has_value() &&
-            (si_res->status == SynthStatus::SOLUTION ||
-             si_res->status == SynthStatus::NO_SOLUTION)) {
-            return record_solution(std::move(*si_res));
+        SmartAstEnumerator smart(th_, conj, std::move(sopts), timeout_);
+        auto sres = smart.solve(blocked);
+        last_smart_enum_stats_ = smart.stats();
+        if (sres.has_value()) {
+            return record_solution(std::move(*sres));
         }
-    }
+    } else {
+        // Fast path 1: Thin CHC Invariant Bridge for `inv-constraint` / `synth-inv`.
+        if (!is_next && !inv_constraints_.empty()) {
+            if (auto chc_sol = try_solve_inv_via_chc(conj); chc_sol.has_value()) {
+                return record_solution(std::move(*chc_sol));
+            }
+        }
 
-    // Fast path 2: Programming-By-Example (SygusPbe + SygusUnifIo).
-    // Note: on check-synth-next (`is_next == true`), skip to CegisEngine so distinct next
-    // solutions are enumerated cleanly while still catching immediate I/O contradictions.
-    if (opts_.sygus_pbe() && max_sz == 0) {
-        if (!is_next) {
+        // Fast path 1b: Single-Invocation synthesis (`SingleInvSolver` + `SygusReconstruct`).
+        // Skipped on `check-synth-next`, streaming mode, or size-bounded runs (`max_sz > 0`).
+        if (!is_next && opts_.sygus_si() && max_sz == 0 && !opts_.sygus_stream() &&
+            conj.synth_funs.size() == 1 && conj.rec_fun_axioms.empty()) {
+            SingleInvOptions si_opts;
+            si_opts.rewrite_level = to_rewrite_level(opts_.sygus_rewriter());
+            si_opts.minimize_grammar = opts_.sygus_min_grammar();
+            si_opts.check_synth_sol = opts_.check_synth_sol();
+            si_opts.sat_solver = opts_.sat_solver();
+            si_opts.timeout = timeout_;
+
+            SingleInvSolver si_solver(th_, std::move(si_opts));
+            auto si_res = si_solver.solve(conj);
+            last_si_stats_ = si_solver.stats();
+            if (si_res.has_value() &&
+                (si_res->status == SynthStatus::SOLUTION ||
+                 si_res->status == SynthStatus::NO_SOLUTION)) {
+                return record_solution(std::move(*si_res));
+            }
+        }
+
+        // Fast path 2: Programming-By-Example (SygusPbe + SygusUnifIo).
+        // Note: on check-synth-next (`is_next == true`), skip to CegisEngine so distinct next
+        // solutions are enumerated cleanly while still catching immediate I/O contradictions.
+        if (opts_.sygus_pbe() && max_sz == 0) {
+            if (!is_next) {
+                UnifOptions uopts;
+                uopts.rewrite_level = to_rewrite_level(opts_.sygus_rewriter());
+                uopts.minimize_grammar = opts_.sygus_min_grammar();
+                uopts.check_synth_sol = opts_.check_synth_sol();
+                uopts.sat_solver = opts_.sat_solver();
+
+                SygusPbeSolver pbe(th_, conj, std::move(uopts), timeout_);
+                if (auto pbe_sol = pbe.solve(); pbe_sol.has_value()) {
+                    last_unif_stats_ = pbe.stats();
+                    return record_solution(std::move(*pbe_sol));
+                }
+                last_unif_stats_ = pbe.stats();
+            } else {
+                ExampleInferResult inf = ExampleInfer::analyze(th_, conj);
+                if (inf.has_contradiction && conj.assumes.empty()) {
+                    return record_solution(SynthResult{SynthStatus::NO_SOLUTION, {}});
+                }
+            }
+        }
+
+        // Fast path 3: Divide-and-Conquer Unification for non-PBE CEGIS refinement lemmas (CegisUnif).
+        if (!is_next && opts_.sygus_unif() && max_sz == 0 && conj.synth_funs.size() == 1 &&
+            SygusUnifStrategy::analyze(conj.synth_funs[0].grammar).has_ite) {
             UnifOptions uopts;
             uopts.rewrite_level = to_rewrite_level(opts_.sygus_rewriter());
             uopts.minimize_grammar = opts_.sygus_min_grammar();
             uopts.check_synth_sol = opts_.check_synth_sol();
             uopts.sat_solver = opts_.sat_solver();
+            uopts.time_budget_ms = 2500;
 
-            SygusPbeSolver pbe(th_, conj, std::move(uopts), timeout_);
-            if (auto pbe_sol = pbe.solve(); pbe_sol.has_value()) {
-                last_unif_stats_ = pbe.stats();
-                return record_solution(std::move(*pbe_sol));
+            SynthVerifier unif_verifier(th_, conj, timeout_, opts_.sat_solver());
+            CegisUnif unif_engine(th_, conj, std::move(uopts), timeout_);
+            if (auto unif_sol = unif_engine.solve(unif_verifier); unif_sol.has_value()) {
+                last_unif_stats_ = unif_engine.stats();
+                return record_solution(std::move(*unif_sol));
             }
-            last_unif_stats_ = pbe.stats();
-        } else {
-            ExampleInferResult inf = ExampleInfer::analyze(th_, conj);
-            if (inf.has_contradiction && conj.assumes.empty()) {
-                return record_solution(SynthResult{SynthStatus::NO_SOLUTION, {}});
-            }
-        }
-    }
-
-    // Fast path 3: Divide-and-Conquer Unification for non-PBE CEGIS refinement lemmas (CegisUnif).
-    if (!is_next && opts_.sygus_unif() && max_sz == 0 && conj.synth_funs.size() == 1 &&
-        SygusUnifStrategy::analyze(conj.synth_funs[0].grammar).has_ite) {
-        UnifOptions uopts;
-        uopts.rewrite_level = to_rewrite_level(opts_.sygus_rewriter());
-        uopts.minimize_grammar = opts_.sygus_min_grammar();
-        uopts.check_synth_sol = opts_.check_synth_sol();
-        uopts.sat_solver = opts_.sat_solver();
-        uopts.time_budget_ms = 2500;
-
-        SynthVerifier unif_verifier(th_, conj, timeout_, opts_.sat_solver());
-        CegisUnif unif_engine(th_, conj, std::move(uopts), timeout_);
-        if (auto unif_sol = unif_engine.solve(unif_verifier); unif_sol.has_value()) {
             last_unif_stats_ = unif_engine.stats();
-            return record_solution(std::move(*unif_sol));
         }
-        last_unif_stats_ = unif_engine.stats();
+
+        // Fast path 4 (`:sygus-enum auto`): bounded SmartAstEnumerator for coupled multi-function
+        // conjectures before falling back to bottom-up Cartesian CEGIS.
+        if (enum_mode == SygusEnumMode::AUTO &&
+            SmartAstEnumerator::is_coupled_multi_fun(conj) &&
+            SmartAstEnumerator::is_supported(conj)) {
+            SmartEnumOptions sopts;
+            sopts.rewrite_level = to_rewrite_level(opts_.sygus_rewriter());
+            sopts.minimize_grammar = opts_.sygus_min_grammar();
+            sopts.check_synth_sol = opts_.check_synth_sol();
+            sopts.max_size = max_sz;
+            sopts.max_total_size =
+                std::max<uint32_t>(8u, static_cast<uint32_t>(conj.synth_funs.size() * 4));
+            sopts.time_budget_ms = 2500;
+            sopts.sat_solver = opts_.sat_solver();
+
+            SmartAstEnumerator smart(th_, conj, std::move(sopts), timeout_);
+            auto sres = smart.solve(blocked);
+            last_smart_enum_stats_ = smart.stats();
+            if (sres.has_value() &&
+                (sres->status == SynthStatus::SOLUTION ||
+                 sres->status == SynthStatus::NO_SOLUTION)) {
+                return record_solution(std::move(*sres));
+            }
+        }
     }
 
     // General CEGIS synthesis engine (and check-synth-next fallback).
@@ -790,7 +839,7 @@ SynthResult SygusSolver::run_synthesis(bool is_next) {
     copts.sat_solver = opts_.sat_solver();
 
     CegisEngine engine(th_, std::move(conj), std::move(copts), timeout_);
-    SynthResult res = engine.solve(is_next ? prev_solution_bodies_ : std::vector<std::vector<Term*>>{});
+    SynthResult res = engine.solve(blocked);
     last_cegis_stats_ = engine.stats();
     return record_solution(std::move(res));
 }

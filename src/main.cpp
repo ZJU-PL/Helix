@@ -52,6 +52,7 @@ static void usage() {
         << "  --check-abducts      Enable and independently verify every produced abduct.\n"
         << "  --sygus-inst[=mode]  Set SyGuS quantifier instantiation mode (off|auto|on|only; default if bare: on).\n"
         << "  --sygus-inference[=mode] Set SyGuS function inference mode (off|try|on; default if bare: on).\n"
+        << "  --sygus-enum=<mode>  Set SyGuS AST enumerator mode (auto|fast|smart; default: auto).\n"
         << "  --sygus-stream       Stream multiple SyGuS solutions.\n"
         << "  --use-portfolio      Enable built-in C++ staged portfolio driver (parse once, fork COW).\n"
         << "  --portfolio-dry-run  Print portfolio strategy stages for the input logic and exit.\n"
@@ -161,6 +162,10 @@ int main(int argc, char** argv) {
             pending_opts.emplace_back(smtlib::SYGUS_INFERENCE, "on");
         } else if (constexpr std::string_view pfx = "--sygus-inference="; arg.rfind(pfx, 0) == 0) {
             pending_opts.emplace_back(smtlib::SYGUS_INFERENCE, arg.substr(pfx.size()));
+        } else if (constexpr std::string_view pfx = "--sygus-enum="; arg.rfind(pfx, 0) == 0) {
+            pending_opts.emplace_back(smtlib::OPT_SYGUS_ENUM, arg.substr(pfx.size()));
+        } else if (arg == "--sygus-enum" && i + 1 < argc) {
+            pending_opts.emplace_back(smtlib::OPT_SYGUS_ENUM, argv[++i]);
         } else if (arg == "--sygus-stream") {
             pending_opts.emplace_back(smtlib::SYGUS_STREAM, "true");
         } else if (arg == "--use-portfolio") {

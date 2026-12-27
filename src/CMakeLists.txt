@@ -144,6 +144,7 @@ add_library(helix_core STATIC
     sygus/sygus_grammar_cons.cpp
     sygus/sygus_grammar_norm.cpp
     sygus/sygus_enumerator.cpp
+    sygus/sygus_smart_enum.cpp
     sygus/sygus_sampler.cpp
     sygus/find_synth.cpp
     sygus/sygus_verifier.cpp

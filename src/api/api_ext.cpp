@@ -299,6 +299,7 @@ const OptionDoc kSolverOptions[] = {
     {":sygus-inv-chc", "enable CHC solver bridge for invariant synthesis"},
     {":sygus-grammar-use-disj", "include disjunctive operators (or, ite) in default SyGuS grammars"},
     {":sygus-filter-sol", "solution strength filter for abduction and multi-solution synthesis (none, strong, weak)"},
+    {":sygus-enum", "SyGuS AST enumerator mode (auto, fast, smart)"},
     {":check-synth-sol", "independently verify every synthesized SyGuS solution"},
     {":produce-abducts", "enable abduction generation (get-abduct / get-abduct-next)"},
     {":check-abducts", "independently verify every produced abduct"},

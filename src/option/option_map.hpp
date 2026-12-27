@@ -93,6 +93,12 @@ enum class SygusFilterSolMode : uint8_t {
     WEAK = 2,
 };
 
+enum class SygusEnumMode : uint8_t {
+    AUTO = 0,
+    FAST = 1,
+    SMART = 2,
+};
+
 enum class SygusInstSetting : uint8_t {
     OFF = 0,
     AUTO = 1,
@@ -284,6 +290,7 @@ public:
     bool sygus_inv_chc() const noexcept { return sygus_inv_chc_; }
     bool sygus_grammar_use_disj() const noexcept { return sygus_grammar_use_disj_; }
     SygusFilterSolMode sygus_filter_sol() const noexcept { return sygus_filter_sol_; }
+    SygusEnumMode sygus_enum() const noexcept { return sygus_enum_; }
     bool check_synth_sol() const noexcept { return check_synth_sol_; }
     bool produce_abducts() const noexcept { return produce_abducts_; }
     bool check_abducts() const noexcept { return check_abducts_; }
@@ -425,6 +432,7 @@ private:
     bool sygus_inv_chc_ = true;
     bool sygus_grammar_use_disj_ = true;
     SygusFilterSolMode sygus_filter_sol_ = SygusFilterSolMode::NONE;
+    SygusEnumMode sygus_enum_ = SygusEnumMode::AUTO;
     bool check_synth_sol_ = false;
     bool produce_abducts_ = false;
     bool check_abducts_ = false;
