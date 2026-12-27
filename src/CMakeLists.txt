@@ -143,6 +143,8 @@ add_library(helix_core STATIC
     sygus/sygus_grammar_cons.cpp
     sygus/sygus_grammar_norm.cpp
     sygus/sygus_enumerator.cpp
+    sygus/sygus_sampler.cpp
+    sygus/find_synth.cpp
     # proof
     proof/resolute_rules.cpp
     proof/proof_tracker.cpp
