@@ -805,9 +805,11 @@ SynthResult SygusSolver::run_synthesis(bool is_next) {
 
         // Fast path 4 (`:sygus-enum auto`): bounded SmartAstEnumerator for coupled multi-function
         // conjectures before falling back to bottom-up Cartesian CEGIS.
+        bool tried_auto_smart = false;
         if (enum_mode == SygusEnumMode::AUTO &&
             SmartAstEnumerator::is_coupled_multi_fun(conj) &&
             SmartAstEnumerator::is_supported(conj)) {
+            tried_auto_smart = true;
             SmartEnumOptions sopts;
             sopts.rewrite_level = to_rewrite_level(opts_.sygus_rewriter());
             sopts.minimize_grammar = opts_.sygus_min_grammar();
@@ -827,9 +829,47 @@ SynthResult SygusSolver::run_synthesis(bool is_next) {
                 return record_solution(std::move(*sres));
             }
         }
+
+        // General CEGIS synthesis engine (and check-synth-next fallback).
+        CegisOptions copts;
+        copts.rewrite_level = to_rewrite_level(opts_.sygus_rewriter());
+        copts.repair_const = opts_.sygus_repair_const();
+        copts.minimize_grammar = opts_.sygus_min_grammar();
+        copts.check_synth_sol = opts_.check_synth_sol();
+        copts.max_size = max_sz;
+        copts.sat_solver = opts_.sat_solver();
+
+        CegisEngine engine(th_, conj, std::move(copts), timeout_);
+        SynthResult res = engine.solve(blocked);
+        last_cegis_stats_ = engine.stats();
+
+        // Post-CEGIS fallback (`:sygus-enum auto`): if CegisEngine returns UNKNOWN on a conjecture
+        // with AnyConstant holes (e.g., >3 holes skipped by repair_const), try SmartAstEnumerator.
+        if (res.status == SynthStatus::UNKNOWN && enum_mode == SygusEnumMode::AUTO &&
+            !tried_auto_smart && SmartAstEnumerator::has_any_constant_grammar(conj) &&
+            SmartAstEnumerator::is_supported(conj)) {
+            SmartEnumOptions sopts;
+            sopts.rewrite_level = to_rewrite_level(opts_.sygus_rewriter());
+            sopts.minimize_grammar = opts_.sygus_min_grammar();
+            sopts.check_synth_sol = opts_.check_synth_sol();
+            sopts.max_size = max_sz;
+            sopts.max_total_size = 11u;
+            sopts.time_budget_ms = 2000;
+            sopts.sat_solver = opts_.sat_solver();
+
+            SmartAstEnumerator smart(th_, conj, std::move(sopts), timeout_);
+            auto sres = smart.solve(blocked);
+            last_smart_enum_stats_ = smart.stats();
+            if (sres.has_value() &&
+                (sres->status == SynthStatus::SOLUTION ||
+                 sres->status == SynthStatus::NO_SOLUTION)) {
+                return record_solution(std::move(*sres));
+            }
+        }
+        return record_solution(std::move(res));
     }
 
-    // General CEGIS synthesis engine (and check-synth-next fallback).
+    // Fallback when explicit `:sygus-enum smart` reports the conjecture unsupported.
     CegisOptions copts;
     copts.rewrite_level = to_rewrite_level(opts_.sygus_rewriter());
     copts.repair_const = opts_.sygus_repair_const();

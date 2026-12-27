@@ -965,6 +965,141 @@ void test_declare_const_and_define_fun_fallback() {
     }
 }
 
+void test_smart_enum_enhancements() {
+    // 10a. Associativity right-spine canonicalization compatible with commutative ordering
+    // (3-way sum x + y + z and non-commutative 3-way str.++).
+    {
+        std::string out = run_sygus_script(R"(
+            (set-logic LIA)
+            (synth-fun f ((x Int) (y Int) (z Int)) Int
+              ((I Int))
+              ((I Int (x y z (+ I I)))))
+            (declare-var a Int)
+            (declare-var b Int)
+            (declare-var c Int)
+            (constraint (= (f a b c) (+ a (+ b c))))
+            (check-synth)
+        )", "smart");
+        CHECK(out.find("infeasible") == std::string::npos);
+        CHECK(out.find("(define-fun f") != std::string::npos);
+    }
+    {
+        std::string out = run_sygus_script(R"(
+            (set-logic SLIA)
+            (synth-fun f ((x String) (y String) (z String)) String
+              ((S String))
+              ((S String (x y z (str.++ S S)))))
+            (declare-var a String)
+            (declare-var b String)
+            (declare-var c String)
+            (constraint (= (f a b c) (str.++ (str.++ a b) c)))
+            (check-synth)
+        )", "smart");
+        CHECK(out.find("infeasible") == std::string::npos);
+        CHECK(out.find("(define-fun f") != std::string::npos);
+    }
+
+    // 10b. Pure constant/hole folding soundness:
+    //   - With AnyConstant: (+ x C) solves f(x) = x + 7 cleanly.
+    //   - WITHOUT AnyConstant (restricted grammar only having 1 and +): MUST still solve f(x) = 2!
+    {
+        std::string out = run_sygus_script(R"(
+            (set-logic LIA)
+            (synth-fun f ((x Int)) Int
+              ((I Int))
+              ((I Int (x 1 (+ I I)))))
+            (declare-var a Int)
+            (constraint (= (f a) 2))
+            (check-synth)
+        )", "smart");
+        CHECK(out.find("infeasible") == std::string::npos);
+        CHECK(out.find("(define-fun f ((x Int)) Int (+ 1 1))") != std::string::npos);
+    }
+
+    // 10c. Array synthesis (single & coupled multi-function) directly in SmartAstEnumerator.
+    {
+        std::string out = run_sygus_script(R"(
+            (set-logic ALIA)
+            (synth-fun f ((a (Array Int Int)) (i Int)) Int
+              ((I Int))
+              ((I Int (i 0 1 (select a I) (+ I I)))))
+            (declare-var arr (Array Int Int))
+            (declare-var idx Int)
+            (constraint (= (f arr idx) (+ (select arr idx) 1)))
+            (check-synth)
+        )", "smart");
+        CHECK(out.find("infeasible") == std::string::npos);
+        CHECK(out.find("(define-fun f") != std::string::npos);
+    }
+    {
+        std::string out = run_sygus_script(R"(
+            (set-logic ALIA)
+            (synth-fun f ((a (Array Int Int)) (i Int) (v Int)) (Array Int Int)
+              ((A (Array Int Int)))
+              ((A (Array Int Int) (a (store A i v)))))
+            (synth-fun g ((a (Array Int Int)) (i Int)) Int
+              ((I Int))
+              ((I Int (i (select a I)))))
+            (declare-var arr (Array Int Int))
+            (declare-var idx Int)
+            (declare-var val Int)
+            (constraint (= (g (f arr idx val) idx) val))
+            (check-synth)
+        )", "auto");
+        CHECK(out.find("infeasible") == std::string::npos);
+        CHECK(out.find("(define-fun f") != std::string::npos);
+        CHECK(out.find("(define-fun g") != std::string::npos);
+    }
+
+    // 10d. FloatingPoint synthesis (Float16) with fp.abs / fp.neg directly in SmartAstEnumerator.
+    {
+        std::string out = run_sygus_script(R"(
+            (set-logic ALL)
+            (synth-fun f ((x (_ FloatingPoint 5 11))) (_ FloatingPoint 5 11)
+              ((F (_ FloatingPoint 5 11)))
+              ((F (_ FloatingPoint 5 11) (x (fp.neg F) (fp.abs F)))))
+            (declare-var a (_ FloatingPoint 5 11))
+            (constraint (= (f a) (fp.abs a)))
+            (check-synth)
+        )", "smart");
+        CHECK(out.find("infeasible") == std::string::npos);
+        CHECK(out.find("(define-fun f") != std::string::npos);
+    }
+
+    // 10e. Default :sygus-enum auto dispatches single-fun user grammar with AnyConstant (>3 holes!).
+    {
+        std::string out = run_sygus_script(R"(
+            (set-logic LIA)
+            (synth-fun f ((x Int)) Int
+              ((S Int) (C Int))
+              ((S Int ((+ (+ x C) (+ C (+ C C)))))
+               (C Int ((Constant Int)))))
+            (declare-var a Int)
+            (constraint (= (f a) (+ a 100)))
+            (check-synth)
+        )", "auto");
+        CHECK(out.find("infeasible") == std::string::npos);
+        CHECK(out.find("(define-fun f") != std::string::npos);
+    }
+
+    // 10f. Constraint literal seed extraction solves point-specific LIA linear template cleanly.
+    {
+        std::string out = run_sygus_script(R"(
+            (set-logic LIA)
+            (synth-fun f ((x Int)) Int
+              ((I Int) (C Int))
+              ((I Int (x C (+ I I) (* C x)))
+               (C Int ((Constant Int)))))
+            (declare-var a Int)
+            (constraint (=> (= a 42) (= (f a) 133)))
+            (constraint (= (f a) (+ (* 3 a) 7)))
+            (check-synth)
+        )", "smart");
+        CHECK(out.find("infeasible") == std::string::npos);
+        CHECK(out.find("(define-fun f") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -977,6 +1112,7 @@ int main() {
     test_infeasible_vs_bounded_max_size();
     test_string_fallback_and_script_modes();
     test_declare_const_and_define_fun_fallback();
+    test_smart_enum_enhancements();
     std::cout << "test_sygus_smart_enum: ALL PASSED\n";
     return 0;
 }

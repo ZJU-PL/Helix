@@ -494,10 +494,12 @@ void test_finite_infeasible_and_syntax_preservation() {
         CHECK(res.status == SynthStatus::UNKNOWN);
     }
 
-    // Soundness: acyclic 4-hole AnyConstant skeleton (>3 holes skipped) MUST return UNKNOWN.
+    // Soundness: acyclic 4-hole AnyConstant skeleton (>3 holes skipped) MUST return UNKNOWN in CegisEngine.
     {
         Theory th(Logics::all_logic());
-        SygusSolver solver(th, opts);
+        OptionMap fast_opts = opts;
+        fast_opts.set(smtlib::OPT_SYGUS_ENUM, std::string("fast"));
+        SygusSolver solver(th, fast_opts);
         TermVariable* px = th.create_term_variable("x", th.int_sort());
 
         SygusGrammar g;

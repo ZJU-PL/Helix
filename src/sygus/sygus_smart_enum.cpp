@@ -28,19 +28,27 @@ enum class ConstTag : uint8_t { NONE = 0, ZERO, ONE, TRUE_VAL, FALSE_VAL, EMPTY_
 constexpr uint8_t kHasZero = 1u << 0;
 constexpr uint8_t kHasTrue = 1u << 1;
 constexpr uint8_t kHasFalse = 1u << 2;
+constexpr uint8_t kHasAnyConst = 1u << 3;
 
 bool is_concrete_const_sort(const Sort* s) noexcept {
     if (!s) return false;
     const Sort* rs = s->real_sort();
     return rs->is_bool_sort() || rs->is_int_sort() || rs->is_real_sort() ||
-           rs->is_bitvec_sort() || rs->is_string_sort();
+           rs->is_bitvec_sort() || rs->is_string_sort() ||
+           rs->is_fp_sort() || rs->is_rm_sort();
 }
 
 bool is_supported_sort(const Sort* s) noexcept {
     if (!s) return false;
     const Sort* rs = s->real_sort();
-    return is_concrete_const_sort(rs) ||
-           (!rs->is_internal() && !rs->is_datatype_sort() && !rs->is_parametric());
+    if (is_concrete_const_sort(rs)) return true;
+    if (rs->is_array_sort()) {
+        return rs->args().size() == 2 &&
+               is_supported_sort(rs->args()[0]) &&
+               is_supported_sort(rs->args()[1]);
+    }
+    return !rs->is_internal() && !rs->is_datatype_sort() && !rs->is_parametric() &&
+           !rs->is_reglan_sort() && !rs->is_finite_field_sort();
 }
 
 // Generic DAG walker returning false as soon as `visit(t)` returns false.
@@ -118,6 +126,33 @@ bool is_commutative_op(std::string_view op) noexcept {
            op == smtlib::BVNAND || op == smtlib::BVNOR || op == smtlib::BVXNOR || op == smtlib::BVCOMP;
 }
 
+bool is_associative_op(std::string_view op) noexcept {
+    return op == smtlib::PLUS || op == smtlib::MUL || op == smtlib::AND || op == smtlib::OR ||
+           op == smtlib::XOR || op == smtlib::BVADD || op == smtlib::BVMUL || op == smtlib::BVAND ||
+           op == smtlib::BVOR || op == smtlib::BVXOR || op == smtlib::STR_CONCAT;
+}
+
+bool is_total_builtin_op(std::string_view op) noexcept {
+    return op == smtlib::PLUS || op == smtlib::MINUS || op == smtlib::MUL || op == smtlib::ABS ||
+           op == smtlib::LT || op == smtlib::LEQ || op == smtlib::GT || op == smtlib::GEQ ||
+           op == smtlib::EQUALS || op == smtlib::DISTINCT ||
+           op == smtlib::AND || op == smtlib::OR || op == smtlib::XOR || op == smtlib::NOT ||
+           op == smtlib::IMPLIES || op == smtlib::ITE ||
+           op == smtlib::BVADD || op == smtlib::BVSUB || op == smtlib::BVMUL ||
+           op == smtlib::BVAND || op == smtlib::BVOR || op == smtlib::BVXOR ||
+           op == smtlib::BVNAND || op == smtlib::BVNOR || op == smtlib::BVXNOR ||
+           op == smtlib::BVNEG || op == smtlib::BVNOT || op == smtlib::BVCOMP ||
+           op == smtlib::BVSHL || op == smtlib::BVLSHR || op == smtlib::BVASHR ||
+           op == smtlib::BVULT || op == smtlib::BVULE || op == smtlib::BVUGT || op == smtlib::BVUGE ||
+           op == smtlib::BVSLT || op == smtlib::BVSLE || op == smtlib::BVSGT || op == smtlib::BVSGE ||
+           op == smtlib::CONCAT || op == smtlib::EXTRACT ||
+           op == smtlib::ZERO_EXTEND || op == smtlib::SIGN_EXTEND ||
+           op == smtlib::STR_CONCAT || op == smtlib::STR_LEN ||
+           op == smtlib::STR_PREFIXOF || op == smtlib::STR_SUFFIXOF ||
+           op == smtlib::STR_CONTAINS || op == smtlib::STR_REPLACE ||
+           op == smtlib::STR_SUBSTR || op == smtlib::STR_INDEXOF || op == smtlib::STR_AT;
+}
+
 ConstTag classify_rule_const(const GrammarRule& r) {
     if (r.kind == GrammarRule::Kind::OP_APP && r.arg_nts.empty()) {
         if (r.effective_op_name() == smtlib::TRUE_SYM) return ConstTag::TRUE_VAL;
@@ -180,6 +215,7 @@ struct GrammarInfo {
                 }
                 if (r.kind == GrammarRule::Kind::ANY_CONSTANT) {
                     Sort* rs = g.nt(nt).sort->real_sort();
+                    if (is_concrete_const_sort(rs)) nt_const_mask[nt] |= kHasAnyConst;
                     if (rs->is_bool_sort()) nt_const_mask[nt] |= (kHasTrue | kHasFalse);
                     else if (rs->is_int_sort() || rs->is_real_sort() || rs->is_bitvec_sort()) nt_const_mask[nt] |= kHasZero;
                 } else {
@@ -309,7 +345,154 @@ std::vector<std::vector<Term*>> build_seed_points(Theory& th, const SynthConject
             seeds.push_back(std::move(pt));
         }
     }
+
+    // Also harvest concrete literals occurring in constraints (e.g., direct PBE/point values)
+    // as up to 4 additional domain-relevant seed points.
+    std::unordered_map<const Sort*, std::vector<Term*>> sort_lits;
+    auto record_lit = [&](Term* t) {
+        if (!t || !t->sort()) return;
+        Sort* rs = t->sort()->real_sort();
+        if (!rs->is_int_sort() && !rs->is_real_sort() && !rs->is_bitvec_sort() && !rs->is_string_sort()) return;
+        auto& vec = sort_lits[rs];
+        if (vec.size() < 6 && std::find(vec.begin(), vec.end(), t) == vec.end()) vec.push_back(t);
+    };
+    for (Term* c : conj.constraints) {
+        walk_term(c, [&](const Term* t) {
+            if (t->is_constant()) {
+                record_lit(const_cast<Term*>(t));
+            } else if (t->is_application()) {
+                const auto* app = t->as_app();
+                if (app->function()->name() == smtlib::MINUS && app->num_params() == 1 &&
+                    app->param(0)->is_constant()) {
+                    record_lit(const_cast<Term*>(t));
+                }
+            }
+            return true;
+        });
+    }
+    if (!sort_lits.empty()) {
+        size_t max_lits = 0;
+        for (TermVariable* v : conj.vars) {
+            auto it = sort_lits.find(v->sort()->real_sort());
+            if (it != sort_lits.end()) max_lits = std::max(max_lits, it->second.size());
+        }
+        size_t added = 0;
+        for (size_t li = 0; li < max_lits && added < 4; ++li) {
+            std::vector<Term*> pt;
+            SamplePoint sp;
+            bool used_lit = false;
+            for (size_t vi = 0; vi < conj.vars.size(); ++vi) {
+                Sort* rs = conj.vars[vi]->sort()->real_sort();
+                Term* v = nullptr;
+                if (auto it = sort_lits.find(rs); it != sort_lits.end() && !it->second.empty()) {
+                    v = it->second[(li + vi) % it->second.size()];
+                    used_lit = true;
+                } else {
+                    v = mk_val(rs, static_cast<int64_t>(li % 3), vi);
+                }
+                pt.push_back(v);
+                sp.push_back(SygusEvaluator::from_term_static(v));
+            }
+            if (!used_lit || std::find(seeds.begin(), seeds.end(), pt) != seeds.end()) continue;
+            bool assume_false = false;
+            for (Term* a : conj.assumes) {
+                ConcreteValue av = eval.eval_point(a, sp, conj.vars);
+                if (av.is_bool() && !av.as_bool()) { assume_false = true; break; }
+            }
+            if (!assume_false) {
+                seeds.push_back(std::move(pt));
+                ++added;
+            }
+        }
+    }
     return seeds;
+}
+
+std::string select_worker_logic(const SynthConjecture& conj,
+                                std::span<Term* const> prep_assumes,
+                                std::span<Term* const> prep_constraints,
+                                const std::vector<GrammarInfo>& ginfos) {
+    bool has_int = false, has_real = false, has_bv = false, has_str = false;
+    bool has_arr = false, has_fp = false, has_uf = false, has_nl = false;
+
+    std::unordered_set<const FunctionSymbol*> synth_set;
+    for (const auto& sf : conj.synth_funs) if (sf.fn) synth_set.insert(sf.fn);
+
+    auto inspect_sort = [&](auto& self, const Sort* s) -> void {
+        if (!s) return;
+        const Sort* rs = s->real_sort();
+        if (rs->is_int_sort()) has_int = true;
+        else if (rs->is_real_sort()) has_real = true;
+        else if (rs->is_bitvec_sort()) has_bv = true;
+        else if (rs->is_string_sort()) has_str = true;
+        else if (rs->is_fp_sort() || rs->is_rm_sort()) has_fp = true;
+        else if (rs->is_array_sort()) {
+            has_arr = true;
+            for (const Sort* a : rs->args()) self(self, a);
+        } else if (!rs->is_bool_sort()) {
+            has_uf = true;
+        }
+    };
+    auto inspect_op = [&](std::string_view op, const FunctionSymbol* fn) {
+        if (op == smtlib::MUL || op == smtlib::DIV || op == smtlib::MOD || op == smtlib::DIVIDE ||
+            op == smtlib::TO_INT || op == smtlib::TO_REAL) {
+            has_nl = true;
+        }
+        if (fn && fn->is_uninterpreted() && !fn->is_defined() && !synth_set.count(fn) &&
+            fn->num_params() > 0) {
+            has_uf = true;
+        }
+    };
+    auto inspect_term = [&](const Term* root) {
+        walk_term(root, [&](const Term* t) {
+            inspect_sort(inspect_sort, t->sort());
+            if (t->is_application()) {
+                const FunctionSymbol* fn = t->as_app()->function();
+                inspect_op(fn->name(), fn);
+            }
+            return true;
+        });
+    };
+
+    for (TermVariable* v : conj.vars) inspect_sort(inspect_sort, v->sort());
+    for (Term* a : prep_assumes) inspect_term(a);
+    for (Term* c : prep_constraints) inspect_term(c);
+    for (const auto& gi : ginfos) {
+        const auto& g = gi.sf->grammar;
+        inspect_sort(inspect_sort, gi.sf->ret_sort);
+        for (TermVariable* p : gi.sf->params) inspect_sort(inspect_sort, p->sort());
+        for (const auto& nt : g.nonterminals) {
+            inspect_sort(inspect_sort, nt.sort);
+            for (const auto& r : nt.rules) {
+                if (r.payload) inspect_term(r.payload);
+                if (r.kind == GrammarRule::Kind::OP_APP) inspect_op(r.effective_op_name(), r.op_sym);
+            }
+        }
+    }
+
+    if (has_fp) {
+        if (!has_int && !has_real && !has_str && !has_uf) {
+            if (has_arr) return "QF_ABVFP";
+            if (has_bv) return "QF_BVFP";
+            return "QF_FP";
+        }
+        return "ALL";
+    }
+    if (has_str) {
+        if (!has_real && !has_bv && !has_arr && !has_uf && !has_nl) return "QF_SLIA";
+        return "QF_ALL";
+    }
+    if ((has_int && has_real) || (has_bv && (has_int || has_real))) return "QF_ALL";
+    if (has_arr) {
+        if (has_bv) return "QF_AUFBV";
+        if (has_int) return has_nl ? "QF_AUFNIA" : "QF_AUFLIA";
+        if (has_real) return has_nl ? "QF_ALL" : "QF_AUFLRA";
+        return "QF_ALL";
+    }
+    if (has_bv) return has_uf ? "QF_UFBV" : "QF_BV";
+    if (has_int) return has_nl ? (has_uf ? "QF_UFNIA" : "QF_NIA") : (has_uf ? "QF_UFLIA" : "QF_LIA");
+    if (has_real) return has_nl ? (has_uf ? "QF_UFNRA" : "QF_NRA") : (has_uf ? "QF_UFLRA" : "QF_LRA");
+    return "QF_UF";
 }
 
 Term* mk_and_vec(Theory& th, std::span<Term* const> a) {
@@ -377,19 +560,20 @@ public:
             wopts_->set(":sat-solver", opts_.sat_solver);
 
         solver_ = std::make_unique<HelixSolver>(*wopts_);
-        solver_->set_logic("ALL");
-        TermTranslatorOptions tropts{true, false, true};
-        to_w_ = std::make_unique<TermTranslator>(parent_th_, solver_->theory(), tropts);
-        from_w_ = std::make_unique<TermTranslator>(solver_->theory(), parent_th_, tropts);
-        to_w_->clone_declarations();
-
-        for (size_t j = 0; j < conj_.synth_funs.size(); ++j) fn_to_idx_[conj_.synth_funs[j].fn] = j;
         auto prep = [&](Term* t) {
             Term* r = strip_annotations(formula_unlet(t));
             return parent_th_.has_defined_funs() ? expand_definitions(parent_th_, r) : r;
         };
         for (Term* a : conj_.assumes) prep_assumes_.push_back(prep(a));
         for (Term* c : conj_.constraints) prep_constraints_.push_back(prep(c));
+
+        solver_->set_logic(select_worker_logic(conj_, prep_assumes_, prep_constraints_, ginfos_));
+        TermTranslatorOptions tropts{true, false, true};
+        to_w_ = std::make_unique<TermTranslator>(parent_th_, solver_->theory(), tropts);
+        from_w_ = std::make_unique<TermTranslator>(solver_->theory(), parent_th_, tropts);
+        to_w_->clone_declarations();
+
+        for (size_t j = 0; j < conj_.synth_funs.size(); ++j) fn_to_idx_[conj_.synth_funs[j].fn] = j;
 
         encs_.resize(conj_.synth_funs.size());
         for (size_t j = 0; j < conj_.synth_funs.size(); ++j) {
@@ -895,13 +1079,23 @@ private:
                 Term* sr = fe.sel[u].at(fid);
                 const size_t a = r.arg_nts.size();
 
-                // 1. Double negation op(op(X)) -> X iff inner child NT == nt.
-                if (a == 1 && u + 1 < K &&
-                    (op == smtlib::NOT || op == smtlib::BVNOT || op == smtlib::BVNEG || op == smtlib::MINUS)) {
+                const bool total_builtin =
+                    is_total_builtin_op(op) &&
+                    (!r.op_sym || (!r.op_sym->is_uninterpreted() && !r.op_sym->is_defined()));
+
+                // 1. Unary operators: double negation op(op(X)) -> X, and pure const/hole folding.
+                if (a == 1 && u + 1 < K) {
+                    const bool is_involution =
+                        (op == smtlib::NOT || op == smtlib::BVNOT || op == smtlib::BVNEG || op == smtlib::MINUS);
                     for (uint32_t cfid : fe.eligible_rules[u + 1]) {
+                        if (gi.flat_rules[cfid].nt != r.arg_nts[0]) continue;
                         const auto& cr = gi.rule(cfid);
-                        if (gi.flat_rules[cfid].nt == r.arg_nts[0] && cr.kind == GrammarRule::Kind::OP_APP &&
+                        if (is_involution && cr.kind == GrammarRule::Kind::OP_APP &&
                             cr.arg_nts.size() == 1 && cr.effective_op_name() == op && cr.arg_nts[0] == nt) {
+                            forbid(std::array<Term*, 2>{sr, fe.sel[u + 1].at(cfid)});
+                        } else if ((cmask & kHasAnyConst) != 0 && total_builtin &&
+                                   (cr.kind == GrammarRule::Kind::CONSTANT ||
+                                    cr.kind == GrammarRule::Kind::ANY_CONSTANT)) {
                             forbid(std::array<Term*, 2>{sr, fe.sel[u + 1].at(cfid)});
                         }
                     }
@@ -910,7 +1104,7 @@ private:
                 // 2. Binary operators.
                 if (a == 2 && u + 2 < K) {
                     const NtId n0 = r.arg_nts[0], n1 = r.arg_nts[1];
-                    // 2a. Commutative child ordering (only when n0 == n1).
+                    // 2a. Commutative child ordering (only when n0 == n1): size(left) <= size(right).
                     if (n0 == n1 && is_commutative_op(op)) {
                         for (const auto& [v1, ev1] : fe.edge[u][1]) {
                             for (const auto& [e, eu] : fe.sub_end[u]) {
@@ -929,6 +1123,20 @@ private:
                                         forbid(std::array<Term*, 5>{sr, vit->second, eit->second,
                                                                     fe.sel[u + 1].at(r0), fe.sel[u + 2].at(r1)});
                                 }
+                            }
+                        }
+                    }
+
+                    // 2a-bis. Associativity right-spine canonicalization: forbid left-nesting
+                    // op(op(A, B), C) when all child NTs equal `nt`. Strictly compatible with 2a's
+                    // size(left) <= size(right) since every multiset sorted non-decreasingly fits a right-spine.
+                    if (is_associative_op(op) && n0 == nt && n1 == nt) {
+                        for (uint32_t cfid : fe.eligible_rules[u + 1]) {
+                            if (gi.flat_rules[cfid].nt != nt) continue;
+                            const auto& cr = gi.rule(cfid);
+                            if (cr.kind == GrammarRule::Kind::OP_APP && cr.arg_nts.size() == 2 &&
+                                cr.effective_op_name() == op && cr.arg_nts[0] == nt && cr.arg_nts[1] == nt) {
+                                forbid(std::array<Term*, 2>{sr, fe.sel[u + 1].at(cfid)});
                             }
                         }
                     }
@@ -960,6 +1168,28 @@ private:
                         for (uint32_t r1 : fe.eligible_rules[v1]) {
                             if (gi.flat_rules[r1].nt == n1 && prune_const(gi.flat_rules[r1].const_tag, false))
                                 forbid(std::array<Term*, 3>{sr, ev1, fe.sel[v1].at(r1)});
+                        }
+                    }
+
+                    // 2b-bis. Pure constant/hole folding: if parent NT has AnyConstant,
+                    // op(const/hole, const/hole) collapses to a single size-1 AnyConstant.
+                    if ((cmask & kHasAnyConst) != 0 && total_builtin &&
+                        gi.nt_flat_rules[n0].size() <= 24 && gi.nt_flat_rules[n1].size() <= 24) {
+                        if (auto vit = fe.edge[u][1].find(u + 2); vit != fe.edge[u][1].end()) {
+                            for (uint32_t r0 : fe.eligible_rules[u + 1]) {
+                                const auto& g0 = gi.rule(r0);
+                                if (gi.flat_rules[r0].nt != n0 ||
+                                    (g0.kind != GrammarRule::Kind::CONSTANT &&
+                                     g0.kind != GrammarRule::Kind::ANY_CONSTANT)) continue;
+                                for (uint32_t r1 : fe.eligible_rules[u + 2]) {
+                                    const auto& g1 = gi.rule(r1);
+                                    if (gi.flat_rules[r1].nt != n1 ||
+                                        (g1.kind != GrammarRule::Kind::CONSTANT &&
+                                         g1.kind != GrammarRule::Kind::ANY_CONSTANT)) continue;
+                                    forbid(std::array<Term*, 4>{sr, vit->second,
+                                                                fe.sel[u + 1].at(r0), fe.sel[u + 2].at(r1)});
+                                }
+                            }
                         }
                     }
 
@@ -1178,6 +1408,17 @@ bool SmartAstEnumerator::is_coupled_multi_fun(const SynthConjecture& conj) {
     return false;
 }
 
+bool SmartAstEnumerator::has_any_constant_grammar(const SynthConjecture& conj) {
+    for (const auto& sf : conj.synth_funs) {
+        for (const auto& nt : sf.grammar.nonterminals) {
+            for (const auto& r : nt.rules) {
+                if (r.kind == GrammarRule::Kind::ANY_CONSTANT) return true;
+            }
+        }
+    }
+    return false;
+}
+
 SynthResult SmartAstEnumerator::finalize_solution(std::span<Term* const> bodies) {
     if (opts_.check_synth_sol) {
         std::string err;
@@ -1249,6 +1490,17 @@ std::optional<SynthResult> SmartAstEnumerator::solve(
 
     SynthVerifier verifier(th_, conj_, parent_timeout_, opts_.sat_solver);
     std::vector<std::vector<Term*>> cex_pool = build_seed_points(th_, conj_);
+    std::unordered_set<std::string> failed_rw_keys;
+    auto make_rw_key = [&](const std::vector<Term*>& bodies) -> std::string {
+        std::string key;
+        for (Term* b : bodies) {
+            Term* rb = (opts_.rewrite_level != RewriteLevel::NONE) ? rewriter.rewrite(b) : b;
+            if (!rb) rb = b;
+            if (!key.empty()) key.push_back(':');
+            key += std::to_string(rb->id());
+        }
+        return key;
+    };
     bool saw_incomplete = false;
 
     for (uint32_t total_S = min_total; total_S <= max_total; ++total_S) {
@@ -1321,6 +1573,12 @@ std::optional<SynthResult> SmartAstEnumerator::solve(
                     continue;
                 }
 
+                std::string rw_key = make_rw_key(dec.bodies);
+                if (failed_rw_keys.count(rw_key) > 0) {
+                    enc.assert_term(dec.exact_block_clause);
+                    continue;
+                }
+
                 int64_t v_to = opts_.verify_timeout_ms;
                 if (int64_t rem = remaining_budget_ms(); rem > 0)
                     v_to = (v_to > 0) ? std::min(v_to, rem) : rem;
@@ -1334,6 +1592,7 @@ std::optional<SynthResult> SmartAstEnumerator::solve(
                 }
                 enc.assert_term(dec.exact_block_clause);
                 if (vr.status == LBool::SAT) {
+                    failed_rw_keys.insert(std::move(rw_key));
                     if (!conj_.vars.empty() && vr.cex_terms.size() == conj_.vars.size() &&
                         std::find(cex_pool.begin(), cex_pool.end(), vr.cex_terms) == cex_pool.end()) {
                         cex_pool.push_back(vr.cex_terms);

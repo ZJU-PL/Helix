@@ -50,6 +50,7 @@ public:
 
     static bool is_supported(const SynthConjecture& conj);
     static bool is_coupled_multi_fun(const SynthConjecture& conj);
+    static bool has_any_constant_grammar(const SynthConjecture& conj);
 
     // Returns std::nullopt when unsupported (caller falls back to CegisEngine);
     // otherwise returns SOLUTION, NO_SOLUTION (only on exhaustive finite UNSAT), or UNKNOWN.
