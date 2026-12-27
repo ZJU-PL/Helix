@@ -503,6 +503,7 @@ void context::detach_ast(ast_ref* a) noexcept {
 
 ast_ref* context::wrap_term(Term* t) {
     if (!t) return nullptr;
+    flush_dec_refs();
     if (auto it = term_cache_.find(t); it != term_cache_.end()) return it->second;
     auto* r = new ast_ref(*this, t);
     term_cache_.emplace(t, r);
@@ -511,6 +512,7 @@ ast_ref* context::wrap_term(Term* t) {
 
 ast_ref* context::wrap_sort(Sort* s) {
     if (!s) return nullptr;
+    flush_dec_refs();
     if (auto it = sort_cache_.find(s); it != sort_cache_.end()) return it->second;
     auto* r = new ast_ref(*this, s);
     sort_cache_.emplace(s, r);
@@ -519,6 +521,7 @@ ast_ref* context::wrap_sort(Sort* s) {
 
 ast_ref* context::wrap_fun(FunctionSymbol* f) {
     if (!f) return nullptr;
+    flush_dec_refs();
     if (auto it = fun_cache_.find(f); it != fun_cache_.end()) return it->second;
     auto* r = new ast_ref(*this, f);
     fun_cache_.emplace(f, r);

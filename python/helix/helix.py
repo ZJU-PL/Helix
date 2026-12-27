@@ -5973,3 +5973,267 @@ class Fixedpoint(HelixPPObject):
 
     def __repr__(self):
         return self.sexpr()
+
+
+# =========================================================================
+# User Propagator (Z3Py-compatible custom theory / search heuristic plugin)
+# =========================================================================
+
+
+class UserPropagateBase:
+    """Base class for user-defined theory propagators and branching heuristics.
+
+    Attach to a `Solver` instance `s` via `super().__init__(s)`, override `push()`
+    and `pop(num_scopes)` to maintain backtrackable state, and register callbacks
+    with `add_fixed`, `add_final`, `add_eq`, `add_diseq`, `add_created`, and
+    `add_decide`. Inside callbacks, emit justified consequences/conflicts via
+    `propagate(conseq, ids, eqs=())` / `conflict(deps, eqs=())`, steer branching
+    with `next_split(e, idx=0, phase=0)`, or dynamically watch expressions via
+    `add(e)`.
+    """
+
+    def __init__(self, s, ctx=None):
+        _hx_assert(s is None or isinstance(s, Solver), "Solver or None expected")
+        self._solver_ref = weakref.ref(s) if s is not None else None
+        self.ctx = s.ctx if s is not None else get_ctx(ctx)
+        self.cb = None
+        self._fixed_cb = None
+        self._final_cb = None
+        self._eq_cb = None
+        self._diseq_cb = None
+        self._created_cb = None
+        self._decide_cb = None
+
+        def _push_tramp(_uctx, cb):
+            self.cb = cb
+            self.push()
+
+        def _pop_tramp(_uctx, cb, num_scopes):
+            self.cb = cb
+            self.pop(int(num_scopes))
+
+        def _fresh_tramp(_uctx, _new_ctx):
+            return None
+
+        self._push_cb = USER_PROP_PUSH_CB(_push_tramp)
+        self._pop_cb = USER_PROP_POP_CB(_pop_tramp)
+        self._fresh_cb = USER_PROP_FRESH_CB(_fresh_tramp)
+
+        if s is not None:
+            # Keep strong reference on Solver without creating a reference cycle.
+            s._user_propagator = self
+            Helix_solver_propagate_init(
+                self.ctx.ref(),
+                s.solver,
+                None,
+                self._push_cb,
+                self._pop_cb,
+                self._fresh_cb,
+            )
+
+    @property
+    def solver(self):
+        return self._solver_ref() if self._solver_ref is not None else None
+
+    def ctx_ref(self):
+        return self.ctx.ref()
+
+    def push(self):
+        """Called when the solver opens a new backtracking scope."""
+        pass
+
+    def pop(self, num_scopes):
+        """Called when the solver backtracks `num_scopes` scopes."""
+        pass
+
+    def fresh(self, new_ctx):
+        """Return a fresh propagator instance for a cloned context (optional)."""
+        return self
+
+    def add_fixed(self, fixed_eh):
+        """Register `fixed_eh(expr, val)` invoked when a watched expression gets a fixed value."""
+        if self.solver is None:
+            return
+        if fixed_eh is None:
+            self._fixed_cb = None
+            Helix_solver_propagate_fixed(self.ctx.ref(), self.solver.solver, None)
+            return
+
+        def _tramp(_uctx, cb, t_ptr, v_ptr):
+            self.cb = cb
+            et = _to_expr_ref(Ast(t_ptr), self.ctx)
+            ev = _to_expr_ref(Ast(v_ptr), self.ctx)
+            fixed_eh(et, ev)
+
+        self._fixed_cb = USER_PROP_FIXED_CB(_tramp)
+        Helix_solver_propagate_fixed(self.ctx.ref(), self.solver.solver, self._fixed_cb)
+
+    def add_final(self, final_eh):
+        """Register `final_eh()` invoked before the solver reports `sat`."""
+        if self.solver is None:
+            return
+        if final_eh is None:
+            self._final_cb = None
+            Helix_solver_propagate_final(self.ctx.ref(), self.solver.solver, None)
+            return
+
+        def _tramp(_uctx, cb):
+            self.cb = cb
+            final_eh()
+
+        self._final_cb = USER_PROP_FINAL_CB(_tramp)
+        Helix_solver_propagate_final(self.ctx.ref(), self.solver.solver, self._final_cb)
+
+    def add_eq(self, eq_eh):
+        """Register `eq_eh(x, y)` invoked when two watched expressions become equal."""
+        if self.solver is None:
+            return
+        if eq_eh is None:
+            self._eq_cb = None
+            Helix_solver_propagate_eq(self.ctx.ref(), self.solver.solver, None)
+            return
+
+        def _tramp(_uctx, cb, lx_ptr, ly_ptr):
+            self.cb = cb
+            ex = _to_expr_ref(Ast(lx_ptr), self.ctx)
+            ey = _to_expr_ref(Ast(ly_ptr), self.ctx)
+            eq_eh(ex, ey)
+
+        self._eq_cb = USER_PROP_EQ_CB(_tramp)
+        Helix_solver_propagate_eq(self.ctx.ref(), self.solver.solver, self._eq_cb)
+
+    def add_diseq(self, diseq_eh):
+        """Register `diseq_eh(x, y)` invoked when two watched expressions become distinct."""
+        if self.solver is None:
+            return
+        if diseq_eh is None:
+            self._diseq_cb = None
+            Helix_solver_propagate_diseq(self.ctx.ref(), self.solver.solver, None)
+            return
+
+        def _tramp(_uctx, cb, lx_ptr, ly_ptr):
+            self.cb = cb
+            ex = _to_expr_ref(Ast(lx_ptr), self.ctx)
+            ey = _to_expr_ref(Ast(ly_ptr), self.ctx)
+            diseq_eh(ex, ey)
+
+        self._diseq_cb = USER_PROP_EQ_CB(_tramp)
+        Helix_solver_propagate_diseq(self.ctx.ref(), self.solver.solver, self._diseq_cb)
+
+    def add_created(self, created_eh):
+        """Register `created_eh(app)` invoked when a custom function declared via `declare_fun` is created."""
+        if self.solver is None:
+            return
+        if created_eh is None:
+            self._created_cb = None
+            Helix_solver_propagate_created(self.ctx.ref(), self.solver.solver, None)
+            return
+
+        def _tramp(_uctx, cb, t_ptr):
+            self.cb = cb
+            et = _to_expr_ref(Ast(t_ptr), self.ctx)
+            created_eh(et)
+
+        self._created_cb = USER_PROP_CREATED_CB(_tramp)
+        Helix_solver_propagate_created(self.ctx.ref(), self.solver.solver, self._created_cb)
+
+    def add_decide(self, decide_eh):
+        """Register `decide_eh(expr, idx, is_pos)` invoked to customize CDCL branching."""
+        if self.solver is None:
+            return
+        if decide_eh is None:
+            self._decide_cb = None
+            Helix_solver_propagate_decide(self.ctx.ref(), self.solver.solver, None)
+            return
+
+        def _tramp(_uctx, cb, t_ptr, idx, is_pos):
+            self.cb = cb
+            et = _to_expr_ref(Ast(t_ptr), self.ctx)
+            decide_eh(et, int(idx), bool(is_pos))
+
+        self._decide_cb = USER_PROP_DECIDE_CB(_tramp)
+        Helix_solver_propagate_decide(self.ctx.ref(), self.solver.solver, self._decide_cb)
+
+    def add(self, e):
+        """Register expression `e` to be watched by this propagator and return `e`."""
+        _hx_assert(isinstance(e, ExprRef), "ExprRef expected")
+        _hx_assert(e.ctx == self.ctx, "Context mismatch")
+        if self.cb is not None:
+            Helix_solver_propagate_register_cb(self.ctx.ref(), self.cb, e.as_ast())
+        elif self.solver is not None:
+            Helix_solver_propagate_register(self.ctx.ref(), self.solver.solver, e.as_ast())
+        return e
+
+    def propagate(self, e, ids, eqs=()):
+        """Propagate Boolean consequence `e` justified by fixed expressions `ids` and equalities `eqs`."""
+        _hx_assert(self.cb is not None, "propagate() must be called inside a user propagator callback")
+        bs = BoolSort(self.ctx)
+        conseq = bs.cast(e)
+        fixed_list = list(ids) if ids is not None else []
+        n_fixed = len(fixed_list)
+        if n_fixed > 0:
+            _fixed = (Ast * n_fixed)(*[x.as_ast() for x in fixed_list])
+        else:
+            _fixed = None
+
+        eq_list = list(eqs) if eqs is not None else []
+        n_eqs = len(eq_list)
+        if n_eqs > 0:
+            _lhs = (Ast * n_eqs)(*[pair[0].as_ast() for pair in eq_list])
+            _rhs = (Ast * n_eqs)(*[pair[1].as_ast() for pair in eq_list])
+        else:
+            _lhs = None
+            _rhs = None
+
+        return Helix_solver_propagate_consequence(
+            self.ctx.ref(),
+            self.cb,
+            n_fixed,
+            _fixed,
+            n_eqs,
+            _lhs,
+            _rhs,
+            conseq.as_ast(),
+        )
+
+    def conflict(self, deps, eqs=()):
+        """Emit a conflict clause justified by fixed expressions `deps` and equalities `eqs`."""
+        return self.propagate(BoolVal(False, self.ctx), deps, eqs)
+
+    def next_split(self, e, idx=0, phase=0):
+        """Request the solver's next decision literal (`phase`: True/+1, False/-1, None/0)."""
+        _hx_assert(self.cb is not None, "next_split() must be called inside a user propagator callback")
+        if e is None:
+            ast_e = None
+        else:
+            _hx_assert(isinstance(e, ExprRef), "ExprRef or None expected")
+            ast_e = e.as_ast()
+        if phase is True:
+            c_phase = HELIX_L_TRUE
+        elif phase is False:
+            c_phase = HELIX_L_FALSE
+        elif phase is None or phase == 0:
+            c_phase = HELIX_L_UNDEF
+        else:
+            c_phase = HELIX_L_TRUE if int(phase) > 0 else HELIX_L_FALSE
+        return Helix_solver_next_split(self.ctx.ref(), self.cb, ast_e, int(idx), int(c_phase))
+
+    def declare_fun(self, name, *sig):
+        """Declare a custom function symbol whose applications trigger the `created` callback."""
+        if len(sig) == 2 and isinstance(sig[0], (list, tuple)) and isinstance(sig[1], SortRef):
+            dom = list(sig[0])
+            rng = sig[1]
+        else:
+            _hx_assert(len(sig) >= 1, "At least return sort required")
+            dom = list(sig[:-1])
+            rng = sig[-1]
+        for s in dom:
+            _hx_assert(isinstance(s, SortRef), "SortRef expected in domain")
+            _hx_assert(s.ctx == self.ctx, "Context mismatch")
+        _hx_assert(isinstance(rng, SortRef), "SortRef expected for range")
+        _hx_assert(rng.ctx == self.ctx, "Context mismatch")
+        n = len(dom)
+        dom_arr = (Sort * n)(*[s.ast for s in dom]) if n > 0 else None
+        sym = to_symbol(name, self.ctx)
+        fd = Helix_solver_propagate_declare(self.ctx.ref(), sym, n, dom_arr, rng.ast)
+        return FuncDeclRef(fd, self.ctx)

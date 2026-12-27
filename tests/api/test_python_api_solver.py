@@ -927,5 +927,193 @@ class TestContainersParsingPrinterAndUtils(unittest.TestCase):
         self.assertEqual(len(su2.assertions()), 1)
 
 
+class TestUserPropagator(unittest.TestCase):
+    def test_nqueens_all_solutions_enumeration(self):
+        def solve_nqueens(n):
+            ctx = hx.Context()
+            s = hx.SolverFor("QF_UF", ctx=ctx)
+            grid = [[hx.Bool(f"pq_{r}_{c}", ctx=ctx) for c in range(n)] for r in range(n)]
+            for r in range(n):
+                s.add(hx.Or(*grid[r]))
+
+            class QueenProp(hx.UserPropagateBase):
+                def __init__(self, solver):
+                    super().__init__(solver)
+                    self.placed = []
+                    self.marks = []
+                    self.solutions = 0
+                    self.push_cnt = 0
+                    self.pop_cnt = 0
+                    self.id_to_rc = {}
+                    self.add_fixed(self.on_fixed)
+                    self.add_final(self.on_final)
+                    for r in range(n):
+                        for c in range(n):
+                            self.id_to_rc[grid[r][c].get_id()] = (r, c)
+                            self.add(grid[r][c])
+
+                def push(self):
+                    self.marks.append(len(self.placed))
+                    self.push_cnt += 1
+
+                def pop(self, num_scopes):
+                    for _ in range(num_scopes):
+                        if self.marks:
+                            self.placed = self.placed[: self.marks.pop()]
+                        self.pop_cnt += 1
+
+                def on_fixed(self, e, v):
+                    if not hx.is_true(v):
+                        return
+                    rc = self.id_to_rc.get(e.get_id())
+                    if rc is None:
+                        return
+                    r, c = rc
+                    for pr, pc, pe in self.placed:
+                        if pr == r or pc == c or abs(pr - r) == abs(pc - c):
+                            self.conflict([pe, e])
+                            return
+                    self.placed.append((r, c, e))
+
+                def on_final(self):
+                    if len(self.placed) == n:
+                        self.solutions += 1
+                        self.conflict([pe for _, _, pe in self.placed])
+
+            prop = QueenProp(s)
+            self.assertEqual(s.check(), hx.unsat)
+            self.assertGreaterEqual(prop.push_cnt, prop.pop_cnt)
+            return prop.solutions
+
+        self.assertEqual(solve_nqueens(4), 2)
+        self.assertEqual(solve_nqueens(5), 10)
+
+    def test_propagate_consequence_and_push_pop(self):
+        ctx = hx.Context()
+        s = hx.SolverFor("QF_UF", ctx=ctx)
+        a, b, c = hx.Bools("pyup_a pyup_b pyup_c", ctx=ctx)
+
+        class ImpProp(hx.UserPropagateBase):
+            def __init__(self, solver):
+                super().__init__(solver)
+                self.fired = 0
+                self.add_fixed(self.on_fixed)
+                self.add(a)
+
+            def on_fixed(self, e, v):
+                if hx.eq(e, a) and hx.is_true(v):
+                    self.fired += 1
+                    self.propagate(c, [e])
+
+        prop = ImpProp(s)
+        s.add(hx.Or(a, b), a)
+        self.assertEqual(s.check(), hx.sat)
+        self.assertGreaterEqual(prop.fired, 1)
+        self.assertTrue(hx.is_true(s.model().eval(c, True)))
+
+        s.push()
+        s.add(hx.Not(c))
+        self.assertEqual(s.check(), hx.unsat)
+        s.pop()
+        self.assertEqual(s.check(), hx.sat)
+
+    def test_eq_diseq_decide_created_and_int_fixed(self):
+        # 1. eq / diseq with congruence-justified conflict
+        ctx = hx.Context()
+        s = hx.SolverFor("QF_UF", ctx=ctx)
+        U = hx.DeclareSort("PyUpU", ctx=ctx)
+        f = hx.Function("pyup_f", U, U)
+        x, y, z = hx.Consts("pyup_x pyup_y pyup_z", U)
+        fx, fy = f(x), f(y)
+
+        class EqProp(hx.UserPropagateBase):
+            def __init__(self, solver):
+                super().__init__(solver)
+                self.eq_hits = 0
+                self.diseq_hits = 0
+                self.add_eq(self.on_eq)
+                self.add_diseq(self.on_diseq)
+                for t in (x, y, z, fx, fy):
+                    self.add(t)
+
+            def on_eq(self, lx, ly):
+                self.eq_hits += 1
+                if (hx.eq(lx, fx) and hx.eq(ly, fy)) or (hx.eq(lx, fy) and hx.eq(ly, fx)):
+                    self.conflict([], eqs=[(lx, ly)])
+
+            def on_diseq(self, lx, ly):
+                self.diseq_hits += 1
+
+        eqp = EqProp(s)
+        s.add(x == z, hx.Or(z == y, x != y))
+        self.assertEqual(s.check(), hx.sat)
+        self.assertTrue(eqp.eq_hits >= 1 or eqp.diseq_hits >= 1)
+        s.add(z == y)
+        self.assertEqual(s.check(), hx.unsat)
+        self.assertGreaterEqual(eqp.eq_hits, 1)
+
+        # 2. decide + next_split polarity steering
+        for prefer_q in (True, False):
+            cd = hx.Context()
+            sd = hx.SolverFor("QF_UF", ctx=cd)
+            dp, dq = hx.Bools("py_dp py_dq", ctx=cd)
+
+            class DecProp(hx.UserPropagateBase):
+                def __init__(self, solver):
+                    super().__init__(solver)
+                    self.calls = 0
+                    self.add_decide(self.on_decide)
+
+                def on_decide(self, expr, idx, phase):
+                    self.calls += 1
+                    self.next_split(dq, 0, prefer_q)
+
+            dp_prop = DecProp(sd)
+            sd.add(hx.Or(dp, dq))
+            self.assertEqual(sd.check(), hx.sat)
+            self.assertGreaterEqual(dp_prop.calls, 1)
+            self.assertEqual(hx.is_true(sd.model().eval(dq, True)), prefer_q)
+
+        # 3. created + declare_fun
+        cc = hx.Context()
+        sc = hx.SolverFor("QF_UFLIA", ctx=cc)
+
+        class CreProp(hx.UserPropagateBase):
+            def __init__(self, solver):
+                super().__init__(solver)
+                self.created_terms = []
+                self.add_created(self.on_created)
+
+            def on_created(self, app):
+                self.created_terms.append(app)
+
+        cp_prop = CreProp(sc)
+        tag = cp_prop.declare_fun("py_up_tag", hx.IntSort(cc), hx.IntSort(cc))
+        ta = hx.Int("py_ta", ctx=cc)
+        sc.add(tag(ta) == 42)
+        self.assertEqual(sc.check(), hx.sat)
+        self.assertGreaterEqual(len(cp_prop.created_terms), 1)
+
+        # 4. Int fixed-value filtering
+        ci = hx.Context()
+        si = hx.SolverFor("QF_LIA", ctx=ci)
+        ix = hx.Int("py_ix", ctx=ci)
+
+        class IntProp(hx.UserPropagateBase):
+            def __init__(self, solver):
+                super().__init__(solver)
+                self.add_fixed(self.on_fixed)
+                self.add(ix)
+
+            def on_fixed(self, e, v):
+                if hx.eq(e, ix) and hx.is_int_value(v) and v.as_long() in (1, 2):
+                    self.conflict([e])
+
+        IntProp(si)
+        si.add(hx.Or(ix == 1, ix == 2, ix == 3))
+        self.assertEqual(si.check(), hx.sat)
+        self.assertEqual(si.model().eval(ix, True).as_long(), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

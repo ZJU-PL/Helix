@@ -1024,6 +1024,35 @@ def _bind_signatures(library):
     library.Helix_solver_import_model_converter.argtypes = [ContextObj, SolverObj, SolverObj]
     library.Helix_solver_register_on_clause.restype = None
     library.Helix_solver_register_on_clause.argtypes = [ContextObj, SolverObj, ctypes.c_void_p, ctypes.c_void_p]
+    library.Helix_solver_propagate_init.restype = None
+    library.Helix_solver_propagate_init.argtypes = [ContextObj, SolverObj, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    library.Helix_solver_propagate_fixed.restype = None
+    library.Helix_solver_propagate_fixed.argtypes = [ContextObj, SolverObj, ctypes.c_void_p]
+    library.Helix_solver_propagate_final.restype = None
+    library.Helix_solver_propagate_final.argtypes = [ContextObj, SolverObj, ctypes.c_void_p]
+    library.Helix_solver_propagate_eq.restype = None
+    library.Helix_solver_propagate_eq.argtypes = [ContextObj, SolverObj, ctypes.c_void_p]
+    library.Helix_solver_propagate_diseq.restype = None
+    library.Helix_solver_propagate_diseq.argtypes = [ContextObj, SolverObj, ctypes.c_void_p]
+    library.Helix_solver_propagate_created.restype = None
+    library.Helix_solver_propagate_created.argtypes = [ContextObj, SolverObj, ctypes.c_void_p]
+    library.Helix_solver_propagate_decide.restype = None
+    library.Helix_solver_propagate_decide.argtypes = [ContextObj, SolverObj, ctypes.c_void_p]
+    library.Helix_solver_propagate_register.restype = None
+    library.Helix_solver_propagate_register.argtypes = [ContextObj, SolverObj, Ast]
+    library.Helix_solver_propagate_register_cb.restype = None
+    library.Helix_solver_propagate_register_cb.argtypes = [ContextObj, ctypes.c_void_p, Ast]
+    library.Helix_solver_propagate_consequence.restype = ctypes.c_bool
+    library.Helix_solver_propagate_consequence.argtypes = [
+        ContextObj, ctypes.c_void_p,
+        ctypes.c_uint, ctypes.POINTER(Ast),
+        ctypes.c_uint, ctypes.POINTER(Ast), ctypes.POINTER(Ast),
+        Ast,
+    ]
+    library.Helix_solver_next_split.restype = ctypes.c_bool
+    library.Helix_solver_next_split.argtypes = [ContextObj, ctypes.c_void_p, Ast, ctypes.c_uint, ctypes.c_int]
+    library.Helix_solver_propagate_declare.restype = FuncDecl
+    library.Helix_solver_propagate_declare.argtypes = [ContextObj, Symbol, ctypes.c_uint, ctypes.POINTER(Sort), Sort]
     library.Helix_mk_goal.restype = GoalObj
     library.Helix_mk_goal.argtypes = [ContextObj, ctypes.c_bool, ctypes.c_bool, ctypes.c_bool]
     library.Helix_goal_inc_ref.restype = None
@@ -3378,6 +3407,75 @@ def Helix_solver_register_on_clause(a0, a1, a2, a3):
     cb = ctypes.cast(a3, ctypes.c_void_p) if a3 is not None else None
     _lib.Helix_solver_register_on_clause(a0, a1, a2, cb)
     _check_error(a0)
+
+USER_PROP_PUSH_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+USER_PROP_POP_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint)
+USER_PROP_FRESH_CB = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ContextObj)
+USER_PROP_FIXED_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+USER_PROP_FINAL_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+USER_PROP_EQ_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+USER_PROP_CREATED_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+USER_PROP_DECIDE_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_bool)
+
+def Helix_solver_propagate_init(a0, a1, a2, push_cb, pop_cb, fresh_cb):
+    p0 = ctypes.cast(push_cb, ctypes.c_void_p) if push_cb is not None else None
+    p1 = ctypes.cast(pop_cb, ctypes.c_void_p) if pop_cb is not None else None
+    p2 = ctypes.cast(fresh_cb, ctypes.c_void_p) if fresh_cb is not None else None
+    _lib.Helix_solver_propagate_init(a0, a1, a2, p0, p1, p2)
+    _check_error(a0)
+
+def Helix_solver_propagate_fixed(a0, a1, cb):
+    p = ctypes.cast(cb, ctypes.c_void_p) if cb is not None else None
+    _lib.Helix_solver_propagate_fixed(a0, a1, p)
+    _check_error(a0)
+
+def Helix_solver_propagate_final(a0, a1, cb):
+    p = ctypes.cast(cb, ctypes.c_void_p) if cb is not None else None
+    _lib.Helix_solver_propagate_final(a0, a1, p)
+    _check_error(a0)
+
+def Helix_solver_propagate_eq(a0, a1, cb):
+    p = ctypes.cast(cb, ctypes.c_void_p) if cb is not None else None
+    _lib.Helix_solver_propagate_eq(a0, a1, p)
+    _check_error(a0)
+
+def Helix_solver_propagate_diseq(a0, a1, cb):
+    p = ctypes.cast(cb, ctypes.c_void_p) if cb is not None else None
+    _lib.Helix_solver_propagate_diseq(a0, a1, p)
+    _check_error(a0)
+
+def Helix_solver_propagate_created(a0, a1, cb):
+    p = ctypes.cast(cb, ctypes.c_void_p) if cb is not None else None
+    _lib.Helix_solver_propagate_created(a0, a1, p)
+    _check_error(a0)
+
+def Helix_solver_propagate_decide(a0, a1, cb):
+    p = ctypes.cast(cb, ctypes.c_void_p) if cb is not None else None
+    _lib.Helix_solver_propagate_decide(a0, a1, p)
+    _check_error(a0)
+
+def Helix_solver_propagate_register(a0, a1, a2):
+    _lib.Helix_solver_propagate_register(a0, a1, a2)
+    _check_error(a0)
+
+def Helix_solver_propagate_register_cb(a0, a1, a2):
+    _lib.Helix_solver_propagate_register_cb(a0, a1, a2)
+    _check_error(a0)
+
+def Helix_solver_propagate_consequence(a0, a1, a2, a3, a4, a5, a6, a7):
+    r = _lib.Helix_solver_propagate_consequence(a0, a1, a2, a3, a4, a5, a6, a7)
+    _check_error(a0)
+    return bool(r)
+
+def Helix_solver_next_split(a0, a1, a2, a3, a4):
+    r = _lib.Helix_solver_next_split(a0, a1, a2, a3, a4)
+    _check_error(a0)
+    return bool(r)
+
+def Helix_solver_propagate_declare(a0, a1, a2, a3, a4):
+    r = _lib.Helix_solver_propagate_declare(a0, a1, a2, a3, a4)
+    _check_error(a0)
+    return r
 
 def Helix_mk_goal(a0, a1, a2, a3):
     r = _lib.Helix_mk_goal(a0, a1, a2, a3)

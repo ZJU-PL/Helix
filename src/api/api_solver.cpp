@@ -3099,6 +3099,32 @@ void HELIX_API Helix_solver_propagate_init(Helix_context c, Helix_solver s,
     HELIX_API_CATCH_VOID(c)
 }
 
+} // extern "C"
+
+namespace {
+// RAII ref-count pin for AST handles passed into user-propagator callbacks so concurrent
+// GC / deferred dec_ref can never reclaim an argument while a callback is executing.
+struct UPropAstPin {
+    context* ctx = nullptr;
+    ast_ref* a = nullptr;
+    ast_ref* b = nullptr;
+    UPropAstPin(context* c, ast_ref* x, ast_ref* y = nullptr) : ctx(c), a(x), b(y) {
+        if (ctx && ctx->user_ref_count()) {
+            if (a) a->inc_ref();
+            if (b) b->inc_ref();
+        }
+    }
+    ~UPropAstPin() {
+        if (ctx && ctx->user_ref_count()) {
+            if (b) b->dec_ref();
+            if (a) a->dec_ref();
+        }
+    }
+};
+} // namespace
+
+extern "C" {
+
 void HELIX_API Helix_solver_propagate_fixed(Helix_context c, Helix_solver s, Helix_fixed_eh fixed_eh) {
     HELIX_RESET_ERR(c);
     HELIX_API_TRY
@@ -3116,8 +3142,10 @@ void HELIX_API Helix_solver_propagate_fixed(Helix_context c, Helix_solver s, Hel
             [br, fixed_eh](void* uctx, void* cb, Term* expr, Term* val) {
                 Term* ce = solver_to_ctx_term(br->ctx, br->sr, expr);
                 Term* cv = solver_to_ctx_term(br->ctx, br->sr, val);
-                fixed_eh(uctx, cb, of_ast_ref(br->ctx->wrap_term(ce)),
-                         of_ast_ref(br->ctx->wrap_term(cv)));
+                ast_ref* ae = br->ctx->wrap_term(ce);
+                ast_ref* av = br->ctx->wrap_term(cv);
+                UPropAstPin pin(br->ctx, ae, av);
+                fixed_eh(uctx, cb, of_ast_ref(ae), of_ast_ref(av));
             });
     HELIX_API_CATCH_VOID(c)
 }
@@ -3157,8 +3185,10 @@ void HELIX_API Helix_solver_propagate_eq(Helix_context c, Helix_solver s, Helix_
             [br, eq_eh](void* uctx, void* cb, Term* lx, Term* ly) {
                 Term* cx = solver_to_ctx_term(br->ctx, br->sr, lx);
                 Term* cy = solver_to_ctx_term(br->ctx, br->sr, ly);
-                eq_eh(uctx, cb, of_ast_ref(br->ctx->wrap_term(cx)),
-                      of_ast_ref(br->ctx->wrap_term(cy)));
+                ast_ref* ax = br->ctx->wrap_term(cx);
+                ast_ref* ay = br->ctx->wrap_term(cy);
+                UPropAstPin pin(br->ctx, ax, ay);
+                eq_eh(uctx, cb, of_ast_ref(ax), of_ast_ref(ay));
             });
     HELIX_API_CATCH_VOID(c)
 }
@@ -3180,8 +3210,10 @@ void HELIX_API Helix_solver_propagate_diseq(Helix_context c, Helix_solver s, Hel
             [br, diseq_eh](void* uctx, void* cb, Term* lx, Term* ly) {
                 Term* cx = solver_to_ctx_term(br->ctx, br->sr, lx);
                 Term* cy = solver_to_ctx_term(br->ctx, br->sr, ly);
-                diseq_eh(uctx, cb, of_ast_ref(br->ctx->wrap_term(cx)),
-                         of_ast_ref(br->ctx->wrap_term(cy)));
+                ast_ref* ax = br->ctx->wrap_term(cx);
+                ast_ref* ay = br->ctx->wrap_term(cy);
+                UPropAstPin pin(br->ctx, ax, ay);
+                diseq_eh(uctx, cb, of_ast_ref(ax), of_ast_ref(ay));
             });
     HELIX_API_CATCH_VOID(c)
 }
@@ -3211,7 +3243,9 @@ void HELIX_API Helix_solver_propagate_created(Helix_context c, Helix_solver s, H
         br->sr->solver->set_user_prop_created(
             [br, created_eh](void* uctx, void* cb, Term* app) {
                 Term* ca = solver_to_ctx_term(br->ctx, br->sr, app);
-                created_eh(uctx, cb, of_ast_ref(br->ctx->wrap_term(ca)));
+                ast_ref* aa = br->ctx->wrap_term(ca);
+                UPropAstPin pin(br->ctx, aa);
+                created_eh(uctx, cb, of_ast_ref(aa));
             });
     HELIX_API_CATCH_VOID(c)
 }
@@ -3232,7 +3266,9 @@ void HELIX_API Helix_solver_propagate_decide(Helix_context c, Helix_solver s, He
         br->sr->solver->set_user_prop_decide(
             [br, decide_eh](void* uctx, void* cb, Term* t, unsigned bit, bool is_pos) {
                 Term* ct = solver_to_ctx_term(br->ctx, br->sr, t);
-                decide_eh(uctx, cb, of_ast_ref(br->ctx->wrap_term(ct)), bit, is_pos);
+                ast_ref* at = br->ctx->wrap_term(ct);
+                UPropAstPin pin(br->ctx, at);
+                decide_eh(uctx, cb, of_ast_ref(at), bit, is_pos);
             });
     HELIX_API_CATCH_VOID(c)
 }
