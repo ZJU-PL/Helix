@@ -145,6 +145,9 @@ add_library(helix_core STATIC
     sygus/sygus_enumerator.cpp
     sygus/sygus_sampler.cpp
     sygus/find_synth.cpp
+    sygus/sygus_verifier.cpp
+    sygus/sygus_cegis.cpp
+    sygus/sygus_solver.cpp
     # proof
     proof/resolute_rules.cpp
     proof/proof_tracker.cpp
