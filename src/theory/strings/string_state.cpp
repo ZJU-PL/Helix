@@ -1095,6 +1095,25 @@ uint32_t StringState::skolem_depth(CCTerm* t) const {
     return best;
 }
 
+Term* StringState::pred_red_key(const ActivePred& ap) {
+    if (!ap.term) return nullptr;
+    std::string_view nm = ap.term->function()->name();
+    const bool is_in_re = (nm == smtlib::STR_IN_RE || nm == smtlib::STR_IN_RE_LEGACY);
+    const bool is_const_fix =
+        (nm == smtlib::STR_PREFIXOF || nm == smtlib::STR_SUFFIXOF) &&
+        ap.term->num_params() == 2 &&
+        is_string_const(ap.term->param(0));
+    if (is_in_re || nm == smtlib::STR_CONTAINS || is_const_fix) {
+        return ap.polarity ? static_cast<Term*>(ap.term) : th_.mk_not(ap.term);
+    }
+    return ap.term;
+}
+
+Term* StringState::mem_red_key(const ActiveMembership& m) {
+    if (!m.term) return nullptr;
+    return m.polarity ? static_cast<Term*>(m.term) : th_.mk_not(m.term);
+}
+
 bool StringState::is_reduced_global(Term* t) const {
     return t && reduced_global_.find(t) != reduced_global_.end();
 }

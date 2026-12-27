@@ -36,6 +36,10 @@ class ExtfSolver {
 public:
     explicit ExtfSolver(StringState& state);
 
+    // Incremental push/pop scoping for branch_guards_.
+    void push();
+    void pop();
+
     // Optional hook to plug SymbolicDerive::matches into the internal StringRewriter
     // (for ground str.replace_re / str.replace_re_all evaluation).
     void set_regex_matcher(RegexMatchFn fn);
@@ -174,6 +178,8 @@ private:
     StringRewriter rewriter_;
     StringReductions reductions_;
     std::unordered_map<Term*, std::vector<BranchGuard>, TermPtrHash, TermPtrEq> branch_guards_;
+    std::vector<Term*> branch_guards_undo_;
+    std::vector<size_t> branch_guards_marks_;
     // Pure mathematical rewrite cache for ground-constant-arg extf terms (avoids O(N^2)
     // re-evaluation of large 1MB str.replace / str.indexof chains across final_check calls).
     std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> ground_rewrite_cache_;

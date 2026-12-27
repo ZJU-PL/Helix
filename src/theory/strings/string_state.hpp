@@ -263,6 +263,11 @@ public:
     bool is_skolem_ancestor(CCTerm* anc, CCTerm* desc) const;
     uint32_t skolem_depth(CCTerm* t) const;
 
+    // Reduction key helper (polarity-aware for str.in_re, str.contains, and
+    // const-pattern str.prefixof / str.suffixof; term itself for all other predicates).
+    Term* pred_red_key(const ActivePred& ap);
+    Term* mem_red_key(const ActiveMembership& m);
+
     // ---- Reduction / Simplification Tracking ----
     // Global (push/pop scoped): survives DPLL backtracking; use for unconditional reduction axioms.
     bool is_reduced_global(Term* t) const;

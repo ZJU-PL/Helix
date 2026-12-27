@@ -70,7 +70,7 @@ public:
     std::string name() const override { return "StringTheory"; }
 
 private:
-    bool has_unhandled_constraints() const;
+    bool has_unhandled_constraints();
     // Finite Model Finding (`--strings-fmf`): enforces a backtrack-safe geometric
     // upper bound `B_K => sum(len(input_vars)) <= K` (K = 0,1,2,4,...,512).
     // Returns true if a new FMF guard decision was queued or a conflict occurred.

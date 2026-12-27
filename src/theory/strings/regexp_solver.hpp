@@ -80,6 +80,13 @@ private:
         std::vector<Literal> re_exp;
     };
 
+    // Polarity-aware reduction key helpers for ActiveMembership.
+    Term* mem_red_key(const ActiveMembership& m) { return state_.mem_red_key(m); }
+    bool is_mem_reduced(const ActiveMembership& m) {
+        Term* k = mem_red_key(m);
+        return state_.is_reduced_global(k) || state_.is_reduced_sat(k);
+    }
+
     // Resolves non-constant string subterms inside str.to_re / re.range AND RegLan EQC
     // variables (e.g. `(= R (re.inter ...))`) using known CClosure equalities / normal forms.
     Term* resolve_regex_term(Term* r, std::vector<Literal>& out_exp, bool use_nf);

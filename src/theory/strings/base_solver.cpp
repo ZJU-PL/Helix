@@ -504,10 +504,15 @@ Clause* BaseSolver::check_cardinality() {
         // Special case len_val == 0: two distinct EQCs both have len == 0.
         std::vector<Literal> exp;
         bool all_bounds_proven = true;
+        const BigInt len_val_big(len_val);
         for (size_t i = 0; i < m; ++i) {
             LenBounds b = state_.get_len_bounds(group[i]);
-            if (b.has_ub && b.ub < BigInt(len_need)) {
+            if (b.has_ub && b.ub == len_val_big &&
+                (len_val == 0 || (b.has_lb && b.lb == len_val_big))) {
                 exp.insert(exp.end(), b.ub_reasons.begin(), b.ub_reasons.end());
+                if (len_val > 0) {
+                    exp.insert(exp.end(), b.lb_reasons.begin(), b.lb_reasons.end());
+                }
             } else {
                 all_bounds_proven = false;
             }

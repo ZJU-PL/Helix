@@ -878,7 +878,7 @@ Clause* RegExpSolver::check_memberships_eager() {
                         state_.explain_const_eqc(cm.mem->str_term, exp);
                         return state_.emit_conflict(exp);
                     }
-                    state_.mark_reduced_sat(cm.mem->term);
+                    state_.mark_reduced_sat(mem_red_key(*cm.mem));
                 } else if (s.empty()) {
                     auto sn = syntactic_nullable(cm.resolved_re);
                     if (sn.has_value()) {
@@ -888,7 +888,7 @@ Clause* RegExpSolver::check_memberships_eager() {
                             state_.explain_const_eqc(cm.mem->str_term, exp);
                             return state_.emit_conflict(exp);
                         }
-                        state_.mark_reduced_sat(cm.mem->term);
+                        state_.mark_reduced_sat(mem_red_key(*cm.mem));
                     }
                 }
             }
@@ -939,7 +939,7 @@ Clause* RegExpSolver::check_memberships_eager() {
                 continue;
             }
             if (cm.eff_rid == kReAll) {
-                state_.mark_reduced_sat(cm.mem->term);
+                state_.mark_reduced_sat(mem_red_key(*cm.mem));
                 continue;
             }
             if (derive_.is_empty(cm.eff_rid, 2048) == true) {
@@ -971,10 +971,9 @@ Clause* RegExpSolver::check_memberships_eager() {
                 // (x in R_pos) logically implies ~(x in R_neg), so the negative membership is
                 // automatically satisfied on this SAT branch!
                 if (pos.raw_rid != kInvalidRe && neg.raw_rid != kInvalidRe &&
-                    !state_.is_reduced_sat(neg.mem->term) &&
-                    !state_.is_reduced_global(neg.mem->term)) {
+                    !is_mem_reduced(*neg.mem)) {
                     if (derive_.is_empty(derive_.mk_inter(pos.raw_rid, neg.raw_rid), 512) == true) {
-                        state_.mark_reduced_sat(neg.mem->term);
+                        state_.mark_reduced_sat(mem_red_key(*neg.mem));
                     }
                 }
             }
@@ -1031,7 +1030,7 @@ Clause* RegExpSolver::check_memberships_eager() {
             Term* eq_t = state_.th().mk_eq(rep->flat_term(), lit_t);
             state_.emit_lemma(all_exp, eq_t, /*is_split=*/false);
             for (size_t idx : ground_idxs) {
-                state_.mark_reduced_sat(compiled[idx].mem->term);
+                state_.mark_reduced_sat(mem_red_key(*compiled[idx].mem));
             }
             if (state_.has_conflict()) return state_.take_conflict();
             continue;
@@ -1051,7 +1050,7 @@ Clause* RegExpSolver::check_memberships_eager() {
                 }
                 if (state_.emit_lemma(all_exp, state_.th().mk_or(disj), /*is_split=*/true)) {
                     for (size_t idx : ground_idxs) {
-                        state_.mark_reduced_sat(compiled[idx].mem->term);
+                        state_.mark_reduced_sat(mem_red_key(*compiled[idx].mem));
                     }
                     if (state_.has_conflict()) return state_.take_conflict();
                     return nullptr;
@@ -1082,7 +1081,7 @@ Clause* RegExpSolver::check_memberships_eager() {
                 return false;
             };
             for (const auto& cm : compiled) {
-                if (!cm.mem->polarity || state_.is_reduced_sat(cm.mem->term)) continue;
+                if (!cm.mem->polarity || is_mem_reduced(*cm.mem)) continue;
                 Term* rr = strip_annots(cm.resolved_re);
                 if (app_name(rr) != smtlib::RE_CONCAT) continue;
                 if (has_large_re_loop(has_large_re_loop, rr, 0)) continue;
@@ -1120,21 +1119,27 @@ Clause* RegExpSolver::check_memberships_eager() {
                     : state_.th().term(smtlib::RE_CONCAT,
                                        std::span<Term* const>(rparts.data() + lo, hi - lo));
                 Term* x_term = cm.mem->str_term->flat_term();
-                Term* key[2] = {x_term, mid_re};
+                // Key uniquely by (x_term, pre_t, suf_t): since pre_t and suf_t are fixed
+                // constant strings, `x_term = pre_t ++ sk_mid ++ suf_t` uniquely determines
+                // `sk_mid`, while distinct prefix/suffix pairs (e.g. `.* ++ "ba"` vs `.* ++ "a"`)
+                // never collide on the same Skolem!
+                Term* pre_t = state_.mk_string_const_utf8(pre_utf8);
+                Term* suf_t = state_.mk_string_const_utf8(suf_utf8);
+                Term* key[3] = {x_term, pre_t, suf_t};
                 Term* sk_mid = state_.get_or_create_skolem("re_ps_mid", key, state_.string_sort());
                 state_.register_skolem_parent(sk_mid, rep);
 
                 std::vector<Term*> cat_parts;
-                if (!pre_utf8.empty()) cat_parts.push_back(state_.mk_string_const_utf8(pre_utf8));
+                if (!pre_utf8.empty()) cat_parts.push_back(pre_t);
                 cat_parts.push_back(sk_mid);
-                if (!suf_utf8.empty()) cat_parts.push_back(state_.mk_string_const_utf8(suf_utf8));
+                if (!suf_utf8.empty()) cat_parts.push_back(suf_t);
 
                 std::vector<Literal> exp = {cm.mem->lit};
                 exp.insert(exp.end(), cm.re_exp.begin(), cm.re_exp.end());
                 Term* eq_t = state_.th().mk_eq(x_term, state_.mk_concat(cat_parts));
                 Term* mid_in = state_.mk_in_re(sk_mid, mid_re);
                 if (state_.emit_lemma(exp, state_.th().mk_and(eq_t, mid_in), /*is_split=*/false)) {
-                    state_.mark_reduced_sat(cm.mem->term);
+                    state_.mark_reduced_sat(mem_red_key(*cm.mem));
                     if (state_.has_conflict()) return state_.take_conflict();
                     return nullptr;
                 }
@@ -1533,8 +1538,7 @@ Clause* RegExpSolver::check_concat_regex_conflicts(bool use_nf) {
 
             for (const auto& cm : cmems) {
                 if (cm.eff_rid == kInvalidRe || cm.eff_rid == kReAll) continue;
-                const bool already_red =
-                    state_.is_reduced_sat(cm.mem->term) || state_.is_reduced_global(cm.mem->term);
+                const bool already_red = is_mem_reduced(*cm.mem);
                 ReId inter = derive_.mk_inter(r_nf, cm.eff_rid);
                 if (derive_.is_empty(inter, already_red ? 128 : 2048) == true) {
                     std::vector<Literal> conf = {cm.mem->lit};
@@ -1586,7 +1590,7 @@ Clause* RegExpSolver::unfold_ground_eqc(
     if (auto single = derive_.as_singleton_string(r_all)) {
         Term* lit_t = state_.mk_string_const_utf8(to_utf8(*single));
         state_.emit_lemma(all_exp, th.mk_eq(x_term, lit_t), /*is_split=*/false);
-        for (const auto* m : to_mark) state_.mark_reduced_sat(m->term);
+        for (const auto* m : to_mark) state_.mark_reduced_sat(mem_red_key(*m));
         return state_.has_conflict() ? state_.take_conflict() : nullptr;
     }
 
@@ -1678,7 +1682,7 @@ Clause* RegExpSolver::unfold_ground_eqc(
             conjs.insert(conjs.begin(), th.mk_eq(x_term, state_.mk_concat(cat_parts)));
             Term* concl = conjs.size() == 1 ? conjs[0] : th.mk_and(conjs);
             state_.emit_lemma(all_exp, concl, /*is_split=*/true);
-            for (const auto* m : to_mark) state_.mark_reduced_sat(m->term);
+            for (const auto* m : to_mark) state_.mark_reduced_sat(mem_red_key(*m));
             return state_.has_conflict() ? state_.take_conflict() : nullptr;
         }
     }
@@ -1773,7 +1777,7 @@ Clause* RegExpSolver::unfold_ground_eqc(
     bool is_split = (disjs.size() > 1) || (tl_sk != nullptr);
     state_.emit_lemma(all_exp, concl, is_split);
     for (const auto* m : to_mark) {
-        state_.mark_reduced_sat(m->term);
+        state_.mark_reduced_sat(mem_red_key(*m));
     }
     return state_.has_conflict() ? state_.take_conflict() : nullptr;
 }
@@ -1800,19 +1804,21 @@ Clause* RegExpSolver::unfold_symbolic_membership(
 
     auto finish_lemma = [&](Term* concl, bool is_split) -> Clause* {
         state_.emit_lemma(exp, concl, is_split);
-        if (re_exp.empty()) state_.mark_reduced_global(m.term);
-        else state_.mark_reduced_sat(m.term);
+        // Key by polarity because `exp` guards only the current polarity `m.lit`!
+        Term* rkey = mem_red_key(m);
+        if (re_exp.empty()) state_.mark_reduced_global(rkey);
+        else state_.mark_reduced_sat(rkey);
         return state_.has_conflict() ? state_.take_conflict() : nullptr;
     };
 
     if (name == smtlib::RE_NONE || name == smtlib::RE_NOSTR_LEGACY) {
         if (pol) return state_.emit_conflict(exp);
-        state_.mark_reduced_sat(m.term);
+        state_.mark_reduced_sat(mem_red_key(m));
         return nullptr;
     }
     if (name == smtlib::RE_ALL) {
         if (!pol) return state_.emit_conflict(exp);
-        state_.mark_reduced_sat(m.term);
+        state_.mark_reduced_sat(mem_red_key(m));
         return nullptr;
     }
     if (name == smtlib::RE_ALLCHAR) {
@@ -1949,7 +1955,7 @@ Clause* RegExpSolver::unfold_symbolic_membership(
         }
         if (lo > hi) {
             if (pol) return state_.emit_conflict(exp);
-            state_.mark_reduced_sat(m.term);
+            state_.mark_reduced_sat(mem_red_key(m));
             return nullptr;
         }
         if (hi == 0) {
@@ -2036,7 +2042,7 @@ Clause* RegExpSolver::check_memberships() {
             };
             std::vector<StarItem> star_items;
             for (const auto& m : info->memberships) {
-                if (state_.is_reduced_global(m.term) || state_.is_reduced_sat(m.term)) continue;
+                if (is_mem_reduced(m)) continue;
                 std::vector<Literal> re_exp;
                 Term* res_re = resolve_regex_term(m.re_term, re_exp, /*use_nf=*/true);
                 ReId raw_rid = derive_.compile(res_re);
@@ -2113,7 +2119,7 @@ Clause* RegExpSolver::check_memberships() {
                     if (state_.has_conflict()) return state_.take_conflict();
                 }
                 for (const auto& si : star_items) {
-                    state_.mark_reduced_sat(si.mem->term);
+                    state_.mark_reduced_sat(mem_red_key(*si.mem));
                 }
             }
 
@@ -2154,7 +2160,7 @@ Clause* RegExpSolver::check_memberships() {
 
                 for (const auto& m : info->memberships) {
                     if (m.polarity) continue;
-                    if (state_.is_reduced_global(m.term) || state_.is_reduced_sat(m.term)) continue;
+                    if (is_mem_reduced(m)) continue;
                     std::vector<Literal> re_exp;
                     Term* res_re = resolve_regex_term(m.re_term, re_exp, /*use_nf=*/true);
                     UString w;
@@ -2218,7 +2224,7 @@ Clause* RegExpSolver::check_memberships() {
             std::vector<BatchItem> batch;
             batch.reserve(info->memberships.size());
             for (const auto& m : info->memberships) {
-                if (state_.is_reduced_global(m.term) || state_.is_reduced_sat(m.term)) continue;
+                if (is_mem_reduced(m)) continue;
                 std::vector<Literal> re_exp;
                 Term* res_re = resolve_regex_term(m.re_term, re_exp, /*use_nf=*/true);
                 ReId raw_rid = derive_.compile(res_re);
@@ -2236,7 +2242,7 @@ Clause* RegExpSolver::check_memberships() {
                     return state_.emit_conflict(exp);
                 }
                 if (d_single == kReAll) {
-                    state_.mark_reduced_sat(m.term);
+                    state_.mark_reduced_sat(mem_red_key(m));
                     continue;
                 }
                 batch.push_back({&m, eff_rid, std::move(re_exp)});
@@ -2271,13 +2277,13 @@ Clause* RegExpSolver::check_memberships() {
                     if (state_.has_conflict()) return state_.take_conflict();
                 }
                 for (const auto& b : batch) {
-                    state_.mark_reduced_sat(b.mem->term);
+                    state_.mark_reduced_sat(mem_red_key(*b.mem));
                 }
             }
         }
 
         for (const auto& m : info->memberships) {
-            if (state_.is_reduced_global(m.term) || state_.is_reduced_sat(m.term)) continue;
+            if (is_mem_reduced(m)) continue;
 
             std::vector<Literal> re_exp;
             Term* res_re = resolve_regex_term(m.re_term, re_exp, /*use_nf=*/true);
@@ -2304,7 +2310,7 @@ Clause* RegExpSolver::check_memberships() {
                     if (*is_null != m.polarity) {
                         return state_.emit_conflict(make_nf_exp());
                     }
-                    state_.mark_reduced_sat(m.term);
+                    state_.mark_reduced_sat(mem_red_key(m));
                     continue;
                 }
             }
@@ -2317,7 +2323,7 @@ Clause* RegExpSolver::check_memberships() {
                     if (ok != m.polarity) {
                         return state_.emit_conflict(make_nf_exp());
                     }
-                    state_.mark_reduced_sat(m.term);
+                    state_.mark_reduced_sat(mem_red_key(m));
                     continue;
                 }
                 if (nf->components.size() >= 2 && StringState::is_string_const(nf->components[0])) {
@@ -2328,7 +2334,7 @@ Clause* RegExpSolver::check_memberships() {
                             return state_.emit_conflict(make_nf_exp());
                         }
                         if (d_raw == kReAll) {
-                            state_.mark_reduced_sat(m.term);
+                            state_.mark_reduced_sat(mem_red_key(m));
                             continue;
                         }
                         std::span<Term* const> tail_span(nf->components.data() + 1,
@@ -2336,13 +2342,13 @@ Clause* RegExpSolver::check_memberships() {
                         Term* tail = state_.mk_concat(tail_span);
                         Term* next_mem = state_.mk_in_re(tail, derive_.to_term(d_raw, state_.th()));
                         state_.emit_lemma(make_nf_exp(), next_mem, /*is_split=*/false);
-                        state_.mark_reduced_sat(m.term);
+                        state_.mark_reduced_sat(mem_red_key(m));
                         if (state_.has_conflict()) return state_.take_conflict();
                         continue;
                     } else {
                         // ~(s_head ++ tail in raw_rid)  <=>  ~(tail in delta_{s_head}(raw_rid))
                         if (d_raw == kReNone || derive_.is_empty(d_raw, 2048) == true) {
-                            state_.mark_reduced_sat(m.term);
+                            state_.mark_reduced_sat(mem_red_key(m));
                             continue;
                         }
                         if (d_raw == kReAll) {
@@ -2354,7 +2360,7 @@ Clause* RegExpSolver::check_memberships() {
                         Term* next_mem = state_.th().mk_not(
                             state_.mk_in_re(tail, derive_.to_term(d_raw, state_.th())));
                         state_.emit_lemma(make_nf_exp(), next_mem, /*is_split=*/false);
-                        state_.mark_reduced_sat(m.term);
+                        state_.mark_reduced_sat(mem_red_key(m));
                         if (state_.has_conflict()) return state_.take_conflict();
                         continue;
                     }
@@ -2450,7 +2456,8 @@ Clause* RegExpSolver::check_memberships() {
         if (!pred.term || !pred.cc_app) continue;
         std::string_view pname = pred.term->function()->name();
         if (pname == smtlib::STR_IN_RE || pname == smtlib::STR_IN_RE_LEGACY) continue;
-        if (state_.is_reduced_global(pred.term) || state_.is_reduced_sat(pred.term) ||
+        Term* pred_rk = state_.pred_red_key(pred);
+        if (state_.is_reduced_global(pred_rk) || state_.is_reduced_sat(pred_rk) ||
             state_.is_simplified_this_check(pred.term)) continue;
         for (CCTerm* arg : pred.cc_app->args()) {
             if (arg && arg->sort()->is_string_sort()) {
@@ -2516,7 +2523,7 @@ Clause* RegExpSolver::check_memberships() {
                 if (!pinfo) return false;
                 bool has_unreduced_mem = false;
                 for (const auto& pm : pinfo->memberships) {
-                    if (!state_.is_reduced_global(pm.term) && !state_.is_reduced_sat(pm.term)) {
+                    if (!is_mem_reduced(pm)) {
                         has_unreduced_mem = true;
                         break;
                     }
@@ -2570,7 +2577,7 @@ Clause* RegExpSolver::check_memberships() {
         bool has_any_unreduced_sym = false;
 
         for (const auto& m : info->memberships) {
-            bool is_red = state_.is_reduced_global(m.term) || state_.is_reduced_sat(m.term);
+            bool is_red = is_mem_reduced(m);
             std::vector<Literal> re_exp;
             Term* res_re = resolve_regex_term(m.re_term, re_exp, /*use_nf=*/true);
             ReId raw_rid = derive_.compile(res_re);
@@ -2585,7 +2592,7 @@ Clause* RegExpSolver::check_memberships() {
 
             ReId eff_rid = m.polarity ? raw_rid : derive_.mk_comp(raw_rid);
             if (eff_rid == kReAll) {
-                if (!is_red) state_.mark_reduced_sat(m.term);
+                if (!is_red) state_.mark_reduced_sat(mem_red_key(m));
                 continue;
             }
             // Include ALL active ground memberships on this EQC in the intersection `R_all`

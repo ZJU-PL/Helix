@@ -2300,6 +2300,173 @@ void test_phase5_combined_logics_and_models() {
                 "(check-sat)\n");
             chk_s(trim(r64t_fwd_unsat) == "unsat", "#64t forward constant-loop UNSAT, got: " + r64t_fwd_unsat);
         }
+
+        // #64u: Incremental check-sat-assuming soundness & re_ps_mid Skolem key isolation
+        {
+            // Exact minimal reproducer from QF_SLIA abduction incremental check-sat-assuming bug:
+            // previously returned spurious `unsat` on final `(check-sat-assuming (a13))` due to
+            // `re_ps_mid` Skolem key collision between `s in (.* "ba")` and `s in (.* "a")`.
+            std::string r64u_repro = run_smt(
+                "(set-option :produce-unsat-assumptions true)\n"
+                "(set-logic QF_ALL)\n"
+                "(declare-const s String)\n"
+                "(assert (not (= (str.++ s \"a\") \"ba\")))\n"
+                "(check-sat-assuming ())\n"
+                "(declare-const a1 Bool) (assert (=> a1 (= s \"a\")))\n"
+                "(declare-const a7 Bool) (assert (=> a7 (str.prefixof s \"ba\")))\n"
+                "(declare-const a8 Bool) (assert (=> a8 (str.prefixof s \"a\")))\n"
+                "(declare-const a10 Bool) (assert (=> a10 (str.prefixof \"a\" s)))\n"
+                "(declare-const a13 Bool) (assert (=> a13 (str.suffixof \"ba\" s)))\n"
+                "(declare-const a14 Bool) (assert (=> a14 (str.suffixof \"a\" s)))\n"
+                "(check-sat-assuming (a7 a8 a13 a14))\n"
+                "(check-sat-assuming (a10))\n"
+                "(check-sat-assuming (a1))\n"
+                "(check-sat-assuming (a13))\n");
+            chk_s(trim(r64u_repro) == "sat\nunsat\nsat\nsat\nsat",
+                  "#64u exact incremental check-sat-assuming reproducer, got: " + r64u_repro);
+
+            // Non-incremental re_ps_mid Skolem collision checks (same mid_re, different prefix/suffix):
+            // 1) Two suffixes ("ba" vs "a") sharing `[a-z]*`
+            std::string r64u_suf = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-const s String)\n"
+                "(declare-const t String)\n"
+                "(assert (= (str.++ s \"a\") (str.++ \"b\" t)))\n"
+                "(assert (not (= s \"ba\")))\n"
+                "(assert (str.in_re s (re.++ (re.* (re.range \"a\" \"z\")) (str.to_re \"ba\"))))\n"
+                "(assert (str.in_re s (re.++ (re.* (re.range \"a\" \"z\")) (str.to_re \"a\"))))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64u_suf) == "sat", "#64u non-incremental re_ps_mid dual-suffix SAT+model, got: " + r64u_suf);
+
+            // 2) Prefix ("a" ++ [a-z]*) + Suffix ([a-z]* ++ "a") sharing `[a-z]*`:
+            //    `s = "aba"` satisfies both (must NOT force `s = "a"*`!).
+            std::string r64u_ps = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-const s String)\n"
+                "(declare-const t String)\n"
+                "(assert (= (str.++ s \"c\") (str.++ \"a\" t)))\n"
+                "(assert (str.contains s \"b\"))\n"
+                "(assert (str.in_re s (re.++ (str.to_re \"a\") (re.* (re.range \"a\" \"z\")))))\n"
+                "(assert (str.in_re s (re.++ (re.* (re.range \"a\" \"z\")) (str.to_re \"a\"))))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64u_ps) == "sat", "#64u re_ps_mid prefix+suffix SAT+model, got: " + r64u_ps);
+
+            // 3) Two prefixes ("a" vs "ab") sharing `[a-z]*`
+            std::string r64u_pfx = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-const s String)\n"
+                "(declare-const t String)\n"
+                "(assert (= (str.++ s \"c\") (str.++ \"a\" t)))\n"
+                "(assert (not (= s \"ab\")))\n"
+                "(assert (str.in_re s (re.++ (str.to_re \"a\") (re.* (re.range \"a\" \"z\")))))\n"
+                "(assert (str.in_re s (re.++ (str.to_re \"ab\") (re.* (re.range \"a\" \"z\")))))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64u_pfx) == "sat", "#64u re_ps_mid dual-prefix SAT+model, got: " + r64u_pfx);
+        }
+
+        // #64v: Incremental check-sat-assuming & push/pop soundness across extf/regex polarity flips
+        {
+            // Symbolic regex polarity flip: positive in query 1 must NOT mask negative in query 2!
+            std::string r64v_sym_re = run_smt(
+                "(set-option :produce-unsat-assumptions true)\n"
+                "(set-logic QF_SLIA)\n"
+                "(declare-const x String)\n"
+                "(declare-const y String)\n"
+                "(declare-const z String)\n"
+                "(declare-const a1 Bool)\n"
+                "(declare-const a2 Bool)\n"
+                "(declare-const a3 Bool)\n"
+                "(assert (not (= y \"\")))\n"
+                "(assert (not (= z \"\")))\n"
+                "(assert (=> a1 (str.in_re x (re.union (re.++ (str.to_re y) (str.to_re z)) (str.to_re \"qqq\")))))\n"
+                "(assert (=> a2 (and (not (str.in_re x (re.union (re.++ (str.to_re y) (str.to_re z)) (str.to_re \"qqq\")))) (= x \"qqq\"))))\n"
+                "(assert (=> a3 (and (not (str.in_re x (re.union (re.++ (str.to_re y) (str.to_re z)) (str.to_re \"qqq\")))) (= x \"zzz\") (= y \"a\") (= z \"b\"))))\n"
+                "(check-sat-assuming (a1))\n"
+                "(check-sat-assuming (a2))\n"
+                "(check-sat-assuming (a3))\n");
+            chk_s(trim(r64v_sym_re) == "sat\nunsat\nsat",
+                  "#64v symbolic regex polarity flip across check-sat-assuming, got: " + r64v_sym_re);
+
+            // Mixed prefixof / suffixof / contains / concat / len incremental check-sat-assuming + push/pop
+            std::string r64v_mixed = run_smt(
+                "(set-option :produce-unsat-assumptions true)\n"
+                "(set-logic QF_SLIA)\n"
+                "(declare-const s String)\n"
+                "(declare-const t String)\n"
+                "(declare-const p1 Bool)\n"
+                "(declare-const p2 Bool)\n"
+                "(declare-const p3 Bool)\n"
+                "(declare-const p4 Bool)\n"
+                "(declare-const p5 Bool)\n"
+                "(assert (= p1 (str.prefixof \"ab\" s)))\n"
+                "(assert (= p2 (str.prefixof \"a\" s)))\n"
+                "(assert (= p3 (str.suffixof \"bc\" s)))\n"
+                "(assert (= p4 (str.contains s \"abc\")))\n"
+                "(assert (= p5 (= (str.len s) 2)))\n"
+                "(assert (not (= (str.++ s \"x\") \"ax\")))\n"
+                "(check-sat-assuming (p1 p3 p5))\n"
+                "(check-sat-assuming (p4 p5))\n"
+                "(check-sat-assuming (p1 p2 p3 p4))\n"
+                "(check-sat-assuming ((not p2) p1))\n"
+                "(check-sat-assuming ((not p4) p1 p3))\n"
+                "(push 1)\n"
+                "(assert (= t (str.replace_all s \"a\" \"z\")))\n"
+                "(assert (str.contains s \"a\"))\n"
+                "(assert (= (str.len s) 3))\n"
+                "(check-sat-assuming (p1 p3))\n"
+                "(pop 1)\n"
+                "(push 1)\n"
+                "(assert (= t (str.replace_all s \"a\" \"z\")))\n"
+                "(assert (not (str.contains s \"a\")))\n"
+                "(assert (= t \"bbc\"))\n"
+                "(check-sat-assuming (p3))\n"
+                "(pop 1)\n"
+                "(check-sat-assuming (p3))\n");
+            chk_s(trim(r64v_mixed) == "unsat\nunsat\nsat\nunsat\nsat\nsat\nsat\nsat",
+                  "#64v mixed incremental check-sat-assuming + push/pop, got: " + r64v_mixed);
+
+            // Incremental check-sat-assuming with indexof / substr / replace + get-unsat-assumptions
+            std::string r64v_extf = run_smt(
+                "(set-option :produce-unsat-assumptions true)\n"
+                "(set-logic QF_SLIA)\n"
+                "(declare-const s String)\n"
+                "(declare-const b1 Bool)\n"
+                "(declare-const b2 Bool)\n"
+                "(declare-const b3 Bool)\n"
+                "(assert (= b1 (= (str.indexof s \"ab\" 0) 1)))\n"
+                "(assert (= b2 (= (str.substr s 1 2) \"cd\")))\n"
+                "(assert (= b3 (= (str.replace s \"ab\" \"XY\") \"zXYw\")))\n"
+                "(check-sat-assuming (b1 b2))\n"
+                "(check-sat-assuming (b1 b3))\n"
+                "(check-sat-assuming ((not b1) b2))\n"
+                "(check-sat-assuming (b2 b3))\n");
+            chk_s(trim(r64v_extf) == "unsat\nsat\nsat\nunsat",
+                  "#64v incremental indexof/substr/replace check-sat-assuming, got: " + r64v_extf);
+
+            // ExtfSolver branch_guards push/pop isolation: guarded recursive subterm created inside
+            // push 1 (where guard was false) must NOT stay dead after pop 1 + push 1!
+            std::string r64v_guards = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-const s String)\n"
+                "(push 1)\n"
+                "(assert (not (str.contains s \"a\")))\n"
+                "(assert (= (str.replace_all s \"a\" \"b\") \"ccc\"))\n"
+                "(check-sat)\n"
+                "(pop 1)\n"
+                "(push 1)\n"
+                "(assert (str.contains s \"a\"))\n"
+                "(assert (= (str.replace_all s \"a\" \"b\") \"bbc\"))\n"
+                "(assert (= s \"aac\"))\n"
+                "(check-sat)\n"
+                "(pop 1)\n"
+                "(push 1)\n"
+                "(assert (str.contains s \"a\"))\n"
+                "(assert (= (str.replace_all s \"a\" \"b\") \"aac\"))\n"
+                "(check-sat)\n"
+                "(pop 1)\n");
+            chk_s(trim(r64v_guards) == "sat\nsat\nunsat",
+                  "#64v ExtfSolver branch_guards push/pop isolation, got: " + r64v_guards);
+        }
     }
 
     std::cout << "[PASS] test_phase5_combined_logics_and_models\n";

@@ -27,6 +27,27 @@ ExtfSolver::ExtfSolver(StringState& state)
                       return state_.get_or_create_skolem(tag, key_args, sort);
                   }) {}
 
+void ExtfSolver::push() {
+    branch_guards_marks_.push_back(branch_guards_undo_.size());
+}
+
+void ExtfSolver::pop() {
+    if (branch_guards_marks_.empty()) return;
+    const size_t mark = branch_guards_marks_.back();
+    branch_guards_marks_.pop_back();
+    while (branch_guards_undo_.size() > mark) {
+        Term* t = branch_guards_undo_.back();
+        branch_guards_undo_.pop_back();
+        auto it = branch_guards_.find(t);
+        if (it != branch_guards_.end() && !it->second.empty()) {
+            it->second.pop_back();
+            if (it->second.empty()) {
+                branch_guards_.erase(it);
+            }
+        }
+    }
+}
+
 void ExtfSolver::set_regex_matcher(RegexMatchFn fn) {
     rewriter_.set_regex_matcher(std::move(fn));
 }
@@ -1930,6 +1951,7 @@ void ExtfSolver::collect_leaf_guards(
         if (!cur || !visited.insert(cur).second) continue;
         if (new_extfs.count(cur) || branch_guards_.count(cur)) {
             branch_guards_[cur].push_back(BranchGuard{parent, cur_level, cond_path});
+            branch_guards_undo_.push_back(cur);
         }
         if (cur->is_application()) {
             for (Term* ch : cur->as_app()->parameters()) {
@@ -2341,15 +2363,8 @@ Clause* ExtfSolver::check_extf_reduction() {
         if (state_.is_simplified_this_check(ap.term)) continue;
         if (is_guarded_term_dead(ap.term)) continue;
 
-        const bool is_const_fix =
-            (op == smtlib::STR_PREFIXOF || op == smtlib::STR_SUFFIXOF) &&
-            ap.term->num_params() == 2 &&
-            StringState::is_string_const(ap.term->param(0));
-
         // Polarity-aware key for str.contains & const-pattern prefixof/suffixof.
-        Term* red_key = (op == smtlib::STR_CONTAINS || is_const_fix)
-            ? (ap.polarity ? static_cast<Term*>(ap.term) : state_.th().mk_not(ap.term))
-            : static_cast<Term*>(ap.term);
+        Term* red_key = state_.pred_red_key(ap);
 
         if (state_.is_reduced_global(red_key) || state_.is_reduced_sat(red_key)) continue;
         if (!seen_keys.insert(red_key).second) continue;

@@ -248,7 +248,7 @@ bool CegisCoreConnective::detect_non_incremental_theory() const {
     auto sort_needs_fresh = [](Sort* s) -> bool {
         if (!s) return false;
         Sort* rs = s->real_sort();
-        if (rs->is_string_sort() || rs->is_reglan_sort() || rs->is_fp_sort() ||
+        if (rs->is_reglan_sort() || rs->is_fp_sort() ||
             rs->is_rm_sort() || rs->is_finite_field_sort()) {
             return true;
         }

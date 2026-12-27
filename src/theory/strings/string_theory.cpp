@@ -187,6 +187,7 @@ void StringTheory::push() {
     state_.push();
     core_.push();
     parikh_.push();
+    if (extf_) extf_->push();
     if (morphism_) morphism_->push();
     if (sat_weq_) sat_weq_->push();
 }
@@ -194,6 +195,7 @@ void StringTheory::push() {
 void StringTheory::pop() {
     if (sat_weq_) sat_weq_->pop();
     if (morphism_) morphism_->pop();
+    if (extf_) extf_->pop();
     parikh_.pop();
     core_.pop();
     state_.pop();
@@ -299,7 +301,7 @@ Clause* StringTheory::checkpoint() {
     return base_.check_const_conflict_fast();
 }
 
-bool StringTheory::has_unhandled_constraints() const {
+bool StringTheory::has_unhandled_constraints() {
     // Soundness guard: if extended function reasoning is disabled via :strings-exp=false
     // while unreduced extended functions/predicates remain active, mark incomplete!
     if (!state_.config().strings_exp) {
@@ -311,9 +313,11 @@ bool StringTheory::has_unhandled_constraints() const {
         for (const ActivePred& ap : state_.active_preds()) {
             if (!ap.term) continue;
             std::string_view nm = ap.term->function()->name();
-            if (nm != smtlib::STR_IN_RE && nm != smtlib::STR_IN_RE_LEGACY &&
-                !state_.is_reduced_global(ap.term) && !state_.is_reduced_sat(ap.term)) {
-                return true;
+            if (nm != smtlib::STR_IN_RE && nm != smtlib::STR_IN_RE_LEGACY) {
+                Term* rk = state_.pred_red_key(ap);
+                if (!state_.is_reduced_global(rk) && !state_.is_reduced_sat(rk)) {
+                    return true;
+                }
             }
         }
     }

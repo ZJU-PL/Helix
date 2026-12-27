@@ -599,7 +599,7 @@ ReductionResult StringReductions::reduce_prefixof(ApplicationTerm* t, std::optio
         }
         if (polarity.has_value() && *polarity) {
             Term* key[2] = {p, s};
-            Term* k_suf = mk_skolem("pfx_suf", key, s_sort);
+            Term* k_suf = mk_skolem("pfx_csuf", key, s_sort);
             res.reduced = true;
             res.target = t;
             res.axioms.push_back(th_.mk_implies(t, th_.mk_eq(s, mk_concat(p, k_suf))));
@@ -661,7 +661,7 @@ ReductionResult StringReductions::reduce_suffixof(ApplicationTerm* t, std::optio
         }
         if (polarity.has_value() && *polarity) {
             Term* key[2] = {p, s};
-            Term* k_pre = mk_skolem("sfx_pre", key, s_sort);
+            Term* k_pre = mk_skolem("sfx_cpre", key, s_sort);
             res.reduced = true;
             res.target = t;
             res.axioms.push_back(th_.mk_implies(t, th_.mk_eq(s, mk_concat(k_pre, p))));
