@@ -135,6 +135,7 @@ private:
     bool active_ = false;
     bool exhausted_ = false;
     bool using_core_connective_ = false;
+    bool preserve_syntax_ = false;
     std::string abduct_name_;
     std::vector<Term*> assertions_;
     Term* goal_ = nullptr;
@@ -146,6 +147,7 @@ private:
 
     // Direct single-predicate CEGIS state (when user grammar omits `and`)
     std::unique_ptr<SygusEnumerator> direct_enum_;
+    std::vector<std::unordered_set<Term*, TermPtrHash, TermPtrEq>> direct_rw_seen_per_nt_;
     SampleTable direct_ce_points_;
     ExampleEvalCache direct_obs_cache_;
     bool direct_saw_incomplete_ = false;

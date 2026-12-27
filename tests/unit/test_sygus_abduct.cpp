@@ -35,6 +35,28 @@ static Term* mk_un(Theory& th, std::string_view op, Term* a) {
     return th.term(op, args);
 }
 
+static bool contains_op(const Term* root, std::string_view op_name) {
+    if (!root) return false;
+    std::unordered_set<const Term*> visited;
+    std::vector<const Term*> st{root};
+    while (!st.empty()) {
+        const Term* t = st.back();
+        st.pop_back();
+        if (!t || !visited.insert(t).second) continue;
+        if (t->is_application()) {
+            const auto* app = t->as_app();
+            if (app->function()->name() == op_name) return true;
+            for (Term* p : app->parameters()) st.push_back(p);
+        } else if (t->is_annotated()) {
+            st.push_back(t->as_annot()->subterm());
+        } else if (t->is_let()) {
+            st.push_back(t->as_let()->subterm());
+            for (Term* v : t->as_let()->values()) st.push_back(v);
+        }
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // 1. CoreIndexTrie subset-subsumption unit tests
 // ---------------------------------------------------------------------------
@@ -243,6 +265,51 @@ static void test_restricted_grammar_no_and_and_strength_filter() {
     ABD_CHECK(r1.status == LBool::SAT && r1.abduct != nullptr);
     ABD_CHECK(!solver.stats().used_core_connective); // Fallback to direct CEGIS!
     ABD_CHECK(SygusAbductSolver::check_abduct(th, axioms, goal, r1.abduct));
+    // Strict grammar conformance: solution MUST syntactically use `>=` and NEVER `<=` or `*`!
+    ABD_CHECK(contains_op(r1.abduct, smtlib::GEQ));
+    ABD_CHECK(!contains_op(r1.abduct, smtlib::LEQ));
+    ABD_CHECK(!contains_op(r1.abduct, "*"));
+
+    // 3b. Restricted WITH-`and` grammar: `Start -> (and Start Start) | (>= I I)`,
+    //     `I -> x | y | 0 | 1 | (+ I I)` (forbids `<=` and `*`).
+    //     Verifies CegisCoreConnective preserves raw grammar syntax (e.g. `>=` and `(+ x x)`,
+    //     NOT rewritten to `<=` or `(* 2 x)`!).
+    {
+        Theory th2;
+        th2.set_logic(Logics::all_logic());
+        Term* x2 = th2.term(th2.declare_fun("x", {}, th2.int_sort()));
+        Term* y2 = th2.term(th2.declare_fun("y", {}, th2.int_sort()));
+
+        std::vector<Term*> ax2 = {};
+        Term* g2 = mk_bin(th2, smtlib::AND,
+                          mk_bin(th2, smtlib::GEQ, mk_bin(th2, smtlib::PLUS, x2, x2), th2.numeral("2")),
+                          mk_bin(th2, smtlib::GEQ, y2, th2.numeral("1")));
+
+        SygusGrammar g_and;
+        NtId st = g_and.add_nonterminal("Start", th2.bool_sort());
+        NtId ni = g_and.add_nonterminal("I", th2.int_sort());
+        g_and.start_nt = st;
+        g_and.add_rule(st, GrammarRule::make_op(smtlib::AND, {st, st}));
+        g_and.add_rule(st, GrammarRule::make_op(smtlib::GEQ, {ni, ni}));
+        g_and.add_rule(ni, GrammarRule::make_var(x2));
+        g_and.add_rule(ni, GrammarRule::make_var(y2));
+        g_and.add_rule(ni, GrammarRule::make_constant(th2.numeral("0")));
+        g_and.add_rule(ni, GrammarRule::make_constant(th2.numeral("1")));
+        g_and.add_rule(ni, GrammarRule::make_op(smtlib::PLUS, {ni, ni}));
+
+        SygusAbductOptions opts2;
+        opts2.check_abducts = true;
+        opts2.filter_mode = SygusFilterSolMode::STRONG;
+        SygusAbductSolver solver2(th2, opts2);
+
+        AbductResult r2 = solver2.get_abduct("A_with_and_geq", ax2, g2, &g_and);
+        ABD_CHECK(r2.status == LBool::SAT && r2.abduct != nullptr);
+        ABD_CHECK(solver2.stats().used_core_connective);
+        ABD_CHECK(SygusAbductSolver::check_abduct(th2, ax2, g2, r2.abduct));
+        ABD_CHECK(contains_op(r2.abduct, smtlib::GEQ));
+        ABD_CHECK(!contains_op(r2.abduct, smtlib::LEQ));
+        ABD_CHECK(!contains_op(r2.abduct, "*"));
+    }
 
     // Verify STRONG filter rejects `(>= j 2)` once `(>= j 0)` is accepted!
     {
@@ -548,6 +615,96 @@ static void test_core_connective_false_core_and_antecedent() {
         // Check `side /\ sol` is SAT and `side /\ antecedent /\ sol /\ ~target` is UNSAT.
         std::vector<Term*> with_ant = side;
         with_ant.push_back(antecedent);
+        ABD_CHECK(SygusAbductSolver::check_abduct(th, with_ant, target, sol));
+    }
+
+    // 6c. Large finite pool (`pool_.size() > enrich_cap (24)`) where enumerator exhausts
+    //     and the ONLY valid atom sits at index 0 (outside initial newest-first 24-atom window).
+    //     Recording a new CE point MUST trigger progress so Phase 1 selects atom 0!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Term* x = th.term(th.declare_fun("x", {}, th.int_sort()));
+        Term* y = th.term(th.declare_fun("y", {}, th.int_sort()));
+
+        std::vector<Term*> side = {};
+        Term* goal = mk_bin(th, smtlib::GEQ, x, th.numeral("100"));
+
+        SygusGrammar g;
+        NtId s = g.add_nonterminal("Start", th.bool_sort());
+        g.start_nt = s;
+        g.add_rule(s, GrammarRule::make_op(smtlib::AND, {s, s}));
+        // Atom 0: the ONLY valid abduct!
+        g.add_rule(s, GrammarRule::make_constant(mk_bin(th, smtlib::GEQ, x, th.numeral("100"))));
+        // 30 decoy atoms on `y` (mutually consistent, none entails `x >= 100`), exceeding enrich_cap=24.
+        for (int k = 1; k <= 30; ++k) {
+            g.add_rule(s, GrammarRule::make_constant(
+                              mk_bin(th, smtlib::GEQ, y, th.numeral(std::to_string(k)))));
+        }
+
+        std::vector<Term*> syms = {x, y};
+        auto fps = g.generalize_from_symbols(th, syms);
+        std::unordered_map<TermVariable*, Term*> p2o;
+        for (size_t i = 0; i < fps.size(); ++i) p2o[fps[i]] = syms[i];
+
+        CoreConnectiveOptions copts;
+        copts.allow_empty_conj = false;
+        copts.prune_supersets_of_blocked = false; // Force General Path B
+        copts.max_batch_assumptions = 8;          // Strictly smaller than kEnumBatch (16) & pool (31)
+        copts.preserve_syntax = true;
+        CegisCoreConnective cc(th, copts);
+        cc.init(g, p2o, side, goal);
+
+        auto [st, sol] = cc.next_solution();
+        ABD_CHECK(st == LBool::SAT && sol != nullptr);
+        ABD_CHECK(cc.stats().ce_points_added >= 1);
+        ABD_CHECK(SygusAbductSolver::check_abduct(th, side, goal, sol));
+    }
+
+    // 6d. Antecedent + STRONG (`prune_supersets_of_blocked = true`) must NOT falsely exhaust
+    //     when `S /\ ant /\ target /\ ~sol_1` is UNSAT, because `S /\ sol_2 /\ ~sol_1` can still
+    //     be SAT on models where `~ant` holds!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Term* x = th.term(th.declare_fun("x", {}, th.int_sort()));
+
+        std::vector<Term*> side = {};
+        Term* antecedent = th.mk_eq(x, th.numeral("5"));
+        Term* target = mk_bin(th, smtlib::GEQ, x, th.numeral("5"));
+        Term* atom1 = th.mk_eq(x, th.numeral("5"));
+        Term* atom2 = mk_bin(th, smtlib::GEQ, x, th.numeral("0"));
+
+        SygusGrammar g;
+        NtId s = g.add_nonterminal("Start", th.bool_sort());
+        g.start_nt = s;
+        g.add_rule(s, GrammarRule::make_op(smtlib::AND, {s, s}));
+        g.add_rule(s, GrammarRule::make_constant(atom1));
+        g.add_rule(s, GrammarRule::make_constant(atom2));
+
+        std::vector<Term*> syms = {x};
+        auto fps = g.generalize_from_symbols(th, syms);
+        std::unordered_map<TermVariable*, Term*> p2o;
+        for (size_t i = 0; i < fps.size(); ++i) p2o[fps[i]] = syms[i];
+
+        CoreConnectiveOptions copts;
+        copts.allow_empty_conj = false;
+        copts.prune_supersets_of_blocked = true;
+        copts.preserve_syntax = true;
+        CegisCoreConnective cc(th, copts);
+        cc.init(g, p2o, side, target, antecedent);
+
+        // Pre-block `(= x 5)`: now `side /\ antecedent /\ target /\ ~(= x 5)` IS UNSAT,
+        // yet `(>= x 0)` is STILL a valid non-stronger solution wrt `side`!
+        SolutionFilterStrength filter(th, SygusFilterSolMode::STRONG, side);
+        filter.add_solution(atom1);
+        cc.add_blocked_solution_formula(atom1);
+        cc.set_accept_filter([&](Term* cand) { return filter.should_accept(cand); });
+
+        auto [st, sol] = cc.next_solution();
+        ABD_CHECK(st == LBool::SAT && sol != nullptr);
+        ABD_CHECK(sol == atom2);
+        std::vector<Term*> with_ant = {antecedent};
         ABD_CHECK(SygusAbductSolver::check_abduct(th, with_ant, target, sol));
     }
 

@@ -26,6 +26,7 @@ struct CoreConnectiveOptions {
     bool prune_supersets_of_blocked = true;  // True under STRONG filter (supersets are stronger)
     bool use_core_minimize = true;           // Minimize unsat cores to subset-minimal MUS
     bool min_grammar = true;                 // :sygus-min-grammar
+    bool preserve_syntax = false;            // Preserve raw grammar syntax (use rewriter only for dedup)
     RewriteLevel rewriter_level = RewriteLevel::EXTENDED;
     uint32_t max_size = 0;                   // Enumerator max AST size (0 = unlimited)
     uint64_t max_candidates = 4000;          // Max enumerated atoms per solve/next call
@@ -144,6 +145,7 @@ private:
         uint32_t id = 0;
         Term* var_term = nullptr;   // Term over grammar.formal_params (for fast concrete eval)
         Term* orig_term = nullptr;  // Term in parent Theory (original declared symbols)
+        Term* key_orig = nullptr;   // Rewritten canonical key for dedup/neg-clash detection
         Term* entail_act = nullptr; // Activation literal in entail_solver_
         Term* consist_act = nullptr;// Activation literal in consist_solver_
         bool disabled = false;      // True if unit false core (`S /\ atom` UNSAT)
@@ -157,7 +159,7 @@ private:
     bool add_atom_to_pool(Term* var_term, Term* orig_term);
     bool enumerate_more_atoms(size_t target_new, uint64_t& budget_used);
     void eval_atom_on_all_points(PoolAtom& atom);
-    void record_counterexample_from_entail_model();
+    bool record_counterexample_from_entail_model();
 
     std::vector<uint32_t> build_greedy_cover(const std::unordered_set<uint32_t>& extra_forbid) const;
     std::vector<uint32_t> build_model_guided_cover(const SamplePoint& witness_pt);
@@ -197,7 +199,9 @@ private:
 
     std::vector<PoolAtom> pool_;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_orig_atoms_;
+    std::vector<std::unordered_set<Term*, TermPtrHash, TermPtrEq>> enum_rw_seen_per_nt_;
     SampleTable ce_points_;
+    std::unordered_set<SamplePoint, EvalSignatureHash> ce_point_set_;
     CoreIndexTrie false_cores_;
     CoreIndexTrie blocked_supersets_;
     std::vector<std::vector<uint32_t>> exact_blocked_;

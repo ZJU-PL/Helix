@@ -336,6 +336,7 @@ void SygusAbductSolver::reset() {
     active_ = false;
     exhausted_ = false;
     using_core_connective_ = false;
+    preserve_syntax_ = false;
     abduct_name_.clear();
     assertions_.clear();
     goal_ = nullptr;
@@ -344,6 +345,7 @@ void SygusAbductSolver::reset() {
     filter_.reset();
     core_conn_.reset();
     direct_enum_.reset();
+    direct_rw_seen_per_nt_.clear();
     direct_ce_points_.clear();
     direct_obs_cache_.clear();
     direct_saw_incomplete_ = false;
@@ -618,6 +620,7 @@ AbductResult SygusAbductSolver::get_abduct(std::string_view name,
     filter_ = std::make_unique<SolutionFilterStrength>(
         th_, opts_.filter_mode, assertions_, opts_.verify_timeout_ms);
 
+    preserve_syntax_ = (opt_grammar != nullptr);
     using_core_connective_ = has_recursive_start_and(grammar_);
     stats_.used_core_connective = using_core_connective_;
 
@@ -627,6 +630,7 @@ AbductResult SygusAbductSolver::get_abduct(std::string_view name,
         copts.prune_supersets_of_blocked = (opts_.filter_mode == SygusFilterSolMode::STRONG);
         copts.use_core_minimize = true;
         copts.min_grammar = opts_.min_grammar;
+        copts.preserve_syntax = preserve_syntax_;
         copts.rewriter_level = opts_.rewriter_level;
         copts.max_size = opts_.max_size;
         copts.max_candidates = opts_.max_candidates;
@@ -643,14 +647,26 @@ AbductResult SygusAbductSolver::get_abduct(std::string_view name,
             return true;
         });
     } else {
-        // Fallback: direct single-predicate CEGIS enumeration for user grammars without `and`.
+        // Fallback: direct single-predicate CEGIS enumeration for user grammars without
+        // recursive start `and`.
         EnumOptions eopts;
         eopts.max_size = opts_.max_size;
         eopts.enable_symmetry_breaking = true;
         eopts.enum_any_const_holes = false;
         eopts.any_const_per_size_budget = 6;
         if (opts_.rewriter_level != RewriteLevel::NONE) {
-            eopts.rewriter = [this](Term* t) { return rewriter_.rewrite(t); };
+            if (preserve_syntax_) {
+                // Keep raw grammar syntax; deduplicate rewrite-equivalent subterms via filter key.
+                direct_rw_seen_per_nt_.assign(grammar_.num_nonterminals(), {});
+                eopts.filter = [this](NtId nt, Term* cand) -> bool {
+                    if (nt >= direct_rw_seen_per_nt_.size()) return true;
+                    Term* rw = rewriter_.rewrite(cand);
+                    Term* key = rw ? rw : cand;
+                    return direct_rw_seen_per_nt_[nt].insert(key).second;
+                };
+            } else {
+                eopts.rewriter = [this](Term* t) { return rewriter_.rewrite(t); };
+            }
         }
         direct_enum_ = std::make_unique<SygusEnumerator>(th_, grammar_, std::move(eopts));
         direct_ce_points_.set_params(grammar_.formal_params);
@@ -731,7 +747,10 @@ AbductResult SygusAbductSolver::next_direct_cegis() {
         Term* cand_orig = param_to_orig_.empty()
                               ? cand_var
                               : substitute_term(th_, cand_var, param_to_orig_);
-        if (cand_orig == th_.false_term()) continue;
+        Term* key_orig = (opts_.rewriter_level != RewriteLevel::NONE)
+                             ? rewriter_.rewrite(cand_orig)
+                             : cand_orig;
+        if (key_orig == th_.false_term()) continue;
 
         // 1. Check entailment: `A /\ cand /\ ~G` must be UNSAT.
         Term* entail_extra[2] = {cand_orig, not_goal};

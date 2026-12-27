@@ -225,7 +225,9 @@ void CegisCoreConnective::reset() {
     deferred_seeds_loaded_ = false;
     pool_.clear();
     seen_orig_atoms_.clear();
+    enum_rw_seen_per_nt_.clear();
     ce_points_.clear();
+    ce_point_set_.clear();
     false_cores_.clear();
     blocked_supersets_.clear();
     exact_blocked_.clear();
@@ -458,7 +460,19 @@ void CegisCoreConnective::init(const SygusGrammar& atom_grammar,
     eopts.any_const_per_size_budget = 6;
     eopts.excluded_top_ops.insert(smtlib::AND); // Conjunctions are built via unsat cores!
     if (opts_.rewriter_level != RewriteLevel::NONE) {
-        eopts.rewriter = [this](Term* t) { return rewriter_.rewrite(t); };
+        if (opts_.preserve_syntax) {
+            // Preserve raw grammar-derivable syntax: use rewriter ONLY as a dedup key
+            // per nonterminal so solutions never drift outside restricted user grammars.
+            enum_rw_seen_per_nt_.assign(grammar_.num_nonterminals(), {});
+            eopts.filter = [this](NtId nt, Term* cand) -> bool {
+                if (nt >= enum_rw_seen_per_nt_.size()) return true;
+                Term* rw = rewriter_.rewrite(cand);
+                Term* key = rw ? rw : cand;
+                return enum_rw_seen_per_nt_[nt].insert(key).second;
+            };
+        } else {
+            eopts.rewriter = [this](Term* t) { return rewriter_.rewrite(t); };
+        }
     }
     enumerator_ = std::make_unique<SygusEnumerator>(th_, grammar_, std::move(eopts));
 
@@ -486,21 +500,28 @@ void CegisCoreConnective::eval_atom_on_all_points(PoolAtom& atom) {
 
 bool CegisCoreConnective::add_atom_to_pool(Term* var_term, Term* orig_term) {
     if (!var_term || !orig_term) return false;
-    Term* rw_orig = (opts_.rewriter_level != RewriteLevel::NONE) ? rewriter_.rewrite(orig_term) : orig_term;
-    if (!rw_orig || rw_orig == th_.true_term() || rw_orig == th_.false_term()) {
+    Term* key_orig = (opts_.rewriter_level != RewriteLevel::NONE) ? rewriter_.rewrite(orig_term) : orig_term;
+    if (!key_orig || key_orig == th_.false_term()) {
         return false;
     }
-    if (!seen_orig_atoms_.insert(rw_orig).second) {
+    if (key_orig == th_.true_term() && (opts_.allow_empty_conj || !opts_.preserve_syntax)) {
         return false;
     }
-    Term* rw_var = (opts_.rewriter_level != RewriteLevel::NONE) ? rewriter_.rewrite(var_term) : var_term;
+    if (!seen_orig_atoms_.insert(key_orig).second) {
+        return false;
+    }
+    Term* stored_orig = opts_.preserve_syntax ? orig_term : key_orig;
+    Term* stored_var = opts_.preserve_syntax
+                           ? var_term
+                           : ((opts_.rewriter_level != RewriteLevel::NONE) ? rewriter_.rewrite(var_term) : var_term);
     uint32_t id = static_cast<uint32_t>(pool_.size());
     PoolAtom pa;
     pa.id = id;
-    pa.var_term = rw_var;
-    pa.orig_term = rw_orig;
-    pa.entail_act = entail_ctx_->register_atom(rw_orig, id);
-    pa.consist_act = consist_ctx_->register_atom(rw_orig, id);
+    pa.var_term = stored_var;
+    pa.orig_term = stored_orig;
+    pa.key_orig = key_orig;
+    pa.entail_act = entail_ctx_->register_atom(stored_orig, id);
+    pa.consist_act = consist_ctx_->register_atom(stored_orig, id);
     eval_atom_on_all_points(pa);
     pool_.push_back(std::move(pa));
     ++stats_.atoms_pooled;
@@ -530,27 +551,30 @@ bool CegisCoreConnective::enumerate_more_atoms(size_t target_new, uint64_t& budg
     return added > 0;
 }
 
-void CegisCoreConnective::record_counterexample_from_entail_model() {
-    if (grammar_.formal_params.empty() || !entail_ctx_) return;
+bool CegisCoreConnective::record_counterexample_from_entail_model() {
+    if (grammar_.formal_params.empty() || !entail_ctx_) return false;
     try {
         auto vals = entail_ctx_->solver.get_value(entail_ctx_->param_worker_terms);
-        if (vals.size() != grammar_.formal_params.size()) return;
+        if (vals.size() != grammar_.formal_params.size()) return false;
         TermTranslator back(entail_ctx_->solver.theory(), th_);
         SamplePoint pt;
         pt.reserve(vals.size());
         for (size_t i = 0; i < vals.size(); ++i) {
             Term* v_src = vals[i].value ? back.translate_term(vals[i].value) : nullptr;
             ConcreteValue cv = SygusEvaluator::from_term_static(v_src);
-            if (!cv.is_valid()) return;
+            if (!cv.is_valid()) return false;
             pt.push_back(std::move(cv));
         }
+        if (!ce_point_set_.insert(pt).second) return false;
         ce_points_.add_point(std::move(pt));
         ++stats_.ce_points_added;
         for (PoolAtom& pa : pool_) {
             eval_atom_on_all_points(pa);
         }
+        return true;
     } catch (...) {
         // Model extraction may fail on incomplete theories; safe to skip concrete CE caching.
+        return false;
     }
 }
 
@@ -608,10 +632,14 @@ std::vector<uint32_t> CegisCoreConnective::build_greedy_cover(
     // Phase 2: Enrich `D` with compatible atoms from `pool_` (never pairing `e` with `(not e)`)
     // so one unsat-core check searches across compatible predicates without trivial contradictions.
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> selected_terms;
-    selected_terms.reserve(selected.size() * 2 + 16);
-    for (uint32_t id : selected) selected_terms.insert(pool_[id].orig_term);
+    selected_terms.reserve(selected.size() * 4 + 16);
+    for (uint32_t id : selected) {
+        selected_terms.insert(pool_[id].orig_term);
+        if (pool_[id].key_orig) selected_terms.insert(pool_[id].key_orig);
+    }
 
-    auto clashes_with_neg = [&](Term* t) -> bool {
+    auto clashes_one = [&](Term* t) -> bool {
+        if (!t) return false;
         if (selected_terms.count(th_.mk_not(t)) > 0) return true;
         if (t->is_application() && t->as_app()->function()->is_intern() &&
             t->as_app()->function()->name() == smtlib::NOT && t->as_app()->num_params() == 1) {
@@ -619,14 +647,18 @@ std::vector<uint32_t> CegisCoreConnective::build_greedy_cover(
         }
         return false;
     };
+    auto clashes_with_neg = [&](const PoolAtom& pa) -> bool {
+        return clashes_one(pa.orig_term) || (pa.key_orig != pa.orig_term && clashes_one(pa.key_orig));
+    };
 
     const size_t enrich_cap = std::min<size_t>(opts_.max_batch_assumptions, 24);
     for (auto it = pool_.rbegin(); it != pool_.rend(); ++it) {
         if (selected.size() >= enrich_cap) break;
         const PoolAtom& pa = *it;
-        if (can_add(pa.id) && !clashes_with_neg(pa.orig_term)) {
+        if (can_add(pa.id) && !clashes_with_neg(pa)) {
             insert_sorted(pa.id);
             selected_terms.insert(pa.orig_term);
+            if (pa.key_orig) selected_terms.insert(pa.key_orig);
         }
     }
 
@@ -803,13 +835,15 @@ std::pair<LBool, Term*> CegisCoreConnective::next_solution() {
     }
 
     // 3. Exact completion & witness-model check under STRONG filtering:
-    //    Any valid non-stronger solution C must satisfy `S /\ ant /\ B /\ ~(\/_i sol_i)` SAT.
-    //    If that formula is already UNSAT, NO further solution can exist!
+    //    When `antecedent_ == nullptr`, any valid non-stronger solution C must satisfy
+    //    `S /\ B /\ ~(\/_i sol_i)` SAT; if UNSAT, NO further solution can exist!
+    //    (When `antecedent_ != nullptr`, `S /\ C /\ ~(\/_i sol_i)` could still hold where `~ant`
+    //    holds, so we must not declare UNSAT from witness_ctx_ alone.)
     SamplePoint positive_witness;
     bool have_positive_witness = false;
     if (opts_.prune_supersets_of_blocked) {
         LBool wr = find_positive_witness_model(positive_witness);
-        if (wr == LBool::UNSAT) {
+        if (wr == LBool::UNSAT && antecedent_ == nullptr) {
             exhausted_ = true;
             return {LBool::UNSAT, nullptr};
         }
@@ -822,6 +856,7 @@ std::pair<LBool, Term*> CegisCoreConnective::next_solution() {
     constexpr size_t kEnumBatch = 16;
     constexpr size_t kMaxFalseCoreStepsPerBatch = 12;
     size_t rounds = 0;
+    size_t post_exhaust_ce_steps = 0;
 
     auto inject_deferred_seeds = [&]() -> bool {
         if (deferred_seeds_loaded_) return false;
@@ -844,9 +879,11 @@ std::pair<LBool, Term*> CegisCoreConnective::next_solution() {
     auto try_candidate_subset = [&](const std::vector<uint32_t>& D,
                                     const std::unordered_set<uint32_t>& extra_forbid,
                                     bool& out_learned_false_core,
-                                    bool& out_rejected_by_filter) -> Term* {
+                                    bool& out_rejected_by_filter,
+                                    bool& out_added_ce) -> Term* {
         out_learned_false_core = false;
         out_rejected_by_filter = false;
+        out_added_ce = false;
         if (D.empty()) return nullptr;
 
         std::vector<Term*> e_assumps;
@@ -856,7 +893,7 @@ std::pair<LBool, Term*> CegisCoreConnective::next_solution() {
         ++stats_.entail_checks;
         LBool er = entail_ctx_->solver.check_sat_assuming(e_assumps);
         if (er == LBool::SAT) {
-            record_counterexample_from_entail_model();
+            out_added_ce = record_counterexample_from_entail_model();
             return nullptr;
         }
         if (er == LBool::UNKNOWN) {
@@ -940,26 +977,40 @@ std::pair<LBool, Term*> CegisCoreConnective::next_solution() {
             }
         }
 
+        bool made_progress = false;
+        const bool enum_done = (!enumerator_ || enumerator_->is_exhausted()) && deferred_seeds_loaded_;
+        const size_t max_post_exhaust_ce = std::max<size_t>(pool_.size() * 2, 32);
+
         // Fast Path A: Model-guided conjunction D_M = {e in pool : M_witness(e) == true}.
         // Every atom in D_M is true in M_witness |= S /\ B /\ ~(\/_i sol_i), so S /\ D_M is
         // guaranteed SAT with ZERO false cores!
         if (have_positive_witness) {
             std::vector<uint32_t> D_M = build_model_guided_cover(positive_witness);
             if (!D_M.empty()) {
-                bool fc = false, rej = false;
+                bool fc = false, rej = false, added_ce = false;
                 std::unordered_set<uint32_t> none_forbid;
-                if (Term* sol = try_candidate_subset(D_M, none_forbid, fc, rej)) {
+                if (Term* sol = try_candidate_subset(D_M, none_forbid, fc, rej, added_ce)) {
                     return {LBool::SAT, sol};
                 }
                 if (exhausted_) return {LBool::UNSAT, nullptr};
+                if (fc || rej) {
+                    made_progress = true;
+                } else if (added_ce) {
+                    if (!enum_done || post_exhaust_ce_steps < max_post_exhaust_ce) {
+                        if (enum_done) ++post_exhaust_ce_steps;
+                        made_progress = true;
+                    } else {
+                        saw_incomplete_ = true;
+                    }
+                }
             }
         }
 
         // General Path B: Variant #2 greedy cover with false-core backtracking (handles
         // restricted grammars whose valid predicates happen to be false on positive_witness,
         // as well as theories where concrete evaluation is partial/unavailable).
-        bool made_progress = false;
         size_t inner = 0;
+        std::vector<uint32_t> prev_D;
         while (inner++ < kMaxFalseCoreStepsPerBatch && !is_timed_out() && !exhausted_) {
             std::unordered_set<uint32_t> extra_forbid;
             if (!opts_.prune_supersets_of_blocked && !exclusion_worklist_.empty()) {
@@ -975,18 +1026,33 @@ std::pair<LBool, Term*> CegisCoreConnective::next_solution() {
                 }
                 break;
             }
+            if (D == prev_D) {
+                break;
+            }
+            prev_D = D;
 
-            bool learned_fc = false, rejected_filter = false;
-            if (Term* sol = try_candidate_subset(D, extra_forbid, learned_fc, rejected_filter)) {
+            bool learned_fc = false, rejected_filter = false, added_ce = false;
+            if (Term* sol = try_candidate_subset(D, extra_forbid, learned_fc, rejected_filter, added_ce)) {
                 return {LBool::SAT, sol};
             }
             if (exhausted_) return {LBool::UNSAT, nullptr};
             if (learned_fc || rejected_filter) {
                 made_progress = true;
+                prev_D.clear();
                 continue;
+            }
+            if (added_ce) {
+                if (!enum_done || post_exhaust_ce_steps < max_post_exhaust_ce) {
+                    if (enum_done) ++post_exhaust_ce_steps;
+                    made_progress = true;
+                    continue;
+                }
+                saw_incomplete_ = true;
+                break;
             }
             if (!opts_.prune_supersets_of_blocked && !exclusion_worklist_.empty()) {
                 exclusion_worklist_.erase(exclusion_worklist_.begin());
+                prev_D.clear();
                 continue;
             }
             break;
