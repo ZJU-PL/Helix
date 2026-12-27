@@ -125,9 +125,8 @@ public:
         (void)grammar;
         throw UnsupportedOperationException("synth-inv is not supported");
     }
-    virtual TermVariable* declare_sygus_var(std::string_view name, Sort* sort) {
-        (void)name;
-        (void)sort;
+    virtual void declare_sygus_var(TermVariable* var) {
+        (void)var;
         throw UnsupportedOperationException("declare-var is not supported");
     }
     virtual void add_sygus_constraint(Term* constraint) {
@@ -138,10 +137,10 @@ public:
         (void)assumption;
         throw UnsupportedOperationException("assume is not supported");
     }
-    virtual void add_inv_constraint(std::string_view inv_fn,
-                                    std::string_view pre_fn,
-                                    std::string_view trans_fn,
-                                    std::string_view post_fn) {
+    virtual void add_inv_constraint(FunctionSymbol* inv_fn,
+                                    FunctionSymbol* pre_fn,
+                                    FunctionSymbol* trans_fn,
+                                    FunctionSymbol* post_fn) {
         (void)inv_fn;
         (void)pre_fn;
         (void)trans_fn;

@@ -275,6 +275,7 @@ int main(int argc, char** argv) {
     } else {
         SMTLIB2Parser parser(solver, options, std::cout);
         if (horn_mode) parser.set_horn_mode(true);
+        if (sygus_mode) parser.set_sygus_mode(true);
         rc = filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
     }
     if (print_stats) {

@@ -3,6 +3,7 @@
 #include "logic/script.hpp"
 #include "option/option_map.hpp"
 #include "smtlib2/sexpr.hpp"
+#include "sygus/sygus_grammar.hpp"
 #include "util/hash_utils.hpp"
 
 #include <array>
@@ -35,6 +36,10 @@ public:
     void set_ignore_check(bool v) noexcept { ignore_check_ = v; }
     // When true (-horn mode), default to HORN logic and implicitly run check-sat on EOF if omitted.
     void set_horn_mode(bool v) noexcept { horn_mode_ = v; }
+    // When true (-sygus / .sl / .sy mode), enables SyGuS-IF 2.1/1.0 compatibility extensions
+    // (such as unindexed `(BitVec w)` sorts and signed numeral tokens like `-1`).
+    void set_sygus_mode(bool v) noexcept { sygus_mode_ = v; }
+    bool sygus_mode() const noexcept { return sygus_mode_; }
     // Optional portfolio hook invoked right before the first top-level (check-sat) when
     // no push/pop has been seen. Receives a callback that executes any trailing commands
     // (such as get-model / get-unsat-core / exit) in the winning worker.
@@ -146,6 +151,19 @@ private:
     void parse_partition_node(Lexer& lex, std::vector<Term*>& partition,
                               std::vector<int>& start_of_subtree, int current_sub_start);
 
+    // SyGuS-IF 2.1 / legacy 1.0 grammar parser (also used for get-abduct and find-synth)
+    sygus::SygusGrammar parse_sygus_grammar(Lexer& lex,
+                                            std::span<TermVariable* const> formal_params,
+                                            Sort* expected_start_sort,
+                                            bool is_abduct_or_find_synth);
+    void parse_sygus_nt_rules(Lexer& lex,
+                              sygus::SygusGrammar& grammar,
+                              sygus::NtId nt_id,
+                              std::span<TermVariable* const> formal_params,
+                              const std::unordered_map<TermVariable*, sygus::NtId>& placeholder_to_nt,
+                              bool is_abduct_or_find_synth);
+    std::string capture_balanced_sexpr_as_source(Lexer& lex);
+
     // Output helpers
     void print_success();
     void print_error(const std::string& msg);
@@ -202,6 +220,7 @@ private:
     std::vector<std::string_view> sort_idx_sv_scratch_;
     bool ignore_check_ = false;
     bool horn_mode_ = false;
+    bool sygus_mode_ = false;
     bool had_check_sat_ = false;
     bool had_push_pop_ = false;
     PortfolioHook portfolio_hook_;

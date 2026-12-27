@@ -8,6 +8,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <span>
 
 namespace helix {
@@ -675,7 +676,8 @@ void SMTLIB2Parser::collect_top_level_decl_names(
             }
             std::string c = cmd.text;
             if (c == "declare-rel" || c == "declare-fun" || c == "declare-const" ||
-                c == "define-fun" || c == "define-const" || c == "define-fun-rec") {
+                c == "define-fun" || c == "define-const" || c == "define-fun-rec" ||
+                c == "synth-fun" || c == "synth-inv") {
                 const Token& nm = lex.next();
                 if (nm.kind == TokKind::Symbol) out_funs.insert(nm.text);
                 if (nm.kind == TokKind::RParen) continue;
@@ -906,6 +908,9 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& filename) {
             } else if (c == "set-logic") {
                 std::string logic = expect_symbol(lex, "logic name");
                 expect(lex, TokKind::RParen, "')'");
+                if (sygus_mode_ && logic == "ALL_SUPPORTED") {
+                    logic = "ALL";
+                }
                 script_.set_logic(logic);
                 print_success();
             } else if (c == "set-option") {
@@ -1353,7 +1358,262 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& filename) {
                 expect(lex, TokKind::RParen, "')'");
                 TermVariable* tv = script_.theory().create_term_variable(name, vs);
                 declare_fp_var(name, tv);
+                try {
+                    script_.declare_sygus_var(tv);
+                } catch (const UnsupportedOperationException&) {
+                    // Fixedpoint scripts on Scripts without SyGuS support still use fp_vars_.
+                }
                 print_success();
+            } else if (c == "declare-primed-var") {
+                sygus_mode_ = true;
+                std::string name = expect_symbol(lex, "variable name");
+                Sort* vs = parse_sort(lex, {});
+                expect(lex, TokKind::RParen, "')'");
+                std::string primed_name = name + "!";
+                TermVariable* tv = script_.theory().create_term_variable(name, vs);
+                TermVariable* tv_primed = script_.theory().create_term_variable(primed_name, vs);
+                declare_fp_var(name, tv);
+                declare_fp_var(primed_name, tv_primed);
+                try {
+                    script_.declare_sygus_var(tv);
+                    script_.declare_sygus_var(tv_primed);
+                } catch (const UnsupportedOperationException&) {
+                    // Allow parsing on Scripts without SyGuS support.
+                }
+                print_success();
+            } else if (c == "synth-fun") {
+                sygus_mode_ = true;
+                std::string name = expect_symbol(lex, "function name");
+                auto params = parse_sorted_var_list(lex);
+                Sort* ret = parse_sort(lex, {});
+                std::optional<sygus::SygusGrammar> grammar;
+                if (lex.peek().kind != TokKind::RParen) {
+                    grammar = parse_sygus_grammar(lex, params, ret, /*is_abduct_or_find_synth=*/false);
+                }
+                expect(lex, TokKind::RParen, "')'");
+                script_.synth_fun(name, params, ret, grammar ? &*grammar : nullptr);
+                print_success();
+            } else if (c == "synth-inv") {
+                sygus_mode_ = true;
+                std::string name = expect_symbol(lex, "invariant name");
+                auto params = parse_sorted_var_list(lex);
+                if (!script_.theory().has_logic()) {
+                    script_.set_logic("ALL");
+                }
+                Sort* bsort = script_.theory().bool_sort();
+                std::optional<sygus::SygusGrammar> grammar;
+                if (lex.peek().kind != TokKind::RParen) {
+                    grammar = parse_sygus_grammar(lex, params, bsort, /*is_abduct_or_find_synth=*/false);
+                }
+                expect(lex, TokKind::RParen, "')'");
+                script_.synth_inv(name, params, grammar ? &*grammar : nullptr);
+                print_success();
+            } else if (c == "constraint" || c == "assume") {
+                sygus_mode_ = true;
+                push_var_scope();
+                Term* body = nullptr;
+                try {
+                    for (const auto& [_, tv] : fp_vars_) {
+                        bind_var(tv->name(), tv);
+                    }
+                    body = parse_term(lex);
+                    pop_var_scope();
+                } catch (...) {
+                    pop_var_scope();
+                    throw;
+                }
+                expect(lex, TokKind::RParen, "')'");
+                if (!body->sort()->is_bool_sort()) {
+                    throw SMTLIBException("SyGuS " + c + " must have sort Bool");
+                }
+                if (c == "constraint") {
+                    script_.add_sygus_constraint(body);
+                } else {
+                    script_.add_sygus_assume(body);
+                }
+                print_success();
+            } else if (c == "inv-constraint") {
+                sygus_mode_ = true;
+                std::string inv_name = expect_symbol(lex, "invariant function name");
+                std::string pre_name = expect_symbol(lex, "pre-condition function name");
+                std::string trans_name = expect_symbol(lex, "transition function name");
+                std::string post_name = expect_symbol(lex, "post-condition function name");
+                expect(lex, TokKind::RParen, "')'");
+                Theory& th = script_.theory();
+                auto lookup_inv_fn = [&](const std::string& fn_name, const char* role) -> FunctionSymbol* {
+                    FunctionSymbol* fs = th.lookup_declared_fun(fn_name);
+                    if (!fs) {
+                        throw SMTLIBException(std::string("Unknown ") + role +
+                                              " function in inv-constraint: " + fn_name);
+                    }
+                    if (!fs->return_sort()->is_bool_sort()) {
+                        throw SMTLIBException(std::string("inv-constraint ") + role +
+                                              " function '" + fn_name + "' must return Bool");
+                    }
+                    return fs;
+                };
+                FunctionSymbol* inv_fn = lookup_inv_fn(inv_name, "invariant");
+                FunctionSymbol* pre_fn = lookup_inv_fn(pre_name, "pre-condition");
+                FunctionSymbol* trans_fn = lookup_inv_fn(trans_name, "transition");
+                FunctionSymbol* post_fn = lookup_inv_fn(post_name, "post-condition");
+                const uint32_t arity = inv_fn->num_params();
+                if (pre_fn->num_params() != arity || post_fn->num_params() != arity ||
+                    trans_fn->num_params() != 2 * arity) {
+                    throw SMTLIBException("Arity mismatch in inv-constraint for '" + inv_name + "'");
+                }
+                for (uint32_t ai = 0; ai < arity; ++ai) {
+                    Sort* s = inv_fn->param_sorts()[ai]->real_sort();
+                    if (!pre_fn->param_sorts()[ai]->real_sort()->equals_sort(s) ||
+                        !post_fn->param_sorts()[ai]->real_sort()->equals_sort(s) ||
+                        !trans_fn->param_sorts()[ai]->real_sort()->equals_sort(s) ||
+                        !trans_fn->param_sorts()[arity + ai]->real_sort()->equals_sort(s)) {
+                        throw SMTLIBException("Parameter sort mismatch in inv-constraint for '" +
+                                              inv_name + "'");
+                    }
+                }
+                script_.add_inv_constraint(inv_fn, pre_fn, trans_fn, post_fn);
+                print_success();
+            } else if (c == "check-synth" || c == "check-synth-next") {
+                sygus_mode_ = true;
+                expect(lex, TokKind::RParen, "')'");
+                had_check_sat_ = true;
+                if (!ignore_check_) {
+                    SynthResult sr = (c == "check-synth")
+                                         ? script_.check_synth()
+                                         : script_.check_synth_next();
+                    if (sr.status == SynthStatus::SOLUTION) {
+                        out_stream() << "(\n";
+                        for (const auto& sol : sr.solutions) {
+                            out_stream() << "(define-fun "
+                                         << print_term::quote_identifier(sol.name) << " (";
+                            for (size_t pi = 0; pi < sol.params.size(); ++pi) {
+                                if (pi > 0) out_stream() << " ";
+                                out_stream() << "("
+                                             << print_term::quote_identifier(sol.params[pi]->name())
+                                             << " " << sol.params[pi]->sort()->to_string() << ")";
+                            }
+                            out_stream() << ") "
+                                         << (sol.ret_sort ? sol.ret_sort->to_string() : "Bool")
+                                         << " "
+                                         << (sol.body ? print_term::format_term(sol.body, options_.print_terms_cse())
+                                                      : "true")
+                                         << ")\n";
+                        }
+                        out_stream() << ")\n";
+                    } else if (sr.status == SynthStatus::NO_SOLUTION) {
+                        out_stream() << smtlib::INFEASIBLE << "\n";
+                    } else {
+                        out_stream() << "fail\n";
+                    }
+                    out_stream().flush();
+                }
+            } else if (c == "set-feature") {
+                sygus_mode_ = true;
+                const Token& kw_tok = lex.next();
+                if (kw_tok.kind != TokKind::Keyword) {
+                    throw SMTLIBException("Expected feature keyword at line " +
+                                          std::to_string(kw_tok.line));
+                }
+                std::string kw = kw_tok.text;
+                const Token& val_tok = lex.next();
+                bool enabled = false;
+                if (val_tok.kind == TokKind::Symbol && !val_tok.quoted_symbol &&
+                    val_tok.text == "true") {
+                    enabled = true;
+                } else if (val_tok.kind == TokKind::Symbol && !val_tok.quoted_symbol &&
+                           val_tok.text == "false") {
+                    enabled = false;
+                } else {
+                    throw SMTLIBException("Expected boolean value in set-feature at line " +
+                                          std::to_string(val_tok.line));
+                }
+                expect(lex, TokKind::RParen, "')'");
+                try {
+                    script_.set_sygus_feature(kw, enabled);
+                    print_success();
+                } catch (const UnsupportedOperationException&) {
+                    print_unsupported();
+                }
+            } else if (c == "get-abduct") {
+                std::string name = expect_symbol(lex, "abduct name");
+                Term* goal = parse_term(lex);
+                if (!goal->sort()->is_bool_sort()) {
+                    throw SMTLIBException("get-abduct goal must have sort Bool");
+                }
+                std::optional<sygus::SygusGrammar> grammar;
+                if (lex.peek().kind != TokKind::RParen) {
+                    grammar = parse_sygus_grammar(lex, {}, script_.theory().bool_sort(),
+                                                  /*is_abduct_or_find_synth=*/true);
+                }
+                expect(lex, TokKind::RParen, "')'");
+                if (!ignore_check_) {
+                    AbductResult ar = script_.get_abduct(name, goal, grammar ? &*grammar : nullptr);
+                    if (ar.status == LBool::SAT && ar.abduct != nullptr) {
+                        std::string aname = ar.name.empty() ? name : ar.name;
+                        out_stream() << "(define-fun " << print_term::quote_identifier(aname)
+                                     << " () Bool "
+                                     << print_term::format_term(ar.abduct, options_.print_terms_cse())
+                                     << ")\n";
+                    } else {
+                        out_stream() << "fail\n";
+                    }
+                    out_stream().flush();
+                }
+            } else if (c == "get-abduct-next") {
+                expect(lex, TokKind::RParen, "')'");
+                if (!ignore_check_) {
+                    AbductResult ar = script_.get_abduct_next();
+                    if (ar.status == LBool::SAT && ar.abduct != nullptr) {
+                        std::string aname = ar.name.empty() ? std::string("A") : ar.name;
+                        out_stream() << "(define-fun " << print_term::quote_identifier(aname)
+                                     << " () Bool "
+                                     << print_term::format_term(ar.abduct, options_.print_terms_cse())
+                                     << ")\n";
+                    } else {
+                        out_stream() << "fail\n";
+                    }
+                    out_stream().flush();
+                }
+            } else if (c == "find-synth") {
+                const Token& kw_tok = lex.next();
+                if (kw_tok.kind != TokKind::Keyword) {
+                    throw SMTLIBException("Expected find-synth target keyword at line " +
+                                          std::to_string(kw_tok.line));
+                }
+                std::string target = kw_tok.text;
+                if (target != ":enum" && target != ":rewrite" &&
+                    target != ":rewrite_unsound" && target != ":rewrite_input" &&
+                    target != ":query") {
+                    throw SMTLIBException(
+                        "Invalid find-synth target: " + target +
+                        " (expected :enum, :rewrite, :rewrite_unsound, :rewrite_input, or :query)");
+                }
+                std::optional<sygus::SygusGrammar> grammar;
+                if (lex.peek().kind != TokKind::RParen) {
+                    grammar = parse_sygus_grammar(lex, {}, /*expected_start_sort=*/nullptr,
+                                                  /*is_abduct_or_find_synth=*/true);
+                }
+                expect(lex, TokKind::RParen, "')'");
+                if (!ignore_check_) {
+                    Term* res = script_.find_synth(target, grammar ? &*grammar : nullptr);
+                    if (res != nullptr) {
+                        out_stream() << print_term::format_term(res, options_.print_terms_cse()) << "\n";
+                    } else {
+                        out_stream() << "fail\n";
+                    }
+                    out_stream().flush();
+                }
+            } else if (c == "find-synth-next") {
+                expect(lex, TokKind::RParen, "')'");
+                if (!ignore_check_) {
+                    Term* res = script_.find_synth_next();
+                    if (res != nullptr) {
+                        out_stream() << print_term::format_term(res, options_.print_terms_cse()) << "\n";
+                    } else {
+                        out_stream() << "fail\n";
+                    }
+                    out_stream().flush();
+                }
             } else if (c == "rule") {
                 push_var_scope();
                 Term* body = nullptr;
@@ -2034,7 +2294,13 @@ Sort* SMTLIB2Parser::parse_sort(Lexer& lex, const std::unordered_map<std::string
                 } else {
                     f.name = expect_symbol(lex, "identifier");
                 }
-                if (lex.peek().kind == TokKind::RParen) {
+                if (sygus_mode_ && f.indices_pos == idx_buf.size() &&
+                    f.name == smtlib::BITVEC && lex.peek().kind == TokKind::Numeral) {
+                    std::string width_str = lex.next().text;
+                    expect(lex, TokKind::RParen, "')'");
+                    std::string width_arr[1] = {std::move(width_str)};
+                    leaf = resolve_sort_app(smtlib::BITVEC, width_arr, {}, sort_params);
+                } else if (lex.peek().kind == TokKind::RParen) {
                     lex.next();
                     std::span<const std::string> idx_span(idx_buf.data() + f.indices_pos,
                                                           idx_buf.size() - f.indices_pos);
@@ -2112,6 +2378,20 @@ Sort* SMTLIB2Parser::resolve_sort_from_sexpr(const SExpr& sx,
         }
     } else if (sx.children[0].kind == SExpr::Kind::Atom) {
         name = sx.children[0].text;
+        if (sygus_mode_ && name == smtlib::BITVEC && sx.children.size() == 2 &&
+            sx.children[1].kind == SExpr::Kind::Atom && !sx.children[1].text.empty()) {
+            bool all_digits = true;
+            for (char ch : sx.children[1].text) {
+                if (!is_digit_char(static_cast<unsigned char>(ch))) {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (all_digits) {
+                std::string width_arr[1] = {sx.children[1].text};
+                return resolve_sort_app(smtlib::BITVEC, width_arr, {}, sort_params);
+            }
+        }
     } else {
         throw SMTLIBException("Expected sort constructor name");
     }
@@ -2546,7 +2826,42 @@ Term* SMTLIB2Parser::parse_term(Lexer& lex) {
             else if (!sym.quoted_symbol && sv == "true") leaf = th.true_term();
             else if (!sym.quoted_symbol && sv == "false") leaf = th.false_term();
             else if (Term* named = script_.lookup_named_term(sv)) leaf = named;
-            else leaf = th.term(sv);
+            else if (sygus_mode_ && !sym.quoted_symbol && sv.size() >= 2 && sv[0] == '-' &&
+                     is_digit_char(static_cast<unsigned char>(sv[1])) &&
+                     th.lookup_declared_fun(sv) == nullptr) {
+                std::string_view mag = sv.substr(1);
+                size_t dot_pos = mag.find('.');
+                bool valid_num = false;
+                if (dot_pos == std::string_view::npos) {
+                    valid_num = true;
+                    for (char ch : mag) {
+                        if (!is_digit_char(static_cast<unsigned char>(ch))) {
+                            valid_num = false;
+                            break;
+                        }
+                    }
+                    if (valid_num) {
+                        Term* pos = th.numeral(mag);
+                        Term* arg[1] = {pos};
+                        leaf = th.term(smtlib::MINUS, {}, nullptr, arg);
+                    }
+                } else if (dot_pos > 0 && dot_pos + 1 < mag.size()) {
+                    valid_num = true;
+                    for (size_t idx = 0; idx < mag.size(); ++idx) {
+                        if (idx == dot_pos) continue;
+                        if (!is_digit_char(static_cast<unsigned char>(mag[idx]))) {
+                            valid_num = false;
+                            break;
+                        }
+                    }
+                    if (valid_num) {
+                        Term* pos = th.decimal(mag);
+                        Term* arg[1] = {pos};
+                        leaf = th.term(smtlib::MINUS, {}, nullptr, arg);
+                    }
+                }
+                if (!valid_num) leaf = th.term(sv);
+            } else leaf = th.term(sv);
         } else if (t.kind == TokKind::LParen) {
             const Token& first = lex.peek(1);
             if (first.kind == TokKind::Symbol && !first.quoted_symbol) {
@@ -2725,6 +3040,393 @@ std::string SMTLIB2Parser::parse_attr_value_string(Lexer& lex) {
         return lex.next().text;
     }
     return parse_sexpr(lex).to_string();
+}
+
+std::string SMTLIB2Parser::capture_balanced_sexpr_as_source(Lexer& lex) {
+    expect(lex, TokKind::LParen, "'('");
+    std::string out = "(";
+    int depth = 1;
+    bool need_space = false;
+    while (depth > 0) {
+        const Token& t = lex.next();
+        if (t.kind == TokKind::Eof) {
+            throw SMTLIBException("Unexpected EOF inside SyGuS grammar rule list");
+        }
+        if (t.kind == TokKind::LParen) {
+            if (need_space) out.push_back(' ');
+            out.push_back('(');
+            ++depth;
+            need_space = false;
+            continue;
+        }
+        if (t.kind == TokKind::RParen) {
+            out.push_back(')');
+            --depth;
+            need_space = true;
+            continue;
+        }
+        if (need_space) out.push_back(' ');
+        if (t.kind == TokKind::String) {
+            out.append(print_term::quote_string(t.text));
+        } else if (t.kind == TokKind::Symbol && t.quoted_symbol) {
+            out.push_back('|');
+            out.append(t.text);
+            out.push_back('|');
+        } else {
+            out.append(t.text);
+        }
+        need_space = true;
+    }
+    return out;
+}
+
+void SMTLIB2Parser::parse_sygus_nt_rules(
+    Lexer& lex,
+    sygus::SygusGrammar& grammar,
+    sygus::NtId nt_id,
+    std::span<TermVariable* const> formal_params,
+    const std::unordered_map<TermVariable*, sygus::NtId>& placeholder_to_nt,
+    bool is_abduct_or_find_synth) {
+    Theory& th = script_.theory();
+    Sort* nt_sort = grammar.nt(nt_id).sort;
+
+    expect(lex, TokKind::LParen, "'('");
+    while (lex.peek().kind != TokKind::RParen) {
+        // Check SyGuS grammar meta-rules: (Constant <Sort>), (Variable <Sort>),
+        // (InputVariable <Sort>), (LocalVariable <Sort>).
+        if (lex.peek(0).kind == TokKind::LParen &&
+            lex.peek(1).kind == TokKind::Symbol && !lex.peek(1).quoted_symbol) {
+            std::string_view mkw = lex.peek(1).text;
+            if (mkw == "Constant" && th.lookup_declared_fun("Constant") == nullptr) {
+                lex.next(); // '('
+                lex.next(); // 'Constant'
+                Sort* cs = parse_sort(lex, {})->real_sort();
+                expect(lex, TokKind::RParen, "')'");
+                if (!cs->equals_sort(nt_sort)) {
+                    throw SMTLIBException("Sort mismatch in (Constant " + cs->to_string() +
+                                          ") for nonterminal '" + grammar.nt(nt_id).name +
+                                          "' of sort " + nt_sort->to_string());
+                }
+                grammar.add_rule(nt_id, sygus::GrammarRule::make_any_constant());
+                continue;
+            }
+            if ((mkw == "Variable" || mkw == "InputVariable" || mkw == "LocalVariable") &&
+                th.lookup_declared_fun(mkw) == nullptr) {
+                std::string mkw_copy(mkw);
+                lex.next(); // '('
+                lex.next(); // keyword
+                Sort* vs = parse_sort(lex, {})->real_sort();
+                expect(lex, TokKind::RParen, "')'");
+                if (!vs->equals_sort(nt_sort)) {
+                    throw SMTLIBException("Sort mismatch in (" + mkw_copy + " " + vs->to_string() +
+                                          ") for nonterminal '" + grammar.nt(nt_id).name +
+                                          "' of sort " + nt_sort->to_string());
+                }
+                if (!formal_params.empty()) {
+                    for (TermVariable* fp : formal_params) {
+                        if (fp->sort()->real_sort()->equals_sort(vs)) {
+                            grammar.add_rule(nt_id, sygus::GrammarRule::make_var(fp));
+                        }
+                    }
+                } else if (is_abduct_or_find_synth) {
+                    for (FunctionSymbol* fs : th.all_declared_funs_order()) {
+                        if (!fs || fs->num_params() != 0 || !fs->is_uninterpreted() ||
+                            fs->is_defined() || fs->is_constructor()) {
+                            continue;
+                        }
+                        if (th.lookup_declared_fun(fs->name()) != fs) continue;
+                        if (fs->return_sort()->real_sort()->equals_sort(vs)) {
+                            grammar.add_rule(nt_id, sygus::GrammarRule::make_var(th.term(fs)));
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        Term* rule_term = parse_term(lex);
+        if (!rule_term->sort()->real_sort()->equals_sort(nt_sort)) {
+            if (th.is_ira() && nt_sort->is_real_sort() && rule_term->sort()->is_int_sort()) {
+                rule_term = th.promote_to_real(rule_term);
+            } else {
+                throw SMTLIBException("Grammar rule sort mismatch for nonterminal '" +
+                                      grammar.nt(nt_id).name + "': expected " +
+                                      nt_sort->to_string() + ", got " +
+                                      rule_term->sort()->to_string());
+            }
+        }
+
+        // Case 1: Bare variable (either a nonterminal chain rule A -> B or a formal parameter).
+        if (rule_term->is_variable()) {
+            auto it = placeholder_to_nt.find(rule_term->as_var());
+            if (it != placeholder_to_nt.end()) {
+                grammar.add_rule(nt_id, sygus::GrammarRule::make_chain(th, nt_sort, it->second));
+            } else {
+                grammar.add_rule(nt_id, sygus::GrammarRule::make_var(rule_term));
+            }
+            continue;
+        }
+
+        // Case 2: Direct operator application whose arguments are all nonterminal placeholders.
+        if (rule_term->is_application() && rule_term->as_app()->num_params() > 0) {
+            const auto* app = rule_term->as_app();
+            bool all_nt_args = true;
+            std::vector<sygus::NtId> arg_nts;
+            arg_nts.reserve(app->num_params());
+            for (Term* arg : app->parameters()) {
+                if (!arg->is_variable()) {
+                    all_nt_args = false;
+                    break;
+                }
+                auto it = placeholder_to_nt.find(arg->as_var());
+                if (it == placeholder_to_nt.end()) {
+                    all_nt_args = false;
+                    break;
+                }
+                arg_nts.push_back(it->second);
+            }
+            if (all_nt_args) {
+                grammar.add_rule(nt_id,
+                                 sygus::GrammarRule::make_op(app->function(), std::move(arg_nts)));
+                continue;
+            }
+        }
+
+        // Case 3: Check whether any nonterminal placeholder occurs inside rule_term.
+        bool has_nt_placeholder = false;
+        for (TermVariable* fv : rule_term->free_vars()) {
+            if (placeholder_to_nt.count(fv)) {
+                has_nt_placeholder = true;
+                break;
+            }
+        }
+
+        if (!has_nt_placeholder) {
+            // In-scope 0-ary uninterpreted symbol (e.g., declared SMT constant in abduct/find-synth).
+            if (rule_term->is_application() && rule_term->as_app()->num_params() == 0 &&
+                rule_term->as_app()->function()->is_uninterpreted() &&
+                !rule_term->as_app()->function()->is_defined() &&
+                !rule_term->as_app()->function()->is_constructor()) {
+                grammar.add_rule(nt_id, sygus::GrammarRule::make_var(rule_term));
+            } else if (rule_term->free_vars().empty()) {
+                grammar.add_rule(nt_id, sygus::GrammarRule::make_constant(rule_term));
+            } else {
+                grammar.add_rule(nt_id, sygus::GrammarRule::make_template(rule_term, {}, {}));
+            }
+            continue;
+        }
+
+        // Case 4: Compound template rule — allocate a distinct fresh slot per placeholder occurrence
+        // so repeated nonterminals such as `(+ (* 2 Start) Start)` instantiate independently.
+        std::vector<TermVariable*> slots;
+        std::vector<sygus::NtId> arg_nts;
+        auto replace_placeholders = [&](auto&& self, Term* t) -> Term* {
+            if (!t) return nullptr;
+            switch (t->kind()) {
+                case TermKind::Constant:
+                    return t;
+                case TermKind::Variable: {
+                    auto it = placeholder_to_nt.find(t->as_var());
+                    if (it != placeholder_to_nt.end()) {
+                        TermVariable* slot =
+                            th.create_fresh_term_variable("__sygus_slot", t->sort()->real_sort());
+                        slots.push_back(slot);
+                        arg_nts.push_back(it->second);
+                        return slot;
+                    }
+                    return t;
+                }
+                case TermKind::Application: {
+                    auto* app = t->as_app();
+                    std::vector<Term*> nargs;
+                    nargs.reserve(app->num_params());
+                    bool ch = false;
+                    for (Term* p : app->parameters()) {
+                        Term* np = self(self, p);
+                        ch |= (np != p);
+                        nargs.push_back(np);
+                    }
+                    return ch ? th.term(app->function(), nargs) : t;
+                }
+                case TermKind::Let: {
+                    auto* lt = t->as_let();
+                    std::vector<Term*> nvals;
+                    nvals.reserve(lt->values().size());
+                    bool ch = false;
+                    for (Term* v : lt->values()) {
+                        Term* nv = self(self, v);
+                        ch |= (nv != v);
+                        nvals.push_back(nv);
+                    }
+                    Term* nbody = self(self, lt->subterm());
+                    ch |= (nbody != lt->subterm());
+                    return ch ? th.let(lt->variables(), nvals, nbody) : t;
+                }
+                case TermKind::Quantified: {
+                    auto* q = t->as_quant();
+                    Term* nb = self(self, q->subformula());
+                    return (nb != q->subformula())
+                               ? th.quantified_formula(q->quantifier(), q->variables(), nb)
+                               : t;
+                }
+                case TermKind::Lambda: {
+                    auto* lm = t->as_lambda();
+                    Term* nb = self(self, lm->subterm());
+                    return (nb != lm->subterm()) ? th.lambda(lm->variables(), nb) : t;
+                }
+                case TermKind::Annotated: {
+                    auto* an = t->as_annot();
+                    Term* ns = self(self, an->subterm());
+                    return (ns != an->subterm()) ? th.annotated_term(an->annotations(), ns) : t;
+                }
+                case TermKind::Match: {
+                    auto* mt = t->as_match();
+                    Term* nd = self(self, mt->data_term());
+                    bool ch = (nd != mt->data_term());
+                    std::vector<MatchTerm::Case> ncases(mt->cases().begin(), mt->cases().end());
+                    for (auto& mc : ncases) {
+                        Term* nb = self(self, mc.body);
+                        ch |= (nb != mc.body);
+                        mc.body = nb;
+                    }
+                    return ch ? th.match(nd, ncases) : t;
+                }
+            }
+            return t;
+        };
+        Term* tmpl = replace_placeholders(replace_placeholders, rule_term);
+        grammar.add_rule(
+            nt_id, sygus::GrammarRule::make_template(tmpl, std::move(slots), std::move(arg_nts)));
+    }
+    expect(lex, TokKind::RParen, "')'");
+}
+
+sygus::SygusGrammar SMTLIB2Parser::parse_sygus_grammar(
+    Lexer& lex,
+    std::span<TermVariable* const> formal_params,
+    Sort* expected_start_sort,
+    bool is_abduct_or_find_synth) {
+    Theory& th = script_.theory();
+    sygus::SygusGrammar grammar;
+    grammar.formal_params.assign(formal_params.begin(), formal_params.end());
+    grammar.start_nt = 0;
+
+    expect(lex, TokKind::LParen, "'('");
+    if (lex.peek().kind == TokKind::RParen) {
+        throw SMTLIBException("Empty SyGuS grammar");
+    }
+
+    // Peek at the first nonterminal entry to distinguish:
+    //   SyGuS-IF 2.1 two-list syntax:  ((NT1 Sort1) ...) ((NT1 Sort1 (r1 ...)) ...)
+    //   Legacy SyGuS 1.0 single-list:  ((NT1 Sort1 (r1 ...)) ...)
+    expect(lex, TokKind::LParen, "'('");
+    std::string first_name = expect_symbol(lex, "nonterminal name");
+    Sort* first_sort = parse_sort(lex, {})->real_sort();
+
+    bool legacy_single_list = false;
+    std::vector<std::pair<sygus::NtId, std::string>> legacy_rule_sources;
+
+    if (lex.peek().kind == TokKind::RParen) {
+        // SyGuS-IF 2.1 two-list syntax
+        lex.next(); // consume ')'
+        grammar.add_nonterminal(std::move(first_name), first_sort);
+        while (lex.peek().kind != TokKind::RParen) {
+            expect(lex, TokKind::LParen, "'('");
+            std::string nt_name = expect_symbol(lex, "nonterminal name");
+            Sort* nt_sort = parse_sort(lex, {})->real_sort();
+            expect(lex, TokKind::RParen, "')'");
+            if (grammar.find_nonterminal(nt_name) != sygus::kInvalidNt) {
+                throw SMTLIBException("Duplicate grammar nonterminal: " + nt_name);
+            }
+            grammar.add_nonterminal(std::move(nt_name), nt_sort);
+        }
+        expect(lex, TokKind::RParen, "')'");
+    } else if (lex.peek().kind == TokKind::LParen) {
+        // Legacy SyGuS 1.0 single-list syntax (capture rule lists in pass 1 so forward NT
+        // references resolve cleanly in pass 2).
+        legacy_single_list = true;
+        sygus::NtId first_id = grammar.add_nonterminal(std::move(first_name), first_sort);
+        legacy_rule_sources.emplace_back(first_id, capture_balanced_sexpr_as_source(lex));
+        expect(lex, TokKind::RParen, "')'");
+        while (lex.peek().kind != TokKind::RParen) {
+            expect(lex, TokKind::LParen, "'('");
+            std::string nt_name = expect_symbol(lex, "nonterminal name");
+            Sort* nt_sort = parse_sort(lex, {})->real_sort();
+            if (grammar.find_nonterminal(nt_name) != sygus::kInvalidNt) {
+                throw SMTLIBException("Duplicate grammar nonterminal: " + nt_name);
+            }
+            sygus::NtId nid = grammar.add_nonterminal(std::move(nt_name), nt_sort);
+            legacy_rule_sources.emplace_back(nid, capture_balanced_sexpr_as_source(lex));
+            expect(lex, TokKind::RParen, "')'");
+        }
+        expect(lex, TokKind::RParen, "')'");
+    } else {
+        throw SMTLIBException("Expected ')' or '(' after nonterminal sort at line " +
+                              std::to_string(lex.peek().line));
+    }
+
+    if (expected_start_sort != nullptr &&
+        !grammar.start_sort()->equals_sort(expected_start_sort->real_sort())) {
+        throw SMTLIBException("SyGuS grammar start sort mismatch: expected " +
+                              expected_start_sort->real_sort()->to_string() + ", got " +
+                              grammar.start_sort()->to_string());
+    }
+
+    // Create globally fresh placeholder TermVariables (one per nonterminal) so nonterminals
+    // never collide with formal parameters or declare-var symbols.
+    std::vector<TermVariable*> nt_placeholders;
+    nt_placeholders.reserve(grammar.num_nonterminals());
+    std::unordered_map<TermVariable*, sygus::NtId> placeholder_to_nt;
+    placeholder_to_nt.reserve(grammar.num_nonterminals() * 2 + 1);
+    for (sygus::NtId id = 0; id < grammar.num_nonterminals(); ++id) {
+        TermVariable* ph =
+            th.create_fresh_term_variable("__sygus_nt_" + grammar.nt(id).name, grammar.nt(id).sort);
+        nt_placeholders.push_back(ph);
+        placeholder_to_nt[ph] = id;
+    }
+
+    push_var_scope();
+    struct VarScopeGuard {
+        SMTLIB2Parser& p;
+        ~VarScopeGuard() { p.pop_var_scope(); }
+    } scope_guard{*this};
+
+    for (TermVariable* fp : formal_params) {
+        bind_var(fp->name(), fp);
+    }
+    for (sygus::NtId id = 0; id < grammar.num_nonterminals(); ++id) {
+        bind_var(th.intern_string(grammar.nt(id).name), nt_placeholders[id]);
+    }
+
+    if (legacy_single_list) {
+        for (const auto& [nid, src] : legacy_rule_sources) {
+            Lexer rlex(src);
+            parse_sygus_nt_rules(rlex, grammar, nid, formal_params, placeholder_to_nt,
+                                 is_abduct_or_find_synth);
+        }
+    } else {
+        expect(lex, TokKind::LParen, "'('");
+        while (lex.peek().kind != TokKind::RParen) {
+            expect(lex, TokKind::LParen, "'('");
+            std::string nt_name = expect_symbol(lex, "nonterminal name");
+            Sort* nt_sort = parse_sort(lex, {})->real_sort();
+            sygus::NtId nid = grammar.find_nonterminal(nt_name);
+            if (nid == sygus::kInvalidNt) {
+                throw SMTLIBException("Undeclared grammar nonterminal: " + nt_name);
+            }
+            if (!nt_sort->equals_sort(grammar.nt(nid).sort)) {
+                throw SMTLIBException("Sort mismatch for grammar nonterminal '" + nt_name +
+                                      "': expected " + grammar.nt(nid).sort->to_string() +
+                                      ", got " + nt_sort->to_string());
+            }
+            parse_sygus_nt_rules(lex, grammar, nid, formal_params, placeholder_to_nt,
+                                 is_abduct_or_find_synth);
+            expect(lex, TokKind::RParen, "')'");
+        }
+        expect(lex, TokKind::RParen, "')'");
+    }
+
+    return grammar;
 }
 
 } // namespace helix
