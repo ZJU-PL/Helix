@@ -1166,24 +1166,35 @@ Term* StringState::mk_len(Term* s) {
 }
 
 Term* StringState::mk_concat(std::span<Term* const> parts) {
+    if (parts.empty()) return mk_empty_string();
+    if (parts.size() == 1) return parts[0] ? parts[0] : mk_empty_string();
     std::vector<Term*> non_empty;
     non_empty.reserve(parts.size());
+    Term* single_pending = nullptr;
     std::string pending_const;
-    bool has_pending = false;
+    bool has_merged_pending = false;
     auto flush_pending = [&]() {
-        if (has_pending) {
+        if (has_merged_pending) {
             non_empty.push_back(th_.string_lit(pending_const));
             pending_const.clear();
-            has_pending = false;
+            has_merged_pending = false;
+            single_pending = nullptr;
+        } else if (single_pending) {
+            non_empty.push_back(single_pending);
+            single_pending = nullptr;
         }
     };
     for (Term* p : parts) {
         if (!p || is_empty_string_const(p)) continue;
         if (is_string_const(p)) {
-            if (!has_pending) {
-                pending_const.assign(p->as_const()->raw_string());
-                has_pending = true;
+            if (!single_pending && !has_merged_pending) {
+                single_pending = p;
             } else {
+                if (!has_merged_pending) {
+                    pending_const.assign(single_pending->as_const()->raw_string());
+                    has_merged_pending = true;
+                    single_pending = nullptr;
+                }
                 pending_const.append(p->as_const()->raw_string());
             }
         } else {
@@ -1285,7 +1296,45 @@ bool StringState::is_empty_string_const(const Term* t) noexcept {
 }
 
 size_t StringState::utf8_codepoint_len(std::string_view utf8) noexcept {
-    return from_utf8(utf8).size();
+    // Fast zero-allocation UTF-8 codepoint count matching decode_utf8_one() identically.
+    const size_t n = utf8.size();
+    const auto* data = reinterpret_cast<const uint8_t*>(utf8.data());
+    size_t i = 0;
+    // Fast ASCII prefix scan (auto-vectorized on arm64/x86_64).
+    uint8_t hi_bits = 0;
+    for (; i < n; ++i) hi_bits |= data[i];
+    if ((hi_bits & 0x80u) == 0u) return n;
+
+    size_t count = 0;
+    size_t pos = 0;
+    while (pos < n) {
+        const uint8_t b0 = data[pos];
+        if (b0 < 0x80u) {
+            ++pos;
+        } else if ((b0 & 0xE0u) == 0xC0u && pos + 1 < n && (data[pos + 1] & 0xC0u) == 0x80u &&
+                   ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) | (data[pos + 1] & 0x3Fu)) >= 0x80u) {
+            pos += 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && pos + 2 < n &&
+                   (data[pos + 1] & 0xC0u) == 0x80u && (data[pos + 2] & 0xC0u) == 0x80u &&
+                   ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+                    (static_cast<uint32_t>(data[pos + 1] & 0x3Fu) << 6) |
+                    (data[pos + 2] & 0x3Fu)) >= 0x800u) {
+            pos += 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && pos + 3 < n &&
+                   (data[pos + 1] & 0xC0u) == 0x80u && (data[pos + 2] & 0xC0u) == 0x80u &&
+                   (data[pos + 3] & 0xC0u) == 0x80u) {
+            uint32_t cp = (static_cast<uint32_t>(b0 & 0x07u) << 18) |
+                          (static_cast<uint32_t>(data[pos + 1] & 0x3Fu) << 12) |
+                          (static_cast<uint32_t>(data[pos + 2] & 0x3Fu) << 6) |
+                          (data[pos + 3] & 0x3Fu);
+            if (cp >= 0x10000u && cp <= kMaxCodePoint) pos += 4;
+            else ++pos;
+        } else {
+            ++pos;
+        }
+        ++count;
+    }
+    return count;
 }
 
 bool StringState::is_string_predicate_name(std::string_view nm) noexcept {

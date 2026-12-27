@@ -374,18 +374,39 @@ Term* ExtfSolver::substitute_int_arg(int effort, Term* arg, CCTerm* cc_arg,
     //    so downstream `str.substr(io_pre ++ c ++ io_post, ...)` collapses without Skolems!
     if (ct) {
         auto is_simple_len = [](const Term* t) -> bool {
-            return t && t->is_application() && t->as_app()->function()->is_intern() &&
-                   t->as_app()->function()->name() == smtlib::STR_LEN &&
-                   t->as_app()->num_params() == 1 &&
-                   !contains_extf_op(t->as_app()->param(0));
+            if (!t || !t->is_application() || !t->as_app()->function()->is_intern()) return false;
+            std::string_view fn = t->as_app()->function()->name();
+            if (fn == smtlib::STR_LEN && t->as_app()->num_params() == 1 &&
+                !contains_extf_op(t->as_app()->param(0))) {
+                return true;
+            }
+            if (fn == smtlib::PLUS && t->as_app()->num_params() == 2) {
+                Term* p0 = t->as_app()->param(0);
+                Term* p1 = t->as_app()->param(1);
+                BigInt cv;
+                auto is_sl = [](const Term* x) {
+                    return x && x->is_application() && x->as_app()->function()->is_intern() &&
+                           x->as_app()->function()->name() == smtlib::STR_LEN &&
+                           x->as_app()->num_params() == 1 &&
+                           !contains_extf_op(x->as_app()->param(0));
+                };
+                return (StringRewriter::extract_int_const(p0, cv) && is_sl(p1)) ||
+                       (StringRewriter::extract_int_const(p1, cv) && is_sl(p0));
+            }
+            return false;
         };
         if (effort >= 1 && !is_simple_len(arg)) {
+            CCTerm* best_m = nullptr;
             for (CCTerm* m : ct->rep()->members) {
                 Term* ft = m->flat_term();
                 if (ft && ft != arg && is_simple_len(ft)) {
-                    state_.explain_eq(ct, m, exp);
-                    return ft;
+                    best_m = m;
+                    if (ft->as_app()->function()->name() == smtlib::STR_LEN) break;
                 }
+            }
+            if (best_m) {
+                state_.explain_eq(ct, best_m, exp);
+                return substitute_int_arg(effort, best_m->flat_term(), best_m, exp, depth + 1);
             }
         }
         CCTerm* rep = ct->rep();
@@ -965,6 +986,112 @@ Clause* ExtfSolver::check_int_const_conflict(Term* n, CCTerm* cc_n, const BigInt
 }
 
 // ============================================================================
+// ============================================================================
+// Fast Ground Constant Folding (check_ground_const_fold)
+// ============================================================================
+
+Clause* ExtfSolver::check_ground_const_fold() {
+    if (!state_.config().strings_exp) return nullptr;
+    if (state_.extf_terms().empty()) return nullptr;
+
+    ensure_int_ops_declared();
+
+    // Only fold terms whose arguments are ALL already concrete constants in CClosure / LinAr,
+    // caching sn -> nr so long chains of large constants (e.g. 1MB str.replace/indexof chains)
+    // evaluate each step exactly once at level 0 before BaseSolver emits x = "" split atoms!
+    for (CCAppTerm* cc_app : state_.extf_terms()) {
+        if (!cc_app || !cc_app->flat_term() || !cc_app->flat_term()->is_application()) continue;
+        ApplicationTerm* n = cc_app->flat_term()->as_app();
+        std::string_view op = StringRewriter::canonical_op_name(n->function()->name());
+        if (op == smtlib::STR_TO_CODE) continue;
+
+        bool all_const = true;
+        std::vector<Literal> exp;
+        std::vector<Term*> schildren;
+        schildren.reserve(n->num_params());
+        bool changed = false;
+
+        for (uint32_t i = 0; i < n->num_params(); ++i) {
+            Term* arg = n->param(i);
+            CCTerm* cc_arg = (i < cc_app->num_args()) ? cc_app->arg(i) : nullptr;
+            Sort* sr = arg->sort()->real_sort();
+            if (sr->is_string_sort()) {
+                if (StringState::is_string_const(arg)) {
+                    schildren.push_back(arg);
+                } else {
+                    CCTerm* ct = cc_arg ? cc_arg : state_.cc().get_cc_term(arg);
+                    if (!ct || !state_.get_const_eqc(ct)) { all_const = false; break; }
+                    std::vector<Literal> cexp;
+                    Term* c = state_.explain_const_eqc(ct, cexp);
+                    if (!c) { all_const = false; break; }
+                    append_lits(exp, cexp);
+                    schildren.push_back(c);
+                    changed = true;
+                }
+            } else if (sr->is_int_sort()) {
+                BigInt iv;
+                if (StringRewriter::extract_int_const(arg, iv)) {
+                    schildren.push_back(arg);
+                } else {
+                    Term* sarg = substitute_int_arg(0, arg, cc_arg, exp, 0);
+                    if (!StringRewriter::extract_int_const(sarg, iv)) { all_const = false; break; }
+                    schildren.push_back(sarg);
+                    if (sarg != arg) changed = true;
+                }
+            } else {
+                all_const = false;
+                break;
+            }
+        }
+        if (!all_const) continue;
+
+        dedup_lits(exp);
+        Term* sn = changed ? state_.th().term(n->function(), schildren) : static_cast<Term*>(n);
+        Term* nr = nullptr;
+        if (auto it = ground_rewrite_cache_.find(sn); it != ground_rewrite_cache_.end()) {
+            nr = it->second;
+        } else {
+            nr = rewriter_.rewrite(sn);
+            if (ground_rewrite_cache_.size() < 65536) {
+                ground_rewrite_cache_.emplace(sn, nr);
+            }
+        }
+        if (!is_const_term(nr, state_.th())) continue;
+
+        const bool is_int = n->sort()->real_sort()->is_int_sort();
+        BigInt kv;
+        const bool has_k = is_int && StringRewriter::extract_int_const(nr, kv);
+
+        if (state_.are_equal(n, nr) || (has_k && is_int_entailed_equal(n, cc_app, kv))) {
+            state_.mark_simplified_this_check(n);
+            continue;
+        }
+        if (state_.are_disequal(n, nr)) {
+            state_.explain_diseq(n, nr, exp);
+            dedup_lits(exp);
+            return state_.emit_conflict(exp);
+        }
+        std::vector<Literal> cexp;
+        if (Term* cur_c = explain_term_const(n, cc_app, cexp)) {
+            if (!same_const_value(cur_c, nr, state_.th())) {
+                append_lits(exp, cexp);
+                dedup_lits(exp);
+                return state_.emit_conflict(exp);
+            }
+        }
+        if (has_k) {
+            if (Clause* c = check_int_const_conflict(n, cc_app, kv, exp)) {
+                return c;
+            }
+        }
+        Term* target_const = has_k ? state_.mk_int(kv) : nr;
+        state_.emit_lemma(exp, state_.th().mk_eq(n, target_const), /*is_split=*/false);
+        if (state_.has_conflict()) return state_.take_conflict();
+    }
+    return nullptr;
+}
+
+// ============================================================================
 // Context-Dependent Evaluation (check_extf_eval)
 // ============================================================================
 
@@ -1215,6 +1342,7 @@ Clause* ExtfSolver::eval_predicate(int effort,
 
 Clause* ExtfSolver::eval_term(int effort, CCAppTerm* cc_app, OrigMap& orig_map) {
     ApplicationTerm* n = cc_app->flat_term()->as_app();
+    if (state_.is_simplified_this_check(n)) return nullptr;
     std::vector<Literal> exp;
     std::vector<Term*> schildren;
     schildren.reserve(n->num_params());
@@ -1230,7 +1358,22 @@ Clause* ExtfSolver::eval_term(int effort, CCAppTerm* cc_app, OrigMap& orig_map) 
     dedup_lits(exp);
 
     Term* sn = changed ? state_.th().term(n->function(), schildren) : static_cast<Term*>(n);
-    Term* nr = rewriter_.rewrite(sn);
+    bool all_const_args = true;
+    for (Term* sc : schildren) {
+        if (!is_const_term(sc, state_.th())) { all_const_args = false; break; }
+    }
+    Term* nr = nullptr;
+    if (all_const_args) {
+        if (auto it = ground_rewrite_cache_.find(sn); it != ground_rewrite_cache_.end()) {
+            nr = it->second;
+        }
+    }
+    if (!nr) {
+        nr = rewriter_.rewrite(sn);
+        if (all_const_args && ground_rewrite_cache_.size() < 65536) {
+            ground_rewrite_cache_.emplace(sn, nr);
+        }
+    }
 
     // Context-aware leftmost str.replace collapse:
     //   str.replace(p0 ++ ... ++ p_{k-1} ++ c ++ rest, c, to) -> p0 ++ ... ++ p_{k-1} ++ to ++ rest
@@ -2213,11 +2356,15 @@ Clause* ExtfSolver::check_extf_reduction() {
 
         int tier = 1;
         bool is_rec = false;
+        const uint32_t d = extf_nesting_depth(ap.term);
         if (op == smtlib::STR_CONTAINS) {
             if (!ap.polarity) {
                 if (ap.term->num_params() == 2 && StringState::is_string_const(ap.term->param(1))) {
                     // Negative constant contains -> zero-Skolem regex!
-                    tier = 1;
+                    // Keep shallow (depth <= 1) at tier 1, but defer nested extf haystacks
+                    // (e.g. ~contains(substr(substr(x, ...)), "A")) until after indexof (2)
+                    // and substr (3) collapse the inner terms first!
+                    tier = (d <= 1) ? 1 : 4;
                 } else {
                     // Symbolic negative contains peels 1 character recursively.
                     tier = 6;
@@ -2237,7 +2384,6 @@ Clause* ExtfSolver::check_extf_reduction() {
                 }
             }
         }
-        uint32_t d = extf_nesting_depth(ap.term);
         candidates.push_back(RedCandidate{ap.term, ap.polarity, red_key, tier, d, is_rec});
     }
 

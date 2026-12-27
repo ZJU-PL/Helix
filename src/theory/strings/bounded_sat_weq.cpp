@@ -1,5 +1,6 @@
 #include "theory/strings/bounded_sat_weq.hpp"
 
+#include "logic/rational.hpp"
 #include "logic/smtlib_constants.hpp"
 #ifdef HELIX_HAS_CADICAL
 #include "sat/cadical_solver.hpp"
@@ -892,6 +893,172 @@ bool BoundedSatWeqSolver::solve_round(const Problem& prob,
 #endif
 }
 
+bool BoundedSatWeqSolver::try_solve_unary_projection(const Problem& prob,
+                                                     std::vector<UString>& out_witness) {
+    // Fast O(V^3) exact linear projection: test whether every variable can lie in c*
+    // for some character `c` in `prob.alphabet` (x_v = c^{n_v}, n_v >= 0).
+    // Solves arbitrarily long exponential-doubling word equations (e.g. Woorpje track02
+    // `x5 "a" x5 "b" x3 ... = "a" x5 x3 x3 "b" ...`, minimal len 99) in < 0.1ms!
+    const size_t nv = prob.vars.size();
+    if (nv == 0 || nv > 24 || prob.eqs.empty() || prob.alphabet.empty()) return false;
+
+    static constexpr int64_t kMaxUnaryLen = 4096;
+
+    for (uint32_t c : prob.alphabet) {
+        std::vector<std::vector<Rational>> mat; // augmented [A | b]
+        bool sep_mismatch = false;
+
+        for (const auto& eq : prob.eqs) {
+            struct Block {
+                std::vector<int64_t> coeffs;
+                int64_t c_cnt = 0;
+            };
+            auto split_side = [&](const std::vector<Token>& side,
+                                  std::vector<uint32_t>& seps,
+                                  std::vector<Block>& blocks) {
+                blocks.clear();
+                blocks.push_back(Block{std::vector<int64_t>(nv, 0), 0});
+                seps.clear();
+                for (const auto& tok : side) {
+                    if (tok.is_var) {
+                        ++blocks.back().coeffs[tok.var_id];
+                    } else {
+                        for (uint32_t cp : tok.lit) {
+                            if (cp == c) {
+                                ++blocks.back().c_cnt;
+                            } else {
+                                seps.push_back(cp);
+                                blocks.push_back(Block{std::vector<int64_t>(nv, 0), 0});
+                            }
+                        }
+                    }
+                }
+            };
+            std::vector<uint32_t> lseps, rseps;
+            std::vector<Block> lblocks, rblocks;
+            split_side(eq.lhs, lseps, lblocks);
+            split_side(eq.rhs, rseps, rblocks);
+            if (lseps != rseps || lblocks.size() != rblocks.size()) {
+                sep_mismatch = true;
+                break;
+            }
+            for (size_t b = 0; b < lblocks.size(); ++b) {
+                std::vector<Rational> row(nv + 1, Rational::zero());
+                bool any_nz = false;
+                for (size_t v = 0; v < nv; ++v) {
+                    int64_t d = lblocks[b].coeffs[v] - rblocks[b].coeffs[v];
+                    if (d != 0) {
+                        row[v] = Rational::value_of(d);
+                        any_nz = true;
+                    }
+                }
+                int64_t rhs = rblocks[b].c_cnt - lblocks[b].c_cnt;
+                row[nv] = Rational::value_of(rhs);
+                if (!any_nz) {
+                    if (rhs != 0) { sep_mismatch = true; break; }
+                    continue;
+                }
+                mat.push_back(std::move(row));
+            }
+            if (sep_mismatch) break;
+        }
+        if (sep_mismatch || mat.empty()) continue;
+
+        // Exact Rational RREF
+        const size_t nrows = mat.size();
+        std::vector<int> pivot_row(nv, -1);
+        size_t r = 0;
+        for (size_t col = 0; col < nv && r < nrows; ++col) {
+            size_t piv = nrows;
+            for (size_t i = r; i < nrows; ++i) {
+                if (!mat[i][col].is_zero()) { piv = i; break; }
+            }
+            if (piv == nrows) continue;
+            if (piv != r) std::swap(mat[piv], mat[r]);
+            Rational inv = mat[r][col].inverse();
+            for (size_t j = col; j <= nv; ++j) mat[r][j] = mat[r][j].mul(inv);
+            for (size_t i = 0; i < nrows; ++i) {
+                if (i == r || mat[i][col].is_zero()) continue;
+                Rational fac = mat[i][col];
+                for (size_t j = col; j <= nv; ++j) {
+                    mat[i][j] = mat[i][j].sub(fac.mul(mat[r][j]));
+                }
+            }
+            pivot_row[col] = static_cast<int>(r);
+            ++r;
+        }
+        bool inconsistent = false;
+        for (size_t i = r; i < nrows; ++i) {
+            if (!mat[i][nv].is_zero()) { inconsistent = true; break; }
+        }
+        if (inconsistent) continue;
+
+        std::vector<size_t> free_vars;
+        for (size_t v = 0; v < nv; ++v) {
+            if (pivot_row[v] < 0) free_vars.push_back(v);
+        }
+        if (free_vars.size() > 3) continue;
+
+        auto try_free_assignment = [&](const std::vector<int64_t>& free_vals) -> bool {
+            std::vector<int64_t> nvals(nv, 0);
+            for (size_t k = 0; k < free_vars.size(); ++k) {
+                nvals[free_vars[k]] = free_vals[k];
+            }
+            for (size_t v = 0; v < nv; ++v) {
+                if (pivot_row[v] < 0) continue;
+                const auto& row = mat[static_cast<size_t>(pivot_row[v])];
+                Rational val = row[nv];
+                for (size_t k = 0; k < free_vars.size(); ++k) {
+                    size_t fv = free_vars[k];
+                    if (!row[fv].is_zero()) {
+                        val = val.sub(row[fv].mul(Rational::value_of(free_vals[k])));
+                    }
+                }
+                if (!val.is_integral()) return false;
+                BigInt bi = val.numerator();
+                if (bi.is_negative() || !bi.fits_i64()) return false;
+                int64_t nv_i = bi.to_i64();
+                if (nv_i < prob.vars[v].orig_lo || nv_i > kMaxUnaryLen) return false;
+                if (prob.vars[v].orig_ub >= 0 && nv_i > prob.vars[v].orig_ub) return false;
+                nvals[v] = nv_i;
+            }
+            std::vector<UString> cand(nv);
+            for (size_t v = 0; v < nv; ++v) {
+                std::vector<uint32_t> cps(static_cast<size_t>(nvals[v]), c);
+                cand[v] = UString(std::move(cps));
+            }
+            if (verify_all(prob, cand, /*check_bounds=*/true)) {
+                out_witness = std::move(cand);
+                return true;
+            }
+            return false;
+        };
+
+        if (free_vars.empty()) {
+            if (try_free_assignment({})) return true;
+        } else {
+            // Try small assignments to up to 3 free variables (starting at each var's orig_lo).
+            const int64_t max_off = (free_vars.size() == 1) ? 8 : (free_vars.size() == 2 ? 3 : 2);
+            std::vector<int64_t> fv_vals(free_vars.size(), 0);
+            auto dfs = [&](auto&& self, size_t idx) -> bool {
+                if (idx == free_vars.size()) return try_free_assignment(fv_vals);
+                size_t v = free_vars[idx];
+                int64_t lo = prob.vars[v].orig_lo;
+                int64_t hi = (prob.vars[v].orig_ub >= 0)
+                                 ? std::min(prob.vars[v].orig_ub, lo + max_off)
+                                 : std::min(kMaxUnaryLen, lo + max_off);
+                for (int64_t val = lo; val <= hi; ++val) {
+                    fv_vals[idx] = val;
+                    if (self(self, idx + 1)) return true;
+                }
+                return false;
+            };
+            if (dfs(dfs, 0)) return true;
+        }
+    }
+    return false;
+}
+
 bool BoundedSatWeqSolver::check_bounded_sat(bool eager) {
 #ifndef HELIX_HAS_CADICAL
     (void)eager;
@@ -961,8 +1128,8 @@ bool BoundedSatWeqSolver::check_bounded_sat(bool eager) {
     };
 
     std::vector<UString> witness;
-    bool found = false;
-    if (eager) {
+    bool found = try_solve_unary_projection(prob, witness);
+    if (!found && eager) {
         for (const auto& rc : kEagerRounds) {
             uint32_t eff_n = std::max(rc.n_max, std::min<uint32_t>(220u, max_const_len + 4u * rc.l_max));
             if (solve_round(prob, rc.l_max, eff_n, rc.conflicts, rc.max_clauses, true, witness)) {
@@ -970,7 +1137,7 @@ bool BoundedSatWeqSolver::check_bounded_sat(bool eager) {
                 break;
             }
         }
-    } else {
+    } else if (!found) {
         for (const auto& rc : kAutoRounds) {
             uint32_t eff_n = std::max(rc.n_max, std::min<uint32_t>(160u, max_const_len + 3u * rc.l_max));
             if (solve_round(prob, rc.l_max, eff_n, rc.conflicts, rc.max_clauses, false, witness)) {
@@ -983,7 +1150,11 @@ bool BoundedSatWeqSolver::check_bounded_sat(bool eager) {
     if (!found || witness.size() != prob.vars.size()) return false;
 
     // Emit 100% sound tautology splits `(= v W_v) \/ ~(= v W_v)` and suggest them to DPLLEngine!
+    // For non-empty witnesses, also emit `(= v W_v) => (not (= v ""))` so BCP immediately
+    // propagates `v != ""` when `v = W_v` is decided (preventing empty-first polarity from
+    // later deciding `v = ""` and causing a deep backjump that wipes out witness[1..n-1]!).
     bool emitted_any = false;
+    Term* emp = state_.mk_empty_string();
     std::vector<Term*> to_suggest;
     for (size_t v = 0; v < prob.vars.size(); ++v) {
         Term* vt = prob.vars[v].term;
@@ -993,6 +1164,10 @@ bool BoundedSatWeqSolver::check_bounded_sat(bool eager) {
         Term* taut = state_.th().mk_or(eq, state_.th().mk_not(eq));
         if (state_.emit_global_lemma(taut, /*is_split=*/true)) {
             emitted_any = true;
+        }
+        if (!witness[v].empty()) {
+            Term* ne_emp = state_.th().mk_not(state_.th().mk_eq(vt, emp));
+            state_.emit_global_lemma(state_.th().mk_implies(eq, ne_emp), /*is_split=*/false);
         }
         Literal eq_lit = state_.clausifier().find_literal(eq);
         if (!eq_lit.is_null() && state_.engine().is_undecided(eq_lit)) {

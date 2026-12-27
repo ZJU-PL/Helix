@@ -2157,6 +2157,149 @@ void test_phase5_combined_logics_and_models() {
                 "(check-sat)\n");
             chk_s(trim(r64o) == "sat", "#64o multi-alias backtrackable 2WL SAT+model, got: " + r64o);
         }
+
+        // #64p: Unary-projection word-equation solver (exponential doubling chain, woorpje-style)
+        {
+            std::string r64p = run_smt(
+                "(set-logic QF_S)\n"
+                "(declare-fun x0 () String)\n"
+                "(declare-fun x1 () String)\n"
+                "(declare-fun x2 () String)\n"
+                "(declare-fun x3 () String)\n"
+                "(declare-fun x4 () String)\n"
+                "(declare-fun x5 () String)\n"
+                "(assert (= (str.++ x0 \"b\" x1 \"b\" x2 \"b\" x3 \"b\" x4 \"b\" x5)\n"
+                "           (str.++ \"a\" \"b\" x0 x0 \"b\" x1 x1 \"b\" x2 x2 \"b\" x3 x3 \"b\" x4 x4)))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64p) == "sat", "#64p exponential-doubling unary projection SAT+model, got: " + r64p);
+
+            std::string r64p_free = run_smt(
+                "(set-option :strings-sat-bmc true)\n"
+                "(set-logic QF_S)\n"
+                "(declare-fun x0 () String)\n"
+                "(declare-fun x1 () String)\n"
+                "(declare-fun x2 () String)\n"
+                "(declare-fun x3 () String)\n"
+                "(declare-fun x4 () String)\n"
+                "(declare-fun x5 () String)\n"
+                "(assert (= (str.++ \"a\" x0 \"b\" x1 \"b\" x2 \"b\" x3 \"b\" x4 \"b\" x5)\n"
+                "           (str.++ x0 \"a\" \"b\" x0 x0 \"b\" x1 x1 \"b\" x2 x2 \"b\" x3 x3 \"b\" x4 x4)))\n"
+                "(assert (not (= x0 \"\")))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64p_free) == "sat", "#64p free-var unary projection SAT+model, got: " + r64p_free);
+        }
+
+        // #64q: KMP byte-level UTF-8 search, zero-alloc utf8_codepoint_len, and signed linear substr folding
+        {
+            using namespace helix::strings;
+            std::string hay(5000, 'a');
+            hay.push_back('b');
+            std::string pat(2500, 'a');
+            pat.push_back('b');
+            chk_s(find_utf8_kmp(hay, pat, 0) == 2500, "#64q find_utf8_kmp repetitive match");
+            chk_s(find_utf8_kmp(hay, pat, 2501) == std::string_view::npos, "#64q find_utf8_kmp miss");
+            // Multi-byte UTF-8: "中" (3 bytes), "😀" (4 bytes), "é" (2 bytes)
+            std::string u8 = "a\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80z";
+            chk_s(StringState::utf8_codepoint_len(u8) == 5, "#64q utf8_codepoint_len multibyte");
+            chk_s(find_utf8_kmp(u8, "\xE4\xB8\xAD", 0) == 3, "#64q find_utf8_kmp multibyte");
+
+            std::string r64q = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun s () String)\n"
+                "(declare-fun a () String)\n"
+                "(declare-fun b () String)\n"
+                "(assert (= s (str.++ a \"/\" b)))\n"
+                "(assert (= (str.len a) 5))\n"
+                "(assert (= (str.substr s (+ (str.len a) 1) (- (str.len s) (+ (str.len a) 1))) \"tail\"))\n"
+                "(assert (= (str.substr s 0 (- (str.len s) 0)) s))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64q) == "sat", "#64q signed linear substr folding SAT+model, got: " + r64q);
+        }
+
+        // #64r: RegExpSolver character-avoidance tautology split & R_pos ∩ R_neg == ∅ subsumption (SAT + UNSAT)
+        {
+            std::string r64r_sat = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x () String)\n"
+                "(declare-fun y () String)\n"
+                "(assert (not (str.contains (str.++ x \"/\" y) \".sock\")))\n"
+                "(assert (= (str.len x) 12))\n"
+                "(assert (= (str.len y) 12))\n"
+                "(assert (not (str.contains y \"a\")))\n"
+                "(assert (not (str.contains y \"b\")))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64r_sat) == "sat", "#64r multi-char ~contains char-avoidance SAT+model, got: " + r64r_sat);
+
+            // Forced-character fallback: every char in ".sock" IS present somewhere, yet ".sock" is avoided!
+            std::string r64r_fallback = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x () String)\n"
+                "(declare-fun y () String)\n"
+                "(assert (not (str.contains (str.++ x \"s.o\" y) \".sock\")))\n"
+                "(assert (str.contains x \"c\"))\n"
+                "(assert (str.contains y \"k\"))\n"
+                "(assert (= (str.len x) 2))\n"
+                "(assert (= (str.len y) 2))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64r_fallback) == "sat", "#64r char-avoidance fallback SAT+model, got: " + r64r_fallback);
+
+            std::string r64r_unsat = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x () String)\n"
+                "(assert (not (str.contains (str.++ x \"ock\") \".sock\")))\n"
+                "(assert (= x \"ab.s\"))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64r_unsat) == "unsat", "#64r multi-char ~contains UNSAT, got: " + r64r_unsat);
+        }
+
+        // #64s: Early level-0 ground extf chain folding (indexof + substr + replace)
+        {
+            std::string r64s = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun s0 () String)\n"
+                "(declare-fun s1 () String)\n"
+                "(declare-fun s2 () String)\n"
+                "(declare-fun i0 () Int)\n"
+                "(assert (= s0 \"aaaaaaaaabaaaaaaaab\"))\n"
+                "(assert (= i0 (str.indexof s0 \"aaaaab\" 0)))\n"
+                "(assert (= s1 (str.substr s0 i0 6)))\n"
+                "(assert (= s2 (str.replace s0 s1 \"Z\")))\n"
+                "(assert (= i0 4))\n"
+                "(assert (= s2 \"aaaaZaaaaaaaab\"))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64s) == "sat", "#64s ground extf chain fold SAT+model, got: " + r64s);
+        }
+
+        // #64t: CoreSolver forward & reverse constant-loop conflict and rotation reduction (A ++ X ++ c = B ++ X)
+        {
+            // Reverse loop UNSAT: "ab" ++ x ++ ";/" = y ++ "cd" ++ x (no rotation of ";/" ends with "d")
+            std::string r64t_unsat = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x () String)\n"
+                "(declare-fun y () String)\n"
+                "(assert (= (str.++ \"ab\" x \";/\") (str.++ y \"cd\" x)))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64t_unsat) == "unsat", "#64t reverse constant-loop UNSAT, got: " + r64t_unsat);
+
+            // Reverse loop SAT with non-trivial rotation: "a" ++ x ++ ";/" = y ++ "/;" ++ x (x = "/;/")
+            std::string r64t_sat = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x () String)\n"
+                "(declare-fun y () String)\n"
+                "(assert (= (str.++ \"a\" x \";/\") (str.++ y \"/;\" x)))\n"
+                "(assert (= (str.len x) 3))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64t_sat) == "sat", "#64t reverse constant-loop rotation SAT+model, got: " + r64t_sat);
+
+            // Forward loop UNSAT: ";/" ++ x ++ "ab" = x ++ "cd" ++ y
+            std::string r64t_fwd_unsat = run_smt(
+                "(set-logic QF_SLIA)\n"
+                "(declare-fun x () String)\n"
+                "(declare-fun y () String)\n"
+                "(assert (= (str.++ \";/\" x \"ab\") (str.++ x \"cd\" y)))\n"
+                "(check-sat)\n");
+            chk_s(trim(r64t_fwd_unsat) == "unsat", "#64t forward constant-loop UNSAT, got: " + r64t_fwd_unsat);
+        }
     }
 
     std::cout << "[PASS] test_phase5_combined_logics_and_models\n";

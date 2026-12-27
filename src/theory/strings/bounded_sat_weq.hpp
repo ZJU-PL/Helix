@@ -77,6 +77,7 @@ private:
     bool extract_problem(bool eager, Problem& out) const;
     static bool verify_eqs(const Problem& prob, const std::vector<UString>& vals);
     static bool verify_all(const Problem& prob, const std::vector<UString>& vals, bool check_bounds);
+    static bool try_solve_unary_projection(const Problem& prob, std::vector<UString>& out_witness);
     static bool pump_witness(const Problem& prob, std::vector<UString>& vals);
     bool solve_round(const Problem& prob,
                      uint32_t l_max,

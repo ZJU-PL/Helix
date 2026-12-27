@@ -586,6 +586,7 @@ Clause* PeriodicRewriter::check_periodic() {
 
     const auto& eqcs = state_.string_eqcs();
     if (eqcs.empty()) return nullptr;
+    if (state_.concat_terms().empty() && state_.active_memberships().empty()) return nullptr;
 
     CCTerm* empty_cc = state_.cc().get_cc_term(state_.mk_empty_string());
 
@@ -602,7 +603,8 @@ Clause* PeriodicRewriter::check_periodic() {
         // Source 1: Non-empty string constant in this EQC.
         std::vector<Literal> cexp;
         Term* c = state_.explain_const_eqc(rep, cexp);
-        if (c && !StringState::is_empty_string_const(c)) {
+        if (c && !StringState::is_empty_string_const(c) &&
+            c->as_const()->raw_string().size() <= 4096) {
             UString u = from_utf8(c->as_const()->raw_string());
             UString p = compute_primitive_root(u);
             std::vector<Literal> ne_exp = cexp;
@@ -623,7 +625,8 @@ Clause* PeriodicRewriter::check_periodic() {
             if (rres.kind == RePeriodicKind::EpsOnly) {
                 std::vector<Literal> exp = {mem.lit};
                 state_.explain_eq(rep, mem.str_term, exp);
-                if (c && !StringState::is_empty_string_const(c)) {
+                if (c && !StringState::is_empty_string_const(c) &&
+            c->as_const()->raw_string().size() <= 4096) {
                     std::vector<Literal> cexp2;
                     state_.explain_const_eqc(rep, cexp2);
                     append_lits(exp, cexp2);

@@ -247,6 +247,34 @@ std::optional<size_t> UString::find(const UString& sub, size_t start) const noex
     return std::nullopt;
 }
 
+size_t find_utf8_kmp(std::string_view hay, std::string_view needle, size_t start) noexcept {
+    const size_t n = hay.size();
+    const size_t m = needle.size();
+    if (start > n) return std::string_view::npos;
+    if (m == 0) return start;
+    if (m > n - start) return std::string_view::npos;
+    if (m == 1) return hay.find(needle[0], start);
+    if (m < 8) return hay.find(needle, start);
+
+    // O(n + m) KMP on raw bytes (valid UTF-8 is self-synchronizing).
+    std::vector<uint32_t> pi(m, 0);
+    const char* p = needle.data();
+    for (size_t i = 1, j = 0; i < m; ++i) {
+        while (j > 0 && p[i] != p[j]) j = pi[j - 1];
+        if (p[i] == p[j]) ++j;
+        pi[i] = static_cast<uint32_t>(j);
+    }
+    const char* h = hay.data();
+    for (size_t i = start, j = 0; i < n; ++i) {
+        while (j > 0 && h[i] != p[j]) j = pi[j - 1];
+        if (h[i] == p[j]) {
+            ++j;
+            if (j == m) return i + 1 - m;
+        }
+    }
+    return std::string_view::npos;
+}
+
 std::optional<size_t> UString::rfind(const UString& sub) const noexcept {
     const size_t n = cps_.size();
     const size_t m = sub.cps_.size();

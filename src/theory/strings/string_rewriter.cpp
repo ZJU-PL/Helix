@@ -2145,42 +2145,114 @@ Term* StringRewriter::rewrite_substr(Term* s, Term* idx, Term* len) {
         }
     }
 
-    // Symbolic prefix-length matching over flattened concat components of `s`:
+    // Signed linear length-expression parser: parses +, -, constant *, and (str.len concat)
+    // into `out_c + sum(coeff * len(comp))` (with zero-coefficient entries erased).
+    using LenMap = std::unordered_map<Term*, int64_t, TermPtrHash, TermPtrEq>;
+    auto parse_signed_len = [&](Term* expr, BigInt& out_c, LenMap& out_vars) -> bool {
+        out_c = BigInt(0);
+        out_vars.clear();
+        auto add_var = [&](Term* t, int64_t delta) {
+            if (delta == 0) return;
+            auto it = out_vars.find(t);
+            if (it == out_vars.end()) {
+                out_vars.emplace(t, delta);
+            } else {
+                it->second += delta;
+                if (it->second == 0) out_vars.erase(it);
+            }
+        };
+        auto rec = [&](auto&& self, Term* e, int64_t mult, uint32_t d) -> bool {
+            if (!e || d > 16) return false;
+            BigInt cv;
+            if (extract_int_const(e, cv)) {
+                out_c += cv * BigInt(mult);
+                return true;
+            }
+            if (!e->is_application() || !e->as_app()->function()->is_intern()) return false;
+            std::string_view fn = e->as_app()->function()->name();
+            const uint32_t np = e->as_app()->num_params();
+            if (fn == smtlib::STR_LEN && np == 1) {
+                std::vector<Term*> ucomps;
+                flatten_concat(e->as_app()->param(0), ucomps);
+                for (Term* uc : ucomps) {
+                    UString cu;
+                    if (extract_string_const(uc, cu)) {
+                        out_c += BigInt(static_cast<int64_t>(cu.size())) * BigInt(mult);
+                    } else {
+                        add_var(uc, mult);
+                    }
+                }
+                return true;
+            }
+            if (fn == smtlib::PLUS && np >= 1) {
+                for (Term* ch : e->as_app()->parameters()) {
+                    if (!self(self, ch, mult, d + 1)) return false;
+                }
+                return true;
+            }
+            if (fn == smtlib::MINUS && np >= 1) {
+                if (np == 1) return self(self, e->as_app()->param(0), -mult, d + 1);
+                if (!self(self, e->as_app()->param(0), mult, d + 1)) return false;
+                for (uint32_t i = 1; i < np; ++i) {
+                    if (!self(self, e->as_app()->param(i), -mult, d + 1)) return false;
+                }
+                return true;
+            }
+            if (fn == smtlib::MUL && np == 2) {
+                BigInt k;
+                if (extract_int_const(e->as_app()->param(0), k) && k.fits_i64()) {
+                    int64_t kv = k.to_i64();
+                    if (kv >= -1000 && kv <= 1000 && mult >= -1000 && mult <= 1000) {
+                        return self(self, e->as_app()->param(1), mult * kv, d + 1);
+                    }
+                }
+                if (extract_int_const(e->as_app()->param(1), k) && k.fits_i64()) {
+                    int64_t kv = k.to_i64();
+                    if (kv >= -1000 && kv <= 1000 && mult >= -1000 && mult <= 1000) {
+                        return self(self, e->as_app()->param(0), mult * kv, d + 1);
+                    }
+                }
+            }
+            return false;
+        };
+        return rec(rec, expr, 1, 0);
+    };
+
+    // Fold pure-constant arithmetic expressions in idx/len (e.g. `(- 21 0)` -> `21`, `(- 0 0)` -> `0`).
+    BigInt idx_lin_c(0), len_lin_c(0);
+    LenMap idx_lin_vars, len_lin_vars;
+    const bool idx_is_lin = parse_signed_len(idx, idx_lin_c, idx_lin_vars);
+    const bool len_is_lin = parse_signed_len(len, len_lin_c, len_lin_vars);
+    if (!has_i && idx_is_lin && idx_lin_vars.empty()) {
+        iv = idx_lin_c;
+        has_i = true;
+        idx = mk_int(iv);
+        if (iv.is_negative()) return mk_empty_string();
+    }
+    if (!has_l && len_is_lin && len_lin_vars.empty()) {
+        lv = len_lin_c;
+        has_l = true;
+        len = mk_int(lv);
+        if (lv <= BigInt(0)) return mk_empty_string();
+        if (lv == BigInt(1)) return rewrite_at(s, idx);
+    }
+
+    // Symbolic prefix-length & whole-string matching over flattened concat components of `s`:
+    //   - str.substr(s, 0, len(s) + nonneg) -> s
     //   - str.substr(a_0 ++ ... ++ a_{m-1} ++ rest, 0, len(a_0)+...+len(a_{m-1})) -> a_0 ++ ... ++ a_{m-1}
-    //   - str.substr(a_0 ++ ... ++ a_{m-1} ++ rest, len(a_0)+...+len(a_{m-1}), n) -> str.substr(rest, 0, n)
+    //   - str.substr(a_0 ++ ... ++ a_{m-1} ++ rest, len(a_0)+...+len(a_{m-1}), n)
+    //       -> rewrite_substr(rest, 0, n)
     {
         std::vector<Term*> comps;
         flatten_concat(s, comps);
-        if (comps.size() >= 2) {
-            auto match_prefix_len_sum = [&](Term* expr, size_t& out_m) -> bool {
-                BigInt target_c(0);
-                std::unordered_map<Term*, int64_t, TermPtrHash, TermPtrEq> target_vars;
-                auto parse_len_sum = [&](auto&& self, Term* e, uint32_t d) -> bool {
-                    if (!e || d > 12) return false;
-                    BigInt cv;
-                    if (extract_int_const(e, cv)) {
-                        target_c += cv;
-                        return true;
-                    }
-                    if (!e->is_application() || !e->as_app()->function()->is_intern()) return false;
-                    std::string_view fn = e->as_app()->function()->name();
-                    if (fn == smtlib::STR_LEN && e->as_app()->num_params() == 1) {
-                        ++target_vars[e->as_app()->param(0)];
-                        return true;
-                    }
-                    if (fn == smtlib::PLUS && e->as_app()->num_params() >= 2) {
-                        for (Term* ch : e->as_app()->parameters()) {
-                            if (!self(self, ch, d + 1)) return false;
-                        }
-                        return true;
-                    }
-                    return false;
-                };
-                if (!parse_len_sum(parse_len_sum, expr, 0) || target_c.is_negative()) return false;
+        if (!comps.empty()) {
+            // Check exact match against prefix sums of `comps`.
+            auto match_prefix_len_sum = [&](const BigInt& target_c, const LenMap& target_vars,
+                                            size_t& out_m) -> bool {
+                if (target_c.is_negative() && target_vars.empty()) return false;
                 if (target_vars.empty() && target_c.is_zero()) return false;
-
                 BigInt cur_c(0);
-                std::unordered_map<Term*, int64_t, TermPtrHash, TermPtrEq> cur_vars;
+                LenMap cur_vars;
                 for (size_t m = 1; m <= comps.size(); ++m) {
                     UString cu;
                     if (extract_string_const(comps[m - 1], cu)) {
@@ -2197,17 +2269,43 @@ Term* StringRewriter::rewrite_substr(Term* s, Term* idx, Term* len) {
             };
 
             size_t m = 0;
-            if (has_i && iv.is_zero()) {
-                if (match_prefix_len_sum(len, m)) {
+            if (has_i && iv.is_zero() && len_is_lin) {
+                // Check whole-string identity: len >= len(s) (target_c >= all_c and all coeffs >= all_vars).
+                BigInt all_c(0);
+                LenMap all_vars;
+                for (Term* c_i : comps) {
+                    UString cu;
+                    if (extract_string_const(c_i, cu)) {
+                        all_c += BigInt(static_cast<uint64_t>(cu.size()));
+                    } else {
+                        ++all_vars[c_i];
+                    }
+                }
+                if (len_lin_c >= all_c) {
+                    bool covers_all = true;
+                    for (const auto& [vt, cnt] : all_vars) {
+                        auto it = len_lin_vars.find(vt);
+                        if (it == len_lin_vars.end() || it->second < cnt) {
+                            covers_all = false;
+                            break;
+                        }
+                    }
+                    if (covers_all) {
+                        for (const auto& [vt, cnt] : len_lin_vars) {
+                            if (cnt < 0) { covers_all = false; break; }
+                        }
+                    }
+                    if (covers_all) return s;
+                }
+                if (comps.size() >= 2 && match_prefix_len_sum(len_lin_c, len_lin_vars, m)) {
                     std::vector<Term*> pref(comps.begin(), comps.begin() + static_cast<std::ptrdiff_t>(m));
                     return mk_concat_norm(pref);
                 }
-            } else if (!has_i || !iv.is_zero()) {
-                if (match_prefix_len_sum(idx, m)) {
+            } else if ((!has_i || !iv.is_zero()) && idx_is_lin) {
+                if (match_prefix_len_sum(idx_lin_c, idx_lin_vars, m)) {
                     if (m >= comps.size()) return mk_empty_string();
                     std::vector<Term*> rest(comps.begin() + static_cast<std::ptrdiff_t>(m), comps.end());
-                    Term* args[3] = {mk_concat_norm(rest), mk_int(0), len};
-                    return th_.term(smtlib::STR_SUBSTR, args);
+                    return rewrite_substr(mk_concat_norm(rest), mk_int(0), len);
                 }
             }
         }
@@ -2240,16 +2338,14 @@ Term* StringRewriter::rewrite_substr(Term* s, Term* idx, Term* len) {
                     comps[consumed] = mk_string(c.substr(static_cast<size_t>(pos), c.size() - static_cast<size_t>(pos)));
                     pos = 0;
                     std::vector<Term*> rem(comps.begin() + static_cast<std::ptrdiff_t>(consumed), comps.end());
-                    Term* args[3] = {mk_concat_norm(rem), mk_int(0), len};
-                    return th_.term(smtlib::STR_SUBSTR, args);
+                    return rewrite_substr(mk_concat_norm(rem), mk_int(0), len);
                 }
                 break;
             }
         }
         if (consumed > 0) {
             std::vector<Term*> rem(comps.begin() + static_cast<std::ptrdiff_t>(consumed), comps.end());
-            Term* args[3] = {mk_concat_norm(rem), mk_int(BigInt(pos)), len};
-            return th_.term(smtlib::STR_SUBSTR, args);
+            return rewrite_substr(mk_concat_norm(rem), mk_int(BigInt(pos)), len);
         }
     }
 
@@ -2261,6 +2357,24 @@ Term* StringRewriter::rewrite_indexof(Term* s, Term* sub, Term* idx) {
     BigInt iv;
     bool has_i = extract_int_const(idx, iv);
     if (has_i && iv.is_negative()) return mk_int(-1);
+
+    // Fast zero-allocation ASCII path for ground str.indexof (byte index == codepoint index).
+    if (has_i && is_string_const(s) && is_string_const(sub)) {
+        if (!iv.fits_u64()) return mk_int(-1);
+        std::string_view s_raw = s->as_const()->raw_string();
+        std::string_view sub_raw = sub->as_const()->raw_string();
+        auto is_pure_ascii = [](std::string_view sv) noexcept {
+            for (unsigned char ch : sv) if (ch >= 0x80) return false;
+            return true;
+        };
+        if (is_pure_ascii(s_raw) && is_pure_ascii(sub_raw)) {
+            uint64_t st = iv.to_u64();
+            if (st > s_raw.size()) return mk_int(-1);
+            if (sub_raw.empty()) return mk_int(BigInt(st));
+            size_t pos = find_utf8_kmp(s_raw, sub_raw, static_cast<size_t>(st));
+            return (pos != std::string_view::npos) ? mk_int(BigInt(static_cast<uint64_t>(pos))) : mk_int(-1);
+        }
+    }
 
     UString us, usub;
     bool s_const = extract_string_const(s, us);
@@ -2303,6 +2417,22 @@ Term* StringRewriter::rewrite_replace(Term* s, Term* from, Term* to) {
         return mk_concat_norm(p);
     }
     if (s == from) return to;
+
+    // Fast zero-allocation raw UTF-8 ground str.replace (UTF-8 is self-synchronizing, so
+    // byte-level first occurrence is 100% identical to codepoint-level first occurrence!).
+    if (is_string_const(s) && is_string_const(from) && is_string_const(to)) {
+        std::string_view s_raw = s->as_const()->raw_string();
+        std::string_view from_raw = from->as_const()->raw_string();
+        std::string_view to_raw = to->as_const()->raw_string();
+        size_t pos = find_utf8_kmp(s_raw, from_raw, 0);
+        if (pos == std::string_view::npos) return s;
+        std::string out;
+        out.reserve(s_raw.size() - from_raw.size() + to_raw.size());
+        out.append(s_raw.data(), pos);
+        out.append(to_raw.data(), to_raw.size());
+        out.append(s_raw.data() + pos + from_raw.size(), s_raw.size() - pos - from_raw.size());
+        return th_.string_lit(out);
+    }
 
     UString us, ufrom, uto;
     bool s_const = extract_string_const(s, us);

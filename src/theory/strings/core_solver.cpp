@@ -95,7 +95,9 @@ bool CoreSolver::explain_nonempty(Term* t, std::vector<Literal>& out_exp) const 
 bool CoreSolver::can_constant_contain_list(std::string_view const_utf8,
                                            const std::vector<Term*>& comps,
                                            std::vector<Literal>* out_exp) const {
-    UString target = from_utf8(const_utf8);
+    // Valid UTF-8 is self-synchronizing: a valid UTF-8 substring occurs at a codepoint boundary
+    // iff it occurs as a raw byte substring. Using std::string_view::find avoids O(|target|)
+    // UTF-8 decoding and KMP buffer allocation on 1MB constant EQCs!
     size_t pos = 0;
     for (Term* comp : comps) {
         if (!comp) continue;
@@ -106,11 +108,12 @@ bool CoreSolver::can_constant_contain_list(std::string_view const_utf8,
             c = out_exp ? state_.explain_const_eqc(ct, *out_exp) : state_.get_const_eqc(ct);
         }
         if (!c) continue;
-        UString sub = from_utf8(c->as_const()->raw_string());
+        std::string_view sub = c->as_const()->raw_string();
         if (sub.empty()) continue;
-        auto found = target.find(sub, pos);
-        if (!found.has_value()) return false;
-        pos = *found + sub.size();
+        if (sub.size() > const_utf8.size() - pos) return false;
+        size_t found = find_utf8_kmp(const_utf8, sub, pos);
+        if (found == std::string_view::npos) return false;
+        pos = found + sub.size();
     }
     return true;
 }
@@ -418,26 +421,40 @@ Clause* CoreSolver::check_flat_forms() {
         }
     }
 
-    // (2) Forward & backward single-level scan on pairs of flat forms in the same EQC.
+    // (2) Forward & backward single-level scan on deduplicated pairs of flat forms per EQC.
     for (CCTerm* rep : ordered_eqcs_) {
         auto it = eqc_flat_forms_.find(rep);
         if (it == eqc_flat_forms_.end() || it->second.size() <= 1) continue;
         auto& ffs = it->second;
-        for (size_t i = 0; i + 1 < ffs.size(); ++i) {
-            for (size_t j = i + 1; j < ffs.size(); ++j) {
-                if (Clause* c = check_flat_form_pair(rep, ffs[i], ffs[j], false)) return c;
+        // Deduplicate flat forms with identical component-rep sequences so multi-alias EQCs
+        // (e.g. 20+ identical `(str.++ "__utmb=" x)` aliases) do not trigger O(M^2) redundant scans.
+        std::vector<size_t> uniq;
+        uniq.reserve(ffs.size());
+        for (size_t i = 0; i < ffs.size(); ++i) {
+            bool dup = false;
+            for (size_t u : uniq) {
+                if (ffs[u].reps == ffs[i].reps) { dup = true; break; }
+            }
+            if (!dup) uniq.push_back(i);
+        }
+        if (uniq.size() <= 1) continue;
+        for (size_t ui = 0; ui + 1 < uniq.size(); ++ui) {
+            for (size_t uj = ui + 1; uj < uniq.size(); ++uj) {
+                FlatForm& fi = ffs[uniq[ui]];
+                FlatForm& fj = ffs[uniq[uj]];
+                if (Clause* c = check_flat_form_pair(rep, fi, fj, false)) return c;
                 if (state_.has_conflict()) return state_.take_conflict();
                 if (state_.sent_lemma()) return nullptr;
 
-                std::reverse(ffs[i].reps.begin(), ffs[i].reps.end());
-                std::reverse(ffs[i].arg_indices.begin(), ffs[i].arg_indices.end());
-                std::reverse(ffs[j].reps.begin(), ffs[j].reps.end());
-                std::reverse(ffs[j].arg_indices.begin(), ffs[j].arg_indices.end());
-                Clause* cr = check_flat_form_pair(rep, ffs[i], ffs[j], true);
-                std::reverse(ffs[i].reps.begin(), ffs[i].reps.end());
-                std::reverse(ffs[i].arg_indices.begin(), ffs[i].arg_indices.end());
-                std::reverse(ffs[j].reps.begin(), ffs[j].reps.end());
-                std::reverse(ffs[j].arg_indices.begin(), ffs[j].arg_indices.end());
+                std::reverse(fi.reps.begin(), fi.reps.end());
+                std::reverse(fi.arg_indices.begin(), fi.arg_indices.end());
+                std::reverse(fj.reps.begin(), fj.reps.end());
+                std::reverse(fj.arg_indices.begin(), fj.arg_indices.end());
+                Clause* cr = check_flat_form_pair(rep, fi, fj, true);
+                std::reverse(fi.reps.begin(), fi.reps.end());
+                std::reverse(fi.arg_indices.begin(), fi.arg_indices.end());
+                std::reverse(fj.reps.begin(), fj.reps.end());
+                std::reverse(fj.arg_indices.begin(), fj.arg_indices.end());
                 if (cr) return cr;
                 if (state_.has_conflict()) return state_.take_conflict();
                 if (state_.sent_lemma()) return nullptr;
@@ -621,8 +638,9 @@ Clause* CoreSolver::process_normal_forms_pair(NormalForm& nfi, NormalForm& nfj,
 
         // ---- Non-simple cases: check looping/conjugacy conflicts & queue splits ----
 
-        // Check for conjugate/looping equation `t ++ X = X ++ s` (constants t, s)
-        if (!is_rev) {
+        // Check for conjugate/looping equation `c ++ X ++ A = X ++ B` (forward) or
+        // `A ++ X ++ c = B ++ X` (reverse), including 2-component `t ++ X = X ++ s`.
+        {
             auto check_loop_side = [&](const NormalForm& a_nf, const NormalForm& b_nf,
                                        size_t a_len, size_t b_len) -> Clause* {
                 Term* v = b_nf.components[index];
@@ -643,92 +661,263 @@ Clause* CoreSolver::process_normal_forms_pair(NormalForm& nfi, NormalForm& nfj,
                                    a_nf.components.begin() + static_cast<ptrdiff_t>(a_len));
                     weq.rhs.assign(b_nf.components.begin() + static_cast<ptrdiff_t>(index),
                                    b_nf.components.begin() + static_cast<ptrdiff_t>(b_len));
+                    if (is_rev) {
+                        std::reverse(weq.lhs.begin(), weq.lhs.end());
+                        std::reverse(weq.rhs.begin(), weq.rhs.end());
+                    }
                     collect_prefix_exp(-1, -1, weq.exp);
                     weq.is_looping = true;
                     state_.record_hard_equation(std::move(weq));
                 }
 
-                // Special fast conflict: `t ++ X = X ++ s` with non-empty constants `t`, `s`
-                // of equal length where `s` is NOT a cyclic rotation of `t`!
-                if (static_cast<size_t>(lp) + 1 == a_len && index + 1 == static_cast<size_t>(lp) &&
-                    index + 2 == b_len &&
-                    StringState::is_string_const(a_nf.components[index]) &&
-                    StringState::is_string_const(b_nf.components[index + 1])) {
-                    UString ut = from_utf8(a_nf.components[index]->as_const()->raw_string());
-                    UString us = from_utf8(b_nf.components[index + 1]->as_const()->raw_string());
-                    if (ut.size() != us.size()) {
+                // Exact Lyndon-Schutzenberger conflict & reduction for `c ++ X ++ A = X ++ B`
+                // (or in reverse: `A ++ X ++ c = B ++ X`) when `c` is a non-empty constant
+                // immediately adjacent to `X` (`lp == index + 1`).
+                if (static_cast<size_t>(lp) == index + 1 &&
+                    StringState::is_string_const(a_nf.components[index])) {
+                    UString uc = from_utf8(a_nf.components[index]->as_const()->raw_string());
+                    if (uc.empty()) return nullptr;
+
+                    const size_t rem_a_sz = a_len - (index + 2);
+                    const size_t rem_b_sz = b_len - (index + 1);
+
+                    auto build_loop_exp = [&]() {
                         std::vector<Literal> exp;
                         collect_prefix_exp(-1, -1, exp);
                         if (a_nf.components[lp] != v) state_.explain_eq(a_nf.components[lp], v, exp);
-                        return state_.emit_conflict(exp);
+                        return exp;
+                    };
+
+                    // If rem_b is empty, |c| + |X| + |A| > |X| => immediate conflict!
+                    if (rem_b_sz == 0) {
+                        return state_.emit_conflict(build_loop_exp());
                     }
-                    // If v != "" is known, s MUST be a rotation of t (or if v == "", t == s).
-                    UString tt = ut + ut;
-                    if (!tt.contains(us)) {
-                        std::vector<Literal> exp;
-                        collect_prefix_exp(-1, -1, exp);
-                        if (a_nf.components[lp] != v) state_.explain_eq(a_nf.components[lp], v, exp);
-                        return state_.emit_conflict(exp);
-                    }
-                    // Lyndon-Schutzenberger exact reduction for `t ++ X = X ++ s`:
-                    // Let p be the primitive root of t (t = p^k, |p| = d) and let r in [0, d)
-                    // be the unique cyclic shift with q = p[r..] ++ p[..r] and s = q^k.
-                    // Then `t ++ X = X ++ s`  <=>  `X in p[..r] ++ q*`!
-                    // Once this regex membership is asserted on X, the equation is entailed
-                    // and we MUST stop peeling `t` / `s` infinitely!
-                    size_t d = ut.size();
-                    for (size_t cand_d = 1; cand_d <= ut.size() / 2; ++cand_d) {
-                        if (ut.size() % cand_d != 0) continue;
+
+                    // Primitive root p of uc (uc = p^k, |p| = d)
+                    size_t d = uc.size();
+                    for (size_t cand_d = 1; cand_d <= uc.size() / 2; ++cand_d) {
+                        if (uc.size() % cand_d != 0) continue;
                         bool ok_p = true;
-                        for (size_t j = cand_d; j < ut.size(); ++j) {
-                            if (ut[j] != ut[j % cand_d]) { ok_p = false; break; }
+                        for (size_t j = cand_d; j < uc.size(); ++j) {
+                            if (uc[j] != uc[j % cand_d]) { ok_p = false; break; }
                         }
                         if (ok_p) { d = cand_d; break; }
                     }
-                    UString p = ut.prefix(d);
-                    size_t rot = d;
-                    for (size_t r = 0; r < d; ++r) {
-                        bool ok_r = true;
-                        for (size_t j = 0; j < us.size(); ++j) {
-                            if (us[j] != p[(j + r) % d]) { ok_r = false; break; }
+                    const UString p = uc.prefix(d);
+                    const size_t k_rep = uc.size() / d;
+
+                    // Special fast 2-component case: `t ++ X = X ++ s` (or `X ++ t = s ++ X`).
+                    if (rem_a_sz == 0 && rem_b_sz == 1 &&
+                        StringState::is_string_const(b_nf.components[index + 1])) {
+                        UString us = from_utf8(b_nf.components[index + 1]->as_const()->raw_string());
+                        if (uc.size() != us.size()) {
+                            return state_.emit_conflict(build_loop_exp());
                         }
-                        if (ok_r) { rot = r; break; }
+                        UString ut_fwd = is_rev ? us : uc;
+                        UString us_fwd = is_rev ? uc : us;
+                        UString tt = ut_fwd + ut_fwd;
+                        if (!tt.contains(us_fwd)) {
+                            return state_.emit_conflict(build_loop_exp());
+                        }
+                        // Primitive root of ut_fwd
+                        size_t df = ut_fwd.size();
+                        for (size_t cand_d = 1; cand_d <= ut_fwd.size() / 2; ++cand_d) {
+                            if (ut_fwd.size() % cand_d != 0) continue;
+                            bool ok_p = true;
+                            for (size_t j = cand_d; j < ut_fwd.size(); ++j) {
+                                if (ut_fwd[j] != ut_fwd[j % cand_d]) { ok_p = false; break; }
+                            }
+                            if (ok_p) { df = cand_d; break; }
+                        }
+                        UString pf = ut_fwd.prefix(df);
+                        size_t rot = df;
+                        for (size_t r = 0; r < df; ++r) {
+                            bool ok_r = true;
+                            for (size_t j = 0; j < us_fwd.size(); ++j) {
+                                if (us_fwd[j] != pf[(j + r) % df]) { ok_r = false; break; }
+                            }
+                            if (ok_r) { rot = r; break; }
+                        }
+                        if (rot < df) {
+                            UString q = pf.substr(rot, df - rot) + pf.prefix(rot);
+                            Term* q_to_re_arg[1] = {state_.mk_string_const_utf8(q.to_utf8())};
+                            Term* q_re = state_.th().term(smtlib::STR_TO_RE, q_to_re_arg);
+                            Term* q_star_arg[1] = {q_re};
+                            Term* reg = state_.th().term(smtlib::RE_STAR, q_star_arg);
+                            if (rot > 0) {
+                                UString u = pf.prefix(rot);
+                                Term* u_to_re_arg[1] = {state_.mk_string_const_utf8(u.to_utf8())};
+                                Term* u_re = state_.th().term(smtlib::STR_TO_RE, u_to_re_arg);
+                                Term* cat_args[2] = {u_re, reg};
+                                reg = state_.th().term(smtlib::RE_CONCAT, cat_args);
+                            }
+                            Term* in_re = state_.mk_in_re(v, reg);
+                            CCTerm* in_re_cc = state_.cc().get_cc_term(in_re);
+                            if (in_re_cc && in_re_cc->rep() == state_.cc().true_cc()->rep()) {
+                                out_equal = true;
+                                return nullptr;
+                            }
+                            std::vector<Literal> exp = build_loop_exp();
+                            if (in_re_cc && in_re_cc->rep() == state_.cc().false_cc()->rep()) {
+                                state_.explain_eq(in_re_cc, state_.cc().false_cc(), exp);
+                                return state_.emit_conflict(exp);
+                            }
+                            if (state_.emit_lemma(exp, in_re, /*is_split=*/false)) {
+                                return state_.has_conflict() ? state_.take_conflict() : nullptr;
+                            }
+                            if (CCTerm* in_re_cc2 = state_.cc().get_cc_term(in_re);
+                                in_re_cc2 && in_re_cc2->rep() == state_.cc().true_cc()->rep()) {
+                                out_equal = true;
+                                return nullptr;
+                            }
+                            return nullptr;
+                        }
                     }
-                    if (rot < d) {
-                        UString q = p.substr(rot, d - rot) + p.prefix(rot);
-                        Term* q_to_re_arg[1] = {state_.mk_string_const_utf8(q.to_utf8())};
-                        Term* q_re = state_.th().term(smtlib::STR_TO_RE, q_to_re_arg);
-                        Term* q_star_arg[1] = {q_re};
-                        Term* reg = state_.th().term(smtlib::RE_STAR, q_star_arg);
-                        if (rot > 0) {
-                            UString u = p.prefix(rot);
-                            Term* u_to_re_arg[1] = {state_.mk_string_const_utf8(u.to_utf8())};
-                            Term* u_re = state_.th().term(smtlib::STR_TO_RE, u_to_re_arg);
-                            Term* cat_args[2] = {u_re, reg};
-                            reg = state_.th().term(smtlib::RE_CONCAT, cat_args);
+
+                    // General case: `c ++ X ++ A = X ++ B` (forward) or `A ++ X ++ c = B ++ X` (reverse).
+                    // Exact IFF characterization over rotations r in [0, d):
+                    //   Forward: X in p[0..r) ++ q_r*  /\  q_r^k ++ A == B,  where q_r = p[r..d) ++ p[0..r).
+                    //   Reverse: X in p[d-r..d) ++ p*  /\  A ++ q_r^k == B,  where q_r = p[d-r..d) ++ p[0..d-r).
+                    if (d <= 64) {
+                        const bool has_const_b0 = StringState::is_string_const(b_nf.components[index + 1]);
+                        const UString ub0 = has_const_b0
+                            ? from_utf8(b_nf.components[index + 1]->as_const()->raw_string())
+                            : UString{};
+                        const bool has_const_a0 = (rem_a_sz > 0) &&
+                            StringState::is_string_const(a_nf.components[index + 2]);
+                        const UString ua0 = has_const_a0
+                            ? from_utf8(a_nf.components[index + 2]->as_const()->raw_string())
+                            : UString{};
+
+                        // Check if rem_a and rem_b are entirely constant for exact filtering.
+                        bool all_const_rem = has_const_b0;
+                        UString rem_a_full, rem_b_full;
+                        if (all_const_rem) {
+                            for (size_t i = index + 2; i < a_len; ++i) {
+                                if (!StringState::is_string_const(a_nf.components[i])) {
+                                    all_const_rem = false;
+                                    break;
+                                }
+                            }
                         }
-                        Term* in_re = state_.mk_in_re(v, reg);
-                        CCTerm* in_re_cc = state_.cc().get_cc_term(in_re);
-                        if (in_re_cc && in_re_cc->rep() == state_.cc().true_cc()->rep()) {
-                            out_equal = true;
-                            return nullptr;
+                        if (all_const_rem) {
+                            for (size_t i = index + 1; i < b_len; ++i) {
+                                if (!StringState::is_string_const(b_nf.components[i])) {
+                                    all_const_rem = false;
+                                    break;
+                                }
+                            }
                         }
-                        std::vector<Literal> exp;
-                        collect_prefix_exp(-1, -1, exp);
-                        if (a_nf.components[lp] != v) state_.explain_eq(a_nf.components[lp], v, exp);
-                        if (in_re_cc && in_re_cc->rep() == state_.cc().false_cc()->rep()) {
-                            state_.explain_eq(in_re_cc, state_.cc().false_cc(), exp);
-                            return state_.emit_conflict(exp);
+                        if (all_const_rem) {
+                            if (!is_rev) {
+                                for (size_t i = index + 2; i < a_len; ++i)
+                                    rem_a_full.append(from_utf8(a_nf.components[i]->as_const()->raw_string()));
+                                for (size_t i = index + 1; i < b_len; ++i)
+                                    rem_b_full.append(from_utf8(b_nf.components[i]->as_const()->raw_string()));
+                            } else {
+                                for (size_t i = a_len; i-- > index + 2;)
+                                    rem_a_full.append(from_utf8(a_nf.components[i]->as_const()->raw_string()));
+                                for (size_t i = b_len; i-- > index + 1;)
+                                    rem_b_full.append(from_utf8(b_nf.components[i]->as_const()->raw_string()));
+                            }
                         }
-                        if (state_.emit_lemma(exp, in_re, /*is_split=*/false)) {
-                            return state_.has_conflict() ? state_.take_conflict() : nullptr;
+
+                        struct LoopRot {
+                            size_t r;
+                            UString u;
+                            UString q_star;
+                            UString rot_word;
+                        };
+                        std::vector<LoopRot> surviving;
+                        for (size_t r = 0; r < d; ++r) {
+                            UString u, q_rot, q_star;
+                            if (!is_rev) {
+                                u = p.prefix(r);
+                                q_rot = p.substr(r, d - r) + u;
+                                q_star = q_rot;
+                            } else {
+                                u = p.substr(d - r, r);
+                                q_rot = u + p.prefix(d - r);
+                                q_star = p;
+                            }
+                            UString rot_word;
+                            for (size_t rep_i = 0; rep_i < k_rep; ++rep_i) rot_word.append(q_rot);
+
+                            if (all_const_rem) {
+                                UString lhs_full = is_rev ? (rem_a_full + rot_word) : (rot_word + rem_a_full);
+                                if (!(lhs_full == rem_b_full)) continue;
+                            } else if (has_const_b0) {
+                                UString lhs_edge = rot_word;
+                                if (has_const_a0) {
+                                    lhs_edge = is_rev ? (ua0 + rot_word) : (rot_word + ua0);
+                                }
+                                bool compat = is_rev
+                                    ? (lhs_edge.ends_with(ub0) || ub0.ends_with(lhs_edge))
+                                    : (lhs_edge.starts_with(ub0) || ub0.starts_with(lhs_edge));
+                                if (!compat) continue;
+                            }
+                            surviving.push_back(LoopRot{r, std::move(u), std::move(q_star), std::move(rot_word)});
                         }
-                        if (CCTerm* in_re_cc2 = state_.cc().get_cc_term(in_re);
-                            in_re_cc2 && in_re_cc2->rep() == state_.cc().true_cc()->rep()) {
-                            out_equal = true;
-                            return nullptr;
+
+                        if (surviving.empty()) {
+                            return state_.emit_conflict(build_loop_exp());
                         }
-                        return nullptr;
+
+                        if (surviving.size() <= 8) {
+                            std::vector<Term*> disjuncts;
+                            disjuncts.reserve(surviving.size());
+                            for (const auto& lr : surviving) {
+                                Term* qs_arg[1] = {state_.mk_string_const_utf8(lr.q_star.to_utf8())};
+                                Term* qs_re = state_.th().term(smtlib::STR_TO_RE, qs_arg);
+                                Term* star_arg[1] = {qs_re};
+                                Term* reg = state_.th().term(smtlib::RE_STAR, star_arg);
+                                if (!lr.u.empty()) {
+                                    Term* u_arg[1] = {state_.mk_string_const_utf8(lr.u.to_utf8())};
+                                    Term* u_re = state_.th().term(smtlib::STR_TO_RE, u_arg);
+                                    Term* cat_args[2] = {u_re, reg};
+                                    reg = state_.th().term(smtlib::RE_CONCAT, cat_args);
+                                }
+                                Term* in_re = state_.mk_in_re(v, reg);
+
+                                std::vector<Term*> lhs_parts, rhs_parts;
+                                Term* rot_t = state_.mk_string_const_utf8(lr.rot_word.to_utf8());
+                                if (!is_rev) {
+                                    lhs_parts.push_back(rot_t);
+                                    for (size_t i = index + 2; i < a_len; ++i) lhs_parts.push_back(a_nf.components[i]);
+                                    for (size_t i = index + 1; i < b_len; ++i) rhs_parts.push_back(b_nf.components[i]);
+                                } else {
+                                    for (size_t i = a_len; i-- > index + 2;) lhs_parts.push_back(a_nf.components[i]);
+                                    lhs_parts.push_back(rot_t);
+                                    for (size_t i = b_len; i-- > index + 1;) rhs_parts.push_back(b_nf.components[i]);
+                                }
+                                Term* lhs_r = state_.mk_concat(lhs_parts);
+                                Term* rhs_r = state_.mk_concat(rhs_parts);
+
+                                CCTerm* in_re_cc = state_.cc().get_cc_term(in_re);
+                                bool in_re_true = in_re_cc && in_re_cc->rep() == state_.cc().true_cc()->rep();
+                                if (!in_re_true) {
+                                    Literal l = state_.clausifier().find_literal(in_re);
+                                    if (!l.is_null() && state_.engine().is_true(l)) in_re_true = true;
+                                }
+                                bool eq_true = (lhs_r == rhs_r) || state_.are_equal(lhs_r, rhs_r);
+                                if (in_re_true && eq_true) {
+                                    out_equal = true;
+                                    return nullptr;
+                                }
+                                Term* d_term = (lhs_r == rhs_r)
+                                    ? in_re
+                                    : state_.th().mk_and(in_re, state_.th().mk_eq(lhs_r, rhs_r));
+                                disjuncts.push_back(d_term);
+                            }
+
+                            Term* concl = (disjuncts.size() == 1)
+                                ? disjuncts[0]
+                                : state_.th().mk_or(disjuncts);
+                            std::vector<Literal> exp = build_loop_exp();
+                            if (state_.emit_lemma(exp, concl, /*is_split=*/disjuncts.size() > 1)) {
+                                return state_.has_conflict() ? state_.take_conflict() : nullptr;
+                            }
+                        }
                     }
                 }
                 return nullptr;
@@ -1385,7 +1574,8 @@ Clause* CoreSolver::normalize_eqc(CCTerm* rep) {
     Term* known_c = state_.get_const_eqc(rep);
     for (size_t i = 0; i < nfs.size(); ++i) {
         Term* key = state_.mk_concat(nfs[i].components);
-        if (known_c) {
+        if (known_c &&
+            !(nfs[i].components.size() == 1 && nfs[i].components[0] == known_c)) {
             std::vector<Literal> cexp;
             if (!can_constant_contain_list(known_c->as_const()->raw_string(), nfs[i].components, &cexp)) {
                 std::vector<Literal> exp = nfs[i].exp;

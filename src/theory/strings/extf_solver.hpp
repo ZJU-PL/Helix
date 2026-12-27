@@ -40,6 +40,10 @@ public:
     // (for ground str.replace_re / str.replace_re_all evaluation).
     void set_regex_matcher(RegexMatchFn fn);
 
+    // Fast ground-constant-only folding for extended functions whose arguments are all
+    // already known constants (runs at level 0 before BaseSolver emits x = "" split atoms).
+    Clause* check_ground_const_fold();
+
     // Context-dependent evaluation & entailment inference.
     // effort == 0: EQC constants & representatives.
     // effort == 1: CoreSolver normal forms + containment entailments.
@@ -170,6 +174,9 @@ private:
     StringRewriter rewriter_;
     StringReductions reductions_;
     std::unordered_map<Term*, std::vector<BranchGuard>, TermPtrHash, TermPtrEq> branch_guards_;
+    // Pure mathematical rewrite cache for ground-constant-arg extf terms (avoids O(N^2)
+    // re-evaluation of large 1MB str.replace / str.indexof chains across final_check calls).
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> ground_rewrite_cache_;
 };
 
 } // namespace helix::strings

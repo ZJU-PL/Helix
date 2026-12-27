@@ -163,6 +163,11 @@ private:
     std::vector<Interval> intervals_;
 };
 
+// O(n + m) byte-level KMP substring search for raw UTF-8 strings (UTF-8 is self-synchronizing,
+// so byte-level occurrence of valid UTF-8 is 100% equivalent to codepoint-level occurrence;
+// avoids quadratic blowup in libc++ std::string_view::find on repetitive patterns like "jjj...BBB").
+size_t find_utf8_kmp(std::string_view hay, std::string_view needle, size_t start = 0) noexcept;
+
 struct UStringHash {
     size_t operator()(const UString& s) const noexcept { return s.hash(); }
 };

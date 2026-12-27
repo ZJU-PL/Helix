@@ -967,6 +967,16 @@ Clause* RegExpSolver::check_memberships_eager() {
                     exp.insert(exp.end(), neg.re_exp.begin(), neg.re_exp.end());
                     return state_.emit_conflict(exp);
                 }
+                // Positive-entails-negative subsumption: if R_pos /\ R_neg == empty, then
+                // (x in R_pos) logically implies ~(x in R_neg), so the negative membership is
+                // automatically satisfied on this SAT branch!
+                if (pos.raw_rid != kInvalidRe && neg.raw_rid != kInvalidRe &&
+                    !state_.is_reduced_sat(neg.mem->term) &&
+                    !state_.is_reduced_global(neg.mem->term)) {
+                    if (derive_.is_empty(derive_.mk_inter(pos.raw_rid, neg.raw_rid), 512) == true) {
+                        state_.mark_reduced_sat(neg.mem->term);
+                    }
+                }
             }
         }
 
@@ -2106,6 +2116,92 @@ Clause* RegExpSolver::check_memberships() {
                     state_.mark_reduced_sat(si.mem->term);
                 }
             }
+
+            // Factor-closed character-avoidance shortcut for composite EQCs with multi-char
+            // negative substring memberships `~(c_0 ++ ... ++ c_{k-1} in .* W .*)` (|W| >= 2,
+            // e.g. `~contains(s, ".sock")`). Emits the 100% sound tautology split
+            // `(rep in [^ch]*) \/ ~(rep in [^ch]*)` (preferring TRUE) for a char `ch` of `W`
+            // absent from all constant components of `nf`. On the TRUE branch, Step 3 immediately
+            // subsumes `~(rep in .* W .*)` and Batched Case 1b-star projects `[^ch]*` across
+            // components with zero character-by-character unfolding; on FALSE, CDCL falls back
+            // cleanly to full derivative unfolding!
+            if (!state_.sent_lemma()) {
+                auto extract_forbidden_word = [&](Term* re_t, UString& out_w) -> bool {
+                    Term* rr = strip_annots(re_t);
+                    if (app_name(rr) != smtlib::RE_CONCAT) return false;
+                    std::vector<Term*> parts;
+                    flatten_re_concat(rr, parts);
+                    if (parts.size() != 3) return false;
+                    if (app_name(strip_annots(parts[0])) != smtlib::RE_ALL ||
+                        app_name(strip_annots(parts[2])) != smtlib::RE_ALL) {
+                        return false;
+                    }
+                    Term* mid = strip_annots(parts[1]);
+                    if (!is_to_re_term(mid) || mid->as_app()->num_params() != 1) return false;
+                    Term* w_t = strip_annots(mid->as_app()->param(0));
+                    if (!StringState::is_string_const(w_t)) return false;
+                    out_w = from_utf8(w_t->as_const()->raw_string());
+                    return out_w.size() >= 2 && out_w.size() <= 32;
+                };
+
+                std::unordered_set<uint32_t> const_chars;
+                for (Term* comp : nf->components) {
+                    if (StringState::is_string_const(comp)) {
+                        UString uc = from_utf8(comp->as_const()->raw_string());
+                        for (uint32_t cp : uc) const_chars.insert(cp);
+                    }
+                }
+
+                for (const auto& m : info->memberships) {
+                    if (m.polarity) continue;
+                    if (state_.is_reduced_global(m.term) || state_.is_reduced_sat(m.term)) continue;
+                    std::vector<Literal> re_exp;
+                    Term* res_re = resolve_regex_term(m.re_term, re_exp, /*use_nf=*/true);
+                    UString w;
+                    if (!extract_forbidden_word(res_re, w)) continue;
+
+                    // Deduplicate candidate chars of `w` not present in any constant component,
+                    // prioritizing punctuation/rare chars first (e.g. '.' in ".sock").
+                    std::vector<uint32_t> cand_cps;
+                    std::unordered_set<uint32_t> seen_cp;
+                    for (uint32_t cp : w) {
+                        if (!const_chars.count(cp) && seen_cp.insert(cp).second) {
+                            cand_cps.push_back(cp);
+                        }
+                    }
+                    std::stable_sort(cand_cps.begin(), cand_cps.end(), [](uint32_t a, uint32_t b) {
+                        auto is_alnum = [](uint32_t c) {
+                            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+                        };
+                        return !is_alnum(a) && is_alnum(b);
+                    });
+
+                    for (uint32_t ch : cand_cps) {
+                        ReId avoid_rid = derive_.mk_star(
+                            derive_.mk_char_class(CharSet::singleton(ch).complement()));
+                        Term* avoid_re = derive_.to_term(avoid_rid, state_.th());
+                        Term* avoid_mem = state_.mk_in_re(rep->flat_term(), avoid_re);
+                        Literal lit = state_.clausifier().find_literal(avoid_mem);
+                        if (!lit.is_null() && state_.engine().is_false(lit)) {
+                            continue; // Already tried avoiding `ch` and refuted; try next char!
+                        }
+                        if (!lit.is_null() && state_.engine().is_true(lit)) {
+                            break; // Already active (will be subsumed on next check)
+                        }
+                        Term* taut = state_.th().mk_or(avoid_mem, state_.th().mk_not(avoid_mem));
+                        if (state_.emit_global_lemma(taut, /*is_split=*/true)) {
+                            Literal alit = state_.clausifier().find_literal(avoid_mem);
+                            if (!alit.is_null() && state_.engine().is_undecided(alit)) {
+                                state_.engine().set_preferred_sign(alit.get_atom(), alit.is_negated());
+                                state_.engine().bump_atom_activity(alit.get_atom());
+                                state_.suggest_decision_term(avoid_mem);
+                            }
+                            if (state_.has_conflict()) return state_.take_conflict();
+                            return nullptr;
+                        }
+                    }
+                }
+            }
         }
 
         // Batched Case 1b: when `nf` has >= 2 components starting with a concrete constant
@@ -2418,9 +2514,16 @@ Clause* RegExpSolver::check_memberships() {
                 q.pop_front();
                 const EqcInfo* pinfo = state_.get_eqc_info(p);
                 if (!pinfo) return false;
+                bool has_unreduced_mem = false;
+                for (const auto& pm : pinfo->memberships) {
+                    if (!state_.is_reduced_global(pm.term) && !state_.is_reduced_sat(pm.term)) {
+                        has_unreduced_mem = true;
+                        break;
+                    }
+                }
                 if (pinfo->const_term || pinfo->inferred_const ||
-                    pinfo->concat_terms.size() > 1 ||
-                    !pinfo->memberships.empty() || pinfo->code_term ||
+                    (pinfo->concat_terms.size() > 1 && !state_.get_normal_form(p)) ||
+                    has_unreduced_mem || pinfo->code_term ||
                     (pinfo->length_term && !info->length_term) ||
                     has_colliding_diseq(p) || has_external_parent.count(p) ||
                     in_sym_regex.count(p) || in_unreduced_extf.count(p)) {

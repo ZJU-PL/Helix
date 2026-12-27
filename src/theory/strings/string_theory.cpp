@@ -359,6 +359,18 @@ Clause* StringTheory::final_check() {
         }
     }
 
+    // 0c. Early level-0 ground constant folding for extended functions (before BaseSolver::check_init
+    //     emits `x = ""` split atoms on deterministically-constant chains like 1MB str.replace/indexof).
+    if (extf_ && state_.config().strings_exp && !state_.extf_terms().empty() &&
+        state_.engine().get_decide_level() == 0) {
+        if (!rebuilt_early) {
+            state_.rebuild_eqc_info();
+            rebuilt_early = true;
+        }
+        if (auto [stop, c] = done_or_conflict(base_.check_const_conflict_fast()); stop) return c;
+        if (auto [stop, c] = done_or_conflict(extf_->check_ground_const_fold()); stop) return c;
+    }
+
     // 1. BaseSolver::check_init (EQC tables, duplicate const conflicts, length axiom intro)
     if (auto [stop, c] = done_or_conflict(base_.check_init()); stop) return c;
 
