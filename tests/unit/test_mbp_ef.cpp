@@ -2132,7 +2132,7 @@ static void test_qsat_solver() {
         CHECK(trim(run_smt2(dt_unsat, {{":qsat-solver", "on"}, {":ef-solver", "off"}})) == "unsat");
     }
 
-    // 6. Direct QsatSolver API + graceful UNSUPPORTED fallback on UF over bound var
+    // 6. Direct QsatSolver API + graceful UNSUPPORTED fallback on UF (both bound & ground UF)
     {
         Theory th;
         th.set_logic(Logics::value_of("UFLIA"));
@@ -2145,6 +2145,13 @@ static void test_qsat_solver() {
         ef::QsatSolver qs(th, log);
         Term* arr[1] = {qf};
         CHECK(qs.solve(arr) == ef::QsatResult::UNSUPPORTED);
+
+        // Ground UF `f(a)` inside quantified matrix must also be rejected cleanly
+        Term* a = th.term(th.declare_fun("uf_a", {}, is));
+        Term* qf_ground = th.forall(std::span<TermVariable* const>(&xv, 1),
+                                    th.mk_eq(th.term(f, a), xv));
+        Term* arr2[1] = {qf_ground};
+        CHECK(qs.solve(arr2) == ef::QsatResult::UNSUPPORTED);
     }
 
     std::cout << "[PASS] test_qsat_solver\n";

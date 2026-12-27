@@ -103,10 +103,9 @@ bool matrix_supported(Term* root,
             } else if (app->num_params() > 0 && fn->is_uninterpreted() &&
                        !fn->is_defined() && !fn->is_constructor() &&
                        !fn->is_selector() && !fn->is_tester()) {
-                // Disallow uninterpreted function applied to quantified variables
-                for (TermVariable* fv : app->free_vars()) {
-                    if (qvars.count(fv)) return false;
-                }
+                // Reject any n-ary uninterpreted function (both over bound vars and ground UF
+                // terms) so multi-level solvers never diverge on UF interpretations.
+                return false;
             }
             // Disallow nonlinear multiplication/division on quantified arithmetic variables
             std::string_view nm = fn->name();

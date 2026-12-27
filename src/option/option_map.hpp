@@ -261,7 +261,7 @@ private:
     bool pp_elim_bvudiv_ = false;
     std::string ef_solver_ = "auto";
     std::string ef_gen_mode_ = "auto";
-    std::string qsat_solver_ = "auto";
+    std::string qsat_solver_ = "off";
     std::string mcsat_mode_ = "auto";
     bool mcsat_na_mgcd_ = false;
     bool mcsat_na_nlsat_ = false;

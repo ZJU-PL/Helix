@@ -76,7 +76,7 @@ void OptionMap::init_defaults() {
     pp_elim_bvudiv_ = false;
     ef_solver_ = "auto";
     ef_gen_mode_ = "auto";
-    qsat_solver_ = "auto";
+    qsat_solver_ = "off";
     mcsat_mode_ = "auto";
     mcsat_na_mgcd_ = false;
     mcsat_na_nlsat_ = false;
