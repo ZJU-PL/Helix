@@ -41,8 +41,21 @@ public:
     //   - Returns true and fills `out_conflict` (literals all TRUE on trail whose conjunction
     //     is array-UNSAT) if an array conflict is found.
     //   - Otherwise returns false (and may emit a Bool-indexed extensionality lemma via `prop`).
-    bool check_array_conflict(std::vector<TermId>& out_conflict, TrailToken& prop);
+    bool check_array_conflict(std::vector<TermId>& out_conflict,
+                              TrailToken& prop,
+                              PluginContext* ctx = nullptr);
 
+    uint64_t num_ext_skipped() const noexcept { return stat_ext_skipped_; }
+
+    template <typename Fn>
+    void for_each_registered_term(Fn&& fn) const {
+        for (TermId t : array_terms_) fn(t);
+        for (TermId t : store_terms_) fn(t);
+        for (TermId t : select_terms_) fn(t);
+        for (TermId t : const_array_terms_) fn(t);
+    }
+
+    void invalidate_cache() noexcept { last_clean_state_.clear(); }
     void clear();
 
 private:
@@ -64,6 +77,7 @@ private:
     // Cache of last verified clean full array state to avoid redundant re-checks.
     std::vector<EqNodeId> last_clean_state_;
     size_t last_clean_counts_[4] = {0, 0, 0, 0};
+    uint64_t stat_ext_skipped_ = 0;
 };
 
 } // namespace helix::mcsat

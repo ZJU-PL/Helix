@@ -1817,10 +1817,230 @@ NaFeasibleSetDB::Priority NaPlugin::reason_priority(const std::vector<int32_t>& 
     return pr;
 }
 
+bool NaPlugin::try_explain_fm(VariableId conflict_var,
+                              int32_t r0,
+                              int32_t r1,
+                              std::vector<TermId>& out_conflict) {
+    if (conflict_var == kNullVar) return false;
+    const lp_variable_t x_lp = find_lp_var(ctx_->var_db().get_term(conflict_var));
+    if (x_lp == lp_variable_null) return false;
+    if (lp_assignment_get_value(lp_assignment_.get(), x_lp)->type != LP_VALUE_NONE) {
+        return false;
+    }
+
+    const Trail& trail = ctx_->trail();
+    auto extract = [&](int32_t r, lp_polynomial_t*& out_p, lp_sign_condition_t& out_sgn) -> bool {
+        if (r < 0) {
+            const size_t spec_idx = static_cast<size_t>(-(r + 1));
+            if (spec_idx >= speculated_bounds_.size()) return false;
+            out_p = speculated_bounds_[spec_idx].poly.get();
+            out_sgn = speculated_bounds_[spec_idx].sgn;
+        } else {
+            const VariableId c_var = static_cast<VariableId>(r);
+            const PolyConstraint* c = find_constraint(c_var);
+            if (c == nullptr || c->is_root) return false;
+            lp_polynomial_ensure_order(c->poly.get());
+            if (!poly_constraint_is_unit(*c)) return false;
+            out_p = c->poly.get();
+            const bool negated = !trail.get_bool_value(c_var);
+            out_sgn = negated ? lp_sign_condition_negate(c->sgn) : c->sgn;
+        }
+        if (out_p == nullptr || lp_polynomial_is_constant(out_p)) return false;
+        lp_polynomial_ensure_order(out_p);
+        return lp_polynomial_top_variable(out_p) == x_lp;
+    };
+
+    lp_polynomial_t* p0 = nullptr;
+    lp_polynomial_t* p1 = nullptr;
+    lp_sign_condition_t s0 = LP_SGN_EQ_0;
+    lp_sign_condition_t s1 = LP_SGN_EQ_0;
+    if (!extract(r0, p0, s0) || !extract(r1, p1, s1)) return false;
+
+    // Decompose each polynomial as p = sum_{k>=2} c_k x^k + a*x + b where every c_k vanishes in M
+    // and a(M) != 0. Any non-constant c_k is recorded as an equality assumption (c_k == 0).
+    std::vector<LpPolyPtr> zero_assumps;
+    auto decompose_linear = [&](const lp_polynomial_t* p,
+                                LpPolyPtr& out_a,
+                                LpPolyPtr& out_b) -> bool {
+        const size_t deg = lp_polynomial_degree(p);
+        if (deg < 1) return false;
+        for (size_t k = deg; k >= 2; --k) {
+            LpPolyPtr ck(lp_polynomial_new(lp_ctx_.get()));
+            lp_polynomial_get_coefficient(ck.get(), p, k);
+            if (lp_polynomial_is_zero(ck.get())) continue;
+            if (lp_polynomial_sgn(ck.get(), lp_assignment_.get()) != 0) {
+                return false; // True degree in M is >= 2; fall back to CAD projection.
+            }
+            if (!lp_polynomial_is_constant(ck.get())) {
+                zero_assumps.push_back(std::move(ck));
+            }
+        }
+        out_a.reset(lp_polynomial_new(lp_ctx_.get()));
+        out_b.reset(lp_polynomial_new(lp_ctx_.get()));
+        lp_polynomial_get_coefficient(out_a.get(), p, 1);
+        lp_polynomial_get_coefficient(out_b.get(), p, 0);
+        if (lp_polynomial_is_zero(out_a.get())) return false;
+        return lp_polynomial_sgn(out_a.get(), lp_assignment_.get()) != 0;
+    };
+
+    LpPolyPtr a0, b0, a1, b1;
+    if (!decompose_linear(p0, a0, b0) || !decompose_linear(p1, a1, b1)) {
+        return false;
+    }
+
+    auto flip_sgn = [](lp_sign_condition_t s) noexcept -> lp_sign_condition_t {
+        switch (s) {
+            case LP_SGN_LT_0: return LP_SGN_GT_0;
+            case LP_SGN_LE_0: return LP_SGN_GE_0;
+            case LP_SGN_GT_0: return LP_SGN_LT_0;
+            case LP_SGN_GE_0: return LP_SGN_LE_0;
+            default: return s;
+        }
+    };
+    auto neg_poly = [&](LpPolyPtr& poly) {
+        LpPolyPtr tmp(lp_polynomial_new(lp_ctx_.get()));
+        lp_polynomial_neg(tmp.get(), poly.get());
+        poly = std::move(tmp);
+    };
+
+    // Normalize both constraints so a0(M) > 0 and a1(M) > 0.
+    if (lp_polynomial_sgn(a0.get(), lp_assignment_.get()) < 0) {
+        neg_poly(a0);
+        neg_poly(b0);
+        s0 = flip_sgn(s0);
+    }
+    if (lp_polynomial_sgn(a1.get(), lp_assignment_.get()) < 0) {
+        neg_poly(a1);
+        neg_poly(b1);
+        s1 = flip_sgn(s1);
+    }
+
+    auto is_lower = [](lp_sign_condition_t s) noexcept {
+        return s == LP_SGN_GT_0 || s == LP_SGN_GE_0 || s == LP_SGN_EQ_0;
+    };
+    auto is_upper = [](lp_sign_condition_t s) noexcept {
+        return s == LP_SGN_LT_0 || s == LP_SGN_LE_0 || s == LP_SGN_EQ_0;
+    };
+
+    const lp_polynomial_t* A0 = a0.get();
+    const lp_polynomial_t* B0 = b0.get();
+    const lp_polynomial_t* A1 = a1.get();
+    const lp_polynomial_t* B1 = b1.get();
+    lp_sign_condition_t S0 = s0;
+    lp_sign_condition_t S1 = s1;
+
+    bool need_a0_gt0 = false;
+    bool need_a1_gt0 = false;
+    bool need_a0_ne0 = false;
+    lp_sign_condition_t R_sgn = LP_SGN_EQ_0;
+
+    if (S0 == LP_SGN_EQ_0 && S1 == LP_SGN_EQ_0) {
+        R_sgn = LP_SGN_EQ_0;
+    } else if (S0 == LP_SGN_EQ_0 && S1 == LP_SGN_NE_0) {
+        need_a0_ne0 = true;
+        R_sgn = LP_SGN_NE_0;
+    } else if (S0 == LP_SGN_NE_0 && S1 == LP_SGN_EQ_0) {
+        std::swap(A0, A1);
+        std::swap(B0, B1);
+        std::swap(S0, S1);
+        need_a0_ne0 = true;
+        R_sgn = LP_SGN_NE_0;
+    } else if (is_lower(S0) && is_upper(S1)) {
+        const bool strict = (S0 == LP_SGN_GT_0 || S1 == LP_SGN_LT_0);
+        R_sgn = strict ? LP_SGN_GT_0 : LP_SGN_GE_0;
+        need_a0_gt0 = (S1 != LP_SGN_EQ_0);
+        need_a1_gt0 = (S0 != LP_SGN_EQ_0);
+    } else if (is_upper(S0) && is_lower(S1)) {
+        std::swap(A0, A1);
+        std::swap(B0, B1);
+        std::swap(S0, S1);
+        const bool strict = (S0 == LP_SGN_GT_0 || S1 == LP_SGN_LT_0);
+        R_sgn = strict ? LP_SGN_GT_0 : LP_SGN_GE_0;
+        need_a0_gt0 = (S1 != LP_SGN_EQ_0);
+        need_a1_gt0 = (S0 != LP_SGN_EQ_0);
+    } else {
+        return false;
+    }
+
+    // Resolvent R = A1 * B0 - A0 * B1 (free of x_lp).
+    LpPolyPtr t1(lp_polynomial_new(lp_ctx_.get()));
+    LpPolyPtr t2(lp_polynomial_new(lp_ctx_.get()));
+    LpPolyPtr R(lp_polynomial_new(lp_ctx_.get()));
+    lp_polynomial_mul(t1.get(), A1, B0);
+    lp_polynomial_mul(t2.get(), A0, B1);
+    lp_polynomial_sub(R.get(), t1.get(), t2.get());
+
+    // Soundness guard: implied resolvent `(R R_sgn 0)` must evaluate to FALSE under M.
+    const int r_sgn = lp_polynomial_sgn(R.get(), lp_assignment_.get());
+    const bool r_holds = (R_sgn == LP_SGN_EQ_0) ? (r_sgn == 0)
+                       : (R_sgn == LP_SGN_NE_0) ? (r_sgn != 0)
+                       : (R_sgn == LP_SGN_GT_0) ? (r_sgn > 0)
+                       : (R_sgn == LP_SGN_GE_0) ? (r_sgn >= 0)
+                       : (R_sgn == LP_SGN_LT_0) ? (r_sgn < 0)
+                                                : (r_sgn <= 0);
+    if (r_holds) return false;
+
+    McsatTermTable& terms = ctx_->terms();
+
+    for (const auto& ck : zero_assumps) {
+        TermId lit = terms.mk_poly_eq0(lp_to_canonical_poly(ck.get()));
+        if (lit != kTrueTerm && lit != kNullTerm) {
+            out_conflict.push_back(lit);
+        }
+    }
+    if (need_a0_ne0 && !lp_polynomial_is_constant(A0)) {
+        TermId lit = negate_term(terms.mk_poly_eq0(lp_to_canonical_poly(A0)));
+        if (lit != kTrueTerm && lit != kNullTerm) out_conflict.push_back(lit);
+    }
+    if (need_a0_gt0 && !lp_polynomial_is_constant(A0)) {
+        TermId lit = terms.mk_poly_gt0(lp_to_canonical_poly(A0));
+        if (lit != kTrueTerm && lit != kNullTerm) out_conflict.push_back(lit);
+    }
+    if (need_a1_gt0 && !lp_polynomial_is_constant(A1)) {
+        TermId lit = terms.mk_poly_gt0(lp_to_canonical_poly(A1));
+        if (lit != kTrueTerm && lit != kNullTerm) out_conflict.push_back(lit);
+    }
+
+    if (!lp_polynomial_is_constant(R.get())) {
+        CanonicalPoly rcp = lp_to_canonical_poly(R.get());
+        TermId neg_r = kNullTerm;
+        switch (R_sgn) {
+            case LP_SGN_EQ_0: neg_r = negate_term(terms.mk_poly_eq0(std::move(rcp))); break;
+            case LP_SGN_NE_0: neg_r = terms.mk_poly_eq0(std::move(rcp)); break;
+            case LP_SGN_GT_0: neg_r = terms.mk_poly_le0(std::move(rcp)); break;
+            case LP_SGN_GE_0: neg_r = terms.mk_poly_lt0(std::move(rcp)); break;
+            case LP_SGN_LT_0: neg_r = terms.mk_poly_ge0(std::move(rcp)); break;
+            case LP_SGN_LE_0: neg_r = terms.mk_poly_gt0(std::move(rcp)); break;
+        }
+        if (neg_r != kTrueTerm && neg_r != kNullTerm) {
+            out_conflict.push_back(neg_r);
+        }
+    }
+
+    for (int32_t r : {r0, r1}) {
+        if (r < 0) continue;
+        const VariableId c_var = static_cast<VariableId>(r);
+        TermId lit = ctx_->var_db().get_term(c_var);
+        if (!trail.get_bool_value(c_var)) {
+            lit = negate_term(lit);
+        }
+        out_conflict.push_back(lit);
+    }
+
+    ++stat_fm_resolutions_;
+    return true;
+}
+
 void NaPlugin::explain_conflict_core(VariableId conflict_var,
                                      const std::vector<int32_t>& core,
                                      const std::vector<int32_t>& lemma_reasons,
                                      std::vector<TermId>& out_conflict) {
+    // Fast path: 2-constraint Fourier-Motzkin resolution avoids full CAD/PSC projection & root atoms.
+    if (core.size() == 2 && lemma_reasons.empty() &&
+        try_explain_fm(conflict_var, core[0], core[1], out_conflict)) {
+        return;
+    }
+
     ProjectionMap proj(ctx_->terms(), lp_ctx_.get(), lp_var_order_.get(), lp_assignment_.get(),
                        lp_var_to_term_, ctx_->options().na_mgcd, ctx_->options().na_nlsat, true);
 
@@ -2469,6 +2689,50 @@ void NaPlugin::event_notify(PluginEvent ev) {
     if (ev == PluginEvent::SOLVER_RESTART) {
         ++restarts_;
         ++restarts_since_l2o_;
+    }
+}
+
+void NaPlugin::gc_mark(GcInfo& gc) {
+    feasible_set_db_.for_each_active_reason([&](VariableId x, int32_t r) {
+        gc.mark(x);
+        if (r >= 0) gc.mark(static_cast<VariableId>(r));
+    });
+    for (VariableId cv : arith_const_vars_) {
+        gc.mark(cv);
+    }
+    if (global_bound_term_ != kNullTerm) {
+        gc.mark_term_vars(global_bound_term_, ctx_->terms(), ctx_->var_db());
+    }
+}
+
+void NaPlugin::gc_sweep(const GcInfo& gc) {
+    bool any_removed = false;
+    for (uint32_t vi = 0; vi < gc.num_vars(); ++vi) {
+        const VariableId v = static_cast<VariableId>(vi);
+        if (gc.is_marked(v)) continue;
+        if (vi < constraints_.size() && constraints_[vi].poly != nullptr) {
+            constraints_[vi].poly.reset();
+            constraints_[vi].is_root = false;
+            constraints_[vi].root_var = lp_variable_null;
+            constraints_[vi].root_index = 0;
+            any_removed = true;
+        }
+        if (wlm_.has_constraint(v)) {
+            wlm_.remove_constraint(v);
+            any_removed = true;
+        }
+        unit_info_.erase(v);
+        if (vi < eval_cache_.size()) eval_cache_[vi] = EvalCacheEntry{};
+        if (vi < fs_cache_[0].size()) fs_cache_[0][vi] = FeasibleCacheEntry{};
+        if (vi < fs_cache_[1].size()) fs_cache_[1][vi] = FeasibleCacheEntry{};
+    }
+    if (any_removed) {
+        size_t keep = 0;
+        for (VariableId cv : all_constraint_vars_) {
+            if (gc.is_marked(cv)) all_constraint_vars_[keep++] = cv;
+        }
+        all_constraint_vars_.resize(keep);
+        wlm_.scrub_deleted_watches();
     }
 }
 

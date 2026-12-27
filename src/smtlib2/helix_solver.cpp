@@ -1084,7 +1084,8 @@ LBool HelixSolver::assert_term(Term* term) {
     chc_model_active_ = false;
     last_was_chc_query_ = false;
     last_result_ = LBool::UNKNOWN;
-    if (theory_.logic().name() == "QF_FF") {
+    if (theory_.logic().is_finite_field() && !theory_.logic().is_quantified() &&
+        theory_.logic().name() != "ALL" && theory_.logic().name() != "QF_ALL") {
         return LBool::UNKNOWN;
     }
     if (can_use_chc()) {
@@ -1492,43 +1493,6 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         replay_bv_deferred_to_clausifier();
     }
 
-    // QF_FF frontend syntax is retained, but the QF_FF backend has been removed.
-    // Return unknown instead of falling through to DPLLEngine (which would treat ff.* as UF).
-    if (theory_.logic().name() == "QF_FF") {
-        last_result_ = LBool::UNKNOWN;
-        reason_unknown_ = ReasonUnknown::INCOMPLETE;
-        return LBool::UNKNOWN;
-    }
-    {
-        bool saw_ff = false;
-        std::unordered_set<const Term*> vis_ff;
-        std::vector<const Term*> stk_ff(assertions_.begin(), assertions_.end());
-        if (has_assumptions) stk_ff.insert(stk_ff.end(), assumptions.begin(), assumptions.end());
-        while (!stk_ff.empty() && !saw_ff) {
-            const Term* t = stk_ff.back();
-            stk_ff.pop_back();
-            if (!t || !vis_ff.insert(t).second) continue;
-            if (t->sort()->real_sort()->is_finite_field_sort()) { saw_ff = true; break; }
-            if (t->is_annotated()) stk_ff.push_back(t->as_annot()->subterm());
-            else if (t->is_let()) {
-                for (Term* v : t->as_let()->values()) stk_ff.push_back(v);
-                stk_ff.push_back(t->as_let()->subterm());
-            } else if (t->is_quantified()) {
-                for (TermVariable* tv : t->as_quant()->variables()) {
-                    if (tv->sort()->real_sort()->is_finite_field_sort()) { saw_ff = true; break; }
-                }
-                stk_ff.push_back(t->as_quant()->subformula());
-            } else if (t->is_application()) {
-                for (Term* p : t->as_app()->parameters()) stk_ff.push_back(p);
-            }
-        }
-        if (saw_ff) {
-            last_result_ = LBool::UNKNOWN;
-            reason_unknown_ = ReasonUnknown::INCOMPLETE;
-            return LBool::UNKNOWN;
-        }
-    }
-
     // Fast path: incremental Floyd-Warshall for pure QF_IDL / QF_RDL
     // (supports push/pop, check-sat-assuming, and unsat assumptions; falls back on proofs/cores/interpolants/on_clause).
     if (options_.diff_logic_fast() && dl_solver_ && dl::DiffLogicSolver::can_handle(theory_) &&
@@ -1819,6 +1783,44 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         mcsat_bridge_->reset();
     }
 #endif
+
+    // Finite fields require the MCSAT FF plugin; return unknown instead of falling through
+    // to DPLLEngine (which would treat ff.* as uninterpreted functions).
+    if (theory_.logic().is_finite_field() && !theory_.logic().is_quantified() &&
+        theory_.logic().name() != "ALL" && theory_.logic().name() != "QF_ALL") {
+        last_result_ = LBool::UNKNOWN;
+        reason_unknown_ = ReasonUnknown::INCOMPLETE;
+        return LBool::UNKNOWN;
+    }
+    {
+        bool saw_ff = false;
+        std::unordered_set<const Term*> vis_ff;
+        std::vector<const Term*> stk_ff(assertions_.begin(), assertions_.end());
+        if (has_assumptions) stk_ff.insert(stk_ff.end(), assumptions.begin(), assumptions.end());
+        while (!stk_ff.empty() && !saw_ff) {
+            const Term* t = stk_ff.back();
+            stk_ff.pop_back();
+            if (!t || !vis_ff.insert(t).second) continue;
+            if (t->sort()->real_sort()->is_finite_field_sort()) { saw_ff = true; break; }
+            if (t->is_annotated()) stk_ff.push_back(t->as_annot()->subterm());
+            else if (t->is_let()) {
+                for (Term* v : t->as_let()->values()) stk_ff.push_back(v);
+                stk_ff.push_back(t->as_let()->subterm());
+            } else if (t->is_quantified()) {
+                for (TermVariable* tv : t->as_quant()->variables()) {
+                    if (tv->sort()->real_sort()->is_finite_field_sort()) { saw_ff = true; break; }
+                }
+                stk_ff.push_back(t->as_quant()->subformula());
+            } else if (t->is_application()) {
+                for (Term* p : t->as_app()->parameters()) stk_ff.push_back(p);
+            }
+        }
+        if (saw_ff) {
+            last_result_ = LBool::UNKNOWN;
+            reason_unknown_ = ReasonUnknown::INCOMPLETE;
+            return LBool::UNKNOWN;
+        }
+    }
 
     // SAT-only fast path: bounded QF_NIA -> QF_BV under-approximation with exact BigInt verification.
     if (!nia_bv_attempted && nia_bv_solver_ &&
@@ -2642,6 +2644,9 @@ std::vector<ModelBuilder::FuncInterpData> HelixSolver::get_model_func_interps() 
     if (chc_model_active_) return {};
     if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
     if (bv_model_active_) return from_bv(bv_theory_.get());
+#ifdef HELIX_HAS_LIBPOLY
+    if (mcsat_model_active_ && mcsat_bridge_) return mcsat_bridge_->get_model_func_interps();
+#endif
     if (ef_model_active_ || qsat_model_active_ || mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
     ensure_model_built();
     return model_->get_func_interps();
@@ -2696,6 +2701,9 @@ std::vector<std::pair<Sort*, std::vector<Term*>>> HelixSolver::get_model_sort_un
     if (chc_model_active_) return {};
     if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
     if (bv_model_active_) return from_bv(bv_theory_.get());
+#ifdef HELIX_HAS_LIBPOLY
+    if (mcsat_model_active_ && mcsat_bridge_) return mcsat_bridge_->get_model_sort_universes();
+#endif
     if (ef_model_active_ || qsat_model_active_ || mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
     ensure_model_built();
     return model_->get_sort_universes();
@@ -2707,6 +2715,9 @@ std::vector<ModelBuilder::DivZeroEntry> HelixSolver::get_model_div_zero_interps(
     if (opt_model_active_ && opt_ctx_) {
         return opt_ctx_->get_model().div_zero_interps;
     }
+#ifdef HELIX_HAS_LIBPOLY
+    if (mcsat_model_active_ && mcsat_bridge_) return mcsat_bridge_->get_model_div_zero_interps();
+#endif
     if (bv_quant_model_active_ || bv_model_active_ || ef_model_active_ || qsat_model_active_ ||
         mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_) return {};
     ensure_model_built();

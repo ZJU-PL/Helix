@@ -1,6 +1,7 @@
 #include "test_helpers.hpp"
 
 #ifdef HELIX_HAS_LIBPOLY
+#include "mcsat/ff_poly.hpp"
 #include "mcsat/l2o.hpp"
 #include "mcsat/mcsat_solver.hpp"
 #endif
@@ -2212,6 +2213,345 @@ static void test_mcsat_l2o() {
     std::cout << "[PASS] test_mcsat_l2o\n";
     ++g_passed;
 }
+
+static void test_mcsat_fm_resolution_fast_path() {
+    // 1. 2-constraint linear/nonlinear real conflict that triggers LibPoly FM fast path.
+    {
+        McsatSolver solver;
+        auto& t = solver.terms();
+        TermId x = t.mk_arith_var("x", false);
+        TermId y = t.mk_arith_var("y", false);
+        RationalPoly xp = RationalPoly::from_var(x);
+        RationalPoly yp = RationalPoly::from_var(y);
+        RationalPoly x2 = RationalPoly::mul(xp, xp);
+        // (y > x^2 + 1) /\ (y < x^2) -> linear in y, nonlinear in x: UNSAT via FM!
+        TermId c1 = t.mk_rpoly_gt(yp, RationalPoly::add(x2, RationalPoly::from_bigint(BigInt(1))));
+        TermId c2 = t.mk_rpoly_lt(yp, x2);
+        solver.assert_formulas({c1, c2});
+        CHECK(solver.solve() == McsatStatus::UNSAT);
+        CHECK(solver.num_fm_resolutions() >= 1);
+    }
+
+    // 2. Linear-in-top-variable nonlinear coefficient: (x^2 + 1)*y >= 2*x /\ (x^2 + 1)*y <= 2*x - 1 -> UNSAT via FM.
+    {
+        McsatSolver solver;
+        auto& t = solver.terms();
+        TermId x = t.mk_arith_var("x", false);
+        TermId y = t.mk_arith_var("y", false);
+        RationalPoly xp = RationalPoly::from_var(x);
+        RationalPoly yp = RationalPoly::from_var(y);
+        RationalPoly coeff = RationalPoly::add(RationalPoly::mul(xp, xp), RationalPoly::from_bigint(BigInt(1)));
+        RationalPoly lhs = RationalPoly::mul(coeff, yp);
+        RationalPoly two_x = RationalPoly::mul(RationalPoly::from_bigint(BigInt(2)), xp);
+        solver.assert_formulas({
+            t.mk_rpoly_ge(lhs, two_x),
+            t.mk_rpoly_le(lhs, RationalPoly::sub(two_x, RationalPoly::from_bigint(BigInt(1)))),
+        });
+        CHECK(solver.solve() == McsatStatus::UNSAT);
+        CHECK(solver.num_fm_resolutions() >= 1);
+    }
+
+    // 3. SAT system with FM conflicts during search (verify soundness & exact model!).
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NRA)
+        (declare-const x Real) (declare-const y Real) (declare-const z Real)
+        (assert (or (and (> y (+ (* x x) 2.0)) (< y (+ (* x x) 1.0)))
+                    (and (= y (+ (* x x) 1.0)) (= z (+ y x)) (> x 1.0))))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+
+    std::cout << "[PASS] test_mcsat_fm_resolution_fast_path\n";
+    ++g_passed;
+}
+
+static void test_mcsat_gc_mark_sweep() {
+    // 1. Create scoped nonlinear conflicts generating internal ROOT_ATOM / polynomial vars,
+    //    pop scope so those clauses become dead, run GC, verify reclamation and subsequent soundness!
+    {
+        McsatSolver solver;
+        auto& t = solver.terms();
+        TermId x = t.mk_arith_var("x", false);
+        TermId y = t.mk_arith_var("y", false);
+        RationalPoly xp = RationalPoly::from_var(x);
+        RationalPoly yp = RationalPoly::from_var(y);
+        RationalPoly x2 = RationalPoly::mul(xp, xp);
+        RationalPoly y2 = RationalPoly::mul(yp, yp);
+
+        // Outer scope: x^2 + y^2 <= 4
+        solver.assert_formula(t.mk_rpoly_le(RationalPoly::add(x2, y2), RationalPoly::from_bigint(BigInt(4))));
+        CHECK(solver.solve() == McsatStatus::SAT);
+
+        // Push inner scope with CAD-heavy nonlinear conflict to allocate internal ROOT_ATOM / PSC vars.
+        solver.push();
+        solver.assert_formulas({
+            t.mk_rpoly_gt(RationalPoly::add(x2, y2), RationalPoly::from_bigint(BigInt(1))),
+            t.mk_rpoly_ge(RationalPoly::add(xp, yp), RationalPoly::from_bigint(BigInt(3))),
+        });
+        CHECK(solver.solve() == McsatStatus::UNSAT);
+        solver.pop(1);
+
+        const uint32_t before_gc = solver.live_var_count();
+        const uint32_t reclaimed = solver.force_gc_for_testing();
+        CHECK(solver.num_gc_runs() >= 1);
+        CHECK(reclaimed > 0);
+        CHECK(solver.num_gc_vars_reclaimed() >= reclaimed);
+        CHECK(solver.live_var_count() == before_gc - reclaimed);
+
+        // Reuse recycled VariableId slots cleanly in a second push/solve/pop cycle!
+        solver.push();
+        solver.assert_formulas({
+            t.mk_rpoly_eq(x2, RationalPoly::from_bigint(BigInt(2))),
+            t.mk_rpoly_gt(xp, RationalPoly::zero()),
+            t.mk_rpoly_eq(y2, RationalPoly::from_bigint(BigInt(2))),
+            t.mk_rpoly_lt(yp, RationalPoly::zero()),
+        });
+        CHECK(solver.solve() == McsatStatus::SAT);
+        McsatValue vx, vy;
+        CHECK(solver.get_value(x, vx) && solver.get_value(y, vy));
+        CHECK(vx.is_lp() && vy.is_lp());
+        solver.pop(1);
+
+        // Another GC pass after second pop.
+        CHECK(solver.force_gc_for_testing() > 0);
+        CHECK(solver.solve() == McsatStatus::SAT);
+    }
+
+    std::cout << "[PASS] test_mcsat_gc_mark_sweep\n";
+    ++g_passed;
+}
+
+static void test_mcsat_equality_sensitivity() {
+    // 1. Pure select/store chain WITHOUT any array equality -> SAT and EXT is skipped!
+    {
+        McsatSolver solver;
+        auto& t = solver.terms();
+        McsatSortId arr_sort = t.mk_array_sort(kIntSort, kIntSort);
+        TermId a = t.mk_uninterp_var("a", arr_sort);
+        TermId i = t.mk_arith_var("i", true);
+        TermId j = t.mk_arith_var("j", true);
+        TermId s1 = t.mk_store(a, i, t.mk_arith_const(Rational::value_of(10), true));
+        TermId s2 = t.mk_store(s1, j, t.mk_arith_const(Rational::value_of(20), true));
+        TermId rd = t.mk_select(s2, i);
+
+        // i != j /\ select(store(store(a, i, 10), j, 20), i) == 10
+        solver.assert_formulas({
+            negate_term(t.mk_any_eq(i, j)),
+            t.mk_any_eq(rd, t.mk_arith_const(Rational::value_of(10), true)),
+        });
+        CHECK(solver.solve() == McsatStatus::SAT);
+        CHECK(solver.num_ext_skipped() >= 1);
+
+        // 2. Now pass an ASSUMPTION asserting array disequality `a != store(a, i, select(a, i))`!
+        //    EqualitySensitivity must activate for the assumption and WeakEqGraph must catch EXT -> UNSAT!
+        TermId sel_ai = t.mk_select(a, i);
+        TermId noop_store = t.mk_store(a, i, sel_ai);
+        TermId ext_assump = negate_term(t.mk_term_eq(a, noop_store));
+        CHECK(solver.solve_with_assumptions({ext_assump}) == McsatStatus::UNSAT);
+        CHECK(solver.unsat_assumption_indices().size() == 1);
+
+        // After assumption scope ends, solver is SAT again!
+        CHECK(solver.solve() == McsatStatus::SAT);
+    }
+
+    // 3. Array passed as UF argument -> array sort IS equality-sensitive via congruence -> UNSAT!
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_AUFLIA)
+        (declare-fun f ((Array Int Int)) Int)
+        (declare-const a (Array Int Int))
+        (declare-const i Int)
+        (assert (not (= (f a) (f (store a i (select a i))))))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+
+    // 4. TERM_ITE over array sort marks array sort equality-sensitive -> sound UNSAT on const-array contradiction!
+    CHECK(trim(run_smt2(R"(
+        (set-logic ALL)
+        (declare-const c Bool)
+        (declare-const i Int)
+        (declare-const x Int)
+        (define-fun a1 () (Array Int Int) (store ((as const (Array Int Int)) 0) i 1))
+        (define-fun a2 () (Array Int Int) ((as const (Array Int Int)) 1))
+        (assert (= (ite c a1 a2) a1))
+        (assert (= (ite c a1 a2) a2))
+        (check-sat)
+    )", {{":mcsat", "on"}})) == "unsat");
+
+    std::cout << "[PASS] test_mcsat_equality_sensitivity\n";
+    ++g_passed;
+}
+
+static void test_mcsat_finite_fields() {
+    // 1. Direct FfUPoly::find_roots tests (small prime + 254-bit BN254 prime).
+    {
+        uint64_t rng = 42;
+        std::vector<BigInt> roots;
+
+        // x^2 + 1 = 0 in F_5 has roots {2, 3}; in F_7 has NO roots!
+        FfUPoly p1;
+        p1.coeffs = {BigInt(1), BigInt(0), BigInt(1)};
+        FfUPoly::find_roots(p1, BigInt(5), roots, rng);
+        CHECK(roots.size() == 2 && roots[0] == BigInt(2) && roots[1] == BigInt(3));
+        FfUPoly::find_roots(p1, BigInt(7), roots, rng);
+        CHECK(roots.empty());
+
+        // 254-bit BN254 scalar field prime: (x - r1)(x - r2)(x - r3) = 0
+        const BigInt bn254("21888242871839275222246405745257275088548364400416034343698204186575808495617");
+        const BigInt r1("123456789012345678901234567890");
+        const BigInt r2("987654321098765432109876543210");
+        const BigInt r3 = bn254 - BigInt(7);
+        FfUPoly f1 = FfUPoly::linear(BigInt(1), ff_neg(r1, bn254), bn254);
+        FfUPoly f2 = FfUPoly::linear(BigInt(1), ff_neg(r2, bn254), bn254);
+        FfUPoly f3 = FfUPoly::linear(BigInt(1), ff_neg(r3, bn254), bn254);
+        FfUPoly prod = FfUPoly::mul(FfUPoly::mul(f1, f2, bn254), f3, bn254);
+        FfUPoly::find_roots(prod, bn254, roots, rng);
+        CHECK(roots.size() == 3);
+        CHECK(roots[0] == r1 && roots[1] == r2 && roots[2] == r3);
+    }
+
+    // 2. SMT-LIB QF_FF: all 3 literal syntaxes (#fKmP, (_ ffK p), (as ffK (_ FiniteField p))),
+    //    all operators (ff.add, ff.sub, ff.neg, ff.mul, ff.bitsum, ite, distinct), quadratic residue/non-residue.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_FF)
+        (define-sort F () (_ FiniteField 5))
+        (declare-const x F)
+        (assert (= (ff.add (ff.mul x x) #f1m5) (_ ff0 5)))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "sat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_FF)
+        (define-sort F () (_ FiniteField 7))
+        (declare-const x F)
+        (assert (= (ff.add (ff.mul x x) (as ff1 (_ FiniteField 7))) (as ff0 (_ FiniteField 7))))
+        (check-sat)
+    )")) == "unsat");
+
+    // 3. Algebraic multivariate conflicts:
+    //    (a) a*x = 1 /\ a = 0 -> UNSAT (zero leading coefficient reduction)
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_FF)
+        (define-sort F () (_ FiniteField 11))
+        (declare-const a F) (declare-const x F)
+        (assert (= (ff.mul a x) #f1m11))
+        (assert (= a #f0m11))
+        (check-sat)
+    )")) == "unsat");
+
+    //    (b) Multiplicity-2 root with disequality: (x - y)^2 = 0 /\ x != y -> UNSAT!
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_FF)
+        (define-sort F () (_ FiniteField 13))
+        (declare-const x F) (declare-const y F)
+        (assert (= (ff.mul (ff.sub x y) (ff.sub x y)) #f0m13))
+        (assert (distinct x y))
+        (check-sat)
+    )")) == "unsat");
+
+    //    (c) Coupled nonlinear system over F_17: x + y = 5, x*y = 6 -> SAT ({2, 3}),
+    //        and x + y = 1, x*y = 1 in F_5 -> x^2 - x + 1 = 0 has discriminant -3 = 2 (non-residue mod 5) -> UNSAT!
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_FF)
+        (define-sort F () (_ FiniteField 17))
+        (declare-const x F) (declare-const y F)
+        (assert (= (ff.add x y) #f5m17))
+        (assert (= (ff.mul x y) #f6m17))
+        (assert (distinct x #f2m17))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "sat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_FF)
+        (define-sort F () (_ FiniteField 5))
+        (declare-const x F) (declare-const y F)
+        (assert (= (ff.add x y) #f1m5))
+        (assert (= (ff.mul x y) #f1m5))
+        (check-sat)
+    )")) == "unsat");
+
+    // 4. Small-field pigeonhole in F_2 and F_3.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_FF)
+        (define-sort F2 () (_ FiniteField 2))
+        (declare-const a F2) (declare-const b F2) (declare-const c F2)
+        (assert (distinct a b c))
+        (check-sat)
+    )")) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_FF)
+        (define-sort F2 () (_ FiniteField 2))
+        (declare-const a F2) (declare-const b F2)
+        (assert (distinct a b))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "sat");
+
+    // 5. 254-bit BN254 R1CS bit-decomposition circuit with ff.bitsum + model check!
+    {
+        std::string out = run_smt2(R"(
+            (set-logic QF_FF)
+            (set-option :produce-models true)
+            (define-sort F () (_ FiniteField 21888242871839275222246405745257275088548364400416034343698204186575808495617))
+            (declare-const b0 F) (declare-const b1 F) (declare-const b2 F) (declare-const b3 F)
+            (declare-const x F)
+            (assert (= (ff.mul b0 (ff.sub b0 (as ff1 F))) (as ff0 F)))
+            (assert (= (ff.mul b1 (ff.sub b1 (as ff1 F))) (as ff0 F)))
+            (assert (= (ff.mul b2 (ff.sub b2 (as ff1 F))) (as ff0 F)))
+            (assert (= (ff.mul b3 (ff.sub b3 (as ff1 F))) (as ff0 F)))
+            (assert (= x (ff.bitsum b0 b1 b2 b3)))
+            (assert (= x (as ff13 F)))
+            (check-sat)
+            (get-model)
+        )", {{":model-check-mode", "true"}});
+        CHECK(out.find("sat\n") == 0);
+        CHECK(out.find("define-fun b0") != std::string::npos);
+        CHECK(out.find("define-fun x") != std::string::npos);
+    }
+
+    // 6. Multiple distinct prime fields (F_5 and F_7) + ITE + incremental push/pop + assumptions!
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_FF)
+        (define-sort F5 () (_ FiniteField 5))
+        (define-sort F7 () (_ FiniteField 7))
+        (declare-const a F5) (declare-const b F7)
+        (declare-const flag Bool)
+        (assert (= a (ite flag #f2m5 #f3m5)))
+        (assert (= (ff.mul a a) #f4m5))
+        (assert (= (ff.add b (ff.neg #f2m7)) #f3m7))
+        (push 1)
+        (assert (= b #f0m7))
+        (check-sat)
+        (pop 1)
+        (check-sat-assuming (flag))
+        (check-sat-assuming ((not flag)))
+    )", {{":model-check-mode", "true"}})) == "unsat\nsat\nsat");
+
+    // 7. Combined ALL: UF + Arrays over Finite Fields!
+    CHECK(trim(run_smt2(R"(
+        (set-logic ALL)
+        (define-sort F7 () (_ FiniteField 7))
+        (declare-fun f (F7) F7)
+        (declare-const arr (Array F7 F7))
+        (declare-const x F7) (declare-const y F7)
+        (assert (= (ff.mul x #f3m7) #f1m7))
+        (assert (= y #f5m7))
+        (assert (not (= (select (store arr x (f y)) y) (f x))))
+        (check-sat)
+    )")) == "unsat");
+
+    CHECK(trim(run_smt2(R"(
+        (set-logic ALL)
+        (define-sort F7 () (_ FiniteField 7))
+        (declare-fun f (F7) F7)
+        (declare-const arr (Array F7 F7))
+        (declare-const x F7)
+        (assert (= (ff.mul x #f3m7) #f1m7))
+        (assert (= (select (store arr x (f x)) #f5m7) #f4m7))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "sat");
+
+    std::cout << "[PASS] test_mcsat_finite_fields\n";
+    ++g_passed;
+}
 #endif // HELIX_HAS_LIBPOLY
 
 int run_mcsat_tests() {
@@ -2236,6 +2576,10 @@ int run_mcsat_tests() {
     test_mcsat_uf_weq_incremental();
     test_mcsat_na_bound();
     test_mcsat_l2o();
+    test_mcsat_fm_resolution_fast_path();
+    test_mcsat_gc_mark_sweep();
+    test_mcsat_equality_sensitivity();
+    test_mcsat_finite_fields();
     std::cout << "\nAll " << g_passed << " MCSAT unit tests passed!\n";
 #else
     std::cout << "[SKIP] MCSAT tests skipped (HELIX_HAS_LIBPOLY not defined)\n";

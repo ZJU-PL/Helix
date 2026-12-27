@@ -23,6 +23,20 @@ void Trail::on_new_variable(VariableId v) {
     ensure_var(v);
 }
 
+void Trail::reset_dead_var(VariableId v) {
+    if (v < 0 || static_cast<size_t>(v) >= level_.size()) return;
+    const size_t idx = static_cast<size_t>(v);
+    assert(level_[idx] < 0 && "cannot sweep variable currently assigned on trail");
+    model_[idx] = McsatValue{};
+    value_timestamp_[idx] = 0;
+    target_cache_[idx] = McsatValue{};
+    best_cache_[idx] = McsatValue{};
+    type_[idx] = AssignmentType::UNASSIGNED;
+    level_[idx] = -1;
+    index_[idx] = -1;
+    source_id_[idx] = kAssertionSourceId;
+}
+
 void Trail::clear() {
     elements_.clear();
     to_repropagate_.clear();

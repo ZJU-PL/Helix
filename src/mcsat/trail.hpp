@@ -16,6 +16,7 @@ public:
     explicit Trail(const VariableDB& var_db) : var_db_(var_db) {}
 
     void on_new_variable(VariableId v);
+    void reset_dead_var(VariableId v);
     void clear();
 
     uint32_t size() const noexcept { return static_cast<uint32_t>(elements_.size()); }

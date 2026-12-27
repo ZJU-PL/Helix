@@ -53,6 +53,7 @@ enum class VarType : uint8_t {
     REAL = 2,
     UNINTERP = 3,
     ARRAY = 4,
+    FF = 5,
 };
 
 using McsatSortId = uint32_t;

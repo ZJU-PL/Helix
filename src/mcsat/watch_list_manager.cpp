@@ -48,20 +48,59 @@ void ConstraintUnitInfo::demote(VariableId cstr_var, VariableId x) {
     }
 }
 
+void ConstraintUnitInfo::erase(VariableId cstr_var) noexcept {
+    if (cstr_var < 0) return;
+    const size_t idx = static_cast<size_t>(cstr_var);
+    if (idx < entries_.size()) {
+        entries_[idx] = Entry{};
+    }
+}
+
 void ConstraintUnitInfo::clear() {
     entries_.clear();
 }
 
 uint32_t WatchListManager::new_list(VariableId constraint, std::vector<VariableId> vars) {
     assert(constraint >= 0 && !vars.empty());
-    uint32_t ref = static_cast<uint32_t>(lists_.size());
-    lists_.push_back(VarList{constraint, std::move(vars)});
+    uint32_t ref = kNullListRef;
+    if (!free_list_refs_.empty()) {
+        ref = free_list_refs_.back();
+        free_list_refs_.pop_back();
+        lists_[ref] = VarList{constraint, std::move(vars)};
+    } else {
+        ref = static_cast<uint32_t>(lists_.size());
+        lists_.push_back(VarList{constraint, std::move(vars)});
+    }
     const size_t idx = static_cast<size_t>(constraint);
     if (idx >= constraint_to_list_.size()) {
         constraint_to_list_.resize(idx + 1, kNullListRef);
     }
     constraint_to_list_[idx] = ref;
     return ref;
+}
+
+void WatchListManager::remove_constraint(VariableId constraint) {
+    if (constraint < 0) return;
+    const size_t idx = static_cast<size_t>(constraint);
+    if (idx >= constraint_to_list_.size() || constraint_to_list_[idx] == kNullListRef) return;
+    const uint32_t ref = constraint_to_list_[idx];
+    constraint_to_list_[idx] = kNullListRef;
+    lists_[ref].constraint = kNullVar;
+    lists_[ref].vars.clear();
+    free_list_refs_.push_back(ref);
+}
+
+void WatchListManager::scrub_deleted_watches() {
+    for (auto& wlist : watches_) {
+        size_t out = 0;
+        for (size_t i = 0; i < wlist.size(); ++i) {
+            const uint32_t ref = wlist[i];
+            if (ref < lists_.size() && lists_[ref].constraint != kNullVar) {
+                wlist[out++] = ref;
+            }
+        }
+        wlist.resize(out);
+    }
 }
 
 void WatchListManager::add_watch(VariableId var, uint32_t list_ref) {
@@ -80,6 +119,7 @@ std::vector<uint32_t>& WatchListManager::watch_list(VariableId var) {
 
 void WatchListManager::clear() {
     lists_.clear();
+    free_list_refs_.clear();
     constraint_to_list_.clear();
     watches_.clear();
 }

@@ -30,7 +30,7 @@ foreach(_rel IN LISTS _helix_regress_files)
     endif()
 
     set(_test_extra_opts ${_helix_regress_extra_opts})
-    if(_dir STREQUAL "strings" OR _dir MATCHES "^strings/")
+    if(_dir STREQUAL "strings" OR _dir MATCHES "^strings/" OR _dir STREQUAL "ff" OR _dir MATCHES "^ff/")
         list(APPEND _test_extra_opts "--check-models")
     endif()
 

@@ -50,10 +50,13 @@ public:
 
     void push() override;
     void pop() override;
+    void gc_mark(GcInfo& gc) override;
+    void gc_sweep(const GcInfo& gc) override;
 
     uint64_t num_propagations() const noexcept { return stat_propagations_; }
     uint64_t num_conflicts() const noexcept { return stat_conflicts_; }
     uint64_t num_int_conflicts() const noexcept { return stat_int_conflicts_; }
+    uint64_t num_fm_resolutions() const noexcept { return stat_fm_resolutions_; }
 
     // Exposes LibPoly assignment & current feasible sets for external hints (e.g. L2O).
     const lp_assignment_t* lp_assignment() const noexcept { return lp_assignment_.get(); }
@@ -124,6 +127,10 @@ private:
     void explain_real_conflict(VariableId x, std::vector<TermId>& out_conflict);
     void explain_int_conflict(VariableId x, std::vector<TermId>& out_conflict);
     void explain_assumption_conflict(VariableId x, std::vector<TermId>& out_conflict);
+    bool try_explain_fm(VariableId conflict_var,
+                        int32_t r0,
+                        int32_t r1,
+                        std::vector<TermId>& out_conflict);
     void explain_conflict_core(VariableId conflict_var,
                                const std::vector<int32_t>& core,
                                const std::vector<int32_t>& lemma_reasons,
@@ -189,6 +196,7 @@ private:
     uint64_t stat_propagations_ = 0;
     uint64_t stat_conflicts_ = 0;
     uint64_t stat_int_conflicts_ = 0;
+    uint64_t stat_fm_resolutions_ = 0;
     uint64_t restarts_ = 0;
     uint64_t restarts_since_l2o_ = 0;
     uint64_t rng_state_ = 0x9e3779b97f4a7c15ULL;

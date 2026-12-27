@@ -33,6 +33,9 @@ enum class TermKind : uint8_t {
     POLY_EQ0,       // p == 0 (canonical primitive positive leading coeff)
     POLY_GE0,       // p >= 0 (canonical primitive)
     ROOT_ATOM,      // x R root(k, p) (internal)
+    FF_VAR,         // Finite-field variable of sort (_ FiniteField p)
+    FF_CONST,       // Finite-field constant in [0, p - 1]
+    FF_POLY_EQ0,    // p == 0 (mod p, monic; sort_id = kBoolSort, ff_sort_id identifies F_p)
 };
 
 struct McsatSortInfo {
@@ -40,6 +43,7 @@ struct McsatSortInfo {
     std::string name;
     McsatSortId idx_sort = kNullSort;  // ARRAY only
     McsatSortId elem_sort = kNullSort; // ARRAY only
+    BigInt ff_order;                   // FF only (prime modulus p)
 };
 
 struct FuncSymbolInfo {
@@ -52,6 +56,7 @@ struct TermNode {
     TermKind kind = TermKind::BOOL_CONST;
     VarType type = VarType::BOOL;
     McsatSortId sort_id = kBoolSort;
+    McsatSortId ff_sort_id = kNullSort; // FF_POLY_EQ0: underlying finite-field sort F_p
     bool is_internal = false;
 
     std::string name;               // BOOL_VAR / ARITH_VAR / UNINTERP_VAR
@@ -90,6 +95,7 @@ public:
     }
     bool is_uninterp(TermId t) const noexcept { return nodes_[term_index(t)].type == VarType::UNINTERP; }
     bool is_array(TermId t) const noexcept { return nodes_[term_index(t)].type == VarType::ARRAY; }
+    bool is_ff(TermId t) const noexcept { return nodes_[term_index(t)].type == VarType::FF; }
     bool is_uf_sort(TermId t) const noexcept {
         const VarType vt = nodes_[term_index(t)].type;
         return vt == VarType::UNINTERP || vt == VarType::ARRAY;
@@ -100,6 +106,7 @@ public:
     // Sorts & uninterpreted function symbols
     McsatSortId mk_uninterp_sort(std::string_view name);
     McsatSortId mk_array_sort(McsatSortId idx_sort, McsatSortId elem_sort);
+    McsatSortId mk_ff_sort(const BigInt& order);
     const McsatSortInfo& sort_info(McsatSortId sid) const noexcept { return sorts_[sid]; }
     uint32_t num_sorts() const noexcept { return static_cast<uint32_t>(sorts_.size()); }
 
@@ -112,6 +119,12 @@ public:
     TermId mk_arith_var(std::string_view name, bool is_int);
     TermId mk_arith_const(const Rational& r, bool is_int = false);
     TermId mk_uninterp_var(std::string_view name, McsatSortId sort_id);
+    TermId mk_ff_var(std::string_view name, McsatSortId sort_id);
+    TermId mk_ff_const(const BigInt& val, McsatSortId sort_id);
+    TermId mk_ff_poly_eq0(CanonicalPoly p, McsatSortId sort_id);
+    TermId mk_ff_poly_ne0(CanonicalPoly p, McsatSortId sort_id) {
+        return negate_term(mk_ff_poly_eq0(std::move(p), sort_id));
+    }
 
     // UF / Array / Generic equality & ITE constructors
     TermId mk_uf_app(FuncSymId fid, std::vector<TermId> args);
@@ -182,8 +195,11 @@ private:
 
     struct PolyAtomKey {
         TermKind kind;
+        McsatSortId sort_id = kBoolSort;
         CanonicalPoly poly;
-        bool operator==(const PolyAtomKey& o) const noexcept { return kind == o.kind && poly == o.poly; }
+        bool operator==(const PolyAtomKey& o) const noexcept {
+            return kind == o.kind && sort_id == o.sort_id && poly == o.poly;
+        }
     };
     struct PolyAtomKeyHash {
         size_t operator()(const PolyAtomKey& k) const noexcept;
@@ -277,9 +293,24 @@ private:
         }
     };
 
+    struct FfConstKey {
+        McsatSortId sort_id = kNullSort;
+        BigInt val;
+        bool operator==(const FfConstKey& o) const noexcept {
+            return sort_id == o.sort_id && val == o.val;
+        }
+    };
+    struct FfConstKeyHash {
+        size_t operator()(const FfConstKey& k) const noexcept {
+            return (static_cast<size_t>(k.sort_id) * 0x9e3779b97f4a7c15ULL) ^
+                   static_cast<size_t>(k.val.hash_code());
+        }
+    };
+
     std::vector<McsatSortInfo> sorts_;
     std::unordered_map<std::string, McsatSortId, TransparentStringHash, std::equal_to<>> uninterp_sort_cache_;
     std::unordered_map<ArraySortKey, McsatSortId, ArraySortKeyHash> array_sort_cache_;
+    std::unordered_map<std::string, McsatSortId, TransparentStringHash, std::equal_to<>> ff_sort_cache_;
     std::vector<FuncSymbolInfo> funcs_;
 
     std::deque<TermNode> nodes_;
@@ -290,6 +321,7 @@ private:
     std::unordered_map<RootAtomKey, TermId, RootAtomKeyHash> root_atom_cache_;
     std::unordered_map<ArithIteKey, TermId, ArithIteKeyHash> arith_ite_cache_;
     std::unordered_map<ArithConstKey, TermId, ArithConstKeyHash> arith_const_cache_;
+    std::unordered_map<FfConstKey, TermId, FfConstKeyHash> ff_const_cache_;
 };
 
 } // namespace helix::mcsat

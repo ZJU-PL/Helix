@@ -1,0 +1,31 @@
+(set-info :smt-lib-version 2.6)
+(set-logic QF_ALL)
+(define-sort F7 () (_ FiniteField 7))
+(define-sort F13 () (_ FiniteField 13))
+(declare-const a F7)
+(declare-const b F7)
+(declare-const x F13)
+(declare-const y F13)
+(declare-fun f (F7) F13)
+(declare-const arr (Array F7 F13))
+
+; Simultaneous distinct prime fields F_7 and F_13 with UF and Arrays
+(assert (= (ff.mul a a) (as ff2 F7)))
+(assert (= (ff.add a b) (as ff0 F7)))
+(assert (= (ff.mul x x) (as ff3 F13)))
+(assert (= (f a) x))
+(assert (= (select (store arr a x) a) (f a)))
+(check-sat)
+
+(push 1)
+(assert (= a b))
+(check-sat)
+(pop 1)
+
+(push 1)
+(assert (= y (select (store arr b (as ff5 F13)) b)))
+(assert (not (= y (as ff5 F13))))
+(check-sat)
+(pop 1)
+
+(check-sat)

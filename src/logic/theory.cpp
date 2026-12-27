@@ -1908,6 +1908,22 @@ Term* Theory::term(std::string_view name, std::span<const std::string_view> indi
         BigInt val(name.substr(2));
         return ff_const(val, p);
     }
+    // Handle qualified finite field literal (as ffK (_ FiniteField prime)) / (as ff-K (_ FiniteField prime))
+    if (indices.empty() && params.empty() && return_sort &&
+        return_sort->real_sort()->is_finite_field_sort() &&
+        name.size() >= 3 && name.substr(0, 2) == "ff") {
+        std::string_view num_sv = name.substr(2);
+        bool neg = false;
+        if (!num_sv.empty() && num_sv[0] == '-') {
+            neg = true;
+            num_sv.remove_prefix(1);
+        }
+        if (!num_sv.empty() && is_decimal_digits(num_sv)) {
+            BigInt val(num_sv);
+            if (neg) val = -val;
+            return ff_const(val, return_sort->real_sort()->ff_order());
+        }
+    }
 
     // Handle SMT-LIB 2.6 indexed character literal: (_ char #xH), 0 <= H <= 0x2FFFF
     if (name == "char" && indices.size() == 1 && params.empty() &&

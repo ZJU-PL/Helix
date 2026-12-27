@@ -2221,6 +2221,15 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
         })) {
         return ok ? bv_res : nullptr;
     }
+    // FiniteField operations (shared with ModelBuilder)
+    if (Term* ff_res = ModelBuilder::eval_ff_app(th, app, [&](Term* p) -> Term* {
+            bool cok = true;
+            Term* r = eval_snapshot(th, mr, p, completion, cok);
+            if (!cok) ok = false;
+            return r;
+        })) {
+        return ok ? ff_res : nullptr;
+    }
     // Full FloatingPoint ops, comparisons, predicates, and conversions (shared with ModelBuilder)
     if (Term* fp_res = ModelBuilder::eval_fp_app(th, app, [&](Term* p) -> Term* {
             bool cok = true;

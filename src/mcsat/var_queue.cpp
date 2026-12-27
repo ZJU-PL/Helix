@@ -87,6 +87,28 @@ VariableId VarQueue::pop() {
     return top_v;
 }
 
+void VarQueue::remove(VariableId v) {
+    if (v < 0 || static_cast<size_t>(v) >= pos_.size()) return;
+    const uint32_t idx = pos_[static_cast<size_t>(v)];
+    if (idx == 0) return;
+    pos_[static_cast<size_t>(v)] = 0;
+    const VariableId last_v = heap_.back();
+    heap_.pop_back();
+    if (idx < heap_.size()) {
+        heap_[idx] = last_v;
+        pos_[static_cast<size_t>(last_v)] = idx;
+        sift_up(idx);
+        sift_down(pos_[static_cast<size_t>(last_v)]);
+    }
+}
+
+void VarQueue::reset_var(VariableId v) {
+    remove(v);
+    if (v >= 0 && static_cast<size_t>(v) < activity_.size()) {
+        activity_[static_cast<size_t>(v)] = 0.0;
+    }
+}
+
 VariableId VarQueue::pick_random(uint64_t& rng_state) const noexcept {
     if (heap_.size() <= 1) return kNullVar;
     // xorshift64*

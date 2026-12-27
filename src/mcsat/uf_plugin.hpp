@@ -40,8 +40,14 @@ public:
     void push() override;
     void pop() override;
     void on_user_pop(uint32_t new_base_level) override;
+    void event_notify(PluginEvent ev) override;
+    void gc_mark(GcInfo& gc) override;
+    void gc_sweep(const GcInfo& gc) override;
 
     bool is_active() const noexcept { return active_; }
+    uint64_t num_ext_skipped() const noexcept {
+        return weq_graph_ ? weq_graph_->num_ext_skipped() : 0ULL;
+    }
 
 private:
     void activate();

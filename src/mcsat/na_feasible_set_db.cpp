@@ -278,6 +278,20 @@ void NaFeasibleSetDB::pop() {
     }
 }
 
+void NaFeasibleSetDB::for_each_active_reason(FunctionRef<void(VariableId, int32_t)> fn) const {
+    for (size_t i = 0; i < var_to_index_.size(); ++i) {
+        uint32_t idx = var_to_index_[i];
+        if (idx == 0) continue;
+        const VariableId x = static_cast<VariableId>(i);
+        while (idx != 0) {
+            for (int32_t r : memory_[idx].reasons) {
+                fn(x, r);
+            }
+            idx = memory_[idx].prev;
+        }
+    }
+}
+
 void NaFeasibleSetDB::quickxplain(const lp_feasibility_set_t* current,
                                   const lp_value_t* x_value,
                                   const std::vector<uint32_t>& indices,

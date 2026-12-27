@@ -22,8 +22,8 @@ void ItePlugin::new_term_notify(TermId pos_term, TrailToken& prop) {
     } else if (k == TermKind::TERM_ITE) {
         const TermNode& n = terms.node(pos_term);
         const TermId c = n.children[0];
-        const TermId eq_then = terms.mk_term_eq(pos_term, n.children[1]);
-        const TermId eq_else = terms.mk_term_eq(pos_term, n.children[2]);
+        const TermId eq_then = terms.mk_any_eq(pos_term, n.children[1]);
+        const TermId eq_else = terms.mk_any_eq(pos_term, n.children[2]);
 
         const TermId imp1 = terms.mk_implies(c, eq_then);
         const TermId imp2 = terms.mk_implies(negate_term(c), eq_else);

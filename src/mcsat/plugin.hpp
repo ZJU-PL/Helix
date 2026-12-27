@@ -40,6 +40,73 @@ public:
     virtual bool evaluates(TermId t, const McsatValue& expected, std::vector<VariableId>& out_vars) const = 0;
 };
 
+// Cross-plugin mark-and-sweep GC state over MCSAT VariableIds.
+class GcInfo {
+public:
+    GcInfo(uint32_t num_vars, size_t num_terms)
+        : marked_(num_vars, 0), marked_terms_(num_terms, 0) {}
+
+    void mark(VariableId v) {
+        if (v < 0) return;
+        const size_t idx = static_cast<size_t>(v);
+        if (idx < marked_.size() && !marked_[idx]) {
+            marked_[idx] = 1;
+            queue_.push_back(v);
+        }
+    }
+
+    bool is_marked(VariableId v) const noexcept {
+        if (v < 0) return false;
+        const size_t idx = static_cast<size_t>(v);
+        return idx < marked_.size() && marked_[idx] != 0;
+    }
+
+    void mark_term_vars(TermId root, const McsatTermTable& terms, const VariableDB& vdb) {
+        if (root == kNullTerm) return;
+        std::vector<TermId> stk;
+        stk.push_back(unsigned_term(root));
+        while (!stk.empty()) {
+            const TermId pos = unsigned_term(stk.back());
+            stk.pop_back();
+            if (pos == kNullTerm || pos == kTrueTerm || pos == kFalseTerm) continue;
+            const size_t tidx = term_index(pos);
+            if (tidx >= marked_terms_.size()) marked_terms_.resize(tidx + 1, 0);
+            if (marked_terms_[tidx]) continue;
+            marked_terms_[tidx] = 1;
+
+            const VariableId v = vdb.find_var(pos);
+            if (v != kNullVar) mark(v);
+
+            const TermNode& n = terms.node(pos);
+            for (TermId c : n.children) stk.push_back(c);
+            for (const auto& m : n.poly.terms) {
+                for (const auto& [vt, _] : m.vars) stk.push_back(vt);
+            }
+            if (n.kind == TermKind::ROOT_ATOM && n.root_var != kNullTerm) {
+                stk.push_back(n.root_var);
+            } else if (n.kind == TermKind::ARITH_ITE) {
+                for (const auto& m : n.ite_then.num.terms) {
+                    for (const auto& [vt, _] : m.vars) stk.push_back(vt);
+                }
+                for (const auto& m : n.ite_else.num.terms) {
+                    for (const auto& [vt, _] : m.vars) stk.push_back(vt);
+                }
+            }
+        }
+    }
+
+    bool has_queued() const noexcept { return queue_pos_ < queue_.size(); }
+    VariableId pop_queued() noexcept { return queue_[queue_pos_++]; }
+    uint32_t num_vars() const noexcept { return static_cast<uint32_t>(marked_.size()); }
+    uint32_t num_marked() const noexcept { return static_cast<uint32_t>(queue_.size()); }
+
+private:
+    std::vector<uint8_t> marked_;
+    std::vector<uint8_t> marked_terms_;
+    std::vector<VariableId> queue_;
+    size_t queue_pos_ = 0;
+};
+
 // Token passed to plugins for adding propagations/decisions/conflicts/lemmas to the solver.
 class TrailToken {
 public:
@@ -73,6 +140,10 @@ public:
     virtual void hint_value(VariableId x, const McsatValue& val) = 0;
     virtual void request_restart() = 0;
     virtual void request_gc() = 0;
+    virtual bool type_is_equality_sensitive(McsatSortId sort_id) {
+        (void)sort_id;
+        return true;
+    }
 };
 
 // Base interface for MCSAT theory plugins (Bool, ITE, Nonlinear Arithmetic).
@@ -139,6 +210,8 @@ public:
     virtual void pop() {}
     virtual void on_user_pop(uint32_t new_base_level) { (void)new_base_level; }
     virtual void reduce_db() {}
+    virtual void gc_mark(GcInfo& gc) { (void)gc; }
+    virtual void gc_sweep(const GcInfo& gc) { (void)gc; }
 };
 
 } // namespace helix::mcsat

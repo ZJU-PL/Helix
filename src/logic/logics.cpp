@@ -18,6 +18,9 @@ Logics Logics::horn_logic() {
 Logics Logics::value_of(std::string_view logic) {
     if (logic == "CORE") return core_logic();
     if (logic == "ALL") return all_logic();
+    if (logic == "QF_ALL") {
+        return Logics("QF_ALL", NA | IA | RA | BV | UF | AX | FP | DT | S | FF);
+    }
     if (logic == "HORN") return horn_logic();
 
     std::string_view s = logic;
@@ -32,7 +35,7 @@ Logics Logics::value_of(std::string_view logic) {
         f |= AX;
         return Logics(std::string(logic), f);
     }
-    if (s == "FF") {
+    if (s == "FF" || s == "FFA") {
         f |= FF;
         return Logics(std::string(logic), f);
     }

@@ -195,6 +195,10 @@ if(HELIX_HAS_LIBPOLY)
         mcsat/bool_plugin.cpp
         mcsat/ite_plugin.cpp
         mcsat/eq_graph.cpp
+        mcsat/equality_sensitivity.cpp
+        mcsat/ff_poly.cpp
+        mcsat/ff_feasible_set_db.cpp
+        mcsat/ff_plugin.cpp
         mcsat/weak_eq_graph.cpp
         mcsat/uf_plugin.cpp
         mcsat/na_feasible_set_db.cpp

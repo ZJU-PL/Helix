@@ -46,6 +46,8 @@ public:
     void pop() override;
     void on_user_pop(uint32_t new_base_level) override;
     void reduce_db() override;
+    void gc_mark(GcInfo& gc) override;
+    void gc_sweep(const GcInfo& gc) override;
 
     uint64_t num_propagations() const noexcept { return stat_propagations_; }
     uint64_t num_conflicts() const noexcept { return stat_conflicts_; }

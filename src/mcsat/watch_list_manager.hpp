@@ -27,7 +27,7 @@ public:
     //   FULLY_ASSIGNED -> UNIT(x)
     //   UNIT(y != x)   -> UNKNOWN
     void demote(VariableId cstr_var, VariableId x);
-
+    void erase(VariableId cstr_var) noexcept;
     void clear();
 
 private:
@@ -66,10 +66,13 @@ public:
     void add_watch(VariableId var, uint32_t list_ref);
     std::vector<uint32_t>& watch_list(VariableId var);
 
+    void remove_constraint(VariableId constraint);
+    void scrub_deleted_watches();
     void clear();
 
 private:
     std::vector<VarList> lists_;
+    std::vector<uint32_t> free_list_refs_;
     std::vector<uint32_t> constraint_to_list_; // indexed by VariableId, kNullListRef if absent
     std::deque<std::vector<uint32_t>> watches_;
 };

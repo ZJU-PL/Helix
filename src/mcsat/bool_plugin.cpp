@@ -924,6 +924,51 @@ void BoolPlugin::reduce_db() {
     }
 }
 
+void BoolPlugin::gc_mark(GcInfo& gc) {
+    for (const Clause& c : clauses_) {
+        if (c.deleted) continue;
+        for (BoolLit l : c.lits) {
+            gc.mark(lit_var(l));
+        }
+    }
+    for (ClauseRef cref : clauses_to_add_) {
+        if (cref < clauses_.size() && !clauses_[cref].deleted) {
+            for (BoolLit l : clauses_[cref].lits) {
+                gc.mark(lit_var(l));
+            }
+        }
+    }
+}
+
+void BoolPlugin::gc_sweep(const GcInfo& gc) {
+    const VariableDB& vdb = ctx_->var_db();
+    for (uint32_t vi = 0; vi < gc.num_vars(); ++vi) {
+        const VariableId v = static_cast<VariableId>(vi);
+        if (gc.is_marked(v)) continue;
+        const size_t w0 = static_cast<size_t>(mk_lit(v, false));
+        const size_t w1 = static_cast<size_t>(mk_lit(v, true));
+        if (w0 < watches_.size()) watches_[w0].clear();
+        if (w1 < watches_.size()) watches_[w1].clear();
+        if (vi < reason_.size()) reason_[vi] = kNullClause;
+        if (vdb.is_alive(v)) {
+            const TermId pos_t = vdb.get_term(v);
+            if (pos_t != kNullTerm) {
+                const size_t tidx = term_index(pos_t);
+                if (tidx < cnf_converted_.size()) {
+                    cnf_converted_[tidx] = 0;
+                }
+            }
+        }
+    }
+    size_t keep = 0;
+    for (ClauseRef cref : clauses_to_repropagate_) {
+        if (cref < clauses_.size() && !clauses_[cref].deleted) {
+            clauses_to_repropagate_[keep++] = cref;
+        }
+    }
+    clauses_to_repropagate_.resize(keep);
+}
+
 void BoolPlugin::event_notify(PluginEvent ev) {
     switch (ev) {
         case PluginEvent::SOLVER_START:

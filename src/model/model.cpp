@@ -1819,6 +1819,10 @@ bool ModelBuilder::model_values_equal_checked(Term* a, Term* b, bool& verifiable
             return sa->equals_sort(sb) &&
                    a->as_const()->as_bigint() == b->as_const()->as_bigint();
         }
+        if (a->as_const()->is_finite_field() && b->as_const()->is_finite_field()) {
+            return sa->equals_sort(sb) &&
+                   a->as_const()->as_bigint() == b->as_const()->as_bigint();
+        }
         if (a->as_const()->is_string() && b->as_const()->is_string()) {
             return a->as_const()->raw_string() == b->as_const()->raw_string();
         }
@@ -2128,6 +2132,11 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
     // FloatingPoint operations, comparisons, predicates, and conversions
     if (Term* fp_res = eval_fp_app(th_, app, [this](Term* p) { return evaluate(p); }, false)) {
         return fp_res;
+    }
+
+    // FiniteField operations (shared with snapshot model evaluator)
+    if (Term* ff_res = eval_ff_app(th_, app, [this](Term* p) { return evaluate(p); })) {
+        return ff_res;
     }
 
     // String & RegLan operations (SMT-LIB 2.6)
@@ -2732,6 +2741,81 @@ void ModelBuilder::build_bv_models() {
             break;
         }
     }
+}
+
+Term* ModelBuilder::eval_ff_app(Theory& th, ApplicationTerm* app,
+                                const std::function<Term*(Term*)>& eval_child) {
+    FunctionSymbol* fn = app->function();
+    if (!fn->is_intern() || fn->is_uninterpreted_internal()) return nullptr;
+    Sort* rs = app->sort()->real_sort();
+    if (!rs->is_finite_field_sort()) return nullptr;
+    std::string_view name = fn->name();
+    if (name != smtlib::FF_ADD && name != smtlib::FF_SUB && name != smtlib::FF_NEG &&
+        name != smtlib::FF_MUL && name != smtlib::FF_BITSUM) {
+        return nullptr;
+    }
+    auto ps = app->parameters();
+    if (ps.empty()) return nullptr;
+    const BigInt& p = rs->ff_order();
+    auto ff_val = [&](Term* arg, BigInt& out) -> bool {
+        Term* v = eval_child(arg);
+        if (!v || !v->is_constant() || !v->as_const()->is_finite_field()) return false;
+        mpz_mod(out.raw(), v->as_const()->as_bigint().raw(), p.raw());
+        return true;
+    };
+
+    BigInt acc = BigInt::zero();
+    if (name == smtlib::FF_NEG) {
+        if (ps.size() != 1 || !ff_val(ps[0], acc)) return nullptr;
+        if (!acc.is_zero()) mpz_sub(acc.raw(), p.raw(), acc.raw());
+        return th.ff_const(acc, p);
+    }
+    if (name == smtlib::FF_ADD) {
+        if (!ff_val(ps[0], acc)) return nullptr;
+        for (size_t i = 1; i < ps.size(); ++i) {
+            BigInt v;
+            if (!ff_val(ps[i], v)) return nullptr;
+            mpz_add(acc.raw(), acc.raw(), v.raw());
+            mpz_mod(acc.raw(), acc.raw(), p.raw());
+        }
+        return th.ff_const(acc, p);
+    }
+    if (name == smtlib::FF_SUB) {
+        if (!ff_val(ps[0], acc)) return nullptr;
+        for (size_t i = 1; i < ps.size(); ++i) {
+            BigInt v;
+            if (!ff_val(ps[i], v)) return nullptr;
+            mpz_sub(acc.raw(), acc.raw(), v.raw());
+            mpz_mod(acc.raw(), acc.raw(), p.raw());
+        }
+        return th.ff_const(acc, p);
+    }
+    if (name == smtlib::FF_MUL) {
+        if (!ff_val(ps[0], acc)) return nullptr;
+        for (size_t i = 1; i < ps.size(); ++i) {
+            BigInt v;
+            if (!ff_val(ps[i], v)) return nullptr;
+            mpz_mul(acc.raw(), acc.raw(), v.raw());
+            mpz_mod(acc.raw(), acc.raw(), p.raw());
+        }
+        return th.ff_const(acc, p);
+    }
+    if (name == smtlib::FF_BITSUM) {
+        BigInt weight = BigInt::one();
+        BigInt two(2);
+        BigInt tmp;
+        for (size_t i = 0; i < ps.size(); ++i) {
+            BigInt v;
+            if (!ff_val(ps[i], v)) return nullptr;
+            mpz_mul(tmp.raw(), v.raw(), weight.raw());
+            mpz_add(acc.raw(), acc.raw(), tmp.raw());
+            mpz_mod(acc.raw(), acc.raw(), p.raw());
+            mpz_mul(weight.raw(), weight.raw(), two.raw());
+            mpz_mod(weight.raw(), weight.raw(), p.raw());
+        }
+        return th.ff_const(acc, p);
+    }
+    return nullptr;
 }
 
 Term* ModelBuilder::eval_bv_app(Theory& th, ApplicationTerm* app,

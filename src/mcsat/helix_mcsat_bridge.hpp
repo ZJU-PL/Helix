@@ -3,6 +3,7 @@
 #include "logic/term.hpp"
 #include "logic/theory.hpp"
 #include "mcsat/mcsat_solver.hpp"
+#include "model/model.hpp"
 #include "util/logger.hpp"
 #include "util/timeout.hpp"
 
@@ -75,6 +76,9 @@ public:
     Term* evaluate(Term* t);
     bool check_assertions(std::span<Term* const> assertions, std::string& out_error);
     std::string format_model();
+    std::vector<ModelBuilder::FuncInterpData> get_model_func_interps();
+    std::vector<std::pair<Sort*, std::vector<Term*>>> get_model_sort_universes();
+    std::vector<ModelBuilder::DivZeroEntry> get_model_div_zero_interps();
 
     const McsatSolver& solver() const noexcept { return solver_; }
 
@@ -128,6 +132,7 @@ private:
     struct TranslateCache {
         std::unordered_map<Term*, TermId> bool_memo;
         std::unordered_map<Term*, RationalPoly> arith_memo;
+        std::unordered_map<Term*, CanonicalPoly> ff_memo;
         std::unordered_map<Term*, TermId> term_memo; // UNINTERP and ARRAY sorts
         std::unordered_map<Term*, ConstDivCmpRewrite> div_rewrites;
     };
@@ -141,6 +146,18 @@ private:
     struct PurifyArithKeyHash {
         size_t operator()(const PurifyArithKey& k) const noexcept {
             return k.poly.hash() ^ (k.is_int ? 0x9e3779b97f4a7c15ULL : 0ULL);
+        }
+    };
+    struct PurifyFfKey {
+        McsatSortId sort_id = kNullSort;
+        CanonicalPoly poly;
+        bool operator==(const PurifyFfKey& o) const noexcept {
+            return sort_id == o.sort_id && poly == o.poly;
+        }
+    };
+    struct PurifyFfKeyHash {
+        size_t operator()(const PurifyFfKey& k) const noexcept {
+            return k.poly.hash() ^ (static_cast<size_t>(k.sort_id) * 0x9e3779b97f4a7c15ULL);
         }
     };
     struct ConcreteArray;
@@ -210,9 +227,12 @@ private:
     FuncSymId get_or_create_mcsat_func(FunctionSymbol* fn);
     TermId get_or_create_bool_var(Term* helix_const);
     TermId get_or_create_arith_var(Term* helix_const, bool is_int);
+    TermId get_or_create_ff_var(Term* helix_const, Sort* sort);
     TermId get_or_create_uninterp_var(Term* helix_const, Sort* sort);
     TermId purify_arith_arg(const RationalPoly& rp, bool is_int_sort,
                             std::vector<TermId>& side_axioms);
+    TermId purify_ff_arg(const CanonicalPoly& fp, Sort* ff_sort,
+                         std::vector<TermId>& side_axioms);
     void track_array_term(TermId mt, Sort* arr_sort);
     RationalPoly translate_to_int(const RationalPoly& arg, std::vector<TermId>& side_axioms);
     RationalPoly translate_rdiv(const RationalPoly& a, const RationalPoly& b,
@@ -239,6 +259,7 @@ private:
     bool model_has_algebraic() const;
     bool eval_poly_build(Term* root, EvalCache& cache, RationalPoly& out, bool& ok);
     bool eval_poly_cmp_sign(Term* lhs, Term* rhs, EvalCache& cache, int& out_sgn, bool& ok);
+    McsatValue eval_rp_in_model(const RationalPoly& rp) const;
     void eval_dag_exact(Term* root, EvalCache& cache, bool& ok);
     bool eval_bool_root(Term* t, EvalCache& cache, bool& ok);
     McsatValue eval_arith_root(Term* t, EvalCache& cache, bool& ok);
@@ -264,6 +285,7 @@ private:
     std::unordered_map<PairRPolyKey, std::pair<TermId, TermId>, PairRPolyKeyHash> idiv_vars_;
     std::unordered_map<TermId, ConstModInfo> const_imod_info_;
     std::unordered_map<PurifyArithKey, TermId, PurifyArithKeyHash> purified_arith_vars_;
+    std::unordered_map<PurifyFfKey, TermId, PurifyFfKeyHash> purified_ff_vars_;
 
     // Tracked UF & Array terms for exact model construction
     std::unordered_map<FunctionSymbol*, std::vector<TermId>> tracked_uf_apps_;

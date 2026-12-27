@@ -63,6 +63,9 @@ public:
     void pop();
     void clear();
 
+    // Visits every (arith_var, reason_id) active in the feasible-set database (for GC marking).
+    void for_each_active_reason(FunctionRef<void(VariableId, int32_t)> fn) const;
+
 private:
     struct Entry {
         uint32_t prev = 0;

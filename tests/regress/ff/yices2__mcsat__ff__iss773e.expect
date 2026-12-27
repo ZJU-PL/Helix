@@ -1,0 +1,7 @@
+sat
+sat
+((x (_ ff5 13)))
+unsat
+sat
+sat
+((y (_ ff3 7)))

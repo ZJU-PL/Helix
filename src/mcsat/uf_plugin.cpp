@@ -43,17 +43,26 @@ void UfPlugin::register_child_var(TermId c) {
 
 bool UfPlugin::extract_var_eq_poly(TermId pos_poly_eq0, TermId& out_lhs, TermId& out_rhs) const {
     const TermNode& n = ctx_->terms().node(pos_poly_eq0);
-    if (n.kind != TermKind::POLY_EQ0) return false;
+    if (n.kind != TermKind::POLY_EQ0 && n.kind != TermKind::FF_POLY_EQ0) return false;
     const CanonicalPoly& p = n.poly;
     if (p.terms.size() != 2) return false;
     const Monomial& m0 = p.terms[0];
     const Monomial& m1 = p.terms[1];
     if (m0.vars.size() != 1 || m1.vars.size() != 1) return false;
     if (m0.vars[0].second != 1 || m1.vars[0].second != 1) return false;
-    if (m0.coeff == BigInt(1) && m1.coeff == BigInt(-1)) {
-        out_lhs = m0.vars[0].first;
-        out_rhs = m1.vars[0].first;
-        return true;
+    if (n.kind == TermKind::POLY_EQ0) {
+        if (m0.coeff == BigInt(1) && m1.coeff == BigInt(-1)) {
+            out_lhs = m0.vars[0].first;
+            out_rhs = m1.vars[0].first;
+            return true;
+        }
+    } else {
+        const BigInt& mod_p = ctx_->terms().sort_info(n.ff_sort_id).ff_order;
+        if (m0.coeff == BigInt(1) && m1.coeff == mod_p - BigInt(1)) {
+            out_lhs = m0.vars[0].first;
+            out_rhs = m1.vars[0].first;
+            return true;
+        }
     }
     return false;
 }
@@ -65,7 +74,7 @@ void UfPlugin::register_eq_atom_now(TermId pos_eq_atom) {
         register_child_var(n.children[0]);
         register_child_var(n.children[1]);
         eq_graph_->add_eq_atom(pos_eq_atom, n.children[0], n.children[1]);
-    } else if (n.kind == TermKind::POLY_EQ0) {
+    } else if (n.kind == TermKind::POLY_EQ0 || n.kind == TermKind::FF_POLY_EQ0) {
         TermId lhs = kNullTerm;
         TermId rhs = kNullTerm;
         if (extract_var_eq_poly(pos_eq_atom, lhs, rhs)) {
@@ -90,7 +99,7 @@ void UfPlugin::new_term_notify(TermId pos_term, TrailToken& prop) {
         return;
     }
 
-    if (k == TermKind::POLY_EQ0) {
+    if (k == TermKind::POLY_EQ0 || k == TermKind::FF_POLY_EQ0) {
         TermId lhs = kNullTerm, rhs = kNullTerm;
         if (extract_var_eq_poly(pos_term, lhs, rhs)) {
             if (!active_) {
@@ -250,7 +259,7 @@ void UfPlugin::propagate(TrailToken& prop) {
 
     // Run WeakEqGraph array axioms once EqGraph propagation has settled and all array terms are assigned.
     if (!prop.used() && weq_graph_->has_arrays() && weq_graph_->is_all_assigned()) {
-        if (weq_graph_->check_array_conflict(weq_conflict_, prop)) {
+        if (weq_graph_->check_array_conflict(weq_conflict_, prop, ctx_)) {
             conflict_from_weq_ = true;
             prop.conflict();
         }
@@ -371,6 +380,42 @@ void UfPlugin::on_user_pop(uint32_t new_base_level) {
     (void)new_base_level;
     conflict_from_weq_ = false;
     weq_conflict_.clear();
+    if (weq_graph_) weq_graph_->invalidate_cache();
+}
+
+void UfPlugin::event_notify(PluginEvent ev) {
+    if (ev == PluginEvent::SOLVER_START || ev == PluginEvent::SOLVER_POP) {
+        if (weq_graph_) weq_graph_->invalidate_cache();
+    }
+}
+
+void UfPlugin::gc_mark(GcInfo& gc) {
+    const McsatTermTable& terms = ctx_->terms();
+    const VariableDB& vdb = ctx_->var_db();
+    for (TermId eq_t : deferred_eq_atoms_) {
+        gc.mark_term_vars(eq_t, terms, vdb);
+    }
+    if (!active_) return;
+    if (eq_graph_) {
+        eq_graph_->for_each_registered_term([&](TermId t) {
+            gc.mark_term_vars(t, terms, vdb);
+        });
+    }
+    if (weq_graph_) {
+        weq_graph_->for_each_registered_term([&](TermId t) {
+            gc.mark_term_vars(t, terms, vdb);
+        });
+    }
+}
+
+void UfPlugin::gc_sweep(const GcInfo& gc) {
+    for (auto it = prop_node_map_.begin(); it != prop_node_map_.end();) {
+        if (!gc.is_marked(it->first)) {
+            it = prop_node_map_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 } // namespace helix::mcsat

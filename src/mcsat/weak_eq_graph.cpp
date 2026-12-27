@@ -22,6 +22,7 @@ void WeakEqGraph::clear() {
     bool_ext_emitted_.clear();
     last_clean_state_.clear();
     for (size_t& c : last_clean_counts_) c = 0;
+    stat_ext_skipped_ = 0;
 }
 
 void WeakEqGraph::add_array_term(TermId pos_arr) {
@@ -107,7 +108,9 @@ struct ElemWitness {
 
 } // namespace
 
-bool WeakEqGraph::check_array_conflict(std::vector<TermId>& out_conflict, TrailToken& prop) {
+bool WeakEqGraph::check_array_conflict(std::vector<TermId>& out_conflict,
+                                       TrailToken& prop,
+                                       PluginContext* ctx) {
     if (!is_all_assigned()) return false;
 
     // Fast fingerprint check: skip if exact same array/select/store/const value assignment
@@ -353,6 +356,45 @@ bool WeakEqGraph::check_array_conflict(std::vector<TermId>& out_conflict, TrailT
                     return true;
                 }
             }
+
+            // Two const_arrays with different defaults connected by finitely many stores
+            // over an infinite index sort -> impossible (disagree at any untouched index).
+            auto is_guaranteed_infinite = [&](auto&& self, McsatSortId sid) -> bool {
+                if (sid == kIntSort || sid == kRealSort) return true;
+                const auto& si = terms_.sort_info(sid);
+                if (si.kind == VarType::ARRAY) {
+                    if (self(self, si.elem_sort)) return true;
+                    if (self(self, si.idx_sort) && si.elem_sort == kBoolSort) return true;
+                }
+                return false;
+            };
+            const McsatSortId idx_sort = terms_.sort_info(arr_sort).idx_sort;
+            if (is_guaranteed_infinite(is_guaranteed_infinite, idx_sort)) {
+                std::unordered_map<uint32_t, TermId> comp_to_ca;
+                for (TermId ca : bucket.const_arrays) {
+                    const uint32_t cid = prim_comp[vid_of(ca)];
+                    auto it = comp_to_ca.find(cid);
+                    if (it == comp_to_ca.end()) {
+                        comp_to_ca.emplace(cid, ca);
+                    } else {
+                        const TermId ca1 = it->second;
+                        const TermId d1 = terms_.node(ca1).children[0];
+                        const TermId d2 = terms_.node(ca).children[0];
+                        const EqNodeId r1 = eq_graph_.find_rep(eq_graph_.find_term_node(d1));
+                        const EqNodeId r2 = eq_graph_.find_rep(eq_graph_.find_term_node(d2));
+                        if (r1 != r2) {
+                            std::vector<TermId> path;
+                            const bool ok = find_shortest_path(vid_of(ca1), vid_of(ca), kNullEqNode, path);
+                            assert(ok);
+                            (void)ok;
+                            explain_weak_path(ca1, ca, path, kNullTerm);
+                            eq_graph_.explain_diseq_terms(d1, d2, out_conflict);
+                            last_clean_state_.clear();
+                            return true;
+                        }
+                    }
+                }
+            }
         }
         if (!bucket.const_arrays.empty() && !bucket.selects.empty()) {
             for (const auto& [idx_rep, sels] : selects_by_idx) {
@@ -490,6 +532,14 @@ bool WeakEqGraph::check_array_conflict(std::vector<TermId>& out_conflict, TrailT
             eq_graph_.explain_eq_terms(w1.elem_term, w2.elem_term, out_conflict);
         };
 
+        // Skip extensionality passes (EXT / EXT_CONST / EXT_BOOL) when this array sort is
+        // NOT equality-sensitive under current obligations & assumptions (ROW1/ROW2/ROW_CONST
+        // above already checked every read-over-write consistency constraint!).
+        if (ctx != nullptr && !ctx->type_is_equality_sensitive(arr_sort)) {
+            if (V >= 2) ++stat_ext_skipped_;
+            continue;
+        }
+
         // === 3. EXT: distinct arrays in the SAME primary weak-equivalence component ===
         if (V >= 2) {
             std::vector<std::vector<uint32_t>> comp_verts(num_prim_comps);
@@ -543,43 +593,10 @@ bool WeakEqGraph::check_array_conflict(std::vector<TermId>& out_conflict, TrailT
         // === 4. EXT_CONST: distinct arrays in DIFFERENT components both linked to const_arrays ===
         //        with equal default values (also catches const(d1) != const(d2) when d1 == d2!).
         if (bucket.const_arrays.size() >= 2) {
-            auto is_guaranteed_infinite = [&](auto&& self, McsatSortId sid) -> bool {
-                if (sid == kIntSort || sid == kRealSort) return true;
-                const auto& si = terms_.sort_info(sid);
-                if (si.kind == VarType::ARRAY) {
-                    if (self(self, si.elem_sort)) return true;
-                    if (self(self, si.idx_sort) && si.elem_sort == kBoolSort) return true;
-                }
-                return false;
-            };
-            const McsatSortId idx_sort = terms_.sort_info(arr_sort).idx_sort;
-            const bool idx_is_infinite = is_guaranteed_infinite(is_guaranteed_infinite, idx_sort);
-
             std::unordered_map<uint32_t, TermId> comp_to_ca;
             for (TermId ca : bucket.const_arrays) {
                 const uint32_t cid = prim_comp[vid_of(ca)];
-                auto it = comp_to_ca.find(cid);
-                if (it == comp_to_ca.end()) {
-                    comp_to_ca.emplace(cid, ca);
-                } else {
-                    const TermId ca1 = it->second;
-                    const TermId d1 = terms_.node(ca1).children[0];
-                    const TermId d2 = terms_.node(ca).children[0];
-                    const EqNodeId r1 = eq_graph_.find_rep(eq_graph_.find_term_node(d1));
-                    const EqNodeId r2 = eq_graph_.find_rep(eq_graph_.find_term_node(d2));
-                    if (r1 != r2 && idx_is_infinite) {
-                        // Two const_arrays with different defaults connected by finitely many stores
-                        // over an infinite index sort -> impossible!
-                        std::vector<TermId> path;
-                        const bool ok = find_shortest_path(vid_of(ca1), vid_of(ca), kNullEqNode, path);
-                        assert(ok);
-                        (void)ok;
-                        explain_weak_path(ca1, ca, path, kNullTerm);
-                        eq_graph_.explain_diseq_terms(d1, d2, out_conflict);
-                        last_clean_state_.clear();
-                        return true;
-                    }
-                }
+                comp_to_ca.emplace(cid, ca);
             }
 
             // Across DIFFERENT primary components whose const_arrays share the same default value:

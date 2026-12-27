@@ -24,6 +24,8 @@ public:
     VariableId top() const noexcept { return heap_[1]; }
     VariableId pop();
     void insert(VariableId v);
+    void remove(VariableId v);
+    void reset_var(VariableId v);
     VariableId pick_random(uint64_t& rng_state) const noexcept;
 
     void bump(VariableId v, uint32_t times = 1);

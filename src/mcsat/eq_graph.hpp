@@ -80,6 +80,13 @@ public:
     void pop();
     void clear();
 
+    // Visits every non-value TermId registered in EqGraph (for GC marking).
+    template <typename Fn>
+    void for_each_registered_term(Fn&& fn) const {
+        for (const auto& [t, _] : term_to_node_) fn(t);
+        for (const auto& [t, _] : atom_term_to_eq_) fn(t);
+    }
+
 private:
     enum class EdgeKind : uint8_t {
         TRAIL_VALUE = 0,

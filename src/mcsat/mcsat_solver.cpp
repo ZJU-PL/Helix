@@ -24,6 +24,9 @@ public:
         if (k == TermKind::POLY_EQ0 || k == TermKind::POLY_GE0 || k == TermKind::ROOT_ATOM) {
             return solver_.plugins_[solver_.na_plugin_id_]->explain_evaluation(t, expected, out_vars);
         }
+        if (k == TermKind::FF_POLY_EQ0) {
+            return solver_.plugins_[solver_.ff_plugin_id_]->explain_evaluation(t, expected, out_vars);
+        }
         if (solver_.terms_.is_bool(pos)) {
             return solver_.plugins_[solver_.bool_plugin_id_]->explain_evaluation(t, expected, out_vars);
         }
@@ -61,6 +64,9 @@ public:
     }
     void request_restart() override { solver_.req_.restart = true; }
     void request_gc() override { solver_.req_.gc = true; }
+    bool type_is_equality_sensitive(McsatSortId sort_id) override {
+        return solver_.eq_sens_.is_type_sensitive(sort_id);
+    }
 
 private:
     McsatSolver& solver_;
@@ -124,6 +130,7 @@ McsatSolver::McsatSolver(TerminationRequest* term_req)
       var_db_(terms_),
       trail_(var_db_),
       preprocessor_(terms_),
+      eq_sens_(terms_),
       l2o_(terms_, var_db_) {
     var_db_.set_new_var_listener([this](VariableId v) {
         trail_.on_new_variable(v);
@@ -153,11 +160,18 @@ void McsatSolver::init_plugins() {
     auto na = std::make_unique<NaPlugin>();
     na_plugin_ = na.get();
     na_plugin_id_ = add(std::move(na));
-    uf_plugin_id_ = add(std::make_unique<UfPlugin>());
+    auto ff = std::make_unique<FfPlugin>();
+    ff_plugin_ = ff.get();
+    ff_plugin_id_ = add(std::move(ff));
+    auto uf = std::make_unique<UfPlugin>();
+    uf_plugin_ = uf.get();
+    uf_plugin_id_ = add(std::move(uf));
 }
 
 void McsatSolver::reset() {
     na_plugin_ = nullptr;
+    ff_plugin_ = nullptr;
+    uf_plugin_ = nullptr;
     plugins_.clear();
     plugin_ctxs_.clear();
     processing_reg_queue_ = false;
@@ -176,9 +190,11 @@ void McsatSolver::reset() {
     inconsistent_push_calls_ = 0;
     elim_model_.clear();
     status_ = McsatStatus::IDLE;
+    next_gc_var_threshold_ = 1024;
     stats_ = {};
 
     l2o_.clear();
+    eq_sens_.clear();
     preprocessor_.clear();
     var_queue_.clear();
     trail_.clear();
@@ -220,11 +236,15 @@ void McsatSolver::process_registration_queue() {
             SolverTrailToken tok(*this, na_plugin_id_);
             plugins_[na_plugin_id_]->new_term_notify(pos_t, tok);
         }
+        if (terms_.is_ff(pos_t) || k == TermKind::FF_POLY_EQ0) {
+            SolverTrailToken tok(*this, ff_plugin_id_);
+            plugins_[ff_plugin_id_]->new_term_notify(pos_t, tok);
+        }
         if (k == TermKind::UNINTERP_VAR || k == TermKind::UF_APP ||
             k == TermKind::SELECT || k == TermKind::STORE ||
             k == TermKind::CONST_ARRAY || k == TermKind::TERM_EQ ||
             k == TermKind::TERM_ITE || k == TermKind::BOOL_EQ ||
-            k == TermKind::POLY_EQ0) {
+            k == TermKind::POLY_EQ0 || k == TermKind::FF_POLY_EQ0) {
             SolverTrailToken tok(*this, uf_plugin_id_);
             plugins_[uf_plugin_id_]->new_term_notify(pos_t, tok);
         }
@@ -317,6 +337,7 @@ void McsatSolver::assert_formulas(std::span<const TermId> fs) {
     preprocessor_.preprocess_batch(fs, var_db_, pre, allow_arith_elim);
 
     for (TermId f : pre) {
+        eq_sens_.add_obligation(f);
         l2o_.add_assertion(f);
         if (!trail_.is_consistent()) break;
         assert_formula_raw(f);
@@ -362,6 +383,7 @@ void McsatSolver::push() {
     push_internal();
     trail_.new_base_level();
     preprocessor_.push();
+    eq_sens_.push();
     l2o_.push();
 }
 
@@ -380,6 +402,7 @@ void McsatSolver::pop(uint32_t levels) {
         const uint32_t new_base = trail_.pop_base_level();
         backtrack_to(new_base, false);
         preprocessor_.pop();
+        eq_sens_.pop();
         l2o_.pop();
 
         for (auto& p : plugins_) {
@@ -392,6 +415,9 @@ void McsatSolver::pop(uint32_t levels) {
         if (def_lemmas_.size() > s.def_lemmas_size) {
             def_lemmas_asserted_ = s.def_lemmas_size;
             flush_pending_lemmas();
+        }
+        if (var_db_.live_count() >= next_gc_var_threshold_) {
+            req_.gc = true;
         }
         status_ = McsatStatus::IDLE;
     }
@@ -453,7 +479,7 @@ uint32_t McsatSolver::partial_restart_level() {
     double max_unassigned_act = -1.0;
     while (!var_queue_.empty()) {
         VariableId x = var_queue_.pop();
-        if (!trail_.has_value(x)) {
+        if (var_db_.is_alive(x) && !trail_.has_value(x)) {
             max_unassigned_act = var_queue_.activity(x);
             var_queue_.insert(x);
             break;
@@ -474,6 +500,119 @@ uint32_t McsatSolver::partial_restart_level() {
         }
     }
     return base;
+}
+
+uint32_t McsatSolver::run_gc() {
+    if (!trail_.is_consistent() || !trail_.is_at_base_level() ||
+        assumptions_decided_level_ >= 0 || processing_reg_queue_ ||
+        var_db_.has_pending_registrations() || !pending_lemmas_.empty() ||
+        def_lemmas_asserted_ != def_lemmas_.size()) {
+        return 0;
+    }
+
+    const uint32_t num_vars = var_db_.size();
+    if (num_vars == 0) return 0;
+
+    GcInfo gc(num_vars, terms_.num_terms());
+
+    // 1. Mark all variables assigned on trail.
+    for (VariableId v : trail_.elements()) {
+        gc.mark(v);
+    }
+
+    // 2. Mark all user/model/theory base terms (preserving get_value, L2O, preprocessor).
+    for (uint32_t vi = 0; vi < num_vars; ++vi) {
+        const VariableId v = static_cast<VariableId>(vi);
+        if (!var_db_.is_alive(v)) continue;
+        const TermId pos_t = var_db_.get_term(v);
+        switch (terms_.kind(pos_t)) {
+            case TermKind::BOOL_VAR:
+            case TermKind::ARITH_VAR:
+            case TermKind::ARITH_CONST:
+            case TermKind::FF_VAR:
+            case TermKind::FF_CONST:
+            case TermKind::UNINTERP_VAR:
+            case TermKind::UF_APP:
+            case TermKind::SELECT:
+            case TermKind::STORE:
+            case TermKind::CONST_ARRAY:
+            case TermKind::ARITH_ITE:
+            case TermKind::TERM_ITE:
+                gc.mark(v);
+                break;
+            default:
+                break;
+        }
+    }
+
+    // 3. Mark definition lemmas and active assumptions.
+    for (const auto& [lem, def] : def_lemmas_) {
+        gc.mark_term_vars(lem, terms_, var_db_);
+        gc.mark_term_vars(def, terms_, var_db_);
+    }
+    for (TermId a : active_l2o_assumptions_) {
+        gc.mark_term_vars(a, terms_, var_db_);
+    }
+
+    // 4. Ask every plugin to mark its live roots (clauses, feasible-set reasons, EqGraph/WEQ).
+    for (auto& p : plugins_) {
+        p->gc_mark(gc);
+    }
+
+    // 5. Transitive subterm closure over all marked variables.
+    while (gc.has_queued()) {
+        const VariableId v = gc.pop_queued();
+        if (var_db_.is_alive(v)) {
+            gc.mark_term_vars(var_db_.get_term(v), terms_, var_db_);
+        }
+    }
+
+    uint32_t reclaimed = 0;
+    for (uint32_t vi = 0; vi < num_vars; ++vi) {
+        const VariableId v = static_cast<VariableId>(vi);
+        if (var_db_.is_alive(v) && !gc.is_marked(v)) {
+            ++reclaimed;
+        }
+    }
+
+    ++stats_.gc_runs;
+    if (reclaimed > 0) {
+        // 6. Sweep plugins BEFORE reclaiming VariableIds in var_db_.
+        for (auto& p : plugins_) {
+            p->gc_sweep(gc);
+        }
+
+        // 7. Scrub solver decision queues, trail caches, var_queue, and recycle VariableId slots.
+        {
+            size_t keep = 0;
+            for (VariableId v : top_decision_vars_) {
+                if (gc.is_marked(v)) top_decision_vars_[keep++] = v;
+            }
+            top_decision_vars_.resize(keep);
+        }
+        hinted_decision_vars_.clear();
+
+        for (uint32_t vi = 0; vi < num_vars; ++vi) {
+            const VariableId v = static_cast<VariableId>(vi);
+            if (!var_db_.is_alive(v) || gc.is_marked(v)) continue;
+            var_queue_.reset_var(v);
+            trail_.reset_dead_var(v);
+            var_db_.reclaim_var(v);
+        }
+
+        stats_.gc_vars_reclaimed += reclaimed;
+    }
+
+    next_gc_var_threshold_ = std::max<uint32_t>(1024u, var_db_.live_count() * 2u);
+    return reclaimed;
+}
+
+uint32_t McsatSolver::force_gc_for_testing() {
+    clear_search_state();
+    for (auto& p : plugins_) {
+        p->reduce_db();
+    }
+    return run_gc();
 }
 
 void McsatSolver::process_requests() {
@@ -505,11 +644,12 @@ void McsatSolver::process_requests() {
         }
     }
 
-    if (req_.gc && full_restart && trail_.is_at_base_level()) {
+    if (req_.gc && trail_.is_at_base_level() && assumptions_decided_level_ < 0) {
         req_.gc = false;
         for (auto& p : plugins_) {
             p->reduce_db();
         }
+        run_gc();
     }
 
     if (req_.recache && trail_.is_at_base_level()) {
@@ -540,6 +680,8 @@ bool McsatSolver::decide_var(VariableId var, bool force_decision) {
     uint32_t pid = na_plugin_id_;
     if (var_db_.is_bool(var)) {
         pid = bool_plugin_id_;
+    } else if (var_db_.is_ff(var)) {
+        pid = ff_plugin_id_;
     } else if (var_db_.is_uf_sort(var)) {
         pid = uf_plugin_id_;
     }
@@ -569,7 +711,7 @@ bool McsatSolver::decide() {
         bool aux_choice = true;
 
         for (VariableId v : top_decision_vars_) {
-            if (!trail_.has_value(v)) {
+            if (var_db_.is_alive(v) && !trail_.has_value(v)) {
                 chosen = v;
                 force_decision = true;
                 break;
@@ -580,7 +722,7 @@ bool McsatSolver::decide() {
             while (!hinted_decision_vars_.empty()) {
                 VariableId v = hinted_decision_vars_.front();
                 hinted_decision_vars_.pop_front();
-                if (!trail_.has_value(v)) {
+                if (var_db_.is_alive(v) && !trail_.has_value(v)) {
                     chosen = v;
                     force_decision = true;
                     break;
@@ -595,7 +737,7 @@ bool McsatSolver::decide() {
             double u = static_cast<double>((rng_state_ * 0x2545F4914F6CDD1DULL) >> 11) * (1.0 / 9007199254740992.0);
             if (u < options_.random_decision_freq) {
                 VariableId rv = var_queue_.pick_random(rng_state_);
-                if (rv != kNullVar && !trail_.has_value(rv)) {
+                if (rv != kNullVar && var_db_.is_alive(rv) && !trail_.has_value(rv)) {
                     chosen = rv;
                 }
             }
@@ -605,7 +747,7 @@ bool McsatSolver::decide() {
             aux_choice = false;
             while (!var_queue_.empty()) {
                 VariableId v = var_queue_.pop();
-                if (!trail_.has_value(v)) {
+                if (var_db_.is_alive(v) && !trail_.has_value(v)) {
                     chosen = v;
                     break;
                 }
@@ -904,6 +1046,10 @@ void McsatSolver::analyze_conflict(uint32_t& restart_resource) {
         var_queue_.bump(v, cnt);
     }
 
+    if (var_db_.live_count() >= next_gc_var_threshold_) {
+        req_.gc = true;
+    }
+
     restart_resource += 1;
 }
 
@@ -967,11 +1113,19 @@ McsatStatus McsatSolver::solve_with_assumptions(std::span<const TermId> assumpti
     active_assumps.reserve(assumptions.size());
     active_l2o_assumptions_.clear();
     active_l2o_assumptions_.reserve(assumptions.size());
+    struct AssumpScopeGuard {
+        McsatSolver& s;
+        ~AssumpScopeGuard() {
+            s.active_l2o_assumptions_.clear();
+            s.eq_sens_.clear_assumptions();
+        }
+    } assump_guard{*this};
 
     for (size_t i = 0; i < assumptions.size(); ++i) {
         std::vector<TermId> ref_defs;
         preprocessor_.collect_referenced_elim_defs(assumptions[i], ref_defs);
         for (TermId def_eq : ref_defs) {
+            eq_sens_.add_obligation(def_eq);
             l2o_.add_assertion(def_eq);
             assert_formula_raw(def_eq);
             flush_pending_lemmas();
@@ -999,6 +1153,8 @@ McsatStatus McsatSolver::solve_with_assumptions(std::span<const TermId> assumpti
         active_assumps.push_back(ActiveAssump{i, lit, v, is_pos_term(lit)});
         active_l2o_assumptions_.push_back(lit);
     }
+
+    eq_sens_.set_assumptions(active_l2o_assumptions_);
 
     rng_state_ = options_.random_seed ? options_.random_seed : 11350294ULL;
     notify_plugins(PluginEvent::SOLVER_START);

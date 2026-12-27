@@ -2,6 +2,8 @@
 
 #include "mcsat/bool_plugin.hpp"
 #include "mcsat/conflict.hpp"
+#include "mcsat/equality_sensitivity.hpp"
+#include "mcsat/ff_plugin.hpp"
 #include "mcsat/ite_plugin.hpp"
 #include "mcsat/l2o.hpp"
 #include "mcsat/mcsat_term_table.hpp"
@@ -80,6 +82,14 @@ public:
     uint64_t num_lemmas() const noexcept { return stats_.lemmas; }
     uint64_t num_l2o_runs() const noexcept { return l2o_.num_runs(); }
     uint64_t num_l2o_solutions() const noexcept { return l2o_.num_solutions(); }
+    uint64_t num_fm_resolutions() const noexcept { return na_plugin_ ? na_plugin_->num_fm_resolutions() : 0ULL; }
+    uint64_t num_gc_runs() const noexcept { return stats_.gc_runs; }
+    uint64_t num_gc_vars_reclaimed() const noexcept { return stats_.gc_vars_reclaimed; }
+    uint64_t num_ext_skipped() const noexcept { return uf_plugin_ ? uf_plugin_->num_ext_skipped() : 0ULL; }
+    uint32_t live_var_count() const noexcept { return var_db_.live_count(); }
+
+    // Forces clause reduction + cross-plugin mark-and-sweep GC at base level (returns reclaimed var count).
+    uint32_t force_gc_for_testing();
 
 private:
     class SolverPluginContext;
@@ -113,6 +123,7 @@ private:
     void pop_internal();
     void backtrack_to(uint32_t level, bool update_cache);
     uint32_t partial_restart_level();
+    uint32_t run_gc();
     void process_requests();
     bool propagate(bool run_learning);
 
@@ -135,6 +146,7 @@ private:
     Trail trail_;
     VarQueue var_queue_;
     Preprocessor preprocessor_;
+    EqualitySensitivity eq_sens_;
     L2O l2o_;
 
     std::vector<std::unique_ptr<Plugin>> plugins_;
@@ -142,8 +154,11 @@ private:
     uint32_t bool_plugin_id_ = 0;
     uint32_t ite_plugin_id_ = 1;
     uint32_t na_plugin_id_ = 2;
-    uint32_t uf_plugin_id_ = 3;
+    uint32_t ff_plugin_id_ = 3;
+    uint32_t uf_plugin_id_ = 4;
     NaPlugin* na_plugin_ = nullptr; // non-owning typed handle into plugins_[na_plugin_id_]
+    FfPlugin* ff_plugin_ = nullptr; // non-owning typed handle into plugins_[ff_plugin_id_]
+    UfPlugin* uf_plugin_ = nullptr; // non-owning typed handle into plugins_[uf_plugin_id_]
 
     std::unique_ptr<SolverEvaluator> evaluator_;
 
@@ -181,6 +196,7 @@ private:
 
     McsatStatus status_ = McsatStatus::IDLE;
     uint64_t rng_state_ = 11350294ULL;
+    uint32_t next_gc_var_threshold_ = 1024;
 
     // Stats
     struct Stats {
@@ -188,6 +204,8 @@ private:
         uint64_t decisions = 0;
         uint64_t restarts = 0;
         uint64_t lemmas = 0;
+        uint64_t gc_runs = 0;
+        uint64_t gc_vars_reclaimed = 0;
     } stats_;
 };
 

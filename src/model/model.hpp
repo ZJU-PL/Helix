@@ -76,6 +76,10 @@ public:
                                  const std::function<Term*(Term*)>& eval_child,
                                  const std::function<std::optional<bool>(std::string_view, Term*)>& re_match = nullptr);
 
+    // Evaluate FiniteField operations (ff.add, ff.sub, ff.neg, ff.mul, ff.bitsum).
+    static Term* eval_ff_app(Theory& th, ApplicationTerm* app,
+                             const std::function<Term*(Term*)>& eval_child);
+
     // Build a compact Resolute model-proof term certifying assertions via ModelProver.
     Term* build_model_proof(const std::vector<Term*>& assertions);
 

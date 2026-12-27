@@ -1,5 +1,6 @@
 #include "mcsat/helix_mcsat_bridge.hpp"
 
+#include "mcsat/ff_poly.hpp"
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
@@ -25,7 +26,9 @@ namespace {
 bool is_supported_sort(Sort* s, int depth = 0) noexcept {
     if (!s || depth > 16) return false;
     Sort* rs = s->real_sort();
-    if (rs->is_bool_sort() || rs->is_int_sort() || rs->is_real_sort()) return true;
+    if (rs->is_bool_sort() || rs->is_int_sort() || rs->is_real_sort() || rs->is_finite_field_sort()) {
+        return true;
+    }
     if (rs->is_array_sort()) {
         return is_supported_sort(rs->args()[0], depth + 1) &&
                is_supported_sort(rs->args()[1], depth + 1);
@@ -59,7 +62,9 @@ bool is_supported_symbol(FunctionSymbol* fn) noexcept {
            nm == smtlib::DIVIDE || nm == smtlib::DIV || nm == smtlib::MOD ||
            nm == smtlib::ABS || nm == smtlib::TO_REAL || nm == smtlib::TO_INT ||
            nm == smtlib::IS_INT || nm == smtlib::LT || nm == smtlib::LEQ ||
-           nm == smtlib::GT || nm == smtlib::GEQ || nm == smtlib::DIVISIBLE;
+           nm == smtlib::GT || nm == smtlib::GEQ || nm == smtlib::DIVISIBLE ||
+           nm == smtlib::FF_ADD || nm == smtlib::FF_MUL || nm == smtlib::FF_NEG ||
+           nm == smtlib::FF_SUB || nm == smtlib::FF_BITSUM;
 }
 
 bool is_numeric_const_term(const Term* t,
@@ -107,11 +112,15 @@ bool HelixMcsatBridge::can_handle(const Theory& th,
     const Logics& l = th.logic();
     const std::string& lname = l.name();
 
+    const bool is_all_logic = (lname == "ALL" || lname == "QF_ALL");
+    const bool is_ff_logic = l.is_finite_field() && !l.is_quantified() && !is_all_logic &&
+                             !l.is_bit_vector() && !l.is_datatype() && !l.is_string();
     const bool is_nl_logic =
         (lname == "QF_NRA" || lname == "QF_NIA" || lname == "QF_NIRA" ||
          lname == "QF_UFNRA" || lname == "QF_UFNIA" || lname == "QF_UFNIRA" ||
          lname == "QF_ANRA" || lname == "QF_ANIA" || lname == "QF_ANIRA" ||
-         lname == "QF_AUFNRA" || lname == "QF_AUFNIA" || lname == "QF_AUFNIRA");
+         lname == "QF_AUFNRA" || lname == "QF_AUFNIA" || lname == "QF_AUFNIRA" ||
+         is_ff_logic);
     const bool is_lin_or_uf_ax_logic =
         (lname == "QF_LRA" || lname == "QF_LIA" || lname == "QF_LIRA" ||
          lname == "QF_IDL" || lname == "QF_RDL" ||
@@ -120,7 +129,6 @@ bool HelixMcsatBridge::can_handle(const Theory& th,
          lname == "QF_UFIDL" || lname == "QF_UFRDL" ||
          lname == "QF_ALIA" || lname == "QF_ALRA" ||
          lname == "QF_AUFLIA" || lname == "QF_AUFLRA" || lname == "QF_AUFLIRA");
-    const bool is_all_logic = (lname == "ALL");
 
     if (mode == "auto") {
         if (!is_nl_logic && !is_all_logic) return false;
@@ -137,6 +145,7 @@ bool HelixMcsatBridge::can_handle(const Theory& th,
 
     bool saw_nonlinear = false;
     bool saw_arith = false;
+    bool saw_ff = false;
     std::unordered_set<const Term*> visited;
     std::unordered_set<const TermVariable*> non_const_vars;
     std::unordered_set<const TermVariable*> seen_const_vars;
@@ -152,8 +161,11 @@ bool HelixMcsatBridge::can_handle(const Theory& th,
         if (!t || !visited.insert(t).second) continue;
 
         if (!is_supported_sort(t->sort())) return false;
-        if (t->sort()->real_sort()->is_int_sort() || t->sort()->real_sort()->is_real_sort()) {
+        Sort* trs = t->sort()->real_sort();
+        if (trs->is_int_sort() || trs->is_real_sort()) {
             saw_arith = true;
+        } else if (trs->is_finite_field_sort()) {
+            saw_ff = true;
         }
 
         if (t->is_quantified() || t->is_lambda() || t->is_match()) return false;
@@ -227,7 +239,7 @@ bool HelixMcsatBridge::can_handle(const Theory& th,
                 if (saw_nonlinear) break;
             }
         }
-        return saw_arith && saw_nonlinear;
+        return saw_ff || (saw_arith && saw_nonlinear);
     }
     return true;
 }
@@ -249,6 +261,7 @@ void HelixMcsatBridge::reset() {
     idiv_vars_.clear();
     const_imod_info_.clear();
     purified_arith_vars_.clear();
+    purified_ff_vars_.clear();
     tracked_uf_apps_.clear();
     tracked_uf_app_set_.clear();
     tracked_arrays_by_sort_.clear();
@@ -307,7 +320,9 @@ McsatSortId HelixMcsatBridge::get_or_create_mcsat_sort(Sort* s) {
         return it->second;
     }
     McsatSortId sid = kNullSort;
-    if (rs->is_array_sort()) {
+    if (rs->is_finite_field_sort()) {
+        sid = solver_.terms().mk_ff_sort(rs->ff_order());
+    } else if (rs->is_array_sort()) {
         McsatSortId idx_sid = get_or_create_mcsat_sort(rs->args()[0]);
         McsatSortId elem_sid = get_or_create_mcsat_sort(rs->args()[1]);
         sid = solver_.terms().mk_array_sort(idx_sid, elem_sid);
@@ -355,6 +370,18 @@ TermId HelixMcsatBridge::get_or_create_arith_var(Term* helix_const, bool is_int)
     return v;
 }
 
+TermId HelixMcsatBridge::get_or_create_ff_var(Term* helix_const, Sort* sort) {
+    auto it = helix_to_mcsat_var_.find(helix_const);
+    if (it != helix_to_mcsat_var_.end()) return it->second;
+    std::string nm = helix_const->is_application()
+                         ? std::string(helix_const->as_app()->function()->name())
+                         : helix_const->to_string();
+    McsatSortId sid = get_or_create_mcsat_sort(sort);
+    TermId v = solver_.terms().mk_ff_var(nm, sid);
+    helix_to_mcsat_var_.emplace(helix_const, v);
+    return v;
+}
+
 TermId HelixMcsatBridge::get_or_create_uninterp_var(Term* helix_const, Sort* sort) {
     auto it = helix_to_mcsat_var_.find(helix_const);
     if (it != helix_to_mcsat_var_.end()) return it->second;
@@ -396,6 +423,34 @@ TermId HelixMcsatBridge::purify_arith_arg(const RationalPoly& rp, bool is_int_so
     if (emitted_axioms_.insert(av).second) {
         emitted_axioms_log_.push_back(av);
         side_axioms.push_back(terms.mk_rpoly_eq(RationalPoly::from_var(av), rp));
+    }
+    return av;
+}
+
+TermId HelixMcsatBridge::purify_ff_arg(const CanonicalPoly& fp, Sort* ff_sort,
+                                       std::vector<TermId>& side_axioms) {
+    auto& terms = solver_.terms();
+    const McsatSortId sid = get_or_create_mcsat_sort(ff_sort);
+    const BigInt& p = terms.sort_info(sid).ff_order;
+    if (fp.is_constant()) {
+        return terms.mk_ff_const(fp.const_value(), sid);
+    }
+    if (fp.terms.size() == 1 && fp.terms[0].coeff.is_one() &&
+        fp.terms[0].vars.size() == 1 && fp.terms[0].vars[0].second == 1) {
+        return fp.terms[0].vars[0].first;
+    }
+    PurifyFfKey key{sid, fp};
+    TermId av = kNullTerm;
+    if (auto it = purified_ff_vars_.find(key); it != purified_ff_vars_.end()) {
+        av = it->second;
+    } else {
+        av = terms.mk_ff_var("@ffarg_" + std::to_string(next_aux_id_++), sid);
+        purified_ff_vars_.emplace(std::move(key), av);
+    }
+    if (emitted_axioms_.insert(av).second) {
+        emitted_axioms_log_.push_back(av);
+        side_axioms.push_back(
+            terms.mk_ff_poly_eq0(ff_poly_sub(CanonicalPoly::from_var(av), fp, p), sid));
     }
     return av;
 }
@@ -973,6 +1028,7 @@ void HelixMcsatBridge::translate_dag(Term* root, TranslateCache& cache,
         Sort* rs = t->sort()->real_sort();
         if (rs->is_bool_sort()) return cache.bool_memo.find(t) != cache.bool_memo.end();
         if (rs->is_int_sort() || rs->is_real_sort()) return cache.arith_memo.find(t) != cache.arith_memo.end();
+        if (rs->is_finite_field_sort()) return cache.ff_memo.find(t) != cache.ff_memo.end();
         return cache.term_memo.find(t) != cache.term_memo.end();
     };
     if (is_cached(root)) return;
@@ -997,10 +1053,15 @@ void HelixMcsatBridge::translate_dag(Term* root, TranslateCache& cache,
         const bool is_bool_sort = rs->is_bool_sort();
         const bool is_int_sort = rs->is_int_sort();
         const bool is_arith_sort = is_int_sort || rs->is_real_sort();
+        const bool is_ff_sort = rs->is_finite_field_sort();
 
         if (!f.expanded) {
             if (t->is_constant()) {
-                cache.arith_memo.emplace(t, RationalPoly::from_rational(t->as_const()->rational()));
+                if (is_ff_sort) {
+                    cache.ff_memo.emplace(t, ff_poly_from_const(t->as_const()->as_bigint(), rs->ff_order()));
+                } else {
+                    cache.arith_memo.emplace(t, RationalPoly::from_rational(t->as_const()->rational()));
+                }
                 continue;
             }
             assert(t->is_application());
@@ -1011,6 +1072,8 @@ void HelixMcsatBridge::translate_dag(Term* root, TranslateCache& cache,
                     cache.bool_memo.emplace(t, get_or_create_bool_var(t));
                 } else if (is_arith_sort) {
                     cache.arith_memo.emplace(t, RationalPoly::from_var(get_or_create_arith_var(t, is_int_sort)));
+                } else if (is_ff_sort) {
+                    cache.ff_memo.emplace(t, CanonicalPoly::from_var(get_or_create_ff_var(t, rs)));
                 } else {
                     cache.term_memo.emplace(t, get_or_create_uninterp_var(t, rs));
                 }
@@ -1143,6 +1206,9 @@ void HelixMcsatBridge::translate_dag(Term* root, TranslateCache& cache,
         auto get_a = [&](Term* c) -> const RationalPoly& {
             return cache.arith_memo.at(strip_annots_fast(c));
         };
+        auto get_ff = [&](Term* c) -> const CanonicalPoly& {
+            return cache.ff_memo.at(strip_annots_fast(c));
+        };
         auto get_t = [&](Term* c) -> TermId {
             return cache.term_memo.at(strip_annots_fast(c));
         };
@@ -1153,6 +1219,9 @@ void HelixMcsatBridge::translate_dag(Term* root, TranslateCache& cache,
             if (cs->is_int_sort() || cs->is_real_sort()) {
                 return purify_arith_arg(cache.arith_memo.at(c), cs->is_int_sort(), side_axioms);
             }
+            if (cs->is_finite_field_sort()) {
+                return purify_ff_arg(cache.ff_memo.at(c), cs, side_axioms);
+            }
             return cache.term_memo.at(c);
         };
         auto store_term_result = [&](TermId mt) {
@@ -1160,6 +1229,8 @@ void HelixMcsatBridge::translate_dag(Term* root, TranslateCache& cache,
                 cache.bool_memo.emplace(t, mt);
             } else if (is_arith_sort) {
                 cache.arith_memo.emplace(t, RationalPoly::from_var(mt));
+            } else if (is_ff_sort) {
+                cache.ff_memo.emplace(t, CanonicalPoly::from_var(mt));
             } else {
                 cache.term_memo.emplace(t, mt);
                 if (rs->is_array_sort()) track_array_term(mt, rs);
@@ -1276,6 +1347,13 @@ void HelixMcsatBridge::translate_dag(Term* root, TranslateCache& cache,
                     for (size_t i = 0; i + 1 < ps.size(); ++i) {
                         conj.push_back(terms.mk_rpoly_eq(get_a(ps[i]), get_a(ps[i + 1])));
                     }
+                } else if (ps0_rs->is_finite_field_sort()) {
+                    const McsatSortId sid = get_or_create_mcsat_sort(ps0_rs);
+                    const BigInt& mod_p = terms.sort_info(sid).ff_order;
+                    for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                        conj.push_back(terms.mk_ff_poly_eq0(
+                            ff_poly_sub(get_ff(ps[i]), get_ff(ps[i + 1]), mod_p), sid));
+                    }
                 } else {
                     for (size_t i = 0; i + 1 < ps.size(); ++i) {
                         conj.push_back(terms.mk_term_eq(get_t(ps[i]), get_t(ps[i + 1])));
@@ -1294,6 +1372,18 @@ void HelixMcsatBridge::translate_dag(Term* root, TranslateCache& cache,
                     for (size_t i = 0; i < ps.size(); ++i) {
                         for (size_t j = i + 1; j < ps.size(); ++j) {
                             conj.push_back(negate_term(terms.mk_rpoly_eq(get_a(ps[i]), get_a(ps[j]))));
+                        }
+                    }
+                    res = conj.size() == 1 ? conj[0] : terms.mk_and(std::move(conj));
+                } else if (ps[0]->sort()->real_sort()->is_finite_field_sort()) {
+                    Sort* ps0_rs = ps[0]->sort()->real_sort();
+                    const McsatSortId sid = get_or_create_mcsat_sort(ps0_rs);
+                    const BigInt& mod_p = terms.sort_info(sid).ff_order;
+                    std::vector<TermId> conj;
+                    for (size_t i = 0; i < ps.size(); ++i) {
+                        for (size_t j = i + 1; j < ps.size(); ++j) {
+                            conj.push_back(negate_term(terms.mk_ff_poly_eq0(
+                                ff_poly_sub(get_ff(ps[i]), get_ff(ps[j]), mod_p), sid)));
                         }
                     }
                     res = conj.size() == 1 ? conj[0] : terms.mk_and(std::move(conj));
@@ -1398,6 +1488,53 @@ void HelixMcsatBridge::translate_dag(Term* root, TranslateCache& cache,
                 assert(false && "Unsupported arithmetic term in HelixMcsatBridge");
             }
             cache.arith_memo.emplace(t, std::move(res));
+        } else if (is_ff_sort) {
+            const BigInt& mod_p = rs->ff_order();
+            CanonicalPoly res;
+            if (nm == smtlib::FF_ADD) {
+                res = get_ff(ps[0]);
+                for (size_t i = 1; i < ps.size(); ++i) {
+                    res = ff_poly_add(res, get_ff(ps[i]), mod_p);
+                }
+            } else if (nm == smtlib::FF_SUB) {
+                res = get_ff(ps[0]);
+                for (size_t i = 1; i < ps.size(); ++i) {
+                    res = ff_poly_sub(res, get_ff(ps[i]), mod_p);
+                }
+            } else if (nm == smtlib::FF_NEG) {
+                res = ff_poly_neg(get_ff(ps[0]), mod_p);
+            } else if (nm == smtlib::FF_MUL) {
+                res = get_ff(ps[0]);
+                for (size_t i = 1; i < ps.size(); ++i) {
+                    res = ff_poly_mul(res, get_ff(ps[i]), mod_p);
+                }
+            } else if (nm == smtlib::FF_BITSUM) {
+                res = CanonicalPoly::zero();
+                BigInt weight = BigInt::one();
+                const BigInt two(2);
+                for (size_t i = 0; i < ps.size(); ++i) {
+                    if (!weight.is_zero()) {
+                        res = ff_poly_add(res, ff_poly_scale(get_ff(ps[i]), weight, mod_p), mod_p);
+                    }
+                    weight = ff_mul(weight, two, mod_p);
+                }
+            } else if (nm == smtlib::ITE) {
+                const TermId c = get_b(ps[0]);
+                if (c == kTrueTerm) {
+                    res = get_ff(ps[1]);
+                } else if (c == kFalseTerm) {
+                    res = get_ff(ps[2]);
+                } else if (get_ff(ps[1]) == get_ff(ps[2])) {
+                    res = get_ff(ps[1]);
+                } else {
+                    const TermId tb = purify_ff_arg(get_ff(ps[1]), rs, side_axioms);
+                    const TermId eb = purify_ff_arg(get_ff(ps[2]), rs, side_axioms);
+                    res = CanonicalPoly::from_var(terms.mk_term_ite(c, tb, eb));
+                }
+            } else {
+                assert(false && "Unsupported finite-field term in HelixMcsatBridge");
+            }
+            cache.ff_memo.emplace(t, std::move(res));
         } else {
             // UNINTERP / ARRAY term-level operators (ITE; UF_APP/STORE/SELECT/CONST handled above).
             assert(nm == smtlib::ITE);
@@ -1583,7 +1720,9 @@ bool HelixMcsatBridge::ConcreteArray::equals_extensional(const ConcreteArray& o)
 HelixMcsatBridge::ConcreteVal HelixMcsatBridge::default_concrete_val(Sort* sort) const {
     Sort* rs = sort->real_sort();
     if (rs->is_bool_sort()) return ConcreteVal::from_scalar(McsatValue::from_bool(false));
-    if (rs->is_int_sort() || rs->is_real_sort()) return ConcreteVal::from_scalar(McsatValue::from_int(0));
+    if (rs->is_int_sort() || rs->is_real_sort() || rs->is_finite_field_sort()) {
+        return ConcreteVal::from_scalar(McsatValue::from_int(0));
+    }
     if (rs->is_array_sort()) {
         auto ca = std::make_shared<ConcreteArray>();
         ca->sort = rs;
@@ -1615,6 +1754,14 @@ HelixMcsatBridge::ConcreteVal HelixMcsatBridge::pick_different_val(
                 ConcreteVal c2 = ConcreteVal::from_scalar(McsatValue::from_int(-k));
                 if (!is_avoided(c2)) return c2;
             }
+        }
+        return ConcreteVal::from_scalar(McsatValue::from_int(0));
+    }
+    if (rs->is_finite_field_sort()) {
+        const BigInt& p = rs->ff_order();
+        for (BigInt k = BigInt::zero(); k < p && k < BigInt(1000000); k += BigInt::one()) {
+            ConcreteVal c = ConcreteVal::from_scalar(McsatValue::from_bigint(k));
+            if (!is_avoided(c)) return c;
         }
         return ConcreteVal::from_scalar(McsatValue::from_int(0));
     }
@@ -1669,6 +1816,10 @@ bool HelixMcsatBridge::get_mcsat_scalar_value(TermId tid, McsatValue& out) const
     const auto& terms = solver_.terms();
     if (terms.kind(pos) == TermKind::ARITH_CONST) {
         out = McsatValue::from_rational(terms.node(pos).const_val);
+        return true;
+    }
+    if (terms.kind(pos) == TermKind::FF_CONST) {
+        out = McsatValue::from_bigint(terms.node(pos).const_val.numerator());
         return true;
     }
     if (!solver_.get_value(pos, out)) return false;
@@ -2254,6 +2405,43 @@ bool HelixMcsatBridge::eval_poly_cmp_sign(Term* lhs, Term* rhs, EvalCache& cache
     return true;
 }
 
+McsatValue HelixMcsatBridge::eval_rp_in_model(const RationalPoly& rp) const {
+    lp_value_t s, mv, pw, t2;
+    lp_value_construct_zero(&s);
+    lp_value_construct_none(&mv);
+    lp_value_construct_none(&pw);
+    lp_value_construct_none(&t2);
+    for (const auto& m : rp.num.terms) {
+        lp_value_assign_raw(&mv, LP_VALUE_INTEGER, m.coeff.raw());
+        for (const auto& [vr, e] : m.vars) {
+            McsatValue vm;
+            if (!solver_.get_value(vr, vm) || !vm.is_lp()) vm = McsatValue::from_int(0);
+            lp_value_pow(&pw, &vm.lp_value(), e);
+            normalize_lp_value(pw);
+            lp_value_mul(&t2, &mv, &pw);
+            normalize_lp_value(t2);
+            lp_value_swap(&mv, &t2);
+        }
+        lp_value_add(&t2, &s, &mv);
+        normalize_lp_value(t2);
+        lp_value_swap(&s, &t2);
+    }
+    if (!rp.den.is_one()) {
+        lp_value_t dv;
+        lp_value_construct(&dv, LP_VALUE_INTEGER, rp.den.raw());
+        lp_value_div(&t2, &s, &dv);
+        normalize_lp_value(t2);
+        lp_value_swap(&s, &t2);
+        lp_value_destruct(&dv);
+    }
+    McsatValue res = McsatValue::from_lp(s);
+    lp_value_destruct(&t2);
+    lp_value_destruct(&pw);
+    lp_value_destruct(&mv);
+    lp_value_destruct(&s);
+    return res;
+}
+
 void HelixMcsatBridge::eval_dag_exact(Term* root, EvalCache& cache, bool& ok) {
     root = strip_annots_fast(root);
     if (!root || !ok) return;
@@ -2273,43 +2461,6 @@ void HelixMcsatBridge::eval_dag_exact(Term* root, EvalCache& cache, bool& ok) {
     std::vector<Frame> stk;
     stk.push_back(Frame{root, false});
 
-    auto eval_rp_in_model = [&](const RationalPoly& rp) -> McsatValue {
-        lp_value_t s, mv, pw, t2;
-        lp_value_construct_zero(&s);
-        lp_value_construct_none(&mv);
-        lp_value_construct_none(&pw);
-        lp_value_construct_none(&t2);
-        for (const auto& m : rp.num.terms) {
-            lp_value_assign_raw(&mv, LP_VALUE_INTEGER, m.coeff.raw());
-            for (const auto& [vr, e] : m.vars) {
-                McsatValue vm;
-                if (!solver_.get_value(vr, vm) || !vm.is_lp()) vm = McsatValue::from_int(0);
-                lp_value_pow(&pw, &vm.lp_value(), e);
-                normalize_lp_value(pw);
-                lp_value_mul(&t2, &mv, &pw);
-                normalize_lp_value(t2);
-                lp_value_swap(&mv, &t2);
-            }
-            lp_value_add(&t2, &s, &mv);
-            normalize_lp_value(t2);
-            lp_value_swap(&s, &t2);
-        }
-        if (!rp.den.is_one()) {
-            lp_value_t dv;
-            lp_value_construct(&dv, LP_VALUE_INTEGER, rp.den.raw());
-            lp_value_div(&t2, &s, &dv);
-            normalize_lp_value(t2);
-            lp_value_swap(&s, &t2);
-            lp_value_destruct(&dv);
-        }
-        McsatValue res = McsatValue::from_lp(s);
-        lp_value_destruct(&t2);
-        lp_value_destruct(&pw);
-        lp_value_destruct(&mv);
-        lp_value_destruct(&s);
-        return res;
-    };
-
     while (!stk.empty() && ok) {
         Frame f = stk.back();
         stk.pop_back();
@@ -2323,7 +2474,13 @@ void HelixMcsatBridge::eval_dag_exact(Term* root, EvalCache& cache, bool& ok) {
 
         if (!f.expanded) {
             if (t->is_constant()) {
-                cache.arith_memo.emplace(t, McsatValue::from_rational(t->as_const()->rational()));
+                if (rs->is_finite_field_sort()) {
+                    cache.term_memo.emplace(
+                        t, ConcreteVal::from_scalar(McsatValue::from_bigint(
+                               ff_norm(t->as_const()->as_bigint(), rs->ff_order()))));
+                } else {
+                    cache.arith_memo.emplace(t, McsatValue::from_rational(t->as_const()->rational()));
+                }
                 continue;
             }
             if (!t->is_application()) {
@@ -2723,6 +2880,40 @@ void HelixMcsatBridge::eval_dag_exact(Term* root, EvalCache& cache, bool& ok) {
                 return;
             }
             cache.arith_memo.emplace(t, std::move(acc));
+        } else if (rs->is_finite_field_sort()) {
+            const BigInt& mod_p = rs->ff_order();
+            BigInt acc = BigInt::zero();
+            if (nm == smtlib::FF_ADD) {
+                acc = ff_norm(get_t(ps[0]).scalar.to_bigint(), mod_p);
+                for (size_t i = 1; i < ps.size(); ++i) {
+                    acc = ff_add(acc, get_t(ps[i]).scalar.to_bigint(), mod_p);
+                }
+            } else if (nm == smtlib::FF_SUB) {
+                acc = ff_norm(get_t(ps[0]).scalar.to_bigint(), mod_p);
+                for (size_t i = 1; i < ps.size(); ++i) {
+                    acc = ff_sub(acc, get_t(ps[i]).scalar.to_bigint(), mod_p);
+                }
+            } else if (nm == smtlib::FF_NEG) {
+                acc = ff_neg(get_t(ps[0]).scalar.to_bigint(), mod_p);
+            } else if (nm == smtlib::FF_MUL) {
+                acc = ff_norm(get_t(ps[0]).scalar.to_bigint(), mod_p);
+                for (size_t i = 1; i < ps.size(); ++i) {
+                    acc = ff_mul(acc, get_t(ps[i]).scalar.to_bigint(), mod_p);
+                }
+            } else if (nm == smtlib::FF_BITSUM) {
+                BigInt weight = BigInt::one();
+                const BigInt two(2);
+                for (size_t i = 0; i < ps.size(); ++i) {
+                    acc = ff_add(acc, ff_mul(get_t(ps[i]).scalar.to_bigint(), weight, mod_p), mod_p);
+                    weight = ff_mul(weight, two, mod_p);
+                }
+            } else if (nm == smtlib::ITE) {
+                acc = ff_norm((get_b(ps[0]) ? get_t(ps[1]) : get_t(ps[2])).scalar.to_bigint(), mod_p);
+            } else {
+                ok = false;
+                return;
+            }
+            cache.term_memo.emplace(t, ConcreteVal::from_scalar(McsatValue::from_bigint(acc)));
         } else {
             // UNINTERP / ARRAY term-level ITE
             if (nm == smtlib::ITE) {
@@ -3004,6 +3195,9 @@ Term* mcsat_value_to_helix_term(Theory& th, const McsatValue& v, Sort* sort) {
     if (rs->is_bool_sort()) {
         return v.bool_value() ? th.true_term() : th.false_term();
     }
+    if (rs->is_finite_field_sort()) {
+        return th.ff_const(v.is_integer() ? v.to_bigint() : BigInt::zero(), rs->ff_order());
+    }
     if (v.is_rational()) {
         return th.constant(v.to_rational(), rs);
     }
@@ -3188,6 +3382,137 @@ std::string HelixMcsatBridge::format_model() {
     }
     os << ")";
     return os.str();
+}
+
+std::vector<ModelBuilder::FuncInterpData> HelixMcsatBridge::get_model_func_interps() {
+    ensure_uf_array_model();
+    std::vector<ModelBuilder::FuncInterpData> out;
+    for (FunctionSymbol* fn : th_.all_declared_funs_order()) {
+        if (!fn->is_uninterpreted() || fn->is_defined() || fn->num_params() == 0 ||
+            fn->is_constructor() || fn->is_selector() || fn->is_tester()) {
+            continue;
+        }
+        ModelBuilder::FuncInterpData fd;
+        fd.fun = fn;
+        Sort* ret_rs = fn->return_sort()->real_sort();
+        const auto param_sorts = fn->param_sorts();
+        fd.else_val = concrete_val_to_helix_term(default_concrete_val(ret_rs), ret_rs);
+        if (auto ufit = uf_models_.find(fn); ufit != uf_models_.end()) {
+            fd.entries.reserve(ufit->second.size());
+            for (const auto& e : ufit->second) {
+                if (e.args.size() != param_sorts.size()) continue;
+                std::vector<Term*> hargs;
+                hargs.reserve(param_sorts.size());
+                for (size_t i = 0; i < param_sorts.size(); ++i) {
+                    hargs.push_back(concrete_val_to_helix_term(e.args[i], param_sorts[i]));
+                }
+                Term* hret = concrete_val_to_helix_term(e.result, ret_rs);
+                fd.entries.push_back(ModelBuilder::FunEntry{std::move(hargs), hret});
+            }
+        }
+        out.push_back(std::move(fd));
+    }
+    return out;
+}
+
+std::vector<std::pair<Sort*, std::vector<Term*>>> HelixMcsatBridge::get_model_sort_universes() {
+    ensure_uf_array_model();
+    std::vector<std::pair<Sort*, std::vector<Term*>>> out;
+    std::vector<Sort*> sorts;
+    std::unordered_set<Sort*> sort_set;
+    for (const auto& e : th_.declared_sorts()) {
+        SortSymbol* ss = e.value;
+        if (!ss || ss->is_internal() || ss->is_datatype() || ss->num_params() != 0) continue;
+        Sort* s = th_.get_sort(ss, {}, {})->real_sort();
+        if (sort_set.insert(s).second) sorts.push_back(s);
+    }
+    if (sorts.empty()) return out;
+
+    std::unordered_map<Sort*, std::unordered_set<Term*>> seen;
+    std::unordered_map<Sort*, std::vector<Term*>> vals;
+    auto add_val = [&](Term* t) {
+        if (!t) return;
+        Sort* rs = t->sort()->real_sort();
+        if (sort_set.count(rs) && seen[rs].insert(t).second) {
+            vals[rs].push_back(t);
+        }
+    };
+    for (FunctionSymbol* fn : th_.all_declared_funs_order()) {
+        if (!fn->is_uninterpreted() || fn->is_defined() || fn->num_params() != 0) continue;
+        Sort* rs = fn->return_sort()->real_sort();
+        if (sort_set.count(rs)) add_val(evaluate(th_.term(fn)));
+    }
+    for (const auto& [fn, tbl] : uf_models_) {
+        const auto ps = fn->param_sorts();
+        Sort* ret_rs = fn->return_sort()->real_sort();
+        for (const auto& e : tbl) {
+            for (size_t i = 0; i < ps.size() && i < e.args.size(); ++i) {
+                if (sort_set.count(ps[i]->real_sort())) {
+                    add_val(concrete_val_to_helix_term(e.args[i], ps[i]));
+                }
+            }
+            if (sort_set.count(ret_rs)) {
+                add_val(concrete_val_to_helix_term(e.result, ret_rs));
+            }
+        }
+    }
+    for (Sort* s : sorts) {
+        auto& u = vals[s];
+        if (u.empty()) u.push_back(concrete_val_to_helix_term(default_concrete_val(s), s));
+        std::sort(u.begin(), u.end(), [](Term* a, Term* b) {
+            return a->to_string() < b->to_string();
+        });
+        out.emplace_back(s, std::move(u));
+    }
+    return out;
+}
+
+std::vector<ModelBuilder::DivZeroEntry> HelixMcsatBridge::get_model_div_zero_interps() {
+    ensure_uf_array_model();
+    std::vector<ModelBuilder::DivZeroEntry> out;
+    auto push_unique = [&](const std::string& op, const Rational& dividend, Term* val) {
+        if (!val) return;
+        for (const auto& e : out) {
+            if (e.op == op && e.dividend == dividend) return;
+        }
+        out.push_back(ModelBuilder::DivZeroEntry{op, dividend, val});
+    };
+
+    for (const auto& entry : rdiv_entries_) {
+        if (entry.q_var == kNullTerm) continue;
+        McsatValue qv;
+        if (!solver_.get_value(entry.q_var, qv) || !qv.is_lp()) continue;
+        McsatValue eb = eval_rp_in_model(entry.b);
+        if (!eb.is_lp() || lp_value_sgn(&eb.lp_value()) != 0) continue;
+        McsatValue ea = eval_rp_in_model(entry.a);
+        if (!ea.is_rational()) continue;
+        push_unique(std::string(smtlib::DIVIDE), ea.to_rational(),
+                    mcsat_value_to_helix_term(qv, th_.real_sort()));
+    }
+
+    for (const auto& entry : idiv_entries_) {
+        McsatValue eb = eval_rp_in_model(entry.b);
+        if (!eb.is_integer() || !eb.to_bigint().is_zero()) continue;
+        McsatValue ea = eval_rp_in_model(entry.a);
+        if (!ea.is_integer()) continue;
+        Rational div_r = Rational::value_of(ea.to_bigint(), BigInt(1));
+        if (entry.q_var != kNullTerm) {
+            McsatValue qv;
+            if (solver_.get_value(entry.q_var, qv) && qv.is_lp()) {
+                push_unique(std::string(smtlib::DIV), div_r,
+                            mcsat_value_to_helix_term(qv, th_.int_sort()));
+            }
+        }
+        if (entry.r_var != kNullTerm) {
+            McsatValue rv;
+            if (solver_.get_value(entry.r_var, rv) && rv.is_lp()) {
+                push_unique(std::string(smtlib::MOD), div_r,
+                            mcsat_value_to_helix_term(rv, th_.int_sort()));
+            }
+        }
+    }
+
+    return out;
 }
 
 } // namespace helix::mcsat

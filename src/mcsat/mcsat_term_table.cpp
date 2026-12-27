@@ -1,5 +1,7 @@
 #include "mcsat/mcsat_term_table.hpp"
 
+#include "mcsat/ff_poly.hpp"
+
 #include <algorithm>
 #include <sstream>
 
@@ -37,6 +39,7 @@ size_t McsatTermTable::VecKeyHash::operator()(const VecKey& k) const noexcept {
 
 size_t McsatTermTable::PolyAtomKeyHash::operator()(const PolyAtomKey& k) const noexcept {
     size_t h = static_cast<size_t>(k.kind) * 0x517cc1b727220a95ULL;
+    hash_combine(h, static_cast<size_t>(k.sort_id));
     hash_combine(h, k.poly.hash());
     return h;
 }
@@ -71,12 +74,13 @@ void McsatTermTable::clear() {
     sorts_.clear();
     uninterp_sort_cache_.clear();
     array_sort_cache_.clear();
+    ff_sort_cache_.clear();
     funcs_.clear();
 
     // Built-in sorts: kBoolSort=0, kIntSort=1, kRealSort=2
-    sorts_.push_back(McsatSortInfo{VarType::BOOL, "Bool", kNullSort, kNullSort});
-    sorts_.push_back(McsatSortInfo{VarType::INT, "Int", kNullSort, kNullSort});
-    sorts_.push_back(McsatSortInfo{VarType::REAL, "Real", kNullSort, kNullSort});
+    sorts_.push_back(McsatSortInfo{VarType::BOOL, "Bool", kNullSort, kNullSort, BigInt::zero()});
+    sorts_.push_back(McsatSortInfo{VarType::INT, "Int", kNullSort, kNullSort, BigInt::zero()});
+    sorts_.push_back(McsatSortInfo{VarType::REAL, "Real", kNullSort, kNullSort, BigInt::zero()});
 
     nodes_.clear();
     bool_cache_.clear();
@@ -86,6 +90,7 @@ void McsatTermTable::clear() {
     root_atom_cache_.clear();
     arith_ite_cache_.clear();
     arith_const_cache_.clear();
+    ff_const_cache_.clear();
 
     // Index 0 is BOOL_CONST: kTrueTerm = 0, kFalseTerm = 1.
     TermNode true_node;
@@ -102,7 +107,7 @@ McsatSortId McsatTermTable::mk_uninterp_sort(std::string_view name) {
     }
     McsatSortId id = static_cast<McsatSortId>(sorts_.size());
     std::string key(name);
-    sorts_.push_back(McsatSortInfo{VarType::UNINTERP, key, kNullSort, kNullSort});
+    sorts_.push_back(McsatSortInfo{VarType::UNINTERP, key, kNullSort, kNullSort, BigInt::zero()});
     uninterp_sort_cache_.emplace(std::move(key), id);
     return id;
 }
@@ -114,8 +119,20 @@ McsatSortId McsatTermTable::mk_array_sort(McsatSortId idx_sort, McsatSortId elem
     }
     McsatSortId id = static_cast<McsatSortId>(sorts_.size());
     std::string nm = "(Array " + sorts_[idx_sort].name + " " + sorts_[elem_sort].name + ")";
-    sorts_.push_back(McsatSortInfo{VarType::ARRAY, std::move(nm), idx_sort, elem_sort});
+    sorts_.push_back(McsatSortInfo{VarType::ARRAY, std::move(nm), idx_sort, elem_sort, BigInt::zero()});
     array_sort_cache_.emplace(key, id);
+    return id;
+}
+
+McsatSortId McsatTermTable::mk_ff_sort(const BigInt& order) {
+    std::string key = order.to_string();
+    if (auto it = ff_sort_cache_.find(key); it != ff_sort_cache_.end()) {
+        return it->second;
+    }
+    McsatSortId id = static_cast<McsatSortId>(sorts_.size());
+    std::string nm = "(_ FiniteField " + key + ")";
+    sorts_.push_back(McsatSortInfo{VarType::FF, std::move(nm), kNullSort, kNullSort, order});
+    ff_sort_cache_.emplace(std::move(key), id);
     return id;
 }
 
@@ -173,6 +190,53 @@ TermId McsatTermTable::mk_uninterp_var(std::string_view name, McsatSortId sort_i
     n.sort_id = sort_id;
     n.name = std::string(name);
     return add_node(std::move(n));
+}
+
+TermId McsatTermTable::mk_ff_var(std::string_view name, McsatSortId sort_id) {
+    TermNode n;
+    n.kind = TermKind::FF_VAR;
+    n.type = VarType::FF;
+    n.sort_id = sort_id;
+    n.name = std::string(name);
+    return add_node(std::move(n));
+}
+
+TermId McsatTermTable::mk_ff_const(const BigInt& val, McsatSortId sort_id) {
+    const BigInt& p = sorts_[sort_id].ff_order;
+    BigInt nv = ff_norm(val, p);
+    FfConstKey key{sort_id, nv};
+    if (auto it = ff_const_cache_.find(key); it != ff_const_cache_.end()) {
+        return it->second;
+    }
+    TermNode n;
+    n.kind = TermKind::FF_CONST;
+    n.type = VarType::FF;
+    n.sort_id = sort_id;
+    n.const_val = Rational::value_of(nv, BigInt::one());
+    TermId id = add_node(std::move(n));
+    ff_const_cache_.emplace(std::move(key), id);
+    return id;
+}
+
+TermId McsatTermTable::mk_ff_poly_eq0(CanonicalPoly p, McsatSortId sort_id) {
+    const BigInt& mod_p = sorts_[sort_id].ff_order;
+    ff_poly_clean_zero(p, mod_p);
+    if (p.is_zero()) return kTrueTerm;
+    if (p.is_constant()) return kFalseTerm;
+
+    PolyAtomKey key{TermKind::FF_POLY_EQ0, sort_id, p};
+    if (auto it = poly_atom_cache_.find(key); it != poly_atom_cache_.end()) {
+        return it->second;
+    }
+    TermNode n;
+    n.kind = TermKind::FF_POLY_EQ0;
+    n.type = VarType::BOOL;
+    n.sort_id = kBoolSort;
+    n.ff_sort_id = sort_id;
+    n.poly = std::move(p);
+    TermId id = add_node(std::move(n));
+    poly_atom_cache_.emplace(std::move(key), id);
+    return id;
 }
 
 TermId McsatTermTable::mk_uf_app(FuncSymId fid, std::vector<TermId> args) {
@@ -308,6 +372,20 @@ TermId McsatTermTable::mk_any_eq(TermId a, TermId b) {
                               ? RationalPoly::from_rational(node(b).const_val)
                               : RationalPoly::from_var(b);
         return mk_rpoly_eq(ra, rb);
+    }
+    if (is_ff(a)) {
+        a = unsigned_term(a);
+        b = unsigned_term(b);
+        if (a == b) return kTrueTerm;
+        const McsatSortId sid = sort_of(a);
+        const BigInt& p = sorts_[sid].ff_order;
+        CanonicalPoly pa = (kind(a) == TermKind::FF_CONST)
+                               ? ff_poly_from_const(node(a).const_val.numerator(), p)
+                               : CanonicalPoly::from_var(a);
+        CanonicalPoly pb = (kind(b) == TermKind::FF_CONST)
+                               ? ff_poly_from_const(node(b).const_val.numerator(), p)
+                               : CanonicalPoly::from_var(b);
+        return mk_ff_poly_eq0(ff_poly_sub(pa, pb, p), sid);
     }
     return mk_term_eq(a, b);
 }
@@ -596,7 +674,7 @@ TermId McsatTermTable::mk_poly_eq0(CanonicalPoly p) {
         }
     }
 
-    PolyAtomKey key{TermKind::POLY_EQ0, p};
+    PolyAtomKey key{TermKind::POLY_EQ0, kBoolSort, p};
     if (auto it = poly_atom_cache_.find(key); it != poly_atom_cache_.end()) {
         return it->second;
     }
@@ -642,7 +720,7 @@ TermId McsatTermTable::mk_poly_ge0(CanonicalPoly p) {
         }
     }
 
-    PolyAtomKey key{TermKind::POLY_GE0, p};
+    PolyAtomKey key{TermKind::POLY_GE0, kBoolSort, p};
     if (auto it = poly_atom_cache_.find(key); it != poly_atom_cache_.end()) {
         return it->second;
     }
@@ -719,6 +797,25 @@ TermId McsatTermTable::substitute_frontier(TermId t, TermId pos_var, TermId subs
 
     const bool arith_const_subst = is_arith(pos_var) && kind(subst) == TermKind::ARITH_CONST;
     const bool arith_var_subst = is_arith(pos_var) && is_arith(subst) && !arith_const_subst;
+    const bool ff_const_subst = is_ff(pos_var) && kind(subst) == TermKind::FF_CONST;
+    const bool ff_var_subst = is_ff(pos_var) && is_ff(subst) && !ff_const_subst;
+
+    auto subst_ff_atom = [&](TermId atom_pos) -> TermId {
+        if (kind(atom_pos) != TermKind::FF_POLY_EQ0) return atom_pos;
+        const McsatSortId sid = node(atom_pos).ff_sort_id;
+        const BigInt& p = sorts_[sid].ff_order;
+        if (ff_const_subst) {
+            CanonicalPoly new_p = ff_poly_substitute_const(
+                node(atom_pos).poly, pos_var, node(subst).const_val.numerator(), p);
+            return mk_ff_poly_eq0(std::move(new_p), sid);
+        }
+        if (ff_var_subst) {
+            CanonicalPoly new_p = ff_poly_substitute_var(
+                node(atom_pos).poly, pos_var, unsigned_term(subst), p);
+            return mk_ff_poly_eq0(std::move(new_p), sid);
+        }
+        return atom_pos;
+    };
 
     auto subst_arith_atom = [&](TermId atom_pos) -> TermId {
         const TermKind ak = kind(atom_pos);
@@ -764,6 +861,11 @@ TermId McsatTermTable::substitute_frontier(TermId t, TermId pos_var, TermId subs
     if (rk == TermKind::POLY_EQ0 || rk == TermKind::POLY_GE0 || rk == TermKind::ROOT_ATOM) {
         if (!arith_const_subst && !arith_var_subst) return t;
         TermId res = subst_arith_atom(root_pos);
+        return root_neg ? negate_term(res) : res;
+    }
+    if (rk == TermKind::FF_POLY_EQ0) {
+        if (!ff_const_subst && !ff_var_subst) return t;
+        TermId res = subst_ff_atom(root_pos);
         return root_neg ? negate_term(res) : res;
     }
 
@@ -814,6 +916,10 @@ TermId McsatTermTable::substitute_frontier(TermId t, TermId pos_var, TermId subs
         if (!f.expanded) {
             if (k == TermKind::POLY_EQ0 || k == TermKind::POLY_GE0 || k == TermKind::ROOT_ATOM) {
                 memo.emplace(pos, (arith_const_subst || arith_var_subst) ? subst_arith_atom(pos) : pos);
+                continue;
+            }
+            if (k == TermKind::FF_POLY_EQ0) {
+                memo.emplace(pos, (ff_const_subst || ff_var_subst) ? subst_ff_atom(pos) : pos);
                 continue;
             }
             if (is_compound_subst_kind(k)) {
@@ -932,10 +1038,15 @@ std::string McsatTermTable::to_string(TermId t) const {
         case TermKind::BOOL_VAR:
         case TermKind::ARITH_VAR:
         case TermKind::UNINTERP_VAR:
+        case TermKind::FF_VAR:
             os << (n.name.empty() ? ("v" + std::to_string(term_index(t))) : n.name);
             break;
         case TermKind::ARITH_CONST:
             os << n.const_val.to_string();
+            break;
+        case TermKind::FF_CONST:
+            os << "(_ ff" << n.const_val.numerator().to_string() << " "
+               << sorts_[n.sort_id].ff_order.to_string() << ")";
             break;
         case TermKind::OR:
             os << "(or";
@@ -976,6 +1087,10 @@ std::string McsatTermTable::to_string(TermId t) const {
             break;
         case TermKind::POLY_EQ0:
             os << "(= (" << poly_to_string(n.poly) << ") 0)";
+            break;
+        case TermKind::FF_POLY_EQ0:
+            os << "(= (" << poly_to_string(n.poly) << ") 0 [mod "
+               << sorts_[n.ff_sort_id].ff_order.to_string() << "])";
             break;
         case TermKind::POLY_GE0:
             os << "(>= (" << poly_to_string(n.poly) << ") 0)";
