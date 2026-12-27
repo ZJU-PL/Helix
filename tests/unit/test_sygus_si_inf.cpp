@@ -1,11 +1,13 @@
 #include "logic/smtlib_constants.hpp"
 #include "logic/theory.hpp"
+#include "option/option_map.hpp"
 #include "sygus/sygus_grammar.hpp"
 #include "sygus/sygus_inference.hpp"
 #include "sygus/sygus_reconstruct.hpp"
 #include "sygus/sygus_single_inv.hpp"
 #include "sygus/sygus_solver.hpp"
 #include "sygus/sygus_verifier.hpp"
+#include "util/logger.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -744,11 +746,152 @@ static void test_sygus_inference() {
     ++g_passed;
 }
 
+// ---------------------------------------------------------------------------
+// 5. End-to-end SygusSolver integration with SingleInvSolver:
+//    unrestricted SI, restricted grammar SI+Reconstruct, :sygus-si false gating,
+//    infeasible SI -> NO_SOLUTION, and check-synth-next fallback to CegisEngine!
+// ---------------------------------------------------------------------------
+static void test_sygus_solver_si_integration() {
+    NullLogger log;
+
+    // 5a. Unrestricted SI through SygusSolver::check_synth() with :check-synth-sol true
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptionMap opts(log, false);
+        opts.set(smtlib::CHECK_SYNTH_SOL, true);
+        opts.set(smtlib::SYGUS_SI, true);
+
+        SygusSolver solver(th, opts);
+        TermVariable* px = th.create_term_variable("x", th.int_sort());
+        TermVariable* py = th.create_term_variable("y", th.int_sort());
+        TermVariable* params[2] = {px, py};
+        FunctionSymbol* f = solver.synth_fun("max2_e2e", params, th.int_sort());
+        TermVariable* vx = solver.declare_sygus_var("vx", th.int_sort());
+        TermVariable* vy = solver.declare_sygus_var("vy", th.int_sort());
+        Term* fxy = th.term(f, vx, vy);
+        solver.add_constraint(mk_bin(th, smtlib::GEQ, fxy, vx));
+        solver.add_constraint(mk_bin(th, smtlib::GEQ, fxy, vy));
+        solver.add_constraint(th.mk_or(th.mk_eq(fxy, vx), th.mk_eq(fxy, vy)));
+
+        SynthResult r = solver.check_synth();
+        SI_CHECK(r.status == SynthStatus::SOLUTION && r.solutions.size() == 1);
+        SI_CHECK(solver.last_si_stats().detected_single_inv);
+        SI_CHECK(solver.last_si_stats().branches_extracted >= 1);
+    }
+
+    // 5b. Restricted user grammar through SygusSolver::check_synth() (SI + SygusReconstruct)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptionMap opts(log, false);
+        opts.set(smtlib::CHECK_SYNTH_SOL, true);
+        opts.set(smtlib::SYGUS_SI, true);
+
+        TermVariable* px = th.create_term_variable("x", th.int_sort());
+        TermVariable* py = th.create_term_variable("y", th.int_sort());
+        SygusGrammar g;
+        g.formal_params = {px, py};
+        NtId st = g.add_nonterminal("Start", th.int_sort());
+        NtId nb = g.add_nonterminal("B", th.bool_sort());
+        g.start_nt = st;
+        g.add_rule(st, GrammarRule::make_var(px));
+        g.add_rule(st, GrammarRule::make_var(py));
+        g.add_rule(st, GrammarRule::make_op(smtlib::ITE, {nb, st, st}));
+        g.add_rule(nb, GrammarRule::make_op(smtlib::GEQ, {st, st}));
+
+        SygusSolver solver(th, opts);
+        TermVariable* params[2] = {px, py};
+        FunctionSymbol* f = solver.synth_fun("max2_rest", params, th.int_sort(), &g);
+        TermVariable* vx = solver.declare_sygus_var("vx", th.int_sort());
+        TermVariable* vy = solver.declare_sygus_var("vy", th.int_sort());
+        Term* fxy = th.term(f, vx, vy);
+        solver.add_constraint(mk_bin(th, smtlib::GEQ, fxy, vx));
+        solver.add_constraint(mk_bin(th, smtlib::GEQ, fxy, vy));
+        solver.add_constraint(th.mk_or(th.mk_eq(fxy, vx), th.mk_eq(fxy, vy)));
+
+        SynthResult r = solver.check_synth();
+        SI_CHECK(r.status == SynthStatus::SOLUTION && r.solutions.size() == 1);
+        SI_CHECK(solver.last_si_stats().detected_single_inv);
+        SI_CHECK(SygusSolver::term_matches_grammar(th, g, r.solutions[0].body));
+        SI_CHECK(!contains_op(r.solutions[0].body, smtlib::LEQ));
+    }
+
+    // 5c. :sygus-si false gating disables SingleInvSolver completely!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptionMap opts(log, false);
+        opts.set(smtlib::CHECK_SYNTH_SOL, true);
+        opts.set(smtlib::SYGUS_SI, false);
+
+        SygusSolver solver(th, opts);
+        TermVariable* px = th.create_term_variable("x", th.int_sort());
+        TermVariable* params[1] = {px};
+        FunctionSymbol* f = solver.synth_fun("id_nosi", params, th.int_sort());
+        TermVariable* vx = solver.declare_sygus_var("vx", th.int_sort());
+        solver.add_constraint(th.mk_eq(th.term(f, vx), vx));
+
+        SynthResult r = solver.check_synth();
+        SI_CHECK(r.status == SynthStatus::SOLUTION && r.solutions.size() == 1);
+        SI_CHECK(!solver.last_si_stats().detected_single_inv);
+    }
+
+    // 5d. check-synth-next after an SI solution cleanly excludes the 1st solution via CegisEngine!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptionMap opts(log, false);
+        opts.set(smtlib::CHECK_SYNTH_SOL, true);
+        opts.set(smtlib::SYGUS_SI, true);
+
+        SygusSolver solver(th, opts);
+        TermVariable* px = th.create_term_variable("x", th.int_sort());
+        TermVariable* params[1] = {px};
+        FunctionSymbol* f = solver.synth_fun("gt_next", params, th.int_sort());
+        TermVariable* vx = solver.declare_sygus_var("vx", th.int_sort());
+        solver.add_constraint(mk_bin(th, smtlib::GEQ, th.term(f, vx), vx));
+
+        SynthResult r1 = solver.check_synth();
+        SI_CHECK(r1.status == SynthStatus::SOLUTION && r1.solutions.size() == 1);
+        SI_CHECK(solver.last_si_stats().detected_single_inv);
+
+        SynthResult r2 = solver.check_synth_next();
+        SI_CHECK(r2.status == SynthStatus::SOLUTION && r2.solutions.size() == 1);
+        SI_CHECK(!solver.last_si_stats().detected_single_inv); // check_synth_next skips SI!
+        SI_CHECK(r2.solutions[0].body != r1.solutions[0].body);
+    }
+
+    // 5e. Infeasible SI through SygusSolver -> NO_SOLUTION via SingleInvSolver!
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptionMap opts(log, false);
+        opts.set(smtlib::SYGUS_SI, true);
+
+        SygusSolver solver(th, opts);
+        TermVariable* px = th.create_term_variable("x", th.int_sort());
+        TermVariable* params[1] = {px};
+        FunctionSymbol* f = solver.synth_fun("imp_e2e", params, th.int_sort());
+        TermVariable* vx = solver.declare_sygus_var("vx", th.int_sort());
+        solver.add_constraint(mk_bin(th, smtlib::GT, th.term(f, vx), vx));
+        solver.add_constraint(mk_bin(th, smtlib::LT, th.term(f, vx), vx));
+
+        SynthResult r = solver.check_synth();
+        SI_CHECK(r.status == SynthStatus::NO_SOLUTION);
+        SI_CHECK(solver.last_si_stats().detected_single_inv);
+    }
+
+    std::cout << "[PASS] test_sygus_solver_si_integration\n";
+    ++g_passed;
+}
+
 int main() {
     test_single_inv_clia();
     test_single_inv_lra_bv_and_infeasible();
     test_sygus_reconstruct();
     test_sygus_inference();
+    test_sygus_solver_si_integration();
     std::cout << "All " << g_passed << " sygus_si_inf tests passed!\n";
     return 0;
 }

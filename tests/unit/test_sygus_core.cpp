@@ -108,6 +108,7 @@ void test_clia_max2_and_max3() {
 void test_any_constant_repair() {
     helix_test::SilentLogger log;
     OptionMap opts = make_sygus_opts(log, true);
+    opts.set(smtlib::SYGUS_SI, false); // Exercise CegisEngine's AnyConstant repair directly.
 
     // Bilinear skeleton (+ (* c_0 x) c_1) solving f(x) = 2*x + 3 with NO literal 2 or 3 in grammar!
     {

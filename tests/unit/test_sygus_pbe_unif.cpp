@@ -423,6 +423,7 @@ void test_pbe_bv() {
 void test_cegis_unif_clia() {
     helix_test::SilentLogger log;
     OptionMap opts = make_opts(log, true, true, true);
+    opts.set(smtlib::SYGUS_SI, false); // Exercise CegisUnif decision-tree synthesis directly.
 
     // 5a. max4(x, y, z, w) with --check-synth-sol
     {

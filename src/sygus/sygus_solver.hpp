@@ -9,6 +9,7 @@
 #include "sygus/sygus_cegis.hpp"
 #include "sygus/sygus_grammar.hpp"
 #include "sygus/sygus_pbe.hpp"
+#include "sygus/sygus_single_inv.hpp"
 #include "sygus/sygus_unif.hpp"
 #include "sygus/sygus_verifier.hpp"
 #include "util/timeout.hpp"
@@ -94,6 +95,7 @@ public:
     const SynthResult& last_result() const noexcept { return last_result_; }
     const CegisStats& last_cegis_stats() const noexcept { return last_cegis_stats_; }
     const UnifStats& last_unif_stats() const noexcept { return last_unif_stats_; }
+    const SingleInvStats& last_si_stats() const noexcept { return last_si_stats_; }
 
     // Checks whether `t` is syntactically derivable from `grammar` (used to check whether
     // a CHC-synthesized invariant already falls inside a restricted user grammar).
@@ -124,6 +126,7 @@ private:
     SynthResult last_result_;
     CegisStats last_cegis_stats_;
     UnifStats last_unif_stats_;
+    SingleInvStats last_si_stats_;
 
     struct ScopeMark {
         size_t synth_funs_size = 0;

@@ -692,6 +692,7 @@ SynthResult SygusSolver::run_synthesis(bool is_next) {
 
     SynthConjecture conj = build_conjecture();
     last_unif_stats_ = UnifStats{};
+    last_si_stats_ = SingleInvStats{};
 
     auto record_solution = [&](SynthResult res) -> SynthResult {
         last_result_ = std::move(res);
@@ -713,6 +714,27 @@ SynthResult SygusSolver::run_synthesis(bool is_next) {
 
     const uint32_t max_sz =
         opts_.sygus_max_size() > 0 ? static_cast<uint32_t>(opts_.sygus_max_size()) : 0u;
+
+    // Fast path 1b: Single-Invocation synthesis (`SingleInvSolver` + `SygusReconstruct`).
+    // Skipped on `check-synth-next`, streaming mode, or size-bounded runs (`max_sz > 0`).
+    if (!is_next && opts_.sygus_si() && max_sz == 0 && !opts_.sygus_stream() &&
+        conj.synth_funs.size() == 1 && conj.rec_fun_axioms.empty()) {
+        SingleInvOptions si_opts;
+        si_opts.rewrite_level = to_rewrite_level(opts_.sygus_rewriter());
+        si_opts.minimize_grammar = opts_.sygus_min_grammar();
+        si_opts.check_synth_sol = opts_.check_synth_sol();
+        si_opts.sat_solver = opts_.sat_solver();
+        si_opts.timeout = timeout_;
+
+        SingleInvSolver si_solver(th_, std::move(si_opts));
+        auto si_res = si_solver.solve(conj);
+        last_si_stats_ = si_solver.stats();
+        if (si_res.has_value() &&
+            (si_res->status == SynthStatus::SOLUTION ||
+             si_res->status == SynthStatus::NO_SOLUTION)) {
+            return record_solution(std::move(*si_res));
+        }
+    }
 
     // Fast path 2: Programming-By-Example (SygusPbe + SygusUnifIo).
     // Note: on check-synth-next (`is_next == true`), skip to CegisEngine so distinct next
