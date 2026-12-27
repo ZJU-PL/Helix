@@ -210,6 +210,8 @@ void CegisCoreConnective::reset() {
     exhausted_ = false;
     saw_incomplete_ = false;
     tried_empty_conj_ = false;
+    use_fresh_solvers_ = false;
+    worker_logic_ = "QF_ALL";
     grammar_ = SygusGrammar{};
     param_to_orig_.clear();
     orig_to_param_.clear();
@@ -242,81 +244,165 @@ bool CegisCoreConnective::is_timed_out() const noexcept {
     return opts_.timeout && opts_.timeout->is_termination_requested();
 }
 
+bool CegisCoreConnective::detect_non_incremental_theory() const {
+    auto sort_needs_fresh = [](Sort* s) -> bool {
+        if (!s) return false;
+        Sort* rs = s->real_sort();
+        if (rs->is_string_sort() || rs->is_reglan_sort() || rs->is_fp_sort() ||
+            rs->is_rm_sort() || rs->is_finite_field_sort()) {
+            return true;
+        }
+        return false;
+    };
+
+    auto term_needs_fresh = [&](const Term* root) -> bool {
+        if (!root) return false;
+        std::unordered_set<const Term*> vis;
+        std::vector<const Term*> st{root};
+        while (!st.empty()) {
+            const Term* t = st.back();
+            st.pop_back();
+            if (!t || !vis.insert(t).second) continue;
+            if (sort_needs_fresh(t->sort())) return true;
+            switch (t->kind()) {
+                case TermKind::Application: {
+                    const auto* app = t->as_app();
+                    FunctionSymbol* fn = app->function();
+                    if (fn->is_intern()) {
+                        std::string_view nm = fn->name();
+                        if (nm == smtlib::MUL && t->sort()->real_sort()->is_numeric_sort()) {
+                            int non_const = 0;
+                            for (Term* p : app->parameters()) {
+                                if (!p->is_constant() && !Theory::is_neg_constant(p)) ++non_const;
+                            }
+                            if (non_const >= 2) return true;
+                        }
+                        if (nm == smtlib::DIV || nm == smtlib::MOD || nm == smtlib::DIVIDE) {
+                            if (nm == smtlib::DIVIDE && app->num_params() == 2 &&
+                                (app->param(1)->is_constant() || Theory::is_neg_constant(app->param(1)))) {
+                                // Linear division by constant is fine incrementally.
+                            } else {
+                                return true;
+                            }
+                        }
+                    }
+                    for (Term* p : app->parameters()) st.push_back(p);
+                    break;
+                }
+                case TermKind::Let:
+                    for (Term* v : t->as_let()->values()) st.push_back(v);
+                    st.push_back(t->as_let()->subterm());
+                    break;
+                case TermKind::Annotated:
+                    st.push_back(t->as_annot()->subterm());
+                    break;
+                case TermKind::Quantified:
+                    st.push_back(t->as_quant()->subformula());
+                    break;
+                case TermKind::Lambda:
+                    st.push_back(t->as_lambda()->subterm());
+                    break;
+                case TermKind::Match:
+                    st.push_back(t->as_match()->data_term());
+                    for (const auto& c : t->as_match()->cases()) st.push_back(c.body);
+                    break;
+                default:
+                    break;
+            }
+        }
+        return false;
+    };
+
+    if (term_needs_fresh(target_) || term_needs_fresh(antecedent_)) return true;
+    for (Term* sa : side_assertions_) {
+        if (term_needs_fresh(sa)) return true;
+    }
+    for (const auto& nt : grammar_.nonterminals) {
+        if (sort_needs_fresh(nt.sort)) return true;
+        for (const auto& r : nt.rules) {
+            if (r.payload && term_needs_fresh(r.payload)) return true;
+        }
+    }
+    return false;
+}
+
+std::unique_ptr<CegisCoreConnective::SolverContext> CegisCoreConnective::create_worker(
+    int role, bool need_models, bool need_cores) const {
+    // role: 0 = entail (S /\ ant /\ ~B), 1 = consist (S), 2 = witness (S /\ ant /\ B /\ ~sols)
+    auto ctx = std::make_unique<SolverContext>();
+    ctx->solver.set_option(smtlib::PRINT_SUCCESS, false);
+    ctx->solver.set_option(smtlib::PRODUCE_MODELS, need_models);
+    ctx->solver.set_option(smtlib::PRODUCE_UNSAT_CORES, need_cores);
+    ctx->solver.set_option(smtlib::PRODUCE_UNSAT_ASSUMPTIONS, need_cores);
+    ctx->solver.set_option(smtlib::CORE_MINIMIZE, false);
+    ctx->solver.set_option(smtlib::STRICT_LOGIC_CHECK, false);
+    if (opts_.verify_timeout_ms > 0) {
+        ctx->solver.set_option(smtlib::TIMEOUT, opts_.verify_timeout_ms);
+    }
+    ctx->solver.set_logic(worker_logic_);
+
+    ctx->tr = std::make_unique<TermTranslator>(th_, ctx->solver.theory());
+    ctx->tr->clone_declarations();
+
+    // Map grammar.formal_params to corresponding worker terms (either the translated
+    // original SMT constant or a fresh worker constant if no original mapping exists).
+    ctx->param_worker_terms.reserve(grammar_.formal_params.size());
+    for (size_t i = 0; i < grammar_.formal_params.size(); ++i) {
+        TermVariable* fp = grammar_.formal_params[i];
+        Term* wt = nullptr;
+        if (auto it = param_to_orig_.find(fp); it != param_to_orig_.end() && it->second) {
+            wt = ctx->tr->translate_term(it->second);
+        } else {
+            Sort* ws = ctx->tr->translate_sort(fp->sort());
+            FunctionSymbol* cfs = ctx->solver.theory().declare_fun(
+                "__cc_fp_" + std::to_string(i), {}, ws);
+            wt = ctx->solver.theory().term(cfs);
+            ctx->tr->bind_var(fp, wt);
+        }
+        ctx->param_worker_terms.push_back(wt);
+    }
+
+    for (Term* sa : side_assertions_) {
+        ctx->solver.assert_term(ctx->tr->translate_term(sa));
+    }
+    if (role == 0) {
+        if (antecedent_) {
+            ctx->solver.assert_term(ctx->tr->translate_term(antecedent_));
+        }
+        if (target_) {
+            ctx->solver.assert_term(ctx->solver.theory().mk_not(ctx->tr->translate_term(target_)));
+        }
+    } else if (role == 2) {
+        if (antecedent_) {
+            ctx->solver.assert_term(ctx->tr->translate_term(antecedent_));
+        }
+        if (target_) {
+            ctx->solver.assert_term(ctx->tr->translate_term(target_));
+        }
+    }
+    return ctx;
+}
+
 void CegisCoreConnective::setup_workers() {
     bool has_q = has_quantifier_term(target_) || has_quantifier_term(antecedent_);
     for (Term* a : side_assertions_) {
         if (has_q) break;
         has_q = has_quantifier_term(a);
     }
-    const std::string logic_name = has_q ? "ALL" : "QF_ALL";
+    worker_logic_ = has_q ? "ALL" : "QF_ALL";
+    use_fresh_solvers_ = detect_non_incremental_theory();
 
-    auto init_ctx = [&](int role) -> std::unique_ptr<SolverContext> {
-        // role: 0 = entail (S /\ ant /\ ~B), 1 = consist (S), 2 = witness (S /\ ant /\ B /\ ~sols)
-        auto ctx = std::make_unique<SolverContext>();
-        ctx->solver.set_option(smtlib::PRINT_SUCCESS, false);
-        ctx->solver.set_option(smtlib::PRODUCE_MODELS, role != 1);
-        ctx->solver.set_option(smtlib::PRODUCE_UNSAT_CORES, role != 2);
-        ctx->solver.set_option(smtlib::PRODUCE_UNSAT_ASSUMPTIONS, role != 2);
-        // Perform subset-minimal MUS minimization directly on this incremental worker
-        // via activation literals (zero string round-trips, works for all theories/DTs).
-        ctx->solver.set_option(smtlib::CORE_MINIMIZE, false);
-        ctx->solver.set_option(smtlib::STRICT_LOGIC_CHECK, false);
-        if (opts_.verify_timeout_ms > 0) {
-            ctx->solver.set_option(smtlib::TIMEOUT, opts_.verify_timeout_ms);
-        }
-        ctx->solver.set_logic(logic_name);
-
-        ctx->tr = std::make_unique<TermTranslator>(th_, ctx->solver.theory());
-        ctx->tr->clone_declarations();
-
-        // Map grammar.formal_params to corresponding worker terms (either the translated
-        // original SMT constant or a fresh worker constant if no original mapping exists).
-        ctx->param_worker_terms.reserve(grammar_.formal_params.size());
-        for (size_t i = 0; i < grammar_.formal_params.size(); ++i) {
-            TermVariable* fp = grammar_.formal_params[i];
-            Term* wt = nullptr;
-            if (auto it = param_to_orig_.find(fp); it != param_to_orig_.end() && it->second) {
-                wt = ctx->tr->translate_term(it->second);
-            } else {
-                Sort* ws = ctx->tr->translate_sort(fp->sort());
-                FunctionSymbol* cfs = ctx->solver.theory().declare_fun(
-                    "__cc_fp_" + std::to_string(i), {}, ws);
-                wt = ctx->solver.theory().term(cfs);
-                ctx->tr->bind_var(fp, wt);
-            }
-            ctx->param_worker_terms.push_back(wt);
-        }
-
-        for (Term* sa : side_assertions_) {
-            ctx->solver.assert_term(ctx->tr->translate_term(sa));
-        }
-        if (role == 0) {
-            if (antecedent_) {
-                ctx->solver.assert_term(ctx->tr->translate_term(antecedent_));
-            }
-            if (target_) {
-                ctx->solver.assert_term(ctx->solver.theory().mk_not(ctx->tr->translate_term(target_)));
-            }
-        } else if (role == 2) {
-            if (antecedent_) {
-                ctx->solver.assert_term(ctx->tr->translate_term(antecedent_));
-            }
-            if (target_) {
-                ctx->solver.assert_term(ctx->tr->translate_term(target_));
-            }
-        }
-        return ctx;
-    };
-
-    entail_ctx_ = init_ctx(0);
-    consist_ctx_ = init_ctx(1);
-    witness_ctx_ = init_ctx(2);
+    if (!use_fresh_solvers_) {
+        entail_ctx_ = create_worker(0, /*need_models=*/true, /*need_cores=*/true);
+        consist_ctx_ = create_worker(1, /*need_models=*/false, /*need_cores=*/true);
+        witness_ctx_ = create_worker(2, /*need_models=*/true, /*need_cores=*/false);
+    }
 }
 
 void CegisCoreConnective::add_blocked_solution_formula(Term* sol_orig) {
     if (!sol_orig) return;
     blocked_sol_formulas_.push_back(sol_orig);
-    if (opts_.prune_supersets_of_blocked && witness_ctx_) {
+    if (opts_.prune_supersets_of_blocked && !use_fresh_solvers_ && witness_ctx_) {
         Term* wsol = witness_ctx_->tr->translate_term(sol_orig);
         witness_ctx_->solver.assert_term(witness_ctx_->solver.theory().mk_not(wsol));
     }
@@ -324,14 +410,26 @@ void CegisCoreConnective::add_blocked_solution_formula(Term* sol_orig) {
 
 LBool CegisCoreConnective::find_positive_witness_model(SamplePoint& out_pt) {
     out_pt.clear();
-    if (!witness_ctx_) return LBool::UNKNOWN;
+    std::unique_ptr<SolverContext> fresh_witness;
+    SolverContext* ctx = nullptr;
+    if (use_fresh_solvers_ || !witness_ctx_) {
+        fresh_witness = create_worker(2, /*need_models=*/true, /*need_cores=*/false);
+        for (Term* sol : blocked_sol_formulas_) {
+            Term* wsol = fresh_witness->tr->translate_term(sol);
+            fresh_witness->solver.assert_term(fresh_witness->solver.theory().mk_not(wsol));
+        }
+        ctx = fresh_witness.get();
+    } else {
+        ctx = witness_ctx_.get();
+    }
+    if (!ctx) return LBool::UNKNOWN;
     try {
-        LBool r = witness_ctx_->solver.check_sat();
+        LBool r = ctx->solver.check_sat();
         if (r != LBool::SAT) return r;
         if (!grammar_.formal_params.empty()) {
-            auto vals = witness_ctx_->solver.get_value(witness_ctx_->param_worker_terms);
+            auto vals = ctx->solver.get_value(ctx->param_worker_terms);
             if (vals.size() == grammar_.formal_params.size()) {
-                TermTranslator back(witness_ctx_->solver.theory(), th_);
+                TermTranslator back(ctx->solver.theory(), th_);
                 SamplePoint pt;
                 pt.reserve(vals.size());
                 bool ok = true;
@@ -520,8 +618,10 @@ bool CegisCoreConnective::add_atom_to_pool(Term* var_term, Term* orig_term) {
     pa.var_term = stored_var;
     pa.orig_term = stored_orig;
     pa.key_orig = key_orig;
-    pa.entail_act = entail_ctx_->register_atom(stored_orig, id);
-    pa.consist_act = consist_ctx_->register_atom(stored_orig, id);
+    if (!use_fresh_solvers_) {
+        if (entail_ctx_) pa.entail_act = entail_ctx_->register_atom(stored_orig, id);
+        if (consist_ctx_) pa.consist_act = consist_ctx_->register_atom(stored_orig, id);
+    }
     eval_atom_on_all_points(pa);
     pool_.push_back(std::move(pa));
     ++stats_.atoms_pooled;
@@ -551,6 +651,17 @@ bool CegisCoreConnective::enumerate_more_atoms(size_t target_new, uint64_t& budg
     return added > 0;
 }
 
+bool CegisCoreConnective::record_ce_point(SamplePoint pt) {
+    if (pt.empty() || pt.size() != grammar_.formal_params.size()) return false;
+    if (!ce_point_set_.insert(pt).second) return false;
+    ce_points_.add_point(std::move(pt));
+    ++stats_.ce_points_added;
+    for (PoolAtom& pa : pool_) {
+        eval_atom_on_all_points(pa);
+    }
+    return true;
+}
+
 bool CegisCoreConnective::record_counterexample_from_entail_model() {
     if (grammar_.formal_params.empty() || !entail_ctx_) return false;
     try {
@@ -565,17 +676,152 @@ bool CegisCoreConnective::record_counterexample_from_entail_model() {
             if (!cv.is_valid()) return false;
             pt.push_back(std::move(cv));
         }
-        if (!ce_point_set_.insert(pt).second) return false;
-        ce_points_.add_point(std::move(pt));
-        ++stats_.ce_points_added;
-        for (PoolAtom& pa : pool_) {
-            eval_atom_on_all_points(pa);
-        }
-        return true;
+        return record_ce_point(std::move(pt));
     } catch (...) {
         // Model extraction may fail on incomplete theories; safe to skip concrete CE caching.
         return false;
     }
+}
+
+LBool CegisCoreConnective::check_fresh_entail(const std::vector<uint32_t>& ids,
+                                              std::vector<uint32_t>* out_core,
+                                              SamplePoint* out_ce) {
+    if (out_core) out_core->clear();
+    if (out_ce) out_ce->clear();
+    try {
+        auto ctx = create_worker(0, /*need_models=*/out_ce != nullptr,
+                                 /*need_cores=*/out_core != nullptr);
+        LBool res = LBool::UNKNOWN;
+        if (out_core != nullptr) {
+            std::vector<Term*> assumps;
+            assumps.reserve(ids.size());
+            for (uint32_t id : ids) {
+                assumps.push_back(ctx->register_atom(pool_[id].orig_term, id));
+            }
+            res = ctx->solver.check_sat_assuming(assumps);
+            if (res == LBool::UNSAT) {
+                try {
+                    auto failed = ctx->solver.get_unsat_assumptions();
+                    std::unordered_set<uint32_t> seen;
+                    for (Term* ft : failed) {
+                        auto it = ctx->act_to_atom_id.find(ft);
+                        if (it != ctx->act_to_atom_id.end() && seen.insert(it->second).second) {
+                            out_core->push_back(it->second);
+                        }
+                    }
+                    std::sort(out_core->begin(), out_core->end());
+                } catch (...) {
+                    *out_core = ids;
+                    std::sort(out_core->begin(), out_core->end());
+                }
+            }
+        } else {
+            for (uint32_t id : ids) {
+                ctx->solver.assert_term(ctx->tr->translate_term(pool_[id].orig_term));
+            }
+            res = ctx->solver.check_sat();
+        }
+        if (res == LBool::SAT && out_ce && !grammar_.formal_params.empty()) {
+            try {
+                auto vals = ctx->solver.get_value(ctx->param_worker_terms);
+                if (vals.size() == grammar_.formal_params.size()) {
+                    TermTranslator back(ctx->solver.theory(), th_);
+                    SamplePoint pt;
+                    pt.reserve(vals.size());
+                    bool ok = true;
+                    for (size_t i = 0; i < vals.size(); ++i) {
+                        Term* v_src = vals[i].value ? back.translate_term(vals[i].value) : nullptr;
+                        ConcreteValue cv = SygusEvaluator::from_term_static(v_src);
+                        if (!cv.is_valid()) { ok = false; break; }
+                        pt.push_back(std::move(cv));
+                    }
+                    if (ok) *out_ce = std::move(pt);
+                }
+            } catch (...) {
+            }
+        }
+        return res;
+    } catch (...) {
+        return LBool::UNKNOWN;
+    }
+}
+
+LBool CegisCoreConnective::check_fresh_consist(const std::vector<uint32_t>& ids,
+                                               std::vector<uint32_t>* out_core) {
+    if (out_core) out_core->clear();
+    try {
+        auto ctx = create_worker(1, /*need_models=*/false, /*need_cores=*/out_core != nullptr);
+        LBool res = LBool::UNKNOWN;
+        if (out_core != nullptr) {
+            std::vector<Term*> assumps;
+            assumps.reserve(ids.size());
+            for (uint32_t id : ids) {
+                assumps.push_back(ctx->register_atom(pool_[id].orig_term, id));
+            }
+            res = ctx->solver.check_sat_assuming(assumps);
+            if (res == LBool::UNSAT) {
+                try {
+                    auto failed = ctx->solver.get_unsat_assumptions();
+                    std::unordered_set<uint32_t> seen;
+                    for (Term* ft : failed) {
+                        auto it = ctx->act_to_atom_id.find(ft);
+                        if (it != ctx->act_to_atom_id.end() && seen.insert(it->second).second) {
+                            out_core->push_back(it->second);
+                        }
+                    }
+                    std::sort(out_core->begin(), out_core->end());
+                } catch (...) {
+                    *out_core = ids;
+                    std::sort(out_core->begin(), out_core->end());
+                }
+            }
+        } else {
+            for (uint32_t id : ids) {
+                ctx->solver.assert_term(ctx->tr->translate_term(pool_[id].orig_term));
+            }
+            res = ctx->solver.check_sat();
+        }
+        return res;
+    } catch (...) {
+        return LBool::UNKNOWN;
+    }
+}
+
+std::vector<uint32_t> CegisCoreConnective::minimize_core_fresh(bool is_entail,
+                                                               std::vector<uint32_t> core) {
+    std::sort(core.begin(), core.end());
+    core.erase(std::unique(core.begin(), core.end()), core.end());
+    if (!opts_.use_core_minimize || core.size() <= 1) {
+        return core;
+    }
+    std::vector<uint32_t> unk = std::move(core);
+    std::vector<uint32_t> req;
+    while (!unk.empty() && !is_timed_out()) {
+        uint32_t cand = unk.back();
+        unk.pop_back();
+        std::vector<uint32_t> trial;
+        trial.reserve(req.size() + unk.size());
+        trial.insert(trial.end(), req.begin(), req.end());
+        trial.insert(trial.end(), unk.begin(), unk.end());
+        std::vector<uint32_t> sub_core;
+        LBool r = is_entail ? check_fresh_entail(trial, &sub_core, nullptr)
+                            : check_fresh_consist(trial, &sub_core);
+        if (r == LBool::UNSAT) {
+            std::unordered_set<uint32_t> in_sub(sub_core.begin(), sub_core.end());
+            std::vector<uint32_t> next_unk;
+            next_unk.reserve(unk.size());
+            for (uint32_t id : unk) {
+                if (in_sub.count(id) > 0) next_unk.push_back(id);
+            }
+            unk = std::move(next_unk);
+        } else {
+            req.push_back(cand);
+        }
+    }
+    for (uint32_t id : unk) req.push_back(id);
+    std::sort(req.begin(), req.end());
+    req.erase(std::unique(req.begin(), req.end()), req.end());
+    return req;
 }
 
 std::vector<uint32_t> CegisCoreConnective::build_greedy_cover(
@@ -761,11 +1007,25 @@ std::pair<LBool, Term*> CegisCoreConnective::next_solution() {
     if (opts_.allow_empty_conj && !tried_empty_conj_) {
         tried_empty_conj_ = true;
         ++stats_.entail_checks;
-        LBool er = entail_ctx_->solver.check_sat_assuming({});
+        SamplePoint empty_ce;
+        LBool er = use_fresh_solvers_
+                       ? check_fresh_entail({}, nullptr, &empty_ce)
+                       : entail_ctx_->solver.check_sat_assuming({});
         if (er == LBool::UNSAT) {
             ++stats_.consist_checks;
-            LBool cr = consist_ctx_->solver.check_sat_assuming({});
-            if (cr == LBool::SAT) {
+            LBool cr = use_fresh_solvers_
+                           ? check_fresh_consist({}, nullptr)
+                           : consist_ctx_->solver.check_sat_assuming({});
+            if (!use_fresh_solvers_ && cr == LBool::SAT) {
+                // Independent non-incremental soundness gate before accepting `true`.
+                if (check_fresh_entail({}, nullptr, &empty_ce) != LBool::UNSAT) {
+                    record_ce_point(std::move(empty_ce));
+                    er = LBool::SAT;
+                } else if (check_fresh_consist({}, nullptr) != LBool::SAT) {
+                    cr = LBool::UNSAT;
+                }
+            }
+            if (er == LBool::UNSAT && cr == LBool::SAT) {
                 Term* sol = th_.true_term();
                 if (!accept_fn_ || accept_fn_(sol)) {
                     ++stats_.solutions_found;
@@ -777,13 +1037,17 @@ std::pair<LBool, Term*> CegisCoreConnective::next_solution() {
                     }
                     return {LBool::SAT, sol};
                 }
-            } else if (cr == LBool::UNSAT) {
+            } else if (er == LBool::UNSAT && cr == LBool::UNSAT) {
                 // Side condition S itself is UNSAT -> no consistent solution can exist!
                 exhausted_ = true;
                 return {LBool::UNSAT, nullptr};
             }
         } else if (er == LBool::SAT) {
-            record_counterexample_from_entail_model();
+            if (use_fresh_solvers_) {
+                record_ce_point(std::move(empty_ce));
+            } else {
+                record_counterexample_from_entail_model();
+            }
         }
     }
 
@@ -804,13 +1068,21 @@ std::pair<LBool, Term*> CegisCoreConnective::next_solution() {
                 ext.insert(it, cand_id);
                 if (is_exact_blocked(ext)) continue;
 
-                std::vector<Term*> c_assumps;
-                c_assumps.reserve(ext.size());
-                for (uint32_t id : ext) c_assumps.push_back(pool_[id].consist_act);
                 ++stats_.consist_checks;
-                LBool cr = consist_ctx_->solver.check_sat_assuming(c_assumps);
+                std::vector<uint32_t> raw_w;
+                LBool cr = LBool::UNKNOWN;
+                if (use_fresh_solvers_) {
+                    cr = check_fresh_consist(ext, &raw_w);
+                } else {
+                    std::vector<Term*> c_assumps;
+                    c_assumps.reserve(ext.size());
+                    for (uint32_t id : ext) c_assumps.push_back(pool_[id].consist_act);
+                    cr = consist_ctx_->solver.check_sat_assuming(c_assumps);
+                }
                 if (cr == LBool::UNSAT) {
-                    auto w = extract_and_minimize_core(*consist_ctx_, ext);
+                    auto w = use_fresh_solvers_
+                                 ? minimize_core_fresh(/*is_entail=*/false, std::move(raw_w))
+                                 : extract_and_minimize_core(*consist_ctx_, ext);
                     if (w.size() == 1) pool_[w[0]].disabled = true;
                     if (false_cores_.insert(std::move(w))) ++stats_.false_cores_learned;
                     continue;
@@ -818,6 +1090,21 @@ std::pair<LBool, Term*> CegisCoreConnective::next_solution() {
                 if (cr != LBool::SAT) {
                     saw_incomplete_ = true;
                     continue;
+                }
+                if (!use_fresh_solvers_) {
+                    // Fresh consistency verification before accepting strengthening.
+                    std::vector<uint32_t> verify_w;
+                    LBool fcr = check_fresh_consist(ext, &verify_w);
+                    if (fcr == LBool::UNSAT) {
+                        auto w = minimize_core_fresh(/*is_entail=*/false, std::move(verify_w));
+                        if (w.size() == 1) pool_[w[0]].disabled = true;
+                        if (false_cores_.insert(std::move(w))) ++stats_.false_cores_learned;
+                        continue;
+                    }
+                    if (fcr != LBool::SAT) {
+                        saw_incomplete_ = true;
+                        continue;
+                    }
                 }
                 Term* sol = build_conjunction(ext);
                 mark_exact_blocked(ext);
@@ -886,23 +1173,39 @@ std::pair<LBool, Term*> CegisCoreConnective::next_solution() {
         out_added_ce = false;
         if (D.empty()) return nullptr;
 
-        std::vector<Term*> e_assumps;
-        e_assumps.reserve(D.size());
-        for (uint32_t id : D) e_assumps.push_back(pool_[id].entail_act);
-
         ++stats_.entail_checks;
-        LBool er = entail_ctx_->solver.check_sat_assuming(e_assumps);
-        if (er == LBool::SAT) {
-            out_added_ce = record_counterexample_from_entail_model();
-            return nullptr;
-        }
-        if (er == LBool::UNKNOWN) {
-            saw_incomplete_ = true;
-            return nullptr;
-        }
+        std::vector<uint32_t> U;
+        if (use_fresh_solvers_) {
+            std::vector<uint32_t> raw_core;
+            SamplePoint fresh_ce;
+            LBool er = check_fresh_entail(D, &raw_core, &fresh_ce);
+            if (er == LBool::SAT) {
+                out_added_ce = record_ce_point(std::move(fresh_ce));
+                return nullptr;
+            }
+            if (er == LBool::UNKNOWN) {
+                saw_incomplete_ = true;
+                return nullptr;
+            }
+            U = minimize_core_fresh(/*is_entail=*/true, std::move(raw_core));
+        } else {
+            std::vector<Term*> e_assumps;
+            e_assumps.reserve(D.size());
+            for (uint32_t id : D) e_assumps.push_back(pool_[id].entail_act);
 
-        // er == LBool::UNSAT: extract subset-minimal unsat core U <= D!
-        std::vector<uint32_t> U = extract_and_minimize_core(*entail_ctx_, D);
+            LBool er = entail_ctx_->solver.check_sat_assuming(e_assumps);
+            if (er == LBool::SAT) {
+                out_added_ce = record_counterexample_from_entail_model();
+                return nullptr;
+            }
+            if (er == LBool::UNKNOWN) {
+                saw_incomplete_ = true;
+                return nullptr;
+            }
+
+            // er == LBool::UNSAT: extract subset-minimal unsat core U <= D!
+            U = extract_and_minimize_core(*entail_ctx_, D);
+        }
         if (U.empty()) {
             if (!opts_.allow_empty_conj || is_exact_blocked(U)) {
                 U.push_back(D.front());
@@ -910,30 +1213,97 @@ std::pair<LBool, Term*> CegisCoreConnective::next_solution() {
         }
 
         // Check side-condition consistency: S /\ U
-        std::vector<Term*> c_assumps;
-        c_assumps.reserve(U.size());
-        for (uint32_t id : U) c_assumps.push_back(pool_[id].consist_act);
-
         ++stats_.consist_checks;
-        LBool cr = consist_ctx_->solver.check_sat_assuming(c_assumps);
-        if (cr == LBool::UNSAT) {
-            std::vector<uint32_t> W = extract_and_minimize_core(*consist_ctx_, U);
-            if (W.empty()) {
-                exhausted_ = true;
+        if (use_fresh_solvers_) {
+            std::vector<uint32_t> raw_w;
+            LBool cr = check_fresh_consist(U, &raw_w);
+            if (cr == LBool::UNSAT) {
+                std::vector<uint32_t> W = minimize_core_fresh(/*is_entail=*/false, std::move(raw_w));
+                if (W.empty()) {
+                    exhausted_ = true;
+                    return nullptr;
+                }
+                if (W.size() == 1) pool_[W[0]].disabled = true;
+                if (false_cores_.insert(std::move(W))) {
+                    ++stats_.false_cores_learned;
+                    out_learned_false_core = true;
+                }
                 return nullptr;
             }
-            if (W.size() == 1) pool_[W[0]].disabled = true;
-            if (false_cores_.insert(std::move(W))) {
-                ++stats_.false_cores_learned;
-                out_learned_false_core = true;
+            if (cr == LBool::UNKNOWN) {
+                saw_incomplete_ = true;
+                if (opts_.prune_supersets_of_blocked) blocked_supersets_.insert(U);
+                else mark_exact_blocked(U);
+                return nullptr;
             }
-            return nullptr;
-        }
-        if (cr == LBool::UNKNOWN) {
-            saw_incomplete_ = true;
-            if (opts_.prune_supersets_of_blocked) blocked_supersets_.insert(U);
-            else mark_exact_blocked(U);
-            return nullptr;
+        } else {
+            std::vector<Term*> c_assumps;
+            c_assumps.reserve(U.size());
+            for (uint32_t id : U) c_assumps.push_back(pool_[id].consist_act);
+
+            LBool cr = consist_ctx_->solver.check_sat_assuming(c_assumps);
+            if (cr == LBool::UNSAT) {
+                std::vector<uint32_t> W = extract_and_minimize_core(*consist_ctx_, U);
+                if (W.empty()) {
+                    exhausted_ = true;
+                    return nullptr;
+                }
+                if (W.size() == 1) pool_[W[0]].disabled = true;
+                if (false_cores_.insert(std::move(W))) {
+                    ++stats_.false_cores_learned;
+                    out_learned_false_core = true;
+                }
+                return nullptr;
+            }
+            if (cr == LBool::UNKNOWN) {
+                saw_incomplete_ = true;
+                if (opts_.prune_supersets_of_blocked) blocked_supersets_.insert(U);
+                else mark_exact_blocked(U);
+                return nullptr;
+            }
+
+            // Mandatory independent non-incremental soundness gate before accepting `U`:
+            // guarantees no incremental theory state leak can ever emit an unsound solution,
+            // even when `:check-abducts` is false!
+            SamplePoint verify_ce;
+            LBool fer = check_fresh_entail(U, /*out_core=*/nullptr, &verify_ce);
+            if (fer != LBool::UNSAT) {
+                // Incremental entail worker disagreed with fresh check: permanently switch
+                // to clean non-incremental mode for this session and recover cleanly.
+                use_fresh_solvers_ = true;
+                entail_ctx_.reset();
+                consist_ctx_.reset();
+                witness_ctx_.reset();
+                if (fer == LBool::SAT) {
+                    out_added_ce = record_ce_point(std::move(verify_ce));
+                } else {
+                    saw_incomplete_ = true;
+                }
+                return nullptr;
+            }
+            std::vector<uint32_t> verify_w;
+            LBool fcr = check_fresh_consist(U, &verify_w);
+            if (fcr != LBool::SAT) {
+                use_fresh_solvers_ = true;
+                entail_ctx_.reset();
+                consist_ctx_.reset();
+                witness_ctx_.reset();
+                if (fcr == LBool::UNSAT) {
+                    std::vector<uint32_t> W = minimize_core_fresh(/*is_entail=*/false, std::move(verify_w));
+                    if (W.empty()) {
+                        exhausted_ = true;
+                        return nullptr;
+                    }
+                    if (W.size() == 1) pool_[W[0]].disabled = true;
+                    if (false_cores_.insert(std::move(W))) {
+                        ++stats_.false_cores_learned;
+                        out_learned_false_core = true;
+                    }
+                } else {
+                    saw_incomplete_ = true;
+                }
+                return nullptr;
+            }
         }
 
         Term* sol = build_conjunction(U);

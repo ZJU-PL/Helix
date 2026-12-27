@@ -155,11 +155,21 @@ private:
     struct SolverContext;
 
     bool is_timed_out() const noexcept;
+    bool detect_non_incremental_theory() const;
+    std::unique_ptr<SolverContext> create_worker(int role, bool need_models, bool need_cores) const;
     void setup_workers();
     bool add_atom_to_pool(Term* var_term, Term* orig_term);
     bool enumerate_more_atoms(size_t target_new, uint64_t& budget_used);
     void eval_atom_on_all_points(PoolAtom& atom);
+    bool record_ce_point(SamplePoint pt);
     bool record_counterexample_from_entail_model();
+
+    LBool check_fresh_entail(const std::vector<uint32_t>& ids,
+                             std::vector<uint32_t>* out_core,
+                             SamplePoint* out_ce);
+    LBool check_fresh_consist(const std::vector<uint32_t>& ids,
+                              std::vector<uint32_t>* out_core);
+    std::vector<uint32_t> minimize_core_fresh(bool is_entail, std::vector<uint32_t> core);
 
     std::vector<uint32_t> build_greedy_cover(const std::unordered_set<uint32_t>& extra_forbid) const;
     std::vector<uint32_t> build_model_guided_cover(const SamplePoint& witness_pt);
@@ -181,6 +191,8 @@ private:
     bool exhausted_ = false;
     bool saw_incomplete_ = false;
     bool tried_empty_conj_ = false;
+    bool use_fresh_solvers_ = false;
+    std::string worker_logic_ = "QF_ALL";
 
     SygusGrammar grammar_;
     std::unordered_map<TermVariable*, Term*> param_to_orig_;

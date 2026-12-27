@@ -383,6 +383,81 @@ static void test_bv_string_dt_uf_abduction() {
         AbductResult r2 = solver.get_abduct("A_str2", axioms2, goal2);
         ABD_CHECK(r2.status == LBool::SAT && r2.abduct != nullptr);
         ABD_CHECK(SygusAbductSolver::check_abduct(th, axioms2, goal2, r2.abduct));
+
+        // Exact QF_SLIA regression: (declare-const s String) (get-abduct A (= (str.++ s "a") "ba"))
+        // Must return a valid, consistent, entailing abduct with BOTH check_abducts=false and true!
+        {
+            Theory th_s;
+            th_s.set_logic(Logics::value_of("QF_SLIA"));
+            Term* s1 = th_s.term(th_s.declare_fun("s", {}, th_s.get_string_sort()));
+            Term* g_ba = th_s.mk_eq(mk_bin(th_s, smtlib::STR_CONCAT, s1, th_s.string_lit("a")),
+                                    th_s.string_lit("ba"));
+
+            // With check_abducts = false (must STILL never emit unsound `(str.suffixof "ba" s)`!)
+            SygusAbductOptions opts_nc;
+            opts_nc.check_abducts = false;
+            SygusAbductSolver solv_nc(th_s, opts_nc);
+            AbductResult r_nc = solv_nc.get_abduct("A_ba_nc", {}, g_ba);
+            ABD_CHECK(r_nc.status == LBool::SAT && r_nc.abduct != nullptr);
+            ABD_CHECK(SygusAbductSolver::check_abduct(th_s, {}, g_ba, r_nc.abduct));
+
+            // With check_abducts = true
+            SygusAbductOptions opts_chk;
+            opts_chk.check_abducts = true;
+            SygusAbductSolver solv_chk(th_s, opts_chk);
+            AbductResult r_chk = solv_chk.get_abduct("A_ba_chk", {}, g_ba);
+            ABD_CHECK(r_chk.status == LBool::SAT && r_chk.abduct != nullptr);
+            ABD_CHECK(SygusAbductSolver::check_abduct(th_s, {}, g_ba, r_chk.abduct));
+        }
+
+        // Multi-candidate QF_SLIA get-abduct-next (with check_abducts = false, independently verified)
+        {
+            // STRONG mode on disjunctive string goal: multiple non-stronger abducts!
+            Theory th_s2;
+            th_s2.set_logic(Logics::value_of("QF_SLIA"));
+            Term* s2 = th_s2.term(th_s2.declare_fun("s", {}, th_s2.get_string_sort()));
+            Term* g_disj = th_s2.mk_or(
+                mk_bin(th_s2, smtlib::STR_PREFIXOF, th_s2.string_lit("a"), s2),
+                mk_bin(th_s2, smtlib::STR_SUFFIXOF, th_s2.string_lit("b"), s2));
+
+            SygusAbductOptions opts_strong;
+            opts_strong.check_abducts = false;
+            opts_strong.filter_mode = SygusFilterSolMode::STRONG;
+            SygusAbductSolver solv_strong(th_s2, opts_strong);
+            SolutionFilterStrength sf_strong(th_s2, SygusFilterSolMode::STRONG, {});
+
+            std::vector<Term*> sols_strong;
+            AbductResult rn = solv_strong.get_abduct("A_str_strong", {}, g_disj);
+            for (int k = 0; k < 3 && rn.status == LBool::SAT; ++k) {
+                ABD_CHECK(rn.abduct != nullptr);
+                ABD_CHECK(SygusAbductSolver::check_abduct(th_s2, {}, g_disj, rn.abduct));
+                ABD_CHECK(sf_strong.should_accept(rn.abduct));
+                sf_strong.add_solution(rn.abduct);
+                sols_strong.push_back(rn.abduct);
+                if (k < 2) rn = solv_strong.get_abduct_next();
+            }
+            ABD_CHECK(sols_strong.size() >= 2);
+
+            // NONE mode on `(str.contains s "a")`: multiple semantically distinct valid abducts!
+            Term* g_ctn = mk_bin(th_s2, smtlib::STR_CONTAINS, s2, th_s2.string_lit("a"));
+            SygusAbductOptions opts_none;
+            opts_none.check_abducts = false;
+            opts_none.filter_mode = SygusFilterSolMode::NONE;
+            SygusAbductSolver solv_none(th_s2, opts_none);
+            SolutionFilterStrength sf_none(th_s2, SygusFilterSolMode::NONE, {});
+
+            std::vector<Term*> sols_none;
+            AbductResult r_none = solv_none.get_abduct("A_str_none", {}, g_ctn);
+            for (int k = 0; k < 3 && r_none.status == LBool::SAT; ++k) {
+                ABD_CHECK(r_none.abduct != nullptr);
+                ABD_CHECK(SygusAbductSolver::check_abduct(th_s2, {}, g_ctn, r_none.abduct));
+                ABD_CHECK(sf_none.should_accept(r_none.abduct));
+                sf_none.add_solution(r_none.abduct);
+                sols_none.push_back(r_none.abduct);
+                if (k < 2) r_none = solv_none.get_abduct_next();
+            }
+            ABD_CHECK(sols_none.size() == 3);
+        }
     }
 
     // 4c. Datatype abduction (List: `(distinct x nil)` entails `(= x (cons (head x) (tail x)))`,
