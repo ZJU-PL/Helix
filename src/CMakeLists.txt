@@ -139,6 +139,10 @@ add_library(helix_core STATIC
     # sygus (Syntax-Guided Synthesis engine)
     sygus/sygus_rewriter.cpp
     sygus/sygus_eval.cpp
+    sygus/sygus_grammar.cpp
+    sygus/sygus_grammar_cons.cpp
+    sygus/sygus_grammar_norm.cpp
+    sygus/sygus_enumerator.cpp
     # proof
     proof/resolute_rules.cpp
     proof/proof_tracker.cpp
