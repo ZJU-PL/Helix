@@ -78,6 +78,57 @@ bool is_internal_proxy_fun(const FunctionSymbol* fn) noexcept {
     return !nm.empty() && nm[0] == '@';
 }
 
+// Identifies internal Clausifier/theory auxiliary symbols that may depend on Skolems
+// (excludes user existential @skolem. symbols).
+bool is_theory_split_aux_fun(const FunctionSymbol* fn) noexcept {
+    if (!fn) return false;
+    std::string_view nm = fn->name();
+    if (nm.empty() || nm[0] != '@') return false;
+    if (nm.starts_with("@skolem.")) return false;
+    return nm.starts_with("@str_sk_") || nm.starts_with("@div") || nm.starts_with("@to_int") ||
+           nm.starts_with("@ite.") || nm.starts_with("@bvbit") || nm.starts_with("@pb_aux.") ||
+           nm.starts_with("@nl") || nm.starts_with("@AUX") || nm.starts_with("@sygus_");
+}
+
+bool term_contains_theory_split_aux(const Term* root) {
+    if (!root) return false;
+    std::unordered_set<const Term*> vis;
+    std::vector<const Term*> st{root};
+    while (!st.empty()) {
+        const Term* t = st.back();
+        st.pop_back();
+        if (!t || !vis.insert(t).second) continue;
+        switch (t->kind()) {
+            case TermKind::Application: {
+                const auto* app = t->as_app();
+                if (is_theory_split_aux_fun(app->function())) return true;
+                for (Term* p : app->parameters()) st.push_back(p);
+                break;
+            }
+            case TermKind::Let:
+                st.push_back(t->as_let()->subterm());
+                for (Term* v : t->as_let()->values()) st.push_back(v);
+                break;
+            case TermKind::Quantified:
+                st.push_back(t->as_quant()->subformula());
+                break;
+            case TermKind::Annotated:
+                st.push_back(t->as_annot()->subterm());
+                break;
+            case TermKind::Lambda:
+                st.push_back(t->as_lambda()->subterm());
+                break;
+            case TermKind::Match:
+                st.push_back(t->as_match()->data_term());
+                for (const auto& c : t->as_match()->cases()) st.push_back(c.body);
+                break;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
 bool term_has_internal_proxy(const Term* root) {
     if (!root) return false;
     std::unordered_set<const Term*> vis;
@@ -507,6 +558,7 @@ bool SygusInstEngine::ensure_initialized(size_t qidx) {
             sk_subst[v] = sk_term;
         }
 
+        snapshot_user_aux_funs();
         const size_t atoms_before = engine_.all_atoms().size();
         Literal ce_lit = clausifier_.to_literal(ce_term, nullptr);
         if (!ce_lit.is_null()) {
@@ -527,15 +579,116 @@ bool SygusInstEngine::ensure_initialized(size_t qidx) {
             Term* ce_formula = th_.mk_implies(prem, th_.mk_not(body_k));
             clausifier_.add_derived_formula(ce_formula, source, ResoluteRule::ORACLE, "sygusInstCe");
         }
-        const auto& all_atoms = engine_.all_atoms();
-        for (size_t ai = atoms_before; ai < all_atoms.size(); ++ai) {
-            if (ce_created_atoms_.insert(all_atoms[ai]).second) {
-                ce_atom_trail_.push_back(all_atoms[ai]);
-            }
-        }
+        record_ce_created_atoms_and_aux(atoms_before);
     }
 
     return true;
+}
+
+void SygusInstEngine::snapshot_user_aux_funs() {
+    const auto& all_atoms = engine_.all_atoms();
+    auto collect_aux = [&](const Term* root) {
+        if (!root) return;
+        std::unordered_set<const Term*> vis;
+        std::vector<const Term*> st{root};
+        while (!st.empty()) {
+            const Term* t = st.back();
+            st.pop_back();
+            if (!t || !vis.insert(t).second) continue;
+            switch (t->kind()) {
+                case TermKind::Application: {
+                    const auto* app = t->as_app();
+                    const FunctionSymbol* fn = app->function();
+                    if (is_theory_split_aux_fun(fn) && !is_sygus_inst_skolem(fn)) {
+                        user_aux_funs_.insert(fn);
+                    }
+                    for (Term* p : app->parameters()) st.push_back(p);
+                    break;
+                }
+                case TermKind::Let:
+                    st.push_back(t->as_let()->subterm());
+                    for (Term* v : t->as_let()->values()) st.push_back(v);
+                    break;
+                case TermKind::Annotated:
+                    st.push_back(t->as_annot()->subterm());
+                    break;
+                case TermKind::Quantified:
+                    st.push_back(t->as_quant()->subformula());
+                    break;
+                case TermKind::Lambda:
+                    st.push_back(t->as_lambda()->subterm());
+                    break;
+                case TermKind::Match:
+                    st.push_back(t->as_match()->data_term());
+                    for (const auto& c : t->as_match()->cases()) st.push_back(c.body);
+                    break;
+                default:
+                    break;
+            }
+        }
+    };
+    for (; scanned_user_atoms_ < all_atoms.size(); ++scanned_user_atoms_) {
+        DPLLAtom* a = all_atoms[scanned_user_atoms_];
+        if (!a || ce_created_atoms_.count(a) > 0) continue;
+        Term* f = a->get_smt_formula(th_);
+        if (f && !term_contains_sygus_inst_skolem(f)) {
+            collect_aux(f);
+        }
+    }
+}
+
+void SygusInstEngine::record_ce_created_atoms_and_aux(size_t atoms_before) {
+    const auto& all_atoms = engine_.all_atoms();
+    for (size_t ai = atoms_before; ai < all_atoms.size(); ++ai) {
+        DPLLAtom* a = all_atoms[ai];
+        if (!a) continue;
+        if (ce_created_atoms_.insert(a).second) {
+            ce_atom_trail_.push_back(a);
+        }
+        Term* f = a->get_smt_formula(th_);
+        if (!f) continue;
+        std::unordered_set<const Term*> vis;
+        std::vector<const Term*> st{f};
+        while (!st.empty()) {
+            const Term* t = st.back();
+            st.pop_back();
+            if (!t || !vis.insert(t).second) continue;
+            switch (t->kind()) {
+                case TermKind::Application: {
+                    const auto* app = t->as_app();
+                    const FunctionSymbol* fn = app->function();
+                    if (is_theory_split_aux_fun(fn) && !is_sygus_inst_skolem(fn) &&
+                        user_aux_funs_.count(fn) == 0) {
+                        if (sygus_inst_skolems_.insert(fn).second) {
+                            skolem_trail_.push_back(fn);
+                        }
+                    }
+                    for (Term* p : app->parameters()) st.push_back(p);
+                    break;
+                }
+                case TermKind::Let:
+                    st.push_back(t->as_let()->subterm());
+                    for (Term* v : t->as_let()->values()) st.push_back(v);
+                    break;
+                case TermKind::Annotated:
+                    st.push_back(t->as_annot()->subterm());
+                    break;
+                case TermKind::Quantified:
+                    st.push_back(t->as_quant()->subformula());
+                    break;
+                case TermKind::Lambda:
+                    st.push_back(t->as_lambda()->subterm());
+                    break;
+                case TermKind::Match:
+                    st.push_back(t->as_match()->data_term());
+                    for (const auto& c : t->as_match()->cases()) st.push_back(c.body);
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+    scanned_user_atoms_ = all_atoms.size();
 }
 
 int32_t SygusInstEngine::compute_first_skolem_decision_level() const {
@@ -550,7 +703,7 @@ int32_t SygusInstEngine::compute_first_skolem_decision_level() const {
             continue;
         }
         Term* f = a->get_smt_formula(th_);
-        if (!f || term_contains_sygus_inst_skolem(f)) {
+        if (!f || term_contains_sygus_inst_skolem(f) || term_contains_theory_split_aux(f)) {
             first_lvl = std::min(first_lvl, a->decide_level);
         }
     }
@@ -586,14 +739,10 @@ bool SygusInstEngine::emit_eval_unfolding(Literal guard_lit, Literal ce_lit,
     Term* ce_f = ce_lit.get_smt_formula(th_);
     Term* prem = (guard_f == th_.true_term()) ? ce_f : th_.mk_and(guard_f, ce_f);
     Term* lemma = th_.mk_implies(prem, th_.mk_not(conj));
+    snapshot_user_aux_funs();
     const size_t atoms_before = engine_.all_atoms().size();
     clausifier_.add_derived_formula(lemma, source, ResoluteRule::ORACLE, "sygusInstEval");
-    const auto& all_atoms = engine_.all_atoms();
-    for (size_t ai = atoms_before; ai < all_atoms.size(); ++ai) {
-        if (ce_created_atoms_.insert(all_atoms[ai]).second) {
-            ce_atom_trail_.push_back(all_atoms[ai]);
-        }
-    }
+    record_ce_created_atoms_and_aux(atoms_before);
     return true;
 }
 
@@ -936,9 +1085,10 @@ bool SygusInstEngine::final_check(bool& out_added_inst) {
                 if (!refutes) return false;
             }
 
-            const bool already_emitted = (qt_.inst_seen_.count(inst_body) > 0);
+            const bool already_emitted = (entry.inst_seen.count(inst_body) > 0);
             if (already_emitted) {
-                // Already emitted P(t), yet M still assigns M(k) == M(t): block k = t under ce_lit.
+                // Already emitted guard_lit => P(t) for this exact quantifier entry, yet M still
+                // assigns M(k) == M(t): block k = t under ce_lit.
                 if (matches_skolem_model && entry.has_ce_lit) {
                     if (emit_eval_unfolding(guard_lit, entry.ce_lit, entry.skolems, tuple, source,
                                             entry)) {
@@ -948,7 +1098,7 @@ bool SygusInstEngine::final_check(bool& out_added_inst) {
                 return false;
             }
 
-            qt_.inst_seen_.insert(inst_body);
+            entry.inst_seen.insert(inst_body);
             ++entry.inst_count;
             ++qt_.quants_[qidx].inst_count;
             ++total_insts_;
@@ -1227,16 +1377,31 @@ void SygusInstEngine::pop(size_t new_num_quants) {
         if (ep && ep->initialized) {
             ep->inst_count = 0;
             ep->satisfied = false;
+            ep->inst_seen.clear();
             ep->eval_blocked_seen.clear();
         }
     }
     pending_ce_suggestion_ = Literal();
+    user_aux_funs_.clear();
+    scanned_user_atoms_ = 0;
     rounds_ = 0;
     rewriter_.clear_cache();
     invalidate_verified();
 }
 
+void SygusInstEngine::start_check() noexcept {
+    rounds_ = 0;
+    pending_ce_suggestion_ = Literal();
+    for (auto& ep : entries_) {
+        if (ep && ep->initialized) {
+            ep->inst_count = 0;
+        }
+    }
+    invalidate_verified();
+}
+
 void SygusInstEngine::backtrack_all() {
+    rounds_ = 0;
     pending_ce_suggestion_ = Literal();
     invalidate_verified();
 }

@@ -308,6 +308,41 @@ void test_quantified_lia_and_sat_termination() {
         CHECK(run_one(q_open, {{":sygus-inst", "only"}}) != "unsat");
     }
 
+    // 4e. Distinct guarded quantifiers sharing identical inst_body (forall vs not-exists):
+    //     must track emitted instances per quantifier entry so eval-unfolding is never emitted
+    //     for a quantifier whose own guarded instantiation was not asserted!
+    {
+        const std::string q_guarded_dup = R"(
+            (set-logic ALL)
+            (declare-fun P (Bool) Bool)
+            (declare-const g Bool)
+            (assert (or g (forall ((b Bool)) (P b))))
+            (assert (or (not g) (not (exists ((b Bool)) (not (P b))))))
+            (assert (not (P true)))
+            (assert (P false))
+            (check-sat)
+        )";
+        CHECK(run_one(q_guarded_dup, {{":sygus-inst", "only"}}) == "unsat");
+        CHECK(run_one(q_guarded_dup, {{":sygus-inst", "only"}, {":sygus-inst-mode", "priority-eval"}}) == "unsat");
+    }
+
+    // 4f. Distinct guarded quantifiers with different arities sharing identical inst_body:
+    //     forall ((b Bool)) (P b) vs forall ((b Bool) (u Bool)) (P b).
+    {
+        const std::string q_guarded_arity = R"(
+            (set-logic ALL)
+            (declare-fun P (Bool) Bool)
+            (declare-const g Bool)
+            (assert (or g (forall ((b Bool)) (P b))))
+            (assert (or (not g) (forall ((b Bool) (u Bool)) (P b))))
+            (assert (not (P true)))
+            (assert (P false))
+            (check-sat)
+        )";
+        CHECK(run_one(q_guarded_arity, {{":sygus-inst", "only"}}) == "unsat");
+        CHECK(run_one(q_guarded_arity, {{":sygus-inst", "only"}, {":sygus-inst-mode", "priority-eval"}}) == "unsat");
+    }
+
     std::cout << "[PASS] test_quantified_lia_and_sat_termination\n";
     ++g_passed;
 }
@@ -495,6 +530,24 @@ void test_options_and_incremental_push_pop() {
             (check-sat)
         )";
         CHECK(run_one(q, {{":sygus-inst", "only"}}) == "sat");
+    }
+
+    // 6e. Incremental multi-check-sat WITHOUT push()/pop():
+    //     1st check-sat exhausts SyGuS-Inst rounds (unknown); 2nd check-sat after asserting a
+    //     refutable NIA quantifier must reset rounds_ and return unsat!
+    {
+        const std::string q = R"(
+            (set-logic UFNIA)
+            (declare-fun P (Int) Bool)
+            (assert (forall ((x Int)) (P x)))
+            (check-sat)
+            (assert (forall ((y Int)) (> (* y y) 0)))
+            (check-sat)
+        )";
+        auto res = run_smtlib(q, {{":sygus-inst", "only"}});
+        CHECK(res.size() == 2);
+        CHECK(res[0] == "unknown");
+        CHECK(res[1] == "unsat");
     }
 
     std::cout << "[PASS] test_options_and_incremental_push_pop\n";

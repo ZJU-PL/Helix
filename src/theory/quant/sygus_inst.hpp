@@ -65,6 +65,7 @@ public:
     Literal get_suggestion() const noexcept;
 
     // Incremental scope management.
+    void start_check() noexcept;
     void push();
     void pop(size_t new_num_quants);
     void backtrack_all();
@@ -90,6 +91,7 @@ private:
         uint32_t window_budget = 12;
         uint32_t inst_count = 0;
         bool satisfied = false;
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> inst_seen;
         std::unordered_set<Term*, TermPtrHash, TermPtrEq> eval_blocked_seen;
 
         void reset() {
@@ -108,12 +110,15 @@ private:
             window_budget = 12;
             inst_count = 0;
             satisfied = false;
+            inst_seen.clear();
             eval_blocked_seen.clear();
         }
     };
 
     void ensure_entry_slot(size_t qidx);
     bool ensure_initialized(size_t qidx);
+    void snapshot_user_aux_funs();
+    void record_ce_created_atoms_and_aux(size_t atoms_before);
     void collect_grammar_seeds(Term* body,
                                const std::vector<TermVariable*>& vars,
                                std::vector<Term*>& out_terms,
@@ -149,6 +154,10 @@ private:
     std::unordered_set<const DPLLAtom*> ce_created_atoms_;
     std::vector<const DPLLAtom*> ce_atom_trail_;
     std::vector<size_t> ce_atom_marks_;
+
+    // Amortized O(1) tracker of pre-existing non-Skolem theory aux symbols.
+    std::unordered_set<const FunctionSymbol*> user_aux_funs_;
+    size_t scanned_user_atoms_ = 0;
 
     std::vector<size_t> init_trail_;
     std::vector<size_t> init_marks_;

@@ -77,6 +77,7 @@ public:
     size_t num_triggers() const noexcept { return triggers_.size(); }
 
     // ITheory interface
+    Clause* start_check() override;
     Clause* set_literal(Literal) override { invalidate_mbqi(); return nullptr; }
     void backtrack_literal(Literal) override { invalidate_mbqi(); }
     Clause* checkpoint() override;

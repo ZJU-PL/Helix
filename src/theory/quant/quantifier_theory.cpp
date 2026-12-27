@@ -265,6 +265,11 @@ void QuantifierTheory::extract_quant_equalities(QuantEntry& qe) {
     }
 }
 
+Clause* QuantifierTheory::start_check() {
+    if (sygus_inst_) sygus_inst_->start_check();
+    return nullptr;
+}
+
 Clause* QuantifierTheory::checkpoint() {
     if (is_sygus_inst_only()) return nullptr;
     if (inst_method_ != INST_EMATCHING_EAGER || quants_.empty()) return nullptr;
