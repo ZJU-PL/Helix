@@ -36,6 +36,11 @@ namespace helix {
 
 namespace opt { class OptContext; }
 namespace chc { class ChcSolver; }
+namespace sygus {
+class SygusSolver;
+class SygusAbductSolver;
+class FindSynthSolver;
+} // namespace sygus
 
 struct RecFunDef {
     FunctionSymbol* fn = nullptr;
@@ -101,6 +106,7 @@ public:
     opt::OptContext* opt_context() const noexcept { return opt_ctx_.get(); }
     void ensure_opt_ctx();
     chc::ChcSolver* chc_solver() const noexcept { return chc_solver_.get(); }
+    sygus::SygusSolver* sygus_solver() const noexcept { return sygus_solver_.get(); }
     // Initial-value (phase) hint for the next check-sat calls: `var` is Bool-sorted (preferred
     // polarity) or a theory term (preferred equality atom `var = value`). Hints are search guidance
     // only and never change satisfiability.
@@ -146,6 +152,30 @@ public:
     void block_model(BlockModelsMode mode) override;
     void block_model_values(std::span<Term* const> terms) override;
     TimeoutCoreResult get_timeout_core(std::span<Term* const> assumptions = {}) override;
+    void synth_fun(std::string_view name,
+                   std::span<TermVariable* const> params,
+                   Sort* ret_sort,
+                   const sygus::SygusGrammar* grammar = nullptr) override;
+    void synth_inv(std::string_view name,
+                   std::span<TermVariable* const> params,
+                   const sygus::SygusGrammar* grammar = nullptr) override;
+    void declare_sygus_var(TermVariable* var) override;
+    void add_sygus_constraint(Term* constraint) override;
+    void add_sygus_assume(Term* assumption) override;
+    void add_inv_constraint(FunctionSymbol* inv_fn,
+                            FunctionSymbol* pre_fn,
+                            FunctionSymbol* trans_fn,
+                            FunctionSymbol* post_fn) override;
+    SynthResult check_synth() override;
+    SynthResult check_synth_next() override;
+    void set_sygus_feature(std::string_view feature, bool enabled) override;
+    AbductResult get_abduct(std::string_view name,
+                            Term* goal,
+                            const sygus::SygusGrammar* grammar = nullptr) override;
+    AbductResult get_abduct_next() override;
+    Term* find_synth(std::string_view target,
+                     const sygus::SygusGrammar* grammar = nullptr) override;
+    Term* find_synth_next() override;
     void clone_declarations_to(HelixSolver& checker);
     std::vector<ModelBuilder::FuncInterpData> get_model_func_interps();
     std::vector<std::pair<Sort*, std::vector<Term*>>> get_model_sort_universes();
@@ -264,6 +294,8 @@ private:
                              std::string& out_error);
     LBool check_sat_internal(bool has_assumptions, std::span<Term* const> assumptions);
     Term* simplify_term_rec(Term* t);
+    sygus::SygusSolver& ensure_sygus_solver();
+    void invalidate_abduct_and_find_synth() noexcept;
 
     std::unique_ptr<LogProxy> owned_logger_;
     std::unique_ptr<OptionMap> owned_options_;
@@ -294,6 +326,9 @@ private:
 #endif
     std::unique_ptr<opt::OptContext> opt_ctx_;
     std::unique_ptr<chc::ChcSolver> chc_solver_;
+    std::unique_ptr<sygus::SygusSolver> sygus_solver_;
+    std::unique_ptr<sygus::SygusAbductSolver> abduct_solver_;
+    std::unique_ptr<sygus::FindSynthSolver> find_synth_solver_;
     std::unique_ptr<ModelBuilder> model_;
     std::unique_ptr<HelixSolver> timeout_core_model_solver_;
     OnClauseCallback on_clause_cb_;
@@ -325,6 +360,8 @@ private:
     bool record_farkas_ = false;
     bool model_valid_ = false;
     bool model_available_ = false;
+    bool sygus_filter_sol_explicit_ = false;
+    bool sygus_grammar_use_disj_explicit_ = false;
     LBool last_result_ = LBool::UNKNOWN;
     ReasonUnknown reason_unknown_ = ReasonUnknown::NONE;
     uint32_t stack_level_ = 0;

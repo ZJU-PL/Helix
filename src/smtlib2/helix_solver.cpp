@@ -18,6 +18,9 @@
 #include "proof/proof_engine.hpp"
 #include "sat/lrat_proof.hpp"
 #include "sat/sat_solver_factory.hpp"
+#include "sygus/find_synth.hpp"
+#include "sygus/sygus_abduct.hpp"
+#include "sygus/sygus_solver.hpp"
 #include "theory/fp/fp_rewriter.hpp"
 #include "theory/strings/string_rewriter.hpp"
 
@@ -549,11 +552,17 @@ void HelixSolver::set_logic(const std::string& logic) {
     if (!l.is_supported_by_helix()) {
         throw SMTLIBException("Unsupported logic: " + logic);
     }
+    invalidate_abduct_and_find_synth();
     theory_.set_logic(l);
 }
 
 void HelixSolver::set_option(std::string_view opt, const OptionValue& value) {
     options_.set(opt, value);
+    if (opt == smtlib::SYGUS_FILTER_SOL) {
+        sygus_filter_sol_explicit_ = true;
+    } else if (opt == smtlib::SYGUS_GRAMMAR_USE_DISJ) {
+        sygus_grammar_use_disj_explicit_ = true;
+    }
     if (opt == smtlib::GLOBAL_DECLARATIONS) {
         theory_.set_global_declarations(options_.global_declarations());
     } else if (opt == smtlib::RANDOM_SEED && engine_) {
@@ -698,7 +707,10 @@ void HelixSolver::define_fun(std::string_view fun, std::span<TermVariable* const
             theory_.validate_sort_for_logic(v->sort(), "define-fun " + std::string(fun));
         }
         theory_.validate_sort_for_logic(result_sort, "define-fun " + std::string(fun));
-        theory_.validate_term_for_logic(definition);
+        // Allow SyGuS helper define-funs to reference synthesized functions in non-UF logics.
+        if (!(sygus_solver_ && sygus_solver_->has_synth_funs())) {
+            theory_.validate_term_for_logic(definition);
+        }
     }
     theory_.define_fun(fun, params, result_sort, definition);
 }
@@ -706,7 +718,8 @@ void HelixSolver::define_fun(std::string_view fun, std::span<TermVariable* const
 void HelixSolver::define_fun_rec(FunctionSymbol* fn, std::span<TermVariable* const> params, Term* body) {
     ensure_logic();
     if (!fn || !body) throw SMTLIBException("Invalid define-fun-rec definition");
-    if (options_.strict_logic_check()) {
+    const bool in_sygus = sygus_solver_ && sygus_solver_->has_synth_funs();
+    if (options_.strict_logic_check() && !in_sygus) {
         theory_.validate_term_for_logic(body);
     }
     if (theory_.is_ira() && fn->return_sort()->real_sort()->is_real_sort() &&
@@ -717,9 +730,12 @@ void HelixSolver::define_fun_rec(FunctionSymbol* fn, std::span<TermVariable* con
     Term* lhs = args.empty() ? theory_.term(fn) : theory_.term(fn, args);
     Term* eq = theory_.mk_eq(lhs, body);
     rec_fun_defs_.push_back(RecFunDef{fn, std::vector<TermVariable*>(params.begin(), params.end()), body});
+    invalidate_abduct_and_find_synth();
     if (!can_use_chc()) {
         Term* ax = params.empty() ? eq : static_cast<Term*>(theory_.forall(params, eq));
-        assert_term(ax);
+        if (!in_sygus) {
+            assert_term(ax);
+        }
         rec_fun_axioms_.push_back(ax);
     } else {
         chc_model_active_ = false;
@@ -757,6 +773,7 @@ void HelixSolver::add_fp_rule(Term* rule, std::string_view name) {
     chc_model_active_ = false;
     model_valid_ = false;
     model_available_ = false;
+    invalidate_abduct_and_find_synth();
     timeout_core_model_solver_.reset();
     last_result_ = LBool::UNKNOWN;
     last_was_chc_query_ = false;
@@ -949,6 +966,7 @@ void HelixSolver::push(uint32_t levels) {
         if (mcsat_bridge_) mcsat_bridge_->push();
 #endif
         if (opt_ctx_) opt_ctx_->push();
+        if (sygus_solver_) sygus_solver_->push(1);
         assertion_marks_.push_back(assertions_.size());
         named_assertion_marks_.push_back(named_assertions_.size());
         named_term_marks_.push_back(named_term_order_.size());
@@ -961,6 +979,7 @@ void HelixSolver::push(uint32_t levels) {
     }
     model_valid_ = false;
     model_available_ = false;
+    invalidate_abduct_and_find_synth();
     timeout_core_model_solver_.reset();
     bv_model_active_ = false;
     dl_model_active_ = false;
@@ -998,6 +1017,7 @@ void HelixSolver::pop(uint32_t levels) {
         if (mcsat_bridge_) mcsat_bridge_->pop_to(stack_level_);
 #endif
         if (opt_ctx_) opt_ctx_->pop(1);
+        if (sygus_solver_) sygus_solver_->pop(1);
         assertions_.resize(assertion_marks_.back());
         assertion_names_.resize(assertion_marks_.back());
         assertion_marks_.pop_back();
@@ -1036,6 +1056,7 @@ void HelixSolver::pop(uint32_t levels) {
     }
     model_valid_ = false;
     model_available_ = false;
+    invalidate_abduct_and_find_synth();
     timeout_core_model_solver_.reset();
     bv_model_active_ = false;
     dl_model_active_ = false;
@@ -1093,6 +1114,7 @@ LBool HelixSolver::assert_term(Term* term) {
     }
     model_valid_ = false;
     model_available_ = false;
+    invalidate_abduct_and_find_synth();
     timeout_core_model_solver_.reset();
     bv_model_active_ = false;
     dl_model_active_ = false;
@@ -3503,6 +3525,10 @@ void HelixSolver::reset() {
     chc_solver_.reset();
     chc_model_active_ = false;
     last_was_chc_query_ = false;
+    sygus_solver_.reset();
+    invalidate_abduct_and_find_synth();
+    sygus_filter_sol_explicit_ = false;
+    sygus_grammar_use_disj_explicit_ = false;
     rec_fun_defs_.clear();
     rec_fun_def_marks_.clear();
     rec_fun_axioms_.clear();
@@ -3542,6 +3568,8 @@ void HelixSolver::reset_assertions() {
     chc_solver_.reset();
     chc_model_active_ = false;
     last_was_chc_query_ = false;
+    if (sygus_solver_) sygus_solver_->reset();
+    invalidate_abduct_and_find_synth();
     rec_fun_def_marks_.clear();
     rec_fun_axioms_.clear();
     rec_fun_axiom_marks_.clear();
@@ -3665,6 +3693,236 @@ std::string HelixSolver::format_statistics_short() const {
        << " terms=" << theory_.num_terms()
        << ' ' << stats_.format_short();
     return os.str();
+}
+
+// =========================================================================
+// SyGuS, Abduction, and FindSynth Script Overrides
+// =========================================================================
+
+namespace {
+
+sygus::RewriteLevel map_sygus_rewriter_mode(SygusRewriterMode mode) noexcept {
+    switch (mode) {
+        case SygusRewriterMode::NONE:     return sygus::RewriteLevel::NONE;
+        case SygusRewriterMode::BASIC:    return sygus::RewriteLevel::BASIC;
+        case SygusRewriterMode::EXTENDED: return sygus::RewriteLevel::EXTENDED;
+    }
+    return sygus::RewriteLevel::EXTENDED;
+}
+
+} // namespace
+
+void HelixSolver::invalidate_abduct_and_find_synth() noexcept {
+    abduct_solver_.reset();
+    find_synth_solver_.reset();
+}
+
+sygus::SygusSolver& HelixSolver::ensure_sygus_solver() {
+    ensure_logic();
+    if (!sygus_solver_) {
+        sygus_solver_ = std::make_unique<sygus::SygusSolver>(theory_, options_, &timeout_);
+        if (stack_level_ > 0) {
+            sygus_solver_->push(stack_level_);
+        }
+    }
+    return *sygus_solver_;
+}
+
+void HelixSolver::synth_fun(std::string_view name,
+                            std::span<TermVariable* const> params,
+                            Sort* ret_sort,
+                            const sygus::SygusGrammar* grammar) {
+    // SygusSolver::synth_fun declares `fn` directly on `theory_`, bypassing `strict_logic_check_`
+    // UF restrictions so non-UF SyGuS logics (LIA, BV, SLIA, QF_LIA, QF_BV, ...) work seamlessly.
+    ensure_sygus_solver().synth_fun(name, params, ret_sort, grammar);
+}
+
+void HelixSolver::synth_inv(std::string_view name,
+                            std::span<TermVariable* const> params,
+                            const sygus::SygusGrammar* grammar) {
+    ensure_sygus_solver().synth_inv(name, params, grammar);
+}
+
+void HelixSolver::declare_sygus_var(TermVariable* var) {
+    ensure_sygus_solver().declare_sygus_var(var);
+}
+
+void HelixSolver::add_sygus_constraint(Term* constraint) {
+    if (constraint && theory_.has_defined_funs()) {
+        constraint = expand_definitions(theory_, constraint);
+    }
+    ensure_sygus_solver().add_constraint(constraint);
+}
+
+void HelixSolver::add_sygus_assume(Term* assumption) {
+    if (assumption && theory_.has_defined_funs()) {
+        assumption = expand_definitions(theory_, assumption);
+    }
+    ensure_sygus_solver().add_assume(assumption);
+}
+
+void HelixSolver::add_inv_constraint(FunctionSymbol* inv_fn,
+                                     FunctionSymbol* pre_fn,
+                                     FunctionSymbol* trans_fn,
+                                     FunctionSymbol* post_fn) {
+    ensure_sygus_solver().add_inv_constraint(inv_fn, pre_fn, trans_fn, post_fn);
+}
+
+void HelixSolver::set_sygus_feature(std::string_view feature, bool enabled) {
+    if (!ensure_sygus_solver().set_feature(feature, enabled)) {
+        throw UnsupportedOperationException("Unsupported SyGuS feature: " + std::string(feature));
+    }
+}
+
+SynthResult HelixSolver::check_synth() {
+    auto& sy = ensure_sygus_solver();
+    reason_unknown_ = ReasonUnknown::NONE;
+    timeout_.reset_cancel();
+    timeout_.set_timeout_ms(options_.timeout_ms());
+    sy.set_timeout_handler(&timeout_);
+
+    if (rec_fun_axioms_.size() == rec_fun_defs_.size()) {
+        sy.set_rec_fun_axioms(rec_fun_axioms_);
+    } else {
+        std::vector<Term*> all_axioms = rec_fun_axioms_;
+        for (size_t i = rec_fun_axioms_.size(); i < rec_fun_defs_.size(); ++i) {
+            const auto& d = rec_fun_defs_[i];
+            std::vector<Term*> args(d.params.begin(), d.params.end());
+            Term* lhs = args.empty() ? theory_.term(d.fn) : theory_.term(d.fn, args);
+            Term* eq = theory_.mk_eq(lhs, d.body);
+            all_axioms.push_back(d.params.empty() ? eq : static_cast<Term*>(theory_.forall(d.params, eq)));
+        }
+        sy.set_rec_fun_axioms(all_axioms);
+    }
+
+    SynthResult res = sy.check_synth();
+    if (res.status == SynthStatus::UNKNOWN) {
+        reason_unknown_ = unknown_reason_from_timeout();
+        if (reason_unknown_ == ReasonUnknown::NONE) {
+            reason_unknown_ = ReasonUnknown::INCOMPLETE;
+        }
+    }
+    return res;
+}
+
+SynthResult HelixSolver::check_synth_next() {
+    auto& sy = ensure_sygus_solver();
+    reason_unknown_ = ReasonUnknown::NONE;
+    timeout_.reset_cancel();
+    timeout_.set_timeout_ms(options_.timeout_ms());
+    sy.set_timeout_handler(&timeout_);
+
+    if (rec_fun_axioms_.size() == rec_fun_defs_.size()) {
+        sy.set_rec_fun_axioms(rec_fun_axioms_);
+    } else {
+        std::vector<Term*> all_axioms = rec_fun_axioms_;
+        for (size_t i = rec_fun_axioms_.size(); i < rec_fun_defs_.size(); ++i) {
+            const auto& d = rec_fun_defs_[i];
+            std::vector<Term*> args(d.params.begin(), d.params.end());
+            Term* lhs = args.empty() ? theory_.term(d.fn) : theory_.term(d.fn, args);
+            Term* eq = theory_.mk_eq(lhs, d.body);
+            all_axioms.push_back(d.params.empty() ? eq : static_cast<Term*>(theory_.forall(d.params, eq)));
+        }
+        sy.set_rec_fun_axioms(all_axioms);
+    }
+
+    SynthResult res = sy.check_synth_next();
+    if (res.status == SynthStatus::UNKNOWN) {
+        reason_unknown_ = unknown_reason_from_timeout();
+        if (reason_unknown_ == ReasonUnknown::NONE) {
+            reason_unknown_ = ReasonUnknown::INCOMPLETE;
+        }
+    }
+    return res;
+}
+
+AbductResult HelixSolver::get_abduct(std::string_view name,
+                                     Term* goal,
+                                     const sygus::SygusGrammar* grammar) {
+    ensure_logic();
+    reason_unknown_ = ReasonUnknown::NONE;
+    timeout_.reset_cancel();
+    timeout_.set_timeout_ms(options_.timeout_ms());
+
+    sygus::SygusAbductOptions aopts;
+    aopts.filter_mode = (sygus_filter_sol_explicit_ ||
+                         options_.sygus_filter_sol() != SygusFilterSolMode::NONE)
+                            ? options_.sygus_filter_sol()
+                            : SygusFilterSolMode::STRONG;
+    aopts.use_disj = sygus_grammar_use_disj_explicit_ ? options_.sygus_grammar_use_disj() : false;
+    aopts.check_abducts = options_.check_abducts();
+    aopts.add_const_grammar = options_.sygus_add_const_grammar();
+    aopts.min_grammar = options_.sygus_min_grammar();
+    aopts.rewriter_level = map_sygus_rewriter_mode(options_.sygus_rewriter());
+    aopts.max_size = options_.sygus_max_size() > 0
+                         ? static_cast<uint32_t>(options_.sygus_max_size())
+                         : 0u;
+    aopts.timeout = &timeout_;
+
+    abduct_solver_ = std::make_unique<sygus::SygusAbductSolver>(theory_, std::move(aopts));
+    AbductResult res = abduct_solver_->get_abduct(name, assertions_, goal, grammar);
+    if (res.status == LBool::UNKNOWN) {
+        reason_unknown_ = unknown_reason_from_timeout();
+        if (reason_unknown_ == ReasonUnknown::NONE) {
+            reason_unknown_ = ReasonUnknown::INCOMPLETE;
+        }
+    }
+    return res;
+}
+
+AbductResult HelixSolver::get_abduct_next() {
+    ensure_logic();
+    if (!abduct_solver_) {
+        return AbductResult{LBool::UNSAT, "", nullptr};
+    }
+    reason_unknown_ = ReasonUnknown::NONE;
+    timeout_.reset_cancel();
+    timeout_.set_timeout_ms(options_.timeout_ms());
+
+    AbductResult res = abduct_solver_->get_abduct_next();
+    if (res.status == LBool::UNKNOWN) {
+        reason_unknown_ = unknown_reason_from_timeout();
+        if (reason_unknown_ == ReasonUnknown::NONE) {
+            reason_unknown_ = ReasonUnknown::INCOMPLETE;
+        }
+    }
+    return res;
+}
+
+Term* HelixSolver::find_synth(std::string_view target,
+                              const sygus::SygusGrammar* grammar) {
+    ensure_logic();
+    sygus::FindSynthTarget ft = sygus::FindSynthTarget::ENUM;
+    if (!sygus::parse_find_synth_target(target, ft)) {
+        throw SMTLIBException("Invalid find-synth target: " + std::string(target));
+    }
+    reason_unknown_ = ReasonUnknown::NONE;
+    timeout_.reset_cancel();
+    timeout_.set_timeout_ms(options_.timeout_ms());
+
+    sygus::FindSynthOptions fopts;
+    if (options_.random_seed() != 0) {
+        fopts.seed = static_cast<uint64_t>(options_.random_seed());
+    }
+    fopts.max_size = options_.sygus_max_size() > 0
+                         ? static_cast<uint32_t>(options_.sygus_max_size())
+                         : 0u;
+    fopts.rewriter_level = map_sygus_rewriter_mode(options_.sygus_rewriter());
+    fopts.timeout = &timeout_;
+
+    find_synth_solver_ = std::make_unique<sygus::FindSynthSolver>(theory_, std::move(fopts));
+    return find_synth_solver_->find_synth(ft, grammar, assertions_);
+}
+
+Term* HelixSolver::find_synth_next() {
+    ensure_logic();
+    if (!find_synth_solver_) {
+        return nullptr;
+    }
+    reason_unknown_ = ReasonUnknown::NONE;
+    timeout_.reset_cancel();
+    timeout_.set_timeout_ms(options_.timeout_ms());
+    return find_synth_solver_->find_synth_next();
 }
 
 } // namespace helix
