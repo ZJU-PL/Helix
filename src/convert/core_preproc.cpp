@@ -534,6 +534,75 @@ Term* factor_common_conjuncts(Theory& th, Term* formula, size_t max_nodes) {
 
 // ---------------------- EPartition & EqLearner ----------------------
 
+namespace {
+
+// Incremental union-find for O(alpha(N)) multi-way EPartition meet without quadratic rebuilds.
+struct IncrementalEPartitionUF {
+    std::unordered_map<Term*, uint32_t, TermPtrHash, TermPtrEq> id;
+    std::vector<Term*> terms;
+    std::vector<uint32_t> parent;
+
+    bool empty() const noexcept { return terms.empty(); }
+
+    uint32_t get(Term* t) {
+        auto [it, ins] = id.emplace(t, static_cast<uint32_t>(terms.size()));
+        if (ins) {
+            terms.push_back(t);
+            parent.push_back(it->second);
+        }
+        return it->second;
+    }
+
+    uint32_t find(uint32_t x) noexcept {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    }
+
+    void unite_ids(uint32_t x, uint32_t y) noexcept {
+        x = find(x);
+        y = find(y);
+        if (x != y) {
+            if (terms[y]->id() < terms[x]->id()) std::swap(x, y);
+            parent[y] = x;
+        }
+    }
+
+    void absorb(const EPartition& part) {
+        for (const auto& cls : part.classes) {
+            if (cls.size() < 2) continue;
+            const uint32_t r = get(cls[0]);
+            for (size_t i = 1; i < cls.size(); ++i) {
+                unite_ids(r, get(cls[i]));
+            }
+        }
+    }
+
+    EPartition to_partition() {
+        EPartition res;
+        if (terms.size() < 2) return res;
+        std::unordered_map<uint32_t, std::vector<Term*>> groups;
+        groups.reserve(terms.size());
+        for (uint32_t i = 0; i < terms.size(); ++i) {
+            groups[find(i)].push_back(terms[i]);
+        }
+        res.classes.reserve(groups.size());
+        for (auto& [_, g] : groups) {
+            if (g.size() >= 2) {
+                std::sort(g.begin(), g.end(), term_id_less);
+                res.classes.push_back(std::move(g));
+            }
+        }
+        std::sort(res.classes.begin(), res.classes.end(),
+                  [](const auto& a, const auto& b) { return a[0]->id() < b[0]->id(); });
+        return res;
+    }
+};
+
+} // namespace
+
 EPartition EPartition::make_eq(Term* a, Term* b) {
     EPartition p;
     if (!a || !b || a == b) return p;
@@ -546,67 +615,27 @@ EPartition EPartition::meet(const EPartition& p1, const EPartition& p2) {
     if (p1.empty()) return p2;
     if (p2.empty()) return p1;
 
-    std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> id;
-    std::vector<Term*> terms;
-    std::vector<size_t> parent;
-    auto get = [&](Term* t) -> size_t {
-        auto [it, ins] = id.emplace(t, terms.size());
-        if (ins) {
-            terms.push_back(t);
-            parent.push_back(it->second);
-        }
-        return it->second;
-    };
-    auto find = [&](size_t x) -> size_t {
-        while (parent[x] != x) {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        return x;
-    };
-    auto unite = [&](size_t x, size_t y) {
-        x = find(x);
-        y = find(y);
-        if (x != y) {
-            if (terms[y]->id() < terms[x]->id()) std::swap(x, y);
-            parent[y] = x;
-        }
-    };
-    for (const auto* part : {&p1, &p2}) {
-        for (const auto& cls : part->classes) {
-            if (cls.size() < 2) continue;
-            size_t r = get(cls[0]);
-            for (size_t i = 1; i < cls.size(); ++i) unite(r, get(cls[i]));
-        }
-    }
-    std::unordered_map<size_t, std::vector<Term*>> groups;
-    for (size_t i = 0; i < terms.size(); ++i) groups[find(i)].push_back(terms[i]);
-    EPartition res;
-    for (auto& [_, g] : groups) {
-        if (g.size() >= 2) {
-            std::sort(g.begin(), g.end(), term_id_less);
-            res.classes.push_back(std::move(g));
-        }
-    }
-    std::sort(res.classes.begin(), res.classes.end(),
-              [](const auto& a, const auto& b) { return a[0]->id() < b[0]->id(); });
-    return res;
+    IncrementalEPartitionUF uf;
+    uf.absorb(p1);
+    uf.absorb(p2);
+    return uf.to_partition();
 }
 
 EPartition EPartition::join(const EPartition& p1, const EPartition& p2) {
     if (p1.empty() || p2.empty()) return EPartition{};
-    std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> c1, c2;
-    for (size_t i = 0; i < p1.classes.size(); ++i) {
+    std::unordered_map<Term*, uint32_t, TermPtrHash, TermPtrEq> c1, c2;
+    for (uint32_t i = 0; i < p1.classes.size(); ++i) {
         for (Term* t : p1.classes[i]) c1[t] = i;
     }
-    for (size_t i = 0; i < p2.classes.size(); ++i) {
+    for (uint32_t i = 0; i < p2.classes.size(); ++i) {
         for (Term* t : p2.classes[i]) c2[t] = i;
     }
-    std::map<std::pair<size_t, size_t>, std::vector<Term*>> inter;
+    std::unordered_map<uint64_t, std::vector<Term*>> inter;
     for (const auto& [t, i1] : c1) {
         auto it = c2.find(t);
         if (it != c2.end()) {
-            inter[{i1, it->second}].push_back(t);
+            const uint64_t key = (static_cast<uint64_t>(i1) << 32) | it->second;
+            inter[key].push_back(t);
         }
     }
     EPartition res;
@@ -624,51 +653,162 @@ EPartition EPartition::join(const EPartition& p1, const EPartition& p2) {
 std::vector<Term*> learn_implied_equalities(Theory& th,
                                             const std::vector<Term*>& assertions,
                                             size_t max_nodes) {
-    std::unordered_map<Term*, EPartition, TermPtrHash, TermPtrEq> cache;
-    size_t budget = max_nodes;
+    if (assertions.empty() || max_nodes == 0) return {};
 
-    auto analyze = [&](auto&& self, Term* raw) -> EPartition {
+    // 1. Iteratively flatten top-level conjunctions (including De Morgan `(not (or ...))`
+    //    and `(not (=> ...))`) without mutating `assertions`, collecting only disjunctive
+    //    conjuncts (`or`, `ite`, `=>`, `(not (and ...))`) for equality-partition analysis.
+    std::vector<std::pair<Term*, bool>> top_disj;
+    std::vector<std::pair<Term*, bool>> work;
+    work.reserve(assertions.size());
+    for (size_t i = assertions.size(); i > 0; --i) {
+        work.emplace_back(assertions[i - 1], true);
+    }
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_top_pos;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_top_neg;
+    size_t flat_budget = max_nodes;
+    while (!work.empty() && flat_budget > 0) {
+        auto [raw, pos] = work.back();
+        work.pop_back();
         Term* t = strip_annots_shallow(raw);
-        if (!t || budget == 0) return EPartition{};
+        if (!t || !t->is_application()) continue;
+        auto& seen = pos ? seen_top_pos : seen_top_neg;
+        if (!seen.insert(t).second) continue;
+        --flat_budget;
+
+        ApplicationTerm* app = t->as_app();
+        if (!app->sort()->is_bool_sort()) continue;
+        const std::string_view fn = app->function()->name();
+        const auto& ps = app->parameters();
+
+        if (fn == smtlib::NOT && ps.size() == 1) {
+            work.emplace_back(ps[0], !pos);
+        } else if (pos && fn == smtlib::AND) {
+            for (size_t i = ps.size(); i > 0; --i) {
+                work.emplace_back(ps[i - 1], true);
+            }
+        } else if (!pos && fn == smtlib::OR) {
+            for (size_t i = ps.size(); i > 0; --i) {
+                work.emplace_back(ps[i - 1], false);
+            }
+        } else if (!pos && fn == smtlib::IMPLIES && ps.size() >= 2) {
+            work.emplace_back(ps.back(), false);
+            for (size_t i = ps.size() - 1; i > 0; --i) {
+                work.emplace_back(ps[i - 1], true);
+            }
+        } else if ((pos && (fn == smtlib::OR || fn == smtlib::ITE || fn == smtlib::IMPLIES)) ||
+                   (!pos && (fn == smtlib::AND || fn == smtlib::ITE))) {
+            top_disj.emplace_back(t, pos);
+        }
+    }
+    if (top_disj.empty()) return {};
+
+    // 2. Polarity-aware memoized EPartition abstract interpretation with multi-way UF meet.
+    std::unordered_map<Term*, EPartition, TermPtrHash, TermPtrEq> cache_pos;
+    std::unordered_map<Term*, EPartition, TermPtrHash, TermPtrEq> cache_neg;
+    size_t budget = max_nodes;
+    constexpr uint32_t kMaxDepth = 128;
+
+    auto analyze = [&](auto&& self, Term* raw, bool pos, uint32_t depth) -> EPartition {
+        Term* t = strip_annots_shallow(raw);
+        if (!t || !t->is_application() || budget == 0 || depth > kMaxDepth) return EPartition{};
+        auto& cache = pos ? cache_pos : cache_neg;
         if (auto it = cache.find(t); it != cache.end()) return it->second;
         --budget;
 
+        ApplicationTerm* app = t->as_app();
+        const std::string_view fn = app->function()->name();
+        const auto& ps = app->parameters();
         EPartition res;
-        if (is_eq_app(t)) {
-            Term* a = t->as_app()->param(0);
-            Term* b = t->as_app()->param(1);
-            if (a->sort()->equals_sort(b->sort())) {
-                res = EPartition::make_eq(a, b);
-            }
-        } else if (is_bool_app(t, smtlib::AND)) {
-            for (Term* p : t->as_app()->parameters()) {
-                res = EPartition::meet(res, self(self, p));
-            }
-        } else if (is_bool_app(t, smtlib::OR)) {
-            const auto& ps = t->as_app()->parameters();
-            if (!ps.empty()) {
-                res = self(self, ps[0]);
-                for (size_t i = 1; i < ps.size() && !res.empty(); ++i) {
-                    res = EPartition::join(res, self(self, ps[i]));
+
+        if (pos && fn == smtlib::EQUALS && ps.size() >= 2) {
+            if (ps.size() == 2) {
+                if (ps[0]->sort()->equals_sort(ps[1]->sort())) {
+                    res = EPartition::make_eq(ps[0], ps[1]);
+                }
+            } else {
+                std::vector<Term*> grp;
+                grp.reserve(ps.size());
+                Sort* s0 = ps[0]->sort();
+                bool all_same_sort = true;
+                for (Term* p : ps) {
+                    if (!p->sort()->equals_sort(s0)) { all_same_sort = false; break; }
+                    grp.push_back(p);
+                }
+                if (all_same_sort) {
+                    std::sort(grp.begin(), grp.end(), term_id_less);
+                    grp.erase(std::unique(grp.begin(), grp.end()), grp.end());
+                    if (grp.size() >= 2) res.classes.push_back(std::move(grp));
                 }
             }
-        } else if (is_bool_app(t, smtlib::ITE) && t->as_app()->num_params() == 3) {
-            EPartition pt = self(self, t->as_app()->param(1));
-            EPartition pe = self(self, t->as_app()->param(2));
-            res = EPartition::join(pt, pe);
+        } else if (app->sort()->is_bool_sort()) {
+            if (fn == smtlib::NOT && ps.size() == 1) {
+                res = self(self, ps[0], !pos, depth + 1);
+            } else if ((pos && fn == smtlib::AND) || (!pos && fn == smtlib::OR)) {
+                IncrementalEPartitionUF uf;
+                EPartition single;
+                size_t non_empty = 0;
+                for (Term* p : ps) {
+                    EPartition cp = self(self, p, pos, depth + 1);
+                    if (cp.empty()) continue;
+                    if (non_empty == 0) {
+                        single = std::move(cp);
+                    } else {
+                        if (non_empty == 1) uf.absorb(single);
+                        uf.absorb(cp);
+                    }
+                    ++non_empty;
+                }
+                res = (non_empty == 1) ? std::move(single) : uf.to_partition();
+            } else if ((pos && fn == smtlib::OR) || (!pos && fn == smtlib::AND)) {
+                if (!ps.empty()) {
+                    res = self(self, ps[0], pos, depth + 1);
+                    for (size_t i = 1; i < ps.size() && !res.empty(); ++i) {
+                        res = EPartition::join(res, self(self, ps[i], pos, depth + 1));
+                    }
+                }
+            } else if (fn == smtlib::IMPLIES && ps.size() >= 2) {
+                if (pos) {
+                    // (=> p0 ... p_{n-1})  <==>  (or (not p0) ... (not p_{n-2}) p_{n-1})
+                    res = self(self, ps.back(), true, depth + 1);
+                    for (size_t i = 0; i + 1 < ps.size() && !res.empty(); ++i) {
+                        res = EPartition::join(res, self(self, ps[i], false, depth + 1));
+                    }
+                } else {
+                    // (not (=> p0 ... p_{n-1}))  <==>  (and p0 ... p_{n-2} (not p_{n-1}))
+                    IncrementalEPartitionUF uf;
+                    for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                        uf.absorb(self(self, ps[i], true, depth + 1));
+                    }
+                    uf.absorb(self(self, ps.back(), false, depth + 1));
+                    res = uf.to_partition();
+                }
+            } else if (fn == smtlib::ITE && ps.size() == 3) {
+                // (ite c t e)  <==>  (or (and c t) (and (not c) e))
+                EPartition pt = EPartition::meet(self(self, ps[0], true, depth + 1),
+                                                 self(self, ps[1], pos, depth + 1));
+                if (!pt.empty()) {
+                    EPartition pe = EPartition::meet(self(self, ps[0], false, depth + 1),
+                                                     self(self, ps[2], pos, depth + 1));
+                    res = EPartition::join(pt, pe);
+                }
+            }
         }
-        cache[t] = res;
+        if (budget > 0) {
+            cache[t] = res;
+        }
         return res;
     };
 
-    EPartition total;
-    for (Term* a : assertions) {
-        if (is_bool_app(strip_annots_shallow(a), smtlib::OR) ||
-            is_bool_app(strip_annots_shallow(a), smtlib::ITE)) {
-            total = EPartition::meet(total, analyze(analyze, a));
-        }
+    // 3. Accumulate all disjunct-implied equalities via a single incremental union-find.
+    IncrementalEPartitionUF total_uf;
+    for (const auto& [t, pos] : top_disj) {
+        if (budget == 0) break;
+        EPartition part = analyze(analyze, t, pos, 0);
+        if (!part.empty()) total_uf.absorb(part);
     }
 
+    EPartition total = total_uf.to_partition();
     std::vector<Term*> eqs;
     for (const auto& cls : total.classes) {
         Term* rep = cls[0];

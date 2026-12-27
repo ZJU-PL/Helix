@@ -964,6 +964,48 @@ static void test_uf_cclosure_optimizations() {
         }
     }
 
+    // 6. Top-level `(assert (and ...))` chained eq_diamond + De Morgan + ITE implied equality learning
+    {
+        std::ostringstream smt;
+        smt << "(set-logic QF_UF)\n(declare-sort U 0)\n";
+        constexpr int N = 40;
+        for (int i = 0; i <= N; ++i) smt << "(declare-const x" << i << " U)\n";
+        for (int i = 0; i < N; ++i) {
+            smt << "(declare-const y" << i << " U)\n(declare-const z" << i << " U)\n";
+        }
+        smt << "(assert (and";
+        for (int i = 0; i < N; ++i) {
+            smt << " (or (and (= x" << i << " y" << i << ") (= y" << i << " x" << (i + 1) << "))"
+                << " (and (= x" << i << " z" << i << ") (= z" << i << " x" << (i + 1) << ")))";
+        }
+        smt << " (not (= x0 x" << N << "))))\n(check-sat)\n";
+        chk(run_smt(smt.str()) == "unsat\n", "Chained eq_diamond under top-level AND failed");
+
+        // SAT diamond + ITE implied equality with --model-check-mode
+        std::string sat_smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (set-logic QF_UF)
+            (declare-sort U 0)
+            (declare-const a U)(declare-const b U)(declare-const c U)(declare-const d U)
+            (assert (and
+                (ite (= a b) (= b c) (= a c))
+                (not (or (not (or (and (= c d) (= d a)) (and (= c b) (= b a))))))))
+            (check-sat)
+        )";
+        chk(run_smt(sat_smt) == "sat\n", "SAT ITE+DeMorgan diamond model-check failed");
+
+        // UNSAT ITE condition-aware implied equality: (ite (= a b) (= b c) (= a c)) => (= a c)
+        std::string ite_unsat = R"(
+            (set-logic QF_UF)
+            (declare-sort U 0)
+            (declare-const a U)(declare-const b U)(declare-const c U)
+            (assert (and (ite (= a b) (= b c) (= a c)) (not (= a c))))
+            (check-sat)
+        )";
+        chk(run_smt(ite_unsat) == "unsat\n", "ITE implied equality unsat failed");
+    }
+
     std::cout << "[PASS] test_uf_cclosure_optimizations\n";
 }
 

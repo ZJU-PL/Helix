@@ -50,7 +50,7 @@ public:
 // Extracts globally implied equalities from disjunctive assertions.
 std::vector<Term*> learn_implied_equalities(Theory& th,
                                             const std::vector<Term*>& assertions,
-                                            size_t max_nodes = 4096);
+                                            size_t max_nodes = 16384);
 
 // 3-phase variable elimination by substitution with Tarjan SCC cycle removal.
 // Eliminated definitions are appended to `out_elim_defs` in reverse-topological order so
