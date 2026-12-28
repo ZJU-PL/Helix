@@ -640,6 +640,194 @@ void test_option_gating() {
     CHECK(solver.last_unif_stats().leaves_enumerated == 0);
 }
 
+// =========================================================================
+// 7. Unit-Alias Start NT, Template-ITE BV64 Combinator, BVADD, & Large String PBE
+// =========================================================================
+
+void test_pbe_advanced_slia_and_bv() {
+    helix_test::SilentLogger log;
+    OptionMap opts = make_opts(log, true, true, true);
+
+    // 7a. Unit-alias start nonterminal (`Start -> ntString`) with str.++, ite, inner Int ite,
+    //     and many irrelevant string constants (exercising unit-alias unwrapping, cross-NT
+    //     recursive ITE stripping, ground condition filtering, and irrelevant-constant pruning).
+    {
+        Theory th(Logics::all_logic());
+        SygusSolver solver(th, opts);
+        Sort* s_str = th.get_string_sort();
+        Sort* s_int = th.int_sort();
+        Sort* s_bool = th.bool_sort();
+        TermVariable* px = th.create_term_variable("x", s_str);
+
+        SygusGrammar g;
+        g.formal_params = {px};
+        NtId nt_start = g.add_nonterminal("Start", s_str);
+        NtId nt_s = g.add_nonterminal("ntString", s_str);
+        NtId nt_i = g.add_nonterminal("ntInt", s_int);
+        NtId nt_b = g.add_nonterminal("ntBool", s_bool);
+        g.start_nt = nt_start;
+
+        // Unit-alias wrapper: Start -> ntString
+        g.add_rule(nt_start, GrammarRule::make_chain(th, s_str, nt_s));
+
+        g.add_rule(nt_s, GrammarRule::make_var(px));
+        for (const char* lit : {"", " ", ",", "USA", "NY", "New York",
+                                "AK", "AZ", "AR", "CO", "DE", "FL", "GA", "HI",
+                                "ID", "IN", "IA", "KS", "KY", "LA", "ME", "MN"}) {
+            g.add_rule(nt_s, GrammarRule::make_constant(th.string_lit(lit)));
+        }
+        g.add_rule(nt_s, GrammarRule::make_op(smtlib::STR_CONCAT, {nt_s, nt_s}));
+        g.add_rule(nt_s, GrammarRule::make_op(smtlib::STR_REPLACE, {nt_s, nt_s, nt_s}));
+        g.add_rule(nt_s, GrammarRule::make_op(smtlib::STR_SUBSTR, {nt_s, nt_i, nt_i}));
+        g.add_rule(nt_s, GrammarRule::make_op(smtlib::ITE, {nt_b, nt_s, nt_s}));
+
+        g.add_rule(nt_i, GrammarRule::make_constant(th.numeral(0, s_int)));
+        g.add_rule(nt_i, GrammarRule::make_constant(th.numeral(1, s_int)));
+        g.add_rule(nt_i, GrammarRule::make_op(smtlib::PLUS, {nt_i, nt_i}));
+        g.add_rule(nt_i, GrammarRule::make_op(smtlib::STR_LEN, {nt_s}));
+        g.add_rule(nt_i, GrammarRule::make_op(smtlib::STR_INDEXOF, {nt_s, nt_s, nt_i}));
+        g.add_rule(nt_i, GrammarRule::make_op(smtlib::ITE, {nt_b, nt_i, nt_i}));
+
+        g.add_rule(nt_b, GrammarRule::make_constant(th.true_term()));
+        g.add_rule(nt_b, GrammarRule::make_constant(th.false_term()));
+        g.add_rule(nt_b, GrammarRule::make_op(smtlib::STR_CONTAINS, {nt_s, nt_s}));
+        g.add_rule(nt_b, GrammarRule::make_op(smtlib::STR_SUFFIXOF, {nt_s, nt_s}));
+
+        SygusUnifStrategy strat = SygusUnifStrategy::analyze(g);
+        CHECK(strat.start_nt == nt_s);
+        CHECK(strat.has_ite);
+        CHECK(strat.has_concat_prefix);
+        CHECK(strat.has_concat_suffix);
+
+        FunctionSymbol* f = solver.synth_fun("norm_loc", std::array<TermVariable*, 1>{px}, s_str, &g);
+        solver.add_constraint(th.mk_eq(th.term(f, th.string_lit("Boston, MA")),
+                                       th.string_lit("Boston, MA, USA")));
+        solver.add_constraint(th.mk_eq(th.term(f, th.string_lit("Austin, TX, USA")),
+                                       th.string_lit("Austin, TX, USA")));
+        solver.add_constraint(th.mk_eq(th.term(f, th.string_lit("Ithaca, New York, USA")),
+                                       th.string_lit("Ithaca, NY, USA")));
+        solver.add_constraint(th.mk_eq(th.term(f, th.string_lit("Chicago, IL")),
+                                       th.string_lit("Chicago, IL, USA")));
+
+        SynthResult res = solver.check_synth();
+        CHECK(res.status == SynthStatus::SOLUTION);
+        CHECK(res.solutions.size() == 1);
+        CHECK(SygusSolver::term_matches_grammar(th, g, res.solutions[0].body));
+        CHECK(solver.last_unif_stats().tree_attempts > 0);
+    }
+
+    // 7b. Template-based BV64 ITE combinator (`im(c, t, e) := (ite (= c #x1) t e)`) with
+    //     `cond_nt == leaf_nt`, verifying shared condition harvesting + decision-tree synthesis.
+    {
+        Theory th(Logics::all_logic());
+        SygusSolver solver(th, opts);
+        Sort* bv64 = th.get_bitvec_sort(64);
+        TermVariable* px = th.create_term_variable("x", bv64);
+
+        Term* bv0 = th.bitvec_const(BigInt(0), 64);
+        Term* bv1 = th.bitvec_const(BigInt(1), 64);
+        Term* bv2 = th.bitvec_const(BigInt(2), 64);
+
+        TermVariable* s0 = th.create_term_variable("__im_c", bv64);
+        TermVariable* s1 = th.create_term_variable("__im_t", bv64);
+        TermVariable* s2 = th.create_term_variable("__im_e", bv64);
+        Term* im_tpl = th.mk_ite(th.mk_eq(s0, bv1), s1, s2);
+
+        SygusGrammar g;
+        g.formal_params = {px};
+        NtId nt_s = g.add_nonterminal("Start", bv64);
+        g.start_nt = nt_s;
+        g.add_rule(nt_s, GrammarRule::make_var(px));
+        g.add_rule(nt_s, GrammarRule::make_constant(bv0));
+        g.add_rule(nt_s, GrammarRule::make_constant(bv1));
+        g.add_rule(nt_s, GrammarRule::make_constant(bv2));
+        g.add_rule(nt_s, GrammarRule::make_op(smtlib::BVAND, {nt_s, nt_s}));
+        g.add_rule(nt_s, GrammarRule::make_op(smtlib::BVADD, {nt_s, nt_s}));
+        g.add_rule(nt_s, GrammarRule::make_op(smtlib::BVLSHR, {nt_s, nt_s}));
+        g.add_rule(nt_s, GrammarRule::make_template(im_tpl, {s0, s1, s2}, {nt_s, nt_s, nt_s}));
+
+        SygusUnifStrategy strat = SygusUnifStrategy::analyze(g);
+        CHECK(strat.has_ite);
+        CHECK(strat.ite_node.is_template_ite);
+        CHECK(strat.ite_node.has_cond_eq_const);
+        CHECK(strat.ite_node.cond_nt == nt_s);
+        CHECK(strat.has_bv_add);
+
+        FunctionSymbol* f = solver.synth_fun("bv64_im", std::array<TermVariable*, 1>{px}, bv64, &g);
+        // If lowest bit of x is 1 -> x + 2, else -> x >> 1.
+        for (uint64_t xv : {0ULL, 1ULL, 2ULL, 3ULL, 10ULL, 11ULL, 42ULL, 43ULL}) {
+            uint64_t out = ((xv & 1ULL) == 1ULL) ? (xv + 2ULL) : (xv >> 1ULL);
+            solver.add_constraint(th.mk_eq(
+                th.term(f, th.bitvec_const(BigInt(xv), 64)),
+                th.bitvec_const(BigInt(out), 64)));
+        }
+
+        SynthResult res = solver.check_synth();
+        CHECK(res.status == SynthStatus::SOLUTION);
+        CHECK(res.solutions.size() == 1);
+        CHECK(SygusSolver::term_matches_grammar(th, g, res.solutions[0].body));
+        CHECK(solver.last_unif_stats().tree_attempts > 0);
+    }
+
+    // 7c. 2-term BVADD synthesis inside SygusUnifIo BV bitwise/additive solver.
+    {
+        Theory th(Logics::all_logic());
+        SygusSolver solver(th, opts);
+        Sort* bv16 = th.get_bitvec_sort(16);
+        TermVariable* px = th.create_term_variable("x", bv16);
+        TermVariable* py = th.create_term_variable("y", bv16);
+
+        SygusGrammar g;
+        g.formal_params = {px, py};
+        NtId nt_v = g.add_nonterminal("V", bv16);
+        g.start_nt = nt_v;
+        g.add_rule(nt_v, GrammarRule::make_var(px));
+        g.add_rule(nt_v, GrammarRule::make_var(py));
+        g.add_rule(nt_v, GrammarRule::make_constant(th.bitvec_const(BigInt(3), 16)));
+        g.add_rule(nt_v, GrammarRule::make_op(smtlib::BVAND, {nt_v, nt_v}));
+        g.add_rule(nt_v, GrammarRule::make_op(smtlib::BVADD, {nt_v, nt_v}));
+
+        FunctionSymbol* f = solver.synth_fun("bv16_add_pair", std::array<TermVariable*, 2>{px, py}, bv16, &g);
+        // f(x, y) = (x & 3) + (y + 3)
+        for (auto [xv, yv] : std::array<std::pair<uint64_t, uint64_t>, 5>{
+                 {{5, 10}, {7, 20}, {12, 1}, {0, 100}, {9, 9}}}) {
+            uint64_t out = ((xv & 3ULL) + (yv + 3ULL)) & 0xffffULL;
+            solver.add_constraint(th.mk_eq(
+                th.term(f, th.bitvec_const(BigInt(xv), 16), th.bitvec_const(BigInt(yv), 16)),
+                th.bitvec_const(BigInt(out), 16)));
+        }
+
+        SynthResult res = solver.check_synth();
+        CHECK(res.status == SynthStatus::SOLUTION);
+        CHECK(res.solutions.size() == 1);
+        CHECK(SygusSolver::term_matches_grammar(th, g, res.solutions[0].body));
+    }
+
+    // 7d. >16-example String PBE exercising incremental active-example subsampling.
+    {
+        Theory th(Logics::all_logic());
+        SygusSolver solver(th, opts);
+        TermVariable* px = th.create_term_variable("name", th.get_string_sort());
+        SygusGrammar g = build_flashfill_string_grammar(th, px, {" ", "+", "-", "(", ")"}, false);
+
+        FunctionSymbol* f = solver.synth_fun("fmt_phone", std::array<TermVariable*, 1>{px},
+                                             th.get_string_sort(), &g);
+        for (int i = 1; i <= 24; ++i) {
+            std::string cc = "+" + std::to_string(i * 7);
+            std::string area = std::to_string(100 + i * 3);
+            std::string rest = std::to_string(200 + i) + "-" + std::to_string(300 + i);
+            solver.add_constraint(th.mk_eq(
+                th.term(f, th.string_lit(cc + " " + area + "-" + rest)),
+                th.string_lit(cc + " (" + area + ") " + rest)));
+        }
+
+        SynthResult res = solver.check_synth();
+        CHECK(res.status == SynthStatus::SOLUTION);
+        CHECK(res.solutions.size() == 1);
+        CHECK(SygusSolver::term_matches_grammar(th, g, res.solutions[0].body));
+    }
+}
+
 } // namespace
 
 int run_sygus_pbe_unif_tests() {
@@ -649,6 +837,7 @@ int run_sygus_pbe_unif_tests() {
     test_pbe_bv();
     test_cegis_unif_clia();
     test_option_gating();
+    test_pbe_advanced_slia_and_bv();
     std::cout << "test_sygus_pbe_unif: ALL PASSED\n";
     return 0;
 }

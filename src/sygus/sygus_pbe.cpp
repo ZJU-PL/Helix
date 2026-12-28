@@ -6,6 +6,7 @@
 #include "sygus/sygus_grammar_norm.hpp"
 #include "sygus/sygus_solver.hpp"
 
+#include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -72,6 +73,132 @@ void flatten_conjuncts(Term* t, std::vector<Term*>& out) {
         return;
     }
     out.push_back(t);
+}
+
+bool has_string_io(const SynthFunDecl& sf) {
+    if (sf.ret_sort && sf.ret_sort->is_string_sort()) return true;
+    for (TermVariable* p : sf.params) {
+        if (p && p->sort() && p->sort()->is_string_sort()) return true;
+    }
+    return false;
+}
+
+bool grammar_has_str_concat(const SygusGrammar& g) {
+    for (NtId nid = 0; nid < static_cast<NtId>(g.num_nonterminals()); ++nid) {
+        const auto& nt = g.nt(nid);
+        if (!nt.sort || !nt.sort->is_string_sort()) continue;
+        for (const auto& r : nt.rules) {
+            if (r.kind == GrammarRule::Kind::OP_APP &&
+                r.effective_op_name() == smtlib::STR_CONCAT &&
+                r.arg_nts.size() == 2 && r.arg_nts[0] == nid && r.arg_nts[1] == nid) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Prunes string literal rules that never appear as a substring of any example input or output
+// (when a String nonterminal has many constants, e.g. all 50 US state codes or A-Z).
+SygusGrammar prune_irrelevant_string_constants(const SygusGrammar& g,
+                                               const std::vector<IoExample>& examples,
+                                               size_t& removed_count) {
+    removed_count = 0;
+    std::vector<strings::UString> corpus;
+    for (const auto& ex : examples) {
+        for (const auto& iv : ex.inputs) {
+            if (iv.is_string()) corpus.push_back(iv.as_string());
+        }
+        if (ex.output.is_string()) corpus.push_back(ex.output.as_string());
+    }
+    if (corpus.empty()) return g;
+
+    SygusGrammar pruned = g;
+    for (NtId nid = 0; nid < static_cast<NtId>(pruned.num_nonterminals()); ++nid) {
+        auto& nt = pruned.nt(nid);
+        if (!nt.sort || !nt.sort->is_string_sort()) continue;
+
+        size_t str_const_count = 0;
+        for (const auto& r : nt.rules) {
+            if (r.kind == GrammarRule::Kind::CONSTANT && r.payload &&
+                r.payload->is_constant() && r.payload->as_const()->is_string()) {
+                ++str_const_count;
+            }
+        }
+        if (str_const_count < 10) continue;
+
+        SygusGrammar trial = pruned;
+        auto& trules = trial.nt(nid).rules;
+        size_t local_removed = 0;
+        std::vector<GrammarRule> kept;
+        kept.reserve(trules.size());
+        for (auto& r : trules) {
+            if (r.kind == GrammarRule::Kind::CONSTANT && r.payload &&
+                r.payload->is_constant() && r.payload->as_const()->is_string()) {
+                strings::UString lit = strings::UString::from_smtlib(r.payload->as_const()->raw_string());
+                if (!lit.empty()) {
+                    bool appears = false;
+                    for (const auto& s : corpus) {
+                        if (s.contains(lit)) { appears = true; break; }
+                    }
+                    if (!appears) {
+                        ++local_removed;
+                        continue;
+                    }
+                }
+            }
+            kept.push_back(std::move(r));
+        }
+        if (local_removed > 0 && !kept.empty()) {
+            trules = std::move(kept);
+            if (trial.is_well_founded()) {
+                pruned = std::move(trial);
+                removed_count += local_removed;
+            }
+        }
+    }
+    return pruned;
+}
+
+std::vector<size_t> select_initial_active_indices(const std::vector<IoExample>& examples,
+                                                  size_t target_k) {
+    const size_t n = examples.size();
+    if (n <= target_k) {
+        std::vector<size_t> all(n);
+        for (size_t i = 0; i < n; ++i) all[i] = i;
+        return all;
+    }
+
+    std::vector<size_t> chosen;
+    chosen.reserve(target_k);
+    std::vector<uint8_t> used(n, 0);
+    auto add_idx = [&](size_t idx) {
+        if (idx < n && !used[idx] && chosen.size() < target_k) {
+            used[idx] = 1;
+            chosen.push_back(idx);
+        }
+    };
+
+    // Prioritize examples with distinct total input-string lengths and output lengths first,
+    // then fill remaining slots evenly across the dataset.
+    std::unordered_set<uint64_t> seen_shapes;
+    for (size_t i = 0; i < n && chosen.size() < target_k / 2 + 2; ++i) {
+        uint64_t shape = 0;
+        for (const auto& iv : examples[i].inputs) {
+            shape = shape * 131 + (iv.is_string() ? iv.as_string().size() : 1u);
+        }
+        shape = shape * 131 + (examples[i].output.is_string() ? examples[i].output.as_string().size() : 1u);
+        if (seen_shapes.insert(shape).second) {
+            add_idx(i);
+        }
+    }
+    for (size_t s = 0; s < target_k && chosen.size() < target_k; ++s) {
+        add_idx((s * n) / target_k);
+    }
+    for (size_t i = 0; i < n && chosen.size() < target_k; ++i) {
+        add_idx(i);
+    }
+    return chosen;
 }
 
 } // namespace
@@ -236,6 +363,85 @@ std::optional<SynthResult> SygusPbeSolver::solve() {
     std::vector<Term*> bodies;
     bodies.reserve(n_funs);
 
+    SygusEvaluator eval_check(th_);
+
+    auto run_unif_once = [&](const SynthFunDecl& sf_run,
+                             const std::vector<IoExample>& exs,
+                             const UnifOptions& run_opts) -> Term* {
+        SygusUnifIo unif_io(th_, sf_run, exs, run_opts, timeout_);
+        Term* res = unif_io.synthesize();
+
+        const UnifStats& st = unif_io.stats();
+        stats_.leaves_enumerated += st.leaves_enumerated;
+        stats_.leaves_kept += st.leaves_kept;
+        stats_.leaves_subsumed += st.leaves_subsumed;
+        stats_.leaves_pruned_substr += st.leaves_pruned_substr;
+        stats_.conds_enumerated += st.conds_enumerated;
+        stats_.conds_kept += st.conds_kept;
+        stats_.tree_attempts += st.tree_attempts;
+        stats_.concat_attempts += st.concat_attempts;
+        stats_.bv_attempts += st.bv_attempts;
+        return res;
+    };
+
+    auto solve_with_active_examples = [&](const SynthFunDecl& sf_run,
+                                          const std::vector<IoExample>& all_exs,
+                                          const UnifOptions& run_opts) -> Term* {
+        if (all_exs.size() <= 16 || !has_string_io(sf_run)) {
+            return run_unif_once(sf_run, all_exs, run_opts);
+        }
+
+        std::vector<size_t> active_idx = select_initial_active_indices(all_exs, 8);
+        std::vector<uint8_t> in_active(all_exs.size(), 0);
+        for (size_t idx : active_idx) in_active[idx] = 1;
+
+        for (uint32_t iter = 0; iter < 5; ++iter) {
+            if (timeout_ && timeout_->is_termination_requested()) return nullptr;
+            std::vector<IoExample> active_exs;
+            active_exs.reserve(active_idx.size());
+            for (size_t idx : active_idx) active_exs.push_back(all_exs[idx]);
+
+            Term* cand = run_unif_once(sf_run, active_exs, run_opts);
+            if (!cand) return nullptr;
+
+            // Validate candidate against every example arena-free.
+            std::vector<size_t> failing;
+            for (size_t i = 0; i < all_exs.size(); ++i) {
+                ConcreteValue v = eval_check.eval_point(cand, all_exs[i].inputs, sf_run.params);
+                if (v != all_exs[i].output) {
+                    failing.push_back(i);
+                }
+            }
+            if (failing.empty()) {
+                return cand;
+            }
+            if (active_idx.size() == all_exs.size()) {
+                return nullptr;
+            }
+
+            // Add up to 4 failing counterexamples (or all remaining if already past half).
+            if (iter == 3 || active_idx.size() + failing.size() >= all_exs.size() / 2) {
+                for (size_t i = 0; i < all_exs.size(); ++i) {
+                    if (!in_active[i]) {
+                        in_active[i] = 1;
+                        active_idx.push_back(i);
+                    }
+                }
+            } else {
+                size_t added = 0;
+                for (size_t fi_bad : failing) {
+                    if (!in_active[fi_bad]) {
+                        in_active[fi_bad] = 1;
+                        active_idx.push_back(fi_bad);
+                        if (++added >= 4) break;
+                    }
+                }
+                if (added == 0) return nullptr;
+            }
+        }
+        return nullptr;
+    };
+
     for (size_t fi = 0; fi < n_funs; ++fi) {
         if (timeout_ && timeout_->is_termination_requested()) {
             return std::nullopt;
@@ -248,26 +454,37 @@ std::optional<SynthResult> SygusPbeSolver::solve() {
         }
 
         Term* body = nullptr;
-        if (infer_.per_fun_examples[fi].empty()) {
+        const auto& exs = infer_.per_fun_examples[fi];
+        if (exs.empty()) {
             // Unconstrained synth-fun: pick the smallest concrete term from its grammar.
             EnumOptions eopts;
             eopts.enum_any_const_holes = false;
             SygusEnumerator en(th_, sf_copy.grammar, std::move(eopts));
             body = en.next();
         } else {
-            SygusUnifIo unif_io(th_, sf_copy, infer_.per_fun_examples[fi], opts_, timeout_);
-            body = unif_io.synthesize();
-
-            const UnifStats& st = unif_io.stats();
-            stats_.leaves_enumerated += st.leaves_enumerated;
-            stats_.leaves_kept += st.leaves_kept;
-            stats_.leaves_subsumed += st.leaves_subsumed;
-            stats_.leaves_pruned_substr += st.leaves_pruned_substr;
-            stats_.conds_enumerated += st.conds_enumerated;
-            stats_.conds_kept += st.conds_kept;
-            stats_.tree_attempts += st.tree_attempts;
-            stats_.concat_attempts += st.concat_attempts;
-            stats_.bv_attempts += st.bv_attempts;
+            // For String-involving grammars, run a fast reduced pass first (stripping inner
+            // recursive str.++ and irrelevant string constants) before falling back to the
+            // full grammar so inner str.++ (e.g. inside str.replace) remains complete.
+            if (has_string_io(sf_copy)) {
+                size_t removed_consts = 0;
+                SygusGrammar fast_g =
+                    prune_irrelevant_string_constants(sf_copy.grammar, exs, removed_consts);
+                if (removed_consts >= 4 || grammar_has_str_concat(sf_copy.grammar)) {
+                    SynthFunDecl fast_sf = sf_copy;
+                    fast_sf.grammar = std::move(fast_g);
+                    UnifOptions fast_opts = opts_;
+                    fast_opts.strip_inner_concat = true;
+                    fast_opts.time_budget_ms =
+                        (opts_.time_budget_ms > 0)
+                            ? std::min<int64_t>(opts_.time_budget_ms / 2, 1500)
+                            : 1500;
+                    fast_opts.max_leaves = std::min<uint64_t>(opts_.max_leaves, 49152);
+                    body = solve_with_active_examples(fast_sf, exs, fast_opts);
+                }
+            }
+            if (!body) {
+                body = solve_with_active_examples(sf_copy, exs, opts_);
+            }
         }
 
         if (!body) {

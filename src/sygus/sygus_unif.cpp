@@ -369,21 +369,102 @@ SygusUnifStrategy SygusUnifStrategy::analyze(const SygusGrammar& grammar) {
         return strat;
     }
 
-    strat.start_nt = grammar.start_nt;
-    strat.leaf_nt = grammar.start_nt;
+    // Step 0: Follow unit-alias chains (e.g., `(Start String (ntString))`) so strategies
+    // defined on the target nonterminal are recognized directly.
+    NtId cur_start = grammar.start_nt;
+    std::unordered_set<NtId> visited_start_nts;
+    while (cur_start < grammar.num_nonterminals() && visited_start_nts.insert(cur_start).second) {
+        const auto& rules = grammar.nt(cur_start).rules;
+        if (rules.size() == 1 &&
+            rules[0].kind == GrammarRule::Kind::TEMPLATE_TERM &&
+            rules[0].arg_nts.size() == 1 &&
+            rules[0].template_slots.size() == 1 &&
+            rules[0].payload == rules[0].template_slots[0]) {
+            cur_start = rules[0].arg_nts[0];
+        } else {
+            break;
+        }
+    }
+
+    strat.start_nt = cur_start;
+    strat.leaf_nt = cur_start;
     const Nonterminal& start = grammar.nt(strat.start_nt);
     Sort* start_sort = start.sort ? start.sort->real_sort() : nullptr;
 
-    // 1. Detect STRAT_ITE on start_nt (prefer symmetric recursive ite(B, Start, Start)).
+    // 1. Detect STRAT_ITE on start_nt: both plain OP_APP `ite(B, T, E)` and TEMPLATE_TERM
+    //    conditional combinators (e.g., `(ite (= slot0 #x1) slot1 slot2)` from `define-fun im/if0`).
     int best_ite_rank = 0; // 3 = both recursive, 2 = one-sided recursive, 1 = non-recursive
     for (size_t ri = 0; ri < start.rules.size(); ++ri) {
         const auto& r = start.rules[ri];
-        if (r.kind != GrammarRule::Kind::OP_APP) continue;
-        if (r.effective_op_name() != smtlib::ITE || r.arg_nts.size() != 3) continue;
+        NtId c_nt = kInvalidNt;
+        NtId l_nt = kInvalidNt;
+        NtId r_nt = kInvalidNt;
+        bool is_tpl_ite = false;
+        uint8_t c_pos = 0, t_pos = 1, e_pos = 2;
+        Term* cond_body = nullptr;
+        TermVariable* cond_slot = nullptr;
+        bool has_eq_const = false;
+        ConcreteValue eq_const_val;
 
-        NtId c_nt = r.arg_nts[0];
-        NtId l_nt = r.arg_nts[1];
-        NtId r_nt = r.arg_nts[2];
+        if (r.kind == GrammarRule::Kind::OP_APP) {
+            if (r.effective_op_name() != smtlib::ITE || r.arg_nts.size() != 3) continue;
+            c_nt = r.arg_nts[0];
+            l_nt = r.arg_nts[1];
+            r_nt = r.arg_nts[2];
+        } else if (r.kind == GrammarRule::Kind::TEMPLATE_TERM && r.payload &&
+                   r.arg_nts.size() == 3 && r.template_slots.size() == 3) {
+            Term* p = strip_annotations(r.payload);
+            if (!p || !p->is_application()) continue;
+            auto* app = p->as_app();
+            if (app->function()->name() != smtlib::ITE || app->num_params() != 3) continue;
+            Term* p_cond = strip_annotations(app->param(0));
+            Term* p_then = strip_annotations(app->param(1));
+            Term* p_else = strip_annotations(app->param(2));
+            if (!p_cond || !p_then || !p_else || !p_then->is_variable() || !p_else->is_variable()) {
+                continue;
+            }
+            int ti = -1, fi = -1;
+            for (int k = 0; k < 3; ++k) {
+                if (r.template_slots[static_cast<size_t>(k)] == p_then->as_var()) ti = k;
+                if (r.template_slots[static_cast<size_t>(k)] == p_else->as_var()) fi = k;
+            }
+            if (ti < 0 || fi < 0 || ti == fi) continue;
+            int ci = 3 - ti - fi;
+            TermVariable* cslot = r.template_slots[static_cast<size_t>(ci)];
+            auto cfvs = p_cond->free_vars();
+            if (cfvs.size() != 1 || cfvs[0] != cslot) continue;
+
+            is_tpl_ite = true;
+            c_pos = static_cast<uint8_t>(ci);
+            t_pos = static_cast<uint8_t>(ti);
+            e_pos = static_cast<uint8_t>(fi);
+            c_nt = r.arg_nts[static_cast<size_t>(ci)];
+            l_nt = r.arg_nts[static_cast<size_t>(ti)];
+            r_nt = r.arg_nts[static_cast<size_t>(fi)];
+            cond_body = p_cond;
+            cond_slot = cslot;
+
+            // Detect fast-path `(= slot_c CONST)` or `(= CONST slot_c)`.
+            if (p_cond->is_application() &&
+                p_cond->as_app()->function()->name() == smtlib::EQUALS &&
+                p_cond->as_app()->num_params() == 2) {
+                Term* a0 = strip_annotations(p_cond->as_app()->param(0));
+                Term* a1 = strip_annotations(p_cond->as_app()->param(1));
+                Term* cst = nullptr;
+                if (a0 == cslot && a1 && a1->free_vars().empty()) cst = a1;
+                else if (a1 == cslot && a0 && a0->free_vars().empty()) cst = a0;
+                if (cst) {
+                    ConcreteValue cv = SygusEvaluator::from_term_static(cst);
+                    if (cv.is_valid()) {
+                        has_eq_const = true;
+                        eq_const_val = std::move(cv);
+                    }
+                }
+            }
+        } else {
+            continue;
+        }
+
         bool l_rec = (l_nt == strat.start_nt);
         bool r_rec = (r_nt == strat.start_nt);
 
@@ -395,8 +476,10 @@ SygusUnifStrategy SygusUnifStrategy::analyze(const SygusGrammar& grammar) {
         } else if (l_nt == r_nt) {
             rank = 1;
         }
-        if (rank > best_ite_rank) {
-            best_ite_rank = rank;
+        // Prefer plain OP_APP ite over template ite at equal rank.
+        int score = rank * 2 + (is_tpl_ite ? 0 : 1);
+        if (score > best_ite_rank) {
+            best_ite_rank = score;
             strat.has_ite = true;
             strat.ite_node = StrategyNode{
                 StrategyKind::STRAT_ITE,
@@ -407,6 +490,14 @@ SygusUnifStrategy SygusUnifStrategy::analyze(const SygusGrammar& grammar) {
                 ri,
                 l_rec,
                 r_rec,
+                is_tpl_ite,
+                c_pos,
+                t_pos,
+                e_pos,
+                cond_body,
+                cond_slot,
+                has_eq_const,
+                std::move(eq_const_val),
             };
         }
     }
@@ -414,7 +505,9 @@ SygusUnifStrategy SygusUnifStrategy::analyze(const SygusGrammar& grammar) {
     // Determine leaf_nt when ITE is one-sided or non-recursive and start_nt has no base rules.
     if (strat.has_ite) {
         bool start_has_non_ite = false;
-        for (const auto& r : start.rules) {
+        for (size_t ri = 0; ri < start.rules.size(); ++ri) {
+            if (ri == strat.ite_node.rule_idx) continue;
+            const auto& r = start.rules[ri];
             if (!(r.kind == GrammarRule::Kind::OP_APP && r.effective_op_name() == smtlib::ITE)) {
                 start_has_non_ite = true;
                 break;
@@ -430,6 +523,20 @@ SygusUnifStrategy SygusUnifStrategy::analyze(const SygusGrammar& grammar) {
         }
     }
 
+    auto make_basic_node = [](StrategyKind kind, NtId root, NtId cond, NtId left, NtId right,
+                              size_t ridx, bool lrec, bool rrec) {
+        StrategyNode n;
+        n.kind = kind;
+        n.root_nt = root;
+        n.cond_nt = cond;
+        n.left_nt = left;
+        n.right_nt = right;
+        n.rule_idx = ridx;
+        n.left_recursive = lrec;
+        n.right_recursive = rrec;
+        return n;
+    };
+
     // 2. Detect String STRAT_CONCAT_PREFIX / STRAT_CONCAT_SUFFIX.
     if (start_sort && start_sort->is_string_sort()) {
         for (size_t ri = 0; ri < start.rules.size(); ++ri) {
@@ -442,26 +549,26 @@ SygusUnifStrategy SygusUnifStrategy::analyze(const SygusGrammar& grammar) {
             if (a0 == strat.start_nt && a1 == strat.start_nt) {
                 strat.has_concat_prefix = true;
                 strat.has_concat_suffix = true;
-                strat.concat_prefix_node = StrategyNode{
-                    StrategyKind::STRAT_CONCAT_PREFIX, strat.start_nt, kInvalidNt, a0, a1, ri, true, true};
-                strat.concat_suffix_node = StrategyNode{
-                    StrategyKind::STRAT_CONCAT_SUFFIX, strat.start_nt, kInvalidNt, a0, a1, ri, true, true};
+                strat.concat_prefix_node = make_basic_node(
+                    StrategyKind::STRAT_CONCAT_PREFIX, strat.start_nt, kInvalidNt, a0, a1, ri, true, true);
+                strat.concat_suffix_node = make_basic_node(
+                    StrategyKind::STRAT_CONCAT_SUFFIX, strat.start_nt, kInvalidNt, a0, a1, ri, true, true);
                 break;
             }
             if (a1 == strat.start_nt && !strat.has_concat_prefix) {
                 strat.has_concat_prefix = true;
-                strat.concat_prefix_node = StrategyNode{
-                    StrategyKind::STRAT_CONCAT_PREFIX, strat.start_nt, kInvalidNt, a0, a1, ri, false, true};
+                strat.concat_prefix_node = make_basic_node(
+                    StrategyKind::STRAT_CONCAT_PREFIX, strat.start_nt, kInvalidNt, a0, a1, ri, false, true);
             }
             if (a0 == strat.start_nt && !strat.has_concat_suffix) {
                 strat.has_concat_suffix = true;
-                strat.concat_suffix_node = StrategyNode{
-                    StrategyKind::STRAT_CONCAT_SUFFIX, strat.start_nt, kInvalidNt, a0, a1, ri, true, false};
+                strat.concat_suffix_node = make_basic_node(
+                    StrategyKind::STRAT_CONCAT_SUFFIX, strat.start_nt, kInvalidNt, a0, a1, ri, true, false);
             }
         }
     }
 
-    // 3. Detect BitVec STRAT_BV_BITWISE rules.
+    // 3. Detect BitVec STRAT_BV_BITWISE / BVADD rules.
     if (start_sort && start_sort->is_bitvec_sort()) {
         for (size_t ri = 0; ri < start.rules.size(); ++ri) {
             const auto& r = start.rules[ri];
@@ -472,6 +579,7 @@ SygusUnifStrategy SygusUnifStrategy::analyze(const SygusGrammar& grammar) {
                 if (op == smtlib::BVOR) strat.has_bv_or = true;
                 else if (op == smtlib::BVAND) strat.has_bv_and = true;
                 else if (op == smtlib::BVXOR) strat.has_bv_xor = true;
+                else if (op == smtlib::BVADD) strat.has_bv_add = true;
             } else if (r.arg_nts.size() == 1 && r.arg_nts[0] == strat.start_nt) {
                 if (op == smtlib::BVNOT) strat.has_bv_not = true;
             }
@@ -482,7 +590,11 @@ SygusUnifStrategy SygusUnifStrategy::analyze(const SygusGrammar& grammar) {
     if (strat.has_ite) {
         strat.nodes.push_back(strat.ite_node);
         if (strat.leaf_nt == strat.start_nt) {
-            strat.leaf_excluded_top_ops.insert(smtlib::ITE);
+            if (strat.ite_node.is_template_ite) {
+                strat.leaf_excluded_top_rules.push_back(strat.ite_node.rule_idx);
+            } else {
+                strat.leaf_excluded_top_ops.insert(smtlib::ITE);
+            }
         }
     }
     if (strat.has_concat_prefix) {
@@ -500,12 +612,12 @@ SygusUnifStrategy SygusUnifStrategy::analyze(const SygusGrammar& grammar) {
         }
     }
     if (strat.has_bv_bitwise()) {
-        strat.nodes.push_back(StrategyNode{
+        strat.nodes.push_back(make_basic_node(
             StrategyKind::STRAT_BV_BITWISE, strat.start_nt, kInvalidNt, strat.start_nt,
-            strat.start_nt, 0, true, true});
+            strat.start_nt, 0, true, true));
     }
-    strat.nodes.push_back(StrategyNode{
-        StrategyKind::STRAT_ID, strat.leaf_nt, kInvalidNt, kInvalidNt, kInvalidNt, 0, false, false});
+    strat.nodes.push_back(make_basic_node(
+        StrategyKind::STRAT_ID, strat.leaf_nt, kInvalidNt, kInvalidNt, kInvalidNt, 0, false, false));
 
     return strat;
 }
@@ -520,7 +632,8 @@ PointSeparator::PointSeparator(Theory& th,
                                bool left_recursive_ite,
                                bool right_recursive_ite,
                                uint32_t max_depth,
-                               LeafFallbackFn leaf_fallback)
+                               LeafFallbackFn leaf_fallback,
+                               IteBuilderFn ite_builder)
     : th_(th),
       leaves_(leaves),
       conds_(conds),
@@ -528,6 +641,7 @@ PointSeparator::PointSeparator(Theory& th,
       right_recursive_ite_(right_recursive_ite),
       max_depth_(max_depth),
       leaf_fallback_(std::move(leaf_fallback)),
+      ite_builder_(std::move(ite_builder)),
       fallback_singleton_cache_(leaves.num_bits(), -1) {}
 
 bool PointSeparator::can_cover_point(size_t pt_idx) const {
@@ -690,7 +804,8 @@ Term* PointSeparator::build_rec(const ExampleBitSet& subset, uint32_t depth) con
     if (!br_f) return nullptr;
 
     if (br_t == br_f) return br_t;
-    return th_.mk_ite(conds_[best_ci].cond, br_t, br_f);
+    return ite_builder_ ? ite_builder_(conds_[best_ci].cond, br_t, br_f)
+                        : th_.mk_ite(conds_[best_ci].cond, br_t, br_f);
 }
 
 // =========================================================================
@@ -711,7 +826,8 @@ SygusUnifIo::SygusUnifIo(Theory& th,
       rewriter_(th_, opts_.rewrite_level),
       evaluator_(th_),
       sample_table_(sf_.params),
-      leaf_subsume_(examples_.size()) {
+      leaf_subsume_(examples_.size()),
+      covered_pts_mask_(examples_.size(), false) {
     for (const auto& ex : examples_) {
         sample_table_.add_point(ex.inputs);
     }
@@ -749,10 +865,101 @@ SygusUnifIo::SygusUnifIo(Theory& th,
             strategy_.has_bv_or = false;
             strategy_.has_bv_and = false;
             strategy_.has_bv_xor = false;
+            strategy_.has_bv_add = false;
         }
     }
 
     const bool preserve_syntax = sf_.has_user_grammar;
+
+    // Helper: fast zero-allocation check for whether a term contains any variable.
+    auto term_has_var = [](const Term* root) -> bool {
+        if (!root) return false;
+        std::array<const Term*, 64> small_stk{};
+        size_t sp = 0;
+        std::vector<const Term*> spill;
+        auto push = [&](const Term* x) {
+            if (!x) return;
+            if (sp < small_stk.size()) small_stk[sp++] = x;
+            else spill.push_back(x);
+        };
+        auto pop = [&]() -> const Term* {
+            if (!spill.empty()) {
+                const Term* x = spill.back();
+                spill.pop_back();
+                return x;
+            }
+            return small_stk[--sp];
+        };
+        push(root);
+        while (sp > 0 || !spill.empty()) {
+            const Term* t = pop();
+            if (t->is_variable()) return true;
+            if (t->is_application()) {
+                const auto* app = t->as_app();
+                for (Term* p : app->parameters()) push(p);
+            } else if (t->is_annotated()) {
+                push(t->as_annot()->subterm());
+            } else if (t->is_let()) {
+                const auto* lt = t->as_let();
+                for (Term* v : lt->values()) push(v);
+                push(lt->subterm());
+            }
+        }
+        return false;
+    };
+
+    // Helper: strip recursive ITE rules across all nonterminals (and optionally recursive str.++
+    // rules on String nonterminals) from sub-grammars used for leaf/condition enumeration while
+    // preserving well-foundedness.
+    auto strip_recursive_rules = [&](SygusGrammar& sub, bool strip_concat) -> bool {
+        bool stripped_start_ite = false;
+        // 1. Strip template ITE rule on strategy_.start_nt if present.
+        if (strategy_.has_ite && strategy_.ite_node.is_template_ite &&
+            strategy_.ite_node.left_recursive && strategy_.ite_node.right_recursive) {
+            const NtId snt = strategy_.start_nt;
+            if (snt < sub.num_nonterminals()) {
+                const auto& rules = sub.nt(snt).rules;
+                if (strategy_.ite_node.rule_idx < rules.size() && rules.size() > 1) {
+                    SygusGrammar trial = sub;
+                    auto& trules = trial.nt(snt).rules;
+                    trules.erase(trules.begin() + static_cast<ptrdiff_t>(strategy_.ite_node.rule_idx));
+                    if (trial.is_well_founded()) {
+                        sub = std::move(trial);
+                        stripped_start_ite = true;
+                    }
+                }
+            }
+        }
+
+        // 2. Strip recursive plain `(ite _ X X)` across every NT (and `(str.++ X X)` when requested).
+        for (NtId nid = 0; nid < static_cast<NtId>(sub.num_nonterminals()); ++nid) {
+            const auto& nt_def = sub.nt(nid);
+            const bool is_str_nt = nt_def.sort && nt_def.sort->is_string_sort();
+            for (size_t ri = nt_def.rules.size(); ri > 0; --ri) {
+                const size_t idx = ri - 1;
+                const auto& r = sub.nt(nid).rules[idx];
+                if (r.kind != GrammarRule::Kind::OP_APP) continue;
+                std::string_view op = r.effective_op_name();
+                bool remove_ite = (op == smtlib::ITE && r.arg_nts.size() == 3 &&
+                                   r.arg_nts[1] == nid && r.arg_nts[2] == nid);
+                bool remove_concat = strip_concat && is_str_nt &&
+                                     (op == smtlib::STR_CONCAT && r.arg_nts.size() == 2 &&
+                                      r.arg_nts[0] == nid && r.arg_nts[1] == nid);
+                if (!remove_ite && !remove_concat) continue;
+                if (sub.nt(nid).rules.size() <= 1) continue;
+                SygusGrammar trial = sub;
+                auto& trules = trial.nt(nid).rules;
+                trules.erase(trules.begin() + static_cast<ptrdiff_t>(idx));
+                if (trial.is_well_founded()) {
+                    sub = std::move(trial);
+                    if (remove_ite && nid == strategy_.start_nt) {
+                        stripped_start_ite = true;
+                    }
+                }
+            }
+        }
+        return stripped_start_ite;
+    };
 
     // Build leaf enumerator (excluding top-level ITE / str.++ when handled by strategy tree).
     {
@@ -760,19 +967,35 @@ SygusUnifIo::SygusUnifIo(Theory& th,
                                strategy_.leaf_nt != sf_.grammar.start_nt)
                                   ? SygusUnifStrategy::make_subgrammar(sf_.grammar, strategy_.leaf_nt)
                                   : sf_.grammar;
+        const bool stripped_ite = strip_recursive_rules(leaf_g, opts_.strip_inner_concat);
+
         EnumOptions lopts;
         lopts.enum_any_const_holes = false; // Concrete leaves for arena-free PBE evaluation
-        lopts.max_size = (opts_.max_leaf_size > 0) ? opts_.max_leaf_size : 10u;
-        lopts.excluded_top_ops = strategy_.leaf_excluded_top_ops;
+        lopts.max_size = (opts_.max_leaf_size > 0) ? opts_.max_leaf_size : 12u;
+        // Only pass excluded_top_ops for ops still present on leaf_g.start_nt so we avoid
+        // unnecessary separate top_master overhead when recursive rules were already stripped.
+        if (!strategy_.leaf_excluded_top_ops.empty() && leaf_g.start_nt < leaf_g.num_nonterminals()) {
+            for (const auto& r : leaf_g.nt(leaf_g.start_nt).rules) {
+                if (r.kind == GrammarRule::Kind::OP_APP) {
+                    std::string op(r.effective_op_name());
+                    if (strategy_.leaf_excluded_top_ops.count(op)) {
+                        lopts.excluded_top_ops.insert(std::move(op));
+                    }
+                }
+            }
+        }
+        if (!stripped_ite) {
+            lopts.excluded_top_rules = strategy_.leaf_excluded_top_rules;
+        }
         if (!preserve_syntax && opts_.rewrite_level != RewriteLevel::NONE) {
             lopts.rewriter = [this](Term* t) { return rewriter_.rewrite(t); };
         }
         const uint32_t num_nts = static_cast<uint32_t>(leaf_g.num_nonterminals());
-        lopts.filter = [this, preserve_syntax, num_nts](NtId nt, Term* t) -> bool {
+        const bool has_top_excl_ops = !lopts.excluded_top_ops.empty();
+        lopts.filter = [this, preserve_syntax, num_nts, has_top_excl_ops](NtId nt, Term* t) -> bool {
             if (is_timed_out()) return true; // Yield immediately so caller exits on deadline
             uint32_t bucket = nt;
-            if (nt == strategy_.leaf_nt && t && t->is_application() &&
-                !strategy_.leaf_excluded_top_ops.empty() &&
+            if (has_top_excl_ops && nt == strategy_.leaf_nt && t && t->is_application() &&
                 strategy_.leaf_excluded_top_ops.count(std::string(t->as_app()->function()->name()))) {
                 bucket = num_nts + nt;
             }
@@ -791,27 +1014,112 @@ SygusUnifIo::SygusUnifIo(Theory& th,
     }
 
     // Build condition enumerator if STRAT_ITE is present.
+    // When cond_nt == leaf_nt (e.g., `(im Start Start Start)` in PBE-BV), harvest conditions
+    // directly from `leaf_enum_` at zero extra enumeration cost!
     if (strategy_.has_ite && strategy_.ite_node.cond_nt != kInvalidNt) {
-        SygusGrammar cond_g = SygusUnifStrategy::make_subgrammar(sf_.grammar, strategy_.ite_node.cond_nt);
-        EnumOptions copts;
-        copts.enum_any_const_holes = false;
-        copts.max_size = (opts_.max_cond_size > 0) ? opts_.max_cond_size : 5u;
-        if (!preserve_syntax && opts_.rewrite_level != RewriteLevel::NONE) {
-            copts.rewriter = [this](Term* t) { return rewriter_.rewrite(t); };
+        if (strategy_.ite_node.cond_nt == strategy_.leaf_nt) {
+            share_leaf_as_cond_ = true;
+        } else {
+            SygusGrammar cond_g = SygusUnifStrategy::make_subgrammar(sf_.grammar, strategy_.ite_node.cond_nt);
+            strip_recursive_rules(cond_g, opts_.strip_inner_concat);
+            const NtId cond_start_nt = cond_g.start_nt;
+            EnumOptions copts;
+            copts.enum_any_const_holes = false;
+            copts.max_size = (opts_.max_cond_size > 0) ? opts_.max_cond_size : 9u;
+            if (!preserve_syntax && opts_.rewrite_level != RewriteLevel::NONE) {
+                copts.rewriter = [this](Term* t) { return rewriter_.rewrite(t); };
+            }
+            copts.filter = [this, preserve_syntax, cond_start_nt, term_has_var](NtId nt, Term* t) -> bool {
+                if (is_timed_out()) return true;
+                // A ground top-level condition evaluates identically on every I/O example
+                // and can never split examples in PointSeparator.
+                if (nt == cond_start_nt && !term_has_var(t)) return false;
+                if (!sample_table_.empty()) {
+                    return cond_eval_cache_.insert_lazy(nt, t, evaluator_, sample_table_, sf_.params).inserted;
+                }
+                if (preserve_syntax && opts_.rewrite_level != RewriteLevel::NONE) {
+                    Term* rw = rewriter_.rewrite(t);
+                    if (!cond_rw_seen_[nt].insert(rw).second) return false;
+                }
+                return true;
+            };
+            cond_enum_ = std::make_unique<SygusEnumerator>(th_, cond_g, std::move(copts));
         }
-        copts.filter = [this, preserve_syntax](NtId nt, Term* t) -> bool {
-            if (is_timed_out()) return true;
-            if (!sample_table_.empty()) {
-                return cond_eval_cache_.insert_lazy(nt, t, evaluator_, sample_table_, sf_.params).inserted;
-            }
-            if (preserve_syntax && opts_.rewrite_level != RewriteLevel::NONE) {
-                Term* rw = rewriter_.rewrite(t);
-                if (!cond_rw_seen_[nt].insert(rw).second) return false;
-            }
-            return true;
-        };
-        cond_enum_ = std::make_unique<SygusEnumerator>(th_, cond_g, std::move(copts));
     }
+}
+
+Term* SygusUnifIo::make_ite_term(Term* cond_raw, Term* br_t, Term* br_f) {
+    if (!strategy_.ite_node.is_template_ite) {
+        return th_.mk_ite(cond_raw, br_t, br_f);
+    }
+    const auto& ite_rule = sf_.grammar.nt(strategy_.start_nt).rules[strategy_.ite_node.rule_idx];
+    std::array<Term*, 3> args{};
+    args[strategy_.ite_node.ite_cond_pos] = cond_raw;
+    args[strategy_.ite_node.ite_then_pos] = br_t;
+    args[strategy_.ite_node.ite_else_pos] = br_f;
+    return SygusGrammar::instantiate_rule(th_, ite_rule, args);
+}
+
+void SygusUnifIo::record_cond_candidate(Term* cond_raw, uint32_t csize, const EvalSignature* pre_sig) {
+    if (!cond_raw || !strategy_.has_ite) return;
+    const size_t n_ex = examples_.size();
+    const bool sym_ite = strategy_.ite_node.left_recursive && strategy_.ite_node.right_recursive;
+    const size_t max_distinct_splits =
+        (n_ex >= 2 && n_ex <= 16)
+            ? (sym_ite ? ((size_t{1} << (n_ex - 1)) - 1u) : ((size_t{1} << n_ex) - 2u))
+            : std::numeric_limits<size_t>::max();
+    if (cond_entries_.size() >= max_distinct_splits) return;
+    if (opts_.max_conds > 0 && stats_.conds_kept >= opts_.max_conds) return;
+
+    ExampleBitSet mask(n_ex, false);
+    bool all_valid = true;
+
+    if (strategy_.ite_node.is_template_ite) {
+        if (strategy_.ite_node.has_cond_eq_const && pre_sig && pre_sig->size() == n_ex) {
+            for (size_t i = 0; i < n_ex; ++i) {
+                if ((*pre_sig)[i] == strategy_.ite_node.ite_cond_eq_const) mask.set(i);
+            }
+        } else if (strategy_.ite_node.has_cond_eq_const) {
+            for (size_t i = 0; i < n_ex; ++i) {
+                ConcreteValue v = evaluator_.eval_point(cond_raw, sample_table_, i);
+                if (!v.is_valid()) { all_valid = false; break; }
+                if (v == strategy_.ite_node.ite_cond_eq_const) mask.set(i);
+            }
+        } else if (strategy_.ite_node.ite_cond_body && strategy_.ite_node.ite_cond_slot) {
+            std::unordered_map<TermVariable*, Term*> subst;
+            subst.emplace(strategy_.ite_node.ite_cond_slot, cond_raw);
+            Term* cond_expr = substitute_term(th_, strategy_.ite_node.ite_cond_body, subst);
+            for (size_t i = 0; i < n_ex; ++i) {
+                ConcreteValue v = evaluator_.eval_point(cond_expr, sample_table_, i);
+                if (!v.is_bool()) { all_valid = false; break; }
+                if (v.as_bool()) mask.set(i);
+            }
+        } else {
+            return;
+        }
+    } else if (pre_sig && pre_sig->size() == n_ex) {
+        for (size_t i = 0; i < n_ex; ++i) {
+            if (!(*pre_sig)[i].is_bool()) { all_valid = false; break; }
+            if ((*pre_sig)[i].as_bool()) mask.set(i);
+        }
+    } else {
+        for (size_t i = 0; i < n_ex; ++i) {
+            ConcreteValue v = evaluator_.eval_point(cond_raw, sample_table_, i);
+            if (!v.is_bool()) { all_valid = false; break; }
+            if (v.as_bool()) mask.set(i);
+        }
+    }
+
+    if (!all_valid || mask.none() || mask.all()) return;
+    if (!seen_cond_masks_.insert(mask).second) return;
+    if (sym_ite) {
+        ExampleBitSet inv = mask.bitwise_not();
+        if (seen_cond_masks_.count(inv)) return;
+    }
+
+    cond_entries_.push_back(PointSeparator::CondEntry{cond_raw, std::move(mask), csize});
+    ++stats_.conds_kept;
+    pool_dirty_ = true;
 }
 
 bool SygusUnifIo::is_timed_out() const {
@@ -847,14 +1155,22 @@ void SygusUnifIo::pump_leaves(uint32_t batch_budget) {
 
         // Record in SubsumeTrie if it satisfies at least one example.
         if (sat_mask.any()) {
+            covered_pts_mask_.or_in_place(sat_mask);
             if (leaf_subsume_.insert_if_not_subsumed(sat_mask, cand, csize)) {
                 ++stats_.leaves_kept;
+                pool_dirty_ = true;
             } else {
                 ++stats_.leaves_subsumed;
             }
             if (sat_mask.all()) {
                 return; // Immediate single-leaf solution!
             }
+        }
+
+        // Zero-cost condition harvesting when cond_nt == leaf_nt (e.g., BV `im`/`if0`).
+        if (share_leaf_as_cond_) {
+            ++stats_.conds_enumerated;
+            record_cond_candidate(cand, csize, &sig);
         }
 
         // String divide-and-conquer pool with negative-substring invariance pruning.
@@ -875,16 +1191,13 @@ void SygusUnifIo::pump_leaves(uint32_t batch_budget) {
             }
 
             if (all_str) {
-                // Negative-substring invariance pruning:
-                // - Without ITE: a string term that is NOT a substring of target_i for some i
-                //   can never appear in any str.++ concatenation producing target_i.
-                // - With ITE: a string term that is NOT a non-empty substring of ANY target_i
-                //   (and isn't empty exact match) cannot contribute to any branch.
                 bool keep_str = pure_concat ? all_substr : (any_nonempty_substr || sat_mask.any());
                 if (!keep_str) {
                     ++stats_.leaves_pruned_substr;
                 } else if (seen_str_sigs_.insert(sig).second) {
                     str_leaves_.push_back(StrLeaf{cand, csize, std::move(svals)});
+                    concat_subset_cache_.clear();
+                    pool_dirty_ = true;
                 }
             }
         }
@@ -905,18 +1218,18 @@ void SygusUnifIo::pump_leaves(uint32_t batch_budget) {
             }
             if (all_bv && seen_bv_sigs_.insert(sig).second) {
                 bv_leaves_.push_back(BvLeaf{cand, csize, bv_width_, std::move(bvals)});
+                bv_subset_cache_.clear();
+                pool_dirty_ = true;
             }
         }
     }
 }
 
 void SygusUnifIo::pump_conds(uint32_t batch_budget) {
-    if (!cond_enum_ || cond_enum_->is_exhausted()) return;
+    if (share_leaf_as_cond_ || !cond_enum_ || cond_enum_->is_exhausted()) return;
     const size_t n_ex = examples_.size();
     const bool sym_ite = strategy_.ite_node.left_recursive && strategy_.ite_node.right_recursive;
 
-    // Stop immediately once all distinct non-trivial Boolean partitions of `n_ex` examples
-    // have been discovered (prevents spinning on exhausted Boolean truth tables).
     const size_t max_distinct_splits =
         (n_ex >= 2 && n_ex <= 16)
             ? (sym_ite ? ((size_t{1} << (n_ex - 1)) - 1u) : ((size_t{1} << n_ex) - 2u))
@@ -931,34 +1244,19 @@ void SygusUnifIo::pump_conds(uint32_t batch_budget) {
         Term* cond = cond_enum_->next();
         if (!cond) break;
         ++stats_.conds_enumerated;
-        uint32_t csize = cond_enum_->current_size();
-
-        ExampleBitSet mask(n_ex, false);
-        bool all_valid = true;
-        for (size_t i = 0; i < n_ex; ++i) {
-            ConcreteValue v = evaluator_.eval_point(cond, sample_table_, i);
-            if (!v.is_bool()) { all_valid = false; break; }
-            if (v.as_bool()) mask.set(i);
-        }
-        if (!all_valid || mask.none() || mask.all()) continue;
-
-        if (!seen_cond_masks_.insert(mask).second) continue;
-        if (sym_ite) {
-            // Symmetric ITE can swap branches, so `mask` and `~mask` have identical splitting power.
-            ExampleBitSet inv = mask.bitwise_not();
-            if (seen_cond_masks_.count(inv)) continue;
-        }
-
-        cond_entries_.push_back(PointSeparator::CondEntry{cond, std::move(mask), csize});
-        ++stats_.conds_kept;
+        record_cond_candidate(cond, cond_enum_->current_size(), nullptr);
     }
 }
 
 Term* SygusUnifIo::solve_ite_for_string_targets(
     const ExampleBitSet& subset,
     const std::vector<strings::UString>& rem_targets,
-    uint32_t ite_depth) {
-    if (!strategy_.has_ite || cond_entries_.empty() || subset.count() < 2) return nullptr;
+    uint32_t ite_depth,
+    uint32_t concat_depth,
+    uint32_t& node_budget) {
+    if (!strategy_.has_ite || cond_entries_.empty() || subset.count() < 2 || node_budget == 0) {
+        return nullptr;
+    }
     const size_t n_ex = examples_.size();
 
     SubsumeTrie local_trie(n_ex);
@@ -971,19 +1269,31 @@ Term* SygusUnifIo::solve_ite_for_string_targets(
             local_trie.insert_if_not_subsumed(mask, sl.term, sl.size);
         }
     }
-    if (local_trie.empty()) return nullptr;
+
+    PointSeparator::LeafFallbackFn sub_concat_fb;
+    if (concat_depth + 1 < opts_.max_concat_depth) {
+        sub_concat_fb = [this, &rem_targets, concat_depth, &node_budget](
+                            const ExampleBitSet& sub) -> Term* {
+            return solve_string_concat(sub, rem_targets, concat_depth + 1, node_budget);
+        };
+    }
+    if (local_trie.empty() && !sub_concat_fb) return nullptr;
 
     PointSeparator sep(th_, local_trie, cond_entries_,
                        strategy_.ite_node.left_recursive,
                        strategy_.ite_node.right_recursive,
-                       ite_depth);
+                       ite_depth,
+                       std::move(sub_concat_fb),
+                       [this](Term* c, Term* t, Term* e) { return make_ite_term(c, t, e); });
     return sep.build(subset);
 }
 
 Term* SygusUnifIo::solve_string_concat(const ExampleBitSet& subset,
                                        const std::vector<strings::UString>& rem_targets,
-                                       uint32_t depth) {
-    if (is_timed_out() || str_leaves_.empty()) return nullptr;
+                                       uint32_t depth,
+                                       uint32_t& node_budget) {
+    if (is_timed_out() || str_leaves_.empty() || node_budget == 0) return nullptr;
+    --node_budget;
     const size_t n_ex = examples_.size();
 
     // Base case: single string leaf matches every remaining target in `subset`.
@@ -1001,9 +1311,9 @@ Term* SygusUnifIo::solve_string_concat(const ExampleBitSet& subset,
     size_t state_key = hash_concat_state(subset, rem_targets);
     if (concat_failed_memo_.count(state_key)) return nullptr;
 
-    // Optional mid-concatenation ITE split if every remaining piece is already in str_leaves_.
-    if (depth > 0 && strategy_.has_ite && subset.count() >= 2) {
-        if (Term* ite_tail = solve_ite_for_string_targets(subset, rem_targets, 3)) {
+    // Optional mid-concatenation ITE split if remaining pieces split cleanly under conditions.
+    if (depth > 0 && depth <= 3 && strategy_.has_ite && subset.count() >= 2) {
+        if (Term* ite_tail = solve_ite_for_string_targets(subset, rem_targets, 3, depth, node_budget)) {
             return ite_tail;
         }
     }
@@ -1036,15 +1346,15 @@ Term* SygusUnifIo::solve_string_concat(const ExampleBitSet& subset,
             return a.term_size < b.term_size;
         });
 
-        const size_t max_try = std::min<size_t>(prefix_cands.size(), 5);
-        for (size_t k = 0; k < max_try; ++k) {
+        const size_t max_try = std::min<size_t>(prefix_cands.size(), 8);
+        for (size_t k = 0; k < max_try && node_budget > 0; ++k) {
             const auto& sl = str_leaves_[prefix_cands[k].idx];
             std::vector<strings::UString> next_rem = rem_targets;
             for (size_t i = subset.first_set(); i < n_ex; i = subset.next_set(i)) {
                 size_t len = sl.vals[i].size();
                 next_rem[i] = rem_targets[i].substr(len, rem_targets[i].size() - len);
             }
-            if (Term* tail = solve_string_concat(subset, next_rem, depth + 1)) {
+            if (Term* tail = solve_string_concat(subset, next_rem, depth + 1, node_budget)) {
                 return th_.term(smtlib::STR_CONCAT, std::array<Term*, 2>{sl.term, tail});
             }
         }
@@ -1071,15 +1381,15 @@ Term* SygusUnifIo::solve_string_concat(const ExampleBitSet& subset,
             return a.term_size < b.term_size;
         });
 
-        const size_t max_try = std::min<size_t>(suffix_cands.size(), 5);
-        for (size_t k = 0; k < max_try; ++k) {
+        const size_t max_try = std::min<size_t>(suffix_cands.size(), 8);
+        for (size_t k = 0; k < max_try && node_budget > 0; ++k) {
             const auto& sl = str_leaves_[suffix_cands[k].idx];
             std::vector<strings::UString> next_rem = rem_targets;
             for (size_t i = subset.first_set(); i < n_ex; i = subset.next_set(i)) {
                 size_t len = sl.vals[i].size();
                 next_rem[i] = rem_targets[i].prefix(rem_targets[i].size() - len);
             }
-            if (Term* head = solve_string_concat(subset, next_rem, depth + 1)) {
+            if (Term* head = solve_string_concat(subset, next_rem, depth + 1, node_budget)) {
                 return th_.term(smtlib::STR_CONCAT, std::array<Term*, 2>{head, sl.term});
             }
         }
@@ -1091,13 +1401,22 @@ Term* SygusUnifIo::solve_string_concat(const ExampleBitSet& subset,
 
 Term* SygusUnifIo::solve_string_concat_for_subset(const ExampleBitSet& subset) {
     if (!strategy_.has_concat() || str_leaves_.empty()) return nullptr;
+    if (auto it = concat_subset_cache_.find(subset); it != concat_subset_cache_.end()) {
+        return it->second;
+    }
     ++stats_.concat_attempts;
     concat_failed_memo_.clear();
-    return solve_string_concat(subset, target_strings_, 0);
+    uint32_t node_budget = 4096;
+    Term* res = solve_string_concat(subset, target_strings_, 0, node_budget);
+    concat_subset_cache_.emplace(subset, res);
+    return res;
 }
 
 Term* SygusUnifIo::solve_bv_bitwise_for_subset(const ExampleBitSet& subset) {
     if (!strategy_.has_bv_bitwise() || bv_leaves_.empty() || bv_width_ == 0) return nullptr;
+    if (auto it = bv_subset_cache_.find(subset); it != bv_subset_cache_.end()) {
+        return it->second;
+    }
     ++stats_.bv_attempts;
 
     const size_t n_ex = examples_.size();
@@ -1108,12 +1427,14 @@ Term* SygusUnifIo::solve_bv_bitwise_for_subset(const ExampleBitSet& subset) {
     if (active_pts.empty()) return nullptr;
 
     const BigInt all_ones = bv_all_ones_mask(bv_width_);
+    const size_t max_pair_leaves = std::min<size_t>(bv_leaves_.size(), 384);
 
-    // 1. Direct BVXOR 2-term hash lookup: check if `target ^ a == b` for leaves a, b.
-    if (strategy_.has_bv_xor) {
+    // 1. Direct 2-term hash lookup for BVXOR and BVADD (effective AST depth 2x leaf pool!).
+    if (strategy_.has_bv_xor || strategy_.has_bv_add) {
         std::unordered_map<EvalSignature, Term*, EvalSignatureHash> val_to_term;
-        val_to_term.reserve(bv_leaves_.size() * 2 + 1);
-        for (const auto& bl : bv_leaves_) {
+        val_to_term.reserve(max_pair_leaves * 2 + 1);
+        for (size_t li = 0; li < max_pair_leaves; ++li) {
+            const auto& bl = bv_leaves_[li];
             EvalSignature k;
             k.reserve(active_pts.size());
             for (size_t p : active_pts) {
@@ -1121,14 +1442,36 @@ Term* SygusUnifIo::solve_bv_bitwise_for_subset(const ExampleBitSet& subset) {
             }
             val_to_term.emplace(std::move(k), bl.term);
         }
-        for (const auto& bl : bv_leaves_) {
-            EvalSignature need;
-            need.reserve(active_pts.size());
-            for (size_t p : active_pts) {
-                need.push_back(ConcreteValue::from_bv(target_bvs_[p] ^ bl.vals[p], bv_width_));
+        if (strategy_.has_bv_xor) {
+            for (size_t li = 0; li < max_pair_leaves; ++li) {
+                const auto& bl = bv_leaves_[li];
+                EvalSignature need;
+                need.reserve(active_pts.size());
+                for (size_t p : active_pts) {
+                    need.push_back(ConcreteValue::from_bv(target_bvs_[p] ^ bl.vals[p], bv_width_));
+                }
+                if (auto it = val_to_term.find(need); it != val_to_term.end()) {
+                    Term* res = th_.term(smtlib::BVXOR, std::array<Term*, 2>{bl.term, it->second});
+                    bv_subset_cache_.emplace(subset, res);
+                    return res;
+                }
             }
-            if (auto it = val_to_term.find(need); it != val_to_term.end()) {
-                return th_.term(smtlib::BVXOR, std::array<Term*, 2>{bl.term, it->second});
+        }
+        if (strategy_.has_bv_add) {
+            const BigInt modulus = BigInt(1) << bv_width_;
+            for (size_t li = 0; li < max_pair_leaves; ++li) {
+                const auto& bl = bv_leaves_[li];
+                EvalSignature need;
+                need.reserve(active_pts.size());
+                for (size_t p : active_pts) {
+                    BigInt diff = (target_bvs_[p] + modulus - bl.vals[p]) & all_ones;
+                    need.push_back(ConcreteValue::from_bv(diff, bv_width_));
+                }
+                if (auto it = val_to_term.find(need); it != val_to_term.end()) {
+                    Term* res = th_.term(smtlib::BVADD, std::array<Term*, 2>{bl.term, it->second});
+                    bv_subset_cache_.emplace(subset, res);
+                    return res;
+                }
             }
         }
     }
@@ -1190,6 +1533,7 @@ Term* SygusUnifIo::solve_bv_bitwise_for_subset(const ExampleBitSet& subset) {
                 for (size_t k = 1; k < chosen.size(); ++k) {
                     acc = th_.term(smtlib::BVOR, std::array<Term*, 2>{acc, chosen[k]});
                 }
+                bv_subset_cache_.emplace(subset, acc);
                 return acc;
             }
         }
@@ -1254,15 +1598,17 @@ Term* SygusUnifIo::solve_bv_bitwise_for_subset(const ExampleBitSet& subset) {
                 for (size_t k = 1; k < chosen.size(); ++k) {
                     acc = th_.term(smtlib::BVAND, std::array<Term*, 2>{acc, chosen[k]});
                 }
+                bv_subset_cache_.emplace(subset, acc);
                 return acc;
             }
         }
     }
 
+    bv_subset_cache_.emplace(subset, nullptr);
     return nullptr;
 }
 
-Term* SygusUnifIo::try_synthesize_from_pools() {
+Term* SygusUnifIo::try_synthesize_from_pools(bool allow_expensive_fallback) {
     ExampleBitSet all_ex(examples_.size(), true);
 
     // 1. Direct single-leaf match.
@@ -1274,31 +1620,51 @@ Term* SygusUnifIo::try_synthesize_from_pools() {
     if (strategy_.has_concat()) {
         if (Term* c = solve_string_concat_for_subset(all_ex)) return c;
     }
-    if (strategy_.has_bv_bitwise()) {
+    if (strategy_.has_bv_bitwise() && allow_expensive_fallback) {
         if (Term* b = solve_bv_bitwise_for_subset(all_ex)) return b;
     }
 
     // 3. Shannon information-gain ITE decision tree (with concat / BV bitwise leaf fallbacks).
     if (strategy_.has_ite && !cond_entries_.empty()) {
-        ++stats_.tree_attempts;
-        PointSeparator::LeafFallbackFn fallback;
-        if (strategy_.has_concat()) {
-            fallback = [this](const ExampleBitSet& sub) -> Term* {
-                return solve_string_concat_for_subset(sub);
-            };
-        } else if (strategy_.has_bv_bitwise()) {
-            fallback = [this](const ExampleBitSet& sub) -> Term* {
-                return solve_bv_bitwise_for_subset(sub);
-            };
+        auto mk_ite = [this](Term* c, Term* t, Term* e) { return make_ite_term(c, t, e); };
+
+        // Fast path: pure-leaf ITE decision tree whenever every example is covered by a leaf.
+        if (covered_pts_mask_.all()) {
+            ++stats_.tree_attempts;
+            PointSeparator sep(th_, leaf_subsume_, cond_entries_,
+                               strategy_.ite_node.left_recursive,
+                               strategy_.ite_node.right_recursive,
+                               opts_.max_ite_depth,
+                               nullptr,
+                               mk_ite);
+            if (Term* tree = sep.build(all_ex)) {
+                return tree;
+            }
         }
 
-        PointSeparator sep(th_, leaf_subsume_, cond_entries_,
-                           strategy_.ite_node.left_recursive,
-                           strategy_.ite_node.right_recursive,
-                           opts_.max_ite_depth,
-                           std::move(fallback));
-        if (Term* tree = sep.build(all_ex)) {
-            return tree;
+        // Fallback path: ITE decision tree with String concat or BV bitwise branch synthesis.
+        if (allow_expensive_fallback && (strategy_.has_concat() || strategy_.has_bv_bitwise())) {
+            ++stats_.tree_attempts;
+            PointSeparator::LeafFallbackFn fallback;
+            if (strategy_.has_concat()) {
+                fallback = [this](const ExampleBitSet& sub) -> Term* {
+                    return solve_string_concat_for_subset(sub);
+                };
+            } else if (strategy_.has_bv_bitwise()) {
+                fallback = [this](const ExampleBitSet& sub) -> Term* {
+                    return solve_bv_bitwise_for_subset(sub);
+                };
+            }
+
+            PointSeparator sep(th_, leaf_subsume_, cond_entries_,
+                               strategy_.ite_node.left_recursive,
+                               strategy_.ite_node.right_recursive,
+                               opts_.max_ite_depth,
+                               std::move(fallback),
+                               mk_ite);
+            if (Term* tree = sep.build(all_ex)) {
+                return tree;
+            }
         }
     }
 
@@ -1317,35 +1683,40 @@ Term* SygusUnifIo::synthesize() {
 
         uint64_t prev_leaves = stats_.leaves_enumerated;
         uint64_t prev_conds = stats_.conds_enumerated;
+        pool_dirty_ = false;
 
         // Interleave leaf and condition enumeration with gradually growing batch sizes.
-        uint32_t leaf_batch = (round < 4) ? 24u : 64u;
-        uint32_t cond_batch = (round < 4) ? 24u : 48u;
+        uint32_t leaf_batch = (round < 4) ? 32u : (round < 16 ? 96u : (round < 48 ? 192u : 384u));
+        uint32_t cond_batch = (round < 4) ? 24u : 64u;
 
         pump_leaves(leaf_batch);
         if (Term* direct = leaf_subsume_.find_covering_term(ExampleBitSet(examples_.size(), true))) {
             return direct;
         }
-        if (strategy_.has_ite) {
+        if (strategy_.has_ite && !share_leaf_as_cond_) {
             pump_conds(cond_batch);
         }
 
-        if (Term* sol = try_synthesize_from_pools()) {
-            // Double-check solution against all I/O examples arena-free.
-            bool all_ok = true;
-            for (size_t i = 0; i < examples_.size(); ++i) {
-                ConcreteValue v = evaluator_.eval_point(sol, sample_table_, i);
-                if (v != examples_[i].output) { all_ok = false; break; }
-            }
-            if (all_ok && (!sf_.has_user_grammar ||
-                           SygusSolver::term_matches_grammar(th_, sf_.grammar, sol))) {
-                return sol;
+        const bool allow_expensive =
+            strategy_.has_concat() || (round < 4) || ((round % 2) == 0);
+        if (pool_dirty_) {
+            if (Term* sol = try_synthesize_from_pools(allow_expensive)) {
+                // Double-check solution against all I/O examples arena-free.
+                bool all_ok = true;
+                for (size_t i = 0; i < examples_.size(); ++i) {
+                    ConcreteValue v = evaluator_.eval_point(sol, sample_table_, i);
+                    if (v != examples_[i].output) { all_ok = false; break; }
+                }
+                if (all_ok && (!sf_.has_user_grammar ||
+                               SygusSolver::term_matches_grammar(th_, sf_.grammar, sol))) {
+                    return sol;
+                }
             }
         }
 
         bool leaf_done = !leaf_enum_ || leaf_enum_->is_exhausted() ||
                          (opts_.max_leaves > 0 && stats_.leaves_enumerated >= opts_.max_leaves);
-        bool cond_done = !cond_enum_ || cond_enum_->is_exhausted() ||
+        bool cond_done = share_leaf_as_cond_ || !cond_enum_ || cond_enum_->is_exhausted() ||
                          (opts_.max_conds > 0 && stats_.conds_enumerated >= opts_.max_conds);
         if (leaf_done && cond_done) break;
         if (stats_.leaves_enumerated == prev_leaves && stats_.conds_enumerated == prev_conds) {
@@ -2141,7 +2512,7 @@ std::optional<SynthResult> CegisUnif::solve(
     }
 
     SygusUnifStrategy strat = SygusUnifStrategy::analyze(conj_.synth_funs[0].grammar);
-    if (!strat.has_ite) {
+    if (!strat.has_ite || strat.ite_node.is_template_ite) {
         return std::nullopt;
     }
 

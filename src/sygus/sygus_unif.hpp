@@ -138,6 +138,17 @@ struct StrategyNode {
     size_t rule_idx = 0;
     bool left_recursive = false;
     bool right_recursive = false;
+
+    // Template-based ITE metadata (e.g., `(define-fun im (x y z) (ite (= x #x1) y z))`
+    // normalized into a TEMPLATE_TERM rule `(ite cond_body(slot_c) slot_t slot_f)`).
+    bool is_template_ite = false;
+    uint8_t ite_cond_pos = 0;
+    uint8_t ite_then_pos = 1;
+    uint8_t ite_else_pos = 2;
+    Term* ite_cond_body = nullptr;
+    TermVariable* ite_cond_slot = nullptr;
+    bool has_cond_eq_const = false;
+    ConcreteValue ite_cond_eq_const;
 };
 
 // Analyzed grammar strategy tree for PBE / CEGIS unification.
@@ -156,14 +167,18 @@ struct SygusUnifStrategy {
     bool has_bv_or = false;
     bool has_bv_and = false;
     bool has_bv_xor = false;
+    bool has_bv_add = false;
     bool has_bv_not = false;
 
-    // Top-level operators automatically excluded from the leaf enumerator (e.g., "ite", "str.++").
+    // Top-level operators/rules automatically excluded from the leaf enumerator.
     std::unordered_set<std::string> leaf_excluded_top_ops;
+    std::vector<size_t> leaf_excluded_top_rules;
     std::vector<StrategyNode> nodes;
 
     bool has_concat() const noexcept { return has_concat_prefix || has_concat_suffix; }
-    bool has_bv_bitwise() const noexcept { return has_bv_or || has_bv_and || has_bv_xor; }
+    bool has_bv_bitwise() const noexcept {
+        return has_bv_or || has_bv_and || has_bv_xor || has_bv_add;
+    }
     bool has_divide_and_conquer() const noexcept {
         return has_ite || has_concat() || has_bv_bitwise();
     }
@@ -182,13 +197,14 @@ struct UnifOptions {
     RewriteLevel rewrite_level = RewriteLevel::EXTENDED;
     bool minimize_grammar = true;
     bool check_synth_sol = false;
+    bool strip_inner_concat = false;  // Strip recursive str.++ from leaf/cond sub-grammars
     uint32_t max_leaf_size = 0;       // 0 = adaptive default
     uint32_t max_cond_size = 0;       // 0 = adaptive default
-    uint64_t max_leaves = 4096;
-    uint64_t max_conds = 2048;
-    uint32_t max_ite_depth = 8;
-    uint32_t max_concat_depth = 8;
-    uint32_t max_rounds = 128;
+    uint64_t max_leaves = 65536;
+    uint64_t max_conds = 8192;
+    uint32_t max_ite_depth = 12;
+    uint32_t max_concat_depth = 12;
+    uint32_t max_rounds = 1024;
     int64_t time_budget_ms = 5000;
     int64_t verify_timeout_ms = 0;
     std::string sat_solver = "auto";
@@ -218,6 +234,7 @@ public:
     };
 
     using LeafFallbackFn = std::function<Term*(const ExampleBitSet&)>;
+    using IteBuilderFn = std::function<Term*(Term*, Term*, Term*)>;
 
     PointSeparator(Theory& th,
                    const SubsumeTrie& leaves,
@@ -225,7 +242,8 @@ public:
                    bool left_recursive_ite = true,
                    bool right_recursive_ite = true,
                    uint32_t max_depth = 8,
-                   LeafFallbackFn leaf_fallback = nullptr);
+                   LeafFallbackFn leaf_fallback = nullptr,
+                   IteBuilderFn ite_builder = nullptr);
 
     // Builds an ITE decision tree over `leaves` and `conds` covering every point in `active`,
     // choosing splitting predicates by maximum Shannon information gain.
@@ -246,6 +264,7 @@ private:
     bool right_recursive_ite_ = true;
     uint32_t max_depth_ = 8;
     LeafFallbackFn leaf_fallback_;
+    IteBuilderFn ite_builder_;
     mutable std::vector<int8_t> fallback_singleton_cache_; // -1 unknown, 0 no, 1 yes
 };
 
@@ -286,16 +305,21 @@ private:
     bool is_timed_out() const;
     void pump_leaves(uint32_t batch_budget);
     void pump_conds(uint32_t batch_budget);
+    void record_cond_candidate(Term* cond_raw, uint32_t csize, const EvalSignature* pre_sig);
+    Term* make_ite_term(Term* cond_raw, Term* br_t, Term* br_f);
 
-    Term* try_synthesize_from_pools();
+    Term* try_synthesize_from_pools(bool allow_expensive_fallback);
     Term* solve_string_concat(const ExampleBitSet& subset,
                               const std::vector<strings::UString>& rem_targets,
-                              uint32_t depth);
+                              uint32_t depth,
+                              uint32_t& node_budget);
     Term* solve_string_concat_for_subset(const ExampleBitSet& subset);
     Term* solve_bv_bitwise_for_subset(const ExampleBitSet& subset);
     Term* solve_ite_for_string_targets(const ExampleBitSet& subset,
                                        const std::vector<strings::UString>& rem_targets,
-                                       uint32_t ite_depth);
+                                       uint32_t ite_depth,
+                                       uint32_t concat_depth,
+                                       uint32_t& node_budget);
 
     Theory& th_;
     SynthFunDecl sf_;
@@ -317,20 +341,25 @@ private:
     ExampleEvalCache cond_eval_cache_;
 
     SubsumeTrie leaf_subsume_;
+    ExampleBitSet covered_pts_mask_;
     std::vector<PointSeparator::CondEntry> cond_entries_;
     std::unordered_set<ExampleBitSet, ExampleBitSetHash> seen_cond_masks_;
+    bool share_leaf_as_cond_ = false;
+    bool pool_dirty_ = false;
 
     // String divide-and-conquer pools (with negative-substring invariance pruning).
     std::vector<strings::UString> target_strings_;
     std::vector<StrLeaf> str_leaves_;
     std::unordered_set<EvalSignature, EvalSignatureHash> seen_str_sigs_;
     std::unordered_set<size_t> concat_failed_memo_;
+    std::unordered_map<ExampleBitSet, Term*, ExampleBitSetHash> concat_subset_cache_;
 
     // Bit-vector divide-and-conquer pools.
     std::vector<BigInt> target_bvs_;
     uint32_t bv_width_ = 0;
     std::vector<BvLeaf> bv_leaves_;
     std::unordered_set<EvalSignature, EvalSignatureHash> seen_bv_sigs_;
+    std::unordered_map<ExampleBitSet, Term*, ExampleBitSetHash> bv_subset_cache_;
 
     UnifStats stats_;
 };
