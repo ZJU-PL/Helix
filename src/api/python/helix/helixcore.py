@@ -48,7 +48,9 @@ _error_handler_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int)
 
 def _candidate_dirs():
     here = os.path.dirname(os.path.abspath(__file__))
-    repo_root = os.path.abspath(os.path.join(here, os.pardir, os.pardir))
+    repo_root = os.path.abspath(
+        os.path.join(here, os.pardir, os.pardir, os.pardir, os.pardir)
+    )
     dirs = []
 
     env_path = os.environ.get("HELIX_LIBRARY_PATH")
@@ -59,16 +61,26 @@ def _candidate_dirs():
     if hasattr(builtins, "HELIX_LIB_DIRS"):
         dirs.extend(builtins.HELIX_LIB_DIRS)
 
+    local_builds = [
+        os.path.join(repo_root, "build", "src"),
+        os.path.join(repo_root, "build", "release", "src"),
+        os.path.join(repo_root, "build", "debug", "src"),
+        os.path.join(repo_root, "build", "asan", "src"),
+        os.path.join(repo_root, "build", "release"),
+        os.path.join(repo_root, "build"),
+    ]
+    local_builds.sort(
+        key=lambda d: os.path.getmtime(os.path.join(d, _lib_name))
+        if os.path.exists(os.path.join(d, _lib_name))
+        else -1.0,
+        reverse=True,
+    )
+
     dirs.extend(
         [
             os.path.join(here, "lib"),
             here,
-            os.path.join(repo_root, "build", "release", "src"),
-            os.path.join(repo_root, "build", "debug", "src"),
-            os.path.join(repo_root, "build", "asan", "src"),
-            os.path.join(repo_root, "build", "src"),
-            os.path.join(repo_root, "build", "release"),
-            os.path.join(repo_root, "build"),
+            *local_builds,
             os.path.join(sys.prefix, "lib"),
             ".",
         ]

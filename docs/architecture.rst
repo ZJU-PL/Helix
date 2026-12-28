@@ -1,7 +1,7 @@
 Helix Architecture
 ==================
 
-Helix uses a multi-engine SMT architecture behind a unified SMT-LIB 2.6 front-end (``src/smtlib2/``, plus optional ``PortfolioDriver`` and ``DIMACS``/``WCNF``/``OPB``/``LP`` parsers) and Z3-compatible C/C++/Python APIs (``include/helix/``, ``src/api/``, ``python/helix/``):
+Helix uses a multi-engine SMT architecture behind a unified SMT-LIB 2.6 front-end (``src/smtlib2/``, plus optional ``PortfolioDriver`` and ``DIMACS``/``WCNF``/``OPB``/``LP`` parsers) and C/C++/Python APIs (``include/helix/``, ``src/api/``, ``src/api/python/helix/``):
 
 1. **Core CDCL(T) Engine** (used for ``UF``, ``LIA``/``LRA``/``LIRA``, ``IDL``/``RDL``, ``NIA``/``NRA`` fallback, ``Array``, ``DataType``, ``String``/``RegLan``, quantified formulas, user propagators, and queries requiring Resolute/Alethe proofs or interpolants):
 

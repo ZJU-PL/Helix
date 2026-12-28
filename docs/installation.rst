@@ -38,7 +38,7 @@ Requirements
      - Extra SAT backend (auto-detected if installed; bundled ``5.11.21`` if fallback download enabled)
    * - Python
      - ≥ 3.9
-     - Only required for the Python bindings (``python/helix``) and Python API tests
+     - Only required for the Python bindings (``src/api/python/helix``) and Python API tests
 
 CaDiCaL ≥ 3.0 is strictly required for the standalone bit-vector stack and bounded string SAT engine (with optional Kissat and CryptoMiniSat backends).
 
@@ -190,6 +190,6 @@ After building ``libhelix`` (default in Release):
 
 .. code-block:: bash
 
-   pip install -e python
+   pip install -e src/api/python
 
 If ``libhelix.{dylib,so,dll}`` is placed outside the default build directories, set the environment variable ``HELIX_LIBRARY_PATH`` to the library path or its containing directory. See :doc:`Python API </api/python>` for usage details.

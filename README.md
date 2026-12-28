@@ -63,7 +63,7 @@ Custom dependency prefixes can be passed via `GMP_ROOT` and `CADICAL_ROOT` (eith
 
 ### Python API (Z3-compatible)
 
-Build `libhelix` (enabled by default in Release), then import `helix` from `python/` (or install via `pip install -e python`):
+Build `libhelix` (enabled by default in Release), then import `helix` from `src/api/python/` (or install via `pip install -e src/api/python`):
 
 ```python
 import helix as hx
@@ -103,7 +103,7 @@ CMakeLists.txt       Root Modern CMake configuration & package export
 CMakePresets.json    release / debug / asan presets
 cmake/               FindGMP, FindCaDiCaL, CompilerWarnings, HelixConfig
 include/helix/       C API (helix.h, helix_api.h) and C++ API (helix++.h)
-python/helix/        Z3-compatible Python API (ctypes over libhelix)
+src/api/python/helix/  Python API bindings (ctypes over libhelix)
 scripts/             Code generation scripts (gen_python_api.py)
 src/                 Core library (Helix::core), C API (Helix::api / libhelix), CLI, proof checker
 tests/               Unit tests (unit/), C/C++/Python API tests (api/), SMT-LIB 2 regressions (regress/)

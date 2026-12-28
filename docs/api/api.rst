@@ -19,14 +19,14 @@ In addition to the :doc:`helix CLI </binary/binary>`, Helix can be embedded dire
      - ``Helix::api`` / ``libhelix``
      - Stable ABI for C programs and foreign-function interfaces
    * - :doc:`Python API </api/python>`
-     - ``python/helix`` (``import helix as hx``)
+     - ``src/api/python/helix`` (``import helix as hx``)
      - ``libhelix`` via ``ctypes``
      - Rapid prototyping, scripting, verification tools, and Z3 migration
 
 Architecture of the APIs
 ------------------------
 
-The C API (``include/helix/helix_api.h``, implemented in ``src/api/``) is the ABI boundary wrapping ``HelixSolver``, ``OptContext``, and ``ChcSolver``. Both the header-only C++ API (``include/helix/helix++.h``) and the Python bindings (``python/helix/``) layer directly on top of the C API.
+The C API (``include/helix/helix_api.h``, implemented in ``src/api/``) is the ABI boundary wrapping ``HelixSolver``, ``OptContext``, and ``ChcSolver``. Both the header-only C++ API (``include/helix/helix++.h``) and the Python bindings (``src/api/python/helix/``) layer directly on top of the C API.
 
 Thread-Safety Contract
 ----------------------

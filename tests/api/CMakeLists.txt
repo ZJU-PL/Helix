@@ -51,7 +51,7 @@ if(HELIX_BUILD_PYTHON AND TARGET helix_shared AND NOT HELIX_ENABLE_ASAN)
             )
             set_tests_properties(helix.python_api PROPERTIES
                 LABELS "api;python"
-                ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python;HELIX_LIBRARY_PATH=$<TARGET_FILE:helix_shared>"
+                ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/src/api/python;HELIX_LIBRARY_PATH=$<TARGET_FILE:helix_shared>"
             )
         endif()
     endif()

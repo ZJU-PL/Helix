@@ -1,7 +1,7 @@
 Python API
 ==========
 
-Helix provides a Z3-compatible Python API (``python/helix``) built with ``ctypes`` over the ``libhelix`` shared library. Requires Python ≥ 3.9 and zero third-party runtime dependencies.
+Helix provides a Python API (``src/api/python/helix``) built with ``ctypes`` over the ``libhelix`` shared library. Requires Python ≥ 3.9 and zero third-party runtime dependencies.
 
 Installation
 ------------
@@ -12,7 +12,7 @@ First build ``libhelix`` (enabled by default in Release):
 
    cmake --preset release
    cmake --build --preset release
-   pip install -e python
+   pip install -e src/api/python
 
 If ``libhelix.{dylib,so,dll}`` lives outside the standard build directories, set ``HELIX_LIBRARY_PATH``:
 
