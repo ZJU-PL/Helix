@@ -32,6 +32,73 @@ Term* replace_ground_terms(Theory& th,
     });
 }
 
+size_t count_exact_subterm_occ(const Term* root, const Term* needle, size_t cap = 8) {
+    if (!root || !needle) return 0;
+    size_t cnt = 0;
+    std::vector<const Term*> stk{root};
+    size_t steps = 0;
+    while (!stk.empty() && cnt < cap && steps < 512) {
+        const Term* cur = stk.back();
+        stk.pop_back();
+        if (!cur) continue;
+        ++steps;
+        if (cur == needle) {
+            ++cnt;
+            continue;
+        }
+        if (cur->is_application()) {
+            for (Term* p : cur->as_app()->parameters()) stk.push_back(p);
+        } else if (cur->is_annotated()) {
+            stk.push_back(cur->as_annot()->subterm());
+        } else if (cur->is_match()) {
+            stk.push_back(cur->as_match()->data_term());
+            for (const auto& c : cur->as_match()->cases()) stk.push_back(c.body);
+        }
+    }
+    return cnt;
+}
+
+// Replace ONLY the `target_occ`-th syntactic occurrence (0-indexed, left-to-right) of `needle` with `repl`.
+Term* replace_nth_occurrence(Theory& th, Term* cur, Term* needle, Term* repl,
+                             size_t target_occ, size_t& seen_occ) {
+    if (!cur) return cur;
+    if (cur == needle) {
+        if (seen_occ++ == target_occ) return repl;
+        return cur;
+    }
+    if (cur->is_annotated()) {
+        Term* ns = replace_nth_occurrence(th, cur->as_annot()->subterm(), needle, repl, target_occ, seen_occ);
+        return (ns == cur->as_annot()->subterm()) ? cur : ns;
+    }
+    if (cur->is_application()) {
+        auto* app = cur->as_app();
+        std::vector<Term*> np;
+        np.reserve(app->num_params());
+        bool changed = false;
+        for (Term* p : app->parameters()) {
+            Term* np_i = replace_nth_occurrence(th, p, needle, repl, target_occ, seen_occ);
+            if (np_i != p) changed = true;
+            np.push_back(np_i);
+        }
+        return changed ? static_cast<Term*>(th.term(app->function(), np)) : cur;
+    }
+    return cur;
+}
+
+bool dt_directly_mentions_sort(const Sort* dt_sort, const Sort* target) {
+    if (!dt_sort || !target) return false;
+    const Sort* rs = dt_sort->real_sort();
+    if (!rs->is_datatype_sort() || rs->equals_sort(target)) return false;
+    const SortSymbol* sym = rs->symbol();
+    for (const auto& c : sym->dt_constructors()) {
+        for (Sort* ss : c.selector_sorts) {
+            Sort* inst = (sym->num_params() > 0) ? ss->map_sort(rs->args())->real_sort() : ss->real_sort();
+            if (inst->equals_sort(target)) return true;
+        }
+    }
+    return false;
+}
+
 Term* instantiate_formula(Theory& th,
                           Term* body,
                           TermVariable* ind_var,
@@ -592,6 +659,7 @@ bool InductSolver::try_adt_structural(Theory& th,
 
         std::vector<Term*> ctor_arg_sks;
         std::vector<Term*> rec_arg_sks;
+        int mutual_arg_idx = -1;
         ctor_arg_sks.reserve(ctor.selector_sorts.size());
         for (size_t si = 0; si < ctor.selector_sorts.size(); ++si) {
             Sort* ss = ctor.selector_sorts[si];
@@ -600,10 +668,78 @@ bool InductSolver::try_adt_structural(Theory& th,
             ctor_arg_sks.push_back(ask);
             if (inst_s->equals_sort(rs)) {
                 rec_arg_sks.push_back(ask);
+            } else if (mutual_arg_idx < 0 && dt_directly_mentions_sort(inst_s, rs)) {
+                mutual_arg_idx = static_cast<int>(si);
             }
         }
         Term* ctor_term = ctor_arg_sks.empty() ? static_cast<Term*>(th.term(cfn))
                                                : static_cast<Term*>(th.term(cfn, ctor_arg_sks));
+
+        // Mutual ADT Structural Induction (e.g. Tree <-> Forest):
+        // If this constructor takes an argument `b : B` of a mutually recursive ADT sort `B`
+        // (whose constructors reference `A = rs`), exhaust over every constructor `D_j(d_args)` of `B`!
+        // By well-founded induction on AST constructor count, EVERY `A`-arg `a_k` of `D_j` AND
+        // every `C(..., b_m, ...)` for each `B`-arg `b_m` of `D_j` is STRICTLY SMALLER than
+        // `C(..., D_j(d_args), ...)` — so ALL receive 100% sound structural IHs!
+        if (mutual_arg_idx >= 0) {
+            Sort* mut_s = ctor_arg_sks[static_cast<size_t>(mutual_arg_idx)]->sort()->real_sort();
+            SortSymbol* msym = mut_s->symbol();
+            auto m_args = mut_s->args();
+            const auto& mctors = msym->dt_constructors();
+            if (!mctors.empty() && mctors.size() <= 6) {
+                bool all_mut_cases_ok = true;
+                for (size_t mci = 0; mci < mctors.size(); ++mci) {
+                    if (oracle.budget_exhausted()) return false;
+                    FunctionSymbol* mcfn = th.instantiate_dt_constructor(msym, mci, m_args);
+                    std::vector<Term*> m_arg_sks;
+                    std::vector<Term*> m_ih_terms = rec_arg_sks;
+                    std::vector<Term*> m_excl = rec_arg_sks;
+                    m_arg_sks.reserve(mctors[mci].selector_sorts.size());
+                    for (Sort* mss : mctors[mci].selector_sorts) {
+                        Sort* minst = (msym->num_params() > 0) ? mss->map_sort(m_args)->real_sort() : mss->real_sort();
+                        Term* msk = mk_fresh_skolem(th, "ma", minst);
+                        m_arg_sks.push_back(msk);
+                        if (minst->equals_sort(rs)) {
+                            m_ih_terms.push_back(msk);
+                            m_excl.push_back(msk);
+                        } else if (minst->equals_sort(mut_s)) {
+                            std::vector<Term*> smaller_args = ctor_arg_sks;
+                            smaller_args[static_cast<size_t>(mutual_arg_idx)] = msk;
+                            m_ih_terms.push_back(th.term(cfn, smaller_args));
+                            m_excl.push_back(msk);
+                        }
+                    }
+                    Term* m_ctor_term = m_arg_sks.empty() ? static_cast<Term*>(th.term(mcfn))
+                                                          : static_cast<Term*>(th.term(mcfn, m_arg_sks));
+                    std::vector<Term*> outer_args = ctor_arg_sks;
+                    outer_args[static_cast<size_t>(mutual_arg_idx)] = m_ctor_term;
+                    Term* full_ctor_term = th.term(cfn, outer_args);
+
+                    std::vector<Term*> m_gen_sks;
+                    m_gen_sks.reserve(gen_vars.size());
+                    for (TermVariable* gv : gen_vars) m_gen_sks.push_back(mk_fresh_skolem(th, "mg", gv->sort()));
+                    Term* m_concl = instantiate_formula(th, body, ind_var, full_ctor_term, gen_vars, m_gen_sks);
+
+                    std::vector<Term*> m_hyps;
+                    for (Term* ih_t : m_ih_terms) {
+                        m_hyps.push_back(build_ih(th, body, ind_var, ih_t, gen_vars));
+                        if (!gen_vars.empty()) {
+                            m_hyps.push_back(instantiate_formula(th, body, ind_var, ih_t, gen_vars, m_gen_sks));
+                        }
+                    }
+                    LBool mres = discharge_subgoal(th, oracle, active, axioms, m_hyps, m_gen_sks, m_excl, m_concl,
+                                                   depth, max_depth_limit, subgoal_timeout_ms);
+                    if (mres != LBool::UNSAT) {
+                        all_mut_cases_ok = false;
+                        break;
+                    }
+                }
+                if (all_mut_cases_ok) {
+                    continue; // This constructor case is completely proved via mutual ADT exhaustion!
+                }
+                return false;
+            }
+        }
 
         std::vector<Term*> gen_sks;
         gen_sks.reserve(gen_vars.size());
@@ -783,8 +919,91 @@ bool InductSolver::try_int_upward(Theory& th,
                 k_gt_b, instantiate_formula(th, body, ind_var, k_minus_1, gen_vars, gen_sks)));
             if (discharge_subgoal(th, oracle, active, axioms, step_hyps, gen_sks, excl_k, step_concl,
                                   depth, max_depth_limit, subgoal_timeout_ms) != LBool::UNSAT) {
-                return false;
+                // Standard & strong step-1 failed while base P(b) succeeded -> try Step-2 induction
+                // (`P(b) ∧ P(b+1)` and `(k >= b ∧ P(k) ∧ P(k+1)) => P(k+2)`, handles Fibonacci & parity!).
+                return try_int_upward_step2(th, oracle, active, axioms, ind_var, gen_vars, body,
+                                            base_term, depth, max_depth_limit, subgoal_timeout_ms, out_lemma);
             }
+        }
+    }
+
+    Term* guard = th.term(smtlib::GEQ, std::array<Term*, 2>{ind_var, base_term});
+    Term* guarded_body = th.mk_implies(guard, body);
+    out_lemma.universal_lemma = build_universal_lemma(th, ind_var, gen_vars, guarded_body);
+    return true;
+}
+
+bool InductSolver::try_int_upward_step2(Theory& th,
+                                        InductOracle& oracle,
+                                        const ActivePositionAnalyzer& active,
+                                        std::span<Term* const> axioms,
+                                        TermVariable* ind_var,
+                                        std::span<TermVariable* const> gen_vars,
+                                        Term* body,
+                                        Term* base_term,
+                                        uint32_t depth,
+                                        uint32_t max_depth_limit,
+                                        int64_t subgoal_timeout_ms,
+                                        ProvedLemma& out_lemma) {
+    if (oracle.budget_exhausted() || !bound_free_of_vars(base_term, ind_var, gen_vars)) return false;
+    ++stats_.strong_int_attempts;
+
+    Term* one = th.numeral(1, th.int_sort());
+    Term* two = th.numeral(2, th.int_sort());
+    Term* base_plus_1 = th.term(smtlib::PLUS, std::array<Term*, 2>{base_term, one});
+
+    // Base 1: `∀gen_vars. body[ind_var := base_term + 1]` (Base 0 `P(base_term)` already proved!)
+    {
+        std::vector<Term*> gen_sks;
+        gen_sks.reserve(gen_vars.size());
+        for (TermVariable* gv : gen_vars) gen_sks.push_back(mk_fresh_skolem(th, "gb1", gv->sort()));
+        Term* base1_concl = instantiate_formula(th, body, ind_var, base_plus_1, gen_vars, gen_sks);
+        if (discharge_subgoal(th, oracle, active, axioms, {}, gen_sks, {}, base1_concl,
+                              depth, max_depth_limit, subgoal_timeout_ms) != LBool::UNSAT) {
+            return false;
+        }
+    }
+
+    // Step-2: `(k >= base_term) ∧ IH(k) ∧ IH(k + 1) ∧ (∀j ∈ [b, k+1]. P(j)) => body[ind_var := k + 2]`
+    {
+        Term* k_sk = mk_fresh_skolem(th, "k2", th.int_sort());
+        Term* k1_sk = mk_fresh_skolem(th, "k2a", th.int_sort());
+        Term* k2_sk = mk_fresh_skolem(th, "k2b", th.int_sort());
+        Term* k_plus_1 = th.term(smtlib::PLUS, std::array<Term*, 2>{k_sk, one});
+        Term* k_plus_2 = th.term(smtlib::PLUS, std::array<Term*, 2>{k_sk, two});
+        Term* k2_minus_1 = th.term(smtlib::MINUS, std::array<Term*, 2>{k2_sk, one});
+        Term* k2_minus_2 = th.term(smtlib::MINUS, std::array<Term*, 2>{k2_sk, two});
+        Term* k_ge_b = th.term(smtlib::GEQ, std::array<Term*, 2>{k_sk, base_term});
+
+        std::vector<Term*> gen_sks;
+        gen_sks.reserve(gen_vars.size());
+        for (TermVariable* gv : gen_vars) gen_sks.push_back(mk_fresh_skolem(th, "gs2", gv->sort()));
+
+        Term* step_concl = instantiate_formula(th, body, ind_var, k2_sk, gen_vars, gen_sks);
+        std::vector<Term*> step_hyps;
+        step_hyps.push_back(k_ge_b);
+        step_hyps.push_back(th.mk_eq(k1_sk, k_plus_1));
+        step_hyps.push_back(th.mk_eq(k2_sk, k_plus_2));
+        step_hyps.push_back(th.mk_eq(k1_sk, k2_minus_1));
+        step_hyps.push_back(th.mk_eq(k_sk, k2_minus_2));
+        step_hyps.push_back(build_ih(th, body, ind_var, k_sk, gen_vars));
+        step_hyps.push_back(build_ih(th, body, ind_var, k1_sk, gen_vars));
+        if (!gen_vars.empty()) {
+            step_hyps.push_back(instantiate_formula(th, body, ind_var, k_sk, gen_vars, gen_sks));
+            step_hyps.push_back(instantiate_formula(th, body, ind_var, k1_sk, gen_vars, gen_sks));
+        }
+        TermVariable* jv = th.create_fresh_term_variable("ind_j2", th.int_sort());
+        Term* j_ge_b = th.term(smtlib::GEQ, std::array<Term*, 2>{jv, base_term});
+        Term* j_le_k1 = th.term(smtlib::LEQ, std::array<Term*, 2>{jv, k1_sk});
+        Term* strong_ih = th.forall(std::array<TermVariable*, 1>{jv},
+                                    th.mk_implies(th.mk_and(j_ge_b, j_le_k1),
+                                                  build_ih(th, body, ind_var, jv, gen_vars)));
+        step_hyps.push_back(strong_ih);
+
+        std::array<Term*, 3> excl_k{k_sk, k1_sk, k2_sk};
+        if (discharge_subgoal(th, oracle, active, axioms, step_hyps, gen_sks, excl_k, step_concl,
+                              depth, max_depth_limit, subgoal_timeout_ms) != LBool::UNSAT) {
+            return false;
         }
     }
 
@@ -1060,6 +1279,23 @@ LBool InductSolver::solve(HelixSolver& parent_solver,
                         for (Term* osk : other_sks) {
                             Term* one[1] = {osk};
                             make_sk_variant(one);
+                        }
+                    }
+                    // Partial-occurrence subset generalization for repeated compound subterms (Vampire style):
+                    // when a compound subterm occurs 2-3 times, also try generalizing a single occurrence!
+                    if (tgt.is_subterm) {
+                        const size_t n_occ = count_exact_subterm_occ(gp.conjecture_body, tgt.term, 4);
+                        if (n_occ >= 2 && n_occ <= 3) {
+                            const size_t try_occs = std::min<size_t>(n_occ, 2);
+                            for (size_t occ = 0; occ < try_occs; ++occ) {
+                                Variant pv;
+                                pv.ind_var = th.create_fresh_term_variable("ind_p", tgt.sort);
+                                size_t seen_occ = 0;
+                                pv.body = replace_nth_occurrence(th, gp.conjecture_body, tgt.term, pv.ind_var, occ, seen_occ);
+                                if (contains_term_var(pv.body, pv.ind_var)) {
+                                    variants.push_back(std::move(pv));
+                                }
+                            }
                         }
                     }
                 }

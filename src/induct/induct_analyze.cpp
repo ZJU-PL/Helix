@@ -517,15 +517,40 @@ void ActivePositionAnalyzer::analyze(std::span<const RecFunDef> rec_defs,
     }
 }
 
+namespace {
+
+bool dt_sort_reaches(const Sort* cur, const Sort* target,
+                     std::unordered_set<const Sort*>& visited,
+                     uint32_t depth) {
+    if (!cur || !target) return false;
+    const Sort* rc = cur->real_sort();
+    if (rc->equals_sort(target)) return true;
+    if (depth >= 4 || !rc->is_datatype_sort()) return false;
+    if (!visited.insert(rc).second) return false;
+    const SortSymbol* sym = rc->symbol();
+    for (const auto& c : sym->dt_constructors()) {
+        for (Sort* sel_s : c.selector_sorts) {
+            Sort* inst = (sym->num_params() > 0)
+                             ? sel_s->map_sort(rc->args())->real_sort()
+                             : sel_s->real_sort();
+            if (dt_sort_reaches(inst, target, visited, depth + 1)) return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 bool GoalExtractor::is_inductive_adt_sort(const Sort* s) {
     if (!s) return false;
     const Sort* rs = s->real_sort();
     if (!rs->is_datatype_sort()) return false;
     const SortSymbol* sym = rs->symbol();
     const auto& ctors = sym->dt_constructors();
-    if (ctors.size() < 2) return false;
+    if (ctors.empty() || ctors.size() > 16) return false;
+    bool has_direct_rec = false;
+    bool has_mutual_rec = false;
     bool has_base = false;
-    bool has_rec = false;
     for (const auto& c : ctors) {
         bool ctor_rec = false;
         for (Sort* sel_s : c.selector_sorts) {
@@ -534,13 +559,19 @@ bool GoalExtractor::is_inductive_adt_sort(const Sort* s) {
                              : sel_s->real_sort();
             if (inst->equals_sort(rs)) {
                 ctor_rec = true;
-                break;
+                has_direct_rec = true;
+            } else if (inst->is_datatype_sort()) {
+                std::unordered_set<const Sort*> vis;
+                if (dt_sort_reaches(inst, rs, vis, 0)) {
+                    ctor_rec = true;
+                    has_mutual_rec = true;
+                }
             }
         }
-        if (ctor_rec) has_rec = true;
-        else has_base = true;
+        if (!ctor_rec) has_base = true;
     }
-    return has_base && has_rec;
+    if (has_direct_rec && has_base) return true;
+    return has_mutual_rec;
 }
 
 void GoalExtractor::extract_int_bounds(Theory& th,

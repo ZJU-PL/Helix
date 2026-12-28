@@ -98,23 +98,39 @@ FoTermId FoTermArena::mk_app(FoSymId sym, std::span<const FoTermId> args) {
     return id;
 }
 
-void FoTermArena::assign_kbo_precedences() {
+void FoTermArena::assign_kbo_precedences(PrecOrder mode) {
     std::vector<FoSymId> order(syms_.size());
     std::iota(order.begin(), order.end(), 0u);
-    // Standard Vampire-style invfreq / arity precedence:
-    //   constants & constructors lower, higher-arity functions higher, rare functions higher.
-    std::stable_sort(order.begin(), order.end(), [&](FoSymId a, FoSymId b) {
-        const auto& sa = syms_[a];
-        const auto& sb = syms_[b];
-        if (sa.is_pred != sb.is_pred) return !sa.is_pred && sb.is_pred;
-        if (sa.is_ctor != sb.is_ctor) return sa.is_ctor && !sb.is_ctor;
-        if (sa.arg_sorts.size() != sb.arg_sorts.size()) {
-            return sa.arg_sorts.size() < sb.arg_sorts.size();
-        }
-        if (sa.is_skolem != sb.is_skolem) return sa.is_skolem && !sb.is_skolem;
-        if (sa.freq != sb.freq) return sa.freq > sb.freq; // higher frequency => lower precedence
-        return a < b;
-    });
+    if (mode == PrecOrder::InvFreq) {
+        // Standard Vampire-style invfreq / arity precedence:
+        //   constants & constructors lower, higher-arity functions higher, rare functions higher.
+        std::stable_sort(order.begin(), order.end(), [&](FoSymId a, FoSymId b) {
+            const auto& sa = syms_[a];
+            const auto& sb = syms_[b];
+            if (sa.is_pred != sb.is_pred) return !sa.is_pred && sb.is_pred;
+            if (sa.is_ctor != sb.is_ctor) return sa.is_ctor && !sb.is_ctor;
+            if (sa.arg_sorts.size() != sb.arg_sorts.size()) {
+                return sa.arg_sorts.size() < sb.arg_sorts.size();
+            }
+            if (sa.is_skolem != sb.is_skolem) return sa.is_skolem && !sb.is_skolem;
+            if (sa.freq != sb.freq) return sa.freq > sb.freq; // higher frequency => lower precedence
+            return a < b;
+        });
+    } else {
+        // ReverseArity / freq precedence: flips equation orientations on associative/distributive problems.
+        std::stable_sort(order.begin(), order.end(), [&](FoSymId a, FoSymId b) {
+            const auto& sa = syms_[a];
+            const auto& sb = syms_[b];
+            if (sa.is_pred != sb.is_pred) return !sa.is_pred && sb.is_pred;
+            if (sa.is_ctor != sb.is_ctor) return sa.is_ctor && !sb.is_ctor;
+            if (sa.is_skolem != sb.is_skolem) return !sa.is_skolem && sb.is_skolem;
+            if (sa.arg_sorts.size() != sb.arg_sorts.size()) {
+                return sa.arg_sorts.size() > sb.arg_sorts.size();
+            }
+            if (sa.freq != sb.freq) return sa.freq < sb.freq;
+            return a > b;
+        });
+    }
     for (uint32_t i = 0; i < order.size(); ++i) {
         syms_[order[i]].precedence = i + 1;
     }
@@ -296,10 +312,101 @@ KboOrd kbo_lex(const FoTermArena& arena, FoTermId s, FoTermId t,
     return KboOrd::EQ;
 }
 
+struct LpoCache {
+    static constexpr size_t kCap = 128;
+    struct Entry {
+        FoTermId s = kNullTerm;
+        FoTermId t = kNullTerm;
+        uint8_t val = 0; // 1 = GT, 2 = not GT
+    };
+    std::array<Entry, kCap> tab{};
+
+    static size_t slot(FoTermId s, FoTermId t) noexcept {
+        uint64_t h = (static_cast<uint64_t>(s) * 2654435761ULL) ^
+                     (static_cast<uint64_t>(t) * 2246822519ULL);
+        return static_cast<size_t>((h ^ (h >> 16)) & (kCap - 1));
+    }
+
+    int lookup(FoTermId s, FoTermId t) const noexcept {
+        const auto& e = tab[slot(s, t)];
+        if (e.val != 0 && e.s == s && e.t == t) return e.val == 1 ? 1 : 0;
+        return -1;
+    }
+
+    void store(FoTermId s, FoTermId t, bool gt) noexcept {
+        auto& e = tab[slot(s, t)];
+        e.s = s;
+        e.t = t;
+        e.val = gt ? 1 : 2;
+    }
+};
+
+bool lpo_gt(const FoTermArena& arena, FoTermId s, FoTermId t, LpoCache& cache) {
+    if (s == t || is_var(s)) return false;
+    if (is_var(t)) return arena.occurs_var(t, s);
+
+    if (int hit = cache.lookup(s, t); hit >= 0) return hit == 1;
+
+    auto sa = arena.args(s);
+    auto ta = arena.args(t);
+
+    // Condition 1: some subterm s_i >=_lpo t
+    for (FoTermId si : sa) {
+        if (si == t || lpo_gt(arena, si, t, cache)) {
+            cache.store(s, t, true);
+            return true;
+        }
+    }
+
+    const FoSymId fs = arena.sym_of(s);
+    const FoSymId ft = arena.sym_of(t);
+    bool res = false;
+    if (fs != ft) {
+        // Condition 2: prec(f) > prec(g) and forall j, s >_lpo t_j
+        if (arena.sym_info(fs).precedence > arena.sym_info(ft).precedence) {
+            res = true;
+            for (FoTermId tj : ta) {
+                if (!lpo_gt(arena, s, tj, cache)) {
+                    res = false;
+                    break;
+                }
+            }
+        }
+    } else {
+        // Condition 3: f == g, lexicographic extension + forall j > k, s >_lpo t_j
+        for (size_t i = 0; i < sa.size(); ++i) {
+            if (sa[i] == ta[i]) continue;
+            if (lpo_gt(arena, sa[i], ta[i], cache)) {
+                res = true;
+                for (size_t j = i + 1; j < ta.size(); ++j) {
+                    if (!lpo_gt(arena, s, ta[j], cache)) {
+                        res = false;
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    cache.store(s, t, res);
+    return res;
+}
+
 } // namespace
+
+KboOrd lpo_compare(const FoTermArena& arena, FoTermId s, FoTermId t) {
+    if (s == t) return KboOrd::EQ;
+    LpoCache cache;
+    if (lpo_gt(arena, s, t, cache)) return KboOrd::GT;
+    if (lpo_gt(arena, t, s, cache)) return KboOrd::LT;
+    return KboOrd::INCOMP;
+}
 
 KboOrd kbo_compare(const FoTermArena& arena, FoTermId s, FoTermId t) {
     if (s == t) return KboOrd::EQ;
+    if (arena.ordering() == TermOrdering::LPO) {
+        return lpo_compare(arena, s, t);
+    }
 
     // Fast path for ground terms: no variable-balance check needed!
     if (arena.is_ground(s) && arena.is_ground(t)) {

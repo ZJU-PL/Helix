@@ -22,10 +22,32 @@ struct FoLit {
     }
 };
 
+// Compact feature vector for O(1) subsumption pre-filtering (Vampire FV-index style).
+struct ClauseFV {
+    uint16_t num_lits = 0;
+    uint16_t num_pos = 0;
+    uint16_t num_neg = 0;
+    uint16_t num_eq = 0;
+    uint16_t num_pred = 0;
+    uint16_t num_ground = 0;
+    uint64_t sym_bloom = 0;
+};
+
+inline bool fv_subsumes_possible(const ClauseFV& pat, const ClauseFV& tgt) noexcept {
+    return pat.num_lits <= tgt.num_lits &&
+           pat.num_pos <= tgt.num_pos &&
+           pat.num_neg <= tgt.num_neg &&
+           pat.num_eq <= tgt.num_eq &&
+           pat.num_pred <= tgt.num_pred &&
+           pat.num_ground <= tgt.num_ground &&
+           (pat.sym_bloom & ~tgt.sym_bloom) == 0ULL;
+}
+
 struct FoClause {
     uint32_t id = 0;
     uint32_t age = 0;
     uint32_t weight = 0;
+    ClauseFV fv;
     std::vector<FoLit> lits;
     // AVATAR split assertion set (sorted unique component IDs).
     std::vector<uint32_t> splits;
@@ -55,6 +77,9 @@ void finalize_clause_meta(const FoTermArena& arena, FoClause& cl, bool smart_sel
 
 // Compare two literals under KBO multiset extension (exposed for inference maximality checks).
 KboOrd lit_kbo_compare(const FoTermArena& arena, const FoLit& a, const FoLit& b);
+
+// Compute compact subsumption feature vector for a literal list.
+ClauseFV compute_clause_fv(const FoTermArena& arena, const std::vector<FoLit>& lits) noexcept;
 
 // Fast canonical hash of already-normalized literals for duplicate clause lookup.
 uint64_t hash_clause_lits(const std::vector<FoLit>& lits) noexcept;

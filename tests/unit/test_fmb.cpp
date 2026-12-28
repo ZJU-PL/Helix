@@ -335,6 +335,99 @@ static void test_fmb_claessen_soundness_parallel_let_and_param_sorts() {
     ++g_passed;
 }
 
+static void test_fmb_surjectivity_const_eq_and_endo_sym() {
+    // 1. Bijection via left/right inverse (`g(f(x)) = x` and `f(g(y)) = y`) with 3 distinct A-constants!
+    const std::string bij_smt = R"(
+        (set-logic UF)
+        (set-option :fmb-mode "only")
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-sort A 0)
+        (declare-sort B 0)
+        (declare-fun f (A) B)
+        (declare-fun g (B) A)
+        (declare-const a1 A)
+        (declare-const a2 A)
+        (declare-const a3 A)
+        (assert (distinct a1 a2 a3))
+        (assert (forall ((x A)) (= (g (f x)) x)))
+        (assert (forall ((y B)) (= (f (g y)) y)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(bij_smt)) == "sat");
+
+    // 2. Ground constant-equality propagation preserving model consistency on eliminated constant `c2`!
+    const std::string ceq_smt = R"(
+        (set-logic UF)
+        (set-option :fmb-mode "only")
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-sort S 0)
+        (declare-const c1 S)
+        (declare-const c2 S)
+        (declare-const c3 S)
+        (declare-const c4 S)
+        (declare-fun P (S) Bool)
+        (assert (= c1 c2))
+        (assert (= c2 c3))
+        (assert (distinct c1 c4))
+        (assert (P c3))
+        (assert (not (P c4)))
+        (check-sat)
+        (get-value ((= c1 c2) (= c2 c3)))
+    )";
+    std::string ceq_out = trim(run_smt2(ceq_smt));
+    CHECK(ceq_out.find("sat") != std::string::npos);
+    CHECK(ceq_out.find("false") == std::string::npos);
+
+    // 3. Unary endofunction symmetry-breaking soundness regression:
+    //    `p = 1` constant `c0` is a unique fixed point `f(c0) = c0`, while all other elements form a 2-cycle
+    //    `f(x) != x` and `f(f(x)) = x` (requires `|U| = 3`: `0->0, 1->2, 2->1`)!
+    const std::string endo_smt = R"(
+        (set-logic UF)
+        (set-option :fmb-mode "only")
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-sort U 0)
+        (declare-const c0 U)
+        (declare-fun f (U) U)
+        (assert (= (f c0) c0))
+        (assert (exists ((x U)) (not (= x c0))))
+        (assert (forall ((x U)) (=> (not (= x c0)) (not (= (f x) x)))))
+        (assert (forall ((x U)) (= (f (f x)) x)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(endo_smt)) == "sat");
+
+    // 4. Multi-sorted monotonic closure problem (non-monotonic base sort U + monotonic closure sort C):
+    //    Verifies Monotonic-First CONTOUR grows C without inflating U into an infinite race!
+    const std::string closure_smt = R"(
+        (set-logic UF)
+        (set-option :fmb-mode "only")
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-sort U 0)
+        (declare-sort Tag 0)
+        (declare-sort Cls 0)
+        (declare-const u0 U)
+        (declare-const u1 U)
+        (declare-const t0 Tag)
+        (declare-const t1 Tag)
+        (declare-fun mk (Tag U) Cls)
+        (declare-fun app (Cls U) U)
+        (assert (distinct u0 u1))
+        (assert (distinct t0 t1))
+        (assert (forall ((x U)) (= (app (mk t0 x) u0) x)))
+        (assert (forall ((x U)) (= (app (mk t1 x) u1) x)))
+        (assert (forall ((x U)) (not (= (app (mk t0 x) u1) (app (mk t1 x) u1)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(closure_smt)) == "sat");
+
+    std::cout << "[PASS] test_fmb_surjectivity_const_eq_and_endo_sym\n";
+    ++g_passed;
+}
+
 int run_fmb_tests() {
     g_passed = 0;
     test_fmb_sort_inference_and_monotonicity();
@@ -346,6 +439,7 @@ int run_fmb_tests() {
     test_fmb_many_sorted_core_union_and_nonmon_soundness();
     test_fmb_zero_const_endo_and_nary_connectives();
     test_fmb_claessen_soundness_parallel_let_and_param_sorts();
+    test_fmb_surjectivity_const_eq_and_endo_sym();
     std::cout << "All " << g_passed << " fmb unit tests passed!\n";
     return 0;
 }

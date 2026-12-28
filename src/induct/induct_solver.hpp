@@ -74,6 +74,19 @@ private:
                         int64_t subgoal_timeout_ms,
                         ProvedLemma& out_lemma);
 
+    bool try_int_upward_step2(Theory& th,
+                              class InductOracle& oracle,
+                              const class ActivePositionAnalyzer& active,
+                              std::span<Term* const> axioms,
+                              TermVariable* ind_var,
+                              std::span<TermVariable* const> gen_vars,
+                              Term* body,
+                              Term* base_term,
+                              uint32_t depth,
+                              uint32_t max_depth_limit,
+                              int64_t subgoal_timeout_ms,
+                              ProvedLemma& out_lemma);
+
     bool try_int_downward(Theory& th,
                           class InductOracle& oracle,
                           const class ActivePositionAnalyzer& active,

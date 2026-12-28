@@ -443,6 +443,38 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         }
     }
 
+    // Herbrand Image Cardinality Upper Bounds (100% sound for Skolemized clausal UF):
+    //   1. ConstOnlyBound: if a subsort `sub` is returned ONLY by `k` 0-ary constants (and NO
+    //      arity>=1 user/Skolem functions), any model restricts to the constants' image of size <= max(1, k)!
+    //   2. SingleFunImageBound: if `sub` is returned by ONLY ONE function `f` (arity >= 1, 0 constants)
+    //      whose arguments all have max_size == 1 except ONE argument `a_pos`, then any model restricts
+    //      to `Im(f)` of size <= `size(a_pos)` -> add `dim_le(dim(sub), dim(a_pos))`!
+    std::vector<uint32_t> orig_sub_count(num_orig, 0u);
+    for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
+        ++orig_sub_count[sig.sub_to_orig[sub]];
+    }
+    std::vector<uint32_t> ret_const_cnt(sig.num_subsorts, 0u);
+    std::vector<std::vector<FunId>> ret_nonconst_funs(sig.num_subsorts);
+    for (FunId fi = 0; fi < prob.funs.size(); ++fi) {
+        SortId rsub = sig.fun_ret_sub[fi];
+        if (prob.funs[fi].arg_sorts.empty()) {
+            ++ret_const_cnt[rsub];
+        } else {
+            ret_nonconst_funs[rsub].push_back(fi);
+        }
+    }
+    for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
+        const SortId os = sig.sub_to_orig[sub];
+        if (sig.max_size[sub] > 0) continue; // Already fixed (Bool proxy or unused)
+        if (!sig.is_monotonic[sub] && orig_sub_count[os] > 1) continue;
+        if (ret_nonconst_funs[sub].empty()) {
+            uint32_t ub = std::max(1u, ret_const_cnt[sub]);
+            if (ub >= sig.min_size[sub]) {
+                sig.max_size[sub] = ub;
+            }
+        }
+    }
+
     // Assign search dimensions:
     //   - Fixed-size subsorts (`min == max`, e.g. unused subsorts or Bool proxy) get a fixed dim.
     //   - Monotonic subsorts each get their OWN independent dimension so UNSAT-core guidance
@@ -491,56 +523,162 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         }
     }
 
-    // Syntactic Injectivity Bound Inference:
-    // If a 3-literal clause has the form `f(... x ...) != r ∨ f(... y ...) != r ∨ x = y`
-    // (same function `f`, same result `r`, identical other args, distinct vars `x != y` not appearing elsewhere),
-    // then `f` is injective in that argument position => `size(dim(sub_arg)) <= size(dim(sub_ret))`!
+    // FunctionRelationshipInference (Vampire FMB/FunctionRelationshipInference style):
+    // 1. Syntactic Injectivity: `f(... x ...) != r ∨ f(... y ...) != r ∨ x = y`
+    //    => `size(dim(sub_arg)) <= size(dim(sub_ret))`.
+    // 2. Syntactic Surjectivity / Left-Right Inverse:
+    //    `h_1(...) != w_1 ∨ ... ∨ h_m(...) != w_m ∨ g(..., v_pos, ...) = x`
+    //    where `x` is universally free (never constrained as `w_j`), the negative `EqFun`s form an
+    //    acyclic unique-definition DAG, and EXACTLY ONE argument `v_pos` of `g` depends on `x`
+    //    => for any fixed values of other free variables, `v_pos -> g(..., v_pos, ...)` is surjective
+    //    onto `sub(x)` => `size(dim(sub(x))) <= size(dim(sub(v_pos)))`!
+    //    (When both `A <= B` and `B <= A` hold, `meta_sat` automatically enforces bijectivity `A == B`.)
+    auto add_dim_le = [&](uint32_t d_lo, uint32_t d_hi) {
+        if (d_lo == d_hi) return;
+        std::pair<uint32_t, uint32_t> con{d_lo, d_hi};
+        if (std::find(sig.dim_le_constraints.begin(), sig.dim_le_constraints.end(), con) ==
+            sig.dim_le_constraints.end()) {
+            sig.dim_le_constraints.push_back(con);
+        }
+    };
+
     for (size_t ci = 0; ci < prob.clauses.size(); ++ci) {
         const FmbFlatClause& cl = prob.clauses[ci];
-        if (cl.lits.size() != 3) continue;
-        const FmbFlatLit* eq_v = nullptr;
-        const FmbFlatLit* f1 = nullptr;
-        const FmbFlatLit* f2 = nullptr;
-        for (const FmbFlatLit& l : cl.lits) {
-            if (l.kind == FmbFlatLit::Kind::EqVar && l.positive) eq_v = &l;
-            else if (l.kind == FmbFlatLit::Kind::EqFun && !l.positive) {
-                if (!f1) f1 = &l;
-                else if (!f2) f2 = &l;
-            }
-        }
-        if (!eq_v || !f1 || !f2) continue;
-        if (f1->sym != f2->sym || f1->lhs != f2->lhs || f1->args.size() != f2->args.size() || f1->args.empty()) {
-            continue;
-        }
-        const VarId vx = eq_v->lhs;
-        const VarId vy = eq_v->rhs;
-        if (vx == vy || f1->lhs == vx || f1->lhs == vy) continue;
-        int diff_pos = -1;
-        bool ok = true;
-        for (size_t ai = 0; ai < f1->args.size(); ++ai) {
-            VarId a1 = f1->args[ai];
-            VarId a2 = f2->args[ai];
-            if (a1 == a2) {
-                if (a1 == vx || a1 == vy) { ok = false; break; }
-            } else if ((a1 == vx && a2 == vy) || (a1 == vy && a2 == vx)) {
-                if (diff_pos >= 0) { ok = false; break; }
-                diff_pos = static_cast<int>(ai);
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if (ok && diff_pos >= 0) {
-            SortId arg_sub = sig.fun_arg_subs[f1->sym][static_cast<size_t>(diff_pos)];
-            SortId ret_sub = sig.fun_ret_sub[f1->sym];
-            uint32_t d_arg = sig.sub_to_dim[arg_sub];
-            uint32_t d_ret = sig.sub_to_dim[ret_sub];
-            if (d_arg != d_ret) {
-                std::pair<uint32_t, uint32_t> con{d_arg, d_ret};
-                if (std::find(sig.dim_le_constraints.begin(), sig.dim_le_constraints.end(), con) ==
-                    sig.dim_le_constraints.end()) {
-                    sig.dim_le_constraints.push_back(con);
+        if (cl.lits.size() == 3) {
+            const FmbFlatLit* eq_v = nullptr;
+            const FmbFlatLit* f1 = nullptr;
+            const FmbFlatLit* f2 = nullptr;
+            for (const FmbFlatLit& l : cl.lits) {
+                if (l.kind == FmbFlatLit::Kind::EqVar && l.positive) eq_v = &l;
+                else if (l.kind == FmbFlatLit::Kind::EqFun && !l.positive) {
+                    if (!f1) f1 = &l;
+                    else if (!f2) f2 = &l;
                 }
+            }
+            if (eq_v && f1 && f2 &&
+                f1->sym == f2->sym && f1->lhs == f2->lhs &&
+                f1->args.size() == f2->args.size() && !f1->args.empty()) {
+                const VarId vx = eq_v->lhs;
+                const VarId vy = eq_v->rhs;
+                if (vx != vy && f1->lhs != vx && f1->lhs != vy) {
+                    int diff_pos = -1;
+                    bool ok = true;
+                    for (size_t ai = 0; ai < f1->args.size(); ++ai) {
+                        VarId a1 = f1->args[ai];
+                        VarId a2 = f2->args[ai];
+                        if (a1 == a2) {
+                            if (a1 == vx || a1 == vy) { ok = false; break; }
+                        } else if ((a1 == vx && a2 == vy) || (a1 == vy && a2 == vx)) {
+                            if (diff_pos >= 0) { ok = false; break; }
+                            diff_pos = static_cast<int>(ai);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok && diff_pos >= 0) {
+                        SortId arg_sub = sig.fun_arg_subs[f1->sym][static_cast<size_t>(diff_pos)];
+                        SortId ret_sub = sig.fun_ret_sub[f1->sym];
+                        add_dim_le(sig.sub_to_dim[arg_sub], sig.sub_to_dim[ret_sub]);
+                    }
+                }
+            }
+        }
+
+        // Surjectivity / Left-Right Inverse pattern (`g(args) = x` with acyclic unique negative `EqFun` defs)
+        if (cl.lits.size() >= 1 && cl.lits.size() <= 8) {
+            const FmbFlatLit* pos_g = nullptr;
+            bool pattern_ok = true;
+            const size_t nv = cl.var_sorts.size();
+            std::vector<const FmbFlatLit*> def_of(nv, nullptr);
+            for (const FmbFlatLit& l : cl.lits) {
+                if (l.kind == FmbFlatLit::Kind::EqFun && l.positive) {
+                    if (pos_g) { pattern_ok = false; break; }
+                    pos_g = &l;
+                } else if (l.kind == FmbFlatLit::Kind::EqFun && !l.positive) {
+                    if (l.lhs >= nv || def_of[l.lhs] != nullptr) { pattern_ok = false; break; }
+                    def_of[l.lhs] = &l;
+                } else {
+                    pattern_ok = false;
+                    break;
+                }
+            }
+            if (pattern_ok && pos_g && !pos_g->args.empty()) {
+                const VarId x = pos_g->lhs;
+                if (x < nv && def_of[x] == nullptr) {
+                    // Check acyclicity of `def_of` and compute which variables depend on `x`.
+                    std::vector<uint8_t> state(nv, 0); // 0=unvis, 1=visiting, 2=done
+                    std::vector<uint8_t> dep_x(nv, 0);
+                    dep_x[x] = 1;
+                    bool acyclic = true;
+                    auto dfs_dep = [&](auto& self, VarId v) -> bool {
+                        if (state[v] == 2) return true;
+                        if (state[v] == 1) return false;
+                        state[v] = 1;
+                        if (const FmbFlatLit* d = def_of[v]) {
+                            for (VarId a : d->args) {
+                                if (a >= nv || !self(self, a)) return false;
+                                if (dep_x[a]) dep_x[v] = 1;
+                            }
+                        }
+                        state[v] = 2;
+                        return true;
+                    };
+                    for (VarId v = 0; v < nv; ++v) {
+                        if (!dfs_dep(dfs_dep, v)) { acyclic = false; break; }
+                    }
+                    if (acyclic) {
+                        int x_arg_pos = -1;
+                        int x_arg_cnt = 0;
+                        for (size_t ai = 0; ai < pos_g->args.size(); ++ai) {
+                            if (dep_x[pos_g->args[ai]]) {
+                                x_arg_pos = static_cast<int>(ai);
+                                ++x_arg_cnt;
+                            }
+                        }
+                        if (x_arg_cnt == 1 && x_arg_pos >= 0) {
+                            VarId v_pos = pos_g->args[static_cast<size_t>(x_arg_pos)];
+                            SortId x_sub = sig.clause_var_subs[ci][x];
+                            SortId vp_sub = sig.clause_var_subs[ci][v_pos];
+                            add_dim_le(sig.sub_to_dim[x_sub], sig.sub_to_dim[vp_sub]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // SingleFunImageBound: if subsort `sub` is returned ONLY by a single non-constant function `f`
+    // (0 constants, 0 other functions) and all args of `f` except ONE (`a_pos`) have fixed size 1,
+    // then `size(dim(sub)) <= size(dim(a_pos))`!
+    for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
+        const SortId os = sig.sub_to_orig[sub];
+        if (sig.max_size[sub] > 0 && sig.min_size[sub] == sig.max_size[sub]) continue;
+        if (!sig.is_monotonic[sub] && orig_sub_count[os] > 1) continue;
+        if (ret_const_cnt[sub] != 0 || ret_nonconst_funs[sub].size() != 1) continue;
+        FunId fi = ret_nonconst_funs[sub][0];
+        const auto& asubs = sig.fun_arg_subs[fi];
+        int free_arg_idx = -1;
+        bool ok = true;
+        for (size_t ai = 0; ai < asubs.size(); ++ai) {
+            uint32_t adim = sig.sub_to_dim[asubs[ai]];
+            const bool is_fixed_1 = (sig.dim_min_size[adim] == 1 && sig.dim_max_size[adim] == 1);
+            if (!is_fixed_1) {
+                if (free_arg_idx >= 0) { ok = false; break; }
+                free_arg_idx = static_cast<int>(ai);
+            }
+        }
+        if (ok) {
+            if (free_arg_idx < 0) {
+                // ALL arguments of `f` have fixed size 1 -> `|Im(f)| == 1`!
+                uint32_t sdim = sig.sub_to_dim[sub];
+                if (sig.dim_min_size[sdim] <= 1) {
+                    sig.dim_max_size[sdim] = 1;
+                }
+            } else {
+                uint32_t sdim = sig.sub_to_dim[sub];
+                uint32_t pdim = sig.sub_to_dim[asubs[static_cast<size_t>(free_arg_idx)]];
+                add_dim_le(sdim, pdim);
             }
         }
     }
@@ -554,6 +692,11 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         for (const auto& [d_lo, d_hi] : sig.dim_le_constraints) {
             if (sig.dim_min_size[d_lo] > sig.dim_min_size[d_hi]) {
                 sig.dim_min_size[d_hi] = sig.dim_min_size[d_lo];
+                lb_changed = true;
+            }
+            if (sig.dim_max_size[d_hi] > 0 &&
+                (sig.dim_max_size[d_lo] == 0 || sig.dim_max_size[d_lo] > sig.dim_max_size[d_hi])) {
+                sig.dim_max_size[d_lo] = sig.dim_max_size[d_hi];
                 lb_changed = true;
             }
         }

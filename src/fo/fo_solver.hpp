@@ -22,6 +22,9 @@ struct FoConfig {
     bool enable_avatar = true;       // CaDiCaL-backed AVATAR propositional splitting
     bool enable_sine = false;        // Optional SInE premise filter (with automatic fallback)
     bool smart_selection = true;     // Smart KBO-aware negative selection (false = classic negative selection)
+    bool enable_ur_resolution = true;// Bounded Unit-Resulting Resolution (2..5-lit Horn/non-Horn)
+    bool enable_ground_cc = true;    // Lightweight incremental Ground Congruence Closure
+    bool enable_lrs = true;          // Limited Resource Strategy passive weight frontier pruning
     double sine_tolerance = 1.8;
     uint32_t sine_depth = 5;
 };
@@ -33,6 +36,9 @@ struct FoStats {
     uint64_t demodulations = 0;
     uint64_t subsumptions = 0;
     uint64_t duplicates_dropped = 0;
+    uint64_t ur_resolutions = 0;
+    uint64_t lrs_pruned = 0;
+    uint64_t ground_cc_unsat = 0;
     uint64_t avatar_splits = 0;
     uint64_t avatar_conflicts = 0;
     bool unsat_proved = false;

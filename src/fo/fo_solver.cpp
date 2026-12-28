@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <memory>
 #include <queue>
 #include <unordered_map>
@@ -251,13 +252,186 @@ struct SubDemodRule {
     FoTermId rhs = kNullTerm;
 };
 
+// Lightweight incremental Ground Congruence Closure over unconditional (`splits.empty()`)
+// ground unit equalities, disequalities, and predicates (Nieuwenhuis-Oliveras style).
+class FoGroundCC {
+public:
+    static constexpr FoTermId kTrueSentinel = 0x7FFFFFFEu;
+    static constexpr FoTermId kFalseSentinel = 0x7FFFFFFDu;
+    static constexpr size_t kMaxTerms = 16384;
+
+    FoGroundCC() {
+        ensure_node(kTrueSentinel);
+        ensure_node(kFalseSentinel);
+        diseqs_.emplace_back(kTrueSentinel, kFalseSentinel);
+    }
+
+    // Feed an unconditional ground unit literal. Returns true iff a congruence contradiction is found!
+    bool assert_unit(const FoTermArena& arena, const FoLit& lit) {
+        if (unsat_) return true;
+        if (!arena.is_ground(lit.lhs)) return false;
+        if (lit.is_eq && !arena.is_ground(lit.rhs)) return false;
+        if (uf_parent_.size() >= kMaxTerms) return false;
+
+        if (lit.is_eq) {
+            register_term(arena, lit.lhs);
+            register_term(arena, lit.rhs);
+            if (lit.positive) {
+                pending_merges_.emplace_back(lit.lhs, lit.rhs);
+            } else {
+                diseqs_.emplace_back(lit.lhs, lit.rhs);
+            }
+        } else {
+            register_term(arena, lit.lhs);
+            pending_merges_.emplace_back(lit.lhs, lit.positive ? kTrueSentinel : kFalseSentinel);
+        }
+        return propagate(arena);
+    }
+
+private:
+    struct SigKey {
+        FoSymId sym = 0;
+        std::vector<FoTermId> reps;
+        bool operator==(const SigKey& o) const noexcept {
+            return sym == o.sym && reps == o.reps;
+        }
+    };
+
+    struct SigHash {
+        size_t operator()(const SigKey& k) const noexcept {
+            uint64_t h = static_cast<uint64_t>(k.sym) * 2654435761ULL ^ static_cast<uint64_t>(k.reps.size());
+            for (FoTermId r : k.reps) {
+                h ^= static_cast<uint64_t>(r) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+
+    void ensure_node(FoTermId t) {
+        if (uf_parent_.find(t) == uf_parent_.end()) {
+            uf_parent_[t] = t;
+            class_members_[t].push_back(t);
+        }
+    }
+
+    FoTermId find(FoTermId x) noexcept {
+        FoTermId r = x;
+        while (true) {
+            auto it = uf_parent_.find(r);
+            if (it == uf_parent_.end() || it->second == r) break;
+            r = it->second;
+        }
+        FoTermId cur = x;
+        while (cur != r) {
+            FoTermId nxt = uf_parent_[cur];
+            uf_parent_[cur] = r;
+            cur = nxt;
+        }
+        return r;
+    }
+
+    void register_term(const FoTermArena& arena, FoTermId t) {
+        if (uf_parent_.find(t) != uf_parent_.end()) return;
+        ensure_node(t);
+        if (t == kTrueSentinel || t == kFalseSentinel || is_var(t)) return;
+        const uint16_t ar = arena.arity_of(t);
+        if (ar == 0) return;
+
+        auto args = arena.args(t);
+        for (FoTermId a : args) {
+            register_term(arena, a);
+        }
+
+        SigKey key;
+        key.sym = arena.sym_of(t);
+        key.reps.reserve(ar);
+        for (FoTermId a : args) {
+            key.reps.push_back(find(a));
+        }
+
+        auto [it, inserted] = sig_table_.emplace(key, t);
+        if (!inserted) {
+            if (it->second != t) {
+                pending_merges_.emplace_back(t, it->second);
+            }
+        } else {
+            for (FoTermId r : key.reps) {
+                use_list_[r].push_back(t);
+            }
+        }
+    }
+
+    bool propagate(const FoTermArena& arena) {
+        while (!pending_merges_.empty()) {
+            auto [u, v] = pending_merges_.back();
+            pending_merges_.pop_back();
+            FoTermId ru = find(u);
+            FoTermId rv = find(v);
+            if (ru == rv) continue;
+
+            if (class_members_[ru].size() < class_members_[rv].size()) {
+                std::swap(ru, rv);
+            }
+            uf_parent_[rv] = ru;
+            auto& dst_m = class_members_[ru];
+            auto& src_m = class_members_[rv];
+            dst_m.insert(dst_m.end(), src_m.begin(), src_m.end());
+            src_m.clear();
+
+            auto uit = use_list_.find(rv);
+            if (uit != use_list_.end()) {
+                auto moved_uses = std::move(uit->second);
+                uit->second.clear();
+                for (FoTermId parent : moved_uses) {
+                    const uint16_t ar = arena.arity_of(parent);
+                    SigKey key;
+                    key.sym = arena.sym_of(parent);
+                    key.reps.reserve(ar);
+                    for (FoTermId a : arena.args(parent)) {
+                        key.reps.push_back(find(a));
+                    }
+                    auto [sit, inserted] = sig_table_.emplace(std::move(key), parent);
+                    if (!inserted) {
+                        if (sit->second != parent) {
+                            pending_merges_.emplace_back(parent, sit->second);
+                        }
+                    } else {
+                        use_list_[ru].push_back(parent);
+                    }
+                }
+            }
+        }
+
+        for (const auto& [x, y] : diseqs_) {
+            if (find(x) == find(y)) {
+                unsat_ = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::unordered_map<FoTermId, FoTermId> uf_parent_;
+    std::unordered_map<FoTermId, std::vector<FoTermId>> class_members_;
+    std::unordered_map<FoTermId, std::vector<FoTermId>> use_list_;
+    std::unordered_map<SigKey, FoTermId, SigHash> sig_table_;
+    std::vector<std::pair<FoTermId, FoTermId>> pending_merges_;
+    std::vector<std::pair<FoTermId, FoTermId>> diseqs_;
+    bool unsat_ = false;
+};
+
 // Discount saturation engine instance (one per saturation pass).
 class SaturationEngine {
 public:
     SaturationEngine(FoTermArena& arena, const FoConfig& cfg, FoStats& stats,
                      TimeoutHandler* timeout, TimeoutHandler* parent_timeout = nullptr)
-        : arena_(arena), cfg_(cfg), stats_(stats), timeout_(timeout), parent_timeout_(parent_timeout) {
+        : arena_(arena), cfg_(cfg), stats_(stats), timeout_(timeout), parent_timeout_(parent_timeout),
+          lrs_weight_limit_(cfg.max_clause_weight) {
         avatar_.set_timeout(timeout);
+        if (timeout && timeout->has_timeout()) {
+            slice_budget_ms_ = timeout->remaining_ms();
+        }
+        slice_start_ = std::chrono::steady_clock::now();
     }
 
     bool init(const std::vector<std::vector<FoLit>>& init_clauses,
@@ -290,7 +464,7 @@ public:
         return false;
     }
 
-    bool saturated() const noexcept { return saturated_; }
+    bool saturated() const noexcept { return saturated_ && !lrs_dropped_any_; }
 
     LBool run(uint64_t given_limit) {
         saturated_ = false;
@@ -299,9 +473,17 @@ public:
         const uint64_t start_gen = stats_.generated_clauses;
         while (true) {
             if (is_expired()) return LBool::UNKNOWN;
-            if (stats_.given_clauses - start_given >= given_limit ||
+            const uint64_t given_in_run = stats_.given_clauses - start_given;
+            if (given_in_run >= given_limit ||
                 stats_.generated_clauses - start_gen >= cfg_.max_generated_clauses) {
                 return LBool::UNKNOWN;
+            }
+
+            // LRS (Limited Resource Strategy): once >35% of time slice elapsed and passive queue
+            // exceeds projected reachable given clauses, tighten weight frontier for heavy background clauses.
+            if (cfg_.enable_lrs && slice_budget_ms_ >= 200 && given_in_run >= 300 &&
+                (given_in_run & 63u) == 0) {
+                update_lrs_limit(given_in_run);
             }
 
             uint32_t gid = pop_next_passive(picks++);
@@ -315,6 +497,9 @@ public:
             if (cfg_.enable_avatar && !avatar_.all_active(g->splits)) {
                 freeze_clause(gid);
                 continue;
+            }
+            if (g->lits.size() > 1) {
+                recent_given_weight_ = (recent_given_weight_ * 3u + g->weight) / 4u;
             }
 
             // Re-simplify a COPY of the given clause against current Active set (Discount loop).
@@ -410,6 +595,21 @@ private:
     bool is_expired() const noexcept {
         return (timeout_ && timeout_->is_termination_requested()) ||
                (parent_timeout_ && parent_timeout_->is_termination_requested());
+    }
+
+    void update_lrs_limit(uint64_t given_in_run) {
+        auto now = std::chrono::steady_clock::now();
+        int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - slice_start_).count();
+        if (elapsed_ms * 100 < slice_budget_ms_ * 35) return;
+        int64_t rem_ms = std::max<int64_t>(1, slice_budget_ms_ - elapsed_ms);
+        double rate = static_cast<double>(given_in_run) / std::max(1.0, static_cast<double>(elapsed_ms));
+        uint64_t est_rem = static_cast<uint64_t>(rate * static_cast<double>(rem_ms) * 1.5);
+        if (weight_q_.size() > est_rem * 2 + 256) {
+            uint32_t target = std::max<uint32_t>(28u, recent_given_weight_ + 18u);
+            if (target < lrs_weight_limit_) {
+                lrs_weight_limit_ = target;
+            }
+        }
     }
 
     bool is_duplicate_clause(const std::vector<FoLit>& lits,
@@ -627,8 +827,21 @@ private:
         tmp.lits = std::move(lits);
         tmp.splits = std::move(splits);
         finalize_clause_meta(arena_, tmp, cfg_.smart_selection);
-        if (tmp.weight > cfg_.max_clause_weight && tmp.lits.size() > 1) {
-            return false;
+        if (tmp.lits.size() > 1) {
+            if (tmp.weight > cfg_.max_clause_weight) return false;
+            if (cfg_.enable_lrs && goal_dist > 1 && tmp.weight > lrs_weight_limit_) {
+                lrs_dropped_any_ = true;
+                ++stats_.lrs_pruned;
+                return false;
+            }
+        }
+
+        // Feed unconditional ground units directly into Ground Congruence Closure!
+        if (cfg_.enable_ground_cc && tmp.lits.size() == 1 && tmp.splits.empty()) {
+            if (ground_cc_.assert_unit(arena_, tmp.lits[0])) {
+                ++stats_.ground_cc_unsat;
+                return true;
+            }
         }
 
         if (cfg_.enable_avatar && allow_split && tmp.lits.size() >= 2) {
@@ -658,7 +871,14 @@ private:
         }
 
         // Feed derived unit ground literals directly into AVATAR's SAT solver if their atom
-        // is already tracked as an AVATAR ground component (instant propositional pruning!).
+        // is already tracked as an AVATAR ground component (instant propositional pruning!),
+        // and feed newly-simplified unconditional ground units into Ground CC.
+        if (cfg_.enable_ground_cc && tmp.lits.size() == 1 && tmp.splits.empty()) {
+            if (ground_cc_.assert_unit(arena_, tmp.lits[0])) {
+                ++stats_.ground_cc_unsat;
+                return true;
+            }
+        }
         if (cfg_.enable_avatar && tmp.lits.size() == 1) {
             auto po = avatar_.propagate_unit_ground(arena_, tmp.lits[0], tmp.splits);
             if (po.sat_unsat) return true;
@@ -930,18 +1150,59 @@ private:
             ++i;
         }
 
-        // 3. Multi-literal forward subsumption (bounded check over recent small active clauses).
-        const size_t max_sub_scan = std::min<size_t>(active_small_clauses_.size(), 192);
-        for (size_t idx = 0; idx < max_sub_scan; ++idx) {
-            uint32_t aid = active_small_clauses_[active_small_clauses_.size() - 1 - idx];
-            FoClause* ac = clauses_[aid].get();
-            if (!ac || ac->is_dead || !ac->is_active || ac->is_frozen || ac == &cl) continue;
-            if (ac->lits.size() > cl.lits.size()) continue;
-            if (!splits_subset(ac->splits, cl.splits)) continue;
-            if (clause_subsumes(arena_, *ac, cl)) {
-                ++stats_.subsumptions;
-                out_subsumed = true;
-                return any_changed;
+        // 3. Feature-Vector & Rarest-Symbol Indexed Multi-Literal Forward Subsumption (lengths 2..6).
+        if (cl.lits.size() >= 2 && cl.lits.size() <= 6 &&
+            (!active_multi_by_sym_.empty() || !active_multi_nosym_.empty())) {
+            const ClauseFV target_fv = compute_clause_fv(arena_, cl.lits);
+            size_t sub_checks = 0;
+            constexpr size_t kMaxSubChecks = 24;
+            auto scan_bucket = [&](const std::vector<uint32_t>& bucket) -> bool {
+                const size_t n = bucket.size();
+                const size_t limit = std::min<size_t>(n, 192);
+                for (size_t idx = 0; idx < limit; ++idx) {
+                    uint32_t aid = bucket[n - 1 - idx];
+                    const FoClause* ac = clauses_[aid].get();
+                    if (!ac || ac->is_dead || !ac->is_active || ac->is_frozen || ac == &cl) continue;
+                    if (!fv_subsumes_possible(ac->fv, target_fv)) continue;
+                    if (!splits_subset(ac->splits, cl.splits)) continue;
+                    if (++sub_checks > kMaxSubChecks) return false;
+                    if (clause_subsumes(arena_, *ac, cl)) {
+                        ++stats_.subsumptions;
+                        out_subsumed = true;
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            std::array<FoSymId, 24> cl_syms{};
+            size_t n_syms = 0;
+            auto collect_fast = [&](auto& self, FoTermId t) -> void {
+                if (is_var(t) || n_syms >= cl_syms.size()) return;
+                FoSymId s = arena_.sym_of(t);
+                bool seen = false;
+                for (size_t i = 0; i < n_syms; ++i) {
+                    if (cl_syms[i] == s) { seen = true; break; }
+                }
+                if (!seen && n_syms < cl_syms.size()) cl_syms[n_syms++] = s;
+                const uint32_t off = arena_.node(t).args_offset;
+                const uint16_t ar = arena_.arity_of(t);
+                for (uint16_t i = 0; i < ar && n_syms < cl_syms.size(); ++i) {
+                    self(self, arena_.arg_at(off, i));
+                }
+            };
+            for (const FoLit& l : cl.lits) {
+                collect_fast(collect_fast, l.lhs);
+                if (l.is_eq) collect_fast(collect_fast, l.rhs);
+            }
+            for (size_t si = 0; si < n_syms; ++si) {
+                if (sub_checks >= kMaxSubChecks) break;
+                if (auto it = active_multi_by_sym_.find(cl_syms[si]); it != active_multi_by_sym_.end()) {
+                    if (scan_bucket(it->second)) return any_changed;
+                }
+            }
+            if (sub_checks < kMaxSubChecks && !active_multi_nosym_.empty()) {
+                if (scan_bucket(active_multi_nosym_)) return any_changed;
             }
         }
 
@@ -996,7 +1257,7 @@ private:
     void backward_simplify(const FoClause& given,
                            std::vector<std::pair<std::vector<FoLit>, std::vector<uint32_t>>>& requeue) {
         const bool is_unit = (given.lits.size() == 1);
-        const bool can_bwd_sub = (given.lits.size() <= 2);
+        const bool can_bwd_sub = (given.lits.size() <= 4);
         const bool can_bwd_demod_l =
             is_unit && given.lits[0].is_eq && given.lits[0].positive && !is_var(given.lits[0].lhs);
         const bool can_bwd_demod_r =
@@ -1013,7 +1274,7 @@ private:
             if (!ac || ac->is_dead || !ac->is_active || ac->is_frozen) return;
             if (!splits_subset(given.splits, ac->splits)) return;
 
-            if (can_bwd_sub && given.lits.size() <= ac->lits.size() &&
+            if (can_bwd_sub && fv_subsumes_possible(given.fv, ac->fv) &&
                 clause_subsumes(arena_, given, *ac)) {
                 ++stats_.subsumptions;
                 ac->is_dead = true;
@@ -1101,9 +1362,11 @@ private:
                 }
             }
             if (best_bucket) {
-                for (uint32_t aid : *best_bucket) {
+                const size_t scan_cap = is_unit ? best_bucket->size() : std::min<size_t>(best_bucket->size(), 384);
+                const size_t bn = best_bucket->size();
+                for (size_t idx = 0; idx < scan_cap; ++idx) {
                     if ((++scanned & 255u) == 0 && is_expired()) return;
-                    process_candidate(aid);
+                    process_candidate((*best_bucket)[bn - 1 - idx]);
                 }
             }
             return;
@@ -1125,9 +1388,10 @@ private:
             v.erase(std::remove_if(v.begin(), v.end(), [&](uint32_t id) { return !is_live(id); }), v.end());
         };
         sweep_ids(active_clauses_);
-        sweep_ids(active_small_clauses_);
+        sweep_ids(active_multi_nosym_);
         sweep_ids(unit_eq_var_);
         for (auto& [_, v] : active_by_sym_) sweep_ids(v);
+        for (auto& [_, v] : active_multi_by_sym_) sweep_ids(v);
         for (auto& [_, v] : unit_pred_by_sym_) sweep_ids(v);
         for (auto& [_, v] : unit_eq_by_sym_) sweep_ids(v);
         for (auto& [_, v] : sub_demod_by_sym_) {
@@ -1231,8 +1495,23 @@ private:
                 }
             }
         } else {
-            if (c->lits.size() <= 3) {
-                active_small_clauses_.push_back(cid);
+            // Index multi-literal clauses (lengths 2..8) under their single rarest symbol for
+            // Feature-Vector forward subsumption!
+            if (c->lits.size() <= 8) {
+                if (csyms.empty()) {
+                    active_multi_nosym_.push_back(cid);
+                } else {
+                    FoSymId rarest = csyms[0];
+                    uint32_t min_f = arena_.sym_info(rarest).freq;
+                    for (size_t si = 1; si < csyms.size(); ++si) {
+                        uint32_t f = arena_.sym_info(csyms[si]).freq;
+                        if (f < min_f) {
+                            min_f = f;
+                            rarest = csyms[si];
+                        }
+                    }
+                    active_multi_by_sym_[rarest].push_back(cid);
+                }
             }
             // Index 2-literal clauses containing a positive equality for Forward Subsumption Demodulation.
             if (c->lits.size() == 2) {
@@ -1359,10 +1638,243 @@ private:
         out.emplace_back(std::move(nlits), merge_splits(from_c.splits, into_c->splits));
     }
 
+    // O(1) pre-check: could ANY active unit (or ER) possibly resolve `lit`?
+    bool has_potential_unit_for(const FoLit& lit) const noexcept {
+        if (!lit.is_eq) {
+            auto it = unit_pred_by_sym_.find(arena_.sym_of(lit.lhs));
+            return it != unit_pred_by_sym_.end() && !it->second.empty();
+        }
+        if (!lit.positive) return true; // ER can resolve negative equalities
+        if (!unit_eq_var_.empty()) return true;
+        if (!is_var(lit.lhs)) {
+            if (auto it = unit_eq_by_sym_.find(arena_.sym_of(lit.lhs)); it != unit_eq_by_sym_.end() && !it->second.empty())
+                return true;
+        }
+        if (!is_var(lit.rhs)) {
+            if (auto it = unit_eq_by_sym_.find(arena_.sym_of(lit.rhs)); it != unit_eq_by_sym_.end() && !it->second.empty())
+                return true;
+        }
+        return false;
+    }
+
+    // Gather live active unit clauses complementary to `lit` (capped for bounded UR-Resolution).
+    void gather_complementary_units(const FoLit& lit, std::vector<uint32_t>& out_units) const {
+        out_units.clear();
+        constexpr size_t kCap = 24;
+        auto push_from = [&](const std::vector<uint32_t>& bucket, const TermSig* lsig) {
+            const size_t n = bucket.size();
+            const size_t lim = std::min<size_t>(n, 64);
+            for (size_t i = 0; i < lim && out_units.size() < kCap; ++i) {
+                uint32_t uid = bucket[n - 1 - i];
+                const FoClause* uc = clauses_[uid].get();
+                if (!uc || uc->is_dead || !uc->is_active || uc->is_frozen) continue;
+                const FoLit& ul = uc->lits[0];
+                if (ul.is_eq != lit.is_eq || ul.positive == lit.positive) continue;
+                if (lsig && !ul.is_eq) {
+                    if (!sig_compatible(*lsig, compute_term_sig(arena_, ul.lhs))) continue;
+                }
+                out_units.push_back(uid);
+            }
+        };
+        if (!lit.is_eq) {
+            if (auto it = unit_pred_by_sym_.find(arena_.sym_of(lit.lhs)); it != unit_pred_by_sym_.end()) {
+                TermSig lsig = compute_term_sig(arena_, lit.lhs);
+                push_from(it->second, &lsig);
+            }
+        } else {
+            if (!is_var(lit.lhs)) {
+                if (auto it = unit_eq_by_sym_.find(arena_.sym_of(lit.lhs)); it != unit_eq_by_sym_.end()) {
+                    push_from(it->second, nullptr);
+                }
+            }
+            if (out_units.size() < kCap && !is_var(lit.rhs) &&
+                (is_var(lit.lhs) || arena_.sym_of(lit.rhs) != arena_.sym_of(lit.lhs))) {
+                if (auto it = unit_eq_by_sym_.find(arena_.sym_of(lit.rhs)); it != unit_eq_by_sym_.end()) {
+                    push_from(it->second, nullptr);
+                }
+            }
+            if (out_units.size() < kCap && !unit_eq_var_.empty()) {
+                push_from(unit_eq_var_, nullptr);
+            }
+        }
+    }
+
+    // Bounded Unit-Resulting Resolution on `c` (`2 <= c.lits.size() <= 5`).
+    // If `pinned_lit >= 0`, `c.lits[pinned_lit]` is resolved by `pinned_unit` (not yet in index or already active).
+    void run_ur_on_clause(const FoClause& c,
+                          int pinned_lit,
+                          const FoClause* pinned_unit,
+                          std::vector<std::pair<std::vector<FoLit>, std::vector<uint32_t>>>& out,
+                          size_t max_out) {
+        const size_t k = c.lits.size();
+        if (k < 2 || k > 4 || out.size() >= max_out) return;
+
+        // O(1) feasibility check: at most ONE literal may lack potential unit partners!
+        size_t missing = 0;
+        for (size_t i = 0; i < k; ++i) {
+            if (static_cast<int>(i) == pinned_lit) continue;
+            if (!has_potential_unit_for(c.lits[i])) {
+                if (++missing > 1) return;
+            }
+        }
+
+        std::array<std::vector<uint32_t>, 5> cands;
+        std::array<bool, 5> can_er{};
+        size_t empty_cnt = 0;
+        for (size_t i = 0; i < k; ++i) {
+            if (static_cast<int>(i) == pinned_lit) continue;
+            can_er[i] = (c.lits[i].is_eq && !c.lits[i].positive);
+            gather_complementary_units(c.lits[i], cands[i]);
+            if (cands[i].empty() && !can_er[i]) {
+                if (++empty_cnt > 1) return;
+            }
+        }
+
+        uint32_t steps_left = 96;
+        for (size_t keep_idx = 0; keep_idx < k; ++keep_idx) {
+            if (static_cast<int>(keep_idx) == pinned_lit) continue;
+            if (out.size() >= max_out || steps_left == 0 || is_expired()) return;
+
+            std::vector<size_t> order;
+            order.reserve(k - 1);
+            bool feasible = true;
+            for (size_t i = 0; i < k; ++i) {
+                if (i == keep_idx) continue;
+                if (static_cast<int>(i) == pinned_lit) {
+                    order.push_back(i);
+                    continue;
+                }
+                if (cands[i].empty() && !can_er[i]) {
+                    feasible = false;
+                    break;
+                }
+                order.push_back(i);
+            }
+            if (!feasible) continue;
+
+            // Fail-first ordering: pinned literal first, then smallest unit candidate list.
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                size_t sa = (static_cast<int>(a) == pinned_lit) ? 0u : (cands[a].size() + (can_er[a] ? 1u : 0u));
+                size_t sb = (static_cast<int>(b) == pinned_lit) ? 0u : (cands[b].size() + (can_er[b] ? 1u : 0u));
+                return sa < sb;
+            });
+
+            FoSubst subst;
+            auto dfs = [&](auto& self, size_t pos, const std::vector<uint32_t>& cur_splits) -> void {
+                if (out.size() >= max_out || steps_left == 0 || is_expired()) return;
+                if (pos == order.size()) {
+                    FoLit res = c.lits[keep_idx];
+                    res.lhs = fo_apply_subst(arena_, res.lhs, subst);
+                    if (res.is_eq) res.rhs = fo_apply_subst(arena_, res.rhs, subst);
+                    out.emplace_back(std::vector<FoLit>{res}, cur_splits);
+                    ++stats_.ur_resolutions;
+                    return;
+                }
+                const size_t li = order[pos];
+                const FoLit& clit = c.lits[li];
+                const uint16_t bank = static_cast<uint16_t>((pos + 1u) * 4096u);
+                const size_t saved = subst.size();
+
+                auto try_unit = [&](const FoClause& uc) {
+                    if (out.size() >= max_out || steps_left == 0) return;
+                    --steps_left;
+                    const FoLit& ul = uc.lits[0];
+                    if (ul.is_eq != clit.is_eq || ul.positive == clit.positive) return;
+                    if (!clit.is_eq) {
+                        FoTermId ul_s = arena_.shift_vars(ul.lhs, bank);
+                        if (fo_unify(arena_, clit.lhs, ul_s, subst)) {
+                            self(self, pos + 1, merge_splits(cur_splits, uc.splits));
+                        }
+                        subst.truncate(saved);
+                    } else {
+                        FoTermId ul_l = arena_.shift_vars(ul.lhs, bank);
+                        FoTermId ul_r = arena_.shift_vars(ul.rhs, bank);
+                        if (fo_unify(arena_, clit.lhs, ul_l, subst) &&
+                            fo_unify(arena_, clit.rhs, ul_r, subst)) {
+                            self(self, pos + 1, merge_splits(cur_splits, uc.splits));
+                        }
+                        subst.truncate(saved);
+                        if (ul.lhs != ul.rhs && out.size() < max_out && steps_left > 0) {
+                            if (fo_unify(arena_, clit.lhs, ul_r, subst) &&
+                                fo_unify(arena_, clit.rhs, ul_l, subst)) {
+                                self(self, pos + 1, merge_splits(cur_splits, uc.splits));
+                            }
+                            subst.truncate(saved);
+                        }
+                    }
+                };
+
+                if (static_cast<int>(li) == pinned_lit) {
+                    try_unit(*pinned_unit);
+                    return;
+                }
+                if (can_er[li]) {
+                    --steps_left;
+                    if (fo_unify(arena_, clit.lhs, clit.rhs, subst)) {
+                        self(self, pos + 1, cur_splits);
+                    }
+                    subst.truncate(saved);
+                }
+                for (uint32_t uid : cands[li]) {
+                    if (out.size() >= max_out || steps_left == 0) break;
+                    const FoClause* uc = clauses_[uid].get();
+                    if (!uc || uc->is_dead || !uc->is_active || uc->is_frozen) continue;
+                    try_unit(*uc);
+                }
+            };
+            dfs(dfs, 0, c.splits);
+        }
+    }
+
+    void generate_ur_resolution(const FoClause& g,
+                                std::vector<std::pair<std::vector<FoLit>, std::vector<uint32_t>>>& out) {
+        if (!cfg_.enable_ur_resolution) return;
+        const size_t before = out.size();
+        if (g.lits.size() >= 2 && g.lits.size() <= 4) {
+            run_ur_on_clause(g, -1, nullptr, out, before + 24);
+        } else if (g.lits.size() == 1) {
+            // Unit `g` just activated: trigger UR-Resolution on active 2..4-lit clauses containing `g`'s top symbol.
+            const FoLit& ul = g.lits[0];
+            FoSymId key_sym = UINT32_MAX;
+            if (!ul.is_eq) {
+                key_sym = arena_.sym_of(ul.lhs);
+            } else if (!is_var(ul.lhs)) {
+                key_sym = arena_.sym_of(ul.lhs);
+            } else if (!is_var(ul.rhs)) {
+                key_sym = arena_.sym_of(ul.rhs);
+            }
+            if (key_sym == UINT32_MAX) return;
+            auto it = active_by_sym_.find(key_sym);
+            if (it == active_by_sym_.end()) return;
+            const auto& bucket = it->second;
+            const size_t n = bucket.size();
+            const size_t lim = std::min<size_t>(n, 32);
+            const size_t max_out = before + 16;
+            for (size_t idx = 0; idx < lim && out.size() < max_out; ++idx) {
+                if ((idx & 15u) == 0 && is_expired()) return;
+                uint32_t cid = bucket[n - 1 - idx];
+                if (cid == g.id) continue;
+                const FoClause* ac = clauses_[cid].get();
+                if (!ac || ac->is_dead || !ac->is_active || ac->is_frozen) continue;
+                if (ac->lits.size() < 2 || ac->lits.size() > 4) continue;
+                for (size_t li = 0; li < ac->lits.size() && out.size() < max_out; ++li) {
+                    const FoLit& al = ac->lits[li];
+                    if (al.is_eq != ul.is_eq || al.positive == ul.positive) continue;
+                    if (!al.is_eq && arena_.sym_of(al.lhs) != key_sym) continue;
+                    run_ur_on_clause(*ac, static_cast<int>(li), &g, out, max_out);
+                }
+            }
+        }
+    }
+
     void generate_inferences(const FoClause& g,
                              std::vector<std::pair<std::vector<FoLit>, std::vector<uint32_t>>>& out) {
         constexpr size_t kMaxOutFrom = 2048;
         constexpr size_t kMaxOutTotal = 4096;
+
+        // 0. UR-Resolution (Unit-Resulting Resolution) — jumps straight to unit clauses!
+        generate_ur_resolution(g, out);
+        if (is_expired()) return;
 
         // 1. Equality Resolution on `g`: `s != t ∨ C` -> `Cσ`
         //    For 2-literal clauses, also try ER on non-selected negative equalities
@@ -1608,8 +2120,19 @@ private:
     std::priority_queue<WeightItem, std::vector<WeightItem>, std::greater<WeightItem>> weight_q_;
 
     std::vector<uint32_t> active_clauses_;
-    std::vector<uint32_t> active_small_clauses_;
+    std::unordered_map<FoSymId, std::vector<uint32_t>> active_multi_by_sym_;
+    std::vector<uint32_t> active_multi_nosym_;
     std::unordered_map<FoSymId, std::vector<uint32_t>> active_by_sym_;
+
+    // Lightweight Ground Congruence Closure for unconditional ground unit clauses.
+    FoGroundCC ground_cc_;
+
+    // LRS (Limited Resource Strategy) state.
+    std::chrono::steady_clock::time_point slice_start_{};
+    int64_t slice_budget_ms_ = 0;
+    uint32_t lrs_weight_limit_ = 140;
+    uint32_t recent_given_weight_ = 12;
+    bool lrs_dropped_any_ = false;
 
     // Symbol-indexed active unit clauses for fast forward unit subsumption & resolution.
     std::unordered_map<FoSymId, std::vector<uint32_t>> unit_pred_by_sym_;
@@ -1708,56 +2231,132 @@ LBool FoSolver::solve(Theory& th,
         }
     }
 
-    // Two-strategy superposition pass (Vampire CASC-style selection schedule):
-    //   Pass 1: Smart KBO-aware selection (`SelectMaxLComplexG`-like, best for goal-directed/definitional problems).
-    //   Pass 2 (only if Pass 1 timed out / hit limit without saturating): Classic negative selection
-    //           (best for forward-chaining Horn/deep-embedding equational axioms).
-    if (timeout && timeout->has_timeout() && timeout->remaining_ms() >= 300) {
-        int64_t rem = timeout->remaining_ms();
-        int64_t p1_ms = std::max<int64_t>(120, (rem * 68) / 100);
-        TimeoutHandler p1_to;
-        p1_to.set_timeout_ms(p1_ms);
-        FoConfig p1_cfg = eff_cfg;
-        p1_cfg.smart_selection = true;
-        SaturationEngine eng1(arena, p1_cfg, stats_, &p1_to, timeout);
-        if (eng1.init(cr.clauses, seed_set)) {
+    // Multi-strategy Vampire-style portfolio slicing inside FoSolver::solve():
+    //   Slice 1 (~32%): Classic negative selection + InvFreq KBO (fastest on Horn/forward-chaining/SMT UF).
+    //   Slice 2 (~34%): Smart KBO-aware selection + InvFreq KBO (best on definitional/Sledgehammer problems).
+    //   Slice 3 (~34%): Optional SInE focus on large (>150) clause sets, then ReverseArity + LPO diversification!
+    auto run_slice = [&](const FoConfig& scfg,
+                         const std::vector<std::vector<FoLit>>& cl_vec,
+                         const std::unordered_set<uint32_t>& sset,
+                         PrecOrder prec_mode,
+                         TermOrdering ord_mode,
+                         uint64_t given_cap,
+                         int64_t slice_ms,
+                         bool& out_saturated) -> LBool {
+        arena.set_ordering(ord_mode);
+        arena.assign_kbo_precedences(prec_mode);
+        TimeoutHandler slice_to;
+        TimeoutHandler* use_to = timeout;
+        TimeoutHandler* parent_to = nullptr;
+        if (slice_ms > 0) {
+            slice_to.set_timeout_ms(slice_ms);
+            use_to = &slice_to;
+            parent_to = timeout;
+        }
+        SaturationEngine eng(arena, scfg, stats_, use_to, parent_to);
+        if (eng.init(cl_vec, sset)) {
             return LBool::UNSAT;
         }
-        if (eng1.run(eff_cfg.max_given_clauses) == LBool::UNSAT) {
-            return LBool::UNSAT;
+        LBool r = eng.run(given_cap);
+        out_saturated = eng.saturated();
+        return r;
+    };
+
+    if (timeout && timeout->has_timeout() && timeout->remaining_ms() >= 250) {
+        const int64_t total_rem = timeout->remaining_ms();
+
+        // Slice 1 (45%): Classic negative selection + InvFreq KBO
+        {
+            FoConfig c1 = eff_cfg;
+            c1.smart_selection = false;
+            c1.age_weight_ratio = 5;
+            bool sat1 = false;
+            int64_t ms1 = std::max<int64_t>(80, (total_rem * 45) / 100);
+            if (run_slice(c1, cr.clauses, seed_set, PrecOrder::InvFreq, TermOrdering::KBO,
+                          eff_cfg.max_given_clauses, ms1, sat1) == LBool::UNSAT) {
+                return LBool::UNSAT;
+            }
+            if (sat1 || timeout->is_termination_requested()) return LBool::UNKNOWN;
         }
-        if (eng1.saturated() || timeout->is_termination_requested()) {
-            return LBool::UNKNOWN;
+
+        // Slice 2 (30% of total): Smart KBO selection + InvFreq KBO
+        {
+            int64_t rem = timeout->remaining_ms();
+            if (rem <= 20) return LBool::UNKNOWN;
+            FoConfig c2 = eff_cfg;
+            c2.smart_selection = true;
+            c2.age_weight_ratio = 4;
+            bool sat2 = false;
+            int64_t ms2 = std::max<int64_t>(80, (rem * 55) / 100);
+            if (run_slice(c2, cr.clauses, seed_set, PrecOrder::InvFreq, TermOrdering::KBO,
+                          eff_cfg.max_given_clauses, ms2, sat2) == LBool::UNSAT) {
+                return LBool::UNSAT;
+            }
+            if (sat2 || timeout->is_termination_requested()) return LBool::UNKNOWN;
         }
-        FoConfig p2_cfg = eff_cfg;
-        p2_cfg.smart_selection = false;
-        SaturationEngine eng2(arena, p2_cfg, stats_, timeout);
-        if (eng2.init(cr.clauses, seed_set)) {
-            return LBool::UNSAT;
+
+        // Slice 3A (half of remaining, only on large >150-clause sets when --fo-sine wasn't already run):
+        // Automatic SInE focus slice with smart selection.
+        if (!eff_cfg.enable_sine && cr.clauses.size() > 150 && !cr.seed_clauses.empty()) {
+            int64_t rem = timeout->remaining_ms();
+            if (rem >= 120) {
+                std::vector<std::vector<FoLit>> sine_clauses;
+                std::vector<uint32_t> sine_seed_vec;
+                if (apply_sine_filter(arena, cr.clauses, cr.seed_clauses, sine_clauses,
+                                      sine_seed_vec, 1.6, 5u)) {
+                    std::unordered_set<uint32_t> sine_seeds(sine_seed_vec.begin(), sine_seed_vec.end());
+                    FoConfig cs = eff_cfg;
+                    cs.smart_selection = true;
+                    bool sats = false;
+                    if (run_slice(cs, sine_clauses, sine_seeds, PrecOrder::InvFreq, TermOrdering::KBO,
+                                  eff_cfg.max_given_clauses / 3, rem / 2, sats) == LBool::UNSAT) {
+                        return LBool::UNSAT;
+                    }
+                    if (timeout->is_termination_requested()) return LBool::UNKNOWN;
+                }
+            }
         }
-        return eng2.run(eff_cfg.max_given_clauses);
+
+        // Slice 3B (remaining time): Diversified Ordering — ReverseArity + LPO (or KBO on >400-clause inputs)
+        {
+            int64_t rem = timeout->remaining_ms();
+            if (rem <= 15) return LBool::UNKNOWN;
+            FoConfig c3 = eff_cfg;
+            c3.smart_selection = false;
+            c3.age_weight_ratio = 3;
+            bool sat3 = false;
+            const TermOrdering ord3 = (cr.clauses.size() <= 400) ? TermOrdering::LPO : TermOrdering::KBO;
+            return run_slice(c3, cr.clauses, seed_set, PrecOrder::ReverseArity, ord3,
+                             eff_cfg.max_given_clauses, 0, sat3);
+        }
     }
 
-    SaturationEngine eng(arena, eff_cfg, stats_, timeout);
-    if (eng.init(cr.clauses, seed_set)) {
-        return LBool::UNSAT;
-    }
-    if (eng.run(eff_cfg.max_given_clauses) == LBool::UNSAT) {
-        return LBool::UNSAT;
-    }
-    if (eng.saturated() || (timeout && timeout->is_termination_requested())) {
-        return LBool::UNKNOWN;
-    }
-    if (eff_cfg.smart_selection) {
-        FoConfig p2_cfg = eff_cfg;
-        p2_cfg.smart_selection = false;
-        SaturationEngine eng2(arena, p2_cfg, stats_, timeout);
-        if (eng2.init(cr.clauses, seed_set)) {
+    // No timeout (or very tiny remaining budget < 250ms): run Slice 1, then fallback slices if limit hit.
+    {
+        bool sat1 = false;
+        FoConfig c1 = eff_cfg;
+        c1.smart_selection = false;
+        if (run_slice(c1, cr.clauses, seed_set, PrecOrder::InvFreq, TermOrdering::KBO,
+                      eff_cfg.max_given_clauses / 2, 0, sat1) == LBool::UNSAT) {
             return LBool::UNSAT;
         }
-        return eng2.run(eff_cfg.max_given_clauses / 3);
+        if (sat1 || (timeout && timeout->is_termination_requested())) return LBool::UNKNOWN;
+
+        bool sat2 = false;
+        FoConfig c2 = eff_cfg;
+        c2.smart_selection = true;
+        if (run_slice(c2, cr.clauses, seed_set, PrecOrder::InvFreq, TermOrdering::KBO,
+                      eff_cfg.max_given_clauses / 3, 0, sat2) == LBool::UNSAT) {
+            return LBool::UNSAT;
+        }
+        if (sat2 || (timeout && timeout->is_termination_requested())) return LBool::UNKNOWN;
+
+        bool sat3 = false;
+        FoConfig c3 = eff_cfg;
+        c3.smart_selection = false;
+        return run_slice(c3, cr.clauses, seed_set, PrecOrder::ReverseArity, TermOrdering::LPO,
+                         eff_cfg.max_given_clauses / 4, 0, sat3);
     }
-    return LBool::UNKNOWN;
 }
 
 } // namespace helix::fo

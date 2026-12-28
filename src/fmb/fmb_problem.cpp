@@ -192,6 +192,12 @@ public:
             }
         }
 
+        // 2b2. Unit ground constant-equality propagation (`c1 = c2`):
+        // Substitute redundant constant `c2 -> rep(c2)` in all OTHER clauses while retaining the
+        // unit equality `c2 = rep(c2)` so model extraction assigns `c2` identically to `rep(c2)`.
+        propagate_ground_const_equalities();
+        if (prob_.trivially_unsat) return true;
+
         // 2c. Global Ground Subterm Naming (CSE): collapse shared/nested compound ground terms
         // into 0-ary Skolem constants + unit flat equations (huge reduction in clause arity!).
         name_ground_subterms();
@@ -1196,6 +1202,92 @@ private:
         return false;
     }
 
+    void propagate_ground_const_equalities() {
+        std::unordered_map<FunId, FunId> uf;
+        auto find_rep = [&](FunId x) {
+            FunId r = x;
+            while (true) {
+                auto it = uf.find(r);
+                if (it == uf.end() || it->second == r) break;
+                r = it->second;
+            }
+            FunId cur = x;
+            while (cur != r) {
+                FunId nxt = uf[cur];
+                uf[cur] = r;
+                cur = nxt;
+            }
+            return r;
+        };
+        auto prefer_a = [&](FunId a, FunId b) {
+            const auto& fa = prob_.funs[a];
+            const auto& fb = prob_.funs[b];
+            if (fa.pinned_bool_val >= 0 && fb.pinned_bool_val < 0) return true;
+            if (fb.pinned_bool_val >= 0 && fa.pinned_bool_val < 0) return false;
+            if (fa.is_skolem != fb.is_skolem) return !fa.is_skolem && fb.is_skolem;
+            return a < b;
+        };
+
+        std::vector<uint8_t> is_unit_const_eq(raw_clauses_.size(), 0);
+        for (size_t ci = 0; ci < raw_clauses_.size(); ++ci) {
+            const RawClause& rc = raw_clauses_[ci];
+            if (rc.lits.size() != 1 || rc.lits[0].kind != RawLit::Kind::Eq || !rc.lits[0].positive) {
+                continue;
+            }
+            const RawTerm& l = rc.lits[0].lhs;
+            const RawTerm& r = rc.lits[0].rhs;
+            if (l.is_var || !l.args.empty() || r.is_var || !r.args.empty() || l.fun_id == r.fun_id) {
+                continue;
+            }
+            FunId a = l.fun_id;
+            FunId b = r.fun_id;
+            is_unit_const_eq[ci] = 1;
+            if (!uf.count(a)) uf[a] = a;
+            if (!uf.count(b)) uf[b] = b;
+            FunId ra = find_rep(a);
+            FunId rb = find_rep(b);
+            if (ra != rb) {
+                if (prob_.funs[ra].pinned_bool_val >= 0 && prob_.funs[rb].pinned_bool_val >= 0 &&
+                    prob_.funs[ra].pinned_bool_val != prob_.funs[rb].pinned_bool_val) {
+                    prob_.trivially_unsat = true;
+                    return;
+                }
+                if (prefer_a(ra, rb)) uf[rb] = ra;
+                else uf[ra] = rb;
+            }
+        }
+
+        std::unordered_map<FunId, FunId> rep_map;
+        for (const auto& [k, _] : uf) {
+            FunId r = find_rep(k);
+            if (r != k) rep_map[k] = r;
+        }
+        if (rep_map.empty()) return;
+
+        auto rewrite_term = [&](auto& self, RawTerm& t) -> void {
+            if (t.is_var) return;
+            if (t.args.empty()) {
+                if (auto it = rep_map.find(t.fun_id); it != rep_map.end()) {
+                    t.fun_id = it->second;
+                }
+                return;
+            }
+            for (RawTerm& a : t.args) self(self, a);
+        };
+
+        for (size_t ci = 0; ci < raw_clauses_.size(); ++ci) {
+            if (is_unit_const_eq[ci]) continue; // Keep unit `c1 = c2` intact for model extraction!
+            for (RawLit& l : raw_clauses_[ci].lits) {
+                if (l.kind == RawLit::Kind::Eq) {
+                    rewrite_term(rewrite_term, l.lhs);
+                    rewrite_term(rewrite_term, l.rhs);
+                } else {
+                    for (RawTerm& a : l.args) rewrite_term(rewrite_term, a);
+                }
+            }
+        }
+    }
+
     struct GroundCseKey {
         FunId fun_id = 0;
         std::vector<FunId> args;
@@ -1394,7 +1486,7 @@ private:
                     if (var_occ[v] == 1) ++uniq;
                     else ++shared;
                 }
-                if (uniq > 0 && shared <= 4) {
+                if (uniq > 0 && shared <= 5) {
                     if (shared < best_shared || (shared == best_shared && uniq > best_unique)) {
                         best_shared = shared;
                         best_unique = uniq;
@@ -1408,7 +1500,7 @@ private:
                 in_a[best_idx] = 1;
             } else {
                 // Variable-elimination split: choose variable `v` whose incident literal set A
-                // is a proper subset of `cur.lits` and minimizes `|vars(A)|` (with `|shared| <= 4`).
+                // is a proper subset of `cur.lits` and minimizes `|vars(A)|` (with `|shared| <= 5`).
                 int best_var = -1;
                 size_t best_shared_cnt = nv + 1;
                 size_t best_a_vars = nv + 1;
@@ -1426,7 +1518,7 @@ private:
                         if (vb[u]) ++cb;
                         if (va[u] && vb[u]) ++sh;
                     }
-                    if (ca < nv && cb < nv && sh <= 4) {
+                    if (ca < nv && cb < nv && sh <= 5) {
                         if (sh < best_shared_cnt || (sh == best_shared_cnt && ca < best_a_vars)) {
                             best_shared_cnt = sh;
                             best_a_vars = ca;
@@ -1442,7 +1534,7 @@ private:
                         }
                     }
                 } else {
-                    // Fallback: cannot split with <= 4 shared vars -> keep clause as-is.
+                    // Fallback: cannot split with <= 5 shared vars -> keep clause as-is.
                     prob_.clauses.push_back(std::move(cur));
                     continue;
                 }
@@ -1461,7 +1553,7 @@ private:
                 if (var_in_a[v] && var_in_b[v]) shared_vars.push_back(v);
             }
 
-            if (shared_vars.size() > 4 || count_a_vars >= nv || count_b_vars >= nv) {
+            if (shared_vars.size() > 5 || count_a_vars >= nv || count_b_vars >= nv) {
                 prob_.clauses.push_back(std::move(cur));
                 continue;
             }

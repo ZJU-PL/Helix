@@ -370,11 +370,26 @@ void InductOracle::collect_rec_ctor_axioms(Theory& th, std::vector<Term*>& out_a
 void InductOracle::collect_quant_ctor_axioms(Theory& th,
                                              std::span<Term* const> axioms,
                                              std::vector<Term*>& out_axioms) const {
-    // Sound universal instantiation for quantified axioms of the form:
-    //   `∀vs. (= (ite (is-C v) ...) (f ...))` or `∀vs. (= (and ... (is-C v)) (P ...))`
+    // Sound universal instantiation for quantified axioms testing a DT variable via
+    // `((_ is C) v)` or `(= v nullary_ctor)` inside:
+    //   - `∀vs. (= (ite cond ...) ...)` / `∀vs. (= (and ... cond ...) ...)`
+    //   - `∀vs. (=> cond body)` / `∀vs. (=> (and ... cond ...) body)`
+    //   - `∀vs. (ite cond t1 t2)`
     // Cap total emitted specialized axioms so large Sledgehammer benchmarks stay fast!
-    constexpr size_t kMaxQuantCtorHints = 16;
+    constexpr size_t kMaxQuantCtorHints = 32;
     size_t added = 0;
+
+    auto find_var_in_cond = [](Term* cond, std::span<TermVariable* const> qvars) -> TermVariable* {
+        if (!cond) return nullptr;
+        if (TermVariable* v = find_tested_dt_var(cond, qvars)) return v;
+        cond = unwrap_annot(cond);
+        if (cond->is_application() && cond->as_app()->function()->name() == smtlib::AND) {
+            for (Term* p : cond->as_app()->parameters()) {
+                if (TermVariable* v = find_tested_dt_var(p, qvars)) return v;
+            }
+        }
+        return nullptr;
+    };
 
     for (Term* raw_ax : axioms) {
         if (added >= kMaxQuantCtorHints) break;
@@ -388,26 +403,32 @@ void InductOracle::collect_quant_ctor_axioms(Theory& th,
         }
         if (!cur || !cur->is_application() || qvars.size() > 6) continue;
         auto* app = cur->as_app();
-        if (app->function()->name() != smtlib::EQUALS || app->num_params() != 2) continue;
-
-        Term* lhs = unwrap_annot(app->parameters()[0]);
-        Term* rhs = unwrap_annot(app->parameters()[1]);
+        const std::string_view nm = app->function()->name();
 
         TermVariable* target_v = nullptr;
         auto scan_side = [&](Term* side) {
             if (!side || !side->is_application() || target_v) return;
             auto* sapp = side->as_app();
             if (sapp->function()->name() == smtlib::ITE && sapp->num_params() == 3) {
-                target_v = find_tested_dt_var(sapp->parameters()[0], qvars);
+                target_v = find_var_in_cond(sapp->parameters()[0], qvars);
             } else if (sapp->function()->name() == smtlib::AND) {
-                for (Term* p : sapp->parameters()) {
-                    target_v = find_tested_dt_var(p, qvars);
-                    if (target_v) break;
-                }
+                target_v = find_var_in_cond(side, qvars);
             }
         };
-        scan_side(lhs);
-        scan_side(rhs);
+
+        if (nm == smtlib::EQUALS && app->num_params() == 2) {
+            scan_side(unwrap_annot(app->parameters()[0]));
+            scan_side(unwrap_annot(app->parameters()[1]));
+        } else if (nm == smtlib::IMPLIES && app->num_params() == 2) {
+            target_v = find_var_in_cond(unwrap_annot(app->parameters()[0]), qvars);
+            if (!target_v) {
+                scan_side(unwrap_annot(app->parameters()[1]));
+            }
+        } else if (nm == smtlib::ITE && app->num_params() == 3) {
+            target_v = find_var_in_cond(unwrap_annot(app->parameters()[0]), qvars);
+        } else {
+            continue;
+        }
         if (!target_v) continue;
 
         Sort* rs = target_v->sort()->real_sort();
@@ -466,7 +487,7 @@ LBool InductOracle::check_unsat(std::span<Term* const> axioms,
                 collect_rec_ctor_axioms(parent_.theory(), unfold_hints);
                 collect_rec_unfold_hints(parent_.theory(), extra_asserts, unfold_hints);
             }
-            if (axioms.size() <= 48) {
+            if (axioms.size() <= 64) {
                 collect_quant_ctor_axioms(parent_.theory(), axioms, unfold_hints);
             }
         }

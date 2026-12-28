@@ -868,12 +868,19 @@ FmbSolver::TupleOutcome FmbSolver::try_domain_tuple(Theory& th,
                 }
             }
 
-            // 2c. Zero-constant subsort endofunction symmetry breaking: `f(0) ∈ {0, 1}`!
-            if (consts.empty() && sz >= 3 && sig.sub_unary_endo[sub] != kInvalidFun) {
+            // 2c. Full symmetric-prefix unary endofunction symmetry breaking:
+            // After breaking symmetry on `p = consts.size()` constants (`c_0..c_{p-1} <= p-1`),
+            // elements `base..sz-1` (where `base = max(1, p)`) remain completely symmetric, so
+            // for every `i = 0, 1, ...` with `base + i < sz`, `f(i) <= base + i` is 100% sound!
+            if (sz >= 3 && sig.sub_unary_endo[sub] != kInvalidFun) {
+                const uint32_t base = std::max<uint32_t>(1u, static_cast<uint32_t>(consts.size()));
                 FunId ef = sig.sub_unary_endo[sub];
-                for (uint32_t forbid = 2; forbid < sz; ++forbid) {
-                    sat.add(-fun_vars[ef][forbid]); // input index 0 -> cell `0 * sz + forbid`
-                    sat.add(0);
+                for (uint32_t i = 0; base + i + 1 < sz; ++i) {
+                    const uint32_t ub = base + i;
+                    for (uint32_t forbid = ub + 1; forbid < sz; ++forbid) {
+                        sat.add(-fun_vars[ef][static_cast<size_t>(i) * sz + forbid]);
+                        sat.add(0);
+                    }
                 }
             }
         }
@@ -1272,69 +1279,101 @@ LBool FmbSolver::solve(Theory& th, std::span<Term* const> assertions, TimeoutHan
         return true;
     };
 
-    // Phase 0: Vampire-style Cost-Guided CONTOUR search (zero `inst_act` overhead for full CaDiCaL speed!).
-    // Greedily grows the cheapest failed ALO dimension, solving multi-sorted models with 5-15 active
-    // sorts in milliseconds without inflating high-arity 4/5-variable sorts.
-    {
+    // Phase 0: Two-Strategy Vampire-style CONTOUR search (zero `inst_act` overhead for full CaDiCaL speed!).
+    //   Run A (Monotonic-First CONTOUR): ALWAYS prefers growing monotonic dims in `alo_dims` (up to
+    //     `mon_cap`) before touching any non-monotonic dim! Because monotonic sorts can NEVER break
+    //     satisfiability, this prevents infinite races where a non-monotonic base sort grows ahead of
+    //     a monotonic closure/codomain sort (e.g. `x37` vs `x38 = x20 * x37`).
+    //   Run B (Balanced Cost-First CONTOUR): fallback when a non-monotonic sort genuinely needs to
+    //     grow before a monotonic sort exceeds small size.
+    for (int contour_mode = 0; contour_mode < 2; ++contour_mode) {
         std::vector<uint32_t> contour = dim_lo;
-        if (propagate_le(contour)) {
-            constexpr uint32_t kMaxContourSteps = 48;
-            for (uint32_t step = 0; step < kMaxContourSteps && stats_.tuples_tried < max_tuples; ++step) {
-                if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
+        if (!propagate_le(contour)) break;
+        const uint32_t max_steps = (contour_mode == 0) ? 72u : 40u;
+        const int64_t c_conf_lim = (contour_mode == 0) ? 25000 : 12000;
+        for (uint32_t step = 0; step < max_steps && stats_.tuples_tried < max_tuples; ++step) {
+            if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
 
-                bool all_nonmon_at_lo = true;
-                for (uint32_t d = 0; d < sig.num_dims; ++d) {
-                    if (!sig.dim_is_monotonic[d] && contour[d] > dim_lo[d]) {
-                        all_nonmon_at_lo = false;
-                        break;
+            bool all_nonmon_at_lo = true;
+            uint32_t max_nonmon_sz = 1u;
+            for (uint32_t d = 0; d < sig.num_dims; ++d) {
+                if (!sig.dim_is_monotonic[d]) {
+                    if (contour[d] > dim_lo[d]) all_nonmon_at_lo = false;
+                    if (dim_hi[d] > dim_lo[d]) max_nonmon_sz = std::max(max_nonmon_sz, contour[d]);
+                }
+            }
+
+            fill_sub_sizes(contour);
+            TupleOutcome cout = try_domain_tuple(
+                th, prob, sig, dim_lo, contour, sub_sizes, assertions, timeout,
+                alo_dims, inst_dims, /*use_inst_act=*/false, /*conflict_limit=*/c_conf_lim);
+            if (cout == TupleOutcome::SatVerified) {
+                stats_.sat_found = true;
+                return LBool::SAT;
+            }
+            if (cout == TupleOutcome::NoLargerModel) {
+                if (all_nonmon_at_lo) return LBool::UNKNOWN;
+                break; // Non-monotonic dim grew past valid size -> next contour / exact meta_sat!
+            }
+            if (cout != TupleOutcome::UnsatWithCore || alo_dims.empty()) {
+                break;
+            }
+            // Record 100% sound nogood into meta_sat whenever no non-monotonic dim has grown yet!
+            if (all_nonmon_at_lo) {
+                if (!add_nogood(contour, alo_dims, {})) return LBool::UNKNOWN;
+            } else {
+                for (uint32_t d : alo_dims) {
+                    if (contour[d] + 1 <= dim_hi[d]) {
+                        core_target[d] = std::max(core_target[d], contour[d] + 1);
                     }
                 }
-
-                fill_sub_sizes(contour);
-                TupleOutcome cout = try_domain_tuple(
-                    th, prob, sig, dim_lo, contour, sub_sizes, assertions, timeout,
-                    alo_dims, inst_dims, /*use_inst_act=*/false, /*conflict_limit=*/10000);
-                if (cout == TupleOutcome::SatVerified) {
-                    stats_.sat_found = true;
-                    return LBool::SAT;
-                }
-                if (cout == TupleOutcome::NoLargerModel) {
-                    if (all_nonmon_at_lo) return LBool::UNKNOWN;
-                    break; // Non-monotonic dim grew past valid size -> hand off to exact meta_sat!
-                }
-                if (cout != TupleOutcome::UnsatWithCore || alo_dims.empty()) {
-                    break;
-                }
-                // Record 100% sound nogood into meta_sat whenever no non-monotonic dim has grown yet!
-                if (all_nonmon_at_lo) {
-                    if (!add_nogood(contour, alo_dims, {})) return LBool::UNKNOWN;
-                } else {
-                    for (uint32_t d : alo_dims) {
-                        if (contour[d] + 1 <= dim_hi[d]) {
-                            core_target[d] = std::max(core_target[d], contour[d] + 1);
+            }
+            const uint32_t mon_cap = std::min<uint32_t>(8u, std::max<uint32_t>(5u, max_nonmon_sz * 2u + 1u));
+            uint32_t best_d = UINT32_MAX;
+            int best_prio = 2; // 0 = pure monotonic move, 1 = pulls non-monotonic
+            uint32_t best_sz = UINT32_MAX;
+            uint64_t best_cost = UINT64_MAX;
+            for (uint32_t d : alo_dims) {
+                if (contour[d] >= dim_hi[d]) continue;
+                std::vector<uint32_t> cand = contour;
+                cand[d] += 1;
+                if (!propagate_le(cand)) continue;
+                bool pulls_nonmon = !sig.dim_is_monotonic[d];
+                if (!pulls_nonmon) {
+                    for (uint32_t k = 0; k < sig.num_dims; ++k) {
+                        if (!sig.dim_is_monotonic[k] && cand[k] > contour[k]) {
+                            pulls_nonmon = true;
+                            break;
                         }
                     }
                 }
-                // Pick the failed ALO dim minimizing grounding cost (alternating with smallest size every 5 steps).
-                uint32_t best_d = UINT32_MAX;
-                uint64_t best_metric = UINT64_MAX;
-                const bool pick_smallest = ((step + 1) % 5 == 0);
-                for (uint32_t d : alo_dims) {
-                    if (contour[d] >= dim_hi[d]) continue;
-                    std::vector<uint32_t> cand = contour;
-                    cand[d] += 1;
-                    if (!propagate_le(cand)) continue;
-                    uint64_t metric = pick_smallest ? static_cast<uint64_t>(contour[d])
-                                                    : estimate_ground_cost(cand);
-                    if (metric < best_metric) {
-                        best_metric = metric;
+                const uint32_t csz = contour[d];
+                const uint64_t ccost = estimate_ground_cost(cand);
+                if (contour_mode == 0) {
+                    const int prio = (!pulls_nonmon && csz < mon_cap) ? 0 : 1;
+                    if (prio < best_prio ||
+                        (prio == best_prio && (csz < best_sz || (csz == best_sz && ccost < best_cost)))) {
+                        best_prio = prio;
+                        best_sz = csz;
+                        best_cost = ccost;
+                        best_d = d;
+                    }
+                } else {
+                    if ((step + 1) % 5 == 0) {
+                        if (csz < best_sz || (csz == best_sz && ccost < best_cost)) {
+                            best_sz = csz;
+                            best_cost = ccost;
+                            best_d = d;
+                        }
+                    } else if (ccost < best_cost) {
+                        best_cost = ccost;
                         best_d = d;
                     }
                 }
-                if (best_d == UINT32_MAX) break;
-                contour[best_d] += 1;
-                if (!propagate_le(contour)) break;
             }
+            if (best_d == UINT32_MAX) break;
+            contour[best_d] += 1;
+            if (!propagate_le(contour)) break;
         }
     }
 

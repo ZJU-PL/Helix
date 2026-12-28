@@ -119,6 +119,16 @@ private:
     size_t size_ = 0;
 };
 
+enum class PrecOrder : uint8_t {
+    InvFreq = 0,
+    ReverseArity = 1,
+};
+
+enum class TermOrdering : uint8_t {
+    KBO = 0,
+    LPO = 1,
+};
+
 // Hash-consed arena for compact first-order terms.
 class FoTermArena {
 public:
@@ -160,8 +170,11 @@ public:
     uint32_t num_sorts() const noexcept { return static_cast<uint32_t>(sort_names_.size()); }
     uint32_t num_nodes() const noexcept { return static_cast<uint32_t>(nodes_.size()); }
 
-    // Assign KBO symbol precedences based on arity, Skolem status, and frequency.
-    void assign_kbo_precedences();
+    // Assign symbol precedences based on arity, Skolem status, and frequency.
+    void assign_kbo_precedences(PrecOrder mode = PrecOrder::InvFreq);
+
+    void set_ordering(TermOrdering ord) noexcept { ordering_ = ord; }
+    TermOrdering ordering() const noexcept { return ordering_; }
 
     // Collect all variable FoTermIds occurring in `t`.
     void collect_vars(FoTermId t, std::vector<FoTermId>& out) const;
@@ -186,6 +199,7 @@ private:
     // Open-addressed hash table storing node indices (kNullTerm = empty)
     std::vector<FoTermId> table_;
     size_t table_count_ = 0;
+    TermOrdering ordering_ = TermOrdering::KBO;
 
     void rehash(size_t new_cap);
     static uint32_t hash_app(FoSymId sym, std::span<const FoTermId> args) noexcept;
@@ -200,7 +214,11 @@ enum class KboOrd : uint8_t {
 };
 
 // Standard Knuth-Bendix Ordering (uniform weight w_0 = 1, w(f) = 1 -> always admissible).
+// Automatically dispatches to LPO when `arena.ordering() == TermOrdering::LPO`.
 KboOrd kbo_compare(const FoTermArena& arena, FoTermId s, FoTermId t);
+
+// Lexicographic Path Ordering (LPO) using `arena`'s symbol precedences.
+KboOrd lpo_compare(const FoTermArena& arena, FoTermId s, FoTermId t);
 
 // Robinson unification with strict occurs-check and sort matching.
 bool fo_unify(const FoTermArena& arena, FoTermId s, FoTermId t, FoSubst& subst);

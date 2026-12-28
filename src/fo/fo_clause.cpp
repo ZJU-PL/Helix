@@ -110,7 +110,7 @@ FoTermId rename_term_vars(FoTermArena& arena, FoTermId t,
 // substitution `σ` such that EVERY literal of `Cσ` (oriented) already belongs to `C \ {i}`,
 // then `Cσ ⊂ C` is strictly smaller and 100% logically equivalent to `C`.
 void condense_clause_lits(FoTermArena& arena, std::vector<FoLit>& lits) {
-    if (lits.size() < 2 || lits.size() > 8) return;
+    if (lits.size() < 2 || lits.size() > 12) return;
     bool progress = true;
     while (progress && lits.size() >= 2) {
         progress = false;
@@ -275,6 +275,37 @@ bool normalize_clause_lits(FoTermArena& arena, std::vector<FoLit>& lits) {
     return false;
 }
 
+namespace {
+
+void add_term_bloom(const FoTermArena& arena, FoTermId t, uint64_t& bloom) noexcept {
+    if (is_var(t)) return;
+    const FoSymId sym = arena.sym_of(t);
+    bloom |= (1ULL << (((sym * 0x9e3779b9u) >> 26) & 63u));
+    const uint32_t off = arena.node(t).args_offset;
+    const uint16_t ar = arena.arity_of(t);
+    for (uint16_t i = 0; i < ar; ++i) {
+        add_term_bloom(arena, arena.arg_at(off, i), bloom);
+    }
+}
+
+} // namespace
+
+ClauseFV compute_clause_fv(const FoTermArena& arena, const std::vector<FoLit>& lits) noexcept {
+    ClauseFV fv;
+    fv.num_lits = static_cast<uint16_t>(lits.size());
+    for (const FoLit& l : lits) {
+        if (l.positive) ++fv.num_pos;
+        else ++fv.num_neg;
+        if (l.is_eq) ++fv.num_eq;
+        else ++fv.num_pred;
+        const bool gr = arena.is_ground(l.lhs) && (!l.is_eq || arena.is_ground(l.rhs));
+        if (gr) ++fv.num_ground;
+        add_term_bloom(arena, l.lhs, fv.sym_bloom);
+        if (l.is_eq) add_term_bloom(arena, l.rhs, fv.sym_bloom);
+    }
+    return fv;
+}
+
 void finalize_clause_meta(const FoTermArena& arena, FoClause& cl, bool smart_selection) {
     uint32_t w = 0;
     for (const FoLit& l : cl.lits) {
@@ -283,6 +314,7 @@ void finalize_clause_meta(const FoTermArena& arena, FoClause& cl, bool smart_sel
         w += 1;
     }
     cl.weight = w;
+    cl.fv = compute_clause_fv(arena, cl.lits);
 
     cl.is_oriented_unit_eq = false;
     if (cl.lits.size() == 1 && cl.lits[0].is_eq && cl.lits[0].positive) {

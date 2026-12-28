@@ -21,7 +21,7 @@ constexpr FunId kInvalidFun = 0xFFFFFFFFu;
 struct FmbConfig {
     uint32_t max_total_domain_sum = 64;     // Upper cap on sum of active domain sizes
     uint32_t max_single_sort_size = 16;     // Max cardinality per sort
-    uint64_t max_ground_clauses = 350000;   // Per-tuple grounding cap before moving to next tuple
+    uint64_t max_ground_clauses = 600000;   // Per-tuple grounding cap before moving to next tuple
     uint64_t max_verify_tuples = 5000000;   // Exhaustive original-assertion verification work cap
     bool enable_sort_inference = true;      // Vampire FMB/SortInference subsort splitting
     bool enable_monotonicity = true;        // Claessen SAT-based sort monotonicity collapse

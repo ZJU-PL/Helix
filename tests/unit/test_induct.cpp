@@ -366,6 +366,84 @@ static void test_induct_default_off() {
     ++g_passed;
 }
 
+static void test_induct_mutual_adt_step2_int_and_eq_nil() {
+    // 1. Quantified `(= xs nil)` inside `ite` axiom (no `define-fun-rec`)
+    const std::string eq_nil_smt = R"(
+        (set-logic UFDTLIA)
+        (set-option :induct-mode "only")
+        (declare-datatypes ((Lst 0)) (((nil) (cons (hd Int) (tl Lst)))))
+        (declare-fun len (Lst) Int)
+        (assert (forall ((xs Lst)) (= (len xs) (ite (= xs nil) 0 (+ 1 (len (tl xs)))))))
+        (assert (not (forall ((xs Lst)) (>= (len xs) 0))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(eq_nil_smt)) == "unsat");
+
+    // 2. Mutual ADT structural induction (`Tree` <-> `Forest`)
+    const std::string mutual_true = R"(
+        (set-logic UFDTLIA)
+        (set-option :induct-mode "only")
+        (declare-datatypes ((Tree 0) (Forest 0))
+            (((leaf) (node (children Forest)))
+             ((fnil) (fcons (thd Tree) (ttl Forest)))))
+        (declare-fun tsize (Tree) Int)
+        (declare-fun fsize (Forest) Int)
+        (assert (= (tsize leaf) 1))
+        (assert (forall ((f Forest)) (= (tsize (node f)) (+ 1 (fsize f)))))
+        (assert (= (fsize fnil) 0))
+        (assert (forall ((t Tree) (f Forest)) (= (fsize (fcons t f)) (+ (tsize t) (fsize f)))))
+        (assert (not (forall ((t Tree)) (>= (tsize t) 1))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(mutual_true)) == "unsat");
+
+    // Mutual ADT soundness check: false Tree property MUST NOT return unsat!
+    const std::string mutual_false = R"(
+        (set-logic UFDTLIA)
+        (set-option :induct-mode "only")
+        (declare-datatypes ((Tree 0) (Forest 0))
+            (((leaf) (node (children Forest)))
+             ((fnil) (fcons (thd Tree) (ttl Forest)))))
+        (declare-fun tsize (Tree) Int)
+        (declare-fun fsize (Forest) Int)
+        (assert (= (tsize leaf) 1))
+        (assert (forall ((f Forest)) (= (tsize (node f)) (+ 1 (fsize f)))))
+        (assert (= (fsize fnil) 0))
+        (assert (forall ((t Tree) (f Forest)) (= (fsize (fcons t f)) (+ (tsize t) (fsize f)))))
+        (assert (not (forall ((t Tree)) (<= (tsize t) 2))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(mutual_false)) == "unknown");
+
+    // 3. Step-2 / Fibonacci integer induction (`P(0) /\ P(1)` + `P(k) /\ P(k+1) => P(k+2)`)
+    const std::string fib_smt = R"(
+        (set-logic UFLIA)
+        (set-option :induct-mode "only")
+        (declare-fun fib (Int) Int)
+        (assert (= (fib 0) 0))
+        (assert (= (fib 1) 1))
+        (assert (forall ((n Int)) (=> (>= n 2) (= (fib n) (+ (fib (- n 1)) (fib (- n 2)))))))
+        (assert (not (forall ((n Int)) (=> (>= n 0) (>= (fib n) 0)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(fib_smt)) == "unsat");
+
+    const std::string step2_smt = R"(
+        (set-logic UFLIA)
+        (set-option :induct-mode "only")
+        (declare-fun step2 (Int) Int)
+        (assert (= (step2 0) 0))
+        (assert (= (step2 1) 1))
+        (assert (forall ((n Int)) (=> (>= n 2) (= (step2 n) (+ (step2 (- n 2)) 2)))))
+        (assert (not (forall ((n Int)) (=> (>= n 0) (= (step2 n) n)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(step2_smt)) == "unsat");
+
+    std::cout << "[PASS] test_induct_mutual_adt_step2_int_and_eq_nil\n";
+    ++g_passed;
+}
+
 int run_induct_tests() {
     g_passed = 0;
     test_induct_default_off();
@@ -377,6 +455,7 @@ int run_induct_tests() {
     test_induct_simultaneous_case_split_and_curried_forall();
     test_induct_ite_rec_symbolic_and_strong_int();
     test_induct_lemma_discovery_and_rev_rev();
+    test_induct_mutual_adt_step2_int_and_eq_nil();
     test_induct_false_conjectures_soundness();
     std::cout << "All " << g_passed << " induct unit tests passed!\n";
     return 0;

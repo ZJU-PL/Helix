@@ -400,6 +400,117 @@ static void test_fo_avatar_twin_bool_dt_and_smart_selection() {
     ++g_passed;
 }
 
+static void test_fo_ur_res_fv_lpo_ground_cc_and_pure_pred() {
+    // 1. LPO comparison properties & ReverseArity precedence
+    {
+        fo::FoTermArena arena;
+        fo::FoSortId sU = arena.add_sort("U");
+        fo::FoSymId c = arena.add_sym("c", {}, sU, false, false, false);
+        fo::FoSymId g = arena.add_sym("g", {sU}, sU, false, false, false);
+        fo::FoSymId f = arena.add_sym("f", {sU, sU}, sU, false, false, false);
+        arena.assign_kbo_precedences(fo::PrecOrder::InvFreq);
+        arena.set_ordering(fo::TermOrdering::LPO);
+        fo::FoTermId x = fo::make_var(sU, 0);
+        fo::FoTermId ct = arena.mk_const(c);
+        fo::FoTermId gx = arena.mk_app(g, std::array<fo::FoTermId, 1>{x});
+        fo::FoTermId fxc = arena.mk_app(f, std::array<fo::FoTermId, 2>{x, ct});
+        fo::FoTermId gf = arena.mk_app(g, std::array<fo::FoTermId, 1>{fxc});
+        fo::FoTermId fg = arena.mk_app(f, std::array<fo::FoTermId, 2>{gx, ct});
+        CHECK(fo::lpo_compare(arena, gx, x) == fo::KboOrd::GT);
+        CHECK(fo::lpo_compare(arena, x, gx) == fo::KboOrd::LT);
+        CHECK(fo::lpo_compare(arena, gx, gx) == fo::KboOrd::EQ);
+        CHECK(fo::kbo_compare(arena, fxc, gx) == fo::KboOrd::GT);
+        CHECK(fo::lpo_compare(arena, fg, gf) == fo::KboOrd::INCOMP ||
+              fo::lpo_compare(arena, fg, gf) != fo::lpo_compare(arena, gf, fg));
+
+        // ClauseFV necessary-condition filter check
+        fo::FoSymId P = arena.add_sym("P", {sU}, fo::kBoolSortId, true, false, false);
+        fo::FoSymId Q = arena.add_sym("Q", {sU}, fo::kBoolSortId, true, false, false);
+        fo::FoTermId px = arena.mk_app(P, std::array<fo::FoTermId, 1>{x});
+        fo::FoTermId pc = arena.mk_app(P, std::array<fo::FoTermId, 1>{ct});
+        fo::FoTermId qc = arena.mk_app(Q, std::array<fo::FoTermId, 1>{ct});
+        auto fv_pat = fo::compute_clause_fv(arena, {fo::FoLit{true, false, px, fo::kNullTerm}});
+        auto fv_tgt = fo::compute_clause_fv(
+            arena, {fo::FoLit{true, false, pc, fo::kNullTerm}, fo::FoLit{true, false, qc, fo::kNullTerm}});
+        auto fv_miss = fo::compute_clause_fv(arena, {fo::FoLit{true, false, qc, fo::kNullTerm}});
+        CHECK(fo::fv_subsumes_possible(fv_pat, fv_tgt));
+        CHECK(!fo::fv_subsumes_possible(fv_pat, fv_miss));
+    }
+
+    // 2. UR-Resolution on 4-literal Horn chain
+    const std::string ur_smt = R"(
+        (set-logic UF)
+        (set-option :fo-sup-mode "only")
+        (declare-sort U 0)
+        (declare-fun P1 (U) Bool)
+        (declare-fun P2 (U U) Bool)
+        (declare-fun P3 (U U) Bool)
+        (declare-fun Goal (U U) Bool)
+        (declare-const a U)
+        (declare-const b U)
+        (declare-const c U)
+        (assert (P1 a))
+        (assert (P2 a b))
+        (assert (P3 b c))
+        (assert (forall ((x U) (y U) (z U)) (=> (and (P1 x) (P2 x y) (P3 y z)) (Goal x z))))
+        (assert (not (Goal a c)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(ur_smt)) == "unsat");
+
+    // 3. Lightweight Ground Congruence Closure refutation
+    const std::string cc_smt = R"(
+        (set-logic UF)
+        (set-option :fo-sup-mode "only")
+        (declare-sort U 0)
+        (declare-fun f (U U) U)
+        (declare-fun P (U) Bool)
+        (declare-const a U)
+        (declare-const b U)
+        (declare-const c U)
+        (declare-const d U)
+        (declare-const e U)
+        (assert (= a b))
+        (assert (= b c))
+        (assert (= (f a d) e))
+        (assert (P (f c d)))
+        (assert (not (P e)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(cc_smt)) == "unsat");
+
+    // 4. Pure predicate elimination soundness (SAT stays unknown, UNSAT with pure noise stays unsat)
+    const std::string pure_sat = R"(
+        (set-logic UF)
+        (set-option :fo-sup-mode "only")
+        (declare-sort U 0)
+        (declare-fun PureP (U) Bool)
+        (declare-fun Q (U) Bool)
+        (declare-const a U)
+        (assert (forall ((x U)) (or (PureP x) (Q x))))
+        (assert (not (Q a)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(pure_sat)) == "unknown");
+
+    const std::string pure_unsat = R"(
+        (set-logic UF)
+        (set-option :fo-sup-mode "only")
+        (declare-sort U 0)
+        (declare-fun PureP (U) Bool)
+        (declare-fun R (U) Bool)
+        (declare-const a U)
+        (assert (forall ((x U)) (or (PureP x) (R x))))
+        (assert (forall ((x U)) (R x)))
+        (assert (not (R a)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(pure_unsat)) == "unsat");
+
+    std::cout << "[PASS] test_fo_ur_res_fv_lpo_ground_cc_and_pure_pred\n";
+    ++g_passed;
+}
+
 int run_fo_tests() {
     g_passed = 0;
     test_fo_kbo_and_unification();
@@ -412,6 +523,7 @@ int run_fo_tests() {
     test_fo_ufdt_match_and_bool_arg_uf();
     test_fo_avatar_freeze_thaw_and_bwd_unit_res();
     test_fo_avatar_twin_bool_dt_and_smart_selection();
+    test_fo_ur_res_fv_lpo_ground_cc_and_pure_pred();
     test_fo_sat_formulas_never_unsat();
     std::cout << "All " << g_passed << " fo unit tests passed!\n";
     return 0;

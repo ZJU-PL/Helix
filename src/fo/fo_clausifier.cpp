@@ -94,6 +94,14 @@ public:
         emit_dt_axioms();
         emit_bool_proxy_axioms();
 
+        // Clausifier-level preprocessing: duplicate removal, ground constant-equality
+        // propagation, ground unit subsumption/resolution, and pure predicate elimination.
+        preprocess_clauses();
+        if (res_.trivially_unsat) {
+            res_.eligible = true;
+            return true;
+        }
+
         for (const auto& cl : res_.clauses) {
             std::vector<FoSymId> syms;
             for (const FoLit& l : cl) {
@@ -784,6 +792,36 @@ private:
                     if (!clausify_guarded(guard, p, false, univ_vars, next_var_idx, env, split_depth)) return false;
                 return true;
             }
+            // Small CNF distribution inside guarded formulas (eliminates cascading `@fo_def_k` defs!).
+            if (((pol && nm == smtlib::OR) || (!pol && nm == smtlib::AND)) &&
+                app->num_params() >= 2 && split_depth < 3) {
+                size_t prod = 1;
+                int split_idx = -1;
+                std::vector<Term*> best_conjs;
+                for (size_t i = 0; i < app->num_params(); ++i) {
+                    std::vector<Term*> cjs;
+                    if (extract_top_conjuncts(app->parameters()[i], pol, cjs)) {
+                        prod = std::min<size_t>(prod * cjs.size(), 100);
+                        if (split_idx < 0) {
+                            split_idx = static_cast<int>(i);
+                            best_conjs = std::move(cjs);
+                        }
+                    }
+                }
+                if (split_idx >= 0 && prod <= 8) {
+                    std::vector<Term*> new_args(app->parameters().begin(), app->parameters().end());
+                    for (Term* cj : best_conjs) {
+                        new_args[static_cast<size_t>(split_idx)] = cj;
+                        Term* next_f = pol ? static_cast<Term*>(th_.mk_or(new_args))
+                                           : static_cast<Term*>(th_.mk_and(new_args));
+                        if (!clausify_guarded(guard, next_f, pol, univ_vars, next_var_idx, env, split_depth + 1)) {
+                            return false;
+                        }
+                        if (res_.trivially_unsat) return true;
+                    }
+                    return true;
+                }
+            }
             if (nm == smtlib::IMPLIES && app->num_params() > 2) {
                 return clausify_guarded(guard, binarize_implies(app), pol, univ_vars, next_var_idx, env, split_depth);
             }
@@ -1220,6 +1258,310 @@ private:
                 }
                 emit_clause(std::move(exh));
             }
+        }
+    }
+
+    FoTermId rewrite_consts(FoTermId t, const std::unordered_map<FoTermId, FoTermId>& rep_map) {
+        if (is_var(t)) return t;
+        const uint16_t ar = arena_.arity_of(t);
+        if (ar == 0) {
+            auto it = rep_map.find(t);
+            return it != rep_map.end() ? it->second : t;
+        }
+        const FoSymId sym = arena_.sym_of(t);
+        const uint32_t off = arena_.node(t).args_offset;
+        std::array<FoTermId, 8> small_args;
+        std::vector<FoTermId> big_args;
+        FoTermId* dst = nullptr;
+        if (ar <= small_args.size()) {
+            dst = small_args.data();
+        } else {
+            big_args.resize(ar);
+            dst = big_args.data();
+        }
+        bool changed = false;
+        for (uint16_t i = 0; i < ar; ++i) {
+            FoTermId a = arena_.arg_at(off, i);
+            FoTermId na = rewrite_consts(a, rep_map);
+            if (na != a) changed = true;
+            dst[i] = na;
+        }
+        return changed ? arena_.mk_app(sym, std::span<const FoTermId>(dst, ar)) : t;
+    }
+
+    void mark_term_syms_impure(FoTermId t, std::vector<uint8_t>& impure) const {
+        if (is_var(t)) return;
+        const FoSymId sym = arena_.sym_of(t);
+        if (sym < impure.size()) impure[sym] = 1;
+        const uint32_t off = arena_.node(t).args_offset;
+        const uint16_t ar = arena_.arity_of(t);
+        for (uint16_t i = 0; i < ar; ++i) {
+            mark_term_syms_impure(arena_.arg_at(off, i), impure);
+        }
+    }
+
+    struct GroundAtomKey {
+        bool is_eq = false;
+        FoTermId lhs = kNullTerm;
+        FoTermId rhs = kNullTerm;
+        bool operator==(const GroundAtomKey& o) const noexcept {
+            return is_eq == o.is_eq && lhs == o.lhs && rhs == o.rhs;
+        }
+    };
+
+    struct GroundAtomHash {
+        size_t operator()(const GroundAtomKey& k) const noexcept {
+            uint64_t h = (static_cast<uint64_t>(k.lhs) << 32) ^ static_cast<uint64_t>(k.rhs);
+            if (k.is_eq) h ^= 0xAAAAAAAAAAAAAAAAULL;
+            return static_cast<size_t>(h ^ (h >> 33));
+        }
+    };
+
+    void preprocess_clauses() {
+        if (res_.trivially_unsat || res_.clauses.empty()) return;
+
+        std::vector<uint8_t> is_seed(res_.clauses.size(), 0);
+        for (uint32_t sci : res_.seed_clauses) {
+            if (sci < is_seed.size()) is_seed[sci] = 1;
+        }
+
+        for (int round = 0; round < 4; ++round) {
+            bool changed = false;
+
+            // 1. Exact duplicate clause elimination (preserving seed flag).
+            {
+                std::unordered_map<uint64_t, std::vector<size_t>> seen;
+                seen.reserve(res_.clauses.size());
+                std::vector<std::vector<FoLit>> next_cl;
+                std::vector<uint8_t> next_seed;
+                next_cl.reserve(res_.clauses.size());
+                next_seed.reserve(res_.clauses.size());
+                for (size_t i = 0; i < res_.clauses.size(); ++i) {
+                    const uint64_t h = hash_clause_lits(res_.clauses[i]);
+                    bool dup = false;
+                    auto& bucket = seen[h];
+                    for (size_t idx : bucket) {
+                        if (next_cl[idx] == res_.clauses[i]) {
+                            next_seed[idx] |= is_seed[i];
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        bucket.push_back(next_cl.size());
+                        next_cl.push_back(std::move(res_.clauses[i]));
+                        next_seed.push_back(is_seed[i]);
+                    }
+                }
+                res_.clauses = std::move(next_cl);
+                is_seed = std::move(next_seed);
+            }
+
+            // 2. Ground constant-equality union-find propagation (`c1 = c2` for 0-ary constants).
+            {
+                std::unordered_map<FoTermId, FoTermId> uf;
+                auto find_rep = [&](FoTermId x) {
+                    FoTermId r = x;
+                    while (true) {
+                        auto it = uf.find(r);
+                        if (it == uf.end() || it->second == r) break;
+                        r = it->second;
+                    }
+                    FoTermId cur = x;
+                    while (cur != r) {
+                        FoTermId nxt = uf[cur];
+                        uf[cur] = r;
+                        cur = nxt;
+                    }
+                    return r;
+                };
+                for (const auto& cl : res_.clauses) {
+                    if (cl.size() != 1 || !cl[0].is_eq || !cl[0].positive) continue;
+                    FoTermId a = cl[0].lhs;
+                    FoTermId b = cl[0].rhs;
+                    if (is_var(a) || is_var(b) || a == b) continue;
+                    if (arena_.arity_of(a) != 0 || arena_.arity_of(b) != 0) continue;
+                    if (!uf.count(a)) uf[a] = a;
+                    if (!uf.count(b)) uf[b] = b;
+                    FoTermId ra = find_rep(a);
+                    FoTermId rb = find_rep(b);
+                    if (ra != rb) {
+                        if (ra < rb) uf[rb] = ra;
+                        else uf[ra] = rb;
+                    }
+                }
+                std::unordered_map<FoTermId, FoTermId> rep_map;
+                for (const auto& [k, _] : uf) {
+                    FoTermId r = find_rep(k);
+                    if (r != k) rep_map[k] = r;
+                }
+                if (!rep_map.empty()) {
+                    changed = true;
+                    std::vector<std::vector<FoLit>> next_cl;
+                    std::vector<uint8_t> next_seed;
+                    next_cl.reserve(res_.clauses.size());
+                    next_seed.reserve(res_.clauses.size());
+                    for (size_t i = 0; i < res_.clauses.size(); ++i) {
+                        auto& cl = res_.clauses[i];
+                        bool cl_mod = false;
+                        for (FoLit& l : cl) {
+                            FoTermId nl = rewrite_consts(l.lhs, rep_map);
+                            if (nl != l.lhs) { l.lhs = nl; cl_mod = true; }
+                            if (l.is_eq) {
+                                FoTermId nr = rewrite_consts(l.rhs, rep_map);
+                                if (nr != l.rhs) { l.rhs = nr; cl_mod = true; }
+                            }
+                        }
+                        if (cl_mod) {
+                            if (normalize_clause_lits(arena_, cl)) continue; // tautology
+                            if (cl.empty()) {
+                                res_.trivially_unsat = true;
+                                return;
+                            }
+                        }
+                        next_cl.push_back(std::move(cl));
+                        next_seed.push_back(is_seed[i]);
+                    }
+                    res_.clauses = std::move(next_cl);
+                    is_seed = std::move(next_seed);
+                }
+            }
+
+            // 3. Ground unit literal subsumption & unit resolution.
+            {
+                std::unordered_map<GroundAtomKey, uint8_t, GroundAtomHash> g_units;
+                for (const auto& cl : res_.clauses) {
+                    if (cl.size() != 1) continue;
+                    const FoLit& l = cl[0];
+                    if (!arena_.is_ground(l.lhs)) continue;
+                    if (l.is_eq && !arena_.is_ground(l.rhs)) continue;
+                    GroundAtomKey key{l.is_eq, l.lhs, l.is_eq ? l.rhs : kNullTerm};
+                    uint8_t& mask = g_units[key];
+                    mask |= (l.positive ? 1u : 2u);
+                    if (mask == 3u) {
+                        res_.trivially_unsat = true;
+                        return;
+                    }
+                }
+                if (!g_units.empty()) {
+                    std::vector<std::vector<FoLit>> next_cl;
+                    std::vector<uint8_t> next_seed;
+                    next_cl.reserve(res_.clauses.size());
+                    next_seed.reserve(res_.clauses.size());
+                    for (size_t i = 0; i < res_.clauses.size(); ++i) {
+                        auto& cl = res_.clauses[i];
+                        if (cl.size() <= 1) {
+                            next_cl.push_back(std::move(cl));
+                            next_seed.push_back(is_seed[i]);
+                            continue;
+                        }
+                        bool subsumed = false;
+                        bool shrunk = false;
+                        std::vector<FoLit> kept;
+                        kept.reserve(cl.size());
+                        for (const FoLit& l : cl) {
+                            if (arena_.is_ground(l.lhs) && (!l.is_eq || arena_.is_ground(l.rhs))) {
+                                GroundAtomKey key{l.is_eq, l.lhs, l.is_eq ? l.rhs : kNullTerm};
+                                if (auto it = g_units.find(key); it != g_units.end()) {
+                                    const uint8_t need = l.positive ? 1u : 2u;
+                                    if (it->second & need) {
+                                        subsumed = true;
+                                        break;
+                                    } else {
+                                        shrunk = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                            kept.push_back(l);
+                        }
+                        if (subsumed) {
+                            changed = true;
+                            continue;
+                        }
+                        if (shrunk) {
+                            changed = true;
+                            if (kept.empty()) {
+                                res_.trivially_unsat = true;
+                                return;
+                            }
+                            if (normalize_clause_lits(arena_, kept)) continue;
+                            if (kept.empty()) {
+                                res_.trivially_unsat = true;
+                                return;
+                            }
+                            next_cl.push_back(std::move(kept));
+                            next_seed.push_back(is_seed[i]);
+                        } else {
+                            next_cl.push_back(std::move(cl));
+                            next_seed.push_back(is_seed[i]);
+                        }
+                    }
+                    res_.clauses = std::move(next_cl);
+                    is_seed = std::move(next_seed);
+                }
+            }
+
+            // 4. Pure Predicate Elimination (equisatisfiable for UNSAT proving).
+            {
+                const uint32_t nsyms = arena_.num_syms();
+                std::vector<uint8_t> pos_seen(nsyms, 0), neg_seen(nsyms, 0), impure(nsyms, 0);
+                for (const auto& cl : res_.clauses) {
+                    for (const FoLit& l : cl) {
+                        if (l.is_eq) {
+                            mark_term_syms_impure(l.lhs, impure);
+                            mark_term_syms_impure(l.rhs, impure);
+                        } else {
+                            const FoSymId psym = arena_.sym_of(l.lhs);
+                            if (psym < nsyms) {
+                                if (l.positive) pos_seen[psym] = 1;
+                                else neg_seen[psym] = 1;
+                            }
+                            for (FoTermId a : arena_.args(l.lhs)) {
+                                mark_term_syms_impure(a, impure);
+                            }
+                        }
+                    }
+                }
+                std::vector<uint8_t> is_pure(nsyms, 0);
+                bool any_pure = false;
+                for (uint32_t s = 0; s < nsyms; ++s) {
+                    if (arena_.sym_info(s).is_pred && !impure[s] &&
+                        (pos_seen[s] != neg_seen[s])) {
+                        is_pure[s] = 1;
+                        any_pure = true;
+                    }
+                }
+                if (any_pure) {
+                    changed = true;
+                    std::vector<std::vector<FoLit>> next_cl;
+                    std::vector<uint8_t> next_seed;
+                    next_cl.reserve(res_.clauses.size());
+                    next_seed.reserve(res_.clauses.size());
+                    for (size_t i = 0; i < res_.clauses.size(); ++i) {
+                        bool drop = false;
+                        for (const FoLit& l : res_.clauses[i]) {
+                            if (!l.is_eq && is_pure[arena_.sym_of(l.lhs)]) {
+                                drop = true;
+                                break;
+                            }
+                        }
+                        if (!drop) {
+                            next_cl.push_back(std::move(res_.clauses[i]));
+                            next_seed.push_back(is_seed[i]);
+                        }
+                    }
+                    res_.clauses = std::move(next_cl);
+                    is_seed = std::move(next_seed);
+                }
+            }
+
+            if (!changed || res_.clauses.empty()) break;
+        }
+
+        res_.seed_clauses.clear();
+        for (size_t i = 0; i < is_seed.size(); ++i) {
+            if (is_seed[i]) res_.seed_clauses.push_back(static_cast<uint32_t>(i));
         }
     }
 
