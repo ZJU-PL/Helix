@@ -42,7 +42,7 @@ bool check_subsort_monotonic(const FmbProblem& prob,
     const uint32_t num_preds = static_cast<uint32_t>(prob.preds.size());
     out_pred_policy.assign(num_preds, 0);
 
-    // Fixed-cardinality sorts (e.g. Bool proxy) are NEVER monotonic.
+    // Fixed-cardinality sorts (Bool proxy, Enum DT, BitVec) are NEVER monotonic.
     const SortId orig_s = sig.sub_to_orig[sub];
     if (prob.sorts[orig_s].fixed_card > 0 || prob.sorts[orig_s].is_bool_proxy) {
         return false;
@@ -188,12 +188,15 @@ void compute_clique_lower_bounds(const FmbProblem& prob, FmbSignature& sig) {
     std::unordered_map<FunId, std::unordered_set<FunId>> adj;
     for (const auto& [a, b] : prob.const_diseqs) {
         if (a < prob.funs.size() && b < prob.funs.size() &&
+            !prob.funs[a].is_eliminated && !prob.funs[b].is_eliminated &&
+            prob.funs[a].pinned_val < 0 && prob.funs[b].pinned_val < 0 &&
             sig.fun_ret_sub[a] == sig.fun_ret_sub[b]) {
             adj[a].insert(b);
             adj[b].insert(a);
         }
     }
     for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
+        if (prob.sorts[sig.sub_to_orig[sub]].fixed_card > 0) continue;
         auto& consts = sig.sub_constants[sub];
         if (consts.empty()) continue;
         if (consts.size() == 1) {
@@ -255,6 +258,10 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
     FmbSignature sig;
     const uint32_t num_orig = static_cast<uint32_t>(prob.sorts.size());
     stats.orig_sorts = num_orig;
+    stats.eliminated_funs = 0u;
+    for (const auto& f : prob.funs) {
+        if (f.is_eliminated) ++stats.eliminated_funs;
+    }
 
     if (!cfg.enable_sort_inference) {
         sig.num_subsorts = num_orig;
@@ -283,8 +290,9 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         };
 
         std::vector<std::vector<uint32_t>> fun_arg_nodes(prob.funs.size());
-        std::vector<uint32_t> fun_ret_nodes(prob.funs.size());
+        std::vector<uint32_t> fun_ret_nodes(prob.funs.size(), UINT32_MAX);
         for (size_t fi = 0; fi < prob.funs.size(); ++fi) {
+            if (prob.funs[fi].is_eliminated) continue;
             fun_ret_nodes[fi] = alloc_node(prob.funs[fi].ret_sort);
             for (SortId as : prob.funs[fi].arg_sorts) {
                 fun_arg_nodes[fi].push_back(alloc_node(as));
@@ -311,7 +319,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
 
         UnionFind uf(static_cast<uint32_t>(node_orig.size()));
 
-        // Keep fixed-cardinality / Bool-proxy sort unified into a single subsort!
+        // Keep fixed-cardinality sorts (Bool proxy, Enum DT, small BitVec) unified into a single subsort!
         std::vector<int32_t> fixed_sort_rep(num_orig, -1);
         for (uint32_t n = 0; n < node_orig.size(); ++n) {
             SortId os = node_orig[n];
@@ -341,6 +349,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         }
 
         std::unordered_map<uint32_t, SortId> root_to_sub;
+        std::vector<SortId> first_sub_for_orig(num_orig, kInvalidSort);
         auto get_sub = [&](uint32_t node) -> SortId {
             uint32_t r = uf.find(node);
             auto it = root_to_sub.find(r);
@@ -348,12 +357,27 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
             SortId sid = static_cast<SortId>(sig.sub_to_orig.size());
             root_to_sub[r] = sid;
             sig.sub_to_orig.push_back(node_orig[r]);
+            if (first_sub_for_orig[node_orig[r]] == kInvalidSort) {
+                first_sub_for_orig[node_orig[r]] = sid;
+            }
             return sid;
         };
+
+        for (uint32_t n = 0; n < node_orig.size(); ++n) {
+            (void)get_sub(n);
+        }
 
         sig.fun_arg_subs.resize(prob.funs.size());
         sig.fun_ret_sub.resize(prob.funs.size());
         for (size_t fi = 0; fi < prob.funs.size(); ++fi) {
+            if (prob.funs[fi].is_eliminated) {
+                sig.fun_ret_sub[fi] = first_sub_for_orig[prob.funs[fi].ret_sort];
+                sig.fun_arg_subs[fi].reserve(prob.funs[fi].arg_sorts.size());
+                for (SortId as : prob.funs[fi].arg_sorts) {
+                    sig.fun_arg_subs[fi].push_back(first_sub_for_orig[as]);
+                }
+                continue;
+            }
             sig.fun_ret_sub[fi] = get_sub(fun_ret_nodes[fi]);
             sig.fun_arg_subs[fi].reserve(fun_arg_nodes[fi].size());
             for (uint32_t n : fun_arg_nodes[fi]) {
@@ -374,27 +398,33 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
                 sig.clause_var_subs[ci].push_back(get_sub(n));
             }
         }
-        for (uint32_t n = 0; n < node_orig.size(); ++n) {
-            (void)get_sub(n);
-        }
         sig.num_subsorts = static_cast<uint32_t>(sig.sub_to_orig.size());
     }
 
     stats.inferred_sorts = sig.num_subsorts;
 
-    // Group 0-ary constants & find unary endofunctions per subsort.
+    // Group 0-ary constants & find unary / binary endofunctions per uninterpreted subsort.
     sig.sub_constants.resize(sig.num_subsorts);
     sig.sub_unary_endo.assign(sig.num_subsorts, kInvalidFun);
+    sig.sub_binary_endo.assign(sig.num_subsorts, kInvalidFun);
     for (FunId fi = 0; fi < prob.funs.size(); ++fi) {
-        if (prob.funs[fi].arg_sorts.empty()) {
-            if (prob.funs[fi].pinned_bool_val < 0) {
-                sig.sub_constants[sig.fun_ret_sub[fi]].push_back(fi);
-            }
-        } else if (prob.funs[fi].arg_sorts.size() == 1 &&
-                   sig.fun_arg_subs[fi][0] == sig.fun_ret_sub[fi] &&
-                   !prob.sorts[sig.sub_to_orig[sig.fun_ret_sub[fi]]].is_bool_proxy &&
-                   sig.sub_unary_endo[sig.fun_ret_sub[fi]] == kInvalidFun) {
-            sig.sub_unary_endo[sig.fun_ret_sub[fi]] = fi;
+        const auto& finfo = prob.funs[fi];
+        if (finfo.is_eliminated || finfo.is_theory_const || finfo.is_theory_op || finfo.pinned_val >= 0) {
+            continue;
+        }
+        const SortId rsub = sig.fun_ret_sub[fi];
+        if (prob.sorts[sig.sub_to_orig[rsub]].fixed_card > 0) continue;
+        if (finfo.arg_sorts.empty()) {
+            sig.sub_constants[rsub].push_back(fi);
+        } else if (finfo.arg_sorts.size() == 1 &&
+                   sig.fun_arg_subs[fi][0] == rsub &&
+                   sig.sub_unary_endo[rsub] == kInvalidFun) {
+            sig.sub_unary_endo[rsub] = fi;
+        } else if (finfo.arg_sorts.size() == 2 &&
+                   sig.fun_arg_subs[fi][0] == rsub &&
+                   sig.fun_arg_subs[fi][1] == rsub &&
+                   sig.sub_binary_endo[rsub] == kInvalidFun) {
+            sig.sub_binary_endo[rsub] = fi;
         }
     }
 
@@ -412,7 +442,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
             sig.min_size[sub] = os_info.fixed_card;
             sig.max_size[sub] = os_info.fixed_card;
         } else if (!sub_used[sub]) {
-            // Unused subsort always stays size 1 (no wasted search dimension!)
+            // Unused uninterpreted subsort always stays size 1 (no wasted search dimension!)
             sig.min_size[sub] = 1u;
             sig.max_size[sub] = 1u;
         }
@@ -446,7 +476,8 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
     // Herbrand Image Cardinality Upper Bounds (100% sound for Skolemized clausal UF):
     //   1. ConstOnlyBound: if a subsort `sub` is returned ONLY by `k` 0-ary constants (and NO
     //      arity>=1 user/Skolem functions), any model restricts to the constants' image of size <= max(1, k)!
-    //   2. SingleFunImageBound: if `sub` is returned by ONLY ONE function `f` (arity >= 1, 0 constants)
+    //   2. SingleFunImageBound: if `sub` is returned by ONLY ONE non-constant function `f`
+    //      (ignoring 0-ary ground-CSE constants `g = f(c)` which are already in `Im(f)`!)
     //      whose arguments all have max_size == 1 except ONE argument `a_pos`, then any model restricts
     //      to `Im(f)` of size <= `size(a_pos)` -> add `dim_le(dim(sub), dim(a_pos))`!
     std::vector<uint32_t> orig_sub_count(num_orig, 0u);
@@ -454,18 +485,22 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         ++orig_sub_count[sig.sub_to_orig[sub]];
     }
     std::vector<uint32_t> ret_const_cnt(sig.num_subsorts, 0u);
+    std::vector<uint32_t> ret_non_cse_const_cnt(sig.num_subsorts, 0u);
     std::vector<std::vector<FunId>> ret_nonconst_funs(sig.num_subsorts);
     for (FunId fi = 0; fi < prob.funs.size(); ++fi) {
+        const auto& finfo = prob.funs[fi];
+        if (finfo.is_eliminated) continue;
         SortId rsub = sig.fun_ret_sub[fi];
-        if (prob.funs[fi].arg_sorts.empty()) {
+        if (finfo.arg_sorts.empty()) {
             ++ret_const_cnt[rsub];
+            if (!finfo.is_ground_cse) ++ret_non_cse_const_cnt[rsub];
         } else {
             ret_nonconst_funs[rsub].push_back(fi);
         }
     }
     for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
         const SortId os = sig.sub_to_orig[sub];
-        if (sig.max_size[sub] > 0) continue; // Already fixed (Bool proxy or unused)
+        if (sig.max_size[sub] > 0) continue; // Already fixed (Bool/EnumDT/BV or unused)
         if (!sig.is_monotonic[sub] && orig_sub_count[os] > 1) continue;
         if (ret_nonconst_funs[sub].empty()) {
             uint32_t ub = std::max(1u, ret_const_cnt[sub]);
@@ -476,7 +511,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
     }
 
     // Assign search dimensions:
-    //   - Fixed-size subsorts (`min == max`, e.g. unused subsorts or Bool proxy) get a fixed dim.
+    //   - Fixed-size subsorts (`min == max`, e.g. unused subsorts, Bool proxy, Enum DT, BitVec) get a fixed dim.
     //   - Monotonic subsorts each get their OWN independent dimension so UNSAT-core guidance
     //     keeps irrelevant monotonic sorts at size 1 instead of inflating 60+ sorts in lockstep!
     //   - Non-monotonic subsorts of the same original SMT sort share one dimension (so they never
@@ -523,16 +558,6 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         }
     }
 
-    // FunctionRelationshipInference (Vampire FMB/FunctionRelationshipInference style):
-    // 1. Syntactic Injectivity: `f(... x ...) != r ∨ f(... y ...) != r ∨ x = y`
-    //    => `size(dim(sub_arg)) <= size(dim(sub_ret))`.
-    // 2. Syntactic Surjectivity / Left-Right Inverse:
-    //    `h_1(...) != w_1 ∨ ... ∨ h_m(...) != w_m ∨ g(..., v_pos, ...) = x`
-    //    where `x` is universally free (never constrained as `w_j`), the negative `EqFun`s form an
-    //    acyclic unique-definition DAG, and EXACTLY ONE argument `v_pos` of `g` depends on `x`
-    //    => for any fixed values of other free variables, `v_pos -> g(..., v_pos, ...)` is surjective
-    //    onto `sub(x)` => `size(dim(sub(x))) <= size(dim(sub(v_pos)))`!
-    //    (When both `A <= B` and `B <= A` hold, `meta_sat` automatically enforces bijectivity `A == B`.)
     auto add_dim_le = [&](uint32_t d_lo, uint32_t d_hi) {
         if (d_lo == d_hi) return;
         std::pair<uint32_t, uint32_t> con{d_lo, d_hi};
@@ -542,6 +567,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         }
     };
 
+    // FunctionRelationshipInference: Syntactic Injectivity & Surjectivity / Left-Right Inverse.
     for (size_t ci = 0; ci < prob.clauses.size(); ++ci) {
         const FmbFlatClause& cl = prob.clauses[ci];
         if (cl.lits.size() == 3) {
@@ -606,8 +632,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
             if (pattern_ok && pos_g && !pos_g->args.empty()) {
                 const VarId x = pos_g->lhs;
                 if (x < nv && def_of[x] == nullptr) {
-                    // Check acyclicity of `def_of` and compute which variables depend on `x`.
-                    std::vector<uint8_t> state(nv, 0); // 0=unvis, 1=visiting, 2=done
+                    std::vector<uint8_t> state(nv, 0);
                     std::vector<uint8_t> dep_x(nv, 0);
                     dep_x[x] = 1;
                     bool acyclic = true;
@@ -649,13 +674,13 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
     }
 
     // SingleFunImageBound: if subsort `sub` is returned ONLY by a single non-constant function `f`
-    // (0 constants, 0 other functions) and all args of `f` except ONE (`a_pos`) have fixed size 1,
-    // then `size(dim(sub)) <= size(dim(a_pos))`!
+    // (0 non-CSE constants, 0 other non-const functions) and all args of `f` except ONE (`a_pos`)
+    // have fixed size 1, then `size(dim(sub)) <= size(dim(a_pos))`!
     for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
         const SortId os = sig.sub_to_orig[sub];
         if (sig.max_size[sub] > 0 && sig.min_size[sub] == sig.max_size[sub]) continue;
         if (!sig.is_monotonic[sub] && orig_sub_count[os] > 1) continue;
-        if (ret_const_cnt[sub] != 0 || ret_nonconst_funs[sub].size() != 1) continue;
+        if (ret_non_cse_const_cnt[sub] != 0 || ret_nonconst_funs[sub].size() != 1) continue;
         FunId fi = ret_nonconst_funs[sub][0];
         const auto& asubs = sig.fun_arg_subs[fi];
         int free_arg_idx = -1;
@@ -670,7 +695,6 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         }
         if (ok) {
             if (free_arg_idx < 0) {
-                // ALL arguments of `f` have fixed size 1 -> `|Im(f)| == 1`!
                 uint32_t sdim = sig.sub_to_dim[sub];
                 if (sig.dim_min_size[sdim] <= 1) {
                     sig.dim_max_size[sdim] = 1;
@@ -683,7 +707,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         }
     }
 
-    // Propagate lower bounds across `dim_le_constraints` until fixpoint.
+    // Propagate lower & upper bounds across `dim_le_constraints` until fixpoint.
     bool lb_changed = true;
     uint32_t lb_rounds = 0;
     while (lb_changed && lb_rounds <= sig.dim_min_size.size()) {

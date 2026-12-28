@@ -19,6 +19,10 @@ struct FmbProblem {
     std::vector<FmbPredInfo> preds;
     std::vector<FmbFlatClause> clauses;
 
+    // Non-recursive eliminated function/constant definitions (in elimination order;
+    // model extraction reconstructs them in reverse order so dependencies are decoded first).
+    std::vector<FmbElimFunDef> elim_fun_defs;
+
     // Pairwise constant disequalities `(c1, c2)` extracted from unit `c1 != c2` clauses
     // for clique lower-bound inference & clique-first symmetry breaking.
     std::vector<std::pair<FunId, FunId>> const_diseqs;
@@ -33,7 +37,8 @@ struct FmbProblem {
     FunId bool_true_fun = kInvalidFun;
 };
 
-// Clausify & flatten SMT-LIB UF assertions (with term-ITE lifting, Bool-arg proxy,
+// Clausify & flatten SMT-LIB UF / Enum-DT / small-UFBV assertions (with Enum-DT tester &
+// match desugaring, function definition elimination, term-ITE lifting, Bool-arg proxy,
 // minimal-arity Skolemization/Tseitin, and DefinitionIntroduction clause splitting).
 FmbProblem build_fmb_problem(Theory& th, std::span<Term* const> assertions);
 

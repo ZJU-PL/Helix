@@ -3,6 +3,7 @@
 #include "fmb/fmb_analysis.hpp"
 #include "fmb/fmb_problem.hpp"
 #include "fmb/fmb_solver.hpp"
+#include "logic/smtlib_constants.hpp"
 #include "logic/theory.hpp"
 
 #include <iostream>
@@ -480,6 +481,390 @@ static void test_fmb_lazy_cegar_and_collapsed_monotonic() {
     ++g_passed;
 }
 
+static void test_fmb_enum_dt_testers_match_and_model_check() {
+    // 1. Mixed UF + Enum DT with constructors, `((_ is C) x)` & legacy `is-C` testers,
+    //    exhaustive constructor `match`, wildcard variable-binding `match`, `get-model`, `get-value`,
+    //    and mandatory `--check-models`!
+    const std::string smt = R"(
+        (set-logic UFDT)
+        (set-option :fmb-mode "only")
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-datatype Color ((Red) (Green) (Blue)))
+        (declare-sort Node 0)
+        (declare-fun color_of (Node) Color)
+        (declare-fun next_color (Color) Color)
+        (declare-fun ok (Color Node) Bool)
+        (declare-const n1 Node)
+        (declare-const n2 Node)
+        (declare-const n3 Node)
+        (assert (distinct (color_of n1) (color_of n2) (color_of n3)))
+        (assert ((_ is Red) (color_of n1)))
+        (assert (is-Green (color_of n2)))
+        (assert (forall ((c Color))
+            (= (next_color c)
+               (match c ((Red Green) (Green Blue) (Blue Red))))))
+        (assert (forall ((x Node))
+            (ok (match (color_of x) ((Red Blue) (y (next_color y)))) x)))
+        (assert (forall ((x Node))
+            (=> ((_ is Blue) (color_of x)) (not (ok Green x)))))
+        (check-sat)
+        (get-model)
+        (get-value ((color_of n3) (next_color Red) ((_ is Blue) (color_of n3))))
+    )";
+    std::string out = trim(run_smt2(smt));
+    CHECK(out.find("sat") != std::string::npos);
+    CHECK(out.find("error") == std::string::npos);
+    CHECK(out.find("Blue") != std::string::npos);
+    CHECK(out.find("Green") != std::string::npos);
+    // Constructors must NOT be emitted as `define-fun`!
+    CHECK(out.find("define-fun Red") == std::string::npos);
+    CHECK(out.find("define-fun Green") == std::string::npos);
+    CHECK(out.find("define-fun Blue") == std::string::npos);
+
+    // 2. Pure Enum DT (no uninterpreted sorts): 3-cycle permutation on Color with `--check-models`!
+    const std::string pure_enum = R"(
+        (set-logic UFDT)
+        (set-option :fmb-mode "only")
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-datatype Dir ((North) (East) (South) (West)))
+        (declare-fun rot (Dir) Dir)
+        (assert (forall ((d Dir)) (not (= (rot d) d))))
+        (assert (forall ((d Dir)) (not (= (rot (rot d)) d))))
+        (assert (forall ((d Dir)) (= (rot (rot (rot (rot d)))) d)))
+        (assert (= (rot North) East))
+        (check-sat)
+        (get-value ((rot East)))
+    )";
+    std::string pure_out = trim(run_smt2(pure_enum));
+    CHECK(pure_out.find("sat") != std::string::npos);
+    CHECK(pure_out.find("error") == std::string::npos);
+
+    // 3. UNSAT Enum DT soundness: 4 pairwise distinct constants on 3-element enum & `Red = Green`!
+    const std::string unsat_pigeon = R"(
+        (set-logic UFDT)
+        (set-option :fmb-mode "only")
+        (set-option :timeout 800)
+        (declare-datatype Color ((Red) (Green) (Blue)))
+        (declare-const c1 Color)
+        (declare-const c2 Color)
+        (declare-const c3 Color)
+        (declare-const c4 Color)
+        (assert (forall ((x Color)) (or (= x Red) (= x Green) (= x Blue))))
+        (assert (distinct c1 c2 c3 c4))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(unsat_pigeon)) == "unknown");
+
+    const std::string unsat_ctor_eq = R"(
+        (set-logic UFDT)
+        (set-option :fmb-mode "only")
+        (declare-datatype Color ((Red) (Green) (Blue)))
+        (declare-const c Color)
+        (assert (forall ((x Color)) (= x x)))
+        (assert (= c Red))
+        (assert (= c Green))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(unsat_ctor_eq)) == "unknown");
+
+    // 4. Non-enum recursive DT MUST be rejected cleanly (`eligible == false`), NEVER returning unsound sat!
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("UFDT"));
+        Theory::RawDatatypeDecl nat_decl;
+        nat_decl.name = "Nat";
+        SortSymbol* pre_sym = th.declare_datatype_symbol("Nat", 0);
+        Sort* nat_sort = th.get_sort(pre_sym, {}, {});
+        DataTypeConstructor z_ctor;
+        z_ctor.name = th.intern_string("Z");
+        DataTypeConstructor s_ctor;
+        s_ctor.name = th.intern_string("S");
+        s_ctor.selectors.push_back(th.intern_string("pred"));
+        s_ctor.selector_sorts.push_back(nat_sort);
+        th.register_datatype_constructors(pre_sym, {}, {z_ctor, s_ctor});
+        TermVariable* x = th.create_fresh_term_variable("x", nat_sort);
+        FunctionSymbol* s_fn = th.instantiate_dt_constructor(pre_sym, 1, {});
+        Term* a = th.forall(std::array<TermVariable*, 1>{x},
+                            th.mk_not(th.mk_eq(th.term(s_fn, x), x)));
+        std::vector<Term*> asserts{a};
+        fmb::FmbProblem prob = fmb::build_fmb_problem(th, asserts);
+        CHECK(!prob.eligible);
+    }
+
+    std::cout << "[PASS] test_fmb_enum_dt_testers_match_and_model_check\n";
+    ++g_passed;
+}
+
+static void test_fmb_small_ufbv_and_ops_model_check() {
+    // 1. Mixed UF + small BitVec (widths 2, 3, 4) with BV numerals, equalities, distinct, and
+    //    standard BV ops (`bvadd`, `bvsub`, `bvnot`, `bvxor`, `bvult`, `bvslt`, `bvsdiv`,
+    //    `concat`, `extract`, `zero_extend`, `sign_extend`, `rotate_left`, `bvuaddo`)!
+    const std::string smt = R"(
+        (set-logic UFBV)
+        (set-option :fmb-mode "only")
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-sort U 0)
+        (declare-fun tag (U) (_ BitVec 3))
+        (declare-fun untag ((_ BitVec 3)) U)
+        (declare-fun mix ((_ BitVec 2) (_ BitVec 2)) (_ BitVec 4))
+        (declare-const u1 U)
+        (declare-const u2 U)
+        (assert (distinct u1 u2))
+        (assert (= (tag u1) #b010))
+        (assert (= (tag u2) (bvadd (tag u1) (_ bv3 3))))
+        (assert (forall ((x U)) (= (untag (tag x)) x)))
+        (assert (forall ((b (_ BitVec 3)))
+            (=> (bvult b #b100) (not (bvuaddo b #b011)))))
+        (assert (forall ((a (_ BitVec 2)) (b (_ BitVec 2)))
+            (= (mix a b) (bvxor (concat a b) ((_ zero_extend 2) (bvnot a))))))
+        (assert (= ((_ extract 3 2) (mix #b01 #b10)) #b01))
+        (assert (= (bvsdiv (_ bv6 4) (_ bv2 4)) (_ bv3 4)))
+        (assert (= ((_ rotate_left 1) #b101) #b011))
+        (check-sat)
+        (get-model)
+        (get-value ((tag u2) (mix #b01 #b10)))
+    )";
+    std::string out = trim(run_smt2(smt));
+    CHECK(out.find("sat") != std::string::npos);
+    CHECK(out.find("error") == std::string::npos);
+    CHECK(out.find("(_ bv5 3)") != std::string::npos);
+
+    // 2. Pure small UFBV (no uninterpreted sorts): affine UF involution on (_ BitVec 2)!
+    const std::string pure_bv = R"(
+        (set-logic UFBV)
+        (set-option :fmb-mode "only")
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-fun f ((_ BitVec 2)) (_ BitVec 2))
+        (assert (= (f (_ bv0 2)) (_ bv1 2)))
+        (assert (forall ((x (_ BitVec 2))) (= (f (f x)) x)))
+        (assert (forall ((x (_ BitVec 2))) (not (= (f x) x))))
+        (assert (forall ((x (_ BitVec 2))) (= (f (bvadd x (_ bv2 2))) (bvadd (f x) (_ bv2 2)))))
+        (check-sat)
+        (get-value ((f (_ bv1 2)) (f (_ bv2 2))))
+    )";
+    std::string pure_out = trim(run_smt2(pure_bv));
+    CHECK(pure_out.find("sat") != std::string::npos);
+    CHECK(pure_out.find("error") == std::string::npos);
+    CHECK(pure_out.find("(_ bv0 2)") != std::string::npos);
+
+    // 3. UNSAT small UFBV soundness: impossible range on (_ BitVec 2) MUST return unknown!
+    const std::string unsat_bv = R"(
+        (set-logic UFBV)
+        (set-option :fmb-mode "only")
+        (set-option :timeout 800)
+        (declare-fun f ((_ BitVec 2)) (_ BitVec 2))
+        (assert (forall ((x (_ BitVec 2)))
+            (distinct (f x) (_ bv0 2) (_ bv1 2) (_ bv2 2) (_ bv3 2))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(unsat_bv)) == "unknown");
+
+    // 4. Width > 4 BitVec MUST be rejected cleanly (`eligible == false`)!
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("UFBV"));
+        Sort* bv5 = th.get_bitvec_sort(5);
+        FunctionSymbol* f = th.declare_fun("f", std::array<Sort*, 1>{bv5}, bv5);
+        TermVariable* x = th.create_fresh_term_variable("x", bv5);
+        Term* a = th.forall(std::array<TermVariable*, 1>{x}, th.mk_eq(th.term(f, x), x));
+        std::vector<Term*> asserts{a};
+        fmb::FmbProblem prob = fmb::build_fmb_problem(th, asserts);
+        CHECK(!prob.eligible);
+    }
+
+    // 5. Unsupported BV-to-Int conversion (`ubv_to_int`) MUST be rejected cleanly (`eligible == false`)!
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("ALL"));
+        Sort* bv3 = th.get_bitvec_sort(3);
+        TermVariable* x = th.create_fresh_term_variable("x", bv3);
+        Term* u2i = th.term(smtlib::UBV_TO_INT, std::array<Term*, 1>{x});
+        Term* a = th.forall(std::array<TermVariable*, 1>{x},
+                            th.mk_eq(u2i, th.numeral(0)));
+        std::vector<Term*> asserts{a};
+        fmb::FmbProblem prob = fmb::build_fmb_problem(th, asserts);
+        CHECK(!prob.eligible);
+    }
+
+    std::cout << "[PASS] test_fmb_small_ufbv_and_ops_model_check\n";
+    ++g_passed;
+}
+
+static void test_fmb_function_def_elimination_and_soundness() {
+    // 1. Direct C++ API check: `∀x. f(x) = g(h(x))` and `∀x,y. k(x, y) = p(y, x)` get eliminated!
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("UF"));
+        th.declare_sort("S", 0);
+        Sort* S = th.get_sort("S");
+        FunctionSymbol* f = th.declare_fun("f", std::array<Sort*, 1>{S}, S);
+        FunctionSymbol* g = th.declare_fun("g", std::array<Sort*, 1>{S}, S);
+        FunctionSymbol* h = th.declare_fun("h", std::array<Sort*, 1>{S}, S);
+        FunctionSymbol* k = th.declare_fun("k", std::array<Sort*, 2>{S, S}, S);
+        FunctionSymbol* p = th.declare_fun("p", std::array<Sort*, 2>{S, S}, S);
+        FunctionSymbol* a = th.declare_fun("a", {}, S);
+        FunctionSymbol* b = th.declare_fun("b", {}, S);
+        TermVariable* x = th.create_fresh_term_variable("x", S);
+        TermVariable* y = th.create_fresh_term_variable("y", S);
+        Term* def_f = th.forall(std::array<TermVariable*, 1>{x},
+                                th.mk_eq(th.term(f, x), th.term(g, th.term(h, x))));
+        Term* def_k = th.forall(std::array<TermVariable*, 2>{x, y},
+                                th.mk_eq(th.term(k, x, y), th.term(p, y, x)));
+        Term* use = th.mk_not(th.mk_eq(th.term(f, th.term(a)), th.term(k, th.term(a), th.term(b))));
+        std::vector<Term*> asserts{def_f, def_k, use};
+
+        fmb::FmbProblem prob = fmb::build_fmb_problem(th, asserts);
+        CHECK(prob.eligible);
+        CHECK(prob.funs[prob.fun_map[f]].is_eliminated);
+        CHECK(prob.funs[prob.fun_map[k]].is_eliminated);
+        CHECK(prob.elim_fun_defs.size() >= 2);
+        fmb::FmbConfig cfg;
+        fmb::FmbStats stats;
+        (void)fmb::analyze_fmb_signature(prob, cfg, stats);
+        CHECK(stats.eliminated_funs >= 2);
+    }
+
+    // 2. End-to-end model reconstruction & `--check-models` with chained eliminated definitions!
+    const std::string elim_smt = R"(
+        (set-logic UF)
+        (set-option :fmb-mode "only")
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-sort S 0)
+        (declare-fun f (S) S)
+        (declare-fun g (S) S)
+        (declare-fun h (S) S)
+        (declare-fun k (S S) S)
+        (declare-fun p (S S) S)
+        (declare-const a S)
+        (declare-const b S)
+        (declare-const c S)
+        (assert (= c a))
+        (assert (distinct a b))
+        (assert (forall ((x S)) (= (f x) (g (h x)))))
+        (assert (forall ((x S)) (= (g x) (p x c))))
+        (assert (forall ((x S) (y S)) (= (k x y) (p y x))))
+        (assert (not (= (f c) (k a b))))
+        (assert (forall ((x S)) (not (= (h x) x))))
+        (check-sat)
+        (get-model)
+        (get-value ((= c a) (= (f a) (g (h a))) (= (k a b) (p b a))))
+    )";
+    std::string out = trim(run_smt2(elim_smt));
+    CHECK(out.find("sat") != std::string::npos);
+    CHECK(out.find("error") == std::string::npos);
+    CHECK(out.find("false") == std::string::npos);
+
+    // 3. Soundness: extra universal variable in RHS (`∀x,y. f(x) = g(x, y)`) constrains `g` to be
+    //    independent of `y` — MUST NOT be unsoundly dropped as a definition of `f`!
+    const std::string extra_var_unsat = R"(
+        (set-logic UF)
+        (set-option :fmb-mode "only")
+        (set-option :timeout 800)
+        (declare-sort S 0)
+        (declare-fun f (S) S)
+        (declare-fun g (S S) S)
+        (declare-const a S)
+        (declare-const b S)
+        (assert (forall ((x S) (y S)) (= (f x) (g x y))))
+        (assert (not (= (g a a) (g a b))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(extra_var_unsat)) == "unknown");
+
+    // 4. Soundness: recursive equation `∀x. f(x) = g(f(x))` with `g(x) != x` is UNSAT — NEVER sat!
+    const std::string rec_unsat = R"(
+        (set-logic UF)
+        (set-option :fmb-mode "only")
+        (set-option :timeout 800)
+        (declare-sort S 0)
+        (declare-fun f (S) S)
+        (declare-fun g (S) S)
+        (assert (forall ((x S)) (= (f x) (g (f x)))))
+        (assert (forall ((x S)) (not (= (g x) x))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(rec_unsat)) == "unknown");
+
+    // 5. Binary endofunction symmetry-breaking soundness: non-commutative quasigroup of order 4!
+    const std::string bin_endo_smt = R"(
+        (set-logic UF)
+        (set-option :fmb-mode "only")
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-sort Q 0)
+        (declare-fun op (Q Q) Q)
+        (declare-const e Q)
+        (declare-const a Q)
+        (declare-const b Q)
+        (assert (distinct e a b))
+        (assert (forall ((x Q)) (= (op e x) x)))
+        (assert (forall ((x Q)) (= (op x e) x)))
+        (assert (forall ((x Q) (y Q)) (exists ((z Q)) (= (op x z) y))))
+        (assert (forall ((x Q) (y Q)) (exists ((z Q)) (= (op z x) y))))
+        (assert (not (= (op a b) (op b a))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(bin_endo_smt)) == "sat");
+
+    // 6. Model API (`get_model_func_interps` + `get_model_sort_universes` + `format_model`)
+    //    on mixed Uninterpreted + Enum DT + small BitVec, plus tautological unused BV4 quantifier!
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("ALL"));
+        th.declare_sort("Item", 0);
+        Sort* Item = th.get_sort("Item");
+        SortSymbol* col_sym = th.declare_datatype_symbol("Tag", 0);
+        DataTypeConstructor c0{th.intern_string("T0"), {}, {}, nullptr, {}, nullptr};
+        DataTypeConstructor c1{th.intern_string("T1"), {}, {}, nullptr, {}, nullptr};
+        th.register_datatype_constructors(col_sym, {}, {c0, c1});
+        Sort* Tag = th.get_sort(col_sym, {}, {});
+        Sort* bv2 = th.get_bitvec_sort(2);
+        Sort* bv4 = th.get_bitvec_sort(4);
+
+        FunctionSymbol* tag_of = th.declare_fun("tag_of", std::array<Sort*, 1>{Item}, Tag);
+        FunctionSymbol* code_of = th.declare_fun("code_of", std::array<Sort*, 1>{Tag}, bv2);
+        FunctionSymbol* i0 = th.declare_fun("i0", {}, Item);
+        FunctionSymbol* i1 = th.declare_fun("i1", {}, Item);
+        FunctionSymbol* t0_ctor = th.instantiate_dt_constructor(col_sym, 0, {});
+        FunctionSymbol* t1_ctor = th.instantiate_dt_constructor(col_sym, 1, {});
+
+        TermVariable* v_item = th.create_fresh_term_variable("x", Item);
+        TermVariable* v_bv4 = th.create_fresh_term_variable("y", bv4);
+        Term* a1 = th.mk_eq(th.term(i0), th.term(i1));
+        Term* a2 = th.mk_eq(th.term(tag_of, th.term(i0)), th.term(t0_ctor));
+        Term* a3 = th.mk_not(th.mk_eq(th.term(code_of, th.term(t0_ctor)),
+                                      th.term(code_of, th.term(t1_ctor))));
+        Term* a4 = th.forall(std::array<TermVariable*, 1>{v_item},
+                             th.mk_or(th.mk_eq(th.term(tag_of, v_item), th.term(t0_ctor)),
+                                      th.mk_eq(th.term(tag_of, v_item), th.term(t1_ctor))));
+        Term* a5 = th.forall(std::array<TermVariable*, 1>{v_bv4}, th.mk_eq(v_bv4, v_bv4));
+        std::vector<Term*> asserts{a1, a2, a3, a4, a5};
+
+        fmb::FmbSolver solver;
+        CHECK(solver.solve(th, asserts, nullptr) == LBool::SAT);
+        std::string err;
+        CHECK(solver.check_assertions(th, asserts, err));
+        auto fis = solver.get_model_func_interps(th);
+        CHECK(fis.size() == 2); // tag_of and code_of (0-ary i0/i1 excluded, constructors excluded!)
+        auto univs = solver.get_model_sort_universes();
+        CHECK(univs.size() == 1); // ONLY uninterpreted sort Item, NOT Tag or BitVec!
+        CHECK(univs[0].first == Item);
+        std::string mstr = solver.format_model(th);
+        CHECK(mstr.find("define-fun tag_of") != std::string::npos);
+        CHECK(mstr.find("define-fun code_of") != std::string::npos);
+        CHECK(mstr.find("define-fun T0") == std::string::npos);
+        CHECK(mstr.find("(_ bv") != std::string::npos);
+    }
+
+    std::cout << "[PASS] test_fmb_function_def_elimination_and_soundness\n";
+    ++g_passed;
+}
+
 int run_fmb_tests() {
     g_passed = 0;
     test_fmb_sort_inference_and_monotonicity();
@@ -493,6 +878,9 @@ int run_fmb_tests() {
     test_fmb_claessen_soundness_parallel_let_and_param_sorts();
     test_fmb_surjectivity_const_eq_and_endo_sym();
     test_fmb_lazy_cegar_and_collapsed_monotonic();
+    test_fmb_enum_dt_testers_match_and_model_check();
+    test_fmb_small_ufbv_and_ops_model_check();
+    test_fmb_function_def_elimination_and_soundness();
     std::cout << "All " << g_passed << " fmb unit tests passed!\n";
     return 0;
 }

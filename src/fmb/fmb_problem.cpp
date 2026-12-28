@@ -13,15 +13,35 @@ namespace helix::fmb {
 
 namespace {
 
+inline bool parse_u32_sv(std::string_view sv, uint32_t& out) noexcept {
+    if (sv.empty() || sv.size() > 9) return false;
+    uint32_t v = 0;
+    for (char ch : sv) {
+        if (ch < '0' || ch > '9') return false;
+        v = v * 10u + static_cast<uint32_t>(ch - '0');
+    }
+    out = v;
+    return true;
+}
+
+inline int32_t bv_to_signed(uint32_t val, uint32_t w) noexcept {
+    const uint32_t half = 1u << (w - 1u);
+    const uint32_t mod = 1u << w;
+    return (val >= half) ? (static_cast<int32_t>(val) - static_cast<int32_t>(mod))
+                         : static_cast<int32_t>(val);
+}
+
 inline Term* unwrap_annot(Term* t) noexcept {
     while (t && t->is_annotated()) t = t->as_annot()->subterm();
     return t;
 }
 
-bool is_fmb_sort_supported(const Sort* s) {
+bool is_fmb_sort_supported(const Sort* s) noexcept {
     if (!s) return false;
     const Sort* rs = s->real_sort();
     if (rs->is_bool_sort()) return true;
+    if (is_enum_dt_sort(rs)) return true;
+    if (is_small_bv_sort(rs)) return true;
     if (rs->is_numeric_sort() || rs->is_array_sort() || rs->is_bitvec_sort() ||
         rs->is_fp_sort() || rs->is_rm_sort() || rs->is_finite_field_sort() ||
         rs->is_string_sort() || rs->is_reglan_sort() || rs->is_datatype_sort()) {
@@ -29,6 +49,305 @@ bool is_fmb_sort_supported(const Sort* s) {
     }
     return !rs->is_internal();
 }
+
+} // namespace
+
+bool is_enum_dt_sort(const Sort* s) noexcept {
+    if (!s) return false;
+    const Sort* rs = s->real_sort();
+    if (!rs->is_datatype_sort() || rs->is_parametric()) return false;
+    const SortSymbol* ss = rs->symbol();
+    if (!ss || ss->num_params() != 0) return false;
+    const auto& ctors = ss->dt_constructors();
+    if (ctors.empty() || ctors.size() > kMaxEnumDtConstructors) return false;
+    for (const auto& c : ctors) {
+        if (!c.selectors.empty() || !c.selector_sorts.empty()) return false;
+    }
+    return true;
+}
+
+bool is_small_bv_sort(const Sort* s) noexcept {
+    if (!s) return false;
+    const Sort* rs = s->real_sort();
+    if (!rs->is_bitvec_sort()) return false;
+    const uint32_t w = rs->bitvec_width();
+    return w >= 1u && w <= kMaxSmallBvWidth;
+}
+
+bool is_supported_small_bv_fun(const FunctionSymbol* fn, uint32_t num_params) noexcept {
+    if (!fn || !fn->is_intern() || fn->is_uninterpreted_internal() || num_params == 0) return false;
+    if (!is_small_bv_sort(fn->return_sort())) return false;
+    for (Sort* ps : fn->param_sorts()) {
+        if (!is_small_bv_sort(ps)) return false;
+    }
+    const std::string_view nm = fn->name();
+    if (nm == smtlib::BVNOT || nm == smtlib::BVNEG) {
+        return num_params == 1 && fn->indices().empty();
+    }
+    if (nm == smtlib::BVAND || nm == smtlib::BVOR || nm == smtlib::BVXOR ||
+        nm == smtlib::BVADD || nm == smtlib::BVMUL || nm == smtlib::CONCAT) {
+        return num_params >= 2 && fn->indices().empty();
+    }
+    if (nm == smtlib::BVNAND || nm == smtlib::BVNOR || nm == smtlib::BVXNOR ||
+        nm == smtlib::BVCOMP || nm == smtlib::BVSUB ||
+        nm == smtlib::BVUDIV || nm == smtlib::BVUREM ||
+        nm == smtlib::BVSDIV || nm == smtlib::BVSREM || nm == smtlib::BVSMOD ||
+        nm == smtlib::BVSHL || nm == smtlib::BVLSHR || nm == smtlib::BVASHR) {
+        return num_params == 2 && fn->indices().empty();
+    }
+    if (nm == smtlib::EXTRACT) {
+        uint32_t hi = 0, lo = 0;
+        return num_params == 1 && fn->indices().size() == 2 &&
+               parse_u32_sv(fn->indices()[0], hi) && parse_u32_sv(fn->indices()[1], lo) &&
+               hi >= lo && hi < fn->param_sorts()[0]->real_sort()->bitvec_width();
+    }
+    if (nm == smtlib::ZERO_EXTEND || nm == smtlib::SIGN_EXTEND ||
+        nm == smtlib::ROTATE_LEFT || nm == smtlib::ROTATE_RIGHT) {
+        uint32_t k = 0;
+        return num_params == 1 && fn->indices().size() == 1 && parse_u32_sv(fn->indices()[0], k);
+    }
+    if (nm == smtlib::REPEAT) {
+        uint32_t k = 0;
+        return num_params == 1 && fn->indices().size() == 1 &&
+               parse_u32_sv(fn->indices()[0], k) && k >= 1u;
+    }
+    return false;
+}
+
+bool is_supported_small_bv_pred(const FunctionSymbol* fn, uint32_t num_params) noexcept {
+    if (!fn || !fn->is_intern() || fn->is_uninterpreted_internal() || !fn->indices().empty()) return false;
+    if (!fn->return_sort()->real_sort()->is_bool_sort()) return false;
+    for (Sort* ps : fn->param_sorts()) {
+        if (!is_small_bv_sort(ps)) return false;
+    }
+    const std::string_view nm = fn->name();
+    if (nm == smtlib::BVNEGO) {
+        return num_params == 1;
+    }
+    if (nm == smtlib::BVULT || nm == smtlib::BVULE || nm == smtlib::BVUGT || nm == smtlib::BVUGE ||
+        nm == smtlib::BVSLT || nm == smtlib::BVSLE || nm == smtlib::BVSGT || nm == smtlib::BVSGE ||
+        nm == smtlib::BVUADDO || nm == smtlib::BVSADDO || nm == smtlib::BVUSUBO || nm == smtlib::BVSSUBO ||
+        nm == smtlib::BVUMULO || nm == smtlib::BVSMULO || nm == smtlib::BVSDIVO) {
+        return num_params == 2 &&
+               fn->param_sorts()[0]->real_sort()->bitvec_width() ==
+                   fn->param_sorts()[1]->real_sort()->bitvec_width();
+    }
+    return false;
+}
+
+bool eval_small_bv_fun(const FunctionSymbol* fn,
+                       std::span<const uint32_t> arg_vals,
+                       std::span<const uint32_t> arg_widths,
+                       uint32_t ret_width,
+                       uint32_t& out_val) noexcept {
+    if (!fn || ret_width < 1u || ret_width > kMaxSmallBvWidth ||
+        arg_vals.size() != arg_widths.size() || arg_vals.empty()) {
+        return false;
+    }
+    const uint32_t mod = 1u << ret_width;
+    const uint32_t mask = mod - 1u;
+    const std::string_view nm = fn->name();
+
+    if (nm == smtlib::BVNOT && arg_vals.size() == 1) {
+        out_val = (~arg_vals[0]) & mask;
+        return true;
+    }
+    if (nm == smtlib::BVNEG && arg_vals.size() == 1) {
+        out_val = (mod - (arg_vals[0] & mask)) & mask;
+        return true;
+    }
+    if (nm == smtlib::BVAND && arg_vals.size() >= 2) {
+        uint32_t acc = arg_vals[0] & mask;
+        for (size_t i = 1; i < arg_vals.size(); ++i) acc &= (arg_vals[i] & mask);
+        out_val = acc & mask;
+        return true;
+    }
+    if (nm == smtlib::BVOR && arg_vals.size() >= 2) {
+        uint32_t acc = arg_vals[0] & mask;
+        for (size_t i = 1; i < arg_vals.size(); ++i) acc |= (arg_vals[i] & mask);
+        out_val = acc & mask;
+        return true;
+    }
+    if (nm == smtlib::BVXOR && arg_vals.size() >= 2) {
+        uint32_t acc = arg_vals[0] & mask;
+        for (size_t i = 1; i < arg_vals.size(); ++i) acc ^= (arg_vals[i] & mask);
+        out_val = acc & mask;
+        return true;
+    }
+    if (nm == smtlib::BVADD && arg_vals.size() >= 2) {
+        uint32_t acc = arg_vals[0] & mask;
+        for (size_t i = 1; i < arg_vals.size(); ++i) acc = (acc + (arg_vals[i] & mask)) & mask;
+        out_val = acc;
+        return true;
+    }
+    if (nm == smtlib::BVMUL && arg_vals.size() >= 2) {
+        uint32_t acc = arg_vals[0] & mask;
+        for (size_t i = 1; i < arg_vals.size(); ++i) acc = (acc * (arg_vals[i] & mask)) & mask;
+        out_val = acc;
+        return true;
+    }
+    if (nm == smtlib::CONCAT && arg_vals.size() >= 2) {
+        uint32_t acc = arg_vals[0] & ((1u << arg_widths[0]) - 1u);
+        for (size_t i = 1; i < arg_vals.size(); ++i) {
+            const uint32_t wi = arg_widths[i];
+            acc = (acc << wi) | (arg_vals[i] & ((1u << wi) - 1u));
+        }
+        out_val = acc & mask;
+        return true;
+    }
+    if (arg_vals.size() == 2) {
+        const uint32_t w = arg_widths[0];
+        const uint32_t amod = 1u << w;
+        const uint32_t amask = amod - 1u;
+        const uint32_t a = arg_vals[0] & amask;
+        const uint32_t b = arg_vals[1] & amask;
+        if (nm == smtlib::BVNAND) { out_val = (~(a & b)) & mask; return true; }
+        if (nm == smtlib::BVNOR) { out_val = (~(a | b)) & mask; return true; }
+        if (nm == smtlib::BVXNOR) { out_val = (~(a ^ b)) & mask; return true; }
+        if (nm == smtlib::BVCOMP) { out_val = (a == b) ? 1u : 0u; return true; }
+        if (nm == smtlib::BVSUB) { out_val = (a + amod - b) & mask; return true; }
+        if (nm == smtlib::BVUDIV) { out_val = (b == 0u) ? mask : ((a / b) & mask); return true; }
+        if (nm == smtlib::BVUREM) { out_val = (b == 0u) ? a : ((a % b) & mask); return true; }
+        if (nm == smtlib::BVSDIV) {
+            const uint32_t half = 1u << (w - 1u);
+            const bool sa = (a >= half), sb = (b >= half);
+            const uint32_t aa = sa ? (amod - a) : a;
+            const uint32_t ab = sb ? (amod - b) : b;
+            const uint32_t u = (ab == 0u) ? amask : (aa / ab);
+            out_val = (sa == sb) ? (u & mask) : ((amod - (u & amask)) & mask);
+            return true;
+        }
+        if (nm == smtlib::BVSREM) {
+            const uint32_t half = 1u << (w - 1u);
+            const bool sa = (a >= half), sb = (b >= half);
+            const uint32_t aa = sa ? (amod - a) : a;
+            const uint32_t ab = sb ? (amod - b) : b;
+            const uint32_t u = (ab == 0u) ? aa : (aa % ab);
+            out_val = sa ? ((amod - (u & amask)) & mask) : (u & mask);
+            return true;
+        }
+        if (nm == smtlib::BVSMOD) {
+            const uint32_t half = 1u << (w - 1u);
+            const bool sa = (a >= half), sb = (b >= half);
+            const uint32_t aa = sa ? (amod - a) : a;
+            const uint32_t ab = sb ? (amod - b) : b;
+            const uint32_t u = (ab == 0u) ? aa : (aa % ab);
+            if (u == 0u) { out_val = 0u; return true; }
+            if (!sa && !sb) { out_val = u & mask; return true; }
+            if (sa && !sb) { out_val = ((amod - (u & amask)) + b) & mask; return true; }
+            if (!sa && sb) { out_val = (u + b) & mask; return true; }
+            out_val = (amod - (u & amask)) & mask;
+            return true;
+        }
+        if (nm == smtlib::BVSHL) {
+            out_val = (b >= w) ? 0u : ((a << b) & mask);
+            return true;
+        }
+        if (nm == smtlib::BVLSHR) {
+            out_val = (b >= w) ? 0u : ((a >> b) & mask);
+            return true;
+        }
+        if (nm == smtlib::BVASHR) {
+            const bool neg = (a >= (1u << (w - 1u)));
+            if (b >= w) { out_val = neg ? mask : 0u; return true; }
+            if (b == 0u) { out_val = a & mask; return true; }
+            const uint32_t q = a >> b;
+            out_val = neg ? ((amod - (1u << (w - b)) + q) & mask) : (q & mask);
+            return true;
+        }
+    }
+    if (arg_vals.size() == 1) {
+        const uint32_t pw = arg_widths[0];
+        const uint32_t pmask = (1u << pw) - 1u;
+        const uint32_t a = arg_vals[0] & pmask;
+        uint32_t idx0 = 0, idx1 = 0;
+        if (nm == smtlib::EXTRACT && fn->indices().size() == 2 &&
+            parse_u32_sv(fn->indices()[0], idx0) && parse_u32_sv(fn->indices()[1], idx1) &&
+            idx0 >= idx1 && idx0 < pw && (idx0 - idx1 + 1u) == ret_width) {
+            out_val = (a >> idx1) & mask;
+            return true;
+        }
+        if (nm == smtlib::ZERO_EXTEND && fn->indices().size() == 1 &&
+            parse_u32_sv(fn->indices()[0], idx0) && pw + idx0 == ret_width) {
+            out_val = a & mask;
+            return true;
+        }
+        if (nm == smtlib::SIGN_EXTEND && fn->indices().size() == 1 &&
+            parse_u32_sv(fn->indices()[0], idx0) && pw + idx0 == ret_width) {
+            const bool neg = (a >= (1u << (pw - 1u)));
+            if (!neg || idx0 == 0u) {
+                out_val = a & mask;
+            } else {
+                const uint32_t ext_bits = ((1u << idx0) - 1u) << pw;
+                out_val = (a | ext_bits) & mask;
+            }
+            return true;
+        }
+        if (nm == smtlib::REPEAT && fn->indices().size() == 1 &&
+            parse_u32_sv(fn->indices()[0], idx0) && idx0 >= 1u && pw * idx0 == ret_width) {
+            uint32_t r = a;
+            for (uint32_t i = 1; i < idx0; ++i) r = (r << pw) | a;
+            out_val = r & mask;
+            return true;
+        }
+        if ((nm == smtlib::ROTATE_LEFT || nm == smtlib::ROTATE_RIGHT) &&
+            fn->indices().size() == 1 && parse_u32_sv(fn->indices()[0], idx0) && pw == ret_width) {
+            uint32_t k = idx0 % ret_width;
+            if (nm == smtlib::ROTATE_RIGHT) k = (ret_width - k) % ret_width;
+            if (k == 0u) {
+                out_val = a;
+            } else {
+                out_val = ((a << k) | (a >> (ret_width - k))) & mask;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool eval_small_bv_pred(const FunctionSymbol* fn,
+                        std::span<const uint32_t> arg_vals,
+                        std::span<const uint32_t> arg_widths,
+                        bool& out_val) noexcept {
+    if (!fn || arg_vals.size() != arg_widths.size() || arg_vals.empty()) return false;
+    const uint32_t w = arg_widths[0];
+    if (w < 1u || w > kMaxSmallBvWidth) return false;
+    const uint32_t mod = 1u << w;
+    const uint32_t mask = mod - 1u;
+    const uint32_t half = 1u << (w - 1u);
+    const std::string_view nm = fn->name();
+
+    if (nm == smtlib::BVNEGO && arg_vals.size() == 1) {
+        out_val = ((arg_vals[0] & mask) == half);
+        return true;
+    }
+    if (arg_vals.size() != 2 || arg_widths[1] != w) return false;
+    const uint32_t a = arg_vals[0] & mask;
+    const uint32_t b = arg_vals[1] & mask;
+    const int32_t sa = bv_to_signed(a, w);
+    const int32_t sb = bv_to_signed(b, w);
+    const int32_t max_s = static_cast<int32_t>(half) - 1;
+    const int32_t min_s = -static_cast<int32_t>(half);
+
+    if (nm == smtlib::BVULT) { out_val = (a < b); return true; }
+    if (nm == smtlib::BVULE) { out_val = (a <= b); return true; }
+    if (nm == smtlib::BVUGT) { out_val = (a > b); return true; }
+    if (nm == smtlib::BVUGE) { out_val = (a >= b); return true; }
+    if (nm == smtlib::BVSLT) { out_val = (sa < sb); return true; }
+    if (nm == smtlib::BVSLE) { out_val = (sa <= sb); return true; }
+    if (nm == smtlib::BVSGT) { out_val = (sa > sb); return true; }
+    if (nm == smtlib::BVSGE) { out_val = (sa >= sb); return true; }
+    if (nm == smtlib::BVUADDO) { out_val = (a + b >= mod); return true; }
+    if (nm == smtlib::BVSADDO) { const int32_t s = sa + sb; out_val = (s > max_s || s < min_s); return true; }
+    if (nm == smtlib::BVUSUBO) { out_val = (a < b); return true; }
+    if (nm == smtlib::BVSSUBO) { const int32_t s = sa - sb; out_val = (s > max_s || s < min_s); return true; }
+    if (nm == smtlib::BVUMULO) { out_val = (a * b >= mod); return true; }
+    if (nm == smtlib::BVSMULO) { const int32_t p = sa * sb; out_val = (p > max_s || p < min_s); return true; }
+    if (nm == smtlib::BVSDIVO) { out_val = (a == half && b == mask); return true; }
+    return false;
+}
+
+namespace {
 
 struct RawTerm {
     bool is_var = false;
@@ -54,6 +373,23 @@ struct RawClause {
     std::vector<RawLit> lits;
 };
 
+bool raw_term_eq(const RawTerm& a, const RawTerm& b) noexcept {
+    if (a.is_var != b.is_var || a.sort != b.sort) return false;
+    if (a.is_var) return a.var_id == b.var_id;
+    if (a.fun_id != b.fun_id || a.args.size() != b.args.size()) return false;
+    for (size_t i = 0; i < a.args.size(); ++i) {
+        if (!raw_term_eq(a.args[i], b.args[i])) return false;
+    }
+    return true;
+}
+
+uint32_t raw_term_size(const RawTerm& rt) noexcept {
+    if (rt.is_var) return 1u;
+    uint32_t sz = 1u;
+    for (const RawTerm& a : rt.args) sz += raw_term_size(a);
+    return sz;
+}
+
 void collect_raw_term_vars(const RawTerm& rt, std::vector<VarId>& out) {
     if (rt.is_var) {
         if (std::find(out.begin(), out.end(), rt.var_id) == out.end()) out.push_back(rt.var_id);
@@ -70,6 +406,15 @@ bool raw_term_occurs_var(const RawTerm& rt, VarId v) noexcept {
     return false;
 }
 
+bool raw_term_occurs_fun(const RawTerm& rt, FunId f) noexcept {
+    if (rt.is_var) return false;
+    if (rt.fun_id == f) return true;
+    for (const RawTerm& a : rt.args) {
+        if (raw_term_occurs_fun(a, f)) return true;
+    }
+    return false;
+}
+
 void raw_term_subst(RawTerm& rt, VarId v, const RawTerm& repl) {
     if (rt.is_var) {
         if (rt.var_id == v) rt = repl;
@@ -78,6 +423,57 @@ void raw_term_subst(RawTerm& rt, VarId v, const RawTerm& repl) {
     for (RawTerm& a : rt.args) {
         raw_term_subst(a, v, repl);
     }
+}
+
+RawTerm raw_term_instantiate_def(const RawTerm& body,
+                                 const std::unordered_map<VarId, size_t>& var_to_param,
+                                 const std::vector<RawTerm>& actual_args) {
+    if (body.is_var) {
+        auto it = var_to_param.find(body.var_id);
+        return actual_args[it->second];
+    }
+    RawTerm out;
+    out.is_var = false;
+    out.fun_id = body.fun_id;
+    out.sort = body.sort;
+    out.args.reserve(body.args.size());
+    for (const RawTerm& a : body.args) {
+        out.args.push_back(raw_term_instantiate_def(a, var_to_param, actual_args));
+    }
+    return out;
+}
+
+bool raw_term_rewrite_fun(RawTerm& rt,
+                          FunId target_f,
+                          const RawTerm& def_body,
+                          const std::unordered_map<VarId, size_t>& var_to_param) {
+    if (rt.is_var) return false;
+    bool changed = false;
+    for (RawTerm& a : rt.args) {
+        if (raw_term_rewrite_fun(a, target_f, def_body, var_to_param)) changed = true;
+    }
+    if (rt.fun_id == target_f) {
+        rt = raw_term_instantiate_def(def_body, var_to_param, rt.args);
+        return true;
+    }
+    return changed;
+}
+
+FmbElimFunExpr build_elim_expr(const RawTerm& body,
+                               const std::unordered_map<VarId, size_t>& var_to_param) {
+    FmbElimFunExpr e;
+    if (body.is_var) {
+        e.is_param = true;
+        e.idx = static_cast<uint32_t>(var_to_param.at(body.var_id));
+        return e;
+    }
+    e.is_param = false;
+    e.idx = body.fun_id;
+    e.args.reserve(body.args.size());
+    for (const RawTerm& a : body.args) {
+        e.args.push_back(build_elim_expr(a, var_to_param));
+    }
+    return e;
 }
 
 void apply_der_raw_clause(RawClause& rc) {
@@ -89,7 +485,7 @@ void apply_der_raw_clause(RawClause& rc) {
         for (size_t i = 0; i < rc.lits.size(); ++i) {
             const RawLit& l = rc.lits[i];
             if (l.kind != RawLit::Kind::Eq || l.positive) continue;
-            if (l.lhs.is_var && l.rhs.is_var && l.lhs.var_id == l.rhs.var_id) {
+            if (raw_term_eq(l.lhs, l.rhs)) {
                 rc.lits.erase(rc.lits.begin() + static_cast<std::ptrdiff_t>(i));
                 changed = true;
                 break;
@@ -128,21 +524,25 @@ public:
     FmbBuilder(Theory& th, FmbProblem& prob) : th_(th), prob_(prob) {}
 
     bool run(std::span<Term* const> assertions) {
-        // 1. Expand user `define-fun` & `let`, strip annotations, and check eligibility.
+        // 1. Expand user `define-fun` & `let`, strip annotations, check eligibility, and desugar
+        //    Enum DT testers `((_ is C) x)` / `is-C` and `match` into equality/ite form.
         std::vector<Term*> clean;
         clean.reserve(assertions.size());
+        std::unordered_map<Term*, Term*> desugar_memo;
         for (Term* a : assertions) {
             if (!a) continue;
             Term* t = expand_definitions(th_, formula_unlet(strip_annotations(a)));
             if (!t || !check_eligible(t)) return false;
-            clean.push_back(t);
+            Term* d = desugar_enum_dt(t, desugar_memo);
+            if (!d) return false;
+            clean.push_back(d);
         }
 
-        // Register all declared uninterpreted sorts & functions so exported models are total.
+        // Register all declared uninterpreted sorts, monomorphic Enum DT sorts, & supported UF symbols
+        // so exported models are total.
         for (const auto& entry : th_.declared_sorts()) {
             SortSymbol* ss = entry.value;
-            if (!ss || ss->is_internal() || ss->is_defined() || ss->is_datatype() ||
-                ss->num_params() != 0) {
+            if (!ss || ss->is_internal() || ss->is_defined() || ss->num_params() != 0) {
                 continue;
             }
             Sort* s = th_.get_sort(ss->name());
@@ -168,9 +568,38 @@ public:
             }
         }
 
-        if (prob_.sorts.empty()) {
-            return false;
+        // Register every non-Bool sort referenced anywhere in `clean` (including quantified vars and
+        // parameterized sorts) BEFORE top-level simplification so tautological assertions still have
+        // universes available during exhaustive original-assertion verification!
+        {
+            std::unordered_set<const Term*> vis;
+            std::vector<const Term*> stk(clean.begin(), clean.end());
+            while (!stk.empty()) {
+                const Term* t = stk.back();
+                stk.pop_back();
+                if (!t || !vis.insert(t).second) continue;
+                if (!t->sort()->real_sort()->is_bool_sort()) {
+                    get_or_add_sort(t->sort(), /*as_arg_sort=*/false);
+                }
+                if (t->is_quantified()) {
+                    for (TermVariable* v : t->as_quant()->variables()) {
+                        if (!v->sort()->real_sort()->is_bool_sort()) {
+                            get_or_add_sort(v->sort(), /*as_arg_sort=*/false);
+                        }
+                    }
+                    stk.push_back(t->as_quant()->subformula());
+                } else if (t->is_application()) {
+                    for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+                } else if (t->is_annotated()) {
+                    stk.push_back(t->as_annot()->subterm());
+                }
+            }
         }
+
+        // 1b. Term-level top-level ground constant-equality elimination (`(= c1 c2)` / `(= c Red)`):
+        // Simplifies nested `(= (= c1 c2) ...)` and `(=> (= c1 c2) ...)` BEFORE Tseitin/clausification!
+        propagate_top_const_eqs(clean);
+        if (prob_.trivially_unsat) return true;
 
         // 2. Clausify each assertion into raw FO clauses (NNF + minimal-arity Skolemization + CNF).
         for (Term* a : clean) {
@@ -181,6 +610,10 @@ public:
                 return false;
             }
             if (prob_.trivially_unsat) return true;
+        }
+
+        if (prob_.sorts.empty()) {
+            return false;
         }
 
         // 2b. Apply Destructive Equality Resolution (DER) on every raw clause before flattening!
@@ -194,12 +627,17 @@ public:
 
         // 2b2. Unit ground constant-equality propagation (`c1 = c2`):
         // Substitute redundant constant `c2 -> rep(c2)` in all OTHER clauses while retaining the
-        // unit equality `c2 = rep(c2)` so model extraction assigns `c2` identically to `rep(c2)`.
+        // unit equality `c2 = rep(c2)` (or eliminating `c2` into `elim_fun_defs`).
         propagate_ground_const_equalities();
         if (prob_.trivially_unsat) return true;
 
-        // 2c. Global Ground Subterm Naming (CSE): collapse shared/nested compound ground terms
-        // into 0-ary Skolem constants + unit flat equations (huge reduction in clause arity!).
+        // 2b3. Sound non-recursive function definition elimination (`f(x1..xk) = body(x1..xk)`):
+        // Eliminates directly defined functions before flattening, shrinking SAT function tables!
+        eliminate_function_definitions();
+        if (prob_.trivially_unsat) return true;
+
+        // 2c. Global Ground Subterm Naming (CSE) + ground small-BV constant folding:
+        // collapses shared/nested compound ground terms into 0-ary Skolem constants + unit flat equations.
         name_ground_subterms();
 
         // If Bool proxy sort was used, record `false != true` disequality (pinned 0 and 1 in solver).
@@ -207,7 +645,7 @@ public:
             prob_.const_diseqs.emplace_back(prob_.bool_false_fun, prob_.bool_true_fun);
         }
 
-        // 3. Extract constant disequality pairs before flattening (for clique lower bounds).
+        // 3. Extract constant disequality pairs before flattening (for clique lower bounds on uninterpreted sorts).
         for (const RawClause& rc : raw_clauses_) {
             if (rc.lits.size() == 1 && rc.lits[0].kind == RawLit::Kind::Eq && !rc.lits[0].positive) {
                 const RawTerm& l = rc.lits[0].lhs;
@@ -222,9 +660,10 @@ public:
         prob_.clauses.reserve(raw_clauses_.size());
         for (const RawClause& rc : raw_clauses_) {
             flatten_clause(rc);
+            if (prob_.trivially_unsat) return true;
         }
 
-        // 5. Mark sorts actually referenced by clauses (unused declared sorts stay trivially size 1!).
+        // 5. Mark sorts actually referenced by clauses (unused declared uninterpreted sorts stay trivially size 1!).
         for (const FmbFlatClause& fc : prob_.clauses) {
             for (SortId s : fc.var_sorts) prob_.sorts[s].used_in_clauses = true;
             for (const FmbFlatLit& l : fc.lits) {
@@ -248,6 +687,7 @@ private:
         FmbSortInfo info;
         info.orig_sort = th_.bool_sort();
         info.name = "Bool";
+        info.kind = FmbSortKind::BoolProxy;
         info.fixed_card = 2;
         info.is_bool_proxy = true;
         info.used_in_clauses = true;
@@ -263,7 +703,9 @@ private:
             fi.name = "@fmb_bool_false";
             fi.ret_sort = id;
             fi.is_skolem = true;
-            fi.pinned_bool_val = 0;
+            fi.is_theory_const = true;
+            fi.pinned_val = 0;
+            fi.pinned_table = {0u};
             prob_.funs.push_back(std::move(fi));
         }
         prob_.bool_true_fun = static_cast<FunId>(prob_.funs.size());
@@ -273,9 +715,12 @@ private:
             fi.name = "@fmb_bool_true";
             fi.ret_sort = id;
             fi.is_skolem = true;
-            fi.pinned_bool_val = 1;
+            fi.is_theory_const = true;
+            fi.pinned_val = 1;
+            fi.pinned_table = {1u};
             prob_.funs.push_back(std::move(fi));
         }
+        prob_.sorts[id].pinned_const_funs = {prob_.bool_false_fun, prob_.bool_true_fun};
         return id;
     }
 
@@ -286,13 +731,91 @@ private:
         }
         if (auto it = prob_.sort_map.find(rs); it != prob_.sort_map.end()) return it->second;
         SortId id = static_cast<SortId>(prob_.sorts.size());
-        prob_.sorts.push_back(FmbSortInfo{rs, std::string(rs->name()), 0, false, false});
+        FmbSortInfo info;
+        info.orig_sort = rs;
+        info.name = std::string(rs->name());
+        if (is_enum_dt_sort(rs)) {
+            SortSymbol* ss = rs->symbol();
+            const uint32_t nc = static_cast<uint32_t>(ss->dt_constructors().size());
+            info.kind = FmbSortKind::EnumDt;
+            info.fixed_card = nc;
+            info.used_in_clauses = true;
+            prob_.sorts.push_back(std::move(info));
+            prob_.sort_map[rs] = id;
+            std::vector<FunId> ctor_fids;
+            ctor_fids.reserve(nc);
+            for (uint32_t ci = 0; ci < nc; ++ci) {
+                FunctionSymbol* csym = th_.instantiate_dt_constructor(ss, ci, rs->args());
+                FunId fid = static_cast<FunId>(prob_.funs.size());
+                FmbFunInfo fi;
+                fi.orig_sym = csym;
+                fi.name = std::string(csym->name());
+                fi.ret_sort = id;
+                fi.is_theory_const = true;
+                fi.pinned_val = static_cast<int32_t>(ci);
+                fi.pinned_table = {ci};
+                prob_.funs.push_back(std::move(fi));
+                prob_.fun_map[csym] = fid;
+                ctor_fids.push_back(fid);
+            }
+            prob_.sorts[id].pinned_const_funs = std::move(ctor_fids);
+            return id;
+        }
+        if (is_small_bv_sort(rs)) {
+            const uint32_t w = rs->bitvec_width();
+            const uint32_t card = 1u << w;
+            info.kind = FmbSortKind::BitVec;
+            info.fixed_card = card;
+            info.bv_width = w;
+            info.name = "BitVec_" + std::to_string(w);
+            info.used_in_clauses = true;
+            info.pinned_const_funs.assign(card, kInvalidFun);
+            prob_.sorts.push_back(std::move(info));
+            prob_.sort_map[rs] = id;
+            return id;
+        }
+        info.kind = FmbSortKind::Uninterpreted;
+        prob_.sorts.push_back(std::move(info));
         prob_.sort_map[rs] = id;
         return id;
     }
 
+    FunId get_or_add_bv_const(SortId sid, uint32_t val) {
+        auto& pf = prob_.sorts[sid].pinned_const_funs;
+        if (pf[val] != kInvalidFun) return pf[val];
+        FunId fid = static_cast<FunId>(prob_.funs.size());
+        FmbFunInfo fi;
+        fi.orig_sym = nullptr;
+        fi.name = "@fmb_bv" + std::to_string(prob_.sorts[sid].bv_width) + "_" + std::to_string(val);
+        fi.ret_sort = sid;
+        fi.is_skolem = true;
+        fi.is_theory_const = true;
+        fi.pinned_val = static_cast<int32_t>(val);
+        fi.pinned_table = {val};
+        prob_.funs.push_back(std::move(fi));
+        pf[val] = fid;
+        return fid;
+    }
+
+    FunId get_or_add_enum_ctor_fun(Sort* dt_sort, std::string_view ctor_name) {
+        Sort* rs = dt_sort->real_sort();
+        SortId sid = get_or_add_sort(rs, true);
+        const auto& ctors = rs->symbol()->dt_constructors();
+        for (size_t ci = 0; ci < ctors.size(); ++ci) {
+            if (ctors[ci].name == ctor_name) {
+                return prob_.sorts[sid].pinned_const_funs[ci];
+            }
+        }
+        return kInvalidFun;
+    }
+
     FunId get_or_add_fun(FunctionSymbol* fn) {
         if (auto it = prob_.fun_map.find(fn); it != prob_.fun_map.end()) return it->second;
+        if (fn->is_constructor() && fn->num_params() == 0 && is_enum_dt_sort(fn->return_sort())) {
+            FunId fid = get_or_add_enum_ctor_fun(fn->return_sort(), fn->name());
+            if (fid != kInvalidFun) prob_.fun_map[fn] = fid;
+            return fid;
+        }
         FmbFunInfo info;
         info.orig_sym = fn;
         info.name = std::string(fn->name());
@@ -300,14 +823,90 @@ private:
         for (Sort* ps : fn->param_sorts()) {
             info.arg_sorts.push_back(get_or_add_sort(ps, true));
         }
-        // Compute `id` AFTER `get_or_add_sort` because `get_bool_proxy_sort()` pushes into `prob_.funs`!
+        // Compute `id` AFTER `get_or_add_sort` because `get_or_add_sort` may push into `prob_.funs`!
         FunId id = static_cast<FunId>(prob_.funs.size());
         prob_.funs.push_back(std::move(info));
         prob_.fun_map[fn] = id;
         return id;
     }
 
-    FunId make_skolem_fun(const std::vector<SortId>& arg_sorts, SortId ret_sort) {
+    FunId get_or_add_bv_fun(FunctionSymbol* fn) {
+        if (auto it = prob_.fun_map.find(fn); it != prob_.fun_map.end()) return it->second;
+        FmbFunInfo info;
+        info.orig_sym = fn;
+        info.name = fn->indexed_name();
+        info.is_theory_op = true;
+        info.ret_sort = get_or_add_sort(fn->return_sort(), true);
+        const uint32_t ret_w = fn->return_sort()->real_sort()->bitvec_width();
+        std::vector<uint32_t> arg_w;
+        std::vector<uint32_t> arg_cards;
+        uint32_t total = 1u;
+        for (Sort* ps : fn->param_sorts()) {
+            info.arg_sorts.push_back(get_or_add_sort(ps, true));
+            const uint32_t w = ps->real_sort()->bitvec_width();
+            arg_w.push_back(w);
+            arg_cards.push_back(1u << w);
+            total *= (1u << w);
+        }
+        info.pinned_table.resize(total, 0u);
+        std::vector<uint32_t> coords(arg_w.size(), 0u);
+        for (uint32_t idx = 0; idx < total; ++idx) {
+            uint32_t rv = 0;
+            if (!eval_small_bv_fun(fn, coords, arg_w, ret_w, rv)) {
+                return kInvalidFun;
+            }
+            info.pinned_table[idx] = rv;
+            size_t pos = arg_w.size();
+            while (pos > 0) {
+                --pos;
+                if (++coords[pos] < arg_cards[pos]) break;
+                coords[pos] = 0;
+            }
+        }
+        FunId id = static_cast<FunId>(prob_.funs.size());
+        prob_.funs.push_back(std::move(info));
+        prob_.fun_map[fn] = id;
+        return id;
+    }
+
+    PredId get_or_add_bv_pred(FunctionSymbol* fn) {
+        if (auto it = prob_.pred_map.find(fn); it != prob_.pred_map.end()) return it->second;
+        FmbPredInfo info;
+        info.orig_sym = fn;
+        info.name = fn->indexed_name();
+        info.is_theory_op = true;
+        std::vector<uint32_t> arg_w;
+        std::vector<uint32_t> arg_cards;
+        uint32_t total = 1u;
+        for (Sort* ps : fn->param_sorts()) {
+            info.arg_sorts.push_back(get_or_add_sort(ps, true));
+            const uint32_t w = ps->real_sort()->bitvec_width();
+            arg_w.push_back(w);
+            arg_cards.push_back(1u << w);
+            total *= (1u << w);
+        }
+        info.pinned_table.resize(total, 0u);
+        std::vector<uint32_t> coords(arg_w.size(), 0u);
+        for (uint32_t idx = 0; idx < total; ++idx) {
+            bool bv = false;
+            if (!eval_small_bv_pred(fn, coords, arg_w, bv)) {
+                return 0xFFFFFFFFu;
+            }
+            info.pinned_table[idx] = bv ? 1u : 0u;
+            size_t pos = arg_w.size();
+            while (pos > 0) {
+                --pos;
+                if (++coords[pos] < arg_cards[pos]) break;
+                coords[pos] = 0;
+            }
+        }
+        PredId id = static_cast<PredId>(prob_.preds.size());
+        prob_.preds.push_back(std::move(info));
+        prob_.pred_map[fn] = id;
+        return id;
+    }
+
+    FunId make_skolem_fun(const std::vector<SortId>& arg_sorts, SortId ret_sort, bool is_ground_cse = false) {
         FunId id = static_cast<FunId>(prob_.funs.size());
         FmbFunInfo info;
         info.orig_sym = nullptr;
@@ -315,6 +914,7 @@ private:
         info.arg_sorts = arg_sorts;
         info.ret_sort = ret_sort;
         info.is_skolem = true;
+        info.is_ground_cse = is_ground_cse;
         prob_.funs.push_back(std::move(info));
         return id;
     }
@@ -342,6 +942,358 @@ private:
         info.is_aux = true;
         prob_.preds.push_back(std::move(info));
         return id;
+    }
+
+    Term* desugar_enum_dt(Term* t, std::unordered_map<Term*, Term*>& memo) {
+        t = unwrap_annot(t);
+        if (!t) return nullptr;
+        if (auto it = memo.find(t); it != memo.end()) return it->second;
+        Term* res = nullptr;
+        switch (t->kind()) {
+            case TermKind::Constant:
+            case TermKind::Variable:
+                res = t;
+                break;
+            case TermKind::Quantified: {
+                auto* q = t->as_quant();
+                Term* sub = desugar_enum_dt(q->subformula(), memo);
+                if (!sub) return nullptr;
+                res = (sub == q->subformula())
+                          ? t
+                          : static_cast<Term*>(th_.quantified_formula(q->quantifier(), q->variables(), sub));
+                break;
+            }
+            case TermKind::Application: {
+                auto* app = t->as_app();
+                FunctionSymbol* fn = app->function();
+                std::vector<Term*> nparams;
+                nparams.reserve(app->num_params());
+                bool changed = false;
+                for (Term* p : app->parameters()) {
+                    Term* np = desugar_enum_dt(p, memo);
+                    if (!np) return nullptr;
+                    if (np != p) changed = true;
+                    nparams.push_back(np);
+                }
+                if (fn->is_tester() && nparams.size() == 1 && fn->indices().size() == 1 &&
+                    is_enum_dt_sort(nparams[0]->sort())) {
+                    Sort* ds = nparams[0]->sort()->real_sort();
+                    SortSymbol* ss = ds->symbol();
+                    const auto& ctors = ss->dt_constructors();
+                    Term* ctor_t = nullptr;
+                    for (size_t ci = 0; ci < ctors.size(); ++ci) {
+                        if (ctors[ci].name == fn->indices()[0]) {
+                            ctor_t = th_.term(th_.instantiate_dt_constructor(ss, ci, ds->args()));
+                            break;
+                        }
+                    }
+                    if (!ctor_t) return nullptr;
+                    res = th_.mk_eq(nparams[0], ctor_t);
+                } else {
+                    res = changed ? static_cast<Term*>(th_.term(fn, nparams)) : t;
+                }
+                break;
+            }
+            case TermKind::Match: {
+                auto* mt = t->as_match();
+                Term* scrut = desugar_enum_dt(mt->data_term(), memo);
+                if (!scrut || !is_enum_dt_sort(scrut->sort())) return nullptr;
+                Sort* ds = scrut->sort()->real_sort();
+                SortSymbol* ss = ds->symbol();
+                const auto& ctors = ss->dt_constructors();
+                const uint32_t nc = static_cast<uint32_t>(ctors.size());
+                uint32_t seen_mask = 0u;
+                std::vector<std::pair<Term*, Term*>> eff_cases;
+                for (const auto& mc : mt->cases()) {
+                    if (!mc.constructor) {
+                        if (mc.vars.size() > 1) return nullptr;
+                        Term* body = desugar_enum_dt(mc.body, memo);
+                        if (!body) return nullptr;
+                        if (!mc.vars.empty()) {
+                            std::unordered_map<TermVariable*, Term*> sm{{mc.vars[0], scrut}};
+                            body = substitute_term(th_, body, sm);
+                        }
+                        eff_cases.emplace_back(nullptr, body);
+                        break;
+                    }
+                    if (!mc.vars.empty()) return nullptr;
+                    size_t ci_found = ctors.size();
+                    for (size_t ci = 0; ci < ctors.size(); ++ci) {
+                        if (ctors[ci].name == mc.constructor->name()) {
+                            ci_found = ci;
+                            break;
+                        }
+                    }
+                    if (ci_found == ctors.size()) return nullptr;
+                    const uint32_t bit = 1u << static_cast<uint32_t>(ci_found);
+                    if (seen_mask & bit) continue;
+                    seen_mask |= bit;
+                    Term* body = desugar_enum_dt(mc.body, memo);
+                    if (!body) return nullptr;
+                    Term* ct = th_.term(th_.instantiate_dt_constructor(ss, ci_found, ds->args()));
+                    eff_cases.emplace_back(ct, body);
+                }
+                if (eff_cases.empty()) return nullptr;
+                const uint32_t full_mask = (nc == 32u) ? 0xFFFFFFFFu : ((1u << nc) - 1u);
+                if (eff_cases.back().first != nullptr && seen_mask != full_mask) {
+                    return nullptr; // Non-exhaustive match -> reject soundly
+                }
+                res = eff_cases.back().second;
+                for (size_t i = eff_cases.size() - 1; i > 0; --i) {
+                    res = th_.mk_ite(th_.mk_eq(scrut, eff_cases[i - 1].first),
+                                     eff_cases[i - 1].second,
+                                     res);
+                }
+                break;
+            }
+            default:
+                return nullptr;
+        }
+        memo[t] = res;
+        return res;
+    }
+
+    static bool is_zero_ary_const_term(const Term* t, bool& out_is_pinned, uint32_t& out_pin_val) noexcept {
+        out_is_pinned = false;
+        out_pin_val = 0;
+        if (!t || t->sort()->real_sort()->is_bool_sort()) return false;
+        if (t->is_constant() && t->as_const()->is_bitvec() && is_small_bv_sort(t->sort())) {
+            const uint32_t w = t->sort()->real_sort()->bitvec_width();
+            out_is_pinned = true;
+            out_pin_val = static_cast<uint32_t>(t->as_const()->as_bigint().to_u64()) & ((1u << w) - 1u);
+            return true;
+        }
+        if (t->is_application()) {
+            const auto* app = t->as_app();
+            if (app->num_params() != 0) return false;
+            const FunctionSymbol* fn = app->function();
+            if (fn->is_constructor() && is_enum_dt_sort(app->sort())) {
+                const auto& ctors = app->sort()->real_sort()->symbol()->dt_constructors();
+                for (size_t ci = 0; ci < ctors.size(); ++ci) {
+                    if (ctors[ci].name == fn->name()) {
+                        out_is_pinned = true;
+                        out_pin_val = static_cast<uint32_t>(ci);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (!fn->is_intern() && !fn->is_selector() && !fn->is_tester() && !fn->is_model_value()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    FunId get_or_add_const_term_fun(Term* t) {
+        if (t->is_constant() && t->as_const()->is_bitvec()) {
+            SortId sid = get_or_add_sort(t->sort(), true);
+            const uint32_t w = prob_.sorts[sid].bv_width;
+            const uint32_t val = static_cast<uint32_t>(t->as_const()->as_bigint().to_u64()) & ((1u << w) - 1u);
+            return get_or_add_bv_const(sid, val);
+        }
+        return get_or_add_fun(t->as_app()->function());
+    }
+
+    Term* rewrite_and_simplify_term(Term* t,
+                                    const std::unordered_map<Term*, Term*>& const_repl,
+                                    std::unordered_map<Term*, Term*>& memo) {
+        t = unwrap_annot(t);
+        if (!t) return t;
+        if (auto rit = const_repl.find(t); rit != const_repl.end()) return rit->second;
+        if (auto mit = memo.find(t); mit != memo.end()) return mit->second;
+
+        Term* res = t;
+        if (t->is_quantified()) {
+            auto* q = t->as_quant();
+            Term* nsub = rewrite_and_simplify_term(q->subformula(), const_repl, memo);
+            if (nsub == th_.true_term() || nsub == th_.false_term()) {
+                res = nsub;
+            } else if (nsub != q->subformula()) {
+                res = th_.quantified_formula(q->quantifier(), q->variables(), nsub);
+            }
+        } else if (t->is_application()) {
+            auto* app = t->as_app();
+            FunctionSymbol* fn = app->function();
+            std::vector<Term*> np;
+            np.reserve(app->num_params());
+            bool changed = false;
+            for (Term* p : app->parameters()) {
+                Term* q = rewrite_and_simplify_term(p, const_repl, memo);
+                if (q != p) changed = true;
+                np.push_back(q);
+            }
+            const std::string_view nm = fn->name();
+            if (fn->is_intern()) {
+                if (nm == smtlib::NOT && np.size() == 1) {
+                    if (np[0] == th_.true_term()) res = th_.false_term();
+                    else if (np[0] == th_.false_term()) res = th_.true_term();
+                    else res = changed ? th_.mk_not(np[0]) : t;
+                } else if (nm == smtlib::EQUALS && np.size() == 2) {
+                    if (np[0] == np[1]) {
+                        res = th_.true_term();
+                    } else if (np[0] == th_.true_term()) {
+                        res = np[1];
+                    } else if (np[1] == th_.true_term()) {
+                        res = np[0];
+                    } else if (np[0] == th_.false_term()) {
+                        res = th_.mk_not(np[1]);
+                    } else if (np[1] == th_.false_term()) {
+                        res = th_.mk_not(np[0]);
+                    } else {
+                        bool p0 = false, p1 = false;
+                        uint32_t v0 = 0, v1 = 0;
+                        if (is_zero_ary_const_term(np[0], p0, v0) &&
+                            is_zero_ary_const_term(np[1], p1, v1) && p0 && p1) {
+                            res = (v0 == v1) ? static_cast<Term*>(th_.true_term())
+                                             : static_cast<Term*>(th_.false_term());
+                        } else {
+                            res = changed ? th_.mk_eq(np[0], np[1]) : t;
+                        }
+                    }
+                } else if (nm == smtlib::IMPLIES && np.size() == 2) {
+                    if (np[0] == th_.false_term() || np[1] == th_.true_term()) res = th_.true_term();
+                    else if (np[0] == th_.true_term()) res = np[1];
+                    else if (np[1] == th_.false_term()) res = th_.mk_not(np[0]);
+                    else res = changed ? th_.mk_implies(np[0], np[1]) : t;
+                } else if (nm == smtlib::AND) {
+                    std::vector<Term*> kept;
+                    bool has_false = false;
+                    for (Term* p : np) {
+                        if (p == th_.false_term()) { has_false = true; break; }
+                        if (p != th_.true_term()) kept.push_back(p);
+                    }
+                    if (has_false) res = th_.false_term();
+                    else if (kept.empty()) res = th_.true_term();
+                    else if (kept.size() == 1) res = kept[0];
+                    else if (changed || kept.size() != np.size()) res = th_.mk_and(kept);
+                } else if (nm == smtlib::OR) {
+                    std::vector<Term*> kept;
+                    bool has_true = false;
+                    for (Term* p : np) {
+                        if (p == th_.true_term()) { has_true = true; break; }
+                        if (p != th_.false_term()) kept.push_back(p);
+                    }
+                    if (has_true) res = th_.true_term();
+                    else if (kept.empty()) res = th_.false_term();
+                    else if (kept.size() == 1) res = kept[0];
+                    else if (changed || kept.size() != np.size()) res = th_.mk_or(kept);
+                } else if (nm == smtlib::ITE && np.size() == 3) {
+                    if (np[0] == th_.true_term()) res = np[1];
+                    else if (np[0] == th_.false_term()) res = np[2];
+                    else if (np[1] == np[2]) res = np[1];
+                    else res = changed ? th_.mk_ite(np[0], np[1], np[2]) : t;
+                } else if (changed) {
+                    res = th_.term(fn, np);
+                }
+            } else if (changed) {
+                res = th_.term(fn, np);
+            }
+        }
+        memo[t] = res;
+        return res;
+    }
+
+    void propagate_top_const_eqs(std::vector<Term*>& clean) {
+        // Flatten top-level conjunctions first.
+        std::vector<Term*> flat;
+        std::vector<Term*> stk;
+        for (size_t i = clean.size(); i > 0; --i) stk.push_back(clean[i - 1]);
+        while (!stk.empty()) {
+            Term* t = unwrap_annot(stk.back());
+            stk.pop_back();
+            if (t->is_application() && t->as_app()->function()->is_intern() &&
+                t->as_app()->function()->name() == smtlib::AND) {
+                const auto params = t->as_app()->parameters();
+                for (size_t i = params.size(); i > 0; --i) stk.push_back(params[i - 1]);
+            } else {
+                flat.push_back(t);
+            }
+        }
+
+        std::unordered_map<Term*, Term*> uf;
+        auto find_rep = [&](Term* x) {
+            Term* r = x;
+            while (true) {
+                auto it = uf.find(r);
+                if (it == uf.end() || it->second == r) break;
+                r = it->second;
+            }
+            Term* cur = x;
+            while (cur != r) {
+                Term* nxt = uf[cur];
+                uf[cur] = r;
+                cur = nxt;
+            }
+            return r;
+        };
+
+        for (Term* t : flat) {
+            if (!t->is_application()) continue;
+            auto* app = t->as_app();
+            if (!app->function()->is_intern() || app->function()->name() != smtlib::EQUALS ||
+                app->num_params() != 2) {
+                continue;
+            }
+            Term* a = unwrap_annot(app->parameters()[0]);
+            Term* b = unwrap_annot(app->parameters()[1]);
+            if (a == b) continue;
+            bool pa = false, pb = false;
+            uint32_t va = 0, vb = 0;
+            if (!is_zero_ary_const_term(a, pa, va) || !is_zero_ary_const_term(b, pb, vb)) continue;
+            if (!uf.count(a)) uf[a] = a;
+            if (!uf.count(b)) uf[b] = b;
+            Term* ra = find_rep(a);
+            Term* rb = find_rep(b);
+            if (ra == rb) continue;
+            bool pra = false, prb = false;
+            uint32_t vra = 0, vrb = 0;
+            is_zero_ary_const_term(ra, pra, vra);
+            is_zero_ary_const_term(rb, prb, vrb);
+            if (pra && prb) {
+                if (vra != vrb) {
+                    prob_.trivially_unsat = true;
+                    return;
+                }
+                continue;
+            }
+            if (pra) uf[rb] = ra;
+            else if (prb) uf[ra] = rb;
+            else if (ra->id() < rb->id()) uf[rb] = ra;
+            else uf[ra] = rb;
+        }
+
+        std::unordered_map<Term*, Term*> const_repl;
+        for (const auto& [k, _] : uf) {
+            Term* r = find_rep(k);
+            if (r == k) continue;
+            bool pk = false;
+            uint32_t vk = 0;
+            is_zero_ary_const_term(k, pk, vk);
+            if (pk) continue;
+            FunId cf = get_or_add_const_term_fun(k);
+            FunId rf = get_or_add_const_term_fun(r);
+            if (cf == kInvalidFun || rf == kInvalidFun || cf == rf) continue;
+            prob_.funs[cf].is_eliminated = true;
+            prob_.elim_fun_defs.push_back(FmbElimFunDef{cf, FmbElimFunExpr{false, rf, {}}});
+            const_repl[k] = r;
+        }
+        if (const_repl.empty()) return;
+
+        std::vector<Term*> next_clean;
+        next_clean.reserve(flat.size());
+        std::unordered_map<Term*, Term*> memo;
+        for (Term* t : flat) {
+            Term* nt = rewrite_and_simplify_term(t, const_repl, memo);
+            if (nt == th_.false_term()) {
+                prob_.trivially_unsat = true;
+                return;
+            }
+            if (nt != th_.true_term()) {
+                next_clean.push_back(nt);
+            }
+        }
+        clean = std::move(next_clean);
     }
 
     // Collect minimal subset of `univ_vars` that `root` actually depends on under `env`.
@@ -382,6 +1334,10 @@ private:
                     break;
                 case TermKind::Quantified:
                     stk.push_back(t->as_quant()->subformula());
+                    break;
+                case TermKind::Match:
+                    stk.push_back(t->as_match()->data_term());
+                    for (const auto& mc : t->as_match()->cases()) stk.push_back(mc.body);
                     break;
                 default:
                     break;
@@ -430,10 +1386,11 @@ private:
             if (!t || !vis.insert(t).second) continue;
             if (!is_fmb_sort_supported(t->sort())) return false;
             switch (t->kind()) {
-                case TermKind::Constant:
                 case TermKind::Lambda:
-                case TermKind::Match:
                     return false;
+                case TermKind::Constant:
+                    if (!t->as_const()->is_bitvec() || !is_small_bv_sort(t->sort())) return false;
+                    break;
                 case TermKind::Variable:
                     break;
                 case TermKind::Annotated:
@@ -451,16 +1408,42 @@ private:
                     stk.push_back(q->subformula());
                     break;
                 }
+                case TermKind::Match: {
+                    const auto* mt = t->as_match();
+                    if (!is_enum_dt_sort(mt->data_term()->sort())) return false;
+                    stk.push_back(mt->data_term());
+                    for (const auto& mc : mt->cases()) {
+                        if (mc.constructor) {
+                            if (!mc.vars.empty()) return false;
+                        } else {
+                            if (mc.vars.size() > 1) return false;
+                        }
+                        if (!mc.body || !is_fmb_sort_supported(mc.body->sort())) return false;
+                        stk.push_back(mc.body);
+                    }
+                    break;
+                }
                 case TermKind::Application: {
                     const auto* app = t->as_app();
                     const FunctionSymbol* fn = app->function();
                     const std::string_view nm = fn->name();
-                    if (fn->is_intern()) {
+                    if (fn->is_selector()) return false;
+                    if (fn->is_constructor()) {
+                        if (app->num_params() != 0 || !is_enum_dt_sort(app->sort())) return false;
+                    } else if (fn->is_tester()) {
+                        if (app->num_params() != 1 || fn->indices().size() != 1 ||
+                            !is_enum_dt_sort(app->parameters()[0]->sort())) {
+                            return false;
+                        }
+                    } else if (fn->is_intern()) {
                         if (nm == "true" || nm == "false" || nm == smtlib::NOT ||
                             nm == smtlib::AND || nm == smtlib::OR || nm == smtlib::IMPLIES ||
                             nm == smtlib::XOR || nm == smtlib::EQUALS || nm == smtlib::DISTINCT ||
                             nm == smtlib::ITE) {
                             // Supported (including term-level ITE!)
+                        } else if (is_supported_small_bv_fun(fn, app->num_params()) ||
+                                   is_supported_small_bv_pred(fn, app->num_params())) {
+                            // Supported exact small-width BV operation!
                         } else {
                             return false;
                         }
@@ -527,6 +1510,15 @@ private:
             return true;
         }
 
+        if (t->is_constant() && t->as_const()->is_bitvec() && is_small_bv_sort(t->sort())) {
+            SortId sid = get_or_add_sort(t->sort(), true);
+            const uint32_t w = prob_.sorts[sid].bv_width;
+            const uint32_t val = static_cast<uint32_t>(t->as_const()->as_bigint().to_u64()) & ((1u << w) - 1u);
+            FunId fid = get_or_add_bv_const(sid, val);
+            out = RawTerm{false, 0, fid, sid, {}};
+            return true;
+        }
+
         if (t->is_variable()) {
             auto it = env.find(t->as_var());
             if (it == env.end()) return false;
@@ -573,6 +1565,36 @@ private:
                 if (!clausify_guarded(eq_else, app->parameters()[0], true, univ_vars, univ_sorts, env, 0))
                     return false;
                 out = std::move(ite_term);
+                return true;
+            }
+            if (fn->is_constructor() && app->num_params() == 0 && is_enum_dt_sort(app->sort())) {
+                SortId sid = get_or_add_sort(app->sort(), true);
+                FunId fid = get_or_add_enum_ctor_fun(app->sort(), fn->name());
+                if (fid == kInvalidFun) return false;
+                out = RawTerm{false, 0, fid, sid, {}};
+                return true;
+            }
+            if (fn->is_intern() && is_supported_small_bv_fun(fn, app->num_params())) {
+                // Left-fold variadic (> 2 arg) associative BV ops so every BV table has <= 256 entries.
+                if (app->num_params() > 2) {
+                    Term* cur = app->parameters()[0];
+                    for (size_t i = 1; i < app->num_params(); ++i) {
+                        cur = th_.term(fn->name(), std::array<Term*, 2>{cur, app->parameters()[i]});
+                    }
+                    return translate_term(cur, univ_vars, univ_sorts, env, out);
+                }
+                FunId fid = get_or_add_bv_fun(fn);
+                if (fid == kInvalidFun) return false;
+                out.is_var = false;
+                out.fun_id = fid;
+                out.sort = get_or_add_sort(app->sort(), true);
+                out.args.clear();
+                out.args.reserve(app->num_params());
+                for (Term* p : app->parameters()) {
+                    RawTerm arg;
+                    if (!translate_term(p, univ_vars, univ_sorts, env, arg)) return false;
+                    out.args.push_back(std::move(arg));
+                }
                 return true;
             }
             if (fn->is_intern()) return false;
@@ -1066,7 +2088,8 @@ private:
         }
         if (f->is_application()) {
             auto* app = f->as_app();
-            const std::string_view nm = app->function()->name();
+            FunctionSymbol* fn = app->function();
+            const std::string_view nm = fn->name();
             if (nm == smtlib::NOT && app->num_params() == 1) {
                 return collect_disj(app->parameters()[0], !pol, cl, univ_vars, univ_sorts, env, taut);
             }
@@ -1180,11 +2203,27 @@ private:
             if (nm == smtlib::AND || nm == smtlib::OR || nm == smtlib::IMPLIES) {
                 return introduce_tseitin_lit(f, pol, cl, univ_vars, univ_sorts, env);
             }
-            if (!app->function()->is_intern()) {
+            if (fn->is_intern() && is_supported_small_bv_pred(fn, app->num_params())) {
+                PredId pid = get_or_add_bv_pred(fn);
+                if (pid == 0xFFFFFFFFu) return false;
                 RawLit lit;
                 lit.kind = RawLit::Kind::Pred;
                 lit.positive = pol;
-                lit.pred_id = get_or_add_pred(app->function());
+                lit.pred_id = pid;
+                lit.args.reserve(app->num_params());
+                for (Term* p : app->parameters()) {
+                    RawTerm arg;
+                    if (!translate_term(p, univ_vars, univ_sorts, env, arg)) return false;
+                    lit.args.push_back(std::move(arg));
+                }
+                cl.lits.push_back(std::move(lit));
+                return true;
+            }
+            if (!fn->is_intern()) {
+                RawLit lit;
+                lit.kind = RawLit::Kind::Pred;
+                lit.positive = pol;
+                lit.pred_id = get_or_add_pred(fn);
                 lit.args.reserve(app->num_params());
                 for (Term* p : app->parameters()) {
                     RawTerm arg;
@@ -1222,8 +2261,8 @@ private:
         auto prefer_a = [&](FunId a, FunId b) {
             const auto& fa = prob_.funs[a];
             const auto& fb = prob_.funs[b];
-            if (fa.pinned_bool_val >= 0 && fb.pinned_bool_val < 0) return true;
-            if (fb.pinned_bool_val >= 0 && fa.pinned_bool_val < 0) return false;
+            if (fa.pinned_val >= 0 && fb.pinned_val < 0) return true;
+            if (fb.pinned_val >= 0 && fa.pinned_val < 0) return false;
             if (fa.is_skolem != fb.is_skolem) return !fa.is_skolem && fb.is_skolem;
             return a < b;
         };
@@ -1247,8 +2286,8 @@ private:
             FunId ra = find_rep(a);
             FunId rb = find_rep(b);
             if (ra != rb) {
-                if (prob_.funs[ra].pinned_bool_val >= 0 && prob_.funs[rb].pinned_bool_val >= 0 &&
-                    prob_.funs[ra].pinned_bool_val != prob_.funs[rb].pinned_bool_val) {
+                if (prob_.funs[ra].pinned_val >= 0 && prob_.funs[rb].pinned_val >= 0 &&
+                    prob_.funs[ra].pinned_val != prob_.funs[rb].pinned_val) {
                     prob_.trivially_unsat = true;
                     return;
                 }
@@ -1288,6 +2327,162 @@ private:
         }
     }
 
+    // Sound non-recursive function definition elimination before flattening:
+    // Eliminates directly defined `f(v_1, ..., v_k) = body(v_1, ..., v_k)` (k >= 1) by substituting
+    // `f` across all other clauses and recording `FmbElimFunDef` for exact model reconstruction.
+    void eliminate_function_definitions() {
+        constexpr uint32_t kMaxElims = 64u;
+        uint32_t elims_done = 0u;
+        bool progress = true;
+
+        auto has_non_theory_skolem = [&](auto& self, const RawTerm& rt) -> bool {
+            if (rt.is_var) return false;
+            const auto& fi = prob_.funs[rt.fun_id];
+            if (fi.is_skolem && !fi.is_theory_const && !fi.is_theory_op) return true;
+            for (const RawTerm& a : rt.args) {
+                if (self(self, a)) return true;
+            }
+            return false;
+        };
+
+        auto count_var_occ = [&](auto& self, const RawTerm& rt,
+                                 std::unordered_map<VarId, uint32_t>& occ,
+                                 const std::unordered_map<VarId, size_t>& allowed) -> bool {
+            if (rt.is_var) {
+                if (!allowed.count(rt.var_id)) return false;
+                ++occ[rt.var_id];
+                return true;
+            }
+            for (const RawTerm& a : rt.args) {
+                if (!self(self, a, occ, allowed)) return false;
+            }
+            return true;
+        };
+
+        auto count_fun_stats = [&](auto& self, const RawTerm& rt, FunId f,
+                                   uint32_t depth, uint32_t& total_occ, uint32_t& max_nest) -> void {
+            if (rt.is_var) return;
+            uint32_t next_depth = depth;
+            if (rt.fun_id == f) {
+                ++total_occ;
+                ++next_depth;
+                if (next_depth > max_nest) max_nest = next_depth;
+            }
+            for (const RawTerm& a : rt.args) {
+                self(self, a, f, next_depth, total_occ, max_nest);
+            }
+        };
+
+        while (progress && elims_done < kMaxElims) {
+            progress = false;
+            for (size_t ci = 0; ci < raw_clauses_.size(); ++ci) {
+                const RawClause& rc = raw_clauses_[ci];
+                if (rc.lits.size() != 1 || rc.lits[0].kind != RawLit::Kind::Eq || !rc.lits[0].positive) {
+                    continue;
+                }
+                const RawTerm* sides[2] = {&rc.lits[0].lhs, &rc.lits[0].rhs};
+                bool did_elim = false;
+                for (int dir = 0; dir < 2; ++dir) {
+                    const RawTerm& dlhs = *sides[dir];
+                    const RawTerm& body = *sides[1 - dir];
+                    if (dlhs.is_var || dlhs.args.empty()) continue;
+                    const FunId f = dlhs.fun_id;
+                    const FmbFunInfo& finfo = prob_.funs[f];
+                    if (finfo.is_eliminated || finfo.is_theory_const || finfo.is_theory_op ||
+                        finfo.pinned_val >= 0) {
+                        continue;
+                    }
+                    // All arguments of `f(...)` must be distinct variables.
+                    std::unordered_map<VarId, size_t> var_to_param;
+                    bool all_distinct_vars = true;
+                    for (size_t ai = 0; ai < dlhs.args.size(); ++ai) {
+                        if (!dlhs.args[ai].is_var) { all_distinct_vars = false; break; }
+                        if (!var_to_param.emplace(dlhs.args[ai].var_id, ai).second) {
+                            all_distinct_vars = false;
+                            break;
+                        }
+                    }
+                    if (!all_distinct_vars) continue;
+                    // Non-recursive: `f` must not appear in `body`.
+                    if (raw_term_occurs_fun(body, f)) continue;
+                    // User function defs must not depend on non-theory Skolems (for clean total model export).
+                    if (!finfo.is_skolem && has_non_theory_skolem(has_non_theory_skolem, body)) continue;
+                    // Every variable in `body` must be one of `f`'s formal parameters.
+                    std::unordered_map<VarId, uint32_t> param_occ;
+                    if (!count_var_occ(count_var_occ, body, param_occ, var_to_param)) continue;
+                    const uint32_t bsz = raw_term_size(body);
+                    if (bsz > 8u) continue;
+                    uint32_t max_p_occ = 0u;
+                    for (const auto& [_, c] : param_occ) max_p_occ = std::max(max_p_occ, c);
+
+                    // Bound expansion size across remaining clauses.
+                    uint32_t total_occ = 0u, max_nest = 0u;
+                    for (size_t oj = 0; oj < raw_clauses_.size(); ++oj) {
+                        if (oj == ci) continue;
+                        for (const RawLit& ol : raw_clauses_[oj].lits) {
+                            if (ol.kind == RawLit::Kind::Eq) {
+                                count_fun_stats(count_fun_stats, ol.lhs, f, 0u, total_occ, max_nest);
+                                count_fun_stats(count_fun_stats, ol.rhs, f, 0u, total_occ, max_nest);
+                            } else {
+                                for (const RawTerm& a : ol.args) {
+                                    count_fun_stats(count_fun_stats, a, f, 0u, total_occ, max_nest);
+                                }
+                            }
+                        }
+                    }
+                    if (max_p_occ > 1u && (bsz > 4u || total_occ > 16u || max_nest > 1u)) continue;
+                    if (bsz > 4u && total_occ > 48u) continue;
+
+                    // Record elimination & substitute across all other clauses!
+                    RawTerm body_copy = body;
+                    prob_.funs[f].is_eliminated = true;
+                    if (!finfo.is_skolem) {
+                        prob_.elim_fun_defs.push_back(FmbElimFunDef{f, build_elim_expr(body_copy, var_to_param)});
+                    }
+                    raw_clauses_.erase(raw_clauses_.begin() + static_cast<std::ptrdiff_t>(ci));
+
+                    std::vector<RawClause> cleaned;
+                    cleaned.reserve(raw_clauses_.size());
+                    for (RawClause& oc : raw_clauses_) {
+                        bool cl_changed = false;
+                        for (RawLit& ol : oc.lits) {
+                            if (ol.kind == RawLit::Kind::Eq) {
+                                if (raw_term_rewrite_fun(ol.lhs, f, body_copy, var_to_param)) cl_changed = true;
+                                if (raw_term_rewrite_fun(ol.rhs, f, body_copy, var_to_param)) cl_changed = true;
+                            } else {
+                                for (RawTerm& a : ol.args) {
+                                    if (raw_term_rewrite_fun(a, f, body_copy, var_to_param)) cl_changed = true;
+                                }
+                            }
+                        }
+                        if (cl_changed) {
+                            apply_der_raw_clause(oc);
+                            bool taut = false;
+                            for (const RawLit& ol : oc.lits) {
+                                if (ol.kind == RawLit::Kind::Eq && ol.positive && raw_term_eq(ol.lhs, ol.rhs)) {
+                                    taut = true;
+                                    break;
+                                }
+                            }
+                            if (taut) continue;
+                            if (oc.lits.empty()) {
+                                prob_.trivially_unsat = true;
+                                return;
+                            }
+                        }
+                        cleaned.push_back(std::move(oc));
+                    }
+                    raw_clauses_ = std::move(cleaned);
+                    ++elims_done;
+                    did_elim = true;
+                    progress = true;
+                    break;
+                }
+                if (did_elim) break;
+            }
+        }
+    }
+
     struct GroundCseKey {
         FunId fun_id = 0;
         std::vector<FunId> args;
@@ -1312,6 +2507,26 @@ private:
             for (RawTerm& a : t.args) {
                 self(self, a, false);
             }
+            // Constant-fold ground small-BV theory ops directly into pinned BV constants!
+            if (prob_.funs[t.fun_id].is_theory_op && !prob_.funs[t.fun_id].pinned_table.empty()) {
+                bool all_pinned = true;
+                uint64_t in_idx = 0;
+                for (size_t i = 0; i < t.args.size(); ++i) {
+                    const RawTerm& a = t.args[i];
+                    if (a.is_var || !a.args.empty() || prob_.funs[a.fun_id].pinned_val < 0) {
+                        all_pinned = false;
+                        break;
+                    }
+                    const uint32_t card = prob_.sorts[prob_.funs[t.fun_id].arg_sorts[i]].fixed_card;
+                    in_idx = in_idx * card + static_cast<uint32_t>(prob_.funs[a.fun_id].pinned_val);
+                }
+                if (all_pinned && in_idx < prob_.funs[t.fun_id].pinned_table.size()) {
+                    const uint32_t rv = prob_.funs[t.fun_id].pinned_table[static_cast<size_t>(in_idx)];
+                    const FunId bv_c = get_or_add_bv_const(t.sort, rv);
+                    t = RawTerm{false, 0, bv_c, t.sort, {}};
+                    return;
+                }
+            }
             if (keep_top) return;
             // Check if every child is now a 0-ary constant (i.e. `t` is ground!)
             std::vector<FunId> cargs;
@@ -1326,7 +2541,7 @@ private:
             if (it != cse_map.end()) {
                 gid = it->second;
             } else {
-                gid = make_skolem_fun({}, t.sort);
+                gid = make_skolem_fun({}, t.sort, /*is_ground_cse=*/true);
                 cse_map.emplace(std::move(key), gid);
                 RawClause def_cl;
                 RawLit eq;
@@ -1499,8 +2714,6 @@ private:
             if (best_idx >= 0) {
                 in_a[best_idx] = 1;
             } else {
-                // Variable-elimination split: choose variable `v` whose incident literal set A
-                // is a proper subset of `cur.lits` and minimizes `|vars(A)|` (with `|shared| <= 5`).
                 int best_var = -1;
                 size_t best_shared_cnt = nv + 1;
                 size_t best_a_vars = nv + 1;
@@ -1534,7 +2747,6 @@ private:
                         }
                     }
                 } else {
-                    // Fallback: cannot split with <= 5 shared vars -> keep clause as-is.
                     prob_.clauses.push_back(std::move(cur));
                     continue;
                 }
@@ -1594,6 +2806,26 @@ private:
 
         for (const RawLit& rl : rc.lits) {
             if (rl.kind == RawLit::Kind::Pred) {
+                // Constant-fold ground small-BV predicates when all args are pinned constants!
+                if (prob_.preds[rl.pred_id].is_theory_op && !prob_.preds[rl.pred_id].pinned_table.empty()) {
+                    bool all_pinned = true;
+                    uint64_t in_idx = 0;
+                    for (size_t i = 0; i < rl.args.size(); ++i) {
+                        const RawTerm& a = rl.args[i];
+                        if (a.is_var || !a.args.empty() || prob_.funs[a.fun_id].pinned_val < 0) {
+                            all_pinned = false;
+                            break;
+                        }
+                        const uint32_t card = prob_.sorts[prob_.preds[rl.pred_id].arg_sorts[i]].fixed_card;
+                        in_idx = in_idx * card + static_cast<uint32_t>(prob_.funs[a.fun_id].pinned_val);
+                    }
+                    if (all_pinned && in_idx < prob_.preds[rl.pred_id].pinned_table.size()) {
+                        const bool pv = (prob_.preds[rl.pred_id].pinned_table[static_cast<size_t>(in_idx)] != 0);
+                        const bool lit_val = rl.positive ? pv : !pv;
+                        if (lit_val) return; // Tautology!
+                        continue;            // False literal!
+                    }
+                }
                 FmbFlatLit fl;
                 fl.kind = FmbFlatLit::Kind::Pred;
                 fl.positive = rl.positive;
@@ -1604,11 +2836,20 @@ private:
                 }
                 fc.lits.push_back(std::move(fl));
             } else {
+                if (raw_term_eq(rl.lhs, rl.rhs)) {
+                    if (rl.positive) return; // Tautology
+                    continue;                // False literal
+                }
+                // Evaluate direct equalities between two pinned 0-ary theory constants statically.
+                if (!rl.lhs.is_var && rl.lhs.args.empty() && !rl.rhs.is_var && rl.rhs.args.empty() &&
+                    prob_.funs[rl.lhs.fun_id].pinned_val >= 0 &&
+                    prob_.funs[rl.rhs.fun_id].pinned_val >= 0) {
+                    const bool eq = (prob_.funs[rl.lhs.fun_id].pinned_val == prob_.funs[rl.rhs.fun_id].pinned_val);
+                    const bool lit_val = rl.positive ? eq : !eq;
+                    if (lit_val) return;
+                    continue;
+                }
                 if (rl.lhs.is_var && rl.rhs.is_var) {
-                    if (rl.lhs.var_id == rl.rhs.var_id) {
-                        if (rl.positive) return;
-                        continue;
-                    }
                     FmbFlatLit fl;
                     fl.kind = FmbFlatLit::Kind::EqVar;
                     fl.positive = rl.positive;
@@ -1639,14 +2880,21 @@ private:
                     }
                     fc.lits.push_back(std::move(fl));
                 } else {
-                    VarId rhs_v = flatten_subterm(rl.rhs, fc, memo);
+                    // Place pinned 0-ary constant on the RHS so it flattens to `c_pin() != v`
+                    // (narrowing `v` to a single value during grounding!).
+                    const RawTerm* lhs_p = &rl.lhs;
+                    const RawTerm* rhs_p = &rl.rhs;
+                    const bool lhs_pin = lhs_p->args.empty() && prob_.funs[lhs_p->fun_id].pinned_val >= 0;
+                    const bool rhs_pin = rhs_p->args.empty() && prob_.funs[rhs_p->fun_id].pinned_val >= 0;
+                    if (lhs_pin && !rhs_pin) std::swap(lhs_p, rhs_p);
+                    VarId rhs_v = flatten_subterm(*rhs_p, fc, memo);
                     FmbFlatLit fl;
                     fl.kind = FmbFlatLit::Kind::EqFun;
                     fl.positive = rl.positive;
-                    fl.sym = rl.lhs.fun_id;
+                    fl.sym = lhs_p->fun_id;
                     fl.lhs = rhs_v;
-                    fl.args.reserve(rl.lhs.args.size());
-                    for (const RawTerm& a : rl.lhs.args) {
+                    fl.args.reserve(lhs_p->args.size());
+                    for (const RawTerm& a : lhs_p->args) {
                         fl.args.push_back(flatten_subterm(a, fc, memo));
                     }
                     fc.lits.push_back(std::move(fl));

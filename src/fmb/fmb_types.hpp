@@ -5,6 +5,7 @@
 #include "logic/term.hpp"
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,15 @@ using VarId = uint32_t;
 
 constexpr SortId kInvalidSort = 0xFFFFFFFFu;
 constexpr FunId kInvalidFun = 0xFFFFFFFFu;
+constexpr uint32_t kMaxEnumDtConstructors = 16u;
+constexpr uint32_t kMaxSmallBvWidth = 4u;
+
+enum class FmbSortKind : uint8_t {
+    Uninterpreted = 0,
+    BoolProxy = 1,
+    EnumDt = 2,
+    BitVec = 3,
+};
 
 struct FmbConfig {
     uint32_t max_total_domain_sum = 64;     // Upper cap on sum of active domain sizes
@@ -32,6 +42,7 @@ struct FmbStats {
     uint32_t orig_sorts = 0;
     uint32_t inferred_sorts = 0;
     uint32_t monotonic_sorts = 0;
+    uint32_t eliminated_funs = 0;
     uint32_t tuples_tried = 0;
     uint32_t core_pruned_tuples = 0;
     uint64_t ground_clauses_emitted = 0;
@@ -40,20 +51,30 @@ struct FmbStats {
 };
 
 struct FmbSortInfo {
-    Sort* orig_sort = nullptr; // Original Helix uninterpreted/Bool/enum Sort
+    Sort* orig_sort = nullptr; // Original Helix uninterpreted/Bool/enum/small-BV Sort
     std::string name;
-    uint32_t fixed_card = 0;   // > 0 if fixed cardinality (e.g., 2 for Bool proxy)
+    FmbSortKind kind = FmbSortKind::Uninterpreted;
+    uint32_t fixed_card = 0;   // > 0 if fixed cardinality (Bool proxy: 2, Enum DT: nc, BV(w): 2^w)
+    uint32_t bv_width = 0;     // 1..4 for BitVec sorts
     bool is_bool_proxy = false;
     bool used_in_clauses = false;
+    // Pinned 0-ary constant FunIds per domain value (Enum DT constructors 0..nc-1, lazy BV consts 0..2^w-1).
+    std::vector<FunId> pinned_const_funs;
 };
 
 struct FmbFunInfo {
-    FunctionSymbol* orig_sym = nullptr; // nullptr for Skolem/Bool-proxy functions
+    FunctionSymbol* orig_sym = nullptr; // nullptr for Skolem/Bool-proxy/BV-const/CSE functions
     std::string name;
     std::vector<SortId> arg_sorts;
     SortId ret_sort = 0;
     bool is_skolem = false;
-    int8_t pinned_bool_val = -1; // 0 = false, 1 = true, -1 = normal
+    bool is_theory_const = false; // Bool proxy false/true, Enum DT ctor, or BitVec numeral
+    bool is_theory_op = false;    // Small-BV builtin operator (bvadd, bvnot, concat, ...)
+    bool is_ground_cse = false;   // 0-ary Skolem created by global ground subterm naming
+    bool is_eliminated = false;   // Eliminated by function definition elimination
+    int32_t pinned_val = -1;      // >= 0 for pinned 0-ary constants (0..15), -1 for normal
+    // Exact precomputed row-major output table for pinned constants (size 1) and theory ops (size <= 256).
+    std::vector<uint32_t> pinned_table;
 };
 
 struct FmbPredInfo {
@@ -61,6 +82,21 @@ struct FmbPredInfo {
     std::string name;
     std::vector<SortId> arg_sorts;
     bool is_aux = false;
+    bool is_theory_op = false;    // Small-BV builtin predicate (bvult, bvsle, overflow preds, ...)
+    // Exact precomputed row-major 0/1 table for theory predicates (size <= 256).
+    std::vector<uint8_t> pinned_table;
+};
+
+// Reconstructible RHS expression for an eliminated user function `f(p_0, ..., p_{k-1}) = rhs`.
+struct FmbElimFunExpr {
+    bool is_param = false;
+    uint32_t idx = 0; // parameter index (0..arity-1) if is_param, else FunId
+    std::vector<FmbElimFunExpr> args;
+};
+
+struct FmbElimFunDef {
+    FunId fun_id = kInvalidFun;
+    FmbElimFunExpr rhs;
 };
 
 // Flat FO literal (Vampire FMB/ClauseFlattening normal form):
@@ -118,8 +154,26 @@ struct FmbSignature {
     std::vector<std::vector<FunId>> sub_constants;
     // Number of leading constants in `sub_constants[sub]` forming a pairwise-distinct clique.
     std::vector<uint32_t> sub_clique_size;
-    // Optional unary endofunction `f: sub -> sub` for zero-constant symmetry breaking.
+    // Optional unary endofunction `f: sub -> sub` for symmetry breaking.
     std::vector<FunId> sub_unary_endo;
+    // Optional binary endofunction `g: sub x sub -> sub` when no unary endo exists.
+    std::vector<FunId> sub_binary_endo;
 };
+
+// Shared finite-theory classification & exact concrete evaluation helpers
+// (single source of truth between fmb_problem.cpp and fmb_solver.cpp).
+bool is_enum_dt_sort(const Sort* s) noexcept;
+bool is_small_bv_sort(const Sort* s) noexcept;
+bool is_supported_small_bv_fun(const FunctionSymbol* fn, uint32_t num_params) noexcept;
+bool is_supported_small_bv_pred(const FunctionSymbol* fn, uint32_t num_params) noexcept;
+bool eval_small_bv_fun(const FunctionSymbol* fn,
+                       std::span<const uint32_t> arg_vals,
+                       std::span<const uint32_t> arg_widths,
+                       uint32_t ret_width,
+                       uint32_t& out_val) noexcept;
+bool eval_small_bv_pred(const FunctionSymbol* fn,
+                        std::span<const uint32_t> arg_vals,
+                        std::span<const uint32_t> arg_widths,
+                        bool& out_val) noexcept;
 
 } // namespace helix::fmb
