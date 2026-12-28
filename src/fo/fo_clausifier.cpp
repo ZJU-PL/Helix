@@ -68,6 +68,8 @@ public:
             if (!t || !check_eligible(t)) return false;
             t = desugar_matches(t);
             if (!t) return false;
+            t = miniscope(t, /*pol=*/true, /*depth=*/0);
+            if (!t) return false;
             clean.push_back(t);
         }
 
@@ -229,6 +231,127 @@ private:
         for (FoTermId v : dep_vars) arg_s.push_back(var_sort(v));
         return arena_.add_sym("@fo_def_" + std::to_string(def_ctr_++),
                               std::move(arg_s), kBoolSortId, true, false, false);
+    }
+
+    // Sound Miniscoping (Vampire-style quantifier scope reduction):
+    // Drops vacuous quantifier variables, distributes ∀ over ∧ / ∃ over ∨, and pulls
+    // variable-independent conjuncts/disjuncts out of quantifiers to minimize Skolem arities!
+    Term* miniscope(Term* f, bool pol, uint32_t depth) {
+        f = unwrap_annot(f);
+        if (!f || depth >= 12) return f;
+
+        if (f->is_application()) {
+            auto* app = f->as_app();
+            const std::string_view nm = app->function()->name();
+            if (nm == smtlib::NOT && app->num_params() == 1) {
+                Term* sub = miniscope(app->parameters()[0], !pol, depth + 1);
+                return (sub == app->parameters()[0]) ? f : static_cast<Term*>(th_.mk_not(sub));
+            }
+            if (nm == smtlib::AND || nm == smtlib::OR) {
+                std::vector<Term*> args;
+                args.reserve(app->num_params());
+                bool ch = false;
+                for (Term* p : app->parameters()) {
+                    Term* np = miniscope(p, pol, depth + 1);
+                    if (np != p) ch = true;
+                    args.push_back(np);
+                }
+                if (!ch) return f;
+                return (nm == smtlib::AND) ? static_cast<Term*>(th_.mk_and(args))
+                                           : static_cast<Term*>(th_.mk_or(args));
+            }
+            if (nm == smtlib::IMPLIES && app->num_params() == 2) {
+                Term* na = miniscope(app->parameters()[0], !pol, depth + 1);
+                Term* nb = miniscope(app->parameters()[1], pol, depth + 1);
+                if (na == app->parameters()[0] && nb == app->parameters()[1]) return f;
+                return th_.mk_implies(na, nb);
+            }
+            return f;
+        }
+
+        if (!f->is_quantified()) return f;
+
+        auto* q = f->as_quant();
+        const bool is_forall = q->is_forall();
+        Term* body = miniscope(q->subformula(), pol, depth + 1);
+        if (!body) return f;
+
+        auto filter_vars_for = [](std::span<TermVariable* const> vars, Term* sub) {
+            compute_free_vars(sub);
+            const auto& fvs = sub->free_vars();
+            std::vector<TermVariable*> used;
+            for (TermVariable* v : vars) {
+                if (std::find(fvs.begin(), fvs.end(), v) != fvs.end()) {
+                    used.push_back(v);
+                }
+            }
+            return used;
+        };
+
+        auto wrap_q = [&](const std::vector<TermVariable*>& vs, Term* sub) -> Term* {
+            if (vs.empty()) return sub;
+            return th_.quantified_formula(q->quantifier(), vs, sub);
+        };
+
+        // 1. Drop vacuous quantified variables.
+        std::vector<TermVariable*> active_vars = filter_vars_for(q->variables(), body);
+        if (active_vars.empty()) return body;
+
+        // 2. Push quantifier inside matching associative connective (∀ into ∧, ∃ into ∨).
+        if (body->is_application()) {
+            auto* bapp = body->as_app();
+            const std::string_view bnm = bapp->function()->name();
+            if ((is_forall && bnm == smtlib::AND) || (!is_forall && bnm == smtlib::OR)) {
+                std::vector<Term*> pushed;
+                pushed.reserve(bapp->num_params());
+                for (Term* p : bapp->parameters()) {
+                    auto pvars = filter_vars_for(active_vars, p);
+                    Term* qp = wrap_q(pvars, p);
+                    pushed.push_back(miniscope(qp, pol, depth + 1));
+                }
+                return is_forall ? static_cast<Term*>(th_.mk_and(pushed))
+                                 : static_cast<Term*>(th_.mk_or(pushed));
+            }
+
+            // 3. Pull variable-independent siblings out of dual connective (∀ over ∨, ∃ over ∧).
+            if ((is_forall && bnm == smtlib::OR) || (!is_forall && bnm == smtlib::AND)) {
+                std::vector<Term*> indep;
+                std::vector<Term*> dep;
+                for (Term* p : bapp->parameters()) {
+                    auto pvars = filter_vars_for(active_vars, p);
+                    if (pvars.empty()) indep.push_back(p);
+                    else dep.push_back(p);
+                }
+                if (!indep.empty()) {
+                    if (dep.empty()) return body;
+                    Term* dep_comb = (dep.size() == 1)
+                                         ? dep[0]
+                                         : (is_forall ? static_cast<Term*>(th_.mk_or(dep))
+                                                      : static_cast<Term*>(th_.mk_and(dep)));
+                    Term* qdep = miniscope(wrap_q(active_vars, dep_comb), pol, depth + 1);
+                    indep.push_back(qdep);
+                    return is_forall ? static_cast<Term*>(th_.mk_or(indep))
+                                     : static_cast<Term*>(th_.mk_and(indep));
+                }
+            }
+
+            // 4. Pull quantifier-independent premise out of `∀vs. (A => B)`!
+            if (is_forall && bnm == smtlib::IMPLIES && bapp->num_params() == 2) {
+                Term* a = bapp->parameters()[0];
+                Term* b = bapp->parameters()[1];
+                auto avars = filter_vars_for(active_vars, a);
+                auto bvars = filter_vars_for(active_vars, b);
+                if (avars.empty()) {
+                    Term* qb = miniscope(wrap_q(bvars, b), pol, depth + 1);
+                    return th_.mk_implies(a, qb);
+                }
+            }
+        }
+
+        if (active_vars.size() == q->variables().size() && body == q->subformula()) {
+            return f;
+        }
+        return wrap_q(active_vars, body);
     }
 
     Term* desugar_matches(Term* root) {

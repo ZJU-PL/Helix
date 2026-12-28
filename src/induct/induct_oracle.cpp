@@ -1,5 +1,6 @@
 #include "induct/induct_oracle.hpp"
 
+#include "fo/fo_solver.hpp"
 #include "induct/induct_term_clone.hpp"
 #include "logic/exceptions.hpp"
 #include "logic/function_symbol.hpp"
@@ -527,31 +528,43 @@ LBool InductOracle::check_unsat(std::span<Term* const> axioms,
             return (cur && !vars.empty()) ? static_cast<Term*>(worker.theory().forall(vars, cur)) : t;
         };
 
+        std::vector<Term*> all_cloned;
+        all_cloned.reserve(axioms.size() + unfold_hints.size() + extra_asserts.size());
+
         for (Term* ax : axioms) {
             if (!ax) continue;
             if (is_parent_expired()) return LBool::UNKNOWN;
             Term* cax = flatten_curried_forall(cloner.clone_term(ax));
-            if (cax && worker.assert_term(cax) == LBool::UNSAT) {
-                ++stats_.subgoals_unsat;
-                return LBool::UNSAT;
+            if (cax) {
+                all_cloned.push_back(cax);
+                if (worker.assert_term(cax) == LBool::UNSAT) {
+                    ++stats_.subgoals_unsat;
+                    return LBool::UNSAT;
+                }
             }
         }
         for (Term* hint : unfold_hints) {
             if (!hint) continue;
             if (is_parent_expired()) return LBool::UNKNOWN;
             Term* ch = flatten_curried_forall(cloner.clone_term(hint));
-            if (ch && worker.assert_term(ch) == LBool::UNSAT) {
-                ++stats_.subgoals_unsat;
-                return LBool::UNSAT;
+            if (ch) {
+                all_cloned.push_back(ch);
+                if (worker.assert_term(ch) == LBool::UNSAT) {
+                    ++stats_.subgoals_unsat;
+                    return LBool::UNSAT;
+                }
             }
         }
         for (Term* ea : extra_asserts) {
             if (!ea) continue;
             if (is_parent_expired()) return LBool::UNKNOWN;
             Term* cea = flatten_curried_forall(cloner.clone_term(ea));
-            if (cea && worker.assert_term(cea) == LBool::UNSAT) {
-                ++stats_.subgoals_unsat;
-                return LBool::UNSAT;
+            if (cea) {
+                all_cloned.push_back(cea);
+                if (worker.assert_term(cea) == LBool::UNSAT) {
+                    ++stats_.subgoals_unsat;
+                    return LBool::UNSAT;
+                }
             }
         }
 
@@ -560,6 +573,25 @@ LBool InductOracle::check_unsat(std::span<Term* const> axioms,
         if (res == LBool::UNSAT) {
             ++stats_.subgoals_unsat;
             return LBool::UNSAT;
+        }
+        // Induct + FO Superposition synergy: on pure UF/UFDT subgoals where CDCL(T)+E-matching
+        // returns UNKNOWN, run a short standalone FoSolver pass (demodulation + superposition)!
+        if (res == LBool::UNKNOWN && axioms.size() <= 48 && !all_cloned.empty() &&
+            !is_parent_expired() && parent_remaining_ms() > 150) {
+            int64_t fo_ms = std::min<int64_t>(std::max<int64_t>(40, eff_timeout / 2), 120);
+            if (parent_timeout_ && parent_timeout_->has_timeout()) {
+                fo_ms = std::min<int64_t>(fo_ms, std::max<int64_t>(20, parent_timeout_->remaining_ms() / 2));
+            }
+            TimeoutHandler fo_to;
+            fo_to.set_timeout_ms(fo_ms);
+            fo::FoConfig fcfg;
+            fcfg.max_given_clauses = 4000;
+            fcfg.max_generated_clauses = 30000;
+            fo::FoSolver fo_solver(fcfg);
+            if (fo_solver.solve(worker.theory(), all_cloned, /*enable_sine=*/false, &fo_to) == LBool::UNSAT) {
+                ++stats_.subgoals_unsat;
+                return LBool::UNSAT;
+            }
         }
         return res;
     } catch (const std::exception&) {

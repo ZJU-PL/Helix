@@ -444,6 +444,56 @@ static void test_induct_mutual_adt_step2_int_and_eq_nil() {
     ++g_passed;
 }
 
+static void test_induct_simultaneous_pair_and_homomorphism() {
+    // 1. Simultaneous two-variable ADT structural induction: antisymmetry of `leq` on Nat!
+    const std::string sim_antisym = R"(
+        (set-logic UFDT)
+        (set-option :induct-mode "only")
+        (declare-datatypes ((Nat 0)) (((S (p Nat)) (Z))))
+        (declare-fun leq (Nat Nat) Bool)
+        (assert (forall ((y Nat)) (leq Z y)))
+        (assert (forall ((x Nat)) (not (leq (S x) Z))))
+        (assert (forall ((x Nat) (y Nat)) (= (leq (S x) (S y)) (leq x y))))
+        (assert (not (forall ((x Nat) (y Nat)) (=> (and (leq x y) (leq y x)) (= x y)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(sim_antisym)) == "unsat");
+
+    // 2. Simultaneous two-variable soundness: false binary relation MUST NOT return unsat!
+    const std::string sim_false = R"(
+        (set-logic UFDT)
+        (set-option :induct-mode "only")
+        (declare-datatypes ((Nat 0)) (((S (p Nat)) (Z))))
+        (declare-fun leq (Nat Nat) Bool)
+        (assert (forall ((y Nat)) (leq Z y)))
+        (assert (forall ((x Nat)) (not (leq (S x) Z))))
+        (assert (forall ((x Nat) (y Nat)) (= (leq (S x) (S y)) (leq x y))))
+        (assert (not (forall ((x Nat) (y Nat)) (leq x y))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(sim_false)) == "unknown");
+
+    // 3. Unary-measure homomorphism lemma `len(app(x, y)) = len(x) + len(y)` discovered automatically!
+    const std::string len_hom = R"(
+        (set-logic UFDTLIA)
+        (set-option :induct-mode "only")
+        (declare-datatypes ((Lst 0)) (((nil) (cons (hd Int) (tl Lst)))))
+        (declare-fun app (Lst Lst) Lst)
+        (declare-fun len (Lst) Int)
+        (assert (forall ((ys Lst)) (= (app nil ys) ys)))
+        (assert (forall ((h Int) (xs Lst) (ys Lst)) (= (app (cons h xs) ys) (cons h (app xs ys)))))
+        (assert (= (len nil) 0))
+        (assert (forall ((h Int) (xs Lst)) (= (len (cons h xs)) (+ 1 (len xs)))))
+        (assert (not (forall ((xs Lst) (ys Lst) (zs Lst))
+            (= (len (app (app xs ys) zs)) (+ (+ (len xs) (len ys)) (len zs))))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(len_hom)) == "unsat");
+
+    std::cout << "[PASS] test_induct_simultaneous_pair_and_homomorphism\n";
+    ++g_passed;
+}
+
 int run_induct_tests() {
     g_passed = 0;
     test_induct_default_off();
@@ -456,6 +506,7 @@ int run_induct_tests() {
     test_induct_ite_rec_symbolic_and_strong_int();
     test_induct_lemma_discovery_and_rev_rev();
     test_induct_mutual_adt_step2_int_and_eq_nil();
+    test_induct_simultaneous_pair_and_homomorphism();
     test_induct_false_conjectures_soundness();
     std::cout << "All " << g_passed << " induct unit tests passed!\n";
     return 0;

@@ -850,6 +850,108 @@ bool InductSolver::try_adt_structural(Theory& th,
     return true;
 }
 
+// Simultaneous two-variable structural induction over `(var1 : S1, var2 : S2)` using
+// well-founded induction on `size(var1) + size(var2)` (proves synchronous recursive
+// properties like `zip`, `leq(x, y)`, `eq_list(xs, ys)` in a single pass!).
+bool InductSolver::try_adt_simultaneous_pair(Theory& th,
+                                             InductOracle& oracle,
+                                             const ActivePositionAnalyzer& active,
+                                             std::span<Term* const> axioms,
+                                             TermVariable* var1,
+                                             TermVariable* var2,
+                                             std::span<TermVariable* const> gen_vars,
+                                             Term* body,
+                                             int64_t subgoal_timeout_ms,
+                                             ProvedLemma& out_lemma) {
+    if (!var1 || !var2 || var1 == var2 || oracle.budget_exhausted()) return false;
+    Sort* s1 = var1->sort()->real_sort();
+    Sort* s2 = var2->sort()->real_sort();
+    if (!GoalExtractor::is_inductive_adt_sort(s1) || !GoalExtractor::is_inductive_adt_sort(s2)) {
+        return false;
+    }
+    SortSymbol* sym1 = s1->symbol();
+    SortSymbol* sym2 = s2->symbol();
+    const auto& ctors1 = sym1->dt_constructors();
+    const auto& ctors2 = sym2->dt_constructors();
+    if (ctors1.size() < 2 || ctors1.size() > 3 || ctors2.size() < 2 || ctors2.size() > 3) {
+        return false;
+    }
+
+    auto inst_pair = [&](Term* v1_val, Term* v2_val, std::span<Term* const> gvals) -> Term* {
+        std::unordered_map<TermVariable*, Term*> sm;
+        sm.reserve(gen_vars.size() * 2 + 4);
+        sm[var1] = v1_val;
+        sm[var2] = v2_val;
+        for (size_t i = 0; i < gen_vars.size() && i < gvals.size(); ++i) sm[gen_vars[i]] = gvals[i];
+        return substitute_term(th, body, sm);
+    };
+    auto build_pair_ih = [&](Term* v1_val, Term* v2_val) -> Term* {
+        std::unordered_map<TermVariable*, Term*> sm{{var1, v1_val}, {var2, v2_val}};
+        Term* inst = substitute_term(th, body, sm);
+        return gen_vars.empty() ? inst : static_cast<Term*>(th.forall(gen_vars, inst));
+    };
+
+    for (size_t c1 = 0; c1 < ctors1.size(); ++c1) {
+        for (size_t c2 = 0; c2 < ctors2.size(); ++c2) {
+            if (oracle.budget_exhausted()) return false;
+            FunctionSymbol* f1 = th.instantiate_dt_constructor(sym1, c1, s1->args());
+            FunctionSymbol* f2 = th.instantiate_dt_constructor(sym2, c2, s2->args());
+
+            std::vector<Term*> args1, rec1;
+            for (Sort* ss : ctors1[c1].selector_sorts) {
+                Sort* is = (sym1->num_params() > 0) ? ss->map_sort(s1->args())->real_sort() : ss->real_sort();
+                Term* sk = mk_fresh_skolem(th, "p1", is);
+                args1.push_back(sk);
+                if (is->equals_sort(s1)) rec1.push_back(sk);
+            }
+            std::vector<Term*> args2, rec2;
+            for (Sort* ss : ctors2[c2].selector_sorts) {
+                Sort* is = (sym2->num_params() > 0) ? ss->map_sort(s2->args())->real_sort() : ss->real_sort();
+                Term* sk = mk_fresh_skolem(th, "p2", is);
+                args2.push_back(sk);
+                if (is->equals_sort(s2)) rec2.push_back(sk);
+            }
+            Term* t1 = args1.empty() ? static_cast<Term*>(th.term(f1)) : static_cast<Term*>(th.term(f1, args1));
+            Term* t2 = args2.empty() ? static_cast<Term*>(th.term(f2)) : static_cast<Term*>(th.term(f2, args2));
+
+            std::vector<Term*> gsks;
+            gsks.reserve(gen_vars.size());
+            for (TermVariable* gv : gen_vars) gsks.push_back(mk_fresh_skolem(th, "pg", gv->sort()));
+
+            Term* concl = inst_pair(t1, t2, gsks);
+            std::vector<Term*> hyps;
+            // All three families have strictly smaller `size(v1) + size(v2)` -> 100% sound well-founded IHs!
+            for (Term* r1 : rec1) {
+                for (Term* r2 : rec2) {
+                    hyps.push_back(build_pair_ih(r1, r2));
+                    if (!gen_vars.empty()) hyps.push_back(inst_pair(r1, r2, gsks));
+                }
+                hyps.push_back(build_pair_ih(r1, t2));
+                if (!gen_vars.empty()) hyps.push_back(inst_pair(r1, t2, gsks));
+            }
+            for (Term* r2 : rec2) {
+                hyps.push_back(build_pair_ih(t1, r2));
+                if (!gen_vars.empty()) hyps.push_back(inst_pair(t1, r2, gsks));
+            }
+
+            std::vector<Term*> excl;
+            excl.insert(excl.end(), rec1.begin(), rec1.end());
+            excl.insert(excl.end(), rec2.begin(), rec2.end());
+            LBool r = discharge_subgoal(th, oracle, active, axioms, hyps, gsks, excl, concl,
+                                        /*depth=*/1, /*max_depth_limit=*/1, subgoal_timeout_ms);
+            if (r != LBool::UNSAT) return false;
+        }
+    }
+
+    std::vector<TermVariable*> all_vars;
+    all_vars.reserve(2 + gen_vars.size());
+    all_vars.push_back(var1);
+    all_vars.push_back(var2);
+    all_vars.insert(all_vars.end(), gen_vars.begin(), gen_vars.end());
+    out_lemma.universal_lemma = th.forall(all_vars, body);
+    return true;
+}
+
 bool InductSolver::try_int_upward(Theory& th,
                                   InductOracle& oracle,
                                   const ActivePositionAnalyzer& active,
@@ -1353,6 +1455,77 @@ LBool InductSolver::solve(HelixSolver& parent_solver,
         return LBool::UNSAT;
     }
 
+    // Stage 1.5: Simultaneous two-variable ADT structural induction (`size(x) + size(y)`)
+    // for synchronous multi-parameter recursive functions (`zip`, `leq`, `eq_list`, etc.).
+    if (cfg_.enable_adt_induction && !oracle.budget_exhausted() && oracle.parent_remaining_ms() > 250) {
+        for (const GoalProblem& gp : goals) {
+            if (oracle.budget_exhausted() || !gp.conjecture_body) break;
+            auto targets = active.rank_targets(gp, /*allow_adt=*/true, /*allow_int=*/false, /*allow_subterms=*/false);
+            std::vector<InductionTarget> adt_prim;
+            for (const auto& t : targets) {
+                if (!t.is_subterm && t.sort && GoalExtractor::is_inductive_adt_sort(t.sort)) {
+                    adt_prim.push_back(t);
+                    if (adt_prim.size() >= 2) break;
+                }
+            }
+            if (adt_prim.size() < 2) continue;
+            TermVariable* v1 = nullptr;
+            TermVariable* v2 = nullptr;
+            std::vector<TermVariable*> gen_rest;
+            std::vector<Term*> orig_terms;
+            Term* pbody = gp.conjecture_body;
+            if (adt_prim[0].is_var && adt_prim[1].is_var) {
+                v1 = adt_prim[0].term->as_var();
+                v2 = adt_prim[1].term->as_var();
+                for (TermVariable* uv : gp.universal_vars) {
+                    if (uv != v1 && uv != v2) gen_rest.push_back(uv);
+                }
+            } else if (!adt_prim[0].is_var && !adt_prim[1].is_var) {
+                v1 = th.create_fresh_term_variable("sim_x", adt_prim[0].sort);
+                v2 = th.create_fresh_term_variable("sim_y", adt_prim[1].sort);
+                orig_terms.push_back(adt_prim[0].term);
+                orig_terms.push_back(adt_prim[1].term);
+                std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> repl{
+                    {adt_prim[0].term, v1}, {adt_prim[1].term, v2}};
+                for (Term* sk : gp.skolem_consts) {
+                    if (sk == adt_prim[0].term || sk == adt_prim[1].term) continue;
+                    TermVariable* gv = th.create_fresh_term_variable("sim_g", sk->sort()->real_sort());
+                    gen_rest.push_back(gv);
+                    orig_terms.push_back(sk);
+                    repl[sk] = gv;
+                    if (gen_rest.size() >= 3) break;
+                }
+                pbody = replace_ground_terms(th, gp.conjecture_body, repl);
+            } else {
+                continue;
+            }
+            if (!contains_term_var(pbody, v1) || !contains_term_var(pbody, v2)) continue;
+            ++stats_.candidates_tried;
+            ProvedLemma sim_lem;
+            if (try_adt_simultaneous_pair(th, oracle, active, gp.axioms, v1, v2, gen_rest, pbody,
+                                          std::min<int64_t>(cfg_.subgoal_timeout_ms, 220), sim_lem) &&
+                sim_lem.universal_lemma) {
+                ++stats_.soundness_checks;
+                std::vector<Term*> verify_extra;
+                verify_extra.push_back(sim_lem.universal_lemma);
+                for (Term* orig : gp.orig_negated_assertions) verify_extra.push_back(orig);
+                if (!orig_terms.empty() && sim_lem.universal_lemma->is_quantified()) {
+                    auto* q = sim_lem.universal_lemma->as_quant();
+                    if (q->variables().size() == orig_terms.size()) {
+                        std::unordered_map<TermVariable*, Term*> sm;
+                        for (size_t i = 0; i < orig_terms.size(); ++i) sm[q->variables()[i]] = orig_terms[i];
+                        verify_extra.push_back(substitute_term(th, q->subformula(), sm));
+                    }
+                }
+                if (oracle.check_unsat(gp.axioms, verify_extra, 500, false) == LBool::UNSAT) {
+                    stats_.proved = true;
+                    return LBool::UNSAT;
+                }
+            }
+            break; // At most 1 pair attempt per solve call to stay fast
+        }
+    }
+
     // Stage 2: Depth-2 nested induction on the top 2 ranked targets.
     if (cfg_.max_depth >= 2 && !oracle.budget_exhausted() &&
         stats_.candidates_tried < cfg_.max_candidates) {
@@ -1542,7 +1715,21 @@ LBool InductSolver::solve(HelixSolver& parent_solver,
                     }
                 }
 
-                // 3. Binary predicate laws (e.g. `<=`: `∀y. P(0, y)` and `∀x, y. P(x, y) => P(S(x), S(y))`)
+                // 3. Unary-measure homomorphism laws (e.g. `len(app(x, y)) = len(x) + len(y)`)
+                for (FunctionSymbol* f : bin_funs) {
+                    if (oracle.budget_exhausted()) break;
+                    for (FunctionSymbol* m : all_funs) {
+                        if (oracle.budget_exhausted()) break;
+                        if (m->num_params() != 1 || !m->param_sorts()[0]->real_sort()->equals_sort(T)) continue;
+                        if (m->return_sort()->real_sort()->is_int_sort()) {
+                            Term* lhs = th.term(m, th.term(f, std::array<Term*, 2>{vx, vy}));
+                            Term* rhs = th.term(smtlib::PLUS, std::array<Term*, 2>{th.term(m, vx), th.term(m, vy)});
+                            try_prove_lemma(vx, g_y, th.mk_eq(lhs, rhs));
+                        }
+                    }
+                }
+
+                // 4. Binary predicate laws (e.g. `<=`: `∀y. P(0, y)` and `∀x, y. P(x, y) => P(S(x), S(y))`)
                 for (FunctionSymbol* p : bin_preds) {
                     if (oracle.budget_exhausted()) break;
                     try_prove_lemma(vy, {}, th.term(p, std::array<Term*, 2>{t_c0, vy}));

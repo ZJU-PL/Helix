@@ -65,11 +65,10 @@ public:
     FoDiscTree() { nodes_.emplace_back(); }
 
     void insert(const FoTermArena& arena, FoTermId key_term, EntryT entry) {
-        std::vector<std::pair<uint32_t, uint16_t>> tokens;
-        tokens.reserve(16);
-        serialize_preorder(arena, key_term, tokens);
+        scratch_ins_.clear();
+        serialize_preorder(arena, key_term, scratch_ins_);
         uint32_t cur = 0;
-        for (const auto& [tok, ar] : tokens) {
+        for (const auto& [tok, ar] : scratch_ins_) {
             uint32_t next_id = find_child(cur, tok);
             if (next_id == kNoNode) {
                 next_id = static_cast<uint32_t>(nodes_.size());
@@ -85,12 +84,10 @@ public:
                                FoTermId target,
                                std::vector<EntryT>& out) const {
         if (nodes_.empty() || is_var(target)) return;
-        std::vector<uint32_t> tokens;
-        std::vector<uint32_t> skip_to;
-        tokens.reserve(16);
-        skip_to.reserve(16);
-        serialize_with_skips(arena, target, tokens, skip_to);
-        query_gen_rec(0, 0, tokens, skip_to, out);
+        scratch_tokens_.clear();
+        scratch_skip_.clear();
+        serialize_with_skips(arena, target, scratch_tokens_, scratch_skip_);
+        query_gen_rec(0, 0, scratch_tokens_, scratch_skip_, out);
     }
 
     void query_unifiable(const FoTermArena& arena,
@@ -98,12 +95,10 @@ public:
                          std::vector<EntryT>& out,
                          size_t max_out = 4096) const {
         if (nodes_.empty()) return;
-        std::vector<uint32_t> tokens;
-        std::vector<uint32_t> skip_to;
-        tokens.reserve(16);
-        skip_to.reserve(16);
-        serialize_with_skips(arena, query_term, tokens, skip_to);
-        query_unif_rec(0, 0, tokens, skip_to, out, max_out);
+        scratch_tokens_.clear();
+        scratch_skip_.clear();
+        serialize_with_skips(arena, query_term, scratch_tokens_, scratch_skip_);
+        query_unif_rec(0, 0, scratch_tokens_, scratch_skip_, out, max_out);
     }
 
     template <typename Pred>
@@ -232,6 +227,9 @@ private:
     }
 
     std::vector<Node> nodes_;
+    mutable std::vector<std::pair<uint32_t, uint16_t>> scratch_ins_;
+    mutable std::vector<uint32_t> scratch_tokens_;
+    mutable std::vector<uint32_t> scratch_skip_;
 };
 
 struct DemodEntry {
@@ -417,6 +415,154 @@ private:
     std::unordered_map<SigKey, FoTermId, SigHash> sig_table_;
     std::vector<std::pair<FoTermId, FoTermId>> pending_merges_;
     std::vector<std::pair<FoTermId, FoTermId>> diseqs_;
+    bool unsat_ = false;
+};
+
+// Vampire-style Ground Global Subsumption backed by an independent CaDiCaL instance over
+// unconditional (`splits.empty()`) ground clauses. Simplifies both ground and non-ground
+// clauses by dropping SAT-refuted ground literals and strengthening to UNSAT cores!
+class FoGlobalSubsumption {
+public:
+    static constexpr size_t kMaxGroundClauses = 8192;
+    static constexpr size_t kMaxGroundVars = 4096;
+
+    // Simplify `lits` using unconditional ground clauses accumulated so far.
+    // Returns:
+    //   0 = unchanged, 1 = modified (strengthened / literals dropped; caller handles empty `lits` with `splits`),
+    //   2 = subsumed (drop clause), 3 = global SAT UNSAT proved!
+    int simplify(const FoTermArena& arena, std::vector<FoLit>& lits) {
+        if (unsat_) return 3;
+        if (clauses_added_ == 0 || lits.empty()) return 0;
+
+        std::array<std::pair<size_t, int32_t>, 32> tracked{};
+        size_t n_tracked = 0;
+        bool all_ground = true;
+        for (size_t i = 0; i < lits.size(); ++i) {
+            const FoLit& l = lits[i];
+            const bool gr = arena.is_ground(l.lhs) && (!l.is_eq || arena.is_ground(l.rhs));
+            if (!gr) {
+                all_ground = false;
+                continue;
+            }
+            int32_t sl = lookup_lit(l);
+            if (sl != 0 && n_tracked < tracked.size()) {
+                tracked[n_tracked++] = {i, sl};
+            }
+        }
+        if (n_tracked == 0) return 0;
+
+        // 1. Check whether `tracked` ground literals are ALREADY propositionally entailed by `sat_`!
+        sat_.set_conflict_limit(60);
+        for (size_t i = 0; i < n_tracked; ++i) {
+            sat_.assume(-tracked[i].second);
+        }
+        int res = sat_.solve();
+        if (res == 20) {
+            std::vector<FoLit> core;
+            core.reserve(n_tracked);
+            for (size_t i = 0; i < n_tracked; ++i) {
+                if (sat_.failed(-tracked[i].second)) {
+                    core.push_back(lits[tracked[i].first]);
+                }
+            }
+            if (core.empty()) {
+                unsat_ = true;
+                return 3;
+            }
+            if (core.size() < lits.size()) {
+                lits = std::move(core);
+                return 1; // Strictly strengthened!
+            }
+            if (all_ground && lits.size() >= 2) {
+                return 2;
+            }
+            return 0;
+        }
+
+        // 2. Drop individual tracked ground literals whose negation is unconditionally entailed by `sat_`.
+        if (n_tracked <= 6) {
+            std::vector<uint8_t> drop(lits.size(), 0);
+            bool any_drop = false;
+            sat_.set_conflict_limit(20);
+            for (size_t i = 0; i < n_tracked; ++i) {
+                sat_.assume(tracked[i].second);
+                if (sat_.solve() == 20) {
+                    drop[tracked[i].first] = 1;
+                    any_drop = true;
+                }
+            }
+            if (any_drop) {
+                std::vector<FoLit> kept;
+                kept.reserve(lits.size());
+                for (size_t i = 0; i < lits.size(); ++i) {
+                    if (!drop[i]) kept.push_back(lits[i]);
+                }
+                lits = std::move(kept);
+                return 1; // Caller handles empty `lits` via `handle_empty_clause_event(tmp.splits)`!
+            }
+        }
+        return 0;
+    }
+
+    // Add an unconditional (`splits.empty()`) 100%-ground clause into `sat_`.
+    // Returns true iff `sat_` proves propositional UNSAT!
+    bool add_ground_clause(const FoTermArena& arena, const std::vector<FoLit>& lits) {
+        if (unsat_) return true;
+        if (clauses_added_ >= kMaxGroundClauses || lits.empty() || lits.size() > 12) return false;
+        for (const FoLit& l : lits) {
+            if (!arena.is_ground(l.lhs) || (l.is_eq && !arena.is_ground(l.rhs))) return false;
+        }
+        if (atom_to_var_.size() + lits.size() > kMaxGroundVars) return false;
+
+        for (const FoLit& l : lits) {
+            sat_.add(intern_lit(l));
+        }
+        sat_.add(0);
+        ++clauses_added_;
+        if (lits.size() == 1 || (clauses_added_ & 31u) == 0) {
+            sat_.set_conflict_limit(100);
+            if (sat_.solve() == 20) {
+                unsat_ = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    struct AtomKey {
+        bool is_eq = false;
+        FoTermId lhs = kNullTerm;
+        FoTermId rhs = kNullTerm;
+        bool operator==(const AtomKey& o) const noexcept {
+            return is_eq == o.is_eq && lhs == o.lhs && rhs == o.rhs;
+        }
+    };
+    struct AtomHash {
+        size_t operator()(const AtomKey& k) const noexcept {
+            uint64_t h = (static_cast<uint64_t>(k.lhs) << 32) ^ static_cast<uint64_t>(k.rhs);
+            if (k.is_eq) h ^= 0xAAAAAAAAAAAAAAAAULL;
+            return static_cast<size_t>(h ^ (h >> 33));
+        }
+    };
+
+    int32_t lookup_lit(const FoLit& l) const noexcept {
+        AtomKey key{l.is_eq, l.lhs, l.is_eq ? l.rhs : kNullTerm};
+        auto it = atom_to_var_.find(key);
+        if (it == atom_to_var_.end()) return 0;
+        return l.positive ? it->second : -it->second;
+    }
+
+    int32_t intern_lit(const FoLit& l) {
+        AtomKey key{l.is_eq, l.lhs, l.is_eq ? l.rhs : kNullTerm};
+        auto [it, ins] = atom_to_var_.emplace(key, 0);
+        if (ins) it->second = sat_.new_var();
+        return l.positive ? it->second : -it->second;
+    }
+
+    CadicalSolver sat_;
+    std::unordered_map<AtomKey, int32_t, AtomHash> atom_to_var_;
+    size_t clauses_added_ = 0;
     bool unsat_ = false;
 };
 
@@ -844,6 +990,25 @@ private:
             }
         }
 
+        // Ground Global Subsumption: strengthen/prune ground literals using accumulated ground SAT clauses!
+        {
+            int gs_rc = global_sub_.simplify(arena_, tmp.lits);
+            if (gs_rc == 3) return true;
+            if (gs_rc == 2) {
+                ++stats_.subsumptions;
+                return false;
+            }
+            if (gs_rc == 1) {
+                if (normalize_clause_lits(arena_, tmp.lits)) return false;
+                if (tmp.lits.empty()) return handle_empty_clause_event(tmp.splits);
+                if (is_duplicate_clause(tmp.lits, tmp.splits)) {
+                    ++stats_.duplicates_dropped;
+                    return false;
+                }
+                finalize_clause_meta(arena_, tmp, cfg_.smart_selection);
+            }
+        }
+
         if (cfg_.enable_avatar && allow_split && tmp.lits.size() >= 2) {
             auto so = avatar_.try_split(arena_, tmp.lits, tmp.splits);
             if (so.sat_unsat) return true;
@@ -876,6 +1041,11 @@ private:
         if (cfg_.enable_ground_cc && tmp.lits.size() == 1 && tmp.splits.empty()) {
             if (ground_cc_.assert_unit(arena_, tmp.lits[0])) {
                 ++stats_.ground_cc_unsat;
+                return true;
+            }
+        }
+        if (tmp.splits.empty() && tmp.lits.size() <= 12) {
+            if (global_sub_.add_ground_clause(arena_, tmp.lits)) {
                 return true;
             }
         }
@@ -931,9 +1101,10 @@ private:
         }
         if (steps == 0) return t;
 
-        std::vector<DemodEntry> cands;
-        demod_tree_.query_generalizations(arena_, t, cands);
-        for (const auto& e : cands) {
+        demod_cands_.clear();
+        demod_tree_.query_generalizations(arena_, t, demod_cands_);
+        for (size_t i = 0; i < demod_cands_.size(); ++i) {
+            const DemodEntry e = demod_cands_[i]; // copy by value before recursion
             FoClause* dc = clauses_[e.clause_id].get();
             if (!dc || dc->is_dead || !dc->is_active || dc->is_frozen) continue;
             FoSubst subst;
@@ -1621,18 +1792,42 @@ private:
         std::vector<FoLit> nlits;
         nlits.reserve(from_c.lits.size() + into_c->lits.size());
         nlits.push_back(new_lit);
+
+        // Superposition literal maximality pruning (Bachmair-Ganzinger completeness-preserving):
+        //   - In `from_c`: `from_litσ` must not be strictly KBO-dominated by any other literal of `from_cσ`.
+        //   - In `into_c` (when no negative literal was uniquely selected, i.e. `eligible_lits.size() > 1`):
+        //     `into_litσ` must not be strictly KBO-dominated by any other literal of `into_cσ`.
+        const FoLit from_lit_inst{true, true, l_inst, r_inst};
+        const bool check_into_max = (into_c->eligible_lits.size() > 1 && into_c->lits.size() > 1);
+        FoLit into_lit_inst = into_lit;
+        if (check_into_max) {
+            into_lit_inst.lhs = fo_apply_subst(arena_, into_lit.lhs, subst);
+            if (into_lit_inst.is_eq) {
+                into_lit_inst.rhs = fo_apply_subst(arena_, into_lit.rhs, subst);
+                orient_lit(arena_, into_lit_inst);
+            }
+        }
+
         for (size_t i = 0; i < from_c.lits.size(); ++i) {
             if (i == from_li) continue;
             FoLit fl = from_c.lits[i];
             fl.lhs = fo_apply_subst(arena_, arena_.shift_vars(fl.lhs, kBank1), subst);
-            if (fl.is_eq) fl.rhs = fo_apply_subst(arena_, arena_.shift_vars(fl.rhs, kBank1), subst);
+            if (fl.is_eq) {
+                fl.rhs = fo_apply_subst(arena_, arena_.shift_vars(fl.rhs, kBank1), subst);
+                orient_lit(arena_, fl);
+            }
+            if (lit_kbo_compare(arena_, fl, from_lit_inst) == KboOrd::GT) return;
             nlits.push_back(fl);
         }
         for (size_t i = 0; i < into_c->lits.size(); ++i) {
             if (i == into_pos.lit_idx) continue;
             FoLit il = into_c->lits[i];
             il.lhs = fo_apply_subst(arena_, il.lhs, subst);
-            if (il.is_eq) il.rhs = fo_apply_subst(arena_, il.rhs, subst);
+            if (il.is_eq) {
+                il.rhs = fo_apply_subst(arena_, il.rhs, subst);
+                orient_lit(arena_, il);
+            }
+            if (check_into_max && lit_kbo_compare(arena_, il, into_lit_inst) == KboOrd::GT) return;
             nlits.push_back(il);
         }
         out.emplace_back(std::move(nlits), merge_splits(from_c.splits, into_c->splits));
@@ -2124,8 +2319,10 @@ private:
     std::vector<uint32_t> active_multi_nosym_;
     std::unordered_map<FoSymId, std::vector<uint32_t>> active_by_sym_;
 
-    // Lightweight Ground Congruence Closure for unconditional ground unit clauses.
+    // Lightweight Ground Congruence Closure & Ground Global Subsumption over unconditional clauses.
     FoGroundCC ground_cc_;
+    FoGlobalSubsumption global_sub_;
+    std::vector<DemodEntry> demod_cands_;
 
     // LRS (Limited Resource Strategy) state.
     std::chrono::steady_clock::time_point slice_start_{};

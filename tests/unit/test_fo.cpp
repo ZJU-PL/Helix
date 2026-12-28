@@ -511,6 +511,61 @@ static void test_fo_ur_res_fv_lpo_ground_cc_and_pure_pred() {
     ++g_passed;
 }
 
+static void test_fo_miniscoping_and_global_subsumption() {
+    // 1. Miniscoping: push quantifiers inward & drop vacuous variables
+    const std::string mini_unsat = R"(
+        (set-logic UF)
+        (set-option :fo-sup-mode "only")
+        (declare-sort U 0)
+        (declare-fun P (U) Bool)
+        (declare-fun Q (U U) Bool)
+        (declare-const a U)
+        (assert (forall ((x U) (y U) (unused U)) (and (P x) (exists ((z U)) (Q y z)))))
+        (assert (not (P a)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(mini_unsat)) == "unsat");
+
+    // 2. Ground Global Subsumption: ground SAT entails C, pruning `¬C` from non-ground `∀x. ¬C \/ P(x)`
+    const std::string gs_unsat = R"(
+        (set-logic UF)
+        (set-option :fo-sup-mode "only")
+        (declare-sort U 0)
+        (declare-fun P (U) Bool)
+        (declare-fun A () Bool)
+        (declare-fun B () Bool)
+        (declare-fun C () Bool)
+        (declare-const a U)
+        (assert (or A B))
+        (assert (or (not A) B))
+        (assert (or (not B) C))
+        (assert (forall ((x U)) (or (not C) (P x))))
+        (assert (not (P a)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(gs_unsat)) == "unsat");
+
+    // 3. Soundness: AVATAR split branch whose ground literal is refuted by global SAT must backtrack, not false-unsat!
+    const std::string gs_sat = R"(
+        (set-logic UF)
+        (set-option :fo-sup-mode "only")
+        (set-option :timeout 400)
+        (declare-sort U 0)
+        (declare-fun P (U) Bool)
+        (declare-fun Q (U) Bool)
+        (declare-fun G () Bool)
+        (declare-const a U)
+        (assert (not G))
+        (assert (or (and G (forall ((x U)) (P x))) (forall ((y U)) (Q y))))
+        (assert (not (P a)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(gs_sat)) == "unknown");
+
+    std::cout << "[PASS] test_fo_miniscoping_and_global_subsumption\n";
+    ++g_passed;
+}
+
 int run_fo_tests() {
     g_passed = 0;
     test_fo_kbo_and_unification();
@@ -524,6 +579,7 @@ int run_fo_tests() {
     test_fo_avatar_freeze_thaw_and_bwd_unit_res();
     test_fo_avatar_twin_bool_dt_and_smart_selection();
     test_fo_ur_res_fv_lpo_ground_cc_and_pure_pred();
+    test_fo_miniscoping_and_global_subsumption();
     test_fo_sat_formulas_never_unsat();
     std::cout << "All " << g_passed << " fo unit tests passed!\n";
     return 0;

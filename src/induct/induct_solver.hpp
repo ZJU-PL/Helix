@@ -61,6 +61,17 @@ private:
                             int64_t subgoal_timeout_ms,
                             ProvedLemma& out_lemma);
 
+    bool try_adt_simultaneous_pair(Theory& th,
+                                   class InductOracle& oracle,
+                                   const class ActivePositionAnalyzer& active,
+                                   std::span<Term* const> axioms,
+                                   TermVariable* var1,
+                                   TermVariable* var2,
+                                   std::span<TermVariable* const> gen_vars,
+                                   Term* body,
+                                   int64_t subgoal_timeout_ms,
+                                   ProvedLemma& out_lemma);
+
     bool try_int_upward(Theory& th,
                         class InductOracle& oracle,
                         const class ActivePositionAnalyzer& active,

@@ -428,6 +428,58 @@ static void test_fmb_surjectivity_const_eq_and_endo_sym() {
     ++g_passed;
 }
 
+static void test_fmb_lazy_cegar_and_collapsed_monotonic() {
+    // 1. High-arity flat clause forcing CEGAR function-guided lazy grounding (`3^7 = 2187 > 1024`)!
+    const std::string cegar_smt = R"(
+        (set-logic UF)
+        (set-option :fmb-mode "only")
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-sort U 0)
+        (declare-const c0 U)
+        (declare-const c1 U)
+        (declare-const c2 U)
+        (declare-fun f (U U) U)
+        (declare-fun g (U) U)
+        (assert (distinct c0 c1 c2))
+        (assert (forall ((x U) (y U) (z U))
+            (= (f (g (f x y)) (g z)) (f (g x) (g (f y z))))))
+        (assert (forall ((x U)) (= (f c0 x) x)))
+        (assert (forall ((x U)) (= (g (g x)) x)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(cegar_smt)) == "sat");
+
+    // 2. Multi-monotonic + non-monotonic problem exercising Collapsed-Monotonic Total-Sum phase!
+    const std::string cm_smt = R"(
+        (set-logic UF)
+        (set-option :fmb-mode "only")
+        (set-option :produce-models true)
+        (set-option :model-check-mode true)
+        (declare-sort B 0)
+        (declare-sort M1 0)
+        (declare-sort M2 0)
+        (declare-sort M3 0)
+        (declare-const b0 B)
+        (declare-const b1 B)
+        (declare-fun h1 (B) M1)
+        (declare-fun h2 (B) M2)
+        (declare-fun h3 (B) M3)
+        (declare-fun r1 (M1) B)
+        (declare-fun r2 (M2) B)
+        (declare-fun r3 (M3) B)
+        (assert (distinct b0 b1))
+        (assert (forall ((x B)) (= (r1 (h1 x)) x)))
+        (assert (forall ((x B)) (= (r2 (h2 x)) x)))
+        (assert (forall ((x B)) (= (r3 (h3 x)) x)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(cm_smt)) == "sat");
+
+    std::cout << "[PASS] test_fmb_lazy_cegar_and_collapsed_monotonic\n";
+    ++g_passed;
+}
+
 int run_fmb_tests() {
     g_passed = 0;
     test_fmb_sort_inference_and_monotonicity();
@@ -440,6 +492,7 @@ int run_fmb_tests() {
     test_fmb_zero_const_endo_and_nary_connectives();
     test_fmb_claessen_soundness_parallel_let_and_param_sorts();
     test_fmb_surjectivity_const_eq_and_endo_sym();
+    test_fmb_lazy_cegar_and_collapsed_monotonic();
     std::cout << "All " << g_passed << " fmb unit tests passed!\n";
     return 0;
 }
