@@ -15,7 +15,6 @@ class Solver;
 
 namespace helix {
 
-#ifdef HELIX_HAS_CADICAL
 // CaDiCaL 3.x backend via C++ API with IPASIR-UP ExternalPropagator support.
 class CadicalSolver final : public SatSolver {
 public:
@@ -81,6 +80,5 @@ private:
     std::vector<int32_t> cur_clause_;
     std::vector<std::pair<uint64_t, std::vector<int32_t>>> traced_clauses_;
 };
-#endif
 
 } // namespace helix

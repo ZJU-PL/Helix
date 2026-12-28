@@ -1,7 +1,5 @@
 #include "sat/cadical_solver.hpp"
 
-#ifdef HELIX_HAS_CADICAL
-
 #include <cadical.hpp>
 
 #include <cassert>
@@ -405,5 +403,3 @@ void CadicalSolver::set_terminate(void* state, int (*cb)(void* state)) {
 }
 
 } // namespace helix
-
-#endif

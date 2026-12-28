@@ -11,11 +11,7 @@
 namespace helix {
 
 bool has_cadical_backend() noexcept {
-#ifdef HELIX_HAS_CADICAL
     return true;
-#else
-    return false;
-#endif
 }
 
 bool has_kissat_backend() noexcept {
@@ -41,23 +37,8 @@ std::unique_ptr<SatSolver> make_sat_solver(std::string_view kind,
     std::string k(kind);
     for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
-    if (k == "auto" || k.empty()) {
-#ifdef HELIX_HAS_CADICAL
-        k = "cadical";
-#elif defined(HELIX_HAS_KISSAT)
-        k = "kissat";
-#elif defined(HELIX_HAS_CMS)
-        k = "cms";
-#else
-        throw SMTLIBException("No external SAT backend (cadical/kissat/cms) is enabled in this build");
-#endif
-    }
-    if (k == "cadical") {
-#ifdef HELIX_HAS_CADICAL
+    if (k == "auto" || k.empty() || k == "cadical") {
         return std::make_unique<CadicalSolver>();
-#else
-        throw SMTLIBException("SAT backend 'cadical' is not enabled in this build");
-#endif
     }
     if (k == "kissat") {
 #ifdef HELIX_HAS_KISSAT

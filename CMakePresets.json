@@ -19,7 +19,6 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "HELIX_ENABLE_LTO": "ON",
-        "HELIX_USE_CADICAL": "ON",
         "HELIX_BUILD_TESTS": "ON"
       }
     },

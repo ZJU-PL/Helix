@@ -2,9 +2,7 @@
 
 #include "logic/rational.hpp"
 #include "logic/smtlib_constants.hpp"
-#ifdef HELIX_HAS_CADICAL
 #include "sat/cadical_solver.hpp"
-#endif
 
 #include <algorithm>
 #include <functional>
@@ -21,7 +19,6 @@ constexpr size_t kMaxAlphabetEager = 32;
 constexpr size_t kMaxAlphabetAuto = 16;
 
 // Encode At-Most-One over `lits`: pairwise for small sets, Sinz sequential counter otherwise.
-#ifdef HELIX_HAS_CADICAL
 void add_amo(SatSolver& sat, const std::vector<int32_t>& lits) {
     const size_t n = lits.size();
     if (n <= 1) return;
@@ -49,7 +46,6 @@ void add_exo(SatSolver& sat, const std::vector<int32_t>& lits) {
     sat.add_clause(lits);
     add_amo(sat, lits);
 }
-#endif
 
 // Pick a clean non-constant Term* representative for an EQC (preferring user symbols over @-Skolems).
 Term* pick_var_term(CCTerm* rep) {
@@ -552,11 +548,6 @@ bool BoundedSatWeqSolver::solve_round(const Problem& prob,
                                       size_t max_clauses,
                                       bool eager,
                                       std::vector<UString>& out_witness) const {
-#ifndef HELIX_HAS_CADICAL
-    (void)prob; (void)l_max; (void)n_max; (void)conflict_limit;
-    (void)max_clauses; (void)eager; (void)out_witness;
-    return false;
-#else
     const size_t nv = prob.vars.size();
     const size_t ne = prob.eqs.size();
     const size_t alpha_sz = prob.alphabet.size();
@@ -890,7 +881,6 @@ bool BoundedSatWeqSolver::solve_round(const Problem& prob,
     }
 
     return false;
-#endif
 }
 
 bool BoundedSatWeqSolver::try_solve_unary_projection(const Problem& prob,
@@ -1060,10 +1050,6 @@ bool BoundedSatWeqSolver::try_solve_unary_projection(const Problem& prob,
 }
 
 bool BoundedSatWeqSolver::check_bounded_sat(bool eager) {
-#ifndef HELIX_HAS_CADICAL
-    (void)eager;
-    return false;
-#else
     if (state_.concat_terms().empty()) return false;
 
     const uint32_t max_attempts = eager ? 4 : 2;
@@ -1181,7 +1167,6 @@ bool BoundedSatWeqSolver::check_bounded_sat(bool eager) {
         state_.suggest_decision_term(to_suggest[i]);
     }
     return emitted_any || !to_suggest.empty();
-#endif
 }
 
 } // namespace helix::strings

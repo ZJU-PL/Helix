@@ -1,0 +1,21 @@
+target_sources(helix_core PRIVATE
+    sygus_rewriter.cpp
+    sygus_eval.cpp
+    sygus_grammar.cpp
+    sygus_grammar_cons.cpp
+    sygus_grammar_norm.cpp
+    sygus_enumerator.cpp
+    sygus_smart_enum.cpp
+    sygus_sampler.cpp
+    find_synth.cpp
+    sygus_verifier.cpp
+    sygus_cegis.cpp
+    sygus_unif.cpp
+    sygus_pbe.cpp
+    sygus_solver.cpp
+    cegis_core_connective.cpp
+    sygus_abduct.cpp
+    sygus_reconstruct.cpp
+    sygus_single_inv.cpp
+    sygus_inference.cpp
+)

@@ -22,8 +22,8 @@ Requirements
      - **Required**
      - Arbitrary-precision integer and rational arithmetic
    * - `CaDiCaL <https://github.com/arminbiere/cadical>`_
-     - ≥ 3.0 (default)
-     - Enabled when ``HELIX_USE_CADICAL=ON``; auto-downloads bundled ``3.1.1`` if unavailable
+     - **Required** (≥ 3.0)
+     - Auto-downloads bundled ``3.1.1`` if unavailable when ``HELIX_CADICAL_FALLBACK_DOWNLOAD=ON``
    * - `LibPoly <https://github.com/SRI-CSL/libpoly>`_
      - Optional
      - Powers the MCSAT nonlinear arithmetic engine; auto-downloads bundled ``0.2.1`` if unavailable
@@ -40,7 +40,7 @@ Requirements
      - ≥ 3.9
      - Only required for the Python bindings (``python/helix``) and Python API tests
 
-At least one external SAT backend (CaDiCaL, Kissat, or CryptoMiniSat) must be enabled for the standalone bit-vector stack; otherwise CMake configuration fails.
+CaDiCaL ≥ 3.0 is strictly required for the standalone bit-vector stack and bounded string SAT engine (with optional Kissat and CryptoMiniSat backends).
 
 SymFPU (used for IEEE-754 floating-point word-blasting) is vendored under ``third_party/symfpu/``.
 
@@ -100,6 +100,12 @@ All options are declared in ``CMakeLists.txt``:
    * - ``HELIX_ENABLE_LTO``
      - ``ON``
      - Enable interprocedural optimization (IPO/LTO) in Release builds
+   * - ``HELIX_ENABLE_LTO_CACHE``
+     - ``ON``
+     - Enable ThinLTO linker cache for fast incremental Release links
+   * - ``HELIX_ENABLE_PCH``
+     - ``ON``
+     - Use precompiled C++20 STL headers to speed up builds
    * - ``HELIX_ENABLE_ASAN``
      - ``OFF``
      - Enable AddressSanitizer and UndefinedBehaviorSanitizer
@@ -115,9 +121,6 @@ All options are declared in ``CMakeLists.txt``:
    * - ``HELIX_FORCE_BUNDLED_LIBPOLY``
      - ``OFF``
      - Always use bundled LibPoly
-   * - ``HELIX_USE_CADICAL``
-     - ``ON``
-     - Enable CaDiCaL ≥ 3.0 SAT backend
    * - ``HELIX_CADICAL_FALLBACK_DOWNLOAD``
      - ``ON``
      - Auto-download bundled CaDiCaL ``3.1.1`` if system CaDiCaL ≥ 3.0 is missing

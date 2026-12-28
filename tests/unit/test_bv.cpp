@@ -70,11 +70,7 @@ static void test_bv_four_phases() {
     };
     DefaultLogger silent;
     silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
-#ifdef HELIX_HAS_CADICAL
     constexpr std::string_view kBvBackend = "cadical";
-#else
-    constexpr std::string_view kBvBackend = "auto";
-#endif
     auto mk_th = [&](std::string_view logic_name) {
         return std::make_unique<Theory>(Logics::value_of(logic_name));
     };
@@ -159,7 +155,6 @@ static void test_bv_four_phases() {
         chk(BvPreproc::apply_embedded_constraints(*th, emb, skip), "embedded_constraints");
         chk(rw.rewrite(emb[1], {}) == eq5, "embedded_constraints rewrite");
 
-#ifdef HELIX_HAS_CADICAL
         Term* eq7 = th->mk_eq(x, th->bitvec_const(BigInt(7), 8));
         std::vector<Term*> skel{th->mk_or(eq5, eq7), th->mk_not(eq7)};
         std::vector<bool> skskip{false, false};
@@ -171,7 +166,6 @@ static void test_bv_four_phases() {
         std::vector<Term*> skel_u{th->mk_or(p, q), th->mk_or(p, th->mk_not(q)), th->mk_not(p)};
         std::vector<bool> uskip{false, false, false};
         chk(BvPreproc::apply_skeleton_preproc(*th, skel_u, uskip, "cadical"), "skeleton unsat");
-#endif
     }
 
     // 3. Exhaustive Bitwuzla BvInverter Tables 3-7 soundness proof via CaDiCaL:
@@ -1812,11 +1806,7 @@ static void test_bv_phase1_rewrites() {
     };
     DefaultLogger silent;
     silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
-#ifdef HELIX_HAS_CADICAL
     constexpr std::string_view kBvBackend = "cadical";
-#else
-    constexpr std::string_view kBvBackend = "auto";
-#endif
 
     Theory th(Logics::value_of("QF_BV"));
     bv::BvRewriter rw(th);
@@ -1972,11 +1962,7 @@ static void test_bv_phase2_normalize_and_subst() {
     };
     DefaultLogger silent;
     silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
-#ifdef HELIX_HAS_CADICAL
     constexpr std::string_view kBvBackend = "cadical";
-#else
-    constexpr std::string_view kBvBackend = "auto";
-#endif
 
     Theory th(Logics::value_of("QF_BV"));
     bv::BvRewriter rw(th);
@@ -2232,7 +2218,6 @@ static void test_bv_phase3_abstraction_lemmas() {
     }
 
     // 2. Verify bv_mul_square symbolically via CaDiCaL for w = 1..6
-#ifdef HELIX_HAS_CADICAL
     {
         Theory th(Logics::value_of("QF_BV"));
         DefaultLogger silent;
@@ -2247,7 +2232,6 @@ static void test_bv_phase3_abstraction_lemmas() {
             chk(sat->solve() == SatSolver::UNSAT, "symbolic bv_mul_square == bv_mul(x, x)");
         }
     }
-#endif
 
     // 3. Verify wide lazy op lemma actually fires on a violated triple (w = 64)
     {
@@ -4255,11 +4239,7 @@ static void test_bv_bitwuzla_parity_rewrites() {
     };
     DefaultLogger silent;
     silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
-#ifdef HELIX_HAS_CADICAL
     constexpr std::string_view kBvBackend = "cadical";
-#else
-    constexpr std::string_view kBvBackend = "auto";
-#endif
     auto mk_app1 = [](Theory& th, const char* op, Term* a) {
         Sort* s1[1] = {a->sort()};
         return th.term(th.get_function(op, s1), a);
@@ -4634,7 +4614,6 @@ static void test_bv_bitwuzla_parity_rewrites() {
     }
 
     // 7. BvPreproc::apply_skeleton_preproc runs under default "auto" backend when CaDiCaL is present.
-#ifdef HELIX_HAS_CADICAL
     {
         Theory th(Logics::value_of("QF_BV"));
         Sort* bool_s = th.bool_sort();
@@ -4654,7 +4633,6 @@ static void test_bv_bitwuzla_parity_rewrites() {
         bool unsat = BvPreproc::apply_skeleton_preproc(th, as, skip, "auto");
         chk(!unsat && as.size() > before, "skeleton_preproc runs under auto backend and extracts backbone");
     }
-#endif
 
     // 8. AigCnfEncoder 6-clause propagation-complete match_ite and parent_count > 1 guard.
     {
@@ -4745,11 +4723,7 @@ static void test_bv_global_adder_and_shift_rewrites() {
     };
     DefaultLogger silent;
     silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
-#ifdef HELIX_HAS_CADICAL
     constexpr std::string_view kBvBackend = "cadical";
-#else
-    constexpr std::string_view kBvBackend = "auto";
-#endif
     auto mk1 = [](Theory& th, const char* op, Term* a) {
         Sort* s1[1] = {a->sort()};
         return th.term(th.get_function(op, s1), a);
@@ -4922,11 +4896,7 @@ static void test_bv_extract_and_div_zero_rewrites() {
     };
     DefaultLogger silent;
     silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
-#ifdef HELIX_HAS_CADICAL
     constexpr std::string_view kBvBackend = "cadical";
-#else
-    constexpr std::string_view kBvBackend = "auto";
-#endif
     auto mk1 = [](Theory& th, std::string_view op, Term* a) {
         Sort* s1[1] = {a->sort()};
         return th.term(th.get_function(op, s1), a);
@@ -5299,7 +5269,6 @@ static void test_bv_yices2_quick_wins() {
         }
     };
     // 1. AigCnfEncoder: 6-clause propagation-complete ITE.
-#ifdef HELIX_HAS_CADICAL
     {
         DefaultLogger silent;
         silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
@@ -5321,7 +5290,6 @@ static void test_bv_yices2_quick_wins() {
                 "match_ite consensus clauses propagate sv when t == e with c unassigned");
         }
     }
-#endif
 
     // 2. BitBlaster: exhaustive bv_eq / bv_ult / bv_slt / bv_smod + MSB-cut + shifter fixed_part.
     {
@@ -5505,7 +5473,6 @@ static void test_bv_yices2_quick_wins() {
         chk(run_smt(smt) == "unsat\nunsat\nsat\n",
             "lazy 64-bit mul/udiv/smod with level-0 fixed bits + push/pop");
 
-#ifdef HELIX_HAS_CADICAL
         // Verify LRAT proof remains valid on 64-bit lazy bvsmod (fold_fixed disabled in LRAT mode).
         {
             struct CaptureErrLog : LogProxy {
@@ -5542,7 +5509,6 @@ static void test_bv_yices2_quick_wins() {
                                     err, &st),
                 ("lrat lazy bvsmod verify failed: " + err).c_str());
         }
-#endif
     }
 
     // 4. InSearchOpaqueChecker: single-bit BV/Bool UF congruence + Array select congruence + push/pop.

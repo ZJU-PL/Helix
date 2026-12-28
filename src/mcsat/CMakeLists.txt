@@ -1,0 +1,24 @@
+target_sources(helix_core PRIVATE
+    mcsat_types.cpp
+    mcsat_term_table.cpp
+    variable_db.cpp
+    trail.cpp
+    var_queue.cpp
+    watch_list_manager.cpp
+    conflict.cpp
+    bool_plugin.cpp
+    ite_plugin.cpp
+    eq_graph.cpp
+    equality_sensitivity.cpp
+    ff_poly.cpp
+    ff_feasible_set_db.cpp
+    ff_plugin.cpp
+    weak_eq_graph.cpp
+    uf_plugin.cpp
+    na_feasible_set_db.cpp
+    na_plugin.cpp
+    l2o.cpp
+    preprocessor.cpp
+    mcsat_solver.cpp
+    helix_mcsat_bridge.cpp
+)

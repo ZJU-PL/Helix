@@ -15,7 +15,7 @@ See the full **[Helix Documentation](docs/index.rst)** for installation, CLI usa
 
 - CMake ≥ 3.21, Ninja (recommended), C++20 compiler (Clang / GCC)
 - [GMP](https://gmplib.org/) (required)
-- [CaDiCaL](https://github.com/arminbiere/cadical) ≥ 3.0 (required by default when `HELIX_USE_CADICAL=ON`; auto-downloads bundled `3.1.1` if unavailable and `HELIX_CADICAL_FALLBACK_DOWNLOAD=ON`)
+- [CaDiCaL](https://github.com/arminbiere/cadical) ≥ 3.0 (required; auto-downloads bundled `3.1.1` if unavailable and `HELIX_CADICAL_FALLBACK_DOWNLOAD=ON`)
 - Kissat / CryptoMiniSat (optional, auto-detected if installed; selectable via `-o sat-solver=auto|cadical|kissat|cms`)
 
 ## Building (CMake Presets)
@@ -39,8 +39,9 @@ Custom dependency prefixes can be passed via `GMP_ROOT` and `CADICAL_ROOT` (eith
 | Option | Default | Description |
 | --- | --- | --- |
 | `HELIX_ENABLE_LTO` | `ON` | Enable IPO/LTO in Release builds |
+| `HELIX_ENABLE_LTO_CACHE` | `ON` | Enable ThinLTO linker cache for fast incremental Release links |
+| `HELIX_ENABLE_PCH` | `ON` | Use precompiled C++20 STL headers to speed up builds |
 | `HELIX_ENABLE_ASAN` | `OFF` | Enable ASan and UBSan |
-| `HELIX_USE_CADICAL` | `ON` | Use CaDiCaL ≥ 3.0 SAT backend (required unless Kissat or CryptoMiniSat is enabled) |
 | `HELIX_CADICAL_FALLBACK_DOWNLOAD` | `ON` | Download and build bundled CaDiCaL `3.1.1` if system CaDiCaL ≥ 3.0 is unavailable |
 | `HELIX_USE_KISSAT` | `ON` | Enable optional Kissat SAT backend if found |
 | `HELIX_USE_CMS` | `ON` | Enable optional CryptoMiniSat SAT backend if found |
