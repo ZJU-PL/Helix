@@ -1,6 +1,6 @@
 add_executable(helix_run_regress run_regress.cpp)
 target_compile_features(helix_run_regress PRIVATE cxx_std_20)
-target_link_libraries(helix_run_regress PRIVATE Helix::warnings Helix::sanitizers)
+target_link_libraries(helix_run_regress PRIVATE Helix::warnings)
 
 file(GLOB_RECURSE _helix_regress_files
     CONFIGURE_DEPENDS
@@ -14,8 +14,8 @@ list(SORT _helix_regress_files)
 set(_helix_regress_extra_opts "")
 set(_helix_regress_ctest_timeout 30)
 if(HELIX_ENABLE_ASAN)
-    set(_helix_regress_extra_opts "-t" "120000")
-    set(_helix_regress_ctest_timeout 150)
+    set(_helix_regress_extra_opts "-t" "30000")
+    set(_helix_regress_ctest_timeout 45)
 endif()
 
 foreach(_rel IN LISTS _helix_regress_files)

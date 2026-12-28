@@ -29,6 +29,11 @@ target_link_libraries(helix_unit_tests PRIVATE Helix::core Helix::warnings)
 helix_apply_std_pch(helix_unit_tests)
 helix_apply_test_lto(helix_unit_tests)
 
+set(_helix_unit_ctest_timeout 120)
+if(HELIX_ENABLE_ASAN)
+    set(_helix_unit_ctest_timeout 300)
+endif()
+
 foreach(suite IN ITEMS
     core_cc_quant
     proof_interp
@@ -56,5 +61,8 @@ foreach(suite IN ITEMS
     sygus_smart_enum
 )
     add_test(NAME "helix.${suite}" COMMAND helix_unit_tests "${suite}")
-    set_tests_properties("helix.${suite}" PROPERTIES LABELS "unit")
+    set_tests_properties("helix.${suite}" PROPERTIES
+        LABELS "unit"
+        TIMEOUT ${_helix_unit_ctest_timeout}
+    )
 endforeach()

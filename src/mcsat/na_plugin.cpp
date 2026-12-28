@@ -1323,11 +1323,13 @@ void NaPlugin::learn(TrailToken& prop) {
                 lp_feasibility_set_to_interval(union_fs.get(), &var_iv);
                 const TermId x_term = ctx_->var_db().get_term(common_x);
                 const RationalPoly xp = RationalPoly::from_var(x_term);
-                if (var_iv.is_point && lp_value_is_rational(&var_iv.a)) {
-                    LpRational q;
-                    lp_value_get_rational(&var_iv.a, q.ptr());
-                    Rational rv = lp_rational_to_rational(q.ref());
-                    emit_base_lemma(ctx_->terms().mk_rpoly_eq(xp, RationalPoly::from_rational(rv)));
+                if (var_iv.is_point) {
+                    if (lp_value_is_rational(&var_iv.a)) {
+                        LpRational q;
+                        lp_value_get_rational(&var_iv.a, q.ptr());
+                        Rational rv = lp_rational_to_rational(q.ref());
+                        emit_base_lemma(ctx_->terms().mk_rpoly_eq(xp, RationalPoly::from_rational(rv)));
+                    }
                 } else {
                     if (var_iv.a.type != LP_VALUE_MINUS_INFINITY && lp_value_is_rational(&var_iv.a)) {
                         LpRational q;
@@ -1507,12 +1509,14 @@ void NaPlugin::learn(TrailToken& prop) {
                 icp.set_initial_upper(iv, rv, false, -1);
             } else if (feasible_set_db_.get(vid) != nullptr) {
                 feasible_set_db_.approximate_value(vid, &var_iv);
-                if (var_iv.is_point && lp_value_is_rational(&var_iv.a)) {
-                    LpRational q;
-                    lp_value_get_rational(&var_iv.a, q.ptr());
-                    const Rational rv = lp_rational_to_rational(q.ref());
-                    icp.set_initial_lower(iv, rv, false, -1);
-                    icp.set_initial_upper(iv, rv, false, -1);
+                if (var_iv.is_point) {
+                    if (lp_value_is_rational(&var_iv.a)) {
+                        LpRational q;
+                        lp_value_get_rational(&var_iv.a, q.ptr());
+                        const Rational rv = lp_rational_to_rational(q.ref());
+                        icp.set_initial_lower(iv, rv, false, -1);
+                        icp.set_initial_upper(iv, rv, false, -1);
+                    }
                 } else {
                     if (var_iv.a.type != LP_VALUE_MINUS_INFINITY && lp_value_is_rational(&var_iv.a)) {
                         LpRational q;

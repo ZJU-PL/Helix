@@ -5,10 +5,15 @@ on:
     branches: [ main ]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-and-test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -50,7 +55,7 @@ jobs:
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           key: ${{ matrix.os }}-${{ matrix.preset }}
-          max-size: 500M
+          max-size: 2G
 
       - name: Configure
         run: >
@@ -62,8 +67,14 @@ jobs:
       - name: Build
         run: cmake --build --preset "${{ matrix.preset }}" --parallel
 
-      - name: Test
+      - name: Test (unit & api)
         shell: bash
         run: |
           jobs="$(command -v nproc >/dev/null && nproc || sysctl -n hw.ncpu)"
-          ctest --preset "${{ matrix.preset }}" --parallel "${jobs}"
+          ctest --preset "${{ matrix.preset }}" -L "unit|api" --parallel "${jobs}"
+
+      - name: Test (regress)
+        shell: bash
+        run: |
+          jobs="$(command -v nproc >/dev/null && nproc || sysctl -n hw.ncpu)"
+          ctest --preset "${{ matrix.preset }}" -L "regress" --parallel "${jobs}"

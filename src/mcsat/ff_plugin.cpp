@@ -48,14 +48,36 @@ bool FfPlugin::evaluate_constraint(VariableId cstr_var, bool& out_val, uint32_t&
     const VariableDB& vdb = ctx_->var_db();
     uint32_t max_lvl = trail.decision_level_base();
 
+    // Compute max_lvl across ALL variables of the polynomial (not only those visited before
+    // a zero factor short-circuits ff_poly_eval_full), so explain_evaluation always sees
+    // every polynomial variable assigned on the trail at the propagated level.
+    if (wlm_.has_constraint(cstr_var)) {
+        for (VariableId vid : wlm_.get_list(wlm_.get_list_ref(cstr_var)).vars) {
+            if (!has_processed_assignment(vid)) return false;
+            const McsatValue& mv = trail.get_value(vid);
+            if (!mv.is_integer()) return false;
+            const uint32_t lv = trail.get_level(vid);
+            if (lv > max_lvl) max_lvl = lv;
+        }
+    } else {
+        for (const auto& m : n.poly.terms) {
+            for (const auto& [vt, _] : m.vars) {
+                const VariableId vid = vdb.find_var(vt);
+                if (vid == kNullVar || !has_processed_assignment(vid)) return false;
+                const McsatValue& mv = trail.get_value(vid);
+                if (!mv.is_integer()) return false;
+                const uint32_t lv = trail.get_level(vid);
+                if (lv > max_lvl) max_lvl = lv;
+            }
+        }
+    }
+
     auto get_var = [&](TermId vt, BigInt& out_v) -> bool {
         const VariableId vid = vdb.find_var(vt);
         if (vid == kNullVar || !has_processed_assignment(vid)) return false;
         const McsatValue& mv = trail.get_value(vid);
         if (!mv.is_integer()) return false;
         out_v = ff_norm(mv.to_bigint(), p);
-        const uint32_t lv = trail.get_level(vid);
-        if (lv > max_lvl) max_lvl = lv;
         return true;
     };
 

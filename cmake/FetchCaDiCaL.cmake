@@ -45,10 +45,9 @@ set(_helix_cadical_cfg_args "-q")
 if(UNIX)
     list(APPEND _helix_cadical_cfg_args "-fPIC")
 endif()
-if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
-    # Ensure full optimization even when CMAKE_CXX_COMPILER is e.g. Apple's 'c++' wrapper.
-    list(APPEND _helix_cadical_cfg_args "-O3")
-endif()
+# Always build bundled CaDiCaL with full optimization (matching FetchLibPoly's
+# Release build) so Debug/ASan runs do not pay unoptimized SAT overhead.
+list(APPEND _helix_cadical_cfg_args "-O3")
 
 set(_helix_cadical_source_args
     URL "${HELIX_CADICAL_URL}"

@@ -1510,20 +1510,30 @@ std::optional<SynthResult> SmartAstEnumerator::solve(
             ginfos[j].ensure_can_derive(total_S >= other_min ? std::min(max_k[j], total_S - other_min) : 0u);
         }
 
+        std::vector<uint32_t> suffix_min(m + 1, 0);
+        for (size_t j = m; j > 0; --j) {
+            suffix_min[j - 1] =
+                suffix_min[j] + ginfos[j - 1].min_size[conj_.synth_funs[j - 1].grammar.start_nt];
+        }
+
         std::vector<std::vector<uint32_t>> partitions;
         std::vector<uint32_t> cur_ks(m, 0);
         std::function<void(size_t, uint32_t)> gen_parts = [&](size_t idx, uint32_t rem) {
             const NtId snt = conj_.synth_funs[idx].grammar.start_nt;
-            uint32_t lo = ginfos[idx].min_size[snt], hi = std::min(max_k[idx], rem);
+            const uint32_t lo = ginfos[idx].min_size[snt];
+            const uint32_t rem_for_rest = suffix_min[idx + 1];
+            if (rem < lo + rem_for_rest) return;
+            const uint32_t hi = std::min(max_k[idx], rem - rem_for_rest);
+            const auto& cd = ginfos[idx].can_derive[snt];
             if (idx + 1 == m) {
-                if (rem >= lo && rem <= hi && ginfos[idx].can_derive[snt][rem]) {
+                if (rem >= lo && rem <= hi && rem < cd.size() && cd[rem]) {
                     cur_ks[idx] = rem;
                     partitions.push_back(cur_ks);
                 }
                 return;
             }
-            for (uint32_t k = lo; k <= hi; ++k) {
-                if (!ginfos[idx].can_derive[snt][k]) continue;
+            for (uint32_t k = lo; k <= hi && k < cd.size(); ++k) {
+                if (!cd[k]) continue;
                 cur_ks[idx] = k;
                 gen_parts(idx + 1, rem - k);
             }

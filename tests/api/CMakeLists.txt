@@ -1,10 +1,18 @@
+set(_helix_api_ctest_timeout 60)
+if(HELIX_ENABLE_ASAN)
+    set(_helix_api_ctest_timeout 180)
+endif()
+
 add_executable(helix_test_c_api test_c_api.c)
 set_target_properties(helix_test_c_api PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_link_libraries(helix_test_c_api PRIVATE Helix::api)
 target_compile_options(helix_test_c_api PRIVATE -Wall -Wextra -Werror)
 helix_apply_test_lto(helix_test_c_api)
 add_test(NAME helix.c_api COMMAND helix_test_c_api)
-set_tests_properties(helix.c_api PROPERTIES LABELS "api")
+set_tests_properties(helix.c_api PROPERTIES
+    LABELS "api"
+    TIMEOUT ${_helix_api_ctest_timeout}
+)
 
 add_executable(helix_api_tests
     api_test_runner.cpp
@@ -35,7 +43,10 @@ foreach(suite IN ITEMS
     api_parity_r7
 )
     add_test(NAME "helix.${suite}" COMMAND helix_api_tests "${suite}")
-    set_tests_properties("helix.${suite}" PROPERTIES LABELS "api")
+    set_tests_properties("helix.${suite}" PROPERTIES
+        LABELS "api"
+        TIMEOUT ${_helix_api_ctest_timeout}
+    )
 endforeach()
 
 if(HELIX_BUILD_PYTHON AND TARGET helix_shared AND NOT HELIX_ENABLE_ASAN)
@@ -51,6 +62,7 @@ if(HELIX_BUILD_PYTHON AND TARGET helix_shared AND NOT HELIX_ENABLE_ASAN)
             )
             set_tests_properties(helix.python_api PROPERTIES
                 LABELS "api;python"
+                TIMEOUT ${_helix_api_ctest_timeout}
                 ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/src/api/python;HELIX_LIBRARY_PATH=$<TARGET_FILE:helix_shared>"
             )
         endif()
