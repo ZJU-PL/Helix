@@ -310,6 +310,43 @@ void test_e2e_sygus_inv_next_compat() {
         CHECK(r.output.find("(define-fun f") != std::string::npos);
         CHECK(r.output.find("(define-fun g") != std::string::npos);
     }
+
+    // 3g. SyGuS define-fun referencing global declare-var inside inv-constraint (nondet inputs)
+    {
+        auto r = run_script(R"(
+            (set-logic LIA)
+            (synth-inv inv ((x Int) (ok Bool)))
+            (declare-var nondet Int)
+            (define-fun pre ((x Int) (ok Bool)) Bool
+              (and (>= nondet 0) (= x nondet) (= ok (>= x 0))))
+            (define-fun trans ((x Int) (ok Bool) (x! Int) (ok! Bool)) Bool
+              (and (>= nondet 0) (= x! (+ x nondet)) (= ok! (>= x! 0))))
+            (define-fun post ((x Int) (ok Bool)) Bool ok)
+            (inv-constraint inv pre trans post)
+            (check-synth)
+        )", /*sygus_mode=*/true);
+        CHECK(r.rc == 0 && !r.had_error);
+        CHECK(r.output.find("(error") == std::string::npos);
+        CHECK(r.output.find("(define-fun inv") != std::string::npos);
+    }
+
+    // 3h. Pure propositional (set-logic SAT) synth-inv + inv-constraint
+    {
+        auto r = run_script(R"(
+            (set-logic SAT)
+            (synth-inv inv ((a Bool) (b Bool) (ok Bool)))
+            (define-fun pre ((a Bool) (b Bool) (ok Bool)) Bool
+              (and a (not b) (= ok (not (and a b)))))
+            (define-fun trans ((a Bool) (b Bool) (ok Bool) (a! Bool) (b! Bool) (ok! Bool)) Bool
+              (and (= a! b) (= b! a) (= ok! (not (and a! b!)))))
+            (define-fun post ((a Bool) (b Bool) (ok Bool)) Bool ok)
+            (inv-constraint inv pre trans post)
+            (check-synth)
+        )", /*sygus_mode=*/true);
+        CHECK(r.rc == 0 && !r.had_error);
+        CHECK(r.output.find("(error") == std::string::npos);
+        CHECK(r.output.find("(define-fun inv") != std::string::npos);
+    }
 }
 
 // =========================================================================

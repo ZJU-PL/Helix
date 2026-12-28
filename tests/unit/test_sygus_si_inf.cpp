@@ -886,12 +886,168 @@ static void test_sygus_solver_si_integration() {
     ++g_passed;
 }
 
+// ---------------------------------------------------------------------------
+// 6. Advanced CLIA: max16 extremal SI, 10-fun linear DAG SI, 2-arg symmetric SI,
+//    and homogeneous multi-function diagonal CEGIS.
+// ---------------------------------------------------------------------------
+static void test_clia_advanced_si_and_multi() {
+    NullLogger log;
+
+    // 6a. max16 via constructive forward-ITE extremal pre-check (verifies in O(N)).
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptionMap opts(log, false);
+        opts.set(smtlib::CHECK_SYNTH_SOL, true);
+        opts.set(smtlib::SYGUS_SI, true);
+
+        SygusSolver solver(th, opts);
+        constexpr size_t N = 16;
+        std::vector<TermVariable*> params;
+        std::vector<TermVariable*> vars;
+        std::vector<Term*> call_args;
+        for (size_t i = 0; i < N; ++i) {
+            params.push_back(th.create_term_variable("p" + std::to_string(i), th.int_sort()));
+            TermVariable* v = solver.declare_sygus_var("x" + std::to_string(i), th.int_sort());
+            vars.push_back(v);
+            call_args.push_back(v);
+        }
+        FunctionSymbol* f = solver.synth_fun("max16", params, th.int_sort());
+        Term* call = th.term(f, call_args);
+        std::vector<Term*> eqs;
+        for (size_t i = 0; i < N; ++i) {
+            solver.add_constraint(mk_bin(th, smtlib::GEQ, call, vars[i]));
+            eqs.push_back(th.mk_eq(call, vars[i]));
+        }
+        solver.add_constraint(th.mk_or(eqs));
+
+        SynthResult r = solver.check_synth();
+        SI_CHECK(r.status == SynthStatus::SOLUTION && r.solutions.size() == 1);
+        SI_CHECK(solver.last_si_stats().detected_single_inv);
+    }
+
+    // 6b. 10-function single-invocation linear definitional DAG (`f1..f5, g1..g5`).
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptionMap opts(log, false);
+        opts.set(smtlib::CHECK_SYNTH_SOL, true);
+        opts.set(smtlib::SYGUS_SI, true);
+
+        SygusSolver solver(th, opts);
+        auto mk_fn = [&](const std::string& nm) {
+            TermVariable* p1 = th.create_term_variable(nm + "_p1", th.int_sort());
+            TermVariable* p2 = th.create_term_variable(nm + "_p2", th.int_sort());
+            TermVariable* ps[2] = {p1, p2};
+            return solver.synth_fun(nm, ps, th.int_sort());
+        };
+        FunctionSymbol* f1 = mk_fn("f1");
+        FunctionSymbol* f2 = mk_fn("f2");
+        FunctionSymbol* f3 = mk_fn("f3");
+        FunctionSymbol* f4 = mk_fn("f4");
+        FunctionSymbol* f5 = mk_fn("f5");
+        FunctionSymbol* g1 = mk_fn("g1");
+        FunctionSymbol* g2 = mk_fn("g2");
+        FunctionSymbol* g3 = mk_fn("g3");
+        FunctionSymbol* g4 = mk_fn("g4");
+        FunctionSymbol* g5 = mk_fn("g5");
+
+        TermVariable* vx = solver.declare_sygus_var("x", th.int_sort());
+        TermVariable* vy = solver.declare_sygus_var("y", th.int_sort());
+        auto c = [&](FunctionSymbol* fn) { return th.term(fn, vx, vy); };
+        Term* one = th.numeral("1");
+
+        solver.add_constraint(th.mk_eq(mk_bin(th, smtlib::PLUS, c(f1), c(f1)), c(f2)));
+        solver.add_constraint(th.mk_eq(mk_bin(th, smtlib::MINUS, mk_bin(th, smtlib::PLUS, c(f1), c(f2)), vy), c(f3)));
+        solver.add_constraint(th.mk_eq(mk_bin(th, smtlib::PLUS, c(f2), c(f2)), c(f4)));
+        solver.add_constraint(th.mk_eq(mk_bin(th, smtlib::PLUS, c(f4), c(f1)), c(f5)));
+        solver.add_constraint(th.mk_eq(mk_bin(th, smtlib::MINUS, c(f1), vy), c(g1)));
+        solver.add_constraint(th.mk_eq(mk_bin(th, smtlib::PLUS, one, c(g1)), c(g2)));
+        solver.add_constraint(th.mk_eq(mk_bin(th, smtlib::PLUS, one, c(g2)), c(g3)));
+        solver.add_constraint(th.mk_eq(mk_bin(th, smtlib::PLUS, c(g3), c(g3)), c(g4)));
+        solver.add_constraint(th.mk_eq(mk_bin(th, smtlib::PLUS, c(g4), c(f1)), c(g5)));
+
+        SynthResult r = solver.check_synth();
+        SI_CHECK(r.status == SynthStatus::SOLUTION && r.solutions.size() == 10);
+        SI_CHECK(solver.last_si_stats().detected_single_inv);
+    }
+
+    // 6c. 2-argument symmetric linear single-invocation (`f(x,y) = f(y,x)`, large constants).
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptionMap opts(log, false);
+        opts.set(smtlib::CHECK_SYNTH_SOL, true);
+        opts.set(smtlib::SYGUS_SI, true);
+
+        SygusSolver solver(th, opts);
+        TermVariable* px = th.create_term_variable("x", th.int_sort());
+        TermVariable* py = th.create_term_variable("y", th.int_sort());
+        TermVariable* ps[2] = {px, py};
+        FunctionSymbol* f = solver.synth_fun("sym_lin", ps, th.int_sort());
+
+        TermVariable* vx = solver.declare_sygus_var("vx", th.int_sort());
+        TermVariable* vy = solver.declare_sygus_var("vy", th.int_sort());
+        auto lin = [&](Term* t) {
+            return mk_bin(th, smtlib::PLUS, mk_bin(th, smtlib::MUL, t, th.numeral("100")),
+                          th.numeral("1000"));
+        };
+        solver.add_constraint(th.mk_eq(th.term(f, vx, vy), th.term(f, vy, vx)));
+        solver.add_constraint(mk_bin(th, smtlib::LEQ, lin(vx), th.term(f, vx, vy)));
+        solver.add_constraint(mk_bin(th, smtlib::LEQ, lin(vy), th.term(f, vx, vy)));
+
+        SynthResult r = solver.check_synth();
+        SI_CHECK(r.status == SynthStatus::SOLUTION && r.solutions.size() == 1);
+        SI_CHECK(solver.last_si_stats().detected_single_inv);
+    }
+
+    // 6d. Homogeneous 2-function diagonal CEGIS (`f1 = f2 = ite(= x1 x2, 0, 1)`).
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptionMap opts(log, false);
+        opts.set(smtlib::CHECK_SYNTH_SOL, true);
+        opts.set(smtlib::SYGUS_SI, true);
+
+        SygusSolver solver(th, opts);
+        TermVariable* p1a = th.create_term_variable("x1", th.int_sort());
+        TermVariable* p1b = th.create_term_variable("x2", th.int_sort());
+        TermVariable* p2a = th.create_term_variable("y1", th.int_sort());
+        TermVariable* p2b = th.create_term_variable("y2", th.int_sort());
+        TermVariable* ps1[2] = {p1a, p1b};
+        TermVariable* ps2[2] = {p2a, p2b};
+        FunctionSymbol* f1 = solver.synth_fun("h1", ps1, th.int_sort());
+        FunctionSymbol* f2 = solver.synth_fun("h2", ps2, th.int_sort());
+
+        TermVariable* x1 = solver.declare_sygus_var("vx1", th.int_sort());
+        TermVariable* x2 = solver.declare_sygus_var("vx2", th.int_sort());
+        Term* z = th.numeral("0");
+        Term* one = th.numeral("1");
+        Term* c1 = th.term(f1, x1, x2);
+        Term* c2 = th.term(f2, x1, x2);
+        Term* next1 = th.term(f1, mk_bin(th, smtlib::PLUS, x1, c1), mk_bin(th, smtlib::PLUS, x2, c2));
+
+        // Coupled non-SI spec satisfied by `f1 = f2 = ite(= x1 x2, 0, 1)`.
+        solver.add_constraint(th.mk_implies(th.mk_eq(x1, x2), th.mk_and(th.mk_eq(c1, z), th.mk_eq(c2, z))));
+        solver.add_constraint(th.mk_implies(th.mk_not(th.mk_eq(x1, x2)),
+                                            th.mk_and(th.mk_eq(c1, one), th.mk_eq(c2, one))));
+        solver.add_constraint(th.mk_implies(th.mk_not(th.mk_eq(x1, x2)), th.mk_eq(next1, one)));
+
+        SynthResult r = solver.check_synth();
+        SI_CHECK(r.status == SynthStatus::SOLUTION && r.solutions.size() == 2);
+    }
+
+    std::cout << "[PASS] test_clia_advanced_si_and_multi\n";
+    ++g_passed;
+}
+
 int run_sygus_si_inf_tests() {
     test_single_inv_clia();
     test_single_inv_lra_bv_and_infeasible();
     test_sygus_reconstruct();
     test_sygus_inference();
     test_sygus_solver_si_integration();
+    test_clia_advanced_si_and_multi();
     std::cout << "All " << g_passed << " sygus_si_inf tests passed!\n";
     return 0;
 }

@@ -22,7 +22,7 @@ struct SingleInvOptions {
     bool check_synth_sol = false;
     bool enable_qe_preproc = true;      // Eliminate extra LRA universal vars via lra_qe
     uint32_t max_branches = 48;         // Max ITE decision-list branches before fallback
-    int64_t step_timeout_ms = 1000;     // Per-SMT-query timeout
+    int64_t step_timeout_ms = 3000;     // Per-SMT-query timeout
     ReconstructOptions reconstruct_opts;
     std::string sat_solver = "auto";
     const TimeoutHandler* timeout = nullptr;
@@ -91,6 +91,10 @@ public:
 private:
     bool is_timed_out() const noexcept;
     int64_t effective_step_timeout_ms() const noexcept;
+    std::optional<SynthResult> try_solve_multi_fun_si(const SynthConjecture& conj,
+                                                      SynthVerifier* opt_verifier);
+    std::optional<SynthResult> try_solve_symmetric_2arg_si(const SynthConjecture& conj,
+                                                           SynthVerifier* opt_verifier);
     std::optional<Term*> check_guard_at_point(Term* guard_x,
                                               std::span<TermVariable* const> formal_params,
                                               const SamplePoint& pt,

@@ -587,9 +587,21 @@ Sort* ChcTermTranslator::translate_sort(Sort* s) {
         sort_map_[s] = np;
         return np;
     }
-    if (rs->is_bool_sort()) return sort_map_[s] = dst_.bool_sort();
-    if (rs->is_int_sort()) return sort_map_[s] = dst_.int_sort();
-    if (rs->is_real_sort()) return sort_map_[s] = dst_.real_sort();
+    if (rs->is_bool_sort()) {
+        Sort* bs = dst_.bool_sort();
+        if (!bs) throw SMTLIBException("ChcTermTranslator: destination theory lacks Bool sort");
+        return sort_map_[s] = bs;
+    }
+    if (rs->is_int_sort()) {
+        Sort* is = dst_.int_sort();
+        if (!is) throw SMTLIBException("ChcTermTranslator: destination theory lacks Int sort");
+        return sort_map_[s] = is;
+    }
+    if (rs->is_real_sort()) {
+        Sort* rd = dst_.real_sort();
+        if (!rd) throw SMTLIBException("ChcTermTranslator: destination theory lacks Real sort");
+        return sort_map_[s] = rd;
+    }
     if (rs->is_bitvec_sort()) return sort_map_[s] = dst_.get_bitvec_sort(rs->bitvec_width());
     if (rs->is_fp_sort()) return sort_map_[s] = dst_.get_fp_sort(rs->fp_exp_width(), rs->fp_sig_width());
     if (rs->is_rm_sort()) return sort_map_[s] = dst_.get_rm_sort();

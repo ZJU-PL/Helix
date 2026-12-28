@@ -741,7 +741,7 @@ SynthResult SygusSolver::run_synthesis(bool is_next) {
         // Fast path 1b: Single-Invocation synthesis (`SingleInvSolver` + `SygusReconstruct`).
         // Skipped on `check-synth-next`, streaming mode, or size-bounded runs (`max_sz > 0`).
         if (!is_next && opts_.sygus_si() && max_sz == 0 && !opts_.sygus_stream() &&
-            conj.synth_funs.size() == 1 && conj.rec_fun_axioms.empty()) {
+            !conj.synth_funs.empty() && conj.rec_fun_axioms.empty()) {
             SingleInvOptions si_opts;
             si_opts.rewrite_level = to_rewrite_level(opts_.sygus_rewriter());
             si_opts.minimize_grammar = opts_.sygus_min_grammar();

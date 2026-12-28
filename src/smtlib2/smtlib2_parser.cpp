@@ -829,6 +829,13 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& filename) {
                 push_var_scope();
                 Term* body = nullptr;
                 try {
+                    // SyGuS-IF allows `define-fun` bodies (e.g. `init`/`trans` in inv-constraint)
+                    // to reference globally declared `declare-var` symbols; formal params shadow them.
+                    if (sygus_mode_) {
+                        for (const auto& [_, tv] : fp_vars_) {
+                            bind_var(tv->name(), tv);
+                        }
+                    }
                     for (TermVariable* v : vars) bind_var(v->name(), v);
                     body = parse_term(lex);
                     pop_var_scope();

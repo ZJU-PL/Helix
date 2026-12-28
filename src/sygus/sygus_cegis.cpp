@@ -1320,6 +1320,91 @@ SynthResult CegisEngine::solve_multi(SynthVerifier& verifier,
     std::unordered_set<std::vector<Term*>, TermVecHash> rejected_tuples;
     bool saw_incomplete = false;
 
+    // Detect homogeneous multi-function conjectures (identical parameter sorts, return sort,
+    // and unrestricted grammars) so we can probe diagonal identical-function tuples `(t, ..., t)`
+    // at each newly loaded size `s` before paying exponential Cartesian product cost up to `n * s`.
+    bool can_probe_diagonal = (n_funs >= 2 && !conj_.synth_funs[0].has_user_grammar);
+    for (size_t i = 1; i < n_funs && can_probe_diagonal; ++i) {
+        const auto& sf0 = conj_.synth_funs[0];
+        const auto& sfi = conj_.synth_funs[i];
+        if (sfi.has_user_grammar || sfi.ret_sort != sf0.ret_sort ||
+            sfi.params.size() != sf0.params.size()) {
+            can_probe_diagonal = false;
+            break;
+        }
+        for (size_t k = 0; k < sf0.params.size(); ++k) {
+            if (sfi.params[k]->sort() != sf0.params[k]->sort()) {
+                can_probe_diagonal = false;
+                break;
+            }
+        }
+    }
+    uint32_t diag_probed_max_sz = 0;
+
+    auto evaluate_tuple = [&](const std::vector<Term*>& tuple) -> std::optional<SynthResult> {
+        ++stats_.candidates_enumerated;
+        if (rejected_tuples.count(tuple)) return std::nullopt;
+
+        // Collect AnyConstant holes across tuple.
+        std::vector<std::vector<TermVariable*>> hpf(n_funs);
+        size_t total_holes = 0;
+        for (size_t k = 0; k < n_funs; ++k) {
+            hpf[k] = enums[k]->collect_any_const_holes(tuple[k]);
+            total_holes += hpf[k].size();
+        }
+
+        if (total_holes > 0) {
+            if (!opts_.repair_const || total_holes > 3) {
+                saw_incomplete = true;
+                rejected_tuples.insert(tuple);
+                return std::nullopt;
+            }
+            ++stats_.repair_calls;
+            auto rres = repair_const.repair(
+                tuple, hpf, cex_points_, blocked_solutions, opts_.repair_timeout_ms);
+            if (rres.status == SygusRepairConst::RepairResult::Status::REPAIRED) {
+                ++stats_.repair_successes;
+                return finalize_solution(rres.concrete_bodies, verifier);
+            }
+            if (rres.status == SygusRepairConst::RepairResult::Status::UNKNOWN) {
+                saw_incomplete = true;
+            }
+            for (const auto& nvr : rres.new_cexes) {
+                if (!contains_point_vec(cex_points_, nvr.cex_point)) {
+                    cex_points_.push_back(nvr.cex_point);
+                }
+            }
+            rejected_tuples.insert(tuple);
+            return std::nullopt;
+        }
+
+        if (!passes_counterexamples(tuple, cex_points_)) {
+            ++stats_.prefilter_rejected;
+            rejected_tuples.insert(tuple);
+            return std::nullopt;
+        }
+
+        if (!blocked_solutions.empty() &&
+            !is_distinct_from_blocked(tuple, blocked_solutions, verifier)) {
+            rejected_tuples.insert(tuple);
+            return std::nullopt;
+        }
+
+        VerifyResult vr = verifier.verify(tuple, opts_.verify_timeout_ms);
+        if (vr.status == LBool::UNSAT) {
+            return finalize_solution(tuple, verifier);
+        }
+        if (vr.status == LBool::SAT) {
+            if (!contains_point_vec(cex_points_, vr.cex_point)) {
+                cex_points_.push_back(std::move(vr.cex_point));
+            }
+        } else {
+            saw_incomplete = true;
+        }
+        rejected_tuples.insert(tuple);
+        return std::nullopt;
+    };
+
     // Enumerate tuples in ascending total-size sum order (fair product search).
     for (uint32_t total_budget = min_sum;; ++total_budget) {
         if (is_timed_out()) {
@@ -1348,6 +1433,44 @@ SynthResult CegisEngine::solve_multi(SynthVerifier& verifier,
             return SynthResult{SynthStatus::NO_SOLUTION, {}};
         }
 
+        // Fast diagonal probe on newly loaded sizes for homogeneous multi-function specs.
+        if (can_probe_diagonal && max_loaded_size[0] > diag_probed_max_sz) {
+            std::vector<Term*> diag_tuple(n_funs, nullptr);
+            for (uint32_t sz = diag_probed_max_sz + 1; sz <= max_loaded_size[0]; ++sz) {
+                if (sz >= by_size[0].size() || by_size[0][sz].empty()) continue;
+                for (Term* cand : by_size[0][sz]) {
+                    if (is_timed_out()) return SynthResult{SynthStatus::UNKNOWN, {}};
+                    if (opts_.max_candidates > 0 &&
+                        stats_.candidates_enumerated >= opts_.max_candidates) {
+                        return SynthResult{SynthStatus::UNKNOWN, {}};
+                    }
+                    if (!passes_solo_constraints(0, cand)) continue;
+                    diag_tuple[0] = cand;
+                    bool solo_ok = true;
+                    for (size_t k = 1; k < n_funs; ++k) {
+                        Term* mapped = cand;
+                        std::unordered_map<TermVariable*, Term*> rename;
+                        for (size_t pi = 0; pi < conj_.synth_funs[0].params.size(); ++pi) {
+                            if (conj_.synth_funs[0].params[pi] != conj_.synth_funs[k].params[pi]) {
+                                rename[conj_.synth_funs[0].params[pi]] = conj_.synth_funs[k].params[pi];
+                            }
+                        }
+                        if (!rename.empty()) mapped = substitute_term(th_, cand, rename);
+                        if (!passes_solo_constraints(k, mapped)) {
+                            solo_ok = false;
+                            break;
+                        }
+                        diag_tuple[k] = mapped;
+                    }
+                    if (!solo_ok) continue;
+                    if (auto res = evaluate_tuple(diag_tuple); res.has_value()) {
+                        return *res;
+                    }
+                }
+            }
+            diag_probed_max_sz = max_loaded_size[0];
+        }
+
         // Backtrack over size partitions `sum(sz_i) == total_budget` and candidate tuples.
         std::vector<Term*> cur_tuple(n_funs, nullptr);
         std::optional<SynthResult> found;
@@ -1357,68 +1480,7 @@ SynthResult CegisEngine::solve_multi(SynthVerifier& verifier,
             if (opts_.max_candidates > 0 && stats_.candidates_enumerated >= opts_.max_candidates) return;
 
             if (fi == n_funs) {
-                ++stats_.candidates_enumerated;
-                if (rejected_tuples.count(cur_tuple)) return;
-
-                // Collect AnyConstant holes across tuple.
-                std::vector<std::vector<TermVariable*>> hpf(n_funs);
-                size_t total_holes = 0;
-                for (size_t k = 0; k < n_funs; ++k) {
-                    hpf[k] = enums[k]->collect_any_const_holes(cur_tuple[k]);
-                    total_holes += hpf[k].size();
-                }
-
-                if (total_holes > 0) {
-                    if (!opts_.repair_const || total_holes > 3) {
-                        saw_incomplete = true;
-                        rejected_tuples.insert(cur_tuple);
-                        return;
-                    }
-                    ++stats_.repair_calls;
-                    auto rres = repair_const.repair(
-                        cur_tuple, hpf, cex_points_, blocked_solutions, opts_.repair_timeout_ms);
-                    if (rres.status == SygusRepairConst::RepairResult::Status::REPAIRED) {
-                        ++stats_.repair_successes;
-                        found = finalize_solution(rres.concrete_bodies, verifier);
-                        return;
-                    }
-                    if (rres.status == SygusRepairConst::RepairResult::Status::UNKNOWN) {
-                        saw_incomplete = true;
-                    }
-                    for (const auto& nvr : rres.new_cexes) {
-                        if (!contains_point_vec(cex_points_, nvr.cex_point)) {
-                            cex_points_.push_back(nvr.cex_point);
-                        }
-                    }
-                    rejected_tuples.insert(cur_tuple);
-                    return;
-                }
-
-                if (!passes_counterexamples(cur_tuple, cex_points_)) {
-                    ++stats_.prefilter_rejected;
-                    rejected_tuples.insert(cur_tuple);
-                    return;
-                }
-
-                if (!blocked_solutions.empty() &&
-                    !is_distinct_from_blocked(cur_tuple, blocked_solutions, verifier)) {
-                    rejected_tuples.insert(cur_tuple);
-                    return;
-                }
-
-                VerifyResult vr = verifier.verify(cur_tuple, opts_.verify_timeout_ms);
-                if (vr.status == LBool::UNSAT) {
-                    found = finalize_solution(cur_tuple, verifier);
-                    return;
-                }
-                if (vr.status == LBool::SAT) {
-                    if (!contains_point_vec(cex_points_, vr.cex_point)) {
-                        cex_points_.push_back(std::move(vr.cex_point));
-                    }
-                } else {
-                    saw_incomplete = true;
-                }
-                rejected_tuples.insert(cur_tuple);
+                found = evaluate_tuple(cur_tuple);
                 return;
             }
 

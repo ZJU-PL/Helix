@@ -17,6 +17,8 @@ Logics Logics::horn_logic() {
 
 Logics Logics::value_of(std::string_view logic) {
     if (logic == "CORE") return core_logic();
+    if (logic == "SAT") return Logics("SAT", QU);
+    if (logic == "QF_SAT") return Logics("QF_SAT", 0);
     if (logic == "ALL") return all_logic();
     if (logic == "QF_ALL") {
         return Logics("QF_ALL", NA | IA | RA | BV | UF | AX | FP | DT | S | FF);
