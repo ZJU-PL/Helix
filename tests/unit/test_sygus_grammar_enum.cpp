@@ -1360,7 +1360,7 @@ void test_enumerator_shape_mode_and_top_exclusions() {
 
 } // namespace
 
-int main() {
+int run_sygus_grammar_enum_tests() {
     test_grammar_ir_and_helpers();
     test_grammar_cons_all_sorts();
     test_grammar_norm_and_redundancy();

@@ -556,7 +556,7 @@ void test_options_and_incremental_push_pop() {
 
 } // namespace
 
-int main() {
+int run_sygus_inst_tests() {
     test_quantified_nia();
     test_quantified_fp();
     test_quantified_bv();

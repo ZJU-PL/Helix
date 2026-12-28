@@ -664,7 +664,7 @@ static void test_find_synth_rewrite_input_and_query() {
     ++g_passed;
 }
 
-int main() {
+int run_find_synth_tests() {
     test_sampler_multi_theory_and_partiality();
     test_lazy_trie();
     test_find_synth_enum_and_rewrite();

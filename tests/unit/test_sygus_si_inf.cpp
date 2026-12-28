@@ -886,7 +886,7 @@ static void test_sygus_solver_si_integration() {
     ++g_passed;
 }
 
-int main() {
+int run_sygus_si_inf_tests() {
     test_single_inv_clia();
     test_single_inv_lra_bv_and_infeasible();
     test_sygus_reconstruct();

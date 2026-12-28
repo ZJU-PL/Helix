@@ -792,7 +792,7 @@ void test_strict_verifier_and_push_pop() {
 
 } // namespace
 
-int main() {
+int run_sygus_core_tests() {
     test_clia_max2_and_max3();
     test_any_constant_repair();
     test_bv_synthesis();

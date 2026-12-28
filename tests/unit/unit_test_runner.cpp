@@ -15,6 +15,16 @@ int run_infra_tests();
 int run_opt_tests();
 int run_mcsat_tests();
 int run_chc_tests();
+int run_sygus_wave1_infra_tests();
+int run_sygus_grammar_enum_tests();
+int run_find_synth_tests();
+int run_sygus_core_tests();
+int run_sygus_abduct_tests();
+int run_sygus_inst_tests();
+int run_sygus_pbe_unif_tests();
+int run_sygus_si_inf_tests();
+int run_sygus_e2e_tests();
+int run_sygus_smart_enum_tests();
 
 namespace {
 
@@ -35,9 +45,19 @@ constexpr TestSuite kSuites[] = {
     {"mbp_ef",        run_mbp_ef_tests},
     {"parser",        run_parser_tests},
     {"infra",         run_infra_tests},
-    {"opt",           run_opt_tests},
-    {"mcsat",         run_mcsat_tests},
-    {"chc",           run_chc_tests},
+    {"opt",               run_opt_tests},
+    {"mcsat",             run_mcsat_tests},
+    {"chc",               run_chc_tests},
+    {"sygus_wave1_infra", run_sygus_wave1_infra_tests},
+    {"sygus_grammar_enum",run_sygus_grammar_enum_tests},
+    {"find_synth",        run_find_synth_tests},
+    {"sygus_core",        run_sygus_core_tests},
+    {"sygus_abduct",      run_sygus_abduct_tests},
+    {"sygus_inst",        run_sygus_inst_tests},
+    {"sygus_pbe_unif",    run_sygus_pbe_unif_tests},
+    {"sygus_si_inf",      run_sygus_si_inf_tests},
+    {"sygus_e2e",         run_sygus_e2e_tests},
+    {"sygus_smart_enum",  run_sygus_smart_enum_tests},
 };
 
 void print_suites(std::ostream& out) {

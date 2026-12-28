@@ -642,7 +642,7 @@ void test_option_gating() {
 
 } // namespace
 
-int main() {
+int run_sygus_pbe_unif_tests() {
     test_unif_data_structures();
     test_pbe_contradictions_and_multifun();
     test_pbe_strings();

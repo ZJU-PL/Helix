@@ -301,9 +301,8 @@ if(HELIX_BUILD_SHARED)
     )
 endif()
 
-if(HELIX_IPO_ENABLED)
-    set_property(TARGET helix_core PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-endif()
+helix_apply_std_pch(helix_core)
+helix_apply_lto(helix_core)
 
 install(TARGETS helix_core helix_warnings helix_sanitizers
     EXPORT HelixTargets
@@ -355,9 +354,8 @@ if(HELIX_BUILD_C_API)
             VISIBILITY_INLINES_HIDDEN ON
         )
     endif()
-    if(HELIX_IPO_ENABLED)
-        set_property(TARGET helix_api PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-    endif()
+    helix_apply_std_pch(helix_api)
+    helix_apply_lto(helix_api)
     install(TARGETS helix_api
         EXPORT HelixTargets
         ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
@@ -411,9 +409,8 @@ if(HELIX_BUILD_SHARED)
     elseif(UNIX)
         target_link_options(helix_shared PRIVATE "LINKER:--exclude-libs,ALL")
     endif()
-    if(HELIX_IPO_ENABLED)
-        set_property(TARGET helix_shared PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-    endif()
+    helix_apply_std_pch(helix_shared)
+    helix_apply_lto(helix_shared)
     install(TARGETS helix_shared
         EXPORT HelixTargets
         ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
@@ -433,9 +430,7 @@ if(HELIX_BUILD_CLI)
     add_executable(helix main.cpp)
     add_executable(Helix::helix ALIAS helix)
     target_link_libraries(helix PRIVATE helix_core helix_warnings)
-    if(HELIX_IPO_ENABLED)
-        set_property(TARGET helix PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-    endif()
+    helix_apply_lto(helix)
     install(TARGETS helix EXPORT HelixTargets RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 
@@ -443,8 +438,6 @@ if(HELIX_BUILD_PROOFCHECK)
     add_executable(helix_proofcheck proof/checker_main.cpp)
     add_executable(Helix::proofcheck ALIAS helix_proofcheck)
     target_link_libraries(helix_proofcheck PRIVATE helix_core helix_warnings)
-    if(HELIX_IPO_ENABLED)
-        set_property(TARGET helix_proofcheck PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-    endif()
+    helix_apply_lto(helix_proofcheck)
     install(TARGETS helix_proofcheck EXPORT HelixTargets RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()

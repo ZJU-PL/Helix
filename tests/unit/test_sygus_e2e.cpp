@@ -641,7 +641,7 @@ void test_e2e_sygus_inference() {
 
 } // namespace
 
-int main() {
+int run_sygus_e2e_tests() {
     test_e2e_sygus_clia();
     test_e2e_sygus_anyconst_pbe();
     test_e2e_sygus_inv_next_compat();

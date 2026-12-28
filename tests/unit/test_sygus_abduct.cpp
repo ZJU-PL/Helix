@@ -937,7 +937,7 @@ static void test_filter_modes_nonrecursive_and_arrays() {
     ++g_passed;
 }
 
-int main() {
+int run_sygus_abduct_tests() {
     test_core_index_trie();
     test_lia_and_lra_abduction();
     test_restricted_grammar_no_and_and_strength_filter();

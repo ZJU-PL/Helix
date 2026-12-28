@@ -12,6 +12,9 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 # Build options
 # ---------------------------------------------------------------------------
 option(HELIX_ENABLE_LTO "Enable interprocedural optimization (LTO) in Release builds" ON)
+option(HELIX_ENABLE_LTO_CACHE "Enable ThinLTO linker cache to accelerate incremental Release links" ON)
+option(HELIX_ENABLE_LTO_TESTS "Enable LTO compilation on unit/API test sources when HELIX_ENABLE_LTO=ON" OFF)
+option(HELIX_ENABLE_PCH "Use precompiled standard library headers to speed up C++ compilation" ON)
 option(HELIX_ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(HELIX_USE_MPFR "Use MPFR for fast concrete floating-point arithmetic (falls back to SymFPU+GMP when unavailable)" ON)
 option(HELIX_USE_LIBPOLY "Enable MCSAT nonlinear arithmetic solver using LibPoly" ON)
@@ -193,6 +196,72 @@ if(HELIX_ENABLE_LTO AND PROJECT_IS_TOP_LEVEL)
         message(STATUS "Helix: IPO/LTO not supported: ${_helix_ipo_err}")
     endif()
 endif()
+
+set(HELIX_LTO_CACHE_DIR "${CMAKE_BINARY_DIR}/lto_cache")
+if(HELIX_IPO_ENABLED AND HELIX_ENABLE_LTO_CACHE)
+    file(MAKE_DIRECTORY "${HELIX_LTO_CACHE_DIR}")
+endif()
+
+function(helix_apply_lto_cache target)
+    if(HELIX_IPO_ENABLED AND HELIX_ENABLE_LTO_CACHE)
+        if(APPLE)
+            target_link_options(${target} PRIVATE
+                "$<$<CONFIG:Release>:LINKER:-cache_path_lto,${HELIX_LTO_CACHE_DIR}>"
+            )
+        elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_EXE_LINKER_FLAGS MATCHES "lld")
+            target_link_options(${target} PRIVATE
+                "$<$<CONFIG:Release>:LINKER:--thinlto-cache-dir=${HELIX_LTO_CACHE_DIR}>"
+            )
+        endif()
+    endif()
+endfunction()
+
+function(helix_apply_lto target)
+    if(HELIX_IPO_ENABLED)
+        set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+        get_target_property(_tgt_type ${target} TYPE)
+        if(_tgt_type STREQUAL "EXECUTABLE" OR _tgt_type STREQUAL "SHARED_LIBRARY")
+            helix_apply_lto_cache(${target})
+        endif()
+    endif()
+endfunction()
+
+function(helix_apply_test_lto target)
+    if(HELIX_IPO_ENABLED)
+        if(HELIX_ENABLE_LTO_TESTS)
+            set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+        endif()
+        # Even when test objects are not compiled with LTO, they link against LTO helix_core,
+        # so enabling the ThinLTO linker cache avoids re-running backend codegen across targets.
+        helix_apply_lto_cache(${target})
+    endif()
+endfunction()
+
+function(helix_apply_std_pch target)
+    if(HELIX_ENABLE_PCH)
+        target_precompile_headers(${target} PRIVATE
+            <algorithm>
+            <array>
+            <cstdint>
+            <functional>
+            <iostream>
+            <limits>
+            <map>
+            <memory>
+            <optional>
+            <set>
+            <span>
+            <sstream>
+            <string>
+            <string_view>
+            <unordered_map>
+            <unordered_set>
+            <utility>
+            <variant>
+            <vector>
+        )
+    endif()
+endfunction()
 
 # ---------------------------------------------------------------------------
 # Subdirectories

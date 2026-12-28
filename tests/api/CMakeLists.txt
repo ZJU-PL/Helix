@@ -2,9 +2,7 @@ add_executable(helix_test_c_api test_c_api.c)
 set_target_properties(helix_test_c_api PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_link_libraries(helix_test_c_api PRIVATE Helix::api)
 target_compile_options(helix_test_c_api PRIVATE -Wall -Wextra -Werror)
-if(HELIX_IPO_ENABLED)
-    set_property(TARGET helix_test_c_api PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-endif()
+helix_apply_test_lto(helix_test_c_api)
 add_test(NAME helix.c_api COMMAND helix_test_c_api)
 set_tests_properties(helix.c_api PROPERTIES LABELS "api")
 
@@ -22,9 +20,8 @@ add_executable(helix_api_tests
 )
 target_compile_features(helix_api_tests PRIVATE cxx_std_20)
 target_link_libraries(helix_api_tests PRIVATE Helix::api Helix::warnings)
-if(HELIX_IPO_ENABLED)
-    set_property(TARGET helix_api_tests PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-endif()
+helix_apply_std_pch(helix_api_tests)
+helix_apply_test_lto(helix_api_tests)
 
 foreach(suite IN ITEMS
     cpp_api

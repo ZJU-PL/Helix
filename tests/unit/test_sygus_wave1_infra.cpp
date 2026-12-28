@@ -726,7 +726,7 @@ void test_example_eval_cache() {
 
 } // namespace
 
-int main() {
+int run_sygus_wave1_infra_tests() {
     test_term_translator_sorts_and_constants();
     test_term_translator_datatypes_and_binders();
     test_term_translator_define_fun_and_clone_solver();

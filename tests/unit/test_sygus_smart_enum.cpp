@@ -1102,7 +1102,7 @@ void test_smart_enum_enhancements() {
 
 } // namespace
 
-int main() {
+int run_sygus_smart_enum_tests() {
     test_coupled_nested_inverse_lia_and_bv8();
     test_coupled_linear_with_any_constant();
     test_coupled_nested_disjoint_grammars();
