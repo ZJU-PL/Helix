@@ -28,6 +28,7 @@ int run_sygus_smart_enum_tests();
 int run_induct_tests();
 int run_fmb_tests();
 int run_fo_tests();
+int run_tptp_tests();
 
 namespace {
 
@@ -64,6 +65,7 @@ constexpr TestSuite kSuites[] = {
     {"induct",            run_induct_tests},
     {"fmb",               run_fmb_tests},
     {"fo",                run_fo_tests},
+    {"tptp",              run_tptp_tests},
 };
 
 void print_suites(std::ostream& out) {

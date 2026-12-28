@@ -39,6 +39,7 @@ add_subdirectory(interpolate)
 add_subdirectory(util)
 add_subdirectory(smtlib2)
 add_subdirectory(dimacs)
+add_subdirectory(tptp)
 
 function(helix_link_dep target dep_target is_bundled ext_dep lib_file install_lib_name)
     if(${is_bundled})

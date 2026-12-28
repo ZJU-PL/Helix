@@ -5,6 +5,7 @@
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/portfolio_driver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
+#include "tptp/tptp_driver.hpp"
 #include "util/logger.hpp"
 #include "util/signal_handler.hpp"
 
@@ -36,6 +37,7 @@ static void usage() {
         << "  -smt2                Parse input as SMTLIB 2 script.\n"
         << "  -horn                Parse input as CHC/Horn SMTLIB 2 (implicit HORN logic & EOF check-sat).\n"
         << "  -sygus, --sygus      Parse input as SyGuS-IF synthesis script (auto-enabled for .sl/.sy).\n"
+        << "  -tptp, --tptp        Parse input as TPTP (CNF/FOF/TFF) benchmark (auto-enabled for .p/.tptp).\n"
         << "  -d                   Parse input as DIMACS benchmark.\n"
         << "  -wcnf                Parse input as MaxSAT WCNF benchmark.\n"
         << "  -opb                 Parse input as Pseudo-Boolean OPB benchmark.\n"
@@ -70,10 +72,12 @@ int main(int argc, char** argv) {
     DefaultLogger logger;
     OptionMap options(logger, true);
 
-    enum class Mode { SMT2, DIMACS, WCNF, OPB, LP };
+    enum class Mode { SMT2, DIMACS, WCNF, OPB, LP, TPTP };
     Mode mode = Mode::SMT2;
+    bool mode_explicit = false;
     bool horn_mode = false;
     bool sygus_mode = false;
+    bool user_set_side_engines = false;
     std::vector<std::pair<std::string, std::string>> pending_opts;
     bool ddfriendly = false;
     bool print_stats = false;
@@ -106,29 +110,41 @@ int main(int argc, char** argv) {
         } else if (arg == "-o" && i + 1 < argc) {
             std::string opt = argv[++i];
             size_t eq = opt.find('=');
-            if (eq == std::string::npos) {
-                pending_opts.emplace_back(":" + opt, "true");
-            } else {
-                pending_opts.emplace_back(":" + opt.substr(0, eq), opt.substr(eq + 1));
+            std::string opt_key = (eq == std::string::npos) ? (":" + opt) : (":" + opt.substr(0, eq));
+            std::string opt_val = (eq == std::string::npos) ? "true" : opt.substr(eq + 1);
+            if (opt_key == smtlib::FO_SUP_MODE || opt_key == smtlib::FMB_MODE ||
+                opt_key == smtlib::INDUCT_MODE || opt_key == smtlib::FO_SINE) {
+                user_set_side_engines = true;
             }
+            pending_opts.emplace_back(std::move(opt_key), std::move(opt_val));
         } else if (arg == "-smt2") {
             mode = Mode::SMT2;
+            mode_explicit = true;
         } else if (arg == "-horn" || arg == "--horn" || arg == "--chc") {
             mode = Mode::SMT2;
+            mode_explicit = true;
             horn_mode = true;
         } else if (arg == "-sygus" || arg == "--sygus") {
             mode = Mode::SMT2;
+            mode_explicit = true;
             sygus_mode = true;
+        } else if (arg == "-tptp" || arg == "--tptp") {
+            mode = Mode::TPTP;
+            mode_explicit = true;
         } else if (arg == "-d") {
             mode = Mode::DIMACS;
+            mode_explicit = true;
         } else if (arg == "-wcnf") {
             mode = Mode::WCNF;
+            mode_explicit = true;
             pending_opts.emplace_back(smtlib::PRODUCE_MODELS, "true");
         } else if (arg == "-opb") {
             mode = Mode::OPB;
+            mode_explicit = true;
             pending_opts.emplace_back(smtlib::PRODUCE_MODELS, "true");
         } else if (arg == "-lp") {
             mode = Mode::LP;
+            mode_explicit = true;
             pending_opts.emplace_back(smtlib::PRODUCE_MODELS, "true");
         } else if (arg == "-ddfriendly") {
             ddfriendly = true;
@@ -173,18 +189,25 @@ int main(int argc, char** argv) {
         } else if (arg == "--sygus-stream") {
             pending_opts.emplace_back(smtlib::SYGUS_STREAM, "true");
         } else if (arg == "--induct") {
+            user_set_side_engines = true;
             pending_opts.emplace_back(smtlib::INDUCT_MODE, "try");
         } else if (constexpr std::string_view pfx = "--induct="; arg.rfind(pfx, 0) == 0) {
+            user_set_side_engines = true;
             pending_opts.emplace_back(smtlib::INDUCT_MODE, arg.substr(pfx.size()));
         } else if (arg == "--fmb") {
+            user_set_side_engines = true;
             pending_opts.emplace_back(smtlib::FMB_MODE, "try");
         } else if (constexpr std::string_view pfx = "--fmb="; arg.rfind(pfx, 0) == 0) {
+            user_set_side_engines = true;
             pending_opts.emplace_back(smtlib::FMB_MODE, arg.substr(pfx.size()));
         } else if (arg == "--fo-sup") {
+            user_set_side_engines = true;
             pending_opts.emplace_back(smtlib::FO_SUP_MODE, "try");
         } else if (constexpr std::string_view pfx = "--fo-sup="; arg.rfind(pfx, 0) == 0) {
+            user_set_side_engines = true;
             pending_opts.emplace_back(smtlib::FO_SUP_MODE, arg.substr(pfx.size()));
         } else if (arg == "--fo-sine") {
+            user_set_side_engines = true;
             pending_opts.emplace_back(smtlib::FO_SINE, "true");
         } else if (arg == "--use-portfolio") {
             use_portfolio = true;
@@ -223,21 +246,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    auto has_sygus_extension = [](std::string_view path) -> bool {
-        auto ends_ci = [&](std::string_view suffix) {
-            if (path.size() < suffix.size()) return false;
-            const size_t off = path.size() - suffix.size();
-            for (size_t j = 0; j < suffix.size(); ++j) {
-                const auto a = static_cast<unsigned char>(path[off + j]);
-                const auto b = static_cast<unsigned char>(suffix[j]);
-                if (std::tolower(a) != std::tolower(b)) return false;
-            }
-            return true;
-        };
-        return ends_ci(".sl") || ends_ci(".sy");
+    auto ends_ci = [](std::string_view path, std::string_view suffix) -> bool {
+        if (path.size() < suffix.size()) return false;
+        const size_t off = path.size() - suffix.size();
+        for (size_t j = 0; j < suffix.size(); ++j) {
+            const auto a = static_cast<unsigned char>(path[off + j]);
+            const auto b = static_cast<unsigned char>(suffix[j]);
+            if (std::tolower(a) != std::tolower(b)) return false;
+        }
+        return true;
     };
-    if (mode == Mode::SMT2 && !filename.empty() && has_sygus_extension(filename)) {
-        sygus_mode = true;
+    if (mode == Mode::SMT2 && !filename.empty()) {
+        if (!mode_explicit && !horn_mode && !sygus_mode &&
+            (ends_ci(filename, ".p") || ends_ci(filename, ".tptp"))) {
+            mode = Mode::TPTP;
+        } else if (ends_ci(filename, ".sl") || ends_ci(filename, ".sy")) {
+            sygus_mode = true;
+        }
     }
 
     SignalGuard signal_guard;
@@ -268,6 +293,11 @@ int main(int argc, char** argv) {
     } else if (mode == Mode::LP) {
         opt::LPParser parser(options, std::cout);
         rc = filename.empty() ? parser.parse_stream(std::cin) : parser.parse_file(filename);
+    } else if (mode == Mode::TPTP) {
+        tptp::TptpDriverConfig tcfg;
+        tcfg.respect_user_side_engines = user_set_side_engines;
+        tptp::TptpDriver driver(solver, options, std::cout, tcfg);
+        rc = filename.empty() ? driver.run_stream(std::cin, "<stdin>") : driver.run_file(filename);
     } else if (use_portfolio && !horn_mode && !sygus_mode && !portfolio_cfg.incremental) {
         std::string content;
         std::string src_name = filename.empty() ? "<stdin>" : filename;

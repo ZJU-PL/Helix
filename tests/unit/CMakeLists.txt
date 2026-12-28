@@ -27,6 +27,7 @@ add_executable(helix_unit_tests
     test_induct.cpp
     test_fmb.cpp
     test_fo.cpp
+    test_tptp.cpp
 )
 target_link_libraries(helix_unit_tests PRIVATE Helix::core Helix::warnings)
 helix_apply_std_pch(helix_unit_tests)
@@ -65,6 +66,7 @@ foreach(suite IN ITEMS
     induct
     fmb
     fo
+    tptp
 )
     add_test(NAME "helix.${suite}" COMMAND helix_unit_tests "${suite}")
     set_tests_properties("helix.${suite}" PROPERTIES
