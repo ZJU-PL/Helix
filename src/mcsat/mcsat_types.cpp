@@ -53,7 +53,9 @@ BigInt lp_integer_to_bigint(const lp_integer_t& z) {
 void rational_to_lp_rational(const Rational& r, lp_rational_t& out) {
     BigInt n = r.numerator();
     BigInt d = r.denominator();
-    lp_rational_construct_from_div(&out, n.raw(), d.raw());
+    mpq_set_num(&out, n.raw());
+    mpq_set_den(&out, d.raw());
+    mpq_canonicalize(&out);
 }
 
 Rational lp_rational_to_rational(const lp_rational_t& q) {
@@ -224,6 +226,7 @@ McsatValue McsatValue::from_rational(const Rational& r) {
     McsatValue v;
     v.kind_ = McsatValueKind::LIBPOLY;
     lp_rational_t q;
+    lp_rational_construct(&q);
     rational_to_lp_rational(r, q);
     lp_value_construct(&v.data_.lp_val, LP_VALUE_RATIONAL, &q);
     lp_rational_destruct(&q);

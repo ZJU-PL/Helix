@@ -291,8 +291,10 @@ struct RationalPoly {
 };
 
 // LibPoly integer/rational conversion helpers.
+// bigint_to_lp_integer constructs an uninitialized `out` (caller must destruct).
 void bigint_to_lp_integer(const BigInt& z, lp_integer_t& out);
 BigInt lp_integer_to_bigint(const lp_integer_t& z);
+// rational_to_lp_rational assigns into an already-constructed `out`.
 void rational_to_lp_rational(const Rational& r, lp_rational_t& out);
 Rational lp_rational_to_rational(const lp_rational_t& q);
 // Normalizes point-reduced LP_VALUE_ALGEBRAIC values into LP_VALUE_INTEGER / LP_VALUE_RATIONAL.
