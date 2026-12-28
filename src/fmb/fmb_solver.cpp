@@ -1,0 +1,1705 @@
+#include "fmb/fmb_solver.hpp"
+
+#include "fmb/fmb_analysis.hpp"
+#include "fmb/fmb_problem.hpp"
+#include "logic/print_term.hpp"
+#include "logic/smtlib_constants.hpp"
+#include "logic/term_utils.hpp"
+#include "sat/cadical_solver.hpp"
+
+#include <algorithm>
+#include <numeric>
+#include <sstream>
+
+namespace helix::fmb {
+
+namespace {
+
+inline Term* unwrap_annot(Term* t) noexcept {
+    while (t && t->is_annotated()) t = t->as_annot()->subterm();
+    return t;
+}
+
+int cadical_timeout_cb(void* state) {
+    auto* th = static_cast<TimeoutHandler*>(state);
+    return (th && th->is_termination_requested()) ? 1 : 0;
+}
+
+uint64_t flat_table_index(const std::vector<uint32_t>& coords,
+                          const std::vector<uint32_t>& sizes) {
+    uint64_t idx = 0;
+    for (size_t i = 0; i < coords.size(); ++i) {
+        idx = idx * sizes[i] + coords[i];
+    }
+    return idx;
+}
+
+uint64_t checked_product(const std::vector<uint32_t>& sizes, uint64_t cap) {
+    uint64_t prod = 1;
+    for (uint32_t s : sizes) {
+        if (s == 0) return 0;
+        if (prod > cap / s) return cap + 1;
+        prod *= s;
+    }
+    return prod;
+}
+
+struct SmallUF {
+    std::vector<uint32_t> p;
+    explicit SmallUF(size_t n) : p(n) { std::iota(p.begin(), p.end(), 0u); }
+    uint32_t find(uint32_t x) {
+        while (p[x] != x) {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        return x;
+    }
+    void unite(uint32_t a, uint32_t b) {
+        a = find(a);
+        b = find(b);
+        if (a != b) p[b] = a;
+    }
+};
+
+// Emit at-most-one constraint over `vars[0..n-1]`: pairwise for n <= 5, sequential counter for n >= 6.
+void add_amo(CadicalSolver& sat, const int32_t* vars, uint32_t n) {
+    if (n <= 1) return;
+    if (n <= 5) {
+        for (uint32_t r1 = 0; r1 < n; ++r1) {
+            for (uint32_t r2 = r1 + 1; r2 < n; ++r2) {
+                sat.add(-vars[r1]);
+                sat.add(-vars[r2]);
+                sat.add(0);
+            }
+        }
+        return;
+    }
+    // Sinz sequential counter: O(3n) clauses instead of O(n^2)
+    std::vector<int32_t> s(n - 1);
+    for (uint32_t i = 0; i + 1 < n; ++i) s[i] = sat.new_var();
+    sat.add(-vars[0]);
+    sat.add(s[0]);
+    sat.add(0);
+    for (uint32_t i = 1; i + 1 < n; ++i) {
+        sat.add(-vars[i]);
+        sat.add(s[i]);
+        sat.add(0);
+        sat.add(-s[i - 1]);
+        sat.add(s[i]);
+        sat.add(0);
+        sat.add(-vars[i]);
+        sat.add(-s[i - 1]);
+        sat.add(0);
+    }
+    sat.add(-vars[n - 1]);
+    sat.add(-s[n - 2]);
+    sat.add(0);
+}
+
+} // namespace
+
+bool FmbSolver::eval_elem(Theory& th,
+                          Term* t,
+                          std::unordered_map<TermVariable*, uint32_t>& env_elem,
+                          std::unordered_map<TermVariable*, bool>& env_bool,
+                          uint64_t& budget,
+                          uint32_t& out_elem) const {
+    if (!t || budget == 0) return false;
+    --budget;
+    t = unwrap_annot(t);
+    if (t->is_variable()) {
+        auto it = env_elem.find(t->as_var());
+        if (it == env_elem.end()) return false;
+        out_elem = it->second;
+        return true;
+    }
+    if (t->is_let()) {
+        auto* lt = t->as_let();
+        auto vars = lt->variables();
+        auto vals = lt->values();
+        // SMT-LIB 2 `let` uses PARALLEL binding: evaluate ALL values in the outer env first!
+        std::vector<std::pair<TermVariable*, uint32_t>> new_e;
+        std::vector<std::pair<TermVariable*, bool>> new_b;
+        for (size_t i = 0; i < vars.size(); ++i) {
+            if (vars[i]->sort()->real_sort()->is_bool_sort()) {
+                bool bv = false;
+                if (!eval_bool(th, vals[i], env_elem, env_bool, budget, bv)) return false;
+                new_b.emplace_back(vars[i], bv);
+            } else {
+                uint32_t ev = 0;
+                if (!eval_elem(th, vals[i], env_elem, env_bool, budget, ev)) return false;
+                new_e.emplace_back(vars[i], ev);
+            }
+        }
+        std::vector<std::pair<TermVariable*, std::pair<bool, uint32_t>>> saved_e;
+        std::vector<std::pair<TermVariable*, std::pair<bool, bool>>> saved_b;
+        for (const auto& [v, ev] : new_e) {
+            auto it = env_elem.find(v);
+            saved_e.emplace_back(v, it == env_elem.end() ? std::make_pair(false, 0u)
+                                                         : std::make_pair(true, it->second));
+            env_elem[v] = ev;
+        }
+        for (const auto& [v, bv] : new_b) {
+            auto it = env_bool.find(v);
+            saved_b.emplace_back(v, it == env_bool.end() ? std::make_pair(false, false)
+                                                         : std::make_pair(true, it->second));
+            env_bool[v] = bv;
+        }
+        bool ok = eval_elem(th, lt->subterm(), env_elem, env_bool, budget, out_elem);
+        for (const auto& [k, pr] : saved_e) {
+            if (pr.first) env_elem[k] = pr.second;
+            else env_elem.erase(k);
+        }
+        for (const auto& [k, pr] : saved_b) {
+            if (pr.first) env_bool[k] = pr.second;
+            else env_bool.erase(k);
+        }
+        return ok;
+    }
+    if (t->is_application()) {
+        auto* app = t->as_app();
+        FunctionSymbol* fn = app->function();
+        // Zero-allocation evaluation of user `define-fun` directly via env bindings!
+        if (fn->is_defined() && fn->definition()) {
+            auto dvars = fn->definition_vars();
+            std::vector<std::pair<TermVariable*, std::pair<bool, uint32_t>>> saved_e;
+            std::vector<std::pair<TermVariable*, std::pair<bool, bool>>> saved_b;
+            std::vector<std::pair<TermVariable*, uint32_t>> new_e;
+            std::vector<std::pair<TermVariable*, bool>> new_b;
+            for (size_t i = 0; i < dvars.size() && i < app->num_params(); ++i) {
+                if (dvars[i]->sort()->real_sort()->is_bool_sort()) {
+                    bool bv = false;
+                    if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, bv)) return false;
+                    new_b.emplace_back(dvars[i], bv);
+                } else {
+                    uint32_t ev = 0;
+                    if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, ev)) return false;
+                    new_e.emplace_back(dvars[i], ev);
+                }
+            }
+            for (const auto& [v, ev] : new_e) {
+                auto it = env_elem.find(v);
+                saved_e.emplace_back(v, it == env_elem.end() ? std::make_pair(false, 0u)
+                                                             : std::make_pair(true, it->second));
+                env_elem[v] = ev;
+            }
+            for (const auto& [v, bv] : new_b) {
+                auto it = env_bool.find(v);
+                saved_b.emplace_back(v, it == env_bool.end() ? std::make_pair(false, false)
+                                                             : std::make_pair(true, it->second));
+                env_bool[v] = bv;
+            }
+            bool ok = eval_elem(th, fn->definition(), env_elem, env_bool, budget, out_elem);
+            for (const auto& [k, pr] : saved_e) {
+                if (pr.first) env_elem[k] = pr.second;
+                else env_elem.erase(k);
+            }
+            for (const auto& [k, pr] : saved_b) {
+                if (pr.first) env_bool[k] = pr.second;
+                else env_bool.erase(k);
+            }
+            return ok;
+        }
+        if (fn->name() == smtlib::ITE && app->num_params() == 3) {
+            bool cond = false;
+            if (!eval_bool(th, app->parameters()[0], env_elem, env_bool, budget, cond)) return false;
+            return eval_elem(th, cond ? app->parameters()[1] : app->parameters()[2],
+                             env_elem, env_bool, budget, out_elem);
+        }
+        if (fn->is_model_value()) {
+            auto uit = model_.universes.find(t->sort()->real_sort());
+            if (uit != model_.universes.end()) {
+                for (uint32_t idx = 0; idx < uit->second.size(); ++idx) {
+                    if (uit->second[idx] == t) {
+                        out_elem = idx;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        auto fit = model_.fun_tables.find(fn);
+        if (fit == model_.fun_tables.end()) return false;
+        const auto& tbl = fit->second;
+        if (tbl.arg_sizes.size() != app->num_params()) return false;
+        std::vector<uint32_t> coords(app->num_params());
+        for (size_t i = 0; i < app->num_params(); ++i) {
+            if (tbl.arg_is_bool[i]) {
+                bool bv = false;
+                if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, bv)) return false;
+                coords[i] = bv ? 1u : 0u;
+            } else {
+                if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, coords[i])) {
+                    return false;
+                }
+            }
+            if (coords[i] >= tbl.arg_sizes[i]) return false;
+        }
+        uint64_t idx = flat_table_index(coords, tbl.arg_sizes);
+        out_elem = (idx < tbl.values.size()) ? tbl.values[idx] : tbl.default_val;
+        return true;
+    }
+    return false;
+}
+
+bool FmbSolver::eval_bool(Theory& th,
+                          Term* t,
+                          std::unordered_map<TermVariable*, uint32_t>& env_elem,
+                          std::unordered_map<TermVariable*, bool>& env_bool,
+                          uint64_t& budget,
+                          bool& out_val) const {
+    if (!t || budget == 0) return false;
+    --budget;
+    t = unwrap_annot(t);
+    if (t == th.true_term()) { out_val = true; return true; }
+    if (t == th.false_term()) { out_val = false; return true; }
+    if (t->is_variable()) {
+        auto it = env_bool.find(t->as_var());
+        if (it == env_bool.end()) return false;
+        out_val = it->second;
+        return true;
+    }
+    if (t->is_let()) {
+        auto* lt = t->as_let();
+        auto vars = lt->variables();
+        auto vals = lt->values();
+        // SMT-LIB 2 `let` uses PARALLEL binding: evaluate ALL values in the outer env first!
+        std::vector<std::pair<TermVariable*, uint32_t>> new_e;
+        std::vector<std::pair<TermVariable*, bool>> new_b;
+        for (size_t i = 0; i < vars.size(); ++i) {
+            if (vars[i]->sort()->real_sort()->is_bool_sort()) {
+                bool bv = false;
+                if (!eval_bool(th, vals[i], env_elem, env_bool, budget, bv)) return false;
+                new_b.emplace_back(vars[i], bv);
+            } else {
+                uint32_t ev = 0;
+                if (!eval_elem(th, vals[i], env_elem, env_bool, budget, ev)) return false;
+                new_e.emplace_back(vars[i], ev);
+            }
+        }
+        std::vector<std::pair<TermVariable*, std::pair<bool, uint32_t>>> saved_e;
+        std::vector<std::pair<TermVariable*, std::pair<bool, bool>>> saved_b;
+        for (const auto& [v, ev] : new_e) {
+            auto it = env_elem.find(v);
+            saved_e.emplace_back(v, it == env_elem.end() ? std::make_pair(false, 0u)
+                                                         : std::make_pair(true, it->second));
+            env_elem[v] = ev;
+        }
+        for (const auto& [v, bv] : new_b) {
+            auto it = env_bool.find(v);
+            saved_b.emplace_back(v, it == env_bool.end() ? std::make_pair(false, false)
+                                                         : std::make_pair(true, it->second));
+            env_bool[v] = bv;
+        }
+        bool ok = eval_bool(th, lt->subterm(), env_elem, env_bool, budget, out_val);
+        for (const auto& [k, pr] : saved_e) {
+            if (pr.first) env_elem[k] = pr.second;
+            else env_elem.erase(k);
+        }
+        for (const auto& [k, pr] : saved_b) {
+            if (pr.first) env_bool[k] = pr.second;
+            else env_bool.erase(k);
+        }
+        return ok;
+    }
+    if (t->is_quantified()) {
+        auto* q = t->as_quant();
+        const bool is_forall = q->is_forall();
+        auto vars = q->variables();
+        std::vector<uint32_t> dom_sizes(vars.size());
+        for (size_t i = 0; i < vars.size(); ++i) {
+            Sort* rs = vars[i]->sort()->real_sort();
+            if (rs->is_bool_sort()) {
+                dom_sizes[i] = 2;
+            } else {
+                auto uit = model_.universes.find(rs);
+                if (uit == model_.universes.end() || uit->second.empty()) return false;
+                dom_sizes[i] = static_cast<uint32_t>(uit->second.size());
+            }
+        }
+        std::vector<uint32_t> tuple(vars.size(), 0u);
+        std::vector<std::pair<TermVariable*, std::pair<bool, uint32_t>>> saved_e;
+        std::vector<std::pair<TermVariable*, std::pair<bool, bool>>> saved_b;
+        for (TermVariable* v : vars) {
+            if (v->sort()->real_sort()->is_bool_sort()) {
+                auto it = env_bool.find(v);
+                saved_b.emplace_back(v, it == env_bool.end() ? std::make_pair(false, false)
+                                                             : std::make_pair(true, it->second));
+            } else {
+                auto it = env_elem.find(v);
+                saved_e.emplace_back(v, it == env_elem.end() ? std::make_pair(false, 0u)
+                                                             : std::make_pair(true, it->second));
+            }
+        }
+        bool result = is_forall;
+        bool ok = true;
+        while (true) {
+            if (budget == 0) { ok = false; break; }
+            for (size_t i = 0; i < vars.size(); ++i) {
+                if (vars[i]->sort()->real_sort()->is_bool_sort()) {
+                    env_bool[vars[i]] = (tuple[i] != 0);
+                } else {
+                    env_elem[vars[i]] = tuple[i];
+                }
+            }
+            bool body_val = false;
+            if (!eval_bool(th, q->subformula(), env_elem, env_bool, budget, body_val)) {
+                ok = false;
+                break;
+            }
+            if (is_forall && !body_val) { result = false; break; }
+            if (!is_forall && body_val) { result = true; break; }
+
+            size_t pos = vars.size();
+            while (pos > 0) {
+                --pos;
+                if (++tuple[pos] < dom_sizes[pos]) break;
+                tuple[pos] = 0;
+            }
+            if (pos == 0 && tuple[0] == 0) break;
+        }
+        for (const auto& [k, pr] : saved_e) {
+            if (pr.first) env_elem[k] = pr.second;
+            else env_elem.erase(k);
+        }
+        for (const auto& [k, pr] : saved_b) {
+            if (pr.first) env_bool[k] = pr.second;
+            else env_bool.erase(k);
+        }
+        if (!ok) return false;
+        out_val = result;
+        return true;
+    }
+    if (t->is_application()) {
+        auto* app = t->as_app();
+        FunctionSymbol* fn = app->function();
+        if (fn->is_defined() && fn->definition()) {
+            auto dvars = fn->definition_vars();
+            std::vector<std::pair<TermVariable*, std::pair<bool, uint32_t>>> saved_e;
+            std::vector<std::pair<TermVariable*, std::pair<bool, bool>>> saved_b;
+            std::vector<std::pair<TermVariable*, uint32_t>> new_e;
+            std::vector<std::pair<TermVariable*, bool>> new_b;
+            for (size_t i = 0; i < dvars.size() && i < app->num_params(); ++i) {
+                if (dvars[i]->sort()->real_sort()->is_bool_sort()) {
+                    bool bv = false;
+                    if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, bv)) return false;
+                    new_b.emplace_back(dvars[i], bv);
+                } else {
+                    uint32_t ev = 0;
+                    if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, ev)) return false;
+                    new_e.emplace_back(dvars[i], ev);
+                }
+            }
+            for (const auto& [v, ev] : new_e) {
+                auto it = env_elem.find(v);
+                saved_e.emplace_back(v, it == env_elem.end() ? std::make_pair(false, 0u)
+                                                             : std::make_pair(true, it->second));
+                env_elem[v] = ev;
+            }
+            for (const auto& [v, bv] : new_b) {
+                auto it = env_bool.find(v);
+                saved_b.emplace_back(v, it == env_bool.end() ? std::make_pair(false, false)
+                                                             : std::make_pair(true, it->second));
+                env_bool[v] = bv;
+            }
+            bool ok = eval_bool(th, fn->definition(), env_elem, env_bool, budget, out_val);
+            for (const auto& [k, pr] : saved_e) {
+                if (pr.first) env_elem[k] = pr.second;
+                else env_elem.erase(k);
+            }
+            for (const auto& [k, pr] : saved_b) {
+                if (pr.first) env_bool[k] = pr.second;
+                else env_bool.erase(k);
+            }
+            return ok;
+        }
+        const std::string_view nm = fn->name();
+        if (fn->is_intern()) {
+            if (nm == smtlib::NOT && app->num_params() == 1) {
+                bool v = false;
+                if (!eval_bool(th, app->parameters()[0], env_elem, env_bool, budget, v)) return false;
+                out_val = !v;
+                return true;
+            }
+            if (nm == smtlib::AND) {
+                for (Term* p : app->parameters()) {
+                    bool v = false;
+                    if (!eval_bool(th, p, env_elem, env_bool, budget, v)) return false;
+                    if (!v) { out_val = false; return true; }
+                }
+                out_val = true;
+                return true;
+            }
+            if (nm == smtlib::OR) {
+                for (Term* p : app->parameters()) {
+                    bool v = false;
+                    if (!eval_bool(th, p, env_elem, env_bool, budget, v)) return false;
+                    if (v) { out_val = true; return true; }
+                }
+                out_val = false;
+                return true;
+            }
+            if (nm == smtlib::IMPLIES) {
+                for (size_t i = 0; i + 1 < app->num_params(); ++i) {
+                    bool v = false;
+                    if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, v)) return false;
+                    if (!v) { out_val = true; return true; }
+                }
+                return eval_bool(th, app->parameters()[app->num_params() - 1], env_elem, env_bool, budget, out_val);
+            }
+            if (nm == smtlib::XOR) {
+                bool acc = false;
+                for (Term* p : app->parameters()) {
+                    bool v = false;
+                    if (!eval_bool(th, p, env_elem, env_bool, budget, v)) return false;
+                    acc ^= v;
+                }
+                out_val = acc;
+                return true;
+            }
+            if (nm == smtlib::ITE && app->num_params() == 3) {
+                bool cond = false;
+                if (!eval_bool(th, app->parameters()[0], env_elem, env_bool, budget, cond)) return false;
+                return eval_bool(th, cond ? app->parameters()[1] : app->parameters()[2],
+                                 env_elem, env_bool, budget, out_val);
+            }
+            if (nm == smtlib::EQUALS && app->num_params() >= 2) {
+                if (app->parameters()[0]->sort()->real_sort()->is_bool_sort()) {
+                    bool first = false;
+                    if (!eval_bool(th, app->parameters()[0], env_elem, env_bool, budget, first)) return false;
+                    for (size_t i = 1; i < app->num_params(); ++i) {
+                        bool vi = false;
+                        if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, vi)) return false;
+                        if (vi != first) { out_val = false; return true; }
+                    }
+                    out_val = true;
+                    return true;
+                } else {
+                    uint32_t first = 0;
+                    if (!eval_elem(th, app->parameters()[0], env_elem, env_bool, budget, first)) return false;
+                    for (size_t i = 1; i < app->num_params(); ++i) {
+                        uint32_t vi = 0;
+                        if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, vi)) return false;
+                        if (vi != first) { out_val = false; return true; }
+                    }
+                    out_val = true;
+                    return true;
+                }
+            }
+            if (nm == smtlib::DISTINCT && app->num_params() >= 2) {
+                if (app->parameters()[0]->sort()->real_sort()->is_bool_sort()) {
+                    std::vector<bool> vals(app->num_params());
+                    for (size_t i = 0; i < app->num_params(); ++i) {
+                        bool b = false;
+                        if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, b)) return false;
+                        vals[i] = b;
+                    }
+                    for (size_t i = 0; i < vals.size(); ++i)
+                        for (size_t j = i + 1; j < vals.size(); ++j)
+                            if (vals[i] == vals[j]) { out_val = false; return true; }
+                    out_val = true;
+                    return true;
+                } else {
+                    std::vector<uint32_t> vals(app->num_params());
+                    for (size_t i = 0; i < app->num_params(); ++i) {
+                        if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, vals[i])) return false;
+                    }
+                    for (size_t i = 0; i < vals.size(); ++i)
+                        for (size_t j = i + 1; j < vals.size(); ++j)
+                            if (vals[i] == vals[j]) { out_val = false; return true; }
+                    out_val = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        auto pit = model_.pred_tables.find(fn);
+        if (pit == model_.pred_tables.end()) return false;
+        const auto& tbl = pit->second;
+        if (tbl.arg_sizes.size() != app->num_params()) return false;
+        std::vector<uint32_t> coords(app->num_params());
+        for (size_t i = 0; i < app->num_params(); ++i) {
+            if (tbl.arg_is_bool[i]) {
+                bool bv = false;
+                if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, bv)) return false;
+                coords[i] = bv ? 1u : 0u;
+            } else {
+                if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, coords[i])) {
+                    return false;
+                }
+            }
+            if (coords[i] >= tbl.arg_sizes[i]) return false;
+        }
+        uint64_t idx = flat_table_index(coords, tbl.arg_sizes);
+        out_val = (idx < tbl.values.size()) ? (tbl.values[idx] != 0) : tbl.default_val;
+        return true;
+    }
+    return false;
+}
+
+bool FmbSolver::extract_and_verify_model(Theory& th,
+                                         const FmbProblem& prob,
+                                         const FmbSignature& sig,
+                                         const std::vector<uint32_t>& sub_sizes,
+                                         const CadicalSolver& sat,
+                                         const std::vector<std::vector<int32_t>>& fun_vars,
+                                         const std::vector<std::vector<int32_t>>& pred_vars,
+                                         std::span<Term* const> orig_assertions,
+                                         TimeoutHandler* timeout) {
+    model_.clear();
+
+    // 1. Determine final cardinality per original SMT sort = max size across all its subsorts.
+    const size_t num_orig = prob.sorts.size();
+    std::vector<uint32_t> orig_sizes(num_orig, 1u);
+    for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
+        SortId os = sig.sub_to_orig[sub];
+        orig_sizes[os] = std::max(orig_sizes[os], sub_sizes[sub]);
+    }
+
+    // Check if multiple distinct sorts share the same base name (e.g. `(Set A)` vs `(Set B)`).
+    std::unordered_map<std::string, uint32_t> sort_name_freq;
+    for (size_t os = 0; os < num_orig; ++os) {
+        if (!prob.sorts[os].is_bool_proxy) ++sort_name_freq[prob.sorts[os].name];
+    }
+
+    for (size_t os = 0; os < num_orig; ++os) {
+        if (prob.sorts[os].is_bool_proxy) continue; // Bool is built-in, not an uninterpreted universe
+        Sort* s = prob.sorts[os].orig_sort;
+        const bool need_disambig = (sort_name_freq[prob.sorts[os].name] > 1) || (s->real_sort()->num_args() > 0);
+        std::vector<Term*> elems;
+        elems.reserve(orig_sizes[os]);
+        for (uint32_t e = 0; e < orig_sizes[os]; ++e) {
+            std::string mv_name = need_disambig
+                                      ? ("@fmb_" + prob.sorts[os].name + "_s" + std::to_string(os) + "_" + std::to_string(e))
+                                      : ("@fmb_" + prob.sorts[os].name + "_" + std::to_string(e));
+            elems.push_back(th.term(th.get_or_create_model_value(mv_name, s)));
+        }
+        model_.universes[s->real_sort()] = elems;
+        model_.universe_order.emplace_back(s, std::move(elems));
+    }
+
+    // 2. Decode original (non-Skolem) functions.
+    for (FunId fi = 0; fi < prob.funs.size(); ++fi) {
+        const FmbFunInfo& finfo = prob.funs[fi];
+        if (finfo.is_skolem || !finfo.orig_sym) continue;
+
+        FmbModel::FunTable tbl;
+        tbl.sym = finfo.orig_sym;
+        const size_t arity = finfo.arg_sorts.size();
+        tbl.arg_sizes.resize(arity);
+        tbl.arg_is_bool.resize(arity);
+        std::vector<uint32_t> sub_arg_sizes(arity);
+        for (size_t ai = 0; ai < arity; ++ai) {
+            const SortId os = finfo.arg_sorts[ai];
+            tbl.arg_is_bool[ai] = prob.sorts[os].is_bool_proxy ? 1u : 0u;
+            tbl.arg_sizes[ai] = prob.sorts[os].is_bool_proxy ? 2u : orig_sizes[os];
+            sub_arg_sizes[ai] = sub_sizes[sig.fun_arg_subs[fi][ai]];
+        }
+        const uint32_t sub_ret_sz = sub_sizes[sig.fun_ret_sub[fi]];
+        const uint64_t total_entries = checked_product(tbl.arg_sizes, 1000000ULL);
+        if (total_entries > 1000000ULL) return false;
+        tbl.values.resize(static_cast<size_t>(total_entries), 0u);
+
+        std::vector<uint32_t> coords(arity, 0u);
+        for (uint64_t idx = 0; idx < total_entries; ++idx) {
+            std::vector<uint32_t> sub_coords(arity);
+            for (size_t ai = 0; ai < arity; ++ai) {
+                sub_coords[ai] = (coords[ai] < sub_arg_sizes[ai]) ? coords[ai] : 0u;
+            }
+            uint64_t sub_in_idx = flat_table_index(sub_coords, sub_arg_sizes);
+            uint32_t res_val = 0;
+            for (uint32_t r = 0; r < sub_ret_sz; ++r) {
+                uint64_t var_idx = sub_in_idx * sub_ret_sz + r;
+                if (var_idx < fun_vars[fi].size() && sat.value(fun_vars[fi][var_idx]) > 0) {
+                    res_val = r;
+                    break;
+                }
+            }
+            tbl.values[static_cast<size_t>(idx)] = res_val;
+
+            size_t pos = arity;
+            while (pos > 0) {
+                --pos;
+                if (++coords[pos] < tbl.arg_sizes[pos]) break;
+                coords[pos] = 0;
+            }
+        }
+        tbl.default_val = tbl.values.empty() ? 0u : tbl.values[0];
+        model_.fun_order.push_back(finfo.orig_sym);
+        model_.fun_tables[finfo.orig_sym] = std::move(tbl);
+    }
+
+    // 3. Decode original (non-aux) predicates, respecting monotonicity extension policies.
+    for (PredId pi = 0; pi < prob.preds.size(); ++pi) {
+        const FmbPredInfo& pinfo = prob.preds[pi];
+        if (pinfo.is_aux || !pinfo.orig_sym) continue;
+
+        FmbModel::PredTable tbl;
+        tbl.sym = pinfo.orig_sym;
+        const size_t arity = pinfo.arg_sorts.size();
+        tbl.arg_sizes.resize(arity);
+        tbl.arg_is_bool.resize(arity);
+        std::vector<uint32_t> sub_arg_sizes(arity);
+        for (size_t ai = 0; ai < arity; ++ai) {
+            const SortId os = pinfo.arg_sorts[ai];
+            tbl.arg_is_bool[ai] = prob.sorts[os].is_bool_proxy ? 1u : 0u;
+            tbl.arg_sizes[ai] = prob.sorts[os].is_bool_proxy ? 2u : orig_sizes[os];
+            sub_arg_sizes[ai] = sub_sizes[sig.pred_arg_subs[pi][ai]];
+        }
+        const uint64_t total_entries = checked_product(tbl.arg_sizes, 1000000ULL);
+        if (total_entries > 1000000ULL) return false;
+        tbl.values.resize(static_cast<size_t>(total_entries), 0u);
+
+        std::vector<uint32_t> coords(arity, 0u);
+        for (uint64_t idx = 0; idx < total_entries; ++idx) {
+            int8_t forced = 0;
+            std::vector<uint32_t> sub_coords(arity);
+            for (size_t ai = 0; ai < arity; ++ai) {
+                if (coords[ai] < sub_arg_sizes[ai]) {
+                    sub_coords[ai] = coords[ai];
+                } else {
+                    SortId sub = sig.pred_arg_subs[pi][ai];
+                    int8_t pol = (sub < sig.pred_ext_policy.size() && pi < sig.pred_ext_policy[sub].size())
+                                     ? sig.pred_ext_policy[sub][pi]
+                                     : 0;
+                    if (pol != 0 && forced == 0) forced = pol;
+                    sub_coords[ai] = 0u;
+                }
+            }
+            bool val = false;
+            if (forced > 0) {
+                val = true;
+            } else if (forced < 0) {
+                val = false;
+            } else {
+                uint64_t sub_idx = flat_table_index(sub_coords, sub_arg_sizes);
+                val = (sub_idx < pred_vars[pi].size() && sat.value(pred_vars[pi][sub_idx]) > 0);
+            }
+            tbl.values[static_cast<size_t>(idx)] = val ? 1u : 0u;
+
+            size_t pos = arity;
+            while (pos > 0) {
+                --pos;
+                if (++coords[pos] < tbl.arg_sizes[pos]) break;
+                coords[pos] = 0;
+            }
+        }
+        tbl.default_val = !tbl.values.empty() && tbl.values[0] != 0;
+        model_.pred_order.push_back(pinfo.orig_sym);
+        model_.pred_tables[pinfo.orig_sym] = std::move(tbl);
+    }
+
+    model_.valid = true;
+
+    // 4. Mandatory Exhaustive Self-Verification against EVERY original assertion!
+    uint64_t budget = cfg_.max_verify_tuples;
+    for (Term* a : orig_assertions) {
+        if (!a) continue;
+        if (timeout && timeout->is_termination_requested()) {
+            model_.clear();
+            return false;
+        }
+        std::unordered_map<TermVariable*, uint32_t> ee;
+        std::unordered_map<TermVariable*, bool> eb;
+        bool val = false;
+        if (!eval_bool(th, a, ee, eb, budget, val) || !val) {
+            model_.clear();
+            return false;
+        }
+    }
+
+    stats_.model_verified = true;
+    return true;
+}
+
+FmbSolver::TupleOutcome FmbSolver::try_domain_tuple(Theory& th,
+                                                    const FmbProblem& prob,
+                                                    const FmbSignature& sig,
+                                                    const std::vector<uint32_t>& dim_lo,
+                                                    const std::vector<uint32_t>& dim_sizes,
+                                                    const std::vector<uint32_t>& sub_sizes,
+                                                    std::span<Term* const> orig_assertions,
+                                                    TimeoutHandler* timeout,
+                                                    std::vector<uint32_t>& out_alo_dims,
+                                                    std::vector<uint32_t>& out_inst_dims,
+                                                    bool use_inst_act,
+                                                    int64_t conflict_limit) {
+    out_alo_dims.clear();
+    out_inst_dims.clear();
+    ++stats_.tuples_tried;
+    if (timeout && timeout->is_termination_requested()) return TupleOutcome::AbortedOrCapped;
+
+    CadicalSolver sat;
+    if (timeout) {
+        sat.set_terminate(timeout, cadical_timeout_cb);
+    }
+    sat.set_conflict_limit(conflict_limit);
+
+    // Two assumption families for 100% sound multi-sorted UNSAT-core nogoods:
+    //   1. `alo_act[sub]`: guards ALO (totality) clauses of functions returning `sub`.
+    //      If `alo_act[sub]` fails, growing `dim(sub) > cur[dim(sub)]` can fix the conflict.
+    //   2. `inst_act[d]`: when enabled (`use_inst_act`), for non-monotonic dim `d` with
+    //      `dim_sizes[d] > dim_lo[d]`, guards ground clause instances instantiating a variable
+    //      of dim `d` to an element `>= dim_lo[d]`.
+    std::vector<int32_t> alo_act(sig.num_subsorts);
+    for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
+        alo_act[sub] = sat.new_var();
+    }
+    std::vector<int32_t> inst_act(sig.num_dims, 0);
+    if (use_inst_act) {
+        for (uint32_t d = 0; d < sig.num_dims; ++d) {
+            if (!sig.dim_is_monotonic[d] && dim_sizes[d] > dim_lo[d]) {
+                inst_act[d] = sat.new_var();
+            }
+        }
+    }
+
+    // Track exact constant pin / upper bound per 0-ary function (for fast constant-bound grounding pruning!).
+    std::vector<int32_t> const_exact_pin(prob.funs.size(), -1);
+    std::vector<uint32_t> const_ub(prob.funs.size(), UINT32_MAX);
+
+    // 1. Allocate SAT variables for every function cell `f(a_1..a_k) = r` and predicate cell `p(a_1..a_k)`.
+    std::vector<std::vector<int32_t>> fun_vars(prob.funs.size());
+    std::vector<std::vector<uint32_t>> fun_arg_sz(prob.funs.size());
+    for (FunId fi = 0; fi < prob.funs.size(); ++fi) {
+        const auto& arg_subs = sig.fun_arg_subs[fi];
+        fun_arg_sz[fi].resize(arg_subs.size());
+        for (size_t ai = 0; ai < arg_subs.size(); ++ai) {
+            fun_arg_sz[fi][ai] = sub_sizes[arg_subs[ai]];
+        }
+        const SortId ret_sub = sig.fun_ret_sub[fi];
+        const uint32_t ret_sz = sub_sizes[ret_sub];
+        const uint64_t in_count = checked_product(fun_arg_sz[fi], cfg_.max_ground_clauses);
+        if (in_count > cfg_.max_ground_clauses || in_count * ret_sz > cfg_.max_ground_clauses) {
+            return TupleOutcome::AbortedOrCapped;
+        }
+        fun_vars[fi].resize(static_cast<size_t>(in_count * ret_sz));
+        for (size_t k = 0; k < fun_vars[fi].size(); ++k) {
+            fun_vars[fi][k] = sat.new_var();
+        }
+        // Pinned Bool-proxy constants (`false = 0`, `true = 1`): pin unconditionally!
+        if (prob.funs[fi].pinned_bool_val >= 0 && arg_subs.empty() && ret_sz == 2) {
+            uint32_t pv = static_cast<uint32_t>(prob.funs[fi].pinned_bool_val);
+            const_exact_pin[fi] = static_cast<int32_t>(pv);
+            const_ub[fi] = pv;
+            sat.add(fun_vars[fi][pv]);
+            sat.add(0);
+            sat.add(-fun_vars[fi][1u - pv]);
+            sat.add(0);
+            continue;
+        }
+        // Totality (ALO, guarded by `alo_act[ret_sub]`) + Functionality (AMO, unconditional).
+        for (uint64_t in_idx = 0; in_idx < in_count; ++in_idx) {
+            sat.add(-alo_act[ret_sub]);
+            for (uint32_t r = 0; r < ret_sz; ++r) {
+                sat.add(fun_vars[fi][in_idx * ret_sz + r]);
+            }
+            sat.add(0);
+            add_amo(sat, fun_vars[fi].data() + in_idx * ret_sz, ret_sz);
+        }
+    }
+
+    std::vector<std::vector<int32_t>> pred_vars(prob.preds.size());
+    std::vector<std::vector<uint32_t>> pred_arg_sz(prob.preds.size());
+    for (PredId pi = 0; pi < prob.preds.size(); ++pi) {
+        const auto& arg_subs = sig.pred_arg_subs[pi];
+        pred_arg_sz[pi].resize(arg_subs.size());
+        for (size_t ai = 0; ai < arg_subs.size(); ++ai) {
+            pred_arg_sz[pi][ai] = sub_sizes[arg_subs[ai]];
+        }
+        const uint64_t in_count = checked_product(pred_arg_sz[pi], cfg_.max_ground_clauses);
+        if (in_count > cfg_.max_ground_clauses) return TupleOutcome::AbortedOrCapped;
+        pred_vars[pi].resize(static_cast<size_t>(in_count));
+        for (size_t k = 0; k < pred_vars[pi].size(); ++k) {
+            pred_vars[pi][k] = sat.new_var();
+        }
+    }
+
+    // 2. Clique-First Full Paradox Symmetry Breaking per subsort!
+    if (cfg_.enable_symmetry_breaking) {
+        for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
+            const uint32_t sz = sub_sizes[sub];
+            if (prob.sorts[sig.sub_to_orig[sub]].is_bool_proxy) continue;
+            const auto& consts = sig.sub_constants[sub];
+            const uint32_t clique_k = std::min<uint32_t>(sig.sub_clique_size[sub], sz);
+
+            if (sz == 1) {
+                for (FunId cf : consts) {
+                    const_exact_pin[cf] = 0;
+                    const_ub[cf] = 0;
+                }
+                continue;
+            }
+
+            // 2a. Pin leading pairwise-distinct clique constants `c_0 = 0, c_1 = 1, ..., c_{k-1} = k-1`!
+            for (uint32_t ci = 0; ci < clique_k && ci < consts.size(); ++ci) {
+                FunId cf = consts[ci];
+                const_exact_pin[cf] = static_cast<int32_t>(ci);
+                const_ub[cf] = ci;
+                sat.add(fun_vars[cf][ci]);
+                sat.add(0);
+                for (uint32_t r = 0; r < sz; ++r) {
+                    if (r != ci) {
+                        sat.add(-fun_vars[cf][r]);
+                        sat.add(0);
+                    }
+                }
+            }
+
+            // 2b. Full Paradox canonical symmetry breaking on remaining constants `i >= clique_k`:
+            //   - `c_i <= min(i, sz - 1)`
+            //   - `(c_i = d) => (∨_{j < i} c_j = d - 1)` for `d` in `[max(clique_k, 1) .. min(i, sz - 1)]`
+            for (size_t ci = clique_k; ci < consts.size() && ci + 1 < sz; ++ci) {
+                FunId cf = consts[ci];
+                const uint32_t ub = static_cast<uint32_t>(ci);
+                const_ub[cf] = ub;
+                for (uint32_t forbid = ub + 1; forbid < sz; ++forbid) {
+                    sat.add(-fun_vars[cf][forbid]);
+                    sat.add(0);
+                }
+                const uint32_t start_d = std::max<uint32_t>(clique_k, 1u);
+                for (uint32_t d = start_d; d <= ub; ++d) {
+                    sat.add(-fun_vars[cf][d]);
+                    for (size_t prev = 0; prev < ci; ++prev) {
+                        sat.add(fun_vars[consts[prev]][d - 1]);
+                    }
+                    sat.add(0);
+                }
+            }
+
+            // 2c. Zero-constant subsort endofunction symmetry breaking: `f(0) ∈ {0, 1}`!
+            if (consts.empty() && sz >= 3 && sig.sub_unary_endo[sub] != kInvalidFun) {
+                FunId ef = sig.sub_unary_endo[sub];
+                for (uint32_t forbid = 2; forbid < sz; ++forbid) {
+                    sat.add(-fun_vars[ef][forbid]); // input index 0 -> cell `0 * sz + forbid`
+                    sat.add(0);
+                }
+            }
+        }
+    }
+
+    // 3. Ground every flattened clause with negative `EqVar` unification & constant-bound range pruning!
+    uint64_t emitted = 0;
+    std::vector<int32_t> sat_clause;
+    std::vector<uint32_t> tmp_coords;
+
+    for (size_t ci = 0; ci < prob.clauses.size(); ++ci) {
+        if (timeout && timeout->is_termination_requested()) return TupleOutcome::AbortedOrCapped;
+        const FmbFlatClause& cl = prob.clauses[ci];
+        const auto& vsubs = sig.clause_var_subs[ci];
+        const size_t nvars = cl.var_sorts.size();
+
+        SmallUF vuf(nvars);
+        std::vector<const FmbFlatLit*> active_lits;
+        active_lits.reserve(cl.lits.size());
+        bool clause_taut = false;
+        for (const FmbFlatLit& lit : cl.lits) {
+            if (lit.kind == FmbFlatLit::Kind::EqVar && !lit.positive) {
+                vuf.unite(lit.lhs, lit.rhs);
+            } else {
+                active_lits.push_back(&lit);
+            }
+        }
+        for (const FmbFlatLit* lp : active_lits) {
+            if (lp->kind == FmbFlatLit::Kind::EqVar && lp->positive &&
+                vuf.find(lp->lhs) == vuf.find(lp->rhs)) {
+                clause_taut = true;
+                break;
+            }
+        }
+        if (clause_taut) continue;
+
+        std::vector<uint32_t> var_to_rep_idx(nvars, 0u);
+        std::vector<uint32_t> rep_lo;
+        std::vector<uint32_t> rep_hi; // exclusive upper bound
+        std::vector<uint32_t> rep_dim;
+        std::unordered_map<uint32_t, uint32_t> rep_map;
+        bool clause_has_inst_act = false;
+        for (size_t v = 0; v < nvars; ++v) {
+            uint32_t r = vuf.find(static_cast<uint32_t>(v));
+            auto it = rep_map.find(r);
+            if (it == rep_map.end()) {
+                uint32_t idx = static_cast<uint32_t>(rep_hi.size());
+                rep_map[r] = idx;
+                rep_lo.push_back(0u);
+                rep_hi.push_back(sub_sizes[vsubs[r]]);
+                uint32_t d = sig.sub_to_dim[vsubs[r]];
+                rep_dim.push_back(d);
+                if (inst_act[d] != 0) clause_has_inst_act = true;
+                var_to_rep_idx[v] = idx;
+            } else {
+                var_to_rep_idx[v] = it->second;
+            }
+        }
+
+        // Propagate constant symmetry-breaking bounds from negative 0-ary `c() != v`:
+        // any instantiation where `v` violates `c()`'s forced range makes `c() != v` TRUE (tautology)!
+        bool range_empty = false;
+        for (const FmbFlatLit* lp : active_lits) {
+            if (lp->kind == FmbFlatLit::Kind::EqFun && !lp->positive && lp->args.empty()) {
+                FunId cf = lp->sym;
+                uint32_t ridx = var_to_rep_idx[lp->lhs];
+                if (const_exact_pin[cf] >= 0) {
+                    uint32_t pv = static_cast<uint32_t>(const_exact_pin[cf]);
+                    rep_lo[ridx] = std::max(rep_lo[ridx], pv);
+                    rep_hi[ridx] = std::min(rep_hi[ridx], pv + 1);
+                } else if (const_ub[cf] != UINT32_MAX) {
+                    rep_hi[ridx] = std::min(rep_hi[ridx], const_ub[cf] + 1);
+                }
+                if (rep_lo[ridx] >= rep_hi[ridx]) {
+                    range_empty = true;
+                    break;
+                }
+            }
+        }
+        if (range_empty) continue;
+
+        const size_t nreps = rep_hi.size();
+        std::vector<uint32_t> rep_span(nreps);
+        for (size_t i = 0; i < nreps; ++i) rep_span[i] = rep_hi[i] - rep_lo[i];
+        const uint64_t ninst = checked_product(rep_span, cfg_.max_ground_clauses);
+        if (emitted + ninst > cfg_.max_ground_clauses) {
+            return TupleOutcome::AbortedOrCapped;
+        }
+
+        std::vector<uint32_t> rep_val = rep_lo;
+        for (uint64_t inst = 0; inst < ninst; ++inst) {
+            if ((inst & 4095ULL) == 0 && timeout && timeout->is_termination_requested()) {
+                return TupleOutcome::AbortedOrCapped;
+            }
+            sat_clause.clear();
+            bool inst_taut = false;
+            for (const FmbFlatLit* lp : active_lits) {
+                if (lp->kind == FmbFlatLit::Kind::EqVar) {
+                    uint32_t vx = rep_val[var_to_rep_idx[lp->lhs]];
+                    uint32_t vy = rep_val[var_to_rep_idx[lp->rhs]];
+                    if (vx == vy) { inst_taut = true; break; }
+                } else if (lp->kind == FmbFlatLit::Kind::EqFun) {
+                    FunId fi = lp->sym;
+                    tmp_coords.resize(lp->args.size());
+                    for (size_t ai = 0; ai < lp->args.size(); ++ai) {
+                        tmp_coords[ai] = rep_val[var_to_rep_idx[lp->args[ai]]];
+                    }
+                    uint64_t in_idx = flat_table_index(tmp_coords, fun_arg_sz[fi]);
+                    uint32_t r = rep_val[var_to_rep_idx[lp->lhs]];
+                    uint32_t ret_sz = sub_sizes[sig.fun_ret_sub[fi]];
+                    int32_t svar = fun_vars[fi][in_idx * ret_sz + r];
+                    sat_clause.push_back(lp->positive ? svar : -svar);
+                } else {
+                    PredId pi = lp->sym;
+                    tmp_coords.resize(lp->args.size());
+                    for (size_t ai = 0; ai < lp->args.size(); ++ai) {
+                        tmp_coords[ai] = rep_val[var_to_rep_idx[lp->args[ai]]];
+                    }
+                    uint64_t in_idx = flat_table_index(tmp_coords, pred_arg_sz[pi]);
+                    int32_t svar = pred_vars[pi][in_idx];
+                    sat_clause.push_back(lp->positive ? svar : -svar);
+                }
+            }
+            if (!inst_taut) {
+                if (clause_has_inst_act) {
+                    for (size_t ri = 0; ri < nreps; ++ri) {
+                        uint32_t d = rep_dim[ri];
+                        if (inst_act[d] != 0 && rep_val[ri] >= dim_lo[d]) {
+                            int32_t guard = -inst_act[d];
+                            if (std::find(sat_clause.begin(), sat_clause.end(), guard) == sat_clause.end()) {
+                                sat_clause.push_back(guard);
+                            }
+                        }
+                    }
+                }
+                if (sat_clause.empty()) {
+                    // Empty clause independent of ALL ALO & instance assumptions -> NO finite model!
+                    return TupleOutcome::NoLargerModel;
+                }
+                for (int32_t l : sat_clause) sat.add(l);
+                sat.add(0);
+                ++emitted;
+            }
+
+            size_t pos = nreps;
+            while (pos > 0) {
+                --pos;
+                if (++rep_val[pos] < rep_hi[pos]) break;
+                rep_val[pos] = rep_lo[pos];
+            }
+        }
+    }
+
+    stats_.ground_clauses_emitted += emitted;
+    if (timeout && timeout->is_termination_requested()) return TupleOutcome::AbortedOrCapped;
+
+    // Assume `inst_act` BEFORE `alo_act` so ground clause propagation happens at lower decision levels
+    // and conflict analysis resolves through ground constraints before blaming totality!
+    for (uint32_t d = 0; d < sig.num_dims; ++d) {
+        if (inst_act[d] != 0) sat.assume(inst_act[d]);
+    }
+    for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
+        sat.assume(alo_act[sub]);
+    }
+    const int res = sat.solve();
+    if (res == 10) {
+        if (extract_and_verify_model(th, prob, sig, sub_sizes, sat,
+                                     fun_vars, pred_vars, orig_assertions, timeout)) {
+            return TupleOutcome::SatVerified;
+        }
+        return TupleOutcome::AbortedOrCapped;
+    }
+    if (res == 20) {
+        // Extract UNSAT core over ALO totality assumptions (`size'[d] > cur[d]`)
+        // AND non-monotonic instance assumptions (`size'[d] < cur[d]`)!
+        std::vector<uint8_t> alo_seen(sig.num_dims, 0);
+        for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
+            if (sat.failed(alo_act[sub])) {
+                uint32_t d = sig.sub_to_dim[sub];
+                if (sig.dim_max_size[d] == 0 || sig.dim_max_size[d] > sig.dim_min_size[d]) {
+                    if (!alo_seen[d]) {
+                        alo_seen[d] = 1;
+                        out_alo_dims.push_back(d);
+                    }
+                }
+            }
+        }
+        for (uint32_t d = 0; d < sig.num_dims; ++d) {
+            if (inst_act[d] != 0 && sat.failed(inst_act[d])) {
+                out_inst_dims.push_back(d);
+            }
+        }
+        if (out_alo_dims.empty() && out_inst_dims.empty()) {
+            return TupleOutcome::NoLargerModel;
+        }
+        return TupleOutcome::UnsatWithCore;
+    }
+    return TupleOutcome::AbortedOrCapped;
+}
+
+LBool FmbSolver::solve(Theory& th, std::span<Term* const> assertions, TimeoutHandler* timeout) {
+    reset();
+    if (assertions.empty()) return LBool::UNKNOWN;
+
+    FmbProblem prob = build_fmb_problem(th, assertions);
+    if (!prob.eligible || prob.trivially_unsat || prob.sorts.empty()) {
+        return LBool::UNKNOWN;
+    }
+
+    FmbSignature sig = analyze_fmb_signature(prob, cfg_, stats_);
+    if (sig.num_dims == 0) return LBool::UNKNOWN;
+
+    // Collect bounds per dimension.
+    std::vector<uint32_t> dim_lo(sig.num_dims, 1u);
+    std::vector<uint32_t> dim_hi(sig.num_dims, cfg_.max_single_sort_size);
+    uint32_t global_max_hi = 1u;
+    for (uint32_t d = 0; d < sig.num_dims; ++d) {
+        dim_lo[d] = std::max(1u, sig.dim_min_size[d]);
+        dim_hi[d] = (sig.dim_max_size[d] > 0)
+                        ? std::min(sig.dim_max_size[d], cfg_.max_single_sort_size)
+                        : cfg_.max_single_sort_size;
+        if (dim_lo[d] > dim_hi[d]) return LBool::UNKNOWN;
+        global_max_hi = std::max(global_max_hi, dim_hi[d]);
+    }
+
+    // Order-encoded SAT meta-solver over multi-sorted domain size tuples!
+    // Variable `ge[d][k - dim_lo[d] - 1]` means `size[d] >= k` for `k ∈ [dim_lo[d]+1 .. dim_hi[d]]`.
+    CadicalSolver meta_sat;
+    if (timeout) {
+        meta_sat.set_terminate(timeout, cadical_timeout_cb);
+    }
+    std::vector<std::vector<int32_t>> ge(sig.num_dims);
+    for (uint32_t d = 0; d < sig.num_dims; ++d) {
+        const uint32_t span = dim_hi[d] - dim_lo[d];
+        ge[d].resize(span);
+        for (uint32_t i = 0; i < span; ++i) {
+            ge[d][i] = meta_sat.new_var();
+            // Always bias CaDiCaL toward minimal domain sizes!
+            meta_sat.set_phase(-ge[d][i]);
+            if (i > 0) {
+                // `size[d] >= k` => `size[d] >= k - 1`
+                meta_sat.add(-ge[d][i]);
+                meta_sat.add(ge[d][i - 1]);
+                meta_sat.add(0);
+            }
+        }
+    }
+    auto ge_var = [&](uint32_t d, uint32_t k) -> int32_t {
+        return ge[d][k - dim_lo[d] - 1];
+    };
+
+    // Enforce `size[d_m] <= size[d_nm]` for monotonic subsorts sharing an original sort with a non-monotonic dim.
+    for (const auto& [d_m, d_nm] : sig.dim_le_constraints) {
+        for (uint32_t k = dim_lo[d_m] + 1; k <= dim_hi[d_m]; ++k) {
+            if (k <= dim_lo[d_nm]) continue;
+            if (k > dim_hi[d_nm]) {
+                meta_sat.add(-ge_var(d_m, k));
+                meta_sat.add(0);
+            } else {
+                meta_sat.add(-ge_var(d_m, k));
+                meta_sat.add(ge_var(d_nm, k));
+                meta_sat.add(0);
+            }
+        }
+    }
+
+    std::vector<uint32_t> sub_sizes(sig.num_subsorts, 1u);
+    auto fill_sub_sizes = [&](const std::vector<uint32_t>& ds) {
+        for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
+            sub_sizes[sub] = ds[sig.sub_to_dim[sub]];
+        }
+    };
+
+    auto extract_cur = [&](std::vector<uint32_t>& out) {
+        out.resize(sig.num_dims);
+        for (uint32_t d = 0; d < sig.num_dims; ++d) {
+            uint32_t v = dim_lo[d];
+            while (v < dim_hi[d] && meta_sat.value(ge_var(d, v + 1)) > 0) ++v;
+            out[d] = v;
+        }
+    };
+
+    // Precompute per-clause & per-function dimension profiles for fast grounding cost estimation!
+    std::vector<std::vector<uint32_t>> clause_dim_profile;
+    clause_dim_profile.reserve(prob.clauses.size());
+    std::vector<uint64_t> dim_cost_weight(sig.num_dims, 0u);
+    for (size_t ci = 0; ci < prob.clauses.size(); ++ci) {
+        const FmbFlatClause& cl = prob.clauses[ci];
+        const auto& vsubs = sig.clause_var_subs[ci];
+        const size_t nvars = cl.var_sorts.size();
+        SmallUF vuf(nvars);
+        for (const FmbFlatLit& lit : cl.lits) {
+            if (lit.kind == FmbFlatLit::Kind::EqVar && !lit.positive) {
+                vuf.unite(lit.lhs, lit.rhs);
+            }
+        }
+        std::unordered_set<uint32_t> seen_rep;
+        std::vector<uint32_t> prof;
+        for (size_t v = 0; v < nvars; ++v) {
+            uint32_t r = vuf.find(static_cast<uint32_t>(v));
+            if (seen_rep.insert(r).second) {
+                uint32_t d = sig.sub_to_dim[vsubs[r]];
+                prof.push_back(d);
+            }
+        }
+        const uint64_t w_contrib = (prof.size() <= 1) ? 1ULL : (1ULL << std::min<size_t>(prof.size() * 2, 20));
+        for (uint32_t d : prof) dim_cost_weight[d] += w_contrib;
+        clause_dim_profile.push_back(std::move(prof));
+    }
+
+    auto estimate_ground_cost = [&](const std::vector<uint32_t>& ds) -> uint64_t {
+        constexpr uint64_t kCostCap = 1000000000000ULL;
+        uint64_t total = 0;
+        for (const auto& prof : clause_dim_profile) {
+            uint64_t prod = 1;
+            for (uint32_t d : prof) {
+                uint32_t s = ds[d];
+                if (prod > kCostCap / std::max(1u, s)) { prod = kCostCap; break; }
+                prod *= s;
+            }
+            total += prod;
+            if (total >= kCostCap) return kCostCap;
+        }
+        for (FunId fi = 0; fi < prob.funs.size(); ++fi) {
+            uint64_t prod = ds[sig.sub_to_dim[sig.fun_ret_sub[fi]]];
+            for (SortId as : sig.fun_arg_subs[fi]) {
+                uint32_t s = ds[sig.sub_to_dim[as]];
+                if (prod > kCostCap / std::max(1u, s)) { prod = kCostCap; break; }
+                prod *= s;
+            }
+            total += prod;
+            if (total >= kCostCap) return kCostCap;
+        }
+        return total;
+    };
+
+    auto propagate_le = [&](std::vector<uint32_t>& ds) -> bool {
+        bool ch = true;
+        uint32_t rounds = 0;
+        while (ch && rounds <= sig.num_dims) {
+            ch = false;
+            ++rounds;
+            for (const auto& [a, b] : sig.dim_le_constraints) {
+                if (ds[a] > ds[b]) {
+                    if (ds[a] > dim_hi[b]) return false;
+                    ds[b] = ds[a];
+                    ch = true;
+                }
+            }
+        }
+        return !ch;
+    };
+
+    // Order dims by descending grounding cost for Pareto minimization (shrink expensive sorts first!).
+    std::vector<uint32_t> pareto_order(sig.num_dims);
+    std::iota(pareto_order.begin(), pareto_order.end(), 0u);
+    std::stable_sort(pareto_order.begin(), pareto_order.end(), [&](uint32_t a, uint32_t b) {
+        return dim_cost_weight[a] > dim_cost_weight[b];
+    });
+
+    // Progressive per-dimension cap so small models are always found first without blowing up grounding.
+    std::vector<uint32_t> caps;
+    for (uint32_t c : {1u, 2u, 3u, 4u, 5u, 6u, 8u, 10u, 12u, cfg_.max_single_sort_size}) {
+        if (c <= global_max_hi && (caps.empty() || caps.back() < c)) caps.push_back(c);
+    }
+    if (caps.empty() || caps.back() < global_max_hi) caps.push_back(global_max_hi);
+
+    const uint32_t max_tuples = 1024;
+    std::vector<uint32_t> cur;
+    std::vector<uint32_t> alo_dims;
+    std::vector<uint32_t> inst_dims;
+    // Track highest size at which each dim appeared in an ALO UNSAT core (for core-union jumps!).
+    std::vector<uint32_t> core_target(sig.num_dims);
+    for (uint32_t d = 0; d < sig.num_dims; ++d) core_target[d] = dim_lo[d];
+
+    auto add_nogood = [&](const std::vector<uint32_t>& t,
+                          const std::vector<uint32_t>& a_dims,
+                          const std::vector<uint32_t>& i_dims) -> bool {
+        std::vector<int32_t> nogood;
+        nogood.reserve(a_dims.size() + i_dims.size());
+        for (uint32_t d : a_dims) {
+            if (t[d] + 1 <= dim_hi[d]) {
+                nogood.push_back(ge_var(d, t[d] + 1));
+                core_target[d] = std::max(core_target[d], t[d] + 1);
+            }
+        }
+        for (uint32_t d : i_dims) {
+            if (t[d] > dim_lo[d]) {
+                nogood.push_back(-ge_var(d, t[d]));
+            }
+        }
+        if (nogood.empty()) return false;
+        for (int32_t l : nogood) meta_sat.add(l);
+        meta_sat.add(0);
+        ++stats_.core_pruned_tuples;
+        return true;
+    };
+
+    // Phase 0: Vampire-style Cost-Guided CONTOUR search (zero `inst_act` overhead for full CaDiCaL speed!).
+    // Greedily grows the cheapest failed ALO dimension, solving multi-sorted models with 5-15 active
+    // sorts in milliseconds without inflating high-arity 4/5-variable sorts.
+    {
+        std::vector<uint32_t> contour = dim_lo;
+        if (propagate_le(contour)) {
+            constexpr uint32_t kMaxContourSteps = 48;
+            for (uint32_t step = 0; step < kMaxContourSteps && stats_.tuples_tried < max_tuples; ++step) {
+                if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
+
+                bool all_nonmon_at_lo = true;
+                for (uint32_t d = 0; d < sig.num_dims; ++d) {
+                    if (!sig.dim_is_monotonic[d] && contour[d] > dim_lo[d]) {
+                        all_nonmon_at_lo = false;
+                        break;
+                    }
+                }
+
+                fill_sub_sizes(contour);
+                TupleOutcome cout = try_domain_tuple(
+                    th, prob, sig, dim_lo, contour, sub_sizes, assertions, timeout,
+                    alo_dims, inst_dims, /*use_inst_act=*/false, /*conflict_limit=*/10000);
+                if (cout == TupleOutcome::SatVerified) {
+                    stats_.sat_found = true;
+                    return LBool::SAT;
+                }
+                if (cout == TupleOutcome::NoLargerModel) {
+                    if (all_nonmon_at_lo) return LBool::UNKNOWN;
+                    break; // Non-monotonic dim grew past valid size -> hand off to exact meta_sat!
+                }
+                if (cout != TupleOutcome::UnsatWithCore || alo_dims.empty()) {
+                    break;
+                }
+                // Record 100% sound nogood into meta_sat whenever no non-monotonic dim has grown yet!
+                if (all_nonmon_at_lo) {
+                    if (!add_nogood(contour, alo_dims, {})) return LBool::UNKNOWN;
+                } else {
+                    for (uint32_t d : alo_dims) {
+                        if (contour[d] + 1 <= dim_hi[d]) {
+                            core_target[d] = std::max(core_target[d], contour[d] + 1);
+                        }
+                    }
+                }
+                // Pick the failed ALO dim minimizing grounding cost (alternating with smallest size every 5 steps).
+                uint32_t best_d = UINT32_MAX;
+                uint64_t best_metric = UINT64_MAX;
+                const bool pick_smallest = ((step + 1) % 5 == 0);
+                for (uint32_t d : alo_dims) {
+                    if (contour[d] >= dim_hi[d]) continue;
+                    std::vector<uint32_t> cand = contour;
+                    cand[d] += 1;
+                    if (!propagate_le(cand)) continue;
+                    uint64_t metric = pick_smallest ? static_cast<uint64_t>(contour[d])
+                                                    : estimate_ground_cost(cand);
+                    if (metric < best_metric) {
+                        best_metric = metric;
+                        best_d = d;
+                    }
+                }
+                if (best_d == UINT32_MAX) break;
+                contour[best_d] += 1;
+                if (!propagate_le(contour)) break;
+            }
+        }
+    }
+
+    for (size_t ci = 0; ci < caps.size(); ++ci) {
+        const uint32_t cap = caps[ci];
+        const bool is_last_cap = (ci + 1 == caps.size());
+        uint32_t cap_fails = 0;
+        const uint32_t max_fails_per_cap =
+            is_last_cap ? max_tuples : ((cap <= 1) ? 4u : (cap <= 3 ? 28u : 36u));
+        std::vector<uint32_t> last_jump;
+        while (stats_.tuples_tried < max_tuples && cap_fails < max_fails_per_cap) {
+            if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
+
+            // Every few failures in a cap (starting right after the 1st multi-dim failure),
+            // probe the Core-Union Jump tuple: set every dim that ever failed ALO to its
+            // capped `core_target[d]` while keeping ALL irrelevant sorts at `dim_lo[d]`!
+            if (cap > 1 && (cap_fails == 1 || (cap_fails > 1 && (cap_fails % 4 == 0)))) {
+                std::vector<uint32_t> jump(sig.num_dims);
+                bool any_bumped = false;
+                for (uint32_t d = 0; d < sig.num_dims; ++d) {
+                    uint32_t eff_cap = std::max(dim_lo[d], cap);
+                    jump[d] = std::min(dim_hi[d], std::min(eff_cap, std::max(dim_lo[d], core_target[d])));
+                    if (jump[d] > dim_lo[d]) any_bumped = true;
+                }
+                if (propagate_le(jump) && any_bumped && jump != last_jump && jump != cur) {
+                    last_jump = jump;
+                    fill_sub_sizes(jump);
+                    TupleOutcome jout = try_domain_tuple(
+                        th, prob, sig, dim_lo, jump, sub_sizes, assertions, timeout, alo_dims, inst_dims);
+                    if (jout == TupleOutcome::SatVerified) {
+                        stats_.sat_found = true;
+                        return LBool::SAT;
+                    }
+                    if (jout == TupleOutcome::NoLargerModel) {
+                        return LBool::UNKNOWN;
+                    }
+                    if (jout == TupleOutcome::UnsatWithCore) {
+                        ++cap_fails;
+                        if (!add_nogood(jump, alo_dims, inst_dims)) return LBool::UNKNOWN;
+                    } else {
+                        if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
+                        ++cap_fails;
+                    }
+                    if (stats_.tuples_tried >= max_tuples || cap_fails >= max_fails_per_cap) break;
+                }
+            }
+
+            for (uint32_t d = 0; d < sig.num_dims; ++d) {
+                uint32_t eff_cap = std::max(dim_lo[d], cap);
+                if (eff_cap + 1 <= dim_hi[d]) {
+                    meta_sat.assume(-ge_var(d, eff_cap + 1));
+                }
+            }
+            if (meta_sat.solve() != 10) {
+                break;
+            }
+            extract_cur(cur);
+
+            // Fast 1-pass cost-ordered Pareto minimization: shrink expensive high-arity dims FIRST!
+            for (uint32_t d : pareto_order) {
+                while (cur[d] > dim_lo[d]) {
+                    if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
+                    for (uint32_t j = 0; j < sig.num_dims; ++j) {
+                        uint32_t lim = (j == d) ? (cur[j] - 1) : cur[j];
+                        if (lim + 1 <= dim_hi[j]) {
+                            meta_sat.assume(-ge_var(j, lim + 1));
+                        }
+                    }
+                    if (meta_sat.solve() == 10) {
+                        extract_cur(cur);
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            fill_sub_sizes(cur);
+            TupleOutcome outcome = try_domain_tuple(
+                th, prob, sig, dim_lo, cur, sub_sizes, assertions, timeout, alo_dims, inst_dims);
+
+            if (outcome == TupleOutcome::SatVerified) {
+                stats_.sat_found = true;
+                return LBool::SAT;
+            }
+            if (outcome == TupleOutcome::NoLargerModel) {
+                return LBool::UNKNOWN;
+            }
+            if (outcome == TupleOutcome::UnsatWithCore) {
+                ++cap_fails;
+                if (!add_nogood(cur, alo_dims, inst_dims)) return LBool::UNKNOWN;
+            } else {
+                // Aborted (timeout) or grounding cap exceeded:
+                if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
+                ++cap_fails;
+                std::vector<int32_t> block;
+                for (uint32_t d = 0; d < sig.num_dims; ++d) {
+                    if (cur[d] > dim_lo[d]) block.push_back(-ge_var(d, cur[d]));
+                    if (cur[d] + 1 <= dim_hi[d]) block.push_back(ge_var(d, cur[d] + 1));
+                }
+                if (block.empty()) return LBool::UNKNOWN;
+                for (int32_t l : block) meta_sat.add(l);
+                meta_sat.add(0);
+            }
+        }
+        // Before raising cap past 2 or 3, try one fast monotonic-uniform probe `k = cap`:
+        // bump monotonic dims to `cap` while keeping non-monotonic dims at their core-driven size!
+        if ((cap == 2 || cap == 3) && stats_.tuples_tried < max_tuples &&
+            !(timeout && timeout->is_termination_requested())) {
+            std::vector<uint32_t> ut(sig.num_dims);
+            for (uint32_t d = 0; d < sig.num_dims; ++d) {
+                uint32_t eff_cap = std::max(dim_lo[d], cap);
+                if (sig.dim_is_monotonic[d]) {
+                    ut[d] = std::min(dim_hi[d], eff_cap);
+                } else {
+                    ut[d] = std::min(dim_hi[d], std::min(eff_cap, std::max(dim_lo[d], core_target[d])));
+                }
+            }
+            for (const auto& [d_m, d_nm] : sig.dim_le_constraints) {
+                if (ut[d_m] > ut[d_nm]) ut[d_m] = ut[d_nm];
+            }
+            if (ut != cur && ut != last_jump) {
+                fill_sub_sizes(ut);
+                TupleOutcome uout = try_domain_tuple(
+                    th, prob, sig, dim_lo, ut, sub_sizes, assertions, timeout, alo_dims, inst_dims);
+                if (uout == TupleOutcome::SatVerified) {
+                    stats_.sat_found = true;
+                    return LBool::SAT;
+                }
+                if (uout == TupleOutcome::NoLargerModel) {
+                    return LBool::UNKNOWN;
+                }
+                if (uout == TupleOutcome::UnsatWithCore) {
+                    if (!add_nogood(ut, alo_dims, inst_dims)) return LBool::UNKNOWN;
+                }
+            }
+        }
+        if (stats_.tuples_tried >= max_tuples) break;
+    }
+
+    return LBool::UNKNOWN;
+}
+
+Term* FmbSolver::evaluate(Theory& th, Term* term) const {
+    if (!model_.valid || !term) return nullptr;
+    std::unordered_map<TermVariable*, uint32_t> ee;
+    std::unordered_map<TermVariable*, bool> eb;
+    uint64_t budget = cfg_.max_verify_tuples;
+    Sort* rs = term->sort()->real_sort();
+    if (rs->is_bool_sort()) {
+        bool v = false;
+        if (!eval_bool(th, term, ee, eb, budget, v)) return nullptr;
+        return v ? static_cast<Term*>(th.true_term()) : static_cast<Term*>(th.false_term());
+    }
+    uint32_t elem = 0;
+    if (!eval_elem(th, term, ee, eb, budget, elem)) return nullptr;
+    auto uit = model_.universes.find(rs);
+    if (uit == model_.universes.end() || elem >= uit->second.size()) return nullptr;
+    return uit->second[elem];
+}
+
+bool FmbSolver::check_assertions(Theory& th,
+                                 std::span<Term* const> assertions,
+                                 std::string& out_error) const {
+    if (!model_.valid) {
+        out_error = "FMB model is not valid";
+        return false;
+    }
+    uint64_t budget = cfg_.max_verify_tuples;
+    for (Term* a : assertions) {
+        if (!a) continue;
+        std::unordered_map<TermVariable*, uint32_t> ee;
+        std::unordered_map<TermVariable*, bool> eb;
+        bool val = false;
+        if (!eval_bool(th, a, ee, eb, budget, val)) {
+            out_error = "FMB model failed to evaluate assertion: " + print_term::format_term(a, false);
+            return false;
+        }
+        if (!val) {
+            out_error = "FMB model violated assertion: " + print_term::format_term(a, false);
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string FmbSolver::format_model(Theory& th) const {
+    std::ostringstream os;
+    os << "(\n";
+    for (const auto& [sort, elems] : model_.universe_order) {
+        os << "  ; cardinality of " << sort->to_string() << " is " << elems.size() << "\n";
+        for (Term* e : elems) {
+            os << "  ; rep: " << print_term::format_term(e, false) << "\n";
+        }
+    }
+    auto fmt_arg_val = [&](Sort* ps, uint32_t val) -> std::string {
+        if (ps->real_sort()->is_bool_sort()) {
+            return val ? "true" : "false";
+        }
+        const auto& au = model_.universes.at(ps->real_sort());
+        return print_term::format_term(au[val], false);
+    };
+    for (FunctionSymbol* fn : model_.fun_order) {
+        const auto& tbl = model_.fun_tables.at(fn);
+        Sort* ret_s = fn->return_sort()->real_sort();
+        const auto& ret_univ = model_.universes.at(ret_s);
+        const size_t arity = fn->num_params();
+        os << "  (define-fun " << print_term::quote_identifier(fn->name()) << " (";
+        for (size_t i = 0; i < arity; ++i) {
+            if (i > 0) os << " ";
+            os << "(x!" << i << " " << fn->param_sorts()[i]->to_string() << ")";
+        }
+        os << ") " << fn->return_sort()->to_string() << " ";
+        if (arity == 0) {
+            os << print_term::format_term(ret_univ[tbl.values[0]], false) << ")\n";
+            continue;
+        }
+        uint32_t def_val = tbl.default_val;
+        std::vector<std::pair<std::vector<uint32_t>, uint32_t>> overrides;
+        std::vector<uint32_t> coords(arity, 0u);
+        for (size_t idx = 0; idx < tbl.values.size(); ++idx) {
+            if (tbl.values[idx] != def_val) {
+                overrides.emplace_back(coords, tbl.values[idx]);
+            }
+            size_t pos = arity;
+            while (pos > 0) {
+                --pos;
+                if (++coords[pos] < tbl.arg_sizes[pos]) break;
+                coords[pos] = 0;
+            }
+        }
+        for (const auto& [c, rv] : overrides) {
+            os << "(ite ";
+            if (arity == 1) {
+                os << "(= x!0 " << fmt_arg_val(fn->param_sorts()[0], c[0]) << ")";
+            } else {
+                os << "(and";
+                for (size_t i = 0; i < arity; ++i) {
+                    os << " (= x!" << i << " " << fmt_arg_val(fn->param_sorts()[i], c[i]) << ")";
+                }
+                os << ")";
+            }
+            os << " " << print_term::format_term(ret_univ[rv], false) << " ";
+        }
+        os << print_term::format_term(ret_univ[def_val], false);
+        for (size_t k = 0; k < overrides.size(); ++k) os << ")";
+        os << ")\n";
+    }
+    for (FunctionSymbol* fn : model_.pred_order) {
+        const auto& tbl = model_.pred_tables.at(fn);
+        const size_t arity = fn->num_params();
+        os << "  (define-fun " << print_term::quote_identifier(fn->name()) << " (";
+        for (size_t i = 0; i < arity; ++i) {
+            if (i > 0) os << " ";
+            os << "(x!" << i << " " << fn->param_sorts()[i]->to_string() << ")";
+        }
+        os << ") Bool ";
+        if (arity == 0) {
+            os << (tbl.values[0] ? "true" : "false") << ")\n";
+            continue;
+        }
+        bool def_val = tbl.default_val;
+        std::vector<std::pair<std::vector<uint32_t>, bool>> overrides;
+        std::vector<uint32_t> coords(arity, 0u);
+        for (size_t idx = 0; idx < tbl.values.size(); ++idx) {
+            bool v = (tbl.values[idx] != 0);
+            if (v != def_val) overrides.emplace_back(coords, v);
+            size_t pos = arity;
+            while (pos > 0) {
+                --pos;
+                if (++coords[pos] < tbl.arg_sizes[pos]) break;
+                coords[pos] = 0;
+            }
+        }
+        for (const auto& [c, pv] : overrides) {
+            os << "(ite ";
+            if (arity == 1) {
+                os << "(= x!0 " << fmt_arg_val(fn->param_sorts()[0], c[0]) << ")";
+            } else {
+                os << "(and";
+                for (size_t i = 0; i < arity; ++i) {
+                    os << " (= x!" << i << " " << fmt_arg_val(fn->param_sorts()[i], c[i]) << ")";
+                }
+                os << ")";
+            }
+            os << " " << (pv ? "true" : "false") << " ";
+        }
+        os << (def_val ? "true" : "false");
+        for (size_t k = 0; k < overrides.size(); ++k) os << ")";
+        os << ")\n";
+    }
+    os << ")";
+    (void)th;
+    return os.str();
+}
+
+std::vector<ModelBuilder::FuncInterpData> FmbSolver::get_model_func_interps(Theory& th) const {
+    std::vector<ModelBuilder::FuncInterpData> out;
+    if (!model_.valid) return out;
+    auto arg_term = [&](Sort* ps, uint32_t val) -> Term* {
+        if (ps->real_sort()->is_bool_sort()) {
+            return val ? static_cast<Term*>(th.true_term()) : static_cast<Term*>(th.false_term());
+        }
+        return model_.universes.at(ps->real_sort())[val];
+    };
+    for (FunctionSymbol* fn : model_.fun_order) {
+        if (fn->num_params() == 0) continue;
+        const auto& tbl = model_.fun_tables.at(fn);
+        const auto& ret_univ = model_.universes.at(fn->return_sort()->real_sort());
+        ModelBuilder::FuncInterpData fid;
+        fid.fun = fn;
+        fid.else_val = ret_univ[tbl.default_val];
+        std::vector<uint32_t> coords(fn->num_params(), 0u);
+        for (size_t idx = 0; idx < tbl.values.size(); ++idx) {
+            if (tbl.values[idx] != tbl.default_val) {
+                ModelBuilder::FunEntry fe;
+                fe.args.reserve(fn->num_params());
+                for (size_t i = 0; i < fn->num_params(); ++i) {
+                    fe.args.push_back(arg_term(fn->param_sorts()[i], coords[i]));
+                }
+                fe.ret = ret_univ[tbl.values[idx]];
+                fid.entries.push_back(std::move(fe));
+            }
+            size_t pos = fn->num_params();
+            while (pos > 0) {
+                --pos;
+                if (++coords[pos] < tbl.arg_sizes[pos]) break;
+                coords[pos] = 0;
+            }
+        }
+        out.push_back(std::move(fid));
+    }
+    for (FunctionSymbol* fn : model_.pred_order) {
+        if (fn->num_params() == 0) continue;
+        const auto& tbl = model_.pred_tables.at(fn);
+        ModelBuilder::FuncInterpData fid;
+        fid.fun = fn;
+        fid.else_val = tbl.default_val ? static_cast<Term*>(th.true_term())
+                                       : static_cast<Term*>(th.false_term());
+        std::vector<uint32_t> coords(fn->num_params(), 0u);
+        for (size_t idx = 0; idx < tbl.values.size(); ++idx) {
+            bool v = (tbl.values[idx] != 0);
+            if (v != tbl.default_val) {
+                ModelBuilder::FunEntry fe;
+                fe.args.reserve(fn->num_params());
+                for (size_t i = 0; i < fn->num_params(); ++i) {
+                    fe.args.push_back(arg_term(fn->param_sorts()[i], coords[i]));
+                }
+                fe.ret = v ? static_cast<Term*>(th.true_term()) : static_cast<Term*>(th.false_term());
+                fid.entries.push_back(std::move(fe));
+            }
+            size_t pos = fn->num_params();
+            while (pos > 0) {
+                --pos;
+                if (++coords[pos] < tbl.arg_sizes[pos]) break;
+                coords[pos] = 0;
+            }
+        }
+        out.push_back(std::move(fid));
+    }
+    return out;
+}
+
+std::vector<std::pair<Sort*, std::vector<Term*>>> FmbSolver::get_model_sort_universes() const {
+    if (!model_.valid) return {};
+    return model_.universe_order;
+}
+
+} // namespace helix::fmb

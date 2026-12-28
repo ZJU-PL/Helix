@@ -25,6 +25,9 @@ int run_sygus_pbe_unif_tests();
 int run_sygus_si_inf_tests();
 int run_sygus_e2e_tests();
 int run_sygus_smart_enum_tests();
+int run_induct_tests();
+int run_fmb_tests();
+int run_fo_tests();
 
 namespace {
 
@@ -58,6 +61,9 @@ constexpr TestSuite kSuites[] = {
     {"sygus_si_inf",      run_sygus_si_inf_tests},
     {"sygus_e2e",         run_sygus_e2e_tests},
     {"sygus_smart_enum",  run_sygus_smart_enum_tests},
+    {"induct",            run_induct_tests},
+    {"fmb",               run_fmb_tests},
+    {"fo",                run_fo_tests},
 };
 
 void print_suites(std::ostream& out) {

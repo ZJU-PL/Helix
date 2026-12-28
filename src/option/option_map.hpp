@@ -130,6 +130,12 @@ enum class SygusInferenceMode : uint8_t {
     ON = 2,
 };
 
+enum class SideEngineMode : uint8_t {
+    OFF = 0,
+    TRY = 1,
+    ONLY = 2,
+};
+
 enum class SynthStatus : uint8_t {
     SOLUTION = 0,
     NO_SOLUTION = 1,
@@ -299,6 +305,10 @@ public:
     SygusInstScope sygus_inst_scope() const noexcept { return sygus_inst_scope_; }
     SygusInstTermSel sygus_inst_term_sel() const noexcept { return sygus_inst_term_sel_; }
     SygusInferenceMode sygus_inference() const noexcept { return sygus_inference_; }
+    SideEngineMode induct_mode() const noexcept { return induct_mode_; }
+    SideEngineMode fmb_mode() const noexcept { return fmb_mode_; }
+    SideEngineMode fo_sup_mode() const noexcept { return fo_sup_mode_; }
+    bool fo_sine() const noexcept { return fo_sine_; }
 
     LogProxy& logger() const noexcept { return logger_; }
 
@@ -441,6 +451,10 @@ private:
     SygusInstScope sygus_inst_scope_ = SygusInstScope::IN;
     SygusInstTermSel sygus_inst_term_sel_ = SygusInstTermSel::MIN;
     SygusInferenceMode sygus_inference_ = SygusInferenceMode::OFF;
+    SideEngineMode induct_mode_ = SideEngineMode::OFF;
+    SideEngineMode fmb_mode_ = SideEngineMode::OFF;
+    SideEngineMode fo_sup_mode_ = SideEngineMode::OFF;
+    bool fo_sine_ = false;
 };
 
 } // namespace helix

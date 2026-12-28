@@ -41,6 +41,9 @@ class SygusSolver;
 class SygusAbductSolver;
 class FindSynthSolver;
 } // namespace sygus
+namespace induct { class InductSolver; }
+namespace fmb { class FmbSolver; }
+namespace fo { class FoSolver; }
 
 struct RecFunDef {
     FunctionSymbol* fn = nullptr;
@@ -333,6 +336,9 @@ private:
     std::unique_ptr<sygus::SygusSolver> sygus_solver_;
     std::unique_ptr<sygus::SygusAbductSolver> abduct_solver_;
     std::unique_ptr<sygus::FindSynthSolver> find_synth_solver_;
+    std::unique_ptr<induct::InductSolver> induct_solver_;
+    std::unique_ptr<fmb::FmbSolver> fmb_solver_;
+    std::unique_ptr<fo::FoSolver> fo_solver_;
     std::unique_ptr<ModelBuilder> model_;
     std::unique_ptr<HelixSolver> timeout_core_model_solver_;
     OnClauseCallback on_clause_cb_;
@@ -361,6 +367,7 @@ private:
     bool opt_unsat_core_active_ = false;
     bool opt_unsat_assump_active_ = false;
     bool chc_model_active_ = false;
+    bool fmb_model_active_ = false;
     bool sygus_inf_model_active_ = false;
     struct SygusInfModelEntry {
         FunctionSymbol* fn = nullptr;

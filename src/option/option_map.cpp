@@ -154,6 +154,10 @@ void OptionMap::init_defaults() {
     sygus_inst_scope_ = SygusInstScope::IN;
     sygus_inst_term_sel_ = SygusInstTermSel::MIN;
     sygus_inference_ = SygusInferenceMode::OFF;
+    induct_mode_ = SideEngineMode::OFF;
+    fmb_mode_ = SideEngineMode::OFF;
+    fo_sup_mode_ = SideEngineMode::OFF;
+    fo_sine_ = false;
     logger_.set_loglevel(verbosity_);
     check_type_ = CheckType::FULL;
     simplify_check_type_ = CheckType::QUICK;
@@ -314,7 +318,11 @@ bool OptionMap::has_option(std::string_view key) const {
            key == smtlib::SYGUS_INST_MODE ||
            key == smtlib::SYGUS_INST_SCOPE ||
            key == smtlib::SYGUS_INST_TERM_SEL ||
-           key == smtlib::SYGUS_INFERENCE;
+           key == smtlib::SYGUS_INFERENCE ||
+           key == smtlib::INDUCT_MODE ||
+           key == smtlib::FMB_MODE ||
+           key == smtlib::FO_SUP_MODE ||
+           key == smtlib::FO_SINE;
 }
 
 void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
@@ -352,7 +360,10 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
                key == smtlib::SYGUS_INST_MODE ||
                key == smtlib::SYGUS_INST_SCOPE ||
                key == smtlib::SYGUS_INST_TERM_SEL ||
-               key == smtlib::SYGUS_INFERENCE) {
+               key == smtlib::SYGUS_INFERENCE ||
+               key == smtlib::INDUCT_MODE ||
+               key == smtlib::FMB_MODE ||
+               key == smtlib::FO_SUP_MODE) {
         set(key, std::string(raw));
     } else if (has_option(key)) {
         set(key, parse_bool(raw));
@@ -776,6 +787,18 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
                                    " (expected off, try, or on)");
         return;
     }
+    auto parse_side_mode = [&](std::string_view opt_name) -> SideEngineMode {
+        std::string l = to_lower_copy(as_str());
+        if (l == "off" || l == "false") return SideEngineMode::OFF;
+        if (l == "try" || l == "on" || l == "true") return SideEngineMode::TRY;
+        if (l == "only") return SideEngineMode::ONLY;
+        throw SMTLIBException("Invalid " + std::string(opt_name) + " mode: " + l +
+                              " (expected off, try, or only)");
+    };
+    if (key == smtlib::INDUCT_MODE) { induct_mode_ = parse_side_mode(key); return; }
+    if (key == smtlib::FMB_MODE) { fmb_mode_ = parse_side_mode(key); return; }
+    if (key == smtlib::FO_SUP_MODE) { fo_sup_mode_ = parse_side_mode(key); return; }
+    if (key == smtlib::FO_SINE) { fo_sine_ = as_bool(); return; }
 
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
@@ -996,6 +1019,18 @@ OptionValue OptionMap::get(std::string_view key) const {
         }
         return std::string("off");
     }
+    auto side_mode_str = [](SideEngineMode m) -> std::string {
+        switch (m) {
+            case SideEngineMode::OFF: return "off";
+            case SideEngineMode::TRY: return "try";
+            case SideEngineMode::ONLY: return "only";
+        }
+        return "off";
+    };
+    if (key == smtlib::INDUCT_MODE) return side_mode_str(induct_mode_);
+    if (key == smtlib::FMB_MODE) return side_mode_str(fmb_mode_);
+    if (key == smtlib::FO_SUP_MODE) return side_mode_str(fo_sup_mode_);
+    if (key == smtlib::FO_SINE) return fo_sine_;
     throw UnsupportedOperationException("Unknown option " + std::string(key));
 }
 

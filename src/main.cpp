@@ -54,6 +54,10 @@ static void usage() {
         << "  --sygus-inference[=mode] Set SyGuS function inference mode (off|try|on; default if bare: on).\n"
         << "  --sygus-enum=<mode>  Set SyGuS AST enumerator mode (auto|fast|smart; default: auto).\n"
         << "  --sygus-stream       Stream multiple SyGuS solutions.\n"
+        << "  --induct[=mode]      Enable black-box structural/integer induction (off|try|only; default if bare: try).\n"
+        << "  --fmb[=mode]         Enable standalone Finite Model Builder (off|try|only; default if bare: try).\n"
+        << "  --fo-sup[=mode]      Enable standalone Superposition + AVATAR (off|try|only; default if bare: try).\n"
+        << "  --fo-sine            Enable SInE premise filtering inside --fo-sup.\n"
         << "  --use-portfolio      Enable built-in C++ staged portfolio driver (parse once, fork COW).\n"
         << "  --portfolio-dry-run  Print portfolio strategy stages for the input logic and exit.\n"
         << "  --portfolio-jobs <N> Max concurrent portfolio worker processes (default: 1).\n"
@@ -168,6 +172,20 @@ int main(int argc, char** argv) {
             pending_opts.emplace_back(smtlib::OPT_SYGUS_ENUM, argv[++i]);
         } else if (arg == "--sygus-stream") {
             pending_opts.emplace_back(smtlib::SYGUS_STREAM, "true");
+        } else if (arg == "--induct") {
+            pending_opts.emplace_back(smtlib::INDUCT_MODE, "try");
+        } else if (constexpr std::string_view pfx = "--induct="; arg.rfind(pfx, 0) == 0) {
+            pending_opts.emplace_back(smtlib::INDUCT_MODE, arg.substr(pfx.size()));
+        } else if (arg == "--fmb") {
+            pending_opts.emplace_back(smtlib::FMB_MODE, "try");
+        } else if (constexpr std::string_view pfx = "--fmb="; arg.rfind(pfx, 0) == 0) {
+            pending_opts.emplace_back(smtlib::FMB_MODE, arg.substr(pfx.size()));
+        } else if (arg == "--fo-sup") {
+            pending_opts.emplace_back(smtlib::FO_SUP_MODE, "try");
+        } else if (constexpr std::string_view pfx = "--fo-sup="; arg.rfind(pfx, 0) == 0) {
+            pending_opts.emplace_back(smtlib::FO_SUP_MODE, arg.substr(pfx.size()));
+        } else if (arg == "--fo-sine") {
+            pending_opts.emplace_back(smtlib::FO_SINE, "true");
         } else if (arg == "--use-portfolio") {
             use_portfolio = true;
         } else if (arg == "--portfolio-dry-run") {

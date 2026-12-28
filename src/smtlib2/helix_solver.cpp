@@ -25,6 +25,9 @@
 #include "sygus/sygus_rewriter.hpp"
 #include "sygus/sygus_solver.hpp"
 #include "sygus/sygus_verifier.hpp"
+#include "induct/induct_solver.hpp"
+#include "fmb/fmb_solver.hpp"
+#include "fo/fo_solver.hpp"
 #include "theory/fp/fp_rewriter.hpp"
 #include "theory/strings/string_rewriter.hpp"
 
@@ -213,6 +216,7 @@ void HelixSolver::init_engine() {
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    fmb_model_active_ = false;
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     attach_on_clause_to_engine();
@@ -752,6 +756,7 @@ void HelixSolver::define_fun_rec(FunctionSymbol* fn, std::span<TermVariable* con
         rec_fun_axioms_.push_back(ax);
     } else {
         chc_model_active_ = false;
+    fmb_model_active_ = false;
     clear_sygus_inf_model();
         model_valid_ = false;
         model_available_ = false;
@@ -785,6 +790,7 @@ void HelixSolver::add_fp_rule(Term* rule, std::string_view name) {
     }
     fp_rules_.push_back(FpRuleEntry{rule, std::string(name)});
     chc_model_active_ = false;
+    fmb_model_active_ = false;
     clear_sygus_inf_model();
     model_valid_ = false;
     model_available_ = false;
@@ -825,6 +831,7 @@ LBool HelixSolver::fp_query(Term* query_term) {
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    fmb_model_active_ = false;
     clear_sygus_inf_model();
     last_was_chc_query_ = true;
     reason_unknown_ = ReasonUnknown::NONE;
@@ -1015,6 +1022,7 @@ void HelixSolver::push(uint32_t levels) {
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    fmb_model_active_ = false;
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     last_result_ = LBool::UNKNOWN;
@@ -1093,6 +1101,7 @@ void HelixSolver::pop(uint32_t levels) {
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    fmb_model_active_ = false;
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     last_result_ = LBool::UNKNOWN;
@@ -1152,6 +1161,7 @@ LBool HelixSolver::assert_term(Term* term) {
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    fmb_model_active_ = false;
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     last_result_ = LBool::UNKNOWN;
@@ -1231,6 +1241,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
+    fmb_model_active_ = false;
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     reason_unknown_ = ReasonUnknown::NONE;
@@ -1484,6 +1495,89 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         }
         if (try_sygus_inference(sygus_inf_assertions, pre_budget_ms)) {
             return LBool::SAT;
+        }
+    }
+
+    // Black-box structural/integer induction (:induct-mode = off|try|only, default OFF).
+    // Strictly UNSAT-only and skipped when proofs/cores/interpolants/push-pop/assumptions are active.
+    const SideEngineMode induct_mode = options_.induct_mode();
+    if (induct_mode != SideEngineMode::OFF &&
+        stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
+        (formula_has_quant || !rec_fun_defs_.empty()) &&
+        !options_.produce_proofs() && !options_.produce_unsat_cores() &&
+        !options_.produce_interpolants() && !options_.proof_check_mode() &&
+        options_.effective_proof_mode() == ProofMode::NONE) {
+        if (!induct_solver_) {
+            induct_solver_ = std::make_unique<induct::InductSolver>();
+        }
+        LBool ind_res = induct_solver_->solve(*this, assertions_, rec_fun_defs_, rec_fun_axioms_, &timeout_);
+        if (ind_res == LBool::UNSAT) {
+            last_result_ = LBool::UNSAT;
+            reason_unknown_ = ReasonUnknown::NONE;
+            return LBool::UNSAT;
+        }
+        if (induct_mode == SideEngineMode::ONLY) {
+            reason_unknown_ = timeout_.is_termination_requested()
+                                  ? ReasonUnknown::TIMEOUT
+                                  : ReasonUnknown::INCOMPLETE;
+            return LBool::UNKNOWN;
+        }
+    }
+
+    // Standalone Finite Model Builder (:fmb-mode = off|try|only, default OFF).
+    // Strictly SAT-only with exhaustive verification against all original assertions.
+    const SideEngineMode fmb_mode = options_.fmb_mode();
+    if (fmb_mode != SideEngineMode::OFF &&
+        stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
+        formula_has_quant && !has_user_propagator() &&
+        rec_fun_defs_.size() == rec_fun_axioms_.size()) {
+        if (!fmb_solver_) {
+            fmb_solver_ = std::make_unique<fmb::FmbSolver>();
+        }
+        LBool fmb_res = fmb_solver_->solve(theory_, assertions_, &timeout_);
+        if (fmb_res == LBool::SAT) {
+            last_result_ = LBool::SAT;
+            fmb_model_active_ = true;
+            model_valid_ = true;
+            if (options_.model_check_mode() && assertion_error_level_ < 0) {
+                std::string err;
+                if (!fmb_solver_->check_assertions(theory_, assertions_, err)) {
+                    options_.logger().error(err);
+                }
+            }
+            return LBool::SAT;
+        }
+        if (fmb_mode == SideEngineMode::ONLY) {
+            reason_unknown_ = timeout_.is_termination_requested()
+                                  ? ReasonUnknown::TIMEOUT
+                                  : ReasonUnknown::INCOMPLETE;
+            return LBool::UNKNOWN;
+        }
+    }
+
+    // Standalone First-Order Superposition + AVATAR (:fo-sup-mode = off|try|only, default OFF).
+    // Strictly UNSAT-only and skipped when proofs/cores/interpolants/push-pop/assumptions are active.
+    const SideEngineMode fo_mode = options_.fo_sup_mode();
+    if (fo_mode != SideEngineMode::OFF &&
+        stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
+        formula_has_quant &&
+        !options_.produce_proofs() && !options_.produce_unsat_cores() &&
+        !options_.produce_interpolants() && !options_.proof_check_mode() &&
+        options_.effective_proof_mode() == ProofMode::NONE) {
+        if (!fo_solver_) {
+            fo_solver_ = std::make_unique<fo::FoSolver>();
+        }
+        LBool fo_res = fo_solver_->solve(theory_, assertions_, options_.fo_sine(), &timeout_);
+        if (fo_res == LBool::UNSAT) {
+            last_result_ = LBool::UNSAT;
+            reason_unknown_ = ReasonUnknown::NONE;
+            return LBool::UNSAT;
+        }
+        if (fo_mode == SideEngineMode::ONLY) {
+            reason_unknown_ = timeout_.is_termination_requested()
+                                  ? ReasonUnknown::TIMEOUT
+                                  : ReasonUnknown::INCOMPLETE;
+            return LBool::UNKNOWN;
         }
     }
 
@@ -2732,6 +2826,14 @@ std::vector<GetValueResult> HelixSolver::get_value_impl(std::span<Term* const> t
         }
         return res;
     }
+    if (fmb_model_active_ && fmb_solver_) {
+        std::vector<GetValueResult> res;
+        res.reserve(terms.size());
+        for (Term* t : terms) {
+            res.push_back({t, fmb_solver_->evaluate(theory_, t)});
+        }
+        return res;
+    }
     if (bv_model_active_) {
         std::vector<GetValueResult> res;
         res.reserve(terms.size());
@@ -2752,7 +2854,8 @@ std::vector<GetValueResult> HelixSolver::get_value_impl(std::span<Term* const> t
 bool HelixSolver::is_verified_true(Term* term) {
     if (!term) return false;
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) return false;
-    if (opt_model_active_ || sygus_inf_model_active_ || bv_quant_model_active_ || ef_model_active_ ||
+    if (opt_model_active_ || sygus_inf_model_active_ || fmb_model_active_ ||
+        bv_quant_model_active_ || ef_model_active_ ||
         qsat_model_active_ || mcsat_model_active_ ||
         nia_bv_model_active_ || dl_model_active_ || bv_model_active_) {
         Term* arr[1] = {term};
@@ -2769,12 +2872,13 @@ std::vector<std::pair<std::string, bool>> HelixSolver::get_assignment() {
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
         throw SMTLIBException("No assignment available");
     }
-    if (!opt_model_active_ && !sygus_inf_model_active_ && !bv_model_active_ && !bv_quant_model_active_ &&
+    if (!opt_model_active_ && !sygus_inf_model_active_ && !fmb_model_active_ && !bv_model_active_ && !bv_quant_model_active_ &&
         !dl_model_active_ && !mcsat_model_active_ && !nia_bv_model_active_) ensure_model_built();
     std::vector<std::pair<std::string, bool>> res;
     for (const auto& [name, term] : named_assertions_) {
         if (term->sort()->is_bool_sort()) {
             Term* v = sygus_inf_model_active_ ? eval_in_sygus_inf_model(term)
+                    : (fmb_model_active_ && fmb_solver_ ? fmb_solver_->evaluate(theory_, term)
                     : (opt_model_active_ && opt_ctx_ ? opt_ctx_->evaluate_in_model(term)
                     : (bv_quant_model_active_ ? bv_quant_->evaluate(term)
                     : (dl_model_active_ ? dl_solver_->evaluate(term)
@@ -2786,7 +2890,7 @@ std::vector<std::pair<std::string, bool>> HelixSolver::get_assignment() {
 #ifdef HELIX_HAS_LIBPOLY
                     )
 #endif
-                    )));
+                    ))));
             res.emplace_back(name, v == theory_.true_term());
         }
     }
@@ -2808,6 +2912,9 @@ std::string HelixSolver::get_model_string() {
     }
     if (sygus_inf_model_active_) {
         return format_sygus_inf_model();
+    }
+    if (fmb_model_active_ && fmb_solver_) {
+        return fmb_solver_->format_model(theory_);
     }
     if (options_.model_cores_mode() != ModelCoresMode::NONE) {
         return format_model_core_string(*this, assertions_, last_assumptions_, options_.model_cores_mode());
@@ -2917,6 +3024,7 @@ TimeoutCoreResult HelixSolver::get_timeout_core(std::span<Term* const> assumptio
     bv_quant_model_active_ = false;
     opt_model_active_ = false;
     chc_model_active_ = false;
+    fmb_model_active_ = false;
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     last_assumptions_.assign(assumptions.begin(), assumptions.end());
@@ -3001,6 +3109,7 @@ std::vector<ModelBuilder::FuncInterpData> HelixSolver::get_model_func_interps() 
     if (opt_model_active_ && opt_ctx_) {
         return opt_ctx_->get_model().func_interps;
     }
+    if (fmb_model_active_ && fmb_solver_) return fmb_solver_->get_model_func_interps(theory_);
     if (chc_model_active_ || sygus_inf_model_active_) return {};
     if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
     if (bv_model_active_) return from_bv(bv_theory_.get());
@@ -3058,6 +3167,7 @@ std::vector<std::pair<Sort*, std::vector<Term*>>> HelixSolver::get_model_sort_un
     if (opt_model_active_ && opt_ctx_) {
         return opt_ctx_->get_model().sort_universes;
     }
+    if (fmb_model_active_ && fmb_solver_) return fmb_solver_->get_model_sort_universes();
     if (chc_model_active_ || sygus_inf_model_active_) return {};
     if (bv_quant_model_active_) return from_bv(bv_quant_->parent_bv());
     if (bv_model_active_) return from_bv(bv_theory_.get());
@@ -3080,7 +3190,7 @@ std::vector<ModelBuilder::DivZeroEntry> HelixSolver::get_model_div_zero_interps(
 #endif
     if (bv_quant_model_active_ || bv_model_active_ || ef_model_active_ || qsat_model_active_ ||
         mcsat_model_active_ || nia_bv_model_active_ || dl_model_active_ ||
-        sygus_inf_model_active_ || chc_model_active_) return {};
+        sygus_inf_model_active_ || chc_model_active_ || fmb_model_active_) return {};
     ensure_model_built();
     return model_->div_zero_table();
 }
@@ -3597,6 +3707,7 @@ void HelixSolver::reset() {
     opt_unsat_assump_active_ = false;
     chc_solver_.reset();
     chc_model_active_ = false;
+    fmb_model_active_ = false;
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     sygus_solver_.reset();
@@ -3641,6 +3752,7 @@ void HelixSolver::reset_assertions() {
     opt_unsat_assump_active_ = false;
     chc_solver_.reset();
     chc_model_active_ = false;
+    fmb_model_active_ = false;
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     if (sygus_solver_) sygus_solver_->reset();

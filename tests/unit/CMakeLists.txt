@@ -24,6 +24,9 @@ add_executable(helix_unit_tests
     test_sygus_si_inf.cpp
     test_sygus_e2e.cpp
     test_sygus_smart_enum.cpp
+    test_induct.cpp
+    test_fmb.cpp
+    test_fo.cpp
 )
 target_link_libraries(helix_unit_tests PRIVATE Helix::core Helix::warnings)
 helix_apply_std_pch(helix_unit_tests)
@@ -59,6 +62,9 @@ foreach(suite IN ITEMS
     sygus_si_inf
     sygus_e2e
     sygus_smart_enum
+    induct
+    fmb
+    fo
 )
     add_test(NAME "helix.${suite}" COMMAND helix_unit_tests "${suite}")
     set_tests_properties("helix.${suite}" PROPERTIES

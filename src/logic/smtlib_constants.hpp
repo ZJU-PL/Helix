@@ -317,4 +317,10 @@ inline constexpr const char* SYGUS_INST_SCOPE = ":sygus-inst-scope";
 inline constexpr const char* SYGUS_INST_TERM_SEL = ":sygus-inst-term-sel";
 inline constexpr const char* SYGUS_INFERENCE = ":sygus-inference";
 
+// Standalone quantified side-engine options (default OFF)
+inline constexpr const char* INDUCT_MODE = ":induct-mode";
+inline constexpr const char* FMB_MODE = ":fmb-mode";
+inline constexpr const char* FO_SUP_MODE = ":fo-sup-mode";
+inline constexpr const char* FO_SINE = ":fo-sine";
+
 } // namespace helix::smtlib

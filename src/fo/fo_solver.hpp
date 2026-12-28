@@ -1,0 +1,62 @@
+#pragma once
+
+#include "fo/fo_avatar.hpp"
+#include "fo/fo_clause.hpp"
+#include "fo/fo_term.hpp"
+#include "logic/script.hpp"
+#include "logic/theory.hpp"
+#include "util/timeout.hpp"
+
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace helix::fo {
+
+struct FoConfig {
+    uint64_t max_given_clauses = 60000;
+    uint64_t max_generated_clauses = 400000;
+    uint32_t max_clause_weight = 140;
+    uint32_t max_clause_lits = 28;
+    uint32_t age_weight_ratio = 5;   // 1 age pick per 5 weight picks (Discount strategy)
+    bool enable_avatar = true;       // CaDiCaL-backed AVATAR propositional splitting
+    bool enable_sine = false;        // Optional SInE premise filter (with automatic fallback)
+    bool smart_selection = true;     // Smart KBO-aware negative selection (false = classic negative selection)
+    double sine_tolerance = 1.8;
+    uint32_t sine_depth = 5;
+};
+
+struct FoStats {
+    uint64_t input_clauses = 0;
+    uint64_t given_clauses = 0;
+    uint64_t generated_clauses = 0;
+    uint64_t demodulations = 0;
+    uint64_t subsumptions = 0;
+    uint64_t duplicates_dropped = 0;
+    uint64_t avatar_splits = 0;
+    uint64_t avatar_conflicts = 0;
+    bool unsat_proved = false;
+};
+
+// Standalone First-Order Superposition + AVATAR Saturation Engine (UNSAT-only).
+// Completely decoupled from Helix's CDCL(T) / CClosure / QuantifierTheory core.
+class FoSolver {
+public:
+    FoSolver() = default;
+    explicit FoSolver(FoConfig cfg) : cfg_(cfg) {}
+
+    LBool solve(Theory& th,
+                std::span<Term* const> assertions,
+                bool enable_sine,
+                TimeoutHandler* timeout);
+
+    const FoStats& stats() const noexcept { return stats_; }
+    FoConfig& config() noexcept { return cfg_; }
+    const FoConfig& config() const noexcept { return cfg_; }
+
+private:
+    FoConfig cfg_;
+    FoStats stats_;
+};
+
+} // namespace helix::fo
