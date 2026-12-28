@@ -790,6 +790,131 @@ static void test_tidy_quantifiers() {
     ++g_passed;
 }
 
+static void test_unconstrained_simp_and_models() {
+    auto check_sat_model = [](const std::string& smt) {
+        struct CapLogger : public LogProxy {
+            std::string errs;
+            void log(int lvl, const std::string& msg) override {
+                if (lvl <= 1) errs += msg + "\n";
+            }
+        } cap_log;
+        OptionMap opts(cap_log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-models", true);
+        opts.set(":model-check-mode", true);
+        std::ostringstream out;
+        HelixSolver solver(opts);
+        SMTLIB2Parser parser(solver, opts, out);
+        parser.parse_string(smt + "\n(get-model)\n");
+        std::string res = trim(out.str());
+        auto nl = res.find('\n');
+        std::string first = (nl == std::string::npos) ? res : trim(res.substr(0, nl));
+        CHECK(first == "sat");
+        CHECK(cap_log.errs.empty());
+        CHECK(res.find("(error") == std::string::npos);
+        // Ensure internal @unc symbols never leak into formatted models.
+        CHECK(res.find("@unc") == std::string::npos);
+    };
+
+    // 1. 1024-bit bvudiv + single-occurrence UF + core_subst chaining (bvult2 pattern)
+    check_sat_model(R"(
+        (set-logic QF_AUFBVLIA)
+        (declare-fun x0 () (_ BitVec 10)) (declare-fun x1 () (_ BitVec 10))
+        (declare-fun v2 () Int) (declare-fun a2 (Int) (_ BitVec 1024))
+        (declare-fun v3 () (_ BitVec 1024)) (declare-fun v4 () (_ BitVec 1024)) (declare-fun v5 () (_ BitVec 1024))
+        (assert (= x0 (_ bv1022 10)))
+        (assert (not (= (a2 (ite (bvult x0 x1) v2 6))
+                        (bvudiv (bvudiv v4 v5) (bvudiv (bvudiv v3 v4) (bvudiv v3 v5))))))
+        (check-sat)
+    )");
+
+    // 2. Non-root @unc for Int/Bool/BV/Array + odd bvmul modular inverse + extract/concat/shifts/divs
+    check_sat_model(R"(
+        (set-logic QF_AUFBVLIA)
+        (declare-fun z () (_ BitVec 8)) (declare-fun x () (_ BitVec 8))
+        (declare-fun a () (_ BitVec 4)) (declare-fun b () (_ BitVec 4))
+        (declare-fun w () (_ BitVec 16))
+        (declare-fun u1 () (_ BitVec 8)) (declare-fun v1 () (_ BitVec 8))
+        (declare-fun u2 () (_ BitVec 8)) (declare-fun v2 () (_ BitVec 8))
+        (declare-fun u3 () (_ BitVec 8)) (declare-fun v3 () (_ BitVec 8))
+        (declare-fun u4 () (_ BitVec 8))
+        (assert (= z (_ bv77 8)))
+        (assert (= z (bvmul x (_ bv15 8))))
+        (assert (= z (concat a b)))
+        (assert (= z ((_ extract 11 4) w)))
+        (assert (= z (bvudiv u1 v1)))
+        (assert (= z (bvurem u2 v2)))
+        (assert (= z (bvsmod u3 v3)))
+        (assert (= z (bvxnor u4 (_ bv17 8))))
+        (check-sat)
+    )");
+
+    // 3. Array select/store/distinct + Real mul/div/ite + core_subst referencing unc UF
+    check_sat_model(R"(
+        (set-logic QF_ALIA)
+        (declare-fun A () (Array Int Int)) (declare-fun B () (Array Int Int))
+        (declare-fun C () (Array Int Int)) (declare-fun v () Int) (declare-fun k () Int)
+        (assert (= k 7))
+        (assert (= (select A k) 123))
+        (assert (= (store B k v) C))
+        (assert (distinct C ((as const (Array Int Int)) 0)))
+        (check-sat)
+    )");
+    check_sat_model(R"(
+        (set-logic QF_UFLIA)
+        (declare-fun f (Int) Int) (declare-fun x () Int) (declare-fun y () Int)
+        (assert (= y (+ (f x) 3)))
+        (assert (= y 20))
+        (check-sat)
+    )");
+    check_sat_model(R"(
+        (set-logic QF_LRA)
+        (declare-fun r () Real) (declare-fun x () Real) (declare-fun y () Real)
+        (declare-fun c () Bool) (declare-fun t () Real) (declare-fun w () Real)
+        (assert (= r 9.0))
+        (assert (= r (* x 3.0)))
+        (assert (= r (/ y 2.0)))
+        (assert (= r (ite c t 0.0)))
+        (assert (< w r))
+        (check-sat)
+    )");
+
+    // 4. Unsat preservation (must NOT over-simplify boundary BV comparisons or even bvmul)
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_AUFBVLIA)
+        (declare-fun x0 () (_ BitVec 10)) (declare-fun x1 () (_ BitVec 10))
+        (assert (bvugt x0 (_ bv1022 10)))
+        (assert (bvult x0 x1))
+        (check-sat)
+    )")) == "unsat");
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_AUFBVLIA)
+        (declare-fun x0 () (_ BitVec 10))
+        (assert (= (bvmul x0 (_ bv2 10)) (_ bv1 10)))
+        (check-sat)
+    )")) == "unsat");
+
+    // 5. Real division nonlinear solve (z3test 3127 pattern) and NIRA integer gap (arith4 pattern)
+    CHECK(trim(run_smt2(R"(
+        (set-logic ALL)
+        (assert (not (forall ((a Real) (b Real)) (< b (/ 1.0 a) (/ 1.0 (- 2.0 a))))))
+        (check-sat)
+    )")) == "sat");
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_AUFNIRA)
+        (declare-fun v1 () Int) (declare-fun v2 () Int)
+        (declare-fun v3 () Int) (declare-fun v4 () Int)
+        (declare-fun v5 () Real)
+        (assert (= (to_real (* v1 v2)) (+ (to_real (* v3 v4)) v5)))
+        (assert (< v5 1.0))
+        (assert (> v5 0.0))
+        (check-sat)
+    )")) == "unsat");
+
+    std::cout << "[PASS] test_unconstrained_simp_and_models\n";
+    ++g_passed;
+}
+
 int run_dpll_preproc_tests() {
     test_truth_table3();
     test_dpll_binary_watches_and_pop();
@@ -802,6 +927,7 @@ int run_dpll_preproc_tests() {
     test_nia_bv_under_approx();
     test_deep_implication_clause_minimization();
     test_tidy_quantifiers();
+    test_unconstrained_simp_and_models();
     std::cout << "All " << g_passed << " dpll/preproc tests passed!\n";
     return 0;
 }

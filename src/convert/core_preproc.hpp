@@ -78,11 +78,34 @@ bool apply_symmetry_breaking(Theory& th, std::vector<Term*>& assertions);
 // Skips quantifiers carrying :pattern / :no-pattern annotations or let/match/lambda subterms.
 bool tidy_quantifiers(Theory& th, std::vector<Term*>& assertions);
 
+// Constructive Z3-style model reconstruction entry for unconstrained simplification.
+// Replayed in ModelBuilder::build() BEFORE core_subst's elim_defs_.
+struct UnconstrainedModelStep {
+    enum class Kind : uint8_t {
+        ScalarDef,  // 0-ary uninterpreted constant `var_term` := evaluate(rhs_term)
+        UfConstDef, // k-ary single-occurrence UF `uf_fun` := constant function returning evaluate(rhs_term)
+    };
+    Kind kind = Kind::ScalarDef;
+    Term* var_term = nullptr;
+    Term* rhs_term = nullptr;
+    FunctionSymbol* uf_fun = nullptr;
+};
+
+// Simplifies quantifier-free formulas by replacing maximal unconstrained compound
+// subterms (whose unique-occurrence unconstrained leaves make the subterm surjective
+// over its sort) with fresh unconstrained constants (or `true` at assertion root).
+// When `out_model_steps` is non-null, emits exact Z3-style constructive right-inverses
+// so models (`:produce-models` / `--check-models`) reconstruct soundly.
+size_t apply_unconstrained_simp(Theory& th,
+                                std::vector<Term*>& assertions,
+                                std::vector<UnconstrainedModelStep>* out_model_steps = nullptr);
+
 // Runs all safe level-0 core preprocessing passes in sequence.
 struct CorePreprocStats {
     size_t factored_disj = 0;
     size_t tidied_quants = 0;
     size_t eliminated_vars = 0;
+    size_t unconstrained_elims = 0;
     size_t cond_defs = 0;
     size_t learned_eqs = 0;
     size_t sym_clauses = 0;
@@ -91,6 +114,8 @@ struct CorePreprocStats {
 CorePreprocStats run_core_preproc(Theory& th,
                                   std::vector<Term*>& assertions,
                                   std::vector<std::pair<Term*, Term*>>& out_elim_defs,
-                                  bool enable_symmetry_breaking);
+                                  bool enable_symmetry_breaking,
+                                  bool enable_unconstrained_simp = false,
+                                  std::vector<UnconstrainedModelStep>* out_unc_model_steps = nullptr);
 
 } // namespace helix

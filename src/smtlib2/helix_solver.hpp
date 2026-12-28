@@ -342,6 +342,7 @@ private:
     bool core_deferred_ = false;
     bool core_preproc_applied_ = false;
     std::vector<std::pair<Term*, Term*>> core_elim_defs_;
+    std::vector<UnconstrainedModelStep> core_unc_model_steps_;
     bool bv_model_active_ = false;
     bool dl_model_active_ = false;
     bool dl_unsat_assump_active_ = false;

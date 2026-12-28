@@ -770,28 +770,111 @@ void Preprocessor::preprocess_batch(std::span<const TermId> input,
             }
         }
 
-        // 2. Detect complementary p >= 0 and -p >= 0 pairs and collapse to p = 0.
-        std::unordered_map<CanonicalPoly, size_t, CPolyHash> ge0_map;
+        // 2a. Tighten top-level strict integer inequalities: all-Int `p < 0` <=> `-p - 1 >= 0`.
+        auto poly_all_int = [&](const CanonicalPoly& p) noexcept -> bool {
+            for (const auto& m : p.terms) {
+                for (const auto& [v, _] : m.vars) {
+                    if (!terms_.is_int(v)) return false;
+                }
+            }
+            return true;
+        };
+        for (TermId& f : work) {
+            if (f == kTrueTerm || f == kFalseTerm) continue;
+            if (is_neg_term(f) && terms_.kind(unsigned_term(f)) == TermKind::POLY_GE0) {
+                const CanonicalPoly& p = terms_.node(unsigned_term(f)).poly;
+                if (!p.is_constant() && poly_all_int(p)) {
+                    CanonicalPoly q = p;
+                    q.negate_inplace();
+                    if (!q.terms.empty() && q.terms.back().vars.empty()) {
+                        q.terms.back().coeff = q.terms.back().coeff - BigInt::one();
+                    } else {
+                        q.terms.push_back(Monomial{BigInt(-1), {}});
+                    }
+                    TermId nf = terms_.mk_poly_ge0(std::move(q));
+                    if (nf == kFalseTerm) {
+                        output.push_back(kFalseTerm);
+                        return;
+                    }
+                    if (nf != f) {
+                        f = nf;
+                        progress = true;
+                    }
+                }
+            }
+        }
+
+        // 2b. Detect opposite-polynomial inequality bounds:
+        //     `nc + c1 >= 0` /\ `-nc + c2 >= 0` => UNSAT if `c1 + c2 < 0`, `nc + c1 = 0` if `c1 + c2 == 0`.
+        //     `nc + c2 >= 0` /\ `nc + c < 0`    => UNSAT if `c2 <= c`.
+        auto split_nc_const = [](const CanonicalPoly& p, CanonicalPoly& out_nc, BigInt& out_c) {
+            out_nc = p;
+            if (!out_nc.terms.empty() && out_nc.terms.back().vars.empty()) {
+                out_c = out_nc.terms.back().coeff;
+                out_nc.terms.pop_back();
+            } else {
+                out_c = BigInt::zero();
+            }
+        };
+        struct GeBound {
+            BigInt c;
+            size_t idx;
+        };
+        std::unordered_map<CanonicalPoly, GeBound, CPolyHash> ge0_map;
         for (size_t i = 0; i < work.size(); ++i) {
             const TermId f = work[i];
             if (f == kTrueTerm || f == kFalseTerm) continue;
             if (is_pos_term(f) && terms_.kind(f) == TermKind::POLY_GE0) {
                 const CanonicalPoly& p = terms_.node(f).poly;
-                CanonicalPoly neg_p = p;
-                neg_p.negate_inplace();
-                auto it = ge0_map.find(neg_p);
-                if (it != ge0_map.end() && work[it->second] != kTrueTerm) {
-                    TermId eq = terms_.mk_poly_eq0(p);
-                    work[it->second] = kTrueTerm;
-                    work[i] = eq;
-                    ge0_map.erase(it);
-                    if (eq == kFalseTerm) {
+                CanonicalPoly nc;
+                BigInt c;
+                split_nc_const(p, nc, c);
+                if (nc.terms.empty()) continue;
+                CanonicalPoly neg_nc = nc;
+                neg_nc.negate_inplace();
+                auto it = ge0_map.find(neg_nc);
+                if (it != ge0_map.end() && work[it->second.idx] != kTrueTerm) {
+                    BigInt sum = c + it->second.c;
+                    if (sum.is_negative() && poly_all_int(nc)) {
                         output.push_back(kFalseTerm);
                         return;
                     }
-                    progress = true;
-                } else {
-                    ge0_map.emplace(p, i);
+                    if (sum.is_zero()) {
+                        TermId eq = terms_.mk_poly_eq0(p);
+                        work[it->second.idx] = kTrueTerm;
+                        work[i] = eq;
+                        ge0_map.erase(it);
+                        if (eq == kFalseTerm) {
+                            output.push_back(kFalseTerm);
+                            return;
+                        }
+                        progress = true;
+                        continue;
+                    }
+                }
+                auto cur_it = ge0_map.find(nc);
+                if (cur_it == ge0_map.end()) {
+                    ge0_map.emplace(std::move(nc), GeBound{c, i});
+                } else if (c < cur_it->second.c) {
+                    cur_it->second = GeBound{c, i};
+                }
+            }
+        }
+        if (!ge0_map.empty()) {
+            for (TermId f : work) {
+                if (f == kTrueTerm || f == kFalseTerm) continue;
+                if (is_neg_term(f) && terms_.kind(unsigned_term(f)) == TermKind::POLY_GE0) {
+                    const CanonicalPoly& p = terms_.node(unsigned_term(f)).poly;
+                    CanonicalPoly nc;
+                    BigInt c;
+                    split_nc_const(p, nc, c);
+                    if (nc.terms.empty()) continue;
+                    if (auto it = ge0_map.find(nc); it != ge0_map.end()) {
+                        if (it->second.c <= c) {
+                            output.push_back(kFalseTerm);
+                            return;
+                        }
+                    }
                 }
             }
         }

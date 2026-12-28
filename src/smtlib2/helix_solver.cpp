@@ -194,6 +194,7 @@ void HelixSolver::init_engine() {
     core_deferred_ = false;
     core_preproc_applied_ = false;
     core_elim_defs_.clear();
+    core_unc_model_steps_.clear();
     bv_model_active_ = false;
     dl_model_active_ = false;
     dl_unsat_assump_active_ = false;
@@ -478,12 +479,17 @@ void HelixSolver::flush_core_deferred(bool apply_preproc) {
     std::vector<Term*> work = assertions_;
     std::vector<std::string> names = assertion_names_;
     core_elim_defs_.clear();
+    core_unc_model_steps_.clear();
     core_preproc_applied_ = false;
     SharedTermMap shared_map;
     if (apply_preproc && can_use_core_preproc() && !work.empty() && !assertions_contain_strings()) {
         auto st = stats_.scope_state(sid_.st_core_preproc);
         auto tm = stats_.scope_timer(sid_.time_core_preproc);
-        CorePreprocStats pst = run_core_preproc(theory_, work, core_elim_defs_, options_.symmetry_breaking());
+        const bool need_models = options_.produce_models() || options_.model_check_mode();
+        CorePreprocStats pst = run_core_preproc(
+            theory_, work, core_elim_defs_, options_.symmetry_breaking(),
+            /*enable_unconstrained_simp=*/true,
+            need_models ? &core_unc_model_steps_ : nullptr);
         stats_.inc(sid_.core_preproc_runs);
         stats_.inc(sid_.core_preproc_factored_disj, static_cast<int64_t>(pst.factored_disj));
         stats_.inc(sid_.core_preproc_tidied_quants, static_cast<int64_t>(pst.tidied_quants));
@@ -491,7 +497,8 @@ void HelixSolver::flush_core_deferred(bool apply_preproc) {
         stats_.inc(sid_.core_preproc_cond_defs, static_cast<int64_t>(pst.cond_defs));
         stats_.inc(sid_.core_preproc_learned_eqs, static_cast<int64_t>(pst.learned_eqs));
         stats_.inc(sid_.core_preproc_sym_clauses, static_cast<int64_t>(pst.sym_clauses));
-        core_preproc_applied_ = !core_elim_defs_.empty() || work.size() != assertions_.size();
+        core_preproc_applied_ = !core_elim_defs_.empty() || pst.unconstrained_elims > 0 ||
+                                work.size() != assertions_.size();
         // If core_preproc transformed assertions, update names vector safely (no cores in this mode).
         names.assign(work.size(), "");
         shared_map.add_terms(work);
@@ -2605,6 +2612,9 @@ void HelixSolver::ensure_model_built() {
                                             options_.models_partial());
     if (strings_) {
         model_->set_string_theory(strings_.get());
+    }
+    if (!core_unc_model_steps_.empty()) {
+        model_->set_unc_model_steps(core_unc_model_steps_);
     }
     if (!core_elim_defs_.empty()) {
         model_->set_elim_defs(core_elim_defs_);

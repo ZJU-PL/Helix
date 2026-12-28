@@ -1641,8 +1641,29 @@ void ModelBuilder::build() {
         eval_memo_.clear();
     }
 
-    // 6. Recover constants eliminated by level-0 preprocessing (core_subst).
+    // 6. Recover symbols eliminated by level-0 preprocessing:
+    //    6a. First replay Z3-style unconstrained_simp constructive right-inverses
+    //        (core_subst ran before unconstrained_simp, so core_subst RHSes may reference
+    //         variables/UFs eliminated later by unconstrained_simp).
     elim_map_.clear();
+    for (const auto& step : unc_model_steps_) {
+        if (step.kind == UnconstrainedModelStep::Kind::ScalarDef) {
+            if (!step.var_term || !step.rhs_term) continue;
+            Term* val = normalize_constant(th_, evaluate(step.rhs_term));
+            elim_map_[step.var_term] = val;
+            if (step.var_term->is_application() && step.var_term->as_app()->num_params() == 0) {
+                fun_defaults_[step.var_term->as_app()->function()] = val;
+            }
+            eval_memo_.clear();
+        } else if (step.kind == UnconstrainedModelStep::Kind::UfConstDef) {
+            if (!step.uf_fun || !step.rhs_term) continue;
+            Term* val = normalize_constant(th_, evaluate(step.rhs_term));
+            fun_tables_.erase(step.uf_fun);
+            fun_defaults_[step.uf_fun] = val;
+            eval_memo_.clear();
+        }
+    }
+    //    6b. Then recover constants eliminated by core_subst in reverse-topological order.
     for (const auto& [var, rhs] : elim_defs_) {
         if (var && rhs) elim_map_[var] = rhs;
         if (var && var->is_application() && var->as_app()->num_params() == 0) {
@@ -1650,6 +1671,7 @@ void ModelBuilder::build() {
                 unmaterialized_string_funs_.insert(var->as_app()->function());
             }
             fun_defaults_[var->as_app()->function()] = evaluate(rhs);
+            eval_memo_.clear();
         }
     }
 }
@@ -2650,8 +2672,9 @@ void ModelBuilder::build_bv_models() {
         if (!bv_term || !bv_term->is_application()) continue;
         auto* app = bv_term->as_app();
         FunctionSymbol* fn = app->function();
-        if (app->num_params() != 0 || !fn->is_uninterpreted() ||
-            fn->is_defined() || fn->is_intern() || fn->is_model_value()) {
+        const bool is_unc_aux = fn->is_uninterpreted_internal() && fn->name().starts_with("@unc");
+        if (app->num_params() != 0 || (!fn->is_uninterpreted() && !is_unc_aux) ||
+            fn->is_defined() || (!is_unc_aux && fn->is_intern()) || fn->is_model_value()) {
             continue;
         }
         Sort* rs = bv_term->sort()->real_sort();
@@ -2669,8 +2692,9 @@ void ModelBuilder::build_bv_models() {
         if (!arr_term || !arr_term->is_application()) continue;
         auto* app = arr_term->as_app();
         FunctionSymbol* fn = app->function();
-        if (app->num_params() != 0 || !fn->is_uninterpreted() ||
-            fn->is_defined() || fn->is_intern() || fn->is_model_value()) {
+        const bool is_unc_aux = fn->is_uninterpreted_internal() && fn->name().starts_with("@unc");
+        if (app->num_params() != 0 || (!fn->is_uninterpreted() && !is_unc_aux) ||
+            fn->is_defined() || (!is_unc_aux && fn->is_intern()) || fn->is_model_value()) {
             continue;
         }
         Sort* rs = arr_term->sort()->real_sort();

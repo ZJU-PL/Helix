@@ -340,6 +340,51 @@ Term* parse_term_into(HelixSolver& dst, OptionMap& opts, Term* src_term) {
     return parser.parse_term_from_string(txt);
 }
 
+Term* eval_parsed_const_into(Term* parsed, Theory& src_th, Theory& dst_th) {
+    if (!parsed) return nullptr;
+    if (parsed == src_th.true_term()) return dst_th.true_term();
+    if (parsed == src_th.false_term()) return dst_th.false_term();
+    if (parsed->is_constant()) {
+        if (parsed->sort()->is_int_sort()) {
+            return dst_th.numeral(parsed->as_const()->rational().numerator(), dst_th.int_sort());
+        }
+        if (parsed->sort()->is_real_sort()) {
+            return dst_th.constant(parsed->as_const()->rational(), dst_th.real_sort());
+        }
+        if (parsed->sort()->is_bitvec_sort()) {
+            return dst_th.bitvec_const(parsed->as_const()->as_bigint(), parsed->sort()->bitvec_width());
+        }
+        return nullptr;
+    }
+    if (parsed->is_application()) {
+        auto* app = parsed->as_app();
+        std::string_view nm = app->function()->name();
+        auto ps = app->parameters();
+        if (nm == smtlib::MINUS && ps.size() == 1) {
+            Term* sub = eval_parsed_const_into(ps[0], src_th, dst_th);
+            if (!sub || !sub->is_constant()) return nullptr;
+            if (parsed->sort()->is_int_sort()) {
+                return dst_th.numeral(-sub->as_const()->rational().numerator(), dst_th.int_sort());
+            }
+            if (parsed->sort()->is_real_sort()) {
+                return dst_th.constant(sub->as_const()->rational().negate(), dst_th.real_sort());
+            }
+        } else if (nm == smtlib::DIVIDE && ps.size() == 2) {
+            Term* a = eval_parsed_const_into(ps[0], src_th, dst_th);
+            Term* b = eval_parsed_const_into(ps[1], src_th, dst_th);
+            if (!a || !b || !a->is_constant() || !b->is_constant()) return nullptr;
+            Rational br = b->as_const()->rational();
+            if (br.is_zero()) return nullptr;
+            return dst_th.constant(a->as_const()->rational().div(br), dst_th.real_sort());
+        } else if (nm == smtlib::TO_REAL && ps.size() == 1) {
+            Term* a = eval_parsed_const_into(ps[0], src_th, dst_th);
+            if (!a || !a->is_constant()) return nullptr;
+            return dst_th.constant(a->as_const()->rational(), dst_th.real_sort());
+        }
+    }
+    return nullptr;
+}
+
 Term* parse_str_into(Theory& th, OptionMap& opts, const std::string& txt) {
     HelixSolver tmp(opts);
     // Use existing logic, declared sorts, and nullary declarations from th
@@ -353,17 +398,7 @@ Term* parse_str_into(Theory& th, OptionMap& opts, const std::string& txt) {
     }
     SMTLIB2Parser parser(tmp, opts, std::cerr);
     Term* parsed = parser.parse_term_from_string(txt);
-    if (!parsed) return nullptr;
-    if (parsed->is_constant()) {
-        if (parsed->sort()->is_int_sort()) return th.numeral(parsed->as_const()->rational().numerator(), th.int_sort());
-        if (parsed->sort()->is_real_sort()) return th.constant(parsed->as_const()->rational(), th.real_sort());
-        if (parsed->sort()->is_bitvec_sort()) {
-            return th.bitvec_const(parsed->as_const()->as_bigint(), parsed->sort()->bitvec_width());
-        }
-    }
-    if (parsed == tmp.theory().true_term()) return th.true_term();
-    if (parsed == tmp.theory().false_term()) return th.false_term();
-    return nullptr;
+    return eval_parsed_const_into(parsed, tmp.theory(), th);
 }
 
 std::string strip_quant_logic(const std::string& logic) {

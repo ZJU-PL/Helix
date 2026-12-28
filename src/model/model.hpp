@@ -1,6 +1,7 @@
 #pragma once
 
 #include "convert/clausifier.hpp"
+#include "convert/core_preproc.hpp"
 #include "dpll/dpll_engine.hpp"
 #include "logic/term.hpp"
 #include "logic/theory.hpp"
@@ -28,6 +29,7 @@ public:
 
     // Register variables eliminated by level-0 preprocessing so evaluate()/format_model() recover them.
     void set_elim_defs(const std::vector<std::pair<Term*, Term*>>& defs) { elim_defs_ = defs; }
+    void set_unc_model_steps(const std::vector<UnconstrainedModelStep>& steps) { unc_model_steps_ = steps; }
     void set_string_theory(strings::StringTheory* st) noexcept { strings_ = st; }
 
     // Evaluate an arbitrary ground SMT-LIB term in the built model.
@@ -152,6 +154,7 @@ private:
     std::unordered_map<FunctionSymbol*, std::vector<FunEntry>> fun_tables_;
     std::unordered_map<FunctionSymbol*, Term*> fun_defaults_;
     std::vector<std::pair<Term*, Term*>> elim_defs_;
+    std::vector<UnconstrainedModelStep> unc_model_steps_;
     std::unordered_map<Term*, Term*> elim_map_;
     std::unordered_map<Term*, Term*> eval_memo_;
     std::vector<DivZeroEntry> div_zero_table_;

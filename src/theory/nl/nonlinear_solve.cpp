@@ -1200,8 +1200,14 @@ bool NonlinearSolve::refine_divide(const Divide& dv, int& budget, Clause*& out_c
     if (bv.mul(qv) == av) return false;
     SMTAffineTerm d = SMTAffineTerm::from_term(dv.a);
     d.add(bv.negate(), SMTAffineTerm::from_term(dv.q_t));
-    bool added = emit_clause({mk_var_eq(dv.b, bv, false).negate(), mk_eq(d, Rational::zero(), false)},
+    Literal b_eq = mk_var_eq(dv.b, bv, false);
+    const bool had_b_phase = !b_eq.is_null() && b_eq.get_atom()->has_saved_phase;
+    bool added = emit_clause({b_eq.negate(), mk_eq(d, Rational::zero(), false)},
                              key_lit("dvp", dv.q_t, dv.b, &bv), budget, out_conflict);
+    if (added && !out_conflict && !had_b_phase && !b_eq.is_null() && b_eq.get_atom()->decide_status == 0) {
+        // Test the current Simplex divisor value `b = bv` first instead of escaping via `b != bv`.
+        engine_.set_preferred_sign(b_eq.get_atom(), false);
+    }
     return added;
 }
 
@@ -2653,6 +2659,146 @@ bool NonlinearSolve::try_patch_monomials() {
     return any_patched;
 }
 
+bool NonlinearSolve::try_patch_divides() {
+    if (divides_.empty()) return false;
+
+    std::unordered_set<uint32_t> protected_vars;
+    auto protect_term = [&](Term* t) {
+        if (!t) return;
+        if (LinVar* v = linar_.find_base_var(t)) {
+            protected_vars.insert(v->id);
+            return;
+        }
+        SMTAffineTerm aff = SMTAffineTerm::from_term(t);
+        for (const auto& se : aff.summands()) {
+            if (LinVar* v = linar_.find_base_var(se.key)) protected_vars.insert(v->id);
+        }
+    };
+
+    std::vector<int> dv_prod_idx(divides_.size(), -1);
+    std::vector<uint8_t> is_aux_prod(products_.size(), 0);
+    for (size_t di = 0; di < divides_.size(); ++di) {
+        const auto& dv = divides_[di];
+        for (size_t pi = 0; pi < products_.size(); ++pi) {
+            const auto& p = products_[pi];
+            if ((p.x == dv.b && p.y == dv.q_t) || (p.x == dv.q_t && p.y == dv.b)) {
+                dv_prod_idx[di] = static_cast<int>(pi);
+                is_aux_prod[pi] = 1;
+                break;
+            }
+        }
+    }
+    for (const auto& dm : divmods_) {
+        protect_term(dm.a);
+        protect_term(dm.b);
+        protect_term(dm.div_t);
+        protect_term(dm.mod_t);
+    }
+    for (size_t pi = 0; pi < products_.size(); ++pi) {
+        if (!is_aux_prod[pi] && !prod_vals_buf_[pi].violated) {
+            protect_term(products_[pi].prod);
+            protect_term(products_[pi].x);
+            protect_term(products_[pi].y);
+        }
+    }
+
+    auto try_shift = [&](LinVar* target, const Rational& desired,
+                         Term* extra1, Term* extra2, LinVar* extra3 = nullptr) -> bool {
+        if (!target) return false;
+        std::vector<uint32_t> added_ids;
+        auto add_extra = [&](Term* t) {
+            if (!t) return;
+            if (LinVar* v = linar_.find_base_var(t)) {
+                if (v != target && protected_vars.insert(v->id).second) added_ids.push_back(v->id);
+                return;
+            }
+            SMTAffineTerm aff = SMTAffineTerm::from_term(t);
+            for (const auto& se : aff.summands()) {
+                if (LinVar* v = linar_.find_base_var(se.key)) {
+                    if (v != target && protected_vars.insert(v->id).second) added_ids.push_back(v->id);
+                }
+            }
+        };
+        add_extra(extra1);
+        add_extra(extra2);
+        if (extra3 && extra3 != target && protected_vars.insert(extra3->id).second) {
+            added_ids.push_back(extra3->id);
+        }
+        const bool ok = linar_.try_patch_var_value(target, desired, protected_vars);
+        for (uint32_t id : added_ids) protected_vars.erase(id);
+        return ok;
+    };
+
+    bool any_patched = false;
+    for (size_t di = 0; di < divides_.size(); ++di) {
+        const auto& dv = divides_[di];
+        const int pi = dv_prod_idx[di];
+        LinVar* v_q = linar_.find_base_var(dv.q_t);
+        LinVar* v_bq = (pi >= 0) ? linar_.find_base_var(products_[static_cast<size_t>(pi)].prod) : nullptr;
+        const Rational av = linar_.get_model_value(dv.a);
+        const Rational bv = linar_.get_model_value(dv.b);
+        if (bv.is_zero()) {
+            if (v_bq && !linar_.get_model_value(products_[static_cast<size_t>(pi)].prod).is_zero() &&
+                !protected_vars.count(v_bq->id)) {
+                if (try_shift(v_bq, Rational::zero(), dv.a, dv.b, v_q)) any_patched = true;
+            }
+            protect_term(dv.a);
+            protect_term(dv.b);
+            protect_term(dv.q_t);
+            if (pi >= 0) protect_term(products_[static_cast<size_t>(pi)].prod);
+            continue;
+        }
+        const Rational q_ex = av.div(bv);
+        const bool q_ok = (linar_.get_model_value(dv.q_t) == q_ex);
+        const bool bq_ok = (pi < 0) || (linar_.get_model_value(products_[static_cast<size_t>(pi)].prod) == av);
+        if (q_ok && bq_ok) {
+            protect_term(dv.a);
+            protect_term(dv.b);
+            protect_term(dv.q_t);
+            if (pi >= 0) protect_term(products_[static_cast<size_t>(pi)].prod);
+            continue;
+        }
+        bool patched = false;
+        if (!q_ok && bq_ok && v_q && !protected_vars.count(v_q->id)) {
+            patched = try_shift(v_q, q_ex, dv.a, dv.b, v_bq);
+        } else if (q_ok && !bq_ok && v_bq && !protected_vars.count(v_bq->id)) {
+            patched = try_shift(v_bq, av, dv.a, dv.b, v_q);
+        } else if (!q_ok && !bq_ok && v_q && v_bq && !protected_vars.count(v_q->id) &&
+                   !protected_vars.count(v_bq->id)) {
+            if (!v_q->is_basic && v_q->value.eps().is_zero()) {
+                const Rational old_q = v_q->value.real();
+                if (try_shift(v_q, q_ex, dv.a, dv.b, nullptr)) {
+                    if (linar_.get_model_value(products_[static_cast<size_t>(pi)].prod) == av ||
+                        try_shift(v_bq, av, dv.a, dv.b, v_q)) {
+                        patched = true;
+                    } else {
+                        try_shift(v_q, old_q, dv.a, dv.b, nullptr);
+                    }
+                }
+            } else if (!v_bq->is_basic && v_bq->value.eps().is_zero()) {
+                const Rational old_bq = v_bq->value.real();
+                if (try_shift(v_bq, av, dv.a, dv.b, nullptr)) {
+                    if (linar_.get_model_value(dv.q_t) == q_ex ||
+                        try_shift(v_q, q_ex, dv.a, dv.b, v_bq)) {
+                        patched = true;
+                    } else {
+                        try_shift(v_bq, old_bq, dv.a, dv.b, nullptr);
+                    }
+                }
+            }
+        }
+        if (patched) any_patched = true;
+        if (linar_.get_model_value(dv.q_t) == q_ex &&
+            (pi < 0 || linar_.get_model_value(products_[static_cast<size_t>(pi)].prod) == av)) {
+            protect_term(dv.a);
+            protect_term(dv.b);
+            protect_term(dv.q_t);
+            if (pi >= 0) protect_term(products_[static_cast<size_t>(pi)].prod);
+        }
+    }
+    return any_patched;
+}
+
 Clause* NonlinearSolve::check_and_refine() {
     if (!has_constraints()) {
         all_satisfied_ = true;
@@ -2704,8 +2850,20 @@ Clause* NonlinearSolve::check_and_refine() {
         return nullptr;
     }
 
-    // Fast SAT path: try local feasible Simplex patching to fix violated products without lemmas.
-    if (try_patch_monomials()) {
+    // Fast SAT path: try local feasible Simplex patching to fix violated divides/products without lemmas.
+    bool did_patch = try_patch_divides();
+    if (did_patch) {
+        for (size_t i = 0; i < products_.size(); ++i) {
+            const auto& p = products_[i];
+            Rational mv = linar_.get_model_value(p.prod);
+            Rational xv = linar_.get_model_value(p.x);
+            Rational yv = linar_.get_model_value(p.y);
+            bool viol = (mv != xv.mul(yv));
+            prod_vals_buf_[i] = {std::move(mv), std::move(xv), std::move(yv), viol};
+        }
+    }
+    did_patch |= try_patch_monomials();
+    if (did_patch) {
         any_violated = false;
         for (size_t i = 0; i < products_.size(); ++i) {
             const auto& p = products_[i];

@@ -1601,12 +1601,859 @@ bool tidy_quantifiers(Theory& th, std::vector<Term*>& assertions) {
     return changes > 0;
 }
 
+// ---------------------- apply_unconstrained_simp ----------------------
+
+namespace {
+
+bool is_pure_uninterp_fun(const FunctionSymbol* fn) noexcept {
+    return fn && fn->is_uninterpreted() && !fn->is_defined() && !fn->is_intern() &&
+           !fn->is_constructor() && !fn->is_selector() && !fn->is_tester() &&
+           !fn->is_model_value() && fn->indices().empty();
+}
+
+bool has_default_const(Sort* s) noexcept {
+    if (!s) return false;
+    Sort* rs = s->real_sort();
+    if (rs->is_bool_sort() || rs->is_int_sort() || rs->is_real_sort() ||
+        rs->is_bitvec_sort() || rs->is_finite_field_sort()) {
+        return true;
+    }
+    if (rs->is_array_sort() && rs->args().size() >= 2) {
+        return has_default_const(rs->args()[1]);
+    }
+    return false;
+}
+
+Term* mk_default_const(Theory& th, Sort* s) {
+    if (!s) return nullptr;
+    Sort* rs = s->real_sort();
+    if (rs->is_bool_sort()) return th.false_term();
+    if (rs->is_int_sort()) return th.numeral(0, rs);
+    if (rs->is_real_sort()) return th.constant(Rational::zero(), rs);
+    if (rs->is_bitvec_sort()) return th.bitvec_const(BigInt(0), rs->bitvec_width());
+    if (rs->is_finite_field_sort()) return th.ff_const(BigInt(0), rs->ff_order());
+    if (rs->is_array_sort() && rs->args().size() >= 2) {
+        Term* ev = mk_default_const(th, rs->args()[1]);
+        if (!ev) return nullptr;
+        FunctionSymbol* cf = th.get_const_array_fun(rs);
+        return cf ? th.term(cf, ev) : nullptr;
+    }
+    return nullptr;
+}
+
+bool is_sort_card_ge2(Sort* s, bool need_model) noexcept {
+    if (!s) return false;
+    Sort* rs = s->real_sort();
+    if (rs->is_bool_sort() || rs->is_int_sort() || rs->is_real_sort()) return true;
+    if (rs->is_bitvec_sort()) return rs->bitvec_width() >= 1;
+    if (rs->is_finite_field_sort()) return rs->ff_order() >= BigInt(2);
+    if (rs->is_array_sort() && rs->args().size() >= 2) {
+        return is_sort_card_ge2(rs->args()[1], need_model) &&
+               (!need_model || has_default_const(rs->args()[0]));
+    }
+    return false;
+}
+
+Term* mk_distinct_from(Theory& th, Term* y) {
+    if (!y) return nullptr;
+    Sort* rs = y->sort()->real_sort();
+    if (rs->is_bool_sort()) return th.mk_not(y);
+    if (rs->is_int_sort()) {
+        Sort* s2[2] = {rs, rs};
+        FunctionSymbol* add_f = th.get_function(smtlib::PLUS, s2);
+        return add_f ? th.term(add_f, y, th.numeral(1, rs)) : nullptr;
+    }
+    if (rs->is_real_sort()) {
+        Sort* s2[2] = {rs, rs};
+        FunctionSymbol* add_f = th.get_function(smtlib::PLUS, s2);
+        return add_f ? th.term(add_f, y, th.constant(Rational::one(), rs)) : nullptr;
+    }
+    if (rs->is_bitvec_sort()) {
+        const uint32_t w = rs->bitvec_width();
+        Sort* s2[2] = {rs, rs};
+        FunctionSymbol* add_f = th.get_function(smtlib::BVADD, s2);
+        return add_f ? th.term(add_f, y, th.bitvec_const(BigInt(1), w)) : nullptr;
+    }
+    if (rs->is_finite_field_sort()) {
+        Sort* s2[2] = {rs, rs};
+        FunctionSymbol* add_f = th.get_function(smtlib::FF_ADD, s2);
+        return add_f ? th.term(add_f, y, th.ff_const(BigInt(1), rs->ff_order())) : nullptr;
+    }
+    if (rs->is_array_sort() && rs->args().size() >= 2) {
+        Sort* idx_s = rs->args()[0];
+        Sort* elem_s = rs->args()[1];
+        Term* i0 = mk_default_const(th, idx_s);
+        if (!i0) return nullptr;
+        Sort* sel_s[2] = {rs, idx_s};
+        Sort* sto_s[3] = {rs, idx_s, elem_s};
+        FunctionSymbol* sel_f = th.get_function(smtlib::SELECT, sel_s);
+        FunctionSymbol* sto_f = th.get_function(smtlib::STORE, sto_s);
+        if (!sel_f || !sto_f) return nullptr;
+        Term* d = mk_distinct_from(th, th.term(sel_f, y, i0));
+        return d ? th.term(sto_f, y, i0, d) : nullptr;
+    }
+    return nullptr;
+}
+
+bool is_sort_infinite(Sort* s) noexcept {
+    if (!s) return false;
+    Sort* rs = s->real_sort();
+    return rs->is_int_sort() || rs->is_real_sort();
+}
+
+bool sort_unsupported_for_unc(Sort* s) noexcept {
+    if (!s) return true;
+    Sort* rs = s->real_sort();
+    if (rs->is_string_sort() || rs->is_reglan_sort() ||
+        rs->is_fp_sort() || rs->is_rm_sort()) {
+        return true;
+    }
+    for (Sort* a : rs->args()) {
+        if (sort_unsupported_for_unc(a)) return true;
+    }
+    return false;
+}
+
+BigInt bv_unsigned_val(const Term* c, uint32_t w) {
+    BigInt v = c->as_const()->as_bigint();
+    BigInt r;
+    mpz_fdiv_r_2exp(r.raw(), v.raw(), static_cast<mp_bitcnt_t>(w));
+    return r;
+}
+
+Term* mk_bv_extract(Theory& th, Term* x, uint32_t hi, uint32_t lo) {
+    Sort* rs = x->sort()->real_sort();
+    if (lo == 0 && hi + 1 == rs->bitvec_width()) return x;
+    std::string hs = std::to_string(hi);
+    std::string ls = std::to_string(lo);
+    std::string_view idxs[2] = {hs, ls};
+    Sort* ps1[1] = {rs};
+    FunctionSymbol* ef = th.get_function_with_result(smtlib::EXTRACT, idxs, nullptr, ps1);
+    return ef ? th.term(ef, x) : nullptr;
+}
+
+Term* mk_bv_concat2(Theory& th, Term* hi, Term* lo) {
+    Sort* s2[2] = {hi->sort()->real_sort(), lo->sort()->real_sort()};
+    FunctionSymbol* cf = th.get_function(smtlib::CONCAT, s2);
+    return cf ? th.term(cf, hi, lo) : nullptr;
+}
+
+Term* mk_bin(Theory& th, std::string_view op, Term* a, Term* b) {
+    Sort* s2[2] = {a->sort()->real_sort(), b->sort()->real_sort()};
+    FunctionSymbol* f = th.get_function(op, s2);
+    return f ? th.term(f, a, b) : nullptr;
+}
+
+Term* mk_un(Theory& th, std::string_view op, Term* a) {
+    Sort* s1[1] = {a->sort()->real_sort()};
+    FunctionSymbol* f = th.get_function(op, s1);
+    return f ? th.term(f, a) : nullptr;
+}
+
+} // namespace
+
+size_t apply_unconstrained_simp(Theory& th,
+                                std::vector<Term*>& assertions,
+                                std::vector<UnconstrainedModelStep>* out_model_steps) {
+    if (assertions.empty()) return 0;
+    const bool need_model = (out_model_steps != nullptr);
+
+    std::unordered_map<Term*, uint32_t, TermPtrHash, TermPtrEq> occ;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> unique_parent;
+    std::unordered_map<const FunctionSymbol*, uint32_t> func_occ;
+
+    // 1. Exact DAG-aware tree occurrence count (clamped at 2) and abort guard.
+    struct Frame {
+        Term* node;
+        Term* parent;
+    };
+    std::vector<Frame> stk;
+    stk.reserve(assertions.size() * 4);
+    for (Term* root : assertions) {
+        if (!root) continue;
+        stk.push_back({root, nullptr});
+    }
+
+    while (!stk.empty()) {
+        const Frame fr = stk.back();
+        stk.pop_back();
+        Term* cur = fr.node;
+        if (!cur) continue;
+        if (cur->is_quantified() || cur->is_match() || cur->is_lambda() ||
+            cur->is_let() || cur->is_variable()) {
+            return 0;
+        }
+        if (sort_unsupported_for_unc(cur->sort())) return 0;
+        if (cur->is_annotated()) {
+            // Preserve annotations conservatively; abort if annotated terms appear.
+            return 0;
+        }
+
+        uint32_t& c = occ[cur];
+        if (c >= 2) continue;
+        if (c == 1) {
+            c = 2;
+            unique_parent.erase(cur);
+            if (cur->is_application()) {
+                auto* app = cur->as_app();
+                uint32_t& fc = func_occ[app->function()];
+                if (fc < 2) ++fc;
+                for (Term* ch : app->parameters()) {
+                    stk.push_back({ch, cur});
+                }
+            }
+            continue;
+        }
+
+        c = 1;
+        unique_parent[cur] = fr.parent;
+        if (cur->is_application()) {
+            auto* app = cur->as_app();
+            FunctionSymbol* fn = app->function();
+            std::string_view nm = fn->name();
+            if (nm == "as-array" || nm == "as_array") return 0;
+            uint32_t& fc = func_occ[fn];
+            if (fc < 2) ++fc;
+            for (Term* ch : app->parameters()) {
+                stk.push_back({ch, cur});
+            }
+        }
+    }
+
+    // 2. Seed unconstrained leaves (0-ary uninterpreted constants and single-occurrence UFs).
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> unconstrained;
+    std::vector<Term*> work;
+    for (const auto& [t, cnt] : occ) {
+        if (cnt != 1 || !t->is_application()) continue;
+        auto* app = t->as_app();
+        FunctionSymbol* fn = app->function();
+        if (!is_pure_uninterp_fun(fn)) continue;
+        if (app->num_params() == 0 || func_occ[fn] == 1) {
+            if (unconstrained.insert(t).second) {
+                work.push_back(t);
+            }
+        }
+    }
+    if (work.empty()) return 0;
+
+    auto is_unc = [&](Term* t) noexcept { return unconstrained.count(t) > 0; };
+
+    auto is_parent_unconstrained = [&](Term* parent) -> bool {
+        auto it = occ.find(parent);
+        if (it == occ.end() || it->second != 1) return false;
+        if (!parent->is_application()) return false;
+        auto* app = parent->as_app();
+        FunctionSymbol* fn = app->function();
+        std::string_view nm = fn->name();
+        const auto ps = app->parameters();
+        const size_t n = ps.size();
+        if (n == 0) return false;
+
+        // Unary bijections / surjective maps
+        if (n == 1) {
+            if (nm == smtlib::NOT || nm == smtlib::BVNOT || nm == smtlib::BVNEG ||
+                nm == smtlib::MINUS || nm == smtlib::EXTRACT) {
+                return is_unc(ps[0]);
+            }
+            if (is_pure_uninterp_fun(fn)) {
+                if (func_occ[fn] == 1) return true;
+                return !need_model && is_unc(ps[0]) && is_sort_infinite(ps[0]->sort());
+            }
+            return false;
+        }
+
+        // Pure uninterpreted function of arity >= 2
+        if (is_pure_uninterp_fun(fn)) {
+            if (func_occ[fn] == 1) return true;
+            if (!need_model) {
+                for (Term* ch : ps) {
+                    if (is_unc(ch) && is_sort_infinite(ch->sort())) return true;
+                }
+            }
+            return false;
+        }
+
+        // Equality / disequality / bvcomp
+        if (n == 2 && ps[0] != ps[1]) {
+            if (nm == smtlib::EQUALS || nm == smtlib::DISTINCT) {
+                return (is_unc(ps[0]) || is_unc(ps[1])) && is_sort_card_ge2(ps[0]->sort(), need_model);
+            }
+            if (nm == smtlib::BVCOMP) {
+                return is_unc(ps[0]) || is_unc(ps[1]);
+            }
+            if (nm == smtlib::LT || nm == smtlib::LEQ || nm == smtlib::GT || nm == smtlib::GEQ) {
+                return (is_unc(ps[0]) || is_unc(ps[1])) &&
+                       ps[0]->sort()->real_sort()->is_numeric_sort();
+            }
+            // Bit-vector comparisons
+            if (nm == smtlib::BVULT || nm == smtlib::BVULE || nm == smtlib::BVUGT || nm == smtlib::BVUGE ||
+                nm == smtlib::BVSLT || nm == smtlib::BVSLE || nm == smtlib::BVSGT || nm == smtlib::BVSGE) {
+                const bool u0 = is_unc(ps[0]);
+                const bool u1 = is_unc(ps[1]);
+                if (u0 && u1) return true;
+                if (!u0 && !u1) return false;
+                Term* other = u0 ? ps[1] : ps[0];
+                if (!other->is_constant() || !other->sort()->real_sort()->is_bitvec_sort()) return false;
+                const uint32_t w = other->sort()->real_sort()->bitvec_width();
+                if (w == 0) return false;
+                const BigInt val = bv_unsigned_val(other, w);
+                const bool is_signed = (nm == smtlib::BVSLT || nm == smtlib::BVSLE ||
+                                        nm == smtlib::BVSGT || nm == smtlib::BVSGE);
+                const bool swap = (nm == smtlib::BVULE || nm == smtlib::BVUGT ||
+                                   nm == smtlib::BVSLE || nm == smtlib::BVSGT);
+                BigInt edge = is_signed ? BigInt::pow2(w - 1) : BigInt(0);
+                if (swap == u0) {
+                    // Bitwise complement modulo 2^w: (2^w - 1) - edge
+                    edge = (BigInt::pow2(w) - BigInt(1)) - edge;
+                }
+                return val != edge;
+            }
+            if (nm == smtlib::SELECT) {
+                return is_unc(ps[0]);
+            }
+            if (nm == smtlib::DIVIDE) {
+                if (!parent->sort()->real_sort()->is_real_sort()) return false;
+                if (!is_unc(ps[0]) || !ps[0]->sort()->real_sort()->is_real_sort()) return false;
+                return is_unc(ps[1]) ||
+                       (ps[1]->is_constant() && !ps[1]->as_const()->rational().is_zero());
+            }
+        }
+
+        // ITE: any two unconstrained children make parent unconstrained
+        if (nm == smtlib::ITE && n == 3) {
+            int cnt = (is_unc(ps[0]) ? 1 : 0) + (is_unc(ps[1]) ? 1 : 0) + (is_unc(ps[2]) ? 1 : 0);
+            return cnt >= 2;
+        }
+
+        // Array store: both base array and stored value unconstrained
+        if (nm == smtlib::STORE && n == 3) {
+            return is_unc(ps[0]) && is_unc(ps[2]);
+        }
+
+        // Group operations: any single unconstrained child (same sort) suffices
+        if (nm == smtlib::XOR || nm == smtlib::BVXOR || nm == smtlib::BVADD || nm == smtlib::BVSUB) {
+            for (Term* ch : ps) {
+                if (is_unc(ch)) return true;
+            }
+            return false;
+        }
+        if (nm == smtlib::BVXNOR && n == 2) {
+            return is_unc(ps[0]) || is_unc(ps[1]);
+        }
+        if (nm == smtlib::PLUS || nm == smtlib::MINUS) {
+            Sort* prs = parent->sort()->real_sort();
+            for (Term* ch : ps) {
+                if (is_unc(ch) && ch->sort()->real_sort() == prs) return true;
+            }
+            return false;
+        }
+
+        // Operators requiring ALL children unconstrained (occ==1 guarantees distinctness)
+        if (nm == smtlib::AND || nm == smtlib::OR || nm == smtlib::IMPLIES ||
+            nm == smtlib::BVAND || nm == smtlib::BVOR || nm == smtlib::CONCAT) {
+            for (Term* ch : ps) {
+                if (!is_unc(ch)) return false;
+            }
+            return true;
+        }
+        if (n == 2 && (nm == smtlib::BVNAND || nm == smtlib::BVNOR ||
+                       nm == smtlib::BVSHL || nm == smtlib::BVLSHR || nm == smtlib::BVASHR ||
+                       nm == smtlib::BVUDIV || nm == smtlib::BVUREM || nm == smtlib::BVSDIV ||
+                       nm == smtlib::BVSREM || nm == smtlib::BVSMOD)) {
+            return is_unc(ps[0]) && is_unc(ps[1]);
+        }
+
+        // Bit-vector multiplication: one unconstrained child, all others unconstrained or odd const
+        if (nm == smtlib::BVMUL) {
+            bool has_u = false;
+            for (Term* ch : ps) {
+                if (is_unc(ch)) {
+                    has_u = true;
+                } else if (ch->is_constant() && ch->sort()->real_sort()->is_bitvec_sort()) {
+                    const uint32_t w = ch->sort()->real_sort()->bitvec_width();
+                    if (w == 0) return false;
+                    if (BigInt::smt_mod(bv_unsigned_val(ch, w), BigInt(2)).is_zero()) return false;
+                } else {
+                    return false;
+                }
+            }
+            return has_u;
+        }
+
+        // Numeric multiplication
+        if (nm == smtlib::MUL) {
+            Sort* prs = parent->sort()->real_sort();
+            if (prs->is_real_sort()) {
+                bool has_u = false;
+                for (Term* ch : ps) {
+                    if (is_unc(ch) && ch->sort()->real_sort()->is_real_sort()) {
+                        has_u = true;
+                    } else if (is_unc(ch) ||
+                               (ch->is_constant() && !ch->as_const()->rational().is_zero())) {
+                        continue;
+                    } else {
+                        return false;
+                    }
+                }
+                return has_u;
+            }
+            if (prs->is_int_sort()) {
+                bool has_u = false;
+                for (Term* ch : ps) {
+                    if (is_unc(ch)) {
+                        has_u = true;
+                    } else if (ch->is_constant() &&
+                               (ch->as_const()->rational().is_one() ||
+                                ch->as_const()->rational().is_mone())) {
+                        continue;
+                    } else {
+                        return false;
+                    }
+                }
+                return has_u;
+            }
+        }
+        return false;
+    };
+
+    // 3. Propagate unconstrainedness bottom-up along unique-parent tree.
+    while (!work.empty()) {
+        Term* cur = work.back();
+        work.pop_back();
+        auto pit = unique_parent.find(cur);
+        if (pit == unique_parent.end() || !pit->second) continue;
+        Term* parent = pit->second;
+        if (unconstrained.count(parent)) continue;
+        if (is_parent_unconstrained(parent)) {
+            unconstrained.insert(parent);
+            work.push_back(parent);
+        }
+    }
+
+    // 3b. Constructive Z3-style right-inverse emitter for a maximal eliminated node.
+    //     Every written symbol has occ==1 (0-ary var) or func_occ==1 (k-ary UF),
+    //     so emitted steps are guaranteed interference-free.
+    auto emit_inverse = [&](auto&& self, Term* node, Term* target,
+                            std::vector<UnconstrainedModelStep>& steps) -> bool {
+        if (!node || !target || !node->is_application()) return false;
+        auto* app = node->as_app();
+        FunctionSymbol* fn = app->function();
+        const auto ps = app->parameters();
+        const size_t n = ps.size();
+        if (is_pure_uninterp_fun(fn)) {
+            if (n == 0) {
+                steps.push_back(UnconstrainedModelStep{
+                    UnconstrainedModelStep::Kind::ScalarDef, node, target, nullptr});
+                return true;
+            }
+            if (func_occ[fn] == 1) {
+                steps.push_back(UnconstrainedModelStep{
+                    UnconstrainedModelStep::Kind::UfConstDef, nullptr, target, fn});
+                return true;
+            }
+            return false;
+        }
+        std::string_view nm = fn->name();
+        Sort* prs = node->sort()->real_sort();
+
+        // Unary bijections & extract
+        if (n == 1) {
+            if (nm == smtlib::NOT) return self(self, ps[0], th.mk_not(target), steps);
+            if (nm == smtlib::BVNOT) {
+                Term* nt = mk_un(th, smtlib::BVNOT, target);
+                return nt && self(self, ps[0], nt, steps);
+            }
+            if (nm == smtlib::BVNEG) {
+                Term* nt = mk_un(th, smtlib::BVNEG, target);
+                return nt && self(self, ps[0], nt, steps);
+            }
+            if (nm == smtlib::MINUS) {
+                Term* nt = mk_un(th, smtlib::MINUS, target);
+                return nt && self(self, ps[0], nt, steps);
+            }
+            if (nm == smtlib::EXTRACT && fn->indices().size() == 2) {
+                const uint32_t hi = static_cast<uint32_t>(std::stoul(std::string(fn->indices()[0])));
+                const uint32_t lo = static_cast<uint32_t>(std::stoul(std::string(fn->indices()[1])));
+                const uint32_t w = ps[0]->sort()->real_sort()->bitvec_width();
+                Term* val = target;
+                if (lo > 0) {
+                    val = mk_bv_concat2(th, val, th.bitvec_const(BigInt(0), lo));
+                    if (!val) return false;
+                }
+                if (hi + 1 < w) {
+                    val = mk_bv_concat2(th, th.bitvec_const(BigInt(0), w - 1 - hi), val);
+                    if (!val) return false;
+                }
+                return self(self, ps[0], val, steps);
+            }
+            return false;
+        }
+
+        // Binary ops: =, distinct, bvcomp, numeric comparisons, BV comparisons, select, divide
+        if (n == 2) {
+            if (nm == smtlib::EQUALS || nm == smtlib::DISTINCT) {
+                const bool u0 = is_unc(ps[0]);
+                Term* uch = u0 ? ps[0] : ps[1];
+                Term* other = u0 ? ps[1] : ps[0];
+                Term* dist = mk_distinct_from(th, other);
+                if (!dist) return false;
+                Term* rhs = (nm == smtlib::EQUALS)
+                    ? th.mk_ite(target, other, dist)
+                    : th.mk_ite(target, dist, other);
+                return self(self, uch, rhs, steps);
+            }
+            if (nm == smtlib::BVCOMP) {
+                const bool u0 = is_unc(ps[0]);
+                Term* uch = u0 ? ps[0] : ps[1];
+                Term* other = u0 ? ps[1] : ps[0];
+                Term* dist = mk_distinct_from(th, other);
+                if (!dist) return false;
+                Term* cond = th.mk_eq(target, th.bitvec_const(BigInt(1), 1));
+                return self(self, uch, th.mk_ite(cond, other, dist), steps);
+            }
+            if (nm == smtlib::LT || nm == smtlib::LEQ || nm == smtlib::GT || nm == smtlib::GEQ) {
+                const bool u0 = is_unc(ps[0]);
+                Term* uch = u0 ? ps[0] : ps[1];
+                Term* other = u0 ? ps[1] : ps[0];
+                Sort* os = other->sort()->real_sort();
+                Term* one = os->is_int_sort() ? static_cast<Term*>(th.numeral(1, os))
+                                              : static_cast<Term*>(th.constant(Rational::one(), os));
+                Term* plus1 = mk_bin(th, smtlib::PLUS, other, one);
+                Term* minus1 = mk_bin(th, smtlib::MINUS, other, one);
+                if (!plus1 || !minus1) return false;
+                // Canonicalize relative to `uch OP other`:
+                //   u < o  => ite(t, o-1, o)     u > o  => ite(t, o+1, o)
+                //   u <= o => ite(t, o, o+1)     u >= o => ite(t, o, o-1)
+                const bool is_lt = (u0 && nm == smtlib::LT) || (!u0 && nm == smtlib::GT);
+                const bool is_gt = (u0 && nm == smtlib::GT) || (!u0 && nm == smtlib::LT);
+                const bool is_le = (u0 && nm == smtlib::LEQ) || (!u0 && nm == smtlib::GEQ);
+                Term* rhs = is_lt ? th.mk_ite(target, minus1, other)
+                          : is_gt ? th.mk_ite(target, plus1, other)
+                          : is_le ? th.mk_ite(target, other, plus1)
+                                  : th.mk_ite(target, other, minus1);
+                return self(self, uch, rhs, steps);
+            }
+            if (nm == smtlib::BVULT || nm == smtlib::BVULE || nm == smtlib::BVUGT || nm == smtlib::BVUGE ||
+                nm == smtlib::BVSLT || nm == smtlib::BVSLE || nm == smtlib::BVSGT || nm == smtlib::BVSGE) {
+                const uint32_t w = ps[0]->sort()->real_sort()->bitvec_width();
+                const bool is_signed = (nm == smtlib::BVSLT || nm == smtlib::BVSLE ||
+                                        nm == smtlib::BVSGT || nm == smtlib::BVSGE);
+                Term* lo_c = is_signed ? th.bitvec_const(BigInt::pow2(w - 1), w)
+                                       : th.bitvec_const(BigInt(0), w);
+                Term* hi_c = is_signed ? th.bitvec_const(BigInt::pow2(w - 1) - BigInt(1), w)
+                                       : th.bitvec_const(BigInt::pow2(w) - BigInt(1), w);
+                const bool u0 = is_unc(ps[0]);
+                const bool u1 = is_unc(ps[1]);
+                if (u0 && u1) {
+                    // lo_c < hi_c (for all w >= 1, both unsigned and signed)
+                    const bool is_lt = (nm == smtlib::BVULT || nm == smtlib::BVSLT);
+                    const bool is_le = (nm == smtlib::BVULE || nm == smtlib::BVSLE);
+                    const bool is_gt = (nm == smtlib::BVUGT || nm == smtlib::BVSGT);
+                    Term* r0 = is_lt ? lo_c
+                             : is_le ? th.mk_ite(target, lo_c, hi_c)
+                             : is_gt ? th.mk_ite(target, hi_c, lo_c)
+                                     : lo_c;
+                    Term* r1 = is_lt ? th.mk_ite(target, hi_c, lo_c)
+                             : is_le ? lo_c
+                             : is_gt ? lo_c
+                                     : th.mk_ite(target, lo_c, hi_c);
+                    return self(self, ps[0], r0, steps) && self(self, ps[1], r1, steps);
+                }
+                Term* uch = u0 ? ps[0] : ps[1];
+                Term* c = u0 ? ps[1] : ps[0];
+                // Canonicalize to `uch OP c`:
+                const bool is_lt = (u0 && (nm == smtlib::BVULT || nm == smtlib::BVSLT)) ||
+                                   (!u0 && (nm == smtlib::BVUGT || nm == smtlib::BVSGT));
+                const bool is_gt = (u0 && (nm == smtlib::BVUGT || nm == smtlib::BVSGT)) ||
+                                   (!u0 && (nm == smtlib::BVULT || nm == smtlib::BVSLT));
+                const bool is_le = (u0 && (nm == smtlib::BVULE || nm == smtlib::BVSLE)) ||
+                                   (!u0 && (nm == smtlib::BVUGE || nm == smtlib::BVSGE));
+                Term* rhs = is_lt ? th.mk_ite(target, lo_c, c)
+                          : is_gt ? th.mk_ite(target, hi_c, c)
+                          : is_le ? th.mk_ite(target, c, hi_c)
+                                  : th.mk_ite(target, c, lo_c);
+                return self(self, uch, rhs, steps);
+            }
+            if (nm == smtlib::SELECT) {
+                FunctionSymbol* cf = th.get_const_array_fun(ps[0]->sort()->real_sort());
+                return cf && self(self, ps[0], th.term(cf, target), steps);
+            }
+            if (nm == smtlib::DIVIDE) {
+                if (is_unc(ps[1])) {
+                    return self(self, ps[1], th.constant(Rational::one(), prs), steps) &&
+                           self(self, ps[0], target, steps);
+                }
+                Term* prod = mk_bin(th, smtlib::MUL, target, ps[1]);
+                return prod && self(self, ps[0], prod, steps);
+            }
+            if (nm == smtlib::BVXNOR) {
+                const bool u0 = is_unc(ps[0]);
+                Term* uch = u0 ? ps[0] : ps[1];
+                Term* other = u0 ? ps[1] : ps[0];
+                Term* inv = mk_bin(th, smtlib::BVXNOR, target, other);
+                return inv && self(self, uch, inv, steps);
+            }
+            if (nm == smtlib::BVNAND || nm == smtlib::BVNOR) {
+                const uint32_t w = prs->bitvec_width();
+                Term* nt = mk_un(th, smtlib::BVNOT, target);
+                Term* id_c = (nm == smtlib::BVNAND)
+                    ? th.bitvec_const(BigInt::pow2(w) - BigInt(1), w)
+                    : th.bitvec_const(BigInt(0), w);
+                return nt && self(self, ps[0], nt, steps) && self(self, ps[1], id_c, steps);
+            }
+            if (nm == smtlib::BVSHL || nm == smtlib::BVLSHR || nm == smtlib::BVASHR ||
+                nm == smtlib::BVUREM || nm == smtlib::BVSREM || nm == smtlib::BVSMOD) {
+                const uint32_t w = prs->bitvec_width();
+                return self(self, ps[0], target, steps) &&
+                       self(self, ps[1], th.bitvec_const(BigInt(0), w), steps);
+            }
+            if (nm == smtlib::BVUDIV || nm == smtlib::BVSDIV) {
+                const uint32_t w = prs->bitvec_width();
+                return self(self, ps[0], target, steps) &&
+                       self(self, ps[1], th.bitvec_const(BigInt(1), w), steps);
+            }
+        }
+
+        // ITE
+        if (nm == smtlib::ITE && n == 3) {
+            if (is_unc(ps[0]) && is_unc(ps[1])) {
+                return self(self, ps[0], th.true_term(), steps) &&
+                       self(self, ps[1], target, steps);
+            }
+            if (is_unc(ps[0]) && is_unc(ps[2])) {
+                return self(self, ps[0], th.false_term(), steps) &&
+                       self(self, ps[2], target, steps);
+            }
+            return self(self, ps[1], target, steps) && self(self, ps[2], target, steps);
+        }
+
+        // Array store
+        if (nm == smtlib::STORE && n == 3) {
+            Sort* sel_s[2] = {prs, ps[1]->sort()->real_sort()};
+            FunctionSymbol* sel_f = th.get_function(smtlib::SELECT, sel_s);
+            if (!sel_f) return false;
+            return self(self, ps[0], target, steps) &&
+                   self(self, ps[2], th.term(sel_f, target, ps[1]), steps);
+        }
+
+        // Group ops (XOR, BVXOR, BVADD, BVSUB, PLUS, MINUS)
+        if (nm == smtlib::XOR) {
+            size_t ui = SIZE_MAX;
+            for (size_t i = 0; i < n; ++i) if (is_unc(ps[i])) { ui = i; break; }
+            if (ui == SIZE_MAX) return false;
+            Term* acc = target;
+            for (size_t i = 0; i < n; ++i) {
+                if (i != ui) acc = th.mk_xor(acc, ps[i]);
+            }
+            return self(self, ps[ui], acc, steps);
+        }
+        if (nm == smtlib::BVXOR) {
+            size_t ui = SIZE_MAX;
+            for (size_t i = 0; i < n; ++i) if (is_unc(ps[i])) { ui = i; break; }
+            if (ui == SIZE_MAX) return false;
+            Term* acc = target;
+            for (size_t i = 0; i < n; ++i) {
+                if (i != ui) {
+                    acc = mk_bin(th, smtlib::BVXOR, acc, ps[i]);
+                    if (!acc) return false;
+                }
+            }
+            return self(self, ps[ui], acc, steps);
+        }
+        if (nm == smtlib::BVADD || nm == smtlib::PLUS) {
+            const std::string_view sub_op = (nm == smtlib::BVADD) ? smtlib::BVSUB : smtlib::MINUS;
+            size_t ui = SIZE_MAX;
+            for (size_t i = 0; i < n; ++i) {
+                if (is_unc(ps[i]) && ps[i]->sort()->real_sort() == prs) { ui = i; break; }
+            }
+            if (ui == SIZE_MAX) return false;
+            Term* acc = target;
+            for (size_t i = 0; i < n; ++i) {
+                if (i != ui) {
+                    acc = mk_bin(th, sub_op, acc, ps[i]);
+                    if (!acc) return false;
+                }
+            }
+            return self(self, ps[ui], acc, steps);
+        }
+        if (nm == smtlib::BVSUB || nm == smtlib::MINUS) {
+            const std::string_view add_op = (nm == smtlib::BVSUB) ? smtlib::BVADD : smtlib::PLUS;
+            const std::string_view sub_op = nm;
+            size_t ui = SIZE_MAX;
+            for (size_t i = 0; i < n; ++i) {
+                if (is_unc(ps[i]) && ps[i]->sort()->real_sort() == prs) { ui = i; break; }
+            }
+            if (ui == SIZE_MAX) return false;
+            if (ui == 0) {
+                Term* acc = target;
+                for (size_t i = 1; i < n; ++i) {
+                    acc = mk_bin(th, add_op, acc, ps[i]);
+                    if (!acc) return false;
+                }
+                return self(self, ps[0], acc, steps);
+            }
+            Term* acc = ps[0];
+            for (size_t i = 1; i < n; ++i) {
+                if (i != ui) {
+                    acc = mk_bin(th, sub_op, acc, ps[i]);
+                    if (!acc) return false;
+                }
+            }
+            acc = mk_bin(th, sub_op, acc, target);
+            return acc && self(self, ps[ui], acc, steps);
+        }
+
+        // All-unconstrained n-ary Boolean / BV ops
+        if (nm == smtlib::AND || nm == smtlib::OR) {
+            Term* id_c = (nm == smtlib::AND) ? static_cast<Term*>(th.true_term())
+                                             : static_cast<Term*>(th.false_term());
+            if (!self(self, ps[0], target, steps)) return false;
+            for (size_t i = 1; i < n; ++i) {
+                if (!self(self, ps[i], id_c, steps)) return false;
+            }
+            return true;
+        }
+        if (nm == smtlib::IMPLIES) {
+            for (size_t i = 0; i + 1 < n; ++i) {
+                if (!self(self, ps[i], th.true_term(), steps)) return false;
+            }
+            return self(self, ps[n - 1], target, steps);
+        }
+        if (nm == smtlib::BVAND || nm == smtlib::BVOR) {
+            const uint32_t w = prs->bitvec_width();
+            Term* id_c = (nm == smtlib::BVAND)
+                ? th.bitvec_const(BigInt::pow2(w) - BigInt(1), w)
+                : th.bitvec_const(BigInt(0), w);
+            if (!self(self, ps[0], target, steps)) return false;
+            for (size_t i = 1; i < n; ++i) {
+                if (!self(self, ps[i], id_c, steps)) return false;
+            }
+            return true;
+        }
+        if (nm == smtlib::CONCAT) {
+            uint32_t hi = prs->bitvec_width();
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t cw = ps[i]->sort()->real_sort()->bitvec_width();
+                const uint32_t lo = hi - cw;
+                Term* sl = mk_bv_extract(th, target, hi - 1, lo);
+                if (!sl || !self(self, ps[i], sl, steps)) return false;
+                hi = lo;
+            }
+            return true;
+        }
+
+        // BVMUL: multiply target by modular inverse of odd constant product, set extra unc kids to 1
+        if (nm == smtlib::BVMUL) {
+            const uint32_t w = prs->bitvec_width();
+            const BigInt mod = BigInt::pow2(w);
+            size_t ui = SIZE_MAX;
+            BigInt cprod(1);
+            for (size_t i = 0; i < n; ++i) {
+                if (is_unc(ps[i])) {
+                    if (ui == SIZE_MAX) {
+                        ui = i;
+                    } else if (!self(self, ps[i], th.bitvec_const(BigInt(1), w), steps)) {
+                        return false;
+                    }
+                } else {
+                    BigInt cv = bv_unsigned_val(ps[i], w);
+                    cprod = BigInt::smt_mod(cprod * cv, mod);
+                }
+            }
+            if (ui == SIZE_MAX) return false;
+            BigInt inv;
+            if (mpz_invert(inv.raw(), cprod.raw(), mod.raw()) == 0) return false;
+            Term* rhs = inv.is_one() ? target : mk_bin(th, smtlib::BVMUL, target, th.bitvec_const(inv, w));
+            return rhs && self(self, ps[ui], rhs, steps);
+        }
+
+        // Numeric MUL
+        if (nm == smtlib::MUL) {
+            size_t ui = SIZE_MAX;
+            Rational cprod = Rational::one();
+            Term* one_c = prs->is_int_sort() ? static_cast<Term*>(th.numeral(1, prs))
+                                             : static_cast<Term*>(th.constant(Rational::one(), prs));
+            for (size_t i = 0; i < n; ++i) {
+                if (is_unc(ps[i]) && ui == SIZE_MAX && ps[i]->sort()->real_sort() == prs) {
+                    ui = i;
+                } else if (is_unc(ps[i])) {
+                    Sort* cs = ps[i]->sort()->real_sort();
+                    Term* c1 = cs->is_int_sort() ? static_cast<Term*>(th.numeral(1, cs))
+                                                 : static_cast<Term*>(th.constant(Rational::one(), cs));
+                    if (!self(self, ps[i], c1, steps)) return false;
+                } else {
+                    cprod = cprod.mul(ps[i]->as_const()->rational());
+                }
+            }
+            (void)one_c;
+            if (ui == SIZE_MAX || cprod.is_zero()) return false;
+            Term* rhs = target;
+            if (cprod.is_mone()) {
+                rhs = mk_un(th, smtlib::MINUS, target);
+            } else if (!cprod.is_one()) {
+                if (!prs->is_real_sort()) return false;
+                rhs = mk_bin(th, smtlib::MUL, target, th.constant(Rational::one().div(cprod), prs));
+            }
+            return rhs && self(self, ps[ui], rhs, steps);
+        }
+
+        return false;
+    };
+
+    // 4. Replace maximal compound unconstrained subterms top-down.
+    size_t elims = 0;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> memo;
+    auto rewrite = [&](auto&& self, Term* t, bool is_root) -> Term* {
+        if (!t || !t->is_application()) return t;
+        auto* app = t->as_app();
+        if (app->num_params() == 0) return t;
+        if (unconstrained.count(t)) {
+            Term* repl = nullptr;
+            if (is_root && t->sort()->real_sort()->is_bool_sort()) {
+                repl = th.true_term();
+            } else {
+                FunctionSymbol* sk = th.get_or_create_fresh_aux_fun("@unc", {}, t->sort());
+                repl = th.term(sk);
+            }
+            if (out_model_steps) {
+                std::vector<UnconstrainedModelStep> local_steps;
+                if (!emit_inverse(emit_inverse, t, repl, local_steps)) {
+                    // Fallback defensively if an inverse could not be built for this logic.
+                    return t;
+                }
+                for (auto& st : local_steps) out_model_steps->push_back(std::move(st));
+            }
+            ++elims;
+            return repl;
+        }
+        if (auto it = memo.find(t); it != memo.end()) return it->second;
+        bool changed = false;
+        std::vector<Term*> nps;
+        nps.reserve(app->num_params());
+        for (Term* ch : app->parameters()) {
+            Term* nch = self(self, ch, false);
+            if (nch != ch) changed = true;
+            nps.push_back(nch);
+        }
+        Term* res = changed ? th.term(app->function(), nps) : t;
+        memo.emplace(t, res);
+        return res;
+    };
+
+    for (Term*& a : assertions) {
+        a = rewrite(rewrite, a, true);
+    }
+    return elims;
+}
+
 // ---------------------- run_core_preproc ----------------------
 
 CorePreprocStats run_core_preproc(Theory& th,
                                   std::vector<Term*>& assertions,
                                   std::vector<std::pair<Term*, Term*>>& out_elim_defs,
-                                  bool enable_symmetry_breaking) {
+                                  bool enable_symmetry_breaking,
+                                  bool enable_unconstrained_simp,
+                                  std::vector<UnconstrainedModelStep>* out_unc_model_steps) {
     CorePreprocStats stats;
     // 0. Expand define-fun aliases before any structural/substitution pass so defined
     //    symbols are never misclassified as uninterpreted variables.
@@ -1636,6 +2483,11 @@ CorePreprocStats run_core_preproc(Theory& th,
     size_t before_defs = out_elim_defs.size();
     apply_core_subst(th, assertions, out_elim_defs);
     stats.eliminated_vars = out_elim_defs.size() - before_defs;
+
+    // 3b. Unconstrained variable/UF simplification (with Z3-style model reconstruction when requested)
+    if (enable_unconstrained_simp) {
+        stats.unconstrained_elims = apply_unconstrained_simp(th, assertions, out_unc_model_steps);
+    }
 
     // 4. Learn globally implied UF equalities from disjunctions
     auto learned = learn_implied_equalities(th, assertions);

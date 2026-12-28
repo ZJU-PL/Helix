@@ -78,6 +78,7 @@ private:
     bool refine_divmod(const DivMod& dm, int& budget, Clause*& out_conflict);
     bool refine_divide(const Divide& dv, int& budget, Clause*& out_conflict);
     bool try_patch_monomials();
+    bool try_patch_divides();
     bool check_common_factors(int& budget, Clause*& out_conflict);
     bool run_icp(int& budget, Clause*& out_conflict);
     bool run_candidate_icp(int& budget, Clause*& out_conflict);
