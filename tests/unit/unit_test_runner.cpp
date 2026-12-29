@@ -1,3 +1,5 @@
+#include "smtlib2/side_engine_hooks.hpp"
+
 #include <iostream>
 #include <string_view>
 
@@ -75,6 +77,7 @@ void print_suites(std::ostream& out) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    helix::register_all_side_engines();
     if (argc != 2) {
         std::cerr << "Usage: " << (argc > 0 ? argv[0] : "helix_unit_tests") << " <suite|--list>\n";
         print_suites(std::cerr);

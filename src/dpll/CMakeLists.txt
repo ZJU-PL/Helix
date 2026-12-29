@@ -1,4 +1,4 @@
-target_sources(helix_core PRIVATE
+target_sources(helix_cdcl PRIVATE
     bool_gate.cpp
     dpll_engine.cpp
 )

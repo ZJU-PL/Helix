@@ -1,4 +1,4 @@
-target_sources(helix_core PRIVATE
+target_sources(helix_cdcl PRIVATE
     aig.cpp
     bitblaster.cpp
     bv_rewriter.cpp

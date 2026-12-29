@@ -1,4 +1,4 @@
-target_sources(helix_core PRIVATE
+target_sources(helix_cdcl PRIVATE
     mcsat_types.cpp
     mcsat_term_table.cpp
     variable_db.cpp

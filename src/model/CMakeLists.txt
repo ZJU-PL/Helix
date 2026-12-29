@@ -1,4 +1,4 @@
-target_sources(helix_core PRIVATE
+target_sources(helix_cdcl PRIVATE
     mbp/lra_qe.cpp
     mbp/mbp.cpp
     mbp/mbp_arith.cpp

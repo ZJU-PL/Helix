@@ -4,6 +4,7 @@
 #include "option/option_map.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/portfolio_driver.hpp"
+#include "smtlib2/side_engine_hooks.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "tptp/tptp_driver.hpp"
 #include "util/logger.hpp"
@@ -71,6 +72,7 @@ static void usage() {
 }
 
 int main(int argc, char** argv) {
+    helix::register_all_side_engines();
     DefaultLogger logger;
     OptionMap options(logger, true);
 

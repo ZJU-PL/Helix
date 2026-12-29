@@ -1,4 +1,4 @@
-target_sources(helix_core PRIVATE
+target_sources(helix_cdcl PRIVATE
     integrality_constraints.cpp
     offset_equalities.cpp
     diophantine_systems.cpp

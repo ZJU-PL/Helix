@@ -1,4 +1,4 @@
-target_sources(helix_core PRIVATE
+target_sources(helix_fo PRIVATE
     fo_term.cpp
     fo_clause.cpp
     fo_arith.cpp

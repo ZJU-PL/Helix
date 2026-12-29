@@ -1,4 +1,4 @@
-target_sources(helix_core PRIVATE
+target_sources(helix_cdcl PRIVATE
     resolute_rules.cpp
     resolute_rules_prop.cpp
     resolute_rules_arith.cpp

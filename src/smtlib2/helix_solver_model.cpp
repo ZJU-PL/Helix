@@ -1,16 +1,10 @@
 #include "smtlib2/helix_solver.hpp"
-#include "chc/chc_solver.hpp"
 #include "convert/lambda_lift.hpp"
-#include "fmb/fmb_solver.hpp"
 #include "logic/print_term.hpp"
 #include "logic/term_utils.hpp"
 #include "model/model_diagnostics.hpp"
-#include "opt/opt_context.hpp"
 #include "proof/model_prover.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
-#include "sygus/sygus_eval.hpp"
-#include "sygus/sygus_rewriter.hpp"
-#include "sygus/sygus_verifier.hpp"
 
 #include <limits>
 #include <sstream>
@@ -49,11 +43,12 @@ void HelixSolver::verify_active_model(bool has_assumptions, std::span<Term* cons
         }
     };
 
+    const auto& hooks = side_engine_hooks();
     switch (backend_.model) {
         case ActiveModelBackend::Opt:
-            if (opt_ctx_ && assertion_error_level_ < 0) {
+            if (opt_ctx_ && hooks.opt_evaluate_in_model && assertion_error_level_ < 0) {
                 for (Term* a : assertions_) {
-                    if (opt_ctx_->evaluate_in_model(a) != theory_.true_term()) {
+                    if (hooks.opt_evaluate_in_model(opt_ctx_, a) != theory_.true_term()) {
                         options_.logger().error("OMT model check failed on assertion");
                         break;
                     }
@@ -61,9 +56,9 @@ void HelixSolver::verify_active_model(bool has_assumptions, std::span<Term* cons
             }
             return;
         case ActiveModelBackend::Fmb:
-            if (fmb_solver_ && assertion_error_level_ < 0) {
+            if (fmb_solver_ && hooks.fmb_check_assertions && assertion_error_level_ < 0) {
                 std::string err;
-                if (!fmb_solver_->check_assertions(theory_, assertions_, err)) {
+                if (!hooks.fmb_check_assertions(fmb_solver_, theory_, assertions_, err)) {
                     options_.logger().error(err);
                 }
             }
@@ -84,11 +79,13 @@ void HelixSolver::verify_active_model(bool has_assumptions, std::span<Term* cons
             return;
         }
         case ActiveModelBackend::Ef: {
-            auto st = stats_.scope_state(sid_.st_model_check);
-            auto tm = stats_.scope_timer(sid_.time_model_check);
-            std::string err;
-            if (!ef_solver_->check_assertions(assertions_, err)) {
-                options_.logger().error(err);
+            if (ef_solver_ && hooks.ef_check_assertions) {
+                auto st = stats_.scope_state(sid_.st_model_check);
+                auto tm = stats_.scope_timer(sid_.time_model_check);
+                std::string err;
+                if (!hooks.ef_check_assertions(ef_solver_, assertions_, err)) {
+                    options_.logger().error(err);
+                }
             }
             return;
         }
@@ -187,18 +184,27 @@ std::vector<GetValueResult> HelixSolver::get_value_impl(std::span<Term* const> t
         return res;
     };
 
+    const auto& hooks = side_engine_hooks();
     switch (backend_.model) {
         case ActiveModelBackend::Opt:
-            if (opt_ctx_) return eval_all([&](Term* t) { return opt_ctx_->evaluate_in_model(t); });
+            if (opt_ctx_ && hooks.opt_evaluate_in_model) {
+                return eval_all([&](Term* t) { return hooks.opt_evaluate_in_model(opt_ctx_, t); });
+            }
             break;
         case ActiveModelBackend::SygusInf:
             return eval_all([&](Term* t) { return eval_in_sygus_inf_model(t); });
         case ActiveModelBackend::BvQuant:
             return eval_all([&](Term* t) { return bv_quant_->evaluate(t); });
         case ActiveModelBackend::Ef:
-            return eval_all([&](Term* t) { return ef_solver_->evaluate(t); });
+            if (ef_solver_ && hooks.ef_evaluate) {
+                return eval_all([&](Term* t) { return hooks.ef_evaluate(ef_solver_, t); });
+            }
+            break;
         case ActiveModelBackend::Qsat:
-            return eval_all([&](Term* t) { return qsat_solver_->evaluate(t); });
+            if (qsat_solver_ && hooks.qsat_evaluate) {
+                return eval_all([&](Term* t) { return hooks.qsat_evaluate(qsat_solver_, t); });
+            }
+            break;
         case ActiveModelBackend::Mcsat:
 #ifdef HELIX_HAS_LIBPOLY
             if (mcsat_bridge_) return eval_all([&](Term* t) { return mcsat_bridge_->evaluate(t); });
@@ -209,7 +215,9 @@ std::vector<GetValueResult> HelixSolver::get_value_impl(std::span<Term* const> t
         case ActiveModelBackend::DiffLogic:
             return eval_all([&](Term* t) { return dl_solver_->evaluate(t); });
         case ActiveModelBackend::Fmb:
-            if (fmb_solver_) return eval_all([&](Term* t) { return fmb_solver_->evaluate(theory_, t); });
+            if (fmb_solver_ && hooks.fmb_evaluate) {
+                return eval_all([&](Term* t) { return hooks.fmb_evaluate(fmb_solver_, theory_, t); });
+            }
             break;
         case ActiveModelBackend::FastBv:
             return eval_all([&](Term* t) { return bv_theory_->evaluate(t); });
@@ -241,11 +249,12 @@ std::vector<std::pair<std::string, bool>> HelixSolver::get_assignment() {
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) {
         throw SMTLIBException("No assignment available");
     }
+    const auto& hooks = side_engine_hooks();
     const bool use_core_model = [&]() {
         switch (backend_.model) {
-            case ActiveModelBackend::Opt:       return !opt_ctx_;
+            case ActiveModelBackend::Opt:       return !opt_ctx_ || !hooks.opt_evaluate_in_model;
             case ActiveModelBackend::SygusInf:  return false;
-            case ActiveModelBackend::Fmb:       return !fmb_solver_;
+            case ActiveModelBackend::Fmb:       return !fmb_solver_ || !hooks.fmb_evaluate;
             case ActiveModelBackend::FastBv:    return false;
             case ActiveModelBackend::BvQuant:   return false;
             case ActiveModelBackend::DiffLogic: return false;
@@ -266,10 +275,14 @@ std::vector<std::pair<std::string, bool>> HelixSolver::get_assignment() {
                     v = eval_in_sygus_inf_model(term);
                     break;
                 case ActiveModelBackend::Fmb:
-                    v = fmb_solver_ ? fmb_solver_->evaluate(theory_, term) : model_->evaluate(term);
+                    v = (fmb_solver_ && hooks.fmb_evaluate)
+                            ? hooks.fmb_evaluate(fmb_solver_, theory_, term)
+                            : model_->evaluate(term);
                     break;
                 case ActiveModelBackend::Opt:
-                    v = opt_ctx_ ? opt_ctx_->evaluate_in_model(term) : model_->evaluate(term);
+                    v = (opt_ctx_ && hooks.opt_evaluate_in_model)
+                            ? hooks.opt_evaluate_in_model(opt_ctx_, term)
+                            : model_->evaluate(term);
                     break;
                 case ActiveModelBackend::BvQuant:
                     v = bv_quant_->evaluate(term);
@@ -306,8 +319,10 @@ std::vector<std::pair<std::string, bool>> HelixSolver::get_assignment() {
 }
 
 std::string HelixSolver::get_model_string() {
-    if (backend_.is_model(ActiveModelBackend::Chc) && chc_solver_ && last_result_ == LBool::SAT) {
-        return chc_solver_->format_last_model();
+    const auto& hooks = side_engine_hooks();
+    if (backend_.is_model(ActiveModelBackend::Chc) && chc_solver_ &&
+        hooks.chc_format_last_model && last_result_ == LBool::SAT) {
+        return hooks.chc_format_last_model(chc_solver_);
     }
     if (backend_.last_was_chc_query) {
         throw SMTLIBException("No model available");
@@ -321,8 +336,8 @@ std::string HelixSolver::get_model_string() {
     if (backend_.is_model(ActiveModelBackend::SygusInf)) {
         return format_sygus_inf_model();
     }
-    if (backend_.is_model(ActiveModelBackend::Fmb) && fmb_solver_) {
-        return fmb_solver_->format_model(theory_);
+    if (backend_.is_model(ActiveModelBackend::Fmb) && fmb_solver_ && hooks.fmb_format_model) {
+        return hooks.fmb_format_model(fmb_solver_, theory_);
     }
     if (options_.model_cores_mode() != ModelCoresMode::NONE) {
         return format_model_core_string(*this, assertions_, last_assumptions_, options_.model_cores_mode());
@@ -332,14 +347,16 @@ std::string HelixSolver::get_model_string() {
     }
     switch (backend_.model) {
         case ActiveModelBackend::Opt:
-            if (opt_ctx_) return opt_ctx_->get_model().model_string;
+            if (opt_ctx_ && hooks.opt_model_string) return hooks.opt_model_string(opt_ctx_);
             break;
         case ActiveModelBackend::BvQuant:
             return bv_quant_->format_model(assertions_);
         case ActiveModelBackend::Ef:
-            return ef_solver_->format_model();
+            if (ef_solver_ && hooks.ef_format_model) return hooks.ef_format_model(ef_solver_);
+            break;
         case ActiveModelBackend::Qsat:
-            return qsat_solver_->format_model();
+            if (qsat_solver_ && hooks.qsat_format_model) return hooks.qsat_format_model(qsat_solver_);
+            break;
         case ActiveModelBackend::Mcsat:
 #ifdef HELIX_HAS_LIBPOLY
             if (mcsat_bridge_) return mcsat_bridge_->format_model();
@@ -485,12 +502,15 @@ std::vector<ModelBuilder::FuncInterpData> HelixSolver::get_model_func_interps() 
         }
         return out;
     };
+    const auto& hooks = side_engine_hooks();
     switch (backend_.model) {
         case ActiveModelBackend::Opt:
-            if (opt_ctx_) return opt_ctx_->get_model().func_interps;
+            if (opt_ctx_ && hooks.opt_model_func_interps) return hooks.opt_model_func_interps(opt_ctx_);
             break;
         case ActiveModelBackend::Fmb:
-            if (fmb_solver_) return fmb_solver_->get_model_func_interps(theory_);
+            if (fmb_solver_ && hooks.fmb_get_model_func_interps) {
+                return hooks.fmb_get_model_func_interps(fmb_solver_, theory_);
+            }
             break;
         case ActiveModelBackend::Chc:
         case ActiveModelBackend::SygusInf:
@@ -561,12 +581,15 @@ std::vector<std::pair<Sort*, std::vector<Term*>>> HelixSolver::get_model_sort_un
         }
         return out;
     };
+    const auto& hooks = side_engine_hooks();
     switch (backend_.model) {
         case ActiveModelBackend::Opt:
-            if (opt_ctx_) return opt_ctx_->get_model().sort_universes;
+            if (opt_ctx_ && hooks.opt_model_sort_universes) return hooks.opt_model_sort_universes(opt_ctx_);
             break;
         case ActiveModelBackend::Fmb:
-            if (fmb_solver_) return fmb_solver_->get_model_sort_universes();
+            if (fmb_solver_ && hooks.fmb_get_model_sort_universes) {
+                return hooks.fmb_get_model_sort_universes(fmb_solver_);
+            }
             break;
         case ActiveModelBackend::Chc:
         case ActiveModelBackend::SygusInf:
@@ -597,9 +620,12 @@ std::vector<std::pair<Sort*, std::vector<Term*>>> HelixSolver::get_model_sort_un
 std::vector<ModelBuilder::DivZeroEntry> HelixSolver::get_model_div_zero_interps() {
     if (!options_.produce_models() && !options_.model_check_mode()) return {};
     if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) return {};
+    const auto& hooks = side_engine_hooks();
     switch (backend_.model) {
         case ActiveModelBackend::Opt:
-            if (opt_ctx_) return opt_ctx_->get_model().div_zero_interps;
+            if (opt_ctx_ && hooks.opt_model_div_zero_interps) {
+                return hooks.opt_model_div_zero_interps(opt_ctx_);
+            }
             break;
         case ActiveModelBackend::Mcsat:
 #ifdef HELIX_HAS_LIBPOLY
@@ -666,9 +692,12 @@ std::vector<ModelBuilder::FpPartialEntry> HelixSolver::get_model_fp_partial_inte
             });
         return out;
     };
+    const auto& hooks = side_engine_hooks();
     switch (backend_.model) {
         case ActiveModelBackend::Opt:
-            if (opt_ctx_) return opt_ctx_->get_model().fp_partial_interps;
+            if (opt_ctx_ && hooks.opt_model_fp_partial_interps) {
+                return hooks.opt_model_fp_partial_interps(opt_ctx_);
+            }
             return {};
         case ActiveModelBackend::BvQuant:
             return from_bv(bv_quant_->parent_bv());
@@ -681,92 +710,19 @@ std::vector<ModelBuilder::FpPartialEntry> HelixSolver::get_model_fp_partial_inte
 
 Term* HelixSolver::eval_in_sygus_inf_model(Term* term) {
     if (!term) return nullptr;
-    Term* norm = formula_unlet(term);
-    if (theory_.has_defined_funs()) {
-        norm = expand_definitions(theory_, norm);
+    const auto& hooks = side_engine_hooks();
+    if (hooks.sygus_inf_eval) {
+        return hooks.sygus_inf_eval(*this, theory_, backend_.sygus_inf_model, term);
     }
-
-    std::unordered_map<FunctionSymbol*, std::pair<std::vector<TermVariable*>, Term*>> defs;
-    defs.reserve(backend_.sygus_inf_model.size() * 2 + 8);
-    for (const auto& entry : backend_.sygus_inf_model) {
-        if (entry.fn && entry.solution.body) {
-            defs.emplace(entry.fn, std::make_pair(entry.solution.params, entry.solution.body));
-        }
-    }
-    // Provide default values for any other declared uninterpreted symbols not synthesized.
-    for (FunctionSymbol* fn : theory_.all_declared_funs_order()) {
-        if (!fn || !fn->is_uninterpreted() || fn->is_defined() ||
-            fn->is_constructor() || fn->is_selector() || fn->is_tester() ||
-            defs.count(fn)) {
-            continue;
-        }
-        std::vector<TermVariable*> dummy_params;
-        dummy_params.reserve(fn->num_params());
-        for (size_t i = 0; i < fn->num_params(); ++i) {
-            dummy_params.push_back(theory_.create_term_variable(
-                "__inf_u_" + std::to_string(i), fn->param_sorts()[i]));
-        }
-        Term* def_val = sygus::default_term_value_for_sort(theory_, fn->return_sort());
-        if (def_val) {
-            defs.emplace(fn, std::make_pair(std::move(dummy_params), def_val));
-        }
-    }
-
-    Term* substituted = sygus::substitute_synth_funs(theory_, norm, defs);
-
-    sygus::SygusEvaluator ev(theory_);
-    sygus::ConcreteValue cv = ev.eval_ground(substituted);
-    if (cv.is_valid()) {
-        if (Term* val = ev.to_term(cv, substituted->sort())) {
-            return val;
-        }
-    }
-
-    sygus::SygusRewriter rw(theory_, sygus::RewriteLevel::EXTENDED);
-    Term* simp = rw.rewrite(substituted);
-    return simp ? simplify(simp) : substituted;
+    return term;
 }
 
 std::string HelixSolver::format_sygus_inf_model() const {
-    std::ostringstream os;
-    os << "(\n";
-    std::unordered_set<const FunctionSymbol*> emitted;
-    for (const auto& entry : backend_.sygus_inf_model) {
-        if (!entry.fn) continue;
-        emitted.insert(entry.fn);
-        const auto& sol = entry.solution;
-        os << "  (define-fun " << print_term::quote_identifier(entry.fn->name()) << " (";
-        for (size_t i = 0; i < sol.params.size(); ++i) {
-            if (i > 0) os << " ";
-            os << "(" << print_term::quote_identifier(sol.params[i]->name()) << " "
-               << sol.params[i]->sort()->to_string() << ")";
-        }
-        os << ") "
-           << (sol.ret_sort ? sol.ret_sort->to_string() : entry.fn->return_sort()->to_string())
-           << " "
-           << (sol.body ? print_term::format_term(sol.body, options_.print_terms_cse()) : "true")
-           << ")\n";
+    const auto& hooks = side_engine_hooks();
+    if (hooks.sygus_inf_format_model) {
+        return hooks.sygus_inf_format_model(theory_, options_, backend_.sygus_inf_model);
     }
-    // Emit default definitions for any declared uninterpreted symbols unused in the assertions.
-    for (FunctionSymbol* fn : theory_.all_declared_funs_order()) {
-        if (!fn || !fn->is_uninterpreted() || fn->is_defined() ||
-            fn->is_constructor() || fn->is_selector() || fn->is_tester() ||
-            emitted.count(fn)) {
-            continue;
-        }
-        Term* def_val = sygus::default_term_value_for_sort(
-            const_cast<Theory&>(theory_), fn->return_sort());
-        if (!def_val) continue;
-        os << "  (define-fun " << print_term::quote_identifier(fn->name()) << " (";
-        for (size_t i = 0; i < fn->num_params(); ++i) {
-            if (i > 0) os << " ";
-            os << "(x!" << i << " " << fn->param_sorts()[i]->to_string() << ")";
-        }
-        os << ") " << fn->return_sort()->to_string() << " "
-           << print_term::format_term(def_val, false) << ")\n";
-    }
-    os << ")";
-    return os.str();
+    return "(\n)";
 }
 
 std::vector<std::vector<Term*>> HelixSolver::check_all_sat(std::span<Term* const> predicates) {

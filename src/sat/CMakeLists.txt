@@ -1,4 +1,4 @@
-target_sources(helix_core PRIVATE
+target_sources(helix_cdcl PRIVATE
     cadical_solver.cpp
     kissat_solver.cpp
     cms_solver.cpp

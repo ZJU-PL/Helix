@@ -1,4 +1,4 @@
-target_sources(helix_core PRIVATE
+target_sources(helix_induct PRIVATE
     induct_term_clone.cpp
     induct_analyze.cpp
     induct_func_scheme.cpp

@@ -1,4 +1,5 @@
 #include "api/api_context.hpp"
+#include "smtlib2/side_engine_hooks.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -415,7 +416,10 @@ void translator::clone_declarations() {
 
 context::context(config_ref* cfg, bool user_rc)
     : user_rc_(user_rc),
-      primary_solver_(std::make_unique<HelixSolver>()) {
+      primary_solver_([] {
+          helix::register_all_side_engines();
+          return std::make_unique<HelixSolver>();
+      }()) {
     primary_solver_->set_option(":print-success", false);
     primary_solver_->set_option(":produce-models", true);
     primary_solver_->set_option(":produce-assertions", true);

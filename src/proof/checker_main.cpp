@@ -4,6 +4,7 @@
 #include "proof/proof_engine.hpp"
 #include "sat/lrat_proof.hpp"
 #include "smtlib2/helix_solver.hpp"
+#include "smtlib2/side_engine_hooks.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "util/logger.hpp"
 
@@ -56,6 +57,7 @@ bool check_legacy_proof_tree(helix::Term* root, size_t& out_nodes, size_t& out_r
 } // namespace
 
 int main(int argc, char** argv) {
+    helix::register_all_side_engines();
     bool resolute_mode = false;
     bool alethe_mode = false;
     bool legacy_mode = false;

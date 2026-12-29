@@ -1,4 +1,4 @@
-target_sources(helix_core PRIVATE
+target_sources(helix_cdcl PRIVATE
     smt_affine_term.cpp
     bv_to_int.cpp
     ite_flattener.cpp

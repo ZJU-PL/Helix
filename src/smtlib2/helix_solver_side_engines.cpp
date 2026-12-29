@@ -1,22 +1,11 @@
 #include "smtlib2/helix_solver.hpp"
-#include "chc/chc_parser.hpp"
-#include "chc/chc_solver.hpp"
-#include "fmb/fmb_solver.hpp"
-#include "fo/fo_solver.hpp"
-#include "induct/induct_solver.hpp"
+#include "logic/exceptions.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "model/mbp/lra_qe.hpp"
-#include "opt/opt_context.hpp"
-#include "opt/opt_parse.hpp"
-#include "sygus/find_synth.hpp"
-#include "sygus/sygus_abduct.hpp"
-#include "sygus/sygus_inference.hpp"
-#include "sygus/sygus_rewriter.hpp"
-#include "sygus/sygus_solver.hpp"
 #include "theory/fp/fp_rewriter.hpp"
 
-#include <concepts>
+#include <algorithm>
 #include <sstream>
 
 namespace helix {
@@ -374,67 +363,18 @@ std::optional<LBool> HelixSolver::try_check_sat_mcsat(
 #endif
 
 // =========================================================================
-// Section 2: Pluggable Side Engines (Stage 2 SideEngineHooks Boundary)
+// Section 2: Pluggable Side Engines (Dispatched via SideEngineHooks)
 //            (CHC, Opt, Induct, FMB, FO, EF, QSAT, SyGuS, Abduct, FindSynth)
 // =========================================================================
 
-namespace {
-
-template <typename T>
-concept HasUsedAssertionIndices = requires(const T& s) {
-    { std::span<const uint32_t>(s.used_assertion_indices()) };
-};
-
-template <typename SolverT>
-bool extract_side_engine_used_indices(const SolverT& s, std::vector<uint32_t>& out) {
-    if constexpr (HasUsedAssertionIndices<SolverT>) {
-        const auto& idx = s.used_assertion_indices();
-        out.assign(idx.begin(), idx.end());
-        return true;
-    } else {
-        (void)s;
-        out.clear();
-        return false;
-    }
-}
-
-template <typename SolverT>
-void configure_side_engine_proof_trace(SolverT& s, bool enable) {
-    if constexpr (requires(SolverT& x, bool b) { x.config().enable_proof_trace = b; }) {
-        s.config().enable_proof_trace = enable;
-    } else {
-        (void)s;
-        (void)enable;
-    }
-}
-
-template <typename ConfigT>
-void configure_fo_allow_sat(ConfigT& cfg, bool enable) noexcept {
-    if constexpr (requires(ConfigT& c) { c.allow_sat_on_complete_saturation = true; }) {
-        cfg.allow_sat_on_complete_saturation = enable;
-    } else {
-        (void)cfg;
-        (void)enable;
-    }
-}
-
-sygus::RewriteLevel map_sygus_rewriter_mode(SygusRewriterMode mode) noexcept {
-    switch (mode) {
-        case SygusRewriterMode::NONE:     return sygus::RewriteLevel::NONE;
-        case SygusRewriterMode::BASIC:    return sygus::RewriteLevel::BASIC;
-        case SygusRewriterMode::EXTENDED: return sygus::RewriteLevel::EXTENDED;
-    }
-    return sygus::RewriteLevel::EXTENDED;
-}
-
-} // namespace
-
 bool HelixSolver::fo_supports_unsat_cores() noexcept {
-    return HasUsedAssertionIndices<fo::FoSolver>;
+    const auto& hooks = side_engine_hooks();
+    return hooks.fo_supports_unsat_cores ? hooks.fo_supports_unsat_cores() : false;
 }
 
 bool HelixSolver::induct_supports_unsat_cores() noexcept {
-    return HasUsedAssertionIndices<induct::InductSolver>;
+    const auto& hooks = side_engine_hooks();
+    return hooks.induct_supports_unsat_cores ? hooks.induct_supports_unsat_cores() : false;
 }
 
 // -------------------------------------------------------------------------
@@ -543,10 +483,10 @@ LBool HelixSolver::fp_query(Term* query_term) {
     timeout_.reset_cancel();
     timeout_.set_timeout_ms(options_.timeout_ms());
 
-    if (!chc_solver_) {
-        chc_solver_ = std::make_unique<chc::ChcSolver>(theory_);
+    const auto& hooks = side_engine_hooks();
+    if (!hooks.chc_solve) {
+        throw UnsupportedOperationException("CHC engine is not registered");
     }
-    chc_solver_->params() = chc::ChcParams::from_option_map(options_);
 
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> rec_ax_set(
         rec_fun_axioms_.begin(), rec_fun_axioms_.end());
@@ -603,20 +543,14 @@ LBool HelixSolver::fp_query(Term* query_term) {
         all_assertions.push_back(q_clause);
     }
 
-    chc::ChcParseResult pr = chc::ChcParser::parse_assertions(
-        theory_, all_assertions, fp_rels_, rec_fun_defs_);
-    if (!pr.ok || !pr.problem) {
-        options_.logger().debug("Fixedpoint query parse failed: " + pr.error);
+    ChcHookResult cr = hooks.chc_solve(
+        chc_solver_, theory_, options_, all_assertions, fp_rels_, rec_fun_defs_,
+        &timeout_, &stats_, sid_.st_chc, sid_.time_chc);
+    if (!cr.parsed) {
+        options_.logger().debug("Fixedpoint query parse failed: " + cr.parse_error);
         last_result_ = LBool::UNKNOWN;
         reason_unknown_ = ReasonUnknown::INCOMPLETE;
         return record_check_sat_result(LBool::UNKNOWN);
-    }
-
-    chc::ChcSolveResult cr;
-    {
-        auto st = stats_.scope_state(sid_.st_chc);
-        auto tm = stats_.scope_timer(sid_.time_chc);
-        cr = chc_solver_->solve_problem(*pr.problem, &timeout_);
     }
     if (cr.status == LBool::SAT) {
         // CHC SAT => invariants exist => query unreachable => Fixedpoint UNSAT
@@ -640,21 +574,20 @@ LBool HelixSolver::fp_query(Term* query_term) {
 std::optional<LBool> HelixSolver::try_check_sat_chc(
     bool has_assumptions,
     std::span<Term* const> assumptions) {
-    if (!(can_use_chc() && (!opt_ctx_ || opt_ctx_->num_objectives() == 0))) {
+    const auto& hooks = side_engine_hooks();
+    if (!hooks.chc_solve || !can_use_chc() || has_objectives()) {
         return std::nullopt;
     }
-    if (!chc_solver_) {
-        chc_solver_ = std::make_unique<chc::ChcSolver>(theory_);
-    }
-    chc_solver_->params() = chc::ChcParams::from_option_map(options_);
     std::vector<Term*> all_a = assertions_;
     if (has_assumptions && !assumptions.empty()) {
         all_a.insert(all_a.end(), assumptions.begin(), assumptions.end());
     }
-    chc::ChcParseResult pr = chc::ChcParser::parse_assertions(
-        theory_, all_a, {}, rec_fun_defs_);
-    if (!pr.ok || !pr.problem) {
-        options_.logger().debug("CHC parse failed: " + pr.error);
+    static const std::unordered_set<FunctionSymbol*> kEmptyRels;
+    ChcHookResult cr = hooks.chc_solve(
+        chc_solver_, theory_, options_, all_a, kEmptyRels, rec_fun_defs_,
+        &timeout_, &stats_, sid_.st_chc, sid_.time_chc);
+    if (!cr.parsed) {
+        options_.logger().debug("CHC parse failed: " + cr.parse_error);
         if (!rec_fun_defs_.empty()) {
             last_result_ = LBool::UNKNOWN;
             reason_unknown_ = ReasonUnknown::INCOMPLETE;
@@ -662,13 +595,6 @@ std::optional<LBool> HelixSolver::try_check_sat_chc(
             return LBool::UNKNOWN;
         }
         return std::nullopt;
-    }
-
-    chc::ChcSolveResult cr;
-    {
-        auto st = stats_.scope_state(sid_.st_chc);
-        auto tm = stats_.scope_timer(sid_.time_chc);
-        cr = chc_solver_->solve_problem(*pr.problem, &timeout_);
     }
     if (cr.status == LBool::SAT) {
         last_result_ = LBool::SAT;
@@ -683,15 +609,14 @@ std::optional<LBool> HelixSolver::try_check_sat_chc(
         return LBool::UNSAT;
     }
     options_.logger().debug("CHC returned unknown: " + cr.reason_unknown +
-                            " (refinements=" + std::to_string(cr.stats.cegar_refinements) +
-                            ", preds=" + std::to_string(cr.stats.cegar_preds) +
-                            ", spacer_lemmas=" + std::to_string(cr.stats.spacer_lemmas) + ")");
+                            " (refinements=" + std::to_string(cr.cegar_refinements) +
+                            ", preds=" + std::to_string(cr.cegar_preds) +
+                            ", spacer_lemmas=" + std::to_string(cr.spacer_lemmas) + ")");
     // Fall through to CDCL(T) when input isn't relational Horn clauses (parse error,
     // quantified background constraints, or zero relation symbols) and no define-fun-rec
     // definitions were withheld from assertions; otherwise return UNKNOWN.
-    const bool no_rels = chc_solver_->last_problem() && chc_solver_->last_problem()->rels.empty();
     if (!rec_fun_defs_.empty() ||
-        (!no_rels &&
+        (!cr.no_rels &&
          cr.reason_unknown.find("Non-Horn") == std::string::npos &&
          cr.reason_unknown.find("parse-error") == std::string::npos &&
          cr.reason_unknown.find("quantified-constraint") == std::string::npos)) {
@@ -711,7 +636,11 @@ std::optional<LBool> HelixSolver::try_check_sat_chc(
 
 void HelixSolver::ensure_opt_ctx() {
     if (opt_ctx_) return;
-    opt_ctx_ = std::make_unique<opt::OptContext>(theory_);
+    const auto& hooks = side_engine_hooks();
+    if (!hooks.opt_create) {
+        throw UnsupportedOperationException("Opt engine is not registered");
+    }
+    hooks.opt_create(opt_ctx_, theory_);
     const bool track_opt_cores = options_.produce_unsat_cores();
     size_t pos = 0;
     for (size_t lvl = 0; lvl <= stack_level_; ++lvl) {
@@ -722,21 +651,23 @@ void HelixSolver::ensure_opt_ctx() {
             if (track_opt_cores && !lbl.empty()) {
                 Term* lt = theory_.term(
                     theory_.get_or_create_instantiated_fun(lbl, {}, {}, theory_.bool_sort(), 0));
-                opt_ctx_->add_hard_tracked(a, lt);
+                hooks.opt_add_hard(opt_ctx_, a, lt);
             } else {
-                opt_ctx_->add_hard(a);
+                hooks.opt_add_hard(opt_ctx_, a, nullptr);
             }
             ++pos;
         }
-        if (lvl < stack_level_) opt_ctx_->push();
+        if (lvl < stack_level_) hooks.opt_push(opt_ctx_);
     }
-    for (const auto& [v, val] : initial_values_) opt_ctx_->set_initial_value(v, val);
+    for (const auto& [v, val] : initial_values_) {
+        hooks.opt_set_initial_value(opt_ctx_, v, val);
+    }
 }
 
 void HelixSolver::assert_soft(Term* term, const Rational& weight, std::string_view id) {
     ensure_logic();
     ensure_opt_ctx();
-    opt_ctx_->add_soft(term, weight, id);
+    side_engine_hooks().opt_add_soft(opt_ctx_, term, weight, id);
     backend_.clear_all_active();
     model_available_ = false;
     timeout_core_model_solver_.reset();
@@ -750,7 +681,7 @@ unsigned HelixSolver::maximize(Term* term) {
     model_available_ = false;
     timeout_core_model_solver_.reset();
     last_result_ = LBool::UNKNOWN;
-    return opt_ctx_->add_objective(term, true);
+    return side_engine_hooks().opt_add_objective(opt_ctx_, term, true);
 }
 
 unsigned HelixSolver::minimize(Term* term) {
@@ -760,39 +691,33 @@ unsigned HelixSolver::minimize(Term* term) {
     model_available_ = false;
     timeout_core_model_solver_.reset();
     last_result_ = LBool::UNKNOWN;
-    return opt_ctx_->add_objective(term, false);
+    return side_engine_hooks().opt_add_objective(opt_ctx_, term, false);
 }
 
 std::string HelixSolver::get_objectives() const {
-    if (!opt_ctx_) return "(objectives\n)\n";
-    std::ostringstream os;
-    opt_ctx_->display_assignment(os);
-    return os.str();
+    const auto& hooks = side_engine_hooks();
+    if (!opt_ctx_ || !hooks.opt_display_assignment) return "(objectives\n)\n";
+    return hooks.opt_display_assignment(opt_ctx_);
 }
 
 bool HelixSolver::has_objectives() const noexcept {
-    return opt_ctx_ && opt_ctx_->num_objectives() > 0;
+    const auto& hooks = side_engine_hooks();
+    return opt_ctx_ && hooks.opt_num_objectives && hooks.opt_num_objectives(opt_ctx_) > 0;
 }
 
 std::optional<LBool> HelixSolver::try_check_sat_opt(
     bool has_assumptions,
     std::span<Term* const> assumptions) {
-    if (!(opt_ctx_ && opt_ctx_->num_objectives() > 0)) {
+    const auto& hooks = side_engine_hooks();
+    if (!hooks.opt_optimize || !has_objectives()) {
         return std::nullopt;
     }
-    opt::apply_option_map_to_opt(*opt_ctx_, options_);
-    auto& p = opt_ctx_->params();
-    if (theory_.has_logic() && theory_.logic().name() != "ALL") {
-        p.logic = theory_.logic().name();
-    } else {
-        p.logic.clear();
-    }
     const bool track_opt_cores = options_.produce_unsat_cores() && !named_assertions_.empty();
-    std::vector<Term*> as(assumptions.begin(), assumptions.end());
-    LBool r = opt_ctx_->optimize(as);
+    OptSolveResult ores = hooks.opt_optimize(opt_ctx_, theory_, options_, assumptions);
+    LBool r = ores.status;
     last_result_ = r;
     if (r == LBool::SAT) {
-        if (opt_ctx_->get_model().available) {
+        if (ores.model_available) {
             backend_.set_model(ActiveModelBackend::Opt);
         }
         model_valid_ = true;
@@ -803,7 +728,7 @@ std::optional<LBool> HelixSolver::try_check_sat_opt(
             backend_.set_unsat_assump(ActiveUnsatAssumpBackend::Opt);
         }
     } else if (r == LBool::UNKNOWN) {
-        const std::string& ru = opt_ctx_->reason_unknown();
+        const std::string& ru = ores.reason_unknown;
         if (ru.find("rlimit") != std::string::npos ||
             ru.find("resource") != std::string::npos) {
             reason_unknown_ = ReasonUnknown::RESOURCE_OUT;
@@ -841,6 +766,8 @@ std::optional<LBool> HelixSolver::try_check_sat_induct(
     // Black-box structural/integer induction (:induct-mode = off|try|only, default OFF).
     // Strictly UNSAT-only and skipped when proofs/interpolants/push-pop/assumptions are active
     // (or when :produce-unsat-cores is active without InductSolver::used_assertion_indices()).
+    const auto& hooks = side_engine_hooks();
+    if (!hooks.induct_solve) return std::nullopt;
     const SideEngineMode induct_mode = options_.induct_mode();
     const bool induct_cores_ok = !options_.produce_unsat_cores() || induct_supports_unsat_cores();
     if (!(induct_mode != SideEngineMode::OFF &&
@@ -852,22 +779,17 @@ std::optional<LBool> HelixSolver::try_check_sat_induct(
           options_.effective_proof_mode() == ProofMode::NONE)) {
         return std::nullopt;
     }
-    if (!induct_solver_) {
-        induct_solver_ = std::make_unique<induct::InductSolver>();
-    }
-    configure_side_engine_proof_trace(*induct_solver_, tptp_proof_trace_);
-    LBool ind_res = induct_solver_->solve(*this, assertions_, rec_fun_defs_, rec_fun_axioms_, &timeout_);
-    if (ind_res == LBool::UNSAT) {
+    InductSolveResult ires = hooks.induct_solve(
+        induct_solver_, *this, assertions_, rec_fun_defs_, rec_fun_axioms_, &timeout_,
+        tptp_proof_trace_, options_.produce_unsat_cores());
+    if (ires.status == LBool::UNSAT) {
         last_result_ = LBool::UNSAT;
         backend_.set_proof(ActiveProofBackend::InductTstp);
         reason_unknown_ = ReasonUnknown::NONE;
-        if (options_.produce_unsat_cores()) {
-            std::vector<uint32_t> used_idx;
-            if (extract_side_engine_used_indices(*induct_solver_, used_idx)) {
-                backend_.set_side_engine_unsat_core(
-                    ActiveUnsatCoreBackend::Induct,
-                    collect_unsat_core_names_from_indices(used_idx));
-            }
+        if (options_.produce_unsat_cores() && ires.has_used_indices) {
+            backend_.set_side_engine_unsat_core(
+                ActiveUnsatCoreBackend::Induct,
+                collect_unsat_core_names_from_indices(ires.used_assertion_indices));
         }
         return LBool::UNSAT;
     }
@@ -888,6 +810,8 @@ std::optional<LBool> HelixSolver::try_check_sat_fmb(
     // Standalone Finite Model Builder (:fmb-mode = off|try|only, default OFF).
     // Strictly SAT-only with exhaustive verification against all original assertions.
     // Skipped when proofs/interpolants/push-pop/assumptions/user-propagator are active.
+    const auto& hooks = side_engine_hooks();
+    if (!hooks.fmb_solve) return std::nullopt;
     const SideEngineMode fmb_mode = options_.fmb_mode();
     if (!(fmb_mode != SideEngineMode::OFF &&
           stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
@@ -898,10 +822,7 @@ std::optional<LBool> HelixSolver::try_check_sat_fmb(
           options_.effective_proof_mode() == ProofMode::NONE)) {
         return std::nullopt;
     }
-    if (!fmb_solver_) {
-        fmb_solver_ = std::make_unique<fmb::FmbSolver>();
-    }
-    LBool fmb_res = fmb_solver_->solve(theory_, assertions_, &timeout_);
+    LBool fmb_res = hooks.fmb_solve(fmb_solver_, theory_, assertions_, &timeout_);
     if (fmb_res == LBool::SAT) {
         last_result_ = LBool::SAT;
         backend_.set_model(ActiveModelBackend::Fmb);
@@ -926,6 +847,8 @@ std::optional<LBool> HelixSolver::try_check_sat_fo(
     // Standalone First-Order Superposition + AVATAR (:fo-sup-mode = off|try|only, default OFF).
     // Strictly UNSAT-only (unless tptp_allow_fo_sat_) and skipped when proofs/interpolants/push-pop/assumptions
     // are active (or when :produce-unsat-cores is active without FoSolver::used_assertion_indices()).
+    const auto& hooks = side_engine_hooks();
+    if (!hooks.fo_solve) return std::nullopt;
     const SideEngineMode fo_mode = options_.fo_sup_mode();
     const bool fo_cores_ok = !options_.produce_unsat_cores() || fo_supports_unsat_cores();
     if (!(fo_mode != SideEngineMode::OFF &&
@@ -937,32 +860,26 @@ std::optional<LBool> HelixSolver::try_check_sat_fo(
           options_.effective_proof_mode() == ProofMode::NONE)) {
         return std::nullopt;
     }
-    if (!fo_solver_) {
-        fo_solver_ = std::make_unique<fo::FoSolver>();
-    }
-    configure_side_engine_proof_trace(*fo_solver_, tptp_proof_trace_);
     const bool allow_fo_sat =
         tptp_allow_fo_sat_ &&
         !options_.produce_models() &&
         !options_.model_check_mode() &&
         !options_.produce_assignments();
-    configure_fo_allow_sat(fo_solver_->config(), allow_fo_sat);
-    LBool fo_res = fo_solver_->solve(theory_, assertions_, options_.fo_sine(), &timeout_);
-    if (fo_res == LBool::UNSAT) {
+    FoSolveResult fres = hooks.fo_solve(
+        fo_solver_, theory_, assertions_, options_.fo_sine(), &timeout_,
+        tptp_proof_trace_, allow_fo_sat, options_.produce_unsat_cores());
+    if (fres.status == LBool::UNSAT) {
         last_result_ = LBool::UNSAT;
         backend_.set_proof(ActiveProofBackend::FoTstp);
         reason_unknown_ = ReasonUnknown::NONE;
-        if (options_.produce_unsat_cores()) {
-            std::vector<uint32_t> used_idx;
-            if (extract_side_engine_used_indices(*fo_solver_, used_idx)) {
-                backend_.set_side_engine_unsat_core(
-                    ActiveUnsatCoreBackend::Fo,
-                    collect_unsat_core_names_from_indices(used_idx));
-            }
+        if (options_.produce_unsat_cores() && fres.has_used_indices) {
+            backend_.set_side_engine_unsat_core(
+                ActiveUnsatCoreBackend::Fo,
+                collect_unsat_core_names_from_indices(fres.used_assertion_indices));
         }
         return LBool::UNSAT;
     }
-    if (fo_res == LBool::SAT && allow_fo_sat) {
+    if (fres.status == LBool::SAT && allow_fo_sat) {
         last_result_ = LBool::SAT;
         reason_unknown_ = ReasonUnknown::NONE;
         model_valid_ = false;
@@ -987,8 +904,10 @@ std::optional<LBool> HelixSolver::try_check_sat_ef(
     SygusInstSetting sygus_inst_setting,
     bool& activate_sygus_inst) {
     // Tier 2 fast path: Exists-Forall CEGAR solver with MBP generalization (non-proof/non-core/level-0).
-    if (!(!bypass_quant_pre_engines && options_.ef_solver() != "off" && ef_solver_ &&
-          ef::EfSolver::can_handle(theory_) &&
+    const auto& hooks = side_engine_hooks();
+    if (!(!bypass_quant_pre_engines && options_.ef_solver() != "off" &&
+          hooks.ef_can_handle && hooks.ef_solve &&
+          hooks.ef_can_handle(theory_) &&
           !has_user_propagator() &&
           stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
           !options_.produce_proofs() && !options_.proof_check_mode() &&
@@ -997,36 +916,37 @@ std::optional<LBool> HelixSolver::try_check_sat_ef(
           options_.effective_proof_mode() == ProofMode::NONE)) {
         return std::nullopt;
     }
-    ef::EfResult efr;
+    SideSolveStatus efr;
     {
         auto st = stats_.scope_state(sid_.st_ef);
         auto tm = stats_.scope_timer(sid_.time_ef);
-        efr = ef_solver_->solve(assertions_, options_.ef_gen_mode());
+        efr = hooks.ef_solve(ef_solver_, theory_, options_.logger(), &timeout_,
+                             assertions_, options_.ef_gen_mode());
     }
-    if (efr == ef::EfResult::UNSAT) {
+    if (efr == SideSolveStatus::UNSAT) {
         last_result_ = LBool::UNSAT;
         return LBool::UNSAT;
     }
-    if (efr == ef::EfResult::SAT) {
+    if (efr == SideSolveStatus::SAT) {
         last_result_ = LBool::SAT;
         backend_.set_model(ActiveModelBackend::Ef);
         model_valid_ = true;
         verify_active_model(has_assumptions, assumptions);
         return LBool::SAT;
     }
-    if (efr == ef::EfResult::UNKNOWN && options_.ef_solver() == "on") {
+    if (efr == SideSolveStatus::UNKNOWN && options_.ef_solver() == "on") {
         last_result_ = LBool::UNKNOWN;
         reason_unknown_ = timeout_.is_cancelled() ? ReasonUnknown::CANCELLED
                           : (timeout_.is_termination_requested() ? ReasonUnknown::TIMEOUT
                                                                  : ReasonUnknown::INCOMPLETE);
         return LBool::UNKNOWN;
     }
-    if (efr == ef::EfResult::UNKNOWN && !timeout_.is_termination_requested() &&
+    if (efr == SideSolveStatus::UNKNOWN && !timeout_.is_termination_requested() &&
         (sygus_inst_setting == SygusInstSetting::AUTO ||
          sygus_inst_setting == SygusInstSetting::ON)) {
         activate_sygus_inst = true;
     }
-    ef_solver_->reset();
+    if (hooks.ef_reset && ef_solver_) hooks.ef_reset(ef_solver_);
     return std::nullopt;
 }
 
@@ -1035,8 +955,10 @@ std::optional<LBool> HelixSolver::try_check_sat_qsat(
     std::span<Term* const> assumptions,
     bool bypass_quant_pre_engines) {
     // Tier 2B: Game-theoretic arbitrary-alternation QSAT solver powered by multi-theory MBP!
-    if (!(!bypass_quant_pre_engines && options_.qsat_solver() != "off" && qsat_solver_ &&
-          ef::QsatSolver::can_handle(theory_) &&
+    const auto& hooks = side_engine_hooks();
+    if (!(!bypass_quant_pre_engines && options_.qsat_solver() != "off" &&
+          hooks.qsat_can_handle && hooks.qsat_solve &&
+          hooks.qsat_can_handle(theory_) &&
           !has_user_propagator() &&
           stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
           !options_.produce_proofs() && !options_.proof_check_mode() &&
@@ -1045,31 +967,32 @@ std::optional<LBool> HelixSolver::try_check_sat_qsat(
           options_.effective_proof_mode() == ProofMode::NONE)) {
         return std::nullopt;
     }
-    ef::QsatResult qr;
+    SideSolveStatus qr;
     {
         auto st = stats_.scope_state(sid_.st_ef);
         auto tm = stats_.scope_timer(sid_.time_ef);
         const uint32_t qsat_iters = (options_.qsat_solver() == "on") ? 256u : 64u;
-        qr = qsat_solver_->solve(assertions_, qsat_iters, options_.sat_solver());
+        qr = hooks.qsat_solve(qsat_solver_, theory_, options_.logger(), &timeout_,
+                              assertions_, qsat_iters, options_.sat_solver());
     }
-    if (qr == ef::QsatResult::UNSAT) {
+    if (qr == SideSolveStatus::UNSAT) {
         last_result_ = LBool::UNSAT;
         return LBool::UNSAT;
     }
-    if (qr == ef::QsatResult::SAT) {
+    if (qr == SideSolveStatus::SAT) {
         last_result_ = LBool::SAT;
         backend_.set_model(ActiveModelBackend::Qsat);
         model_valid_ = true;
         return LBool::SAT;
     }
-    if (qr == ef::QsatResult::UNKNOWN && options_.qsat_solver() == "on") {
+    if (qr == SideSolveStatus::UNKNOWN && options_.qsat_solver() == "on") {
         last_result_ = LBool::UNKNOWN;
         reason_unknown_ = timeout_.is_cancelled() ? ReasonUnknown::CANCELLED
                           : (timeout_.is_termination_requested() ? ReasonUnknown::TIMEOUT
                                                                  : ReasonUnknown::INCOMPLETE);
         return LBool::UNKNOWN;
     }
-    qsat_solver_->reset();
+    if (hooks.qsat_reset && qsat_solver_) hooks.qsat_reset(qsat_solver_);
     return std::nullopt;
 }
 
@@ -1086,28 +1009,15 @@ bool HelixSolver::try_sygus_inference(std::span<Term* const> all_assertions, int
     if (all_assertions.empty()) return false;
     if (timeout_.is_termination_requested()) return false;
 
-    sygus::SygusInferenceOptions iopts;
-    iopts.mode = options_.sygus_inference();
-    iopts.timeout_ms = budget_ms;
-    iopts.rewrite_level = map_sygus_rewriter_mode(options_.sygus_rewriter());
-    iopts.sat_solver = options_.sat_solver();
-    iopts.timeout = &timeout_;
-
-    sygus::SygusInferenceSolver inf_solver(theory_, std::move(iopts));
-    if (!inf_solver.is_applicable(all_assertions)) {
-        return false;
-    }
-
-    sygus::SygusInferenceResult res = inf_solver.infer(all_assertions, rec_fun_axioms_);
-    if (res.status != LBool::SAT || res.functions.size() != res.solutions.size()) {
-        return false;
-    }
+    const auto& hooks = side_engine_hooks();
+    if (!hooks.sygus_inf_try) return false;
 
     std::vector<SygusInfModelEntry> entries;
-    entries.reserve(res.functions.size());
-    for (size_t i = 0; i < res.functions.size(); ++i) {
-        entries.push_back(SygusInfModelEntry{res.functions[i], std::move(res.solutions[i])});
+    if (!hooks.sygus_inf_try(theory_, options_, &timeout_, all_assertions, rec_fun_axioms_,
+                             budget_ms, entries)) {
+        return false;
     }
+
     backend_.set_sygus_inf_model(std::move(entries));
     last_result_ = LBool::SAT;
     model_valid_ = true;
@@ -1159,15 +1069,13 @@ bool HelixSolver::try_check_sat_sygus_inf_fallback(
     return try_sygus_inference(sygus_inf_assertions, fb_budget_ms);
 }
 
-sygus::SygusSolver& HelixSolver::ensure_sygus_solver() {
+void HelixSolver::ensure_sygus_solver_slot() {
     ensure_logic();
-    if (!sygus_solver_) {
-        sygus_solver_ = std::make_unique<sygus::SygusSolver>(theory_, options_, &timeout_);
-        if (stack_level_ > 0) {
-            sygus_solver_->push(stack_level_);
-        }
+    const auto& hooks = side_engine_hooks();
+    if (!hooks.sygus_ensure) {
+        throw UnsupportedOperationException("SyGuS engine is not registered");
     }
-    return *sygus_solver_;
+    hooks.sygus_ensure(sygus_solver_, theory_, options_, &timeout_, stack_level_);
 }
 
 void HelixSolver::synth_fun(std::string_view name,
@@ -1176,57 +1084,65 @@ void HelixSolver::synth_fun(std::string_view name,
                             const sygus::SygusGrammar* grammar) {
     // SygusSolver::synth_fun declares `fn` directly on `theory_`, bypassing `strict_logic_check_`
     // UF restrictions so non-UF SyGuS logics (LIA, BV, SLIA, QF_LIA, QF_BV, ...) work seamlessly.
-    ensure_sygus_solver().synth_fun(name, params, ret_sort, grammar);
+    ensure_sygus_solver_slot();
+    side_engine_hooks().sygus_synth_fun(sygus_solver_, name, params, ret_sort, grammar);
 }
 
 void HelixSolver::synth_inv(std::string_view name,
                             std::span<TermVariable* const> params,
                             const sygus::SygusGrammar* grammar) {
-    ensure_sygus_solver().synth_inv(name, params, grammar);
+    ensure_sygus_solver_slot();
+    side_engine_hooks().sygus_synth_inv(sygus_solver_, name, params, grammar);
 }
 
 void HelixSolver::declare_sygus_var(TermVariable* var) {
-    ensure_sygus_solver().declare_sygus_var(var);
+    ensure_sygus_solver_slot();
+    side_engine_hooks().sygus_declare_var(sygus_solver_, var);
 }
 
 void HelixSolver::add_sygus_constraint(Term* constraint) {
     if (constraint && theory_.has_defined_funs()) {
         constraint = expand_definitions(theory_, constraint);
     }
-    ensure_sygus_solver().add_constraint(constraint);
+    ensure_sygus_solver_slot();
+    side_engine_hooks().sygus_add_constraint(sygus_solver_, constraint);
 }
 
 void HelixSolver::add_sygus_assume(Term* assumption) {
     if (assumption && theory_.has_defined_funs()) {
         assumption = expand_definitions(theory_, assumption);
     }
-    ensure_sygus_solver().add_assume(assumption);
+    ensure_sygus_solver_slot();
+    side_engine_hooks().sygus_add_assume(sygus_solver_, assumption);
 }
 
 void HelixSolver::add_inv_constraint(FunctionSymbol* inv_fn,
                                      FunctionSymbol* pre_fn,
                                      FunctionSymbol* trans_fn,
                                      FunctionSymbol* post_fn) {
-    ensure_sygus_solver().add_inv_constraint(inv_fn, pre_fn, trans_fn, post_fn);
+    ensure_sygus_solver_slot();
+    side_engine_hooks().sygus_add_inv_constraint(sygus_solver_, inv_fn, pre_fn, trans_fn, post_fn);
 }
 
 void HelixSolver::set_sygus_feature(std::string_view feature, bool enabled) {
-    if (!ensure_sygus_solver().set_feature(feature, enabled)) {
+    ensure_sygus_solver_slot();
+    if (!side_engine_hooks().sygus_set_feature(sygus_solver_, feature, enabled)) {
         throw UnsupportedOperationException("Unsupported SyGuS feature: " + std::string(feature));
     }
 }
 
 SynthResult HelixSolver::check_synth() {
-    auto& sy = ensure_sygus_solver();
+    ensure_sygus_solver_slot();
     reason_unknown_ = ReasonUnknown::NONE;
     timeout_.reset_cancel();
     timeout_.set_timeout_ms(options_.timeout_ms());
-    sy.set_timeout_handler(&timeout_);
 
+    std::vector<Term*> all_axioms;
+    std::span<Term* const> axiom_span;
     if (rec_fun_axioms_.size() == rec_fun_defs_.size()) {
-        sy.set_rec_fun_axioms(rec_fun_axioms_);
+        axiom_span = rec_fun_axioms_;
     } else {
-        std::vector<Term*> all_axioms = rec_fun_axioms_;
+        all_axioms = rec_fun_axioms_;
         for (size_t i = rec_fun_axioms_.size(); i < rec_fun_defs_.size(); ++i) {
             const auto& d = rec_fun_defs_[i];
             std::vector<Term*> args(d.params.begin(), d.params.end());
@@ -1234,10 +1150,11 @@ SynthResult HelixSolver::check_synth() {
             Term* eq = theory_.mk_eq(lhs, d.body);
             all_axioms.push_back(d.params.empty() ? eq : static_cast<Term*>(theory_.forall(d.params, eq)));
         }
-        sy.set_rec_fun_axioms(all_axioms);
+        axiom_span = all_axioms;
     }
 
-    SynthResult res = sy.check_synth();
+    SynthResult res = side_engine_hooks().sygus_check_synth(
+        sygus_solver_, &timeout_, axiom_span, /*next=*/false);
     if (res.status == SynthStatus::UNKNOWN) {
         reason_unknown_ = unknown_reason_from_timeout();
         if (reason_unknown_ == ReasonUnknown::NONE) {
@@ -1248,16 +1165,17 @@ SynthResult HelixSolver::check_synth() {
 }
 
 SynthResult HelixSolver::check_synth_next() {
-    auto& sy = ensure_sygus_solver();
+    ensure_sygus_solver_slot();
     reason_unknown_ = ReasonUnknown::NONE;
     timeout_.reset_cancel();
     timeout_.set_timeout_ms(options_.timeout_ms());
-    sy.set_timeout_handler(&timeout_);
 
+    std::vector<Term*> all_axioms;
+    std::span<Term* const> axiom_span;
     if (rec_fun_axioms_.size() == rec_fun_defs_.size()) {
-        sy.set_rec_fun_axioms(rec_fun_axioms_);
+        axiom_span = rec_fun_axioms_;
     } else {
-        std::vector<Term*> all_axioms = rec_fun_axioms_;
+        all_axioms = rec_fun_axioms_;
         for (size_t i = rec_fun_axioms_.size(); i < rec_fun_defs_.size(); ++i) {
             const auto& d = rec_fun_defs_[i];
             std::vector<Term*> args(d.params.begin(), d.params.end());
@@ -1265,10 +1183,11 @@ SynthResult HelixSolver::check_synth_next() {
             Term* eq = theory_.mk_eq(lhs, d.body);
             all_axioms.push_back(d.params.empty() ? eq : static_cast<Term*>(theory_.forall(d.params, eq)));
         }
-        sy.set_rec_fun_axioms(all_axioms);
+        axiom_span = all_axioms;
     }
 
-    SynthResult res = sy.check_synth_next();
+    SynthResult res = side_engine_hooks().sygus_check_synth(
+        sygus_solver_, &timeout_, axiom_span, /*next=*/true);
     if (res.status == SynthStatus::UNKNOWN) {
         reason_unknown_ = unknown_reason_from_timeout();
         if (reason_unknown_ == ReasonUnknown::NONE) {
@@ -1282,27 +1201,18 @@ AbductResult HelixSolver::get_abduct(std::string_view name,
                                      Term* goal,
                                      const sygus::SygusGrammar* grammar) {
     ensure_logic();
+    const auto& hooks = side_engine_hooks();
+    if (!hooks.abduct_get) {
+        throw UnsupportedOperationException("SyGuS abduction engine is not registered");
+    }
     reason_unknown_ = ReasonUnknown::NONE;
     timeout_.reset_cancel();
     timeout_.set_timeout_ms(options_.timeout_ms());
 
-    sygus::SygusAbductOptions aopts;
-    aopts.filter_mode = (sygus_filter_sol_explicit_ ||
-                         options_.sygus_filter_sol() != SygusFilterSolMode::NONE)
-                            ? options_.sygus_filter_sol()
-                            : SygusFilterSolMode::STRONG;
-    aopts.use_disj = sygus_grammar_use_disj_explicit_ ? options_.sygus_grammar_use_disj() : false;
-    aopts.check_abducts = options_.check_abducts();
-    aopts.add_const_grammar = options_.sygus_add_const_grammar();
-    aopts.min_grammar = options_.sygus_min_grammar();
-    aopts.rewriter_level = map_sygus_rewriter_mode(options_.sygus_rewriter());
-    aopts.max_size = options_.sygus_max_size() > 0
-                         ? static_cast<uint32_t>(options_.sygus_max_size())
-                         : 0u;
-    aopts.timeout = &timeout_;
-
-    abduct_solver_ = std::make_unique<sygus::SygusAbductSolver>(theory_, std::move(aopts));
-    AbductResult res = abduct_solver_->get_abduct(name, assertions_, goal, grammar);
+    AbductResult res = hooks.abduct_get(
+        abduct_solver_, theory_, options_,
+        sygus_filter_sol_explicit_, sygus_grammar_use_disj_explicit_,
+        &timeout_, name, assertions_, goal, grammar);
     if (res.status == LBool::UNKNOWN) {
         reason_unknown_ = unknown_reason_from_timeout();
         if (reason_unknown_ == ReasonUnknown::NONE) {
@@ -1314,14 +1224,15 @@ AbductResult HelixSolver::get_abduct(std::string_view name,
 
 AbductResult HelixSolver::get_abduct_next() {
     ensure_logic();
-    if (!abduct_solver_) {
+    const auto& hooks = side_engine_hooks();
+    if (!abduct_solver_ || !hooks.abduct_get_next) {
         return AbductResult{LBool::UNSAT, "", nullptr};
     }
     reason_unknown_ = ReasonUnknown::NONE;
     timeout_.reset_cancel();
     timeout_.set_timeout_ms(options_.timeout_ms());
 
-    AbductResult res = abduct_solver_->get_abduct_next();
+    AbductResult res = hooks.abduct_get_next(abduct_solver_);
     if (res.status == LBool::UNKNOWN) {
         reason_unknown_ = unknown_reason_from_timeout();
         if (reason_unknown_ == ReasonUnknown::NONE) {
@@ -1334,37 +1245,31 @@ AbductResult HelixSolver::get_abduct_next() {
 Term* HelixSolver::find_synth(std::string_view target,
                               const sygus::SygusGrammar* grammar) {
     ensure_logic();
-    sygus::FindSynthTarget ft = sygus::FindSynthTarget::ENUM;
-    if (!sygus::parse_find_synth_target(target, ft)) {
+    const auto& hooks = side_engine_hooks();
+    if (!hooks.find_synth_run) {
+        throw UnsupportedOperationException("FindSynth engine is not registered");
+    }
+    if (hooks.find_synth_valid_target && !hooks.find_synth_valid_target(target)) {
         throw SMTLIBException("Invalid find-synth target: " + std::string(target));
     }
     reason_unknown_ = ReasonUnknown::NONE;
     timeout_.reset_cancel();
     timeout_.set_timeout_ms(options_.timeout_ms());
 
-    sygus::FindSynthOptions fopts;
-    if (options_.random_seed() != 0) {
-        fopts.seed = static_cast<uint64_t>(options_.random_seed());
-    }
-    fopts.max_size = options_.sygus_max_size() > 0
-                         ? static_cast<uint32_t>(options_.sygus_max_size())
-                         : 0u;
-    fopts.rewriter_level = map_sygus_rewriter_mode(options_.sygus_rewriter());
-    fopts.timeout = &timeout_;
-
-    find_synth_solver_ = std::make_unique<sygus::FindSynthSolver>(theory_, std::move(fopts));
-    return find_synth_solver_->find_synth(ft, grammar, assertions_);
+    return hooks.find_synth_run(
+        find_synth_solver_, theory_, options_, &timeout_, target, grammar, assertions_);
 }
 
 Term* HelixSolver::find_synth_next() {
     ensure_logic();
-    if (!find_synth_solver_) {
+    const auto& hooks = side_engine_hooks();
+    if (!find_synth_solver_ || !hooks.find_synth_next) {
         return nullptr;
     }
     reason_unknown_ = ReasonUnknown::NONE;
     timeout_.reset_cancel();
     timeout_.set_timeout_ms(options_.timeout_ms());
-    return find_synth_solver_->find_synth_next();
+    return hooks.find_synth_next(find_synth_solver_);
 }
 
 } // namespace helix

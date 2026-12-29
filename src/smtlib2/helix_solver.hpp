@@ -12,8 +12,6 @@
 #include "theory/cclosure/cclosure.hpp"
 #include "theory/cclosure/datatype_theory.hpp"
 #include "theory/difflogic/diff_logic_theory.hpp"
-#include "exists_forall/ef_solver.hpp"
-#include "exists_forall/qsat_solver.hpp"
 #include "theory/user_propagator.hpp"
 #include "theory/linar/linar_solve.hpp"
 #include "theory/nl/nia_bv_approx.hpp"
@@ -22,6 +20,7 @@
 #ifdef HELIX_HAS_LIBPOLY
 #include "mcsat/helix_mcsat_bridge.hpp"
 #endif
+#include "smtlib2/side_engine_hooks.hpp"
 #include "smtlib2/solver_backend_state.hpp"
 #include "util/statistics.hpp"
 #include "util/timeout.hpp"
@@ -36,6 +35,10 @@
 
 namespace helix {
 
+namespace ef {
+class EfSolver;
+class QsatSolver;
+} // namespace ef
 namespace opt { class OptContext; }
 namespace chc { class ChcSolver; }
 namespace sygus {
@@ -108,10 +111,10 @@ public:
     unsigned minimize(Term* term) override;
     std::string get_objectives() const override;
     bool has_objectives() const noexcept override;
-    opt::OptContext* opt_context() const noexcept { return opt_ctx_.get(); }
+    opt::OptContext* opt_context() const noexcept { return opt_ctx_.as<opt::OptContext>(); }
     void ensure_opt_ctx();
-    chc::ChcSolver* chc_solver() const noexcept { return chc_solver_.get(); }
-    sygus::SygusSolver* sygus_solver() const noexcept { return sygus_solver_.get(); }
+    chc::ChcSolver* chc_solver() const noexcept { return chc_solver_.as<chc::ChcSolver>(); }
+    sygus::SygusSolver* sygus_solver() const noexcept { return sygus_solver_.as<sygus::SygusSolver>(); }
     // Initial-value (phase) hint for the next check-sat calls: `var` is Bool-sorted (preferred
     // polarity) or a theory term (preferred equality atom `var = value`). Hints are search guidance
     // only and never change satisfiability.
@@ -224,7 +227,7 @@ public:
     static bool fo_supports_unsat_cores() noexcept;
     static bool induct_supports_unsat_cores() noexcept;
     const fmb::FmbSolver* active_fmb_solver() const noexcept {
-        return backend_.is_model(ActiveModelBackend::Fmb) ? fmb_solver_.get() : nullptr;
+        return backend_.is_model(ActiveModelBackend::Fmb) ? fmb_solver_.as<fmb::FmbSolver>() : nullptr;
     }
     void set_tptp_proof_trace(bool enable) noexcept { tptp_proof_trace_ = enable; }
     bool tptp_proof_trace() const noexcept { return tptp_proof_trace_; }
@@ -358,7 +361,7 @@ private:
                              std::string& out_error);
     LBool check_sat_internal(bool has_assumptions, std::span<Term* const> assumptions);
     Term* simplify_term_rec(Term* t);
-    sygus::SygusSolver& ensure_sygus_solver();
+    void ensure_sygus_solver_slot();
     void invalidate_abduct_and_find_synth() noexcept;
     std::vector<std::string> collect_unsat_core_names_from_indices(
         std::span<const uint32_t> indices) const;
@@ -387,20 +390,20 @@ private:
     std::unique_ptr<bv::BvTheory> bv_theory_;
     std::unique_ptr<bv::BvQuantSolver> bv_quant_;
     std::unique_ptr<dl::DiffLogicSolver> dl_solver_;
-    std::unique_ptr<ef::EfSolver> ef_solver_;
-    std::unique_ptr<ef::QsatSolver> qsat_solver_;
+    ErasedEngineSlot ef_solver_;
+    ErasedEngineSlot qsat_solver_;
     std::unique_ptr<nia::NiaBvApproxSolver> nia_bv_solver_;
 #ifdef HELIX_HAS_LIBPOLY
     std::unique_ptr<mcsat::HelixMcsatBridge> mcsat_bridge_;
 #endif
-    std::unique_ptr<opt::OptContext> opt_ctx_;
-    std::unique_ptr<chc::ChcSolver> chc_solver_;
-    std::unique_ptr<sygus::SygusSolver> sygus_solver_;
-    std::unique_ptr<sygus::SygusAbductSolver> abduct_solver_;
-    std::unique_ptr<sygus::FindSynthSolver> find_synth_solver_;
-    std::unique_ptr<induct::InductSolver> induct_solver_;
-    std::unique_ptr<fmb::FmbSolver> fmb_solver_;
-    std::unique_ptr<fo::FoSolver> fo_solver_;
+    ErasedEngineSlot opt_ctx_;
+    ErasedEngineSlot chc_solver_;
+    ErasedEngineSlot sygus_solver_;
+    ErasedEngineSlot abduct_solver_;
+    ErasedEngineSlot find_synth_solver_;
+    ErasedEngineSlot induct_solver_;
+    ErasedEngineSlot fmb_solver_;
+    ErasedEngineSlot fo_solver_;
     std::unique_ptr<ModelBuilder> model_;
     std::unique_ptr<HelixSolver> timeout_core_model_solver_;
     OnClauseCallback on_clause_cb_;

@@ -1,13 +1,10 @@
 #include "smtlib2/helix_solver.hpp"
-#include "fo/fo_solver.hpp"
-#include "induct/induct_solver.hpp"
 #include "interpolate/aux_function_remover.hpp"
 #include "interpolate/interpolator.hpp"
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "model/model_diagnostics.hpp"
-#include "opt/opt_context.hpp"
 #include "proof/alethe_proof.hpp"
 #include "proof/proof_engine.hpp"
 #include "sat/lrat_proof.hpp"
@@ -15,39 +12,19 @@
 #include "theory/fp/fp_rewriter.hpp"
 #include "theory/strings/string_rewriter.hpp"
 
-#include <concepts>
 #include <sstream>
 
 namespace helix {
 
-namespace {
-
-template <typename SolverT>
-std::string format_side_engine_tstp_proof(const SolverT& s, std::string_view problem_name) {
-    if constexpr (requires(const SolverT& x, std::string_view name) {
-                      { x.has_proof_trace() } -> std::convertible_to<bool>;
-                      { x.format_tstp_proof(name) } -> std::convertible_to<std::string>;
-                  }) {
-        if (s.has_proof_trace()) {
-            return s.format_tstp_proof(problem_name);
-        }
-        return {};
-    } else {
-        (void)s;
-        (void)problem_name;
-        return {};
-    }
-}
-
-} // namespace
-
 std::string HelixSolver::last_side_engine_tstp_proof(std::string_view problem_name) const {
     if (last_result_ != LBool::UNSAT) return {};
-    if (backend_.is_proof(ActiveProofBackend::FoTstp) && fo_solver_) {
-        return format_side_engine_tstp_proof(*fo_solver_, problem_name);
+    const auto& hooks = side_engine_hooks();
+    if (backend_.is_proof(ActiveProofBackend::FoTstp) && fo_solver_ && hooks.fo_format_tstp_proof) {
+        return hooks.fo_format_tstp_proof(fo_solver_, problem_name);
     }
-    if (backend_.is_proof(ActiveProofBackend::InductTstp) && induct_solver_) {
-        return format_side_engine_tstp_proof(*induct_solver_, problem_name);
+    if (backend_.is_proof(ActiveProofBackend::InductTstp) && induct_solver_ &&
+        hooks.induct_format_tstp_proof) {
+        return hooks.induct_format_tstp_proof(induct_solver_, problem_name);
     }
     return {};
 }
@@ -321,7 +298,8 @@ std::vector<Term*> HelixSolver::get_unsat_core() {
     if (last_result_ != LBool::UNSAT) {
         throw SMTLIBException("No unsat core available (formula is not unsat)");
     }
-    if (backend_.is_unsat_core(ActiveUnsatCoreBackend::Opt) && opt_ctx_) {
+    const auto& hooks = side_engine_hooks();
+    if (backend_.is_unsat_core(ActiveUnsatCoreBackend::Opt) && opt_ctx_ && hooks.opt_get_unsat_core) {
         std::unordered_set<Term*, TermPtrHash, TermPtrEq> tracked_labels;
         tracked_labels.reserve(named_assertions_.size() * 2 + 1);
         for (const auto& [lbl, _] : named_assertions_) {
@@ -329,7 +307,7 @@ std::vector<Term*> HelixSolver::get_unsat_core() {
                 theory_.get_or_create_instantiated_fun(lbl, {}, {}, theory_.bool_sort(), 0)));
         }
         std::vector<Term*> core;
-        for (Term* c : opt_ctx_->get_unsat_core()) {
+        for (Term* c : hooks.opt_get_unsat_core(opt_ctx_)) {
             if (tracked_labels.count(c)) core.push_back(c);
         }
         return core;
@@ -495,12 +473,13 @@ std::vector<Term*> HelixSolver::get_unsat_assumptions() {
             else res.push_back(l.get_smt_formula(theory_));
         }
     };
+    const auto& hooks = side_engine_hooks();
     switch (backend_.unsat_assump) {
         case ActiveUnsatAssumpBackend::Opt:
-            if (opt_ctx_) {
+            if (opt_ctx_ && hooks.opt_get_unsat_core) {
                 std::unordered_set<Term*, TermPtrHash, TermPtrEq> assump_set(
                     last_assumptions_.begin(), last_assumptions_.end());
-                for (Term* c : opt_ctx_->get_unsat_core()) {
+                for (Term* c : hooks.opt_get_unsat_core(opt_ctx_)) {
                     if (assump_set.count(c)) res.push_back(c);
                 }
             } else {

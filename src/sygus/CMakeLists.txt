@@ -1,10 +1,16 @@
-target_sources(helix_core PRIVATE
+# Stateless SyGuS term/grammar/eval/rewriter/enumerator infrastructure used by
+# theory/quant/sygus_inst.cpp and smtlib2/smtlib2_parser.cpp inside helix_cdcl.
+target_sources(helix_cdcl PRIVATE
     sygus_rewriter.cpp
     sygus_eval.cpp
     sygus_grammar.cpp
     sygus_grammar_cons.cpp
     sygus_grammar_norm.cpp
     sygus_enumerator.cpp
+)
+
+# Full SyGuS / Abduction / FindSynth / SyGuS-Inference solver library.
+target_sources(helix_sygus PRIVATE
     sygus_smart_enum.cpp
     sygus_sampler.cpp
     find_synth.cpp

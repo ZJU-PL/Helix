@@ -1,16 +1,8 @@
 #include "smtlib2/helix_solver.hpp"
-#include "chc/chc_solver.hpp"
 #include "convert/core_preproc.hpp"
-#include "fmb/fmb_solver.hpp"
-#include "fo/fo_solver.hpp"
-#include "induct/induct_solver.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
-#include "opt/opt_context.hpp"
 #include "sat/sat_solver_factory.hpp"
-#include "sygus/find_synth.hpp"
-#include "sygus/sygus_abduct.hpp"
-#include "sygus/sygus_solver.hpp"
 #include "theory/fp/fp_rewriter.hpp"
 
 #include <sstream>
@@ -153,8 +145,8 @@ void HelixSolver::init_engine() {
     bv_theory_ = std::make_unique<bv::BvTheory>(theory_, options_.logger(), &timeout_);
     bv_quant_ = std::make_unique<bv::BvQuantSolver>(theory_, options_.logger(), &timeout_);
     dl_solver_ = std::make_unique<dl::DiffLogicSolver>(theory_, options_.logger(), &timeout_);
-    ef_solver_ = std::make_unique<ef::EfSolver>(theory_, options_.logger(), &timeout_);
-    qsat_solver_ = std::make_unique<ef::QsatSolver>(theory_, options_.logger(), &timeout_);
+    ef_solver_.reset();
+    qsat_solver_.reset();
     nia_bv_solver_ = std::make_unique<nia::NiaBvApproxSolver>(theory_, options_.logger(), &timeout_);
 #ifdef HELIX_HAS_LIBPOLY
     mcsat_bridge_ = std::make_unique<mcsat::HelixMcsatBridge>(theory_, options_.logger(), &timeout_);
@@ -645,7 +637,10 @@ void HelixSolver::define_fun(std::string_view fun, std::span<TermVariable* const
         }
         theory_.validate_sort_for_logic(result_sort, "define-fun " + std::string(fun));
         // Allow SyGuS helper define-funs to reference synthesized functions in non-UF logics.
-        if (!(sygus_solver_ && sygus_solver_->has_synth_funs())) {
+        const auto& hooks = side_engine_hooks();
+        const bool in_sygus = sygus_solver_ && hooks.sygus_has_synth_funs &&
+                              hooks.sygus_has_synth_funs(sygus_solver_);
+        if (!in_sygus) {
             theory_.validate_term_for_logic(definition);
         }
     }
@@ -655,7 +650,9 @@ void HelixSolver::define_fun(std::string_view fun, std::span<TermVariable* const
 void HelixSolver::define_fun_rec(FunctionSymbol* fn, std::span<TermVariable* const> params, Term* body) {
     ensure_logic();
     if (!fn || !body) throw SMTLIBException("Invalid define-fun-rec definition");
-    const bool in_sygus = sygus_solver_ && sygus_solver_->has_synth_funs();
+    const auto& hooks = side_engine_hooks();
+    const bool in_sygus = sygus_solver_ && hooks.sygus_has_synth_funs &&
+                          hooks.sygus_has_synth_funs(sygus_solver_);
     if (options_.strict_logic_check() && !in_sygus) {
         theory_.validate_term_for_logic(body);
     }
@@ -734,8 +731,9 @@ void HelixSolver::push(uint32_t levels) {
 #ifdef HELIX_HAS_LIBPOLY
         if (mcsat_bridge_) mcsat_bridge_->push();
 #endif
-        if (opt_ctx_) opt_ctx_->push();
-        if (sygus_solver_) sygus_solver_->push(1);
+        const auto& hooks = side_engine_hooks();
+        if (opt_ctx_ && hooks.opt_push) hooks.opt_push(opt_ctx_);
+        if (sygus_solver_ && hooks.sygus_push) hooks.sygus_push(sygus_solver_, 1);
         assertion_marks_.push_back(assertions_.size());
         named_assertion_marks_.push_back(named_assertions_.size());
         named_term_marks_.push_back(named_term_order_.size());
@@ -767,8 +765,9 @@ void HelixSolver::pop(uint32_t levels) {
 #ifdef HELIX_HAS_LIBPOLY
         if (mcsat_bridge_) mcsat_bridge_->pop_to(stack_level_);
 #endif
-        if (opt_ctx_) opt_ctx_->pop(1);
-        if (sygus_solver_) sygus_solver_->pop(1);
+        const auto& hooks = side_engine_hooks();
+        if (opt_ctx_ && hooks.opt_pop) hooks.opt_pop(opt_ctx_, 1);
+        if (sygus_solver_ && hooks.sygus_pop) hooks.sygus_pop(sygus_solver_, 1);
         assertions_.resize(assertion_marks_.back());
         assertion_names_.resize(assertion_marks_.back());
         assertion_marks_.pop_back();
@@ -837,12 +836,15 @@ LBool HelixSolver::assert_term(Term* term) {
         named_assertions_.emplace_back(label, term);
     }
     if (opt_ctx_) {
-        if (options_.produce_unsat_cores() && !label.empty()) {
-            Term* lt = theory_.term(
-                theory_.get_or_create_instantiated_fun(label, {}, {}, theory_.bool_sort(), 0));
-            opt_ctx_->add_hard_tracked(term, lt);
-        } else {
-            opt_ctx_->add_hard(term);
+        const auto& hooks = side_engine_hooks();
+        if (hooks.opt_add_hard) {
+            if (options_.produce_unsat_cores() && !label.empty()) {
+                Term* lt = theory_.term(
+                    theory_.get_or_create_instantiated_fun(label, {}, {}, theory_.bool_sort(), 0));
+                hooks.opt_add_hard(opt_ctx_, term, lt);
+            } else {
+                hooks.opt_add_hard(opt_ctx_, term, nullptr);
+            }
         }
     }
     model_valid_ = false;
@@ -887,15 +889,16 @@ void HelixSolver::set_initial_value(Term* var, Term* value) {
     if (!var->sort()->real_sort()->equals_sort(value->sort()->real_sort())) {
         throw SMTLIBException("initial value sort does not match variable sort");
     }
+    const auto& hooks = side_engine_hooks();
     for (auto& [v, x] : initial_values_) {
         if (v == var) {
             x = value;
-            if (opt_ctx_) opt_ctx_->set_initial_value(var, value);
+            if (opt_ctx_ && hooks.opt_set_initial_value) hooks.opt_set_initial_value(opt_ctx_, var, value);
             return;
         }
     }
     initial_values_.emplace_back(var, value);
-    if (opt_ctx_) opt_ctx_->set_initial_value(var, value);
+    if (opt_ctx_ && hooks.opt_set_initial_value) hooks.opt_set_initial_value(opt_ctx_, var, value);
 }
 
 LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* const> assumptions) {
@@ -1318,7 +1321,10 @@ void HelixSolver::reset_assertions() {
     fmb_solver_.reset();
     fo_solver_.reset();
     backend_.clear_all_active();
-    if (sygus_solver_) sygus_solver_->reset();
+    if (sygus_solver_) {
+        const auto& hooks = side_engine_hooks();
+        if (hooks.sygus_reset) hooks.sygus_reset(sygus_solver_);
+    }
     invalidate_abduct_and_find_synth();
     rec_fun_def_marks_.clear();
     rec_fun_axioms_.clear();

@@ -1,12 +1,12 @@
 #include "induct/induct_oracle.hpp"
 
-#include "fo/fo_solver.hpp"
 #include "induct/induct_term_clone.hpp"
 #include "logic/exceptions.hpp"
 #include "logic/function_symbol.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "option/option_map.hpp"
+#include "smtlib2/side_engine_hooks.hpp"
 #include "util/logger.hpp"
 
 #include <algorithm>
@@ -1123,28 +1123,21 @@ LBool InductOracle::check_unsat(std::span<Term* const> axioms,
         // returns UNKNOWN, run a short standalone FoSolver pass (demodulation + superposition)!
         if (res == LBool::UNKNOWN && axioms.size() <= 48 && !all_cloned.empty() &&
             !is_parent_expired() && parent_remaining_ms() > 150) {
-            int64_t fo_ms = std::min<int64_t>(std::max<int64_t>(40, eff_timeout / 2), 120);
-            if (parent_timeout_ && parent_timeout_->has_timeout()) {
-                fo_ms = std::min<int64_t>(fo_ms, std::max<int64_t>(20, parent_timeout_->remaining_ms() / 2));
-            }
-            TimeoutHandler fo_to;
-            fo_to.set_timeout_ms(fo_ms);
-            fo::FoConfig fcfg;
-            fcfg.max_given_clauses = 4000;
-            fcfg.max_generated_clauses = 30000;
-            // Forward-compatible recursion guard against FoSolver in-processing induction.
-            auto disable_inproc_induct = [](auto& c) {
-                if constexpr (requires { c.enable_inproc_induct = false; }) {
-                    c.enable_inproc_induct = false;
-                } else {
-                    (void)c;
+            if (auto fo_fallback = side_engine_hooks().run_fo_unsat_fallback) {
+                int64_t fo_ms = std::min<int64_t>(std::max<int64_t>(40, eff_timeout / 2), 120);
+                if (parent_timeout_ && parent_timeout_->has_timeout()) {
+                    fo_ms = std::min<int64_t>(fo_ms, std::max<int64_t>(20, parent_timeout_->remaining_ms() / 2));
                 }
-            };
-            disable_inproc_induct(fcfg);
-            fo::FoSolver fo_solver(fcfg);
-            if (fo_solver.solve(worker.theory(), all_cloned, /*enable_sine=*/false, &fo_to) == LBool::UNSAT) {
-                ++stats_.subgoals_unsat;
-                return LBool::UNSAT;
+                TimeoutHandler fo_to;
+                fo_to.set_timeout_ms(fo_ms);
+                if (fo_fallback(worker.theory(), all_cloned, &fo_to,
+                                /*max_given_clauses=*/4000,
+                                /*max_generated_clauses=*/30000,
+                                /*enable_sine=*/false,
+                                /*enable_inproc_induct=*/false) == LBool::UNSAT) {
+                    ++stats_.subgoals_unsat;
+                    return LBool::UNSAT;
+                }
             }
         }
         return res;

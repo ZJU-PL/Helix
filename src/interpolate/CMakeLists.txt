@@ -1,4 +1,4 @@
-target_sources(helix_core PRIVATE
+target_sources(helix_cdcl PRIVATE
     aux_function_remover.cpp
     interpolant_purifier.cpp
     datatype_interpolator.cpp

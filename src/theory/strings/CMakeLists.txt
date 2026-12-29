@@ -1,4 +1,4 @@
-target_sources(helix_core PRIVATE
+target_sources(helix_cdcl PRIVATE
     unicode_string.cpp
     string_rewriter.cpp
     string_reductions.cpp

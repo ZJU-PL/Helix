@@ -1,4 +1,4 @@
-target_sources(helix_core PRIVATE
+target_sources(helix_opt PRIVATE
     opt_value.cpp
     lp_relaxation.cpp
     sat_maxsat.cpp

@@ -1,4 +1,4 @@
-target_sources(helix_core PRIVATE
+target_sources(helix_chc PRIVATE
     chc_clause.cpp
     chc_parser.cpp
     chc_verifier.cpp

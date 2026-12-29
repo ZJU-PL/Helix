@@ -2,6 +2,7 @@
 
 #include "logic/logics.hpp"
 #include "logic/smtlib_constants.hpp"
+#include "smtlib2/side_engine_hooks.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "util/signal_handler.hpp"
 
@@ -300,12 +301,14 @@ PortfolioDriver::PortfolioDriver(HelixSolver& solver,
                                  std::ostream& out,
                                  PortfolioConfig cfg)
     : solver_(solver), options_(options), out_(out), cfg_(cfg) {
+    register_all_side_engines();
     if (cfg_.max_jobs == 0) cfg_.max_jobs = 1;
 }
 
 PortfolioStrategy PortfolioDriver::get_strategy(bool incremental,
                                                 std::string_view logic,
                                                 bool has_strings) {
+    register_all_side_engines();
     PortfolioFeatures f;
     f.has_strings = has_strings;
     f.fo_supports_unsat_cores = HelixSolver::fo_supports_unsat_cores();

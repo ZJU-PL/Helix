@@ -1,14 +1,14 @@
 #include "fo/fo_saturation_internal.hpp"
 
-#include "induct/induct_solver.hpp"
-#include "induct/induct_term_clone.hpp"
 #include "logic/function_symbol.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/sort.hpp"
 #include "logic/term.hpp"
+#include "logic/term_translator.hpp"
 #include "logic/term_utils.hpp"
 #include "option/option_map.hpp"
 #include "smtlib2/helix_solver.hpp"
+#include "smtlib2/side_engine_hooks.hpp"
 
 #include <algorithm>
 #include <array>
@@ -323,6 +323,8 @@ bool SaturationEngine::translate_induct_lemma_to_fo(const Term* lemma,
 bool SaturationEngine::run_inproc_induction(const FoClause& cand) {
     if (!cfg_.enable_inproc_induct || g_in_inproc_induct) return false;
     if (!tctx_ || !tctx_->src_theory || !cand.splits.empty()) return false;
+    auto inproc_induct_hook = side_engine_hooks().run_inproc_induct;
+    if (!inproc_induct_hook) return false;
 
     int64_t budget_ms = 130;
     if (parent_timeout_ && parent_timeout_->has_timeout()) {
@@ -359,14 +361,18 @@ bool SaturationEngine::run_inproc_induction(const FoClause& cand) {
         clone_theory_decls_for_fo(*tctx_->src_theory, ind_hs);
 
         Theory& dst = ind_hs.theory();
-        induct::TermCloner cloner(dst);
+        TermTranslatorOptions topts;
+        topts.expand_defined_funs = false;
+        topts.preserve_annotations = false;
+        topts.preserve_defined_sorts = false;
+        TermTranslator cloner(*tctx_->src_theory, dst, topts);
         std::unordered_map<FoSymId, FunctionSymbol*> sk_funs;
         std::unordered_map<FoTermId, Term*> recon_cache;
 
         auto sort_for_fo = [&](FoSortId sid) -> Sort* {
             if (sid == kBoolSortId || sid == tctx_->bool_proxy_sort) return dst.bool_sort();
             if (sid >= tctx_->sort_to_helix.size() || !tctx_->sort_to_helix[sid]) return nullptr;
-            return cloner.clone_sort(tctx_->sort_to_helix[sid]);
+            return cloner.translate_sort(tctx_->sort_to_helix[sid]);
         };
 
         std::function<Term*(FoTermId)> recon_term = [&](FoTermId t) -> Term* {
@@ -382,7 +388,7 @@ bool SaturationEngine::run_inproc_induction(const FoClause& cand) {
             } else if (sid == tctx_->bool_false_sym) {
                 res = dst.false_term();
             } else if (sid < tctx_->sym_to_helix_const.size() && tctx_->sym_to_helix_const[sid]) {
-                res = cloner.clone_term(tctx_->sym_to_helix_const[sid]);
+                res = cloner.translate_term(tctx_->sym_to_helix_const[sid]);
             } else {
                 std::vector<Term*> cargs;
                 auto fargs = arena_.args(t);
@@ -393,7 +399,7 @@ bool SaturationEngine::run_inproc_induction(const FoClause& cand) {
                     cargs.push_back(ca);
                 }
                 if (sid < tctx_->sym_to_helix_fn.size() && tctx_->sym_to_helix_fn[sid]) {
-                    FunctionSymbol* cfn = cloner.clone_fun(tctx_->sym_to_helix_fn[sid]);
+                    FunctionSymbol* cfn = cloner.translate_fun(tctx_->sym_to_helix_fn[sid]);
                     if (cfn) res = dst.term(cfn, cargs);
                 } else if (si.is_skolem) {
                     FunctionSymbol* sk_fn = nullptr;
@@ -515,7 +521,7 @@ bool SaturationEngine::run_inproc_induction(const FoClause& cand) {
             if (!ua) continue;
             if (is_top_negated_universal_or_exists(ua)) continue;
             const bool is_q = term_contains_quantifier(ua);
-            Term* cloned = cloner.clone_term(ua);
+            Term* cloned = cloner.translate_term(ua);
             if (!cloned || cloned == goal_term) continue;
             const uint32_t orig_ai =
                 (!origin_map_.empty() && i < origin_map_.size())
@@ -542,27 +548,26 @@ bool SaturationEngine::run_inproc_induction(const FoClause& cand) {
         const uint32_t goal_idx = static_cast<uint32_t>(ind_asserts.size());
         ind_asserts.push_back(goal_term);
 
-        induct::InductConfig icfg;
-        icfg.subgoal_timeout_ms = 55;
-        icfg.deep_subgoal_timeout_ms = 55;
-        icfg.max_depth = 1;
-        icfg.max_candidates = 6;
-        icfg.max_subgoal_calls = 32;
-        icfg.enable_quickcheck = true;
-        induct::InductSolver ind_solver(icfg);
+        InprocInductRequest ireq;
+        ireq.subgoal_timeout_ms = 55;
+        ireq.deep_subgoal_timeout_ms = 55;
+        ireq.max_depth = 1;
+        ireq.max_candidates = 6;
+        ireq.max_subgoal_calls = 32;
+        ireq.enable_quickcheck = true;
 
         TimeoutHandler ind_to;
         ind_to.set_timeout_ms(budget_ms);
-        LBool ind_res = ind_solver.solve(ind_hs, ind_asserts, {}, {}, &ind_to);
+        InprocInductResult ind_out = inproc_induct_hook(ind_hs, ind_asserts, ireq, &ind_to);
 
         // Case B: InductSolver proved `Axioms ∧ C => UNSAT`!
-        if (ind_res == LBool::UNSAT) {
+        if (ind_out.status == LBool::UNSAT) {
             ++stats_.inproc_induct_refutations;
-            stats_.inproc_induct_lemmas += ind_solver.proved_lemmas().size();
+            stats_.inproc_induct_lemmas += ind_out.proved_lemmas.size();
 
             std::vector<uint32_t> remapped_ax;
             bool used_goal = false;
-            for (uint32_t u : ind_solver.used_assertion_indices()) {
+            for (uint32_t u : ind_out.used_assertion_indices) {
                 if (u < goal_idx) {
                     remapped_ax.push_back(ind_to_orig[u]);
                 } else if (u == goal_idx) {
@@ -591,10 +596,10 @@ bool SaturationEngine::run_inproc_induction(const FoClause& cand) {
                         "axiom", {}, "$true", oi));
                 }
                 std::vector<uint32_t> ref_parents = ax_pids;
-                if (!ind_solver.proved_lemmas().empty()) {
+                if (!ind_out.proved_lemmas.empty()) {
                     std::vector<FoLit> llits;
                     uint32_t lpid = kNoProofStep;
-                    if (translate_induct_lemma_to_fo(ind_solver.proved_lemmas().back(), llits)) {
+                    if (translate_induct_lemma_to_fo(ind_out.proved_lemmas.back(), llits)) {
                         lpid = proof_->record_step("inproc_induction_lemma", ax_pids, llits);
                     } else {
                         lpid = proof_->record_custom_step(
@@ -612,7 +617,7 @@ bool SaturationEngine::run_inproc_induction(const FoClause& cand) {
         // Case A: InductSolver proved reusable closed universal lemma(s) from `ind_asserts`!
         // Clausify/translate each lemma and inject it into FoSolver with exact sound origins
         // (union of `ind_to_orig` and `cand.origins` so UNSAT cores & proof DAGs stay 100% sound!).
-        if (!ind_solver.proved_lemmas().empty()) {
+        if (!ind_out.proved_lemmas.empty()) {
             std::vector<uint32_t> ax_origins = merge_origins(ind_to_orig, cand.origins);
 
             std::vector<uint32_t> ax_pids;
@@ -629,10 +634,10 @@ bool SaturationEngine::run_inproc_induction(const FoClause& cand) {
                 }
             }
 
-            const size_t max_inj = std::min<size_t>(ind_solver.proved_lemmas().size(), 4);
+            const size_t max_inj = std::min<size_t>(ind_out.proved_lemmas.size(), 4);
             for (size_t li = 0; li < max_inj; ++li) {
                 std::vector<FoLit> lemma_lits;
-                if (translate_induct_lemma_to_fo(ind_solver.proved_lemmas()[li], lemma_lits)) {
+                if (translate_induct_lemma_to_fo(ind_out.proved_lemmas[li], lemma_lits)) {
                     ++stats_.inproc_induct_lemmas;
                     if (ingest_clause(std::move(lemma_lits), {}, ax_origins, /*allow_split=*/true,
                                       /*goal_dist=*/0, kNoProofStep, "inproc_induction_lemma",
