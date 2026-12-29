@@ -1,0 +1,5 @@
+(set-logic ALL)
+(set-option :sygus-inst "only")
+(assert (forall ((s String)) (not (= (str.++ s "a") "ba"))))
+(set-info :status unsat)
+(check-sat)

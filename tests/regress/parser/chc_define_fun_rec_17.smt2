@@ -1,0 +1,5 @@
+(set-logic ALL)
+(define-fun-rec f ((x Int)) Int (ite (<= x 0) 0 (+ x (f (- x 1)))))
+(assert (not (= (f 3) 6)))
+(set-info :status unsat)
+(check-sat)

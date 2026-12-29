@@ -1,0 +1,8 @@
+(set-logic AUFLIA)
+(set-option :sygus-inst "only")
+(set-option :sygus-inst-scope "both")
+(declare-const arr (Array Int Int))
+(assert (= (select arr 3) 7))
+(assert (forall ((i Int)) (distinct (select arr i) 7)))
+(set-info :status unsat)
+(check-sat)

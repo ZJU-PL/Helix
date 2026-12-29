@@ -1,0 +1,7 @@
+(set-logic LIA)
+(set-option :sygus-inst "only")
+(set-option :sygus-inst-scope "in")
+(declare-const c Int)
+(assert (forall ((x Int)) (not (= x (+ c 1)))))
+(set-info :status unsat)
+(check-sat)

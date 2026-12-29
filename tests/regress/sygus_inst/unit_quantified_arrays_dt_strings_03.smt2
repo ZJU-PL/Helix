@@ -1,0 +1,6 @@
+(set-logic ALL)
+(set-option :sygus-inst "only")
+(declare-datatypes ((Nat 0)) (((zero) (succ (pred Nat)))))
+(assert (forall ((n Nat)) (or ((_ is zero) n) ((_ is succ) n))))
+(set-info :status sat)
+(check-sat)

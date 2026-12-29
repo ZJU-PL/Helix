@@ -1,0 +1,6 @@
+(set-logic LIA)
+(set-option :sygus-inst "only")
+(declare-const p Bool)
+(assert (or p (forall ((x Int)) (not (= x 0)))))
+(set-info :status sat)
+(check-sat)

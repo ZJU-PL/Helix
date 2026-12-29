@@ -318,23 +318,9 @@ static void test_print_success_default_and_opt_in() {
 static void test_chc_define_fun_rec() {
     // 1. Int sum: safe (sum(n) >= 0) & unsafe (sum(n) = 6) + user relation get-model hides internal @rec_
     {
-        std::string safe_sum = R"(
-            (set-logic HORN)
-            (define-fun-rec sum ((n Int)) Int
-              (ite (<= n 0) 0 (+ n (sum (- n 1)))))
-            (assert (forall ((n Int)) (=> (< (sum n) 0) false)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(safe_sum)) == "sat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_01.smt2
 
-        std::string unsafe_sum = R"(
-            (set-logic HORN)
-            (define-fun-rec sum ((n Int)) Int
-              (ite (<= n 0) 0 (+ n (sum (- n 1)))))
-            (assert (forall ((n Int)) (=> (= (sum n) 6) false)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(unsafe_sum)) == "unsat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_02.smt2
 
         std::string sum_with_rel = R"(
             (set-logic HORN)
@@ -355,161 +341,42 @@ static void test_chc_define_fun_rec() {
 
     // 2. Int fact: safe (fact(n) >= 1) & unsafe (fact(4) = 24)
     {
-        std::string safe_fact = R"(
-            (set-logic HORN)
-            (define-fun-rec fact ((n Int)) Int
-              (ite (<= n 0) 1 (* n (fact (- n 1)))))
-            (assert (forall ((n Int)) (=> (< (fact n) 1) false)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(safe_fact)) == "sat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_03.smt2
 
-        std::string unsafe_fact = R"(
-            (set-logic HORN)
-            (define-fun-rec fact ((n Int)) Int
-              (ite (<= n 0) 1 (* n (fact (- n 1)))))
-            (assert (=> (= (fact 4) 24) false))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(unsafe_fact)) == "unsat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_04.smt2
     }
 
     // 3. Nested recursive calls (McCarthy 91), nested ite inside expression, let, and define-fun expansion
     {
-        std::string mc91 = R"(
-            (set-logic HORN)
-            (define-fun-rec mc91 ((n Int)) Int
-              (ite (> n 100) (- n 10) (mc91 (mc91 (+ n 11)))))
-            (assert (forall ((n Int)) (=> (and (<= n 100) (not (= (mc91 n) 91))) false)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(mc91)) == "sat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_05.smt2
 
-        std::string nested_ite_let = R"(
-            (set-logic HORN)
-            (define-fun dec ((x Int)) Int (- x 1))
-            (define-fun-rec f ((n Int)) Int
-              (+ 1 (ite (<= n 0) 0 (let ((p (f (dec n)))) p))))
-            (assert (forall ((n Int)) (=> (< (f n) 1) false)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(nested_ite_let)) == "sat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_06.smt2
     }
 
     // 4. Mutual define-funs-rec Bool is_even / is_odd: safe & unsafe queries, plus or/and form
     {
-        std::string mutual_disjoint = R"(
-            (set-logic HORN)
-            (define-funs-rec
-              ((is_even ((n Int)) Bool)
-               (is_odd ((n Int)) Bool))
-              ((ite (<= n 0) true (is_odd (- n 1)))
-               (ite (<= n 0) false (is_even (- n 1)))))
-            (assert (forall ((n Int)) (=> (and (>= n 0) (is_even n) (is_odd n)) false)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(mutual_disjoint)) == "sat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_07.smt2
 
-        std::string mutual_shift = R"(
-            (set-logic HORN)
-            (define-funs-rec
-              ((is_even ((n Int)) Bool)
-               (is_odd ((n Int)) Bool))
-              ((ite (<= n 0) true (is_odd (- n 1)))
-               (ite (<= n 0) false (is_even (- n 1)))))
-            (assert (forall ((n Int)) (=> (and (>= n 0) (is_even n) (not (is_odd (+ n 1)))) false)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(mutual_shift)) == "sat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_08.smt2
 
-        std::string mutual_safe_const = R"(
-            (set-logic HORN)
-            (define-funs-rec
-              ((is_even ((n Int)) Bool)
-               (is_odd ((n Int)) Bool))
-              ((ite (<= n 0) true (is_odd (- n 1)))
-               (ite (<= n 0) false (is_even (- n 1)))))
-            (assert (=> (is_odd 4) false))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(mutual_safe_const)) == "sat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_09.smt2
 
-        std::string mutual_unsafe_const = R"(
-            (set-logic HORN)
-            (define-funs-rec
-              ((is_even ((n Int)) Bool)
-               (is_odd ((n Int)) Bool))
-              ((ite (<= n 0) true (is_odd (- n 1)))
-               (ite (<= n 0) false (is_even (- n 1)))))
-            (assert (=> (is_even 4) false))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(mutual_unsafe_const)) == "unsat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_10.smt2
 
-        std::string mutual_unsafe_neg = R"(
-            (set-logic HORN)
-            (define-funs-rec
-              ((is_even ((n Int)) Bool)
-               (is_odd ((n Int)) Bool))
-              ((ite (<= n 0) true (is_odd (- n 1)))
-               (ite (<= n 0) false (is_even (- n 1)))))
-            (assert (=> (not (is_odd 4)) false))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(mutual_unsafe_neg)) == "unsat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_11.smt2
 
-        std::string mutual_or_and = R"(
-            (set-logic HORN)
-            (define-funs-rec
-              ((is_even ((n Int)) Bool)
-               (is_odd ((n Int)) Bool))
-              ((or (= n 0) (and (> n 0) (is_odd (- n 1))))
-               (and (> n 0) (is_even (- n 1)))))
-            (assert (=> (is_even 4) false))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(mutual_or_and)) == "unsat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_12.smt2
     }
 
     // 5. ADT len over List: safe & unsafe queries, plus BitVec and Real define-fun-rec
     {
-        std::string adt_safe = R"(
-            (set-logic HORN)
-            (declare-datatypes ((List 0)) (((nil) (cons (hd Int) (tl List)))))
-            (define-fun-rec len ((xs List)) Int
-              (match xs ((nil 0) ((cons h t) (+ 1 (len t))))))
-            (assert (forall ((xs List)) (=> (< (len xs) 0) false)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(adt_safe)) == "sat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_13.smt2
 
-        std::string adt_unsafe = R"(
-            (set-logic HORN)
-            (declare-datatypes ((List 0)) (((nil) (cons (hd Int) (tl List)))))
-            (define-fun-rec len ((xs List)) Int
-              (match xs ((nil 0) ((cons h t) (+ 1 (len t))))))
-            (assert (=> (= (len (cons 1 (cons 2 nil))) 2) false))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(adt_unsafe)) == "unsat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_14.smt2
 
-        std::string bv_rec = R"(
-            (set-logic HORN)
-            (define-fun-rec bvdown ((x (_ BitVec 8))) (_ BitVec 8)
-              (ite (= x #x00) #x00 (bvdown (bvsub x #x01))))
-            (assert (forall ((x (_ BitVec 8))) (=> (not (= (bvdown x) #x00)) false)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(bv_rec)) == "sat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_15.smt2
 
-        std::string real_rec = R"(
-            (set-logic HORN)
-            (define-fun-rec rsum ((x Real)) Real
-              (ite (<= x 0.0) 0.0 (+ x (rsum (- x 1.0)))))
-            (assert (forall ((x Real)) (=> (< (rsum x) 0.0) false)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(real_rec)) == "sat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_16.smt2
     }
 
     // 6. Base-case-less SCC soundness guard (direct ChcParser check + HORN check-sat never returns sat)
@@ -554,24 +421,9 @@ static void test_chc_define_fun_rec() {
 
     // 7. Non-HORN SMT regression: define-fun-rec / define-funs-rec still assert standard axioms
     {
-        std::string non_horn_int = R"(
-            (set-logic ALL)
-            (define-fun-rec f ((x Int)) Int (ite (<= x 0) 0 (+ x (f (- x 1)))))
-            (assert (not (= (f 3) 6)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(non_horn_int)) == "unsat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_17.smt2
 
-        std::string non_horn_mutual = R"(
-            (set-logic UFLIA)
-            (define-funs-rec
-              ((ev ((x Int)) Bool) (od ((x Int)) Bool))
-              ((ite (<= x 0) true (od (- x 1)))
-               (ite (<= x 0) false (ev (- x 1)))))
-            (assert (not (ev 2)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(non_horn_mutual)) == "unsat");
+        // Moved to tests/regress/parser/chc_define_fun_rec_18.smt2
     }
 
     std::cout << "[PASS] test_chc_define_fun_rec\n";
@@ -938,27 +790,9 @@ static void test_model_diagnostics() {
 
     // 5. block-model-values on QF_BV and QF_S
     {
-        std::string smt_bv = R"(
-            (set-option :produce-models true)
-            (set-logic QF_BV)
-            (declare-const x (_ BitVec 2))
-            (assert (bvule x #b01))
-            (check-sat) (block-model-values (x))
-            (check-sat) (block-model-values (x))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(smt_bv)) == "sat\nsat\nunsat");
+        // Moved to tests/regress/parser/model_diagnostics_01.smt2
 
-        std::string smt_str = R"(
-            (set-option :produce-models true)
-            (set-logic QF_S)
-            (declare-const s String)
-            (assert (or (= s "a") (= s "b")))
-            (check-sat) (block-model-values (s))
-            (check-sat) (block-model-values (s))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(smt_str)) == "sat\nsat\nunsat");
+        // Moved to tests/regress/parser/model_diagnostics_02.smt2
     }
 
     // 6. :model-cores simple (disjunctive relevance + constant UF + singular/absorbing args)

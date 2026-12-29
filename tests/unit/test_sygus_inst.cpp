@@ -259,45 +259,19 @@ void test_quantified_lia_and_sat_termination() {
 
     // 4b. LIA symbolic ground instantiation (+ c 1) built from IN-scope ground term `c`.
     {
-        const std::string q = R"(
-            (set-logic LIA)
-            (declare-const c Int)
-            (assert (forall ((x Int)) (not (= x (+ c 1)))))
-            (check-sat)
-        )";
-        CHECK(run_one(q, {{":sygus-inst", "only"}, {":sygus-inst-scope", "in"}}) == "unsat");
+        // Moved to tests/regress/sygus_inst/unit_quantified_lia_and_sat_termination_01.smt2
     }
 
     // 4c. Guarded quantifier (inactive guard -> SAT; forced active guard -> UNSAT).
     {
-        const std::string q_sat = R"(
-            (set-logic LIA)
-            (declare-const p Bool)
-            (assert (or p (forall ((x Int)) (not (= x 0)))))
-            (check-sat)
-        )";
-        CHECK(run_one(q_sat, {{":sygus-inst", "only"}}) == "sat");
+        // Moved to tests/regress/sygus_inst/unit_quantified_lia_and_sat_termination_02.smt2
 
-        const std::string q_unsat = R"(
-            (set-logic LIA)
-            (declare-const p Bool)
-            (assert (or p (forall ((x Int)) (not (= x 0)))))
-            (assert (not p))
-            (check-sat)
-        )";
-        CHECK(run_one(q_unsat, {{":sygus-inst", "only"}}) == "unsat");
+        // Moved to tests/regress/sygus_inst/unit_quantified_lia_and_sat_termination_03.smt2
     }
 
     // 4d. Skolem isolation soundness: P(x) /\ ~P(x) -> UNSAT; bare forall x. P(x) must NOT return unsat.
     {
-        const std::string q_contra = R"(
-            (set-logic UFLIA)
-            (declare-fun P (Int) Bool)
-            (assert (forall ((x Int)) (P x)))
-            (assert (forall ((x Int)) (not (P x))))
-            (check-sat)
-        )";
-        CHECK(run_one(q_contra, {{":sygus-inst", "only"}}) == "unsat");
+        // Moved to tests/regress/sygus_inst/unit_quantified_lia_and_sat_termination_04.smt2
 
         const std::string q_open = R"(
             (set-logic UFLIA)
@@ -364,33 +338,14 @@ void test_quantified_arrays_dt_strings() {
 
     // 5b. Array select refutation with OUT-scope index 3.
     {
-        const std::string q = R"(
-            (set-logic AUFLIA)
-            (declare-const arr (Array Int Int))
-            (assert (= (select arr 3) 7))
-            (assert (forall ((i Int)) (distinct (select arr i) 7)))
-            (check-sat)
-        )";
-        CHECK(run_one(q, {{":sygus-inst", "only"}, {":sygus-inst-scope", "both"}}) == "unsat");
+        // Moved to tests/regress/sygus_inst/unit_quantified_arrays_dt_strings_01.smt2
     }
 
     // 5c. Datatypes: UNSAT refutation via (succ zero) and SAT termination via exhaustive testers.
     {
-        const std::string q_unsat = R"(
-            (set-logic ALL)
-            (declare-datatypes ((Nat 0)) (((zero) (succ (pred Nat)))))
-            (assert (forall ((n Nat)) (not ((_ is succ) n))))
-            (check-sat)
-        )";
-        CHECK(run_one(q_unsat, {{":sygus-inst", "only"}}) == "unsat");
+        // Moved to tests/regress/sygus_inst/unit_quantified_arrays_dt_strings_02.smt2
 
-        const std::string q_sat = R"(
-            (set-logic ALL)
-            (declare-datatypes ((Nat 0)) (((zero) (succ (pred Nat)))))
-            (assert (forall ((n Nat)) (or ((_ is zero) n) ((_ is succ) n))))
-            (check-sat)
-        )";
-        CHECK(run_one(q_sat, {{":sygus-inst", "only"}}) == "sat");
+        // Moved to tests/regress/sygus_inst/unit_quantified_arrays_dt_strings_03.smt2
     }
 
     // 5d. Non-well-founded DT grammar safety (uninhabited uninterpreted sort inside DT):
@@ -413,34 +368,14 @@ void test_quantified_arrays_dt_strings() {
 
     // 5e. Quantified Strings: empty-string refutation and substring/concat refutation.
     {
-        const std::string q_len = R"(
-            (set-logic ALL)
-            (assert (forall ((s String)) (> (str.len s) 0)))
-            (check-sat)
-        )";
-        CHECK(run_one(q_len, {{":sygus-inst", "only"}}) == "unsat");
+        // Moved to tests/regress/sygus_inst/unit_quantified_arrays_dt_strings_04.smt2
 
-        const std::string q_cat = R"(
-            (set-logic ALL)
-            (assert (forall ((s String)) (not (= (str.++ s "a") "ba"))))
-            (check-sat)
-        )";
-        CHECK(run_one(q_cat, {{":sygus-inst", "only"}}) == "unsat");
+        // Moved to tests/regress/sygus_inst/unit_quantified_arrays_dt_strings_05.smt2
     }
 
     // 5f. Uninterpreted sort with OUT-scope ground constants.
     {
-        const std::string q_uf = R"(
-            (set-logic ALL)
-            (declare-sort I 0)
-            (declare-const e I)
-            (declare-const ex I)
-            (declare-const t I)
-            (assert (distinct e ex))
-            (assert (forall ((xt I)) (= xt t)))
-            (check-sat)
-        )";
-        CHECK(run_one(q_uf, {{":sygus-inst", "only"}, {":sygus-inst-scope", "both"}}) == "unsat");
+        // Moved to tests/regress/sygus_inst/unit_quantified_arrays_dt_strings_06.smt2
     }
 
     std::cout << "[PASS] test_quantified_arrays_dt_strings\n";

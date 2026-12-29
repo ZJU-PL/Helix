@@ -1,0 +1,6 @@
+(set-logic HORN)
+(define-fun-rec bvdown ((x (_ BitVec 8))) (_ BitVec 8)
+  (ite (= x #x00) #x00 (bvdown (bvsub x #x01))))
+(assert (forall ((x (_ BitVec 8))) (=> (not (= (bvdown x) #x00)) false)))
+(set-info :status sat)
+(check-sat)

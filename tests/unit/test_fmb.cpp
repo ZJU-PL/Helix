@@ -56,18 +56,7 @@ static void test_fmb_cyclic_skolem_sat_with_model_check() {
     //   ∀x. ∃y. R(x, y)  ∧  ∀x. ¬R(x, x)  ∧  ∀x,y,z. (R(x,y) ∧ R(y,z)) => R(x,z) ???
     // Wait: irreflexive + transitive + serial has NO finite model!
     // Without transitivity (irreflexive + serial: directed 2-cycle!), smallest finite model has size 2!
-    const std::string smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort U 0)
-        (declare-fun R (U U) Bool)
-        (assert (forall ((x U)) (exists ((y U)) (R x y))))
-        (assert (forall ((x U)) (not (R x x))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(smt)) == "sat");
+    // Moved to tests/regress/fmb/fmb_cyclic_skolem_sat_with_model_check_01.smt2
 
     std::cout << "[PASS] test_fmb_cyclic_skolem_sat_with_model_check\n";
     ++g_passed;
