@@ -17,7 +17,10 @@ FoSymId FoTermArena::add_sym(std::string name,
                              FoSortId ret_sort,
                              bool is_pred,
                              bool is_skolem,
-                             bool is_ctor) {
+                             bool is_ctor,
+                             bool is_theory,
+                             bool is_dt_builtin,
+                             bool is_aux_def) {
     FoSymId id = static_cast<FoSymId>(syms_.size());
     FoSymInfo info;
     info.name = std::move(name);
@@ -26,6 +29,9 @@ FoSymId FoTermArena::add_sym(std::string name,
     info.is_pred = is_pred;
     info.is_skolem = is_skolem;
     info.is_ctor = is_ctor;
+    info.is_theory = is_theory;
+    info.is_dt_builtin = is_dt_builtin;
+    info.is_aux_def = is_aux_def;
     info.precedence = id + 1;
     info.weight = 1;
     syms_.push_back(std::move(info));
@@ -98,12 +104,54 @@ FoTermId FoTermArena::mk_app(FoSymId sym, std::span<const FoTermId> args) {
     return id;
 }
 
+void FoTermArena::detect_curried_apps() {
+    const size_t nsyms = syms_.size();
+    if (nsyms == 0 || nodes_.empty()) return;
+
+    std::vector<uint32_t> bin_count(nsyms, 0u);
+    std::vector<uint32_t> left_nested(nsyms, 0u);
+    uint32_t total_bin = 0u;
+
+    for (const FoAppNode& n : nodes_) {
+        if (n.arity != 2) continue;
+        const FoSymInfo& si = syms_[n.sym];
+        if (si.is_pred || si.is_ctor || si.is_theory || si.is_skolem || si.is_dt_builtin) continue;
+        ++bin_count[n.sym];
+        ++total_bin;
+        FoTermId a0 = args_pool_[n.args_offset];
+        if (!is_var(a0) && nodes_[a0].arity >= 1) {
+            const FoSymInfo& a0s = syms_[nodes_[a0].sym];
+            if (!a0s.is_pred && !a0s.is_theory) {
+                ++left_nested[n.sym];
+            }
+        }
+    }
+
+    auto has_app_name = [](const std::string& nm) noexcept {
+        return nm == "app" || nm == "apply" || nm == "@@" || nm == "hAPP" ||
+               nm.rfind("hAPP_", 0) == 0 || nm.rfind("app_", 0) == 0;
+    };
+
+    for (size_t s = 0; s < nsyms; ++s) {
+        auto& si = syms_[s];
+        si.is_curried_app = false;
+        if (si.is_pred || si.is_ctor || si.is_theory || si.is_skolem || si.is_dt_builtin) continue;
+        if (si.arg_sorts.size() != 2) continue;
+        if (has_app_name(si.name) ||
+            (bin_count[s] >= 8u &&
+             (left_nested[s] >= 3u || (total_bin > 0 && bin_count[s] * 5u >= total_bin)))) {
+            si.is_curried_app = true;
+        }
+    }
+}
+
 void FoTermArena::assign_kbo_precedences(PrecOrder mode) {
     std::vector<FoSymId> order(syms_.size());
     std::iota(order.begin(), order.end(), 0u);
     if (mode == PrecOrder::InvFreq) {
         // Standard Vampire-style invfreq / arity precedence:
-        //   constants & constructors lower, higher-arity functions higher, rare functions higher.
+        //   constants & constructors lower, curried `app` lower than same-arity combinators,
+        //   higher-arity functions higher, rare functions higher.
         std::stable_sort(order.begin(), order.end(), [&](FoSymId a, FoSymId b) {
             const auto& sa = syms_[a];
             const auto& sb = syms_[b];
@@ -112,6 +160,7 @@ void FoTermArena::assign_kbo_precedences(PrecOrder mode) {
             if (sa.arg_sorts.size() != sb.arg_sorts.size()) {
                 return sa.arg_sorts.size() < sb.arg_sorts.size();
             }
+            if (sa.is_curried_app != sb.is_curried_app) return sa.is_curried_app && !sb.is_curried_app;
             if (sa.is_skolem != sb.is_skolem) return sa.is_skolem && !sb.is_skolem;
             if (sa.freq != sb.freq) return sa.freq > sb.freq; // higher frequency => lower precedence
             return a < b;

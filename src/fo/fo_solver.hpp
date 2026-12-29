@@ -18,13 +18,15 @@ struct FoConfig {
     uint64_t max_generated_clauses = 400000;
     uint32_t max_clause_weight = 140;
     uint32_t max_clause_lits = 28;
-    uint32_t age_weight_ratio = 5;   // 1 age pick per 5 weight picks (Discount strategy)
-    bool enable_avatar = true;       // CaDiCaL-backed AVATAR propositional splitting
-    bool enable_sine = false;        // Optional SInE premise filter (with automatic fallback)
-    bool smart_selection = true;     // Smart KBO-aware negative selection (false = classic negative selection)
-    bool enable_ur_resolution = true;// Bounded Unit-Resulting Resolution (2..5-lit Horn/non-Horn)
-    bool enable_ground_cc = true;    // Lightweight incremental Ground Congruence Closure
-    bool enable_lrs = true;          // Limited Resource Strategy passive weight frontier pruning
+    uint32_t age_weight_ratio = 5;    // 1 age pick per 5 weight picks (Discount strategy)
+    bool enable_avatar = true;        // CaDiCaL-backed AVATAR propositional splitting (+ modulo-Helix)
+    bool enable_sine = false;         // Optional SInE premise filter (with automatic fallback)
+    bool smart_selection = true;      // Smart KBO-aware negative selection (false = classic negative selection)
+    bool enable_ur_resolution = true; // Bounded Unit-Resulting Resolution (2..4-lit clauses)
+    bool enable_ground_cc = true;     // Lightweight incremental Ground Congruence Closure
+    bool enable_lrs = true;           // Limited Resource Strategy passive weight frontier pruning
+    bool goal_symbol_boost = false;   // Conjecture-relative symbol weighting toward seed symbols
+    bool otter_passive_units = false; // Otter-like immediate demodulation/subsumption from passive units
     double sine_tolerance = 1.8;
     uint32_t sine_depth = 5;
 };
@@ -37,14 +39,16 @@ struct FoStats {
     uint64_t subsumptions = 0;
     uint64_t duplicates_dropped = 0;
     uint64_t ur_resolutions = 0;
+    uint64_t ext_resolutions = 0;
     uint64_t lrs_pruned = 0;
     uint64_t ground_cc_unsat = 0;
     uint64_t avatar_splits = 0;
     uint64_t avatar_conflicts = 0;
+    uint64_t avatar_theory_conflicts = 0;
     bool unsat_proved = false;
 };
 
-// Standalone First-Order Superposition + AVATAR Saturation Engine (UNSAT-only).
+// Standalone First-Order Superposition + AVATAR (+ AVATAR-modulo-Helix) Saturation Engine (UNSAT-only).
 // Completely decoupled from Helix's CDCL(T) / CClosure / QuantifierTheory core.
 class FoSolver {
 public:
@@ -56,6 +60,12 @@ public:
                 bool enable_sine,
                 TimeoutHandler* timeout);
 
+    // Sorted, deduplicated 0-based indices into the `assertions` span passed to `solve(...)`.
+    // Cleared on each `solve()`, populated iff `solve()` returns `LBool::UNSAT`.
+    const std::vector<uint32_t>& used_assertion_indices() const noexcept {
+        return used_assertion_indices_;
+    }
+
     const FoStats& stats() const noexcept { return stats_; }
     FoConfig& config() noexcept { return cfg_; }
     const FoConfig& config() const noexcept { return cfg_; }
@@ -63,6 +73,7 @@ public:
 private:
     FoConfig cfg_;
     FoStats stats_;
+    std::vector<uint32_t> used_assertion_indices_;
 };
 
 } // namespace helix::fo

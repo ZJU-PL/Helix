@@ -566,6 +566,560 @@ static void test_fo_miniscoping_and_global_subsumption() {
     ++g_passed;
 }
 
+static void test_fo_avatar_modulo_helix_theories() {
+    // 1. UFLIA: Superposition/Resolution derives ground `(< (+ a 5) 10)` which conflicts with `(>= a 5)` in Helix LIA!
+    const std::string uflia_unsat = R"(
+        (set-logic UFLIA)
+        (set-option :fo-sup-mode "only")
+        (declare-fun P (Int) Bool)
+        (declare-fun Q (Int) Bool)
+        (declare-const a Int)
+        (assert (forall ((x Int)) (=> (P x) (< x 10))))
+        (assert (forall ((x Int)) (=> (Q x) (P (+ x 5)))))
+        (assert (Q a))
+        (assert (>= a 5))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(uflia_unsat)) == "unsat");
+
+    // 2. UFLIA AVATAR branching + Helix theory backtracking:
+    //    Branch 1 `(< a 0)` refuted by `(> a 10)` in Helix -> backtracks to `(P a)` -> `R(a)` vs `¬R(a)`!
+    const std::string uflia_branch = R"(
+        (set-logic UFLIA)
+        (set-option :fo-sup-mode "only")
+        (declare-fun P (Int) Bool)
+        (declare-fun R (Int) Bool)
+        (declare-const a Int)
+        (assert (or (< a 0) (P a)))
+        (assert (> a 10))
+        (assert (forall ((x Int)) (=> (P x) (R x))))
+        (assert (not (R a)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(uflia_branch)) == "unsat");
+
+    // 3. Theory-predicate protection: `<` only occurs positively (`(< a 0)` and `(< 0 a)`),
+    //    so Pure Predicate Elim / BCE MUST NOT delete it; `(= 0 1)` MUST NOT be collapsed!
+    const std::string uflia_pure_lt = R"(
+        (set-logic UFLIA)
+        (set-option :fo-sup-mode "only")
+        (declare-const a Int)
+        (declare-fun Dummy (Int) Bool)
+        (assert (forall ((x Int)) (Dummy x)))
+        (assert (< a 0))
+        (assert (< 0 a))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(uflia_pure_lt)) == "unsat");
+
+    const std::string uflia_zero_eq_one = R"(
+        (set-logic UFLIA)
+        (set-option :fo-sup-mode "only")
+        (declare-fun Dummy (Int) Bool)
+        (assert (forall ((x Int)) (Dummy x)))
+        (assert (= 0 1))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(uflia_zero_eq_one)) == "unsat");
+
+    // 4. UFLIA commutative `+` canonicalization (`(+ x 1)` vs `(+ 1 x)`) & total-order normalization:
+    const std::string uflia_comm_ord = R"(
+        (set-logic UFLIA)
+        (set-option :fo-sup-mode "only")
+        (declare-fun f (Int) Int)
+        (declare-const a Int)
+        (declare-const b Int)
+        (assert (forall ((x Int)) (=> (<= b x) (= (f (+ 1 x)) x))))
+        (assert (not (> b a)))
+        (assert (not (= (f (+ a 1)) a)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(uflia_comm_ord)) == "unsat");
+
+    // 5. UFDTLIA: Datatype with Int fields + selector law + LIA refutation!
+    const std::string ufdtlia_unsat = R"(
+        (set-logic UFDTLIA)
+        (set-option :fo-sup-mode "only")
+        (declare-datatype Pair ((mk (fst Int) (snd Int))))
+        (declare-fun Good (Pair) Bool)
+        (declare-const a Int)
+        (assert (forall ((p Pair)) (=> (Good p) (> (fst p) (snd p)))))
+        (assert (Good (mk (+ a 1) (+ a 2))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(ufdtlia_unsat)) == "unsat");
+
+    // 6. AUFLIA: Array select/store + UF predicate + LIA!
+    const std::string auflia_unsat = R"(
+        (set-logic AUFLIA)
+        (set-option :fo-sup-mode "only")
+        (declare-fun P (Int) Bool)
+        (declare-const arr (Array Int Int))
+        (declare-const i Int)
+        (declare-const a Int)
+        (declare-const b Int)
+        (assert (forall ((x Int)) (=> (P x) (< x 0))))
+        (assert (= (select (store arr i (+ a 1)) i) b))
+        (assert (P b))
+        (assert (>= a 0))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(auflia_unsat)) == "unsat");
+
+    // 7. UFBV: BitVec8 + FO quantifier!
+    const std::string ufbv_unsat = R"(
+        (set-logic UFBV)
+        (set-option :fo-sup-mode "only")
+        (declare-fun P ((_ BitVec 8)) Bool)
+        (declare-const a (_ BitVec 8))
+        (assert (forall ((x (_ BitVec 8))) (=> (P x) (bvult x #x05))))
+        (assert (P (bvadd a #x01)))
+        (assert (bvugt a #x10))
+        (assert (bvult a #xf0))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(ufbv_unsat)) == "unsat");
+
+    // 8. SAT soundness for UFLIA, UFDTLIA, UFBV (MUST NEVER return unsat!):
+    const std::string uflia_sat = R"(
+        (set-logic UFLIA)
+        (set-option :fo-sup-mode "only")
+        (set-option :timeout 400)
+        (declare-fun P (Int) Bool)
+        (declare-const a Int)
+        (assert (forall ((x Int)) (=> (P x) (< x 10))))
+        (assert (P a))
+        (assert (>= a 5))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(uflia_sat)) == "unknown");
+
+    const std::string ufdtlia_sat = R"(
+        (set-logic UFDTLIA)
+        (set-option :fo-sup-mode "only")
+        (set-option :timeout 400)
+        (declare-datatype Pair ((mk (fst Int) (snd Int))))
+        (declare-fun Good (Pair) Bool)
+        (declare-const a Int)
+        (assert (forall ((p Pair)) (=> (Good p) (> (fst p) (snd p)))))
+        (assert (Good (mk (+ a 2) (+ a 1))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(ufdtlia_sat)) == "unknown");
+
+    const std::string ufbv_sat = R"(
+        (set-logic UFBV)
+        (set-option :fo-sup-mode "only")
+        (set-option :timeout 400)
+        (declare-fun P ((_ BitVec 8)) Bool)
+        (declare-const a (_ BitVec 8))
+        (assert (forall ((x (_ BitVec 8))) (=> (P x) (bvult x #x05))))
+        (assert (P a))
+        (assert (bvult a #x05))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(ufbv_sat)) == "unknown");
+
+    std::cout << "[PASS] test_fo_avatar_modulo_helix_theories\n";
+    ++g_passed;
+}
+
+static void test_fo_bce_and_acyclic_def_elimination() {
+    // 1. Chained Acyclic Predicate Definition Elimination (`P <=> Q`, `Q <=> R(f(x))`)
+    const std::string pred_def_unsat = R"(
+        (set-logic UF)
+        (set-option :fo-sup-mode "only")
+        (declare-sort U 0)
+        (declare-fun f (U) U)
+        (declare-fun P (U) Bool)
+        (declare-fun Q (U) Bool)
+        (declare-fun R (U) Bool)
+        (declare-const a U)
+        (assert (forall ((x U)) (= (P x) (Q x))))
+        (assert (forall ((x U)) (= (Q x) (R (f x)))))
+        (assert (P a))
+        (assert (not (R (f a))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(pred_def_unsat)) == "unsat");
+
+    // 2. Chained Acyclic Function Definition Elimination (`g(x) = h(x, x)`, `f(x) = g(x)`)
+    const std::string fn_def_unsat = R"(
+        (set-logic UF)
+        (set-option :fo-sup-mode "only")
+        (declare-sort U 0)
+        (declare-fun h (U U) U)
+        (declare-fun g (U) U)
+        (declare-fun f (U) U)
+        (declare-const a U)
+        (assert (forall ((x U)) (= (g x) (h x x))))
+        (assert (forall ((x U)) (= (f x) (g x))))
+        (assert (not (= (f a) (h a a))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(fn_def_unsat)) == "unsat");
+
+    // 3. BCE Equality-Soundness Regression:
+    //    `P(a) ∨ Q`, `¬P(b)`, `a = b`, `¬Q` IS UNSAT!
+    //    Naive FO-BCE without flattening would falsely drop `P(a) ∨ Q` because `P(a)` doesn't
+    //    syntactically unify with `P(b)`. Our equality-sound flat BCE MUST keep it and prove UNSAT!
+    const std::string bce_eq_sound = R"(
+        (set-logic UF)
+        (set-option :fo-sup-mode "only")
+        (declare-sort U 0)
+        (declare-fun P (U) Bool)
+        (declare-fun Q () Bool)
+        (declare-fun Dummy (U) Bool)
+        (declare-const a U)
+        (declare-const b U)
+        (assert (forall ((x U)) (Dummy x)))
+        (assert (or (P a) Q))
+        (assert (not (P b)))
+        (assert (= a b))
+        (assert (not Q))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(bce_eq_sound)) == "unsat");
+
+    // 4. BCE on blocked clauses: SAT stays unknown, UNSAT with extra blocked clauses stays unsat.
+    const std::string bce_sat = R"(
+        (set-logic UF)
+        (set-option :fo-sup-mode "only")
+        (set-option :timeout 400)
+        (declare-sort U 0)
+        (declare-fun P (U) Bool)
+        (declare-fun Q (U) Bool)
+        (declare-const a U)
+        (assert (forall ((x U)) (or (P x) (Q x))))
+        (assert (or (not (P a)) (not (Q a))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(bce_sat)) == "unknown");
+
+    // 5. Direct top-level `ite` lifting on equalities (zero `@fo_sk` indirection!)
+    const std::string ite_lift = R"(
+        (set-logic UF)
+        (set-option :fo-sup-mode "only")
+        (declare-sort U 0)
+        (declare-fun f (U) U)
+        (declare-fun g (U) U)
+        (declare-fun h (U) U)
+        (declare-const a U)
+        (declare-const c U)
+        (assert (forall ((x U)) (= (ite (= (f x) (f c)) (g c) (g x)) (h x))))
+        (assert (not (= (f a) (f c))))
+        (assert (not (= (g a) (h a))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(ite_lift)) == "unsat");
+
+    std::cout << "[PASS] test_fo_bce_and_acyclic_def_elimination\n";
+    ++g_passed;
+}
+
+static void test_fo_curried_app_and_extensionality() {
+    // 1. Direct `FoTermArena::detect_curried_apps()` check
+    {
+        fo::FoTermArena arena;
+        fo::FoSortId sU = arena.add_sort("U");
+        fo::FoSymId app = arena.add_sym("app", {sU, sU}, sU, false);
+        fo::FoSymId c = arena.add_sym("c", {}, sU, false);
+        fo::FoSymId g = arena.add_sym("g", {sU, sU}, sU, false);
+        fo::FoTermId tc = arena.mk_const(c);
+        fo::FoTermId cur = tc;
+        for (int i = 0; i < 6; ++i) {
+            cur = arena.mk_app(app, std::array<fo::FoTermId, 2>{cur, tc});
+        }
+        (void)arena.mk_app(g, std::array<fo::FoTermId, 2>{tc, tc});
+        arena.detect_curried_apps();
+        CHECK(arena.sym_info(app).is_curried_app);
+        CHECK(!arena.sym_info(g).is_curried_app);
+    }
+
+    // 2. Functional Extensionality with curried `app(f, x)` + Extensionality Resolution!
+    const std::string ext_unsat = R"(
+        (set-logic UF)
+        (set-option :fo-sup-mode "only")
+        (declare-sort U 0)
+        (declare-fun app (U U) U)
+        (declare-const f U)
+        (declare-const g U)
+        (declare-const comp U)
+        (declare-const id U)
+        (assert (forall ((h1 U) (h2 U))
+            (=> (forall ((x U)) (= (app h1 x) (app h2 x))) (= h1 h2))))
+        (assert (forall ((x U)) (= (app id x) x)))
+        (assert (forall ((h1 U) (h2 U) (x U))
+            (= (app (app (app comp h1) h2) x) (app h1 (app h2 x)))))
+        (assert (not (= (app (app comp id) f) f)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(ext_unsat)) == "unsat");
+
+    // 3. Extensionality SAT soundness (MUST NOT return unsat when `f != g` is satisfiable!)
+    const std::string ext_sat = R"(
+        (set-logic UF)
+        (set-option :fo-sup-mode "only")
+        (set-option :timeout 400)
+        (declare-sort U 0)
+        (declare-fun app (U U) U)
+        (declare-const f U)
+        (declare-const g U)
+        (declare-const a U)
+        (declare-const b U)
+        (assert (forall ((h1 U) (h2 U))
+            (=> (forall ((x U)) (= (app h1 x) (app h2 x))) (= h1 h2))))
+        (assert (not (= f g)))
+        (assert (= (app f a) b))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(ext_sat)) == "unknown");
+
+    std::cout << "[PASS] test_fo_curried_app_and_extensionality\n";
+    ++g_passed;
+}
+
+static void test_fo_unsat_core_indices() {
+    auto solve_and_verify_core = [](const std::string& decls_and_asserts,
+                                    const std::vector<uint32_t>& expected_excluded) {
+        helix_test::SilentLogger log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-assertions", true);
+        HelixSolver hs(opts);
+        std::ostringstream out;
+        SMTLIB2Parser parser(hs, opts, out);
+        parser.parse_string(decls_and_asserts);
+
+        auto asserts = hs.get_assertions();
+        TimeoutHandler to;
+        to.set_timeout_ms(2000);
+        fo::FoSolver fo;
+        LBool r = fo.solve(hs.theory(), asserts, /*enable_sine=*/false, &to);
+        CHECK(r == LBool::UNSAT);
+
+        const auto& core = fo.used_assertion_indices();
+        CHECK(!core.empty());
+        // Sorted, strictly increasing, valid bounds
+        for (size_t i = 0; i < core.size(); ++i) {
+            CHECK(core[i] < asserts.size());
+            if (i > 0) CHECK(core[i - 1] < core[i]);
+        }
+        for (uint32_t ex : expected_excluded) {
+            CHECK(std::find(core.begin(), core.end(), ex) == core.end());
+        }
+
+        // Independently verify the core subset IS genuinely UNSAT!
+        std::vector<Term*> subset;
+        subset.reserve(core.size());
+        for (uint32_t idx : core) subset.push_back(asserts[idx]);
+        fo::FoSolver verify_fo;
+        TimeoutHandler to2;
+        to2.set_timeout_ms(2000);
+        CHECK(verify_fo.solve(hs.theory(), subset, /*enable_sine=*/false, &to2) == LBool::UNSAT);
+    };
+
+    // 1. Resolution / Superposition core (asserts 0, 2, 5 are irrelevant noise!)
+    solve_and_verify_core(R"(
+        (set-logic UF)
+        (declare-sort U 0)
+        (declare-fun P (U) Bool)
+        (declare-fun Q (U) Bool)
+        (declare-fun Noise (U) Bool)
+        (declare-const a U)
+        (declare-const b U)
+        (assert (Noise a))                                      ; 0: noise
+        (assert (forall ((x U)) (=> (P x) (Q x))))              ; 1: needed
+        (assert (forall ((x U)) (=> (Noise x) (Noise b))))      ; 2: noise
+        (assert (P a))                                          ; 3: needed
+        (assert (not (Q a)))                                    ; 4: needed
+        (assert (Noise b))                                      ; 5: noise
+    )", {0u, 2u, 5u});
+
+    // 2. AVATAR splitting + backtracking core (asserts 0 and 5 are irrelevant disjunctive noise!)
+    solve_and_verify_core(R"(
+        (set-logic UF)
+        (declare-sort U 0)
+        (declare-fun P (U) Bool)
+        (declare-fun Q (U) Bool)
+        (declare-fun R (U) Bool)
+        (declare-fun S (U) Bool)
+        (declare-fun N1 (U) Bool)
+        (declare-fun N2 (U) Bool)
+        (declare-const a U)
+        (declare-const b U)
+        (assert (or (forall ((x U)) (N1 x)) (forall ((y U)) (N2 y)))) ; 0: noise split
+        (assert (or (forall ((x U)) (P x)) (forall ((y U)) (Q y))))   ; 1: needed
+        (assert (forall ((x U)) (=> (P x) (R x))))                    ; 2: needed
+        (assert (forall ((y U)) (=> (Q y) (S y))))                    ; 3: needed
+        (assert (not (R a)))                                          ; 4: needed
+        (assert (or (N1 a) (N2 b)))                                   ; 5: noise split
+        (assert (not (S b)))                                          ; 6: needed
+    )", {0u, 5u});
+
+    // 3. Proof-Producing GroundCC core (asserts 0 and 4 are irrelevant equalities!)
+    solve_and_verify_core(R"(
+        (set-logic UF)
+        (declare-sort U 0)
+        (declare-fun f (U U) U)
+        (declare-fun P (U) Bool)
+        (declare-const a U) (declare-const b U) (declare-const c U)
+        (declare-const d U) (declare-const e U) (declare-const u U) (declare-const v U)
+        (assert (= u v))                 ; 0: noise
+        (assert (= a b))                 ; 1: needed
+        (assert (= b c))                 ; 2: needed
+        (assert (= (f a d) e))           ; 3: needed
+        (assert (= (f u d) (f v d)))     ; 4: noise
+        (assert (P (f c d)))             ; 5: needed
+        (assert (not (P e)))             ; 6: needed
+    )", {0u, 4u});
+
+    // 4. Clausifier acyclic predicate/function def elim core (asserts 0 and 4 are noise!)
+    solve_and_verify_core(R"(
+        (set-logic UF)
+        (declare-sort U 0)
+        (declare-fun f (U) U)
+        (declare-fun g (U) U)
+        (declare-fun P (U) Bool)
+        (declare-fun Q (U) Bool)
+        (declare-fun Noise (U) Bool)
+        (declare-const a U)
+        (assert (Noise a))                                    ; 0: noise
+        (assert (forall ((x U)) (= (f x) (g x))))             ; 1: needed fn def
+        (assert (forall ((x U)) (= (P x) (Q (f x)))))         ; 2: needed pred def
+        (assert (P a))                                        ; 3: needed
+        (assert (forall ((x U)) (=> (Noise x) (Noise (g x))))) ; 4: noise
+        (assert (not (Q (g a))))                              ; 5: needed
+    )", {0u, 4u});
+
+    // 5. Ground GlobalSubsumption core (propositional ground chain + noise!)
+    solve_and_verify_core(R"(
+        (set-logic UF)
+        (declare-sort U 0)
+        (declare-fun P (U) Bool)
+        (declare-fun A () Bool) (declare-fun B () Bool) (declare-fun C () Bool)
+        (declare-fun N1 () Bool) (declare-fun N2 () Bool)
+        (declare-const a U)
+        (assert (or N1 N2))                                   ; 0: noise
+        (assert (or A B))                                     ; 1: needed
+        (assert (or (not A) B))                               ; 2: needed
+        (assert (or (not B) C))                               ; 3: needed
+        (assert (forall ((x U)) (or (not C) (P x))))          ; 4: needed
+        (assert (or (not N1) N2))                             ; 5: noise
+        (assert (not (P a)))                                  ; 6: needed
+    )", {0u, 5u});
+
+    // 6. AVATAR-modulo-Helix (UFLIA) core (asserts 0 and 4 are irrelevant LIA noise!)
+    solve_and_verify_core(R"(
+        (set-logic UFLIA)
+        (declare-fun P (Int) Bool)
+        (declare-fun Q (Int) Bool)
+        (declare-const a Int)
+        (declare-const z Int)
+        (assert (> z 100))                                    ; 0: noise
+        (assert (forall ((x Int)) (=> (P x) (< x 10))))       ; 1: needed
+        (assert (forall ((x Int)) (=> (Q x) (P (+ x 5)))))    ; 2: needed
+        (assert (Q a))                                        ; 3: needed
+        (assert (< z 200))                                    ; 4: noise
+        (assert (>= a 5))                                     ; 5: needed
+    )", {0u, 4u});
+
+    // 7. Calling `solve()` on a SAT formula clears `used_assertion_indices()`!
+    {
+        helix_test::SilentLogger log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-assertions", true);
+        HelixSolver hs(opts);
+        std::ostringstream out;
+        SMTLIB2Parser parser(hs, opts, out);
+        parser.parse_string(R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-fun P (U) Bool)
+            (declare-const a U)
+            (assert (P a))
+            (assert (not (P a)))
+        )");
+        fo::FoSolver fo;
+        CHECK(fo.solve(hs.theory(), hs.get_assertions(), false, nullptr) == LBool::UNSAT);
+        CHECK(fo.used_assertion_indices().size() == 2);
+
+        HelixSolver hs_sat(opts);
+        SMTLIB2Parser parser2(hs_sat, opts, out);
+        parser2.parse_string(R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-fun P (U) Bool)
+            (declare-const a U)
+            (assert (P a))
+        )");
+        TimeoutHandler to;
+        to.set_timeout_ms(200);
+        CHECK(fo.solve(hs_sat.theory(), hs_sat.get_assertions(), false, &to) == LBool::UNKNOWN);
+        CHECK(fo.used_assertion_indices().empty());
+    }
+
+    std::cout << "[PASS] test_fo_unsat_core_indices\n";
+    ++g_passed;
+}
+
+static void test_fo_conjecture_otter_strategy_slice() {
+    helix_test::SilentLogger log;
+    OptionMap opts(log, false);
+    opts.set(":print-success", false);
+    opts.set(":produce-assertions", true);
+    HelixSolver hs(opts);
+    std::ostringstream out;
+    SMTLIB2Parser parser(hs, opts, out);
+    parser.parse_string(R"(
+        (set-logic UF)
+        (declare-sort G 0)
+        (declare-fun mul (G G) G)
+        (declare-fun noise (G) G)
+        (declare-const e G)
+        (declare-const a G)
+        (declare-const b G)
+        (assert (forall ((x G)) (= (noise (noise x)) (noise x))))
+        (assert (forall ((x G)) (= (mul e x) x)))
+        (assert (forall ((x G)) (= (mul x e) x)))
+        (assert (forall ((x G) (y G) (z G)) (= (mul (mul x y) z) (mul x (mul y z)))))
+        (assert (forall ((x G)) (= (mul x x) e)))
+        (assert (not (= (mul a b) (mul b a))))
+    )");
+    fo::FoConfig cfg;
+    cfg.goal_symbol_boost = true;
+    cfg.otter_passive_units = true;
+    cfg.smart_selection = true;
+    fo::FoSolver fo(cfg);
+    TimeoutHandler to;
+    to.set_timeout_ms(2000);
+    CHECK(fo.solve(hs.theory(), hs.get_assertions(), false, &to) == LBool::UNSAT);
+    // Noise assertion (index 0) should not be needed!
+    const auto& core = fo.used_assertion_indices();
+    CHECK(std::find(core.begin(), core.end(), 0u) == core.end());
+
+    // SAT soundness under Otter + Conjecture-Relative Weight
+    HelixSolver hs_sat(opts);
+    SMTLIB2Parser parser2(hs_sat, opts, out);
+    parser2.parse_string(R"(
+        (set-logic UF)
+        (declare-sort U 0)
+        (declare-fun f (U) U)
+        (declare-fun P (U) Bool)
+        (declare-const a U)
+        (assert (forall ((x U)) (= (f (f x)) x)))
+        (assert (P a))
+        (assert (not (P (f a))))
+    )");
+    TimeoutHandler to2;
+    to2.set_timeout_ms(300);
+    CHECK(fo.solve(hs_sat.theory(), hs_sat.get_assertions(), false, &to2) == LBool::UNKNOWN);
+
+    std::cout << "[PASS] test_fo_conjecture_otter_strategy_slice\n";
+    ++g_passed;
+}
+
 int run_fo_tests() {
     g_passed = 0;
     test_fo_kbo_and_unification();
@@ -580,6 +1134,11 @@ int run_fo_tests() {
     test_fo_avatar_twin_bool_dt_and_smart_selection();
     test_fo_ur_res_fv_lpo_ground_cc_and_pure_pred();
     test_fo_miniscoping_and_global_subsumption();
+    test_fo_avatar_modulo_helix_theories();
+    test_fo_bce_and_acyclic_def_elimination();
+    test_fo_curried_app_and_extensionality();
+    test_fo_unsat_core_indices();
+    test_fo_conjecture_otter_strategy_slice();
     test_fo_sat_formulas_never_unsat();
     std::cout << "All " << g_passed << " fo unit tests passed!\n";
     return 0;

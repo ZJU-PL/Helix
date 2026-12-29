@@ -51,6 +51,8 @@ struct FoClause {
     std::vector<FoLit> lits;
     // AVATAR split assertion set (sorted unique component IDs).
     std::vector<uint32_t> splits;
+    // Input assertion origin indices (sorted unique 0-based indices into `assertions` for UNSAT cores).
+    std::vector<uint32_t> origins;
     bool is_active = false;
     bool is_dead = false;
     bool is_frozen = false;
@@ -84,8 +86,15 @@ ClauseFV compute_clause_fv(const FoTermArena& arena, const std::vector<FoLit>& l
 // Fast canonical hash of already-normalized literals for duplicate clause lookup.
 uint64_t hash_clause_lits(const std::vector<FoLit>& lits) noexcept;
 
-// Merge two sorted AVATAR split assertion vectors.
+// Merge two sorted AVATAR split assertion vectors (or sorted origin index vectors).
 std::vector<uint32_t> merge_splits(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b);
+
+inline std::vector<uint32_t> merge_origins(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+    return merge_splits(a, b);
+}
+
+// Detect extensionality-like clauses (`X = Y ∨ C`, `2 <= |lits| <= 4`, distinct variables `X != Y`).
+bool is_extensionality_clause(const FoTermArena& arena, const FoClause& cl, uint32_t& out_eq_idx) noexcept;
 
 // Returns true iff sorted vector `sub` is a subset of sorted vector `sup`.
 bool splits_subset(const std::vector<uint32_t>& sub, const std::vector<uint32_t>& sup);

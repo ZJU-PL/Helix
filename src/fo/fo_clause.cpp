@@ -418,6 +418,18 @@ bool splits_subset(const std::vector<uint32_t>& sub, const std::vector<uint32_t>
     return i == sub.size();
 }
 
+bool is_extensionality_clause(const FoTermArena& /*arena*/, const FoClause& cl, uint32_t& out_eq_idx) noexcept {
+    if (cl.lits.size() < 2 || cl.lits.size() > 4) return false;
+    for (size_t i = 0; i < cl.lits.size(); ++i) {
+        const FoLit& l = cl.lits[i];
+        if (l.is_eq && l.positive && is_var(l.lhs) && is_var(l.rhs) && l.lhs != l.rhs) {
+            out_eq_idx = static_cast<uint32_t>(i);
+            return true;
+        }
+    }
+    return false;
+}
+
 namespace {
 
 bool match_lit_backtrack(const FoTermArena& arena,

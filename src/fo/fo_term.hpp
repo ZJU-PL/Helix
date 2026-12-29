@@ -7,6 +7,13 @@
 #include <utility>
 #include <vector>
 
+namespace helix {
+class Theory;
+class Sort;
+class FunctionSymbol;
+class Term;
+} // namespace helix
+
 namespace helix::fo {
 
 using FoSortId = uint16_t;
@@ -35,9 +42,28 @@ struct FoSymInfo {
     bool is_pred = false;
     bool is_skolem = false;
     bool is_ctor = false;
+    bool is_theory = false;
+    bool is_dt_builtin = false;
+    bool is_aux_def = false;
+    bool is_curried_app = false;
     uint32_t precedence = 0;
     uint32_t weight = 1;
     uint32_t freq = 0;
+};
+
+// Lightweight reverse mapping from FO sorts/symbols back to Helix AST nodes.
+// Populated ONLY when interpreted theories (Int/Real/BV/Array) are present;
+// remains completely empty on pure UF/UFDT for zero overhead.
+struct FoTheoryContext {
+    Theory* src_theory = nullptr;
+    bool has_theory = false;
+    FoSortId bool_proxy_sort = 0xFFFFu;
+    FoSymId bool_true_sym = 0xFFFFFFFFu;
+    FoSymId bool_false_sym = 0xFFFFFFFFu;
+    std::vector<Sort*> sort_to_helix;             // FoSortId -> Sort* (nullptr for @fo_bool)
+    std::vector<uint8_t> sort_is_theory;          // 1 iff Int/Real/BV/Array
+    std::vector<FunctionSymbol*> sym_to_helix_fn; // FoSymId -> FunctionSymbol* (nullptr for const/skolem/aux)
+    std::vector<Term*> sym_to_helix_const;        // FoSymId -> ConstantTerm* (numeral/decimal/BV const)
 };
 
 struct FoAppNode {
@@ -138,7 +164,10 @@ public:
                     FoSortId ret_sort,
                     bool is_pred,
                     bool is_skolem = false,
-                    bool is_ctor = false);
+                    bool is_ctor = false,
+                    bool is_theory = false,
+                    bool is_dt_builtin = false,
+                    bool is_aux_def = false);
 
     FoTermId mk_app(FoSymId sym, std::span<const FoTermId> args);
     FoTermId mk_const(FoSymId sym) { return mk_app(sym, {}); }
@@ -170,7 +199,10 @@ public:
     uint32_t num_sorts() const noexcept { return static_cast<uint32_t>(sort_names_.size()); }
     uint32_t num_nodes() const noexcept { return static_cast<uint32_t>(nodes_.size()); }
 
-    // Assign symbol precedences based on arity, Skolem status, and frequency.
+    // Detect dominant curried application symbols (e.g. `app(f, x)` / `hAPP(f, x)` / scrambled binary apps).
+    void detect_curried_apps();
+
+    // Assign symbol precedences based on arity, Skolem status, curried app role, and frequency.
     void assign_kbo_precedences(PrecOrder mode = PrecOrder::InvFreq);
 
     void set_ordering(TermOrdering ord) noexcept { ordering_ = ord; }
