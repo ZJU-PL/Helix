@@ -930,147 +930,44 @@ void test_phase1_reductions() {
 void test_phase2_core_word_eqs_and_slia() {
     // 1. Basic word equations & prefix/suffix unification (QF_S + --check-models)
     {
-        std::string res = run_smt(
-            "(set-logic QF_S)\n"
-            "(declare-const x String)\n"
-            "(declare-const y String)\n"
-            "(assert (= (str.++ x \"ab\") \"cab\"))\n"
-            "(assert (= (str.++ \"c\" y) (str.++ x \"def\")))\n"
-            "(check-sat)\n");
-        chk_s(trim(res) == "sat", "basic QF_S word equation SAT, got: " + res);
+        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_01.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic QF_S)\n"
-            "(declare-const x String)\n"
-            "(declare-const y String)\n"
-            "(assert (= (str.++ \"a\" x) (str.++ \"b\" y)))\n"
-            "(check-sat)\n");
-        chk_s(trim(res) == "unsat", "prefix mismatch UNSAT, got: " + res);
+        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_02.smt2
     }
     {
         // Multi-variable Nielsen splitting
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(declare-const y String)\n"
-            "(assert (= (str.++ x y) (str.++ y x)))\n"
-            "(assert (= (str.len x) 2))\n"
-            "(assert (= (str.len y) 3))\n"
-            "(assert (distinct x \"aa\"))\n"
-            "(check-sat)\n");
-        chk_s(trim(res) == "sat", "commuting xy=yx with len 2,3 SAT, got: " + res);
+        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_03.smt2
     }
     {
         // a ++ b = c ++ d with len(a) = len(c) and a != c -> UNSAT
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const a String)\n"
-            "(declare-const b String)\n"
-            "(declare-const c String)\n"
-            "(declare-const d String)\n"
-            "(assert (= (str.++ a b) (str.++ c d)))\n"
-            "(assert (= (str.len a) (str.len c)))\n"
-            "(assert (distinct a c))\n"
-            "(check-sat)\n");
-        chk_s(trim(res) == "unsat", "a++b = c++d & len(a)=len(c) & a!=c UNSAT, got: " + res);
+        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_04.smt2
     }
 
     // 2. S-Cycle detection
     {
-        std::string res = run_smt(
-            "(set-logic QF_S)\n"
-            "(declare-const x String)\n"
-            "(assert (= x (str.++ \"a\" x)))\n"
-            "(check-sat)\n");
-        chk_s(trim(res) == "unsat", "direct cycle x = \"a\"++x UNSAT, got: " + res);
+        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_05.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic QF_S)\n"
-            "(declare-const x String)\n"
-            "(declare-const y String)\n"
-            "(assert (= x (str.++ y \"a\")))\n"
-            "(assert (= y (str.++ x \"b\")))\n"
-            "(check-sat)\n");
-        chk_s(trim(res) == "unsat", "mutual cycle x=y++\"a\", y=x++\"b\" UNSAT, got: " + res);
+        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_06.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic QF_S)\n"
-            "(declare-const x String)\n"
-            "(declare-const y String)\n"
-            "(assert (= x (str.++ y x)))\n"
-            "(push 1)\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (distinct y \"\"))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "sat\nunsat\n", "cycle x=y++x forces y=\"\", got: " + res);
+        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_07.smt2
     }
 
     // 3. QF_SLIA lengths, non-negativity, empty equivalence, cardinality
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(declare-const y String)\n"
-            "(push 1)\n"
-            "(assert (< (str.len x) 0))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (= (str.len x) 0))\n"
-            "(assert (distinct x \"\"))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (= (str.len x) 0))\n"
-            "(assert (= (str.len y) 0))\n"
-            "(assert (distinct x y))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (= (str.len (str.++ x y)) 5))\n"
-            "(assert (= (str.len x) 2))\n"
-            "(assert (= y \"abc\"))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "unsat\nunsat\nunsat\nsat\n", "QF_SLIA length invariants & cardinality, got: " + res);
+        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_08.smt2
     }
 
     // 4. Disequalities & distinct length-1 strings (verified by --check-models)
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const a String)\n"
-            "(declare-const b String)\n"
-            "(declare-const c String)\n"
-            "(declare-const d String)\n"
-            "(assert (= (str.len a) 1))\n"
-            "(assert (= (str.len b) 1))\n"
-            "(assert (= (str.len c) 1))\n"
-            "(assert (= (str.len d) 1))\n"
-            "(assert (distinct a b c d))\n"
-            "(check-sat)\n");
-        chk_s(trim(res) == "sat", "4 distinct len-1 strings SAT with model check, got: " + res);
+        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_09.smt2
     }
 
     // 5. Incremental push/pop and check-sat-assuming
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(declare-const p Bool)\n"
-            "(declare-const q Bool)\n"
-            "(assert (=> p (= x \"hello\")))\n"
-            "(assert (=> q (= (str.len x) 3)))\n"
-            "(check-sat-assuming (p q))\n"
-            "(check-sat-assuming (p (not q)))\n"
-            "(check-sat-assuming ((not p) q))\n");
-        chk_s(res == "unsat\nsat\nsat\n", "check-sat-assuming UNSAT/SAT/SAT, got: " + res);
+        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_10.smt2
     }
 
     // 6. Proof & interpolant mode guard (must reject cleanly without crash)
@@ -1093,29 +990,11 @@ void test_phase2_core_word_eqs_and_slia() {
 
     // 7. Parikh Refuter (unsat letter-count/parity contradictions + sound SAT non-refutation)
     {
-        std::string res1 = run_smt(
-            "(set-logic QF_S)\n"
-            "(declare-const x String)\n"
-            "(declare-const y String)\n"
-            "(assert (= (str.++ x \"a\" y) (str.++ y \"b\" x)))\n"
-            "(check-sat)\n");
-        chk_s(trim(res1) == "unsat", "Parikh letter-count contradiction x++a++y = y++b++x UNSAT, got: " + res1);
+        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_11.smt2
 
-        std::string res2 = run_smt(
-            "(set-logic QF_S)\n"
-            "(declare-const x String)\n"
-            "(declare-const y String)\n"
-            "(assert (= (str.++ x x \"a\") (str.++ y y)))\n"
-            "(check-sat)\n");
-        chk_s(trim(res2) == "unsat", "Parikh parity contradiction xx++a = yy UNSAT, got: " + res2);
+        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_12.smt2
 
-        std::string res3 = run_smt(
-            "(set-logic QF_S)\n"
-            "(declare-const x String)\n"
-            "(declare-const y String)\n"
-            "(assert (= (str.++ x \"ab\" y) (str.++ y \"ba\" x)))\n"
-            "(check-sat)\n");
-        chk_s(trim(res3) == "sat", "SAT word equation x++ab++y = y++ba++x must not be falsely refuted, got: " + res3);
+        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_13.smt2
     }
 
     // 8. Empty assertion QF_S produces valid model
@@ -1151,169 +1030,41 @@ void test_phase3_extf_and_periodic() {
 
     // 2. Ostrich PeriodicRewriter end-to-end tests
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(declare-const y String)\n"
-            "(assert (str.in_re x (re.* (str.to_re \"ab\"))))\n"
-            "(assert (str.in_re y (re.* (str.to_re \"ab\"))))\n"
-            "(push 1)\n"
-            "(assert (not (str.contains x y)))\n"
-            "(assert (>= (str.len x) (str.len y)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (not (str.prefixof x y)))\n"
-            "(assert (<= (str.len x) (str.len y)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (not (str.suffixof x y)))\n"
-            "(assert (<= (str.len x) (str.len y)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (distinct x y))\n"
-            "(assert (= (str.len x) (str.len y)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (not (str.contains x y)))\n"
-            "(assert (< (str.len x) (str.len y)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "unsat\nunsat\nunsat\nunsat\nsat\n", "PeriodicRewriter collapses, got: " + res);
+        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_01.smt2
     }
     {
         // Fine-Wilf root conflict: x in (ab)* /\ x in (ba)* /\ x != "" -> UNSAT
-        std::string res = run_smt(
-            "(set-logic QF_S)\n"
-            "(declare-const x String)\n"
-            "(assert (str.in_re x (re.* (str.to_re \"ab\"))))\n"
-            "(assert (str.in_re x (re.* (str.to_re \"ba\"))))\n"
-            "(assert (distinct x \"\"))\n"
-            "(check-sat)\n");
-        chk_s(trim(res) == "unsat", "Fine-Wilf root conflict UNSAT, got: " + res);
+        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_02.smt2
     }
 
     // 3. str.contains / str.prefixof / str.suffixof
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(push 1)\n"
-            "(assert (str.contains x \"ab\"))\n"
-            "(assert (str.contains x \"bc\"))\n"
-            "(assert (= (str.len x) 3))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (str.contains x \"ab\"))\n"
-            "(assert (str.contains x \"cd\"))\n"
-            "(assert (= (str.len x) 3))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (str.prefixof \"ab\" x))\n"
-            "(assert (str.suffixof \"bc\" x))\n"
-            "(assert (= (str.len x) 3))\n"
-            "(assert (distinct x \"abc\"))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "sat\nunsat\nunsat\n", "contains/prefixof/suffixof, got: " + res);
+        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_03.smt2
     }
 
     // 4. str.at / str.substr / str.indexof / str.replace / str.replace_all
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(assert (= (str.substr x 1 3) \"bcd\"))\n"
-            "(assert (= (str.at x 0) \"a\"))\n"
-            "(assert (= (str.len x) 4))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (distinct x \"abcd\"))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "sat\nunsat\n", "substr + at reconstruction, got: " + res);
+        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_04.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(assert (= (str.indexof x \"a\" 0) 2))\n"
-            "(assert (= (str.len x) 3))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (= (str.at x 1) \"a\"))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "sat\nunsat\n", "indexof leftmost semantics, got: " + res);
+        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_05.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(assert (= (str.replace x \"a\" \"bb\") \"cbbd\"))\n"
-            "(assert (str.contains x \"a\"))\n"
-            "(check-sat)\n");
-        chk_s(trim(res) == "sat", "str.replace SAT with model check, got: " + res);
+        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_06.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(assert (= (str.replace_all x \"a\" \"b\") \"bbb\"))\n"
-            "(assert (= (str.len x) 3))\n"
-            "(assert (str.contains x \"a\"))\n"
-            "(check-sat)\n");
-        chk_s(trim(res) == "sat", "str.replace_all SAT with model check, got: " + res);
+        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_07.smt2
     }
 
     // 5. str.< / str.<= / str.is_digit / str.to_code / str.from_code / str.to_int / str.from_int
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const c String)\n"
-            "(assert (str.< \"a\" c \"c\"))\n"
-            "(assert (= (str.len c) 1))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (distinct c \"b\"))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "sat\nunsat\n", "str.< between a and c, got: " + res);
+        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_08.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const c String)\n"
-            "(declare-const n Int)\n"
-            "(assert (str.is_digit c))\n"
-            "(assert (= (str.to_code c) 53))\n"
-            "(assert (= (str.from_code n) \"A\"))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (or (distinct c \"5\") (distinct n 65)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "sat\nunsat\n", "is_digit + to_code + from_code, got: " + res);
+        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_09.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const s String)\n"
-            "(declare-const n Int)\n"
-            "(assert (= (str.to_int s) 42))\n"
-            "(assert (= (str.len s) 2))\n"
-            "(assert (= (str.from_int n) \"123\"))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (or (distinct s \"42\") (distinct n 123)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "sat\nunsat\n", "to_int + from_int, got: " + res);
+        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_10.smt2
     }
 
     std::cout << "[PASS] test_phase3_extf_and_periodic\n";
@@ -1371,83 +1122,21 @@ void test_phase4_regex_symbolic_derive_and_len_abs() {
 
     // 2. End-to-end SMT-LIB regex ops (re.inter, re.comp, re.diff, re.range, Unicode, re.^, re.loop)
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(assert (str.in_re x (re.inter (re.* (re.range \"a\" \"z\"))\n"
-            "                               (re.comp (re.++ re.all (str.to_re \"a\") re.all)))))\n"
-            "(assert (= (str.len x) 3))\n"
-            "(check-sat)\n");
-        chk_s(trim(res) == "sat", "re.inter + re.comp + len SAT with model check, got: " + res);
+        // Moved to tests/regress/strings/unit_phase4_regex_symbolic_derive_and_len_abs_01.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic QF_S)\n"
-            "(declare-const x String)\n"
-            "(push 1)\n"
-            "(assert (str.in_re x (re.range \"a\" \"f\")))\n"
-            "(assert (not (str.in_re x (re.range \"a\" \"z\"))))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (str.in_re x (re.range \"0\" \"9\")))\n"
-            "(assert (str.in_re x (re.range \"a\" \"z\")))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "unsat\nunsat\n", "regex inclusion & disjointness conflicts, got: " + res);
+        // Moved to tests/regress/strings/unit_phase4_regex_symbolic_derive_and_len_abs_02.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(assert (str.in_re x (re.range \"\\u{1f600}\" \"\\u{1f605}\")))\n"
-            "(assert (= (str.to_code x) 128515))\n"
-            "(check-sat)\n");
-        chk_s(trim(res) == "sat", "Unicode re.range + str.to_code SAT with model check, got: " + res);
+        // Moved to tests/regress/strings/unit_phase4_regex_symbolic_derive_and_len_abs_03.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(assert (str.in_re x ((_ re.^ 3) (re.range \"0\" \"9\"))))\n"
-            "(push 1)\n"
-            "(assert (= (str.len x) 3))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (= (str.len x) 4))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "sat\nunsat\n", "(_ re.^ 3) with len 3 SAT / len 4 UNSAT, got: " + res);
+        // Moved to tests/regress/strings/unit_phase4_regex_symbolic_derive_and_len_abs_04.smt2
     }
 
     // 3. Ostrich RegexLengthAbs (periodicity, min_len, max_len, narrow interval)
     {
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(push 1)\n"
-            "(assert (str.in_re x (re.* (str.to_re \"abc\"))))\n"
-            "(assert (= (str.len x) 10))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (str.in_re x (re.* (str.to_re \"abc\"))))\n"
-            "(assert (= (str.len x) 9))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (str.in_re x ((_ re.loop 1 3) (str.to_re \"ab\"))))\n"
-            "(assert (= (str.len x) 8))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (str.in_re x (re.union (str.to_re \"a\") (str.to_re \"aaaaa\"))))\n"
-            "(assert (>= (str.len x) 2))\n"
-            "(assert (<= (str.len x) 4))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "unsat\nsat\nunsat\nunsat\n", "Ostrich RegexLengthAbs tests, got: " + res);
+        // Moved to tests/regress/strings/unit_phase4_regex_symbolic_derive_and_len_abs_05.smt2
     }
 
     std::cout << "[PASS] test_phase4_regex_symbolic_derive_and_len_abs\n";
@@ -1459,137 +1148,46 @@ void test_phase4_regex_symbolic_derive_and_len_abs() {
 void test_phase5_combined_logics_and_models() {
     // 1. QF_UFSLIA (UF + Strings + Regex + LIA + --check-models)
     {
-        std::string res = run_smt(
-            "(set-logic QF_UFSLIA)\n"
-            "(declare-fun f (String) Int)\n"
-            "(declare-const x String)\n"
-            "(declare-const y String)\n"
-            "(assert (= (f x) 1))\n"
-            "(assert (= (f y) 2))\n"
-            "(assert (str.in_re x (re.+ (re.range \"a\" \"z\"))))\n"
-            "(assert (str.in_re y (re.+ (re.range \"a\" \"z\"))))\n"
-            "(assert (= (str.len x) 1))\n"
-            "(assert (= (str.len y) 1))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (= x y))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "sat\nunsat\n", "QF_UFSLIA UF+Strings+Regex+LIA, got: " + res);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_01.smt2
     }
 
     // 2. QF_AUFSLIA (Arrays over String keys/values + UF + LIA + --check-models)
     {
-        std::string res = run_smt(
-            "(set-logic QF_AUFSLIA)\n"
-            "(declare-const a (Array String Int))\n"
-            "(declare-const x String)\n"
-            "(declare-const y String)\n"
-            "(assert (= (str.++ x \"b\") \"ab\"))\n"
-            "(assert (= y \"a\"))\n"
-            "(push 1)\n"
-            "(assert (= (select (store a x 42) y) 42))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (distinct (select (store a x 42) y) 42))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "sat\nunsat\n", "QF_AUFSLIA Arrays+Strings, got: " + res);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_02.smt2
     }
 
     // 3. Regressions: compound NF negated regex (Norn/ChunkSplit), RegLan equality, feature-flag toggles
     {
         // Compound NF negated regex inclusion -> UNSAT (Norn/ChunkSplit regression)
-        std::string res = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(assert (str.in_re x (re.* (re.union (str.to_re \"a\") (str.to_re \"b\")))))\n"
-            "(assert (not (str.in_re (str.++ x \"z\")\n"
-            "              (re.* (re.union (str.to_re \"z\") (str.to_re \"a\") (str.to_re \"b\") (str.to_re \"c\"))))))\n"
-            "(check-sat)\n");
-        chk_s(trim(res) == "unsat", "Norn/ChunkSplit compound NF negated regex UNSAT, got: " + res);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_03.smt2
     }
     {
         // Ground RegLan equalities & disequalities with --check-models
-        std::string res = run_smt(
-            "(set-logic QF_S)\n"
-            "(push 1)\n"
-            "(assert (= (re.inter (re.range \"a\" \"z\") (re.range \"0\" \"9\")) re.none))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (= (re.range \"a\" \"z\") (re.range \"0\" \"9\")))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "sat\nunsat\n", "RegLan equality SAT/UNSAT with model check, got: " + res);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_04.smt2
     }
     {
         // Feature-flag toggles (:strings-periodic, :strings-len-abs, :strings-parikh off)
-        std::string res = run_smt(
-            "(set-option :strings-periodic false)\n"
-            "(set-option :strings-len-abs false)\n"
-            "(set-option :strings-parikh false)\n"
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(assert (str.in_re x (re.* (str.to_re \"ab\"))))\n"
-            "(assert (= (str.len x) 4))\n"
-            "(check-sat)\n");
-        chk_s(trim(res) == "sat", "Strings solved cleanly with fusion flags disabled, got: " + res);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_05.smt2
     }
 
     // 4. Regressions from cvc5 string regression suite (#51)
     {
         // #51.1: Comp(kReEps) inside re.comp(re.++ (re.* re.allchar) (re.range "a" "z"))
-        std::string r1 = run_smt(
-            "(set-logic QF_S)\n"
-            "(assert (str.in_re \"a\" (re.comp (re.++ (re.* re.allchar) (re.range \"a\" \"z\")))))\n"
-            "(check-sat)\n");
-        chk_s(trim(r1) == "unsat", "#51.1 Comp(eps) in mk_inter UNSAT, got: " + r1);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_06.smt2
 
         // #51.2: indexof with unconditional substr in condition (issue11890-eec-model)
-        std::string r2 = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-fun x () String)\n"
-            "(declare-fun y () String)\n"
-            "(assert (= y (str.++ \"a\" x)))\n"
-            "(assert (not (= (str.indexof y x 1) 1)))\n"
-            "(check-sat)\n");
-        chk_s(trim(r2) == "unsat", "#51.2 indexof branch-guard UNSAT, got: " + r2);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_07.smt2
 
         // #51.3: RegLan equivalence congruence in UF and Datatypes
-        std::string r3a = run_smt(
-            "(set-logic ALL)\n"
-            "(declare-fun f (RegLan) Int)\n"
-            "(assert (not (= (f (re.++ (re.* (str.to_re \"A\")) (str.to_re \"A\")))\n"
-            "                (f (re.+ (str.to_re \"A\"))))))\n"
-            "(check-sat)\n");
-        chk_s(trim(r3a) == "unsat", "#51.3a RegLan UF congruence UNSAT, got: " + r3a);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_08.smt2
 
-        std::string r3b = run_smt(
-            "(set-logic ALL)\n"
-            "(declare-datatype List ((cons (head RegLan) (tail List)) (nil)))\n"
-            "(assert (not (= (cons (re.++ (re.* (str.to_re \"A\")) (str.to_re \"A\")) nil)\n"
-            "                (cons (re.+ (str.to_re \"A\")) nil))))\n"
-            "(check-sat)\n");
-        chk_s(trim(r3b) == "unsat", "#51.3b RegLan DT congruence UNSAT, got: " + r3b);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_09.smt2
 
         // #51.4: Huge unmaterializable string length (> 10^6) under --check-models
-        std::string r4 = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(assert (= (str.len x) 1000000000000))\n"
-            "(check-sat)\n");
-        chk_s(trim(r4) == "sat", "#51.4 huge string length SAT without false model error, got: " + r4);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_10.smt2
 
         // #51.5: SMT-LIB 2.6 (_ char #xH) hex-indexed character literals
-        std::string r5 = run_smt(
-            "(set-logic QF_S)\n"
-            "(assert (= (_ char #x0D4) \"\\u00d4\"))\n"
-            "(assert (= (_ char #xAF) \"\\u{af}\"))\n"
-            "(assert (= (_ char #x2FFFF) \"\\u{2ffff}\"))\n"
-            "(check-sat)\n");
-        chk_s(trim(r5) == "sat", "#51.5 (_ char #xH) SAT, got: " + r5);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_11.smt2
 
         // #61: Incremental push/pop pending_len_intro_ & distinct model regressions (smtfuzz s101970, s102978)
         std::string r6a = run_smt(
@@ -1605,30 +1203,11 @@ void test_phase5_combined_logics_and_models() {
             "(check-sat)\n");
         chk_s(r6a == "sat\nsat\nsat\nsat\n", "#61a incremental push/pop distinct s101970, got: " + r6a);
 
-        std::string r6b = run_smt(
-            "(set-logic QF_S)\n"
-            "(declare-fun v2 () Bool)\n"
-            "(declare-fun str2 () String)(declare-fun str8 () String)(declare-fun str9 () String)\n"
-            "(declare-fun str10 () String)(declare-fun str12 () String)(declare-fun str13 () String)\n"
-            "(assert (=> v2 (str.in_re str12 (str.to_re str10))))\n"
-            "(assert (distinct str8 (str.++ str9 str2)))\n"
-            "(push 1)(check-sat)(pop 1)\n"
-            "(assert (=> (str.in_re str13 (str.to_re str10)) (str.in_re str8 re.all)))\n"
-            "(check-sat)\n");
-        chk_s(r6b == "sat\nsat\n", "#61b incremental push/pop distinct s102978, got: " + r6b);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_12.smt2
 
         // #62a: Soundness regression for emit_guarded_concl preserving all AND conjuncts on conflict
         //       (previously dropped trailing conjuncts permanently after lemma_seen_ recorded them).
-        std::string r62a = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-fun x () String)\n"
-            "(assert (not (= (let ((a (re.* re.allchar))) "
-            "  (str.in_re x (re.++ re.allchar a (str.to_re \"AC\") a (str.to_re \"CA\") a)))\n"
-            "  (let ((i (str.indexof x \"AC\" 1))) "
-            "  (and (not (= i (- 1))) (not (= (str.indexof x \"CA\" (+ i 2)) (- 1))))))))\n"
-            "(assert (<= (str.len x) 6))\n"
-            "(check-sat)\n");
-        chk_s(trim(r62a) == "unsat", "#62a emit_guarded_concl soundness UNSAT, got: " + r62a);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_13.smt2
 
         // #62b: Deeply nested (- (- ... (str.len x) 1) ... 1) affine cancellation soundness (> 32 deep)
         {
@@ -1644,122 +1223,37 @@ void test_phase5_combined_logics_and_models() {
         }
 
         // #62c: Large bounded regex loop (ReDoS attack template) with --check-models structural match
-        std::string r62c = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-fun x1 () RegLan)(declare-fun x2 () RegLan)(declare-fun x3 () RegLan)\n"
-            "(declare-fun s1 () String)(declare-fun s2 () String)(declare-fun s3 () String)\n"
-            "(assert (= x1 (re.++ (re.* re.allchar) (str.to_re \"Mobile\") (re.* re.allchar))))\n"
-            "(assert (= x2 (re.++ (str.to_re \"Mozilla\") "
-            "  (re.union (str.to_re \" \") (re.inter re.allchar (re.comp (str.to_re \" \")))) re.all)))\n"
-            "(assert (= x3 (str.to_re \"!!\")))\n"
-            "(assert (str.in_re s1 (re.++ x2 ((_ re.loop 5000 5000) x1) x3)))\n"
-            "(assert (str.in_re s2 x3))\n"
-            "(assert (= s3 (str.++ s1 s2)))\n"
-            "(assert (<= 1 (str.len s2)))\n"
-            "(check-sat)\n");
-        chk_s(trim(r62c) == "sat", "#62c large re.loop 5000 SAT+model, got: " + r62c);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_14.smt2
 
         // #62d: Subsequence-intersection non-emptiness & re.all/re.allchar commutation
-        std::string r62d = run_smt(
-            "(set-logic QF_S)\n"
-            "(assert (= (re.inter "
-            "  (re.++ re.all re.allchar re.all (str.to_re \"ab\") re.all (str.to_re \"cd\") re.all) "
-            "  (re.++ re.all (str.to_re \"xy\") re.all re.allchar re.all (str.to_re \"z\"))) re.none))\n"
-            "(check-sat)\n");
-        chk_s(trim(r62d) == "unsat", "#62d subsequence intersection non-empty => UNSAT, got: " + r62d);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_15.smt2
 
         // #62e: Commuted (+) canonicalization & indexof/substr split collapse
-        std::string r62e = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-fun s () String)\n"
-            "(assert (str.contains s \"@\"))\n"
-            "(assert (= (str.substr s 0 (str.indexof s \"@\" 0)) \"alice\"))\n"
-            "(assert (= (str.substr s (+ 1 (str.indexof s \"@\" 0)) "
-            "           (- (str.len s) (+ (str.indexof s \"@\" 0) 1))) \"example.com\"))\n"
-            "(assert (not (= s \"alice@example.com\")))\n"
-            "(check-sat)\n");
-        chk_s(trim(r62e) == "unsat", "#62e indexof/substr split collapse UNSAT, got: " + r62e);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_16.smt2
 
         // #63a: Wave 5A — Star(C) \cap .+ == C+, (C+)^{lo,hi} == C^{lo,lo} ++ C*, ReDoS loop 5000
-        std::string r63a = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-fun s () String)\n"
-            "(assert (str.in_re s (re.++ (str.to_re \"/\") "
-            "  ((_ re.loop 5000 5000) (re.inter (re.* (re.range \"a\" \"z\")) (re.++ re.allchar re.all))) "
-            "  (str.to_re \"!\"))))\n"
-            "(assert (= (str.len s) 5002))\n"
-            "(check-sat)\n");
-        chk_s(trim(r63a) == "sat", "#63a Wave 5A ReDoS loop 5000 SAT+model, got: " + r63a);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_17.smt2
 
         // #63b: Wave 5B — str.at/substr/prefixof/contains rewrites & CharClass* -> to_code propagation
-        std::string r63b = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-fun x () String)\n"
-            "(assert (str.in_re x (re.+ (re.range \"0\" \"1\"))))\n"
-            "(assert (>= (str.len x) 2))\n"
-            "(assert (>= (ite (str.prefixof \"-\" (str.at x (- (str.len x) 2))) "
-            "  (- (str.to_int (str.substr (str.at x (- (str.len x) 2)) 1 (- (str.len (str.at x (- (str.len x) 2))) 1)))) "
-            "  (str.to_int (str.at x (- (str.len x) 2)))) 3))\n"
-            "(check-sat)\n");
-        chk_s(trim(r63b) == "unsat", "#63b Wave 5B binary-digit to_code bound UNSAT, got: " + r63b);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_18.smt2
 
         // #63c: Wave 5B — str.contains(const, str.at(x, i)) -> regex + nested substr collapse
-        std::string r63c = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-fun x () String)\n"
-            "(assert (str.contains \"0123456789ABCDEFabcdef\" (str.at x 2)))\n"
-            "(assert (= (str.at x 2) \"g\"))\n"
-            "(check-sat)\n");
-        chk_s(trim(r63c) == "unsat", "#63c Wave 5B hex contains(const, str.at) UNSAT, got: " + r63c);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_19.smt2
 
         // #63d: Wave 5B — str.to_int(x) > 0 <=> [0-9]* [1-9] [0-9]* + ite comparison push
-        std::string r63d = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-fun x () String)\n"
-            "(assert (str.in_re x (re.+ (str.to_re \"0\"))))\n"
-            "(assert (> (ite (str.prefixof \"-\" x) (- (str.to_int (str.substr x 1 (- (str.len x) 1)))) (str.to_int x)) 0))\n"
-            "(check-sat)\n");
-        chk_s(trim(r63d) == "unsat", "#63d Wave 5B to_int > 0 regex rewrite UNSAT, got: " + r63d);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_20.smt2
 
         // #63e: Wave 5B — str.replace_re_all(x, re.allchar, "") -> ""
-        std::string r63e = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-fun x () String)\n"
-            "(assert (= (str.replace_re_all x (re.inter re.allchar (re.* re.allchar)) \"\") \"a\"))\n"
-            "(check-sat)\n");
-        chk_s(trim(r63e) == "unsat", "#63e Wave 5B replace_re_all(x, allchar, \"\") UNSAT, got: " + r63e);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_21.smt2
 
         // #63f: Wave 5B — leftmost str.replace collapse after str.indexof (Python .lower())
-        std::string r63f = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-fun x () String)\n"
-            "(assert (str.contains x \"V\"))\n"
-            "(assert (let ((i (+ (str.indexof x \"V\" 0) 1))) "
-            "  (let ((y (str.++ (str.replace (str.substr x 0 i) \"V\" \"v\") (str.substr x i (- (str.len x) i))))) "
-            "    (and (not (str.contains (str.substr x i (- (str.len x) i)) \"V\")) (str.contains y \"V\")))))\n"
-            "(check-sat)\n");
-        chk_s(trim(r63f) == "unsat", "#63f Wave 5B leftmost str.replace collapse UNSAT, got: " + r63f);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_22.smt2
 
         // #63g: Wave 5B — staged replace_all base-case polarity & singular-concat safe witness leaf
-        std::string r63g = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-fun x () String)(declare-fun y () String)(declare-fun z () String)\n"
-            "(declare-fun p () String)(declare-fun q () String)\n"
-            "(assert (= y (str.replace_all x \"\\\\r\" \"\")))\n"
-            "(assert (= z (str.replace_all y \"\\\\n\" \"\")))\n"
-            "(assert (= z (str.++ p z q)))\n"
-            "(assert (str.in_re z (re.++ (str.to_re \"exec\") (re.+ (re.union (str.to_re \"s\") (str.to_re \"+\"))) (str.to_re \"p\"))))\n"
-            "(assert (> (+ (str.len x) (str.len z)) 50))\n"
-            "(check-sat)\n");
-        chk_s(trim(r63g) == "sat", "#63g Wave 5B staged replace_all + safe leaf SAT+model, got: " + r63g);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_23.smt2
 
         // #63h: Wave 5C — Parikh character-histogram refutation on balanced-var prefix (Kepler)
-        std::string r63h = run_smt(
-            "(set-logic QF_SLIA)\n"
-            "(declare-fun x1 () String)(declare-fun x2 () String)(declare-fun x3 () String)(declare-fun x4 () String)\n"
-            "(assert (= (str.++ x2 \"abbcd\" x3 x1) (str.++ x3 \"cbbaa\" x2 \"ab\" x4)))\n"
-            "(check-sat)\n");
-        chk_s(trim(r63h) == "unsat", "#63h Wave 5C Parikh histogram prefix refutation UNSAT, got: " + r63h);
+        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_24.smt2
 
         // #63i: Wave 5C — multi-component Star(CharClass) NF decomposition & linear-time large concat
         {
@@ -1774,188 +1268,58 @@ void test_phase5_combined_logics_and_models() {
 
         // #64a: MorphismSolver — 1-char replace_all pre-image SAT (RNA-style 4-step chain)
         {
-            std::string r64a = run_smt(
-                "(set-logic QF_S)\n"
-                "(declare-fun x0 () String)(declare-fun x1 () String)\n"
-                "(declare-fun x2 () String)(declare-fun x3 () String)(declare-fun x4 () String)\n"
-                "(assert (= x1 (str.replace_all x0 \"u\" \"A\")))\n"
-                "(assert (= x2 (str.replace_all x1 \"a\" \"T\")))\n"
-                "(assert (= x3 (str.replace_all x2 \"g\" \"C\")))\n"
-                "(assert (= x4 (str.replace_all x3 \"c\" \"G\")))\n"
-                "(assert (= x4 \"ACGTACGTACGTACGT\"))\n"
-                "(assert (str.contains x0 \"ugca\"))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64a) == "sat", "#64a MorphismSolver RNA pre-image SAT+model, got: " + r64a);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_25.smt2
         }
 
         // #64b: MorphismSolver — 1-char replace_all pre-image UNSAT (impossible contains)
         {
-            std::string r64b = run_smt(
-                "(set-logic QF_S)\n"
-                "(declare-fun x0 () String)(declare-fun x1 () String)\n"
-                "(declare-fun x2 () String)(declare-fun x3 () String)(declare-fun x4 () String)\n"
-                "(assert (= x1 (str.replace_all x0 \"u\" \"A\")))\n"
-                "(assert (= x2 (str.replace_all x1 \"a\" \"T\")))\n"
-                "(assert (= x3 (str.replace_all x2 \"g\" \"C\")))\n"
-                "(assert (= x4 (str.replace_all x3 \"c\" \"G\")))\n"
-                "(assert (= x4 \"ACGTACGTACGTACGT\"))\n"
-                "(assert (str.contains x0 \"gggg\"))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64b) == "unsat", "#64b MorphismSolver RNA pre-image UNSAT, got: " + r64b);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_26.smt2
         }
 
         // #64c: MorphismSolver — equal-length chain & str.at char-map projection (transducer-plus)
         {
-            std::string r64c = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun s () String)(declare-fun t1 () String)(declare-fun t2 () String)\n"
-                "(declare-fun i () Int)\n"
-                "(assert (= t1 (str.replace_all s \"a\" \"A\")))\n"
-                "(assert (= t2 (str.replace_all t1 \"b\" \"B\")))\n"
-                "(assert (= (str.at s i) \"a\"))\n"
-                "(assert (not (= (str.at t2 i) \"A\")))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64c) == "unsat", "#64c MorphismSolver str.at char-map projection UNSAT, got: " + r64c);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_27.smt2
         }
 
         // #64d: MorphismSolver — PCP homomorphism equality SAT & M-gram UNSAT
         {
             // Classic SAT PCP instance: 2->(1, 111), 3->(10111, 10), 4->(10, 0) => witness "3224"
-            std::string r64d_sat = run_smt(
-                "(set-logic QF_S)\n"
-                "(declare-fun x () String)\n"
-                "(declare-fun a1 () String)(declare-fun a2 () String)(declare-fun a3 () String)\n"
-                "(declare-fun b1 () String)(declare-fun b2 () String)(declare-fun b3 () String)\n"
-                "(assert (str.in_re x (re.+ (re.union (str.to_re \"2\") (str.to_re \"3\") (str.to_re \"4\")))))\n"
-                "(assert (= a1 (str.replace_all x \"2\" \"1\")))\n"
-                "(assert (= a2 (str.replace_all a1 \"3\" \"10111\")))\n"
-                "(assert (= a3 (str.replace_all a2 \"4\" \"10\")))\n"
-                "(assert (= b1 (str.replace_all x \"2\" \"111\")))\n"
-                "(assert (= b2 (str.replace_all b1 \"3\" \"10\")))\n"
-                "(assert (= b3 (str.replace_all b2 \"4\" \"0\")))\n"
-                "(assert (= a3 b3))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64d_sat) == "sat", "#64d MorphismSolver PCP SAT+model, got: " + r64d_sat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_28.smt2
 
             // Infinite-state PCP(3,4) UNSAT instance (from pcp-3-4-hard) refuted by M-gram abstraction:
             // 2->(1111, 111), 3->(0000, 110), 4->(00, 0000)
-            std::string r64d_unsat = run_smt(
-                "(set-logic QF_S)\n"
-                "(declare-fun x () String)\n"
-                "(declare-fun a1 () String)(declare-fun a2 () String)(declare-fun a3 () String)\n"
-                "(declare-fun b1 () String)(declare-fun b2 () String)(declare-fun b3 () String)\n"
-                "(assert (str.in_re x (re.+ (re.union (str.to_re \"2\") (str.to_re \"3\") (str.to_re \"4\")))))\n"
-                "(assert (= a1 (str.replace_all x \"2\" \"1111\")))\n"
-                "(assert (= a2 (str.replace_all a1 \"3\" \"0000\")))\n"
-                "(assert (= a3 (str.replace_all a2 \"4\" \"00\")))\n"
-                "(assert (= b1 (str.replace_all x \"2\" \"111\")))\n"
-                "(assert (= b2 (str.replace_all b1 \"3\" \"110\")))\n"
-                "(assert (= b3 (str.replace_all b2 \"4\" \"0000\")))\n"
-                "(assert (= a3 b3))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64d_unsat) == "unsat", "#64d MorphismSolver PCP(3,4) M-gram UNSAT, got: " + r64d_unsat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_29.smt2
         }
 
         // #64e: :strings-fmf Finite Model Finding SAT & UNSAT completeness
         {
-            std::string r64e_sat = run_smt(
-                "(set-option :strings-fmf true)\n"
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x () String)(declare-fun y () String)\n"
-                "(assert (= (str.++ x \"ab\") (str.++ \"ab\" y)))\n"
-                "(assert (str.contains x \"c\"))\n"
-                "(assert (>= (str.len y) 3))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64e_sat) == "sat", "#64e :strings-fmf SAT+model, got: " + r64e_sat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_30.smt2
 
-            std::string r64e_unsat = run_smt(
-                "(set-option :strings-fmf true)\n"
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x () String)\n"
-                "(assert (= (str.++ \"a\" x) (str.++ x \"b\")))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64e_unsat) == "unsat", "#64e :strings-fmf UNSAT completeness, got: " + r64e_unsat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_31.smt2
         }
 
         // #64f: CharClass* eager substring inheritance + C*++D++C* multi-component decomposition
         {
-            std::string r64f_unsat = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x () String)\n"
-                "(assert (str.in_re x (re.+ (re.range \"0\" \"9\"))))\n"
-                "(assert (str.prefixof \"-\" (str.substr x 2 3)))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64f_unsat) == "unsat", "#64f CharClass* eager substr prefixof conflict UNSAT, got: " + r64f_unsat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_32.smt2
 
-            std::string r64f_sat = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x () String)(declare-fun y () String)\n"
-                "(assert (>= (str.len x) 3))(assert (>= (str.len y) 3))\n"
-                "(assert (str.in_re x (re.+ (re.range \"0\" \"9\"))))\n"
-                "(assert (str.in_re x (re.++ (re.* (re.range \"0\" \"9\")) (re.range \"1\" \"9\") (re.* (re.range \"0\" \"9\")))))\n"
-                "(assert (str.in_re y (re.+ (re.range \"0\" \"9\"))))\n"
-                "(assert (>= (+ (str.to_int (str.at x (- (str.len x) 1))) (str.to_int (str.at y (- (str.len y) 1)))) 10))\n"
-                "(assert (>= (+ (str.to_int (str.at x (- (str.len x) 2))) (str.to_int (str.at y (- (str.len y) 2)))) 10))\n"
-                "(assert (>= (+ (str.to_int (str.at x (- (str.len x) 3))) (str.to_int (str.at y (- (str.len y) 3)))) 10))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64f_sat) == "sat", "#64f C*++D++C* multi-component digit-sum SAT+model, got: " + r64f_sat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_33.smt2
         }
 
         // #64g: BoundedSatWeqSolver — quadratic Kepler word equation SAT
         {
-            std::string r64g = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x1 () String)(declare-fun x2 () String)\n"
-                "(declare-fun x3 () String)(declare-fun x4 () String)(declare-fun x5 () String)\n"
-                "(assert (= (str.++ x1 \"cbba\" x4 \"ab\" x2) (str.++ x4 \"abbc\" x1 x3 x5)))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64g) == "sat", "#64g BoundedSatWeqSolver Kepler quad SAT+model, got: " + r64g);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_34.smt2
         }
 
         // #64h: BoundedSatWeqSolver — periodic single & joint pumping on large lower bounds
         {
-            std::string r64h_1 = run_smt(
-                "(set-option :strings-sat-bmc true)\n"
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x1 () String)(declare-fun x2 () String)(declare-fun x3 () String)\n"
-                "(declare-fun x4 () String)(declare-fun x5 () String)(declare-fun x6 () String)\n"
-                "(declare-fun x7 () String)\n"
-                "(assert (= (str.++ x3 \"dcab\" x7 x2 \"fe\" x4 x6 x1) "
-                "           (str.++ x7 \"abdc\" x3 x4 \"ef\" x2 x5 x6)))\n"
-                "(assert (> (str.len x7) 16000))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64h_1) == "sat", "#64h BoundedSatWeqSolver single-var pumping len>16000 SAT+model, got: " + r64h_1);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_35.smt2
 
-            std::string r64h_2 = run_smt(
-                "(set-option :strings-sat-bmc true)\n"
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x1 () String)(declare-fun x2 () String)(declare-fun x3 () String)\n"
-                "(assert (> (str.len x2) 5000))\n"
-                "(assert (= (str.++ x2 \"ba\" x1 \"ba\" x3) (str.++ x1 \"ab\" x2 x3 \"ab\")))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64h_2) == "sat", "#64h BoundedSatWeqSolver joint-var pumping len>5000 SAT+model, got: " + r64h_2);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_36.smt2
         }
 
         // #64i: Incremental push/pop safety across MorphismSolver, :strings-fmf, and :strings-sat-bmc
         {
-            std::string r64i = run_smt(
-                "(set-option :strings-fmf true)\n"
-                "(set-option :strings-sat-bmc true)\n"
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x () String)(declare-fun y () String)\n"
-                "(push 1)\n"
-                "(assert (= (str.replace_all x \"a\" \"b\") \"bb\"))\n"
-                "(assert (str.contains x \"c\"))\n"
-                "(check-sat)\n"
-                "(pop 1)\n"
-                "(push 1)\n"
-                "(assert (= (str.++ x \"ab\" y) (str.++ y \"ba\" x)))\n"
-                "(assert (>= (str.len x) 2))\n"
-                "(check-sat)\n"
-                "(pop 1)\n"
-                "(assert (= (str.len x) 1))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64i) == "unsat\nsat\nsat", "#64i incremental push/pop safety, got: " + r64i);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_37.smt2
         }
 
         // #64j: C++ PortfolioDriver — dry-run, SAT+(get-model), UNSAT+(get-unsat-core),
@@ -2045,148 +1409,42 @@ void test_phase5_combined_logics_and_models() {
 
         // #64k: RegExpSolver finite-language disjunction inside concat (webapp/str-rep pattern)
         {
-            std::string r64k_sat = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun a () String)\n"
-                "(declare-fun x () String)\n"
-                "(declare-fun b () String)\n"
-                "(assert (str.in_re x (re.++ (re.union (str.to_re \"%27\") (str.to_re \"'\")) (str.to_re \"union\"))))\n"
-                "(assert (= (str.++ a x b) \"prefix'union!suffix\"))\n"
-                "(assert (= (str.len a) 6))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64k_sat) == "sat", "#64k finite-language regex SAT+model, got: " + r64k_sat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_38.smt2
 
-            std::string r64k_unsat = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun a () String)\n"
-                "(declare-fun x () String)\n"
-                "(declare-fun b () String)\n"
-                "(assert (str.in_re x (re.++ (re.union (str.to_re \"%27\") (str.to_re \"'\")) (str.to_re \"union\"))))\n"
-                "(assert (= (str.++ a x b) \"no_match_here\"))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64k_unsat) == "unsat", "#64k finite-language regex UNSAT, got: " + r64k_unsat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_39.smt2
         }
 
         // #64l: RegExpSolver mandatory literal prefix/suffix extraction inside concat
         {
-            std::string r64l_sat = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun p () String)\n"
-                "(declare-fun x () String)\n"
-                "(declare-fun q () String)\n"
-                "(assert (str.in_re x (re.++ (str.to_re \"exec\") (re.+ (re.union (str.to_re \"s\") (str.to_re \"+\"))) (str.to_re \"p\"))))\n"
-                "(assert (= (str.++ p x q) \"__exec+s+p__\"))\n"
-                "(assert (= (str.len p) 2))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64l_sat) == "sat", "#64l mandatory literal prefix/suffix SAT+model, got: " + r64l_sat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_40.smt2
 
-            std::string r64l_unsat = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun p () String)\n"
-                "(declare-fun x () String)\n"
-                "(declare-fun q () String)\n"
-                "(assert (str.in_re x (re.++ (str.to_re \"exec\") (re.+ (re.union (str.to_re \"s\") (str.to_re \"+\"))) (str.to_re \"p\"))))\n"
-                "(assert (= (str.++ p x q) \"__exec+s+q__\"))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64l_unsat) == "unsat", "#64l mandatory literal prefix/suffix UNSAT, got: " + r64l_unsat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_41.smt2
         }
 
         // #64m: substr(s, i, 1) -> str.at(s, i) + eager str.to_int & str.substr LIA length bounds
         {
-            std::string r64m_sat = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun s () String)\n"
-                "(assert (>= (str.to_int s) 1000))\n"
-                "(assert (= (str.to_int (str.substr s 0 1)) 2))\n"
-                "(assert (= (str.to_int (str.substr s 1 1)) 0))\n"
-                "(assert (= (str.to_int (str.substr s 2 1)) 2))\n"
-                "(assert (= (str.to_int (str.substr s 3 1)) 6))\n"
-                "(assert (= (str.len s) 4))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64m_sat) == "sat", "#64m substr1 + str.to_int LIA bounds SAT+model, got: " + r64m_sat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_42.smt2
 
-            std::string r64m_unsat = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun s () String)\n"
-                "(assert (<= (str.len s) 2))\n"
-                "(assert (>= (str.to_int s) 100))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64m_unsat) == "unsat", "#64m str.to_int length upper bound UNSAT, got: " + r64m_unsat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_43.smt2
         }
 
         // #64n: 0-ary Bool equality Clausifier non-CC-pollution & UF congruence soundness
         {
-            std::string r64n_uf = run_smt(
-                "(set-logic QF_UFLIA)\n"
-                "(declare-fun b () Bool)\n"
-                "(declare-fun c () Bool)\n"
-                "(declare-fun f (Bool) Int)\n"
-                "(assert (= b (not c)))\n"
-                "(assert (not (= (f b) (f (not c)))))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64n_uf) == "unsat", "#64n 0-ary Bool UF congruence UNSAT, got: " + r64n_uf);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_44.smt2
 
-            std::string r64n_str = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun b () Bool)\n"
-                "(declare-fun c () Bool)\n"
-                "(declare-fun x () String)\n"
-                "(assert (= b (= x \"\")))\n"
-                "(assert (= c (not b)))\n"
-                "(assert c)\n"
-                "(assert (= (str.len x) 3))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64n_str) == "sat", "#64n 0-ary Bool string eq SAT+model, got: " + r64n_str);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_45.smt2
         }
 
         // #64o: Multi-alias concat class & backtrackable 2WL asserting lemma soundness
         {
-            std::string r64o = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x () String)\n"
-                "(declare-fun y1 () String)\n"
-                "(declare-fun y2 () String)\n"
-                "(declare-fun z1 () String)\n"
-                "(declare-fun z2 () String)\n"
-                "(declare-fun b () Bool)\n"
-                "(assert (= y1 (str.++ \"ab\" x \";\")))\n"
-                "(assert (= y2 (str.++ \"ab\" x \";\")))\n"
-                "(assert (= y1 (str.++ z1 \"cd\" z2)))\n"
-                "(assert (or (and b (= z1 \"\") (= (str.len x) 2))\n"
-                "            (and (not b) (= (str.len y2) 7) (not (= z1 \"\")))))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64o) == "sat", "#64o multi-alias backtrackable 2WL SAT+model, got: " + r64o);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_46.smt2
         }
 
         // #64p: Unary-projection word-equation solver (exponential doubling chain, woorpje-style)
         {
-            std::string r64p = run_smt(
-                "(set-logic QF_S)\n"
-                "(declare-fun x0 () String)\n"
-                "(declare-fun x1 () String)\n"
-                "(declare-fun x2 () String)\n"
-                "(declare-fun x3 () String)\n"
-                "(declare-fun x4 () String)\n"
-                "(declare-fun x5 () String)\n"
-                "(assert (= (str.++ x0 \"b\" x1 \"b\" x2 \"b\" x3 \"b\" x4 \"b\" x5)\n"
-                "           (str.++ \"a\" \"b\" x0 x0 \"b\" x1 x1 \"b\" x2 x2 \"b\" x3 x3 \"b\" x4 x4)))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64p) == "sat", "#64p exponential-doubling unary projection SAT+model, got: " + r64p);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_47.smt2
 
-            std::string r64p_free = run_smt(
-                "(set-option :strings-sat-bmc true)\n"
-                "(set-logic QF_S)\n"
-                "(declare-fun x0 () String)\n"
-                "(declare-fun x1 () String)\n"
-                "(declare-fun x2 () String)\n"
-                "(declare-fun x3 () String)\n"
-                "(declare-fun x4 () String)\n"
-                "(declare-fun x5 () String)\n"
-                "(assert (= (str.++ \"a\" x0 \"b\" x1 \"b\" x2 \"b\" x3 \"b\" x4 \"b\" x5)\n"
-                "           (str.++ x0 \"a\" \"b\" x0 x0 \"b\" x1 x1 \"b\" x2 x2 \"b\" x3 x3 \"b\" x4 x4)))\n"
-                "(assert (not (= x0 \"\")))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64p_free) == "sat", "#64p free-var unary projection SAT+model, got: " + r64p_free);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_48.smt2
         }
 
         // #64q: KMP byte-level UTF-8 search, zero-alloc utf8_codepoint_len, and signed linear substr folding
@@ -2203,102 +1461,34 @@ void test_phase5_combined_logics_and_models() {
             chk_s(StringState::utf8_codepoint_len(u8) == 5, "#64q utf8_codepoint_len multibyte");
             chk_s(find_utf8_kmp(u8, "\xE4\xB8\xAD", 0) == 3, "#64q find_utf8_kmp multibyte");
 
-            std::string r64q = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun s () String)\n"
-                "(declare-fun a () String)\n"
-                "(declare-fun b () String)\n"
-                "(assert (= s (str.++ a \"/\" b)))\n"
-                "(assert (= (str.len a) 5))\n"
-                "(assert (= (str.substr s (+ (str.len a) 1) (- (str.len s) (+ (str.len a) 1))) \"tail\"))\n"
-                "(assert (= (str.substr s 0 (- (str.len s) 0)) s))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64q) == "sat", "#64q signed linear substr folding SAT+model, got: " + r64q);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_49.smt2
         }
 
         // #64r: RegExpSolver character-avoidance tautology split & R_pos ∩ R_neg == ∅ subsumption (SAT + UNSAT)
         {
-            std::string r64r_sat = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x () String)\n"
-                "(declare-fun y () String)\n"
-                "(assert (not (str.contains (str.++ x \"/\" y) \".sock\")))\n"
-                "(assert (= (str.len x) 12))\n"
-                "(assert (= (str.len y) 12))\n"
-                "(assert (not (str.contains y \"a\")))\n"
-                "(assert (not (str.contains y \"b\")))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64r_sat) == "sat", "#64r multi-char ~contains char-avoidance SAT+model, got: " + r64r_sat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_50.smt2
 
             // Forced-character fallback: every char in ".sock" IS present somewhere, yet ".sock" is avoided!
-            std::string r64r_fallback = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x () String)\n"
-                "(declare-fun y () String)\n"
-                "(assert (not (str.contains (str.++ x \"s.o\" y) \".sock\")))\n"
-                "(assert (str.contains x \"c\"))\n"
-                "(assert (str.contains y \"k\"))\n"
-                "(assert (= (str.len x) 2))\n"
-                "(assert (= (str.len y) 2))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64r_fallback) == "sat", "#64r char-avoidance fallback SAT+model, got: " + r64r_fallback);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_51.smt2
 
-            std::string r64r_unsat = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x () String)\n"
-                "(assert (not (str.contains (str.++ x \"ock\") \".sock\")))\n"
-                "(assert (= x \"ab.s\"))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64r_unsat) == "unsat", "#64r multi-char ~contains UNSAT, got: " + r64r_unsat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_52.smt2
         }
 
         // #64s: Early level-0 ground extf chain folding (indexof + substr + replace)
         {
-            std::string r64s = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun s0 () String)\n"
-                "(declare-fun s1 () String)\n"
-                "(declare-fun s2 () String)\n"
-                "(declare-fun i0 () Int)\n"
-                "(assert (= s0 \"aaaaaaaaabaaaaaaaab\"))\n"
-                "(assert (= i0 (str.indexof s0 \"aaaaab\" 0)))\n"
-                "(assert (= s1 (str.substr s0 i0 6)))\n"
-                "(assert (= s2 (str.replace s0 s1 \"Z\")))\n"
-                "(assert (= i0 4))\n"
-                "(assert (= s2 \"aaaaZaaaaaaaab\"))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64s) == "sat", "#64s ground extf chain fold SAT+model, got: " + r64s);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_53.smt2
         }
 
         // #64t: CoreSolver forward & reverse constant-loop conflict and rotation reduction (A ++ X ++ c = B ++ X)
         {
             // Reverse loop UNSAT: "ab" ++ x ++ ";/" = y ++ "cd" ++ x (no rotation of ";/" ends with "d")
-            std::string r64t_unsat = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x () String)\n"
-                "(declare-fun y () String)\n"
-                "(assert (= (str.++ \"ab\" x \";/\") (str.++ y \"cd\" x)))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64t_unsat) == "unsat", "#64t reverse constant-loop UNSAT, got: " + r64t_unsat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_54.smt2
 
             // Reverse loop SAT with non-trivial rotation: "a" ++ x ++ ";/" = y ++ "/;" ++ x (x = "/;/")
-            std::string r64t_sat = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x () String)\n"
-                "(declare-fun y () String)\n"
-                "(assert (= (str.++ \"a\" x \";/\") (str.++ y \"/;\" x)))\n"
-                "(assert (= (str.len x) 3))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64t_sat) == "sat", "#64t reverse constant-loop rotation SAT+model, got: " + r64t_sat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_55.smt2
 
             // Forward loop UNSAT: ";/" ++ x ++ "ab" = x ++ "cd" ++ y
-            std::string r64t_fwd_unsat = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-fun x () String)\n"
-                "(declare-fun y () String)\n"
-                "(assert (= (str.++ \";/\" x \"ab\") (str.++ x \"cd\" y)))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64t_fwd_unsat) == "unsat", "#64t forward constant-loop UNSAT, got: " + r64t_fwd_unsat);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_56.smt2
         }
 
         // #64u: Incremental check-sat-assuming soundness & re_ps_mid Skolem key isolation
@@ -2306,166 +1496,34 @@ void test_phase5_combined_logics_and_models() {
             // Exact minimal reproducer from QF_SLIA abduction incremental check-sat-assuming bug:
             // previously returned spurious `unsat` on final `(check-sat-assuming (a13))` due to
             // `re_ps_mid` Skolem key collision between `s in (.* "ba")` and `s in (.* "a")`.
-            std::string r64u_repro = run_smt(
-                "(set-option :produce-unsat-assumptions true)\n"
-                "(set-logic QF_ALL)\n"
-                "(declare-const s String)\n"
-                "(assert (not (= (str.++ s \"a\") \"ba\")))\n"
-                "(check-sat-assuming ())\n"
-                "(declare-const a1 Bool) (assert (=> a1 (= s \"a\")))\n"
-                "(declare-const a7 Bool) (assert (=> a7 (str.prefixof s \"ba\")))\n"
-                "(declare-const a8 Bool) (assert (=> a8 (str.prefixof s \"a\")))\n"
-                "(declare-const a10 Bool) (assert (=> a10 (str.prefixof \"a\" s)))\n"
-                "(declare-const a13 Bool) (assert (=> a13 (str.suffixof \"ba\" s)))\n"
-                "(declare-const a14 Bool) (assert (=> a14 (str.suffixof \"a\" s)))\n"
-                "(check-sat-assuming (a7 a8 a13 a14))\n"
-                "(check-sat-assuming (a10))\n"
-                "(check-sat-assuming (a1))\n"
-                "(check-sat-assuming (a13))\n");
-            chk_s(trim(r64u_repro) == "sat\nunsat\nsat\nsat\nsat",
-                  "#64u exact incremental check-sat-assuming reproducer, got: " + r64u_repro);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_57.smt2
 
             // Non-incremental re_ps_mid Skolem collision checks (same mid_re, different prefix/suffix):
             // 1) Two suffixes ("ba" vs "a") sharing `[a-z]*`
-            std::string r64u_suf = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-const s String)\n"
-                "(declare-const t String)\n"
-                "(assert (= (str.++ s \"a\") (str.++ \"b\" t)))\n"
-                "(assert (not (= s \"ba\")))\n"
-                "(assert (str.in_re s (re.++ (re.* (re.range \"a\" \"z\")) (str.to_re \"ba\"))))\n"
-                "(assert (str.in_re s (re.++ (re.* (re.range \"a\" \"z\")) (str.to_re \"a\"))))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64u_suf) == "sat", "#64u non-incremental re_ps_mid dual-suffix SAT+model, got: " + r64u_suf);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_58.smt2
 
             // 2) Prefix ("a" ++ [a-z]*) + Suffix ([a-z]* ++ "a") sharing `[a-z]*`:
             //    `s = "aba"` satisfies both (must NOT force `s = "a"*`!).
-            std::string r64u_ps = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-const s String)\n"
-                "(declare-const t String)\n"
-                "(assert (= (str.++ s \"c\") (str.++ \"a\" t)))\n"
-                "(assert (str.contains s \"b\"))\n"
-                "(assert (str.in_re s (re.++ (str.to_re \"a\") (re.* (re.range \"a\" \"z\")))))\n"
-                "(assert (str.in_re s (re.++ (re.* (re.range \"a\" \"z\")) (str.to_re \"a\"))))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64u_ps) == "sat", "#64u re_ps_mid prefix+suffix SAT+model, got: " + r64u_ps);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_59.smt2
 
             // 3) Two prefixes ("a" vs "ab") sharing `[a-z]*`
-            std::string r64u_pfx = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-const s String)\n"
-                "(declare-const t String)\n"
-                "(assert (= (str.++ s \"c\") (str.++ \"a\" t)))\n"
-                "(assert (not (= s \"ab\")))\n"
-                "(assert (str.in_re s (re.++ (str.to_re \"a\") (re.* (re.range \"a\" \"z\")))))\n"
-                "(assert (str.in_re s (re.++ (str.to_re \"ab\") (re.* (re.range \"a\" \"z\")))))\n"
-                "(check-sat)\n");
-            chk_s(trim(r64u_pfx) == "sat", "#64u re_ps_mid dual-prefix SAT+model, got: " + r64u_pfx);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_60.smt2
         }
 
         // #64v: Incremental check-sat-assuming & push/pop soundness across extf/regex polarity flips
         {
             // Symbolic regex polarity flip: positive in query 1 must NOT mask negative in query 2!
-            std::string r64v_sym_re = run_smt(
-                "(set-option :produce-unsat-assumptions true)\n"
-                "(set-logic QF_SLIA)\n"
-                "(declare-const x String)\n"
-                "(declare-const y String)\n"
-                "(declare-const z String)\n"
-                "(declare-const a1 Bool)\n"
-                "(declare-const a2 Bool)\n"
-                "(declare-const a3 Bool)\n"
-                "(assert (not (= y \"\")))\n"
-                "(assert (not (= z \"\")))\n"
-                "(assert (=> a1 (str.in_re x (re.union (re.++ (str.to_re y) (str.to_re z)) (str.to_re \"qqq\")))))\n"
-                "(assert (=> a2 (and (not (str.in_re x (re.union (re.++ (str.to_re y) (str.to_re z)) (str.to_re \"qqq\")))) (= x \"qqq\"))))\n"
-                "(assert (=> a3 (and (not (str.in_re x (re.union (re.++ (str.to_re y) (str.to_re z)) (str.to_re \"qqq\")))) (= x \"zzz\") (= y \"a\") (= z \"b\"))))\n"
-                "(check-sat-assuming (a1))\n"
-                "(check-sat-assuming (a2))\n"
-                "(check-sat-assuming (a3))\n");
-            chk_s(trim(r64v_sym_re) == "sat\nunsat\nsat",
-                  "#64v symbolic regex polarity flip across check-sat-assuming, got: " + r64v_sym_re);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_61.smt2
 
             // Mixed prefixof / suffixof / contains / concat / len incremental check-sat-assuming + push/pop
-            std::string r64v_mixed = run_smt(
-                "(set-option :produce-unsat-assumptions true)\n"
-                "(set-logic QF_SLIA)\n"
-                "(declare-const s String)\n"
-                "(declare-const t String)\n"
-                "(declare-const p1 Bool)\n"
-                "(declare-const p2 Bool)\n"
-                "(declare-const p3 Bool)\n"
-                "(declare-const p4 Bool)\n"
-                "(declare-const p5 Bool)\n"
-                "(assert (= p1 (str.prefixof \"ab\" s)))\n"
-                "(assert (= p2 (str.prefixof \"a\" s)))\n"
-                "(assert (= p3 (str.suffixof \"bc\" s)))\n"
-                "(assert (= p4 (str.contains s \"abc\")))\n"
-                "(assert (= p5 (= (str.len s) 2)))\n"
-                "(assert (not (= (str.++ s \"x\") \"ax\")))\n"
-                "(check-sat-assuming (p1 p3 p5))\n"
-                "(check-sat-assuming (p4 p5))\n"
-                "(check-sat-assuming (p1 p2 p3 p4))\n"
-                "(check-sat-assuming ((not p2) p1))\n"
-                "(check-sat-assuming ((not p4) p1 p3))\n"
-                "(push 1)\n"
-                "(assert (= t (str.replace_all s \"a\" \"z\")))\n"
-                "(assert (str.contains s \"a\"))\n"
-                "(assert (= (str.len s) 3))\n"
-                "(check-sat-assuming (p1 p3))\n"
-                "(pop 1)\n"
-                "(push 1)\n"
-                "(assert (= t (str.replace_all s \"a\" \"z\")))\n"
-                "(assert (not (str.contains s \"a\")))\n"
-                "(assert (= t \"bbc\"))\n"
-                "(check-sat-assuming (p3))\n"
-                "(pop 1)\n"
-                "(check-sat-assuming (p3))\n");
-            chk_s(trim(r64v_mixed) == "unsat\nunsat\nsat\nunsat\nsat\nsat\nsat\nsat",
-                  "#64v mixed incremental check-sat-assuming + push/pop, got: " + r64v_mixed);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_62.smt2
 
             // Incremental check-sat-assuming with indexof / substr / replace + get-unsat-assumptions
-            std::string r64v_extf = run_smt(
-                "(set-option :produce-unsat-assumptions true)\n"
-                "(set-logic QF_SLIA)\n"
-                "(declare-const s String)\n"
-                "(declare-const b1 Bool)\n"
-                "(declare-const b2 Bool)\n"
-                "(declare-const b3 Bool)\n"
-                "(assert (= b1 (= (str.indexof s \"ab\" 0) 1)))\n"
-                "(assert (= b2 (= (str.substr s 1 2) \"cd\")))\n"
-                "(assert (= b3 (= (str.replace s \"ab\" \"XY\") \"zXYw\")))\n"
-                "(check-sat-assuming (b1 b2))\n"
-                "(check-sat-assuming (b1 b3))\n"
-                "(check-sat-assuming ((not b1) b2))\n"
-                "(check-sat-assuming (b2 b3))\n");
-            chk_s(trim(r64v_extf) == "unsat\nsat\nsat\nunsat",
-                  "#64v incremental indexof/substr/replace check-sat-assuming, got: " + r64v_extf);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_63.smt2
 
             // ExtfSolver branch_guards push/pop isolation: guarded recursive subterm created inside
             // push 1 (where guard was false) must NOT stay dead after pop 1 + push 1!
-            std::string r64v_guards = run_smt(
-                "(set-logic QF_SLIA)\n"
-                "(declare-const s String)\n"
-                "(push 1)\n"
-                "(assert (not (str.contains s \"a\")))\n"
-                "(assert (= (str.replace_all s \"a\" \"b\") \"ccc\"))\n"
-                "(check-sat)\n"
-                "(pop 1)\n"
-                "(push 1)\n"
-                "(assert (str.contains s \"a\"))\n"
-                "(assert (= (str.replace_all s \"a\" \"b\") \"bbc\"))\n"
-                "(assert (= s \"aac\"))\n"
-                "(check-sat)\n"
-                "(pop 1)\n"
-                "(push 1)\n"
-                "(assert (str.contains s \"a\"))\n"
-                "(assert (= (str.replace_all s \"a\" \"b\") \"aac\"))\n"
-                "(check-sat)\n"
-                "(pop 1)\n");
-            chk_s(trim(r64v_guards) == "sat\nsat\nunsat",
-                  "#64v ExtfSolver branch_guards push/pop isolation, got: " + r64v_guards);
+            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_64.smt2
         }
     }
 

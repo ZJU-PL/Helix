@@ -1,0 +1,5 @@
+(set-logic QF_FPLRA)
+(declare-const r Real)
+(assert (fp.isZero ((_ to_fp 8 24) RNE r)))
+(set-info :status unknown)
+(check-sat)

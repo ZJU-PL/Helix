@@ -1,0 +1,8 @@
+(set-logic QF_SLIA)
+(declare-fun a () String)
+(declare-fun x () String)
+(declare-fun b () String)
+(assert (str.in_re x (re.++ (re.union (str.to_re "%27") (str.to_re "'")) (str.to_re "union"))))
+(assert (= (str.++ a x b) "no_match_here"))
+(set-info :status unsat)
+(check-sat)

@@ -1,0 +1,6 @@
+(set-logic QF_SLIA)
+(declare-fun x () String)
+(assert (not (str.contains (str.++ x "ock") ".sock")))
+(assert (= x "ab.s"))
+(set-info :status unsat)
+(check-sat)

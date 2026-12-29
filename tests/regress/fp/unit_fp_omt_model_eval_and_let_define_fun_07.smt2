@@ -1,0 +1,12 @@
+(set-logic QF_FP)
+(set-option :model-check-mode true)
+(declare-const a Float16)
+(declare-const b Float16)
+(declare-const c Float16)
+(declare-const rm RoundingMode)
+(assert (or
+  (distinct (fp.add rm a b) (fp.add rm b a))
+  (distinct (fp.mul rm a b) (fp.mul rm b a))
+  (distinct (fp.fma rm a b c) (fp.fma rm b a c))))
+(set-info :status unsat)
+(check-sat)

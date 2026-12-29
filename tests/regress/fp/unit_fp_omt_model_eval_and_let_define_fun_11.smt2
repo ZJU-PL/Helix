@@ -1,0 +1,5 @@
+(set-logic QF_ABVFP)
+(assert (= (lambda ((x (_ BitVec 8))) ((_ to_fp 5 11) RNE 1.0))
+           (lambda ((x (_ BitVec 8))) ((_ to_fp 5 11) RNE 2.0))))
+(set-info :status unsat)
+(check-sat)

@@ -1,0 +1,8 @@
+(set-logic QF_ABV)
+(set-option :model-check-mode true)
+(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))
+(assert (or (= a (lambda ((i (_ BitVec 8))) (bvadd i #x01)))
+            (= a (lambda ((i (_ BitVec 8))) (bvadd i #x02)))))
+(assert (= (select a #x03) #x05))
+(set-info :status sat)
+(check-sat)

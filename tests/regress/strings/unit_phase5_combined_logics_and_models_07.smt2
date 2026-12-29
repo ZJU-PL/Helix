@@ -1,0 +1,7 @@
+(set-logic QF_SLIA)
+(declare-fun x () String)
+(declare-fun y () String)
+(assert (= y (str.++ "a" x)))
+(assert (not (= (str.indexof y x 1) 1)))
+(set-info :status unsat)
+(check-sat)

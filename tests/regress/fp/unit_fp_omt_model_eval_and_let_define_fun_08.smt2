@@ -1,0 +1,5 @@
+(set-logic QF_FP)
+(set-option :model-check-mode true)
+(assert (distinct (fp.min (_ +zero 5 11) (_ -zero 5 11)) (fp.min (_ -zero 5 11) (_ +zero 5 11))))
+(set-info :status sat)
+(check-sat)

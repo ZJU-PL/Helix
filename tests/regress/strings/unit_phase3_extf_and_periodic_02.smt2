@@ -1,0 +1,7 @@
+(set-logic QF_S)
+(declare-const x String)
+(assert (str.in_re x (re.* (str.to_re "ab"))))
+(assert (str.in_re x (re.* (str.to_re "ba"))))
+(assert (distinct x ""))
+(set-info :status unsat)
+(check-sat)

@@ -1,0 +1,6 @@
+(set-option :produce-proofs true)
+(set-logic QF_FP)
+(declare-const x Float16)
+(assert (and (fp.isZero x) (fp.isInfinite x)))
+(set-info :status unknown)
+(check-sat)

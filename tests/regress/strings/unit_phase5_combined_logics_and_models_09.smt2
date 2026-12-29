@@ -1,0 +1,6 @@
+(set-logic ALL)
+(declare-datatype List ((cons (head RegLan) (tail List)) (nil)))
+(assert (not (= (cons (re.++ (re.* (str.to_re "A")) (str.to_re "A")) nil)
+                (cons (re.+ (str.to_re "A")) nil))))
+(set-info :status unsat)
+(check-sat)

@@ -1,0 +1,8 @@
+(set-logic QF_SLIA)
+(declare-fun s () String)
+(assert (str.contains s "@"))
+(assert (= (str.substr s 0 (str.indexof s "@" 0)) "alice"))
+(assert (= (str.substr s (+ 1 (str.indexof s "@" 0))            (- (str.len s) (+ (str.indexof s "@" 0) 1))) "example.com"))
+(assert (not (= s "alice@example.com")))
+(set-info :status unsat)
+(check-sat)

@@ -1,0 +1,8 @@
+(set-option :strings-fmf true)
+(set-logic QF_SLIA)
+(declare-fun x () String)(declare-fun y () String)
+(assert (= (str.++ x "ab") (str.++ "ab" y)))
+(assert (str.contains x "c"))
+(assert (>= (str.len y) 3))
+(set-info :status sat)
+(check-sat)

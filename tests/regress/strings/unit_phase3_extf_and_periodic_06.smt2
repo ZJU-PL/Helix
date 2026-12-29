@@ -1,0 +1,6 @@
+(set-logic QF_SLIA)
+(declare-const x String)
+(assert (= (str.replace x "a" "bb") "cbbd"))
+(assert (str.contains x "a"))
+(set-info :status sat)
+(check-sat)

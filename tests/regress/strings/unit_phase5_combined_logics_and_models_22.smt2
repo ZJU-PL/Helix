@@ -1,0 +1,6 @@
+(set-logic QF_SLIA)
+(declare-fun x () String)
+(assert (str.contains x "V"))
+(assert (let ((i (+ (str.indexof x "V" 0) 1)))   (let ((y (str.++ (str.replace (str.substr x 0 i) "V" "v") (str.substr x i (- (str.len x) i)))))     (and (not (str.contains (str.substr x i (- (str.len x) i)) "V")) (str.contains y "V")))))
+(set-info :status unsat)
+(check-sat)

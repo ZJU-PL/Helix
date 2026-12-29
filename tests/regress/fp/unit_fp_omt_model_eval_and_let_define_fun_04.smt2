@@ -1,0 +1,5 @@
+(set-logic ALL)
+(set-option :model-check-mode true)
+(assert (forall ((rm RoundingMode)) (let ((c 1.5)) (fp.eq ((_ to_fp 5 11) rm c) ((_ to_fp 5 11) RNE 1.5)))))
+(set-info :status sat)
+(check-sat)

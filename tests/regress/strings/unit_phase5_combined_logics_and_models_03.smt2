@@ -1,0 +1,7 @@
+(set-logic QF_SLIA)
+(declare-const x String)
+(assert (str.in_re x (re.* (re.union (str.to_re "a") (str.to_re "b")))))
+(assert (not (str.in_re (str.++ x "z")
+              (re.* (re.union (str.to_re "z") (str.to_re "a") (str.to_re "b") (str.to_re "c"))))))
+(set-info :status unsat)
+(check-sat)

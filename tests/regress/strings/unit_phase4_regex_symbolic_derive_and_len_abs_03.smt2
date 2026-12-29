@@ -1,0 +1,6 @@
+(set-logic QF_SLIA)
+(declare-const x String)
+(assert (str.in_re x (re.range "\u{1f600}" "\u{1f605}")))
+(assert (= (str.to_code x) 128515))
+(set-info :status sat)
+(check-sat)

@@ -1,0 +1,6 @@
+(set-logic QF_SLIA)
+(declare-fun x () String)
+(assert (str.contains "0123456789ABCDEFabcdef" (str.at x 2)))
+(assert (= (str.at x 2) "g"))
+(set-info :status unsat)
+(check-sat)

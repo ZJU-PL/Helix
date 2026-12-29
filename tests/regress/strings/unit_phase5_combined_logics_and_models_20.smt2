@@ -1,0 +1,6 @@
+(set-logic QF_SLIA)
+(declare-fun x () String)
+(assert (str.in_re x (re.+ (str.to_re "0"))))
+(assert (> (ite (str.prefixof "-" x) (- (str.to_int (str.substr x 1 (- (str.len x) 1)))) (str.to_int x)) 0))
+(set-info :status unsat)
+(check-sat)

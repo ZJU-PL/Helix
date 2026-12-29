@@ -1,0 +1,5 @@
+(set-logic QF_ABVFP)
+(declare-const a (Array (_ BitVec 8) Float16))
+(assert (= a (lambda ((x (_ BitVec 8))) (select a x))))
+(set-info :status unknown)
+(check-sat)

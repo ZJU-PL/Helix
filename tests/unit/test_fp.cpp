@@ -301,110 +301,37 @@ void test_fp_value_exhaustive_mpfr_vs_symfpu() {
 void test_fp_word_blasting_and_ieee_semantics() {
     // 2a. Non-associativity of FP addition (SAT with model-check)
     {
-        std::string res = run_smt(
-            "(set-logic QF_FP)\n"
-            "(declare-const x (_ FloatingPoint 3 5))\n"
-            "(declare-const y (_ FloatingPoint 3 5))\n"
-            "(declare-const z (_ FloatingPoint 3 5))\n"
-            "(assert (not (fp.isNaN x)))\n"
-            "(assert (not (fp.isNaN y)))\n"
-            "(assert (not (fp.isNaN z)))\n"
-            "(assert (not (fp.eq (fp.add RNE (fp.add RNE x y) z) (fp.add RNE x (fp.add RNE y z)))))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "sat", "FP addition non-associativity SAT");
+        // Moved to tests/regress/fp/unit_fp_word_blasting_and_ieee_semantics_01.smt2
     }
 
     // 2b. Commutativity of FP addition (UNSAT negation, incl. NaN & signed zeros!)
     {
-        std::string res = run_smt(
-            "(set-logic QF_FP)\n"
-            "(declare-const rm RoundingMode)\n"
-            "(declare-const x (_ FloatingPoint 3 5))\n"
-            "(declare-const y (_ FloatingPoint 3 5))\n"
-            "(assert (distinct (fp.add rm x y) (fp.add rm y x)))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "unsat", "FP addition commutativity holds for all RM and NaN");
+        // Moved to tests/regress/fp/unit_fp_word_blasting_and_ieee_semantics_02.smt2
     }
 
     // 2c. FMA differs from mul + add (single rounding vs double rounding)
     {
-        std::string res = run_smt(
-            "(set-logic QF_FP)\n"
-            "(declare-const x (_ FloatingPoint 3 5))\n"
-            "(declare-const y (_ FloatingPoint 3 5))\n"
-            "(declare-const z (_ FloatingPoint 3 5))\n"
-            "(assert (not (fp.isNaN (fp.fma RNE x y z))))\n"
-            "(assert (distinct (fp.fma RNE x y z) (fp.add RNE (fp.mul RNE x y) z)))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "sat", "FMA vs mul+add differs (SAT)");
+        // Moved to tests/regress/fp/unit_fp_word_blasting_and_ieee_semantics_03.smt2
     }
 
     // 2d. Single SMT-LIB NaN value & signed zero equality distinction
     {
-        std::string res = run_smt(
-            "(set-logic QF_FP)\n"
-            "(declare-const x (_ FloatingPoint 5 11))\n"
-            "(push 1)\n"
-            "(assert (fp.isNaN x))\n"
-            "(assert (distinct x (_ NaN 5 11)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (fp.eq (_ +zero 5 11) (_ -zero 5 11)))\n"
-            "(assert (distinct (_ +zero 5 11) (_ -zero 5 11)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (fp.eq (_ NaN 5 11) (_ NaN 5 11)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk(res == "unsat\nsat\nunsat\n", "single NaN + signed zero semantics");
+        // Moved to tests/regress/fp/unit_fp_word_blasting_and_ieee_semantics_04.smt2
     }
 
     // 2e. Symbolic sqrt, rem, roundToIntegral, conversions, chainable comparisons
     {
-        std::string res = run_smt(
-            "(set-logic QF_BVFP)\n"
-            "(declare-const x (_ FloatingPoint 5 11))\n"
-            "(declare-const y (_ FloatingPoint 5 11))\n"
-            "(declare-const z (_ FloatingPoint 5 11))\n"
-            "(assert (fp.lt x y z))\n"
-            "(assert (fp.isNormal x))\n"
-            "(assert (fp.isNormal z))\n"
-            "(assert (fp.eq (fp.sqrt RNE (fp.mul RNE y y)) (fp.abs y)))\n"
-            "(assert (not (fp.isZero (fp.rem z x))))\n"
-            "(assert (= ((_ fp.to_sbv 16) RTZ (fp.roundToIntegral RTZ y)) ((_ fp.to_sbv 16) RTZ y)))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "sat", "combined sqrt/rem/rti/to_sbv/chainable-lt SAT");
+        // Moved to tests/regress/fp/unit_fp_word_blasting_and_ieee_semantics_05.smt2
     }
 
     // 2f. Symbolic RM with constant Real in to_fp (5-way ITE elimination)
     {
-        std::string res = run_smt(
-            "(set-logic QF_FPLRA)\n"
-            "(declare-const rm RoundingMode)\n"
-            "(declare-const x (_ FloatingPoint 5 11))\n"
-            "(assert (= x ((_ to_fp 5 11) rm (/ 1.0 3.0))))\n"
-            "(assert (fp.gt x ((_ to_fp 5 11) RTZ (/ 1.0 3.0))))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (or (= rm RTZ) (= rm RTN)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk(res == "sat\nunsat\n", "symbolic RM with constant Real in to_fp");
+        // Moved to tests/regress/fp/unit_fp_word_blasting_and_ieee_semantics_06.smt2
     }
 
     // 2g. 1-bit BV <-> FP conversions (signed: 0 -> +0, 1 -> -1; unsigned: 0 -> +0, 1 -> +1)
     {
-        std::string res = run_smt(
-            "(set-logic QF_BVFP)\n"
-            "(declare-const b (_ BitVec 1))\n"
-            "(declare-const x (_ FloatingPoint 3 5))\n"
-            "(assert (= b #b1))\n"
-            "(assert (= x ((_ to_fp 3 5) RNE b)))\n"
-            "(assert (not (fp.eq x ((_ to_fp 3 5) RNE (- 1.0)))))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "unsat", "1-bit signed BV #b1 -> -1.0");
+        // Moved to tests/regress/fp/unit_fp_word_blasting_and_ieee_semantics_07.smt2
     }
 
     std::cout << "[PASS] test_fp_word_blasting_and_ieee_semantics\n";
@@ -416,75 +343,17 @@ void test_fp_word_blasting_and_ieee_semantics() {
 void test_fp_partial_operators_and_congruence() {
     // 3a. fp.min(+0, -0) can be BOTH +0 and -0, and nothing else
     {
-        std::string res = run_smt(
-            "(set-logic QF_FP)\n"
-            "(push 1)\n"
-            "(assert (= (fp.min (_ +zero 5 11) (_ -zero 5 11)) (_ +zero 5 11)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (= (fp.min (_ +zero 5 11) (_ -zero 5 11)) (_ -zero 5 11)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (distinct (fp.min (_ +zero 5 11) (_ -zero 5 11)) (_ +zero 5 11)))\n"
-            "(assert (distinct (fp.min (_ +zero 5 11) (_ -zero 5 11)) (_ -zero 5 11)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk(res == "sat\nsat\nunsat\n", "fp.min(+0, -0) allows +0 and -0 and nothing else");
+        // Moved to tests/regress/fp/unit_fp_partial_operators_and_congruence_01.smt2
     }
 
     // 3b. fp.min congruence: identical arguments must match, swapped (+0,-0) vs (-0,+0) may differ
     {
-        std::string res = run_smt(
-            "(set-logic QF_FP)\n"
-            "(declare-const x (_ FloatingPoint 5 11))\n"
-            "(declare-const y (_ FloatingPoint 5 11))\n"
-            "(push 1)\n"
-            "(assert (= x (_ +zero 5 11)))\n"
-            "(assert (= y (_ -zero 5 11)))\n"
-            "(assert (distinct (fp.min x y) (fp.min (_ +zero 5 11) (_ -zero 5 11))))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (distinct (fp.min (_ +zero 5 11) (_ -zero 5 11)) (fp.min (_ -zero 5 11) (_ +zero 5 11))))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (distinct (fp.max (_ +zero 5 11) (_ -zero 5 11)) (fp.max (_ -zero 5 11) (_ +zero 5 11))))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk(res == "unsat\nsat\nsat\n", "fp.min/fp.max congruence & argument-order independence");
+        // Moved to tests/regress/fp/unit_fp_partial_operators_and_congruence_02.smt2
     }
 
     // 3c. fp.to_sbv / fp.to_ubv unspecified on NaN / +oo / out-of-range + congruence
     {
-        std::string res = run_smt(
-            "(set-logic QF_BVFP)\n"
-            "(declare-const rm1 RoundingMode)\n"
-            "(declare-const rm2 RoundingMode)\n"
-            "(declare-const x (_ FloatingPoint 5 11))\n"
-            "(declare-const y (_ FloatingPoint 5 11))\n"
-            "(push 1)\n"
-            "(assert (= ((_ fp.to_sbv 8) RNE (_ NaN 5 11)) #x2a))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (= ((_ fp.to_ubv 8) RTZ (_ -oo 5 11)) #xff))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (= rm1 rm2))\n"
-            "(assert (= x y))\n"
-            "(assert (fp.isNaN x))\n"
-            "(assert (distinct ((_ fp.to_sbv 8) rm1 x) ((_ fp.to_sbv 8) rm2 y)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (distinct ((_ fp.to_ubv 8) RNE (_ NaN 5 11)) ((_ fp.to_ubv 8) RTZ (_ NaN 5 11))))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk(res == "sat\nsat\nunsat\nsat\n", "fp.to_sbv/to_ubv unspecified & congruence");
+        // Moved to tests/regress/fp/unit_fp_partial_operators_and_congruence_03.smt2
     }
 
     // 3d. Model hygiene: internal @fp_* helper symbols must NEVER leak into get-model
@@ -554,23 +423,7 @@ void test_fp_rewriter_rules() {
 
     // 5 distinct RMs is SAT; 6 distinct RMs is UNSAT
     {
-        std::string res = run_smt(
-            "(set-logic QF_FP)\n"
-            "(declare-const r0 RoundingMode)\n"
-            "(declare-const r1 RoundingMode)\n"
-            "(declare-const r2 RoundingMode)\n"
-            "(declare-const r3 RoundingMode)\n"
-            "(declare-const r4 RoundingMode)\n"
-            "(declare-const r5 RoundingMode)\n"
-            "(push 1)\n"
-            "(assert (distinct r0 r1 r2 r3 r4))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (distinct r0 r1 r2 r3 r4 r5))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk(res == "sat\nunsat\n", "RoundingMode cardinality == 5");
+        // Moved to tests/regress/fp/unit_fp_rewriter_rules_01.smt2
     }
 
     // Small FP (2,2) has 15 distinct SMT-LIB values (16 bit patterns minus 1 duplicate NaN)
@@ -598,42 +451,12 @@ void test_fp_rewriter_rules() {
 void test_fp_logics_incremental_arrays_uf_quant() {
     // 5a. Finite-domain Array extensionality over RoundingMode (size 5)
     {
-        std::string res = run_smt(
-            "(set-logic QF_AFP)\n"
-            "(declare-const a (Array RoundingMode Bool))\n"
-            "(assert (= (select a RNE) true))\n"
-            "(assert (= (select a RNA) true))\n"
-            "(assert (= (select a RTP) true))\n"
-            "(assert (= (select a RTN) true))\n"
-            "(push 1)\n"
-            "(assert (distinct a ((as const (Array RoundingMode Bool)) true)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (= (select a RTZ) true))\n"
-            "(assert (distinct a ((as const (Array RoundingMode Bool)) true)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk(res == "sat\nunsat\n", "Array over RoundingMode extensionality (4 vs 5 elements)");
+        // Moved to tests/regress/fp/unit_fp_logics_incremental_arrays_uf_quant_01.smt2
     }
 
     // 5b. Combined QF_AUFBVFP with UF + Array + BV + FP + get-value + model-check
     {
-        std::string res = run_smt(
-            "(set-logic QF_AUFBVFP)\n"
-            "(declare-fun f ((_ FloatingPoint 5 11)) (_ BitVec 16))\n"
-            "(declare-const arr (Array (_ BitVec 16) (_ FloatingPoint 5 11)))\n"
-            "(declare-const x (_ FloatingPoint 5 11))\n"
-            "(declare-const y (_ FloatingPoint 5 11))\n"
-            "(assert (fp.isNormal x))\n"
-            "(assert (= y (select (store arr (f x) (fp.neg x)) (f x))))\n"
-            "(assert (fp.eq (fp.add RNE x y) (_ +zero 5 11)))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (not (fp.eq (fp.abs x) (fp.abs y))))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk(res == "sat\nunsat\n", "QF_AUFBVFP combined UF+Array+BV+FP");
+        // Moved to tests/regress/fp/unit_fp_logics_incremental_arrays_uf_quant_02.smt2
     }
 
     // 5c. Incremental push/pop, check-sat-assuming, unsat-core, unsat-assumptions
@@ -674,37 +497,15 @@ void test_fp_logics_incremental_arrays_uf_quant() {
 
     // 5d. Quantified FP: finite-domain RM + tiny FP (2,2) + MBQI on Float16
     {
-        std::string res = run_smt(
-            "(set-logic FP)\n"
-            "(declare-const x (_ FloatingPoint 2 2))\n"
-            "(assert (forall ((r RoundingMode)) (fp.eq (fp.add r x (_ +zero 2 2)) x)))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (fp.isNaN x))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk(res == "sat\nunsat\n", "Quantified FP over RoundingMode");
+        // Moved to tests/regress/fp/unit_fp_logics_incremental_arrays_uf_quant_03.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic BVFP)\n"
-            "(assert (forall ((x (_ FloatingPoint 5 11))) (or (fp.isNaN x) (fp.eq x x))))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (forall ((x (_ FloatingPoint 5 11))) (fp.eq x x)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk(res == "sat\nunsat\n", "Quantified Float16 MBQI SAT and UNSAT");
+        // Moved to tests/regress/fp/unit_fp_logics_incremental_arrays_uf_quant_04.smt2
     }
 
     // 5e. Logic ALL with FP & empty-assertion FP script
     {
-        std::string res = run_smt(
-            "(set-logic ALL)\n"
-            "(declare-const x Float32)\n"
-            "(assert (fp.eq (fp.add RNE x ((_ to_fp 8 24) RNE 1.5)) ((_ to_fp 8 24) RNE 4.0)))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "sat", "ALL logic with Float32");
+        // Moved to tests/regress/fp/unit_fp_logics_incremental_arrays_uf_quant_05.smt2
     }
     {
         std::string res = run_smt(
@@ -725,26 +526,12 @@ void test_fp_logics_incremental_arrays_uf_quant() {
 void test_fp_soundness_guards() {
     // 6a. fp.to_real with symbolic Real MUST return unknown (never unsound sat/unsat)
     {
-        std::string res = run_smt(
-            "(set-logic QF_FPLRA)\n"
-            "(declare-const x Float32)\n"
-            "(declare-const r Real)\n"
-            "(assert (= (fp.to_real x) r))\n"
-            "(assert (> r 1.0))\n"
-            "(check-sat)\n",
-            false);
-        chk(trim(res) == "unknown", "fp.to_real + symbolic Real returns unknown");
+        // Moved to tests/regress/fp/unit_fp_soundness_guards_01.smt2
     }
 
     // 6b. Symbolic Real inside to_fp MUST return unknown
     {
-        std::string res = run_smt(
-            "(set-logic QF_FPLRA)\n"
-            "(declare-const r Real)\n"
-            "(assert (fp.isZero ((_ to_fp 8 24) RNE r)))\n"
-            "(check-sat)\n",
-            false);
-        chk(trim(res) == "unknown", "symbolic Real in to_fp returns unknown");
+        // Moved to tests/regress/fp/unit_fp_soundness_guards_02.smt2
     }
 
     // 6c. Mixed FP + Int arithmetic MUST return unknown (never silently drop FP!)
@@ -760,26 +547,12 @@ void test_fp_soundness_guards() {
             "mixed FP + Int must never return unsound sat");
     }
     {
-        std::string res = run_smt(
-            "(set-logic ALL)\n"
-            "(declare-const x Float32)\n"
-            "(declare-const i Int)\n"
-            "(assert (and (fp.isZero x) (> i 0)))\n"
-            "(check-sat)\n",
-            false);
-        chk(trim(res) == "unknown", "mixed FP + Int satisfiable falls back cleanly to unknown");
+        // Moved to tests/regress/fp/unit_fp_soundness_guards_03.smt2
     }
 
     // 6d. FP + :produce-proofs true must not crash or lie
     {
-        std::string res = run_smt(
-            "(set-option :produce-proofs true)\n"
-            "(set-logic QF_FP)\n"
-            "(declare-const x Float16)\n"
-            "(assert (and (fp.isZero x) (fp.isInfinite x)))\n"
-            "(check-sat)\n",
-            false);
-        chk(trim(res) == "unknown", "FP with :produce-proofs true returns unknown cleanly");
+        // Moved to tests/regress/fp/unit_fp_soundness_guards_04.smt2
     }
 
     // 6e. Invalid FP sorts / logics rejected cleanly by parser/theory
@@ -805,14 +578,7 @@ void test_fp_edge_case_regressions() {
 
     // 7a. Array + FP extensionality fresh diff witness during refine_model()
     {
-        std::string res = run_smt(
-            "(set-logic QF_AFP)\n"
-            "(declare-const a (Array (_ FloatingPoint 2 2) Bool))\n"
-            "(declare-const b (Array (_ FloatingPoint 2 2) Bool))\n"
-            "(assert (= (select a (fp #b0 #b00 #b0)) (select b (fp #b0 #b00 #b0))))\n"
-            "(assert (distinct a b))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "sat", "Array+FP fresh diff witness SAT without precondition failure");
+        // Moved to tests/regress/fp/unit_fp_edge_case_regressions_01.smt2
     }
     // Full 15-element extensionality over (_ FloatingPoint 2 2) -> UNSAT
     {
@@ -864,18 +630,10 @@ void test_fp_edge_case_regressions() {
 
     // 7d. Quantified FP with finite out-of-range fp.to_sbv & fp.to_ubv (no spurious MBQI CE!)
     {
-        std::string res = run_smt(
-            "(set-logic BVFP)\n"
-            "(assert (forall ((x Float32)) (=> (fp.gt x ((_ to_fp 8 24) RNE 1000.0)) (= ((_ fp.to_sbv 8) RNE x) (_ bv0 8)))))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "sat", "quantified finite-OOB fp.to_sbv SAT");
+        // Moved to tests/regress/fp/unit_fp_edge_case_regressions_02.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic BVFP)\n"
-            "(assert (forall ((x Float32)) (=> (fp.lt x ((_ to_fp 8 24) RNE (- 10.0))) (= ((_ fp.to_ubv 8) RNE x) (_ bv0 8)))))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "sat", "quantified finite-OOB fp.to_ubv SAT");
+        // Moved to tests/regress/fp/unit_fp_edge_case_regressions_03.smt2
     }
 
     // 7e. Dynamic SymFPU fallback for eb >= 59 inside MPFR-enabled build + from_rational_pow2
@@ -893,33 +651,12 @@ void test_fp_edge_case_regressions() {
         FpValue p2_und = FpValue::from_rational_pow2(8, 24, RoundingMode::RNE, Rational::one(), INT64_MIN);
         chk(p2_und.is_zero() && p2_und.is_pos(), "from_rational_pow2 INT64_MIN underflows cleanly");
 
-        std::string res = run_smt(
-            "(set-logic QF_FP)\n"
-            "(declare-const x (_ FloatingPoint 60 5))\n"
-            "(declare-const y (_ FloatingPoint 60 5))\n"
-            "(assert (= x ((_ to_fp 60 5) RNE 1.5)))\n"
-            "(assert (= y ((_ to_fp 60 5) RNE 2.25)))\n"
-            "(assert (fp.eq (fp.add RNE x y) ((_ to_fp 60 5) RNE 3.75)))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "sat", "eb=60 symbolic solve SAT");
+        // Moved to tests/regress/fp/unit_fp_edge_case_regressions_04.smt2
     }
 
     // 7f. Exact subnormal RNA vs RNE half-ULP tie-breaking in Float16
     {
-        std::string res = run_smt(
-            "(set-logic QF_FP)\n"
-            "(declare-const x Float16)\n"
-            "(declare-const y Float16)\n"
-            "(assert (= x (fp #b0 #b00000 #b0000000101)))\n"
-            "(assert (= y ((_ to_fp 5 11) RNE 0.5)))\n"
-            "(assert (or\n"
-            "  (distinct (fp.mul RNA x y) (fp #b0 #b00000 #b0000000011))\n"
-            "  (distinct (fp.mul RNE x y) (fp #b0 #b00000 #b0000000010))\n"
-            "  (distinct (fp.mul RNA (fp #b0 #b00000 #b0000000101) ((_ to_fp 5 11) RNE 0.5)) (fp #b0 #b00000 #b0000000011))\n"
-            "  (distinct (fp.mul RNE (fp #b0 #b00000 #b0000000101) ((_ to_fp 5 11) RNE 0.5)) (fp #b0 #b00000 #b0000000010))\n"
-            "))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "unsat", "Float16 subnormal RNA vs RNE tie-breaking");
+        // Moved to tests/regress/fp/unit_fp_edge_case_regressions_05.smt2
     }
 
     std::cout << "[PASS] test_fp_edge_case_regressions\n";
@@ -1133,49 +870,16 @@ void test_fp_omt_model_eval_and_let_define_fun() {
 
     // 8d. let-bound and define-fun constant Real expressions inside ((_ to_fp eb sb) rm r)
     {
-        std::string res = run_smt(
-            "(set-logic QF_FPLRA)\n"
-            "(define-fun c () Real 1.5)\n"
-            "(declare-const x Float16)\n"
-            "(assert (= x ((_ to_fp 5 11) RNE c)))\n"
-            "(assert (fp.eq x ((_ to_fp 5 11) RNE 1.5)))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "sat", "define-fun Real constant in to_fp -> sat");
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_01.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic QF_FPLRA)\n"
-            "(declare-const x Float16)\n"
-            "(assert (let ((c 1.5)) (= x ((_ to_fp 5 11) RNE c))))\n"
-            "(assert (fp.eq x ((_ to_fp 5 11) RNE 1.5)))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "sat", "let-bound Real constant in to_fp -> sat");
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_02.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic QF_FPLRA)\n"
-            "(define-fun half ((a Real)) Real (/ a 2.0))\n"
-            "(define-fun to16 ((r Real)) Float16 ((_ to_fp 5 11) RNE r))\n"
-            "(declare-const x Float16)\n"
-            "(declare-const y Float16)\n"
-            "(declare-const z Float16)\n"
-            "(assert (= x (to16 (half 3.0))))\n"
-            "(assert (let ((a 1.0)) (let ((a 2.0) (b (+ a 0.5))) (= y ((_ to_fp 5 11) RNE b)))))\n"
-            "(assert (= z ((_ to_fp 5 11) RNE (let ((c 1.5)) c))))\n"
-            "(assert (and (fp.eq x y) (fp.eq y z) (fp.eq z ((_ to_fp 5 11) RNE 1.5))))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (not (fp.eq y ((_ to_fp 5 11) RNE 1.5))))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk(res == "sat\nunsat\n", "parameterized define-fun + parallel shadowing let + inner let in to_fp");
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_03.smt2
     }
     {
-        std::string res = run_smt(
-            "(set-logic ALL)\n"
-            "(assert (forall ((rm RoundingMode)) (let ((c 1.5)) (fp.eq ((_ to_fp 5 11) rm c) ((_ to_fp 5 11) RNE 1.5)))))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "sat", "quantified FP with let-bound Real constant -> sat");
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_04.smt2
     }
     // Negative soundness guards for symbolic Real via let / define-fun -> MUST stay unknown
     for (const std::string& script : {
@@ -1248,21 +952,7 @@ void test_fp_omt_model_eval_and_let_define_fun() {
             "ModelBuilder datatype distinct values with FP/RM fields emit concrete FP/RM literals");
     }
     {
-        std::string res = run_smt(
-            "(set-logic QF_FPLRA)\n"
-            "(define-fun choose ((b Bool) (u Real) (v Real)) Real (ite b u v))\n"
-            "(declare-const x Float16)\n"
-            "(declare-const y Float16)\n"
-            "(declare-const z Float16)\n"
-            "(declare-const w Float16)\n"
-            "(assert (= x ((_ to_fp 5 11) RNE (choose true 1.5 2.5))))\n"
-            "(assert (let ((b true)) (let ((c (ite b 1.5 2.5))) (= y ((_ to_fp 5 11) RNE c)))))\n"
-            "(assert (let ((c (fp.to_real (fp.add RNE ((_ to_fp 5 11) RNE 1.0) ((_ to_fp 5 11) RNE 0.5))))) (= z ((_ to_fp 5 11) RNE c))))\n"
-            "(assert (= w ((_ to_fp 5 11) RNE (ite (< 1.0 2.0) 1.5 2.5))))\n"
-            "(assert (and (fp.eq x y) (fp.eq y z) (fp.eq z w) (fp.eq w ((_ to_fp 5 11) RNE 1.5))))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "sat",
-            "define-fun Bool+Real ite, let Bool+ite, let fp.to_real(const fp.add), and arith-cond ite in to_fp");
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_05.smt2
     }
 
     // 8f. Deep shared let-DAG expansion, lexical shadowing, FP comm canonicalization, and 2-stage divider
@@ -1293,57 +983,17 @@ void test_fp_omt_model_eval_and_let_define_fun() {
     }
     {
         // Lexical shadowing across nested let scopes for FP & BV terms
-        std::string res = run_smt(
-            "(set-logic QF_ABVFP)\n"
-            "(declare-const x Float16)\n"
-            "(assert (let ((a ((_ to_fp 5 11) RNE 1.5)))\n"
-            "          (let ((b a))\n"
-            "            (let ((a ((_ to_fp 5 11) RNE 9.5)))\n"
-            "              (and (= x b) (fp.eq b ((_ to_fp 5 11) RNE 1.5)) (fp.eq a ((_ to_fp 5 11) RNE 9.5)))))))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (not (fp.eq x ((_ to_fp 5 11) RNE 1.5))))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk(res == "sat\nunsat\n", "nested let lexical shadowing in QF_ABVFP");
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_06.smt2
     }
     {
         // Commutative canonicalization of fp.add / fp.mul / fp.fma (and non-commutativity of fp.min/max on +/-0)
-        std::string res = run_smt(
-            "(set-logic QF_FP)\n"
-            "(declare-const a Float16)\n"
-            "(declare-const b Float16)\n"
-            "(declare-const c Float16)\n"
-            "(declare-const rm RoundingMode)\n"
-            "(assert (or\n"
-            "  (distinct (fp.add rm a b) (fp.add rm b a))\n"
-            "  (distinct (fp.mul rm a b) (fp.mul rm b a))\n"
-            "  (distinct (fp.fma rm a b c) (fp.fma rm b a c))))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "unsat", "fp.add/fp.mul/fp.fma strict SMT-LIB commutativity");
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_07.smt2
 
-        std::string minmax_noncomm = run_smt(
-            "(set-logic QF_FP)\n"
-            "(assert (distinct (fp.min (_ +zero 5 11) (_ -zero 5 11)) (fp.min (_ -zero 5 11) (_ +zero 5 11))))\n"
-            "(check-sat)\n");
-        chk(trim(minmax_noncomm) == "sat", "fp.min(+0,-0) vs fp.min(-0,+0) must remain independent");
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_08.smt2
     }
     {
         // Float32 chained fp.div (exercises eager 2-stage 52-bit divider + shared udiv/urem cache)
-        std::string res = run_smt(
-            "(set-logic QF_FP)\n"
-            "(declare-const a Float32)\n"
-            "(declare-const b Float32)\n"
-            "(declare-const c Float32)\n"
-            "(assert (fp.gt a ((_ to_fp 8 24) RNE 1.0)))\n"
-            "(assert (fp.lt a ((_ to_fp 8 24) RNE 10.0)))\n"
-            "(assert (fp.gt b ((_ to_fp 8 24) RNE 1.0)))\n"
-            "(assert (fp.lt b ((_ to_fp 8 24) RNE 4.0)))\n"
-            "(assert (= c (fp.div RNE (fp.div RNE a b) b)))\n"
-            "(assert (fp.gt c ((_ to_fp 8 24) RNE 0.5)))\n"
-            "(assert (fp.lt c ((_ to_fp 8 24) RNE 2.0)))\n"
-            "(check-sat)\n");
-        chk(trim(res) == "sat", "Float32 chained fp.div SAT with --check-models");
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_09.smt2
     }
 
     // 8g. Statically-eliminable lambdas across QF_ABV, QF_ABVFP, incremental push/pop,
@@ -1409,28 +1059,13 @@ void test_fp_omt_model_eval_and_let_define_fun() {
     }
     {
         // Quantified ABVFP with statically-eliminable lambda & top-level lambda alias
-        std::string res = run_smt(
-            "(set-logic ABVFP)\n"
-            "(declare-const a (Array (_ BitVec 4) Float16))\n"
-            "(assert (= a (lambda ((x (_ BitVec 4))) ((_ to_fp_unsigned 5 11) RNE x))))\n"
-            "(assert (forall ((x (_ BitVec 4))) (fp.geq (select a x) ((_ to_fp 5 11) RNE 0.0))))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (exists ((x (_ BitVec 4))) (fp.lt (select a x) ((_ to_fp 5 11) RNE 0.0))))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(res == "sat\nunsat\n", "ABVFP quantified static lambda alias, got: " + res);
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_10.smt2
     }
     {
         // Soundness guards: inequivalent FP lambda equality refuted by concrete probing,
         // non-eliminable FP lambda equality agreeing on probes MUST return unknown (not unsound sat),
         // cyclic lambda alias MUST NOT infinite loop, and cross-level incremental alias MUST be sound!
-        std::string ne_fp = run_smt(
-            "(set-logic QF_ABVFP)\n"
-            "(assert (= (lambda ((x (_ BitVec 8))) ((_ to_fp 5 11) RNE 1.0))\n"
-            "           (lambda ((x (_ BitVec 8))) ((_ to_fp 5 11) RNE 2.0))))\n"
-            "(check-sat)\n", false);
-        chk_s(trim(ne_fp) == "unsat", "distinct constant FP lambda eq must be unsat, got: " + ne_fp);
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_11.smt2
 
         std::string ne_fp_guard = run_smt(
             "(set-logic QF_ABVFP)\n"
@@ -1440,101 +1075,27 @@ void test_fp_omt_model_eval_and_let_define_fun() {
         chk_s(trim(ne_fp_guard) == "unknown" || trim(ne_fp_guard) == "unsat",
               "non-eliminable FP lambda eq agreeing on probes must not return sat, got: " + ne_fp_guard);
 
-        std::string cyc = run_smt(
-            "(set-logic QF_ABVFP)\n"
-            "(declare-const a (Array (_ BitVec 8) Float16))\n"
-            "(assert (= a (lambda ((x (_ BitVec 8))) (select a x))))\n"
-            "(check-sat)\n", false);
-        chk_s(trim(cyc) == "unknown", "cyclic FP lambda alias must terminate and return unknown, got: " + cyc);
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_12.smt2
 
-        std::string xlevel = run_smt(
-            "(set-logic QF_ABV)\n"
-            "(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))\n"
-            "(assert (= (select a #x00) #x05))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (= a (lambda ((x (_ BitVec 8))) x)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(xlevel == "sat\nunsat\n", "cross-level incremental lambda alias must be unsat, got: " + xlevel);
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_13.smt2
     }
 
     // 8h. BvArraySolver Read-over-Lambda, distinct extensionality, and positive-eq soundness guard
     {
         // Disjunctive Read-over-Lambda (non-statically-eliminable): UNSAT & SAT with --check-models
-        std::string rol_unsat = run_smt(
-            "(set-logic QF_ABV)\n"
-            "(declare-const p Bool)\n"
-            "(declare-const k (_ BitVec 8))\n"
-            "(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))\n"
-            "(assert (or p (= a (lambda ((i (_ BitVec 8))) (bvadd i #x01)))))\n"
-            "(assert (not p))\n"
-            "(assert (= k #x05))\n"
-            "(assert (= (select a k) #x00))\n"
-            "(check-sat)\n");
-        chk_s(trim(rol_unsat) == "unsat", "Read-over-Lambda disjunctive UNSAT, got: " + rol_unsat);
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_14.smt2
 
         // Disjunction of two different lambdas: probing refutes simultaneous equality -> clean SAT
-        std::string rol_disj_sat = run_smt(
-            "(set-logic QF_ABV)\n"
-            "(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))\n"
-            "(assert (or (= a (lambda ((i (_ BitVec 8))) (bvadd i #x01)))\n"
-            "            (= a (lambda ((i (_ BitVec 8))) (bvadd i #x02)))))\n"
-            "(assert (= (select a #x03) #x05))\n"
-            "(check-sat)\n");
-        chk_s(trim(rol_disj_sat) == "sat", "Read-over-Lambda disjunction of two lambdas SAT, got: " + rol_disj_sat);
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_15.smt2
 
-        std::string rol_sat = run_smt(
-            "(set-logic QF_ABVFP)\n"
-            "(declare-const p Bool)\n"
-            "(declare-const k (_ BitVec 8))\n"
-            "(declare-const a (Array (_ BitVec 8) Float16))\n"
-            "(assert (or p (= a (lambda ((i (_ BitVec 8))) ((_ to_fp_unsigned 5 11) RNE i)))))\n"
-            "(assert (not p))\n"
-            "(assert (= k #x03))\n"
-            "(assert (fp.eq (select (store a #x02 ((_ to_fp 5 11) RNE 9.0)) k) ((_ to_fp 5 11) RNE 3.0)))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (not (fp.eq (select a #x03) ((_ to_fp 5 11) RNE 3.0))))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(rol_sat == "sat\nunsat\n", "Read-over-Lambda FP SAT+UNSAT with --check-models, got: " + rol_sat);
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_16.smt2
 
         // Negative-equality (`distinct`) extensionality over lambdas & store-over-lambda
-        std::string dist_tests = run_smt(
-            "(set-logic QF_ABV)\n"
-            "(push 1)\n"
-            "(assert (distinct (lambda ((i (_ BitVec 8))) (bvadd i #x01))\n"
-            "                  (lambda ((i (_ BitVec 8))) (bvadd #x01 i))))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (distinct (lambda ((i (_ BitVec 8))) i)\n"
-            "                  (lambda ((i (_ BitVec 8))) (bvadd i #x01))))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (distinct (store (lambda ((i (_ BitVec 8))) i) #x05 #x05)\n"
-            "                  (lambda ((i (_ BitVec 8))) i)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (distinct (store (lambda ((i (_ BitVec 8))) i) #x05 #x06)\n"
-            "                  (lambda ((i (_ BitVec 8))) i)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(dist_tests == "unsat\nsat\nunsat\nsat\n",
-              "BvArraySolver distinct extensionality over lambdas, got: " + dist_tests);
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_17.smt2
 
         // Positive-equality between two distinct FP lambdas: probing refutes 1.0 == 2.0 -> unsat;
         // lambdas agreeing at probe points (#x00, #x01) but differing at #x55 MUST stay unknown!
-        std::string pos_refute = run_smt(
-            "(set-logic QF_ABVFP)\n"
-            "(declare-const a (Array (_ BitVec 8) Float16))\n"
-            "(assert (= a (lambda ((i (_ BitVec 8))) ((_ to_fp 5 11) RNE 1.0))))\n"
-            "(assert (= a (lambda ((i (_ BitVec 8))) ((_ to_fp 5 11) RNE 2.0))))\n"
-            "(check-sat)\n", false);
-        chk_s(trim(pos_refute) == "unsat", "positive eq between 1.0 and 2.0 FP lambdas must be unsat, got: " + pos_refute);
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_18.smt2
 
         std::string pos_guard = run_smt(
             "(set-logic QF_ABVFP)\n"
@@ -1558,83 +1119,19 @@ void test_fp_omt_model_eval_and_let_define_fun() {
     // 8i. BvQuantSolver NaN-aware to_fp/(fp ...) DER + alternating quantifiers + partial FP ops in MBQI
     {
         // NaN-aware soundness: x = NaN must satisfy `(exists v. (= x (fp ... v)) and exp(v) == all1 and sig(v) != 0)`
-        std::string nan_der = run_smt(
-            "(set-logic BVFP)\n"
-            "(declare-const x Float16)\n"
-            "(assert (forall ((v (_ BitVec 16)))\n"
-            "          (or (not (= x (fp ((_ extract 15 15) v) ((_ extract 14 10) v) ((_ extract 9 0) v))))\n"
-            "              (not (and (= ((_ extract 14 10) v) #b11111) (distinct ((_ extract 9 0) v) #b0000000000))))))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (fp.isNaN x))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (= x ((_ to_fp 5 11) RNE 2.5)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(nan_der == "sat\nunsat\nsat\n",
-              "BVFP NaN-aware (fp ...) DER soundness, got: " + nan_der);
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_19.smt2
 
         // Alternating forall/exists with (fp ...) bijection (mirrors SV-COMP BVFP benchmarks)
-        std::string alt_bvfp = run_smt(
-            "(set-logic BVFP)\n"
-            "(declare-const x Float32)\n"
-            "(declare-const y Float32)\n"
-            "(assert (not (exists ((v (_ BitVec 32)))\n"
-            "               (and (= x (fp ((_ extract 31 31) v) ((_ extract 30 23) v) ((_ extract 22 0) v)))\n"
-            "                    (bvugt (bvand v #x7fffffff) #x7f800000)))))\n"
-            "(assert (forall ((w (_ BitVec 32)))\n"
-            "          (or (not (= y (fp ((_ extract 31 31) w) ((_ extract 30 23) w) ((_ extract 22 0) w))))\n"
-            "              (exists ((u (_ BitVec 32))) (= (bvadd u #x00000001) w)))))\n"
-            "(check-sat)\n");
-        chk_s(trim(alt_bvfp) == "sat", "BVFP alternating quantifiers with (fp ...), got: " + alt_bvfp);
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_20.smt2
     }
 
     // 8j. Float32/Float64 wide mul/div 2-tier lazy BV abstraction + eager-probe fallback + push/pop
     {
         // Incremental push/pop with Float32 chained fp.mul & fp.div (exercises lazy path on level >= 1)
-        std::string inc_mul_div = run_smt(
-            "(set-logic QF_FP)\n"
-            "(declare-const a Float32)\n"
-            "(declare-const b Float32)\n"
-            "(declare-const c Float32)\n"
-            "(assert (fp.gt a ((_ to_fp 8 24) RNE 1.5)))\n"
-            "(assert (fp.lt a ((_ to_fp 8 24) RNE 4.0)))\n"
-            "(assert (fp.gt b ((_ to_fp 8 24) RNE 2.0)))\n"
-            "(assert (fp.lt b ((_ to_fp 8 24) RNE 5.0)))\n"
-            "(check-sat)\n"
-            "(push 1)\n"
-            "(assert (= c (fp.div RNE (fp.mul RNE a b) b)))\n"
-            "(assert (fp.gt c ((_ to_fp 8 24) RNE 1.0)))\n"
-            "(assert (fp.lt c ((_ to_fp 8 24) RNE 5.0)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (= c (fp.mul RNE a b)))\n"
-            "(assert (fp.lt c ((_ to_fp 8 24) RNE 2.5)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n"
-            "(push 1)\n"
-            "(assert (fp.gt (fp.mul RNE a b) ((_ to_fp 8 24) RNE 3.0)))\n"
-            "(check-sat)\n"
-            "(pop 1)\n");
-        chk_s(inc_mul_div == "sat\nsat\nunsat\nsat\n",
-              "incremental push/pop with lazy Float32 mul/div, got: " + inc_mul_div);
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_21.smt2
 
         // Single-query Float32 UNSAT chain with many fp.mul/fp.div (exercises eager probe -> lazy CEGAR fallback)
-        std::string unsat_chain = run_smt(
-            "(set-logic QF_FP)\n"
-            "(declare-const x Float32)\n"
-            "(declare-const y Float32)\n"
-            "(assert (fp.geq x ((_ to_fp 8 24) RNE 2.0)))\n"
-            "(assert (fp.leq x ((_ to_fp 8 24) RNE 3.0)))\n"
-            "(assert (fp.geq y ((_ to_fp 8 24) RNE 2.0)))\n"
-            "(assert (fp.leq y ((_ to_fp 8 24) RNE 3.0)))\n"
-            "(assert (fp.lt (fp.mul RNE (fp.mul RNE x y) (fp.div RNE x y)) ((_ to_fp 8 24) RNE 3.5)))\n"
-            "(check-sat)\n");
-        chk_s(trim(unsat_chain) == "unsat",
-              "Float32 mul/div UNSAT chain, got: " + unsat_chain);
+        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_22.smt2
     }
 
     std::cout << "[PASS] test_fp_omt_model_eval_and_let_define_fun\n";

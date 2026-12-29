@@ -1,0 +1,7 @@
+(set-logic QF_FPLRA)
+(declare-const x Float32)
+(declare-const r Real)
+(assert (= (fp.to_real x) r))
+(assert (> r 1.0))
+(set-info :status unknown)
+(check-sat)

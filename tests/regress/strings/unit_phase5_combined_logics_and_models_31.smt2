@@ -1,0 +1,6 @@
+(set-option :strings-fmf true)
+(set-logic QF_SLIA)
+(declare-fun x () String)
+(assert (= (str.++ "a" x) (str.++ x "b")))
+(set-info :status unsat)
+(check-sat)

@@ -1,0 +1,7 @@
+(set-logic QF_FPLRA)
+(set-option :model-check-mode true)
+(declare-const x Float16)
+(assert (let ((c 1.5)) (= x ((_ to_fp 5 11) RNE c))))
+(assert (fp.eq x ((_ to_fp 5 11) RNE 1.5)))
+(set-info :status sat)
+(check-sat)

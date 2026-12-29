@@ -1,0 +1,7 @@
+(set-logic QF_SLIA)
+(declare-fun x () String)
+(declare-fun y () String)
+(assert (= (str.++ "a" x ";/") (str.++ y "/;" x)))
+(assert (= (str.len x) 3))
+(set-info :status sat)
+(check-sat)

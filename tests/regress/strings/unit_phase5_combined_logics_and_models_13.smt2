@@ -1,0 +1,7 @@
+(set-logic QF_SLIA)
+(declare-fun x () String)
+(assert (not (= (let ((a (re.* re.allchar)))   (str.in_re x (re.++ re.allchar a (str.to_re "AC") a (str.to_re "CA") a)))
+  (let ((i (str.indexof x "AC" 1)))   (and (not (= i (- 1))) (not (= (str.indexof x "CA" (+ i 2)) (- 1))))))))
+(assert (<= (str.len x) 6))
+(set-info :status unsat)
+(check-sat)

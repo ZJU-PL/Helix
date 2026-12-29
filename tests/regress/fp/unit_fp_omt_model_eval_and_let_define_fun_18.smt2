@@ -1,0 +1,6 @@
+(set-logic QF_ABVFP)
+(declare-const a (Array (_ BitVec 8) Float16))
+(assert (= a (lambda ((i (_ BitVec 8))) ((_ to_fp 5 11) RNE 1.0))))
+(assert (= a (lambda ((i (_ BitVec 8))) ((_ to_fp 5 11) RNE 2.0))))
+(set-info :status unsat)
+(check-sat)

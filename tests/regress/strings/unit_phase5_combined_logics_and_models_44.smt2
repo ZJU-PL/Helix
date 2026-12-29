@@ -1,0 +1,8 @@
+(set-logic QF_UFLIA)
+(declare-fun b () Bool)
+(declare-fun c () Bool)
+(declare-fun f (Bool) Int)
+(assert (= b (not c)))
+(assert (not (= (f b) (f (not c)))))
+(set-info :status unsat)
+(check-sat)

@@ -1,0 +1,6 @@
+(set-logic QF_SLIA)
+(declare-fun s () String)
+(assert (str.in_re s (re.++ (str.to_re "/")   ((_ re.loop 5000 5000) (re.inter (re.* (re.range "a" "z")) (re.++ re.allchar re.all)))   (str.to_re "!"))))
+(assert (= (str.len s) 5002))
+(set-info :status sat)
+(check-sat)

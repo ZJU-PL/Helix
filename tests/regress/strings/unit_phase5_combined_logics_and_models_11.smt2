@@ -1,0 +1,6 @@
+(set-logic QF_S)
+(assert (= (_ char #x0D4) "\u00d4"))
+(assert (= (_ char #xAF) "\u{af}"))
+(assert (= (_ char #x2FFFF) "\u{2ffff}"))
+(set-info :status sat)
+(check-sat)

@@ -1,0 +1,6 @@
+(set-logic ALL)
+(declare-fun f (RegLan) Int)
+(assert (not (= (f (re.++ (re.* (str.to_re "A")) (str.to_re "A")))
+                (f (re.+ (str.to_re "A"))))))
+(set-info :status unsat)
+(check-sat)

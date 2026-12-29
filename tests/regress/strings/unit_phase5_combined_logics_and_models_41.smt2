@@ -1,0 +1,8 @@
+(set-logic QF_SLIA)
+(declare-fun p () String)
+(declare-fun x () String)
+(declare-fun q () String)
+(assert (str.in_re x (re.++ (str.to_re "exec") (re.+ (re.union (str.to_re "s") (str.to_re "+"))) (str.to_re "p"))))
+(assert (= (str.++ p x q) "__exec+s+q__"))
+(set-info :status unsat)
+(check-sat)

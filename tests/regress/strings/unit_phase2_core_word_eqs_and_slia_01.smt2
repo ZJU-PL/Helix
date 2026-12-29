@@ -1,0 +1,7 @@
+(set-logic QF_S)
+(declare-const x String)
+(declare-const y String)
+(assert (= (str.++ x "ab") "cab"))
+(assert (= (str.++ "c" y) (str.++ x "def")))
+(set-info :status sat)
+(check-sat)

@@ -1,0 +1,5 @@
+(set-logic QF_SLIA)
+(declare-const x String)
+(assert (= (str.len x) 1000000000000))
+(set-info :status sat)
+(check-sat)

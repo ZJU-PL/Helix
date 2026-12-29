@@ -1,0 +1,6 @@
+(set-logic ALL)
+(declare-const x Float32)
+(declare-const i Int)
+(assert (and (fp.isZero x) (> i 0)))
+(set-info :status unknown)
+(check-sat)

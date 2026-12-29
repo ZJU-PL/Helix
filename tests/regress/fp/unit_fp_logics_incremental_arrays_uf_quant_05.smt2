@@ -1,0 +1,6 @@
+(set-logic ALL)
+(set-option :model-check-mode true)
+(declare-const x Float32)
+(assert (fp.eq (fp.add RNE x ((_ to_fp 8 24) RNE 1.5)) ((_ to_fp 8 24) RNE 4.0)))
+(set-info :status sat)
+(check-sat)

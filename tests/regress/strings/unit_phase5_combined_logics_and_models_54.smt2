@@ -1,0 +1,6 @@
+(set-logic QF_SLIA)
+(declare-fun x () String)
+(declare-fun y () String)
+(assert (= (str.++ "ab" x ";/") (str.++ y "cd" x)))
+(set-info :status unsat)
+(check-sat)

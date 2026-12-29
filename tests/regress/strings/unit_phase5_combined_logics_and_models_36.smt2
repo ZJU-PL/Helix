@@ -1,0 +1,7 @@
+(set-option :strings-sat-bmc true)
+(set-logic QF_SLIA)
+(declare-fun x1 () String)(declare-fun x2 () String)(declare-fun x3 () String)
+(assert (> (str.len x2) 5000))
+(assert (= (str.++ x2 "ba" x1 "ba" x3) (str.++ x1 "ab" x2 x3 "ab")))
+(set-info :status sat)
+(check-sat)

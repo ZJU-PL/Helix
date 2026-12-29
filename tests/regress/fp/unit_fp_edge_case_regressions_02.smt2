@@ -1,0 +1,5 @@
+(set-logic BVFP)
+(set-option :model-check-mode true)
+(assert (forall ((x Float32)) (=> (fp.gt x ((_ to_fp 8 24) RNE 1000.0)) (= ((_ fp.to_sbv 8) RNE x) (_ bv0 8)))))
+(set-info :status sat)
+(check-sat)

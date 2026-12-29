@@ -1,0 +1,7 @@
+(set-logic QF_SLIA)
+(declare-const x String)
+(assert (str.in_re x (re.inter (re.* (re.range "a" "z"))
+                               (re.comp (re.++ re.all (str.to_re "a") re.all)))))
+(assert (= (str.len x) 3))
+(set-info :status sat)
+(check-sat)

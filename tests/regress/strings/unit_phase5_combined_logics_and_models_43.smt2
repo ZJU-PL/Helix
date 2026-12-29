@@ -1,0 +1,6 @@
+(set-logic QF_SLIA)
+(declare-fun s () String)
+(assert (<= (str.len s) 2))
+(assert (>= (str.to_int s) 100))
+(set-info :status unsat)
+(check-sat)

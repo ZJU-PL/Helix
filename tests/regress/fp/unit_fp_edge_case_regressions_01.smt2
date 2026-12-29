@@ -1,0 +1,8 @@
+(set-logic QF_AFP)
+(set-option :model-check-mode true)
+(declare-const a (Array (_ FloatingPoint 2 2) Bool))
+(declare-const b (Array (_ FloatingPoint 2 2) Bool))
+(assert (= (select a (fp #b0 #b00 #b0)) (select b (fp #b0 #b00 #b0))))
+(assert (distinct a b))
+(set-info :status sat)
+(check-sat)

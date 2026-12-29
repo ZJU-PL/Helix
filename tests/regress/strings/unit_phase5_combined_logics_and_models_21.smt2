@@ -1,0 +1,5 @@
+(set-logic QF_SLIA)
+(declare-fun x () String)
+(assert (= (str.replace_re_all x (re.inter re.allchar (re.* re.allchar)) "") "a"))
+(set-info :status unsat)
+(check-sat)
