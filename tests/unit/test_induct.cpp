@@ -512,31 +512,31 @@ static void test_induct_functional_induction() {
     )";
     CHECK(trim(run_smt2(sum_uncond)) == "unsat");
 
-    // 2. Euclidean subtraction `define-fun-rec` (`ite (<= x y) 0 (+ 1 (div_r (- x y) y))`)
-    const std::string div_rec = R"(
+    // 2. Euclidean subtraction `define-fun-rec` (`ite (<= x y) x (rem_r (- x y) y)` — satisfiable axiom!)
+    const std::string rem_rec = R"(
         (set-logic UFLIA)
         (set-option :induct-mode "only")
-        (define-fun-rec div_r ((x Int) (y Int)) Int
-            (ite (<= x y) 0 (+ 1 (div_r (- x y) y))))
-        (assert (not (forall ((x Int) (y Int)) (=> (>= y 1) (>= (div_r x y) 0)))))
+        (define-fun-rec rem_r ((x Int) (y Int)) Int
+            (ite (<= x y) x (rem_r (- x y) y)))
+        (assert (not (forall ((x Int) (y Int)) (=> (>= y 1) (<= (rem_r x y) y)))))
         (check-sat)
     )";
-    CHECK(trim(run_smt2(div_rec)) == "unsat");
+    CHECK(trim(run_smt2(rem_rec)) == "unsat");
 
-    // 3. Quantified `ite (<= x y)` axiom (no `define-fun-rec`) + Skolemized goal
-    const std::string div_quant = R"(
+    // 3. Quantified `ite (<= x y)` axiom (no `define-fun-rec`) + Skolemized goal (satisfiable axiom!)
+    const std::string rem_quant = R"(
         (set-logic UFLIA)
         (set-option :induct-mode "only")
-        (declare-fun div_q (Int Int) Int)
+        (declare-fun rem_q (Int Int) Int)
         (assert (forall ((x Int) (y Int))
-            (= (div_q x y) (ite (<= x y) 0 (+ 1 (div_q (- x y) y))))))
+            (= (rem_q x y) (ite (<= x y) x (rem_q (- x y) y)))))
         (declare-const a Int)
         (declare-const b Int)
         (assert (> b 0))
-        (assert (not (>= (div_q a b) 0)))
+        (assert (not (<= (rem_q a b) b)))
         (check-sat)
     )";
-    CHECK(trim(run_smt2(div_quant)) == "unsat");
+    CHECK(trim(run_smt2(rem_quant)) == "unsat");
 
     // 4. Lexicographic pair decrease: Ackermann function `ack(m, n) > 0` for `m >= 0, n >= 0`
     const std::string ackermann = R"(
@@ -567,7 +567,8 @@ static void test_induct_functional_induction() {
     )";
     CHECK(trim(run_smt2(multi_match)) == "unsat");
 
-    // 6. CRITICAL SOUNDNESS CHECKS: non-well-founded `ite (= x 0)` & unguarded `div_r` MUST NOT return unsat!
+    // 6. CRITICAL SOUNDNESS CHECKS: genuinely SAT non-well-founded `ite (= x 0)` & unguarded `rem_r`
+    // MUST NOT return unsat!
     const std::string bad_eq0 = R"(
         (set-logic UFLIA)
         (set-option :induct-mode "only")
@@ -578,15 +579,27 @@ static void test_induct_functional_induction() {
     )";
     CHECK(trim(run_smt2(bad_eq0)) == "unknown");
 
-    const std::string bad_div_unguarded = R"(
+    // Satisfiable model for `rem_r`: rem_r(x, y) = y + 1 whenever x > y and y <= 0;
+    // falsifies BOTH `rem_r(x, y) <= y` (at x=1, y=0) AND `y >= 1` (at y=0)!
+    const std::string bad_rem_unguarded = R"(
         (set-logic UFLIA)
         (set-option :induct-mode "only")
-        (define-fun-rec div_r ((x Int) (y Int)) Int
-            (ite (<= x y) 0 (+ 1 (div_r (- x y) y))))
+        (define-fun-rec rem_r ((x Int) (y Int)) Int
+            (ite (<= x y) x (rem_r (- x y) y)))
+        (assert (not (forall ((x Int) (y Int)) (<= (rem_r x y) y))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(bad_rem_unguarded)) == "unknown");
+
+    const std::string bad_rem_y_ge_1 = R"(
+        (set-logic UFLIA)
+        (set-option :induct-mode "only")
+        (define-fun-rec rem_r ((x Int) (y Int)) Int
+            (ite (<= x y) x (rem_r (- x y) y)))
         (assert (not (forall ((x Int) (y Int)) (>= y 1))))
         (check-sat)
     )";
-    CHECK(trim(run_smt2(bad_div_unguarded)) == "unknown");
+    CHECK(trim(run_smt2(bad_rem_y_ge_1)) == "unknown");
 
     const std::string false_sum = R"(
         (set-logic UFLIA)
@@ -960,20 +973,20 @@ static void test_induct_unsat_core_indices() {
     )";
     verify_induct_core_case(case_b, {6, 7});
 
-    // Case C: Functional induction (`div_q`) with distractors at indices 1 & 2
+    // Case C: Functional induction (`rem_q`, consistent axiom!) with distractors at indices 1 & 2
     const std::string case_c = R"(
         (set-logic UFLIA)
-        (declare-fun div_q (Int Int) Int)
+        (declare-fun rem_q (Int Int) Int)
         (declare-fun junk (Int) Int)
         (declare-const a Int)
         (declare-const b Int)
         (declare-const c Int)
         (assert (! (forall ((x Int) (y Int))
-            (= (div_q x y) (ite (<= x y) 0 (+ 1 (div_q (- x y) y))))) :named def_div))
+            (= (rem_q x y) (ite (<= x y) x (rem_q (- x y) y)))) :named def_rem))
         (assert (! (= (junk c) 7) :named irrel_j1))
         (assert (! (>= c 100) :named irrel_j2))
         (assert (! (> b 0) :named pos_b))
-        (assert (! (not (>= (div_q a b) 0)) :named goal))
+        (assert (! (not (<= (rem_q a b) b)) :named goal))
     )";
     verify_induct_core_case(case_c, {1, 2});
 
