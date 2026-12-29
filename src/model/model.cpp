@@ -2257,6 +2257,39 @@ bool ModelBuilder::model_values_equal_checked(Term* a, Term* b, bool& verifiable
         }
         return true;
     }
+    if (ca && cb && !idx_s->is_internal() && !idx_s->is_datatype_sort()) {
+        // For arrays over an uninterpreted sort U, SMT-LIB permits a finite universe
+        // consisting of the U-values present in the model; verify pointwise agreement.
+        std::vector<Term*> u_vals;
+        auto add_u = [&](Term* v) {
+            if (!v || !v->sort() || !v->sort()->real_sort()->equals_sort(idx_s)) return;
+            for (Term* prev : u_vals) {
+                if (prev == v) return;
+            }
+            u_vals.push_back(v);
+        };
+        for (const auto& [_, cv] : class_vals_) add_u(cv);
+        for (const auto& [_, dv] : fun_defaults_) add_u(dv);
+        for (const auto& [_, tbl] : fun_tables_) {
+            for (const auto& [__, tv] : tbl) add_u(tv);
+        }
+        for (const auto& [k, _] : ea) add_u(k);
+        for (const auto& [k, _] : eb) add_u(k);
+        if (!u_vals.empty()) {
+            bool all_eq = true;
+            for (Term* uv : u_vals) {
+                Term* va = find_entry(ea, uv);
+                if (!va) va = da;
+                Term* vb = find_entry(eb, uv);
+                if (!vb) vb = db;
+                if (!model_values_equal_checked(va, vb, verifiable)) {
+                    all_eq = false;
+                    break;
+                }
+            }
+            if (all_eq) return true;
+        }
+    }
     if (ca && cb && idx_s->is_datatype_sort()) {
         auto subst_dt_sort = [&](auto&& self, Sort* s, const std::vector<Sort*>& params,
                                  const std::span<Sort* const>& args) -> Sort* {
