@@ -1720,7 +1720,7 @@ static void test_fo_memory_watermark_and_compaction() {
     cfg.soft_retained_clause_watermark = 48;
     cfg.allow_sat_on_complete_saturation = true;
     cfg.enable_lrs = false;
-    cfg.max_given_clauses = 350;
+    cfg.max_given_clauses = 256;
     fo::FoSolver fo(cfg);
     LBool r = solve_fo_direct(R"(
         (set-logic UF)
@@ -1733,13 +1733,14 @@ static void test_fo_memory_watermark_and_compaction() {
         (declare-const b U)
         (declare-const c U)
         (assert (forall ((x U) (y U)) (= (f x y) (f y x))))
-        (assert (forall ((x U) (y U) (z U)) (= (f (f x y) z) (f x (f y z)))))
         (assert (forall ((x U)) (or (P (f x (g x))) (Q (g x)))))
         (assert (forall ((x U) (y U)) (or (not (P (f x y))) (P (g (f x y))) (Q x))))
+        (assert (forall ((x U) (y U)) (or (not (P x)) (not (P y)) (P (f x (g y))))))
+        (assert (forall ((x U) (y U)) (or (not (Q x)) (Q (f x y)) (P (g y)))))
         (assert (P a))
         (assert (P b))
         (assert (not (Q c)))
-    )", cfg, fo, nullptr, nullptr, 5000);
+    )", cfg, fo, nullptr, nullptr, 0);
     CHECK(r == LBool::UNKNOWN);
     CHECK(!fo.stats().sat_proved);
     CHECK(fo.stats().watermark_compactions > 0);
