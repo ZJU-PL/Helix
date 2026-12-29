@@ -1,3 +1,4 @@
+(set-option :model-check-mode true)
 (set-info :status sat)
 (declare-const _i (_ BitVec 2))
 (declare-const i (_ BitVec 2))

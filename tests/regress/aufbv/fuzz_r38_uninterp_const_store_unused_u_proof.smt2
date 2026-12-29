@@ -1,3 +1,4 @@
+(set-option :model-check-mode true)
 (set-info :status sat)
 (set-option :produce-proofs true)
 (declare-sort U 0)

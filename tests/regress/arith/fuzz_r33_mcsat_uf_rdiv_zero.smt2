@@ -1,3 +1,4 @@
+(set-option :model-check-mode true)
 (set-info :status sat)
 (set-logic QF_UFNRA)
 (declare-fun x (Real) Real)
