@@ -1,0 +1,6 @@
+(set-logic QF_BV)
+(declare-fun x () (_ BitVec 32))
+(assert (bvule (_ bv50 32) x))
+(assert (bvule x (_ bv40 32)))
+(set-info :status unsat)
+(check-sat)

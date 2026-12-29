@@ -1,0 +1,8 @@
+(set-logic BV)
+(declare-const x (_ BitVec 32))
+(declare-const y (_ BitVec 32))
+(assert (not (exists ((z (_ BitVec 32)))
+               (let ((p (bvadd (bvmul x y) (bvmul y y))))
+                 (=> (and (= (_ bv0 32) p) (bvult z x)) (bvsge p (_ bv0 32)))))))
+(set-info :status unsat)
+(check-sat)

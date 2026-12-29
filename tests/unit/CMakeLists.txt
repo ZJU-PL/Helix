@@ -3,6 +3,8 @@ add_executable(helix_unit_tests
     test_core_cc_quant.cpp
     test_proof_interp.cpp
     test_bv.cpp
+    test_bv_solver.cpp
+    test_bv_rewrites.cpp
     test_fp.cpp
     test_strings.cpp
     test_dpll_preproc.cpp
@@ -14,6 +16,8 @@ add_executable(helix_unit_tests
     test_opt.cpp
     test_mcsat.cpp
     test_chc.cpp
+    test_chc_engines.cpp
+    test_chc_tpa_spacer.cpp
     test_sygus_wave1_infra.cpp
     test_sygus_grammar_enum.cpp
     test_find_synth.cpp

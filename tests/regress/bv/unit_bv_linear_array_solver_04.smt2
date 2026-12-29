@@ -1,0 +1,8 @@
+(set-logic QF_ABV)
+(declare-const c Bool)
+(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))
+(assert c)
+(assert (= (ite c ((as const (Array (_ BitVec 8) (_ BitVec 8))) #x00) a)
+           ((as const (Array (_ BitVec 8) (_ BitVec 8))) #x01)))
+(set-info :status unsat)
+(check-sat)
