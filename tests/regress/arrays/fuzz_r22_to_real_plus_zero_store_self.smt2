@@ -1,0 +1,8 @@
+(set-option :model-check-mode true)
+(set-info :status sat)
+(set-logic QF_AUFLIRA)
+(declare-fun A () (Array Real Real))
+(declare-fun i14 () Int)
+(assert (= (store A (+ (to_real i14) 0.0) 5.0) A))
+(assert (= (select A 0.0) 1.0))
+(check-sat)

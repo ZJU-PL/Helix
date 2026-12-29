@@ -1656,18 +1656,59 @@ void ModelBuilder::build() {
 
     // 1a. Seed constrained numeric classes first so they reserve their values in used_*_vals_
     std::unordered_map<FunctionSymbol*, Term*> forced_to_real_consts;
+    auto unwrap_to_real_arg = [](Term* ft) -> Term* {
+        for (int depth = 0; ft && depth < 8; ++depth) {
+            if (ft->is_annotated()) {
+                ft = ft->as_annot()->subterm();
+                continue;
+            }
+            if (!ft->is_application()) return nullptr;
+            auto* app = ft->as_app();
+            std::string_view nm = app->function()->name();
+            if (nm == smtlib::TO_REAL && app->num_params() == 1) {
+                Term* arg = app->param(0);
+                return (arg && arg->sort()->real_sort()->is_int_sort()) ? arg : nullptr;
+            }
+            if (nm == smtlib::PLUS || nm == smtlib::MINUS) {
+                if (nm == smtlib::MINUS && app->num_params() == 1) return nullptr;
+                Term* sole = nullptr;
+                bool ok = true;
+                for (size_t i = 0; i < app->num_params(); ++i) {
+                    Term* p = app->param(i);
+                    if (p->is_constant() && p->sort()->real_sort()->is_numeric_sort() &&
+                        p->as_const()->rational().is_zero()) {
+                        continue;
+                    }
+                    if (sole || (nm == smtlib::MINUS && i > 0)) { ok = false; break; }
+                    sole = p;
+                }
+                if (ok && sole) { ft = sole; continue; }
+            }
+            if (nm == smtlib::MUL) {
+                Term* sole = nullptr;
+                bool ok = true;
+                for (Term* p : app->parameters()) {
+                    if (p->is_constant() && p->sort()->real_sort()->is_numeric_sort() &&
+                        p->as_const()->rational().is_one()) {
+                        continue;
+                    }
+                    if (sole) { ok = false; break; }
+                    sole = p;
+                }
+                if (ok && sole) { ft = sole; continue; }
+            }
+            return nullptr;
+        }
+        return nullptr;
+    };
     auto sync_to_real_members = [&](CCTerm* rep, Term* val) {
         if (!rep || !val || !rep->sort()->real_sort()->is_real_sort() || !val->is_constant()) return;
         Rational r = val->as_const()->rational();
         if (!r.is_integral()) return;
         Term* iv = th_.numeral(r.numerator(), th_.int_sort());
         for (CCTerm* m : rep->members) {
-            Term* ft = m->flat_term();
-            if (!ft || !ft->is_application()) continue;
-            auto* app = ft->as_app();
-            if (app->function()->name() != smtlib::TO_REAL || app->num_params() != 1) continue;
-            Term* arg = app->param(0);
-            if (!arg->sort()->real_sort()->is_int_sort()) continue;
+            Term* arg = unwrap_to_real_arg(m->flat_term());
+            if (!arg) continue;
             if (CCTerm* ac = cc_.get_cc_term(arg)) {
                 if (!class_vals_.count(ac->rep())) {
                     class_vals_[ac->rep()] = iv;
@@ -1680,14 +1721,9 @@ void ModelBuilder::build() {
             }
         }
     };
-    auto has_to_real_member = [](CCTerm* rep) -> bool {
+    auto has_to_real_member = [&](CCTerm* rep) -> bool {
         for (CCTerm* m : rep->members) {
-            Term* ft = m->flat_term();
-            if (ft && ft->is_application() &&
-                ft->as_app()->function()->name() == smtlib::TO_REAL &&
-                ft->as_app()->num_params() == 1) {
-                return true;
-            }
+            if (unwrap_to_real_arg(m->flat_term())) return true;
         }
         return false;
     };
