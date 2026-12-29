@@ -24,8 +24,11 @@ Term* strip_annots_shallow(Term* t) {
 }
 
 bool is_uninterp_const(const Term* t) noexcept {
-    return t && t->is_application() && t->as_app()->num_params() == 0 &&
-           t->as_app()->function()->is_uninterpreted();
+    if (!t || !t->is_application() || t->as_app()->num_params() != 0) return false;
+    const FunctionSymbol* fn = t->as_app()->function();
+    return fn->is_uninterpreted() && !fn->is_defined() &&
+           !fn->is_constructor() && !fn->is_selector() && !fn->is_tester() &&
+           !fn->is_model_value() && fn->indices().empty();
 }
 
 bool has_quant_or_match(const Term* root) {

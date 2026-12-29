@@ -23,44 +23,23 @@ Term* strip_ann(Term* t) {
     return t;
 }
 
-bool has_quantifier(Term* root) {
+bool has_unsupported_construct(Term* root) {
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
     std::vector<Term*> stk{root};
     while (!stk.empty()) {
         Term* t = stk.back();
         stk.pop_back();
         if (!t || !vis.insert(t).second) continue;
-        if (t->is_quantified()) return true;
-        if (t->is_annotated()) stk.push_back(t->as_annot()->subterm());
-        else if (t->is_let()) {
-            for (Term* v : t->as_let()->values()) stk.push_back(v);
-            stk.push_back(t->as_let()->subterm());
-        } else if (t->is_application()) {
-            for (Term* p : t->as_app()->parameters()) stk.push_back(p);
-        }
-    }
-    return false;
-}
-
-bool has_match_or_uf_on_vars(Term* root, const std::unordered_set<TermVariable*>& uvar_set) {
-    std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
-    std::vector<Term*> stk{root};
-    while (!stk.empty()) {
-        Term* t = stk.back();
-        stk.pop_back();
-        if (!t || !vis.insert(t).second) continue;
-        if (t->is_match() || t->is_quantified()) return true;
+        if (t->is_quantified() || t->is_match() || t->is_lambda()) return true;
         if (t->is_annotated()) stk.push_back(t->as_annot()->subterm());
         else if (t->is_let()) {
             for (Term* v : t->as_let()->values()) stk.push_back(v);
             stk.push_back(t->as_let()->subterm());
         } else if (t->is_application()) {
             auto* app = t->as_app();
-            if (app->num_params() > 0 && app->function()->is_uninterpreted()) {
-                for (TermVariable* fv : app->free_vars()) {
-                    if (uvar_set.count(fv)) return true;
-                }
-            }
+            const FunctionSymbol* fn = app->function();
+            if (fn->is_constructor() || fn->is_selector() || fn->is_tester()) return true;
+            if (app->num_params() > 0 && fn->is_uninterpreted()) return true;
             for (Term* p : app->parameters()) stk.push_back(p);
         }
     }
@@ -85,7 +64,7 @@ void collect_evars(Term* root,
             FunctionSymbol* fn = app->function();
             if (app->num_params() == 0 && fn->is_uninterpreted() &&
                 !fn->is_defined() && !fn->is_constructor() &&
-                !fn->is_selector() && !fn->is_model_value()) {
+                !fn->is_selector() && !fn->is_tester() && !fn->is_model_value()) {
                 if (seen.insert(t).second) out.push_back(t);
             }
             for (Term* p : app->parameters()) stk.push_back(p);
@@ -305,7 +284,8 @@ void populate_sub_solver(const Theory& src_th,
     copy_declared_sorts(src_th, dst);
     for (FunctionSymbol* fn : src_th.all_declared_funs_order()) {
         if (!fn->is_uninterpreted() || fn->is_defined() || fn->is_intern() ||
-            fn->is_constructor() || fn->is_selector() || fn->is_model_value()) {
+            fn->is_constructor() || fn->is_selector() || fn->is_tester() ||
+            fn->is_model_value()) {
             continue;
         }
         std::vector<Sort*> ps;
@@ -391,7 +371,9 @@ Term* parse_str_into(Theory& th, OptionMap& opts, const std::string& txt) {
     if (th.has_logic()) tmp.set_logic(th.logic().name());
     copy_declared_sorts(th, tmp);
     for (FunctionSymbol* fn : th.all_declared_funs_order()) {
-        if (fn->is_uninterpreted() && !fn->is_defined() && fn->num_params() == 0 && !fn->is_model_value()) {
+        if (fn->is_uninterpreted() && !fn->is_defined() && fn->num_params() == 0 &&
+            !fn->is_constructor() && !fn->is_selector() && !fn->is_tester() &&
+            !fn->is_model_value()) {
             Sort* ds = map_sort_to(fn->return_sort(), tmp.theory());
             if (ds) tmp.declare_fun(fn->name(), {}, ds);
         }
@@ -450,8 +432,7 @@ bool ef_analyze(Theory& th, std::span<Term* const> assertions, EfProblem& out_pr
             if (is_universal) {
                 Term* body = strip_ann(q->subformula());
                 if (!polarity) body = th.mk_not(body);
-                std::unordered_set<TermVariable*> uv_set(q->variables().begin(), q->variables().end());
-                if (has_match_or_uf_on_vars(body, uv_set)) return false;
+                if (has_unsupported_construct(body)) return false;
                 EfClause cl;
                 cl.uvars.assign(q->variables().begin(), q->variables().end());
                 cl.body = body;
@@ -475,7 +456,7 @@ bool ef_analyze(Theory& th, std::span<Term* const> assertions, EfProblem& out_pr
             if (!polarity) inst = th.mk_not(inst);
             return self(self, inst, true);
         }
-        if (has_quantifier(t)) return false;
+        if (has_unsupported_construct(t)) return false;
         Term* cond = polarity ? t : th.mk_not(t);
         collect_evars(cond, evar_seen, out_prob.evars);
         out_prob.conditions.push_back(cond);

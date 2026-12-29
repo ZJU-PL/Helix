@@ -152,6 +152,82 @@ static void test_ef_solver() {
         CHECK(ef.check_assertions(as, err));
     }
 
+    // Non-nullary UFs in conditions or universal bodies must be rejected by EfSolver
+    // (scalar-only model cannot represent or check UF interpretations), while pure scalar
+    // UFLIA assertions still succeed cleanly.
+    {
+        DefaultLogger log;
+        log.set_loglevel(LogProxy::LOGLEVEL_OFF);
+        Theory th;
+        th.set_logic(Logics::value_of("UFLIA"));
+        Sort* is = th.int_sort();
+        Sort* i1[1] = {is};
+        Sort* i2[2] = {is, is};
+        Term* k0 = th.term(th.declare_fun("k0", {}, is));
+        Term* k1 = th.term(th.declare_fun("k1", {}, is));
+        FunctionSymbol* fi = th.declare_fun("fi", i1, is);
+        TermVariable* y = th.create_term_variable("y", is);
+        std::array<TermVariable*, 1> yvars{y};
+
+        // 1. Non-nullary UF in condition -> ef_analyze returns false, EfSolver::solve returns UNSUPPORTED.
+        Term* cond_uf = th.mk_eq(th.term(fi, k1), k0);
+        Term* u_pure = th.forall(yvars, th.term(th.get_function(smtlib::LEQ, i2), k0, y));
+        std::vector<Term*> as_cond_uf{cond_uf, u_pure};
+        ef::EfProblem prob;
+        CHECK(!ef::ef_analyze(th, as_cond_uf, prob));
+        ef::EfSolver ef(th, log);
+        CHECK(ef.solve(as_cond_uf, "proj") == ef::EfResult::UNSUPPORTED);
+
+        // 2. Non-nullary ground UF inside universal body -> also rejected.
+        Term* u_ground_uf = th.forall(
+            yvars, th.mk_or(th.term(th.get_function(smtlib::LT, i2), y, th.numeral(0)),
+                            th.mk_eq(th.term(fi, k0), th.numeral(1))));
+        std::vector<Term*> as_u_uf{u_ground_uf};
+        CHECK(!ef::ef_analyze(th, as_u_uf, prob));
+        CHECK(ef.solve(as_u_uf, "proj") == ef::EfResult::UNSUPPORTED);
+
+        // 3. Pure scalar UFLIA formula (fi declared but unused in assertions) -> still SAT & model-checks.
+        Term* c_lo = th.term(th.get_function(smtlib::LEQ, i2), k0, th.numeral(6));
+        Term* y_rng = th.mk_and(
+            th.term(th.get_function(smtlib::LEQ, i2), th.numeral(0), y),
+            th.term(th.get_function(smtlib::LEQ, i2), y, th.numeral(3)));
+        Term* u_lia = th.forall(
+            yvars, th.mk_implies(y_rng,
+                                 th.term(th.get_function(smtlib::GEQ, i2),
+                                         th.term(th.get_function(smtlib::PLUS, i2), k0, y),
+                                         th.numeral(5))));
+        std::vector<Term*> as_scalar{c_lo, u_lia};
+        CHECK(ef::ef_analyze(th, as_scalar, prob));
+        CHECK(ef.solve(as_scalar, "proj") == ef::EfResult::SAT);
+        std::string err;
+        CHECK(ef.check_assertions(as_scalar, err));
+    }
+
+    // End-to-end UFLIA model-check regression (reproducer 21308)
+    {
+        const std::string uflia_mc = R"(
+            (set-logic UFLIA)
+            (set-option :produce-models true)
+            (declare-const k0 Int)
+            (declare-const k1 Int)
+            (declare-fun fi (Int) Int)
+            (declare-fun gi (Int Int) Int)
+            (declare-fun Pi (Int) Bool)
+            (assert (=> (Pi k0) (Pi k1)))
+            (assert (= (Pi (ite (= (fi k0) k0) 3 k1)) (Pi 4)))
+            (assert (not (not (= (fi k1) (ite (= k0 (+ (- 1) k0)) k1 k0)))))
+            (assert (forall ((xi0 Int)) (=> (<= (- 1) (+ 1 k1)) (= k1 (- 0 k1)))))
+            (assert (exists ((xi0 Int)) (> (ite (Pi (+ xi0 k1)) xi0 (- 3)) (+ xi0 xi0))))
+            (check-sat)
+        )";
+        std::string r1 = run_smt2(uflia_mc, {{":model-check-mode", "true"}});
+        CHECK(trim(r1) == "sat");
+        CHECK(r1.find("ERROR") == std::string::npos && r1.find("(error") == std::string::npos);
+        std::string r2 = run_smt2(uflia_mc, {{":ef-solver", "on"}, {":model-check-mode", "true"}});
+        CHECK(trim(r2) == "sat");
+        CHECK(r2.find("ERROR") == std::string::npos && r2.find("(error") == std::string::npos);
+    }
+
     std::cout << "[PASS] test_ef_solver\n";
     ++g_passed;
 }

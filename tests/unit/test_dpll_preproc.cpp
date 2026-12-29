@@ -293,6 +293,105 @@ static void test_core_preproc() {
         CHECK(trim(run_smt2(div_neg)) == "unsat");
     }
 
+    // Nullary ADT constructors must never be eliminated as uninterpreted constants
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_UFDT"));
+        SortSymbol* enum_sym = th.declare_datatype_symbol("Enum2", 0);
+        Sort* enum_s = th.get_sort(enum_sym, {}, {});
+        std::vector<DataTypeConstructor> e_ctors(3);
+        e_ctors[0].name = "D0";
+        e_ctors[1].name = "D1";
+        e_ctors[2].name = "D2";
+        th.register_datatype_constructors(enum_sym, {}, std::move(e_ctors));
+        Term* d0 = th.term(th.instantiate_dt_constructor(enum_sym, 0, {}));
+        Term* d1 = th.term(th.instantiate_dt_constructor(enum_sym, 1, {}));
+        Term* d2 = th.term(th.instantiate_dt_constructor(enum_sym, 2, {}));
+        Term* k = th.term(th.declare_fun("k", {}, enum_s));
+
+        SortSymbol* nat_sym = th.declare_datatype_symbol("Nat", 0);
+        Sort* nat_s = th.get_sort(nat_sym, {}, {});
+        std::vector<DataTypeConstructor> n_ctors(2);
+        n_ctors[0].name = "zero";
+        n_ctors[1].name = "succ";
+        n_ctors[1].selectors = {"pred"};
+        n_ctors[1].selector_sorts = {nat_s};
+        th.register_datatype_constructors(nat_sym, {}, std::move(n_ctors));
+        Term* zero = th.term(th.instantiate_dt_constructor(nat_sym, 0, {}));
+        FunctionSymbol* succ = th.instantiate_dt_constructor(nat_sym, 1, {});
+        Term* a = th.term(th.declare_fun("a", {}, nat_s));
+
+        // Direct API check: (= D2 D0) and (= (succ a) zero) must not be eliminated.
+        std::vector<Term*> direct_asserts = {
+            th.mk_eq(d2, d0),
+            th.mk_eq(th.term(succ, a), zero),
+        };
+        std::vector<std::pair<Term*, Term*>> defs;
+        CHECK(!apply_core_subst(th, direct_asserts, defs));
+        CHECK(defs.empty());
+        CHECK(direct_asserts.size() == 2);
+
+        // Substituting a free constant k := D0 while preserving conflict (= D0 D1).
+        std::vector<Term*> conflict_asserts = {th.mk_eq(k, d0), th.mk_eq(k, d1)};
+        std::vector<std::pair<Term*, Term*>> k_defs;
+        CHECK(apply_core_subst(th, conflict_asserts, k_defs));
+        CHECK(k_defs.size() == 1 && k_defs[0].first == k && k_defs[0].second == d0);
+        CHECK(conflict_asserts.size() == 1);
+
+        // End-to-end QF_UFDT / UFDT soundness, model check, and unsat-core regressions
+        const std::string enum_unsat = R"(
+            (set-logic UFDT)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-datatype Enum1 ((E0) (E1) (E2) (E3) (E4)))
+            (declare-datatype Enum2 ((D0) (D1) (D2) (D3)))
+            (declare-const k_Enum2_1 Enum2)
+            (declare-fun f1 (Enum2 Enum2) Enum2)
+            (assert (= D2 D0))
+            (assert (not (= E3 E2)))
+            (assert (not (not (= D0 (f1 k_Enum2_1 D1)))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(enum_unsat, {{":core-preproc", "true"}})) == "unsat");
+
+        const std::string enum_sat_mc = R"(
+            (set-logic UFDT)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-datatype Enum1 ((E0) (E1)))
+            (declare-datatype Enum2 ((D0) (D1) (D2)))
+            (declare-const k_Enum1_0 Enum1)
+            (declare-const k_Enum2_0 Enum2)
+            (declare-fun f0 (Enum2 Enum2) Enum2)
+            (declare-fun f2 (Enum1 Enum1) Enum1)
+            (declare-fun P0 (Enum1 Enum2) Bool)
+            (declare-fun P1 (Enum1) Bool)
+            (assert (not (P1 E1)))
+            (assert (forall ((x0 Enum1)) (or (P1 k_Enum1_0) (not (P0 k_Enum1_0 D2)))))
+            (assert (not (= (f2 E1 E0) (f2 E0 E1))))
+            (assert (forall ((x0 Enum2)) (= (f0 k_Enum2_0 D0) D1)))
+            (check-sat)
+        )";
+        std::string mc_out = run_smt2(enum_sat_mc, {{":core-preproc", "true"}});
+        CHECK(trim(mc_out) == "sat");
+        CHECK(mc_out.find("ERROR") == std::string::npos && mc_out.find("(error") == std::string::npos);
+
+        const std::string nat_uc = R"(
+            (set-logic UFDT)
+            (set-option :produce-unsat-cores true)
+            (set-option :unsat-core-check-mode true)
+            (declare-datatype Nat ((zero) (succ (pred Nat))))
+            (declare-const a Nat)
+            (assert (! (not (not (= (succ a) zero))) :named ax_6))
+            (check-sat)
+            (get-unsat-core)
+        )";
+        std::string uc_out = run_smt2(nat_uc, {{":core-preproc", "true"}});
+        CHECK(uc_out.find("unsat") != std::string::npos);
+        CHECK(uc_out.find("ax_6") != std::string::npos);
+        CHECK(uc_out.find("ERROR") == std::string::npos && uc_out.find("(error") == std::string::npos);
+    }
+
     std::cout << "[PASS] test_core_preproc\n";
     ++g_passed;
 }
