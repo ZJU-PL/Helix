@@ -348,7 +348,7 @@ void test_tff_multisorted_and_arithmetic() {
     )";
     CHECK(run_tptp(tff_int_cs).result.szs == SzsStatus::CounterSatisfiable);
 
-    // TFF $real and $rat arithmetic + conversions ($to_real, $to_int, $is_int, scientific notation)
+    // TFF $real and $rat arithmetic + conversions ($to_real, $to_int, $is_int, $is_rat, scientific notation)
     const std::string tff_real_rat = R"(
         tff(r_t, type, r : $real).
         tff(q_t, type, q : $rat).
@@ -356,10 +356,12 @@ void test_tff_multisorted_and_arithmetic() {
         tff(a2, axiom, q = $sum(3/4, 1/2)).
         tff(goal, conjecture,
             r = 1.25e0
-          & q = r
+          & $to_real(q) = r
           & $to_int(r) = 1
           & $is_int($to_real(5))
-          & ~$is_int(r)).
+          & ~$is_int(r)
+          & $is_rat(q)
+          & $is_rat(3/4)).
     )";
     CHECK(run_tptp(tff_real_rat).result.szs == SzsStatus::Theorem);
 
@@ -552,6 +554,62 @@ void test_errors_and_user_overrides() {
     ++g_passed;
 }
 
+void test_soundness_regressions_qa() {
+    // 1. FOF/CNF numeric literal canonicalization: 1 = +1, -0 = 0, 2/4 = 1/2, 1.0 = 1.00 = 1e0.
+    CHECK(run_tptp("fof(a, axiom, 1 != +1).\n").result.szs == SzsStatus::Unsatisfiable);
+    CHECK(run_tptp("fof(a, axiom, -0 != 0).\n").result.szs == SzsStatus::Unsatisfiable);
+    CHECK(run_tptp("fof(c, conjecture, 1 = +1).\n").result.szs == SzsStatus::Theorem);
+    CHECK(run_tptp("fof(a, axiom, 2/4 != 1/2).\n").result.szs == SzsStatus::Unsatisfiable);
+    CHECK(run_tptp("fof(a, axiom, 1.0 != 1.00).\n").result.szs == SzsStatus::Unsatisfiable);
+    CHECK(run_tptp("fof(a, axiom, 1.0 != 1e0).\n").result.szs == SzsStatus::Unsatisfiable);
+    CHECK(run_tptp("fof(a, axiom, 1 = 2).\n").result.szs == SzsStatus::Unsatisfiable);
+    CHECK(run_tptp("fof(a, axiom, 1 != 2).\n").result.szs == SzsStatus::Satisfiable);
+
+    // 2. TFA division/remainder by 0 must be unspecified total functions (never falsely Theorem!).
+    CHECK(run_tptp("tff(c, conjecture, $remainder_f(1, 0) = 1).\n").result.szs == SzsStatus::CounterSatisfiable);
+    CHECK(run_tptp("tff(c, conjecture, $remainder_t(1, 0) = 1).\n").result.szs == SzsStatus::CounterSatisfiable);
+    CHECK(run_tptp("tff(c, conjecture, $remainder_e(1.0, 0.0) = 1.0).\n").result.szs == SzsStatus::CounterSatisfiable);
+    CHECK(run_tptp("tff(c, conjecture, $quotient_f(1, 0) != $quotient_e(1, 0) | $remainder_e(1, 0) = 0).\n")
+              .result.szs == SzsStatus::CounterSatisfiable);
+    CHECK(run_tptp("tff(c, conjecture, $quotient(1.0, 0.0) = 0.0).\n").result.szs == SzsStatus::CounterSatisfiable);
+    // Congruence still holds at divisor 0.
+    CHECK(run_tptp("tff(c, conjecture, ! [X : $int, Y : $int] : (X = Y => $remainder_f(X, 0) = $remainder_f(Y, 0))).\n")
+              .result.szs == SzsStatus::Theorem);
+    // Symbolic divisor guarded properly: when y = 0, remainder_f(1, y) is still unconstrained.
+    CHECK(run_tptp("tff(y_t, type, y : $int). tff(a, axiom, y = 0). tff(c, conjecture, $remainder_f(1, y) = 1).\n")
+              .result.szs == SzsStatus::CounterSatisfiable);
+
+    // 3. $rat vs $real sort separation, $is_rat on $rat, and nonlinear $rat GaveUp guard.
+    auto mix_eq = run_tptp(R"(
+        tff(r_t, type, r : $real).
+        tff(q_t, type, q : $rat).
+        tff(a, axiom, q = r).
+    )");
+    CHECK(!mix_eq.result.ok);
+    CHECK(mix_eq.result.error.find("Sort mismatch") != std::string::npos);
+
+    auto mix_sum = run_tptp(R"(
+        tff(r_t, type, r : $real).
+        tff(q_t, type, q : $rat).
+        tff(a, axiom, $sum(q, r) = r).
+    )");
+    CHECK(!mix_sum.result.ok);
+
+    auto is_rat_q = run_tptp("tff(q_t, type, q : $rat).\ntff(c, conjecture, $is_rat(q)).\n");
+    CHECK(is_rat_q.result.ok && is_rat_q.result.szs == SzsStatus::Theorem);
+
+    auto is_rat_lit = run_tptp("tff(c, conjecture, $is_rat(3/4)).\n");
+    CHECK(is_rat_lit.result.ok && is_rat_lit.result.szs == SzsStatus::Theorem);
+
+    // Nonlinear $rat must NOT be unsoundly decided over Real (sqrt(2) exists in Real but not Rat!).
+    auto nl_rat = run_tptp("tff(c, conjecture, ? [X : $rat] : $product(X, X) = 2/1).\n");
+    CHECK(nl_rat.result.ok && nl_rat.result.szs == SzsStatus::GaveUp);
+    CHECK(trim(nl_rat.stdout_text) == "% SZS status GaveUp");
+
+    std::cout << "[PASS] test_soundness_regressions_qa\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_tptp_tests() {
@@ -565,6 +623,7 @@ int run_tptp_tests() {
     test_comments_quotes_distinct_and_reserved_names();
     test_includes_selection_diamond_env_and_cycles();
     test_errors_and_user_overrides();
+    test_soundness_regressions_qa();
     std::cout << "All " << g_passed << " TPTP unit tests passed.\n";
     return 0;
 }

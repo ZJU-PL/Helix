@@ -48,6 +48,104 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+class TptpGaveUpError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+enum class TptpSortKind : uint8_t {
+    Other = 0, // $i, $o, or user uninterpreted sort
+    Int,       // $int
+    Rat,       // $rat
+    Real,      // $real
+};
+
+TptpSortKind sort_kind_from_name(std::string_view name) noexcept {
+    if (name == "$int") return TptpSortKind::Int;
+    if (name == "$rat") return TptpSortKind::Rat;
+    if (name == "$real") return TptpSortKind::Real;
+    return TptpSortKind::Other;
+}
+
+const char* sort_kind_tag(TptpSortKind k) noexcept {
+    switch (k) {
+        case TptpSortKind::Int:   return "int";
+        case TptpSortKind::Rat:   return "rat";
+        case TptpSortKind::Real:  return "real";
+        case TptpSortKind::Other: return "other";
+    }
+    return "other";
+}
+
+std::string format_tptp_sort(const Sort* s, TptpSortKind k) {
+    if (k == TptpSortKind::Int) return "$int";
+    if (k == TptpSortKind::Rat) return "$rat";
+    if (k == TptpSortKind::Real) return "$real";
+    return s ? s->to_string() : "<null>";
+}
+
+struct TypedTerm {
+    Term* term = nullptr;
+    Sort* sort = nullptr;
+    TptpSortKind kind = TptpSortKind::Other;
+};
+
+bool is_numeric_kind(TptpSortKind k) noexcept {
+    return k == TptpSortKind::Int || k == TptpSortKind::Rat || k == TptpSortKind::Real;
+}
+
+bool same_tptp_sort(const TypedTerm& a, const TypedTerm& b) noexcept {
+    return a.kind == b.kind && a.sort && b.sort &&
+           a.sort->real_sort()->equals_sort(b.sort->real_sort());
+}
+
+bool eval_const_rational(const Term* t, Rational& out) {
+    if (!t) return false;
+    if (t->is_constant()) {
+        const auto* c = t->as_const();
+        if (c->sort()->real_sort()->is_numeric_sort() && c->rational().is_rational()) {
+            out = c->rational();
+            return true;
+        }
+        return false;
+    }
+    if (t->is_application()) {
+        const auto* app = t->as_app();
+        const FunctionSymbol* fn = app->function();
+        if (!fn->is_intern()) return false;
+        if (fn->name() == smtlib::MINUS && app->num_params() == 1) {
+            Rational inner;
+            if (eval_const_rational(app->param(0), inner)) {
+                out = -inner;
+                return true;
+            }
+        } else if (fn->name() == smtlib::DIVIDE && app->num_params() == 2) {
+            Rational a, b;
+            if (eval_const_rational(app->param(0), a) &&
+                eval_const_rational(app->param(1), b) && !b.is_zero()) {
+                out = a / b;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool is_const_numeric_term(const Term* t) {
+    Rational r;
+    return eval_const_rational(t, r);
+}
+
+bool is_zero_const_term(const Term* t) {
+    Rational r;
+    return eval_const_rational(t, r) && r.is_zero();
+}
+
+bool is_nonzero_const_term(const Term* t) {
+    Rational r;
+    return eval_const_rational(t, r) && !r.is_zero();
+}
+
 struct ProblemProfile {
     bool has_conjecture = false;
     bool has_quant = false;
@@ -334,15 +432,19 @@ public:
 
         for (const TptpTypeDecl* td : prof_.fun_type_decls) {
             std::vector<Sort*> ps;
+            std::vector<TptpSortKind> pk;
             ps.reserve(td->type.arg_sorts.size());
+            pk.reserve(td->type.arg_sorts.size());
             for (const std::string& s : td->type.arg_sorts) {
                 ps.push_back(resolve_sort(s, td->line));
+                pk.push_back(sort_kind_from_name(s));
             }
             Sort* ret = resolve_sort(td->type.ret_sort, td->line);
+            TptpSortKind ret_kind = sort_kind_from_name(td->type.ret_sort);
             std::string hname = make_unique_fun_name("tptp_t_", td->symbol_name);
             solver_.declare_fun(hname, ps, ret);
             FunctionSymbol* fs = th_.lookup_declared_fun(hname);
-            explicit_funs_[td->symbol_name] = fs;
+            explicit_funs_.emplace(td->symbol_name, ExplicitFunInfo{fs, std::move(pk), ret_kind});
         }
 
         std::vector<Term*> premises;
@@ -353,7 +455,7 @@ public:
             if (item.role == TptpRole::Type || !item.formula) continue;
             cur_formula_name_ = item.name;
 
-            std::unordered_map<std::string, TermVariable*> env;
+            VarEnv env;
             Term* translated = nullptr;
 
             if (item.lang == TptpLang::CNF) {
@@ -364,7 +466,7 @@ public:
                 bound_tvs.reserve(free_vars.size());
                 for (const std::string& vn : free_vars) {
                     TermVariable* tv = th_.create_fresh_term_variable(vn, i_sort_);
-                    env[vn] = tv;
+                    env[vn] = BoundVarInfo{tv, TptpSortKind::Other};
                     bound_tvs.push_back(tv);
                 }
                 Term* body = translate_formula(*item.formula, env, item.lang);
@@ -384,9 +486,15 @@ public:
         if (distinct_obj_terms_.size() >= 2) {
             solver_.assert_term(th_.mk_distinct(distinct_obj_terms_));
         }
-        // Assert distinctness of distinct numeric constants in untyped FOF/CNF
-        if (fof_num_terms_.size() >= 2) {
-            solver_.assert_term(th_.mk_distinct(fof_num_terms_));
+        // Assert distinctness of canonical numeric constants per numeric kind in untyped FOF/CNF
+        if (fof_int_terms_.size() >= 2) {
+            solver_.assert_term(th_.mk_distinct(fof_int_terms_));
+        }
+        if (fof_rat_terms_.size() >= 2) {
+            solver_.assert_term(th_.mk_distinct(fof_rat_terms_));
+        }
+        if (fof_real_terms_.size() >= 2) {
+            solver_.assert_term(th_.mk_distinct(fof_real_terms_));
         }
 
         for (Term* p : premises) {
@@ -428,12 +536,27 @@ private:
         return it->second;
     }
 
-    FunctionSymbol* get_or_declare_symbol(const std::string& name,
-                                          uint32_t arity,
-                                          bool is_pred,
-                                          uint32_t line) {
+    struct ExplicitFunInfo {
+        FunctionSymbol* fs = nullptr;
+        std::vector<TptpSortKind> param_kinds;
+        TptpSortKind ret_kind = TptpSortKind::Other;
+    };
+
+    struct BoundVarInfo {
+        TermVariable* tv = nullptr;
+        TptpSortKind kind = TptpSortKind::Other;
+    };
+
+    using VarEnv = std::unordered_map<std::string, BoundVarInfo>;
+
+    std::pair<FunctionSymbol*, const ExplicitFunInfo*> get_or_declare_symbol(
+        const std::string& name,
+        uint32_t arity,
+        bool is_pred,
+        uint32_t line) {
         if (auto it = explicit_funs_.find(name); it != explicit_funs_.end()) {
-            FunctionSymbol* fs = it->second;
+            const ExplicitFunInfo& info = it->second;
+            FunctionSymbol* fs = info.fs;
             if (fs->num_params() != arity) {
                 throw TptpTranslationError("Arity mismatch for symbol '" + name + "' at line " +
                                            std::to_string(line) + ": declared " +
@@ -444,12 +567,12 @@ private:
                 throw TptpTranslationError("Non-boolean symbol '" + name +
                                            "' used in predicate position at line " + std::to_string(line));
             }
-            return fs;
+            return {fs, &info};
         }
 
         ImplicitSymKey key{name, arity, is_pred};
         if (auto it = implicit_funs_.find(key); it != implicit_funs_.end()) {
-            return it->second;
+            return {it->second, nullptr};
         }
 
         std::vector<Sort*> ps(arity, i_sort_);
@@ -459,7 +582,7 @@ private:
         solver_.declare_fun(hname, ps, ret);
         FunctionSymbol* fs = th_.lookup_declared_fun(hname);
         implicit_funs_.emplace(std::move(key), fs);
-        return fs;
+        return {fs, nullptr};
     }
 
     Term* get_distinct_obj_term(const std::string& text) {
@@ -474,89 +597,26 @@ private:
         return t;
     }
 
-    Term* get_fof_num_term(const std::string& text) {
-        if (auto it = fof_num_map_.find(text); it != fof_num_map_.end()) {
-            return it->second;
-        }
-        std::string hname = make_unique_fun_name("tptp_num_", text);
-        solver_.declare_fun(hname, {}, i_sort_);
-        Term* t = th_.term(th_.lookup_declared_fun(hname));
-        fof_num_map_[text] = t;
-        fof_num_terms_.push_back(t);
-        return t;
-    }
-
-    Term* make_int_literal(std::string_view raw) {
-        bool neg = false;
-        if (!raw.empty() && (raw[0] == '+' || raw[0] == '-')) {
-            neg = (raw[0] == '-');
-            raw.remove_prefix(1);
-        }
-        BigInt mag(raw);
-        Term* pos = th_.numeral(mag, th_.int_sort());
-        if (neg && !mag.is_zero()) {
-            Term* arg[1] = {pos};
-            return th_.term(smtlib::MINUS, arg);
-        }
-        return pos;
-    }
-
-    Term* make_rat_literal(std::string_view raw, uint32_t line) {
-        bool neg = false;
-        if (!raw.empty() && (raw[0] == '+' || raw[0] == '-')) {
-            neg = (raw[0] == '-');
-            raw.remove_prefix(1);
-        }
-        size_t slash = raw.find('/');
-        if (slash == std::string_view::npos) {
-            throw TptpTranslationError("Malformed rational literal '" + std::string(raw) +
-                                       "' at line " + std::to_string(line));
-        }
-        BigInt num(raw.substr(0, slash));
-        BigInt den(raw.substr(slash + 1));
-        if (den.is_zero()) {
-            throw TptpTranslationError("Zero denominator in rational literal at line " + std::to_string(line));
-        }
-        Term* t_num = th_.numeral(num, th_.real_sort());
-        Term* q = (den == BigInt(1))
-                      ? t_num
-                      : th_.term(smtlib::DIVIDE, std::array<Term*, 2>{t_num, th_.numeral(den, th_.real_sort())});
-        if (neg && !num.is_zero()) {
-            Term* arg[1] = {q};
-            return th_.term(smtlib::MINUS, arg);
-        }
-        return q;
-    }
-
-    Term* make_real_literal(std::string_view raw, uint32_t line) {
+    Rational parse_real_to_rational(std::string_view raw, uint32_t line) const {
         bool neg = false;
         if (!raw.empty() && (raw[0] == '+' || raw[0] == '-')) {
             neg = (raw[0] == '-');
             raw.remove_prefix(1);
         }
         size_t exp_pos = raw.find_first_of("eE");
-        if (exp_pos == std::string_view::npos) {
-            Term* pos = th_.decimal(raw);
-            if (neg) {
-                Term* arg[1] = {pos};
-                return th_.term(smtlib::MINUS, arg);
-            }
-            return pos;
-        }
-
-        // Convert mantissa * 10^exp into an exact Real rational term.
-        std::string_view mant = raw.substr(0, exp_pos);
-        std::string_view exp_sv = raw.substr(exp_pos + 1);
+        std::string_view mant = (exp_pos == std::string_view::npos) ? raw : raw.substr(0, exp_pos);
         int64_t exp_val = 0;
-        try {
-            exp_val = std::stoll(std::string(exp_sv));
-        } catch (...) {
-            throw TptpTranslationError("Exponent out of range in real literal at line " + std::to_string(line));
+        if (exp_pos != std::string_view::npos) {
+            std::string_view exp_sv = raw.substr(exp_pos + 1);
+            try {
+                exp_val = std::stoll(std::string(exp_sv));
+            } catch (...) {
+                throw TptpTranslationError("Exponent out of range in real literal at line " + std::to_string(line));
+            }
+            if (exp_val > 10000 || exp_val < -10000) {
+                throw TptpTranslationError("Exponent too large in real literal at line " + std::to_string(line));
+            }
         }
-        if (exp_val > 10000 || exp_val < -10000) {
-            throw TptpTranslationError("Exponent too large in real literal at line " + std::to_string(line));
-        }
-
         std::string digits;
         int64_t frac_digits = 0;
         bool seen_dot = false;
@@ -576,6 +636,94 @@ private:
         } else if (total_exp < 0) {
             den = pow10_bigint(static_cast<uint32_t>(-total_exp));
         }
+        if (neg && !num.is_zero()) num = -num;
+        return Rational::value_of(num, den);
+    }
+
+    Rational parse_rat_to_rational(std::string_view raw, uint32_t line) const {
+        bool neg = false;
+        if (!raw.empty() && (raw[0] == '+' || raw[0] == '-')) {
+            neg = (raw[0] == '-');
+            raw.remove_prefix(1);
+        }
+        size_t slash = raw.find('/');
+        if (slash == std::string_view::npos) {
+            throw TptpTranslationError("Malformed rational literal '" + std::string(raw) +
+                                       "' at line " + std::to_string(line));
+        }
+        BigInt num(raw.substr(0, slash));
+        BigInt den(raw.substr(slash + 1));
+        if (den.is_zero()) {
+            throw TptpTranslationError("Zero denominator in rational literal at line " + std::to_string(line));
+        }
+        if (neg && !num.is_zero()) num = -num;
+        return Rational::value_of(num, den);
+    }
+
+    Term* get_fof_num_term(TptpTerm::Kind kind, std::string_view raw, uint32_t line) {
+        std::string canonical;
+        std::unordered_map<std::string, Term*>* map_ptr = nullptr;
+        std::vector<Term*>* vec_ptr = nullptr;
+        const char* pfx = "tptp_num_";
+
+        if (kind == TptpTerm::Kind::IntLit) {
+            std::string_view sv = raw;
+            bool neg = false;
+            if (!sv.empty() && (sv[0] == '+' || sv[0] == '-')) {
+                neg = (sv[0] == '-');
+                sv.remove_prefix(1);
+            }
+            BigInt val(sv);
+            if (neg && !val.is_zero()) val = -val;
+            canonical = val.to_string();
+            map_ptr = &fof_int_map_;
+            vec_ptr = &fof_int_terms_;
+            pfx = "tptp_int_";
+        } else if (kind == TptpTerm::Kind::RatLit) {
+            Rational r = parse_rat_to_rational(raw, line);
+            canonical = r.to_string();
+            map_ptr = &fof_rat_map_;
+            vec_ptr = &fof_rat_terms_;
+            pfx = "tptp_rat_";
+        } else {
+            Rational r = parse_real_to_rational(raw, line);
+            canonical = r.to_string();
+            map_ptr = &fof_real_map_;
+            vec_ptr = &fof_real_terms_;
+            pfx = "tptp_real_";
+        }
+
+        if (auto it = map_ptr->find(canonical); it != map_ptr->end()) {
+            return it->second;
+        }
+        std::string hname = make_unique_fun_name(pfx, canonical);
+        solver_.declare_fun(hname, {}, i_sort_);
+        Term* t = th_.term(th_.lookup_declared_fun(hname));
+        (*map_ptr)[canonical] = t;
+        vec_ptr->push_back(t);
+        return t;
+    }
+
+    Term* make_int_literal(std::string_view raw) {
+        bool neg = false;
+        if (!raw.empty() && (raw[0] == '+' || raw[0] == '-')) {
+            neg = (raw[0] == '-');
+            raw.remove_prefix(1);
+        }
+        BigInt mag(raw);
+        Term* pos = th_.numeral(mag, th_.int_sort());
+        if (neg && !mag.is_zero()) {
+            Term* arg[1] = {pos};
+            return th_.term(smtlib::MINUS, arg);
+        }
+        return pos;
+    }
+
+    Term* rational_to_real_term(const Rational& r) {
+        BigInt num = r.numerator();
+        BigInt den = r.denominator();
+        bool neg = num.is_negative();
+        if (neg) num = -num;
         Term* t_num = th_.numeral(num, th_.real_sort());
         Term* val = (den == BigInt(1))
                         ? t_num
@@ -587,15 +735,52 @@ private:
         return val;
     }
 
-    Term* check_same_numeric_sort(Term* a, Term* b, std::string_view op, uint32_t line) {
-        Sort* sa = a->sort()->real_sort();
-        Sort* sb = b->sort()->real_sort();
-        if (!sa->is_numeric_sort() || !sa->equals_sort(sb)) {
+    Term* make_rat_literal(std::string_view raw, uint32_t line) {
+        return rational_to_real_term(parse_rat_to_rational(raw, line));
+    }
+
+    Term* make_real_literal(std::string_view raw, uint32_t line) {
+        return rational_to_real_term(parse_real_to_rational(raw, line));
+    }
+
+    void check_same_numeric_sort(const TypedTerm& a, const TypedTerm& b, std::string_view op, uint32_t line) {
+        if (!is_numeric_kind(a.kind) || !same_tptp_sort(a, b)) {
             throw TptpTranslationError("Sort mismatch in '" + std::string(op) + "' at line " +
-                                       std::to_string(line) + ": got " + sa->to_string() +
-                                       " and " + sb->to_string());
+                                       std::to_string(line) + ": got " + format_tptp_sort(a.sort, a.kind) +
+                                       " and " + format_tptp_sort(b.sort, b.kind));
         }
-        return a;
+    }
+
+    FunctionSymbol* get_div0_uf(std::string_view op, TptpSortKind sk, Sort* sort) {
+        std::string key = std::string(op) + "#" + sort_kind_tag(sk);
+        if (auto it = div0_funs_.find(key); it != div0_funs_.end()) {
+            return it->second;
+        }
+        std::string hname = make_unique_fun_name("tptp_div0_", key);
+        Sort* ps[1] = {sort};
+        solver_.declare_fun(hname, ps, sort);
+        FunctionSymbol* fs = th_.lookup_declared_fun(hname);
+        div0_funs_[std::move(key)] = fs;
+        return fs;
+    }
+
+    template <typename Fn>
+    Term* guard_div_by_zero(std::string_view op,
+                            TptpSortKind sk,
+                            Sort* sort,
+                            Term* x,
+                            Term* y,
+                            Fn&& build_nonzero) {
+        if (is_zero_const_term(y)) {
+            return th_.term(get_div0_uf(op, sk, sort), x);
+        }
+        if (is_nonzero_const_term(y)) {
+            return build_nonzero();
+        }
+        Term* zero = th_.numeral(0, sort);
+        return th_.mk_ite(th_.mk_eq(y, zero),
+                          th_.term(get_div0_uf(op, sk, sort), x),
+                          build_nonzero());
     }
 
     Term* mk_int_quotient_f(Term* x, Term* y) {
@@ -671,111 +856,159 @@ private:
                        th_.mk_ite(is_even, f, f_plus_1)));
     }
 
-    Term* translate_defined_term(const TptpTerm& t,
-                                 std::unordered_map<std::string, TermVariable*>& env,
-                                 TptpLang lang) {
+    TypedTerm translate_defined_term(const TptpTerm& t,
+                                     VarEnv& env,
+                                     TptpLang lang) {
         const std::string& nm = t.name;
-        if (nm == "$true" && t.args.empty()) return th_.true_term();
-        if (nm == "$false" && t.args.empty()) return th_.false_term();
+        if (nm == "$true" && t.args.empty()) return {th_.true_term(), th_.bool_sort(), TptpSortKind::Other};
+        if (nm == "$false" && t.args.empty()) return {th_.false_term(), th_.bool_sort(), TptpSortKind::Other};
 
-        std::vector<Term*> args;
-        args.reserve(t.args.size());
-        for (const auto& a : t.args) args.push_back(translate_term(*a, env, lang));
+        std::vector<TypedTerm> targs;
+        targs.reserve(t.args.size());
+        for (const auto& a : t.args) targs.push_back(translate_term(*a, env, lang));
 
         if (nm == "$uminus") {
-            if (args.size() != 1 || !args[0]->sort()->real_sort()->is_numeric_sort()) {
+            if (targs.size() != 1 || !is_numeric_kind(targs[0].kind)) {
                 throw TptpTranslationError("Invalid arguments to '$uminus' at line " + std::to_string(t.line));
             }
-            return th_.term(smtlib::MINUS, args);
+            Term* res = th_.term(smtlib::MINUS, std::array<Term*, 1>{targs[0].term});
+            return {res, targs[0].sort, targs[0].kind};
         }
         if (nm == "$sum" || nm == "$difference" || nm == "$product") {
-            if (args.size() != 2) {
+            if (targs.size() != 2) {
                 throw TptpTranslationError("Expected 2 arguments to '" + nm + "' at line " + std::to_string(t.line));
             }
-            check_same_numeric_sort(args[0], args[1], nm, t.line);
+            check_same_numeric_sort(targs[0], targs[1], nm, t.line);
+            if (nm == "$product" && targs[0].kind == TptpSortKind::Rat &&
+                !is_const_numeric_term(targs[0].term) && !is_const_numeric_term(targs[1].term)) {
+                throw TptpGaveUpError("Nonlinear $rat multiplication is not supported over SMT-LIB Real");
+            }
             const char* smt_op = (nm == "$sum") ? smtlib::PLUS
                                : (nm == "$difference") ? smtlib::MINUS
                                                        : smtlib::MUL;
-            return th_.term(smt_op, args);
+            Term* res = th_.term(smt_op, std::array<Term*, 2>{targs[0].term, targs[1].term});
+            return {res, targs[0].sort, targs[0].kind};
         }
         if (nm == "$quotient") {
-            if (args.size() != 2 || !args[0]->sort()->real_sort()->is_real_sort() ||
-                !args[1]->sort()->real_sort()->is_real_sort()) {
-                throw TptpTranslationError("'$quotient' expects 2 Real/Rat arguments at line " +
+            if (targs.size() != 2 ||
+                (targs[0].kind != TptpSortKind::Rat && targs[0].kind != TptpSortKind::Real) ||
+                !same_tptp_sort(targs[0], targs[1])) {
+                throw TptpTranslationError("'$quotient' expects 2 matching $rat or $real arguments at line " +
                                            std::to_string(t.line));
             }
-            return th_.term(smtlib::DIVIDE, args);
+            if (targs[0].kind == TptpSortKind::Rat && !is_const_numeric_term(targs[1].term)) {
+                throw TptpGaveUpError("Nonlinear $rat division is not supported over SMT-LIB Real");
+            }
+            Term* res = guard_div_by_zero(
+                "quotient", targs[0].kind, targs[0].sort, targs[0].term, targs[1].term,
+                [&]() { return th_.term(smtlib::DIVIDE, std::array<Term*, 2>{targs[0].term, targs[1].term}); });
+            return {res, targs[0].sort, targs[0].kind};
         }
         if (nm == "$quotient_e" || nm == "$remainder_e" ||
             nm == "$quotient_f" || nm == "$remainder_f" ||
             nm == "$quotient_t" || nm == "$remainder_t") {
-            if (args.size() != 2) {
+            if (targs.size() != 2) {
                 throw TptpTranslationError("Expected 2 arguments to '" + nm + "' at line " + std::to_string(t.line));
             }
-            check_same_numeric_sort(args[0], args[1], nm, t.line);
-            if (args[0]->sort()->real_sort()->is_int_sort()) {
-                if (nm == "$quotient_e") return th_.term(smtlib::DIV, args);
-                if (nm == "$remainder_e") return th_.term(smtlib::MOD, args);
-                if (nm == "$quotient_f") return mk_int_quotient_f(args[0], args[1]);
-                if (nm == "$remainder_f") {
-                    Term* qf = mk_int_quotient_f(args[0], args[1]);
+            check_same_numeric_sort(targs[0], targs[1], nm, t.line);
+            const TptpSortKind sk = targs[0].kind;
+            Sort* s = targs[0].sort;
+            Term* x = targs[0].term;
+            Term* y = targs[1].term;
+            if (sk == TptpSortKind::Rat && !is_const_numeric_term(y)) {
+                throw TptpGaveUpError("Nonlinear $rat division is not supported over SMT-LIB Real");
+            }
+            std::string_view op_tag = std::string_view(nm).substr(1); // strip leading '$'
+            Term* res = nullptr;
+            if (sk == TptpSortKind::Int) {
+                res = guard_div_by_zero(op_tag, sk, s, x, y, [&]() -> Term* {
+                    if (nm == "$quotient_e") return th_.term(smtlib::DIV, std::array<Term*, 2>{x, y});
+                    if (nm == "$remainder_e") return th_.term(smtlib::MOD, std::array<Term*, 2>{x, y});
+                    if (nm == "$quotient_f") return mk_int_quotient_f(x, y);
+                    if (nm == "$remainder_f") {
+                        Term* qf = mk_int_quotient_f(x, y);
+                        return th_.term(smtlib::MINUS, std::array<Term*, 2>{
+                            x, th_.term(smtlib::MUL, std::array<Term*, 2>{y, qf})});
+                    }
+                    if (nm == "$quotient_t") return mk_int_quotient_t(x, y);
+                    Term* qt = mk_int_quotient_t(x, y);
                     return th_.term(smtlib::MINUS, std::array<Term*, 2>{
-                        args[0], th_.term(smtlib::MUL, std::array<Term*, 2>{args[1], qf})});
-                }
-                if (nm == "$quotient_t") return mk_int_quotient_t(args[0], args[1]);
-                // $remainder_t
-                Term* qt = mk_int_quotient_t(args[0], args[1]);
-                return th_.term(smtlib::MINUS, std::array<Term*, 2>{
-                    args[0], th_.term(smtlib::MUL, std::array<Term*, 2>{args[1], qt})});
+                        x, th_.term(smtlib::MUL, std::array<Term*, 2>{y, qt})});
+                });
+            } else {
+                res = guard_div_by_zero(op_tag, sk, s, x, y, [&]() -> Term* {
+                    if (nm == "$quotient_e") return mk_real_quotient_e(x, y);
+                    if (nm == "$remainder_e") {
+                        Term* qe = mk_real_quotient_e(x, y);
+                        return th_.term(smtlib::MINUS, std::array<Term*, 2>{
+                            x, th_.term(smtlib::MUL, std::array<Term*, 2>{y, qe})});
+                    }
+                    if (nm == "$quotient_f") return mk_real_quotient_f(x, y);
+                    if (nm == "$remainder_f") {
+                        Term* qf = mk_real_quotient_f(x, y);
+                        return th_.term(smtlib::MINUS, std::array<Term*, 2>{
+                            x, th_.term(smtlib::MUL, std::array<Term*, 2>{y, qf})});
+                    }
+                    if (nm == "$quotient_t") return mk_real_quotient_t(x, y);
+                    Term* qt = mk_real_quotient_t(x, y);
+                    return th_.term(smtlib::MINUS, std::array<Term*, 2>{
+                        x, th_.term(smtlib::MUL, std::array<Term*, 2>{y, qt})});
+                });
             }
-            // Real / Rat versions per TPTP TFA specification.
-            if (nm == "$quotient_e") return mk_real_quotient_e(args[0], args[1]);
-            if (nm == "$remainder_e") {
-                Term* qe = mk_real_quotient_e(args[0], args[1]);
-                return th_.term(smtlib::MINUS, std::array<Term*, 2>{
-                    args[0], th_.term(smtlib::MUL, std::array<Term*, 2>{args[1], qe})});
-            }
-            if (nm == "$quotient_f") return mk_real_quotient_f(args[0], args[1]);
-            if (nm == "$remainder_f") {
-                Term* qf = mk_real_quotient_f(args[0], args[1]);
-                return th_.term(smtlib::MINUS, std::array<Term*, 2>{
-                    args[0], th_.term(smtlib::MUL, std::array<Term*, 2>{args[1], qf})});
-            }
-            if (nm == "$quotient_t") return mk_real_quotient_t(args[0], args[1]);
-            Term* qt = mk_real_quotient_t(args[0], args[1]);
-            return th_.term(smtlib::MINUS, std::array<Term*, 2>{
-                args[0], th_.term(smtlib::MUL, std::array<Term*, 2>{args[1], qt})});
+            return {res, s, sk};
         }
         if (nm == "$to_int") {
-            if (args.size() != 1 || !args[0]->sort()->real_sort()->is_numeric_sort()) {
+            if (targs.size() != 1 || !is_numeric_kind(targs[0].kind)) {
                 throw TptpTranslationError("'$to_int' expects 1 numeric argument at line " + std::to_string(t.line));
             }
-            if (args[0]->sort()->real_sort()->is_int_sort()) return args[0];
-            return th_.term(smtlib::TO_INT, args);
+            if (targs[0].kind == TptpSortKind::Int) return targs[0];
+            Term* res = th_.term(smtlib::TO_INT, std::array<Term*, 1>{targs[0].term});
+            return {res, th_.int_sort(), TptpSortKind::Int};
         }
-        if (nm == "$to_real" || nm == "$to_rat") {
-            if (args.size() != 1 || !args[0]->sort()->real_sort()->is_numeric_sort()) {
-                throw TptpTranslationError("'" + nm + "' expects 1 numeric argument at line " + std::to_string(t.line));
+        if (nm == "$to_real") {
+            if (targs.size() != 1 || !is_numeric_kind(targs[0].kind)) {
+                throw TptpTranslationError("'$to_real' expects 1 numeric argument at line " + std::to_string(t.line));
             }
-            if (args[0]->sort()->real_sort()->is_real_sort()) return args[0];
-            return th_.term(smtlib::TO_REAL, args);
+            if (targs[0].kind == TptpSortKind::Real) return targs[0];
+            if (targs[0].kind == TptpSortKind::Rat) {
+                return {targs[0].term, th_.real_sort(), TptpSortKind::Real};
+            }
+            Term* res = th_.term(smtlib::TO_REAL, std::array<Term*, 1>{targs[0].term});
+            return {res, th_.real_sort(), TptpSortKind::Real};
+        }
+        if (nm == "$to_rat") {
+            if (targs.size() != 1 || !is_numeric_kind(targs[0].kind)) {
+                throw TptpTranslationError("'$to_rat' expects 1 numeric argument at line " + std::to_string(t.line));
+            }
+            if (targs[0].kind == TptpSortKind::Rat) return targs[0];
+            if (targs[0].kind == TptpSortKind::Int) {
+                Term* res = th_.term(smtlib::TO_REAL, std::array<Term*, 1>{targs[0].term});
+                return {res, th_.real_sort(), TptpSortKind::Rat};
+            }
+            // $real -> $rat is only exact for provably rational literals over SMT-LIB Real.
+            if (is_const_numeric_term(targs[0].term)) {
+                return {targs[0].term, th_.real_sort(), TptpSortKind::Rat};
+            }
+            throw TptpGaveUpError("'$to_rat' on non-constant $real is not supported over SMT-LIB Real");
         }
         if (nm == "$floor" || nm == "$ceiling" || nm == "$truncate" || nm == "$round") {
-            if (args.size() != 1 || !args[0]->sort()->real_sort()->is_numeric_sort()) {
+            if (targs.size() != 1 || !is_numeric_kind(targs[0].kind)) {
                 throw TptpTranslationError("'" + nm + "' expects 1 numeric argument at line " + std::to_string(t.line));
             }
-            if (args[0]->sort()->real_sort()->is_int_sort()) return args[0];
-            if (nm == "$floor") return mk_real_floor(args[0]);
-            if (nm == "$ceiling") return mk_real_ceiling(args[0]);
-            if (nm == "$truncate") return mk_real_truncate(args[0]);
-            return mk_real_round(args[0]);
+            if (targs[0].kind == TptpSortKind::Int) return targs[0];
+            Term* res = nullptr;
+            if (nm == "$floor") res = mk_real_floor(targs[0].term);
+            else if (nm == "$ceiling") res = mk_real_ceiling(targs[0].term);
+            else if (nm == "$truncate") res = mk_real_truncate(targs[0].term);
+            else res = mk_real_round(targs[0].term);
+            return {res, targs[0].sort, targs[0].kind};
         }
         throw TptpTranslationError("Unsupported TPTP defined term '" + nm + "' at line " + std::to_string(t.line));
     }
 
-    Term* translate_term(const TptpTerm& t,
-                         std::unordered_map<std::string, TermVariable*>& env,
-                         TptpLang lang) {
+    TypedTerm translate_term(const TptpTerm& t,
+                             VarEnv& env,
+                             TptpLang lang) {
         switch (t.kind) {
             case TptpTerm::Kind::Var: {
                 auto it = env.find(t.name);
@@ -783,106 +1016,122 @@ private:
                     throw TptpTranslationError("Unbound variable '" + t.name + "' in formula '" +
                                                cur_formula_name_ + "' at line " + std::to_string(t.line));
                 }
-                return it->second;
+                return {it->second.tv, it->second.tv->sort(), it->second.kind};
             }
             case TptpTerm::Kind::DistinctObj:
-                return get_distinct_obj_term(t.name);
+                return {get_distinct_obj_term(t.name), i_sort_, TptpSortKind::Other};
             case TptpTerm::Kind::IntLit:
-                if (lang != TptpLang::TFF) return get_fof_num_term(t.name);
-                return make_int_literal(t.name);
+                if (lang != TptpLang::TFF) {
+                    return {get_fof_num_term(t.kind, t.name, t.line), i_sort_, TptpSortKind::Other};
+                }
+                return {make_int_literal(t.name), th_.int_sort(), TptpSortKind::Int};
             case TptpTerm::Kind::RatLit:
-                if (lang != TptpLang::TFF) return get_fof_num_term(t.name);
-                return make_rat_literal(t.name, t.line);
+                if (lang != TptpLang::TFF) {
+                    return {get_fof_num_term(t.kind, t.name, t.line), i_sort_, TptpSortKind::Other};
+                }
+                return {make_rat_literal(t.name, t.line), th_.real_sort(), TptpSortKind::Rat};
             case TptpTerm::Kind::RealLit:
-                if (lang != TptpLang::TFF) return get_fof_num_term(t.name);
-                return make_real_literal(t.name, t.line);
+                if (lang != TptpLang::TFF) {
+                    return {get_fof_num_term(t.kind, t.name, t.line), i_sort_, TptpSortKind::Other};
+                }
+                return {make_real_literal(t.name, t.line), th_.real_sort(), TptpSortKind::Real};
             case TptpTerm::Kind::Ite: {
                 Term* cond = translate_formula(*t.ite_cond, env, lang);
-                Term* t_br = translate_term(*t.args[0], env, lang);
-                Term* e_br = translate_term(*t.args[1], env, lang);
-                if (!t_br->sort()->real_sort()->equals_sort(e_br->sort()->real_sort())) {
+                TypedTerm t_br = translate_term(*t.args[0], env, lang);
+                TypedTerm e_br = translate_term(*t.args[1], env, lang);
+                if (!same_tptp_sort(t_br, e_br)) {
                     throw TptpTranslationError("Sort mismatch in $ite branches at line " +
                                                std::to_string(t.line) + ": " +
-                                               t_br->sort()->to_string() + " vs " +
-                                               e_br->sort()->to_string());
+                                               format_tptp_sort(t_br.sort, t_br.kind) + " vs " +
+                                               format_tptp_sort(e_br.sort, e_br.kind));
                 }
-                return th_.mk_ite(cond, t_br, e_br);
+                return {th_.mk_ite(cond, t_br.term, e_br.term), t_br.sort, t_br.kind};
             }
             case TptpTerm::Kind::App: {
                 if (t.is_defined) {
                     return translate_defined_term(t, env, lang);
                 }
-                FunctionSymbol* fs = get_or_declare_symbol(
+                auto [fs, info] = get_or_declare_symbol(
                     t.name, static_cast<uint32_t>(t.args.size()), /*is_pred=*/false, t.line);
                 std::vector<Term*> args;
                 args.reserve(t.args.size());
                 for (size_t i = 0; i < t.args.size(); ++i) {
-                    Term* arg = translate_term(*t.args[i], env, lang);
-                    if (!arg->sort()->real_sort()->equals_sort(fs->param_sorts()[i]->real_sort())) {
+                    TypedTerm arg = translate_term(*t.args[i], env, lang);
+                    Sort* exp_sort = fs->param_sorts()[i]->real_sort();
+                    TptpSortKind exp_kind = info ? info->param_kinds[i] : TptpSortKind::Other;
+                    if (arg.kind != exp_kind || !arg.sort->real_sort()->equals_sort(exp_sort)) {
                         throw TptpTranslationError("Argument " + std::to_string(i + 1) +
                                                    " sort mismatch in call to '" + t.name + "' at line " +
                                                    std::to_string(t.line) + ": expected " +
-                                                   fs->param_sorts()[i]->to_string() + ", got " +
-                                                   arg->sort()->to_string());
+                                                   format_tptp_sort(exp_sort, exp_kind) + ", got " +
+                                                   format_tptp_sort(arg.sort, arg.kind));
                     }
-                    args.push_back(arg);
+                    args.push_back(arg.term);
                 }
-                return th_.term(fs, args);
+                TptpSortKind ret_kind = info ? info->ret_kind : TptpSortKind::Other;
+                return {th_.term(fs, args), fs->return_sort(), ret_kind};
             }
         }
         throw TptpTranslationError("Internal error: unknown TptpTerm kind");
     }
 
     Term* translate_defined_pred(const TptpFormula& f,
-                                 std::unordered_map<std::string, TermVariable*>& env,
+                                 VarEnv& env,
                                  TptpLang lang) {
         const std::string& nm = f.pred_name;
-        std::vector<Term*> args;
-        args.reserve(f.term_args.size());
-        for (const auto& a : f.term_args) args.push_back(translate_term(*a, env, lang));
+        std::vector<TypedTerm> targs;
+        targs.reserve(f.term_args.size());
+        for (const auto& a : f.term_args) targs.push_back(translate_term(*a, env, lang));
 
         if (nm == "$less" || nm == "$lesseq" || nm == "$greater" || nm == "$greatereq") {
-            if (args.size() != 2) {
+            if (targs.size() != 2) {
                 throw TptpTranslationError("Expected 2 arguments to '" + nm + "' at line " + std::to_string(f.line));
             }
-            check_same_numeric_sort(args[0], args[1], nm, f.line);
+            check_same_numeric_sort(targs[0], targs[1], nm, f.line);
             const char* smt_op = (nm == "$less") ? smtlib::LT
                                : (nm == "$lesseq") ? smtlib::LEQ
                                : (nm == "$greater") ? smtlib::GT
                                                     : smtlib::GEQ;
-            return th_.term(smt_op, args);
+            return th_.term(smt_op, std::array<Term*, 2>{targs[0].term, targs[1].term});
         }
         if (nm == "$distinct") {
-            if (args.size() < 2) return th_.true_term();
-            Sort* s0 = args[0]->sort()->real_sort();
-            for (size_t i = 1; i < args.size(); ++i) {
-                if (!args[i]->sort()->real_sort()->equals_sort(s0)) {
+            if (targs.size() < 2) return th_.true_term();
+            std::vector<Term*> raw_args;
+            raw_args.reserve(targs.size());
+            raw_args.push_back(targs[0].term);
+            for (size_t i = 1; i < targs.size(); ++i) {
+                if (!same_tptp_sort(targs[0], targs[i])) {
                     throw TptpTranslationError("Sort mismatch in '$distinct' at line " + std::to_string(f.line));
                 }
+                raw_args.push_back(targs[i].term);
             }
-            return th_.mk_distinct(args);
+            return th_.mk_distinct(raw_args);
         }
         if (nm == "$is_int") {
-            if (args.size() != 1 || !args[0]->sort()->real_sort()->is_numeric_sort()) {
+            if (targs.size() != 1 || !is_numeric_kind(targs[0].kind)) {
                 throw TptpTranslationError("'$is_int' expects 1 numeric argument at line " + std::to_string(f.line));
             }
-            if (args[0]->sort()->real_sort()->is_int_sort()) return th_.true_term();
-            return th_.term(smtlib::IS_INT, args);
+            if (targs[0].kind == TptpSortKind::Int) return th_.true_term();
+            return th_.term(smtlib::IS_INT, std::array<Term*, 1>{targs[0].term});
         }
         if (nm == "$is_rat") {
-            if (args.size() != 1 || !args[0]->sort()->real_sort()->is_numeric_sort()) {
+            if (targs.size() != 1 || !is_numeric_kind(targs[0].kind)) {
                 throw TptpTranslationError("'$is_rat' expects 1 numeric argument at line " + std::to_string(f.line));
             }
-            if (args[0]->sort()->real_sort()->is_int_sort()) return th_.true_term();
-            throw TptpTranslationError("'$is_rat' on non-integer real sort is not supported at line " +
-                                       std::to_string(f.line));
+            if (targs[0].kind == TptpSortKind::Int || targs[0].kind == TptpSortKind::Rat) {
+                return th_.true_term();
+            }
+            if (is_const_numeric_term(targs[0].term)) {
+                return th_.true_term();
+            }
+            throw TptpGaveUpError("'$is_rat' on non-constant $real is not supported over SMT-LIB Real");
         }
         throw TptpTranslationError("Unsupported TPTP defined predicate '" + nm + "' at line " +
                                    std::to_string(f.line));
     }
 
     Term* translate_formula(const TptpFormula& f,
-                            std::unordered_map<std::string, TermVariable*>& env,
+                            VarEnv& env,
                             TptpLang lang) {
         switch (f.kind) {
             case TptpFormula::Kind::True:
@@ -893,34 +1142,36 @@ private:
                 if (f.is_defined_pred) {
                     return translate_defined_pred(f, env, lang);
                 }
-                FunctionSymbol* fs = get_or_declare_symbol(
+                auto [fs, info] = get_or_declare_symbol(
                     f.pred_name, static_cast<uint32_t>(f.term_args.size()), /*is_pred=*/true, f.line);
                 std::vector<Term*> args;
                 args.reserve(f.term_args.size());
                 for (size_t i = 0; i < f.term_args.size(); ++i) {
-                    Term* arg = translate_term(*f.term_args[i], env, lang);
-                    if (!arg->sort()->real_sort()->equals_sort(fs->param_sorts()[i]->real_sort())) {
+                    TypedTerm arg = translate_term(*f.term_args[i], env, lang);
+                    Sort* exp_sort = fs->param_sorts()[i]->real_sort();
+                    TptpSortKind exp_kind = info ? info->param_kinds[i] : TptpSortKind::Other;
+                    if (arg.kind != exp_kind || !arg.sort->real_sort()->equals_sort(exp_sort)) {
                         throw TptpTranslationError("Argument " + std::to_string(i + 1) +
                                                    " sort mismatch in predicate '" + f.pred_name + "' at line " +
                                                    std::to_string(f.line) + ": expected " +
-                                                   fs->param_sorts()[i]->to_string() + ", got " +
-                                                   arg->sort()->to_string());
+                                                   format_tptp_sort(exp_sort, exp_kind) + ", got " +
+                                                   format_tptp_sort(arg.sort, arg.kind));
                     }
-                    args.push_back(arg);
+                    args.push_back(arg.term);
                 }
                 return th_.term(fs, args);
             }
             case TptpFormula::Kind::Eq:
             case TptpFormula::Kind::Neq: {
-                Term* lhs = translate_term(*f.term_args[0], env, lang);
-                Term* rhs = translate_term(*f.term_args[1], env, lang);
-                if (!lhs->sort()->real_sort()->equals_sort(rhs->sort()->real_sort())) {
+                TypedTerm lhs = translate_term(*f.term_args[0], env, lang);
+                TypedTerm rhs = translate_term(*f.term_args[1], env, lang);
+                if (!same_tptp_sort(lhs, rhs)) {
                     throw TptpTranslationError("Sort mismatch in equality at line " +
                                                std::to_string(f.line) + ": " +
-                                               lhs->sort()->to_string() + " vs " +
-                                               rhs->sort()->to_string());
+                                               format_tptp_sort(lhs.sort, lhs.kind) + " vs " +
+                                               format_tptp_sort(rhs.sort, rhs.kind));
                 }
-                Term* eq = th_.mk_eq(lhs, rhs);
+                Term* eq = th_.mk_eq(lhs.term, rhs.term);
                 return (f.kind == TptpFormula::Kind::Eq) ? eq : th_.mk_not(eq);
             }
             case TptpFormula::Kind::Not:
@@ -979,7 +1230,7 @@ private:
                 struct SavedVar {
                     std::string name;
                     bool had_prev = false;
-                    TermVariable* prev = nullptr;
+                    BoundVarInfo prev;
                 };
                 std::vector<SavedVar> saved;
                 saved.reserve(f.bound_vars.size());
@@ -989,14 +1240,16 @@ private:
                 order.reserve(f.bound_vars.size());
                 for (const auto& bv : f.bound_vars) {
                     Sort* s = resolve_sort(bv.sort_name, bv.line);
+                    TptpSortKind sk = sort_kind_from_name(bv.sort_name);
                     TermVariable* tv = th_.create_fresh_term_variable(bv.name, s);
+                    BoundVarInfo bvi{tv, sk};
                     auto it = env.find(bv.name);
                     if (it != env.end()) {
                         saved.push_back({bv.name, true, it->second});
-                        it->second = tv;
+                        it->second = bvi;
                     } else {
-                        saved.push_back({bv.name, false, nullptr});
-                        env.emplace(bv.name, tv);
+                        saved.push_back({bv.name, false, BoundVarInfo{}});
+                        env.emplace(bv.name, bvi);
                     }
                     if (local_last.find(bv.name) == local_last.end()) {
                         order.push_back(bv.name);
@@ -1030,12 +1283,17 @@ private:
     Sort* i_sort_ = nullptr;
     std::string cur_formula_name_;
     std::unordered_map<std::string, Sort*> sort_map_;
-    std::unordered_map<std::string, FunctionSymbol*> explicit_funs_;
+    std::unordered_map<std::string, ExplicitFunInfo> explicit_funs_;
     std::unordered_map<ImplicitSymKey, FunctionSymbol*, ImplicitSymKeyHash> implicit_funs_;
+    std::unordered_map<std::string, FunctionSymbol*> div0_funs_;
     std::unordered_map<std::string, Term*> distinct_obj_map_;
     std::vector<Term*> distinct_obj_terms_;
-    std::unordered_map<std::string, Term*> fof_num_map_;
-    std::vector<Term*> fof_num_terms_;
+    std::unordered_map<std::string, Term*> fof_int_map_;
+    std::vector<Term*> fof_int_terms_;
+    std::unordered_map<std::string, Term*> fof_rat_map_;
+    std::vector<Term*> fof_rat_terms_;
+    std::unordered_map<std::string, Term*> fof_real_map_;
+    std::vector<Term*> fof_real_terms_;
     std::unordered_set<std::string> used_sort_names_;
     std::unordered_set<std::string> used_fun_names_;
 };
@@ -1185,6 +1443,14 @@ TptpSolveResult TptpDriver::solve_problem(const TptpProblem& problem) {
         result.ok = true;
         if (cfg_.print_szs) {
             out_ << "% SZS status " << szs_status_to_string(result.szs) << "\n";
+            out_.flush();
+        }
+    } catch (const TptpGaveUpError&) {
+        result.ok = true;
+        result.solver_result = LBool::UNKNOWN;
+        result.szs = SzsStatus::GaveUp;
+        if (cfg_.print_szs) {
+            out_ << "% SZS status GaveUp\n";
             out_.flush();
         }
     } catch (const std::exception& ex) {
