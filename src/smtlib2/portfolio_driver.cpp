@@ -100,6 +100,122 @@ ScriptKind classify_script(std::string_view content) {
     return ScriptKind::SingleCheckSat;
 }
 
+bool script_has_channel_redirect(std::string_view content) noexcept {
+    return content.find(":regular-output-channel") != std::string_view::npos ||
+           content.find(":diagnostic-output-channel") != std::string_view::npos;
+}
+
+PortfolioFeatures extract_portfolio_features(HelixSolver& solver,
+                                             const OptionMap& options,
+                                             std::string_view content,
+                                             uint64_t total_timeout_ms,
+                                             std::string& out_logic) {
+    const bool has_logic = solver.theory().has_logic();
+    const Logics lg = has_logic ? solver.theory().logic() : Logics::all_logic();
+    out_logic = has_logic ? lg.name() : "ALL";
+
+    PortfolioFeatures feat;
+    const auto& assertions = solver.asserted_terms();
+    bool saw_quant = false;
+    bool saw_dt = false;
+    bool saw_int = false;
+    bool saw_arith = false;
+    bool saw_bv = false;
+    bool saw_array = false;
+    bool saw_string = false;
+    bool saw_fp = false;
+    bool saw_patterns = false;
+
+    auto scan_sort = [&](auto&& self, const Sort* s) -> void {
+        if (!s) return;
+        const Sort* rs = s->real_sort();
+        if (rs->is_datatype_sort()) saw_dt = true;
+        if (rs->is_int_sort()) { saw_int = true; saw_arith = true; }
+        if (rs->is_real_sort()) saw_arith = true;
+        if (rs->is_bitvec_sort()) saw_bv = true;
+        if (rs->is_array_sort()) saw_array = true;
+        if (rs->is_string_sort() || rs->is_reglan_sort()) saw_string = true;
+        if (rs->is_fp_sort() || rs->is_rm_sort()) saw_fp = true;
+        for (const Sort* arg : rs->args()) self(self, arg);
+    };
+
+    std::unordered_set<const Term*> vis;
+    std::vector<const Term*> stk(assertions.begin(), assertions.end());
+    size_t visited = 0;
+    constexpr size_t kMaxFeatureWalk = 200000;
+    while (!stk.empty() && visited < kMaxFeatureWalk) {
+        const Term* t = stk.back();
+        stk.pop_back();
+        if (!t || !vis.insert(t).second) continue;
+        ++visited;
+        scan_sort(scan_sort, t->sort());
+        if (t->is_quantified()) {
+            saw_quant = true;
+            for (TermVariable* tv : t->as_quant()->variables()) {
+                scan_sort(scan_sort, tv->sort());
+            }
+            stk.push_back(t->as_quant()->subformula());
+        } else if (t->is_annotated()) {
+            for (const auto& ann : t->as_annot()->annotations()) {
+                if (ann.key == ":pattern") saw_patterns = true;
+            }
+            stk.push_back(t->as_annot()->subterm());
+        } else if (t->is_let()) {
+            for (Term* v : t->as_let()->values()) stk.push_back(v);
+            stk.push_back(t->as_let()->subterm());
+        } else if (t->is_application()) {
+            const auto* app = t->as_app();
+            const FunctionSymbol* fn = app->function();
+            if (fn->is_constructor() || fn->is_selector() || fn->is_tester()) {
+                saw_dt = true;
+            }
+            if (fn->is_defined() && fn->definition()) {
+                stk.push_back(fn->definition());
+            }
+            for (Term* p : app->parameters()) stk.push_back(p);
+        } else if (t->is_lambda()) {
+            for (TermVariable* tv : t->as_lambda()->variables()) {
+                scan_sort(scan_sort, tv->sort());
+            }
+            stk.push_back(t->as_lambda()->subterm());
+        } else if (t->is_match()) {
+            saw_dt = true;
+            stk.push_back(t->as_match()->data_term());
+            for (const auto& mc : t->as_match()->cases()) stk.push_back(mc.body);
+        }
+    }
+
+    const bool is_all_or_horn = (out_logic == "ALL" || out_logic == "HORN");
+    feat.has_rec_funs = !solver.rec_fun_defs().empty();
+    feat.has_quantifiers = saw_quant || feat.has_rec_funs ||
+                           (assertions.empty() && has_logic && !is_all_or_horn &&
+                            lg.is_quantified());
+    feat.has_strings = (has_logic && !is_all_or_horn && lg.is_string()) || saw_string;
+    feat.has_datatypes = (has_logic && !is_all_or_horn && lg.is_datatype()) || saw_dt;
+    feat.has_integers = (has_logic && !is_all_or_horn && lg.is_has_integers()) || saw_int;
+    feat.has_arithmetic = (has_logic && !is_all_or_horn && lg.is_arithmetic()) || saw_arith;
+    feat.has_bitvectors = (has_logic && !is_all_or_horn && lg.is_bit_vector()) || saw_bv;
+    feat.has_arrays = (has_logic && !is_all_or_horn && lg.is_array()) || saw_array;
+    feat.has_fp = (has_logic && !is_all_or_horn && lg.is_floating_point()) || saw_fp;
+    feat.has_patterns = saw_patterns;
+    feat.large_input = (assertions.size() >= 100) || (content.size() >= 25000);
+    feat.total_timeout_ms = total_timeout_ms;
+    feat.produce_proofs = options.produce_proofs() ||
+                          options.proof_check_mode() ||
+                          options.produce_interpolants() ||
+                          options.effective_proof_mode() != ProofMode::NONE;
+    feat.produce_unsat_cores = options.produce_unsat_cores();
+    feat.produce_models = options.produce_models() || options.model_check_mode();
+    feat.has_user_propagator = solver.has_user_propagator();
+    feat.has_objectives = solver.has_objectives();
+    feat.explicit_side_engine = (options.induct_mode() != SideEngineMode::OFF ||
+                                 options.fmb_mode() != SideEngineMode::OFF ||
+                                 options.fo_sup_mode() != SideEngineMode::OFF);
+    feat.fo_supports_unsat_cores = HelixSolver::fo_supports_unsat_cores();
+    feat.induct_supports_unsat_cores = HelixSolver::induct_supports_unsat_cores();
+    return feat;
+}
+
 #ifdef HELIX_HAS_POSIX_FORK
 struct PipePair {
     int rfd = -1;
@@ -305,6 +421,116 @@ PortfolioStrategy PortfolioDriver::get_strategy(bool incremental,
         // 1. Quantified Datatypes: UFDT / UFDTLIA / AUFDT* / DT
         if (f.has_datatypes || is_one_of(logic, "UFDT", "UFDTLIA", "UFDTLIRA", "UFDTNIA",
                                          "UFDTNIRA", "AUFDTLIA", "AUFDTLIRA", "AUFDTNIRA", "DT")) {
+            const bool is_vc_dt = (f.large_input || f.has_patterns);
+            if (f.has_arithmetic && is_vc_dt) {
+                // Large / verification-condition UFDTLIA (e.g. Boogie/Dafny/Why3 with :pattern
+                // triggers or large assertion counts): prioritize CDCL(T) (E-matching + CEGQI)
+                // and FO Superposition with SInE in top slots (4 stages => all race full budget
+                // at --portfolio-jobs 4, without wasting a slot on FMB).
+                if (!two_round) {
+                    s.add(0.38, "ufdtlia-default");
+                    if (fo_ok) {
+                        s.add(0.32, "ufdtlia-fo-sine")
+                            .set(smtlib::FO_SUP_MODE, "only")
+                            .set(smtlib::FO_SINE, "true");
+                        s.add(induct_ok ? 0.18 : 0.0, "ufdtlia-fo-sup")
+                            .set(smtlib::FO_SUP_MODE, "only")
+                            .set(smtlib::FO_SINE, "false");
+                    }
+                    if (induct_ok) {
+                        s.add(0.0, "ufdtlia-induct").set(smtlib::INDUCT_MODE, "only");
+                    } else if (!fo_ok) {
+                        s.add(0.0, "ufdtlia-default-deep")
+                            .set(":theory-aware-branching", "true")
+                            .set(smtlib::PROPAGATE_UNKNOWN_TERMS, "true");
+                    }
+                } else {
+                    // Round 1 (fast probe)
+                    s.add(0.15, "ufdtlia-default-fast", 25000ULL);
+                    if (fo_ok) {
+                        s.add(0.15, "ufdtlia-fo-sine-fast", 25000ULL)
+                            .set(smtlib::FO_SUP_MODE, "only")
+                            .set(smtlib::FO_SINE, "true");
+                        s.add(0.10, "ufdtlia-fo-sup-fast", 20000ULL)
+                            .set(smtlib::FO_SUP_MODE, "only")
+                            .set(smtlib::FO_SINE, "false");
+                    }
+                    if (induct_ok) {
+                        s.add(0.10, "ufdtlia-induct-fast", 20000ULL)
+                            .set(smtlib::INDUCT_MODE, "only");
+                    }
+                    // Round 2 (deep dive)
+                    if (fo_ok) {
+                        s.add(0.28, "ufdtlia-fo-sine-deep", 300000ULL)
+                            .set(smtlib::FO_SUP_MODE, "only")
+                            .set(smtlib::FO_SINE, "true");
+                        s.add(0.22, "ufdtlia-fo-sup-deep", 240000ULL)
+                            .set(smtlib::FO_SUP_MODE, "only")
+                            .set(smtlib::FO_SINE, "false");
+                    }
+                    if (induct_ok) {
+                        s.add(0.18, "ufdtlia-induct-deep", 180000ULL)
+                            .set(smtlib::INDUCT_MODE, "only");
+                    }
+                    s.add(0.0, "ufdtlia-default-deep")
+                        .set(":theory-aware-branching", "true")
+                        .set(smtlib::PROPAGATE_UNKNOWN_TERMS, "true");
+                }
+                return s;
+            }
+            if (!f.has_arithmetic && is_vc_dt) {
+                // Large / verification-condition pure UFDT with :pattern triggers or large
+                // assertion counts: prioritize CDCL(T) and FO SInE (4 stages => full budget at p4).
+                if (!two_round) {
+                    s.add(0.42, "ufdt-vc-default");
+                    if (fo_ok) {
+                        s.add(0.26, "ufdt-vc-fo-sine")
+                            .set(smtlib::FO_SUP_MODE, "only")
+                            .set(smtlib::FO_SINE, "true");
+                        s.add(induct_ok ? 0.20 : 0.0, "ufdt-vc-fo-sup")
+                            .set(smtlib::FO_SUP_MODE, "only")
+                            .set(smtlib::FO_SINE, "false");
+                    }
+                    if (induct_ok) {
+                        s.add(0.0, "ufdt-vc-induct").set(smtlib::INDUCT_MODE, "only");
+                    } else if (!fo_ok) {
+                        s.add(0.0, "ufdt-vc-default-deep")
+                            .set(":theory-aware-branching", "true")
+                            .set(smtlib::PROPAGATE_UNKNOWN_TERMS, "true");
+                    }
+                } else {
+                    s.add(0.15, "ufdt-vc-default-fast", 25000ULL);
+                    if (fo_ok) {
+                        s.add(0.15, "ufdt-vc-fo-sine-fast", 25000ULL)
+                            .set(smtlib::FO_SUP_MODE, "only")
+                            .set(smtlib::FO_SINE, "true");
+                        s.add(0.10, "ufdt-vc-fo-sup-fast", 20000ULL)
+                            .set(smtlib::FO_SUP_MODE, "only")
+                            .set(smtlib::FO_SINE, "false");
+                    }
+                    if (induct_ok) {
+                        s.add(0.10, "ufdt-vc-induct-fast", 20000ULL)
+                            .set(smtlib::INDUCT_MODE, "only");
+                    }
+                    if (fo_ok) {
+                        s.add(0.25, "ufdt-vc-fo-sine-deep", 300000ULL)
+                            .set(smtlib::FO_SUP_MODE, "only")
+                            .set(smtlib::FO_SINE, "true");
+                        s.add(0.22, "ufdt-vc-fo-sup-deep", 240000ULL)
+                            .set(smtlib::FO_SUP_MODE, "only")
+                            .set(smtlib::FO_SINE, "false");
+                    }
+                    if (induct_ok) {
+                        s.add(0.20, "ufdt-vc-induct-deep", 240000ULL)
+                            .set(smtlib::INDUCT_MODE, "only");
+                    }
+                    s.add(0.0, "ufdt-vc-default-deep")
+                        .set(":theory-aware-branching", "true")
+                        .set(smtlib::PROPAGATE_UNKNOWN_TERMS, "true");
+                }
+                return s;
+            }
+            // Small inductive / enum-DT UFDT and UFDTLIA: keep induction & FMB slices strong.
             if (!two_round) {
                 s.add(0.10, "ufdt-default");
                 if (fmb_ok) {
@@ -572,9 +798,9 @@ bool PortfolioDriver::script_looks_incremental(std::string_view content) {
     return classify_script(content) != ScriptKind::SingleCheckSat;
 }
 
-uint64_t PortfolioDriver::resolve_total_timeout_ms() const {
-    if (options_.timeout_ms() > 0) {
-        return static_cast<uint64_t>(options_.timeout_ms());
+uint64_t PortfolioDriver::resolve_total_timeout_ms_from(const OptionMap& opts) {
+    if (opts.timeout_ms() > 0) {
+        return static_cast<uint64_t>(opts.timeout_ms());
     }
     if (const char* env = std::getenv("STAREXEC_WALLCLOCK_LIMIT")) {
         try {
@@ -587,112 +813,154 @@ uint64_t PortfolioDriver::resolve_total_timeout_ms() const {
     return kDefaultPortfolioTimeoutMs;
 }
 
+uint64_t PortfolioDriver::resolve_total_timeout_ms() const {
+    return resolve_total_timeout_ms_from(options_);
+}
+
 int PortfolioDriver::run_script(const std::string& content, const std::string& filename) {
+    using Clock = std::chrono::steady_clock;
+    last_used_fast_probe_ = false;
+    last_used_fork_pool_ = false;
+
     const ScriptKind kind = cfg_.incremental ? ScriptKind::Incremental : classify_script(content);
     const bool single_process = (kind != ScriptKind::SingleCheckSat);
+    const auto global_start = Clock::now();
+    const uint64_t init_total_ms = resolve_total_timeout_ms();
+
+    // Lightweight zero-fork fast in-process probe (Item F):
+    // When max_jobs > 1 on a clean single-query script <= 256KB with >= 300ms budget,
+    // probe stage 0 in an isolated temporary HelixSolver for 60-100ms BEFORE spawning N
+    // COW child processes. If SAT/UNSAT, emit output + trailing commands with ZERO fork
+    // overhead; if UNKNOWN, discard the temporary solver completely (ZERO state pollution
+    // in parent `solver_` / `options_` / `out_`) and fall through to the COW fork pool.
+    constexpr size_t kMaxFastProbeBytes = 262144ULL;
+    const bool can_fast_probe =
+        cfg_.max_jobs > 1 &&
+        !cfg_.dry_run &&
+        !single_process &&
+        init_total_ms >= 300ULL &&
+        content.size() <= kMaxFastProbeBytes &&
+        !solver_.theory().has_logic() &&
+        solver_.asserted_terms().empty() &&
+        !solver_.has_user_propagator() &&
+        !solver_.has_objectives() &&
+        solver_.stack_level() == 0 &&
+        !script_has_channel_redirect(content) &&
+        SignalHandler::received_signal() == 0;
+
+    if (can_fast_probe) {
+        OptionMap probe_opts(options_);
+        HelixSolver probe_solver(probe_opts);
+        probe_solver.attach_signal_flags(SignalHandler::cancel_flag(), SignalHandler::timeout_flag());
+        std::ostringstream probe_out;
+        bool probe_aborted = false;
+
+        SMTLIB2Parser probe_parser(probe_solver, probe_opts, probe_out);
+        probe_parser.set_portfolio_hook(
+            [&](const std::function<void()>& continue_trailing) -> bool {
+                const uint64_t probe_total_ms = resolve_total_timeout_ms_from(probe_opts);
+                std::string logic;
+                PortfolioFeatures feat = extract_portfolio_features(
+                    probe_solver, probe_opts, content, probe_total_ms, logic);
+                PortfolioStrategy strat = get_strategy(/*incremental=*/false, logic, feat);
+                if (strat.stages.empty()) return false;
+
+                // Single-stage strategy: finish directly in-process (1 parse, 0 forks).
+                if (strat.stages.size() == 1) {
+                    for (const auto& [k, v] : strat.stages[0].options) {
+                        probe_opts.set_from_string(k, v);
+                        probe_solver.set_option(k, probe_opts.get(k));
+                    }
+                    last_used_fast_probe_ = true;
+                    return false;
+                }
+
+                if (probe_total_ms < 300ULL) {
+                    probe_aborted = true;
+                    return true;
+                }
+
+                uint64_t probe_ms = std::clamp<uint64_t>(probe_total_ms / 30ULL, 60ULL, 80ULL);
+                if (strat.stages[0].max_timeout_ms > 0) {
+                    probe_ms = std::min(probe_ms, strat.stages[0].max_timeout_ms);
+                }
+                const uint64_t elapsed_ms = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        Clock::now() - global_start).count());
+                if (elapsed_ms + 120ULL >= probe_total_ms) {
+                    probe_aborted = true;
+                    return true;
+                }
+                probe_ms = std::min(probe_ms, (probe_total_ms - elapsed_ms) / 3ULL);
+                if (probe_ms < 30ULL) {
+                    probe_aborted = true;
+                    return true;
+                }
+
+                const int64_t saved_to_ms = probe_opts.timeout_ms();
+                for (const auto& [k, v] : strat.stages[0].options) {
+                    probe_opts.set_from_string(k, v);
+                    probe_solver.set_option(k, probe_opts.get(k));
+                }
+                probe_opts.set_from_string(smtlib::TIMEOUT, std::to_string(probe_ms));
+                probe_solver.set_option(smtlib::TIMEOUT, probe_opts.get(smtlib::TIMEOUT));
+
+                LBool res = probe_solver.check_sat();
+                if (res == LBool::SAT || res == LBool::UNSAT) {
+                    // Restore generous timeout before running (get-model) / (get-unsat-core) / trailing commands.
+                    if (saved_to_ms <= 0) {
+                        probe_opts.set_from_string(smtlib::TIMEOUT, "0");
+                    } else {
+                        const uint64_t now_elapsed = static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                Clock::now() - global_start).count());
+                        const uint64_t rem_ms = (probe_total_ms > now_elapsed)
+                                                    ? std::max<uint64_t>(100ULL, probe_total_ms - now_elapsed)
+                                                    : 100ULL;
+                        probe_opts.set_from_string(smtlib::TIMEOUT, std::to_string(rem_ms));
+                    }
+                    probe_solver.set_option(smtlib::TIMEOUT, probe_opts.get(smtlib::TIMEOUT));
+
+                    probe_out << lbool_to_string(res) << "\n";
+                    if (continue_trailing) {
+                        continue_trailing();
+                    }
+                    if (cfg_.print_stats) {
+                        std::cerr << probe_solver.statistics_report();
+                        std::cerr.flush();
+                    }
+                    last_used_fast_probe_ = true;
+                    return true;
+                }
+
+                probe_aborted = true;
+                return true;
+            });
+
+        int probe_rc = probe_parser.parse_string(content, filename);
+        if (!probe_aborted) {
+            std::string captured = probe_out.str();
+            if (!captured.empty()) {
+                out_.write(captured.data(), static_cast<std::streamsize>(captured.size()));
+                out_.flush();
+            }
+            return probe_rc;
+        }
+        if (SignalHandler::received_signal() != 0) {
+            return 0;
+        }
+        // Probe returned UNKNOWN: temporary solver & buffer are destroyed here with
+        // ZERO mutation to `solver_`, `options_`, or `out_`. Fall through cleanly.
+    }
 
     SMTLIB2Parser parser(solver_, options_, out_);
     if (!single_process) {
         parser.set_portfolio_hook(
             [&](const std::function<void()>& continue_trailing) -> bool {
-                const bool has_logic = solver_.theory().has_logic();
-                const Logics lg = has_logic ? solver_.theory().logic() : Logics::all_logic();
-                std::string logic = has_logic ? lg.name() : "ALL";
-
-                PortfolioFeatures feat;
-                const auto& assertions = solver_.asserted_terms();
-                bool saw_quant = false;
-                bool saw_dt = false;
-                bool saw_int = false;
-                bool saw_arith = false;
-                bool saw_bv = false;
-                bool saw_array = false;
-                bool saw_string = false;
-                bool saw_fp = false;
-
-                auto scan_sort = [&](auto&& self, const Sort* s) -> void {
-                    if (!s) return;
-                    const Sort* rs = s->real_sort();
-                    if (rs->is_datatype_sort()) saw_dt = true;
-                    if (rs->is_int_sort()) { saw_int = true; saw_arith = true; }
-                    if (rs->is_real_sort()) saw_arith = true;
-                    if (rs->is_bitvec_sort()) saw_bv = true;
-                    if (rs->is_array_sort()) saw_array = true;
-                    if (rs->is_string_sort() || rs->is_reglan_sort()) saw_string = true;
-                    if (rs->is_fp_sort() || rs->is_rm_sort()) saw_fp = true;
-                    for (const Sort* arg : rs->args()) self(self, arg);
-                };
-
-                std::unordered_set<const Term*> vis;
-                std::vector<const Term*> stk(assertions.begin(), assertions.end());
-                size_t visited = 0;
-                constexpr size_t kMaxFeatureWalk = 200000;
-                while (!stk.empty() && visited < kMaxFeatureWalk) {
-                    const Term* t = stk.back();
-                    stk.pop_back();
-                    if (!t || !vis.insert(t).second) continue;
-                    ++visited;
-                    scan_sort(scan_sort, t->sort());
-                    if (t->is_quantified()) {
-                        saw_quant = true;
-                        for (TermVariable* tv : t->as_quant()->variables()) {
-                            scan_sort(scan_sort, tv->sort());
-                        }
-                        stk.push_back(t->as_quant()->subformula());
-                    } else if (t->is_annotated()) {
-                        stk.push_back(t->as_annot()->subterm());
-                    } else if (t->is_let()) {
-                        for (Term* v : t->as_let()->values()) stk.push_back(v);
-                        stk.push_back(t->as_let()->subterm());
-                    } else if (t->is_application()) {
-                        const auto* app = t->as_app();
-                        const FunctionSymbol* fn = app->function();
-                        if (fn->is_constructor() || fn->is_selector() || fn->is_tester()) {
-                            saw_dt = true;
-                        }
-                        if (fn->is_defined() && fn->definition()) {
-                            stk.push_back(fn->definition());
-                        }
-                        for (Term* p : app->parameters()) stk.push_back(p);
-                    } else if (t->is_lambda()) {
-                        for (TermVariable* tv : t->as_lambda()->variables()) {
-                            scan_sort(scan_sort, tv->sort());
-                        }
-                        stk.push_back(t->as_lambda()->subterm());
-                    } else if (t->is_match()) {
-                        saw_dt = true;
-                        stk.push_back(t->as_match()->data_term());
-                        for (const auto& mc : t->as_match()->cases()) stk.push_back(mc.body);
-                    }
-                }
-
-                const bool is_all_or_horn = (logic == "ALL" || logic == "HORN");
-                feat.has_rec_funs = !solver_.rec_fun_defs().empty();
-                feat.has_quantifiers = saw_quant || feat.has_rec_funs ||
-                                       (assertions.empty() && has_logic && !is_all_or_horn &&
-                                        lg.is_quantified());
-                feat.has_strings = (has_logic && !is_all_or_horn && lg.is_string()) || saw_string;
-                feat.has_datatypes = (has_logic && !is_all_or_horn && lg.is_datatype()) || saw_dt;
-                feat.has_integers = (has_logic && !is_all_or_horn && lg.is_has_integers()) || saw_int;
-                feat.has_arithmetic = (has_logic && !is_all_or_horn && lg.is_arithmetic()) || saw_arith;
-                feat.has_bitvectors = (has_logic && !is_all_or_horn && lg.is_bit_vector()) || saw_bv;
-                feat.has_arrays = (has_logic && !is_all_or_horn && lg.is_array()) || saw_array;
-                feat.has_fp = (has_logic && !is_all_or_horn && lg.is_floating_point()) || saw_fp;
-                feat.large_input = (assertions.size() >= 100) || (content.size() >= 25000);
-                feat.total_timeout_ms = resolve_total_timeout_ms();
-                feat.produce_proofs = options_.produce_proofs() ||
-                                      options_.proof_check_mode() ||
-                                      options_.produce_interpolants() ||
-                                      options_.effective_proof_mode() != ProofMode::NONE;
-                feat.produce_unsat_cores = options_.produce_unsat_cores();
-                feat.produce_models = options_.produce_models() || options_.model_check_mode();
-                feat.has_user_propagator = solver_.has_user_propagator();
-                feat.has_objectives = solver_.has_objectives();
-                feat.explicit_side_engine = (options_.induct_mode() != SideEngineMode::OFF ||
-                                             options_.fmb_mode() != SideEngineMode::OFF ||
-                                             options_.fo_sup_mode() != SideEngineMode::OFF);
-                feat.fo_supports_unsat_cores = HelixSolver::fo_supports_unsat_cores();
-                feat.induct_supports_unsat_cores = HelixSolver::induct_supports_unsat_cores();
+                const uint64_t cur_total_ms = resolve_total_timeout_ms();
+                std::string logic;
+                PortfolioFeatures feat = extract_portfolio_features(
+                    solver_, options_, content, cur_total_ms, logic);
 
                 PortfolioStrategy strat = get_strategy(/*incremental=*/false, logic, feat);
                 if (strat.stages.empty()) return false;
@@ -702,7 +970,8 @@ int PortfolioDriver::run_script(const std::string& content, const std::string& f
                          << " total_timeout_ms=" << feat.total_timeout_ms
                          << " max_jobs=" << cfg_.max_jobs
                          << " quant=" << (feat.has_quantifiers ? "true" : "false")
-                         << " large=" << (feat.large_input ? "true" : "false") << "\n";
+                         << " large=" << (feat.large_input ? "true" : "false")
+                         << " pat=" << (feat.has_patterns ? "true" : "false") << "\n";
                     for (size_t idx = 0; idx < strat.stages.size(); ++idx) {
                         out_ << "; stage " << idx << ": " << strat.stages[idx].describe() << "\n";
                     }
@@ -719,7 +988,13 @@ int PortfolioDriver::run_script(const std::string& content, const std::string& f
                     return false;
                 }
 
-                return run_pool(strat, continue_trailing);
+                const uint64_t elapsed_ms = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        Clock::now() - global_start).count());
+                const uint64_t rem_budget_ms = (cur_total_ms > elapsed_ms)
+                                                   ? (cur_total_ms - elapsed_ms)
+                                                   : 1ULL;
+                return run_pool(strat, continue_trailing, rem_budget_ms);
             });
     } else if (cfg_.dry_run) {
         if (kind == ScriptKind::SygusOrAbduct) {
@@ -735,15 +1010,18 @@ int PortfolioDriver::run_script(const std::string& content, const std::string& f
 }
 
 bool PortfolioDriver::run_pool(const PortfolioStrategy& strategy,
-                               const std::function<void()>& continue_trailing) {
+                               const std::function<void()>& continue_trailing,
+                               uint64_t remaining_budget_ms) {
 #ifndef HELIX_HAS_POSIX_FORK
     (void)strategy;
     (void)continue_trailing;
+    (void)remaining_budget_ms;
     return false;
 #else
     using Clock = std::chrono::steady_clock;
 
-    const uint64_t total_ms = resolve_total_timeout_ms();
+    last_used_fork_pool_ = true;
+    const uint64_t total_ms = std::max<uint64_t>(1ULL, remaining_budget_ms);
     const auto global_start = Clock::now();
     const auto global_deadline =
         global_start + std::chrono::milliseconds(total_ms);

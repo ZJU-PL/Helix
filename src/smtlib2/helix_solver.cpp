@@ -139,6 +139,16 @@ void configure_side_engine_proof_trace(SolverT& s, bool enable) {
     }
 }
 
+template <typename ConfigT>
+void configure_fo_allow_sat(ConfigT& cfg, bool enable) noexcept {
+    if constexpr (requires(ConfigT& c) { c.allow_sat_on_complete_saturation = true; }) {
+        cfg.allow_sat_on_complete_saturation = enable;
+    } else {
+        (void)cfg;
+        (void)enable;
+    }
+}
+
 template <typename SolverT>
 std::string format_side_engine_tstp_proof(const SolverT& s, std::string_view problem_name) {
     if constexpr (requires(const SolverT& x, std::string_view name) {
@@ -217,7 +227,7 @@ std::vector<std::string> HelixSolver::collect_unsat_core_names_from_indices(
 }
 
 LBool HelixSolver::record_check_sat_result(LBool r) {
-    model_available_ = (last_result_ == LBool::SAT || last_result_ == LBool::UNKNOWN);
+    model_available_ = !fo_sat_no_model_ && (last_result_ == LBool::SAT || last_result_ == LBool::UNKNOWN);
     if (r == LBool::SAT) stats_.inc(sid_.sat_results);
     else if (r == LBool::UNSAT) stats_.inc(sid_.unsat_results);
     else stats_.inc(sid_.unknown_results);
@@ -325,6 +335,7 @@ void HelixSolver::init_engine() {
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    fo_sat_no_model_ = false;
     clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
@@ -901,6 +912,7 @@ void HelixSolver::add_fp_rule(Term* rule, std::string_view name) {
     fp_rules_.push_back(FpRuleEntry{rule, std::string(name)});
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    fo_sat_no_model_ = false;
     clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     model_valid_ = false;
@@ -943,6 +955,7 @@ LBool HelixSolver::fp_query(Term* query_term) {
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    fo_sat_no_model_ = false;
     clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = true;
@@ -1135,6 +1148,7 @@ void HelixSolver::push(uint32_t levels) {
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    fo_sat_no_model_ = false;
     clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
@@ -1215,6 +1229,7 @@ void HelixSolver::pop(uint32_t levels) {
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    fo_sat_no_model_ = false;
     clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
@@ -1276,6 +1291,7 @@ LBool HelixSolver::assert_term(Term* term) {
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    fo_sat_no_model_ = false;
     clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
@@ -1357,6 +1373,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    fo_sat_no_model_ = false;
     clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
@@ -1706,6 +1723,12 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             fo_solver_ = std::make_unique<fo::FoSolver>();
         }
         configure_side_engine_proof_trace(*fo_solver_, tptp_proof_trace_);
+        const bool allow_fo_sat =
+            tptp_allow_fo_sat_ &&
+            !options_.produce_models() &&
+            !options_.model_check_mode() &&
+            !options_.produce_assignments();
+        configure_fo_allow_sat(fo_solver_->config(), allow_fo_sat);
         LBool fo_res = fo_solver_->solve(theory_, assertions_, options_.fo_sine(), &timeout_);
         if (fo_res == LBool::UNSAT) {
             last_result_ = LBool::UNSAT;
@@ -1720,6 +1743,14 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
                 }
             }
             return LBool::UNSAT;
+        }
+        if (fo_res == LBool::SAT && allow_fo_sat) {
+            last_result_ = LBool::SAT;
+            reason_unknown_ = ReasonUnknown::NONE;
+            model_valid_ = false;
+            model_available_ = false;
+            fo_sat_no_model_ = true;
+            return LBool::SAT;
         }
         if (fo_mode == SideEngineMode::ONLY) {
             last_result_ = LBool::UNKNOWN;
@@ -3230,6 +3261,7 @@ TimeoutCoreResult HelixSolver::get_timeout_core(std::span<Term* const> assumptio
     opt_model_active_ = false;
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    fo_sat_no_model_ = false;
     clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = false;

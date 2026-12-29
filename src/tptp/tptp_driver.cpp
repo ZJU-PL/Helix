@@ -121,11 +121,47 @@ bool eval_const_rational(const Term* t, Rational& out) {
                 out = -inner;
                 return true;
             }
+        } else if (fn->name() == smtlib::MINUS && app->num_params() >= 2) {
+            Rational acc;
+            if (!eval_const_rational(app->param(0), acc)) return false;
+            for (uint32_t i = 1; i < app->num_params(); ++i) {
+                Rational v;
+                if (!eval_const_rational(app->param(i), v)) return false;
+                acc = acc - v;
+            }
+            out = acc;
+            return true;
+        } else if (fn->name() == smtlib::PLUS && app->num_params() >= 1) {
+            Rational acc = Rational::zero();
+            for (uint32_t i = 0; i < app->num_params(); ++i) {
+                Rational v;
+                if (!eval_const_rational(app->param(i), v)) return false;
+                acc = acc + v;
+            }
+            out = acc;
+            return true;
+        } else if (fn->name() == smtlib::MUL && app->num_params() >= 1) {
+            Rational acc = Rational::one();
+            for (uint32_t i = 0; i < app->num_params(); ++i) {
+                Rational v;
+                if (!eval_const_rational(app->param(i), v)) return false;
+                acc = acc * v;
+            }
+            out = acc;
+            return true;
         } else if (fn->name() == smtlib::DIVIDE && app->num_params() == 2) {
             Rational a, b;
             if (eval_const_rational(app->param(0), a) &&
                 eval_const_rational(app->param(1), b) && !b.is_zero()) {
                 out = a / b;
+                return true;
+            }
+        } else if (fn->name() == smtlib::TO_REAL && app->num_params() == 1) {
+            return eval_const_rational(app->param(0), out);
+        } else if (fn->name() == smtlib::TO_INT && app->num_params() == 1) {
+            Rational inner;
+            if (eval_const_rational(app->param(0), inner)) {
+                out = inner.floor();
                 return true;
             }
         }
@@ -2544,14 +2580,17 @@ public:
                 }
                 Term* body = translate_formula(*item.formula, env, item.lang);
                 translated = bound_tvs.empty() ? body : th_.forall(bound_tvs, body);
+                if (item.role == TptpRole::Conjecture) {
+                    conjectures.push_back(th_.mk_not(translated));
+                } else {
+                    premises.push_back(translated);
+                }
+            } else if (item.role == TptpRole::Conjecture) {
+                // Negate conjectures in size-preserving linear NNF (`~(?X: A & B)` => `!X: ~A | ~B`)
+                // so downstream quantifier DER / E-matching sees top-level equality guards directly.
+                conjectures.push_back(translate_formula(*item.formula, env, item.lang, /*negated=*/true));
             } else {
-                translated = translate_formula(*item.formula, env, item.lang);
-            }
-
-            if (item.role == TptpRole::Conjecture) {
-                conjectures.push_back(translated);
-            } else {
-                premises.push_back(translated);
+                premises.push_back(translate_formula(*item.formula, env, item.lang));
             }
         }
 
@@ -2574,8 +2613,10 @@ public:
             solver_.assert_term(p);
         }
         if (!conjectures.empty()) {
-            Term* conj = (conjectures.size() == 1) ? conjectures[0] : th_.mk_and(conjectures);
-            solver_.assert_term(th_.mk_not(conj));
+            // `conjectures` already holds each negated conjecture `~C_i`;
+            // `~(C_1 & ... & C_k)` is equivalent to `~C_1 | ... | ~C_k`.
+            Term* neg_conj = (conjectures.size() == 1) ? conjectures[0] : th_.mk_or(conjectures);
+            solver_.assert_term(neg_conj);
         }
     }
 
@@ -2797,6 +2838,28 @@ private:
         return pos;
     }
 
+    Term* int_rational_to_term(const Rational& r) {
+        BigInt n = r.numerator();
+        bool neg = n.is_negative();
+        if (neg) n = -n;
+        Term* pos = th_.numeral(n, th_.int_sort());
+        if (neg && !n.is_zero()) {
+            Term* arg[1] = {pos};
+            return th_.term(smtlib::MINUS, arg);
+        }
+        return pos;
+    }
+
+    static Rational eval_round_half_to_even(const Rational& r) {
+        Rational f = r.floor();
+        Rational frac = r - f;
+        Rational half = Rational::value_of(1, 2);
+        if (frac < half) return f;
+        if (frac > half) return f + Rational::one();
+        // Exact tie: round to even integer.
+        return (f / Rational::two()).is_integral() ? f : (f + Rational::one());
+    }
+
     Term* rational_to_real_term(const Rational& r) {
         BigInt num = r.numerator();
         BigInt den = r.denominator();
@@ -2996,6 +3059,25 @@ private:
             if (sk == TptpSortKind::Rat && !is_const_numeric_term(y)) {
                 throw TptpGaveUpError("Nonlinear $rat division is not supported over SMT-LIB Real");
             }
+            // Exact constant folding for non-zero constant divisor (div-by-0 ALWAYS stays
+            // uninterpreted via guard_div_by_zero -> get_div0_uf).
+            Rational rx, ry;
+            if (eval_const_rational(x, rx) && eval_const_rational(y, ry) && !ry.is_zero()) {
+                Rational q = rx / ry;
+                Rational q_int;
+                if (nm == "$quotient_e" || nm == "$remainder_e") {
+                    q_int = (ry.signum() > 0) ? q.floor() : q.ceil();
+                } else if (nm == "$quotient_f" || nm == "$remainder_f") {
+                    q_int = q.floor();
+                } else {
+                    q_int = q.is_negative() ? q.ceil() : q.floor();
+                }
+                const bool is_rem = (nm[1] == 'r');
+                Rational ans = is_rem ? (rx - ry * q_int) : q_int;
+                Term* folded = (sk == TptpSortKind::Int) ? int_rational_to_term(ans)
+                                                         : rational_to_real_term(ans);
+                return {folded, s, sk};
+            }
             std::string_view op_tag = std::string_view(nm).substr(1); // strip leading '$'
             Term* res = nullptr;
             if (sk == TptpSortKind::Int) {
@@ -3040,6 +3122,10 @@ private:
                 throw TptpTranslationError("'$to_int' expects 1 numeric argument at line " + std::to_string(t.line));
             }
             if (targs[0].kind == TptpSortKind::Int) return targs[0];
+            Rational rv;
+            if (eval_const_rational(targs[0].term, rv)) {
+                return {int_rational_to_term(rv.floor()), th_.int_sort(), TptpSortKind::Int};
+            }
             Term* res = th_.term(smtlib::TO_INT, std::array<Term*, 1>{targs[0].term});
             return {res, th_.int_sort(), TptpSortKind::Int};
         }
@@ -3074,6 +3160,15 @@ private:
                 throw TptpTranslationError("'" + nm + "' expects 1 numeric argument at line " + std::to_string(t.line));
             }
             if (targs[0].kind == TptpSortKind::Int) return targs[0];
+            Rational rv;
+            if (eval_const_rational(targs[0].term, rv)) {
+                Rational ans;
+                if (nm == "$floor") ans = rv.floor();
+                else if (nm == "$ceiling") ans = rv.ceil();
+                else if (nm == "$truncate") ans = rv.is_negative() ? rv.ceil() : rv.floor();
+                else ans = eval_round_half_to_even(rv);
+                return {rational_to_real_term(ans), targs[0].sort, targs[0].kind};
+            }
             Term* res = nullptr;
             if (nm == "$floor") res = mk_real_floor(targs[0].term);
             else if (nm == "$ceiling") res = mk_real_ceiling(targs[0].term);
@@ -3298,12 +3393,16 @@ private:
 
     Term* translate_formula(const TptpFormula& f,
                             VarEnv& env,
-                            TptpLang lang) {
+                            TptpLang lang,
+                            bool negated = false) {
+        auto maybe_neg = [&](Term* t) -> Term* {
+            return negated ? th_.mk_not(t) : t;
+        };
         switch (f.kind) {
             case TptpFormula::Kind::True:
-                return th_.true_term();
+                return negated ? th_.false_term() : th_.true_term();
             case TptpFormula::Kind::False:
-                return th_.false_term();
+                return negated ? th_.true_term() : th_.false_term();
             case TptpFormula::Kind::BoolVar: {
                 auto it = env.find(f.pred_name);
                 if (it == env.end()) {
@@ -3314,15 +3413,15 @@ private:
                     throw TptpTranslationError("Non-boolean variable '" + f.pred_name +
                                                "' used in formula position at line " + std::to_string(f.line));
                 }
-                return it->second.tv;
+                return maybe_neg(it->second.tv);
             }
             case TptpFormula::Kind::Pred: {
                 if (f.is_defined_pred) {
-                    return translate_defined_pred(f, env, lang);
+                    return maybe_neg(translate_defined_pred(f, env, lang));
                 }
                 if (f.term_args.empty()) {
                     if (auto lfit = let_form_env_.find(f.pred_name); lfit != let_form_env_.end()) {
-                        return lfit->second;
+                        return maybe_neg(lfit->second);
                     }
                 }
                 auto [fs, info] = get_or_declare_symbol(
@@ -3342,7 +3441,7 @@ private:
                     }
                     args.push_back(arg.term);
                 }
-                return th_.term(fs, args);
+                return maybe_neg(th_.term(fs, args));
             }
             case TptpFormula::Kind::Eq:
             case TptpFormula::Kind::Neq: {
@@ -3355,58 +3454,79 @@ private:
                                                format_tptp_sort(rhs.sort, rhs.kind));
                 }
                 Term* eq = th_.mk_eq(lhs.term, rhs.term);
-                return (f.kind == TptpFormula::Kind::Eq) ? eq : th_.mk_not(eq);
+                const bool want_eq = ((f.kind == TptpFormula::Kind::Eq) != negated);
+                return want_eq ? eq : th_.mk_not(eq);
             }
             case TptpFormula::Kind::Not:
-                return th_.mk_not(translate_formula(*f.sub[0], env, lang));
+                return translate_formula(*f.sub[0], env, lang, !negated);
             case TptpFormula::Kind::And: {
                 std::vector<Term*> args;
                 args.reserve(f.sub.size());
-                for (const auto& s : f.sub) args.push_back(translate_formula(*s, env, lang));
-                return th_.mk_and(args);
+                for (const auto& s : f.sub) args.push_back(translate_formula(*s, env, lang, negated));
+                return negated ? th_.mk_or(args) : th_.mk_and(args);
             }
             case TptpFormula::Kind::Or: {
                 std::vector<Term*> args;
                 args.reserve(f.sub.size());
-                for (const auto& s : f.sub) args.push_back(translate_formula(*s, env, lang));
-                return th_.mk_or(args);
+                for (const auto& s : f.sub) args.push_back(translate_formula(*s, env, lang, negated));
+                return negated ? th_.mk_and(args) : th_.mk_or(args);
             }
             case TptpFormula::Kind::Implies: {
-                Term* a = translate_formula(*f.sub[0], env, lang);
-                Term* b = translate_formula(*f.sub[1], env, lang);
+                if (negated) {
+                    Term* a = translate_formula(*f.sub[0], env, lang, false);
+                    Term* nb = translate_formula(*f.sub[1], env, lang, true);
+                    return th_.mk_and(a, nb);
+                }
+                Term* a = translate_formula(*f.sub[0], env, lang, false);
+                Term* b = translate_formula(*f.sub[1], env, lang, false);
                 return th_.mk_implies(a, b);
             }
             case TptpFormula::Kind::ReverseImplies: {
                 // `A <= B` means `B => A`.
-                Term* a = translate_formula(*f.sub[0], env, lang);
-                Term* b = translate_formula(*f.sub[1], env, lang);
+                if (negated) {
+                    Term* na = translate_formula(*f.sub[0], env, lang, true);
+                    Term* b = translate_formula(*f.sub[1], env, lang, false);
+                    return th_.mk_and(b, na);
+                }
+                Term* a = translate_formula(*f.sub[0], env, lang, false);
+                Term* b = translate_formula(*f.sub[1], env, lang, false);
                 return th_.mk_implies(b, a);
             }
             case TptpFormula::Kind::Iff: {
-                Term* a = translate_formula(*f.sub[0], env, lang);
-                Term* b = translate_formula(*f.sub[1], env, lang);
-                return th_.mk_eq(a, b);
+                Term* a = translate_formula(*f.sub[0], env, lang, false);
+                Term* b = translate_formula(*f.sub[1], env, lang, false);
+                return maybe_neg(th_.mk_eq(a, b));
             }
             case TptpFormula::Kind::Xor: {
-                Term* a = translate_formula(*f.sub[0], env, lang);
-                Term* b = translate_formula(*f.sub[1], env, lang);
-                return th_.mk_xor(a, b);
+                Term* a = translate_formula(*f.sub[0], env, lang, false);
+                Term* b = translate_formula(*f.sub[1], env, lang, false);
+                return maybe_neg(th_.mk_xor(a, b));
             }
             case TptpFormula::Kind::Nand: {
-                Term* a = translate_formula(*f.sub[0], env, lang);
-                Term* b = translate_formula(*f.sub[1], env, lang);
-                return th_.mk_not(th_.mk_and(a, b));
+                if (negated) {
+                    Term* a = translate_formula(*f.sub[0], env, lang, false);
+                    Term* b = translate_formula(*f.sub[1], env, lang, false);
+                    return th_.mk_and(a, b);
+                }
+                Term* na = translate_formula(*f.sub[0], env, lang, true);
+                Term* nb = translate_formula(*f.sub[1], env, lang, true);
+                return th_.mk_or(na, nb);
             }
             case TptpFormula::Kind::Nor: {
-                Term* a = translate_formula(*f.sub[0], env, lang);
-                Term* b = translate_formula(*f.sub[1], env, lang);
-                return th_.mk_not(th_.mk_or(a, b));
+                if (negated) {
+                    Term* a = translate_formula(*f.sub[0], env, lang, false);
+                    Term* b = translate_formula(*f.sub[1], env, lang, false);
+                    return th_.mk_or(a, b);
+                }
+                Term* na = translate_formula(*f.sub[0], env, lang, true);
+                Term* nb = translate_formula(*f.sub[1], env, lang, true);
+                return th_.mk_and(na, nb);
             }
             case TptpFormula::Kind::Ite: {
-                Term* c = translate_formula(*f.sub[0], env, lang);
-                Term* t = translate_formula(*f.sub[1], env, lang);
-                Term* e = translate_formula(*f.sub[2], env, lang);
-                return th_.mk_ite(c, t, e);
+                Term* c = translate_formula(*f.sub[0], env, lang, false);
+                Term* t = translate_formula(*f.sub[1], env, lang, false);
+                Term* e = translate_formula(*f.sub[2], env, lang, false);
+                return maybe_neg(th_.mk_ite(c, t, e));
             }
             case TptpFormula::Kind::Let: {
                 // TPTP $let bindings are simultaneous (parallel): evaluate ALL RHSes
@@ -3418,7 +3538,7 @@ private:
                         throw TptpGaveUpError("Parameterized $let definitions are not supported");
                     }
                     if (b.form_def) {
-                        eval_forms.emplace_back(b.name, translate_formula(*b.form_def, env, lang));
+                        eval_forms.emplace_back(b.name, translate_formula(*b.form_def, env, lang, false));
                     } else if (b.term_def) {
                         TypedTerm tv = translate_term(*b.term_def, env, lang);
                         if (!b.type.ret_sort.empty()) {
@@ -3480,7 +3600,7 @@ private:
                         }
                     }
                 } let_guard{let_term_env_, let_form_env_, saved_t, saved_f};
-                return translate_formula(*f.sub[0], env, lang);
+                return translate_formula(*f.sub[0], env, lang, negated);
             }
             case TptpFormula::Kind::Forall:
             case TptpFormula::Kind::Exists: {
@@ -3519,7 +3639,7 @@ private:
                 bound_tvs.reserve(order.size());
                 for (const auto& nm : order) bound_tvs.push_back(local_last[nm]);
 
-                Term* body = translate_formula(*f.sub[0], env, lang);
+                Term* body = translate_formula(*f.sub[0], env, lang, negated);
 
                 // Restore shadowed bindings in reverse order.
                 for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
@@ -3527,7 +3647,8 @@ private:
                     else env.erase(it->name);
                 }
 
-                return (f.kind == TptpFormula::Kind::Forall)
+                const bool make_forall = ((f.kind == TptpFormula::Kind::Forall) != negated);
+                return make_forall
                            ? th_.forall(bound_tvs, body)
                            : th_.exists(bound_tvs, body);
             }
@@ -4091,48 +4212,91 @@ LBool TptpDriver::run_pure_fo_strategy(size_t num_formulas, bool unsat_only) {
 
     const bool prefer_sine = (num_formulas >= 80);
 
-    // Stage 1: Quick Superposition + AVATAR sprint (solves most Theorems/CNF refutations in <50ms).
+    // Reserve a guaranteed core CDCL(T) budget for Stage 5 whenever timeout >= 300ms
+    // so FO/FMB deep stages never starve core E-matching / instantiation (e.g. NUM443+4.p).
+    // At 1500ms: reserves 550ms (+ 140ms quick core sprint in Stage 2.5 = 690ms cumulative).
+    // At >= 2200ms: reserves >= 25% of total timeout.
+    const int64_t core_reserve_ms =
+        (orig_timeout_ms >= 300)
+            ? std::max<int64_t>(orig_timeout_ms / 4,
+                                std::min<int64_t>(550, (orig_timeout_ms * 37) / 100))
+            : 0;
+
+    auto avail_before_core = [&]() -> int64_t {
+        if (orig_timeout_ms <= 0) return -1;
+        int64_t rem = remaining_ms();
+        return (rem > core_reserve_ms) ? (rem - core_reserve_ms) : 0;
+    };
+
+    // Stage 1: Quick Superposition + AVATAR sprint (solves most Theorems, CNF refutations,
+    // and complete-saturation pure-FO SATs in <50ms).
     const int64_t quick_fo_ms = (orig_timeout_ms > 0)
-                                    ? std::min<int64_t>(300, std::max<int64_t>(50, orig_timeout_ms / 4))
-                                    : 300;
+                                    ? std::min<int64_t>(200, std::max<int64_t>(50, orig_timeout_ms / 7))
+                                    : 250;
     LBool res = run_slice("only", "off", prefer_sine, quick_fo_ms);
     if (res != LBool::UNKNOWN || solver_.is_cancelled()) return res;
 
     // Stage 2: Quick Finite Model Builder sprint (skipped in unsat_only mode where SAT -> GaveUp).
+    const int64_t quick_fmb_ms = (orig_timeout_ms > 0)
+                                     ? std::min<int64_t>(160, std::max<int64_t>(40, orig_timeout_ms / 9))
+                                     : 250;
     if (!unsat_only) {
-        const int64_t quick_fmb_ms = (orig_timeout_ms > 0)
-                                         ? std::min<int64_t>(300, std::max<int64_t>(50, orig_timeout_ms / 4))
-                                         : 300;
         res = run_slice("off", "only", false, quick_fmb_ms);
         if (res != LBool::UNKNOWN || solver_.is_cancelled()) return res;
     }
 
-    // Stage 3: Deeper Superposition (and complementary SInE setting on medium/large axiom sets).
-    if (orig_timeout_ms <= 0 || remaining_ms() > 50) {
-        const int64_t deep_fo_ms = (orig_timeout_ms > 0)
-                                       ? std::max<int64_t>(100, (remaining_ms() * 2) / 5)
-                                       : 3500;
-        res = run_slice("only", "off", false, deep_fo_ms);
-        if (res != LBool::UNKNOWN || solver_.is_cancelled()) return res;
-    }
-    if (!prefer_sine && num_formulas >= 25 && (orig_timeout_ms <= 0 || remaining_ms() > 100)) {
-        const int64_t sine_fo_ms = (orig_timeout_ms > 0)
-                                       ? std::min<int64_t>(1000, remaining_ms() / 4)
-                                       : 1000;
-        res = run_slice("only", "off", true, sine_fo_ms);
+    // Stage 2.5: Quick Core CDCL(T) sprint (solves fast E-matching theorems like SET/SWV/PUZ
+    // in ~10-40ms and starts incremental CDCL(T) progress that Stage 5 resumes seamlessly).
+    if (orig_timeout_ms <= 0 || remaining_ms() > core_reserve_ms + 30) {
+        const int64_t quick_core_ms = (orig_timeout_ms > 0)
+                                          ? std::min<int64_t>(140, std::max<int64_t>(30, orig_timeout_ms / 11))
+                                          : 200;
+        res = run_slice("off", "off", false, quick_core_ms);
         if (res != LBool::UNKNOWN || solver_.is_cancelled()) return res;
     }
 
-    // Stage 4: Deeper Finite Model Builder (larger finite models, skipped in unsat_only mode).
-    if (!unsat_only && (orig_timeout_ms <= 0 || remaining_ms() > 50)) {
-        const int64_t deep_fmb_ms = (orig_timeout_ms > 0)
-                                        ? std::max<int64_t>(100, remaining_ms() / 3)
-                                        : 2500;
-        res = run_slice("off", "only", false, deep_fmb_ms);
-        if (res != LBool::UNKNOWN || solver_.is_cancelled()) return res;
+    // Stage 3: Deeper Superposition (strictly bounded by `avail_before_core()` so Stage 5
+    // always retains `core_reserve_ms`, and never repeating a shorter prefix of Stage 1).
+    {
+        int64_t avail = avail_before_core();
+        if (orig_timeout_ms <= 0 || avail > 50) {
+            int64_t deep_fo_ms = 3500;
+            if (orig_timeout_ms > 0) {
+                const bool has_sine_followup = !prefer_sine && num_formulas >= 25;
+                deep_fo_ms = has_sine_followup ? std::max<int64_t>(100, (avail * 7) / 10)
+                                               : std::max<int64_t>(100, (avail * 3) / 4);
+                deep_fo_ms = std::min(deep_fo_ms, avail);
+            }
+            if (orig_timeout_ms <= 0 || prefer_sine || deep_fo_ms >= quick_fo_ms + 80) {
+                res = run_slice("only", "off", false, deep_fo_ms);
+                if (res != LBool::UNKNOWN || solver_.is_cancelled()) return res;
+            }
+        }
+    }
+    if (!prefer_sine && num_formulas >= 25) {
+        int64_t avail = avail_before_core();
+        if (orig_timeout_ms <= 0 || avail > 60) {
+            const int64_t sine_fo_ms = (orig_timeout_ms > 0)
+                                           ? std::min<int64_t>(1000, avail)
+                                           : 1000;
+            res = run_slice("only", "off", true, sine_fo_ms);
+            if (res != LBool::UNKNOWN || solver_.is_cancelled()) return res;
+        }
     }
 
-    // Stage 5: Core HelixSolver CDCL(T) + E-matching / enumerative instantiation fallback.
+    // Stage 4: Deeper Finite Model Builder (only when remaining budget above `core_reserve_ms`
+    // meaningfully exceeds Stage 2's `quick_fmb_ms`, preventing wasted shorter-prefix repeats).
+    if (!unsat_only) {
+        int64_t avail = avail_before_core();
+        if (orig_timeout_ms <= 0 || avail >= quick_fmb_ms + 80) {
+            const int64_t deep_fmb_ms = (orig_timeout_ms > 0) ? avail : 2500;
+            res = run_slice("off", "only", false, deep_fmb_ms);
+            if (res != LBool::UNKNOWN || solver_.is_cancelled()) return res;
+        }
+    }
+
+    // Stage 5: Core HelixSolver CDCL(T) + E-matching / enumerative instantiation fallback
+    // (guaranteed to retain >= core_reserve_ms when orig_timeout_ms >= 300ms).
     if (orig_timeout_ms <= 0 || remaining_ms() > 10) {
         res = run_slice("off", "off", false, orig_timeout_ms > 0 ? remaining_ms() : 0);
         if (res != LBool::UNKNOWN) return res;
@@ -4191,11 +4355,16 @@ LBool TptpDriver::run_arith_quant_strategy(size_t num_formulas) {
 TptpSolveResult TptpDriver::solve_problem(const TptpProblem& problem) {
     TptpSolveResult result;
     const bool prev_tptp_proof_trace = solver_.tptp_proof_trace();
-    struct ProofTraceRestoreGuard {
+    const bool prev_tptp_allow_fo_sat = solver_.tptp_allow_fo_sat();
+    struct TptpFlagsRestoreGuard {
         HelixSolver& solver;
-        bool prev;
-        ~ProofTraceRestoreGuard() { solver.set_tptp_proof_trace(prev); }
-    } proof_trace_guard{solver_, prev_tptp_proof_trace};
+        bool prev_proof_trace;
+        bool prev_allow_fo_sat;
+        ~TptpFlagsRestoreGuard() {
+            solver.set_tptp_proof_trace(prev_proof_trace);
+            solver.set_tptp_allow_fo_sat(prev_allow_fo_sat);
+        }
+    } flags_guard{solver_, prev_tptp_proof_trace, prev_tptp_allow_fo_sat};
 
     try {
         if (problem.has_unsupported_thf) {
@@ -4254,6 +4423,16 @@ TptpSolveResult TptpDriver::solve_problem(const TptpProblem& problem) {
         const bool unsat_only_approx =
             poly_approximated || orig_unmodeled_subrole ||
             prof.has_unmodeled_subrole || translator.has_unmodeled_approx();
+
+        // Item A wiring: allow FoSolver complete-saturation SAT strictly on pure-FO,
+        // non-approximated TPTP problems when no model / assignment is requested.
+        const bool allow_fo_sat =
+            is_pure_fo && !unsat_only_approx &&
+            !cfg_.print_model &&
+            !options_.produce_models() &&
+            !options_.model_check_mode() &&
+            !options_.produce_assignments();
+        solver_.set_tptp_allow_fo_sat(allow_fo_sat);
 
         LBool res = LBool::UNKNOWN;
         if (is_pure_fo && prof.has_quant && !user_override) {

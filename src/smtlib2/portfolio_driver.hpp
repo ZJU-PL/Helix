@@ -58,6 +58,7 @@ struct PortfolioFeatures {
     bool has_bitvectors = false;
     bool has_arrays = false;
     bool has_fp = false;
+    bool has_patterns = false;
     bool large_input = false;
     bool produce_proofs = false;
     bool produce_unsat_cores = false;
@@ -99,16 +100,23 @@ public:
     // Returns CLI exit code (0 on success).
     int run_script(const std::string& content, const std::string& filename);
 
+    bool last_used_fast_probe() const noexcept { return last_used_fast_probe_; }
+    bool last_used_fork_pool() const noexcept { return last_used_fork_pool_; }
+
 private:
     static bool script_looks_incremental(std::string_view content);
+    static uint64_t resolve_total_timeout_ms_from(const OptionMap& opts);
     uint64_t resolve_total_timeout_ms() const;
     bool run_pool(const PortfolioStrategy& strategy,
-                  const std::function<void()>& continue_trailing);
+                  const std::function<void()>& continue_trailing,
+                  uint64_t remaining_budget_ms);
 
     HelixSolver& solver_;
     OptionMap& options_;
     std::ostream& out_;
     PortfolioConfig cfg_;
+    bool last_used_fast_probe_ = false;
+    bool last_used_fork_pool_ = false;
 };
 
 } // namespace helix

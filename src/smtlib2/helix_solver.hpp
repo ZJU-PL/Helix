@@ -227,6 +227,8 @@ public:
     }
     void set_tptp_proof_trace(bool enable) noexcept { tptp_proof_trace_ = enable; }
     bool tptp_proof_trace() const noexcept { return tptp_proof_trace_; }
+    void set_tptp_allow_fo_sat(bool enable) noexcept { tptp_allow_fo_sat_ = enable; }
+    bool tptp_allow_fo_sat() const noexcept { return tptp_allow_fo_sat_; }
     std::string last_side_engine_tstp_proof(std::string_view problem_name = "") const;
     void invalidate_model() noexcept { model_valid_ = false; }
     void attach_signal_flags(const volatile std::sig_atomic_t* cancel_flag,
@@ -387,6 +389,8 @@ private:
     bool fmb_model_active_ = false;
     enum class LastUnsatSideEngine : uint8_t { None = 0, Fo, Induct };
     bool tptp_proof_trace_ = false;
+    bool tptp_allow_fo_sat_ = false;
+    bool fo_sat_no_model_ = false;
     LastUnsatSideEngine last_unsat_side_engine_ = LastUnsatSideEngine::None;
     bool induct_unsat_core_active_ = false;
     bool fo_unsat_core_active_ = false;

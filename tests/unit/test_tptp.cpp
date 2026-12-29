@@ -1,5 +1,7 @@
 #include "test_helpers.hpp"
 
+#include "logic/smtlib_constants.hpp"
+#include "smtlib2/portfolio_driver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "tptp/tptp_driver.hpp"
 #include "tptp/tptp_parser.hpp"
@@ -555,14 +557,27 @@ void test_errors_and_user_overrides() {
     CHECK(!e3.result.ok);
     CHECK(e3.result.error.find("Sort mismatch") != std::string::npos);
 
-    // User `-o` override respected: fo-sup-mode=only on a SAT problem returns GaveUp (not FMB SAT)
+    // User `-o` override respected: fo-sup-mode=only on a genuinely non-saturating
+    // SAT problem (serial strict order, infinite models only) returns GaveUp (not FMB SAT).
+    const std::string non_sat_fo_prob = R"(
+        fof(a1, axiom, ! [X] : ? [Y] : r(X, Y)).
+        fof(a2, axiom, ! [X, Y, Z] : ((r(X, Y) & r(Y, Z)) => r(X, Z))).
+        fof(a3, axiom, ! [X] : ~r(X, X)).
+    )";
+    auto r_fo_only = run_tptp(non_sat_fo_prob, {{":fo-sup-mode", "only"}, {":timeout", "300"}}, true);
+    CHECK(r_fo_only.result.ok);
+    CHECK(r_fo_only.result.szs == SzsStatus::GaveUp);
+
+    // Also verify :produce-models=true keeps FO complete-saturation SAT disabled on saturating SAT problems.
     const std::string sat_prob = R"(
         fof(a1, axiom, ! [X] : ? [Y] : r(X, Y)).
         fof(a2, axiom, ! [X] : ~r(X, X)).
     )";
-    auto r_fo_only = run_tptp(sat_prob, {{":fo-sup-mode", "only"}, {":timeout", "300"}}, true);
-    CHECK(r_fo_only.result.ok);
-    CHECK(r_fo_only.result.szs == SzsStatus::GaveUp);
+    auto r_fo_model = run_tptp(sat_prob,
+                               {{":fo-sup-mode", "only"}, {":produce-models", "true"}, {":timeout", "300"}},
+                               true);
+    CHECK(r_fo_model.result.ok);
+    CHECK(r_fo_model.result.szs == SzsStatus::GaveUp);
 
     // User `-o` override respected: fmb-mode=only solves SAT problem directly
     auto r_fmb_only = run_tptp(sat_prob, {{":fmb-mode", "only"}, {":timeout", "500"}}, true);
@@ -1181,6 +1196,397 @@ void test_fuzz_audit_regressions() {
     ++g_passed;
 }
 
+void test_item_c_syn000_5_and_tf0_arith_soundness() {
+    // 1. Inline SYN000_5-style TF0 arithmetic problem with nested forall-exists axioms
+    //    and existential conjecture over $int/$rat/$real coercions (requires linear NNF negation for DER).
+    const std::string syn000_5_inline = R"(
+        tff(p_int_t, type, p_int : $int > $o).
+        tff(p_rat_t, type, p_rat : $rat > $o).
+        tff(p_real_t, type, p_real : $real > $o).
+        tff(vars_int, axiom, ! [X : $int] : ? [Y : $int] : (p_int(X) => p_int(Y))).
+        tff(vars_rat, axiom, ! [X : $rat] : ? [Y : $rat] : (p_rat(X) => p_rat(Y))).
+        tff(vars_real, axiom, ! [X : $real] : ? [Y : $real] : (p_real(X) => p_real(Y))).
+        tff(q_e_rat, axiom, p_rat($quotient_e(3/9, 3/9))).
+        tff(q_f_real, axiom, p_real($quotient_f(3.3, 3.3))).
+        tff(r_t_int, axiom, p_int($remainder_t(-7, 3))).
+        tff(fl_real, axiom, p_real($floor(3.3))).
+        tff(cl_rat, axiom, p_rat($ceiling(3/9))).
+        tff(tr_real, axiom, p_real($truncate(-3.3))).
+        tff(is_rat_r, axiom, ? [X : $real] : $is_rat(X)).
+        tff(mixed, conjecture,
+            ? [X : $int, Y : $rat, Z : $real] :
+              ( Y = $to_rat($sum(X, 2))
+              & ($less($to_int(Y), 3) | $greater($to_real(Y), 3.3)) )).
+    )";
+    auto r_inline = run_tptp(syn000_5_inline, {{":timeout", "1500"}});
+    CHECK(r_inline.result.ok && r_inline.result.szs == SzsStatus::Theorem);
+
+    // 2. Exact constant-folding soundness for $round (half-to-even), $floor, $ceiling, $truncate,
+    //    $to_int, $quotient_{e,f,t}, $remainder_{e,f,t} across $int/$rat/$real.
+    const std::string arith_folding = R"(
+        tff(goal, conjecture,
+            $floor(3.3) = 3.0 & $floor(-3.3) = -4.0
+          & $ceiling(3.3) = 4.0 & $ceiling(-3.3) = -3.0
+          & $truncate(3.3) = 3.0 & $truncate(-3.3) = -3.0
+          & $round(2.5) = 2.0 & $round(3.5) = 4.0
+          & $round(-2.5) = -2.0 & $round(-1.5) = -2.0 & $round(-3.5) = -4.0
+          & $round(2.3) = 2.0 & $round(2.7) = 3.0 & $round(-2.3) = -2.0 & $round(-2.7) = -3.0
+          & $to_int(3/9) = 0 & $to_int(-3/9) = -1 & $to_int(3.3) = 3
+          & $quotient_e(3/9, 3/9) = 1/1 & $remainder_e(3/9, 3/9) = 0/1
+          & $quotient_e(-7, 3) = -3 & $remainder_e(-7, 3) = 2
+          & $quotient_e(7, -3) = -2 & $remainder_e(7, -3) = 1
+          & $quotient_f(-7, -3) = 2 & $remainder_f(-7, -3) = -1
+          & $quotient_t(-7, 3) = -2 & $remainder_t(-7, 3) = -1).
+    )";
+    auto r_fold = run_tptp(arith_folding);
+    CHECK(r_fold.result.ok && r_fold.result.szs == SzsStatus::Theorem);
+
+    // 3. Linear $rat multiplication with compound constant factor works, while nonlinear $rat stays GaveUp,
+    //    and div-by-0 MUST remain uninterpreted (never folded!).
+    const std::string rat_lin_const = R"(
+        tff(x_t, type, x : $rat).
+        tff(a1, axiom, x = 6/1).
+        tff(g, conjecture, $product(x, $sum(1/2, 1/3)) = 5/1).
+    )";
+    CHECK(run_tptp(rat_lin_const).result.szs == SzsStatus::Theorem);
+    CHECK(run_tptp("tff(c, conjecture, ? [X : $rat] : $product(X, X) = 2/1).\n").result.szs == SzsStatus::GaveUp);
+    CHECK(run_tptp("tff(c, conjecture, $quotient_e(3, 0) = 0).\n").result.szs == SzsStatus::CounterSatisfiable);
+    CHECK(run_tptp("tff(c, conjecture, $quotient(3/9, 0/1) = 0/1).\n").result.szs == SzsStatus::CounterSatisfiable);
+    CHECK(run_tptp("tff(r_t, type, r : $real). tff(c, conjecture, $to_real($to_rat(r)) = r).\n").result.szs == SzsStatus::GaveUp);
+
+    // 4. Actual TPTP-v10.0.1 SYN000_5.p if present on machine.
+    const std::string syn000_5_path = "/Users/rainoftime/Downloads/TPTP-v10.0.1/Problems/SYN/SYN000_5.p";
+    if (std::filesystem::exists(syn000_5_path)) {
+        auto r_file = run_tptp_file(syn000_5_path, {{":timeout", "1500"}});
+        CHECK(r_file.result.ok);
+        CHECK(r_file.result.szs == SzsStatus::Theorem);
+    }
+
+    std::cout << "[PASS] test_item_c_syn000_5_and_tf0_arith_soundness\n";
+    ++g_passed;
+}
+
+void test_item_c_core_fallback_budget_reservation() {
+    // Self-contained FOF benchmark with non-saturating axioms + E-matching theorem.
+    const std::string fof_ematch = R"(
+        fof(a1, axiom, p(a)).
+        fof(a2, axiom, ! [X] : (p(X) => p(f(X)))).
+        fof(a3, axiom, ! [X] : (p(f(f(X))) => q(X))).
+        fof(g, conjecture, q(a)).
+    )";
+    auto r1 = run_tptp(fof_ematch, {{":timeout", "1000"}});
+    CHECK(r1.result.ok && r1.result.szs == SzsStatus::Theorem);
+
+    // Fast TPTP CDCL(T)-only benchmark (FO & FMB both fail; tests core fallback in both Release and ASan).
+    const std::string set155_path = "/Users/rainoftime/Downloads/TPTP-v10.0.1/Problems/SET/SET155+4.p";
+    if (std::filesystem::exists(set155_path)) {
+        auto r_set = run_tptp_file(set155_path, {{":timeout", "1500"}});
+        CHECK(r_set.result.ok);
+        CHECK(r_set.result.szs == SzsStatus::Theorem);
+    }
+
+    // Actual TPTP-v10.0.1 NUM443+4.p at strict -t 1500 (Release builds; -O0+ASan is ~12x slower).
+#if defined(NDEBUG)
+    bool is_sanitized = false;
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer)
+    is_sanitized = true;
+#endif
+#endif
+    const std::string num443_path = "/Users/rainoftime/Downloads/TPTP-v10.0.1/Problems/NUM/NUM443+4.p";
+    if (!is_sanitized && std::filesystem::exists(num443_path)) {
+        auto r_num = run_tptp_file(num443_path, {{":timeout", "1500"}});
+        CHECK(r_num.result.ok);
+        CHECK(r_num.result.szs == SzsStatus::Theorem);
+    }
+#endif
+
+    std::cout << "[PASS] test_item_c_core_fallback_budget_reservation\n";
+    ++g_passed;
+}
+
+void test_item_a_tptp_allow_fo_sat_gating() {
+    // 1. Default non-portfolio side-engine options remain OFF, and tptp_allow_fo_sat defaults false.
+    {
+        SilentLogger log;
+        OptionMap opts(log, false);
+        CHECK(opts.induct_mode() == SideEngineMode::OFF);
+        CHECK(opts.fmb_mode() == SideEngineMode::OFF);
+        CHECK(opts.fo_sup_mode() == SideEngineMode::OFF);
+        CHECK(!opts.fo_sine());
+
+        HelixSolver solver(opts);
+        CHECK(!solver.tptp_allow_fo_sat());
+        solver.set_tptp_allow_fo_sat(true);
+        CHECK(solver.tptp_allow_fo_sat());
+        solver.set_tptp_allow_fo_sat(false);
+        CHECK(!solver.tptp_allow_fo_sat());
+    }
+
+    // 2. TptpDriver RAII guard always restores tptp_allow_fo_sat() to false (normal and GaveUp paths).
+    {
+        SilentLogger log;
+        OptionMap opts(log, false);
+        HelixSolver solver(opts);
+        std::ostringstream out;
+        TptpDriver drv(solver, opts, out);
+        auto r1 = drv.solve_string("fof(a, axiom, ![X]: (p(X) => p(X))).\n");
+        CHECK(r1.ok && !solver.tptp_allow_fo_sat());
+
+        HelixSolver solver2(opts);
+        std::ostringstream out2;
+        TptpDriver drv2(solver2, opts, out2);
+        auto r2 = drv2.solve_string("thf(a, axiom, $true).\n");
+        CHECK(r2.ok && r2.szs == SzsStatus::GaveUp && !solver2.tptp_allow_fo_sat());
+    }
+
+    // 3. Disabled when print_model=true, :produce-models=true, or :model-check-mode=true.
+    {
+        const std::string sat_prob = R"(
+            fof(a1, axiom, ! [X] : ? [Y] : r(X, Y)).
+            fof(a2, axiom, ! [X] : ~r(X, X)).
+        )";
+        TptpDriverConfig cfg;
+        cfg.print_model = true;
+        cfg.respect_user_side_engines = true;
+        auto r_pm = run_tptp_cfg(sat_prob, cfg, {{":fo-sup-mode", "only"}, {":timeout", "300"}});
+        CHECK(r_pm.result.ok && r_pm.result.szs == SzsStatus::GaveUp);
+
+        auto r_mc = run_tptp(sat_prob,
+                             {{":fo-sup-mode", "only"}, {":model-check-mode", "true"}, {":timeout", "300"}},
+                             true);
+        CHECK(r_mc.result.ok && r_mc.result.szs == SzsStatus::GaveUp);
+    }
+
+    // 4. TF1 approximated problem NEVER returns Satisfiable even when non-model TPTP mode is used.
+    {
+        const std::string poly_sat = R"(
+            tff(a_t, type, a : $tType).
+            tff(p_t, type, p : !>[A: $tType]: (A > $o)).
+            tff(ax, axiom, ![A: $tType, X: A]: (p(A, X) | ~p(A, X))).
+        )";
+        auto r_poly = run_tptp(poly_sat, {{":timeout", "500"}});
+        CHECK(r_poly.result.ok && r_poly.result.szs == SzsStatus::GaveUp);
+    }
+
+    std::cout << "[PASS] test_item_a_tptp_allow_fo_sat_gating\n";
+    ++g_passed;
+}
+
+void test_item_1b_and_f_portfolio_ufdtlia_and_fast_probe() {
+    // 1. Item 1b: UFDTLIA large/VC strategy vs small inductive UFDT strategy differentiation.
+    {
+        PortfolioFeatures vc_ufdtlia;
+        vc_ufdtlia.has_quantifiers = true;
+        vc_ufdtlia.has_datatypes = true;
+        vc_ufdtlia.has_arithmetic = true;
+        vc_ufdtlia.has_integers = true;
+        vc_ufdtlia.has_patterns = true;
+        vc_ufdtlia.large_input = true;
+        vc_ufdtlia.total_timeout_ms = 2000;
+        PortfolioStrategy s_vc = PortfolioDriver::get_strategy(false, "UFDTLIA", vc_ufdtlia);
+        CHECK(s_vc.stages.size() == 4);
+        CHECK(s_vc.stages[0].label == "ufdtlia-default");
+        CHECK(s_vc.stages[0].timeout_fraction >= 0.35);
+        CHECK(s_vc.stages[1].label == "ufdtlia-fo-sine");
+        CHECK(s_vc.stages[1].timeout_fraction >= 0.25);
+        CHECK(s_vc.stages[2].label == "ufdtlia-fo-sup");
+        CHECK(s_vc.stages[3].label == "ufdtlia-induct");
+
+        // Pattern-annotated UFDTLIA (even if <25KB) also selects VC schedule.
+        PortfolioFeatures pat_ufdtlia = vc_ufdtlia;
+        pat_ufdtlia.large_input = false;
+        PortfolioStrategy s_pat = PortfolioDriver::get_strategy(false, "UFDTLIA", pat_ufdtlia);
+        CHECK(s_pat.stages.size() == 4);
+        CHECK(s_pat.stages[0].label == "ufdtlia-default");
+        CHECK(s_pat.stages[1].label == "ufdtlia-fo-sine");
+
+        // Long timeout (two-round) large/VC UFDTLIA schedule.
+        PortfolioFeatures long_vc = vc_ufdtlia;
+        long_vc.total_timeout_ms = 60000;
+        PortfolioStrategy s_long = PortfolioDriver::get_strategy(false, "UFDTLIA", long_vc);
+        CHECK(s_long.stages.size() >= 6);
+        CHECK(s_long.stages[0].label == "ufdtlia-default-fast");
+        CHECK(s_long.stages[1].label == "ufdtlia-fo-sine-fast");
+
+        // Large/VC pure UFDT separates from small inductive UFDT.
+        PortfolioFeatures vc_ufdt;
+        vc_ufdt.has_quantifiers = true;
+        vc_ufdt.has_datatypes = true;
+        vc_ufdt.has_patterns = true;
+        vc_ufdt.total_timeout_ms = 2000;
+        PortfolioStrategy s_ufdt_vc = PortfolioDriver::get_strategy(false, "UFDT", vc_ufdt);
+        CHECK(s_ufdt_vc.stages.size() == 4);
+        CHECK(s_ufdt_vc.stages[0].label == "ufdt-vc-default");
+        CHECK(s_ufdt_vc.stages[0].timeout_fraction >= 0.35);
+        CHECK(s_ufdt_vc.stages[1].label == "ufdt-vc-fo-sine");
+
+        // Small inductive UFDT / UFDTLIA keeps induction & FMB slices strong!
+        PortfolioFeatures small_dt;
+        small_dt.has_quantifiers = true;
+        small_dt.has_datatypes = true;
+        small_dt.has_arithmetic = true;
+        small_dt.has_integers = true;
+        small_dt.large_input = false;
+        small_dt.has_patterns = false;
+        small_dt.total_timeout_ms = 2000;
+        PortfolioStrategy s_small = PortfolioDriver::get_strategy(false, "UFDTLIA", small_dt);
+        CHECK(s_small.stages.size() == 4);
+        CHECK(s_small.stages[0].label == "ufdt-default");
+        CHECK(s_small.stages[1].label == "ufdt-fmb");
+        CHECK(s_small.stages[2].label == "ufdt-fo-sup");
+        CHECK(s_small.stages[3].label == "ufdt-induct");
+    }
+
+    // 2. Dry-run accurately detects :pattern annotations in UFDTLIA and does NOT run probe or fork.
+    {
+        SilentLogger log;
+        OptionMap opts(log, true);
+        opts.set_from_string(smtlib::PRINT_SUCCESS, "false");
+        opts.set_from_string(smtlib::TIMEOUT, "2000");
+        HelixSolver slv(opts);
+        opts.started();
+        std::ostringstream oss;
+        PortfolioConfig pcfg;
+        pcfg.dry_run = true;
+        pcfg.max_jobs = 4;
+        PortfolioDriver drv(slv, opts, oss, pcfg);
+        const std::string vc_smt = R"(
+            (set-logic UFDTLIA)
+            (declare-datatype Pair ((mk (fst Int) (snd Int))))
+            (declare-fun f (Pair) Int)
+            (assert (forall ((p Pair)) (! (= (f p) (+ (fst p) 1)) :pattern ((f p)))))
+            (assert (= (f (mk 3 4)) 4))
+            (check-sat)
+        )";
+        int rc = drv.run_script(vc_smt, "<vc_dry>");
+        CHECK(rc == 0);
+        CHECK(!drv.last_used_fast_probe());
+        CHECK(!drv.last_used_fork_pool());
+        CHECK(oss.str().find("pat=true") != std::string::npos);
+        CHECK(oss.str().find("ufdtlia-default") != std::string::npos);
+        CHECK(oss.str().find("ufdtlia-fo-sine") != std::string::npos);
+    }
+
+    // 3. Item F: Zero-fork fast probe hit on SAT with --check-models + (get-model).
+    {
+        struct CaptureErrorLogger : public LogProxy {
+            std::vector<std::string> errors;
+            CaptureErrorLogger() { set_loglevel(LOGLEVEL_ERROR); }
+            void log(int level, const std::string& msg) override {
+                if (level <= LOGLEVEL_ERROR) errors.push_back(msg);
+            }
+        };
+        CaptureErrorLogger log;
+        OptionMap opts(log, true);
+        opts.set_from_string(smtlib::PRINT_SUCCESS, "false");
+        opts.set_from_string(smtlib::TIMEOUT, "2000");
+        opts.set_from_string(smtlib::PRODUCE_MODELS, "true");
+        opts.set_from_string(smtlib::MODEL_CHECK_MODE, "true");
+        HelixSolver slv(opts);
+        opts.started();
+        std::ostringstream oss;
+        PortfolioConfig pcfg;
+        pcfg.max_jobs = 4;
+        PortfolioDriver drv(slv, opts, oss, pcfg);
+        const std::string fast_sat = R"(
+            (set-logic QF_SLIA)
+            (declare-fun x () String)
+            (assert (= (str.++ x "ab") "cdab"))
+            (check-sat)
+            (get-model)
+        )";
+        int rc = drv.run_script(fast_sat, "<fast_sat>");
+        CHECK(rc == 0);
+        CHECK(log.errors.empty());
+        CHECK(drv.last_used_fast_probe());
+        CHECK(!drv.last_used_fork_pool());
+        CHECK(oss.str().find("sat\n") == 0);
+        CHECK(oss.str().find("\"cd\"") != std::string::npos);
+    }
+
+    // 4. Item F: Zero-fork fast probe hit on UNSAT with :produce-unsat-cores + :unsat-core-check-mode.
+    {
+        struct CaptureErrorLogger : public LogProxy {
+            std::vector<std::string> errors;
+            CaptureErrorLogger() { set_loglevel(LOGLEVEL_ERROR); }
+            void log(int level, const std::string& msg) override {
+                if (level <= LOGLEVEL_ERROR) errors.push_back(msg);
+            }
+        };
+        CaptureErrorLogger log;
+        OptionMap opts(log, true);
+        opts.set_from_string(smtlib::PRINT_SUCCESS, "false");
+        opts.set_from_string(smtlib::TIMEOUT, "2000");
+        opts.set_from_string(smtlib::PRODUCE_UNSAT_CORES, "true");
+        opts.set_from_string(smtlib::UNSAT_CORE_CHECK_MODE, "true");
+        HelixSolver slv(opts);
+        opts.started();
+        std::ostringstream oss;
+        PortfolioConfig pcfg;
+        pcfg.max_jobs = 4;
+        PortfolioDriver drv(slv, opts, oss, pcfg);
+        const std::string fast_unsat = R"(
+            (set-logic UFDTLIA)
+            (declare-datatype Pair ((mk (fst Int) (snd Int))))
+            (declare-fun f (Pair) Int)
+            (assert (! (forall ((p Pair)) (! (= (f p) (+ (fst p) 1)) :pattern ((f p)))) :named ax_f))
+            (assert (! (= (f (mk 2 3)) 99) :named ax_bad))
+            (check-sat)
+            (get-unsat-core)
+        )";
+        int rc = drv.run_script(fast_unsat, "<fast_unsat>");
+        CHECK(rc == 0);
+        CHECK(log.errors.empty());
+        CHECK(drv.last_used_fast_probe());
+        CHECK(!drv.last_used_fork_pool());
+        CHECK(oss.str().find("unsat\n") == 0);
+        CHECK(oss.str().find("ax_f") != std::string::npos);
+        CHECK(oss.str().find("ax_bad") != std::string::npos);
+    }
+
+    // 5. Item F: Fallback to COW fork pool when probe returns unknown (ZERO pollution, ZERO dup output).
+    {
+        SilentLogger log;
+        OptionMap opts(log, true);
+        opts.set_from_string(smtlib::PRINT_SUCCESS, "false");
+        opts.set_from_string(smtlib::TIMEOUT, "2000");
+        opts.set_from_string(smtlib::PRODUCE_MODELS, "true");
+        opts.set_from_string(smtlib::MODEL_CHECK_MODE, "true");
+        HelixSolver slv(opts);
+        opts.started();
+        std::ostringstream oss;
+        PortfolioConfig pcfg;
+        pcfg.max_jobs = 4;
+        PortfolioDriver drv(slv, opts, oss, pcfg);
+        // Pure UF serial-irreflexive formula: default CDCL(T) returns unknown immediately,
+        // so probe aborts cleanly and COW fork pool's uf-fmb worker solves sat + get-model!
+        const std::string fmb_fallback = R"(
+            (set-logic UF)
+            (echo "pre_probe_marker")
+            (declare-sort U 0)
+            (declare-fun r (U U) Bool)
+            (assert (forall ((x U)) (exists ((y U)) (r x y))))
+            (assert (forall ((x U)) (not (r x x))))
+            (check-sat)
+            (get-model)
+        )";
+        int rc = drv.run_script(fmb_fallback, "<fmb_fallback>");
+        CHECK(rc == 0);
+        CHECK(!drv.last_used_fast_probe());
+        CHECK(drv.last_used_fork_pool());
+        const std::string out = oss.str();
+        size_t first_marker = out.find("pre_probe_marker");
+        CHECK(first_marker != std::string::npos);
+        CHECK(out.find("pre_probe_marker", first_marker + 1) == std::string::npos); // NEVER duplicated!
+        CHECK(out.find("sat\n") != std::string::npos);
+        CHECK(out.find("define-fun r") != std::string::npos);
+    }
+
+    std::cout << "[PASS] test_item_1b_and_f_portfolio_ufdtlia_and_fast_probe\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_tptp_tests() {
@@ -1200,6 +1606,10 @@ int run_tptp_tests() {
     test_szs_finite_model_output();
     test_szs_proof_output();
     test_fuzz_audit_regressions();
+    test_item_c_syn000_5_and_tf0_arith_soundness();
+    test_item_c_core_fallback_budget_reservation();
+    test_item_a_tptp_allow_fo_sat_gating();
+    test_item_1b_and_f_portfolio_ufdtlia_and_fast_probe();
     std::cout << "All " << g_passed << " TPTP unit tests passed.\n";
     return 0;
 }
