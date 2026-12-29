@@ -108,6 +108,75 @@ ReasonUnknown HelixSolver::unknown_reason_from_timeout() const noexcept {
     return timeout_.is_cancelled() ? ReasonUnknown::CANCELLED : ReasonUnknown::TIMEOUT;
 }
 
+namespace {
+
+template <typename T>
+concept HasUsedAssertionIndices = requires(const T& s) {
+    { std::span<const uint32_t>(s.used_assertion_indices()) };
+};
+
+template <typename SolverT>
+bool extract_side_engine_used_indices(const SolverT& s, std::vector<uint32_t>& out) {
+    if constexpr (HasUsedAssertionIndices<SolverT>) {
+        const auto& idx = s.used_assertion_indices();
+        out.assign(idx.begin(), idx.end());
+        return true;
+    } else {
+        (void)s;
+        out.clear();
+        return false;
+    }
+}
+
+} // namespace
+
+bool HelixSolver::fo_supports_unsat_cores() noexcept {
+    return HasUsedAssertionIndices<fo::FoSolver>;
+}
+
+bool HelixSolver::induct_supports_unsat_cores() noexcept {
+    return HasUsedAssertionIndices<induct::InductSolver>;
+}
+
+std::vector<std::string> HelixSolver::collect_unsat_core_names_from_indices(
+    std::span<const uint32_t> indices) const {
+    std::vector<uint32_t> valid;
+    valid.reserve(indices.size());
+    for (uint32_t idx : indices) {
+        if (idx < assertion_names_.size()) {
+            valid.push_back(idx);
+        }
+    }
+    std::sort(valid.begin(), valid.end());
+    valid.erase(std::unique(valid.begin(), valid.end()), valid.end());
+
+    std::vector<std::string> names;
+    std::unordered_set<std::string> seen;
+    bool saw_any_valid_index = false;
+    bool saw_unnamed_used = false;
+    for (uint32_t idx : valid) {
+        saw_any_valid_index = true;
+        const std::string& lbl = assertion_names_[idx];
+        if (lbl.empty()) {
+            saw_unnamed_used = true;
+        } else if (seen.insert(lbl).second) {
+            names.push_back(lbl);
+        }
+    }
+    // Conservative soundness fallback: if no valid assertion index was reported
+    // while named assertions exist, return all named assertions rather than an
+    // unsound empty core.
+    if (!saw_any_valid_index && !saw_unnamed_used && !named_assertions_.empty()) {
+        names.reserve(named_assertions_.size());
+        for (const auto& [lbl, _] : named_assertions_) {
+            if (!lbl.empty() && seen.insert(lbl).second) {
+                names.push_back(lbl);
+            }
+        }
+    }
+    return names;
+}
+
 LBool HelixSolver::record_check_sat_result(LBool r) {
     model_available_ = (last_result_ == LBool::SAT || last_result_ == LBool::UNKNOWN);
     if (r == LBool::SAT) stats_.inc(sid_.sat_results);
@@ -217,6 +286,7 @@ void HelixSolver::init_engine() {
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     attach_on_clause_to_engine();
@@ -756,8 +826,9 @@ void HelixSolver::define_fun_rec(FunctionSymbol* fn, std::span<TermVariable* con
         rec_fun_axioms_.push_back(ax);
     } else {
         chc_model_active_ = false;
-    fmb_model_active_ = false;
-    clear_sygus_inf_model();
+        fmb_model_active_ = false;
+        clear_side_engine_unsat_core();
+        clear_sygus_inf_model();
         model_valid_ = false;
         model_available_ = false;
         timeout_core_model_solver_.reset();
@@ -791,6 +862,7 @@ void HelixSolver::add_fp_rule(Term* rule, std::string_view name) {
     fp_rules_.push_back(FpRuleEntry{rule, std::string(name)});
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     model_valid_ = false;
     model_available_ = false;
@@ -832,6 +904,7 @@ LBool HelixSolver::fp_query(Term* query_term) {
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = true;
     reason_unknown_ = ReasonUnknown::NONE;
@@ -1023,6 +1096,7 @@ void HelixSolver::push(uint32_t levels) {
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     last_result_ = LBool::UNKNOWN;
@@ -1102,6 +1176,7 @@ void HelixSolver::pop(uint32_t levels) {
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     last_result_ = LBool::UNKNOWN;
@@ -1162,6 +1237,7 @@ LBool HelixSolver::assert_term(Term* term) {
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     last_result_ = LBool::UNKNOWN;
@@ -1242,6 +1318,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     opt_unsat_assump_active_ = false;
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     reason_unknown_ = ReasonUnknown::NONE;
@@ -1499,12 +1576,15 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     }
 
     // Black-box structural/integer induction (:induct-mode = off|try|only, default OFF).
-    // Strictly UNSAT-only and skipped when proofs/cores/interpolants/push-pop/assumptions are active.
+    // Strictly UNSAT-only and skipped when proofs/interpolants/push-pop/assumptions are active
+    // (or when :produce-unsat-cores is active without InductSolver::used_assertion_indices()).
     const SideEngineMode induct_mode = options_.induct_mode();
+    const bool induct_cores_ok = !options_.produce_unsat_cores() || induct_supports_unsat_cores();
     if (induct_mode != SideEngineMode::OFF &&
         stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
         (formula_has_quant || !rec_fun_defs_.empty()) &&
-        !options_.produce_proofs() && !options_.produce_unsat_cores() &&
+        induct_cores_ok &&
+        !options_.produce_proofs() &&
         !options_.produce_interpolants() && !options_.proof_check_mode() &&
         options_.effective_proof_mode() == ProofMode::NONE) {
         if (!induct_solver_) {
@@ -1514,11 +1594,20 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         if (ind_res == LBool::UNSAT) {
             last_result_ = LBool::UNSAT;
             reason_unknown_ = ReasonUnknown::NONE;
+            if (options_.produce_unsat_cores()) {
+                std::vector<uint32_t> used_idx;
+                if (extract_side_engine_used_indices(*induct_solver_, used_idx)) {
+                    side_engine_unsat_core_names_ =
+                        collect_unsat_core_names_from_indices(used_idx);
+                    induct_unsat_core_active_ = true;
+                }
+            }
             return LBool::UNSAT;
         }
         if (induct_mode == SideEngineMode::ONLY) {
+            last_result_ = LBool::UNKNOWN;
             reason_unknown_ = timeout_.is_termination_requested()
-                                  ? ReasonUnknown::TIMEOUT
+                                  ? unknown_reason_from_timeout()
                                   : ReasonUnknown::INCOMPLETE;
             return LBool::UNKNOWN;
         }
@@ -1526,11 +1615,15 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 
     // Standalone Finite Model Builder (:fmb-mode = off|try|only, default OFF).
     // Strictly SAT-only with exhaustive verification against all original assertions.
+    // Skipped when proofs/interpolants/push-pop/assumptions/user-propagator are active.
     const SideEngineMode fmb_mode = options_.fmb_mode();
     if (fmb_mode != SideEngineMode::OFF &&
         stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
         formula_has_quant && !has_user_propagator() &&
-        rec_fun_defs_.size() == rec_fun_axioms_.size()) {
+        rec_fun_defs_.size() == rec_fun_axioms_.size() &&
+        !options_.produce_proofs() &&
+        !options_.produce_interpolants() && !options_.proof_check_mode() &&
+        options_.effective_proof_mode() == ProofMode::NONE) {
         if (!fmb_solver_) {
             fmb_solver_ = std::make_unique<fmb::FmbSolver>();
         }
@@ -1548,20 +1641,24 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
             return LBool::SAT;
         }
         if (fmb_mode == SideEngineMode::ONLY) {
+            last_result_ = LBool::UNKNOWN;
             reason_unknown_ = timeout_.is_termination_requested()
-                                  ? ReasonUnknown::TIMEOUT
+                                  ? unknown_reason_from_timeout()
                                   : ReasonUnknown::INCOMPLETE;
             return LBool::UNKNOWN;
         }
     }
 
     // Standalone First-Order Superposition + AVATAR (:fo-sup-mode = off|try|only, default OFF).
-    // Strictly UNSAT-only and skipped when proofs/cores/interpolants/push-pop/assumptions are active.
+    // Strictly UNSAT-only and skipped when proofs/interpolants/push-pop/assumptions are active
+    // (or when :produce-unsat-cores is active without FoSolver::used_assertion_indices()).
     const SideEngineMode fo_mode = options_.fo_sup_mode();
+    const bool fo_cores_ok = !options_.produce_unsat_cores() || fo_supports_unsat_cores();
     if (fo_mode != SideEngineMode::OFF &&
         stack_level_ == 0 && (!has_assumptions || assumptions.empty()) &&
         formula_has_quant &&
-        !options_.produce_proofs() && !options_.produce_unsat_cores() &&
+        fo_cores_ok &&
+        !options_.produce_proofs() &&
         !options_.produce_interpolants() && !options_.proof_check_mode() &&
         options_.effective_proof_mode() == ProofMode::NONE) {
         if (!fo_solver_) {
@@ -1571,11 +1668,20 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         if (fo_res == LBool::UNSAT) {
             last_result_ = LBool::UNSAT;
             reason_unknown_ = ReasonUnknown::NONE;
+            if (options_.produce_unsat_cores()) {
+                std::vector<uint32_t> used_idx;
+                if (extract_side_engine_used_indices(*fo_solver_, used_idx)) {
+                    side_engine_unsat_core_names_ =
+                        collect_unsat_core_names_from_indices(used_idx);
+                    fo_unsat_core_active_ = true;
+                }
+            }
             return LBool::UNSAT;
         }
         if (fo_mode == SideEngineMode::ONLY) {
+            last_result_ = LBool::UNKNOWN;
             reason_unknown_ = timeout_.is_termination_requested()
-                                  ? ReasonUnknown::TIMEOUT
+                                  ? unknown_reason_from_timeout()
                                   : ReasonUnknown::INCOMPLETE;
             return LBool::UNKNOWN;
         }
@@ -2477,13 +2583,15 @@ std::vector<Term*> HelixSolver::get_unsat_core() {
         }
         return core;
     }
-    std::vector<std::string> names = bv_quant_unsat_core_active_
-        ? bv_quant_->unsat_core_names()
-        : (bv_unsat_core_active_
-               ? bv_theory_->unsat_core_names()
-               : (engine_->is_proof_generation_enabled()
-                      ? ProofEngine::collect_unsat_core_names(engine_->get_proof())
-                      : engine_->get_unsat_core_names()));
+    std::vector<std::string> names = (induct_unsat_core_active_ || fo_unsat_core_active_)
+        ? side_engine_unsat_core_names_
+        : (bv_quant_unsat_core_active_
+               ? bv_quant_->unsat_core_names()
+               : (bv_unsat_core_active_
+                      ? bv_theory_->unsat_core_names()
+                      : (engine_->is_proof_generation_enabled()
+                             ? ProofEngine::collect_unsat_core_names(engine_->get_proof())
+                             : engine_->get_unsat_core_names())));
     if (options_.core_minimize() && names.size() > 1) {
         std::vector<std::string> dedup;
         std::unordered_set<std::string> core_set;
@@ -2559,6 +2667,12 @@ std::vector<Term*> HelixSolver::get_unsat_core() {
         DefaultLogger silent;
         silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
         OptionMap opts(silent, false);
+        if (fo_unsat_core_active_) {
+            opts.set(smtlib::FO_SUP_MODE, std::string("try"));
+            opts.set(smtlib::FO_SINE, options_.fo_sine());
+        } else if (induct_unsat_core_active_) {
+            opts.set(smtlib::INDUCT_MODE, std::string("try"));
+        }
         HelixSolver checker(opts);
         clone_declarations_to(checker);
         for (Term* a : assertions_) {
@@ -3025,6 +3139,7 @@ TimeoutCoreResult HelixSolver::get_timeout_core(std::span<Term* const> assumptio
     opt_model_active_ = false;
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     last_assumptions_.assign(assumptions.begin(), assumptions.end());
@@ -3708,6 +3823,10 @@ void HelixSolver::reset() {
     chc_solver_.reset();
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    induct_solver_.reset();
+    fmb_solver_.reset();
+    fo_solver_.reset();
+    clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     sygus_solver_.reset();
@@ -3753,6 +3872,10 @@ void HelixSolver::reset_assertions() {
     chc_solver_.reset();
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    induct_solver_.reset();
+    fmb_solver_.reset();
+    fo_solver_.reset();
+    clear_side_engine_unsat_core();
     clear_sygus_inf_model();
     last_was_chc_query_ = false;
     if (sygus_solver_) sygus_solver_->reset();
@@ -3799,6 +3922,7 @@ void HelixSolver::assert_soft(Term* term, const Rational& weight, std::string_vi
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
+    clear_side_engine_unsat_core();
     model_available_ = false;
     timeout_core_model_solver_.reset();
     last_result_ = LBool::UNKNOWN;
@@ -3810,6 +3934,7 @@ unsigned HelixSolver::maximize(Term* term) {
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
+    clear_side_engine_unsat_core();
     model_available_ = false;
     timeout_core_model_solver_.reset();
     last_result_ = LBool::UNKNOWN;
@@ -3822,6 +3947,7 @@ unsigned HelixSolver::minimize(Term* term) {
     opt_model_active_ = false;
     opt_unsat_core_active_ = false;
     opt_unsat_assump_active_ = false;
+    clear_side_engine_unsat_core();
     model_available_ = false;
     timeout_core_model_solver_.reset();
     last_result_ = LBool::UNKNOWN;

@@ -119,6 +119,7 @@ public:
     LBool check_sat() override;
     LBool check_sat_assuming(std::span<Term* const> assumptions) override;
     std::vector<Term*> get_assertions() const override;
+    const std::vector<Term*>& asserted_terms() const noexcept { return assertions_; }
     Term* get_proof() override;
     std::string get_proof_string() override;
     const Clause* last_unsat_proof_clause() const noexcept;
@@ -215,10 +216,12 @@ public:
         return last_result_ == LBool::SAT && linar_ &&
                !bv_model_active_ && !dl_model_active_ && !ef_model_active_ && !qsat_model_active_ &&
                !nia_bv_model_active_ && !bv_quant_model_active_ &&
-               !mcsat_model_active_ && !sygus_inf_model_active_ &&
+               !mcsat_model_active_ && !sygus_inf_model_active_ && !fmb_model_active_ &&
                (!quant_ || !quant_->has_active_quantifiers()) &&
                !linar_->nl_has_constraints();
     }
+    static bool fo_supports_unsat_cores() noexcept;
+    static bool induct_supports_unsat_cores() noexcept;
     void invalidate_model() noexcept { model_valid_ = false; }
     void attach_signal_flags(const volatile std::sig_atomic_t* cancel_flag,
                              const volatile std::sig_atomic_t* timeout_flag) noexcept {
@@ -300,6 +303,13 @@ private:
     sygus::SygusSolver& ensure_sygus_solver();
     void invalidate_abduct_and_find_synth() noexcept;
     void clear_sygus_inf_model() noexcept;
+    void clear_side_engine_unsat_core() noexcept {
+        induct_unsat_core_active_ = false;
+        fo_unsat_core_active_ = false;
+        side_engine_unsat_core_names_.clear();
+    }
+    std::vector<std::string> collect_unsat_core_names_from_indices(
+        std::span<const uint32_t> indices) const;
     bool try_sygus_inference(std::span<Term* const> all_assertions, int64_t budget_ms);
     Term* eval_in_sygus_inf_model(Term* term);
     std::string format_sygus_inf_model() const;
@@ -368,6 +378,9 @@ private:
     bool opt_unsat_assump_active_ = false;
     bool chc_model_active_ = false;
     bool fmb_model_active_ = false;
+    bool induct_unsat_core_active_ = false;
+    bool fo_unsat_core_active_ = false;
+    std::vector<std::string> side_engine_unsat_core_names_;
     bool sygus_inf_model_active_ = false;
     struct SygusInfModelEntry {
         FunctionSymbol* fn = nullptr;

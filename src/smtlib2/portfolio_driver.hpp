@@ -48,6 +48,28 @@ struct PortfolioConfig {
     bool print_stats = false;
 };
 
+struct PortfolioFeatures {
+    bool has_strings = false;
+    bool has_quantifiers = false;
+    bool has_rec_funs = false;
+    bool has_datatypes = false;
+    bool has_integers = false;
+    bool has_arithmetic = false;
+    bool has_bitvectors = false;
+    bool has_arrays = false;
+    bool has_fp = false;
+    bool large_input = false;
+    bool produce_proofs = false;
+    bool produce_unsat_cores = false;
+    bool produce_models = false;
+    bool has_user_propagator = false;
+    bool has_objectives = false;
+    bool explicit_side_engine = false;
+    bool fo_supports_unsat_cores = false;
+    bool induct_supports_unsat_cores = false;
+    uint64_t total_timeout_ms = 1200000ULL;
+};
+
 // Built-in C++ portfolio driver (modeled after cvc5 2025 PortfolioDriver):
 //   - Parses the SMT-LIB 2 input ONCE into memory up to the first (check-sat).
 //   - Selects a logic-specific staged strategy (single-stage => zero fork overhead).
@@ -66,6 +88,12 @@ public:
     static PortfolioStrategy get_strategy(bool incremental,
                                           std::string_view logic,
                                           bool has_strings = false);
+
+    // Select strategy using inspected formula/option features (quantifiers, theories,
+    // input size, proof/core/model flags, timeout budget).
+    static PortfolioStrategy get_strategy(bool incremental,
+                                          std::string_view logic,
+                                          const PortfolioFeatures& features);
 
     // Parse and execute an SMT-LIB 2 script string under portfolio control.
     // Returns CLI exit code (0 on success).
