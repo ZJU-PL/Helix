@@ -16,11 +16,13 @@
 
 namespace helix {
 
+class CegqiEngine;
 class Clausifier;
 class SygusInstEngine;
 
 // Quantifier instantiation theory using E-matching over CClosure equivalence classes
-// with explicit :pattern support, automatic trigger synthesis, and bounded instantiation rounds.
+// with explicit :pattern support, compiled bytecode caching, term generation & matching-loop
+// throttling, two-phase conflict-first scheduling, UNSAT-only CEGQI, and MBQI.
 class QuantifierTheory : public ITheory {
 public:
     QuantifierTheory(DPLLEngine& engine, CClosure& cc, LinArSolve& linar, Clausifier& clausifier);
@@ -79,7 +81,7 @@ public:
     // ITheory interface
     Clause* start_check() override;
     Clause* set_literal(Literal) override { invalidate_mbqi(); return nullptr; }
-    void backtrack_literal(Literal) override { invalidate_mbqi(); }
+    void backtrack_literal(Literal) override { branch_flipped_ = true; invalidate_mbqi(); }
     Clause* checkpoint() override;
     Clause* final_check() override;
     Literal get_propagated_literal() override { return Literal(); }
@@ -89,6 +91,7 @@ public:
     void increased_decide_level(int level) override { last_decide_level_ = level; }
     void decreased_decide_level(int level) override {
         if (level < last_decide_level_) {
+            branch_flipped_ = true;
             if (rl_order_) {
                 double r = static_cast<double>(last_decide_level_ - level) * 15.0;
                 cnstr_learner_.add_reward(r);
@@ -108,7 +111,9 @@ public:
     bool is_verified() const noexcept { return mbqi_verified_ || is_sygus_inst_verified(); }
 
 private:
+    friend class CegqiEngine;
     friend class SygusInstEngine;
+
     // Quantified linear bound constraint: `c * var + rest <= 0` (or `< 0`).
     struct QuantBoundConstraint {
         TermVariable* var = nullptr;
@@ -129,29 +134,75 @@ private:
 
     struct QuantEntry {
         Literal guard_lit;
-        QuantifiedFormula* formula;
-        bool positive;
+        QuantifiedFormula* formula = nullptr;
+        bool positive = true;
         Term* guard_pf = nullptr; // proof of `formula` (pos) or `(not formula)` (neg) when guard_lit == true_lit_
         std::unordered_map<TermVariable*, Term*> der_subst; // accumulated DER substitutions over formula->variables()
-        Term* body; // normalized body (negated if !positive)
+        Term* body = nullptr; // normalized body (negated if !positive)
         std::vector<TermVariable*> vars;
         std::vector<std::vector<Term*>> patterns;
+        bool has_user_patterns = false;
+        bool has_looping_pattern = false;
+        std::vector<EMatchingProgram> compiled_patterns;
+        bool patterns_compiled = false;
         std::vector<QuantBoundConstraint> bound_constraints;
         std::vector<QuantEquality> quant_equalities;
-        const SourceAnnotation* source;
+        const SourceAnnotation* source = nullptr;
         uint32_t inst_count = 0;
         const Dawg<CCTerm*, uint8_t>::Node* emitted_dawg = nullptr;
         uint64_t dawg_epoch = UINT64_MAX;
         bool evaluated_once = false;
         bool unknown_dawg_pending = false;
+        bool has_branch_skipped = false;
+        // Per-quantifier generation & matching-loop guard
+        uint16_t gen_cap = 8;
+        uint16_t max_seen_gen = 0;
+        uint32_t non_conflict_streak = 0;
+        uint32_t loop_strikes = 0;
+        bool is_throttled = false;
+        bool hit_gen_cap = false;
     };
+
+    struct PendingUnknownMatch {
+        size_t qidx = 0;
+        uint16_t match_gen = 0;
+        uint16_t rank_in_q = 0;
+        uint8_t branch_cost = 1; // 0 = propagating/unit (no new Boolean splits), 1 = mild, 2 = heavy
+        bool has_user_patterns = false;
+        uint32_t q_inst_count = 0;
+        std::vector<CCTerm*> rep_tuple;
+        std::vector<uint32_t> matched_term_ids;
+        std::unordered_map<TermVariable*, Term*> subst;
+    };
+
+    struct OrigPatternCache {
+        std::unordered_map<Term*, std::vector<std::vector<Term*>>, TermPtrHash, TermPtrEq> exact;
+        struct NestedTemplate {
+            QuantifiedFormula* stripped_q = nullptr;
+            std::vector<std::vector<Term*>> patterns;
+        };
+        std::vector<NestedTemplate> nested;
+    };
+
+    std::vector<std::vector<Term*>> extract_user_patterns_from_source(QuantifiedFormula* q,
+                                                                      const SourceAnnotation* source);
+    void ensure_patterns_compiled(size_t qidx);
+    uint16_t get_term_gen(Term* t) const noexcept;
+    uint16_t compute_subst_gen(const std::unordered_map<TermVariable*, Term*>& subst) const noexcept;
+    void mark_inst_terms_gen(Term* inst, uint16_t gen);
+    bool emit_quant_inst(size_t qidx,
+                         const std::unordered_map<TermVariable*, Term*>& subst,
+                         uint16_t match_gen,
+                         bool is_conflict,
+                         const std::vector<CCTerm*>* rep_tuple = nullptr,
+                         const std::vector<uint32_t>* matched_term_ids = nullptr);
 
     void extract_bound_constraints(QuantEntry& qe);
     void extract_quant_equalities(QuantEntry& qe);
     void index_trigger_watchers(size_t qidx, bool register_in_net = true);
     void mark_func_dirty(FunctionSymbol* fn);
 
-    int eval_ground_status(Term* term);
+    int eval_ground_status(Term* term, int depth = 0);
     void synthesize_patterns(QuantEntry& qe);
     bool match_pattern(Term* pat, CCTerm* ground,
                        const std::unordered_set<TermVariable*>& qvars,
@@ -162,6 +213,12 @@ private:
                              std::unordered_map<TermVariable*, Term*>& subst,
                              std::vector<std::unordered_map<TermVariable*, Term*>>& results,
                              size_t max_results);
+    bool collect_and_emit_conflicts(size_t qidx,
+                                    std::vector<PendingUnknownMatch>& out_unknowns,
+                                    bool& out_had_satisfied,
+                                    bool allow_lazy_emit);
+    bool try_bound_and_eq_inst(size_t qidx, bool& out_had_satisfied);
+    bool try_ground_fallback(bool triggerless_only);
     bool instantiate_entry(size_t qidx);
     bool try_enum_inst();
     bool try_mbqi(bool& out_added_inst);
@@ -186,9 +243,17 @@ private:
     size_t last_fc_atoms_size_ = 0;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> inst_seen_;
     Dawg<CCTerm*, uint8_t> dawg_;
+    EMatchIndex ematch_index_;
+    std::unordered_map<Term*, OrigPatternCache, TermPtrHash, TermPtrEq> orig_pattern_cache_;
+    // Term generation tracking (scoped across push/pop)
+    std::unordered_map<Term*, uint16_t, TermPtrHash, TermPtrEq> term_gen_;
+    std::vector<std::pair<Term*, uint16_t>> term_gen_undo_;
+    std::vector<size_t> term_gen_marks_;
     uint32_t rounds_ = 0;
-    uint32_t max_rounds_ = 12;
-    uint32_t max_inst_per_quant_ = 128;
+    uint32_t conflict_rounds_ = 0;
+    uint32_t max_rounds_ = 96;
+    uint32_t max_inst_per_quant_ = 512;
+    bool branch_flipped_ = false;
     bool unknown_term_dawgs_ = true;
     bool propagate_unknown_terms_ = false;
     bool propagate_unknown_aux_ = false;
@@ -208,6 +273,7 @@ private:
     UintLearner cnstr_learner_;
     UintLearner term_learner_{0x13579bdfu};
     int32_t last_decide_level_ = 0;
+    std::unique_ptr<CegqiEngine> cegqi_;
     std::unique_ptr<SygusInstEngine> sygus_inst_;
 };
 

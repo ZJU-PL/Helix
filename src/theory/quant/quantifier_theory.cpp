@@ -1,6 +1,7 @@
 #include "theory/quant/quantifier_theory.hpp"
 #include "convert/clausifier.hpp"
 #include "theory/cclosure/cc_triggers.hpp"
+#include "theory/quant/cegqi.hpp"
 #include "theory/quant/sygus_inst.hpp"
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
@@ -22,6 +23,7 @@ QuantifierTheory::QuantifierTheory(DPLLEngine& engine, CClosure& cc,
       cc_(cc),
       linar_(linar),
       clausifier_(clausifier),
+      cegqi_(std::make_unique<CegqiEngine>(*this, engine, cc, linar, clausifier)),
       sygus_inst_(std::make_unique<SygusInstEngine>(*this, engine, cc, linar, clausifier)) {
     clausifier_.set_quantifier_theory(this);
     // Wire quantifier activation to CClosure's two-level lazy CCTriggerNetwork
@@ -273,14 +275,17 @@ Clause* QuantifierTheory::start_check() {
 Clause* QuantifierTheory::checkpoint() {
     if (is_sygus_inst_only()) return nullptr;
     if (inst_method_ != INST_EMATCHING_EAGER || quants_.empty()) return nullptr;
-    if (rounds_ >= max_rounds_) return nullptr;
+    if (rounds_ >= max_rounds_ || engine_.is_termination_requested()) return nullptr;
+    ematch_index_.sync(cc_);
     uint64_t cur_epoch = cc_.merge_epoch();
+    std::vector<PendingUnknownMatch> dummy_unk;
     for (size_t i = 0; i < quants_.size(); ++i) {
+        if (engine_.is_termination_requested() || engine_.has_conflict() || engine_.is_unsat()) break;
         if (quants_[i].evaluated_once && quants_[i].dawg_epoch == cur_epoch && !dirty_quants_.count(i)) continue;
-        dirty_quants_.erase(i);
-        quants_[i].evaluated_once = true;
-        if (instantiate_entry(i)) {
+        bool had_sat = false;
+        if (collect_and_emit_conflicts(i, dummy_unk, had_sat, false)) {
             ++rounds_;
+            invalidate_mbqi();
             break;
         }
     }
@@ -375,6 +380,484 @@ void QuantifierTheory::extract_bound_constraints(QuantEntry& qe) {
     }
 }
 
+std::vector<std::vector<Term*>> QuantifierTheory::extract_user_patterns_from_source(
+    QuantifiedFormula* q, const SourceAnnotation* source) {
+    if (!q || !source || !source->orig_formula()) return {};
+    Term* orig = source->orig_formula();
+
+    auto cache_it = orig_pattern_cache_.find(orig);
+    if (cache_it == orig_pattern_cache_.end()) {
+        OrigPatternCache cache;
+        const bool has_defs = th_.has_defined_funs();
+
+        auto norm_term = [&](Term* t, const std::unordered_map<TermVariable*, Term*>& env) -> Term* {
+            if (!t) return nullptr;
+            if (!env.empty()) t = substitute_term(th_, t, env);
+            if (has_defs) t = expand_definitions(th_, t);
+            t = formula_unlet(t);
+            t = strip_annotations(t);
+            return t;
+        };
+
+        auto collect_ann_pats = [&](Term* node,
+                                    const std::unordered_map<TermVariable*, Term*>& env,
+                                    std::vector<std::vector<Term*>>& out_pats) {
+            Term* cur = node;
+            while (cur && cur->is_annotated()) {
+                for (const Annotation& ann : cur->as_annot()->annotations()) {
+                    if (ann.key == ":pattern" &&
+                        std::holds_alternative<std::vector<Term*>>(ann.value)) {
+                        const auto& raw_mp = std::get<std::vector<Term*>>(ann.value);
+                        if (raw_mp.empty()) continue;
+                        std::vector<Term*> mp;
+                        mp.reserve(raw_mp.size());
+                        bool ok = true;
+                        for (Term* pt : raw_mp) {
+                            Term* npt = norm_term(pt, env);
+                            if (!npt) { ok = false; break; }
+                            mp.push_back(npt);
+                        }
+                        if (ok && !mp.empty()) out_pats.push_back(std::move(mp));
+                    }
+                }
+                cur = cur->as_annot()->subterm();
+            }
+        };
+
+        std::unordered_set<const Term*> vis_no_env;
+        std::function<void(Term*, std::unordered_map<TermVariable*, Term*>&, int)> walk =
+            [&](Term* t, std::unordered_map<TermVariable*, Term*>& env, int depth) {
+                if (!t || depth > 512) return;
+                if (env.empty() && !vis_no_env.insert(t).second) return;
+
+                if (t->is_annotated()) {
+                    Term* sub = t->as_annot()->subterm();
+                    // Handle annotations placed directly outside a QuantifiedFormula: (! (forall ...) :pattern ...)
+                    if (sub && sub->is_quantified()) {
+                        std::vector<std::vector<Term*>> outer_pats;
+                        collect_ann_pats(t, env, outer_pats);
+                        if (!outer_pats.empty()) {
+                            Term* sq = norm_term(sub, env);
+                            if (sq && sq->is_quantified()) {
+                                auto& dst = cache.exact[sq];
+                                for (const auto& mp : outer_pats) dst.push_back(mp);
+                                if (!sq->free_vars().empty()) {
+                                    cache.nested.push_back({sq->as_quant(), outer_pats});
+                                }
+                            }
+                        }
+                    }
+                    walk(sub, env, depth + 1);
+                    return;
+                }
+                if (t->is_let()) {
+                    auto* lt = t->as_let();
+                    for (Term* v : lt->values()) walk(v, env, depth + 1);
+                    std::vector<std::pair<TermVariable*, Term*>> saved;
+                    saved.reserve(lt->variables().size());
+                    for (size_t i = 0; i < lt->variables().size(); ++i) {
+                        TermVariable* lv = lt->variables()[i];
+                        Term* lval = env.empty() ? lt->values()[i] : substitute_term(th_, lt->values()[i], env);
+                        auto it = env.find(lv);
+                        saved.emplace_back(lv, it == env.end() ? nullptr : it->second);
+                        env[lv] = lval;
+                    }
+                    walk(lt->subterm(), env, depth + 1);
+                    for (const auto& [lv, old_v] : saved) {
+                        if (old_v) env[lv] = old_v;
+                        else env.erase(lv);
+                    }
+                    return;
+                }
+                if (t->is_quantified()) {
+                    auto* rq = t->as_quant();
+                    // Shadow bound vars in env
+                    std::vector<std::pair<TermVariable*, Term*>> saved;
+                    for (TermVariable* bv : rq->variables()) {
+                        if (auto it = env.find(bv); it != env.end()) {
+                            saved.emplace_back(bv, it->second);
+                            env.erase(it);
+                        }
+                    }
+                    std::vector<std::vector<Term*>> pats;
+                    Term* sf = rq->subformula();
+                    collect_ann_pats(sf, env, pats);
+                    // Also handle (forall (...) (let ((y ...)) (! body :pattern (...))))
+                    if (pats.empty() && sf && sf->is_let()) {
+                        auto* ilt = sf->as_let();
+                        std::unordered_map<TermVariable*, Term*> let_env = env;
+                        for (size_t i = 0; i < ilt->variables().size(); ++i) {
+                            Term* lval = env.empty() ? ilt->values()[i] : substitute_term(th_, ilt->values()[i], env);
+                            let_env[ilt->variables()[i]] = lval;
+                        }
+                        collect_ann_pats(ilt->subterm(), let_env, pats);
+                    }
+                    if (!pats.empty()) {
+                        Term* sq = norm_term(rq, env);
+                        if (sq && sq->is_quantified()) {
+                            auto& dst = cache.exact[sq];
+                            for (const auto& mp : pats) dst.push_back(mp);
+                            if (!sq->free_vars().empty()) {
+                                cache.nested.push_back({sq->as_quant(), pats});
+                            }
+                        }
+                    }
+                    walk(sf, env, depth + 1);
+                    for (const auto& [bv, old_v] : saved) env[bv] = old_v;
+                    return;
+                }
+                if (t->is_application()) {
+                    for (Term* p : t->as_app()->parameters()) walk(p, env, depth + 1);
+                } else if (t->is_match()) {
+                    walk(t->as_match()->data_term(), env, depth + 1);
+                    for (const auto& c : t->as_match()->cases()) walk(c.body, env, depth + 1);
+                }
+            };
+
+        std::unordered_map<TermVariable*, Term*> env;
+        walk(orig, env, 0);
+        cache_it = orig_pattern_cache_.emplace(orig, std::move(cache)).first;
+    }
+
+    const OrigPatternCache& cache = cache_it->second;
+    if (auto it = cache.exact.find(q); it != cache.exact.end()) {
+        return it->second;
+    }
+
+    // Check nested instantiated quantifier templates (outer quantifier substituted free vars).
+    if (!cache.nested.empty()) {
+        for (const auto& nt : cache.nested) {
+            QuantifiedFormula* tq = nt.stripped_q;
+            if (!tq || tq->quantifier() != q->quantifier() ||
+                tq->variables().size() != q->variables().size()) {
+                continue;
+            }
+            bool sorts_ok = true;
+            std::unordered_map<TermVariable*, TermVariable*> bvar_map;
+            for (size_t i = 0; i < tq->variables().size(); ++i) {
+                if (!tq->variables()[i]->sort()->equals_sort(q->variables()[i]->sort())) {
+                    sorts_ok = false;
+                    break;
+                }
+                bvar_map[tq->variables()[i]] = q->variables()[i];
+            }
+            if (!sorts_ok) continue;
+            std::unordered_set<TermVariable*> t_fvs(tq->free_vars().begin(), tq->free_vars().end());
+            std::unordered_map<TermVariable*, Term*> outer_subst;
+            std::function<bool(Term*, Term*)> match_struct = [&](Term* pat, Term* inst) -> bool {
+                if (pat == inst && pat->free_vars().empty()) return true;
+                if (pat->is_variable()) {
+                    TermVariable* pv = pat->as_var();
+                    if (auto bit = bvar_map.find(pv); bit != bvar_map.end()) {
+                        return inst == bit->second;
+                    }
+                    if (t_fvs.count(pv)) {
+                        if (!pv->sort()->equals_sort(inst->sort())) return false;
+                        auto oit = outer_subst.find(pv);
+                        if (oit == outer_subst.end()) {
+                            outer_subst[pv] = inst;
+                            return true;
+                        }
+                        return oit->second == inst;
+                    }
+                    return pat == inst;
+                }
+                if (pat->kind() != inst->kind()) return false;
+                if (pat->is_application()) {
+                    auto* pa = pat->as_app();
+                    auto* ia = inst->as_app();
+                    if (pa->function() != ia->function() || pa->num_params() != ia->num_params()) {
+                        return false;
+                    }
+                    for (size_t i = 0; i < pa->num_params(); ++i) {
+                        if (!match_struct(pa->param(i), ia->param(i))) return false;
+                    }
+                    return true;
+                }
+                if (pat->is_constant()) return pat == inst;
+                if (pat->is_quantified()) {
+                    auto* pq = pat->as_quant();
+                    auto* iq = inst->as_quant();
+                    if (pq->quantifier() != iq->quantifier() ||
+                        pq->variables().size() != iq->variables().size()) {
+                        return false;
+                    }
+                    std::vector<std::pair<TermVariable*, TermVariable*>> prev;
+                    for (size_t i = 0; i < pq->variables().size(); ++i) {
+                        if (!pq->variables()[i]->sort()->equals_sort(iq->variables()[i]->sort())) {
+                            return false;
+                        }
+                        auto it = bvar_map.find(pq->variables()[i]);
+                        prev.emplace_back(pq->variables()[i], it == bvar_map.end() ? nullptr : it->second);
+                        bvar_map[pq->variables()[i]] = iq->variables()[i];
+                    }
+                    bool ok = match_struct(pq->subformula(), iq->subformula());
+                    for (const auto& [k, oldv] : prev) {
+                        if (oldv) bvar_map[k] = oldv;
+                        else bvar_map.erase(k);
+                    }
+                    return ok;
+                }
+                return pat == inst;
+            };
+            if (match_struct(tq->subformula(), q->subformula())) {
+                // Combine outer_subst + bound-var renaming so patterns reference q->variables()
+                std::unordered_map<TermVariable*, Term*> full_sub = outer_subst;
+                for (const auto& [tv, qv] : bvar_map) full_sub[tv] = qv;
+                std::vector<std::vector<Term*>> inst_pats;
+                inst_pats.reserve(nt.patterns.size());
+                for (const auto& mp : nt.patterns) {
+                    std::vector<Term*> nmp;
+                    nmp.reserve(mp.size());
+                    for (Term* pt : mp) nmp.push_back(substitute_term(th_, pt, full_sub));
+                    inst_pats.push_back(std::move(nmp));
+                }
+                return inst_pats;
+            }
+        }
+    }
+    return {};
+}
+
+uint16_t QuantifierTheory::get_term_gen(Term* t) const noexcept {
+    if (!t) return 0;
+    while (t && t->is_annotated()) t = t->as_annot()->subterm();
+    if (!t || t->is_constant() || t->is_variable()) return 0;
+    uint16_t best = 0;
+    bool found = false;
+    if (auto it = term_gen_.find(t); it != term_gen_.end()) {
+        best = it->second;
+        found = true;
+    } else if (!cc_.get_cc_term(t) && t->is_application() && t->as_app()->num_params() > 0) {
+        // Freshly synthesized compound term (e.g. arithmetic-offset `a - c` not yet in CC):
+        // inherit the maximum generation of its non-constant immediate subterms.
+        uint16_t mg = 0;
+        for (Term* p : t->as_app()->parameters()) {
+            while (p && p->is_annotated()) p = p->as_annot()->subterm();
+            if (!p || p->is_constant() || p->is_variable()) continue;
+            if (auto pit = term_gen_.find(p); pit != term_gen_.end()) {
+                if (pit->second > mg) mg = pit->second;
+            } else if (p->is_application()) {
+                for (Term* pp : p->as_app()->parameters()) {
+                    if (auto ppit = term_gen_.find(pp); ppit != term_gen_.end() && ppit->second > mg) {
+                        mg = ppit->second;
+                    }
+                }
+            }
+        }
+        return mg;
+    } else {
+        // Existing CC/input term absent from term_gen_ is generation 0.
+        return 0;
+    }
+    if (CCTerm* ct = cc_.get_cc_term(t)) {
+        Term* rep_t = ct->rep()->flat_term();
+        if (rep_t && rep_t != t) {
+            auto rit = term_gen_.find(rep_t);
+            uint16_t rgen = (rit == term_gen_.end()) ? 0 : rit->second;
+            if (!found || rgen < best) best = rgen;
+        }
+    }
+    return best;
+}
+
+uint16_t QuantifierTheory::compute_subst_gen(
+    const std::unordered_map<TermVariable*, Term*>& subst) const noexcept {
+    uint16_t mg = 0;
+    for (const auto& [v, t] : subst) {
+        (void)v;
+        uint16_t g = get_term_gen(t);
+        if (g > mg) mg = g;
+    }
+    return mg;
+}
+
+void QuantifierTheory::mark_inst_terms_gen(Term* inst, uint16_t gen) {
+    if (!inst || gen == 0) return;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
+    std::vector<Term*> st{inst};
+    size_t nodes = 0;
+    while (!st.empty() && nodes < 256) {
+        Term* cur = st.back();
+        st.pop_back();
+        if (!cur || !vis.insert(cur).second) continue;
+        ++nodes;
+        if (cur->is_quantified() || cur->is_variable() || cur->is_constant()) continue;
+        if (cur->is_annotated()) { st.push_back(cur->as_annot()->subterm()); continue; }
+        if (!cur->is_application()) continue;
+        auto* app = cur->as_app();
+        FunctionSymbol* fn = app->function();
+        // Track generation for non-Boolean terms and uninterpreted/DT/array predicates
+        bool track = !cur->sort()->real_sort()->is_bool_sort() ||
+                     fn->is_uninterpreted() || fn->is_tester();
+        if (track && app->num_params() > 0 && cur->free_vars().empty()) {
+            // Only tag terms not already known in CClosure (existing CC terms retain earlier generation!)
+            auto it = term_gen_.find(cur);
+            if (it == term_gen_.end()) {
+                if (!cc_.get_cc_term(cur)) {
+                    term_gen_[cur] = gen;
+                    term_gen_undo_.emplace_back(cur, UINT16_MAX);
+                }
+            } else if (gen < it->second) {
+                term_gen_undo_.emplace_back(cur, it->second);
+                it->second = gen;
+            }
+        }
+        for (Term* p : app->parameters()) st.push_back(p);
+    }
+}
+
+void QuantifierTheory::ensure_patterns_compiled(size_t qidx) {
+    if (qidx >= quants_.size()) return;
+    QuantEntry& qe = quants_[qidx];
+    if (!qe.patterns_compiled) {
+        qe.compiled_patterns.clear();
+        qe.compiled_patterns.reserve(qe.patterns.size());
+        for (const auto& mp : qe.patterns) {
+            qe.compiled_patterns.push_back(EMatchingEngine::compile(cc_, qe.vars, mp, &ematch_index_));
+        }
+        qe.patterns_compiled = true;
+        return;
+    }
+    // Adaptive re-ordering ONLY for multi-op patterns whose leading FIND bucket grew >8x
+    // (and >64) since compilation, keeping 99%+ of patterns 100% cached while preventing
+    // stale join orders on growing CClosure tables!
+    for (size_t pi = 0; pi < qe.compiled_patterns.size() && pi < qe.patterns.size(); ++pi) {
+        const auto& prog = qe.compiled_patterns[pi];
+        if (!prog.valid || prog.num_branching_ops < 2 || !prog.first_find_fn) continue;
+        size_t cur_cnt = ematch_index_.count(prog.first_find_fn, prog.first_find_arity);
+        if (cur_cnt > 64 && cur_cnt > prog.compiled_first_find_count * 8u + 32u) {
+            qe.compiled_patterns[pi] = EMatchingEngine::compile(cc_, qe.vars, qe.patterns[pi], &ematch_index_);
+        }
+    }
+}
+
+bool QuantifierTheory::emit_quant_inst(size_t qidx,
+                                       const std::unordered_map<TermVariable*, Term*>& subst,
+                                       uint16_t match_gen,
+                                       bool is_conflict,
+                                       const std::vector<CCTerm*>* rep_tuple,
+                                       const std::vector<uint32_t>* matched_term_ids) {
+    if (qidx >= quants_.size()) return false;
+    if (!engine_.is_true(quants_[qidx].guard_lit)) return false;
+    if (quants_[qidx].inst_count >= max_inst_per_quant_) {
+        hit_incomplete_ = true;
+        return false;
+    }
+    for (const auto& [sv, st] : subst) {
+        (void)sv;
+        if (!st || term_contains_sygus_inst_skolem(st)) return false;
+    }
+
+    // Copy all QuantEntry fields BEFORE clausifier_.add_quant_inst() may reallocate quants_!
+    Term* const body = quants_[qidx].body;
+    const Literal guard_lit = quants_[qidx].guard_lit;
+    QuantifiedFormula* const orig_formula = quants_[qidx].formula;
+    const bool orig_positive = quants_[qidx].positive;
+    Term* const guard_pf = quants_[qidx].guard_pf;
+    const auto der_subst_copy = quants_[qidx].der_subst;
+    const auto vars_copy = quants_[qidx].vars;
+    const SourceAnnotation* const source = quants_[qidx].source;
+
+    Term* inst = substitute_term(th_, body, subst);
+    if (!inst_seen_.insert(inst).second) return false;
+
+    // Update DAWG if full representative tuple is available
+    if (rep_tuple && rep_tuple->size() == vars_copy.size()) {
+        bool full_reps = true;
+        for (CCTerm* r : *rep_tuple) {
+            if (!r) { full_reps = false; break; }
+        }
+        if (full_reps) {
+            uint8_t tag = is_conflict ? DAWG_CONFLICT : DAWG_EMITTED;
+            if (unknown_term_dawgs_ && !propagate_unknown_terms_ && !is_conflict) {
+                tag = DAWG_UNKNOWN_TERM;
+                quants_[qidx].unknown_dawg_pending = true;
+            }
+            quants_[qidx].emitted_dawg = dawg_.insert(quants_[qidx].emitted_dawg, *rep_tuple, tag);
+        }
+    }
+
+    if (!propagate_unknown_aux_ && inst->is_application() &&
+        inst->as_app()->function()->name().rfind("@AUX", 0) == 0) {
+        return false;
+    }
+
+    // Tag newly introduced ground terms with generation match_gen + 1 BEFORE clausification creates them!
+    uint16_t next_gen = static_cast<uint16_t>(std::min<uint32_t>(static_cast<uint32_t>(match_gen) + 1u, 1000u));
+    mark_inst_terms_gen(inst, next_gen);
+
+    // Update per-quantifier matching-loop detector
+    {
+        QuantEntry& qe = quants_[qidx];
+        ++qe.inst_count;
+        if (is_conflict) {
+            qe.non_conflict_streak = 0;
+            if (!qe.has_looping_pattern || qe.loop_strikes == 0) {
+                qe.is_throttled = false;
+            }
+        } else {
+            ++qe.non_conflict_streak;
+            if (match_gen > qe.max_seen_gen) {
+                qe.max_seen_gen = match_gen;
+            }
+            const uint16_t loop_gen_thr = qe.has_looping_pattern ? 2 : 3;
+            const uint32_t loop_streak_thr =
+                qe.has_looping_pattern ? 6u : (qe.has_user_patterns ? 16u : 12u);
+            if (qe.max_seen_gen >= loop_gen_thr && qe.non_conflict_streak >= loop_streak_thr && !qe.is_throttled) {
+                ++qe.loop_strikes;
+                const uint16_t cap = qe.has_looping_pattern ? 2 : (qe.has_user_patterns ? 4 : 3);
+                qe.gen_cap = std::min<uint16_t>(qe.gen_cap, cap);
+                qe.is_throttled = true;
+                hit_incomplete_ = true;
+            }
+        }
+    }
+
+    if (rl_order_ && matched_term_ids) {
+        double r = is_conflict ? 200.0 : 100.0;
+        for (uint32_t tid : *matched_term_ids) {
+            term_learner_.record_used(tid);
+            term_learner_.update_index_reward(tid, r);
+        }
+    }
+
+    // Build raw positive instantiation over orig_formula->variables() for native :forall- / :exists+ proofs.
+    Term* raw_pos_inst = nullptr;
+    if (der_subst_copy.empty()) {
+        raw_pos_inst = substitute_term(th_, orig_formula->subformula(), subst);
+    } else {
+        auto full = der_subst_copy;
+        for (auto& [k, v] : full) v = substitute_term(th_, v, subst);
+        for (const auto& [k, v] : subst) full[k] = v;
+        raw_pos_inst = substitute_term(th_, orig_formula->subformula(), full);
+    }
+    const size_t cc_terms_before = cc_.all_terms().size();
+    clausifier_.add_quant_inst(guard_lit, orig_formula, orig_positive, raw_pos_inst, source, guard_pf);
+    // Tag all newly clausified/normalized CC terms (e.g. `(+ (- 1) k)` from `(- k 1)`, lifted `@AUX` ITEs)
+    // with `next_gen` so arithmetic normalization cannot reset term generation back to 0!
+    for (size_t ti = cc_terms_before; ti < cc_.all_terms().size(); ++ti) {
+        Term* ft = cc_.all_terms()[ti]->flat_term();
+        if (!ft || ft->is_constant() || ft->is_variable() || ft->is_quantified()) continue;
+        if (ft->sort()->real_sort()->is_bool_sort()) continue;
+        if (ft->is_application()) {
+            auto* fapp = ft->as_app();
+            std::string_view fnm = fapp->function()->name();
+            bool is_aux_or_skolem = (fnm.rfind("@AUX", 0) == 0 || fnm.rfind("@skolem.", 0) == 0);
+            if (fapp->num_params() == 0 && !is_aux_or_skolem) continue;
+        }
+        auto it = term_gen_.find(ft);
+        if (it == term_gen_.end()) {
+            term_gen_[ft] = next_gen;
+            term_gen_undo_.emplace_back(ft, UINT16_MAX);
+        } else if (next_gen < it->second) {
+            term_gen_undo_.emplace_back(ft, it->second);
+            it->second = next_gen;
+        }
+    }
+    return true;
+}
+
 void QuantifierTheory::register_quantified(Literal guard_lit, QuantifiedFormula* q, bool positive,
                                            const std::vector<std::vector<Term*>>& user_patterns,
                                            const SourceAnnotation* source,
@@ -387,15 +870,48 @@ void QuantifierTheory::register_quantified(Literal guard_lit, QuantifiedFormula*
     qe.guard_pf = guard_pf;
     qe.body = positive ? q->subformula() : th_.mk_not(q->subformula());
     qe.vars.assign(q->variables().begin(), q->variables().end());
-    qe.patterns = user_patterns;
     qe.source = source;
 
-    // Register ground non-Bool subterms inside qe.body into CClosure so E-matching sees them
-    // (e.g., (f a) in quant002, (q b) in quant003)
+    // Recover explicit :pattern annotations from source->orig_formula() if Clausifier passed empty patterns
+    // (parser registers patterns keyed by body while Clausifier queries pattern_map_ by QuantifiedFormula*).
+    std::vector<std::vector<Term*>> raw_user_pats = user_patterns;
+    if (raw_user_pats.empty() && source && source->orig_formula()) {
+        raw_user_pats = extract_user_patterns_from_source(q, source);
+    }
+    if (!raw_user_pats.empty()) {
+        std::unordered_set<TermVariable*> qvars(qe.vars.begin(), qe.vars.end());
+        for (const auto& mp : raw_user_pats) {
+            if (mp.empty()) continue;
+            std::vector<Term*> clean_mp;
+            std::unordered_set<TermVariable*> covered;
+            bool ok = true;
+            for (Term* pt : mp) {
+                if (!pt) { ok = false; break; }
+                while (pt && pt->is_annotated()) pt = pt->as_annot()->subterm();
+                if (!pt) { ok = false; break; }
+                for (TermVariable* fv : pt->free_vars()) {
+                    if (qvars.count(fv)) covered.insert(fv);
+                }
+                clean_mp.push_back(pt);
+            }
+            if (ok && covered.size() == qvars.size()) {
+                qe.patterns.push_back(std::move(clean_mp));
+            }
+        }
+        if (!qe.patterns.empty()) {
+            qe.has_user_patterns = true;
+        }
+    }
+
+    // Register ground non-Bool subterms inside qe.body AND qe.patterns into CClosure so E-matching sees them
+    // (e.g., (f a) in quant002, (q b) in quant003, or `0` in :pattern ((f x 0))).
     {
         std::unordered_set<TermVariable*> qvars(qe.vars.begin(), qe.vars.end());
         std::unordered_set<Term*> visited;
         std::vector<Term*> st{qe.body};
+        for (const auto& mp : qe.patterns) {
+            for (Term* pt : mp) st.push_back(pt);
+        }
         while (!st.empty()) {
             Term* t = st.back();
             st.pop_back();
@@ -422,12 +938,35 @@ void QuantifierTheory::register_quantified(Literal guard_lit, QuantifiedFormula*
                 for (Term* p : t->as_app()->parameters()) st.push_back(p);
             }
         }
+        // Also ensure ground constant/ground arguments inside explicit :pattern triggers exist in CClosure!
+        for (const auto& mp : qe.patterns) {
+            std::vector<Term*> pst(mp.begin(), mp.end());
+            std::unordered_set<Term*> pvis;
+            while (!pst.empty()) {
+                Term* pt = pst.back();
+                pst.pop_back();
+                if (!pt || !pvis.insert(pt).second) continue;
+                while (pt && pt->is_annotated()) pt = pt->as_annot()->subterm();
+                if (!pt || pt->is_variable() || pt->is_quantified()) continue;
+                bool has_qv = false;
+                for (TermVariable* fv : pt->free_vars()) {
+                    if (qvars.count(fv)) { has_qv = true; break; }
+                }
+                if (!has_qv && !pt->sort()->is_bool_sort()) {
+                    clausifier_.create_cc_term(pt, source);
+                    continue;
+                }
+                if (pt->is_application()) {
+                    for (Term* p : pt->as_app()->parameters()) pst.push_back(p);
+                }
+            }
+        }
     }
 
     // Fixed-point Destructive Equality Reasoning (DER): repeatedly eliminate (not (= x t)) or
     // antecedent (= x t) one variable at a time so chains like x != y \/ y != z \/ z != t \/ P(x,y,z)
     // collapse completely to P(t,t,t) (quanttest002.smt2).
-    if (qe.patterns.empty()) {
+    if (!qe.has_user_patterns && qe.patterns.empty()) {
         std::unordered_set<TermVariable*> qvars(qe.vars.begin(), qe.vars.end());
         size_t max_der = qe.vars.size();
         for (size_t iter = 0; iter < max_der && !qvars.empty(); ++iter) {
@@ -504,6 +1043,7 @@ void QuantifierTheory::register_quantified(Literal guard_lit, QuantifiedFormula*
     if (qe.patterns.empty() && !is_sygus_inst_only()) {
         synthesize_patterns(qe);
     }
+    qe.gen_cap = qe.has_user_patterns ? 8 : (qe.has_looping_pattern ? 2 : 5);
     extract_bound_constraints(qe);
     extract_quant_equalities(qe);
     size_t qidx = quants_.size();
@@ -528,7 +1068,19 @@ void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
     auto is_trigger_head = [](FunctionSymbol* fn) -> bool {
         std::string_view nm = fn->name();
         return fn->is_uninterpreted() || nm == "select" || nm == "store" ||
-               fn->is_constructor() || fn->is_selector();
+               fn->is_constructor() || fn->is_selector() || fn->is_tester();
+    };
+    auto is_linear_offset_sub = [&](Term* s) -> bool {
+        if (!s || !s->is_application() || !s->sort()->real_sort()->is_numeric_sort()) return false;
+        std::string_view nm = s->as_app()->function()->name();
+        if (nm != smtlib::PLUS && nm != smtlib::MINUS) return false;
+        SMTAffineTerm aff = SMTAffineTerm::from_term(s);
+        if (aff.summands().size() != 1) return false;
+        const auto& se = *aff.summands().begin();
+        if (!se.key || !se.key->is_variable() || !qvars.count(se.key->as_var())) return false;
+        if (se.value != Rational::one() && se.value != Rational::mone()) return false;
+        if (se.key->sort()->real_sort()->is_int_sort() && !aff.constant().is_integral()) return false;
+        return true;
     };
     auto is_theory_op = [](FunctionSymbol* fn) -> bool {
         std::string_view nm = fn->name();
@@ -606,7 +1158,8 @@ void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
         size_t cov = 0;
         bool is_dt_op = false;
         bool loops = false;
-        bool has_theory_arg = false;
+        bool has_hard_theory_arg = false; // nonlinear / non-offset theory subterm
+        bool has_offset_arg = false;      // clean linear offset subterm x + c (compilable!)
         size_t ground_subterms = 0;
         size_t non_var_args = 0;
         size_t ast_size = 0;
@@ -626,7 +1179,7 @@ void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
         }
         auto* app = t->as_app();
         FunctionSymbol* hfn = app->function();
-        info.is_dt_op = hfn->is_constructor() || hfn->is_selector();
+        info.is_dt_op = hfn->is_constructor() || hfn->is_selector() || hfn->is_tester();
         for (Term* p : app->parameters()) {
             if (!(p->is_variable() && qvars.count(p->as_var()))) ++info.non_var_args;
         }
@@ -638,7 +1191,13 @@ void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
             }
             if (!cur->is_application()) return 1;
             auto* ca = cur->as_app();
-            if (cur != t && is_theory_op(ca->function())) info.has_theory_arg = true;
+            if (cur != t && is_theory_op(ca->function())) {
+                if (is_linear_offset_sub(cur)) {
+                    info.has_offset_arg = true;
+                } else {
+                    info.has_hard_theory_arg = true;
+                }
+            }
             size_t max_d = 0;
             for (Term* p : ca->parameters()) max_d = std::max(max_d, walk(p));
             return max_d + 1;
@@ -659,6 +1218,15 @@ void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
                         matched_any = true;
                         break;
                     }
+                    if (info.has_offset_arg && ok != tk) {
+                        for (TermVariable* fv : tk->free_vars()) {
+                            if (qvars.count(fv) && contains_var(ok, fv)) {
+                                matched_any = true;
+                                break;
+                            }
+                        }
+                        if (matched_any) break;
+                    }
                 }
                 if (matched_any) { info.loops = true; break; }
             }
@@ -678,7 +1246,8 @@ void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
     if (!singles.empty()) {
         std::sort(singles.begin(), singles.end(), [](const CandInfo& a, const CandInfo& b) {
             if (a.is_dt_op != b.is_dt_op) return a.is_dt_op < b.is_dt_op;
-            if (a.has_theory_arg != b.has_theory_arg) return a.has_theory_arg < b.has_theory_arg;
+            if (a.has_hard_theory_arg != b.has_hard_theory_arg) return a.has_hard_theory_arg < b.has_hard_theory_arg;
+            if (a.has_offset_arg != b.has_offset_arg) return a.has_offset_arg < b.has_offset_arg;
             if (a.loops != b.loops) return a.loops < b.loops;
             if (a.ground_subterms != b.ground_subterms) return a.ground_subterms < b.ground_subterms;
             if (a.non_var_args != b.non_var_args) return a.non_var_args < b.non_var_args;
@@ -689,13 +1258,10 @@ void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
         const CandInfo& best = singles.front();
         std::vector<CandInfo> selected;
         for (const auto& ci : singles) {
-            // --triggers-sel-rm-specific: prefer UF/array heads over datatype constructors/selectors,
-            // and drop looping / theory / overly-specific triggers when cleaner UF/array ones exist.
-            // Only suppress a looping trigger when a clean bare-variable non-looping alternative exists,
-            // preserving forward chaining for standalone inductive rules like `P(x) => P(s(x))`.
             if (!best.is_dt_op && ci.is_dt_op) continue;
-            if (!best.has_theory_arg && ci.has_theory_arg) continue;
-            if (!best.loops && !best.has_theory_arg && !best.is_dt_op &&
+            if (!best.has_hard_theory_arg && ci.has_hard_theory_arg) continue;
+            if (!best.has_offset_arg && !best.has_hard_theory_arg && ci.has_offset_arg) continue;
+            if (!best.loops && !best.has_hard_theory_arg && !best.has_offset_arg && !best.is_dt_op &&
                 best.non_var_args == 0 && ci.loops) continue;
             if (best.ground_subterms == 0 && ci.ground_subterms > 0) continue;
             bool wraps_selected = false;
@@ -709,8 +1275,10 @@ void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
             }
             if (wraps_selected) continue;
             selected.push_back(ci);
+            if (ci.loops) qe.has_looping_pattern = true;
             qe.patterns.push_back({ci.term});
-            if (selected.size() >= 4) break;
+            const size_t max_singles = (best.non_var_args == 0 && !best.loops && !best.is_dt_op) ? 8 : 4;
+            if (selected.size() >= max_singles) break;
         }
         return;
     }
@@ -718,7 +1286,8 @@ void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
     // 2. Multi-pattern fallback: build up to 2 ranked greedy covering multi-patterns.
     std::sort(scored.begin(), scored.end(), [](const CandInfo& a, const CandInfo& b) {
         if (a.is_dt_op != b.is_dt_op) return a.is_dt_op < b.is_dt_op;
-        if (a.has_theory_arg != b.has_theory_arg) return a.has_theory_arg < b.has_theory_arg;
+        if (a.has_hard_theory_arg != b.has_hard_theory_arg) return a.has_hard_theory_arg < b.has_hard_theory_arg;
+        if (a.has_offset_arg != b.has_offset_arg) return a.has_offset_arg < b.has_offset_arg;
         if (a.loops != b.loops) return a.loops < b.loops;
         if (a.ground_subterms != b.ground_subterms) return a.ground_subterms < b.ground_subterms;
         if (a.cov != b.cov) return a.cov > b.cov;
@@ -732,6 +1301,7 @@ void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
         std::vector<Term*> multi;
         std::unordered_set<TermVariable*> covered;
         Term* picked_first = nullptr;
+        bool multi_loops = false;
         for (const auto& ci : scored) {
             if (attempt == 1 && ci.term == skip_first) continue;
             bool adds = false;
@@ -740,6 +1310,7 @@ void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
             }
             if (adds) {
                 if (!picked_first) picked_first = ci.term;
+                if (ci.loops) multi_loops = true;
                 multi.push_back(ci.term);
             }
             if (covered.size() == qvars.size()) break;
@@ -749,7 +1320,10 @@ void QuantifierTheory::synthesize_patterns(QuantEntry& qe) {
             for (const auto& ep : qe.patterns) {
                 if (ep == multi) { dup = true; break; }
             }
-            if (!dup) qe.patterns.push_back(std::move(multi));
+            if (!dup) {
+                if (multi_loops) qe.has_looping_pattern = true;
+                qe.patterns.push_back(std::move(multi));
+            }
             if (attempt == 0) skip_first = picked_first;
             else break;
         } else {
@@ -836,9 +1410,11 @@ void QuantifierTheory::match_multi_pattern(const QuantEntry& qe, size_t pat_idx,
     }
 }
 
-bool QuantifierTheory::instantiate_entry(size_t qidx) {
-    // Re-index quants_[qidx] after every clausifier_.add_formula() because nested quantifiers
-    // may call register_quantified() and reallocate quants_!
+bool QuantifierTheory::collect_and_emit_conflicts(size_t qidx,
+                                                  std::vector<PendingUnknownMatch>& out_unknowns,
+                                                  bool& out_had_satisfied,
+                                                  bool allow_lazy_emit) {
+    out_had_satisfied = false;
     if (qidx >= quants_.size()) return false;
     if (!engine_.is_true(quants_[qidx].guard_lit)) return false;
     if (term_contains_sygus_inst_skolem(quants_[qidx].body)) return false;
@@ -846,59 +1422,163 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
         hit_incomplete_ = true;
         return false;
     }
-    const std::vector<TermVariable*> vars_copy = quants_[qidx].vars;
-    const std::vector<std::vector<Term*>> pats_copy = quants_[qidx].patterns;
-    Term* body = quants_[qidx].body;
-    Literal guard_lit = quants_[qidx].guard_lit;
-    QuantifiedFormula* const orig_formula = quants_[qidx].formula;
-    const bool orig_positive = quants_[qidx].positive;
-    Term* const guard_pf = quants_[qidx].guard_pf;
-    const auto der_subst_copy = quants_[qidx].der_subst;
-    const SourceAnnotation* source = quants_[qidx].source;
-    auto build_raw_pos_inst = [&](const std::unordered_map<TermVariable*, Term*>& subst) -> Term* {
-        if (der_subst_copy.empty()) return substitute_term(th_, orig_formula->subformula(), subst);
-        auto full = der_subst_copy;
-        for (auto& [k, v] : full) v = substitute_term(th_, v, subst);
-        for (const auto& [k, v] : subst) full[k] = v;
-        return substitute_term(th_, orig_formula->subformula(), full);
-    };
-    std::unordered_set<TermVariable*> qvars(vars_copy.begin(), vars_copy.end());
-    bool added_any = false;
 
-    // Conflict-driven E-matching with register bytecode VM + DAWG rep-tuple pruning:
-    //   1. Compile each (multi-)pattern into FIND / REVERSE / GET_ARG / COMPARE / YIELD bytecode.
-    //   2. Execute against CClosure, skipping rep tuples already marked emitted in DAWG for this CC epoch.
-    //   3. Score each candidate substitution with 3-valued CC/DPLL evaluation:
-    //        -1 (FALSE / conflict)  -> emitted FIRST
-    //         0 (UNKNOWN)           -> emitted next
-    //        +1 (TRUE / satisfied)  -> skipped on this branch (not permanently marked in inst_seen_)
+    ensure_patterns_compiled(qidx);
     uint64_t cur_epoch = cc_.merge_epoch();
     if (quants_[qidx].dawg_epoch != cur_epoch) {
         quants_[qidx].emitted_dawg = nullptr;
         quants_[qidx].dawg_epoch = cur_epoch;
     }
-    struct ScoredMatch {
-        int score; // -1 conflict, 0 unknown, +1 satisfied
+
+    const std::vector<TermVariable*> vars_copy = quants_[qidx].vars;
+    const std::vector<std::vector<Term*>> pats_copy = quants_[qidx].patterns;
+    Term* const body = quants_[qidx].body;
+    const bool has_user_pats = quants_[qidx].has_user_patterns;
+    const uint16_t gen_cap = quants_[qidx].gen_cap;
+    const uint32_t q_inst_before = quants_[qidx].inst_count;
+    std::unordered_set<TermVariable*> qvars(vars_copy.begin(), vars_copy.end());
+
+    struct LocalCand {
+        int score; // -1 conflict, 0 unknown
+        uint16_t match_gen;
+        uint8_t branch_cost;
         std::vector<CCTerm*> rep_tuple;
         std::vector<uint32_t> matched_term_ids;
         std::unordered_map<TermVariable*, Term*> subst;
     };
-    std::vector<ScoredMatch> scored;
+    std::vector<LocalCand> conflicts;
+    std::vector<LocalCand> unknowns;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> cand_inst_seen;
-    bool had_satisfied_match = false;
 
-    for (const auto& mp : pats_copy) {
-        EMatchingProgram prog = EMatchingEngine::compile(cc_, vars_copy, mp);
+    // Estimate whether emitting `inst` will unit-propagate (0) vs introduce Boolean splits (1..2).
+    std::function<uint8_t(Term*, int)> estimate_branch_cost = [&](Term* t, int depth) -> uint8_t {
+        if (!t || depth > 4) return 2;
+        while (t && t->is_annotated()) t = t->as_annot()->subterm();
+        if (!t || t->is_quantified()) return 2;
+        if (!t->is_application()) return 0;
+        auto* app = t->as_app();
+        std::string_view fn = app->function()->name();
+        const size_t np = app->num_params();
+        if (fn == smtlib::NOT && np == 1) {
+            Term* sub = app->param(0);
+            while (sub && sub->is_annotated()) sub = sub->as_annot()->subterm();
+            if (!sub || !sub->is_application()) return 0;
+            std::string_view sfn = sub->as_app()->function()->name();
+            if (sfn == smtlib::AND || sfn == smtlib::IMPLIES || sfn == smtlib::EQUALS) return 1;
+            return 0;
+        }
+        if (fn == smtlib::AND) {
+            // A conjunction containing ANY live unit conjunct immediately unit-propagates!
+            uint8_t mn = 2;
+            bool any_live = false;
+            for (Term* p : app->parameters()) {
+                int s = eval_ground_status(p);
+                if (s > 0) continue;
+                any_live = true;
+                mn = std::min(mn, estimate_branch_cost(p, depth + 1));
+                if (mn == 0) return 0;
+            }
+            return any_live ? mn : 0;
+        }
+        if (fn == smtlib::IMPLIES && np == 2) {
+            int s0 = eval_ground_status(app->param(0));
+            if (s0 > 0) return estimate_branch_cost(app->param(1), depth + 1); // antecedent ALREADY TRUE -> unit!
+            return 1;
+        }
+        if (fn == smtlib::OR) {
+            size_t live = 0;
+            Term* sole = nullptr;
+            for (Term* p : app->parameters()) {
+                int s = eval_ground_status(p);
+                if (s < 0) continue;
+                ++live;
+                sole = p;
+                if (live > 2) return 2;
+            }
+            if (live <= 1) return sole ? estimate_branch_cost(sole, depth + 1) : 0;
+            return 1;
+        }
+        if (fn == smtlib::EQUALS && np == 2) {
+            if (app->param(0)->sort()->real_sort()->is_bool_sort()) {
+                int s0 = eval_ground_status(app->param(0));
+                int s1 = eval_ground_status(app->param(1));
+                return (s0 != 0 || s1 != 0) ? 0 : 1; // Bool iff with one known side propagates immediately!
+            }
+            return 0; // non-Bool equality (= t1 t2) is pure unit CC merge!
+        }
+        if (fn == smtlib::ITE || fn == smtlib::XOR) return 1;
+        return 0; // atomic predicate / inequality / distinct
+    };
+
+    auto is_concrete_ground_value = [&](Term* root) -> bool {
+        if (!root) return false;
+        std::vector<Term*> st{root};
+        std::unordered_set<Term*> vis;
+        size_t steps = 0;
+        while (!st.empty()) {
+            if (++steps > 64) return false;
+            Term* t = st.back();
+            st.pop_back();
+            while (t && t->is_annotated()) t = t->as_annot()->subterm();
+            if (!t || !vis.insert(t).second) continue;
+            if (t->is_variable() || t->is_quantified()) return false;
+            if (t->is_constant() || t == th_.true_term() || t == th_.false_term()) continue;
+            if (CCTerm* ct = cc_.get_cc_term(t)) {
+                Term* better = nullptr;
+                for (CCTerm* m : ct->rep()->members) {
+                    Term* mf = m->flat_term();
+                    if (!mf) continue;
+                    if (mf->is_constant() || mf == th_.true_term() || mf == th_.false_term()) {
+                        better = mf;
+                        break;
+                    }
+                    if (!better && mf->is_application() && mf->as_app()->function()->is_constructor()) {
+                        better = mf;
+                    }
+                }
+                if (better) {
+                    if (better->is_constant() || better == th_.true_term() || better == th_.false_term()) {
+                        continue;
+                    }
+                    if (better != t && vis.insert(better).second) {
+                        for (Term* p : better->as_app()->parameters()) st.push_back(p);
+                        continue;
+                    }
+                }
+            }
+            if (!t->is_application()) return false;
+            auto* a = t->as_app();
+            FunctionSymbol* f = a->function();
+            if (f->is_constructor()) {
+                for (Term* p : a->parameters()) st.push_back(p);
+                continue;
+            }
+            std::string_view fn = f->name();
+            if ((fn == smtlib::PLUS || fn == smtlib::MINUS || fn == smtlib::MUL || fn == smtlib::DIVIDE) &&
+                t->sort()->real_sort()->is_numeric_sort()) {
+                for (Term* p : a->parameters()) st.push_back(p);
+                continue;
+            }
+            return false;
+        }
+        return true;
+    };
+
+    for (size_t pi = 0; pi < pats_copy.size(); ++pi) {
+        if (engine_.is_termination_requested()) break;
+        const auto& mp = pats_copy[pi];
         std::vector<EMatchResult> em_matches;
-        if (prog.valid) {
-            EMatchingEngine::execute(cc_, prog, &dawg_, quants_[qidx].emitted_dawg, 1, 64,
+        if (pi < quants_[qidx].compiled_patterns.size() && quants_[qidx].compiled_patterns[pi].valid) {
+            EMatchingEngine::execute(cc_, quants_[qidx].compiled_patterns[pi],
+                                     &dawg_, quants_[qidx].emitted_dawg, 1, 128,
                                      em_matches, rl_order_ ? &term_learner_ : nullptr,
-                                     [this]() { return engine_.is_termination_requested(); });
+                                     [this]() { return engine_.is_termination_requested(); },
+                                     &ematch_index_);
         } else {
             // Fallback recursive matcher for bare-variable or non-compiled triggers
             std::unordered_map<TermVariable*, Term*> subst;
             std::vector<std::unordered_map<TermVariable*, Term*>> raw_matches;
-            match_multi_pattern(quants_[qidx], 0, mp, qvars, subst, raw_matches, 32);
+            match_multi_pattern(quants_[qidx], 0, mp, qvars, subst, raw_matches, 64);
             for (auto& m : raw_matches) {
                 EMatchResult er;
                 er.subst = std::move(m);
@@ -911,6 +1591,7 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
             }
         }
         for (auto& er : em_matches) {
+            if (engine_.is_termination_requested()) break;
             bool uses_sygus_skolem = false;
             for (const auto& [sv, st] : er.subst) {
                 (void)sv;
@@ -922,83 +1603,173 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
             if (uses_sygus_skolem) continue;
             Term* inst = substitute_term(th_, body, er.subst);
             if (inst_seen_.count(inst) || !cand_inst_seen.insert(inst).second) continue;
+            uint16_t mgen = compute_subst_gen(er.subst);
+            // Also include the generation of matched source register terms so affine offset
+            // synthesis (e.g. `(- (- k 1) 1)` -> `(+ (- 2) k)`) cannot reset mgen back to 0!
+            for (Term* st : er.source_terms) {
+                uint16_t sg = get_term_gen(st);
+                if (sg > mgen) mgen = sg;
+            }
+
+            bool all_concrete_vals = !er.subst.empty();
+            bool has_dt_val = false;
+            for (const auto& [sv, st] : er.subst) {
+                (void)sv;
+                if (!is_concrete_ground_value(st)) {
+                    all_concrete_vals = false;
+                    break;
+                }
+                if (st && st->sort()->real_sort()->is_datatype_sort()) {
+                    has_dt_val = true;
+                }
+            }
+            uint16_t eff_gen_cap = gen_cap;
+            if (all_concrete_vals) {
+                if (has_dt_val) {
+                    // Ground DT constructor evaluation (e.g. size/sum on finite concrete Lists)
+                    // strictly shrinks by structural order; allow depth up to 8.
+                    eff_gen_cap = std::max<uint16_t>(gen_cap, static_cast<uint16_t>(8));
+                } else if (!quants_[qidx].is_throttled && quants_[qidx].inst_count < 16u) {
+                    // Bounded concrete numeral evaluation (e.g. f(3)=6, add2(3,4)=7) while
+                    // respecting loop throttling so upward-growing fib(0),fib(1)->fib(20) stops early.
+                    eff_gen_cap = std::max<uint16_t>(gen_cap, static_cast<uint16_t>(6));
+                }
+            }
+
             if (inst_method_ == INST_EMATCHING_LAZY) {
-                scored.push_back({0, std::move(er.rep_tuple), std::move(er.matched_term_ids), std::move(er.subst)});
+                if (mgen <= eff_gen_cap) {
+                    unknowns.push_back({0, mgen, 0, std::move(er.rep_tuple), std::move(er.matched_term_ids), std::move(er.subst)});
+                }
                 continue;
             }
             int sc = eval_ground_status(inst);
             if (sc > 0) {
-                had_satisfied_match = true;
+                out_had_satisfied = true;
                 if (rl_order_) {
                     for (uint32_t tid : er.matched_term_ids) {
                         term_learner_.update_index_reward(tid, 25.0);
                     }
                 }
-                continue; // already satisfied under current assignment
+                continue; // already satisfied under current trail assignment
             }
-            if (inst_method_ == INST_AUF_CONFLICT && sc == 0) {
-                // In AUF_CONFLICT mode, keep array/UF-trigger matches and still allow fallback if none conflict
+            if (sc < 0) {
+                // Even for branch-local conflicts, cap looping synthesized patterns so DPLL
+                // splits cannot drive an unbounded recursive cascade (e.g. rem_q/fib/ack).
+                if (quants_[qidx].has_looping_pattern && mgen > static_cast<uint16_t>(eff_gen_cap + 1)) {
+                    hit_incomplete_ = true;
+                    continue;
+                }
+                conflicts.push_back({-1, mgen, 0, std::move(er.rep_tuple), std::move(er.matched_term_ids), std::move(er.subst)});
+                continue;
+            }
+            // sc == 0 (unknown): subject to per-quantifier generation cap (matching-loop guard!)
+            if (mgen > eff_gen_cap) {
+                if (qidx < quants_.size()) quants_[qidx].hit_gen_cap = true;
+                hit_incomplete_ = true;
+                continue;
+            }
+            if (inst_method_ == INST_AUF_CONFLICT) {
                 bool has_auf = false;
                 for (Term* pt : mp) {
                     if (pt->is_application()) {
                         FunctionSymbol* pfn = pt->as_app()->function();
                         if (pfn->is_uninterpreted() || pfn->name() == smtlib::SELECT || pfn->name() == smtlib::STORE) {
-                            has_auf = true; break;
+                            has_auf = true;
+                            break;
                         }
                     }
                 }
                 if (!has_auf) continue;
             }
-            scored.push_back({sc, std::move(er.rep_tuple), std::move(er.matched_term_ids), std::move(er.subst)});
+            uint8_t bcost = estimate_branch_cost(inst, 0);
+            unknowns.push_back({0, mgen, bcost, std::move(er.rep_tuple), std::move(er.matched_term_ids), std::move(er.subst)});
         }
     }
 
-    // Prioritize falsified/conflict-inducing substitutions first (except in E_MATCHING_LAZY mode)!
-    if (inst_method_ != INST_EMATCHING_LAZY) {
-        std::stable_sort(scored.begin(), scored.end(), [](const ScoredMatch& a, const ScoredMatch& b) {
-            return a.score < b.score;
+    // Phase 1: Emit conflict-inducing matches immediately (lowest generation first),
+    // stopping as soon as DPLLEngine registers a conflict or UNSAT!
+    bool emitted_conflict = false;
+    if (!conflicts.empty()) {
+        std::stable_sort(conflicts.begin(), conflicts.end(), [](const LocalCand& a, const LocalCand& b) {
+            return a.match_gen < b.match_gen;
         });
-    }
-
-    for (const auto& sm : scored) {
-        if (quants_[qidx].inst_count >= max_inst_per_quant_) break;
-        Term* inst = substitute_term(th_, body, sm.subst);
-        if (!inst_seen_.insert(inst).second) continue;
-        bool full_reps = (sm.rep_tuple.size() == vars_copy.size());
-        for (CCTerm* r : sm.rep_tuple) if (!r) { full_reps = false; break; }
-        if (full_reps) {
-            uint8_t tag = (sm.score < 0) ? DAWG_CONFLICT : DAWG_EMITTED;
-            if (unknown_term_dawgs_ && !propagate_unknown_terms_ && sm.score == 0) {
-                // Keep 4th lattice value UNKNOWN_TERM and mark quantifier for re-evaluation
-                tag = DAWG_UNKNOWN_TERM;
-                quants_[qidx].unknown_dawg_pending = true;
+        size_t burst = 0;
+        for (const auto& c : conflicts) {
+            if (burst >= 16 || engine_.is_termination_requested() ||
+                engine_.is_unsat() || engine_.has_conflict()) {
+                break;
             }
-            quants_[qidx].emitted_dawg = dawg_.insert(quants_[qidx].emitted_dawg, sm.rep_tuple, tag);
-        }
-        if (!propagate_unknown_aux_ && inst->is_application() &&
-            inst->as_app()->function()->name().rfind("@AUX", 0) == 0) {
-            continue;
-        }
-        // Assert guard => inst via native :forall- / :exists+
-        Term* raw_pos_inst = build_raw_pos_inst(sm.subst);
-        ++quants_[qidx].inst_count;
-        added_any = true;
-        if (rl_order_) {
-            double r = (sm.score < 0) ? 200.0 : 100.0;
-            for (uint32_t tid : sm.matched_term_ids) {
-                term_learner_.record_used(tid);
-                term_learner_.update_index_reward(tid, r);
+            if (emit_quant_inst(qidx, c.subst, c.match_gen, /*is_conflict=*/true,
+                                &c.rep_tuple, &c.matched_term_ids)) {
+                emitted_conflict = true;
+                ++burst;
             }
         }
-        clausifier_.add_quant_inst(guard_lit, orig_formula, orig_positive, raw_pos_inst, source, guard_pf);
+        if (conflicts.size() > burst && qidx < quants_.size()) {
+            dirty_quants_.insert(qidx);
+        }
     }
 
-    // QuantEquality-guided instantiation (single-variable equality premises `(= v g)`):
-    // When a quantified clause contains `(not (= v g))` (i.e. `v = g => ...`) with ground `g`,
-    // instantiate `v` with ground representatives from `g`'s CC equivalence class.
-    if (vars_copy.size() == 1 && !quants_[qidx].quant_equalities.empty() &&
-        quants_[qidx].inst_count < max_inst_per_quant_) {
-        TermVariable* v = vars_copy[0];
+    // Stash lowest-generation, lowest-branching unknown matches for Phase 2
+    if (!unknowns.empty() && !emitted_conflict) {
+        std::stable_sort(unknowns.begin(), unknowns.end(), [](const LocalCand& a, const LocalCand& b) {
+            if (a.match_gen != b.match_gen) return a.match_gen < b.match_gen;
+            return a.branch_cost < b.branch_cost;
+        });
+        if (allow_lazy_emit && inst_method_ == INST_EMATCHING_LAZY) {
+            size_t burst = 0;
+            for (const auto& u : unknowns) {
+                if (burst >= 16 || engine_.is_termination_requested() ||
+                    engine_.is_unsat() || engine_.has_conflict()) {
+                    break;
+                }
+                if (emit_quant_inst(qidx, u.subst, u.match_gen, /*is_conflict=*/false,
+                                    &u.rep_tuple, &u.matched_term_ids)) {
+                    emitted_conflict = true;
+                    ++burst;
+                }
+            }
+            if (unknowns.size() > burst && qidx < quants_.size()) {
+                dirty_quants_.insert(qidx);
+            }
+        } else {
+            const size_t keep = std::min<size_t>(unknowns.size(), 16);
+            for (size_t k = 0; k < keep; ++k) {
+                out_unknowns.push_back(PendingUnknownMatch{
+                    qidx,
+                    unknowns[k].match_gen,
+                    static_cast<uint16_t>(k),
+                    unknowns[k].branch_cost,
+                    has_user_pats,
+                    q_inst_before,
+                    std::move(unknowns[k].rep_tuple),
+                    std::move(unknowns[k].matched_term_ids),
+                    std::move(unknowns[k].subst)});
+            }
+            if (unknowns.size() > keep && qidx < quants_.size()) {
+                dirty_quants_.insert(qidx);
+            }
+        }
+    }
+    if (out_had_satisfied && qidx < quants_.size()) {
+        quants_[qidx].has_branch_skipped = true;
+    }
+    return emitted_conflict;
+}
+
+bool QuantifierTheory::try_bound_and_eq_inst(size_t qidx, bool& out_had_satisfied) {
+    if (qidx >= quants_.size()) return false;
+    if (!engine_.is_true(quants_[qidx].guard_lit)) return false;
+    if (quants_[qidx].inst_count >= max_inst_per_quant_) return false;
+    if (quants_[qidx].vars.size() != 1) return false;
+    if (term_contains_sygus_inst_skolem(quants_[qidx].body)) return false;
+
+    TermVariable* v = quants_[qidx].vars[0];
+    Term* const body = quants_[qidx].body;
+    bool added_any = false;
+
+    // QuantEquality-guided instantiation (single-variable equality premises `(= v g)`).
+    if (!quants_[qidx].quant_equalities.empty() && quants_[qidx].inst_count < max_inst_per_quant_) {
         const auto qeqs_copy = quants_[qidx].quant_equalities;
         std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_qe_cands;
         for (const auto& qeq : qeqs_copy) {
@@ -1018,30 +1789,56 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
                 }
             }
             for (Term* ct : cands) {
-                if (quants_[qidx].inst_count >= max_inst_per_quant_) break;
+                if (qidx >= quants_.size() || quants_[qidx].inst_count >= max_inst_per_quant_) break;
+                if (engine_.has_conflict() || engine_.is_unsat()) break;
                 if (term_contains_sygus_inst_skolem(ct)) continue;
                 if (!seen_qe_cands.insert(ct).second) continue;
                 std::unordered_map<TermVariable*, Term*> subst{{v, ct}};
                 Term* inst = substitute_term(th_, body, subst);
-                if (!inst_seen_.insert(inst).second) continue;
-                Term* raw_pos_inst = build_raw_pos_inst(subst);
-                ++quants_[qidx].inst_count;
-                added_any = true;
-                clausifier_.add_quant_inst(guard_lit, orig_formula, orig_positive, raw_pos_inst, source, guard_pf);
+                if (inst_seen_.count(inst)) continue;
+                int sc = eval_ground_status(inst);
+                if (sc > 0) { out_had_satisfied = true; continue; }
+                if (emit_quant_inst(qidx, subst, get_term_gen(ct), sc < 0)) {
+                    added_any = true;
+                }
             }
         }
     }
 
-    // QuantBoundConstraint-guided arithmetic instantiation (single-variable linear bounds):
-    // When a quantified variable has linear bounds `x <= b` / `x >= b`, try exact boundary
-    // terms (`b`, and `b ± 1` for Int) plus active finite LinAr bounds matching the sort.
-    if (vars_copy.size() == 1 && !quants_[qidx].bound_constraints.empty() &&
-        quants_[qidx].inst_count < max_inst_per_quant_) {
-        TermVariable* v = vars_copy[0];
+    // QuantBoundConstraint-guided arithmetic instantiation (single-variable linear bounds).
+    if (!quants_[qidx].bound_constraints.empty() && qidx < quants_.size() &&
+        !quants_[qidx].is_throttled &&
+        !(quants_[qidx].has_looping_pattern && quants_[qidx].inst_count >= 4) &&
+        quants_[qidx].inst_count < max_inst_per_quant_ && !engine_.has_conflict() && !engine_.is_unsat()) {
+        const bool has_pats = !quants_[qidx].patterns.empty();
+        // Check if body contains a nested quantifier (e.g. strong-IH `forall j. 0<=j<=k => forall y. ...`).
+        bool has_nested_q = false;
+        {
+            std::vector<Term*> qst{body};
+            std::unordered_set<Term*> qvis;
+            while (!qst.empty() && qvis.size() < 64) {
+                Term* cur = qst.back(); qst.pop_back();
+                if (!cur || !qvis.insert(cur).second) continue;
+                if (cur->is_quantified()) { has_nested_q = true; break; }
+                if (cur->is_annotated()) qst.push_back(cur->as_annot()->subterm());
+                else if (cur->is_application()) {
+                    for (Term* p : cur->as_app()->parameters()) qst.push_back(p);
+                }
+            }
+        }
+        // For triggered or nested-quantifier entries, cap instantiations tightly and only use
+        // direct syntactic bound terms (never pull unrelated LinVar bounds into UF triggers!).
+        if (has_nested_q && quants_[qidx].inst_count >= 2) {
+            return added_any;
+        }
+        if (has_pats && quants_[qidx].inst_count >= 4) {
+            return added_any;
+        }
+        const size_t cand_cap = (has_pats || has_nested_q) ? 2 : 8;
         std::vector<Term*> b_cands;
         std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_bc;
         auto push_bc = [&](Term* cand) {
-            if (!cand || !cand->sort()->equals_sort(v->sort()) || b_cands.size() >= 8) return;
+            if (!cand || !cand->sort()->equals_sort(v->sort()) || b_cands.size() >= cand_cap) return;
             if (term_contains_sygus_inst_skolem(cand)) return;
             if (seen_bc.insert(cand).second) b_cands.push_back(cand);
         };
@@ -1049,59 +1846,89 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
         for (const auto& bc : bcs_copy) {
             if (bc.var != v || !bc.bound_term) continue;
             push_bc(bc.bound_term);
-            if (bc.is_int && bc.bound_term->is_constant() && bc.bound_term->as_const()->rational().is_integral()) {
+            if (!has_pats && !has_nested_q && bc.is_int && bc.bound_term->is_constant() &&
+                bc.bound_term->as_const()->rational().is_integral()) {
                 Rational bv = bc.bound_term->as_const()->rational();
                 Rational off = bc.is_lower ? Rational::one() : Rational::mone();
                 push_bc(th_.constant(bv.add(off), v->sort()));
             }
         }
-        for (LinVar* lv : linar_.vars()) {
-            if (b_cands.size() >= 8) break;
-            if (!lv || lv->is_slack || !lv->term || !lv->term->sort()->equals_sort(v->sort())) continue;
-            if (lv->lower.is_finite()) {
-                const Rational& lb = lv->lower.real();
-                if (!v->sort()->is_int_sort() || lb.is_integral()) push_bc(th_.constant(lb, v->sort()));
-            }
-            if (lv->upper.is_finite()) {
-                const Rational& ub = lv->upper.real();
-                if (!v->sort()->is_int_sort() || ub.is_integral()) push_bc(th_.constant(ub, v->sort()));
+        if (!has_pats && !has_nested_q) {
+            for (LinVar* lv : linar_.vars()) {
+                if (b_cands.size() >= cand_cap) break;
+                if (!lv || lv->is_slack || !lv->term || !lv->term->sort()->equals_sort(v->sort())) continue;
+                if (lv->lower.is_finite()) {
+                    const Rational& lb = lv->lower.real();
+                    if (!v->sort()->is_int_sort() || lb.is_integral()) push_bc(th_.constant(lb, v->sort()));
+                }
+                if (lv->upper.is_finite()) {
+                    const Rational& ub = lv->upper.real();
+                    if (!v->sort()->is_int_sort() || ub.is_integral()) push_bc(th_.constant(ub, v->sort()));
+                }
             }
         }
         for (Term* cand : b_cands) {
-            if (quants_[qidx].inst_count >= max_inst_per_quant_) break;
+            if (qidx >= quants_.size() || quants_[qidx].inst_count >= max_inst_per_quant_) break;
+            if (engine_.has_conflict() || engine_.is_unsat()) break;
+            uint16_t cgen = get_term_gen(cand);
+            if (cgen > quants_[qidx].gen_cap) continue;
             std::unordered_map<TermVariable*, Term*> subst{{v, cand}};
             Term* inst = substitute_term(th_, body, subst);
             if (inst_seen_.count(inst)) continue;
             int sc = eval_ground_status(inst);
-            if (sc > 0) { had_satisfied_match = true; continue; }
-            if (!inst_seen_.insert(inst).second) continue;
-            Term* raw_pos_inst = build_raw_pos_inst(subst);
-            ++quants_[qidx].inst_count;
-            added_any = true;
-            clausifier_.add_quant_inst(guard_lit, orig_formula, orig_positive, raw_pos_inst, source, guard_pf);
+            if (sc > 0) { out_had_satisfied = true; continue; }
+            if (emit_quant_inst(qidx, subst, cgen, sc < 0)) {
+                added_any = true;
+            }
         }
     }
+    return added_any;
+}
 
-    // Fallback: if no pattern matches produced instances yet, instantiate with up to 4 distinct
-    // ground representatives of matching sort (handles nested quantifiers like aux_forall.smt2!).
-    if (!added_any && !had_satisfied_match && quants_[qidx].inst_count < 8 && !vars_copy.empty()) {
+bool QuantifierTheory::try_ground_fallback(bool triggerless_only) {
+    bool added_any = false;
+    size_t total_emitted = 0;
+    const size_t total_cap = triggerless_only ? 32 : 16;
+    const size_t n = quants_.size();
+
+    for (size_t qidx = 0; qidx < n && total_emitted < total_cap; ++qidx) {
+        if (engine_.is_termination_requested() || engine_.has_conflict() || engine_.is_unsat()) break;
+        if (!engine_.is_true(quants_[qidx].guard_lit)) continue;
+        if (quants_[qidx].vars.empty() || term_contains_sygus_inst_skolem(quants_[qidx].body)) continue;
+        if (quants_[qidx].has_user_patterns) continue; // NEVER spam explicit :pattern quantifiers with random ground reps!
+        if (quants_[qidx].is_throttled || quants_[qidx].has_looping_pattern) continue;
+        if (triggerless_only && !quants_[qidx].patterns.empty()) continue;
+        if (is_sygus_inst_active() && quants_[qidx].vars.size() > 8) continue;
+        const uint32_t per_q_cap = triggerless_only ? 8 : 4;
+        if (quants_[qidx].inst_count >= per_q_cap) continue;
+
+        const auto vars_copy = quants_[qidx].vars;
+        const size_t max_cands_per_var = (vars_copy.size() > 4) ? 2 : 4;
+        const SourceAnnotation* const source = quants_[qidx].source;
         std::vector<std::vector<Term*>> cands(vars_copy.size());
         bool ok = true;
         for (size_t vi = 0; vi < vars_copy.size(); ++vi) {
             TermVariable* v = vars_copy[vi];
+            Sort* vs = v->sort()->real_sort();
+            if (vs->is_bool_sort()) {
+                cands[vi].push_back(th_.false_term());
+                cands[vi].push_back(th_.true_term());
+                continue;
+            }
             std::unordered_set<CCTerm*> seen_reps;
             for (CCTerm* t : cc_.all_terms()) {
                 if (!t->sort()->equals_sort(v->sort()) || t->flat_term()->is_quantified()) continue;
                 if (term_contains_sygus_inst_skolem(t->flat_term())) continue;
-                if (t->flat_term()->is_application() &&
-                    t->flat_term()->as_app()->function()->name().rfind("@", 0) == 0) continue;
+                if (t->flat_term()->is_application()) {
+                    std::string_view fnm = t->flat_term()->as_app()->function()->name();
+                    if (fnm.rfind("@", 0) == 0 && fnm.rfind("@skolem.", 0) != 0) continue;
+                }
                 if (seen_reps.insert(t->rep()).second) {
                     cands[vi].push_back(t->flat_term());
-                    if (cands[vi].size() >= 4) break;
+                    if (cands[vi].size() >= max_cands_per_var) break;
                 }
             }
             if (cands[vi].empty()) {
-                // Allow internal terms if no user ground terms exist
                 for (CCTerm* t : cc_.all_terms()) {
                     if (t->sort()->equals_sort(v->sort()) && !t->flat_term()->is_quantified() &&
                         !term_contains_sygus_inst_skolem(t->flat_term()) &&
@@ -1113,11 +1940,11 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
             }
             if (cands[vi].empty()) {
                 Term* pick = nullptr;
-                if (v->sort()->is_int_sort()) pick = th_.numeral(0, v->sort());
-                else if (v->sort()->is_real_sort()) pick = th_.constant(Rational::zero(), v->sort());
-                else if (v->sort()->is_bool_sort()) pick = th_.false_term();
-                else if (!v->sort()->is_array_sort() && !v->sort()->is_numeric_sort()) {
-                    // Every SMT-LIB 2 sort is non-empty: reuse a single fresh witness constant per sort (quanttest005).
+                if (vs->is_int_sort()) pick = th_.numeral(0, v->sort());
+                else if (vs->is_real_sort()) pick = th_.constant(Rational::zero(), v->sort());
+                else if (vs->is_bitvec_sort() && vs->bitvec_width() > 0 && vs->bitvec_width() <= 256) {
+                    pick = th_.bitvec_const(BigInt::zero(), vs->bitvec_width());
+                } else if (!vs->is_array_sort() && !vs->is_numeric_sort()) {
                     std::string wname = "@qwitness_" + v->sort()->to_string();
                     FunctionSymbol* wfn = th_.get_or_create_instantiated_fun(
                         wname, {}, {}, v->sort(),
@@ -1129,51 +1956,79 @@ bool QuantifierTheory::instantiate_entry(size_t qidx) {
                 cands[vi].push_back(pick);
             }
         }
-        if (ok) {
-            std::vector<size_t> idx(vars_copy.size(), 0);
-            size_t emitted = 0;
-            while (emitted < 8 && quants_[qidx].inst_count < max_inst_per_quant_) {
-                std::unordered_map<TermVariable*, Term*> subst;
-                for (size_t vi = 0; vi < vars_copy.size(); ++vi) {
-                    subst[vars_copy[vi]] = cands[vi][idx[vi]];
-                }
-                Term* inst = substitute_term(th_, body, subst);
-                if (inst_seen_.insert(inst).second) {
-                    Term* raw_pos_inst = build_raw_pos_inst(subst);
-                    ++quants_[qidx].inst_count;
+        if (!ok) continue;
+
+        std::vector<size_t> idx(vars_copy.size(), 0);
+        size_t emitted = 0;
+        size_t tries = 0;
+        constexpr size_t kMaxTriesPerQuant = 32;
+        while (tries < kMaxTriesPerQuant && emitted < per_q_cap && total_emitted < total_cap &&
+               qidx < quants_.size() && quants_[qidx].inst_count < max_inst_per_quant_) {
+            if (engine_.has_conflict() || engine_.is_unsat() || engine_.is_termination_requested()) break;
+            ++tries;
+            std::unordered_map<TermVariable*, Term*> subst;
+            for (size_t vi = 0; vi < vars_copy.size(); ++vi) {
+                subst[vars_copy[vi]] = cands[vi][idx[vi]];
+            }
+            Term* inst = substitute_term(th_, quants_[qidx].body, subst);
+            if (!inst_seen_.count(inst) && eval_ground_status(inst) <= 0) {
+                if (emit_quant_inst(qidx, subst, compute_subst_gen(subst), false)) {
                     added_any = true;
                     ++emitted;
-                    clausifier_.add_quant_inst(guard_lit, orig_formula, orig_positive, raw_pos_inst, source, guard_pf);
+                    ++total_emitted;
                 }
-                // Advance cartesian odometer
-                size_t k = vars_copy.size();
-                while (k > 0) {
-                    --k;
-                    if (++idx[k] < cands[k].size()) break;
-                    idx[k] = 0;
-                    if (k == 0) emitted = 999; // exhausted all combinations
-                }
+            }
+            size_t k = vars_copy.size();
+            while (k > 0) {
+                --k;
+                if (++idx[k] < cands[k].size()) break;
+                idx[k] = 0;
+                if (k == 0) emitted = 999;
             }
         }
     }
     return added_any;
 }
 
-int QuantifierTheory::eval_ground_status(Term* term) {
+bool QuantifierTheory::instantiate_entry(size_t qidx) {
+    ematch_index_.sync(cc_);
+    std::vector<PendingUnknownMatch> unknowns;
+    bool had_sat = false;
+    bool added = collect_and_emit_conflicts(qidx, unknowns, had_sat, true);
+    if (!added) {
+        size_t emitted = 0;
+        for (const auto& u : unknowns) {
+            if (emitted >= 16 || engine_.has_conflict() || engine_.is_unsat()) break;
+            if (emit_quant_inst(u.qidx, u.subst, u.match_gen, false, &u.rep_tuple, &u.matched_term_ids)) {
+                added = true;
+                ++emitted;
+            }
+        }
+    }
+    if (!added) {
+        if (try_bound_and_eq_inst(qidx, had_sat)) added = true;
+    }
+    return added;
+}
+
+int QuantifierTheory::eval_ground_status(Term* term, int depth) {
+    if (!term || depth > 32) return 0;
+    while (term && term->is_annotated()) term = term->as_annot()->subterm();
     if (!term) return 0;
-    if (term->is_annotated()) return eval_ground_status(term->as_annot()->subterm());
     if (term == th_.true_term()) return 1;
     if (term == th_.false_term()) return -1;
     if (term->is_application()) {
         auto* app = term->as_app();
-        std::string_view fn = app->function()->name();
-        if (fn == smtlib::NOT && app->num_params() == 1) {
-            return -eval_ground_status(app->param(0));
+        FunctionSymbol* f = app->function();
+        std::string_view fn = f->name();
+        const size_t np = app->num_params();
+        if (fn == smtlib::NOT && np == 1) {
+            return -eval_ground_status(app->param(0), depth + 1);
         }
         if (fn == smtlib::AND) {
             bool any_unk = false;
             for (Term* p : app->parameters()) {
-                int s = eval_ground_status(p);
+                int s = eval_ground_status(p, depth + 1);
                 if (s < 0) return -1;
                 if (s == 0) any_unk = true;
             }
@@ -1182,26 +2037,131 @@ int QuantifierTheory::eval_ground_status(Term* term) {
         if (fn == smtlib::OR) {
             bool any_unk = false;
             for (Term* p : app->parameters()) {
-                int s = eval_ground_status(p);
+                int s = eval_ground_status(p, depth + 1);
                 if (s > 0) return 1;
                 if (s == 0) any_unk = true;
             }
             return any_unk ? 0 : -1;
         }
-        if (fn == smtlib::IMPLIES && app->num_params() == 2) {
-            int s0 = eval_ground_status(app->param(0));
+        if (fn == smtlib::IMPLIES && np == 2) {
+            int s0 = eval_ground_status(app->param(0), depth + 1);
             if (s0 < 0) return 1;
-            int s1 = eval_ground_status(app->param(1));
+            int s1 = eval_ground_status(app->param(1), depth + 1);
             if (s1 > 0) return 1;
             if (s0 > 0 && s1 < 0) return -1;
             return 0;
         }
-        if (fn == smtlib::EQUALS && app->num_params() == 2) {
-            CCTerm* c0 = cc_.get_cc_term(app->param(0));
-            CCTerm* c1 = cc_.get_cc_term(app->param(1));
-            if (c0 && c1) {
-                if (c0->rep() == c1->rep()) return 1;
-                if (cc_.are_disequal(c0, c1)) return -1;
+        if (fn == smtlib::XOR && np == 2) {
+            int s0 = eval_ground_status(app->param(0), depth + 1);
+            int s1 = eval_ground_status(app->param(1), depth + 1);
+            if (s0 != 0 && s1 != 0) return (s0 != s1) ? 1 : -1;
+            return 0;
+        }
+        if (fn == smtlib::ITE && np == 3 && term->sort()->real_sort()->is_bool_sort()) {
+            int sc = eval_ground_status(app->param(0), depth + 1);
+            if (sc > 0) return eval_ground_status(app->param(1), depth + 1);
+            if (sc < 0) return eval_ground_status(app->param(2), depth + 1);
+            return 0;
+        }
+        if ((fn == smtlib::EQUALS || fn == smtlib::DISTINCT) && np == 2) {
+            Term* p0 = app->param(0);
+            Term* p1 = app->param(1);
+            while (p0 && p0->is_annotated()) p0 = p0->as_annot()->subterm();
+            while (p1 && p1->is_annotated()) p1 = p1->as_annot()->subterm();
+            int eq_res = 0;
+            if (p0 == p1) {
+                eq_res = 1;
+            } else if (p0->sort()->real_sort()->is_bool_sort()) {
+                int b0 = eval_ground_status(p0, depth + 1);
+                int b1 = eval_ground_status(p1, depth + 1);
+                if (b0 != 0 && b1 != 0) eq_res = (b0 == b1) ? 1 : -1;
+            } else if (p0->is_constant() && p1->is_constant()) {
+                if (p0->sort()->real_sort()->is_numeric_sort() && p1->sort()->real_sort()->is_numeric_sort()) {
+                    eq_res = (p0->as_const()->rational() == p1->as_const()->rational()) ? 1 : -1;
+                } else if (p0->as_const()->is_bitvec() && p1->as_const()->is_bitvec()) {
+                    eq_res = (p0->as_const()->as_bigint() == p1->as_const()->as_bigint()) ? 1 : -1;
+                }
+            } else if (p0->is_application() && p1->is_application() &&
+                       p0->as_app()->function()->is_constructor() &&
+                       p1->as_app()->function()->is_constructor() &&
+                       p0->as_app()->function() != p1->as_app()->function()) {
+                eq_res = -1;
+            }
+            if (eq_res == 0) {
+                CCTerm* c0 = cc_.get_cc_term(p0);
+                CCTerm* c1 = cc_.get_cc_term(p1);
+                if (c0 && c1) {
+                    if (c0->rep() == c1->rep()) eq_res = 1;
+                    else if (cc_.are_disequal(c0, c1)) eq_res = -1;
+                }
+            }
+            if (eq_res != 0) return (fn == smtlib::EQUALS) ? eq_res : -eq_res;
+        }
+        // Exact constant-only & active-LinAr-bound evaluation for linear inequalities (100% trail-sound!)
+        if ((fn == smtlib::LEQ || fn == smtlib::LT || fn == smtlib::GEQ || fn == smtlib::GT) && np == 2) {
+            Term* p0 = app->param(0);
+            Term* p1 = app->param(1);
+            if (p0->sort()->real_sort()->is_numeric_sort() && p1->sort()->real_sort()->is_numeric_sort()) {
+                SMTAffineTerm diff;
+                bool strict = (fn == smtlib::LT || fn == smtlib::GT);
+                if (fn == smtlib::LEQ || fn == smtlib::LT) {
+                    diff = SMTAffineTerm::from_term(p0);
+                    diff.add(Rational::mone(), SMTAffineTerm::from_term(p1));
+                } else {
+                    diff = SMTAffineTerm::from_term(p1);
+                    diff.add(Rational::mone(), SMTAffineTerm::from_term(p0));
+                }
+                if (diff.summands().empty()) {
+                    int sgn = diff.constant().signum();
+                    if (strict) return (sgn < 0) ? 1 : -1;
+                    return (sgn <= 0) ? 1 : -1;
+                }
+                // Check LinAr active trail bounds (lower/upper) on an existing affine LinVar!
+                Rational off, scale;
+                if (LinVar* lv = linar_.find_existing_affine_var(diff, off, scale)) {
+                    // diff = scale * lv + off <= 0 (or < 0); scale > 0 normally
+                    if (!scale.is_zero()) {
+                        Rational rhs = off.negate().div(scale);
+                        bool flipped = (scale.signum() < 0);
+                        // If !flipped: lv <= rhs (or < rhs). If flipped: lv >= rhs (or > rhs).
+                        if (!flipped) {
+                            if (lv->upper.is_finite()) {
+                                int cmp = lv->upper.real().compare_to(rhs);
+                                if (cmp < 0 || (cmp == 0 && (!strict || lv->upper_is_strict))) return 1;
+                            }
+                            if (lv->lower.is_finite()) {
+                                int cmp = lv->lower.real().compare_to(rhs);
+                                if (cmp > 0 || (cmp == 0 && (strict || lv->lower_is_strict))) return -1;
+                            }
+                        } else {
+                            if (lv->lower.is_finite()) {
+                                int cmp = lv->lower.real().compare_to(rhs);
+                                if (cmp > 0 || (cmp == 0 && (!strict || lv->lower_is_strict))) return 1;
+                            }
+                            if (lv->upper.is_finite()) {
+                                int cmp = lv->upper.real().compare_to(rhs);
+                                if (cmp < 0 || (cmp == 0 && (strict || lv->upper_is_strict))) return -1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // DT tester `((_ is C) x)`
+        if (f->is_tester() && np == 1 && !f->indices().empty()) {
+            std::string_view cname = f->indices()[0];
+            Term* arg = app->param(0);
+            while (arg && arg->is_annotated()) arg = arg->as_annot()->subterm();
+            if (arg && arg->is_application() && arg->as_app()->function()->is_constructor()) {
+                return (arg->as_app()->function()->name() == cname) ? 1 : -1;
+            }
+            if (CCTerm* ct = cc_.get_cc_term(arg)) {
+                for (CCTerm* m : ct->rep()->members) {
+                    if (m->flat_term()->is_application() &&
+                        m->flat_term()->as_app()->function()->is_constructor()) {
+                        return (m->flat_term()->as_app()->function()->name() == cname) ? 1 : -1;
+                    }
+                }
             }
         }
     }
@@ -1209,6 +2169,12 @@ int QuantifierTheory::eval_ground_status(Term* term) {
     if (!lit.is_null()) {
         if (engine_.is_true(lit)) return 1;
         if (engine_.is_false(lit)) return -1;
+    }
+    if (term->sort()->real_sort()->is_bool_sort()) {
+        if (CCTerm* ct = cc_.get_cc_term(term)) {
+            if (cc_.true_cc() && ct->rep() == cc_.true_cc()->rep()) return 1;
+            if (cc_.false_cc() && ct->rep() == cc_.false_cc()->rep()) return -1;
+        }
     }
     return 0;
 }
@@ -2119,7 +3085,7 @@ Clause* QuantifierTheory::final_check() {
         return nullptr;
     }
 
-    if (rounds_ >= max_rounds_) {
+    if (rounds_ >= max_rounds_ || conflict_rounds_ >= max_rounds_ * 2u) {
         hit_incomplete_ = true;
         mbqi_verified_ = false;
         if (is_sygus_inst_active() && sygus_inst_) {
@@ -2132,74 +3098,217 @@ Clause* QuantifierTheory::final_check() {
     size_t trail_before = engine_.trail().size();
     size_t atoms_before = engine_.all_atoms().size();
     bool any = false;
-    size_t n = quants_.size();
-    uint64_t cur_epoch = cc_.merge_epoch();
-    bool global_changed = (trail_before != last_fc_trail_size_ || atoms_before != last_fc_atoms_size_);
-    std::vector<uint32_t> order;
-    order.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        bool has_bc = !quants_[i].bound_constraints.empty();
-        bool has_unk = quants_[i].unknown_dawg_pending;
-        bool is_dirty = (dirty_quants_.count(i) > 0);
-        if (quants_[i].evaluated_once && quants_[i].dawg_epoch == cur_epoch &&
-            !is_dirty && !((has_bc || has_unk) && global_changed)) {
-            continue;
+    bool only_conflicts_emitted = true;
+
+    // Inner loop (max 4 passes) handles nested quantifiers registered during this final_check()
+    // at guard_lit = true_lit_ without adding any new DPLL atoms or trail literals (e.g. dd_spark2014-pat).
+    for (int inner_pass = 0; inner_pass < 4; ++inner_pass) {
+        if (engine_.is_termination_requested() || engine_.has_conflict() || engine_.is_unsat()) break;
+        const size_t n_before = quants_.size();
+        const uint64_t cur_epoch = cc_.merge_epoch();
+        const bool global_changed = (engine_.trail().size() != last_fc_trail_size_ ||
+                                     engine_.all_atoms().size() != last_fc_atoms_size_ ||
+                                     branch_flipped_);
+        ematch_index_.sync(cc_);
+
+        std::vector<uint32_t> order;
+        order.reserve(n_before);
+        for (size_t i = 0; i < n_before; ++i) {
+            if (!engine_.is_true(quants_[i].guard_lit)) continue;
+            bool has_bc = !quants_[i].bound_constraints.empty();
+            bool has_unk = quants_[i].unknown_dawg_pending;
+            bool has_bskip = quants_[i].has_branch_skipped;
+            bool is_dirty = (dirty_quants_.count(i) > 0);
+            if (quants_[i].evaluated_once && quants_[i].dawg_epoch == cur_epoch &&
+                !is_dirty && !((has_bc || has_unk || has_bskip) && global_changed)) {
+                continue;
+            }
+            order.push_back(static_cast<uint32_t>(i));
         }
-        order.push_back(static_cast<uint32_t>(i));
-    }
-    if (rl_order_ && order.size() > 1) {
-        cnstr_learner_.ensure_size(n);
-        cnstr_learner_.order_candidates(order);
-    }
-    if (rl_order_) {
-        cnstr_learner_.commit_round();
-        cnstr_learner_.decay_epsilon();
-        cnstr_learner_.reset_round();
-        term_learner_.commit_round();
-        term_learner_.decay_epsilon();
-        term_learner_.reset_round();
-    }
-    for (uint32_t idx : order) {
-        if (engine_.is_termination_requested()) {
-            hit_incomplete_ = true;
-            break;
+        if (rl_order_ && order.size() > 1) {
+            cnstr_learner_.ensure_size(n_before);
+            cnstr_learner_.order_candidates(order);
         }
-        size_t i = idx;
-        dirty_quants_.erase(i);
-        quants_[i].unknown_dawg_pending = false;
-        quants_[i].evaluated_once = true;
-        size_t tb = engine_.trail().size();
-        bool inst_did = instantiate_entry(i);
-        if (inst_did) {
-            any = true;
-            if (rl_order_) {
-                cnstr_learner_.record_used(idx);
-                if (engine_.has_conflict()) {
-                    cnstr_learner_.update_index_reward(idx, 200.0);
-                } else if (engine_.trail().size() > tb) {
-                    cnstr_learner_.update_index_reward(idx, 120.0);
-                } else {
-                    cnstr_learner_.update_index_reward(idx, 50.0);
+        if (rl_order_ && inner_pass == 0) {
+            cnstr_learner_.commit_round();
+            cnstr_learner_.decay_epsilon();
+            cnstr_learner_.reset_round();
+            term_learner_.commit_round();
+            term_learner_.decay_epsilon();
+            term_learner_.reset_round();
+        }
+
+        // Two-Phase E-Matching:
+        //   Phase 1 (Conflict-first): emit conflict-inducing matches (score == -1) immediately,
+        //   stopping as soon as DPLLEngine hits a conflict/UNSAT!
+        //   Phase 2 (Fair generation-ordered bounded propagation): round-robin by (match_gen, rank_in_q)
+        //   so NO single quantifier starves other quantifiers on large 400-1500 quantifier VCs!
+        std::vector<PendingUnknownMatch> phase2_queue;
+        bool phase1_any = false;
+        bool pass_any = false;
+        bool scanned_all = true;
+
+        for (uint32_t idx : order) {
+            if (engine_.is_termination_requested()) {
+                hit_incomplete_ = true;
+                scanned_all = false;
+                break;
+            }
+            if (engine_.has_conflict() || engine_.is_unsat()) {
+                scanned_all = false;
+                break;
+            }
+            size_t i = idx;
+            dirty_quants_.erase(i);
+            quants_[i].unknown_dawg_pending = false;
+            quants_[i].has_branch_skipped = false;
+            quants_[i].evaluated_once = true;
+            size_t tb = engine_.trail().size();
+            bool had_sat = false;
+            bool conflict_did = collect_and_emit_conflicts(i, phase2_queue, had_sat, true);
+            if (conflict_did) {
+                phase1_any = true;
+                pass_any = true;
+                any = true;
+                if (rl_order_) {
+                    cnstr_learner_.record_used(idx);
+                    if (engine_.has_conflict()) {
+                        cnstr_learner_.update_index_reward(idx, 200.0);
+                    } else if (engine_.trail().size() > tb) {
+                        cnstr_learner_.update_index_reward(idx, 120.0);
+                    } else {
+                        cnstr_learner_.update_index_reward(idx, 50.0);
+                    }
+                }
+                if (engine_.has_conflict() || engine_.is_unsat()) {
+                    scanned_all = false;
+                    break;
                 }
             }
         }
-    }
-    last_fc_trail_size_ = engine_.trail().size();
-    last_fc_atoms_size_ = engine_.all_atoms().size();
-    bool engine_changed = (engine_.trail().size() != trail_before || engine_.all_atoms().size() != atoms_before);
-    bool linar_pending = linar_.has_pending_suggestion() ||
-                         linar_.has_non_integral_int_var() ||
-                         (linar_.nl_has_constraints() && !linar_.nl_all_satisfied());
-    if (mbqi_verified_ && (linar_pending ||
-                           mbqi_verified_trail_ != engine_.trail().size() ||
-                           mbqi_verified_atoms_ != engine_.all_atoms().size() ||
-                           mbqi_verified_epoch_ != cc_.merge_epoch())) {
-        mbqi_verified_ = false;
-    }
-    if (any && engine_changed) {
-        ++rounds_;
-        invalidate_mbqi();
-    } else {
+
+        // Phase 2: Fair generation-first, propagating-first bounded propagation when Phase 1 emitted no conflicts.
+        if (!phase1_any && !phase2_queue.empty() &&
+            !engine_.is_termination_requested() && !engine_.has_conflict() && !engine_.is_unsat()) {
+            std::stable_sort(phase2_queue.begin(), phase2_queue.end(),
+                             [](const PendingUnknownMatch& a, const PendingUnknownMatch& b) {
+                                 // Always process lower generation first so high-gen unit chains never starve gen-0!
+                                 if (a.match_gen != b.match_gen) return a.match_gen < b.match_gen;
+                                 // Within the same generation, fire unit/propagating (branch_cost == 0) before splits!
+                                 if (a.branch_cost != b.branch_cost) return a.branch_cost < b.branch_cost;
+                                 if (a.rank_in_q != b.rank_in_q) return a.rank_in_q < b.rank_in_q;
+                                 if (a.has_user_patterns != b.has_user_patterns) return a.has_user_patterns > b.has_user_patterns;
+                                 if (a.q_inst_count != b.q_inst_count) return a.q_inst_count < b.q_inst_count;
+                                 return a.qidx < b.qidx;
+                             });
+            const uint16_t min_gen = phase2_queue.front().match_gen;
+            const bool has_propagating = (phase2_queue.front().branch_cost == 0);
+            const size_t max_p2_round = (min_gen == 0) ? 384 : 128;
+            constexpr size_t kMaxPhase2PerQuant = 16;
+            size_t p2_total = 0;
+            std::unordered_map<size_t, size_t> p2_per_q;
+            for (const auto& u : phase2_queue) {
+                if (engine_.is_termination_requested() || engine_.has_conflict() || engine_.is_unsat()) {
+                    if (u.qidx < quants_.size()) dirty_quants_.insert(u.qidx);
+                    scanned_all = false;
+                    break;
+                }
+                // Within min_gen, when pure unit/propagating matches exist, defer branching splits
+                // and higher generations to the next round so CDCL(T) propagates with zero wasted splits!
+                if (has_propagating && (u.match_gen > min_gen || u.branch_cost > 0) && p2_total > 0) {
+                    if (u.qidx < quants_.size()) dirty_quants_.insert(u.qidx);
+                    continue;
+                }
+                size_t& qcnt = p2_per_q[u.qidx];
+                if (p2_total >= max_p2_round || qcnt >= kMaxPhase2PerQuant) {
+                    if (u.qidx < quants_.size()) dirty_quants_.insert(u.qidx);
+                    continue;
+                }
+                size_t tb = engine_.trail().size();
+                if (emit_quant_inst(u.qidx, u.subst, u.match_gen, /*is_conflict=*/false,
+                                    &u.rep_tuple, &u.matched_term_ids)) {
+                    pass_any = true;
+                    any = true;
+                    only_conflicts_emitted = false;
+                    ++p2_total;
+                    ++qcnt;
+                    if (rl_order_) {
+                        cnstr_learner_.record_used(static_cast<uint32_t>(u.qidx));
+                        if (engine_.has_conflict()) {
+                            cnstr_learner_.update_index_reward(static_cast<uint32_t>(u.qidx), 200.0);
+                        } else if (engine_.trail().size() > tb) {
+                            cnstr_learner_.update_index_reward(static_cast<uint32_t>(u.qidx), 120.0);
+                        } else {
+                            cnstr_learner_.update_index_reward(static_cast<uint32_t>(u.qidx), 50.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Single-var QuantEquality / QuantBoundConstraint pass when E-matching produced nothing yet.
+        if (!pass_any && !engine_.is_termination_requested() && !engine_.has_conflict() && !engine_.is_unsat()) {
+            for (uint32_t idx : order) {
+                if (engine_.is_termination_requested() || engine_.has_conflict() || engine_.is_unsat()) break;
+                bool had_sat = false;
+                if (try_bound_and_eq_inst(idx, had_sat)) {
+                    pass_any = true;
+                    any = true;
+                    only_conflicts_emitted = false;
+                    if (engine_.has_conflict() || engine_.is_unsat()) break;
+                }
+                if (had_sat && idx < quants_.size()) {
+                    quants_[idx].has_branch_skipped = true;
+                }
+            }
+        }
+
+        if (scanned_all) branch_flipped_ = false;
+
+        // If new nested quantifiers were registered without changing DPLL trail/atoms, loop to evaluate them!
+        const bool dpll_changed_now = (engine_.trail().size() != trail_before ||
+                                       engine_.all_atoms().size() != atoms_before ||
+                                       engine_.has_conflict() || engine_.is_unsat());
+        if (dpll_changed_now) break;
+        if (quants_.size() > n_before) continue;
+
+        // Phase 3: E-matching made no DPLL progress -> run UNSAT-only CEGQI, triggerless fallback, MBQI, SyGuS-Inst, EnumInst!
+        if (engine_.is_termination_requested()) break;
+
+        auto dpll_changed = [&]() {
+            return engine_.trail().size() != trail_before ||
+                   engine_.all_atoms().size() != atoms_before ||
+                   engine_.has_conflict() || engine_.is_unsat();
+        };
+
+        bool phase3_dpll_changed = false;
+        if (cegqi_ && cegqi_->run_round()) {
+            any = true;
+            only_conflicts_emitted = false;
+            if (engine_.is_unsat()) return engine_.get_proof();
+            if (dpll_changed()) {
+                phase3_dpll_changed = true;
+            } else if (quants_.size() > n_before) {
+                continue;
+            }
+        }
+        // When --sygus-inst=on is active, let sygus_inst_ run before triggerless ground fallback
+        // so giant triggerless quantifiers (e.g. psyco) are not starved by ground fallback.
+        if (!phase3_dpll_changed && !is_sygus_inst_active() &&
+            !engine_.is_termination_requested() && !engine_.has_conflict()) {
+            if (try_ground_fallback(/*triggerless_only=*/true)) {
+                any = true;
+                only_conflicts_emitted = false;
+                if (engine_.is_unsat()) return engine_.get_proof();
+                if (dpll_changed()) {
+                    phase3_dpll_changed = true;
+                } else if (quants_.size() > n_before) {
+                    continue;
+                }
+            }
+        }
+        if (phase3_dpll_changed) break;
+
         bool cegar_added = false;
         if (!mbqi_verified_ && mbqi_rounds_ < 6) {
             ++mbqi_rounds_;
@@ -2215,23 +3324,85 @@ Clause* QuantifierTheory::final_check() {
                     mbqi_verified_epoch_ = cc_.merge_epoch();
                 }
             } else if (cegar_added) {
+                any = true;
                 invalidate_mbqi();
                 ++rounds_;
+                break;
             }
         }
         bool sygus_added = false;
         if (!mbqi_verified_ && !cegar_added && is_sygus_inst_active() && sygus_inst_) {
             sygus_inst_->final_check(sygus_added);
             if (engine_.is_unsat()) return engine_.get_proof();
+            if (!sygus_added && !is_sygus_inst_verified() &&
+                !engine_.is_termination_requested() && !engine_.has_conflict()) {
+                if (try_ground_fallback(/*triggerless_only=*/true)) {
+                    any = true;
+                    only_conflicts_emitted = false;
+                    if (engine_.is_unsat()) return engine_.get_proof();
+                    if (dpll_changed()) break;
+                    if (quants_.size() > n_before) continue;
+                }
+            }
         }
         if (!mbqi_verified_ && !cegar_added && !sygus_added &&
             !is_sygus_inst_verified() && enum_inst_ && enum_inst_rounds_ < enum_inst_limit_) {
             if (try_enum_inst()) {
+                any = true;
                 ++enum_inst_rounds_;
                 ++rounds_;
                 invalidate_mbqi();
+                break;
             }
         }
+        // Last resort before returning incomplete: bounded fallback for non-user-pattern quantifiers
+        // and gentle gen_cap relaxation ONLY for non-looping explicit :pattern chains that hit gen_cap.
+        if (!mbqi_verified_ && !cegar_added && !sygus_added &&
+            !is_sygus_inst_verified() && !engine_.is_termination_requested() && !engine_.has_conflict()) {
+            if (try_ground_fallback(/*triggerless_only=*/false)) {
+                any = true;
+                only_conflicts_emitted = false;
+                if (engine_.is_unsat()) return engine_.get_proof();
+                if (dpll_changed()) break;
+                if (quants_.size() > n_before) continue;
+            }
+            bool relaxed = false;
+            for (size_t i = 0; i < quants_.size(); ++i) {
+                if (quants_[i].has_user_patterns && !quants_[i].has_looping_pattern &&
+                    !quants_[i].is_throttled && quants_[i].hit_gen_cap &&
+                    quants_[i].gen_cap < 10 && engine_.is_true(quants_[i].guard_lit)) {
+                    ++quants_[i].gen_cap;
+                    quants_[i].hit_gen_cap = false;
+                    dirty_quants_.insert(i);
+                    relaxed = true;
+                }
+            }
+            if (relaxed) continue;
+        }
+        break;
+    }
+
+    last_fc_trail_size_ = engine_.trail().size();
+    last_fc_atoms_size_ = engine_.all_atoms().size();
+    bool engine_changed = (engine_.trail().size() != trail_before ||
+                           engine_.all_atoms().size() != atoms_before ||
+                           engine_.has_conflict() || engine_.is_unsat());
+    bool linar_pending = linar_.has_pending_suggestion() ||
+                         linar_.has_non_integral_int_var() ||
+                         (linar_.nl_has_constraints() && !linar_.nl_all_satisfied());
+    if (mbqi_verified_ && (linar_pending ||
+                           mbqi_verified_trail_ != engine_.trail().size() ||
+                           mbqi_verified_atoms_ != engine_.all_atoms().size() ||
+                           mbqi_verified_epoch_ != cc_.merge_epoch())) {
+        mbqi_verified_ = false;
+    }
+    if (any && engine_changed) {
+        if (only_conflicts_emitted && inst_method_ != INST_EMATCHING_LAZY) {
+            ++conflict_rounds_;
+        } else {
+            ++rounds_;
+        }
+        invalidate_mbqi();
     }
     if (engine_.is_unsat()) return engine_.get_proof();
     return nullptr;
@@ -2264,12 +3435,15 @@ void QuantifierTheory::backtrack_all() {
     }
     last_decide_level_ = 0;
     invalidate_mbqi();
+    if (cegqi_) cegqi_->backtrack_all();
     if (sygus_inst_) sygus_inst_->backtrack_all();
     for (size_t i = 0; i < quants_.size(); ++i) dirty_quants_.insert(i);
 }
 
 void QuantifierTheory::push() {
     quant_marks_.push_back(quants_.size());
+    term_gen_marks_.push_back(term_gen_undo_.size());
+    if (cegqi_) cegqi_->push();
     if (sygus_inst_) sygus_inst_->push();
     invalidate_mbqi();
 }
@@ -2277,6 +3451,17 @@ void QuantifierTheory::push() {
 void QuantifierTheory::pop() {
     quants_.resize(quant_marks_.back());
     quant_marks_.pop_back();
+    if (!term_gen_marks_.empty()) {
+        const size_t tm = term_gen_marks_.back();
+        term_gen_marks_.pop_back();
+        while (term_gen_undo_.size() > tm) {
+            auto [t, old_g] = term_gen_undo_.back();
+            term_gen_undo_.pop_back();
+            if (old_g == UINT16_MAX) term_gen_.erase(t);
+            else term_gen_[t] = old_g;
+        }
+    }
+    if (cegqi_) cegqi_->pop(quants_.size());
     if (sygus_inst_) sygus_inst_->pop(quants_.size());
     cnstr_learner_.resize(quants_.size());
     term_learner_.resize(cc_.all_terms().size());
@@ -2288,6 +3473,8 @@ void QuantifierTheory::pop() {
     dyn_rev_seen_.clear();
     dyn_rev_counts_.clear();
     dirty_quants_.clear();
+    ematch_index_.clear();
+    orig_pattern_cache_.clear();
     // Surviving level < pop quantifiers remain registered in CClosure::trigger_network().
     for (size_t i = 0; i < quants_.size(); ++i) index_trigger_watchers(i, false);
     inst_seen_.clear();
@@ -2296,10 +3483,23 @@ void QuantifierTheory::pop() {
         qe.emitted_dawg = nullptr;
         qe.dawg_epoch = UINT64_MAX;
         qe.evaluated_once = false;
+        qe.unknown_dawg_pending = false;
+        qe.has_branch_skipped = false;
+        qe.compiled_patterns.clear();
+        qe.patterns_compiled = false;
+        qe.inst_count = 0;
+        qe.gen_cap = qe.has_user_patterns ? 8 : (qe.has_looping_pattern ? 2 : 5);
+        qe.max_seen_gen = 0;
+        qe.non_conflict_streak = 0;
+        qe.loop_strikes = 0;
+        qe.is_throttled = false;
+        qe.hit_gen_cap = false;
     }
     last_fc_trail_size_ = 0;
     last_fc_atoms_size_ = 0;
+    branch_flipped_ = false;
     rounds_ = 0;
+    conflict_rounds_ = 0;
     enum_inst_rounds_ = 0;
     invalidate_mbqi();
     mbqi_cegar_total_ = 0;
