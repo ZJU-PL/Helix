@@ -51,43 +51,6 @@ static void test_fmb_sort_inference_and_monotonicity() {
     ++g_passed;
 }
 
-static void test_fmb_cyclic_skolem_sat_with_model_check() {
-    // Classic benchmark where Herbrand/E-matching diverges infinitely:
-    //   ∀x. ∃y. R(x, y)  ∧  ∀x. ¬R(x, x)  ∧  ∀x,y,z. (R(x,y) ∧ R(y,z)) => R(x,z) ???
-    // Wait: irreflexive + transitive + serial has NO finite model!
-    // Without transitivity (irreflexive + serial: directed 2-cycle!), smallest finite model has size 2!
-    // Moved to tests/regress/fmb/fmb_cyclic_skolem_sat_with_model_check_01.smt2
-
-    std::cout << "[PASS] test_fmb_cyclic_skolem_sat_with_model_check\n";
-    ++g_passed;
-}
-
-static void test_fmb_quasigroup_size3_and_get_model() {
-    // Non-trivial algebraic structure: non-commutative Latin square / group of order 3!
-    //   ∀x. mul(e, x) = x
-    //   ∀x. mul(x, e) = x
-    //   ∀x,y. ∃z. mul(x, z) = y
-    //   ∀x,y. ∃z. mul(z, x) = y
-    //   ∃a,b. mul(a, b) != mul(b, a)  -> wait: smallest non-abelian group is order 6,
-    //   so test cyclic group of order 3 with distinct a, b, e and mul(a,a)=b, mul(b,a)=e!
-    // Moved to tests/regress/fmb/fmb_quasigroup_size3_and_get_model_01.smt2
-
-    std::cout << "[PASS] test_fmb_quasigroup_size3_and_get_model\n";
-    ++g_passed;
-}
-
-static void test_fmb_infinite_only_and_unsat_soundness() {
-    // Infinite-only model: injective non-surjective function on U -> NO finite model!
-    // Must NEVER return sat!
-    // Moved to tests/regress/fmb/fmb_infinite_only_and_unsat_soundness_01.smt2
-
-    // Unsatisfiable UF formula: must NEVER return sat!
-    // Moved to tests/regress/fmb/fmb_infinite_only_and_unsat_soundness_02.smt2
-
-    std::cout << "[PASS] test_fmb_infinite_only_and_unsat_soundness\n";
-    ++g_passed;
-}
-
 static void test_fmb_multisorted_and_get_value() {
     const std::string smt = R"(
         (set-logic UF)
@@ -180,14 +143,6 @@ static void test_fmb_many_sorted_core_union_and_nonmon_soundness() {
     ++g_passed;
 }
 
-static void test_fmb_zero_const_endo_and_nary_connectives() {
-    // Zero constants in sort U, unary endofunction with no fixed points (`f(x) != x`), plus n-ary `=>` & iff:
-    // Moved to tests/regress/fmb/fmb_zero_const_endo_and_nary_connectives_01.smt2
-
-    std::cout << "[PASS] test_fmb_zero_const_endo_and_nary_connectives\n";
-    ++g_passed;
-}
-
 static void test_fmb_claessen_soundness_parallel_let_and_param_sorts() {
     // 1. Regression: Claessen monotonicity MUST reject `x = y ∨ x != z` AND `x = y ∨ c != x`!
     {
@@ -254,7 +209,6 @@ static void test_fmb_claessen_soundness_parallel_let_and_param_sorts() {
     CHECK(param_out.find("@fmb_Set_s") != std::string::npos);
 
     // 4. Conflicting predicate extension policies (+1 vs -1) on sibling subsorts of S + injectivity!
-    // Moved to tests/regress/fmb/fmb_claessen_soundness_parallel_let_and_param_sorts_01.smt2
 
     std::cout << "[PASS] test_fmb_claessen_soundness_parallel_let_and_param_sorts\n";
     ++g_passed;
@@ -262,7 +216,6 @@ static void test_fmb_claessen_soundness_parallel_let_and_param_sorts() {
 
 static void test_fmb_surjectivity_const_eq_and_endo_sym() {
     // 1. Bijection via left/right inverse (`g(f(x)) = x` and `f(g(y)) = y`) with 3 distinct A-constants!
-    // Moved to tests/regress/fmb/fmb_surjectivity_const_eq_and_endo_sym_01.smt2
 
     // 2. Ground constant-equality propagation preserving model consistency on eliminated constant `c2`!
     const std::string ceq_smt = R"(
@@ -291,24 +244,11 @@ static void test_fmb_surjectivity_const_eq_and_endo_sym() {
     // 3. Unary endofunction symmetry-breaking soundness regression:
     //    `p = 1` constant `c0` is a unique fixed point `f(c0) = c0`, while all other elements form a 2-cycle
     //    `f(x) != x` and `f(f(x)) = x` (requires `|U| = 3`: `0->0, 1->2, 2->1`)!
-    // Moved to tests/regress/fmb/fmb_surjectivity_const_eq_and_endo_sym_02.smt2
 
     // 4. Multi-sorted monotonic closure problem (non-monotonic base sort U + monotonic closure sort C):
     //    Verifies Monotonic-First CONTOUR grows C without inflating U into an infinite race!
-    // Moved to tests/regress/fmb/fmb_surjectivity_const_eq_and_endo_sym_03.smt2
 
     std::cout << "[PASS] test_fmb_surjectivity_const_eq_and_endo_sym\n";
-    ++g_passed;
-}
-
-static void test_fmb_lazy_cegar_and_collapsed_monotonic() {
-    // 1. High-arity flat clause forcing CEGAR function-guided lazy grounding (`3^7 = 2187 > 1024`)!
-    // Moved to tests/regress/fmb/fmb_lazy_cegar_and_collapsed_monotonic_01.smt2
-
-    // 2. Multi-monotonic + non-monotonic problem exercising Collapsed-Monotonic Total-Sum phase!
-    // Moved to tests/regress/fmb/fmb_lazy_cegar_and_collapsed_monotonic_02.smt2
-
-    std::cout << "[PASS] test_fmb_lazy_cegar_and_collapsed_monotonic\n";
     ++g_passed;
 }
 
@@ -373,9 +313,6 @@ static void test_fmb_enum_dt_testers_match_and_model_check() {
     CHECK(pure_out.find("error") == std::string::npos);
 
     // 3. UNSAT Enum DT soundness: 4 pairwise distinct constants on 3-element enum & `Red = Green`!
-    // Moved to tests/regress/fmb/fmb_enum_dt_testers_match_and_model_check_01.smt2
-
-    // Moved to tests/regress/fmb/fmb_enum_dt_testers_match_and_model_check_02.smt2
 
     // 4. Non-enum recursive DT MUST be rejected cleanly (`eligible == false`), NEVER returning unsound sat!
     {
@@ -460,7 +397,6 @@ static void test_fmb_small_ufbv_and_ops_model_check() {
     CHECK(pure_out.find("(_ bv0 2)") != std::string::npos);
 
     // 3. UNSAT small UFBV soundness: impossible range on (_ BitVec 2) MUST return unknown!
-    // Moved to tests/regress/fmb/fmb_small_ufbv_and_ops_model_check_01.smt2
 
     // 4. Width > 4 BitVec MUST be rejected cleanly (`eligible == false`)!
     {
@@ -560,13 +496,10 @@ static void test_fmb_function_def_elimination_and_soundness() {
 
     // 3. Soundness: extra universal variable in RHS (`∀x,y. f(x) = g(x, y)`) constrains `g` to be
     //    independent of `y` — MUST NOT be unsoundly dropped as a definition of `f`!
-    // Moved to tests/regress/fmb/fmb_function_def_elimination_and_soundness_01.smt2
 
     // 4. Soundness: recursive equation `∀x. f(x) = g(f(x))` with `g(x) != x` is UNSAT — NEVER sat!
-    // Moved to tests/regress/fmb/fmb_function_def_elimination_and_soundness_02.smt2
 
     // 5. Binary endofunction symmetry-breaking soundness: non-commutative quasigroup of order 4!
-    // Moved to tests/regress/fmb/fmb_function_def_elimination_and_soundness_03.smt2
 
     // 6. Model API (`get_model_func_interps` + `get_model_sort_universes` + `format_model`)
     //    on mixed Uninterpreted + Enum DT + small BitVec, plus tautological unused BV4 quantifier!
@@ -835,16 +768,11 @@ static void test_fmb_ground_clause_at_clause_cap_no_crash() {
 int run_fmb_tests() {
     g_passed = 0;
     test_fmb_sort_inference_and_monotonicity();
-    test_fmb_cyclic_skolem_sat_with_model_check();
-    test_fmb_quasigroup_size3_and_get_model();
-    test_fmb_infinite_only_and_unsat_soundness();
     test_fmb_multisorted_and_get_value();
     test_fmb_ite_and_bool_arg_uf();
     test_fmb_many_sorted_core_union_and_nonmon_soundness();
-    test_fmb_zero_const_endo_and_nary_connectives();
     test_fmb_claessen_soundness_parallel_let_and_param_sorts();
     test_fmb_surjectivity_const_eq_and_endo_sym();
-    test_fmb_lazy_cegar_and_collapsed_monotonic();
     test_fmb_enum_dt_testers_match_and_model_check();
     test_fmb_small_ufbv_and_ops_model_check();
     test_fmb_function_def_elimination_and_soundness();

@@ -318,10 +318,6 @@ static void test_print_success_default_and_opt_in() {
 static void test_chc_define_fun_rec() {
     // 1. Int sum: safe (sum(n) >= 0) & unsafe (sum(n) = 6) + user relation get-model hides internal @rec_
     {
-        // Moved to tests/regress/parser/chc_define_fun_rec_01.smt2
-
-        // Moved to tests/regress/parser/chc_define_fun_rec_02.smt2
-
         std::string sum_with_rel = R"(
             (set-logic HORN)
             (define-fun-rec sum ((n Int)) Int
@@ -340,44 +336,12 @@ static void test_chc_define_fun_rec() {
     }
 
     // 2. Int fact: safe (fact(n) >= 1) & unsafe (fact(4) = 24)
-    {
-        // Moved to tests/regress/parser/chc_define_fun_rec_03.smt2
-
-        // Moved to tests/regress/parser/chc_define_fun_rec_04.smt2
-    }
 
     // 3. Nested recursive calls (McCarthy 91), nested ite inside expression, let, and define-fun expansion
-    {
-        // Moved to tests/regress/parser/chc_define_fun_rec_05.smt2
-
-        // Moved to tests/regress/parser/chc_define_fun_rec_06.smt2
-    }
 
     // 4. Mutual define-funs-rec Bool is_even / is_odd: safe & unsafe queries, plus or/and form
-    {
-        // Moved to tests/regress/parser/chc_define_fun_rec_07.smt2
-
-        // Moved to tests/regress/parser/chc_define_fun_rec_08.smt2
-
-        // Moved to tests/regress/parser/chc_define_fun_rec_09.smt2
-
-        // Moved to tests/regress/parser/chc_define_fun_rec_10.smt2
-
-        // Moved to tests/regress/parser/chc_define_fun_rec_11.smt2
-
-        // Moved to tests/regress/parser/chc_define_fun_rec_12.smt2
-    }
 
     // 5. ADT len over List: safe & unsafe queries, plus BitVec and Real define-fun-rec
-    {
-        // Moved to tests/regress/parser/chc_define_fun_rec_13.smt2
-
-        // Moved to tests/regress/parser/chc_define_fun_rec_14.smt2
-
-        // Moved to tests/regress/parser/chc_define_fun_rec_15.smt2
-
-        // Moved to tests/regress/parser/chc_define_fun_rec_16.smt2
-    }
 
     // 6. Base-case-less SCC soundness guard (direct ChcParser check + HORN check-sat never returns sat)
     {
@@ -420,11 +384,6 @@ static void test_chc_define_fun_rec() {
     }
 
     // 7. Non-HORN SMT regression: define-fun-rec / define-funs-rec still assert standard axioms
-    {
-        // Moved to tests/regress/parser/chc_define_fun_rec_17.smt2
-
-        // Moved to tests/regress/parser/chc_define_fun_rec_18.smt2
-    }
 
     std::cout << "[PASS] test_chc_define_fun_rec\n";
     ++g_passed;
@@ -789,11 +748,6 @@ static void test_model_diagnostics() {
     }
 
     // 5. block-model-values on QF_BV and QF_S
-    {
-        // Moved to tests/regress/parser/model_diagnostics_01.smt2
-
-        // Moved to tests/regress/parser/model_diagnostics_02.smt2
-    }
 
     // 6. :model-cores simple (disjunctive relevance + constant UF + singular/absorbing args)
     {
@@ -925,7 +879,6 @@ static void test_model_diagnostics() {
 }
 
 namespace {
-
 // Lightweight mock Script recording all SyGuS, abduction, and find-synth commands
 // for standalone parser testing without invoking any synthesis backend.
 class RecordingSygusScript final : public helix::Script {
@@ -1177,7 +1130,6 @@ private:
     std::vector<helix::Term*> assertions_;
     std::unordered_map<std::string, helix::Term*> named_;
 };
-
 } // namespace
 
 static void test_sygus_abduct_find_synth_parser() {

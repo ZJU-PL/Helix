@@ -234,11 +234,6 @@ static void test_core_preproc() {
     }
 
     // Symmetry breaking (positive invariant + negative non-invariant)
-    {
-        // Moved to tests/regress/dpll/core_preproc_01.smt2
-
-        // Moved to tests/regress/dpll/core_preproc_02.smt2
-    }
 
     // Nested ITE flattener + negative-divisor Euclidean div/mod
     {
@@ -256,8 +251,6 @@ static void test_core_preproc() {
         CHECK(out.find("(a true)") != std::string::npos);
         CHECK(out.find("(b false)") != std::string::npos);
         CHECK(out.find("(x 20)") != std::string::npos);
-
-        // Moved to tests/regress/dpll/core_preproc_03.smt2
     }
 
     // Nullary ADT constructors must never be eliminated as uninterpreted constants
@@ -306,7 +299,6 @@ static void test_core_preproc() {
         CHECK(conflict_asserts.size() == 1);
 
         // End-to-end QF_UFDT / UFDT soundness, model check, and unsat-core regressions
-        // Moved to tests/regress/dpll/core_preproc_04.smt2
 
         const std::string enum_sat_mc = R"(
             (set-logic UFDT)
@@ -397,7 +389,6 @@ static void test_clausifier_gate_cache() {
     CHECK(!l_after_pop.is_null());
 
     // End-to-end SMT-LIB check for ITE self-branch identity: (ite c a (not c)) != (or (not c) a) is UNSAT
-    // Moved to tests/regress/dpll/clausifier_gate_cache_01.smt2
 
     // End-to-end: proof mode disables GateCache cleanly
     {
@@ -822,7 +813,6 @@ static void test_tidy_quantifiers() {
         (assert (not (P 3 7)))
         (check-sat)
     )")) == "unsat");
-    // Moved to tests/regress/dpll/tidy_quantifiers_01.smt2
 
     std::cout << "[PASS] test_tidy_quantifiers\n";
     ++g_passed;
@@ -918,12 +908,8 @@ static void test_unconstrained_simp_and_models() {
     )");
 
     // 4. Unsat preservation (must NOT over-simplify boundary BV comparisons or even bvmul)
-    // Moved to tests/regress/dpll/unconstrained_simp_and_models_01.smt2
-    // Moved to tests/regress/dpll/unconstrained_simp_and_models_02.smt2
 
     // 5. Real division nonlinear solve (z3test 3127 pattern) and NIRA integer gap (arith4 pattern)
-    // Moved to tests/regress/dpll/unconstrained_simp_and_models_03.smt2
-    // Moved to tests/regress/dpll/unconstrained_simp_and_models_04.smt2
 
     std::cout << "[PASS] test_unconstrained_simp_and_models\n";
     ++g_passed;

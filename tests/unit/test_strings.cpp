@@ -27,7 +27,6 @@ using namespace helix;
 using namespace helix::strings;
 
 namespace {
-
 void chk(bool cond, const char* msg) {
     if (!cond) {
         std::cerr << "FAIL test_strings: " << msg << "\n";
@@ -930,45 +929,23 @@ void test_phase1_reductions() {
 void test_phase2_core_word_eqs_and_slia() {
     // 1. Basic word equations & prefix/suffix unification (QF_S + --check-models)
     {
-        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_01.smt2
-    }
-    {
-        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_02.smt2
     }
     {
         // Multi-variable Nielsen splitting
-        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_03.smt2
     }
     {
         // a ++ b = c ++ d with len(a) = len(c) and a != c -> UNSAT
-        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_04.smt2
     }
 
     // 2. S-Cycle detection
     {
-        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_05.smt2
-    }
-    {
-        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_06.smt2
-    }
-    {
-        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_07.smt2
     }
 
     // 3. QF_SLIA lengths, non-negativity, empty equivalence, cardinality
-    {
-        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_08.smt2
-    }
 
     // 4. Disequalities & distinct length-1 strings (verified by --check-models)
-    {
-        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_09.smt2
-    }
 
     // 5. Incremental push/pop and check-sat-assuming
-    {
-        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_10.smt2
-    }
 
     // 6. Proof & interpolant mode guard (must reject cleanly without crash)
     {
@@ -989,13 +966,6 @@ void test_phase2_core_word_eqs_and_slia() {
     }
 
     // 7. Parikh Refuter (unsat letter-count/parity contradictions + sound SAT non-refutation)
-    {
-        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_11.smt2
-
-        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_12.smt2
-
-        // Moved to tests/regress/strings/unit_phase2_core_word_eqs_and_slia_13.smt2
-    }
 
     // 8. Empty assertion QF_S produces valid model
     {
@@ -1030,41 +1000,19 @@ void test_phase3_extf_and_periodic() {
 
     // 2. Ostrich PeriodicRewriter end-to-end tests
     {
-        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_01.smt2
-    }
-    {
         // Fine-Wilf root conflict: x in (ab)* /\ x in (ba)* /\ x != "" -> UNSAT
-        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_02.smt2
     }
 
     // 3. str.contains / str.prefixof / str.suffixof
-    {
-        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_03.smt2
-    }
 
     // 4. str.at / str.substr / str.indexof / str.replace / str.replace_all
     {
-        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_04.smt2
     }
     {
-        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_05.smt2
-    }
-    {
-        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_06.smt2
-    }
-    {
-        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_07.smt2
     }
 
     // 5. str.< / str.<= / str.is_digit / str.to_code / str.from_code / str.to_int / str.from_int
     {
-        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_08.smt2
-    }
-    {
-        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_09.smt2
-    }
-    {
-        // Moved to tests/regress/strings/unit_phase3_extf_and_periodic_10.smt2
     }
 
     std::cout << "[PASS] test_phase3_extf_and_periodic\n";
@@ -1122,22 +1070,11 @@ void test_phase4_regex_symbolic_derive_and_len_abs() {
 
     // 2. End-to-end SMT-LIB regex ops (re.inter, re.comp, re.diff, re.range, Unicode, re.^, re.loop)
     {
-        // Moved to tests/regress/strings/unit_phase4_regex_symbolic_derive_and_len_abs_01.smt2
     }
     {
-        // Moved to tests/regress/strings/unit_phase4_regex_symbolic_derive_and_len_abs_02.smt2
-    }
-    {
-        // Moved to tests/regress/strings/unit_phase4_regex_symbolic_derive_and_len_abs_03.smt2
-    }
-    {
-        // Moved to tests/regress/strings/unit_phase4_regex_symbolic_derive_and_len_abs_04.smt2
     }
 
     // 3. Ostrich RegexLengthAbs (periodicity, min_len, max_len, narrow interval)
-    {
-        // Moved to tests/regress/strings/unit_phase4_regex_symbolic_derive_and_len_abs_05.smt2
-    }
 
     std::cout << "[PASS] test_phase4_regex_symbolic_derive_and_len_abs\n";
 }
@@ -1147,47 +1084,31 @@ void test_phase4_regex_symbolic_derive_and_len_abs() {
 // =========================================================================
 void test_phase5_combined_logics_and_models() {
     // 1. QF_UFSLIA (UF + Strings + Regex + LIA + --check-models)
-    {
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_01.smt2
-    }
 
     // 2. QF_AUFSLIA (Arrays over String keys/values + UF + LIA + --check-models)
-    {
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_02.smt2
-    }
 
     // 3. Regressions: compound NF negated regex (Norn/ChunkSplit), RegLan equality, feature-flag toggles
     {
         // Compound NF negated regex inclusion -> UNSAT (Norn/ChunkSplit regression)
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_03.smt2
     }
     {
         // Ground RegLan equalities & disequalities with --check-models
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_04.smt2
     }
     {
         // Feature-flag toggles (:strings-periodic, :strings-len-abs, :strings-parikh off)
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_05.smt2
     }
 
     // 4. Regressions from cvc5 string regression suite (#51)
     {
         // #51.1: Comp(kReEps) inside re.comp(re.++ (re.* re.allchar) (re.range "a" "z"))
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_06.smt2
 
         // #51.2: indexof with unconditional substr in condition (issue11890-eec-model)
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_07.smt2
 
         // #51.3: RegLan equivalence congruence in UF and Datatypes
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_08.smt2
-
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_09.smt2
 
         // #51.4: Huge unmaterializable string length (> 10^6) under --check-models
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_10.smt2
 
         // #51.5: SMT-LIB 2.6 (_ char #xH) hex-indexed character literals
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_11.smt2
 
         // #61: Incremental push/pop pending_len_intro_ & distinct model regressions (smtfuzz s101970, s102978)
         std::string r6a = run_smt(
@@ -1203,11 +1124,8 @@ void test_phase5_combined_logics_and_models() {
             "(check-sat)\n");
         chk_s(r6a == "sat\nsat\nsat\nsat\n", "#61a incremental push/pop distinct s101970, got: " + r6a);
 
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_12.smt2
-
         // #62a: Soundness regression for emit_guarded_concl preserving all AND conjuncts on conflict
         //       (previously dropped trailing conjuncts permanently after lemma_seen_ recorded them).
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_13.smt2
 
         // #62b: Deeply nested (- (- ... (str.len x) 1) ... 1) affine cancellation soundness (> 32 deep)
         {
@@ -1223,37 +1141,26 @@ void test_phase5_combined_logics_and_models() {
         }
 
         // #62c: Large bounded regex loop (ReDoS attack template) with --check-models structural match
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_14.smt2
 
         // #62d: Subsequence-intersection non-emptiness & re.all/re.allchar commutation
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_15.smt2
 
         // #62e: Commuted (+) canonicalization & indexof/substr split collapse
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_16.smt2
 
         // #63a: Wave 5A — Star(C) \cap .+ == C+, (C+)^{lo,hi} == C^{lo,lo} ++ C*, ReDoS loop 5000
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_17.smt2
 
         // #63b: Wave 5B — str.at/substr/prefixof/contains rewrites & CharClass* -> to_code propagation
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_18.smt2
 
         // #63c: Wave 5B — str.contains(const, str.at(x, i)) -> regex + nested substr collapse
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_19.smt2
 
         // #63d: Wave 5B — str.to_int(x) > 0 <=> [0-9]* [1-9] [0-9]* + ite comparison push
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_20.smt2
 
         // #63e: Wave 5B — str.replace_re_all(x, re.allchar, "") -> ""
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_21.smt2
 
         // #63f: Wave 5B — leftmost str.replace collapse after str.indexof (Python .lower())
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_22.smt2
 
         // #63g: Wave 5B — staged replace_all base-case polarity & singular-concat safe witness leaf
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_23.smt2
 
         // #63h: Wave 5C — Parikh character-histogram refutation on balanced-var prefix (Kepler)
-        // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_24.smt2
 
         // #63i: Wave 5C — multi-component Star(CharClass) NF decomposition & linear-time large concat
         {
@@ -1267,60 +1174,28 @@ void test_phase5_combined_logics_and_models() {
         }
 
         // #64a: MorphismSolver — 1-char replace_all pre-image SAT (RNA-style 4-step chain)
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_25.smt2
-        }
 
         // #64b: MorphismSolver — 1-char replace_all pre-image UNSAT (impossible contains)
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_26.smt2
-        }
 
         // #64c: MorphismSolver — equal-length chain & str.at char-map projection (transducer-plus)
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_27.smt2
-        }
 
         // #64d: MorphismSolver — PCP homomorphism equality SAT & M-gram UNSAT
         {
             // Classic SAT PCP instance: 2->(1, 111), 3->(10111, 10), 4->(10, 0) => witness "3224"
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_28.smt2
 
             // Infinite-state PCP(3,4) UNSAT instance (from pcp-3-4-hard) refuted by M-gram abstraction:
             // 2->(1111, 111), 3->(0000, 110), 4->(00, 0000)
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_29.smt2
         }
 
         // #64e: :strings-fmf Finite Model Finding SAT & UNSAT completeness
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_30.smt2
-
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_31.smt2
-        }
 
         // #64f: CharClass* eager substring inheritance + C*++D++C* multi-component decomposition
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_32.smt2
-
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_33.smt2
-        }
 
         // #64g: BoundedSatWeqSolver — quadratic Kepler word equation SAT
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_34.smt2
-        }
 
         // #64h: BoundedSatWeqSolver — periodic single & joint pumping on large lower bounds
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_35.smt2
-
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_36.smt2
-        }
 
         // #64i: Incremental push/pop safety across MorphismSolver, :strings-fmf, and :strings-sat-bmc
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_37.smt2
-        }
 
         // #64j: C++ PortfolioDriver — dry-run, SAT+(get-model), UNSAT+(get-unsat-core),
         //       parallel max_jobs=2, and incremental push/pop auto-detection
@@ -1408,44 +1283,16 @@ void test_phase5_combined_logics_and_models() {
         }
 
         // #64k: RegExpSolver finite-language disjunction inside concat (webapp/str-rep pattern)
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_38.smt2
-
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_39.smt2
-        }
 
         // #64l: RegExpSolver mandatory literal prefix/suffix extraction inside concat
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_40.smt2
-
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_41.smt2
-        }
 
         // #64m: substr(s, i, 1) -> str.at(s, i) + eager str.to_int & str.substr LIA length bounds
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_42.smt2
-
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_43.smt2
-        }
 
         // #64n: 0-ary Bool equality Clausifier non-CC-pollution & UF congruence soundness
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_44.smt2
-
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_45.smt2
-        }
 
         // #64o: Multi-alias concat class & backtrackable 2WL asserting lemma soundness
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_46.smt2
-        }
 
         // #64p: Unary-projection word-equation solver (exponential doubling chain, woorpje-style)
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_47.smt2
-
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_48.smt2
-        }
 
         // #64q: KMP byte-level UTF-8 search, zero-alloc utf8_codepoint_len, and signed linear substr folding
         {
@@ -1460,35 +1307,22 @@ void test_phase5_combined_logics_and_models() {
             std::string u8 = "a\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80z";
             chk_s(StringState::utf8_codepoint_len(u8) == 5, "#64q utf8_codepoint_len multibyte");
             chk_s(find_utf8_kmp(u8, "\xE4\xB8\xAD", 0) == 3, "#64q find_utf8_kmp multibyte");
-
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_49.smt2
         }
 
         // #64r: RegExpSolver character-avoidance tautology split & R_pos ∩ R_neg == ∅ subsumption (SAT + UNSAT)
         {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_50.smt2
-
             // Forced-character fallback: every char in ".sock" IS present somewhere, yet ".sock" is avoided!
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_51.smt2
-
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_52.smt2
         }
 
         // #64s: Early level-0 ground extf chain folding (indexof + substr + replace)
-        {
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_53.smt2
-        }
 
         // #64t: CoreSolver forward & reverse constant-loop conflict and rotation reduction (A ++ X ++ c = B ++ X)
         {
             // Reverse loop UNSAT: "ab" ++ x ++ ";/" = y ++ "cd" ++ x (no rotation of ";/" ends with "d")
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_54.smt2
 
             // Reverse loop SAT with non-trivial rotation: "a" ++ x ++ ";/" = y ++ "/;" ++ x (x = "/;/")
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_55.smt2
 
             // Forward loop UNSAT: ";/" ++ x ++ "ab" = x ++ "cd" ++ y
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_56.smt2
         }
 
         // #64u: Incremental check-sat-assuming soundness & re_ps_mid Skolem key isolation
@@ -1496,40 +1330,31 @@ void test_phase5_combined_logics_and_models() {
             // Exact minimal reproducer from QF_SLIA abduction incremental check-sat-assuming bug:
             // previously returned spurious `unsat` on final `(check-sat-assuming (a13))` due to
             // `re_ps_mid` Skolem key collision between `s in (.* "ba")` and `s in (.* "a")`.
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_57.smt2
 
             // Non-incremental re_ps_mid Skolem collision checks (same mid_re, different prefix/suffix):
             // 1) Two suffixes ("ba" vs "a") sharing `[a-z]*`
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_58.smt2
 
             // 2) Prefix ("a" ++ [a-z]*) + Suffix ([a-z]* ++ "a") sharing `[a-z]*`:
             //    `s = "aba"` satisfies both (must NOT force `s = "a"*`!).
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_59.smt2
 
             // 3) Two prefixes ("a" vs "ab") sharing `[a-z]*`
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_60.smt2
         }
 
         // #64v: Incremental check-sat-assuming & push/pop soundness across extf/regex polarity flips
         {
             // Symbolic regex polarity flip: positive in query 1 must NOT mask negative in query 2!
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_61.smt2
 
             // Mixed prefixof / suffixof / contains / concat / len incremental check-sat-assuming + push/pop
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_62.smt2
 
             // Incremental check-sat-assuming with indexof / substr / replace + get-unsat-assumptions
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_63.smt2
 
             // ExtfSolver branch_guards push/pop isolation: guarded recursive subterm created inside
             // push 1 (where guard was false) must NOT stay dead after pop 1 + push 1!
-            // Moved to tests/regress/strings/unit_phase5_combined_logics_and_models_64.smt2
         }
     }
 
     std::cout << "[PASS] test_phase5_combined_logics_and_models\n";
 }
-
 }  // namespace
 
 int run_strings_tests() {

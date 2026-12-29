@@ -23,7 +23,6 @@
 using namespace helix;
 
 namespace {
-
 int g_passed = 0;
 
 struct SilentLogger : public LogProxy {
@@ -258,21 +257,11 @@ void test_quantified_lia_and_sat_termination() {
     }
 
     // 4b. LIA symbolic ground instantiation (+ c 1) built from IN-scope ground term `c`.
-    {
-        // Moved to tests/regress/sygus_inst/unit_quantified_lia_and_sat_termination_01.smt2
-    }
 
     // 4c. Guarded quantifier (inactive guard -> SAT; forced active guard -> UNSAT).
-    {
-        // Moved to tests/regress/sygus_inst/unit_quantified_lia_and_sat_termination_02.smt2
-
-        // Moved to tests/regress/sygus_inst/unit_quantified_lia_and_sat_termination_03.smt2
-    }
 
     // 4d. Skolem isolation soundness: P(x) /\ ~P(x) -> UNSAT; bare forall x. P(x) must NOT return unsat.
     {
-        // Moved to tests/regress/sygus_inst/unit_quantified_lia_and_sat_termination_04.smt2
-
         const std::string q_open = R"(
             (set-logic UFLIA)
             (declare-fun P (Int) Bool)
@@ -337,16 +326,8 @@ void test_quantified_arrays_dt_strings() {
     }
 
     // 5b. Array select refutation with OUT-scope index 3.
-    {
-        // Moved to tests/regress/sygus_inst/unit_quantified_arrays_dt_strings_01.smt2
-    }
 
     // 5c. Datatypes: UNSAT refutation via (succ zero) and SAT termination via exhaustive testers.
-    {
-        // Moved to tests/regress/sygus_inst/unit_quantified_arrays_dt_strings_02.smt2
-
-        // Moved to tests/regress/sygus_inst/unit_quantified_arrays_dt_strings_03.smt2
-    }
 
     // 5d. Non-well-founded DT grammar safety (uninhabited uninterpreted sort inside DT):
     //     must safely skip non-well-founded grammar without crashing and still solve via E-matching/fallback.
@@ -367,16 +348,8 @@ void test_quantified_arrays_dt_strings() {
     }
 
     // 5e. Quantified Strings: empty-string refutation and substring/concat refutation.
-    {
-        // Moved to tests/regress/sygus_inst/unit_quantified_arrays_dt_strings_04.smt2
-
-        // Moved to tests/regress/sygus_inst/unit_quantified_arrays_dt_strings_05.smt2
-    }
 
     // 5f. Uninterpreted sort with OUT-scope ground constants.
-    {
-        // Moved to tests/regress/sygus_inst/unit_quantified_arrays_dt_strings_06.smt2
-    }
 
     std::cout << "[PASS] test_quantified_arrays_dt_strings\n";
     ++g_passed;
@@ -488,7 +461,6 @@ void test_options_and_incremental_push_pop() {
     std::cout << "[PASS] test_options_and_incremental_push_pop\n";
     ++g_passed;
 }
-
 } // namespace
 
 int run_sygus_inst_tests() {

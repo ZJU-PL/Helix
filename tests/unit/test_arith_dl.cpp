@@ -145,8 +145,6 @@ static void test_diff_logic_and_transitive_prop() {
     std::string rr_fw = run_smt2(rdl_sat, {{":diff-logic-fast", "true"}});
     CHECK(rr_fw.find("sat") != std::string::npos && rr_fw.find("error") == std::string::npos);
 
-    // Moved to tests/regress/arith/diff_logic_and_transitive_prop_01.smt2
-
     const std::string tp_smt = R"(
         (set-logic QF_LIA)
         (declare-const x Int) (declare-const y Int) (declare-const z Int)
@@ -157,8 +155,6 @@ static void test_diff_logic_and_transitive_prop() {
     )";
     CHECK(trim(run_smt2(tp_smt, {{":la-transitive-prop", "true"}})) == "unsat");
     CHECK(trim(run_smt2(tp_smt, {{":la-transitive-prop", "false"}})) == "unsat");
-
-    // Moved to tests/regress/arith/diff_logic_and_transitive_prop_02.smt2
 
     std::cout << "[PASS] test_diff_logic_and_transitive_prop\n";
     ++g_passed;
@@ -347,9 +343,6 @@ static void test_diff_logic_yices_parity() {
     }
 
     // 6. Clean fallback on INT64 overflow, > 4096 vars, non-DL terms, cores, and proofs.
-    // Moved to tests/regress/arith/diff_logic_yices_parity_01.smt2
-
-    // Moved to tests/regress/arith/diff_logic_yices_parity_02.smt2
 
     const std::string idl_core_fallback = R"(
         (set-logic QF_IDL)
@@ -365,11 +358,8 @@ static void test_diff_logic_yices_parity() {
     CHECK(r_core.find("unsat\n") == 0 && r_core.find("a1") != std::string::npos &&
           r_core.find("a2") != std::string::npos);
 
-    // Moved to tests/regress/arith/diff_logic_yices_parity_03.smt2
-
     // Regression (fuzz_dl seed=42180, 42192): non-small axiom costs (e.g. INT64_MIN, -2^64)
     // must set overflow_ and fall back cleanly to LinArSolve instead of being dropped.
-    // Moved to tests/regress/arith/diff_logic_yices_parity_04.smt2
 
     // Regression (fuzz_dl seed=45562 & 42928): tautology assumption or redundant singleton
     // assumption when base assertions are already unsat must return () under :core.minimize.
@@ -420,9 +410,6 @@ static void test_diff_logic_yices_parity() {
 
     // Regression: numeric ITE inside comparisons must fall back cleanly to LinArSolve
     // instead of treating (ite b x y) as an unconstrained opaque DL vertex.
-    // Moved to tests/regress/arith/diff_logic_yices_parity_05.smt2
-
-    // Moved to tests/regress/arith/diff_logic_yices_parity_06.smt2
 
     // Regression: DiffLogicSolver::evaluate must handle numeric ITE in get-value.
     const std::string rdl_get_value_ite = R"(
@@ -500,10 +487,7 @@ static void test_diff_logic_yices_parity() {
     std::string r_qm = trim(run_smt2(idl_quoted_model, {{":diff-logic-fast", "true"}}));
     CHECK(r_qm.find("(define-fun |a b| () Int (- 5))") != std::string::npos);
 
-    // Moved to tests/regress/arith/diff_logic_yices_parity_07.smt2
-
     // Regression: completeness_ must reset across calls so recovery after rlimit/timeout returns sat.
-    // Moved to tests/regress/arith/diff_logic_yices_parity_08.smt2
 
     // Adaptive routing policy checks (Yices2-style RDL density/size dispatch + IDL full cap).
     CHECK(dl::DiffLogicSolver::should_use_fw(false, 150, 200, 50));      // small RDL -> FW
@@ -669,9 +653,6 @@ static void test_nl_shared_terms_in_nelson_oppen() {
     // Regression (Iter 6 CHK_QF_AUFNIA): nonlinear terms only equated via CClosure/Arrays
     // (e.g. inside store(A, K, (* x x))) had no LA bounds/rows yet, so check_nelson_oppen()
     // skipped them and returned sat on unsat formulas like (select (store A K (* x x)) K) = 2.
-    // Moved to tests/regress/arith/nl_shared_terms_in_nelson_oppen_01.smt2
-
-    // Moved to tests/regress/arith/nl_shared_terms_in_nelson_oppen_02.smt2
 
     const std::string store_mul_abs_sat = R"(
         (set-option :produce-models true)
@@ -689,17 +670,9 @@ static void test_nl_shared_terms_in_nelson_oppen() {
 
     // Regression (Iter 33 CHK_QF_AUFLRA): multiple CC terms aliasing the same unconstrained
     // LinVar (e.g. r1 and (- (- r1)) or (+ r1 0.0)) must still be merged by check_nelson_oppen().
-    // Moved to tests/regress/arith/nl_shared_terms_in_nelson_oppen_03.smt2
-
-    // Moved to tests/regress/arith/nl_shared_terms_in_nelson_oppen_04.smt2
-
-    // Moved to tests/regress/arith/nl_shared_terms_in_nelson_oppen_05.smt2
 
     // Regression (Iter 54 CHK_QF_ANRA): div-by-zero model lookup must apply core_preproc
     // elim_defs_ (e.g. r4 -> r1 or r1 -> 0.0) before querying clausifier_.find_arith_aux().
-    // Moved to tests/regress/arith/nl_shared_terms_in_nelson_oppen_06.smt2
-
-    // Moved to tests/regress/arith/nl_shared_terms_in_nelson_oppen_07.smt2
 
     std::cout << "[PASS] test_nl_shared_terms_in_nelson_oppen\n";
     ++g_passed;
@@ -709,13 +682,6 @@ static void test_let_const_logic_validation_and_deep_define_fun() {
     // Regression (SMT-LIB QF_LRA LassoRanker): validate_term_for_logic must propagate
     // let-bound numeric constants (including simultaneous/chained bindings) so linear
     // products like (* x c) are accepted in QF_LRA/QF_LIA/QF_IDL.
-    // Moved to tests/regress/arith/let_const_logic_validation_and_deep_define_fun_01.smt2
-
-    // Moved to tests/regress/arith/let_const_logic_validation_and_deep_define_fun_02.smt2
-
-    // Moved to tests/regress/arith/let_const_logic_validation_and_deep_define_fun_03.smt2
-
-    // Moved to tests/regress/arith/let_const_logic_validation_and_deep_define_fun_04.smt2
 
     // Rejected assertion must prevent check-sat from unsoundly reporting sat.
     const std::string rejected_assert_no_sat = R"(
@@ -732,11 +698,6 @@ static void test_let_const_logic_validation_and_deep_define_fun() {
 
     // Regression (smtfuzz UFLIA/LIA): ground constant (abs ...), (div ...), (mod ...), (to_int ...)
     // inside `*` must be recognized as linear constants in linear logics.
-    // Moved to tests/regress/arith/let_const_logic_validation_and_deep_define_fun_05.smt2
-
-    // Moved to tests/regress/arith/let_const_logic_validation_and_deep_define_fun_06.smt2
-
-    // Moved to tests/regress/arith/let_const_logic_validation_and_deep_define_fun_07.smt2
 
     // Regression (SMT-LIB QF_UFLRA cpachecker-induction-svcomp14):
     // Deep define-fun chains must expand iteratively without stack overflow.

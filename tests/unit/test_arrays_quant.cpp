@@ -31,12 +31,6 @@ static void test_stratified_arrays() {
     CHECK(slt.finite_cardinality(bb, 16) == 4);
     CHECK(slt.finite_cardinality(bbi, 16) == 0);
 
-    // Moved to tests/regress/arrays_quant/stratified_arrays_01.smt2
-
-    // Moved to tests/regress/arrays_quant/stratified_arrays_02.smt2
-
-    // Moved to tests/regress/arrays_quant/stratified_arrays_03.smt2
-
     std::cout << "[PASS] test_stratified_arrays\n";
     ++g_passed;
 }
@@ -220,7 +214,6 @@ static void test_ematch_priority_scheduler() {
     CHECK(res[0].subst[vy] == b);
 
     // End-to-end multi-pattern quantified UNSAT with proofs enabled (verifies proof gen stays intact!)
-    // Moved to tests/regress/arrays_quant/ematch_priority_scheduler_01.smt2
 
     std::cout << "[PASS] test_ematch_priority_scheduler\n";
     ++g_passed;
@@ -229,18 +222,13 @@ static void test_ematch_priority_scheduler() {
 static void test_model_array_disambiguation_and_checked_eval() {
     // Regression 1 (Iter 5 CHK_QF_ALIA): distinct array index classes (B0 vs @diff(A0, A1))
     // must not both collapse to (const false) and overwrite select(A0, B0) in A0's model table.
-    // Moved to tests/regress/arrays_quant/model_array_disambiguation_and_checked_eval_01.smt2
 
     // Regression 2 (Iter 5 CHK_ALIA): eval_checked() must propagate verifiable=false through
     // store/select/unhandled applications containing non-Bool quantifiers rather than falling back
     // to evaluate() and substituting false for the quantifier.
-    // Moved to tests/regress/arrays_quant/model_array_disambiguation_and_checked_eval_02.smt2
 
     // Regression 3 (Iter 13 CHK_QF_AUFLIRA): unconstrained (to_real x) in array index must agree
     // with x (both 0-ary constants absent from CClosure and UF apps present in CClosure).
-    // Moved to tests/regress/arrays_quant/model_array_disambiguation_and_checked_eval_03.smt2
-
-    // Moved to tests/regress/arrays_quant/model_array_disambiguation_and_checked_eval_04.smt2
 
     // Regression 4 (Iter 13 ERR_UFLIRA): try_mbqi() default value for Int-sorted UF must be
     // integral even when max_num was bumped by a non-integral Real term.
@@ -257,9 +245,6 @@ static void test_model_array_disambiguation_and_checked_eval() {
 
     // Regression 5 (Iter 30 CHK_AUFLIA): array-indexed arrays B and store(B, k, v) in the same
     // store component must have extensionality enforced even without an explicit disequality.
-    // Moved to tests/regress/arrays_quant/model_array_disambiguation_and_checked_eval_05.smt2
-
-    // Moved to tests/regress/arrays_quant/model_array_disambiguation_and_checked_eval_06.smt2
 
     // Regression 6 (Iter 46 ERR_UFNIA): @qwitness_<sort> created for empty uninterpreted sorts
     // must carry UNINTERPRETEDINTERNAL so try_mbqi() collects and substitutes it before calling
@@ -282,16 +267,6 @@ static void test_model_array_disambiguation_and_checked_eval() {
     CHECK(r6.find("(error") == std::string::npos);
 
     std::cout << "[PASS] test_model_array_disambiguation_and_checked_eval\n";
-    ++g_passed;
-}
-
-static void test_weak_eq_reason_hash_regression() {
-    // Regression (SMT-LIB QF_AUFLIA swap_t1_pp_nf_ai_00010_002):
-    // Backtracking can replace the CC explanation justifying the same store-chain
-    // segment (e.g. from {=(x3,x2), =(x30,x29)} to {=(x3,x2)}). hash_weak_segment
-    // must include pr.true_reasons so row_seen_ never suppresses the valid lemma.
-    // Moved to tests/regress/arrays_quant/weak_eq_reason_hash_regression_01.smt2
-    std::cout << "[PASS] test_weak_eq_reason_hash_regression\n";
     ++g_passed;
 }
 
@@ -354,29 +329,6 @@ static void test_lia_bound_and_mbqi_regressions() {
     CHECK(r3.find("(error") == std::string::npos);
 
     std::cout << "[PASS] test_lia_bound_and_mbqi_regressions\n";
-    ++g_passed;
-}
-
-static void test_verit_trigger_selection() {
-    // 1. General trigger g(x) preferred over ground-specific f(x, 0) / f(x, a) (unsat via g(b) -> f(b, 0)).
-    // Moved to tests/regress/arrays_quant/verit_trigger_selection_01.smt2
-
-    // 2. Clean non-looping trigger Q(x) avoids looping trigger P(x) in `Q(x) /\ P(x) => P(s(x))`.
-    // Moved to tests/regress/arrays_quant/verit_trigger_selection_02.smt2
-
-    // 3. Standalone inductive rule P(x) => P(s(x)) retains forward chaining from P(c).
-    // Moved to tests/regress/arrays_quant/verit_trigger_selection_03.smt2
-
-    // 4. Arithmetic inductive rule P(x) => P(x + 1) retains forward chaining from P(0) (not beaten by P(x+1)).
-    // Moved to tests/regress/arrays_quant/verit_trigger_selection_04.smt2
-
-    // 5. Multi-pattern fallback covering 2 variables when no single trigger covers both.
-    // Moved to tests/regress/arrays_quant/verit_trigger_selection_05.smt2
-
-    // 6. Nested forall joined by tidy_quantifiers + clean trigger yields exact sat/unsat.
-    // Moved to tests/regress/arrays_quant/verit_trigger_selection_06.smt2
-
-    std::cout << "[PASS] test_verit_trigger_selection\n";
     ++g_passed;
 }
 
@@ -518,9 +470,6 @@ static void test_ematch_upgrade_and_push_pop() {
     }
 
     // 4. End-to-end arithmetic-offset :pattern `f(x + 1)` matching ground `f(a)` with proofs checked!
-    {
-        // Moved to tests/regress/arrays_quant/ematch_upgrade_and_push_pop_01.smt2
-    }
 
     std::cout << "[PASS] test_ematch_upgrade_and_push_pop\n";
     ++g_passed;
@@ -528,19 +477,10 @@ static void test_ematch_upgrade_and_push_pop() {
 
 static void test_cegqi_unsat_soundness_and_proofs() {
     // 1. LIA symbolic bound projection: `a < b /\ forall x. (a <= x => b <= x)` -> UNSAT with checked proof!
-    {
-        // Moved to tests/regress/arrays_quant/cegqi_unsat_soundness_and_proofs_01.smt2
-    }
 
     // 2. LIA non-unit coefficient (|c| > 1): `forall x. not (2 * x = 6)` -> UNSAT with checked proof!
-    {
-        // Moved to tests/regress/arrays_quant/cegqi_unsat_soundness_and_proofs_02.smt2
-    }
 
     // 3. LRA dense midpoint CEGQI: `a < b /\ forall x. (a < x => b < x)` -> UNSAT with checked proof!
-    {
-        // Moved to tests/regress/arrays_quant/cegqi_unsat_soundness_and_proofs_03.smt2
-    }
 
     // 4. UFLIA bounded interval quantifier with UNSAT core checking!
     {
@@ -564,14 +504,8 @@ static void test_cegqi_unsat_soundness_and_proofs() {
     }
 
     // 5. UFDTLIA datatype constructor/tester CEGQI with checked proof!
-    {
-        // Moved to tests/regress/arrays_quant/cegqi_unsat_soundness_and_proofs_04.smt2
-    }
 
     // 6. BV triggerless quantifier CEGQI (`forall x:BV8. x != 0 /\ x != ~0` -> UNSAT).
-    {
-        // Moved to tests/regress/arrays_quant/cegqi_unsat_soundness_and_proofs_05.smt2
-    }
 
     // 7. SAT soundness preservation: CEGQI must NEVER mark SAT unsoundly and MUST preserve
     //    `--check-models` / `:model-check-mode true` on SAT quantified formulas!
@@ -656,9 +590,7 @@ int run_arrays_quant_tests() {
     test_ground_term_rl_ordering();
     test_ematch_priority_scheduler();
     test_model_array_disambiguation_and_checked_eval();
-    test_weak_eq_reason_hash_regression();
     test_lia_bound_and_mbqi_regressions();
-    test_verit_trigger_selection();
     test_ematch_upgrade_and_push_pop();
     test_cegqi_unsat_soundness_and_proofs();
     test_yinyang_fuzzy_regressions();

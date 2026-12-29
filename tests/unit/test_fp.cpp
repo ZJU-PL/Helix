@@ -22,7 +22,6 @@
 using namespace helix;
 
 namespace {
-
 void chk(bool cond, const char* msg) {
     if (!cond) {
         std::cerr << "FAIL test_fp: " << msg << "\n";
@@ -298,63 +297,16 @@ void test_fp_value_exhaustive_mpfr_vs_symfpu() {
 // =========================================================================
 // 2. Symbolic Word-Blasting & IEEE-754 Semantics
 // =========================================================================
-void test_fp_word_blasting_and_ieee_semantics() {
-    // 2a. Non-associativity of FP addition (SAT with model-check)
-    {
-        // Moved to tests/regress/fp/unit_fp_word_blasting_and_ieee_semantics_01.smt2
-    }
-
-    // 2b. Commutativity of FP addition (UNSAT negation, incl. NaN & signed zeros!)
-    {
-        // Moved to tests/regress/fp/unit_fp_word_blasting_and_ieee_semantics_02.smt2
-    }
-
-    // 2c. FMA differs from mul + add (single rounding vs double rounding)
-    {
-        // Moved to tests/regress/fp/unit_fp_word_blasting_and_ieee_semantics_03.smt2
-    }
-
-    // 2d. Single SMT-LIB NaN value & signed zero equality distinction
-    {
-        // Moved to tests/regress/fp/unit_fp_word_blasting_and_ieee_semantics_04.smt2
-    }
-
-    // 2e. Symbolic sqrt, rem, roundToIntegral, conversions, chainable comparisons
-    {
-        // Moved to tests/regress/fp/unit_fp_word_blasting_and_ieee_semantics_05.smt2
-    }
-
-    // 2f. Symbolic RM with constant Real in to_fp (5-way ITE elimination)
-    {
-        // Moved to tests/regress/fp/unit_fp_word_blasting_and_ieee_semantics_06.smt2
-    }
-
-    // 2g. 1-bit BV <-> FP conversions (signed: 0 -> +0, 1 -> -1; unsigned: 0 -> +0, 1 -> +1)
-    {
-        // Moved to tests/regress/fp/unit_fp_word_blasting_and_ieee_semantics_07.smt2
-    }
-
-    std::cout << "[PASS] test_fp_word_blasting_and_ieee_semantics\n";
-}
 
 // =========================================================================
 // 3. Partial Operators (fp.min / fp.max / fp.to_sbv / fp.to_ubv) & Congruence
 // =========================================================================
 void test_fp_partial_operators_and_congruence() {
     // 3a. fp.min(+0, -0) can be BOTH +0 and -0, and nothing else
-    {
-        // Moved to tests/regress/fp/unit_fp_partial_operators_and_congruence_01.smt2
-    }
 
     // 3b. fp.min congruence: identical arguments must match, swapped (+0,-0) vs (-0,+0) may differ
-    {
-        // Moved to tests/regress/fp/unit_fp_partial_operators_and_congruence_02.smt2
-    }
 
     // 3c. fp.to_sbv / fp.to_ubv unspecified on NaN / +oo / out-of-range + congruence
-    {
-        // Moved to tests/regress/fp/unit_fp_partial_operators_and_congruence_03.smt2
-    }
 
     // 3d. Model hygiene: internal @fp_* helper symbols must NEVER leak into get-model
     {
@@ -422,9 +374,6 @@ void test_fp_rewriter_rules() {
     chk(rw.rewrite(th.mk_distinct(rms)) == th.false_term(), "distinct on 6 RMs rewrites to false");
 
     // 5 distinct RMs is SAT; 6 distinct RMs is UNSAT
-    {
-        // Moved to tests/regress/fp/unit_fp_rewriter_rules_01.smt2
-    }
 
     // Small FP (2,2) has 15 distinct SMT-LIB values (16 bit patterns minus 1 duplicate NaN)
     {
@@ -450,14 +399,8 @@ void test_fp_rewriter_rules() {
 // =========================================================================
 void test_fp_logics_incremental_arrays_uf_quant() {
     // 5a. Finite-domain Array extensionality over RoundingMode (size 5)
-    {
-        // Moved to tests/regress/fp/unit_fp_logics_incremental_arrays_uf_quant_01.smt2
-    }
 
     // 5b. Combined QF_AUFBVFP with UF + Array + BV + FP + get-value + model-check
-    {
-        // Moved to tests/regress/fp/unit_fp_logics_incremental_arrays_uf_quant_02.smt2
-    }
 
     // 5c. Incremental push/pop, check-sat-assuming, unsat-core, unsat-assumptions
     {
@@ -497,16 +440,9 @@ void test_fp_logics_incremental_arrays_uf_quant() {
 
     // 5d. Quantified FP: finite-domain RM + tiny FP (2,2) + MBQI on Float16
     {
-        // Moved to tests/regress/fp/unit_fp_logics_incremental_arrays_uf_quant_03.smt2
-    }
-    {
-        // Moved to tests/regress/fp/unit_fp_logics_incremental_arrays_uf_quant_04.smt2
     }
 
     // 5e. Logic ALL with FP & empty-assertion FP script
-    {
-        // Moved to tests/regress/fp/unit_fp_logics_incremental_arrays_uf_quant_05.smt2
-    }
     {
         std::string res = run_smt(
             "(set-logic QF_FP)\n"
@@ -525,14 +461,8 @@ void test_fp_logics_incremental_arrays_uf_quant() {
 // =========================================================================
 void test_fp_soundness_guards() {
     // 6a. fp.to_real with symbolic Real MUST return unknown (never unsound sat/unsat)
-    {
-        // Moved to tests/regress/fp/unit_fp_soundness_guards_01.smt2
-    }
 
     // 6b. Symbolic Real inside to_fp MUST return unknown
-    {
-        // Moved to tests/regress/fp/unit_fp_soundness_guards_02.smt2
-    }
 
     // 6c. Mixed FP + Int arithmetic MUST return unknown (never silently drop FP!)
     {
@@ -546,14 +476,8 @@ void test_fp_soundness_guards() {
         chk(trim(res) == "unknown" || trim(res) == "unsat",
             "mixed FP + Int must never return unsound sat");
     }
-    {
-        // Moved to tests/regress/fp/unit_fp_soundness_guards_03.smt2
-    }
 
     // 6d. FP + :produce-proofs true must not crash or lie
-    {
-        // Moved to tests/regress/fp/unit_fp_soundness_guards_04.smt2
-    }
 
     // 6e. Invalid FP sorts / logics rejected cleanly by parser/theory
     for (const std::string& bad : {
@@ -577,9 +501,6 @@ void test_fp_edge_case_regressions() {
     using fp::RoundingMode;
 
     // 7a. Array + FP extensionality fresh diff witness during refine_model()
-    {
-        // Moved to tests/regress/fp/unit_fp_edge_case_regressions_01.smt2
-    }
     // Full 15-element extensionality over (_ FloatingPoint 2 2) -> UNSAT
     {
         std::ostringstream ss;
@@ -630,10 +551,6 @@ void test_fp_edge_case_regressions() {
 
     // 7d. Quantified FP with finite out-of-range fp.to_sbv & fp.to_ubv (no spurious MBQI CE!)
     {
-        // Moved to tests/regress/fp/unit_fp_edge_case_regressions_02.smt2
-    }
-    {
-        // Moved to tests/regress/fp/unit_fp_edge_case_regressions_03.smt2
     }
 
     // 7e. Dynamic SymFPU fallback for eb >= 59 inside MPFR-enabled build + from_rational_pow2
@@ -650,14 +567,9 @@ void test_fp_edge_case_regressions() {
         chk(p2_ovf.is_inf() && p2_ovf.is_pos(), "from_rational_pow2(8,24, 1 * 2^2000000) overflows to +oo");
         FpValue p2_und = FpValue::from_rational_pow2(8, 24, RoundingMode::RNE, Rational::one(), INT64_MIN);
         chk(p2_und.is_zero() && p2_und.is_pos(), "from_rational_pow2 INT64_MIN underflows cleanly");
-
-        // Moved to tests/regress/fp/unit_fp_edge_case_regressions_04.smt2
     }
 
     // 7f. Exact subnormal RNA vs RNE half-ULP tie-breaking in Float16
-    {
-        // Moved to tests/regress/fp/unit_fp_edge_case_regressions_05.smt2
-    }
 
     std::cout << "[PASS] test_fp_edge_case_regressions\n";
 }
@@ -870,16 +782,8 @@ void test_fp_omt_model_eval_and_let_define_fun() {
 
     // 8d. let-bound and define-fun constant Real expressions inside ((_ to_fp eb sb) rm r)
     {
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_01.smt2
     }
     {
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_02.smt2
-    }
-    {
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_03.smt2
-    }
-    {
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_04.smt2
     }
     // Negative soundness guards for symbolic Real via let / define-fun -> MUST stay unknown
     for (const std::string& script : {
@@ -951,9 +855,6 @@ void test_fp_omt_model_eval_and_let_define_fun() {
         chk(res.find("sat\n") == 0 && res.find("(as @") == std::string::npos,
             "ModelBuilder datatype distinct values with FP/RM fields emit concrete FP/RM literals");
     }
-    {
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_05.smt2
-    }
 
     // 8f. Deep shared let-DAG expansion, lexical shadowing, FP comm canonicalization, and 2-stage divider
     {
@@ -983,17 +884,12 @@ void test_fp_omt_model_eval_and_let_define_fun() {
     }
     {
         // Lexical shadowing across nested let scopes for FP & BV terms
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_06.smt2
     }
     {
         // Commutative canonicalization of fp.add / fp.mul / fp.fma (and non-commutativity of fp.min/max on +/-0)
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_07.smt2
-
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_08.smt2
     }
     {
         // Float32 chained fp.div (exercises eager 2-stage 52-bit divider + shared udiv/urem cache)
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_09.smt2
     }
 
     // 8g. Statically-eliminable lambdas across QF_ABV, QF_ABVFP, incremental push/pop,
@@ -1059,13 +955,11 @@ void test_fp_omt_model_eval_and_let_define_fun() {
     }
     {
         // Quantified ABVFP with statically-eliminable lambda & top-level lambda alias
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_10.smt2
     }
     {
         // Soundness guards: inequivalent FP lambda equality refuted by concrete probing,
         // non-eliminable FP lambda equality agreeing on probes MUST return unknown (not unsound sat),
         // cyclic lambda alias MUST NOT infinite loop, and cross-level incremental alias MUST be sound!
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_11.smt2
 
         std::string ne_fp_guard = run_smt(
             "(set-logic QF_ABVFP)\n"
@@ -1074,28 +968,18 @@ void test_fp_omt_model_eval_and_let_define_fun() {
             "(check-sat)\n", false);
         chk_s(trim(ne_fp_guard) == "unknown" || trim(ne_fp_guard) == "unsat",
               "non-eliminable FP lambda eq agreeing on probes must not return sat, got: " + ne_fp_guard);
-
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_12.smt2
-
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_13.smt2
     }
 
     // 8h. BvArraySolver Read-over-Lambda, distinct extensionality, and positive-eq soundness guard
     {
         // Disjunctive Read-over-Lambda (non-statically-eliminable): UNSAT & SAT with --check-models
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_14.smt2
 
         // Disjunction of two different lambdas: probing refutes simultaneous equality -> clean SAT
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_15.smt2
-
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_16.smt2
 
         // Negative-equality (`distinct`) extensionality over lambdas & store-over-lambda
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_17.smt2
 
         // Positive-equality between two distinct FP lambdas: probing refutes 1.0 == 2.0 -> unsat;
         // lambdas agreeing at probe points (#x00, #x01) but differing at #x55 MUST stay unknown!
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_18.smt2
 
         std::string pos_guard = run_smt(
             "(set-logic QF_ABVFP)\n"
@@ -1119,29 +1003,23 @@ void test_fp_omt_model_eval_and_let_define_fun() {
     // 8i. BvQuantSolver NaN-aware to_fp/(fp ...) DER + alternating quantifiers + partial FP ops in MBQI
     {
         // NaN-aware soundness: x = NaN must satisfy `(exists v. (= x (fp ... v)) and exp(v) == all1 and sig(v) != 0)`
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_19.smt2
 
         // Alternating forall/exists with (fp ...) bijection (mirrors SV-COMP BVFP benchmarks)
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_20.smt2
     }
 
     // 8j. Float32/Float64 wide mul/div 2-tier lazy BV abstraction + eager-probe fallback + push/pop
     {
         // Incremental push/pop with Float32 chained fp.mul & fp.div (exercises lazy path on level >= 1)
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_21.smt2
 
         // Single-query Float32 UNSAT chain with many fp.mul/fp.div (exercises eager probe -> lazy CEGAR fallback)
-        // Moved to tests/regress/fp/unit_fp_omt_model_eval_and_let_define_fun_22.smt2
     }
 
     std::cout << "[PASS] test_fp_omt_model_eval_and_let_define_fun\n";
 }
-
 }  // namespace
 
 int run_fp_tests() {
     test_fp_value_exhaustive_mpfr_vs_symfpu();
-    test_fp_word_blasting_and_ieee_semantics();
     test_fp_partial_operators_and_congruence();
     test_fp_rewriter_rules();
     test_fp_logics_incremental_arrays_uf_quant();

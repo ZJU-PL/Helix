@@ -276,85 +276,10 @@ static void test_smt2_qf_nra_algebraic() {
     ++g_passed;
 }
 
-static void test_smt2_qf_nra_cad_conflicts() {
-    // Disjoint circle and line
-    // Moved to tests/regress/mcsat/smt2_qf_nra_cad_conflicts_01.smt2
-
-    // Hyperbola xy = 1 with x = 0 (vanishing leading coefficient)
-    // Moved to tests/regress/mcsat/smt2_qf_nra_cad_conflicts_02.smt2
-
-    // Real division by zero congruence
-    // Moved to tests/regress/mcsat/smt2_qf_nra_cad_conflicts_03.smt2
-
-    // Non-zero real division SAT with model check
-    // Moved to tests/regress/mcsat/smt2_qf_nra_cad_conflicts_04.smt2
-
-    std::cout << "[PASS] test_smt2_qf_nra_cad_conflicts\n";
-    ++g_passed;
-}
-
-static void test_smt2_qf_nia_diophantine() {
-    // Pythagorean triple SAT with model check
-    // Moved to tests/regress/mcsat/smt2_qf_nia_diophantine_01.smt2
-
-    // Sum of 3 squares: x^2 + y^2 + z^2 = 194 -> SAT
-    // Moved to tests/regress/mcsat/smt2_qf_nia_diophantine_02.smt2
-
-    // Prime 7 factoring UNSAT
-    // Moved to tests/regress/mcsat/smt2_qf_nia_diophantine_03.smt2
-
-    // Linear Diophantine GCD UNSAT
-    // Moved to tests/regress/mcsat/smt2_qf_nia_diophantine_04.smt2
-
-    // Quadratic modular UNSAT: x^2 + y^2 = 4z + 3
-    // Moved to tests/regress/mcsat/smt2_qf_nia_diophantine_05.smt2
-
-    std::cout << "[PASS] test_smt2_qf_nia_diophantine\n";
-    ++g_passed;
-}
-
-static void test_smt2_qf_nia_div_mod_abs() {
-    // Euclidean div/mod with positive & negative divisors
-    // Moved to tests/regress/mcsat/smt2_qf_nia_div_mod_abs_01.smt2
-
-    // Symbolic divisor & divisible: |a| = 15, -10 < b < 0, (mod a b) = 2 is UNSAT (no divisor of 13 or 17 in [1,9])
-    // Moved to tests/regress/mcsat/smt2_qf_nia_div_mod_abs_02.smt2
-
-    // Symbolic divisor & divisible SAT: a = 15, b = -7 => 15 = (-7)*(-2) + 1
-    // Moved to tests/regress/mcsat/smt2_qf_nia_div_mod_abs_03.smt2
-
-    // Division-by-zero congruence on div & mod
-    // Moved to tests/regress/mcsat/smt2_qf_nia_div_mod_abs_04.smt2
-
-    // Large constant-modulus congruence (linear_sea.ch pattern)
-    // Moved to tests/regress/mcsat/smt2_qf_nia_div_mod_abs_05.smt2
-
-    std::cout << "[PASS] test_smt2_qf_nia_div_mod_abs\n";
-    ++g_passed;
-}
-
-static void test_smt2_qf_nira_mixed() {
-    // to_int floor semantics on negative non-integer
-    // Moved to tests/regress/mcsat/smt2_qf_nira_mixed_01.smt2
-
-    // is_int with irrational square root -> UNSAT
-    // Moved to tests/regress/mcsat/smt2_qf_nira_mixed_02.smt2
-
-    // Mixed to_real & is_int SAT with model verification
-    // Moved to tests/regress/mcsat/smt2_qf_nira_mixed_03.smt2
-
-    std::cout << "[PASS] test_smt2_qf_nira_mixed\n";
-    ++g_passed;
-}
-
 static void test_smt2_ite_and_deep_let() {
     // Nested arith ITE inside nonlinear polynomial + preprocessor interaction
-    // Moved to tests/regress/mcsat/smt2_ite_and_deep_let_01.smt2
-
-    // Moved to tests/regress/mcsat/smt2_ite_and_deep_let_02.smt2
 
     // define-fun + distinct + chainable inequalities + xor + =>
-    // Moved to tests/regress/mcsat/smt2_ite_and_deep_let_03.smt2
 
     // Deeply nested let chain (3000 levels) - regression test against stack overflow
     {
@@ -375,8 +300,6 @@ static void test_smt2_ite_and_deep_let() {
 }
 
 static void test_smt2_incremental_and_assumptions() {
-    // Moved to tests/regress/mcsat/smt2_incremental_and_assumptions_01.smt2
-
     // check-sat-assuming + get-unsat-assumptions
     const std::string assumps = R"(
         (set-logic QF_NRA)
@@ -397,7 +320,6 @@ static void test_smt2_incremental_and_assumptions() {
     CHECK(out.rfind("sat") != std::string::npos);
 
     // reset-assertions
-    // Moved to tests/regress/mcsat/smt2_incremental_and_assumptions_02.smt2
 
     std::cout << "[PASS] test_smt2_incremental_and_assumptions\n";
     ++g_passed;
@@ -405,15 +327,10 @@ static void test_smt2_incremental_and_assumptions() {
 
 static void test_smt2_options_and_edge_cases() {
     // :mcsat=on forces MCSAT on QF_LRA / QF_LIA
-    // Moved to tests/regress/mcsat/smt2_options_and_edge_cases_01.smt2
-
-    // Moved to tests/regress/mcsat/smt2_options_and_edge_cases_02.smt2
 
     // :mcsat=off falls back to CDCL(T) nonlinear solver
-    // Moved to tests/regress/mcsat/smt2_options_and_edge_cases_03.smt2
 
     // :mcsat-na-mgcd and :mcsat-na-nlsat options
-    // Moved to tests/regress/mcsat/smt2_options_and_edge_cases_04.smt2
 
     // Edge cases: empty assertions, true, false, unconstrained variables in get-model, ALL logic
     CHECK(trim(run_smt2("(set-logic QF_NRA)(check-sat)")) == "sat");
@@ -433,7 +350,6 @@ static void test_smt2_options_and_edge_cases() {
     CHECK(unconst.find("define-fun b") != std::string::npos);
 
     // ALL logic with nonlinear arithmetic routes to MCSAT in auto mode
-    // Moved to tests/regress/mcsat/smt2_options_and_edge_cases_05.smt2
 
     std::cout << "[PASS] test_smt2_options_and_edge_cases\n";
     ++g_passed;
@@ -441,12 +357,8 @@ static void test_smt2_options_and_edge_cases() {
 
 static void test_mcsat_review_regressions() {
     // 1. Preprocessor cyclic BOOL_EQ referencing ARITH_ITE (must be UNSAT, no stack overflow)
-    // Moved to tests/regress/mcsat/mcsat_review_regressions_01.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_review_regressions_02.smt2
 
     // Two-step mutual cycle through nested ARITH_ITE
-    // Moved to tests/regress/mcsat/mcsat_review_regressions_03.smt2
 
     // 2. Preprocessor model reconstruction for eliminated BOOL_VAR referencing ARITH_ITE
     {
@@ -484,7 +396,6 @@ static void test_mcsat_review_regressions() {
     }
 
     // 4. Unsynced push followed by pop preserves synced lower scopes
-    // Moved to tests/regress/mcsat/mcsat_review_regressions_04.smt2
 
     // 5. check_all_sat on QF_NRA with irrational roots
     {
@@ -1126,44 +1037,20 @@ static void test_bool_explain_evaluation_and_conflict() {
     // Regression: NaPlugin::learn() Pass 0 must not invoke LibPoly's
     // lp_polynomial_constraint_get_feasible_set on an already-assigned univariate
     // variable (LibPoly clears lp_assignment_[top] when isolating >= 2 roots).
-    {
-        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_01.smt2
-
-        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_02.smt2
-    }
 
     // Improvements regression tests:
     // 1. Algebraic model-check polynomial evaluation (must not blow up in lp_value_add)
-    {
-        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_03.smt2
-    }
 
     // 2. Direct constant-divisor div elimination (including negative dividend & negative divisor)
-    {
-        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_04.smt2
-
-        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_05.smt2
-    }
 
     // 3. Symbolic variable-divisor mod reduction (sound for both b != 0 and b == 0)
     {
-        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_06.smt2
-
         // When x2 = 0, (mod (+ (* x2 x1) 1) x2) = (mod 1 0), which is uninterpreted and CAN != 1!
-        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_07.smt2
     }
 
     // 4. Nested constant-modulus congruence collapse & small-modulus constant-residue detection
-    {
-        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_08.smt2
-
-        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_09.smt2
-    }
 
     // 5. Nonzero factor cancellation + sparse linear-in-v nonlinear-RHS elimination
-    {
-        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_10.smt2
-    }
 
     std::cout << "[PASS] test_bool_explain_evaluation_and_conflict\n";
     ++g_passed;
@@ -1171,14 +1058,8 @@ static void test_bool_explain_evaluation_and_conflict() {
 
 static void test_mcsat_eq_uf_basic() {
     // 1. Pure QF_UF (:mcsat=on): congruence chain, diamond, multi-arg, predicates, negated Bool args
-    // Moved to tests/regress/mcsat/mcsat_eq_uf_basic_01.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_eq_uf_basic_02.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_eq_uf_basic_03.smt2
 
     // Negated Bool argument inside UF
-    // Moved to tests/regress/mcsat/mcsat_eq_uf_basic_04.smt2
 
     // SAT QF_UF with get-model, get-value, TERM_ITE, distinct, and --check-models
     {
@@ -1210,7 +1091,6 @@ static void test_mcsat_eq_uf_basic() {
 
 static void test_mcsat_uf_nl_arith() {
     // 1. QF_UFNRA: algebraic root equality forces UF congruence!
-    // Moved to tests/regress/mcsat/mcsat_uf_nl_arith_01.smt2
 
     // 2. QF_UFNRA SAT with algebraic real args and algebraic real UF return + --check-models
     {
@@ -1229,20 +1109,12 @@ static void test_mcsat_uf_nl_arith() {
     }
 
     // 3. Compound polynomial argument purification in UF
-    // Moved to tests/regress/mcsat/mcsat_uf_nl_arith_02.smt2
 
     // 4. QF_UFNIA UNSAT & SAT with nonlinear arithmetic + UF
-    // Moved to tests/regress/mcsat/mcsat_uf_nl_arith_03.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_uf_nl_arith_04.smt2
 
     // 5. QF_UFNIRA mixed Int/Real: non-integer Real equated to Int must be UNSAT!
-    // Moved to tests/regress/mcsat/mcsat_uf_nl_arith_05.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_uf_nl_arith_06.smt2
 
     // 6. ROOT_ATOM + UF arithmetic propagation interaction
-    // Moved to tests/regress/mcsat/mcsat_uf_nl_arith_07.smt2
 
     std::cout << "[PASS] test_mcsat_uf_nl_arith\n";
     ++g_passed;
@@ -1250,16 +1122,8 @@ static void test_mcsat_uf_nl_arith() {
 
 static void test_mcsat_weq_arrays() {
     // 1. ROW1 & ROW2 & multi-step weak-eq chain (QF_AX, :mcsat=on)
-    // Moved to tests/regress/mcsat/mcsat_weq_arrays_01.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_weq_arrays_02.smt2
 
     // 2. Extensionality (EXT): store-select identity, commuting stores, double-write
-    // Moved to tests/regress/mcsat/mcsat_weq_arrays_03.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_weq_arrays_04.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_weq_arrays_05.smt2
 
     // 3. Extensionality SAT: distinguishable arrays with --check-models & get-model
     {
@@ -1281,27 +1145,14 @@ static void test_mcsat_weq_arrays() {
     }
 
     // 4. CONST_ARRAY: ROW_CONST, EXT_CONST, infinite index impossibility
-    // Moved to tests/regress/mcsat/mcsat_weq_arrays_06.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_weq_arrays_07.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_weq_arrays_08.smt2
 
     // 5. Finite Bool-indexed arrays (EXT_BOOL): 5 distinct (Array Bool Bool) is UNSAT, 4 is SAT!
-    // Moved to tests/regress/mcsat/mcsat_weq_arrays_09.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_weq_arrays_10.smt2
 
     // 6. Bool-codomain pigeonhole: 3 distinct arrays differing at a single index over Bool -> UNSAT!
-    // Moved to tests/regress/mcsat/mcsat_weq_arrays_11.smt2
 
     // 7. Nested arrays (Array Int (Array Int Int))
-    // Moved to tests/regress/mcsat/mcsat_weq_arrays_12.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_weq_arrays_13.smt2
 
     // 8. Combined QF_AUFNRA & QF_AUFNIA (NL arith + UF + Arrays)
-    // Moved to tests/regress/mcsat/mcsat_weq_arrays_14.smt2
 
     {
         std::string out = run_smt2(R"(
@@ -1329,10 +1180,8 @@ static void test_mcsat_weq_arrays() {
 
 static void test_mcsat_uf_weq_incremental() {
     // 1. Push/pop with UF, Arrays, and ROW1 inside popped scope
-    // Moved to tests/regress/mcsat/mcsat_uf_weq_incremental_01.smt2
 
     // 2. Incremental variable elimination in batch 1, then UF references that variable in batch 2!
-    // Moved to tests/regress/mcsat/mcsat_uf_weq_incremental_02.smt2
 
     // 3. check-sat-assuming + get-unsat-assumptions on QF_UFNRA
     {
@@ -1358,23 +1207,18 @@ static void test_mcsat_uf_weq_incremental() {
 
     // 4. Regression: [backjump-learn] must resolve theory propagation in NaPlugin eval conflicts
     //    (must not stop on tautology P \/ ~P and falsely declare UNSAT).
-    // Moved to tests/regress/mcsat/mcsat_uf_weq_incremental_03.smt2
 
     // 5. Regression: Preprocessor must not eliminate v = (select (select a i) j) and drop the select
     //    from McsatSolver (would break model construction / --check-models).
-    // Moved to tests/regress/mcsat/mcsat_uf_weq_incremental_04.smt2
 
     // 6. Regression (yinyang opfuzz Y4b): Preprocessor must not eliminate Bool vars
     //    defined in terms of SELECT/UF terms (ModelEvaluator would default them to false).
-    // Moved to tests/regress/mcsat/mcsat_uf_weq_incremental_05.smt2
 
     // 7. Regression (yinyang opfuzz Y4a): Bool-indexed array extensionality separation
     //    in HelixMcsatBridge::ensure_uf_array_model.
-    // Moved to tests/regress/mcsat/mcsat_uf_weq_incremental_06.smt2
 
     // 8. Regression (yinyang C2 - ufnra_00 stack overflow): Preprocessor must not create
     //    indirect substitution cycles (x -> y, y -> x) across incremental UF re-materialization.
-    // Moved to tests/regress/mcsat/mcsat_uf_weq_incremental_07.smt2
 
     std::cout << "[PASS] test_mcsat_uf_weq_incremental\n";
     ++g_passed;
@@ -1421,24 +1265,16 @@ static void test_mcsat_na_bound() {
 
     // 3. :mcsat-na-bound-min and :mcsat-na-bound-max semantics.
     //    x >= 10 /\ x^2 = 100 -> SAT with max=10, UNSAT with max=9.
-    // Moved to tests/regress/mcsat/mcsat_na_bound_01.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_na_bound_02.smt2
 
     // Direct definitional equality (= x 5) must also respect :mcsat-na-bound-max 3 when :mcsat=on.
-    // Moved to tests/regress/mcsat/mcsat_na_bound_03.smt2
 
     // min > max is immediately UNSAT.
-    // Moved to tests/regress/mcsat/mcsat_na_bound_04.smt2
 
     // min <= max with feasible solution in range.
-    // Moved to tests/regress/mcsat/mcsat_na_bound_05.smt2
 
     // 4. UNSAT QF_NRA with unbounded na_bound (soundness/completeness check).
-    // Moved to tests/regress/mcsat/mcsat_na_bound_06.smt2
 
     // 5. Incremental push/pop with :mcsat-na-bound true.
-    // Moved to tests/regress/mcsat/mcsat_na_bound_07.smt2
 
     std::cout << "[PASS] test_mcsat_na_bound\n";
     ++g_passed;
@@ -1519,21 +1355,14 @@ static void test_mcsat_l2o() {
     }
 
     // 2. End-to-end SMT-LIB QF_NRA SAT & UNSAT with :mcsat-l2o true.
-    // Moved to tests/regress/mcsat/mcsat_l2o_01.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_l2o_02.smt2
 
     // 3. End-to-end SMT-LIB QF_NIA with :mcsat-l2o true, ARITH_ITE, XOR, and incremental push/pop.
-    // Moved to tests/regress/mcsat/mcsat_l2o_03.smt2
 
     // 4. Graceful skip on QF_UFNRA when :mcsat-l2o true is set globally.
-    // Moved to tests/regress/mcsat/mcsat_l2o_04.smt2
 
     // 5. Combined :mcsat-l2o true + :mcsat-na-bound true on QF_NRA and QF_NIA.
-    // Moved to tests/regress/mcsat/mcsat_l2o_05.smt2
 
     // 6. check-sat-assuming with :mcsat-l2o true.
-    // Moved to tests/regress/mcsat/mcsat_l2o_06.smt2
 
     std::cout << "[PASS] test_mcsat_l2o\n";
     ++g_passed;
@@ -1577,7 +1406,6 @@ static void test_mcsat_fm_resolution_fast_path() {
     }
 
     // 3. SAT system with FM conflicts during search (verify soundness & exact model!).
-    // Moved to tests/regress/mcsat/mcsat_fm_resolution_fast_path_01.smt2
 
     std::cout << "[PASS] test_mcsat_fm_resolution_fast_path\n";
     ++g_passed;
@@ -1673,10 +1501,8 @@ static void test_mcsat_equality_sensitivity() {
     }
 
     // 3. Array passed as UF argument -> array sort IS equality-sensitive via congruence -> UNSAT!
-    // Moved to tests/regress/mcsat/mcsat_equality_sensitivity_01.smt2
 
     // 4. TERM_ITE over array sort marks array sort equality-sensitive -> sound UNSAT on const-array contradiction!
-    // Moved to tests/regress/mcsat/mcsat_equality_sensitivity_02.smt2
 
     std::cout << "[PASS] test_mcsat_equality_sensitivity\n";
     ++g_passed;
@@ -1712,27 +1538,16 @@ static void test_mcsat_finite_fields() {
 
     // 2. SMT-LIB QF_FF: all 3 literal syntaxes (#fKmP, (_ ffK p), (as ffK (_ FiniteField p))),
     //    all operators (ff.add, ff.sub, ff.neg, ff.mul, ff.bitsum, ite, distinct), quadratic residue/non-residue.
-    // Moved to tests/regress/mcsat/mcsat_finite_fields_01.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_finite_fields_02.smt2
 
     // 3. Algebraic multivariate conflicts:
     //    (a) a*x = 1 /\ a = 0 -> UNSAT (zero leading coefficient reduction)
-    // Moved to tests/regress/mcsat/mcsat_finite_fields_03.smt2
 
     //    (b) Multiplicity-2 root with disequality: (x - y)^2 = 0 /\ x != y -> UNSAT!
-    // Moved to tests/regress/mcsat/mcsat_finite_fields_04.smt2
 
     //    (c) Coupled nonlinear system over F_17: x + y = 5, x*y = 6 -> SAT ({2, 3}),
     //        and x + y = 1, x*y = 1 in F_5 -> x^2 - x + 1 = 0 has discriminant -3 = 2 (non-residue mod 5) -> UNSAT!
-    // Moved to tests/regress/mcsat/mcsat_finite_fields_05.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_finite_fields_06.smt2
 
     // 4. Small-field pigeonhole in F_2 and F_3.
-    // Moved to tests/regress/mcsat/mcsat_finite_fields_07.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_finite_fields_08.smt2
 
     // 5. 254-bit BN254 R1CS bit-decomposition circuit with ff.bitsum + model check!
     {
@@ -1757,12 +1572,8 @@ static void test_mcsat_finite_fields() {
     }
 
     // 6. Multiple distinct prime fields (F_5 and F_7) + ITE + incremental push/pop + assumptions!
-    // Moved to tests/regress/mcsat/mcsat_finite_fields_09.smt2
 
     // 7. Combined ALL: UF + Arrays over Finite Fields!
-    // Moved to tests/regress/mcsat/mcsat_finite_fields_10.smt2
-
-    // Moved to tests/regress/mcsat/mcsat_finite_fields_11.smt2
 
     std::cout << "[PASS] test_mcsat_finite_fields\n";
     ++g_passed;
@@ -1797,7 +1608,6 @@ static void test_mcsat_brown_ordering_and_icp() {
     }
 
     // SMT-LIB cubic + linear chain SAT/UNSAT with model verification.
-    // Moved to tests/regress/mcsat/mcsat_brown_ordering_and_icp_01.smt2
 
     // 2. Base-level Candidate ICP in NaPlugin::learn():
     //    (a) Multi-round chained inequality contraction (beyond single-constraint infer_bounds & Pass 1):
@@ -1875,7 +1685,6 @@ static void test_mcsat_brown_ordering_and_icp() {
     }
 
     //    (d) Incremental push/pop + assumptions soundness with Candidate ICP.
-    // Moved to tests/regress/mcsat/mcsat_brown_ordering_and_icp_02.smt2
 
     std::cout << "[PASS] test_mcsat_brown_ordering_and_icp\n";
     ++g_passed;
@@ -1889,10 +1698,6 @@ int run_mcsat_tests() {
     test_mcsat_standalone_incremental_and_assumptions();
     test_mcsat_standalone_modes();
     test_smt2_qf_nra_algebraic();
-    test_smt2_qf_nra_cad_conflicts();
-    test_smt2_qf_nia_diophantine();
-    test_smt2_qf_nia_div_mod_abs();
-    test_smt2_qf_nira_mixed();
     test_smt2_ite_and_deep_let();
     test_smt2_incremental_and_assumptions();
     test_smt2_options_and_edge_cases();

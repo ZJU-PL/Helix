@@ -156,18 +156,6 @@ static void test_fo_sine_needle_in_haystack() {
     ++g_passed;
 }
 
-static void test_fo_sat_formulas_never_unsat() {
-    // Satisfiable cyclic Skolem UF formula: MUST NOT return unsat!
-    // Moved to tests/regress/fo/fo_sat_formulas_never_unsat_01.smt2
-
-    // Satisfiable AVATAR backtracking test (branch 1 fails, branch 2 is SAT!):
-    // MUST NOT return unsat!
-    // Moved to tests/regress/fo/fo_sat_formulas_never_unsat_02.smt2
-
-    std::cout << "[PASS] test_fo_sat_formulas_never_unsat\n";
-    ++g_passed;
-}
-
 static void test_fo_match_swap_and_predicate_factoring() {
     // Regression: simultaneous `fo_apply_match_subst` MUST terminate cleanly on variable swaps/cycles!
     fo::FoTermArena arena;
@@ -190,57 +178,8 @@ static void test_fo_match_swap_and_predicate_factoring() {
 
     // Refutational completeness: Ordered Positive Predicate Factoring is REQUIRED for
     //   `(∀x,y. P(x) ∨ P(y)) ∧ (∀u,v. ¬P(u) ∨ ¬P(v))`!
-    // Moved to tests/regress/fo/fo_match_swap_and_predicate_factoring_01.smt2
 
     std::cout << "[PASS] test_fo_match_swap_and_predicate_factoring\n";
-    ++g_passed;
-}
-
-static void test_fo_der_cnf_dist_and_isabelle_encoding() {
-    // Tests DER, small CNF distribution `(or (and A B) (and (not A) (not B)))`,
-    // Isabelle `(=> (=> A false) false)` double-negation, and n-ary `=>` / chainable `=`:
-    // Moved to tests/regress/fo/fo_der_cnf_dist_and_isabelle_encoding_01.smt2
-
-    std::cout << "[PASS] test_fo_der_cnf_dist_and_isabelle_encoding\n";
-    ++g_passed;
-}
-
-static void test_fo_ufdt_match_and_bool_arg_uf() {
-    // UFDT with `match` + `define-fun-rec` + 1-step DT acyclicity:
-    // Moved to tests/regress/fo/fo_ufdt_match_and_bool_arg_uf_01.smt2
-
-    // Bool-argument uninterpreted function via `@fo_bool` proxy sort:
-    // Moved to tests/regress/fo/fo_ufdt_match_and_bool_arg_uf_02.smt2
-
-    std::cout << "[PASS] test_fo_ufdt_match_and_bool_arg_uf\n";
-    ++g_passed;
-}
-
-static void test_fo_avatar_freeze_thaw_and_bwd_unit_res() {
-    // Exercises AVATAR multi-split backtracking, freeze/thaw immutability, and unit ground propagation:
-    // Moved to tests/regress/fo/fo_avatar_freeze_thaw_and_bwd_unit_res_01.smt2
-
-    std::cout << "[PASS] test_fo_avatar_freeze_thaw_and_bwd_unit_res\n";
-    ++g_passed;
-}
-
-static void test_fo_avatar_twin_bool_dt_and_smart_selection() {
-    // 1. Regression: AVATAR newly interned opposite-polarity ground twin ALREADY true in SAT model!
-    // Moved to tests/regress/fo/fo_avatar_twin_bool_dt_and_smart_selection_01.smt2
-
-    // 2. Regression: UFDT Bool-field constructor triggers `@fo_bool` proxy axioms (`@fo_true != @fo_false`)!
-    // Moved to tests/regress/fo/fo_avatar_twin_bool_dt_and_smart_selection_02.smt2
-
-    // 3. Smart literal selection + Forward Subsumption Demodulation:
-    //    `P(x) => f(x) = g(x)` + deep-embedding equality definition `holds(e, eq(x, y)) <=> ev(e, x) = ev(e, y)`!
-    // Moved to tests/regress/fo/fo_avatar_twin_bool_dt_and_smart_selection_03.smt2
-
-    // 4. 2-literal Equality Resolution with smart selection:
-    //    `holds(e, eqf(x, y)) \/ ev(e, x) != ev(e, y)` still derives unit reflexivity
-    //    `holds(e, eqf(x, x))` even when `holds(...)` is KBO-larger and selected!
-    // Moved to tests/regress/fo/fo_avatar_twin_bool_dt_and_smart_selection_04.smt2
-
-    std::cout << "[PASS] test_fo_avatar_twin_bool_dt_and_smart_selection\n";
     ++g_passed;
 }
 
@@ -282,91 +221,12 @@ static void test_fo_ur_res_fv_lpo_ground_cc_and_pure_pred() {
     }
 
     // 2. UR-Resolution on 4-literal Horn chain
-    // Moved to tests/regress/fo/fo_ur_res_fv_lpo_ground_cc_and_pure_pred_01.smt2
 
     // 3. Lightweight Ground Congruence Closure refutation
-    // Moved to tests/regress/fo/fo_ur_res_fv_lpo_ground_cc_and_pure_pred_02.smt2
 
     // 4. Pure predicate elimination soundness (SAT stays unknown, UNSAT with pure noise stays unsat)
-    // Moved to tests/regress/fo/fo_ur_res_fv_lpo_ground_cc_and_pure_pred_03.smt2
-
-    // Moved to tests/regress/fo/fo_ur_res_fv_lpo_ground_cc_and_pure_pred_04.smt2
 
     std::cout << "[PASS] test_fo_ur_res_fv_lpo_ground_cc_and_pure_pred\n";
-    ++g_passed;
-}
-
-static void test_fo_miniscoping_and_global_subsumption() {
-    // 1. Miniscoping: push quantifiers inward & drop vacuous variables
-    // Moved to tests/regress/fo/fo_miniscoping_and_global_subsumption_01.smt2
-
-    // 2. Ground Global Subsumption: ground SAT entails C, pruning `¬C` from non-ground `∀x. ¬C \/ P(x)`
-    // Moved to tests/regress/fo/fo_miniscoping_and_global_subsumption_02.smt2
-
-    // 3. Soundness: AVATAR split branch whose ground literal is refuted by global SAT must backtrack, not false-unsat!
-    // Moved to tests/regress/fo/fo_miniscoping_and_global_subsumption_03.smt2
-
-    std::cout << "[PASS] test_fo_miniscoping_and_global_subsumption\n";
-    ++g_passed;
-}
-
-static void test_fo_avatar_modulo_helix_theories() {
-    // 1. UFLIA: Superposition/Resolution derives ground `(< (+ a 5) 10)` which conflicts with `(>= a 5)` in Helix LIA!
-    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_01.smt2
-
-    // 2. UFLIA AVATAR branching + Helix theory backtracking:
-    //    Branch 1 `(< a 0)` refuted by `(> a 10)` in Helix -> backtracks to `(P a)` -> `R(a)` vs `¬R(a)`!
-    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_02.smt2
-
-    // 3. Theory-predicate protection: `<` only occurs positively (`(< a 0)` and `(< 0 a)`),
-    //    so Pure Predicate Elim / BCE MUST NOT delete it; `(= 0 1)` MUST NOT be collapsed!
-    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_03.smt2
-
-    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_04.smt2
-
-    // 4. UFLIA commutative `+` canonicalization (`(+ x 1)` vs `(+ 1 x)`) & total-order normalization:
-    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_05.smt2
-
-    // 5. UFDTLIA: Datatype with Int fields + selector law + LIA refutation!
-    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_06.smt2
-
-    // 6. AUFLIA: Array select/store + UF predicate + LIA!
-    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_07.smt2
-
-    // 7. UFBV: BitVec8 + FO quantifier!
-    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_08.smt2
-
-    // 8. SAT soundness for UFLIA, UFDTLIA, UFBV (MUST NEVER return unsat!):
-    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_09.smt2
-
-    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_10.smt2
-
-    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_11.smt2
-
-    std::cout << "[PASS] test_fo_avatar_modulo_helix_theories\n";
-    ++g_passed;
-}
-
-static void test_fo_bce_and_acyclic_def_elimination() {
-    // 1. Chained Acyclic Predicate Definition Elimination (`P <=> Q`, `Q <=> R(f(x))`)
-    // Moved to tests/regress/fo/fo_bce_and_acyclic_def_elimination_01.smt2
-
-    // 2. Chained Acyclic Function Definition Elimination (`g(x) = h(x, x)`, `f(x) = g(x)`)
-    // Moved to tests/regress/fo/fo_bce_and_acyclic_def_elimination_02.smt2
-
-    // 3. BCE Equality-Soundness Regression:
-    //    `P(a) ∨ Q`, `¬P(b)`, `a = b`, `¬Q` IS UNSAT!
-    //    Naive FO-BCE without flattening would falsely drop `P(a) ∨ Q` because `P(a)` doesn't
-    //    syntactically unify with `P(b)`. Our equality-sound flat BCE MUST keep it and prove UNSAT!
-    // Moved to tests/regress/fo/fo_bce_and_acyclic_def_elimination_03.smt2
-
-    // 4. BCE on blocked clauses: SAT stays unknown, UNSAT with extra blocked clauses stays unsat.
-    // Moved to tests/regress/fo/fo_bce_and_acyclic_def_elimination_04.smt2
-
-    // 5. Direct top-level `ite` lifting on equalities (zero `@fo_sk` indirection!)
-    // Moved to tests/regress/fo/fo_bce_and_acyclic_def_elimination_05.smt2
-
-    std::cout << "[PASS] test_fo_bce_and_acyclic_def_elimination\n";
     ++g_passed;
 }
 
@@ -390,10 +250,8 @@ static void test_fo_curried_app_and_extensionality() {
     }
 
     // 2. Functional Extensionality with curried `app(f, x)` + Extensionality Resolution!
-    // Moved to tests/regress/fo/fo_curried_app_and_extensionality_01.smt2
 
     // 3. Extensionality SAT soundness (MUST NOT return unsat when `f != g` is satisfiable!)
-    // Moved to tests/regress/fo/fo_curried_app_and_extensionality_02.smt2
 
     std::cout << "[PASS] test_fo_curried_app_and_extensionality\n";
     ++g_passed;
@@ -1899,14 +1757,7 @@ int run_fo_tests() {
     test_fo_avatar_splitting_and_backtracking();
     test_fo_sine_needle_in_haystack();
     test_fo_match_swap_and_predicate_factoring();
-    test_fo_der_cnf_dist_and_isabelle_encoding();
-    test_fo_ufdt_match_and_bool_arg_uf();
-    test_fo_avatar_freeze_thaw_and_bwd_unit_res();
-    test_fo_avatar_twin_bool_dt_and_smart_selection();
     test_fo_ur_res_fv_lpo_ground_cc_and_pure_pred();
-    test_fo_miniscoping_and_global_subsumption();
-    test_fo_avatar_modulo_helix_theories();
-    test_fo_bce_and_acyclic_def_elimination();
     test_fo_curried_app_and_extensionality();
     test_fo_unsat_core_indices();
     test_fo_conjecture_otter_strategy_slice();
@@ -1920,7 +1771,6 @@ int run_fo_tests() {
     test_fo_epr_cnf_unsat_and_multislice();
     test_fo_ine_int_real_boundary_and_soundness();
     test_fo_memory_watermark_and_compaction();
-    test_fo_sat_formulas_never_unsat();
     std::cout << "All " << g_passed << " fo unit tests passed!\n";
     return 0;
 }

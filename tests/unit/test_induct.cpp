@@ -23,17 +23,6 @@ using helix_test::trim;
 
 static int g_passed = 0;
 
-static void test_induct_nat_add_zero_right() {
-    // Pattern 1: define-fun-rec + Skolemized ground negated goal
-    // Moved to tests/regress/induct/induct_nat_add_zero_right_01.smt2
-
-    // Pattern 2: explicit `(not (forall ...))` negated conjecture
-    // Moved to tests/regress/induct/induct_nat_add_zero_right_02.smt2
-
-    std::cout << "[PASS] test_induct_nat_add_zero_right\n";
-    ++g_passed;
-}
-
 static void test_induct_list_append_assoc() {
     const std::string smt = R"(
         (set-logic UFDTLIA)
@@ -79,83 +68,6 @@ static void test_induct_list_rev_acc_generalization() {
     ++g_passed;
 }
 
-static void test_induct_quant_axioms_len_nonneg() {
-    // Pure quantified axioms + ground base-case axiom (no define-fun-rec)
-    // Moved to tests/regress/induct/induct_quant_axioms_len_nonneg_01.smt2
-
-    std::cout << "[PASS] test_induct_quant_axioms_len_nonneg\n";
-    ++g_passed;
-}
-
-static void test_induct_int_upward_and_downward() {
-    // Upward integer induction from 0: sum(0)=0, sum(k+1)=sum(k)+k+1 => sum(n) >= 0 for n >= 0
-    // Moved to tests/regress/induct/induct_int_upward_and_downward_01.smt2
-
-    // Upward integer induction from lower bound 1: f(1)=2, f(k+1)=f(k)+3 => f(n) >= 2 for n >= 1
-    // Moved to tests/regress/induct/induct_int_upward_and_downward_02.smt2
-
-    // Downward integer induction from 0: g(0)=0, g(k-1)=g(k)-1 => g(n) <= 0 for n <= 0
-    // Moved to tests/regress/induct/induct_int_upward_and_downward_03.smt2
-
-    std::cout << "[PASS] test_induct_int_upward_and_downward\n";
-    ++g_passed;
-}
-
-static void test_induct_false_conjectures_soundness() {
-    // False ADT conjecture: add(n, succ(zero)) = n is FALSE (counterexample: n = zero)
-    // Moved to tests/regress/induct/induct_false_conjectures_soundness_01.smt2
-
-    // False Int conjecture: sum(n) = 0 for n >= 0 is FALSE (counterexample: n = 1)
-    // Moved to tests/regress/induct/induct_false_conjectures_soundness_02.smt2
-
-    std::cout << "[PASS] test_induct_false_conjectures_soundness\n";
-    ++g_passed;
-}
-
-static void test_induct_simultaneous_case_split_and_curried_forall() {
-    // 3-way simultaneous Nat equality predicate requiring DT constructor case-split + synchronous IH:
-    // Moved to tests/regress/induct/induct_simultaneous_case_split_and_curried_forall_01.smt2
-
-    // Curried nested `forall` axioms (common in TIP / Isabelle exports):
-    // Moved to tests/regress/induct/induct_simultaneous_case_split_and_curried_forall_02.smt2
-
-    std::cout << "[PASS] test_induct_simultaneous_case_split_and_curried_forall\n";
-    ++g_passed;
-}
-
-static void test_induct_ite_rec_symbolic_and_strong_int() {
-    // `define-fun-rec` using `(ite (= xs nil) ...)` without `match`:
-    // Moved to tests/regress/induct/induct_ite_rec_symbolic_and_strong_int_01.smt2
-
-    // Symbolic lower bound `n >= m` with disjunctive guard `(or (< n m) ...)`:
-    // Moved to tests/regress/induct/induct_ite_rec_symbolic_and_strong_int_02.smt2
-
-    // Strong (2-step) integer induction: fib(0)=1, fib(1)=1, fib(k+2)=fib(k+1)+fib(k) => fib(n) >= 1:
-    // Moved to tests/regress/induct/induct_ite_rec_symbolic_and_strong_int_03.smt2
-
-    std::cout << "[PASS] test_induct_ite_rec_symbolic_and_strong_int\n";
-    ++g_passed;
-}
-
-static void test_induct_lemma_discovery_and_rev_rev() {
-    // 1. `rev(rev(xs)) = xs` with pure quantified axioms (requires Reverse-IH + subterm generalization!)
-    // Moved to tests/regress/induct/induct_lemma_discovery_and_rev_rev_01.smt2
-
-    // 2. Peano multiplication commutativity (requires sound multi-lemma discovery: add_0, add_S, add_comm, mul_0, mul_S)
-    // Moved to tests/regress/induct/induct_lemma_discovery_and_rev_rev_02.smt2
-
-    // 3. `x <= x + y` (requires sound binary predicate & add helper lemma discovery)
-    // Moved to tests/regress/induct/induct_lemma_discovery_and_rev_rev_03.smt2
-
-    // 4. Polymorphic ADT with two instantiations + soundness on mutually recursive false conjecture
-    // Moved to tests/regress/induct/induct_lemma_discovery_and_rev_rev_04.smt2
-
-    // Moved to tests/regress/induct/induct_lemma_discovery_and_rev_rev_05.smt2
-
-    std::cout << "[PASS] test_induct_lemma_discovery_and_rev_rev\n";
-    ++g_passed;
-}
-
 static void test_induct_default_off() {
     DefaultLogger log;
     log.set_loglevel(LogProxy::LOGLEVEL_OFF);
@@ -166,71 +78,6 @@ static void test_induct_default_off() {
     CHECK(opts.fo_sine() == false);
 
     std::cout << "[PASS] test_induct_default_off\n";
-    ++g_passed;
-}
-
-static void test_induct_mutual_adt_step2_int_and_eq_nil() {
-    // 1. Quantified `(= xs nil)` inside `ite` axiom (no `define-fun-rec`)
-    // Moved to tests/regress/induct/induct_mutual_adt_step2_int_and_eq_nil_01.smt2
-
-    // 2. Mutual ADT structural induction (`Tree` <-> `Forest`)
-    // Moved to tests/regress/induct/induct_mutual_adt_step2_int_and_eq_nil_02.smt2
-
-    // Mutual ADT soundness check: false Tree property MUST NOT return unsat!
-    // Moved to tests/regress/induct/induct_mutual_adt_step2_int_and_eq_nil_03.smt2
-
-    // 3. Step-2 / Fibonacci integer induction (`P(0) /\ P(1)` + `P(k) /\ P(k+1) => P(k+2)`)
-    // Moved to tests/regress/induct/induct_mutual_adt_step2_int_and_eq_nil_04.smt2
-
-    // Moved to tests/regress/induct/induct_mutual_adt_step2_int_and_eq_nil_05.smt2
-
-    std::cout << "[PASS] test_induct_mutual_adt_step2_int_and_eq_nil\n";
-    ++g_passed;
-}
-
-static void test_induct_simultaneous_pair_and_homomorphism() {
-    // 1. Simultaneous two-variable ADT structural induction: antisymmetry of `leq` on Nat!
-    // Moved to tests/regress/induct/induct_simultaneous_pair_and_homomorphism_01.smt2
-
-    // 2. Simultaneous two-variable soundness: false binary relation MUST NOT return unsat!
-    // Moved to tests/regress/induct/induct_simultaneous_pair_and_homomorphism_02.smt2
-
-    // 3. Unary-measure homomorphism lemma `len(app(x, y)) = len(x) + len(y)` discovered automatically!
-    // Moved to tests/regress/induct/induct_simultaneous_pair_and_homomorphism_03.smt2
-
-    std::cout << "[PASS] test_induct_simultaneous_pair_and_homomorphism\n";
-    ++g_passed;
-}
-
-static void test_induct_functional_induction() {
-    // 1. Unconditional `define-fun-rec` Int recursion (`ite (<= x 0) 0 (+ x (sum_r (- x 1)))`)
-    // Moved to tests/regress/induct/induct_functional_induction_01.smt2
-
-    // 2. Euclidean subtraction `define-fun-rec` (`ite (<= x y) x (rem_r (- x y) y)` — satisfiable axiom!)
-    // Moved to tests/regress/induct/induct_functional_induction_02.smt2
-
-    // 3. Quantified `ite (<= x y)` axiom (no `define-fun-rec`) + Skolemized goal (satisfiable axiom!)
-    // Moved to tests/regress/induct/induct_functional_induction_03.smt2
-
-    // 4. Lexicographic pair decrease: Ackermann function `ack(m, n) > 0` for `m >= 0, n >= 0`
-    // Moved to tests/regress/induct/induct_functional_induction_04.smt2
-
-    // 5. Multi-argument nested `match` definition (`le_nat` antisymmetry)
-    // Moved to tests/regress/induct/induct_functional_induction_05.smt2
-
-    // 6. CRITICAL SOUNDNESS CHECKS: genuinely SAT non-well-founded `ite (= x 0)` & unguarded `rem_r`
-    // MUST NOT return unsat!
-    // Moved to tests/regress/induct/induct_functional_induction_06.smt2
-
-    // Satisfiable model for `rem_r`: rem_r(x, y) = y + 1 whenever x > y and y <= 0;
-    // falsifies BOTH `rem_r(x, y) <= y` (at x=1, y=0) AND `y >= 1` (at y=0)!
-    // Moved to tests/regress/induct/induct_functional_induction_07.smt2
-
-    // Moved to tests/regress/induct/induct_functional_induction_08.smt2
-
-    // Moved to tests/regress/induct/induct_functional_induction_09.smt2
-
-    std::cout << "[PASS] test_induct_functional_induction\n";
     ++g_passed;
 }
 
@@ -351,7 +198,6 @@ static void test_induct_quickcheck_evaluator() {
 
 static void test_induct_list_tree_lemma_discovery() {
     // 1. `rev(app(xs, ys)) = app(rev(ys), rev(xs))` (automatic right-id + assoc + anti-homomorphism discovery!)
-    // Moved to tests/regress/induct/induct_list_tree_lemma_discovery_01.smt2
 
     // 2. `len(rev(xs)) = len(xs)` + verify QuickCheck actively filtered candidates!
     {
@@ -389,31 +235,10 @@ static void test_induct_list_tree_lemma_discovery() {
     }
 
     // 3. Binary Tree mirror involution + size preservation
-    // Moved to tests/regress/induct/induct_list_tree_lemma_discovery_02.smt2
 
     // 4. False List & Tree conjectures MUST NEVER return unsat!
-    // Moved to tests/regress/induct/induct_list_tree_lemma_discovery_03.smt2
-
-    // Moved to tests/regress/induct/induct_list_tree_lemma_discovery_04.smt2
 
     std::cout << "[PASS] test_induct_list_tree_lemma_discovery\n";
-    ++g_passed;
-}
-
-static void test_induct_mixed_int_adt_specialization() {
-    // 1. Quantified `ite (<= n 0)` axiom specialized on `0` and `k + 1`
-    // Moved to tests/regress/induct/induct_mixed_int_adt_specialization_01.smt2
-
-    // 2. Quantified `ite (= n 0)` axiom specialized on `0` and `k + 1`
-    // Moved to tests/regress/induct/induct_mixed_int_adt_specialization_02.smt2
-
-    // 3. Mixed Int + ADT (`take n xs`) quantified axiom specialization
-    // Moved to tests/regress/induct/induct_mixed_int_adt_specialization_03.smt2
-
-    // 4. False mixed Int + ADT conjecture (`len(take n xs) = n` fails for `xs = nil, n = 1`)
-    // Moved to tests/regress/induct/induct_mixed_int_adt_specialization_04.smt2
-
-    std::cout << "[PASS] test_induct_mixed_int_adt_specialization\n";
     ++g_passed;
 }
 
@@ -845,10 +670,8 @@ static void test_induct_tstp_proof_skeletons() {
 
 static void test_induct_step2_adt_insort_and_wrapper_adt() {
     // 1. 2-step ADT structural induction (`plus2(a, s(s(b))) = s(s(plus2(a, b)))`)
-    // Moved to tests/regress/induct/induct_step2_adt_insort_and_wrapper_adt_01.smt2
 
     // Soundness check for 2-step ADT: false base case `plus2(a, s(z)) = z` MUST NOT return unsat!
-    // Moved to tests/regress/induct/induct_step2_adt_insort_and_wrapper_adt_02.smt2
 
     // 2. ADT-valued measure + element-insertion Stage 2.5 lemma (`len(sort(xs)) = len(xs)` over Nat)
     //    AND verify multi-lemma TSTP proof skeleton!
@@ -876,9 +699,6 @@ static void test_induct_step2_adt_insort_and_wrapper_adt() {
     run_proof_trace_case(insort_len, "insort_len_sort", "adt_structural", 2);
 
     // 3. Wrapper-ADT case-split + nested induction (`Integer = P(Nat) | N(Nat)`) + SAT soundness
-    // Moved to tests/regress/induct/induct_step2_adt_insort_and_wrapper_adt_03.smt2
-
-    // Moved to tests/regress/induct/induct_step2_adt_insort_and_wrapper_adt_04.smt2
 
     std::cout << "[PASS] test_induct_step2_adt_insort_and_wrapper_adt\n";
     ++g_passed;
@@ -887,24 +707,13 @@ static void test_induct_step2_adt_insort_and_wrapper_adt() {
 int run_induct_tests() {
     g_passed = 0;
     test_induct_default_off();
-    test_induct_nat_add_zero_right();
     test_induct_list_append_assoc();
     test_induct_list_rev_acc_generalization();
-    test_induct_quant_axioms_len_nonneg();
-    test_induct_int_upward_and_downward();
-    test_induct_simultaneous_case_split_and_curried_forall();
-    test_induct_ite_rec_symbolic_and_strong_int();
-    test_induct_lemma_discovery_and_rev_rev();
-    test_induct_mutual_adt_step2_int_and_eq_nil();
-    test_induct_simultaneous_pair_and_homomorphism();
-    test_induct_functional_induction();
     test_induct_quickcheck_evaluator();
     test_induct_list_tree_lemma_discovery();
-    test_induct_mixed_int_adt_specialization();
     test_induct_unsat_core_indices();
     test_induct_tstp_proof_skeletons();
     test_induct_step2_adt_insort_and_wrapper_adt();
-    test_induct_false_conjectures_soundness();
     std::cout << "All " << g_passed << " induct unit tests passed!\n";
     return 0;
 }
