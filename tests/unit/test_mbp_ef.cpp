@@ -2324,6 +2324,33 @@ static void test_qsat_solver() {
         CHECK(trim(run_smt2(ef_divmod_lia, {{":ef-solver", "on"}})) == "sat");
     }
 
+    // Regression (yinyang opfuzz Y2): EfSolver must reject nonlinear multiplication
+    // on ALL/NIA instead of mapping ALL -> QF_LIRA and throwing a logic error.
+    {
+        const std::string nl_all = R"(
+            (declare-const a0 Int)
+            (declare-const b0 Int)
+            (declare-const r1 Int)
+            (declare-const r2 Int)
+            (declare-const r3 Int)
+            (assert (distinct a0 12))
+            (assert (= b0 9))
+            (assert (>= r1 0))
+            (assert (< r1 b0))
+            (assert (exists ((q Int)) (= (+ r1 (* b0 q)) a0)))
+            (assert (>= r2 0))
+            (assert (< r2 r1))
+            (assert (forall ((q Int)) (= (+ r2 (* r1 q)) b0)))
+            (assert (>= r3 0))
+            (assert (< r3 r2))
+            (assert (exists ((q Int)) (= (+ r3 (* r2 q)) r1)))
+            (check-sat)
+        )";
+        std::string r = trim(run_smt2(nl_all, {{":ef-solver", "on"}}));
+        CHECK(r.find("(error") == std::string::npos);
+        CHECK(r == "unsat");
+    }
+
     std::cout << "[PASS] test_qsat_solver\n";
     ++g_passed;
 }

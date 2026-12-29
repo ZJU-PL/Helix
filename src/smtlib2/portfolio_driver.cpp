@@ -1,5 +1,6 @@
 #include "smtlib2/portfolio_driver.hpp"
 
+#include "logic/formula_features.hpp"
 #include "logic/logics.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "smtlib2/side_engine_hooks.hpp"
@@ -117,88 +118,21 @@ PortfolioFeatures extract_portfolio_features(HelixSolver& solver,
 
     PortfolioFeatures feat;
     const auto& assertions = solver.asserted_terms();
-    bool saw_quant = false;
-    bool saw_dt = false;
-    bool saw_int = false;
-    bool saw_arith = false;
-    bool saw_bv = false;
-    bool saw_array = false;
-    bool saw_string = false;
-    bool saw_fp = false;
-    bool saw_patterns = false;
-
-    auto scan_sort = [&](auto&& self, const Sort* s) -> void {
-        if (!s) return;
-        const Sort* rs = s->real_sort();
-        if (rs->is_datatype_sort()) saw_dt = true;
-        if (rs->is_int_sort()) { saw_int = true; saw_arith = true; }
-        if (rs->is_real_sort()) saw_arith = true;
-        if (rs->is_bitvec_sort()) saw_bv = true;
-        if (rs->is_array_sort()) saw_array = true;
-        if (rs->is_string_sort() || rs->is_reglan_sort()) saw_string = true;
-        if (rs->is_fp_sort() || rs->is_rm_sort()) saw_fp = true;
-        for (const Sort* arg : rs->args()) self(self, arg);
-    };
-
-    std::unordered_set<const Term*> vis;
-    std::vector<const Term*> stk(assertions.begin(), assertions.end());
-    size_t visited = 0;
-    constexpr size_t kMaxFeatureWalk = 200000;
-    while (!stk.empty() && visited < kMaxFeatureWalk) {
-        const Term* t = stk.back();
-        stk.pop_back();
-        if (!t || !vis.insert(t).second) continue;
-        ++visited;
-        scan_sort(scan_sort, t->sort());
-        if (t->is_quantified()) {
-            saw_quant = true;
-            for (TermVariable* tv : t->as_quant()->variables()) {
-                scan_sort(scan_sort, tv->sort());
-            }
-            stk.push_back(t->as_quant()->subformula());
-        } else if (t->is_annotated()) {
-            for (const auto& ann : t->as_annot()->annotations()) {
-                if (ann.key == ":pattern") saw_patterns = true;
-            }
-            stk.push_back(t->as_annot()->subterm());
-        } else if (t->is_let()) {
-            for (Term* v : t->as_let()->values()) stk.push_back(v);
-            stk.push_back(t->as_let()->subterm());
-        } else if (t->is_application()) {
-            const auto* app = t->as_app();
-            const FunctionSymbol* fn = app->function();
-            if (fn->is_constructor() || fn->is_selector() || fn->is_tester()) {
-                saw_dt = true;
-            }
-            if (fn->is_defined() && fn->definition()) {
-                stk.push_back(fn->definition());
-            }
-            for (Term* p : app->parameters()) stk.push_back(p);
-        } else if (t->is_lambda()) {
-            for (TermVariable* tv : t->as_lambda()->variables()) {
-                scan_sort(scan_sort, tv->sort());
-            }
-            stk.push_back(t->as_lambda()->subterm());
-        } else if (t->is_match()) {
-            saw_dt = true;
-            stk.push_back(t->as_match()->data_term());
-            for (const auto& mc : t->as_match()->cases()) stk.push_back(mc.body);
-        }
-    }
+    const FormulaFeatures scanned = scan_formula_features(assertions);
 
     const bool is_all_or_horn = (out_logic == "ALL" || out_logic == "HORN");
     feat.has_rec_funs = !solver.rec_fun_defs().empty();
-    feat.has_quantifiers = saw_quant || feat.has_rec_funs ||
+    feat.has_quantifiers = scanned.has_quant || feat.has_rec_funs ||
                            (assertions.empty() && has_logic && !is_all_or_horn &&
                             lg.is_quantified());
-    feat.has_strings = (has_logic && !is_all_or_horn && lg.is_string()) || saw_string;
-    feat.has_datatypes = (has_logic && !is_all_or_horn && lg.is_datatype()) || saw_dt;
-    feat.has_integers = (has_logic && !is_all_or_horn && lg.is_has_integers()) || saw_int;
-    feat.has_arithmetic = (has_logic && !is_all_or_horn && lg.is_arithmetic()) || saw_arith;
-    feat.has_bitvectors = (has_logic && !is_all_or_horn && lg.is_bit_vector()) || saw_bv;
-    feat.has_arrays = (has_logic && !is_all_or_horn && lg.is_array()) || saw_array;
-    feat.has_fp = (has_logic && !is_all_or_horn && lg.is_floating_point()) || saw_fp;
-    feat.has_patterns = saw_patterns;
+    feat.has_strings = (has_logic && !is_all_or_horn && lg.is_string()) || scanned.has_strings;
+    feat.has_datatypes = (has_logic && !is_all_or_horn && lg.is_datatype()) || scanned.has_dt;
+    feat.has_integers = (has_logic && !is_all_or_horn && lg.is_has_integers()) || scanned.has_int;
+    feat.has_arithmetic = (has_logic && !is_all_or_horn && lg.is_arithmetic()) || scanned.has_arith();
+    feat.has_bitvectors = (has_logic && !is_all_or_horn && lg.is_bit_vector()) || scanned.has_bv;
+    feat.has_arrays = (has_logic && !is_all_or_horn && lg.is_array()) || scanned.has_arrays;
+    feat.has_fp = (has_logic && !is_all_or_horn && lg.is_floating_point()) || scanned.has_fp;
+    feat.has_patterns = scanned.has_patterns;
     feat.large_input = (assertions.size() >= 100) || (content.size() >= 25000);
     feat.total_timeout_ms = total_timeout_ms;
     feat.produce_proofs = options.produce_proofs() ||

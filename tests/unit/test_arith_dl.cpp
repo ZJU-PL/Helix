@@ -1,5 +1,7 @@
 #include "test_helpers.hpp"
 
+#include "logic/formula_features.hpp"
+#include "logic/smtlib_constants.hpp"
 #include "theory/difflogic/diff_logic_theory.hpp"
 #include "theory/linar/diophantine_systems.hpp"
 #include "theory/linar/integrality_constraints.hpp"
@@ -960,7 +962,117 @@ static void test_let_const_logic_validation_and_deep_define_fun() {
     deep += "(assert (= d1500 2.0))\n(assert (< x 1.0))\n(check-sat)\n";
     CHECK(trim(run_smt2(deep)) == "unsat");
 
+    // Regression (yinyang opfuzz Y3): bare (assert ...) without (set-logic ...)
+    // must auto-set logic ALL instead of throwing "(error \"No numeric sort declared\")".
+    CHECK(trim(run_smt2("(assert (> (div 0 0) 0)) (check-sat)")) == "sat");
+    CHECK(trim(run_smt2("(assert (= (mod 75 0) 683)) (check-sat)")) == "sat");
+    CHECK(trim(run_smt2("(assert (= 0 (+ 0 0 0 0))) (check-sat)")) == "sat");
+
     std::cout << "[PASS] test_let_const_logic_validation_and_deep_define_fun\n";
+    ++g_passed;
+}
+
+static void test_formula_features_inference() {
+    Theory th;
+    th.set_logic(Logics::all_logic());
+    Sort* is = th.int_sort();
+    Sort* rs = th.real_sort();
+    Sort* bs = th.bool_sort();
+    Sort* bv8 = th.get_bitvec_sort(8);
+    Sort* arr_ii = th.get_array_sort(is, is);
+    Sort* i2[2] = {is, is};
+    Sort* r2[2] = {rs, rs};
+
+    Term* x = th.term(th.declare_fun("x", {}, is));
+    Term* y = th.term(th.declare_fun("y", {}, is));
+    Term* rx = th.term(th.declare_fun("rx", {}, rs));
+    Term* a = th.term(th.declare_fun("a", {}, arr_ii));
+    Term* bv = th.term(th.declare_fun("bv", {}, bv8));
+    Sort* i1[1] = {is};
+    FunctionSymbol* uf = th.declare_fun("f", i1, is);
+
+    // 1. Pure QF_LIA
+    {
+        Term* t = th.term(th.get_function(smtlib::LT, i2),
+                          th.term(th.get_function(smtlib::PLUS, i2), x, y),
+                          th.numeral(5, is));
+        std::array<Term*, 1> as{t};
+        FormulaFeatures ff = scan_formula_features(as);
+        CHECK(ff.has_int && !ff.has_real && !ff.has_nonlinear_arith() && !ff.has_uf && !ff.has_quant);
+        CHECK(ff.infer_logic().name() == "QF_LIA");
+    }
+
+    // 2. Nonlinear Int (`*` with 2 non-const args) -> QF_NIA
+    {
+        Term* t = th.mk_eq(th.term(th.get_function(smtlib::MUL, i2), x, y), th.numeral(12, is));
+        std::array<Term*, 1> as{t};
+        FormulaFeatures ff = scan_formula_features(as);
+        CHECK(ff.has_nonlinear_int && ff.has_nonlinear_arith());
+        CHECK(ff.infer_logic().name() == "QF_NIA");
+    }
+
+    // 3. Linear Int with constant multiplier stays QF_LIA
+    {
+        Term* t = th.mk_eq(th.term(th.get_function(smtlib::MUL, i2), th.numeral(-3, is), x), y);
+        std::array<Term*, 1> as{t};
+        FormulaFeatures ff = scan_formula_features(as);
+        CHECK(ff.has_int && !ff.has_nonlinear_int);
+        CHECK(ff.infer_logic().name() == "QF_LIA");
+    }
+
+    // 4. Array + UF + Int -> QF_AUFLIA
+    {
+        Term* t = th.mk_eq(th.term(th.get_select_fun(arr_ii), a, x), th.term(uf, y));
+        std::array<Term*, 1> as{t};
+        FormulaFeatures ff = scan_formula_features(as);
+        CHECK(ff.has_arrays && ff.has_uf && ff.has_int);
+        CHECK(ff.infer_logic().name() == "QF_AUFLIA");
+    }
+
+    // 5. Quantified Real with UF -> UFLRA
+    {
+        TermVariable* qv = th.create_term_variable("q", rs);
+        Term* body = th.term(th.get_function(smtlib::GEQ, r2), qv, rx);
+        Term* qf = th.forall(std::array<TermVariable*, 1>{qv}, body);
+        std::array<Term*, 1> as{qf};
+        FormulaFeatures ff = scan_formula_features(as);
+        CHECK(ff.has_quant && ff.has_real && !ff.has_int && !ff.has_nonlinear_arith());
+        CHECK(ff.infer_logic().name() == "LRA");
+    }
+
+    // 6. Pure BitVec -> QF_BV; explicit logic is preserved by resolve_effective_logic
+    {
+        Term* t = th.mk_eq(bv, th.bitvec_const(BigInt(7), 8));
+        std::array<Term*, 1> as{t};
+        FormulaFeatures ff = scan_formula_features(as);
+        CHECK(ff.has_bv && !ff.has_non_bv_fp_theory());
+        CHECK(ff.infer_logic().name() == "QF_BV");
+
+        Logics all_lg = Logics::all_logic();
+        Logics qf_aufbv = Logics::value_of("QF_AUFBV");
+        CHECK(ff.resolve_effective_logic(nullptr).name() == "QF_BV");
+        CHECK(ff.resolve_effective_logic(&all_lg).name() == "QF_BV");
+        CHECK(ff.resolve_effective_logic(&qf_aufbv).name() == "QF_AUFBV");
+    }
+
+    // 7. Pure Bool -> QF_SAT
+    {
+        Term* b = th.term(th.declare_fun("pb", {}, bs));
+        std::array<Term*, 1> as{b};
+        FormulaFeatures ff = scan_formula_features(as);
+        CHECK(ff.infer_logic().name() == "QF_SAT");
+    }
+
+    // 8. Truncated walk fails safe to ALL
+    {
+        Term* t = th.mk_eq(x, y);
+        std::array<Term*, 1> as{t};
+        FormulaFeatures ff = scan_formula_features(as, {}, 0);
+        CHECK(ff.truncated);
+        CHECK(ff.infer_logic().name() == "ALL");
+    }
+
+    std::cout << "[PASS] test_formula_features_inference\n";
     ++g_passed;
 }
 
@@ -1218,6 +1330,89 @@ static void test_nl_patching_and_candidate_icp() {
         CHECK(icp.conflict_origins().empty());
     }
 
+    // Regression (yinyang C1 - P0 false-UNSAT shifting2): run_icp() interval multiplication
+    // must keep endpoint closed when multiplied by closed zero: (3.0, 3.5) * [0, 0] = [0, 0].
+    {
+        const std::string shifting2 = R"(
+            (set-logic QF_NIRA)
+            (declare-fun pi () Real)
+            (assert (and (< 3.0 pi) (< pi 3.5)))
+            (declare-fun y () Real)
+            (assert (and (< (- pi) y) (< y pi)))
+            (declare-fun s () Int)
+            (declare-fun z () Real)
+            (assert (= (/ (to_real s) (* 2.0 pi (to_real s))) (+ y (* 2.0 pi (to_real s)))))
+            (assert (and (< (- pi) z) (< z pi)))
+            (assert (not (= z y)))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(shifting2, {{":mcsat", "off"}, {":produce-proofs", "true"}, {":proof-check-mode", "true"}})) == "sat");
+        CHECK(trim(run_smt2(R"(
+            (set-logic QF_NIRA)
+            (declare-fun pi () Real)
+            (assert (and (< 3.0 pi) (< pi 3.5)))
+            (declare-fun s () Int)
+            (assert (= s 0))
+            (assert (= (/ (to_real s) (* 2.0 pi (to_real s))) 0.0))
+            (check-sat)
+        )", {{":mcsat", "off"}, {":produce-proofs", "true"}})) == "sat");
+    }
+
+    // Regression (yinyang C3): QF_ALL proof mode must not falsely reject String theory when no strings exist.
+    {
+        const std::string qf_all_pf = R"(
+            (set-logic QF_ALL)
+            (declare-const a (Array Bool Bool))
+            (assert (= (store a true false) (store a true false)))
+            (assert (select a false))
+            (check-sat)
+        )";
+        std::string r = trim(run_smt2(qf_all_pf, {{":produce-proofs", "true"}, {":proof-check-mode", "true"}}));
+        CHECK(r == "sat");
+    }
+
+    // Regression (yinyang C7): (declare-sort Real 0) in QF_UF must not shadow built-in Real.
+    {
+        const std::string shadow_real = R"(
+            (set-logic QF_UF)
+            (declare-sort Real 0)
+            (declare-fun g (Real Real) Real)
+            (declare-fun a () Real)
+            (declare-fun b () Real)
+            (declare-fun c () Real)
+            (declare-fun d () Real)
+            (declare-fun x () Real)
+            (declare-fun y () Real)
+            (declare-fun k () Real)
+            (assert (= x c)) (assert (= y d)) (assert (= a c)) (assert (= b d))
+            (assert (not (= x k))) (assert (= (g a b) k))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(shadow_real, {{":model-check-mode", "true"}})) == "sat");
+    }
+
+    // Regression (yinyang C5/C6): multi-arg (div 0 0 0) and (mod ... 0) inside store.
+    CHECK(trim(run_smt2("(assert (distinct 0 (mod 0 0))) (assert (not (= 0 (div 0 0 0)))) (check-sat)",
+                        {{":mcsat", "off"}, {":model-check-mode", "true"}})) == "sat");
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_AUFNIA)
+        (declare-const a (Array Int Int))
+        (declare-const b (Array Int Int))
+        (assert (= a ((as const (Array Int Int)) 0)))
+        (assert (distinct b ((as const (Array Int Int)) 1)))
+        (assert (= (store a 2 3) (store b 2 (mod 3 0))))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "sat");
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_ANIA)
+        (declare-fun j () Int)
+        (declare-fun v () Int)
+        (declare-fun a () (Array Int Int))
+        (declare-fun i () Int)
+        (assert (and (< j i) (distinct v (select a j)) (= a (store (store a j v) (mod v 0) 0))))
+        (check-sat)
+    )", {{":model-check-mode", "true"}})) == "sat");
+
     std::cout << "[PASS] test_nl_patching_and_candidate_icp\n";
     ++g_passed;
 }
@@ -1231,6 +1426,7 @@ int run_arith_dl_tests() {
     test_theory_aware_branching_option();
     test_nl_shared_terms_in_nelson_oppen();
     test_let_const_logic_validation_and_deep_define_fun();
+    test_formula_features_inference();
     test_nl_patching_and_candidate_icp();
     std::cout << "All " << g_passed << " arith/difflogic tests passed!\n";
     return 0;

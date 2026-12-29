@@ -324,11 +324,112 @@ bool Preprocessor::bool_mentions(TermId root, TermId pos_var) const {
     return false;
 }
 
+namespace {
+
+// Returns true iff ModelEvaluator::eval_bool in Preprocessor::reconstruct_model can
+// faithfully evaluate `root` without requiring `root` (or non-arithmetic theory subterms
+// like SELECT/UF_APP/TERM_EQ/FF_POLY_EQ0) to remain registered on the MCSAT trail.
+bool bool_rhs_evaluable(const McsatTermTable& terms, TermId root) {
+    if (root == kTrueTerm || root == kFalseTerm) return true;
+    std::unordered_set<TermId> visited;
+    std::vector<TermId> stk{unsigned_term(root)};
+    while (!stk.empty()) {
+        const TermId pos = stk.back();
+        stk.pop_back();
+        if (pos == kTrueTerm || pos == kFalseTerm) continue;
+        if (!visited.insert(pos).second) continue;
+        const TermNode& n = terms.node(pos);
+        switch (n.kind) {
+            case TermKind::BOOL_CONST:
+            case TermKind::BOOL_VAR:
+            case TermKind::ARITH_CONST:
+            case TermKind::ARITH_VAR:
+                break;
+            case TermKind::OR:
+            case TermKind::BOOL_EQ:
+            case TermKind::BOOL_ITE:
+                for (TermId c : n.children) stk.push_back(unsigned_term(c));
+                break;
+            case TermKind::POLY_EQ0:
+            case TermKind::POLY_GE0:
+                for (const auto& m : n.poly.terms) {
+                    for (const auto& [v, _] : m.vars) {
+                        const TermKind vk = terms.kind(v);
+                        if (vk != TermKind::ARITH_VAR && vk != TermKind::ARITH_ITE) return false;
+                        if (vk == TermKind::ARITH_ITE) stk.push_back(unsigned_term(v));
+                    }
+                }
+                break;
+            case TermKind::ARITH_ITE:
+                stk.push_back(unsigned_term(n.children[0]));
+                for (const auto& m : n.ite_then.num.terms) {
+                    for (const auto& [v, _] : m.vars) {
+                        const TermKind vk = terms.kind(v);
+                        if (vk != TermKind::ARITH_VAR && vk != TermKind::ARITH_ITE) return false;
+                        if (vk == TermKind::ARITH_ITE) stk.push_back(unsigned_term(v));
+                    }
+                }
+                for (const auto& m : n.ite_else.num.terms) {
+                    for (const auto& [v, _] : m.vars) {
+                        const TermKind vk = terms.kind(v);
+                        if (vk != TermKind::ARITH_VAR && vk != TermKind::ARITH_ITE) return false;
+                        if (vk == TermKind::ARITH_ITE) stk.push_back(unsigned_term(v));
+                    }
+                }
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 bool Preprocessor::try_extract_substitution(
     TermId f, const VariableDB& var_db, uint32_t max_rhs_deg,
     const std::unordered_map<TermId, uint32_t>* var_occ,
     const std::unordered_map<TermId, uint32_t>* var_max_deg,
     const std::unordered_set<TermId>* locked_vars) {
+    auto creates_bool_cycle = [&](TermId lhs, TermId rhs) -> bool {
+        if (bool_mentions(rhs, lhs)) return true;
+        std::unordered_set<TermId> vis{lhs};
+        std::vector<TermId> stk{unsigned_term(rhs)};
+        while (!stk.empty()) {
+            TermId cur = stk.back();
+            stk.pop_back();
+            if (cur == lhs) return true;
+            if (!vis.insert(cur).second) continue;
+            if (auto it = bool_subst_.find(cur); it != bool_subst_.end()) {
+                stk.push_back(unsigned_term(it->second));
+            }
+            const TermNode& n = terms_.node(cur);
+            for (TermId c : n.children) stk.push_back(unsigned_term(c));
+        }
+        return false;
+    };
+
+    auto creates_arith_cycle = [&](TermId lhs, const RationalPoly& rhs) -> bool {
+        if (rpoly_mentions(rhs, lhs)) return true;
+        std::unordered_set<TermId> vis{lhs};
+        std::vector<TermId> stk;
+        for (const auto& m : rhs.num.terms) {
+            for (const auto& [rv, _] : m.vars) stk.push_back(unsigned_term(rv));
+        }
+        while (!stk.empty()) {
+            TermId cur = stk.back();
+            stk.pop_back();
+            if (cur == lhs) return true;
+            if (!vis.insert(cur).second) continue;
+            if (auto it = arith_subst_.find(cur); it != arith_subst_.end()) {
+                for (const auto& m : it->second.num.terms) {
+                    for (const auto& [rv, _] : m.vars) stk.push_back(unsigned_term(rv));
+                }
+            }
+        }
+        return false;
+    };
+
     if (is_neg_term(f)) {
         // Check !(a <=> b) where a or b is an unused BOOL_VAR => a -> !b
         if (terms_.kind(f) == TermKind::BOOL_EQ) {
@@ -340,7 +441,8 @@ bool Preprocessor::try_extract_substitution(
                     !(locked_vars && locked_vars->count(lhs) > 0) &&
                     !var_db.has_var(lhs) &&
                     bool_subst_.count(lhs) == 0 &&
-                    !bool_mentions(rhs, lhs)) {
+                    bool_rhs_evaluable(terms_, rhs) &&
+                    !creates_bool_cycle(lhs, rhs)) {
                     bool_subst_[lhs] = rhs;
                     elim_order_.push_back(ElimEntry{lhs, true});
                     return true;
@@ -360,7 +462,8 @@ bool Preprocessor::try_extract_substitution(
                 !(locked_vars && locked_vars->count(lhs) > 0) &&
                 !var_db.has_var(lhs) &&
                 bool_subst_.count(lhs) == 0 &&
-                !bool_mentions(rhs, lhs)) {
+                bool_rhs_evaluable(terms_, rhs) &&
+                !creates_bool_cycle(lhs, rhs)) {
                 bool_subst_[lhs] = rhs;
                 elim_order_.push_back(ElimEntry{lhs, true});
                 return true;
@@ -451,7 +554,7 @@ bool Preprocessor::try_extract_substitution(
 
         RationalPoly rhs{std::move(rest), a};
         rhs.reduce();
-        if (rpoly_mentions(rhs, v)) continue;
+        if (creates_arith_cycle(v, rhs)) continue;
 
         arith_subst_.emplace(v, std::move(rhs));
         elim_order_.push_back(ElimEntry{v, false});

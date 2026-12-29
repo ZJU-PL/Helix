@@ -2116,6 +2116,8 @@ void HelixMcsatBridge::ensure_uf_array_model() {
         for (const auto& sel : selects) add_used_idx(sel.idx_val);
 
         // Assign consistent element values at each used index `k_val` per k-weak component.
+        std::vector<uint32_t> bool_comp_k[2];
+        std::vector<bool> bool_k_hard[2];
         for (const ConcreteVal& k_val : used_indices) {
             std::vector<uint32_t> comp_k(NV, UINT32_MAX);
             uint32_t num_k = 0;
@@ -2158,6 +2160,12 @@ void HelixMcsatBridge::ensure_uf_array_model() {
                 if (!k_fixed[wk]) { k_fixed[wk] = true; k_elem[wk] = ac.def_val; }
             }
 
+            if (idx_sort->is_bool_sort() && !k_val.is_array && k_val.scalar.is_bool()) {
+                const int bi = k_val.scalar.bool_value() ? 1 : 0;
+                bool_comp_k[bi] = comp_k;
+                bool_k_hard[bi] = k_fixed;
+            }
+
             // For unconstrained k-weak components inside a primary component that was split
             // by a store at `k_val`, choose distinct values so extensionality holds.
             std::vector<std::vector<uint32_t>> prim_to_kcomps(num_prim);
@@ -2188,9 +2196,8 @@ void HelixMcsatBridge::ensure_uf_array_model() {
             }
         }
 
-        // Global extensionality separation across distinct primary components:
-        // if any two vertices still look extensionally equal, separate their primary components
-        // at a fresh unused index `k_sep`.
+        // Global extensionality separation across distinct abstract array IDs:
+        // if any two vertices still look extensionally equal, separate them cleanly.
         if (!idx_sort->is_bool_sort() && NV >= 2) {
             std::vector<std::vector<uint32_t>> prim_members(num_prim);
             for (uint32_t v = 0; v < NV; ++v) prim_members[prim_comp[v]].push_back(v);
@@ -2210,6 +2217,105 @@ void HelixMcsatBridge::ensure_uf_array_model() {
                         ConcreteVal alt_e = pick_different_val(elem_sort, {cur_e});
                         for (uint32_t u : prim_members[target_pc]) {
                             built[u]->write(k_sep, alt_e);
+                        }
+                    }
+                }
+            }
+        } else if (idx_sort->is_bool_sort() && NV >= 2 &&
+                   bool_comp_k[0].size() == NV && bool_comp_k[1].size() == NV) {
+            const ConcreteVal bvals[2] = {
+                ConcreteVal::from_scalar(McsatValue::from_bool(false)),
+                ConcreteVal::from_scalar(McsatValue::from_bool(true)),
+            };
+            std::vector<std::vector<uint32_t>> wk_members[2];
+            for (int bi = 0; bi < 2; ++bi) {
+                wk_members[bi].resize(bool_k_hard[bi].size());
+                for (uint32_t v = 0; v < NV; ++v) {
+                    wk_members[bi][bool_comp_k[bi][v]].push_back(v);
+                }
+            }
+            auto contains_val = [](const std::vector<ConcreteVal>& vec, const ConcreteVal& val) {
+                for (const auto& x : vec) {
+                    if (x == val) return true;
+                }
+                return false;
+            };
+            for (uint32_t v1 = 0; v1 < NV; ++v1) {
+                for (uint32_t v2 = v1 + 1; v2 < NV; ++v2) {
+                    if (!built[v1]->equals_extensional(*built[v2])) continue;
+                    bool separated = false;
+                    // 1. Try shifting a single unconstrained Bool-index weak component.
+                    for (int bi = 0; bi < 2 && !separated; ++bi) {
+                        if (bool_comp_k[bi][v1] == bool_comp_k[bi][v2]) continue;
+                        const uint32_t cands[2] = {v2, v1};
+                        for (uint32_t tv : cands) {
+                            const uint32_t wk = bool_comp_k[bi][tv];
+                            if (bool_k_hard[bi][wk]) continue;
+                            std::vector<ConcreteVal> avoid;
+                            for (uint32_t u : wk_members[bi][wk]) {
+                                const ConcreteVal other_u = built[u]->read(bvals[1 - bi]);
+                                for (uint32_t w = 0; w < NV; ++w) {
+                                    if (bool_comp_k[bi][w] == wk) continue;
+                                    if (built[w]->read(bvals[1 - bi]) == other_u) {
+                                        const ConcreteVal wb = built[w]->read(bvals[bi]);
+                                        if (!contains_val(avoid, wb)) avoid.push_back(wb);
+                                    }
+                                }
+                            }
+                            ConcreteVal alt_e = pick_different_val(elem_sort, avoid);
+                            if (!contains_val(avoid, alt_e)) {
+                                for (uint32_t u : wk_members[bi][wk]) {
+                                    built[u]->write(bvals[bi], alt_e);
+                                }
+                                separated = true;
+                                break;
+                            }
+                        }
+                    }
+                    // 2. Simultaneous (false, true) assignment fallback for finite codomains
+                    //    (e.g. assigning the 4th (Array Bool Bool) value (true, true)).
+                    if (!separated) {
+                        const uint32_t cands[2] = {v2, v1};
+                        for (uint32_t tv : cands) {
+                            const uint32_t wk0 = bool_comp_k[0][tv];
+                            const uint32_t wk1 = bool_comp_k[1][tv];
+                            if (bool_k_hard[0][wk0] || bool_k_hard[1][wk1]) continue;
+                            if (wk_members[0][wk0] != wk_members[1][wk1]) continue;
+                            const uint32_t other_v = (tv == v2) ? v1 : v2;
+                            if (bool_comp_k[0][other_v] == wk0) continue;
+                            std::vector<ConcreteVal> elem_cands;
+                            if (elem_sort->is_bool_sort()) {
+                                elem_cands.push_back(bvals[0]);
+                                elem_cands.push_back(bvals[1]);
+                            } else {
+                                elem_cands.push_back(default_concrete_val(elem_sort));
+                                for (int k = 0; k < 4; ++k) {
+                                    ConcreteVal nv = pick_different_val(elem_sort, elem_cands);
+                                    if (!contains_val(elem_cands, nv)) elem_cands.push_back(std::move(nv));
+                                }
+                            }
+                            for (const ConcreteVal& e0 : elem_cands) {
+                                for (const ConcreteVal& e1 : elem_cands) {
+                                    bool collides = false;
+                                    for (uint32_t w = 0; w < NV; ++w) {
+                                        if (bool_comp_k[0][w] == wk0) continue;
+                                        if (built[w]->read(bvals[0]) == e0 && built[w]->read(bvals[1]) == e1) {
+                                            collides = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!collides) {
+                                        for (uint32_t u : wk_members[0][wk0]) {
+                                            built[u]->write(bvals[0], e0);
+                                            built[u]->write(bvals[1], e1);
+                                        }
+                                        separated = true;
+                                        break;
+                                    }
+                                }
+                                if (separated) break;
+                            }
+                            if (separated) break;
                         }
                     }
                 }

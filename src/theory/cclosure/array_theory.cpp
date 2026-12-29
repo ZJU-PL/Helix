@@ -304,7 +304,7 @@ Clause* ArrayTheory::check_extensionality() {
         for (size_t i = 0; i < consts_.size(); ++i) {
             CCAppTerm* c1 = consts_[i];
             Sort* idx_sort = c1->sort()->real_sort()->args()[0];
-            if (idx_sort->is_bitvec_sort() || idx_sort->is_bool_sort()) continue;
+            if (idx_sort->is_bitvec_sort()) continue;
             for (size_t j = i + 1; j < consts_.size(); ++j) {
                 CCAppTerm* c2 = consts_[j];
                 if (!c1->sort()->equals_sort(c2->sort())) continue;
@@ -314,6 +314,18 @@ Clause* ArrayTheory::check_extensionality() {
                 uint64_t key = unordered_pair_key(c1->id(), c2->id()) ^ 0xbeef1234beef1234ULL;
                 auto pr = wcp.find_primary_path(c1, c2);
                 if (pr.found) {
+                    if (idx_sort->is_bool_sort()) {
+                        // Over finite Bool index sort, probe {true, false} so readConstWeakEQ /
+                        // constArray enforce exact extensionality across any store chain.
+                        uint64_t pkey = hash_weak_segment(key ^ 0x11223344ULL, pr.segment, pr.true_reasons);
+                        if (!roc_seen_.insert(pkey).second) continue;
+                        for (CCTerm* bcc : {cc_.true_cc(), cc_.false_cc()}) {
+                            get_or_create_select(c1, bcc);
+                            get_or_create_select(c2, bcc);
+                        }
+                        last_fc_epoch_ = UINT64_MAX;
+                        continue;
+                    }
                     uint64_t pkey = hash_weak_segment(key, pr.segment, pr.true_reasons);
                     if (!roc_seen_.insert(pkey).second) continue;
                     CCEquality* veq = get_or_create_eq(v1, v2);
@@ -360,7 +372,8 @@ Clause* ArrayTheory::check_extensionality() {
         comp_union(sto->rep()->id(), sto->arg(0)->rep()->id());
     }
 
-    // Also detect arrays implicitly forced disequal by congruence (e.g. pa(a) = true, pa(b) = false).
+    // Also detect arrays implicitly forced disequal by congruence (e.g. pa(a) = true, pa(b) = false,
+    // or arithmetic/BV/nested-UF separation where pa(a) and pa(b) live in distinct CC classes).
     auto implicitly_disequal = [&](CCTerm* a, CCTerm* b) -> bool {
         CCTerm* ra = a->rep();
         CCTerm* rb = b->rep();
@@ -368,7 +381,7 @@ Clause* ArrayTheory::check_extensionality() {
             if (!pa->func()->is_uninterpreted()) continue;
             for (CCAppTerm* pb : rb->parents) {
                 if (pb->func() != pa->func() || pb->num_args() != pa->num_args()) continue;
-                if (!cc_.are_disequal(pa, pb)) continue;
+                if (pa->rep() == pb->rep()) continue;
                 bool other_eq = true;
                 for (size_t k = 0; k < pa->num_args(); ++k) {
                     CCTerm* ka = pa->arg(k)->rep();

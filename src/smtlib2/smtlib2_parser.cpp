@@ -858,8 +858,8 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& filename) {
                 const bool first_check = !had_check_sat_;
                 had_check_sat_ = true;
                 if (!ignore_check_) {
-                    if (horn_mode_ && !script_.theory().has_logic()) {
-                        script_.set_logic("HORN");
+                    if (!script_.theory().has_logic()) {
+                        script_.set_logic(horn_mode_ ? "HORN" : "ALL");
                     }
                     if (first_check && !had_push_pop_ && portfolio_hook_) {
                         auto hook = std::move(portfolio_hook_);
@@ -2463,6 +2463,9 @@ Term* SMTLIB2Parser::parse_standalone_qualified_term(Lexer& lex, bool is_as) {
 }
 
 Term* SMTLIB2Parser::parse_term(Lexer& lex) {
+    if (!script_.theory().has_logic()) {
+        script_.set_logic(horn_mode_ ? "HORN" : "ALL");
+    }
     Theory& th = script_.theory();
 
     struct StackGuard {

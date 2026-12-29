@@ -1,4 +1,5 @@
 #include "exists_forall/ef_solver.hpp"
+#include "logic/formula_features.hpp"
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
@@ -32,6 +33,8 @@ bool has_unsupported_construct(Term* root) {
         stk.pop_back();
         if (!t || !vis.insert(t).second) continue;
         if (t->is_quantified() || t->is_match() || t->is_lambda()) return true;
+        const Sort* trs = t->sort()->real_sort();
+        if (!trs->is_bool_sort() && !trs->is_numeric_sort() && !trs->is_bitvec_sort()) return true;
         if (t->is_annotated()) stk.push_back(t->as_annot()->subterm());
         else if (t->is_let()) {
             for (Term* v : t->as_let()->values()) stk.push_back(v);
@@ -42,6 +45,14 @@ bool has_unsupported_construct(Term* root) {
             if (fn->is_constructor() || fn->is_selector() || fn->is_tester()) return true;
             if (app->num_params() > 0 && fn->is_uninterpreted()) return true;
             std::string_view fnm = fn->name();
+            if (fnm == smtlib::MUL && app->num_params() >= 2) {
+                size_t non_const = 0;
+                for (Term* p : app->parameters()) {
+                    if (!SMTAffineTerm::from_term(p).is_constant()) {
+                        if (++non_const >= 2) return true;
+                    }
+                }
+            }
             if ((fnm == smtlib::DIV || fnm == smtlib::MOD || fnm == smtlib::DIVIDE) &&
                 app->num_params() >= 2) {
                 for (size_t i = 1; i < app->num_params(); ++i) {
@@ -669,7 +680,17 @@ EfResult EfSolver::solve(std::span<Term* const> assertions,
         decl_order_.emplace_back(std::string(ev->as_app()->function()->name()), ev->sort());
     }
 
-    const std::string qf_logic = strip_quant_logic(th_.logic().name() == "ALL" ? "QF_LIRA" : th_.logic().name());
+    std::string raw_logic = th_.logic().name();
+    if (raw_logic == "ALL" || raw_logic == "QF_ALL") {
+        const FormulaFeatures ff = scan_formula_features(assertions);
+        const Logics inferred = ff.infer_logic();
+        if (ff.has_nonlinear_arith() || ff.has_arrays || ff.has_dt ||
+            ff.has_strings || ff.has_ff || ff.has_uf || ff.has_uninterp_sort) {
+            return EfResult::UNSUPPORTED;
+        }
+        raw_logic = inferred.name();
+    }
+    const std::string qf_logic = strip_quant_logic(raw_logic);
     mbp::GenMode gen_mode = resolve_gen_mode(gen_mode_str);
 
     // Build exists_ctx

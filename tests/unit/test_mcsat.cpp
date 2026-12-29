@@ -1946,6 +1946,60 @@ static void test_mcsat_uf_weq_incremental() {
         (check-sat)
     )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
 
+    // 6. Regression (yinyang opfuzz Y4b): Preprocessor must not eliminate Bool vars
+    //    defined in terms of SELECT/UF terms (ModelEvaluator would default them to false).
+    CHECK(trim(run_smt2(R"(
+        (declare-const i Bool)
+        (declare-const A (Array Bool Bool))
+        (declare-const AA (Array Bool (Array Bool Bool)))
+        (assert (select A true))
+        (assert (distinct i (select (select AA true) true)))
+        (assert (select (select AA (select A true)) true))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+
+    // 7. Regression (yinyang opfuzz Y4a): Bool-indexed array extensionality separation
+    //    in HelixMcsatBridge::ensure_uf_array_model.
+    CHECK(trim(run_smt2(R"(
+        (declare-fun c0 () Bool)
+        (declare-fun c1 () Bool)
+        (declare-fun c2 () Bool)
+        (declare-fun i0 () Bool)
+        (declare-fun i1 () Bool)
+        (declare-fun v0 () (Array Bool Bool))
+        (declare-fun v1 () (Array Bool Bool))
+        (declare-fun a0 () (Array Bool (Array Bool Bool)))
+        (declare-fun a1 () (Array Bool (Array Bool Bool)))
+        (declare-fun f ((Array Bool (Array Bool Bool))) Bool)
+        (declare-fun b0 () (Array Bool (Array Bool Bool)))
+        (assert (= (store a1 i1 (select a0 i1)) b0))
+        (declare-fun b1 () (Array Bool (Array Bool Bool)))
+        (assert (= (store a0 i0 (select a0 i0)) b1))
+        (declare-fun b2 () (Array Bool (Array Bool Bool)))
+        (assert (= (store a0 i0 v1) b2))
+        (assert (distinct (select (ite c2 a1 (store a1 i1 (select a0 i1))) i0) (select a1 i1)))
+        (assert (= (select (ite c0 a0 (store a0 i0 v1)) i1) (select a1 i1)))
+        (assert (not (distinct a1 (ite c2 a1 (store a1 i1 (select a0 i1))))))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+
+    // 8. Regression (yinyang C2 - ufnra_00 stack overflow): Preprocessor must not create
+    //    indirect substitution cycles (x -> y, y -> x) across incremental UF re-materialization.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UFNRA)
+        (declare-fun x () Real)
+        (declare-fun y () Real)
+        (push)
+        (assert (= x y))
+        (check-sat)
+        (declare-fun f (Real) Real)
+        (push)
+        (assert (not (distinct (f (* x y)) (f y))))
+        (check-sat)
+        (pop)
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat\nsat\nsat");
+
     std::cout << "[PASS] test_mcsat_uf_weq_incremental\n";
     ++g_passed;
 }

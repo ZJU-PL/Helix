@@ -3406,7 +3406,11 @@ bool BvQuantSolver::check_assertions(std::span<Term* const> assertions, std::str
                 st.push_back(t->as_let()->subterm());
                 for (Term* v : t->as_let()->values()) st.push_back(v);
             } else if (t->is_application()) {
-                for (Term* p : t->as_app()->parameters()) st.push_back(p);
+                auto* app = t->as_app();
+                if (app->function()->is_defined() && app->function()->definition()) {
+                    st.push_back(app->function()->definition());
+                }
+                for (Term* p : app->parameters()) st.push_back(p);
             }
         }
         return false;

@@ -1,5 +1,6 @@
 #include "smtlib2/helix_solver.hpp"
 #include "convert/core_preproc.hpp"
+#include "logic/formula_features.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "sat/sat_solver_factory.hpp"
@@ -312,52 +313,8 @@ bool HelixSolver::can_use_fast_bv() const {
 
 bool HelixSolver::assertions_contain_strings(bool has_assumptions,
                                              std::span<Term* const> assumptions) const {
-    auto sort_has_str = [](auto&& self, const Sort* s) -> bool {
-        if (!s) return false;
-        const Sort* rs = s->real_sort();
-        if (rs->is_string_sort() || rs->is_reglan_sort()) return true;
-        for (const Sort* a : rs->args()) {
-            if (self(self, a)) return true;
-        }
-        return false;
-    };
-    std::unordered_set<const Term*> vis;
-    std::vector<const Term*> stk(assertions_.begin(), assertions_.end());
-    if (has_assumptions) stk.insert(stk.end(), assumptions.begin(), assumptions.end());
-    while (!stk.empty()) {
-        const Term* t = stk.back();
-        stk.pop_back();
-        if (!t || !vis.insert(t).second) continue;
-        if (sort_has_str(sort_has_str, t->sort())) return true;
-        if (t->is_constant() && t->as_const()->is_string()) return true;
-        if (t->is_annotated()) stk.push_back(t->as_annot()->subterm());
-        else if (t->is_let()) {
-            for (Term* v : t->as_let()->values()) stk.push_back(v);
-            stk.push_back(t->as_let()->subterm());
-        } else if (t->is_quantified()) {
-            for (TermVariable* tv : t->as_quant()->variables()) {
-                if (sort_has_str(sort_has_str, tv->sort())) return true;
-            }
-            stk.push_back(t->as_quant()->subformula());
-        } else if (t->is_application()) {
-            const auto* app = t->as_app();
-            const FunctionSymbol* fn = app->function();
-            if (!fn->is_uninterpreted() && strings::StringState::is_string_or_regex_op_name(fn->name())) {
-                return true;
-            }
-            if (fn->is_defined() && fn->definition()) stk.push_back(fn->definition());
-            for (Term* p : app->parameters()) stk.push_back(p);
-        } else if (t->is_lambda()) {
-            for (TermVariable* tv : t->as_lambda()->variables()) {
-                if (sort_has_str(sort_has_str, tv->sort())) return true;
-            }
-            stk.push_back(t->as_lambda()->subterm());
-        } else if (t->is_match()) {
-            stk.push_back(t->as_match()->data_term());
-            for (const auto& mc : t->as_match()->cases()) stk.push_back(mc.body);
-        }
-    }
-    return false;
+    return scan_formula_features(assertions_,
+                                 has_assumptions ? assumptions : std::span<Term* const>{}).has_strings;
 }
 
 bool HelixSolver::can_use_core_preproc() const {
@@ -922,6 +879,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     {
         const bool has_strings = (theory_.has_logic() && theory_.logic().is_string() &&
                                   theory_.logic().name() != "ALL" &&
+                                  theory_.logic().name() != "QF_ALL" &&
                                   theory_.logic().name() != "HORN") ||
                                  assertions_contain_strings(has_assumptions, assumptions);
         if (has_strings && (options_.produce_proofs() || options_.produce_interpolants() ||
@@ -941,76 +899,15 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     // Optimization Modulo Theories (OMT / MaxSMT) route
     if (auto r = try_check_sat_opt(has_assumptions, assumptions)) return *r;
 
-    // Classify quantified assertions for :sygus-inst dispatch coordination.
+    // Classify assertions once via the shared FormulaFeatures scanner (read-only,
+    // never mutates theory_.logic()). Used across sygus-inst, FP/FF guards, and dispatch.
     const SygusInstSetting sygus_inst_setting = options_.sygus_inst();
     const bool sygus_inst_only = (sygus_inst_setting == SygusInstSetting::ONLY);
-    bool formula_has_quant = false;
-    bool formula_has_nia = false;
-    bool formula_has_fp_term = false;
-    {
-        auto sort_has_fp_local = [](auto&& self, const Sort* s) -> bool {
-            if (!s) return false;
-            const Sort* rs = s->real_sort();
-            if (rs->is_fp_sort() || rs->is_rm_sort()) return true;
-            for (const Sort* arg : rs->args()) {
-                if (self(self, arg)) return true;
-            }
-            return false;
-        };
-        std::unordered_set<const Term*> vis_si;
-        std::vector<const Term*> stk_si(assertions_.begin(), assertions_.end());
-        if (has_assumptions) stk_si.insert(stk_si.end(), assumptions.begin(), assumptions.end());
-        while (!stk_si.empty()) {
-            const Term* t = stk_si.back();
-            stk_si.pop_back();
-            if (!t || !vis_si.insert(t).second) continue;
-            if (!formula_has_fp_term && sort_has_fp_local(sort_has_fp_local, t->sort())) {
-                formula_has_fp_term = true;
-            }
-            if (t->is_quantified()) {
-                formula_has_quant = true;
-                for (TermVariable* tv : t->as_quant()->variables()) {
-                    if (!formula_has_fp_term && sort_has_fp_local(sort_has_fp_local, tv->sort())) {
-                        formula_has_fp_term = true;
-                    }
-                }
-                stk_si.push_back(t->as_quant()->subformula());
-            } else if (t->is_annotated()) {
-                stk_si.push_back(t->as_annot()->subterm());
-            } else if (t->is_let()) {
-                for (Term* v : t->as_let()->values()) stk_si.push_back(v);
-                stk_si.push_back(t->as_let()->subterm());
-            } else if (t->is_application()) {
-                const auto* app = t->as_app();
-                const FunctionSymbol* fn = app->function();
-                if (!formula_has_fp_term && fn->is_intern() && fp::is_fp_operator_name(fn->name())) {
-                    formula_has_fp_term = true;
-                }
-                if (!formula_has_nia && fn->is_intern() &&
-                    (fn->name() == smtlib::MUL || fn->name() == smtlib::DIV ||
-                     fn->name() == smtlib::MOD) &&
-                    app->sort()->real_sort()->is_int_sort()) {
-                    size_t non_const_args = 0;
-                    for (Term* p : app->parameters()) {
-                        if (!p->is_constant()) ++non_const_args;
-                    }
-                    if (non_const_args >= 2 || fn->name() == smtlib::DIV ||
-                        fn->name() == smtlib::MOD) {
-                        formula_has_nia = true;
-                    }
-                }
-                if (fn->is_defined() && fn->definition()) stk_si.push_back(fn->definition());
-                for (Term* p : app->parameters()) stk_si.push_back(p);
-            } else if (t->is_lambda()) {
-                for (TermVariable* tv : t->as_lambda()->variables()) {
-                    if (!formula_has_fp_term && sort_has_fp_local(sort_has_fp_local, tv->sort())) {
-                        formula_has_fp_term = true;
-                    }
-                }
-                stk_si.push_back(t->as_lambda()->subterm());
-            }
-        }
-    }
+    const FormulaFeatures scanned_features =
+        scan_formula_features(assertions_, has_assumptions ? assumptions : std::span<Term* const>{});
+    const bool formula_has_quant = scanned_features.has_quant;
+    const bool formula_has_nia = scanned_features.has_nonlinear_int;
+    const bool formula_has_fp_term = scanned_features.has_fp;
     const bool bypass_quant_pre_engines = sygus_inst_only && formula_has_quant;
     const Logics& cur_lg = theory_.logic();
     const bool is_all_lg = (cur_lg.name() == "ALL");
@@ -1090,40 +987,12 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 
     // Finite fields require the MCSAT FF plugin; return unknown instead of falling through
     // to DPLLEngine (which would treat ff.* as uninterpreted functions).
-    if (theory_.logic().is_finite_field() && !theory_.logic().is_quantified() &&
-        theory_.logic().name() != "ALL" && theory_.logic().name() != "QF_ALL") {
+    if ((theory_.logic().is_finite_field() && !theory_.logic().is_quantified() &&
+         theory_.logic().name() != "ALL" && theory_.logic().name() != "QF_ALL") ||
+        scanned_features.has_ff) {
         last_result_ = LBool::UNKNOWN;
         reason_unknown_ = ReasonUnknown::INCOMPLETE;
         return LBool::UNKNOWN;
-    }
-    {
-        bool saw_ff = false;
-        std::unordered_set<const Term*> vis_ff;
-        std::vector<const Term*> stk_ff(assertions_.begin(), assertions_.end());
-        if (has_assumptions) stk_ff.insert(stk_ff.end(), assumptions.begin(), assumptions.end());
-        while (!stk_ff.empty() && !saw_ff) {
-            const Term* t = stk_ff.back();
-            stk_ff.pop_back();
-            if (!t || !vis_ff.insert(t).second) continue;
-            if (t->sort()->real_sort()->is_finite_field_sort()) { saw_ff = true; break; }
-            if (t->is_annotated()) stk_ff.push_back(t->as_annot()->subterm());
-            else if (t->is_let()) {
-                for (Term* v : t->as_let()->values()) stk_ff.push_back(v);
-                stk_ff.push_back(t->as_let()->subterm());
-            } else if (t->is_quantified()) {
-                for (TermVariable* tv : t->as_quant()->variables()) {
-                    if (tv->sort()->real_sort()->is_finite_field_sort()) { saw_ff = true; break; }
-                }
-                stk_ff.push_back(t->as_quant()->subformula());
-            } else if (t->is_application()) {
-                for (Term* p : t->as_app()->parameters()) stk_ff.push_back(p);
-            }
-        }
-        if (saw_ff) {
-            last_result_ = LBool::UNKNOWN;
-            reason_unknown_ = ReasonUnknown::INCOMPLETE;
-            return LBool::UNKNOWN;
-        }
     }
 
     // SAT-only fast path: bounded QF_NIA -> QF_BV under-approximation with exact BigInt verification.

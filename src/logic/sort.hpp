@@ -104,17 +104,17 @@ public:
 
     bool is_internal() const noexcept { return sym_->is_internal(); }
     bool is_numeric_sort() const noexcept { return real_sort()->sym_->is_numeric(); }
-    bool is_int_sort() const noexcept { return real_sort()->name() == "Int"; }
-    bool is_real_sort() const noexcept { return real_sort()->name() == "Real"; }
-    bool is_bool_sort() const noexcept { return real_sort()->name() == "Bool"; }
-    bool is_array_sort() const noexcept { return real_sort()->name() == "Array" && real_sort()->num_args_ == 2; }
-    bool is_bitvec_sort() const noexcept { return real_sort()->name() == "BitVec" && real_sort()->num_indices_ == 1; }
-    bool is_fp_sort() const noexcept { return real_sort()->name() == "FloatingPoint" && real_sort()->num_indices_ == 2; }
-    bool is_rm_sort() const noexcept { return real_sort()->name() == "RoundingMode"; }
-    bool is_finite_field_sort() const noexcept { return real_sort()->name() == "FiniteField" && real_sort()->num_indices_ == 1; }
+    bool is_int_sort() const noexcept { return real_sort()->is_internal() && real_sort()->name() == "Int"; }
+    bool is_real_sort() const noexcept { return real_sort()->is_internal() && real_sort()->name() == "Real"; }
+    bool is_bool_sort() const noexcept { return real_sort()->is_internal() && real_sort()->name() == "Bool"; }
+    bool is_array_sort() const noexcept { return real_sort()->is_internal() && real_sort()->name() == "Array" && real_sort()->num_args_ == 2; }
+    bool is_bitvec_sort() const noexcept { return real_sort()->is_internal() && real_sort()->name() == "BitVec" && real_sort()->num_indices_ == 1; }
+    bool is_fp_sort() const noexcept { return real_sort()->is_internal() && real_sort()->name() == "FloatingPoint" && real_sort()->num_indices_ == 2; }
+    bool is_rm_sort() const noexcept { return real_sort()->is_internal() && real_sort()->name() == "RoundingMode"; }
+    bool is_finite_field_sort() const noexcept { return real_sort()->is_internal() && real_sort()->name() == "FiniteField" && real_sort()->num_indices_ == 1; }
     bool is_datatype_sort() const noexcept { return real_sort()->sym_->is_datatype(); }
-    bool is_string_sort() const noexcept { return real_sort()->name() == "String"; }
-    bool is_reglan_sort() const noexcept { return real_sort()->name() == "RegLan"; }
+    bool is_string_sort() const noexcept { return real_sort()->is_internal() && real_sort()->name() == "String"; }
+    bool is_reglan_sort() const noexcept { return real_sort()->is_internal() && real_sort()->name() == "RegLan"; }
     bool is_parametric() const noexcept;
 
     uint32_t bitvec_width() const noexcept;

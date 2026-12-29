@@ -853,6 +853,124 @@ static void test_cegqi_unsat_soundness_and_proofs() {
     ++g_passed;
 }
 
+static void test_yinyang_opfuzz_array_regressions() {
+    // Y1: ArrayTheory implicit congruence disequality when pa(a) and pa(b) are separated
+    //     by arithmetic/BV/nested UF rather than an explicit CC disequality.
+    {
+        const std::string smt = R"(
+            (set-logic QF_AUFLIA)
+            (declare-const x Int)
+            (declare-const a (Array Int Bool))
+            (declare-fun f ((Array Int Bool)) Int)
+            (assert (select a x))
+            (assert (= (f a) x))
+            (assert (< x (f (store a x true))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(smt, {{":produce-proofs", "true"}, {":proof-check-mode", "true"}})) == "unsat");
+    }
+
+    // Y5: BV-lowered (Array (_ BitVec 1) (_ BitVec 1)) disambiguation must stay within [0, 2^w - 1].
+    {
+        const std::string smt = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-fun G () (Array Int (Array (_ BitVec 1) (_ BitVec 1))))
+            (declare-fun v () (Array (_ BitVec 1) (_ BitVec 1)))
+            (assert (distinct (select G 0) (store v #b0 #b0)))
+            (assert (= (select G 1) (store v #b0 #b1)))
+            (assert (= (select G 2) (store v #b1 #b0)))
+            (assert (= (select G 3) (store v #b1 #b1)))
+            (assert (distinct (select G 4) v))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(smt)) == "sat");
+    }
+
+    // Y6: Deeply nested Bool-indexed array distinct disambiguation must avoid store collisions.
+    {
+        const std::string smt = R"(
+            (set-logic QF_ALIA)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-fun x237 () (Array (Array (Array Bool Bool) (Array Bool Bool)) (Array (Array Bool Bool) Bool)))
+            (declare-fun x385 () (Array Bool Bool))
+            (declare-fun x547 () (Array Bool Bool))
+            (declare-fun x569 () (Array (Array (Array Bool Bool) (Array Bool Bool)) (Array (Array Bool Bool) Bool)))
+            (declare-fun x600 () (Array (Array (Array Bool Bool) (Array Bool Bool)) (Array (Array Bool Bool) Bool)))
+            (declare-fun x619 () (Array (Array Bool Bool) (Array Bool Bool)))
+            (declare-fun x622 () (Array Bool Bool))
+            (declare-const A (Array (Array Bool Bool) (Array Bool Bool)))
+            (declare-const B (Array (Array Bool Bool) Bool))
+            (assert (distinct x237 (store x600 A (store B x547 true))
+                              (store (store (store x569 A (store B x385 true)) x619 B)
+                                     A (store B (select A x622) true))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(smt)) == "sat");
+    }
+
+    // C4: BvQuantSolver::check_assertions must expand define-fun bodies when checking quantifiers.
+    {
+        const std::string smt = R"(
+            (set-logic BV)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-const g (_ BitVec 2))
+            (declare-const h (_ BitVec 2))
+            (declare-const k (_ BitVec 2))
+            (define-fun block () Bool
+              (forall ((o (_ BitVec 2)))
+                (and (forall ((p (_ BitVec 2)) (q (_ BitVec 2))) (bvule (bvand p q) k))
+                     (bvule o k))))
+            (assert (not (forall ((x (_ BitVec 2)))
+              (and (forall ((v (_ BitVec 2))) (bvule (bvadd v g) x)) block (bvule x h)))))
+            (assert (forall ((x2 (_ BitVec 2)))
+              (and (forall ((v2 (_ BitVec 2))) (bvule (bvadd v2 g) v2)) block (bvule h h))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(smt)) == "sat");
+    }
+
+    // C8: EfSolver on ALL with uninterpreted sort must not map ALL -> QF_LIRA.
+    {
+        const std::string smt = R"(
+            (declare-sort T 0)
+            (declare-fun S (T Int) Int)
+            (declare-fun R (T Int Int) T)
+            (assert (forall ((z T) (x Int)) (= x (* 0 0))))
+            (check-sat)
+        )";
+        std::string r = trim(run_smt2(smt, {{":mcsat", "off"}, {":ef-solver", "on"}}));
+        CHECK(r.find("(error") == std::string::npos);
+        CHECK(r == "unsat");
+    }
+
+    // C9: Bool-indexed const-array store chain equality (also triggers a false-SAT bug in Z3 4.13.4).
+    {
+        const std::string unsat_bool_const = R"(
+            (set-logic QF_AX)
+            (define-fun A0 () (Array Bool Bool) ((as const (Array Bool Bool)) false))
+            (define-fun A1 () (Array Bool Bool) ((as const (Array Bool Bool)) true))
+            (assert (= A0 (store A1 true false)))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(unsat_bool_const, {{":mcsat", "off"}, {":produce-proofs", "true"}, {":proof-check-mode", "true"}})) == "unsat");
+
+        const std::string sat_bool_const = R"(
+            (set-logic QF_AX)
+            (define-fun A0 () (Array Bool Bool) ((as const (Array Bool Bool)) false))
+            (define-fun A1 () (Array Bool Bool) ((as const (Array Bool Bool)) true))
+            (assert (= A0 (store (store A1 true false) false false)))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(sat_bool_const, {{":mcsat", "off"}, {":model-check-mode", "true"}})) == "sat");
+    }
+
+    std::cout << "[PASS] test_yinyang_opfuzz_array_regressions\n";
+    ++g_passed;
+}
+
 int run_arrays_quant_tests() {
     test_stratified_arrays();
     test_quant_rl_learner();
@@ -864,6 +982,7 @@ int run_arrays_quant_tests() {
     test_verit_trigger_selection();
     test_ematch_upgrade_and_push_pop();
     test_cegqi_unsat_soundness_and_proofs();
+    test_yinyang_opfuzz_array_regressions();
     std::cout << "All " << g_passed << " arrays/quant tests passed!\n";
     return 0;
 }

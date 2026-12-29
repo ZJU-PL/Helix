@@ -1464,11 +1464,18 @@ bool NonlinearSolve::run_icp(int& budget, Clause*& out_conflict) {
                 if (merge_deps(ix.lo_deps, ix.hi_deps, d1) && merge_deps(d1, iy.lo_deps, deps) &&
                     merge_deps(deps, iy.hi_deps, deps)) {
                     struct Corner { Rational v; bool s; };
+                    auto corner_strict = [](const Rational& a, bool as,
+                                            const Rational& b, bool bs) noexcept -> bool {
+                        // A closed zero factor attains 0 regardless of the other factor's openness,
+                        // e.g. (3, 3.5) * [0, 0] = [0, 0], never the empty interval (0, 0).
+                        if ((a.is_zero() && !as) || (b.is_zero() && !bs)) return false;
+                        return as || bs;
+                    };
                     std::array<Corner, 4> cs = {{
-                        {ix.lo.mul(iy.lo), ix.lo_s || iy.lo_s},
-                        {ix.lo.mul(iy.hi), ix.lo_s || iy.hi_s},
-                        {ix.hi.mul(iy.lo), ix.hi_s || iy.lo_s},
-                        {ix.hi.mul(iy.hi), ix.hi_s || iy.hi_s},
+                        {ix.lo.mul(iy.lo), corner_strict(ix.lo, ix.lo_s, iy.lo, iy.lo_s)},
+                        {ix.lo.mul(iy.hi), corner_strict(ix.lo, ix.lo_s, iy.hi, iy.hi_s)},
+                        {ix.hi.mul(iy.lo), corner_strict(ix.hi, ix.hi_s, iy.lo, iy.lo_s)},
+                        {ix.hi.mul(iy.hi), corner_strict(ix.hi, ix.hi_s, iy.hi, iy.hi_s)},
                     }};
                     Corner mn = cs[0], mx = cs[0];
                     for (int k = 1; k < 4; ++k) {

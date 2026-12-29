@@ -467,16 +467,74 @@ Term* ModelBuilder::pick_fresh_value(Sort* sort, const std::unordered_set<Term*>
                 return cand;
             }
         }
-        // Finite key/value fallback (e.g., Bool-indexed arrays): flip on a fresh key over existing entries.
+        // Finite/nested key fallback: enumerate concrete keys of `ks` (including already-used
+        // array values of `ks` when `ks` itself is an array sort!) and try 1-key / 2-key stores.
+        std::vector<Term*> cand_ks;
+        auto push_k = [&](Term* k) {
+            if (!k) return;
+            for (Term* e : cand_ks) {
+                if (e == k || model_values_equal(e, k)) return;
+            }
+            cand_ks.push_back(k);
+        };
         if (ks->is_bool_sort()) {
-            Term* alt = pick_distinct_value(vs, def_v);
-            if (alt) {
-                for (Term* b0 : {th_.false_term(), th_.true_term()}) {
-                    Term* c1 = canonical_store(def_arr, b0, alt);
-                    if (!forbidden.count(c1) && !used.count(c1)) { used.insert(c1); return c1; }
+            push_k(th_.false_term());
+            push_k(th_.true_term());
+        } else if (ks->is_bitvec_sort()) {
+            uint32_t w = ks->bitvec_width();
+            uint64_t lim = (w < 8) ? (1ULL << w) : 16ULL;
+            for (uint64_t i = 0; i < lim && cand_ks.size() < 16; ++i) {
+                push_k(th_.bitvec_const(BigInt(std::to_string(i)), w));
+            }
+        } else if (ks->is_array_sort()) {
+            push_k(get_default_value(ks));
+            if (auto uit = used_arr_vals_by_sort_.find(ks); uit != used_arr_vals_by_sort_.end()) {
+                for (Term* uk : uit->second) {
+                    push_k(uk);
+                    if (cand_ks.size() >= 16) break;
                 }
-                Term* c2 = canonical_store(canonical_store(def_arr, th_.false_term(), alt), th_.true_term(), alt);
-                if (!forbidden.count(c2) && !used.count(c2)) { used.insert(c2); return c2; }
+            }
+            if (Term* dk = pick_distinct_value(ks, get_default_value(ks))) push_k(dk);
+        }
+        std::vector<Term*> cand_vs;
+        auto push_v = [&](Term* v) {
+            if (!v || model_values_equal(v, def_v)) return;
+            for (Term* e : cand_vs) {
+                if (e == v || model_values_equal(e, v)) return;
+            }
+            cand_vs.push_back(v);
+        };
+        push_v(pick_distinct_value(vs, def_v));
+        if (vs->is_array_sort()) {
+            if (auto vit = used_arr_vals_by_sort_.find(vs); vit != used_arr_vals_by_sort_.end()) {
+                for (Term* uv : vit->second) {
+                    push_v(uv);
+                    if (cand_vs.size() >= 8) break;
+                }
+            }
+        }
+        auto is_fresh = [&](Term* c) {
+            if (forbidden.count(c) || used.count(c)) return false;
+            if (ks->is_bool_sort() || (ks->is_bitvec_sort() && ks->bitvec_width() <= 4)) {
+                for (Term* f : forbidden) if (model_values_equal(c, f)) return false;
+                for (Term* u : used) if (model_values_equal(c, u)) return false;
+            }
+            return true;
+        };
+        for (Term* k : cand_ks) {
+            for (Term* v : cand_vs) {
+                Term* c1 = canonical_store(def_arr, k, v);
+                if (is_fresh(c1)) { used.insert(c1); return c1; }
+            }
+        }
+        for (size_t i = 0; i < cand_ks.size() && i < 8; ++i) {
+            for (size_t j = i + 1; j < cand_ks.size() && j < 8; ++j) {
+                for (Term* v1 : cand_vs) {
+                    for (Term* v2 : cand_vs) {
+                        Term* c2 = canonical_store(canonical_store(def_arr, cand_ks[i], v1), cand_ks[j], v2);
+                        if (is_fresh(c2)) { used.insert(c2); return c2; }
+                    }
+                }
             }
         }
         return nullptr;
@@ -650,6 +708,23 @@ Term* ModelBuilder::pick_fresh_value(Sort* sort, const std::unordered_set<Term*>
 }
 
 void ModelBuilder::build_arrays_bottom_up() {
+    // Map BV-lowered array CC representatives to their original (idx_bw, elem_bw) bit-widths
+    // so disambiguation never chooses an out-of-range integer index/value that wraps modulo 2^w.
+    std::unordered_map<CCTerm*, std::pair<uint32_t, uint32_t>> bv_arr_bw_by_rep;
+    for (const auto& [orig_arr, lifted_arr] : clausifier_.bv_to_int().arr_cache()) {
+        if (!orig_arr || !lifted_arr) continue;
+        Sort* os = orig_arr->sort()->real_sort();
+        if (!os->is_array_sort()) continue;
+        Sort* oks = os->args()[0]->real_sort();
+        Sort* ovs = os->args()[1]->real_sort();
+        uint32_t ibw = oks->is_bitvec_sort() ? oks->bitvec_width() : 0;
+        uint32_t ebw = ovs->is_bitvec_sort() ? ovs->bitvec_width() : 0;
+        if (ibw == 0 && ebw == 0) continue;
+        if (CCTerm* ct = cc_.get_cc_term(lifted_arr)) {
+            bv_arr_bw_by_rep[ct->rep()] = {ibw, ebw};
+        }
+    }
+
     std::unordered_map<Sort*, std::vector<CCTerm*>> reps_by_sort;
     std::vector<Sort*> arr_sorts;
     for (CCTerm* rep : cc_.representatives()) {
@@ -875,15 +950,18 @@ void ModelBuilder::build_arrays_bottom_up() {
             class_vals_[rep] = cur;
         }
 
-        // Order components with const-array components first (never mutate const-array components).
-        std::vector<size_t> comp_order;
-        comp_order.reserve(comps.size());
-        for (size_t cid = 0; cid < comps.size(); ++cid) {
-            if (comp_has_const[cid]) comp_order.push_back(cid);
-        }
-        for (size_t cid = 0; cid < comps.size(); ++cid) {
-            if (!comp_has_const[cid]) comp_order.push_back(cid);
-        }
+        // Order components: const-array components first (never mutate), then most-constrained
+        // components first (so unconstrained singletons pick fresh values last without disturbing
+        // finite-domain components whose indices are already saturated).
+        std::vector<size_t> comp_order(comps.size());
+        for (size_t cid = 0; cid < comps.size(); ++cid) comp_order[cid] = cid;
+        std::stable_sort(comp_order.begin(), comp_order.end(), [&](size_t a, size_t b) {
+            if (comp_has_const[a] != comp_has_const[b]) return comp_has_const[a] > comp_has_const[b];
+            if (comp_indices[a].size() != comp_indices[b].size()) {
+                return comp_indices[a].size() > comp_indices[b].size();
+            }
+            return comps[a].size() > comps[b].size();
+        });
 
         std::unordered_set<Term*> global_k_vals;
         for (CCTerm* r : cc_.representatives()) {
@@ -896,42 +974,236 @@ void ModelBuilder::build_arrays_bottom_up() {
         auto& used_arr_vals = used_arr_vals_by_sort_[rs];
         std::unordered_set<Term*> used_ext_indices;
         for (size_t cid : comp_order) {
+            // Detect BV-lowered index/element bit-widths for this component (if any).
+            uint32_t comp_idx_bw = 0;
+            uint32_t comp_elem_bw = 0;
+            for (CCTerm* r : comps[cid]) {
+                if (auto bit = bv_arr_bw_by_rep.find(r); bit != bv_arr_bw_by_rep.end()) {
+                    comp_idx_bw = std::max(comp_idx_bw, bit->second.first);
+                    comp_elem_bw = std::max(comp_elem_bw, bit->second.second);
+                }
+            }
+            const bool finite_ext_eq =
+                ks->is_bool_sort() || (ks->is_bitvec_sort() && ks->bitvec_width() <= 8) ||
+                (comp_idx_bw > 0 && comp_idx_bw <= 8);
+            auto arr_in_used = [&](Term* cand) -> bool {
+                if (used_arr_vals.count(cand)) return true;
+                if (finite_ext_eq) {
+                    for (Term* u : used_arr_vals) {
+                        if (model_values_equal(cand, u)) return true;
+                    }
+                }
+                return false;
+            };
             if (!comp_has_const[cid]) {
                 auto has_collision = [&]() {
                     for (CCTerm* r : comps[cid]) {
-                        if (used_arr_vals.count(class_vals_[r])) return true;
+                        if (arr_in_used(class_vals_[r])) return true;
                     }
                     return false;
                 };
-                for (int tries = 0; tries < 16 && has_collision(); ++tries) {
-                    std::unordered_set<Term*> forb = used_ext_indices;
-                    for (Term* ix : comp_indices[cid]) forb.insert(ix);
-                    if (tries == 0) {
-                        for (Term* gv : global_k_vals) forb.insert(gv);
+                if (has_collision() && finite_ext_eq) {
+                    // Finite-index disambiguation (Bool, small BitVec, or small BV-lowered Int):
+                    // enumerate all free indices in-domain (never out-of-range!) and try 1-key,
+                    // 2-key, and multi-key combinations without permanently banning indices.
+                    auto idx_in_comp = [&](Term* k) {
+                        if (comp_indices[cid].count(k)) return true;
+                        for (Term* ix : comp_indices[cid]) {
+                            if (model_values_equal(ix, k)) return true;
+                        }
+                        return false;
+                    };
+                    std::vector<Term*> free_ks;
+                    if (ks->is_bool_sort()) {
+                        for (Term* b : {th_.false_term(), th_.true_term()}) {
+                            if (!idx_in_comp(b)) free_ks.push_back(b);
+                        }
+                    } else if (ks->is_bitvec_sort()) {
+                        uint32_t w = ks->bitvec_width();
+                        uint64_t lim = 1ULL << w;
+                        for (uint64_t i = 0; i < lim && free_ks.size() < 32; ++i) {
+                            Term* k = th_.bitvec_const(BigInt(std::to_string(i)), w);
+                            if (!idx_in_comp(k)) free_ks.push_back(k);
+                        }
+                    } else if (comp_idx_bw > 0 && ks->is_int_sort()) {
+                        uint64_t lim = 1ULL << comp_idx_bw;
+                        for (uint64_t i = 0; i < lim && free_ks.size() < 32; ++i) {
+                            Term* k = normalize_constant(th_, th_.constant(Rational::value_of(static_cast<int64_t>(i), 1), ks));
+                            if (!idx_in_comp(k)) free_ks.push_back(k);
+                        }
                     }
-                    Term* fk = pick_fresh_value(ks, forb);
-                    if (!fk && tries == 0) {
-                        forb = used_ext_indices;
-                        for (Term* ix : comp_indices[cid]) forb.insert(ix);
-                        fk = pick_fresh_value(ks, forb);
-                    }
-                    if (!fk) break;
-                    // For non-const components, all reps share default_value(rs).
                     Term* def_v = get_default_value(vs);
-                    Term* alt = pick_distinct_value(vs, def_v);
-                    if (!alt) break;
-                    used_ext_indices.insert(fk);
-                    bool still_collides = false;
-                    std::vector<std::pair<CCTerm*, Term*>> updated;
-                    updated.reserve(comps[cid].size());
-                    for (CCTerm* r : comps[cid]) {
-                        Term* nv = canonical_store(class_vals_[r], fk, alt);
-                        if (used_arr_vals.count(nv)) still_collides = true;
-                        updated.emplace_back(r, nv);
+                    std::vector<Term*> cand_alts;
+                    auto push_alt = [&](Term* v) {
+                        if (!v || model_values_equal(v, def_v)) return;
+                        for (Term* e : cand_alts) {
+                            if (e == v || model_values_equal(e, v)) return;
+                        }
+                        cand_alts.push_back(v);
+                    };
+                    if (comp_elem_bw > 0 && vs->is_int_sort()) {
+                        uint64_t elim = (comp_elem_bw < 16) ? (1ULL << comp_elem_bw) : 16ULL;
+                        for (uint64_t v = 1; v < elim && cand_alts.size() < 8; ++v) {
+                            push_alt(normalize_constant(th_, th_.constant(Rational::value_of(static_cast<int64_t>(v), 1), vs)));
+                        }
+                    } else {
+                        push_alt(pick_distinct_value(vs, def_v));
+                        std::unordered_set<Term*> v_forb{def_v};
+                        for (Term* ca : cand_alts) v_forb.insert(ca);
+                        for (int k = 0; k < 4; ++k) {
+                            Term* nv = pick_fresh_value(vs, v_forb);
+                            if (!nv) break;
+                            v_forb.insert(nv);
+                            push_alt(nv);
+                        }
                     }
-                    if (!still_collides || tries >= 1) {
-                        for (auto& [r, nv] : updated) class_vals_[r] = nv;
-                        if (!still_collides) break;
+                    bool resolved = false;
+                    // 1-key search
+                    for (Term* fk : free_ks) {
+                        for (Term* alt : cand_alts) {
+                            bool still_collides = false;
+                            std::vector<std::pair<CCTerm*, Term*>> updated;
+                            updated.reserve(comps[cid].size());
+                            for (CCTerm* r : comps[cid]) {
+                                Term* nv = canonical_store(class_vals_[r], fk, alt);
+                                if (arr_in_used(nv)) still_collides = true;
+                                updated.emplace_back(r, nv);
+                            }
+                            if (!still_collides) {
+                                for (auto& [r, nv] : updated) class_vals_[r] = nv;
+                                resolved = true;
+                                break;
+                            }
+                        }
+                        if (resolved) break;
+                    }
+                    // 2-key search (e.g. (true, true) on (Array Bool Bool) or (1, 1) on (Array BV1 BV1))
+                    if (!resolved && free_ks.size() >= 2 && !cand_alts.empty()) {
+                        const size_t lim_k = std::min<size_t>(free_ks.size(), 8);
+                        for (size_t i = 0; i < lim_k && !resolved; ++i) {
+                            for (size_t j = i + 1; j < lim_k && !resolved; ++j) {
+                                for (Term* a1 : cand_alts) {
+                                    for (Term* a2 : cand_alts) {
+                                        bool still_collides = false;
+                                        std::vector<std::pair<CCTerm*, Term*>> updated;
+                                        updated.reserve(comps[cid].size());
+                                        for (CCTerm* r : comps[cid]) {
+                                            Term* nv = canonical_store(canonical_store(class_vals_[r], free_ks[i], a1),
+                                                                       free_ks[j], a2);
+                                            if (arr_in_used(nv)) still_collides = true;
+                                            updated.emplace_back(r, nv);
+                                        }
+                                        if (!still_collides) {
+                                            for (auto& [r, nv] : updated) class_vals_[r] = nv;
+                                            resolved = true;
+                                            break;
+                                        }
+                                    }
+                                    if (resolved) break;
+                                }
+                            }
+                        }
+                    }
+                    // Multi-key subset fallback for small finite domains (up to 6 free keys)
+                    if (!resolved && free_ks.size() >= 3 && !cand_alts.empty()) {
+                        const size_t bits = std::min<size_t>(free_ks.size(), 6);
+                        const uint32_t max_mask = 1u << bits;
+                        Term* alt = cand_alts[0];
+                        for (uint32_t mask = 7u; mask < max_mask && !resolved; ++mask) {
+                            if (__builtin_popcount(mask) < 3) continue;
+                            bool still_collides = false;
+                            std::vector<std::pair<CCTerm*, Term*>> updated;
+                            updated.reserve(comps[cid].size());
+                            for (CCTerm* r : comps[cid]) {
+                                Term* nv = class_vals_[r];
+                                for (size_t bi = 0; bi < bits; ++bi) {
+                                    if (mask & (1u << bi)) nv = canonical_store(nv, free_ks[bi], alt);
+                                }
+                                if (arr_in_used(nv)) still_collides = true;
+                                updated.emplace_back(r, nv);
+                            }
+                            if (!still_collides) {
+                                for (auto& [r, nv] : updated) class_vals_[r] = nv;
+                                resolved = true;
+                            }
+                        }
+                    }
+                } else {
+                    for (int tries = 0; tries < 16 && has_collision(); ++tries) {
+                        std::unordered_set<Term*> forb = used_ext_indices;
+                        for (Term* ix : comp_indices[cid]) forb.insert(ix);
+                        if (tries == 0) {
+                            for (Term* gv : global_k_vals) forb.insert(gv);
+                        }
+                        Term* fk = nullptr;
+                        if (comp_idx_bw > 0 && ks->is_int_sort()) {
+                            uint64_t lim = (comp_idx_bw < 16) ? (1ULL << comp_idx_bw) : 65536ULL;
+                            for (uint64_t i = 0; i < lim; ++i) {
+                                Term* cand = normalize_constant(
+                                    th_, th_.constant(Rational::value_of(static_cast<int64_t>(i), 1), ks));
+                                if (!forb.count(cand)) { fk = cand; break; }
+                            }
+                            if (!fk && tries == 0) {
+                                forb = used_ext_indices;
+                                for (Term* ix : comp_indices[cid]) forb.insert(ix);
+                                for (uint64_t i = 0; i < lim; ++i) {
+                                    Term* cand = normalize_constant(
+                                        th_, th_.constant(Rational::value_of(static_cast<int64_t>(i), 1), ks));
+                                    if (!forb.count(cand)) { fk = cand; break; }
+                                }
+                            }
+                        } else {
+                            fk = pick_fresh_value(ks, forb);
+                            if (!fk && tries == 0) {
+                                forb = used_ext_indices;
+                                for (Term* ix : comp_indices[cid]) forb.insert(ix);
+                                fk = pick_fresh_value(ks, forb);
+                            }
+                        }
+                        if (!fk) break;
+                        Term* def_v = get_default_value(vs);
+                        Term* alt = nullptr;
+                        if (comp_elem_bw > 0 && vs->is_int_sort()) {
+                            alt = normalize_constant(th_, th_.constant(Rational::value_of(1, 1), vs));
+                        } else {
+                            alt = pick_distinct_value(vs, def_v);
+                        }
+                        if (!alt) break;
+                        used_ext_indices.insert(fk);
+                        bool still_collides = false;
+                        std::vector<std::pair<CCTerm*, Term*>> updated;
+                        updated.reserve(comps[cid].size());
+                        for (CCTerm* r : comps[cid]) {
+                            Term* nv = canonical_store(class_vals_[r], fk, alt);
+                            if (arr_in_used(nv)) still_collides = true;
+                            updated.emplace_back(r, nv);
+                        }
+                        if (!still_collides) {
+                            for (auto& [r, nv] : updated) class_vals_[r] = nv;
+                            break;
+                        }
+                        // If a single store at `fk` still collided, try a fresh alternative value at `fk`
+                        // before chaining an additional key on the next retry.
+                        if (!(comp_elem_bw > 0 && vs->is_int_sort())) {
+                            std::unordered_set<Term*> v_forb{def_v, alt};
+                            for (int vt = 0; vt < 4 && still_collides; ++vt) {
+                                Term* alt2 = pick_fresh_value(vs, v_forb);
+                                if (!alt2) break;
+                                v_forb.insert(alt2);
+                                still_collides = false;
+                                updated.clear();
+                                for (CCTerm* r : comps[cid]) {
+                                    Term* nv = canonical_store(class_vals_[r], fk, alt2);
+                                    if (arr_in_used(nv)) still_collides = true;
+                                    updated.emplace_back(r, nv);
+                                }
+                                if (!still_collides) {
+                                    for (auto& [r, nv] : updated) class_vals_[r] = nv;
+                                    break;
+                                }
+                            }
+                            if (!still_collides) break;
+                        }
                     }
                 }
             }
@@ -1625,10 +1897,10 @@ void ModelBuilder::build() {
             Term* v0 = evaluate(a->param(0));
             if (!v0 || !v0->is_constant()) return;
             Term* mv = nullptr;
-            if (val_src && linar_.has_var(val_src)) {
-                mv = normalize_constant(th_, th_.constant(linar_.get_model_value(val_src), t->sort()));
-            } else if (CCTerm* ct = val_src ? cc_.get_cc_term(val_src) : nullptr) {
+            if (CCTerm* ct = val_src ? cc_.get_cc_term(val_src) : nullptr) {
                 mv = normalize_constant(th_, get_class_value(ct->rep()));
+            } else if (val_src && linar_.has_var(val_src)) {
+                mv = normalize_constant(th_, th_.constant(linar_.get_model_value(val_src), t->sort()));
             }
             if (!mv) return;
             Rational dv = v0->as_const()->rational();
@@ -1710,8 +1982,8 @@ Term* ModelBuilder::lookup_div_zero_value(ApplicationTerm* app, Sort* rs) {
         if (!t) return nullptr;
         Term* aux = clausifier_.find_arith_aux(t);
         Term* lookup = aux ? aux : t;
-        if (linar_.has_var(lookup)) return th_.constant(linar_.get_model_value(lookup), rs);
         if (CCTerm* ct = cc_.get_cc_term(lookup)) return get_class_value(ct->rep());
+        if (linar_.has_var(lookup)) return th_.constant(linar_.get_model_value(lookup), rs);
         return nullptr;
     };
     if (Term* v = try_lookup(app)) return v;
@@ -2033,22 +2305,44 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         return th_.constant(prod, app->sort());
     }
     if (name == smtlib::DIVIDE) {
+        Sort* rs = app->sort();
+        Sort* r2[2] = {rs, rs};
+        FunctionSymbol* bin_f = (ps.size() > 2) ? th_.get_function(smtlib::DIVIDE, r2) : fn;
+        Term* acc_t = ps[0];
         Rational acc = evaluate(ps[0])->as_const()->rational();
         for (size_t i = 1; i < ps.size(); ++i) {
             Rational d = evaluate(ps[i])->as_const()->rational();
-            if (d.is_zero()) return lookup_div_zero_value(app, app->sort());
-            acc = acc.div(d);
+            if (d.is_zero()) {
+                Term* bin_app = (ps.size() > 2 && bin_f) ? th_.term(bin_f, acc_t, ps[i]) : app;
+                Term* v = lookup_div_zero_value(bin_app->as_app(), rs);
+                acc_t = bin_app;
+                acc = v->as_const()->rational();
+            } else {
+                acc = acc.div(d);
+                acc_t = (ps.size() > 2 && bin_f) ? th_.term(bin_f, acc_t, ps[i]) : nullptr;
+            }
         }
-        return th_.constant(acc, app->sort());
+        return th_.constant(acc, rs);
     }
     if (name == smtlib::DIV) {
+        Sort* is = th_.int_sort();
+        Sort* i2[2] = {is, is};
+        FunctionSymbol* bin_f = (ps.size() > 2) ? th_.get_function(smtlib::DIV, i2) : fn;
+        Term* acc_t = ps[0];
         BigInt acc = evaluate(ps[0])->as_const()->rational().numerator();
         for (size_t i = 1; i < ps.size(); ++i) {
             BigInt d = evaluate(ps[i])->as_const()->rational().numerator();
-            if (d.is_zero()) return lookup_div_zero_value(app, th_.int_sort());
-            acc = BigInt::smt_div(acc, d);
+            if (d.is_zero()) {
+                Term* bin_app = (ps.size() > 2 && bin_f) ? th_.term(bin_f, acc_t, ps[i]) : app;
+                Term* v = lookup_div_zero_value(bin_app->as_app(), is);
+                acc_t = bin_app;
+                acc = v->as_const()->rational().numerator();
+            } else {
+                acc = BigInt::smt_div(acc, d);
+                acc_t = (ps.size() > 2 && bin_f) ? th_.term(bin_f, acc_t, ps[i]) : nullptr;
+            }
         }
-        return th_.numeral(acc, th_.int_sort());
+        return th_.numeral(acc, is);
     }
     if (name == smtlib::MOD) {
         BigInt a = evaluate(ps[0])->as_const()->rational().numerator();
