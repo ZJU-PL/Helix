@@ -415,10 +415,37 @@ Clause* ArrayTheory::check_extensionality() {
                         if (idx_bw < 63 && stores_.size() >= (1ULL << idx_bw)) {
                             continue;
                         }
+                    } else if (!idx_sort->is_internal() && !idx_sort->is_datatype_sort()) {
+                        // Uninterpreted sort U may have finite cardinality, so constStoreEq
+                        // is unsound blindly; however probing every existing U-term representative
+                        // in cc_ reuses readConstWeakEQ + constArray to enforce
+                        // (v1 = v2) \/ OR_{i in path_indices} (j = i) with full proof support.
+                        // Snapshot unique U representatives before creating select terms, because
+                        // get_or_create_select() appends to cc_.all_terms() and may reallocate it.
+                        std::unordered_set<CCTerm*> seen_ureps;
+                        std::vector<CCTerm*> u_reps;
+                        for (CCTerm* ut : cc_.all_terms()) {
+                            if (u_reps.size() >= 128) break;
+                            if (!ut || !ut->sort() || !ut->sort()->real_sort()->equals_sort(idx_sort)) continue;
+                            CCTerm* urep = ut->rep();
+                            if (!urep || !seen_ureps.insert(urep).second) continue;
+                            u_reps.push_back(urep);
+                        }
+                        bool added_probe = false;
+                        for (CCTerm* urep : u_reps) {
+                            uint64_t upkey = hash_weak_segment(
+                                key ^ (0x33445566ULL + static_cast<uint64_t>(urep->id()) * 0x9e3779b97f4a7c15ULL),
+                                pr.segment, pr.true_reasons);
+                            if (!roc_seen_.insert(upkey).second) continue;
+                            get_or_create_select(c1, urep);
+                            get_or_create_select(c2, urep);
+                            added_probe = true;
+                        }
+                        if (added_probe) last_fc_epoch_ = UINT64_MAX;
+                        continue;
                     } else if (!is_provably_infinite_index_sort(idx_sort, false)) {
-                        // Uninterpreted sorts, finite datatypes, FP/RM, finite-domain arrays
-                        // may have finite cardinality; constStoreEq is only sound on provably
-                        // infinite index domains.
+                        // Finite datatypes, FP/RM, and finite-domain arrays may have finite
+                        // cardinality; constStoreEq is only sound on provably infinite domains.
                         continue;
                     }
                     uint64_t pkey = hash_weak_segment(key, pr.segment, pr.true_reasons);

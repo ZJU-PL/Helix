@@ -722,6 +722,33 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                     has_free_idx = uniq.size() < card;
                     if (!has_free_idx && tot <= 16) finite_dom = card;
                 }
+            } else if (!idx_s->is_internal() && !idx_s->is_datatype_sort()) {
+                // Uninterpreted sort U may be finite, so we cannot assume an unseen element
+                // outside `uniq`. For every existing U-term `jt` present in the problem,
+                // enforce: base_lits => (d1 == d2 OR OR_{ix in uniq} jt == ix).
+                std::unordered_set<uint32_t> seen_reps;
+                size_t emitted = 0;
+                for (Term* jt : ctx.opaque_terms()) {
+                    if (emitted >= 128) break;
+                    if (!jt || !jt->sort() || !jt->sort()->real_sort()->equals_sort(idx_s)) continue;
+                    if (!seen_reps.insert(ctx.opaque_rep(jt)).second) continue;
+                    bool in_uniq = false;
+                    for (Term* ix : uniq) {
+                        if (ctx.term_equal_now(jt, ix)) {
+                            in_uniq = true;
+                            break;
+                        }
+                    }
+                    if (in_uniq) continue;
+                    std::vector<AigLit> cl = base_lits;
+                    cl.push_back(ctx.mk_term_eq_encoded(d1, d2));
+                    for (Term* ix : uniq) {
+                        cl.push_back(ctx.mk_term_eq_encoded(jt, ix));
+                    }
+                    emit_and_mark(cl);
+                    ++emitted;
+                }
+                return;
             }
             if (has_free_idx) {
                 std::vector<AigLit> cl = base_lits;

@@ -89,7 +89,16 @@ Term* ModelBuilder::get_default_value(Sort* sort, std::unordered_set<Sort*>& vis
         FunctionSymbol* mv = th_.get_or_create_model_value("@0", rs);
         return th_.term(mv);
     }
-    // Uninterpreted sort: return @0
+    // Uninterpreted sort: reuse an existing model value from class_vals_ if one exists
+    // (smallest Term id for determinism) so unused declared constants do not gratuitously
+    // expand a finite sort's universe (e.g. when a const-array equality forces |U| = 1).
+    Term* best_u = nullptr;
+    for (const auto& [_, cv] : class_vals_) {
+        if (cv && cv->sort() && cv->sort()->real_sort()->equals_sort(rs)) {
+            if (!best_u || cv->id() < best_u->id()) best_u = cv;
+        }
+    }
+    if (best_u) return best_u;
     FunctionSymbol* mv = th_.get_or_create_model_value("@0", rs);
     return th_.term(mv);
 }
