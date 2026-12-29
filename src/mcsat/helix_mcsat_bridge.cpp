@@ -2704,7 +2704,52 @@ McsatValue HelixMcsatBridge::eval_rp_in_model(const RationalPoly& rp) const {
     auto eval_var_rec = [&](auto&& self, TermId vr, int depth) -> McsatValue {
         McsatValue vm;
         if (solver_.get_value(vr, vm) && vm.is_lp()) return vm;
-        if (depth < 32 && solver_.terms().kind(vr) == TermKind::ARITH_ITE) {
+        const auto& terms = solver_.terms();
+        const TermKind kind = terms.kind(vr);
+        if (kind == TermKind::ARITH_CONST) {
+            return McsatValue::from_rational(terms.node(vr).const_val);
+        }
+        if (depth < 32 && kind == TermKind::UF_APP) {
+            const TermNode& n = terms.node(vr);
+            FunctionSymbol* fn = nullptr;
+            for (const auto& [cand_fn, fid] : helix_func_to_mcsat_) {
+                if (fid == n.func_id) {
+                    fn = cand_fn;
+                    break;
+                }
+            }
+            if (fn) {
+                if (auto ufit = uf_models_.find(fn); ufit != uf_models_.end()) {
+                    const auto param_sorts = fn->param_sorts();
+                    if (n.children.size() == param_sorts.size()) {
+                        std::vector<ConcreteVal> args;
+                        args.reserve(n.children.size());
+                        bool all_ok = true;
+                        for (size_t i = 0; i < n.children.size(); ++i) {
+                            Sort* ps = param_sorts[i]->real_sort();
+                            if (ps->is_int_sort() || ps->is_real_sort()) {
+                                args.push_back(ConcreteVal::from_scalar(self(self, n.children[i], depth + 1)));
+                            } else {
+                                ConcreteVal av;
+                                if (!get_mcsat_concrete_value(n.children[i], ps, av)) {
+                                    all_ok = false;
+                                    break;
+                                }
+                                args.push_back(std::move(av));
+                            }
+                        }
+                        if (all_ok) {
+                            for (const auto& e : ufit->second) {
+                                if (e.args == args && e.result.scalar.is_lp()) {
+                                    return e.result.scalar;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (depth < 32 && kind == TermKind::ARITH_ITE) {
             const TermNode& n = solver_.terms().node(vr);
             TermId c = n.children[0];
             bool cval = false;
