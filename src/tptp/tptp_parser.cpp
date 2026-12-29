@@ -275,7 +275,7 @@ private:
                     advance();
                 }
                 if (!closed) {
-                    throw TptpParseError("Unterminated block comment '/*'", file_, c_line, c_col);
+                    throw TptpParseError("Unterminated block comment '/" "*'", file_, c_line, c_col);
                 }
                 continue;
             }
