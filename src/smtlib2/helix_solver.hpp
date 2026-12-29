@@ -22,12 +22,14 @@
 #ifdef HELIX_HAS_LIBPOLY
 #include "mcsat/helix_mcsat_bridge.hpp"
 #endif
+#include "smtlib2/solver_backend_state.hpp"
 #include "util/statistics.hpp"
 #include "util/timeout.hpp"
 
 #include <csignal>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -212,18 +214,17 @@ public:
     bv::BvTheory* bv_theory() const noexcept { return bv_theory_.get(); }
     LinArSolve* linar() const noexcept { return linar_.get(); }
     strings::StringTheory* string_theory() const noexcept { return strings_.get(); }
+    const SolverBackendState& backend_state() const noexcept { return backend_; }
     bool has_simplex_model() const noexcept {
         return last_result_ == LBool::SAT && linar_ &&
-               !bv_model_active_ && !dl_model_active_ && !ef_model_active_ && !qsat_model_active_ &&
-               !nia_bv_model_active_ && !bv_quant_model_active_ &&
-               !mcsat_model_active_ && !sygus_inf_model_active_ && !fmb_model_active_ &&
+               backend_.is_model(ActiveModelBackend::Core) &&
                (!quant_ || !quant_->has_active_quantifiers()) &&
                !linar_->nl_has_constraints();
     }
     static bool fo_supports_unsat_cores() noexcept;
     static bool induct_supports_unsat_cores() noexcept;
     const fmb::FmbSolver* active_fmb_solver() const noexcept {
-        return fmb_model_active_ ? fmb_solver_.get() : nullptr;
+        return backend_.is_model(ActiveModelBackend::Fmb) ? fmb_solver_.get() : nullptr;
     }
     void set_tptp_proof_trace(bool enable) noexcept { tptp_proof_trace_ = enable; }
     bool tptp_proof_trace() const noexcept { return tptp_proof_trace_; }
@@ -301,6 +302,55 @@ private:
     void replay_bv_deferred_to_clausifier();
     void replay_chc_deferred_to_clausifier();
     void flush_core_deferred(bool apply_preproc);
+    void resync_assertions_to_engine(size_t count);
+    void verify_active_model(bool has_assumptions, std::span<Term* const> assumptions);
+    void verify_core_proof();
+    void verify_bv_lrat_proof();
+    std::optional<LBool> try_check_sat_chc(bool has_assumptions, std::span<Term* const> assumptions);
+    std::optional<LBool> try_check_sat_opt(bool has_assumptions, std::span<Term* const> assumptions);
+    bool try_check_sat_sygus_inf_pre(bool has_assumptions,
+                                     std::span<Term* const> assumptions,
+                                     bool formula_has_quant,
+                                     std::vector<Term*>& sygus_inf_assertions);
+    bool try_check_sat_sygus_inf_fallback(bool formula_has_quant,
+                                          const std::vector<Term*>& sygus_inf_assertions);
+    std::optional<LBool> try_check_sat_induct(bool has_assumptions,
+                                              std::span<Term* const> assumptions,
+                                              bool formula_has_quant);
+    std::optional<LBool> try_check_sat_fmb(bool has_assumptions,
+                                           std::span<Term* const> assumptions,
+                                           bool formula_has_quant);
+    std::optional<LBool> try_check_sat_fo(bool has_assumptions,
+                                          std::span<Term* const> assumptions,
+                                          bool formula_has_quant);
+    std::optional<LBool> try_check_sat_fast_bv(bool has_assumptions,
+                                               std::span<Term* const> assumptions,
+                                               bool bypass_quant_pre_engines,
+                                               SygusInstSetting sygus_inst_setting,
+                                               bool& activate_sygus_inst);
+    std::optional<LBool> try_check_sat_diff_logic(bool has_assumptions,
+                                                  std::span<Term* const> assumptions);
+    std::optional<LBool> try_check_sat_ef(bool has_assumptions,
+                                          std::span<Term* const> assumptions,
+                                          bool bypass_quant_pre_engines,
+                                          SygusInstSetting sygus_inst_setting,
+                                          bool& activate_sygus_inst);
+    std::optional<LBool> try_check_sat_qsat(bool has_assumptions,
+                                            std::span<Term* const> assumptions,
+                                            bool bypass_quant_pre_engines);
+    std::optional<LBool> try_check_sat_lra_qe(bool has_assumptions,
+                                              std::span<Term* const> assumptions,
+                                              bool bypass_quant_pre_engines);
+    std::optional<LBool> try_check_sat_nia_bv(bool has_assumptions,
+                                              std::span<Term* const> assumptions,
+                                              int64_t max_budget_ms,
+                                              int64_t timeout_div,
+                                              bool require_no_callbacks,
+                                              bool& attempted);
+#ifdef HELIX_HAS_LIBPOLY
+    std::optional<LBool> try_check_sat_mcsat(bool has_assumptions,
+                                             std::span<Term* const> assumptions);
+#endif
     bool verify_interpolants(std::span<Term* const> partition,
                              std::span<const int> start_of_subtree,
                              std::span<Term* const> unpartitioned,
@@ -310,13 +360,6 @@ private:
     Term* simplify_term_rec(Term* t);
     sygus::SygusSolver& ensure_sygus_solver();
     void invalidate_abduct_and_find_synth() noexcept;
-    void clear_sygus_inf_model() noexcept;
-    void clear_side_engine_unsat_core() noexcept {
-        induct_unsat_core_active_ = false;
-        fo_unsat_core_active_ = false;
-        last_unsat_side_engine_ = LastUnsatSideEngine::None;
-        side_engine_unsat_core_names_.clear();
-    }
     std::vector<std::string> collect_unsat_core_names_from_indices(
         std::span<const uint32_t> indices) const;
     bool try_sygus_inference(std::span<Term* const> all_assertions, int64_t budget_ms);
@@ -368,40 +411,9 @@ private:
     bool core_preproc_applied_ = false;
     std::vector<std::pair<Term*, Term*>> core_elim_defs_;
     std::vector<UnconstrainedModelStep> core_unc_model_steps_;
-    bool bv_model_active_ = false;
-    bool dl_model_active_ = false;
-    bool dl_unsat_assump_active_ = false;
-    bool ef_model_active_ = false;
-    bool qsat_model_active_ = false;
-    bool mcsat_model_active_ = false;
-    bool mcsat_unsat_assump_active_ = false;
-    bool nia_bv_model_active_ = false;
-    bool bv_quant_model_active_ = false;
-    bool bv_quant_unsat_core_active_ = false;
-    bool bv_quant_unsat_assump_active_ = false;
-    bool bv_unsat_core_active_ = false;
-    bool bv_unsat_assump_active_ = false;
-    bool bv_lrat_active_ = false;
-    bool opt_model_active_ = false;
-    bool opt_unsat_core_active_ = false;
-    bool opt_unsat_assump_active_ = false;
-    bool chc_model_active_ = false;
-    bool fmb_model_active_ = false;
-    enum class LastUnsatSideEngine : uint8_t { None = 0, Fo, Induct };
+    SolverBackendState backend_;
     bool tptp_proof_trace_ = false;
     bool tptp_allow_fo_sat_ = false;
-    bool fo_sat_no_model_ = false;
-    LastUnsatSideEngine last_unsat_side_engine_ = LastUnsatSideEngine::None;
-    bool induct_unsat_core_active_ = false;
-    bool fo_unsat_core_active_ = false;
-    std::vector<std::string> side_engine_unsat_core_names_;
-    bool sygus_inf_model_active_ = false;
-    struct SygusInfModelEntry {
-        FunctionSymbol* fn = nullptr;
-        SynthFunSolution solution;
-    };
-    std::vector<SygusInfModelEntry> sygus_inf_model_;
-    bool last_was_chc_query_ = false;
     bool record_farkas_ = false;
     bool model_valid_ = false;
     bool model_available_ = false;
